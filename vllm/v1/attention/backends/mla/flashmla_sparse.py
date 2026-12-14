@@ -12,6 +12,7 @@ from vllm import _custom_ops as ops
 from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.config.cache import CacheDType
 from vllm.distributed.parallel_state import get_dcp_group
+from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention.sparse_mla_attention import (
     SparseMLACommonImpl,
@@ -48,11 +49,17 @@ from vllm.v1.attention.backends.utils import (
     reshape_query_for_spec_decode,
     split_prefill_chunks,
 )
+from vllm.v1.attention.ops.cp_common import scheduled_step
 from vllm.v1.attention.ops.flashmla import (
     FlashMLASchedMeta,
     flash_mla_sparse_fwd,
     flash_mla_with_kvcache,
     get_mla_metadata,
+)
+from vllm.v1.attention.ops.kv_ce_overlap import (
+    DCPPrefillStep,
+    dcp_shard_rows,
+    get_kv_ce_overlap,
 )
 from vllm.v1.attention.ops.shardq import shardq_rank_tokens
 from vllm.v1.kv_cache_interface import AttentionSpec, KVQuantMode, is_quantized_kv_cache
@@ -342,6 +349,8 @@ class FlashMLASparseMetadata(SparseMLACommonMetadata):
                 workspace_starts: torch.Tensor
                 chunk_tot_seqlen: int
                 seq_lens: torch.Tensor | None = None
+                # PCP+DCP, one request: tokens computed before this step.
+                context_start: int | None = None
 
             chunks: list[Chunk]
 
@@ -357,6 +366,59 @@ class FlashMLASparseMetadata(SparseMLACommonMetadata):
 
     fp8_extra_metadata: FP8SeparatePrefillDecode | FP8KernelMetadata | None = None
     fp8_use_mixed_batch: bool = False
+
+
+def _kv_ce_overlap_metadata(layer_name: str) -> "FlashMLASparseMetadata | None":
+    """The metadata another layer of this step will attend with, when it has
+    prefill metadata the DCP KV prefetch can use."""
+    attn_metadata = get_forward_context().attn_metadata
+    if not isinstance(attn_metadata, dict):
+        return None
+    metadata = attn_metadata.get(layer_name)
+    if (
+        not isinstance(metadata, FlashMLASparseMetadata)
+        or metadata.shardq is not None
+        or not isinstance(
+            metadata.fp8_extra_metadata, FlashMLASparseMetadata.FP8SeparatePrefillDecode
+        )
+        or metadata.fp8_extra_metadata.prefill is None
+    ):
+        return None
+    return metadata
+
+
+def _kv_ce_overlap_prefill(
+    layer_name: str,
+) -> "FlashMLASparseMetadata.FP8SeparatePrefillDecode.Prefill | None":
+    """The prefill metadata another layer of this step will attend with, for the
+    DCP KV prefetch."""
+    metadata = _kv_ce_overlap_metadata(layer_name)
+    if metadata is None:
+        return None
+    fp8_metadata = metadata.fp8_extra_metadata
+    assert isinstance(fp8_metadata, FlashMLASparseMetadata.FP8SeparatePrefillDecode)
+    return fp8_metadata.prefill
+
+
+def _pcp_dcp_prefill_step() -> tuple[DCPPrefillStep | None, bool]:
+    """Derive the generic DCPPrefillStep from the active PCPManager."""
+    from vllm.v1.worker.gpu.pcp_manager import active_pcp_manager
+
+    scheduled = scheduled_step()
+    manager = active_pcp_manager()
+    if manager is None or not scheduled:
+        return None, scheduled
+    request = manager.split_prefill_request
+    if request is None:
+        return None, scheduled
+    start, end = request
+    restore = manager.hidden_restore_idx
+    if restore is None:
+        raise RuntimeError(
+            "DCP KV prefetch: the PCP layout has no restore index for a "
+            f"request scheduled for {end - start}."
+        )
+    return DCPPrefillStep(start, end, restore), scheduled
 
 
 def get_prefill_workspace_size(vllm_config: VllmConfig) -> int:
@@ -613,7 +675,9 @@ class FlashMLASparseMetadataBuilder(
             row_bounds = np.arange(num_prefills + 1)
             prefill_block_table = common_attn_metadata.block_table_tensor[num_decodes:]
             prefill_seq_lens = common_attn_metadata.seq_lens[num_decodes:]
+            context_starts = None
             if self.pcp_dcp_kv_gather:
+                context_starts = common_attn_metadata.dcp_request_context_starts_cpu
                 # One entry per request, holding this rank's KV shard: the
                 # all-gather of every rank's shard is the whole context.
                 # A dummy batch bypasses the PCP manager: one row per request,
@@ -693,6 +757,10 @@ class FlashMLASparseMetadataBuilder(
                 chunk_workspace_starts = prefill_workspace_starts[chunk_start:chunk_end]
                 chunk_block_table = prefill_block_table[chunk_start:chunk_end]
                 chunk_seq_lens = prefill_seq_lens[chunk_start:chunk_end]
+                context_start = None
+                if context_starts is not None and chunk_end - chunk_start == 1:
+                    first_row = num_decodes + int(row_bounds[chunk_start])
+                    context_start = int(context_starts[first_row])
 
                 prefill_chunks.append(
                     FP8Meta.Prefill.Chunk(
@@ -702,6 +770,7 @@ class FlashMLASparseMetadataBuilder(
                         workspace_starts=chunk_workspace_starts,
                         chunk_tot_seqlen=chunk_tot_seqlen,
                         seq_lens=chunk_seq_lens,
+                        context_start=context_start,
                     )
                 )
 
@@ -909,6 +978,7 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
 
         self.pcp_dcp_kv_gather = False
         self.fp8_use_mixed_batch = False
+        self.kv_ce_overlap = None
         self.workspace_specs: list[tuple[tuple[int, ...], torch.dtype]] = [
             (q_concat_shape, torch.bfloat16)
         ]
@@ -934,10 +1004,59 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
                 # shards into a workspace of the full prefill size.
                 shard_rows //= parallel_config.decode_context_parallel_size
             self.prefill_workspace_shape = (shard_rows, self.q_head_size)
-            self.workspace_specs.append((self.prefill_workspace_shape, torch.bfloat16))
+            gathered_rows = prefill_workspace_size
+            if parallel_config.dcp_kv_prefetch:
+                if self.pcp_dcp_kv_gather:
+                    if kv_cache_dtype == "fp8_ds_mla":
+                        # Post-attention start reuses one gathered context
+                        # region sized for a single max-length request.
+                        max_single_shard = dcp_shard_rows(
+                            vllm_config.model_config.max_model_len,
+                            parallel_config.decode_context_parallel_size,
+                            0,
+                            parallel_config.cp_kv_cache_interleave_size,
+                        )
+                        overlap_gathered_rows = min(
+                            gathered_rows,
+                            parallel_config.decode_context_parallel_size
+                            * max_single_shard,
+                        )
+                        self.kv_ce_overlap = get_kv_ce_overlap(
+                            get_dcp_group(),
+                            torch.device(
+                                "cuda", torch.accelerator.current_device_index()
+                            ),
+                            shard_rows,
+                            overlap_gathered_rows,
+                            self.q_head_size,
+                            parallel_config.num_ubatches,
+                            vllm_config.cache_config.block_size,
+                            vllm_config.scheduler_config.max_num_batched_tokens,
+                        )
+                    if self.kv_ce_overlap is None:
+                        logger.warning_once(
+                            "dcp_kv_prefetch needs the fp8_ds_mla KV cache, "
+                            "symmetric memory across the DCP group and a single "
+                            "micro-batch; using the serial KV all-gather."
+                        )
+                elif self.dcp_world_size > 1:
+                    logger.info_once(
+                        "dcp_kv_prefetch: TP+DCP sparse attention attends local "
+                        "KV shards without a DCP KV gather; leaving it inactive."
+                    )
+            if self.kv_ce_overlap is not None:
+                # Overlap owns the shard buffer and a single-request gathered
+                # region; keep the shared gathered workspace only when
+                # multi-request serial chunks can exceed that single region.
+                shard_rows = 1
+                if self.kv_ce_overlap.gathered_capacity >= gathered_rows:
+                    gathered_rows = 1
+            self.workspace_specs.append(
+                ((shard_rows, self.q_head_size), torch.bfloat16)
+            )
             if self.pcp_dcp_kv_gather:
                 self.workspace_specs.append(
-                    ((prefill_workspace_size, self.q_head_size), torch.bfloat16)
+                    ((gathered_rows, self.q_head_size), torch.bfloat16)
                 )
             prefill_query_heads = num_heads
             if self.pcp_dcp_kv_gather and self.dcp_world_size > self.pcp_world_size:
@@ -1140,20 +1259,46 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
         topk_indices: torch.Tensor,
         attn_metadata: FlashMLASparseMetadata,
         prefill_meta: "FlashMLASparseMetadata.FP8SeparatePrefillDecode.Prefill",
+        joined_kv: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """All-gather this rank's upconverted KV shard so the chunk's rows attend
-        the whole context, and map their top-k onto the rank-major result."""
-        shard_rows = int(chunk.chunk_tot_seqlen)
-        _, _, gathered_kv_workspace, *_ = current_workspace_manager().get_simultaneous(
-            *self.workspace_specs
-        )
-        gathered_kv = gathered_kv_workspace[: self.dcp_world_size * shard_rows]
-        dist.all_gather_into_tensor(
-            gathered_kv, shard, group=get_dcp_group().device_group
-        )
+        the whole context, and map their top-k onto the rank-major result.
 
+        `joined_kv` is the context the KV prefetch already gathered.
+        """
+        shard_rows = int(chunk.chunk_tot_seqlen)
+        gathered_kv = joined_kv
+        if gathered_kv is None:
+            if (
+                self.kv_ce_overlap is not None
+                and self.dcp_world_size * shard_rows
+                <= self.kv_ce_overlap.gathered_capacity
+            ):
+                gathered_kv = self.kv_ce_overlap.serial_region(chunk)
+            else:
+                _, _, gathered_kv_workspace, *_ = (
+                    current_workspace_manager().get_simultaneous(*self.workspace_specs)
+                )
+                gathered_kv = gathered_kv_workspace[: self.dcp_world_size * shard_rows]
+            dist.all_gather_into_tensor(
+                gathered_kv, shard, group=get_dcp_group().device_group
+            )
+
+        topk_indices, topk_length = self._convert_prefill_topk(
+            chunk, topk_indices, attn_metadata, prefill_meta
+        )
+        return gathered_kv, topk_indices, topk_length
+
+    def _convert_prefill_topk(
+        self,
+        chunk: "FlashMLASparseMetadata.FP8SeparatePrefillDecode.Prefill.Chunk",
+        topk_indices: torch.Tensor,
+        attn_metadata: FlashMLASparseMetadata,
+        prefill_meta: "FlashMLASparseMetadata.FP8SeparatePrefillDecode.Prefill",
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Map a PCP+DCP chunk's top-k onto its rank-major gathered context."""
         tokens = chunk.tokens_slice
-        topk_indices, topk_length = triton_convert_req_index_to_global_index(
+        return triton_convert_req_index_to_global_index(
             attn_metadata.req_id_per_token[tokens],
             attn_metadata.block_table,
             topk_indices,
@@ -1162,13 +1307,12 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
             HAS_PREFILL_WORKSPACE=True,
             prefill_workspace_request_ids=prefill_meta.request_ids[tokens],
             prefill_workspace_starts=prefill_meta.workspace_starts,
-            prefill_workspace_rank_stride=shard_rows,
+            prefill_workspace_rank_stride=int(chunk.chunk_tot_seqlen),
             dcp_size=self.dcp_world_size,
             dcp_rank=self.dcp_rank,
             cp_kv_cache_interleave_size=attn_metadata.cp_kv_cache_interleave_size,
             return_valid_counts=True,
         )
-        return gathered_kv, topk_indices, topk_length
 
     def _forward_fp8_kv_separate_prefill_decode(
         self,
@@ -1176,6 +1320,7 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
         kv_c_and_k_pe_cache: torch.Tensor,
         topk_indices: torch.Tensor,
         attn_metadata: FlashMLASparseMetadata,
+        layer: AttentionLayer | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """The lse covers the decode rows and is only returned under PCP+DCP."""
         fp8_metadata = attn_metadata.fp8_extra_metadata
@@ -1213,6 +1358,8 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
         decode_topk: torch.Tensor | None = None
         index_group = self.index_group
         uses_host_cache = isinstance(index_group, HiSparseMLAIndexGroup)
+        if uses_host_cache and self.kv_ce_overlap is not None:
+            raise ValueError("dcp_kv_prefetch does not support HiSparse.")
         if uses_host_cache and num_decode_tokens > 0:
             decode_topk = topk_indices[:num_decode_tokens]
 
@@ -1352,8 +1499,25 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
                 )
 
             assert fp8_metadata.prefill is not None
+            overlap = self.kv_ce_overlap
+            step_scheduled = False
+            if overlap is not None:
+                assert layer is not None
+                step_info, step_scheduled = _pcp_dcp_prefill_step()
+                overlap.begin_layer(
+                    layer,
+                    get_forward_context(),
+                    _kv_ce_overlap_prefill,
+                    num_decode_tokens,
+                    attn_metadata.cp_kv_cache_interleave_size,
+                    step_info,
+                )
             for chunk_index, chunk in enumerate(fp8_metadata.prefill.chunks):
                 chunk_workspace = prefill_bf16_workspace[: chunk.chunk_tot_seqlen]
+                joined_kv = None
+                if overlap is not None:
+                    chunk_workspace = overlap.shard_view(chunk.chunk_tot_seqlen)
+                    joined_kv = overlap.join(chunk, scheduled=step_scheduled)
                 if uses_host_cache and chunk_index > 0:
                     assert isinstance(index_group, HiSparseMLAIndexGroup)
                     prefill_ready = index_group.gather_fp8_prefill(
@@ -1366,7 +1530,10 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
                         attn_metadata,
                         chunk.req_start_idx,
                     )
-                if uses_host_cache:
+                if joined_kv is not None:
+                    # The KV prefetch already holds the gathered context.
+                    pass
+                elif uses_host_cache:
                     assert prefill_ready is not None
                     current_stream().wait_event(prefill_ready)
                 elif self.kv_cache_dtype == "fp8_ds_mla":
@@ -1395,6 +1562,7 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
                             topk_indices[chunk.tokens_slice],
                             attn_metadata,
                             fp8_metadata.prefill,
+                            joined_kv,
                         )
                     )
                 else:
@@ -1409,6 +1577,11 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
                     chunk_topk_length,
                     out=padded_out[chunk.tokens_slice],
                 )
+                if overlap is not None:
+                    # Start the next layer after attention so the single
+                    # gathered context region can be reused safely while
+                    # overlapping o_proj, MoE, and the next layer's projections.
+                    overlap.start_next()
                 attn_out[chunk.tokens_slice].copy_(chunk_out)
                 del chunk_out, chunk_lse
 
@@ -1762,7 +1935,7 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
             )
         else:
             attn_out, lse = self._forward_fp8_kv_separate_prefill_decode(
-                q, kv_c_and_k_pe_cache, topk_indices, attn_metadata
+                q, kv_c_and_k_pe_cache, topk_indices, attn_metadata, layer
             )
 
         return attn_out, lse
