@@ -24,7 +24,11 @@ class DataTransport(ABC):
 
     @abstractmethod
     def get_mem_descriptor(self) -> bytes:
-        """Return the msgpack-encoded block descriptor list for this agent."""
+        """Return the bytes that a peer's add_remote_peer needs to address our blocks.
+
+        The encoding is transport-specific and is sent with every grant, so it
+        should not grow with the number of blocks.
+        """
 
     @abstractmethod
     def add_remote_peer(self, metadata: bytes, mem_descriptor: bytes) -> str:

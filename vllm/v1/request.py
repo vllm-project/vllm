@@ -107,6 +107,8 @@ class Request:
 
         # P/D: Connector-specific KV transfer parameters.
         self.kv_transfer_params: dict[str, Any] | None = None
+        # Aux outputs: the object listing the final output carries.
+        self.aux_objects: list[tuple[str, int, int]] | None = None
         # E/P/D: Connector-specific encoder-cache transfer parameters.
         self.ec_transfer_params: dict[str, Any] | None = None
         # P/D: M-RoPE position delta the KV producer's worker computed for the
@@ -247,6 +249,7 @@ class Request:
         self._block_hasher: Callable[[Request], list[BlockHash]] | None = block_hasher
         self.update_block_hashes()
 
+        self.has_failed_kv_load = False
         self.prefix_cache_hit_limit = self.get_prefix_cache_hit_limit()
 
         # Used for streaming
@@ -364,7 +367,7 @@ class Request:
     def skip_reading_external_kv(self) -> bool:
         # KV connector hits are not bounded by prefix_cache_hit_limit, so a
         # bounded request reuses only the local prefix cache.
-        return self.prefix_cache_hit_limit is not None
+        return self.prefix_cache_hit_limit is not None or self.has_failed_kv_load
 
     def get_prefix_cache_hit_limit(self) -> int | None:
         """Number of leading tokens that may be read from the prefix cache:

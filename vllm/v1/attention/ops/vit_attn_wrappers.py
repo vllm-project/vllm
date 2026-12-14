@@ -63,7 +63,7 @@ def flash_attn_maxseqlen_wrapper(
     q, k, v = (einops.rearrange(x, "b s ... -> (b s) ...") for x in [q, k, v])
     supports_out = not current_platform.is_rocm()
     if supports_out:
-        if current_platform.is_cuda() and torch.cuda.is_current_stream_capturing():
+        if current_platform.is_current_stream_capturing():
             # workaround for encoder CUDA-graph replay paddings with NaNs edge case
             kwargs["out"] = torch.zeros(
                 q.shape[0], q.shape[1], v.shape[-1], dtype=q.dtype, device=q.device

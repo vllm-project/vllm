@@ -1,14 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from typing import cast
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 
 import pytest
 import torch
 
-from tests.v1.kv_connector.unit.offloading_connector.test_config import (
-    _make_vllm_config,
-)
 from tests.v1.kv_connector.unit.offloading_connector.utils import (
     make_kv_cache_group,
     make_kv_cache_group_from_specs,
@@ -17,16 +14,10 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
     OffloadingConnectorMetadata,
     TransferJob,
 )
-from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
-    build_offloading_config,
-)
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import get_dtype_size
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
-from vllm.v1.core.single_type_kv_cache_manager import (
-    ChunkedLocalAttentionManager,
-    CircularBufferManager,
-)
+from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
@@ -52,7 +43,6 @@ from vllm.v1.kv_offload.config import (
     OffloadingModelConfig,
     OffloadingParallelConfig,
 )
-from vllm.v1.kv_offload.tiering.spec import TieringOffloadingSpec
 
 NUM_BLOCKS = 10
 BLOCK_SIZE = 16
@@ -291,7 +281,8 @@ def test_handle_preemptions_non_writer_acks_flushed_store():
 
     assert worker.worker is not None
     worker.worker.submit_store.assert_not_called()
-    worker.worker.wait.assert_called_once_with({10})
+    worker.worker.make_compute_wait.assert_called_once_with({10})
+    worker.worker.wait.assert_not_called()
     assert metadata.store_jobs == {}
     meta = worker.build_connector_worker_meta()
     assert meta is not None
@@ -647,80 +638,6 @@ def test_register_kv_caches(backend):
             assert actual.mapping is not None
 
 
-@pytest.mark.parametrize("tp_size", [1, 2, 4])
-@pytest.mark.parametrize("padding", [0, 128])
-def test_register_chunked_local_canonical_cpu(tp_size, padding):
-    """Real CPU allocation preserves per-layer mappings and padded byte views."""
-    from vllm.distributed.kv_transfer.kv_connector.v1.offloading.worker import (
-        OffloadingConnectorWorker,
-    )
-
-    kwargs = dict(
-        block_size=BLOCK_SIZE,
-        num_kv_heads=NUM_KV_HEADS // tp_size,
-        head_size=HEAD_SIZE,
-        dtype=DTYPE,
-    )
-    page = 2 * BLOCK_SIZE * kwargs["num_kv_heads"] * HEAD_SIZE * get_dtype_size(DTYPE)
-    specs = [
-        AttentionSpec(**kwargs, page_size_padded=page + padding),
-        AttentionSpec(**kwargs, page_size_padded=page + padding),
-    ]
-    layer_bytes = NUM_BLOCKS * (page + padding)
-    kv_config = KVCacheConfig(
-        num_blocks=NUM_BLOCKS,
-        kv_cache_tensors=[
-            KVCacheTensor(
-                size=2 * layer_bytes,
-                layers=[name],
-                offset=i * layer_bytes,
-                layer_stride=layer_bytes,
-                block_stride=page + padding,
-            )
-            for i, name in enumerate(("local", "full"))
-        ],
-        kv_cache_groups=[
-            make_kv_cache_group(
-                [name],
-                ChunkedLocalAttentionManager.layer_config(
-                    spec, attention_chunk_size=128
-                )
-                if name == "local"
-                else spec,
-            )
-            for name, spec in zip(("local", "full"), specs)
-        ],
-    )
-    caches = _allocate_kv_caches(kv_config, [], torch.device("cpu"))
-    assert caches["full"].storage_offset() > 0
-    config = _make_vllm_config(
-        tensor_parallel_size=tp_size,
-        extra_config={"canonical_layout": True, "cpu_bytes_to_use": 1 << 20},
-    )
-    for rank in range(tp_size):
-        config.parallel_config.rank = rank
-        spec = TieringOffloadingSpec(build_offloading_config(config, kv_config))
-        assert spec.config.parallel.is_parallelism_agnostic
-        worker = OffloadingConnectorWorker(spec, config, kv_config)
-        with patch.object(spec, "get_worker") as get_worker:
-            worker.register_kv_caches(caches)
-        canonical = get_worker.call_args.args[0]
-        spec._validate_canonical_refs(canonical)
-        assert spec.all_layers_portable
-        assert len(canonical.tensors) == len(canonical.group_data_refs) == 2
-        for i, name in enumerate(("local", "full")):
-            [ref] = canonical.group_data_refs[i]
-            assert ref.tensor_idx == i
-            assert ref.page_size_bytes == page
-            assert ref.mapping is not None and ref.mapping.parallelism_agnostic
-            assert ref.mapping.local_page_size_bytes == page
-            assert ref.mapping.canonical_page_size_bytes == page * tp_size
-            tensor = canonical.tensors[ref.tensor_idx].tensor
-            assert tensor.data_ptr() == caches[name].data_ptr()
-            assert tensor.shape == (NUM_BLOCKS, page + padding)
-            assert tensor.stride() == (page + padding, 1)
-
-
 def test_register_packed_kv_caches_skips_scratch_group():
     attn_spec = AttentionSpec(
         block_size=BLOCK_SIZE,
@@ -960,3 +877,117 @@ def test_register_kv_caches_uniform_type(backend):
     assert layer_b_mapping is not None
     assert layer_a_mapping.parallelism_agnostic
     assert not layer_b_mapping.parallelism_agnostic
+
+
+def _cpu_worker(worker, runtime=None):
+    from vllm.v1.kv_offload.cpu.worker import CPUOffloadingWorker
+
+    return CPUOffloadingWorker(
+        worker._kv_caches,
+        blocks_per_chunk=1,
+        num_cpu_chunks=NUM_BLOCKS,
+        runtime=runtime,
+    )
+
+
+def test_make_compute_wait_covers_every_direction_handler():
+    """Store, regular load and expedited load leave the host unblocked."""
+    from vllm.v1.kv_offload.cpu.platforms.base import DeviceRuntime
+
+    connector_worker, _ = _make_worker(_kv_cache_config(1))
+    worker = _cpu_worker(connector_worker, runtime=MagicMock(spec=DeviceRuntime))
+    handlers = (
+        worker._store_handler,
+        worker._load_handler,
+        worker._expedited_load_handler,
+    )
+    for handler in handlers:
+        handler.make_compute_wait = MagicMock()
+
+    worker.make_compute_wait({3})
+
+    for handler in handlers:
+        handler.make_compute_wait.assert_called_once_with({3})
+
+
+def test_a_flush_makes_compute_wait_on_the_device_and_not_the_host():
+    worker, _ = _make_worker(_kv_cache_config(1))
+    metadata = _store_metadata(25)
+    metadata.jobs_to_flush = {25}
+
+    worker.handle_preemptions(metadata)
+
+    assert worker.worker is not None
+    worker.worker.make_compute_wait.assert_called_once_with({25})
+    worker.worker.wait.assert_not_called()
+
+
+def test_the_flush_copy_goes_out_before_the_background_ones():
+    """A flush copy must not queue behind work submitted earlier."""
+    worker, _ = _make_worker(_kv_cache_config(1))
+    worker.prepare_store_kv(_store_metadata(60))
+    metadata = _store_metadata(61)
+    metadata.jobs_to_flush = {61}
+
+    worker.handle_preemptions(metadata)
+
+    assert worker.worker is not None
+    submitted = [c.args[0] for c in worker.worker.submit_store.call_args_list]
+    assert submitted == [61, 60]
+
+
+def test_no_flush_submits_the_deferred_stores_without_a_wait():
+    worker, _ = _make_worker(_kv_cache_config(1))
+    worker.prepare_store_kv(_store_metadata(70))
+
+    worker.handle_preemptions(_empty_metadata())
+
+    assert worker.worker is not None
+    worker.worker.submit_store.assert_called_once()
+    worker.worker.make_compute_wait.assert_not_called()
+
+
+def test_a_flushed_load_job_makes_compute_wait():
+    """A cache reset and a preempted sync load put load ids in jobs_to_flush."""
+    worker, _ = _make_worker(_kv_cache_config(1))
+    metadata = _empty_metadata()
+    metadata.jobs_to_flush = {77}
+
+    worker.handle_preemptions(metadata)
+
+    assert worker.worker is not None
+    worker.worker.make_compute_wait.assert_called_once_with({77})
+    worker.worker.wait.assert_not_called()
+
+
+def test_make_compute_wait_covers_only_the_flush_jobs():
+    worker, _ = _make_worker(_kv_cache_config(1))
+    worker.prepare_store_kv(_store_metadata(50))
+    metadata = _store_metadata(51)
+    metadata.jobs_to_flush = {51}
+
+    worker.handle_preemptions(metadata)
+
+    assert worker.worker is not None
+    worker.worker.make_compute_wait.assert_called_once_with({51})
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA")
+def test_make_compute_wait_orders_the_compute_stream_after_a_flushed_copy():
+    """A fresh store makes compute wait without blocking the host."""
+    from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
+    from vllm.v1.kv_offload.pointer_utils import resolve_device_pointers
+
+    connector_worker, _ = _make_worker(_kv_cache_config(1))
+    worker = _cpu_worker(connector_worker)
+    device_ptrs = resolve_device_pointers(
+        GPULoadStoreSpec([0], group_sizes=(1,), block_indices=(0,)),
+        connector_worker._kv_caches,
+    )
+    assert worker.submit_store(1, device_ptrs, CPULoadStoreSpec([0]))
+
+    worker.make_compute_wait({1})
+    torch.accelerator.current_stream().synchronize()
+
+    finished = worker.get_finished()
+    assert [(r.job_id, r.success) for r in finished] == [(1, True)]

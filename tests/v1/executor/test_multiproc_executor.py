@@ -32,7 +32,7 @@ class _PayloadLifetimeCheckingQueue:
         if self.dequeue_count == 1:
             payload = _RpcPayload()
             self.payload_ref = weakref.ref(payload)
-            return "consume", (payload,), {}, None
+            return 1, "consume", (payload,), {}, None
 
         assert self.payload_ref is not None
         assert self.payload_ref() is None
@@ -47,7 +47,7 @@ def test_worker_rpc_payload_released_before_next_dequeue():
     worker_proc.worker = SimpleNamespace(
         consume=lambda payload: payload, next_kv_transfer_poll_time=lambda: None
     )
-    worker_proc.handle_output = lambda output: None
+    worker_proc.handle_output = lambda output, call_id=0: None
     with pytest.raises(_ExitWorkerLoop):
         worker_proc.worker_busy_loop()
 
@@ -61,13 +61,16 @@ def test_execute_worker_rpc_returns_worker_exception():
     worker_proc: Any = WorkerProc.__new__(WorkerProc)
     worker_proc.rank = 0
     worker_proc.worker = SimpleNamespace(fail=fail)
-    outputs: list[Any] = []
-    worker_proc.handle_output = outputs.append
-    worker_proc._execute_worker_rpc(("fail", (), {}, None))
+    outputs: list[tuple[Any, int]] = []
+    worker_proc.handle_output = lambda output, call_id=0: outputs.append(
+        (output, call_id)
+    )
+    worker_proc._execute_worker_rpc((7, "fail", (), {}, None))
 
     assert len(outputs) == 1
-    assert isinstance(outputs[0], RuntimeError)
-    assert str(outputs[0]) == "test error"
+    assert isinstance(outputs[0][0], RuntimeError)
+    assert str(outputs[0][0]) == "test error"
+    assert outputs[0][1] == 7
 
 
 @pytest.mark.parametrize("stalled", [False, True])
@@ -88,9 +91,12 @@ def test_model_rpc_uses_execute_model_timeout(monkeypatch, method, result, stall
         assert timeout is not None and 0 < timeout <= 7
         if stalled:
             raise TimeoutError
-        return WorkerProc.ResponseStatus.SUCCESS, result
+        return 1, WorkerProc.ResponseStatus.SUCCESS, result
 
     executor: Any = MultiprocExecutor.__new__(MultiprocExecutor)
+    executor.vllm_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(enable_fault_tolerance=False)
+    )
     executor.is_failed = False
     executor.output_rank = 1
     executor.futures_queue = deque()
@@ -161,7 +167,7 @@ def test_execute_worker_rpc_feeds_watchdog():
     worker_proc: Any = WorkerProc.__new__(WorkerProc)
     worker_proc.rank = 0
     worker_proc.worker = SimpleNamespace(ok=ok)
-    worker_proc.handle_output = lambda output: None
+    worker_proc.handle_output = lambda output, call_id=0: None
     calls: list[str] = []
     watchdog = MagicMock()
     watchdog.feed.side_effect = lambda: calls.append("feed")
@@ -170,6 +176,372 @@ def test_execute_worker_rpc_feeds_watchdog():
         "vllm.v1.executor.multiproc_executor.get_watch_dog",
         return_value=watchdog,
     ):
-        worker_proc._execute_worker_rpc(("ok", (), {}, None))
+        worker_proc._execute_worker_rpc((1, "ok", (), {}, None))
 
     assert calls == ["feed", "rpc", "feed"]
+
+
+def test_collective_rpc_discards_stale_failure_and_timeout_replies():
+    """End-to-end TP=2 WorkerProc + MultiprocExecutor test verifying:
+    1) When enable_fault_tolerance=False and worker 0 fails, raising early
+       without blocking on worker 1 leaves worker 1's stale reply queued, and
+       the next RPC discards it via call_id and returns fresh replies.
+    2) When a call times out and a worker enqueues its late reply afterwards,
+       the next RPC discards stale call_ids and returns fresh replies.
+    """
+    worker_mqs: list[deque[Any]] = [deque(), deque()]
+
+    class _FakeMQ:
+        def __init__(self, idx: int):
+            self.idx = idx
+            self.fail_next_timeout = False
+
+        def enqueue(self, item: Any) -> None:
+            worker_mqs[self.idx].append(item)
+
+        def dequeue(self, timeout: float | None = None) -> Any:
+            if self.fail_next_timeout:
+                self.fail_next_timeout = False
+                raise TimeoutError
+            return worker_mqs[self.idx].popleft()
+
+    state = {"fail": True}
+
+    def _make_worker(rank: int) -> Any:
+        wp: Any = WorkerProc.__new__(WorkerProc)
+        wp.rank = rank
+        wp.use_async_scheduling = False
+        wp.worker_response_mq = _FakeMQ(rank)
+
+        def update_weights(tag: str) -> str:
+            if state["fail"]:
+                raise RuntimeError(f"rank {rank} failed on {tag}")
+            return f"ok-{rank}-{tag}"
+
+        wp.worker = SimpleNamespace(update_weights=update_weights)
+        return wp
+
+    workers = [_make_worker(0), _make_worker(1)]
+    response_mqs = [_FakeMQ(0), _FakeMQ(1)]
+
+    def broadcast_enqueue(rpc_request: Any) -> None:
+        for wp in workers:
+            wp._execute_worker_rpc(rpc_request)
+
+    executor: Any = MultiprocExecutor.__new__(MultiprocExecutor)
+    executor.vllm_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(enable_fault_tolerance=False)
+    )
+    executor.is_failed = False
+    executor.futures_queue = deque()
+    executor.rpc_broadcast_mq = SimpleNamespace(enqueue=broadcast_enqueue)
+    executor.response_mqs = response_mqs
+
+    # 1. Call 1 fails on worker 0 and raises immediately without waiting on
+    #    worker 1; worker 1's stale (call_id=1) reply is discarded on retry.
+    with pytest.raises(RuntimeError, match="rank 0 failed on attempt1"):
+        executor.collective_rpc("update_weights", args=("attempt1",))
+    assert len(worker_mqs[0]) == 0
+    assert len(worker_mqs[1]) == 1
+
+    # Retry succeeds and gets aligned fresh responses.
+    state["fail"] = False
+    assert executor.collective_rpc("update_weights", args=("attempt2",)) == [
+        "ok-0-attempt2",
+        "ok-1-attempt2",
+    ]
+    assert len(worker_mqs[0]) == 0
+    assert len(worker_mqs[1]) == 0
+
+    # 2. Simulate timeout on worker 1: worker 1's reply stays queued in MQ,
+    #    then a subsequent retry discards that stale call_id reply.
+    response_mqs[1].fail_next_timeout = True
+    with pytest.raises(TimeoutError, match="update_weights timed out"):
+        executor.collective_rpc("update_weights", timeout=1.0, args=("timed_out",))
+    assert len(worker_mqs[1]) == 1
+
+    assert executor.collective_rpc("update_weights", args=("after_timeout",)) == [
+        "ok-0-after_timeout",
+        "ok-1-after_timeout",
+    ]
+    assert len(worker_mqs[0]) == 0
+    assert len(worker_mqs[1]) == 0
+
+
+def test_collective_rpc_poll_discards_stale_without_blocking():
+    """Verify non-blocking FutureWrapper.poll() does not block when a rank has
+    only a stale reply queued while another rank already has its fresh reply.
+    """
+    worker_mqs: list[deque[Any]] = [deque(), deque()]
+
+    class _PollFakeMQ:
+        def __init__(self, idx: int):
+            self.idx = idx
+
+        def readable(self) -> bool:
+            return len(worker_mqs[self.idx]) > 0
+
+        def enqueue(self, item: Any) -> None:
+            worker_mqs[self.idx].append(item)
+
+        def dequeue(self, timeout: float | None = None) -> Any:
+            if not worker_mqs[self.idx]:
+                if timeout == 0.0:
+                    raise TimeoutError
+                raise AssertionError(
+                    f"poll() unexpectedly called blocking dequeue on rank {self.idx}"
+                )
+            return worker_mqs[self.idx].popleft()
+
+    state = {"fail_rank0": True, "delay_rank1": False}
+    deferred_rank1: list[Any] = []
+
+    def _make_worker(rank: int) -> Any:
+        wp: Any = WorkerProc.__new__(WorkerProc)
+        wp.rank = rank
+        wp.use_async_scheduling = False
+        wp.worker_response_mq = _PollFakeMQ(rank)
+
+        def rpc_fn(tag: str) -> str:
+            if rank == 0 and state["fail_rank0"]:
+                raise RuntimeError(f"rank 0 failed on {tag}")
+            return f"ok-{rank}-{tag}"
+
+        wp.worker = SimpleNamespace(rpc_fn=rpc_fn)
+        return wp
+
+    workers = [_make_worker(0), _make_worker(1)]
+    response_mqs = [_PollFakeMQ(0), _PollFakeMQ(1)]
+
+    def broadcast_enqueue(rpc_request: Any) -> None:
+        workers[0]._execute_worker_rpc(rpc_request)
+        if state["delay_rank1"]:
+            deferred_rank1.append(rpc_request)
+        else:
+            workers[1]._execute_worker_rpc(rpc_request)
+
+    executor: Any = MultiprocExecutor.__new__(MultiprocExecutor)
+    executor.vllm_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(enable_fault_tolerance=False)
+    )
+    executor.is_failed = False
+    executor.futures_queue = deque()
+    executor.rpc_broadcast_mq = SimpleNamespace(enqueue=broadcast_enqueue)
+    executor.response_mqs = response_mqs
+
+    # 1. Fail first RPC on rank 0 -> rank 1's stale reply (call_id=1) stays queued.
+    with pytest.raises(RuntimeError, match="rank 0 failed on attempt1"):
+        executor.collective_rpc("rpc_fn", args=("attempt1",))
+    assert len(worker_mqs[0]) == 0
+    assert len(worker_mqs[1]) == 1
+
+    # 2. Retry with non_block=True while rank 1's fresh reply is delayed.
+    state["fail_rank0"] = False
+    state["delay_rank1"] = True
+    fut = executor.collective_rpc("rpc_fn", args=("retry",), non_block=True)
+
+    # Rank 0's fresh reply and rank 1's stale reply are both readable.
+    # poll() must discard rank 1's stale reply, retain rank 0's fresh reply,
+    # and return False immediately without blocking.
+    assert fut.poll() is False
+    assert not fut.done()
+    assert len(worker_mqs[0]) == 0
+    assert len(worker_mqs[1]) == 0
+
+    # Subsequent poll while rank 1 is still pending also returns False promptly.
+    assert fut.poll() is False
+
+    # 3. Once rank 1's fresh reply arrives, poll() completes with both replies.
+    workers[1]._execute_worker_rpc(deferred_rank1.pop())
+    assert fut.poll() is True
+    assert fut.done()
+    assert fut.result() == ["ok-0-retry", "ok-1-retry"]
+
+
+def test_collective_rpc_poll_preserves_pending_overflow_read():
+    """Verify real MessageQueue preserves a pending overflow socket read across
+    non-blocking poll() calls when dequeue(timeout=0.0) consumes the SHM
+    overflow marker before the socket payload arrives.
+    """
+    import threading
+    import time
+
+    from vllm.distributed.device_communicators.shm_broadcast import MessageQueue
+
+    writer = MessageQueue(1, 1, max_chunk_bytes=1024, max_chunks=4)
+    reader = MessageQueue.create_from_handle(writer.export_handle(), rank=0)
+
+    ready_err: list[Exception] = []
+
+    def _wait_reader():
+        try:
+            reader.wait_until_ready()
+        except Exception as e:
+            ready_err.append(e)
+
+    t = threading.Thread(target=_wait_reader, daemon=True)
+    t.start()
+    writer.wait_until_ready()
+    t.join(timeout=5.0)
+    assert not ready_err
+
+    executor: Any = MultiprocExecutor.__new__(MultiprocExecutor)
+    executor.vllm_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(enable_fault_tolerance=False)
+    )
+    executor.is_failed = False
+    executor.futures_queue = deque()
+    executor.rpc_broadcast_mq = SimpleNamespace(enqueue=lambda req: None)
+    executor.response_mqs = [reader]
+
+    # Issue a non-blocking RPC (call_id=1).
+    fut = executor.collective_rpc("big_payload", non_block=True)
+    call_id = executor._next_rpc_id
+    payload = b"A" * 4096  # > max_chunk_bytes (1024), triggers overflow path
+
+    # Intercept local_socket.send_multipart so writer.enqueue() writes the SHM
+    # overflow marker (buf[0] = 1) first while deferring the ZMQ socket send.
+    real_send = writer.local_socket.send_multipart
+    deferred_sends: list[tuple[Any, dict[str, Any]]] = []
+    writer.local_socket.send_multipart = lambda *a, **kw: deferred_sends.append((a, kw))
+    try:
+        writer.enqueue((call_id, WorkerProc.ResponseStatus.SUCCESS, payload))
+    finally:
+        writer.local_socket.send_multipart = real_send
+    assert len(deferred_sends) == 1
+
+    # First poll() consumes the SHM overflow marker via dequeue(timeout=0.0),
+    # hits TimeoutError on local_socket, and must preserve _pending_overflow
+    # so it returns False without losing the pending socket read.
+    assert fut.poll() is False
+    assert reader._pending_overflow is True
+    assert reader.readable() is False
+
+    # Now deliver the deferred overflow payload on local_socket.
+    send_args, send_kwargs = deferred_sends.pop()
+    real_send(*send_args, **send_kwargs)
+
+    deadline = time.monotonic() + 2.0
+    while not fut.poll():
+        assert time.monotonic() < deadline, "Timed out waiting for overflow reply"
+        time.sleep(0.005)
+
+    assert reader._pending_overflow is False
+    assert fut.result() == [payload]
+
+    # Subsequent regular overflow enqueue() also succeeds cleanly.
+    fut2 = executor.collective_rpc("big_payload_2", non_block=True)
+    payload2 = b"B" * 4096
+    writer.enqueue((executor._next_rpc_id, WorkerProc.ResponseStatus.SUCCESS, payload2))
+    deadline = time.monotonic() + 2.0
+    while not fut2.poll():
+        assert time.monotonic() < deadline, "Timed out waiting for second overflow"
+        time.sleep(0.005)
+    assert fut2.result() == [payload2]
+
+
+@pytest.mark.parametrize("enable_fault_tolerance", [False, True])
+def test_collective_rpc_poll_early_raise_vs_ft_drain(
+    enable_fault_tolerance: bool,
+) -> None:
+    """When fault tolerance is disabled, poll() must return True on the first
+    call as soon as cached replies are sufficient for get_response() to raise
+    (e.g. rank 0 returned a fresh failure while rank 1 only had a stale reply
+    queued). When fault tolerance is enabled, poll() must wait to drain all
+    ranks before completing.
+    """
+    worker_mqs: list[deque[Any]] = [deque(), deque()]
+    deferred_rank1: list[Any] = []
+    state = {"fail_rank0": True, "delay_rank1": False}
+
+    class _PollFakeMQ:
+        def __init__(self, rank: int) -> None:
+            self._q = worker_mqs[rank]
+
+        def enqueue(self, item: Any) -> None:
+            self._q.append(item)
+
+        def readable(self) -> bool:
+            return bool(self._q)
+
+        def dequeue(self, timeout: float | None = None) -> Any:
+            if not self._q:
+                raise TimeoutError
+            return self._q.popleft()
+
+    def _make_worker(rank: int) -> Any:
+        wp: Any = WorkerProc.__new__(WorkerProc)
+        wp.rank = rank
+        wp.use_async_scheduling = False
+        wp.worker_response_mq = _PollFakeMQ(rank)
+
+        def rpc_fn(tag: str) -> str:
+            if rank == 0 and state["fail_rank0"]:
+                raise RuntimeError(f"rank 0 failed on {tag}")
+            return f"ok-{rank}-{tag}"
+
+        wp.worker = SimpleNamespace(rpc_fn=rpc_fn)
+        return wp
+
+    workers = [_make_worker(0), _make_worker(1)]
+    response_mqs = [_PollFakeMQ(0), _PollFakeMQ(1)]
+
+    def broadcast_enqueue(rpc_request: Any) -> None:
+        workers[0]._execute_worker_rpc(rpc_request)
+        if state["delay_rank1"]:
+            deferred_rank1.append(rpc_request)
+        else:
+            workers[1]._execute_worker_rpc(rpc_request)
+
+    executor: Any = MultiprocExecutor.__new__(MultiprocExecutor)
+    executor.vllm_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(enable_fault_tolerance=enable_fault_tolerance)
+    )
+    executor.is_failed = False
+    executor.futures_queue = deque()
+    executor.rpc_broadcast_mq = SimpleNamespace(enqueue=broadcast_enqueue)
+    executor.response_mqs = response_mqs
+
+    # 1. Seed a stale reply on rank 1 by failing RPC 1 on rank 0 with FT off.
+    executor.vllm_config.parallel_config.enable_fault_tolerance = False
+    with pytest.raises(RuntimeError, match="rank 0 failed on attempt1"):
+        executor.collective_rpc("rpc_fn", args=("attempt1",))
+    assert len(worker_mqs[0]) == 0
+    assert len(worker_mqs[1]) == 1
+
+    # 2. Configure requested FT mode; retry with rank 0 failing again and rank 1
+    # delayed so rank 1 only has its stale reply from attempt1 in its queue.
+    executor.vllm_config.parallel_config.enable_fault_tolerance = enable_fault_tolerance
+    state["fail_rank0"] = True
+    state["delay_rank1"] = True
+    fut = executor.collective_rpc("rpc_fn", args=("retry2",), non_block=True)
+
+    if not enable_fault_tolerance:
+        # First poll() must return True immediately and surface rank 0's error.
+        assert fut.poll() is True
+        assert fut.done()
+        with pytest.raises(RuntimeError, match="rank 0 failed on retry2"):
+            fut.result()
+        # Rank 1's stale attempt1 reply was drained non-blockingly.
+        assert len(worker_mqs[1]) == 0
+
+        # Deliver rank 1's delayed retry2 reply (now stale for subsequent RPCs)
+        # and verify attempt3 recovers cleanly across both ranks.
+        workers[1]._execute_worker_rpc(deferred_rank1.pop())
+        state["fail_rank0"] = False
+        state["delay_rank1"] = False
+        fut3 = executor.collective_rpc("rpc_fn", args=("attempt3",), non_block=True)
+        assert fut3.poll() is True
+        assert fut3.result() == ["ok-0-attempt3", "ok-1-attempt3"]
+    else:
+        # With FT enabled, poll() drains rank 1's stale reply and waits for
+        # rank 1's fresh reply before raising.
+        assert fut.poll() is False
+        assert not fut.done()
+        assert len(worker_mqs[1]) == 0
+
+        workers[1]._execute_worker_rpc(deferred_rank1.pop())
+        assert fut.poll() is True
+        assert fut.done()
+        with pytest.raises(RuntimeError, match="One or more workers failed"):
+            fut.result()
