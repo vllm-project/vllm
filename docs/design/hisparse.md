@@ -281,8 +281,9 @@ Every prefix hit needs both its host pages and its indexer KV. Without an
 offload tier, a prefix is lost as soon as its indexer blocks are evicted from
 the GPU pool, long before the host pool fills. With
 `hisparse_config.auto_total_host_mem_gib`, vLLM adds an `OffloadingConnector` under prefix
-caching and splits the budget between the HiSparse host pool and the indexer
-tier so that both hold the same tokens.
+caching and splits the budget between the HiSparse host pool and the offload
+tier so that both hold the same tokens. The tier's share counts a page of every
+group it offloads, so on hybrid models it includes the linear-attention state.
 
 An explicit `--kv-transfer-config` is used as written, and `host_pool_gib` on
 `HiSparseConnector` then sizes only the HiSparse host pool. vLLM warns when it
