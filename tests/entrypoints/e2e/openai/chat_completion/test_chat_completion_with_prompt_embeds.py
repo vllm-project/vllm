@@ -63,7 +63,9 @@ def server(server_args, request):
         # Materialize HF embeddings before the server reserves ROCm VRAM.
         request.getfixturevalue("prompt_embeds_b64")
         request.getfixturevalue("aligned_content_and_embeds_b64")
-    with RemoteOpenAIServer(MODEL_NAME, server_args) as remote_server:
+    with RemoteOpenAIServer(
+        MODEL_NAME, server_args, env_dict={"VLLM_BATCH_INVARIANT": "1"}
+    ) as remote_server:
         yield remote_server
 
 
