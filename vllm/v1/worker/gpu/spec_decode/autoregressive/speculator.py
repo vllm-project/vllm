@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import contextlib
 from abc import abstractmethod
-from collections.abc import Iterator
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -14,7 +13,10 @@ from vllm.logger import init_logger
 from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
 from vllm.triton_utils import tl, triton
 from vllm.v1.worker.gpu.attn_utils import build_slot_mappings_by_layer
-from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
+from vllm.v1.worker.gpu.cudagraph_utils import (
+    BatchExecutionDescriptor,
+    capture_while_body,
+)
 from vllm.v1.worker.gpu.dp_utils import DPSyncState, dispatch_cg_and_sync_dp
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 from vllm.v1.worker.gpu.spec_decode.autoregressive.cudagraph_utils import (
@@ -27,24 +29,6 @@ if TYPE_CHECKING:
     from vllm.v1.worker.gpu.sample.sampler import Sampler
 
 logger = init_logger(__name__)
-
-
-@contextlib.contextmanager
-def capture_while_body(pred: torch.Tensor) -> Iterator[None]:
-    """Captures the enclosed work as the body of a CUDA graph WHILE node.
-
-    The body runs while `pred` is true. `pred` is read before the first iteration
-    and after every iteration, so the body must leave it updated.
-    """
-    graph = torch.cuda.CUDAGraph.get_currently_capturing_graph()
-    graph.begin_capture_to_while_node(pred)
-    # PyTorch captures the body on a stream it makes current in C++, which the
-    # current_stream() that vLLM caches does not follow.
-    torch.cuda.set_stream(torch.cuda.current_stream())
-    yield
-    graph.set_conditional_handle_for_current_node(pred)
-    graph.end_capture_to_conditional_node()
-    torch.cuda.set_stream(torch.cuda.current_stream())
 
 
 class AutoRegressiveSpeculator(DraftModelSpeculator):
