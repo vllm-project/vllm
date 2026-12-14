@@ -242,6 +242,7 @@ steps:
   - csrc/fused_deepseek_v4_qnorm_rope_kv_insert_kernel.cu
   - vllm/models/deepseek_v4/common/ops/
   - vllm/models/deepseek_v4/nvidia/
+  - vllm/models/ergo/nvidia/
   - vllm/model_executor/layers/fused_moe/deep_gemm_mega_moe.py
   - vllm/model_executor/layers/fused_moe/prepare_megamoe.py
   - vllm/utils/deep_gemm.py
@@ -959,6 +960,8 @@ steps:
   - vllm/model_executor/layers/fusion/
   - vllm/model_executor/kernels/linear/nvfp4/
   - vllm/model_executor/kernels/linear/mxfp8/flashinfer.py
+  - vllm/model_executor/kernels/linear/fp8/flashinfer.py
+  - vllm/model_executor/kernels/linear/cute_dsl/
   - vllm/model_executor/layers/fused_moe/experts/cutlass_moe.py
   - vllm/model_executor/layers/fused_moe/experts/flashinfer_cutedsl_batched_moe.py
   - vllm/model_executor/layers/fused_moe/experts/flashinfer_cutlass_moe.py
