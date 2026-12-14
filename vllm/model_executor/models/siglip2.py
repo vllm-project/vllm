@@ -63,8 +63,11 @@ class Siglip2ProcessingInfo(SiglipProcessingInfo):
 
     def get_image_size_with_most_features(self) -> ImageSize:
         image_processor = self.get_hf_processor().image_processor
-        size = isqrt(image_processor.max_num_patches) * image_processor.patch_size
-        return ImageSize(width=size, height=size)
+        max_patches = image_processor.max_num_patches
+        patch_size = image_processor.patch_size
+        # Exactly `max_patches` patches, as close to square as possible.
+        h = next(h for h in range(isqrt(max_patches), 0, -1) if max_patches % h == 0)
+        return ImageSize(width=max_patches // h * patch_size, height=h * patch_size)
 
 
 class Siglip2MultiModalProcessor(SiglipMultiModalProcessor):
