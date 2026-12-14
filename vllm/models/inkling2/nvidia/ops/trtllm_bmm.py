@@ -16,6 +16,8 @@ from dataclasses import dataclass
 import regex as re
 import torch
 
+from vllm.platforms import current_platform
+
 from . import use_sm100_kernels
 
 _SOURCE = os.path.join(os.path.dirname(__file__), "trtllm_bmm.cu")
@@ -83,6 +85,15 @@ def configs(nvfp4: bool, tile_n: int) -> dict[str, tuple[int, int]]:
 # Token tile by batch size (tokens up to the first entry): tiles above the
 # mean rows per expert pay off once the routing is skewed.
 _TILES = ((8, 8), (128, 16), (384, 32), (768, 64), (4096, 128), (1 << 31, 256))
+
+
+def _token_tiles(nvfp4: bool) -> tuple[tuple[int, int], ...]:
+    if nvfp4 and current_platform.is_device_capability(100):
+        # (8, 8): disabled for SM100 NVFP4 due to TRT-LLM-gen IMA.
+        return tuple(entry for entry in _TILES if entry[1] != 8)
+    return _TILES
+
+
 # Kernel of each (format, tile) for the gate/up and down projections.
 _KERNELS = {
     (True, 8): ("t128x8x512_s5_et128x8_m128x8x64_c1x1x1_rM_TN_transO_schPd",) * 2,
@@ -228,7 +239,7 @@ def expert_plan(
     """Plan for `tokens` routed to `topk` of all experts, `num_experts`
     of them local, with (N, K) weight `shapes` of the two projections."""
     if tile is None:
-        tile = next(t for max_tokens, t in _TILES if tokens <= max_tokens)
+        tile = next(t for max_tokens, t in _token_tiles(nvfp4) if tokens <= max_tokens)
     # Tiles if the local rows fill as many experts as possible, then pile up.
     rows = tokens * topk
     max_ctas = min(num_experts, rows) + (rows - min(num_experts, rows)) // tile
@@ -271,7 +282,7 @@ def load_kernels(
     shapes = tuple((w.shape[1], w.shape[2] * pack) for w in weights)
     device = weights[0].device
     ones = torch.ones(num_experts, dtype=torch.float32, device=device)
-    for _, tile in _TILES:
+    for _, tile in _token_tiles(nvfp4):
         plan = expert_plan(1, topk, num_experts, nvfp4, shapes, tile)
         tiles = torch.zeros(2 * plan.max_ctas + 2, dtype=torch.int32, device=device)
         for projection, (weight, scale) in enumerate(zip(weights, weight_scales)):
