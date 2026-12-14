@@ -3,6 +3,7 @@
 
 import math
 from collections.abc import Iterable, Mapping, Sequence
+from functools import cached_property
 from typing import Annotated, Any, Literal, Protocol, TypeAlias, TypedDict, cast
 
 import torch
@@ -565,7 +566,6 @@ class LlavaOnevisionForConditionalGeneration(
     nn.Module, SupportsMultiModal, SupportsPP, SupportsEncoderCudaGraph
 ):
     supports_mm_device_do_normalize = True
-    supports_encoder_cudagraph = True
     hf_to_vllm_mapper = WeightsMapper(
         orig_to_new_prefix={
             # mapping for new names in checkpoint saved after transformers v4.52
@@ -625,6 +625,7 @@ class LlavaOnevisionForConditionalGeneration(
     def get_input_modality(self, mm_kwargs: dict[str, object]) -> str:
         return "video" if "pixel_values_videos" in mm_kwargs else "image"
 
+    @cached_property
     def _encoder_tokens_per_tile(self) -> int:
         encoder_info = get_vision_encoder_info(self.config)
         tile_size = encoder_info.get_image_size()
@@ -684,7 +685,7 @@ class LlavaOnevisionForConditionalGeneration(
             max_frames_per_video=_MAX_FRAMES_PER_VIDEO,
             paths={
                 "default": EncoderCudaGraphPathConfig(
-                    min_token_budget=self._encoder_tokens_per_tile(),
+                    min_token_budget=self._encoder_tokens_per_tile,
                 )
             },
         )
@@ -692,7 +693,7 @@ class LlavaOnevisionForConditionalGeneration(
     def get_encoder_cudagraph_budget_range(
         self, vllm_config: VllmConfig
     ) -> tuple[int, int]:
-        min_budget = self._encoder_tokens_per_tile()
+        min_budget = self._encoder_tokens_per_tile
         max_budget = min(
             vllm_config.scheduler_config.max_num_batched_tokens,
             vllm_config.model_config.max_model_len,
@@ -704,7 +705,7 @@ class LlavaOnevisionForConditionalGeneration(
 
         modality = self.get_input_modality(mm_kwargs)
         pixel_items = self._get_pixel_items(mm_kwargs, modality)
-        tokens_per_tile = self._encoder_tokens_per_tile()
+        tokens_per_tile = self._encoder_tokens_per_tile
 
         if modality == "video":
             return [
@@ -788,7 +789,7 @@ class LlavaOnevisionForConditionalGeneration(
 
         del max_batch_size, max_frames_per_batch, axis_keys
         assert path == "default"
-        num_tiles = max(token_budget // self._encoder_tokens_per_tile(), 1)
+        num_tiles = max(token_budget // self._encoder_tokens_per_tile, 1)
         vision_config = self.config.vision_config
         pixel_values = torch.zeros(
             (
@@ -853,7 +854,7 @@ class LlavaOnevisionForConditionalGeneration(
         modality = self.get_input_modality(batch_mm_kwargs)
         pixel_items = self._get_pixel_items(batch_mm_kwargs, modality)
         item_sizes = [int(item.shape[0]) for item in pixel_items]
-        tokens_per_tile = self._encoder_tokens_per_tile()
+        tokens_per_tile = self._encoder_tokens_per_tile
         total_tiles = sum(item_sizes)
 
         output = outputs["default"]

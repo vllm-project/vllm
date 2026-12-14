@@ -1,10 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from types import SimpleNamespace
-
 import pytest
 import torch
+from transformers import LlavaOnevisionConfig, SiglipVisionConfig
 
 from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.model_executor.layers.fusion.mm_input_norm import (
@@ -16,39 +15,29 @@ from vllm.model_executor.models.llava_onevision import (
 )
 from vllm.v1.worker.encoder_cudagraph import EncoderCudaGraphManager
 
+pytestmark = pytest.mark.core_model
+
 
 def _model_stub():
     model = object.__new__(
         LlavaOnevisionForConditionalGeneration  # type: ignore[type-abstract]
     )
-    config = SimpleNamespace(
+    config = LlavaOnevisionConfig(
         image_grid_pinpoints=[
             [384, 384],
             [384, 768],
             [768, 384],
             [768, 768],
         ],
-        spatial_pool_stride=2,
         vision_feature_select_strategy="full",
-        text_config=SimpleNamespace(hidden_size=64),
-        vision_config=SimpleNamespace(image_size=384, patch_size=14),
+        vision_config=SiglipVisionConfig(image_size=384, patch_size=14),
     )
     object.__setattr__(model, "config", config)
     object.__setattr__(model, "input_norm", IdentityInputNorm())
     return model
 
 
-def _patch_encoder_tokens(monkeypatch):
-    monkeypatch.setattr(
-        LlavaOnevisionForConditionalGeneration,
-        "_encoder_tokens_per_tile",
-        lambda self: 729,
-        raising=False,
-    )
-
-
-def test_llava_onevision_image_item_specs(monkeypatch):
-    _patch_encoder_tokens(monkeypatch)
+def test_llava_onevision_image_item_specs():
     model = _model_stub()
     pixels = [
         torch.empty(2, 3, 384, 384),
@@ -68,8 +57,7 @@ def test_llava_onevision_image_item_specs(monkeypatch):
     ]
 
 
-def test_llava_onevision_video_item_specs(monkeypatch):
-    _patch_encoder_tokens(monkeypatch)
+def test_llava_onevision_video_item_specs():
     model = _model_stub()
     pixels = [torch.empty(4, 3, 384, 384), torch.empty(2, 3, 384, 384)]
     specs = model.get_encoder_cudagraph_item_specs({"pixel_values_videos": pixels})
@@ -83,7 +71,7 @@ def test_llava_onevision_video_item_specs(monkeypatch):
     ]
 
 
-def test_llava_onevision_graph_forward_flattens_projected_tokens(monkeypatch):
+def test_llava_onevision_graph_forward_flattens_projected_tokens():
     model = _model_stub()
     object.__setattr__(model, "vision_tower", object())
     object.__setattr__(
@@ -106,11 +94,6 @@ def test_llava_onevision_capture_buffer_matches_replay_input(device_normalize):
         with set_current_vllm_config(VllmConfig()):
             input_norm = FusedMMInputNorm([0.5] * 3, [0.5] * 3, 1 / 255, layout="bchw")
         object.__setattr__(model, "input_norm", input_norm)
-    object.__setattr__(
-        model,
-        "_encoder_tokens_per_tile",
-        lambda: 729,
-    )
     capture = model.prepare_encoder_cudagraph_capture_inputs(
         token_budget=3 * 729,
         max_batch_size=8,
@@ -129,7 +112,6 @@ def test_llava_onevision_image_postprocess_matches_eager_merge():
     hidden_size = 2
     image_newline = torch.tensor([1000.0, 2000.0])
     object.__setattr__(model, "image_newline", image_newline)
-    object.__setattr__(model, "_encoder_tokens_per_tile", lambda: 729)
     raw_tiles = torch.arange(2 * 729 * hidden_size, dtype=torch.float32)
     raw_tiles = raw_tiles.reshape(2, 729, hidden_size)
     image_size = torch.tensor([384, 384])
@@ -158,7 +140,6 @@ def test_llava_onevision_video_postprocess_matches_eager_path():
     hidden_size = 2
     image_newline = torch.tensor([1000.0, 2000.0])
     object.__setattr__(model, "image_newline", image_newline)
-    object.__setattr__(model, "_encoder_tokens_per_tile", lambda: 729)
     raw_frames = torch.arange(4 * 729 * hidden_size, dtype=torch.float32)
     raw_frames = raw_frames.reshape(4, 729, hidden_size)
     pooled = model.apply_pooling(raw_frames)
@@ -202,8 +183,7 @@ def test_llava_onevision_image_token_count_matches_eager_merge(height, width):
 
 
 @pytest.mark.parametrize("max_budget", [5120, 8192])
-def test_llava_onevision_fixed_tile_budgets_match_capture(monkeypatch, max_budget):
-    _patch_encoder_tokens(monkeypatch)
+def test_llava_onevision_fixed_tile_budgets_match_capture(max_budget):
     model = _model_stub()
     config = model.get_encoder_cudagraph_config()
     assert config.capture_axes == ()
@@ -231,8 +211,7 @@ def test_llava_onevision_fixed_tile_budgets_match_capture(monkeypatch, max_budge
         assert replay.values["pixel_values"].shape == pixels.shape
 
 
-def test_llava_onevision_missing_image_sizes_matches_eager_merge(monkeypatch):
-    _patch_encoder_tokens(monkeypatch)
+def test_llava_onevision_missing_image_sizes_matches_eager_merge():
     model = _model_stub()
     hidden_size = 2
     image_newline = torch.zeros(hidden_size)
