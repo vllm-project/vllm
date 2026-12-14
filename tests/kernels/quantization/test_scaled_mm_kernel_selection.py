@@ -318,15 +318,14 @@ def test_aiter_int8_per_tensor_weight_selection_and_loading(
     ids=["fbgemm", "modelopt", "online_reload"],
 )
 @pytest.mark.parametrize(
-    "target_kernel_name",
+    ("target_kernel_name", "k_in"),
     [
-        "AiterHipbMMPerTokenFp8LinearKernel",
-        "AiterPreshuffledPerTokenFp8LinearKernel",
-        "AiterPerTokenFp8LinearKernel",
+        pytest.param("AiterHipbMMPerTokenFp8LinearKernel", 128, id="hipb_mm"),
+        pytest.param("AiterHipbMMPerTokenFp8LinearKernel", 144, id="hipb_mm-k144"),
+        pytest.param("AiterPreshuffledPerTokenFp8LinearKernel", 128, id="preshuffled"),
+        pytest.param("AiterPerTokenFp8LinearKernel", 128, id="per_token"),
     ],
-    ids=["hipb_mm", "preshuffled", "per_token"],
 )
-@pytest.mark.parametrize("k_in", [128, 144], ids=["k128", "k144"])
 def test_fbgemm_and_modelopt_fp8_select_aiter_ptpc_kernels_and_canonicalize_scales(
     scheme_kind: str,
     target_kernel_name: str,
@@ -365,8 +364,6 @@ def test_fbgemm_and_modelopt_fp8_select_aiter_ptpc_kernels_and_canonicalize_scal
 
     target_kernel = getattr(aiter_mod, target_kernel_name)
     is_hipb_mm = target_kernel is aiter_mod.AiterHipbMMPerTokenFp8LinearKernel
-    if k_in % 64 and not is_hipb_mm:
-        pytest.skip("only hipb_mm pads K")
     device = torch.device("cuda")
     n_out = 128
 

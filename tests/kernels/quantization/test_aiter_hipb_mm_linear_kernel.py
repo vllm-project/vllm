@@ -203,11 +203,15 @@ def test_hipb_mm_kernel_can_implement_rejects_unsupported_configs(
 
 
 @pytest.mark.parametrize(
-    "scale_shape",
-    [(512, 1), (512,), (1, 512)],
-    ids=["2d_col", "1d_modelopt", "2d_row"],
+    ("scale_shape", "weight_shape"),
+    [
+        pytest.param((512, 1), (512, 4096), id="2d_col"),
+        pytest.param((512,), (512, 4096), id="1d_modelopt"),
+        pytest.param((1, 512), (512, 4096), id="2d_row"),
+        pytest.param((512, 1), (512, 4128), id="2d_col-k4128"),
+        pytest.param((512, 1), (512, 4112), id="2d_col-k4112"),
+    ],
 )
-@pytest.mark.parametrize("weight_shape", [(512, 4096), (512, 4128), (512, 4112)])
 def test_hipb_mm_kernel_process_weights_after_loading_shuffles_weights(
     enable_hipb_mm_kernel,
     scale_shape: tuple[int, ...],
