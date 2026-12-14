@@ -79,7 +79,7 @@ def test_audio_prompt():
     processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
     tokenizer = processor.info.get_tokenizer()
     audio_token_id = processor.info.get_hf_config().audio_token_id
-    # 31 s: two 30 s segments, 32 stamps
+    # 31 s: two 30 s segments, one stamp per started second (0 to 30)
     audio = random_audio(np.random.RandomState(0), 31 * 16000, 31 * 16000 + 1, 16000)
     mm_items = processor.info.parse_mm_data({"audio": [audio]})
     prompt = tokenizer.encode("<|audio_start|><|audio_pad|><|audio_end|>")
@@ -88,7 +88,7 @@ def test_audio_prompt():
     assert ids.count(audio_token_id) == 600
     text = tokenizer.decode(ids)
     assert text.startswith("<|audio_start|><0.0 seconds><|audio_pad|>")
-    assert "<31.0 seconds>" in text and "<32.0 seconds>" not in text
+    assert "<30.0 seconds>" in text and "<31.0 seconds>" not in text
     assert text.endswith("<|audio_pad|><|audio_end|>")
     (placeholder,) = out["mm_placeholders"]["audio"]
     assert placeholder.get_num_embeds() == 600
