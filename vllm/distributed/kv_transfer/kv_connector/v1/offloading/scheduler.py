@@ -62,6 +62,7 @@ from vllm.v1.kv_offload.base import (
     StepEndContext,
     StepResult,
     StoreTrigger,
+    TierFilter,
 )
 from vllm.v1.kv_offload.config import OffloadAccessMode
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
@@ -72,6 +73,8 @@ logger = init_logger(__name__)
 
 # A cache reset fence held this long is reported once.
 _RESET_FENCE_WARN_S = 60
+# Admits no secondary tier, so a load reads only primary-tier chunks.
+_PRIMARY_ONLY = TierFilter(matchers=())
 
 _STORE_HANDLER_CLASSES: dict[StoreTrigger, type[StoreTriggerHandler]] = {
     cls.trigger: cls for cls in (OnComputeStoreHandler, OnPreemptionStoreHandler)
@@ -80,8 +83,11 @@ _STORE_HANDLER_CLASSES: dict[StoreTrigger, type[StoreTriggerHandler]] = {
 
 @dataclass(slots=True)
 class _LookupProbe:
-    """What one lookup walk learned beyond the hit count."""
+    """One lookup walk: the tiers it may read, and what it learned beyond the
+    hit count."""
 
+    # None reads every tier the request allows.
+    load_tier_filter: TierFilter | None = None
     # Keys the walk saw readable.
     readable_keys: set[OffloadKey] = field(default_factory=set)
     # Leading readable chunks of the last full-attention scan.
@@ -578,7 +584,7 @@ class OffloadingConnectorScheduler:
             state.lookup_hit_end_chunk_idx = 0
 
         full_attention_hit_boundary: int | None = None
-        req_context = req_status.make_req_context()
+        req_context = req_status.make_req_context(probe.load_tier_filter)
         while lookup_groups:
             looked_up_sliding_window: bool = False
             full_attention_deferred = False
@@ -857,7 +863,7 @@ class OffloadingConnectorScheduler:
                 if group_state.lookup_hit_end_chunk_idx <= bridge_chunk_idx:
                     unconfirmed_bridge_keys.append((group_config, key))
             if unconfirmed_bridge_keys:
-                req_context = req_status.make_req_context()
+                req_context = req_status.make_req_context(probe.load_tier_filter)
                 for group_config, key in unconfirmed_bridge_keys:
                     result = self.manager.lookup(key, req_context)
                     if result is LookupResult.MISS:
@@ -910,7 +916,7 @@ class OffloadingConnectorScheduler:
         another request is still loading a required key or bridge chunk.
         """
         req = req_status.req
-        req_context = req_status.make_req_context()
+        req_context = req_status.make_req_context(probe.load_tier_filter)
         pending = bridge_pending
         for group_config in self.config.kv_group_configs:
             key = req_status.register_boundary_key(group_config.group_idx, boundary)
@@ -1026,7 +1032,6 @@ class OffloadingConnectorScheduler:
         req_status.num_locally_computed_tokens = num_computed_tokens
 
         num_hit_tokens: int | None
-        probe = _LookupProbe()
         if (
             request.skip_reading_external_kv
             or req_status.load_failed
@@ -1039,9 +1044,9 @@ class OffloadingConnectorScheduler:
             num_hit_tokens = 0
         else:
             lookup_start = time.monotonic()
-            num_hit_tokens = self._lookup(req_status, max_num_new_tokens, probe=probe)
-            if num_hit_tokens:
-                num_hit_tokens = self._commit_load(req_status, num_hit_tokens, probe)
+            num_hit_tokens = self._plan_load(
+                req_status, max_num_new_tokens, _LookupProbe()
+            )
             self._connector_stats.observe_histogram(
                 _ConnectorMetricName.LOOKUP_SYNC_DELAY,
                 time.monotonic() - lookup_start,
@@ -1067,16 +1072,34 @@ class OffloadingConnectorScheduler:
             req_status.load_sources = {}
         req_status.partial_tail_boundary = None
 
+    def _plan_load(
+        self,
+        req_status: RequestOffloadState,
+        max_num_new_tokens: int | None,
+        probe: _LookupProbe,
+    ) -> int | None:
+        """Walk the request's offloaded chunks and commit the keys a load of
+        the hit reads. Returns the hit count, None to defer, or 0."""
+        num_hit_tokens = self._lookup(req_status, max_num_new_tokens, probe=probe)
+        if num_hit_tokens:
+            num_hit_tokens = self._commit_load(
+                req_status, num_hit_tokens, max_num_new_tokens, probe
+            )
+        return num_hit_tokens
+
     def _commit_load(
         self,
         req_status: RequestOffloadState,
         num_hit_tokens: int,
+        max_num_new_tokens: int | None,
         probe: _LookupProbe,
     ) -> int | None:
         """Commit the keys the load will read.
 
         Returns the hit count once the committed set is readable, None while
-        pending, and 0 if the set cannot be committed.
+        pending, and 0 if the set cannot be committed. A refused set is
+        planned again from the chunks already in the primary tier, whose
+        commit needs no promotion.
         """
         num_cached_tokens = req_status.num_locally_computed_tokens + num_hit_tokens
         keys = self._keys_to_commit(req_status, num_cached_tokens)
@@ -1085,7 +1108,19 @@ class OffloadingConnectorScheduler:
             return 0
 
         # Commit to the keys this load reads; None means they cannot all be served.
-        sources = self.manager.commit_hits(keys, req_status.make_req_context())
+        sources = self.manager.commit_hits(
+            keys, req_status.make_req_context(probe.load_tier_filter)
+        )
+        if sources is None and probe.load_tier_filter is not _PRIMARY_ONLY:
+            logger.debug(
+                "Offloading manager refused to commit %d keys for %s; "
+                "planning a load from the primary tier only",
+                len(keys),
+                req_status.req.request_id,
+            )
+            return self._plan_load(
+                req_status, max_num_new_tokens, _LookupProbe(_PRIMARY_ONLY)
+            )
         if sources is None:
             logger.debug(
                 "Offloading manager refused to commit %d keys for %s; "

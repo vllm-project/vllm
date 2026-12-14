@@ -158,15 +158,7 @@ def _run(layout, prompt_chunks, expected_hit_tokens):
             )
 
         assert request.is_finished(), f"not finished within {MAX_STEPS} steps"
-        assert hit is not None
-        multi_group = len(kv_cache_config.kv_cache_groups) > 1
-        if multi_group and prompt_chunks > CAPACITY_CHUNKS:
-            # The connector cannot yet shrink a multi-group promotion set:
-            # joint demand over the capacity collapses the walk to zero.
-            # Assert against expected_hit_tokens when it can.
-            assert hit == 0
-        else:
-            assert hit == expected_hit_tokens
+        assert hit == expected_hit_tokens
     finally:
         scheduler.shutdown()
 
@@ -178,17 +170,14 @@ def _run(layout, prompt_chunks, expected_hit_tokens):
         ("full", 8, 32),
         ("full/full", 4, 16),
         ("full/swa2", 8, 32),
-        # Single-group overload shrinks to the CPU tier capacity
-        # (12 chunks * 4 tokens).
-        ("full", 13, 48),
-        ("full", 16, 48),
-        # Multi-group overload shrinks to the largest boundary whose
-        # jointly minimal set (per-group prefix + sliding window) fits
-        # the 12 chunks.
-        ("full/full", 16, 24),  # 6 + 6 chunks
-        ("full/full8", 16, 32),  # 8 + 4 chunks
-        ("full/swa2", 16, 40),  # 10 + 2 chunks
-        ("full/swa3", 16, 36),  # 9 + 3 chunks
+        # Demand over the CPU tier capacity is refused whole, and nothing is
+        # resident to load instead.
+        ("full", 13, 0),
+        ("full", 16, 0),
+        ("full/full", 16, 0),
+        ("full/full8", 16, 0),
+        ("full/swa2", 16, 0),
+        ("full/swa3", 16, 0),
     ],
 )
 def test_tiering_promotion_shrink(layout, prompt_chunks, expected_hit_tokens):

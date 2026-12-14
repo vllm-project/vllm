@@ -2283,6 +2283,43 @@ def test_commit_refusal_prefills_without_preparing_a_load():
 
 
 @pytest.mark.cpu_test
+def test_refused_commit_loads_the_primary_tier_hit():
+    """A commit the manager refuses, for lack of room to promote its
+    secondary-tier chunks, is planned again from primary-tier chunks only."""
+    scheduler = _make_partial_tail_scheduler()
+    request, req_status = _make_anchored_partial_tail_request(
+        scheduler, {}, num_tokens=46
+    )
+    resident = _resident_lookup({0: {b"h3", b"h6"}, 1: {b"h6"}})
+    secondary = _resident_lookup({0: {b"h7", b"h10"}, 1: {b"h10"}})
+
+    def lookup(key, req_context):
+        if resident(key, req_context) is LookupResult.HIT:
+            return LookupResult.HIT
+        if not req_context.load_tier_filter.allows(None, None):
+            return LookupResult.MISS
+        if secondary(key, req_context) is LookupResult.HIT:
+            return LookupResult.HIT_PENDING
+        return LookupResult.MISS
+
+    def commit_hits(keys, req_context):
+        if any(resident(key, req_context) is not LookupResult.HIT for key in keys):
+            return None
+        return dict.fromkeys(keys, CacheHitSource.HOST)
+
+    manager = scheduler.manager
+    _as_mock(manager.lookup).side_effect = lookup
+    commit = _as_mock(manager.commit_hits)
+    commit.side_effect = commit_hits
+
+    assert scheduler.get_num_new_matched_tokens(request, 0)[0] == 28
+    refused, accepted = commit.call_args_list
+    assert refused.args[1].load_tier_filter is TierFilter.ALL
+    assert accepted.args[1].load_tier_filter == TierFilter(matchers=())
+    assert set(req_status.load_sources) == set(accepted.args[0])
+
+
+@pytest.mark.cpu_test
 def test_committed_set_must_be_readable_before_the_hit_is_reported():
     """A committed key the walk saw pending defers the request without any
     extra lookup; the next walk that sees the set readable loads it."""
