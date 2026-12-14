@@ -458,7 +458,7 @@ def test_replicas_save_the_same_block_checksums():
             tp_size=4,
             uniform_kv_heads=2,
         )
-        checksums = worker.init_block_checksums([0])
+        checksums = worker.init_block_checksums()
         worker.save_block_checksums([(0, 0, [3, 1], [b"block0hash", b"block1hash"])])
         saved.append(checksums.cpu())
 
@@ -907,6 +907,26 @@ def test_recv_checksummed_only_when_its_load_finishes():
 
     worker.bind(None)
     assert worker.post_forward(_results("b", "c"), set()) is None
+
+
+@_NEEDS_TRITON
+def test_delayed_store_load_and_pd_load_in_one_step():
+    """The same group can have store tags and P/D replica columns in one step."""
+    worker = _worker(_config(_group(_spec(2))), {_name(0): _cache(_LOGICAL)})
+    worker.init_block_checksums()
+    worker.save_block_checksums([(0, 1, [1], [b"abcdefgh"])])
+    stored = KVChecksumBlocks(num_tokens=32, groups={0: (1, [1])}, offloaded=True)
+    worker.bind(KVChecksumScheduled(reqs_to_recv={"store": stored}))
+    assert worker.post_forward(_results(), set()) is None
+
+    worker.bind(KVChecksumScheduled(reqs_to_recv={"pd": BLOCKS}))
+    record = _finish(worker.post_forward(_results("pd", "store"), set()))
+    tag = int.from_bytes(b"abcdefgh", "little") ^ record.fingerprints[0]
+    np.testing.assert_array_equal(record.checksums["store"][0].values, [tag])
+    np.testing.assert_array_equal(
+        record.checksums["pd"][0].values[:, 0], _reference({0: _LOGICAL})
+    )
+    assert worker.post_forward(_results("store"), set()) is None
 
 
 @_NEEDS_TRITON

@@ -6,7 +6,6 @@
 """Scheduler-side logic for MooncakeStoreConnector."""
 
 from collections.abc import Sequence
-from concurrent.futures import Future
 
 from vllm.config import VllmConfig
 from vllm.distributed.kv_transfer.kv_checksum.checksum import kv_checksum_enabled
@@ -44,17 +43,6 @@ from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request, RequestStatus
 
 logger = init_logger(__name__)
-
-
-def _log_remove_failure(future: Future[bool]) -> None:
-    if future.cancelled():
-        return
-    if future.exception() is not None or not future.result():
-        logger.warning(
-            "Mooncake store blocks that failed their KV checksums may not all be "
-            "removed: %s",
-            future.exception() or "the worker could not remove every key",
-        )
 
 
 def _partial_tail_non_mamba_puts(
@@ -848,35 +836,27 @@ class MooncakeStoreScheduler:
         """
         return bool(self._pinned_saves)
 
-    def on_kv_checksum_failure(
+    def on_kv_checksum_mismatch(
         self, request: Request, mismatches: dict[int, list[int]]
     ) -> None:
-        """Remove the stored blocks whose loaded KV failed its checksums, on
-        every rank, so that no request loads them again."""
-        group_ids: list[int] = []
-        block_hashes = []
-        for kv_cache_group_id, positions in mismatches.items():
-            group_id = self._store_group_id_by_kv_cache_group_id.get(kv_cache_group_id)
-            if group_id is None:
-                continue
-            group = self.kv_cache_config.kv_cache_groups[kv_cache_group_id]
-            for position in positions:
-                # The block is keyed by the hash at its end.
-                index = (position + 1) * group.block_size // self._hash_block_size - 1
-                if index < len(request.block_hashes):
-                    group_ids.append(group_id)
-                    block_hashes.append(request.block_hashes[index])
-        if not block_hashes:
-            return
-        logger.warning(
-            "Removing %d Mooncake store blocks of request %s that failed their "
-            "KV checksums.",
-            len(block_hashes),
-            request.request_id,
-        )
-        self.client.remove(group_ids, block_hashes).add_done_callback(
-            _log_remove_failure
-        )
+        """Best-effort eviction of corrupt blocks from every rank."""
+        blocks = [
+            (
+                self._store_group_id_by_kv_cache_group_id[group_id],
+                request.block_hashes[i],
+            )
+            for group_id, positions in mismatches.items()
+            if group_id in self._store_group_id_by_kv_cache_group_id
+            for i in positions
+        ]
+        if blocks:
+            logger.warning(
+                "Removing %d Mooncake store blocks of request %s that failed their "
+                "KV checksums.",
+                len(blocks),
+                request.request_id,
+            )
+            self.client.remove(blocks)
 
     def reset_store(self) -> bool:
         """Trigger a global `remove_all(force=True)` on the Mooncake master.

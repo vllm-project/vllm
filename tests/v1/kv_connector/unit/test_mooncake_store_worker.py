@@ -2,13 +2,13 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import contextlib
-import ctypes
 import itertools
 import json
 import logging
 import math
 import queue
 import sys
+import tempfile
 import threading
 import types
 from collections import Counter
@@ -24,6 +24,7 @@ from transformers import OPTConfig
 
 from tests.v1.attention.utils import dense_kv_cache_views
 from tests.v1.core.utils import create_requests, create_scheduler, mock_kv
+from tests.v1.kv_connector.unit import test_kv_checksum as checksum
 from tests.v1.kv_connector.unit.offloading_connector.utils import (
     circular_buffer_layer,
     make_kv_cache_group,
@@ -42,6 +43,8 @@ from tests.v1.kv_connector.unit.utils import (
 )
 from vllm.distributed import mooncake_store
 from vllm.distributed.kv_events import KVEventAggregator
+from vllm.distributed.kv_transfer.kv_checksum.checksum import KVChecksumBlocks
+from vllm.distributed.kv_transfer.kv_checksum.worker import _group_fingerprint
 from vllm.distributed.kv_transfer.kv_connector.utils import KVOutputAggregator
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake import (
     transfer_engine_registry,
@@ -7416,25 +7419,107 @@ def test_remove_blocks_removes_the_stored_keys_by_force(monkeypatch):
     """With KV checksums, blocks are removed under the keys they are stored
     under (namespaced apart from values without checksums), even while
     leased; a key a rank never stored is not a failure."""
+
+def checksum_store(monkeypatch):
     store = MagicMock()
-    store.setup.return_value = 0
+    store.setup.return_value = store.register_buffer.return_value = 0
     _install_fake_mooncake(monkeypatch, store)
-    _patch_worker_runtime(monkeypatch)
     monkeypatch.setattr(
-        worker.MooncakeStoreConfig,
-        "load_from_config",
-        staticmethod(lambda: _make_config()),
+        worker.MooncakeStoreConfig, "load_from_config", staticmethod(_make_config)
     )
-    vllm_config = _make_vllm_config()
-    vllm_config.kv_transfer_config.enable_kv_checksum = True
-    store_worker = worker.MooncakeStoreWorker(vllm_config, _make_kv_cache_config())
-    block_hash = BlockHash(b"\x01\x02")
+    config = _make_vllm_config()
+    config.kv_transfer_config.enable_kv_checksum = True
+    kv_config = as_single_stage(checksum._config(checksum._group(checksum._spec(2))))
+    with monkeypatch.context() as runtime:
+        _patch_worker_runtime(runtime)
+        store_worker = worker.MooncakeStoreWorker(config, kv_config)
+    return store_worker, config, kv_config
+
+
+@pytest.mark.cpu_test
+def test_store_block_descriptors_include_the_matching_checksum(checksum_store):
+    store_worker, _, kv_config = checksum_store
+    # A draft-only stage needs no GPU checksum kernels.
+    cache = torch.zeros(checksum.NUM_BLOCKS, 2, 16, 16, dtype=torch.bfloat16)
+    caches = {checksum._name(0): cache}
+    checker = checksum._worker(kv_config, caches, draft_layers=caches)
+    store_worker.set_kv_checksum_worker(checker)
+    _register_with_mocked_threads(store_worker, caches)
+    checksums = checker.init_block_checksums()
+    store_worker.store.register_buffer.assert_any_call(
+        checksums.data_ptr(), checksums.nbytes
+    )
+    layout = store_worker.token_dbs[0].store_layout
+    addrs, sizes, _ = layout.prepare_values([(0, 16), (16, 32)], [3, 1], [0, 0])
+    assert addrs == [[cache[i].data_ptr(), checksums[i].data_ptr()] for i in (3, 1)]
+    assert sizes == [[cache[0].nbytes, 8]] * 2
+
+
+@checksum._NEEDS_TRITON
+def test_store_saves_checksummed_blocks_after_the_previous_chunk(checksum_store):
+    store_worker, _, kv_config = checksum_store
+    kv = checksum._logical_kv(heads=2)
+    caches = {checksum._name(0): checksum._cache(kv)}
+    checker = checksum._worker(kv_config, caches)
+    store_worker.set_kv_checksum_worker(checker)
+    _register_with_mocked_threads(store_worker, caches)
+    meta = worker.MooncakeStoreConnectorMetadata(set(), set())
+    req = ReqMeta(
+        req_id="req",
+        token_len_chunk=48,
+        block_ids=([1, 2, 3],),
+        block_hashes=_hashes(b"h0", b"h1", b"h2"),
+        can_save=True,
+        token_ids_start=16,
+    )
+    meta.add_request(req)
+    store_worker.wait_for_save(meta)
+    assert req.current_event is not None
+    req.current_event.synchronize()
+    blocks = KVChecksumBlocks(num_tokens=48, groups={0: (1, [2, 3])})
+    values = checksum._reference({0: kv}, blocks)
+    fingerprint = _group_fingerprint(kv_config.kv_cache_groups[0], tp_size=1)
+    expected = [
+        int(value) ^ fingerprint ^ int.from_bytes(h, "little")
+        for value, h in zip(values, (b"h1", b"h2"), strict=True)
+    ]
+    saved = checker.init_block_checksums().cpu().view(torch.uint64)
+    assert saved.tolist() == [0, 0, *expected, 0, 0]
+
+
+@pytest.mark.cpu_test
+def test_lookup_server_survives_failed_removal(monkeypatch, checksum_store):
+    store_worker, config, _ = checksum_store
+    store = store_worker.store
+    block_hash = BlockHash(b"abc")
     key = store_worker.token_dbs[0].store_layout.key_for(0, block_hash)
-    assert "@kv_checksums" in key
-
-    store.batch_remove.return_value = [-704]
-    assert store_worker.remove_blocks([0], [block_hash])
-    store.batch_remove.assert_called_once_with([key], force=True)
-
-    store.batch_remove.return_value = [-706]
-    assert not store_worker.remove_blocks([0], [block_hash])
+    assert (
+        "@store_format:rank_local_tp1_layout_LBHNC@kv_checksums_v1@block_size:16@"
+        in key
+    )
+    # IPC socket paths are limited to ~100 characters.
+    with tempfile.TemporaryDirectory(dir="/tmp") as directory:
+        monkeypatch.setenv("VLLM_RPC_BASE_PATH", directory)
+        monkeypatch.setattr(worker.socket, "gethostname", lambda: "host")
+        server = worker.LookupKeyServer(store_worker, config)
+        client = worker.LookupKeyClient(config)
+        try:
+            assert not client.remove([(-1, block_hash)]).result(timeout=10)
+            store.batch_remove.assert_not_called()
+            store.batch_remove.side_effect = [
+                RuntimeError(),
+                [],
+                [0, 0],
+                [-706],
+                [-704],
+                [0],
+            ]
+            for expected in (False, False, False, False, True, True):
+                assert client.remove([(0, block_hash)]).result(timeout=10) is expected
+            store.batch_remove.assert_called_with([key], force=True)
+        finally:
+            store.remove_all.side_effect = lambda **_: setattr(server, "running", False)
+            client.reset()
+            server.thread.join(timeout=10)
+            client.close()
+            server.close()

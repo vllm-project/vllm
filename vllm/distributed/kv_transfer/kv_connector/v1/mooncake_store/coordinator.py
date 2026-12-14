@@ -382,22 +382,19 @@ def offloads_kv_checksums(
     vllm_config: "VllmConfig",
     kv_cache_config: KVCacheConfig,
 ) -> bool:
-    """Whether each block's KV checksum is stored with its KV: KV checksums
-    are enabled, the store keeps each rank's KV under rank-local keys, every
-    key holds one whole full-attention block, and the KV cache is not in a
-    custom memory pool (which the checksums are not allocated from)."""
+    """One whole block per rank-local key and a single pool of block IDs."""
     assert vllm_config.kv_transfer_config is not None
     extra_config = vllm_config.kv_transfer_config.kv_connector_extra_config
     return (
         kv_checksum_enabled(vllm_config)
-        and kv_cache_config.hisparse_host_num_blocks is None
+        and not any(kv_cache_config.block_pool_ids)
         and extra_config.get("enable_store_tp_lcm") is not True
         and extra_config.get("store_tp_size") is None
         and extra_config.get("store_pp_size") is None
         and not extra_config.get("custom_mem_pool")
         and not coord.enable_partial_hash_hits
         and all(
-            issubclass(group.manager_config.manager_cls, FullAttentionManager)
+            group.manager_config.manager_cls is FullAttentionManager
             and group.block_size == coord.hash_block_size
             for group in coord.kv_cache_groups
         )

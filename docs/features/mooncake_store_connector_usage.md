@@ -428,16 +428,28 @@ Strict isolation requires a Mooncake master started with `--enable_multi_tenants
 
 ### KV Checksums
 
-With `"enable_kv_checksum": true` in `--kv-transfer-config`, each stored block carries a checksum of its KV, bound to the block's hash, and KV loaded back from the store is checked against it: corrupted KV fails the check, and so does a value that belongs to another block. A load that fails the check is a KV load failure, handled per `kv_load_failure_policy`, and the failing blocks are removed from the store so that later requests do not load them again.
+Set `"enable_kv_checksum": true` in `--kv-transfer-config` to verify KV loaded from Mooncake Store.
+With `MultiConnector`, set it on the parent. The connector that supplies the hit determines how vLLM verifies the load.
 
-This requires:
+For [prefill/decode transfers](disagg_prefill.md#kv-cache-checksums), vLLM combines
+checksums across ranks to cover all layers and KV heads in each cache group.
+For Mooncake Store offload, each rank stores an eight-byte checksum per block.
+It covers the local layers and KV heads and binds the block to its prefix hash
+and layer fingerprint. On load, vLLM checks each rank separately.
 
-- rank-local keys: neither `store_tp_size` nor `enable_store_tp_lcm` set,
-- full-attention models only,
-- a hash block size equal to the block size,
-- no `custom_mem_pool` and no HiSparse.
+**Cold start.** Blocks with checksums use separate keys that include
+`@kv_checksums_v1`, TP size, KV layout, and block size.
+When you enable checksums, vLLM cannot reuse entries written without them.
+Cache misses can increase prefill latency until writers save the requested
+prefixes with checksums. vLLM verifies every block it loads under the new keys,
+including the first.
 
-Otherwise vLLM logs a warning at startup and loads from the store are not checked. Values stored with checksums use separate keys, so blocks stored before enabling checksums are not reused.
+If the KV differs, the block belongs to another prefix, or a worker's checksum report is incomplete, vLLM handles the load according to `kv_load_failure_policy`.
+For confirmed mismatches, vLLM also requests asynchronous removal of the affected keys on every rank. Removal is best effort.
+
+Store verification requires full-attention blocks, a matching hash block size, and rank-local keys.
+It is unavailable with partial hash hits, `store_tp_size`, `enable_store_tp_lcm`, `store_pp_size`, `custom_mem_pool`, or HiSparse.
+For unsupported store layouts, vLLM logs a warning at startup and leaves store loads unchecked.
 
 ## Environment Variables
 

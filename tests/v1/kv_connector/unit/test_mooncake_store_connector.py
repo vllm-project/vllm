@@ -1,17 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-import tempfile
 import threading
 import time
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
 
+import msgspec
 import pytest
 import torch
 import zmq
 
+from tests.v1.core.utils import create_requests
 from tests.v1.kv_connector.unit.offloading_connector.utils import (
     circular_buffer_layer,
     make_kv_cache_group,
@@ -1200,8 +1201,8 @@ def test_get_num_new_matched_tokens_async_defers_then_reports():
 
 def test_protocol_tags_are_distinct_and_non_empty():
     """Protocol tags must be unique and non-empty to avoid collision."""
-    tags = {protocol.LOOKUP_MSG, protocol.RESET_MSG}
-    assert len(tags) == 2
+    tags = {protocol.LOOKUP_MSG, protocol.RESET_MSG, protocol.REMOVE_MSG}
+    assert len(tags) == 3
     for tag in tags:
         assert isinstance(tag, bytes)
         assert len(tag) > 0
@@ -1813,80 +1814,49 @@ def test_reset_running_requests_resumes_in_reporting_step():
     assert meta.can_save
 
 
+@pytest.mark.cpu_test
 def test_scheduler_removes_blocks_that_failed_kv_checksums():
-    """With KV checksums, a load that fails its check has the mismatching
-    blocks removed from the store, keyed by the hash at each block's end;
-    one that could not be checked removes nothing."""
+    """Send only mismatched hashes, translating engine groups to Store groups."""
     vllm_config = _make_vllm_config()
     vllm_config.kv_transfer_config.enable_kv_checksum = True
-    kv_cache_config = _make_kv_cache_config()
-
+    kv_config = _make_kv_cache_config()
+    ring = circular_buffer_layer(
+        block_size=16, num_kv_heads=1, head_size=64, dtype=torch.float16
+    )
+    kv_config.kv_cache_groups.insert(0, make_kv_cache_group(["ring"], ring))
+    (request,) = create_requests(1, num_tokens=48)
     with (
         set_current_vllm_config(vllm_config),
-        patch(
-            "vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store."
-            "scheduler.LookupKeyClient"
-        ) as mock_client_cls,
+        patch.object(worker, "make_zmq_socket") as socket,
     ):
         conn = mooncake_store_connector.MooncakeStoreConnector(
-            vllm_config, KVConnectorRole.SCHEDULER, kv_cache_config
+            vllm_config, KVConnectorRole.SCHEDULER, kv_config
         )
-    request = MagicMock(request_id="req", block_hashes=[b"h0", b"h1", b"h2"])
-    client = mock_client_cls.return_value
+    socket.return_value.recv.return_value = protocol.RESP_OK
+    on_mismatch = conn.get_kv_checksum_mismatch_callback(request)
+    assert on_mismatch is not None
+    on_mismatch(request, {})
+    on_mismatch(request, {1: [1, 2]})
+    assert conn.reset_cache()  # Wait for the queued removal.
+    removal, reset = socket.return_value.send_multipart.call_args_list
+    tag, payload = removal.args[0]
+    assert tag == protocol.REMOVE_MSG
+    assert msgspec.msgpack.decode(payload) == [
+        [0, request.block_hashes[1]],
+        [0, request.block_hashes[2]],
+    ]
+    assert reset.args[0] == (protocol.RESET_MSG,)
 
-    assert conn.get_kv_checksum_sources(request) == {
-        CacheHitSource.EXTERNAL_UNSPECIFIED
-    }
-    conn.on_kv_checksum_failure(request, {})
-    client.remove.assert_not_called()
-    conn.on_kv_checksum_failure(request, {0: [1, 2]})
-    client.remove.assert_called_once_with([0, 0], [b"h1", b"h2"])
 
-
+@pytest.mark.cpu_test
 def test_unchecked_store_loads_are_reported(caplog_vllm):
-    """With KV checksums enabled, a store layout that cannot carry them is
-    reported at startup rather than leaving its loads silently unchecked."""
     vllm_config = _make_vllm_config()
     vllm_config.kv_transfer_config.enable_kv_checksum = True
     vllm_config.kv_transfer_config.kv_connector_extra_config["store_tp_size"] = 1
-
-    with (
-        set_current_vllm_config(vllm_config),
-        patch(
-            "vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store."
-            "scheduler.LookupKeyClient"
-        ),
-    ):
+    with set_current_vllm_config(vllm_config):
         conn = mooncake_store_connector.MooncakeStoreConnector(
             vllm_config, KVConnectorRole.SCHEDULER, _make_kv_cache_config()
         )
-
-    assert conn.get_kv_checksum_sources(MagicMock()) == frozenset()
+    (request,) = create_requests(1)
+    assert conn.get_kv_checksum_mismatch_callback(request) is None
     assert "KV loaded from the Mooncake store is not checked" in caplog_vllm.text
-
-
-def test_lookup_key_remove_reaches_the_rank0_worker(monkeypatch):
-    """LookupKeyClient.remove() hands each (store group, block hash) to the
-    rank 0 worker's remove_blocks, and resolves to whether it removed every
-    key."""
-    # IPC socket paths are limited to ~100 characters.
-    rpc_dir = tempfile.TemporaryDirectory(dir="/tmp")
-    monkeypatch.setenv("VLLM_RPC_BASE_PATH", rpc_dir.name)
-    monkeypatch.setattr(worker.socket, "gethostname", lambda: "host")
-    vllm_config = _make_vllm_config()
-    store_worker = MagicMock()
-    server = worker.LookupKeyServer(store_worker, vllm_config)
-    client = worker.LookupKeyClient(vllm_config)
-    try:
-        store_worker.remove_blocks.return_value = True
-        assert client.remove([0, 1], [b"ab", b"cd"]).result(timeout=10) is True
-        group_ids, block_hashes = store_worker.remove_blocks.call_args.args
-        assert group_ids == [0, 1]
-        assert [bytes(h) for h in block_hashes] == [b"ab", b"cd"]
-
-        store_worker.remove_blocks.return_value = False
-        assert client.remove([0], [b"ab"]).result(timeout=10) is False
-    finally:
-        client.close()
-        server.running = False
-        rpc_dir.cleanup()

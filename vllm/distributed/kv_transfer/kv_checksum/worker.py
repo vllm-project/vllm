@@ -474,6 +474,8 @@ class _GroupBatch:
     block_ids: list[int] = field(default_factory=list)
     # The request's number of tokens, per segment.
     num_tokens: list[int] = field(default_factory=list)
+    # Only store saves need the prefix hashes.
+    block_hashes: list[bytes] = field(default_factory=list)
 
     def rows(self, block_size: int) -> np.ndarray:
         """The `[block_ids, first_tokens, valid_tokens]` of the rows."""
@@ -509,18 +511,10 @@ class PendingKVChecksums:
         self._fingerprints = fingerprints
         self._received = received
         self._req_ids: list[str] = []
-        # (group id, segments, replica keys, [rows, len(replica keys)] int64
-        # values, [rows] int64 offloaded checksums or None) per checksum pass
-        # of a group: the loads and the sends of one step are separate passes
-        # over the same groups.
+        # Each pass has its own segments and device values. A step can
+        # checksum P/D sends, P/D loads and store loads for the same group.
         self._groups: list[
-            tuple[
-                int,
-                list[tuple[str, int, int]],
-                list[ReplicaKey],
-                torch.Tensor,
-                torch.Tensor | None,
-            ]
+            tuple[int, list[tuple[str, int, int]], list[ReplicaKey], torch.Tensor]
         ] = []
 
     def __bool__(self) -> bool:
@@ -535,9 +529,8 @@ class PendingKVChecksums:
         segments: list[tuple[str, int, int]],
         replica_keys: list[ReplicaKey],
         values: torch.Tensor,
-        stored: torch.Tensor | None = None,
     ) -> None:
-        self._groups.append((group_id, segments, replica_keys, values, stored))
+        self._groups.append((group_id, segments, replica_keys, values))
 
     def enqueue_async_cpu_copy(self) -> KVChecksumRecord:
         """Enqueue the asynchronous D2H copy; call on the output copy stream,
@@ -546,29 +539,15 @@ class PendingKVChecksums:
             req_id: {} for req_id in self._req_ids
         }
         copy_stream = torch.accelerator.current_stream()
-        for (
-            group_id,
-            segments,
-            replica_keys,
-            device_values,
-            device_stored,
-        ) in self._groups:
+        for group_id, segments, replica_keys, device_values in self._groups:
             # Not reused before the copy is done, however soon it is freed.
             device_values.record_stream(copy_stream)
             values = device_values.to("cpu", non_blocking=True).numpy()
             values = values.view(np.uint64)
-            stored = None
-            if device_stored is not None:
-                device_stored.record_stream(copy_stream)
-                stored = device_stored.to("cpu", non_blocking=True).numpy()
-                stored = stored.view(np.uint64)
             row = 0
             for req_id, start, num_rows in segments:
                 checksums[req_id][group_id] = KVChecksumGroup(
-                    start,
-                    replica_keys,
-                    values[row : row + num_rows],
-                    None if stored is None else stored[row : row + num_rows],
+                    start, replica_keys, values[row : row + num_rows]
                 )
                 row += num_rows
         return KVChecksumRecord(
@@ -659,33 +638,20 @@ class KVChecksumWorker:
                 launch.warm_up(len(plan.replica_keys))
         self._skipped_groups = frozenset(skipped_groups)
         self._num_blocks = kv_cache_config.num_blocks
-        self._device = next(iter(kv_caches.values())).device
+        self._device = next(
+            (plan.device for plan in self._recv_plans.values()),
+            next(iter(kv_caches.values())).device if kv_caches else torch.device("cpu"),
+        )
         self._block_checksums: torch.Tensor | None = None
-        self._block_checksum_plans: dict[int, _GroupPlan] = {}
         self._reqs_to_send: dict[str, KVChecksumBlocks] = {}
         self._reqs_to_recv: dict[str, KVChecksumBlocks] = {}
-        self._reqs_to_load: dict[str, KVChecksumBlocks] = {}
 
-    def init_block_checksums(self, group_ids: Iterable[int]) -> torch.Tensor:
-        """Set up the per-block checksums a connector offloads with the KV of
-        `group_ids`, so that loading the KV back can be checked.
+    def init_block_checksums(self) -> torch.Tensor:
+        """Return the shared device buffer indexed by physical block ID.
 
-        The connector moves a block's entry wherever it moves the block's KV:
-        when offloading, after `save_block_checksums` wrote it (on the
-        current stream); when loading back, before it reports the load
-        finished.
-
-        Returns:
-            A `(num_blocks,)` int64 device tensor holding, per block, the
-            sum of this worker's partial checksums. Repeated calls return the
-            same tensor.
-
+        Offload each entry with its KV after `save_block_checksums` and restore
+        both before reporting the load complete.
         """
-        self._block_checksum_plans.update(
-            (group_id, self._recv_plans[group_id])
-            for group_id in group_ids
-            if group_id in self._recv_plans
-        )
         if self._block_checksums is None:
             self._block_checksums = torch.zeros(
                 self._num_blocks, dtype=torch.int64, device=self._device
@@ -695,52 +661,29 @@ class KVChecksumWorker:
     def save_block_checksums(
         self, runs: Iterable[tuple[int, int, Sequence[int], Sequence[bytes]]]
     ) -> None:
-        """Write the checksums of full blocks a connector is about to offload
-        into the `init_block_checksums` tensor, each XORed with its
-        `block_checksum_tags`.
+        """Tag full blocks on the current stream before the store reads them.
 
-        Queued on the current stream: call it after the forward that wrote the
-        blocks and before the connector reads them.
-
-        Args:
-            runs: `(group id, position of the first block, block ids at
-                consecutive positions from there, their block hashes)`. A
-                block's hash is the request's block hash at its last token.
-
+        Each run gives the group, first block position, IDs and prefix hashes.
         """
-        assert self._block_checksums is not None
-        batches: dict[int, _GroupBatch] = defaultdict(_GroupBatch)
-        tags: dict[int, list[np.ndarray]] = defaultdict(list)
+        batches: dict[tuple[int, bool], _GroupBatch] = defaultdict(_GroupBatch)
         for group_id, start, block_ids, block_hashes in runs:
-            if group_id not in self._block_checksum_plans or not block_ids:
+            if group_id not in self._recv_plans or not block_ids:
                 continue
             assert len(block_hashes) == len(block_ids)
-            tags[group_id].append(
-                block_checksum_tags(block_hashes, self._fingerprints[group_id])
-            )
-            batch = batches[group_id]
+            batch = batches[group_id, True]
             batch.segments.append(("", start, len(block_ids)))
             batch.block_ids.extend(block_ids)
             batch.num_tokens.append(
                 (start + len(block_ids)) * self._block_sizes[group_id]
             )
-        for group_id, _, block_ids, values in self._checksum(
-            batches, self._block_checksum_plans
-        ):
-            group_tags = np.concatenate(tags[group_id]).view(np.int64)
-            host_tags = torch.empty(
-                len(group_tags), dtype=torch.int64, pin_memory=PIN_MEMORY
-            )
-            host_tags.numpy()[:] = group_tags
-            device_tags = host_tags.to(values.device, non_blocking=True)
-            self._block_checksums[block_ids] = values.sum(dim=1) ^ device_tags
+            batch.block_hashes.extend(block_hashes)
+        self._run_batches(batches, self._recv_plans, output=None)
 
     def bind(self, scheduled: KVChecksumScheduled | None) -> None:
         """Take the requests the scheduler set for checksumming this step."""
         self._reqs_to_send = scheduled.reqs_to_send if scheduled is not None else {}
         if scheduled is not None:
             self._reqs_to_recv.update(scheduled.reqs_to_recv)
-            self._reqs_to_load.update(scheduled.reqs_to_load)
 
     def post_forward(
         self,
@@ -763,16 +706,12 @@ class KVChecksumWorker:
         """
         for req_id in finished_req_ids:
             self._reqs_to_recv.pop(req_id, None)
-            self._reqs_to_load.pop(req_id, None)
-        loaded, offload_loads = (
-            {
-                req_id: blocks
-                for req_id in transfer_results.finished_recving
-                if (blocks := reqs.pop(req_id, None)) is not None
-                and req_id not in transfer_results.failed_recving
-            }
-            for reqs in (self._reqs_to_recv, self._reqs_to_load)
-        )
+        loaded = {
+            req_id: blocks
+            for req_id in transfer_results.finished_recving
+            if (blocks := self._reqs_to_recv.pop(req_id, None)) is not None
+            and req_id not in transfer_results.failed_recving
+        }
 
         pending = PendingKVChecksums(
             self._rank,
@@ -783,7 +722,6 @@ class KVChecksumWorker:
             transfer_results.kv_checksums if self._rank == (0, 0, 0) else {},
         )
         self._compute(loaded, pending, self._recv_plans)
-        self._compute(offload_loads, pending, self._block_checksum_plans, stored=True)
         self._compute(self._reqs_to_send, pending, self._send_plans)
         self._reqs_to_send = {}
         return pending or None
@@ -793,77 +731,76 @@ class KVChecksumWorker:
         reqs: dict[str, KVChecksumBlocks],
         output: PendingKVChecksums,
         plans: dict[int, _GroupPlan],
-        stored: bool = False,
     ) -> None:
-        """Checksum the blocks of `reqs` into `output`, as `plans` say,
-        with the checksums offloaded with them if `stored`."""
+        """Checksum the blocks of `reqs` into `output`, as `plans` say."""
         output.add_requests(reqs)
-        batches: dict[int, _GroupBatch] = defaultdict(_GroupBatch)
+        batches: dict[tuple[int, bool], _GroupBatch] = defaultdict(_GroupBatch)
         for req_id, blocks in reqs.items():
             for group_id, (start, block_ids) in blocks.groups.items():
                 if group_id not in plans or not block_ids:
                     continue
-                batch = batches[group_id]
+                batch = batches[group_id, blocks.offloaded]
                 batch.segments.append((req_id, start, len(block_ids)))
                 batch.block_ids.extend(block_ids)
                 batch.num_tokens.append(blocks.num_tokens)
-        for group_id, batch, block_ids, values in self._checksum(batches, plans):
-            stored_values = None
-            if stored:
-                assert self._block_checksums is not None
-                stored_values = self._block_checksums[block_ids]
-            output.add_group(
-                group_id,
-                batch.segments,
-                plans[group_id].replica_keys,
-                values,
-                stored_values,
-            )
+        self._run_batches(batches, plans, output)
 
-    def _checksum(
-        self, batches: dict[int, _GroupBatch], plans: dict[int, _GroupPlan]
-    ) -> list[tuple[int, _GroupBatch, torch.Tensor, torch.Tensor]]:
-        """Checksum the rows of each group's batch, as `plans` say.
-
-        Returns:
-            Per group: its id, its batch, the batch's block ids on the device
-            and the `[rows, len(replica keys)]` int64 checksums.
-
-        """
+    def _run_batches(
+        self,
+        batches: dict[tuple[int, bool], _GroupBatch],
+        plans: dict[int, _GroupPlan],
+        output: PendingKVChecksums | None,
+    ) -> None:
+        """Run one batch per group, saving tagged checksums or reporting results."""
         if not batches:
-            return []
-        groups = [
-            (group_id, batch, plans[group_id]) for group_id, batch in batches.items()
-        ]
-        device = groups[0][2].device
-
+            return
         # One copy for every group. Each group starts at an even column, so
         # the slices are 16-byte aligned like those the kernel was warmed up on.
         columns = []
         width = 0
-        for _, batch, _ in groups:
+        for batch in batches.values():
             columns.append(width)
             width += len(batch.block_ids) + len(batch.block_ids) % 2
-        host_tensor = torch.zeros((3, width), dtype=torch.int64, pin_memory=PIN_MEMORY)
+        host_tensor = torch.zeros(
+            (4 if output is None else 3, width),
+            dtype=torch.int64,
+            pin_memory=PIN_MEMORY,
+        )
         host = host_tensor.numpy()
-        for (group_id, batch, _), column in zip(groups, columns):
+        for ((group_id, _), batch), column in zip(batches.items(), columns):
             rows = batch.rows(self._block_sizes[group_id])
-            host[:, column : column + rows.shape[1]] = rows
-        device_rows = host_tensor.to(device, non_blocking=True)
+            batch_rows = host[:, column : column + rows.shape[1]]
+            batch_rows[:3] = rows
+            if output is None:
+                batch_rows[3] = block_checksum_tags(
+                    batch.block_hashes, self._fingerprints[group_id]
+                ).view(np.int64)
+        device_rows = host_tensor.to(self._device, non_blocking=True)
 
-        results = []
-        for (group_id, batch, plan), column in zip(groups, columns):
+        for ((group_id, offloaded), batch), column in zip(batches.items(), columns):
+            plan = plans[group_id]
             num_rows = len(batch.block_ids)
-            block_ids, first_tokens, valid_tokens = device_rows[
-                :, column : column + num_rows
-            ]
+            rows = device_rows[:, column : column + num_rows]
+            block_ids, first_tokens, valid_tokens = rows[:3]
             values = torch.zeros(
-                (num_rows, len(plan.replica_keys)), dtype=torch.int64, device=device
+                (num_rows, len(plan.replica_keys)),
+                dtype=torch.int64,
+                device=self._device,
             )
             for launch in plan.launches:
                 launch.accumulate(block_ids, first_tokens, valid_tokens, values)
-            results.append((group_id, batch, block_ids, values))
-        return results
+            keys = plan.replica_keys
+            if offloaded:
+                assert self._block_checksums is not None
+                values = values[:, 0] if len(keys) == 1 else values.sum(dim=1)
+                if output is None:
+                    self._block_checksums[block_ids] = values ^ rows[3]
+                    continue
+                # Undo the XOR on device. Only the recovered tag needs copying.
+                values = values ^ self._block_checksums[block_ids]
+                keys = []
+            assert output is not None
+            output.add_group(group_id, batch.segments, keys, values)
 
 
 def create_kv_checksum_worker(

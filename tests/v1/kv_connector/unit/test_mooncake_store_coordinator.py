@@ -2,11 +2,11 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from math import lcm
-from types import SimpleNamespace
 
 import pytest
 import torch
 
+from tests.v1.kv_connector.unit.utils import create_vllm_config
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.coordinator import (  # noqa: E501
     ExternalCachedBlockPool,
     MooncakeStoreCoordinator,
@@ -634,57 +634,43 @@ def test_dsv4_five_group_store_lookup_round_trip():
     assert hit == token_len
 
 
+@pytest.mark.cpu_test
 @pytest.mark.parametrize(
     "case,expected",
     [
         ({}, True),
         ({"enabled": False}, False),
-        ({"extra_config": {"store_tp_size": 4}}, False),
-        ({"extra_config": {"enable_store_tp_lcm": True}}, False),
-        ({"extra_config": {"store_pp_size": 2}}, False),
-        ({"extra_config": {"custom_mem_pool": "nvlink"}}, False),
+        ({"extra": {"store_tp_size": 4}}, False),
+        ({"extra": {"enable_store_tp_lcm": True}}, False),
+        ({"extra": {"store_pp_size": 2}}, False),
+        ({"extra": {"custom_mem_pool": "nvlink"}}, False),
         ({"hash_block_size": 8}, False),
-        ({"partial_hits": True}, False),
-        ({"hisparse": True}, False),
-        ({"layers": [_full(), _swa()]}, False),
-        ({"layers": [_full(32), _mamba_align(32)], "hash_block_size": 32}, False),
-    ],
-    ids=[
-        "rank-local",
-        "disabled",
-        "store-tp",
-        "store-tp-lcm",
-        "store-pp",
-        "custom-mem-pool",
-        "sub-block-keys",
-        "partial-hash-hits",
-        "hisparse",
-        "swa",
-        "mamba",
+        ({"partial": True}, False),
+        ({"host": True}, False),
+        ({"other": _swa()}, False),
+        ({"other": _mamba_align(16)}, False),
     ],
 )
 def test_kv_checksums_stored_for_rank_local_full_attention_blocks(case, expected):
-    """Each block's KV checksum is stored with its KV only when every group is
-    full attention, each key holds one whole block, keys are rank-local and
-    the KV cache is in the default memory pool."""
-    layers = case.get("layers", [_full()])
-    groups = [_group([f"layer{i}"], layer) for i, layer in enumerate(layers)]
-    vllm_config = SimpleNamespace(
-        kv_transfer_config=SimpleNamespace(
-            enable_kv_checksum=case.get("enabled", True),
-            kv_connector_extra_config=case.get("extra_config", {}),
-        )
+    vllm_config = create_vllm_config(
+        kv_connector="MooncakeStoreConnector",
+        kv_connector_extra_config=case.get("extra"),
     )
+    vllm_config.kv_transfer_config.enable_kv_checksum = case.get("enabled", True)
+    groups = [_group(["layer0"], _full())]
+    if case.get("host"):
+        groups.append(_group(["host"], _full(), host_resident=True))
+    if "other" in case:
+        groups.append(_group(["layer1"], case["other"]))
     kv_cache_config = KVCacheConfig(
         num_blocks=4,
         kv_cache_tensors=[],
         kv_cache_groups=groups,
-        hisparse_host_num_blocks=4 if case.get("hisparse") else None,
+        hisparse_host_num_blocks=8 if case.get("host") else None,
     )
     coord = _make_coord(
         groups,
         case.get("hash_block_size", 16),
-        enable_partial_hash_hits=case.get("partial_hits", False),
+        enable_partial_hash_hits=case.get("partial", False),
     )
-
     assert offloads_kv_checksums(coord, vllm_config, kv_cache_config) is expected

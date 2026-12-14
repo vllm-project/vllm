@@ -27,6 +27,7 @@ from vllm.distributed.kv_events import (
     KVConnectorKVEvents,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
+    KVChecksumMismatchCallback,
     KVConnectorBase_V1,
     KVConnectorMetadata,
     KVConnectorRole,
@@ -46,7 +47,6 @@ from vllm.v1.attention.backend import AttentionMetadata
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheConfig
-from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request
 
@@ -378,17 +378,13 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
                 self._kv_cache_events = None
             yield from events
 
-    def get_kv_checksum_sources(self, request: Request) -> frozenset[CacheHitSource]:
+    def get_kv_checksum_mismatch_callback(
+        self, request: Request
+    ) -> KVChecksumMismatchCallback | None:
         assert self.connector_scheduler is not None
         if self.connector_scheduler.kv_checksums:
-            return frozenset({self._cache_hit_source})
-        return frozenset()
-
-    def on_kv_checksum_failure(
-        self, request: Request, mismatches: dict[int, list[int]]
-    ) -> None:
-        assert self.connector_scheduler is not None
-        self.connector_scheduler.on_kv_checksum_failure(request, mismatches)
+            return self.connector_scheduler.on_kv_checksum_mismatch
+        return None
 
     # ============================================================
     # Worker-side methods

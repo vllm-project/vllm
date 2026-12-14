@@ -25,6 +25,7 @@ from contextlib import AbstractContextManager
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Literal, TypeVar, cast
 
+import msgspec
 import torch
 import zmq
 
@@ -39,7 +40,6 @@ from vllm.distributed import (
     get_tensor_model_parallel_world_size,
 )
 from vllm.distributed.kv_events import BlockStored
-from vllm.distributed.kv_transfer.kv_checksum.checksum import BLOCK_CHECKSUM_BYTES
 from vllm.distributed.kv_transfer.kv_connector.utils import (
     CircuitBreaker,
     draft_layer_names,
@@ -123,6 +123,7 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 MOONCAKE_NO_AVAILABLE_HANDLE = -200
+_MOONCAKE_OBJECT_NOT_FOUND = -704
 _T = TypeVar("_T")
 
 
@@ -1900,13 +1901,11 @@ class MooncakeStoreWorker:
         self._kv_checksums = offloads_kv_checksums(
             self.coord, vllm_config, kv_cache_config
         )
-        store_namespace = (
-            self._store_namespace(rank_local_format) if rank_local_format else ""
-        )
         if self._kv_checksums:
-            # The values carry each block's checksum, so they do not mix with
-            # those stored without one.
-            store_namespace += "@kv_checksums"
+            rank_local_format = (
+                f"{self._rank_local_format()}@kv_checksums_v1"
+                f"@block_size:{self.hash_block_size}"
+            )
         metadata = KeyMetadata(
             model_name=model_config.model.rstrip("/").split("/")[-1],
             tp_rank=self.tp_rank,
@@ -1914,7 +1913,9 @@ class MooncakeStoreWorker:
             dcp_rank=self.dcp_rank,
             layer_range=stages[self.pp_rank],
             cache_prefix=cache_prefix,
-            store_namespace=store_namespace,
+            store_namespace=(
+                self._store_namespace(rank_local_format) if rank_local_format else ""
+            ),
         )
         self.token_dbs = self._build_token_databases(
             metadata,
@@ -2049,7 +2050,7 @@ class MooncakeStoreWorker:
                 )
             return requested_store_tp_size, "", tuple(plans)
 
-        rank_local_format = f"rank_local_tp{self.tp_size}_layout_{cache_layout.name}"
+        rank_local_format = self._rank_local_format()
         requested_topology = (
             extra_config.get("prefill_tp_sizes")
             if lcm_store_tp_enabled
@@ -2064,6 +2065,10 @@ class MooncakeStoreWorker:
             rank_local_format,
         )
         return None, rank_local_format, None
+
+    def _rank_local_format(self) -> str:
+        cache_layout = self.cache_config.get_resolved_kv_cache_layout()
+        return f"rank_local_tp{self.tp_size}_layout_{cache_layout.name}"
 
     @staticmethod
     def _store_namespace(
@@ -2455,61 +2460,27 @@ class MooncakeStoreWorker:
                 for g_idx in range(len(self.token_dbs))
             )
 
-    def remove_blocks(
-        self, group_ids: Sequence[int], block_hashes: Sequence[BlockHash]
-    ) -> bool:
-        """Remove the stored KV of these (store group, block hash) blocks on
-        every rank, even while a load holds it.
-
-        Returns:
-            Whether every key is gone.
-
-        """
+    def remove_blocks(self, blocks: Sequence[tuple[int, bytes]]) -> bool:
+        """Evict each block on every rank, including leased keys."""
+        if not self._kv_checksums or any(
+            not 0 <= group_id < len(self._lookup_key_prefixes) for group_id, _ in blocks
+        ):
+            return False
         keys = [
             PoolKey.build_key_string(prefix, block_hash.hex())
-            for group_id, block_hash in zip(group_ids, block_hashes, strict=True)
+            for group_id, block_hash in blocks
             for prefix in self._lookup_key_prefixes[group_id]
         ]
         assert self.store is not None
-        try:
-            codes = self.store.batch_remove(keys, force=True)
-        except Exception as e:
-            logger.error("Mooncake batch_remove failed: %s", e)
-            return False
-        # A rank-local key exists only on the ranks that stored the block.
-        failed = [
-            (key, code)
-            for key, code in zip(keys, codes)
-            if code not in (0, _MOONCAKE_OBJECT_NOT_FOUND)
-        ]
-        if failed:
-            logger.warning("Mooncake could not remove %d keys: %s", len(failed), failed)
-        return not failed
+        codes = self.store.batch_remove(keys, force=True)
+        # Some ranks may never have stored the block.
+        return len(codes) == len(keys) and all(
+            code in (0, _MOONCAKE_OBJECT_NOT_FOUND) for code in codes
+        )
 
     def set_kv_checksum_worker(self, kv_checksum_worker: "KVChecksumWorker") -> None:
         if self._kv_checksums:
             self._kv_checksum_worker = kv_checksum_worker
-
-    def _register_block_checksums(self, kv_checksum_worker: "KVChecksumWorker") -> None:
-        """Store each block's checksum with its KV: one more region of every
-        store value, 8 bytes per block."""
-        checksums = kv_checksum_worker.init_block_checksums(
-            self._kv_cache_config.prefix_cacheable_group_ids
-        )
-        assert self.store is not None
-        nbytes = checksums.numel() * checksums.element_size()
-        ret = self.store.register_buffer(checksums.data_ptr(), nbytes)
-        if ret != 0:
-            raise RuntimeError(
-                f"Mooncake register_buffer failed for the KV checksums: {ret}"
-            )
-        self._device_regions[checksums.data_ptr()] = nbytes
-        for db in self.token_dbs:
-            layout = db.store_layout
-            assert isinstance(layout, RankLocalStoreLayout)
-            layout.append_block_region(
-                checksums.data_ptr(), BLOCK_CHECKSUM_BYTES, BLOCK_CHECKSUM_BYTES
-            )
 
     def register_kv_caches(
         self,
@@ -2529,9 +2500,31 @@ class MooncakeStoreWorker:
                 "MooncakeConnector already registered the device buffers."
             )
 
-        assert self.store is not None
         # Address of each registered region -> whether it is host memory.
         regions: dict[int, bool] = {}
+
+        def register(cache: torch.Tensor, host: bool = False, skip: bool = False):
+            storage = cache.untyped_storage()
+            addr, length = storage.data_ptr(), storage.nbytes()
+            if addr in regions:
+                return
+            regions[addr] = host
+            if skip:
+                return
+            assert self.store is not None
+            if (ret := self.store.register_buffer(addr, length)) != 0:
+                raise RuntimeError(
+                    f"Mooncake register_buffer failed for {addr:#x} len {length}: {ret}"
+                )
+            if not host:
+                self._device_regions[addr] = length
+
+        checksums = None
+        if self._kv_checksum_worker is not None:
+            checksums = self._kv_checksum_worker.init_block_checksums()
+            # A shared P/D transfer engine only registers the KV tensors.
+            register(checksums)
+
         for group, db in zip(self._kv_cache_groups, self.token_dbs, strict=True):
             num_blocks = self._kv_cache_config.pool_num_blocks(int(group.host_resident))
             layer_names: list[str] = []
@@ -2550,25 +2543,13 @@ class MooncakeStoreWorker:
                 layer_names.extend([name] * len(views))
                 group_tensors.extend(views)
             for cache in group_tensors:
-                storage = cache.untyped_storage()
-                addr, length = storage.data_ptr(), storage.nbytes()
-                if addr in regions:
-                    continue
-                regions[addr] = group.host_resident
-                if not register_kv:
-                    continue
-                if (ret := self.store.register_buffer(addr, length)) != 0:
-                    raise RuntimeError(
-                        f"Mooncake register_buffer failed for {addr:#x} "
-                        f"len {length}: {ret}"
-                    )
-                if not group.host_resident:
-                    self._device_regions[addr] = length
+                register(cache, group.host_resident, skip=not register_kv)
+            if checksums is not None:
+                assert isinstance(db.store_layout, RankLocalStoreLayout)
+                db.store_layout.block_checksums = checksums
             db.store_layout.register_kv_caches(
                 group_tensors, num_blocks, layer_names=layer_names
             )
-        if self._kv_checksum_worker is not None:
-            self._register_block_checksums(self._kv_checksum_worker)
         logger.info(
             "Registered KV caches: num_groups=%d, num_regions=%d (host=%d)",
             len(self.token_dbs),
@@ -2665,27 +2646,16 @@ class MooncakeStoreWorker:
     def _block_checksum_runs(
         self, requests: Sequence[ReqMeta]
     ) -> Iterator[tuple[int, int, list[int], list[BlockHash]]]:
-        """The blocks the saves of `requests` cover, as `(KV cache group
-        id, position of the first block, block ids, block hashes)` runs.
-
-        Each save covers the tokens past the previous one, so every block a
-        retry stores again had its checksum saved then.
-        """
+        """New full blocks covered by each save, one hash per block."""
         group_ids = self._kv_cache_config.prefix_cacheable_group_ids
         for request in requests:
             if not request.can_save:
                 continue
-            for group, group_id, block_ids in zip(
-                self._kv_cache_groups, group_ids, request.block_ids, strict=True
-            ):
-                block_size = group.block_size
-                first = request.token_ids_start // block_size
-                end = request.token_len_chunk // block_size
-                ratio = block_size // self.hash_block_size
-                block_hashes = request.block_hashes[
-                    (first + 1) * ratio - 1 : end * ratio : ratio
-                ]
-                yield group_id, first, block_ids[first:end], block_hashes
+            first = request.token_ids_start // self.hash_block_size
+            end = request.token_len_chunk // self.hash_block_size
+            hashes = request.block_hashes[first:end]
+            for group_id, block_ids in zip(group_ids, request.block_ids, strict=True):
+                yield group_id, first, block_ids[first:end], hashes
 
     def wait_for_save(self, metadata: MooncakeStoreConnectorMetadata):
         """Issue async stores with CUDA event synchronization.
@@ -2700,21 +2670,17 @@ class MooncakeStoreWorker:
         for req_id in metadata.preempted_req_ids:
             self.kv_send_thread.delete_finished_stored_request(req_id)
 
-        if self._kv_checksum_worker is not None:
-            # Queued before the event the sending thread waits on.
-            self._kv_checksum_worker.save_block_checksums(
-                self._block_checksum_runs(metadata.requests)
-            )
         current_event = None
-        for request in metadata.requests:
-            if request.can_save:
-                current_event = torch.Event()
-                current_event.record()
-                break
-
         for request in metadata.requests:
             if not request.can_save:
                 continue
+            if current_event is None:
+                if self._kv_checksum_worker is not None:
+                    self._kv_checksum_worker.save_block_checksums(
+                        self._block_checksum_runs(metadata.requests)
+                    )
+                current_event = torch.cuda.Event()
+                current_event.record()
             request.current_event = current_event
             self.kv_send_thread.add_request(request)
 
@@ -3089,10 +3055,6 @@ class MooncakeStoreWorker:
 # ============================================================
 
 
-# Mooncake's ErrorCode::OBJECT_NOT_FOUND.
-_MOONCAKE_OBJECT_NOT_FOUND = -704
-
-
 class LookupKeyServer:
     """ZMQ server on worker rank 0 for the LookupKey admin channel.
 
@@ -3114,7 +3076,7 @@ class LookupKeyServer:
         self._ipc_path = socket_path.removeprefix("ipc://")
         if os.path.exists(self._ipc_path):
             os.unlink(self._ipc_path)
-        self.socket = make_zmq_socket(
+        self.socket: zmq.Socket = make_zmq_socket(
             self.ctx,
             socket_path,
             zmq.REP,  # type: ignore[attr-defined]
@@ -3146,15 +3108,16 @@ class LookupKeyServer:
                         self.socket.send(RESP_ERR)
 
                 elif msg_type == REMOVE_MSG:
-                    group_frame = bytes(all_frames[1])
-                    group_ids = [
-                        int.from_bytes(group_frame[i : i + 4], byteorder="big")
-                        for i in range(0, len(group_frame), 4)
-                    ]
-                    hash_len = int.from_bytes(all_frames[2], byteorder="big")
-                    block_hashes = BlobBlockHashes(all_frames[3].buffer, hash_len)
-                    removed = self.store_worker.remove_blocks(group_ids, block_hashes)
-                    self.socket.send(RESP_OK if removed else RESP_ERR)
+                    try:
+                        _, payload = all_frames
+                        blocks = msgspec.msgpack.decode(
+                            payload.buffer, type=list[tuple[int, bytes]]
+                        )
+                        removed = self.store_worker.remove_blocks(blocks)
+                        self.socket.send(RESP_OK if removed else RESP_ERR)
+                    except Exception:
+                        logger.exception("Mooncake block removal failed")
+                        self.socket.send(RESP_ERR)
 
                 elif msg_type == RESET_MSG:
                     try:
@@ -3196,7 +3159,7 @@ class LookupKeyServer:
 LOOKUP_BREAKER_FAILURE_THRESHOLD = 3
 LOOKUP_BREAKER_COOLDOWN_S = 30.0
 # Reset drains pending saves on the server before replying, so allow longer.
-RESET_TIMEOUT_S = 60.0
+ADMIN_TIMEOUT_S = 60.0
 
 
 @dataclasses.dataclass(slots=True)
@@ -3394,48 +3357,28 @@ class LookupKeyClient:
         if state is not None:
             state.future.cancel()
 
-    def _reset(self) -> bool:
-        """Trigger `store.remove_all(force=True)` on worker rank 0.
-
-        Ordering assumption: caller MUST ensure no in-flight Mooncake
-        lookups or transfers when invoking reset. In RL workflows this
-        holds naturally at the step boundary after weight updates and
-        rollout drain. Returns True on ACK, False on NACK or timeout.
-        """
+    def _admin(self, *frames: bytes) -> bool:
         try:
-            resp = self._request((RESET_MSG,), time.monotonic() + RESET_TIMEOUT_S)
-        except TimeoutError:
-            logger.error("Mooncake store reset timed out")
-            return False
-        return bytes(resp) == RESP_OK
+            if self._request(frames, time.monotonic() + ADMIN_TIMEOUT_S) == RESP_OK:
+                return True
+            logger.warning("Mooncake store %s failed", frames[0].decode())
+        except Exception:
+            logger.exception("Mooncake store %s failed", frames[0].decode())
+        return False
 
     def reset(self) -> bool:
-        success = self.executor.submit(self._reset).result()
+        """Reset on rank 0 after the caller has drained lookups and transfers."""
+        success = self.executor.submit(self._admin, RESET_MSG).result()
         if success:
             for req_id in list(self._lookups):
                 self.discard(req_id)
         return success
 
-    def _remove(self, group_ids: list[int], block_hashes: list[BlockHash]) -> bool:
-        all_frames = (
-            REMOVE_MSG,
-            b"".join(group_id.to_bytes(4, byteorder="big") for group_id in group_ids),
-            len(block_hashes[0]).to_bytes(2, byteorder="big"),
-            b"".join(block_hashes),
+    def remove(self, blocks: Sequence[tuple[int, bytes]]) -> Future[bool]:
+        """Queue eviction on the same connection as subsequent lookups."""
+        return self.executor.submit(
+            self._admin, REMOVE_MSG, msgspec.msgpack.encode(blocks)
         )
-        try:
-            resp = self._request(all_frames, time.monotonic() + RESET_TIMEOUT_S)
-        except TimeoutError:
-            logger.error("Mooncake store remove timed out")
-            return False
-        return bytes(resp) == RESP_OK
-
-    def remove(
-        self, group_ids: list[int], block_hashes: list[BlockHash]
-    ) -> Future[bool]:
-        """Remove the keys of these (store group, block hash) blocks on every
-        rank, without waiting."""
-        return self.executor.submit(self._remove, group_ids, block_hashes)
 
     def close(self):
         for req_id in list(self._lookups):
