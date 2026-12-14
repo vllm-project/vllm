@@ -386,6 +386,7 @@ class ModelArchConfigConvertorBase:
             "bagel",
             "gemma3",
             "molmo2",
+            "molmo3",
             "moondream3",
             "paligemma",
             "shieldgemma2",
