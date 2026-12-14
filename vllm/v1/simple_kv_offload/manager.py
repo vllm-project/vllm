@@ -655,14 +655,13 @@ class SimpleCPUOffloadScheduler:
             if len(gpu_ids) >= num_cpu_free:
                 break
 
-            bhash = block.block_hash
-
-            if (
-                bhash is not None
-                and not block.is_null
-                and cpu_pool.cached_block_hash_to_block.get_one_block(bhash) is None
-            ):
+            assert block.block_hash is not None
+            cached = cpu_pool.cached_block_hash_to_block.get_one_block(block.block_hash)
+            if cached is None:
                 gpu_ids.append(block.block_id)
+            else:
+                # Keep the CPU copy as its GPU block approaches eviction.
+                cpu_pool.checkpoint_cache.touch(cached.block_id)
 
         # A transfer can change the eviction order when it completes.
         self._num_free_at_last_scan = (

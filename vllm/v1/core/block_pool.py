@@ -183,14 +183,17 @@ class CheckpointCache:
             parent.children.add(prefix_hash)
             if not self.limited_context_groups or len(parent.children) > 1:
                 self.eviction_order.pop(node.parent, None)
-            elif parent.num_tokens > num_prompt_tokens:
-                # Prefer the superseded decode checkpoint until it is reused.
-                self.eviction_order.move_to_end(node.parent, last=False)
+            elif node.num_tokens > num_prompt_tokens:
+                # Refresh the prompt on the first decode checkpoint. After
+                # that, evict the superseded decode first unless it is reused.
+                self.eviction_order.move_to_end(
+                    node.parent, last=parent.num_tokens <= num_prompt_tokens
+                )
 
-    def touch(self, prefix_hash: BlockHash) -> None:
-        """Refresh only the checkpoint at the matched boundary."""
-        if prefix_hash in self.eviction_order:
-            self.eviction_order.move_to_end(prefix_hash)
+    def touch(self, key: BlockHash | int) -> None:
+        """Refresh one checkpoint or standalone block in eviction order."""
+        if key in self.eviction_order:
+            self.eviction_order.move_to_end(key)
 
     def _inherited_block_range(
         self, node: CheckpointNode, gid: int, first_block: int
@@ -345,15 +348,16 @@ class CheckpointCache:
                 yield blocks[i]
 
     def _iter_queued_blocks(self, limit: int) -> Iterator[KVCacheBlock]:
-        parents: set[BlockHash] = set()
+        # A parent and its only child can appear in either order.
+        pending_parents: set[BlockHash] = set()
         for key in islice(self.eviction_order, limit):
             if isinstance(key, int):
                 yield self.blocks[key]
                 continue
 
             node = self.nodes[key]
-            if node.children:
-                parents.add(key)
+            if node.children and key not in pending_parents:
+                pending_parents.add(key)
                 # Branch points are outside the eviction queue.
                 (child,) = node.children
                 yield from self._iter_released_blocks(node, self.nodes[child])
@@ -363,7 +367,9 @@ class CheckpointCache:
             # With full context only, its parent becomes the next victim.
             yield from chain.from_iterable(node.blocks)
             while node.parent is not None:
-                if self.limited_context_groups and node.parent not in parents:
+                if self.limited_context_groups and node.parent not in pending_parents:
+                    # When this parent comes up, its child is already gone.
+                    pending_parents.add(node.parent)
                     break
                 node = self.nodes[node.parent]
                 if len(node.children) > 1:

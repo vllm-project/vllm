@@ -7585,8 +7585,8 @@ def test_checkpoint_reuse_refreshes_only_the_matched_prefix(groups):
         assert manager.get_computed_blocks(ancestor)[1] == 0
 
 
-@pytest.mark.parametrize("reuse_parent", [False, True])
-def test_lazy_offload_previews_inherited_blocks(reuse_parent):
+@pytest.mark.parametrize("reuse_parent,target", [(False, 4), (True, 4), (True, 6)])
+def test_lazy_offload_previews_inherited_blocks(reuse_parent, target):
     manager = _make_hybrid_manager(["full", "sliding_window"])
     request = make_request("prompt", list(range(32)), 16, sha256)
     other = make_request("other", [99] * 16, 16, sha256)
@@ -7599,8 +7599,8 @@ def test_lazy_offload_previews_inherited_blocks(reuse_parent):
         pool.checkpoint_cache.touch(request.block_hashes[0])
 
     held = pool.get_new_blocks(pool.free_block_queue.num_free_blocks)
-    candidates = get_offload_candidates(pool, 4)
-    evicted = pool.get_new_blocks(4)
+    candidates = get_offload_candidates(pool, target)
+    evicted = pool.get_new_blocks(target)
     if reuse_parent:
         assert candidates == evicted
     else:
@@ -7848,23 +7848,20 @@ def test_shared_fork_remains_resumable_under_pressure():
 
 
 def test_decode_tail_checkpoint_keeps_lru_and_survives_sibling_branch():
-    """Decode-tail checkpoints keep normal LRU order (behind older completed
-    prompts) and are not eagerly evicted when a sibling branches from the same
-    prompt at zero memory pressure."""
+    """Extending the prompt refreshes it alongside the first decode checkpoint."""
     block_size = 16
     manager = _make_hybrid_manager(["full", "mamba"], retention_interval=0)
     pool = manager.block_pool
     cache = pool.checkpoint_cache
 
-    older = make_request("older", [9] * 32, block_size, sha256)
-    assert _run_finished_request(manager, older, [32]) == 0
-
-    # First rollout generates >= 1 full Mamba block past its prompt.
     rollout_a = make_request("a", [1] * 32, block_size, sha256)
     manager.new_step_starts()
     assert manager.allocate_slots(rollout_a, 32) is not None
     rollout_a.num_computed_tokens = 32
     manager.coordinator.cache_checkpoints(rollout_a)
+
+    older = make_request("older", [9] * 32, block_size, sha256)
+    assert _run_finished_request(manager, older, [32]) == 0
     for tok in range(100, 117):
         rollout_a.append_output_token_ids([tok])
         manager.new_step_starts()
