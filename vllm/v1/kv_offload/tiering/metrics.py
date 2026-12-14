@@ -8,6 +8,8 @@ import time
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Protocol
 
+import numpy as np
+
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
     OffloadingConnectorStats,
 )
@@ -55,10 +57,13 @@ class TieringMetricsTracker:
         tier_types: list[str],
         num_primary_chunks: int,
         primary_chunk_size: int,
+        region_row_size: int = 0,
     ) -> None:
         self._tier_types = tier_types
         self._num_primary_chunks = num_primary_chunks
         self._primary_chunk_size = primary_chunk_size
+        # Bytes of a region-primary row; those rows follow the primary's.
+        self._region_row_size = region_row_size
         self._request_states: dict[str, _RequestMetricsState] = {}
         self._tier_states = [_TierState() for _ in tier_types]
         self._stats = OffloadingConnectorStats()
@@ -125,6 +130,9 @@ class TieringMetricsTracker:
             observed = state.observed_lookups.setdefault(tier_label, {})
             observed.setdefault(key, time.monotonic() - lookup_duration)
 
+    def _num_primary_rows(self, chunk_ids: np.ndarray) -> int:
+        return int(np.count_nonzero(chunk_ids < self._num_primary_chunks))
+
     def on_job_registered(self, job_metadata: _JobMetadataLike) -> None:
         transfer_job = job_metadata.transfer_job
         state = self._tier_states[job_metadata.tier_idx]
@@ -132,7 +140,9 @@ class TieringMetricsTracker:
             state.active_promotion_count += 1
         else:
             state.active_cascade_count += 1
-            state.primary_read_chunk_count += len(transfer_job.chunk_ids)
+            state.primary_read_chunk_count += self._num_primary_rows(
+                transfer_job.chunk_ids
+            )
 
     def on_job_finished(
         self, job_metadata: _JobMetadataLike, result: JobResult
@@ -158,7 +168,7 @@ class TieringMetricsTracker:
             # Job not materialized. No further stats to update
             return
 
-        chunk_count = len(transfer_job.chunk_ids)
+        chunk_count = self._num_primary_rows(transfer_job.chunk_ids)
         if transfer_job.is_promotion:
             state.primary_write_chunk_count -= chunk_count
             assert state.primary_write_chunk_count >= 0
@@ -256,7 +266,7 @@ class TieringMetricsTracker:
     ) -> None:
         transfer_job = job_metadata.transfer_job
         labelvalues = self.tier_label(job_metadata.tier_idx)
-        completed_key_count = len(transfer_job.keys)
+        completed_keys: set[OffloadKey] | None = None
         if not completed_job.success:
             failure_metric = (
                 TieringOffloadingMetrics.PROMOTION_JOB_FAILURES
@@ -265,7 +275,7 @@ class TieringMetricsTracker:
             )
             self._stats.increase_counter(failure_metric, labelvalues=labelvalues)
             if transfer_job.is_promotion and completed_job.successful_keys:
-                completed_key_count = len(completed_job.successful_keys)
+                completed_keys = set(completed_job.successful_keys)
             else:
                 return
 
@@ -279,7 +289,13 @@ class TieringMetricsTracker:
             if transfer_job.is_promotion
             else TieringOffloadingMetrics.WRITE_TIME
         )
-        transfer_size = completed_key_count * self._primary_chunk_size
+        transfer_size = sum(
+            self._primary_chunk_size
+            if row < self._num_primary_chunks
+            else self._region_row_size
+            for key, row in zip(transfer_job.keys, transfer_job.chunk_ids.tolist())
+            if completed_keys is None or key in completed_keys
+        )
         if completed_job.success and completed_job.transfer_bytes is not None:
             transfer_size = completed_job.transfer_bytes
         self._stats.increase_counter(bytes_metric, transfer_size, labelvalues)

@@ -62,6 +62,7 @@ from vllm.v1.kv_offload.tiering.base import (
     TransferJob,
 )
 from vllm.v1.kv_offload.tiering.metrics import TieringMetricsTracker
+from vllm.v1.kv_offload.tiering.region_primary import RegionPrimary
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 
 logger = init_logger(__name__)
@@ -97,6 +98,9 @@ class PendingPromotion:
 
     req_context: ReqContext
     keys: list[OffloadKey] = field(default_factory=list)
+    # Keys restored into the region primary; their rows are allocated when
+    # the job is submitted.
+    region_keys: list[OffloadKey] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -181,7 +185,8 @@ class TieringTransferJob(TransferJob):
 
     A promotion job passes `alloc_fn` and materializes lazily, on the
     tier's first access, by claiming primary slots through it. A cascade
-    job passes `chunk_ids` instead and is materialized at construction.
+    job, or a promotion into rows allocated up front, passes `chunk_ids`
+    instead and is materialized at construction.
     `_keys_chunks is None` means the claim has not been materialized yet.
     """
 
@@ -201,15 +206,12 @@ class TieringTransferJob(TransferJob):
         self._is_cancelled = False
         self._keys_chunks: tuple[Collection[OffloadKey], np.ndarray] | None = None
 
-        if is_promotion:
-            assert alloc_fn is not None and chunk_ids is None, (
-                "Promotion jobs materialize lazily"
-            )
-        else:
-            # Materialized at construction
-            assert chunk_ids is not None and alloc_fn is None, (
+        if chunk_ids is None:
+            assert is_promotion and alloc_fn is not None, (
                 "Cascade jobs must materialize at construction"
             )
+        else:
+            assert alloc_fn is None
             assert len(chunk_ids) == len(keys), "Mismatch between chunk IDs and keys"
             self._keys_chunks = (keys, chunk_ids)
 
@@ -226,8 +228,7 @@ class TieringTransferJob(TransferJob):
         return True
 
     def materialize(self) -> bool:
-        if not self.is_promotion:
-            # Cascade jobs materialize at construction
+        if self._alloc_fn is None:
             return True
 
         if self.is_cancelled:
@@ -496,13 +497,10 @@ class TieringOffloadingManager(OffloadingManager):
         self._deferred_releases: dict[JobId, _DeferredRelease] = {}
         # Set by reset_cache() until on_reset_flushed(); see lookup().
         self._promotions_held = False
-        primary_view = self.primary_tier.get_kv_memoryview()
-        assert primary_view.strides is not None
-        self._metrics = TieringMetricsTracker(
-            tier_types=[tier.tier_type for tier in self.secondary_tiers],
-            num_primary_chunks=self.primary_tier._num_chunks,
-            primary_chunk_size=primary_view.strides[0],
-        )
+        self.region_primary: RegionPrimary | None = None
+        # Finished requests whose region-primary keys may still be published.
+        self._awaiting_publication: set[str] = set()
+        self._metrics = self._make_metrics_tracker()
 
         # Pending promotion requests accumulated during lookup() calls; flushed
         # as one batched submit_load() per (tier, request) in on_schedule_end().
@@ -544,6 +542,75 @@ class TieringOffloadingManager(OffloadingManager):
         # Requests whose promotion failed to allocate primary slots
         # atleast once. Request discarded in _maybe_finalize_request.
         self._promotion_failed_requests: set[str] = set()
+
+    def _make_metrics_tracker(self) -> TieringMetricsTracker:
+        primary_view = self.primary_tier.get_kv_memoryview()
+        assert primary_view.strides is not None
+        region_row_size = 0
+        if self.region_primary is not None:
+            rows = self.secondary_tiers[0].kv_rows
+            region_row_size = rows.row_nbytes(self.region_primary.first_row)
+        return TieringMetricsTracker(
+            tier_types=[tier.tier_type for tier in self.secondary_tiers],
+            num_primary_chunks=self.primary_tier._num_chunks,
+            primary_chunk_size=primary_view.strides[0],
+            region_row_size=region_row_size,
+        )
+
+    def attach_region_primary(self, region_primary: RegionPrimary) -> None:
+        """Make `region_primary` the primary tier of the keys it owns."""
+        assert not self._jobs and self.secondary_tiers
+        self.region_primary = region_primary
+        self._metrics = self._make_metrics_tracker()
+
+    def _in_region(self, key: OffloadKey) -> bool:
+        return self.region_primary is not None and self.region_primary.owns(key)
+
+    def _split_region_keys(
+        self, keys: Iterable[OffloadKey]
+    ) -> tuple[list[OffloadKey], list[OffloadKey]]:
+        primary_keys: list[OffloadKey] = []
+        region_keys: list[OffloadKey] = []
+        for key in keys:
+            (region_keys if self._in_region(key) else primary_keys).append(key)
+        return primary_keys, region_keys
+
+    def _prepare_read(
+        self, keys: Sequence[OffloadKey], req_context: ReqContext
+    ) -> np.ndarray:
+        """Pin readable keys of either primary; returns their rows in order."""
+        primary_keys, region_keys = self._split_region_keys(keys)
+        if not region_keys:
+            spec = self.primary_tier.prepare_read(keys, req_context)
+            assert isinstance(spec, CPULoadStoreSpec)
+            return spec.chunk_ids
+        assert self.region_primary is not None
+        region_rows = iter(self.region_primary.prepare_read(region_keys).tolist())
+        primary_rows: Iterable[int] = ()
+        if primary_keys:
+            spec = self.primary_tier.prepare_read(primary_keys, req_context)
+            assert isinstance(spec, CPULoadStoreSpec)
+            primary_rows = spec.chunk_ids.tolist()
+        primary_iter = iter(primary_rows)
+        return np.array(
+            [next(region_rows if self._in_region(k) else primary_iter) for k in keys],
+            dtype=np.int64,
+        )
+
+    def _complete_read(
+        self, keys: Collection[OffloadKey], req_context: ReqContext
+    ) -> None:
+        primary_keys, region_keys = self._split_region_keys(keys)
+        if primary_keys:
+            self.primary_tier.complete_read(primary_keys, req_context)
+        if region_keys:
+            assert self.region_primary is not None
+            self.region_primary.complete_read(region_keys)
+
+    def _primary_lookup(self, key: OffloadKey, req_context: ReqContext) -> LookupResult:
+        if self.region_primary is not None and self.region_primary.owns(key):
+            return self.region_primary.lookup(key)
+        return self.primary_tier.lookup(key, req_context)
 
     @override
     def on_workers_ready(self) -> None:
@@ -755,6 +822,9 @@ class TieringOffloadingManager(OffloadingManager):
         if transfer_job.is_cancelled:
             assert not transfer_job.is_materialized()
             return
+        if self._in_region(next(iter(transfer_job.requested_keys))):
+            self._complete_region_restore(job_metadata, completed_job)
+            return
 
         self._inflight_promotion_keys.difference_update(transfer_job.requested_keys)
 
@@ -809,6 +879,26 @@ class TieringOffloadingManager(OffloadingManager):
                 False,
             )
 
+    def _complete_region_restore(
+        self, job_metadata: JobMetadata, completed_job: JobResult
+    ) -> None:
+        """Hand a finished restore to the region primary, which publishes
+        or frees its rows on the scheduler thread."""
+        assert self.region_primary is not None
+        transfer_job = job_metadata.transfer_job
+        keys = transfer_job.keys
+        successful = set(keys if completed_job.success else ())
+        if not completed_job.success:
+            successful.update(completed_job.successful_keys or ())
+        failed = [key for key in keys if key not in successful]
+        if successful:
+            self.region_primary.complete_restore(successful, True)
+        if failed:
+            self.region_primary.complete_restore(
+                failed, False, completed_job.deferred_release
+            )
+            self._maybe_update_plan_sources(job_metadata, failed)
+
     def _process_finished_jobs(
         self,
         tiers: Sequence[SecondaryTierManager] | None = None,
@@ -859,9 +949,7 @@ class TieringOffloadingManager(OffloadingManager):
                 else:
                     # primary→secondary transfer completed.
                     # Decrement ref_cnt on primary chunks.
-                    self.primary_tier.complete_read(
-                        transfer_job.keys, transfer_job.req_context
-                    )
+                    self._complete_read(transfer_job.keys, transfer_job.req_context)
                     self._update_backpressure(tier, job_metadata, completed_job)
             if self._deferred_releases:
                 self._complete_deferred_releases(i)
@@ -968,7 +1056,8 @@ class TieringOffloadingManager(OffloadingManager):
         state = self._record_req_context(req_context)
 
         start_time = time.monotonic()
-        primary_hit = self.primary_tier.lookup(key, req_context)
+        in_region = self._in_region(key)
+        primary_hit = self._primary_lookup(key, req_context)
         lookup_duration = time.monotonic() - start_time
         self._metrics.on_lookup(
             req_context,
@@ -978,13 +1067,17 @@ class TieringOffloadingManager(OffloadingManager):
             lookup_duration,
         )
         if primary_hit is LookupResult.HIT:
-            if self.primary_tier.is_evictable(key):
+            if not in_region and self.primary_tier.is_evictable(key):
                 assert state is not None
                 state.on_evictable_primary_hit(key)
             return LookupResult.HIT
         if primary_hit is LookupResult.HIT_PENDING:
             return LookupResult.HIT_PENDING
-        if self._promotion_cannot_hit(key):
+        if in_region:
+            assert self.region_primary is not None
+            if not self.region_primary.can_restore_for(req_context.req_id):
+                return LookupResult.MISS
+        elif self._promotion_cannot_hit(key):
             return LookupResult.MISS
         if key in self._inflight_promotion_keys:
             return LookupResult.HIT_PENDING
@@ -1015,9 +1108,12 @@ class TieringOffloadingManager(OffloadingManager):
                 if req_context.req_id in self._promotion_failed_requests:
                     return LookupResult.MISS
                 # Report only what the request's commit could promote, so the
-                # walk shrinks to a set the commit will accept.
+                # walk shrinks to a set the commit will accept. Restores into
+                # the region primary are admitted against its room at commit.
                 state = self._req_state[req_context.req_id]
-                if not state.on_promotion_candidate(self.primary_tier, key):
+                if not in_region and not state.on_promotion_candidate(
+                    self.primary_tier, key
+                ):
                     return LookupResult.MISS
                 return LookupResult.HIT_PENDING
             if result is LookupResult.RETRY:
@@ -1090,11 +1186,24 @@ class TieringOffloadingManager(OffloadingManager):
                 self._release_plan(req_id)
                 return None
 
-        if to_promote and not self._admit_promotions(
-            state, [key for _, key in to_promote]
+        to_restore = [(t, key) for t, key in to_promote if self._in_region(key)]
+        to_promote = [(t, key) for t, key in to_promote if not self._in_region(key)]
+        if to_restore and not self._reserve_restores(
+            [key for _, key in to_restore], req_context
         ):
             self._release_plan(req_id)
             return None
+        if to_promote and not self._admit_promotions(
+            state, [key for _, key in to_promote]
+        ):
+            if to_restore:
+                assert self.region_primary is not None
+                self.region_primary.cancel_restores([key for _, key in to_restore])
+            self._release_plan(req_id)
+            return None
+        for tier_idx, key in to_restore:
+            self._queue_restore(tier_idx, key, req_context)
+            state.plan_sources[key] = self.secondary_tiers[tier_idx].cache_hit_source
         for tier_idx, key in to_promote:
             self._queue_promotion(tier_idx, key, req_context)
             state.plan_sources[key] = self.secondary_tiers[tier_idx].cache_hit_source
@@ -1111,12 +1220,12 @@ class TieringOffloadingManager(OffloadingManager):
             key
             for key in dict.fromkeys(keys)
             if key not in state.commit_pins
-            and self.primary_tier.lookup(key, req_context) is LookupResult.HIT
+            and self._primary_lookup(key, req_context) is LookupResult.HIT
         ]
         if not to_pin:
             return
         # Internal housekeeping; prepare_load records the request access.
-        self.primary_tier.prepare_read(to_pin, req_context)
+        self._prepare_read(to_pin, req_context)
         state.commit_pins.update(to_pin)
 
     def _unpin(self, state: RequestState, keys: Collection[OffloadKey]) -> None:
@@ -1127,7 +1236,7 @@ class TieringOffloadingManager(OffloadingManager):
             return
         state.commit_pins.difference_update(to_release)
         # Drops the one reference `_pin_readable`'s prepare_read took per key.
-        self.primary_tier.complete_load(to_release, state.req_context)
+        self._complete_read(to_release, state.req_context)
 
     def _get_req_state(self, req_context: ReqContext) -> RequestState:
         """Return the request's state, storing this call's context on it."""
@@ -1191,6 +1300,11 @@ class TieringOffloadingManager(OffloadingManager):
             or if primary still holds an invalidated chunk of the key.
 
         """
+        if self._in_region(key):
+            if not self._reserve_restores([key], req_context):
+                return False
+            self._queue_restore(tier_idx, key, req_context)
+            return True
         if self._promotion_cannot_hit(key):
             return False
         if key in self._inflight_promotion_keys:
@@ -1205,8 +1319,28 @@ class TieringOffloadingManager(OffloadingManager):
         primary, so it lands without another claim."""
         return (
             key in self._inflight_promotion_keys
-            or self.primary_tier.lookup(key, req_context) is LookupResult.HIT_PENDING
+            or self._primary_lookup(key, req_context) is LookupResult.HIT_PENDING
         )
+
+    def _reserve_restores(
+        self, keys: Sequence[OffloadKey], req_context: ReqContext
+    ) -> bool:
+        assert self.region_primary is not None
+        if req_context.req_id in self._promotion_failed_requests:
+            return False
+        return self.region_primary.reserve_restores(keys, req_context)
+
+    def _queue_restore(
+        self, tier_idx: int, key: OffloadKey, req_context: ReqContext
+    ) -> None:
+        """Queue a reserved restore into the region primary for submission."""
+        tier_pending = self._pending_load_submissions.setdefault(tier_idx, {})
+        entry = tier_pending.get(req_context.req_id)
+        if entry is None:
+            entry = tier_pending[req_context.req_id] = PendingPromotion(
+                req_context=req_context
+            )
+        entry.region_keys.append(key)
 
     def _promotion_cannot_hit(self, key: OffloadKey) -> bool:
         """An invalidated chunk stays in primary until its transfers finish
@@ -1323,7 +1457,7 @@ class TieringOffloadingManager(OffloadingManager):
     ) -> tuple[LookupResult, int | None]:
         """Where `key` is now, and the tier to promote it from if it is not
         resident. HIT_PENDING without a tier is a primary write in flight."""
-        result = self.primary_tier.lookup(key, req_context)
+        result = self._primary_lookup(key, req_context)
         if result is LookupResult.MISS and key in self._inflight_promotion_keys:
             # A queued promotion claims its primary slot when it materializes.
             return LookupResult.HIT_PENDING, None
@@ -1349,6 +1483,10 @@ class TieringOffloadingManager(OffloadingManager):
             tier = self.secondary_tiers[tier_idx]
             alloc_fn = functools.partial(self._promotion_allocation, tier_idx)
             for entry in pending_by_ctx.values():
+                if entry.region_keys:
+                    self._submit_restore(tier_idx, entry)
+                if not entry.keys:
+                    continue
                 job_id = self._next_job_id()
                 job_metadata = TieringTransferJob(
                     is_promotion=True,
@@ -1361,6 +1499,33 @@ class TieringOffloadingManager(OffloadingManager):
                 tier.submit_load(job_metadata)
 
         self._pending_load_submissions.clear()
+
+    def _submit_restore(self, tier_idx: int, entry: PendingPromotion) -> None:
+        """Allocate region rows for reserved restores and submit their job."""
+        assert self.region_primary is not None
+        rows = self.region_primary.allocate_restores(entry.region_keys)
+        if rows is None:
+            self._metrics.on_promotion_allocation_failure()
+            self._on_restores_failed(entry.req_context.req_id, entry.region_keys)
+            return
+        job = TieringTransferJob(
+            is_promotion=True,
+            job_id=self._next_job_id(),
+            req_context=entry.req_context,
+            keys=entry.region_keys,
+            chunk_ids=rows,
+        )
+        self._register_job(job, tier_idx)
+        self.secondary_tiers[tier_idx].submit_load(job)
+
+    def _on_restores_failed(self, req_id: str, keys: Collection[OffloadKey]) -> None:
+        """Let a request whose restores failed recompute instead of retrying."""
+        state = self._req_state.get(req_id)
+        if state is None:
+            return
+        self._promotion_failed_requests.add(req_id)
+        for key in keys:
+            state.plan_sources.pop(key, None)
 
     @override
     def prepare_load(
@@ -1644,14 +1809,12 @@ class TieringOffloadingManager(OffloadingManager):
         if resident:
             # A serve claim is not a local load: pin without touching the
             # request's recency.
-            primary_chunks_spec = self.primary_tier.prepare_read(resident, req_context)
-            assert isinstance(primary_chunks_spec, CPULoadStoreSpec)
             job = TieringTransferJob(
                 is_promotion=False,
                 job_id=self._next_job_id(),
                 req_context=req_context,
                 keys=resident,
-                chunk_ids=primary_chunks_spec.chunk_ids,
+                chunk_ids=self._prepare_read(resident, req_context),
             )
             self._register_job(job, tier_idx)
 
@@ -1738,6 +1901,9 @@ class TieringOffloadingManager(OffloadingManager):
             entry = pending_by_ctx.pop(req_id, None)
             if entry is not None:
                 cancelled_keys.update(entry.keys)
+                if entry.region_keys:
+                    assert self.region_primary is not None
+                    self.region_primary.cancel_restores(entry.region_keys)
             if not pending_by_ctx:
                 del self._pending_load_submissions[tier_idx]
         self._inflight_promotion_keys.difference_update(cancelled_keys)
@@ -1765,6 +1931,13 @@ class TieringOffloadingManager(OffloadingManager):
             return
         if state.pending_cascade_keys:
             return
+        region_primary = self.region_primary
+        if region_primary is not None:
+            if region_primary.publication_pending(req_id):
+                self._awaiting_publication.add(req_id)
+                return
+            self._awaiting_publication.discard(req_id)
+            region_primary.forget(req_id)
 
         for tier_idx, tier in enumerate(self.secondary_tiers):
             if tier_idx == exclude_tier_idx:
@@ -1809,6 +1982,8 @@ class TieringOffloadingManager(OffloadingManager):
         # lookup()/prepare_store() were never called (e.g. no requests
         # scheduled but a tier still has_pending_work()).
         self._maybe_process_finished_jobs()
+        if self.region_primary is not None:
+            self._settle_region_primary()
 
         for tier in self.secondary_tiers:
             tier.serve_external_requests(self._tier_parents[tier])
@@ -1855,6 +2030,42 @@ class TieringOffloadingManager(OffloadingManager):
 
         return self.has_pending_work()
 
+    def _settle_region_primary(self) -> None:
+        """Publish landed restores and store newly published region keys.
+
+        Request-level tiers get every published key of a request, prefix hits
+        included; the others only the newly published ones.
+        """
+        region_primary = self.region_primary
+        assert region_primary is not None
+        for req_id, keys in region_primary.on_schedule_end().items():
+            self._on_restores_failed(req_id, keys)
+        for publication in region_primary.take_publications():
+            state = self._req_state.get(publication.req_id)
+            req_context = (
+                state.req_context
+                if state is not None
+                else ReqContext(req_id=publication.req_id)
+            )
+            for tier_idx, tier in enumerate(self.secondary_tiers):
+                if state is not None and tier_idx in (state.skip_cascade_tiers or ()):
+                    continue
+                first = publication.start
+                if state is None or tier_idx not in (state.request_level_tiers or ()):
+                    first = max(first, publication.first_new)
+                keys = publication.keys[first - publication.start :]
+                if not keys or not self._should_store_to_tier(tier, len(keys)):
+                    continue
+                claim = self._claim(keys, req_context, tier_idx, promote=False)
+                if claim.job is not None:
+                    tier.submit_store(claim.job)
+            region_primary.release_publication(publication)
+        for req_id in list(self._awaiting_publication):
+            if req_id in self._req_state:
+                self._maybe_finalize_request(req_id)
+            else:
+                self._awaiting_publication.discard(req_id)
+
     def has_pending_work(self) -> bool:
         """Report whether outstanding work needs an engine step to finish.
 
@@ -1862,6 +2073,10 @@ class TieringOffloadingManager(OffloadingManager):
         promotions, is excluded, so an engine that only serves peers can go
         idle.
         """
+        if self._awaiting_publication or (
+            self.region_primary is not None and self.region_primary.has_pending_work()
+        ):
+            return True
         if self._polled_tiers:
             # Without a live thread, or with another tier a peer lookup can
             # promote from, only a step makes progress.
@@ -1937,6 +2152,9 @@ class TieringOffloadingManager(OffloadingManager):
         # reset below invalidates; their submit_load() has not yet been
         # called so no tier I/O is touching that memory.
         self._pending_load_submissions.clear()
+        if self.region_primary is not None:
+            self.region_primary.reset()
+        self._awaiting_publication.clear()
         for state in self._req_state.values():
             state.plan_sources.clear()
             state.commit_pins.clear()

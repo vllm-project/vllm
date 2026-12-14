@@ -43,6 +43,7 @@ Native offload core
 | `CachePolicy` | Eviction decision from keys and residency. | Bytes, requests, I/O. |
 | `RetentionLeases` | Per-request lease lifetime and expiry. | Bytes or I/O. |
 | `TieringOffloadingManager` | Composition: lookup cascade, promotion/cascade, backpressure, tier poll. | Copying bytes; concrete primary-tier internals. |
+| `RegionPrimary` | The primary tier of one group's keys whose rows are an extra KV region allocated and evicted by its owner (the HiSparse host pool, implemented in the adapter). Changes its index only on the scheduler thread; off-thread calls are recorded and applied at step end. | Tiers; the owner's types reach core only through this interface. |
 | `ParentManager` / `SecondaryTierManager` | One tier's I/O and key translation; the only upward channel from a tier. | Direct GPU memory, holding a lock across an upward call, heavy scheduler-thread work. |
 | `AsyncLookupManager` | Per-tier background existence probes. | Primary tier or scheduler state. |
 | Store triggers (`on_compute`, `on_handoff`) | When finished/prompt chunks become store jobs. | Other triggers, transfer backends. |

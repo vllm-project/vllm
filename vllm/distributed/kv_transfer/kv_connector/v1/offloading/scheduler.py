@@ -5,7 +5,7 @@ from collections import Counter
 from collections.abc import Callable, Collection, Generator, Iterable, Sequence
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from vllm.config import VllmConfig
 from vllm.distributed.kv_events import KVCacheEvent
@@ -20,6 +20,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.events import (
     OffloadingEventsTracker,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.hisparse_host import (
+    HiSparseHostPrimary,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
     OffloadingConnectorStats,
@@ -66,6 +69,9 @@ from vllm.v1.kv_offload.config import OffloadAccessMode
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request, RequestStatus
+
+if TYPE_CHECKING:
+    from vllm.v1.hisparse.coordinator import HiSparseCoordinator
 
 logger = init_logger(__name__)
 
@@ -223,6 +229,8 @@ class OffloadingConnectorScheduler:
             if group.host_resident in offload_pool_kinds
         )
         self.manager: OffloadingManager = spec.get_manager()
+        self._host_pool = spec.config.host_pool
+        self._host: HiSparseHostPrimary | None = None
         # Under async_init the engine serves without offloading until every
         # worker has reported ready.
         self._offloading_enabled = not spec.async_init
@@ -398,6 +406,68 @@ class OffloadingConnectorScheduler:
             self._release_step()
         with self.manager.lock:
             yield
+
+    def attach_hisparse_host(self, coordinator: "HiSparseCoordinator") -> None:
+        """Make the HiSparse host pool the primary tier of its source group.
+
+        Beyond a request's host prefix, its source keys are restored from the
+        tiers into the pool, and the coordinator's published host blocks are
+        stored to them.
+        """
+        from vllm.v1.kv_offload.tiering.manager import TieringOffloadingManager
+
+        host_pool = self._host_pool
+        manager = self.manager
+        assert host_pool is not None and isinstance(manager, TieringOffloadingManager)
+        block_pool = coordinator.get_host_block_pool()
+        assert block_pool is not None
+        assert coordinator.host_group_id == host_pool.group_id
+
+        def request_of(req_id: ReqId) -> Request | None:
+            req_status = self._req_status.get(req_id)
+            return None if req_status is None else req_status.req
+
+        self._host = HiSparseHostPrimary(
+            block_pool,
+            host_pool.group_id,
+            host_pool.tokens_per_block,
+            first_row=manager.secondary_tiers[0].kv_rows.first_row[1],
+            request_of=request_of,
+            publication_pending=coordinator.has_pending_publication,
+        )
+        manager.attach_region_primary(self._host)
+        coordinator.add_publish_listener(self._host.on_published)
+
+    def _lookup_host_restore(
+        self, req_status: RequestOffloadState, num_host_tokens: int
+    ) -> list[OffloadKey] | None:
+        """Source keys to restore past the host prefix's `num_host_tokens`.
+
+        Returns them up to the first miss if any needs a restore, else [];
+        None while a tier has not converged.
+        """
+        host = self._host
+        assert host is not None
+        req = req_status.req
+        req_context = req_status.make_req_context()
+        keys: list[OffloadKey] = []
+        restoring = False
+        block_size = host.block_size
+        num_blocks = min(
+            (req.num_tokens - 1) // block_size,
+            len(req.block_hashes) * self.config.tokens_per_hash // block_size,
+        )
+        for block_idx in range(num_host_tokens // block_size, num_blocks):
+            key = host.key_of(req, block_idx)
+            req_status.key_index.positions[key] = (block_idx + 1) * block_size
+            result = self.manager.lookup(key, req_context)
+            if result is LookupResult.RETRY:
+                return None
+            if result is LookupResult.MISS:
+                break
+            restoring |= result is LookupResult.HIT_PENDING
+            keys.append(key)
+        return keys if restoring else []
 
     def _maybe_observe_lookup_async_delay(
         self, req_status: RequestOffloadState
@@ -1030,9 +1100,9 @@ class OffloadingConnectorScheduler:
             num_hit_tokens = 0
         else:
             lookup_start = time.monotonic()
-            num_hit_tokens = self._lookup(req_status, max_num_new_tokens, probe=probe)
-            if num_hit_tokens:
-                num_hit_tokens = self._commit_load(req_status, num_hit_tokens, probe)
+            num_hit_tokens = self._lookup_and_commit(
+                req_status, num_computed_tokens, max_num_new_tokens, probe
+            )
             self._connector_stats.observe_histogram(
                 _ConnectorMetricName.LOOKUP_SYNC_DELAY,
                 time.monotonic() - lookup_start,
@@ -1051,6 +1121,44 @@ class OffloadingConnectorScheduler:
         )
         return num_hit_tokens, bool(num_hit_tokens) and not sync_load
 
+    def _lookup_and_commit(
+        self,
+        req_status: RequestOffloadState,
+        num_computed_tokens: int,
+        max_num_new_tokens: int | None,
+        probe: _LookupProbe,
+    ) -> int | None:
+        host_keys: list[OffloadKey] | None = []
+        if self._host is not None and max_num_new_tokens is not None:
+            # The host prefix bounds the load; restore what the tiers hold
+            # beyond it, then load the rest once it is a host prefix hit.
+            host_keys = self._lookup_host_restore(
+                req_status, num_computed_tokens + max_num_new_tokens
+            )
+            if host_keys is None:
+                return None
+        if host_keys:
+            assert max_num_new_tokens is not None
+            num_hit_tokens = self._lookup(
+                req_status,
+                max_num_new_tokens + len(host_keys) * self._host.block_size,
+                probe=probe,
+            )
+            if not num_hit_tokens:
+                return num_hit_tokens
+            end = num_computed_tokens + num_hit_tokens
+            host_keys = [
+                key for key in host_keys if req_status.key_index.positions[key] <= end
+            ]
+            if any(self._host.lookup(key) is not LookupResult.HIT for key in host_keys):
+                return self._commit_load(req_status, num_hit_tokens, probe, host_keys)
+            # The load cannot reach a restore: look up within the host prefix.
+            probe = _LookupProbe()
+        num_hit_tokens = self._lookup(req_status, max_num_new_tokens, probe=probe)
+        if num_hit_tokens:
+            num_hit_tokens = self._commit_load(req_status, num_hit_tokens, probe)
+        return num_hit_tokens
+
     def _release_plan(self, req_status: RequestOffloadState) -> None:
         """Release any prior committed load plan for this request."""
         if req_status.load_sources:
@@ -1063,14 +1171,17 @@ class OffloadingConnectorScheduler:
         req_status: RequestOffloadState,
         num_hit_tokens: int,
         probe: _LookupProbe,
+        host_keys: Sequence[OffloadKey] = (),
     ) -> int | None:
-        """Commit the keys the load will read.
+        """Commit the keys the load will read, and `host_keys` to restore
+        into the HiSparse host pool before it.
 
         Returns the hit count once the committed set is readable, None while
         pending, and 0 if the set cannot be committed.
         """
         num_cached_tokens = req_status.num_locally_computed_tokens + num_hit_tokens
         keys = self._keys_to_commit(req_status, num_cached_tokens)
+        keys.extend(host_keys)
         if not keys:
             # Nothing to read from offloaded memory; prefill instead.
             return 0
@@ -1090,6 +1201,10 @@ class OffloadingConnectorScheduler:
             return 0
 
         req_status.load_sources = dict(sources)
+        if host_keys:
+            # Restored host blocks count once the next step's prefix lookup
+            # finds them.
+            return None
         # The walk just looked up every committed key; one it saw pending is
         # still pending, so wait and walk again next step.
         unreadable = [key for key in keys if key not in probe.readable_keys]

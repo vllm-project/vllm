@@ -99,6 +99,7 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
 
         offloading_config = build_offloading_config(vllm_config, kv_cache_config)
         self._canonical_layout = offloading_config.canonical_layout
+        self._attach_hisparse_host = offloading_config.host_pool is not None
         validate_extra_config(offloading_config)
         spec = OffloadingSpecFactory.create_spec(offloading_config)
 
@@ -170,6 +171,16 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
 
     def on_new_request(self, request: "Request") -> None:
         assert self.connector_scheduler is not None
+        if self._attach_hisparse_host:
+            # Attached on first use: HiSparseConnector builds the coordinator
+            # when bound, whichever connector is bound first.
+            from vllm.v1.hisparse.coordinator import get_hisparse_coordinator
+
+            assert self._kv_cache_manager is not None
+            self.connector_scheduler.attach_hisparse_host(
+                get_hisparse_coordinator(self._kv_cache_manager)
+            )
+            self._attach_hisparse_host = False
         self.connector_scheduler.on_new_request(request)
 
     def get_num_new_matched_tokens(
