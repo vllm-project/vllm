@@ -411,7 +411,7 @@ def _resolve_vision_chunk_items(
         f"modality_order ({len(vision_chunks_modality_order)}) must have same length"
     )
 
-    processed_chunks: list[VisionChunk] = []
+    processed_chunks: list[VisionChunk | None] = []
     video_idx = 0
     for inner_modality, (data, uuid) in zip(
         vision_chunks_modality_order, vision_chunk_items
@@ -425,11 +425,14 @@ def _resolve_vision_chunk_items(
                 processed_chunks.append(
                     VisionChunkImage(type="image", image=data, uuid=uuid)
                 )
-            elif data is None or isinstance(data, dict):
-                # None is a uuid-only reference to a cached item (the
-                # processor cache checks `data is None`); a dict is
-                # already a VisionChunk. Neither is a VisionChunkImage,
-                # so this cast only satisfies the list type.
+            elif data is None:
+                # Keep None as-is: ModalityData permits None entries.
+                # NOTE: HfRenderer still asserts every vision_chunk item
+                # is a dict, so a None entry fails there (pre-existing);
+                # do not claim a uuid-only cache pass-through here.
+                processed_chunks.append(None)
+            elif isinstance(data, dict):
+                # Already a VisionChunk.
                 processed_chunks.append(cast(VisionChunk, data))
             else:
                 raise VLLMValidationError(

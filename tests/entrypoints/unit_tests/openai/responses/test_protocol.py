@@ -89,6 +89,14 @@ def test_null_truncation_and_background_use_defaults():
     assert request.background is False
 
 
+def test_null_truncation_and_background_in_json_schema():
+    """The published schema must still advertise null for both fields."""
+    properties = ResponsesRequest.model_json_schema()["properties"]
+
+    for field in ("background", "truncation"):
+        assert {"type": "null"} in properties[field]["anyOf"]
+
+
 def test_explicit_truncation_and_background_are_kept():
     request = ResponsesRequest(input="hello", truncation="auto", background=True)
 

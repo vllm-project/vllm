@@ -503,7 +503,15 @@ class PromptCacheOptionsParam(PromptCacheOptions):
 class ResponsesRequest(OpenAIBaseModel):
     # Ordered by official OpenAI API documentation
     # https://platform.openai.com/docs/api-reference/responses/create
-    background: bool = False
+    # An explicit null means "use the default", as in the OpenAI API;
+    # json_schema_input_type keeps null in the published OpenAPI schema.
+    background: Annotated[
+        bool,
+        BeforeValidator(
+            lambda v: False if v is None else v,
+            json_schema_input_type=bool | None,
+        ),
+    ] = False
     include: (
         list[
             Literal[
@@ -548,7 +556,16 @@ class ResponsesRequest(OpenAIBaseModel):
     top_p: float | None = None
     top_k: int | None = Field(None, le=_INT64_MAX)
     min_p: float | None = None
-    truncation: Literal["auto", "disabled"] = "disabled"
+    # An explicit null means "use the default" ("disabled"), so that
+    # execution and the echoed response agree on the effective value;
+    # json_schema_input_type keeps null in the published OpenAPI schema.
+    truncation: Annotated[
+        Literal["auto", "disabled"],
+        BeforeValidator(
+            lambda v: "disabled" if v is None else v,
+            json_schema_input_type=Literal["auto", "disabled"] | None,
+        ),
+    ] = "disabled"
     user: str | None = None
     skip_special_tokens: bool | None = None
     spaces_between_special_tokens: bool = True
@@ -727,19 +744,6 @@ class ResponsesRequest(OpenAIBaseModel):
         ),
     )
     # --8<-- [end:responses-extra-params]
-
-    @field_validator("background", mode="before")
-    @classmethod
-    def _normalize_background(cls, value: object) -> object:
-        # An explicit null means "use the default", as in the OpenAI API.
-        return False if value is None else value
-
-    @field_validator("truncation", mode="before")
-    @classmethod
-    def _normalize_truncation(cls, value: object) -> object:
-        # An explicit null means "use the default" ("disabled"), so that
-        # execution and the echoed response agree on the effective value.
-        return "disabled" if value is None else value
 
     @field_validator("prompt_cache_retention", mode="before")
     @classmethod

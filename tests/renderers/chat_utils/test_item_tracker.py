@@ -224,8 +224,8 @@ def test_resolve_vision_chunk_image_unwraps_media_with_bytes():
 
 
 def test_resolve_vision_chunk_image_none_passes_through():
-    """None is a uuid-only reference to a cached item and must stay None
-    for the processor cache check."""
+    """None stays None (ModalityData permits it); HfRenderer's dict
+    assert on vision_chunk items is a pre-existing limitation."""
     chunks, uuids = _resolve_vision_chunk_items(
         [(None, "img-1")], MagicMock(spec=[]), ["image"]
     )
