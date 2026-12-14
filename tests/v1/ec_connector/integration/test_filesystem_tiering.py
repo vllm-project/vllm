@@ -22,14 +22,18 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Barrier
+from typing import Any
 
 import pytest
 import requests
 from PIL import Image
 
 from tests.utils import RemoteOpenAIServer
+from vllm import LLM, SamplingParams
 from vllm.assets.image import ImageAsset
+from vllm.config import ECTransferConfig
 from vllm.multimodal.utils import encode_image_url
+from vllm.outputs import RequestOutput
 from vllm.platforms import current_platform
 
 MODEL = os.environ.get("MODEL", "Qwen/Qwen3-VL-8B-Instruct")
@@ -77,13 +81,18 @@ def _server_args(cache_root: Path, max_num_seqs: int = 1) -> list[str]:
     ]
 
 
-def _request_body() -> dict:
+def _image() -> Image.Image:
     image_path = os.environ.get("EC_TEST_IMAGE")
     with (
         Image.open(image_path) if image_path else ImageAsset("cherry_blossom").pil_image
     ) as source:
         image = source.convert("RGB")
     image.thumbnail((224, 224))
+    return image
+
+
+def _request_body() -> dict:
+    image = _image()
     return {
         "model": MODEL,
         "messages": [
@@ -193,3 +202,53 @@ def test_filesystem_entry_survives_restart_and_is_promoted(
     assert "EC consumer: mm_hash=" in combined_logs, log_tail
     assert "unpinned after load" in combined_logs, log_tail
     assert "encoder-cache filesystem load failed" not in combined_logs.lower()
+
+
+def test_cache_reset_during_filesystem_read_keeps_request_running(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if not current_platform.is_cuda() or current_platform.device_count() < 1:
+        pytest.skip("Requires one CUDA GPU")
+
+    monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "1")
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    cache_root = tmp_path / "encoder-cache"
+    prompt = {
+        "prompt": "<|im_start|>user\n<|vision_start|><|image_pad|><|vision_end|>"
+        "Describe this image briefly.<|im_end|>\n<|im_start|>assistant\n",
+        "multi_modal_data": {"image": _image()},
+    }
+    params = SamplingParams(max_tokens=16, temperature=0, seed=0)
+    llm = LLM(
+        model=MODEL,
+        dtype="bfloat16",
+        max_model_len=4096,
+        max_num_seqs=1,
+        gpu_memory_utilization=0.8,
+        enforce_eager=True,
+        enable_prefix_caching=False,
+        ec_transfer_config=ECTransferConfig(**json.loads(_ec_config(cache_root))),
+    )
+    [first] = llm.generate(prompt, params, use_tqdm=False)
+    _wait_for_entries(cache_root)
+    llm.reset_encoder_cache()
+
+    # Adding the request submits the filesystem read; reset before its completion
+    # is handled. has_pending() would poll and could consume a fast read.
+    engine = llm.llm_engine
+    engine.add_request("reset-during-read", prompt, params)
+    client: Any = engine.engine_core
+    core = client.engine_core
+    manager = core.scheduler.ec_connector.connector_scheduler._tiering_manager
+    assert manager._pending_reads
+    core.pause_scheduler(mode="keep", clear_cache=True)
+    core.resume_scheduler()
+
+    outputs = []
+    deadline = time.monotonic() + 300
+    while engine.has_unfinished_requests():
+        assert time.monotonic() < deadline, "request did not finish"
+        outputs.extend(engine.step())
+    [output] = [o for o in outputs if o.finished]
+    assert isinstance(output, RequestOutput)
+    assert output.outputs[0].text == first.outputs[0].text
