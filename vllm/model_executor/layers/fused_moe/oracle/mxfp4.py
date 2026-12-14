@@ -1116,6 +1116,22 @@ def convert_gpt_oss_weight_to_mxfp4_moe_kernel_format(
     torch.Tensor | None,
 ]:
     """Convert loaded weights into backend-specific kernel format."""
+    if mxfp4_backend == Mxfp4MoeBackend.RDNA4_MXFP4:
+        from vllm.model_executor.layers.fused_moe.experts.rdna4_mxfp4_moe import (
+            RDNA4Mxfp4Experts,
+        )
+
+        return RDNA4Mxfp4Experts.prepare_mxfp4_weights(
+            layer,
+            w13_weight,
+            w2_weight,
+            w13_weight_scale,
+            w2_weight_scale,
+            w13_bias,
+            w2_bias,
+            activation_quant_key,
+        )
+
     if mxfp4_backend == Mxfp4MoeBackend.DEEPGEMM_MXFP4:
         from vllm.model_executor.layers.fused_moe.experts.deep_gemm_moe import (
             pack_deepgemm_mxfp4_scales,
