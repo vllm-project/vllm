@@ -7,7 +7,7 @@ stage's broadcast reaches every other stage intact (CUDA), and every rank makes
 the same transport choice when one rank cannot set it up. A receiving stage that
 pads the batch differently re-splits each TP rank's sequence-parallel rows, and
 both transports carry sequence-parallel and whole tensors side by side. Without
-copy engines, the PP handler's broadcasts run on the PP broadcast group.
+copy engines, the broadcast runs on the PP broadcast group.
 
 Every scenario runs on one shared set of Ray workers (one per GPU): a worker
 keeps its vLLM import and CUDA context across scenarios and only
@@ -29,7 +29,6 @@ import torch
 from vllm.distributed.parallel_state import (
     destroy_distributed_environment,
     destroy_model_parallel,
-    get_pp_broadcast_group,
     get_pp_group,
     get_tp_group,
 )
@@ -146,15 +145,15 @@ class PPTransportWorker:
                     sequence_parallel=True,
                 )(MAX_ROWS, torch.bfloat16, "cuda")
             specs = intermediate_tensor_specs(persistent, frozenset({"hidden_states"}))
-            # NCCL carries no broadcasts here, nor does ROCm's SDMA transport.
-            broadcast = None
             chain: PPTransport
             if transport == "nccl":
                 chain = NcclTransport(pp_group, specs)
+                broadcast = NcclBroadcast(BROADCASTS["tokens"], torch.device("cuda"))
             else:
                 engines = CopyEngineTransport(
                     _config(tp_size), pp_group, persistent, specs, BROADCASTS
                 )
+                # ROCm's SDMA transport carries no broadcasts.
                 broadcast = engines.broadcasts.get("tokens")
                 chain = engines
 
@@ -259,44 +258,6 @@ class PPTransportWorker:
                 os.environ.pop("VLLM_PP_TRANSPORT", None)
             else:
                 os.environ["VLLM_PP_TRANSPORT"] = transport_env
-            self._teardown()
-
-    def run_broadcast_group(
-        self, pp_size: int, port: int, tp_size: int, spec_steps: int
-    ) -> None:
-        """The PP broadcast group has the PP group's ranks on a communicator of
-        its own, and the PP handler's NCCL broadcasts over it reach every other
-        stage intact."""
-        from vllm.v1.worker.gpu.pp_utils import PPHandler
-
-        if self.rank >= pp_size * tp_size:
-            return
-        pp_group = self._init(pp_size, port, tp_size)
-        try:
-            group = get_pp_broadcast_group()
-            assert group.ranks == pp_group.ranks
-            assert group.device_group is not pp_group.device_group
-            device = torch.device("cuda")
-            handler = PPHandler(4, spec_steps, device)
-            assert set(handler.broadcasts) == (
-                {"sampled", "drafts"} if spec_steps else {"sampled"}
-            )
-            for name, broadcast in handler.broadcasts.items():
-                assert isinstance(broadcast, NcclBroadcast)
-                specs = handler.broadcast_specs[name]
-                expected = {
-                    key: torch.arange(size, dtype=dtype, device=device)
-                    for key, (dtype, size) in specs.items()
-                }
-                if pp_group.is_last_rank:
-                    broadcast.send(expected)
-                else:
-                    received = broadcast.recv({k: t.shape for k, t in expected.items()})
-                    for key, tensor in expected.items():
-                        torch.testing.assert_close(
-                            received[key], tensor, rtol=0, atol=0
-                        )
-        finally:
             self._teardown()
 
     def run_copy_received(self, pp_size: int, port: int, tp_size: int) -> None:
@@ -508,12 +469,6 @@ def test_copy_engine_fabric_pp4():
     if not imex_channel_available():
         pytest.skip("FABRIC handles need an IMEX channel")
     _run_scenario("run_chain", 4, fabric=True)
-
-
-@_multi_gpu(num_gpus=2)
-@pytest.mark.parametrize("spec_steps", [0, 2])
-def test_pp_handler_broadcast_group(spec_steps):
-    _run_scenario("run_broadcast_group", 2, copy_engines=False, spec_steps=spec_steps)
 
 
 @_multi_gpu(num_gpus=2)

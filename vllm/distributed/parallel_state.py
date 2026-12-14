@@ -2393,8 +2393,7 @@ def initialize_model_parallel(
         group_ranks, get_world_group().local_rank, backend, group_name="pp"
     )
 
-    # With PP > 1, build one PP group per rank for `single_pp_stage()`, and the
-    # PP broadcast group.
+    # Build one PP group per rank for `single_pp_stage()`.
     global _PP_SINGLE_STAGE, _PP_BROADCAST
     assert _PP_SINGLE_STAGE is None, "single-stage PP group is already initialized"
     assert _PP_BROADCAST is None, "PP broadcast group is already initialized"
