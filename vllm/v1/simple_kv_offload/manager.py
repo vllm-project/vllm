@@ -250,6 +250,7 @@ class SimpleCPUOffloadScheduler:
 
         # Store metadata
         self._lazy_mode = lazy_offload
+        self._num_free_at_last_scan: int | None = None
         if self._lazy_mode:
             self._target_free = self._estimate_lazy_target_blocks(
                 kv_cache_config,
@@ -626,6 +627,7 @@ class SimpleCPUOffloadScheduler:
         cpu_pool = self.cpu_block_pool
         num_cpu_free = cpu_pool.get_num_free_blocks()
         if not num_cpu_free:
+            self._num_free_at_last_scan = None
             return [], [], [], None
 
         gpu_ids: list[int] = []
@@ -643,6 +645,12 @@ class SimpleCPUOffloadScheduler:
             )
             spare = cpu_pool.get_num_uncached_free_blocks(prefix_blocks)
             target = max(target, prefix_blocks + spare)
+        elif self._num_free_at_last_scan == gpu_pool.get_num_free_blocks() and not any(
+            scheduler_output.scheduled_cached_reqs.new_block_ids
+        ):
+            # Decode reused its blocks and released no old context.
+            return [], [], [], None
+
         for block in get_offload_candidates(gpu_pool, target):
             if len(gpu_ids) >= num_cpu_free:
                 break
@@ -655,6 +663,13 @@ class SimpleCPUOffloadScheduler:
                 and cpu_pool.cached_block_hash_to_block.get_one_block(bhash) is None
             ):
                 gpu_ids.append(block.block_id)
+
+        # A transfer can change the eviction order when it completes.
+        self._num_free_at_last_scan = (
+            None
+            if gpu_ids or self._store_event_to_blocks or self._reqs_to_load
+            else gpu_pool.get_num_free_blocks()
+        )
 
         # Batch-allocate CPU blocks.
         if gpu_ids:
@@ -1495,6 +1510,7 @@ class SimpleCPUOffloadScheduler:
         the transfer finished, then release refs without caching abandoned
         store results.
         """
+        self._num_free_at_last_scan = None
         for pending in self._pending_cpu_hits.values():
             self._free_pending_cpu_hit(pending)
         self._pending_cpu_hits.clear()

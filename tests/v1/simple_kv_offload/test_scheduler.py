@@ -1362,15 +1362,15 @@ def test_lazy_store_returns_blocks_to_eviction_end() -> None:
 # Test 2f: Lazy walk stays at the eviction end
 # ---------------------------------------------------------------------------
 def test_lazy_walk_does_not_offload_past_eviction_window() -> None:
-    """Lazy: blocks past target_free from the queue head are not offloaded yet."""
+    """Lazy stores follow the eviction window as decode allocates blocks."""
     fix = make_scheduler(num_cpu_blocks=32, num_gpu_blocks=32, lazy=True)
     sched = fix.scheduler
     gpu_pool = fix.gpu_block_pool
     target = sched._target_free
 
-    req = make_request(num_blocks=target)
-    blocks = _allocate_gpu_blocks(gpu_pool, req, target)
-    gpu_pool.free_blocks(blocks)
+    req = make_request(num_blocks=target + 1)
+    blocks = _allocate_gpu_blocks(gpu_pool, req, target + 1)
+    gpu_pool.free_blocks(blocks[:-1])
     # Leave exactly target empty blocks before the first cached block.
     fillers = _flush_old_blocks_to_lru_head(
         gpu_pool, num_filler_blocks=gpu_pool.get_num_free_blocks() - 2 * target
@@ -1384,7 +1384,18 @@ def test_lazy_walk_does_not_offload_past_eviction_window() -> None:
     gpu_pool.free_blocks(blocks[:1], evict_first=True)
     assert not get_offload_candidates(gpu_pool, target)
     assert get_offload_candidates(gpu_pool, target + 1) == blocks[:1]
-    gpu_pool.free_blocks(fillers)
+
+    # Allocating one block and releasing another moves the window even
+    # though the number of available blocks stays the same.
+    (new_block,) = gpu_pool.get_new_blocks(1)
+    gpu_pool.free_blocks(blocks[-1:])
+    output = make_scheduler_output(
+        {"decode": 1}, cached_req_new_blocks={"decode": ([new_block.block_id],)}
+    )
+    meta = sched.build_connector_meta(output)
+    assert meta.store_gpu_blocks == [blocks[0].block_id]
+    simulate_store_completion(sched, meta.store_event)
+    gpu_pool.free_blocks([*fillers, new_block])
 
 
 # ---------------------------------------------------------------------------

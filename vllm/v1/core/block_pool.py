@@ -331,7 +331,7 @@ class CheckpointCache:
     def _iter_released_blocks(
         self, node: CheckpointNode, child: CheckpointNode | None
     ) -> Iterator[KVCacheBlock]:
-        """Yield references the earliest child does not inherit."""
+        """Yield references the child does not inherit."""
         if child is None:
             yield from chain.from_iterable(node.blocks)
             return
@@ -375,8 +375,13 @@ class CheckpointCache:
     ) -> Iterator[KVCacheBlock]:
         """Preview idle blocks for lazy offloading. Consume before mutation."""
         # Bound both the queue walk and the work on long prefixes.
-        seen: set[int] = set()
         blocks = self._iter_queued_blocks(max_checkpoints)
+        if not self.nodes:
+            # Each queued block is already idle and appears only once.
+            yield from blocks
+            return
+
+        seen: set[int] = set()
         for block in islice(blocks, 4 * max_checkpoints):
             if not block.ref_cnt and block.block_id not in seen:
                 seen.add(block.block_id)
@@ -439,17 +444,13 @@ class CheckpointCache:
                 self.eviction_order[node.parent] = None
                 self.eviction_order.move_to_end(node.parent, last=False)
 
-        # The earliest child inherits the widest window, so only the other
-        # children of a branch need extra references.
-        earliest = None
-        if len(node.children) > 1:
-            earliest = self.nodes[
-                min(node.children, key=lambda k: self.nodes[k].num_tokens)
-            ]
+        # Transfer existing references to one child. Each other child
+        # takes a new reference to the blocks it inherits.
+        first_child = None
         for child_hash in node.children:
             child = self.nodes[child_hash]
-            if earliest is None:
-                earliest = child
+            if first_child is None:
+                first_child = child
             child.parent = node.parent
             for gid in self.block_sizes:
                 start, end = self._inherited_block_range(
@@ -457,12 +458,12 @@ class CheckpointCache:
                 )
                 blocks = node.blocks[gid][start:end]
                 child.blocks[gid][:0] = blocks
-                if child is not earliest:
+                if child is not first_child:
                     for block in blocks:
                         block.cache_ref_cnt += 1
 
         released = []
-        for block in self._iter_released_blocks(node, earliest):
+        for block in self._iter_released_blocks(node, first_child):
             block.cache_ref_cnt -= 1
             if (
                 not block.cache_ref_cnt

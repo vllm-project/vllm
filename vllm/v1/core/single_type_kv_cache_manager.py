@@ -587,18 +587,23 @@ class SingleTypeKVCacheManager:
         blocks = []
         for i in range(start_block, cdiv(num_tokens, size)):
             end = (i + 1) * size
+            # A complete block in the request's table already covers this prefix.
+            if (
+                end <= num_tokens
+                and i < len(table)
+                and table[i].block_hash_num_tokens == end
+            ):
+                blocks.append(table[i])
+                continue
+
+            # Partial tails, detached states and retired windows need a lookup.
             key = make_block_hash_with_group_id(
                 request.block_hashes[min(end, num_tokens) // hash_size - 1],
                 self.kv_cache_group_id,
             )
-            # Prefer the request's copy. Detached states and retired window
-            # blocks may only be available through the hash index.
-            if end <= num_tokens and i < len(table) and table[i].block_hash == key:
-                block = table[i]
-            else:
-                block = self.block_pool.cached_block_hash_to_block.get_one_block(key)
-                if block is None:
-                    return None
+            block = self.block_pool.cached_block_hash_to_block.get_one_block(key)
+            if block is None:
+                return None
             blocks.append(block)
         return blocks
 
