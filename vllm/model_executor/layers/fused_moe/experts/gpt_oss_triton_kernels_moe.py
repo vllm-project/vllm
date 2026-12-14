@@ -1078,6 +1078,10 @@ class BaseOAITritonExperts(mk.FusedMoEExpertsModular):
         return True
 
     @staticmethod
+    def _supports_expert_bias() -> bool:
+        return True
+
+    @staticmethod
     def _supports_current_device() -> bool:
         return _triton_kernel_moe_supports_current_device() and has_triton_kernels()
 
@@ -1632,6 +1636,10 @@ class OAITritonMxfp4ExpertsMonolithic(mk.FusedMoEExpertsMonolithic):
     @staticmethod
     def activation_format() -> mk.FusedMoEActivationFormat:
         return mk.FusedMoEActivationFormat.Standard
+
+    @staticmethod
+    def _supports_expert_bias() -> bool:
+        return True
 
     @staticmethod
     def _supports_current_device() -> bool:

@@ -231,6 +231,71 @@ async def test_named_tool_use(client: openai.AsyncOpenAI):
     assert len(response_2.output_text) > 0
 
 
+rust_frontend_skip = pytest.mark.skip_rust_frontend(
+    "does not support custom tools or tool search yet"
+)
+
+
+@rust_frontend_skip
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("tools", "tool_choice", "name", "namespace"),
+    [
+        (
+            [
+                {
+                    "type": "custom",
+                    "name": "emit_command",
+                    "description": "Emit a shell command.",
+                    "format": {
+                        "type": "grammar",
+                        "syntax": "lark",
+                        "definition": 'start: "pwd"',
+                    },
+                }
+            ],
+            {"type": "custom", "name": "emit_command"},
+            "emit_command",
+            None,
+        ),
+        (
+            [
+                {
+                    "type": "namespace",
+                    "name": "crm",
+                    "description": "CRM tools.",
+                    "tools": [
+                        {
+                            "type": "custom",
+                            "name": "apply_patch",
+                            "description": "Apply a patch.",
+                        }
+                    ],
+                }
+            ],
+            {"type": "custom", "name": "crm__apply_patch"},
+            "apply_patch",
+            "crm",
+        ),
+    ],
+)
+async def test_custom_tool_use(
+    client: openai.AsyncOpenAI, tools, tool_choice, name, namespace
+):
+    response = await client.responses.create(
+        model=MODEL_NAME,
+        input="Call the provided tool with the text 'pwd'.",
+        tools=tools,
+        tool_choice=tool_choice,
+        temperature=0.0,
+    )
+
+    [tool_call] = [out for out in response.output if out.type == "custom_tool_call"]
+    assert tool_call.name == name
+    assert tool_call.namespace == namespace
+    assert tool_call.input
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("model_name", [MODEL_NAME])
 async def test_function_calling_with_streaming_expected_arguments(
@@ -552,8 +617,6 @@ JIRA = {
 }
 TOOL_SEARCH_PROMPT = "Find a tool that can search Jira, then list my open bugs."
 
-rust_frontend_skip = pytest.mark.skip_rust_frontend("does not support tool search yet")
-
 
 def _tool_search_history(call) -> list:
     """The prompt, the model's search call and the client's search result."""
@@ -574,7 +637,6 @@ def _tool_search_history(call) -> list:
     ]
 
 
-@rust_frontend_skip
 @pytest.mark.asyncio
 @pytest.mark.parametrize("declared", [True, False], ids=["declared", "undeclared"])
 async def test_client_tool_search_round_trip(
@@ -609,7 +671,6 @@ async def test_client_tool_search_round_trip(
     assert json.loads(tool_call.arguments)["jql"]
 
 
-@rust_frontend_skip
 @pytest.mark.asyncio
 async def test_client_tool_search_streaming(client: openai.AsyncOpenAI):
     stream = await client.responses.create(
