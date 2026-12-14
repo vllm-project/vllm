@@ -3,7 +3,7 @@
 import time
 from collections import Counter
 from collections.abc import Callable, Collection, Generator, Iterable, Sequence
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -1258,6 +1258,15 @@ class OffloadingConnectorScheduler:
     def update_state_after_alloc(
         self, request: Request, blocks: KVCacheBlocks, num_external_tokens: int
     ):
+        # A deferred async load arrives from update_from_output(), outside
+        # schedule(): hold the manager for this call only.
+        in_step = self._step_region is not None
+        with nullcontext() if in_step else self.manager.lock:
+            self._update_state_after_alloc(request, blocks, num_external_tokens)
+
+    def _update_state_after_alloc(
+        self, request: Request, blocks: KVCacheBlocks, num_external_tokens: int
+    ):
         req_status = self._req_status[request.request_id]
         num_locally_computed_tokens = req_status.num_locally_computed_tokens
         if num_external_tokens == 0:
@@ -1275,13 +1284,11 @@ class OffloadingConnectorScheduler:
                 )
             # Core dropped the external hit after the connector committed it.
             # Release whatever the commit took; a no-op if nothing was.
-            self._acquire_step()
             self._release_plan(req_status)
             return
 
         # prepare_load() below pins keys that get_num_new_matched_tokens()
         # already saw as HIT, so both must sit inside the same region.
-        self._acquire_step()
 
         sync_load = request.request_id in self._current_batch_sync_loads
 
@@ -1842,6 +1849,8 @@ class OffloadingConnectorScheduler:
             job_status = self._job_statuses[job_id]
             if job_id in meta.failed_jobs:
                 job_status.failed = True
+            if job_id in meta.fatal_jobs:
+                job_status.fatal = True
             job_status.pending_count -= count
             if job_status.pending_count > 0:
                 continue
@@ -1863,6 +1872,7 @@ class OffloadingConnectorScheduler:
                         req_context=req_status.make_req_context(),
                         trigger=job_status.trigger,
                         success=not job_status.failed,
+                        fatal=job_status.fatal,
                     )
                 )
             else:
@@ -1880,6 +1890,7 @@ class OffloadingConnectorScheduler:
                         req_context=req_status.make_req_context(),
                         trigger=None,
                         success=not job_status.failed,
+                        fatal=job_status.fatal,
                     )
                 )
                 if self._chunks_being_loaded:
