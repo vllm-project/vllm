@@ -10,7 +10,10 @@ import torch.nn.functional as F
 
 from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.forward_context import set_forward_context
-from vllm.model_executor.layers.fused_moe.oracle.nvfp4 import NvFp4MoeBackend
+from vllm.model_executor.layers.fused_moe.oracle.nvfp4 import (
+    NvFp4MoeBackend,
+    make_nvfp4_moe_quant_config,
+)
 from vllm.model_executor.layers.fused_moe.runner import moe_runner  # noqa: F401
 from vllm.model_executor.layers.fused_moe.runner.moe_runner_interface import (
     MoERunnerInterface,
@@ -65,6 +68,52 @@ def test_shared_nvfp4_input_scales_have_writable_storage(monkeypatch):
     a2_scale.copy_(distinct_values)
     torch.testing.assert_close(a13_scale, distinct_values)
     torch.testing.assert_close(a2_scale, distinct_values)
+
+
+@pytest.mark.parametrize("num_experts", [1, 4])
+@pytest.mark.parametrize(
+    "backend",
+    [
+        NvFp4MoeBackend.FLASHINFER_CUTLASS,
+        NvFp4MoeBackend.FLASHINFER_TRTLLM,
+        NvFp4MoeBackend.VLLM_CUTLASS,
+    ],
+)
+def test_nvfp4_fc1_scale_metadata_preserves_backend_semantics(backend, num_experts):
+    shared_fc1 = backend == NvFp4MoeBackend.FLASHINFER_CUTLASS
+    a13 = (
+        torch.full((num_experts,), 4.0)
+        if shared_fc1
+        else torch.arange(1, num_experts + 1, dtype=torch.float32)
+    )
+    a2 = torch.arange(2, num_experts + 2, dtype=torch.float32)
+    block_scale = torch.ones((num_experts, 2, 4))
+    weight_scale = torch.arange(1, num_experts + 1, dtype=torch.float32)
+    layer = torch.nn.Module()
+
+    def make_config():
+        return make_nvfp4_moe_quant_config(
+            backend,
+            block_scale,
+            block_scale,
+            weight_scale,
+            weight_scale,
+            a13,
+            a2,
+            layer=layer,
+        )
+
+    config = make_config()
+    expected = (1.0 / a13)[0] if shared_fc1 else 1.0 / a13
+    torch.testing.assert_close(config.a1_gscale, expected, rtol=0, atol=0)
+    torch.testing.assert_close(config.a2_gscale, 1.0 / a2, rtol=0, atol=0)
+    assert config.a1_gscale.device == a13.device
+    assert config.a1_gscale.dtype == a13.dtype
+    assert config.w1_scale is block_scale and config.w2_scale is block_scale
+    assert config.g1_alphas is weight_scale and config.g2_alphas is weight_scale
+    rebuilt = make_config()
+    assert rebuilt.a1_gscale is config.a1_gscale
+    assert rebuilt.a2_gscale is config.a2_gscale
 
 
 def test_align_trtllm_fp4_moe_hidden_dim_noop():
