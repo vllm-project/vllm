@@ -113,9 +113,11 @@ impl<T: Tokenizer + ?Sized> DecodeStream<'_, T> {
             return Ok(None);
         }
         let own = self.tokenizer.decode(&[token_id], self.skip_special_tokens)?;
+        // Bytes of this token still pending are not in `new_chunk` yet.
+        let own = &own[..determined_len(&own)];
         let independent = !own.is_empty()
             && new_chunk.len() == pending_chunk.len() + own.len()
-            && new_chunk.ends_with(&own);
+            && new_chunk.ends_with(own);
         Ok(independent.then_some(pending_chunk.len()))
     }
 
@@ -212,6 +214,12 @@ impl<T: Tokenizer + ?Sized> DecodeStream<'_, T> {
     }
 }
 
+/// Length of the text in `string` that later tokens cannot change: all but a
+/// trailing run of U+FFFD, which is what an incomplete character decodes to.
+fn determined_len(string: &str) -> usize {
+    string.trim_end_matches('\u{FFFD}').len()
+}
+
 impl<T: Tokenizer + ?Sized> IncrementalDecoder for DecodeStream<'_, T> {
     fn push_token(&mut self, token_id: u32) -> Result<usize> {
         if !self.prefix_seeded && !self.ids.is_empty() {
@@ -222,7 +230,8 @@ impl<T: Tokenizer + ?Sized> IncrementalDecoder for DecodeStream<'_, T> {
         self.ids.push(token_id);
         let string = self.tokenizer.decode(&self.ids, self.skip_special_tokens)?;
         let prefix_len = self.prefix.len();
-        let produced_text = string.len() > prefix_len && !string.ends_with('\u{FFFD}');
+        let determined = determined_len(&string);
+        let produced_text = determined > prefix_len;
 
         // Skipped undefined IDs leave the decoded text unchanged. Check only
         // non-emitting steps to avoid id_to_token's lookup and String allocation
@@ -241,7 +250,7 @@ impl<T: Tokenizer + ?Sized> IncrementalDecoder for DecodeStream<'_, T> {
         }
 
         // Ensure we split at a utf-8 char boundary.
-        let new_chunk = &string[string.floor_char_boundary(prefix_len)..];
+        let new_chunk = &string[string.floor_char_boundary(prefix_len)..determined];
         // Text is released, so the pending group resolves in this push either
         // way; never carry its joint decode into a later push.
         let pending = self.pending_string.take();
@@ -265,10 +274,29 @@ impl<T: Tokenizer + ?Sized> IncrementalDecoder for DecodeStream<'_, T> {
                 self.decoded.append_visible_text(new_chunk);
             }
         }
-        self.ids.drain(..self.prefix_index);
-        self.prefix = self.tokenizer.decode(&self.ids, self.skip_special_tokens)?;
-        self.prefix_index = self.ids.len();
-        Ok(new_chunk.len())
+        let new_bytes = new_chunk.len();
+        if determined == string.len() {
+            self.ids.drain(..self.prefix_index);
+            self.prefix = self.tokenizer.decode(&self.ids, self.skip_special_tokens)?;
+            self.prefix_index = self.ids.len();
+        } else {
+            // This token completed characters and also started one. Only its
+            // own bytes can hold the start, so the window restarts from it when
+            // its decode ends in the same incomplete text; otherwise keep the
+            // window. Either way a run of such tokens releases each character.
+            let pending = &string[determined..];
+            let own = self.tokenizer.decode(&[token_id], self.skip_special_tokens)?;
+            if own.ends_with(pending) {
+                self.ids.drain(..self.ids.len() - 1);
+                self.prefix_index = 0;
+                self.prefix = own[..own.len() - pending.len()].to_owned();
+                self.pending_string = Some(own);
+            } else {
+                self.prefix = string[..determined].to_owned();
+                self.pending_string = Some(string);
+            }
+        }
+        Ok(new_bytes)
     }
 
     fn next_chunk(&mut self) -> Option<DecodedText> {
@@ -312,6 +340,8 @@ impl<T: Tokenizer + ?Sized> IncrementalDecoder for DecodeStream<'_, T> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use super::*;
     use crate::AddedTokens;
     use crate::test_utils::TestTokenizer;
@@ -393,6 +423,79 @@ mod tests {
         // Flush forces out whatever the decoder can produce (lossy replacement).
         let (last_chunk, _full_text) = decoder.flush(None).unwrap();
         assert!(last_chunk.is_some());
+    }
+
+    /// Backend whose tokens are byte pieces, as in byte-level BPE, where one
+    /// token can finish a character and start the next: ធ is E1 9E 92. Records
+    /// the longest sequence it was asked to decode.
+    #[derive(Debug, Default)]
+    struct BytePieceBackend {
+        longest_decode: AtomicUsize,
+    }
+
+    impl Tokenizer for BytePieceBackend {
+        fn encode_with(
+            &self,
+            _text: &str,
+            _add_special_tokens: bool,
+            _added_tokens: AddedTokens,
+        ) -> Result<Vec<u32>> {
+            unreachable!()
+        }
+
+        fn decode(&self, token_ids: &[u32], _skip_special_tokens: bool) -> Result<String> {
+            self.longest_decode.fetch_max(token_ids.len(), Ordering::Relaxed);
+            let bytes: Vec<u8> = token_ids
+                .iter()
+                .flat_map(|id| match id {
+                    1 => &b"\xe1\x9e"[..],
+                    2 => b"\x92\xe1\x9e",
+                    3 => b"\x92",
+                    _ => unreachable!("unexpected token id: {id}"),
+                })
+                .copied()
+                .collect();
+            Ok(String::from_utf8_lossy(&bytes).into_owned())
+        }
+
+        fn token_to_id(&self, _token: &str) -> Option<u32> {
+            unreachable!()
+        }
+
+        fn id_to_token(&self, id: u32) -> Option<String> {
+            Some(id.to_string())
+        }
+    }
+
+    #[test]
+    fn releases_each_character_a_straddling_token_completes() {
+        let backend = BytePieceBackend::default();
+        let mut decoder = backend.create_decode_stream(&[], false, 0);
+
+        let new_bytes = [1, 2, 2, 3].map(|id| decoder.push_token(id).unwrap());
+        assert_eq!(new_bytes, [0, 3, 3, 3]);
+        let (_, full) = decoder.flush(None).unwrap();
+        assert_eq!(full.text, "ធធធ");
+        // Each token is anchored at the character holding its first byte.
+        let anchors = full.attributions.iter().map(|attribution| attribution.anchor);
+        assert_eq!(
+            anchors.collect::<Vec<_>>(),
+            [0, 0, 3, 6].map(|byte_offset| TokenAnchor::Visible { byte_offset })
+        );
+    }
+
+    /// A run of tokens that each finish one character and start the next has
+    /// no clean boundary, yet the decoded window stays short.
+    #[test]
+    fn straddling_run_keeps_decode_window_short() {
+        let backend = BytePieceBackend::default();
+        let mut decoder = backend.create_decode_stream(&[], false, 0);
+
+        decoder.push_token(1).unwrap();
+        for _ in 0..100 {
+            assert_eq!(decoder.push_token(2).unwrap(), "ធ".len());
+        }
+        assert!(backend.longest_decode.load(Ordering::Relaxed) <= 3);
     }
 
     /// Backend where token 0 is a special token.
