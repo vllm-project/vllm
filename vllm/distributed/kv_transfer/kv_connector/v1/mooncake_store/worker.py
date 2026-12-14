@@ -2573,29 +2573,41 @@ class MooncakeStoreWorker:
         """
         if self._capacity_only:
             return [False] * len(keys)
-        # Store object -> its index; keys that share a chunk share its objects.
+        # Store object -> its index.
         objects: dict[str, int] = {}
-        # (token database, chunk end) -> the indices of the chunk's objects.
-        chunks: dict[tuple[int, int], list[int]] = {}
-        key_objects: list[list[int]] = []
+        # The keys of one block are prefixes of each other. In the token order
+        # core sends them, a block's Store chunks are walked once: each key
+        # continues the block's walk past its last full chunk, and restarts it
+        # only if the key ends before that point. Per key: whether it restarts
+        # the walk, the objects of the full chunks it walks, and those of its
+        # partial last chunk.
+        walks: list[tuple[bool, list[int], list[int]]] = []
+        block: tuple[int, int] | None = None
+        walked = 0
         for group_id, start, end in keys:
             g_idx = self.store_group_ids[group_id]
-            indices: list[int] = []
-            for _, chunk_end, chunk_hash in self.token_dbs[g_idx].process_tokens(
-                end, block_hashes, start
+            db = self.token_dbs[g_idx]
+            restart = block != (g_idx, start) or end < walked
+            if restart:
+                block, walked = (g_idx, start), start
+            full: list[int] = []
+            tail: list[int] = []
+            for chunk_start, chunk_end, chunk_hash in db.process_tokens(
+                end, block_hashes, walked
             ):
-                chunk = chunks.get((g_idx, chunk_end))
-                if chunk is None:
-                    hash_hex = chunk_hash.hex()
-                    chunk = chunks[g_idx, chunk_end] = [
-                        objects.setdefault(
-                            PoolKey.build_key_string(key_prefix, hash_hex),
-                            len(objects),
-                        )
-                        for key_prefix in self._lookup_key_prefixes[g_idx]
-                    ]
-                indices.extend(chunk)
-            key_objects.append(indices)
+                hash_hex = chunk_hash.hex()
+                chunk = [
+                    objects.setdefault(
+                        PoolKey.build_key_string(key_prefix, hash_hex), len(objects)
+                    )
+                    for key_prefix in self._lookup_key_prefixes[g_idx]
+                ]
+                if chunk_end - chunk_start == db.chunk_size:
+                    full += chunk
+                    walked = chunk_end
+                else:
+                    tail = chunk
+            walks.append((restart, full, tail))
         if not objects:
             return [False] * len(keys)
 
@@ -2632,7 +2644,18 @@ class MooncakeStoreWorker:
         )
         if failed_keys:
             return None
-        return [all(res[i] == 1 for i in indices) for indices in key_objects]
+
+        held = [value == 1 for value in res]
+        present: list[bool] = []
+        # Whether the full chunks walked so far in the current block are held.
+        prefix_held = True
+        for restart, full, tail in walks:
+            if restart:
+                prefix_held = True
+            if full:
+                prefix_held = prefix_held and all(map(held.__getitem__, full))
+            present.append(prefix_held and all(map(held.__getitem__, tail)))
+        return present
 
     def get_kv_events(self) -> list[BlockStored]:
         if self.enable_kv_events and self.kv_send_thread is not None:

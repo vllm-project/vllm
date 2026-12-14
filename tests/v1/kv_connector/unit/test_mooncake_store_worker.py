@@ -5328,17 +5328,34 @@ def test_presence_requires_every_mamba_shard():
 
 
 @pytest.mark.parametrize(
-    "missing_chunk, expected",
-    [(None, [True, True]), (1, [False, True]), (5, [True, False])],
+    "chunk_size, missing_chunk, expected",
+    [
+        (4, None, [True] * 8),
+        (4, 1, [True, False, False, False, True, True, True, True]),
+        (4, 5, [True, True, True, True, True, False, False, False]),
+        # 8-token chunks: a key ending inside one reads its partial object.
+        (8, 1, [True, False, False, False, True, True, True, True]),
+        (8, 2, [True, True, False, True, True, True, True, True]),
+        (8, 5, [True, True, True, True, True, False, False, False]),
+    ],
 )
-def test_presence_requires_all_attention_chunks_in_page(missing_chunk, expected):
-    """A page key cannot hide an absent interior Store chunk."""
+def test_presence_requires_every_store_chunk_of_a_key(
+    chunk_size, missing_chunk, expected
+):
+    """A key is held only if every Store chunk from its block's start to its
+    end is, whatever order the keys come in: a block key cannot hide an absent
+    interior chunk, and a key ending inside a chunk needs that chunk's partial
+    object instead of the full one."""
     worker = _make_bare_worker(block_size=16)
     worker.token_dbs = [
         _rank_local_db(
-            KeyMetadata("test-model", 0, 0, 0, (0, 2)), chunk_size=4, hash_block_size=4
+            KeyMetadata("test-model", 0, 0, 0, (0, 2)),
+            chunk_size=chunk_size,
+            hash_block_size=4,
         )
     ]
+    # Every 4-token end of two 16-token blocks.
+    keys = [(0, start, start + end) for start in (0, 16) for end in (4, 8, 12, 16)]
     hashes = [BlockHash(f"h{i}".encode()) for i in range(8)]
     present = {
         f"@group:0@{block_hash.hex()}"
@@ -5349,7 +5366,8 @@ def test_presence_requires_all_attention_chunks_in_page(missing_chunk, expected)
         int(any(name.endswith(suffix) for suffix in present)) for name in names
     ]
 
-    assert _present(worker, [(0, 0, 16), (0, 16, 32)], hashes) == expected
+    assert _present(worker, keys, hashes) == expected
+    assert _present(worker, keys[::-1], hashes) == expected[::-1]
 
 
 def test_presence_requires_all_dcp_rank_namespaces():
