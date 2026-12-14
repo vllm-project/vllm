@@ -1565,7 +1565,7 @@ class NixlBaseConnectorWorker:
             if self.use_host_buffer:
                 # Our own staging copy of the layer: compact blocks.
                 storage = cache.untyped_storage()
-                memory_ptr, memory_len = storage.data_ptr(), storage.nbytes()
+                memory_ranges = [(storage.data_ptr(), storage.nbytes())]
                 base_addr = cache.data_ptr()
                 block_stride = block_len = cache.stride(0) * cache.element_size()
                 num_blocks = cache.shape[0]
@@ -1575,12 +1575,9 @@ class NixlBaseConnectorWorker:
                 page_regions = memory.placement.layers[layer_name]
                 pool = page_regions[0].pool
                 base_addr = memory.address(page_regions[0])
-                registered = next(
-                    r
-                    for r in memory.registration_ranges[pool]
-                    if 0 <= base_addr - r.data_ptr() < r.nbytes
-                )
-                memory_ptr, memory_len = registered.data_ptr(), registered.nbytes
+                memory_ranges = [
+                    (r.data_ptr(), r.nbytes) for r in memory.registration_ranges[pool]
+                ]
                 block_stride = page_regions[0].block_stride // physical_blocks
                 block_len = sum(r.length for r in page_regions) // physical_blocks
                 num_blocks = config.pool_num_blocks(pool) * physical_blocks
@@ -1592,9 +1589,9 @@ class NixlBaseConnectorWorker:
                 mem_type = self.nixl_memory_type
                 region_device_id = max(cache.get_device(), 0)
                 self.device_id = region_device_id
-            registration_ranges.setdefault(mem_type, {}).setdefault(
-                memory_ptr, (memory_ptr, memory_len, region_device_id, "")
-            )
+            ranges = registration_ranges.setdefault(mem_type, {})
+            for ptr, nbytes in memory_ranges:
+                ranges.setdefault(ptr, (ptr, nbytes, region_device_id, ""))
             if cache.ndim == 4 and layer_spec.has_layer_views:
                 block = byte_view(cache)
             else:
