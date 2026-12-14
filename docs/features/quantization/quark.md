@@ -296,6 +296,13 @@ python quantize_quark.py --model_dir Qwen/Qwen1.5-MoE-A2.7B-Chat \
 
 The current integration supports [all combination of FP4, FP6_E3M2, FP6_E2M3](https://github.com/vllm-project/vllm/blob/main/vllm/model_executor/layers/quantization/utils/ocp_mx_utils.py) used for either weights or activations.
 
+### RDNA4 MXFP4 MoE
+
+On ROCm gfx1200 and gfx1201, set `--moe-backend rdna4` to select the native
+HIP backend for weight-only MXFP4 mixture-of-experts checkpoints such as
+`openai/gpt-oss-20b`. This opt-in backend quantizes activations to FP8 per
+token and currently requires expert parallelism to be disabled.
+
 ## Using Quark Quantized layerwise Auto Mixed Precision (AMP) Models
 
 vLLM also supports loading layerwise mixed precision model quantized using AMD Quark. Currently, mixed scheme of {MXFP4, FP8} is supported, where FP8 here denotes for FP8 per-tensor scheme. More mixed precision schemes are planned to be supported in a near future, including
