@@ -187,12 +187,12 @@ class FakeMooncakeStore:
 
 @pytest.fixture(autouse=True)
 def install_fake_mooncake_store(monkeypatch: pytest.MonkeyPatch) -> None:
-    store_module = types.ModuleType("mooncake.store")
-    store_module.PieceTarget = FakePieceTarget  # type: ignore[attr-defined]
-    store_module.PutItem = FakePutItem  # type: ignore[attr-defined]
-    mooncake_module = types.ModuleType("mooncake")
-    mooncake_module.store = store_module  # type: ignore[attr-defined]
-    mooncake_module.__path__ = []  # type: ignore[attr-defined]
+    store_module: Any = types.ModuleType("mooncake.store")
+    store_module.PieceTarget = FakePieceTarget
+    store_module.PutItem = FakePutItem
+    mooncake_module: Any = types.ModuleType("mooncake")
+    mooncake_module.store = store_module
+    mooncake_module.__path__ = []
     monkeypatch.setitem(sys.modules, "mooncake", mooncake_module)
     monkeypatch.setitem(sys.modules, "mooncake.store", store_module)
 
@@ -208,7 +208,15 @@ def _bare_worker(tp_rank, tp_size, dcp_size, factors, *, enable_piece_put=True):
     worker._group_tp_replication_factors = factors
     worker._kv_cache_groups = cast(
         Any,
-        [types.SimpleNamespace(block_size=16, prefix_cacheable=True) for _ in factors],
+        [
+            types.SimpleNamespace(
+                block_size=16,
+                prefix_cacheable=True,
+                layer_names=["layer"],
+                kv_cache_specs={"layer": object()},
+            )
+            for _ in factors
+        ],
     )
     worker._group_piece_specs = worker._compute_group_piece_specs()
     return worker
@@ -475,7 +483,7 @@ def test_hybrid_boundary_put_uses_piece_put() -> None:
     store.piece_put_calls.clear()
     cache = torch.zeros((2, 8), dtype=torch.uint8)
     cache[1].fill_(tp_rank)
-    dbs[1].store_layout.register_kv_caches([cache], 2)
+    dbs[1].store_layout.register_kv_caches([cache], 2, layer_names=["layer"])
     config = _config(group_ids=["original-0", "original-1"])
     sending = _make_sending_thread(
         MooncakeStoreService(store),

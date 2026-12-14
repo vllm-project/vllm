@@ -32,6 +32,9 @@ class _PrimaryTier(Protocol):
     @property
     def block_size_bytes(self) -> int: ...
 
+    @property
+    def num_blocks(self) -> int: ...
+
     def get(self, key: str) -> _PrimaryEntry | None: ...
 
     def pin(self, key: str) -> None: ...
@@ -288,6 +291,11 @@ class ECTieringManager:
         logical_size_bytes = shape[0] * shape[1] * element_size
         block_size_bytes = self._primary.block_size_bytes
         num_blocks = (logical_size_bytes + block_size_bytes - 1) // block_size_bytes
+        if num_blocks > self._primary.num_blocks:
+            # A persisted entry may outlive a larger CPU budget. Recompute it
+            # without probing or removing the valid full-block file.
+            self._prefetch_probes.pop(identifier, None)
+            return True
         file_size_bytes = num_blocks * block_size_bytes
         cache_key = build_ec_cache_key(
             self._namespace_digest,
@@ -333,7 +341,9 @@ class ECTieringManager:
             self._pending_read_identifiers.remove(identifier)
             if completion.success:
                 self._primary.mark_ready(identifier)
-                if self._prefetch_waiters.get(identifier):
+                if self._prefetch_waiters.get(identifier) and (
+                    self._primary.get(identifier) is not None
+                ):
                     self._primary.pin(identifier)
                     self._prefetch_holds.add(identifier)
             else:

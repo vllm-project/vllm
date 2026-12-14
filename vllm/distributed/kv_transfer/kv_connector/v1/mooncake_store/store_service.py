@@ -90,7 +90,7 @@ class MooncakeStoreService:
             raise ValueError(
                 f"Mooncake PiecePut expects {count} group ids, got {len(group_ids)}"
             )
-        from mooncake.store import PieceTarget, PutItem  # type: ignore
+        from mooncake.store import PieceTarget, PutItem
 
         rotation = tp_rank % count if count > 1 else 0
         order = list(range(rotation, count)) + list(range(rotation))
