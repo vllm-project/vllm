@@ -767,8 +767,6 @@ def test_aiter_moe_a4w4_dsv4_target_model_only(
     from vllm.compilation.backends import set_model_tag
 
     _assert_aiter_supported()
-    if not rocm_aiter_ops.fused_moe_supports_quant_dtype_a():
-        pytest.skip("AITER build without fused_moe(quant_dtype_a=...)")
 
     fake_vllm_config = types.SimpleNamespace(
         model_config=types.SimpleNamespace(
