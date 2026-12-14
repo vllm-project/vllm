@@ -15,7 +15,7 @@ import os
 import threading
 import time
 import uuid
-from collections.abc import Generator, Iterable, Sequence
+from collections.abc import Collection, Generator, Iterable, Sequence
 from contextlib import contextmanager
 from typing import cast
 from unittest.mock import MagicMock, patch
@@ -71,6 +71,7 @@ from vllm.v1.kv_offload.tiering.backpressure import EMABackpressureDetector
 from vllm.v1.kv_offload.tiering.base import (
     JobResult,
     ParentContext,
+    ParentManager,
     SecondaryTierManager,
     SecondaryTierRequestContext,
     TieringOffloadingMetrics,
@@ -5069,6 +5070,64 @@ def test_tiering_request_invalidate_keeps_promoted_keys():
     mgr.on_new_request(other)
     assert mgr.lookup([k1], other)[0] is LookupResult.HIT
     assert mgr.primary_tier.lookup([k2], other)[0] is LookupResult.MISS
+
+
+class _DiscardingTier(MetricsSecondaryTierManager):
+    """Records discards, and relays a peer's report to its parent when served."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.discarded: list[list[OffloadKey]] = []
+        self.reported: list[OffloadKey] = []
+
+    def discard(self, keys: Collection[OffloadKey]) -> None:
+        self.discarded.append(list(keys))
+
+    def serve_external_requests(self, parent: ParentManager) -> None:
+        if self.reported:
+            parent.discard(self.reported)
+            self.reported = []
+
+
+def test_tiering_discard_reaches_every_tier_but_the_reporting_one():
+    """A bad key leaves the primary and every other tier; a tier relaying a
+    peer's report is not told about it again, so reports cannot loop."""
+    primary = CPUPrimaryTierOffloadingManager(
+        num_chunks=2, mmap_region=_mock_mmap_region(2)
+    )
+    lock = threading.Lock()
+    tiers = [
+        _DiscardingTier(
+            offloading_spec=_MOCK_OFFLOADING_SPEC,
+            parent_ctx=_parent_ctx(primary.get_kv_memoryview(), lock),
+            tier_type=f"t{i}",
+        )
+        for i in range(2)
+    ]
+    mgr = TieringOffloadingManager(
+        lock=lock, primary_tier=primary, secondary_tiers=tiers
+    )
+    step = ScheduleEndContext(
+        new_req_ids=(), preempted_req_ids=(), live_plan_req_ids=()
+    )
+    trigger = StoreTrigger.ON_COMPUTE
+    k1, k2 = to_keys([1, 2])
+    req = ReqContext("r1")
+    mgr.on_new_request(req)
+    out = mgr.prepare_store([k1, k2], [16, 32], req, trigger=trigger)
+    assert out is not None
+    mgr.complete_store([k1, k2], [16, 32], req, trigger=trigger)
+    mgr.on_request_finished(req)
+
+    mgr.discard([k1])
+    other = ReqContext("r2")
+    assert mgr.primary_tier.lookup([k1], other)[0] is LookupResult.MISS
+    assert [t.discarded for t in tiers] == [[[k1]], [[k1]]]
+
+    tiers[0].reported = [k2]
+    mgr.on_schedule_end(step)
+    assert mgr.primary_tier.lookup([k2], other)[0] is LookupResult.MISS
+    assert [t.discarded for t in tiers] == [[[k1]], [[k1], [k2]]
 
 
 def test_tiering_invalidated_store_is_neither_promoted_nor_cascaded():

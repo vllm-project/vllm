@@ -453,6 +453,9 @@ class _SecondaryTierFacingParent(ParentManager):
     def refresh_request(self, req_id: str) -> None:
         self._m._ready_lookups.add(req_id)
 
+    def discard(self, keys: Collection[OffloadKey]) -> None:
+        self._m.discard(keys, exclude_tier_idx=self._origin_idx)
+
 
 class TieringOffloadingManager(OffloadingManager):
     """Orchestrates multi-tier KV cache offloading.
@@ -2292,6 +2295,23 @@ class TieringOffloadingManager(OffloadingManager):
             yield from tier.take_events()
 
     @override
+    @override
+    def discard(
+        self,
+        keys: Collection[OffloadKey],
+        *,
+        exclude_tier_idx: int | None = None,
+    ) -> None:
+        """Drop the keys from the primary tier and tell each secondary tier.
+
+        A tier that asks its parent to discard is excluded, so a tier relaying
+        a peer's report never sends it back.
+        """
+        self.primary_tier.discard(keys)
+        for tier_idx, tier in enumerate(self.secondary_tiers):
+            if tier_idx != exclude_tier_idx:
+                tier.discard(keys)
+
     def reset_cache(self) -> None:
         """Reset transfer bookkeeping and primary-tier cache.
 

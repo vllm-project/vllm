@@ -1240,3 +1240,32 @@ def test_invalidated_write_pending_chunk_is_not_retained_on_finish(
     _store(mgr, [k1])
     _store(mgr, [k2])
     assert _store(mgr, [k3]) == [k1]
+
+
+@pytest.mark.parametrize("policy", ["lru", "arc"])
+def test_discard_drops_retained_and_defers_in_use_chunks(
+    clock: _FakeClock, policy: str
+) -> None:
+    """Bad KV leaves the cache even when retained, and never under a reader."""
+    mgr = CPUOffloadingManager(num_chunks=3, cache_policy=policy, enable_events=True)
+    k1, k2, k3 = _key(1), _key(2), _key(3)
+    _store(mgr, [k1, k2], retain="L1")
+    _store(mgr, [k3])
+    loader = _ctx()
+    mgr.prepare_load([k2], loader)
+    list(mgr.take_events())
+
+    mgr.discard([k1, k2, _key(9)])
+    # Retained k1 is gone now; in-use k2 misses but keeps its chunk.
+    assert mgr.lookup(k1, _ctx()) is LookupResult.MISS
+    assert mgr.lookup(k2, _ctx()) is LookupResult.MISS
+    assert mgr.lookup(k3, _ctx()) is LookupResult.HIT
+    assert _retained(mgr) == 1
+    assert [e.keys for e in mgr.take_events() if e.removed] == [[k1]]
+    assert len(mgr._free_list) == 1
+
+    mgr.complete_load([k2], loader)
+    assert [e.keys for e in mgr.take_events() if e.removed] == [[k2]]
+    assert _retained(mgr) == 0
+    assert len(mgr._free_list) == 2
+    _assert_split(mgr)
