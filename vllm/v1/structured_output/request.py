@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import dataclasses
-import functools
 import json
 from concurrent.futures import Future
 from typing import TYPE_CHECKING, Any, cast
@@ -19,7 +18,6 @@ if TYPE_CHECKING:
 
 @dataclasses.dataclass
 class StructuredOutputRequest:
-    params: StructuredOutputsParams
     _grammar: (
         Future[StructuredOutputGrammar] | StructuredOutputGrammar | Exception | None
     ) = None
@@ -41,7 +39,7 @@ class StructuredOutputRequest:
         params = sampling_params.structured_outputs
         if not params or params.all_constraints_none():
             return None
-        return StructuredOutputRequest(params=params)
+        return StructuredOutputRequest()
 
     def _check_grammar_completion(self) -> bool:
         if isinstance(self._grammar, Future):
@@ -68,10 +66,6 @@ class StructuredOutputRequest:
         self, grammar: StructuredOutputGrammar | Future[StructuredOutputGrammar]
     ) -> None:
         self._grammar = grammar
-
-    @functools.cached_property
-    def structured_output_key(self) -> StructuredOutputKey:
-        return get_structured_output_key(self.params)
 
 
 def get_structured_output_key(params: StructuredOutputsParams) -> StructuredOutputKey:

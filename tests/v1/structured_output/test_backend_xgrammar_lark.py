@@ -17,6 +17,9 @@ from vllm.config.structured_outputs import StructuredOutputsBackend
 from vllm.exceptions import VLLMValidationError
 from vllm.sampling_params import SamplingParams, StructuredOutputsParams
 from vllm.tokenizers.mistral import MistralTokenizer
+from vllm.v1.structured_output.backend_selection import (
+    resolve_structured_output_backend,
+)
 from vllm.v1.structured_output.backend_types import StructuredOutputOptions
 from vllm.v1.structured_output.backend_xgrammar import (
     XgrammarBackend,
@@ -41,23 +44,19 @@ NUMBER: /[0-9]+/
 EBNF_GRAMMAR = 'root ::= "id=" [0-9]+'
 
 
-def _validate(
+def _resolve(
     grammar: str,
     backend: StructuredOutputsBackend = "xgrammar",
     tokenizer: object | None = None,
-) -> StructuredOutputsParams:
+) -> tuple[str, StructuredOutputsParams]:
     params = SamplingParams(structured_outputs=StructuredOutputsParams(grammar=grammar))
-    params._validate_structured_outputs(
-        _StubModelConfig(),
-        StructuredOutputsConfig(backend=backend),
+    resolved = resolve_structured_output_backend(
+        params,
+        backend,
         tokenizer=tokenizer or object(),
     )
     assert params.structured_outputs is not None
-    return params.structured_outputs
-
-
-class _StubModelConfig:
-    is_diffusion = False
+    return resolved, params.structured_outputs
 
 
 GRAMMARS = [
@@ -68,11 +67,11 @@ GRAMMARS = [
 
 @pytest.mark.parametrize("grammar", GRAMMARS)
 def test_validation_accepts_grammar_without_rewriting_it(grammar: str):
-    assert _validate(grammar).grammar == grammar
+    assert _resolve(grammar)[1].grammar == grammar
 
 
 def test_auto_backend_selects_xgrammar_for_lark():
-    assert _validate(LARK_GRAMMAR, backend="auto")._backend == "xgrammar"
+    assert _resolve(LARK_GRAMMAR, backend="auto")[0] == "xgrammar"
 
 
 @pytest.mark.parametrize("mode", [ToolChoiceEnum.required, ToolChoiceEnum.none])
@@ -97,7 +96,7 @@ def test_auto_backend_selects_guidance_for_mistral_lark(mode: ToolChoiceEnum):
         json_only=False,
         force_tool_names=False,
     )
-    assert _validate(grammar, "auto", tokenizer)._backend == "guidance"
+    assert _resolve(grammar, "auto", tokenizer)[0] == "guidance"
 
 
 @pytest.mark.parametrize(

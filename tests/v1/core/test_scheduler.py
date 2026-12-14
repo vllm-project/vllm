@@ -5794,7 +5794,6 @@ def test_grammar_compile_error_finishes_only_request(async_grammar: bool):
     manager._use_async_grammar_compilation = async_grammar
 
     structured_outputs = StructuredOutputsParams(json='{"type": "object"}')
-    structured_outputs._backend = "xgrammar"
     sampling_params = SamplingParams(
         max_tokens=16, structured_outputs=structured_outputs
     )

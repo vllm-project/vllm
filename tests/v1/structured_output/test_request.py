@@ -4,12 +4,11 @@
 
 from concurrent.futures import Future
 
-from vllm.sampling_params import StructuredOutputsParams
 from vllm.v1.structured_output.request import StructuredOutputRequest
 
 
 def _request_with_future(fut: Future) -> StructuredOutputRequest:
-    req = StructuredOutputRequest(params=StructuredOutputsParams(regex="a+"))
+    req = StructuredOutputRequest()
     req.grammar = fut
     return req
 
