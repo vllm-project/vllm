@@ -1854,7 +1854,7 @@ def test_attention_post_load_reads_normalized_transform(dist_init):
     assert transform.weight.partitions[0].data[0, 0].item() == 0.5
 
 
-@pytest.mark.parametrize("platform", ["nvidia", "amd"])
+@pytest.mark.parametrize("platform", ["nvidia", "amd", "xpu"])
 def test_ergo_residual_coefficients_keep_addresses_after_reload(platform: str):
     """ErgoResidual coefficients are updated in place (#72247).
 

@@ -208,6 +208,36 @@ def test_moe_block_matches_torch(
                 # bf16 roundings (activations, routes, output) in fp32
                 # accumulation: a few 2^-9 relative.
                 assert err < 1e-2, f"{name} rel-L2 {err:.2e}"
+            if isinstance(kernel.fused_experts, XPUExperts):
+                _check_hook_rows(block, kernel.fused_experts, x.to(DEVICE), config)
     finally:
         reset_workspace_manager()
         cleanup_dist_env_and_memory()
+
+
+def _check_hook_rows(block, fused, x, config):
+    """The `XPUExperts` hook contract on its own: the unweighted GEMM2 rows and
+    the row map it hands to `post_gemm2_hook` reduce, with the routing weights,
+    to the kernel's own weighted gather without a hook."""
+    from vllm.forward_context import set_forward_context
+
+    def reduce_routes(unfinalized, output):
+        idx = unfinalized.expanded_idx_to_permuted_idx.long()
+        rows = unfinalized.gemm2_permuted[idx.clamp(min=0)].float()
+        weights = unfinalized.expert_weights.float() * (idx >= 0)
+        output.copy_((rows * weights.unsqueeze(-1)).sum(dim=1))
+
+    ergo_hook = fused.post_gemm2_hook
+    try:
+        with set_forward_context(None, config), torch.inference_mode():
+            logits, _ = block.gate(x)
+            fused.post_gemm2_hook = reduce_routes
+            hooked = block.experts(hidden_states=x, router_logits=logits)
+            fused.post_gemm2_hook = None
+            stock = block.experts(hidden_states=x, router_logits=logits)
+    finally:
+        fused.post_gemm2_hook = ergo_hook
+    # Both sum the same bf16 rows; they differ only in the order and precision
+    # of the weighted sum, i.e. by bf16 output rounding.
+    ulp = torch.finfo(torch.bfloat16).eps * stock.abs().max().item()
+    torch.testing.assert_close(hooked, stock, atol=2 * ulp, rtol=0)

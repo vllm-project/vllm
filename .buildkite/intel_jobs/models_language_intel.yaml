@@ -85,16 +85,22 @@ steps:
   source_file_dependencies:
   - vllm/models/ergo/__init__.py
   - vllm/models/ergo/configs.py
+  - vllm/models/ergo/strict_thinking.py
   - vllm/models/ergo/xpu/
   - vllm/model_executor/layers/fused_moe/
   - vllm/model_executor/layers/attention/
+  - vllm/model_executor/layers/layernorm.py
   - vllm/model_executor/layers/linear.py
   - vllm/model_executor/layers/rotary_embedding/
   - vllm/model_executor/layers/quantization/mxfp4.py
+  - vllm/model_executor/layers/quantization/utils/mxfp8_utils.py
   - vllm/model_executor/model_loader/weight_utils.py
   - vllm/triton_utils/
+  - vllm/utils/torch_utils.py
   - vllm/platforms/xpu.py
+  - vllm/v1/worker/xpu_model_runner.py
   - requirements/xpu.txt
-  - tests/models/ergo/
+  - tests/models/ergo/xpu/
+  - tests/models/ergo/test_strict_thinking.py
   commands:
-    - pytest -v -s tests/models/ergo/xpu
+    - pytest -v -s tests/models/ergo/xpu tests/models/ergo/test_strict_thinking.py

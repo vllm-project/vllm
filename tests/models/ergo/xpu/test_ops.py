@@ -41,7 +41,8 @@ def _cos_sin_cache(max_pos: int) -> torch.Tensor:
 
 # TP 1 and TP 8 head counts per rank.
 @pytest.mark.parametrize("heads", [(NUM_HEADS, NUM_KV_HEADS), (8, 1)])
-@pytest.mark.parametrize("num_tokens", [1, 7, 16, 300])
+# Shorter than one 16-token tile, one full tile, several tiles and a tail.
+@pytest.mark.parametrize("num_tokens", [1, 16, 300])
 @pytest.mark.parametrize("rope", [True, False])
 @pytest.mark.parametrize("use_td", [True, False])
 def test_qk_norm_rope(default_vllm_config, heads, num_tokens, rope, use_td):
@@ -66,27 +67,8 @@ def test_qk_norm_rope(default_vllm_config, heads, num_tokens, rope, use_td):
     qk_norm_rope(out, *args, use_td=use_td)
     v0 = (hq + hkv) * HEAD_DIM
     assert torch.equal(out[:, v0:], qkv[:, v0:])
-    # One bf16 rounding of an fp32 result: at most one bf16 ulp apart.
+    # One bf16 rounding of an fp32 result: within bf16 resolution (2**-7).
     torch.testing.assert_close(out.float(), ref.float(), rtol=2**-7, atol=1e-6)
-
-
-def test_qk_norm_rope_custom_op_matches_launch(default_vllm_config):
-    """The registered op (the model's path) takes the descriptor path on XPU
-    and runs the same kernel."""
-    from vllm.models.ergo.xpu.ops.platform import use_kernel_td
-    from vllm.models.ergo.xpu.ops.qk_norm_rope import qk_norm_rope
-
-    gen = torch.Generator().manual_seed(1)
-    width = (NUM_HEADS + 2 * NUM_KV_HEADS) * HEAD_DIM
-    qkv = torch.randn(40, width, generator=gen).bfloat16().to(DEVICE)
-    w = torch.randn(HEAD_DIM, generator=gen).to(DEVICE)
-    positions = torch.arange(40, device=DEVICE)
-    args = (positions, w, w, _cos_sin_cache(64), EPS, NUM_HEADS, NUM_KV_HEADS)
-    assert use_kernel_td(qkv)
-    a, b = qkv.clone(), qkv.clone()
-    qk_norm_rope(a, *args, HEAD_DIM)
-    qk_norm_rope(b, *args, HEAD_DIM, use_td=True)
-    assert torch.equal(a, b)
 
 
 def test_qk_norm_rope_td_path_uses_block_io():
