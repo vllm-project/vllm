@@ -38,6 +38,7 @@ from vllm.distributed.ec_transfer import (
     get_ec_transfer,
     has_ec_transfer,
 )
+from vllm.distributed.ep_collective_timing import EPCollectiveTimer
 from vllm.distributed.eplb.eplb_utils import override_envs_for_eplb
 from vllm.distributed.kv_transfer import (
     ensure_kv_transfer_initialized,
@@ -51,6 +52,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
 from vllm.distributed.parallel_state import (
     checkpoint_prepare_distributed_state,
     checkpoint_restore_distributed_state,
+    get_ep_group,
     get_pcp_group,
     get_pp_group,
     get_tp_group,
@@ -473,6 +475,23 @@ class Worker(WorkerBase):
             torch._C._accelerator_setAllocatorSettings(original_settings)
 
     @instrument(span_name="Init device")
+    def _maybe_time_ep_collectives(self) -> None:
+        """Time EP dispatch and combine wherever iterations are timed.
+
+        Runs before CUDA graph capture, so the captured graphs include it.
+        """
+        if (
+            self.iteration_timer is None
+            or not self.parallel_config.enable_expert_parallel
+            or not current_platform.is_cuda()
+        ):
+            return
+        ep_group = get_ep_group()
+        if ep_group.world_size > 1:
+            timer = EPCollectiveTimer(self.device)
+            ep_group.collective_timer = timer
+            self.iteration_timer.ep_collective_timer = timer
+
     def init_device(self):
         if self.device_config.device_type == "cuda":
             # This env var set by Ray causes exceptions with graph building.
@@ -538,6 +557,7 @@ class Worker(WorkerBase):
                 self.local_rank,
                 current_platform.dist_backend,
             )
+            self._maybe_time_ep_collectives()
 
             warn_if_flashinfer_kernels_missing()
 

@@ -63,6 +63,7 @@ from vllm.utils.torch_utils import (
 )
 
 if TYPE_CHECKING:
+    from vllm.distributed.ep_collective_timing import EPCollectiveTimer
     from vllm.distributed.stateless_coordinator import StatelessGroupCoordinator
 
 
@@ -551,6 +552,9 @@ class GroupCoordinator:
 
         self.use_device_communicator = use_device_communicator
         self.device_communicator = None
+        # Set on the EP group of a worker that times iterations; see
+        # vllm/distributed/ep_collective_timing.py.
+        self.collective_timer: EPCollectiveTimer | None = None
         if use_device_communicator and self.world_size > 1:
             device_comm_cls = resolve_obj_by_qualname(
                 current_platform.get_device_communicator_cls()
@@ -1439,12 +1443,13 @@ class GroupCoordinator:
         | tuple[torch.Tensor, torch.Tensor, list[torch.Tensor]]
     ):
         if self.device_communicator is not None:
-            return self.device_communicator.dispatch_router_logits(
-                hidden_states,
-                router_logits,
-                is_sequence_parallel,
-                extra_tensors,
-            )
+            with self._timed_collective(opens_layer=True):
+                return self.device_communicator.dispatch_router_logits(
+                    hidden_states,
+                    router_logits,
+                    is_sequence_parallel,
+                    extra_tensors,
+                )
         else:
             return hidden_states, router_logits
 
@@ -1460,13 +1465,14 @@ class GroupCoordinator:
         | tuple[torch.Tensor, torch.Tensor, torch.Tensor]
     ):
         if self.device_communicator is not None:
-            return self.device_communicator.dispatch(
-                hidden_states,
-                topk_weights,
-                topk_ids,
-                is_sequence_parallel,
-                extra_tensors,
-            )
+            with self._timed_collective(opens_layer=True):
+                return self.device_communicator.dispatch(
+                    hidden_states,
+                    topk_weights,
+                    topk_ids,
+                    is_sequence_parallel,
+                    extra_tensors,
+                )
         else:
             return hidden_states, topk_weights, topk_ids
 
@@ -1474,7 +1480,10 @@ class GroupCoordinator:
         self, hidden_states, is_sequence_parallel: bool = False
     ) -> torch.Tensor:
         if self.device_communicator is not None:
-            return self.device_communicator.combine(hidden_states, is_sequence_parallel)
+            with self._timed_collective(opens_layer=False):
+                return self.device_communicator.combine(
+                    hidden_states, is_sequence_parallel
+                )
         else:
             return hidden_states
 
@@ -1500,9 +1509,19 @@ class GroupCoordinator:
         if self.device_communicator is None:
             output.copy_(hidden_states)
             return output
-        return self.device_communicator.combine_into_output(
-            hidden_states, output, is_sequence_parallel
-        )
+        with self._timed_collective(opens_layer=False):
+            return self.device_communicator.combine_into_output(
+                hidden_states, output, is_sequence_parallel
+            )
+
+    @contextmanager
+    def _timed_collective(self, opens_layer: bool) -> Generator[None]:
+        timer = self.collective_timer
+        if timer is not None:
+            timer.begin(opens_layer)
+        yield
+        if timer is not None:
+            timer.end()
 
 
 _WORLD: GroupCoordinator | None = None

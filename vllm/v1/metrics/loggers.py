@@ -205,6 +205,8 @@ class LoggingStatLogger(StatLoggerBase):
         elapsed_msg = ""
         if details.elapsed_ms is not None:
             elapsed_msg = f", iteration elapsed time: {details.elapsed_ms:.2f} ms"
+        if details.ep_collective_ms is not None:
+            elapsed_msg += f", EP collective time: {details.ep_collective_ms:.2f} ms"
 
         logger.info(
             "%sIteration(%d): %d context requests, %d context tokens, "

@@ -7,6 +7,9 @@ stream: one before `execute_model`, one after `sample_tokens` returns. The
 interval covers the model forward pass, sampling and speculative drafting,
 including host submission gaps.
 
+On expert-parallel workers the iteration also carries the GPU time spent
+inside EP dispatch and combine, see vllm/distributed/ep_collective_timing.py.
+
 The end event is often still pending when the iteration's own output is built,
 so a finished timing leaves the worker as a record with the first reply built
 after its end event has completed: the iteration's own output, a later step's
@@ -33,6 +36,7 @@ from vllm.v1.outputs import AsyncModelRunnerOutput, ModelRunnerOutput
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
+    from vllm.distributed.ep_collective_timing import EPCollectiveTimer
     from vllm.v1.core.sched.output import SchedulerOutput
     from vllm.v1.outputs import KVConnectorOutput
 
@@ -66,6 +70,10 @@ class _TimedIteration:
     is_dummy: bool
     start: torch.Event
     end: torch.Event
+    # Pinned host copy of the sampled EP collective time in ns, complete with
+    # `end`, and the factor from the sampled MoE layers to all of them.
+    ep_collective_ns: torch.Tensor | None = None
+    ep_collective_scale: float | None = None
 
     def read(self) -> SchedulerIterationDetails:
         """Read the elapsed time. Both events must have completed."""
@@ -77,6 +85,11 @@ class _TimedIteration:
             num_generation_requests=details.num_generation_requests,
             num_generation_tokens=details.num_generation_tokens,
             elapsed_ms=self.start.elapsed_time(self.end),
+            ep_collective_ms=(
+                None
+                if self.ep_collective_ns is None or self.ep_collective_scale is None
+                else self.ep_collective_ns.item() * self.ep_collective_scale / 1e6
+            ),
             num_encoder_inputs=details.num_encoder_inputs,
             num_encoder_output_tokens=details.num_encoder_output_tokens,
             is_dummy=self.is_dummy,
@@ -94,25 +107,45 @@ class IterationTimer:
         self._indices = count()
         self._started: tuple[IterationDetails, bool, torch.Event | None] | None = None
         self._pending: deque[_TimedIteration] = deque()
+        # Set by the worker once the EP group exists.
+        self.ep_collective_timer: EPCollectiveTimer | None = None
 
     def start(self, details: IterationDetails | None, is_dummy: bool = False) -> None:
         """Begin an iteration, dropping any that never finished.
 
         Without a scheduling snapshot the iteration is not timed.
         """
-        self._started = (
-            None if details is None else (details, is_dummy, _record_event())
-        )
+        self._started = None
+        if details is None:
+            return
+        if self.ep_collective_timer is not None:
+            with _drop_on_cuda_error():
+                self.ep_collective_timer.reset()
+        self._started = (details, is_dummy, _record_event())
 
     def finish(self) -> None:
         if self._started is None:
             return
         details, is_dummy, start = self._started
         self._started = None
+        ep_timer, ep_ns = self.ep_collective_timer, None
+        if ep_timer is not None:
+            with _drop_on_cuda_error():
+                ep_ns = ep_timer.snapshot()
         # An iteration whose timing failed keeps its index, so the gap shows.
         index, end = next(self._indices), _record_event()
         if start is not None and end is not None:
-            self._pending.append(_TimedIteration(index, details, is_dummy, start, end))
+            self._pending.append(
+                _TimedIteration(
+                    index,
+                    details,
+                    is_dummy,
+                    start,
+                    end,
+                    ep_ns,
+                    None if ep_timer is None else ep_timer.scale,
+                )
+            )
 
     def take_ready(self) -> list[SchedulerIterationDetails]:
         """Pop the oldest iterations whose GPU work has completed."""
