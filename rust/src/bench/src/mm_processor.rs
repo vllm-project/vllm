@@ -23,7 +23,7 @@ use vllm_engine_core_client::{EngineCoreClient, EngineCoreClientConfig, Transpor
 use vllm_llm::EngineCoreLlm;
 use vllm_managed_engine::cli::ManagedEngineArgs;
 use vllm_managed_engine::{ManagedEngineConfig, ManagedEngineHandle};
-use vllm_mm_cache::MmCacheConfig;
+use vllm_mm_cache::{MmCacheConfig, MmHandouts};
 use vllm_text::TextLlm;
 use vllm_tracing::timing::RequestTimingStats;
 
@@ -311,10 +311,12 @@ async fn run_mm_processor_with_engine(
     .await
     .context("failed to connect to engine core")?;
 
+    let mut mm_handouts = None;
     if let Some(cache) = &mm_cache {
         let engine = client.ready_response();
         if engine.effective_data_parallel_size == 1 {
             cache.set_n_readers(engine.world_size as u32);
+            mm_handouts = Some(Arc::clone(cache) as Arc<dyn MmHandouts>);
         } else {
             tracing::warn!("Sending multimodal inputs inline for coordinated data parallel ranks.");
         }
@@ -322,7 +324,10 @@ async fn run_mm_processor_with_engine(
     }
 
     let chat = ChatLlm::new(
-        TextLlm::new(EngineCoreLlm::new(client), backends.text_backend),
+        TextLlm::new(
+            EngineCoreLlm::new(client).with_mm_handouts(mm_handouts),
+            backends.text_backend,
+        ),
         backends.chat_backend,
     )
     .with_mm_processor_cache(mm_cache);
