@@ -2058,7 +2058,9 @@ class ModelConfig:
         worker asks the model itself, which also implements
         `SupportsConceptClock`.
         """
-        stride = getattr(self.hf_config, "concept_stride", None)
+        stride = getattr(self.hf_text_config, "concept_stride", None)
+        if stride is None:
+            stride = getattr(self.hf_config, "concept_stride", None)
         if stride is None:
             return None
         if stride < 1:

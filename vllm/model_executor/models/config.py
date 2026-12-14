@@ -751,7 +751,7 @@ class LlamaNemotronVLConfig(VerifyAndUpdateConfig):
 class NCPQwen35V3ModelConfig(VerifyAndUpdateConfig):
     @classmethod
     def verify_and_update_config(cls, vllm_config: "VllmConfig") -> None:
-        """Validate and configure dual-clock constraints for NCPQwen35V3ForCausalLM."""
+        """Validate and configure dual-clock constraints for NCP Qwen3.5 v3."""
         model_config = vllm_config.model_config
         if vllm_config.speculative_config is not None:
             raise ValueError(
@@ -1303,6 +1303,7 @@ MODELS_CONFIG_MAP: dict[str, type[VerifyAndUpdateConfig]] = {
     "Mamba2ForCausalLM": MambaModelConfig,
     "MambaForCausalLM": MambaModelConfig,
     "NCPQwen35V3ForCausalLM": NCPQwen35V3ModelConfig,
+    "NCPQwen35V3VLForConditionalGeneration": NCPQwen35V3ModelConfig,
     "MiniMaxM3SparseForConditionalGeneration": (
         MiniMaxM3SparseForConditionalGenerationConfig
     ),

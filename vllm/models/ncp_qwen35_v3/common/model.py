@@ -89,7 +89,7 @@ from .tower import NCPDecoderTower, NCPEncoderTower, NCPPredictorTower
 class NCPQwen35V3ForCausalLM(nn.Module, IsHybrid):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__()
-        config = vllm_config.model_config.hf_config
+        config = vllm_config.model_config.hf_text_config
         self.config = config
         self.stride = config.concept_stride
         self.concept_stride = config.concept_stride

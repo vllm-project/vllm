@@ -1,7 +1,8 @@
 # NCP Qwen3.5 v3 in vLLM
 
 Architecture, KV cache layout, scheduling invariants, clock translation,
-absorbed MLA execution, and CUDA graph capture for `NCPQwen35V3ForCausalLM`.
+absorbed MLA execution, CUDA graph capture, and vision-language integration
+for `NCPQwen35V3ForCausalLM` and `NCPQwen35V3VLForConditionalGeneration`.
 
 ## 1. Architecture
 
@@ -117,15 +118,28 @@ During padded FULL graph replay, padded slots past live requests use `seq_len=0`
 - **Elementwise numerical agreement** with the checkpoint reference
   `modeling_ncp_qwen35_v3.py`.
 
-## 8. Engine Integration Points
+## 8. Vision-Language Integration
+
+`NCPQwen35V3VLForConditionalGeneration` (`model_type = "ncp_qwen35_v3_vl"`)
+attaches the Qwen3.5 Vision Transformer (`Qwen3_VisionTransformer`, DeepStack
+disabled) to `NCPQwen35V3ForCausalLM` via input-layer token embedding
+replacement and 1D RoPE (no M-RoPE). Visual features replace `image_token_id`
+and `video_token_id` rows inside `embed_input_ids` before entering the
+three-tower dual-clock language backbone. `NCPQwen35V3VLMultiModalProcessor`
+uses standard `Qwen3VLProcessor` preprocessing by default and switches to
+Route 1 right-bottom-pad image/video preprocessing (`common/image_prep.py`)
+when `ncp_vl_image_prep` / `ncp_vl_video_prep` blocks are declared in the
+checkpoint's preprocessor JSON files.
+
+## 9. Engine Integration Points
 
 | File | Role |
 |---|---|
 | `config/model.py` | `ModelConfig.concept_stride` |
 | `forward_context.py` | `concept_phase` on `BatchDescriptor` and `ForwardContext` |
 | `model_executor/models/config.py` | `NCPQwen35V3ModelConfig.verify_and_update_config` |
-| `model_executor/models/registry.py` | `NCPQwen35V3ForCausalLM` registration |
-| `transformers_utils/config.py`, `configs/__init__.py` | `NCPQwen35V3Config` registration |
+| `model_executor/models/registry.py` | `NCPQwen35V3ForCausalLM` and `NCPQwen35V3VLForConditionalGeneration` registration |
+| `transformers_utils/config.py`, `configs/__init__.py` | `NCPQwen35V3Config` and `NCPQwen35V3VLConfig` registration |
 | `v1/core/kv_cache_planning.py` | `_group_size_within_padding_budget` |
 | `v1/core/sched/scheduler.py` | Phase-aligned decode and `_concept_aligned_split` |
 | `v1/worker/gpu/concept_clock_utils.py` | Phase validation and metadata step counter |

@@ -18,14 +18,20 @@ than runtime exceptions:
   ``mix_norm_scale_add``, ``norm_add_norm``, and ``concept_fusion`` accuracy.
 - Concept-clock GDN and ``NCPConceptStore`` prefill checkpoint alignment and
   ``"align"``-mode metadata invariants.
+- ``NCPQwen35V3VLConfig`` validation, Route 1 image/video preprocessing,
+  placeholder expansion, and multimodal weight routing.
 """
 
+import json
 import tempfile
+from pathlib import Path
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
 import torch.nn.functional as F
+from PIL import Image
 
 from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.distributed import (
@@ -34,6 +40,7 @@ from vllm.distributed import (
     init_distributed_environment,
 )
 
+from vllm.model_executor.layers.fusion.mm_input_norm import FusedMMInputNorm
 from vllm.model_executor.layers.mamba.abstract import (
     get_mamba_prefill_checkpoint_alignment,
 )
@@ -46,9 +53,25 @@ from vllm.models.ncp_qwen35_v3.common.concept_state import (
     ConceptState,
     StepRows,
 )
-from vllm.models.ncp_qwen35_v3.common.config import NCPQwen35V3Config
+from vllm.models.ncp_qwen35_v3.common.config import (
+    NCPQwen35V3Config,
+    NCPQwen35V3VLConfig,
+)
 from vllm.models.ncp_qwen35_v3.common.gdn import NCPGatedDeltaNet
 from vllm.models.ncp_qwen35_v3.common.heads import PackedConceptHeads
+from vllm.models.ncp_qwen35_v3.common.image_prep import (
+    Route1ImagePrepConfig,
+    Route1VideoPrepConfig,
+    compute_route1_geometry,
+    get_route1_image_config,
+    get_route1_video_config,
+    preprocess_route1_images,
+    preprocess_route1_videos,
+)
+from vllm.models.ncp_qwen35_v3.common.vl import (
+    NCPQwen35V3VLForConditionalGeneration,
+    _replace_single_token_placeholders,
+)
 from vllm.models.ncp_qwen35_v3.nvidia import latent_mla
 from vllm.models.ncp_qwen35_v3.nvidia.concept_gdn import (
     NCPConceptGDNMetadataBuilder,
@@ -1360,3 +1383,228 @@ def test_concept_gdn_builder_align_mode_invariants():
     missing_indices = _make_builder(num_ckpt_blocks=0, indices=None)
     with pytest.raises(RuntimeError, match="mamba_aligned_state_indices"):
         missing_indices.build(0, common)
+
+
+def test_ncp_vl_config_construction_and_validation():
+    default_cfg = NCPQwen35V3VLConfig()
+    assert default_cfg.model_type == "ncp_qwen35_v3_vl"
+    assert default_cfg.concept_stride == 4
+    assert default_cfg.get_text_config() is default_cfg.text_config
+    assert default_cfg.vision_config.deepstack_visual_indexes == []
+    assert isinstance(default_cfg.to_diff_dict(), dict)
+
+    cfg = NCPQwen35V3VLConfig(
+        text_config={"hidden_size": 4096, "shift_tokens": 3},
+        vision_config={
+            "hidden_size": 1152,
+            "out_hidden_size": 4096,
+            "patch_size": 16,
+            "spatial_merge_size": 2,
+            "temporal_patch_size": 2,
+            "deepstack_visual_indexes": None,
+        },
+        projector_config={
+            "vision_hidden_size": 1152,
+            "text_hidden_size": 4096,
+            "spatial_merge_size": 2,
+            "deepstack_visual_indexes": [],
+        },
+        image_token_id=248056,
+        video_token_id=248057,
+    )
+    assert cfg.vision_config.deepstack_visual_indexes == []
+    assert cfg.concept_stride == 4
+
+    with pytest.raises(ValueError, match="deepstack_visual_indexes"):
+        NCPQwen35V3VLConfig(
+            text_config={"hidden_size": 4096, "shift_tokens": 3},
+            vision_config={
+                "out_hidden_size": 4096,
+                "deepstack_visual_indexes": [8, 16, 24],
+            },
+        )
+
+    with pytest.raises(ValueError, match="out_hidden_size"):
+        NCPQwen35V3VLConfig(
+            text_config={"hidden_size": 4096, "shift_tokens": 3},
+            vision_config={"out_hidden_size": 2048, "deepstack_visual_indexes": []},
+        )
+
+    with pytest.raises(ValueError, match="projector_config"):
+        NCPQwen35V3VLConfig(
+            text_config={"hidden_size": 4096, "shift_tokens": 3},
+            vision_config={
+                "hidden_size": 1152,
+                "out_hidden_size": 4096,
+                "deepstack_visual_indexes": [],
+            },
+            projector_config={"vision_hidden_size": 512, "text_hidden_size": 4096},
+        )
+
+    with pytest.raises(ValueError, match="invalid image_token_id"):
+        NCPQwen35V3VLConfig(
+            text_config={"hidden_size": 4096, "shift_tokens": 3, "eos_token_id": 10},
+            vision_config={"out_hidden_size": 4096, "deepstack_visual_indexes": []},
+            image_token_id=10,
+        )
+
+
+def test_route1_geometry_and_preprocessing():
+    # Native 1:1 when width * height <= max_pixels
+    sw, sh, pw, ph, grid = compute_route1_geometry(50, 40, max_pixels=4096)
+    assert (sw, sh, pw, ph, grid) == (50, 40, 64, 64, [1, 4, 4])
+
+    # Proportional downscale when exceeding max_pixels
+    sw, sh, pw, ph, grid = compute_route1_geometry(200, 100, max_pixels=5000)
+    assert (sw, sh) == (100, 50)
+    assert (pw, ph) == (128, 64)
+    assert grid == [1, 4, 8]
+
+    with pytest.raises(ValueError, match="aspect ratio"):
+        compute_route1_geometry(5000, 10, max_pixels=1000000, max_aspect_ratio=200.0)
+
+    proc = SimpleNamespace(
+        patch_size=16,
+        merge_size=2,
+        temporal_patch_size=2,
+        rescale_factor=1.0 / 255.0,
+        image_mean=[0.5, 0.5, 0.5],
+        image_std=[0.5, 0.5, 0.5],
+        size={"longest_edge": 16_777_216},
+    )
+    img = Image.fromarray(np.full((40, 50, 3), 255, dtype=np.uint8), mode="RGB")
+    img_out = preprocess_route1_images([img], proc, route1_cfg=Route1ImagePrepConfig())
+    assert img_out["image_grid_thw"].tolist() == [[1, 4, 4]]
+    assert img_out["pixel_values"].shape == (16, 3 * 2 * 16 * 16)
+    # Bottom-right patch lies entirely in the padded region (-1/255 normalized).
+    expected_pad = (-1.0 / 255.0 - 0.5) / 0.5
+    assert torch.allclose(
+        img_out["pixel_values"][-1],
+        torch.full_like(img_out["pixel_values"][-1], expected_pad),
+        atol=1e-5,
+    )
+    # Top-left patch lies entirely in the white content region (+1.0).
+    assert torch.allclose(
+        img_out["pixel_values"][0],
+        torch.ones_like(img_out["pixel_values"][0]),
+        atol=1e-5,
+    )
+
+    # Odd-frame video clip duplicates the final frame to fill the temporal pair.
+    frames = [
+        np.full((40, 50, 3), val, dtype=np.uint8) for val in (0, 128, 255)
+    ]
+    vid_out = preprocess_route1_videos(
+        [frames], proc, route1_cfg=Route1VideoPrepConfig()
+    )
+    assert vid_out["video_grid_thw"].tolist() == [[2, 4, 4]]
+    assert vid_out["pixel_values_videos"].shape == (32, 3 * 2 * 16 * 16)
+    # In temporal group 1 (frame 2 duplicated), both temporal halves match.
+    second_group_patch0 = vid_out["pixel_values_videos"][16].view(3, 2, 16, 16)
+    assert torch.allclose(second_group_patch0[:, 0], second_group_patch0[:, 1])
+
+    # Device-side normalization path matches CPU float32 normalization exactly.
+    with set_current_vllm_config(VllmConfig()):
+        norm_op = FusedMMInputNorm(
+            image_mean=proc.image_mean,
+            image_std=proc.image_std,
+            rescale_factor=proc.rescale_factor,
+        )
+    img_raw = preprocess_route1_images(
+        [img], proc, route1_cfg=Route1ImagePrepConfig(), device_do_normalize=True
+    )
+    assert img_raw["pixel_values"].dtype == torch.int16
+    img_dev_norm = norm_op.forward_native(img_raw["pixel_values"], torch.float32)
+    assert torch.allclose(img_dev_norm, img_out["pixel_values"], atol=1e-6)
+
+    vid_raw = preprocess_route1_videos(
+        [frames],
+        proc,
+        route1_cfg=Route1VideoPrepConfig(),
+        device_do_normalize=True,
+    )
+    assert vid_raw["pixel_values_videos"].dtype == torch.int16
+    vid_dev_norm = norm_op.forward_native(
+        vid_raw["pixel_values_videos"], torch.float32
+    )
+    assert torch.allclose(vid_dev_norm, vid_out["pixel_values_videos"], atol=1e-6)
+
+
+def test_route1_config_loading_from_directory():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        proc = SimpleNamespace()
+        assert get_route1_image_config(proc, tmp) is None
+        assert get_route1_video_config(proc, tmp) is None
+
+        (root / "preprocessor_config.json").write_text(
+            json.dumps(
+                {
+                    "ncp_vl_image_prep": {
+                        "mode": "right_bottom_pad",
+                        "max_pixels": 1048576,
+                    }
+                }
+            )
+        )
+        (root / "video_preprocessor_config.json").write_text(
+            json.dumps(
+                {
+                    "ncp_vl_video_prep": {
+                        "mode": "right_bottom_pad",
+                        "total_max_pixels": 4194304,
+                        "per_frame_max_pixels": 524288,
+                    }
+                }
+            )
+        )
+        img_cfg = get_route1_image_config(proc, tmp)
+        vid_cfg = get_route1_video_config(proc, tmp)
+        assert img_cfg is not None and img_cfg.max_pixels == 1048576
+        assert vid_cfg is not None and vid_cfg.frame_budget(16) == 262144
+        assert vid_cfg.frame_budget(2) == 524288
+
+
+def test_vl_placeholder_replacement_and_weight_routing():
+    expanded = _replace_single_token_placeholders(
+        [1, 100, 2, 100, 3], 100, [[100, 100], [100, 100, 100]]
+    )
+    assert expanded == [1, 100, 100, 2, 100, 100, 100, 3]
+
+    with pytest.raises(ValueError, match="expected 2"):
+        _replace_single_token_placeholders([1, 100, 2], 100, [[100], [100]])
+
+    seen_text: list[str] = []
+    seen_visual: list[str] = []
+
+    class _FakeLM:
+        def load_weights(self, weights):
+            for name, _ in weights:
+                seen_text.append(name)
+            return {"embed_tokens.weight", "lm_head.weight"}
+
+    class _FakeVisual:
+        def load_weights(self, weights):
+            for name, _ in weights:
+                seen_visual.append(name)
+            return {"patch_embed.proj.weight", "merger.linear_fc1.weight"}
+
+    wrapper = object.__new__(NCPQwen35V3VLForConditionalGeneration)
+    wrapper.language_model = _FakeLM()
+    wrapper.visual = _FakeVisual()
+    loaded = wrapper.load_weights(
+        [
+            ("model.visual.patch_embed.proj.weight", torch.zeros(1)),
+            ("visual.merger.linear_fc1.weight", torch.zeros(1)),
+            ("model.language_model.embed_tokens.weight", torch.zeros(1)),
+            ("lm_head.weight", torch.zeros(1)),
+        ]
+    )
+    assert seen_visual == ["patch_embed.proj.weight", "merger.linear_fc1.weight"]
+    assert seen_text == ["model.embed_tokens.weight", "lm_head.weight"]
+    assert loaded == {
+        "language_model.embed_tokens.weight",
+        "language_model.lm_head.weight",
+        "visual.patch_embed.proj.weight",
+        "visual.merger.linear_fc1.weight",
+    }
