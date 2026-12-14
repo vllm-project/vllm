@@ -1471,6 +1471,7 @@ def test_cpu_spec_accepts_on_preemption_store_trigger():
         store_trigger="on_preemption",
     )
     assert spec.store_triggers == (StoreTrigger.ON_PREEMPTION,)
+    assert spec.offload_prompt_only is False
     for prompt_only in (True, False):
         with pytest.raises(ValueError, match="offload_prompt_only"):
             _create_connector_spec(

@@ -902,9 +902,12 @@ class OffloadingSpec(ABC):
         # When True, only prompt (prefill) blocks are offloaded; decode-phase
         # blocks (KV generated after the prompt) are skipped. Useful when prior
         # turns' generated tokens are dropped before the next turn (e.g.
-        # reasoning models that strip thinking).
-        self.offload_prompt_only: bool = bool(
-            self.extra_config.get("offload_prompt_only", True)
+        # reasoning models that strip thinking). Does not apply to
+        # on_preemption, which always spills both prompt and decode KV.
+        self.offload_prompt_only: bool = (
+            False
+            if StoreTrigger.ON_PREEMPTION in self.store_triggers
+            else bool(self.extra_config.get("offload_prompt_only", True))
         )
 
         # Direction(s) in which this connector's managers may transfer data.

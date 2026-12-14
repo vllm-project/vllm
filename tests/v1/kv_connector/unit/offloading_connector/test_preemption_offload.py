@@ -73,8 +73,7 @@ def test_store_trigger_config_and_allowed_specs(tmp_path):
         )
     )
     assert spec_preempt.store_triggers == (StoreTrigger.ON_PREEMPTION,)
-    # Default stays True on OffloadingSpec, ignored by on_preemption spills.
-    assert spec_preempt.offload_prompt_only is True
+    assert spec_preempt.offload_prompt_only is False
 
     # Explicit offload_prompt_only is rejected with store_trigger="on_preemption".
     for prompt_only in (True, False):
@@ -157,7 +156,7 @@ def test_on_preemption_store_trigger_spill_reload_and_prefix_reuse(
         blocks_per_chunk=blocks_per_chunk,
         extra_config_overrides={"store_trigger": "on_preemption"},
     )
-    assert runner.connector_scheduler.config.offload_prompt_only is True
+    assert runner.connector_scheduler.config.offload_prompt_only is False
     cpu_manager = _attach_cpu_manager(runner, num_chunks=16)
     free_q = runner.scheduler.kv_cache_manager.block_pool.free_block_queue
     saved_free = free_q.num_free_blocks
@@ -365,7 +364,7 @@ def test_preemption_hybrid_swa_preserves_live_window_blocks_on_same_step_reuse(
         kv_cache_groups=kv_cache_groups,
         extra_config_overrides={"store_trigger": "on_preemption"},
     )
-    assert runner.connector_scheduler.config.offload_prompt_only is True
+    assert runner.connector_scheduler.config.offload_prompt_only is False
     cpu_manager = _attach_cpu_manager(runner, num_chunks=32)
 
     # Admit three distinct requests so they do not share prefix-cache blocks.
