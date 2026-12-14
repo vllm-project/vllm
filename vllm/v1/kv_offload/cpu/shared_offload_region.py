@@ -82,6 +82,12 @@ class SharedOffloadRegion:
 
     Creator-only population pre-faults the entire region before the barrier
     and requires that barrier to keep joiners from using unpopulated pages.
+
+    A region another process must map after the barrier (the scheduler maps
+    the HiSparse host pool) is created with ``keep_path``: the creator then
+    leaves the path in place, and that process maps it with ``join_existing``
+    and unlinks it. The creator's cleanup also unlinks it, in case the
+    joiner never comes.
     """
 
     BLOCK_SIZE_ALIGNMENT: int = mmap.PAGESIZE
@@ -97,9 +103,13 @@ class SharedOffloadRegion:
         *,
         creator_memory_check: Callable[[int], None] | None = None,
         populate_only_on_creator: bool = False,
+        keep_path: bool = False,
+        join_existing: bool = False,
     ) -> None:
         if populate_only_on_creator and barrier is None:
             raise ValueError("Creator-only population requires a barrier.")
+        if join_existing and (barrier is not None or keep_path):
+            raise ValueError("A late joiner neither waits at nor keeps the path.")
         self.page_size = mmap.PAGESIZE
         assert kv_bytes_per_chunk % self.page_size == 0
 
@@ -117,6 +127,8 @@ class SharedOffloadRegion:
             self._worker_area_end = (rank + 1) * cpu_page_size
         try:
             try:
+                if join_existing:
+                    raise FileExistsError
                 self.fd: int | None = os.open(
                     self.mmap_path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600
                 )
@@ -196,10 +208,15 @@ class SharedOffloadRegion:
                 self.mmap_obj = None
                 self.fd = None
                 raise
-            if self._creator:
+            if self._creator and not keep_path:
                 os.unlink(self.mmap_path)
                 self._creator = False
                 logger.info("Unlinked mmap file %s", self.mmap_path)
+        elif join_existing:
+            # Every other process mapped the file before this late joiner.
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(self.mmap_path)
+            logger.info("Unlinked mmap file %s", self.mmap_path)
 
         self._base = torch.frombuffer(memoryview(self.mmap_obj), dtype=torch.int8)
         self._views: list[torch.Tensor] = []
@@ -207,7 +224,7 @@ class SharedOffloadRegion:
         self.is_pinned: bool = False
         self.pinned_addresses: list[int] = []
 
-        if populate_only_on_creator:
+        if populate_only_on_creator or join_existing:
             return
 
         populate_write_fn = _get_populate_write_fn(self.mmap_obj)
@@ -381,6 +398,8 @@ class SharedOffloadRegion:
             try:
                 os.unlink(self.mmap_path)
                 logger.info("Removed mmap file %s", self.mmap_path)
+            except FileNotFoundError:
+                pass
             except Exception:
                 logger.warning(
                     "Failed to unlink path %s", self.mmap_path, exc_info=True

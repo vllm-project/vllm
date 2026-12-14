@@ -66,10 +66,11 @@ from vllm.v1.kv_offload.base import (
     OffloadingManager,
     OffloadingMetricMetadata,
 )
-from vllm.v1.kv_offload.config import OffloadingConfig
+from vllm.v1.kv_offload.config import OffloadingConfig, OffloadingHostPoolConfig
 from vllm.v1.kv_offload.cpu.gpu_worker import CPUOffloadingWorker
 from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
 from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec
+from vllm.v1.kv_offload.region import KVRegion, RowSegment
 from vllm.v1.kv_offload.tiering.base import TieringOffloadingMetrics
 from vllm.v1.kv_offload.tiering.factory import SecondaryTierFactory
 from vllm.v1.kv_offload.tiering.manager import (
@@ -315,6 +316,8 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
 
         # Scheduler-side mmap (rank=None); kept for cleanup
         self._scheduler_mmap: SharedOffloadRegion | None = None
+        # Scheduler-side mapping of config.host_pool; kept for cleanup
+        self._host_pool_mmap: SharedOffloadRegion | None = None
 
         # Set by create_worker when canonical_layout is enabled: True when
         # every layer's canonical bytes are parallelism-agnostic (portable),
@@ -358,6 +361,10 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
                     cpu_page_size=self.cpu_page_size_per_worker,
                 )
                 self._scheduler_mmap = scheduler_mmap
+                if self.config.host_pool is not None:
+                    self.extra_kv_regions = (
+                        self._map_host_pool(self.config.host_pool),
+                    )
 
                 # Create primary tier (CPU-based)
                 primary_tier = CPUPrimaryTierOffloadingManager(
@@ -415,6 +422,10 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
                             "initialization cleanup"
                         )
                 self._scheduler_mmap = None
+                if self._host_pool_mmap is not None:
+                    self._host_pool_mmap.cleanup()
+                    self._host_pool_mmap = None
+                self.extra_kv_regions = ()
                 raise
 
             logger.info(
@@ -426,6 +437,23 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
             )
 
         return self._manager
+
+    def _map_host_pool(self, host_pool: OffloadingHostPoolConfig) -> KVRegion:
+        """Map the host pool the workers created and kept for the scheduler,
+        dropping its path now that every process has it mapped."""
+        self._host_pool_mmap = SharedOffloadRegion(
+            engine_id=host_pool.region_id,
+            num_chunks=1,
+            rank=None,
+            kv_bytes_per_chunk=host_pool.total_bytes,
+            cpu_page_size=host_pool.total_bytes,
+            join_existing=True,
+        )
+        return KVRegion(
+            memoryview(self._host_pool_mmap.base_tensor.numpy()),
+            host_pool.num_blocks,
+            tuple(RowSegment(*segment) for segment in host_pool.segments),
+        )
 
     @override
     def _uses_shared_region(self) -> bool:

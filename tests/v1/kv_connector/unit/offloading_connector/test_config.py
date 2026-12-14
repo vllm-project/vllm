@@ -439,6 +439,93 @@ def test_hisparse_partial_group_size_survives_scheduler_flattening():
     assert worker.worker_kv_bytes_per_block == wrapped.page_size_bytes
 
 
+def _hisparse_host_kv_cache_config(num_blocks: int, page: int) -> KVCacheConfig:
+    """A HiSparse config whose host pool holds two source layers, laid out
+    layer-major: each layer is a slab of num_blocks pages."""
+    source = KVCacheGroupSpec(
+        ["source.0", "source.1"],
+        _full_attention_spec(),
+        host_resident=True,
+        role=KVCacheGroupRole.HISPARSE_SOURCE,
+    )
+    indexer = KVCacheGroupSpec(
+        ["indexer"], _full_attention_spec(), role=KVCacheGroupRole.HISPARSE_INDEXER
+    )
+    host_size = 2 * num_blocks * page
+    return KVCacheConfig(
+        num_blocks=4,
+        kv_cache_tensors=[
+            KVCacheTensor(
+                size=host_size,
+                layers=["source.1"],
+                layer_stride=num_blocks * page,
+                block_stride=page,
+                offset=num_blocks * page,
+                host_resident=True,
+            ),
+            KVCacheTensor(
+                size=host_size,
+                layers=["source.0"],
+                layer_stride=num_blocks * page,
+                block_stride=page,
+                offset=0,
+                host_resident=True,
+            ),
+        ],
+        kv_cache_groups=[source, indexer],
+        hisparse_host_num_blocks=num_blocks,
+        hisparse_host_block_stride=2 * page + 512,
+        hisparse_shared_host_pool=True,
+    )
+
+
+def _tiered_extra_config(tier_type: str = "fs", **overrides) -> dict[str, Any]:
+    return {
+        "spec_name": "TieringOffloadingSpec",
+        "secondary_tiers": [{"type": tier_type}],
+        **overrides,
+    }
+
+
+def test_hisparse_host_pool_is_described_by_layer_slabs(monkeypatch):
+    """Tiers offload host blocks only when the scheduler knows the pool's
+    layer-major layout: one segment per layer slab, in address order."""
+    monkeypatch.setattr(current_platform, "is_cuda_alike", lambda: True)
+    num_blocks, page = 8, 1024
+    kv_cache_config = _hisparse_host_kv_cache_config(num_blocks, page)
+
+    untiered = build_offloading_config(_make_vllm_config(), kv_cache_config)
+    assert untiered.host_pool is None
+
+    config = _make_vllm_config(extra_config=_tiered_extra_config())
+    host_pool = build_offloading_config(config, kv_cache_config).host_pool
+    assert host_pool is not None
+    assert host_pool.group_id == 0
+    assert host_pool.num_blocks == num_blocks
+    assert host_pool.total_bytes == num_blocks * (2 * page + 512)
+    assert host_pool.segments == ((0, page, page), (num_blocks * page, page, page))
+
+
+@pytest.mark.parametrize(
+    "vllm_kwargs, extra_overrides, tier_type, match",
+    [
+        ({"pipeline_parallel_size": 2}, {}, "fs", "map it"),
+        ({}, {}, "example", "layer-split"),
+        ({}, {"blocks_per_chunk": 2}, "fs", "blocks_per_chunk=1"),
+    ],
+)
+def test_hisparse_host_pool_rejects_what_tiers_cannot_serve(
+    monkeypatch, vllm_kwargs, extra_overrides, tier_type, match
+):
+    monkeypatch.setattr(current_platform, "is_cuda_alike", lambda: True)
+    config = _make_vllm_config(
+        extra_config=_tiered_extra_config(tier_type, **extra_overrides),
+        **vllm_kwargs,
+    )
+    with pytest.raises(ValueError, match=match):
+        build_offloading_config(config, _hisparse_host_kv_cache_config(8, 1024))
+
+
 def test_zero_blocks_skips_tensor_layout_validation():
     kv_cache_config = _make_sizing_kv_cache_config(packed=False)
     kv_cache_config.num_blocks = 0

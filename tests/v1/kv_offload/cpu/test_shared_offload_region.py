@@ -1180,3 +1180,49 @@ def test_barrier_release_failure_keeps_original_error(iid, monkeypatch):
         _make_region(iid, barrier=MagicMock(side_effect=TimeoutError("barrier")))
 
     assert not os.path.exists(f"/dev/shm/vllm_offload_{iid}.mmap")
+
+
+def test_late_joiner_maps_kept_path_then_unlinks_it(iid):
+    """A creator that keeps its path lets a process that was not at the
+    barrier map the same bytes; that joiner drops the path, and the
+    creator's cleanup tolerates the path being gone."""
+    creator = SharedOffloadRegion(
+        engine_id=iid,
+        num_chunks=4,
+        rank=0,
+        kv_bytes_per_chunk=PAGE_SIZE,
+        cpu_page_size=PAGE_SIZE,
+        barrier=lambda: None,
+        populate_only_on_creator=True,
+        keep_path=True,
+    )
+    try:
+        assert os.path.exists(creator.mmap_path)
+        creator.base_tensor[PAGE_SIZE + 7] = 42
+        joiner = SharedOffloadRegion(
+            engine_id=iid,
+            num_chunks=4,
+            rank=None,
+            kv_bytes_per_chunk=PAGE_SIZE,
+            cpu_page_size=PAGE_SIZE,
+            join_existing=True,
+        )
+        assert not os.path.exists(creator.mmap_path)
+        assert joiner.base_tensor[PAGE_SIZE + 7] == 42
+        joiner.base_tensor[3] = 7
+        assert creator.base_tensor[3] == 7
+        joiner.cleanup()
+    finally:
+        creator.cleanup()
+
+
+def test_late_joiner_requires_existing_region(iid):
+    with pytest.raises(FileNotFoundError):
+        SharedOffloadRegion(
+            engine_id=iid,
+            num_chunks=1,
+            rank=None,
+            kv_bytes_per_chunk=PAGE_SIZE,
+            cpu_page_size=PAGE_SIZE,
+            join_existing=True,
+        )

@@ -63,6 +63,27 @@ class OffloadingParallelConfig:
 
 
 @dataclass(frozen=True)
+class OffloadingHostPoolConfig:
+    """A host pool owned outside the offloading connector (the HiSparse host
+    pool) that serves as the primary tier of one cache group's blocks.
+
+    Every rank and the scheduler map it as one shared region. Block ``b``'s
+    bytes are the concatenation of its page in each segment, the segment
+    ``(offset, stride, nbytes)`` placing it at ``offset + b * stride``.
+    """
+
+    # SharedOffloadRegion engine id of the mapping.
+    region_id: str
+    # Original KVCacheConfig group index of the blocks in the pool.
+    group_id: int
+    tokens_per_block: int
+    num_blocks: int
+    # Bytes of the mapping.
+    total_bytes: int
+    segments: tuple[tuple[int, int, int], ...]
+
+
+@dataclass(frozen=True)
 class OffloadingConfig:
     groups: tuple[OffloadingGroupConfig, ...]
     # KV bytes stored by one worker per block.
@@ -88,3 +109,6 @@ class OffloadingConfig:
     canonical_layout: bool = False
     # Resolved KVCacheLayout name of the worker KV cache.
     kv_cache_layout: str | None = None
+    # Set when a host pool is the primary tier of one group (HiSparse source
+    # pages); that group is not in ``groups``, which the workers transfer.
+    host_pool: OffloadingHostPoolConfig | None = None

@@ -24,6 +24,7 @@ from vllm.v1.kv_offload.config import (
     OffloadingCacheConfig,
     OffloadingConfig,
     OffloadingGroupConfig,
+    OffloadingHostPoolConfig,
     OffloadingModelConfig,
     OffloadingParallelConfig,
 )
@@ -40,6 +41,78 @@ def get_offloading_group_ids(kv_cache_config: "KVCacheConfig") -> tuple[int, ...
         group_id
         for group_id, group in enumerate(kv_cache_config.kv_cache_groups)
         if group.role is KVCacheGroupRole.HISPARSE_INDEXER
+    )
+
+
+def build_hisparse_host_pool_config(
+    vllm_config: "VllmConfig",
+    kv_cache_config: "KVCacheConfig",
+    extra_config: dict,
+    blocks_per_chunk: int,
+) -> OffloadingHostPoolConfig | None:
+    """Describe the HiSparse host pool when offloading tiers manage it.
+
+    Raises for setups where the scheduler cannot map the pool or a tier
+    cannot move its layer-split blocks.
+    """
+    from vllm.v1.hisparse.runtime import (
+        hisparse_host_pool_mappable,
+        hisparse_host_pool_offloaded,
+        hisparse_host_region_id,
+    )
+    from vllm.v1.kv_offload.tiering.factory import SecondaryTierFactory
+
+    num_blocks = kv_cache_config.hisparse_host_num_blocks
+    if num_blocks is None or not hisparse_host_pool_offloaded(vllm_config):
+        return None
+    if not hisparse_host_pool_mappable(vllm_config):
+        raise ValueError(
+            "Offloading tiers can manage the HiSparse host pool only when the "
+            "scheduler can map it: one node, pipeline and context parallel "
+            "size 1, and every rank a local tensor-parallel rank of one engine "
+            "(the 'mp' executor when tensor parallel size > 1)."
+        )
+    for tier_config in extra_config.get("secondary_tiers", []):
+        tier_cls = SecondaryTierFactory.get_tier_class(tier_config)
+        if not tier_cls.supports_kv_regions:
+            raise ValueError(
+                f"Secondary tier {tier_config.get('type')!r} cannot move the "
+                "layer-split blocks of the HiSparse host pool."
+            )
+    if blocks_per_chunk != 1:
+        raise ValueError(
+            "Offloading the HiSparse host pool requires blocks_per_chunk=1: "
+            "each host block is one offloaded chunk."
+        )
+    assert kv_cache_config.hisparse_shared_host_pool
+    assert kv_cache_config.hisparse_host_block_stride is not None
+    (group_id,) = (
+        group_id
+        for group_id, group in enumerate(kv_cache_config.kv_cache_groups)
+        if group.role is KVCacheGroupRole.HISPARSE_SOURCE
+    )
+    # The host pool carves one slab per layer, in address order (see
+    # HiSparseHostPool.allocate); block b of a slab is its b-th page.
+    layer_strides = sorted(
+        (tensor.offset + i * tensor.layer_stride, tensor.layer_stride)
+        for tensor in kv_cache_config.kv_cache_tensors
+        if tensor.host_resident
+        for i in range(len(tensor.layers))
+    )
+    segments = []
+    slab_offset = 0
+    for _, layer_stride in layer_strides:
+        page = layer_stride // num_blocks
+        segments.append((slab_offset, page, page))
+        slab_offset += layer_stride
+    group = kv_cache_config.kv_cache_groups[group_id]
+    return OffloadingHostPoolConfig(
+        region_id=hisparse_host_region_id(vllm_config),
+        group_id=group_id,
+        tokens_per_block=group.kv_cache_spec.block_size,
+        num_blocks=num_blocks,
+        total_bytes=num_blocks * kv_cache_config.hisparse_host_block_stride,
+        segments=tuple(segments),
     )
 
 
@@ -285,4 +358,7 @@ def build_offloading_config(
         replicated_layout=replicated_layout,
         canonical_layout=canonical_layout,
         kv_cache_layout=vllm_config.cache_config.kv_cache_layout,
+        host_pool=build_hisparse_host_pool_config(
+            vllm_config, kv_cache_config, extra_config, blocks_per_chunk
+        ),
     )
