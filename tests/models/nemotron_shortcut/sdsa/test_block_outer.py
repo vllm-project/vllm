@@ -226,7 +226,16 @@ def test_mtp_indexer_cache_follows_its_own_kv_cache():
     config = vllm_config(**fields, indexer_cache_dtype="auto")
     with pytest.raises(ValueError, match="no FP8 keys"):
         hook(config, CORE_BYTES, 1 << 20, 64)
-    config = vllm_config(
-        **fields, indexer_cache_dtype="auto", mtp_indexer_cache_dtype="bf16"
-    )
-    assert hook(config, CORE_BYTES, 1 << 20, 64) is not None
+    block = {
+        dtype: hook(
+            vllm_config(
+                **fields, indexer_cache_dtype="auto", mtp_indexer_cache_dtype=dtype
+            ),
+            CORE_BYTES,
+            1 << 20,
+            64,
+        )
+        for dtype in ("bf16", "nvfp4")
+    }
+    # The head's BF16 keys take 256 B per token, not NVFP4's 72, so fewer fit.
+    assert block["bf16"] < block["nvfp4"]
