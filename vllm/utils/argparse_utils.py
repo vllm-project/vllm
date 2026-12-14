@@ -153,6 +153,18 @@ def _register_action(action: Action, deprecated: bool, deprecated_actions: set):
         deprecated_actions.add(action)
 
 
+def _defines_option(parser: ArgumentParser, option: str) -> bool:
+    """Whether `parser` or one of its subcommands defines `option`."""
+    if option in parser._option_string_actions:
+        return True
+    return any(
+        _defines_option(subparser, option)
+        for action in parser._actions
+        if isinstance(action, argparse._SubParsersAction)
+        for subparser in action.choices.values()
+    )
+
+
 class FlexibleArgumentParser(ArgumentParser):
     """ArgumentParser that allows both underscore and dash in names."""
 
@@ -654,7 +666,7 @@ class FlexibleArgumentParser(ArgumentParser):
             if isinstance(value, bool):
                 if value:
                     processed_args.append("--" + key)
-                elif (no_key := f"--no-{key}") in self._option_string_actions:
+                elif _defines_option(self, no_key := "--no-" + key.replace("_", "-")):
                     processed_args.append(no_key)
             elif isinstance(value, list):
                 if value:
