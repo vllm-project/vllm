@@ -39,7 +39,7 @@ pytestmark = pytest.mark.skipif(
         )
     )
     or (current_platform.is_rocm() and not is_supported_rocm_arch()),
-    reason="needs a Hopper or Blackwell GPU, gfx942, gfx950 or an Intel GPU",
+    reason="needs a Hopper or Blackwell GPU, gfx942, gfx950, RDNA4 or an Intel GPU",
 )
 
 DEVICE = current_platform.device_type

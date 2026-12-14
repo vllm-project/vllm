@@ -19,6 +19,7 @@ from vllm.model_executor.kernels.linear import (
     init_fp8_linear_kernel,
     init_mxfp8_linear_kernel,
     init_nvfp4_linear_kernel,
+    init_wfp8_a16_linear_kernel,
 )
 from vllm.model_executor.kernels.linear.fp8 import (
     CutlassFp8LinearKernel,
@@ -113,6 +114,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
     is_layer_skipped,
     kFp8Dynamic128Sym,
+    kFp8DynamicTensorSym,
     kFp8DynamicTokenSym,
     kFp8Static128BlockSym,
     kFp8StaticChannelSym,
@@ -126,6 +128,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kNvfp4Static,
 )
 from vllm.model_executor.layers.quantization.utils.w8a8_utils import (
+    convert_to_channelwise,
     normalize_e4m3fn_to_e4m3fnuz,
     requantize_with_max_scale,
 )
@@ -178,6 +181,8 @@ LINEAR_ALGOS: dict[str, tuple[str, str]] = {
     "FP8_PER_CHANNEL_PER_TOKEN": ("modelopt", "fp8_config"),
     # FP8 128x128 per-block weight (ModelOpt may emit this lowercase).
     "FP8_PB_WO": ("modelopt", "fp8_config"),
+    # FP8 per-tensor weight, fp16/bf16 activations (W8A16, weight-only).
+    "W8A16_FP8": ("modelopt", "fp8_config"),
     # NVFP4 W4A4: 4-bit float weights AND 4-bit float activations.
     "NVFP4": ("modelopt_fp4", "nvfp4_config"),
     # W4A16 NVFP4: 4-bit float weights, fp16/bf16 activations.
@@ -205,6 +210,15 @@ def _pack_int8_pb_wo(weight: torch.Tensor) -> torch.Tensor:
     if weight.dtype != torch.int8:
         raise ValueError(f"expected an int8 weight, got {weight.dtype}")
     return (weight.contiguous().view(torch.uint8) ^ 0x80).view(torch.int32)
+
+
+# W8A16_FP8 is weight-only and has no MoE method.
+def _reject_w8a16_fp8_moe(quant_algo: str | None, prefix: str) -> None:
+    if quant_algo is not None and quant_algo.upper() == "W8A16_FP8":
+        raise NotImplementedError(
+            f"ModelOpt W8A16_FP8 supports linear layers only; {prefix} is a "
+            "FusedMoE layer."
+        )
 
 
 class ModelOptKVCacheMethod(BaseKVCacheMethod):
@@ -480,6 +494,13 @@ class ModelOptFp8Config(ModelOptQuantConfigBase):
 
     def get_name(self) -> QuantizationMethods:
         return "modelopt"
+
+    def get_quant_method(
+        self, layer: torch.nn.Module, prefix: str
+    ) -> "QuantizeMethodBase | None":
+        if isinstance(layer, RoutedExperts) and not self.is_layer_excluded(prefix):
+            _reject_w8a16_fp8_moe(self.quant_method, prefix)
+        return super().get_quant_method(layer, prefix)
 
     def get_supported_act_dtypes(self) -> list[torch.dtype]:
         return [torch.bfloat16, torch.half]
@@ -2417,6 +2438,8 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfigBase):
             return None
 
         quant_algo = self._resolve_quant_algo(prefix)
+        if isinstance(layer, RoutedExperts):
+            _reject_w8a16_fp8_moe(quant_algo, prefix)
 
         if quant_algo is not None and quant_algo.lower() in B12X_BLOCK_CODECS:
             from .modelopt_block_quant import (
@@ -2768,17 +2791,25 @@ class KFp8StaticTensor(QuantKeyScheme):
                 )
                 if input_scale is not None:
                     replace_parameter(layer, "input_scale", input_scale)
-            max_w_scale = weight_scale.max()
-            if not (weight_scale == weight_scale[0]).all():
-                max_w_scale, weight = requantize_with_max_scale(
-                    weight, weight_scale, layer.logical_widths
+            if getattr(layer, "fp8_weight_only", False):
+                # The W8A16 kernels take one scale per output channel, so
+                # fused shards keep their scales and are not requantized.
+                weight_scale = convert_to_channelwise(
+                    weight_scale, layer.logical_widths
                 )
+            else:
+                max_w_scale = weight_scale.max()
+                if not (weight_scale == weight_scale[0]).all():
+                    max_w_scale, weight = requantize_with_max_scale(
+                        weight, weight_scale, layer.logical_widths
+                    )
+                weight_scale = max_w_scale
             # Transposed here rather than in the kernel: ModelOpt maps each
             # fp8 key to exactly one kernel, so the layout is key-determined.
             replace_parameter(layer, "weight", weight.t())
             # The param keeps its checkpoint dims; Humming reads the (K, N) layout.
             layer.processed_weight_dims = (0, 1)
-            replace_parameter(layer, "weight_scale", max_w_scale)
+            replace_parameter(layer, "weight_scale", weight_scale)
         elif role is ACT:
             if torch.unique(layer.input_scale).numel() != 1:
                 logger.warning_once(
@@ -3102,9 +3133,23 @@ def select_linear_kernel(
             bmm_batch_size=getattr(layer, "bmm_batch_size", None),
             activation_quant_key=spec.activation,
         )
-    # fp8 family: init_fp8 routes block-vs-plain itself off the activation key,
-    # and needs a real key -- weight-only fp8 is not a ModelOpt format.
     act = spec.activation
+    if act is None and w == kFp8StaticTensorSym:
+        # W8A16_FP8: a weight-only FP8 kernel (Humming, FP8 Marlin), which
+        # expands the FP8 weights in the GEMM and takes 16-bit activations.
+        return init_wfp8_a16_linear_kernel(
+            # KFp8StaticTensor.process expands the scales to one per channel.
+            weight_quant_key=kFp8StaticChannelSym,
+            # The FP8 kernel base class needs an activation key; the W8A16
+            # kernels do not quantize activations (they execute none).
+            activation_quant_key=kFp8DynamicTensorSym,
+            weight_shape=weight_shape or layer.weight.shape,
+            input_dtype=rt.input_dtype,
+            out_dtype=rt.out_dtype,
+            module_name=type(layer).__name__,
+        )
+    # Other fp8: init_fp8 routes block-vs-plain itself off the activation key,
+    # and needs a real key.
     assert isinstance(act, QuantKey), f"fp8 needs an activation key, got {act!r}"
     return init_fp8_linear_kernel(
         activation_quant_key=act,
@@ -3194,7 +3239,7 @@ _PB_WO_PARTIAL_BLOCK = _Fp8PbWoPartialBlock()
 
 
 class _DropInputScale(FormatScheme):
-    """Interim: register then drop a W4A16 checkpoint's on-disk input_scale.
+    """Interim: register then drop a weight-only checkpoint's on-disk input_scale.
 
     Kept for backward compat with previously-exported ModelOpt checkpoints.
     """
@@ -3211,7 +3256,7 @@ class _DropInputScale(FormatScheme):
             return
         if not torch.isnan(scale).all():
             logger.warning_once(
-                "Dropping input_scale from a weight-only W4A16 NVFP4 "
+                "Dropping input_scale from a weight-only ModelOpt "
                 "checkpoint (deprecated)."
             )
         # Weight-only: no kernel reads it; the loaded param keeps its data.
@@ -3322,6 +3367,9 @@ class ModelOptLinearMethod(LinearMethodBase):
             # runtime handle has a destination in the meta model as well.
             layer.register_parameter("w_zp", marlin_make_empty(layer.weight.device))
         expose_input_quant_key(layer, self.kernel)
+        layer.fp8_weight_only = (
+            self.spec.weight == kFp8StaticTensorSym and self.spec.activation is None
+        )
 
     def process_weights_after_loading(self, layer) -> None:
         if self.spec.weight == kMxfp8Static and getattr(layer, "is_bmm", False):
@@ -3418,6 +3466,14 @@ def resolve(algo: str, subcfg, prefix: str):
             QuantSpec(weight=kFp8StaticTensorSym, activation=kFp8StaticTensorSym),
             ctx,
             None,
+        )
+    if algo == "W8A16_FP8":
+        # Per-tensor static weight, no activation quant (the W8A16 kernels).
+        # A legacy input_scale is dropped, as for W4A16_NVFP4.
+        return (
+            QuantSpec(weight=kFp8StaticTensorSym, activation=None),
+            CkptCtx(),
+            _DROP_INPUT_SCALE,
         )
     if algo == "FP8_PER_CHANNEL_PER_TOKEN":
         # PcPt: per-channel static weight, dynamic per-token activation (W8A8).
