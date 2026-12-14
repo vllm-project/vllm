@@ -502,6 +502,9 @@ class RequestOffloadState:
     group_states: tuple[RequestGroupState, ...] = field(init=False)
     # upper bound on tokens to load for this request; None means no cap
     max_load_tokens: int | None = None
+    # Scheduler cap from the last get_num_new_matched_tokens() call. The
+    # off-step re-run reuses it so it scans the same range as the poll.
+    last_max_num_new_tokens: int | None = None
     # upper bound on tokens to offload for this request; None means no cap
     max_offload_tokens: int | None = None
     # number of hits in the GPU cache

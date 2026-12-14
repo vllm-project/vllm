@@ -71,12 +71,12 @@ def _create_spec(**kwargs: Any) -> OffloadingSpec:
 
 def _capacity_tokens(spec: OffloadingSpec) -> str | int | float | bool:
     """The token capacity the manager of the spec publishes as an info label."""
-    (info,) = spec.get_manager().config_info()
+    (info,) = spec.get_manager(None).config_info()
     return info["cpu_kv_cache_size_tokens"]
 
 
 class SingleArgExternalOffloadingSpec(OffloadingSpec):
-    def get_manager(self) -> OffloadingManager:
+    def get_manager(self, offloading_parent) -> OffloadingManager:
         raise NotImplementedError
 
     def get_worker(self, kv_caches: CanonicalKVCaches) -> OffloadingWorker:
@@ -270,7 +270,7 @@ def test_cpu_config_info_mirrors_spec_sizing():
     )
 
     assert isinstance(spec, CPUOffloadingSpec)
-    assert spec.get_manager().config_info() == [
+    assert spec.get_manager(None).config_info() == [
         {
             "cpu_num_chunks": spec.num_chunks,
             "cpu_blocks_per_chunk": spec.blocks_per_chunk,
@@ -375,7 +375,7 @@ def test_tiering_spec_passes_the_cpu_facts_to_the_primary_tier():
     )
     assert isinstance(spec, TieringOffloadingSpec)
 
-    manager = spec.get_manager()
+    manager = spec.get_manager(None)
     try:
         (primary_info,) = manager.config_info()
         assert primary_info == {
@@ -401,7 +401,7 @@ def test_tiering_spec_forwards_cpu_manager_params_to_the_primary_tier():
         max_model_len=1024,
         extra_config={"max_tracker_size": 17},
     )
-    manager = spec.get_manager()
+    manager = spec.get_manager(None)
     assert isinstance(manager, TieringOffloadingManager)
     try:
         assert manager.primary_tier.max_tracker_size == 17
@@ -576,7 +576,7 @@ def test_tiering_spec_warns_when_secondary_tiers_are_topology_bound(
         extra_config={"secondary_tiers": secondary_tiers},
     )
 
-    spec.get_manager().shutdown()
+    spec.get_manager(None).shutdown()
 
     warnings = [
         record

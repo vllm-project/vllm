@@ -39,6 +39,7 @@ from vllm.v1.kv_offload.base import (
     LookupResult,
     OffloadingEvent,
     OffloadingManager,
+    OffloadingParent,
     OffloadKey,
     OffloadPolicy,
     PrepareStoreOutput,
@@ -441,6 +442,9 @@ class _SecondaryTierFacingParent(ParentManager):
     def on_demand(self, keys: Collection[OffloadKey], at: float) -> None:
         self._m.primary_tier.on_demand(keys, at)
 
+    def refresh_request(self, req_id: str) -> None:
+        self._m._ready_lookups.add(req_id)
+
 
 class TieringOffloadingManager(OffloadingManager):
     """Orchestrates multi-tier KV cache offloading.
@@ -463,6 +467,7 @@ class TieringOffloadingManager(OffloadingManager):
         primary_tier: CPUPrimaryTierOffloadingManager,
         secondary_tiers: list[SecondaryTierManager] | None = None,
         tier_poll_interval_s: float = DEFAULT_TIER_POLL_INTERVAL_S,
+        offloading_parent: OffloadingParent | None = None,
     ):
         """Initialize the TieringOffloadingManager.
 
@@ -476,6 +481,10 @@ class TieringOffloadingManager(OffloadingManager):
                 tiers that set tolerates_off_thread_polling. Zero or negative
                 disables the thread, leaving those tiers serviced once per
                 engine step as before.
+            offloading_parent: The layer that owns GPU access and scheduler
+                state. The manager calls it at its poll safe points when a
+                tier signals, through its parent handle, that an async lookup
+                has resolved.
 
         """
         # Guards this manager and every tier it composes, the primary tier
@@ -484,6 +493,18 @@ class TieringOffloadingManager(OffloadingManager):
         self._lock = lock
         self.primary_tier: CPUPrimaryTierOffloadingManager = primary_tier
         self.secondary_tiers = secondary_tiers or []
+        self._offloading_parent = offloading_parent
+        # Requests whose async probes resolved and that should be re-looked-up
+        # at the next safe point. Filled by ParentManager.refresh_request from
+        # a tier, always under this manager's lock.
+        self._ready_lookups: set[str] = set()
+        # Requests already handed to the parent. A deferred parent may run
+        # them after returning, so their promotions are flushed on later safe
+        # points until the request finishes.
+        self._issued_lookups: set[str] = set()
+        # Guards against re-entering the connector through a lookup the
+        # queued-work drain itself starts.
+        self._processing_ready_lookups = False
 
         self._job_id_counter: int = 0
         # Job tracking: maps job_id to metadata for all in-flight transfers.
@@ -524,7 +545,6 @@ class TieringOffloadingManager(OffloadingManager):
             tier: _SecondaryTierFacingParent(self, tier_idx)
             for tier_idx, tier in enumerate(self.secondary_tiers)
         }
-
         self._tier_index: dict[SecondaryTierManager, int] = {
             tier: i for i, tier in enumerate(self.secondary_tiers)
         }
@@ -534,6 +554,13 @@ class TieringOffloadingManager(OffloadingManager):
         self._polled_tiers: list[SecondaryTierManager] = [
             tier for tier in self.secondary_tiers if tier.tolerates_off_thread_polling
         ]
+        # A refresh walks every readable tier; run it off-thread only when
+        # they all tolerate that.
+        self._refresh_off_thread = all(
+            tier.tolerates_off_thread_polling
+            for tier in self.secondary_tiers
+            if tier.access_mode.can_read
+        )
         self._tier_poll_interval_s = tier_poll_interval_s
         self._tier_poll_stop = threading.Event()
         self._tier_poll_thread: threading.Thread | None = None
@@ -671,11 +698,13 @@ class TieringOffloadingManager(OffloadingManager):
         counterpart has asked for -- the same two steps on_schedule_end() runs,
         narrowed to the tiers that opted in.
 
-        Excludes _flush_pending_promotions() and _flush_pending_cascades() by
-        design: both are per-step batching points, and running them here would
-        fragment batches the scheduler thread accumulated during schedule(). A
-        promotion that a lookup() from this path initiates therefore waits for
-        the next on_schedule_end() to be submitted.
+        Excludes _flush_pending_cascades() and the unfiltered
+        _flush_pending_promotions() by design: both are per-step batching
+        points, and running them here would fragment batches the scheduler
+        thread accumulated during schedule(). The exception is the filtered
+        flush for a request a tier asked to re-look-up: that request's own
+        batch is submitted here so its fetch does not wait for the step
+        boundary.
 
         The caller must hold self.lock for the whole call. serve_external_requests()
         relies on that: it establishes lookup() HITs and then pins them, and the
@@ -694,6 +723,8 @@ class TieringOffloadingManager(OffloadingManager):
             self._process_finished_jobs(self._polled_tiers)
             for tier in self._polled_tiers:
                 tier.serve_external_requests(self._tier_parents[tier])
+            if self._refresh_off_thread:
+                self._process_ready_lookups(self._polled_tiers)
         finally:
             self._processed_jobs_this_step = gate
 
@@ -933,6 +964,7 @@ class TieringOffloadingManager(OffloadingManager):
         req_context: ReqContext,
         *,
         exclude_tier_idx: int | None = None,
+        record_sync: bool = True,
     ) -> LookupResult:
         """Check whether a single chunk is offloaded and ready.
 
@@ -948,6 +980,8 @@ class TieringOffloadingManager(OffloadingManager):
             key: Chunk hash to look up.
             req_context: Per-request context.
             exclude_tier_idx: Skip this tier index during the lookup.
+            record_sync: Record blocking lookup time and queried keys. False
+                for an off-step refresh.
 
         Returns:
             HIT       — chunk is ready in the primary tier.
@@ -976,6 +1010,7 @@ class TieringOffloadingManager(OffloadingManager):
             self._metrics.primary_tier_label,
             primary_hit,
             lookup_duration,
+            record_sync=record_sync,
         )
         if primary_hit is LookupResult.HIT:
             if self.primary_tier.is_evictable(key):
@@ -1011,6 +1046,7 @@ class TieringOffloadingManager(OffloadingManager):
                     labelvalues,
                     result,
                     lookup_duration,
+                    record_sync=record_sync,
                 )
                 if req_context.req_id in self._promotion_failed_requests:
                     return LookupResult.MISS
@@ -1028,6 +1064,7 @@ class TieringOffloadingManager(OffloadingManager):
                 labelvalues,
                 result,
                 lookup_duration,
+                record_sync=record_sync,
             )
 
         if any_retry:
@@ -1336,31 +1373,141 @@ class TieringOffloadingManager(OffloadingManager):
             return LookupResult.RETRY, None
         return LookupResult.HIT_PENDING, copy.tier_idx
 
-    def _flush_pending_promotions(self) -> None:
+    def _flush_pending_promotions(
+        self,
+        req_ids: Collection[str] | None = None,
+        *,
+        tiers: Collection[SecondaryTierManager] | None = None,
+    ) -> set[str]:
         """Submit one batched submit_load() per (tier, request).
 
         Called from on_schedule_end() at the end of each scheduler step,
-        flushing all promotions queued by commit_hits() and serve claims.
+        flushing all promotions queued by commit_hits() and serve claims. A
+        ready-triggered re-run passes its own request ids so the fetch starts
+        immediately instead of waiting for the step boundary; `tiers`
+        restricts an off-thread call to tiers that tolerate it. Returns the
+        request ids whose promotions were submitted.
         """
         if not self._pending_load_submissions:
-            return
+            return set()
+        assert tiers is None or req_ids is not None
 
-        for tier_idx, pending_by_ctx in self._pending_load_submissions.items():
+        allowed: set[int] | None = None
+        if tiers is not None:
+            allowed = {self._tier_index[tier] for tier in tiers}
+
+        entries: list[tuple[int, PendingPromotion]] = []
+        if req_ids is None:
+            for tier_idx, pending_by_ctx in self._pending_load_submissions.items():
+                entries.extend((tier_idx, entry) for entry in pending_by_ctx.values())
+            self._pending_load_submissions.clear()
+        else:
+            wanted = set(req_ids)
+            for tier_idx in list(self._pending_load_submissions):
+                if allowed is not None and tier_idx not in allowed:
+                    continue
+                pending_by_ctx = self._pending_load_submissions[tier_idx]
+                for req_id in list(pending_by_ctx):
+                    if req_id in wanted:
+                        entries.append((tier_idx, pending_by_ctx.pop(req_id)))
+                if not pending_by_ctx:
+                    del self._pending_load_submissions[tier_idx]
+
+        submitted: set[str] = set()
+        for idx, (tier_idx, entry) in enumerate(entries):
             tier = self.secondary_tiers[tier_idx]
             alloc_fn = functools.partial(self._promotion_allocation, tier_idx)
-            for entry in pending_by_ctx.values():
-                job_id = self._next_job_id()
-                job_metadata = TieringTransferJob(
-                    is_promotion=True,
-                    job_id=job_id,
-                    req_context=entry.req_context,
-                    keys=entry.keys,
-                    alloc_fn=alloc_fn,
-                )
-                self._register_job(job_metadata, tier_idx)
+            job_id = self._next_job_id()
+            job_metadata = TieringTransferJob(
+                is_promotion=True,
+                job_id=job_id,
+                req_context=entry.req_context,
+                keys=entry.keys,
+                alloc_fn=alloc_fn,
+            )
+            self._register_job(job_metadata, tier_idx)
+            try:
                 tier.submit_load(job_metadata)
+            except Exception:
+                popped = self._pop_job(job_id)
+                if job_metadata.is_materialized():
+                    # Raised after materialize(): fail the primary write so
+                    # its slots are not left write-pending.
+                    self.primary_tier.complete_write(
+                        job_metadata.keys, job_metadata.req_context, False
+                    )
+                if popped is not None:
+                    self._metrics.on_job_unregistered(popped)
+                    self._maybe_update_plan_sources(popped, job_metadata.requested_keys)
+                # Drop this batch: its keys are no longer in flight, so the
+                # request reports them missing and recomputes instead of
+                # retrying a failing submit forever.
+                self._inflight_promotion_keys.difference_update(entry.keys)
+                self._promotion_failed_requests.add(entry.req_context.req_id)
+                for retry_tier_idx, retry_entry in entries[idx + 1 :]:
+                    self._pending_load_submissions.setdefault(retry_tier_idx, {})[
+                        retry_entry.req_context.req_id
+                    ] = retry_entry
+                raise
+            submitted.add(entry.req_context.req_id)
+        return submitted
 
-        self._pending_load_submissions.clear()
+    def _process_ready_lookups(
+        self, tiers: Collection[SecondaryTierManager] | None = None
+    ) -> None:
+        """Ask the parent to refresh queued requests, then submit promotions.
+
+        Called at the manager's safe points, with the lock held. The parent
+        call only requests the work; it does not guarantee the lookup has run
+        when it returns, so requests already issued are flushed on every
+        following round until their promotions are submitted. Passing `tiers`
+        restricts the immediate flush to tiers that tolerate off-thread
+        servicing; on the scheduler path (`tiers=None`) promotions are left to
+        the step-end flush, which runs after unscheduled pins are released.
+        """
+        parent = self._offloading_parent
+        if parent is None or self._promotions_held:
+            return
+        if self._processing_ready_lookups:
+            return
+        if not self._ready_lookups and not self._issued_lookups:
+            return
+        # A signal can arrive after its request was finalized; drop those so
+        # the sets stay bounded by live requests.
+        live = self._req_state.keys()
+        self._issued_lookups.intersection_update(live)
+        ready = list(self._ready_lookups & live)
+        self._ready_lookups = set()
+        if not ready and not self._issued_lookups:
+            return
+        self._processing_ready_lookups = True
+        try:
+            if tiers is not None:
+                # A deferred parent may have queued promotions for requests
+                # issued on a previous round.
+                try:
+                    flushed = self._flush_pending_promotions(
+                        self._issued_lookups, tiers=tiers
+                    )
+                    self._issued_lookups.difference_update(flushed)
+                except Exception:
+                    self._ready_lookups.update(ready)
+                    raise
+            for idx, req_id in enumerate(ready):
+                try:
+                    parent.refresh_request(req_id)
+                except Exception:
+                    # The tier signals once. Drop the id that keeps failing and
+                    # retry the rest on the next round.
+                    self._ready_lookups.update(ready[idx + 1 :])
+                    raise
+                self._issued_lookups.add(req_id)
+            if tiers is not None:
+                # An in-process lookup already queued its promotions.
+                flushed = self._flush_pending_promotions(ready, tiers=tiers)
+                self._issued_lookups.difference_update(flushed)
+        finally:
+            self._processing_ready_lookups = False
 
     @override
     def prepare_load(
@@ -1773,6 +1920,8 @@ class TieringOffloadingManager(OffloadingManager):
         self._metrics.on_request_finished(state.req_context)
         del self._req_state[req_id]
         self._promotion_failed_requests.discard(req_id)
+        self._ready_lookups.discard(req_id)
+        self._issued_lookups.discard(req_id)
 
     @override
     def on_step_end(self, context: StepEndContext) -> StepResult:
@@ -1813,10 +1962,6 @@ class TieringOffloadingManager(OffloadingManager):
         for tier in self.secondary_tiers:
             tier.serve_external_requests(self._tier_parents[tier])
 
-        # Reset the per-step gate AFTER serve_external_requests so that
-        # lookup() calls within it skip redundant _process_finished_jobs().
-        self._processed_jobs_this_step = False
-
         # A plan whose request was not scheduled this step must not hold pins
         # while it waits for device blocks. A plan still waiting for one of its
         # chunks to land (its own promotion, or another request's promotion or
@@ -1831,7 +1976,17 @@ class TieringOffloadingManager(OffloadingManager):
             if self._plan_has_pending_key(req_state):
                 continue
             self._unpin(req_state, list(req_state.commit_pins))
-        self._flush_pending_promotions()
+
+        # Retries may queue promotions; submit them after the release above,
+        # so a promotion finds the space those pins held.
+        try:
+            self._process_ready_lookups()
+            flushed = self._flush_pending_promotions()
+            self._issued_lookups.difference_update(flushed)
+        finally:
+            # Keep the gate shut through the drain so its commit_hits() calls
+            # skip a second tier poll.
+            self._processed_jobs_this_step = False
         self._promotion_failed_requests.difference_update(context.preempted_req_ids)
         # The demand budget is per step: a request's next lookup walk starts
         # from the primary tier's availability at that time.
@@ -1937,6 +2092,8 @@ class TieringOffloadingManager(OffloadingManager):
         # reset below invalidates; their submit_load() has not yet been
         # called so no tier I/O is touching that memory.
         self._pending_load_submissions.clear()
+        self._ready_lookups.clear()
+        self._issued_lookups.clear()
         for state in self._req_state.values():
             state.plan_sources.clear()
             state.commit_pins.clear()

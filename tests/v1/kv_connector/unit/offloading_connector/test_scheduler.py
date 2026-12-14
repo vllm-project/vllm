@@ -336,7 +336,7 @@ def test_swa_offload_window_covers_unaligned_hit(
         kv_events_config=OffloadingKVEventsConfig(
             enable_kv_cache_events=False, self_describing_kv_events=False
         ),
-        get_manager=lambda: manager,
+        get_manager=lambda *args, **kwargs: manager,
     )
     config = SimpleNamespace(
         num_hash_lookahead_tokens=0,
@@ -1708,7 +1708,7 @@ def _make_pending_attention_scheduler():
     ]
     ready = [keys[0][0], keys[0][1], keys[1][0], keys[1][2], keys[2][0], keys[2][1]]
     pending = [keys[0][2]]
-    manager = spec.get_manager()
+    manager = spec.get_manager(None)
     assert isinstance(manager, CPUOffloadingManager)
     producer = ReqContext("producer")
     assert (
@@ -1766,7 +1766,7 @@ def test_unconfirmed_attention_does_not_register_junction():
     first_hash = request.block_hashes[0]
     pending = [make_offload_key(first_hash, 0)]
     ready = [make_offload_key(first_hash, 1)]
-    manager = spec.get_manager()
+    manager = spec.get_manager(None)
     assert isinstance(manager, CPUOffloadingManager)
     producer = ReqContext("producer")
     assert (
@@ -2341,7 +2341,7 @@ def test_pending_chunk_inside_the_hit_defers_until_stored():
     request = create_request(num_tokens=49, block_size=16)
     scheduler.on_new_request(request)
     keys = [make_offload_key(block_hash, 0) for block_hash in request.block_hashes]
-    manager = spec.get_manager()
+    manager = spec.get_manager(None)
     assert isinstance(manager, CPUOffloadingManager)
     producer = ReqContext("producer")
     trigger = StoreTrigger.ON_COMPUTE
@@ -4194,6 +4194,57 @@ def test_scheduler_reports_lookup_async_delay_on_resolve(request_runner):
     reduced = _reduce_kv_connector_stats(runner)
     assert reduced[f"{_ConnectorMetricName.LOOKUP_ASYNC_DELAY}_count"] == 1
     assert reduced[f"{_ConnectorMetricName.LOOKUP_ASYNC_DELAY}_sum"] > 0
+
+
+def test_refresh_request_resolves_deferred_lookup(request_runner):
+    """An off-step refresh turns a deferred lookup into a committed hit."""
+    runner = request_runner(
+        block_size=4,
+        num_gpu_blocks=10,
+        async_scheduling=False,
+    )
+    runner.manager.lookup.return_value = LookupResult.RETRY
+    runner.manager.commit_hits.side_effect = lambda keys, req_context: dict.fromkeys(
+        keys, CacheHitSource.HOST
+    )
+
+    runner.new_request(token_ids=[1] * 8)
+    runner.run(decoded_tokens=[])
+    req_id = str(runner.req_id)
+    req_status = runner.connector_scheduler._req_status[req_id]
+    assert req_status.deferred_lookup_start_time is not None
+
+    commit_hits = _as_mock(runner.manager.commit_hits)
+    commit_hits.reset_mock()
+    runner.manager.lookup.return_value = LookupResult.HIT
+    runner.connector_scheduler.refresh_request(req_id)
+    commit_hits.assert_called_once()
+    hits, _ = runner.connector_scheduler.get_num_new_matched_tokens(
+        req_status.req, req_status.num_locally_computed_tokens
+    )
+    assert hits
+
+
+def test_refresh_request_after_finish_does_not_commit(request_runner):
+    """A late refresh for a finished request does not commit or fetch."""
+    runner = request_runner(
+        block_size=4,
+        num_gpu_blocks=10,
+        async_scheduling=False,
+    )
+    runner.manager.lookup.return_value = LookupResult.RETRY
+
+    runner.new_request(token_ids=[1] * 8)
+    runner.run(decoded_tokens=[])
+    req_id = str(runner.req_id)
+    req_status = runner.connector_scheduler._req_status[req_id]
+    assert req_status.deferred_lookup_start_time is not None
+
+    runner.connector_scheduler.request_finished(req_status.req, ([],))
+    commit_hits = _as_mock(runner.manager.commit_hits)
+    commit_hits.reset_mock()
+    runner.connector_scheduler.refresh_request(req_id)
+    commit_hits.assert_not_called()
 
 
 def test_max_offload_tokens_zero_does_not_record_pending_lookups(request_runner):
