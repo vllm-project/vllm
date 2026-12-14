@@ -4,11 +4,13 @@ import contextlib
 import os
 import random
 
+import numpy as np
 import pytest
 import torch
 from transformers import AutoTokenizer
 from utils import (
     BACKENDS,
+    IS_GDN_MODEL,
     TEST_MODEL,
     _extract_step_logprobs,
     _prompt_with_tokens,
@@ -453,6 +455,49 @@ def test_logprobs_bitwise_batch_invariance_ragged_chunked_prefill(backend):
 
 
 @skip_unsupported
+@pytest.mark.skipif(not IS_GDN_MODEL, reason="GDN prefill chunks and state hits")
+@pytest.mark.parametrize("enable_prefix_caching", [False, True], ids=["split", "hit"])
+def test_gdn_prefill_split_or_resumed_from_a_hit(enable_prefix_caching):
+    """A prompt split one token before its end, or resumed from a cache hit."""
+    budget = 512
+    llm = LLM_with_max_seqs(
+        model=TEST_MODEL,
+        max_num_seqs=2,
+        gpu_memory_utilization=float(os.getenv("VLLM_GPU_MEMORY_UTILIZATION", "0.5")),
+        max_model_len=8192,
+        max_num_batched_tokens=budget,
+        enable_prefix_caching=enable_prefix_caching,
+    )
+    sp = SamplingParams(temperature=0.0, max_tokens=8, ignore_eos=True, logprobs=5)
+    rng = random.Random(0)
+
+    def prompt(num_tokens: int) -> TokensPrompt:
+        ids = [rng.randrange(1000, 20000) for _ in range(num_tokens)]
+        return TokensPrompt(prompt_token_ids=ids)
+
+    mismatches = []
+    try:
+        for num_tokens in (4096, 4130) if enable_prefix_caching else (65, 129, 193):
+            p = prompt(num_tokens)
+            (alone,) = llm.generate([p], sp, use_tqdm=False)
+            if enable_prefix_caching:
+                (other,) = llm.generate([p], sp, use_tqdm=False)
+                assert other.num_cached_tokens
+            else:
+                # The filler's second chunk leaves `num_tokens - 1` of the budget.
+                filler = prompt(2 * budget - (num_tokens - 1))
+                _, other = llm.generate([filler, p], sp, use_tqdm=False)
+            logprobs, tokens = _extract_step_logprobs(alone)
+            other_logprobs, other_tokens = _extract_step_logprobs(other)
+            if tokens != other_tokens or not torch.equal(logprobs, other_logprobs):
+                mismatches.append(num_tokens)
+        assert not mismatches, f"prompts of {mismatches} tokens differ"
+    finally:
+        with contextlib.suppress(Exception):
+            llm.llm_engine.engine_core.shutdown()
+
+
+@skip_unsupported
 @pytest.mark.parametrize(
     "backend",
     BACKENDS,
@@ -716,6 +761,11 @@ def test_logprobs_without_batch_invariance_should_fail(
 
 
 @skip_unsupported
+@pytest.mark.skipif(
+    IS_GDN_MODEL,
+    reason="GDN decodes with a recurrent kernel and prefills with a chunked "
+    "one; batch invariance does not make the two bitwise equal.",
+)
 @pytest.mark.parametrize(
     "backend",
     ["TRITON_ATTN"]
@@ -1073,6 +1123,139 @@ def test_sliding_window_logprobs_bitwise_alone_vs_mixed_batch():
         )
 
 
+@skip_if_not_cuda_alike
+@pytest.mark.timeout(600)
+def test_logprobs_equal_fp32_log_softmax_of_logits():
+    """A trainer recomputes logprobs as log_softmax(logits.float()). Every
+    logprob vLLM returns must be exactly that, or the sampler/trainer gap of
+    on-policy RL can never be checked for zero."""
+    from vllm.model_executor.determinism.batch_invariant import log_softmax
+
+    rng = random.Random(int(os.getenv("VLLM_TEST_SEED", "12345")))
+    token_ids = [rng.randint(1000, 30000) for _ in range(257)]
+    prompt = TokensPrompt(prompt_token_ids=token_ids)
+
+    def score_every_token(logprobs_mode: str) -> np.ndarray:
+        llm = LLM(
+            model=TEST_MODEL,
+            logprobs_mode=logprobs_mode,
+            max_logprobs=-1,
+            max_model_len=1024,
+            gpu_memory_utilization=0.4,
+            enable_prefix_caching=False,
+            enforce_eager=True,
+        )
+        try:
+            vocab = llm.llm_engine.model_config.get_vocab_size()
+            rows = len(token_ids) - 1
+            ids = np.tile(np.arange(vocab, dtype=np.int32), (rows, 1))
+            sp = SamplingParams(max_tokens=1, prompt_logprob_token_ids=ids)
+            out = llm.generate([prompt], sp, use_tqdm=False)[0]
+            return out.prompt_token_id_logprobs
+        finally:
+            with contextlib.suppress(Exception):
+                llm.llm_engine.engine_core.shutdown()
+
+    logits = score_every_token("raw_logits")
+    logprobs = score_every_token("raw_logprobs")
+    expected = log_softmax(torch.from_numpy(logits).cuda()).cpu().numpy()
+    rows = int((logprobs.view(np.int32) != expected.view(np.int32)).any(axis=1).sum())
+    assert rows == 0, (
+        f"{rows}/{len(logprobs)} rows differ from log_softmax(logits.float()); "
+        f"max abs diff {np.abs(logprobs - expected).max():.3e}"
+    )
+
+
+@skip_if_not_cuda_alike
+@pytest.mark.timeout(600)
+def test_logprobs_equal_fp32_log_softmax_unaligned_vocab_and_fp32_head():
+    """Unaligned vocab (GPT-2: 50257 padded to 50304) must match contiguous
+    FP32 log_softmax for both 1-row prompt chunks and head_dtype='float32'."""
+    from vllm.model_executor.determinism.batch_invariant import log_softmax
+
+    rng = random.Random(int(os.getenv("VLLM_TEST_SEED", "12345")))
+    two_tok_prompts = [
+        TokensPrompt(prompt_token_ids=[rng.randint(100, 30000) for _ in range(2)])
+        for _ in range(32)
+    ]
+    long_prompts = [
+        TokensPrompt(
+            prompt_token_ids=p["prompt_token_ids"]
+            + [rng.randint(100, 30000) for _ in range(6)]
+        )
+        for p in two_tok_prompts
+    ]
+    multi_row_prompt = TokensPrompt(
+        prompt_token_ids=[rng.randint(100, 30000) for _ in range(33)]
+    )
+    device = torch.device(current_platform.device_type)
+
+    def run_mode(
+        logprobs_mode: str, hf_overrides: dict | None
+    ) -> tuple[np.ndarray, np.ndarray]:
+        llm = LLM(
+            model="openai-community/gpt2",
+            dtype="bfloat16",
+            hf_overrides=hf_overrides or {},
+            logprobs_mode=logprobs_mode,
+            attention_config={"backend": "TRITON_ATTN"},
+            max_logprobs=-1,
+            max_model_len=256,
+            gpu_memory_utilization=0.3,
+            enable_prefix_caching=False,
+            enforce_eager=True,
+        )
+        try:
+            vocab = llm.llm_engine.model_config.get_vocab_size()
+            assert vocab % 16 != 0, f"expected unaligned vocab, got {vocab}"
+            all_ids = np.arange(vocab, dtype=np.int32)
+
+            def scores(out) -> np.ndarray:
+                assert out.prompt_token_id_logprobs is not None
+                return out.prompt_token_id_logprobs
+
+            sp1 = SamplingParams(max_tokens=1, prompt_logprob_token_ids=all_ids[None])
+            outs1 = llm.generate(two_tok_prompts, sp1, use_tqdm=False)
+            one_row = np.concatenate([scores(o) for o in outs1], axis=0)
+
+            if hf_overrides is None:
+                sp7 = SamplingParams(
+                    max_tokens=1, prompt_logprob_token_ids=np.tile(all_ids, (7, 1))
+                )
+                outs7 = llm.generate(long_prompts, sp7, use_tqdm=False)
+                other = np.stack([scores(o)[0] for o in outs7], axis=0)
+            else:
+                sp32 = SamplingParams(
+                    max_tokens=1, prompt_logprob_token_ids=np.tile(all_ids, (32, 1))
+                )
+                other = scores(
+                    llm.generate([multi_row_prompt], sp32, use_tqdm=False)[0]
+                )
+            return one_row, other
+        finally:
+            with contextlib.suppress(Exception):
+                llm.llm_engine.engine_core.shutdown()
+
+    def assert_matches_log_softmax(label: str, raw: np.ndarray, lp: np.ndarray) -> None:
+        expected = log_softmax(torch.from_numpy(raw).to(device)).cpu().numpy()
+        rows = int((lp.view(np.int32) != expected.view(np.int32)).any(axis=1).sum())
+        assert rows == 0, (
+            f"{label}: {rows}/{len(lp)} rows differ from log_softmax(logits.float())"
+        )
+
+    raw1, raw_ext0 = run_mode("raw_logits", None)
+    lp1, lp_ext0 = run_mode("raw_logprobs", None)
+    assert_matches_log_softmax("bf16 1-row", raw1, lp1)
+    assert np.array_equal(raw1.view(np.int32), raw_ext0.view(np.int32))
+    bi_rows = int((lp1.view(np.int32) != lp_ext0.view(np.int32)).any(axis=1).sum())
+    assert bi_rows == 0, f"1-row vs 7-row prompt chunk: {bi_rows}/{len(lp1)} differ"
+
+    raw1_f32, raw32_f32 = run_mode("raw_logits", {"head_dtype": "float32"})
+    lp1_f32, lp32_f32 = run_mode("raw_logprobs", {"head_dtype": "float32"})
+    assert_matches_log_softmax("fp32-head 1-row", raw1_f32, lp1_f32)
+    assert_matches_log_softmax("fp32-head 32-row", raw32_f32, lp32_f32)
+
+
 @skip_unsupported
 @pytest.mark.timeout(600)
 # "float32" runs the lm_head in FP32, as RL does to match the trainer.
@@ -1150,6 +1333,7 @@ def LLM_with_max_seqs(
     attention_config: dict | None = None,
     kernel_config: dict | None = None,
     max_num_batched_tokens: int | None = None,
+    enable_prefix_caching: bool = False,
 ) -> LLM:
     """Helper to construct an LLM with a specific max_num_seqs (batch-size limit)
     using the high-level v1 LLM API, while constraining memory usage.
@@ -1166,7 +1350,7 @@ def LLM_with_max_seqs(
         max_model_len=max_model_len,
         dtype="auto",
         tensor_parallel_size=int(os.getenv("VLLM_TP_SIZE", "1")),
-        enable_prefix_caching=False,
+        enable_prefix_caching=enable_prefix_caching,
         attention_config=attention_config,
         # Enable for MOE models
         # enable_expert_parallel=True,
