@@ -89,18 +89,18 @@ def test_triton_sparse_mla_gate_gfx942(monkeypatch) -> None:
 @pytest.mark.parametrize(
     ("rope_dim", "kv_cache_dtype", "reads_fp8", "reason"),
     [
-        (0, "auto", False, None),
+        (0, "auto", True, "fp8 KV cache only"),
         (0, "fp8", True, None),
         (0, "fp8", False, "ROCm/aiter#6199"),
-        (64, "auto", True, "rope-free"),
+        (64, "fp8", True, "rope-free"),
     ],
     ids=["bf16", "fp8", "fp8_old_aiter", "rope"],
 )
 def test_aiter_sparse_mla_gfx942_scope(
     monkeypatch, rope_dim: int, kv_cache_dtype: str, reads_fp8: bool, reason
 ) -> None:
-    """On gfx942 the backend takes aiter's kernel for rope-free sparse MLA only,
-    and with an fp8 cache only if the installed aiter reads it there."""
+    """On gfx942 the backend takes aiter's kernel only for rope-free sparse MLA
+    with an fp8 cache, and only if the installed aiter reads it there."""
     import vllm.platforms.rocm as rocm
     from vllm._aiter_ops import rocm_aiter_ops
     from vllm.v1.attention.backends.mla.rocm_aiter_mla_sparse import (

@@ -764,7 +764,6 @@ def _rocm_aiter_gather_kv_b_proj_fake(
     pass
 
 
-@functools.cache
 def _aiter_sparse_mla_archs(name: str) -> tuple[str, ...]:
     """The archs the installed aiter's sparse_mla lists under name, or ().
 
@@ -2464,7 +2463,7 @@ class rocm_aiter_ops:
         VLLM_ROCM_USE_AITER_FP8BMM: Controls FP8 batched matrix multiply.
         VLLM_ROCM_USE_AITER_TRITON_ROPE: Controls Triton rotary embeddings.
         VLLM_ROCM_USE_AITER_TRITON_SPARSE_MLA: Controls Triton sparse MLA (gfx950,
-            and rope-free sparse MLA on gfx942).
+            and rope-free sparse MLA with an fp8 KV cache on gfx942).
         VLLM_ROCM_USE_AITER_FLYDSL_SPARSE_MLA: Routes the fp8_ds_mla sparse MLA
             calls the FlyDSL kernel supports to it (gfx950).
         VLLM_ROCM_USE_AITER_FUSION_SHARED_EXPERTS: Controls shared expert fusion.

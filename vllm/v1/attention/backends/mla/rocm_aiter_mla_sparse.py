@@ -1568,10 +1568,11 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
         if on_gfx942():
             if self.qk_rope_head_dim != 0:
                 return "on gfx942 it covers rope-free sparse MLA only"
-            if (
-                cache_dtype.startswith("fp8")
-                and not rocm_aiter_ops.triton_sparse_mla_reads_fp8_on_gfx942()
-            ):
+            # A bf16 cache is faster on the default path there, so aiter's
+            # kernel takes only fp8 ones.
+            if not cache_dtype.startswith("fp8"):
+                return "on gfx942 it covers an fp8 KV cache only"
+            if not rocm_aiter_ops.triton_sparse_mla_reads_fp8_on_gfx942():
                 return (
                     "the installed aiter cannot read an fp8 KV cache on gfx942 "
                     "(ROCm/aiter#6199)"
