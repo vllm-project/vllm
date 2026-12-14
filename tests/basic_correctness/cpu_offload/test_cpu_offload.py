@@ -88,6 +88,28 @@ def test_uva_offloaded_weight_stays_offloaded_after_repack(shape):
     assert torch.accelerator.memory_allocated() == allocated
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+@pytest.mark.parametrize("disable_uva", [False, True], ids=["uva", "cpu"])
+def test_offloaded_weight_repacked_as_view_keeps_storage(monkeypatch, disable_uva):
+    """A repack that returns a view of the weight (FP8 Marlin's transpose) is
+    not copied again: it stays in the UVA storage, or with plain CPU offload
+    on the GPU until `device_loading_context` exits, for the next repack."""
+    monkeypatch.setattr(envs, "VLLM_WEIGHT_OFFLOADING_DISABLE_UVA", disable_uva)
+    offloader = UVAOffloader(cpu_offload_max_bytes=1 << 30)
+    layer = nn.Linear(16, 4, bias=False, device="cuda")
+    offloader.wrap_modules(iter([layer]))
+    weight = layer.weight.data.cpu()
+
+    with device_loading_context(layer, torch.device("cuda")):
+        storage = layer.weight.untyped_storage().data_ptr()
+        replace_parameter(layer, "weight", layer.weight.t())
+        assert layer.weight.is_cuda
+        assert layer.weight.untyped_storage().data_ptr() == storage
+
+    assert torch.equal(layer.weight.cpu(), weight.t())
+    assert layer.weight.is_cuda != disable_uva
+
+
 @pytest.mark.parametrize(
     ("offload_kwargs", "offloader_type"),
     [

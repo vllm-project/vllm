@@ -127,10 +127,10 @@ class UVAOffloader(BaseOffloader):
                 continue
 
             p.data = self._offload(p.data)
-            # read by `replace_parameter`: a repacked result stays offloaded
-            p._vllm_reoffload = self._offload
             if self.uva_offloading:
                 p._vllm_is_uva_offloaded = True
+                # read by `replace_parameter`: a repacked result stays offloaded
+                p._vllm_reoffload = self._offload
 
             self.cpu_offload_bytes += p.data.numel() * p.data.element_size()
             offloaded_parameters = True
