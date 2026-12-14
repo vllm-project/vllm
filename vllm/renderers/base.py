@@ -605,6 +605,12 @@ class BaseRenderer(ABC, Generic[_T]):
     ) -> ChatParams:
         """Resolve request reasoning effort and apply startup defaults."""
         config = template_config or self.chat_template_config
+        # Drop unset values even when there are no defaults to merge with, so that
+        # the template and the parsers read the same kwargs.
+        chat_params = replace(
+            chat_params,
+            chat_template_kwargs=merge_kwargs(None, chat_params.chat_template_kwargs),
+        )
         effort = chat_params.reasoning_effort
         if config is not None:
             effort = config.resolve_reasoning_effort(effort)
@@ -632,34 +638,6 @@ class BaseRenderer(ABC, Generic[_T]):
             defaults = merge_kwargs(defaults, template_kwargs)
         return chat_params.with_defaults(
             defaults, default_mm_processor_kwargs=mm_processor_kwargs
-        )
-
-    def resolve_responses_chat_params(
-        self,
-        chat_params: ChatParams,
-        *,
-        template_kwargs: dict[str, Any] | None = None,
-        mm_processor_kwargs: dict[str, Any] | None = None,
-    ) -> ChatParams:
-        """Preserve explicit Responses template values without startup defaults."""
-        params = self.resolve_chat_params(
-            chat_params,
-            template_kwargs=template_kwargs,
-            mm_processor_kwargs=mm_processor_kwargs,
-        )
-        config = self.chat_template_config
-        if not chat_params.chat_template_kwargs or (
-            config is not None and config.default_chat_template_kwargs
-        ):
-            return params
-
-        passthrough = {
-            key: value
-            for key, value in chat_params.chat_template_kwargs.items()
-            if value in (None, "auto")
-        }
-        return replace(
-            params, chat_template_kwargs=passthrough | params.chat_template_kwargs
         )
 
     def validate_chat_template(

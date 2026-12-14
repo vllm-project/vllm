@@ -94,17 +94,10 @@ def test_chat_render_reserves_hf_tokenizer_output_options(local_chat_model, key,
         assert key in error["message"]
 
 
-@pytest.mark.parametrize(
-    ("enable_thinking", "thinking_condition"),
-    [(None, "enable_thinking is none"), ("auto", "enable_thinking == 'auto'")],
-)
-def test_responses_render_preserves_explicit_custom_values(
-    local_chat_model, enable_thinking, thinking_condition
-):
+def test_responses_render_leaves_unset_template_kwargs_undefined(local_chat_model):
     template = (
-        "{{ 'rendered' if reasoning_strength == 'auto' and custom_value is none "
-        f"and reasoning_effort == 'high' and {thinking_condition} "
-        "else 'missing' }}"
+        "{{ 'rendered' if null_value is not defined and auto_value is not defined "
+        "and set_value is defined else 'missing' }}"
     )
     with RemoteLaunchRenderServer(
         local_chat_model, ["--tokenizer-mode", "hf", "--chat-template", template]
@@ -113,11 +106,10 @@ def test_responses_render_preserves_explicit_custom_values(
             server.url_for("v1/responses/render"),
             json={
                 "input": "Hello",
-                "reasoning": {"effort": "high"},
                 "chat_template_kwargs": {
-                    "reasoning_strength": "auto",
-                    "custom_value": None,
-                    "enable_thinking": enable_thinking,
+                    "null_value": None,
+                    "auto_value": "auto",
+                    "set_value": False,
                 },
             },
             timeout=10,
@@ -127,14 +119,15 @@ def test_responses_render_preserves_explicit_custom_values(
     assert response.json()["token_ids"] == [3]
 
 
-def test_responses_render_deepseek_v4_distinguishes_null_from_omitted(local_chat_model):
+def test_responses_render_treats_null_template_kwarg_as_omitted(local_chat_model):
     with RemoteLaunchRenderServer(
         local_chat_model, ["--tokenizer-mode", "deepseek_v4"]
     ) as server:
         url = server.url_for("v1/responses/render")
         for kwargs, expected in (
             ({}, THINK_START_ID),
-            ({"enable_thinking": None}, THINK_END_ID),
+            ({"enable_thinking": None}, THINK_START_ID),
+            ({"enable_thinking": False}, THINK_END_ID),
         ):
             response = httpx.post(
                 url, json={"input": "Hello", "chat_template_kwargs": kwargs}, timeout=10
