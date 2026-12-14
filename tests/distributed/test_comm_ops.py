@@ -17,6 +17,7 @@ import torch
 from vllm.distributed import (
     broadcast_tensor_dict,
     get_pp_group,
+    get_tp_group,
     tensor_model_parallel_all_gather,
     tensor_model_parallel_all_reduce,
     tensor_model_parallel_reduce_scatter,
@@ -64,6 +65,30 @@ def all_reduce_test_worker(
     t = all_tensors[rank % tp_size]
     t = tensor_model_parallel_all_reduce(t)
     torch.testing.assert_close(t, expected)
+
+
+@ray.remote(num_gpus=1, max_calls=1)
+def single_rank_init_memory_worker(
+    monkeypatch: pytest.MonkeyPatch,
+    tp_size: int,
+    pp_size: int,
+    rank: int,
+    distributed_init_port: str,
+):
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    device = torch.device(f"{current_platform.device_type}:{rank}")
+    torch.accelerator.set_device_index(device)
+    torch.zeros(1, device=device)
+    free_before, _ = torch.accelerator.get_memory_info(device)
+    init_test_distributed_environment(tp_size, pp_size, rank, distributed_init_port)
+    t = torch.ones(8, device=device)
+    torch.distributed.all_reduce(t, group=get_tp_group().device_group)
+    torch.accelerator.synchronize()
+    free_after, _ = torch.accelerator.get_memory_info(device)
+    torch.testing.assert_close(t, torch.ones(8, device=device))
+    # Every group is one rank; at NCCL's full channel count each communicator
+    # costs ~0.4 GiB (~3 GiB in all with NCCL 2.32).
+    assert free_before - free_after < 512 * 2**20
 
 
 @ray.remote(num_gpus=1, max_calls=1)
@@ -135,6 +160,11 @@ def reduce_scatter_batch_invariant_worker(
         graph.replay()
         torch.accelerator.synchronize()
         assert torch.equal(captured, expected)
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="NCCL options are CUDA-only")
+def test_single_rank_groups_keep_nccl_small(monkeypatch: pytest.MonkeyPatch):
+    multi_process_parallel(monkeypatch, 1, 1, single_rank_init_memory_worker)
 
 
 @multi_gpu_test(num_gpus=4)
