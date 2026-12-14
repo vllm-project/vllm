@@ -467,14 +467,17 @@ class Scheduler(SchedulerInterface):
         self.need_mamba_block_aligned_split = (
             self.has_mamba_layers and self.cache_config.enable_prefix_caching
         )
-        self.pp_microbatch_cap = PPMicrobatchCap.create(
-            self, self.parallel_config.pipeline_parallel_size
-        )
         mamba_params = [
             group.manager_config.params
             for group in kv_cache_config.kv_cache_groups
             if isinstance(group.manager_config.params, MambaManager.Params)
         ]
+        self.prefill_chunk_alignment = max(
+            (p.prefill_chunk_alignment for p in mamba_params), default=1
+        )
+        self.pp_microbatch_cap = PPMicrobatchCap.create(
+            self, self.parallel_config.pipeline_parallel_size
+        )
         self.mamba_has_prefill_checkpoint_blocks = bool(mamba_params) and all(
             p.num_prefill_checkpoint_blocks > 0 for p in mamba_params
         )
@@ -496,6 +499,8 @@ class Scheduler(SchedulerInterface):
             and self.hash_block_size < self.block_size
             and self.kv_cache_manager.coordinator.enable_partial_hash_hits
         )
+        if self.prefill_chunk_alignment > 1:
+            self._validate_prefill_chunk_alignment()
         # Only split at shared-prefix junctions the manager can publish.
         self.mamba_shared_prefix_checkpoint = (
             self.mamba_partial_cache_hit
@@ -597,6 +602,46 @@ class Scheduler(SchedulerInterface):
         return max(
             1, request.num_output_placeholder_steps * self.num_sampled_tokens_per_step
         )
+
+    def _validate_prefill_chunk_alignment(self) -> None:
+        """Reject configs under which an aligned prefill could never advance."""
+        alignment = self.prefill_chunk_alignment
+        config = self.scheduler_config
+        # Beside a decode per other request, one aligned chunk plus the token
+        # that `_clip_prefill_chunk_end` keeps with it must fit.
+        min_budget = alignment + self.max_num_running_reqs
+        if self.max_num_scheduled_tokens < min_budget:
+            raise ValueError(
+                f"Prefill chunks aligned to {alignment} tokens need "
+                f"max_num_batched_tokens >= {min_budget} with "
+                f"max_num_seqs={self.max_num_running_reqs}."
+            )
+        if 0 < config.long_prefill_token_threshold <= alignment:
+            raise ValueError(
+                "long_prefill_token_threshold must be above the prefill chunk "
+                f"alignment ({alignment})."
+            )
+        if config.disable_chunked_mm_input:
+            raise ValueError(
+                "disable_chunked_mm_input is not supported with a prefill chunk "
+                "alignment."
+            )
+        if self.need_mamba_block_aligned_split:
+            cache_grid = (
+                self.hash_block_size
+                if self.mamba_partial_cache_hit
+                else self.block_size
+            )
+            # Without internal checkpoints a chunk could have to stop one token
+            # before the prompt's end.
+            if (
+                cache_grid % alignment != 0
+                or not self.mamba_has_prefill_checkpoint_blocks
+            ):
+                raise ValueError(
+                    f"Prefix caching every {cache_grid} tokens does not fit the "
+                    f"prefill chunk alignment ({alignment})."
+                )
 
     def _mamba_block_aligned_split(
         self,
@@ -724,14 +769,14 @@ class Scheduler(SchedulerInterface):
         )
         return blocks, num_local, shared_prefix_boundary, False
 
-    def _reserve_prefill_lookahead(
+    def _clip_prefill_chunk_end(
         self,
         request: Request,
         num_computed_tokens: int,
         num_new_tokens: int,
     ) -> int:
         """Never end a prefill chunk within num_prefill_lookahead of the
-        prefill end.
+        prefill end, nor off prefill_chunk_alignment.
 
         At a chunked-prefill boundary, the multi-module MTP drafter consumes
         the next num_prefill_lookahead known prefill tokens as draft inputs. A
@@ -739,10 +784,19 @@ class Scheduler(SchedulerInterface):
         sampled drafts, permanently polluting the trailing modules' KV caches.
         Either finish the prefill or leave at least num_prefill_lookahead for
         the next chunk. No-op for eagle-family drafters (lookahead 1).
+
+        Under an alignment, the last chunk also keeps at least two tokens: a
+        one-token chunk runs as a decode, on other kernels than a prefill.
         """
         remaining = request.num_tokens - num_computed_tokens - num_new_tokens
         if 0 < remaining < self.num_prefill_lookahead:
             num_new_tokens -= self.num_prefill_lookahead - remaining
+        if remaining > 0 and self.prefill_chunk_alignment > 1:
+            end = num_computed_tokens + num_new_tokens
+            end -= end % self.prefill_chunk_alignment
+            if end == request.num_tokens - 1:
+                end -= self.prefill_chunk_alignment
+            num_new_tokens = end - num_computed_tokens
         return max(num_new_tokens, 0)
 
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
@@ -902,9 +956,7 @@ class Scheduler(SchedulerInterface):
                     publication_inputs=publication_inputs,
                 )
 
-            # Multi-module MTP: avoid ending a prefill chunk within
-            # num_prefill_lookahead of the prefill end.
-            num_new_tokens = self._reserve_prefill_lookahead(
+            num_new_tokens = self._clip_prefill_chunk_end(
                 request, request.num_computed_tokens, num_new_tokens
             )
 
@@ -1211,6 +1263,12 @@ class Scheduler(SchedulerInterface):
                         if self.aux_output_connector is not None
                         else None
                     )
+                    if self.prefill_chunk_alignment > 1:
+                        # No one-token last chunk, as in _clip_prefill_chunk_end.
+                        max_cache_hit_length = request.get_max_cache_hit_length(
+                            max_cache_hit_length
+                        )
+                        max_cache_hit_length = max(0, max_cache_hit_length - 1)
                     (
                         new_computed_blocks,
                         num_new_local_computed_tokens,
@@ -1247,7 +1305,10 @@ class Scheduler(SchedulerInterface):
                             continue
 
                         if self.prefix_replay_tokens and not (
-                            ext_tokens and self._load_restores_replay_window(request)
+                            ext_tokens
+                            and self._load_restores_replay_window(
+                                request, block_aligned_local + ext_tokens
+                            )
                         ):
                             # DSV41 SWA bounded replay recomputes the hit's last
                             # window, from the block holding its first
@@ -1320,7 +1381,9 @@ class Scheduler(SchedulerInterface):
                     # nothing.
                     window_loaded = bool(
                         num_external_computed_tokens
-                    ) and self._load_restores_replay_window(request)
+                    ) and self._load_restores_replay_window(
+                        request, num_computed_tokens
+                    )
                     if (
                         not window_loaded
                         and 0 < num_computed_tokens <= self.prefix_replay_tokens
@@ -1511,9 +1574,7 @@ class Scheduler(SchedulerInterface):
                             publication_inputs=publication_inputs,
                         )
 
-                    # Multi-module MTP: avoid ending a prefill chunk within
-                    # num_prefill_lookahead of the prefill end.
-                    num_new_tokens = self._reserve_prefill_lookahead(
+                    num_new_tokens = self._clip_prefill_chunk_end(
                         request, num_computed_tokens, num_new_tokens
                     )
 
@@ -1588,7 +1649,9 @@ class Scheduler(SchedulerInterface):
                     num_external_computed_tokens=num_external_computed_tokens,
                     delay_cache_blocks=load_kv_async,
                     skip_zeroing_group_ids=(
-                        self.connector.get_loaded_kv_cache_group_ids(request)
+                        self.connector.get_loaded_kv_cache_group_ids_for_prefix(
+                            request, num_computed_tokens
+                        )
                         if load_kv_async and self.connector is not None
                         else ()
                     ),
@@ -3997,14 +4060,17 @@ class Scheduler(SchedulerInterface):
     def _unreserve_parked(self, request: Request) -> None:
         self._parked_reserved_blocks -= self._parked_reservations.pop(request, 0)
 
-    def _load_restores_replay_window(self, request: Request) -> bool:
+    def _load_restores_replay_window(self, request: Request, end_token: int) -> bool:
         """Whether the KV connector's load for `request` restores every DSV41
         SWA bounded-replay group, as a P/D transfer of the request's own blocks
         does; a prefix-cache store holds no window."""
         assert self.connector is not None
+        loaded_groups = self.connector.get_loaded_kv_cache_group_ids_for_prefix(
+            request, end_token
+        )
         return bool(self.prefix_replay_group_ids) and set(
             self.prefix_replay_group_ids
-        ).issubset(self.connector.get_loaded_kv_cache_group_ids(request))
+        ).issubset(loaded_groups)
 
     def _mark_prefix_replay(
         self, request: Request, num_hit_tokens: int, window_loaded: bool
@@ -4070,7 +4136,7 @@ class Scheduler(SchedulerInterface):
             request,
             request.num_computed_tokens,
             window_loaded=not load_failed
-            and self._load_restores_replay_window(request),
+            and self._load_restores_replay_window(request, request.num_computed_tokens),
         )
         if num_replay_tokens > 0:
             request.num_computed_tokens -= num_replay_tokens
@@ -4279,6 +4345,7 @@ class Scheduler(SchedulerInterface):
                     request.num_computed_tokens = 0
                     self._refresh_queued_workload(request)
                     self.failed_recving_kv_req_ids.add(req_id)
+                    request.has_failed_kv_load = True
         return set() if self.recompute_kv_load_failures else affected_req_ids
 
     def _handle_invalid_blocks(
@@ -4360,5 +4427,7 @@ class Scheduler(SchedulerInterface):
 
         # Mark async requests with KV load failures for retry once loading completes
         self.failed_recving_kv_req_ids |= async_failed_req_ids
+        for req_id in async_failed_req_ids | sync_failed_req_ids:
+            self.requests[req_id].has_failed_kv_load = True
         # Return sync affected IDs to skip in update_from_output
         return sync_failed_req_ids
