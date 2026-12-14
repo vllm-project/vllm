@@ -8,10 +8,9 @@ use std::task::{Context, Poll};
 use futures::Stream;
 use trait_set::trait_set;
 use vllm_engine_core_client::protocol::output::RequestSpecDecodeMetrics;
+use vllm_engine_core_client::protocol::tensor::WireNdArray;
 use vllm_llm::{RequestTimestamps, WeightVersionSpan};
-use vllm_text::{
-    DecodedLogprobs, DecodedPositionLogprobs, DecodedPromptLogprobs, EffectiveSampling,
-};
+use vllm_text::{DecodedLogprobs, DecodedPromptLogprobs, EffectiveSampling};
 
 use crate::FinishReason;
 use crate::error::{Error, Result};
@@ -39,6 +38,8 @@ pub struct CollectedAssistantMessage {
     pub ec_transfer_params: Option<serde_json::Value>,
     /// Weight-version spans over all generated token positions.
     pub weight_versions: Option<Vec<WeightVersionSpan>>,
+    /// Routed-expert rows for the whole request, when the engine returned any.
+    pub routed_experts: Option<WireNdArray>,
 }
 
 /// Per-request stream of chat events.
@@ -103,13 +104,15 @@ impl ChatEventStream {
         let mut prompt_logprobs = None;
         let mut prompt_token_ids: Arc<[u32]> = Arc::from([]);
         let prompt_text = self.prompt_text.take();
-        let mut logprob_positions: Vec<DecodedPositionLogprobs> = Vec::new();
+        // Kept when empty: a beam can stop at EOS before returning any token.
+        let mut output_logprobs: Option<DecodedLogprobs> = None;
         let mut token_ids: Vec<u32> = Vec::new();
         while let Some(event) = self.next().await.transpose()? {
             match event {
                 ChatEvent::Start {
                     prompt_logprobs: start_prompt_logprobs,
                     prompt_token_ids: start_prompt_token_ids,
+                    ..
                 } => {
                     prompt_logprobs = start_prompt_logprobs;
                     prompt_token_ids = start_prompt_token_ids;
@@ -120,7 +123,10 @@ impl ChatEventStream {
                     token_ids: delta_ids,
                 } => {
                     if let Some(logprobs) = logprobs {
-                        logprob_positions.extend(logprobs.positions);
+                        output_logprobs
+                            .get_or_insert_with(|| DecodedLogprobs { positions: vec![] })
+                            .positions
+                            .extend(logprobs.positions);
                     }
                     token_ids.extend(delta_ids);
                 }
@@ -128,28 +134,29 @@ impl ChatEventStream {
                     message: done,
                     usage,
                     timestamps,
+                    first_content_token_ts: _,
                     spec_decode_metrics,
                     finish_reason,
                     kv_transfer_params,
                     ec_transfer_params,
                     weight_versions,
+                    routed_experts,
                 } => {
                     return Ok(CollectedAssistantMessage {
                         message: done,
                         prompt_token_ids,
                         prompt_text,
                         prompt_logprobs,
-                        logprobs: (!logprob_positions.is_empty()).then_some(DecodedLogprobs {
-                            positions: logprob_positions,
-                        }),
+                        logprobs: output_logprobs,
                         token_ids,
                         usage,
                         timestamps,
-                        spec_decode_metrics,
+                        spec_decode_metrics: spec_decode_metrics.map(|value| *value),
                         finish_reason,
                         kv_transfer_params: kv_transfer_params.map(|value| *value),
                         ec_transfer_params: ec_transfer_params.map(|value| *value),
                         weight_versions,
+                        routed_experts: routed_experts.map(|rows| *rows),
                     });
                 }
                 ChatEvent::ToolCallEnd { call, .. } => {
@@ -213,6 +220,7 @@ mod tests {
             test_sampling(),
             stream::iter([Ok(ChatEvent::Start {
                 prompt_token_ids: vec![].into(),
+                prompt_cache_usage: Default::default(),
                 prompt_logprobs: None,
             })]),
         );
@@ -233,6 +241,7 @@ mod tests {
             stream::iter(vec![
                 Ok(ChatEvent::Start {
                     prompt_token_ids: vec![10, 11].into(),
+                    prompt_cache_usage: Default::default(),
                     prompt_logprobs: Some(DecodedPromptLogprobs {
                         first_token_id: 0,
                         first_token: "o".to_string(),
@@ -267,16 +276,18 @@ mod tests {
                         prompt_cache_usage: Default::default(),
                     }),
                     timestamps: Default::default(),
-                    spec_decode_metrics: Some(RequestSpecDecodeMetrics {
+                    first_content_token_ts: None,
+                    spec_decode_metrics: Some(Box::new(RequestSpecDecodeMetrics {
                         num_spec_tokens: 2,
                         histogram: vec![0, 1, 0],
                         num_draft_tokens: 2,
                         ..Default::default()
-                    }),
+                    })),
                     finish_reason: FinishReason::stop_eos(),
                     kv_transfer_params: None,
                     ec_transfer_params: None,
                     weight_versions: None,
+                    routed_experts: None,
                 }),
             ]),
         );
@@ -328,6 +339,7 @@ mod tests {
                 kv_transfer_params: None,
                 ec_transfer_params: None,
                 weight_versions: None,
+                routed_experts: None,
             }
         );
     }

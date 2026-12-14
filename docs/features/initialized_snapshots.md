@@ -4,19 +4,46 @@ Initialized engine snapshots are an experimental way to trade local disk space
 and host privileges for a faster vLLM activation. Snapshot creation initializes
 the engine and records deterministic generation output before CRIU captures the
 process tree and CUDA state. Restore validates the saved environment, restores
-the engine, binds the HTTP server, and reproduces the recorded token and sampled
-token log probability before returning.
+the engine, and checks the recorded token and sampled-token log probability
+before binding HTTP. The controller repeats the check through the public API
+before returning.
 
 This path is intended for repeatedly activating the same model and engine
 configuration on the same machine. It is not a portable model artifact.
 
+A snapshot is in-place by default: the artifact stays where it was created, the
+host keeps the generated caches the engine depends on, and restore refuses to
+run once one of them changes. `vllm snapshot create --portable` instead marks
+the artifact for a cross-machine restore, in another container or on another
+host, and `vllm snapshot restore` requires `--portable` to match what the
+manifest recorded, so neither mode can be mistaken for the other.
+
+A portable create also keeps the run's control files and logs outside the
+artifact, in a work directory: one named by `--work-dir`, or otherwise a
+fresh temporary one. The path is recorded in the manifest, so every host
+restoring the artifact sees the same path in its own private copy. The
+directory must stay outside the artifact — shared storage such as NFS
+cannot host concurrent instances, and the artifact may be mounted
+read-only — so create refuses a `--work-dir` inside the snapshot directory
+and never writes into the artifact itself.
+
+A named work directory is kept after the run ends, for inspecting its logs
+and control files; a temporary one is removed. Restore recreates the
+directory and clears whatever an earlier run left there, so a named one
+is reusable once its previous restored tree stops. An in-place checkpoint
+instead keeps the same state laid out flat inside the artifact.
+
 ## Requirements
 
-Snapshots currently require:
+The `vllm snapshot create/restore` CLI currently requires:
 
 - Linux on x86-64 with one NVIDIA GPU.
 - TP1 with one unauthenticated plaintext HTTP server. Other parallel sizes,
   TLS, middleware, Unix sockets, and speculative decoding are unsupported.
+- A local executor (`mp`, `uni`, or the default). Ray, external launchers and
+  custom executors are unsupported.
+- The CLI rejects `--kv-transfer-config` and `--checkpoint-prepare-on-startup`;
+  `vllm snapshot create` owns checkpoint preparation and weight release.
 - Because snapshot mode requires an unauthenticated plaintext HTTP server, use
   a trusted host or network boundary, or external controls. See the vLLM
   [Security guide](../usage/security.md).
@@ -40,12 +67,30 @@ Snapshots currently require:
   directories and mutable revisions are not supported.
 - Enough disk for the artifact, with the same installed vLLM package, model
   files, container filesystem, and generated-cache paths available at restore.
-  Generated-cache files are not copied into the artifact. The manifest
-  fingerprints the ones the captured tree holds open, so restore fails early
-  and names the file when one is removed or replaced. Only open descriptors
-  are recorded. A library the tree mapped and then closed is not fingerprinted,
-  and CRIU still reopens it by path, so replacing that file permanently
-  invalidates the artifact without an early error.
+  The manifest fingerprints the generated-cache files the captured tree keeps
+  open, so restore fails early and names the file when one is removed or
+  replaced.
+- With `--portable` the artifact also carries its own copy of them: create
+  stages every file the tree reaches through a descriptor or a file-backed
+  mapping under a resolved generated-cache root, plus every other regular
+  file those roots hold as warm state, and restore reproduces the paths that
+  are missing. A path holding different content is refused rather than
+  overwritten, so a cache root shared with another engine still needs the
+  same state. A lock file the tree holds open is carried like any other
+  referenced file, and CRIU replays its advisory lock on restore. The
+  per-file and total carry size limits default to 1 GiB each; set
+  `VLLM_SNAPSHOT_ATTACHMENT_MAX_FILE_BYTES` or
+  `VLLM_SNAPSHOT_ATTACHMENT_MAX_TOTAL_BYTES` to change them. A create that
+  exceeds a limit fails while the inventory is assembled, before CRIU runs.
+- `/var/lib/libuuid/clock.txt` is the same kind of dependency with different
+  semantics: libuuid keeps it open for the process lifetime (a time-based-UUID
+  watermark), so CRIU reopens its path, but its content is machine state. A
+  portable artifact carries it as warm state — written back only when
+  missing, never fingerprinted — so a target host keeps its own watermark.
+- The child log is also carried, because CRIU reopens its path: the work
+  directory holding it does not travel with the artifact, so restore writes
+  the log back when the directory has none, and crops a log an earlier
+  restore left behind.
 
 The official CUDA 13 `vllm/vllm-openai` Linux x86-64 images include the
 snapshot runtime. CUDA 12.x and Arm64 images omit it. A compatible host
@@ -99,27 +144,40 @@ Stop and remove it only after the restored API server is no longer needed.
 
 Create initializes the engine, records a one-token canary, releases and reloads
 weights and KV cache to rehearse restore, then releases them again for capture.
+Preparation and recovery also await the existing communicator checkpoint hooks.
 The manifest is published only after CRIU completes and the source tree stops.
-Creation is offline preparation and is not part of restore latency.
+Once the images are written, create stages the generated files the image still
+reopens by path; the process that compiled them no longer exists, so nothing
+can rewrite those bytes while they are copied. Creation is offline preparation
+and is not part of restore latency.
 
 The private `0700` artifact contains process memory, CUDA state, engine
-arguments, compatibility identity, and canary output; its manifest is `0600`.
-Literal API keys and Hugging Face tokens are redacted from the manifest's engine
-arguments. The manifest records selected environment names plus deterministic
-name-bound fingerprints, not their values. The protected CRIU artifact can
-still contain process secrets, so treat it as sensitive data. Restore reloads
-model files and KV cache before binding HTTP, then reproduces the canary or
-tears down the restored tree. The inspect command prints that identity and
-canary without executing the saved process.
+arguments, compatibility identity, canary output, and the generated files the
+image reopens by path; its manifest is `0600`. Literal API keys and Hugging
+Face tokens are redacted from the manifest's engine arguments. The manifest
+records selected environment names plus deterministic name-bound fingerprints,
+not their values. The protected CRIU artifact can still contain process
+secrets, so treat it as sensitive data. Restore reloads model files and KV
+cache, then validates the canary before binding HTTP. The inspect command
+prints that identity and canary without executing the saved process.
 
 ## Restore behavior
 
 Restore fails before CRIU runs if the saved identity does not match the current
-host. It does not silently fall back to ordinary startup. After CRIU restores
-the process tree, vLLM releases the saved engine to bind the requested HTTP
-address and checks the first generated token and sampled-token log probability
-against the snapshot canary. The command returns only after that check passes.
-The restored API server continues to run as a detached process.
+host. It does not silently fall back to ordinary startup. Before CRIU runs, the
+paths the artifact carries are reproduced from it: a missing file is written
+back, a file that exists with the captured content is left alone, and a file
+whose content differs fails the restore instead of being overwritten. Anything
+that step wrote is removed again when the restore later fails. After CRIU
+restores the process tree, vLLM completes communicator and memory recovery and
+checks the snapshot canary on the private engine. Only then does it bind the
+requested HTTP address. The command returns after a second canary check through
+HTTP. The restored API server continues to run as a detached process.
+
+A failed engine preparation or recovery terminates the attempt without opening
+HTTP. The artifact's `error.json` records the phase and error before worker
+cleanup, since the restored process's launch-log streams are detached. Each
+activation clears the previous recovery error before attempting recovery.
 
 The pre-release port probe is best-effort only. It neither reserves the port
 nor authenticates the listener that appears afterward.
@@ -133,6 +191,20 @@ solely because its PID appears in the manifest, since PIDs can be reused.
 
 The artifact is reusable after its previous restored tree stops. Only one
 snapshot or external CRIU operation may use a shared `/dev/shm` mount at a time.
+
+## Relationship to `/checkpoint/*` endpoints
+
+`vllm snapshot create`/`restore` and the `/checkpoint/prepare`,
+`/checkpoint/status`, and `/checkpoint/restore` HTTP endpoints share the same
+engine checkpoint lifecycle, but differ in what they release and allow:
+
+- `vllm snapshot create` releases both model weights and KV cache (sleep level
+  2), refuses capture while a weight update is incomplete, and rejects
+  `--kv-transfer-config`, `--checkpoint-prepare-on-startup`, and non-local
+  executors up front. A failed prepare or restore terminates the engine without
+  opening HTTP.
+- The `/checkpoint/*` endpoints keep model weights resident, release and
+  restore only the KV cache, and support compatible KV connectors.
 
 ## Tradeoffs and limitations
 
@@ -150,8 +222,11 @@ snapshot or external CRIU operation may use a shared `/dev/shm` mount at a time.
   existing sleep level 2 reload support; distributed and RDMA snapshots are not
   supported. The snapshot-only NCCL default does not change ordinary serve or
   multi-GPU defaults.
-- CRIU support varies by kernel and driver. Preserve package, library, model,
-  and generated-cache paths for the artifact lifetime.
+- CRIU support varies by kernel and driver. Preserve the package, library, and
+  model paths for the artifact lifetime. The generated files the image reopens
+  travel in the artifact, so clearing that cache no longer invalidates it, but
+  restore still needs to write them back where it finds nothing, and a path it
+  finds holding other content stops the restore.
 - A snapshot can include application secrets or request state present in the
   process. Build it before traffic and protect it like process memory.
 - Any feature that opens an external connection must close it before capture.

@@ -28,17 +28,18 @@ steps:
   key: entrypoints-unit-tests
   automatic_shard: true
   timeout_in_minutes: 40
-  working_dir: "/vllm-workspace/tests"
+  working_dir: "/vllm-workspace/"
   source_file_dependencies:
   - vllm/entrypoints
+  - vllm/snapshot/
   - vllm/utils/flashinfer.py
   - tests/entrypoints/unit_tests
   - tests/entrypoints/launchers
   - tests/entrypoints/common
   commands:
-  - pytest -v -s entrypoints/unit_tests
-  - pytest -v -s entrypoints/launchers
-  - pytest -v -s entrypoints/common
+  - pytest -v -s tests/entrypoints/unit_tests
+  - pytest -v -s tests/entrypoints/launchers
+  - pytest -v -s tests/entrypoints/common
   mirror:
     amd:
       label: ":amd: (MI355 DPX) Entrypoints Unit"
@@ -56,7 +57,7 @@ steps:
   key: entrypoints-integration-llm
   automatic_shard: true
   timeout_in_minutes: 60
-  working_dir: "/vllm-workspace/tests"
+  working_dir: "/vllm-workspace/"
   source_file_dependencies:
   - vllm/
   - "!vllm/distributed/kv_transfer/"
@@ -65,12 +66,12 @@ steps:
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
   - >-
     pytest -v -s
-    entrypoints/llm
-    --ignore=entrypoints/llm/test_generate.py
-    --ignore=entrypoints/llm/test_collective_rpc.py
-    --ignore=entrypoints/llm/offline_mode
-  - pytest -v -s entrypoints/llm/test_generate.py # it needs a clean process
-  - pytest -v -s entrypoints/llm/offline_mode # Needs to avoid interference with other tests
+    tests/entrypoints/llm
+    --ignore=tests/entrypoints/llm/test_generate.py
+    --ignore=tests/entrypoints/llm/test_collective_rpc.py
+    --ignore=tests/entrypoints/llm/offline_mode
+  - pytest -v -s tests/entrypoints/llm/test_generate.py # it needs a clean process
+  - pytest -v -s tests/entrypoints/llm/offline_mode # Needs to avoid interference with other tests
   mirror:
     amd:
       label: ":amd: (MI355 DPX) Entrypoints Integration (LLM)"
@@ -81,12 +82,12 @@ steps:
       depends_on:
       - image-build-amd
 
-- label: ":nvidia: (H200 MIG 35GB) Entrypoints Integration (API Server) %N"
+- label: ":nvidia: (H200 MIG 35GB) Entrypoints Integration (API Server)"
   key: entrypoints-integration-api-server
+  automatic_shard: true
   device: h200_35gb
   timeout_in_minutes: 75
-  parallelism: 4
-  working_dir: "/vllm-workspace/tests"
+  working_dir: "/vllm-workspace/"
   source_file_dependencies:
   - vllm/
   - "!vllm/distributed/kv_transfer/"
@@ -96,14 +97,14 @@ steps:
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
   - >-
     pytest -v -s
-    entrypoints/serve
-    --ignore=entrypoints/serve/dev/rpc
-    --num-shards=$$BUILDKITE_PARALLEL_JOB_COUNT --shard-id=$$BUILDKITE_PARALLEL_JOB
-  - if [ "$$BUILDKITE_PARALLEL_JOB" = "1" ]; then PYTHONPATH=/vllm-workspace pytest -v -s entrypoints/serve/dev/rpc; fi
-  - pytest -v -s entrypoints/scale_out --num-shards=$$BUILDKITE_PARALLEL_JOB_COUNT --shard-id=$$BUILDKITE_PARALLEL_JOB
+    tests/entrypoints/serve
+    --ignore=tests/entrypoints/serve/dev/rpc
+  - PYTHONPATH=/vllm-workspace pytest -v -s tests/entrypoints/serve/dev/rpc
+  - pytest -v -s tests/entrypoints/scale_out
   mirror:
     amd:
-      label: ":amd: (MI355 DPX) Entrypoints Integration (API Server) Shard %N"
+      label: ":amd: (MI355 DPX) Entrypoints Integration (API Server)"
+      automatic_shard: true
       dind: false
       device: mi355_dpx
       timeout_in_minutes: 65
@@ -115,7 +116,7 @@ steps:
   key: entrypoints-integration-api-server-openai-completion
   automatic_shard: true
   timeout_in_minutes: 68
-  working_dir: "/vllm-workspace/tests"
+  working_dir: "/vllm-workspace/"
   source_file_dependencies:
   - vllm/
   - "!vllm/distributed/kv_transfer/"
@@ -124,15 +125,15 @@ steps:
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
   - >-
     pytest -v -s
-    entrypoints/openai/completion
-    --ignore=entrypoints/openai/completion/test_tensorizer_entrypoint.py
+    tests/entrypoints/openai/completion
+    --ignore=tests/entrypoints/openai/completion/test_tensorizer_entrypoint.py
   - >-
     pytest -v -s
-    entrypoints/openai
-    --ignore=entrypoints/openai/completion
-    --ignore=entrypoints/openai/chat_completion
-    --ignore=entrypoints/openai/responses
-    --ignore=entrypoints/openai/correctness
+    tests/entrypoints/openai
+    --ignore=tests/entrypoints/openai/completion
+    --ignore=tests/entrypoints/openai/chat_completion
+    --ignore=tests/entrypoints/openai/responses
+    --ignore=tests/entrypoints/openai/correctness
   mirror:
     amd:
       label: ":amd: (MI355 DPX) Entrypoints Integration (OpenAI API completion)"
@@ -148,14 +149,14 @@ steps:
   key: entrypoints-integration-api-server-openai-chat_completion
   automatic_shard: true
   timeout_in_minutes: 83
-  working_dir: "/vllm-workspace/tests"
+  working_dir: "/vllm-workspace/"
   source_file_dependencies:
   - vllm/
   - "!vllm/distributed/kv_transfer/"
   - tests/entrypoints/openai
   commands:
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
-  - pytest -v -s entrypoints/openai/chat_completion
+  - pytest -v -s tests/entrypoints/openai/chat_completion
   mirror:
     amd:
       automatic_shard: true
@@ -171,7 +172,7 @@ steps:
   key: entrypoints-integration-api-server-generate
   automatic_shard: true
   timeout_in_minutes: 50
-  working_dir: "/vllm-workspace/tests"
+  working_dir: "/vllm-workspace/"
   source_file_dependencies:
   - vllm/
   - "!vllm/distributed/kv_transfer/"
@@ -181,11 +182,11 @@ steps:
   - tests/entrypoints/anthropic
   - tests/entrypoints/cohere
   commands:
-  - pytest -v -s tool_use
-  - pytest -v -s entrypoints/tool_parsers
-  - pytest -v -s entrypoints/generate
-  - pytest -v -s entrypoints/anthropic
-  - pytest -v -s entrypoints/cohere
+  - pytest -v -s tests/tool_use
+  - pytest -v -s tests/entrypoints/tool_parsers
+  - pytest -v -s tests/entrypoints/generate
+  - pytest -v -s tests/entrypoints/anthropic
+  - pytest -v -s tests/entrypoints/cohere
   mirror:
     amd:
       automatic_shard: true
@@ -201,13 +202,13 @@ steps:
   key: entrypoints-integration-responses-api
   automatic_shard: true
   timeout_in_minutes: 50
-  working_dir: "/vllm-workspace/tests"
+  working_dir: "/vllm-workspace/"
   source_file_dependencies:
   - vllm/
   - "!vllm/distributed/kv_transfer/"
   - tests/entrypoints/openai/responses
   commands:
-  - pytest -v -s entrypoints/openai/responses
+  - pytest -v -s tests/entrypoints/openai/responses
   mirror:
     amd:
       label: ":amd: (MI355 DPX) Entrypoints Integration (Responses API)"
@@ -223,14 +224,14 @@ steps:
   key: entrypoints-integration-speech_to_text
   automatic_shard: true
   timeout_in_minutes: 45
-  working_dir: "/vllm-workspace/tests"
+  working_dir: "/vllm-workspace/"
   source_file_dependencies:
   - vllm/
   - "!vllm/distributed/kv_transfer/"
   - tests/entrypoints/speech_to_text
   commands:
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
-  - pytest -v -s entrypoints/speech_to_text
+  - pytest -v -s tests/entrypoints/speech_to_text
   mirror:
     amd:
       label: ":amd: (MI355 DPX) Entrypoints Integration (Speech to Text)"
@@ -238,7 +239,7 @@ steps:
       automatic_shard: true
       device: mi355_dpx
       timeout_in_minutes: 60
-      working_dir: "/vllm-workspace/tests"
+      working_dir: "/vllm-workspace/"
       depends_on:
       - image-build-amd
 
@@ -247,14 +248,14 @@ steps:
   key: entrypoints-integration-multimodal
   automatic_shard: true
   timeout_in_minutes: 45
-  working_dir: "/vllm-workspace/tests"
+  working_dir: "/vllm-workspace/"
   source_file_dependencies:
   - vllm/
   - "!vllm/distributed/kv_transfer/"
   - tests/entrypoints/multimodal
   commands:
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
-  - pytest -v -s entrypoints/multimodal
+  - pytest -v -s tests/entrypoints/multimodal
   mirror:
     amd:
       label: ":amd: (MI355 DPX) Entrypoints Integration (Multimodal)"
@@ -270,14 +271,14 @@ steps:
   key: entrypoints-integration-pooling
   automatic_shard: true
   timeout_in_minutes: 75
-  working_dir: "/vllm-workspace/tests"
+  working_dir: "/vllm-workspace/"
   source_file_dependencies:
   - vllm/
   - "!vllm/distributed/kv_transfer/"
   - tests/entrypoints/pooling
   commands:
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
-  - pytest -v -s entrypoints/pooling
+  - pytest -v -s tests/entrypoints/pooling
   mirror:
     amd:
       label: ":amd: (MI355 DPX) Entrypoints Integration (Pooling)"
@@ -285,7 +286,7 @@ steps:
       automatic_shard: true
       device: mi355_dpx
       timeout_in_minutes: 65
-      working_dir: "/vllm-workspace/tests"
+      working_dir: "/vllm-workspace/"
       depends_on:
       - image-build-amd
 
@@ -297,8 +298,9 @@ steps:
   source_file_dependencies:
   - csrc/
   - vllm/entrypoints/openai/
+  working_dir: "/vllm-workspace/"
   commands: # LMEval
-  - pytest -s entrypoints/openai/correctness/
+  - pytest -s tests/entrypoints/openai/correctness/
   mirror:
     amd:
       automatic_shard: true
@@ -318,5 +320,5 @@ steps:
       - vllm/platforms/rocm.py
       - vllm/model_executor/model_loader/
       commands:
-      - bash ../tools/install_torchcodec_rocm.sh || exit 1
-      - pytest -s entrypoints/openai/correctness/
+      - bash tools/install_torchcodec_rocm.sh || exit 1
+      - pytest -s tests/entrypoints/openai/correctness/
