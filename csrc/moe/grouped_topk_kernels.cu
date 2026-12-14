@@ -1288,6 +1288,358 @@ bool invoke(T* scores, float* topk_values, IdxT* topk_indices,
 
 }  // namespace single_group_topk
 
+namespace multi_group_topk {
+namespace detail {
+
+static constexpr int BlockDim = 256;
+static constexpr uint32_t FullWarpMask = 0xffffffffU;
+static constexpr float InvalidScore = -INFINITY;
+static constexpr uint32_t kExcludedKey = 0u;
+
+__device__ __forceinline__ uint32_t float_to_ordered_u32(float val) {
+  uint32_t const bits = __float_as_uint(val);
+  uint32_t const mask = (bits & 0x80000000u) ? 0xffffffffu : 0x80000000u;
+  return bits ^ mask;
+}
+
+__device__ __forceinline__ float ordered_u32_to_float(uint32_t key) {
+  uint32_t const mask = (key & 0x80000000u) ? 0x80000000u : 0xffffffffu;
+  return __uint_as_float(key ^ mask);
+}
+
+__device__ __forceinline__ uint32_t warp_reduce_max_u32(
+    cg::thread_block_tile<WARP_SIZE> const& warp, uint32_t val) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+  return __reduce_max_sync(FullWarpMask, val);
+#else
+  return cg::reduce(warp, val, cg::greater<uint32_t>{});
+#endif
+}
+
+__device__ __forceinline__ uint32_t warp_reduce_min_u32(
+    cg::thread_block_tile<WARP_SIZE> const& warp, uint32_t val) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+  return __reduce_min_sync(FullWarpMask, val);
+#else
+  return cg::reduce(warp, val, cg::less<uint32_t>{});
+#endif
+}
+
+template <typename ElemT, int EPT>
+__device__ __forceinline__ void load_vec128(ElemT const* ptr,
+                                            ElemT (&out)[EPT]) {
+  static_assert(EPT == 8 || EPT == 16);
+  static_assert(sizeof(ElemT) == 2 || sizeof(ElemT) == 4);
+  static constexpr int kElemsPerVec =
+      static_cast<int>(sizeof(uint4) / sizeof(ElemT));
+  static constexpr int kNumVec = EPT / kElemsPerVec;
+  uint4 const* vec_ptr = reinterpret_cast<uint4 const*>(ptr);
+#pragma unroll
+  for (int v = 0; v < kNumVec; ++v) {
+    uint4 const raw = vec_ptr[v];
+    __builtin_memcpy(&out[v * kElemsPerVec], &raw, sizeof(uint4));
+  }
+}
+
+template <typename T, typename BiasT, typename IdxT, ScoringFunc SF,
+          int NumGroups, int EPT>
+__global__ void __launch_bounds__(BlockDim)
+    multi_group_topk_warp_kernel(T const* scores, float* topk_values,
+                                 IdxT* topk_indices, BiasT const* bias,
+                                 bool const* is_padding, int64_t num_tokens,
+                                 int64_t num_experts, int64_t topk_group,
+                                 int64_t topk, bool renormalize,
+                                 float routed_scaling_factor, bool enable_pdl) {
+  static_assert(NumGroups > 1 && NumGroups <= WARP_SIZE &&
+                (WARP_SIZE % NumGroups) == 0);
+  static_assert(EPT == 8 || EPT == 16);
+  static constexpr int LanesPerGroup = WARP_SIZE / NumGroups;
+  static constexpr int MaxExpertsPerGroup = LanesPerGroup * EPT;
+
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+  if (enable_pdl) {
+    cudaGridDependencySynchronize();
+  }
+#endif
+
+  auto warp = cg::tiled_partition<WARP_SIZE>(cg::this_thread_block());
+  int32_t const lane = static_cast<int32_t>(threadIdx.x) % WARP_SIZE;
+  int32_t const warp_in_block = static_cast<int32_t>(threadIdx.x) / WARP_SIZE;
+  int32_t const warps_per_block = static_cast<int32_t>(blockDim.x) / WARP_SIZE;
+  int32_t const global_warp =
+      static_cast<int32_t>(blockIdx.x) * warps_per_block + warp_in_block;
+  int32_t const global_warp_stride =
+      static_cast<int32_t>(gridDim.x) * warps_per_block;
+
+  int32_t const group_id = lane / LanesPerGroup;
+  int32_t const sub_lane = lane % LanesPerGroup;
+  int32_t const num_tokens_i32 = static_cast<int32_t>(num_tokens);
+  int32_t const experts_per_group =
+      static_cast<int32_t>(num_experts / NumGroups);
+  int32_t const topk_group_i32 = static_cast<int32_t>(topk_group);
+  int32_t const topk_i32 = static_cast<int32_t>(topk);
+
+  bool const full_group_tile = (experts_per_group == MaxExpertsPerGroup);
+  bool const scores_aligned = (reinterpret_cast<uintptr_t>(scores) & 15u) == 0u;
+  bool const bias_aligned = (reinterpret_cast<uintptr_t>(bias) & 15u) == 0u;
+
+  int32_t const base_expert = full_group_tile
+                                  ? (lane * EPT)
+                                  : (group_id * experts_per_group + sub_lane);
+  int32_t const expert_stride = full_group_tile ? 1 : LanesPerGroup;
+
+  // Hoist bias load & FP32 cast once per warp across grid-stride token loop.
+  float local_bias[EPT];
+  if (full_group_tile) {
+    if (bias_aligned) {
+      BiasT raw_bias[EPT];
+      load_vec128<BiasT, EPT>(bias + base_expert, raw_bias);
+#pragma unroll
+      for (int slot = 0; slot < EPT; ++slot) {
+        local_bias[slot] = cuda_cast<float, BiasT>(raw_bias[slot]);
+      }
+    } else {
+#pragma unroll
+      for (int slot = 0; slot < EPT; ++slot) {
+        local_bias[slot] = cuda_cast<float, BiasT>(bias[base_expert + slot]);
+      }
+    }
+  } else {
+#pragma unroll
+    for (int slot = 0; slot < EPT; ++slot) {
+      int32_t const e_in_group = sub_lane + slot * LanesPerGroup;
+      local_bias[slot] = e_in_group < experts_per_group
+                             ? cuda_cast<float, BiasT>(
+                                   bias[base_expert + slot * LanesPerGroup])
+                             : 0.0F;
+    }
+  }
+
+  for (int32_t token = global_warp; token < num_tokens_i32;
+       token += global_warp_stride) {
+    T const* token_scores = scores + int64_t{token} * num_experts;
+
+    uint32_t keys[EPT];
+    float m1 = InvalidScore;
+    float m2 = InvalidScore;
+
+    if (full_group_tile) {
+      T raw_scores[EPT];
+      if (scores_aligned) {
+        load_vec128<T, EPT>(token_scores + base_expert, raw_scores);
+      } else {
+#pragma unroll
+        for (int slot = 0; slot < EPT; ++slot) {
+          raw_scores[slot] = token_scores[base_expert + slot];
+        }
+      }
+#pragma unroll
+      for (int slot = 0; slot < EPT; ++slot) {
+        float unbiased = 0.0F;
+        float sel = InvalidScore;
+        single_group_topk::detail::preprocess_score<T, float, SF>(
+            raw_scores[slot], local_bias[slot], unbiased, sel);
+        keys[slot] = float_to_ordered_u32(sel);
+        if (sel > m1) {
+          m2 = m1;
+          m1 = sel;
+        } else if (sel > m2) {
+          m2 = sel;
+        }
+      }
+    } else {
+#pragma unroll
+      for (int slot = 0; slot < EPT; ++slot) {
+        int32_t const e_in_group = sub_lane + slot * LanesPerGroup;
+        if (e_in_group < experts_per_group) {
+          float unbiased = 0.0F;
+          float sel = InvalidScore;
+          single_group_topk::detail::preprocess_score<T, float, SF>(
+              token_scores[base_expert + slot * LanesPerGroup],
+              local_bias[slot], unbiased, sel);
+          keys[slot] = float_to_ordered_u32(sel);
+          if (sel > m1) {
+            m2 = m1;
+            m1 = sel;
+          } else if (sel > m2) {
+            m2 = sel;
+          }
+        } else {
+          keys[slot] = kExcludedKey;
+        }
+      }
+    }
+
+    // Disjoint top-2 merge across LanesPerGroup lanes of each group.
+#pragma unroll
+    for (int offset = LanesPerGroup / 2; offset > 0; offset >>= 1) {
+      float const om1 = __shfl_xor_sync(FullWarpMask, m1, offset);
+      float const om2 = __shfl_xor_sync(FullWarpMask, m2, offset);
+      float const next_m1 = fmaxf(m1, om1);
+      float const next_m2 = fmaxf(fminf(m1, om1), fmaxf(m2, om2));
+      m1 = next_m1;
+      m2 = next_m2;
+    }
+    float const my_group_score = m1 + m2;
+
+    // Total-order group selection across all NumGroups groups.
+    int32_t better_groups = 0;
+#pragma unroll
+    for (int j = 0; j < NumGroups; ++j) {
+      float const other =
+          __shfl_sync(FullWarpMask, my_group_score, j * LanesPerGroup);
+      if (other > my_group_score || (other == my_group_score && j < group_id)) {
+        ++better_groups;
+      }
+    }
+    if (better_groups >= topk_group_i32) {
+#pragma unroll
+      for (int slot = 0; slot < EPT; ++slot) {
+        keys[slot] = kExcludedKey;
+      }
+    }
+
+    // Initial intra-lane max scan (ascending expert order breaks ties cleanly).
+    uint32_t best_key = kExcludedKey;
+    int32_t best_slot = 0;
+#pragma unroll
+    for (int slot = 0; slot < EPT; ++slot) {
+      if (keys[slot] > best_key) {
+        best_key = keys[slot];
+        best_slot = slot;
+      }
+    }
+    int32_t best_expert = base_expert + best_slot * expert_stride;
+
+    float lane_score = InvalidScore;
+    int32_t lane_expert = 0;
+    for (int32_t k_idx = 0; k_idx < topk_i32; ++k_idx) {
+      uint32_t const max_key = warp_reduce_max_u32(warp, best_key);
+      uint32_t const win_expert = warp_reduce_min_u32(
+          warp, best_key == max_key ? static_cast<uint32_t>(best_expert)
+                                    : 0xffffffffu);
+      if (lane == k_idx) {
+        lane_score = ordered_u32_to_float(max_key);
+        lane_expert = static_cast<int32_t>(win_expert);
+      }
+      if (best_key > kExcludedKey &&
+          static_cast<uint32_t>(best_expert) == win_expert) {
+        int32_t const clear_slot = best_slot;
+        best_key = kExcludedKey;
+        best_slot = 0;
+#pragma unroll
+        for (int slot = 0; slot < EPT; ++slot) {
+          if (slot == clear_slot) {
+            keys[slot] = kExcludedKey;
+          }
+          if (keys[slot] > best_key) {
+            best_key = keys[slot];
+            best_slot = slot;
+          }
+        }
+        best_expert = base_expert + best_slot * expert_stride;
+      }
+    }
+
+    float lane_unbiased = 0.0F;
+    if (lane < topk_i32 && lane_score != InvalidScore) {
+      lane_unbiased =
+          apply_scoring<SF>(cuda_cast<float, T>(token_scores[lane_expert]));
+    }
+    single_group_topk::detail::write_outputs<IdxT>(
+        warp, lane_score, lane_unbiased, lane_expert, lane, token, topk_i32,
+        topk_values, topk_indices, renormalize, routed_scaling_factor,
+        is_padding);
+  }
+
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+  if (enable_pdl) {
+    cudaTriggerProgrammaticLaunchCompletion();
+  }
+#endif
+}
+
+template <typename T, typename BiasT, typename IdxT, ScoringFunc SF,
+          int NumGroups, int EPT>
+bool launch(T const* scores, float* topk_values, IdxT* topk_indices,
+            BiasT const* bias, bool const* is_padding, int64_t num_tokens,
+            int64_t num_experts, int64_t topk_group, int64_t topk,
+            bool renormalize, double routed_scaling_factor, bool enable_pdl,
+            cudaLaunchConfig_t& config) {
+  if (num_tokens <= 128) {
+    config.blockDim = WARP_SIZE;
+    config.gridDim = static_cast<uint32_t>(num_tokens);
+  } else {
+    config.blockDim = BlockDim;
+    int64_t const warps_per_block = BlockDim / WARP_SIZE;
+    int64_t const blocks = (num_tokens + warps_per_block - 1) / warps_per_block;
+    config.gridDim = static_cast<uint32_t>(blocks < 2048 ? blocks : 2048);
+  }
+  config.dynamicSmemBytes = 0;
+  cudaLaunchKernelEx(
+      &config,
+      &multi_group_topk_warp_kernel<T, BiasT, IdxT, SF, NumGroups, EPT>, scores,
+      topk_values, topk_indices, bias, is_padding, num_tokens, num_experts,
+      topk_group, topk, renormalize, static_cast<float>(routed_scaling_factor),
+      enable_pdl);
+  return true;
+}
+
+}  // namespace detail
+
+template <typename T, typename BiasT, typename IdxT, ScoringFunc SF>
+bool invoke(T const* scores, float* topk_values, IdxT* topk_indices,
+            BiasT const* bias, bool const* is_padding, int64_t num_tokens,
+            int64_t num_experts, int64_t n_group, int64_t topk_group,
+            int64_t topk, bool renormalize, double routed_scaling_factor,
+            bool enable_pdl, cudaLaunchConfig_t& config) {
+  static_assert(SF == SCORING_NONE || SF == SCORING_SIGMOID);
+  if (num_tokens == 0) {
+    return true;
+  }
+  int64_t const experts_per_group = num_experts / n_group;
+  if (experts_per_group < 2 || topk > WARP_SIZE) {
+    return false;
+  }
+  if (n_group == 8) {
+    if (experts_per_group <= 32) {
+      return detail::launch<T, BiasT, IdxT, SF, 8, 8>(
+          scores, topk_values, topk_indices, bias, is_padding, num_tokens,
+          num_experts, topk_group, topk, renormalize, routed_scaling_factor,
+          enable_pdl, config);
+    }
+    if (experts_per_group <= 64) {
+      return detail::launch<T, BiasT, IdxT, SF, 8, 16>(
+          scores, topk_values, topk_indices, bias, is_padding, num_tokens,
+          num_experts, topk_group, topk, renormalize, routed_scaling_factor,
+          enable_pdl, config);
+    }
+  } else if (n_group == 4) {
+    if (experts_per_group <= 64) {
+      return detail::launch<T, BiasT, IdxT, SF, 4, 8>(
+          scores, topk_values, topk_indices, bias, is_padding, num_tokens,
+          num_experts, topk_group, topk, renormalize, routed_scaling_factor,
+          enable_pdl, config);
+    }
+  } else if (n_group == 16) {
+    if (experts_per_group <= 16) {
+      return detail::launch<T, BiasT, IdxT, SF, 16, 8>(
+          scores, topk_values, topk_indices, bias, is_padding, num_tokens,
+          num_experts, topk_group, topk, renormalize, routed_scaling_factor,
+          enable_pdl, config);
+    }
+    if (experts_per_group <= 32) {
+      return detail::launch<T, BiasT, IdxT, SF, 16, 16>(
+          scores, topk_values, topk_indices, bias, is_padding, num_tokens,
+          num_experts, topk_group, topk, renormalize, routed_scaling_factor,
+          enable_pdl, config);
+    }
+  }
+  return false;
+}
+
+}  // namespace multi_group_topk
+
 template <typename T, typename BiasT, typename IdxT, ScoringFunc SF>
 void invokeNoAuxTc(T* scores, float* topk_values, IdxT* topk_indices,
                    BiasT const* bias, bool const* is_padding,
@@ -1309,6 +1661,13 @@ void invokeNoAuxTc(T* scores, float* topk_values, IdxT* topk_indices,
           scores, topk_values, topk_indices, bias, is_padding, num_tokens,
           num_experts, topk, renormalize, routed_scaling_factor, enable_pdl,
           config)) {
+    return;
+  }
+  if (n_group > 1 &&
+      multi_group_topk::invoke<T, BiasT, IdxT, SF>(
+          scores, topk_values, topk_indices, bias, is_padding, num_tokens,
+          num_experts, n_group, topk_group, topk, renormalize,
+          routed_scaling_factor, enable_pdl, config)) {
     return;
   }
 

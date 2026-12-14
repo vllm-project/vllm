@@ -527,3 +527,189 @@ def test_grouped_topk_single_group_nonfinite_scores(
 
     torch.testing.assert_close(actual_ids, expected_ids)
     torch.testing.assert_close(actual_values, expected_values, atol=2e-5, rtol=0)
+
+
+def _multi_group_reference(
+    logits: torch.Tensor,
+    bias: torch.Tensor,
+    num_groups: int,
+    topk_group: int,
+    topk: int,
+    *,
+    scoring_func: str = "sigmoid",
+    renormalize: bool = True,
+    scale: float = 2.5,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Exact FP32 multi-group top-k reference with stable lowest-index ties."""
+    num_tokens, num_experts = logits.shape
+    epg = num_experts // num_groups
+    logits_f, bias_f = logits.float(), bias.float()
+    scores = (
+        0.5 * torch.tanh(0.5 * logits_f) + 0.5
+        if scoring_func == "sigmoid"
+        else torch.softmax(logits, dim=-1).float()
+    )
+    biased = scores + bias_f
+    valid = torch.isfinite(logits_f) & torch.isfinite(bias_f) & torch.isfinite(biased)
+    sel = torch.where(valid, biased, float("-inf"))
+    sel = torch.where(sel == 0.0, 0.0, sel)
+
+    group_scores = sel.view(num_tokens, num_groups, epg).topk(2, dim=-1).values.sum(-1)
+    top_groups = torch.argsort(group_scores, dim=-1, descending=True, stable=True)[
+        :, :topk_group
+    ]
+    gmask = torch.zeros(
+        (num_tokens, num_groups), dtype=torch.bool, device=logits.device
+    )
+    emask = (
+        gmask.scatter_(1, top_groups, True)
+        .unsqueeze(-1)
+        .expand(-1, -1, epg)
+        .reshape(num_tokens, -1)
+    )
+    out_ids = torch.empty((num_tokens, topk), dtype=torch.int32, device=logits.device)
+    out_vals = torch.empty(
+        (num_tokens, topk), dtype=torch.float32, device=logits.device
+    )
+    for t in range(num_tokens):
+        active = torch.nonzero(emask[t], as_tuple=False).squeeze(-1)
+        picked = active[
+            torch.argsort(sel[t, active], descending=True, stable=True)[:topk]
+        ]
+        pvalid = valid[t, picked]
+        if not pvalid.any():
+            vals = torch.full(
+                (topk,), 1.0 / topk if renormalize else 0.0, device=logits.device
+            )
+        else:
+            vals = torch.where(pvalid, scores[t, picked], 0.0)
+            if renormalize:
+                vals = vals / (vals.sum() + 1e-20)
+            vals = vals * scale
+        out_ids[t], out_vals[t] = picked.to(torch.int32), vals
+    return out_vals, out_ids
+
+
+def _assert_multi_group_matches(
+    logits: torch.Tensor,
+    bias: torch.Tensor,
+    num_groups: int = 8,
+    topk_group: int = 4,
+    topk: int = 8,
+    *,
+    scoring_func: str = "sigmoid",
+    renormalize: bool = True,
+) -> None:
+    expected_vals, expected_ids = _multi_group_reference(
+        logits,
+        bias,
+        num_groups,
+        topk_group,
+        topk,
+        scoring_func=scoring_func,
+        renormalize=renormalize,
+    )
+    actual_vals, actual_ids = fused_grouped_topk(
+        hidden_states=torch.empty(
+            (logits.shape[0], 0), dtype=logits.dtype, device=logits.device
+        ),
+        gating_output=logits,
+        topk=topk,
+        renormalize=renormalize,
+        e_score_correction_bias=bias,
+        num_expert_group=num_groups,
+        topk_group=topk_group,
+        scoring_func=scoring_func,
+        routed_scaling_factor=2.5,
+    )
+    assert torch.equal(actual_ids, expected_ids)
+    torch.testing.assert_close(actual_vals, expected_vals, atol=2e-5, rtol=0)
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda(), reason="This test is skipped on non-CUDA platform."
+)
+@pytest.mark.parametrize(
+    "num_experts,num_groups,topk_group,topk",
+    [
+        # Covers all 5 multi_group_topk (NumGroups, EPT) template arms plus
+        # epg=2, non-pow2 epg=20, and 512-expert shapes.
+        (16, 8, 2, 2),
+        (160, 8, 3, 6),
+        (256, 8, 4, 8),
+        (512, 8, 4, 8),
+        (256, 4, 2, 8),
+        (256, 16, 4, 8),
+        (512, 16, 4, 8),
+    ],
+)
+@pytest.mark.parametrize("num_tokens", [1, 129])
+@pytest.mark.parametrize(
+    "scoring_func,input_dtype",
+    [("sigmoid", torch.bfloat16), ("softmax", torch.float32)],
+)
+def test_grouped_topk_multi_group_all_arms(
+    num_experts, num_groups, topk_group, topk, num_tokens, scoring_func, input_dtype
+):
+    set_random_seed(13)
+    logits = torch.randn((num_tokens, num_experts), dtype=input_dtype, device="cuda")
+    bias = torch.randn((num_experts,), dtype=torch.float32, device="cuda")
+    _assert_multi_group_matches(
+        logits, bias, num_groups, topk_group, topk, scoring_func=scoring_func
+    )
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda(), reason="This test is skipped on non-CUDA platform."
+)
+def test_grouped_topk_multi_group_precision_and_alignment():
+    """Verify E=512 BF16+FP32 bias precision, empty batch, and unaligned inputs."""
+    logits = torch.ones((8, 512), dtype=torch.bfloat16, device="cuda")
+    bias = torch.arange(512, dtype=torch.float32, device="cuda") * 1e-3
+    _assert_multi_group_matches(logits, bias)
+    empty_vals, empty_ids = fused_grouped_topk(
+        torch.empty((0, 0), dtype=torch.bfloat16, device="cuda"),
+        logits[:0],
+        8,
+        True,
+        bias,
+        8,
+        4,
+        "sigmoid",
+        2.5,
+    )
+    assert empty_vals.shape == (0, 8) and empty_ids.shape == (0, 8)
+
+    set_random_seed(19)
+    for num_experts, dtype in ((256, torch.bfloat16), (512, torch.float32)):
+        s_raw = torch.randn((4 * num_experts + 1,), dtype=dtype, device="cuda")
+        b_raw = torch.randn((num_experts + 1,), dtype=torch.float32, device="cuda")
+        for unalign_s, unalign_b in ((True, False), (False, True), (True, True)):
+            s = (s_raw[1:] if unalign_s else s_raw[:-1]).view(4, num_experts)
+            b = b_raw[1:] if unalign_b else b_raw[:-1]
+            assert (not unalign_s or s.data_ptr() % 16 != 0) and (
+                not unalign_b or b.data_ptr() % 16 != 0
+            )
+            _assert_multi_group_matches(s, b)
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda(), reason="This test is skipped on non-CUDA platform."
+)
+@pytest.mark.parametrize("num_experts", [160, 256, 512])
+@pytest.mark.parametrize("renormalize", [False, True])
+def test_grouped_topk_multi_group_ties_negzero_nonfinite(
+    num_experts: int, renormalize: bool
+):
+    """Verify exact ties, -0.0f normalization, and all-NaN / +/-Inf handling."""
+    logits = torch.zeros((4, num_experts), dtype=torch.float32, device="cuda")
+    logits[1].fill_(-0.0)
+    logits[1, 1::2] = 0.0
+    logits[2].fill_(float("nan"))
+    logits[2, :2] = torch.tensor([float("inf"), float("-inf")], device="cuda")
+    logits[3].fill_(float("nan"))
+    logits[3, :7] = torch.tensor(
+        [0.5, 2.0, -1.0, 2.0, 0.0, float("inf"), float("-inf")], device="cuda"
+    )
+    bias = torch.zeros((num_experts,), dtype=torch.float32, device="cuda")
+    _assert_multi_group_matches(logits, bias, renormalize=renormalize)
