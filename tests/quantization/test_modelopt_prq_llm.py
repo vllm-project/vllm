@@ -46,7 +46,7 @@ def _prq_checkpoint(path: Path) -> None:
     src = path.parent / "bf16"
     model.save_pretrained(src, safe_serialization=True)
     tensors = load_file(src / "model.safetensors")
-    recipe = {"quant_algo": "PRQ2", "group_size": 128}
+    recipe = {"quant_algo": "PRQ2", "group_size": 256}
     layers = {}
     generator = torch.Generator().manual_seed(0)
     for key in list(tensors):
@@ -64,7 +64,10 @@ def _prq_checkpoint(path: Path) -> None:
         tensors[key] = torch.randint(
             256, (n, k // 4), dtype=torch.uint8, generator=generator
         )
-        signs = 2 * torch.randint(2, (n, k // 128), generator=generator) - 1
+        signs = (
+            2 * torch.randint(2, (n, k // recipe["group_size"]), generator=generator)
+            - 1
+        )
         scales = (signs / (2.64 * k**0.5)).to(torch.float8_e4m3fn)
         tensors[f"{module}.weight_scale"] = scales
         saved_range = (6.0 * scales.float().abs().max() * 2.1).bfloat16()

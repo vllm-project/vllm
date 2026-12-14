@@ -75,9 +75,6 @@ class PrqCodec:
     seed_dtype: torch.dtype
     seed_weights: int  # weights per group of seed columns
     seed_cols: int = 1  # seed columns per seed_weights weights
-    group_sizes: tuple[int, ...] = (128,)  # routed scale groups
-    dense_group_sizes: tuple[int, ...] = (128,)  # dense scale groups
-    w2_group_sizes: tuple[int, ...] = ()  # extra routed FC2 groups (FC1 128)
     staged_prefill_required: bool = False  # no fused A4 kernel above 128 tokens
     default_codebook: str | None = None  # PRQ1 seed codebook
 
@@ -115,14 +112,15 @@ class PrqCodec:
         return moe.PackedSource(format="prq2", prq2_group_size=group_size, **extra)
 
 
+_PRQ_GROUP_SIZES = (16, 32, 64, 128, 256)
+
+
 PRQ2 = PrqCodec(
     "PRQ2",
     "p2",
     "prq2",
     torch.uint16,
     seed_weights=8,
-    group_sizes=(128, 32, 16),
-    dense_group_sizes=(128, 32, 16),
 )
 PRQ1 = PrqCodec(
     "PRQ1",
@@ -130,8 +128,6 @@ PRQ1 = PrqCodec(
     "prq1",
     torch.uint16,
     seed_weights=16,
-    group_sizes=(128, 32, 16),
-    dense_group_sizes=(128, 32, 16),
     staged_prefill_required=True,
     default_codebook="dual32",
 )
@@ -142,8 +138,6 @@ PRQ3 = PrqCodec(
     torch.int32,
     seed_weights=32,
     seed_cols=3,
-    group_sizes=(128, 32, 16),
-    dense_group_sizes=(128, 32, 16),
     staged_prefill_required=True,
 )
 PRQ_CODECS = {codec.quant_algo: codec for codec in (PRQ1, PRQ2, PRQ3)}
@@ -186,7 +180,7 @@ class PrqRecipe:
 
     @property
     def staged_prefill_required(self) -> bool:
-        """B12X runs PRQ1, PRQ3 and G32/G16 prefill above 128 tokens only in
+        """B12X runs PRQ1, PRQ3 and G256/G64/G32/G16 prefill above 128 tokens only in
         the staged kernels."""
         return self.codec.staged_prefill_required or self.group_size != 128
 
@@ -196,16 +190,10 @@ def prq_recipe(recipe: dict[str, Any], prefix: str) -> PrqRecipe:
     codec = prq_codec(str(recipe.get("quant_algo", "")))
     group = recipe.get("group_size")
     w2_group = recipe.get("moe_w2_group_size", group)
-    # Dense-only groups are checked again where a routed layer uses them.
-    groups = codec.group_sizes + codec.dense_group_sizes
-    if group not in groups or (
-        w2_group != group and (group != 128 or w2_group not in codec.w2_group_sizes)
-    ):
+    if group not in _PRQ_GROUP_SIZES or w2_group != group:
         raise ValueError(
             f"unsupported {codec.quant_algo} recipe for {prefix}: {recipe}; expected "
-            f"group_size in {tuple(sorted(set(groups), reverse=True))} and "
-            "moe_w2_group_size equal to it"
-            + (f" or in {codec.w2_group_sizes}" if codec.w2_group_sizes else "")
+            f"group_size in {_PRQ_GROUP_SIZES} and moe_w2_group_size equal to it"
         )
     book = None
     if codec.default_codebook is not None:
@@ -851,11 +839,6 @@ class ModelOptPrqLinearMethod(LinearMethodBase):
         if api is None or not api.is_supported():
             raise ValueError("PRQ dense weights require B12X on SM12x")
         _require_prq_b12x(self.codec)
-        if self.group_size not in self.codec.dense_group_sizes:
-            raise ValueError(
-                f"{self.codec.quant_algo} dense weights require group_size in "
-                f"{self.codec.dense_group_sizes}: {prefix}"
-            )
 
     def create_weights(
         self,
@@ -1154,7 +1137,7 @@ class PrqMoERuntime:
     def check_long_prefill(self, top_k: int, max_rows: int) -> None:
         """Fail at load, not at the first long prefill, when calls of up to
         `max_rows` rows can exceed 128 and B12X has no A4 kernel above 128
-        tokens for these experts (PRQ1, PRQ3, G32/G16)."""
+        tokens for these experts (PRQ1, PRQ3, G256/G64/G32/G16)."""
         low, _ = _STAGED_PREFILL_TOKENS
         if max_rows < low or not self.staged_prefill_required:
             return
@@ -1536,11 +1519,6 @@ class ModelOptPrqMoEMethod(FusedMoEMethodBase):
         if moe_config.has_bias:
             raise ValueError("PRQ routed experts require bias-free experts")
         self.layout = prq_moe_layout(moe_config.activation)
-        if recipe.group_size not in self.codec.group_sizes:
-            raise ValueError(
-                f"{self.codec.quant_algo} routed experts require group_size in "
-                f"{self.codec.group_sizes}: {prefix}"
-            )
 
     @property
     def topk_indices_dtype(self) -> torch.dtype | None:
@@ -1592,6 +1570,10 @@ class ModelOptPrqMoEMethod(FusedMoEMethodBase):
         w13_rows = local_i * self.layout.w13_parts
         seeds, e4m3 = torch.uint8, torch.float8_e4m3fn
         group, w2_group = self.recipe.group_size, self.recipe.w2_group_size
+        if hidden_size % group:
+            raise ValueError(
+                f"PRQ hidden size {hidden_size} must align to group_size {group}"
+            )
         if local_i % w2_group:
             raise ValueError(
                 f"PRQ {self.prefix}: padded FC2 rows (I {local_i} not a multiple of "
