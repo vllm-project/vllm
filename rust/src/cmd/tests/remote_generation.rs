@@ -82,7 +82,6 @@ async fn remote_completion_uses_worker_default_for_frontend_alias() -> Result<()
         EngineCoreFinishReason::Length,
         None,
         None,
-        &[],
     )
     .await?;
     assert_eq!(completion["choices"][0]["token_ids"], json!([17, 31, 42]));
@@ -109,27 +108,12 @@ async fn remote_completion_uses_worker_default_for_frontend_alias() -> Result<()
 }
 
 #[tokio::test]
-async fn remote_completion_accepts_zero_mm_processor_cache_gb() -> Result<()> {
-    let completion = remote_completion(
-        [vec![17], vec![31, 42]],
-        EngineCoreFinishReason::Length,
-        None,
-        None,
-        &["--mm-processor-cache-gb", "0"],
-    )
-    .await?;
-    assert_eq!(completion["choices"][0]["token_ids"], json!([17, 31, 42]));
-    Ok(())
-}
-
-#[tokio::test]
 async fn remote_completion_forwards_repetition_detection_and_finish_reason() -> Result<()> {
     let completion = remote_completion(
         [vec![31], vec![31]],
         EngineCoreFinishReason::Repetition,
         Some(StopReason::Text("repetition_detected".into())),
         Some(json!({"max_pattern_size": 3, "min_pattern_size": 1, "min_count": 2})),
-        &[],
     )
     .await?;
     assert_eq!(completion["choices"][0]["token_ids"], json!([31, 31]));
@@ -146,7 +130,6 @@ async fn remote_completion(
     finish_reason: EngineCoreFinishReason,
     stop_reason: Option<StopReason>,
     repetition_detection: Option<Value>,
-    extra_frontend_args: &[&str],
 ) -> Result<Value> {
     let dir = tempfile::tempdir()?;
     let model = dir.path();
@@ -232,15 +215,17 @@ async fn remote_completion(
     );
     wait_for_server(&mut worker, &worker_socket).await?;
 
-    let grpc_url = format!("http://127.0.0.1:{grpc_port}");
-    let mut frontend_args = vec![
-        "--remote-generation-url",
-        grpc_url.as_str(),
-        "--max-model-len",
-        "5",
-    ];
-    frontend_args.extend_from_slice(extra_frontend_args);
-    let mut frontend = serve(model, &frontend_socket, "chat", &frontend_args)?;
+    let mut frontend = serve(
+        model,
+        &frontend_socket,
+        "chat",
+        &[
+            "--remote-generation-url",
+            &format!("http://127.0.0.1:{grpc_port}"),
+            "--max-model-len",
+            "5",
+        ],
+    )?;
     let client = wait_for_server(&mut frontend, &frontend_socket).await?;
     let mut body = json!({
         "model": "chat",

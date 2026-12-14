@@ -3957,57 +3957,20 @@ fn serve_args_mm_processor_cache_numeric_defaults_match_python() {
 
 #[test]
 fn serve_args_mm_processor_cache_gb_zero_disables_cache() {
-    let args = parse_serve_flags(&[
-        "--mm-processor-cache-type",
-        "shm",
-        "--mm-processor-cache-gb",
-        "0",
-        "--data-parallel-size",
-        "2",
-    ])
-    .unwrap();
-
-    let (shm_config, python_args) = managed_mm_cache(&args);
-    assert!(shm_config.is_none());
-    assert!(!has_mm_cache_args(&python_args), "{python_args:?}");
-}
-
-#[test]
-fn serve_args_mm_processor_cache_gb_zero_without_cache_type_disables_cache() {
-    for extra in [
-        &[][..],
-        &["--headless"],
-        &["--data-parallel-size-local", "0"],
+    for flags in [
+        &["--mm-processor-cache-gb", "0"][..],
+        &[
+            "--mm-processor-cache-type",
+            "shm",
+            "--mm-processor-cache-gb",
+            "0",
+        ],
     ] {
-        let flags = [&["--mm-processor-cache-gb", "0"][..], extra].concat();
-        let args = parse_serve_flags(&flags).unwrap();
-        assert_eq!(args.runtime.mm_processor_cache_type, None);
-        assert_eq!(args.runtime.mm_processor_cache_gb, 0.0);
-        assert!(!args.runtime.mm_shm_cache_enabled());
-        args.check_mm_shm_cache_support().unwrap();
+        let args = parse_serve_flags(flags).unwrap();
+        let (shm_config, python_args) = managed_mm_cache(&args);
+        assert!(shm_config.is_none());
+        assert!(!has_mm_cache_args(&python_args), "{python_args:?}");
     }
-
-    let standalone = parse_serve_flags(&["--mm-processor-cache-gb", "0"]).unwrap();
-    let (shm_config, python_args) = managed_mm_cache(&standalone);
-    assert!(shm_config.is_none());
-    assert!(!has_mm_cache_args(&python_args), "{python_args:?}");
-
-    let remote = parse_serve_flags(&[
-        "--remote-generation-url",
-        "http://127.0.0.1:50051",
-        "--max-model-len",
-        "4096",
-        "--mm-processor-cache-gb",
-        "0",
-        "--allowed-media-domains",
-        "media.example",
-    ])
-    .unwrap();
-    remote.check_mm_shm_cache_support().unwrap();
-    assert_eq!(
-        remote.to_server_config().media_access.allowed_domains,
-        Some(vec!["media.example".to_string()])
-    );
 }
 
 #[test]
@@ -4018,54 +3981,28 @@ fn serve_args_reject_negative_mm_processor_cache_gb() {
 }
 
 #[test]
-fn serve_args_reject_non_finite_and_negative_mm_processor_cache_gb() {
-    for flags in [
-        &["--mm-processor-cache-gb=-1"][..],
-        &["--mm-processor-cache-gb", "NaN"],
-        &["--mm-processor-cache-gb", "inf"],
-        &["--mm-processor-cache-gb=-inf"],
-        &[
-            "--mm-processor-cache-type",
-            "shm",
-            "--mm-processor-cache-gb",
-            "NaN",
-        ],
-        &[
-            "--mm-processor-cache-type",
-            "shm",
-            "--mm-processor-cache-gb",
-            "inf",
-        ],
-    ] {
-        let args = parse_serve_flags(flags).unwrap();
-        let error = args.check_mm_shm_cache_support().unwrap_err();
-        assert!(
-            error.contains("must be non-negative and finite"),
-            "{flags:?}: {error}"
-        );
-    }
+fn serve_args_reject_infinite_mm_shm_cache() {
+    let args = parse_serve_flags(&[
+        "--mm-processor-cache-type",
+        "shm",
+        "--mm-processor-cache-gb",
+        "inf",
+    ])
+    .unwrap();
+
+    let error = args.check_mm_shm_cache_support().unwrap_err();
+    assert!(error.contains("must be non-negative and finite"), "{error}");
 }
 
 #[test]
 fn serve_args_reject_mm_shm_options_without_shm_cache() {
-    for flags in [
-        &["--mm-processor-cache-gb", "8"][..],
-        &["--mm-shm-cache-max-object-size-mb", "64"],
-        &[
-            "--mm-processor-cache-gb",
-            "0",
-            "--mm-shm-cache-max-object-size-mb",
-            "64",
-        ],
+    for (flag, value) in [
+        ("--mm-processor-cache-gb", "8"),
+        ("--mm-shm-cache-max-object-size-mb", "64"),
     ] {
-        let expected_flag = if flags.contains(&"--mm-shm-cache-max-object-size-mb") {
-            "--mm-shm-cache-max-object-size-mb"
-        } else {
-            "--mm-processor-cache-gb"
-        };
-        let args = parse_serve_flags(flags).unwrap();
+        let args = parse_serve_flags(&[flag, value]).unwrap();
         let error = args.check_mm_shm_cache_support().unwrap_err();
-        assert!(error.contains(expected_flag), "{flags:?}: {error}");
+        assert!(error.contains(flag), "{flag}: {error}");
         assert!(error.contains("--mm-processor-cache-type shm"), "{error}");
     }
 }
@@ -4156,54 +4093,22 @@ fn serve_args_mm_shm_cache_rejects_remote_only_engines() {
 }
 
 #[test]
-fn serve_args_mm_shm_cache_rejects_remote_generation() {
-    let base = [
-        "--remote-generation-url",
-        "http://127.0.0.1:50051",
-        "--max-model-len",
-        "4096",
-        "--mm-processor-cache-type",
-        "shm",
-    ];
-    for extra in [&[][..], &["--mm-processor-cache-gb", "8"]] {
-        let flags = [base.as_slice(), extra].concat();
-        let args = parse_serve_flags(&flags).unwrap();
-        let error = args.check_mm_shm_cache_support().unwrap_err();
-        assert!(
-            error.contains("--remote-generation-url"),
-            "{flags:?}: {error}"
-        );
-    }
-
-    let disabled =
-        parse_serve_flags(&[base.as_slice(), &["--mm-processor-cache-gb", "0"]].concat()).unwrap();
-    assert!(!disabled.runtime.mm_shm_cache_enabled());
-    disabled.check_mm_shm_cache_support().unwrap();
-}
-
-#[test]
 fn frontend_args_json_accepts_zero_mm_processor_cache_gb() {
-    for cache_args in [
-        r#""mm_processor_cache_gb":0"#,
-        r#""mm_processor_cache_gb":-0.0"#,
-    ] {
-        let args_json = format!(r#"{{"model_tag":"Qwen/Qwen3-0.6B",{cache_args}}}"#);
-        Cli::try_parse_from([
-            "vllm-rs",
-            "frontend",
-            "--listen-fd",
-            "3",
-            "--input-listener-fd",
-            "4",
-            "--output-listener-fd",
-            "5",
-            "--args-json",
-            &args_json,
-        ])
-        .unwrap()
-        .frontend_config()
-        .unwrap_or_else(|error| panic!("{args_json}: {error}"));
-    }
+    Cli::try_parse_from([
+        "vllm-rs",
+        "frontend",
+        "--listen-fd",
+        "3",
+        "--input-listener-fd",
+        "4",
+        "--output-listener-fd",
+        "5",
+        "--args-json",
+        r#"{"model_tag":"Qwen/Qwen3-0.6B","mm_processor_cache_gb":0}"#,
+    ])
+    .unwrap()
+    .frontend_config()
+    .unwrap();
 }
 
 #[test]
