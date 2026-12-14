@@ -73,20 +73,21 @@ def test_store_trigger_config_and_allowed_specs(tmp_path):
         )
     )
     assert spec_preempt.store_triggers == (StoreTrigger.ON_PREEMPTION,)
-    # offload_prompt_only keeps its fixed default (True) unless set explicitly.
+    # Default stays True on OffloadingSpec, ignored by on_preemption spills.
     assert spec_preempt.offload_prompt_only is True
 
-    spec_decode_kv = CPUOffloadingSpec(
-        make_offloading_config(
-            cpu_bytes_to_use=1024 * 1024,
-            extra_config={
-                "store_trigger": "on_preemption",
-                "offload_prompt_only": False,
-            },
-        )
-    )
-    assert spec_decode_kv.store_triggers == (StoreTrigger.ON_PREEMPTION,)
-    assert spec_decode_kv.offload_prompt_only is False
+    # Explicit offload_prompt_only is rejected with store_trigger="on_preemption".
+    for prompt_only in (True, False):
+        with pytest.raises(ValueError, match="offload_prompt_only"):
+            CPUOffloadingSpec(
+                make_offloading_config(
+                    cpu_bytes_to_use=1024 * 1024,
+                    extra_config={
+                        "store_trigger": "on_preemption",
+                        "offload_prompt_only": prompt_only,
+                    },
+                )
+            )
 
     # TieringOffloadingSpec and FSOffloadingSpec only allow on_compute.
     with pytest.raises(ValueError, match="Invalid store_trigger"):
@@ -156,6 +157,7 @@ def test_on_preemption_store_trigger_spill_reload_and_prefix_reuse(
         blocks_per_chunk=blocks_per_chunk,
         extra_config_overrides={"store_trigger": "on_preemption"},
     )
+    assert runner.connector_scheduler.config.offload_prompt_only is True
     cpu_manager = _attach_cpu_manager(runner, num_chunks=16)
     free_q = runner.scheduler.kv_cache_manager.block_pool.free_block_queue
     saved_free = free_q.num_free_blocks
@@ -292,10 +294,7 @@ def test_preemption_partial_cpu_capacity_stores_earliest_prefix(request_runner):
     )
 
 
-@pytest.mark.parametrize("prompt_only", [True, False])
-def test_preempt_after_rejected_spec_draft_never_stores_uncommitted_kv(
-    prompt_only: bool,
-):
+def test_preempt_after_rejected_spec_draft_never_stores_uncommitted_kv():
     """Preemption after a rejected speculative draft must cap offload to the
     committed token boundary and never store an uncommitted tail slot."""
     runner = RequestRunner(
@@ -303,10 +302,7 @@ def test_preempt_after_rejected_spec_draft_never_stores_uncommitted_kv(
         num_gpu_blocks=3,  # null block + 2 usable blocks
         async_scheduling=False,
         speculative_config=SpeculativeConfig(model="ngram", num_speculative_tokens=1),
-        extra_config_overrides={
-            "store_trigger": "on_preemption",
-            "offload_prompt_only": prompt_only,
-        },
+        extra_config_overrides={"store_trigger": "on_preemption"},
     )
     runner.manager.prepare_store.side_effect = lambda keys, *a, **k: (
         generate_store_output(keys)
@@ -369,6 +365,7 @@ def test_preemption_hybrid_swa_preserves_live_window_blocks_on_same_step_reuse(
         kv_cache_groups=kv_cache_groups,
         extra_config_overrides={"store_trigger": "on_preemption"},
     )
+    assert runner.connector_scheduler.config.offload_prompt_only is True
     cpu_manager = _attach_cpu_manager(runner, num_chunks=32)
 
     # Admit three distinct requests so they do not share prefix-cache blocks.
@@ -431,14 +428,30 @@ def test_preemption_hybrid_swa_preserves_live_window_blocks_on_same_step_reuse(
     assert list(job.src_spec.block_ids[:2]) == req2_swa_window_blocks
     assert job.src_spec.group_sizes[1] == 5
 
-    # Complete the flushed transfer and verify all stored keys are loadable.
+    # Complete the flushed transfer and verify resumed req2 reloads all 20
+    # committed tokens (prompt + decode) across both SWA and Full groups.
     assert isinstance(job.dst_spec, MockLoadStoreSpec)
     keys_stored: list[OffloadKey] = job.dst_spec.offload_keys
     req2_ctx = runner.connector_scheduler._req_status[req2_id].make_req_context()
-    cpu_manager.complete_store(
-        keys_stored, req2_ctx, trigger=StoreTrigger.ON_PREEMPTION, success=True
+    runner.scheduler.update_from_output(
+        output,
+        create_model_runner_output(
+            reqs=runner.scheduler.running,
+            token_id=15,
+            kv_connector_worker_meta=OffloadingWorkerMetadata(
+                completed_jobs={job_id: 1}
+            ),
+        ),
     )
     assert all(cpu_manager.lookup(k, req2_ctx).name == "HIT" for k in keys_stored)
+    runner.scheduler.finish_requests([req0_id, req1_id], RequestStatus.FINISHED_ABORTED)
+    assert runner.scheduler.reset_prefix_cache()
+    resume_out = runner.scheduler.schedule()
+    resume_meta = resume_out.kv_connector_metadata
+    assert isinstance(resume_meta, OffloadingConnectorMetadata)
+    (load_job,) = resume_meta.load_jobs.values()
+    assert isinstance(load_job.dst_spec, GPULoadStoreSpec)
+    assert load_job.dst_spec.group_sizes == [2, 5]
 
 
 def test_on_preemption_rejects_mamba_prefix_caching_group(request_runner):
@@ -539,15 +552,16 @@ def test_preemption_swa_null_block_filtering(
                 ["swa"], sliding_window_layer(**spec, sliding_window=8)
             ),
         ],
-        extra_config_overrides={
-            "store_trigger": "on_preemption",
-            "offload_prompt_only": True,
-        },
+        extra_config_overrides={"store_trigger": "on_preemption"},
     )
     _attach_cpu_manager(runner)
     scheduler = runner.scheduler
     prefix = [11] * 12
-    runner.new_request(prefix, req_id="victim")
+    runner.new_request(
+        prefix,
+        kv_transfer_params={"max_offload_tokens": len(prefix)},
+        req_id="victim",
+    )
     runner.run(decoded_tokens=[12])
     full, swa = scheduler.kv_cache_manager.get_block_ids("victim")
 

@@ -360,6 +360,11 @@ class RequestRunner:
         if blocks_per_chunk > 1:
             extra_config["block_size"] = block_size * blocks_per_chunk
         if extra_config_overrides:
+            if (
+                extra_config_overrides.get("store_trigger") == "on_preemption"
+                and "offload_prompt_only" not in extra_config_overrides
+            ):
+                extra_config.pop("offload_prompt_only", None)
             extra_config.update(extra_config_overrides)
 
         vllm_config.kv_transfer_config = KVTransferConfig(

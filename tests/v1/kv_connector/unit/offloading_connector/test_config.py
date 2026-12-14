@@ -1471,6 +1471,13 @@ def test_cpu_spec_accepts_on_preemption_store_trigger():
         store_trigger="on_preemption",
     )
     assert spec.store_triggers == (StoreTrigger.ON_PREEMPTION,)
+    for prompt_only in (True, False):
+        with pytest.raises(ValueError, match="offload_prompt_only"):
+            _create_connector_spec(
+                cpu_bytes_to_use=1 << 20,
+                store_trigger="on_preemption",
+                offload_prompt_only=prompt_only,
+            )
 
 
 def test_tiering_preserves_nested_tier_options():

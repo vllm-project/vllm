@@ -618,7 +618,10 @@ class RequestOffloadState:
     def offload_token_limit(self) -> int | None:
         """Tokens at or past this position are never offloaded."""
         limits = [self.max_offload_tokens]
-        if self.config.offload_prompt_only:
+        if (
+            self.config.offload_prompt_only
+            and StoreTrigger.ON_PREEMPTION not in self.config.store_triggers
+        ):
             limits.append(self.req.num_prompt_tokens)
         return min((n for n in limits if n is not None), default=None)
 
