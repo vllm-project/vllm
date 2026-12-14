@@ -6,7 +6,7 @@ Implements fused int4/int8-weight dequantization + fp16 GEMM in a single kernel,
 using GPTQ sequential packing (8 int4 values per int32, shifts [0,4,...,28], or
 4 int8 values per int32, shifts [0,8,16,24]).
 Plugs into the MPLinearKernel selection system and is preferred over
-MarlinLinearKernel/ExllamaLinearKernel on ROCm.
+ConchLinearKernel on ROCm.
 
 Weight layout expected by this kernel (post-process_weights_after_loading):
   qweight: [K, N//8]  int32  — rows=K (input), cols=N//8 (N is packed)
@@ -31,7 +31,6 @@ from vllm.utils.torch_utils import direct_register_custom_op
 
 from .MPLinearKernel import MPLinearKernel, MPLinearLayerConfig
 
-TRITON_W4A16_SUPPORTED_GROUP_SIZES = [-1, 16, 32, 64, 128, 256]
 TRITON_W4A16_SUPPORTED_QUANT_TYPES = [
     scalar_types.uint4b8,  # symmetric GPTQ (bias=8)
     scalar_types.uint4,  # asymmetric with explicit zeros
@@ -460,16 +459,12 @@ class TritonW4A16LinearKernel(MPLinearKernel):
             )
 
         gs = c.group_size
-        if (
-            gs not in TRITON_W4A16_SUPPORTED_GROUP_SIZES
-            and gs != c.full_weight_shape[0]
-        ):
+        if gs not in (-1, c.full_weight_shape[0]) and (gs < 16 or gs & (gs - 1)):
             return (
                 False,
                 (
-                    f"Group size {gs} not supported; "
-                    f"supported: {TRITON_W4A16_SUPPORTED_GROUP_SIZES} "
-                    f"or full K ({c.full_weight_shape[0]})"
+                    f"Group size {gs} not supported; must be a power of two "
+                    f">= 16, -1 or full K ({c.full_weight_shape[0]})"
                 ),
             )
 

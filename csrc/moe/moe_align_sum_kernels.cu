@@ -140,7 +140,8 @@ __device__ void _moe_align_block_size(
     int32_t padded_num_experts, int32_t experts_per_warp, int32_t block_size,
     size_t numel, int32_t* __restrict__ cumsum, int32_t max_num_tokens_padded,
     int32_t max_num_m_blocks, int32_t model_offset, int32_t inactive_expert_id,
-    int32_t topk_num, int32_t* token_mask, bool has_expert_map) {
+    int32_t topk_num, const int32_t* __restrict__ token_lora_mapping,
+    bool has_expert_map) {
   extern __shared__ int32_t shared_counts[];
 
   // Compute input buffer offsets. Typically these will all be 0, except when
@@ -180,7 +181,8 @@ __device__ void _moe_align_block_size(
         expert_id != -1) {
       int warp_idx = expert_id / experts_per_warp;
       int expert_offset = expert_id % experts_per_warp;
-      int mask = token_mask == nullptr ? 1 : token_mask[i / topk_num];
+      int mask = token_lora_mapping == nullptr ||
+                 token_lora_mapping[i / topk_num] == model_offset;
       atomicAdd(&shared_counts[warp_idx * experts_per_warp + expert_offset],
                 mask);
     }
@@ -236,7 +238,8 @@ __device__ void _moe_align_block_size_small_batch_expert(
     int32_t* __restrict__ expert_map, int32_t num_experts, int32_t block_size,
     size_t numel, int32_t max_num_tokens_padded, int32_t max_num_m_blocks,
     int32_t inactive_expert_id, int32_t model_offset, int32_t topk_num,
-    int32_t* token_mask, bool has_expert_map, int32_t* scatter_idx = nullptr) {
+    const int32_t* __restrict__ token_lora_mapping, bool has_expert_map,
+    int32_t* scatter_idx = nullptr) {
   // Compute input buffer offsets. Typically these will all be 0, except when
   // using Multi LoRA.
   int sorted_token_ids_offset = max_num_tokens_padded * model_offset;
@@ -268,7 +271,8 @@ __device__ void _moe_align_block_size_small_batch_expert(
       if (int expert_id = get_local_expert_id(i, topk_ids, expert_map,
                                               num_experts, has_expert_map);
           expert_id != -1) {
-        int mask = token_mask == nullptr ? 1 : token_mask[i / topk_num];
+        int mask = token_lora_mapping == nullptr ||
+                   token_lora_mapping[i / topk_num] == model_offset;
         tokens_cnts[(tid + 1) * num_experts + expert_id] += mask;
       }
     }
@@ -318,18 +322,16 @@ __device__ void _moe_align_block_size_small_batch_expert(
     int expert_id = get_local_expert_id(i, topk_ids, expert_map, num_experts,
                                         has_expert_map);
     bool valid =
-        expert_id != -1 && (token_mask == nullptr || token_mask[i / topk_num]);
+        expert_id != -1 && (token_lora_mapping == nullptr ||
+                            token_lora_mapping[i / topk_num] == model_offset);
     if (scatter_idx != nullptr) {
       scatter_idx[i] = valid ? static_cast<int32_t>(i) : -1;
     }
-    if (expert_id != -1) {
+    if (valid) {
       int32_t rank_post_pad =
           tokens_cnts[tid * num_experts + expert_id] + cumsum[expert_id];
-
-      if (token_mask == nullptr || token_mask[i / topk_num]) {
-        sorted_token_ids[sorted_token_ids_offset + rank_post_pad] = i;
-        ++tokens_cnts[tid * num_experts + expert_id];
-      }
+      sorted_token_ids[sorted_token_ids_offset + rank_post_pad] = i;
+      ++tokens_cnts[tid * num_experts + expert_id];
     }
   }
 }
@@ -339,9 +341,9 @@ __device__ void _count_and_sort_expert_tokens(
     const scalar_t* __restrict__ topk_ids,
     int32_t* __restrict__ sorted_token_ids, int32_t* __restrict__ cumsum_buffer,
     int32_t* __restrict__ expert_map, size_t numel, int32_t num_experts,
-    int32_t max_num_tokens_padded, int32_t* __restrict__ token_mask,
-    int32_t model_offset, int32_t topk_num, bool has_expert_map,
-    int32_t* scatter_idx = nullptr) {
+    int32_t max_num_tokens_padded,
+    const int32_t* __restrict__ token_lora_mapping, int32_t model_offset,
+    int32_t topk_num, bool has_expert_map, int32_t* scatter_idx = nullptr) {
   const size_t tid = blockIdx.y * blockDim.x + threadIdx.x;
   const size_t stride = blockDim.x * gridDim.y;
 
@@ -349,17 +351,16 @@ __device__ void _count_and_sort_expert_tokens(
     int expert_id = get_local_expert_id(i, topk_ids, expert_map, num_experts,
                                         has_expert_map);
     bool valid =
-        expert_id != -1 && (token_mask == nullptr || token_mask[i / topk_num]);
+        expert_id != -1 && (token_lora_mapping == nullptr ||
+                            token_lora_mapping[i / topk_num] == model_offset);
     if (scatter_idx != nullptr) {
       scatter_idx[i] = valid ? static_cast<int32_t>(i) : -1;
     }
-    if (expert_id != -1) {
-      if (token_mask == nullptr || token_mask[i / topk_num]) {
-        int32_t rank_post_pad = atomicAdd(
-            &cumsum_buffer[(model_offset * (num_experts + 1)) + expert_id], 1);
-        sorted_token_ids[max_num_tokens_padded * model_offset + rank_post_pad] =
-            i;
-      }
+    if (valid) {
+      int32_t rank_post_pad = atomicAdd(
+          &cumsum_buffer[(model_offset * (num_experts + 1)) + expert_id], 1);
+      sorted_token_ids[max_num_tokens_padded * model_offset + rank_post_pad] =
+          i;
     }
   }
 }
@@ -559,8 +560,7 @@ __global__ void moe_lora_align_block_size_kernel(
     int32_t* __restrict__ expert_ids, int32_t topk_num,
     int32_t* total_tokens_post_pad, int32_t* adapter_enabled,
     int32_t* __restrict__ cumsum, int32_t experts_per_warp,
-    int32_t padded_num_experts, int32_t* lora_ids,
-    int32_t* __restrict__ token_mask, bool has_expert_map) {
+    int32_t padded_num_experts, int32_t* lora_ids, bool has_expert_map) {
   int lora_idx = blockIdx.x / 2;
   int lora_id = lora_ids[lora_idx];
   // Output buffers are indexed by lora_id (in [0, max_loras)). The grid
@@ -573,26 +573,11 @@ __global__ void moe_lora_align_block_size_kernel(
     return;
   }
 
-  // Populate the token_mask based on the token-LoRA mapping
-  int num_tokens = numel / topk_num;
-  // Only the even counting block owns per-LoRA metadata. The odd block only
-  // initializes sorted_token_ids and must not race the final count write.
-  if (blockIdx.x % 2 == 0 && threadIdx.x == 0) {
-    total_tokens_post_pad[lora_id] = 0;
-
-    for (int i = 0; i < num_tokens; i++) {
-      token_mask[(lora_id * num_tokens) + i] =
-          (int)token_lora_mapping[i] == lora_id;
-    }
-  }
-
-  __syncthreads();
-
   _moe_align_block_size(
       topk_ids, sorted_token_ids, expert_ids, total_tokens_post_pad, expert_map,
       num_experts, padded_num_experts, experts_per_warp, block_size, numel,
       cumsum, max_num_tokens_padded, max_num_m_blocks, lora_id, -1, topk_num,
-      &token_mask[(lora_id * num_tokens)], has_expert_map);
+      token_lora_mapping, has_expert_map);
 }
 
 template <typename scalar_t>
@@ -600,31 +585,20 @@ __global__ void lora_count_and_sort_expert_tokens_kernel(
     const scalar_t* __restrict__ topk_ids,
     int32_t* __restrict__ sorted_token_ids, int32_t* __restrict__ cumsum_buffer,
     int32_t* __restrict__ expert_map, size_t numel, int32_t num_experts,
-    int32_t max_num_tokens_padded, int32_t topk_num, int32_t* token_mask,
-    int32_t max_loras, int32_t* lora_ids, int32_t* adapter_enabled,
-    bool has_expert_map) {
+    int32_t max_num_tokens_padded, int32_t topk_num,
+    const int32_t* __restrict__ token_lora_mapping, int32_t max_loras,
+    int32_t* lora_ids, int32_t* adapter_enabled, bool has_expert_map) {
   int lora_idx = blockIdx.x;
   int lora_id = lora_ids[lora_idx];
-  // Same guard rationale as moe_lora_align_block_size_kernel. Additionally
-  // skip disabled adapter slots: moe_lora_align_block_size_kernel early-returns
-  // for them and leaves token_mask[lora_id, :] uninitialized (token_mask is
-  // allocated with torch::empty), so running the sort loop here would traverse
-  // garbage mask bits and pollute this slot's rows of sorted_token_ids and
-  // cumsum_buffer. Downstream consumers already skip disabled slots, so the
-  // pollution is dormant today, but the check keeps behavior symmetric with
-  // the other two align kernels and avoids O(numel) wasted work per disabled
-  // slot. Short-circuit evaluation ensures adapter_enabled is only indexed
-  // after lora_id is confirmed to be in [0, max_loras).
+  // Same guard rationale as moe_lora_align_block_size_kernel.
   if (lora_id == -1 || lora_id >= max_loras || adapter_enabled[lora_id] == 0) {
     return;
   }
 
-  int num_tokens = numel / topk_num;
-
-  _count_and_sort_expert_tokens(
-      topk_ids, sorted_token_ids, cumsum_buffer, expert_map, numel, num_experts,
-      max_num_tokens_padded, &token_mask[(lora_id * num_tokens)], lora_id,
-      topk_num, has_expert_map);
+  _count_and_sort_expert_tokens(topk_ids, sorted_token_ids, cumsum_buffer,
+                                expert_map, numel, num_experts,
+                                max_num_tokens_padded, token_lora_mapping,
+                                lora_id, topk_num, has_expert_map);
 }
 
 template <typename scalar_t, int32_t fill_threads>
@@ -635,7 +609,7 @@ __global__ void moe_lora_align_block_size_small_batch_expert_kernel(
     int max_num_m_blocks, int32_t* __restrict__ sorted_token_ids,
     int32_t* __restrict__ expert_ids, int topk_num,
     int32_t* total_tokens_post_pad, int32_t* adapter_enabled, int32_t* lora_ids,
-    int32_t* token_mask, bool has_expert_map) {
+    bool has_expert_map) {
   int lora_idx = blockIdx.x;
   int lora_id = lora_ids[lora_idx];
   // Same guard rationale as moe_lora_align_block_size_kernel.
@@ -643,23 +617,10 @@ __global__ void moe_lora_align_block_size_small_batch_expert_kernel(
     return;
   }
 
-  int num_tokens = numel / topk_num;
-  if (threadIdx.x == 0) {
-    total_tokens_post_pad[lora_id] = 0;
-
-    for (int i = 0; i < num_tokens; i++) {
-      token_mask[(lora_id * num_tokens) + i] =
-          (int)token_lora_mapping[i] == lora_id;
-    }
-  }
-
-  __syncthreads();
-
   _moe_align_block_size_small_batch_expert<scalar_t, fill_threads>(
       topk_ids, sorted_token_ids, expert_ids, total_tokens_post_pad, expert_map,
       num_experts, block_size, numel, max_num_tokens_padded, max_num_m_blocks,
-      -1, lora_id, topk_num, &token_mask[(lora_id * num_tokens)],
-      has_expert_map);
+      -1, lora_id, topk_num, token_lora_mapping, has_expert_map);
 }
 
 }  // namespace moe
@@ -1025,9 +986,6 @@ void moe_lora_align_block_size(
   STD_TORCH_CHECK(padded_num_experts < 1024,
                   "padded_num_experts must be less than 1024");
 
-  torch::stable::Tensor token_mask =
-      torch::stable::new_empty(topk_ids, {max_loras * topk_ids.size(0)},
-                               torch::headeronly::ScalarType::Int);
   bool has_expert_map = maybe_expert_map.has_value();
   torch::stable::Tensor expert_map;
   if (has_expert_map) {
@@ -1083,7 +1041,6 @@ void moe_lora_align_block_size(
                   num_tokens_post_pad.mutable_data_ptr()),
               reinterpret_cast<int32_t*>(adapter_enabled.mutable_data_ptr()),
               reinterpret_cast<int32_t*>(lora_ids.mutable_data_ptr()),
-              reinterpret_cast<int32_t*>(token_mask.mutable_data_ptr()),
               has_expert_map);
         } else {
           int num_thread = 1024;
@@ -1126,7 +1083,6 @@ void moe_lora_align_block_size(
               reinterpret_cast<int32_t*>(cumsum.mutable_data_ptr()), WARP_SIZE,
               padded_num_experts,
               reinterpret_cast<int32_t*>(lora_ids.mutable_data_ptr()),
-              reinterpret_cast<int32_t*>(token_mask.mutable_data_ptr()),
               has_expert_map);
 
           const int block_threads = std::min(256, (int)num_thread);
@@ -1149,7 +1105,7 @@ void moe_lora_align_block_size(
               reinterpret_cast<int32_t*>(cumsum.mutable_data_ptr()),
               reinterpret_cast<int32_t*>(expert_map.mutable_data_ptr()),
               topk_ids.numel(), num_experts, max_num_tokens_padded, topk_num,
-              reinterpret_cast<int32_t*>(token_mask.mutable_data_ptr()),
+              reinterpret_cast<int32_t*>(token_lora_mapping.mutable_data_ptr()),
               max_loras,
               reinterpret_cast<int32_t*>(lora_ids.mutable_data_ptr()),
               reinterpret_cast<int32_t*>(adapter_enabled.mutable_data_ptr()),
