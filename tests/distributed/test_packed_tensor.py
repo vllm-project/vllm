@@ -6,15 +6,19 @@ Unit tests for packed_nccl_broadcast_producer and packed_nccl_broadcast_consumer
 These utilities enable efficient batched tensor transfer over NCCL.
 """
 
+import weakref
+
 import pytest
 import torch
 
+from vllm.distributed.weight_transfer import packed_tensor
 from vllm.distributed.weight_transfer.packed_tensor import (
     ALIGN,
     DEFAULT_PACKED_NUM_BUFFERS,
     Chunk,
     PackedIpcConsumer,
     Piece,
+    _resolve_device,
     _Unpacker,
     chunks,
     packed_ipc_producer,
@@ -398,6 +402,166 @@ class TestPackedBroadcastDeferredConsumer:
 
 
 # --- Unit Tests: packed_ipc_producer ---
+
+
+@pytest.fixture
+def cpu_ipc_streams(monkeypatch):
+    """Supply native CPU streams for the accelerator service boundary."""
+    monkeypatch.setattr(
+        torch.accelerator,
+        "current_stream",
+        lambda device=None: torch.Stream(device="cpu"),
+    )
+    native_record_stream = torch.Tensor.record_stream
+    monkeypatch.setattr(
+        torch.Tensor,
+        "record_stream",
+        lambda tensor, stream: (
+            None
+            if tensor.device.type == "cpu"
+            else native_record_stream(tensor, stream)
+        ),
+    )
+
+
+def test_packed_ipc_native_mapping_reused_across_split_chunks(
+    monkeypatch, cpu_ipc_streams
+):
+    """A reducer and native import share one mapping per export."""
+    reductions = torch.multiprocessing.reductions
+    native_reduce = reductions.reduce_tensor
+    exports = []
+    imports = []
+
+    def reduce(tensor):
+        exports.append(tensor.untyped_storage().data_ptr())
+        return native_reduce(tensor)
+
+    def rebuild(args):
+        tensor = reductions.rebuild_tensor(*args)
+        imports.append(weakref.ref(tensor))
+        return tensor
+
+    monkeypatch.setattr(packed_tensor, "reduce_tensor", reduce)
+    monkeypatch.setattr(
+        torch.accelerator, "current_accelerator", lambda: torch.device("cpu")
+    )
+    expected = {
+        "first": torch.arange(4, dtype=torch.float32),
+        "wide": torch.arange(19, dtype=torch.float32),
+    }
+    consumer = PackedIpcConsumer(0, "cpu-plugin", rebuild_tensor=rebuild)
+    received = {}
+    chunks_seen = []
+    for chunk in packed_ipc_producer(
+        iter(expected.items()),
+        "cpu-plugin",
+        0,
+        lambda item: item[1],
+        32,
+    ):
+        chunks_seen.append(chunk)
+        received.update(
+            consumer.receive(
+                chunk.ipc_handle,
+                chunk.names,
+                chunk.shapes,
+                chunk.dtype_names,
+                chunk.chunk_capacity,
+                chunk.last,
+            )
+        )
+    assert len(chunks_seen) > 1
+    assert len(exports) == len(imports) == 1
+    assert imports[0]() is not None
+    assert received.keys() == expected.keys()
+    for name, tensor in received.items():
+        assert torch.equal(tensor, expected[name])
+        assert tensor.untyped_storage().nbytes() == tensor.nbytes
+    consumer.close()
+    assert imports[0]() is None
+
+
+def test_packed_ipc_device_plugin_without_bytes_exports_nothing(
+    monkeypatch, cpu_ipc_streams
+):
+    """An empty tensor uses the selected device without native storage handles."""
+    monkeypatch.setattr(
+        packed_tensor,
+        "reduce_tensor",
+        lambda tensor: pytest.fail("an empty transfer exported storage"),
+    )
+    consumer = PackedIpcConsumer(
+        0,
+        "cpu-plugin",
+        device=torch.device("cpu"),
+        rebuild_tensor=lambda args: pytest.fail("an empty transfer imported storage"),
+    )
+    (chunk,) = packed_ipc_producer(
+        iter([("empty", torch.empty(0, 3))]),
+        "cpu-plugin",
+        0,
+        lambda item: item[1],
+        32,
+        device=torch.device("cpu"),
+    )
+    assert chunk.ipc_handle is None and chunk.last
+    legacy_empty_handle: dict[str, tuple] = {}
+    for handle in (chunk.ipc_handle, legacy_empty_handle):
+        [(name, tensor)] = consumer.receive(
+            handle,
+            chunk.names,
+            chunk.shapes,
+            chunk.dtype_names,
+            chunk.chunk_capacity,
+            chunk.last,
+        )
+        assert name == "empty"
+        assert tensor.shape == (0, 3) and tensor.device.type == "cpu"
+    consumer.close()
+
+
+def test_packed_ipc_non_cuda_import_requires_native_rebuilder():
+    """Reject native handles before attempting CUDA-specific argument remapping."""
+    buffer = torch.arange(16, dtype=torch.uint8)
+    args = torch.multiprocessing.reductions.reduce_tensor(buffer)[1]
+    consumer = PackedIpcConsumer(0, "native", device=torch.device("cpu"))
+    with pytest.raises(ValueError, match="rebuild_tensor.*cpu"):
+        consumer.receive({"native": args}, ["w"], [[4]], ["float32"], 16, True)
+    consumer.close()
+
+
+def test_packed_ipc_resolves_devices_without_hardware(monkeypatch):
+    device = torch.device("cuda:2")
+    monkeypatch.setattr(
+        torch.accelerator,
+        "current_accelerator",
+        lambda: pytest.fail("explicit devices must not trigger detection"),
+    )
+    assert _resolve_device(device, 2) is device
+    with pytest.raises(AssertionError, match="device_index"):
+        _resolve_device(device, 3)
+    monkeypatch.setattr(
+        torch.accelerator, "current_accelerator", lambda: torch.device("cpu")
+    )
+    assert _resolve_device(None, 3) == torch.device("cpu:3")
+    monkeypatch.setattr(torch.accelerator, "current_accelerator", lambda: None)
+    assert _resolve_device(None, 4) == torch.device("cuda:4")
+
+
+def test_packed_ipc_rejects_missing_native_device_key():
+    handle = {"other": ()}
+    consumer = PackedIpcConsumer(
+        0,
+        "expected",
+        device=torch.device("cpu"),
+        rebuild_tensor=lambda args: pytest.fail("invalid handle reached callback"),
+    )
+    with pytest.raises(ValueError) as error:
+        consumer.receive(handle, ["w"], [[0]], ["float32"], 16, True)
+    assert "device key expected" in str(error.value)
+    assert f"Available keys: {list(handle)}" in str(error.value)
+    consumer.close()
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
