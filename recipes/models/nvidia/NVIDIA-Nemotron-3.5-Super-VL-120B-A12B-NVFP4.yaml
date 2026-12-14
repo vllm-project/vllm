@@ -5,7 +5,7 @@ meta:
   provider: "NVIDIA"
   description: "120B total / 12B active vision-language model with NVFP4, FP8, and BF16 recipes for H100, H200, GB200, DGX Spark, and RTX Pro 6000"
   date_added: 2026-10-15
-  date_updated: 2026-10-15
+  date_updated: 2026-12-14
   tasks:
     - multimodal
   related_recipes:
@@ -234,6 +234,10 @@ variants:
     tp: 4
     extra_args: ["--enable-expert-parallel", "--max-num-seqs", "512", "--max-model-len", "28672", "--no-enable-prefix-caching", "--async-scheduling", "--mamba-backend", "flashinfer", "--mamba-ssm-cache-dtype", "float32", "--chat-template-content-format", "string"]
 
+kv_offload_support:
+  offloading_cpu: verified
+  offloading_fs: verified
+
 compatible_strategies:
   - single_node_tp
 
@@ -312,6 +316,55 @@ guide: |
   `nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4` or the BF16 model ID,
   depending on the selected variant. The cookbook includes image and video
   requests, tool calls, and reasoning output examples.
+
+  ## KV cache offloading
+
+  KV offloading requires vLLM 0.31.0+, the first release containing
+  [vllm-project/vllm#57145](https://github.com/vllm-project/vllm/pull/57145)
+  (validation used v0.34.0). Both tiers were validated with the NVFP4
+  checkpoint on 2×H100 (TP2), the Python frontend, the recipe's Hopper
+  flags (`--block-size 64`, `--prefix-match-unit 64`, mamba flashinfer with
+  fp16 SSM cache, stochastic rounding and shared-prefix checkpoints),
+  `--limit-mm-per-prompt '{"image":0,"video":0}'` (text-only scope),
+  `--enforce-eager`, `--max-model-len 16384`, `--max-num-seqs 16` and
+  `--max-num-batched-tokens 8192`, driven through `/v1/chat/completions`
+  (the chat-tuned model emits EOS immediately on raw completion prompts).
+  A ~5.6K-token prompt was evicted from the GPU prefix cache by ~19.3M
+  tokens of distinct traffic and re-sent. The effective prefix-cache
+  capacity of this hybrid layout is `num_gpu_blocks` × 4224 ≈ 18.3M tokens
+  — about 5× the startup log's "GPU KV cache size" figure (mostly-Mamba
+  model: ~3.4 KB of attention KV per token) — and stores flow at
+  ~11.8 KB/token including the mamba state checkpoints, so the CPU tier
+  must hold well over 20M tokens of stores for a reload to be possible.
+
+  **CPU tier:** `TieringOffloadingSpec` with a 320 GiB total CPU tier,
+  `blocks_per_chunk: 1`, LRU eviction. The re-sent request was served
+  entirely from the CPU tier — `vllm:external_prefix_cache_hits_total` =
+  5,568 tokens (the full prompt minus its partial tail), ≈121 MB promoted
+  in `vllm:kv_offload_total_bytes{CPU_to_GPU}`. Reloaded responses matched
+  the cold output at temperature 0; one re-send varied its reasoning
+  phrasing while the final answer matched.
+
+  **Filesystem tier:** `TieringOffloadingSpec` with an 8 GiB CPU staging
+  tier and a filesystem secondary tier (`secondary_tiers` of type `fs`
+  with a persistent `root_dir` and eight read/write threads),
+  `PYTHONHASHSEED=0`. After a full server restart (empty GPU and CPU
+  tiers), the re-sent request reloaded the full prompt from the filesystem
+  — ≈121 MB read from the tier, the request deferred by the scheduler
+  while the asynchronous fs→CPU→GPU promotion ran — with outputs matching
+  the pre-restart cold output at temperature 0. An in-process promotion
+  (no restart) after the staging tier had fully churned did not serve in
+  two attempts: under continuous cascade traffic the staging tier's chunks
+  are pinned by in-flight fs writes and none are evictable, and the
+  tiering manager reports a permanent lookup miss, so the request
+  re-prefilled (outputs still matched). Size the staging tier above your cascade churn
+  window if in-process promotion matters to your workload.
+
+  The five-shot GSM8K diagnostic (3,072-token completion budget) scored
+  31/32; this is a small sample, not the full benchmark.
+  These results cover the NVFP4 checkpoint in this text-only
+  configuration, not the builder's larger tier/chunk defaults or the
+  FP8/BF16 variants.
 
   ## References
 
