@@ -54,7 +54,10 @@ def get_draft_load_config(vllm_config: VllmConfig) -> LoadConfig:
     ):
         return speculative_config.draft_load_config
     load_config = vllm_config.load_config
-    if load_config is not None and load_config.load_format != "ipc_cache":
+    if load_config is None or load_config.load_format not in (
+        "ipc_cache",
+        "model_share",
+    ):
         return load_config
     kwargs = (
         # Route the draft to the daemon's draft group.
@@ -64,7 +67,8 @@ def get_draft_load_config(vllm_config: VllmConfig) -> LoadConfig:
                 "is_draft": True,
             }
         }
-        if is_draft_model_cacheable(speculative_config)
+        if load_config.load_format == "ipc_cache"
+        and is_draft_model_cacheable(speculative_config)
         # No daemon draft group for this method; load from disk instead of
         # hitting the target daemon with a mismatching fingerprint.
         else {"load_format": "auto", "model_loader_extra_config": {}}
@@ -89,6 +93,7 @@ def initialize_model(
     from vllm.model_executor.models.expert_substitution import (
         as_expert_substitution_model,
     )
+    from vllm.model_executor.models.utils import build_target_embed_for_drafter
 
     model_class = as_expert_substitution_model(model_class, model_config)
 
@@ -101,6 +106,7 @@ def initialize_model(
         # new-style model class
         with set_current_vllm_config(vllm_config, check_compile=True, prefix=prefix):
             model = model_class(vllm_config=vllm_config, prefix=prefix)
+            build_target_embed_for_drafter(model, vllm_config, prefix)
             record_metadata_for_reloading(model)
             return model
 
