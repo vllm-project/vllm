@@ -468,30 +468,27 @@ class BaseMultiModalReceiverCache(
             for feature in mm_features
             if not feature.skip_mm_cache
         ]
-        # Replay P0's cache access order. P0 serves every hit in this
-        # request first, then walks the misses in request order; a repeated
-        # miss reads its data=None copy right after the copy that inserted
-        # it. An insert can evict any entry and a request can exceed the
-        # cache, so reading any other way can land a read after its key was
-        # already evicted.
-        sent = {
-            cache_key
+        # Read request-local hits before inserts so an insert cannot evict
+        # an unread hit. For keys carrying a payload, preserve feature order
+        # and defer only copies seen before that payload.
+        request_payloads = {
+            cache_key: feature.data
             for cache_key, feature in cached_features
             if feature.data is not None
         }
-        ordered = [item for item in cached_features if item[0] not in sent]
-        served = set[str]()
+        ordered = [item for item in cached_features if item[0] not in request_payloads]
+        payload_processed = set[str]()
         deferred = dict[str, list[tuple[str, MultiModalFeatureSpec]]]()
         for item in cached_features:
             cache_key, feature = item
-            if cache_key not in sent:
+            if cache_key not in request_payloads:
                 continue
-            if feature.data is None and cache_key not in served:
+            if feature.data is None and cache_key not in payload_processed:
                 deferred.setdefault(cache_key, []).append(item)
                 continue
             ordered.append(item)
             if feature.data is not None:
-                served.add(cache_key)
+                payload_processed.add(cache_key)
                 ordered.extend(deferred.pop(cache_key, ()))
 
         missing_mm_hashes: list[str] = []
@@ -500,15 +497,12 @@ class BaseMultiModalReceiverCache(
         # after the request's other inserts already evicted its key. The
         # payload is still in this request, so serve the copy from it rather
         # than report drift that does not exist.
-        payloads = dict[str, MultiModalKwargsItem]()
         for cache_key, feature in ordered:
             payload = feature.data
             try:
                 feature.data = self.get_and_update_item(payload, cache_key)
-                if payload is not None:
-                    payloads[cache_key] = feature.data
             except MultiModalCacheMissError as e:
-                request_payload = payloads.get(cache_key)
+                request_payload = request_payloads.get(cache_key)
                 if payload is None and request_payload is not None:
                     feature.data = request_payload
                     continue

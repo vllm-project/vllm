@@ -1564,6 +1564,47 @@ def test_sender_serves_hits_before_inserting_misses():
     assert sender.is_cached(hashes[:-1]) == [True] * (len(hashes) - 1)
 
 
+def test_sender_preserves_interleaved_hit_and_miss_results():
+    """Interleaved hits and misses keep per-item kwargs and prompt updates."""
+    item_bytes = MiB_bytes
+    hashes = ["B", "A", "C", "D", "G", "E", "F", "A"]
+    items = {
+        h: MultiModalKwargsItem.dummy(nbytes=item_bytes) for h in dict.fromkeys(hashes)
+    }
+    prompt_updates = {
+        h: PromptInsertion("image", [idx], [idx]) for idx, h in enumerate(items)
+    }
+    sender = LruKeyReplicatedSenderCache(
+        _StubModelConfig(mm_processor_cache_gb=5 * item_bytes / GiB_bytes)
+    )
+    for mm_hash in ("A", "G"):
+        sender.get_and_update_item(
+            (items[mm_hash], [prompt_updates[mm_hash].resolve(0)]), mm_hash
+        )
+
+    is_cached = sender.is_cached(hashes)
+    missing_hashes = [h for h, hit in zip(hashes, is_cached) if not hit]
+    ctx = build_model_context("llava-hf/llava-onevision-qwen2-0.5b-ov-hf")
+    processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
+    kwargs, updates = processor._merge_mm_kwargs(
+        sender,
+        mm_hashes={"image": hashes},
+        mm_is_cached={"image": is_cached},
+        mm_missing_kwargs=MultiModalKwargsItems(
+            {"image": [items[h] for h in missing_hashes]}
+        ),
+        mm_missing_prompt_updates={
+            "image": [[prompt_updates[h].resolve(0)] for h in missing_hashes]
+        },
+    )
+
+    expected_kwargs = [None if hit else items[h] for h, hit in zip(hashes, is_cached)]
+    assert all(got is want for got, want in zip(kwargs["image"], expected_kwargs))
+    assert updates["image"] == [
+        [prompt_updates[h].resolve(item_idx)] for item_idx, h in enumerate(hashes)
+    ]
+
+
 def test_receiver_serves_hit_before_request_inserts():
     """P1 reads a cached key before the request inserts any of its misses."""
     item_bytes = MiB_bytes

@@ -1694,28 +1694,6 @@ class BaseMultiModalProcessor(ABC, Generic[_I]):
             for item_hash in hashes:
                 cache.touch_sender_cache_item(item_hash)
 
-        mm_items: list[tuple[bool, str, str, int, MultiModalProcessorCacheInItem]] = []
-        for modality, hashes in mm_hashes.items():
-            missing_items = zip(
-                mm_missing_kwargs.get(modality, []),
-                mm_missing_prompt_updates.get(modality, []),
-            )
-            for item_idx, item_hash in enumerate(hashes):
-                if mm_is_cached[modality][item_idx]:
-                    item = cached_items.get(item_hash)
-                    is_miss = False
-                else:
-                    item = next(missing_items)
-                    is_miss = True
-                mm_items.append((is_miss, item_hash, modality, item_idx, item))
-
-        # Serve the hits before inserting the misses. A request can be larger
-        # than the cache, and an insert may evict any entry -- including one
-        # this request was promised as a hit but has not read yet. Reads going
-        # first removes that window without changing the order in which the
-        # request's misses are cached.
-        mm_items.sort(key=lambda mm_item: mm_item[0])
-
         merged_kwargs: dict[str, list[MultiModalKwargsItem | None]] = {
             modality: [None] * len(hashes)
             for modality, hashes in mm_hashes.items()
@@ -1726,14 +1704,43 @@ class BaseMultiModalProcessor(ABC, Generic[_I]):
             for modality, hashes in mm_hashes.items()
             if hashes
         }
-        for _, item_hash, modality, item_idx, item in mm_items:
-            kwargs, updates = cache.get_and_update_item(item, item_hash)
 
+        def merge_item(
+            modality: str,
+            item_idx: int,
+            item_hash: str,
+            item: "MultiModalProcessorCacheInItem",
+        ) -> None:
+            kwargs, updates = cache.get_and_update_item(item, item_hash)
             merged_kwargs[modality][item_idx] = kwargs
             merged_prompt_updates[modality][item_idx] = [
                 self._recompute_cached_prompt_update(update, item_idx)
                 for update in updates
             ]
+
+        # Serve the hits before inserting the misses. A request can be larger
+        # than the cache, and an insert may evict any entry -- including one
+        # this request was promised as a hit but has not read yet. Reading hits
+        # first removes that window without changing the order in which the
+        # request's misses are cached.
+        for modality, hashes in mm_hashes.items():
+            for item_idx, item_hash in enumerate(hashes):
+                if mm_is_cached[modality][item_idx]:
+                    merge_item(
+                        modality,
+                        item_idx,
+                        item_hash,
+                        cached_items.get(item_hash),
+                    )
+
+        for modality, hashes in mm_hashes.items():
+            missing_items = zip(
+                mm_missing_kwargs.get(modality, []),
+                mm_missing_prompt_updates.get(modality, []),
+            )
+            for item_idx, item_hash in enumerate(hashes):
+                if not mm_is_cached[modality][item_idx]:
+                    merge_item(modality, item_idx, item_hash, next(missing_items))
 
         mm_kwargs = MultiModalKwargsItems(merged_kwargs)
         mm_prompt_updates = dict(merged_prompt_updates)
