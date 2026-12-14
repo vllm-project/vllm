@@ -1434,6 +1434,7 @@ def _create_connector_spec(**extra_config: Any) -> OffloadingSpec:
         kv_role="kv_both",
         kv_connector_extra_config=extra_config,
     )
+    config.cache_config.kv_identity = "test"
     connector = OffloadingConnector(
         config, KVConnectorRole.WORKER, _make_kv_cache_config()
     )
