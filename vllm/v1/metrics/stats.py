@@ -222,6 +222,25 @@ KV_FETCH_STAGES = (
     KV_FETCH_COMPLETED_WAITING,
 )
 
+DEFERRED_BLOCKED = "blocked"
+DEFERRED_STALE_OUTPUT = "stale_output"
+DEFERRED_LORA = "lora"
+DEFERRED_KV_CONNECTOR = "kv_connector"
+DEFERRED_KV_TRANSFER = "kv_transfer"
+DEFERRED_ENCODER_TRANSFER = "encoder_transfer"
+DEFERRED_NO_SCHEDULABLE_TOKENS = "no_schedulable_tokens"
+DEFERRED_SAME_STEP_CACHE_HIT = "same_step_cache_hit"
+DEFERRED_REASONS = (
+    DEFERRED_BLOCKED,
+    DEFERRED_STALE_OUTPUT,
+    DEFERRED_LORA,
+    DEFERRED_KV_CONNECTOR,
+    DEFERRED_KV_TRANSFER,
+    DEFERRED_ENCODER_TRANSFER,
+    DEFERRED_NO_SCHEDULABLE_TOKENS,
+    DEFERRED_SAME_STEP_CACHE_HIT,
+)
+
 
 @dataclass(slots=True)
 class SchedulerStats:
@@ -234,6 +253,8 @@ class SchedulerStats:
     num_skipped_waiting_reqs: int = 0
     # requests preempted since the previous stats, counted at preemption time
     num_preempted_reqs: int = 0
+    # the same population as num_skipped_waiting_reqs, split by DEFERRED_REASONS
+    num_deferred_reqs_by_reason: dict[str, int] = field(default_factory=dict)
 
     num_kv_fetch_reqs_by_stage: dict[str, int] = field(default_factory=dict)
 

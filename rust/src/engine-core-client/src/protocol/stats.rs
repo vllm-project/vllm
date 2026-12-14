@@ -5,11 +5,11 @@ use serde::{Deserialize, Serialize};
 // The parts of `SchedulerStats` that only metrics read are defined next to
 // the metric families they feed.
 pub use vllm_metrics::{
-    BaseCacheStats, CachedTokensBySource, CudagraphStats, DebugPerfStats, Hf3fsStats,
-    HiSparseStats, KvCacheEvictionEvent, KvConnectorStats, KvFetchReqsByStage, MooncakeRecord,
-    MooncakeStats, MooncakeTransferStats, MultiConnectorStats, NixlStats, OffloadingSample,
-    OffloadingStats, PerfStats, PrefixCacheStats, SimpleCpuOffloadData, SimpleCpuOffloadStats,
-    SpecDecodingStats, UmbpOperationCounts, UmbpStats,
+    BaseCacheStats, CachedTokensBySource, CudagraphStats, DebugPerfStats, DeferredReqsByReason,
+    Hf3fsStats, HiSparseStats, KvCacheEvictionEvent, KvConnectorStats, KvFetchReqsByStage,
+    MooncakeRecord, MooncakeStats, MooncakeTransferStats, MultiConnectorStats, NixlStats,
+    OffloadingSample, OffloadingStats, PerfStats, PrefixCacheStats, SimpleCpuOffloadData,
+    SimpleCpuOffloadStats, SpecDecodingStats, UmbpOperationCounts, UmbpStats,
 };
 
 use super::OpaqueValue;
@@ -101,6 +101,9 @@ pub struct SchedulerStats {
     /// Requests preempted since the previous stats, counted at preemption time.
     #[serde(default)]
     pub num_preempted_reqs: u64,
+    /// The same population as `num_skipped_waiting_reqs`, by deferring constraint.
+    #[serde(default)]
+    pub num_deferred_reqs_by_reason: DeferredReqsByReason,
     /// Waiting requests with an async KV load, by load stage.
     #[serde(default)]
     pub num_kv_fetch_reqs_by_stage: KvFetchReqsByStage,
@@ -139,7 +142,10 @@ pub struct SchedulerStats {
 
 #[cfg(test)]
 mod tests {
-    use super::{KvFetchReqsByStage, QueuedWorkload, SchedulerIterationDetails, SchedulerStats};
+    use super::{
+        DeferredReqsByReason, KvFetchReqsByStage, QueuedWorkload, SchedulerIterationDetails,
+        SchedulerStats,
+    };
 
     #[test]
     fn scheduler_stats_kv_fetch_reqs_by_stage_defaults_and_decodes() {
@@ -166,6 +172,36 @@ mod tests {
         let wire = rmp_serde::to_vec_named(&payload).unwrap();
         let stats: SchedulerStats = rmp_serde::from_slice(&wire).unwrap();
         assert_eq!(stats.num_kv_fetch_reqs_by_stage.counts(), [3, 1, 0]);
+    }
+
+    #[test]
+    fn scheduler_stats_deferred_reqs_by_reason_defaults_and_decodes() {
+        let mut payload = serde_json::json!({
+            "num_running_reqs": 1, "num_waiting_reqs": 2,
+            "step_counter": 0, "current_wave": 0, "kv_cache_usage": 0.5,
+            "prefix_cache_stats": {
+                "reset": false, "requests": 0, "queries": 0, "hits": 0,
+                "preempted_requests": 0, "preempted_queries": 0, "preempted_hits": 0
+            },
+            "kv_cache_eviction_events": []
+        });
+
+        // Engines that predate the breakdown omit the field entirely.
+        let wire = rmp_serde::to_vec_named(&payload).unwrap();
+        let stats: SchedulerStats = rmp_serde::from_slice(&wire).unwrap();
+        assert_eq!(
+            stats.num_deferred_reqs_by_reason,
+            DeferredReqsByReason::default()
+        );
+
+        payload["num_deferred_reqs_by_reason"] =
+            serde_json::json!({"lora": 2, "kv_transfer": 1, "same_step_cache_hit": 4});
+        let wire = rmp_serde::to_vec_named(&payload).unwrap();
+        let stats: SchedulerStats = rmp_serde::from_slice(&wire).unwrap();
+        assert_eq!(
+            stats.num_deferred_reqs_by_reason.counts(),
+            [0, 0, 2, 0, 1, 0, 0, 4]
+        );
     }
 
     #[test]
