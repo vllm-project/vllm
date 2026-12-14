@@ -316,8 +316,6 @@ def test_swa_offload_window_covers_unaligned_hit(
                 )
                 for i, group in enumerate(groups)
             ),
-            # Common grid of the 256/64/8 block sizes above.
-            cache=SimpleNamespace(scheduler_block_size=256),
         ),
         tokens_per_block=(256, 64, 8),
         tokens_per_hash=8,
@@ -334,8 +332,11 @@ def test_swa_offload_window_covers_unaligned_hit(
     config = SimpleNamespace(
         num_hash_lookahead_tokens=0,
         speculative_config=None,
+        kv_transfer_config=None,
         cache_config=SimpleNamespace(
-            enable_prefix_caching=True, prefix_cache_retention_interval=None
+            enable_prefix_caching=True,
+            prefix_cache_retention_interval=None,
+            prefix_match_unit=None,
         ),
         parallel_config=SimpleNamespace(world_size=1, decode_context_parallel_size=1),
     )

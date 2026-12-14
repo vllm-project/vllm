@@ -12,7 +12,10 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.events import (
 )
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
-from vllm.v1.core.kv_cache_utils import is_mamba_prefix_caching_group
+from vllm.v1.core.kv_cache_utils import (
+    is_mamba_prefix_caching_group,
+    resolve_kv_cache_block_sizes,
+)
 from vllm.v1.core.single_type_kv_cache_manager import (
     SingleTypeKVCacheManager,
     SlidingWindowManager,
@@ -171,10 +174,10 @@ class SchedulerOffloadConfig(NamedTuple):
                 alignment_tokens = max(all_tokens_per_chunk)
 
         retention_interval = vllm_config.cache_config.prefix_cache_retention_interval
-        # Same common grid Core rounds the retained decode state to; resolved
-        # once by `build_offloading_config`.
-        scheduler_block_size = spec.config.cache.scheduler_block_size
-        assert scheduler_block_size > 0, "scheduler block size not resolved"
+        # Same common grid Core rounds the retained decode state to.
+        scheduler_block_size, _ = resolve_kv_cache_block_sizes(
+            kv_cache_config, vllm_config
+        )
 
         kv_group_configs_list: list[GroupOffloadConfig] = []
         for group in spec.config.groups:

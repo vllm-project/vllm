@@ -95,9 +95,7 @@ def build_offloading_config(
         resolve_dcp_kv_block_size(group, parallel_config.decode_context_parallel_size)
         for _, group in selected_groups
     )
-    scheduler_block_size, tokens_per_hash = resolve_kv_cache_block_sizes(
-        kv_cache_config, vllm_config
-    )
+    _, tokens_per_hash = resolve_kv_cache_block_sizes(kv_cache_config, vllm_config)
     for tokens_per_block in group_tokens_per_block:
         assert tokens_per_block % tokens_per_hash == 0, (
             f"tokens_per_block={tokens_per_block} not divisible by "
@@ -296,7 +294,6 @@ def build_offloading_config(
         cache=OffloadingCacheConfig(
             tokens_per_hash=tokens_per_hash,
             blocks_per_chunk=blocks_per_chunk,
-            scheduler_block_size=scheduler_block_size,
         ),
         parallel=OffloadingParallelConfig(
             rank=parallel_config.rank,
