@@ -683,10 +683,10 @@ class EmbedIOProcessor(PoolingIOProcessor):
                 head = token_ids[: num_lead + num_prefix]
                 tail = token_ids[len(token_ids) - num_tail :]
                 room = max_length - len(head) - len(tail)
-                if room <= 0:
+                if room < 0:
                     return None
                 body = token_ids[len(head) : len(token_ids) - num_tail]
-                token_ids = head + body[-room:] + tail
+                token_ids = head + body[len(body) - room :] + tail
             all_token_ids.append(token_ids)
         return all_token_ids
 

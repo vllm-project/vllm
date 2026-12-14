@@ -341,3 +341,28 @@ def test_truncate_start_keeps_input_type_prefix(
         r_query["embeddings"]["float"][0], r_plain["embeddings"]["float"][0]
     )
     assert cos < 0.99, f"input_type prompt was truncated away (cosine {cos})"
+
+
+def test_truncate_start_keeps_input_type_prefix_exact_fit(
+    server: RemoteOpenAIServer, model_name: str
+):
+    """When `max_tokens` fits only the special tokens and the input_type prompt,
+    START keeps them and no user text, so it matches END."""
+    if model_name != "Snowflake/snowflake-arctic-embed-m-v1.5":
+        pytest.skip("Model has no input_type prompts")
+
+    # [CLS] + "Represent this sentence for searching relevant passages: " + [SEP]
+    body = {
+        "model": model_name,
+        "texts": [" ".join(f"word{i}" for i in range(50))],
+        "embedding_types": ["float"],
+        "input_type": "query",
+        "max_tokens": 10,
+    }
+    r_start = _cohere_embed_raw(server, body | {"truncate": "START"}).json()
+    r_end = _cohere_embed_raw(server, body | {"truncate": "END"}).json()
+
+    cos = _cosine_sim(
+        r_start["embeddings"]["float"][0], r_end["embeddings"]["float"][0]
+    )
+    assert cos > 0.9999, f"input_type prompt was truncated away (cosine {cos})"
