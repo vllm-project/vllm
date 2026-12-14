@@ -22,10 +22,10 @@ use vllm_text::backend::hf::{HfOverrides, HfToken, ModelSource};
 use crate::lora::{LoraModelResolution, check_lora_module};
 use crate::model_names::ServedModelNames;
 use crate::state::AppState;
+use crate::tls::ServerTls;
 use crate::{
     HttpListenerMode, LoraModulePath, ReasoningEffort, TlsConfig,
     listener::{Listener, MaybeTlsListener},
-    tls,
 };
 
 /// Configuration for the engine-free text rendering server.
@@ -279,10 +279,10 @@ pub async fn serve_render(
     shutdown: CancellationToken,
 ) -> Result<()> {
     config.validate(&registry).context("invalid render server configuration")?;
-    let tls_config = config
+    let server_tls = config
         .tls
         .as_ref()
-        .map(tls::build_server_config)
+        .map(|tls| ServerTls::build(tls, false))
         .transpose()
         .context("invalid TLS configuration")?;
     let state = tokio::select! {
@@ -297,13 +297,13 @@ pub async fn serve_render(
         .await
         .with_context(|| format!("failed to bind {}:{}", config.host, config.port))?;
     let address = listener.local_addr_display()?;
-    let scheme = if tls_config.is_some() {
+    let scheme = if server_tls.is_some() {
         "https"
     } else {
         "http"
     };
-    let listener = match tls_config {
-        Some(context) => MaybeTlsListener::tls(listener, context),
+    let listener = match &server_tls {
+        Some(tls) => MaybeTlsListener::tls(listener, tls.http.clone()),
         None => MaybeTlsListener::plain(listener),
     };
     info!(

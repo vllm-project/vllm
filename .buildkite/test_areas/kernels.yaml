@@ -960,6 +960,8 @@ steps:
   - vllm/model_executor/layers/fusion/
   - vllm/model_executor/kernels/linear/nvfp4/
   - vllm/model_executor/kernels/linear/mxfp8/flashinfer.py
+  - vllm/model_executor/kernels/linear/fp8/flashinfer.py
+  - vllm/model_executor/kernels/linear/cute_dsl/
   - vllm/model_executor/layers/fused_moe/experts/cutlass_moe.py
   - vllm/model_executor/layers/fused_moe/experts/flashinfer_cutedsl_batched_moe.py
   - vllm/model_executor/layers/fused_moe/experts/flashinfer_cutlass_moe.py
