@@ -3026,8 +3026,13 @@ class LookupKeyClient:
     def _request(self, frames: Sequence[bytes], deadline: float) -> bytes:
         self._wait_for_socket(zmq.POLLOUT, deadline)
         self.socket.send_multipart(frames, copy=False, flags=zmq.NOBLOCK)
-        self._wait_for_socket(zmq.POLLIN, deadline)
-        return self.socket.recv(flags=zmq.NOBLOCK)
+        while True:
+            self._wait_for_socket(zmq.POLLIN, deadline)
+            try:
+                return self.socket.recv(flags=zmq.NOBLOCK)
+            except zmq.Again:
+                # REQ_CORRELATE can discard a late reply after POLLIN.
+                continue
 
     def _lookup(
         self, num_tokens: int, block_hashes: list[BlockHash], deadline: float
