@@ -83,6 +83,7 @@ def granite_config() -> ParserEngineConfig:
         tool_call_body_array=True,
         stream_arg_deltas=True,
         arg_value_extender=_granite_arg_value_extender,
+        arg_member_key="arguments",
     )
 
 

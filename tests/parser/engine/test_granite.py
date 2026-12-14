@@ -22,7 +22,6 @@ from vllm.parser.granite import (
     _granite_arg_value_extender,
     granite_config,
 )
-from vllm.parser.utils import scan_json_value_extender
 
 TOOL_TOKEN = "<|tool_call|>"
 TOOL_STRING = "<tool_call>"
@@ -186,7 +185,9 @@ class TestArgValueExtender:
     def _make_parser(mock_tokenizer, *, use_extender: bool) -> GraniteParser:
         config = granite_config()
         if not use_extender:
-            config = dataclasses.replace(config, arg_value_extender=None)
+            config = dataclasses.replace(
+                config, arg_value_extender=None, arg_member_key=None
+            )
         return GraniteParser(mock_tokenizer, parser_engine_config=config)
 
     @pytest.mark.parametrize(
@@ -199,9 +200,7 @@ class TestArgValueExtender:
             '{"name": "fn", "arguments": {"k": "v", "k2',
             '{"name": "fn", "arguments": {"k": {"a": "b"}, "k2',
             '{"name": "fn", "arguments": {"k": ',
-            '{"name": "fn", "arguments": {"k": 12',
             '{"name": "fn", "arguments": {"k": "v"}}',
-            '{"name": "fn", "arguments": [1',
         ],
         ids=[
             "empty",
@@ -211,42 +210,44 @@ class TestArgValueExtender:
             "open_second_key_after_string",
             "open_second_key_after_nested_object",
             "after_colon_before_value",
-            "numeric_value",
             "closed_arguments_object",
-            "non_object_arguments",
         ],
     )
-    def test_returns_none_outside_open_value_string(self, raw_args):
+    def test_returns_none_unless_value_is_open(self, raw_args):
         assert _granite_arg_value_extender(raw_args) is None
 
+    def test_non_object_arguments_rejected(self):
+        with pytest.raises(ValueError, match="JSON object"):
+            _granite_arg_value_extender('{"name": "fn", "arguments": [1')
+
     @pytest.mark.parametrize(
-        "raw_args",
+        ("raw_args", "deltas"),
         [
-            '{"name": "fn", "arguments": {"k": {"nested": "v',
-            '{"name": "fn", "arguments": {"k": ["v',
+            (
+                '{"name": "fn", "arguments": {"k": {"nested": "v',
+                [("more", "more"), ('end"', 'end"'), ("}", None)],
+            ),
+            (
+                '{"name": "fn", "arguments": {"k": ["v',
+                [("more", "more"), ('end"', 'end"'), ("]", None)],
+            ),
         ],
         ids=["nested_object", "nested_array"],
     )
-    def test_extends_open_nested_string_value(self, raw_args):
+    def test_extends_open_nested_value_until_container_closes(self, raw_args, deltas):
         nested_ext = _granite_arg_value_extender(raw_args)
         assert nested_ext is not None
-        assert nested_ext("more") == "more"
-        assert nested_ext('end"') is None
+        for delta, expected in deltas:
+            assert nested_ext(delta) == expected
 
     def test_extends_open_top_level_string_value_and_escapes(self):
-        ext = _granite_arg_value_extender(
-            '{"name": "fn", "arguments": {"code": "hello '
-        )
+        ext = _granite_arg_value_extender('{"name": "fn", "arguments": {"code": "hello')
         assert ext is not None
-        assert ext("world") == "world"
+        assert ext(" world") == " world"
         assert ext('\\"escaped\\"') == '\\"escaped\\"'
         assert ext("trail\\") == "trail\\"
         assert ext('"still_escaped') == '"still_escaped'
         assert ext('done"') is None
-
-    def test_scan_json_value_extender_rejects_non_object_start(self):
-        assert scan_json_value_extender("") is None
-        assert scan_json_value_extender('["x', 0) is None
 
     @pytest.mark.parametrize("nested", [False, True], ids=["top_level", "nested"])
     def test_long_string_arg_calls_converter_constantly(
@@ -284,7 +285,7 @@ class TestArgValueExtender:
             p = GraniteParser(
                 mock_tokenizer,
                 parser_engine_config=dataclasses.replace(
-                    base, arg_converter=counting_converter
+                    base, arg_converter=counting_converter, arg_member_key=None
                 ),
             )
             results = _stream(p, mock_request, text, chunk_size=1)
