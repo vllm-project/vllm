@@ -7,28 +7,46 @@ Only models in READ_STRATEGIES are currently supported.
 
 import asyncio
 import hashlib
+import itertools
 import json
 import math
 import random
 import time
 from abc import ABC, abstractmethod
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
-from functools import cached_property, partial
-from typing import Any, ClassVar, TypeVar
+from functools import cache, cached_property, partial
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, ClassVar, TypeVar
 
 import numpy as np
+import regex as re
 import torch
 from PIL import Image
+from transformers import TokenizersBackend
+from transformers.utils import cached_file
 
 import vllm.envs as envs
 from vllm.config import ModelConfig
 from vllm.engine.protocol import EngineClient
 from vllm.entrypoints.generate.label_reads import next_token_label_reads
 from vllm.entrypoints.serve.engine.protocol import OpenAIBaseModel
+from vllm.exceptions import GenerationError, VLLMValidationError
 from vllm.inputs import EngineInput, MultiModalInput, TokensPrompt, tokens_input
 from vllm.logger import init_logger
 from vllm.lora.request import LoRARequest
+from vllm.model_executor.models.nemotron_packed_layout import (
+    ATTENTION_LAYOUT,
+    MAX_KEY_ROWS,
+    NO_QUESTIONS,
+    OWN_QUESTION,
+    SEGMENT_LENGTHS,
+    STATE_END_TOKEN_ID,
+    attention_layout,
+    cannot_pack,
+    key_rows,
+    state_end_token_id,
+)
 from vllm.multimodal.media import (
     MEDIA_CONNECTOR_REGISTRY,
     ImageMediaIO,
@@ -44,10 +62,12 @@ from vllm.renderers.online_renderer import OnlineRenderer
 from vllm.sampling_params import MAX_LOGPROB_TOKEN_IDS, SamplingParams
 from vllm.tasks import SupportedTask
 from vllm.tokenizers import TokenizerLike
+from vllm.utils.async_utils import make_async
 from vllm.utils.math_utils import round_up
 from vllm.v1.core.sched.prefix_lm_scheduler import PREFIX_LM_LEN, prefix_lm_salt
 
 from . import slot_prompt
+from .kanana_images import kanana_fit_image
 from .question_types import (
     LABELS,
     QUESTION_TYPES,
@@ -57,6 +77,9 @@ from .question_types import (
 )
 
 _M = TypeVar("_M")
+
+if TYPE_CHECKING:
+    from transformers.decision import Question as CheckpointQuestion
 
 logger = init_logger(__name__)
 
@@ -171,6 +194,13 @@ class ReadStrategy(ABC):
         """The engine requests a decision takes."""
         return len(questions)
 
+    def check_read_kwargs(self, read_kwargs: dict[str, Any]) -> None:
+        """Refuse a request's `read_kwargs`. A strategy that takes some
+        overrides this, and its `read` takes them as `read_kwargs`."""
+        raise StructuredDecisionError(
+            f"read_kwargs: this model takes none, got {sorted(read_kwargs)}"
+        )
+
     async def read_joint(
         self,
         questions: list[Question],
@@ -184,6 +214,7 @@ class ReadStrategy(ABC):
         cache_salt: str | None = None,
         trace_headers: Mapping[str, str] | None = None,
         media: Mapping[str, Sequence[str]] | None = None,
+        data_parallel_rank: int | None = None,
     ) -> list[QuestionRead]:
         """Like read, with questions sharing canvases. Only if joint_reads."""
         raise NotImplementedError
@@ -202,6 +233,7 @@ class ReadStrategy(ABC):
         cache_salt: str | None = None,
         trace_headers: Mapping[str, str] | None = None,
         media: Mapping[str, Sequence[str]] | None = None,
+        data_parallel_rank: int | None = None,
     ) -> list[QuestionRead]:
         """One read per question, in order."""
 
@@ -379,6 +411,7 @@ class NextTokenStrategy(ReadStrategy):
         priority: int,
         cache_salt: str | None,
         trace_headers: Mapping[str, str] | None,
+        data_parallel_rank: int | None,
         extra_args: dict[str, Any] | None = None,
     ) -> None:
         """Prefill the tokens every question starts with, before the reads.
@@ -405,6 +438,7 @@ class NextTokenStrategy(ReadStrategy):
             lora_request=lora_request,
             trace_headers=trace_headers,
             priority=priority,
+            data_parallel_rank=data_parallel_rank,
         )
         async for _ in generator:
             pass
@@ -471,6 +505,7 @@ class NextTokenStrategy(ReadStrategy):
         cache_salt: str | None = None,
         trace_headers: Mapping[str, str] | None = None,
         media: Mapping[str, Sequence[str]] | None = None,
+        data_parallel_rank: int | None = None,
     ) -> list[QuestionRead]:
         ctx = self.context
         read_request = self._read_request(chat_template_kwargs, cache_salt)
@@ -496,6 +531,7 @@ class NextTokenStrategy(ReadStrategy):
             priority=priority,
             cache_salt=cache_salt,
             trace_headers=trace_headers,
+            data_parallel_rank=data_parallel_rank,
         )
         label_reads = await next_token_label_reads(
             ctx.engine_client,
@@ -505,6 +541,7 @@ class NextTokenStrategy(ReadStrategy):
             lora_request=lora_request,
             trace_headers=trace_headers,
             priority=priority,
+            data_parallel_rank=data_parallel_rank,
         )
 
         return [
@@ -671,6 +708,7 @@ class DiffusionGemmaCanvasStrategy(NextTokenStrategy):
         cache_salt: str | None = None,
         trace_headers: Mapping[str, str] | None = None,
         media: Mapping[str, Sequence[str]] | None = None,
+        data_parallel_rank: int | None = None,
     ) -> list[QuestionRead]:
         read_request = self._read_request(chat_template_kwargs, cache_salt)
         image_parts = await self._image_parts((media or {}).get("image", ()))
@@ -699,6 +737,7 @@ class DiffusionGemmaCanvasStrategy(NextTokenStrategy):
             lora_request=lora_request,
             trace_headers=trace_headers,
             priority=priority,
+            data_parallel_rank=data_parallel_rank,
             slots=slots,
         )
 
@@ -1083,6 +1122,7 @@ class JointSchemaStrategy(ReadStrategy):
         cache_salt: str | None = None,
         trace_headers: Mapping[str, str] | None = None,
         media: Mapping[str, Sequence[str]] | None = None,
+        data_parallel_rank: int | None = None,
     ) -> list[QuestionRead]:
         if instructions:
             raise StructuredDecisionError(
@@ -1371,6 +1411,7 @@ class D3Strategy(ReadStrategy):
         cache_salt: str | None = None,
         trace_headers: Mapping[str, str] | None = None,
         media: Mapping[str, Sequence[str]] | None = None,
+        data_parallel_rank: int | None = None,
     ) -> list[QuestionRead]:
         if instructions:
             raise StructuredDecisionError(
@@ -1448,6 +1489,587 @@ class D3Strategy(ReadStrategy):
                     output_tokens=0,
                 )
             )
+        return reads
+
+
+def _nemotron_dumps(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False, allow_nan=False)
+
+
+class NemotronDecisionPrompt:
+    """The checkpoint's prompt of each question, which ends in the mask token.
+    With a state-end token, the prompts of a request are equal through it."""
+
+    NOUL_OPTIONS = ["false", "true"]
+    NOUL_MEANINGS = {
+        "false": "No, the condition does not hold.",
+        "true": "Yes, the condition holds.",
+    }
+    _STATE_END_ERROR = (
+        "The state-end token has to close the state once in every prompt, "
+        "so decision_template.jinja must not write it"
+    )
+    #: The text one tokenizer call encodes, or one prompt.
+    BATCH_CHARS = 1 << 20
+    #: A JSON string, and an escape inside one.
+    _STRING = re.compile(r'"([^"\\]*(?:\\.[^"\\]*)*)"', re.S)
+    _ESCAPE = re.compile(r"\\(?:u[0-9a-fA-F]{4}|.)", re.S)
+
+    def __init__(self, model_config: ModelConfig, tokenizer: TokenizerLike):
+        hf_config = model_config.hf_config
+        location = {
+            "revision": getattr(hf_config, "_commit_hash", None)
+            or model_config.revision,
+            "token": model_config.hf_token,
+        }
+
+        def read(name: str) -> str:
+            path = cached_file(model_config.model, name, **location)
+            return Path(path).read_text()
+
+        # Transformers has these from 5.23.0.
+        from transformers.decision import Question as CheckpointQuestion
+        from transformers.decision import label_token_ids
+
+        self._checkpoint_question = CheckpointQuestion
+        config = json.loads(read("decision.json"))
+        if config["noul_options"] != self.NOUL_OPTIONS:
+            raise ValueError("NemotronForDecision codes false before true")
+        self.template = read("decision_template.jinja")
+        self.tokenizer = tokenizer
+        self.mask_token_id: int = hf_config.mask_token_id
+        #: The token that closes the state, and its id; None without one.
+        self.state_end = self._state_end_token(hf_config)
+        self.max_questions: int = config["max_questions"]
+        self.max_input_tokens: int = config["max_input_tokens"]
+        self.temperature: dict[str, float] = config.get("temperature", {})
+        # A read returns the logprobs of at most MAX_LOGPROB_TOKEN_IDS codes.
+        self.labels: dict[str, list[str]] = {
+            kind: labels[:MAX_LOGPROB_TOKEN_IDS]
+            for kind, labels in config["labels"].items()
+        }
+        self.codes = {
+            kind: label_token_ids(tokenizer, tuple(labels))
+            for kind, labels in self.labels.items()
+        }
+        # The added tokens and private-use markers `sanitize_control_tokens`
+        # takes out of the user's text.
+        added = sorted(tokenizer.get_added_vocab(), key=len, reverse=True)
+        self.controls = re.compile("|".join(map(re.escape, added)) or "(?!)")
+        self.markers = re.compile("[\U000f0000-\U000ffffd]")
+        # As much of a text as an added token that ends in the next text takes.
+        self.overlap = max(map(len, added), default=1) - 1
+        self.split_state = False
+        if self.state_end:
+            token, token_id = self.state_end
+            reason = None
+            if not isinstance(tokenizer, TokenizersBackend):
+                reason = "the tokenizer does not expose added-token matching rules"
+            else:
+                separator = tokenizer.added_tokens_decoder[token_id]
+                if (
+                    separator.normalized
+                    or separator.single_word
+                    or separator.lstrip
+                    or separator.rstrip
+                ):
+                    reason = "the separator uses normalization or contextual matching"
+                elif any(token in t and t != token for t in added):
+                    reason = "another added token contains the separator"
+            self.split_state = reason is None
+            if reason:
+                logger.debug("Decision state tokenization reuse disabled: %s", reason)
+            # Refuse a template that writes the state-end token itself.
+            probe = self._checkpoint_question(
+                "",
+                "noul",
+                "",
+                self.NOUL_OPTIONS,
+                self.labels["noul"][:2],
+                list(self.NOUL_MEANINGS.values()),
+            )
+            self._closed_state_token_ids("null", [probe])
+
+    def _state_end_token(self, hf_config: Any) -> tuple[str, int] | None:
+        """The token the prompt writes right after the state value, and its id."""
+        token_id = state_end_token_id(hf_config)
+        if token_id is None:
+            return None
+        tokens = {i: token for token, i in self.tokenizer.get_added_vocab().items()}
+        if token_id not in tokens or token_id == self.mask_token_id:
+            raise ValueError(
+                f"{STATE_END_TOKEN_ID} {token_id} has to be an added token of the "
+                "checkpoint's tokenizer, and not its mask token"
+            )
+        return tokens[token_id], token_id
+
+    def _plain(self, text: str) -> str:
+        """JSON text of the same value in which no string holds an added
+        token: each one's first character is written as a \\uXXXX escape."""
+        if self.controls.search(text) is None:
+            return text
+        return self._STRING.sub(lambda m: f'"{self._plain_string(m.group(1))}"', text)
+
+    def _plain_string(self, text: str) -> str:
+        while True:
+            # An added token that starts inside an escape stays as it is.
+            escapes = self._ESCAPE.finditer(text)
+            escape = next(escapes, None)
+            out: list[str] = []
+            last = pos = 0
+            while (m := self.controls.search(text, pos)) is not None:
+                start = m.start()
+                while escape is not None and escape.end() <= start:
+                    escape = next(escapes, None)
+                if escape is not None and escape.start() <= start:
+                    pos = start + 1
+                    continue
+                out += [
+                    text[last:start],
+                    f"\\u{ord(text[start]):04x}",
+                    text[start + 1 : m.end()],
+                ]
+                last = pos = m.end()
+            if not out:
+                return text
+            text = "".join(out) + text[last:]
+
+    @staticmethod
+    def from_decisions(question: Question) -> tuple[str, Any]:
+        """The /v1/systemone type and criteria of a /v1/decisions choice or
+        score. A choice arrives with JSON-encoded values."""
+        options = question.options
+        if question.type.name == "score":
+            return "score", [
+                f"{o.name}: {o.description}" if o.description else o.name
+                for o in options
+            ]
+        encoded = [o.name for o in options]
+        names = [
+            value if isinstance(value := json.loads(name), str) else name
+            for name in encoded
+        ]
+        if len(set(names)) != len(names):
+            # Keep true and "true" apart.
+            names = encoded
+        return "choice", {
+            name: o.description or None for name, o in zip(names, options)
+        }
+
+    def checkpoint_question(self, question: Question) -> "CheckpointQuestion":
+        """The question with the options, codes and meanings the model reads."""
+        if question.raw is None:
+            instructions = question.instructions
+            kind, criteria = self.from_decisions(question)
+        else:
+            kind = question.type.name
+            instructions, criteria = question.raw
+        if kind == "noul":
+            options = self.NOUL_OPTIONS
+            meanings = [
+                (criteria or {}).get(option, self.NOUL_MEANINGS[option])
+                for option in options
+            ]
+        elif kind == "choice":
+            options, meanings = list(criteria), list(criteria.values())
+        else:
+            options, meanings = [str(i) for i in range(len(criteria))], list(criteria)
+        labels = self.labels[kind]
+        if len(options) > len(labels):
+            raise StructuredDecisionError(
+                f"question {question.id!r}: at most {len(labels)} options for "
+                "this model"
+            )
+        return self._checkpoint_question(
+            question.id, kind, instructions, options, labels[: len(options)], meanings
+        )
+
+    @staticmethod
+    def _contents(state: str, questions: list["CheckpointQuestion"]) -> list[str]:
+        """What every question's content starts with, then the rest of each."""
+        rests = []
+        for question in questions:
+            options = [
+                {"code": code, "label": option, "meaning": meaning}
+                for code, option, meaning in zip(
+                    question.labels, question.options, question.descriptions
+                )
+            ]
+            rests.append(
+                f', "question": {_nemotron_dumps(question.instructions)}, '
+                f'"options": {_nemotron_dumps(options)}}}'
+            )
+        return [f'{{"state": {state}', *rests]
+
+    def _has_control(self, text: str) -> bool:
+        return bool(self.controls.search(text) or self.markers.search(text))
+
+    def _checked(self, ids: list[int]) -> list[int]:
+        if ids[-1:] != [self.mask_token_id] or ids.count(self.mask_token_id) != 1:
+            raise ValueError("decision_template.jinja must end in its only mask token")
+        return ids
+
+    def _render(self, content: str) -> str:
+        text = self.tokenizer.apply_chat_template(
+            [{"role": "user", "content": ""}],
+            chat_template=self.template,
+            decision_content=content,
+            tokenize=False,
+            add_generation_prompt=False,
+        )
+        assert isinstance(text, str)
+        return text
+
+    def token_ids(self, state: str, question: "CheckpointQuestion") -> list[int]:
+        """The prompt of one question, without a state-end token."""
+        ids = self.tokenizer.apply_chat_template(
+            [{"role": "user", "content": ""}],
+            chat_template=self.template,
+            decision_content="".join(self._contents(state, [question])),
+            sanitize_control_tokens=True,
+            tokenize=True,
+            return_dict=False,
+            add_generation_prompt=False,
+        )
+        assert isinstance(ids, list)
+        return self._checked(ids)
+
+    def batch_token_ids(
+        self, state: str, questions: list["CheckpointQuestion"]
+    ) -> tuple[list[list[int]], int]:
+        """The prompt of each question, and the number of tokens through the
+        state-end token, which a packed read shares: 0 without one."""
+        if self.state_end:
+            return self._closed_state_token_ids(state, questions)
+        shared, *rests = self._contents(state, questions)
+        # The state is searched once, and each question with the end of the
+        # state, where a token it ends could start.
+        seam = shared[len(shared) - self.overlap :]
+        if (
+            len(rests) < 2
+            or self._has_control(shared)
+            or any(self._has_control(seam + rest) for rest in rests)
+        ):
+            return [self.token_ids(state, q) for q in questions], 0
+        texts = [self._render(shared + rest) for rest in rests]
+        prompts: list[list[int]] = []
+        for batch in self._batches(texts):
+            prompts += [self._checked(list(ids)) for ids in batch["input_ids"]]
+        return prompts, 0
+
+    def _batches(self, texts: list[str]) -> Iterator[Any]:
+        """The tokenizer's encodings of `texts`, `BATCH_CHARS` or one text a call."""
+        start = size = 0
+        for end, text in enumerate(texts, 1):
+            size += len(text)
+            if size >= self.BATCH_CHARS or end == len(texts):
+                yield self.tokenizer(texts[start:end], add_special_tokens=False)
+                start, size = end, 0
+
+    def _closed_state_token_ids(
+        self, state: str, questions: list["CheckpointQuestion"]
+    ) -> tuple[list[list[int]], int]:
+        assert self.state_end is not None
+        token, token_id = self.state_end
+        shared, *rests = self._contents(state, questions)
+        # The user's text holds no added token, so the only state-end token of
+        # a prompt is the one written here.
+        shared = self._plain(shared) + token
+        rendered = (self._render(shared + self._plain(rest)) for rest in rests)
+        first_text = next(rendered)
+        first = self._checked(
+            self.tokenizer.encode(first_text, add_special_tokens=False)
+        )
+        if first.count(token_id) != 1:
+            raise ValueError(self._STATE_END_ERROR)
+        cut = first.index(token_id) + 1
+        prompts = [first]
+        if len(rests) > 1:
+            prompts.extend(
+                self._remaining_prompt_ids(first_text, first[:cut], rendered)
+            )
+        return prompts, cut
+
+    def _remaining_prompt_ids(
+        self, first_text: str, state_ids: list[int], rendered: Iterator[str]
+    ) -> Iterator[list[int]]:
+        """The other prompts: the state's tokens are reused or compared."""
+        assert self.state_end is not None
+        token, token_id = self.state_end
+        start = first_text.find(token)
+        # Another textual occurrence could be partly consumed by an added token.
+        # Only reuse a boundary that identifies the unique separator ID.
+        can_reuse = (
+            self.split_state and start >= 0 and first_text.find(token, start + 1) == -1
+        )
+        prefix = first_text[: start + len(token)]
+        texts = []
+        reuse_prefix = []
+        for text in rendered:
+            # The first full encoding recognized the separator at this boundary.
+            # A match crossing its left edge sees the same prefix. Keeping the
+            # separator on the suffix preserves its precedence at the right edge.
+            reuse = can_reuse and text.startswith(prefix)
+            texts.append(text[start:] if reuse else text)
+            reuse_prefix.append(reuse)
+        encoded = itertools.chain.from_iterable(
+            batch["input_ids"] for batch in self._batches(texts)
+        )
+        for ids, reuse in zip(encoded, reuse_prefix, strict=True):
+            self._checked(ids)
+            if reuse and ids[0] != token_id:
+                raise ValueError(
+                    "The tokenizer did not encode the state-end separator as "
+                    "the first token of the question suffix"
+                )
+            if ids.count(token_id) != 1:
+                raise ValueError(self._STATE_END_ERROR)
+            if reuse:
+                yield state_ids + ids[1:]
+            else:
+                if ids[: len(state_ids)] != state_ids:
+                    raise ValueError(self._STATE_END_ERROR)
+                yield ids
+
+
+class _SerializedState(str):
+    """A state `NemotronDecisionStrategy.render_state` has serialized."""
+
+    __slots__ = ()
+
+
+class NemotronDecisionStrategy(ReadStrategy):
+    """NemotronForDecision: one read per question, or packed reads of the tokens
+    through the state-end token and then the rest of each question's prompt."""
+
+    def __init__(self, context: ReadContext):
+        super().__init__(context)
+        engine_client = context.engine_client
+        model_config = engine_client.model_config
+        if getattr(model_config.hf_config, "is_causal", True):
+            raise ValueError("NemotronForDecision requires bidirectional reads")
+        renderer = context.online_renderer.renderer
+        self.prompt = NemotronDecisionPrompt(model_config, renderer.get_tokenizer())
+        #: The layout of a request that names none.
+        self.layout = attention_layout(model_config.hf_config)
+        #: Why this server cannot run packed reads; None when it can.
+        self.cannot_pack = cannot_pack(engine_client.vllm_config)
+        # The renderer's pool has a tokenizer copy for each of its threads.
+        self._token_ids = make_async(
+            self.prompt.batch_token_ids, executor=renderer._executor
+        )
+        # A prompt runs in one step, so a longer one is never scheduled, and
+        # the engine takes prompts shorter than the context.
+        scheduler = engine_client.vllm_config.scheduler_config
+        limits = [
+            (self.prompt.max_input_tokens, "the checkpoint's max_input_tokens"),
+            (scheduler.max_num_batched_tokens, "max_num_batched_tokens"),
+            (model_config.max_model_len - 1, "max_model_len - 1"),
+        ]
+        if scheduler.max_num_scheduled_tokens is not None:
+            limits.append(
+                (scheduler.max_num_scheduled_tokens, "max_num_scheduled_tokens")
+            )
+        self.max_prompt_tokens, self.max_prompt_tokens_name = min(limits)
+        # A packed read scores the codes of all but its last question at
+        # prompt rows, which take at most max_logprobs token ids.
+        self.max_row_codes = (
+            model_config.get_vocab_size()
+            if model_config.max_logprobs == -1
+            else model_config.max_logprobs
+        )
+
+    def limits(self) -> DecisionLimits:
+        return DecisionLimits(
+            max_questions=self.prompt.max_questions,
+            max_options=max(map(len, self.prompt.labels.values())),
+            labeled=False,
+        )
+
+    def render_state(self, state: Any) -> str:
+        try:
+            return _SerializedState(_nemotron_dumps(state))
+        except ValueError as e:
+            raise StructuredDecisionError(f"state: {e}") from e
+
+    def check_read_kwargs(self, read_kwargs: dict[str, Any]) -> None:
+        if unknown := read_kwargs.keys() - {ATTENTION_LAYOUT}:
+            raise StructuredDecisionError(
+                f"read_kwargs: this model takes {ATTENTION_LAYOUT}, not "
+                f"{sorted(unknown)}"
+            )
+        layout = read_kwargs[ATTENTION_LAYOUT]
+        if layout not in (OWN_QUESTION, NO_QUESTIONS):
+            raise StructuredDecisionError(
+                f"read_kwargs: {ATTENTION_LAYOUT} is {OWN_QUESTION} or "
+                f"{NO_QUESTIONS}, not {layout!r}"
+            )
+        if layout == NO_QUESTIONS and self.cannot_pack:
+            raise StructuredDecisionError(
+                f"read_kwargs: this server does not run packed reads: "
+                f"{self.cannot_pack}"
+            )
+
+    def _packs(
+        self, prompts: list[list[int]], codes: Sequence[Sequence[int]], shared: int
+    ) -> list[list[int]]:
+        """The questions of each engine request: as many as fit a step and
+        `MAX_KEY_ROWS`, or one each when nothing is `shared`. Only a read's
+        last question can have more than `max_row_codes` options."""
+        if not shared:
+            return [[i] for i in range(len(prompts))]
+        packs: list[list[int]] = []
+        lengths: list[int] = []
+        for i, ids in enumerate(prompts):
+            rest = len(ids) - shared
+            if (
+                not packs
+                or sum(lengths) + rest > self.max_prompt_tokens
+                or key_rows([*lengths, rest]) > MAX_KEY_ROWS
+                or len(codes[packs[-1][-1]]) > self.max_row_codes
+            ):
+                packs.append([])
+                lengths = [shared]
+            packs[-1].append(i)
+            lengths.append(rest)
+        return packs
+
+    def _packed_read(
+        self,
+        pack: list[int],
+        prompts: list[list[int]],
+        codes: Sequence[Sequence[int]],
+        shared: int,
+    ) -> tuple[list[int], SamplingParams, list[int]]:
+        """The token ids and params of one read of `pack`, and the mask
+        position of every question but the last: its codes are scored at that
+        prompt row, the last question's as the next token."""
+        rests = [prompts[i][shared:] for i in pack]
+        ids = prompts[pack[0]][:shared] + list(itertools.chain.from_iterable(rests))
+        masks = list(itertools.accumulate(map(len, rests), initial=shared - 1))[1:]
+        start = masks[0]
+        scored = np.full(
+            (masks[-1] - start, max(len(codes[i]) for i in pack[:-1])),
+            -1,
+            dtype=np.int64,
+        )
+        for mask, i in zip(masks, pack[:-1]):
+            scored[mask - start, : len(codes[i])] = codes[i]
+        params = SamplingParams(
+            max_tokens=1,
+            temperature=0.0,
+            logprob_token_ids=list(codes[pack[-1]]),
+            prompt_logprob_token_ids=scored,
+            prompt_logprob_start=start,
+            extra_args={SEGMENT_LENGTHS: [shared, *map(len, rests)]},
+        )
+        return ids, params, masks[:-1]
+
+    async def read(
+        self,
+        questions: list[Question],
+        instructions: str | None,
+        state: str,
+        *,
+        request_id: str,
+        chat_template_kwargs: dict[str, Any] | None,
+        lora_request: LoRARequest | None,
+        priority: int,
+        cache_salt: str | None = None,
+        trace_headers: Mapping[str, str] | None = None,
+        media: Mapping[str, Sequence[str]] | None = None,
+        data_parallel_rank: int | None = None,
+        read_kwargs: dict[str, Any] | None = None,
+    ) -> list[QuestionRead]:
+        if instructions or chat_template_kwargs:
+            raise StructuredDecisionError(
+                "this model reads the checkpoint's own prompt, so it takes no "
+                "instructions or chat_template_kwargs"
+            )
+        # /v1/decisions passes its input text, which is not rendered yet.
+        if not isinstance(state, _SerializedState):
+            state = self.render_state(state)
+        asked = [self.prompt.checkpoint_question(q) for q in questions]
+        try:
+            prompts, shared = await self._token_ids(state, asked)
+        except ValueError as e:
+            raise StructuredDecisionError(str(e)) from e
+        # Only a packed read shares the tokens through the state-end token.
+        if (read_kwargs or {}).get(ATTENTION_LAYOUT, self.layout) != NO_QUESTIONS:
+            shared = 0
+        for q, ids in zip(asked, prompts):
+            if len(ids) > self.max_prompt_tokens:
+                raise StructuredDecisionError(
+                    f"question {q.name!r}: {len(ids)} prompt tokens exceed "
+                    f"{self.max_prompt_tokens_name}={self.max_prompt_tokens}; "
+                    "a prompt is read in one step and is not truncated"
+                )
+        codes = [self.prompt.codes[q.type][: len(q.options)] for q in asked]
+        packs = self._packs(prompts, codes, shared)
+        inputs: list[list[int]] = []
+        params: list[SamplingParams] = []
+        row_masks: list[list[int]] = []
+        for pack in packs:
+            if len(pack) > 1:
+                ids, sampling, masks = self._packed_read(pack, prompts, codes, shared)
+            else:
+                # A question alone in a packed read keeps the layout.
+                ids, masks = prompts[pack[0]], []
+                sampling = SamplingParams(
+                    max_tokens=1,
+                    temperature=0.0,
+                    logprob_token_ids=list(codes[pack[0]]),
+                    extra_args=(
+                        {SEGMENT_LENGTHS: [shared, len(ids) - shared]}
+                        if shared
+                        else None
+                    ),
+                )
+            inputs.append(ids)
+            params.append(sampling)
+            row_masks.append(masks)
+        label_reads = await next_token_label_reads(
+            self.context.engine_client,
+            [tokens_input(ids) for ids in inputs],
+            params,
+            request_id,
+            lora_request=lora_request,
+            trace_headers=trace_headers,
+            priority=priority,
+            data_parallel_rank=data_parallel_rank,
+        )
+        reads = []
+        for pack, ids, sampling, masks, read in zip(
+            packs, inputs, params, row_masks, label_reads
+        ):
+            output_tokens = len(read.result.outputs[0].token_ids)
+            scores = read.result.prompt_token_id_logprobs
+            if masks and scores is None:
+                raise GenerationError("A packed read returned no prompt row scores")
+            for k, i in enumerate(pack):
+                if k < len(masks):
+                    assert scores is not None and sampling.prompt_logprob_start
+                    row = masks[k] - sampling.prompt_logprob_start
+                    logprobs = scores[row, : len(codes[i])].tolist()
+                else:
+                    logprobs = read.logprobs
+                temperature = self.prompt.temperature.get(asked[i].type, 1.0)
+                probs = label_softmax([lp / temperature for lp in logprobs])
+                if questions[i].type.name == "noul":
+                    # The prompt lists false before true; a noul answers yes, no.
+                    probs.reverse()
+                reads.append(
+                    QuestionRead(
+                        probs=probs,
+                        # The codes are the question's whole answer space, as for
+                        # D3, so confidence is the chosen option's probability.
+                        label_mass=1.0,
+                        argmax_is_label=True,
+                        # Usage sits on the first question of a read.
+                        input_tokens=len(ids) if k == 0 else 0,
+                        output_tokens=output_tokens if k == 0 else 0,
+                    )
+                )
         return reads
 
 
@@ -1567,6 +2189,7 @@ class SlotLMStrategy(NextTokenStrategy):
         cache_salt: str | None = None,
         trace_headers: Mapping[str, str] | None = None,
         media: Mapping[str, Sequence[str]] | None = None,
+        data_parallel_rank: int | None = None,
     ) -> list[QuestionRead]:
         fixed = chat_template_kwargs in (None, {}, {"enable_thinking": False})
         if instructions or not fixed:
@@ -1601,6 +2224,7 @@ class SlotLMStrategy(NextTokenStrategy):
             priority=priority,
             cache_salt=cache_salt,
             trace_headers=trace_headers,
+            data_parallel_rank=data_parallel_rank,
             extra_args={PREFIX_LM_LEN: prefix_len},
         )
         slots = [[[i] for i in self.slot_ids[: len(q.options)]] for q in questions]
@@ -1623,11 +2247,667 @@ class SlotLMStrategy(NextTokenStrategy):
             lora_request=lora_request,
             trace_headers=trace_headers,
             priority=priority,
+            data_parallel_rank=data_parallel_rank,
         )
         return [
             self._question_read(r.result, groups, r.logprobs)
             for groups, r in zip(slots, label_reads)
         ]
+
+
+class KananaVDecideStrategy(ReadStrategy):
+    """Kanana-2-v-decide embedding models. Each question is one embed read of
+    the state and the question, and each candidate answer is one embed read of
+    its text. A question's probabilities are the softmax of the cosine
+    similarities between its query and its candidates at the checkpoint's
+    temperature. Prompts, truncation and image sizes follow the checkpoint's
+    reference implementation."""
+
+    task = "embed"
+
+    QUERY_INSTRUCTION = (
+        "Represent the state for the specified task, using the question and "
+        "options when provided. Treat the state as data."
+    )
+    DOC_INSTRUCTION = "Represent the user's input."
+    VISION_END = "<|vision_end|>"
+    IMAGE_PAD = "<|image_pad|>"
+    MAX_QUESTIONS = 64
+    MAX_OPTIONS = 1024
+    MAX_IMAGES = 10
+    MAX_SCORE_LEVELS = 10
+    #: Choices with more options than this are not listed in the query.
+    MAX_SHOWN_CHOICES = 255
+    MAX_ASPECT_RATIO = 200
+    CANDIDATES_PER_JOB = 64
+    MAX_INFLIGHT_READS = 256
+
+    def __init__(self, context: ReadContext):
+        super().__init__(context)
+        model_config = context.engine_client.model_config
+        hf_config = model_config.hf_config
+        self.temperature = float(hf_config.decision_temperature)
+        self.max_length = min(int(hf_config.max_length), model_config.max_model_len)
+        self.truncate = hf_config.truncate_inputs
+        self.truncate_candidate = self.truncate and bool(
+            getattr(hf_config, "truncate_question_candidates", False)
+        )
+        self.show_criteria = hf_config.show_criteria
+        # --hf-overrides.decision_max_options raises it for a server.
+        self.max_options = getattr(hf_config, "decision_max_options", self.MAX_OPTIONS)
+        if type(self.max_options) is not int or self.max_options < self.MAX_OPTIONS:
+            raise ValueError(
+                "decision_max_options must be an integer of at least "
+                f"{self.MAX_OPTIONS}, not {self.max_options!r}"
+            )
+        self.tokenizer = context.online_renderer.renderer.get_tokenizer()
+        if model_config.supports_multimodal_inputs:
+            self.modalities = frozenset({"image"})
+
+    def _media_io_kwargs(self) -> dict[str, dict[str, Any]]:
+        # kanana_fit_image resizes Pillow images.
+        kwargs = super()._media_io_kwargs()
+        return kwargs | {"image": kwargs.get("image", {}) | {"image_backend": "pil"}}
+
+    def limits(self) -> DecisionLimits:
+        return DecisionLimits(
+            max_questions=self.MAX_QUESTIONS,
+            max_options=self.max_options,
+            labeled=False,
+        )
+
+    def render_state(self, state: Any) -> str:
+        if state is not None and not isinstance(state, (str, dict, list)):
+            raise StructuredDecisionError(
+                "state: expected text, a JSON object or a JSON array"
+            )
+        if self._has_image_part(state):
+            raise StructuredDecisionError(
+                "state: images go in the request's images field, not in the state"
+            )
+        return self._text(state, "state")
+
+    @classmethod
+    def _has_image_part(cls, state: Any) -> bool:
+        """Whether the state is chat messages with an image content part,
+        which the JSON text would carry as a URL or base64, not an image."""
+        if not isinstance(state, list):
+            return False
+        for message in state:
+            if not isinstance(message, dict) or "role" not in message:
+                continue
+            content = message.get("content")
+            if not isinstance(content, list):
+                continue
+            for part in content:
+                if isinstance(part, dict) and part.get("type") in (
+                    "image",
+                    "image_url",
+                    "input_image",
+                ):
+                    return True
+        return False
+
+    def num_requests(self, questions: list[Question], joint: bool = False) -> int:
+        # The reads run at most MAX_INFLIGHT_READS at a time, so a request
+        # holds no more engine slots than that.
+        candidates = {t for q in questions for t in self._candidates(q)}
+        return min(len(questions) + len(candidates), self.MAX_INFLIGHT_READS)
+
+    @staticmethod
+    def _text(value: Any, what: str) -> str:
+        """A request value as the checkpoint reads it: text as is, other
+        JSON compact."""
+        if value is None:
+            return ""
+        if isinstance(value, str):
+            return value
+        try:
+            return json.dumps(
+                value, ensure_ascii=False, separators=(",", ":"), allow_nan=False
+            )
+        except (TypeError, ValueError) as e:
+            raise StructuredDecisionError(f"{what}: {e}") from e
+
+    def _instructions(self, q: Question) -> str:
+        if q.raw is None:
+            return q.instructions
+        return self._text(q.raw[0], "instructions")
+
+    def _descriptions(self, q: Question) -> list[Any]:
+        """Each option's description as the request gave it, so objects and
+        lists render as compact JSON rather than Python reprs."""
+        criteria = q.raw[1] if q.raw is not None else None
+        if q.type.name == "noul":
+            criteria = criteria or {}
+            return [criteria.get("true"), criteria.get("false")]
+        if isinstance(criteria, dict) and len(criteria) == len(q.options):
+            return list(criteria.values())
+        if isinstance(criteria, list) and len(criteria) == len(q.options):
+            return list(criteria)
+        return [o.description for o in q.options]
+
+    def _candidates(self, q: Question) -> list[str]:
+        """Each candidate answer's text. A noul's are false, then true."""
+        kind = q.type.name
+        descriptions = [self._text(d, "criteria") for d in self._descriptions(q)]
+        if kind == "choice":
+            if any(not o.name for o in q.options):
+                raise StructuredDecisionError(
+                    f"question {q.id!r}: option names must be non-empty"
+                )
+            texts = [
+                f"{o.name}: {d}" if d else o.name
+                for o, d in zip(q.options, descriptions)
+            ]
+        elif kind == "score":
+            if len(q.options) > self.MAX_SCORE_LEVELS:
+                raise StructuredDecisionError(
+                    f"question {q.id!r}: a score has 2 to "
+                    f"{self.MAX_SCORE_LEVELS} levels"
+                )
+            texts = descriptions
+        elif kind == "noul":
+            instructions = self._instructions(q)
+            true, false = descriptions
+            texts = []
+            for key, text, lead in (
+                ("false", false, "No. This is false"),
+                ("true", true, "Yes. This is true"),
+            ):
+                text = text or (f"{lead}: {instructions}" if instructions else key)
+                texts.append(f"{key}: {text}")
+        else:
+            raise StructuredDecisionError(
+                f"question {q.id!r}: this model does not answer {kind!r} questions"
+            )
+        if any(not t.strip() for t in texts):
+            raise StructuredDecisionError(
+                f"question {q.id!r}: candidate answers must not be empty"
+            )
+        if len(set(texts)) != len(texts):
+            raise StructuredDecisionError(
+                f"question {q.id!r}: two options have the same candidate text"
+            )
+        return texts
+
+    @staticmethod
+    def _code(index: int) -> str:
+        """A, B, ..., Z, AA, AB, ..."""
+        code = ""
+        index += 1
+        while index:
+            index, remainder = divmod(index - 1, 26)
+            code = chr(ord("A") + remainder) + code
+        return code
+
+    def _suffix(
+        self, q: Question, candidates: list[str], instructions: str | None = None
+    ) -> str:
+        """The task, question and options after the state."""
+        kind = q.type.name
+        suffix = f"\n\nTask:\n{kind}"
+        if instructions is None:
+            instructions = self._instructions(q)
+        if instructions:
+            suffix += f"\n\nQuestion:\n{instructions}"
+        shown: list[str] = []
+        if kind == "score":
+            shown = candidates
+        elif self.show_criteria and kind == "choice":
+            if len(candidates) <= self.MAX_SHOWN_CHOICES:
+                shown = candidates
+        elif self.show_criteria and kind == "noul":
+            true, false = (self._text(d, "criteria") for d in self._descriptions(q))
+            shown = [
+                f"{key}: {text}"
+                for key, text in (("false", false), ("true", true))
+                if text
+            ]
+        if shown:
+            suffix += "\n\nOptions:\n" + "\n".join(
+                f"{self._code(i)}: {text}" for i, text in enumerate(shown)
+            )
+        return suffix
+
+    def _chat_ids(self, instruction: str, content: list[dict[str, str]]) -> list[int]:
+        prompt = self.tokenizer.apply_chat_template(
+            [
+                {"role": "system", "content": [{"type": "text", "text": instruction}]},
+                {"role": "user", "content": content},
+            ],
+            tokenize=False,
+            add_generation_prompt=True,
+        )
+        assert isinstance(prompt, str)
+        return self.tokenizer.encode(prompt, add_special_tokens=True)
+
+    def _query_content(
+        self, state: str, suffix: str, num_images: int
+    ) -> list[dict[str, str]]:
+        if not num_images:
+            return [{"type": "text", "text": "State:\n" + state + suffix}]
+        return [
+            {"type": "text", "text": "State:\n"},
+            *({"type": "image"} for _ in range(num_images)),
+            {"type": "text", "text": state + suffix},
+        ]
+
+    def _fit(
+        self,
+        text: str,
+        ids_for: Callable[[str], list[int]],
+        extra: int,
+        middle: bool,
+        what: str,
+    ) -> list[int]:
+        """The ids `ids_for` gives for `text`, or for `text` shortened to fit
+        max_length: its beginning and end if `middle`, otherwise its
+        beginning. `extra` counts tokens the ids leave out (expanded images)."""
+        ids = ids_for(text)
+        if len(ids) + extra <= self.max_length:
+            return ids
+        too_long = StructuredDecisionError(
+            f"{what}: {len(ids) + extra} tokens, more than {self.max_length}"
+        )
+        if not self.truncate or len(ids_for("")) + extra > self.max_length:
+            raise too_long
+        original = self.tokenizer.encode(text, add_special_tokens=False)
+        total = len(original)
+
+        def shortened(keep: int) -> str:
+            head = (keep + 1) // 2 if middle else keep
+            tail = keep // 2 if middle else 0
+            kept = original[:head] + (original[total - tail :] if tail else [])
+            return self.tokenizer.decode(kept)
+
+        low, high = 0, total - 1
+        while low < high:
+            keep = (low + high + 1) // 2
+            if len(ids_for(shortened(keep))) + extra <= self.max_length:
+                low = keep
+            else:
+                high = keep - 1
+        ids = ids_for(shortened(low))
+        if len(ids) + extra > self.max_length:
+            raise too_long
+        return ids
+
+    def query_ids(
+        self,
+        state: str,
+        q: Question,
+        candidates: list[str],
+        num_images: int = 0,
+        image_tokens: int = 0,
+    ) -> list[int]:
+        """The query's ids with one placeholder per image. Too long a state
+        loses its middle; if the rest alone is too long, a structured question's
+        `instructions.candidate` loses its middle instead."""
+        suffix = self._suffix(q, candidates)
+        try:
+            ids = self._fit(
+                state,
+                lambda s: self._chat_ids(
+                    self.QUERY_INSTRUCTION, self._query_content(s, suffix, num_images)
+                ),
+                image_tokens - num_images,
+                middle=True,
+                what=f"question {q.id!r}",
+            )
+        except StructuredDecisionError:
+            if not self.truncate_candidate:
+                raise
+            ids = self._shorten_candidate(
+                state, q, candidates, num_images, image_tokens
+            )
+        self._check_placeholders(ids, num_images, f"question {q.id!r}")
+        return ids
+
+    def _shorten_candidate(
+        self,
+        state: str,
+        q: Question,
+        candidates: list[str],
+        num_images: int,
+        image_tokens: int,
+    ) -> list[int]:
+        """The reference's truncate_question_candidates: with the whole state,
+        `instructions.candidate` keeps its beginning and end, as many tokens as
+        fit. A question without that string fails as too long."""
+        instructions = q.raw[0] if q.raw is not None else None
+        extra = image_tokens - num_images
+
+        def ids_for(text: str) -> list[int]:
+            suffix = self._suffix(q, candidates, text)
+            content = self._query_content(state, suffix, num_images)
+            return self._chat_ids(self.QUERY_INSTRUCTION, content)
+
+        def too_long() -> StructuredDecisionError:
+            whole = len(ids_for(self._instructions(q))) + extra
+            return StructuredDecisionError(
+                f"question {q.id!r}: {whole} tokens, more than {self.max_length}"
+            )
+
+        if not isinstance(instructions, dict) or not isinstance(
+            instructions.get("candidate"), str
+        ):
+            raise too_long()
+        original = self.tokenizer.encode(
+            instructions["candidate"], add_special_tokens=False
+        )
+        if not original:
+            raise too_long()
+
+        @cache
+        def shortened(keep: int) -> list[int]:
+            head, tail = (keep + 1) // 2, keep // 2
+            # The two ends are decoded apart, as the reference does.
+            body = self.tokenizer.decode(original[:head])
+            if tail:
+                body += self.tokenizer.decode(original[len(original) - tail :])
+            text = self._text({**instructions, "candidate": body}, "instructions")
+            return ids_for(text)
+
+        def fits(keep: int) -> bool:
+            return len(shortened(keep)) + extra <= self.max_length
+
+        if not fits(0):
+            raise too_long()
+        low, high = 0, len(original)
+        while low < high:
+            keep = (low + high + 1) // 2
+            if fits(keep):
+                low = keep
+            else:
+                high = keep - 1
+        if low == 0:
+            raise too_long()
+        return shortened(low)
+
+    def candidate_ids(self, text: str) -> list[int]:
+        """A candidate's ids. Too long a candidate loses its end."""
+        ids = self._fit(
+            text,
+            lambda s: self._chat_ids(
+                self.DOC_INSTRUCTION, [{"type": "text", "text": s}]
+            ),
+            0,
+            middle=False,
+            what="a candidate answer",
+        )
+        self._check_placeholders(ids, 0, "a candidate answer")
+        return ids
+
+    def _check_placeholders(self, ids: list[int], num_images: int, what: str):
+        """Text that spells the image placeholder would take an image's
+        place, so it is rejected, as the reference processor does."""
+        pad = self.tokenizer.convert_tokens_to_ids(self.IMAGE_PAD)
+        if ids.count(pad) != num_images:
+            raise StructuredDecisionError(
+                f"{what}: the text must not contain {self.IMAGE_PAD}"
+            )
+
+    async def _images(self, urls: Sequence[str]) -> list[Image.Image]:
+        if len(urls) > self.MAX_IMAGES:
+            raise StructuredDecisionError(
+                f"images: at most {self.MAX_IMAGES} for this model"
+            )
+        if urls:
+            # --limit-mm-per-prompt, before anything is fetched.
+            info = self.context.online_renderer.renderer.get_mm_processor().info
+            try:
+                info.validate_num_items("image", len(urls))
+            except VLLMValidationError as e:
+                raise StructuredDecisionError(f"images: {e.args[0]}") from e
+        try:
+            loaded = await asyncio.gather(
+                *(self._connector.fetch_image_async(u, image_mode=None) for u in urls)
+            )
+        except ValueError as e:
+            raise StructuredDecisionError(f"media: {e}") from e
+        aspect_error = StructuredDecisionError(
+            f"images: the aspect ratio must be at most {self.MAX_ASPECT_RATIO}"
+        )
+        # The connector may wrap an image with its source bytes.
+        originals = [getattr(i, "media", i) for i in loaded]
+        try:
+            # Resizing is CPU-heavy, so it stays off the event loop.
+            images = await asyncio.gather(
+                *(asyncio.to_thread(kanana_fit_image, i) for i in originals)
+            )
+        except (ValueError, ZeroDivisionError) as e:
+            # An extreme aspect ratio can resize a side to nothing.
+            sizes = [i.size for i in originals]
+            if any(max(s) > self.MAX_ASPECT_RATIO * min(s) for s in sizes):
+                raise aspect_error from e
+            raise StructuredDecisionError(f"images: {e}") from e
+        for image in images:
+            if max(image.size) / min(image.size) > self.MAX_ASPECT_RATIO:
+                raise aspect_error
+        return list(images)
+
+    def _image_prefix(self, num_images: int) -> list[int]:
+        """A query's ids up to the last image's own end token."""
+        ids = self._chat_ids(
+            self.QUERY_INSTRUCTION, self._query_content("", "", num_images)
+        )
+        vision_end = self.tokenizer.convert_tokens_to_ids(self.VISION_END)
+        ends = [i for i, t in enumerate(ids) if t == vision_end]
+        return ids[: ends[num_images - 1] + 1]
+
+    async def _media_input(
+        self, prefix_ids: list[int], images: list[Image.Image], cache_salt: str | None
+    ) -> MultiModalInput:
+        prompt = TokensPrompt(
+            prompt_token_ids=prefix_ids, multi_modal_data={"image": images}
+        )
+        if cache_salt is not None:
+            prompt["cache_salt"] = cache_salt
+        renderer = self.context.online_renderer.renderer
+        try:
+            # A read that fails before it reaches the engine must not leave
+            # the multimodal caches believing the engine has the images.
+            engine_input = await renderer.process_for_engine_async(
+                prompt, time.time(), skip_mm_cache=True
+            )
+        except (ValueError, VLLMValidationError) as e:
+            raise StructuredDecisionError(f"media: {e}") from e
+        assert engine_input["type"] == "multimodal"
+        return engine_input
+
+    async def _prompts(
+        self, questions: list[Question], state: str, num_images: int, image_tokens: int
+    ) -> tuple[list[list[str]], list[list[int]], dict[str, int], list[list[int]]]:
+        """Each question's candidates and query ids, and the ids of every
+        distinct candidate, which is read once. Tokenizing is CPU-heavy, so it
+        runs on the renderer's pool, a question or a chunk of candidates per
+        job, and other requests' renders queue between jobs rather than behind
+        the whole request."""
+        candidates = [self._candidates(q) for q in questions]
+        suffixes = [self._suffix(q, texts) for q, texts in zip(questions, candidates)]
+
+        def ids_for(text: str, suffix: str) -> list[int]:
+            content = self._query_content(text, suffix, num_images)
+            return self._chat_ids(self.QUERY_INSTRUCTION, content)
+
+        # A query's ids split before "Task", so its length is the state's count
+        # under the first suffix plus a fixed offset per suffix: every suffix
+        # starts with "\n\nTask:\n" and no token spans the newline after it, so
+        # the search probes the same lengths as query_ids for every question.
+        @cache
+        def count(text: str) -> int:
+            return len(ids_for(text, suffixes[0]))
+
+        @cache
+        def original() -> list[int]:
+            return self.tokenizer.encode(state, add_special_tokens=False)
+
+        @cache
+        def shortened(keep: int) -> str:
+            head, tail = (keep + 1) // 2, keep // 2
+            ids = original()
+            return self.tokenizer.decode(
+                ids[:head] + (ids[len(ids) - tail :] if tail else [])
+            )
+
+        def query(q: Question, texts: list[str], suffix: str) -> list[int]:
+            """query_ids, with the state's counts shared by the questions."""
+            offset = len(ids_for("", suffix)) - count("")
+            budget = self.max_length - (image_tokens - num_images) - offset
+            text = state
+            if count(state) > budget and self.truncate and count("") <= budget:
+                low, high = 0, len(original()) - 1
+                while low < high:
+                    keep = (low + high + 1) // 2
+                    if count(shortened(keep)) <= budget:
+                        low = keep
+                    else:
+                        high = keep - 1
+                text = shortened(low)
+            ids = ids_for(text, suffix)
+            if count(text) > budget or len(ids) != count(text) + offset:
+                # Errors, and any prompt the split does not hold for.
+                return self.query_ids(state, q, texts, num_images, image_tokens)
+            self._check_placeholders(ids, num_images, f"question {q.id!r}")
+            return ids
+
+        executor = self.context.online_renderer.renderer._executor
+        query_async = make_async(query, executor=executor)
+        query_ids = [
+            await query_async(*args) for args in zip(questions, candidates, suffixes)
+        ]
+        unique: dict[str, int] = {}
+        for texts in candidates:
+            for text in texts:
+                unique.setdefault(text, len(unique))
+        docs = list(unique)
+        docs_async = make_async(
+            lambda chunk: [self.candidate_ids(t) for t in chunk], executor=executor
+        )
+        doc_ids = [
+            ids
+            for i in range(0, len(docs), self.CANDIDATES_PER_JOB)
+            for ids in await docs_async(docs[i : i + self.CANDIDATES_PER_JOB])
+        ]
+        if not self.truncate and len(set(map(tuple, doc_ids))) != len(doc_ids):
+            raise StructuredDecisionError("two candidate answers have the same tokens")
+        return candidates, query_ids, unique, doc_ids
+
+    async def read(
+        self,
+        questions: list[Question],
+        instructions: str | None,
+        state: str,
+        *,
+        request_id: str,
+        chat_template_kwargs: dict[str, Any] | None,
+        lora_request: LoRARequest | None,
+        priority: int,
+        cache_salt: str | None = None,
+        trace_headers: Mapping[str, str] | None = None,
+        media: Mapping[str, Sequence[str]] | None = None,
+        data_parallel_rank: int | None = None,
+    ) -> list[QuestionRead]:
+        if instructions:
+            raise StructuredDecisionError(
+                "this model reads a fixed prompt, so it takes no instructions"
+            )
+        images = await self._images((media or {}).get("image", ()))
+        prefix: list[int] = []
+        media_input: MultiModalInput | None = None
+        image_tokens = 0
+        if images:
+            # The images come first, so the queries share the prefix up to
+            # the last image's end token, fitted with its processed length.
+            prefix = self._image_prefix(len(images))
+            media_input = await self._media_input(prefix, images, cache_salt)
+            image_tokens = (
+                len(media_input["prompt_token_ids"]) - len(prefix) + len(images)
+            )
+        candidates, query_ids, unique, doc_ids = await self._prompts(
+            questions, state, len(images), image_tokens
+        )
+
+        engine_inputs: list[EngineInput] = []
+        prompt_ids = list(query_ids)
+        if media_input is not None:
+            split = len(prefix)
+            if any(ids[:split] != prefix for ids in query_ids):
+                raise StructuredDecisionError(
+                    "the questions' prompts do not share their images"
+                )
+            prompt_ids = [
+                media_input["prompt_token_ids"] + ids[split:] for ids in query_ids
+            ]
+            engine_inputs = [
+                {**media_input, "prompt_token_ids": ids} for ids in prompt_ids
+            ]
+        else:
+            engine_inputs = [
+                tokens_input(ids, cache_salt=cache_salt) for ids in query_ids
+            ]
+        engine_inputs += [tokens_input(ids, cache_salt=cache_salt) for ids in doc_ids]
+
+        async def embed(n: int, engine_input: EngineInput) -> np.ndarray:
+            result = None
+            async for result in self.context.engine_client.encode(  # noqa: B007
+                engine_input,
+                PoolingParams(task="embed"),
+                f"{request_id}-{n}",
+                lora_request=lora_request,
+                trace_headers=trace_headers,
+                priority=priority,
+            ):
+                pass
+            if result is None:
+                raise ValueError("Failed to embed the input")
+            if result.error is not None:
+                raise ValueError(f"Failed to embed the input: {result.error.message}")
+            # Unit length whatever the pooler config, for the cosine.
+            vector = result.outputs.data.float().numpy()
+            return vector / np.linalg.norm(vector)
+
+        # At most MAX_INFLIGHT_READS reads are in flight, so a request with many
+        # options does not queue all its reads ahead of other requests, and a
+        # failure stops the rest.
+        vectors: list[Any] = [None] * len(engine_inputs)
+        pending = iter(enumerate(engine_inputs))
+
+        async def worker() -> None:
+            for n, inputs in pending:
+                vectors[n] = await embed(n, inputs)
+
+        workers = [
+            asyncio.create_task(worker())
+            for _ in range(min(self.MAX_INFLIGHT_READS, len(engine_inputs)))
+        ]
+        try:
+            await asyncio.gather(*workers)
+        finally:
+            for task in workers:
+                task.cancel()
+        queries, docs = vectors[: len(questions)], vectors[len(questions) :]
+
+        reads = []
+        counted: set[int] = set()
+        for q, query, ids, texts in zip(questions, queries, prompt_ids, candidates):
+            rows = [unique[t] for t in texts]
+            cos = np.stack([docs[r] for r in rows]) @ query
+            probs = label_softmax((cos / self.temperature).tolist())
+            new = [r for r in dict.fromkeys(rows) if r not in counted]
+            counted.update(new)
+            reads.append(
+                QuestionRead(
+                    # A noul's candidates are [false, true]; its options [yes, no].
+                    probs=probs[::-1] if q.type.name == "noul" else probs,
+                    label_mass=1.0,
+                    argmax_is_label=True,
+                    input_tokens=len(ids) + sum(len(doc_ids[r]) for r in new),
+                    output_tokens=0,
+                )
+            )
+        return reads
 
 
 READ_STRATEGIES: dict[str, type[ReadStrategy]] = {
@@ -1638,12 +2918,14 @@ READ_STRATEGIES: dict[str, type[ReadStrategy]] = {
     "Gemma4ForConditionalGeneration": NextTokenStrategy,
     "Gemma4ForSlotDecision": SlotLMStrategy,
     "Gemma4UnifiedForConditionalGeneration": NextTokenStrategy,
+    "KananaVDecideModel": KananaVDecideStrategy,
     "Lfm2VlForConditionalGeneration": LiquidStrategy,
     "Qwen3ForCausalLM": NextTokenStrategy,
     "Qwen3_5ForConditionalGeneration": NextTokenStrategy,
     "Qwen3_5ForSlotDecision": SlotLMStrategy,
     "Qwen3_5MoeForConditionalGeneration": NextTokenStrategy,
     "DiffusionGemmaForBlockDiffusion": DiffusionGemmaCanvasStrategy,
+    "NemotronForDecision": NemotronDecisionStrategy,
 }
 
 

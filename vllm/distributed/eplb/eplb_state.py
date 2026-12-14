@@ -109,6 +109,36 @@ def _rank_load_imbalance(
     return (loads_per_rank.max(dim=1).values.sum() / mean_load).item()
 
 
+def _initial_physical_to_logical_map(model: MixtureOfExperts) -> torch.Tensor | None:
+    """The placement the model loaded its weights in, if it is not the default.
+
+    A model that loads its experts in a given placement (`initial_placement`)
+    defines `initial_physical_to_logical_map()`, returning a CPU int64 tensor
+    `[num_moe_layers, num_physical_experts]` with the logical expert of each
+    physical slot (slot `p` on EP rank `p // num_local_physical_experts`), or
+    None for the default placement.
+    """
+    fn = getattr(model, "initial_physical_to_logical_map", None)
+    initial = fn() if callable(fn) else None
+    if initial is None:
+        return None
+    initial = initial.to(device="cpu", dtype=torch.int64)
+    expected = (model.num_moe_layers, model.num_physical_experts)
+    if tuple(initial.shape) != expected:
+        raise ValueError(
+            f"initial_physical_to_logical_map has shape {tuple(initial.shape)}, "
+            f"expected {expected}"
+        )
+    if bool(((initial < 0) | (initial >= model.num_logical_experts)).any()):
+        raise ValueError("initial_physical_to_logical_map holds an invalid expert")
+    counts = torch.zeros(
+        (expected[0], model.num_logical_experts), dtype=torch.int64
+    ).scatter_add_(1, initial, torch.ones_like(initial))
+    if bool((counts == 0).any()):
+        raise ValueError("initial_physical_to_logical_map leaves a logical expert out")
+    return initial
+
+
 @dataclass(slots=True)
 class EplbModelState:
     """EPLB metrics."""
@@ -220,9 +250,9 @@ class EplbModelState:
     """
     Device index for the async EPLB worker thread.
     """
-    communicator: EplbCommunicator
+    communicator: EplbCommunicator | None
     """
-    The communicator for expert weight transfers.
+    The communicator for expert weight transfers; None without rebalancing.
     """
     pending_result: AsyncEplbLayerResult | None = None
     """
@@ -500,7 +530,21 @@ class EplbState:
         model_name: str | None = None,
     ):
         """Build the initial EPLB state."""
-        self.is_async = self.parallel_config.eplb_config.use_async
+        eplb_config = self.parallel_config.eplb_config
+        self.is_async = eplb_config.use_async and eplb_config.rebalance
+        initial_map = _initial_physical_to_logical_map(model)
+        if initial_map is None and eplb_config.initial_placement is not None:
+            raise ValueError(
+                f"EPLB initial_placement is set, but {type(model).__name__} does "
+                "not load its experts in a given placement"
+            )
+        if self.parallel_config.enable_elastic_ep and (
+            initial_map is not None or not eplb_config.rebalance
+        ):
+            raise NotImplementedError(
+                "Elastic EP does not support an EPLB initial_placement or "
+                "rebalance=False."
+            )
 
         physical_to_logical_map_list = (
             EplbState.build_initial_global_physical_to_logical_map(
@@ -555,36 +599,39 @@ class EplbState:
             logical_to_physical_map[logical_idx, logical_replica_count[logical_idx]] = i
             logical_replica_count[logical_idx] += 1
 
-        # Duplicate initial mapping for all layers
-        physical_to_logical_map = (
-            physical_to_logical_map.unsqueeze(0)
-            .expand(
-                model.num_moe_layers,
-                -1,
+        if initial_map is not None:
+            # The model loaded its weights in its own per-layer placement.
+            logical_to_physical_map, logical_replica_count = compute_logical_maps(
+                initial_map, model.num_logical_experts
             )
-            .contiguous()
-        )
+            logical_to_physical_map = torch.nn.functional.pad(
+                logical_to_physical_map,
+                (0, max_slots_per_logical_expert - logical_to_physical_map.shape[-1]),
+                value=-1,
+            ).to(self.device)
+            logical_replica_count = logical_replica_count.to(self.device)
+            physical_to_logical_map = initial_map.to(self.device)
+        else:
+            # Duplicate initial mapping for all layers
+            physical_to_logical_map = (
+                physical_to_logical_map.unsqueeze(0)
+                .expand(model.num_moe_layers, -1)
+                .contiguous()
+            )
+            logical_to_physical_map = (
+                logical_to_physical_map.unsqueeze(0)
+                .expand(model.num_moe_layers, -1, -1)
+                .contiguous()
+            )
+            logical_replica_count = (
+                logical_replica_count.unsqueeze(0)
+                .expand(model.num_moe_layers, -1)
+                .contiguous()
+            )
         physical_to_logical_map_buffer = physical_to_logical_map
         physical_to_logical_map = physical_to_logical_map_buffer[
             :, : model.num_physical_experts
         ]
-        logical_to_physical_map = (
-            logical_to_physical_map.unsqueeze(0)
-            .expand(
-                model.num_moe_layers,
-                -1,
-                -1,
-            )
-            .contiguous()
-        )
-        logical_replica_count = (
-            logical_replica_count.unsqueeze(0)
-            .expand(
-                model.num_moe_layers,
-                -1,
-            )
-            .contiguous()
-        )
 
         expert_load_pass_buffer = torch.zeros(
             (model.num_moe_layers, physical_expert_capacity),
@@ -592,7 +639,12 @@ class EplbState:
             device=self.device,
         )
         expert_load_pass = expert_load_pass_buffer[:, : model.num_physical_experts]
-        self.expert_load_window_size = self.parallel_config.eplb_config.window_size
+        # Only rearrangement reads the window; a static placement keeps one step.
+        self.expert_load_window_size = (
+            self.parallel_config.eplb_config.window_size
+            if self.parallel_config.eplb_config.rebalance
+            else 1
+        )
         expert_load_window = torch.zeros(
             (
                 self.expert_load_window_size,
@@ -627,24 +679,30 @@ class EplbState:
         )
         self._propagate_shared_tensors(model, num_unpadded_tokens_tensors)
 
-        backend = self.parallel_config.eplb_config.communicator
-        assert backend is not None, (
-            "EPLB communicator backend must be set by ParallelConfig"
-        )
-        expert_buffer = (
-            None
-            if backend == "symm_mem"
-            else [torch.empty_like(w) for w in model.expert_weights[0]]
-        )
-        communicator = self.create_model_communicator(
-            group_coordinator=get_eplb_group(),
-            model=model,
-            expert_buffer=expert_buffer,
-        )
-        expert_buffer = communicator.owned_expert_buffer or expert_buffer
+        communicator: EplbCommunicator | None = None
+        expert_buffer: list[torch.Tensor] | None = []
+        if eplb_config.rebalance:
+            backend = eplb_config.communicator
+            assert backend is not None, (
+                "EPLB communicator backend must be set by ParallelConfig"
+            )
+            expert_buffer = (
+                None
+                if backend == "symm_mem"
+                else [torch.empty_like(w) for w in model.expert_weights[0]]
+            )
+            communicator = self.create_model_communicator(
+                group_coordinator=get_eplb_group(),
+                model=model,
+                expert_buffer=expert_buffer,
+            )
+            expert_buffer = communicator.owned_expert_buffer or expert_buffer
+            # Compile the copy-back kernels now rather than mid-serving.
+            copy_rows(model.expert_weights[0], [0], model.expert_weights[0], [0])
+        else:
+            # A static placement: nothing is recorded and nothing moves.
+            self._update_layer_should_record()
         assert expert_buffer is not None
-        # Compile the copy-back kernels now rather than mid-serving (no-op copy).
-        copy_rows(model.expert_weights[0], [0], model.expert_weights[0], [0])
 
         model_state = self.model_state_cls(
             physical_to_logical_map=physical_to_logical_map,
@@ -734,8 +792,10 @@ class EplbState:
             for eplb_model_state in self.model_states.values():
                 eplb_model_state.expert_load_pass.zero_()
 
+        rebalance = self.parallel_config.eplb_config.rebalance
         if is_profile:
-            self.rearrange(is_profile=True)
+            if rebalance:
+                self.rearrange(is_profile=True)
             return
 
         if log_stats:
@@ -781,6 +841,8 @@ class EplbState:
                             f"{eplb_model_state.model.num_moe_layers} "
                             "layers committed"
                         )
+                    elif not rebalance:
+                        rearrangement_status = "static placement"
                     else:
                         rearrangement_status = (
                             f"steps until the next rearrangement: {steps_left}"
@@ -836,7 +898,11 @@ class EplbState:
                         # the load window to fill under the new placement.
                         self.expert_rearrangement_step = 0
 
-        if self.expert_rearrangement_step >= self.expert_rearrangement_step_interval:
+        if (
+            rebalance
+            and self.expert_rearrangement_step
+            >= self.expert_rearrangement_step_interval
+        ):
             if self._async_rearrangement_in_progress():
                 if (
                     self.expert_rearrangement_step
@@ -920,7 +986,10 @@ class EplbState:
         steps_remaining = (
             self.expert_rearrangement_step_interval - self.expert_rearrangement_step
         )
-        should_record_for_rearrange = steps_remaining <= self.expert_load_window_size
+        should_record_for_rearrange = (
+            self.parallel_config.eplb_config.rebalance
+            and steps_remaining <= self.expert_load_window_size
+        )
 
         if not log_stats:
             return should_record_for_rearrange
@@ -1124,6 +1193,7 @@ class EplbState:
 
                 if not skip_rearrange:
                     # Update expert weights
+                    assert eplb_model_state.communicator is not None
                     rearrange_expert_weights_inplace(
                         eplb_model_state.physical_to_logical_map,
                         new_physical_to_logical_map,
