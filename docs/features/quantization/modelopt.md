@@ -69,6 +69,12 @@ module prefix and decoder layer indices before constructing quantized layers.
     use `--linear-backend flashinfer_trtllm` to select FlashInfer's TensorRT-LLM
     GEMM backend.
 
+For Ergo checkpoints with ModelOpt mixed precision, select
+`--moe-backend flashinfer_trtllm` on Blackwell for NVFP4 routed experts.
+Mark each quantized `layers.N.feed_forward.experts` entry as `NVFP4` with
+group size 16 in `quantized_layers`. The backend applies per-expert RMSNorm
+before summing the weighted routes.
+
 For Muse Spark NVFP4 on NVIDIA, the prepared-input FlashInfer TRT-LLM path
 skips CUDA-graph padding rows when routing runs outside the expert kernel.
 The router writes expert IDs of `-1` and zero weights in its existing fused

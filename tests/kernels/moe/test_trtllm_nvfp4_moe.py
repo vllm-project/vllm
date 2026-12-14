@@ -38,6 +38,9 @@ from vllm.model_executor.layers.fused_moe.config import (
 from vllm.model_executor.layers.fused_moe.experts.trtllm_nvfp4_moe import (
     TrtLlmNvFp4ExpertsModular,
 )
+from vllm.model_executor.layers.fused_moe.post_expert_norm import (
+    fused_post_expert_finalize,
+)
 from vllm.model_executor.layers.quantization.utils.flashinfer_fp4_moe import (
     prepare_static_weights_for_trtllm_fp4_moe,
     reorder_w1w3_to_w3w1,
@@ -318,6 +321,48 @@ def test_trtllm_fp4_moe_no_graph(
             apply_router_weight_on_input=False,
         )
         assert isinstance(trtllm_output, torch.Tensor)
+
+        if activation == MoEActivation.RELU2_NO_MUL:
+            scales = torch.randn(e, k, device=a.device)
+            reference = torch.empty_like(a)
+
+            def normalize_routes(routes, output):
+                ids = routes.topk_ids
+                torch.testing.assert_close(ids, topk_ids)
+                idx = routes.expanded_idx_to_permuted_idx
+                rows = routes.gemm2_permuted[idx.long()].float()
+                normalized = torch.nn.functional.rms_norm(rows, (k,), eps=1e-6)
+                scaled = (normalized * scales[ids.long()]).to(dtype)
+                weights = routes.expert_weights
+                reference.copy_((scaled.float() * weights.float().unsqueeze(-1)).sum(1))
+                fused_post_expert_finalize(
+                    routes.gemm2_permuted,
+                    scales,
+                    weights,
+                    1e-6,
+                    0.0,
+                    False,
+                    output,
+                    topk_ids=ids,
+                    permuted_idx=idx,
+                    round_routes=True,
+                )
+
+            trtllm_experts.fused_experts.post_gemm2_hook = normalize_routes
+            normalized_output = trtllm_experts.apply(
+                hidden_states=a,
+                w1=w1_q,
+                w2=w2_q,
+                topk_weights=topk_weights,
+                topk_ids=topk_ids,
+                activation=activation,
+                global_num_experts=e,
+                expert_map=None,
+                apply_router_weight_on_input=False,
+            )
+            torch.testing.assert_close(
+                normalized_output, reference, atol=0.002, rtol=0.02
+            )
 
         # Reference: round-trip activations and weights through FP4
         # quant/dequant so the comparison isolates kernel/activation behavior
