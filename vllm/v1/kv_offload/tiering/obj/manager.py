@@ -3,6 +3,7 @@
 """Object store secondary tier implementation."""
 
 import ctypes
+import threading
 import time
 from collections.abc import Iterable
 from typing import TYPE_CHECKING, ClassVar, NamedTuple
@@ -76,7 +77,17 @@ class TransferEntry(NamedTuple):
     xfer_handle: "nixl_xfer_handle"
     files_desc: object
     obj_handle: "nixl_prepped_dlist_handle"
-    submission_failed: bool = False
+    # READ is a promotion, which may still write primary memory after failure.
+    is_load: bool = False
+    # Failed while NIXL may still touch the registered primary buffer.
+    retained: bool = False
+
+
+# Held for the process lifetime when a failed transfer may still touch primary
+# memory. release_xfer_handle returning does not finish S3/Azure async IO, and
+# check_xfer_state only reports the recorded error, so the registration and
+# the handles stay reachable against GC.
+_RETAINED_NATIVE_RESOURCES: list[object] = []
 
 
 def _build_primary_dram_descriptors(
@@ -237,6 +248,7 @@ class ObjectStoreSecondaryTierManager(DeferredPrimaryRegionSetup):
         self._next_obj_dev_id: int = 1  # dev_id=0 is reserved for _exists() probes
 
         self._dram_prepped_handle: nixl_prepped_dlist_handle | None = None
+        self._native_resources_held = False
         self._init_region(self._register_primary_region)
 
     def _register_primary_region(self) -> None:
@@ -339,25 +351,21 @@ class ObjectStoreSecondaryTierManager(DeferredPrimaryRegionSetup):
                 raise RuntimeError("transfer returned ERR")
         except Exception as exc:
             logger.warning("NIXL %s submission failed for job %d: %s", op, job_id, exc)
+            # A transfer handle means NIXL may already be accessing primary
+            # memory. Releasing it does not finish S3/Azure async IO, so keep
+            # the handle whether or not release_xfer_handle would succeed.
             if xfer_handle:
-                try:
-                    self._agent.release_xfer_handle(xfer_handle)
-                except Exception as cleanup_exc:
-                    # The transfer may still access primary-tier memory, so
-                    # keep it until release succeeds. Publishing now would
-                    # allow the primary tier to reuse those blocks.
-                    logger.warning(
-                        "release_xfer_handle failed for job %d: %s",
-                        job_id,
-                        cleanup_exc,
-                    )
-                    self._transfers[job_id] = TransferEntry(
+                self._hold_failed_transfer(
+                    job_id,
+                    TransferEntry(
                         xfer_handle=xfer_handle,
                         files_desc=files_desc,
                         obj_handle=obj_handle,
-                        submission_failed=True,
-                    )
-                    return
+                        is_load=op == NIXL_READ,
+                    ),
+                    "submission failed",
+                )
+                return
             for method, handle in (
                 ("release_dlist_handle", obj_handle),
                 ("deregister_memory", files_desc),
@@ -376,6 +384,7 @@ class ObjectStoreSecondaryTierManager(DeferredPrimaryRegionSetup):
             xfer_handle=xfer_handle,
             files_desc=files_desc,
             obj_handle=obj_handle,
+            is_load=op == NIXL_READ,
         )
 
     def lookup(self, key: OffloadKey, req_context: ReqContext) -> LookupResult:
@@ -423,50 +432,71 @@ class ObjectStoreSecondaryTierManager(DeferredPrimaryRegionSetup):
         if self.is_ready():
             self._lookup_manager.flush()
 
-    def _poll_active_transfers(self) -> None:
-        """Poll all in-flight transfers once; move newly-completed (success or
-        failure) into `_pending_results` and release their NIXL handles."""
-        for job_id, entry in list(self._transfers.items()):
-            if entry.submission_failed:
-                success = False
-            else:
-                try:
-                    state = self._agent.check_xfer_state(entry.xfer_handle)
-                except Exception as exc:
-                    success = False
-                    logger.warning(
-                        "check_xfer_state raised for job %d: %s", job_id, exc
-                    )
-                else:
-                    if state == NIXL_PROC:
-                        continue
-                    if state == NIXL_DONE:
-                        success = True
-                    else:
-                        success = False
-                        logger.warning("transfer failed job=%d state=%s", job_id, state)
+    def _hold_failed_transfer(
+        self, job_id: JobId, entry: TransferEntry, reason: str
+    ) -> None:
+        """Keep a failed transfer's NIXL resources for the process lifetime.
 
+        A store failure is not published, so the primary pin stays. A failed
+        promotion is published with an event that is never set; the tiering
+        manager then keeps the target chunks out of the free pool.
+        """
+        logger.warning(
+            "Holding OBJ transfer %d (%s); NIXL may still access primary memory",
+            job_id,
+            reason,
+        )
+        self._transfers[job_id] = entry._replace(retained=True)
+        if entry.is_load:
+            self._pending_results.append(
+                JobResult(
+                    job_id=job_id,
+                    success=False,
+                    deferred_release=threading.Event(),
+                )
+            )
+
+    def _poll_active_transfers(self) -> None:
+        """Poll in-flight transfers once.
+
+        A transfer that fails, or whose state cannot be read, is retained:
+        check_xfer_state only returns the recorded error and does not wait
+        for the rest of the async IO. A completed transfer is released and
+        reported, retrying the handle release until it succeeds.
+        """
+        for job_id, entry in list(self._transfers.items()):
+            if entry.retained:
+                continue
+            try:
+                state = self._agent.check_xfer_state(entry.xfer_handle)
+            except Exception as exc:
+                self._hold_failed_transfer(job_id, entry, f"check_xfer_state: {exc}")
+                continue
+            if state == NIXL_PROC:
+                continue
+            if state != NIXL_DONE:
+                self._hold_failed_transfer(job_id, entry, f"state {state}")
+                continue
+
+            # Telemetry is optional: some NIXL builds are compiled without
+            # it and raise here. A metrics failure must not fail a transfer
+            # that already completed.
             transfer_time = None
-            if success:
-                # Telemetry is optional: some NIXL builds are compiled without
-                # it and raise here. A metrics failure must not fail a transfer
-                # that already completed.
-                try:
-                    telemetry = self._agent.get_xfer_telemetry(entry.xfer_handle)
-                except Exception:
-                    logger.warning_once(
-                        "NIXL transfer telemetry is unavailable; offload "
-                        "transfer timings will be omitted."
-                    )
-                else:
-                    transfer_time = telemetry.xferDuration / 1e6
+            try:
+                telemetry = self._agent.get_xfer_telemetry(entry.xfer_handle)
+            except Exception:
+                logger.warning_once(
+                    "NIXL transfer telemetry is unavailable; offload "
+                    "transfer timings will be omitted."
+                )
+            else:
+                transfer_time = telemetry.xferDuration / 1e6
 
             try:
                 self._agent.release_xfer_handle(entry.xfer_handle)
             except Exception as exc:
-                # Keep the entry until NIXL confirms that the transfer handle
-                # can be released. The transfer may still access primary-tier
-                # memory, so publishing its result would allow unsafe reuse.
+                # The transfer completed, but the handle is not released yet.
+                # Keep the entry and retry on a later poll before publishing.
                 logger.warning("release_xfer_handle failed for job %d: %s", job_id, exc)
                 continue
 
@@ -488,7 +518,7 @@ class ObjectStoreSecondaryTierManager(DeferredPrimaryRegionSetup):
             self._pending_results.append(
                 JobResult(
                     job_id=job_id,
-                    success=success,
+                    success=True,
                     transfer_time=transfer_time,
                 )
             )
@@ -537,16 +567,27 @@ class ObjectStoreSecondaryTierManager(DeferredPrimaryRegionSetup):
             self.events.clear()
 
     def drain_jobs(self) -> None:
-        """Block until every submitted transfer has completed or failed.
+        """Block until every transfer that can be completed has finished.
 
-        nixl exposes only `check_xfer_state` (poll-based), so this loops
-        until `_transfers` is empty. Results accumulate in
-        `_pending_results` and are surfaced by the next
-        `get_finished_jobs()` call.
+        A failed transfer that may still touch primary memory is retained
+        for the process lifetime, and this does not return while one is
+        held. Its promotion deferred_release event is never set.
         """
         start = time.monotonic()
         warned = False
+        held_logged = False
         while self._transfers:
+            if all(entry.retained for entry in self._transfers.values()):
+                if not held_logged:
+                    logger.error(
+                        "ObjectStoreSecondaryTierManager.drain_jobs: holding "
+                        "%d failed transfer(s) that may still access primary "
+                        "memory; not returning",
+                        len(self._transfers),
+                    )
+                    held_logged = True
+                time.sleep(60)
+                continue
             self._poll_active_transfers()
             if not self._transfers:
                 break
@@ -560,11 +601,34 @@ class ObjectStoreSecondaryTierManager(DeferredPrimaryRegionSetup):
                 warned = True
             time.sleep(0.001)
 
+    def _hold_native_resources(self) -> None:
+        """Keep the primary mapping alive for transfers NIXL may still use."""
+        self._native_resources_held = True
+        retained: list[object] = [self._agent]
+        if self._primary_reg is not None:
+            retained.append(self._primary_reg)
+        if self._dram_prepped_handle is not None:
+            retained.append(self._dram_prepped_handle)
+        retained.extend(self._transfers.values())
+        view = self._primary_kv_view
+        if view is not None:
+            # Export the buffer so GC cannot unmap memory NIXL may still write.
+            retained.append(ctypes.c_char.from_buffer(view))
+        _RETAINED_NATIVE_RESOURCES.extend(retained)
+        logger.warning(
+            "OBJ shutdown is keeping the primary registration: %d failed "
+            "transfer(s) may still be accessing it",
+            sum(1 for entry in self._transfers.values() if entry.retained),
+        )
+
     def shutdown(self) -> None:
         super().shutdown()
-        if not self.is_ready():
+        if not self.is_ready() or self._native_resources_held:
             return
         self._lookup_manager.shutdown()
+        if any(entry.retained for entry in self._transfers.values()):
+            self._hold_native_resources()
+            return
         for job_id, entry in self._transfers.items():
             try:
                 self._agent.release_xfer_handle(entry.xfer_handle)
