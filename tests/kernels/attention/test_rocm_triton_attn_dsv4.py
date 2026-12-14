@@ -113,7 +113,7 @@ def test_unpaged_mqa_logits_preserves_intervals_and_scale_layout(
     torch.testing.assert_close(actual[valid], expected[valid], rtol=1e-3, atol=1e-3)
 
 
-@pytest.mark.parametrize("num_heads", [32, 64])
+@pytest.mark.parametrize("num_heads", [24, 32, 64])
 @pytest.mark.parametrize("column_scales", [False, True])
 def test_fp8_mqa_logits_triton(num_heads: int, column_scales: bool):
     from vllm.v1.attention.ops import rocm_aiter_mla_sparse as mod

@@ -1029,8 +1029,8 @@ def _fp8_mqa_logits_bf16_triton_kernel(
     BM: tl.constexpr,
     BN: tl.constexpr,
 ):
-    pid_m = tl.program_id(0)
-    pid_n = tl.program_id(1)
+    pid_m = tl.program_id(0).to(tl.int64)
+    pid_n = tl.program_id(1).to(tl.int64)
     m0 = pid_m * BM
     n0 = pid_n * BN
 
