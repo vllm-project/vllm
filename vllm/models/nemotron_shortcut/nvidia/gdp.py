@@ -49,7 +49,10 @@ from vllm.model_executor.layers.mamba.checkpoint import (
     MambaPrefillCheckpointExporter,
     MambaPrefillCheckpointMetadata,
 )
-from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
+from vllm.model_executor.layers.mamba.mamba_utils import (
+    create_conv_temporal_state_spec,
+    is_conv_state_dim_first,
+)
 from vllm.model_executor.layers.mamba.ops.causal_conv1d import (
     causal_conv1d_fn,
     causal_conv1d_update,
@@ -240,6 +243,26 @@ def gdp_replay_state_shape(
         (heads, 2, ring, num_householder, head_v_dim),
         (heads, 2, ring),
     )
+
+
+def gdp_conv_parts(
+    tp_world_size: int,
+    num_k_heads: int,
+    num_v_heads: int,
+    head_k_dim: int,
+    head_v_dim: int,
+    num_householder: int,
+) -> dict[str, int]:
+    """This rank's channels of each part of the conv state, in memory order:
+    `num_householder` values, `num_householder` keys, then the query. Each part
+    is sharded across TP by heads."""
+    value = divide(num_v_heads, tp_world_size) * head_v_dim
+    key = divide(num_k_heads, tp_world_size) * head_k_dim
+    return {
+        **{f"v{i}": value for i in range(num_householder)},
+        **{f"k{i}": key for i in range(num_householder)},
+        "q": key,
+    }
 
 
 # FlashInfer's GDP kernels: the module, the function the mixer calls, and the
@@ -724,6 +747,24 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
             self.model_config.dtype,
             self.cache_config.mamba_cache_dtype,
             self.cache_config.mamba_ssm_cache_dtype,
+        )
+
+    def get_kv_cache_spec(self, vllm_config):
+        spec = super().get_kv_cache_spec(vllm_config)
+        if len(spec.shapes) != 2:
+            # The replay page (conv ring, checkpoint and K / U / g rings) has
+            # no declared parts yet; KV connectors reject GDP replay.
+            return spec
+        return create_conv_temporal_state_spec(
+            spec,
+            gdp_conv_parts(
+                get_tensor_model_parallel_world_size(),
+                self.config.gdp_num_groups,
+                self.config.gdp_num_heads,
+                self.key_head_dim,
+                self.head_dim,
+                self.num_householder,
+            ),
         )
 
     def get_state_shape(self) -> tuple[tuple[int, ...], ...]:
