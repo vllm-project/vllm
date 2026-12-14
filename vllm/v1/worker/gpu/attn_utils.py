@@ -461,6 +461,10 @@ def build_slot_mappings_by_layer(
     return slot_mappings_by_layer
 
 
+# Cache-miss sentinel for build_attn_metadata's Mamba metadata reuse.
+_NOT_CACHED = object()
+
+
 def build_attn_metadata(
     attn_groups: list[list[AttentionGroup]],
     num_reqs: int,
@@ -538,6 +542,39 @@ def build_attn_metadata(
                 num_logits_indices=fast_prefill.num_logits_indices,
                 max_logits_per_req=fast_prefill.max_logits_per_req,
             )
+        # When every attention group of this KV cache group meets the reuse_key
+        # conditions below and already has cached metadata, all it runs is
+        # update_block_table(), which never reads the CommonAttentionMetadata:
+        # skip building it and look the cache up once. Anything else takes the
+        # general path below.
+        if (
+            cached_metadata
+            and common_attn_metadata_extra_kwargs.get("mamba_prefill_checkpoints")
+            is None
+        ):
+            reused: list[tuple[AttentionGroup, Any, Any]] = []
+            for attn_group in groups:
+                attn_metadata_builder = attn_group.get_metadata_builder(ubatch_idx)
+                if not (
+                    attn_metadata_builder.supports_update_block_table
+                    and isinstance(attn_group.kv_cache_spec, MambaSpec)
+                ):
+                    break
+                source = cached_metadata.get(
+                    (attn_group.kv_cache_spec, type(attn_metadata_builder)),
+                    _NOT_CACHED,
+                )
+                if source is _NOT_CACHED:
+                    break
+                reused.append((attn_group, attn_metadata_builder, source))
+            else:
+                for attn_group, attn_metadata_builder, source in reused:
+                    metadata = attn_metadata_builder.update_block_table(
+                        source, block_table, slot_mapping
+                    )
+                    for layer_name in attn_group.layer_names:
+                        attn_metadata[layer_name] = metadata
+                continue
         common_attn_metadata = CommonAttentionMetadata(
             query_start_loc=query_start_loc_gpu,
             query_start_loc_cpu=query_start_loc_cpu,
