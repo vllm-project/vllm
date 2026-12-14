@@ -711,7 +711,6 @@ def test_top_k_per_row_decode_split_work_short_rows(top_k: int) -> None:
 @requires_gfx950
 @torch.inference_mode()
 def test_top_k_per_row_decode_gfx950_k512_few_rows_one_block() -> None:
-    """Keep rows of few-row calls up to 36K positions in one block."""
     next_n, width, narrow_width, top_k = 7, 524_288, 36_864, 512
     gen = torch.Generator(device="cuda").manual_seed(0)
     lengths = torch.tensor([20_000, 36_864], dtype=torch.int32, device="cuda")
