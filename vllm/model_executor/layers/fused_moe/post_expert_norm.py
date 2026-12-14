@@ -138,6 +138,13 @@ def _post_expert_finalize_loop_kernel(
     )
 
 
+def _warp_size(routed: torch.Tensor, expert_map: torch.Tensor | None) -> int:
+    # Only expert-map calls depend on the warp size.
+    if expert_map is None:
+        return 32
+    return torch.cuda.get_device_properties(routed.device).warp_size
+
+
 def _launch_finalize(
     routed: torch.Tensor,
     weight: torch.Tensor | None,
@@ -164,6 +171,7 @@ def _launch_finalize(
         stride_xt, stride_xk = routed.stride(0), routed.stride(1)
     block_h = triton.next_power_of_2(H)
     block_k = triton.next_power_of_2(K)
+    warp_size = _warp_size(routed, expert_map)
     extra = {
         "expert_ids_ptr": topk_weights if topk_ids is None else topk_ids,
         "expert_map_ptr": topk_weights if expert_map is None else expert_map,
@@ -180,6 +188,13 @@ def _launch_finalize(
         extra["PER_EXPERT_WEIGHT"] = per_expert_weight
         extra["ROUND_ROUTES"] = round_routes
     width = block_k * block_h if tiled else block_h
+    if width < 4096:
+        num_warps = 4
+    elif expert_map is None:
+        num_warps = 8
+    else:
+        # Expert-map calls run 256 threads a row.
+        num_warps = 256 // warp_size
     kernel[(T,)](
         routed,
         weight if weight is not None else routed,
@@ -199,7 +214,7 @@ def _launch_finalize(
         BLOCK_H=block_h,
         HAS_WEIGHT=weight is not None,
         WEIGHT_FIRST=weight_first,
-        num_warps=8 if width >= 4096 else 4,
+        num_warps=num_warps,
         **extra,
     )
     return out
@@ -242,12 +257,7 @@ def fused_post_expert_finalize(
     assert out.shape == (T, H) and topk_weights.shape == (T, K)
     if T == 0:
         return out
-    # Only expert-map calls depend on the warp size.
-    warp_size = (
-        32
-        if expert_map is None
-        else torch.cuda.get_device_properties(routed.device).warp_size
-    )
+    warp_size = _warp_size(routed, expert_map)
     block_h = triton.next_power_of_2(H)
     assert block_h <= 16384, "row too wide for the single-tile finalize"
     block_k = triton.next_power_of_2(K)
