@@ -1,0 +1,302 @@
+--- a/vllm/distributed/parallel_state.py
++++ b/vllm/distributed/parallel_state.py
+@@ -766,7 +766,26 @@
+         # Launch before yielding: the comm stream then waits on a compute event
+         # recorded after every read of whichever freed block the output reuses.
+         dbo_switch_to_comm_sync("all-reduce-overlap")
+-        out = self.device_communicator.all_reduce(input_)
++        if (self.world_size == 4 and input_.dtype == torch.bfloat16 and input_.ndim == 2
++                and input_.shape[1] == 2048 and 6144 <= input_.shape[0] <= 8192
++                and getattr(self.device_communicator, "quantized_ar", None) is None):
++            from q4_tp_pairwise import gather_pairwise
++            out = gather_pairwise(input_, self.device_group)
++        elif self.world_size == 4 and input_.dtype == torch.bfloat16 and input_.ndim == 2 and input_.shape[1] == 2048 and input_.shape[0] > 1024:
++            # Keep each BF16 TP4 collective within the measured pairwise reduction range.
++            if not getattr(self, "_logged_tp49", False):
++                print("Q4_TP49", self.unique_name, input_.shape, input_.dtype, flush=True)
++                self._logged_tp49 = True
++            chunks = []
++            for slab in input_.split(2048, dim=0):
++                if slab.shape[0] == 2048 or slab.shape[0] <= 1024:
++                    chunks.append(self.device_communicator.all_reduce(slab.contiguous()))
++                else:
++                    chunks.extend(self.device_communicator.all_reduce(chunk.contiguous())
++                                  for chunk in slab.split(1024, dim=0))
++            out = chunks[0] if len(chunks) == 1 else torch.cat(chunks, dim=0)
++        else:
++            out = self.device_communicator.all_reduce(input_)
+         dbo_yield_and_switch_from_comm_to_compute("all-reduce-overlap")
+         return out
+
+--- a/vllm/model_executor/models/qwen3_vl.py
++++ b/vllm/model_executor/models/qwen3_vl.py
+@@ -500,7 +500,12 @@
+         rotary_pos_emb_sin: torch.Tensor,
+         max_seqlen: torch.Tensor,  # Only used for Flash Attention
+         sequence_lengths: torch.Tensor,  # Only used for FlashInfer CuDNN backend
++        q4_layout=None,
+     ) -> torch.Tensor:
++        _meta=q4_layout
++        if _meta is not None:
++            from q4_vision import block
++            return block(self,x,_meta,True)
+         x = x + self.attn(
+             self.norm1(x),
+             cu_seqlens=cu_seqlens,
+@@ -877,6 +882,12 @@
+         hidden_states = self.input_norm(
+             x.to(device=self.device, non_blocking=True), self.dtype
+         )
++        import os as _os
++        if grid_thw is not None:
++            # Both image processors start with 8-bit RGB. Invert their 1:1 normalization,
++            # then apply identical FP32 centering before the BF16 patch projection.
++            rgb=((hidden_states.float()+1.0)*127.5).round()
++            hidden_states=((rgb-127.5)/127.5).bfloat16()
+         hidden_states = self.patch_embed(hidden_states)
+
+         if encoder_metadata is None:
+@@ -887,6 +898,11 @@
+             encoder_metadata = self.prepare_encoder_metadata(grid_thw_list)
+
+         pos_embeds = encoder_metadata["pos_embeds"]
++        from q4_vision import layout,interp,merge
++        _meta=None
++        if grid_thw is not None:
++            _meta=layout(grid_thw,hidden_states.device)
++            pos_embeds=interp(self.pos_embed,_meta)
+         hidden_states = hidden_states + pos_embeds
+         hidden_states = hidden_states.unsqueeze(1)
+
+@@ -894,6 +910,7 @@
+         for layer_num, blk in enumerate(self.blocks):
+             hidden_states = blk(
+                 hidden_states,
++                q4_layout=_meta,
+                 cu_seqlens=encoder_metadata["cu_seqlens"],
+                 rotary_pos_emb_cos=encoder_metadata["rotary_pos_emb_cos"],
+                 rotary_pos_emb_sin=encoder_metadata["rotary_pos_emb_sin"],
+@@ -906,7 +923,7 @@
+                     hidden_states
+                 )
+                 deepstack_feature_lists.append(deepstack_feature)
+-        hidden_states = self.merger(hidden_states)
++        hidden_states = merge(self.merger,hidden_states,True) if _meta is not None else self.merger(hidden_states)
+         hidden_states = torch.cat(
+             [hidden_states] + deepstack_feature_lists, dim=1
+         )  # [seq_len, hidden_size * (1 + depth_of_deepstack)]
+--- a/vllm/v1/core/sched/scheduler.py
++++ b/vllm/v1/core/sched/scheduler.py
+@@ -106,6 +106,9 @@
+         collect_stats: bool = False,
+     ) -> None:
+         self.vllm_config = vllm_config
++        self._q4_chunk_prompts = (vllm_config.speculative_config is None
++                and not vllm_config.cache_config.enable_prefix_caching
++                and vllm_config.model_config.hf_config.model_type in ("qwen4_moe", "qwen4_exp"))
+         self.scheduler_config = vllm_config.scheduler_config
+         self.cache_config = vllm_config.cache_config
+         self.lora_config = vllm_config.lora_config
+@@ -678,6 +681,15 @@
+         )
+         return blocks, num_local, shared_prefix_boundary, False
+
++    def _q4_clip_prompt(self, request, start, count):
++        if not self._q4_chunk_prompts:
++            return count
++        cut = max(0, (request.num_prompt_tokens - 1) // 32 * 32)
++        end = start + count
++        if start < cut and end < cut:
++            return max(0, end // 32 * 32 - start)
++        return count
++
+     def _reserve_prefill_lookahead(
+         self,
+         request: Request,
+@@ -694,6 +706,7 @@
+         Either finish the prefill or leave at least num_prefill_lookahead for
+         the next chunk. No-op for eagle-family drafters (lookahead 1).
+         """
++        num_new_tokens = self._q4_clip_prompt(request, num_computed_tokens, num_new_tokens)
+         remaining = request.num_tokens - num_computed_tokens - num_new_tokens
+         if 0 < remaining < self.num_prefill_lookahead:
+             num_new_tokens -= self.num_prefill_lookahead - remaining
+@@ -2108,7 +2121,18 @@
+         for input_id in duplicate_input_ids:
+             self.encoder_cache_manager.check_and_update_cache(request, input_id)
+
+-    def _try_schedule_encoder_inputs(
++    def _try_schedule_encoder_inputs(self, request, num_computed_tokens, num_new_tokens,
++                                     encoder_compute_budget, shift_computed_tokens=0):
++        count = self._q4_clip_prompt(request, num_computed_tokens, num_new_tokens)
++        while True:
++            plan = self._plan_encoder_inputs(request, num_computed_tokens, count,
++                                             encoder_compute_budget, shift_computed_tokens)
++            allowed = self._q4_clip_prompt(request, num_computed_tokens, plan[1])
++            if allowed == plan[1]:
++                return plan
++            count = allowed
++
++    def _plan_encoder_inputs(
+         self,
+         request: Request,
+         num_computed_tokens: int,
+--- a/vllm/v1/worker/gpu/cudagraph_utils.py
++++ b/vllm/v1/worker/gpu/cudagraph_utils.py
+@@ -87,6 +87,8 @@
+     num_active_loras: int = 0
+     # Number of microbatches the batch is split into (DBO). 1 means no splitting.
+     num_ubatches: int = 1
++    q4_dense_graph: bool = False
++    q4_long_graph: bool = False
+
+
+ def make_cudagraph_stats(
+@@ -391,6 +393,15 @@
+         for desc in decode_descs + token_keyed_descs:
+             descs_by_mode[desc.cg_mode].append(desc)
+         for mode, descs in descs_by_mode.items():
++            if (mode == CUDAGraphMode.FULL and self.vllm_config.speculative_config is None
++                    and self.vllm_config.parallel_config.data_parallel_size == 1
++                    and self.vllm_config.model_config.hf_config.model_type in ("qwen4_moe", "qwen4_exp")
++                    and {d.num_tokens for d in descs} == {4, 8, 12, 16, 24, 32, 48, 56, 64}):
++                choices = [d for d in descs if d.num_tokens == d.num_reqs
++                           and d.num_ubatches == 1 and d.num_active_loras == 0
++                           and (d.uniform_token_count == 1 or (d.uniform_token_count is None and d.max_query_len == 1))]
++                descs.extend(replace(d, q4_long_graph=True) for d in choices)
++                descs.extend(replace(d, q4_dense_graph=True) for d in choices)
+             descs.sort(key=lambda d: d.num_tokens, reverse=True)
+             self._capture_descs[mode] = descs
+
+@@ -502,7 +513,8 @@
+                     forward_fn = create_forward_fn(desc, warmup=True)
+
+                     # Warmup
+-                    forward_fn(CUDAGraphMode.NONE)
++                    from q4_decode_classes import capture_forward
++                    capture_forward(self, desc, forward_fn, CUDAGraphMode.NONE)
+
+                     # Capture
+                     logger.debug(
+@@ -537,7 +549,7 @@
+                                 graph, pool, stream=self._capture_stream(desc)
+                             ),
+                         ):
+-                            forward_fn(CUDAGraphMode.FULL)
++                            capture_forward(self, desc, forward_fn, CUDAGraphMode.FULL)
+                             # Join offloader's copy stream after forward to avoid
+                             # unjoined stream error. The last layer's start_prefetch
+                             # forks copy_stream, but wait_prefetch only happens in
+--- a/vllm/v1/worker/gpu/mm/encoder_runner.py
++++ b/vllm/v1/worker/gpu/mm/encoder_runner.py
+@@ -169,7 +169,7 @@
+         order = sorted(range(len(mm_kwargs)), key=lambda i: mm_kwargs[i][0])
+         encoder_outputs: list[torch.Tensor] = []
+         for modality, num_items, mm_kwargs_batch in group_and_batch_mm_kwargs(
+-            [mm_kwargs[i] for i in order], device=self.device, pin_memory=PIN_MEMORY
++            [mm_kwargs[i] for i in order], device=self.device, pin_memory=False
+         ):
+             cg_manager = self.cudagraph_manager
+             cudagraph_output = (
+--- a/vllm/v1/worker/gpu/model_runner.py
++++ b/vllm/v1/worker/gpu/model_runner.py
+@@ -1930,6 +1930,23 @@
+             # cross-attention cache with dynamic encoder outputs.
+             skip_compiled = True
+
++        # One remaining prompt token over a live cache can normally use a decode graph.
++        # A graph for generated rows has no per-prompt TextGR tile. Run that prompt row
++        # with the same canonical geometry as the actor, including when it is the last row.
++        if (not dummy_run and batch_req_state is not None and batch_req_state.has_prefill
++                and self.vllm_config.model_config.hf_config.model_type in ("qwen4_moe", "qwen4_exp")
++                and self.vllm_config.speculative_config is None
++                and not self.vllm_config.cache_config.enable_prefix_caching):
++            idx = batch_req_state.idx_mapping_np
++            from q4_prompt_qsa import MAX_CANONICAL_TOKENS
++            prompt_lengths = self.req_states.prompt_len.np[idx]
++            computed = self.req_states.num_computed_tokens_np[idx]
++            wide_end = prompt_lengths // 512 * 512
++            sparse_prompt_end = np.minimum(prompt_lengths, MAX_CANONICAL_TOKENS)
++            needs_prompt_attention = (computed >= 2048) & (computed < sparse_prompt_end)
++            skip_compiled |= bool((batch_req_state.is_prefilling_np
++                                   & ((computed < wide_end) | needs_prompt_attention)).any())
++
+         batch_desc, dp_sync_state = dispatch_cg_and_sync_dp(
+             self.cudagraph_manager,
+             num_reqs,
+@@ -1948,6 +1965,40 @@
+             allow_skip_drafts=scheduler_output.skip_drafts,
+         )
+
++        # Read the scheduler-owned counters before prepare_inputs mutates state.
++        # The generic Ascend metadata may report the model limit (1,048,576), even for 1K prefill.
++        q4_segments = None
++        hc_segments = None
++        q4_eager_bound = None
++        if (batch_desc.cg_mode != CUDAGraphMode.FULL and not dummy_run and batch_req_state is not None
++                and self.vllm_config.model_config.hf_config.model_type in ("qwen4_moe", "qwen4_exp")
++                and self.vllm_config.speculative_config is None and len(batch_req_state.idx_mapping_np)):
++            host_ends = (self.req_states.num_computed_tokens_np[batch_req_state.idx_mapping_np]
++                         + batch_req_state.num_scheduled_tokens)
++            q4_eager_bound = int(host_ends.max())
++            if not self.vllm_config.cache_config.enable_prefix_caching:
++                from q4_phase_gdn import prefix_length
++                idx = batch_req_state.idx_mapping_np
++                hc_segments = tuple(
++                    (int(end) - int(count), int(count), int(prompt))
++                    for end, count, prompt in zip(
++                        host_ends, batch_req_state.num_scheduled_tokens, self.req_states.prompt_len.np[idx], strict=True)
++                )
++                q4_segments = tuple((start, count, prefix_length(prompt)) for start, count, prompt in hc_segments)
++        if batch_desc.cg_mode == CUDAGraphMode.FULL:
++            from q4_decode_classes import route
++            batch_desc = route(self, batch_desc, batch_req_state, num_toks, dummy_run)
++
++        if (not getattr(self, "_q4_sparse_graph_seen", False) and not dummy_run
++                and batch_desc.cg_mode == CUDAGraphMode.FULL and batch_req_state is not None
++                and len(batch_req_state.idx_mapping_np) > 0):
++            # CPU scheduler metadata. Record one real sparse decode graph per worker.
++            live_length = int((self.req_states.num_computed_tokens_np[batch_req_state.idx_mapping_np]
++                               + batch_req_state.num_scheduled_tokens).max())
++            if live_length > 2048:
++                print("Q4_SPARSE_GRAPH", self.dp_rank, live_length, batch_desc.num_tokens, flush=True)
++                self._q4_sparse_graph_seen = True
++
+         if batch_desc.num_tokens == 0:
+             # All DP ranks have zero tokens to run.
+             empty_output = self.kv_connector.no_forward(scheduler_output)
+@@ -2077,7 +2128,8 @@
+                     [g for g in groups if not isinstance(g.kv_cache_spec, MambaSpec)]
+                     for groups in attn_groups
+                 ]
+-            attn_metadata = self.model_state.prepare_attn(
++            from q4_decode_classes import prepare_for_graph
++            attn_metadata = prepare_for_graph(self, batch_desc,
+                 input_batch,
+                 batch_desc.cg_mode,
+                 block_tables,
+@@ -2088,6 +2140,7 @@
+                 # from the zeroed dummy block tables instead of retaining state
+                 # indices from the previous real batch.
+                 for_capture=dummy_run and batch_desc.cg_mode == CUDAGraphMode.FULL,
++                q4_eager_bound=q4_eager_bound, q4_phase_spans=q4_segments, q4_prompt_spans=hc_segments,
+             )
+
+         input_ids = input_batch.input_ids
+@@ -2215,7 +2268,14 @@
+                         self.model, model_inputs
+                     )
+                 else:
+-                    # Eager (NONE): call the raw model directly.
+-                    model_output = self.model(**model_inputs)
++                    if q4_segments is None:
++                        model_output = self.model(**model_inputs)
++                    else:
++                        from q4_prompt_textgr import scheduled_rows
++                        token = scheduled_rows.set(hc_segments)
++                        try:
++                            model_output = self.model(**model_inputs)
++                        finally:
++                            scheduled_rows.reset(token)
+
+         self.kv_connector.finish_forward()
