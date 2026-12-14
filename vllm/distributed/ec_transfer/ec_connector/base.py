@@ -270,6 +270,14 @@ class ECConnectorBase(ABC):
         """Provide a read-only query for each input's cached embedding count."""
         return
 
+    def set_waiting_lora_blocked(self, is_blocked: Callable[["Request"], bool]) -> None:
+        """Supply this step's LoRA eligibility query until metadata is built."""
+        return
+
+    def set_waiting_kv_lookup_blocked(self, request: "Request", blocked: bool) -> None:
+        """Report whether a waiting request's KV lookup is pending."""
+        return
+
     @abstractmethod
     def has_cache_item(
         self,
