@@ -9,7 +9,7 @@ import json
 import ssl
 from collections.abc import Sequence
 from dataclasses import field
-from typing import Any, Literal, get_args
+from typing import Any, Literal
 
 import vllm.envs as envs
 from vllm.config import config
@@ -25,11 +25,11 @@ from vllm.entrypoints.launchers.utils.constants import (
 )
 from vllm.entrypoints.openai.models.protocol import LoRAModulePath
 from vllm.logger import init_logger
-from vllm.renderers import ReasoningEffort
 from vllm.renderers.chat_utils import (
     ChatTemplateContentFormatOption,
     validate_chat_template,
 )
+from vllm.renderers.params import validate_reasoning_effort_map
 from vllm.tool_parsers import ToolParserManager
 from vllm.tool_parsers.tool_strict_level import ToolStrictLevelName
 from vllm.utils.argparse_utils import FlexibleArgumentParser
@@ -550,25 +550,6 @@ def validate_grpc_port_arg(args: argparse.Namespace) -> None:
         raise ValueError("--grpc-port must be between 0 and 65535")
     if args.grpc_port != 0 and args.grpc_port == args.port and not args.uds:
         raise ValueError("--grpc-port must differ from --port when HTTP uses TCP")
-
-
-def validate_reasoning_effort_map(effort_map: Any) -> None:
-    if effort_map is None:
-        return
-
-    efforts = get_args(ReasoningEffort)
-    if not isinstance(effort_map, dict) or not all(
-        isinstance(value, str) for value in effort_map.values()
-    ):
-        raise ValueError(
-            "Error: --reasoning-effort-map must be a JSON object mapping "
-            "reasoning efforts to strings."
-        )
-    if unknown := sorted(set(effort_map) - set(efforts)):
-        raise ValueError(
-            f"Error: --reasoning-effort-map has unknown efforts {unknown}; "
-            f"keys must be one of {list(efforts)}."
-        )
 
 
 def validate_parsed_serve_args(args: argparse.Namespace):
