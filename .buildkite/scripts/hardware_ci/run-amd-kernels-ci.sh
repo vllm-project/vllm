@@ -74,6 +74,4 @@ if [[ $rc != 0 && -d "$WORK/out" ]]; then
   cp -a "$WORK/out/." "$diag/" || true
 fi
 
-# Draft debug mode: force non-zero exit so `/ci retry` keeps re-running only this step.
-echo "[debug] amd-kernels suite finished with rc=$rc in ${elapsed}s; forcing exit 1 for /ci retry"
-exit 1
+exit "$rc"
