@@ -18,10 +18,12 @@ use crate::error::ErrorKind;
 use crate::event::{AssistantContentBlock, AssistantToolCall};
 use crate::renderer::deepseek_v41::DeepSeekV41ChatRenderer;
 use crate::renderer::test_utils::{
-    FixtureRequestOptions, fixture_chat_request, tool, tool_search_request,
+    FixtureRequestOptions, assert_tool_search_keeps_prompt_prefix, fixture_chat_request, tool,
+    tool_search_request,
 };
 use crate::request::{
-    ChatContentPart, ChatMessage, ChatRequest, ChatTool, GenerationPromptMode, ResolvedToolContext,
+    ChatContentPart, ChatMessage, ChatRequest, ChatTool, ChatToolChoice, GenerationPromptMode,
+    ResolvedToolContext,
 };
 
 fn render_request(request: &ChatRequest) -> String {
@@ -890,6 +892,34 @@ fn tool_references_render_as_tool_names_like_deepseek_recipe() {
     expect_file!["fixtures/tool_search_references.txt"].assert_eq(&render_request(
         &tool_search_request(&["get_weather", "get_time"]),
     ));
+}
+
+/// V4 names only tools it lists: a result referencing a tool that
+/// `tool_choice: none` left out of the prompt is the tools' schema lines,
+/// which have only the names left.
+#[test]
+fn tool_references_to_unlisted_tools_render_as_schema_lines() {
+    let mut request = tool_search_request(&["get_weather", "get_time"]);
+    request.tool_context.tool_choice = ChatToolChoice::None;
+    request.tool_context.exclude_initial_tools_if_none();
+
+    let prompt = render_request(&request);
+    let result = prompt.split_once("<tool_result>").unwrap().1;
+    let result = result.split_once("</tool_result>").unwrap().0;
+    expect![[r#"
+        get_weather
+        get_time"#]]
+    .assert_eq(result);
+}
+
+/// A tool that a search loaded is not listed up front, so the prompt before
+/// the search stays its prefix, and the result is the tool's schema line.
+#[test]
+fn tools_loaded_by_tool_search_render_as_schema_lines() {
+    let prompt = assert_tool_search_keeps_prompt_prefix(render_request);
+    let result = prompt.split_once("<tool_result>").unwrap().1;
+    let result = result.split_once("</tool_result>").unwrap().0;
+    expect![[r#"{"name": "get_weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}, "type": "function", "description": "Weather"}"#]].assert_eq(result);
 }
 
 /// As in deepseek-recipe, special-token spellings in client text encode as
