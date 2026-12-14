@@ -39,8 +39,10 @@ from vllm.distributed import (
     get_tensor_model_parallel_world_size,
 )
 from vllm.distributed.kv_events import BlockStored
-from vllm.distributed.kv_transfer.kv_connector.store.interface import KVKey
-from vllm.distributed.kv_transfer.kv_connector.store.loads import StoreLoadJob
+from vllm.distributed.kv_transfer.kv_connector.store.interface import (
+    KVKey,
+    StoreLoadJob,
+)
 from vllm.distributed.kv_transfer.kv_connector.utils import (
     CircuitBreaker,
     draft_layer_names,
@@ -78,7 +80,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.layout import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.protocol import (  # noqa: E501
     LEASE_MODE,
-    LOOKUP_MODE,
     PRESENCE_MODES,
     PRESENCE_MSG,
     PROBE_MODE,
@@ -1400,44 +1401,38 @@ class KVCacheStoreRecvingThread(KVTransferThread):
 
     def _load_request(self, job: StoreLoadJob):
         req_id = job.request_id
-        # Each key's KV, as Store chunks keyed by the hash at the chunk's end.
-        chunks_per_group: list[list[tuple[int, int]]] = [
-            [] for _ in self.token_databases
-        ]
-        shards_per_group: list[list[StoreShardId]] = [[] for _ in self.token_databases]
-        block_tables: list[dict[int, int]] = [{} for _ in self.token_databases]
-        keys_per_group: list[list[str]] = [[] for _ in self.token_databases]
+        keys_by_group: dict[int, list[tuple[KVKey, int]]] = {}
         for key, block_id in zip(job.keys, job.block_ids, strict=True):
-            g_idx = self.store_group_ids.get(key.group_id)
-            if g_idx is None:
-                continue
-            db = self.token_databases[g_idx]
-            block_tables[g_idx][key.start // db.store_layout.block_size] = block_id
-            for start, end, block_hash in db.process_tokens(
-                key.end, job.block_hashes, key.start
-            ):
-                for store_shard_id in db.store_layout.local_shard_ids:
-                    keys_per_group[g_idx].append(
-                        db.store_layout.key_for(store_shard_id, block_hash)
-                    )
-                    chunks_per_group[g_idx].append((start, end))
-                    shards_per_group[g_idx].append(store_shard_id)
+            keys_by_group.setdefault(self.store_group_ids[key.group_id], []).append(
+                (key, block_id)
+            )
 
         addr_list: list[list[int]] = []
         size_list: list[list[int]] = []
         key_list: list[str] = []
         block_id_list: list[int] = []
-        for g_idx, db in enumerate(self.token_databases):
-            if not chunks_per_group[g_idx]:
-                continue
-            block_table = block_tables[g_idx]
-            block_ids = [NULL_BLOCK_ID] * (max(block_table) + 1)
-            for block_idx, block_id in block_table.items():
-                block_ids[block_idx] = block_id
-            g_addrs, g_sizes, g_block_ids = db.store_layout.prepare_values(
-                chunks_per_group[g_idx], block_ids, shards_per_group[g_idx]
+        for g_idx in sorted(keys_by_group):
+            db = self.token_databases[g_idx]
+            layout = db.store_layout
+            group_keys = keys_by_group[g_idx]
+            block_ids = [NULL_BLOCK_ID] * (
+                max(key.start for key, _ in group_keys) // layout.block_size + 1
             )
-            key_list.extend(keys_per_group[g_idx])
+            # Each key's KV, as Store chunks keyed by the hash at the chunk's end.
+            chunks: list[tuple[int, int]] = []
+            shards: list[StoreShardId] = []
+            for key, block_id in group_keys:
+                block_ids[key.start // layout.block_size] = block_id
+                for start, end, block_hash in db.process_tokens(
+                    key.end, job.block_hashes, key.start
+                ):
+                    for store_shard_id in layout.local_shard_ids:
+                        key_list.append(layout.key_for(store_shard_id, block_hash))
+                        chunks.append((start, end))
+                        shards.append(store_shard_id)
+            g_addrs, g_sizes, g_block_ids = layout.prepare_values(
+                chunks, block_ids, shards
+            )
             addr_list.extend(g_addrs)
             size_list.extend(g_sizes)
             block_id_list.extend(g_block_ids)
@@ -2582,12 +2577,9 @@ class MooncakeStoreWorker:
         objects: dict[str, int] = {}
         # (token database, chunk end) -> the indices of the chunk's objects.
         chunks: dict[tuple[int, int], list[int]] = {}
-        key_objects: list[list[int] | None] = []
+        key_objects: list[list[int]] = []
         for group_id, start, end in keys:
-            g_idx = self.store_group_ids.get(group_id)
-            if g_idx is None:
-                key_objects.append(None)
-                continue
+            g_idx = self.store_group_ids[group_id]
             indices: list[int] = []
             for _, chunk_end, chunk_hash in self.token_dbs[g_idx].process_tokens(
                 end, block_hashes, start
@@ -2640,10 +2632,7 @@ class MooncakeStoreWorker:
         )
         if failed_keys:
             return None
-        return [
-            indices is not None and all(res[i] == 1 for i in indices)
-            for indices in key_objects
-        ]
+        return [all(res[i] == 1 for i in indices) for indices in key_objects]
 
     def get_kv_events(self) -> list[BlockStored]:
         if self.enable_kv_events and self.kv_send_thread is not None:
@@ -2816,10 +2805,6 @@ class LookupKeyClient:
     Routes both store key lookups and admin commands (currently:
     `reset`) to `LookupKeyServer` on worker rank 0. The first frame
     of every request is a named tag from `protocol.py`.
-
-    Lookups lease the keys they find, except with
-    `VLLM_MOONCAKE_STORE_SELECTIVE_LEASE`: then they only probe, and `lease`
-    leases the keys a load reads.
     """
 
     class _LookupExpired(TimeoutError):
@@ -2830,8 +2815,6 @@ class LookupKeyClient:
         extra_config = vllm_config.kv_transfer_config.kv_connector_extra_config
         self._lookup_timeout_s = extra_config.get("lookup_timeout_s", 1.0)
         assert self._lookup_timeout_s > 0, "lookup_timeout_s must be positive"
-        self.selective_lease = envs.VLLM_MOONCAKE_STORE_SELECTIVE_LEASE
-        self._lookup_mode = PROBE_MODE if self.selective_lease else LOOKUP_MODE
         self.circuit_breaker = CircuitBreaker(
             "Mooncake lookup",
             LOOKUP_BREAKER_COOLDOWN_S,
@@ -2961,14 +2944,14 @@ class LookupKeyClient:
         req_id: str,
         keys: Sequence[KVKey],
         block_hashes: Sequence[BlockHash],
+        mode: bytes,
         non_block: bool = False,
     ) -> list[bool] | None:
-        """Whether the store holds each of `keys`. With `non_block`, None until
-        the answer arrives; the answer is then cached until it expires or
+        """Whether the store holds each of `keys`, asked in `mode` (LOOKUP_MODE
+        leases what it finds, PROBE_MODE only probes). With `non_block`, None
+        until the answer arrives; the answer is then cached until it expires or
         `discard()`. A failed or expired lookup answers False for every key."""
-        result = self._query(
-            self._lookups, req_id, keys, block_hashes, self._lookup_mode, non_block
-        )
+        result = self._query(self._lookups, req_id, keys, block_hashes, mode, non_block)
         if not non_block:
             self._drop(self._lookups, req_id)
         return result
@@ -2990,7 +2973,11 @@ class LookupKeyClient:
         return result
 
     def prefetch(
-        self, req_id: str, keys: Sequence[KVKey], block_hashes: Sequence[BlockHash]
+        self,
+        req_id: str,
+        keys: Sequence[KVKey],
+        block_hashes: Sequence[BlockHash],
+        mode: bytes,
     ) -> bool:
         """Start a lookup for a newly added request; a later lookup(req_id)
         reuses it. At most `lookup_prefetch_limit` prefetches are in flight;
@@ -3006,7 +2993,7 @@ class LookupKeyClient:
             deadline = time.monotonic() + self._lookup_timeout_s
             future = self.executor.submit(
                 self._lookup,
-                self._frames(keys, block_hashes, self._lookup_mode),
+                self._frames(keys, block_hashes, mode),
                 len(keys),
                 deadline,
             )

@@ -14,7 +14,6 @@ from unittest.mock import MagicMock, patch
 import pytest
 import torch
 
-import vllm.envs as envs
 from tests.v1.attention.utils import dense_kv_cache_views
 from tests.v1.kv_connector.unit.offloading_connector.utils import (
     circular_buffer_layer,
@@ -34,7 +33,7 @@ from tests.v1.kv_connector.unit.utils import (
     make_store_load_planner,
     plan_store_load,
 )
-from vllm.distributed.kv_transfer.kv_connector.store.loads import StoreLoadJob
+from vllm.distributed.kv_transfer.kv_connector.store.interface import StoreLoadJob
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store import (
     worker as mooncake_store_worker,
 )
@@ -54,8 +53,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.layout import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.protocol import (  # noqa: E501
     LEASE_MODE,
-    LOOKUP_MODE,
-    PROBE_MODE,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.scheduler import (  # noqa: E501
     _partial_tail_non_mamba_puts,
@@ -244,7 +241,6 @@ class _WorkerLookupClient:
 
     def __init__(self, worker):
         self.worker = worker
-        self.selective_lease = envs.VLLM_MOONCAKE_STORE_SELECTIVE_LEASE
 
     def _presence(self, keys, block_hashes, mode):
         rows = [(key.group_id, key.start, key.end) for key in keys]
@@ -252,8 +248,7 @@ class _WorkerLookupClient:
         # The client answers a failed lookup as a miss for every key.
         return [False] * len(keys) if present is None else present
 
-    def lookup(self, req_id, keys, block_hashes, non_block=False):
-        mode = PROBE_MODE if self.selective_lease else LOOKUP_MODE
+    def lookup(self, req_id, keys, block_hashes, mode, non_block=False):
         return self._presence(keys, block_hashes, mode)
 
     def lease(self, req_id, keys, block_hashes, non_block=False):

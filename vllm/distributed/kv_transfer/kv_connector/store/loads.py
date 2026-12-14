@@ -15,6 +15,7 @@ from vllm.distributed.kv_transfer.kv_connector.store.interface import (
     KVKey,
     KVStoreConnector,
     LookupResult,
+    StoreLoadJob,
 )
 from vllm.utils.math_utils import round_down
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
@@ -23,6 +24,7 @@ from vllm.v1.core.kv_cache_coordinator import find_prefix_cache_hit
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
     KVCacheBlock,
+    resolve_dcp_kv_block_size,
     resolve_kv_cache_block_sizes,
 )
 from vllm.v1.kv_cache_interface import KVCacheConfig, prefix_lookup_groups
@@ -35,21 +37,6 @@ if TYPE_CHECKING:
 # Reservations that may find planned keys gone before a request recomputes
 # instead of loading.
 _MAX_RESERVATIONS = 2
-
-
-@dataclass
-class StoreLoadJob:
-    """KV to copy from a store into a request's GPU blocks.
-
-    `block_ids[i]` is the GPU block of `keys[i]` in its group. `block_hashes`
-    are the request's hashes for the loaded prefix, for stores that keep a
-    key's KV in several objects.
-    """
-
-    request_id: str
-    keys: list[KVKey]
-    block_ids: list[int]
-    block_hashes: list[BlockHash]
 
 
 @dataclass
@@ -93,10 +80,6 @@ class _StoreView(CachedBlockLookup):
         self._ends = ends
         self._num_local_tokens = num_local_tokens
         self._available = available
-        # Store key end -> the block standing for it. It carries the end so a
-        # hit that another group cuts short inside the block still loads the
-        # key.
-        self._blocks: dict[int, KVCacheBlock] = {}
 
     def get_cached_block(
         self, block_hash: BlockHash, kv_cache_group_ids: list[int]
@@ -108,10 +91,9 @@ class _StoreView(CachedBlockLookup):
             return [_LOCAL_BLOCK] * len(kv_cache_group_ids)
         if not all((g, block_hash) in self._available for g in kv_cache_group_ids):
             return None
-        block = self._blocks.get(end)
-        if block is None:
-            block = KVCacheBlock(block_id=_STORE_BLOCK_ID, block_hash_num_tokens=end)
-            self._blocks[end] = block
+        # The block carries the key's end, so a hit that another group cuts
+        # short inside the block still loads the key.
+        block = KVCacheBlock(block_id=_STORE_BLOCK_ID, block_hash_num_tokens=end)
         return [block] * len(kv_cache_group_ids)
 
     def is_block_unmaterialized(self, block: KVCacheBlock) -> bool:
@@ -137,8 +119,7 @@ class StoreLoadPlanner:
             dcp_size if group.dcp_sharded else 1 for group in groups
         )
         self._block_sizes = tuple(
-            group.block_size * dcp_world_size
-            for group, dcp_world_size in zip(groups, self._dcp_world_sizes)
+            resolve_dcp_kv_block_size(group, dcp_size) for group in groups
         )
         # Stores hold the transferable groups; the others are rebuilt from them
         # after a load. An external hit must cover every block its allocation
@@ -271,12 +252,9 @@ class StoreLoadPlanner:
             self._jobs = [job for job in self._jobs if job.request_id != request_id]
 
     def requests_preempted(self, request_ids: Iterable[str]) -> None:
-        """Forget preempted requests. One re-admitted in the step that reports
-        its preemption keeps its new load, which is already queued."""
-        queued = {job.request_id for job in self._jobs}
+        """Forget preempted requests."""
         for request_id in request_ids:
-            if request_id not in queued:
-                self._forget(request_id)
+            self._forget(request_id)
 
     def _forget(self, request_id: str) -> None:
         self._lookups.pop(request_id, None)
@@ -308,10 +286,7 @@ class StoreLoadPlanner:
         block_hashes = request.block_hashes
         hash_block_size = self._hash_block_size
         max_tokens = round_down(
-            min(
-                request.get_max_cache_hit_length(),
-                len(block_hashes) * hash_block_size,
-            ),
+            request.get_max_cache_hit_length(len(block_hashes) * hash_block_size),
             self._alignment,
         )
         partial_hits = self._alignment < self._scheduler_block_size

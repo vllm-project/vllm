@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Scheduler-side interface of a KV store.
+"""The boundary between core and a KV store.
 
 A store answers which keys it holds and keeps the keys it will serve from
-being evicted. Which keys a request can use is decided by core's prefix-cache
-rules (`find_prefix_cache_hit`), never by the store.
+being evicted; core sends the workers a `StoreLoadJob` per load. Which keys a
+request can use is decided by core's prefix-cache rules
+(`find_prefix_cache_hit`), never by the store.
 """
 
 import enum
@@ -31,6 +32,21 @@ class KVKey:
     start: int
     end: int
     block_hash: BlockHash
+
+
+@dataclass
+class StoreLoadJob:
+    """KV to copy from a store into a request's GPU blocks.
+
+    `block_ids[i]` is the GPU block of `keys[i]` in its group. `block_hashes`
+    are the request's hashes for the loaded prefix, for stores that keep a
+    key's KV in several objects.
+    """
+
+    request_id: str
+    keys: list[KVKey]
+    block_ids: list[int]
+    block_hashes: list[BlockHash]
 
 
 class LookupResult(enum.Enum):
@@ -78,7 +94,8 @@ class KVStoreConnector(ABC):
         keys: Sequence[KVKey],
         block_hashes: Sequence[BlockHash],
     ) -> Sequence[bool] | None:
-        """Keep `keys` from being evicted until their load completes.
+        """Keep `keys` from being evicted for their load, for as long as the store
+        chooses: core does not report when the load ends.
 
         Returns whether each key is kept, or None while the store is still
         securing them. A key not kept is gone, and core plans without it.

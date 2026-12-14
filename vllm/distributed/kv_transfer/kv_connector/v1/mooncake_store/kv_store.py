@@ -4,11 +4,16 @@
 
 from collections.abc import Sequence
 
+import vllm.envs as envs
 from vllm.config import VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.store.interface import (
     KVKey,
     KVStoreConnector,
     LookupResult,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.protocol import (  # noqa: E501
+    LOOKUP_MODE,
+    PROBE_MODE,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.worker import (  # noqa: E501
     LookupKeyClient,
@@ -30,6 +35,9 @@ class MooncakeKVStore(KVStoreConnector):
         extra_config = vllm_config.kv_transfer_config.kv_connector_extra_config
         self._client = client
         self._non_block = extra_config.get("lookup_async", False)
+        self._lookup_mode = (
+            PROBE_MODE if envs.VLLM_MOONCAKE_STORE_SELECTIVE_LEASE else LOOKUP_MODE
+        )
 
     def prefetch(
         self,
@@ -38,7 +46,7 @@ class MooncakeKVStore(KVStoreConnector):
         block_hashes: Sequence[BlockHash],
     ) -> None:
         if self._non_block:
-            self._client.prefetch(request_id, keys, block_hashes)
+            self._client.prefetch(request_id, keys, block_hashes, self._lookup_mode)
 
     def lookup(
         self,
@@ -47,7 +55,11 @@ class MooncakeKVStore(KVStoreConnector):
         block_hashes: Sequence[BlockHash],
     ) -> Sequence[LookupResult]:
         present = self._client.lookup(
-            request_id, keys, block_hashes, non_block=self._non_block
+            request_id,
+            keys,
+            block_hashes,
+            self._lookup_mode,
+            non_block=self._non_block,
         )
         if present is None:
             return [LookupResult.PENDING] * len(keys)
@@ -59,7 +71,7 @@ class MooncakeKVStore(KVStoreConnector):
         keys: Sequence[KVKey],
         block_hashes: Sequence[BlockHash],
     ) -> Sequence[bool] | None:
-        if not self._client.selective_lease:
+        if self._lookup_mode == LOOKUP_MODE:
             # The lookup already leased the keys.
             return [True] * len(keys)
         return self._client.lease(

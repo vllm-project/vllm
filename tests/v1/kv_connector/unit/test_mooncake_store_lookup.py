@@ -15,6 +15,7 @@ from vllm.distributed.kv_transfer.kv_connector.store.interface import KVKey
 from vllm.distributed.kv_transfer.kv_connector.utils import CircuitBreaker
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store import worker
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.protocol import (  # noqa: E501
+    LOOKUP_MODE,
     encode_presence,
 )
 from vllm.v1.core.kv_cache_utils import BlockHash
@@ -68,14 +69,14 @@ def lookup_service(
 def _lookup(
     client: worker.LookupKeyClient, req_id: str, non_block: bool = False
 ) -> list[bool] | None:
-    return client.lookup(req_id, KEYS, HASHES, non_block=non_block)
+    return client.lookup(req_id, KEYS, HASHES, LOOKUP_MODE, non_block=non_block)
 
 
 def _resolve_lookup(
     client: worker.LookupKeyClient, req_id: str, mode: str
 ) -> list[bool]:
     if mode == "prefetch":
-        assert client.prefetch(req_id, KEYS, HASHES)
+        assert client.prefetch(req_id, KEYS, HASHES, LOOKUP_MODE)
     deadline = time.monotonic() + 5
     while time.monotonic() < deadline:
         result = _lookup(client, req_id, non_block=mode != "blocking")

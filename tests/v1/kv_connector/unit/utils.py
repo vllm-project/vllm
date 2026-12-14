@@ -31,11 +31,9 @@ from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
 from vllm.distributed.kv_transfer.kv_connector.store.interface import (
     KVStoreConnector,
     LookupResult,
-)
-from vllm.distributed.kv_transfer.kv_connector.store.loads import (
     StoreLoadJob,
-    StoreLoadPlanner,
 )
+from vllm.distributed.kv_transfer.kv_connector.store.loads import StoreLoadPlanner
 from vllm.distributed.kv_transfer.kv_connector.utils import (
     contiguous_byte_ranges,
     pair_shards,

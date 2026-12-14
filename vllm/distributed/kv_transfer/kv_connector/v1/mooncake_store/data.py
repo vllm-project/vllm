@@ -11,7 +11,7 @@ from typing import NamedTuple
 
 import torch
 
-from vllm.distributed.kv_transfer.kv_connector.store.loads import StoreLoadJob
+from vllm.distributed.kv_transfer.kv_connector.store.interface import StoreLoadJob
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorMetadata,
     KVConnectorWorkerMetadata,

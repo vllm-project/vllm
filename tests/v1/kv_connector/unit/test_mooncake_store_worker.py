@@ -39,8 +39,10 @@ from tests.v1.kv_connector.unit.utils import (
 )
 from vllm.distributed import mooncake_store
 from vllm.distributed.kv_events import KVEventAggregator
-from vllm.distributed.kv_transfer.kv_connector.store.interface import KVKey
-from vllm.distributed.kv_transfer.kv_connector.store.loads import StoreLoadJob
+from vllm.distributed.kv_transfer.kv_connector.store.interface import (
+    KVKey,
+    StoreLoadJob,
+)
 from vllm.distributed.kv_transfer.kv_connector.utils import KVOutputAggregator
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake import (
     transfer_engine_registry,
@@ -302,14 +304,13 @@ def _make_store_recving_thread(
     tp_rank: int = 0,
     disk_offload_buffer_budget_bytes: int | None = None,
     is_hma_required: bool = False,
-    store_group_ids: dict[int, int] | None = None,
 ) -> mooncake_store_worker.KVCacheStoreRecvingThread:
     token_database = _rank_local_db(
         KeyMetadata("test-model", 0, 0, 0, (0, 2)), chunk_size=16
     )
     thread = mooncake_store_worker.KVCacheStoreRecvingThread(
         store_service=mooncake_store_worker.MooncakeStoreService(store),
-        store_group_ids={0: 0} if store_group_ids is None else store_group_ids,
+        store_group_ids={0: 0},
         token_databases=[token_database],
         block_size=16,
         tp_rank=tp_rank,
@@ -2247,19 +2248,6 @@ def test_store_recving_thread_reports_all_attempted_blocks_on_exception():
 
     assert thread.get_and_clear_finished_requests() == {"req-a"}
     assert thread.get_and_clear_block_ids_with_load_errors() == {0, 1, 2}
-
-
-def test_store_recving_thread_finishes_a_load_without_local_keys():
-    """A load whose keys are all in groups the store does not hold still
-    finishes."""
-    store = MagicMock()
-    thread = _make_store_recving_thread(store, store_group_ids={})
-
-    thread._handle_request(_make_load_req("req-a", [b"a0"], token_len=16))
-
-    assert thread.get_and_clear_finished_requests() == {"req-a"}
-    assert thread.get_and_clear_block_ids_with_load_errors() == set()
-    store.batch_get_into_multi_buffers.assert_not_called()
 
 
 def test_store_worker_get_block_ids_with_load_errors_delegates_to_recv_thread():

@@ -153,18 +153,10 @@ def test_sliding_window_loads_only_the_blocks_its_hit_restores(
 def test_partial_hash_hit_loads_a_sub_block_key():
     """With hits finer than a block, the hit and its last keys end inside a
     block: both groups load the KV up to that boundary."""
-    mamba_group = make_kv_cache_group(
-        ["mamba0"],
-        MambaSpec(block_size=32, shapes=((16,),), dtypes=(torch.float16,)),
-        MambaManager,
-        MambaManager.config(enable_prefix_caching=True),
+    kv_cache_config = make_kv_cache_config(
+        32, mamba_enabled=True, enable_prefix_caching=True
     )
-    kv_cache_config = KVCacheConfig(
-        num_blocks=100,
-        kv_cache_tensors=[],
-        kv_cache_groups=[make_kv_cache_group(["layer0"], _attention(32)), mamba_group],
-        cache_hit_alignment_tokens=16,
-    )
+    kv_cache_config.cache_hit_alignment_tokens = 16
     store = HeldKeysStore({(0, 32), (0, 48), (1, 32), (1, 48)})
     planner = _planner(store, kv_cache_config, prefix_match_unit=16)
     request = create_request(num_tokens=64, block_size=16)
@@ -235,18 +227,10 @@ def test_hit_cut_short_inside_a_block_loads_the_key_that_held_it():
     """Another group may end the hit inside a block that the store holds only
     as a longer key; the load reads that key, whose tokens past the hit are
     computed again."""
-    mamba_group = make_kv_cache_group(
-        ["mamba0"],
-        MambaSpec(block_size=32, shapes=((16,),), dtypes=(torch.float16,)),
-        MambaManager,
-        MambaManager.config(enable_prefix_caching=True),
+    kv_cache_config = make_kv_cache_config(
+        32, mamba_enabled=True, enable_prefix_caching=True
     )
-    kv_cache_config = KVCacheConfig(
-        num_blocks=100,
-        kv_cache_tensors=[],
-        kv_cache_groups=[make_kv_cache_group(["layer0"], _attention(32)), mamba_group],
-        cache_hit_alignment_tokens=16,
-    )
+    kv_cache_config.cache_hit_alignment_tokens = 16
     store = HeldKeysStore({(0, 32), (0, 64), (1, 48)})
     planner = _planner(store, kv_cache_config, prefix_match_unit=16)
     request = create_request(num_tokens=80, block_size=16)

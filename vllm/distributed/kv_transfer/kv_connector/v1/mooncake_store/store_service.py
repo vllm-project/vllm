@@ -5,7 +5,7 @@ import queue
 from collections.abc import Callable
 from typing import Any
 
-from vllm.distributed.kv_transfer.kv_connector.store.loads import StoreLoadJob
+from vllm.distributed.kv_transfer.kv_connector.store.interface import StoreLoadJob
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.data import ReqMeta
 from vllm.logger import init_logger
 
