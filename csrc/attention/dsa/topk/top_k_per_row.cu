@@ -12,16 +12,34 @@
 
 namespace vllm {
 
-template <int step>
+// Order-preserving key of a logit: a smaller key is a larger logit, +0 ranks
+// above -0. With canonicalNaN, every NaN (either sign, any payload) gets key 0,
+// above +inf, so NaNs tie with each other and rank as the largest values, as
+// in torch.sort and torch.topk.
+template <bool canonicalNaN = false>
+static inline __device__ uint32_t orderedKey(float x) {
+  uint32_t bits = __float_as_uint(x);
+  if constexpr (canonicalNaN) {
+    if ((bits & 0x7fffffff) > 0x7f800000) return 0;
+  }
+  return (bits & 0x80000000) ? bits : ~bits & 0x7fffffff;
+}
+
+template <int step, bool canonicalNaN = false>
 static inline __device__ uint32_t extractBinIdx(float x) {
   if constexpr (step == 0) {
+    if constexpr (canonicalNaN) {
+      // Bin 0 holds only FP16 NaNs. Send every NaN there explicitly, in step
+      // with orderedKey, rather than relying on how the FP16 conversion
+      // treats a NaN's sign.
+      if ((__float_as_uint(x) & 0x7fffffff) > 0x7f800000) return 0;
+    }
     __half hx = __float2half(x);
     uint16_t bits = __half_as_ushort(hx);
     bits = (bits & 0x8000) ? bits : ~bits & 0x7fff;
     return bits >> 5;
   } else {
-    uint32_t bits = __float_as_uint(x);
-    bits = (bits & 0x80000000) ? bits : ~bits & 0x7fffffff;
+    const uint32_t bits = orderedKey<canonicalNaN>(x);
 
     if constexpr (step == 1) {
       return bits >> 21;
@@ -33,13 +51,12 @@ static inline __device__ uint32_t extractBinIdx(float x) {
   }
 }
 
-template <int shift>
+template <int shift, bool canonicalNaN = false>
 static inline __device__ bool isPartialMatch(float x, uint32_t pattern) {
   if constexpr (shift == 0) {
     return true;
   }
-  uint32_t bits = __float_as_uint(x);
-  bits = (bits & 0x80000000) ? bits : ~bits & 0x7fffffff;
+  const uint32_t bits = orderedKey<canonicalNaN>(x);
   return (bits ^ pattern) >> shift == 0;
 }
 
@@ -146,8 +163,8 @@ __device__ bool processHistogramStep(
 
   int negativeInfinityCount = 0;
   auto distributeToBins = [&](float logit, int /* idx */ = 0) {
-    if (isPartialMatch<patternShift>(logit, logitPattern)) {
-      uint32_t binIdx = extractBinIdx<step>(logit);
+    if (isPartialMatch<patternShift, deterministic>(logit, logitPattern)) {
+      uint32_t binIdx = extractBinIdx<step, deterministic>(logit);
       if (useTopK512Optimization && __float_as_uint(logit) == 0xff800000u) {
         ++negativeInfinityCount;
       } else {
@@ -250,8 +267,8 @@ __device__ bool processHistogramStep(
     if constexpr (step < 3) {
       if (finalBinFits) {
         auto gatherBin = [&](float logit, int idx) {
-          if (isPartialMatch<patternShift>(logit, logitPattern) &&
-              extractBinIdx<step>(logit) == thresholdBinIdx) {
+          if (isPartialMatch<patternShift, true>(logit, logitPattern) &&
+              extractBinIdx<step, true>(logit) == thresholdBinIdx) {
             int dstIdx = atomicAdd(&smemFinalDstIdx[0], 1);
             smemFinal.items.logits[dstIdx] = logit;
           }
@@ -342,11 +359,10 @@ __device__ bool processHistogramStep(
   return !finalBinFits;
 }
 
-// Ordered key of a logit as ranked by the histogram steps: a smaller key is a
-// larger logit (+0 above -0, NaN above +inf).
+// Key of a logit in the deterministic path, the same order the histogram
+// steps use: a smaller key is a larger logit, every NaN ties above +inf.
 static inline __device__ uint32_t rankKey(float x) {
-  uint32_t bits = __float_as_uint(x);
-  return (bits & 0x80000000) ? bits : ~bits & 0x7fffffff;
+  return orderedKey<true>(x);
 }
 
 // Deterministic final pass (CUDA kernels). The histogram steps only
@@ -519,13 +535,8 @@ static __device__ void emitOrdered(const int* indices, const float* logits,
     tiesSeen += total >> 16;
     __syncthreads();  // before the scan storage is reused
   }
-  // Every slot is written. Only rows with sign-set NaN logits can come up
-  // short: step 0 ranks them through FP16, which drops a NaN's sign.
-  const int emitted = aboveDone + min(tiesSeen, ties);
-  for (int i = emitted + threadIdx.x; i < topK; i += kNumThreadsPerBlock) {
-    outIndices[i] = -1;
-    if constexpr (multipleBlocksPerRow) outLogits[i] = -FLT_MAX;
-  }
+  // The histogram steps and this pass rank by the same key, so a row longer
+  // than topK fills every slot.
 }
 
 // Follows half - 11 - 11 - 10 bit iterations
