@@ -105,6 +105,9 @@ class ExampleHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
     Must be used in conjunction with the `extract_hidden_states` spec decoding method.
     """
 
+    def has_pending_output_work(self) -> bool:
+        return bool(self._pending_saves)
+
     def get_finished_count(self) -> int:
         """Number of `finished_sending` notifications expected per request.
 

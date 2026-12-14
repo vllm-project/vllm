@@ -881,6 +881,13 @@ class KVConnectorBase_V1(ABC):
         """Whether KV pressure or a prefix-cache reset may preempt this request."""
         return True
 
+    def has_pending_output_work(self) -> bool:
+        """Whether a scheduler step is needed to dispatch a request's output.
+
+        Exclude background transfers that can finish without another step.
+        """
+        return False
+
     def has_pending_push_work(self) -> bool:
         """Return True if the connector has push-mode work that requires
         the engine main loop to keep stepping (e.g. a P-side request whose
