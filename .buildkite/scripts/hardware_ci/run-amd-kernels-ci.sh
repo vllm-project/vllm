@@ -13,10 +13,7 @@ if [[ ! -f "$SRC/tools/ci/ci.py" ]]; then
 fi
 
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/akr-ci-XXXXXX")"
-cleanup() {
-  rm -rf "$WORK"
-}
-trap cleanup EXIT
+trap 'rm -rf "$WORK"' EXIT
 
 # amd-kernels targets are orchestrated by tools/ci/ci.py with per-target timeouts
 # and JUnit XML output; clear vLLM's PYTEST_ADDOPTS (e.g. amd_ci_fast_exit, durations)
