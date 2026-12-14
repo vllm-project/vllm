@@ -99,35 +99,23 @@ export_kernel_symbol_map_from_cache() {
     # The existing-image path: everything here is best effort. Called as
     # `... || echo`, so errexit is suspended inside and any failure just
     # returns; the build keeps the image it already has.
-    local rc=0
-    download_ci_hcl \
-        && setup_buildx_builder \
-        && resolve_parent_commit \
-        && export PARENT_COMMIT \
-        && BUILD_TMP_DIR="$(mktemp -d)" \
-        && export_kernel_symbol_map || rc=$?
-    rm -rf -- "${BUILD_TMP_DIR:-}"
+    local rc=0 tmp_dir
+    download_ci_hcl && setup_buildx_builder && resolve_parent_commit || return 1
+    export PARENT_COMMIT
+    tmp_dir="$(mktemp -d)" || return 1
+    docker buildx bake -f "${VLLM_BAKE_FILE_PATH}" -f "${CI_HCL_PATH}" --progress plain \
+        --allow "fs.write=${tmp_dir}" \
+        --set "kernel-symbol-map.output=type=local,dest=${tmp_dir}" kernel-symbol-map \
+        && upload_kernel_symbol_map "${tmp_dir}" || rc=$?
+    rm -rf -- "${tmp_dir}"
     return "${rc}"
 }
 
-export_kernel_symbol_map() {
-    # Only when the build asked for it (nightly/post-merge). The main bake
-    # already produced the map; this second bake of the scratch stage is a
-    # cache hit that just writes the file out. Without a main bake (the image
-    # exists), it runs the map step itself.
-    if [[ "${VLLM_KERNEL_SYMBOL_MAP:-0}" != "1" ]]; then
-        return 0
-    fi
-    echo "--- :world_map: Exporting kernel symbol map"
-    local out_dir="${BUILD_TMP_DIR}/kernel-symbol-map"
-    mkdir -p "${out_dir}"
-    if docker buildx bake -f "${VLLM_BAKE_FILE_PATH}" -f "${CI_HCL_PATH}" --progress plain \
-        --set "kernel-symbol-map.output=type=local,dest=${out_dir}" kernel-symbol-map \
-        && [[ -s "${out_dir}/kernel_symbol_map.json.gz" ]]; then
-        ls -la "${out_dir}"
-        (cd "${out_dir}" && buildkite-agent artifact upload "kernel_symbol_map.json.gz")
+upload_kernel_symbol_map() {
+    if [[ -s "$1/kernel_symbol_map.json.gz" ]]; then
+        (cd "$1" && buildkite-agent artifact upload "kernel_symbol_map.json.gz")
     else
-        echo "kernel symbol map export failed; continuing without it" >&2
+        echo "kernel symbol map missing; continuing without it" >&2
     fi
 }
 
@@ -454,8 +442,7 @@ BUILD_METADATA_FILE="${BUILD_TMP_DIR}/build-metadata.json"
 BUILD_STATUS=0
 TARGET_ARGS=("${TARGET}")
 if [[ "${VLLM_KERNEL_SYMBOL_MAP:-0}" == "1" ]]; then
-    # Build the map beside the image, as main did inside csrc-build, so the
-    # export below is a cache hit instead of a serial step after the image.
+    # Build and export the map alongside the image.
     # buildx asks before writing a local output to a new directory outside the
     # checkout; under a TTY that prompt would hang the job, so grant it here.
     TARGET_ARGS+=(--allow "fs.write=${BUILD_TMP_DIR}"
@@ -472,6 +459,9 @@ if [[ "${BUILD_STATUS}" -ne 0 ]]; then
 fi
 
 echo "--- :white_check_mark: Build complete"
-export_kernel_symbol_map || true
+if [[ "${VLLM_KERNEL_SYMBOL_MAP:-0}" == "1" ]]; then
+    upload_kernel_symbol_map "${BUILD_TMP_DIR}/kernel-symbol-map" \
+        || echo "kernel symbol map upload failed; continuing" >&2
+fi
 
 annotate_image_tags
