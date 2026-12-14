@@ -8,10 +8,10 @@ on the global (NoPE) layers, no cos/sin cache and no positions. The
 vllm-xpu-kernels `fused_qk_norm_rope` does not cover this: its schema has no
 optional cos/sin cache and it requires `qkv.dtype == q_weight.dtype`.
 
-Adapted from the XPU Flint kernel `vllm/models/flint/xpu/ops/qk_norm_rope.py`
-of https://github.com/vllm-project/vllm/pull/70983 at `806b781f8b`: pairs
-`(x[2i], x[2i + 1])` instead of NeoX halves, q and k written back in place
-instead of to `q_out` and the KV cache, and a descriptor path.
+Same structure as the XPU Flint kernel
+(https://github.com/vllm-project/vllm/pull/70983), with pairs
+`(x[2i], x[2i + 1])` instead of NeoX halves and q and k written back in
+place instead of to a separate q output and the KV cache.
 
 Each program normalizes a `[BLOCK_T, D]` tile of one q or k head and, on the
 local layers, rotates its pairs `(x[2i], x[2i + 1])`: `x * (rsqrt(mean(x^2) +

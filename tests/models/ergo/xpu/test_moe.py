@@ -221,12 +221,17 @@ def _check_hook_rows(block, fused, x, config):
     to the kernel's own weighted gather without a hook."""
     from vllm.forward_context import set_forward_context
 
+    calls = []
+
     def reduce_routes(unfinalized, output):
+        calls.append(1)
         idx = unfinalized.expanded_idx_to_permuted_idx.long()
         rows = unfinalized.gemm2_permuted[idx.clamp(min=0)].float()
         weights = unfinalized.expert_weights.float() * (idx >= 0)
         output.copy_((rows * weights.unsqueeze(-1)).sum(dim=1))
 
+    # `post_gemm2_hook` is the public contract under test: swap in a plain
+    # weighted sum, then compare with the kernel's own gather (no hook).
     ergo_hook = fused.post_gemm2_hook
     try:
         with set_forward_context(None, config), torch.inference_mode():
@@ -237,6 +242,7 @@ def _check_hook_rows(block, fused, x, config):
             stock = block.experts(hidden_states=x, router_logits=logits)
     finally:
         fused.post_gemm2_hook = ergo_hook
+    assert calls, "post_gemm2_hook was not called"
     # Both sum the same bf16 rows; they differ only in the order and precision
     # of the weighted sum, i.e. by bf16 output rounding.
     ulp = torch.finfo(torch.bfloat16).eps * stock.abs().max().item()

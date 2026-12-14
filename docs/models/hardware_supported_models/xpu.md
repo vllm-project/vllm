@@ -59,13 +59,12 @@ Note: Online FP8 = [Online Quantization](https://docs.vllm.ai/en/latest/features
 | Qwen/Qwen1.5-32B-Chat                           | QwenForCausalLM                                  | BF16/Online FP8       |
 | RedHatAI/Meta-Llama-3.1-8B-Instruct-FP8-dynamic | LlamaForCausalLM                                 | FP8                   |
 
-Amazon-FMR/Ergo (`ErgoForCausalLM`) runs on Xe2 and Xe3 GPUs with tensor parallelism and
-eager execution (`--enforce-eager`); expert parallelism, graph mode and LoRA are not covered
-on XPU. The MXFP4 `Amazon-FMR/Ergo` checkpoint was validated against the CUDA implementation
-on copies truncated to their first 4 and 8 layers, and `Amazon-FMR/Ergo-mxfp8` on its first 4
-layers; `Amazon-FMR/Ergo-bf16` was only tested on a small random model in its format. The
-full checkpoint needs more device memory than one node of eight Arc Pro B70 cards and has
-not been run on XPU.
+Amazon-FMR/Ergo (`ErgoForCausalLM`) runs on Arc Pro B-Series GPUs with tensor parallelism
+and eager execution, e.g. `vllm serve Amazon-FMR/Ergo --tensor-parallel-size 8 --enforce-eager`;
+expert parallelism, graph mode and LoRA are not covered on XPU. Only parts of the checkpoints
+were validated against the CUDA implementation (the first 4 and 8 layers of the MXFP4
+`Amazon-FMR/Ergo`, the first 4 of `Amazon-FMR/Ergo-mxfp8`); the full checkpoint needs more
+device memory than one node of eight Arc Pro B70 cards and has not been run on XPU.
 
 ### Multimodal Language Models
 

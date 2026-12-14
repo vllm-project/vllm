@@ -3,7 +3,7 @@
 """Ergo feed-forward layers: the dense ReLU² MLP and the MoE with a per-expert
 output RMSNorm before the top-k sum, plus a shared expert.
 
-XPU copy of `nvidia/moe.py` at `f31448d799`. The per-route norm runs as the
+XPU copy of `nvidia/moe.py`. The per-route norm runs as the
 `post_gemm2_hook` of `XPUExperts` (the vllm-xpu-kernels experts for BF16,
 MXFP8 and MXFP4) or of `TritonExperts` (BF16 with `moe_backend="triton"`).
 """
@@ -254,13 +254,13 @@ class ErgoMoE(nn.Module):
                 f"{type(experts).__name__} from {type(quant_method).__name__}."
             )
         if experts.quant_dtype is not None and not experts.expects_unquantized_inputs:
-            # The vllm-xpu-kernels MoE hooks reject quantized activations, and
-            # XPUExperts quantizes them except on Xe2 and Xe3 GPUs.
+            # The vllm-xpu-kernels MoE hooks reject quantized activations.
             raise NotImplementedError(
                 "Ergo's per-route norm runs as a vllm-xpu-kernels MoE hook, "
                 "which needs unquantized activations; "
                 f"{type(experts).__name__} quantizes them to "
-                f"{experts.quant_dtype} on this GPU."
+                f"{experts.quant_dtype} on this GPU (it keeps them unquantized "
+                "on Xe2 and Xe3 GPUs only)."
             )
         experts.post_gemm2_hook = self._finalize_routes
 

@@ -3,7 +3,7 @@
 """Ergo attention: GQA with per-head QK RMSNorm; sliding-window layers use
 interleaved RoPE, global layers use no position encoding.
 
-XPU copy of `nvidia/attention.py` at `f31448d799`. The CUDA op
+XPU copy of `nvidia/attention.py`. The CUDA op
 `fused_qk_norm_rope` is replaced by the Triton `ops.qk_norm_rope.qk_norm_rope`
 (same arguments, in place on `qkv`).
 """
