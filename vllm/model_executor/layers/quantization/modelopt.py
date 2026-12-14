@@ -85,6 +85,7 @@ from vllm.model_executor.layers.quantization.fp8 import Fp8Config, Fp8MoEMethod
 from vllm.model_executor.layers.quantization.kv_cache import BaseKVCacheMethod
 from vllm.model_executor.layers.quantization.modelopt_prq import (
     PRQ_QUANT_ALGOS,
+    ROUTED_PROJECTIONS,
     prq_recipe,
 )
 from vllm.model_executor.layers.quantization.utils.flashinfer_utils import (
@@ -2390,15 +2391,7 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfigBase):
         if prefix.endswith(".experts"):
             parent = prefix.rsplit(".experts", 1)[0]
             for c in self._quantized_layer_prefix_candidates(parent):
-                for p in (
-                    "gate_proj",
-                    "up_proj",
-                    "down_proj",
-                    "gate_up_proj",
-                    "w1",
-                    "w2",
-                    "w3",
-                ):
+                for p in ROUTED_PROJECTIONS:
                     if (key := f"{c}.{p}") in self.quantized_layers:
                         return value(self.quantized_layers[key])
 

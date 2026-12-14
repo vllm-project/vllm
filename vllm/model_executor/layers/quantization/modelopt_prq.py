@@ -1803,7 +1803,15 @@ class ModelOptPrqMoEMethod(FusedMoEMethodBase):
         return self.runtime(x, topk_weights, topk_ids)
 
 
-_ROUTED_PROJECTIONS = ("gate_proj", "up_proj", "down_proj", "gate_up_proj")
+ROUTED_PROJECTIONS = (
+    "gate_proj",
+    "up_proj",
+    "down_proj",
+    "gate_up_proj",
+    "w1",
+    "w2",
+    "w3",
+)
 
 
 def _prq_routed_entries(config, prefix: str) -> list[dict[str, Any]]:
@@ -1819,7 +1827,7 @@ def _prq_routed_entries(config, prefix: str) -> list[dict[str, Any]]:
         entries += [
             config.quantized_layers[key]
             for c in config._quantized_layer_prefix_candidates(parent)
-            for proj in _ROUTED_PROJECTIONS
+            for proj in ROUTED_PROJECTIONS
             if (key := f"{c}.{proj}") in config.quantized_layers
         ]
     return entries
