@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 import torch.nn as nn
@@ -18,6 +18,9 @@ from vllm.v1.worker.gpu.spec_decode.autoregressive.speculator import (
     AutoRegressiveSpeculator,
 )
 from vllm.v1.worker.utils import AttentionGroup, get_uniform_decode_token_count
+
+if TYPE_CHECKING:
+    from vllm.v1.worker.gpu.pcp_manager import PCPManager
 
 
 class TargetDependentARSpeculator(AutoRegressiveSpeculator):
@@ -40,6 +43,13 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
         self.inputs_embeds: torch.Tensor | None = None
 
     def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
+        parallel_config = self.vllm_config.parallel_config
+        shard_pcp_decode = (
+            self.pcp_manager is not None and parallel_config.pcp_shard_decode_requests
+        )
+        pcp_decode_shard_factor = (
+            parallel_config.prefill_context_parallel_size if shard_pcp_decode else 1
+        )
         self.prefill_cudagraph_manager = SpeculatorCudaGraphManager(
             self.vllm_config,
             self.device,
@@ -49,6 +59,7 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
             ),
             # Draft prefill shares the target's padded attention metadata.
             varlen_decode=self.enable_adaptive_verification,
+            pcp_decode_shard_factor=pcp_decode_shard_factor,
         )
         super().init_cudagraph_manager(cudagraph_mode)
 
@@ -64,12 +75,20 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
     def _prefill_capture_inputs(
         self,
     ) -> tuple[InputBuffers, list[list[AttentionGroup]]]:
+        input_buffers = (
+            self.pcp_manager.input_buffers
+            if self.pcp_manager is not None
+            else self.target_input_buffers
+        )
         attn_groups = (
             self.target_attn_groups
             if self.can_reuse_target_attn_metadata
             else self.attn_groups
         )
-        return self.target_input_buffers, attn_groups
+        return input_buffers, attn_groups
+
+    def _prefill_capture_pcp_manager(self) -> "PCPManager | None":
+        return self.pcp_manager
 
     def _prepare_decode_inputs(
         self,
@@ -173,18 +192,10 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
             self.max_num_reqs,
         )
 
-        if self.pcp_manager is not None:
-            self.pcp_manager.prepare_draft_prefill(
-                input_batch, self.input_buffers.input_ids[:num_tokens_padded]
-            )
-            prefill = self.pcp_manager.draft_prefill_batch
-            if prefill is not None:
-                num_tokens = prefill.num_tokens
-                num_tokens_padded = prefill.num_tokens_after_padding
-        self.hidden_states[:num_tokens_padded].copy_(hidden_states)
-
         # When all requests are decoding (no true prefills), each has
         # num_speculative_steps + 1 tokens, enabling FULL graph replay.
+        # Compute from the global batch before PCP replaces num_tokens so every
+        # PCP rank agrees on uniform decode eligibility.
         uniform_token_count = get_uniform_decode_token_count(
             num_reqs,
             # Use the actual number of tokens without padding added by
@@ -193,6 +204,22 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
             max_query_len,
             input_batch.decode_graph_eligible,
         )
+
+        if self.pcp_manager is not None:
+            if dummy_run and not skip_attn_for_dummy_run:
+                self.pcp_manager.prepare_draft_prefill_for_capture(
+                    self.input_buffers.input_ids[:num_tokens_padded]
+                )
+            else:
+                self.pcp_manager.prepare_draft_prefill(
+                    input_batch, self.input_buffers.input_ids[:num_tokens_padded]
+                )
+            prefill = self.pcp_manager.draft_prefill_batch
+            if prefill is not None:
+                num_tokens = prefill.num_tokens
+                num_tokens_padded = prefill.num_tokens_after_padding
+        self.hidden_states[:num_tokens_padded].copy_(hidden_states)
+
         prefill_batch_desc, prefill_batch_sync = dispatch_cg_and_sync_dp(
             self.prefill_cudagraph_manager,
             num_reqs,
@@ -226,24 +253,28 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
             )
 
         self.on_prefill_begin(num_reqs)
-        if prefill_batch_desc.cg_mode == CUDAGraphMode.FULL:
-            # Replay the full graph for draft prefill.
-            assert self.prefill_cudagraph_manager is not None
-            self.prefill_cudagraph_manager.run_fullgraph(prefill_batch_desc)
-        else:
-            # The target model's attention metadata and slot mappings
-            # can directly be used for draft prefill, because of the
-            # identical batch shape and KV cache layout.
-            self._prefill(
-                num_reqs,
-                prefill_batch_desc.num_tokens,
-                attn_metadata,
-                slot_mappings,
-                num_tokens_across_dp=num_tokens_across_dp,
-                cudagraph_runtime_mode=prefill_batch_desc.cg_mode,
-                mm_inputs=mm_inputs,
-                skip_sample=num_speculative_tokens == 0,
-            )
+        try:
+            if prefill_batch_desc.cg_mode == CUDAGraphMode.FULL:
+                # Replay the full graph for draft prefill.
+                assert self.prefill_cudagraph_manager is not None
+                self.prefill_cudagraph_manager.run_fullgraph(prefill_batch_desc)
+            else:
+                # The target model's attention metadata and slot mappings
+                # can directly be used for draft prefill, because of the
+                # identical batch shape and KV cache layout.
+                self._prefill(
+                    num_reqs,
+                    prefill_batch_desc.num_tokens,
+                    attn_metadata,
+                    slot_mappings,
+                    num_tokens_across_dp=num_tokens_across_dp,
+                    cudagraph_runtime_mode=prefill_batch_desc.cg_mode,
+                    mm_inputs=mm_inputs,
+                    skip_sample=num_speculative_tokens == 0,
+                )
+        finally:
+            if self.pcp_manager is not None:
+                self.pcp_manager.clear_draft_prefill()
         self.on_prefill_end(num_reqs)
 
         if num_speculative_tokens <= 1:
