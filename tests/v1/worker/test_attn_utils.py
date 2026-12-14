@@ -63,13 +63,14 @@ from vllm.v1.kv_cache_interface import (
     SparseCacheRole,
     compute_layout_strides,
 )
-from vllm.v1.worker.gpu import attn_utils
+from vllm.v1.worker.gpu import attn_utils, block_table
 from vllm.v1.worker.gpu.attn_utils import (
     FastPrefillHelper,
     get_attn_cg_support,
     get_query_lens_mismatch_unsupported_backend,
 )
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
+from vllm.v1.worker.gpu.model_states import default as default_model_state
 from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
 from vllm.v1.worker.utils import (
     AttentionGroup,
@@ -1555,3 +1556,206 @@ def test_drafter_uses_the_kernel_block_size_the_cache_was_allocated_with(
         drafter, None, kv_cache_config, None, None, target_groups, kernel_block_sizes
     )
     assert built == {"draft": 128}
+
+
+def test_block_tables_slot_mapping_view_cache_reuse_invalidation_and_eviction():
+    """BlockTables caches slot-mapping views per padded token bucket."""
+    bt = block_table.BlockTables.__new__(block_table.BlockTables)
+    bt.slot_mappings = torch.zeros(3, 64, dtype=torch.int64)
+    bt._slot_mapping_views = None
+
+    view_8 = bt._get_slot_mapping_view(8)
+    view_16 = bt._get_slot_mapping_view(16)
+    view_full = bt._get_slot_mapping_view(64)
+
+    assert view_8.shape == (3, 8)
+    assert view_16.shape == (3, 16)
+    assert bt._get_slot_mapping_view(8) is view_8
+    assert bt._get_slot_mapping_view(16) is view_16
+    assert view_full is bt.slot_mappings
+
+    # Replacing the backing tensor invalidates cached views.
+    bt.slot_mappings = torch.zeros(3, 64, dtype=torch.int64)
+    new_view_8 = bt._get_slot_mapping_view(8)
+    assert new_view_8 is not view_8
+    assert new_view_8.data_ptr() == bt.slot_mappings.data_ptr()
+
+    # Cache stays bounded and evicts oldest entry in FIFO order.
+    cap = block_table._SLOT_MAPPING_VIEW_CACHE_SIZE
+    first_view = bt._get_slot_mapping_view(1)
+    for size in range(2, cap + 2):
+        bt._get_slot_mapping_view(size)
+    assert bt._slot_mapping_views is not None
+    assert len(bt._slot_mapping_views[1]) == cap
+    assert bt._get_slot_mapping_view(1) is not first_view
+
+
+def test_default_model_state_slot_mapping_rows_cache_and_prepare_attn(monkeypatch):
+    """FULL non-capture decode passes cached row views to build_attn_metadata."""
+    state = default_model_state.DefaultModelState.__new__(
+        default_model_state.DefaultModelState
+    )
+    state.max_model_len = 128
+    state.mm_prefix_ranges = None
+    state._slot_mapping_rows = None
+
+    captured_kwargs: list[dict[str, Any]] = []
+
+    def fake_build_attn_metadata(**kwargs):
+        captured_kwargs.append(kwargs)
+        return {}
+
+    monkeypatch.setattr(
+        default_model_state, "build_attn_metadata", fake_build_attn_metadata
+    )
+
+    slot_mappings = torch.arange(24, dtype=torch.int64).reshape(3, 8)
+    input_batch = SimpleNamespace(
+        num_reqs=2,
+        num_reqs_after_padding=2,
+        num_tokens=8,
+        num_tokens_after_padding=8,
+        query_start_loc_np=np.array([0, 4, 8], dtype=np.int32),
+        query_start_loc=torch.tensor([0, 4, 8], dtype=torch.int32),
+        max_query_len=4,
+        seq_lens=torch.tensor([10, 12], dtype=torch.int32),
+        seq_lens_cpu_upper_bound=torch.tensor([10, 12], dtype=torch.int32),
+        dcp_local_seq_lens=None,
+        positions=torch.arange(8, dtype=torch.int64),
+        is_prefilling_np=np.array([False, False]),
+        prompt_lens=torch.tensor([4, 4], dtype=torch.int32),
+        idx_mapping_np=np.array([0, 1], dtype=np.int32),
+        fast_prefill=None,
+        pcp=None,
+    )
+    kv_cache_config = KVCacheConfig(
+        num_blocks=1, kv_cache_tensors=[], kv_cache_groups=[]
+    )
+
+    for _ in range(2):
+        state.prepare_attn(
+            input_batch=input_batch,
+            cudagraph_mode=CUDAGraphMode.FULL,
+            block_tables=(),
+            slot_mappings=slot_mappings,
+            attn_groups=[],
+            kv_cache_config=kv_cache_config,
+            for_capture=False,
+        )
+
+    rows_0 = captured_kwargs[0]["slot_mapping_rows"]
+    rows_1 = captured_kwargs[1]["slot_mapping_rows"]
+    assert rows_0 is not None
+    assert rows_1 is rows_0
+    assert len(rows_0) == 3
+    for i, row in enumerate(rows_0):
+        assert torch.equal(row, slot_mappings[i])
+
+    # Capture, non-FULL, and PCP runs do not pass cached row views.
+    state.prepare_attn(
+        input_batch=input_batch,
+        cudagraph_mode=CUDAGraphMode.FULL,
+        block_tables=(),
+        slot_mappings=slot_mappings,
+        attn_groups=[],
+        kv_cache_config=kv_cache_config,
+        for_capture=True,
+    )
+    assert captured_kwargs[-1]["slot_mapping_rows"] is None
+
+    state.prepare_attn(
+        input_batch=input_batch,
+        cudagraph_mode=CUDAGraphMode.PIECEWISE,
+        block_tables=(),
+        slot_mappings=slot_mappings,
+        attn_groups=[],
+        kv_cache_config=kv_cache_config,
+        for_capture=False,
+    )
+    assert captured_kwargs[-1]["slot_mapping_rows"] is None
+
+    input_batch.pcp = SimpleNamespace(dcp_local_seq_lens_cpu_upper_bound=None)
+    state.prepare_attn(
+        input_batch=input_batch,
+        cudagraph_mode=CUDAGraphMode.FULL,
+        block_tables=(),
+        slot_mappings=slot_mappings,
+        attn_groups=[],
+        kv_cache_config=kv_cache_config,
+        for_capture=False,
+    )
+    assert captured_kwargs[-1]["slot_mapping_rows"] is None
+
+    # Cache stays bounded at _SLOT_MAPPING_ROW_CACHE_SIZE.
+    cap = default_model_state._SLOT_MAPPING_ROW_CACHE_SIZE
+    tensors = [torch.zeros(2, 4, dtype=torch.int64) for _ in range(cap + 2)]
+    for t in tensors:
+        state._get_slot_mapping_rows(t)
+    assert state._slot_mapping_rows is not None
+    assert len(state._slot_mapping_rows) == cap
+
+
+def test_build_attn_metadata_reuses_slot_mapping_rows_and_exact_seq_lens():
+    """build_attn_metadata reuses pre-sliced row views and avoids no-op slices."""
+    recorded: list[Any] = []
+
+    class _RecorderBuilder:
+        supports_update_block_table = False
+
+        def build(self, common_prefix_len, common_attn_metadata, fast_build=False):
+            recorded.append(common_attn_metadata)
+            return "meta"
+
+    spec = AttentionSpec(
+        block_size=16, num_kv_heads=1, head_size=64, dtype=torch.bfloat16
+    )
+    kv_cache_config = KVCacheConfig(
+        num_blocks=1,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            new_kv_cache_group(["layer0"], spec),
+            new_kv_cache_group(["layer1"], spec),
+        ],
+    )
+    attn_groups = []
+    for i, name in enumerate(["layer0", "layer1"]):
+        group = AttentionGroup(SimpleNamespace(), [name], spec, i)
+        group.metadata_builders = [_RecorderBuilder()]
+        attn_groups.append([group])
+
+    query_start_loc = torch.tensor([0, 2, 4], dtype=torch.int32)
+    seq_lens = torch.tensor([10, 12], dtype=torch.int32)
+    seq_lens_ub = torch.tensor([10, 12], dtype=torch.int32)
+    dcp_seq_lens = torch.tensor([5, 6], dtype=torch.int32)
+    dcp_seq_lens_ub = torch.tensor([5, 6], dtype=torch.int32)
+    slot_mappings = torch.arange(8, dtype=torch.int64).reshape(2, 4)
+    slot_mapping_rows = (slot_mappings[0], slot_mappings[1])
+
+    attn_utils.build_attn_metadata(
+        attn_groups=attn_groups,
+        num_reqs=2,
+        num_tokens=4,
+        query_start_loc_gpu=query_start_loc,
+        query_start_loc_cpu=query_start_loc,
+        max_query_len=2,
+        seq_lens=seq_lens,
+        max_seq_len=12,
+        block_tables=[
+            torch.zeros(2, 4, dtype=torch.int32),
+            torch.zeros(2, 4, dtype=torch.int32),
+        ],
+        slot_mappings=slot_mappings,
+        kv_cache_config=kv_cache_config,
+        seq_lens_cpu_upper_bound=seq_lens_ub,
+        dcp_local_seq_lens=dcp_seq_lens,
+        dcp_local_seq_lens_cpu_upper_bound=dcp_seq_lens_ub,
+        slot_mapping_rows=slot_mapping_rows,
+    )
+
+    assert len(recorded) == 2
+    for i, common in enumerate(recorded):
+        assert common.slot_mapping is slot_mapping_rows[i]
+        assert common.seq_lens is seq_lens
+        assert common.seq_lens_cpu_upper_bound is seq_lens_ub
+        assert common.dcp_local_seq_lens is dcp_seq_lens
+        assert common.dcp_local_seq_lens_cpu_upper_bound is dcp_seq_lens_ub

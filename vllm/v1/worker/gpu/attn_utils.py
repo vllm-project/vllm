@@ -486,21 +486,29 @@ def build_attn_metadata(
     ubatch_idx: int = 0,
     fast_prefill: FastPrefillBatchMetadata | None = None,
     req_idx: np.ndarray | None = None,
+    slot_mapping_rows: Sequence[torch.Tensor] | None = None,
 ) -> dict[str, Any]:
-    seq_lens = seq_lens[:num_reqs]
+    if seq_lens.shape[0] != num_reqs:
+        seq_lens = seq_lens[:num_reqs]
     if rswa_prefix_lens is not None and rswa_prefix_lens.shape[0] < num_reqs:
         # FULL graphs include inactive padded requests. Their prompt lengths
         # must be zero, just like the padded sequence lengths and slot mapping.
         rswa_prefix_lens = torch.nn.functional.pad(
             rswa_prefix_lens, (0, num_reqs - rswa_prefix_lens.shape[0])
         )
-    if dcp_local_seq_lens is not None:
+    if dcp_local_seq_lens is not None and dcp_local_seq_lens.shape[0] != num_reqs:
         dcp_local_seq_lens = dcp_local_seq_lens[:num_reqs]
-    if dcp_local_seq_lens_cpu_upper_bound is not None:
+    if (
+        dcp_local_seq_lens_cpu_upper_bound is not None
+        and dcp_local_seq_lens_cpu_upper_bound.shape[0] != num_reqs
+    ):
         dcp_local_seq_lens_cpu_upper_bound = dcp_local_seq_lens_cpu_upper_bound[
             :num_reqs
         ]
-    if seq_lens_cpu_upper_bound is not None:
+    if (
+        seq_lens_cpu_upper_bound is not None
+        and seq_lens_cpu_upper_bound.shape[0] != num_reqs
+    ):
         seq_lens_cpu_upper_bound = seq_lens_cpu_upper_bound[:num_reqs]
 
     attn_metadata: dict[str, Any] = {}
@@ -510,13 +518,17 @@ def build_attn_metadata(
     # groups re-gather those from the first group's metadata. Also at capture,
     # so FULL graphs share the batch-level buffers.
     cached_metadata: dict[tuple[KVCacheSpec, type], Any] = {}
+    # Reuse pre-sliced 1D row views when provided to avoid per-group tensor slicing.
+    group_slot_mappings: Sequence[torch.Tensor] | torch.Tensor = (
+        slot_mapping_rows if slot_mapping_rows is not None else slot_mappings
+    )
     num_kv_cache_groups = len(kv_cache_config.kv_cache_groups)
     for i in range(num_kv_cache_groups):
         groups = groups_with_metadata_builders(attn_groups[i])
         if not groups:
             continue
         block_table = block_tables[i]
-        slot_mapping = slot_mappings[i]
+        slot_mapping = group_slot_mappings[i]
         # Per-group causal for hybrid drafters (mixed SWA/full attention).
         group_causal = (
             causal if isinstance(causal, (bool, torch.Tensor)) else causal.get(i, True)

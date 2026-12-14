@@ -29,6 +29,9 @@ from vllm.v1.worker.gpu.model_states.prompt_embeds import PromptEmbedsState
 from vllm.v1.worker.gpu.states import RequestState
 from vllm.v1.worker.utils import AttentionGroup
 
+_SLOT_MAPPING_ROW_CACHE_SIZE = 32
+_SlotMappingRowsEntry = tuple[torch.Tensor, tuple[torch.Tensor, ...]]
+
 
 class DefaultModelState(ModelState):
     supports_prompt_embeds = True
@@ -86,6 +89,25 @@ class DefaultModelState(ModelState):
             and self.model_config.is_mm_prefix_lm
         ):
             self.mm_prefix_ranges = {}
+
+        self._slot_mapping_rows: dict[int, _SlotMappingRowsEntry] | None = None
+
+    def _get_slot_mapping_rows(
+        self, slot_mappings: torch.Tensor
+    ) -> tuple[torch.Tensor, ...]:
+        cache = self._slot_mapping_rows
+        if cache is None:
+            cache = {}
+            self._slot_mapping_rows = cache
+        slot_id = id(slot_mappings)
+        entry = cache.get(slot_id)
+        if entry is not None and entry[0] is slot_mappings:
+            return entry[1]
+        if len(cache) >= _SLOT_MAPPING_ROW_CACHE_SIZE:
+            cache.pop(next(iter(cache)))
+        rows = tuple(slot_mappings[i] for i in range(slot_mappings.shape[0]))
+        cache[slot_id] = (slot_mappings, rows)
+        return rows
 
     def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
         if self.mm_prefix_ranges is not None:
@@ -271,6 +293,13 @@ class DefaultModelState(ModelState):
             dcp_local_seq_lens_cpu_upper_bound = (
                 input_batch.pcp.dcp_local_seq_lens_cpu_upper_bound
             )
+        slot_mapping_rows = (
+            self._get_slot_mapping_rows(slot_mappings)
+            if cudagraph_mode == CUDAGraphMode.FULL
+            and not for_capture
+            and input_batch.pcp is None
+            else None
+        )
         attn_metadata = build_attn_metadata(
             attn_groups=attn_groups,
             num_reqs=num_reqs,
@@ -295,5 +324,6 @@ class DefaultModelState(ModelState):
             ubatch_idx=ubatch_idx,
             fast_prefill=input_batch.fast_prefill,
             model_specific_attn_metadata=model_specific_attn_metadata,
+            slot_mapping_rows=slot_mapping_rows,
         )
         return attn_metadata
