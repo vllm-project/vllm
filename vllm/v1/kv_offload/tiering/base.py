@@ -260,6 +260,13 @@ class ParentManager(ABC):
         report_demand().
         """
 
+    @abstractmethod
+    def discard(self, keys: Collection[OffloadKey]) -> None:
+        """A consumer found these keys' data bad: drop them in the other tiers.
+
+        Call it from serve_external_requests(), for keys this tier served.
+        """
+
 
 class SecondaryTierManager(ABC):
     """Abstract interface for managing a single non-primary offloading tier.
@@ -484,6 +491,14 @@ class SecondaryTierManager(ABC):
         Args:
             req_context: per-request context.
 
+        """
+        return
+
+    def discard(self, keys: Collection[OffloadKey]) -> None:
+        """The keys' data was found bad after a load; drop what this tier holds.
+
+        A tier that loaded some of the keys from a remote source may report
+        them to it. Called with the manager lock held; must not block.
         """
         return
 
