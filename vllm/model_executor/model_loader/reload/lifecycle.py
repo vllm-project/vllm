@@ -10,7 +10,13 @@ from vllm.config import ModelConfig
 from .direct import begin_direct_reload, finish_direct_reload, reloads_directly
 from .layerwise import finalize_layerwise_reload, initialize_layerwise_reload
 
-__all__ = ["finish_reload", "start_reload", "weight_update_active"]
+__all__ = [
+    "finish_reload",
+    "maybe_rewrap_lora",
+    "maybe_unwrap_lora",
+    "start_reload",
+    "weight_update_active",
+]
 
 
 _weight_update_active = False
@@ -23,7 +29,7 @@ def weight_update_active() -> bool:
     return _weight_update_active
 
 
-def _unwrap_lora(model: torch.nn.Module) -> None:
+def maybe_unwrap_lora(model: torch.nn.Module) -> None:
     """Put LoRA-wrapped layers back in place, so the update sees the module
     tree, and the parameter names, that cold start loaded."""
     from vllm.lora.layers import BaseLayerWithLoRA
@@ -41,7 +47,7 @@ def _unwrap_lora(model: torch.nn.Module) -> None:
     model._lora_wrapped = wrapped
 
 
-def _rewrap_lora(model: torch.nn.Module) -> None:
+def maybe_rewrap_lora(model: torch.nn.Module) -> None:
     for parent, name, wrapper in model.__dict__.pop("_lora_wrapped", ()):
         parent._modules[name] = wrapper
 
@@ -49,7 +55,7 @@ def _rewrap_lora(model: torch.nn.Module) -> None:
 def start_reload(model: torch.nn.Module) -> None:
     """Begin a weight update in the configured mode."""
     global _weight_update_active
-    _unwrap_lora(model)
+    maybe_unwrap_lora(model)
     if reloads_directly(model):
         begin_direct_reload(model)
     else:
@@ -67,4 +73,4 @@ def finish_reload(
         finish_direct_reload(model, model_config, device)
     else:
         finalize_layerwise_reload(model, model_config)
-    _rewrap_lora(model)
+    maybe_rewrap_lora(model)
