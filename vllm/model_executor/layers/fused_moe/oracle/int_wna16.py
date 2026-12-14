@@ -88,9 +88,9 @@ class WNA16MoEBackend(Enum):
     # Int8 activations per 32 values (kInt8Dynamic32Sym) for up to 64 tokens.
     RDNA3_INT4_INT8 = "RDNA3_INT4_INT8"
     AITER = "AITER"
-    # Int4 WMMA prefill GEMM on gfx11, Triton WNA16 for small batches. Only
-    # selected explicitly (--moe-backend rdna3_int4).
-    RDNA3_INT4 = "RDNA3_INT4"
+    # Int4 WMMA GEMM with fp16/bf16 activations from 16 tokens on gfx1151,
+    # Triton WNA16 below that.
+    RDNA3_INT4_BF16 = "RDNA3_INT4_BF16"
     # No compute backend: requantization sources only dequantize weights.
     NONE = "NONE"
 
@@ -99,7 +99,7 @@ class WNA16MoEBackend(Enum):
 _TRITON_LAYOUT_BACKENDS = (
     WNA16MoEBackend.TRITON,
     WNA16MoEBackend.RDNA3_INT4_INT8,
-    WNA16MoEBackend.RDNA3_INT4,
+    WNA16MoEBackend.RDNA3_INT4_BF16,
 )
 
 
@@ -169,12 +169,12 @@ def backend_to_kernel_cls(
         )
 
         return [AiterInt4Experts]
-    elif backend == WNA16MoEBackend.RDNA3_INT4:
-        from vllm.model_executor.layers.fused_moe.experts.rdna3_int4_moe import (
-            Rdna3Int4Experts,
+    elif backend == WNA16MoEBackend.RDNA3_INT4_BF16:
+        from vllm.model_executor.layers.fused_moe.experts.rdna3_int4_bf16_moe import (
+            Rdna3Int4Bf16Experts,
         )
 
-        return [Rdna3Int4Experts]
+        return [Rdna3Int4Bf16Experts]
     else:
         raise ValueError(f"Unknown WNA16 MoE backend: {backend.value}")
 
@@ -187,11 +187,12 @@ def _get_priority_backends() -> list[WNA16MoEBackend]:
         return [WNA16MoEBackend.XPU]
 
     backends = [
-        # Native HIP kernels, gated on gfx11 / gfx1100 by
+        # Native HIP kernels, gated on gfx11 / gfx1100 / gfx1151 by
         # _supports_current_device(). RDNA3_INT4_INT8 is only tried for a
         # kInt8Dynamic32Sym activation request (see _filter_by_activation).
         WNA16MoEBackend.RDNA3_INT4_INT8,
         WNA16MoEBackend.RDNA3,
+        WNA16MoEBackend.RDNA3_INT4_BF16,
         # Gated on gfx942 by _supports_current_device().
         *([WNA16MoEBackend.AITER] if current_platform.is_rocm() else []),
         WNA16MoEBackend.FLASHINFER_TRTLLM,
@@ -235,6 +236,51 @@ def _aiter_intermediate_pad(moe_config: FusedMoEConfig) -> int:
     )
 
 
+def _wna16_group_size(
+    moe_config: FusedMoEConfig,
+    quant_config: QuantizationConfig | QuantizationArgs | WNA16WeightFormat,
+    group_size: int | None,
+) -> int | None:
+    """The group size the layer's weight scales will have, or None when the
+    weights are not group-quantized or the size is not known at selection.
+
+    `group_size` is the declared size for formats whose `quant_config` does
+    not carry one (Quark). MoeWNA16 and Quark halve the declared size until it
+    divides the hidden and intermediate sizes; the other formats require that
+    it divides them, so halving is a no-op for the layers they can load.
+    """
+    if group_size is None:
+        group_size = getattr(quant_config, "group_size", None)
+    if not isinstance(group_size, int) or group_size <= 0:
+        return None
+    hidden = moe_config.hidden_dim
+    intermediate = moe_config.intermediate_size_per_partition
+    while group_size > 1 and (hidden % group_size or intermediate % group_size):
+        group_size //= 2
+    return group_size
+
+
+def _rdna3_int4_bf16_incompatibility_reason(
+    moe_config: FusedMoEConfig,
+    quant_config: QuantizationConfig | QuantizationArgs | WNA16WeightFormat,
+    group_size: int | None,
+) -> str | None:
+    """Why `moe_w4a16_prefill_rdna3` cannot run the layer, or None. Mirrors
+    the host checks in csrc/rocm/moe_w4a16_prefill_rdna3.cu for both GEMMs:
+    w13 is `[E, w13_num_shards * intermediate, hidden]` and w2 is
+    `[E, hidden, intermediate]`."""
+    if moe_config.in_dtype not in (torch.float16, torch.bfloat16):
+        return "only float16 and bfloat16 activations are supported"
+    group_size = _wna16_group_size(moe_config, quant_config, group_size)
+    # A group that survives the halving above divides both GEMMs' K.
+    if group_size is None or group_size < 32 or group_size & (group_size - 1):
+        return "the weight group size must be a power of two of at least 32"
+    w13_rows = moe_config.w13_num_shards * moe_config.intermediate_size_per_partition
+    if moe_config.hidden_dim % 64 or w13_rows % 64:
+        return "the hidden size and the gate/up output size must be multiples of 64"
+    return None
+
+
 def _backend_incompatibility_reason(
     backend: WNA16MoEBackend,
     moe_config: FusedMoEConfig,
@@ -242,9 +288,17 @@ def _backend_incompatibility_reason(
     may_have_zp: bool,
     may_have_bias: bool,
     allow_tile_padding: bool,
+    group_size: int | None = None,
 ) -> str | None:
     if backend == WNA16MoEBackend.FLASHINFER_TRTLLM and (may_have_zp or may_have_bias):
         return "zero points and bias are not supported"
+
+    if backend == WNA16MoEBackend.RDNA3_INT4_BF16:
+        reason = _rdna3_int4_bf16_incompatibility_reason(
+            moe_config, quant_config, group_size
+        )
+        if reason is not None:
+            return reason
 
     if backend == WNA16MoEBackend.RDNA3:
         if not isinstance(quant_config, QuantizationArgs):
@@ -379,7 +433,7 @@ def map_wna16_backend(runner_backend: MoEBackend) -> WNA16MoEBackend:
         "rdna3": WNA16MoEBackend.RDNA3,
         "rdna3_int4_int8": WNA16MoEBackend.RDNA3_INT4_INT8,
         "aiter": WNA16MoEBackend.AITER,
-        "rdna3_int4": WNA16MoEBackend.RDNA3_INT4,
+        "rdna3_int4_bf16": WNA16MoEBackend.RDNA3_INT4_BF16,
     }
     if backend := mapping.get(runner_backend):
         return backend
@@ -452,6 +506,7 @@ def select_wna16_moe_backend(
     may_have_zp: bool,
     may_have_bias: bool,
     allow_tile_padding: bool = False,
+    group_size: int | None = None,
 ) -> tuple[WNA16MoEBackend, type[mk.FusedMoEExperts]]:
     """Select the WNA16 MoE backend.
 
@@ -464,6 +519,8 @@ def select_wna16_moe_backend(
         may_have_bias: Whether the integration can provide expert bias.
         allow_tile_padding: Whether backends that require padding the weights
             up to a tile boundary may be selected.
+        group_size: The declared weight group size, for checkpoint formats
+            whose `quant_config` does not carry one.
 
     Returns:
         A tuple of (`WNA16MoEBackend`, experts class or `None`).
@@ -490,6 +547,7 @@ def select_wna16_moe_backend(
             may_have_zp,
             may_have_bias,
             allow_tile_padding,
+            group_size,
         )
         if (
             reason is None
@@ -521,6 +579,7 @@ def select_wna16_moe_backend(
             may_have_zp,
             may_have_bias,
             allow_tile_padding,
+            group_size,
         )
         if reason is not None:
             logger.debug_once(oracle.make_log_unsupported(backend, reason))
@@ -599,11 +658,11 @@ def make_wna16_moe_kernel(
     from vllm.model_executor.layers.fused_moe.experts.int4_emulation_moe import (
         Int4EmulationTritonExperts,
     )
+    from vllm.model_executor.layers.fused_moe.experts.rdna3_int4_bf16_moe import (
+        Rdna3Int4Bf16Experts,
+    )
     from vllm.model_executor.layers.fused_moe.experts.rdna3_int4_int8_moe import (
         Rdna3Int4Int8Experts,
-    )
-    from vllm.model_executor.layers.fused_moe.experts.rdna3_int4_moe import (
-        Rdna3Int4Experts,
     )
     from vllm.model_executor.layers.fused_moe.experts.rdna3_moe import (
         Rdna3WNA16Experts,
@@ -634,7 +693,7 @@ def make_wna16_moe_kernel(
         Rdna3WNA16Experts,
         Rdna3Int4Int8Experts,
         AiterInt4Experts,
-        Rdna3Int4Experts,
+        Rdna3Int4Bf16Experts,
     )
     if backend == WNA16MoEBackend.HUMMING:
         allowed_experts += tuple(backend_to_kernel_cls(WNA16MoEBackend.HUMMING))

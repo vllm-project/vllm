@@ -355,6 +355,7 @@ class QuarkW4A16Int4MoEMethod(QuarkMoEMethod):
             quant_config=self.quant_config,
             may_have_zp=not self.is_symmetric,
             may_have_bias=False,
+            group_size=self.group_size,
         )
 
     def create_weights(

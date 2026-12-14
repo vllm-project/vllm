@@ -1,17 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Int4-weight MoE experts with a WMMA prefill GEMM for RDNA3/RDNA3.5 (gfx11).
+"""Int4-weight MoE experts with a WMMA GEMM for RDNA3.5 (gfx1151).
 
-From `RDNA3_INT4_PREFILL_MIN_TOKENS` tokens, `moe_w4a16_prefill_rdna3` runs
-both expert GEMMs in place of the Triton `fused_moe_kernel_gptq_awq`. It
-reads the same tensors (uint8, two codes per byte, optional nibble-packed zero
-points), keeps fp16/bf16 activations with fp32 accumulation, and consumes the
-same `moe_align_block_size` routing with 64-row blocks. The experts are
-selected with `--moe-backend rdna3_int4`.
+From `RDNA3_INT4_BF16_MIN_TOKENS` tokens, `moe_w4a16_prefill_rdna3` runs both
+expert GEMMs in place of the Triton `fused_moe_kernel_gptq_awq`. It reads the
+same tensors (uint8, two codes per byte, optional nibble-packed zero points),
+keeps fp16/bf16 activations with fp32 accumulation, and consumes the same
+`moe_align_block_size` routing with 64-row blocks. Smaller batches run the
+Triton kernels on the same tensors.
 
-Smaller batches and unsupported configurations fall back to the Triton
-kernels on the same tensors, so the experts accept everything
-`TritonWNA16Experts` accepts.
+The kernel is tuned and tested on gfx1151 only, where the WNA16 oracle selects
+these experts by default (`--moe-backend rdna3_int4_bf16` forces them). The
+oracle only offers them for layers the kernel can run, see
+`_rdna3_int4_bf16_incompatibility_reason` in `oracle/int_wna16.py`.
 """
 
 import functools
@@ -28,67 +29,72 @@ from vllm.model_executor.layers.fused_moe.moe_align_block_size import (
     moe_align_block_size,
 )
 from vllm.model_executor.layers.fused_moe.utils import _resize_cache
+from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    QuantKey,
+    kInt4Static,
+    kInt4Static32,
+    kInt4Static32Asym,
+    kInt4StaticAsym,
+)
 from vllm.platforms import current_platform
 
-# moe_align_block_size block size the prefill kernel consumes.
-RDNA3_INT4_PREFILL_BLOCK_M = 64
-# Smallest batch the prefill kernel takes; smaller ones use the Triton
-# kernels. Chosen from a per-layer sweep on gfx1151 (Qwen3.6-35B-A3B fp16 and
+# moe_align_block_size block size the kernel consumes.
+RDNA3_INT4_BF16_BLOCK_M = 64
+# Smallest batch the kernel takes; smaller ones use the Triton kernels. Chosen
+# from a per-layer sweep on gfx1151 (Qwen3.6-35B-A3B fp16 and
 # Qwen3.8-Flash-Next bf16 MoE shapes), where the kernel was faster than the
 # best Triton config from 16 tokens.
-RDNA3_INT4_PREFILL_MIN_TOKENS = 16
+RDNA3_INT4_BF16_MIN_TOKENS = 16
 
 
 @functools.cache
-def rdna3_int4_prefill_kernel_available() -> bool:
-    """Whether the int4 MoE prefill GEMM is built and the GPU is gfx11."""
+def rdna3_int4_bf16_moe_kernel_available() -> bool:
+    """Whether the int4 MoE WMMA GEMM is built and the GPU is gfx1151."""
     if not current_platform.is_rocm():
         return False
 
-    from vllm.platforms.rocm import on_gfx11
+    from vllm.platforms.rocm import on_gfx1151
 
     return (
-        on_gfx11()
+        on_gfx1151()
         and hasattr(torch.ops, "_rocm_C")
         and hasattr(torch.ops._rocm_C, "moe_w4a16_prefill_rdna3")
     )
 
 
-class Rdna3Int4Experts(TritonWNA16Experts):
-    """Triton WNA16 experts with an int4 WMMA prefill GEMM on gfx11."""
+class Rdna3Int4Bf16Experts(TritonWNA16Experts):
+    """Triton WNA16 experts with an int4 WMMA GEMM on gfx1151."""
 
     @staticmethod
     def _supports_current_device() -> bool:
-        return rdna3_int4_prefill_kernel_available()
+        return rdna3_int4_bf16_moe_kernel_available()
 
-    def _use_prefill_kernel(
-        self,
-        hidden_states: torch.Tensor,
-        w1: torch.Tensor,
-        w2: torch.Tensor,
+    @staticmethod
+    def _supports_quant_scheme(
+        weight_key: QuantKey | None,
+        activation_key: QuantKey | None,
     ) -> bool:
+        # Narrower than the Triton parent, which also runs int8 weights.
+        return activation_key is None and weight_key in (
+            kInt4Static,
+            kInt4StaticAsym,
+            kInt4Static32,
+            kInt4Static32Asym,
+        )
+
+    def _use_wmma_kernel(self, hidden_states: torch.Tensor) -> bool:
+        """The per-call conditions; the layer's shapes, group size and
+        activation dtype are checked once, when the oracle selects the
+        backend."""
         num_tokens = hidden_states.size(0)
-        if num_tokens < RDNA3_INT4_PREFILL_MIN_TOKENS:
-            return False
-        if not self.quant_config.use_int4_w4a16 or self.quant_dtype is not None:
+        if num_tokens < RDNA3_INT4_BF16_MIN_TOKENS:
             return False
         if self._lora_context is not None or self._uses_post_gemm2_hook(num_tokens):
             return False
-        if self.w1_scale is None or self.w2_scale is None or self.block_shape is None:
-            return False
-        # The kernel reads x and the scales in one dtype, fp16 or bf16.
-        dtype = hidden_states.dtype
-        if dtype not in (torch.float16, torch.bfloat16) or not (
-            self.w1_scale.dtype == dtype and self.w2_scale.dtype == dtype
-        ):
-            return False
-        # Power-of-two groups of at least 32 values, N a multiple of 64 and K
-        # a multiple of the group in both GEMMs.
-        group = self.block_shape[1]
-        if group < 32 or group & (group - 1):
-            return False
-        gemms = ((w1.size(1), w1.size(2) * 2), (w2.size(1), w2.size(2) * 2))
-        return all(n % 64 == 0 and k % group == 0 for n, k in gemms)
+        # The kernel reads x and the scales in one dtype. The scales are
+        # created in the parameter dtype, which the oracle does not see.
+        scales = (self.w1_scale, self.w2_scale)
+        return all(s is not None and s.dtype == hidden_states.dtype for s in scales)
 
     def apply(
         self,
@@ -108,7 +114,7 @@ class Rdna3Int4Experts(TritonWNA16Experts):
         expert_tokens_meta: mk.ExpertTokensMetadata | None,
         apply_router_weight_on_input: bool,
     ):
-        if not self._use_prefill_kernel(hidden_states, w1, w2):
+        if not self._use_wmma_kernel(hidden_states):
             super().apply(
                 output,
                 hidden_states,
@@ -147,7 +153,7 @@ class Rdna3Int4Experts(TritonWNA16Experts):
         # Include fused shared-expert rows while preserving EP remapping.
         num_align_experts = w1.size(0) if expert_map is None else global_num_experts
         sorted_token_ids, expert_ids, num_tokens_post_padded = moe_align_block_size(
-            topk_ids, RDNA3_INT4_PREFILL_BLOCK_M, num_align_experts, expert_map
+            topk_ids, RDNA3_INT4_BF16_BLOCK_M, num_align_experts, expert_map
         )
 
         ops.moe_w4a16_prefill_rdna3(
@@ -171,7 +177,9 @@ class Rdna3Int4Experts(TritonWNA16Experts):
             w2,
             self.w2_scale,
             self.quant_config.w2_zp,
-            topk_weights,
+            # The kernel reads contiguous float32 routing weights, which is
+            # what the routers return, so this does not copy.
+            topk_weights.to(torch.float32).contiguous(),
             sorted_token_ids,
             expert_ids,
             num_tokens_post_padded,

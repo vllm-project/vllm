@@ -22,6 +22,7 @@ from vllm._aiter_ops import rocm_aiter_ops
 from vllm.config import KernelConfig, VllmConfig
 from vllm.config.quantization import QuantizationConfigArgs, QuantSpec
 from vllm.engine.arg_utils import EngineArgs
+from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.experts.cutlass_moe import (
     CutlassExpertsW4A8Fp8,
 )
@@ -35,11 +36,11 @@ from vllm.model_executor.layers.fused_moe.experts.marlin_moe import MarlinExpert
 from vllm.model_executor.layers.fused_moe.experts.nvfp4_emulation_moe import (
     Nvfp4QuantizationEmulationTritonExperts,
 )
+from vllm.model_executor.layers.fused_moe.experts.rdna3_int4_bf16_moe import (
+    Rdna3Int4Bf16Experts,
+)
 from vllm.model_executor.layers.fused_moe.experts.rdna3_int4_int8_moe import (
     Rdna3Int4Int8Experts,
-)
-from vllm.model_executor.layers.fused_moe.experts.rdna3_int4_moe import (
-    Rdna3Int4Experts,
 )
 from vllm.model_executor.layers.fused_moe.experts.triton_moe import (
     TritonExperts,
@@ -68,6 +69,7 @@ from vllm.model_executor.layers.fused_moe.oracle.int8 import (
 from vllm.model_executor.layers.fused_moe.oracle.int_wna16 import (
     WNA16MoEBackend,
     WNA16MoEKernelOracle,
+    WNA16WeightFormat,
     map_wna16_backend,
     select_wna16_moe_backend,
 )
@@ -117,6 +119,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kInt4Static,
     kInt8Dynamic32Sym,
     kInt8DynamicTokenSym,
+    kInt8Static,
     kMxfp4Dynamic,
     kNvfp4Dynamic,
     kNvfp4Static,
@@ -1009,30 +1012,10 @@ def test_wna16_dispatches_on_moe_activation(
     assert experts_cls is int_wna16_oracle.backend_to_kernel_cls(backend)[0]
 
 
-@pytest.mark.parametrize(
-    ("activation", "moe_backend", "prefill_kernel_built", "expected"),
-    [
-        pytest.param(None, "auto", True, "TRITON", id="default-stays-triton"),
-        pytest.param(None, "rdna3_int4", True, "RDNA3_INT4", id="explicit"),
-        pytest.param(None, "rdna3_int4", False, ValueError, id="explicit-not-built"),
-        pytest.param(
-            "int8_per_group_32",
-            "rdna3_int4",
-            True,
-            "RDNA3_INT4",
-            id="explicit-16-bit-fallback",
-        ),
-        pytest.param(
-            "int8_per_group_32", "auto", True, "RDNA3_INT4_INT8", id="int8-request"
-        ),
-    ],
-)
-def test_wna16_selects_rdna3_int4_only_explicitly(
-    monkeypatch, activation, moe_backend, prefill_kernel_built, expected
-):
-    """`--moe-backend rdna3_int4` selects the int4 prefill backend; it is
-    never auto-selected, and an int8 activation request still selects the
-    int4 x int8 backend."""
+def _stub_rdna3_int4_selection(monkeypatch, activation, wmma_kernel_built):
+    """Request `activation` for the MoE and stand in for a gfx1151 device: the
+    priority list is the gfx1151 one and the device probe of the experts is
+    replaced, keeping their quantization-scheme check."""
     monkeypatch.setenv("VLLM_STRICT_QUANT_SCHEME", "0")
     moe_args = None if activation is None else QuantSpec(activation=activation)
     monkeypatch.setattr(
@@ -1047,26 +1030,63 @@ def test_wna16_selects_rdna3_int4_only_explicitly(
     monkeypatch.setattr(
         int_wna16_oracle,
         "_get_priority_backends",
-        lambda: [WNA16MoEBackend.RDNA3_INT4_INT8, WNA16MoEBackend.TRITON],
+        lambda: [
+            WNA16MoEBackend.RDNA3_INT4_INT8,
+            WNA16MoEBackend.RDNA3_INT4_BF16,
+            WNA16MoEBackend.TRITON,
+        ],
     )
 
     def is_supported_config(cls, moe_config, weight_key, activation_key, fmt):
-        if cls is Rdna3Int4Experts and not prefill_kernel_built:
+        if cls is Rdna3Int4Bf16Experts and not wmma_kernel_built:
             return False, "kernel not built"
         executed = cls.executed_activation_key(weight_key, activation_key)
         if not cls._supports_quant_scheme(weight_key, executed):
             return False, f"quantization scheme {weight_key}x{executed}"
         return True, None
 
-    for kernel_cls in (TritonWNA16Experts, Rdna3Int4Experts, Rdna3Int4Int8Experts):
+    for kernel_cls in (TritonWNA16Experts, Rdna3Int4Bf16Experts, Rdna3Int4Int8Experts):
         monkeypatch.setattr(
             kernel_cls, "is_supported_config", staticmethod(is_supported_config)
         )
+
+
+@pytest.mark.parametrize(
+    ("activation", "moe_backend", "wmma_kernel_built", "expected"),
+    [
+        pytest.param(None, "auto", True, "RDNA3_INT4_BF16", id="default"),
+        pytest.param(None, "auto", False, "TRITON", id="default-not-built"),
+        pytest.param(None, "rdna3_int4_bf16", True, "RDNA3_INT4_BF16", id="explicit"),
+        pytest.param(
+            None, "rdna3_int4_bf16", False, ValueError, id="explicit-not-built"
+        ),
+        pytest.param(
+            "int8_per_group_32",
+            "rdna3_int4_bf16",
+            True,
+            "RDNA3_INT4_BF16",
+            id="explicit-16-bit-fallback",
+        ),
+        pytest.param(
+            "int8_per_group_32", "auto", True, "RDNA3_INT4_INT8", id="int8-request"
+        ),
+    ],
+)
+def test_wna16_selects_rdna3_int4_bf16_by_default(
+    monkeypatch, activation, moe_backend, wmma_kernel_built, expected
+):
+    """Where its kernel is available (gfx1151), the int4 WMMA backend is the
+    default for 16-bit activations and outranks Triton; an int8 activation
+    request still selects the int4 x int8 backend."""
+    _stub_rdna3_int4_selection(monkeypatch, activation, wmma_kernel_built)
     config = make_dummy_moe_config(hidden_dim=256, intermediate_size=256)
     config.moe_backend = moe_backend
+    weight_format = WNA16WeightFormat(num_bits=4, group_size=128)
 
     def select():
-        return select_wna16_moe_backend(config, kInt4Static, object(), False, False)
+        return select_wna16_moe_backend(
+            config, kInt4Static, weight_format, False, False
+        )
 
     if not isinstance(expected, str):
         with pytest.raises(expected):
@@ -1075,6 +1095,99 @@ def test_wna16_selects_rdna3_int4_only_explicitly(
     backend, experts_cls = select()
     assert backend is WNA16MoEBackend[expected]
     assert experts_cls is int_wna16_oracle.backend_to_kernel_cls(backend)[0]
+
+
+@pytest.mark.parametrize(
+    ("hidden", "intermediate", "group", "in_dtype", "activation", "weight_key", "why"),
+    [
+        pytest.param(
+            256, 256, 128, torch.bfloat16, MoEActivation.SILU, kInt4Static, None,
+            id="bf16",
+        ),
+        pytest.param(
+            256, 256, 128, torch.float16, MoEActivation.SILU, kInt4Static, None,
+            id="fp16",
+        ),
+        # MoeWNA16 and Quark halve a group that does not divide the sizes.
+        pytest.param(
+            256, 96, 64, torch.bfloat16, MoEActivation.SILU, kInt4Static, None,
+            id="group-halved-to-32",
+        ),
+        pytest.param(
+            256, 256, 16, torch.bfloat16, MoEActivation.SILU, kInt4Static,
+            "group size", id="group-16",
+        ),
+        pytest.param(
+            256, 256, 96, torch.bfloat16, MoEActivation.SILU, kInt4Static,
+            "group size", id="group-not-a-power-of-two",
+        ),
+        pytest.param(
+            256, 256, None, torch.bfloat16, MoEActivation.SILU, kInt4Static,
+            "group size", id="group-unknown",
+        ),
+        pytest.param(
+            288, 256, 32, torch.bfloat16, MoEActivation.SILU, kInt4Static,
+            "multiples of 64", id="hidden-288",
+        ),
+        # 96 rows of w13 without a gate, 192 with one.
+        pytest.param(
+            256, 96, 32, torch.bfloat16, MoEActivation.SILU_NO_MUL, kInt4Static,
+            "multiples of 64", id="ungated-intermediate-96",
+        ),
+        pytest.param(
+            256, 256, 128, torch.float32, MoEActivation.SILU, kInt4Static,
+            "float16 and bfloat16", id="fp32",
+        ),
+        pytest.param(
+            256, 256, 128, torch.bfloat16, MoEActivation.SILU, kInt8Static,
+            "quantization scheme", id="int8-weights",
+        ),
+    ],
+)  # fmt: skip
+def test_wna16_rdna3_int4_bf16_is_selected_only_for_layers_it_runs(
+    monkeypatch, hidden, intermediate, group, in_dtype, activation, weight_key, why
+):
+    """The shape, group-size and dtype limits of the WMMA kernel are checked
+    when the backend is selected: auto selection moves on to Triton for a
+    layer the kernel cannot run, and an explicit request fails."""
+    _stub_rdna3_int4_selection(monkeypatch, None, True)
+    quant_config = (
+        object() if group is None else WNA16WeightFormat(num_bits=4, group_size=group)
+    )
+
+    def select(moe_backend):
+        config = make_dummy_moe_config(
+            hidden_dim=hidden,
+            intermediate_size=intermediate,
+            in_dtype=in_dtype,
+            activation=activation,
+        )
+        config.moe_backend = moe_backend
+        return select_wna16_moe_backend(config, weight_key, quant_config, False, False)
+
+    if why is None:
+        assert select("auto")[0] is WNA16MoEBackend.RDNA3_INT4_BF16
+        assert select("rdna3_int4_bf16")[0] is WNA16MoEBackend.RDNA3_INT4_BF16
+        return
+    assert select("auto")[0] is WNA16MoEBackend.TRITON
+    with pytest.raises(ValueError, match=why):
+        select("rdna3_int4_bf16")
+
+
+def test_wna16_rdna3_int4_bf16_takes_a_declared_group_size(monkeypatch):
+    """Formats whose quant config carries no group size (Quark) declare it to
+    the oracle."""
+    _stub_rdna3_int4_selection(monkeypatch, None, True)
+    config = make_dummy_moe_config(hidden_dim=256, intermediate_size=256)
+
+    def select(group_size):
+        return select_wna16_moe_backend(
+            config, kInt4Static, object(), False, False, group_size=group_size
+        )[0]
+
+    assert select(128) is WNA16MoEBackend.RDNA3_INT4_BF16
+    assert select(16) is WNA16MoEBackend.TRITON
+    assert select(None) is WNA16MoEBackend.TRITON
 
 
 def test_humming_moe_executed_activation_follows_conversion(monkeypatch):

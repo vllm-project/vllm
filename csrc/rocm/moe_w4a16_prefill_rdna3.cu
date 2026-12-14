@@ -2,7 +2,8 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 //
 // Grouped GEMM for 4-bit group-quantized MoE experts with fp16/bf16
-// activations (W4A16) on RDNA3/RDNA3.5 (gfx11), for prefill-sized batches.
+// activations (W4A16) on RDNA3.5 (gfx1151), for prefill-sized batches. It is
+// tuned and tested on gfx1151 only, so device code is only generated there.
 //
 // It computes what the Triton fused_moe_kernel_gptq_awq (int4_w4a16) computes,
 // on the same tensors and the same moe_align_block_size routing (BLOCK_M = 64):
@@ -12,7 +13,8 @@
 //
 // Layouts (the TritonWNA16Experts tensors, no repack):
 //   x         [*, K]          fp16 / bf16, rows contiguous and 16-byte aligned
-//   w         [E, N, K/2]     uint8, k = 2j in the low nibble of byte j
+//   w         [E, N, K/2]     uint8, k = 2j in the low nibble of byte j,
+//                             16-byte aligned
 //   w_scale   [E, N, K/G]     same dtype as x, G a power-of-two multiple of 32
 //   w_zp      [E, N/2, K/G]   uint8, n = 2i in the low nibble; absent = 8
 //   out       [num_valid, N]  same dtype as x; only listed rows are written
@@ -47,8 +49,8 @@
 #include <optional>
 #include <type_traits>
 
-#if defined(__GFX11__)
-  #define __HIP__MOE_W4A16_GFX11__
+#if defined(__gfx1151__)
+  #define __HIP__MOE_W4A16_GFX1151__
 #endif
 
 #if defined(NDEBUG)
@@ -98,7 +100,7 @@ struct Traits<at::BFloat16> {
   }
 };
 
-#if defined(__HIP__MOE_W4A16_GFX11__) || !defined(__HIP_DEVICE_COMPILE__)
+#if defined(__HIP__MOE_W4A16_GFX1151__) || !defined(__HIP_DEVICE_COMPILE__)
 
 // ---------------------------------------------------------------------------
 // Int4 dequant (bit-exact vs ((float)q - zp) * s rounded once to T).
@@ -234,7 +236,7 @@ __device__ inline float8_t wmma_v(v4u a0, v4u a1, v4u b0, v4u b1, float8_t c) {
     return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(
         __builtin_bit_cast(short16_t, a), __builtin_bit_cast(short16_t, b), c);
 }
-#endif  // __HIP__MOE_W4A16_GFX11__ || !__HIP_DEVICE_COMPILE__
+#endif  // __HIP__MOE_W4A16_GFX1151__ || !__HIP_DEVICE_COMPILE__
 
 // One workgroup per (sorted 64-row block, BN-column tile). MB > 1: the leader
 // of MB consecutive blocks of the same expert takes all of them and
@@ -255,7 +257,7 @@ __global__ void __launch_bounds__(NUM_THREADS* MB) moe_w4a16_gemm_kernel(
     const int* __restrict__ ntpp,        // [1]
     uint16_t* __restrict__ C,            // [num_valid, N]
     int N, int K, int group_size, int num_valid, int top_k, long stride_am) {
-#if defined(__HIP__MOE_W4A16_GFX11__) || !defined(__HIP_DEVICE_COMPILE__)
+#if defined(__HIP__MOE_W4A16_GFX1151__) || !defined(__HIP_DEVICE_COMPILE__)
   constexpr int NT = NUM_THREADS * MB;  // MB * 4 waves
   constexpr int TM = BLOCK_M * MB;      // rows per workgroup tile
   // K values per loader thread per step (2 threads per row / column).
@@ -627,6 +629,10 @@ void launch_moe(int fuse, bool sacc, int num_m_blocks, hipStream_t stream,
 #undef LCFG
 }
 
+bool aligned16(const at::Tensor& t) {
+  return reinterpret_cast<uintptr_t>(t.data_ptr()) % 16 == 0;
+}
+
 }  // namespace
 
 void moe_w4a16_prefill_rdna3(at::Tensor& out, const at::Tensor& x,
@@ -660,6 +666,9 @@ void moe_w4a16_prefill_rdna3(at::Tensor& out, const at::Tensor& x,
                   w_scale.is_contiguous() && out.is_contiguous(),
               "moe_w4a16_prefill_rdna3: w, w_scale and out must be "
               "contiguous");
+  // x and w are read as 16-byte vectors; out is written per element.
+  TORCH_CHECK(aligned16(x) && aligned16(w),
+              "moe_w4a16_prefill_rdna3: x and w must be 16-byte aligned");
   const int E = w.size(0), N = w.size(1), K = w.size(2) * 2;
   TORCH_CHECK(x.size(1) == K, "moe_w4a16_prefill_rdna3: x must be [*, K]");
   TORCH_CHECK(N % BLOCK_N == 0 && K % BLOCK_K == 0,
@@ -681,27 +690,49 @@ void moe_w4a16_prefill_rdna3(at::Tensor& out, const at::Tensor& x,
                   expert_ids.scalar_type() == at::kInt &&
                   num_tokens_post_padded.scalar_type() == at::kInt,
               "moe_w4a16_prefill_rdna3: routing tensors must be int32");
+  TORCH_CHECK(sorted_token_ids.is_contiguous() && expert_ids.is_contiguous() &&
+                  num_tokens_post_padded.is_contiguous() &&
+                  num_tokens_post_padded.numel() >= 1,
+              "moe_w4a16_prefill_rdna3: routing tensors must be contiguous");
   // Blocks at or past num_tokens_post_padded exit early, so the worst-case
   // sized moe_align_block_size buffers need not be a multiple of 64.
   TORCH_CHECK(sorted_token_ids.numel() >= BLOCK_M,
               "moe_w4a16_prefill_rdna3: sorted_token_ids is too short");
+  const int num_m_blocks = sorted_token_ids.numel() / BLOCK_M;
+  // expert_ids holds local expert ids in [0, E), or -1 for experts of other
+  // ranks, as moe_align_block_size writes them. The values are not checked
+  // here: that would read the tensor back and synchronize with the GPU.
+  TORCH_CHECK(expert_ids.numel() >= num_m_blocks,
+              "moe_w4a16_prefill_rdna3: expert_ids must have one entry per "
+              "64-row block of sorted_token_ids");
+  TORCH_CHECK(top_k >= 1 && num_valid_tokens >= 1 &&
+                  x.size(0) * top_k >= num_valid_tokens,
+              "moe_w4a16_prefill_rdna3: x must have a row for every "
+              "num_valid_tokens / top_k");
   const bool has_zp = w_zp.has_value() && w_zp->numel() > 0;
   if (has_zp) {
+    TORCH_CHECK(w_zp->is_cuda() && w_zp->scalar_type() == at::kByte,
+                "moe_w4a16_prefill_rdna3: w_zp must be a uint8 GPU tensor");
     TORCH_CHECK(w_zp->is_contiguous() && w_zp->dim() == 3 &&
                     w_zp->size(0) == E && w_zp->size(1) == N / 2 &&
                     w_zp->size(2) == w_scale.size(2),
                 "moe_w4a16_prefill_rdna3: w_zp must be [E, N/2, K/group]");
   }
-  at::Tensor w_route;
+  const float* w_route = nullptr;
   if (mul_routed_weight) {
     TORCH_CHECK(topk_weights.has_value(),
                 "moe_w4a16_prefill_rdna3: mul_routed_weight needs "
                 "topk_weights");
-    // The routers return contiguous float32 weights, for which this is a view.
-    w_route = topk_weights->flatten().to(at::kFloat).contiguous();
+    // Read in place, one weight per (token, expert) pair.
+    TORCH_CHECK(topk_weights->is_cuda() &&
+                    topk_weights->scalar_type() == at::kFloat &&
+                    topk_weights->is_contiguous() &&
+                    topk_weights->numel() >= num_valid_tokens,
+                "moe_w4a16_prefill_rdna3: topk_weights must be a contiguous "
+                "float32 GPU tensor with num_valid_tokens elements");
+    w_route = topk_weights->data_ptr<float>();
   }
 
-  const int num_m_blocks = sorted_token_ids.numel() / BLOCK_M;
   // moe_align_block_size sizes sorted_token_ids for the worst case
   // (E * (BLOCK_M - 1) padding rows), about E / 2 blocks more than a typical
   // routing fills; estimate the real block count for the heuristic below.
@@ -724,8 +755,7 @@ void moe_w4a16_prefill_rdna3(at::Tensor& out, const at::Tensor& x,
       fuse, sacc, num_m_blocks, stream,                                       \
       reinterpret_cast<const uint16_t*>(x.data_ptr()), w.data_ptr<uint8_t>(), \
       reinterpret_cast<const uint16_t*>(w_scale.data_ptr()),                  \
-      has_zp ? w_zp->data_ptr<uint8_t>() : nullptr,                           \
-      MW ? w_route.data_ptr<float>() : nullptr,                               \
+      has_zp ? w_zp->data_ptr<uint8_t>() : nullptr, MW ? w_route : nullptr,   \
       sorted_token_ids.data_ptr<int>(), expert_ids.data_ptr<int>(),           \
       num_tokens_post_padded.data_ptr<int>(),                                 \
       reinterpret_cast<uint16_t*>(out.data_ptr()), N, K, group_size,          \

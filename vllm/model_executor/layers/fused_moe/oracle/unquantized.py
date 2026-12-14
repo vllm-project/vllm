@@ -327,7 +327,7 @@ def select_unquantized_moe_backend(
         "marlin",
         "rdna3",
         "rdna3_int4_int8",
-        "rdna3_int4",
+        "rdna3_int4_bf16",
     ]:
         requested_backend = map_unquantized_backend(runner_backend)
         if (

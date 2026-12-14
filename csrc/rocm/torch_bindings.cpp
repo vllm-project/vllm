@@ -110,8 +110,10 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, rocm_ops) {
       "Tensor w13, Tensor w13_scale, Tensor? w13_zp, Tensor w2, "
       "Tensor w2_scale, Tensor? w2_zp) -> ()");
   rocm_ops.impl("moe_w4a8_decode_rdna3", torch::kCUDA, &moe_w4a8_decode_rdna3);
+#endif
 
-  // Int4-weight x fp16/bf16 MoE grouped GEMM (WMMA) for prefill on gfx11.
+#ifdef VLLM_ROCM_GFX1151
+  // Int4-weight x fp16/bf16 MoE grouped GEMM (WMMA) for prefill on gfx1151.
   rocm_ops.def(
       "moe_w4a16_prefill_rdna3(Tensor! out, Tensor x, Tensor w, "
       "Tensor w_scale, Tensor? w_zp, Tensor? topk_weights, "

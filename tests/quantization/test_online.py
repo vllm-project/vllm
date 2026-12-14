@@ -57,6 +57,9 @@ from vllm.model_executor.kernels.linear.scaled_mm import (
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.fused_moe import FusedMoEFactory, RoutedExperts
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+from vllm.model_executor.layers.fused_moe.experts.rdna3_int4_bf16_moe import (
+    rdna3_int4_bf16_moe_kernel_available,
+)
 from vllm.model_executor.layers.fused_moe.oracle import int_wna16
 from vllm.model_executor.layers.fused_moe.oracle import nvfp4 as nvfp4_oracle
 from vllm.model_executor.layers.fused_moe.oracle.base import RequantizationSourceExperts
@@ -4117,6 +4120,9 @@ def test_online_int4_moe_matches_reference(
     assert type(method) is Int4PerGroup32OnlineMoEMethod
     if aiter and _AITER_GFX942:
         expected_backend = WNA16MoEBackend.AITER
+    elif activation == "silu" and rdna3_int4_bf16_moe_kernel_available():
+        # gfx1151: the WMMA GEMM from 16 tokens, Triton below.
+        expected_backend = WNA16MoEBackend.RDNA3_INT4_BF16
     elif activation == "silu":
         expected_backend = WNA16MoEBackend.TRITON
     else:

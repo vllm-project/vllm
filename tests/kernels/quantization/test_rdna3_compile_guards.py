@@ -20,7 +20,8 @@ The negative (non-gfx1100) tests verify at three layers:
 
 The int4 x int8 MoE decode kernel (GFX11_OPS) supports every gfx11 GPU, so it
 has its own guard (VLLM_ROCM_HAS_GFX11 / VLLM_ROCM_GFX11) and is checked
-separately.
+separately. So is the int4 MoE WMMA GEMM (GFX1151_OPS), which is only built
+for gfx1151 (VLLM_ROCM_HAS_GFX1151 / VLLM_ROCM_GFX1151).
 
 Run `pytest tests/kernels/quantization/test_rdna3_compile_guards.py`.
 """
@@ -70,21 +71,32 @@ RDNA3_CU_FILES = [
     "mxfp4_w4a8_gemv_rdna3.cu",
 ]
 # Built whenever any gfx11 target is requested, not only gfx1100.
-GFX11_OPS = ["moe_w4a8_decode_rdna3", "moe_w4a16_prefill_rdna3"]
-GFX11_CU_FILES = ["moe_w4a8_decode_rdna3.cu", "moe_w4a16_prefill_rdna3.cu"]
+GFX11_OPS = ["moe_w4a8_decode_rdna3"]
+GFX11_CU_FILES = ["moe_w4a8_decode_rdna3.cu"]
+# Built only when gfx1151 is requested.
+GFX1151_OPS = ["moe_w4a16_prefill_rdna3"]
+GFX1151_CU_FILES = ["moe_w4a16_prefill_rdna3.cu"]
 # torch_bindings.cpp guards that keep RDNA ops out of CDNA builds: gfx1100
 # for the W4A16 kernels above, gfx115x for the RDNA3.5-only ones, gfx11 for
-# the kernels built for every gfx11 target.
+# the kernels built for every gfx11 target, gfx1151 for the ones built for
+# that target only.
 RDNA_GUARDS = (
     "#ifdef VLLM_ROCM_GFX1100",
     "#ifdef VLLM_ROCM_GFX115X",
     "#ifdef VLLM_ROCM_GFX11",
+    "#ifdef VLLM_ROCM_GFX1151",
 )
 
 
 def _on_gfx11() -> bool:
     return torch.cuda.is_available() and (
         torch.cuda.get_device_properties(0).gcnArchName.startswith("gfx11")
+    )
+
+
+def _on_gfx1151() -> bool:
+    return torch.cuda.is_available() and (
+        torch.cuda.get_device_properties(0).gcnArchName.startswith("gfx1151")
     )
 
 
@@ -187,6 +199,16 @@ def test_gfx11_op_registered_on_gfx11(op_name):
     )
 
 
+@pytest.mark.skipif(not _on_gfx1151(), reason="Requires gfx1151 hardware")
+@pytest.mark.parametrize("op_name", GFX1151_OPS)
+def test_gfx1151_op_registered_on_gfx1151(op_name):
+    assert hasattr(torch.ops, "_rocm_C"), "_rocm_C module not loaded"
+    assert hasattr(torch.ops._rocm_C, op_name), (
+        f"_rocm_C.{op_name} not registered — check CMakeLists.txt "
+        "VLLM_ROCM_HAS_GFX1151 and torch_bindings.cpp #ifdef VLLM_ROCM_GFX1151"
+    )
+
+
 # ============================================================================
 # Part B: NEGATIVE — compile-level verification on non-gfx1100
 # ============================================================================
@@ -262,12 +284,13 @@ class TestCMakeGuards:
         [
             ('VLLM_GPU_ARCHES MATCHES "gfx1100"', RDNA3_CU_FILES),
             ('VLLM_GPU_ARCHES MATCHES "gfx11[0-9]+"', GFX11_CU_FILES),
+            ('"gfx1151" IN_LIST VLLM_GPU_ARCHES', GFX1151_CU_FILES),
         ],
-        ids=["gfx1100", "gfx11"],
+        ids=["gfx1100", "gfx11", "gfx1151"],
     )
     def test_cu_files_inside_arch_conditional(self, arch_marker, cu_files):
         """RDNA .cu files must be listed inside their
-        `if(VLLM_GPU_ARCHES MATCHES ...)` block, not unconditionally, so CDNA
+        `if(... VLLM_GPU_ARCHES ...)` block, not unconditionally, so CDNA
         builds do not compile them (and, for gfx11, a gfx1151-only build does).
         """
         cmake = self._read_cmake()
@@ -290,8 +313,9 @@ class TestCMakeGuards:
         [
             ("VLLM_ROCM_HAS_GFX1100", "VLLM_ROCM_GFX1100"),
             ("VLLM_ROCM_HAS_GFX11", "VLLM_ROCM_GFX11"),
+            ("VLLM_ROCM_HAS_GFX1151", "VLLM_ROCM_GFX1151"),
         ],
-        ids=["gfx1100", "gfx11"],
+        ids=["gfx1100", "gfx11", "gfx1151"],
     )
     def test_compile_definition_inside_conditional(self, has_flag, define):
         """The compile definition must only be set inside
@@ -353,9 +377,18 @@ class TestTorchBindingsGuards:
             + "\n".join(f"  L{n}: {s}" for n, s in rdna3_lines_outside)
         )
 
-    def test_gfx11_ops_inside_gfx11_ifdef(self):
+    @pytest.mark.parametrize(
+        "ops,expected_guard",
+        [
+            (GFX11_OPS, "#ifdef VLLM_ROCM_GFX11"),
+            (GFX1151_OPS, "#ifdef VLLM_ROCM_GFX1151"),
+        ],
+        ids=["gfx11", "gfx1151"],
+    )
+    def test_ops_inside_their_own_ifdef(self, ops, expected_guard):
         """The gfx11 ops must be registered under #ifdef VLLM_ROCM_GFX11, not
-        the gfx1100 guard, so gfx1150/gfx1151-only builds register them."""
+        the gfx1100 guard, so gfx1150/gfx1151-only builds register them; the
+        gfx1151 ops under #ifdef VLLM_ROCM_GFX1151, so no other build does."""
         src = self._read_bindings()
         guard = None
         for i, line in enumerate(src.splitlines(), 1):
@@ -363,9 +396,9 @@ class TestTorchBindingsGuards:
                 guard = line.strip()
             elif line.strip() == "#endif":
                 guard = None
-            if any(f'"{op}' in line for op in GFX11_OPS):
-                assert guard == "#ifdef VLLM_ROCM_GFX11", (
-                    f"L{i}: gfx11 op registered under {guard}: {line.strip()}"
+            if any(f'"{op}' in line for op in ops):
+                assert guard == expected_guard, (
+                    f"L{i}: op registered under {guard}: {line.strip()}"
                 )
 
     def test_no_unconditional_rdna3_includes(self):
@@ -460,17 +493,48 @@ class TestMoEDispatchMocked:
         with patch("vllm.platforms.rocm.on_gfx11", return_value=False):
             assert rdna3_int4_int8_moe_kernel_available() is False
 
-    def test_int4_prefill_kernel_unavailable_when_mocked_non_gfx11(self):
-        from vllm.model_executor.layers.fused_moe.experts.rdna3_int4_moe import (
-            rdna3_int4_prefill_kernel_available,
+    def test_int4_bf16_kernel_unavailable_when_mocked_non_gfx1151(self):
+        """The gate is gfx1151, not gfx11: the kernel is tuned and tested
+        there only."""
+        from vllm.model_executor.layers.fused_moe.experts.rdna3_int4_bf16_moe import (  # noqa: E501
+            rdna3_int4_bf16_moe_kernel_available,
         )
 
-        rdna3_int4_prefill_kernel_available.cache_clear()
+        rdna3_int4_bf16_moe_kernel_available.cache_clear()
         try:
-            with patch("vllm.platforms.rocm.on_gfx11", return_value=False):
-                assert rdna3_int4_prefill_kernel_available() is False
+            with (
+                patch("vllm.platforms.rocm.on_gfx11", return_value=True),
+                patch("vllm.platforms.rocm.on_gfx1151", return_value=False),
+            ):
+                assert rdna3_int4_bf16_moe_kernel_available() is False
         finally:
-            rdna3_int4_prefill_kernel_available.cache_clear()
+            rdna3_int4_bf16_moe_kernel_available.cache_clear()
+
+    @pytest.mark.parametrize(
+        "weight_key",
+        [kInt4Static, kInt4StaticAsym, kInt4Static32, kInt4Static32Asym],
+    )
+    def test_int4_bf16_quant_scheme_accepts_int4(self, weight_key):
+        from vllm.model_executor.layers.fused_moe.experts.rdna3_int4_bf16_moe import (  # noqa: E501
+            Rdna3Int4Bf16Experts,
+        )
+        from vllm.model_executor.layers.quantization.utils.quant_utils import (
+            kInt8Dynamic32Sym,
+        )
+
+        supports = Rdna3Int4Bf16Experts._supports_quant_scheme
+        assert supports(weight_key, None) is True
+        # Weight-only: it runs no activation quantization.
+        assert supports(weight_key, kInt8Dynamic32Sym) is False
+
+    @pytest.mark.parametrize("weight_key", [kInt8Static, None])
+    def test_int4_bf16_quant_scheme_rejects_other_weights(self, weight_key):
+        """Unlike its Triton parent, the WMMA kernel has no int8-weight build."""
+        from vllm.model_executor.layers.fused_moe.experts.rdna3_int4_bf16_moe import (  # noqa: E501
+            Rdna3Int4Bf16Experts,
+        )
+
+        assert Rdna3Int4Bf16Experts._supports_quant_scheme(weight_key, None) is False
 
     @pytest.mark.parametrize(
         "weight_key",
@@ -642,9 +706,9 @@ class TestWNA16OracleWiring:
                 backends, key
             )
 
-    def test_int4_backend_maps_to_int4_experts(self):
-        from vllm.model_executor.layers.fused_moe.experts.rdna3_int4_moe import (
-            Rdna3Int4Experts,
+    def test_int4_bf16_backend_maps_to_int4_bf16_experts(self):
+        from vllm.model_executor.layers.fused_moe.experts.rdna3_int4_bf16_moe import (  # noqa: E501
+            Rdna3Int4Bf16Experts,
         )
         from vllm.model_executor.layers.fused_moe.oracle.int_wna16 import (
             WNA16MoEBackend,
@@ -652,14 +716,21 @@ class TestWNA16OracleWiring:
             map_wna16_backend,
         )
 
-        assert backend_to_kernel_cls(WNA16MoEBackend.RDNA3_INT4) == [Rdna3Int4Experts]
-        assert map_wna16_backend("rdna3_int4") == WNA16MoEBackend.RDNA3_INT4
+        assert backend_to_kernel_cls(WNA16MoEBackend.RDNA3_INT4_BF16) == [
+            Rdna3Int4Bf16Experts
+        ]
+        assert map_wna16_backend("rdna3_int4_bf16") == WNA16MoEBackend.RDNA3_INT4_BF16
 
-    def test_int4_backend_is_explicit_only(self):
-        """rdna3_int4 is opt-in: auto selection never offers it."""
+    def test_int4_bf16_backend_is_offered_before_the_triton_fallback(self):
+        """Auto selection offers it ahead of Triton; off gfx1151 its device
+        gate rejects it."""
         from vllm.model_executor.layers.fused_moe.oracle.int_wna16 import (
             WNA16MoEBackend,
+            _filter_by_activation,
             _get_priority_backends,
         )
 
-        assert WNA16MoEBackend.RDNA3_INT4 not in _get_priority_backends()
+        backends = _filter_by_activation(_get_priority_backends(), None)
+        assert backends.index(WNA16MoEBackend.RDNA3_INT4_BF16) < backends.index(
+            WNA16MoEBackend.TRITON
+        )
