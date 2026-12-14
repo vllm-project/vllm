@@ -73,6 +73,7 @@ class KVQuantMode(IntEnum):
     # False). Registered handlers return this when they own kernel selection
     # rather than reusing an upstream kernel path. See KVCacheDTypeHandler.
     CUSTOM = 15
+    FP8_K_NVFP4_V = 16  # fp8 K + packed nvfp4 V
 
     @property
     def is_per_token_head(self) -> bool:
@@ -112,6 +113,10 @@ class KVQuantMode(IntEnum):
         """True for the UltraQuant 4-bit KV-cache format."""
         return self == KVQuantMode.ULTRAQUANT_4BIT
 
+    @property
+    def is_fp8_k_nvfp4_v(self) -> bool:
+        return self == KVQuantMode.FP8_K_NVFP4_V
+
 
 def get_kv_quant_mode(kv_cache_dtype: str) -> KVQuantMode:
     """Map a `kv_cache_dtype` string to a `KVQuantMode`."""
@@ -139,6 +144,8 @@ def get_kv_quant_mode(kv_cache_dtype: str) -> KVQuantMode:
         return KVQuantMode[kv_cache_dtype.upper()]
     if kv_cache_dtype == "ultraquant_4bit":
         return KVQuantMode.ULTRAQUANT_4BIT
+    if kv_cache_dtype == "fp8_k_nvfp4_v":
+        return KVQuantMode.FP8_K_NVFP4_V
     if isinstance(kv_cache_dtype, str) and kv_cache_dtype.startswith("fp8"):
         return KVQuantMode.FP8_PER_TENSOR
     return KVQuantMode.NONE
