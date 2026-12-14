@@ -39,7 +39,6 @@ from vllm.multimodal.encoder_budget import MultiModalBudget
 from vllm.multimodal.inputs import MultiModalKwargsItem
 from vllm.multimodal.utils import get_mm_features_in_window
 from vllm.outputs import RequestError
-from vllm.utils.math_utils import cdiv
 from vllm.v1.core.encoder_cache_manager import (
     EncoderCacheManager,
     EncoderDecoderCacheManager,
@@ -403,19 +402,13 @@ class Scheduler(SchedulerInterface):
                 self.cache_config.enable_mamba_shared_prefix_checkpoint
             ),
         )
-        # Mamba managers already account for their speculative state blocks.
         self._spec_decode_step_tokens = (
             1 + self.num_spec_tokens + self.num_lookahead_tokens
             if self.num_spec_tokens
             else 0
         )
-        self._spec_decode_step_slabs = sum(
-            cdiv(
-                cdiv(self._spec_decode_step_tokens, manager.block_size),
-                manager.block_pool.blocks_per_slab,
-            )
-            for manager in self.kv_cache_manager.coordinator.single_type_managers
-            if not isinstance(manager, MambaManager)
+        self._spec_decode_step_slabs = self.kv_cache_manager.get_num_growth_slabs(
+            self._spec_decode_step_tokens
         )
         # Bind after construction so connectors can access the cache manager.
         if self.connector is not None:
@@ -3953,7 +3946,7 @@ class Scheduler(SchedulerInterface):
     def _remaining_prefill_slabs(self, request: Request) -> int:
         """Estimate additional slabs to finish prefill and enter decode."""
         end = min(request.num_tokens, self.max_model_len)
-        return self.kv_cache_manager.coordinator.remaining_slabs(
+        return self.kv_cache_manager.get_remaining_slabs(
             request, end + self._spec_decode_step_tokens, end
         )
 

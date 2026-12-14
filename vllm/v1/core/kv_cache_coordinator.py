@@ -339,6 +339,15 @@ class KVCacheCoordinator(ABC):
             selections.append((g.hits, blocks))
         return selections
 
+    def get_num_growth_slabs(self, num_tokens: int) -> int:
+        """Slabs a running request takes to grow by `num_tokens`. Mamba managers
+        already account for their speculative state blocks."""
+        return sum(
+            cdiv(cdiv(num_tokens, m.block_size), m.block_pool.blocks_per_slab)
+            for m in self.single_type_managers
+            if not isinstance(m, MambaManager)
+        )
+
     def get_num_state_headroom_slabs(self, request_id: str, num_tokens: int) -> int:
         """Slabs the prefix-cached Mamba states of requests other than
         `request_id` take to grow by `num_tokens` each."""

@@ -253,6 +253,20 @@ class KVCacheManager:
         """
         return self.block_pool.get_usage()
 
+    def get_num_free_slabs(self) -> int:
+        """Free slabs, including those that keep cached blocks."""
+        return self.slab_pool.get_num_free_slabs()
+
+    def get_num_growth_slabs(self, num_tokens: int) -> int:
+        """Slabs a running request takes to grow by `num_tokens`."""
+        return self.coordinator.get_num_growth_slabs(num_tokens)
+
+    def get_remaining_slabs(
+        self, request: Request, num_tokens: int, main_end: int
+    ) -> int:
+        """Slabs an admitted request still takes to hold `num_tokens` tokens."""
+        return self.coordinator.remaining_slabs(request, num_tokens, main_end)
+
     def make_prefix_cache_stats(self) -> PrefixCacheStats | None:
         """Get (and reset) the prefix cache stats.
 

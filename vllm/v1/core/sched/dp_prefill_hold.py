@@ -588,7 +588,7 @@ class PrefillHold:
         num_prefill_tokens = sched.prefill_estimator.num_prefill_tokens
         # Free KV slabs if the last release stopped for lack of them.
         free = (
-            sched.kv_cache_manager.slab_pool.get_num_free_slabs()
+            sched.kv_cache_manager.get_num_free_slabs()
             - sched._inflight_prefill_reserved_slabs()
             if sched.prefill_kv_stopped
             else None
