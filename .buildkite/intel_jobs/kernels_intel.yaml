@@ -22,9 +22,38 @@ steps:
   commands:
     - >-
       bash .buildkite/scripts/hardware_ci/run-intel-test.sh
-      'cd tests &&
-      pytest -v -s ir &&
-      pytest -v -s kernels/ir'
+      'pytest -v -s tests/ir &&
+      pytest -v -s tests/kernels/ir'
+
+- label: ":intel: (BMG) Qwen3.5 Shared Expert Decode (B1)"
+  key: qwen35-shared-expert-decode
+  timeout_in_minutes: 20
+  device: intel_gpu_k8s
+  num_devices: 1
+  resource_claim_template: b70-1
+  working_dir: "/vllm-workspace/"
+  env:
+    REGISTRY: "public.ecr.aws/q9t5s3a7"
+    REPO: "vllm-ci-test-repo"
+    VLLM_TEST_DEVICE: "xpu"
+  source_file_dependencies:
+    - vllm/models/qwen3_5/__init__.py
+    - vllm/models/qwen3_5/xpu/
+    - vllm/model_executor/layers/fused_moe/
+    - vllm/model_executor/layers/quantization/fp8.py
+    - vllm/model_executor/layers/quantization/online/fp8.py
+    - vllm/model_executor/models/qwen3_next.py
+    - tests/kernels/moe/test_moe.py
+    - requirements/xpu.txt
+  commands:
+    - >-
+      pytest -v -s
+      tests/kernels/moe/test_moe.py
+      -k xpu_qwen3_5
+  retry:
+    automatic:
+      - exit_status: 1
+        limit: 1
 
 - label: ":intel: (BMG) UVA Kernel Tests"
   key: uva-kernel-tests
@@ -46,8 +75,7 @@ steps:
   commands:
     - >-
       bash .buildkite/scripts/hardware_ci/run-intel-test.sh
-      'cd tests &&
-      pytest -v -s kernels/core/test_uva.py'
+      'pytest -v -s tests/kernels/core/test_uva.py'
 
 - label: ":intel: (BMG) XPU Sparse MLA Tests"
   key: xpu-sparse-mla-tests
@@ -66,14 +94,36 @@ steps:
   source_file_dependencies:
     - vllm/v1/attention/backends/mla/xpu_mla_sparse.py
     - tests/kernels/attention/test_xpu_mla_sparse.py
-    - tests/v1/attention/test_xpu_mla_sparse_backend.py
+  commands:
+    - >-
+      bash .buildkite/scripts/hardware_ci/run-intel-test.sh
+      'pytest -v -s
+      tests/kernels/attention/test_xpu_mla_sparse.py'
+
+- label: ":intel: (BMG) XPU FA2 Mixed Causal Attention"
+  key: xpu-fa2-mixed-causal-attention
+  timeout_in_minutes: 20
+  device: intel_gpu
+  agent_tags:
+    label: production
+    gpu: 1+
+    mem: 16+
+  no_plugin: true
+  working_dir: "."
+  env:
+    REGISTRY: "public.ecr.aws/q9t5s3a7"
+    REPO: "vllm-ci-test-repo"
+    VLLM_TEST_DEVICE: "xpu"
+  source_file_dependencies:
+    - vllm/_xpu_ops.py
+    - vllm/v1/attention/backends/fa_utils.py
+    - vllm/v1/attention/backends/flash_attn.py
+    - tests/kernels/attention/test_mixed_causal_attn.py
   commands:
     - >-
       bash .buildkite/scripts/hardware_ci/run-intel-test.sh
       'cd tests &&
-      pytest -v -s
-      kernels/attention/test_xpu_mla_sparse.py
-      v1/attention/test_xpu_mla_sparse_backend.py'
+      pytest -v -s kernels/attention/test_mixed_causal_attn.py'
 
 - label: ":intel: (BMG) Mamba SSD Tensor-Descriptor Tests"
   key: mamba-ssd-tensor-descriptor-tests
@@ -106,5 +156,29 @@ steps:
   commands:
     - >-
       bash .buildkite/scripts/hardware_ci/run-intel-test.sh
-      'cd tests &&
-      pytest -v -s kernels/mamba/test_mamba_ssm_ssd.py -k ssd_td'
+      'pytest -v -s tests/kernels/mamba/test_mamba_ssm_ssd.py -k ssd_td'
+
+- label: ":intel: (BMG) Mamba SSU Dispatch Tests"
+  key: mamba-ssu-dispatch-tests
+  timeout_in_minutes: 20
+  device: intel_gpu
+  agent_tags:
+    label: production
+    gpu: 1+
+    mem: 16+
+  no_plugin: true
+  working_dir: "."
+  env:
+    REGISTRY: "public.ecr.aws/q9t5s3a7"
+    REPO: "vllm-ci-test-repo"
+    VLLM_TEST_DEVICE: "xpu"
+  source_file_dependencies:
+    - vllm/config/mamba.py
+    - vllm/model_executor/layers/mamba/ops/ssu_dispatch.py
+    - vllm/model_executor/layers/mamba/ops/mamba_ssm.py
+    - vllm/v1/worker/replayssm_utils.py
+    - tests/kernels/mamba/test_ssu_dispatch.py
+  commands:
+    - >-
+      bash .buildkite/scripts/hardware_ci/run-intel-test.sh
+      'pytest -v -s tests/kernels/mamba/test_ssu_dispatch.py'

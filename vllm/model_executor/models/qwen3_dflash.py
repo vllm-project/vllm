@@ -18,6 +18,7 @@ from vllm.distributed import (
 )
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention import Attention
+from vllm.model_executor.layers.attention.attention import get_attention_context
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import (
     QKVParallelLinear,
@@ -28,19 +29,30 @@ from vllm.model_executor.layers.linear import (
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
 from vllm.model_executor.layers.quantization.modelopt import ModelOptMxFp8Config
-from vllm.model_executor.layers.rotary_embedding import get_rope
+from vllm.model_executor.layers.rotary_embedding import RotaryEmbedding, get_rope
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
 )
 from vllm.model_executor.model_loader.weight_utils import make_attention_sink
 from vllm.model_executor.utils import (
+    copy_weight_,
     refill_derived,
+)
+from vllm.models.common.ops.draft_context_kv import (
+    ContextKVWriter,
+    shared_slot_mapping,
 )
 from vllm.multimodal.inputs import NestedTensors
 from vllm.platforms import current_platform
 from vllm.transformers_utils.config import set_default_rope_theta
 from vllm.transformers_utils.repo_utils import get_hf_file_bytes
+from vllm.utils.torch_utils import (
+    LayerNameType,
+    _encode_layer_name,
+    _resolve_layer_name,
+    direct_register_custom_op,
+)
 from vllm.v1.attention.backend import AttentionType
 from vllm.v1.worker.gpu.spec_decode.dflash.config import DFlashSpeculatorConfig
 from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import (
@@ -79,7 +91,9 @@ def _load_context_kv_rows(
 ) -> None:
     """Weight loader of the MXFP8 context K/V projection: one layer's K or V
     rows, at their offset in the stacked projection."""
-    param.data.narrow(0, row_offset, loaded_weight.shape[0]).copy_(loaded_weight)
+    copy_weight_(
+        param.data.narrow(0, row_offset, loaded_weight.shape[0]), loaded_weight
+    )
 
 
 def _dflash_layer_causal(config: Qwen3Config, layer_idx: int) -> bool:
@@ -184,6 +198,73 @@ def _resolve_layer_attention(
             )
 
     return sliding_window, _dflash_layer_causal(config, layer_idx)
+
+
+def dflash_qknorm_rope_kv_insert(
+    qkv: torch.Tensor,
+    q_norm_weight: torch.Tensor,
+    k_norm_weight: torch.Tensor,
+    cos_sin_cache: torch.Tensor,
+    positions: torch.Tensor,
+    q_size: int,
+    eps: float,
+    layer_name: LayerNameType,
+) -> torch.Tensor:
+    """Returns q after per-head QK RMSNorm and NeoX RoPE of `qkv`, also storing
+    k/v into the layer's FlashInfer cache, in one `fused_qknorm_rope_cache`.
+
+    A custom op so the slot mapping is read when it runs: read in the compiled
+    forward, it is fixed at trace time, when the draft layers have none.
+    """
+    _, layer, kv_cache, slot_mapping = get_attention_context(
+        _resolve_layer_name(layer_name)
+    )
+    head_dim, cache_dtype = layer.head_size, layer.kv_cache_dtype
+    if slot_mapping is None or kv_cache.numel() == 0:  # no cache to write yet
+        slot_mapping, cache_dtype = positions[:0], "auto"
+        kv_cache = qkv.new_empty(1, layer.num_kv_heads, 1, 2 * head_dim)
+    # FlashInfer's (blocks, heads, block_size, 2 * head_dim) cache.
+    key_cache, value_cache = kv_cache.transpose(1, 2).split(head_dim, dim=-1)
+    q, _, _ = ops.fused_qknorm_rope_cache(
+        qkv,
+        q_norm_weight,
+        k_norm_weight,
+        cos_sin_cache,
+        positions,
+        slot_mapping,
+        key_cache,
+        value_cache,
+        q_size // head_dim,
+        layer.num_kv_heads,
+        head_dim,
+        cos_sin_cache.shape[-1],
+        eps,
+        kv_cache_dtype=cache_dtype,
+        k_scale=layer._k_scale,
+        v_scale=layer._v_scale,
+    )
+    return q
+
+
+def dflash_qknorm_rope_kv_insert_fake(
+    qkv: torch.Tensor,
+    q_norm_weight: torch.Tensor,
+    k_norm_weight: torch.Tensor,
+    cos_sin_cache: torch.Tensor,
+    positions: torch.Tensor,
+    q_size: int,
+    eps: float,
+    layer_name: LayerNameType,
+) -> torch.Tensor:
+    return qkv.new_empty(qkv.shape[0], q_size)
+
+
+direct_register_custom_op(
+    op_name="dflash_qknorm_rope_kv_insert",
+    op_func=dflash_qknorm_rope_kv_insert,
+    mutates_args=[],
+    fake_impl=dflash_qknorm_rope_kv_insert_fake,
+)
 
 
 class DFlashQwen3Attention(nn.Module):
@@ -296,6 +377,30 @@ class DFlashQwen3Attention(nn.Module):
                     )
         self.q_norm = RMSNorm(self.head_dim, eps=rms_norm_eps)
         self.k_norm = RMSNorm(self.head_dim, eps=rms_norm_eps)
+        # Set after loading (`DFlashQwen3Model._build_fused_kv_buffers`).
+        self.fuse_qknorm_rope_kv_insert = False
+
+    def can_fuse_qknorm_rope_kv_insert(self) -> bool:
+        """Whether `dflash_qknorm_rope_kv_insert` implements this layer's QK norm,
+        RoPE and KV cache write (the stock ops on a FlashInfer cache)."""
+        attn, rope = self.attn, self.rotary_emb
+        return (
+            current_platform.is_cuda()
+            and attn.attn_backend.get_name() == "FLASHINFER"
+            and attn.kv_sharing_target_layer_name is None
+            and attn.impl.dcp_world_size == 1
+            and attn.kv_cache_dtype in ("auto", "bfloat16", "fp8", "fp8_e4m3")
+            and self.v_scale is None
+            and all(
+                type(norm) is RMSNorm and norm.has_weight
+                for norm in (self.q_norm, self.k_norm)
+            )
+            and isinstance(rope, RotaryEmbedding)
+            and type(rope).forward_cuda is RotaryEmbedding.forward_cuda
+            and rope.is_neox_style
+            and rope.rotary_dim % 8 == 0
+            and self.head_dim in (64, 128, 192, 256)
+        )
 
     def forward(
         self,
@@ -307,6 +412,19 @@ class DFlashQwen3Attention(nn.Module):
         computes attention for the query tokens only.
         See also: precompute_and_store_context_kv"""
         qkv, _ = self.qkv_proj(hidden_states)
+        if self.fuse_qknorm_rope_kv_insert:
+            q = torch.ops.vllm.dflash_qknorm_rope_kv_insert(
+                qkv,
+                self.q_norm.weight,
+                self.k_norm.weight,
+                self.rotary_emb.cos_sin_cache,
+                positions,
+                self.q_size,
+                self.q_norm.variance_epsilon,
+                _encode_layer_name(self.attn.layer_name),
+            )
+            output, _ = self.o_proj(self.attn(q, None, None))
+            return output
         q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
 
         # Per-head RMSNorm
@@ -418,6 +536,8 @@ class DFlashQwen3DecoderLayer(nn.Module):
 @support_torch_compile
 class DFlashQwen3Model(nn.Module):
     decoder_layer_cls = DFlashQwen3DecoderLayer
+    # Set after loading (`_build_fused_kv_buffers`).
+    _fused_context_kv_writer: ContextKVWriter | None = None
 
     hf_to_vllm_mapper = WeightsMapper(
         orig_to_new_regex={
@@ -540,7 +660,8 @@ class DFlashQwen3Model(nn.Module):
             self._context_kv_proj = self._make_mxfp8_context_kv_proj(layers_attn)
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
-        embeds = self.embed_tokens(input_ids)
+        # A shared target embedding may be wider (Ergo embeds in fp32).
+        embeds = self.embed_tokens(input_ids).to(self.mask_embedding.dtype)
         if self.has_separate_mask_embedding and self.mask_token_id is not None:
             # Replace masked slots with the dedicated mask embedding.
             is_mask = (input_ids == self.mask_token_id).unsqueeze(-1)
@@ -663,6 +784,26 @@ class DFlashQwen3Model(nn.Module):
 
         # References to inner Attention layers for direct cache writes
         self._attn_layers = [layer.self_attn.attn for layer in self.layers]
+
+        # The fused QK-norm/RoPE/KV-write kernels, where they implement the
+        # stock ops: per layer, and for the context chain below unless a
+        # subclass changes it.
+        for attn in layers_attn:
+            if isinstance(attn, DFlashQwen3Attention):
+                attn.fuse_qknorm_rope_kv_insert = attn.can_fuse_qknorm_rope_kv_insert()
+        cls, base = type(self), DFlashQwen3Model
+        fuse_context = (
+            cls._project_context_kv is base._project_context_kv
+            and cls._normalize_context_k is base._normalize_context_k
+            and cls._apply_context_rope is base._apply_context_rope
+            and all(
+                getattr(attn, "fuse_qknorm_rope_kv_insert", False)
+                for attn in layers_attn
+            )
+            and all(a.rotary_emb.rotary_dim == self._head_dim for a in layers_attn)
+            and len({attn.attn.kv_cache_dtype for attn in layers_attn}) == 1
+        )
+        self._fused_context_kv_writer = ContextKVWriter() if fuse_context else None
 
     def context_kv_modules(self) -> list[nn.Module]:
         """The modules whose weights the context K/V path (`combine_hidden_states`
@@ -793,6 +934,28 @@ class DFlashQwen3Model(nn.Module):
         L = self._num_attn_layers
         hd = self._head_dim
         nkv = self._num_kv_heads
+
+        writer = self._fused_context_kv_writer
+        slots = shared_slot_mapping(context_slot_mapping)
+        if (
+            writer is not None
+            and slots is not None
+            and context_states.dtype == torch.bfloat16
+        ):
+            # One launch for every layer's K norm, RoPE and cache insert.
+            all_kv = self._project_context_kv_token_major(
+                context_states, num_ctx, L, nkv, hd
+            )
+            writer(
+                self._attn_layers,
+                all_kv,
+                self._k_norm_weights,
+                context_positions,
+                self._rope_cos_sin_cache.to(all_kv.dtype),
+                slots,
+                self._rms_norm_eps,
+            )
+            return
 
         all_k, all_v = self._project_context_kv(context_states, num_ctx, L, nkv, hd)
         all_k_normed = self._normalize_context_k(all_k)
