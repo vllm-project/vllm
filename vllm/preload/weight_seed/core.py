@@ -6,7 +6,7 @@ import threading
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Mapping, Sequence
-from typing import TYPE_CHECKING, Any, Literal, Protocol
+from typing import TYPE_CHECKING, Any, Literal
 
 import torch
 
@@ -19,61 +19,6 @@ from vllm.preload.weight_seed.utils import (
 
 if TYPE_CHECKING:
     from vllm.preload.ipc_backends.base import IPCBackendBase, StorageRecord
-
-
-class AsyncWeightLoadHandle(Protocol):
-    def wait(self) -> None: ...
-    def abort(self) -> None: ...
-
-
-class _AsyncLoadHandle:
-    """Backend-agnostic handle coordinating transfer completion and lease ack."""
-
-    def __init__(
-        self,
-        finish: Callable[[bool], float | None],
-        on_done: Callable[[], None] | None,
-        on_success: Callable[[float], None] | None = None,
-    ) -> None:
-        self._finish_fn: Callable[[bool], float | None] | None = finish
-        self._on_done = on_done
-        self._on_success = on_success
-
-    def _finish(self, *, raise_errors: bool) -> None:
-        finish_fn = self._finish_fn
-        if finish_fn is None:
-            return
-        self._finish_fn = None
-        on_done, self._on_done = self._on_done, None
-        on_success, self._on_success = self._on_success, None
-        exc: BaseException | None = None
-        async_elapsed: float | None = None
-        try:
-            async_elapsed = finish_fn(raise_errors)
-        except BaseException as e:
-            exc = e
-            if raise_errors:
-                raise
-        finally:
-            if on_done is not None:
-                try:
-                    on_done()
-                except Exception:
-                    if raise_errors and exc is None:
-                        raise
-                    logger.warning(
-                        "Failed to acknowledge weight-cache lease", exc_info=True
-                    )
-        if raise_errors:
-            torch.accelerator.synchronize()
-            if on_success is not None:
-                on_success(async_elapsed or 0.0)
-
-    def wait(self) -> None:
-        self._finish(raise_errors=True)
-
-    def abort(self) -> None:
-        self._finish(raise_errors=False)
 
 
 SYNC_STORAGE_MAX_BYTES = 64 << 10
@@ -168,8 +113,8 @@ class WeightMover(ABC):
         seed: Mapping[str, Any],
         buffers: list[torch.Tensor],
         indices: Sequence[int],
-    ) -> Callable[[bool], float | None]:
-        """Start copying `indices` asynchronously and return `finish(raise_errors)`."""
+    ) -> Callable[[], float]:
+        """Start copying `indices` asynchronously and return `wait() -> elapsed_s`."""
         error: BaseException | None = None
         elapsed = 0.0
 
@@ -188,22 +133,20 @@ class WeightMover(ABC):
         )
         thread.start()
 
-        def _finish(raise_errors: bool) -> float | None:
+        def _wait() -> float:
             thread.join()
-            if raise_errors and error is not None:
+            if error is not None:
                 raise error
             return elapsed
 
-        return _finish
+        return _wait
 
     def start_fill(
         self,
         manifest: Mapping[str, Any],
         seed: Mapping[str, Any],
         device: torch.device,
-        *,
-        on_done: Callable[[], None] | None = None,
-    ) -> tuple[dict[str, torch.Tensor], AsyncWeightLoadHandle | None]:
+    ) -> tuple[dict[str, torch.Tensor], Callable[[], None] | None]:
         """Copy storages, overlapping large GPU weight transfers."""
         started = time.perf_counter()
         storages = manifest["storages"]
@@ -216,20 +159,18 @@ class WeightMover(ABC):
         total_gib = manifest_nbytes(manifest) / 1024**3
         if not async_idx:
             self._log_mirrored(total_gib, len(buffers), sync_elapsed)
-            if on_done is not None:
-                on_done()
             return tensors, None
         for i in async_idx:
             buffers[i].zero_()
         torch.accelerator.synchronize()
-        finish = self.start_copy_into(storages, seed, buffers, async_idx)
-        return tensors, _AsyncLoadHandle(
-            finish,
-            on_done,
-            lambda async_s: self._log_mirrored(
-                total_gib, len(buffers), sync_elapsed + async_s
-            ),
-        )
+        wait_copy = self.start_copy_into(storages, seed, buffers, async_idx)
+
+        def _wait() -> None:
+            async_elapsed = wait_copy()
+            torch.accelerator.synchronize()
+            self._log_mirrored(total_gib, len(buffers), sync_elapsed + async_elapsed)
+
+        return tensors, _wait
 
     def fill(
         self,
@@ -238,9 +179,9 @@ class WeightMover(ABC):
         device: torch.device,
     ) -> dict[str, torch.Tensor]:
         """Copy the source's storages and rebuild its tensors on them."""
-        tensors, handle = self.start_fill(manifest, seed, device)
-        if handle is not None:
-            handle.wait()
+        tensors, wait = self.start_fill(manifest, seed, device)
+        if wait is not None:
+            wait()
         return tensors
 
     def release(self) -> None:

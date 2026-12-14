@@ -80,7 +80,7 @@ class PeerIpcMover(WeightMover):
         seed: Mapping,
         buffers: list[torch.Tensor],
         indices: Sequence[int],
-    ) -> Callable[[bool], float | None]:
+    ) -> Callable[[], float]:
         source_index, entries = self._resolve_source(storages, seed)
         sources = rebuild_entries([entries[i] for i in indices], source_index)
         dests = [buffers[i] for i in indices]
@@ -110,7 +110,7 @@ class PeerIpcMover(WeightMover):
             raise
         cpu_elapsed = time.perf_counter() - t0
 
-        def _finish(raise_errors: bool) -> float | None:
+        def _wait() -> float:
             try:
                 if stream is not None:
                     stream.synchronize()
@@ -121,7 +121,7 @@ class PeerIpcMover(WeightMover):
                 sources.clear()
                 dests.clear()
 
-        return _finish
+        return _wait
 
     def copy_into(
         self,
@@ -131,4 +131,4 @@ class PeerIpcMover(WeightMover):
         indices: Sequence[int] | None = None,
     ) -> None:
         selected = range(len(storages)) if indices is None else indices
-        self.start_copy_into(storages, seed, buffers, selected)(True)
+        self.start_copy_into(storages, seed, buffers, selected)()

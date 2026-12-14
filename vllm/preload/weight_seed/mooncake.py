@@ -140,12 +140,12 @@ class MooncakeMover(WeightMover):
         seed: Mapping,
         buffers: list[torch.Tensor],
         indices: Sequence[int],
-    ) -> Callable[[bool], float | None]:
+    ) -> Callable[[], float]:
         session, transfers, subset = self._prepare_transfers(
             storages, seed, buffers, indices
         )
         if not transfers:
-            return lambda _raise_errors: 0.0
+            return lambda: 0.0
         local_pointers, remote_pointers, lengths = (
             list(column) for column in zip(*transfers)
         )
@@ -175,7 +175,7 @@ class MooncakeMover(WeightMover):
         )
         thread.start()
 
-        def _finish(raise_errors: bool) -> float | None:
+        def _wait() -> float:
             thread.join()
             err = error
             if err is None:
@@ -189,11 +189,10 @@ class MooncakeMover(WeightMover):
                     err = exc
             if err is not None:
                 _retained_copies.append((engine, subset))
-                if raise_errors:
-                    raise err
+                raise err
             return elapsed
 
-        return _finish
+        return _wait
 
     def release(self) -> None:
         if self._engine is not None and self._registered:
