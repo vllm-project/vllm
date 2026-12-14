@@ -156,10 +156,22 @@ pub struct EngineCoreOutput {
     /// engine has a `watermark_config`.
     #[serde(default)]
     pub watermarking: Option<bool>,
-    /// Object listing `(key, start, end)` of the request's auxiliary outputs,
-    /// set on its final output when `AuxOutputConfig.object_key_prefix` is set.
+    /// Object listing of the request's auxiliary outputs, set on its final
+    /// output when `AuxOutputConfig.object_key_prefix` is set.
     #[serde(default)]
-    pub aux_objects: Option<Vec<(String, u64, u64)>>,
+    pub aux_objects: Option<Vec<AuxObject>>,
+}
+
+/// One entry of an auxiliary-output object listing: token positions
+/// `[start, end)` are the first rows of the object `key`.
+///
+/// Serialized as a tuple, as Python's `tuple[str, int, int]`, on the engine
+/// wire and in the generate response.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize_tuple, Deserialize_tuple)]
+pub struct AuxObject {
+    pub key: String,
+    pub start: u64,
+    pub end: u64,
 }
 
 /// A request-level error that does not mark the engine as unhealthy.
