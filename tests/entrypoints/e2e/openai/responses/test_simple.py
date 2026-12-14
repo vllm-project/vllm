@@ -1,11 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import aiohttp
 import pytest
 import pytest_asyncio
 from openai import OpenAI
 
 from tests.utils import RemoteOpenAIServer
+from vllm.benchmarks.lib.endpoint_request_func import (
+    RequestFuncInput,
+    async_request_openai_responses,
+)
 
 from .conftest import validate_streaming_event_stack
 
@@ -59,7 +64,13 @@ def _reasoning_item(
 def server():
     from .conftest import BASE_TEST_ENV, RESPONSES_STORE_ENV
 
-    args = ["--reasoning-parser", "qwen3", "--max_model_len", "5000"]
+    args = [
+        "--reasoning-parser",
+        "qwen3",
+        "--max_model_len",
+        "5000",
+        "--enable-per-request-metrics",
+    ]
     env_dict = {
         **BASE_TEST_ENV,
         **RESPONSES_STORE_ENV,
@@ -88,6 +99,24 @@ async def test_basic(client: OpenAI, model_name: str):
     print("response: ", response)
     assert response.status == "completed"
     assert response.incomplete_details is None
+
+
+@pytest.mark.asyncio
+async def test_benchmark_reads_server_metrics(server: RemoteOpenAIServer):
+    request = RequestFuncInput(
+        model=MODEL_NAME,
+        api_url=server.url_for("v1/responses"),
+        prompt="Count to ten.",
+        prompt_len=4,
+        output_len=16,
+        extra_body={"temperature": 0},
+    )
+    async with aiohttp.ClientSession() as session:
+        output = await async_request_openai_responses(request, session)
+
+    assert output.success, output.error
+    assert output.server_queue_time is not None and output.server_queue_time >= 0
+    assert output.server_ttft is not None and output.server_ttft >= 0
 
 
 @pytest.mark.skip_rust_frontend("rejects enable_response_messages")

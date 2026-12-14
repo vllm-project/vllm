@@ -141,6 +141,8 @@ def _observed(output: RequestFuncOutput) -> dict[str, Any]:
         "text": output.generated_text,
         "output_tokens": output.output_tokens,
         "prompt_len": output.prompt_len,
+        "server_queue_time": output.server_queue_time,
+        "server_ttft": output.server_ttft,
         "error": output.error or "",
     }
 
