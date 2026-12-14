@@ -3607,3 +3607,130 @@ def test_v41_indexer_forward_q(quant_tuple):
         "use_fp4": False,
         "weights_out_dtype": torch.float32,
     }
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA only")
+@pytest.mark.parametrize(
+    "kernel_name",
+    ["c4", "full_c4", "c128_block8", "norm_rope_store", "norm_rope_store_full"],
+)
+def test_cutedsl_sparse_attn_compressor_unaligned_metadata_slices(
+    kernel_name: str,
+):
+    """Regression test for unaligned 1D metadata slices (e.g. DBO microbatches).
+
+    DBO microbatch slicing produces views of 1D int32/int64 metadata tensors
+    (token_to_req_indices, positions, slot_mapping, kv_slot_mapping) whose base
+    pointers are naturally element-aligned (4B/8B) rather than 16B/64B aligned.
+    Each CuTeDSL sparse-attention compressor kernel must accept such slices and
+    match aligned clones bit-for-bit.
+    """
+    from vllm.models.deepseek_v4.nvidia.ops import (
+        sparse_attn_compress_cutedsl as cutedsl,
+    )
+
+    device = torch.device("cuda")
+    torch.manual_seed(0)
+
+    rms_w = torch.ones(512, dtype=torch.bfloat16, device=device)
+    cos_sin = torch.randn((1024, 64), dtype=torch.float32, device=device)
+    block_table = torch.tensor([[0, 1]], dtype=torch.int32, device=device)
+
+    # Offset 3 breaks 16-byte alignment for int32 (mod16=12) and 64-byte
+    # alignment for int64 (mod64=24), mirroring DBO microbatch #1 slices.
+    tok_req_s = torch.zeros(16, dtype=torch.int32, device=device)[3:11]
+    pos_c4_s = torch.arange(16, dtype=torch.int64, device=device)[3:11]
+    pos_c128_s = (torch.arange(16, dtype=torch.int64, device=device) * 128 + 127)[3:11]
+    slot_s = torch.arange(16, dtype=torch.int64, device=device)[3:11]
+    kv_slot_s = torch.arange(16, dtype=torch.int64, device=device)[3:11]
+    assert tok_req_s.data_ptr() % 16 != 0
+    assert pos_c4_s.data_ptr() % 64 != 0
+    assert pos_c128_s.data_ptr() % 64 != 0
+
+    def _maybe_clone(t: torch.Tensor, aligned: bool) -> torch.Tensor:
+        return t.clone() if aligned else t
+
+    if kernel_name in ("c4", "full_c4"):
+        state_c4 = torch.randn((4, 64, 2048), dtype=torch.float32, device=device)
+        kernel = (
+            cutedsl.SparseAttnCompressNormRopeStoreC4Kernel()
+            if kernel_name == "c4"
+            else cutedsl.SparseAttnCompressNormRopeStoreFullC4Kernel()
+        )
+        extra = (
+            {"store_full_fp8": True, "fp8_scale": None}
+            if kernel_name == "full_c4"
+            else {}
+        )
+
+        def _run(aligned: bool) -> torch.Tensor:
+            kv = torch.zeros((4, 64, 576), dtype=torch.uint8, device=device)
+            kernel(
+                state_cache=state_c4,
+                token_to_req_indices=_maybe_clone(tok_req_s, aligned),
+                positions=_maybe_clone(pos_c4_s, aligned),
+                slot_mapping=_maybe_clone(slot_s, aligned),
+                block_table=block_table,
+                block_size=64,
+                rms_norm_weight=rms_w,
+                rms_norm_eps=1e-6,
+                cos_sin_cache=cos_sin,
+                kv_cache=kv,
+                kv_slot_mapping=_maybe_clone(kv_slot_s, aligned),
+                compress_ratio=4,
+                head_dim=512,
+                rope_head_dim=64,
+                **extra,
+            )
+            return kv
+
+    elif kernel_name == "c128_block8":
+        state_c128 = torch.randn((4, 8, 1024), dtype=torch.float32, device=device)
+        kernel = cutedsl.SparseAttnCompressC128Block8Kernel()
+
+        def _run(aligned: bool) -> torch.Tensor:
+            return kernel(
+                state_cache=state_c128,
+                token_to_req_indices=_maybe_clone(tok_req_s, aligned),
+                positions=_maybe_clone(pos_c128_s, aligned),
+                slot_mapping=_maybe_clone(slot_s, aligned),
+                block_table=block_table,
+                head_dim=512,
+                num_actual=8,
+            )
+
+    else:
+        compressed_kv = torch.randn((8, 512), dtype=torch.float32, device=device)
+        kernel = (
+            cutedsl.SparseAttnNormRopeStoreKernel()
+            if kernel_name == "norm_rope_store"
+            else cutedsl.SparseAttnNormRopeStoreFullKernel()
+        )
+        extra = (
+            {"store_full_fp8": True, "fp8_scale": None}
+            if kernel_name == "norm_rope_store_full"
+            else {}
+        )
+
+        def _run(aligned: bool) -> torch.Tensor:
+            kv = torch.zeros((4, 64, 576), dtype=torch.uint8, device=device)
+            kernel(
+                compressed_kv=compressed_kv,
+                positions=_maybe_clone(pos_c128_s, aligned),
+                slot_mapping=_maybe_clone(slot_s, aligned),
+                rms_norm_weight=rms_w,
+                rms_norm_eps=1e-6,
+                cos_sin_cache=cos_sin,
+                kv_cache=kv,
+                kv_slot_mapping=_maybe_clone(kv_slot_s, aligned),
+                compress_ratio=128,
+                head_dim=512,
+                rope_head_dim=64,
+                **extra,
+            )
+            return kv
+
+    ref = _run(aligned=True)
+    got = _run(aligned=False)
+    torch.cuda.synchronize()
+    assert torch.equal(ref, got)
