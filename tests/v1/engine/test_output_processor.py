@@ -1934,12 +1934,10 @@ def test_abort_requests(runner: str, abort_by: str, finish_reason, dummy_test_ve
 
     for request, queue in zip(requests, queues):
         output = queue.get_nowait()
-        assert isinstance(
-            output, PoolingRequestOutput if runner == "pooling" else RequestOutput
-        )
         assert output.request_id == request.external_req_id
         assert output.finished
         if runner == "pooling":
+            assert isinstance(output, PoolingRequestOutput)
             assert output.outputs.data.numel() == 0
             if abort_by == "engine" and finish_reason == FinishReason.ABORT:
                 assert output.error is not None
@@ -1952,6 +1950,7 @@ def test_abort_requests(runner: str, abort_by: str, finish_reason, dummy_test_ve
             else:
                 assert output.error is None
         else:
+            assert isinstance(output, RequestOutput)
             assert output.outputs[0].finish_reason == str(finish_reason)
 
 
