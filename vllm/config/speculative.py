@@ -634,8 +634,8 @@ class SpeculativeConfig:
     use_confidence_head: bool | None = None
     """Set to False to not build the draft checkpoint's confidence head, so
     adaptive verification uses the online acceptance estimator instead. By
-    default, the head is used when the checkpoint has one. Currently only
-    supported for method="dspark"."""
+    default, the head is used when the checkpoint has one. Currently, the only
+    method with confidence heads is method="dspark"."""
 
     prefill_skip_draft_verification: bool = False
     """On a P/D prefill instance, schedule no draft tokens for the target.
