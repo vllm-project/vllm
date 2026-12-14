@@ -85,6 +85,7 @@ async def test_benchmark_resets_after_warmups():
 
     async def reset_prefix_cache(request):
         assert request.headers["Authorization"] == "Bearer test-token"
+        assert request.query["reset_external"] == "true"
         events.append(request.path)
         return web.json_response({"success": True})
 
@@ -134,6 +135,22 @@ async def test_benchmark_resets_after_warmups():
         "/reset_prefix_cache",
         "/v1/completions",  # measured request
     ]
+
+
+@pytest.mark.asyncio
+async def test_reset_prefix_cache_requests_external_reset():
+    async def reset_prefix_cache(request):
+        assert request.query == {"reset_external": "true"}
+        return web.json_response({"success": True})
+
+    app = web.Application()
+    app.router.add_post("/reset_prefix_cache", reset_prefix_cache)
+    async with TestServer(app) as server, aiohttp.ClientSession() as session:
+        await serve._reset_prefix_cache(
+            session,
+            str(server.make_url("/reset_prefix_cache")),
+            None,
+        )
 
 
 @pytest.mark.asyncio

@@ -200,8 +200,12 @@ P99 ITL (ms):                            8.39
     For a vLLM server started with `VLLM_SERVER_DEV_MODE=1`, pass
     `--reset-prefix-cache` to reset the cache after warmups and immediately
     before the timed run. The benchmark stops with an actionable error if the
-    reset endpoint returns 404 or the server refuses the reset. Only the prefix
-    cache is reset; the multi-modal and encoder caches are not.
+    reset endpoint returns 404 or the server refuses the reset. The reset uses
+    `reset_external=true`, so connector-managed external prefix caches,
+    including shared KV pools, are cleared as well. Connectors must implement
+    `reset_cache()` for the external reset to take effect; otherwise, restart
+    the server or disable the external cache for a guaranteed cold baseline.
+    Multi-modal and encoder caches are not reset.
 
 #### Understanding the Latency Metrics
 

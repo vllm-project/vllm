@@ -209,7 +209,14 @@ async def _reset_prefix_cache(
     reset_url: str,
     extra_headers: dict[str, str] | None,
 ) -> None:
-    async with session.post(reset_url, headers=extra_headers) as response:
+    # A local-only reset leaves connector-managed prefixes available to the
+    # timed requests, so their cold-cache results can still depend on warmups.
+    # This is a no-op success when the server has no KV connector.
+    async with session.post(
+        reset_url,
+        headers=extra_headers,
+        params={"reset_external": "true"},
+    ) as response:
         if response.status == 404:
             raise RuntimeError(
                 f"POST {reset_url} returned HTTP 404. The /reset_prefix_cache "
@@ -1924,11 +1931,12 @@ def add_cli_args(parser: FlexibleArgumentParser):
     parser.add_argument(
         "--reset-prefix-cache",
         action="store_true",
-        help="Reset the vLLM server's prefix cache after warmups and before "
-        "the timed run. The server must expose POST /reset_prefix_cache "
-        "(currently enabled with VLLM_SERVER_DEV_MODE=1). The benchmark "
-        "fails if the reset is unavailable or refused. Multi-modal and "
-        "encoder caches are not reset.",
+        help="Reset the vLLM server's local and connector-managed prefix "
+        "caches after warmups and before the timed run. The server must "
+        "expose POST /reset_prefix_cache (currently enabled with "
+        "VLLM_SERVER_DEV_MODE=1). The benchmark fails if the reset is "
+        "unavailable or refused. This also clears a shared external KV "
+        "pool. Multi-modal and encoder caches are not reset.",
     )
     parser.add_argument(
         "--profile",
