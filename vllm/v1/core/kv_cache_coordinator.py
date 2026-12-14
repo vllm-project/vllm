@@ -372,14 +372,18 @@ class KVCacheCoordinator(ABC):
         hit = find(max_cache_hit_length)
         if not hit[1] or self.fits_alone(request, *hit[:2]):
             return hit
-        # The slabs a hit holds grow with its length: bisect for the longest
-        # hit that fits.
+        # Whole-block full-attention hits only add slabs as they grow. Other
+        # hits can drop slabs (e.g. a sliding window moves off a boundary),
+        # so try each shorter hit in descending order.
+        can_bisect = not self.enable_partial_hash_hits and all(
+            isinstance(m, FullAttentionManager) for m in self.device_managers
+        )
         lo, hi = 0, hit[1] - 1
         while lo <= hi:
-            mid = (lo + hi) // 2
-            probe = find(mid)
+            bound = (lo + hi) // 2 if can_bisect else hi
+            probe = find(bound)
             if self.fits_alone(request, *probe[:2]):
-                hit, lo = probe, mid + 1
+                hit, lo = probe, bound + 1
             else:
                 hi = probe[1] - 1
         return hit

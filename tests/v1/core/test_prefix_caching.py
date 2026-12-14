@@ -8009,6 +8009,33 @@ def test_lookup_shortens_a_hit_the_pool_cannot_hold():
     assert manager.get_num_free_slabs() == 0
 
 
+def test_lookup_keeps_longest_fitting_sliding_window_hit():
+    # Full attention needs 16 of the 17 usable slabs, leaving one for SWA.
+    config = _make_hybrid_kv_cache_config(16, 18, ["full", "sliding_window"])
+    config.kv_cache_groups[1] = replace(config.kv_cache_groups[1], blocks_per_slab=4)
+    manager = make_kv_cache_manager(
+        config, max_model_len=256, max_in_flight_tokens=16, hash_block_size=16
+    )
+    prompt = list(range(256))
+    warm = make_request("warm", prompt[:208], 16, sha256)
+    while warm.num_computed_tokens < warm.num_tokens:
+        manager.new_step_starts()
+        assert manager.allocate_slots(warm, 16) is not None
+        warm.num_computed_tokens += 16
+    manager.free(warm)
+    manager.new_step_starts()
+
+    # The two-block window straddles slabs at 144 and 208 tokens, but fits
+    # in one slab at 192. Rejecting 144 must not rule out the longer hit.
+    request = make_request("request", prompt, 16, sha256)
+    blocks, num_hits, _ = manager.get_computed_blocks(request)
+    assert num_hits == 192
+    allocated = manager.allocate_slots(
+        request, 16, num_hits, blocks, full_sequence_must_fit=True
+    )
+    assert allocated is not None
+
+
 def test_full_sequence_estimate_counts_free_blocks_of_reopened_slabs():
     """The blocks hits leave free in the slabs they reopen count toward the step,
     so a request that fits the whole pool is admitted."""
