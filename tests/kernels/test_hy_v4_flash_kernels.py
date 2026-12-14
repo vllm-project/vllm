@@ -886,6 +886,57 @@ def test_amd_select_groups_matches_per_row_topk(width, budget):
 
 
 @requires_rocm
+@pytest.mark.parametrize("window", [1, 128, 512])
+@pytest.mark.parametrize(
+    "query_lens,padding",
+    [([1], 0), ([1] * 37, 3), ([5, 1, 300, 2, 64], 7)],
+    ids=["one", "decode37", "mixed"],
+)
+def test_amd_window_rows_match_reference(window, query_lens, padding):
+    """Each token row holds its causal window packed to the front; padding
+    rows past the batch and rows past num_actual_tokens hold -1."""
+    from vllm.models.hy_v4_flash.amd.swa import _window_rows_kernel
+    from vllm.triton_utils import triton
+    from vllm.utils.math_utils import round_up
+
+    width = round_up(window, 128)
+    query_lens = torch.tensor(query_lens, dtype=torch.int32)
+    seq_lens = query_lens + torch.randint(0, 3 * window, (query_lens.numel(),))
+    starts = torch.zeros(query_lens.numel() + 1, dtype=torch.int32)
+    starts[1:] = query_lens.cumsum(0)
+    total = int(starts[-1])
+    rows = total + padding
+    # The last real token is cut off too when there is more than one.
+    num_actual_tokens = total - 1 if total > 1 else total
+
+    out = torch.full((rows, width), 7, dtype=torch.int32, device="cuda")
+    num_reqs = query_lens.numel()
+    _window_rows_kernel[(rows,)](
+        out,
+        seq_lens.int().cuda(),
+        starts.cuda(),
+        num_reqs,
+        num_actual_tokens,
+        out.stride(0),
+        WINDOW=window,
+        WIDTH=width,
+        BLOCK_W=triton.next_power_of_2(width),
+        BLOCK_R=min(1024, triton.next_power_of_2(max(num_reqs, 16))),
+    )
+
+    expected = torch.full((rows, width), -1, dtype=torch.int32)
+    for request, (start, end) in enumerate(zip(starts[:-1].tolist(), starts[1:].tolist())):
+        for row in range(start, min(end, num_actual_tokens)):
+            position = int(seq_lens[request]) - (end - start) + row - start
+            if position < 0:
+                continue
+            first = max(position - window + 1, 0)
+            count = min(position + 1, window)
+            expected[row, :count] = torch.arange(first, first + count)
+    assert torch.equal(out.cpu(), expected)
+
+
+@requires_rocm
 @pytest.mark.parametrize("with_active", [False, True])
 def test_amd_expand_groups_matches_per_row_reference(with_active):
     """Selected groups expand to their member tokens, then the current partial
