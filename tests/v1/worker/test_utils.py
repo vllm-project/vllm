@@ -16,7 +16,7 @@ import torch
 import vllm.v1.attention.backends.mla.index_group as index_group_module
 import vllm.v1.hisparse.runtime as hisparse_runtime_module
 from tests.v1.core.utils import new_kv_cache_group
-from vllm.config import CacheConfig, CUDAGraphMode
+from vllm.config import CacheConfig, CUDAGraphMode, ModelConfig, VllmConfig
 from vllm.config.mamba import MambaBackendEnum, MambaConfig
 from vllm.distributed.kv_transfer.kv_connector.v1.hisparse import (
     worker as hisparse_worker_module,
@@ -43,6 +43,7 @@ from vllm.v1.hisparse.types import HiSparsePageTransfer, HiSparseRowMirror
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     KVCacheLayout,
+    KVCacheTensor,
     MambaSpec,
 )
 from vllm.v1.worker.replayssm_utils import (
@@ -472,6 +473,7 @@ def test_hisparse_shared_host_pool_uses_one_replicated_mmap(
         "cpu_page_size": 64,
         "barrier": tp_group.barrier,
         "creator_memory_check": hisparse_runtime_module.check_hisparse_host_memory,
+        "populate": True,
         "populate_shard": populate_shard,
         "unlink_owner": tp_rank == leader_rank,
         "num_segments": hisparse_runtime_module.REGION_SEGMENTS,
@@ -574,13 +576,69 @@ def test_shared_host_pool_registers_layer_spans_in_one_backing(monkeypatch):
             ),
         ],
     )
-    vllm_config = SimpleNamespace()
+    vllm_config = VllmConfig()
     pool = hisparse_runtime_module.HiSparseHostPool(vllm_config, config)
     backing = pool.allocate(44)
-    allocate.assert_called_once_with(vllm_config, [12, 12, 20], 4, 16)
+    allocate.assert_called_once_with(vllm_config, [12, 12, 20], 4, 16, defer_pin=False)
     assert backing.numel() == 44
     assert backing.data_ptr() == region.base_tensor.data_ptr()
     assert pool.registered is region.base_tensor
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA checkpoints")
+@pytest.mark.parametrize("shared", [False, True])
+@pytest.mark.parametrize("startup", [False, True])
+def test_hisparse_checkpoint_discards_pages_and_preserves_views(
+    dist_init, tmp_path, shared, startup
+):
+    """Existing layer views must address fresh, usable pages after each restore."""
+    from transformers import OPTConfig
+
+    page = mmap.PAGESIZE
+    size = 64 * page
+    config = KVCacheConfig(
+        num_blocks=1,
+        kv_cache_groups=[],
+        kv_cache_tensors=[
+            KVCacheTensor(size, ["a", "b"], size // 2, page, host_resident=True)
+        ],
+        hisparse_host_num_blocks=32,
+        hisparse_host_block_stride=2 * page,
+        hisparse_shared_host_pool=shared,
+    )
+    OPTConfig(architectures=["OPTForCausalLM"]).save_pretrained(tmp_path)
+    vllm_config = VllmConfig(
+        model_config=ModelConfig(
+            model=str(tmp_path),
+            enable_sleep_mode=True,
+            checkpoint_prepare_on_startup=startup,
+        )
+    )
+    pool = hisparse_runtime_module.HiSparseHostPool(vllm_config, config)
+    backing = pool.allocate(size)
+    try:
+        view = backing.view(64, page)
+        if startup:
+            assert [(t.data_ptr(), t.nbytes) for t in pool.pinned] == [
+                (view[0].data_ptr(), page),
+                (view[32].data_ptr(), page),
+            ]
+            pool.checkpoint_prepare()
+            pool.checkpoint_restore()
+        for value in (1, 2):
+            assert [(t.data_ptr(), t.nbytes) for t in pool.pinned] == [
+                (view.data_ptr(), size)
+            ]
+            view.fill_(value)
+            pool.checkpoint_prepare()
+            assert not pool.pinned
+            assert not view.any()
+            pool.checkpoint_restore()
+            view.copy_(torch.full_like(view, value, device="cuda"), non_blocking=True)
+            torch.accelerator.synchronize()
+            assert (view == value).all()
+    finally:
+        hisparse_runtime_module.release_pinned_state(pool.pinned, pool.shared_region)
 
 
 @pytest.mark.parametrize(

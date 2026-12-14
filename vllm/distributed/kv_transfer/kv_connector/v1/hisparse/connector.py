@@ -31,6 +31,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.metrics import (
     PromMetricT,
 )
 from vllm.logger import init_logger
+from vllm.platforms import current_platform
 from vllm.v1.attention.backend import AttentionMetadata
 from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
 from vllm.v1.core.sched.output import SchedulerOutput
@@ -226,6 +227,23 @@ class HiSparseConnector(KVConnectorBase_V1, SupportsHMA):
     @classmethod
     def get_required_kvcache_layout(cls, vllm_config: VllmConfig) -> str:
         return "BLHNC" if vllm_config.model_config.use_mla else "BLNHC"
+
+    @classmethod
+    def supports_checkpoint(cls, vllm_config: VllmConfig) -> bool:
+        return current_platform.is_cuda()
+
+    def checkpoint_prepare(self) -> None:
+        if self.connector_worker is not None:
+            self.connector_worker.checkpoint_prepare()
+
+    def checkpoint_restore(self) -> None:
+        if self.connector_worker is not None:
+            self.connector_worker.checkpoint_restore()
+
+    def restore_kv_caches(self) -> None:
+        # The GPU cache only becomes resident after checkpoint_restore.
+        assert self.connector_worker is not None
+        self.connector_worker.reset_hot_state()
 
     def __init__(
         self,

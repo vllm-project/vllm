@@ -4,6 +4,9 @@
 
 from __future__ import annotations
 
+import ctypes
+import mmap
+import os
 import time
 from collections import defaultdict
 from collections.abc import Callable, Mapping, Sequence
@@ -16,6 +19,7 @@ import torch
 
 from vllm.config import CUDAGraphMode, VllmConfig
 from vllm.distributed import get_tensor_model_parallel_rank, get_tp_group
+from vllm.distributed.utils import all_reduce_int
 from vllm.forward_context import get_forward_context, in_piecewise_cudagraph
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
@@ -257,15 +261,20 @@ def check_hisparse_host_memory(pool_bytes: int) -> None:
         )
 
 
-def allocate_pinned_host_pool(size: int) -> tuple[torch.Tensor, torch.Tensor]:
-    """Allocate and deterministically register an exact-size host KV region."""
-    page = 4096
+def _allocate_host_pool(size: int) -> tuple[torch.Tensor, torch.Tensor]:
+    page = mmap.PAGESIZE
     padded_size = round_up(size, page)
     backing = torch.empty(padded_size + page, dtype=torch.int8, device="cpu")
     aligned_offset = (-backing.data_ptr()) % page
     registered = backing[aligned_offset : aligned_offset + padded_size]
-    pin_tensor(registered)
     return registered[:size], registered
+
+
+def allocate_pinned_host_pool(size: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """Allocate and deterministically register an exact-size host KV region."""
+    backing, registered = _allocate_host_pool(size)
+    pin_tensor(registered)
+    return backing, registered
 
 
 def pin_tensor(tensor: torch.Tensor) -> None:
@@ -288,12 +297,18 @@ class HiSparseHostPool:
         self.registered: torch.Tensor | None = None
         self.shared_region: SharedOffloadRegion | None = None
         self.pinned: list[torch.Tensor] = []
+        self._full_ranges: list[torch.Tensor] = []
+        self.warming_up = False
 
     def allocate(self, size: int) -> torch.Tensor:
         if self.backing is not None:
             assert self.backing.numel() == size, "HiSparse host pool size changed."
             return self.backing
         config = self.kv_cache_config
+        model_config = self.vllm_config.model_config
+        self.warming_up = (
+            model_config is not None and model_config.checkpoint_prepare_on_startup
+        )
         if config.hisparse_shared_host_pool:
             tensor_sizes = [
                 size
@@ -306,11 +321,12 @@ class HiSparseHostPool:
             ]
             assert config.hisparse_host_num_blocks is not None
             assert config.hisparse_host_block_stride is not None
-            self.pinned, self.shared_region = allocate_hisparse_host_pools(
+            self._full_ranges, self.shared_region = allocate_hisparse_host_pools(
                 self.vllm_config,
                 tensor_sizes,
                 config.hisparse_host_num_blocks,
                 config.hisparse_host_block_stride,
+                defer_pin=self.warming_up,
             )
             self.registered = self.shared_region.base_tensor
             self.backing = self.registered[:size]
@@ -319,10 +335,81 @@ class HiSparseHostPool:
             pool = get_hisparse_backend().allocate_host_pool(size)
             if pool is not None:
                 self.backing = self.registered = pool
-            else:
-                self.backing, self.registered = allocate_pinned_host_pool(size)
-                self.pinned = [self.registered]
+                return self.backing
+            self.backing, self.registered = _allocate_host_pool(size)
+            self._full_ranges = [self.registered]
+            if not self.warming_up:
+                pin_tensor(self.registered)
+        if self.warming_up:
+            try:
+                self._pin_null_blocks()
+            except Exception:
+                release_pinned_state(
+                    self.pinned, self.shared_region, abort_startup=True
+                )
+                raise
+        else:
+            self.pinned.extend(self._full_ranges)
         return self.backing
+
+    def _pin_null_blocks(self) -> None:
+        # Gather kernels validate each layer's base pointer during capture.
+        # Register just its null block, merging overlapping boundary pages.
+        assert self.registered is not None
+        page = mmap.PAGESIZE
+        blocks = sorted(
+            (tensor.offset + i * tensor.layer_stride, tensor.block_stride)
+            for tensor in self.kv_cache_config.kv_cache_tensors
+            if tensor.host_resident
+            for i in range(len(tensor.layers))
+        )
+        end = 0
+        for offset, size in blocks:
+            start = max(end, offset - offset % page)
+            end = max(end, round_up(offset + size, page))
+            if start < end:
+                tensor = self.registered[start:end]
+                pin_tensor(tensor)
+                self.pinned.append(tensor)
+
+    def checkpoint_prepare(self) -> None:
+        """Discard host KV pages without moving the layer views bound at startup."""
+        backend = get_hisparse_backend()
+        try:
+            while self.pinned:
+                backend.unpin_tensor(self.pinned[-1])
+                self.pinned.pop()
+        finally:
+            # The leader must not punch holes while another rank still pins them.
+            if self.shared_region is not None:
+                ready = all_reduce_int(get_tp_group().cpu_group, int(not self.pinned))
+                if not ready and not self.pinned:
+                    raise RuntimeError("A peer failed to unpin the HiSparse host pool")
+
+        if self.shared_region is not None:
+            leader = get_hisparse_host_leader_rank(self.vllm_config)
+            if get_tensor_model_parallel_rank() == leader:
+                mapping = self.shared_region.mmap_obj
+                assert mapping is not None
+                mapping.madvise(mmap.MADV_REMOVE)
+            return
+
+        # Only the page-aligned registration belongs entirely to this pool.
+        assert self.registered is not None
+        madvise = ctypes.CDLL(None, use_errno=True).madvise
+        madvise.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
+        if madvise(
+            self.registered.data_ptr(), self.registered.nbytes, mmap.MADV_DONTNEED
+        ):
+            err = ctypes.get_errno()
+            raise OSError(err, os.strerror(err))
+
+    def checkpoint_restore(self) -> None:
+        """Restore the exact registration boundaries required by batched DMA."""
+        for tensor in self._full_ranges[len(self.pinned) :]:
+            pin_tensor(tensor)
+            self.pinned.append(tensor)
+        self.warming_up = False
 
 
 _host_pools: dict[str, HiSparseHostPool] = {}
@@ -388,8 +475,10 @@ def allocate_hisparse_host_pools(
     tensor_sizes: list[int],
     num_blocks: int,
     host_block_stride: int,
+    *,
+    defer_pin: bool = False,
 ) -> tuple[list[torch.Tensor], SharedOffloadRegion]:
-    """Allocate one host mmap shared by each node's TP ranks."""
+    """Return the registration ranges and one host mmap per node's TP ranks."""
     tp_group = get_tp_group()
     local_world_size = vllm_config.parallel_config.local_world_size
     region = SharedOffloadRegion(
@@ -404,24 +493,28 @@ def allocate_hisparse_host_pools(
         cpu_page_size=sum(tensor_sizes),
         barrier=tp_group.barrier,
         creator_memory_check=check_hisparse_host_memory,
-        populate_shard=(tp_group.rank_in_group % local_world_size, local_world_size),
+        populate=not defer_pin,
+        populate_shard=None
+        if defer_pin
+        else (tp_group.rank_in_group % local_world_size, local_world_size),
         unlink_owner=(
             tp_group.rank_in_group == get_hisparse_host_leader_rank(vllm_config)
         ),
         num_segments=REGION_SEGMENTS,
     )
-    pinned: list[torch.Tensor] = []
+    ranges: list[torch.Tensor] = []
     try:
         for start, end in host_registration_ranges(
             tensor_sizes, num_blocks, num_blocks * host_block_stride
         ):
             tensor = region.base_tensor[start:end]
-            pin_tensor(tensor)
-            pinned.append(tensor)
+            if not defer_pin:
+                pin_tensor(tensor)
+            ranges.append(tensor)
     except Exception:
-        release_pinned_state(pinned, region, abort_startup=True)
+        release_pinned_state([] if defer_pin else ranges, region, abort_startup=True)
         raise
-    return pinned, region
+    return ranges, region
 
 
 def release_pinned_state(
@@ -532,6 +625,8 @@ class HiSparsePrefillStagingPlan:
         device_state_rows: torch.Tensor,
         state_indices: torch.Tensor,
         device_block_size: int,
+        *,
+        warming_up: bool = False,
     ) -> None:
         """Resolve which staged rows can be served from the device cache.
 
@@ -544,6 +639,12 @@ class HiSparsePrefillStagingPlan:
         source_key = (device_state_rows.data_ptr(), device_block_size)
         if self.gpu_source_key == source_key:
             return
+        if warming_up and self.gpu_source_key is None:
+            # Synthetic prefill can name nonzero blocks with the connector
+            # disabled. Keep the choice dynamic for CUDA graph replay.
+            self.row_ids = torch.where(
+                (state_indices < 0).all(), self.row_ids.clamp_max(0), self.row_ids
+            )
         block_size = self.block_size
         if device_block_size <= 0 or block_size % device_block_size != 0:
             return
@@ -1399,10 +1500,12 @@ class HiSparseCacheHandle:
         assert self.view is not None and self.block_table is not None
         state_indices = self.runtime.request_state_indices
         assert state_indices is not None
+        pool = self.runtime.host_pool
         plan.ensure_gpu_sources(
             self.block_table,
             state_indices[plan.first_request :],
             self.view.block_size,
+            warming_up=pool is not None and pool.warming_up,
         )
 
     def stage_prefill_rows(

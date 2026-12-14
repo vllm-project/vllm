@@ -361,11 +361,7 @@ class HiSparseConnectorWorker:
             for layer_name, cache in zip(cache_layer_names, cache_handles, strict=True)
             if cache.runtime.is_group_leader
         )
-        self.host_write_events = _create_hisparse_host_events(
-            shared_host_region, is_host_writer, host_leader_rank, device
-        )
-        self.host_write_event = self.host_write_events[1]
-        self._next_host_write_event = 0
+        self._init_host_events(host_leader_rank, device)
         self.cache_handles = cache_handles
         self.leader_runtimes = [cache.runtime for _, cache in self._group_leaders]
         request_state_indices = {
@@ -1040,6 +1036,35 @@ class HiSparseConnectorWorker:
             self._pending_transfer_events.popleft()
             completed.extend(transfer_ids)
         return enqueued, completed
+
+    @property
+    def host_pool(self) -> HiSparseHostPool:
+        pool = self.cache_handles[0].runtime.host_pool
+        assert pool is not None
+        return pool
+
+    def _init_host_events(self, host_leader_rank: int, device: torch.device) -> None:
+        self.host_write_events = _create_hisparse_host_events(
+            self.shared_host_region, self.is_host_writer, host_leader_rank, device
+        )
+        self.host_write_event = self.host_write_events[1]
+        self._next_host_write_event = 0
+
+    def checkpoint_prepare(self) -> None:
+        # The engine has drained transfers and synchronized all workers. Never
+        # enqueue a deferred draft mirror against the discarded GPU cache.
+        self._draft_mirror_pending = False
+        self._pending_invalid_block_ids.clear()
+        self._release_completed_dma_descriptors()
+        del self.host_write_event, self.host_write_events
+        self.host_pool.checkpoint_prepare()
+
+    def checkpoint_restore(self) -> None:
+        self._init_host_events(
+            get_hisparse_host_leader_rank(self.vllm_config),
+            self.device_caches[0].device,
+        )
+        self.host_pool.checkpoint_restore()
 
     def shutdown(self) -> None:
         if not self._initialized:
