@@ -480,12 +480,18 @@ class HiSparsePrefillStagingPlan:
         state row. Computed once per plan and device group (every layer in
         the group shares the table); non-null device pages become
         miss_mask=0 rows gathered device-to-device by `gather_prefill_cache`.
+
+        The plan's pages are the host cache's kernel pages and the device cache's
+        blocks may be larger (a hybrid model's packed block) or smaller, so each
+        staged row is mapped by its token position to the device block and offset
+        that hold it. Rows the step has just written live only in the device
+        cache until the host mirror lands, so they must be read from there.
         """
         source_key = (device_state_rows.data_ptr(), device_block_size)
         if self.gpu_source_key == source_key:
             return
         block_size = self.block_size
-        if device_block_size <= 0 or block_size % device_block_size != 0:
+        if device_block_size <= 0:
             return
         device = self.row_ids.device
         num_unique = self.row_ids.shape[1] // block_size
@@ -498,7 +504,8 @@ class HiSparsePrefillStagingPlan:
             0, state_indices[:num_rows].clamp(min=0)
         )
         # One representative (row, col) per unique host block: any request
-        # referencing the block holds an equivalent (refcounted) device view.
+        # referencing the block holds an equivalent (refcounted) device view, and
+        # a shared block sits at the same position in every request.
         flat_pos = torch.arange(num_rows * num_cols, device=device)
         rep = torch.full(
             (num_unique,), num_rows * num_cols, device=device, dtype=torch.int64
@@ -508,28 +515,24 @@ class HiSparsePrefillStagingPlan:
         )
         rep_row = (rep // num_cols).clamp(max=device_block_table.shape[0] - 1)
         rep_col = rep % num_cols
-        pages_per_block = block_size // device_block_size
-        res_pos = rep_col[:, None] * pages_per_block + torch.arange(
-            pages_per_block, device=device
-        )
+        # The token position of every staged row, and the device block and offset
+        # that hold it. Block id 0 is the null block in both id spaces.
+        offsets = torch.arange(block_size, device=device)
+        position = rep_col[:, None] * block_size + offsets[None, :]
+        device_col = position // device_block_size
         res_cols = device_block_table.shape[1]
-        res_blocks = torch.where(
-            res_pos < res_cols,
+        device_blocks = torch.where(
+            device_col < res_cols,
             torch.gather(
                 device_block_table.to(torch.int64)[rep_row],
                 1,
-                res_pos.clamp(max=max(res_cols - 1, 0)),
+                device_col.clamp(max=max(res_cols - 1, 0)),
             ),
-            torch.zeros_like(res_pos),
+            torch.zeros_like(device_col),
         )
-        offsets = torch.arange(block_size, device=device)
-        per_off_block = res_blocks[:, offsets // device_block_size]
-        gpu_rows = (
-            per_off_block * device_block_size + (offsets % device_block_size)[None, :]
-        )
-        # Block id 0 is the null block in both id spaces.
+        gpu_rows = device_blocks * device_block_size + position % device_block_size
         valid_rows = self.row_ids.view(num_unique, block_size) >= 0
-        hit = (per_off_block > 0) & (host_ids[:, None] > 0) & valid_rows
+        hit = (device_blocks > 0) & (host_ids[:, None] > 0) & valid_rows
         self.gpu_row_ids = torch.where(hit, gpu_rows, -1).reshape(1, -1).to(torch.int32)
         self.miss_mask = ((self.gpu_row_ids < 0) & valid_rows.view(1, -1)).int()
         self.gpu_source_key = source_key

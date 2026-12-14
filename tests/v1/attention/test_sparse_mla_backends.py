@@ -4526,19 +4526,28 @@ def test_hisparse_prefill_staging_plan_masks_unused_blocks():
             assert int(valid_rows[staged_block * 4]) == host_block * 4
 
 
-def test_hisparse_prefill_staging_plan_resolves_device_sources():
-    """Per-page device hits become device sources; misses stay host DMAs."""
+@pytest.mark.parametrize(
+    "device_block_size",
+    [
+        2,  # smaller than the plan's pages: two device blocks per page
+        4,  # the same size
+        8,  # larger: a page is part of a device block, as for a hybrid's packed block
+        6,  # neither divides the other
+    ],
+)
+def test_hisparse_prefill_staging_plan_resolves_device_sources(device_block_size):
+    """Per-row device hits become device sources, whatever the device block size
+    is next to the plan's page; misses stay host DMAs."""
     block_size = 4
-    device_block_size = 2
     block_table = torch.tensor([[5, 2, 0], [9, 3, 0]], dtype=torch.int32)
     seq_lens = torch.tensor([5, 8], dtype=torch.int32)
     plan = build_hisparse_prefill_staging_plan(
         block_table, seq_lens, block_size, staging_block_capacity=4, first_request=0
     )
-    # Two device pages per host block; 0 entries are null (not on device).
-    device_table = torch.tensor(
-        [[11, 12, 0, 13, 0, 0], [21, 0, 22, 23, 0, 0]], dtype=torch.int32
-    )
+    # Device blocks of the requests' positions; 0 entries are null (not on device).
+    num_cols = -(-3 * block_size // device_block_size)
+    ids = torch.arange(1, 2 * num_cols + 1, dtype=torch.int32).view(2, num_cols)
+    device_table = torch.where(ids % 3 == 0, torch.zeros_like(ids), ids + 10)
 
     state_indices = torch.arange(2, dtype=torch.int32)
     plan.ensure_gpu_sources(device_table, state_indices, device_block_size)
@@ -4549,17 +4558,14 @@ def test_hisparse_prefill_staging_plan_resolves_device_sources():
     reps = {5: (0, 0), 2: (0, 1), 9: (1, 0), 3: (1, 1)}
     for u, host_id in enumerate(unique_hosts):
         for t in range(block_size):
-            if host_id < 0:
-                assert int(gpu_rows[u, t]) == -1
-                continue
-            if host_id == 0:
+            if host_id <= 0:
                 assert int(gpu_rows[u, t]) == -1
                 continue
             row, col = reps[host_id]
-            page = t // device_block_size
-            res_block = int(device_table[row, col * 2 + page])
+            position = col * block_size + t
+            res_block = int(device_table[row, position // device_block_size])
             expected = (
-                res_block * device_block_size + t % device_block_size
+                res_block * device_block_size + position % device_block_size
                 if res_block > 0
                 else -1
             )

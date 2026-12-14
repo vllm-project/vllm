@@ -59,32 +59,47 @@ class HiSparseSdsaFixture(SdsaFixture):
     resident cache and a hot cache that share one device backing, as in a worker."""
 
     def __init__(
-        self, config, sdsa_config, top_k: int, spill_context: bool = False
+        self,
+        config,
+        sdsa_config,
+        top_k: int,
+        spill_context: bool = False,
+        resident_block: int = PAGE,
     ) -> None:
+        """`resident_block`: the tokens of a block of the resident cache, a multiple
+        of the 64-token kernel page. A hybrid model packs its block rows, so its
+        resident block (640 for FP8, 704 for NVFP4) is several pages."""
+        assert resident_block % PAGE == 0
         config.attention_config.hisparse_config = HiSparseConfig()
         config.model_config.hf_text_config = SimpleNamespace(index_topk=top_k)
         self.spill_context = spill_context
+        self.resident_block = resident_block
         super().__init__(config, sdsa_config)
         handle = self.layer.core.hisparse_cache
         assert handle is not None
         self.handle, runtime = handle, handle.runtime
         dtype = runtime.kv_dtype
         pages = self.kv_cache.shape[0]
+        self.set_host_tables(resident_block)
         self.host = torch.zeros(pages, PAGE, ROW_WIDTH, dtype=dtype).pin_memory()
         runtime.bind_host_cache(self.host)
-        # One backing for both device caches; block 0 is the null block.
-        max_pages = self.core_table.shape[1]
-        hot_blocks = cdiv(runtime.hot_buffer_stride, PAGE)
-        # Every page of every request can be resident, for a step with prefill.
-        self.resident_blocks = 1 + NUM_REQUESTS * (self.length // PAGE + 1)
-        hot_first = self.resident_blocks
-        num_blocks = hot_first + NUM_REQUESTS * hot_blocks
+        # One backing for both device caches; block 0 is the null block. The
+        # resident cache comes first, in blocks of `resident_block` tokens, and the
+        # hot cache follows it, in blocks of the same size.
+        rb = resident_block
+        res_cols = cdiv(self.core_table.shape[1] * PAGE, rb)
+        # The hot cache uses the resident block size, as the kernel requires.
+        hot_blocks = cdiv(runtime.hot_buffer_stride, rb)
+        # Every block of every request can be resident, for a step with prefill.
+        self.resident_blocks = 1 + NUM_REQUESTS * (self.length // rb + 1)
+        resident_rows = self.resident_blocks * rb
+        hot_rows = NUM_REQUESTS * hot_blocks * rb
         row_bytes = ROW_WIDTH * dtype.itemsize
         self.backing = torch.zeros(
-            num_blocks * PAGE * ROW_WIDTH, dtype=dtype, device="cuda"
+            (resident_rows + hot_rows) * ROW_WIDTH, dtype=dtype, device="cuda"
         ).view(torch.int8)
         self.residency = torch.zeros(
-            1, NUM_REQUESTS, max_pages, dtype=torch.int32, device="cuda"
+            1, NUM_REQUESTS, res_cols, dtype=torch.int32, device="cuda"
         )
         self.resident_slots = torch.zeros(
             config.scheduler_config.max_num_batched_tokens,
@@ -94,30 +109,62 @@ class HiSparseSdsaFixture(SdsaFixture):
         handle.bind_cache(
             self.backing,
             byte_offset=0,
-            block_stride=PAGE * row_bytes,
-            num_blocks=num_blocks,
-            block_size=PAGE,
+            block_stride=rb * row_bytes,
+            num_blocks=self.resident_blocks,
+            block_size=rb,
             block_table=self.residency[0],
             slot_mapping=self.resident_slots,
         )
         handle.residency = self.residency
         runtime.device_group_index = 0
-        hot_table = hot_first + torch.arange(
+        # The hot cache shares the resident cache's base and row space (attention
+        # reads both through one flat row index), in blocks after the resident ones.
+        hot_table = self.resident_blocks + torch.arange(
             NUM_REQUESTS * hot_blocks, dtype=torch.int32, device="cuda"
         ).view(NUM_REQUESTS, hot_blocks)
         runtime.bind_hot_cache(
             self.backing,
             byte_offset=0,
-            block_stride=PAGE * row_bytes,
-            num_blocks=num_blocks,
-            block_size=PAGE,
+            block_stride=rb * row_bytes,
+            num_blocks=self.resident_blocks + NUM_REQUESTS * hot_blocks,
+            block_size=rb,
             block_table=hot_table,
         )
         runtime.request_state_indices = torch.arange(
             NUM_REQUESTS, dtype=torch.int32, device="cuda"
         )
-        handle.host_block_table = self.core_table
+        handle.host_block_table = self.host_manager_table
         handle.all_context_pages_on_device = False
+
+    def set_host_tables(self, resident_block: int) -> None:
+        """The host pool's tables, as a worker has them: the manager's table of
+        `resident_block`-token blocks, and the kernel pages of 64 tokens that are
+        each block split in turn. The base fixture's pages are random, one by one."""
+        pages_per_block = resident_block // PAGE
+        if pages_per_block == 1:
+            self.host_manager_table = self.core_table
+            return
+        columns = self.core_table.shape[1]
+        manager_columns = cdiv(self.length, resident_block)
+        num_blocks = self.kv_cache.shape[0] // pages_per_block
+        assert 3 * manager_columns <= num_blocks
+        blocks = torch.randperm(num_blocks, dtype=torch.int32)[
+            : 3 * manager_columns
+        ].view(3, manager_columns)
+        split = blocks[:, :, None] * pages_per_block + torch.arange(
+            pages_per_block, dtype=torch.int32
+        )
+        core_table = torch.zeros_like(self.core_table)
+        used = min(columns, manager_columns * pages_per_block)
+        core_table[:, :used] = split.reshape(3, -1)[:, :used].to(core_table.device)
+        position = torch.arange(self.length, device=core_table.device)
+        self.core_table = core_table
+        self.core_slot = core_table[:, position // PAGE].long() * PAGE + position % PAGE
+        manager_table = torch.zeros(
+            3, cdiv(columns * PAGE, resident_block), dtype=torch.int32
+        )
+        manager_table[:, :manager_columns] = blocks
+        self.host_manager_table = manager_table.to(core_table.device)
 
     def step(self, spec: BatchSpec) -> list[torch.Tensor]:
         inputs = super().step(spec)
@@ -139,30 +186,38 @@ class HiSparseSdsaFixture(SdsaFixture):
             max(spec.query_lens, default=0) > decode_rows and not self.spill_context
         )
         self.handle.all_context_pages_on_device = all_resident
-        resident = self.backing.view(self.host.dtype).view(-1, PAGE, ROW_WIDTH)
+        rb = self.resident_block
+        pages_per_block = rb // PAGE
+        resident = self.backing.view(self.host.dtype).view(-1, ROW_WIDTH)
         self.residency.zero_()
         self.core_position_of_slot = torch.zeros(
-            resident.shape[0] * PAGE, dtype=torch.long, device="cuda"
+            self.resident_blocks * rb, dtype=torch.long, device="cuda"
         )
         slots, next_block = [], 1
         for request, (seq_len, query_len) in enumerate(
             zip(spec.seq_lens, spec.query_lens)
         ):
+            # A resident block holds all its tokens: the spilled prefix ends at the
+            # block of the first token the step writes.
             first = 0 if all_resident else seq_len - query_len
             blocks = {}
-            for page in range(first // PAGE, cdiv(seq_len, PAGE)):
-                blocks[page] = next_block
+            for block in range(first // rb, cdiv(seq_len, rb)):
+                blocks[block] = next_block
                 next_block += 1
-                resident[blocks[page]] = self.host[
-                    self.core_table[request, page].item()
-                ]
-                self.residency[0, request, page] = blocks[page]
-                rows = torch.arange(PAGE, device="cuda")
-                self.core_position_of_slot[blocks[page] * PAGE + rows] = (
-                    page * PAGE + rows
-                )
+                self.residency[0, request, block] = blocks[block]
+                for sub in range(pages_per_block):
+                    page = block * pages_per_block + sub
+                    if page * PAGE >= seq_len:
+                        break
+                    start = blocks[block] * rb + sub * PAGE
+                    resident[start : start + PAGE] = self.host[
+                        self.core_table[request, page].item()
+                    ]
+                    self.core_position_of_slot[start : start + PAGE] = (
+                        page * PAGE + torch.arange(PAGE, device="cuda")
+                    )
             slots += [
-                blocks[position // PAGE] * PAGE + position % PAGE
+                blocks[position // rb] * rb + position % rb
                 for position in range(seq_len - query_len, seq_len)
             ]
         assert next_block <= self.resident_blocks
@@ -191,11 +246,17 @@ class HiSparseSdsaFixture(SdsaFixture):
                 self.check(inputs, self.layer(*inputs))
 
 
+# The resident block: one kernel page, and the packed blocks of a hybrid model (640
+# tokens for FP8 K/V, 704 for NVFP4), which hold several pages.
+RESIDENT_BLOCKS = [PAGE, 640, 704]
+
+
+@pytest.mark.parametrize("resident_block", RESIDENT_BLOCKS)
 @pytest.mark.parametrize("drafts", [0, 1])
 @pytest.mark.parametrize("kv_cache_dtype", ["auto", "fp8"])
 @torch.inference_mode()
 def test_sdsa_hisparse_decode_matches_reference(
-    kv_cache_dtype, drafts, workspace_init
+    kv_cache_dtype, drafts, resident_block, workspace_init
 ) -> None:
     """Decode steps, of 1 + drafts tokens a request, with the keys mostly in the
     host source match the reference, as the plain layer does. A request with at
@@ -204,7 +265,7 @@ def test_sdsa_hisparse_decode_matches_reference(
     rows = 1 + drafts
     config = SdsaConfig(indexer_dtype="nvfp4")
     worker = worker_config(112, 16384, NUM_REQUESTS * rows, kv_cache_dtype, drafts)
-    fixture = HiSparseSdsaFixture(worker, config, top_k)
+    fixture = HiSparseSdsaFixture(worker, config, top_k, resident_block=resident_block)
     fixture.run(
         [
             BatchSpec([4097, 2051, 8193], [rows, rows, rows]),
@@ -217,17 +278,18 @@ def test_sdsa_hisparse_decode_matches_reference(
     assert hits + misses > 0
 
 
+@pytest.mark.parametrize("resident_block", RESIDENT_BLOCKS)
 @pytest.mark.parametrize("prefill_core", ["union", "token"])
 @pytest.mark.parametrize("kv_cache_dtype", ["auto", "fp8"])
 @torch.inference_mode()
 def test_sdsa_hisparse_prefill_matches_reference(
-    kv_cache_dtype, prefill_core, workspace_init
+    kv_cache_dtype, prefill_core, resident_block, workspace_init
 ) -> None:
     """Prefill, alone and with decodes, over a resident context matches the
     reference: the union and the per-token cores read the resident cache."""
     config = SdsaConfig(indexer_dtype="nvfp4", prefill_core=prefill_core)
     worker = worker_config(112, 16384, 2200, kv_cache_dtype)
-    fixture = HiSparseSdsaFixture(worker, config, 2048)
+    fixture = HiSparseSdsaFixture(worker, config, 2048, resident_block=resident_block)
     fixture.run(
         [
             BatchSpec([257, 129, 7], [257, 129, 7]),
@@ -237,17 +299,27 @@ def test_sdsa_hisparse_prefill_matches_reference(
     )
 
 
+@pytest.mark.parametrize("resident_block", RESIDENT_BLOCKS)
 @pytest.mark.parametrize("prefill_core", ["union", "token"])
 @pytest.mark.parametrize("kv_cache_dtype", ["auto", "fp8"])
 @torch.inference_mode()
 def test_sdsa_hisparse_prefill_stages_host_context(
-    kv_cache_dtype, prefill_core, workspace_init
+    kv_cache_dtype, prefill_core, resident_block, workspace_init
 ) -> None:
     """Prefill with the earlier context only in the host source: it is staged,
-    with the resident pages the step writes, and matches the reference."""
+    with the resident blocks the step writes, and matches the reference. The step's
+    own rows are not in the host source yet (its mirror is pending), so a staging
+    plan that does not translate the host kernel pages to the resident blocks reads
+    them from the host and fails; with a resident block of several pages it did."""
     config = SdsaConfig(indexer_dtype="nvfp4", prefill_core=prefill_core)
     worker = worker_config(112, 16384, 2200, kv_cache_dtype)
-    fixture = HiSparseSdsaFixture(worker, config, 2048, spill_context=True)
+    fixture = HiSparseSdsaFixture(
+        worker,
+        config,
+        2048,
+        spill_context=True,
+        resident_block=resident_block,
+    )
     fixture.run(
         [
             BatchSpec([4097, 2051, 8193], [1, 1, 129]),
