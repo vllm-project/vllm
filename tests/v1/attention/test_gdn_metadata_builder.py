@@ -335,6 +335,7 @@ def test_update_block_table_stages_all_groups_in_one_pass():
     assert pool is not None and pool._staged_metadata is source
     for g, meta in enumerate(metas, start=1):
         rows = meta.spec_state_indices_tensor
+        assert rows is not None
         assert rows.data_ptr() == builders[g].spec_state_indices_tensor.data_ptr()
         n = source.num_spec_decodes
         torch.testing.assert_close(rows[:n], per_group[g][:n, : num_spec + 1])

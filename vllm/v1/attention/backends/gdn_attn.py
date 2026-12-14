@@ -284,7 +284,7 @@ class _GDNStagingPool:
         # never alias the next step's metadata and skip staging.
         token = (spec, num_rows, batch_size, base.data_ptr())
         if self._staged_metadata is metadata and self._staged_for == token:
-            return builder._staging_slot in self._plan[2]
+            return self._plan is not None and builder._staging_slot in self._plan[2]
         plan = self._plan_for(base)
         if plan is None or builder._staging_slot not in plan[2]:
             return False
