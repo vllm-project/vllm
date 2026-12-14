@@ -16,7 +16,6 @@ import torch
 
 from vllm.config.model import HfOverrides
 from vllm.model_executor.layers.fused_moe import RoutedExperts
-from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import Mxfp4MoeBackend
 from vllm.model_executor.layers.linear import (
     LinearBase,
     ReplicatedLinear,
