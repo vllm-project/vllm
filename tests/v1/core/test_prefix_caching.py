@@ -7887,6 +7887,39 @@ def test_decode_tail_checkpoint_keeps_lru_and_survives_sibling_branch():
     assert manager.get_computed_blocks(replay_a)[1] == 48
 
 
+def test_shared_prompt_evicted_last_until_both_requests_finish():
+    manager = _make_hybrid_manager(["full", "mamba"], retention_interval=0)
+    pool = manager.block_pool
+    seed = make_request("seed", [1] * 33, 16, sha256)
+    assert _run_finished_request(manager, seed, [32, 33]) == 0
+    readers = []
+    for i in range(2):
+        request = make_request(str(i), [1] * 33, 16, sha256)
+        manager.new_step_starts()
+        blocks, hit, _ = manager.get_computed_blocks(request)
+        assert hit == 32
+        assert manager.allocate_slots(request, 33 - hit, hit, blocks)
+        request.num_computed_tokens = 33
+        manager.coordinator.cache_checkpoints(request)
+        # Advance past the prompt so its Mamba state can be reclaimed.
+        request.append_output_token_ids(3)
+        manager.new_step_starts()
+        assert manager.allocate_slots(request, 1)
+        request.num_computed_tokens += 1
+        readers.append(request)
+
+    manager.free(readers[0])
+    other = make_request("other", [2] * 33, 16, sha256)
+    assert _run_finished_request(manager, other, [32, 33]) == 0
+    _evict_one_prefix(pool)
+    probe = make_request("probe", [1] * 33, 16, sha256)
+    assert manager.get_computed_blocks(probe)[1] == 32
+    manager.free(readers[1])
+    pool.free_blocks(pool.get_new_blocks(pool.get_num_free_blocks()))
+    assert manager.get_computed_blocks(probe)[1] == 0
+    assert pool.get_num_free_blocks() == pool.num_gpu_blocks - 1
+
+
 def test_evict_preserves_live_branch_children_under_pressure():
     """An idle root state can be reclaimed while both continuations run."""
     manager = _make_hybrid_manager(["full", "mamba"], retention_interval=0)

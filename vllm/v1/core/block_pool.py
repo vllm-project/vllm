@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import weakref
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 from itertools import chain, islice, pairwise
@@ -149,6 +149,29 @@ class CheckpointCache:
         self.max_tokens = 0
         # An individual block can be cached before a checkpoint covers it.
         self.eviction_order: OrderedDict[BlockHash | int, None] = OrderedDict()
+        # Active prompts are evicted last. A shared prompt can outlive its
+        # checkpoint, so count requests independently of queue membership.
+        self._active_prompts: OrderedDict[BlockHash | int, None] = OrderedDict()
+        self._prompt_refs: Counter[BlockHash] = Counter()
+
+    def _eviction_queue(
+        self, key: BlockHash | int
+    ) -> OrderedDict[BlockHash | int, None]:
+        return self._active_prompts if key in self._prompt_refs else self.eviction_order
+
+    def acquire_prompt(self, key: BlockHash) -> None:
+        self._prompt_refs[key] += 1
+        if key in self.eviction_order:
+            del self.eviction_order[key]
+            self._active_prompts[key] = None
+
+    def release_prompt(self, key: BlockHash) -> None:
+        self._prompt_refs[key] -= 1
+        if not self._prompt_refs[key]:
+            del self._prompt_refs[key]
+            if key in self._active_prompts:
+                del self._active_prompts[key]
+                self.eviction_order[key] = None
 
     def find_checkpoint(
         self,
@@ -177,23 +200,25 @@ class CheckpointCache:
             if not block.ref_cnt:
                 self.eviction_order.pop(block.block_id, None)
             block.cache_ref_cnt += 1
-        self.eviction_order[prefix_hash] = None
+        self._eviction_queue(prefix_hash)[prefix_hash] = None
         if node.parent is not None:
             parent = self.nodes[node.parent]
             parent.children.add(prefix_hash)
+            queue = self._eviction_queue(node.parent)
             if not self.limited_context_groups or len(parent.children) > 1:
-                self.eviction_order.pop(node.parent, None)
+                queue.pop(node.parent, None)
             elif node.num_tokens > num_prompt_tokens:
                 # Refresh the prompt on the first decode checkpoint. After
                 # that, evict the superseded decode first unless it is reused.
-                self.eviction_order.move_to_end(
+                queue.move_to_end(
                     node.parent, last=parent.num_tokens <= num_prompt_tokens
                 )
 
     def touch(self, key: BlockHash | int) -> None:
-        """Refresh one checkpoint or standalone block in eviction order."""
-        if key in self.eviction_order:
-            self.eviction_order.move_to_end(key)
+        """Refresh only the matched checkpoint or standalone block."""
+        queue = self._eviction_queue(key)
+        if key in queue:
+            queue.move_to_end(key)
 
     def _inherited_block_range(
         self, node: CheckpointNode, gid: int, first_block: int
@@ -350,7 +375,7 @@ class CheckpointCache:
     def _iter_queued_blocks(self, limit: int) -> Iterator[KVCacheBlock]:
         # A parent and its only child can appear in either order.
         pending_parents: set[BlockHash] = set()
-        for key in islice(self.eviction_order, limit):
+        for key in islice(chain(self.eviction_order, self._active_prompts), limit):
             if isinstance(key, int):
                 yield self.blocks[key]
                 continue
@@ -397,7 +422,8 @@ class CheckpointCache:
         """Evict in queue order until at least num_blocks are available."""
         released: list[KVCacheBlock] = []
         while len(released) < num_blocks:
-            key, _ = self.eviction_order.popitem(last=False)
+            queue = self.eviction_order or self._active_prompts
+            key, _ = queue.popitem(last=False)
             if isinstance(key, int):
                 released.append(self.blocks[key])
             else:
@@ -409,6 +435,8 @@ class CheckpointCache:
         self.nodes.clear()
         self.max_tokens = 0
         self.eviction_order.clear()
+        self._active_prompts.clear()
+        self._prompt_refs.clear()
 
     def invalidate(self) -> None:
         """Drop checkpoints that depend on a discarded block."""
@@ -436,19 +464,20 @@ class CheckpointCache:
 
     def _evict(self, prefix_hash: BlockHash) -> list[KVCacheBlock]:
         node = self.nodes.pop(prefix_hash)
-        self.eviction_order.pop(prefix_hash, None)
+        self._eviction_queue(prefix_hash).pop(prefix_hash, None)
         if node.parent is not None:
             parent = self.nodes[node.parent]
             parent.children.remove(prefix_hash)
             parent.children.update(node.children)
+            queue = self._eviction_queue(node.parent)
             if len(parent.children) > 1:
-                self.eviction_order.pop(node.parent, None)
+                queue.pop(node.parent, None)
             elif self.limited_context_groups:
-                self.eviction_order[node.parent] = None
+                queue[node.parent] = None
             elif not parent.children:
                 # Full context can only reclaim the tail of a prefix.
-                self.eviction_order[node.parent] = None
-                self.eviction_order.move_to_end(node.parent, last=False)
+                queue[node.parent] = None
+                queue.move_to_end(node.parent, last=False)
 
         # Transfer existing references to one child. Each other child
         # takes a new reference to the blocks it inherits.

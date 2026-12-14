@@ -169,6 +169,7 @@ class KVCacheCoordinator:
         )
 
         self._next_checkpoint: dict[str, int] = {}
+        self._prompt_checkpoints: dict[str, BlockHash | None] = {}
         self._has_mamba = any(
             isinstance(m, MambaManager) for m in self.single_type_managers
         )
@@ -429,14 +430,35 @@ class KVCacheCoordinator:
 
     def cache_checkpoints(self, request: Request) -> None:
         """Index only completed work, even when later steps are already scheduled."""
-        if not self.block_pool.checkpoint_cache.block_sizes:
+        cache = self.block_pool.checkpoint_cache
+        if not cache.block_sizes:
             return
+        completed = request.num_computed_tokens - request.num_in_flight_tokens
+        self._cache_completed_checkpoints(request, completed)
+        if (
+            self.retention_interval is None
+            or not cache.limited_context_groups
+            or completed < request.num_prompt_tokens
+            or request.request_id in self._prompt_checkpoints
+            or request.is_finished()
+        ):
+            return
+        pos = get_reusable_prefix_length(
+            request.num_prompt_tokens,
+            self.block_pool.num_hash_lookahead_tokens,
+            self._cache_hit_alignment_tokens,
+        )
+        self._prompt_checkpoints[request.request_id] = None
+        if 0 < pos <= len(request.block_hashes) * self.hash_block_size:
+            key = request.block_hashes[pos // self.hash_block_size - 1]
+            if key in cache.nodes:
+                cache.acquire_prompt(key)
+                self._prompt_checkpoints[request.request_id] = key
+
+    def _cache_completed_checkpoints(self, request: Request, completed: int) -> None:
         step = self._cache_hit_alignment_tokens
         start = self._next_checkpoint.get(request.request_id, step)
-        end = min(
-            request.num_computed_tokens - request.num_in_flight_tokens,
-            len(request.block_hashes) * self.hash_block_size,
-        )
+        end = min(completed, len(request.block_hashes) * self.hash_block_size)
         if start > end:
             return
         self._next_checkpoint[request.request_id] = round_down(end, step) + step
@@ -554,6 +576,9 @@ class KVCacheCoordinator:
         boundary = round_down(processed, self.scheduler_block_size)
         if boundary > request.num_prompt_tokens:
             self._cache_checkpoint(request, boundary, save_decode=True)
+        key = self._prompt_checkpoints.pop(request.request_id, None)
+        if key is not None:
+            self.block_pool.checkpoint_cache.release_prompt(key)
 
     def free(self, request: Request) -> None:
         """Free the blocks for the request.

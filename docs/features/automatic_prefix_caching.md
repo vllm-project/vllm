@@ -39,9 +39,11 @@ A follow-up turn can resume there only if every group has the state it needs, in
 
 ### Checkpoint eviction
 
-The queue evicts from the front. New checkpoints and admitted hits go to the back. A hit refreshes only the matched checkpoint.
+Each queue evicts from the front. New checkpoints go to the back. An admitted hit moves only the matched checkpoint to the back of its queue.
 
-For hybrid models, the first decode checkpoint refreshes the prompt checkpoint it extends. Each later decode checkpoint moves the previous decode checkpoint to the front. For example, after a 48-token prompt, saving token 64 refreshes the prompt at 48. Saving token 80 moves 64 to the front. A subsequent hit at 64 moves it back. Branch points stay out of the queue while they have multiple children.
+With sparse retention, a hybrid request may still need its prompt checkpoint after the sliding window advances or the recurrent state changes. Once prefill completes, vLLM moves the checkpoint for an identical prompt to a second queue. It evicts from this queue only after exhausting the first. When the last request using that prompt finishes or is preempted, the checkpoint returns to the back of the first queue if it is still eligible.
+
+For hybrid models, the first decode checkpoint refreshes the prompt checkpoint it extends. Each later decode checkpoint moves the previous decode checkpoint to the front. For example, after a 48-token prompt, saving token 64 refreshes the prompt at 48. Saving token 80 moves 64 to the front. A subsequent hit at 64 moves it back. Branch points stay out of both queues while they have multiple children.
 
 vLLM uses free blocks first. Under pressure, it retires checkpoints in queue order until enough blocks are free. A checkpoint may release no blocks if other checkpoints, requests or transfers still need them. See [Eviction of completed prefixes](../design/hybrid_kv_cache_manager.md#eviction-of-completed-prefixes).
 
