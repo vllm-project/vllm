@@ -14,10 +14,6 @@ oversize batch) it falls back to `all_reduce` + `GemmaRMSNorm`, which is
 numerically identical to the unfused model path.
 """
 
-import functools
-from collections.abc import Callable
-from typing import Any
-
 import torch
 
 import vllm.envs as envs
@@ -33,31 +29,27 @@ from vllm.v1.worker.ubatching import dbo_enabled
 
 MiB = 1024 * 1024
 
+# flashinfer fused all-reduce + RMSNorm is wired as a registered custom op in
+# allreduce_rms_fusion; both that op and the workspace helpers only exist when
+# flashinfer.comm.allreduce_fusion is importable.
+try:
+    from vllm.compilation.passes.fusion.allreduce_rms_fusion import (
+        flashinfer_trtllm_fused_allreduce_norm,
+    )
+    from vllm.distributed.device_communicators.flashinfer_all_reduce import (
+        flashinfer_comm,
+        get_fi_ar_workspace,
+    )
 
-@functools.cache
-def get_flashinfer_fused_allreduce_norm() -> tuple[Callable[..., Any], Any] | None:
-    """Return flashinfer's fused all-reduce + residual add + RMSNorm op and the
-    `kARResidualRMSNorm` pattern code, or `None` when
-    `flashinfer.comm.allreduce_fusion` is not importable.
-
-    The op is a registered custom op in `allreduce_rms_fusion`. Importing it
-    imports flashinfer, which initializes CUDA, and model modules import this
-    file in the frontend process, so the import waits for the first call.
-    """
-    try:
-        from vllm.compilation.passes.fusion.allreduce_rms_fusion import (
-            flashinfer_trtllm_fused_allreduce_norm,
-        )
-        from vllm.distributed.device_communicators.flashinfer_all_reduce import (
-            flashinfer_comm,
-        )
-
-        if flashinfer_comm is None:
-            return None
-        pattern_code = flashinfer_comm.AllReduceFusionPattern.kARResidualRMSNorm
-    except (ImportError, AttributeError):
-        return None
-    return flashinfer_trtllm_fused_allreduce_norm, pattern_code
+    _AR_RESIDUAL_RMS_NORM = (
+        flashinfer_comm.AllReduceFusionPattern.kARResidualRMSNorm
+        if flashinfer_comm is not None
+        else None
+    )
+except (ImportError, AttributeError):
+    flashinfer_trtllm_fused_allreduce_norm = None  # type: ignore[assignment]
+    get_fi_ar_workspace = None  # type: ignore[assignment]
+    _AR_RESIDUAL_RMS_NORM = None
 
 
 _FI_SUPPORTED_DTYPES = (torch.bfloat16, torch.float16)
@@ -79,7 +71,11 @@ def _can_use_flashinfer(hidden_states: torch.Tensor, tp_size: int) -> tuple[bool
     """Whether the flashinfer fused path applies; returns (ok, max_token_num)."""
     if envs.VLLM_BATCH_INVARIANT:
         return False, 0
-    if get_flashinfer_fused_allreduce_norm() is None:
+    if (
+        flashinfer_trtllm_fused_allreduce_norm is None
+        or get_fi_ar_workspace is None
+        or _AR_RESIDUAL_RMS_NORM is None
+    ):
         return False, 0
     if (
         not hidden_states.is_cuda
@@ -93,10 +89,6 @@ def _can_use_flashinfer(hidden_states: torch.Tensor, tp_size: int) -> tuple[bool
     max_token_num = _max_token_num(tp_size, hidden_size, hidden_states.dtype)
     if max_token_num is None or num_tokens > max_token_num:
         return False, 0
-
-    from vllm.distributed.device_communicators.flashinfer_all_reduce import (
-        get_fi_ar_workspace,
-    )
 
     # Lazily create / fetch the (globally cached) workspace; returns None on
     # GPUs without NVSwitch, in which case we fall back gracefully.
@@ -167,14 +159,11 @@ def fused_allreduce_gemma_rms_norm(
 
     ok, max_token_num = _can_use_flashinfer(hidden_states, tp_size)
     if ok:
-        fused = get_flashinfer_fused_allreduce_norm()
-        assert fused is not None
-        fused_allreduce_norm, pattern_code = fused
         norm_out = torch.empty_like(hidden_states)
         # With norm_out provided, the kernel writes the new residual
         # (all_reduce(hidden_states) + residual) into the hidden_states buffer
         # and the normalized result into norm_out, leaving `residual` untouched.
-        fused_allreduce_norm(
+        flashinfer_trtllm_fused_allreduce_norm(
             allreduce_in=hidden_states,
             residual=residual,
             rms_gamma=norm.weight,
@@ -184,7 +173,7 @@ def fused_allreduce_gemma_rms_norm(
             launch_with_pdl=True,
             fp32_acc=True,
             max_token_num=max_token_num,
-            pattern_code=pattern_code,
+            pattern_code=_AR_RESIDUAL_RMS_NORM,
             norm_out=norm_out,
         )
         return norm_out, hidden_states
