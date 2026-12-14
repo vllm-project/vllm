@@ -4,9 +4,9 @@
 
 Purpose and Design
 ------------------
-Each GDN layer inherits state shapes, checkpoint alignment, recurrence kernels,
-and output gating from ``QwenGatedDeltaNetAttention``. Unlike single-stream GDN,
-MUDD routes three normalized input streams ``[3, rows, hidden]`` into the input
+Each GDN layer inherits state shapes, recurrence kernels, and output gating
+from ``QwenGatedDeltaNetAttention``. Unlike single-stream GDN, MUDD routes
+three normalized input streams ``[3, rows, hidden]`` into the input
 projections: stream 0 (query stream) drives decay parameters (``beta``,
 ``alpha``), output gate, and query; stream 1 drives key; stream 2 drives value.
 
@@ -27,6 +27,9 @@ Public Classes
     - ``get_attn_backend() -> type[AttentionBackend]``: Returns
       ``NCPConceptGDNBackend`` on the concept clock and the inherited text-clock
       GDN backend otherwise.
+    - ``get_prefill_checkpoint_alignment() -> int | None``: Returns ``None`` on
+      the concept clock, whose restated row lengths do not index text-token
+      Mamba block tables, and the inherited alignment on the text clock.
     - ``forward(streams: torch.Tensor) -> torch.Tensor``: Takes
       ``[3, rows, hidden]`` normalized query/key/value streams and returns
       ``[rows, hidden]``.
@@ -299,6 +302,11 @@ class NCPGatedDeltaNet(QwenGatedDeltaNetAttention):
         if self.concept_clock:
             return NCPConceptGDNBackend
         return super().get_attn_backend()
+
+    def get_prefill_checkpoint_alignment(self) -> int | None:
+        if self.concept_clock:
+            return None
+        return super().get_prefill_checkpoint_alignment()
 
     def fold_absorbed(self) -> None:
         if self._folded:

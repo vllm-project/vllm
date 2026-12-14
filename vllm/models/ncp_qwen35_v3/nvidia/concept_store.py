@@ -140,8 +140,6 @@ class NCPConceptStore(nn.Module, MambaBase):
         self.prefix = prefix
         config = get_current_vllm_config()
         device = config.device_config.device
-        self.cache_mode = config.cache_config.mamba_cache_mode
-        self.stride = config.model_config.concept_stride
         self.kv_cache: tuple[torch.Tensor, ...] = (
             torch.zeros((1, hidden), dtype=dtype, device=device),
             torch.zeros((1, bank, hidden), dtype=dtype, device=device),
@@ -174,10 +172,6 @@ class NCPConceptStore(nn.Module, MambaBase):
     @property
     def mamba_type(self) -> MambaAttentionBackendEnum:
         return MambaAttentionBackendEnum[CONCEPT_STATE]
-
-    def get_prefill_checkpoint_alignment(self) -> int | None:
-        """Export checkpoints only at chunk boundaries (multiples of stride)."""
-        return self.stride if self.cache_mode == "align" else None
 
     def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec | None:
         stride = vllm_config.model_config.concept_stride

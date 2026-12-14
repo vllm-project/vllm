@@ -16,6 +16,8 @@ than runtime exceptions:
   slot-selective updates.
 - ``PackedConceptHeads.fold_absorbed`` numerical equivalence and fused Triton
   ``mix_norm_scale_add``, ``norm_add_norm``, and ``concept_fusion`` accuracy.
+- Concept-clock GDN and ``NCPConceptStore`` prefill checkpoint alignment and
+  ``"align"``-mode metadata invariants.
 """
 
 import tempfile
@@ -32,6 +34,9 @@ from vllm.distributed import (
     init_distributed_environment,
 )
 
+from vllm.model_executor.layers.mamba.abstract import (
+    get_mamba_prefill_checkpoint_alignment,
+)
 from vllm.models.ncp_qwen35_v3.common.clock import (
     closes,
     concept_index,
@@ -42,8 +47,13 @@ from vllm.models.ncp_qwen35_v3.common.concept_state import (
     StepRows,
 )
 from vllm.models.ncp_qwen35_v3.common.config import NCPQwen35V3Config
+from vllm.models.ncp_qwen35_v3.common.gdn import NCPGatedDeltaNet
 from vllm.models.ncp_qwen35_v3.common.heads import PackedConceptHeads
 from vllm.models.ncp_qwen35_v3.nvidia import latent_mla
+from vllm.models.ncp_qwen35_v3.nvidia.concept_gdn import (
+    NCPConceptGDNMetadataBuilder,
+)
+from vllm.models.ncp_qwen35_v3.nvidia.concept_store import NCPConceptStore
 from vllm.models.ncp_qwen35_v3.nvidia.latent_mla import Dims, plan_prefill
 from vllm.models.ncp_qwen35_v3.nvidia.ops.chunk_kernels import advance
 from vllm.models.ncp_qwen35_v3.nvidia.ops.route_kernels import (
@@ -58,6 +68,7 @@ from vllm.models.ncp_qwen35_v3.nvidia.ops.route_kernels import (
 )
 from vllm.sampling_params import SamplingParams
 from vllm.utils.hashing import sha256
+from vllm.v1.kv_cache_interface import MambaSpec
 from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.core.single_type_kv_cache_manager import register_all_kvcache_specs
@@ -1285,3 +1296,67 @@ def test_hopper_linear_and_gdn_micro_fusions_match_reference(rows: int):
     ok = gated_rmsnorm_inplace(core, gate, nw, 1e-6, 128)
     assert ok
     assert torch.allclose(core, y_ref, atol=1e-2, rtol=1e-2)
+
+
+def test_concept_clock_disables_internal_prefill_checkpoints():
+    text_gdn = object.__new__(NCPGatedDeltaNet)
+    text_gdn.concept_clock = False
+    text_gdn._checkpoint_alignment = 64
+
+    concept_gdn = object.__new__(NCPGatedDeltaNet)
+    concept_gdn.concept_clock = True
+    concept_gdn._checkpoint_alignment = 64
+
+    store = object.__new__(NCPConceptStore)
+
+    assert text_gdn.get_prefill_checkpoint_alignment() == 64
+    assert concept_gdn.get_prefill_checkpoint_alignment() is None
+    assert store.get_prefill_checkpoint_alignment() is None
+
+    for layers in (
+        {"encoder.0": text_gdn, "predictor.0": concept_gdn},
+        {"encoder.0": text_gdn, "concept_store.0": store},
+    ):
+        fake_cfg = SimpleNamespace(
+            compilation_config=SimpleNamespace(static_forward_context=layers)
+        )
+        assert get_mamba_prefill_checkpoint_alignment(fake_cfg) is None
+
+
+def test_concept_gdn_builder_align_mode_invariants():
+    common = SimpleNamespace(
+        num_reqs=1,
+        num_actual_tokens=4,
+        query_start_loc_cpu=torch.tensor([0, 4], dtype=torch.int32),
+        seq_lens_cpu_upper_bound=torch.tensor([4], dtype=torch.int32),
+        is_prefilling=torch.tensor([True]),
+        block_table_tensor=torch.zeros((1, 1), dtype=torch.int32),
+    )
+
+    def _make_builder(num_ckpt_blocks: int, indices: torch.Tensor | None):
+        builder = object.__new__(NCPConceptGDNMetadataBuilder)
+        builder.vllm_config = SimpleNamespace(
+            model_config=SimpleNamespace(concept_stride=4)
+        )
+        builder.kv_cache_spec = MambaSpec(
+            shapes=((4, 4),),
+            dtypes=(torch.bfloat16,),
+            block_size=1408,
+            mamba_cache_mode="align",
+            num_prefill_checkpoint_blocks=num_ckpt_blocks,
+        )
+        builder.mamba_aligned_state_indices = indices
+        builder._capturing = False
+        builder._layers = []
+        return builder
+
+    bad_ckpt = _make_builder(
+        num_ckpt_blocks=1,
+        indices=torch.zeros((1, 1), dtype=torch.int32),
+    )
+    with pytest.raises(ValueError, match="internal prefill checkpoints"):
+        bad_ckpt.build(0, common)
+
+    missing_indices = _make_builder(num_ckpt_blocks=0, indices=None)
+    with pytest.raises(RuntimeError, match="mamba_aligned_state_indices"):
+        missing_indices.build(0, common)

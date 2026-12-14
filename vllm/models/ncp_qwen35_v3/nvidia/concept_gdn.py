@@ -10,9 +10,12 @@ differing only in how a step's rows and sequence lengths are counted.
 ``NCPConceptGDNMetadataBuilder`` restates ``CommonAttentionMetadata`` from text
 positions into concept rows via ``clock_metadata.in_rows``, preserves aligned
 state block IDs (including ``NULL_BLOCK_ID`` padding slots during FULL decode
-CUDA graph replay), zeros newly allocated state pages for short prompts that
-close zero concept chunks during prefill, and short-circuits metadata building
-outside graph capture whenever a step closes zero concept chunks.
+CUDA graph replay), requires ``mamba_aligned_state_indices`` and
+``num_prefill_checkpoint_blocks == 0`` in ``"align"`` cache mode so text-indexed
+block tables are never addressed with concept-row lengths, zeros newly allocated
+state pages for short prompts that close zero concept chunks during prefill, and
+short-circuits metadata building outside graph capture whenever a step closes
+zero concept chunks.
 
 Public Classes
 --------------
@@ -95,10 +98,21 @@ class NCPConceptGDNMetadataBuilder(GDNAttentionMetadataBuilder):
         layout = clock_layout(common_attn_metadata, rate)
         indices = getattr(self, "mamba_aligned_state_indices", None)
         align_mode = self.kv_cache_spec.mamba_cache_mode == "align"
+        capturing = self._capturing
+        if align_mode:
+            if self.kv_cache_spec.num_prefill_checkpoint_blocks != 0:
+                raise ValueError(
+                    "concept-clock GDN does not support internal prefill "
+                    "checkpoints against text-indexed block tables"
+                )
+            if indices is None and not capturing:
+                raise RuntimeError(
+                    "concept-clock GDN requires mamba_aligned_state_indices "
+                    "in 'align' cache mode"
+                )
         page_table = (
             indices if align_mode else common_attn_metadata.block_table_tensor
         )
-        capturing = self._capturing
 
         if (
             not capturing
