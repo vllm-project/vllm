@@ -303,10 +303,10 @@ class LRUCacheWorkerLoRAManager(WorkerLoRAManager):
         self._adapter_manager = lora_manager
         return lora_manager.model
 
-    def _apply_adapters(self, lora_requests: set[LoRARequest]) -> None:
+    def _apply_adapters(self, adapter_requests: set[LoRARequest]) -> None:
         loras_map = {
             lora_request.lora_int_id: lora_request
-            for lora_request in lora_requests
+            for lora_request in adapter_requests
             if lora_request
         }
         if len(loras_map) > self._adapter_manager.lora_slots:
@@ -318,12 +318,13 @@ class LRUCacheWorkerLoRAManager(WorkerLoRAManager):
         for lora in loras_map.values():
             self.add_adapter(lora)
 
-    def add_adapter(self, lora_request: LoRARequest) -> bool:
+    def add_adapter(self, adapter_request: LoRARequest) -> bool:
         # Note that this method is not thread-safe. It may be invoked multiple
         # times for the same adapter when using multiple API servers.
         # This is ok because it's currently only called from
         # the single-threaded core engine loop.
 
+        lora_request = adapter_request
         with gpu_sync_allowed():
             if (
                 lora_request.lora_int_id not in self.list_adapters()

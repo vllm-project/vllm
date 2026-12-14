@@ -144,14 +144,14 @@ def test_submission_error_rolls_back_and_does_not_run_io(
     from vllm.v1.kv_offload.tiering.fs.thread_pool import DualQueueThreadPool
 
     class FailingPool(DualQueueThreadPool):
-        def enqueue_load(self, *args):
+        def enqueue_load(self, *args, **kwargs):
             if accepted_before_error:
-                super().enqueue_load(*args)
+                super().enqueue_load(*args, **kwargs)
             raise RuntimeError("submission failed")
 
-        def enqueue_store(self, *args):
+        def enqueue_store(self, *args, **kwargs):
             if accepted_before_error:
-                super().enqueue_store(*args)
+                super().enqueue_store(*args, **kwargs)
             raise RuntimeError("submission failed")
 
     monkeypatch.setattr(module, "DualQueueThreadPool", FailingPool)

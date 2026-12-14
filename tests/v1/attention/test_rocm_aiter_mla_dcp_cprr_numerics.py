@@ -135,7 +135,7 @@ class _FakeGroup(GroupCoordinator):
         self.rank = rank
         self.local_rank = rank
 
-    def all_gather(self, tensor, dim=0):
+    def all_gather(self, input_, dim=0):
         raise RuntimeError(
             "collective called in a single-process test -- the path under test "
             "is supposed to be collective-free; this indicates a real change"

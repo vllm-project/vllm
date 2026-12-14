@@ -635,6 +635,15 @@ def test_mm_prefix_kv_cache_path(head_size: int):
     )
 
 
+def test_composite_accepts_kv_cache_dtype_keyword():
+    from vllm.v1.attention.backends.triton_flash_attn import TritonFlashAttentionBackend
+
+    assert TritonFlashAttentionBackend.supports_kv_cache_dtype(kv_cache_dtype="auto")
+    assert not TritonFlashAttentionBackend.supports_kv_cache_dtype(
+        kv_cache_dtype="fp8_ds_mla"
+    )
+
+
 @pytest.mark.parametrize(
     "query_len,seq_len,spans,expected,unclamped_expected",
     [

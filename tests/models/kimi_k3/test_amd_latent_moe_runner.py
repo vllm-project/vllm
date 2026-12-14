@@ -385,7 +385,9 @@ def test_forward_shards_only_when_the_tail_is_valid(
 ) -> None:
     """The shard needs an un-reduced shared partial to accumulate into."""
     base_output, sharded_output = torch.zeros(1), torch.ones(1)
-    monkeypatch.setattr(moe_runner.MoERunner, "forward", lambda *a, **k: base_output)
+    monkeypatch.setattr(
+        moe_runner.MoERunner, "_forward_native", lambda *a, **k: base_output
+    )
     monkeypatch.setattr(
         ROCmLatentMoERunner, "_fused_forward", lambda *a, **k: sharded_output
     )

@@ -217,8 +217,8 @@ class _ModelState(EplbModelState):
         self.committed_layers = []
         self.committed_maps = []
 
-    def _commit_eplb_maps_for_layer(self, target, layer):
-        super()._commit_eplb_maps_for_layer(target, layer)
+    def _commit_eplb_maps_for_layer(self, new_physical_to_logical_map, layer):
+        super()._commit_eplb_maps_for_layer(new_physical_to_logical_map, layer)
         assert self.pending_result is not None
         assert not self.pending_result.consumed_event._recorded.is_set()
         if self.fail_commit:
@@ -226,8 +226,8 @@ class _ModelState(EplbModelState):
         self.committed_layers.append(layer)
         self.committed_maps.append(self.physical_to_logical_map.clone())
 
-    def _commit_eplb_maps(self, target):
-        super()._commit_eplb_maps(target)
+    def _commit_eplb_maps(self, new_physical_to_logical_map):
+        super()._commit_eplb_maps(new_physical_to_logical_map)
         self.committed_layers.extend(range(self.model.num_moe_layers))
         self.committed_maps.append(self.physical_to_logical_map.clone())
 
@@ -348,7 +348,7 @@ def test_async_commit_updates_maps_before_buffer_acknowledgement(
 
 def test_sync_commit_updates_maps_before_device_work(model_state):
     target = torch.tensor([[1, 0, 3, 2]])
-    model_state._commit_eplb_maps(target)
+    model_state._commit_eplb_maps(new_physical_to_logical_map=target)
     assert model_state.committed_layers == [0]
     torch.testing.assert_close(model_state.committed_maps[0], target)
     torch.testing.assert_close(

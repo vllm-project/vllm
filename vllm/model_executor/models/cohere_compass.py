@@ -1356,7 +1356,7 @@ class CohereCompassForConditionalGeneration(
         self.multiscale_dim = self.visual_dim * self.deepstack_num_level
 
         with self._mark_tower_model(vllm_config, {"image"}):
-            self.visual = Cohere_VisionTransformer(
+            self.visual: Cohere_VisionTransformer = Cohere_VisionTransformer(
                 config.vision_config,
                 norm_eps=1e-6,
                 quant_config=quant_config,

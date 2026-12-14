@@ -59,6 +59,13 @@ from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import (
     get_eagle3_aux_layers_from_config,
 )
 
+from .interfaces import (
+    LocalArgmaxMixin,
+    SupportsEagle,
+    SupportsEagle3,
+    SupportsLoRA,
+    SupportsQuant,
+)
 from .qwen3 import Qwen3ForCausalLM, Qwen3MLP
 from .utils import (
     AutoWeightsLoader,
@@ -1035,7 +1042,18 @@ class DFlashQwen3Model(nn.Module):
             yield name, weight
 
 
-class DFlashQwen3ForCausalLM(Qwen3ForCausalLM):
+class DFlashQwen3ForCausalLM(
+    LocalArgmaxMixin,
+    nn.Module,
+    SupportsLoRA,
+    SupportsEagle,
+    SupportsEagle3,
+    SupportsQuant,
+):
+    hf_to_vllm_mapper = Qwen3ForCausalLM.hf_to_vllm_mapper
+    packed_modules_mapping = Qwen3ForCausalLM.packed_modules_mapping
+    embedding_modules = Qwen3ForCausalLM.embedding_modules
+
     # The speculator this is a draft model of (see SpeculativeDraftModel).
     speculator_config_class = DFlashSpeculatorConfig
 
@@ -1087,7 +1105,7 @@ class DFlashQwen3ForCausalLM(Qwen3ForCausalLM):
     ) -> torch.Tensor:
         return self.model.embed_input_ids(input_ids)
 
-    def forward(  # type: ignore[override]
+    def forward(
         self,
         input_ids: torch.Tensor,
         positions: torch.Tensor,
@@ -1102,6 +1120,9 @@ class DFlashQwen3ForCausalLM(Qwen3ForCausalLM):
         """Per-layer attention causality, aligned with
         get_draft_kv_cache_layer_names."""
         return [layer.self_attn.causal for layer in self.model.layers]
+
+    def compute_logits_local(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        return self.logits_processor(self.lm_head, hidden_states, skip_gather=True)
 
     def compute_logits(
         self,

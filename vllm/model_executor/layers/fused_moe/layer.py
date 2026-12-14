@@ -2,9 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from collections.abc import Callable
-from typing import Any
+from typing import Any, cast
 
 import torch
+from typing_extensions import TypeVar
 
 from vllm._aiter_ops import rocm_aiter_ops
 from vllm.config import ParallelConfig, get_current_vllm_config
@@ -38,6 +39,7 @@ from vllm.model_executor.layers.fused_moe.router.router_factory import (
 )
 from vllm.model_executor.layers.fused_moe.runner.moe_runner import (
     MoERunner,
+    NativeMoERouting,
 )
 from vllm.model_executor.layers.quantization.base_config import (
     QuantizationConfig,
@@ -45,6 +47,7 @@ from vllm.model_executor.layers.quantization.base_config import (
 from vllm.model_executor.layers.quantization.utils.quant_utils import QuantKey
 
 logger = init_logger(__name__)
+_RunnerT = TypeVar("_RunnerT", bound=MoERunner, default=MoERunner[NativeMoERouting])
 
 
 def make_parallel_config(
@@ -142,14 +145,14 @@ def FusedMoEFactory(
     hash_indices_table: torch.Tensor | None = None,
     bias_vl: torch.Tensor | None = None,
     image_sentinel_lo: int = 0,
-    runner_cls: type[MoERunner] | None = None,
+    runner_cls: type[_RunnerT] | None = None,
     runner_args: dict[str, Any] | None = None,
     routed_experts_cls: type[RoutedExperts] | None = None,
     moe_config_cls: type[FusedMoEConfig] | None = None,
     routed_experts_args: dict[str, Any] | None = None,
     skip_padding: bool = False,
     intermediate_size_unpadded: int | None = None,
-) -> MoERunner:
+) -> MoERunner[NativeMoERouting] | _RunnerT:
     """Factory function for creating MoE execution pipeline.
 
     Creates and configures a complete MoE execution pipeline including:
@@ -481,10 +484,12 @@ def FusedMoEFactory(
         **routed_experts_args if routed_experts_args is not None else {},
     )
 
-    if runner_cls is None:
-        runner_cls = MoERunner
-
-    runner = runner_cls(
+    # The default class uses native logits; supplied classes choose their mode.
+    runner_class = cast(
+        Callable[..., MoERunner[NativeMoERouting] | _RunnerT],
+        MoERunner if runner_cls is None else runner_cls,
+    )
+    runner = runner_class(
         layer_name=layer_name,
         moe_config=moe_config,
         router=router,

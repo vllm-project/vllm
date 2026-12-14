@@ -17,7 +17,14 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
 )
-from vllm.model_executor.models.qwen3 import Qwen3DecoderLayer, Qwen3ForCausalLM
+from vllm.model_executor.models.interfaces import (
+    LocalArgmaxMixin,
+    SupportsEagle,
+    SupportsEagle3,
+    SupportsLoRA,
+    SupportsQuant,
+)
+from vllm.model_executor.models.qwen3 import Qwen3ForCausalLM, _Qwen3DecoderLayerBase
 from vllm.multimodal.inputs import NestedTensors
 
 from .utils import (
@@ -31,7 +38,7 @@ from .utils import (
 logger = init_logger(__name__)
 
 
-class Qwen3Eagle3DecoderLayer(Qwen3DecoderLayer):
+class Qwen3Eagle3DecoderLayer(_Qwen3DecoderLayerBase):
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -101,7 +108,7 @@ class Qwen3Eagle3DecoderLayer(Qwen3DecoderLayer):
         hidden_states = self.hidden_norm(hidden_states)
         return hidden_states, residual
 
-    def forward(  # type: ignore[override]
+    def forward(
         self,
         positions: torch.Tensor,
         embeds: torch.Tensor,
@@ -282,7 +289,18 @@ class Qwen3Eagle3Model(nn.Module):
         return loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)
 
 
-class Eagle3Qwen3ForCausalLM(Qwen3ForCausalLM):
+class Eagle3Qwen3ForCausalLM(
+    LocalArgmaxMixin,
+    nn.Module,
+    SupportsLoRA,
+    SupportsEagle,
+    SupportsEagle3,
+    SupportsQuant,
+):
+    hf_to_vllm_mapper = Qwen3ForCausalLM.hf_to_vllm_mapper
+    packed_modules_mapping = Qwen3ForCausalLM.packed_modules_mapping
+    embedding_modules = Qwen3ForCausalLM.embedding_modules
+
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         nn.Module.__init__(self)
         speculative_config = vllm_config.speculative_config
@@ -331,7 +349,7 @@ class Eagle3Qwen3ForCausalLM(Qwen3ForCausalLM):
     ) -> torch.Tensor:
         return self.model.embed_input_ids(input_ids)
 
-    def forward(  # type: ignore[override]
+    def forward(
         self,
         input_ids: torch.Tensor,
         positions: torch.Tensor,
@@ -339,6 +357,9 @@ class Eagle3Qwen3ForCausalLM(Qwen3ForCausalLM):
         inputs_embeds: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         return self.model(input_ids, positions, hidden_states, inputs_embeds)
+
+    def compute_logits_local(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        return self.logits_processor(self.lm_head, hidden_states, skip_gather=True)
 
     def compute_logits(
         self,

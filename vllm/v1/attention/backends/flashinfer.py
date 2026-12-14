@@ -2431,7 +2431,7 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
             self._plan_copied.record()
         return attn_metadata
 
-    def update_draft_decode_metadata(self, _metadata: FlashInferMetadata) -> None:
+    def update_draft_decode_metadata(self, metadata: FlashInferMetadata) -> None:
         pass
 
 

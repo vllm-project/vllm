@@ -63,7 +63,7 @@ from .utils import (
     maybe_prefix,
 )
 from .whisper import (
-    WhisperEncoder,
+    WhisperEncoderBase,
     WhisperEncoderLayer,
     _create_fake_bias_for_k_proj,
 )
@@ -544,8 +544,8 @@ class UltravoxTransformerProjector(nn.Module):
         return _load_whisper_layer_weights(self, weights)
 
 
-class UltravoxWhisperEncoder(WhisperEncoder):
-    """Ultravox's `ModifiedWhisperEncoder` on top of vLLM's `WhisperEncoder`.
+class UltravoxWhisperEncoder(WhisperEncoderBase):
+    """Whisper-based encoder with Ultravox's per-chunk audio lengths.
 
     Like the original (a modified HF whisper encoder,
     see https://github.com/huggingface/transformers/issues/25744), it accepts
@@ -570,7 +570,7 @@ class UltravoxWhisperEncoder(WhisperEncoder):
         return (input_lengths - 1) // 2 + 1
 
     # Ultravox requires chunk lengths in addition to Whisper's input features.
-    def forward(  # type: ignore[override]
+    def forward(
         self,
         input_features: torch.Tensor,
         audio_lens: torch.Tensor,

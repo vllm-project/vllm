@@ -23,6 +23,7 @@ from vllm.model_executor.layers.fused_moe.prepare_finalize.no_dp_ep import (
 )
 from vllm.model_executor.layers.fused_moe.runner.moe_runner import (
     MoERunner,
+    NativeMoERouting,
     _layer_name_type,
     _resolve_layer_name,
     get_layer_from_name,
@@ -37,7 +38,7 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 
-class ROCmLatentMoERunner(MoERunner):
+class ROCmLatentMoERunner(MoERunner[NativeMoERouting]):
     """MoE runner for latent MoE with a replicated routed up-projection.
 
     Mirrors CUDA's LatentMoERunner, but currently only the up projection
@@ -128,7 +129,7 @@ class ROCmLatentMoERunner(MoERunner):
             shared_output, trunc_size, output_is_reduced=False
         )
 
-    def forward(
+    def _forward_latent(
         self,
         hidden_states: torch.Tensor,
         router_logits: torch.Tensor,
@@ -139,9 +140,11 @@ class ROCmLatentMoERunner(MoERunner):
             return self._fused_forward(
                 hidden_states, router_logits, input_ids, shared_experts_input
             )
-        return super().forward(
+        return super()._forward_native(
             hidden_states, router_logits, input_ids, shared_experts_input
         )
+
+    _forward_dispatch = _forward_latent
 
     def _fused_forward(
         self,

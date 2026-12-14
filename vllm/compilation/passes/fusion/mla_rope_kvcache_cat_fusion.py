@@ -5,8 +5,8 @@ from torch._higher_order_ops.auto_functionalize import auto_functionalized
 
 import vllm._custom_ops as ops
 from vllm.config import VllmConfig, get_layers_from_vllm_config
-from vllm.model_executor.layers.attention import MLAAttention
 from vllm.model_executor.layers.attention.attention import get_attention_context
+from vllm.model_executor.layers.attention.mla_attention import MLAAttentionBase
 from vllm.model_executor.layers.rotary_embedding import RotaryEmbedding
 from vllm.utils.torch_utils import (
     _USE_LAYERNAME,
@@ -79,7 +79,7 @@ class MLARoPEKVCacheCatPattern(VllmPatternReplacement):
 
     def __init__(
         self,
-        layer: MLAAttention,
+        layer: MLAAttentionBase,
         is_neox: bool,
         use_flashinfer: bool = False,
         use_deepseek_scaling: bool = False,
@@ -244,7 +244,7 @@ class MLARoPEKVCacheCatFusionPass(VllmFusionPatternMatcherPass):
     def __init__(self, config: VllmConfig) -> None:
         super().__init__(config, "mla_rope_kv_cache_fusion_pass")
 
-        attn_layers = get_layers_from_vllm_config(config, MLAAttention)
+        attn_layers = get_layers_from_vllm_config(config, MLAAttentionBase)
 
         for _, layer in attn_layers.items():
             for is_neox in [False, True]:

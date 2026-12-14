@@ -42,13 +42,13 @@ class XPUW8A8Fp8LinearKernel(Fp8LinearKernel):
         return True, None
 
     @classmethod
-    def can_implement(cls, c: Fp8LinearLayerConfig) -> tuple[bool, str | None]:
-        if c.weight_quant_key not in cls._SUPPORTED_WEIGHT_QUANT_KEYS:
+    def can_implement(cls, config: Fp8LinearLayerConfig) -> tuple[bool, str | None]:
+        if config.weight_quant_key not in cls._SUPPORTED_WEIGHT_QUANT_KEYS:
             return (
                 False,
                 "XPUW8A8Fp8Linear only support per-channel and per-tensor quantization",
             )
-        if c.activation_quant_key not in cls._SUPPORTED_ACT_QUANT_KEYS:
+        if config.activation_quant_key not in cls._SUPPORTED_ACT_QUANT_KEYS:
             return (
                 False,
                 (
@@ -56,9 +56,12 @@ class XPUW8A8Fp8LinearKernel(Fp8LinearKernel):
                     "quantization"
                 ),
             )
-        if c.weight_quant_key.dtype not in {torch.float8_e5m2, torch.float8_e4m3fn}:
+        if config.weight_quant_key.dtype not in {
+            torch.float8_e5m2,
+            torch.float8_e4m3fn,
+        }:
             return False, "XPUW8A8Fp8Linear only support FP8 weight dtype"
-        if c.activation_quant_key.dtype not in {
+        if config.activation_quant_key.dtype not in {
             torch.float8_e5m2,
             torch.float8_e4m3fn,
         }:
@@ -146,8 +149,8 @@ class XPUW8A16Fp8LinearKernel(Fp8LinearKernel):
         return _is_xpu_woq_supported("XPUW8A16Fp8Linear")
 
     @classmethod
-    def can_implement(cls, c: Fp8LinearLayerConfig) -> tuple[bool, str | None]:
-        if c.weight_quant_key not in {kFp8StaticChannelSym, kFp8StaticTensorSym}:
+    def can_implement(cls, config: Fp8LinearLayerConfig) -> tuple[bool, str | None]:
+        if config.weight_quant_key not in {kFp8StaticChannelSym, kFp8StaticTensorSym}:
             return (
                 False,
                 (
@@ -155,7 +158,10 @@ class XPUW8A16Fp8LinearKernel(Fp8LinearKernel):
                     "quantization"
                 ),
             )
-        if c.weight_quant_key.dtype not in {torch.float8_e5m2, torch.float8_e4m3fn}:
+        if config.weight_quant_key.dtype not in {
+            torch.float8_e5m2,
+            torch.float8_e4m3fn,
+        }:
             return False, "XPUW8A16Fp8Linear only support FP8 weight dtype"
         return True, None
 

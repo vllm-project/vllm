@@ -299,18 +299,18 @@ class Executor(ABC):
     @overload
     def sample_tokens(
         self, grammar_output: GrammarOutput | None, non_block: Literal[False] = False
-    ) -> ModelRunnerOutput:
+    ) -> ModelRunnerOutput | None:
         pass
 
     @overload
     def sample_tokens(
         self, grammar_output: GrammarOutput | None, non_block: Literal[True] = True
-    ) -> Future[ModelRunnerOutput]:
+    ) -> Future[ModelRunnerOutput | None]:
         pass
 
     def sample_tokens(
         self, grammar_output: GrammarOutput | None, non_block: bool = False
-    ) -> ModelRunnerOutput | Future[ModelRunnerOutput]:
+    ) -> ModelRunnerOutput | None | Future[ModelRunnerOutput | None]:
         output = self.collective_rpc(  # type: ignore[call-overload]
             "sample_tokens", args=(grammar_output,), non_block=non_block
         )

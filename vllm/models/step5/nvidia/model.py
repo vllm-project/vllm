@@ -658,9 +658,9 @@ class Step5FusedQKVIndexerLinear(QKVParallelLinear):
 
     def forward(  # type: ignore[override]
         self,
-        hidden_states: torch.Tensor,
+        input_: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        combined = torch.nn.functional.linear(hidden_states, self.weight)
+        combined = torch.nn.functional.linear(input_, self.weight)
         return combined[..., : self.qkv_size], combined[..., self.qkv_size :]
 
     def split_indexer(

@@ -221,7 +221,7 @@ class Fp8PerTensorOnlineLinearMethod(OnlineLinearBase):
         self.weight_quant_key = kFp8StaticTensorSym
 
     @property
-    def supports_pre_processed_weights(self) -> bool:  # type: ignore[override]
+    def supports_pre_processed_weights(self) -> bool:
         return self.requantization_source is None and isinstance(
             getattr(self, "fp8_linear", None), CutlassFp8LinearKernel
         )
@@ -336,7 +336,7 @@ class Fp8PerBlockOnlineLinearMethod(OnlineLinearBase):
         )
 
     @property
-    def supports_pre_processed_weights(self) -> bool:  # type: ignore[override]
+    def supports_pre_processed_weights(self) -> bool:
         return self.requantization_source is None and isinstance(
             getattr(self, "fp8_linear", None), CutlassFp8BlockLinearKernel
         )
@@ -457,7 +457,7 @@ class Fp8PtpcOnlineLinearMethod(OnlineLinearBase):
         return key
 
     @property
-    def supports_pre_processed_weights(self) -> bool:  # type: ignore[override]
+    def supports_pre_processed_weights(self) -> bool:
         return self.requantization_source is None and isinstance(
             getattr(self, "fp8_linear", None), CutlassFp8LinearKernel
         )

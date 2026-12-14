@@ -99,10 +99,10 @@ class FlashInferWarmupCache(WarmupCache):
             gc.collect()
             torch.accelerator.empty_cache()
 
-    def request_params(self, runner: "GPUModelRunner") -> dict[str, Any]:
+    def request_params(self, ctx: "GPUModelRunner") -> dict[str, Any]:
         return {
-            "config_hash": flashinfer_autotune_cache_hash(runner),
-            "dp_rank": runner.vllm_config.parallel_config.data_parallel_rank,
+            "config_hash": flashinfer_autotune_cache_hash(ctx),
+            "dp_rank": ctx.vllm_config.parallel_config.data_parallel_rank,
             "rank": get_world_group().rank_in_group,
         }
 
@@ -197,8 +197,8 @@ class FlashInferWarmupCache(WarmupCache):
             raise ValueError(f"autotune table environment mismatch: {details}")
         return payload
 
-    def install(self, runner: "GPUModelRunner", payload: dict[str, Any]) -> None:
+    def install(self, ctx: "GPUModelRunner", payload: dict[str, Any]) -> None:
         (data,) = payload.values()
-        key, _ = self._runner_key(runner)
+        key, _ = self._runner_key(ctx)
         self.store_sources[0].put(key, json.dumps(data).encode())
         logger.info("Installed remote FlashInfer autotune table: %s", key)

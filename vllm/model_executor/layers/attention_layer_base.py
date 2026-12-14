@@ -3,15 +3,23 @@
 """Base class for attention-like layers."""
 
 from abc import ABC, abstractmethod
+from typing import Generic
 
 import torch
+from typing_extensions import TypeVar
 
 from vllm.config import VllmConfig
-from vllm.v1.attention.backend import AttentionBackend, AttentionImpl
+from vllm.v1.attention.backend import (
+    AttentionBackend,
+    AttentionImpl,
+    AttentionImplBase,
+)
 from vllm.v1.kv_cache_interface import KVCacheLayerConfig
 
+_ImplT = TypeVar("_ImplT", bound=AttentionImplBase, default=AttentionImpl)
 
-class AttentionLayerBase(ABC):
+
+class AttentionLayerBase(ABC, Generic[_ImplT]):
     """Base class for attention-like layers (Attention, Mamba, etc.)
     that support the v1 engine.
 
@@ -19,7 +27,7 @@ class AttentionLayerBase(ABC):
     from different layer types.
     """
 
-    impl: "AttentionImpl"
+    impl: _ImplT
     supports_dcp: bool = True
     # Set by the speculator on its draft model's layers.
     is_draft_layer: bool = False

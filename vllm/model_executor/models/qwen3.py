@@ -228,7 +228,9 @@ class Qwen3Attention(nn.Module):
         return output
 
 
-class Qwen3DecoderLayer(nn.Module):
+class _Qwen3DecoderLayerBase(nn.Module):
+    """Shared parameter initialization for Qwen3 and its EAGLE3 draft."""
+
     def __init__(
         self,
         config: Qwen3Config,
@@ -280,6 +282,8 @@ class Qwen3DecoderLayer(nn.Module):
             config.hidden_size, eps=config.rms_norm_eps
         )
 
+
+class Qwen3DecoderLayer(_Qwen3DecoderLayerBase):
     def forward(
         self,
         positions: torch.Tensor,

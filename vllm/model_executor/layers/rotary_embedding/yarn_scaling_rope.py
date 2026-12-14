@@ -48,18 +48,18 @@ class YaRNScalingRotaryEmbedding(RotaryEmbedding):
             head_size, rotary_dim, max_position_embeddings, base, is_neox_style, dtype
         )
 
-    def _compute_inv_freq(self, scaling_factor: float) -> torch.Tensor:
-        pos_freqs = self.base ** (
+    def _compute_inv_freq(self, base: float) -> torch.Tensor:
+        pos_freqs = base ** (
             torch.arange(0, self.rotary_dim, 2, dtype=torch.float) / self.rotary_dim
         )
         inv_freq_extrapolation = 1.0 / pos_freqs
-        inv_freq_interpolation = 1.0 / (scaling_factor * pos_freqs)
+        inv_freq_interpolation = 1.0 / (self.scaling_factor * pos_freqs)
 
         low, high = yarn_find_correction_range(
             self.beta_fast,
             self.beta_slow,
             self.rotary_dim,
-            self.base,
+            base,
             self.max_position_embeddings,
             self.truncate,
         )
@@ -74,7 +74,7 @@ class YaRNScalingRotaryEmbedding(RotaryEmbedding):
         return inv_freq
 
     def _compute_cos_sin_cache(self) -> torch.Tensor:
-        inv_freq = self._compute_inv_freq(self.scaling_factor)
+        inv_freq = self._compute_inv_freq(self.base)
         t = torch.arange(
             self.max_position_embeddings * self.scaling_factor, dtype=torch.float32
         )

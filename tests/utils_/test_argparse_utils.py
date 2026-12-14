@@ -167,6 +167,18 @@ def test_cli_override_to_config(parser_with_config, cli_config_file):
     assert args.port == 666
 
 
+def test_iterable_cli_args_override_config(parser_with_config, cli_config_file):
+    argv = iter(
+        ("serve", "mymodel", "--config", cli_config_file, "--tensor-parallel-size", "3")
+    )
+
+    args = parser_with_config.parse_args(args=argv)
+
+    assert args.model_tag == "mymodel"
+    assert args.tensor_parallel_size == 3
+    assert args.port == 12312
+
+
 def test_config_args(parser_with_config, cli_config_file):
     args = parser_with_config.parse_args(
         ["serve", "mymodel", "--config", cli_config_file]

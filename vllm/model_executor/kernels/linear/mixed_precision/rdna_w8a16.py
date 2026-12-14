@@ -315,29 +315,29 @@ class RDNAW8A16LinearKernel(MPLinearKernel):
         return 0
 
     @classmethod
-    def can_implement(cls, c: MPLinearLayerConfig) -> tuple[bool, str | None]:
+    def can_implement(cls, config: MPLinearLayerConfig) -> tuple[bool, str | None]:
         if not _on_gfx1x():
             return False, "RDNAW8A16LinearKernel only targets ROCm gfx11/gfx12"
-        if c.weight_type != scalar_types.uint8b128:
+        if config.weight_type != scalar_types.uint8b128:
             return (
                 False,
-                f"Quant type {c.weight_type} not supported; supported: uint8b128",
+                f"Quant type {config.weight_type} not supported; supported: uint8b128",
             )
-        if c.zero_points:
+        if config.zero_points:
             return False, "zero points are not supported"
-        if c.act_type not in (torch.float16, torch.bfloat16):
+        if config.act_type not in (torch.float16, torch.bfloat16):
             return False, "requires float16 or bfloat16 activations"
-        if c.group_size not in SUPPORTED_GROUP_SIZES:
+        if config.group_size not in SUPPORTED_GROUP_SIZES:
             return (
                 False,
                 (
-                    f"Group size {c.group_size} not supported; supported: "
+                    f"Group size {config.group_size} not supported; supported: "
                     f"{SUPPORTED_GROUP_SIZES}"
                 ),
             )
-        K, N = c.partition_weight_shape
-        if c.group_size > 0 and K % c.group_size:
-            return False, f"K={K} must be divisible by group_size={c.group_size}"
+        K, N = config.partition_weight_shape
+        if config.group_size > 0 and K % config.group_size:
+            return False, f"K={K} must be divisible by group_size={config.group_size}"
         if N % _N_ALIGN:
             return False, f"N={N} must be divisible by {_N_ALIGN}"
         return True, None

@@ -1060,7 +1060,7 @@ class FlashInferMLASparseImpl(SparseMLACommonImpl[FlashInferMLASparseMetadata]):
         q: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
         kv_cache: torch.Tensor,
         topk_indices: torch.Tensor,
-        seq_lens: torch.Tensor,
+        valid_counts: torch.Tensor,
         *,
         layer: AttentionLayer,
         block_size: int,
@@ -1075,7 +1075,7 @@ class FlashInferMLASparseImpl(SparseMLACommonImpl[FlashInferMLASparseMetadata]):
 
         if self.use_prims_ts:
             return self._forward_prims_ts(
-                q, kv_cache, topk_indices, seq_lens, layer, block_size
+                q, kv_cache, topk_indices, valid_counts, layer, block_size
             )
 
         self._prepare_mqa_kernel(layer, q.device)
@@ -1109,8 +1109,8 @@ class FlashInferMLASparseImpl(SparseMLACommonImpl[FlashInferMLASparseMetadata]):
         # page_table width = topk buffer width, which kpool widens past
         # index_topk (topk_tokens) and rounds up to a multiple of 128. The
         # kernel treats sparse_mla_top_k as the page-table *capacity* and bounds
-        # the active per-query length by ``seq_lens`` (the compacted valid
-        # count), so the -1 padding slots past seq_lens are never attended to.
+        # the active per-query length by ``valid_counts`` (the compacted valid
+        # count), so the -1 padding slots past valid_counts are never attended to.
         # Use the actual buffer width instead of the fixed topk_tokens, which
         # mismatches the page_table when index_kpool > 1.
         sparse_topk_capacity = topk_indices.shape[1]
@@ -1122,9 +1122,9 @@ class FlashInferMLASparseImpl(SparseMLACommonImpl[FlashInferMLASparseMetadata]):
         if self.is_nope_mla:
             # Resident TP queries have nonempty selections. Preserve empty-query
             # handling for DCP's local selections and host-backed HiSparse.
-            topk_lens = seq_lens
+            topk_lens = valid_counts
             if needs_empty_query_guard:
-                topk_lens = prepare_sparse_mla_safe_lengths(topk_indices, seq_lens)
+                topk_lens = prepare_sparse_mla_safe_lengths(topk_indices, valid_counts)
 
         num_tokens = q.shape[0]
         out = q.new_empty(
@@ -1152,7 +1152,7 @@ class FlashInferMLASparseImpl(SparseMLACommonImpl[FlashInferMLASparseMetadata]):
                 kv_lora_rank=self.kv_lora_rank,
                 qk_rope_head_dim=self.qk_rope_head_dim,
                 block_tables=block_tables[start:end],
-                seq_lens=seq_lens[start:end],
+                seq_lens=valid_counts[start:end],
                 max_seq_len=sparse_topk_capacity,
                 out=out[start:end].unsqueeze(1),
                 bmm1_scale=self.bmm1_scale,
@@ -1165,12 +1165,12 @@ class FlashInferMLASparseImpl(SparseMLACommonImpl[FlashInferMLASparseMetadata]):
         if lse is not None:
             lse = lse[:, :num_heads]
         if self.is_nope_mla and needs_empty_query_guard:
-            empty_queries = seq_lens == 0
+            empty_queries = valid_counts == 0
             if lse is not None:
                 # DCP combine already suppresses outputs with zero LSE weight.
                 lse.masked_fill_(empty_queries[:, None], float("-inf"))
             else:
                 out.masked_fill_(empty_queries[:, None, None], 0.0)
         elif lse is not None:
-            _finish_dcp_partials(out, lse, seq_lens)
+            _finish_dcp_partials(out, lse, valid_counts)
         return out, lse

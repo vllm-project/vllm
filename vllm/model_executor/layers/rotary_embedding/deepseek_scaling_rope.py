@@ -70,8 +70,8 @@ class DeepseekScalingRotaryEmbedding(RotaryEmbeddingBase):
             init_cache=init_cache,
         )
 
-    def _compute_inv_freq(self, scaling_factor: float) -> torch.Tensor:
-        pos_freqs = self.base ** (
+    def _compute_inv_freq(self, base: float) -> torch.Tensor:
+        pos_freqs = base ** (
             torch.arange(
                 0,
                 self.rotary_dim,
@@ -81,13 +81,13 @@ class DeepseekScalingRotaryEmbedding(RotaryEmbeddingBase):
             / self.rotary_dim
         )
         inv_freq_extrapolation = 1.0 / pos_freqs
-        inv_freq_interpolation = 1.0 / (scaling_factor * pos_freqs)
+        inv_freq_interpolation = 1.0 / (self.scaling_factor * pos_freqs)
 
         low, high = yarn_find_correction_range(
             self.beta_fast,
             self.beta_slow,
             self.rotary_dim,
-            self.base,
+            base,
             self.max_position_embeddings,
         )
         # Get n-d rotational scaling corrected for extrapolation
@@ -101,7 +101,7 @@ class DeepseekScalingRotaryEmbedding(RotaryEmbeddingBase):
         return inv_freq
 
     def _compute_cos_sin_cache(self) -> torch.Tensor:
-        inv_freq = self._compute_inv_freq(self.scaling_factor)
+        inv_freq = self._compute_inv_freq(self.base)
         t = torch.arange(
             self.max_position_embeddings * self.scaling_factor,
             dtype=torch.float32,
@@ -242,7 +242,7 @@ class DeepseekV4ScalingRotaryEmbedding(DeepseekScalingRotaryEmbedding):
         self.register_buffer("cos_sin_cache", cache_fp32, persistent=False)
 
     def _compute_cos_sin_cache(self) -> torch.Tensor:
-        inv_freq = self._compute_inv_freq(self.scaling_factor)
+        inv_freq = self._compute_inv_freq(self.base)
         t = torch.arange(
             self.max_position_embeddings * self.scaling_factor,
             device=inv_freq.device,

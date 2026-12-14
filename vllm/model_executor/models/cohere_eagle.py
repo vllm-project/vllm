@@ -16,9 +16,9 @@ from vllm.model_executor.layers.quantization.base_config import QuantizationConf
 from vllm.model_executor.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from vllm.model_executor.models.commandr import (
     CohereDecoderLayer,
-    CohereForCausalLM,
     LayerNorm,
     RMSNorm,
+    _CohereForCausalLMBase,
     select_norm_impl,
 )
 
@@ -140,7 +140,7 @@ class CohereEagleModel(nn.Module):
         return hidden_states, hidden_states
 
 
-class EagleCohereForCausalLM(CohereForCausalLM):
+class EagleCohereForCausalLM(_CohereForCausalLMBase):
     # Flags checked by the speculative proposer to decide whether to share
     # embed_tokens / lm_head with the target model. Cohere EAGLE checkpoints
     # use tied embeddings so these weights are absent from the draft file.
@@ -170,7 +170,7 @@ class EagleCohereForCausalLM(CohereForCausalLM):
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.model.embed_input_ids(input_ids)
 
-    def forward(  # type: ignore[override]
+    def forward(
         self,
         input_ids: torch.Tensor,
         positions: torch.Tensor,

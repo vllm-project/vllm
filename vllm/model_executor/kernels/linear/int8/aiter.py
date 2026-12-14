@@ -47,14 +47,14 @@ class AiterInt8LinearKernel(Int8LinearKernel):
         return True, None
 
     @classmethod
-    def can_implement(cls, c: Int8LinearLayerConfig) -> tuple[bool, str | None]:
-        if not c.input_symmetric:
+    def can_implement(cls, config: Int8LinearLayerConfig) -> tuple[bool, str | None]:
+        if not config.input_symmetric:
             return False, "supports symmetric quantization only."
         # AITER actually supports only per-token-per-channel GEMM.
         # Fused per-tensor weight scales become per-channel after loading
         # (see `prepare_int8_scaled_mm_weights`).
-        weight_per_channel = c.is_channelwise or c.is_fused_module
-        if c.is_static_input_scheme or not weight_per_channel:
+        weight_per_channel = config.is_channelwise or config.is_fused_module
+        if config.is_static_input_scheme or not weight_per_channel:
             return (
                 False,
                 "supports only per-token activations with per-channel weights.",
