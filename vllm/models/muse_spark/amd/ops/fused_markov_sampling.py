@@ -52,13 +52,14 @@ from a row with a NaN logit (its draft log-sum-exp is NaN), so the drafted token
 of such a row cannot change the output.
 
 When verification reads only this TP rank's vocabulary columns
-(`DraftLogitsCache.vocab_shard`, set by vocab-sharded verification) and the
+(the speculator's `vocab_shard`, set by vocab-sharded verification) and the
 draft's lm_head splits the vocabulary the same way, each rank runs the steps on
 its own columns: its shard of the base logits (no gather), the bias GEMM on its
 rows of the replicated Markov head, and the round kernel over its columns,
-caching only those. The Gumbel noise is keyed by the global token id and the
-winner is the maximum (score, ~id) key, so one all-gather per step of each
-rank's winning key gives every rank the token of the full-vocabulary step.
+caching only those (greedy drafts cache none). The Gumbel noise is keyed by the
+global token id and the winner is the maximum (score, ~id) key, so one
+all-gather per step of each rank's winning key gives every rank the token of the
+full-vocabulary step.
 
 The scratch buffers are allocated once for `max_num_reqs` rows, so the launches
 are CUDA-graph safe; the ticket counters and slots are reset by the last program
@@ -274,12 +275,14 @@ def _markov_merge_kernel(
     vocab,
     RANK: tl.constexpr,
     TP_SIZE: tl.constexpr,
+    TP_PADDED: tl.constexpr,
     WRITE_EMB: tl.constexpr,
 ):
     """The row's token from the ranks' (score, ~id) winners: the highest key,
     as the full-vocabulary step's atomic max over all blocks keeps."""
     r = tl.program_id(0)
-    keys = tl.load(gathered_ptr + tl.arange(0, TP_SIZE) * rows + r)
+    ranks = tl.arange(0, TP_PADDED)
+    keys = tl.load(gathered_ptr + ranks * rows + r, mask=ranks < TP_SIZE, other=0)
     win = tl.max(keys, axis=0)
     tok = (0xFFFFFFFF - (win & 0xFFFFFFFF)).to(tl.int64)
     tok = tl.minimum(tl.maximum(tok, 0), vocab - 1)
@@ -349,23 +352,22 @@ class MuseSparkFusedMarkov:
     def why_not_sharded(self, spec) -> str | None:
         """Why the steps run on the full vocabulary rather than on the columns
         that verification reads on this rank."""
-        cache = spec.draft_logits
-        if cache is None or cache.vocab_shard is None:
+        shard = spec.vocab_shard
+        if shard is None:
             return "verification reads full rows"
-        if cache.row_mapping is not None:
+        cache = spec.draft_logits
+        if cache is not None and cache.row_mapping is not None:
             return "batch-sharded draft logits"
-        if spec.use_fp64_gumbel:
+        if cache is not None and spec.use_fp64_gumbel:
             return "fp64 Gumbel noise"
         tp_size = get_tensor_model_parallel_world_size()
-        if tp_size & (tp_size - 1):
-            return f"TP size {tp_size}"
         lm_head: Any = getattr(self.model, "lm_head", None)
         if getattr(lm_head, "tp_size", 1) != tp_size:
             return "the draft lm_head is not vocabulary-parallel"
         # Rank-invariant, so that every rank takes the per-step all-gather.
         if (
-            lm_head.num_embeddings_per_partition != cache.vocab_shard[2]
-            or lm_head.org_vocab_size != cache.values.shape[-1]
+            lm_head.num_embeddings_per_partition != shard[2]
+            or (cache is not None and lm_head.org_vocab_size != cache.values.shape[-1])
             or lm_head.org_vocab_size != getattr(self.model, "target_vocab_size", None)
             or lm_head.num_added_embeddings
         ):
@@ -399,9 +401,10 @@ class MuseSparkFusedMarkov:
                 )
                 shard_reason = self.why_not_sharded(spec)
                 if shard_reason is None:
-                    start, end, width = spec.draft_logits.vocab_shard
+                    start, end, width = spec.vocab_shard
                     self.set_shard(start, end, width)
-                    spec.draft_logits.vocab_shard_only = True
+                    if has_cache:
+                        spec.draft_logits.vocab_shard_only = True
                     mode += f", vocabulary columns [{start}, {end}) on this rank"
                 elif self._fallback is not None:
                     # With a fallback, these launches draft only on shards.
@@ -488,6 +491,7 @@ class MuseSparkFusedMarkov:
             blk_max, blk_arg = self._fp64_scratch
         markov_embed = model.markov_embed(prev)
         w2_local = self._w2_local
+        tp_size = get_tensor_model_parallel_world_size() if w2_local is not None else 1
         for i in range(n_spec):
             if w2_local is not None:
                 bias = model.logits_processor(w2_local, markov_embed, skip_gather=True)
@@ -555,7 +559,8 @@ class MuseSparkFusedMarkov:
                     i,
                     model.model.markov_head.markov_w2.org_vocab_size,
                     RANK=rank,
-                    TP_SIZE=get_tensor_model_parallel_world_size(),
+                    TP_SIZE=tp_size,
+                    TP_PADDED=triton.next_power_of_2(tp_size),
                     WRITE_EMB=i + 1 < n_spec,
                     num_warps=1,
                 )

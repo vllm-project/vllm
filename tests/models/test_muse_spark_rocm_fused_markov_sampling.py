@@ -485,8 +485,10 @@ def test_fused_markov_hook_drafts_what_the_stock_loop_drafts(monkeypatch, state)
 def _sharded_ranks(spec: DSparkSpeculator, num_reqs: int, tp_size: int, width: int):
     """The fused steps as `tp_size` vocab-sharded ranks on one device (one
     thread a rank, the all-gather a barrier-synchronized concatenation), then
-    `gather_draft_logits` of the step's rows. Returns each rank's (tokens,
-    cache values after the steps, cache values after the gather)."""
+    `gather_draft_logits` of the step's rows. Each rank's draft has a
+    vocabulary-parallel lm_head and no full-vocabulary logits. Returns each
+    rank's (tokens, cache values after the steps, cache values after the
+    gather), without a cache (greedy drafts) (tokens, None, None)."""
     import copy
     import threading
 
@@ -513,16 +515,26 @@ def _sharded_ranks(spec: DSparkSpeculator, num_reqs: int, tp_size: int, width: i
             start, end = rank * width, min(VOCAB, (rank + 1) * width)
             rank_spec = copy.copy(spec)
             rank_spec.draft_tokens = torch.full_like(spec.draft_tokens, -1)
-            rank_spec.draft_logits = DraftLogitsCache(
-                MAX_REQS,
-                N_SPEC,
-                VOCAB,
-                dtype=torch.bfloat16,
-                fill=0.0,
-                device=spec.draft_tokens.device,
-            )
-            rank_spec.draft_logits.vocab_shard = (start, end, width)
+            # As VocabShardedVerifier.create sets them.
+            rank_spec.vocab_shard = (start, end, width)
+            if spec.draft_logits is not None:
+                rank_spec.draft_logits = DraftLogitsCache(
+                    MAX_REQS,
+                    N_SPEC,
+                    VOCAB,
+                    dtype=torch.bfloat16,
+                    fill=0.0,
+                    device=spec.draft_tokens.device,
+                )
+                rank_spec.draft_logits.vocab_shard = (start, end, width)
             model = copy.copy(spec.model)
+            model.lm_head = SimpleNamespace(
+                tp_size=tp_size,
+                num_embeddings_per_partition=width,
+                org_vocab_size=VOCAB,
+                num_added_embeddings=0,
+            )
+            model.target_vocab_size = VOCAB
 
             def local_logits(hidden: torch.Tensor) -> torch.Tensor:
                 full = spec.model.compute_draft_logits(hidden)
@@ -530,12 +542,18 @@ def _sharded_ranks(spec: DSparkSpeculator, num_reqs: int, tp_size: int, width: i
                 out[:, : end - start] = full[:, start:end]
                 return out
 
+            def full_logits(hidden: torch.Tensor) -> torch.Tensor:
+                raise AssertionError("a vocab-sharded rank drafted on full rows")
+
             model.compute_draft_logits_local = local_logits
-            fused = fms.MuseSparkFusedMarkov(model)
-            fused._checked = True
-            fused.set_shard(start, end, width)
-            assert fused.sample(rank_spec, num_reqs, _hidden(spec))
+            model.compute_draft_logits = full_logits
+            assert fms.MuseSparkFusedMarkov(model).sample(
+                rank_spec, num_reqs, _hidden(spec)
+            )
             torch.accelerator.synchronize()
+            if spec.draft_logits is None:
+                results[rank] = (rank_spec.draft_tokens[:num_reqs].clone(), None, None)
+                return
             cache = rank_spec.draft_logits
             steps = cache.values.clone()
             rows = spec.sample_idx_mapping[: num_reqs * N_SPEC : N_SPEC]
@@ -564,8 +582,12 @@ def _sharded_ranks(spec: DSparkSpeculator, num_reqs: int, tp_size: int, width: i
     return results
 
 
+# The lm_head's shard widths at padding 16 (vocab_parallel_embedding).
+SHARD_WIDTHS = [(2, 2064), (3, 1376), (4, 1040), (8, 528)]
+
+
 @_rocm_only
-@pytest.mark.parametrize("tp_size, width", [(2, 2064), (4, 1040), (8, 528)])
+@pytest.mark.parametrize("tp_size, width", SHARD_WIDTHS)
 @pytest.mark.parametrize("temp", [0.0, 0.7, 1.0])
 @pytest.mark.parametrize("num_reqs", [1, MAX_REQS])
 def test_vocab_sharded_steps_draw_the_full_vocabulary_tokens(
@@ -597,6 +619,27 @@ def test_vocab_sharded_steps_draw_the_full_vocabulary_tokens(
         outside[start:end] = False
         assert not steps[..., outside].any(), rank
         _assert_within_one_ulp(gathered[slots], ref_cache)
+
+
+@_rocm_only
+@pytest.mark.parametrize("tp_size, width", SHARD_WIDTHS)
+@pytest.mark.parametrize("num_reqs", [1, MAX_REQS])
+def test_vocab_sharded_greedy_drafts_are_the_full_vocabulary_drafts(
+    tp_size, width, num_reqs
+):
+    """Greedy drafts (no draft logits cache) also run on the vocabulary shards
+    and draw the full-vocabulary steps' tokens on every rank."""
+    spec = _speculator(
+        torch.device("cuda"), 1.0, seed=17 + num_reqs + tp_size, greedy=True
+    )
+    assert spec.draft_logits is None
+    assert _fused(spec).sample(spec, num_reqs, _hidden(spec))
+    torch.accelerator.synchronize()
+    ref_tokens = spec.draft_tokens[:num_reqs].clone()
+    for rank, (tokens, _, _) in enumerate(
+        _sharded_ranks(spec, num_reqs, tp_size, width)
+    ):
+        assert torch.equal(tokens, ref_tokens), rank
 
 
 class _MonokernelHook:

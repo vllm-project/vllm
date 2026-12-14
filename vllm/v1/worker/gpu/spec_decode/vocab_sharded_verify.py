@@ -60,6 +60,7 @@ from vllm.v1.worker.gpu.spec_decode.rejection_sampler_utils import (
     _compute_max_and_sumexp,
     _is_bonus_logit,
 )
+from vllm.v1.worker.gpu.spec_decode.speculator import BaseSpeculator
 
 logger = init_logger(__name__)
 
@@ -824,7 +825,7 @@ class VocabShardedVerifier:
         model: torch.nn.Module,
         sampler: Sampler,
         rejection_sampler: object,
-        speculator: object,
+        speculator: BaseSpeculator | None,
         hidden_size: int,
         vocab_size: int,
         dtype: torch.dtype,
@@ -868,7 +869,11 @@ class VocabShardedVerifier:
         verifier = cls(
             model, sampler, rejection_sampler, start, end - start, masked_columns
         )
-        draft_logits = getattr(speculator, "draft_logits", None)
+        draft_logits = None
+        if speculator is not None:
+            # A drafter may then draft on these columns only.
+            speculator.vocab_shard = (start, end, width)
+            draft_logits = speculator.draft_logits
         if draft_logits is not None:
             # A drafter may then write only these columns of its rows.
             draft_logits.vocab_shard = (start, end, width)
