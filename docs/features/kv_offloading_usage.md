@@ -144,7 +144,10 @@ An engine can pass `/health` while a P2P tier is still preparing for handoff.
 
 ## Direct Storage Setup
 
-Set `spec_name` to `"FSOffloadingSpec"` to transfer blocks directly between GPU memory and files under `root_dir`. The worker backend is selected by `fs_backend`; the only backend is `gds`, which uses NVIDIA GPUDirect Storage (cuFile) and requires an NVIDIA GPU, `libcufile`, and a GDS-capable filesystem.
+Set `spec_name` to `"FSOffloadingSpec"` to transfer blocks directly between GPU memory and files under `root_dir`. The worker backend is selected by `fs_backend`:
+
+- `gds` (default) calls NVIDIA GPUDirect Storage (cuFile) directly and requires an NVIDIA GPU, `libcufile`, and a GDS-capable filesystem.
+- `nixl` moves blocks through a [NIXL](https://github.com/ai-dynamo/nixl) storage backend, `GDS_MT` by default. It requires the `nixl` package (1.5.0 or newer), and NIXL's GDS backends also need `libcufile`. Both backends read and write the same files.
 
 ```bash
 vllm serve <model> \
@@ -160,6 +163,26 @@ vllm serve <model> \
   }'
 ```
 
+To use NIXL, set `fs_backend` to `nixl` and pass backend parameters unchanged through `nixl_backend_params`, for example:
+
+```json
+"kv_connector_extra_config": {
+  "spec_name": "FSOffloadingSpec",
+  "fs_backend": "nixl",
+  "root_dir": "/mnt/nvme/kv_cache",
+  "nixl_backend": "GDS_MT",
+  "nixl_backend_params": {"thread_count": "32"}
+}
+```
+
+The NIXL backend owns the I/O parallelism: each job is moved by NIXL transfers of up to 32 files, and at most `nixl_max_inflight_files` files are open at once. Notes on NIXL's GDS backends:
+
+- `GDS_MT` runs `thread_count` threads per GPU worker, `hardware_concurrency / 2` unless set; `32` matches the `gds` backend default.
+- On NIXL 1.6 or newer, the same engine is `nixl_backend: "GDS"` with `"mode": "mt"`. NIXL's `GDS` batch mode (cuFile batch API) is refused on older NIXL, which reports failed and short I/O as successful. Each of its transfers takes `ceil(ops / batch_limit)` batches from a pool of `batch_pool_size`, and a file has one op per KV cache tensor and block, so set `batch_pool_size` to at least `nixl_max_inflight_files * ceil(ops_per_file / batch_limit)`.
+- The KV cache is registered with NIXL (and cuFile) once at startup. NIXL 1.5 passes block addresses inside that registration as buffer bases, so cuFile moves them through its bounce buffers, as with the `gds` backend.
+- Unlike the `gds` backend, NIXL leaves cuFile compatibility mode to the cuFile configuration: set `"allow_compat_mode": false` in the file named by `CUFILE_ENV_PATH_JSON` to fail instead of silently falling back to POSIX I/O.
+- The startup probe (store and load of one block under `root_dir`) is skipped with `access_mode: read`, so a misconfigured read-only setup fails at the first load. Sleep mode is not supported with this backend: the KV cache stays registered with NIXL while sleep mode releases its memory.
+
 Files are named by block content hash, so blocks written by an earlier run or by another instance with the same model and parallel configuration are found by an asynchronous on-disk lookup. Set `access_mode` to `read` for an instance that only loads files written elsewhere and never writes; the default, `readwrite`, also stores the blocks it computes. Keys found on disk are remembered in an in-memory LRU index of `fs_index_size` entries so later requests skip the disk lookup; dropping a key from the index does not delete its file.
 
 ## `kv_connector_extra_config` Reference
@@ -170,9 +193,12 @@ Files are named by block content hash, so blocks written by an earlier run or by
 | `cpu_bytes_to_use` | yes | — | both | Total bytes of host memory reserved for the CPU tier across all workers (not per-worker). Not used by `FSOffloadingSpec`. |
 | `fs_index_size` | no | `100000` | direct storage | Number of known file keys `FSOffloadingSpec` remembers in memory. |
 | `root_dir` | yes | — | direct storage | Directory holding the block files for `FSOffloadingSpec`. |
-| `fs_backend` | no | `gds` | direct storage | Worker backend for `FSOffloadingSpec`. The only built-in backend is `gds`. |
+| `fs_backend` | no | `gds` | direct storage | Worker backend for `FSOffloadingSpec`. Built-in backends: `gds`, `nixl`. |
 | `fs_backend_module_path` | no | — | direct storage | Python import path for a custom `FSOffloadingWorker` class named by `fs_backend`. Required only when `fs_backend` is not built-in (advanced). |
 | `gds_max_io_threads` | no | `32` | direct storage | Thread pool size for the `gds` backend's cuFile calls. |
+| `nixl_backend` | no | `GDS_MT` | direct storage | NIXL storage backend (plugin) of the `nixl` backend. It must support local VRAM and FILE transfers. |
+| `nixl_backend_params` | no | `{}` | direct storage | Initialization parameters passed to the NIXL backend, e.g. `thread_count` for `GDS_MT`. |
+| `nixl_max_inflight_files` | no | `256` | direct storage | Maximum number of files whose NIXL transfers run at once in the `nixl` backend (open file descriptors per GPU worker). At least `32`. |
 | `block_size` | no | GPU block size | both | Offloaded block size in tokens; must be a multiple of the GPU block size. Mutually exclusive with `blocks_per_chunk`. |
 | `blocks_per_chunk` | no | `1` | both | Offloaded chunk size in GPU blocks; must be > 0. Alternative to `block_size` for models whose KV cache groups have different block sizes. |
 | `eviction_policy` | no | `lru` | both | Primary tier policy: built-in `lru`/`arc`, or a custom `CachePolicy` name (see [Custom Eviction Policies](#custom-eviction-policies)). |
