@@ -1135,6 +1135,79 @@ def test_qsa_primts_mtp_reuses_compacted_selection(
     )
 
 
+def test_qsa_indexer_build_shares_split_across_cache_groups(monkeypatch) -> None:
+    """The indexer cache groups of a step compute the decode/prefill split once;
+    any change to its inputs, including an in-place change to
+    query_start_loc_cpu, recomputes it."""
+    split_calls = []
+    real_split = qsa_common.split_decodes_and_prefills
+
+    def counting_split(*args, **kwargs):
+        split_calls.append(args)
+        return real_split(*args, **kwargs)
+
+    def fake_build_qsa_metadata(common_attn_metadata, *buffers, **kwargs):
+        return buffers
+
+    monkeypatch.setattr(qsa_common, "split_decodes_and_prefills", counting_split)
+    monkeypatch.setattr(qsa_common, "build_qsa_metadata", fake_build_qsa_metadata)
+    monkeypatch.setattr(QSAIndexerMetadataBuilder, "_split_memo", None, raising=False)
+
+    def new_builder(compress_ratio: int, circular: bool) -> QSAIndexerMetadataBuilder:
+        builder = QSAIndexerMetadataBuilder.__new__(QSAIndexerMetadataBuilder)
+        builder.compress_ratio = compress_ratio
+        builder.reorder_batch_threshold = 3
+        builder.is_circular_buffer = circular
+        builder.kv_cache_spec = SimpleNamespace(block_size=128)
+        builder.storage_block_size = 64
+        builder.request_capacity = 4
+        builder.token_to_req_buffer = torch.empty(16, dtype=torch.int32)
+        builder.slot_mapping_buffer = torch.empty(16, dtype=torch.int64)
+        builder.logical_positions_buffer = torch.empty(16, dtype=torch.int64)
+        builder.visible_blocks_buffer = torch.empty(16, dtype=torch.int32)
+        builder.k_work_metadata_buffer = torch.empty(16, 2, dtype=torch.int32)
+        return builder
+
+    builders = [new_builder(4, False), new_builder(1, True), new_builder(4, False)]
+    # One tensor rewritten in place between steps, as a reused buffer would be.
+    query_start_loc_cpu = torch.zeros(4, dtype=torch.int32)
+    # query lens -> (decodes, prefills, decode tokens, prefill tokens, decode len)
+    steps = [
+        ([3, 3, 10], (2, 1, 6, 10, 3)),
+        ([3, 3, 10], (2, 1, 6, 10, 3)),
+        ([10, 3, 3], (0, 3, 0, 16, 0)),
+        ([3, 10, 3], (1, 2, 3, 13, 3)),
+    ]
+    expected_calls = 0
+    previous = None
+    for query_lens, expected in steps:
+        query_start_loc_cpu[1:] = torch.tensor(query_lens).cumsum(0)
+        common = CommonAttentionMetadata(
+            query_start_loc=query_start_loc_cpu.clone(),
+            query_start_loc_cpu=query_start_loc_cpu,
+            seq_lens=torch.full((3,), 100, dtype=torch.int32),
+            num_reqs=3,
+            num_actual_tokens=16,
+            max_query_len=10,
+            max_seq_len=100,
+            block_table_tensor=torch.zeros(3, 4, dtype=torch.int32),
+            slot_mapping=torch.zeros(16, dtype=torch.int64),
+        )
+        for builder in builders:
+            metadata = builder.build(0, common)
+            assert (
+                metadata.num_decodes,
+                metadata.num_prefills,
+                metadata.num_decode_tokens,
+                metadata.num_prefill_tokens,
+                metadata.decode_query_len,
+            ) == expected
+        if query_lens != previous:
+            expected_calls += 1
+        previous = query_lens
+        assert len(split_calls) == expected_calls
+
+
 @requires_qsa_metadata_kernels
 def test_qsa_indexer_metadata_marks_cudagraph_padding_inert() -> None:
     device = torch.device("cuda")

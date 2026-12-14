@@ -651,6 +651,9 @@ class QSAIndexerMetadataBuilder(AttentionMetadataBuilder[QSAIndexerMetadata]):
 
     _cudagraph_support: ClassVar[AttentionCGSupport] = AttentionCGSupport.UNIFORM_BATCH
     supports_draft_decode_metadata_update = HAS_TRITON
+    # Last (inputs, result) of build()'s decode/prefill split, shared by every
+    # indexer cache group of a step.
+    _split_memo: ClassVar[tuple | None] = None
 
     def __init__(
         self,
@@ -710,24 +713,61 @@ class QSAIndexerMetadataBuilder(AttentionMetadataBuilder[QSAIndexerMetadata]):
         num_tokens = common_attn_metadata.num_actual_tokens
         decode_threshold = self.reorder_batch_threshold
         assert decode_threshold is not None
-        num_decodes, num_prefills, num_decode_tokens, num_prefill_tokens = (
-            split_decodes_and_prefills(
-                common_attn_metadata,
-                decode_threshold=decode_threshold,
-                require_uniform=True,
+        # The split and decode_query_len below read only these values
+        # (require_uniform=True never reads is_prefilling), and every indexer
+        # cache group of a step repeats them on the same inputs. Reuse the last
+        # result when all of them, including every query_start_loc_cpu entry,
+        # match.
+        qsl_cpu = common_attn_metadata.query_start_loc_cpu
+        memo_key = None
+        if qsl_cpu.device.type == "cpu" and qsl_cpu.dim() == 1:
+            memo_key = (
+                common_attn_metadata.num_reqs,
+                num_tokens,
+                common_attn_metadata.max_query_len,
+                decode_threshold,
+                qsl_cpu.dtype,
+                tuple(qsl_cpu.tolist()),
             )
-        )
+        memo = QSAIndexerMetadataBuilder._split_memo
+        if memo_key is not None and memo is not None and memo[0] == memo_key:
+            (
+                num_decodes,
+                num_prefills,
+                num_decode_tokens,
+                num_prefill_tokens,
+                decode_query_len,
+            ) = memo[1]
+        else:
+            num_decodes, num_prefills, num_decode_tokens, num_prefill_tokens = (
+                split_decodes_and_prefills(
+                    common_attn_metadata,
+                    decode_threshold=decode_threshold,
+                    require_uniform=True,
+                )
+            )
+            decode_query_len = 0
+            if num_decodes > 0:
+                query_lens_cpu = torch.diff(
+                    common_attn_metadata.query_start_loc_cpu[: num_decodes + 1]
+                )
+                nonzero_query_lens = query_lens_cpu[query_lens_cpu > 0]
+                if nonzero_query_lens.numel() > 0:
+                    decode_query_len = int(nonzero_query_lens[0].item())
+                    assert torch.all(nonzero_query_lens == decode_query_len)
+            if memo_key is not None:
+                QSAIndexerMetadataBuilder._split_memo = (
+                    memo_key,
+                    (
+                        num_decodes,
+                        num_prefills,
+                        num_decode_tokens,
+                        num_prefill_tokens,
+                        decode_query_len,
+                    ),
+                )
         assert num_decodes + num_prefills == common_attn_metadata.num_reqs
         assert num_decode_tokens + num_prefill_tokens == num_tokens
-        decode_query_len = 0
-        if num_decodes > 0:
-            query_lens_cpu = torch.diff(
-                common_attn_metadata.query_start_loc_cpu[: num_decodes + 1]
-            )
-            nonzero_query_lens = query_lens_cpu[query_lens_cpu > 0]
-            if nonzero_query_lens.numel() > 0:
-                decode_query_len = int(nonzero_query_lens[0].item())
-                assert torch.all(nonzero_query_lens == decode_query_len)
         build_k_work = not self.is_circular_buffer and self.compress_ratio != 1
         k_work_metadata = self.k_work_metadata_buffer
         request_capacity = None
