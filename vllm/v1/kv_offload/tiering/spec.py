@@ -572,6 +572,8 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
             num_segments=REGION_SEGMENTS,
             populate=False,
         )
+        # Every process has mapped it now; a killed engine must not leak it.
+        self._host_pool_mmap.unlink()
         return KVRegion(
             memoryview(self._host_pool_mmap.base_tensor.numpy()),
             host_pool.num_blocks,
