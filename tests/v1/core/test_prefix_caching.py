@@ -67,7 +67,10 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     HiSparseHotManager,
     MambaManager,
 )
-from vllm.v1.hisparse.coordinator import get_hisparse_coordinator
+from vllm.v1.hisparse.coordinator import (
+    HiSparseKVCacheCoordinator,
+    get_hisparse_coordinator,
+)
 from vllm.v1.hisparse.types import HiSparsePageTransfer, HiSparseTransferCommand
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
@@ -1127,7 +1130,10 @@ def test_hisparse_release_must_fund_full_sequence(shared_pages, admitted):
         num_tokens_main_model=8 * HISPARSE_BLOCK_SIZE,
         num_tokens=8 * HISPARSE_BLOCK_SIZE,
     )
-    required = manager.coordinator.estimate_full_slabs(plan, request.num_tokens)
+    assert plan is not None and isinstance(
+        manager.coordinator, HiSparseKVCacheCoordinator
+    )
+    required = manager.coordinator.estimate_transition_slabs(plan, request.num_tokens)
     assert (required <= manager.slab_pool.get_num_free_slabs()) == admitted
     assert not any(
         hot.has_hot_buffer(request.request_id) for hot in coordinator.hot_managers
@@ -1631,8 +1637,11 @@ def test_hisparse_import_capacity_includes_hits_and_cow(
         num_tokens_main_model=32,
         num_tokens=32,
     )
-    required = manager.coordinator.estimate_full_slabs(plan, 32)
-    assert (required <= manager.slab_pool.get_num_free_slabs()) == admitted
+    assert plan is not None and isinstance(
+        manager.coordinator, HiSparseKVCacheCoordinator
+    )
+    demand = manager.coordinator.get_host_demand(plan, 32)
+    assert (demand is not None) == admitted
     assert coordinator.reserved_import_pages == 0
     assert manager.get_block_ids(request.request_id) == ([], [], [], [])
     assert host_pool.get_num_free_blocks() == free_blocks
@@ -1791,7 +1800,8 @@ def test_hisparse_capacity_query_does_not_require_hot_blocks():
         num_tokens_main_model=size,
         num_tokens=size,
     )
-    manager.coordinator.estimate_full_slabs(plan, size)
+    assert plan is not None
+    manager.coordinator.get_full_blocks(plan, size)
 
     assert all(
         "query-only" not in hot_manager.hot_buffer_requests
@@ -3199,12 +3209,15 @@ def test_prefill_hybrid_model_mamba_align():
     manager.free(req0)
 
 
-@pytest.mark.parametrize("same_step_hits", [True, False])
-def test_sliding_window_same_step_hits(same_step_hits: bool):
+@pytest.mark.parametrize(
+    ("same_step_hits", "external"), [(True, 0), (False, 0), (False, 16)]
+)
+def test_sliding_window_same_step_hits(same_step_hits: bool, external: int):
     """A request whose prompt another request scheduled in the same step
     prefills hits that request's blocks before they are computed. Attention
     windows (the default) take the hit at once; a state one launch writes and
-    reads (`same_step_hits=False`, Inkling's short conv) waits a step."""
+    reads (`same_step_hits=False`, Inkling's short conv) waits a step unless
+    an external prefix moves the hit outside the window."""
     block_size = 16
     spec = AttentionSpec(
         block_size=block_size, num_kv_heads=1, head_size=1, dtype=torch.float32
@@ -3228,7 +3241,7 @@ def test_sliding_window_same_step_hits(same_step_hits: bool):
     )
     prompt = list(range(3 * block_size + 5))
     first = make_request("0", prompt, block_size, sha256)
-    copy = make_request("1", prompt, block_size, sha256)
+    copy = make_request("1", prompt + [7] * external, block_size, sha256)
 
     manager.new_step_starts()
     blocks, num_computed, _ = manager.get_computed_blocks(first)
@@ -3236,11 +3249,16 @@ def test_sliding_window_same_step_hits(same_step_hits: bool):
     blocks, num_computed, _ = manager.get_computed_blocks(copy)
     assert num_computed == 3 * block_size
     allocated = manager.allocate_slots(
-        copy, len(prompt) - num_computed, num_computed, blocks
+        copy,
+        len(prompt) - num_computed,
+        num_computed,
+        blocks,
+        num_external_computed_tokens=external,
     )
-    assert (allocated is not None) == same_step_hits
+    deferred = not same_step_hits and external == 0
+    assert (allocated is None) == deferred
 
-    if not same_step_hits:
+    if deferred:
         manager.new_step_starts()
         blocks, num_computed, _ = manager.get_computed_blocks(copy)
         assert num_computed == 3 * block_size

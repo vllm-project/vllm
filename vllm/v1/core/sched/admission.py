@@ -1,31 +1,24 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
-
-@dataclass(frozen=True, slots=True)
-class SlabDemand:
-    """What admitting a request asks of the free slabs, in slab counts."""
-
-    # Slabs the whole sequence takes, when it must fit before it starts.
-    full: int | None
-    # Slabs running requests' prefix-cached states take to keep growing.
-    headroom: int
+if TYPE_CHECKING:
+    from vllm.v1.core.kv_cache_coordinator import KVCacheCoordinator
 
 
 class AdmissionPolicy:
-    """Decide whether a waiting request starts now and what it leaves running
-    requests. It weighs slab counts only; whether the step fits is the
-    allocation's to decide."""
+    """Leave room for running requests when admitting a new sequence."""
+
+    STATE_HEADROOM_TOKENS = 16
 
     def __init__(self, watermark_slabs: int) -> None:
         self.watermark_slabs = watermark_slabs
 
-    def admit(
-        self, demand: SlabDemand, num_free_slabs: int, has_running: bool
-    ) -> int | None:
-        """Return the free slabs to leave running requests, or None to wait."""
-        margin = self.watermark_slabs + demand.headroom if has_running else 0
-        if demand.full is not None and demand.full + margin > num_free_slabs:
-            return None
-        return margin
+    def get_margin(
+        self, coordinator: "KVCacheCoordinator", request_id: str, has_running: bool
+    ) -> int:
+        if not has_running:
+            return 0
+        return self.watermark_slabs + coordinator.get_num_state_headroom_slabs(
+            request_id, self.STATE_HEADROOM_TOKENS
+        )

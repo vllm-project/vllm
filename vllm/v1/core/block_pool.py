@@ -2,7 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import weakref
 from collections import OrderedDict, defaultdict
-from collections.abc import Callable, Iterable, Iterator, Sequence, Set
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence, Set
+from dataclasses import dataclass
 from itertools import count
 from typing import Any
 
@@ -107,6 +108,19 @@ class BlockHashToBlockMap:
         self._dup_ids.clear()
 
 
+@dataclass(slots=True)
+class BlockDemand:
+    """Blocks one group needs. Growth only limits optional slab use."""
+
+    num_blocks: int
+    hits: Sequence[KVCacheBlock] = ()
+    last: KVCacheBlock | None = None
+    growth: int = 0
+
+
+BlockSelection = tuple[Sequence[KVCacheBlock], list[KVCacheBlock]]
+
+
 class SlabPool:
     """Equal slabs of KV cache memory. A block pool takes slabs whole and cuts
     them into its own number of blocks.
@@ -134,6 +148,107 @@ class SlabPool:
 
     def get_num_free_slabs(self) -> int:
         return self.free_slab_queue.num_free_slabs
+
+    def fits(
+        self, demands: Mapping["BlockPool", BlockDemand], *, alone: bool = False
+    ) -> bool:
+        """Check capacity without reservations, optionally ignoring other holders."""
+        capacity = self.get_num_free_slabs()
+        if alone:
+            capacity = len(self.slabs) - 1
+            # Most hits fit even with a slab per hit block.
+            upper_bound = sum(
+                len(demand.hits) + pool.slabs_to_cover(demand.num_blocks, free_blocks=0)
+                for pool, demand in demands.items()
+            )
+            if upper_bound <= capacity:
+                return True
+        needed = sum(
+            pool.slabs_with_hits(demand.num_blocks, demand.hits, alone=alone)
+            for pool, demand in demands.items()
+        )
+        return needed <= capacity
+
+    def try_allocate(
+        self,
+        demands: Mapping["BlockPool", BlockDemand],
+        *,
+        keep_free: int = 0,
+        reserved: Mapping["BlockPool", int] | None = None,
+        full: Mapping["BlockPool", int] | None = None,
+    ) -> list[BlockSelection] | None:
+        """Claim all groups in input order or leave the pools untouched.
+
+        Check the full sequence against available capacity, then leave room
+        for other requests' reserved blocks after this step.
+        """
+        if reserved:
+            assert reserved.keys() <= demands.keys()
+        protect = keep_free > 0 or (reserved is not None and any(reserved.values()))
+        if full is None and not protect:
+            # Most decode steps stay in their existing blocks.
+            for demand in demands.values():
+                if demand.num_blocks or demand.hits:
+                    break
+            else:
+                return [(demand.hits, []) for demand in demands.values()]
+
+        free = self.get_num_free_slabs() - keep_free
+        if free < 0:
+            return None
+        full_free = free
+        minimum = []
+        headroom = 0
+        for pool, demand in demands.items():
+            assert pool.slab_pool is self
+            exclusive = protect and pool.slab_sharing_preference == "exclusive"
+            holes, reopened, successors = pool.get_hit_capacity(
+                demand.hits, last=demand.last if exclusive else None
+            )
+            if full is not None:
+                full_free -= len(reopened) + pool.slabs_to_cover(full[pool], holes)
+                if full_free < 0:
+                    return None
+            # Protected exclusive allocations can only reuse their own successors.
+            if exclusive:
+                holes = successors
+            required = pool.slabs_to_cover(demand.num_blocks, holes)
+            minimum.append(required)
+            extra = reserved.get(pool, 0) if reserved else 0
+            needed = len(reopened) + (
+                pool.slabs_to_cover(demand.num_blocks + extra, holes)
+                if extra
+                else required
+            )
+            free -= needed
+            if free < 0:
+                return None
+            if pool.slab_reserve:
+                headroom += max(
+                    demand.growth if pool.blocks_per_slab == 1 else 0,
+                    pool.slab_reserve - pool.num_held_slabs - needed,
+                )
+
+        # Hold every hit before any group can evict another group's hits.
+        for pool, demand in demands.items():
+            if demand.hits:
+                pool.touch(demand.hits)
+
+        # Only optional placements pay for headroom. Leave later groups their
+        # minimum even if an earlier group prefers whole slabs over holes.
+        leave_free = self.get_num_free_slabs() - max(0, free - headroom)
+        selections = []
+        for (pool, demand), required in zip(demands.items(), minimum):
+            blocks = []
+            if demand.num_blocks:
+                leave_free -= required
+                blocks = pool.get_new_blocks(
+                    demand.num_blocks,
+                    demand.last,
+                    max_new_slabs=self.get_num_free_slabs() - leave_free,
+                )
+            selections.append((demand.hits, blocks))
+        return selections
 
     def get_usage(self) -> float:
         """Fraction of the slabs, the null one aside, that are referenced."""
@@ -837,37 +952,33 @@ class BlockPool:
             self._unmaterialized_block_ids.add(dst_block.block_id)
 
     def get_hit_capacity(
-        self, hits: Sequence[KVCacheBlock], *, alone: bool = False
-    ) -> tuple[int, Set[int]]:
-        """Free blocks and reopened slabs after holding the hits. For a request
-        alone, ignore all current holders and start with every slab free."""
+        self,
+        hits: Sequence[KVCacheBlock],
+        *,
+        alone: bool = False,
+        last: KVCacheBlock | None = None,
+    ) -> tuple[int, Set[int], int]:
+        """Free blocks, reopened slabs and free successors of last after hits.
+        For a request alone, ignore all current holders."""
         free = 0 if alone else len(self._candidates)
-        if not hits:
-            return free, frozenset()
+        if not hits and last is None:
+            return free, frozenset(), 0
         hit_ids = {
             b.block_id for b in hits if not b.is_null and (alone or not b.ref_cnt)
         }
         k = self.blocks_per_slab
+        if k == 1:
+            return 0, hit_ids, 0
         reopened = {
             i // k for i in hit_ids if alone or not self.slab_pool.ref_counts[i // k]
         }
-        return free + k * len(reopened) - len(hit_ids), reopened
-
-    def get_num_free_successors(
-        self, last: KVCacheBlock | None, hits: Sequence[KVCacheBlock]
-    ) -> int:
-        """Count the free blocks right after `last` in its slab, once `hits` are
-        held."""
-        if last is None:
-            return 0
-        k = self.blocks_per_slab
-        hit_ids = {block.block_id for block in hits}
-        num_successors = 0
-        for i in range(last.block_id + 1, (last.block_id // k + 1) * k):
-            if self.blocks[i].ref_cnt or i in hit_ids:
-                break
-            num_successors += 1
-        return num_successors
+        successors = 0
+        if last is not None:
+            for i in range(last.block_id + 1, (last.block_id // k + 1) * k):
+                if i in hit_ids or (not alone and self.blocks[i].ref_cnt):
+                    break
+                successors += 1
+        return free + k * len(reopened) - len(hit_ids), reopened, successors
 
     def get_new_blocks(
         self,
@@ -1082,20 +1193,16 @@ class BlockPool:
             if not self.blocks[i].ref_cnt
         )
 
-    def slabs_to_cover(
-        self,
-        num_blocks: int,
-        free_blocks: int | None = None,
-        *,
-        protect: bool = False,
-        last: KVCacheBlock | None = None,
-        hits: Sequence[KVCacheBlock] = (),
+    def slabs_with_hits(
+        self, num_blocks: int, hits: Sequence[KVCacheBlock], *, alone: bool = False
     ) -> int:
-        """Minimum fresh slabs after reusing eligible blocks. Protected
-        exclusive allocations can only reuse the request's own successors."""
-        if protect and self.slab_sharing_preference == "exclusive":
-            free_blocks = self.get_num_free_successors(last, hits)
-        elif free_blocks is None:
+        """Count slabs reopened by hits and fresh slabs for writable blocks."""
+        holes, reopened, _ = self.get_hit_capacity(hits, alone=alone)
+        return len(reopened) + self.slabs_to_cover(num_blocks, holes)
+
+    def slabs_to_cover(self, num_blocks: int, free_blocks: int | None = None) -> int:
+        """Minimum fresh slabs after reusing eligible blocks."""
+        if free_blocks is None:
             free_blocks = len(self._candidates)
         return cdiv(max(0, num_blocks - free_blocks), self.blocks_per_slab)
 

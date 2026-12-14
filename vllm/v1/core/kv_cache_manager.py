@@ -12,13 +12,12 @@ from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.block_pool import BlockPool, free_blocks
 from vllm.v1.core.kv_cache_coordinator import (
-    STATE_HEADROOM_TOKENS,
     HybridKVCacheCoordinator,
     get_kv_cache_coordinator,
 )
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import KVCacheBlock, KVCacheBlockCopy, trim_null_head
-from vllm.v1.core.sched.admission import AdmissionPolicy, SlabDemand
+from vllm.v1.core.sched.admission import AdmissionPolicy
 from vllm.v1.core.single_type_kv_cache_manager import (
     CrossAttentionManager,
     FullAttentionManager,
@@ -640,27 +639,20 @@ class KVCacheManager:
             num_encoder_tokens=num_encoder_tokens,
             delay_cache_blocks=delay_cache_blocks,
         )
-        reserved_blocks = reserved_blocks or {}
+        if plan is None:
+            return None
         keep_free = 0
+        full_num_tokens = None
         if request.status in (RequestStatus.WAITING, RequestStatus.PREEMPTED):
-            demand = SlabDemand(
-                full=self.coordinator.estimate_full_slabs(
-                    plan, min(request.num_tokens, self.max_model_len)
-                )
-                if full_sequence_must_fit
-                else None,
-                headroom=self.coordinator.get_num_state_headroom_slabs(
-                    request.request_id, STATE_HEADROOM_TOKENS
-                ),
+            keep_free = self.admission.get_margin(
+                self.coordinator, request.request_id, has_scheduled_reqs
             )
-            margin = self.admission.admit(
-                demand, self.slab_pool.get_num_free_slabs(), has_scheduled_reqs
-            )
-            if margin is None:
-                return None
-            keep_free = margin
+            if full_sequence_must_fit:
+                full_num_tokens = min(request.num_tokens, self.max_model_len)
 
-        selections = self.coordinator.allocate(plan, keep_free, reserved_blocks)
+        selections = self.coordinator.allocate(
+            plan, keep_free, reserved_blocks or {}, full_num_tokens
+        )
         if selections is None:  # Allocation Failed
             return None
         new_blocks = self.coordinator.post_process_allocation(
@@ -1019,6 +1011,13 @@ class KVCacheManager:
         """Notify the coordinator that a new step is starting."""
         self.coordinator.new_step_starts()
 
-    def defers_hit(self, new_computed_blocks: KVCacheBlocks) -> bool:
-        """Whether any group must wait a step to take this prefix-cache hit."""
-        return self.coordinator.defers_hit(new_computed_blocks.blocks)
+    def defers_hit(
+        self,
+        request_id: str,
+        new_computed_blocks: KVCacheBlocks,
+        num_computed_tokens: int,
+    ) -> bool:
+        """Check same-step dependencies after accounting for external tokens."""
+        return self.coordinator.defers_hit(
+            request_id, new_computed_blocks.blocks, num_computed_tokens
+        )

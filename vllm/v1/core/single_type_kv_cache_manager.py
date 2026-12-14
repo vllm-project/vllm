@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Final
 from vllm.distributed.kv_events import MEDIUM_CPU
 from vllm.utils.gc_utils import untracked_list
 from vllm.utils.math_utils import cdiv, round_down
-from vllm.v1.core.block_pool import BlockPool
+from vllm.v1.core.block_pool import BlockDemand, BlockPool
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
@@ -297,16 +297,40 @@ class SingleTypeKVCacheManager(ABC):
             new_computed_blocks, num_local_computed_tokens
         ) and self.block_pool.is_block_unmaterialized(new_computed_blocks[-1])
 
+    def _first_kept_block(self, request_id: str, num_computed_tokens: int) -> int:
+        if request_id in self.num_cached_block:
+            return 0
+        return (
+            max(0, self.get_num_skipped_tokens(num_computed_tokens)) // self.block_size
+        )
+
     def keep_hits(
         self, request_id: str, hits: Sequence[KVCacheBlock], num_computed_tokens: int
-    ) -> list[KVCacheBlock]:
+    ) -> Sequence[KVCacheBlock]:
         """The block-table entries a new request adopts for its hits: null where
         no future token attends to them (e.g. outside a sliding window)."""
-        if request_id in self.num_cached_block:
-            return list(hits)
-        skipped = max(0, self.get_num_skipped_tokens(num_computed_tokens))
-        skipped //= self.block_size
+        skipped = self._first_kept_block(request_id, num_computed_tokens)
+        if not skipped:
+            return hits
         return [self._null_block] * skipped + list(hits[skipped:])
+
+    def get_block_demand(
+        self, request: Request, hits: Sequence[KVCacheBlock], counts: dict[str, Any]
+    ) -> BlockDemand | None:
+        """Return None when a hit the request actually keeps must wait a step."""
+        total = counts["total_computed_tokens"]
+        if hits and self.defers_hit(request.request_id, hits, total):
+            return None
+        kept = self.keep_hits(request.request_id, hits, total)
+        num_blocks = self.get_num_blocks_to_allocate(request, kept, **counts)
+        last = self.last_block(request.request_id, kept) if num_blocks else None
+        # Uncapped groups can grow by one block per active request.
+        growth = (
+            len(self.req_to_blocks)
+            if self.max_admission_blocks_per_request is None
+            else 0
+        )
+        return BlockDemand(num_blocks, kept, last, growth)
 
     def get_num_blocks_to_allocate(
         self,
@@ -807,7 +831,9 @@ class SingleTypeKVCacheManager(ABC):
     def new_step_starts(self) -> None:
         self.block_pool.new_step_starts()
 
-    def defers_hit(self, new_computed_blocks: Sequence[KVCacheBlock]) -> bool:
+    def defers_hit(
+        self, request_id: str, hits: Sequence[KVCacheBlock], num_computed_tokens: int
+    ) -> bool:
         """Whether a hit must wait a step because this step's forward fills
         a block this group cannot read in the same step."""
         return False
@@ -1123,42 +1149,19 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
             if not block.is_null and block.block_hash is not None:
                 self.cached_block_ids_this_step.add(block.block_id)
 
-    def defers_hit(self, new_computed_blocks: Sequence[KVCacheBlock]) -> bool:
-        if not self.cached_block_ids_this_step or not new_computed_blocks:
+    def defers_hit(
+        self, request_id: str, hits: Sequence[KVCacheBlock], num_computed_tokens: int
+    ) -> bool:
+        if not self.cached_block_ids_this_step or not hits:
             return False
-        for block in reversed(new_computed_blocks):
+        first = self._first_kept_block(request_id, num_computed_tokens)
+        for i in range(len(hits) - 1, first - 1, -1):
+            block = hits[i]
             if block.is_null:
                 break
             if block.block_id in self.cached_block_ids_this_step:
                 return True
         return False
-
-    def get_num_blocks_to_allocate(
-        self,
-        request: Request,
-        kept_hits: Sequence[KVCacheBlock],
-        *,
-        total_computed_tokens: int,
-        num_local_computed_tokens: int,
-        num_tokens_main_model: int,
-        num_tokens: int,
-        num_encoder_tokens: int = 0,
-        delay_cache_blocks: bool = False,
-    ) -> int:
-        if self.defers_hit(kept_hits):
-            # Backstop for direct allocate_slots callers that bypass the
-            # scheduler's defers_hit check: ask for more blocks than the pool has.
-            return 2 * len(self.block_pool.blocks)
-        return super().get_num_blocks_to_allocate(
-            request,
-            kept_hits,
-            total_computed_tokens=total_computed_tokens,
-            num_local_computed_tokens=num_local_computed_tokens,
-            num_tokens_main_model=num_tokens_main_model,
-            num_tokens=num_tokens,
-            num_encoder_tokens=num_encoder_tokens,
-            delay_cache_blocks=delay_cache_blocks,
-        )
 
     def new_step_starts(self) -> None:
         super().new_step_starts()

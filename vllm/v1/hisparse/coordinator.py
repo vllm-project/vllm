@@ -8,9 +8,8 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from vllm.utils.math_utils import cdiv
-from vllm.v1.core.block_pool import BlockPool, unpin_blocks
+from vllm.v1.core.block_pool import BlockDemand, BlockPool, BlockSelection, unpin_blocks
 from vllm.v1.core.kv_cache_coordinator import (
-    BlockSelection,
     HybridKVCacheCoordinator,
     KVCacheCoordinator,
     KVCacheCoordinatorNoPrefixCache,
@@ -1242,46 +1241,62 @@ class HiSparseKVCacheCoordinator(KVCacheCoordinator):
             )
         return super().get_remaining_blocks(request, num_tokens, main_end)
 
-    def estimate_full_slabs(self, plan: StepPlan, full_num_tokens: int) -> int:
+    def get_host_demand(
+        self, plan: StepPlan, full_num_tokens: int | None
+    ) -> BlockDemand | None:
+        """Check the host capacity before committing any device allocations."""
         hisparse = self.hisparse
         host, host_id = hisparse.host_manager, hisparse.host_group_id
         assert host is not None and host_id is not None
         request, counts = plan.request, plan.counts
-        total = counts["total_computed_tokens"]
-        local = counts["num_local_computed_tokens"]
-        host_hits = host.keep_hits(request.request_id, plan.hits[host_id], total)
-        num_free_blocks, reopened = host.block_pool.get_hit_capacity(host_hits)
-        importing = total > local
-        import_end = full_num_tokens + importing * hisparse.import_step_tokens
-        full_count = host.get_num_blocks_to_reserve(
-            request,
-            host_hits,
-            **{**counts, "num_tokens_main_model": import_end, "num_tokens": import_end},
-        )
-        full_count += importing * hisparse.reserved_import_pages
-        num_host_slabs = len(reopened) + host.block_pool.slabs_to_cover(
-            full_count, num_free_blocks
-        )
-        if num_host_slabs > host.block_pool.slab_pool.get_num_free_slabs():
-            # Host exhaustion makes admission impossible regardless of GPU space.
-            return len(self.slab_pool.slabs) + 1
-        required = super().estimate_full_slabs(plan, full_num_tokens)
-        if hisparse.device_managers and not any(plan.hits):
-            upfront, fulfilled = hisparse.hot_transition_slabs(
-                request.request_id, total, local
+        demand = host.get_block_demand(request, plan.hits[host_id], counts)
+        if demand is None:
+            return None
+        needed = demand.num_blocks
+        if full_num_tokens is not None:
+            importing = (
+                counts["total_computed_tokens"] > counts["num_local_computed_tokens"]
             )
-            # Only credit releasable slabs when this step must release them.
-            # Otherwise allocation could consume the hot buffer's space.
-            if upfront and plan.num_slabs() > self.slab_pool.get_num_free_slabs():
-                releasable = hisparse.get_num_releasable_slabs(request.request_id)
-                required = min(
-                    required,
-                    max(upfront, required + upfront - fulfilled - releasable),
-                )
+            end = full_num_tokens + importing * hisparse.import_step_tokens
+            full = host.get_num_blocks_to_reserve(
+                request,
+                demand.hits,
+                **{**counts, "num_tokens_main_model": end, "num_tokens": end},
+            )
+            needed = max(needed, full + importing * hisparse.reserved_import_pages)
+        pool = host.block_pool
+        if (
+            pool.slabs_with_hits(needed, demand.hits)
+            > pool.slab_pool.get_num_free_slabs()
+        ):
+            return None
+        return demand
+
+    def estimate_transition_slabs(self, plan: StepPlan, full_num_tokens: int) -> int:
+        """Bound device capacity when a hot buffer can replace device pages."""
+        assert not any(plan.hits)
+        full = self.get_full_blocks(plan, full_num_tokens)
+        required = sum(pool.slabs_to_cover(n) for pool, n in full.items())
+        request_id = plan.request.request_id
+        upfront, fulfilled = self.hisparse.hot_transition_slabs(
+            request_id,
+            plan.counts["total_computed_tokens"],
+            plan.counts["num_local_computed_tokens"],
+        )
+        # Only credit releasable slabs when this step must release them.
+        if upfront and not self.slab_pool.fits(plan.groups):
+            releasable = self.hisparse.get_num_releasable_slabs(request_id)
+            required = min(
+                required, max(upfront, required + upfront - fulfilled - releasable)
+            )
         return required
 
     def allocate(
-        self, plan: StepPlan, keep_free: int, reserved: Mapping[int, int]
+        self,
+        plan: StepPlan,
+        keep_free: int,
+        reserved: Mapping[int, int],
+        full_num_tokens: int | None = None,
     ) -> list[BlockSelection] | None:
         """Allocate host blocks and device blocks, releasing pages for the hot
         buffer if short."""
@@ -1289,18 +1304,22 @@ class HiSparseKVCacheCoordinator(KVCacheCoordinator):
         host, host_id = hisparse.host_manager, hisparse.host_group_id
         assert host is not None and host_id is not None
         request, counts = plan.request, plan.counts
-        host_step = self.plan_group(host, request, plan.hits[host_id], counts)
-        host_pool = host.block_pool
-        num_host_slabs = host_step.num_slabs()
-        if num_host_slabs > host_pool.slab_pool.get_num_free_slabs():
+        host_demand = self.get_host_demand(plan, full_num_tokens)
+        if host_demand is None:
             return None
-        selections = super().allocate(plan, keep_free, reserved)
+        can_transition = bool(hisparse.device_managers) and not any(plan.hits)
+        if full_num_tokens is not None and can_transition:
+            required = self.estimate_transition_slabs(plan, full_num_tokens)
+            if required + keep_free > self.slab_pool.get_num_free_slabs():
+                return None
+            full_num_tokens = None
+        selections = super().allocate(plan, keep_free, reserved, full_num_tokens)
         # Allocating the hot buffer could evict a prefix hit before it is claimed.
-        if selections is None and hisparse.device_managers and not any(plan.hits):
+        if selections is None and can_transition:
             # Bound the shortfall as if no free block of a held slab is reused.
             new_slabs = sum(
-                cdiv(g.num_blocks, g.manager.block_pool.blocks_per_slab)
-                for g in plan.groups
+                pool.slabs_to_cover(demand.num_blocks, free_blocks=0)
+                for pool, demand in plan.groups.items()
             )
             available = hisparse.gpu_pool.slab_pool.get_num_free_slabs()
             kept = keep_free + self.get_num_slabs(reserved)
@@ -1311,13 +1330,15 @@ class HiSparseKVCacheCoordinator(KVCacheCoordinator):
                 counts["total_computed_tokens"],
                 counts["num_local_computed_tokens"],
             ):
-                plan = self.plan_step(request, plan.hits, **counts)
-                selections = super().allocate(plan, keep_free, reserved)
+                retry = self.plan_step(request, plan.hits, **counts)
+                assert retry is not None  # No hits to defer.
+                selections = super().allocate(retry, keep_free, reserved)
         if selections is None:
             return None
-        host_pool.touch(host_step.hits)
-        host_blocks = host_pool.get_new_blocks(host_step.num_blocks, host_step.last)
-        selections.insert(host_id, (host_step.hits, host_blocks))
+        host_pool = host.block_pool
+        host_pool.touch(host_demand.hits)
+        host_blocks = host_pool.get_new_blocks(host_demand.num_blocks, host_demand.last)
+        selections.insert(host_id, (host_demand.hits, host_blocks))
         if counts["total_computed_tokens"] > counts["num_local_computed_tokens"]:
             import_end = (
                 min(request.num_tokens, hisparse.max_model_len)

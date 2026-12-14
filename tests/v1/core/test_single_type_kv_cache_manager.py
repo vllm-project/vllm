@@ -10,7 +10,7 @@ from tests.v1.core.utils import allocate_step, count_step, new_kv_cache_group
 from vllm.sampling_params import SamplingParams
 from vllm.utils.hashing import sha256
 from vllm.utils.math_utils import cdiv
-from vllm.v1.core.block_pool import BlockPool, SlabPool
+from vllm.v1.core.block_pool import BlockDemand, BlockPool, SlabPool
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
     KVCacheBlock,
@@ -1101,12 +1101,6 @@ def test_rswa_remove_skipped_blocks_gap_range():
     assert [b.block_id for b in block_table] == expected
 
 
-def selected_slab_count(pool, count, hits=()):
-    """Count the free slabs `count` new blocks and `hits` take at least."""
-    num_free_blocks, reopened = pool.get_hit_capacity(hits)
-    return len(reopened) + cdiv(max(0, count - num_free_blocks), pool.blocks_per_slab)
-
-
 @pytest.mark.parametrize("sharing", ["exclusive", "shared"])
 @pytest.mark.parametrize("width", [1, 4])
 def test_allocate_reuses_held_hit_slab(sharing, width):
@@ -1120,8 +1114,11 @@ def test_allocate_reuses_held_hit_slab(sharing, width):
     available = pool.get_num_free_blocks()
     # Counting changes nothing.
     # The hit's slab is reopened, with the hit's successors free.
-    assert pool.get_hit_capacity(hits) == (width - 1, {hit.block_id // width})
-    assert pool.get_num_free_successors(hit, hits) == width - 1
+    assert pool.get_hit_capacity(hits, last=hit) == (
+        width - 1,
+        {hit.block_id // width},
+        width - 1,
+    )
     assert pool.get_num_free_blocks() == available and hit.ref_cnt == 0
 
     pool.touch(hits)
@@ -1195,10 +1192,10 @@ def test_get_num_blocks_to_allocate():
     # New blocks, then the free slabs the hits take too.
     num_new_blocks = count_step(manager, "1", 20 * block_size, hits=cached_blocks_1)
     assert num_new_blocks == 10
-    assert selected_slab_count(block_pool, 10, cached_blocks_1) == 20
+    assert block_pool.slabs_with_hits(10, cached_blocks_1) == 20
     num_new_blocks = count_step(manager, "2", 20 * block_size, hits=cached_blocks_2)
     assert num_new_blocks == 10
-    assert selected_slab_count(block_pool, 10, cached_blocks_2) == 15
+    assert block_pool.slabs_with_hits(10, cached_blocks_2) == 15
 
 
 def test_evictable_cached_blocks_not_double_allocated():
@@ -1226,9 +1223,7 @@ def test_evictable_cached_blocks_not_double_allocated():
     # Free capacity check should count evictable cached blocks, but allocation
     # should only allocate the truly new block.
     assert num_blocks_to_allocate == 1
-    num_slabs = selected_slab_count(
-        block_pool, num_blocks_to_allocate, [evictable_block]
-    )
+    num_slabs = block_pool.slabs_with_hits(num_blocks_to_allocate, [evictable_block])
     assert num_slabs == 2
 
     new_blocks = allocate_step(
@@ -1258,10 +1253,10 @@ def test_chunked_local_attention_get_num_blocks_to_allocate():
     # New blocks, then the free slabs the hits take too.
     num_new_blocks = count_step(manager, "1", 20 * block_size, hits=cached_blocks_1)
     assert num_new_blocks == 10
-    assert selected_slab_count(block_pool, 10, cached_blocks_1) == 20
+    assert block_pool.slabs_with_hits(10, cached_blocks_1) == 20
     num_new_blocks = count_step(manager, "2", 20 * block_size, hits=cached_blocks_2)
     assert num_new_blocks == 10
-    assert selected_slab_count(block_pool, 10, cached_blocks_2) == 15
+    assert block_pool.slabs_with_hits(10, cached_blocks_2) == 15
 
 
 def test_predictor_matches_allocator_blocks_calculation_with_admission_cap():
@@ -1369,6 +1364,29 @@ def block_ids(blocks):
     return [block.block_id for block in blocks]
 
 
+def test_try_allocate_protects_later_hits_and_can_retry_after_refusal():
+    slabs = SlabPool(3)
+    whole = BlockPool(3, True, 16, slab_pool=slabs)
+    packed = BlockPool(3, True, 16, slab_pool=slabs, blocks_per_slab=4)
+    (hit,) = packed.get_new_blocks(1)
+    packed.free_blocks([hit])
+
+    # The hit is in the first slab the whole-block pool would otherwise take.
+    demands = {whole: BlockDemand(1), packed: BlockDemand(3, [hit], last=hit)}
+    assert slabs.try_allocate(demands, full={whole: 1, packed: 4}) is None
+    assert hit.ref_cnt == 0 and slabs.get_num_free_slabs() == 2
+    assert slabs.try_allocate(demands, reserved={whole: 1}) is None
+    assert hit.ref_cnt == 0 and slabs.get_num_free_slabs() == 2
+
+    selections = slabs.try_allocate(demands, full={whole: 1, packed: 3})
+    assert selections is not None
+    (_, first), (hits, second) = selections
+    assert block_ids(first) == [2]
+    assert hits == [hit] and hit.ref_cnt == 1
+    assert block_ids(second) == [5, 6, 7]
+    assert slabs.get_num_free_slabs() == 0
+
+
 def test_slab_groups_with_different_blocks_per_slab_share_slabs():
     by_4, by_2 = new_slab_managers(
         new_slab_group(blocks_per_slab=4),
@@ -1407,7 +1425,7 @@ def test_slab_sharing_preference_picks_free_blocks_by_mode(
     pool = manager.block_pool
     for num_blocks, ids in zip((1, 2, 2, 3), expected):
         num_free_slabs = pool.slab_pool.get_num_free_slabs()
-        num_slabs = selected_slab_count(pool, num_blocks, [])
+        num_slabs = pool.slabs_with_hits(num_blocks, [])
         if ids is None:
             assert num_slabs == num_free_slabs == 0
             assert len(pool.get_new_blocks(num_blocks)) == num_blocks

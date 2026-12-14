@@ -1826,6 +1826,38 @@ def test_short_conv_same_step_hit_waits_a_step(async_scheduling: bool):
 
 
 @pytest.mark.parametrize("async_scheduling", [False, True])
+@pytest.mark.parametrize("window", [17, 18])
+def test_short_conv_same_step_hit_after_external_prefix(
+    async_scheduling: bool, window: int
+):
+    """An external block moves the window past the local hit unless the
+    convolution still needs the last token of the preceding block."""
+    scheduler = create_scheduler(
+        enable_prefix_caching=True,
+        block_size=16,
+        async_scheduling=async_scheduling,
+        use_kv_connector=mock_kv(matched_tokens=16, is_async=False),
+        mamba_layer_config=SlidingWindowManager.layer_config(
+            AttentionSpec(
+                block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32
+            ),
+            sliding_window=window,
+            same_step_hits=False,
+        ),
+    )
+    for name, length in (("first", 53), ("copy", 69)):
+        (request,) = create_requests(1, num_tokens=length, req_ids=[name])
+        scheduler.add_request(request)
+
+    # Both load 16 external tokens. The copy hits 48 local tokens first.
+    output = scheduler.schedule()
+    expected = {"first": 37}
+    if window == 17:
+        expected["copy"] = 5
+    assert output.num_scheduled_tokens == expected
+
+
+@pytest.mark.parametrize("async_scheduling", [False, True])
 def test_short_conv_same_step_hit_admits_independent_request(async_scheduling: bool):
     """A deferred same-step hit on a `same_step_hits=False` group skips only
     the copy: an independent request queued behind it joins the first step
