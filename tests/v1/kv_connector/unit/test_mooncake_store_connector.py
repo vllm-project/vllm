@@ -8,6 +8,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
+import zmq
 
 from tests.v1.kv_connector.unit.offloading_connector.utils import (
     circular_buffer_layer,
@@ -68,7 +69,12 @@ from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
 
-from .utils import create_scheduler, create_vllm_config, set_mtp_config
+from .utils import (
+    as_single_stage,
+    create_scheduler,
+    create_vllm_config,
+    set_mtp_config,
+)
 
 
 def _never_hit(client) -> None:
@@ -114,7 +120,7 @@ def _make_kv_cache_config() -> KVCacheConfig:
     """Single-group full-attention KVCacheConfig — enough for the connector
     constructor's validate() pass."""
     spec = AttentionSpec(block_size=16, num_kv_heads=8, head_size=64, dtype=None)
-    return KVCacheConfig(
+    kv_cache_config = KVCacheConfig(
         num_blocks=4,
         kv_cache_tensors=[
             KVCacheTensor(
@@ -126,6 +132,7 @@ def _make_kv_cache_config() -> KVCacheConfig:
         ],
         kv_cache_groups=[make_kv_cache_group(["layer0"], spec)],
     )
+    return as_single_stage(kv_cache_config)
 
 
 def _make_qsa_hybrid_kv_cache_config(enable_prefix_caching: bool):
@@ -143,7 +150,7 @@ def _make_qsa_hybrid_kv_cache_config(enable_prefix_caching: bool):
         dtypes=(torch.float32,),
         enable_prefix_caching=enable_prefix_caching,
     )
-    return KVCacheConfig(
+    kv_cache_config = KVCacheConfig(
         num_blocks=4,
         kv_cache_tensors=[],
         kv_cache_groups=[
@@ -152,6 +159,7 @@ def _make_qsa_hybrid_kv_cache_config(enable_prefix_caching: bool):
             make_kv_cache_group(["mamba"], mamba_spec),
         ],
     )
+    return as_single_stage(kv_cache_config)
 
 
 def test_validation_accepts_aligned_mamba_after_block_size_rewrite():
@@ -201,7 +209,10 @@ def _make_mamba_no_prefix_caching_kv_cache_config(
                 ),
             ),
         )
-    return KVCacheConfig(num_blocks=4, kv_cache_tensors=[], kv_cache_groups=groups)
+    kv_cache_config = KVCacheConfig(
+        num_blocks=4, kv_cache_tensors=[], kv_cache_groups=groups
+    )
+    return as_single_stage(kv_cache_config)
 
 
 def _make_role_vllm_config(kv_role: str, enable_lookup: bool, save_decode_cache: bool):
@@ -981,6 +992,21 @@ def _make_lookup_client(extra_config=None):
     ) as make_socket:
         client = worker.LookupKeyClient(vllm_config)
     return client, make_socket.return_value
+
+
+@pytest.mark.parametrize("reply_ready", [True, False])
+def test_lookup_waits_for_current_reply_after_stale_reply(reply_ready):
+    client, sock = _make_lookup_client()
+    # REQ_CORRELATE drops the stale reply in recv(), after POLLIN.
+    sock.poll.side_effect = [zmq.POLLOUT, zmq.POLLIN, zmq.POLLIN if reply_ready else 0]
+    sock.recv.side_effect = [zmq.Again(), _PRESENT]
+    try:
+        assert client.lookup("req", _keys(), _HASHES[:3]) == (
+            _FOUND if reply_ready else [False] * 3
+        )
+        assert sock.send_multipart.call_count == 1
+    finally:
+        client.close()
 
 
 @pytest.mark.parametrize("limit", [None, 0, 1])
