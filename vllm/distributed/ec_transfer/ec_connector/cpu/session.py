@@ -298,6 +298,9 @@ class ProducerSession:
         """Refuse new read grants; existing ones still complete or time out."""
         self._granting = False
 
+    def has_in_flight(self) -> bool:
+        return bool(self._active_xfers)
+
     def poll_step(self) -> None:
         """Drain the transport without blocking and process what arrived."""
         self.poll(self._transport.poll(timeout_ms=0))

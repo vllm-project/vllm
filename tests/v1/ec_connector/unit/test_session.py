@@ -190,12 +190,14 @@ def test_producer_session_notif_unpins_via_cache():
     entry = cache.get("h1")
     assert entry is not None
     assert not entry.evictable  # pinned
+    assert s.has_in_flight()
 
     data.get_new_notifs.return_value = {"agent": [b"sess-1:h1"]}
     s._drain_notifs()
 
     assert entry.evictable  # unpinned via cache
     assert s._active_xfers == {}
+    assert not s.has_in_flight()
 
 
 def test_producer_session_sweep_timeouts_unpins_via_cache():

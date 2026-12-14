@@ -18,8 +18,11 @@ from vllm.distributed.ec_transfer.ec_connector.cpu.connector import ECCPUConnect
 from vllm.distributed.ec_transfer.ec_connector.cpu.ec_shared_region import (
     ECSharedRegion,
 )
+from vllm.distributed.ec_transfer.ec_connector.cpu.protocol import XferReq, XferStatus
 from vllm.distributed.ec_transfer.ec_connector.cpu.scheduler import ECCPUScheduler
+from vllm.distributed.ec_transfer.ec_connector.cpu.session import ProducerSession
 from vllm.distributed.ec_transfer.ec_events import ECRemoved, ECStored
+from vllm.multimodal.inputs import PlaceholderRange
 
 _N = 16
 _BS = 64
@@ -561,16 +564,52 @@ def test_has_pending_push_work_tracks_inflight_load(monkeypatch):
     s.shutdown()
 
 
+def test_has_pending_push_work_ignores_pins_without_a_copy(monkeypatch):
+    s = _make_scheduler(monkeypatch)
+    _seed_cached(s, "a", n_blocks=1)
+    feature = _Feature("a")
+    feature.mm_position = PlaceholderRange(offset=0, length=1)
+    s.commit_cache_publication(_Request([feature]), [0], 0, 1)
+    assert not s._cache.get("a").evictable
+    assert s.has_pending_push_work() is False
+    s.shutdown()
+
+
 def test_request_shutdown_drops_p2p_keep_alive(monkeypatch):
     """An idle P2P scheduler stops keeping the engine alive at shutdown."""
     s = _make_scheduler(monkeypatch)
     s._nixl_enabled = True
     s._producer_session = MagicMock()
+    s._producer_session.has_in_flight.return_value = False
     assert s.has_pending_push_work() is True
 
     s.request_shutdown()
     assert s.has_pending_push_work() is False
     s._producer_session.stop_granting.assert_called_once_with()
+
+    s._nixl_enabled = False
+    s.shutdown()
+
+
+def test_request_shutdown_keeps_inflight_read_grant_pending(monkeypatch):
+    s = _make_scheduler(monkeypatch)
+    _seed_cached(s, "h1", n_blocks=1)
+    data = MagicMock()
+    data.get_agent_metadata.return_value = b"meta"
+    data.get_mem_descriptor.return_value = b"desc"
+    s._nixl_enabled = True
+    s._producer_session = ProducerSession(
+        transport=MagicMock(), data=data, cache=s._cache, compat_hash="hash"
+    )
+    req = XferReq(mm_hash="h1", compatibility_hash="hash", session_id="sess")
+    assert s._producer_session._grant_or_nack(req).status == XferStatus.OK
+
+    s.request_shutdown()
+    assert s.has_pending_push_work() is True
+
+    data.get_new_notifs.return_value = {"agent": [b"sess:h1"]}
+    s._producer_session._drain_notifs()
+    assert s.has_pending_push_work() is False
 
     s._nixl_enabled = False
     s.shutdown()

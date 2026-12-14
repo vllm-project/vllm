@@ -1207,7 +1207,15 @@ class ECCPUScheduler:
         once shutdown is requested.
         """
         keep_alive = self._nixl_enabled and not self._shutdown_requested
-        return keep_alive or self._cache.has_held_entries()
+        return (
+            keep_alive
+            or self._cache.has_unready_entries()
+            or bool(self._load_acks)
+            or (
+                self._producer_session is not None
+                and self._producer_session.has_in_flight()
+            )
+        )
 
     def request_shutdown(self) -> None:
         self._shutdown_requested = True

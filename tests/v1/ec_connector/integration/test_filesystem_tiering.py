@@ -19,9 +19,9 @@ from __future__ import annotations
 import json
 import os
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
-from threading import Barrier
+from threading import Barrier, Thread
 from typing import Any
 
 import pytest
@@ -139,6 +139,67 @@ def _wait_for_entries(cache_root: Path, timeout: float = 60) -> list[Path]:
             return entries
         time.sleep(0.1)
     raise AssertionError("no complete .ec entry was published before timeout")
+
+
+def _within(seconds: float, fn: Any, *args: Any) -> Any:
+    result: Future[Any] = Future()
+
+    def run() -> None:
+        try:
+            result.set_result(fn(*args))
+        except BaseException as e:
+            result.set_exception(e)
+
+    Thread(target=run, daemon=True).start()
+    return result.result(timeout=seconds)
+
+
+def test_keep_pause_completes_while_an_image_request_waits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if not current_platform.is_cuda() or current_platform.device_count() < 1:
+        pytest.skip("Requires one CUDA GPU")
+
+    monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "1")
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "1")
+    cache_root = tmp_path / "encoder-cache"
+    prompt = {
+        "prompt": "<|im_start|>user\n<|vision_start|><|image_pad|><|vision_end|>"
+        "Describe this image briefly.<|im_end|>\n<|im_start|>assistant\n",
+        "multi_modal_data": {"image": _image()},
+    }
+    params = SamplingParams(max_tokens=16, temperature=0, seed=0)
+    llm = LLM(
+        model=MODEL,
+        dtype="bfloat16",
+        max_model_len=4096,
+        max_num_seqs=1,
+        gpu_memory_utilization=0.8,
+        enforce_eager=True,
+        enable_prefix_caching=False,
+        ec_transfer_config=ECTransferConfig(**json.loads(_ec_config(cache_root))),
+    )
+    [first] = llm.generate(prompt, params, use_tqdm=False)
+
+    engine = llm.llm_engine
+    client: Any = engine.engine_core
+
+    def finish() -> list[Any]:
+        outputs = []
+        while engine.has_unfinished_requests():
+            outputs.extend(engine.step())
+        return outputs
+
+    try:
+        _within(60, client.call_utility, "pause_generation", "keep", False)
+        engine.add_request("waiting", prompt, params)
+        _within(60, client.call_utility, "pause_generation", "keep", True)
+        client.call_utility("resume_scheduler")
+        [output] = [o for o in _within(300, finish) if o.finished]
+    finally:
+        client.shutdown()
+    assert isinstance(output, RequestOutput)
+    assert output.outputs[0].text == first.outputs[0].text
 
 
 @pytest.mark.parametrize("request_count", [1, 2], ids=["single", "concurrent"])
