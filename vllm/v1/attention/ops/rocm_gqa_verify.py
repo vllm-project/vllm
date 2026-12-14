@@ -215,9 +215,9 @@ def fast_verify(
         sliding_window: vLLM's window in tokens, or -1 / 0 for full attention.
         layer: the attention layer, for its `_k_scale` / `_v_scale`.
         maps: the step's `verify_map` for full-attention layers, if prebuilt.
-        gate: `[tokens, heads, 64]`, contiguous per token (any row stride): the
-            decode rows are written as RMSNorm(o) * sigmoid(gate) per head, with no
-            norm weight and `eps`.
+        gate: `[tokens, heads, 64]`, contiguous per head (any token and head
+            strides): the decode rows are written as RMSNorm(o) * sigmoid(gate)
+            per head, with no norm weight and `eps`.
         eps: the gate's norm epsilon.
 
     Returns:
@@ -225,8 +225,8 @@ def fast_verify(
 
     """
     query_len = decode_max_query_len
-    # The merge epilogue reads the gate as `[row stride, 64, 1]`.
-    if gate is not None and gate.stride()[1:] != (HEAD_SIZE, 1):
+    # The merge epilogue reads a head's gate as 64 contiguous elements.
+    if gate is not None and gate.stride(2) != 1:
         return False
     if not uniform_query_len(num_decodes, num_decode_tokens, query_len):
         return False

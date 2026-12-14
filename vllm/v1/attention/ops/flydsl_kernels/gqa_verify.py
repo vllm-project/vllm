@@ -803,6 +803,7 @@ def _store_output(
     o_stride_1,
     GATE,
     g_stride_0,
+    g_stride_1,
     EPS,
     GATED: tl.constexpr,
 ):
@@ -811,7 +812,8 @@ def _store_output(
     if GATED:
         # the norm sees the attention output in the output dtype, as unfused
         o = o.to(OUT.dtype.element_ty).to(tl.float32)
-        gate = tl.load(GATE + token * g_stride_0 + head * 64 + d).to(tl.float32)
+        gate = tl.load(GATE + token * g_stride_0 + head * g_stride_1 + d)
+        gate = gate.to(tl.float32)
         o = o * (1 / tl.sqrt(tl.sum(o * o, axis=0) / 64 + EPS)) * tl.sigmoid(gate)
     tl.store(OUT + token * o_stride_0 + head * o_stride_1 + d, o)
 
@@ -829,6 +831,7 @@ def _reduce_splits(
     o_stride_1,
     GATE,
     g_stride_0,
+    g_stride_1,
     EPS,
     GATED: tl.constexpr,
     QLEN: tl.constexpr,
@@ -861,6 +864,7 @@ def _reduce_splits(
         o_stride_1,
         GATE,
         g_stride_0,
+        g_stride_1,
         EPS,
         GATED,
     )
@@ -939,6 +943,7 @@ def gqa_verify_window(
         out.stride(1),
         out if gate is None else gate,
         0 if gate is None else gate.stride(0),
+        0 if gate is None else gate.stride(1),
         eps,
         gate is not None,
         query_len,
@@ -1035,6 +1040,7 @@ def _reduce_balanced(
     QLEN: tl.constexpr,
     GATE,
     g_stride_0,
+    g_stride_1,
     EPS,
     GATED: tl.constexpr,
 ):
@@ -1075,6 +1081,7 @@ def _reduce_balanced(
         o_stride_1,
         GATE,
         g_stride_0,
+        g_stride_1,
         EPS,
         GATED,
     )
@@ -1195,6 +1202,7 @@ def gqa_verify_balanced(
         query_len,
         out if gate is None else gate,
         0 if gate is None else gate.stride(0),
+        0 if gate is None else gate.stride(1),
         eps,
         gate is not None,
         num_warps=2,

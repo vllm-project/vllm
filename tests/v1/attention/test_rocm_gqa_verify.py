@@ -336,21 +336,18 @@ def test_fast_verify_with_a_pool_beyond_32_bit_offsets(page, ql, window):
 
 @requires_gfx950
 @pytest.mark.parametrize("window", [0, 2048], ids=["full", "swa"])
-def test_fast_verify_declines_a_gate_with_padded_heads(window):
-    """The merge epilogue reads a token's gate heads 64 elements apart: a gate with
-    padded heads is left to the caller with the output untouched, and the same
-    case with packed heads matches the reference."""
+def test_fast_verify_with_a_gate_with_padded_heads(window):
+    """A gate whose heads are not 64 elements apart (padded heads) matches the
+    reference."""
     lens = [5000, 70, 2049]
     case = _make_case(lens, 32, 4, window, gated=True)
     packed = case.gate
     assert packed is not None
-    padded = torch.zeros((*packed.shape[:2], 2 * HD), dtype=packed.dtype, device="cuda")
+    padded = torch.full(
+        (*packed.shape[:2], 2 * HD), float("nan"), dtype=packed.dtype, device="cuda"
+    )
     case.gate = padded[..., :HD]
     case.gate.copy_(packed)
-    assert not case.run()
-    torch.accelerator.synchronize()
-    assert case.out.isnan().all()
-    case.gate = packed
     assert case.run()
     torch.accelerator.synchronize()
     _check(case.out, case.reference(lens), lens, QL)
