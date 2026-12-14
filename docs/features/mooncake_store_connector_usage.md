@@ -250,10 +250,12 @@ When `enable_store_tp_lcm` is absent or false, `prefill_tp_sizes` has no effect.
 
 #### Sharing MLA cache across PCP and DCP layouts
 
-MLA endpoints can share Store entries across different TP/PCP layouts when
-DCP and the stored cache layout match. For example, prefill TP1/PCP8/DCP8
+With DCP enabled (`DCP > 1`), MLA endpoints can share Store entries across
+different TP/PCP layouts when DCP and the stored cache layout match. For example,
+prefill TP1/PCP8/DCP8
 and decode TP8/PCP1/DCP8 use the same full-MLA key for each DCP shard.
-DCP rank follows `(tp_rank * pcp_size + pcp_rank) % dcp_size`.
+DCP groups are formed in TP/PCP chunk order, then sorted by global rank.
+Store keys use the resulting DCP group rank, matching the KV-cache shard.
 
 Full MLA is keyed by its DCP shard. Replicated MLA groups, such as a
 non-DCP-sharded sliding window, share one key across ranks. Ranks holding

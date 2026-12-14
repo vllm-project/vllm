@@ -6937,7 +6937,7 @@ def mla_store_worker_factory(tmp_path, monkeypatch):
         rank_sets = {
             "tp": [list(range(p * tp, (p + 1) * tp)) for p in range(pcp)],
             "pcp": [[p * tp + t for p in range(pcp)] for t in range(tp)],
-            "dcp": [dcp_order[i : i + dcp] for i in range(0, world_size, dcp)],
+            "dcp": [sorted(dcp_order[i : i + dcp]) for i in range(0, world_size, dcp)],
             "pp": [[i] for i in range(world_size)],
             "world": [list(range(world_size))],
         }
@@ -7064,21 +7064,30 @@ def test_hybrid_mla_disagg_keys_and_put_ownership(
     mla_store_worker_factory, dcp, store_options
 ):
     reference = None
-    for tp, pcp in [(1, 8), (2, 4), (8, 1)]:
+    topologies = [(1, 8), (2, 4), (4, 2), (8, 1)]
+    if dcp == 4:
+        topologies += [(1, 4), (2, 2), (4, 1)]
+    for tp, pcp in topologies:
+        world_size = tp * pcp
         ranks = [
             mla_store_worker_factory(
                 tp, pcp, dcp, rank, store_options=store_options, register=True
             )
-            for rank in range(8)
+            for rank in range(world_size)
         ]
+        if dcp == world_size:
+            assert [r.dcp_rank for r in ranks] == list(range(world_size))
         h = BlockHash(b"h" * 32)
         keys = [
             {r.token_dbs[group].store_layout.key_for(0, h) for r in ranks}
             for group in range(2)
         ]
         assert [len(group) for group in keys] == [dcp, 1]
-        assert reference is None or keys == reference
-        reference = keys
+        shard_keys = {
+            r.dcp_rank: r.token_dbs[0].store_layout.key_for(0, h) for r in ranks
+        }
+        assert reference is None or (keys, shard_keys) == reference
+        reference = keys, shard_keys
         normal = [Counter(), Counter()]
         boundary = [Counter(), Counter()]
         for rank in ranks:
@@ -7125,7 +7134,7 @@ def test_hybrid_mla_disagg_keys_and_put_ownership(
             count == 1 for group in [*normal, *boundary] for count in group.values()
         )
         events = store_connector.MooncakeStoreKVEvents(
-            8, ranks[0].group_tp_replication_factors
+            world_size, ranks[0].group_tp_replication_factors
         )
         full_event, window_event = [_make_block_stored(group_idx=g) for g in range(2)]
         events.add_events([window_event, *([full_event] * (dcp - 1))])
@@ -7136,20 +7145,27 @@ def test_hybrid_mla_disagg_keys_and_put_ownership(
     for rejected in ({"window_sharded": True}, {"mixed_full": True}):
         with pytest.raises(ValueError, match="PCP > 1"):
             mla_store_worker_factory(1, 8, dcp, 0, **rejected)
-    gqa_ranks = [
-        mla_store_worker_factory(2, 4, dcp, rank, mla=False) for rank in range(8)
-    ]
-    expected = {
-        r.token_dbs[0].store_layout.key_for(0, h).rsplit("@", 1)[0] for r in gqa_ranks
-    }
-    for rank in gqa_ranks:
-        token_len = 8 * rank.coord.lcm_block_size
-        hashes = [h] * (token_len // rank.hash_block_size)
-        rank.store.batch_is_exist.side_effect = lambda keys: [1] * len(keys)
-        assert rank.lookup(token_len, hashes) is not None
-        assert {
-            key.rsplit("@", 1)[0] for key in rank.store.batch_is_exist.call_args.args[0]
-        } == expected
+    gqa_topologies = [(2, 4), (4, 2)]
+    if dcp == 4:
+        gqa_topologies.append((2, 2))
+    for tp, pcp in gqa_topologies:
+        gqa_ranks = [
+            mla_store_worker_factory(tp, pcp, dcp, rank, mla=False)
+            for rank in range(tp * pcp)
+        ]
+        expected = {
+            r.token_dbs[0].store_layout.key_for(0, h).rsplit("@", 1)[0]
+            for r in gqa_ranks
+        }
+        for rank in gqa_ranks:
+            token_len = 8 * rank.coord.lcm_block_size
+            hashes = [h] * (token_len // rank.hash_block_size)
+            rank.store.batch_is_exist.side_effect = lambda keys: [1] * len(keys)
+            assert rank.lookup(token_len, hashes) is not None
+            assert {
+                key.rsplit("@", 1)[0]
+                for key in rank.store.batch_is_exist.call_args.args[0]
+            } == expected
 
 
 @pytest.mark.parametrize(

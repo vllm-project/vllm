@@ -1709,14 +1709,8 @@ class MooncakeStoreWorker:
         ) % self.pp_size
         self.dcp_size = get_dcp_group().world_size
         self.dcp_rank = get_dcp_group().rank_in_group if self.dcp_size > 1 else 0
+        # Writer copies follow TP x PCP chunk order, not DCP rank order.
         self._tp_pcp_rank = self.tp_rank * self.pcp_size + self.pcp_rank
-        expected_dcp_rank = self._tp_pcp_rank % self.dcp_size
-        assert expected_dcp_rank == self.dcp_rank, (
-            f"Store DCP rank order mismatch: tp_rank={self.tp_rank}, "
-            f"pcp_rank={self.pcp_rank}, pcp_size={self.pcp_size}, "
-            f"dcp_size={self.dcp_size}, expected={expected_dcp_rank}, "
-            f"actual={self.dcp_rank}"
-        )
         self.cp_kv_cache_interleave_size = parallel_config.cp_kv_cache_interleave_size
 
         assert vllm_config.kv_transfer_config is not None
@@ -2374,11 +2368,23 @@ class MooncakeStoreWorker:
                     else ((0, 0, 0),)
                 )
             if self.dcp_size > 1:
+                # Match initialize_model_parallel: chunk TP x PCP, then sort.
+                rank_order = [
+                    pcp_rank * self.tp_size + tp_rank
+                    for tp_rank in range(self.tp_size)
+                    for pcp_rank in range(self.pcp_size)
+                ]
+                dcp_ranks = {}
+                for start in range(0, len(rank_order), self.dcp_size):
+                    group_ranks = sorted(rank_order[start : start + self.dcp_size])
+                    dcp_ranks.update(
+                        (rank, dcp_rank) for dcp_rank, rank in enumerate(group_ranks)
+                    )
                 return tuple(
                     (
                         tp_rank,
                         pcp_rank,
-                        (tp_rank * self.pcp_size + pcp_rank) % self.dcp_size,
+                        dcp_ranks[pcp_rank * self.tp_size + tp_rank],
                     )
                     for pcp_rank in range(self.pcp_size)
                     for tp_rank in range(self.tp_size)
