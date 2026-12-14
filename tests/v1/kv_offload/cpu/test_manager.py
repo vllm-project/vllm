@@ -216,6 +216,34 @@ def test_on_step_end_reports_the_stored_events_and_stats():
     assert manager.on_step_end(StepEndContext()).events == []
 
 
+def test_on_step_end_quarantines_a_fatal_store():
+    manager = make_cpu_manager(num_chunks=4)
+    stored = to_keys([1])
+    manager.prepare_store(stored, _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE)
+    stored_chunk_id = manager._policy.get(stored[0]).chunk_id
+
+    manager.on_step_end(
+        StepEndContext(
+            [
+                CompletedTransfer(
+                    stored,
+                    _EMPTY_REQ_CTX,
+                    trigger=StoreTrigger.ON_COMPUTE,
+                    success=False,
+                    fatal=True,
+                )
+            ]
+        )
+    )
+
+    # The failed write left the index but its chunk stays out of the pool.
+    assert manager.lookup(stored[0], _EMPTY_REQ_CTX) is LookupResult.MISS
+    assert stored_chunk_id in manager._quarantined_chunk_ids
+    assert stored_chunk_id not in manager._free_list
+    with pytest.raises(AssertionError, match="quarantined chunks"):
+        manager.reset_cache()
+
+
 def test_on_step_end_completes_loads_and_failed_stores():
     manager = make_cpu_manager(num_chunks=4)
     loaded, failed = to_keys([1]), to_keys([2])

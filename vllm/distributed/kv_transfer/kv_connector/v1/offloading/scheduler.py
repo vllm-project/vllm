@@ -37,6 +37,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.state import (
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers import (
     OnComputeStoreHandler,
     OnHandoffStoreHandler,
+    OnPreemptionStoreHandler,
     StoreTriggerHandler,
 )
 from vllm.logger import init_logger
@@ -71,6 +72,10 @@ logger = init_logger(__name__)
 
 # A cache reset fence held this long is reported once.
 _RESET_FENCE_WARN_S = 60
+
+_STORE_HANDLER_CLASSES: dict[StoreTrigger, type[StoreTriggerHandler]] = {
+    cls.trigger: cls for cls in (OnComputeStoreHandler, OnPreemptionStoreHandler)
+}
 
 
 @dataclass(slots=True)
@@ -325,7 +330,11 @@ class OffloadingConnectorScheduler:
         handler_classes: list[type[StoreTriggerHandler]] = []
         if self.config.supports_handoff:
             handler_classes.append(OnHandoffStoreHandler)
-        handler_classes.append(OnComputeStoreHandler)
+        for trigger in self.config.store_triggers:
+            handler_cls = _STORE_HANDLER_CLASSES.get(trigger)
+            if handler_cls is None:
+                raise ValueError(f"Unsupported store trigger: {trigger!r}")
+            handler_classes.append(handler_cls)
         self._store_handlers: dict[StoreTrigger, StoreTriggerHandler] = {
             handler_cls.trigger: handler_cls(self.config, self._events_tracker)
             for handler_cls in handler_classes
@@ -1524,8 +1533,13 @@ class OffloadingConnectorScheduler:
                                 chunk_end - chunk_start
                             )
             if self._sliding_window_groups:
+                preempted = (
+                    scheduler_output.preempted_req_ids or ()
+                    if StoreTrigger.ON_PREEMPTION in self._store_handlers
+                    else ()
+                )
                 for req_id, req_status in self._req_status.items():
-                    if req_id in drains:
+                    if req_id in drains or req_id in preempted:
                         continue
                     # ends is the pre-extend length: later positions are fresh
                     # allocations from this step.
@@ -1595,6 +1609,10 @@ class OffloadingConnectorScheduler:
             len(job_status.keys),
             job_id,
         )
+
+        if trigger is StoreTrigger.ON_PREEMPTION:
+            # Flush before this step's forward can overwrite the freed GPU blocks.
+            self._current_batch_jobs_to_flush.add(job_id)
 
         if req_status.req.is_finished():
             # Register non-sliding-window blocks for flush detection.
@@ -1849,6 +1867,8 @@ class OffloadingConnectorScheduler:
             job_status = self._job_statuses[job_id]
             if job_id in meta.failed_jobs:
                 job_status.failed = True
+            if job_id in meta.fatal_jobs:
+                job_status.fatal = True
             job_status.pending_count -= count
             if job_status.pending_count > 0:
                 continue
@@ -1870,6 +1890,7 @@ class OffloadingConnectorScheduler:
                         req_context=req_status.make_req_context(),
                         trigger=job_status.trigger,
                         success=not job_status.failed,
+                        fatal=job_status.fatal,
                     )
                 )
             else:
@@ -1887,6 +1908,7 @@ class OffloadingConnectorScheduler:
                         req_context=req_status.make_req_context(),
                         trigger=None,
                         success=not job_status.failed,
+                        fatal=job_status.fatal,
                     )
                 )
                 if self._chunks_being_loaded:
