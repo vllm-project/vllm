@@ -302,6 +302,7 @@ class ServingGenerativeScoring(BaseServing):
                 lora_request=lora_request,
                 trace_headers=trace_headers,
                 priority=request.priority,
+                data_parallel_rank=self._get_data_parallel_rank(raw_request),
             )
         except asyncio.CancelledError:
             return self.create_error_response("Client disconnected")
