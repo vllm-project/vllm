@@ -161,6 +161,9 @@ class SharedOffloadRegion:
 
     Regions opened at the same `mmap_path` share its files.  The caller owns
     files at a custom path: pass no barrier to keep them for later openers.
+    `keep_path=True` keeps them past the barrier too, for a process that
+    maps the region after the workers do (the scheduler maps the HiSparse
+    host pool); the creator's cleanup removes them.
 
     `populate_shard=(index, count)` pre-faults only this worker's contiguous
     share, for layouts where every worker maps the same bytes. The barrier
@@ -191,6 +194,7 @@ class SharedOffloadRegion:
         populate: bool = True,
         mmap_path: str | None = None,
         registrar: HostRegistrar | None = None,
+        keep_path: bool = False,
     ) -> None:
         assert not private or (barrier is None and populate_shard is None)
         self.page_size = mmap.PAGESIZE
@@ -295,7 +299,7 @@ class SharedOffloadRegion:
             if barrier is not None:
                 barriers_remaining -= 1
                 barrier()
-                if self._creator:
+                if self._creator and not keep_path:
                     self._unlink()
                     self._creator = False
                     logger.info("Unlinked mmap file %s", self.mmap_path)

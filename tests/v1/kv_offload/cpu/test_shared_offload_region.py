@@ -54,6 +54,7 @@ def _make_region(
     populate_shard: tuple[int, int] | None = None,
     populate: bool = True,
     mmap_path: str | None = None,
+    keep_path: bool = False,
 ) -> SharedOffloadRegion:
     assert cpu_page_size % PAGE_SIZE == 0
     return SharedOffloadRegion(
@@ -66,6 +67,7 @@ def _make_region(
         populate_shard=populate_shard,
         populate=populate,
         mmap_path=mmap_path,
+        keep_path=keep_path,
     )
 
 
@@ -284,6 +286,7 @@ def _mp_hisparse_allocate_and_hold(
             parallel_config=SimpleNamespace(
                 data_parallel_index=0, local_world_size=local_world_size
             ),
+            kv_transfer_config=None,
         )
         _, region = runtime.allocate_hisparse_host_pools(
             config, [PAGE_SIZE], 4, PAGE_SIZE
@@ -1788,3 +1791,25 @@ def test_barrier_release_failure_keeps_original_error(iid, monkeypatch, failure_
 
     assert barrier.call_count == (2 if failure_phase == "population" else 1)
     assert not os.path.exists(f"/dev/shm/vllm_offload_{iid}.mmap")
+
+
+def test_kept_path_lets_a_later_process_map_the_region(iid):
+    """A region kept past the barrier can still be mapped by a process that
+    was not at it (the scheduler maps the HiSparse host pool after the
+    workers); both see the same bytes, and the creator's cleanup removes
+    the path."""
+    creator = _make_region(iid, barrier=lambda: None, keep_path=True)
+    try:
+        assert os.path.exists(creator.mmap_path)
+        creator.base_tensor[PAGE_SIZE + 7] = 42
+        joiner = _make_region(iid, rank=None, populate=False)
+        try:
+            assert joiner.base_tensor[PAGE_SIZE + 7] == 42
+            joiner.base_tensor[3] = 7
+            assert creator.base_tensor[3] == 7
+        finally:
+            joiner.cleanup()
+        assert os.path.exists(creator.mmap_path)
+    finally:
+        creator.cleanup()
+    assert not os.path.exists(creator.mmap_path)
