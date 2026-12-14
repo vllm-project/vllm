@@ -1230,6 +1230,11 @@ _MULTIMODAL_EXAMPLE_MODELS = {
         # required by current PrefixLM implementation
         max_num_batched_tokens=31872,
     ),
+    "Molmo3ForConditionalGeneration": _HfExamplesInfo(
+        "allenai/Molmo3-4B",
+        # required by current PrefixLM implementation
+        max_num_batched_tokens=16384,
+    ),
     "MuseGlimmerForConditionalGeneration": _HfExamplesInfo(
         "meta-models/Muse-Glimmer-30B",
     ),
