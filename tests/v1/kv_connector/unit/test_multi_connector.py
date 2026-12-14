@@ -380,6 +380,9 @@ class RangeTransport(KVConnectorBase_V1, SupportsHMA):
             self.options.get("async", True),
         )
 
+    def get_num_ready_matched_tokens(self, request, num_computed_tokens):
+        return max(0, self.options.get("endpoint", 0) - num_computed_tokens)
+
     def get_loaded_kv_cache_group_ids(self, request):
         return tuple(self.options.get("groups", [0]))
 
@@ -2680,15 +2683,13 @@ def test_multi_connector_mixed_hma_disables_hybrid_kv_cache(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("range_load", "counts", "expected"),
-    [(False, [0, 32, 64], 32), (False, [0, 0], 0), (True, [32, 64, 0], 64)],
+    ("policy", "endpoints", "expected"),
+    [(None, [0, 32, 64], 32), (None, [0, 0], 0), ("range_aware", [32, 64, 0], 64)],
 )
-def test_multi_connector_ready_matched_tokens(range_load, counts, expected):
+@pytest.mark.cpu_test
+def test_multi_connector_ready_matched_tokens(policy, endpoints, expected):
     """The first connector with a ready hit counts, as at admission; with
     range loads the largest hit is a lower bound of the combined one."""
-    connector = object.__new__(MultiConnector)
-    connector._range_load = range_load
-    connector._connectors = [
-        MagicMock(**{"get_num_ready_matched_tokens.return_value": n}) for n in counts
-    ]
-    assert connector.get_num_ready_matched_tokens(MagicMock(), 16) == expected
+    connector = _range_connector([{"endpoint": e} for e in endpoints], policy)
+    request = create_request(num_tokens=160)
+    assert connector.get_num_ready_matched_tokens(request, 0) == expected

@@ -3277,10 +3277,7 @@ class Scheduler(SchedulerInterface):
         if len(slots) < 2:
             return
 
-        # Requests waiting longer than the max wait go first, oldest first
-        # (earlier reorders can leave the queue out of arrival order); the rest
-        # by deepest cached prefix or fewest prompt tokens left to compute.
-        # Queue order breaks ties.
+        # Requests past the max wait go first, oldest first; then the key.
         deadline = time.time() - self.cache_aware_max_wait
         uncached_key = self.cache_aware_key == "uncached"
 
@@ -3306,8 +3303,7 @@ class Scheduler(SchedulerInterface):
             self.waiting.prepend_request(request)
 
     def _num_uncached_prompt_tokens(self, request: Request) -> int:
-        """Prompt tokens neither the GPU prefix cache nor the KV connector
-        could supply now. Side-effect free."""
+        """Prompt tokens neither the GPU prefix cache nor the connector has."""
         num_cached = self.kv_cache_manager.get_num_cached_tokens(request)
         if self.connector is not None:
             # Admission loads external tokens from a block boundary, and takes

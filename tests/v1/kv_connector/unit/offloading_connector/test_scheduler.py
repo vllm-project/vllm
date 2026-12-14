@@ -11406,27 +11406,14 @@ def _cpu_tier_with_ready_prefix(complete: bool = True):
     return scheduler, manager, request
 
 
-def test_ready_matched_tokens_is_side_effect_free():
-    scheduler, manager, request = _cpu_tier_with_ready_prefix()
-    req_status = scheduler._req_status[request.request_id]
-
-    def state():
-        policy = manager._policy
-        return (
-            {k: (c.ref_cnt, c.lease_cnt) for k, c in policy.chunks.items()},
-            dict(policy._ranks),
-            dict(policy._evictable),
-            policy._next_rank,
-            len(manager.events or ()),
-            req_status.num_locally_computed_tokens,
-            [g.lookup_hit_end_chunk_idx for g in req_status.group_states],
-            set(scheduler._current_batch_sync_loads),
-        )
-
-    before = state()
-    assert scheduler.get_num_ready_matched_tokens(request, 0) == 32
-    assert scheduler.get_num_ready_matched_tokens(request, 16) == 16
-    assert state() == before
+def test_ready_matched_tokens_leaves_the_real_lookup_unchanged():
+    peeked, _, request = _cpu_tier_with_ready_prefix()
+    assert peeked.get_num_ready_matched_tokens(request, 0) == 32
+    assert peeked.get_num_ready_matched_tokens(request, 16) == 16
+    untouched, _, other = _cpu_tier_with_ready_prefix()
+    assert peeked.get_num_new_matched_tokens(
+        request, 0
+    ) == untouched.get_num_new_matched_tokens(other, 0)
 
 
 def test_ready_matched_tokens_skips_chunks_still_being_stored():

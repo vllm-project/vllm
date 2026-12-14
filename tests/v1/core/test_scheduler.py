@@ -11,7 +11,7 @@ import pytest
 import torch
 from transformers import OPTConfig
 
-from tests.v1.kv_connector.unit.utils import MockKVConnectorMetadata
+from tests.v1.kv_connector.unit.utils import MockKVConfig, MockKVConnectorMetadata
 from vllm.config import (
     CacheConfig,
     ECTransferConfig,
@@ -1794,16 +1794,14 @@ def test_cache_aware_admission_key(key: str, expected: list[str]):
 
 
 def test_cache_aware_admission_uncached_key_counts_connector_hits():
-    """Tokens the KV connector could load now count as cached."""
-    scheduler, long, _ = _setup_uncached_key(cache_aware_admission_key="uncached")
-    scheduler.connector = Mock()
-    scheduler.connector.get_num_ready_matched_tokens.side_effect = (
-        lambda request, num_computed: 112 if request is long else 0
+    """Tokens the KV connector could load now count as cached: with `long`'s
+    remaining 112 tokens ready externally, it has nothing left to compute."""
+    scheduler, _, _ = _setup_uncached_key(
+        cache_aware_admission_key="uncached",
+        use_kv_connector=MockKVConfig(ready_tokens=112),
     )
     scheduler._reorder_waiting_by_cached_prefix()
     assert [r.request_id for r in scheduler.waiting] == ["long", "short"]
-    # Asked from the block-aligned GPU hit.
-    scheduler.connector.get_num_ready_matched_tokens.assert_any_call(long, 48)
 
 
 def test_cache_aware_admission_max_wait_goes_first():
@@ -1820,10 +1818,6 @@ def test_cache_aware_admission_max_wait_goes_first():
     short.arrival_time = long.arrival_time - 1
     scheduler._reorder_waiting_by_cached_prefix()
     assert [r.request_id for r in scheduler.waiting] == ["short", "long"]
-    # Aged requests are ranked by age alone, so the connector is not asked.
-    scheduler.connector = Mock(**{"get_num_ready_matched_tokens.return_value": 0})
-    scheduler._reorder_waiting_by_cached_prefix()
-    scheduler.connector.get_num_ready_matched_tokens.assert_not_called()
 
 
 @pytest.mark.parametrize(

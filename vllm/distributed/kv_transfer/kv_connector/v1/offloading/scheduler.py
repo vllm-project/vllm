@@ -116,8 +116,7 @@ class _LookupProbe:
     # Readable tokens of the full-attention prefix. The tail search may extend
     # past it, but the shared-prefix junction may not.
     readable_full_attention_boundary: int | None = None
-    # If set, the walk reads only this tier's ready chunks and records nothing
-    # (get_num_ready_matched_tokens).
+    # If set, read only this tier's ready chunks and record nothing.
     peek_tier: CPUOffloadingManager | None = None
 
 
@@ -527,8 +526,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
     def _lookup_key(
         self, key: OffloadKey, req_context: ReqContext, probe: _LookupProbe
     ) -> LookupResult:
-        """The manager's lookup, or with `probe.peek_tier`, a read of that tier
-        alone that reports only ready chunks and changes nothing."""
+        """The manager's lookup, or a read-only lookup in `probe.peek_tier`."""
         if probe.peek_tier is None:
             return _manager_lookup(self, key, req_context, probe=probe)
         if (
@@ -1260,13 +1258,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
         num_computed_tokens: int,
         max_num_new_tokens: int | None = None,
     ) -> int:
-        """Complete-chunk tokens beyond `num_computed_tokens` ready in the CPU
-        tier, under the same group rules as a real lookup.
-
-        Side-effect free: the walk reads only ready chunks of the CPU tier (no
-        LRU touch, promotion, events or stats), and the request fields the
-        walk writes are restored.
-        """
+        """Ready CPU-tier tokens, under the group rules of a real lookup."""
         req_status = self._req_status.get(request.request_id)
         cpu_tier = self.manager
         if isinstance(cpu_tier, TieringOffloadingManager):
@@ -1281,8 +1273,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
             or not self.access_mode.can_read
         ):
             return 0
-        # Opened like a real lookup; closed by build_connector_meta.
-        self._acquire_step()
+        self._acquire_step()  # released in build_connector_meta
         saved_computed = req_status.num_locally_computed_tokens
         saved_ends = [s.lookup_hit_end_chunk_idx for s in req_status.group_states]
         req_status.num_locally_computed_tokens = num_computed_tokens

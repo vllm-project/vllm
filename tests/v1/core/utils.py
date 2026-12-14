@@ -192,6 +192,7 @@ def create_scheduler(
                 "num_defers_before_matching": (
                     use_kv_connector.num_defers_before_matching
                 ),
+                "ready_tokens": use_kv_connector.ready_tokens,
             },
         )
     elif isinstance(use_kv_connector, str):
