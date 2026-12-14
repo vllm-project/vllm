@@ -729,7 +729,7 @@ class RadioModel(nn.Module):
         """Load RADIO checkpoint weights, remapping legacy remote-code and
         native Transformers keys onto this module tree via
         `hf_to_vllm_mapper`."""
-        if isinstance(weights, dict):
+        if isinstance(weights, Mapping):
             # `.items()` alone does not satisfy the iterable-of-pairs type:
             # a dict narrowed from the iterable member is seen as keyed by
             # the pair type itself.
