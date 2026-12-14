@@ -613,3 +613,85 @@ def test_norm_weights_match_qk_norm_rope_then_cache(num_tokens, use_rope):
     torch.testing.assert_close(qkv[:, qsz:], reference[:, qsz:])
     assert_fp8_cache_close(q_fp8.view(torch.uint8), expected_q.view(torch.uint8))
     assert_fp8_cache_close(cache, expected_cache)
+
+
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm backend gate")
+@pytest.mark.parametrize(
+    "layer_id,bypass",
+    [(0, True), (3, True), (0, False)],
+    ids=["swa", "global", "no-bypass"],
+)
+def test_rocm_ergo_attention_takes_the_fused_kv_insert(
+    monkeypatch, dist_init, layer_id, bypass
+):
+    """Ergo's AMD attention writes K/V in the fused op and passes attention no
+    K/V, unless the backend keeps its own KV write."""
+    from tests.v1.attention.utils import create_vllm_config
+    from vllm.config import set_current_vllm_config
+    from vllm.models.ergo.amd import attention as ergo_attention
+    from vllm.models.ergo.configs import ErgoConfig
+    from vllm.utils.torch_utils import set_default_torch_dtype
+    from vllm.v1.attention.backends.registry import AttentionBackendEnum
+    from vllm.v1.attention.backends.rocm_aiter_fa import AiterFlashAttentionBackend
+
+    monkeypatch.setattr(
+        AiterFlashAttentionBackend, "supports_kv_cache_update_bypass", bypass
+    )
+    vllm_config = create_vllm_config(dtype="bfloat16")
+    vllm_config.attention_config.backend = AttentionBackendEnum.ROCM_AITER_FA
+    config = ErgoConfig(hidden_size=256, num_attention_heads=8, num_key_value_heads=1)
+    with (
+        set_current_vllm_config(vllm_config),
+        set_default_torch_dtype(torch.bfloat16),
+        torch.device("cuda"),
+    ):
+        layer = ergo_attention.ErgoAttention(
+            config, layer_id, vllm_config.cache_config, None, f"layers.{layer_id}"
+        )
+    layer.wqkv.weight.data.normal_(std=0.02)
+    layer.wo.weight.data.normal_(std=0.02)
+
+    num_tokens, block_size = 5, vllm_config.cache_config.block_size
+    kv_cache = torch.zeros(
+        4, 1, block_size, 2 * config.head_dim, device="cuda", dtype=torch.bfloat16
+    )
+    slots = torch.arange(num_tokens, device="cuda", dtype=torch.int64)
+    monkeypatch.setattr(
+        ergo_attention,
+        "get_attention_context",
+        lambda _: (None, layer.attn, kv_cache, slots),
+    )
+    inserts: list[dict] = []
+    insert = ops.fused_muse_spark_qknorm_rope_kv_insert
+
+    def spy(*args, **kwargs):
+        inserts.append(kwargs)
+        insert(*args, **kwargs)
+
+    monkeypatch.setattr(
+        ergo_attention.ops, "fused_muse_spark_qknorm_rope_kv_insert", spy
+    )
+    attended: list[tuple] = []
+
+    def attend(query, key, value, **kwargs):
+        attended.append((key, value))
+        return torch.zeros_like(query)
+
+    monkeypatch.setattr(layer.attn, "forward", attend)
+
+    positions = torch.arange(num_tokens, device="cuda", dtype=torch.int64)
+    x = torch.randn(num_tokens, config.hidden_size, device="cuda", dtype=torch.bfloat16)
+    layer(positions, x)
+
+    assert layer.fuse_kv_insert is bypass
+    assert layer.attn.kv_cache_update_bypass is bypass
+    ((key, value),) = attended
+    if bypass:
+        (kwargs,) = inserts
+        assert kwargs["kv_cache"] is kv_cache and kwargs["slot_mapping"] is slots
+        assert key is None and value is None
+        assert kv_cache[0, :, :num_tokens].ne(0).any(dim=-1).all()
+        assert not kv_cache[0, :, num_tokens:].any()
+    else:
+        assert not inserts
+        assert key is not None and value is not None
