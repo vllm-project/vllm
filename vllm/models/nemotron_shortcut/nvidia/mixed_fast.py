@@ -239,6 +239,17 @@ class SparseDecodeLauncher:
 # ---------------------------------------------------------------------------
 
 
+def _rows_share_slots(read: torch.Tensor, scatter: torch.Tensor) -> bool:
+    """Whether two rows of a CAKE MTP call read or write the same state slot,
+    as CUDA graph warm-up batches do (every row on slot 0)."""
+    rows = torch.arange(read.shape[0], device=read.device)
+    slots = torch.cat((read, scatter.flatten())).long()
+    owners = torch.cat((rows, rows.repeat_interleave(scatter.shape[1])))
+    live = slots >= 0
+    slots, owners = slots[live], owners[live]
+    return torch.stack((slots, owners)).unique(dim=1).shape[1] != slots.unique().numel()
+
+
 class CakeMtpLauncher:
     """Drop-in for `flashinfer.cake_gdp.cake_gated_delta_product_mtp` as the
     GDP spec branch calls it (keyword arguments; BF16 activations, an FP32
@@ -263,7 +274,9 @@ class CakeMtpLauncher:
     with no state writes into a copy of the output, then the wrapper's call
     (the one that counts), and raises unless both outputs are bit-identical.
     A key first seen inside a capture is captured through the wrapper, since
-    building the launch loads the kernel's module. Calls outside the rules
+    building the launch loads the kernel's module. So is a first call whose
+    rows share a state slot, where FlashInfer's output is undefined: a later
+    call of the key is checked. Calls outside the rules
     below go through the wrapper. The loader helpers are read when the
     launcher is built, so a FlashInfer release that moves them fails there.
     """
@@ -404,8 +417,13 @@ class CakeMtpLauncher:
                 # Building the launch loads the kernel's module: not inside
                 # a capture.
                 return self.wrapper(**kwargs)
+            check = _host_may_wait()
+            if check and _rows_share_slots(initial_state_indices, ssm_state_indices):
+                # FlashInfer's call is undefined there (rows race on a slot),
+                # so it cannot be checked against: check a later call.
+                return self.wrapper(**kwargs)
             entry = self.entries[key] = self._entry(kwargs)
-            if _host_may_wait():
+            if check:
                 return self._checked_call(entry, kwargs)
         values = self._values(
             q,

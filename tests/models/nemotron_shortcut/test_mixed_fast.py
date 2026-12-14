@@ -215,11 +215,12 @@ def test_sparse_decode_launcher_checks_once_and_raises_on_a_mismatch(monkeypatch
         launcher()(query, torch.zeros_like(expected), tables, lengths)
 
 
-def _cake_case(width: int):
+def _cake_case(width: int, shared_slot: bool = False):
     """`call(fn, pool)`, one CAKE MTP call of `fn` (FlashInfer's function or a
     launcher) on a state pool into a new output that it returns, and the pool
     to copy for it: a decode that writes its state back in place (width 1) or
-    a verify window that scatters a state per token."""
+    a verify window that scatters a state per token. `shared_slot` puts every
+    row on one read slot."""
     batch, heads, n, key, value = 3, 8, 2, 128, 64
     gen = torch.Generator(device="cuda").manual_seed(width)
 
@@ -236,6 +237,8 @@ def _cake_case(width: int):
     pool = randn(batch * (width + 1) + 1, heads, value, key, dtype=torch.float32)
     read = torch.arange(1, batch + 1, device="cuda", dtype=torch.int32)
     read[1] = -1  # a padding row: no read, no output, no write
+    if shared_slot:  # as CUDA graph warm-up batches: every row on one slot
+        read.fill_(1)
     if width == 1:  # the mixer's decode: the new state back into its slot
         slots = read[:, None].clone()
     else:
@@ -349,3 +352,26 @@ def test_cake_mtp_launcher_skips_the_wrapper(monkeypatch):
     assert torch.equal(got, expected)
     assert torch.equal(state, expected_pool)
     assert wrapper_calls == [1]
+
+
+@pytest.mark.skipif(
+    not any(current_platform.is_device_capability(cap) for cap in (90, 100, 103))
+    or bool(missing_gdp_kernels()),
+    reason="needs FlashInfer's CAKE GDP kernels on SM90 or SM10x",
+)
+@torch.inference_mode()
+def test_cake_mtp_launcher_defers_the_check_when_rows_share_a_slot():
+    """A first call whose rows share a state slot (FlashInfer's output is then
+    undefined) goes through the wrapper without the check; the next call of
+    the same key, with a slot per row, is checked and builds the launch."""
+    launcher = mixed_fast.CakeMtpLauncher()
+    shared, pool = _cake_case(1, shared_slot=True)
+    shared(launcher, pool.clone())
+    assert not launcher.entries
+    call, pool = _cake_case(1)
+    expected_pool = pool.clone()
+    expected = call(launcher.wrapper, expected_pool)
+    state = pool.clone()
+    assert torch.equal(call(launcher, state), expected)
+    assert torch.equal(state, expected_pool)
+    assert len(launcher.entries) == 1
