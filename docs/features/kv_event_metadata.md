@@ -127,9 +127,10 @@ The primary CPU scope is also omitted when a registered alias or `module_path`
 loads `P2PSecondaryTierManager` or a subclass. Peer lookups determine which
 chunks can be fetched.
 
-Resource declarations are retained internally in either publication mode. A
-filesystem path, bucket name, `CPU`/`STORAGE` medium, or `LOCAL`/`REMOTE` locality
-does not establish scope. `LOCAL` and `shared` can coexist. `ownership` continues
+The cache manager attaches instance scope only when metadata is enabled.
+Offload tiers retain their resource declarations internally in either mode.
+A filesystem path, bucket name, `CPU`/`STORAGE` medium, or `LOCAL`/`REMOTE`
+locality does not establish scope. `LOCAL` and `shared` can coexist. `ownership` continues
 to identify an offload tier; it is independent of source and scope.
 
 `shared` is a deployment property, not authorization, a globally unique storage

@@ -323,19 +323,7 @@ class KVConnectorBase_V1(ABC):
         self._kv_cache_config = kv_cache_config
         self._kv_cache_manager: KVCacheManager | None = None
         self._role = role
-        self._kv_event_source = KVEventSource(
-            source_id="connector/0",
-            connector_name=self._kv_transfer_config.kv_connector,
-        )
-        self._enable_kv_cache_events = (
-            vllm_config.kv_events_config is not None
-            and vllm_config.kv_events_config.enable_kv_cache_events
-        )
-        self._enable_kv_event_metadata = (
-            self._enable_kv_cache_events
-            and vllm_config.kv_events_config is not None
-            and vllm_config.kv_events_config.enable_kv_event_metadata
-        )
+        self._kv_event_source: KVEventSource | None = None
 
     @property
     def role(self) -> KVConnectorRole:
@@ -877,23 +865,19 @@ class KVConnectorBase_V1(ABC):
         """
         return ()
 
-    def _set_event_source_id(self, source_id: str) -> None:
+    def bind_event_source(self, source_id: str | None = None) -> None:
+        """Assign the configured position before collecting scheduler events."""
         self._kv_event_source = KVEventSource(
-            source_id=source_id,
+            source_id=source_id or "connector/0",
             connector_name=self._kv_transfer_config.kv_connector,
         )
 
     def take_events_with_metadata(self) -> Iterable["KVCacheEvent"]:
-        """Drain aggregated events with this configured connector's source.
-
-        Shallow copies preserve producer-owned events and payload lists.
-        """
-        for event in self.take_events():
-            yield (
-                replace(event, source=self._kv_event_source)
-                if self._enable_kv_event_metadata
-                else event
-            )
+        """Attribute events without changing producer-owned objects."""
+        source = self._kv_event_source
+        if source is None:
+            return self.take_events()
+        return (replace(event, source=source) for event in self.take_events())
 
     def has_pending_block_frees(self) -> bool:
         """Whether pending transfers can release blocks instead of preemption."""

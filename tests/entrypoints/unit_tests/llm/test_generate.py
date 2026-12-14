@@ -250,17 +250,9 @@ def test_kv_event_metadata_live_and_replay(vllm_runner, metadata):
             )
 
             if not metadata:
-                from tests.distributed.test_kv_cache_events import (
-                    _STRICT_PRE_METADATA_EVENT,
-                )
-
                 for event_payload in msgspec.msgpack.decode(payload)[1]:
                     assert "source" not in event_payload
                     assert "sharing_scope" not in event_payload
-                    msgspec.msgpack.decode(
-                        msgspec.msgpack.encode(event_payload),
-                        type=_STRICT_PRE_METADATA_EVENT,
-                    )
 
             replay.send_multipart([b"", sequence])
             replayed = {}

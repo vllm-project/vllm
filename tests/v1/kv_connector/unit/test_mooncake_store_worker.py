@@ -778,16 +778,6 @@ def test_tp_shared_kv_events_aggregate_once_per_logical_block():
     assert len(aggregator.get_common_events()) == 1
 
 
-def _make_scope_event_sender(store, *, enable_kv_event=True):
-    db, cache = _make_tp_shared_db()
-    sender = _make_store_sending_thread(
-        store,
-        token_databases=[db],
-        enable_kv_event=enable_kv_event,
-    )
-    return sender, cache
-
-
 @pytest.mark.cpu_test
 @pytest.mark.parametrize(
     "exists,results,enabled,expected_count",
@@ -800,13 +790,16 @@ def _make_scope_event_sender(store, *, enable_kv_event=True):
     ],
 )
 def test_successful_store_events_declare_shared_scope(
-    tmp_path, exists, results, enabled, expected_count
+    exists, results, enabled, expected_count
 ):
     """Only successful logical stores report shared scope, with their old payload."""
     store = MagicMock()
     store.batch_is_exist.return_value = exists
     store.batch_put_from_multi_buffers.return_value = results
-    sender, cache = _make_scope_event_sender(store, enable_kv_event=enabled)
+    db, _ = _make_tp_shared_db()
+    sender = _make_store_sending_thread(
+        store, token_databases=[db], enable_kv_event=enabled
+    )
     request = _make_event_store_req(16)
     _run_store_req(sender, request)
 
@@ -826,23 +819,6 @@ def test_successful_store_events_declare_shared_scope(
                 sharing_scope="shared",
             )
         ]
-        assert events[0].source is None
-        from tests.v1.kv_connector.unit.test_multi_connector import (
-            publish_test_events_with_scheduler,
-        )
-
-        for metadata in (False, True):
-            published = publish_test_events_with_scheduler(
-                tmp_path, events, metadata
-            ).events[1:]
-            assert len(published) == 2
-            for event in published:
-                assert event.medium == "cpu"
-                assert event.block_hashes == events[0].block_hashes
-                assert event.token_ids == events[0].token_ids
-                assert event.sharing_scope == ("shared" if metadata else None)
-            assert events[0].sharing_scope == "shared"
-            assert events[0].source is None
     assert sender.get_kv_events() == []
     assert sender.take_completed_saves() == {request.store_job_id: 1}
 

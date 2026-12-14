@@ -85,3 +85,7 @@ class KVEventsConfig(PublisherConfig, _KVEventsToggle):
     @property
     def enable_events(self) -> bool:
         return self.enable_kv_cache_events
+
+    @property
+    def metadata_enabled(self) -> bool:
+        return self.enable_kv_cache_events and self.enable_kv_event_metadata

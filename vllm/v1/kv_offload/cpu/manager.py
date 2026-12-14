@@ -88,11 +88,9 @@ class CPUOffloadingManager(OffloadingManager):
         store_threshold: int = 1,
         max_tracker_size: int = 64_000,
         info: CPUOffloadingInfo | None = None,
-        *,
-        sharing_scope: SharingScope | None = "instance",
     ):
         self.medium: Medium = Medium.CPU
-        self.sharing_scope = sharing_scope
+        self.sharing_scope: SharingScope | None = "instance"
         self._num_chunks: int = num_chunks
         self._config_info: ConfigInfoMapping = (
             info.as_config_info() if info is not None else {}

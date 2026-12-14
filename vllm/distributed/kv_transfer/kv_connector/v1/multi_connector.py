@@ -243,9 +243,6 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
             self._connectors.append(connector_cls(temp_config, role, kv_cache_config))
             self._ktc_kv_transfer_config.append(temp_config.kv_transfer_config)
 
-        if self._enable_kv_cache_events:
-            self._set_child_event_source_ids("connector")
-
         self._range_load = load_policy == "range_aware"
         self._scheduler_block_size = None
         if self._range_load:
@@ -1116,13 +1113,11 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         for c in self._connectors:
             yield from c.take_events()
 
-    def _set_event_source_id(self, source_id: str) -> None:
-        super()._set_event_source_id(source_id)
-        self._set_child_event_source_ids(source_id)
-
-    def _set_child_event_source_ids(self, source_id: str) -> None:
+    def bind_event_source(self, source_id: str | None = None) -> None:
+        super().bind_event_source(source_id)
+        prefix = source_id or "connector"
         for index, connector in enumerate(self._connectors):
-            connector._set_event_source_id(f"{source_id}/{index}")
+            connector.bind_event_source(f"{prefix}/{index}")
 
     def take_events_with_metadata(self) -> Iterable["KVCacheEvent"]:
         if type(self).take_events is not MultiConnector.take_events:

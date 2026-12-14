@@ -25,6 +25,7 @@ from vllm.distributed.kv_events import (
     AllBlocksCleared,
     BlockRemoved,
     BlockStored,
+    KVEventSource,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
 from vllm.distributed.kv_transfer.kv_connector.v1.hisparse.connector import (
@@ -1807,9 +1808,11 @@ def test_hisparse_events_report_host_and_device_placement(lookahead):
     assert _allocate_scheduled(manager, request, 64) is not None
     _publish_hisparse_pages(manager)
 
+    source = KVEventSource("cache_manager")
     stored = [
-        event for event in manager.take_events() if isinstance(event, BlockStored)
+        event for event in manager.take_events(source) if isinstance(event, BlockStored)
     ]
+    assert all(event.source == source for event in stored)
     assert {
         (event.group_idx, event.medium, event.sharing_scope) for event in stored
     } == {
@@ -1829,8 +1832,9 @@ def test_hisparse_events_report_host_and_device_placement(lookahead):
 
     host_block = manager.get_blocks(request.request_id).blocks[0][0]
     _host_manager(manager).block_pool.evict_blocks({host_block.block_id})
-    [removed] = manager.take_events()
+    [removed] = manager.take_events(source)
     assert isinstance(removed, BlockRemoved)
+    assert removed.source == source
     assert removed.medium == MEDIUM_CPU
     assert removed.sharing_scope == "instance"
     assert removed.group_idx == 0
@@ -4405,7 +4409,7 @@ def test_kv_cache_events(blocks_to_cache: int):
     )
     assert len(block.token_ids) == block.block_size * len(block.block_hashes)
     assert block.kv_cache_spec_kind == KVCacheSpecKind.FULL_ATTENTION.value
-    assert block.sharing_scope == "instance"
+    assert block.sharing_scope is None
     assert block.source is None
     assert len(manager.block_pool.kv_event_queue) == 0
 
@@ -4422,7 +4426,7 @@ def test_kv_cache_events(blocks_to_cache: int):
     for blocks in events[:-1]:
         assert isinstance(blocks, BlockRemoved)
         assert blocks.block_hashes[0] in stored_block_hash
-        assert blocks.sharing_scope == "instance"
+        assert blocks.sharing_scope is None
         assert blocks.source is None
     assert len(events) == blocks_to_cache + 1
     assert isinstance(events[-2], BlockRemoved)

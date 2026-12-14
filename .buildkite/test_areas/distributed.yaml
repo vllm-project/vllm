@@ -8,19 +8,30 @@ steps:
   - image-build-cpu
   device: cpu-small
   timeout_in_minutes: 10
-  working_dir: "/vllm-workspace/tests"
+  working_dir: "/vllm-workspace/"
   source_file_dependencies:
-  - vllm/distributed/kv_events.py
   - vllm/config/kv_events.py
-  - vllm/distributed/kv_transfer/kv_connector/
-  - vllm/v1/core/
-  - vllm/v1/kv_offload/
-  - tests/distributed/
+  - vllm/distributed/kv_events.py
+  - vllm/distributed/kv_transfer/kv_connector/factory.py
+  - vllm/distributed/kv_transfer/kv_connector/v1/base.py
+  - vllm/distributed/kv_transfer/kv_connector/v1/multi_connector.py
+  - vllm/distributed/kv_transfer/kv_connector/v1/mooncake_store/worker.py
+  - vllm/distributed/kv_transfer/kv_connector/v1/offloading/events.py
+  - tests/distributed/conftest.py
+  - tests/distributed/test_kv_cache_events.py
+  - tests/distributed/test_events.py
   commands:
   - >-
     pytest -v -s
-    distributed/test_kv_cache_events.py
-    distributed/test_events.py
+    tests/distributed/test_kv_cache_events.py
+    tests/distributed/test_events.py
+  - >-
+    pytest -v -s
+    tests/v1/kv_connector/unit/test_multi_connector.py
+    tests/v1/kv_connector/unit/test_mooncake_store_connector.py
+    tests/v1/kv_connector/unit/test_mooncake_store_worker.py
+    tests/v1/kv_connector/unit/offloading_connector/test_events.py
+    -k 'connector_metadata or scheduler_metadata or scope'
 
 - label: ":nvidia: (L4) Distributed Comm Ops"
   key: distributed-comm-ops

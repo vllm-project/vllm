@@ -77,6 +77,7 @@ steps:
     - vllm/config/
     - vllm/env_override.py
     - vllm/distributed/
+    - "!vllm/distributed/kv_transfer/"
     - vllm/engine/
     - vllm/entrypoints/pooling/
     - vllm/inputs/
@@ -99,7 +100,6 @@ steps:
     - tests/v1/worker
     - tests/v1/streaming_input
     - tests/v1/kv_connector/unit
-    - tests/distributed/test_kv_cache_events.py
     - tests/v1/ec_connector/unit
     - tests/v1/metrics
     - tests/entrypoints/e2e/openai/correctness/test_lmeval.py
@@ -433,6 +433,7 @@ steps:
   source_file_dependencies:
     - vllm/config/
     - vllm/distributed/
+    - "!vllm/distributed/kv_transfer/"
     - vllm/engine/
     - vllm/inputs/
     - vllm/lora/
@@ -447,7 +448,6 @@ steps:
     - vllm/utils/
     - vllm/v1/
     - tests/v1
-    - tests/distributed/test_kv_cache_events.py
     - tests/watermarking
     - examples/disaggregated/mooncake_connector/mooncake_connector_proxy.py
     - rust/src/engine-core-client/src/tests/kv_event_batch_vector.json

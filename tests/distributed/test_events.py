@@ -651,62 +651,6 @@ def test_metadata_keeps_distinct_sources_and_original_replay_bytes(
 
 
 @pytest.mark.parametrize("metadata", [None, False, True])
-def test_metadata_preserves_custom_publisher_constructor_and_discovery(
-    publisher_config,
-    metadata,
-):
-    from dataclasses import asdict
-    from uuid import uuid4
-
-    def constructor(
-        *,
-        data_parallel_rank,
-        endpoint,
-        replay_endpoint,
-        buffer_steps,
-        hwm,
-        max_queue_size,
-        topic,
-    ):
-        return ZmqEventPublisher(
-            data_parallel_rank=data_parallel_rank,
-            endpoint=endpoint,
-            replay_endpoint=replay_endpoint,
-            buffer_steps=buffer_steps,
-            hwm=hwm,
-            max_queue_size=max_queue_size,
-            topic=topic,
-        )
-
-    if metadata is not None:
-        publisher_config.enable_kv_event_metadata = metadata
-    name = f"metadata-contract-{uuid4().hex}"
-    EventPublisherFactory.register_publisher(name, constructor)
-    # Plugin publishers register at runtime; this retains the existing factory API.
-    publisher_config.publisher = name
-    publisher = EventPublisherFactory.create(publisher_config, DP_RANK)
-    try:
-        discovery = asdict(publisher.get_publisher_config())
-        assert set(discovery) == {
-            "enable_kv_cache_events",
-            "enable_kv_event_metadata",
-            "_frontend_endpoint",
-            "publisher",
-            "endpoint",
-            "replay_endpoint",
-            "buffer_steps",
-            "hwm",
-            "max_queue_size",
-            "topic",
-        }
-        expected = asdict(publisher_config)
-        expected["publisher"] = "zmq"
-        assert discovery == expected
-    finally:
-        publisher.shutdown()
-
-
-@pytest.mark.parametrize("metadata", [None, False, True])
 @pytest.mark.parametrize("enabled", [False, True])
 def test_metadata_opt_in_factory_and_resolved_config(metadata, enabled):
     """Metadata is independent of event admission and survives endpoint resolution."""

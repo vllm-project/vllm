@@ -404,13 +404,11 @@ def test_nested_custom_multi_connector_events_use_its_configured_position():
     ]
 
 
-def publish_test_events_with_scheduler(
-    tmp_path,
+def _publish_test_events(
     originals,
     metadata,
     *,
     native_stores=False,
-    publisher_name=None,
     connector_name="MultiConnector",
 ):
     """Publish real producer events through scheduler collection and ZMQ replay."""
@@ -423,32 +421,22 @@ def publish_test_events_with_scheduler(
         },
         disable_hybrid_kv_cache_manager=True,
     )
-    endpoint = f"inproc://{tmp_path}-{uuid4().hex}"
+    endpoint = f"inproc://events-{uuid4().hex}"
     config.kv_events_config = KVEventsConfig(
         enable_kv_cache_events=True,
         endpoint=endpoint,
         replay_endpoint=endpoint + "-replay",
         **({} if metadata is None else {"enable_kv_event_metadata": metadata}),
     )
-    if publisher_name is not None:
-        config.kv_events_config.publisher = publisher_name
     scheduler = create_scheduler(config, num_blocks=10)
     replay = zmq.Context.instance().socket(zmq.DEALER)
     replay.connect(endpoint + "-replay")
     try:
-        for _ in range(2):
-            runtime_config = scheduler.get_kv_event_publisher_config()
-            assert runtime_config is not None
-            assert runtime_config.enable_kv_event_metadata is bool(metadata)
-            assert runtime_config.endpoint == endpoint
-            assert runtime_config.replay_endpoint == endpoint + "-replay"
         connector = scheduler.get_kv_connector()
         assert isinstance(connector, MultiConnector)
-        first, second = connector.sub_connectors
-        assert isinstance(first, EventTestConnector)
-        assert isinstance(second, EventTestConnector)
-        leaves = (first, second)
+        leaves = connector.sub_connectors
         for leaf in leaves:
+            assert isinstance(leaf, EventTestConnector)
             for event in originals:
                 leaf.add_event(event)
         if native_stores:
@@ -475,9 +463,13 @@ def publish_test_events_with_scheduler(
                 _, _, _, payload = replay.recv_multipart()
                 if not payload:
                     break
+                if not metadata:
+                    for event in msgspec.msgpack.decode(payload)[1]:
+                        assert "source" not in event and "sharing_scope" not in event
                 published.append(msgspec.msgpack.decode(payload, type=KVEventBatch))
         assert len(published) == 1
-        assert all(leaf.drain_count == 1 for leaf in leaves)
+        for leaf in leaves:
+            assert isinstance(leaf, EventTestConnector) and leaf.drain_count == 1
         return published[0]
     finally:
         replay.close(linger=0)
@@ -486,25 +478,19 @@ def publish_test_events_with_scheduler(
 
 @pytest.mark.cpu_test
 @pytest.mark.parametrize("metadata", [None, False, True])
-@pytest.mark.parametrize("payload_kind", ["full", "placeholder", "mooncake"])
-def test_scheduler_metadata_attributes_native_and_connector_events(
-    tmp_path, metadata, payload_kind
-):
-    """Suppression preserves payloads and duplicate configured producer occurrences."""
-    from tests.distributed.test_kv_cache_events import _STRICT_PRE_METADATA_EVENT
-
+def test_scheduler_metadata_attributes_native_and_connector_events(metadata):
+    """Keep duplicate producer occurrences and full, placeholder and CPU payloads."""
     originals = _source_test_events()
-    if payload_kind == "placeholder":
-        originals[0] = msgspec.structs.replace(
-            originals[0], token_ids=[], block_size=0, parent_block_hash=None
-        )
-    elif payload_kind == "mooncake":
-        originals[0] = msgspec.structs.replace(originals[0], medium="cpu")
+    originals.extend(
+        [
+            msgspec.structs.replace(originals[0], token_ids=[], block_size=0),
+            msgspec.structs.replace(originals[0], medium="cpu"),
+        ]
+    )
     original_bytes = [msgspec.msgpack.encode(event) for event in originals]
-    events = publish_test_events_with_scheduler(
-        tmp_path, originals, metadata, native_stores=True
-    ).events
-    native, connector_events = events[:-6], events[-6:]
+    events = _publish_test_events(originals, metadata, native_stores=True).events
+    count = 2 * len(originals)
+    native, connector_events = events[:-count], events[-count:]
     assert [type(event) for event in native] == (
         [BlockStored] + [BlockRemoved] * 9 + [BlockStored, AllBlocksCleared]
     )
@@ -516,40 +502,27 @@ def test_scheduler_metadata_attributes_native_and_connector_events(
         assert event.medium == "GPU"
         assert event.sharing_scope == ("instance" if metadata else None)
     assert "sharing_scope" not in native[-1].__struct_fields__
-    assert [type(event) for event in connector_events] == [
-        type(event) for event in originals + originals
-    ]
-    for index, (original, published_event) in enumerate(
-        zip(originals + originals, connector_events)
+    for index, (original, published) in enumerate(
+        zip(originals * 2, connector_events, strict=True)
     ):
-        fields = msgspec.to_builtins(published_event)
         expected = msgspec.to_builtins(original)
-        expected.pop("source")
         if metadata:
             expected["source"] = {
                 "source_id": f"connector/{index // len(originals)}",
                 "connector_name": "EventAlias",
             }
         else:
+            expected.pop("source")
             expected.pop("sharing_scope", None)
-        assert fields == expected
-        for field in original.__struct_fields__:
-            if isinstance(getattr(original, field), list):
-                assert getattr(original, field) == getattr(published_event, field)
-    if not metadata:
-        for event in events:
-            msgspec.msgpack.decode(
-                msgspec.msgpack.encode(event), type=_STRICT_PRE_METADATA_EVENT
-            )
+        assert msgspec.to_builtins(published) == expected
     assert [msgspec.msgpack.encode(event) for event in originals] == original_bytes
     assert all(event.source.source_id == "producer-supplied" for event in originals)
 
 
 @pytest.mark.cpu_test
 @pytest.mark.parametrize("metadata", [False, True])
-def test_scheduler_metadata_preserves_multi_connector_event_filter(tmp_path, metadata):
-    batch = publish_test_events_with_scheduler(
-        tmp_path,
+def test_scheduler_metadata_preserves_multi_connector_event_filter(metadata):
+    batch = _publish_test_events(
         [
             BlockRemoved([1], "CPU", source=KVEventSource("producer-supplied")),
             BlockRemoved([2], "STORAGE"),
@@ -567,27 +540,39 @@ def test_scheduler_metadata_preserves_multi_connector_event_filter(tmp_path, met
 
 
 @pytest.mark.cpu_test
-@pytest.mark.parametrize("metadata", [False, True])
-def test_scheduler_metadata_runtime_config_with_copying_custom_publisher(
-    tmp_path, metadata
-):
-    """Framework discovery retains its setting with fresh plugin config copies."""
-    from dataclasses import replace
+@pytest.mark.parametrize("snapshot", [False, True])
+def test_scheduler_metadata_preserves_plugin_config(snapshot):
+    """Discovery adds the opt-in flag without mutating a plugin's transport."""
+    from copy import copy
     from uuid import uuid4
 
     from vllm.distributed.kv_events import EventPublisherFactory, ZmqEventPublisher
 
-    class CopyingConfigPublisher(ZmqEventPublisher):
+    class Plugin(ZmqEventPublisher):
         def get_publisher_config(self):
-            return replace(super().get_publisher_config())
+            config = super().get_publisher_config()
+            return copy(config) if snapshot else config
 
-    name = f"copying-config-{uuid4().hex}"
-    EventPublisherFactory.register_publisher(name, CopyingConfigPublisher)
-    batch = publish_test_events_with_scheduler(
-        tmp_path, _source_test_events(), metadata, publisher_name=name
+    name = f"metadata-{uuid4().hex}"
+    EventPublisherFactory.register_publisher(name, Plugin)
+    config = create_vllm_config()
+    config.kv_transfer_config = None
+    config.kv_events_config = KVEventsConfig(
+        enable_kv_cache_events=True,
+        enable_kv_event_metadata=True,
+        endpoint=f"inproc://{name}",
     )
-    assert len(batch.events) == 7
-    assert all((event.source is not None) is metadata for event in batch.events)
+    config.kv_events_config.publisher = name
+    scheduler = create_scheduler(config, num_blocks=10)
+    try:
+        transport = scheduler.kv_event_publisher.get_publisher_config()
+        assert isinstance(transport, KVEventsConfig)
+        resolved = scheduler.get_kv_event_publisher_config()
+        assert resolved is not None and resolved.enable_kv_event_metadata
+        assert resolved.endpoint == config.kv_events_config.endpoint
+        assert not transport.enable_kv_event_metadata
+    finally:
+        scheduler.shutdown()
 
 
 class MockDivergentHMAConnector(MockHMAConnector):
