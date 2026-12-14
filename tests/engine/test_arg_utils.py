@@ -14,6 +14,7 @@ from vllm.config import (
     AttentionConfig,
     CacheConfig,
     CompilationConfig,
+    ExpertLoadStatsConfig,
     ModelConfig,
     config,
 )
@@ -97,6 +98,28 @@ def test_expert_load_stats_cli_preserves_omitted_config(options, expected, tmp_p
     else:
         assert args.expert_load_stats_config is not None
         assert args.expert_load_stats_config.enabled is expected
+
+
+def test_expert_load_stats_cli_config_flows_into_vllm_config(tmp_path):
+    from transformers import LlamaConfig
+
+    LlamaConfig(architectures=["LlamaForCausalLM"]).save_pretrained(tmp_path)
+    parser = EngineArgs.add_cli_args(FlexibleArgumentParser())
+    args = parser.parse_args(
+        [
+            "--model",
+            str(tmp_path),
+            "--skip-tokenizer-init",
+            "--expert-load-stats-config",
+            '{"enabled":true,"log_interval":17}',
+        ]
+    )
+
+    vllm_config = EngineArgs.from_cli_args(args).create_engine_config()
+
+    assert vllm_config.expert_load_stats_config == ExpertLoadStatsConfig(
+        enabled=True, log_interval=17
+    )
 
 
 def test_watermark_config_cli():

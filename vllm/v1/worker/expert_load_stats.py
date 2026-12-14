@@ -2823,6 +2823,7 @@ class ExpertLoadStats:
                 self._accumulate_pending_summary_drops(
                     self.dropped, dropped_trace_details
                 )
+            self.dropped = 0
             return
 
         assert slot is not None
@@ -2835,6 +2836,7 @@ class ExpertLoadStats:
                 step_end if plan.report_summary or pending is None else pending.step_end
             )
             slot.dropped = self.dropped + (pending.dropped if pending else 0)
+            self.dropped = 0
             slot.dropped_summary_intervals = (
                 pending.dropped_summary_intervals + int(plan.report_summary)
                 if pending

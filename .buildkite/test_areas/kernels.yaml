@@ -238,6 +238,7 @@ steps:
   automatic_shard: true
   timeout_in_minutes: 20
   device: b200-k8s
+  num_devices: 2
   source_file_dependencies:
   - csrc/fused_deepseek_v4_qnorm_rope_kv_insert_kernel.cu
   - vllm/models/deepseek_v4/common/ops/
@@ -245,6 +246,11 @@ steps:
   - vllm/model_executor/layers/fused_moe/deep_gemm_mega_moe.py
   - vllm/model_executor/layers/fused_moe/prepare_megamoe.py
   - vllm/utils/deep_gemm.py
+  - vllm/config/expert_load.py
+  - vllm/config/vllm.py
+  - vllm/distributed/eplb/eplb_state.py
+  - vllm/distributed/expert_load.py
+  - vllm/v1/worker/expert_load_stats.py
   - tests/kernels/test_fused_deepseek_v4_qnorm_rope_kv_insert.py
   - tests/kernels/moe/test_deep_gemm_mega_moe.py
   - tests/models/test_deepseek_v4_mega_moe.py

@@ -13,7 +13,6 @@ import torch.multiprocessing as mp
 from tests.utils import multi_gpu_test
 from vllm.config import EPLBConfig, ParallelConfig, VllmConfig, set_current_vllm_config
 from vllm.config.expert_load import ExpertLoadStatsConfig
-from vllm.config.utils import hash_config_cached
 from vllm.distributed import (
     destroy_distributed_environment,
     destroy_model_parallel,
@@ -23,7 +22,7 @@ from vllm.distributed import (
     get_pcp_group,
     get_tp_group,
 )
-from vllm.distributed.expert_load import ExpertLoadLayer, ExpertLoadState
+from vllm.distributed.expert_load import ExpertLoadLayer
 from vllm.distributed.parallel_state import (
     GroupCoordinator,
     init_distributed_environment,
@@ -206,12 +205,6 @@ def _context_parallel_stats_worker(rank: int, init_method: str) -> None:
 def _registered_stats_worker(rank: int, init_method: str, trace_dir: str) -> None:
     from unittest.mock import patch
 
-    from vllm.model_executor.layers.fused_moe.deep_gemm_mega_moe import (
-        MEGA_MOE_MXFP4,
-        DeepGemmMegaMoEExperts,
-        MegaMoEActivation,
-    )
-
     world_size = 2
     dist.init_process_group(
         "nccl",
@@ -221,7 +214,6 @@ def _registered_stats_worker(rank: int, init_method: str, trace_dir: str) -> Non
         timeout=timedelta(seconds=30),
     )
     stats_group = None
-    native_stats = None
     registered_trackers = []
     try:
         torch.accelerator.set_device_index(rank)
@@ -420,89 +412,6 @@ def _registered_stats_worker(rank: int, init_method: str, trace_dir: str) -> Non
                 is None
             )
 
-            native_config = VllmConfig(
-                expert_load_stats_config=ExpertLoadStatsConfig(
-                    enabled=True, log_interval=1
-                ),
-                parallel_config=ParallelConfig(
-                    tensor_parallel_size=world_size,
-                    enable_expert_parallel=True,
-                    enable_eplb=True,
-                    is_moe_model=True,
-                    all2all_backend="allgather_reducescatter",
-                ),
-            )
-            native_model_config = SimpleNamespace(
-                model="native-test",
-                get_num_experts=lambda: 4,
-                compile_factors=lambda: {},
-            )
-            native_config.model_config = native_model_config
-            native_metadata = ExpertLoadStats.create_metadata_owner(native_config)
-            assert native_metadata is not None
-            native_metadata.register_model(
-                hash_config_cached(native_model_config),
-                None,
-                world_size,
-                2,
-                1,
-                4,
-            )
-            with (
-                device,
-                patch(
-                    "vllm.model_executor.layers.fused_moe.deep_gemm_mega_moe."
-                    "check_deep_gemm_mega_moe_supported",
-                    lambda *args: None,
-                ),
-            ):
-                native_experts = DeepGemmMegaMoEExperts(
-                    native_config,
-                    num_experts=4,
-                    num_local_experts=2,
-                    experts_start_idx=rank * 2,
-                    num_logical_experts=4,
-                    top_k=2,
-                    hidden_size=128,
-                    intermediate_size=128,
-                    activation=MegaMoEActivation(),
-                    weight_format=MEGA_MOE_MXFP4,
-                    expert_load_sp_size=world_size,
-                    prefix="model.layers.3.moe.experts",
-                )
-            native_load_owner = ExpertLoadState(device, history_size=0)
-            native_load_state = native_load_owner.add_model(1, 4)
-            native_load_buffer = native_load_state.current_buffer
-            native_experts.set_eplb_state(
-                0,
-                native_load_buffer,
-                torch.arange(4, device=device).view(1, 4, 1),
-                torch.ones((1, 4), dtype=torch.int64, device=device),
-            )
-            native_experts.eplb_state.expert_load_state = native_load_state
-            native_stats = ExpertLoadStats.create(
-                native_config,
-                torch.nn.ModuleList([native_experts]),
-                device,
-                map_metadata_owner=native_metadata,
-            )
-            assert native_stats is not None
-            assert get_tp_group().rank_in_group == rank
-            assert native_stats.shared_count_observers == [True]
-            native_load_buffer[0].copy_(
-                torch.tensor(
-                    [1, 2, 0, 0] if rank == 0 else [0, 0, 3, 4],
-                    dtype=torch.int32,
-                    device=device,
-                )
-            )
-            torch.distributed.all_reduce(
-                native_stats.counts, group=get_ep_group().device_group
-            )
-            assert native_stats.counts.tolist() == [[1, 2, 3, 4]]
-            native_stats.close()
-            native_stats = None
-
             stats_group.flush_trace_window()
             stats_group.close()
             stats_group = None
@@ -517,8 +426,6 @@ def _registered_stats_worker(rank: int, init_method: str, trace_dir: str) -> Non
                     ]
                     assert records
     finally:
-        if native_stats is not None:
-            native_stats.close()
         if stats_group is not None:
             stats_group.close()
         destroy_model_parallel()
@@ -547,10 +454,6 @@ def test_deferred_stats_reduce_follows_paired_forward():
     reason="CUDA and NCCL required",
 )
 def test_production_stats_registration_keeps_tp_replicas_in_report_groups(tmp_path):
-    from vllm.utils.deep_gemm import is_deep_gemm_supported
-
-    if not is_deep_gemm_supported():
-        pytest.skip("DeepGEMM MegaMoE is unavailable")
     port = get_open_port()
     init_method = f"tcp://127.0.0.1:{port}"
     mp.spawn(

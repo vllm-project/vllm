@@ -3483,6 +3483,72 @@ def test_overlapping_backpressure_counts_only_irrecoverable_trace_rows():
     assert pending_steps == set()
 
 
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA required")
+def test_grouped_trace_flush_counts_each_dropped_step_once(monkeypatch, tmp_path):
+    from vllm.v1.worker import expert_load_stats as stats_module
+
+    config = ExpertLoadStatsConfig(
+        enabled=True, log_interval=2, window_size=3, trace_output_dir=str(tmp_path)
+    )
+    trackers = [
+        _make_shared_trace_stats(
+            config,
+            [index],
+            2,
+            {"dp_rank": 0, "tp_rank": 0},
+            torch.device("cuda"),
+            model_role=role,
+        )
+        for index, role in enumerate(("target", "draft"))
+    ]
+    group = ExpertLoadStatsGroup(trackers)
+    records_by_tracker = {tracker: [] for tracker in trackers}
+    for tracker in trackers:
+        tracker.active = True
+        monkeypatch.setattr(
+            tracker.reporter,
+            "write",
+            lambda records, tracker=tracker: records_by_tracker[tracker].extend(
+                records
+            ),
+        )
+
+    original_reserve = stats_module._reserve_export_work
+    reserve_attempts = 0
+
+    def reserve_after_two_reports():
+        nonlocal reserve_attempts
+        reserve_attempts += 1
+        return reserve_attempts > 4 and original_reserve()
+
+    monkeypatch.setattr(stats_module, "_reserve_export_work", reserve_after_two_reports)
+
+    try:
+        for step in range(1, 6):
+            group.begin_step(1)
+            for tracker in trackers:
+                tracker.counts.fill_(step)
+            group.finish_step()
+
+        group.flush_trace_window()
+    finally:
+        group.close()
+
+    for records in records_by_tracker.values():
+        summaries = [
+            record for record in records if record["event"] == "vllm.expert_load"
+        ]
+        assert len(summaries) == 1
+        assert summaries[0]["step_end"] == 4
+        assert summaries[0]["dropped_trace_iterations"] == 4
+        iterations = [
+            record["iteration"]
+            for record in records
+            if record["event"] == "vllm.expert_load.iteration"
+        ]
+        assert iterations == [5, 5]
+
+
 def test_trace_window_copy_restores_chronological_order():
     history = torch.tensor(
         [[[10, 11]], [[20, 21]], [[30, 31]], [[40, 41]]],
