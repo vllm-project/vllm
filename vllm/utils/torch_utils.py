@@ -413,7 +413,10 @@ def common_broadcastable_dtype(dtypes: Collection[torch.dtype]):
     """
     return max(
         dtypes,
-        key=lambda dtype: sum(is_lossless_cast(dt, dtype) for dt in dtypes),
+        key=lambda dtype: (
+            sum(is_lossless_cast(dt, dtype) for dt in dtypes),
+            dtype == torch.bfloat16,
+        ),
     )
 
 
@@ -901,58 +904,33 @@ def weak_ref_tensors(
     raise ValueError(f"Invalid type for tensors: {type(tensors)}")
 
 
-def get_accelerator_view_from_cpu_tensor(cpu_tensor: torch.Tensor) -> torch.Tensor:
-    """Get an accelerator view of a CPU tensor via Unified Virtual Addressing."""
+def get_accelerator_view_from_cpu_tensor(
+    cpu_tensor: torch.Tensor,
+) -> torch.Tensor:
+    """Get an accelerator view of a CPU tensor via UVA."""
     from vllm.platforms import current_platform
 
-    if current_platform.is_xpu():
-        # Remove once the vllm-xpu-kernels fix for empty and non-pinned inputs
-        # (vllm-project/vllm-xpu-kernels#513) is in a released package.
-        if cpu_tensor.numel() == 0:
-            return torch.empty(cpu_tensor.shape, dtype=cpu_tensor.dtype, device="xpu")
-        if not cpu_tensor.is_pinned():
-            pinned = torch.empty_strided(
-                cpu_tensor.size(),
-                cpu_tensor.stride(),
-                dtype=cpu_tensor.dtype,
-                device="cpu",
-                pin_memory=True,
-            )
-            pinned.copy_(cpu_tensor)
-            return torch.ops._C.get_xpu_view_from_cpu_tensor(pinned)
-        return torch.ops._C.get_xpu_view_from_cpu_tensor(cpu_tensor)
-    elif current_platform.is_cuda_alike():
-        return torch.ops._C.get_cuda_view_from_cpu_tensor(cpu_tensor)
-    else:
-        raise ValueError(
-            f"`get_accelerator_view_from_cpu_tensor` is currently "
-            f"not supported in: {current_platform.device_name}"
-        )
+    return current_platform.get_accelerator_view_from_cpu_tensor(cpu_tensor)
 
 
-HAS_OPAQUE_TYPE = is_torch_equal_or_newer("2.11.0.dev")
 HAS_CUSTOM_CLASS = is_torch_equal_or_newer("2.14.0.dev")
 
-# Allow toggling LayerName usage via environment variable.
-# Defaults to True on torch >= 2.11, False otherwise.
-# Set VLLM_USE_LAYERNAME=0 to disable even on torch >= 2.11.
-_USE_LAYERNAME = HAS_OPAQUE_TYPE and envs.VLLM_USE_LAYERNAME
+# Set VLLM_USE_LAYERNAME=0 to pass layer names as plain str.
+_USE_LAYERNAME = envs.VLLM_USE_LAYERNAME
 
 if HAS_CUSTOM_CLASS:
     from torch._custom_class_base import CustomClassBase
-elif HAS_OPAQUE_TYPE:
-    from torch._opaque_base import OpaqueBase as CustomClassBase
 else:
-    CustomClassBase = object  # type: ignore[misc, assignment]
+    from torch._opaque_base import OpaqueBase as CustomClassBase
 
 
 class LayerName(CustomClassBase):  # type: ignore[misc]
     """Wraps a module name string for use as a torch opaque type.
 
-    When torch >= 2.11, this is registered as a hoisted value-type opaque
-    object so that torch.compile lifts it as a graph input instead of baking
-    it as a constant.  This avoids per-layer recompilation for custom ops
-    that accept layer name strings (attention, MOE, KV cache, etc.).
+    This is registered as a hoisted opaque object so that torch.compile lifts
+    it as a graph input instead of baking it as a constant. This avoids
+    per-layer recompilation for custom ops that accept layer name strings
+    (attention, MOE, KV cache, etc.).
     """
 
     def __init__(self, value: str):
@@ -972,13 +950,13 @@ if HAS_CUSTOM_CLASS:
     from torch._library.opaque_object import register_custom_class
 
     register_custom_class(LayerName, typ="constant", hoist=True)
-elif HAS_OPAQUE_TYPE:
+else:
     from torch._library.opaque_object import register_opaque_type
 
     register_opaque_type(LayerName, typ="value", hoist=True)
 
-# On torch >= 2.11 (with VLLM_USE_LAYERNAME enabled), custom op
-# layer_name parameters use LayerName; otherwise they remain plain str.
+# With VLLM_USE_LAYERNAME enabled, custom op layer_name parameters use
+# LayerName; otherwise they remain plain str.
 if TYPE_CHECKING:
     from typing import TypeAlias
 
@@ -995,11 +973,6 @@ def _resolve_layer_name(layer_name: str | LayerName) -> str:
 def _encode_layer_name(layer_name: str) -> str | LayerName:
     """Wrap a str layer name as LayerName when enabled."""
     return LayerName(layer_name) if _USE_LAYERNAME else layer_name
-
-
-# Supports XPU Graph with PyTorch versions >= 2.11.0.dev for XPU platform
-def supports_xpu_graph() -> bool:
-    return is_torch_equal_or_newer("2.11.0.dev")
 
 
 # create a library to hold the custom op
