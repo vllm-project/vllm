@@ -7,6 +7,9 @@ import copy
 import pytest
 import torch
 
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_connector import (
+    MooncakeConnector,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl import NixlConnector
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.hidden_state_record import (
@@ -240,10 +243,11 @@ def test_record_layers_sized_per_layer():
     assert get_record_tail_tokens(vllm_config, kv_cache_config) == cdiv(3072, 896)
 
 
-def test_sliding_window_clip_covers_record_tail():
-    """NIXL hands over a sliding-window group's last blocks; with the handoff
-    they also cover the record's slots past the prompt."""
-    vllm_config = create_vllm_config(kv_role="kv_producer")
+@pytest.mark.parametrize("kv_connector", ["NixlConnector", "MooncakeConnector"])
+def test_sliding_window_clip_covers_record_tail(kv_connector):
+    """P/D connectors hand over a sliding-window group's last blocks; with the
+    handoff they also cover the record's slots past the prompt."""
+    vllm_config = create_vllm_config(kv_connector=kv_connector, kv_role="kv_producer")
     bs = vllm_config.cache_config.block_size
     kv_cache_config = _planned(
         vllm_config, make_kv_cache_config(bs, swa_enabled=True, sw_size=128)
@@ -253,7 +257,7 @@ def test_sliding_window_clip_covers_record_tail():
     # Full group: (16 + 16) * 2 bytes per head, two layers; 3072 stored bytes.
     assert tail == 24
     connector = scheduler.connector
-    assert isinstance(connector, NixlConnector)
+    assert isinstance(connector, (NixlConnector, MooncakeConnector))
     assert connector.connector_scheduler is not None
     blocks_per_sw = connector.connector_scheduler.blocks_per_sw
     assert blocks_per_sw == [0, cdiv(128 + tail, bs) + 1]

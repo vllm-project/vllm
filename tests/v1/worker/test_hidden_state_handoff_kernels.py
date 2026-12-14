@@ -140,11 +140,14 @@ def test_save_gathers_records():
         torch.randn(num_tokens, 24).half().to(DEVICE) for _ in range(3)
     )
     handoff._save(batch, hidden, drafter, [aux])
-    assert handoff._pending is not None
-    req_idx, prompt_len, records = handoff._pending
-    assert req_idx.tolist() == [3, 5, 2]
-    assert prompt_len.tolist() == [5, 9, 1]
-    records = records.view(torch.float16).view(3, layout.num_slots, 24)
+
+    def read(req_idx, prompt_len):
+        to_gpu = lambda x: torch.tensor(x, dtype=torch.int64, device=DEVICE)  # noqa: E731
+        return handoff._read_records(to_gpu(req_idx), to_gpu(prompt_len))
+
+    # The decode and the unfinished chunk store nothing past their prompts.
+    assert not read([0, 7], [4, 9]).any()
+    records = read([3, 5, 2], [5, 9, 1])
     zero = torch.zeros(24, dtype=torch.float16, device=DEVICE)
     # Last prompt token: row 0's token 4, row 2's token 6 + 4, row 3's 11.
     for r, last in enumerate([4, 10, 11]):

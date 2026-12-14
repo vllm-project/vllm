@@ -209,7 +209,13 @@ def get_record_tail_tokens(
 
 
 # Connectors that transfer the record with the KV.
-_SUPPORTED_CONNECTORS = ("NixlConnector", "NixlPullConnector", "NixlPushConnector")
+_SUPPORTED_CONNECTORS = (
+    "NixlConnector",
+    "NixlPullConnector",
+    "NixlPushConnector",
+    "MooncakeConnector",
+    "MooncakePullConnector",
+)
 
 
 def verify_hidden_state_handoff(vllm_config: VllmConfig) -> None:
@@ -237,6 +243,11 @@ def verify_hidden_state_handoff(vllm_config: VllmConfig) -> None:
         and model_config.is_multimodal_model
         and vllm_config.num_prefill_lookahead_tokens > 1,
         "NIXL host buffers": kv_transfer_config.kv_buffer_device == "cpu",
+        # Layer-wise sends start before the forward pass writes the record.
+        "Mooncake layer-wise transfers": kv_transfer_config.get_from_extra_config(
+            "transfer_mode", "request"
+        )
+        == "layerwise",
         "decode context parallelism": (
             parallel_config.decode_context_parallel_size > 1
         ),

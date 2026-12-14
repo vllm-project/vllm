@@ -91,6 +91,10 @@ from vllm.utils.torch_utils import is_non_overlapping_and_dense
 from vllm.utils.vmm_driver import CudaVmmDriver, get_vmm_driver
 from vllm.v1.attention.backend import AttentionMetadata
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
+from vllm.v1.core.hidden_state_record import (
+    get_hidden_state_handoff_compat,
+    get_record_tail_tokens,
+)
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.single_type_kv_cache_manager import (
     CircularBufferManager,
@@ -1025,6 +1029,8 @@ class MooncakeXferMetadata(
     # Per-request token counts assigned to this connector by D's scheduler.
     # Independent of layout caching; zero means a release-only notification.
     req_num_external_tokens: dict[ReqId, int] = msgspec.field(default_factory=dict)
+    # P/D hidden-state handoff: 0 when off, else the prefiller's PP size.
+    hidden_state_handoff: int = 0
 
     @property
     def worker_key(self) -> WorkerKey:
@@ -1945,8 +1951,18 @@ class MooncakeConnectorScheduler:
         self._lease_reqs: dict[ReqId, tuple[EngineId, str, TransferId]] = {}
         self._last_heartbeat_time = 0.0
 
+        # P/D hidden-state handoff: the prefiller computes the whole prompt and
+        # hands over the last positions' hidden states in the KV blocks just
+        # past the prompt, which the sliding-window clip also keeps.
+        self._hidden_state_handoff = vllm_config.kv_transfer_config.hidden_state_handoff
+        record_tail_tokens = (
+            get_record_tail_tokens(vllm_config, kv_cache_config)
+            if self._hidden_state_handoff
+            else 0
+        )
         self.blocks_per_sw = [
-            sliding_window_transfer_blocks(g) for g in kv_cache_config.transfer_groups
+            sliding_window_transfer_blocks(g, record_tail_tokens)
+            for g in kv_cache_config.transfer_groups
         ]
         if self._layerwise:
             self._prefill_requests: dict[str, Request] = {}
@@ -1982,7 +1998,9 @@ class MooncakeConnectorScheduler:
 
     def _prefill_backoff(self) -> int:
         """Trailing prompt tokens the prefiller must not compute; the decoder
-        recomputes them locally."""
+        recomputes them locally. None with the hidden-state handoff."""
+        if self._hidden_state_handoff:
+            return 0
         return max(
             1 if self._has_mamba or self._bounded_replay else 0,
             self.vllm_config.num_reprefillable_tokens,
@@ -4517,6 +4535,14 @@ class MooncakeConnectorWorker:
         if consumer_needs_draft and not producer_has_draft:
             msg = "Missing draft context KV. Configure the same drafter on prefill."
             return [], [], msg
+        if meta.hidden_state_handoff != get_hidden_state_handoff_compat(
+            self.vllm_config
+        ):
+            msg = (
+                "The P/D hidden-state handoff (and the prefiller's PP size) must be "
+                "configured alike on the prefiller and the decoder."
+            )
+            return [], [], msg
         producer_replicated = (
             meta.producer_cache_replicated
             if is_pull
@@ -4733,6 +4759,7 @@ class MooncakeConnectorWorker:
                 else False
             ),
             read_lease_timeout_s=read_lease_timeout_s,
+            hidden_state_handoff=get_hidden_state_handoff_compat(self.vllm_config),
         )
         if include_regions:
             meta.kv_caches_base_addr = self.kv_caches_base_addr
