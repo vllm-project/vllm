@@ -739,36 +739,28 @@ def test_non_integer_logprobs_rejected(field_name, value):
 def test_chat_streaming_admission_rejection_is_http_503(
     monkeypatch: pytest.MonkeyPatch,
 ):
-    engine = MagicMock(spec=AsyncLLM)
-    engine.errored = False
-    engine.model_config = MockModelConfig()
-    engine.input_processor = MagicMock()
-    engine.renderer = _build_renderer(engine.model_config)
-    engine.generate_admitted = AsyncMock(side_effect=QueueOverflowError())
-
-    async def reject_lazily(*args, **kwargs):
+    async def reject_submission(request):
         raise QueueOverflowError()
-        yield
 
-    engine.generate = reject_lazily
-    serving = _build_serving_chat(engine, monkeypatch)
+    engine = _http_test_engine(monkeypatch, submit=reject_submission)
+    try:
+        app, serving = _chat_http_app(engine, OpenAIServingChat)
+        app.state.openai_serving_chat = serving
+        attach_router(app)
 
-    app = FastAPI()
-    app.state.args = Namespace(log_error_stack=False, sse_keep_alive_interval=0)
-    app.state.openai_serving_chat = serving
-    attach_router(app)
-    init_exception_handler(app)
-
-    with TestClient(app) as client:
-        response = client.post(
-            "/v1/chat/completions",
-            json={
-                "model": MODEL_NAME,
-                "messages": [{"role": "user", "content": "Test"}],
-                "stream": True,
-                "max_tokens": 1,
-            },
-        )
+        with TestClient(app) as client:
+            response = client.post(
+                "/v1/chat/completions",
+                json={
+                    "model": MODEL_NAME,
+                    "messages": [{"role": "user", "content": "Test"}],
+                    "stream": True,
+                    "max_tokens": 1,
+                },
+            )
+            assert engine.get_num_unfinished_requests() == 0
+    finally:
+        engine.shutdown()
 
     assert response.status_code == 503, response.text
     assert response.headers["content-type"].startswith("application/json")

@@ -12,7 +12,7 @@ from fastapi import Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel
-from starlette.background import BackgroundTask, BackgroundTasks
+from starlette.background import BackgroundTask
 
 from vllm.entrypoints.generate.base.protocol import StreamOptions
 from vllm.entrypoints.openai.models.protocol import LoRAModulePath
@@ -52,13 +52,6 @@ async def listen_for_disconnect(request: Request) -> None:
     while True:
         message = await request.receive()
         if message["type"] == "http.disconnect":
-            # If load tracking is enabled *and* the counter exists, decrement
-            # it. Combines the previous nested checks into a single condition
-            # to satisfy the linter rule.
-            if getattr(
-                request.app.state, "enable_server_load_tracking", False
-            ) and hasattr(request.app.state, "server_load_metrics"):
-                request.app.state.server_load_metrics -= 1
             break
 
 
@@ -176,10 +169,6 @@ def json_or_sse_responses(
     }
 
 
-def decrement_server_load(request: Request):
-    request.app.state.server_load_metrics -= 1
-
-
 def load_aware_call(func):
     @functools.wraps(func)
     async def wrapper(*args, **kwargs):
@@ -197,31 +186,35 @@ def load_aware_call(func):
         if not hasattr(raw_request.app.state, "server_load_metrics"):
             raw_request.app.state.server_load_metrics = 0
 
-        raw_request.app.state.server_load_metrics += 1
+        state = raw_request.app.state
+        state.server_load_metrics += 1
+        released = False
+
+        def release_load() -> None:
+            nonlocal released
+            if not released:
+                released = True
+                state.server_load_metrics -= 1
+
         try:
             response = await func(*args, **kwargs)
-        except Exception:
-            raw_request.app.state.server_load_metrics -= 1
+        except BaseException:
+            release_load()
             raise
 
         if isinstance(response, Response):
-            if response.background is None:
-                response.background = BackgroundTask(decrement_server_load, raw_request)
-            elif isinstance(response.background, BackgroundTasks):
-                response.background.add_task(decrement_server_load, raw_request)
-            elif isinstance(response.background, BackgroundTask):
-                # Convert the single BackgroundTask to BackgroundTasks
-                # and chain the decrement_server_load task to it
-                tasks = BackgroundTasks()
-                tasks.add_task(
-                    response.background.func,
-                    *response.background.args,
-                    **response.background.kwargs,
-                )
-                tasks.add_task(decrement_server_load, raw_request)
-                response.background = tasks
+            background = response.background
+
+            async def finish_response() -> None:
+                try:
+                    if background is not None:
+                        await background()
+                finally:
+                    release_load()
+
+            response.background = BackgroundTask(finish_response)
         else:
-            raw_request.app.state.server_load_metrics -= 1
+            release_load()
 
         return response
 

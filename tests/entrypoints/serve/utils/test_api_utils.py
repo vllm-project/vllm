@@ -7,8 +7,9 @@ from typing import Any
 import numpy as np
 import pytest
 from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel
+from starlette.background import BackgroundTask
 
 from vllm.entrypoints.generate.base.protocol import StreamOptions
 from vllm.entrypoints.serve.engine.protocol import ErrorInfo, ErrorResponse
@@ -42,7 +43,8 @@ def test_create_json_response_serializes_numpy(as_model):
 
 
 @pytest.mark.asyncio
-async def test_load_aware_call_tracks_json_response_until_completion():
+@pytest.mark.parametrize("stream", [False, True])
+async def test_load_aware_call_tracks_response_until_completion(stream):
     app = FastAPI()
     app.state.enable_server_load_tracking = True
     app.state.server_load_metrics = 0
@@ -50,12 +52,65 @@ async def test_load_aware_call_tracks_json_response_until_completion():
 
     @api_utils.load_aware_call
     async def handler(raw_request: Request):
+        if stream:
+            return StreamingResponse(iter(["ok"]), background=BackgroundTask(done.set))
         return api_utils.create_json_response(JsonPayload(text="ok", values={1: 2}))
 
+    done = asyncio.Event()
     response = await handler(raw_request=request)
 
     assert app.state.server_load_metrics == 1
     assert response.background is not None
+    await response.background()
+    assert done.is_set() == stream
+    assert app.state.server_load_metrics == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", [asyncio.CancelledError, RuntimeError])
+async def test_load_aware_call_releases_failed_request(error):
+    app = FastAPI()
+    app.state.enable_server_load_tracking = True
+    started = asyncio.Event()
+
+    @api_utils.load_aware_call
+    async def handler(raw_request: Request):
+        started.set()
+        if error is RuntimeError:
+            raise RuntimeError
+        await asyncio.Future()
+
+    request = Request({"type": "http", "app": app})
+    task = asyncio.create_task(handler(raw_request=request))
+    await started.wait()
+    if error is asyncio.CancelledError:
+        assert app.state.server_load_metrics == 1
+        task.cancel()
+    with pytest.raises(error):
+        await task
+    assert app.state.server_load_metrics == 0
+
+
+@pytest.mark.asyncio
+async def test_load_aware_call_disconnect_races_with_response():
+    app = FastAPI()
+    app.state.enable_server_load_tracking = True
+    ready = asyncio.Event()
+
+    @api_utils.with_cancellation
+    @api_utils.load_aware_call
+    async def handler(raw_request: Request):
+        ready.set()
+        return Response()
+
+    async def receive():
+        await ready.wait()
+        return {"type": "http.disconnect"}
+
+    request = Request({"type": "http", "app": app}, receive)
+    response = await handler(raw_request=request)
+    assert app.state.server_load_metrics == 1
+    await response.background()
     await response.background()
     assert app.state.server_load_metrics == 0
 
@@ -120,11 +175,13 @@ def test_create_json_response_preserves_error_status():
 async def test_with_cancellation_disconnect_skips_response_validation():
     """A disconnect must cancel the handler without a response_model 500."""
     app = FastAPI()
+    app.state.enable_server_load_tracking = True
     started = asyncio.Event()
     cancelled = asyncio.Event()
 
     @app.post("/", response_model=str)
     @api_utils.with_cancellation
+    @api_utils.load_aware_call
     async def handler(body: dict, raw_request: Request):
         started.set()
         try:
@@ -163,6 +220,7 @@ async def test_with_cancellation_disconnect_skips_response_validation():
     assert messages[0]["status"] == 200
     assert messages[1]["body"] == b""
     await asyncio.wait_for(cancelled.wait(), timeout=5)
+    assert app.state.server_load_metrics == 0
 
 
 @pytest.mark.parametrize(
