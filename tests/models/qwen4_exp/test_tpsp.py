@@ -138,7 +138,7 @@ def _make_decoder(config: VllmConfig, rank: int) -> Qwen4ExpDecoderLayer:
     return layer
 
 
-def _check_decoder_ple(rank: int) -> None:
+def _check_decoder_ple(rank: int, *, fallback: bool = False) -> None:
     """Compare HC SP with full tokens across a PLE prefill and cached decode."""
     configs = [_make_config(rank, hc_sp=enabled) for enabled in (False, True)]
     layers = [_make_decoder(config, rank) for config in configs]
@@ -175,7 +175,12 @@ def _check_decoder_ple(rank: int) -> None:
         for config, layer in zip(configs, layers):
             assert layer.ple is not None
             inputs = (hidden, block, injection)
-            if config.parallel_config.enable_hc_sp:
+            use_sp = config.parallel_config.enable_hc_sp
+            overrides = {}
+            if use_sp and fallback and num_tokens == 1:
+                use_sp = False
+                overrides["use_hc_sp"] = False
+            if use_sp:
                 inputs = tuple(sp_shard(x) for x in inputs)
             with (
                 set_current_vllm_config(config),
@@ -189,8 +194,9 @@ def _check_decoder_ple(rank: int) -> None:
                     input_ids=ids,
                     query_start_loc=qsl,
                     ngram_context=context,
+                    **overrides,
                 )
-                if config.parallel_config.enable_hc_sp:
+                if use_sp:
                     # ROCm all-gather requires contiguous inputs.
                     output = tuple(
                         sp_all_gather(x.contiguous())[:num_tokens] for x in output
@@ -267,6 +273,9 @@ def _run_sp(rank: int, port: int, moe_sp: bool) -> None:
                     _check_moe_sp(rank, config)
                 else:
                     _check_decoder_ple(rank)
+                    if current_platform.is_cuda():
+                        # Replicated decode must still reduce rank-local projections.
+                        _check_decoder_ple(rank, fallback=True)
     finally:
         reset_workspace_manager()
         cleanup_dist_env_and_memory()
