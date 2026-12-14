@@ -238,4 +238,5 @@ def test_mtp_indexer_cache_follows_its_own_kv_cache():
         for dtype in ("bf16", "nvfp4")
     }
     # The head's BF16 keys take 256 B per token, not NVFP4's 72, so fewer fit.
+    assert block["bf16"] is not None and block["nvfp4"] is not None
     assert block["bf16"] < block["nvfp4"]

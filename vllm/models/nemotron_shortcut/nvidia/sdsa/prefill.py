@@ -155,7 +155,7 @@ def indexer_cache_dtype(
     return "nvfp4" if kv_cache_dtype == "nvfp4" else "bf16"
 
 
-def mtp_indexer_cache_dtype(text_config: Any) -> str:
+def mtp_indexer_cache_dtype(text_config: Any) -> Literal["auto", "nvfp4", "bf16"]:
     return getattr(
         text_config,
         "sdsa_mtp_indexer_dtype",
