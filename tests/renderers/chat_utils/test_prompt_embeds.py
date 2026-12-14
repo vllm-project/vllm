@@ -18,7 +18,7 @@ import torch
 from transformers import AutoTokenizer
 from transformers.utils.chat_template_utils import _compile_jinja_template
 
-from vllm.config import ModelConfig
+from vllm.config import ModelConfig, VllmConfig
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
 from vllm.exceptions import VLLMValidationError
 from vllm.inputs import EmbedsPrompt
@@ -46,6 +46,7 @@ from vllm.renderers.hf import (
     _expand_prompt_embeds_placeholders,
     _filter_prompt_embeds_by_template,
 )
+from vllm.tokenizers.hf import HfTokenizer
 
 # Cover distinct tokenizer families:
 #   GPT2TokenizerFast  (BPE, OpenAI-style)
@@ -539,13 +540,14 @@ async def test_omitted_reasoning_embed_does_not_shift_content_embed(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
 async def test_value_ordered_template_keeps_argument_embeds_aligned(
-    tokenizer, is_async
-):
+    tokenizer: HfTokenizer, argument_embeds_config: ModelConfig, is_async: bool
+) -> None:
     """Each embedding stays beside its argument when `prompt_embeds` lists the
     arguments in a different order than `arguments` and the template sorts by
     value."""
-    a_embeds = torch.full((2, _MOCK_HIDDEN_SIZE), 1.0)
-    b_embeds = torch.full((3, _MOCK_HIDDEN_SIZE), 2.0)
+    hidden_size = argument_embeds_config.get_hidden_size()
+    a_embeds = torch.full((2, hidden_size), 1.0)
+    b_embeds = torch.full((3, hidden_size), 2.0)
     function = {
         "name": "example",
         "arguments": '{"b":"","a":""}',
@@ -565,17 +567,7 @@ async def test_value_ordered_template_keeps_argument_embeds_aligned(
             }
         ]
     )
-    mc = _make_mock_model_config()
-    mc.renderer_num_workers = 1
-    mc.supports_multimodal_inputs = False
-    mc.hf_config = SimpleNamespace(model_type="gpt2", use_unified_vision_chunk=False)
-    renderer = HfRenderer(
-        SimpleNamespace(
-            model_config=mc,
-            parallel_config=SimpleNamespace(_api_process_rank=0),
-        ),
-        tokenizer,
-    )
+    renderer = HfRenderer(VllmConfig(model_config=argument_embeds_config), tokenizer)
     template = (
         "{% for k, v in messages[0].tool_calls[0].function.arguments"
         " | dictsort(by='value') %}{{ k }}{{ v }}{% endfor %}"
