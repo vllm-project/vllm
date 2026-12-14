@@ -118,45 +118,12 @@ def flashinfer_gdn_prefill_takes_cp(
     )
 
 
-def flashinfer_gdn_auto_takes_cp(num_rows: int, num_heads: int, device) -> bool:
-    """Whether FlashInfer's `use_cp="auto"` picks CP for `num_rows` prefill rows
-    (zero-length rows included, as in `cu_seqlens`) of `num_heads` heads, and
-    can dispatch it.
-
-    Its threshold is per device, e.g. `4 * work < SMs` on SM100/103 and
-    `3 * work < SMs` on GDDR cards. Where the arch's CP kernel failed to load,
-    FlashInfer falls back to the non-CP route, so this is False there. On any
-    error, e.g. if these private FlashInfer names move, CP is assumed off,
-    which keeps slots (#69401).
-    """
-    try:
-        from flashinfer import gdn_prefill
-        from flashinfer.gdn_kernels.delta_rule_dsl.varlen_helper import (
-            should_use_cp_host,
-        )
-
-        props = torch.cuda.get_device_properties(device)
-        cp_kernel = {
-            9: "cp_delta_rule_dsl_sm90",
-            10: "cp_delta_rule_dsl_sm100",
-            12: "cp_delta_rule_dsl_sm120",
-        }.get(props.major)
-        if cp_kernel is None or getattr(gdn_prefill, cp_kernel) is None:
-            return False
-        # FlashInfer's SM100 CP DSL kernel needs CUDA 13.
-        cuda = tuple(int(x) for x in (torch.version.cuda or "0.0").split(".")[:2])
-        if props.major == 10 and cuda < (13, 0):
-            return False
-        return bool(
-            should_use_cp_host(
-                num_rows * num_heads,
-                props.multi_processor_count,
-                props.name,
-                device_capability=(props.major, props.minor),
-            )
-        )
-    except Exception:
-        return False
+# Archs with a FlashInfer GDN CP prefill kernel.
+_FLASHINFER_GDN_CP_ARCHS = (9, 10, 12)
+# FlashInfer's `use_cp="auto"` picks CP when `k * work < SMs`, with `k` per
+# device and at most 4 (SM100/103). `4 * work < SMs` holds only where every
+# device picks it.
+_FLASHINFER_GDN_CP_MAX_WORK_FACTOR = 4
 
 
 def dense_flashinfer_checkpoint_rows(
@@ -354,7 +321,6 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
         # rank, `(v_heads, head_v_dim, head_k_dim)`. 0 (unknown) keeps slots.
         shapes = kv_cache_spec.shapes
         self._flashinfer_heads_per_rank = shapes[1][0] if len(shapes) > 1 else 0
-        self._flashinfer_auto_cp_cache: dict[int, bool] = {}
 
         if self.speculative_config:
             assert self.speculative_config.num_speculative_tokens is not None
@@ -522,8 +488,9 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
     def _flashinfer_takes_cp(
         self, num_prefill_tokens: int, num_prefills: int, num_prefill_rows: int
     ) -> bool:
-        """Whether this step would run FlashInfer's CP route without slots:
-        the layer allows it, and FlashInfer's own `use_cp="auto"` picks it.
+        """Whether this step would run FlashInfer's CP route without slots: the
+        layer allows it, and FlashInfer's `use_cp="auto"` picks it on any
+        device. FlashInfer counts every prefill row, zero-length ones included.
 
         Checkpoint slots force the non-CP route. Where CP would run, writing
         every emitted state is cheaper than giving it up.
@@ -531,17 +498,15 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
         heads = self._flashinfer_heads_per_rank
         if self.device.type != "cuda" or heads <= 0:
             return False
-        if not flashinfer_gdn_prefill_takes_cp(
-            num_prefill_tokens, num_prefills, heads, self.device
-        ):
+        capability = current_platform.get_device_capability(self.device.index)
+        if capability is None or capability.major not in _FLASHINFER_GDN_CP_ARCHS:
             return False
-        takes_cp = self._flashinfer_auto_cp_cache.get(num_prefill_rows)
-        if takes_cp is None:
-            takes_cp = flashinfer_gdn_auto_takes_cp(
-                num_prefill_rows, heads, self.device
-            )
-            self._flashinfer_auto_cp_cache[num_prefill_rows] = takes_cp
-        return takes_cp
+        return flashinfer_gdn_prefill_takes_cp(
+            num_prefill_tokens, num_prefills, heads, self.device
+        ) and (
+            _FLASHINFER_GDN_CP_MAX_WORK_FACTOR * num_prefill_rows * heads
+            < current_platform.num_compute_units(self.device.index)
+        )
 
     def build(  # type: ignore[override]
         self,

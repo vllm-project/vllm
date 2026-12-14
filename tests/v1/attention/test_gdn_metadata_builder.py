@@ -6,7 +6,6 @@ Covers the fix for https://github.com/vllm-project/vllm/issues/34845.
 """
 
 from dataclasses import dataclass
-from types import SimpleNamespace
 
 import pytest
 import torch
@@ -792,85 +791,60 @@ def test_plan_flashinfer_checkpoints_writes_only_used_states():
     assert rows == [0, 0, 0, 1]
 
 
-def _cp_builder(monkeypatch, props, heads, kernel_loaded=True, cuda="13.0"):
-    """A builder on a faked device. Only that arch's FlashInfer CP kernel can
-    be loaded, so a lookup of another arch's kernel finds None."""
-    pytest.importorskip("flashinfer.gdn_kernels.delta_rule_dsl.varlen_helper")
-    gdn_prefill = pytest.importorskip("flashinfer.gdn_prefill")
+def _cp_builder(monkeypatch, major, num_sms, heads):
+    """A builder on a faked device."""
+    from vllm.platforms.interface import DeviceCapability
     from vllm.v1.attention.backends import gdn_attn
 
     monkeypatch.setattr(
         gdn_attn.current_platform,
         "num_compute_units",
-        lambda device_id=None: props.multi_processor_count,
+        lambda device_id=None: num_sms,
     )
-    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device: props)
-    monkeypatch.setattr(torch.version, "cuda", cuda)
-    for major, arch in ((9, "sm90"), (10, "sm100"), (12, "sm120")):
-        loaded = kernel_loaded and major == props.major
-        monkeypatch.setattr(
-            gdn_prefill, f"cp_delta_rule_dsl_{arch}", object() if loaded else None
-        )
+    monkeypatch.setattr(
+        gdn_attn.current_platform,
+        "get_device_capability",
+        lambda device_id=None: DeviceCapability(major, 0),
+    )
     builder = object.__new__(GDNAttentionMetadataBuilder)
     builder.device = torch.device("cuda", 0)
     builder._flashinfer_heads_per_rank = heads
-    builder._flashinfer_auto_cp_cache = {}
     return builder
 
 
-_B200 = SimpleNamespace(
-    major=10, minor=0, multi_processor_count=148, name="NVIDIA B200"
-)
-_B300 = SimpleNamespace(
-    major=10, minor=3, multi_processor_count=148, name="NVIDIA B300 SXM6 AC"
-)
-_RTX_5090 = SimpleNamespace(
-    major=12, minor=0, multi_processor_count=170, name="NVIDIA GeForce RTX 5090"
-)
+_RTX_5090 = (12, 170)
+_B300 = (10, 148)
+_A100 = (8, 108)
 
 
 @pytest.mark.parametrize(
-    ("props", "tokens", "prefills", "rows", "heads", "takes_cp"),
+    ("device", "tokens", "prefills", "rows", "heads", "takes_cp"),
     [
-        # One long prefill at TP4 on RTX 5090: 3 * 16 < 170.
+        # One long prefill at TP4 on RTX 5090: 4 * 16 < 170.
         (_RTX_5090, 8192, 1, 1, 16, True),
         # Below the layer's fixed-cost threshold.
         (_RTX_5090, 8191, 1, 1, 16, False),
-        # The layer allows CP (64 < 170), FlashInfer does not (3 * 64 >= 170).
+        # The layer allows CP (64 < 170), FlashInfer may not (4 * 64 >= 170).
         (_RTX_5090, 65536, 1, 1, 64, False),
-        # A zero-length row counts for FlashInfer: 3 * 3 * 16 < 170, but
-        # 3 * 4 * 16 >= 170.
-        (_RTX_5090, 9000, 3, 3, 16, True),
-        (_RTX_5090, 9000, 3, 4, 16, False),
+        # A zero-length row counts for FlashInfer: 4 * 2 * 16 < 170, but
+        # 4 * 3 * 16 >= 170.
+        (_RTX_5090, 9000, 2, 2, 16, True),
+        (_RTX_5090, 9000, 2, 3, 16, False),
         # #69401's B300 case: the layer allows 3 x 48 = 144 < 148 tiles, but
         # FlashInfer needs 4 * 144 < 148, so the slots stay.
         (_B300, 15680, 3, 3, 48, False),
+        # No FlashInfer CP kernel for this arch.
+        (_A100, 8192, 1, 1, 4, False),
     ],
 )
 def test_builder_drops_slots_only_where_cp_runs(
-    monkeypatch, props, tokens, prefills, rows, heads, takes_cp
+    monkeypatch, device, tokens, prefills, rows, heads, takes_cp
 ):
-    builder = _cp_builder(monkeypatch, props, heads)
+    builder = _cp_builder(monkeypatch, *device, heads)
 
     assert builder._flashinfer_takes_cp(tokens, prefills, rows) is takes_cp
     builder._flashinfer_heads_per_rank = 0  # unknown head count keeps slots
     assert not builder._flashinfer_takes_cp(tokens, prefills, rows)
-
-
-def test_builder_keeps_slots_when_cp_kernel_is_unavailable(monkeypatch):
-    """FlashInfer's heuristic picks CP here, but without the arch's CP kernel
-    it falls back to the non-CP route, which needs the slots."""
-    builder = _cp_builder(monkeypatch, _RTX_5090, 16, kernel_loaded=False)
-    assert not builder._flashinfer_takes_cp(8192, 1, 1)
-    assert builder._flashinfer_auto_cp_cache == {1: False}
-
-
-@pytest.mark.parametrize(("cuda", "takes_cp"), [("12.8", False), ("13.0", True)])
-def test_builder_needs_cuda_13_for_sm100_cp(monkeypatch, cuda, takes_cp):
-    """FlashInfer's SM100 CP DSL kernel needs CUDA 13. One long prefill at
-    TP4 on B200 passes its heuristic (4 * 16 < 148)."""
-    builder = _cp_builder(monkeypatch, _B200, 16, cuda=cuda)
-    assert builder._flashinfer_takes_cp(8192, 1, 1) is takes_cp
 
 
 def test_dense_flashinfer_checkpoint_rows_index_every_emitted_state():
