@@ -124,9 +124,10 @@ variants:
         extra_args:
           - "--max-model-len"
           - "262144"
-      # 8x Hygon BW1100 (1152 GB total, 144 GiB/DCU): 704 GB FP8 weights use
-      # 94.5 GiB/DCU, leaving 35.0 GiB/DCU (601,472 tokens at fp8_ds_mla, 2.0x
-      # concurrency at 300K context) at --gpu-memory-utilization 0.92.
+      # 8x Hygon BW1100 (1152 GiB total, 144 GiB/DCU): the 704 GiB FP8
+      # checkpoint (including MTP head and TP8 replicated layers) occupies
+      # 94.5 GiB/DCU in vLLM, leaving 35.0 GiB/DCU (601,472 tokens at
+      # fp8_ds_mla, 2.0x concurrency at 300K context) at --gpu-memory-utilization 0.92.
       bw1100:
         docker_image: "harbor.sourcefind.cn:5443/dcu/admin/base/vllm:0.18.1-ubuntu22.04-dtk26.04-py3.10"
         docker_serve_command: "vllm serve"
@@ -221,6 +222,8 @@ compatible_strategies:
 strategy_hardware:
   single_node_tep:
     dcu: unsupported
+  pd_cluster:
+    dcu: unsupported
 
 hardware_overrides:
   hopper:
@@ -247,7 +250,7 @@ hardware_notes:
     body: "1× GB300 (252 GB HBM) plus unified host RAM. NVFP4 offloads MoE expert weights (w13_weight, w2_weight) with --offload-backend uva and --cpu-offload-gb 222. Set VLLM_WEIGHT_OFFLOADING_DISABLE_PIN_MEMORY=1. Context is capped at 262K / 8 seqs. FP8/BF16 still do not fit this box."
   bw1100:
     title: "Hygon BW1100 DCU (DTK 26.04 / vLLM 0.18.1)"
-    body: "8× BW1100 (144 GiB HBM each) serves the official FP8 checkpoint via the SourceFind DTK 26.04 container (vLLM 0.18.1, vllm_hcu plugin) with VLLM_HCU_USE_FLASHMLA=1 (FLASHMLA_SPARSE + fp8_ds_mla KV cache). Weights take 94.5 GiB/DCU, leaving 35.0 GiB/DCU (601,472 tokens, 2.0x concurrency at 300K context) at --gpu-memory-utilization 0.92. Because v0.18.1 predates --tokenizer-mode glm5_next and the glm47 reasoning parser, the BW1100 override selects --tokenizer-mode auto and --reasoning-parser glm45."
+    body: "8× BW1100 (144 GiB HBM each, 1152 GiB total) serves the 704 GiB FP8 checkpoint via the SourceFind DTK 26.04 container (vLLM 0.18.1, vllm_hcu plugin) with VLLM_HCU_USE_FLASHMLA=1 (FLASHMLA_SPARSE + fp8_ds_mla KV cache). Loaded weights (including MTP and TP8 replicated layers) occupy 94.5 GiB/DCU, leaving 35.0 GiB/DCU (601,472 tokens, 2.0x concurrency at 300K context) at --gpu-memory-utilization 0.92. Because v0.18.1 predates VLLM_USE_RUST_FRONTEND, --tokenizer-mode glm5_next, and the glm47 reasoning parser, this image serves with the Python frontend (ignoring VLLM_USE_RUST_FRONTEND=1) and selects --tokenizer-mode auto and --reasoning-parser glm45."
 
 guide: |
   ## Overview
@@ -333,12 +336,14 @@ guide: |
 
   Select **BW1100** under **Hygon** in the command builder above to generate the full DTK 26.04
   `docker run` launch command (`harbor.sourcefind.cn:5443/dcu/admin/base/vllm:0.18.1-ubuntu22.04-dtk26.04-py3.10`).
-  On 8x BW1100 (144 GiB HBM per DCU), the official `zai-org/GLM-5.3` FP8 checkpoint runs at TP8
-  with `VLLM_HCU_USE_FLASHMLA=1` (`FLASHMLA_SPARSE` attention, `--kv-cache-dtype fp8_ds_mla`,
-  and Triton FP8 MoE). Model weights occupy 94.5 GiB per DCU, leaving 35.0 GiB per DCU for a
-  601,472-token KV cache (2.00x maximum concurrency at `--max-model-len 300000` and
-  `--gpu-memory-utilization 0.92`). Enabling **Speculative Decoding (MTP)** drafts 2 tokens per
-  step (`num_speculative_tokens: 2`), achieving a measured mean acceptance length of 2.08–2.34
+  On 8x BW1100 (144 GiB HBM per DCU, 1152 GiB total), the official `zai-org/GLM-5.3` FP8
+  checkpoint (704 GiB on disk) runs at TP8 with `VLLM_HCU_USE_FLASHMLA=1` (`FLASHMLA_SPARSE`
+  attention, `--kv-cache-dtype fp8_ds_mla`, and Triton FP8 MoE). Loaded model weights
+  (including MTP and TP8 replicated layers) occupy 94.5 GiB per DCU, leaving 35.0 GiB per DCU
+  for a 601,472-token KV cache (2.00x maximum concurrency at `--max-model-len 300000` and
+  `--gpu-memory-utilization 0.92`). Note that vLLM 0.18.1 serves with the Python frontend
+  (ignoring `VLLM_USE_RUST_FRONTEND=1`). Enabling **Speculative Decoding (MTP)** drafts 2 tokens
+  per step (`num_speculative_tokens: 2`), achieving a measured mean acceptance length of 2.08–2.34
   across concurrent chat traffic. For multi-turn chat, pass `"chat_template_kwargs": {"clear_thinking": true}`
   so prior turns' reasoning blocks are not re-prefilled.
 
