@@ -42,8 +42,14 @@ class _SpeculativeConfig:
 
 
 @dataclass(slots=True)
+class _EPLBConfig:
+    initial_placement: str | None = None
+
+
+@dataclass(slots=True)
 class _ParallelConfig:
     all2all_backend: str = "allgather_reducescatter"
+    eplb_config: _EPLBConfig = field(default_factory=_EPLBConfig)
 
 
 @dataclass(slots=True)

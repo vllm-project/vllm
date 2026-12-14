@@ -15,6 +15,7 @@ steps:
   - tests/models/test_beam_construction.py
   - tests/models/test_beam_numerics.py
   - tests/models/test_beam_weight_mapping.py
+  - tests/models/test_nemotron_decision.py
   - tests/v1/spec_decode/test_dflash2.py
   working_dir: "/vllm-workspace/"
   commands:
@@ -22,6 +23,7 @@ steps:
     - pytest -v -s tests/models/test_initialization.py::test_can_initialize_small_subset
     # Exercise the active Beam backend without downloading a checkpoint.
     - pytest -v -s tests/models/test_beam_construction.py tests/models/test_beam_weight_mapping.py tests/models/test_beam_numerics.py
+    - pytest -v -s tests/models/test_nemotron_decision.py
     - pytest -v -s tests/v1/spec_decode/test_dflash2.py -k "beam_conv_residual_norm or grouped_conv_triton_matches_reference or beam_fused_candidate_edges"
   mirror:
     amd:
@@ -65,6 +67,7 @@ steps:
       - tests/models/registry.py
       - vllm/_aiter_ops.py
       - vllm/platforms/rocm.py
+      - vllm/models/ergo/
       - vllm/models/hy_v4/
       - vllm/models/hy_v4_flash/
 
@@ -100,6 +103,7 @@ steps:
   - tests/models/hy_v4/test_dfly_config.py
   - tests/models/hy_v4/test_hy_v4_mrope.py
   - tests/models/hy_v4_flash/
+  - tests/models/ergo/test_strict_thinking.py
   working_dir: "/vllm-workspace/"
   commands:
     - >-
@@ -129,6 +133,7 @@ steps:
       tests/models/hy_v4/test_hy_v4_mrope.py
       tests/models/hy_v4_flash/test_sm120_sink.py
       tests/models/hy_v4_flash/test_sm120_sink_gpu.py
+      tests/models/ergo/test_strict_thinking.py
   mirror:
     amd:
       label: ":amd: (MI355) Basic Models (Other)"
@@ -179,7 +184,8 @@ steps:
       - vllm/model_executor/layers/quantization/online/fp8.py
       - vllm/model_executor/layers/quantization/online/lm_head.py
       - vllm/model_executor/kernels/linear/__init__.py
-      - vllm/model_executor/kernels/linear/scaled_mm/
+      - vllm/model_executor/kernels/linear/fp8/
+      - vllm/model_executor/kernels/linear/int8/
       - vllm/model_executor/layers/vocab_parallel_embedding.py
       - vllm/model_executor/model_loader/utils.py
       - vllm/model_executor/models/qwen3_dflash.py
@@ -202,6 +208,9 @@ steps:
       - tests/models/test_muse_spark_rocm_ulysses_sp.py
       - tests/models/test_muse_spark_rocm_fp8_dense.py
       - tests/models/test_muse_spark_rocm_draft_fp8.py
+      - vllm/models/ergo/
+      - tests/models/ergo/test_amd_moe.py
+      - tests/models/ergo/test_mega_moe.py
       commands:
       - >-
         pytest -v -s
@@ -245,6 +254,7 @@ steps:
       - pytest -v -s tests/models/hy_v4/test_flash_decode_bench_config.py
       - pytest -v -s tests/models/hy_v4/test_flash_dp_config.py
       - pytest -v -s tests/models/test_dsv4_mono_decode.py
+      - pytest -v -s tests/models/ergo/test_amd_moe.py -m 'not distributed'
 
 - label: ":nvidia: (B200) Inkling"
   key: inkling-unit-tests-b200
@@ -407,6 +417,29 @@ steps:
         --ignore=tests/models/kimi_k3/test_prefix_cache.py
         --ignore=tests/models/kimi_k3/amd_specialized_decode
 
+- label: ":nvidia: (B200) ZAYA1"
+  key: zaya-unit-tests-b200
+  timeout_in_minutes: 40
+  device: b200-k8s
+  source_file_dependencies:
+  - vllm/models/zaya/
+  - vllm/v1/worker/gpu/spec_decode/single_forward/
+  - tests/models/zaya/
+  working_dir: "/vllm-workspace/"
+  commands:
+    # The FA4, MegaMoE, CuTe low-row and router-fold kernels require SM100; those cases skip elsewhere.
+    - pytest -v -s tests/models/zaya
+  mirror:
+    amd:
+      # The gfx950 HIP kernels' tests; the CUDA-only cases skip
+      label: ":amd: (MI355) ZAYA1"
+      dind: false
+      device: mi355_1
+      timeout_in_minutes: 40
+      working_dir: "/vllm-workspace/"
+      depends_on:
+      - image-build-amd
+
 - label: ":nvidia: (4xB200) [Nightly] Kimi K3 Prefix Cache"
   key: kimi-k3-prefix-cache-4xb200
   # Nightly only: 4-GPU B200 pods wait hours behind smaller jobs on per-PR runs.
@@ -493,6 +526,24 @@ steps:
       commands:
         - pytest -v -s tests/models/step5
         - pytest -v -s tests/models/test_initialization.py -k Step5ForConditionalGeneration
+
+# gfx942 is the only fnuz GPU, so only MI300 compiles the fnuz branch of this
+# kernel. The MI355 Step5 mirror above runs the same test on e4m3fn.
+- label: ":amd: (MI300 DPX) Step5 CSA Indexer"
+  key: amd-step5-csa-indexer-mi300
+  dind: false
+  device: mi300_dpx
+  num_devices: 1
+  timeout_in_minutes: 20
+  working_dir: /vllm-workspace/tests
+  depends_on:
+  - image-build-amd
+  source_file_dependencies:
+  - vllm/models/step5/amd/ops/indexer_scores.py
+  - vllm/platforms/rocm.py
+  - tests/models/step5/test_amd_csa_indexer_scores.py
+  commands:
+  - pytest -v -s models/step5/test_amd_csa_indexer_scores.py
 
 - label: ":nvidia: (H200) GLM5Next"
   key: glm5next-unit-tests
@@ -789,6 +840,7 @@ steps:
   - tests/models/test_language_model_cache_is_weak.py
   - tests/models/deepseek_v32/test_sequence_parallel.py
   - tests/models/deepseek_v32/test_pp_topk.py
+  - tests/models/deepseek_v32/test_indexer_skip.py
   - tests/models/test_deepseek_v4_fi_moe_ep.py
   - tests/models/test_deepseek_dspark_packed_mapping.py
   - tests/models/test_dspark_mla.py
@@ -814,6 +866,7 @@ steps:
       tests/models/test_language_model_cache_is_weak.py
       tests/models/deepseek_v32/test_sequence_parallel.py
       tests/models/deepseek_v32/test_pp_topk.py
+      tests/models/deepseek_v32/test_indexer_skip.py
       tests/models/test_deepseek_v4_fi_moe_ep.py
       tests/models/test_deepseek_dspark_packed_mapping.py
       tests/models/test_dspark_mla.py
