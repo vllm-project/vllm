@@ -46,6 +46,7 @@ from vllm.v1.worker.gpu.sample.gumbel import (
     murmur3_uniform32,
     tl_rand32,
 )
+from vllm.v1.worker.gpu.sample.logits_processor import LogitsContext
 from vllm.v1.worker.gpu.sample.output import SamplerOutput
 from vllm.v1.worker.gpu.sample.sampler import Sampler
 from vllm.v1.worker.gpu.spec_decode.draft_logits import (
@@ -574,16 +575,11 @@ def shard_records(
     temperature: torch.Tensor,
     draft_temperature: torch.Tensor,
     k: int,
-    masked_columns: torch.Tensor | None = None,
     count_nans: bool = False,
 ) -> torch.Tensor:
-    """This rank's [num_logits, record_width(k)] fp32 records. Sets the
-    `masked_columns` (local ids, see `shard_columns`) of `local_logits` to -inf
-    first, as the gathered path does `masked_token_ids`."""
+    """This rank's [num_logits, record_width(k)] fp32 records."""
     num_logits = local_logits.shape[0]
     device = local_logits.device
-    if masked_columns is not None:
-        local_logits.index_fill_(-1, masked_columns, float("-inf"))
     has_draft = draft_logits_cache is not None
     if draft_logits_cache is not None:
         draft = draft_logits_cache.values
@@ -998,6 +994,24 @@ class VocabShardedVerifier:
         local_logits = self.model.compute_logits_local(
             hidden_states[input_batch.logits_indices]
         )
+        if self.masked_columns is not None:
+            # As the gathered path does `masked_token_ids`: before the thinking
+            # budget forces its end marker.
+            local_logits.index_fill_(-1, self.masked_columns, float("-inf"))
+        self.sampler.thinking_budget_state.apply(
+            local_logits,
+            LogitsContext(
+                expanded_idx_mapping=input_batch.expanded_idx_mapping,
+                idx_mapping=input_batch.idx_mapping,
+                idx_mapping_np=input_batch.idx_mapping_np,
+                expanded_local_pos=input_batch.expanded_local_pos,
+                input_ids=draft_sampled,
+                pos=pos,
+                seq_lens_upper_bound_np=input_batch.seq_lens_cpu_upper_bound.numpy(),
+            ),
+            self.vocab_start,
+            self.vocab_local,
+        )
         idx = input_batch.idx_mapping_np
         top_k = states.top_k.np[idx][states.temperature.np[idx] != 0.0]
         k = records_k(int(top_k.max()) if top_k.size else 1)
@@ -1012,7 +1026,6 @@ class VocabShardedVerifier:
             states.temperature.gpu,
             states.draft_temperature.gpu,
             k,
-            masked_columns=self.masked_columns,
             count_nans=self.sampler.compute_nans,
         )
         gathered = tensor_model_parallel_all_gather(record, dim=0)

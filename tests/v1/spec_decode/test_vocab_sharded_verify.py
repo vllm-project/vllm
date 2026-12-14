@@ -185,6 +185,10 @@ def _sharded_records(
         # Padding columns hold NaN: they must never be read.
         local = torch.full((c["target"].shape[0], width), float("nan"), device=DEVICE)
         local[:, : end - start] = c["target"][:, start:end]
+        if masked_token_ids:
+            # As the verifier masks this rank's columns of masked_token_ids.
+            columns = vsv.shard_columns(masked_token_ids, start, end - start, DEVICE)
+            local.index_fill_(-1, columns, float("-inf"))
         records.append(
             vsv.shard_records(
                 local,
@@ -197,11 +201,6 @@ def _sharded_records(
                 c["temp"],
                 c["draft_temp"],
                 k,
-                masked_columns=(
-                    vsv.shard_columns(masked_token_ids, start, end - start, DEVICE)
-                    if masked_token_ids
-                    else None
-                ),
                 count_nans=True,
             )
         )

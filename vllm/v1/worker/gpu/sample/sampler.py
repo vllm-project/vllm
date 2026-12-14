@@ -89,8 +89,8 @@ class Sampler:
         # forcing, logits processors) rather than only scale them.
         self.may_mask_logits = np.zeros(max_num_reqs, dtype=bool)
         # Whether a logits processor other than `logit_bias_state` (allowed
-        # token ids, logit bias, min_tokens), or the thinking budget, edits a
-        # request's logits (beyond temperature, min_p, top-k and top-p).
+        # token ids, logit bias, min_tokens) edits a request's logits (beyond
+        # temperature, min_p, top-k, top-p and the thinking budget).
         self.uses_logits_processors = np.zeros(max_num_reqs, dtype=bool)
         self.num_speculative_tokens = num_speculative_tokens
         self.return_sampling_mask = return_sampling_mask
@@ -105,7 +105,7 @@ class Sampler:
     def add_request(self, req_idx: int, sampling_params: SamplingParams) -> None:
         needs_processing = self.sampling_states.add_request(req_idx, sampling_params)
         processed = self.thinking_budget_state.add_request(req_idx, sampling_params)
-        uses_processors = processed
+        uses_processors = False
         for processor in self.logits_processors:
             used = processor.add_request(req_idx, sampling_params)
             processed |= used

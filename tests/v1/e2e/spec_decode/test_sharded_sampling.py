@@ -238,10 +238,10 @@ def test_vocab_sharded_verification_equivalence(
     monkeypatch: pytest.MonkeyPatch, draft_sample_method: str
 ):
     """Vocab-sharded verification must match gathered verification for greedy
-    and top-k requests (also with top-p and min_p, and with min_tokens) up to
-    near-tie noise, and requests it does not cover (repetition penalty, logit
-    bias, logprobs) must keep their gathered-path outputs, also when they share
-    steps with covered requests."""
+    and top-k requests (also with top-p and min_p, min_tokens, and a thinking
+    budget) up to near-tie noise, and requests it does not cover (repetition
+    penalty, logit bias, logprobs) must keep their gathered-path outputs, also
+    when they share steps with covered requests."""
     from transformers import AutoTokenizer
 
     tp_size = 2
@@ -255,9 +255,12 @@ def test_vocab_sharded_verification_equivalence(
     # Frequent tokens as stop tokens: min_tokens masks them for the first
     # min_tokens tokens only, and they then end most requests.
     min_tokens = 8
-    stop = AutoTokenizer.from_pretrained(model_name).encode(
-        ", the.", add_special_tokens=False
-    )
+    tokenizer = AutoTokenizer.from_pretrained(model_name)
+    stop = tokenizer.encode(", the.", add_special_tokens=False)
+    thinking_budget = 4
+    # A frequent token, masked in every request (the verifier masks its own
+    # columns of it before the thinking budget forces </think>).
+    masked = tokenizer.encode(" and", add_special_tokens=False)
     sampling = {
         "greedy": greedy_sampling(),
         "top_k": top_k,
@@ -269,6 +272,13 @@ def test_vocab_sharded_verification_equivalence(
             top_k=20,
             min_tokens=min_tokens,
             stop_token_ids=stop,
+            seed=33,
+            max_tokens=32,
+        ),
+        "thinking_budget": SamplingParams(
+            temperature=1.0,
+            top_k=20,
+            thinking_token_budget=thinking_budget,
             seed=33,
             max_tokens=32,
         ),
@@ -304,6 +314,8 @@ def test_vocab_sharded_verification_equivalence(
                 },
                 max_model_len=2048,
                 max_num_seqs=len(test_prompts),
+                reasoning_parser="qwen3",
+                masked_token_ids=masked,
                 enable_flashinfer_autotune=False,
             )
             try:
@@ -339,11 +351,19 @@ def test_vocab_sharded_verification_equivalence(
     # The stop tokens are masked below min_tokens and end requests after it.
     lengths = [len(r.outputs[0].token_ids) for r in ref["min_tokens"]]
     assert min(lengths) >= min_tokens and min(lengths) < 32, lengths
+    for name in out:
+        for o in out[name]:
+            assert not set(masked) & set(o.outputs[0].token_ids), (name, o.outputs[0])
+    # The budget ends every request's reasoning: <think>, the budget, </think>.
+    end = tokenizer.convert_tokens_to_ids("</think>")
+    for r in ref["thinking_budget"]:
+        assert end in r.outputs[0].token_ids[: thinking_budget + 2], r.outputs[0].text
     for name in (
         "greedy",
         "top_k",
         "top_p_min_p",
         "min_tokens",
+        "thinking_budget",
         "penalty",
         "logit_bias",
         "mixed",
@@ -371,7 +391,7 @@ def test_vocab_sharded_verification_equivalence(
     )
     # The comparison is not vacuous: covered batches ran on the verifier, and
     # batches with an uncovered request fell back to the gathered path.
-    for name in ("greedy", "top_k", "top_p_min_p", "min_tokens"):
+    for name in ("greedy", "top_k", "top_p_min_p", "min_tokens", "thinking_budget"):
         assert verifier_steps[name]["taken"] > 0, (name, verifier_steps)
     for name in ("penalty", "logit_bias", "mixed", "logprobs"):
         assert verifier_steps[name]["skipped"] > 0, (name, verifier_steps)
