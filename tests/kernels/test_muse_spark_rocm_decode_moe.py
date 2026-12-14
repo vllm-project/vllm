@@ -1012,13 +1012,11 @@ def _replica_vllm_config(num_replicas: int, profile: str | None, **overrides):
         "use_ubatching": False,
         **overrides,
     }
-    monokernel = parallel.pop("monokernel", False)
     parallel["expert_replica_config"] = ExpertReplicaConfig(
         num_replicas=num_replicas, load_profile=profile
     )
     return SimpleNamespace(
         parallel_config=SimpleNamespace(**parallel),
-        kernel_config=SimpleNamespace(monokernel=monokernel),
         model_config=SimpleNamespace(
             hf_text_config=SimpleNamespace(num_hidden_layers=6, num_local_experts=32)
         ),
@@ -1082,15 +1080,14 @@ def test_expert_replicas_from_a_routed_experts_profile(tmp_path) -> None:
     assert er.ExpertReplicaPlan.from_vllm_config(_replica_vllm_config(0, None)) is None
 
 
-@pytest.mark.parametrize("monokernel", [False, True])
-def test_expert_replica_plan_ring1(monokernel: bool) -> None:
-    """The "ring1" placement copies every expert of the next rank, needs no
-    profile and is allowed beside the monokernel; its plan's entries are in
-    expert order, each on its owner's lower ring neighbour at its own slot."""
+def test_expert_replica_plan_ring1() -> None:
+    """The "ring1" placement copies every expert of the next rank and needs no
+    profile; its plan's entries are in expert order, each on its owner's lower
+    ring neighbour at its own slot."""
     from vllm.config import ExpertReplicaConfig
     from vllm.models.muse_spark.amd import expert_replicas as er
 
-    config = _replica_vllm_config(0, None, monokernel=monokernel)
+    config = _replica_vllm_config(0, None)
     config.parallel_config.expert_replica_config = ExpertReplicaConfig(
         placement="ring1"
     )
@@ -1113,7 +1110,6 @@ def test_expert_replica_plan_ring1(monokernel: bool) -> None:
     [
         (9, (6, 32), {}, "exceeds the 8 experts"),
         (2, (6, 32), {"tensor_parallel_size": 16}, "2 to 8"),
-        (2, (6, 32), {"monokernel": True}, "monokernel"),
         (2, (6, 32), {"use_ubatching": True}, "micro-batching"),
         (2, (6, 32), {"data_parallel_size": 2}, "data_parallel_size 1"),
         (2, (5, 32), {}, "has shape"),

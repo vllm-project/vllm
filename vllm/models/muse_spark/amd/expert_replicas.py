@@ -94,15 +94,6 @@ class ExpertReplicaPlan:
                 f"expert-parallel ranks, got {world}."
             )
         ring1 = config.placement == "ring1"
-        # Monokernel steps keep the owners; the copies serve the layer-wise
-        # calls of the steps it does not take. "ring1" is the placement a
-        # monokernel EP ring can share; hot replicas beside the monokernel are
-        # not supported.
-        if vllm_config.kernel_config.monokernel and not ring1:
-            raise ValueError(
-                "Muse Spark hot-expert replicas cannot be combined with "
-                '--monokernel; use the "ring1" placement.'
-            )
         if parallel.use_ubatching:
             # Each layer's copies keep one per-step expert index.
             raise ValueError(
