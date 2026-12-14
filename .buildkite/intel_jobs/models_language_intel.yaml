@@ -18,7 +18,6 @@ steps:
   - vllm/platforms/xpu.py
   - vllm/utils/torch_utils.py
   - vllm/v1/worker/xpu_model_runner.py
-  - vllm/v1/worker/gpu/sample/logits_processor/
   commands:
     - >-
       pytest -v -s
@@ -95,6 +94,7 @@ steps:
   - vllm/model_executor/layers/logits_processor.py
   - vllm/model_executor/layers/vocab_parallel_embedding.py
   - vllm/model_executor/layers/rotary_embedding/
+  - vllm/model_executor/layers/quantization/modelopt.py
   - vllm/model_executor/layers/quantization/mxfp4.py
   - vllm/model_executor/layers/quantization/utils/mxfp8_utils.py
   - vllm/model_executor/model_loader/weight_utils.py
@@ -105,9 +105,12 @@ steps:
   - vllm/utils/torch_utils.py
   - vllm/platforms/xpu.py
   - vllm/v1/worker/xpu_model_runner.py
+  - vllm/v1/worker/gpu/sample/logits_processor/
+  - vllm/compilation/
   - requirements/xpu.txt
   - tests/models/ergo/xpu/
   - tests/models/ergo/test_strict_thinking.py
+  - tests/models/test_initialization.py
   commands:
     - >-
       pytest -v -s
