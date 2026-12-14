@@ -1671,7 +1671,5 @@ steps:
   - docker/docker-bake-rocm.hcl
   - .buildkite/scripts/rocm/select_aiter_nightly_wheel.py
   - .buildkite/scripts/hardware_ci/run-amd-kernels-ci.sh
-  - vllm/model_executor/amd_kernels_routes.py
-  - vllm/config/kernel.py
   commands:
   - bash .buildkite/scripts/hardware_ci/run-amd-kernels-ci.sh

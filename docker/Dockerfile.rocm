@@ -605,11 +605,17 @@ RUN --mount=type=bind,from=wheel,src=/dist,target=/dist \
     && python3 -m compileall -q -j 0 -s /out -p / /out
 
 # Pure Python, shared by the serving and test images so CI runs the routes it serves.
+# The checkout under /opt/amd-kernels-src is copied only into the test image so CI runs
+# the pinned repo's own kernel test suite offline against the installed package.
 FROM runtime AS amd-kernels
 ARG AMD_KERNELS_REPO="https://github.com/Inferact/amd-kernels.git"
-ARG AMD_KERNELS_TAG="v20261207.03+84f1871"
-RUN pip install --no-cache-dir --no-deps --root /out \
-    "amd-kernels @ git+${AMD_KERNELS_REPO}@${AMD_KERNELS_TAG}"
+ARG AMD_KERNELS_TAG="v20261214.02+a275fea"
+RUN (git clone --depth 1 --branch "${AMD_KERNELS_TAG}" "${AMD_KERNELS_REPO}" /opt/amd-kernels-src \
+        || (rm -rf /opt/amd-kernels-src && git init /opt/amd-kernels-src \
+            && git -C /opt/amd-kernels-src fetch --depth 1 "${AMD_KERNELS_REPO}" "${AMD_KERNELS_TAG}" \
+            && git -C /opt/amd-kernels-src checkout --detach FETCH_HEAD)) \
+    && pip install --no-cache-dir --no-deps --root /out /opt/amd-kernels-src \
+    && rm -rf /opt/amd-kernels-src/.git
 
 FROM runtime AS vllm-openai
 COPY --link --from=native /out /
@@ -672,6 +678,7 @@ COPY --link --from=build_torchao /opt/quantization-deps /opt/quantization-deps
 COPY --link --from=native /out /
 COPY --link --from=install /out /
 COPY --link --from=amd-kernels /out /
+COPY --link --from=amd-kernels /opt/amd-kernels-src /opt/amd-kernels-src
 COPY --link --exclude=vllm --exclude=.git . /vllm-workspace/
 # Source under src/ so it does not shadow the installed package in tests.
 COPY --link vllm /vllm-workspace/src/vllm
