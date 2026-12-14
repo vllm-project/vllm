@@ -567,12 +567,17 @@ def _set_phase(monkeypatch, decode: bool):
         _no_forward_context(monkeypatch)
 
 
+_PARITY_RECIPES = [("PRQ1", 16), ("PRQ2", 128), ("PRQ3", 32)] + [
+    (algo, group) for algo in prq.PRQ_QUANT_ALGOS for group in (64, 256)
+]
+
+
 @_GPU_SKIP
 @torch.inference_mode()
-@pytest.mark.parametrize("algo,group", [("PRQ1", 16), ("PRQ2", 128), ("PRQ3", 32)])
+@pytest.mark.parametrize("algo,group", _PARITY_RECIPES)
 @pytest.mark.parametrize("rows,decode", [(1, True), (300, False)])
 def test_prq_dense_gpu_parity(monkeypatch, algo, group, rows, decode):
-    """Dense PRQ1/2/3 across G128/32/16 matches dequantized reference on A16 and A4."""
+    """Dense PRQ matches the dequantized reference on A16 and A4."""
     torch.manual_seed(0)
     codec = prq.PRQ_CODECS[algo]
     seeds, scales = _planes((), 256, 512, "cuda", codec, group)
@@ -654,14 +659,12 @@ def test_prq_dense_optional_scales_gpu_parity(monkeypatch):
 
 @_GPU_SKIP
 @torch.inference_mode()
-@pytest.mark.parametrize(
-    "algo,group", [("PRQ1", 16), ("PRQ2", 128), ("PRQ2", 16), ("PRQ3", 32)]
-)
+@pytest.mark.parametrize("algo,group", _PARITY_RECIPES)
 @pytest.mark.parametrize("tokens,decode", [(1, True), (8, False), (129, False)])
 def test_prq_moe_gpu_parity(monkeypatch, algo, group, tokens, decode):
-    """Routed PRQ1/2/3 across G128/32/16 matches dequantized reference on A16 and A4."""
+    """Routed PRQ matches the dequantized reference on A16 and A4."""
     codec = prq.PRQ_CODECS[algo]
-    recipe = prq.PrqRecipe(codec, group, group, codec.default_codebook)
+    recipe = prq.prq_recipe(_recipe(group, algo), EXPERTS)
     if recipe.staged_prefill_required and tokens > 128 and not decode:
         experts, hidden, inter, top_k = 240, 1024, 1536, 9
     else:

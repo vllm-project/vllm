@@ -44,8 +44,9 @@ following `quantization.quant_algo` values:
   the LM head, so checkpoints that tie it are rejected.
 - `PRQ1`, `PRQ2`, and `PRQ3` are per-layer formats for `MIXED_PRECISION` on
   SM120/SM121. [ModelOpt exports these formats](https://github.com/NVIDIA/Model-Optimizer/pull/3809).
-  vLLM requires input widths divisible by the group size and FlashInfer B12X
-  (`flashinfer-python>=0.7.9` or a [source build](https://github.com/flashinfer-ai/flashinfer/pull/10683)).
+  Each input width per rank must divide evenly into groups of 16, 32, 64, 128,
+  or 256 weights. Groups of 64 and 256 require a build with
+  [FlashInfer B12X native support](https://github.com/flashinfer-ai/flashinfer/pull/10844).
   Dense layers, shared experts, and routed ReLU2 experts use BF16 activations
   for decode and NVFP4 for pure prefill. Use tensor parallelism only. For full decode graphs, select
   `FULL_AND_PIECEWISE` or `FULL_DECODE_ONLY` and disable breakable graphs.
