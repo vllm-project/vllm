@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Spec for direct device <-> filesystem offloading."""
 
+from typing import Any
+
 from typing_extensions import override
 
 from vllm.v1.kv_offload.base import (
@@ -19,6 +21,11 @@ from vllm.v1.kv_offload.fs.manager import DEFAULT_INDEX_SIZE, FSOffloadingManage
 class FSOffloadingSpec(OffloadingSpec):
     """Offloads KV directly between device memory and files, with the worker
     backend picked by the fs_backend key (see FSWorkerFactory)."""
+
+    @classmethod
+    @override
+    def supports_sleep_mode(cls, extra_config: dict[str, Any]) -> bool:
+        return FSWorkerFactory.get_worker_cls(extra_config).supports_sleep_mode
 
     def __init__(self, config: OffloadingConfig):
         super().__init__(config)

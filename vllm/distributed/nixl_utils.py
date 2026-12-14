@@ -96,22 +96,24 @@ def is_nixl_available() -> bool:
     return pkg in sys.modules or importlib.util.find_spec(pkg) is not None
 
 
+def get_nixl_version() -> str | None:
+    """Version of the platform's installed NIXL package, or None if unknown."""
+    from importlib.metadata import packages_distributions, version
+
+    dists = packages_distributions().get(_get_nixl_package_name())
+    return version(dists[0]) if dists else None
+
+
 @functools.cache
 def check_nixl_version(min_version: str) -> None:
     """Raise if the installed NIXL package is older than `min_version`."""
-    from importlib.metadata import packages_distributions, version
-
     from packaging.version import Version
 
-    pkg = _get_nixl_package_name()
-    for dist in packages_distributions().get(pkg, ()):
-        installed = version(dist)
-        if Version(installed) < Version(min_version):
-            raise RuntimeError(
-                f"NIXL >= {min_version} is required, but {dist}=={installed} "
-                "is installed"
-            )
-        return
+    installed = get_nixl_version()
+    if installed is not None and Version(installed) < Version(min_version):
+        raise RuntimeError(
+            f"NIXL >= {min_version} is required, but {installed} is installed"
+        )
 
 
 def alias_nixl_for_ray() -> None:
@@ -137,6 +139,7 @@ __all__ = [
     "nixlRemoteDisconnectError",
     "nixlXferTelemetry",
     "is_nixl_available",
+    "get_nixl_version",
     "check_nixl_version",
     "alias_nixl_for_ray",
 ]

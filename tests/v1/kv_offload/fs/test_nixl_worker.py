@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Tests for NIXLOffloadingWorker with the NIXL agent replaced by a fake that
-does POSIX I/O on the registered file descriptors.
+opens path-mode file registrations and does POSIX I/O on them.
 
 The fake checks what a real agent requires (every descriptor covered by a
 registration, release only after a transfer is done), so the tests cover the
@@ -13,7 +13,6 @@ import os
 import threading
 import time
 from collections.abc import Callable, Iterator
-from importlib.metadata import PackageNotFoundError
 
 import pytest
 import torch
@@ -30,7 +29,6 @@ from vllm.v1.kv_offload.base import (
 from vllm.v1.kv_offload.file_mapper import FileMapper
 from vllm.v1.kv_offload.fs.common import FSLoadStoreSpec
 from vllm.v1.kv_offload.fs.factory import FSWorkerFactory
-from vllm.v1.kv_offload.fs.nixl import worker as nixl_worker
 from vllm.v1.kv_offload.fs.nixl.worker import NIXLOffloadingWorker
 from vllm.v1.kv_offload.fs.worker import FileOp
 from vllm.v1.kv_offload.pointer_utils import resolve_device_pointers
@@ -70,6 +68,10 @@ class FakeNixlAgent:
         self.name = ""
         self.backends: dict[str, dict[str, str]] = {}
         self.regs: list[tuple[str, list[tuple]]] = []
+        # File registrations: devId -> fd that the agent opened and owns.
+        self.files: dict[int, int] = {}
+        # Every devId ever registered -> its path.
+        self.paths: dict[int, str] = {}
         self.posted: list[FakeXfer] = []
         self.live: list[FakeXfer] = []
         self.fail: str | None = None
@@ -90,18 +92,40 @@ class FakeNixlAgent:
     def register_memory(self, descs: list[tuple], mem_type: str):
         if self.fail == f"register_{mem_type}":
             raise RuntimeError("NIXL_ERR_BACKEND")
+        if mem_type == "FILE":
+            # Path mode ("<ro|rw>[,flag]*:<path>"), all or nothing like NIXL.
+            opened: list[int] = []
+            try:
+                for _, _, file_id, meta in descs:
+                    modes, path = meta.split(":", 1)
+                    access, *flags = modes.split(",")
+                    assert file_id not in self.files, "devId reused"
+                    assert set(flags) <= {"direct", "create"}, meta
+                    # The fake does plain POSIX I/O (tmpfs rejects O_DIRECT).
+                    mode = os.O_RDONLY if access == "ro" else os.O_RDWR
+                    if "create" in flags:
+                        mode |= os.O_CREAT
+                    self.files[file_id] = os.open(path, mode, 0o644)
+                    self.paths[file_id] = path
+                    opened.append(file_id)
+            except OSError as e:
+                for file_id in opened:
+                    os.close(self.files.pop(file_id))
+                raise RuntimeError("NIXL_ERR_BACKEND") from e
         reg = (mem_type, list(descs))
         self.regs.append(reg)
         return reg
 
     def deregister_memory(self, reg) -> None:
         busy = [pair for x in self.live if not x.done for pair in x.pairs]
-        for base, n, dev_or_fd, _ in reg[1]:
-            for (ptr, _, _), (_, _, fd) in busy:
+        for base, n, dev_id, _ in reg[1]:
+            for (ptr, _, _), (_, _, file_id) in busy:
                 if (reg[0] == "VRAM" and base <= ptr < base + n) or (
-                    reg[0] == "FILE" and fd == dev_or_fd
+                    reg[0] == "FILE" and file_id == dev_id
                 ):
                     self.violations.append(reg)
+            if reg[0] == "FILE":
+                os.close(self.files.pop(dev_id))
         self.regs.remove(reg)
 
     def get_xfer_descs(self, descs: list[tuple], mem_type: str):
@@ -117,14 +141,14 @@ class FakeNixlAgent:
         assert local[0] == "VRAM" and remote[0] == "FILE"
         assert len(local[1]) == len(remote[1])
         vram = self._registered("VRAM")
-        fds = {fd for _, _, fd, _ in self._registered("FILE")}
-        for (ptr, size, dev), (_, file_size, fd) in zip(local[1], remote[1]):
+        file_ids = {file_id for _, _, file_id, _ in self._registered("FILE")}
+        for (ptr, size, dev), (_, file_size, file_id) in zip(local[1], remote[1]):
             assert size == file_size
             assert any(
                 base <= ptr and ptr + size <= base + n and dev == d
                 for base, n, d, _ in vram
             ), "unregistered device memory"
-            assert fd in fds, "unregistered file"
+            assert file_id in file_ids, "unregistered file"
         return FakeXfer(op, list(zip(local[1], remote[1])))
 
     def transfer(self, xfer: FakeXfer) -> str:
@@ -140,7 +164,8 @@ class FakeNixlAgent:
 
     def complete(self, xfer: FakeXfer | None = None) -> None:
         for x in [xfer] if xfer is not None else list(self.live):
-            for (ptr, size, _), (offset, _, fd) in x.pairs:
+            for (ptr, size, _), (offset, _, file_id) in x.pairs:
+                fd = self.files[file_id]
                 if self.fail == f"io_{x.op}":
                     x.error = "NIXL_ERR_BACKEND"
                 elif x.op == "WRITE":
@@ -179,8 +204,6 @@ def nixl(monkeypatch) -> FakeNixlAgent:
 
     monkeypatch.setattr(nixl_utils, "NixlWrapper", make_agent)
     monkeypatch.setattr(nixl_utils, "nixl_agent_config", lambda **kw: kw)
-    # tmpfs rejects O_DIRECT, and the fake does plain POSIX I/O anyway.
-    monkeypatch.setattr(nixl_worker, "_O_DIRECT", 0)
     return fake
 
 
@@ -383,13 +406,7 @@ def test_gds_batch_backend_needs_nixl_1_6(
     """NIXL's GDS (batch) backend before 1.6 reports failed and short I/O as
     successful, so it is refused, also when the version is unknown, rather
     than risk publishing corrupt blocks."""
-
-    def version(dist: str) -> str:
-        if installed is None:
-            raise PackageNotFoundError(dist)
-        return installed
-
-    monkeypatch.setattr(nixl_worker, "version", version)
+    monkeypatch.setattr(nixl_utils, "get_nixl_version", lambda: installed)
 
     if installed == "1.6.0":
         _make_worker(mapper, kv_caches, tmp_path, nixl_backend="GDS").shutdown()
@@ -451,15 +468,13 @@ def test_store_and_load_put_every_layer_at_its_file_offset(
 
     (load,) = nixl.posted[1:]
     assert result.success and load.op == "READ"
+    # Stores wrote "<path>_<uuid>.tmp"; each load page reads its final path.
+    stored = {(nixl.paths[fd].rsplit("_", 1)[0], page) for fd, page in pages}
     loaded = {
-        (store_fd, offset // _PAGE_SIZE): ptr
-        for (ptr, _, _), (offset, _, _), store_fd in zip(
-            [p[0] for p in load.pairs],
-            [p[1] for p in load.pairs],
-            [p[1][2] for p in store.pairs],
-        )
+        (nixl.paths[file_id], offset // _PAGE_SIZE)
+        for _, (offset, _, file_id) in load.pairs
     }
-    assert loaded.keys() == pages.keys()
+    assert loaded == stored and len(load.pairs) == len(pages)
     assert _open_fds() == fds and nixl.regs[1:] == [] and nixl.live == []
 
 
@@ -486,10 +501,10 @@ def test_store_skips_existing_file(worker, nixl, kv_caches, tmp_path):
 def test_failed_store_publishes_nothing_and_closes_its_files(
     worker, nixl, kv_caches, tmp_path, fail
 ):
-    """A store that fails after opening its first file, to register, to post,
-    or in flight raises, publishes no file, removes its temp files (also
-    those of files whose ops may have landed) and closes every file it
-    opened."""
+    """A store that fails to create a directory, to open (register) a file
+    after its first one was created, to register, to post, or in flight
+    raises, publishes no file, removes its temp files (also those of files
+    whose ops may have landed) and leaves no file open."""
     ops = [FileOp(_block_ptr(kv_caches, 1), _PAGE_SIZE, 0)]
     paths = [tmp_path / "b0.bin", tmp_path / "sub" / "b1.bin"]
     if fail == "mkdir":
@@ -527,8 +542,9 @@ def test_load_of_missing_or_short_file_fails(
 
     (completion,) = _submit(worker, [(str(complete), ops), (str(other), ops)], False)
 
-    with pytest.raises((FileNotFoundError, RuntimeError)):
+    with pytest.raises(RuntimeError):
         completion.result(timeout=_TIMEOUT_S)
+    assert other.exists() != missing
     assert _open_fds() == fds and nixl.regs[1:] == [] and nixl.live == []
 
 
@@ -551,9 +567,10 @@ def test_transfer_waits_for_ready_event(worker, nixl, kv_caches, tmp_path):
 def test_transfers_finish_independently_within_the_file_limit(
     nixl, make_worker, kv_caches, tmp_path
 ):
-    """A large job is split into transfers of at most 32 files, transfers are
-    posted only while nixl_max_inflight_files allows, a later transfer can
-    finish first, and no transfer is released before it is done."""
+    """A large job is split into transfers of at most 32 files, each with one
+    file registration call, transfers are posted only while
+    nixl_max_inflight_files allows, a later transfer can finish first, and no
+    transfer is released before it is done."""
     w = make_worker(kv_caches, nixl_max_inflight_files=32)
     nixl.hold = True
     ops = [FileOp(_block_ptr(kv_caches, 1), _PAGE_SIZE, 0)]
@@ -566,6 +583,7 @@ def test_transfers_finish_independently_within_the_file_limit(
     _wait_until(lambda: nixl.posted[0].polls >= 2)
     assert len(nixl.posted) == 1
     assert len(nixl.posted[0].pairs) == 32 and not big[0].done()
+    assert [len(descs) for t, descs in nixl.regs if t == "FILE"] == [32]
     nixl.complete()
     _wait_until(lambda: len(nixl.posted) == 3)
     nixl.complete(nixl.posted[2])

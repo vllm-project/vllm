@@ -3,13 +3,13 @@
 """NIXL offloading worker — device<->file transfers via a NIXL storage backend."""
 
 import contextlib
+import itertools
 import os
 import threading
 import time
 import uuid
 from collections import deque
 from concurrent.futures import Future
-from importlib.metadata import PackageNotFoundError, version
 from typing import Any
 
 import torch
@@ -25,11 +25,16 @@ from vllm.v1.kv_offload.base import (
 )
 from vllm.v1.kv_offload.config import OffloadAccessMode
 from vllm.v1.kv_offload.file_mapper import FileMapper
-from vllm.v1.kv_offload.fs.worker import FileOp, FSOffloadingWorker
+from vllm.v1.kv_offload.fs.worker import (
+    FileOp,
+    FSOffloadingWorker,
+    new_temp_path,
+    publish_temp_file,
+    remove_temp_file,
+)
 
 logger = init_logger(__name__)
 
-_O_DIRECT = getattr(os, "O_DIRECT", 0)
 # Files per NIXL transfer, so open files stay bounded and a large job's I/O
 # overlaps the preparation of its next transfer.
 _FILES_PER_XFER = 32
@@ -42,7 +47,7 @@ class _Xfer:
     """One NIXL transfer: up to _FILES_PER_XFER files of one submit_io call."""
 
     __slots__ = ("file_ops", "is_store", "ready_event", "future")
-    __slots__ += ("fds", "publish", "reg", "handle", "error")
+    __slots__ += ("files", "publish", "reg", "handle", "error")
 
     def __init__(
         self,
@@ -54,7 +59,9 @@ class _Xfer:
         self.is_store = is_store
         self.ready_event = ready_event
         self.future: Future[None] = Future()
-        self.fds: list[int] = []
+        # Files registered with NIXL, which holds each one open until the
+        # registration is released.
+        self.files = 0
         # (temp path, final path) of each stored file.
         self.publish: list[tuple[str, str]] = []
         self.reg: Any = None
@@ -72,11 +79,8 @@ class _Xfer:
 def _check_gds_batch_supported() -> None:
     # NIXL's GDS (batch) backend before 1.6 reports failed and short I/O as
     # successful. Fail closed if the installed version is unknown.
-    try:
-        ok = Version(version("nixl")) >= Version("1.6.0")
-    except PackageNotFoundError:
-        ok = False
-    if not ok:
+    installed = nixl_utils.get_nixl_version()
+    if installed is None or Version(installed) < Version("1.6.0"):
         raise RuntimeError(
             "nixl_backend 'GDS' requires NIXL >= 1.6.0: the GDS backend of "
             "older NIXL reports failed and short I/O as successful. Use "
@@ -90,11 +94,14 @@ class NIXLOffloadingWorker(FSOffloadingWorker):
     _FILES_PER_XFER files of a job.
 
     One dispatcher thread makes every NIXL call after init: it waits for a
-    transfer's ready_event, opens and registers its files, posts it, polls it,
-    and releases it only once it is no longer in flight. Stores write temp
+    transfer's ready_event, registers its files (NIXL opens them), posts it,
+    polls it, and releases it only once it is no longer in flight. Stores write temp
     files that are renamed into place only after their transfer succeeds, so
     readers never see a partial block.
     """
+
+    # The KV cache stays registered with NIXL, so it cannot be remapped.
+    supports_sleep_mode = False
 
     def __init__(
         self,
@@ -109,14 +116,15 @@ class NIXLOffloadingWorker(FSOffloadingWorker):
         nixl_agent = nixl_utils.NixlWrapper
         if nixl_agent is None:
             raise RuntimeError("fs_backend 'nixl' requires the nixl package.")
-        nixl_utils.check_nixl_version("1.5.0")
+        # 1.5.2 opens registered files itself (path mode).
+        nixl_utils.check_nixl_version("1.5.2")
         backend = extra_config.get("nixl_backend", "GDS_MT")
         if backend == "GDS":
             _check_gds_batch_supported()
         params = {
             k: str(v) for k, v in extra_config.get("nixl_backend_params", {}).items()
         }
-        self._max_files = int(extra_config.get("nixl_max_inflight_files", 256))
+        self._max_files = int(extra_config.get("nixl_max_inflight_files", 128))
         if self._max_files < _FILES_PER_XFER:
             raise ValueError(
                 f"nixl_max_inflight_files must be at least {_FILES_PER_XFER}"
@@ -128,6 +136,9 @@ class NIXLOffloadingWorker(FSOffloadingWorker):
         # Owned by the dispatcher thread.
         self._pending: deque[_Xfer] = deque()
         self._inflight: list[_Xfer] = []
+        # Path-mode registrations need a unique devId per file. If NIXL cannot
+        # parse the path it uses devId as an fd, so start far above real fds.
+        self._file_ids = itertools.count(1 << 30)
         self._thread: threading.Thread | None = None
         self._vram_reg: Any = None
         self._name = f"vllm-fs-{uuid.uuid4().hex}"
@@ -254,7 +265,7 @@ class NIXLOffloadingWorker(FSOffloadingWorker):
             while pending and (
                 not self._inflight
                 or (
-                    sum(len(x.fds) for x in self._inflight) + len(pending[0].file_ops)
+                    sum(x.files for x in self._inflight) + len(pending[0].file_ops)
                     <= self._max_files
                     and pending[0].ready()
                 )
@@ -274,35 +285,34 @@ class NIXLOffloadingWorker(FSOffloadingWorker):
             self._inflight = running
 
     def _post(self, x: _Xfer) -> bool:
-        """Open and register the transfer's files and post it. Returns whether
-        it is in flight; otherwise it is already finished."""
+        """Register the transfer's files and post it. Returns whether it is in
+        flight; otherwise it is already finished."""
         dev = self._device.index
+        regs: list[tuple[int, int, int, str]] = []
         mem: list[tuple[int, int, int]] = []
         files: list[tuple[int, int, int]] = []
         try:
             x.ready_event.synchronize()
             for path, ops in x.file_ops:
                 if x.is_store:
-                    # File names are content hashes: an existing file holds
-                    # this block.
-                    if os.path.exists(path):
+                    tmp_path = new_temp_path(path)
+                    if tmp_path is None:
                         continue
-                    os.makedirs(os.path.dirname(path), exist_ok=True)
-                    tmp_path = f"{path}_{uuid.uuid4().hex}.tmp"
-                    # Some filesystems create the file, then reject O_DIRECT.
+                    # Listed first: registration may create it, then fail.
                     x.publish.append((tmp_path, path))
-                    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY
-                    x.fds.append(os.open(tmp_path, flags | _O_DIRECT, 0o644))
+                    meta = f"rw,direct,create:{tmp_path}"
                 else:
-                    x.fds.append(os.open(path, os.O_RDONLY | _O_DIRECT))
-                fd = x.fds[-1]
+                    meta = f"ro,direct:{path}"
+                file_id = next(self._file_ids)
+                # len 0 registers the whole file.
+                regs.append((0, 0, file_id, meta))
                 for op in ops:
                     mem.append((op.device_ptr, op.size_bytes, dev))
-                    files.append((op.file_offset, op.size_bytes, fd))
+                    files.append((op.file_offset, op.size_bytes, file_id))
             if mem:
                 agent = self._agent
-                # len 0 registers the whole file.
-                x.reg = agent.register_memory([(0, 0, fd, "") for fd in x.fds], "FILE")
+                x.reg = agent.register_memory(regs, "FILE")
+                x.files = len(regs)
                 x.handle = agent.initialize_xfer(
                     "WRITE" if x.is_store else "READ",
                     agent.get_xfer_descs(mem, "VRAM"),
@@ -342,34 +352,23 @@ class NIXLOffloadingWorker(FSOffloadingWorker):
                 self._agent.release_xfer_handle(x.handle)
                 x.handle = None
             if x.reg is not None:
+                # NIXL closes the files.
                 self._agent.deregister_memory(x.reg)
                 x.reg = None
+                x.files = 0
         except Exception as e:
-            # NIXL may still reference the files: leak them rather than close.
-            logger.exception("Failed to release a NIXL transfer; leaking its files")
+            # NIXL may still use the files: keep them rather than release.
+            logger.exception("Failed to release a NIXL transfer; keeping its files")
             x.future.set_exception(e)
             return
-        for fd in x.fds:
-            try:
-                os.close(fd)
-            except OSError as e:
-                error = error or e
-        x.fds.clear()
         for tmp_path, path in x.publish:
-            try:
-                if error is None:
-                    try:
-                        os.replace(tmp_path, path)
-                        continue
-                    except FileExistsError:
-                        # Some shared filesystems fail the rename with EEXIST
-                        # instead of replacing: another writer published it.
-                        pass
-                os.remove(tmp_path)
-            except OSError as e:
-                error = error or e
-                with contextlib.suppress(OSError):
-                    os.remove(tmp_path)
+            if error is None:
+                try:
+                    publish_temp_file(tmp_path, path)
+                    continue
+                except OSError as e:
+                    error = e
+            remove_temp_file(tmp_path)
         if error is None:
             x.future.set_result(None)
         else:

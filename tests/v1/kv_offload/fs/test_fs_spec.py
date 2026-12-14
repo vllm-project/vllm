@@ -7,6 +7,8 @@ import dataclasses
 import pytest
 
 from tests.v1.kv_offload.conftest import make_offloading_config
+from vllm.config import KVTransferConfig
+from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
 from vllm.v1.kv_offload.base import ReqContext, StoreTrigger, make_offload_key
 from vllm.v1.kv_offload.config import OffloadAccessMode
 from vllm.v1.kv_offload.factory import OffloadingSpecFactory
@@ -83,3 +85,20 @@ def test_read_mode_does_not_gate_the_manager(tmp_path):
 
     assert output is not None
     assert output.keys_to_store == [key]
+
+
+@pytest.mark.parametrize("fs_backend, supported", [("gds", True), ("nixl", False)])
+def test_sleep_mode_support_follows_fs_backend(tmp_path, fs_backend, supported):
+    """The nixl backend keeps the KV cache registered with NIXL, so vLLM's
+    sleep mode check refuses it through OffloadingConnector."""
+    config = KVTransferConfig(
+        kv_connector="OffloadingConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={
+            "spec_name": "FSOffloadingSpec",
+            "root_dir": str(tmp_path),
+            "fs_backend": fs_backend,
+        },
+    )
+    connector_cls = KVConnectorFactory.get_connector_class(config)
+    assert connector_cls.supports_sleep_mode(config) is supported

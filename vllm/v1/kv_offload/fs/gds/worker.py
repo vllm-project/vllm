@@ -24,7 +24,13 @@ from vllm.v1.kv_offload.fs.gds.cufile_bindings import (
     cuFileWrite,
     open_for_gds,
 )
-from vllm.v1.kv_offload.fs.worker import FileOp, ThreadPoolFSWorker
+from vllm.v1.kv_offload.fs.worker import (
+    FileOp,
+    ThreadPoolFSWorker,
+    new_temp_path,
+    publish_temp_file,
+    remove_temp_file,
+)
 
 logger = init_logger(__name__)
 
@@ -146,11 +152,9 @@ class GDSOffloadingWorker(ThreadPoolFSWorker):
     def write_block(self, file_path: str, ops: list[FileOp]) -> None:
         """Write to a temp file, then atomically rename it into place, so
         readers never see a partially written file."""
-        # File names are content hashes: an existing file holds this block.
-        if os.path.exists(file_path):
+        tmp_path = new_temp_path(file_path)
+        if tmp_path is None:
             return
-        os.makedirs(os.path.dirname(file_path), exist_ok=True)
-        tmp_path = f"{file_path}_{uuid.uuid4().hex}.tmp"
         try:
             fd = open_for_gds(tmp_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
             try:
@@ -168,22 +172,9 @@ class GDSOffloadingWorker(ThreadPoolFSWorker):
                     cuFileHandleDeregister(handle)
             finally:
                 os.close(fd)
-            try:
-                os.replace(tmp_path, file_path)
-            except FileExistsError:
-                # Some shared filesystems fail the rename with EEXIST instead
-                # of replacing; another writer already published this block.
-                with contextlib.suppress(OSError):
-                    os.remove(tmp_path)
+            publish_temp_file(tmp_path, file_path)
         except Exception:
-            try:
-                os.remove(tmp_path)
-            except FileNotFoundError:
-                pass
-            except OSError as cleanup_exc:
-                logger.warning(
-                    "Failed to remove temp file %s: %s", tmp_path, cleanup_exc
-                )
+            remove_temp_file(tmp_path)
             raise
 
     def read_block(self, file_path: str, ops: list[FileOp]) -> None:

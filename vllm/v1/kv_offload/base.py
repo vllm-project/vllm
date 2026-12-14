@@ -853,6 +853,12 @@ class OffloadingSpec(ABC):
         """
         return ()
 
+    @classmethod
+    def supports_sleep_mode(cls, extra_config: dict[str, Any]) -> bool:
+        """Whether the spec's workers can follow the KV cache remap of sleep
+        mode."""
+        return True
+
     def __init__(self, config: OffloadingConfig):
         if config.canonical_layout and not self.supports_canonical_layout:
             raise ValueError(

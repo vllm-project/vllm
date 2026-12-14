@@ -2,10 +2,13 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Abstract base for filesystem-backed offloading workers."""
 
+import os
 import time
+import uuid
 from abc import abstractmethod
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from typing import ClassVar
 
 import torch
 
@@ -35,6 +38,35 @@ class FileOp:
     file_offset: int
 
 
+def new_temp_path(path: str) -> str | None:
+    """Return a unique temp path to store the file `path` through, or None if
+    `path` exists: file names are content hashes, so it holds the block."""
+    if os.path.exists(path):
+        return None
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    return f"{path}_{uuid.uuid4().hex}.tmp"
+
+
+def remove_temp_file(tmp_path: str) -> None:
+    try:
+        os.remove(tmp_path)
+    except FileNotFoundError:
+        pass
+    except OSError as e:
+        logger.warning("Failed to remove temp file %s: %s", tmp_path, e)
+
+
+def publish_temp_file(tmp_path: str, path: str) -> None:
+    """Rename a fully written temp file into place, so readers never see a
+    partial block."""
+    try:
+        os.replace(tmp_path, path)
+    except FileExistsError:
+        # Some shared filesystems fail the rename with EEXIST instead of
+        # replacing: another writer already published this block.
+        remove_temp_file(tmp_path)
+
+
 DEFAULT_MAX_THREADS = 400
 
 
@@ -53,6 +85,9 @@ class FSOffloadingWorker(OffloadingWorker):
     tracking.  Subclasses control how I/O is dispatched by implementing
     submit_io().
     """
+
+    # Whether the backend can follow the KV cache remap of sleep mode.
+    supports_sleep_mode: ClassVar[bool] = True
 
     def __init__(self, file_mapper: FileMapper, blocks_per_file: int):
         self._file_mapper = file_mapper
