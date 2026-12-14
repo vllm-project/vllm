@@ -58,6 +58,11 @@ ESCAPED_STRING_FUNCTION_CALL = FunctionCall(
     name="get_weather",
     arguments='{"city": "Martha\'s Vineyard", "metric": "\\"cool units\\""}',
 )
+MULTILINE_STRING_FUNCTION_OUTPUT = "write_file(content='a\nb')"
+MULTILINE_STRING_FUNCTION_CALL = FunctionCall(
+    name="write_file",
+    arguments='{"content": "a\\nb"}',
+)
 
 
 @pytest.mark.parametrize("streaming", [True, False])
@@ -159,6 +164,18 @@ TEST_CASES = [
         f"[{SIMPLE_FUNCTION_OUTPUT}, {MORE_TYPES_FUNCTION_OUTPUT}]",
         [SIMPLE_FUNCTION_CALL, MORE_TYPES_FUNCTION_CALL],
         id="parallel_calls_nonstreaming",
+    ),
+    pytest.param(
+        True,
+        f"[{MULTILINE_STRING_FUNCTION_OUTPUT}, {PARAMETERLESS_FUNCTION_OUTPUT}]",
+        [MULTILINE_STRING_FUNCTION_CALL, PARAMETERLESS_FUNCTION_CALL],
+        id="multiline_string_streaming",
+    ),
+    pytest.param(
+        False,
+        f"[{MULTILINE_STRING_FUNCTION_OUTPUT}, {PARAMETERLESS_FUNCTION_OUTPUT}]",
+        [MULTILINE_STRING_FUNCTION_CALL, PARAMETERLESS_FUNCTION_CALL],
+        id="multiline_string_nonstreaming",
     ),
 ]
 
