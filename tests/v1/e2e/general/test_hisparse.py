@@ -23,7 +23,8 @@ from vllm.platforms import current_platform
 from vllm.sampling_params import SamplingParams
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.v1.core.sched.scheduler import Scheduler
-from vllm.v1.engine.core_client import InprocClient
+from vllm.v1.engine import CheckpointState
+from vllm.v1.engine.core_client import InprocClient, SyncMPClient
 from vllm.v1.hisparse.coordinator import get_hisparse_coordinator
 
 MODEL = "deepseek-ai/DeepSeek-V3.2"
@@ -102,6 +103,84 @@ def _get_hisparse_worker(runner: VllmRunner) -> HiSparseConnectorWorker:
     assert isinstance(connector, HiSparseConnector)
     assert connector.connector_worker is not None
     return connector.connector_worker
+
+
+def _has_host_kv(worker: object, shared: bool) -> bool:
+    from vllm.distributed.kv_transfer import get_kv_transfer_group
+
+    connector = get_kv_transfer_group()
+    assert isinstance(connector, HiSparseConnector)
+    assert connector.connector_worker is not None
+    pool = connector.connector_worker.host_pool
+    assert (pool.shared_region is not None) == shared
+    assert pool.backing is not None
+    return bool(pool.backing.any())
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA checkpoints")
+@pytest.mark.parametrize("tp", [1, pytest.param(2, marks=pytest.mark.distributed)])
+def test_hisparse_process_checkpoint(
+    monkeypatch: pytest.MonkeyPatch, vllm_runner: type[VllmRunner], tp: int
+):
+    """Startup and subsequent restores must serve with a fresh, writable pool."""
+    _skip_without_sparse_mla()
+    if torch.accelerator.device_count() < tp:
+        pytest.skip(f"requires {tp} GPUs")
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "1")
+    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+    monkeypatch.setenv("VLLM_DEEP_GEMM_WARMUP", "skip")
+    with vllm_runner(
+        MODEL,
+        load_format="dummy",
+        # Full-range dummy FP8 weights can change greedy tokens across requests.
+        hf_overrides={**HF_OVERRIDES, "quantization_config": None},
+        tensor_parallel_size=tp,
+        enable_sleep_mode=True,
+        checkpoint_prepare_on_startup=True,
+        kernel_config={"enable_jit_warmup": True, "moe_backend": "triton"},
+        enable_prefix_caching=False,
+        enable_chunked_prefill=True,
+        attention_config=AttentionConfig(
+            hisparse_config=HiSparseConfig(device_buffer_size=512)
+        ),
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="HiSparseConnector",
+            kv_role="kv_both",
+            kv_connector_extra_config={"host_pool_gib": 0.0625},
+        ),
+        block_size=64,
+        max_model_len=2048,
+        max_num_batched_tokens=512,
+        max_num_seqs=2,
+        num_gpu_blocks_override=1024,
+        compilation_config={
+            "prefill_cudagraph_capture_token_sizes": [1, 2],
+            "decode_cudagraph_capture_request_sizes": [1, 2],
+        },
+    ) as runner:
+        core = runner.llm.llm_engine.engine_core
+        assert isinstance(core, SyncMPClient)
+        prompt = [1000 + i % 64 for i in range(1537)]
+        reference = None
+        for cycle in range(3):
+            if cycle:
+                assert core.call_utility("checkpoint_prepare") is None
+            deadline = time.monotonic() + 120
+            while True:
+                state, error = core.call_utility("checkpoint_state")
+                if state == CheckpointState.PREPARED:
+                    break
+                assert state == CheckpointState.PREPARING, error
+                assert time.monotonic() < deadline, "HiSparse transfers did not drain"
+                time.sleep(0.1)
+            core.call_utility("checkpoint_restore")
+            assert not any(runner.llm.collective_rpc(_has_host_kv, args=(tp > 1,)))
+            output = runner.generate_greedy([prompt], max_tokens=8)
+            assert all(runner.llm.collective_rpc(_has_host_kv, args=(tp > 1,)))
+            if reference is None:
+                reference = output
+            else:
+                assert output == reference
 
 
 @pytest.mark.skipif(
