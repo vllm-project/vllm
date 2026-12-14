@@ -448,6 +448,55 @@ def test_drafter_lm_head_copy_matches_as_draft_model(use_config, monkeypatch):
     assert resolve_layer_linear_backend("language_model.lm_head") == "b12x"
 
 
+@pytest.mark.parametrize(
+    ("kernel", "hint"),
+    [
+        ({"linear_backend": "b12x"}, True),
+        ({"linear_backend_per_quant": {"fp8_w8a8": "b12x"}}, True),
+        ({}, False),  # automatic selection: nothing to override
+        (
+            {
+                "linear_backend": "b12x",
+                "linear_backend_targets": {"draft_model.*": "cutlass"},
+            },
+            False,  # already given its own backend
+        ),
+    ],
+)
+def test_drafter_lm_head_copy_error_names_its_pattern(
+    use_config, monkeypatch, kernel, hint
+):
+    """When a forced backend cannot run the drafter's head copy, the error
+    names the pattern that selects another backend for it (#70671)."""
+    from vllm.model_executor.layers.quantization.online import lm_head
+    from vllm.model_executor.layers.vocab_parallel_embedding import (
+        UnquantizedEmbeddingMethod,
+    )
+
+    class NoKernel(_RecordingMethod):
+        def __init__(self):
+            raise ValueError("Failed to find a kernel.")
+
+    monkeypatch.setitem(lm_head._LM_HEAD_METHODS, "fp8", NoKernel)
+    use_config(**kernel)
+    source = SimpleNamespace(
+        num_embeddings=64,
+        embedding_dim=4,
+        weight=torch.nn.Parameter(
+            torch.zeros(64, 4, dtype=torch.bfloat16), requires_grad=False
+        ),
+        quant_method=UnquantizedEmbeddingMethod(),
+        org_vocab_size=64,
+        padding_size=64,
+        prefix="language_model.lm_head",
+        disable_tp=True,
+    )
+    with pytest.raises(ValueError, match="Failed to find a kernel") as exc:
+        lm_head.quantized_lm_head_copy(source, "fp8")
+    expected = '"draft_model.language_model.lm_head": "auto"'
+    assert (expected in str(exc.value)) is hint
+
+
 @pytest.mark.parametrize("is_draft", [False, True])
 def test_weight_cache_daemon_builds_a_drafter_under_the_draft_prefix(
     monkeypatch, is_draft
