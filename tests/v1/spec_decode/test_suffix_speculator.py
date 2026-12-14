@@ -219,6 +219,7 @@ def _admit(spec, slot, cache_salt=None, lora_request=None):
 
 _LORA_A = LoRARequest("a", 1, "/adapters/a")
 _LORA_B = LoRARequest("b", 2, "/adapters/b")
+_SALT_A_LORA_A = {"cache_salt": "a", "lora_request": _LORA_A}
 
 
 @pytest.mark.parametrize(
@@ -232,6 +233,9 @@ _LORA_B = LoRARequest("b", 2, "/adapters/b")
         ({"lora_request": _LORA_A}, {"lora_request": _LORA_A}, True),
         ({"lora_request": _LORA_A}, {"lora_request": _LORA_B}, False),
         ({"lora_request": _LORA_A}, {}, False),
+        (_SALT_A_LORA_A, _SALT_A_LORA_A, True),
+        (_SALT_A_LORA_A, {"cache_salt": "a", "lora_request": _LORA_B}, False),
+        (_SALT_A_LORA_A, {"cache_salt": "b", "lora_request": _LORA_A}, False),
     ],
 )
 def test_corpus_is_shared_only_within_an_isolation_key(writer, reader, shared):
