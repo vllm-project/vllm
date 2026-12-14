@@ -36,6 +36,7 @@ class DeepSeekV31ToolParser(ToolParser):
         self.streamed_args_for_tool: list[
             str
         ] = []  # map what has been streamed for each tool so far to a list
+        self._current_tool_call_start_offset: int | None = None
 
         self.tool_calls_start_token: str = "<｜tool▁calls▁begin｜>"
         self.tool_calls_end_token: str = "<｜tool▁calls▁end｜>"
@@ -78,14 +79,13 @@ class DeepSeekV31ToolParser(ToolParser):
                 "start/end tokens in the tokenizer!"
             )
 
-        self._special_token_id_to_str: dict[int, str] = {
+        self._delimiter_token_id_to_str: dict[int, str] = {
             token_id: token_str
             for token_id, token_str in (
                 (self.tool_calls_start_token_id, self.tool_calls_start_token),
                 (self.tool_calls_end_token_id, self.tool_calls_end_token),
                 (self.tool_call_start_token_id, self.tool_call_start_token),
                 (self.tool_call_end_token_id, self.tool_call_end_token),
-                (self.tool_call_sep_token_id, self.tool_call_sep_token),
             )
             if token_id is not None
         }
@@ -138,6 +138,123 @@ class DeepSeekV31ToolParser(ToolParser):
         while len(self.prev_tool_call_arr) <= tool_id:
             self.prev_tool_call_arr.append({})
 
+    def _get_current_tool_call_portion(self, text: str) -> str | None:
+        if self._current_tool_call_start_offset is not None:
+            return text[self._current_tool_call_start_offset :]
+        if self.tool_call_start_token in text:
+            return text.split(self.tool_call_start_token)[-1]
+        return None
+
+    def _decode_non_special_run(self, token_ids: Sequence[int]) -> str | None:
+        decode = getattr(self.model_tokenizer, "decode", None)
+        if callable(decode):
+            ids_list = list(token_ids)
+            try:
+                return decode(
+                    ids_list,
+                    skip_special_tokens=False,
+                    clean_up_tokenization_spaces=False,
+                )
+            except TypeError:
+                try:
+                    return decode(ids_list, skip_special_tokens=False)
+                except TypeError:
+                    try:
+                        return decode(ids_list)
+                    except Exception:
+                        return None
+            except Exception:
+                return None
+
+        # Fallback for mock tokenizers exposing get_vocab() without decode().
+        vocab = self.model_tokenizer.get_vocab()
+        id_to_token = {tid: tok for tok, tid in vocab.items()}
+        pieces: list[str] = []
+        for tid in token_ids:
+            piece = id_to_token.get(tid)
+            if piece is None:
+                return None
+            pieces.append(piece)
+        return "".join(pieces)
+
+    def _align_runs_to_delta_text(
+        self,
+        delta_text: str,
+        token_runs: list[tuple[bool, list[int]]],
+        *,
+        include_special_text: bool,
+    ) -> list[tuple[str, list[int]]] | None:
+        special_ids = self._delimiter_token_id_to_str
+        start_idx = 1 if not token_runs[0][0] else 0
+        tail_runs = token_runs[start_idx:]
+
+        decoded_tail: list[str] = []
+        last_run_candidates: list[str] | None = None
+
+        for offset, (is_special, ids) in enumerate(tail_runs):
+            if is_special:
+                decoded_tail.append(special_ids[ids[0]] if include_special_text else "")
+                continue
+
+            decoded = self._decode_non_special_run(ids)
+            if decoded is None:
+                return None
+
+            is_last_run = offset == len(tail_runs) - 1
+            if is_last_run and decoded.endswith("\ufffd"):
+                # Incremental detokenizers hold incomplete trailing UTF-8 bytes
+                # without emitting them yet, while standalone decode emits U+FFFD.
+                candidates = [decoded]
+                for trim in range(1, min(4, len(ids) + 1)):
+                    trimmed = (
+                        ""
+                        if trim == len(ids)
+                        else self._decode_non_special_run(ids[:-trim])
+                    )
+                    if trimmed is not None and trimmed not in candidates:
+                        candidates.append(trimmed)
+                last_run_candidates = candidates
+                decoded_tail.append("")
+            else:
+                decoded_tail.append(decoded)
+
+        if last_run_candidates is None:
+            candidate_tails = [decoded_tail]
+        else:
+            candidate_tails = [
+                [*decoded_tail[:-1], cand] for cand in last_run_candidates
+            ]
+
+        for pieces in candidate_tails:
+            tail = "".join(pieces)
+            if not delta_text.endswith(tail):
+                continue
+
+            prefix = delta_text[: len(delta_text) - len(tail)]
+            if not include_special_text:
+                if start_idx == 0:
+                    if prefix:
+                        continue
+                else:
+                    run0_decoded = self._decode_non_special_run(token_runs[0][1])
+                    if run0_decoded != prefix and any(
+                        special_ids[ids[0]] in delta_text
+                        for is_special, ids in token_runs
+                        if is_special
+                    ):
+                        continue
+
+            segments: list[tuple[str, list[int]]] = []
+            if start_idx == 1:
+                segments.append((prefix, token_runs[0][1]))
+            elif prefix:
+                segments.append((prefix, []))
+            for piece, (_, ids) in zip(pieces, tail_runs):
+                segments.append((piece, ids))
+            return segments
+
+        return None
+
     def _find_special_token_offset(
         self,
         delta_text: str,
@@ -156,7 +273,8 @@ class DeepSeekV31ToolParser(ToolParser):
         # text/arguments cannot misalign the split.
         if all(is_special for is_special, _ in token_runs[run_idx:]):
             suffix = "".join(
-                self._special_token_id_to_str[ids[0]] for _, ids in token_runs[run_idx:]
+                self._delimiter_token_id_to_str[ids[0]]
+                for _, ids in token_runs[run_idx:]
             )
             suffix_pos = len(delta_text) - len(suffix)
             if delta_text.endswith(suffix) and suffix_pos >= pos:
@@ -169,23 +287,19 @@ class DeepSeekV31ToolParser(ToolParser):
         delta_text: str,
         delta_token_ids: Sequence[int],
     ) -> list[tuple[str, list[int]]]:
-        """Split a multi-token delta on DeepSeek special delimiter boundaries."""
-        special_ids = self._special_token_id_to_str
-        has_special_id = any(tid in special_ids for tid in delta_token_ids)
-        has_unregistered_sep = (
-            self.tool_call_sep_token_id is None
-            and self.tool_call_sep_token in delta_text
-        )
-
-        if not has_special_id and not has_unregistered_sep:
+        """Split a multi-token delta on DeepSeek special delimiter token IDs."""
+        special_ids = self._delimiter_token_id_to_str
+        if not any(tid in special_ids for tid in delta_token_ids):
             return [(delta_text, list(delta_token_ids))]
 
-        if (
-            len(delta_token_ids) == 1
-            and delta_token_ids[0] in special_ids
-            and delta_text == special_ids[delta_token_ids[0]]
-        ):
-            return [(delta_text, list(delta_token_ids))]
+        if len(delta_token_ids) == 1:
+            tid = delta_token_ids[0]
+            tok_str = special_ids[tid]
+            if delta_text in (tok_str, ""):
+                return [(delta_text, [tid])]
+            if delta_text.endswith(tok_str):
+                return [(delta_text[: -len(tok_str)], []), (tok_str, [tid])]
+            return [(delta_text, [tid])]
 
         token_runs: list[tuple[bool, list[int]]] = []
         non_special_run: list[int] = []
@@ -199,6 +313,18 @@ class DeepSeekV31ToolParser(ToolParser):
                 non_special_run.append(tid)
         if non_special_run:
             token_runs.append((False, non_special_run))
+
+        aligned = self._align_runs_to_delta_text(
+            delta_text, token_runs, include_special_text=True
+        )
+        if aligned is not None:
+            return aligned
+
+        aligned = self._align_runs_to_delta_text(
+            delta_text, token_runs, include_special_text=False
+        )
+        if aligned is not None:
+            return aligned
 
         segments: list[tuple[str, list[int]]] = []
         pos = 0
@@ -220,7 +346,11 @@ class DeepSeekV31ToolParser(ToolParser):
             )
             if idx == -1:
                 if pending_ids is not None:
-                    segments.append(("", pending_ids))
+                    if all(is_sp for is_sp, _ in token_runs[run_idx:]):
+                        segments.append((delta_text[pos:], pending_ids))
+                        pos = len(delta_text)
+                    else:
+                        segments.append(("", pending_ids))
                     pending_ids = None
                 segments.append(("", ids))
                 continue
@@ -238,26 +368,6 @@ class DeepSeekV31ToolParser(ToolParser):
             segments.append((delta_text[pos:], pending_ids))
         elif pos < len(delta_text):
             segments.append((delta_text[pos:], []))
-
-        if has_unregistered_sep:
-            refined: list[tuple[str, list[int]]] = []
-            sep = self.tool_call_sep_token
-            for seg_text, seg_ids in segments:
-                if (
-                    len(seg_ids) == 1 and seg_ids[0] in special_ids
-                ) or sep not in seg_text:
-                    refined.append((seg_text, seg_ids))
-                    continue
-                parts = seg_text.split(sep)
-                attached_ids = False
-                for part_idx, part in enumerate(parts):
-                    if part:
-                        refined.append((part, seg_ids if not attached_ids else []))
-                        attached_ids = True
-                    if part_idx < len(parts) - 1:
-                        refined.append((sep, seg_ids if not attached_ids else []))
-                        attached_ids = True
-            segments = refined
 
         return segments
 
@@ -365,9 +475,15 @@ class DeepSeekV31ToolParser(ToolParser):
         if self.tool_calls_start_token_id not in current_token_ids:
             logger.debug("No tool call tokens found!")
             return DeltaMessage(content=delta_text)
-        delta_text = delta_text.replace(self.tool_calls_start_token, "").replace(
-            self.tool_calls_end_token, ""
-        )
+        if len(delta_token_ids) == 1 and delta_token_ids[0] in (
+            self.tool_calls_start_token_id,
+            self.tool_calls_end_token_id,
+        ):
+            return None
+        if self.tool_calls_start_token_id in delta_token_ids:
+            delta_text = delta_text.replace(self.tool_calls_start_token, "")
+        if self.tool_calls_end_token_id in delta_token_ids:
+            delta_text = delta_text.replace(self.tool_calls_end_token, "")
         try:
             # figure out where we are in the parsing by counting tool call
             # start & end tags
@@ -382,34 +498,38 @@ class DeepSeekV31ToolParser(ToolParser):
             tool_call_portion = None
             text_portion = None
 
-            # case: if we're generating text, OR rounding out a tool call
+            # case: if we're generating text outside an active tool call
             if (
                 cur_tool_start_count == cur_tool_end_count
                 and prev_tool_end_count == cur_tool_end_count
-                and self.tool_call_end_token not in delta_text
             ):
                 logger.debug("Generating text content! skipping tool parsing.")
                 return DeltaMessage(content=delta_text) if delta_text else None
-
-            if self.tool_call_end_token in delta_text:
-                logger.debug("tool_call_end_token in delta_text")
-                tool_call_portion = current_text.split(self.tool_call_start_token)[
-                    -1
-                ].split(self.tool_call_end_token)[0]
-                delta_text = delta_text.split(self.tool_call_end_token)[0]
-                text_portion = None
 
             # case -- we're starting a new tool call
             if (
                 cur_tool_start_count > cur_tool_end_count
                 and cur_tool_start_count > prev_tool_start_count
             ):
-                if len(delta_token_ids) > 1:
-                    tool_call_portion = current_text.split(self.tool_call_start_token)[
-                        -1
-                    ]
-                else:
+                if (
+                    len(delta_token_ids) == 1
+                    and delta_token_ids[0] == self.tool_call_start_token_id
+                ):
+                    self._current_tool_call_start_offset = len(current_text)
                     tool_call_portion = None
+                else:
+                    start_in_delta = delta_text.find(self.tool_call_start_token)
+                    if start_in_delta != -1:
+                        self._current_tool_call_start_offset = (
+                            len(previous_text)
+                            + start_in_delta
+                            + len(self.tool_call_start_token)
+                        )
+                    else:
+                        self._current_tool_call_start_offset = len(previous_text)
+                    tool_call_portion = current_text[
+                        self._current_tool_call_start_offset :
+                    ]
 
                 text_portion = None
 
@@ -423,28 +543,34 @@ class DeepSeekV31ToolParser(ToolParser):
             elif (
                 cur_tool_start_count > cur_tool_end_count
                 and cur_tool_start_count == prev_tool_start_count
+                and cur_tool_end_count == prev_tool_end_count
             ):
-                # get the portion of the text that's the tool call
-                tool_call_portion = current_text.split(self.tool_call_start_token)[-1]
+                tool_call_portion = self._get_current_tool_call_portion(current_text)
                 text_portion = None
 
             # case -- the current tool call is being closed.
-            elif (
+            elif cur_tool_end_count > prev_tool_end_count and (
                 cur_tool_start_count == cur_tool_end_count
-                and cur_tool_end_count >= prev_tool_end_count
+                or self._current_tool_call_start_offset is not None
             ):
                 if self.current_tool_id < 0 or self.current_tool_id >= len(
                     self.streamed_args_for_tool
                 ):
                     logger.debug("attempting to close tool call, but no tool call")
+                    self._current_tool_call_start_offset = None
                     return None
                 if (
-                    tool_call_portion is None
-                    and self.tool_call_start_token in current_text
+                    len(delta_token_ids) == 1
+                    and delta_token_ids[0] == self.tool_call_end_token_id
                 ):
-                    tool_call_portion = current_text.split(self.tool_call_start_token)[
-                        -1
-                    ].split(self.tool_call_end_token)[0]
+                    pre_end_text = previous_text
+                else:
+                    end_in_delta = delta_text.rfind(self.tool_call_end_token)
+                    pre_end_text = previous_text + (
+                        delta_text[:end_in_delta] if end_in_delta != -1 else delta_text
+                    )
+                tool_call_portion = self._get_current_tool_call_portion(pre_end_text)
+                self._current_tool_call_start_offset = None
                 if not tool_call_portion:
                     return None
                 closed_match = self.stream_tool_call_portion_regex.match(
@@ -508,8 +634,11 @@ class DeepSeekV31ToolParser(ToolParser):
 
             # case -- otherwise we're just generating text
             else:
-                text = delta_text.replace(self.tool_call_start_token, "")
-                text = text.replace(self.tool_call_end_token, "")
+                text = delta_text
+                if self.tool_call_start_token_id in delta_token_ids:
+                    text = text.replace(self.tool_call_start_token, "")
+                if self.tool_call_end_token_id in delta_token_ids:
+                    text = text.replace(self.tool_call_end_token, "")
                 return DeltaMessage(tool_calls=[], content=text) if text else None
 
             current_tool_call: dict[str, str] = {}
