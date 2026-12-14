@@ -2136,6 +2136,7 @@ def _offload_test_configs(
             prefix_match_unit=None,
             cache_dtype="auto",
             kv_cache_layout="NHD",
+            kv_identity="test",
         ),
         parallel_config=SimpleNamespace(
             world_size=world_size,
