@@ -260,8 +260,9 @@ per-output token counts.
 When the server is started with
 [`--enable-per-request-metrics`](../features/per_request_metrics.md#enabling),
 `vllm bench serve` can preserve the server-side queue time and TTFT for each
-request. These fields are populated only by the `openai`, `vllm`, and
-`openai-chat` backends.
+request. The `openai`, `vllm`, `openai-chat`, and `openai-responses` backends
+support these fields. For `/v1/responses`, the benchmark reads them from the
+final `response.completed` or `response.incomplete` event.
 
 Start the server:
 

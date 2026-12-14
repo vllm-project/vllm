@@ -124,7 +124,6 @@ def _update_server_metrics(
             return value / 1000.0
         return None
 
-    # The server sends metrics only on the final streaming usage chunk.
     output.server_queue_time = to_seconds(metrics.get("queue_time_ms"))
     output.server_ttft = to_seconds(metrics.get("time_to_first_token_ms"))
 
@@ -578,10 +577,8 @@ _RESPONSES_TOKEN_DELTA_EVENTS = frozenset(
     }
 )
 
-# Responses events that end a request. Truncation at the output length limit
-# is a normal benchmark outcome: vLLM reports it as `response.completed` with
-# `status: "incomplete"`, while the spec also defines a dedicated
-# `response.incomplete` terminal event.
+# Both normal completion and truncation at the output limit carry the
+# final response with usage and optional server metrics.
 _RESPONSES_TERMINAL_EVENTS = frozenset(
     {
         "response.completed",
@@ -668,7 +665,9 @@ async def async_request_openai_responses(
                             most_recent_timestamp = timestamp
                         elif event_type in _RESPONSES_TERMINAL_EVENTS:
                             saw_terminal_event = True
-                            usage = (data.get("response") or {}).get("usage") or {}
+                            final_response = data.get("response") or {}
+                            _update_server_metrics(output, final_response)
+                            usage = final_response.get("usage") or {}
                             if (n_output := usage.get("output_tokens")) is not None:
                                 output.output_tokens = n_output
                             if n_input := usage.get("input_tokens"):
