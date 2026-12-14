@@ -71,19 +71,22 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kNvfp4Static,
 )
 from vllm.model_executor.model_loader.reload import finish_reload, start_reload
-from vllm.models.qwen4_exp.nvidia.moe.adapter import (
+from vllm.models.qwen4_exp.nvidia.cutedsl_mega_moe.adapter import (
     qwen4_mega_moe_unsupported_reasons,
 )
-from vllm.models.qwen4_exp.nvidia.moe.deployment import (
+from vllm.models.qwen4_exp.nvidia.cutedsl_mega_moe.deployment import (
     maybe_select_qwen4_mega_moe,
     qwen4_mega_moe_deployment_unsupported_reasons,
 )
-from vllm.models.qwen4_exp.nvidia.moe.experts import Qwen4MegaMoEExperts
-from vllm.models.qwen4_exp.nvidia.moe.layout import (
+from vllm.models.qwen4_exp.nvidia.cutedsl_mega_moe.experts import Qwen4MegaMoEExperts
+from vllm.models.qwen4_exp.nvidia.cutedsl_mega_moe.layout import (
     LAMPORT_DISPATCH_ROWS,
     LAMPORT_ROWS,
 )
-from vllm.models.qwen4_exp.nvidia.moe.variants import default_tuning, select_variants
+from vllm.models.qwen4_exp.nvidia.cutedsl_mega_moe.variants import (
+    default_tuning,
+    select_variants,
+)
 from vllm.platforms import current_platform
 from vllm.platforms.interface import DeviceCapability
 from vllm.utils.network_utils import get_open_port
@@ -594,7 +597,7 @@ def _layers_match_reference(
         ]
         references = [make_flashinfer_reference(layer) for layer in layers]
         mega_moe = [mega_moe_of(layer) for layer in layers]
-        from vllm.models.qwen4_exp.nvidia.moe.runtime import get_workspace
+        from vllm.models.qwen4_exp.nvidia.cutedsl_mega_moe.runtime import get_workspace
 
         group = get_ep_group().device_group
         workspace = get_workspace(group, capacity, device)

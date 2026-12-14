@@ -87,6 +87,7 @@ from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.kv_cache_interface import MambaSpec
 
 from ..common.hyperconnection import is_hc_sequence_parallel_enabled
+from .deepgemm_mega_moe import Qwen4ExpMegaMoeBlock
 from .hyperconnection import (
     BlockOutput,
     GatedResidual,
@@ -94,7 +95,6 @@ from .hyperconnection import (
     HyperConnectionConfig,
 )
 from .low_latency_gemm import enable_qwen4_exp_low_latency_gemm
-from .mega_moe import Qwen4ExpMegaMoeBlock
 from .ops.cute_dsl.hc_down_silu import request_hc_down_silu_warmup
 from .ple_layer import Qwen4ExpPLELayer
 from .qsa import Qwen4ExpQSAAttention

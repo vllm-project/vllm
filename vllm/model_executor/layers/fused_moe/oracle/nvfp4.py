@@ -178,7 +178,9 @@ def backend_to_kernel_cls(
 
         return [FlashInferMoeEpExperts]
     elif backend == NvFp4MoeBackend.QWEN4_MEGA_MOE:
-        from vllm.models.qwen4_exp.nvidia.moe.experts import Qwen4MegaMoEExperts
+        from vllm.models.qwen4_exp.nvidia.cutedsl_mega_moe.experts import (
+            Qwen4MegaMoEExperts,
+        )
 
         return [Qwen4MegaMoEExperts]
     else:

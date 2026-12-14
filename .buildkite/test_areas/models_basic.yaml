@@ -624,7 +624,7 @@ steps:
   device: b200-k8s
   num_devices: 2
   source_file_dependencies:
-  - vllm/models/qwen4_exp/nvidia/moe/
+  - vllm/models/qwen4_exp/nvidia/cutedsl_mega_moe/
   - vllm/model_executor/layers/fused_moe/oracle/nvfp4.py
   - vllm/model_executor/layers/fused_moe/self_dispatching.py
   # The automatic selection, the pass-through all2all and the MTP draft config.
@@ -651,7 +651,7 @@ steps:
   device: b200-k8s
   num_devices: 4
   source_file_dependencies:
-  - vllm/models/qwen4_exp/nvidia/moe/
+  - vllm/models/qwen4_exp/nvidia/cutedsl_mega_moe/
   - vllm/model_executor/layers/fused_moe/oracle/nvfp4.py
   - vllm/model_executor/layers/fused_moe/self_dispatching.py
   - tests/models/qwen4_exp/nvidia/

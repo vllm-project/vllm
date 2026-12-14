@@ -47,7 +47,7 @@ if TYPE_CHECKING:
     from vllm.models.glm5next.common.model import Glm5NextMoE
     from vllm.models.kimi_k3.nvidia.model import KimiMoE
     from vllm.models.minimax_m3.nvidia.model import MiniMaxM3MoE
-    from vllm.models.qwen4_exp.nvidia.mega_moe import Qwen4ExpMegaMoeBlock
+    from vllm.models.qwen4_exp.nvidia.deepgemm_mega_moe import Qwen4ExpMegaMoeBlock
 
     MegaMoEModule: TypeAlias = (
         DeepseekV4MoE | KimiMoE | MiniMaxM3MoE | Qwen4ExpMegaMoeBlock | Glm5NextMoE
@@ -180,7 +180,7 @@ def _mega_moe_may_use_deep_gemm(
 ) -> "TypeGuard[MegaMoEModule]":
     if _mega_moe_uses_mega_gate(module):
         return module.use_native_mega_moe
-    qwen4_exp = sys.modules.get("vllm.models.qwen4_exp.nvidia.mega_moe")
+    qwen4_exp = sys.modules.get("vllm.models.qwen4_exp.nvidia.deepgemm_mega_moe")
     if qwen4_exp is not None and isinstance(module, qwen4_exp.Qwen4ExpMegaMoeBlock):
         return True
     kimi = sys.modules.get("vllm.models.kimi_k3.nvidia.model")

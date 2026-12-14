@@ -29,8 +29,8 @@ from vllm.model_executor.layers.quantization.utils.flashinfer_utils import (
     activation_to_flashinfer_int,
 )
 from vllm.model_executor.model_loader.reload import record_metadata_for_reloading
-from vllm.models.qwen4_exp.nvidia.moe.adapter import Qwen4MegaMoELayer
-from vllm.models.qwen4_exp.nvidia.moe.experts import Qwen4MegaMoEExperts
+from vllm.models.qwen4_exp.nvidia.cutedsl_mega_moe.adapter import Qwen4MegaMoELayer
+from vllm.models.qwen4_exp.nvidia.cutedsl_mega_moe.experts import Qwen4MegaMoEExperts
 from vllm.utils.flashinfer import flashinfer_cute_dsl_fused_moe_nvfp4
 from vllm.v1.worker.workspace import init_workspace_manager
 

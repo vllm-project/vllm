@@ -25,7 +25,7 @@ from vllm.model_executor.model_loader.reload import (
     initialize_layerwise_reload,
     record_metadata_for_reloading,
 )
-from vllm.models.qwen4_exp.nvidia.mega_moe import (
+from vllm.models.qwen4_exp.nvidia.deepgemm_mega_moe import (
     Qwen4ExpMegaMoEExperts,
     mega_moe_expert_formats,
 )

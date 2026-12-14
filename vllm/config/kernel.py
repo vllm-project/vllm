@@ -690,7 +690,7 @@ class KernelConfig:
                 enforce_eager=vllm_config.model_config.enforce_eager,
             )
             if self.moe_backend == QWEN4_MEGA_MOE:
-                from vllm.models.qwen4_exp.nvidia.moe.deployment import (
+                from vllm.models.qwen4_exp.nvidia.cutedsl_mega_moe.deployment import (
                     validate_qwen4_mega_moe_deployment,
                 )
 

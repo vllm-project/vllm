@@ -1670,7 +1670,7 @@ class Qwen4ExpForConditionalGenerationConfig(Qwen3_5ForConditionalGenerationConf
                 "checkpoint and linear n-gram proposers"
             )
         if current_platform.is_cuda():
-            from vllm.models.qwen4_exp.nvidia.moe.deployment import (
+            from vllm.models.qwen4_exp.nvidia.cutedsl_mega_moe.deployment import (
                 maybe_select_qwen4_mega_moe,
             )
 

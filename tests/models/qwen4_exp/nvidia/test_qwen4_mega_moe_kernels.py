@@ -45,7 +45,7 @@ from tests.models.qwen4_exp.nvidia.qwen4_mega_moe_utils import (
 from vllm import _custom_ops as ops
 from vllm.distributed import get_ep_group
 from vllm.forward_context import set_forward_context
-from vllm.models.qwen4_exp.nvidia.moe.runtime import get_workspace
+from vllm.models.qwen4_exp.nvidia.cutedsl_mega_moe.runtime import get_workspace
 from vllm.platforms import current_platform
 from vllm.utils.network_utils import get_open_port
 
