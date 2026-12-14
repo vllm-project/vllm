@@ -2454,11 +2454,15 @@ def initialize_model_parallel(
                         coord_store=coord_store,
                     )
             else:
+                # Only the pynccl EPLB communicator uses the device communicator;
+                # building it unused allocates NCCL buffers on every rank.
+                eplb_comm = config.parallel_config.eplb_config.communicator
                 _EPLB = init_model_parallel_group(
                     group_ranks,
                     get_world_group().local_rank,
                     backend,
                     group_name="eplb",
+                    use_device_communicator=eplb_comm == "pynccl",
                 )
     # If no EP group needed, _EP remains None
     # If no EPLB group needed, _EPLB remains None

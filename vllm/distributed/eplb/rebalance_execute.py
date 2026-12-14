@@ -782,6 +782,12 @@ def rearrange_expert_weights_inplace(
         new_global_expert_indices_cpu = new_global_expert_indices.cpu().numpy()
 
     for layer_idx in range(num_moe_layers):
+        # Every rank holds both global maps, so all agree on the skip.
+        if np.array_equal(
+            old_global_expert_indices_cpu[layer_idx],
+            new_global_expert_indices_cpu[layer_idx],
+        ):
+            continue
         transfer_metadata = move_to_buffer(
             num_local_experts=num_local_physical_experts,
             old_indices=old_global_expert_indices_cpu[layer_idx],

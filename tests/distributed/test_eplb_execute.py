@@ -216,6 +216,40 @@ def test_profile_buffer_reservation_gloo_skip_and_nccl_reuse(monkeypatch):
         assert all(buf is expected_buf for buf in recv_list)
 
 
+class _CountingCommunicator(eplb_comm.EplbCommunicator):
+    """Single-rank communicator that only counts the transfers it executes."""
+
+    def __init__(self):
+        self.executions = 0
+
+    def add_send(self, tensors, dst_rank, expert_id):
+        raise AssertionError("a single rank sends nothing")
+
+    def add_recv(self, tensors, src_rank, expert_id):
+        raise AssertionError("a single rank receives nothing")
+
+    def execute(self):
+        self.executions += 1
+
+
+def test_rearrange_skips_unchanged_layers():
+    """Only layers whose placement changes run a transfer; local moves still
+    land."""
+    group = SimpleNamespace(size=lambda: 1, rank=lambda: 0)
+    old = torch.tensor([[0, 1, 2, 3], [0, 1, 2, 3]])
+    new = torch.tensor([[0, 1, 2, 3], [1, 0, 2, 3]])
+    weights = [[torch.arange(4.0).unsqueeze(1)] for _ in range(2)]
+    communicator = _CountingCommunicator()
+
+    rearrange_expert_weights_inplace(
+        old, new, weights, [torch.empty(4, 1)], group, communicator
+    )
+
+    assert communicator.executions == 1
+    torch.testing.assert_close(weights[0][0].squeeze(1), torch.arange(4.0))
+    torch.testing.assert_close(weights[1][0].squeeze(1), torch.tensor([1.0, 0, 2, 3]))
+
+
 def create_expert_indices_with_redundancy(
     num_layers: int,
     num_logical_experts: int,
