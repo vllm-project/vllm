@@ -71,7 +71,8 @@ op. 40-128 rows keep vLLM's op.
   vLLM's FULL graphs.
 - Health: a wait on a peer rank times out instead of hanging and leaves a
   record in the build's health words; `compute_logits` copies them back
-  asynchronously every 64 steps and raises on a timeout.
+  asynchronously every step and raises on a timeout (the first time, and the
+  first time after a graph capture, it waits for the copy).
 
 ## Numerics
 
