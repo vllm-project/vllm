@@ -22,6 +22,7 @@
 
 #include <cstdint>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -703,16 +704,16 @@ __global__ void __launch_bounds__(D)
 
 // Partials of phase 1, kept alive for the process: a graph that captured a
 // pointer must keep finding it valid. Grows geometrically, so it settles.
-float* workspace(int64_t need, const torch::stable::Tensor& like) {
+float* workspace(int64_t need, torch::headeronly::ScalarType dtype,
+                 const torch::stable::Device& device) {
   static std::mutex mtx;
   static std::unordered_map<int, std::vector<torch::stable::Tensor>> kept;
   std::lock_guard<std::mutex> lock(mtx);
-  std::vector<torch::stable::Tensor>& bufs = kept[like.get_device_index()];
+  std::vector<torch::stable::Tensor>& bufs = kept[device.index()];
   if (bufs.empty() || bufs.back().numel() < need) {
     int64_t n = 8 << 20;
     while (n < need) n *= 2;
-    bufs.push_back(torch::stable::new_empty(
-        like, {n}, torch::headeronly::ScalarType::Float));
+    bufs.push_back(torch::stable::empty({n}, dtype, std::nullopt, device));
   }
   return bufs.back().mutable_data_ptr<float>();
 }
@@ -786,7 +787,8 @@ void octave_prefill(torch::stable::Tensor out, torch::stable::Tensor q,
   // Blocks whose split has no keys exit at once, so ask for plenty.
   const int num_splits =
       std::min(16, std::max(1, (1024 + base_blocks - 1) / base_blocks));
-  float* ws = workspace((int64_t)num_splits * total_q * hq * (D + 2), q);
+  float* ws = workspace((int64_t)num_splits * total_q * hq * (D + 2),
+                        torch::headeronly::ScalarType::Float, q.device());
   if (arch == 1) {
     octave_prefill_cdna(out, q, k, v, cache, block_table, cu_seqlens_q,
                         seq_lens, max_query_len, sm_scale, fmt, ws, num_splits);
