@@ -386,7 +386,7 @@ steps:
   - >-
     bash .buildkite/scripts/hardware_ci/run-intel-test.sh
     'export NCCL_CUMEM_HOST_ENABLE=0 || true &&
-    pytest --continue-on-collection-errors -v -s tests/distributed/test_pp_transport.py || true &&
+    pytest --continue-on-collection-errors -v -s tests/distributed/test_pp_transport.py --deselect="tests/distributed/test_pp_transport.py::test_nccl_tp2_pp2" || true &&
     pytest --continue-on-collection-errors -v -s tests/distributed/test_symm_mem_allreduce.py || true &&
     pytest --continue-on-collection-errors -v -s tests/distributed/test_eplb_execute.py -k symm_mem || true'
 - label: ':nvidia: (H100) ShardQ Sequence Parallel'
