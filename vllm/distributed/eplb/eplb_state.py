@@ -1177,7 +1177,7 @@ class EplbState:
                 eplb_model_state.worker_progress = -1
                 eplb_model_state.rebalanced = True
         # Signal async thread to start transferring layers
-        if self.is_async and (not is_profile):
+        if self.is_async and (not is_profile) and self.async_worker_fatal_error is None:
             # Preserve the rearrangement epoch and group until the worker has
             # read them. A second record must leave the pending signal intact.
             self.rearrange_event.ensure_unrecorded()

@@ -756,15 +756,16 @@ def test_fault_tolerance_reset_keeps_the_error_that_ended_the_async_eplb_worker(
     ft_async_eplb,
 ):
     """A policy process failure ends the worker thread even under fault
-    tolerance, and nothing restarts it. The FT reset must keep the error, so
+    tolerance, and nothing restarts it. Every FT reset must keep the error, so
     step() raises it at the next rearrangement instead of reporting a healthy
     EPLB with no worker.
     """
     state, _ = ft_async_eplb
     state.step()
     _wait_for(lambda: state.async_worker_fatal_error is not None)
-    reset_eplb_async_state(state)
-    state.step()
-    with pytest.raises(RuntimeError) as exc_info:
+    for _ in range(2):
+        reset_eplb_async_state(state)
         state.step()
-    assert isinstance(exc_info.value.__cause__, EplbPolicyProcessError)
+        with pytest.raises(RuntimeError) as exc_info:
+            state.step()
+        assert isinstance(exc_info.value.__cause__, EplbPolicyProcessError)
