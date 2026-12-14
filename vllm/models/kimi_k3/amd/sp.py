@@ -26,7 +26,7 @@ Enabled by `VLLM_KIMI_K3_AMD_PREFILL_SP_MIN_TOKENS`; see `vllm.envs`.
 """
 
 import contextlib
-from collections.abc import Iterator
+from collections.abc import Generator
 from dataclasses import replace
 from typing import Any
 
@@ -148,7 +148,7 @@ def all_gather_routing(
 
 
 @contextlib.contextmanager
-def pre_routed(router: Any, topk: tuple[torch.Tensor, torch.Tensor]) -> Iterator[None]:
+def pre_routed(router: Any, topk: tuple[torch.Tensor, torch.Tensor]) -> Generator[None]:
     """Make `router.select_experts` return `topk` for the duration. The
     body must route exactly once, so the caller's placeholder router logits
     are never read."""
