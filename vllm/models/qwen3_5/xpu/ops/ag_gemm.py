@@ -112,22 +112,12 @@ class BF16AgGemm(AgGemm):
 
 
 def _resolve_fp8_linear(linear: LinearBase) -> object | None:
-    """The FP8 GEMM kernel of `Fp8LinearMethod` or a compressed-tensors FP8
-    scheme, else `None`."""
-    from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (  # noqa: E501
-        CompressedTensorsLinearMethod,
+    """The FP8 GEMM kernel of a compressed-tensors scheme or an FP8 linear
+    method, else `None`."""
+    scheme = getattr(linear, "scheme", None)
+    return getattr(scheme, "fp8_linear", None) or getattr(
+        linear.quant_method, "fp8_linear", None
     )
-    from vllm.model_executor.layers.quantization.compressed_tensors.schemes.compressed_tensors_w8a8_fp8 import (  # noqa: E501
-        CompressedTensorsW8A8Fp8,
-    )
-
-    quant_method = linear.quant_method
-    if isinstance(quant_method, CompressedTensorsLinearMethod):
-        scheme = getattr(linear, "scheme", None)
-        if isinstance(scheme, CompressedTensorsW8A8Fp8):
-            return scheme.fp8_linear
-        return None
-    return getattr(quant_method, "fp8_linear", None)
 
 
 class Fp8BlockAgGemm(AgGemm):
