@@ -1276,17 +1276,11 @@ class EngineCore:
     ) -> list[_R]:
         return self.model_executor.collective_rpc(method, timeout, args, kwargs)
 
-    def finish_weight_update(self, weight_version: str | None) -> None:
-        self.collective_rpc("finish_weight_update")
+    def set_weight_version(self, weight_version: str) -> None:
         connector = self.scheduler.get_ec_connector()
         if connector is not None and connector.select_weight_version is not None:
             self.reset_encoder_cache()
-            if weight_version:
-                connector.select_weight_version(weight_version)
-        if weight_version is not None:
-            self.set_weight_version(weight_version)
-
-    def set_weight_version(self, weight_version: str) -> None:
+            connector.select_weight_version(weight_version)
         self._weight_version = weight_version
 
     def get_weight_version(self) -> str:
