@@ -231,41 +231,6 @@ def _pack_prefill_lens(num_tokens: int, num_prompts: int, max_len: int) -> list[
     ]
 
 
-def _total_block_counts(*block_counts: Sequence[int]) -> list[int]:
-    return [sum(counts) for counts in zip(*block_counts)]
-
-
-def _fit_prefills(
-    model_runner: GPUModelRunner,
-    blocks: _WarmupBlockIds,
-    num_tokens: int,
-    num_prompts: int,
-    reserved_block_counts: Sequence[int],
-) -> tuple[list[int], list[list[int]]]:
-    """Pack `num_tokens` into `num_prompts` prompts, then drop trailing prompts,
-    keeping one, until the KV cache holds them beside `reserved_block_counts`.
-    Returns the prompt lengths and each prompt's block counts."""
-    kv_cache_groups = model_runner.kv_cache_config.kv_cache_groups
-    block_count = _warmup_block_counter(model_runner)
-    prefill_lens = _pack_prefill_lens(
-        num_tokens, num_prompts, model_runner.max_model_len - 1
-    )
-    prefill_block_counts = [
-        [block_count(prefill_len, g) for g in kv_cache_groups]
-        for prefill_len in prefill_lens
-    ]
-    while (
-        len(prefill_lens) > 1
-        and blocks.num_reqs_fitting(
-            _total_block_counts(reserved_block_counts, *prefill_block_counts)
-        )
-        < 1
-    ):
-        prefill_lens.pop()
-        prefill_block_counts.pop()
-    return prefill_lens, prefill_block_counts
-
-
 def run_mixed_prefill_decode_warmup(
     model_runner: GPUModelRunner,
     worker_execute_model: Callable[[SchedulerOutput], Any],
@@ -347,6 +312,10 @@ def run_mixed_prefill_decode_warmup(
     if not spread_prefills:
         # The draft slots may have trimmed the tokens to fewer prompts.
         num_prefill_reqs = cdiv(total_prefill_len, max_prefill_len)
+    # Full-length prompts first, then the remainder.
+    prefill_lens = _pack_prefill_lens(
+        total_prefill_len, num_prefill_reqs, max_prefill_len
+    )
     decode_token_ids = _warmup_token_ids(model_runner, decode_prompt_len)
 
     kv_cache_groups = model_runner.kv_cache_config.kv_cache_groups
@@ -362,17 +331,28 @@ def run_mixed_prefill_decode_warmup(
         decode - prefill
         for decode, prefill in zip(decode_block_counts, decode_prefill_block_counts)
     ]
+    prefill_block_counts = [
+        [block_count(prefill_len, s) for s in kv_cache_groups]
+        for prefill_len in prefill_lens
+    ]
     blocks = _WarmupBlockIds(model_runner)
-    prefill_lens, prefill_block_counts = _fit_prefills(
-        model_runner, blocks, total_prefill_len, num_prefill_reqs, decode_block_counts
-    )
+
+    def _required_block_counts() -> list[int]:
+        return [
+            sum(counts) for counts in zip(decode_block_counts, *prefill_block_counts)
+        ]
+
+    # Drop extra prefill requests the KV cache cannot hold.
+    while (
+        blocks.num_reqs_fitting(_required_block_counts()) < 1 and len(prefill_lens) > 1
+    ):
+        prefill_lens.pop()
+        prefill_block_counts.pop()
     num_tokens = decode_scheduled_tokens + sum(prefill_lens)
     prefill_req_ids = [
         f"{req_id_prefix}_prefill_{i}_" for i in range(len(prefill_lens))
     ]
-    required_block_counts = _total_block_counts(
-        decode_block_counts, *prefill_block_counts
-    )
+    required_block_counts = _required_block_counts()
     if blocks.num_reqs_fitting(required_block_counts) < 1:
         logger.warning(
             "Skipping V2 mixed prefill+decode warmup because the KV cache "
@@ -491,11 +471,12 @@ def run_context_prefill_warmup(
     context.
 
     MLA up-projects a prefix cache hit's context chunk by chunk, a transient
-    that no step starting from an empty prefix reaches. Short queries resume
-    from the context, and prompts without context fill the rest of the token
-    budget: MLA then accumulates the context's attention over every prefill
-    token of the step, as when a batch mixes prefix cache hits and misses.
+    that no step starting from an empty prefix reaches. The requests resuming
+    from the context take the token budget, and a short prompt without context
+    makes MLA accumulate the context's attention over every prefill token.
     """
+    if model_runner.is_pooling_model:
+        return False
     # Backends run queries up to their reorder threshold as decodes, which
     # read the context without up-projecting it.
     decode_threshold = max(
@@ -508,101 +489,81 @@ def run_context_prefill_warmup(
         ),
         default=1,
     )
-    query_len = max(model_runner.decode_query_len, decode_threshold) + 1
-    # Leave room for a sampled token after the prompt; and no request needs
-    # more context than the step does.
-    context_len = min(model_runner.max_model_len - query_len - 1, num_context_tokens)
-    if model_runner.is_pooling_model or context_len <= 0:
+    min_query_len = max(model_runner.decode_query_len, decode_threshold) + 1
+    # Leave room for a sampled token after each prompt. Sparse MLA up-projects
+    # the context only of prefills within its top-k.
+    max_seq_len = model_runner.max_model_len - 1
+    index_topk = getattr(model_runner.model_config.hf_text_config, "index_topk", None)
+    if index_topk is not None:
+        max_seq_len = min(max_seq_len, index_topk)
+    if max_seq_len <= min_query_len:
         return False
 
+    num_draft_slots = _num_draft_slots(model_runner)
+    num_prompts = int(model_runner.max_num_reqs > 1)
+    num_query_tokens = model_runner.max_num_tokens - num_prompts * (
+        min_query_len + num_draft_slots
+    )
+    num_reqs = min(
+        cdiv(num_context_tokens + num_query_tokens, max_seq_len),
+        model_runner.max_num_reqs - num_prompts,
+        num_query_tokens // (min_query_len + num_draft_slots),
+    )
     kv_cache_groups = model_runner.kv_cache_config.kv_cache_groups
     block_count = _warmup_block_counter(model_runner)
-    block_counts = [block_count(context_len + query_len, g) for g in kv_cache_groups]
     blocks = _WarmupBlockIds(model_runner)
-    max_prefill_len = model_runner.max_model_len - 1
-    num_draft_slots = _num_draft_slots(model_runner)
-    # Leave a request slot for a prompt without context.
-    num_reqs = min(
-        cdiv(num_context_tokens, context_len),
-        _cap_num_warmup_reqs(
-            model_runner, max(model_runner.max_num_reqs - 1, 1), query_len
-        ),
-    )
-    num_free_tokens = model_runner.max_num_tokens - num_reqs * (
-        query_len + num_draft_slots
-    )
-    num_prefill_reqs = min(
-        cdiv(num_free_tokens, max_prefill_len), model_runner.max_num_reqs - num_reqs
-    )
-    num_prefill_tokens = min(
-        num_prefill_reqs * max_prefill_len,
-        num_free_tokens - num_prefill_reqs * num_draft_slots,
-    )
-    prefill_lens: list[int] = []
-    prefill_block_counts: list[list[int]] = []
-    if num_prefill_tokens > 0:
-        prefill_lens, prefill_block_counts = _fit_prefills(
-            model_runner,
-            blocks,
-            num_prefill_tokens,
-            cdiv(num_prefill_tokens, max_prefill_len),
-            block_counts,
-        )
-
-    def _required_block_counts() -> list[int]:
-        return _total_block_counts(
-            [c * num_reqs for c in block_counts], *prefill_block_counts
-        )
-
-    # The prompts without context take priority over further context.
-    while num_reqs > 1 and blocks.num_reqs_fitting(_required_block_counts()) < 1:
+    while num_reqs > 0:
+        num_tokens = num_query_tokens - num_reqs * num_draft_slots
+        query_lens = [
+            min((num_tokens + i) // num_reqs, max_seq_len - 1) for i in range(num_reqs)
+        ]
+        context_lens = []
+        num_left = num_context_tokens
+        for query_len in query_lens:
+            context_lens.append(min(max_seq_len - query_len, num_left))
+            num_left -= context_lens[-1]
+        query_lens += [min_query_len] * num_prompts
+        context_lens += [0] * num_prompts
+        block_counts = [
+            [block_count(context_len + query_len, g) for g in kv_cache_groups]
+            for context_len, query_len in zip(context_lens, query_lens)
+        ]
+        required_block_counts = [sum(counts) for counts in zip(*block_counts)]
+        if blocks.num_reqs_fitting(required_block_counts) >= 1:
+            break
         num_reqs -= 1
-    required_block_counts = _required_block_counts()
-    if blocks.num_reqs_fitting(required_block_counts) < 1:
-        logger.warning(
-            "Skipping context prefill warmup because the KV cache cannot hold "
-            "its %d required warmup blocks.",
-            sum(required_block_counts),
-        )
+    if num_reqs < 1:
         return False
     blocks.ensure(1, required_block_counts)
 
-    reqs = [
-        (f"_context_warmup_{i}_", context_len, query_len, block_counts)
-        for i in range(num_reqs)
-    ] + [
-        (f"_context_warmup_prefill_{i}_", 0, prefill_len, counts)
-        for i, (prefill_len, counts) in enumerate(
-            zip(prefill_lens, prefill_block_counts)
-        )
-    ]
+    req_ids = [f"_context_warmup_{i}_" for i in range(len(query_lens))]
+    token_ids = _warmup_token_ids(model_runner, max_seq_len)
     sampling_params = SamplingParams(max_tokens=1, temperature=0.0)
     prefill_output = SchedulerOutput.make_empty()
     prefill_output.num_spec_tokens_to_schedule = (
         model_runner.vllm_config.num_scheduled_spec_tokens
     )
-    for req_id, num_computed, num_scheduled, req_block_counts in reqs:
-        token_ids = _warmup_token_ids(model_runner, num_computed + num_scheduled)
-        prefill_output.scheduled_new_reqs.append(
-            NewRequestData(
-                req_id=req_id,
-                prompt_token_ids=token_ids,
-                mm_features=[],
-                sampling_params=sampling_params,
-                pooling_params=None,
-                block_ids=blocks.alloc(req_block_counts),
-                num_computed_tokens=num_computed,
-                lora_request=None,
-                prefill_token_ids=token_ids,
-            )
+    prefill_output.scheduled_new_reqs = [
+        NewRequestData(
+            req_id=req_id,
+            prompt_token_ids=token_ids[: context_len + query_len],
+            mm_features=[],
+            sampling_params=sampling_params,
+            pooling_params=None,
+            block_ids=blocks.alloc(req_block_counts),
+            num_computed_tokens=context_len,
+            lora_request=None,
+            prefill_token_ids=token_ids[: context_len + query_len],
         )
-        prefill_output.num_scheduled_tokens[req_id] = num_scheduled
-    prefill_output.total_num_scheduled_tokens = sum(
-        prefill_output.num_scheduled_tokens.values()
-    )
+        for req_id, context_len, query_len, req_block_counts in zip(
+            req_ids, context_lens, query_lens, block_counts
+        )
+    ]
+    prefill_output.num_scheduled_tokens = dict(zip(req_ids, query_lens))
+    prefill_output.total_num_scheduled_tokens = sum(query_lens)
 
     cleanup_output = SchedulerOutput.make_empty()
-    cleanup_output.finished_req_ids = set(prefill_output.num_scheduled_tokens)
+    cleanup_output.finished_req_ids = set(req_ids)
 
     model_runner.kv_connector.set_disabled(True)
     try:
