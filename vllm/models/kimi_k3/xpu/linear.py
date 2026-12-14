@@ -81,6 +81,7 @@ from vllm.models.kimi_k3.nvidia.specialized_decode.runtime import (
 )
 from vllm.models.kimi_k3.xpu.mla import KimiK3MultiHeadLatentAttentionWrapper
 from vllm.models.kimi_k3.xpu.ops.attn_res import attn_res
+from vllm.models.kimi_k3.xpu.ops.kda import check_bounded_gate_prefill_supported
 from vllm.sequence import IntermediateTensors
 from vllm.transformers_utils.configs.kimi_linear import KimiLinearConfig
 from vllm.utils.math_utils import cdiv
@@ -526,6 +527,8 @@ class KimiDecoderLayer(nn.Module):
         if config.is_kda_layer(layer_idx):
             kda_config = config.linear_attn_config
             assert kda_config is not None
+            if kda_config.get("gate_lower_bound") is not None:
+                check_bounded_gate_prefill_supported()
             if kda_config.get("use_full_rank_gate", False):
                 self.self_attn = KimiK3DeltaAttention(
                     config,
