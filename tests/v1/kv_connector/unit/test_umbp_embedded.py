@@ -25,7 +25,6 @@ from tests.v1.kv_connector.unit.utils import (
     create_scheduler,
     create_vllm_config,
 )
-from vllm.config import AttentionConfig
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
 from vllm.distributed.kv_transfer.kv_connector.v1.umbp.connector import (
     UMBPStoreConnector,
@@ -181,7 +180,7 @@ def test_every_kv_cache_layout_restores_blocks_exactly(
             get_resolved_kv_cache_layout=lambda: layout,
             prefix_cache_retention_interval=None,
         ),
-        attention_config=AttentionConfig(),
+        attention_config=SimpleNamespace(hisparse_config=None),
     )
     config = get_kv_cache_config_from_groups(planner_config, groups, num_blocks=4)
     config.kv_cache_layout = layout.name

@@ -82,12 +82,9 @@ def get_hisparse_kv_cache_groups(
     """The groups HiSparse allocates: the host group, then the GPU
     groups sharing one device pool. Derived device/hot specs in
     `layer_configs` (see `resolve_hisparse_specs`) are laid out again
-    from the attention specs they belong to.
-
-    With `layout_only`, the groups a HiSparse decoder transfers, all on the
-    GPU and managed by their layers' own managers."""
+    from the attention specs they belong to."""
     attention_config = getattr(vllm_config, "attention_config", None)
-    if attention_config is None or not attention_config.plans_hisparse_kv_cache:
+    if attention_config is None or attention_config.hisparse_config is None:
         return None
 
     sparse_layers = get_hisparse_layers(layer_configs)
@@ -104,16 +101,7 @@ def get_hisparse_kv_cache_groups(
     regular_groups = (
         get_kv_cache_groups(vllm_config, other_specs) if other_specs else []
     )
-    groups = _lay_out_hisparse_groups(vllm_config, sparse_layers, regular_groups)
-    if attention_config.runs_hisparse:
-        return groups
-    host_group, *device_groups = groups
-    return [
-        KVCacheGroup.from_layers(
-            {name: sparse_layers[name] for name in host_group.layer_names}
-        ),
-        *(group for group in device_groups if group.enable_kv_transfer),
-    ]
+    return _lay_out_hisparse_groups(vllm_config, sparse_layers, regular_groups)
 
 
 def _lay_out_hisparse_groups(

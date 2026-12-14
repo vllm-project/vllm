@@ -691,7 +691,9 @@ def flashinfer_autotune(runner: "GPUModelRunner", *, skip_attn: bool = False) ->
     set_autotune_process_group(group)
     try:
         with torch.inference_mode(), autotune_context:
-            hisparse_enabled = runner.vllm_config.attention_config.runs_hisparse
+            hisparse_enabled = (
+                runner.vllm_config.attention_config.hisparse_config is not None
+            )
             skip_attn = skip_attn or hisparse_enabled
             if hisparse_enabled:
                 # HiSparse hot-buffer attention is bounded by decode batch

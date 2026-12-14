@@ -2195,7 +2195,7 @@ class VllmConfig:
         ):
             self.attention_config.hisparse_config = HiSparseConfig()
 
-        if self.attention_config.runs_hisparse:
+        if self.attention_config.hisparse_config is not None:
             if current_platform.get_hisparse_backend_cls() is None:
                 raise ValueError("The current platform does not support HiSparse.")
             if self.parallel_config.pipeline_parallel_size > 1:
@@ -2541,7 +2541,7 @@ class VllmConfig:
         # before the HMA check below, which inspects the connector class.
         self._post_init_kv_transfer_config()
         if (
-            self.attention_config.runs_hisparse
+            self.attention_config.hisparse_config is not None
             and hisparse_host_pool_gib(self.kv_transfer_config) is None
         ):
             raise ValueError(
@@ -2645,7 +2645,7 @@ class VllmConfig:
             self.scheduler_config.disable_hybrid_kv_cache_manager = False
 
         if (
-            self.attention_config.runs_hisparse
+            self.attention_config.hisparse_config is not None
             and self.scheduler_config.disable_hybrid_kv_cache_manager
         ):
             raise ValueError(

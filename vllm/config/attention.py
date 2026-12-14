@@ -40,11 +40,6 @@ class HiSparseConfig:
     `--kv-transfer-config` (e.g. NIXL for P/D) is kept as written and composed
     with them through `MultiConnector`."""
 
-    layout_only: bool = False
-    """Plan the KV cache groups and blocks HiSparse plans, all on the GPU,
-    without running HiSparse. Set it on a NIXL prefiller, together with the
-    decoder's other fields, so its KV cache pairs with a HiSparse decoder's."""
-
 
 @config
 class AttentionConfig:
@@ -291,16 +286,6 @@ class AttentionConfig:
                 "(indexer_kv_dtype 'auto', 'bf16', 'fp8' or 'fp8_e4m3'), got "
                 f"{self.indexer_kv_dtype!r}"
             )
-
-    @property
-    def runs_hisparse(self) -> bool:
-        """Whether HiSparse decode hot-buffering runs on this engine."""
-        return self.hisparse_config is not None and not self.hisparse_config.layout_only
-
-    @property
-    def plans_hisparse_kv_cache(self) -> bool:
-        """Whether this engine groups and sizes its KV cache as HiSparse does."""
-        return self.hisparse_config is not None
 
     def resolve_indexer_kv_dtype(
         self, default: IndexerKVDType | str

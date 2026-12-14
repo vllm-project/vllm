@@ -15,7 +15,6 @@ from tests.v1.attention.utils import (
     create_vllm_config,
 )
 from vllm.config import (
-    AttentionConfig,
     CompilationConfig,
     CUDAGraphMode,
     HiSparseConfig,
@@ -301,7 +300,9 @@ def test_build_shardq_split_after_indexer_decodes(monkeypatch, num_spec):
         block_size=16,
         device=torch.device("cpu"),
     )
-    attention_config = AttentionConfig(sparse_mla_shard_q_min_tokens=9100)
+    attention_config = SimpleNamespace(
+        sparse_mla_shard_q_min_tokens=9100, hisparse_config=None
+    )
     hf_config = SimpleNamespace(index_topk=5299)
     vllm_config = SimpleNamespace(
         compilation_config=CompilationConfig(),
@@ -355,8 +356,8 @@ def test_build_shardq_split_uses_hisparse_builder_boundary(
             num_speculative_tokens=3,
             max_num_new_slots_for_drafting=0,
         ),
-        attention_config=AttentionConfig(
-            hisparse_config=HiSparseConfig(), sparse_mla_shard_q_min_tokens=1024
+        attention_config=SimpleNamespace(
+            hisparse_config=object(), sparse_mla_shard_q_min_tokens=1024
         ),
         model_config=SimpleNamespace(hf_text_config=SimpleNamespace(index_topk=2048)),
     )
@@ -386,7 +387,9 @@ def test_build_shardq_split_uses_drafting_extra_slots(monkeypatch):
             num_speculative_tokens=3,
             max_num_new_slots_for_drafting=1,
         ),
-        attention_config=AttentionConfig(sparse_mla_shard_q_min_tokens=1024),
+        attention_config=SimpleNamespace(
+            hisparse_config=None, sparse_mla_shard_q_min_tokens=1024
+        ),
         model_config=SimpleNamespace(hf_text_config=SimpleNamespace(index_topk=2048)),
     )
     metadata = create_common_attn_metadata(
