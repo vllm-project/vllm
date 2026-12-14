@@ -79,6 +79,8 @@ class BaseEngine:
     def unregister_local_memory_batch(self, addrs, sizes=None) -> None:
         self.unregistered.append((len(addrs), None if sizes is None else len(sizes)))
 
+
+class ObjectSegmentEngine(BaseEngine):
     def open_segment(self, peer: str) -> Segment:
         self.opened.append(peer)
         return Segment(peer)
@@ -87,7 +89,7 @@ class BaseEngine:
         self.closed.append(segment.peer)
 
 
-class Engine(BaseEngine):
+class Engine(ObjectSegmentEngine):
     def transfer_sync_arrays(
         self, src, dst, lengths, target_id, opcode, timeout_ms: int = 0
     ):
@@ -97,11 +99,11 @@ class Engine(BaseEngine):
         return np.asarray(self.statuses, dtype=np.uint8)
 
 
-class MissingArraysEngine(BaseEngine):
+class MissingArraysEngine(ObjectSegmentEngine):
     pass
 
 
-class UntimedArraysEngine(BaseEngine):
+class UntimedArraysEngine(ObjectSegmentEngine):
     def transfer_sync_arrays(self, src, dst, lengths, target_id, opcode):
         return np.asarray(self.statuses, dtype=np.uint8)
 
@@ -169,7 +171,7 @@ def test_missing_or_untimed_arrays_binding_is_rejected(monkeypatch) -> None:
 def test_docstring_timeout_probe_for_pybind_callable(monkeypatch) -> None:
     calls: list[tuple[int, str, object, int]] = []
 
-    class DocProbedEngine(BaseEngine):
+    class DocProbedEngine(ObjectSegmentEngine):
         def __init__(self, config_path: str) -> None:
             super().__init__(config_path)
 
@@ -190,7 +192,7 @@ def test_docstring_timeout_probe_for_pybind_callable(monkeypatch) -> None:
     assert [event.state for event in events] == [TransferState.COMPLETED] * 2
     assert calls == [(2, "peer", OpCode.WRITE, 2500)]
 
-    class OldDocEngine(BaseEngine):
+    class OldDocEngine(ObjectSegmentEngine):
         def __init__(self, config_path: str) -> None:
             super().__init__(config_path)
             self.transfer_sync_arrays = _make_pybind_callable(
@@ -707,7 +709,7 @@ def test_invalidate_peer_defers_close_until_inflight_transfer_finishes(
     seen_handles: list[int] = []
     closed_handles: list[int] = []
 
-    class SegmentManagerEngine(Engine):
+    class SegmentManagerEngine(BaseEngine):
         """Models TENT's SegmentManager: open_segment returns the same integer
         SegmentID until close_segment removes that peer name."""
 
@@ -884,7 +886,7 @@ def test_lru_eviction_defers_close_and_serializes_reopen_for_inflight_peer(
     closed_handles: list[int] = []
     seen_handles: list[tuple[str, int]] = []
 
-    class BlockingSegmentManagerEngine(Engine):
+    class BlockingSegmentManagerEngine(BaseEngine):
         def __init__(self, config_path: str) -> None:
             super().__init__(config_path)
             self._lock = threading.Lock()
