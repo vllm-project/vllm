@@ -447,6 +447,20 @@ class KimiK3DSAIndexer(nn.Module):
         )
 
 
+_topk_stream: torch.cuda.Stream | None = None
+
+
+def _shared_topk_stream() -> torch.cuda.Stream:
+    """The stream of every layer's deferred indexer. High priority: the top-k is
+    on the critical path. Shared, since the caching allocator reuses a freed
+    block only on its own stream: per-layer streams would each keep their own
+    decode scores in the CUDA graph pool."""
+    global _topk_stream
+    if _topk_stream is None:
+        _topk_stream = torch.cuda.Stream(priority=-1)
+    return _topk_stream
+
+
 class KimiK3DSAAttention(nn.Module):
     """Kimi K3.1 DSA (DeepSeek Sparse Attention) inference path.
 
@@ -703,14 +717,15 @@ class KimiK3DSAAttention(nn.Module):
             prefix,
             shardq_eligible=True,
         )
-        # FULL CUDA graph decode steps run the indexer on this stream
-        # (`_forward_deferred_topk`) where sparse attention reads the top-k only
-        # through its index group's conversion, which waits for it. High
-        # priority: the top-k is on the critical path.
+        # FULL CUDA graph decode steps of NoPE layers run the indexer on this
+        # stream (`_forward_deferred_topk`, which applies no RoPE) where sparse
+        # attention reads the top-k only through its index group's conversion,
+        # which waits for it.
         impl = cast(Any, self.mla_attn.mla_attn.impl)
         self.topk_stream = (
-            torch.cuda.Stream(priority=-1)
-            if self.q_lora_rank is not None
+            _shared_topk_stream()
+            if self.use_nope
+            and self.q_lora_rank is not None
             and vllm_config.speculative_config is None
             and not vllm_config.parallel_config.use_ubatching
             and type(impl).forward_mqa is SparseMLACommonImpl.forward_mqa
