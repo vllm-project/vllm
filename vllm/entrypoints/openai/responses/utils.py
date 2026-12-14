@@ -510,9 +510,14 @@ def _construct_message_from_response_item(
     prev_msg: ChatCompletionMessageParam | None = None,
     tool_reference_names: frozenset[str] | None = None,
 ) -> ChatCompletionMessageParam | None:
-    """Returns a new message or None. If `None`, `prev_msg` might be updated.
-    If `prev_msg` is `None`, a new message is always returned.
+    """Returns a new message or `None`.
+
+    Returns `None` when `item` updates `prev_msg` in place or produces no
+    chat message (for example, a `configuration_update` control item).
     """
+    if _item_type(item) == "configuration_update":
+        return None
+
     prev_assistant_msg = (
         prev_msg if prev_msg and prev_msg.get("role") == "assistant" else None
     )
