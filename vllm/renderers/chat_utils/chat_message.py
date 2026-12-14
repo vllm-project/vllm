@@ -697,6 +697,9 @@ def parse_chat_message_content(
     allow_tool_call_argument_embeds: bool = False,
 ) -> list[ConversationMessage]:
     role = message["role"]
+    if role != "assistant" and "tool_calls" in message:
+        reject_tool_call_argument_embeds([message], "on non-assistant messages")
+
     content = message.get("content")
     reasoning = message.get("reasoning")
 

@@ -382,9 +382,20 @@ async def test_invalid_reasoning_embeds_return_bad_request(client, reasoning):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("route", ["batch", "render"])
-async def test_tool_argument_embeds_rejected_on_unsupported_routes(
-    client: openai.AsyncOpenAI, prompt_embeds_b64: list[str], route: str
+@pytest.mark.parametrize(
+    "path, role, context",
+    [
+        ("/batch", "assistant", "on /v1/chat/completions/batch"),
+        ("/render", "assistant", "on /v1/chat/completions/render"),
+        ("", "user", "on non-assistant messages"),
+    ],
+)
+async def test_tool_argument_embeds_rejected(
+    client: openai.AsyncOpenAI,
+    prompt_embeds_b64: list[str],
+    path: str,
+    role: str,
+    context: str,
 ) -> None:
     call = {
         "id": "call_1",
@@ -395,18 +406,17 @@ async def test_tool_argument_embeds_rejected_on_unsupported_routes(
             "prompt_embeds": {"value": prompt_embeds_b64[0]},
         },
     }
-    messages = [{"role": "assistant", "tool_calls": [call]}]
-    path = f"/chat/completions/{route}"
+    messages = [{"role": role, "content": "Hello", "tool_calls": [call]}]
     with pytest.raises(
         BadRequestError,
-        match=f"Tool call argument embeddings are not supported on /v1{path}",
+        match=f"Tool call argument embeddings are not supported {context}",
     ):
         await client.post(
-            path,
+            f"/chat/completions{path}",
             cast_to=object,
             body={
                 "model": MODEL_NAME,
-                "messages": [messages] if route == "batch" else messages,
+                "messages": [messages] if path == "/batch" else messages,
             },
         )
 
