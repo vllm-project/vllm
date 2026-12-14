@@ -29,13 +29,14 @@ from vllm.models.nemotron_shortcut.nvidia.gdp_replay import (
 )
 from vllm.v1.worker.mamba_utils import PrefixCachePublish
 
+from .gdp_replay_reference import ReferenceTrackers
 from .utils import make_config, make_kv_cache_config, run_replay
 
 HEADS, NUM_BLOCKS = 2, 12
 
 
 def _bound_trackers(num_blocks: int, conv_rows: int) -> GdpReplayTrackers:
-    trackers = GdpReplayTrackers()
+    trackers = ReferenceTrackers()
     trackers.bind(torch.zeros(num_blocks, conv_rows, 4))
     return trackers
 
@@ -60,7 +61,7 @@ def _publishing_step():
     of 16 tokens; a row's request is `idx_mapping[row]`. Per row: live block,
     (base, hist_len, bank), tokens run, tokens kept, tokens computed after
     the step, and the step's live column."""
-    trackers = GdpReplayTrackers()
+    trackers = ReferenceTrackers()
     for layer in range(3):
         trackers.register(f"layer{layer}")
     trackers.bind(torch.zeros(40, 12, 4))
@@ -236,7 +237,7 @@ def test_a_rebind_that_keeps_the_pools_keeps_what_warmup_built():
     states keep their addresses, so the page metadata and the captured
     materialize launch stay, and serving builds neither again (a rebuild
     there copies to the device and captures a graph mid-step)."""
-    trackers = GdpReplayTrackers()
+    trackers = ReferenceTrackers()
     trackers.register("layer0")
     pool = [torch.zeros(40, 3), torch.zeros(40, 2, 4)]
     trackers.bind_pools(0, pool)
@@ -258,7 +259,7 @@ def _migrating_step(pools: bool = True):
     page per layer whose bytes name their block. Group B's blocks are group
     A's plus 20. Per batch row: group A's columns, and the request's column
     of the last step and of this one."""
-    trackers = GdpReplayTrackers()
+    trackers = ReferenceTrackers()
     for layer in range(3):
         trackers.register(f"layer{layer}")
     trackers.bind(torch.zeros(40, 12, 4))
@@ -325,7 +326,7 @@ def test_a_request_that_changes_blocks_takes_its_state_along():
 
 
 def test_every_gdp_layer_needs_a_kv_cache_group():
-    trackers = GdpReplayTrackers()
+    trackers = ReferenceTrackers()
     for layer in ("layer0", "layer1"):
         trackers.register(layer)
 
@@ -334,7 +335,7 @@ def test_every_gdp_layer_needs_a_kv_cache_group():
 
 
 def test_binding_sizes_the_trackers_and_keeps_captured_addresses():
-    trackers = GdpReplayTrackers()
+    trackers = ReferenceTrackers()
     trackers.bind(torch.zeros(NUM_BLOCKS, 8, 4))
     base = trackers.base
     assert base.numel() == NUM_BLOCKS and trackers.base_modulus == 8
@@ -352,7 +353,7 @@ def test_binding_sizes_the_trackers_and_keeps_captured_addresses():
 def test_a_copy_on_write_after_a_rebind_copies_the_cursors():
     from vllm.v1.worker.utils import copy_kv_cache_blocks_inplace
 
-    trackers = GdpReplayTrackers()
+    trackers = ReferenceTrackers()
     trackers.bind(torch.zeros(NUM_BLOCKS, 8, 4))
     # An extensible cache rebinds fewer blocks than the trackers hold; the
     # scheduler's block copies need tensors of exactly that many blocks.
@@ -528,7 +529,7 @@ def _mixer(
         config,
         cache_config=CacheConfig(use_replayssm=True),
         prefix=prefix,
-        gdp_replay_trackers=trackers,
+        gdp_replay_trackers=ReferenceTrackers() if trackers is None else trackers,
     )
     mixer.num_spec = num_spec
     mixer.replay_capture_sizes = []
@@ -606,7 +607,7 @@ def _bind(mixers: list[NemotronShortcutGDPMixer]) -> None:
 
 def _replay_group(num_spec: int):
     """Two GDP layers sharing the model's trackers."""
-    trackers = GdpReplayTrackers()
+    trackers = ReferenceTrackers()
     first, second = (
         _mixer(num_spec, f"model.layers.{i}.gdp_replay_{num_spec}", trackers, False)
         for i in (0, 1)
@@ -667,7 +668,7 @@ def test_the_cursors_live_at_the_first_groups_blocks():
 def test_every_planned_input_starts_16_byte_aligned(padded):
     """gdp_conv_replay rejects index, cursor and seed tensors that don't start
     on a 16-B boundary, at every padded batch size and in every group."""
-    trackers = GdpReplayTrackers()
+    trackers = ReferenceTrackers()
     for layer in range(3):
         trackers.register(f"layer{layer}")
     trackers.bind(torch.zeros(NUM_BLOCKS, 8, 4))
@@ -1177,7 +1178,7 @@ def test_one_plan_per_step_serves_every_group_and_layer(forward_context, monkeyp
     op = _install(_SeedRecordingOp(), monkeypatch)
     num_groups, num_layers, num_spec = 4, 10, 3
     tokens = num_spec + 1
-    trackers = GdpReplayTrackers()
+    trackers = ReferenceTrackers()
     mixers = [
         _mixer(num_spec, f"model.layers.{i}.gdp_replay_stack", trackers, False)
         for i in range(num_layers)

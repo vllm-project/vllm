@@ -36,6 +36,7 @@ from vllm.utils.torch_utils import set_default_torch_dtype
 from vllm.v1.attention.backends.utils import compute_causal_conv1d_metadata
 from vllm.v1.worker.mamba_utils import PrefixCachePublish
 
+from .gdp_replay_reference import ReferenceTrackers
 from .utils import make_config, make_kv_cache_config, run_replay
 
 pytestmark = pytest.mark.skipif(
@@ -499,7 +500,7 @@ def test_plan_and_commit_kernels_match_the_reference(num_groups, tokens, padded)
     generator = torch.Generator().manual_seed(tokens)
     num_layers, conv_rows, batch = 6, 12, min(padded, 3)
     num_blocks = 1 + num_groups * batch
-    kernel, reference = GdpReplayTrackers(), GdpReplayTrackers()
+    kernel, reference = GdpReplayTrackers(), ReferenceTrackers()
     for layer in range(num_layers):
         kernel.register(f"layer{layer}")
         reference.register(f"layer{layer}")
@@ -907,7 +908,7 @@ def _publish_case(seed: int, device: str):
     ids = torch.where(torch.rand(3, batch, cols, generator=generator) < 0.2, 0, full)
     ids[:, rows, live_col] = full[:, rows, live_col]
 
-    trackers = GdpReplayTrackers()
+    trackers = ReferenceTrackers() if device == "cpu" else GdpReplayTrackers()
     for layer in range(6):
         trackers.register(f"layer{layer}")
     trackers.bind(torch.zeros(num_blocks, conv_rows, 1, device=device))
@@ -1171,7 +1172,7 @@ def _migrate_case(seed: int, device: str):
     src_cols[request] = src_col.to(torch.int32)
     dst_cols[request] = dst_col.to(torch.int32)
 
-    trackers = GdpReplayTrackers()
+    trackers = ReferenceTrackers() if device == "cpu" else GdpReplayTrackers()
     for layer in range(6):
         trackers.register(f"layer{layer}")
     trackers.bind(torch.zeros(num_blocks, 12, 1, device=device))
