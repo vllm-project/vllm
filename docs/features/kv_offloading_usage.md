@@ -742,8 +742,9 @@ transparent huge pages for that mapping:
 
 The opt-in path calls `madvise(MADV_HUGEPAGE)` on the 2 MiB-aligned interior of
 the mapping and clears an inherited `PR_SET_THP_DISABLE` before pre-faulting.
-It does not reserve a HugeTLB pool. This works with the kernel's shmem THP mode
-`advise` or `always`; with `never`, the mapping stays on ordinary pages. Verify
+It does not reserve a HugeTLB pool. This is Linux-only and works with the
+kernel's shmem THP mode `advise` or `always`; with `never`, the mapping stays on
+ordinary pages. Verify
 the result in `/proc/<pid>/smaps` with a non-zero `ShmemPmdMapped` and
 `THPeligible: 1`.
 

@@ -1763,6 +1763,28 @@ def test_parse_use_thp_rejects_unknown_backend():
         region_module.parse_use_thp({"cpu_memory_backend": "hugetlbfs"})
 
 
+def test_parse_use_thp_rejects_non_linux(monkeypatch):
+    monkeypatch.setattr(region_module.sys, "platform", "darwin")
+    with pytest.raises(ValueError, match="only supported on Linux"):
+        region_module.parse_use_thp({"cpu_memory_backend": "thp"})
+
+
+def test_enable_thp_restores_process_flag_on_madvise_failure(monkeypatch):
+    restored = []
+    monkeypatch.setattr(region_module, "_MADV_HUGEPAGE", -1)
+    monkeypatch.setattr(region_module, "_clear_process_thp_disable", lambda: True)
+    monkeypatch.setattr(
+        region_module, "_restore_process_thp_disable", lambda: restored.append(True)
+    )
+    mapping = mmap.mmap(-1, 2 << 20)
+    try:
+        with pytest.raises(RuntimeError, match="Could not request"):
+            region_module._enable_thp(mapping, 2 << 20)
+    finally:
+        mapping.close()
+    assert restored == [True]
+
+
 def test_region_requests_thp_when_enabled(iid, monkeypatch):
     calls = []
     monkeypatch.setattr(

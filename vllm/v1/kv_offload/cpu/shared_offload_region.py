@@ -7,6 +7,7 @@ import functools
 import mmap
 import os
 import shutil
+import sys
 import time
 from collections.abc import Callable, Iterator
 from ctypes import c_int, c_long, c_size_t, c_ulong, c_void_p
@@ -48,7 +49,7 @@ _NOOP_REGISTRAR: HostRegistrar = _NoopRegistrar()
 
 # MADV_POPULATE_WRITE was added in Linux 5.14 (value 23).
 _MADV_POPULATE_WRITE = getattr(mmap, "MADV_POPULATE_WRITE", 23)
-_MADV_HUGEPAGE = getattr(mmap, "MADV_HUGEPAGE", 14)
+_MADV_HUGEPAGE = getattr(mmap, "MADV_HUGEPAGE", None)
 _HUGEPAGE_SIZE = 2 << 20
 _MAP_FIXED = 0x10
 # Page-cache inserts are serialized per shm file, capping pre-faulting of one
@@ -71,6 +72,15 @@ def parse_use_thp(extra_config: dict[str, Any]) -> bool:
             f"Invalid cpu_memory_backend {value!r}; supported values are "
             f"{', '.join(repr(value) for value in _CPU_MEMORY_BACKENDS)}."
         )
+    if backend == "thp":
+        if not sys.platform.startswith("linux"):
+            raise ValueError(
+                "cpu_memory_backend='thp' is only supported on Linux"
+            )
+        if _MADV_HUGEPAGE is None:
+            raise ValueError(
+                "cpu_memory_backend='thp' requires mmap.MADV_HUGEPAGE support"
+            )
     return backend == "thp"
 
 
@@ -82,16 +92,16 @@ def _libc_prctl() -> Callable[..., int]:
     return prctl_fn
 
 
-def _clear_process_thp_disable() -> None:
+def _clear_process_thp_disable() -> bool:
     """Re-enable THP when the process inherited PR_SET_THP_DISABLE.
 
-    ``MADV_HUGEPAGE`` is ignored while THP is disabled process-wide.  Keep the
-    flag cleared for the lifetime of the process because deferred pre-faulting
-    (``prefault``) can run long after the region is constructed.
+    Returns True when this call changed the flag. The flag is kept cleared on
+    success because deferred pre-faulting (``prefault``) can run long after the
+    region is constructed.
     """
     prctl_fn = _libc_prctl()
     if prctl_fn(_PR_GET_THP_DISABLE, 0, 0, 0, 0) != 1:
-        return
+        return False
     if prctl_fn(_PR_SET_THP_DISABLE, 0, 0, 0, 0) != 0:
         err = ctypes.get_errno()
         raise OSError(err, "Failed to enable THP for the CPU offload region")
@@ -99,6 +109,16 @@ def _clear_process_thp_disable() -> None:
         "Re-enabled transparent huge pages for this process to back the "
         "opt-in CPU KV offload region"
     )
+    return True
+
+
+def _restore_process_thp_disable() -> None:
+    """Restore PR_SET_THP_DISABLE after a failed opt-in region setup."""
+    prctl_fn = _libc_prctl()
+    if prctl_fn(_PR_SET_THP_DISABLE, 1, 0, 0, 0) != 0:
+        logger.warning(
+            "Failed to restore PR_SET_THP_DISABLE after THP setup failure"
+        )
 
 
 def _thp_range(address: int, total_size: int) -> tuple[int, int]:
@@ -110,6 +130,11 @@ def _thp_range(address: int, total_size: int) -> tuple[int, int]:
 
 def _enable_thp(mmap_obj: mmap.mmap, total_size: int) -> tuple[int, int]:
     """Request THP for the aligned interior of a shared mmap."""
+    madvise_hugepage = _MADV_HUGEPAGE
+    if not sys.platform.startswith("linux") or madvise_hugepage is None:
+        raise RuntimeError(
+            "cpu_memory_backend='thp' requires Linux mmap.MADV_HUGEPAGE support"
+        )
     address = ctypes.addressof(ctypes.c_char.from_buffer(mmap_obj))
     start, length = _thp_range(address, total_size)
     if length <= 0:
@@ -117,10 +142,12 @@ def _enable_thp(mmap_obj: mmap.mmap, total_size: int) -> tuple[int, int]:
             "CPU KV offload region is smaller than 2 MiB; THP is not applicable"
         )
         return start, 0
-    _clear_process_thp_disable()
+    cleared_disable = _clear_process_thp_disable()
     try:
-        mmap_obj.madvise(_MADV_HUGEPAGE, start, length)
+        mmap_obj.madvise(madvise_hugepage, start, length)
     except OSError as e:
+        if cleared_disable:
+            _restore_process_thp_disable()
         raise RuntimeError(
             "Could not request transparent huge pages for the CPU KV offload "
             "region. Ensure the host kernel supports THP and that "
