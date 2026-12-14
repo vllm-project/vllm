@@ -58,6 +58,13 @@ class CopyStream(ABC):
         """Wait for work already queued on the device's compute stream."""
 
     @abstractmethod
+    def make_compute_wait(self) -> None:
+        """Make the device's compute stream wait for this transfer.
+
+        Legal only outside CUDA graph capture, like `wait_for_compute`.
+        """
+
+    @abstractmethod
     def wait_for(self, previous: "CopyStream") -> None:
         """Order this transfer after `previous` completes."""
 
@@ -100,8 +107,8 @@ class CopyStream(ABC):
         """
 
     @abstractmethod
-    def elapsed_seconds(self) -> float:
-        """Duration of a completed transfer.
+    def elapsed_seconds(self) -> float | None:
+        """Duration of a completed transfer, or None if it is not timed.
 
         Raises:
             RuntimeError: The transfer failed.

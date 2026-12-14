@@ -78,10 +78,12 @@ llm-multimodal = { git = "https://github.com/smg-project/smg", rev = "f23bf087be
 memchr = "2.8"
 memmap2 = "0.9"
 mimalloc = "0.1.52"
+mime = "0.3.17"
 minijinja = { version = "2.24", features = ["unstable_machinery", "json", "builtins", "loader", "loop_controls", "preserve_order", "fuel"] }
 minijinja-contrib = { version = "2.24", features = ["pycompat"] }
 native-tls-vendored = { package = "native-tls", version = "0.2.18", features = ["vendored"] }
 ndarray = { version = "0.17", features = ["serde"] }
+notify = "9"
 openssl = "0.10"
 parking_lot = "0.12.5"
 parquet = { version = "59.2.0", default-features = false, features = ["json", "snap", "zstd", "flate2", "flate2-rust_backend", "lz4", "brotli"] }
