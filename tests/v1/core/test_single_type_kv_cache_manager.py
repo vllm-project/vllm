@@ -223,13 +223,19 @@ def test_mamba_checkpoint_admission_matches_allocation(
 
     admission_estimate = estimate(prompt_tokens, computed_tokens, True)
     allocation_estimate = estimate(prompt_tokens, computed_tokens, False)
-    assert request_id in manager._checkpoints
 
     free_before = pool.get_num_free_blocks()
     manager.allocate_new_blocks(request_id, prompt_tokens, prompt_tokens)
+    ckpt = manager.prepare_prefill_checkpoint(
+        None,
+        computed_tokens,
+        prompt_tokens,
+    )
     allocated = free_before - pool.get_num_free_blocks()
 
     assert admission_estimate == allocation_estimate == allocated
+    assert ckpt is not None
+    pool.free_blocks([ckpt[1]])
 
 
 @pytest.mark.parametrize("num_speculative_blocks", [1, 2, 3])
@@ -270,27 +276,32 @@ def test_mamba_checkpoint_hash_maps_only_to_checkpoint_block(
         estimate = manager.get_num_blocks_to_allocate("r", end, [], start, start, end)
         free_before = pool.get_num_free_blocks()
         manager.allocate_new_blocks("r", end, end)
-        assert free_before - pool.get_num_free_blocks() == estimate
+        ckpt = manager.prepare_prefill_checkpoint(request, start, end)
         manager.cache_blocks(
             request,
             end,
             retention_interval=retention_interval,
             replay_boundaries=(5 * block_size,),
         )
+        assert free_before - pool.get_num_free_blocks() == estimate
         request.num_computed_tokens = end
+        return ckpt
 
-    step(0, first_chunk_blocks * block_size)
+    first_ckpt = step(0, first_chunk_blocks * block_size)
+    if first_ckpt is not None:
+        pool.free_blocks([first_ckpt[1]])
     speculative_blocks = manager.req_to_blocks["r"][-num_speculative_blocks:]
     manager.new_step_starts()
-    step(first_chunk_blocks * block_size, prompt_tokens)
+    ckpt = step(first_chunk_blocks * block_size, prompt_tokens)
 
-    checkpoint_position, checkpoint_idx = manager._checkpoints["r"]
-    checkpoint_block = manager.req_to_blocks["r"][checkpoint_idx]
-    assert all(
-        b.block_hash is None or b is checkpoint_block for b in speculative_blocks
-    )
+    assert ckpt is not None
+    offset, checkpoint_block = ckpt
+    checkpoint_position = first_chunk_blocks * block_size + offset
+    assert checkpoint_block not in manager.req_to_blocks["r"]
+    assert all(b.block_hash is None for b in speculative_blocks)
     block_hash = request.block_hashes[checkpoint_position // block_size - 1]
     assert pool.get_cached_block(block_hash, [0]) == [checkpoint_block]
+    pool.free_blocks([checkpoint_block])
 
 
 def get_sliding_window_manager(
@@ -610,35 +621,36 @@ def test_dflash_window_chunk_after_load_backs_only_its_tail(
     assert num_free_blocks - block_pool.get_num_free_blocks() == num_blocks
 
 
-def new_inkling_sconv_layer():
+def new_inkling_sconv_layer(drafts=0):
     # Inkling's conv state: a 4-token window over 8-token blocks.
     return InklingSconvTailManager.layer_config(
         AttentionSpec(block_size=8, num_kv_heads=1, head_size=1, dtype=torch.float32),
         sliding_window=4,
         max_in_flight_steps=2,
+        num_speculative_tokens=drafts,
+        num_lookahead_tokens=drafts,
     )
 
 
-def test_inkling_sconv_admission_ignores_in_flight_tokens():
+@pytest.mark.parametrize(("drafts", "expected"), [(0, 9), (7, 18)])
+def test_inkling_sconv_admission_ignores_in_flight_tokens(drafts, expected):
     """Plain sliding window reserves window + in-flight tokens of conv state per
     request; the tail manager holds three tails and three boundary blocks."""
-    config = new_inkling_sconv_layer().manager_config
+    config = new_inkling_sconv_layer(drafts).manager_config
     for max_in_flight_tokens in (512, 4096, 32768):
         assert (
             InklingSconvTailManager.max_admission_blocks(
                 config, 8, max_in_flight_tokens, 1 << 20
             )
-            == 9
+            == expected
         )
     plain = SlidingWindowManager.config(sliding_window=4)
     assert SlidingWindowManager.max_admission_blocks(plain, 8, 32768, 1 << 20) == 4098
 
 
-def test_inkling_sconv_backs_step_reads_and_next_turn_boundary():
-    """A chunked prefill backs exactly the blocks later steps read and the block
-    a next-turn prefix hit at `floor(prompt / 64) * 64` resumes from."""
+def new_inkling_sconv_manager():
     layer = new_inkling_sconv_layer()
-    manager = layer.manager_cls(
+    return layer.manager_cls(
         new_kv_cache_group(["layer"], layer),
         block_pool=BlockPool(
             num_gpu_blocks=256, enable_caching=True, hash_block_size=8
@@ -649,6 +661,47 @@ def test_inkling_sconv_backs_step_reads_and_next_turn_boundary():
         max_admission_blocks_per_request=9,
         retention_interval=0,
     )
+
+
+def test_inkling_sconv_defers_same_step_hit_even_with_admission_cap():
+    """A second request cannot read conv inputs still being written this step."""
+    manager = new_inkling_sconv_manager()
+    pool = manager.block_pool
+    free = pool.get_num_free_blocks()
+    init_none_hash(sha256)
+    request = Request(
+        request_id="first",
+        prompt_token_ids=list(range(69)),
+        sampling_params=SamplingParams(max_tokens=1),
+        pooling_params=None,
+        block_hasher=get_request_block_hasher(8, sha256),
+    )
+    manager.remove_skipped_blocks("first", 0, num_prompt_tokens=69)
+    manager.allocate_new_blocks("first", 69, 69)
+    manager.cache_blocks(request, 69, retention_interval=0, replay_boundaries=[68, 69])
+    hit = manager.req_to_blocks["first"][:8]
+    assert not hit[-1].is_null
+    manager.remove_skipped_blocks("next", 0, num_prompt_tokens=69)
+
+    def required():
+        return manager.get_num_blocks_to_allocate(
+            "next", 69, hit, 64, 64, 69, apply_admission_cap=True
+        )
+
+    assert manager.defers_hit(hit)
+    assert required() > pool.get_num_free_blocks()
+    manager.new_step_starts()
+    assert not manager.defers_hit(hit)
+    assert required() == 1
+    manager.free("next")
+    manager.free("first")
+    assert pool.get_num_free_blocks() == free
+
+
+def test_inkling_sconv_backs_step_reads_and_next_turn_boundary():
+    """A chunked prefill backs exactly the blocks later steps read and the block
+    a next-turn prefix hit at `floor(prompt / 64) * 64` resumes from."""
+    manager = new_inkling_sconv_manager()
     num_prompt_tokens, chunk, backed = 1000, 256, set()
     for start in range(0, num_prompt_tokens, chunk):
         end = min(start + chunk, num_prompt_tokens)

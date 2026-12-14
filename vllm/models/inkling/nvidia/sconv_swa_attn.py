@@ -67,6 +67,11 @@ class InklingSconvTailManager(DFlashSlidingWindowManager):
     `cache_blocks`, so a junction inside a request's first chunk is not backed.
     """
 
+    @dataclass(frozen=True, slots=True)
+    class Params(DFlashSlidingWindowManager.Params):
+        # The conv kernel reads and writes different requests in one launch.
+        same_step_hits: bool = False
+
     # Resend and full-prompt replay boundaries plus one shared-prefix junction.
     NUM_BOUNDARIES: ClassVar[int] = 3
 
@@ -168,7 +173,8 @@ class InklingSconvTailManager(DFlashSlidingWindowManager):
             prefill_end=prefill_end,
         )
         boundary = self._boundary_blocks.get(request_id)
-        if not boundary:
+        # Don't cap the sliding-window manager's rejection of a same-step hit.
+        if not boundary or num_blocks > self.block_pool.num_gpu_blocks:
             return num_blocks
         # The base counts the tail only; add boundary blocks below it.
         start = len(self.req_to_blocks.get(request_id, ()))
@@ -375,9 +381,15 @@ class InklingConvState(nn.Module, AttentionLayerBase):
             dtype=self._dtype,
         )
         cache_config = vllm_config.cache_config
-        if self.tail_only and (
-            not cache_config.enable_prefix_caching
-            or cache_config.prefix_cache_retention_interval == 0
+        # A microbatch or a KV load can end inside a step, before its tail.
+        if (
+            self.tail_only
+            and not vllm_config.parallel_config.use_ubatching
+            and vllm_config.kv_transfer_config is None
+            and (
+                not cache_config.enable_prefix_caching
+                or cache_config.prefix_cache_retention_interval == 0
+            )
         ):
             return InklingSconvTailManager.layer_config(
                 spec,
@@ -386,6 +398,9 @@ class InklingConvState(nn.Module, AttentionLayerBase):
                 max_in_flight_steps=vllm_config.max_concurrent_batches,
                 num_lookahead_tokens=vllm_config.num_lookahead_tokens,
             )
+        # One launch writes the current tokens' conv inputs and reads the
+        # earlier ones (see `ops/sconv.py`): no hits on blocks other requests
+        # fill in the same step.
         return SlidingWindowManager.layer_config(
-            spec, sliding_window=self.sliding_window
+            spec, sliding_window=self.sliding_window, same_step_hits=False
         )

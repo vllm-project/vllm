@@ -15,7 +15,7 @@ use vllm_text::{Prompt, TruncationSide};
 use crate::routes::openai::utils::metrics::{PerRequestMetrics, StreamPerRequestMetrics};
 use crate::routes::openai::utils::types::{
     LogProbs, PromptLogprobs, StreamOptions, StreamResponseEnvelope, StringOrArray, Usage,
-    default_true, deserialize_request_top_k,
+    VllmXargs, default_true, deserialize_request_top_k,
 };
 
 /// The `prompt` of a completions request: one prompt, or a batch of prompts
@@ -147,7 +147,7 @@ pub struct CompletionRequest {
     pub stream_interval: Option<NonZeroU32>,
 
     /// Length penalty for beam search
-    pub length_penalty: Option<f32>,
+    pub length_penalty: Option<f64>,
 
     /// Specific token IDs to use as stop conditions
     pub stop_token_ids: Option<Vec<u32>>,
@@ -244,7 +244,7 @@ pub struct CompletionRequest {
 
     /// Additional request parameters with string or numeric values for custom
     /// extensions
-    pub vllm_xargs: Option<HashMap<String, Value>>,
+    pub vllm_xargs: Option<VllmXargs>,
 
     /// Additional fields
     #[serde(flatten)]
