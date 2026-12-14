@@ -21,6 +21,8 @@ pre-commit install
 VLLM_USE_PRECOMPILED=1 uv pip install -e . --torch-backend=auto
 ```
 
+For performance work (benchmarks, profiling, A/B comparisons), use Python 3.14.4+ or 3.13.13+, never 3.12 or older. Earlier versions map and unmap a frame-stack chunk on every call that crosses a chunk boundary ([python/cpython#142183](https://github.com/python/cpython/issues/142183)). Depending on stack depth, this can more than double host time on hot Python paths, so a measurement can move just because a code change shifted the stack. Check `.venv/bin/python --version` before measuring.
+
 For C/C++ or CUDA changes, follow the [incremental compilation workflow](incremental_build.md).
 
 ## Tests

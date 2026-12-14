@@ -18,8 +18,8 @@ import torch
 from vllm import envs
 from vllm.config import get_current_vllm_config
 from vllm.model_executor.kernels.linear import (
-    AiterPerTokenFp8ScaledMMLinearKernel,
-    RowWiseTorchFP8ScaledMMLinearKernel,
+    AiterPerTokenFp8LinearKernel,
+    RowWiseTorchFp8LinearKernel,
 )
 from vllm.model_executor.layers.fusion.quant_activation import (
     QuantizedActivation,
@@ -42,8 +42,8 @@ from vllm.platforms import current_platform
 _UNSUPPORTED_QUICK_REDUCE = ("INT4", "INT3")
 # Kernels that keep the `[N, K]` FP8 weight bytes the Ulysses prefill gathers.
 _PLAIN_LAYOUT_KERNELS = (
-    AiterPerTokenFp8ScaledMMLinearKernel,
-    RowWiseTorchFP8ScaledMMLinearKernel,
+    AiterPerTokenFp8LinearKernel,
+    RowWiseTorchFp8LinearKernel,
 )
 
 
