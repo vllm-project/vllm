@@ -503,7 +503,7 @@ class PromptCacheOptionsParam(PromptCacheOptions):
 class ResponsesRequest(OpenAIBaseModel):
     # Ordered by official OpenAI API documentation
     # https://platform.openai.com/docs/api-reference/responses/create
-    background: bool | None = False
+    background: bool = False
     include: (
         list[
             Literal[
@@ -548,7 +548,7 @@ class ResponsesRequest(OpenAIBaseModel):
     top_p: float | None = None
     top_k: int | None = Field(None, le=_INT64_MAX)
     min_p: float | None = None
-    truncation: Literal["auto", "disabled"] | None = "disabled"
+    truncation: Literal["auto", "disabled"] = "disabled"
     user: str | None = None
     skip_special_tokens: bool | None = None
     spaces_between_special_tokens: bool = True
@@ -727,6 +727,19 @@ class ResponsesRequest(OpenAIBaseModel):
         ),
     )
     # --8<-- [end:responses-extra-params]
+
+    @field_validator("background", mode="before")
+    @classmethod
+    def _normalize_background(cls, value: object) -> object:
+        # An explicit null means "use the default", as in the OpenAI API.
+        return False if value is None else value
+
+    @field_validator("truncation", mode="before")
+    @classmethod
+    def _normalize_truncation(cls, value: object) -> object:
+        # An explicit null means "use the default" ("disabled"), so that
+        # execution and the echoed response agree on the effective value.
+        return "disabled" if value is None else value
 
     @field_validator("prompt_cache_retention", mode="before")
     @classmethod
@@ -1406,9 +1419,7 @@ class ResponsesResponse(OpenAIBaseModel):
             # The declared tools, without the ones only tool search loaded.
             tools=request.template_tools(),
             top_p=sampling_params.top_p,
-            background=request.background
-            if request.background is not None
-            else ResponsesRequest.model_fields["background"].default,
+            background=request.background,
             max_output_tokens=sampling_params.max_tokens,
             max_tool_calls=request.max_tool_calls,
             previous_response_id=request.previous_response_id,
@@ -1428,9 +1439,7 @@ class ResponsesResponse(OpenAIBaseModel):
             status=status,
             text=request.text,
             top_logprobs=sampling_params.logprobs,
-            truncation=request.truncation
-            if request.truncation is not None
-            else ResponsesRequest.model_fields["truncation"].default,
+            truncation=request.truncation,
             user=request.user,
             usage=usage,
             metrics=metrics,

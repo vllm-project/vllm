@@ -19,6 +19,8 @@ from typing import (
     cast,
 )
 
+from PIL import Image
+
 from vllm.config import ModelConfig
 from vllm.exceptions import VLLMValidationError
 from vllm.inputs import MultiModalDataDict, MultiModalUUIDDict
@@ -33,7 +35,7 @@ from vllm.multimodal.inputs import (
     VisionChunkImage,
     VisionChunkVideo,
 )
-from vllm.multimodal.media.base import MediaDecodedBudget
+from vllm.multimodal.media.base import MediaDecodedBudget, MediaWithBytes
 from vllm.multimodal.processing import BaseMultiModalProcessor
 from vllm.transformers_utils.processor import get_video_processor_cls_name
 from vllm.utils import random_uuid
@@ -415,20 +417,33 @@ def _resolve_vision_chunk_items(
         vision_chunks_modality_order, vision_chunk_items
     ):
         if inner_modality == "image":
-            # Cast data to proper type for image
-            # Use .media (PIL.Image) directly to avoid redundant
-            # bytes→PIL conversion in media_processor
-            if hasattr(data, "media"):
-                image_data = data.media  # type: ignore[union-attr]
+            if isinstance(data, MediaWithBytes):
+                # Use .media (PIL.Image) directly to avoid redundant
+                # bytes->PIL conversion in media_processor.
+                data = data.media
+            if isinstance(data, Image.Image):
                 processed_chunks.append(
-                    VisionChunkImage(type="image", image=image_data, uuid=uuid)
+                    VisionChunkImage(type="image", image=data, uuid=uuid)
                 )
-            else:
+            elif data is None or isinstance(data, dict):
+                # None is a uuid-only reference to a cached item (the
+                # processor cache checks `data is None`); a dict is
+                # already a VisionChunk. Neither is a VisionChunkImage,
+                # so this cast only satisfies the list type.
                 processed_chunks.append(cast(VisionChunk, data))
+            else:
+                raise VLLMValidationError(
+                    f"Unsupported image data for vision_chunk: {type(data).__name__}",
+                    parameter="image",
+                )
         elif inner_modality == "video":
-            # For video, we may need to split into chunks
-            # if processor supports it
-            # For now, just wrap as a video chunk placeholder
+            # NOTE: no processor in tree implements split_video_chunks,
+            # so video data currently falls through to the casts below
+            # unwrapped (a (frames, metadata) tuple or None) instead of
+            # VisionChunkVideo dicts, and downstream vision_chunk
+            # handling that expects dicts will fail. Wrapping it here
+            # needs the model's chunking and per-chunk prompt format,
+            # which only the processor knows; do not guess them here.
             split_video_chunks = getattr(mm_processor, "split_video_chunks", None)
             if callable(split_video_chunks) and data is not None:
                 try:
