@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -139,37 +140,107 @@ def test_load_weights_preserves_runtime_bias_dtype() -> None:
     assert output.shape == (1, 3, 4)
 
 
+def _write_v2_checkpoint(path) -> None:
+    """A tiny version-2 checkpoint config, without dither."""
+    decoder = {
+        "hidden_size": 32,
+        "num_hidden_layers": 1,
+        "num_attention_heads": 1,
+        "num_key_value_heads": 1,
+        "head_dim": 32,
+        "intermediate_size": 64,
+        "hidden_act": "silu",
+        "rms_norm_eps": 1e-6,
+        "rope_parameters": {"rope_type": "default", "rope_theta": 10000.0},
+        "attention_bias": False,
+        "mlp_bias": False,
+        "max_position_embeddings": 64,
+        "encoder_hidden_size": 64,
+    }
+    encoder = {
+        "hidden_size": 64,
+        "num_hidden_layers": 2,
+        "num_attention_heads": 2,
+        "intermediate_size": 128,
+        "attention_bias": False,
+        "mlp_bias": True,
+        "rms_norm_eps": 1e-6,
+        "rope_parameters": {"rope_type": "default", "rope_theta": 10000.0},
+        "convolution_bias": True,
+        "conv_kernel_size": 3,
+        "subsampling_factor": 8,
+        "subsampling_conv_channels": 4,
+        "num_mel_bins": 128,
+        "attention_output_bias": True,
+        "feed_forward_residual_scale": 0.5,
+        "qk_norm": True,
+        "subsampling_act": "silu",
+    }
+    config = {
+        "architectures": ["CohereAsrV2ForConditionalGeneration"],
+        "model_type": "cohere_asr_v2",
+        "encoder_config": encoder,
+        "decoder_config": decoder,
+        "vocab_size": 64,
+        "tie_word_embeddings": True,
+        "is_encoder_decoder": True,
+        "pad_token_id": 2,
+        "bos_token_id": 4,
+        "eos_token_id": 3,
+        "decoder_start_token_id": 5,
+    }
+    processor = {
+        "feature_extractor": {
+            "feature_size": 128,
+            "sampling_rate": 16000,
+            "n_fft": 512,
+            "win_length": 400,
+            "hop_length": 160,
+            "preemphasis": 0.97,
+            "padding_value": 0.0,
+            "dither": 0.0,
+            "max_audio_clip_s": 35,
+        },
+        "prompt_template": ["<|startoftranscript|>"],
+        "prompt_slots": {},
+    }
+    for name, content in (("config", config), ("processor_config", processor)):
+        (path / f"{name}.json").write_text(json.dumps(content))
+
+
 @pytest.fixture
 def encoder_graph_options():
     return {"encoder_cudagraph_max_vision_items_per_batch": 4}
 
 
-@pytest.fixture
-def cohere_encoder_graph(tmp_path, dist_init, encoder_graph_options):
+@pytest.fixture(params=[1, 2], ids=["v1", "v2"])
+def cohere_encoder_graph(request, tmp_path, dist_init, encoder_graph_options):
     from transformers import CohereAsrConfig
 
     from vllm.utils.torch_utils import set_default_torch_dtype
     from vllm.v1.worker.encoder_cudagraph import EncoderCudaGraphManager
 
-    hf_config = CohereAsrConfig(
-        encoder_config={
-            "hidden_size": 32,
-            "intermediate_size": 64,
-            "num_hidden_layers": 2,
-            "num_attention_heads": 4,
-            "num_mel_bins": 8,
-            "subsampling_conv_channels": 4,
-            "conv_kernel_size": 3,
-        },
-        hidden_size=256,
-        num_hidden_layers=1,
-        num_attention_heads=4,
-        intermediate_size=512,
-        max_position_embeddings=64,
-        vocab_size=64,
-        architectures=["CohereAsrForConditionalGeneration"],
-    )
-    hf_config.save_pretrained(tmp_path)
+    if request.param == 1:
+        CohereAsrConfig(
+            encoder_config={
+                "hidden_size": 32,
+                "intermediate_size": 64,
+                "num_hidden_layers": 2,
+                "num_attention_heads": 4,
+                "num_mel_bins": 8,
+                "subsampling_conv_channels": 4,
+                "conv_kernel_size": 3,
+            },
+            hidden_size=256,
+            num_hidden_layers=1,
+            num_attention_heads=4,
+            intermediate_size=512,
+            max_position_embeddings=64,
+            vocab_size=64,
+            architectures=["CohereAsrForConditionalGeneration"],
+        ).save_pretrained(tmp_path)
+    else:
+        _write_v2_checkpoint(tmp_path)
 
     def legacy_config(config):
         config.encoder = {
@@ -217,7 +288,7 @@ def cohere_encoder_graph(tmp_path, dist_init, encoder_graph_options):
         skip_tokenizer_init=True,
         dtype="bfloat16",
         max_model_len=64,
-        hf_overrides=legacy_config,
+        hf_overrides=legacy_config if request.param == 1 else {},
     )
     config = VllmConfig(
         model_config=model_config,
@@ -241,6 +312,9 @@ def cohere_encoder_graph(tmp_path, dist_init, encoder_graph_options):
             model = CohereAsrForConditionalGeneration(  # ty: ignore[abstract-class-instantiation]
                 vllm_config=config
             )
+            # vLLM linear layers start uninitialized.
+            for param in model.parameters():
+                nn.init.normal_(param, std=0.1)
         model = model.cuda().eval()
         manager = EncoderCudaGraphManager(
             vllm_config=config,

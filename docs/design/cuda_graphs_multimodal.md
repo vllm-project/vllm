@@ -44,6 +44,7 @@ Audio encoders use the same manager and protocol:
 | Architecture | Models | Graph scope | Attention backends |
 | ------------ | ------ | ----------- | ------------------ |
 | `CohereAsrForConditionalGeneration` | `Cohere Transcribe` | Conformer encoder and projection | Any (the encoder computes attention in PyTorch) |
+| `CohereAsrV2ForConditionalGeneration` | `Cohere Transcribe 2.0` | Conformer encoder and projection | `FLASH_ATTN`, `TRITON_ATTN`, `TORCH_SDPA`, `ROCM_AITER_FA` |
 | `Qwen3ASRForConditionalGeneration` | `Qwen3-ASR` | Transformer layers and output projection | `FLASH_ATTN`, `TRITON_ATTN` |
 | `Qwen3OmniMoeThinkerForConditionalGeneration` | `Qwen3-Omni` (audio tower) | Transformer layers and output projection | `FLASH_ATTN`, `TRITON_ATTN` |
 
@@ -68,6 +69,8 @@ vllm serve CohereLabs/cohere-transcribe-03-2026 --trust-remote-code \
 This option is off by default. It captures the original Conformer encoder and encoder-to-decoder projection during startup, using the existing graph manager, memory profiling and pools. It preserves relative-position attention, weights, normalization and the audio frontend; no checkpoint conversion is required.
 
 Cohere uses a padded temporal layout. Graphs have separate batch and time axes: by default, batches of 1/2/4/8 and encoded time capacities of 64/128/192/256/320/384/448/512 frames. The existing `encoder_cudagraph_max_vision_items_per_batch` option also sets the maximum audio batch for this model. These axes use one aggregate token budget to avoid capturing redundant copies of the same padded layout. The manager groups audio by length into encoder microbatches before replay. Length metadata stays on the CPU for grouping; encoder lengths and selection indices use asynchronous host-to-device copies.
+
+The Cohere Transcribe 2.0 encoder (`CohereLabs/cohere-transcribe-2.0-vllm`) uses the same axes. Its eager layers run on the valid frames only, with lengths on the host; inside a graph they run on the whole padded batch with lengths on the device, each clip and its padding attending as two separate sequences, and the padding zeroed before the depthwise convolution.
 
 Inputs outside the captured axes or aggregate budget use the unchanged eager encoder. No request-time capture is needed. Outputs are cropped to each audio's true length and copied before another graph replay can overwrite them. Extra padding and graph buffers can increase memory and computation; startup profiling accounts for the graph allocation before reserving the KV cache. Full-context attention is required, and encoder graphs do not currently support Cohere LoRA. BF16 padding can change floating-point rounding and greedy token choices, so validate WER on the target workload.
 

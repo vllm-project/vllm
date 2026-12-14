@@ -2013,6 +2013,38 @@ class PackedFrames:
         return out.view(self.batch, self.time, *x.shape[1:])
 
 
+class GridFrames(PackedFrames):
+    """`PackedFrames` with device-side lengths, for CUDA graphs: the layers
+    run on all `batch * time` frames, each row attending as two sequences
+    (the clip, then its padding), and the padding is zeroed before the
+    depthwise convolution. The valid frames match `PackedFrames`."""
+
+    def __init__(self, lengths: torch.Tensor, max_length: int) -> None:
+        self.lengths = lengths
+        self.batch = lengths.numel()
+        self.time = max_length
+        steps = torch.arange(max_length, device=lengths.device)
+        self.padding = (steps >= lengths.unsqueeze(1)).unsqueeze(-1)
+        self.positions = steps.repeat(self.batch)
+        starts = torch.arange(self.batch, device=lengths.device) * max_length
+        bounds = torch.stack((starts, starts + lengths), 1).flatten()
+        self.cu_seqlens = F.pad(bounds, (0, 1), value=self.batch * max_length).to(
+            torch.int32
+        )
+        self.max_seqlen = torch.tensor(max_length, dtype=torch.int32)
+        self._rope = {}
+
+    def unpack_padded(self, x: torch.Tensor, left: int, right: int) -> torch.Tensor:
+        x = x.view(self.batch, self.time, -1).masked_fill(self.padding, 0.0)
+        return F.pad(x, (0, 0, left, right))
+
+    def pack(self, x: torch.Tensor) -> torch.Tensor:
+        return x.reshape(self.batch * self.time, *x.shape[2:])
+
+    def unpack(self, x: torch.Tensor) -> torch.Tensor:
+        return x.view(self.batch, self.time, *x.shape[1:])
+
+
 _ROPE_MHA_BACKENDS = (
     AttentionBackendEnum.FLASH_ATTN,
     AttentionBackendEnum.ROCM_AITER_FA,
@@ -2471,11 +2503,14 @@ class ConformerEncoder(nn.Module):
         packed_output: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """`length_cpu` is `length` on the host. With it, nothing here waits
-        for the device. `packed_output` (version 2 only) returns the valid
-        frames as `(n_valid, d)` and their host-side lengths instead of the
-        padded `(batch, d, time)` output and device-side lengths."""
-        if packed_output and self.arch_version != 2:
-            raise ValueError("packed_output requires the version-2 encoder.")
+        for the device; without it, the version-2 layers run on the padded
+        frames (see `GridFrames`). `packed_output` (version 2 only) returns
+        the valid frames as `(n_valid, d)` and their host-side lengths instead
+        of the padded `(batch, d, time)` output and device-side lengths."""
+        if packed_output and (self.arch_version != 2 or length_cpu is None):
+            raise ValueError(
+                "packed_output requires the version-2 encoder and length_cpu."
+            )
         if length is None:
             length = audio_signal.new_full(
                 (audio_signal.size(0),),
@@ -2503,16 +2538,17 @@ class ConformerEncoder(nn.Module):
         else:
             audio_signal, pos_emb = self.pos_enc(x=audio_signal, cache_len=0)
 
-        host_lengths: torch.Tensor | None = None
-        if length_cpu is not None:
-            host_lengths = self.pre_encode.output_lengths(length_cpu)
-        elif self.arch_version == 2:
-            host_lengths = length.cpu()
         frames = None
         layer_kwargs: dict[str, Any]
         if self.arch_version == 2:
-            assert host_lengths is not None
-            frames = PackedFrames(host_lengths, max_audio_length, audio_signal.device)
+            if length_cpu is None:
+                frames = GridFrames(length, max_audio_length)
+            else:
+                frames = PackedFrames(
+                    self.pre_encode.output_lengths(length_cpu),
+                    max_audio_length,
+                    audio_signal.device,
+                )
             audio_signal = frames.pack(audio_signal)
             layer_kwargs = {"frames": frames}
         else:
@@ -3487,21 +3523,16 @@ class CohereAsrForConditionalGeneration(
 
     def get_encoder_cudagraph_config(self) -> EncoderCudaGraphConfig:
         encoder = self.model.encoder
-        if (
-            self._encoder_graph_has_lora
-            or encoder.arch_version != 1
-            or encoder.att_context_size != [-1, -1]
-        ):
+        if self._encoder_graph_has_lora or encoder.att_context_size != [-1, -1]:
             raise ValueError(
-                "Cohere encoder graphs require the version-1 encoder with full "
-                "context and no LoRA"
+                "Cohere encoder graphs require an encoder with full context and no LoRA"
             )
         budgets = self._encoder_graph_config.encoder_cudagraph_token_budgets
         max_budget = max(budgets) if budgets else self._encoder_graph_max_tokens
         return EncoderCudaGraphConfig(
             modalities=["audio"],
             buffer_keys=["input_features", "length"],
-            out_hidden_size=self.config.transf_decoder["config_dict"]["hidden_size"],
+            out_hidden_size=self.model.decoder.hidden_size,
             padding_logics={"input_features": self._copy_encoder_graph_features},
             paths={"default": EncoderCudaGraphPathConfig(min_token_budget=max_budget)},
             capture_axes=(
@@ -3613,7 +3644,7 @@ class CohereAsrForConditionalGeneration(
             values={
                 "input_features": torch.zeros(
                     batch,
-                    self.config.encoder["feat_in"],
+                    self.model.encoder._feat_in,
                     frames,
                     device=device,
                     dtype=dtype,
