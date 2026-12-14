@@ -239,6 +239,8 @@ def record_transfers(manager: MagicMock, context: StepEndContext) -> StepResult:
 
 
 class MockOffloadingSpec(OffloadingSpec):
+    extra_config_keys = OffloadingSpec.extra_config_keys | {"async_init"}
+
     def __init__(self, config: OffloadingConfig):
         super().__init__(config)
         self.async_init = bool(self.extra_config.get("async_init", False))
