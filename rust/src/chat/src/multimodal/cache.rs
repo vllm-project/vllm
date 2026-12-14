@@ -4,7 +4,6 @@
 //! Prepare multimodal items using the SHM processor cache.
 
 use std::collections::{HashMap, hash_map::Entry};
-use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use itertools::izip;
@@ -12,9 +11,10 @@ use llm_multimodal::{Modality, PromptReplacement};
 #[cfg(test)]
 use vllm_engine_core_client::protocol::multimodal::MmKwargsItem;
 
+#[cfg(test)]
+use super::MmProcessorCache;
 use super::{
-    MmCacheItem, MmProcessorCache, MultimodalModelInfo, PreparedItem, PreparedMedia,
-    ResolvedPlaceholder,
+    MmCacheItem, MmCachePins, MultimodalModelInfo, PreparedItem, PreparedMedia, ResolvedPlaceholder,
 };
 use crate::error::Result;
 
@@ -25,8 +25,8 @@ impl MultimodalModelInfo {
     pub(super) fn mm_cache_for<'a>(
         &self,
         modality: Modality,
-        cache: Option<&'a MmProcessorCache>,
-    ) -> Option<&'a MmProcessorCache> {
+        cache: Option<&'a MmCachePins>,
+    ) -> Option<&'a MmCachePins> {
         let cache = cache?;
         if modality == Modality::Image
             && self.image.as_ref().is_some_and(|image| {
@@ -44,7 +44,7 @@ impl MultimodalModelInfo {
         modality: Modality,
         placeholder: &ResolvedPlaceholder,
         sources: Vec<(Source, String)>,
-        mm_cache: Option<&MmProcessorCache>,
+        mm_cache: Option<&MmCachePins>,
         compute: impl AsyncFnOnce(
             Vec<(Source, String)>,
         ) -> Result<(Vec<PromptReplacement>, Vec<PreparedItem>)>,
@@ -90,14 +90,12 @@ impl MultimodalModelInfo {
             for ((first, duplicates), replacement, mut item) in
                 izip!(positions, replacements, items)
             {
-                let occurrences = NonZeroUsize::MIN.saturating_add(duplicates.len());
                 let MmCacheItem { data, replacement } = cache.put_or_inline(
                     &item.mm_hash,
                     MmCacheItem {
                         data: item.data,
                         replacement: Arc::new(replacement),
                     },
-                    occurrences,
                 );
                 item.data = data;
                 for index in duplicates {
@@ -184,14 +182,13 @@ pub(super) mod tests {
 
     #[test]
     fn duplicate_put_preserves_cached_replacement_and_address() {
-        let cache = test_shm_cache();
+        let pins = test_shm_cache().pins();
         let MmCacheItem {
             data: sent,
             replacement,
-        } = cache.put_or_inline(
+        } = pins.put_or_inline(
             "uuid:uuid-1",
             entry(test_item(11), Arc::new(test_replacement())),
-            NonZeroUsize::MIN,
         );
         assert!(is_address_item(&sent));
 
@@ -201,10 +198,9 @@ pub(super) mod tests {
         let MmCacheItem {
             data: inline,
             replacement: inline_replacement,
-        } = cache.put_or_inline(
+        } = pins.put_or_inline(
             "uuid:uuid-1",
             entry(test_item(22), Arc::clone(&other_replacement)),
-            NonZeroUsize::MIN,
         );
         assert_eq!(inline, test_item(22));
         assert!(Arc::ptr_eq(&inline_replacement, &other_replacement));
@@ -212,7 +208,7 @@ pub(super) mod tests {
         let Some(MmCacheItem {
             data: hit,
             replacement: cached_replacement,
-        }) = cache.get_cached("uuid:uuid-1")
+        }) = pins.get_cached("uuid:uuid-1")
         else {
             panic!("uuid-1 should be cached");
         };
@@ -222,12 +218,11 @@ pub(super) mod tests {
 
     #[tokio::test]
     async fn cold_content_duplicates_share_one_result_in_request_order() {
-        let cache = test_shm_cache();
-        let hot = cache
+        let pins = test_shm_cache().pins();
+        let hot = pins
             .put_or_inline(
                 "content:hot",
                 entry(test_item(0), Arc::new(test_replacement())),
-                NonZeroUsize::MIN,
             )
             .data;
         let info = qwen3_vl_info();
@@ -243,7 +238,7 @@ pub(super) mod tests {
                 Modality::Image,
                 placeholder,
                 sources,
-                Some(&cache),
+                Some(&pins),
                 async |misses| {
                     assert_eq!(
                         misses.iter().map(|(i, _)| *i).collect::<Vec<_>>(),
@@ -289,7 +284,7 @@ pub(super) mod tests {
             .unwrap(),
         );
         shm.set_n_readers(1);
-        let prepare = async |cache: Option<&MmProcessorCache>| {
+        let prepare = async |cache: Option<&MmCachePins>| {
             let media = MediaContentPart::ImageUrl {
                 max_long_side_pixel: None,
                 url: format!("data:image/png;base64,{TEST_PNG_BASE64}").into(),
@@ -309,7 +304,7 @@ pub(super) mod tests {
                 .unwrap();
             (tokens, features)
         };
-        assert_eq!(prepare(Some(&shm)).await, prepare(None).await);
+        assert_eq!(prepare(Some(&shm.pins())).await, prepare(None).await);
     }
 
     /// Both prepares fetch the image. The second one reuses the
@@ -333,7 +328,7 @@ pub(super) mod tests {
                     &mut tokens,
                     ModelDtype::Float32,
                     None,
-                    Some(&shm),
+                    Some(&shm.pins()),
                 )
                 .await
                 .unwrap()
@@ -387,7 +382,7 @@ pub(super) mod tests {
 
     fn seed(
         info: &MultimodalModelInfo,
-        cache: &MmProcessorCache,
+        cache: &Arc<MmProcessorCache>,
         key: &str,
         m: Modality,
     ) -> (MmKwargsItem, u32) {
@@ -399,7 +394,7 @@ pub(super) mod tests {
         };
         let ph = info.placeholder_token(m).unwrap();
         let repl = Arc::new(PromptReplacement::repeated(m, ph, tok as i32, 2));
-        let sent = cache.put_or_inline(key, entry(test_item(1), repl), NonZeroUsize::MIN).data;
+        let sent = cache.pins().put_or_inline(key, entry(test_item(1), repl)).data;
         assert!(is_address_item(&sent));
         (sent, tok)
     }
@@ -408,10 +403,11 @@ pub(super) mod tests {
         info: &MultimodalModelInfo,
         parts: Vec<MediaContentPart>,
         tokens: &[u32],
-        cache: Option<&MmProcessorCache>,
+        cache: Option<&Arc<MmProcessorCache>>,
     ) -> Result<MmFeatures> {
         let mut tokens = tokens.to_vec();
-        info.prepare_multimodal(parts, &mut tokens, ModelDtype::Float32, None, cache)
+        let pins = cache.map(|cache| cache.pins());
+        info.prepare_multimodal(parts, &mut tokens, ModelDtype::Float32, None, pins.as_ref())
             .await
     }
 
