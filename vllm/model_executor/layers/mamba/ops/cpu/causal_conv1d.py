@@ -22,15 +22,9 @@ _HAS_CPP_CONV = hasattr(torch.ops._C, "causal_conv1d_fwd_cpu") and (
 
 
 def _packed_conv_weight(weight: torch.Tensor) -> torch.Tensor:
-    # Cached on the weight tensor itself. `_version` changes on in-place
-    # updates such as a weight reload, which forces a repack; inference
-    # tensors have no version counter.
-    key = (weight.data_ptr(), None if weight.is_inference() else weight._version)
-    cached = getattr(weight, "_cpu_packed_conv_weight", None)
-    if cached is None or cached[0] != key:
-        cached = (key, ops.causal_conv1d_weight_pack(weight.contiguous()))
-        weight._cpu_packed_conv_weight = cached
-    return cached[1]
+    # Packed on every call (a few us): weight reloads write through `.data`,
+    # which a cache keyed on the tensor cannot see.
+    return ops.causal_conv1d_weight_pack(weight.contiguous())
 
 
 def _use_cpp_conv(
@@ -195,11 +189,15 @@ def causal_conv1d_fn_cpu_dispatch(
             weight=_packed_conv_weight(weight),
             bias=bias,
             conv_states=conv_states,
-            query_start_loc=query_start_loc.to(torch.int32),
+            query_start_loc=query_start_loc.to(torch.int32).contiguous(),
             cache_indices=(
-                None if cache_indices is None else cache_indices.to(torch.int32)
+                None
+                if cache_indices is None
+                else cache_indices.to(torch.int32).contiguous()
             ),
-            has_initial_state=has_initial_state,
+            has_initial_state=(
+                None if has_initial_state is None else has_initial_state.contiguous()
+            ),
             silu_activation=activation is not None,
             is_weight_packed=True,
             pad_slot_id=pad_slot_id,
@@ -251,7 +249,7 @@ def causal_conv1d_update_cpu_dispatch(
             weight=_packed_conv_weight(weight),
             bias=bias,
             silu_activation=activation is not None,
-            conv_state_indices=indices.to(torch.int32),
+            conv_state_indices=indices.to(torch.int32).contiguous(),
             is_weight_packed=True,
             pad_slot_id=null_slot,
         )

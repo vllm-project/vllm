@@ -62,10 +62,14 @@ def _count_calls(monkeypatch, name: str) -> list[int]:
 @requires_cpp_conv
 @pytest.mark.parametrize("seq_lens", [[1], [5, 37, 2], [64, 1, 130]])
 @pytest.mark.parametrize("has_bias", [False, True])
+@pytest.mark.parametrize("column_view_indices", [False, True])
 @torch.inference_mode()
-def test_conv_fn_dispatch_matches_reference(monkeypatch, seq_lens, has_bias):
+def test_conv_fn_dispatch_matches_reference(
+    monkeypatch, seq_lens, has_bias, column_view_indices
+):
     """The C++ prefill conv matches the torch reference for varlen batches with
-    and without prior state, and only touches the indexed slots."""
+    and without prior state, and only touches the indexed slots. With spec
+    decode the prefill slot indices are a strided column of the state table."""
     set_random_seed(0)
     num_tokens = sum(seq_lens)
     x = _projection(num_tokens, CONV_DIM)
@@ -75,6 +79,8 @@ def test_conv_fn_dispatch_matches_reference(monkeypatch, seq_lens, has_bias):
         [0, *torch.tensor(seq_lens).cumsum(0).tolist()], dtype=torch.int32
     )
     cache_indices = torch.tensor([6, 2, 4][: len(seq_lens)], dtype=torch.int32)
+    if column_view_indices:
+        cache_indices = torch.stack([cache_indices, cache_indices + 1], dim=1)[:, 0]
     has_initial_state = torch.tensor([True, False, True][: len(seq_lens)])
     state_ref = _sd_conv_state(NUM_SLOTS, CONV_DIM)
     state_cpp = state_ref.transpose(-1, -2).clone().transpose(-1, -2)
@@ -132,6 +138,31 @@ def test_conv_update_dispatch_matches_reference(monkeypatch, batch, has_bias):
         torch.testing.assert_close(out_cpp, out_ref, atol=2e-2, rtol=2e-2)
         torch.testing.assert_close(state_cpp, state_ref, atol=0, rtol=0)
     assert calls[0] == 3
+
+
+@requires_cpp_conv
+@torch.inference_mode()
+def test_conv_update_dispatch_sees_reloaded_weight():
+    """A weight reload writes through `.data` in place; the next call must use
+    the new weight, not a previously packed copy."""
+    set_random_seed(0)
+    weight = torch.randn(CONV_DIM, WIDTH, dtype=torch.bfloat16)
+    indices = torch.tensor([[5], [1]], dtype=torch.int32)
+    state = _sd_conv_state(NUM_SLOTS, CONV_DIM)
+    x = _projection(2, CONV_DIM)
+    cpu_conv.causal_conv1d_update_cpu_dispatch(
+        x, state.clone(), weight, None, "silu", conv_state_indices=indices
+    )
+
+    weight.data.copy_(torch.randn(CONV_DIM, WIDTH, dtype=torch.bfloat16))
+    out_ref = cpu_conv.causal_conv1d_update_cpu(
+        x, state.clone(), weight, None, "silu", conv_state_indices=indices
+    )
+    out_cpp = cpu_conv.causal_conv1d_update_cpu_dispatch(
+        x, state.clone(), weight, None, "silu", conv_state_indices=indices
+    )
+
+    torch.testing.assert_close(out_cpp, out_ref, atol=2e-2, rtol=2e-2)
 
 
 @requires_cpp_conv
