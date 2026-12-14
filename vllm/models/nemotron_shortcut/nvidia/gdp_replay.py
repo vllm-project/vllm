@@ -224,7 +224,7 @@ def _commit_rows(
     modulus,
     FLUSH_MIN: tl.constexpr,
 ):
-    """`GdpReplayTrackers.commit` of batch `rows` right after sampling: row r
+    """`GdpReplayTrackers.commit_sampled` of batch `rows`: row r
     of the step's plan is batch row r (decoding rows come first), and kept
     max(num_sampled[r], 1) tokens. A block commits once: its prev_query_len
     is cleared. Returns which rows committed, their kept tokens and their
@@ -250,7 +250,7 @@ def _commit_rows(
 
 
 # The after-sampling kernels launch every step on the host's critical path:
-# each is compiled once (`GdpReplayTrackers._launcher`) and launched without
+# each is compiled once (`GdpReplayTrackers._launch_compiled`) and launched without
 # Triton's JIT dispatch, so no argument may specialize the compiled code.
 @triton.jit(
     do_not_specialize=[
