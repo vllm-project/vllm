@@ -19,7 +19,7 @@ use crate::routes::openai::utils::types::{
 use itertools::Either;
 use serde::de::{self, Deserializer};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
 use vllm_chat::AllowedToolsMode;
 
 /// Responses API `input` field: either a plain string (single user message)
@@ -208,34 +208,60 @@ pub enum ResponsesTool {
     /// Function tools grouped under a namespace. The model sees each one as
     /// `<namespace>__<name>`; see `tools.rs`.
     Namespace(NamespaceTool),
+    /// A tool search the client runs. The model sees it as a `tool_search`
+    /// function; see `tools.rs`.
+    ToolSearch(ToolSearchTool),
     /// A tool called with free-form text. The model sees it as a function
     /// with one string argument; see `tools.rs`.
     Custom(CustomTool),
     // Hosted tools. This frontend has no tool server to run them, so like
     // Python without `--tool-server` they are only echoed and the model never
     // sees them.
-    ApplyPatch(BuiltInTool),
-    CodeInterpreter(BuiltInTool),
-    Computer(BuiltInTool),
-    ComputerUsePreview(BuiltInTool),
-    FileSearch(BuiltInTool),
-    ImageGeneration(BuiltInTool),
-    LocalShell(BuiltInTool),
-    Mcp(BuiltInTool),
-    ProgrammaticToolCalling(BuiltInTool),
-    Shell(BuiltInTool),
-    WebSearch(BuiltInTool),
+    ApplyPatch(HostedTool),
+    CodeInterpreter(HostedTool),
+    Computer(HostedTool),
+    ComputerUsePreview(HostedTool),
+    FileSearch(HostedTool),
+    ImageGeneration(HostedTool),
+    LocalShell(HostedTool),
+    Mcp(HostedTool),
+    ProgrammaticToolCalling(HostedTool),
+    Shell(HostedTool),
+    WebSearch(HostedTool),
     #[serde(rename = "web_search_2025_08_26")]
-    WebSearch20250826(BuiltInTool),
-    WebSearchPreview(BuiltInTool),
+    WebSearch20250826(HostedTool),
+    WebSearchPreview(HostedTool),
     #[serde(rename = "web_search_preview_2025_03_11")]
-    WebSearchPreview20250311(BuiltInTool),
+    WebSearchPreview20250311(HostedTool),
+}
+
+/// Responses API `tool_search` tool: the model searches for tools to load,
+/// the client runs the search, and a `tool_search_output` input item returns
+/// the tools it found.
+#[serde_with::skip_serializing_none]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ToolSearchTool {
+    pub execution: ToolSearchExecution,
+    /// The description the model is shown, instead of the default one.
+    #[serde(default)]
+    pub description: Option<String>,
+    /// The JSON Schema of the search arguments, instead of the default one.
+    #[serde(default)]
+    pub parameters: Option<Map<String, Value>>,
+}
+
+/// Where a tool search runs. This frontend executes no tools, so only the
+/// client may run one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolSearchExecution {
+    Client,
 }
 
 /// The configuration of a hosted tool, echoed as sent.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(transparent)]
-pub struct BuiltInTool(pub serde_json::Map<String, Value>);
+pub struct HostedTool(pub serde_json::Map<String, Value>);
 
 /// Responses API `custom` tool.
 #[serde_with::skip_serializing_none]
@@ -285,7 +311,7 @@ pub enum NamespacedTool {
 ///
 /// Mirrors the chat-completions [`ToolChoice`](crate::routes::openai::utils::types::ToolChoice),
 /// except that object choices are flat: `{"type": "function", "name": ...}`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(untagged)]
 pub enum ResponseToolChoice {
     /// `none` / `auto` / `required`.
@@ -295,6 +321,25 @@ pub enum ResponseToolChoice {
     /// here, so like Python without a tool server the model gets no tool to
     /// call, and the choice is echoed as sent.
     Hosted(HostedToolReference),
+}
+
+impl<'de> Deserialize<'de> for ResponseToolChoice {
+    /// Dispatches on the JSON shape and `type`, so an invalid choice gets the
+    /// error of the form it was meant as.
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = Value::deserialize(deserializer)?;
+        let choice = if value.is_string() {
+            ToolChoiceValue::deserialize(value).map(Self::Value)
+        } else if matches!(
+            value.get("type").and_then(Value::as_str),
+            Some("function" | "custom" | "allowed_tools")
+        ) {
+            ResponseToolChoiceObject::deserialize(value).map(Self::Object)
+        } else {
+            HostedToolReference::deserialize(value).map(Self::Hosted)
+        };
+        choice.map_err(de::Error::custom)
+    }
 }
 
 /// Object form of [`ResponseToolChoice`].
@@ -451,10 +496,11 @@ pub struct ResponsesRequest {
 /// One typed input/output item of [`ResponsesInput::Items`].
 ///
 /// Variants cover the supported Responses API history surface: messages,
-/// function and custom tool calls and their outputs, and reasoning items,
-/// plus the `additional_tools` items that declare tools. Other item types
-/// (`mcp_call`, `tool_search_call`, ...) fail deserialization;
-/// `item_reference` is kept to report that it requires the response store.
+/// function, custom and tool search calls and their outputs, and
+/// reasoning items, plus the `additional_tools` items that declare tools.
+/// Other item types (`mcp_call`, ...) fail
+/// deserialization; `item_reference` is kept to report that it requires the
+/// response store.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", remote = "Self")]
 pub enum ResponseInputItem {
@@ -463,6 +509,8 @@ pub enum ResponseInputItem {
     Message(ResponseInputMessage),
     FunctionCall(ResponseInputFunctionCall),
     FunctionCallOutput(ResponseInputFunctionCallOutput),
+    ToolSearchCall(ResponseInputToolSearchCall),
+    ToolSearchOutput(ResponseInputToolSearchOutput),
     CustomToolCall(ResponseInputCustomToolCall),
     /// Shaped like a `function_call_output` item.
     CustomToolCallOutput(ResponseInputFunctionCallOutput),
@@ -604,6 +652,29 @@ pub struct ResponseInputFunctionCallOutput {
     pub status: Option<ResponseItemStatus>,
 }
 
+/// One `tool_search_call` input item (a tool search call in history).
+/// `execution` is not read, so a server-run search replays like a client one.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct ResponseInputToolSearchCall {
+    pub arguments: Value,
+    #[serde(default)]
+    pub call_id: Option<String>,
+    #[serde(default)]
+    pub id: Option<String>,
+}
+
+/// One `tool_search_output` input item (the tools a search loaded, in
+/// history). Its tools are deserialized like the top-level `tools`;
+/// `execution` is not read.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct ResponseInputToolSearchOutput {
+    pub tools: Vec<ResponsesTool>,
+    #[serde(default)]
+    pub call_id: Option<String>,
+    #[serde(default)]
+    pub id: Option<String>,
+}
+
 /// One `additional_tools` input item. Its tools are deserialized like the
 /// top-level `tools`; its `role` (always `developer`) is not read.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -728,13 +799,24 @@ pub enum ResponseOutputItem {
         #[serde(default)]
         status: Option<ResponseItemStatus>,
     },
+    /// A call of the `tool_search` tool, which the client runs.
+    ToolSearchCall {
+        id: String,
+        /// The call's arguments as JSON, or as text when they are not JSON.
+        arguments: Value,
+        call_id: String,
+        execution: ToolSearchExecution,
+        status: ResponseItemStatus,
+    },
 }
 
 impl ResponseOutputItem {
     /// Mark a truncated output item incomplete, matching Python.
     pub(super) fn mark_incomplete(&mut self) {
         match self {
-            Self::Message { status, .. } => *status = ResponseItemStatus::Incomplete,
+            Self::Message { status, .. } | Self::ToolSearchCall { status, .. } => {
+                *status = ResponseItemStatus::Incomplete
+            }
             Self::FunctionCall { status, .. } | Self::Reasoning { status, .. } => {
                 *status = Some(ResponseItemStatus::Incomplete)
             }
@@ -892,6 +974,37 @@ mod tests {
         assert_eq!(request.model.as_deref(), Some("test-model"));
     }
 
+    /// An invalid tool choice gets the error of the form it was meant as.
+    #[test]
+    fn tool_choice_errors_name_the_unknown_type() {
+        let error = |tool_choice: Value| {
+            serde_json::from_value::<ResponsesRequest>(json!({
+                "input": "hello",
+                "tool_choice": tool_choice,
+            }))
+            .unwrap_err()
+            .to_string()
+        };
+
+        let allowed_custom = error(json!({
+            "type": "allowed_tools",
+            "mode": "auto",
+            "tools": [{"type": "custom", "name": "grep"}]
+        }));
+        let custom = error(json!({"type": "custom"}));
+        let function = error(json!({"type": "function"}));
+        let value = error(json!("sometimes"));
+
+        let unknown_hosted = expect![[
+            r#"unknown variant `custom`, expected one of `apply_patch`, `code_interpreter`, `computer`, `computer_use`, `computer_use_preview`, `file_search`, `image_generation`, `local_shell`, `mcp`, `programmatic_tool_calling`, `shell`, `web_search`, `web_search_2025_08_26`, `web_search_preview`, `web_search_preview_2025_03_11`"#
+        ]];
+        unknown_hosted.assert_eq(&allowed_custom);
+        expect!["missing field `name`"].assert_eq(&custom);
+        expect!["missing field `name`"].assert_eq(&function);
+        expect!["unknown variant `sometimes`, expected one of `auto`, `required`, `none`"]
+            .assert_eq(&value);
+    }
+
     #[test]
     fn request_normalizes_top_k_disable_values() {
         for (top_k, expected) in [
@@ -957,7 +1070,7 @@ mod tests {
             (json!("oops"), "expected a sequence"),
             (
                 json!([{"type": "tool_search"}]),
-                "unknown variant `tool_search`",
+                "missing field `execution`",
             ),
         ] {
             let error = serde_json::from_value::<ResponsesRequest>(json!({
@@ -971,6 +1084,67 @@ mod tests {
             let report = error.to_report_string();
             assert!(report.contains(expected), "{report}");
         }
+    }
+
+    /// The tools of a `tool_search_output` item are validated like `tools`.
+    #[test]
+    fn tool_search_output_tools_are_validated_like_top_level_tools() {
+        for (tools, expected) in [
+            (json!("abc"), "expected a sequence"),
+            (json!([1, "a"]), "expected internally tagged enum"),
+            (
+                json!([{"type": "function", "parameters": {}}]),
+                "missing field `name`",
+            ),
+            (
+                json!([{"type": "unknown_tool"}]),
+                "unknown variant `unknown_tool`",
+            ),
+        ] {
+            let error = serde_json::from_value::<ResponsesRequest>(json!({
+                "input": [{"type": "tool_search_output", "tools": tools}],
+                "tools": [{"type": "tool_search", "execution": "client"}],
+            }))
+            .unwrap_err();
+
+            let report = error.to_report_string();
+            assert!(report.contains(expected), "{report}");
+        }
+    }
+
+    /// Tool search items need only their required fields.
+    #[test]
+    fn minimal_tool_search_items_deserialize() {
+        let request: ResponsesRequest = serde_json::from_value(json!({
+            "input": [
+                {"type": "tool_search_call", "arguments": {"query": "github"}},
+                {"type": "tool_search_output", "tools": []},
+            ],
+        }))
+        .unwrap();
+
+        let ResponsesInput::Items(items) = request.input else {
+            panic!("expected item list");
+        };
+        assert_eq!(
+            items,
+            [
+                ResponseInputItem::ToolSearchCall(ResponseInputToolSearchCall {
+                    arguments: json!({"query": "github"}),
+                    call_id: None,
+                    id: None,
+                }),
+                ResponseInputItem::ToolSearchOutput(ResponseInputToolSearchOutput {
+                    tools: vec![],
+                    call_id: None,
+                    id: None,
+                }),
+            ]
+        );
+        assert!(
+            serde_json::from_value::<ResponseInputItem>(json!({"type": "tool_search_call"}))
+                .is_err()
+        );
     }
 
     #[test]

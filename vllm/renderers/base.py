@@ -576,6 +576,7 @@ class BaseRenderer(ABC, Generic[_T]):
 
         return TokenizeParams(
             max_total_tokens=model_config.max_model_len,
+            max_output_tokens=None if model_config.runner_type == "generate" else 0,
             do_lower_case=encoder_config.get("do_lower_case", False),
             add_special_tokens=True,
         )
@@ -591,6 +592,7 @@ class BaseRenderer(ABC, Generic[_T]):
 
         return TokenizeParams(
             max_total_tokens=model_config.max_model_len,
+            max_output_tokens=None if model_config.runner_type == "generate" else 0,
             do_lower_case=encoder_config.get("do_lower_case", False),
             add_special_tokens=False,
         )
@@ -1185,6 +1187,9 @@ class BaseRenderer(ABC, Generic[_T]):
 
         with set_default_torch_num_threads():
             mm_inputs = mm_processor.apply(mm_processor_inputs, mm_timing_ctx)
+
+        if skip_mm_cache:
+            mm_inputs["skip_mm_cache"] = True
 
         self.update_mm_cache_stats()
 
