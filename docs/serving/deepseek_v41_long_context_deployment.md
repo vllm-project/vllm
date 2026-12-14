@@ -1,53 +1,61 @@
 # DeepSeek-V4.1-Flash Long-Context & High-Concurrency Deployment Guide
 
-This guide documents production deployment recipes for serving **DeepSeek-V4.1-Flash** (`256K` to `512K` context length, up to `200+` concurrent sessions with tens-of-milliseconds cached TTFT) on multi-switch PCIe GPU clusters (for example, 8x 72 GiB Blackwell `SM120` PCIe Gen5 nodes interconnected via dual-port RoCEv2 RDMA without NVLink).
+This guide documents empirically validated production deployment recipes for serving **DeepSeek-V4.1-Flash** (`256K` to `512K` context length, up to `200+` concurrent sessions) on multi-switch PCIe GPU clusters without NVLink (for example, `4 x (8 x 72 GiB Blackwell SM120 PCIe Gen5)` nodes interconnected via dual-port RoCEv2 RDMA).
 
 ---
 
-## 1. Hardware & Workload Bottleneck Overview
+## 1. Hardware & Workload Bottleneck Analysis
 
 On 8-GPU PCIe Gen5 servers arranged across 4 PCIe switches and dual CPU NUMA sockets (no NVLink):
 
-1. **Intra-Node PCIe Collectives on Long Prefills**: Under standard `TP8`, chunked prefill activations (`56 MiB` to `112 MiB` BF16) traverse cross-NUMA host shared memory (`SHM`), causing default NCCL heuristics to fall back to `RING_LL` (50% flag overhead, `< 24 GB/s` bus bandwidth, accounting for `42%-48%` of `256K` cold prefill latency).
-2. **KV Cache Capacity & Mixed-Workload Head-of-Line Blocking**: Replicating attention states across `TP8` limits per-node FP8 KV capacity (`~4.8M` tokens) and stalls incoming `4K` interactive requests behind in-flight `256K` chunked prefills.
-3. **Multi-Turn / Shared-Document `200 x 256K` Concurrency**: Achieving tens-of-milliseconds (`15-60 ms`) TTFT at `200` concurrent `256K` sessions requires:
-   - Enabling **Automatic Prefix Caching (`--enable-prefix-caching`)** via `HybridKVCacheCoordinator` (which natively skips 1-block `CircularBufferSpec` compressor scratch buffers while caching `4:1` compressed MLA KV, SWA KV, and DSA Indexer K blocks);
-   - Enabling `--enable-prefix-caching` on **both** NIXL `kv_producer` (Prefill) and `kv_consumer` (Decode) so `NixlPullConnectorScheduler` transfers **only uncached suffix blocks** (`count = actual - num_computed_tokens`, `< 2 ms` over RoCEv2) while deduplicating shared `256K` prefix blocks in Decode HBM;
-   - Raising `--max-num-seqs` to `256` and using **Learned Prefix-Affinity Routing** at the gateway.
+1. **Intra-Node PCIe Collectives on Long Prefills**: Under standard `TP8`, chunked prefill activations (`56 MiB` to `112 MiB` BF16) traverse cross-NUMA host shared memory (`SHM`), capping 8-GPU `AllReduce` bus bandwidth at `~22.7 GB/s` (`42%-48%` of cold `256K` prefill latency).
+2. **KV Cache Replication & Mixed-Workload Head-of-Line Blocking**: Replicating attention KV states across `TP8` limits per-node FP8 KV capacity (`~4.8M` tokens/node) and stalls incoming `4K` interactive requests behind in-flight `256K` chunked prefills.
+3. **`200 x 256K` Concurrent Shared-Context Sessions**: Supporting `200` concurrent `256K` sessions (`> 52M` logical context tokens) without Decode HBM exhaustion or multi-minute queuing requires:
+   - **Dual-Ended Automatic Prefix Caching (`--enable-prefix-caching`)** across both NIXL `kv_producer` (Prefill) and `kv_consumer` (Decode). `HybridKVCacheCoordinator` natively skips 1-block `CircularBufferSpec` compressor scratch buffers while caching `4:1` compressed MLA KV, Sliding Window Attention (`SWA`) KV, and DSA Indexer K blocks. On Decode, `NixlPullConnectorScheduler` pulls **only uncached delta blocks** (`count = actual - num_computed_tokens`) and deduplicates shared `256K` prefix blocks in Decode HBM (`~338K` physical tokens for `200` concurrent `256K` users = `16.4%` of a `2.06M`-token Decode KV pool).
+   - Raising `--max-num-seqs` from `64` to `256`.
+   - **Prefix-Affinity Disaggregated Routing** with zero-downtime config hot-reload (`examples/disaggregated/disaggregated_serving/prefix_affinity_pd_router.py`).
 
 ---
 
-## 2. Recommended Parallelism & DeepInfer-Aligned Engine Flags
+## 2. Recommended Engine Configuration & Empirical Pitfalls
 
-| Subsystem | Recommended Configuration | Rationale |
+| Subsystem | Recommended Configuration | Empirical Rationale |
 | :--- | :--- | :--- |
-| **Parallelism Layout (Prefill / Standalone)** | `--tensor-parallel-size 4 --data-parallel-size 2 --data-parallel-size-local 2 --enable-expert-parallel` | Keeps `TP4` Sequence-Parallel Attention within a single CPU NUMA domain while scaling MoE routed experts across all 8 GPUs (`EP8`). Increases `256K` cluster prefill throughput by **`+68%`**, expands per-node KV cache capacity **`2.1x`** (to `~10.15M` FP8 tokens/node), and cuts mixed `256K + 4K` short-request TTFT by **`18.5x`**. |
-| **Conditional Memory (`Engram`)** | `--engram-config '{"cpu_offload": true, "embedding_across_dp": false}'` | Offloads deterministic $O(1)$ $N$-gram `Engram` tables to pinned host memory via PCIe Gen5 UVA, freeing `> 10 GiB/GPU` of HBM for long-context KV cache blocks. |
-| **Speculative Decoding (`DSpark`)** | `{"method": "dspark", "num_speculative_tokens": 5, "enable_adaptive_verification": true}` | Uses DeepSeek-V4.1's built-in semi-autoregressive `DSpark` drafter with confidence-scheduled adaptive verification to reduce large-batch decode verification overhead. |
-| **PCIe Gen5 Collective Stack** | `NCCL_PROTO=^LL`, `NCCL_SHM_USE_CUDA_MEMCPY=1`, `NCCL_P2P_LEVEL=PIX`, `VLLM_PCIE_BUTTERFLY_ENABLE=1` | Eliminates `RING_LL` 50% bandwidth loss (`LL128` for small syncs + DMA Copy Engine `Simple` for large buffers) and activates hierarchical 2-stage (`TP4`) / 3-stage (`TP8`) lossless BF16 PCIe butterfly collectives for payloads `>= 8 MiB`. |
-| **Prefix Caching & Batch Budget** | `--enable-prefix-caching --kv-cache-dtype fp8 --block-size 128 --max-num-seqs 256` | Unlocks tens-of-milliseconds warm `256K` TTFT and `200+` active sequences per node. Use `--max-num-batched-tokens 8192` per DP group on dedicated Prefill nodes (`4096` on co-located Standalone nodes). |
+| **Parallelism Layout (Prefill / Standalone)** | `--tensor-parallel-size 4 --data-parallel-size 2 --data-parallel-size-local 2 --enable-expert-parallel` | Confines `TP4` Sequence-Parallel Attention within a single CPU NUMA socket while scaling MoE routed experts across all 8 GPUs (`EP8`). Increases cold `256K` cluster throughput by **`+68.3%`**, expands per-node FP8 KV capacity **`2.1x`** (`~10.79M` tokens/node at `gpu_memory_utilization=0.92`), and accelerates mixed `256K + 4K` short-request TTFT by **`18.6x`**. |
+| **Parallelism Layout (Decode)** | `--tensor-parallel-size 8 --enable-expert-parallel` + `FULL_DECODE_ONLY` CUDA Graphs | Provides a single unified `2.06M`-token deduplicated FP8 KV pool across all 8 GPUs with low-latency CUDA-graphed decode (`[1, 6, 24, 48, 96, 192, 384, 768, 1200, 1536]`, where `6 = 1 + 5` `DSpark` draft tokens/request). |
+| **Conditional Memory (`Engram`)** | `--engram-config '{"cpu_offload": true, "embedding_across_dp": false}'` | Offloads deterministic $O(1)$ $N$-gram `Engram` tables to pinned host memory via PCIe Gen5 UVA, freeing `> 10 GiB/GPU` of HBM for long-context KV blocks. |
+| **Speculative Decoding (`DSpark`)** | `{"method": "dspark", "num_speculative_tokens": 5, "draft_sample_method": "probabilistic", "enable_adaptive_verification": false}` | Achieves `~5.50` accepted tokens/step (`90%` draft acceptance rate) in production. Keep `enable_adaptive_verification: false` whenever `--enforce-eager` is set (`VllmConfig` rejects adaptive verification when `cudagraph_mode=none`). |
+| **PCIe Collective Stack** | Default NCCL protocol; optional `VLLM_PCIE_BUTTERFLY_ENABLE=1` (`>= 8 MiB`) | Keep default NCCL protocol in production (see Pitfall 1 below). Optional `PcieButterflyCommunicator` reduces `56 MiB` 8-GPU BF16 `AllReduce` latency by `4.5%` via 3-stage `[1, 2, 4]` hierarchical pairwise reduction. |
+| **DP Coordinator Startup Timeout** | `--data-parallel-coordinator-startup-timeout-seconds 600` | Prevents `DPCoordinator` ZMQ handshake timeouts (`default 120s`) when spawning `DP >= 2` worker trees over shared network filesystems (NFS) or co-located hosts. |
+
+### Production Pitfalls Verified Empirically
+
+> **Warning -- Do NOT force `NCCL_PROTO=^LL` or `Simple` with `NCCL_SHM_USE_CUDA_MEMCPY=1` on 8-GPU dual-NUMA `TP4+EP8` engines:**
+> 1. Forcing `NCCL_PROTO=^LL` (or `NCCL_PROTO=Simple`) together with `NCCL_SHM_USE_CUDA_MEMCPY=1` deadlocks vLLM 8-GPU multi-communicator (`TP4` + `DP2` + `EP8`) engine startup warmup on dual-NUMA PCIe topologies without NVLink.
+> 2. Combining `NCCL_SHM_USE_CUDA_MEMCPY=1` with `VLLM_PCIE_BUTTERFLY_ENABLE=1` causes DMA Copy Engine contention against Triton FP32 accumulation kernels, regressing `112 MiB` 8-GPU `AllReduce` bus bandwidth by `-21.3%` (`22.69 GB/s -> 17.83 GB/s`). Always use the default NCCL protocol settings.
+
+> **Note -- `DP=2` + Sliding Window Attention (`SWA`) Prefix-Cache Seeding:**
+> 1. Each `TP4 x DP2` Prefill node runs two independent `EngineCore` processes (`DP0` and `DP1`).
+> 2. Because `DeepSeek-V4.1-Flash` interleaves `SWA` layers with compressed `MLA` layers and `CacheConfig.prefix_cache_retention_interval` defaults to `0` (retaining `SWA` blocks only at the end replay boundary of completed prompts), shared `256K` documents serving `200` concurrent users with distinct trailing queries should either:
+>    - Pre-warm the pure shared document prefix twice (`c=2`, `max_tokens=1`) so both `DP0` and `DP1` on the affinity-selected Prefill node (plus the Decode node) cache the exact document boundary; or
+>    - Set `VLLM_PREFIX_CACHE_RETENTION_INTERVAL` to a positive multiple of `block_size` (e.g. `16384`) when sibling requests share un-seeded prefixes of arbitrary lengths; and
+>    - Supply `X-Session-Id` on multi-turn chat sessions so prefix-affinity routing pins follow-up turns consistently.
 
 ---
 
-## 3. Production Topology Recipes (4 x 8-GPU 72 GiB Nodes)
+## 3. Production Topology Recipes (`4 x 8-GPU 72 GiB` Nodes)
 
-### Recipe A: Full-Stack Prefix-Cached PD-Disaggregated (`3P1D` or `2P2D` via NIXL)
+### Recipe A: Full-Stack Prefix-Cached PD-Disaggregated (`3P1D` via NIXL/UCX)
 
-Recommended when strict isolation between heavy cold-document prefills and steady decode TPOT is required. Use `3P1D` for cold-prefill-heavy traffic or `2P2D` when `200`-user multi-turn decode concurrency dominates.
-
-#### Prefill Node (`kv_producer`, `TP4 x DP2 + EP8`)
+#### 1. Prefill Nodes (`node0..node2`, `kv_producer`, `TP4 x DP2 + EP8 + Dual-End APC + Seq256`)
 
 ```bash
 export VLLM_USE_V2_MODEL_RUNNER=1
-export NCCL_PROTO=^LL
-export NCCL_SHM_USE_CUDA_MEMCPY=1
-export NCCL_P2P_LEVEL=PIX
-export VLLM_PCIE_BUTTERFLY_ENABLE=1
-export VLLM_PCIE_BUTTERFLY_MIN_BYTES=8388608
-export VLLM_PCIE_BUTTERFLY_TP4_AG_RS=1
 export VLLM_HOST_IP=10.0.0.11
 export VLLM_NIXL_SIDE_CHANNEL_HOST=10.0.0.11
 export VLLM_NIXL_SIDE_CHANNEL_PORT=19000
+export UCX_TLS=rc,cuda_copy,cuda_ipc,sm,self
+export UCX_IB_GPU_DIRECT_RDMA=yes
 
 vllm serve deepseek-ai/DeepSeek-V4.1-Flash \
   --served-model-name DeepSeek-V4.1-Flash \
@@ -60,6 +68,7 @@ vllm serve deepseek-ai/DeepSeek-V4.1-Flash \
   --tensor-parallel-size 4 \
   --data-parallel-size 2 \
   --data-parallel-size-local 2 \
+  --data-parallel-coordinator-startup-timeout-seconds 600 \
   --enable-expert-parallel \
   --disable-custom-all-reduce \
   --engram-config '{"cpu_offload": true, "embedding_across_dp": false}' \
@@ -68,23 +77,21 @@ vllm serve deepseek-ai/DeepSeek-V4.1-Flash \
   --max-model-len 524288 \
   --enable-prefix-caching \
   --max-num-seqs 256 \
-  --max-num-batched-tokens 8192 \
-  --gpu-memory-utilization 0.90 \
-  --speculative-config '{"method": "dspark", "model": "deepseek-ai/DeepSeek-V4.1-Flash", "num_speculative_tokens": 5, "draft_sample_method": "probabilistic", "enable_adaptive_verification": true}' \
+  --max-num-batched-tokens 4096 \
+  --gpu-memory-utilization 0.92 \
+  --speculative-config '{"method": "dspark", "model": "deepseek-ai/DeepSeek-V4.1-Flash", "num_speculative_tokens": 5, "draft_sample_method": "probabilistic", "enable_adaptive_verification": false}' \
   --kv-transfer-config '{"kv_connector": "NixlConnector", "kv_role": "kv_producer", "kv_load_failure_policy": "fail", "kv_connector_extra_config": {"backends": ["UCX"], "kv_lease_duration": 120}}' \
   --enforce-eager
 ```
 
-#### Decode Node (`kv_consumer`, `TP8 + EP8` Unified Prefix Cache + CUDA Graphs)
+#### 2. Decode Node (`node3`, `kv_consumer`, `TP8 + EP8 + Unified Prefix Cache + CUDA Graphs`)
 
 ```bash
-export VLLM_USE_V2_MODEL_RUNNER=1
-export NCCL_PROTO=^LL
-export NCCL_SHM_USE_CUDA_MEMCPY=1
-export NCCL_P2P_LEVEL=PIX
 export VLLM_HOST_IP=10.0.0.14
 export VLLM_NIXL_SIDE_CHANNEL_HOST=10.0.0.14
 export VLLM_NIXL_SIDE_CHANNEL_PORT=19000
+export UCX_TLS=rc,cuda_copy,cuda_ipc,sm,self
+export UCX_IB_GPU_DIRECT_RDMA=yes
 
 vllm serve deepseek-ai/DeepSeek-V4.1-Flash \
   --served-model-name DeepSeek-V4.1-Flash \
@@ -105,18 +112,70 @@ vllm serve deepseek-ai/DeepSeek-V4.1-Flash \
   --max-num-seqs 256 \
   --max-num-batched-tokens 8192 \
   --gpu-memory-utilization 0.88 \
-  --speculative-config '{"method": "dspark", "model": "deepseek-ai/DeepSeek-V4.1-Flash", "num_speculative_tokens": 5, "draft_sample_method": "probabilistic", "enable_adaptive_verification": true}' \
+  --speculative-config '{"method": "dspark", "model": "deepseek-ai/DeepSeek-V4.1-Flash", "num_speculative_tokens": 5, "draft_sample_method": "probabilistic", "enable_adaptive_verification": false}' \
   --kv-transfer-config '{"kv_connector": "NixlConnector", "kv_role": "kv_consumer", "kv_load_failure_policy": "fail", "kv_connector_extra_config": {"backends": ["UCX"], "kv_lease_duration": 120}}' \
-  --compilation-config '{"mode": 0, "cudagraph_mode": "FULL_DECODE_ONLY", "cudagraph_capture_sizes": [1, 4, 8, 16, 24, 48, 96, 160, 256]}'
+  --compilation-config '{"mode": 0, "cudagraph_mode": "FULL_DECODE_ONLY", "cudagraph_capture_sizes": [1, 6, 24, 48, 96, 192, 384, 768, 1200, 1536]}'
+```
+
+#### 3. Prefix-Affinity & Zero-Downtime Hot-Reload Gateway (`prefix_affinity_pd_router.py`)
+
+Create `router_config.json`:
+
+```json
+{
+  "model": "DeepSeek-V4.1-Flash",
+  "mode": "pd",
+  "prefix_affinity": true,
+  "max_affinity_skew": 220,
+  "affinity_cache_size": 4096,
+  "request_timeout_s": 600,
+  "prefill_backends": [
+    {"id": "prefill-0", "base_url": "http://10.0.0.11:8100/v1"},
+    {"id": "prefill-1", "base_url": "http://10.0.0.12:8100/v1"},
+    {"id": "prefill-2", "base_url": "http://10.0.0.13:8100/v1"}
+  ],
+  "decode_backends": [
+    {"id": "decode-0", "base_url": "http://10.0.0.14:8100/v1"}
+  ]
+}
+```
+
+Start the gateway (modifying `router_config.json` atomically hot-reloads active backend pools in memory without restarting the gateway or dropping in-flight streams):
+
+```bash
+python examples/disaggregated/disaggregated_serving/prefix_affinity_pd_router.py \
+  --config router_config.json --host 0.0.0.0 --port 8000
 ```
 
 ---
 
 ### Recipe B: Co-Located Multi-Instance (`4 x (TP4 x DP2 + EP8)`) with Prefix-Affinity Routing
 
-Recommended when maximizing total cluster resident KV cache (`~40.6M` FP8 KV tokens across 4 nodes = `~155` distinct `256K` documents simultaneously in HBM) and eliminating inter-node KV transfer overhead for ultra-low (`~15-50 ms`) cached TTFT:
+When maximizing total cluster resident KV cache (`~43.1M` FP8 KV tokens across 4 nodes = `~165` distinct `256K` documents simultaneously in HBM) and eliminating inter-node KV transfer altogether:
 
-- Launch each node using the Prefill command above **without** `--kv-transfer-config` / `VLLM_NIXL_SIDE_CHANNEL_*` and with `--max-num-batched-tokens 4096`.
-- Configure the front-end router with **Learned Prefix-Affinity + Bounded-Load Overflow**:
-  - Route brand-new prefixes (hashed over the first `512` prompt token IDs or `X-Session-Id`) to the least-loaded instance and record `(prefix_hash -> instance_id)` in an LRU table;
-  - Route subsequent requests matching `prefix_hash` to the warm instance whenever `active_requests <= min_active + max_affinity_skew`.
+- Launch each node using the Prefill command above **without** `--kv-transfer-config` or `VLLM_NIXL_SIDE_CHANNEL_*`.
+- Set `"mode": "standalone"` and `"standalone_backends": [...]` in `router_config.json`.
+
+---
+
+## 4. Empirical Benchmark Summary (`4 x 8-GPU 72 GiB SM120 PCIe Gen5` Cluster)
+
+### A. Uncached (100% Cold) & Mixed Long/Short Workloads (`3P1D`: `TP4 x DP2 + EP8` vs Baseline `TP8`)
+
+| Workload | Baseline `3P1D` (`TP8`, No EP) | Optimized `3P1D` (`TP4 x DP2 + EP8 + Engram`) | Improvement |
+| :--- | :---: | :---: | :---: |
+| **`256K` Cold Concurrent Throughput (`c=6`)** | `18,808.6 tok/s` | **`31,654.1 tok/s`** | **`+68.3%`** |
+| **`256K` Cold Concurrent TTFT P95 (`c=6`)** | `83.03 s` | **`48.93 s`** | **`-41.1%`** |
+| **`32K` Cold Concurrent Throughput (`c=12`)** | `21,985.9 tok/s` | **`34,774.2 tok/s`** | **`+58.2%`** |
+| **Mixed `3 x 256K + 3 x 4K` Short `4K` TTFT P50** | `39.31 s` | **`2.11 s`** | **`18.6x` faster** |
+
+### B. Shared `255K` Prefix + Unique `256`-Token Query (`261,376` Tokens/Session, Dual-End APC + `Seq256`)
+
+| Concurrency (`261,376` Tokens/Req) | Decode KV Pull + 1st-Token P50 | Prefill Engine P50 | End-to-End Streaming HTTP TTFT P50 | Effective Context Throughput | Notes |
+| :--- | :---: | :---: | :---: | :---: | :--- |
+| **Cold `256K` Baseline (`APC` Off)** | `~360 ms` | `~41,200 ms` | `41,630 ms` | `6,206 tok/s` (`c=1`) | Decode KV pool saturates above `c=8` |
+| **`c=1` Exact `255K` Repeat** | **`30.8 ms`** (`min 27.8 ms`) | **`296.0 ms`** | **`722.3 ms`** | **`522,240 tok/s`** | `57.6x` end-to-end TTFT speedup |
+| **`c=1` Shared `255K` + New Query** | **`35.4 ms`** (`min 34.7 ms`) | **`314.1 ms`** | **`748.6 ms`** | **`236,964 tok/s`** | `55.6x` end-to-end TTFT speedup |
+| **`c=8` Concurrent `256K` Sessions** | **`70.4 ms`** | **`882.0 ms`** | **`1,677.5 ms`** | **`804,583 tok/s`** | `2.60 s` total wall time for 8 sessions |
+| **`c=50` Concurrent `256K` Sessions** | **`258.3 ms`** | **`2,427.3 ms`** | **`6,131.3 ms`** | **`1,240,817 tok/s`** | `10.32 s` total wall time for 50 sessions |
+| **`c=200` Concurrent `256K` Sessions** | **`926.8 ms`** (`min 30.6 ms`) | **`5,845.3 ms`** (`min 280.6 ms`) | **`19,876.6 ms`** | **`1,629,622 tok/s`** | `52.3M` context tokens in `31.8 s` (`16.4%` Decode KV usage, `86.6x` baseline throughput) |
