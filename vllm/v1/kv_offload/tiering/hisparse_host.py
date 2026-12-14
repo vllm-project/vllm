@@ -48,6 +48,7 @@ class HiSparseHostPrimary:
         self._reading: defaultdict[OffloadKey, list[KVCacheBlock]] = defaultdict(list)
         # Keys being restored; None until a block is allocated for them.
         self._restoring: dict[OffloadKey, KVCacheBlock | None] = {}
+        self._num_unallocated = 0
         # Restored blocks to publish at the step's end, by request and then
         # by block index within the request.
         self._restored: dict[str, tuple[Request, dict[int, KVCacheBlock]]] = {}
@@ -93,17 +94,22 @@ class HiSparseHostPrimary:
         """Claim ``key`` for a restore its block is allocated for later.
 
         Only a request's own lookups restore: publishing a block needs the
-        request's tokens for its KV events.
+        request's tokens for its KV events. A full pool refuses the restore,
+        so the request runs without it instead of waiting for space.
         """
         if req_context.get_state(Request) is None:
             return False
+        if self._num_unallocated >= self.block_pool.get_num_free_blocks():
+            return False
         assert key not in self._restoring
         self._restoring[key] = None
+        self._num_unallocated += 1
         return True
 
     def allocate_restores(self, keys: Sequence[OffloadKey]) -> np.ndarray | None:
         """Allocate blocks for reserved keys, or drop them all if the pool
         cannot hold them."""
+        self._num_unallocated -= len(keys)
         if len(keys) > self.block_pool.get_num_free_blocks():
             for key in keys:
                 del self._restoring[key]
@@ -163,6 +169,7 @@ class HiSparseHostPrimary:
             if block is not None:
                 self.block_pool.free_blocks([block])
         self._restoring.clear()
+        self._num_unallocated = 0
         for _, restored in self._restored.values():
             self.block_pool.free_blocks(restored.values())
         self._restored.clear()

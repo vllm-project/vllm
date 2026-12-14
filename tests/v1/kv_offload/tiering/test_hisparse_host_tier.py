@@ -213,15 +213,29 @@ def test_failed_restore_publishes_nothing():
 
 def test_restore_is_refused_when_the_host_pool_is_full():
     s = Setup()
-    pinned = s.pool.get_new_blocks(s.pool.get_num_free_blocks())
+    pinned = s.pool.get_new_blocks(s.pool.get_num_free_blocks() - 1)
+    keys = [s.source_key(0), s.source_key(1)]
+    s.tier.keys.update(keys)
+
+    assert [s.manager.lookup(key, s.req_context) for key in keys] == [
+        LookupResult.HIT_PENDING,
+        LookupResult.MISS,
+    ]
+    s.end_step()
+    assert [len(job.keys) for job in s.tier.loads] == [1]
+    s.pool.free_blocks(pinned)
+
+
+def test_restore_whose_blocks_are_taken_before_the_step_ends_is_dropped():
+    s = Setup()
     key = s.source_key(0)
     s.tier.keys.add(key)
 
-    s.manager.lookup(key, s.req_context)
+    assert s.manager.lookup(key, s.req_context) is LookupResult.HIT_PENDING
+    pinned = s.pool.get_new_blocks(s.pool.get_num_free_blocks())
     s.end_step()
 
     assert not s.tier.loads
-    s.tier.keys.clear()
     assert s.manager.lookup(key, s.req_context) is LookupResult.MISS
     s.pool.free_blocks(pinned)
 
