@@ -277,6 +277,12 @@ def get_hisparse_host_pool_bytes(vllm_config: VllmConfig) -> int:
     return int(host_pool_gib * 2**30)
 
 
+def _is_tp_replicated(spec: KVCacheSpec) -> bool:
+    """Whether every TP rank holds the same host rows of the source: MLA, or one
+    KV head with `max_tp_shards=1`."""
+    return isinstance(spec, MLAAttentionSpec) or spec.max_tp_shards == 1
+
+
 def _partition_hisparse_specs(
     specs: dict[str, KVCacheSpec],
 ) -> tuple[dict[str, AttentionSpec], dict[str, MLAAttentionSpec]]:
@@ -471,24 +477,25 @@ def create_hisparse_layout(
 ) -> HiSparseLayout:
     """Size the host pool for groups laid out by `get_hisparse_kv_cache_groups`."""
     (host_group,) = [group for group in groups if group.host_resident]
-    # Hosts replicated across TP (MLA, or one KV head with max_tp_shards=1)
-    # hold identical host rows on every rank, so they can share one pool.
-    gqa_host_specs = [
-        spec
-        for spec in host_group.kv_cache_specs.values()
-        if not isinstance(spec, MLAAttentionSpec) and spec.max_tp_shards != 1
-    ]
-    shared_host_pool = not gqa_host_specs and use_shared_hisparse_host_pool(vllm_config)
+    host_specs = list(host_group.kv_cache_specs.values())
+    # Sources replicated across TP (MLA, or one KV head with max_tp_shards=1) hold
+    # identical host rows on every rank, so they can share one pool, and a block
+    # of them is one copy of its rows however many ranks there are. The others
+    # are sharded over the ranks: a block of them is all their heads.
+    sharded_specs = [spec for spec in host_specs if not _is_tp_replicated(spec)]
+    shared_host_pool = not sharded_specs and use_shared_hisparse_host_pool(vllm_config)
     host_block_stride = get_hisparse_host_block_stride(
         host_group.page_size_bytes,
         use_shared_host_pool=shared_host_pool,
     )
     logical_block_bytes = host_block_stride
-    if gqa_host_specs:
+    if sharded_specs:
         total_num_kv_heads = vllm_config.model_config.get_total_num_kv_heads()
         logical_block_bytes = sum(
+            spec.page_size_bytes for spec in host_specs if _is_tp_replicated(spec)
+        ) + sum(
             spec.num_states * total_num_kv_heads * spec.state_content_size_bytes
-            for spec in gqa_host_specs
+            for spec in sharded_specs
         )
     gpu_block_size = host_group.block_size
     # A vLLM-managed indexer offload tier holds the same tokens as the host
@@ -528,7 +535,7 @@ def create_hisparse_layout(
             )
         )
         indexer_copies = num_hosts if indexer_replicated else parallel.world_size
-        if not gqa_host_specs:
+        if not sharded_specs:
             host_pool_copies = num_hosts if shared_host_pool else parallel.world_size
         logical_block_bytes += cdiv(
             indexer_chunk_bytes * gpu_block_size * indexer_copies,

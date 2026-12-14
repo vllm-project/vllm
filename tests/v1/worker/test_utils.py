@@ -405,6 +405,72 @@ def test_hisparse_layout_shares_host_pool_for_tp_replicated_sources(
 
 @pytest.mark.skip_global_cleanup
 @pytest.mark.parametrize(
+    ("replicated_pages", "sharded_contents", "shared"),
+    [
+        # Only replicated sources: a block is one copy of their pages.
+        ([4, 4], [], True),
+        # Only sharded sources: a block is all their heads, as before.
+        ([], [3, 5], False),
+        # Both: each replicated source counts once and each sharded one counts all
+        # its heads, so the pool is not oversubscribed. The pool is not shared.
+        ([4], [3], False),
+        ([4, 2], [3, 5], False),
+    ],
+)
+def test_hisparse_host_budget_charges_every_source_its_unique_bytes(
+    monkeypatch, replicated_pages, sharded_contents, shared
+):
+    import vllm.v1.hisparse.layout as hisparse_layout_module
+
+    monkeypatch.setattr(
+        hisparse_layout_module, "use_shared_hisparse_host_pool", lambda config: True
+    )
+    unit = 4 * mmap.PAGESIZE
+    total_heads = 2
+    specs = {}
+    for i, pages in enumerate(replicated_pages):
+        specs[f"replicated.{i}"] = SimpleNamespace(
+            max_tp_shards=1,
+            num_states=1,
+            state_content_size_bytes=pages * unit,
+            page_size_bytes=pages * unit,
+        )
+    for i, content in enumerate(sharded_contents):
+        specs[f"sharded.{i}"] = SimpleNamespace(
+            max_tp_shards=None,
+            num_states=1,
+            state_content_size_bytes=content * unit,
+            # One rank's page: its share of the heads.
+            page_size_bytes=content * unit,
+        )
+    group = SimpleNamespace(
+        host_resident=True,
+        kv_cache_specs=specs,
+        page_size_bytes=sum(spec.page_size_bytes for spec in specs.values()),
+        block_size=64,
+    )
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            max_model_len=128, get_total_num_kv_heads=lambda: total_heads
+        )
+    )
+    budget = 10_000 * unit
+
+    layout = hisparse_layout_module.create_hisparse_layout(
+        config, [group], host_budget=budget
+    )
+
+    unique_bytes = sum(pages * unit for pages in replicated_pages) + sum(
+        total_heads * content * unit for content in sharded_contents
+    )
+    assert layout.shared_host_pool is shared
+    assert layout.host_num_blocks == budget // unique_bytes
+    # Whatever the mix, the unique bytes of the blocks admitted fit the budget.
+    assert layout.host_num_blocks * unique_bytes <= budget
+
+
+@pytest.mark.skip_global_cleanup
+@pytest.mark.parametrize(
     "tp_rank, local_world_size, leader_rank, populate_shard",
     [(1, 2, 0, (1, 2)), (5, 4, 4, (1, 4))],
 )
