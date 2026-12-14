@@ -167,7 +167,9 @@ def active_cpu_offload_connector(dist_init):
     worker = connector.worker_handler
     assert worker is not None
     try:
-        active = ActiveKVConnector(config, {"k": gpu})
+        active = ActiveKVConnector(
+            config, cache_config, {"k": gpu}, torch.cuda.Stream()
+        )
         assert worker.cpu_kv_caches is not None
         yield active, connector, gpu, worker.cpu_kv_caches["k"]
     finally:
@@ -633,7 +635,7 @@ def test_cpu_blocks_follow_the_planned_pipeline_stages(
     monkeypatch.setattr("vllm.v1.simple_kv_offload.worker.PIN_MEMORY", False)
     for kv_cache_config, stage in zip(kv_cache_configs, stages):
         kv_cache_config.pipeline_stages = stages
-        kv_caches = allocate_kv_cache(kv_cache_config, torch.device("cuda"), layout)
+        kv_caches = allocate_kv_cache(kv_cache_config, torch.device(DEVICE), layout)
         worker = _make_worker(kv_cache_config, 4 * 2 * page)
         try:
             worker.register_kv_caches(kv_caches)
