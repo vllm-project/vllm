@@ -70,6 +70,7 @@ from vllm.v1.kv_offload.base import (
     RequestOffloadingContext,
     StepEndContext,
     StepResult,
+    StoreTrigger,
     TransferResult,
     make_offload_key,
 )
@@ -239,6 +240,10 @@ def record_transfers(manager: MagicMock, context: StepEndContext) -> StepResult:
 
 
 class MockOffloadingSpec(OffloadingSpec):
+    STORE_TRIGGERS_ALLOWED = (
+        StoreTrigger.ON_COMPUTE,
+        StoreTrigger.ON_PREEMPTION,
+    )
     extra_config_keys = OffloadingSpec.extra_config_keys | {"async_init"}
 
     def __init__(self, config: OffloadingConfig):
@@ -356,6 +361,11 @@ class RequestRunner:
         if blocks_per_chunk > 1:
             extra_config["block_size"] = block_size * blocks_per_chunk
         if extra_config_overrides:
+            if (
+                extra_config_overrides.get("store_trigger") == "on_preemption"
+                and "offload_prompt_only" not in extra_config_overrides
+            ):
+                extra_config.pop("offload_prompt_only", None)
             extra_config.update(extra_config_overrides)
 
         vllm_config.kv_transfer_config = KVTransferConfig(
