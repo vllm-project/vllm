@@ -4,8 +4,9 @@
 use itertools::Itertools as _;
 use serde::{Deserialize, Serialize};
 use vllm_llm::{Logprobs, PositionLogprobs};
-use vllm_tokenizer::Tokenizer;
+use vllm_tokenizer::{IncrementalDecoder, Tokenizer};
 
+use super::decoded::TokenOnlyDecoder;
 use crate::error::Error;
 
 /// One decoded token candidate and its logprob metadata.
@@ -54,20 +55,41 @@ pub struct DecodedPromptLogprobs {
     pub scored_positions: Vec<DecodedPositionLogprobs>,
 }
 
-/// Decode generated-token logprobs from the raw `llm` token-ID shape into the
-/// text-layer decoded-token representation.
+/// Decode one position's logprobs on the history of tokens pushed to `decoder`
+/// before it.
 ///
-/// Each returned position corresponds to one generated token position from the
-/// same `llm` update.
-pub(super) fn decode_logprobs<T: Tokenizer + ?Sized>(
+/// Each candidate's string is the text that pushing it there would release, so
+/// a token completing a character split across tokens carries the whole
+/// character, a token still waiting for more bytes carries none, and the
+/// strings of the pushed tokens concatenate to the decoded text. Special tokens
+/// keep their spelling whatever the request's `skip_special_tokens`, which
+/// only applies to the output text, like Python's `convert_ids_list_to_tokens`.
+/// Without a tokenizer the request outputs no text, so the token strings stay
+/// empty.
+pub(super) fn decode_position_logprobs<T: Tokenizer + ?Sized>(
     tokenizer: Option<&T>,
-    logprobs: &Logprobs,
-) -> Result<DecodedLogprobs, Error> {
-    Ok(DecodedLogprobs {
-        positions: logprobs
-            .positions
+    decoder: &mut dyn IncrementalDecoder,
+    position: &PositionLogprobs,
+) -> Result<DecodedPositionLogprobs, Error> {
+    Ok(DecodedPositionLogprobs {
+        entries: position
+            .entries
             .iter()
-            .map(|position| decode_position_logprobs(tokenizer, position))
+            .map(|entry| {
+                let token = match tokenizer {
+                    None => String::new(),
+                    Some(tokenizer) if tokenizer.is_special_id(entry.token_id) => {
+                        tokenizer.decode(&[entry.token_id], false)?
+                    }
+                    Some(_) => decoder.preview_token(entry.token_id)?,
+                };
+                Ok::<_, Error>(DecodedTokenLogprob {
+                    token_id: entry.token_id,
+                    token,
+                    logprob: entry.logprob,
+                    rank: entry.rank,
+                })
+            })
             .try_collect()?,
     })
 }
@@ -77,7 +99,8 @@ pub(super) fn decode_logprobs<T: Tokenizer + ?Sized>(
 ///
 /// The returned payload stores the first prompt token separately and decodes
 /// the remaining scored prompt positions into `scored_positions`, matching
-/// vLLM's prompt-logprobs semantics.
+/// vLLM's prompt-logprobs semantics. Each scored position's candidates are
+/// decoded on the prompt before it, as generated positions are on the output.
 pub(super) fn decode_prompt_logprobs<T: Tokenizer + ?Sized>(
     tokenizer: Option<&T>,
     prompt_token_ids: &[u32],
@@ -93,56 +116,25 @@ pub(super) fn decode_prompt_logprobs<T: Tokenizer + ?Sized>(
     let first_token = tokenizer.map_or(Ok(String::new()), |tokenizer| {
         tokenizer.decode(&[first_token_id], false)
     })?;
+    let mut decoder: Box<dyn IncrementalDecoder + '_> = match tokenizer {
+        Some(tokenizer) => tokenizer.create_decode_stream(&prompt_token_ids[..1], false, 0),
+        None => Box::new(TokenOnlyDecoder),
+    };
     let scored_positions = logprobs
         .positions
         .iter()
-        .map(|position| decode_position_logprobs(tokenizer, position))
+        .zip(&prompt_token_ids[1..])
+        .map(|(position, &token_id)| {
+            let decoded = decode_position_logprobs(tokenizer, &mut *decoder, position)?;
+            decoder.push_token(token_id)?;
+            Ok::<_, Error>(decoded)
+        })
         .try_collect()?;
 
     Ok(DecodedPromptLogprobs {
         first_token_id,
         first_token,
         scored_positions,
-    })
-}
-
-/// Decode one token position's raw candidate set into decoded token strings
-/// plus logprob metadata.
-///
-/// With a tokenizer, every candidate token ID is decoded independently through
-/// the active text backend.
-fn decode_position_logprobs<T: Tokenizer + ?Sized>(
-    tokenizer: Option<&T>,
-    position: &PositionLogprobs,
-) -> Result<DecodedPositionLogprobs, Error> {
-    Ok(DecodedPositionLogprobs {
-        entries: position
-            .entries
-            .iter()
-            .map(|entry| {
-                decode_token(tokenizer, entry.token_id).map(|token| DecodedTokenLogprob {
-                    token_id: entry.token_id,
-                    token,
-                    logprob: entry.logprob,
-                    rank: entry.rank,
-                })
-            })
-            .try_collect()?,
-    })
-}
-
-/// Decode one logprob token on its own.
-///
-/// Special tokens keep their spelling whatever the request's
-/// `skip_special_tokens`, which only applies to the output text, like Python's
-/// `convert_ids_list_to_tokens`. Without a tokenizer the request outputs no
-/// text, so the token string stays empty.
-fn decode_token<T: Tokenizer + ?Sized>(
-    tokenizer: Option<&T>,
-    token_id: u32,
-) -> vllm_tokenizer::Result<String> {
-    tokenizer.map_or(Ok(String::new()), |tokenizer| {
-        tokenizer.decode_token(token_id)
     })
 }
 
@@ -156,46 +148,44 @@ mod tests {
     use super::*;
 
     #[test]
-    fn decode_logprobs_decodes_every_candidate_token() {
+    fn position_previews_every_candidate_without_pushing() {
         let tokenizer = TestTokenizer::new();
-        let logprobs = Logprobs {
-            positions: vec![PositionLogprobs {
+        let mut decoder = tokenizer.create_decode_stream(&[], false, 0);
+        let position = PositionLogprobs {
+            entries: vec![
+                TokenLogprob {
+                    token_id: b'a' as u32,
+                    logprob: -0.1,
+                    rank: 3,
+                },
+                TokenLogprob {
+                    token_id: b'b' as u32,
+                    logprob: -0.2,
+                    rank: 1,
+                },
+            ],
+        };
+
+        assert_eq!(
+            decode_position_logprobs(Some(&tokenizer), &mut *decoder, &position).unwrap(),
+            DecodedPositionLogprobs {
                 entries: vec![
-                    TokenLogprob {
+                    DecodedTokenLogprob {
                         token_id: b'a' as u32,
+                        token: "a".to_string(),
                         logprob: -0.1,
                         rank: 3,
                     },
-                    TokenLogprob {
+                    DecodedTokenLogprob {
                         token_id: b'b' as u32,
+                        token: "b".to_string(),
                         logprob: -0.2,
                         rank: 1,
                     },
                 ],
-            }],
-        };
-
-        assert_eq!(
-            decode_logprobs(Some(&tokenizer), &logprobs).unwrap(),
-            DecodedLogprobs {
-                positions: vec![DecodedPositionLogprobs {
-                    entries: vec![
-                        DecodedTokenLogprob {
-                            token_id: b'a' as u32,
-                            token: "a".to_string(),
-                            logprob: -0.1,
-                            rank: 3,
-                        },
-                        DecodedTokenLogprob {
-                            token_id: b'b' as u32,
-                            token: "b".to_string(),
-                            logprob: -0.2,
-                            rank: 1,
-                        },
-                    ],
-                }],
             }
         );
+        assert_eq!(decoder.output(), "");
     }
 
     fn metaspace_tokenizer(sequenced: bool) -> HuggingFaceTokenizer {
@@ -250,33 +240,21 @@ mod tests {
         HuggingFaceTokenizer::new(&path).expect("load metaspace tokenizer")
     }
 
+    /// Candidates get leading spaces from the history they are previewed on,
+    /// for generated and prompt positions alike.
     #[test]
-    fn decode_logprobs_preserves_metaspace_leading_spaces() {
-        let logprobs = Logprobs {
-            positions: vec![PositionLogprobs {
-                entries: vec![
-                    TokenLogprob {
-                        token_id: 1,
-                        logprob: -0.1,
-                        rank: 1,
-                    },
-                    TokenLogprob {
-                        token_id: 2,
-                        logprob: -0.2,
-                        rank: 2,
-                    },
-                    TokenLogprob {
-                        token_id: 3,
-                        logprob: -0.3,
-                        rank: 3,
-                    },
-                    TokenLogprob {
-                        token_id: 4,
-                        logprob: -0.4,
-                        rank: 4,
-                    },
-                ],
-            }],
+    fn logprob_tokens_preserve_metaspace_leading_spaces() {
+        let position = PositionLogprobs {
+            entries: (1..=4)
+                .map(|token_id| TokenLogprob {
+                    token_id,
+                    logprob: -0.1,
+                    rank: token_id,
+                })
+                .collect(),
+        };
+        let tokens = |position: &DecodedPositionLogprobs| {
+            position.entries.iter().map(|entry| entry.token.clone()).collect::<Vec<_>>()
         };
 
         for sequenced in [false, true] {
@@ -285,17 +263,54 @@ mod tests {
             assert_eq!(tokenizer.decode(&[2], false).unwrap(), "the");
             assert_eq!(tokenizer.decode(&[3], false).unwrap(), "");
 
-            let decoded = decode_logprobs(Some(&tokenizer), &logprobs).unwrap();
-            assert_eq!(
-                decoded.positions[0]
-                    .entries
-                    .iter()
-                    .map(|entry| entry.token.as_str())
-                    .collect::<Vec<_>>(),
-                [" the", "the", " ", "  "],
-                "sequenced={sequenced}",
-            );
+            let mut decoder = tokenizer.create_decode_stream(&[1], false, 0);
+            let sample =
+                decode_position_logprobs(Some(&tokenizer), &mut *decoder, &position).unwrap();
+            let prompt = decode_prompt_logprobs(
+                Some(&tokenizer),
+                &[1, 1],
+                &Logprobs {
+                    positions: vec![position.clone()],
+                },
+            )
+            .unwrap();
+            for decoded in [&sample, &prompt.scored_positions[0]] {
+                assert_eq!(
+                    tokens(decoded),
+                    [" the", "the", " ", "  "],
+                    "sequenced={sequenced}"
+                );
+            }
         }
+    }
+
+    /// A prompt character split across tokens belongs to the token that
+    /// completes it, as in generated output.
+    #[test]
+    fn prompt_logprob_tokens_carry_the_text_they_release() {
+        let tokenizer = TestTokenizer::new();
+        // 你 = E4 BD A0, one byte per token.
+        let prompt = [b'a' as u32, 0xe4, 0xbd, 0xa0];
+        let logprobs = Logprobs {
+            positions: prompt[1..]
+                .iter()
+                .map(|&token_id| PositionLogprobs {
+                    entries: vec![TokenLogprob {
+                        token_id,
+                        logprob: -0.1,
+                        rank: 1,
+                    }],
+                })
+                .collect(),
+        };
+
+        let decoded = decode_prompt_logprobs(Some(&tokenizer), &prompt, &logprobs).unwrap();
+        let tokens = decoded
+            .scored_positions
+            .iter()
+            .map(|position| position.entries[0].token.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(tokens, ["", "", "你"]);
     }
 
     #[test]
