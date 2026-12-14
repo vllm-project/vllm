@@ -267,7 +267,7 @@ A manager adds a label with `config_info_keys()` of its spec and `config_info()`
 
 ## Tier Readiness Metric
 
-`vllm:kv_offload_tier_ready` holds one series for each tier, labeled by `tier` as in the table above, and reads 1 once that tier takes lookups and stores. `0:primary` is the tier that the connector offloads to directly, and the only series unless `TieringOffloadingSpec` adds secondary tiers. Under `async_init` it reads 0 until every worker has finished its setup. A secondary tier reads 1 only once `0:primary` does. Without `async_init` every series reads 1. Within a process a series only goes from 0 to 1. Like the info metric, the series appear from the first scheduler step of the engine, so a missing series means not ready.
+`vllm:kv_offload_tier_ready` holds one series for each tier, labeled by `tier` as in the table above, and reads 1 once that tier takes lookups and stores. `0:primary` is the tier that the connector offloads to directly, and the only series unless `TieringOffloadingSpec` adds secondary tiers. Under `async_init` it reads 0 until every worker has finished its setup. A secondary tier reads 1 only once `0:primary` does. A P2P or object storage tier under `async_init` reads 0 until its background memory registration succeeds. Without `async_init` every series reads 1. Within a process a series only goes from 0 to 1. Like the info metric, the series appear from the first scheduler step of the engine, so a missing series means not ready.
 
 ## CPU chunk eviction metrics
 

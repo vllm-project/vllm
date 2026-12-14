@@ -3348,6 +3348,46 @@ def test_tiering_manager_reports_each_secondary_tier_ready(manager_lock):
     ]
 
 
+def test_tiering_manager_reports_a_deferred_tier_ready_once_registered(
+    deferred_tiering_manager, manager_lock, monkeypatch
+):
+    """Under async_init an object tier reads not ready until its background
+    registration succeeds; a tier set up in its constructor reads ready throughout."""
+    create, primary, spec, _ = deferred_tiering_manager
+    started = threading.Event()
+    release = threading.Event()
+    register = MockNixlAgent._register_memory
+
+    def register_after_release(agent, *args, **kwargs):
+        started.set()
+        assert release.wait(5)
+        return register(agent, *args, **kwargs)
+
+    monkeypatch.setattr(MockNixlAgent, "_register_memory", register_after_release)
+    tier, _ = _make_tier(
+        offloading_spec=spec,
+        primary_kv_view=primary.get_kv_memoryview(),
+        lock=manager_lock,
+    )
+    ready = ExampleSecondaryTierManager(
+        spec,
+        _parent_ctx(primary.get_kv_memoryview(), manager_lock),
+        "ready",
+        access_mode="write",
+    )
+    manager = create(tier, ready)
+    with manager.lock:
+        assert manager.tier_readiness() == [("1:obj", False), ("2:ready", True)]
+        manager.on_workers_ready()
+    assert started.wait(5)
+    with manager.lock:
+        assert manager.tier_readiness() == [("1:obj", False), ("2:ready", True)]
+    release.set()
+    tier._finish_background_init()
+    with manager.lock:
+        assert manager.tier_readiness() == [("1:obj", True), ("2:ready", True)]
+
+
 def test_tiering_manager_rejects_a_primary_tier_with_two_info_mappings():
     """This manager holds one primary tier, so two mappings would give two
     series with one tier label. If the two mappings agree on every declared
