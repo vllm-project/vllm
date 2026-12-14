@@ -474,7 +474,6 @@ class Worker(WorkerBase):
         finally:
             torch._C._accelerator_setAllocatorSettings(original_settings)
 
-    @instrument(span_name="Init device")
     def _maybe_time_ep_collectives(self) -> None:
         """Time EP dispatch and combine wherever iterations are timed.
 
@@ -492,6 +491,7 @@ class Worker(WorkerBase):
             ep_group.collective_timer = timer
             self.iteration_timer.ep_collective_timer = timer
 
+    @instrument(span_name="Init device")
     def init_device(self):
         if self.device_config.device_type == "cuda":
             # This env var set by Ray causes exceptions with graph building.
