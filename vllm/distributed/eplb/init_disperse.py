@@ -2,8 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Load-time zero-data EP expert dispersion (``eplb_config.pclb.predict_load``).
 
-Predicts per-layer expert routing correlations ``rho_l = corr(U_l Sigma U_l^T)``
-via the shared cross-layer routing covariance ``Sigma = (1/L) sum U_k^T U_k``,
+Correlates experts by their positive responses to all centered router rows,
 then minimizes intra-rank variance ``sum_r ||sum_{i in r} z_i||^2`` (``kK=0``).
 """
 from __future__ import annotations
@@ -42,8 +41,12 @@ def compute_dispersion_grams(
     *,
     compute_device: torch.device | str | None = None,
 ) -> np.ndarray:
-    """Build per-layer ``[L, E, E]`` float64 routing correlation matrices
-    ``rho_l = corr(U_l Sigma U_l^T)`` with ``Sigma = (1/L) sum U_k^T U_k``."""
+    """Compare rectified responses to router directions across all layers.
+
+    Only positive alignment contributes to a response. Centering the responses
+    still permits negative correlations between mutually exclusive experts.
+    The single-layer case keeps the original centered cosine fallback.
+    """
     if not gates:
         raise ValueError("gates must be non-empty.")
 
@@ -55,27 +58,28 @@ def compute_dispersion_grams(
         else torch.device("cpu")
     )
 
-    sqrt_h = math.sqrt(float(hidden_size))
-    u_layers: list[torch.Tensor] = []
-    for w in gates:
-        wt = torch.as_tensor(w, dtype=torch.float32, device=dev)
-        wmc = wt - wt.mean(dim=0, keepdim=True)
-        fn = float(torch.linalg.norm(wmc).item())
-        u_layers.append(wmc * (sqrt_h / max(fn, 1e-9)))
-
+    weights = torch.empty(
+        (n_layers, num_experts, hidden_size), device=dev, dtype=torch.float32
+    )
+    for target, gate in zip(weights, gates):
+        target.copy_(torch.as_tensor(gate))
+    weights -= weights.mean(dim=1, keepdim=True)
     if n_layers == 1:
-        u0 = u_layers[0]
-        raw_grams = [(u0 @ u0.T).cpu().numpy().astype(np.float64)]
+        weights *= math.sqrt(hidden_size) / weights.norm().clamp_min(1e-9)
     else:
-        u_stack = torch.cat(u_layers, dim=0)
-        sigma = (u_stack.T @ u_stack) / float(n_layers)
-        raw_grams = [
-            ((u @ sigma) @ u.T).cpu().numpy().astype(np.float64) for u in u_layers
-        ]
-
+        weights /= weights.norm(dim=2, keepdim=True).clamp_min(1e-9)
+    directions = weights.flatten(0, 1)
     out = np.empty((n_layers, num_experts, num_experts), dtype=np.float64)
-    for li, g_raw in enumerate(raw_grams):
-        out[li] = _gram_to_correlation(g_raw)
+    for li, u in enumerate(weights):
+        if n_layers == 1:
+            gram = u @ u.T
+        else:
+            # A single E x (L * E) workspace, never the full (L * E)^2.
+            response = (u @ directions.T).relu_()
+            response -= response.mean(dim=1, keepdim=True)
+            gram = response @ response.T
+            del response
+        out[li] = _gram_to_correlation(gram.cpu().numpy().astype(np.float64))
     return out
 
 
