@@ -400,6 +400,7 @@ class KVCacheCoordinator(ABC):
                 for block in blocks[start_idx:]
                 if not block.is_null
                 and block.block_hash is not None
+                and manager.block_pool.is_block_unmaterialized(block)
                 and (
                     block.block_hash_num_tokens is None
                     or block.block_hash_num_tokens > num_computed_tokens

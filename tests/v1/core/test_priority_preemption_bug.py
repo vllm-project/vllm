@@ -15,11 +15,15 @@ from vllm.sampling_params import SamplingParams
 from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
 from vllm.v1.core.sched.scheduler import Scheduler
-from vllm.v1.core.single_type_kv_cache_manager import MambaManager
+from vllm.v1.core.single_type_kv_cache_manager import (
+    MambaManager,
+    SlidingWindowManager,
+)
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
     MambaSpec,
+    MLAAttentionSpec,
 )
 from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
@@ -419,3 +423,120 @@ def test_priority_preemption_evicts_partial_block_completed_in_same_step():
     scheduler.update_from_output(out3, mock_output(out3))
     scheduler.kv_cache_manager.free(req_b)
     assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == num_blocks - 1
+
+
+def test_priority_preemption_preserves_materialized_blocks_under_swa_replay():
+    """Same-step PRIORITY preemption of a replaying request under SWA bounded
+    replay (`num_computed_tokens < hit_tokens`) must NOT evict already-
+    materialized FullAttention prefix blocks shared from prior steps."""
+    block_size = BLOCK_SIZE
+    window = 80
+    num_blocks = 26
+
+    base = create_scheduler(
+        model="facebook/opt-350m",
+        max_num_seqs=5,
+        max_num_batched_tokens=128,
+        max_model_len=MAX_MODEL_LEN,
+        long_prefill_token_threshold=16,
+        enable_chunked_prefill=True,
+        enable_prefix_caching=True,
+        num_blocks=num_blocks,
+        block_size=block_size,
+        skip_tokenizer_init=True,
+        scheduling_policy="priority",
+    )
+    vllm_config = base.vllm_config
+    kv_cache_config = KVCacheConfig(
+        num_blocks=num_blocks,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            new_kv_cache_group(
+                ["full"],
+                AttentionSpec(
+                    block_size=block_size,
+                    num_kv_heads=1,
+                    head_size=1,
+                    dtype=torch.float32,
+                ),
+            ),
+            new_kv_cache_group(
+                ["swa"],
+                SlidingWindowManager.layer_config(
+                    MLAAttentionSpec(
+                        block_size=block_size,
+                        num_kv_heads=1,
+                        head_size=64,
+                        dtype=torch.bfloat16,
+                    ),
+                    sliding_window=window,
+                    bounded_replay=True,
+                ),
+            ),
+        ],
+    )
+    scheduler = Scheduler(
+        vllm_config=vllm_config,
+        kv_cache_config=kv_cache_config,
+        block_size=block_size,
+        collect_stats=True,
+        structured_output_manager=StructuredOutputManager(vllm_config),
+    )
+    assert scheduler.prefix_replay_tokens == window
+
+    tokens_shared = [300 + i for i in range(116)]  # hit_tokens == 112
+    tokens_a = tokens_shared + [900 + i for i in range(20)]
+    tokens_b = [7000 + i for i in range(48)]
+
+    req_w = make_request(
+        "W", len(tokens_shared), 0, 1.0, prompt_token_ids=tokens_shared
+    )
+    req_a = make_request("A", len(tokens_a), 9, 2.0, prompt_token_ids=tokens_a)
+    req_b = make_request("B", len(tokens_b), 1, 3.0, prompt_token_ids=tokens_b)
+
+    # Step 1: W prefills 116 tokens alone, materializing FullAttention blocks [0, 112).
+    scheduler.add_request(req_w)
+    out1 = scheduler.schedule()
+    assert out1.num_scheduled_tokens["W"] == 116
+    scheduler.update_from_output(out1, mock_output(out1, tok=999))
+
+    # Step 2: A hits 112 tokens on FullAttention, rewinds to 112 - 80 = 32, and
+    # replays [32, 48).
+    scheduler.add_request(req_a)
+    out2 = scheduler.schedule()
+    scheduler.update_from_output(out2, mock_output(out2, tok=998))
+    assert req_a.num_computed_tokens == 48
+
+    # Steps 3-5: B enters running alongside [W, A] and advances while A is still
+    # replaying below hit_tokens=112.
+    scheduler.add_request(req_b)
+    for step in range(3, 6):
+        out = scheduler.schedule()
+        scheduler.update_from_output(out, mock_output(out, tok=990 - step))
+
+    assert req_a.num_computed_tokens == 96
+    assert [r.request_id for r in scheduler.running] == ["W", "A", "B"]
+
+    # Step 6: W decodes, A schedules replay [96, 112), and B (priority 1) needs
+    # blocks and preempts A (priority 9) in the same step while
+    # req_a.num_computed_tokens == 96 < 112.
+    out6 = scheduler.schedule()
+    assert req_a.status == RequestStatus.PREEMPTED
+    assert "A" not in out6.num_scheduled_tokens
+    assert "B" in out6.num_scheduled_tokens
+
+    # Materialized FullAttention block covering [96, 112) was committed by W in
+    # Step 1 and must NOT be evicted when A is preempted during replay.
+    hash_at_112 = req_a.block_hashes[112 // block_size - 1]
+    assert (
+        scheduler.kv_cache_manager.block_pool.get_cached_block(hash_at_112, [0])
+        is not None
+    ), "Materialized FullAttention prefix block at pos=112 was falsely evicted"
+
+    probe = make_request(
+        "C", len(tokens_shared), 0, 4.0, prompt_token_ids=tokens_shared
+    )
+    _, hit_tokens, _ = scheduler.kv_cache_manager.get_computed_blocks(probe)
+    assert hit_tokens == 112
+
+    scheduler.update_from_output(out6, mock_output(out6, tok=980))
