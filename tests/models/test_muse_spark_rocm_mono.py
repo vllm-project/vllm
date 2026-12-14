@@ -23,6 +23,8 @@ from vllm.config import (
     AttentionConfig,
     CacheConfig,
     CUDAGraphMode,
+    KernelConfig,
+    KVTransferConfig,
     LoRAConfig,
     ModelConfig,
     ParallelConfig,
@@ -31,6 +33,7 @@ from vllm.config import (
     WeightTransferConfig,
     set_current_vllm_config,
 )
+from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
 from vllm.model_executor.layers.attention.attention import get_attention_context
 from vllm.model_executor.layers.fused_moe.config import FusedMoEParallelConfig
 from vllm.models.muse_spark.amd import fp8_dense
@@ -234,10 +237,13 @@ def _vllm_config(
     tp: int = 1,
     cache_dtype: str = "auto",
     fp8_dense: bool = False,
+    cache: dict[str, Any] | None = None,
+    monokernel: bool = False,
     **parallel,
 ) -> VllmConfig:
     from vllm.config.quantization import QuantizationConfigArgs
 
+    cache_args = {"block_size": 16, "cache_dtype": cache_dtype, **(cache or {})}
     model_config = ModelConfig(
         model=str(target),
         tokenizer_mode="skip",
@@ -269,8 +275,9 @@ def _vllm_config(
         model_config=model_config,
         parallel_config=parallel_config,
         speculative_config=speculative_config,
-        cache_config=CacheConfig(block_size=16, cache_dtype=cache_dtype),
+        cache_config=CacheConfig(**cache_args),
         attention_config=AttentionConfig(backend="ROCM_AITER_FA"),
+        kernel_config=KernelConfig(monokernel=monokernel),
     )
 
 
@@ -511,6 +518,130 @@ def test_deployment_guard_accepts_only_tep8_with_dspark(checkpoints) -> None:
         "weight transfer on",
         "kv_cache_dtype=fp8_e5m2 (kernel: bf16, fp8_e4m3)",
     ]
+
+
+# The connectors that need no per-layer KV hooks (wait_for_layer_load /
+# save_kv_layer), which the kernels never call.
+STEP_LEVEL_CONNECTORS = (
+    "OffloadingConnector",
+    "SimpleCPUOffloadConnector",
+    "UMBPStoreConnector",
+)
+
+
+def _connector(name: str, **extra) -> KVTransferConfig:
+    return KVTransferConfig(
+        kv_connector=name, kv_role="kv_both", kv_connector_extra_config=extra
+    )
+
+
+def _multi(*children: dict[str, Any]) -> KVTransferConfig:
+    return _connector("MultiConnector", connectors=list(children))
+
+
+def _child(name: str, **fields) -> dict[str, Any]:
+    return {"kv_connector": name, "kv_role": "kv_both", **fields}
+
+
+def _refused(name: str) -> list[str]:
+    return [f"KV connector {name} (not known to run without per-layer KV hooks)"]
+
+
+@pytest.mark.parametrize(
+    "name", sorted(KVConnectorFactory._registry.keys() - {"MultiConnector"})
+)
+def test_deployment_guard_takes_only_connectors_without_layer_hooks(
+    checkpoints, name
+) -> None:
+    """Every registered connector, alone or in a MultiConnector beside a
+    step-level one: the step-level ones run beside the kernels, and every
+    other one, including one registered later, refuses until it is known to
+    need no per-layer hooks."""
+    tep8 = _vllm_config(checkpoints / "tiny", checkpoints / "dspark", tp=8)
+    for config in (
+        _connector(name),
+        _multi(_child("OffloadingConnector"), _child(name)),
+    ):
+        tep8.kv_transfer_config = config
+        want = [] if name in STEP_LEVEL_CONNECTORS else _refused(name)
+        assert deployment_refusals(tep8, 3, 8, _moe_parallel()) == want
+
+
+@pytest.mark.parametrize(
+    ("config", "refused"),
+    [
+        (_multi(*(_child(n) for n in STEP_LEVEL_CONNECTORS)), None),
+        (_multi(), "MultiConnector"),
+        (
+            _multi(_child("OffloadingConnector", kv_connector_module_path="my.kv")),
+            "OffloadingConnector",
+        ),
+        (
+            KVTransferConfig(
+                kv_connector="OffloadingConnector",
+                kv_role="kv_both",
+                kv_connector_module_path="my.kv",
+            ),
+            "OffloadingConnector",
+        ),
+    ],
+    ids=["step-level", "empty", "child-module-path", "module-path"],
+)
+def test_deployment_guard_on_composed_connectors(checkpoints, config, refused) -> None:
+    """A MultiConnector runs beside the kernels only when it holds connectors
+    and every one is a known step-level one; one loaded from another module
+    refuses."""
+    tep8 = _vllm_config(checkpoints / "tiny", checkpoints / "dspark", tp=8)
+    tep8.kv_transfer_config = config
+    want = [] if refused is None else _refused(refused)
+    assert deployment_refusals(tep8, 3, 8, _moe_parallel()) == want
+
+
+@pytest.mark.parametrize("simple", [False, True])
+def test_deployment_guard_takes_kv_offloading(checkpoints, monkeypatch, simple) -> None:
+    """`--kv-offloading-size` configures a step-level connector."""
+    monkeypatch.setenv("VLLM_USE_SIMPLE_KV_OFFLOAD", "1" if simple else "0")
+    tep8 = _vllm_config(
+        checkpoints / "tiny",
+        checkpoints / "dspark",
+        tp=8,
+        cache={"kv_offloading_size": 4},
+    )
+    assert tep8.kv_transfer_config.kv_connector in STEP_LEVEL_CONNECTORS
+    assert deployment_refusals(tep8, 3, 8, _moe_parallel()) == []
+
+
+@pytest.mark.parametrize("block_size", [32, 64])
+def test_deployment_guard_needs_16_token_kv_blocks(checkpoints, block_size) -> None:
+    tep8 = _vllm_config(
+        checkpoints / "tiny",
+        checkpoints / "dspark",
+        tp=8,
+        cache={"block_size": block_size},
+    )
+    assert deployment_refusals(tep8, 3, 8, _moe_parallel()) == [
+        f"block_size={block_size} (kernel: 16)"
+    ]
+
+
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm monokernel default")
+@pytest.mark.parametrize(
+    ("monokernel", "block_size", "want"),
+    [(True, None, 16), (True, 32, 32), (False, None, CacheConfig.DEFAULT_BLOCK_SIZE)],
+)
+def test_monokernel_defaults_to_16_token_kv_blocks(
+    checkpoints, monokernel, block_size, want
+) -> None:
+    """--monokernel without --block-size takes the kernels' 16-token blocks;
+    a block size the user chose is kept (and the deployment guard refuses it)."""
+    config = _vllm_config(
+        checkpoints / "tiny",
+        checkpoints / "dspark",
+        tp=8,
+        cache={"block_size": block_size},
+        monokernel=monokernel,
+    )
+    assert config.cache_config.block_size == want
 
 
 # ------------------------------------------------- the tiny model on one GPU

@@ -192,6 +192,7 @@ steps:
       - vllm/model_executor/models/qwen3_dflash.py
       - vllm/model_executor/models/qwen3_dspark.py
       - vllm/model_executor/models/utils.py
+      - vllm/model_executor/models/config.py
       - vllm/v1/worker/gpu/spec_decode/dspark/
       - vllm/v1/worker/gpu/sample/gumbel.py
       - vllm/v1/worker/gpu/spec_decode/eagle/utils.py

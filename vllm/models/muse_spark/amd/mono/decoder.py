@@ -388,6 +388,35 @@ def config_refusals(config: Any) -> list[str]:
     return reasons
 
 
+# KV connectors known to move whole blocks between steps (scheduler metadata
+# and the worker's step-level loads and saves) without per-layer hooks: the
+# kernels run the attention of layers 1-60 themselves, so `wait_for_layer_load`
+# and `save_kv_layer` are never called for them.
+STEP_LEVEL_KV_CONNECTORS = frozenset(
+    ("OffloadingConnector", "SimpleCPUOffloadConnector", "UMBPStoreConnector")
+)
+
+
+def kv_connector_refusal(kv_transfer: Any) -> str | None:
+    """Why the kernels cannot run beside the configured KV connector (also the
+    one `--kv-offloading-size` configures), alone or in a MultiConnector; None
+    when they can."""
+    if kv_transfer is None or kv_transfer.kv_connector is None:
+        return None
+    children = kv_transfer.kv_connector_extra_config.get("connectors", [])
+    paths = [kv_transfer.kv_connector_module_path]
+    if kv_transfer.kv_connector == "MultiConnector":
+        paths += [c.get("kv_connector_module_path") for c in children]
+    names = kv_transfer.connector_names()
+    unknown = [n for n in names if n not in STEP_LEVEL_KV_CONNECTORS]
+    if names and not unknown and all(p is None for p in paths):
+        return None
+    return (
+        f"KV connector {'+'.join(unknown or names or [kv_transfer.kv_connector])} "
+        "(not known to run without per-layer KV hooks)"
+    )
+
+
 def deployment_refusals(
     vllm_config: Any, tp_rank: int, tp_size: int, moe_parallel: Any
 ) -> list[str]:
@@ -428,11 +457,11 @@ def deployment_refusals(
         reasons.append("sleep mode on")
     if vllm_config.weight_transfer_config is not None:
         reasons.append("weight transfer on")
-    if vllm_config.kv_transfer_config is not None:
-        reasons.append("KV connector on")
+    if (reason := kv_connector_refusal(vllm_config.kv_transfer_config)) is not None:
+        reasons.append(reason)
     cache = vllm_config.cache_config
-    if getattr(cache, "kv_offloading_size", None):
-        reasons.append("KV offloading on")
+    if cache.block_size != KV_BLOCK_SIZE:
+        reasons.append(f"block_size={cache.block_size} (kernel: {KV_BLOCK_SIZE})")
     if cache.cache_dtype not in BF16_KV_DTYPES + FP8_KV_DTYPES:
         reasons.append(f"kv_cache_dtype={cache.cache_dtype} (kernel: bf16, fp8_e4m3)")
     if vllm_config.model_config.dtype != torch.bfloat16:
@@ -1249,7 +1278,11 @@ class MuseSparkMono:
         if reason is not None:
             if reason not in self._fallbacks:
                 self._fallbacks.add(reason)
-                logger.debug("Muse Spark monokernel: stock step (%s)", reason)
+                # A KV cache the kernels cannot read sends every step stock.
+                if reason.startswith("kv:") and reason != "kv:unbound":
+                    logger.warning("Muse Spark monokernel: stock step (%s)", reason)
+                else:
+                    logger.debug("Muse Spark monokernel: stock step (%s)", reason)
             return None
         n, rows = x.shape[0], bucket_of(x.shape[0])
         assert rows is not None
