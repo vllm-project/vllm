@@ -9411,6 +9411,7 @@ def _mtp_config():
     spec = MagicMock(name="mtp_spec")
     spec.use_multi_module_mtp.return_value = False
     spec.num_speculative_tokens_per_batch_size = None
+    spec.num_speculative_tokens_per_kv_usage = None
     spec.max_num_new_slots_for_drafting = 0
     spec.num_speculative_tokens = 1
     return attach_speculator_config(spec, MTPSpeculatorConfig)

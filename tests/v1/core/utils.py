@@ -89,6 +89,7 @@ def create_scheduler(
     pipeline_parallel_size: int = 1,
     data_parallel_size: int = 1,
     num_speculative_tokens_per_batch_size: list[tuple[int, int, int]] | None = None,
+    num_speculative_tokens_per_kv_usage: list[tuple[float, float, int]] | None = None,
     use_ec_connector: bool | ECTransferConfig = False,
     ec_role: str | None = None,
     kv_cache_layer_config: KVCacheLayerConfig | None = None,
@@ -208,6 +209,10 @@ def create_scheduler(
         if num_speculative_tokens_per_batch_size is not None:
             spec_kwargs["num_speculative_tokens_per_batch_size"] = (
                 num_speculative_tokens_per_batch_size
+            )
+        if num_speculative_tokens_per_kv_usage is not None:
+            spec_kwargs["num_speculative_tokens_per_kv_usage"] = (
+                num_speculative_tokens_per_kv_usage
             )
         if speculative_method is not None:
             spec_kwargs["method"] = speculative_method
