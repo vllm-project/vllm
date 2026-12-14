@@ -2662,25 +2662,15 @@ class KNvfp4Static(QuantKeyScheme):
             n = shapes.input_size_per_partition
             name = getattr(layer, "prefix", "") or "<unnamed layer>"
             full = getattr(layer, "input_size", n)
-            tp_size = getattr(layer, "tp_size", 1)
-            msg = (
-                "NVFP4 weights need in_features per rank divisible by 16, but "
-                f"{name} has {n}"
+            split = (
+                f" ({full} split across {layer.tp_size} tensor-parallel ranks)"
+                if full != n
+                else ""
             )
-            if full != n:
-                # A row-parallel layer: its input dim is split across ranks.
-                msg += f" ({full} split across {tp_size} tensor-parallel ranks)."
-                if full % 16 == 0:
-                    msg += (
-                        f" The unsplit {full} is aligned, so a tensor-parallel "
-                        "size that keeps each rank's share divisible by 16 "
-                        "avoids this. If the layer is in a multimodal encoder "
-                        "that supports it, `--mm-encoder-tp-mode data` keeps "
-                        "the encoder unsharded."
-                    )
-            else:
-                msg += "."
-            raise ValueError(msg)
+            raise ValueError(
+                "NVFP4 weights need in_features per rank divisible by 16, but "
+                f"{name} has {n}{split}."
+            )
         # Packed NVFP4 weight: 2 fp4 items per byte along the input dim.
         self.register_params(
             layer,
