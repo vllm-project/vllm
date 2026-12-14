@@ -892,15 +892,18 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             cache for cache in kv_caches_dict.values() if cache.device == self.device
         ]
         self.model_state.initialize_kv_cache(self.kv_cache_config, self.block_tables)
-        kv_transfer_config = self.vllm_config.kv_transfer_config
-        if kv_transfer_config is not None and kv_transfer_config.hidden_state_handoff:
-            assert self.pcp_manager is None
-            self.hidden_state_handoff = HiddenStateHandoff(self, kv_caches_dict)
 
         if is_profiling:
             self.kv_connector = NO_OP_KV_CONNECTOR
         else:
             self.kv_caches_by_layer = kv_caches_dict
+            kv_transfer_config = self.vllm_config.kv_transfer_config
+            if (
+                kv_transfer_config is not None
+                and kv_transfer_config.hidden_state_handoff
+            ):
+                assert self.pcp_manager is None
+                self.hidden_state_handoff = HiddenStateHandoff(self, kv_caches_dict)
             self.kv_connector = get_kv_connector(
                 self.vllm_config,
                 self.kv_cache_config,
