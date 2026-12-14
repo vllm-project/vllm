@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Tests for RDNAHybridW4A16Experts (HIP decode + Triton prefill).
+"""Tests for RDNAHybridW4A16Experts (HIP decode + WMMA/Triton prefill).
 
 Compares both paths against torch_experts on dequantized symmetric int4
 weights, loaded through the same repack as compressed-tensors checkpoints.
@@ -12,7 +12,11 @@ import torch
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from tests.kernels.moe.utils import make_dummy_moe_config
 from tests.kernels.utils import torch_experts
+from vllm import _custom_ops as ops
 from vllm.config import VllmConfig, set_current_vllm_config
+from vllm.model_executor.kernels.linear.mixed_precision.rdna_hybrid_w4a16 import (
+    pack_int4_exllama_shuffle,
+)
 from vllm.model_executor.layers.fused_moe import fused_topk
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import int4_w4a16_moe_quant_config
@@ -20,6 +24,9 @@ from vllm.model_executor.layers.fused_moe.experts.rdna_hybrid_w4a16_moe import (
     RDNAHybridW4A16Experts,
     _process_weights_rdna_hybrid,
     rdna_hybrid_w4a16_moe_kernel_available,
+)
+from vllm.model_executor.layers.fused_moe.fused_moe import (
+    invoke_fused_moe_kernel_hybrid_triton,
 )
 from vllm.model_executor.layers.fused_moe.moe_align_block_size import (
     moe_align_block_size,
@@ -197,14 +204,6 @@ def test_rdna_hybrid_w4a16_moe_force_hip(m, k, monkeypatch, workspace_init):
 @pytest.mark.parametrize("K,N", [(2048, 1024), (1024, 512)])
 @pytest.mark.parametrize("num_tokens", [6, 33, 256, 2048])
 def test_fused_moe_wmma_int4_gemm_matches_triton(num_tokens, K, N, padded_rows):
-    from vllm import _custom_ops as ops
-    from vllm.model_executor.kernels.linear.mixed_precision.rdna_hybrid_w4a16 import (  # noqa: E501
-        pack_int4_exllama_shuffle,
-    )
-    from vllm.model_executor.layers.fused_moe.fused_moe import (
-        invoke_fused_moe_kernel_hybrid_triton,
-    )
-
     E, top_k, group_size, block_m = 64, 8, 128, 32
     torch.manual_seed(0)
     device = "cuda"
