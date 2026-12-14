@@ -11,10 +11,9 @@ import requests
 
 from tests.utils import RemoteOpenAIServer
 
-# Use a small embeddings model for faster startup and smaller memory footprint.
-# Since we are not testing any chat functionality,
-# using a chat capable model is overkill.
-MODEL_NAME = "vllm-project/multilingual-e5-small"
+# The middleware does not depend on the model, so use a tiny generate model,
+# which both the Python and the Rust frontends serve.
+MODEL_NAME = "vllm/tiny-random-LlamaForCausalLM"
 
 
 @pytest.fixture(scope="module")
@@ -26,8 +25,6 @@ def server(request: pytest.FixtureRequest):
         passed_params = [passed_params]
 
     args = [
-        "--runner",
-        "pooling",
         # use half precision for speed and memory savings in CI environment
         "--dtype",
         "float16",
@@ -104,7 +101,7 @@ async def test_not_v1_or_v2_path_skips_auth(server: RemoteOpenAIServer):
 )
 @pytest.mark.asyncio
 async def test_v2_endpoint_rejects_missing_api_token(server: RemoteOpenAIServer):
-    # /v2/embed should require authentication when --api-key is set.
+    # /v2 paths require authentication when --api-key is set.
     body = {
         "model": MODEL_NAME,
         "texts": ["hello"],
@@ -121,7 +118,8 @@ async def test_v2_endpoint_rejects_missing_api_token(server: RemoteOpenAIServer)
 )
 @pytest.mark.asyncio
 async def test_v2_endpoint_accepts_valid_api_token(server: RemoteOpenAIServer):
-    # /v2/embed should accept requests with a valid API key.
+    # A valid API key passes authentication; a generate model serves no
+    # /v2/embed route, so the request fails after it.
     body = {
         "model": MODEL_NAME,
         "texts": ["hello"],
@@ -132,7 +130,7 @@ async def test_v2_endpoint_accepts_valid_api_token(server: RemoteOpenAIServer):
         json=body,
         headers={"Authorization": "Bearer test"},
     )
-    assert response.status_code == HTTPStatus.OK
+    assert response.status_code != HTTPStatus.UNAUTHORIZED
 
 
 @pytest.mark.parametrize(

@@ -49,6 +49,9 @@ from vllm.model_executor.layers.fused_moe.oracle.nvfp4 import (
 from vllm.model_executor.layers.fused_moe.oracle.unquantized import (
     UnquantizedMoeBackend,
 )
+from vllm.model_executor.layers.fused_moe.post_expert_norm import (
+    fused_post_expert_finalize,
+)
 from vllm.model_executor.layers.fused_moe.runner.moe_runner import MoERunner
 from vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method import (
     UnquantizedFusedMoEMethod,
@@ -90,7 +93,6 @@ from vllm.models.muse_spark.common.moe import (  # noqa: F401 re-exported
 from vllm.models.muse_spark.common.moe import (
     MuseSparkMoEConfig as CommonMuseSparkMoEConfig,
 )
-from vllm.models.muse_spark.common.ops.fused_finalize import fused_post_expert_finalize
 from vllm.models.muse_spark.nvidia.ops.cute_dsl.moe_finalize_rmsnorm import (
     moe_finalize_with_rmsnorm,
     supports_moe_finalize,
@@ -476,17 +478,6 @@ class MusePostExpertFinalize:
         contrib = self._norm.forward(rows, out_dtype=torch.float32)
         contrib.mul_(expert_weights.reshape(-1, 1))
         out.copy_(contrib.view(num_tokens, top_k, -1).sum(dim=1))
-
-
-def _attach_post_expert_finalize(
-    quant_method: "MuseSparkModelOptNvFp4FusedMoE | MuseSparkUnquantizedFusedMoE "
-    "| MuseSparkFp8FusedMoE",
-) -> None:
-    """Hand the layer's finalizer to its experts, which exist only now."""
-    assert quant_method.moe_kernel is not None
-    quant_method.moe_kernel.fused_experts.post_gemm2_hook = (
-        quant_method.muse_post_expert_finalize
-    )
 
 
 @dataclass
@@ -878,6 +869,18 @@ class MuseSparkFp8FusedMoE(Fp8PtpcOnlineMoEMethod):
         # FP8 tensors unscaled; the layerwise reload restores its own loaders.
         layer.w13_weight.weight_loader = _reject_direct_reload
         layer.w2_weight.weight_loader = _reject_direct_reload
+
+
+def _attach_post_expert_finalize(
+    quant_method: MuseSparkModelOptNvFp4FusedMoE
+    | MuseSparkUnquantizedFusedMoE
+    | MuseSparkFp8FusedMoE,
+) -> None:
+    """Hand the layer's finalizer to its experts, which exist only now."""
+    assert quant_method.moe_kernel is not None
+    quant_method.moe_kernel.fused_experts.post_gemm2_hook = (
+        quant_method.muse_post_expert_finalize
+    )
 
 
 class MuseSparkRoutedExperts(MuseSparkConsolidatedRoutedExperts):

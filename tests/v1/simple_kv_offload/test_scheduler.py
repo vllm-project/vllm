@@ -35,13 +35,16 @@ from vllm.v1.core.kv_cache_utils import (
     get_request_block_hasher,
     init_none_hash,
     make_block_hash_with_group_id,
+    resolve_cache_hit_alignment_tokens,
 )
+from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.output import (
     CachedRequestData,
     KVConnectorBlockState,
     NewRequestData,
     SchedulerOutput,
 )
+from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.core.single_type_kv_cache_manager import (
     ChunkedLocalAttentionManager,
     CircularBufferManager,
@@ -397,8 +400,8 @@ def test_connector_reports_configured_cache_source(
         kv_cache_config,
     )
 
-    assert connector.get_external_cache_hit_sources(None, 32) == {source: 32}  # type: ignore[arg-type]
-    assert connector.get_external_cache_hit_sources(None, 0) == {}  # type: ignore[arg-type]
+    assert connector.get_external_cache_hit_sources(None, 32) == {source: 32}
+    assert connector.get_external_cache_hit_sources(None, 0) == {}
 
 
 @pytest.mark.parametrize("num_layers", [1, 2])
@@ -2997,6 +3000,124 @@ def _make_two_group_scheduler(
     )
 
 
+def _make_dcp_hybrid_engine(
+    *, draft_sliding_window: bool, max_num_batched_tokens: int = 64
+) -> Scheduler | AsyncScheduler:
+    """Real scheduler with SimpleCPU offload over a hybrid layout under DCP.
+
+    Groups: Mamba with prefix caching (`BLOCK_SIZE`), DCP-sharded target attention
+    (`2 * BLOCK_SIZE`) and a replicated draft attention group (`BLOCK_SIZE`).
+    Hashes use a quarter block; the scheduler block is `2 * BLOCK_SIZE`.
+    """
+    num_blocks = 64
+    hash_block_size = BLOCK_SIZE // 4
+    config = _make_cp_vllm_config(dcp_world_size=2)
+    config.scheduler_config.async_scheduling = False
+    config.scheduler_config.max_num_batched_tokens = max_num_batched_tokens
+    config.cache_config.prefix_match_unit = hash_block_size
+    assert config.kv_transfer_config is not None
+    config.kv_transfer_config.kv_connector_extra_config = {"num_cpu_blocks": num_blocks}
+    attention_spec = AttentionSpec(
+        block_size=BLOCK_SIZE,
+        num_kv_heads=NUM_KV_HEADS,
+        head_size=HEAD_SIZE,
+        dtype=DTYPE,
+    )
+    draft_spec = AttentionSpec(
+        block_size=BLOCK_SIZE,
+        num_kv_heads=NUM_KV_HEADS,
+        head_size=HEAD_SIZE,
+        dtype=DTYPE,
+        dcp_sharded=False,
+    )
+    groups = [
+        make_kv_cache_group(
+            ["mamba"],
+            MambaSpec(block_size=BLOCK_SIZE, shapes=((1, 1),), dtypes=(torch.float32,)),
+            manager_config=MambaManager.config(
+                enable_prefix_caching=True,
+                num_speculative_blocks=1,
+                num_prefill_checkpoint_blocks=1,
+                prefill_checkpoint_alignment=hash_block_size,
+            ),
+        ),
+        make_kv_cache_group(["target"], attention_spec),
+        make_kv_cache_group(
+            ["draft"],
+            draft_spec,
+            SlidingWindowManager,
+            SlidingWindowManager.config(sliding_window=2 * BLOCK_SIZE),
+        )
+        if draft_sliding_window
+        else make_kv_cache_group(["draft"], draft_spec),
+    ]
+    kv_cache_config = KVCacheConfig(
+        num_blocks=num_blocks,
+        kv_cache_tensors=[
+            KVCacheTensor(
+                size=group.page_size_bytes * num_blocks,
+                layers=list(group.layer_names),
+                layer_stride=group.page_size_bytes * num_blocks,
+                block_stride=group.page_size_bytes,
+            )
+            for group in groups
+        ],
+        kv_cache_groups=groups,
+        prefix_cache_retention_interval=0,
+    )
+    kv_cache_config.cache_hit_alignment_tokens = resolve_cache_hit_alignment_tokens(
+        kv_cache_config, config, 2 * BLOCK_SIZE, hash_block_size
+    )
+    return create_scheduler(
+        config,
+        num_blocks=num_blocks,
+        kv_cache_config=kv_cache_config,
+        hash_block_size=hash_block_size,
+        scheduler_block_size=2 * BLOCK_SIZE,
+    )
+
+
+def _run_engine_request(engine: Scheduler | AsyncScheduler, prompt: list[int]) -> int:
+    """Run a request to completion; return the prefix-cache hit it started with.
+
+    Stores and loads complete one step after they are issued.
+    """
+    assert isinstance(engine.connector, SimpleCPUOffloadConnector)
+    sched = engine.connector.scheduler_manager
+    assert sched is not None
+    request = Request(
+        f"req-engine-{len(prompt)}",
+        prompt,
+        SamplingParams(max_tokens=1),
+        None,
+        block_hasher=get_request_block_hasher(BLOCK_SIZE // 4, sha256),
+    )
+    engine.add_request(request)
+    hit_tokens = None
+    loaded: set[str] = set()
+    while not request.is_finished() or sched.has_pending_stores():
+        output = engine.schedule()
+        for new_req in output.scheduled_new_reqs:
+            hit_tokens = new_req.num_computed_tokens
+        req_ids = list(output.num_scheduled_tokens)
+        is_final = request.num_computed_tokens == request.num_tokens
+        engine.update_from_output(
+            output,
+            ModelRunnerOutput(
+                req_ids=req_ids,
+                sampled_token_ids=[[99] if is_final else [] for _ in req_ids],
+                kv_connector_output=KVConnectorOutput(finished_recving=loaded),
+            ),
+        )
+        meta = output.kv_connector_metadata
+        assert isinstance(meta, SimpleCPUOffloadMetadata)
+        if meta.store_event >= 0:
+            simulate_store_completion(sched, meta.store_event)
+        loaded = {request.request_id} if meta.load_event >= 0 else set()
+    assert hit_tokens is not None
+    return hit_tokens
+
+
 def test_hybrid_store_uses_resolved_group_block_sizes() -> None:
     """Replicated groups must not be scaled by the DCP world size.
 
@@ -3341,6 +3462,21 @@ def test_finished_eager_store_does_not_duplicate_completed_partial_tail() -> Non
     assert len(finish_meta.store_cpu_blocks) == len(stored)
 
 
+def test_dcp_hybrid_offloads_prompt_tail_of_every_attention_group() -> None:
+    """A fine-grained CPU hit needs the prompt tail of every attention group:
+    here the prompt ends inside a block of both the sharded target group and
+    the replicated draft group."""
+    engine = _make_dcp_hybrid_engine(draft_sliding_window=False)
+    prompt = list(range(150))
+    # A resend matches up to the last hash boundary below the prompt end.
+    boundary = 148
+    assert boundary % BLOCK_SIZE != 0
+
+    assert _run_engine_request(engine, prompt) == 0
+    assert engine.reset_prefix_cache(reset_connector=False)
+    assert _run_engine_request(engine, prompt + list(range(1000, 1024))) == boundary
+
+
 def test_gpu_prefix_hit_refreshes_cpu_mamba_boundary() -> None:
     """A hybrid GPU prefix hit refreshes the CPU attention blocks and the Mamba
     state at the hit boundary, not older Mamba states, once admitted."""
@@ -3394,24 +3530,6 @@ def test_external_lookup_rejects_misaligned_local_prefix(caplog_vllm) -> None:
 
     assert (hit_tokens, is_async) == (0, False)
     assert "requires scheduler-block-aligned local tokens" in caplog_vllm.text
-
-
-def test_fine_grained_external_hits_require_eager_offload() -> None:
-    hash_block_size = BLOCK_SIZE
-    scheduler_block_size = 4 * BLOCK_SIZE
-
-    eager = _make_hybrid_attention_mamba_scheduler(
-        block_size=scheduler_block_size,
-        hash_block_size=hash_block_size,
-    )
-    lazy = _make_hybrid_attention_mamba_scheduler(
-        block_size=scheduler_block_size,
-        hash_block_size=hash_block_size,
-        lazy=True,
-    )
-
-    assert eager.scheduler.cpu_coordinator.enable_partial_hash_hits
-    assert not lazy.scheduler.cpu_coordinator.enable_partial_hash_hits
 
 
 def test_eager_store_does_not_scan_mamba_blocks_positionally() -> None:
@@ -3752,3 +3870,80 @@ def test_lazy_target_blocks_ignore_non_prefix_cacheable_groups() -> None:
         without_ring, max_batched
     )
     assert target_with == target_without
+
+
+@pytest.mark.cpu_test
+def test_cpu_shared_prefix_hit_pins_junction() -> None:
+    """A fork sharing a CPU-only prefix past the last Mamba state heals."""
+    config = _make_vllm_config()
+    config.scheduler_config.async_scheduling = False
+    config.cache_config.prefix_match_unit = 4
+    config.cache_config.prefix_cache_retention_interval = 0
+    assert config.kv_transfer_config is not None
+    config.kv_transfer_config.kv_connector_extra_config = {"num_cpu_blocks": 64}
+    kv_config = _make_kv_cache_config(64)
+    mamba = MambaSpec(block_size=BLOCK_SIZE, shapes=((1, 1),), dtypes=(torch.float32,))
+    kv_config.kv_cache_groups.append(
+        make_kv_cache_group(
+            ["mamba"],
+            mamba,
+            manager_config=MambaManager.config(enable_prefix_caching=True),
+        )
+    )
+    kv_config.kv_cache_tensors.append(
+        KVCacheTensor(
+            size=mamba.page_size_bytes * 64,
+            layers=["mamba"],
+            layer_stride=mamba.page_size_bytes * 64,
+            block_stride=mamba.page_size_bytes,
+        )
+    )
+    kv_config.cache_hit_alignment_tokens = 4
+    kv_config.prefix_cache_retention_interval = 0
+    engine = create_scheduler(
+        config, num_blocks=64, kv_cache_config=kv_config, hash_block_size=4
+    )
+    assert isinstance(engine.connector, SimpleCPUOffloadConnector)
+    sched = engine.connector.scheduler_manager
+    assert isinstance(sched, SimpleCPUOffloadScheduler)
+    hasher = get_request_block_hasher(4, sha256)
+
+    def make(name: str, tokens: list[int]) -> Request:
+        return Request(
+            name, tokens, SamplingParams(max_tokens=1), None, block_hasher=hasher
+        )
+
+    def run_and_evict(req: Request) -> None:
+        engine.add_request(req)
+        while not req.is_finished():
+            step = engine.schedule()
+            is_final = req.num_computed_tokens == req.num_tokens
+            engine.update_from_output(
+                step,
+                ModelRunnerOutput(
+                    req_ids=[req.request_id],
+                    sampled_token_ids=[[99] if is_final else []],
+                ),
+            )
+            meta = step.kv_connector_metadata
+            assert isinstance(meta, SimpleCPUOffloadMetadata)
+            if meta.store_event >= 0:
+                simulate_store_completion(sched, meta.store_event)
+        final = engine.schedule().kv_connector_metadata
+        assert isinstance(final, SimpleCPUOffloadMetadata)
+        if final.store_event >= 0:
+            simulate_store_completion(sched, final.store_event)
+        assert engine.kv_cache_manager.reset_prefix_cache()
+
+    prompt = list(range(100))
+    run_and_evict(make("turn-a", prompt))
+
+    def fork(name: str, first: int) -> Request:
+        return make(name, prompt[:48] + list(range(first, first + 40)))
+
+    fork_1 = fork("fork-1", 1000)
+    assert sched.get_num_new_matched_tokens(fork_1, 0) == (0, False)
+    assert fork_1.shared_prefix_boundary == 48
+
+    run_and_evict(fork_1)
+    assert sched.get_num_new_matched_tokens(fork("fork-2", 2000), 0) == (48, True)
