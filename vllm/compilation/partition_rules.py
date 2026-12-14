@@ -6,9 +6,8 @@ from __future__ import annotations
 import contextlib
 import threading
 from collections import defaultdict
-from collections.abc import Callable, Generator
+from collections.abc import Generator
 from dataclasses import replace
-from functools import partial
 
 import torch
 
@@ -40,42 +39,6 @@ def should_split(node: torch.fx.Node, splitting_ops: list[str]) -> bool:
         return op_overload_name in splitting_ops or packet_name in splitting_ops
 
     return False
-
-
-def _group_nodes_within_graph_partitions(
-    scheduler: torch._inductor.scheduler.Scheduler,
-    orig_group_fn: Callable[
-        [torch._inductor.scheduler.Scheduler],
-        list[list[torch._inductor.scheduler.BaseSchedulerNode]],
-    ],
-) -> list[list[torch._inductor.scheduler.BaseSchedulerNode]]:
-    """Split Inductor's combo groups at the scheduler's partition boundaries."""
-    from torch._inductor import config
-
-    groups = orig_group_fn(scheduler)
-    if not config.graph_partition or not groups:
-        return groups
-
-    node_to_partition = {}
-    skip_cudagraph = True
-    partition_id = 0
-    for idx, node in enumerate(scheduler.nodes):
-        node_should_partition = scheduler.should_partition(node) is not None
-        if idx > 0 and skip_cudagraph != node_should_partition:
-            partition_id += 1
-        skip_cudagraph = node_should_partition
-        node_to_partition[node] = partition_id
-
-    if partition_id == 0:
-        return groups
-
-    result = []
-    for group in groups:
-        subgroups = defaultdict(list)
-        for node in group:
-            subgroups[node_to_partition.get(node, ("unmapped", id(node)))].append(node)
-        result.extend(subgroups.values())
-    return result
 
 
 def _unwrap_non_owning_owner(
@@ -110,12 +73,12 @@ def _unwrap_non_owning_owner(
     return cur if cur != buf_name else None
 
 
-def _propagate_cross_partition_non_owning_owners(
+def _propagate_cross_partition_concat_owners(
     scheduler: torch._inductor.scheduler.Scheduler,
     partitions: list[torch._inductor.scheduler.PartitionType],
     signatures: list[torch._inductor.ir.GraphPartitionSignature],
 ) -> list[torch._inductor.ir.GraphPartitionSignature]:
-    """Pass shared backing buffers between partitions that touch them."""
+    """Pass shared concat buffers between partitions that touch them."""
     from torch._inductor import ir
     from torch._inductor.dependencies import WeakDep
     from torch._inductor.virtualized import V
@@ -123,6 +86,9 @@ def _propagate_cross_partition_non_owning_owners(
     if len(partitions) <= 1:
         return signatures
 
+    # Before PyTorch 2.15 (pytorch/pytorch#200865), get_graph_partition_signature
+    # omits ConcatKernel buffers written via NonOwningLayout in earlier partitions.
+    # Other aliases, such as TMADescriptor, only read their backing tensor.
     name_to_node = scheduler.get_name_to_nodes()
     graph_inputs = set(V.graph.graph_inputs)
     constants = set(V.graph.constants)
@@ -143,12 +109,13 @@ def _propagate_cross_partition_non_owning_owners(
                 and owner not in constants
                 and owner not in removed
                 and owner in name_to_node
+                and isinstance(name_to_node[owner], ir.ConcatKernel)
                 and not isinstance(name_to_node[owner].get_output_spec(), ir.NoneLayout)
             ):
                 view_to_owner[name] = owner
 
-    non_owning_owners = set(view_to_owner.values())
-    if not non_owning_owners:
+    concat_owners = set(view_to_owner.values())
+    if not concat_owners:
         return signatures
 
     allocating_parts: dict[str, list[int]] = defaultdict(list)
@@ -156,7 +123,7 @@ def _propagate_cross_partition_non_owning_owners(
     real_names = scheduler.mutation_real_name
     for idx, partition in enumerate(partitions):
         out_names = partition_outputs[idx]
-        allocated = non_owning_owners.intersection(out_names)
+        allocated = concat_owners.intersection(out_names)
         allocated.update(
             view_to_owner[name] for name in out_names if name in view_to_owner
         )
@@ -173,7 +140,7 @@ def _propagate_cross_partition_non_owning_owners(
                 for dep in node.read_writes.reads | node.read_writes.writes
                 if not isinstance(dep, WeakDep)
             )
-        for owner in sorted(non_owning_owners & touched):
+        for owner in sorted(concat_owners & touched):
             touching_parts[owner].append(idx)
 
     graph_outputs = {real_names.get(name, name) for name in V.graph.get_output_names()}
@@ -187,6 +154,10 @@ def _propagate_cross_partition_non_owning_owners(
         first = allocating_parts[owner][0]
         later = [idx for idx in parts if idx > first]
         if not later:
+            continue
+        if owner in output_names[first] and all(
+            owner in signatures[idx].input_nodes for idx in later
+        ):
             continue
 
         owner_node = name_to_node[owner]
@@ -241,8 +212,6 @@ def _propagate_cross_partition_non_owning_owners(
 
 _PATCH_LOCK = threading.Lock()
 _ACTIVE_PATCH_DEPTH = 0
-_ORIG_GROUP_FN = None
-_ORIG_GROUP_ATTR = None
 _ORIG_GET_PARTITION_SIGNATURE = None
 
 
@@ -266,20 +235,13 @@ def inductor_partition_rule_context(
         return
 
     from torch._inductor import config
-    from torch._inductor.scheduler import ForeachKernelSchedulerNode, Scheduler
+    from torch._inductor.scheduler import Scheduler
 
-    global _ACTIVE_PATCH_DEPTH, _ORIG_GROUP_FN, _ORIG_GROUP_ATTR
-    global _ORIG_GET_PARTITION_SIGNATURE
+    global _ACTIVE_PATCH_DEPTH, _ORIG_GET_PARTITION_SIGNATURE
 
     with config.patch(custom_should_partition_ops=splitting_ops):
         with _PATCH_LOCK:
             if _ACTIVE_PATCH_DEPTH == 0:
-                _ORIG_GROUP_FN = (
-                    ForeachKernelSchedulerNode.group_algorithm_for_combo_kernels
-                )
-                _ORIG_GROUP_ATTR = vars(ForeachKernelSchedulerNode)[
-                    "group_algorithm_for_combo_kernels"
-                ]
                 orig_signature = Scheduler.get_graph_partition_signature
                 _ORIG_GET_PARTITION_SIGNATURE = vars(Scheduler)[
                     "get_graph_partition_signature"
@@ -291,16 +253,10 @@ def inductor_partition_rule_context(
                     skip_cudagraphs: list[bool],
                 ) -> list[torch._inductor.ir.GraphPartitionSignature]:
                     signatures = orig_signature(self, partitions, skip_cudagraphs)
-                    return _propagate_cross_partition_non_owning_owners(
+                    return _propagate_cross_partition_concat_owners(
                         self, partitions, signatures
                     )
 
-                ForeachKernelSchedulerNode.set_group_algorithm_for_combo_kernels(
-                    partial(
-                        _group_nodes_within_graph_partitions,
-                        orig_group_fn=_ORIG_GROUP_FN,
-                    )
-                )
                 Scheduler.get_graph_partition_signature = get_graph_partition_signature
             _ACTIVE_PATCH_DEPTH += 1
 
@@ -314,12 +270,7 @@ def inductor_partition_rule_context(
             with _PATCH_LOCK:
                 _ACTIVE_PATCH_DEPTH -= 1
                 if _ACTIVE_PATCH_DEPTH == 0:
-                    ForeachKernelSchedulerNode.group_algorithm_for_combo_kernels = (
-                        _ORIG_GROUP_ATTR
-                    )
                     Scheduler.get_graph_partition_signature = (
                         _ORIG_GET_PARTITION_SIGNATURE
                     )
-                    _ORIG_GROUP_FN = _ORIG_GROUP_ATTR = (
-                        _ORIG_GET_PARTITION_SIGNATURE
-                    ) = None
+                    _ORIG_GET_PARTITION_SIGNATURE = None

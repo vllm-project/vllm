@@ -1,13 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Regression tests for combo grouping and backing buffers across partitions."""
+"""Regression tests for concat backing buffers across partitions."""
 
 import threading
 from collections.abc import Callable
-from contextlib import AbstractContextManager, ExitStack, nullcontext
+from contextlib import ExitStack, nullcontext
 from dataclasses import replace
 from types import SimpleNamespace
-from unittest.mock import patch
 
 import pytest
 import sympy
@@ -15,11 +14,7 @@ import torch
 import torch.nn.functional as F
 from torch._inductor import config, ir
 from torch._inductor.dependencies import StarDep, WeakDep
-from torch._inductor.scheduler import (
-    ForeachKernelSchedulerNode,
-    PartitionType,
-    Scheduler,
-)
+from torch._inductor.scheduler import PartitionType, Scheduler
 from torch._inductor.utils import (
     CUDAGraphWrapperMetadata,
     PartitionFnType,
@@ -30,8 +25,7 @@ from torch._inductor.virtualized import V
 from torch.utils._ordered_set import OrderedSet
 
 from vllm.compilation.partition_rules import (
-    _group_nodes_within_graph_partitions,
-    _propagate_cross_partition_non_owning_owners,
+    _propagate_cross_partition_concat_owners,
     _unwrap_non_owning_owner,
     inductor_partition_rule_context,
 )
@@ -42,8 +36,6 @@ from vllm.compilation.partition_rules import (
 def test_inductor_partition_rule_context_restores_state_on_normal_and_error_exit(
     splitting_ops: list[str] | None, raise_error: bool
 ) -> None:
-    group_attr = "group_algorithm_for_combo_kernels"
-    saved_group = vars(ForeachKernelSchedulerNode)[group_attr]
     saved_signature = Scheduler.get_graph_partition_signature
     saved_ops = ["test_vllm_73617::existing_op"]
 
@@ -54,9 +46,6 @@ def test_inductor_partition_rule_context_restores_state_on_normal_and_error_exit
             inductor_partition_rule_context(splitting_ops),
         ):
             assert config.custom_should_partition_ops == (splitting_ops or saved_ops)
-            assert (vars(ForeachKernelSchedulerNode)[group_attr] is saved_group) == (
-                not splitting_ops
-            )
             assert (Scheduler.get_graph_partition_signature is saved_signature) == (
                 not splitting_ops
             )
@@ -64,7 +53,6 @@ def test_inductor_partition_rule_context_restores_state_on_normal_and_error_exit
                 raise RuntimeError("compile failed")
 
         assert config.custom_should_partition_ops == saved_ops
-        assert vars(ForeachKernelSchedulerNode)[group_attr] is saved_group
         assert Scheduler.get_graph_partition_signature is saved_signature
 
 
@@ -72,10 +60,7 @@ def test_inductor_partition_rule_context_restores_state_on_normal_and_error_exit
 def test_inductor_partition_rule_context_restores_overlapping_hooks(
     outer_exits_first: bool,
 ) -> None:
-    group_attr = "group_algorithm_for_combo_kernels"
-    signature_attr = "get_graph_partition_signature"
-    saved_group = vars(ForeachKernelSchedulerNode)[group_attr]
-    saved_signature = vars(Scheduler)[signature_attr]
+    saved_signature = Scheduler.get_graph_partition_signature
     saved_ops = config.custom_should_partition_ops
     ops_a = ["test_vllm_73617::split_op"]
     ops_b = ["test_vllm_73617::other_op"]
@@ -89,15 +74,12 @@ def test_inductor_partition_rule_context_restores_overlapping_hooks(
         ExitStack() as inner,
     ):
         outer.enter_context(inductor_partition_rule_context(ops_a))
-        active_group = vars(ForeachKernelSchedulerNode)[group_attr]
-        active_signature = vars(Scheduler)[signature_attr]
-        assert active_group is not saved_group
+        active_signature = Scheduler.get_graph_partition_signature
         assert active_signature is not saved_signature
         assert config.custom_should_partition_ops == ops_a
 
         inner.enter_context(inductor_partition_rule_context(ops_b))
-        assert vars(ForeachKernelSchedulerNode)[group_attr] is active_group
-        assert vars(Scheduler)[signature_attr] is active_signature
+        assert Scheduler.get_graph_partition_signature is active_signature
         assert config.custom_should_partition_ops == ops_b
 
         if outer_exits_first:
@@ -105,21 +87,16 @@ def test_inductor_partition_rule_context_restores_overlapping_hooks(
         else:
             inner.close()
             assert config.custom_should_partition_ops == ops_a
-        assert vars(ForeachKernelSchedulerNode)[group_attr] is active_group
-        assert vars(Scheduler)[signature_attr] is active_signature
+        assert Scheduler.get_graph_partition_signature is active_signature
 
-    assert vars(ForeachKernelSchedulerNode)[group_attr] is saved_group
-    assert vars(Scheduler)[signature_attr] is saved_signature
+    assert Scheduler.get_graph_partition_signature is saved_signature
     assert config.custom_should_partition_ops == saved_ops
 
 
 def test_inductor_partition_rule_context_allows_concurrent_threads_without_deadlock() -> (  # noqa: E501
     None
 ):
-    group_attr = "group_algorithm_for_combo_kernels"
-    signature_attr = "get_graph_partition_signature"
-    saved_group = vars(ForeachKernelSchedulerNode)[group_attr]
-    saved_signature = vars(Scheduler)[signature_attr]
+    saved_signature = Scheduler.get_graph_partition_signature
     saved_ops = config.custom_should_partition_ops
     ops_a = ["test_vllm_73617::split_op"]
     ops_b = ["test_vllm_73617::other_op"]
@@ -134,8 +111,7 @@ def test_inductor_partition_rule_context_allows_concurrent_threads_without_deadl
             worker_observations.append(
                 (
                     config.custom_should_partition_ops,
-                    vars(ForeachKernelSchedulerNode)[group_attr],
-                    vars(Scheduler)[signature_attr],
+                    Scheduler.get_graph_partition_signature,
                 )
             )
             worker_entered.set()
@@ -145,22 +121,18 @@ def test_inductor_partition_rule_context_allows_concurrent_threads_without_deadl
 
     worker = threading.Thread(target=run_worker, daemon=True)
     with ExitStack() as cleanup, inductor_partition_rule_context(ops_a):
-        active_group = vars(ForeachKernelSchedulerNode)[group_attr]
-        active_signature = vars(Scheduler)[signature_attr]
-        assert active_group is not saved_group
+        active_signature = Scheduler.get_graph_partition_signature
         assert active_signature is not saved_signature
 
         worker.start()
         cleanup.callback(worker.join, timeout=5)
         try:
             assert worker_entered.wait(timeout=5)
-            worker_ops, worker_group, worker_signature = worker_observations[0]
+            worker_ops, worker_signature = worker_observations[0]
             assert worker_ops == ops_b
-            assert worker_group is active_group
             assert worker_signature is active_signature
             assert config.custom_should_partition_ops == ops_a
-            assert vars(ForeachKernelSchedulerNode)[group_attr] is active_group
-            assert vars(Scheduler)[signature_attr] is active_signature
+            assert Scheduler.get_graph_partition_signature is active_signature
         finally:
             parent_checked.set()
 
@@ -168,41 +140,10 @@ def test_inductor_partition_rule_context_allows_concurrent_threads_without_deadl
         assert not worker.is_alive()
         assert worker_restored.is_set()
         assert config.custom_should_partition_ops == ops_a
-        assert vars(ForeachKernelSchedulerNode)[group_attr] is active_group
-        assert vars(Scheduler)[signature_attr] is active_signature
+        assert Scheduler.get_graph_partition_signature is active_signature
 
     assert config.custom_should_partition_ops == saved_ops
-    assert vars(ForeachKernelSchedulerNode)[group_attr] is saved_group
-    assert vars(Scheduler)[signature_attr] is saved_signature
-
-
-def test_group_nodes_within_graph_partitions_splits_cross_partition_preserves_intra_partition() -> (  # noqa: E501
-    None
-):
-    first, parallel, split, later, unknown = (object() for _ in range(5))
-    groups = [[first, later, parallel], [unknown, split]]
-    reasons = {split: "custom partition op"}
-    scheduler = SimpleNamespace(
-        nodes=[first, parallel, split, later],
-        should_partition=reasons.get,
-    )
-
-    def orig_group_fn(_scheduler: SimpleNamespace) -> list[list[object]]:
-        return groups
-
-    with config.patch(graph_partition=True):
-        assert _group_nodes_within_graph_partitions(scheduler, orig_group_fn) == [
-            [first, parallel],
-            [later],
-            [unknown],
-            [split],
-        ]
-
-        reasons.update(dict.fromkeys(scheduler.nodes, "cudagraphs disabled"))
-        assert _group_nodes_within_graph_partitions(scheduler, orig_group_fn) is groups
-
-    with config.patch(graph_partition=False):
-        assert _group_nodes_within_graph_partitions(scheduler, orig_group_fn) is groups
+    assert Scheduler.get_graph_partition_signature is saved_signature
 
 
 def test_unwrap_non_owning_owner_crosses_nested_views_and_storage_boxes() -> None:
@@ -246,7 +187,7 @@ def _make_partition_node(
     [WeakDep(name="buf_cat_mutated", mutating_buf="other"), StarDep("buf_cat_mutated")],
     ids=["weak_dep", "read_only"],
 )
-def test_propagate_cross_partition_non_owning_owners_tracks_backing_buffer(
+def test_propagate_cross_partition_concat_owners_tracks_backing_buffer(
     mid_touch: str | None, graph_output: bool, early_dep: StarDep | WeakDep
 ) -> None:
     device = torch.device("cpu")
@@ -257,8 +198,10 @@ def test_propagate_cross_partition_non_owning_owners_tracks_backing_buffer(
         )
         for name in ("arg1", "arg0")
     }
-    owner = ir.Buffer(
-        name="buf_cat", layout=ir.FixedLayout(device, torch.float32, [rows, 12])
+    owner = ir.ConcatKernel(
+        name="buf_cat",
+        layout=ir.FixedLayout(device, torch.float32, [rows, 12]),
+        inputs=[],
     )
     views = []
     for i in range(3):
@@ -339,7 +282,7 @@ def test_propagate_cross_partition_non_owning_owners_tracks_backing_buffer(
         get_output_names=lambda: ["buf_cat_mutated"] if graph_output else [],
     )
     with V.set_graph_handler(graph):
-        result = _propagate_cross_partition_non_owning_owners(
+        result = _propagate_cross_partition_concat_owners(
             scheduler, partitions, signatures
         )
 
@@ -389,11 +332,11 @@ def test_propagate_cross_partition_non_owning_owners_tracks_backing_buffer(
         pytest.param(False, "view_first", False, id="view_read_after_owner"),
     ],
 )
-def test_propagate_cross_partition_non_owning_owners_reconciles_final_touch(
+def test_propagate_cross_partition_concat_owners_reconciles_final_touch(
     existing_input: bool, touch_order: str | None, graph_output: bool
 ) -> None:
     layout = ir.FixedLayout(torch.device("cpu"), torch.float32, [4])
-    owner = ir.Buffer(name="buf_cat", layout=layout)
+    owner = ir.ConcatKernel(name="buf_cat", layout=layout, inputs=[])
     alias = ir.Buffer(name="buf_cat_mutated", layout=layout)
     view_layout = ir.NonOwningLayout(
         ir.ReinterpretView(data=ir.StorageBox(owner), layout=layout)
@@ -441,7 +384,7 @@ def test_propagate_cross_partition_non_owning_owners_reconciles_final_touch(
         get_output_names=lambda: ["buf_cat"] if graph_output else [],
     )
     with V.set_graph_handler(graph):
-        first_sig, last_sig = _propagate_cross_partition_non_owning_owners(
+        first_sig, last_sig = _propagate_cross_partition_concat_owners(
             scheduler, partitions, [first_sig, last_sig]
         )
 
@@ -456,6 +399,77 @@ def test_propagate_cross_partition_non_owning_owners_reconciles_final_touch(
     assert last_sig.output_nodes == (
         [last_view, owner] if graph_output else [last_view]
     )
+
+
+def _assert_ownership_unchanged(owner: ir.Buffer, *, propagated: bool) -> None:
+    name = owner.get_name()
+    view = ir.ReinterpretView(data=ir.StorageBox(owner), layout=owner.layout)
+    alias = ir.Buffer(name="buf_view", layout=ir.NonOwningLayout(view))
+    first, last = (alias, owner) if propagated else (owner, alias)
+    nodes = [
+        _make_partition_node(first, last_usage=(name,)),
+        _make_partition_node(reads=(StarDep(name),), last_usage=(name,)),
+        _make_partition_node(last, last_usage=(name,)),
+    ]
+    buffers = nodes[0].outputs_by_name | nodes[2].outputs_by_name
+    scheduler = SimpleNamespace(
+        name_to_buf=buffers,
+        get_name_to_nodes=lambda: {key: buf.node for key, buf in buffers.items()},
+        get_graph_partition_symbol_inputs=lambda _nodes, _inputs: pytest.fail(
+            "unexpected symbol refresh"
+        ),
+        mutation_real_name={},
+    )
+    graph = SimpleNamespace(
+        graph_inputs={},
+        constants={},
+        removed_buffers=set(),
+        get_output_names=lambda: [],
+    )
+
+    signatures = [
+        ir.GraphPartitionSignature(
+            symbol_inputs=OrderedSet(),
+            input_nodes={name: owner} if propagated and idx else {},
+            output_nodes=[owner] if idx == 0 else [],
+            input_deallocation={name: False} if propagated and idx else {},
+            skip_cudagraph=False,
+            constant_names=[],
+        )
+        for idx in range(len(nodes))
+    ]
+    original = signatures.copy()
+    usages = [node.last_usage for node in nodes]
+    with V.set_graph_handler(graph):
+        result = _propagate_cross_partition_concat_owners(
+            scheduler, [[node] for node in nodes], signatures
+        )
+
+    assert result is signatures
+    for idx, node in enumerate(nodes):
+        sig = result[idx]
+        assert sig is original[idx]
+        assert sig.input_nodes == ({name: owner} if propagated and idx else {})
+        assert sig.output_nodes == ([owner] if idx == 0 else [])
+        assert sig.input_deallocation == ({name: False} if propagated and idx else {})
+        assert sig.symbol_inputs == OrderedSet()
+        assert sig.skip_cudagraph is False
+        assert sig.constant_names == []
+        assert node.last_usage is usages[idx]
+        assert node.last_usage == OrderedSet([name])
+
+
+def test_propagate_cross_partition_concat_owners_ignores_non_concat_non_owning_owner() -> (  # noqa: E501
+    None
+):
+    layout = ir.FixedLayout(torch.device("cpu"), torch.float32, [4])
+    _assert_ownership_unchanged(ir.Buffer(name="buf", layout=layout), propagated=False)
+
+
+def test_propagate_cross_partition_concat_owners_noop_when_already_propagated() -> None:
+    layout = ir.FixedLayout(torch.device("cpu"), torch.float32, [4])
+    owner = ir.ConcatKernel(name="buf_cat", layout=layout, inputs=[])
+    _assert_ownership_unchanged(owner, propagated=True)
 
 
 @torch.library.custom_op(
@@ -481,15 +495,49 @@ def _compile_with_poisoned_allocations(
     x: torch.Tensor,
     monkeypatch: pytest.MonkeyPatch,
     *,
-    partition_rules: AbstractContextManager[None],
     combo_kernels: bool,
     poison: float,
     poisoned_shape: tuple[int, ...],
+    expected_writers: list[int] | None = None,
 ) -> tuple[torch.Tensor | tuple[torch.Tensor, ...], int]:
     from torch._C._dynamo import guards
 
     partition_counts: list[int] = []
-    poisoned_allocations: set[tuple[int, ...]] = set()
+    poisoned_allocations = 0
+    forwarded_buffers: dict[str, list[int]] = {}
+
+    def inspect_signatures(
+        scheduler: Scheduler,
+        partitions: list[PartitionType],
+        skip_cudagraphs: list[bool],
+    ) -> list[ir.GraphPartitionSignature]:
+        signatures = get_signature(scheduler, partitions, skip_cudagraphs)
+        writers: dict[str, list[int]] = {}
+        for idx, partition in enumerate(partitions):
+            aliases = {
+                name
+                for node in partition
+                for buf in node.get_outputs()
+                for name in buf.get_aliases()
+            }
+            for name in aliases:
+                writers.setdefault(name, []).append(idx)
+
+        for name, parts in writers.items():
+            if len(parts) < 2:
+                continue
+            first, *later = parts
+            for buf in signatures[first].output_nodes:
+                if (
+                    isinstance(buf, ir.ConcatKernel)
+                    and buf.get_name() == name
+                    and tuple(buf.get_size()) == poisoned_shape
+                ):
+                    assert all(
+                        signatures[idx].input_nodes[name] is buf for idx in later
+                    )
+                    forwarded_buffers[name] = parts
+        return signatures
 
     def wrapper(
         partition: PartitionFnType, metadata: CUDAGraphWrapperMetadata
@@ -502,9 +550,10 @@ def _compile_with_poisoned_allocations(
     def poisoned_empty_strided(
         size: tuple[int, ...], stride: tuple[int, ...], dtype: torch.dtype
     ) -> torch.Tensor:
+        nonlocal poisoned_allocations
         buffer = empty_strided(size, stride, dtype)
         if size == poisoned_shape and buffer.is_floating_point():
-            poisoned_allocations.add(size)
+            poisoned_allocations += 1
             buffer.fill_(poison)
         return buffer
 
@@ -512,7 +561,6 @@ def _compile_with_poisoned_allocations(
     set_customized_partition_wrappers(wrapper)
     try:
         with (
-            monkeypatch.context() as allocations,
             config.patch(
                 graph_partition=True,
                 combo_kernels=combo_kernels,
@@ -520,16 +568,26 @@ def _compile_with_poisoned_allocations(
                 force_disable_caches=True,
                 **{"triton.cudagraphs": False},
             ),
-            partition_rules,
+            inductor_partition_rule_context(["test_vllm_73617::split_op"]),
+            monkeypatch.context() as hooks,
         ):
-            allocations.setattr(guards, "_empty_strided_cuda", poisoned_empty_strided)
+            get_signature = Scheduler.get_graph_partition_signature
+            hooks.setattr(
+                Scheduler, "get_graph_partition_signature", inspect_signatures
+            )
+            hooks.setattr(guards, "_empty_strided_cuda", poisoned_empty_strided)
             out = torch.compile(fn, backend="inductor", fullgraph=True, dynamic=False)(
                 x
             )
     finally:
         set_customized_partition_wrappers(saved_wrapper)
 
-    assert poisoned_shape in poisoned_allocations
+    assert poisoned_allocations > 0
+    if expected_writers is not None:
+        assert poisoned_allocations == 1
+        assert list(forwarded_buffers.values()) == [expected_writers]
+    if combo_kernels:
+        assert forwarded_buffers, "Inductor did not forward a padded backing buffer"
     assert partition_counts == [len(partition_counts)] * len(partition_counts)
     return out, len(partition_counts)
 
@@ -550,7 +608,6 @@ def test_cross_partition_concat_non_owning_layout_cuda(
         fn,
         x,
         monkeypatch,
-        partition_rules=inductor_partition_rule_context(["test_vllm_73617::split_op"]),
         combo_kernels=False,
         poison=777.0,
         poisoned_shape=(8192,),
@@ -584,7 +641,6 @@ def test_combo_kernels_pad_across_partitions_cuda(
         _three_layer_pad_tails,
         x,
         monkeypatch,
-        partition_rules=inductor_partition_rule_context(["test_vllm_73617::split_op"]),
         combo_kernels=True,
         poison=float("nan"),
         poisoned_shape=(32, 3072),
@@ -597,54 +653,28 @@ def test_combo_kernels_pad_across_partitions_cuda(
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-def test_propagate_cross_partition_non_owning_owners_cuda(
+def test_cross_partition_three_way_concat_cuda(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    poisoned_shape = (32, 3072)
-    forwarded_buffers: set[str] = set()
-    get_signature = Scheduler.get_graph_partition_signature
+    def fn(x: torch.Tensor) -> torch.Tensor:
+        a = (x * 2).sum(0, keepdim=True)
+        b = _split_op(x * a)
+        c = (b * 3).sum(0, keepdim=True)
+        d = _split_op(x * c)
+        e = (d * 4).sum(0, keepdim=True)
+        return torch.cat([a, c, e])
 
-    def propagate_owners(
-        scheduler: Scheduler,
-        partitions: list[PartitionType],
-        skip_cudagraphs: list[bool],
-    ) -> list[ir.GraphPartitionSignature]:
-        signatures = get_signature(scheduler, partitions, skip_cudagraphs)
-        output_names = [
-            {node.get_name() for node in sig.output_nodes} for sig in signatures
-        ]
-        signatures = _propagate_cross_partition_non_owning_owners(
-            scheduler, partitions, signatures
-        )
-        for sig, original_names in zip(signatures, output_names, strict=True):
-            forwarded_buffers.update(
-                node.get_name()
-                for node in sig.output_nodes
-                if node.get_name() not in original_names
-                and tuple(node.get_size()) == poisoned_shape
-            )
-        return signatures
+    x = torch.ones((64, 128), device="cuda", dtype=torch.float32)
+    out, num_partitions = _compile_with_poisoned_allocations(
+        fn,
+        x,
+        monkeypatch,
+        combo_kernels=False,
+        poison=float("nan"),
+        poisoned_shape=(3, 128),
+        expected_writers=[0, 2, 4],
+    )
 
-    # Give Dynamo a separate entry point from the test that enables both hooks.
-    def fn(x: torch.Tensor) -> tuple[torch.Tensor, ...]:
-        return _three_layer_pad_tails(x)
-
-    x = torch.ones((32, 2880), device="cuda", dtype=torch.float32)
-    with config.patch(custom_should_partition_ops=["test_vllm_73617::split_op"]):
-        tails, num_partitions = _compile_with_poisoned_allocations(
-            fn,
-            x,
-            monkeypatch,
-            partition_rules=patch.object(
-                Scheduler, "get_graph_partition_signature", propagate_owners
-            ),
-            combo_kernels=True,
-            poison=float("nan"),
-            poisoned_shape=poisoned_shape,
-        )
-
-    assert forwarded_buffers, "Inductor did not forward a padded backing buffer"
     assert num_partitions >= 3
-    assert isinstance(tails, tuple) and len(tails) == 3
-    for tail in tails:
-        assert torch.equal(tail, torch.zeros_like(tail))
+    assert isinstance(out, torch.Tensor)
+    assert torch.equal(out, fn(x))
