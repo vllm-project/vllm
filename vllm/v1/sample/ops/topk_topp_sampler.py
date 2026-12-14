@@ -14,7 +14,9 @@ from vllm.triton_utils import HAS_TRITON
 from vllm.utils.flashinfer import has_flashinfer
 
 if HAS_TRITON:
-    from vllm.v1.sample.ops import topk_topp_triton
+    from vllm.v1.sample.ops import get_triton_topk_topp_backend
+
+    topk_topp_triton = get_triton_topk_topp_backend()
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
