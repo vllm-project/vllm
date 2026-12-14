@@ -30,6 +30,7 @@ from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
 from vllm.v1.kv_offload.cpu.engines.base import CopyBatch, CopyEngine, CopyStream
 from vllm.v1.kv_offload.cpu.engines.torch import TorchCopyEngine, TorchEngineConfig
 from vllm.v1.kv_offload.cpu.platforms import cuda as cuda_module
+from vllm.v1.kv_offload.cpu.platforms.base import DeviceRuntime
 from vllm.v1.kv_offload.cpu.platforms.cuda import CudaRuntime
 from vllm.v1.kv_offload.cpu.platforms.factory import get_device_runtime
 from vllm.v1.kv_offload.cpu.platforms.rocm import RocmRuntime
@@ -212,14 +213,8 @@ def test_autotune_runs_on_rank0_only(monkeypatch: pytest.MonkeyPatch) -> None:
     assert measured_on == [0]
 
 
-@pytest.mark.skipif(
-    not current_platform.is_cuda(), reason="Triton swap fast path requires CUDA"
-)
-def test_worker_autotunes_its_load_handlers() -> None:
-    """With enable_load_path_autotune, the worker measures once and both load
-    handlers use the result; the store handler is untouched."""
-    page = 4096
-    kv_caches = CanonicalKVCaches(
+def _single_page_kv_caches(page: int) -> CanonicalKVCaches:
+    return CanonicalKVCaches(
         tensors=[
             CanonicalKVCacheTensor(
                 tensor=torch.zeros((64, page), dtype=torch.int8, device="cuda"),
@@ -228,14 +223,23 @@ def test_worker_autotunes_its_load_handlers() -> None:
         ],
         group_data_refs=[[CanonicalKVCacheRef(tensor_idx=0, page_size_bytes=page)]],
     )
-    results: list[int | None] = []
 
-    def run_autotune(measure):
-        results.append(measure())
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda(), reason="Triton swap fast path requires CUDA"
+)
+def test_worker_autotunes_its_load_handlers() -> None:
+    """With enable_load_path_autotune, the worker measures once and both load
+    handlers use the result; the store handler is untouched."""
+    page = 4096
+    results: list[dict] = []
+
+    def run_autotune(tune):
+        results.append(tune())
         return results[-1]
 
     worker = CPUOffloadingWorker(
-        kv_caches=kv_caches,
+        kv_caches=_single_page_kv_caches(page),
         blocks_per_chunk=1,
         num_cpu_chunks=512,
         enable_load_path_autotune=True,
@@ -243,6 +247,7 @@ def test_worker_autotunes_its_load_handlers() -> None:
     )
 
     assert len(results) == 1
+    min_n = results[0][(page,)]
     store_engine = worker._store_handler._engine
     assert isinstance(store_engine, TorchCopyEngine)
     assert store_engine.config.copy_fn is ops.swap_blocks_batch
@@ -250,11 +255,85 @@ def test_worker_autotunes_its_load_handlers() -> None:
         engine = handler._engine
         assert isinstance(engine, TorchCopyEngine)
         fn = engine.config.copy_fn
-        if results[0] is None:
+        if min_n is None:
             assert fn is ops.swap_blocks_batch
         else:
             assert isinstance(fn, functools.partial)
-            assert fn.keywords["min_n"] == results[0]
+            assert fn.keywords["min_n"] == min_n
+    worker.shutdown()
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda(), reason="Triton swap fast path requires CUDA"
+)
+@pytest.mark.parametrize("rank", [0, 1])
+def test_autotune_is_entered_when_host_registration_fails(rank: int) -> None:
+    """A rank whose host registration failed loads over DMA but still enters
+    run_autotune, so the other ranks don't wait for it in the collective."""
+    page = 4096
+    registrar = MagicMock(spec=DeviceRuntime)
+    registrar.register_host.return_value = False
+    cpu_page_size = round_up(page, SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT)
+    region = SharedOffloadRegion(
+        engine_id=str(uuid.uuid4()),
+        num_chunks=512,
+        rank=0,
+        kv_bytes_per_chunk=cpu_page_size,
+        cpu_page_size=cpu_page_size,
+        registrar=registrar,
+    )
+    entered: list[int] = []
+
+    def run_autotune(tune):
+        entered.append(rank)
+        return tune() if rank == 0 else {}
+
+    worker = CPUOffloadingWorker(
+        kv_caches=_single_page_kv_caches(page),
+        blocks_per_chunk=1,
+        num_cpu_chunks=512,
+        mmap_region=region,
+        enable_load_path_autotune=True,
+        run_autotune=run_autotune,
+    )
+
+    assert not region.is_pinned
+    assert entered == [rank]
+    engine = worker._load_handler._engine
+    assert isinstance(engine, TorchCopyEngine)
+    assert engine.config.copy_fn is ops.swap_blocks_batch
+    worker.shutdown()
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda() or not cuda_module.HAS_TRITON,
+    reason="Triton swap fast path requires CUDA",
+)
+@pytest.mark.parametrize(
+    "measured, reused",
+    [({(4096,): 37}, True), ({(8192,): 37}, False), ({}, False)],
+    ids=["same_copy_sizes", "other_copy_sizes", "nothing_measured"],
+)
+def test_measured_cutoff_is_reused_only_for_the_same_copy_sizes(
+    measured: dict, reused: bool
+) -> None:
+    """A rank reuses the measured cutoff only if its copy sizes are the measured
+    ones (PP stages may differ); otherwise it keeps the default."""
+    worker = CPUOffloadingWorker(
+        kv_caches=_single_page_kv_caches(4096),
+        blocks_per_chunk=1,
+        num_cpu_chunks=512,
+        enable_load_path_autotune=True,
+        run_autotune=lambda tune: measured,
+    )
+
+    default = {"bytes_per_chunk": 4096}
+    for handler in (worker._load_handler, worker._expedited_load_handler):
+        engine = handler._engine
+        assert isinstance(engine, TorchCopyEngine)
+        fn = engine.config.copy_fn
+        assert isinstance(fn, functools.partial)
+        assert fn.keywords == ({**default, "min_n": 37} if reused else default)
     worker.shutdown()
 
 

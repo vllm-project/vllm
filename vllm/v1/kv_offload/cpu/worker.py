@@ -775,7 +775,7 @@ class CPUOffloadingWorker(OffloadingWorker):
         prefault_shard: tuple[int, int] | None = None,
         pin_pace: float = 2.0,
         enable_load_path_autotune: bool = False,
-        run_autotune: Callable[[Callable[[], int | None]], int | None] | None = None,
+        run_autotune: Callable[[Callable[[], dict]], dict] | None = None,
         runtime: DeviceRuntime | None = None,
     ):
         """defer_host_setup leaves pre-faulting and pinning mmap_region to
@@ -787,7 +787,9 @@ class CPUOffloadingWorker(OffloadingWorker):
         region, so it cannot be combined with defer_host_setup or
         canonical_layout. run_autotune runs the measurement on one worker and
         returns its result on every worker, so ranks sharing a PCIe link don't
-        measure at the same time; None measures on this worker."""
+        measure at the same time; None measures on this worker. Every worker
+        calls it, and one whose copy sizes differ from the measured ones keeps
+        the default cutoff."""
         assert not enable_load_path_autotune or not (
             defer_host_setup or canonical_layout
         )
@@ -878,30 +880,49 @@ class CPUOffloadingWorker(OffloadingWorker):
 
         load_engine = None
         if enable_load_path_autotune:
+            copy_sizes = tuple(sorted(set(page_sizes)))
+            tuned: dict[tuple[int, ...], int | None] = {}
 
-            def autotune(copy_sizes: list[int], bytes_per_chunk: int) -> int | None:
+            def create_load_engine(
+                autotune: Callable[[list[int], int], int | None] | None = None,
+            ) -> CopyEngine:
+                return self._runtime.create_copy_engine(
+                    device_to_cpu=False,
+                    host_memory_is_pinned=host_memory_is_pinned,
+                    page_sizes=page_sizes,
+                    autotune=autotune,
+                )
+
+            def autotune(sizes: list[int], bytes_per_chunk: int) -> int | None:
                 # Imported on use: it loads the CUDA runtime module.
                 from vllm.v1.kv_offload.cpu.load_path_autotune import (
                     autotune_load_min_n,
                 )
 
-                def measure() -> int | None:
-                    return autotune_load_min_n(
-                        copy_sizes,
-                        bytes_per_chunk,
-                        max(cpu_tensors, key=torch.Tensor.numel),
-                        kv_caches.tensors[0].tensor.device,
-                    )
+                tuned[copy_sizes] = autotune_load_min_n(
+                    sizes,
+                    bytes_per_chunk,
+                    max(cpu_tensors, key=torch.Tensor.numel),
+                    kv_caches.tensors[0].tensor.device,
+                )
+                return tuned[copy_sizes]
 
-                return run_autotune(measure) if run_autotune else measure()
+            def tune() -> dict[tuple[int, ...], int | None]:
+                nonlocal load_engine
+                load_engine = create_load_engine(autotune)
+                return tuned
 
-            # Created once, so both load handlers share one measurement.
-            load_engine = self._runtime.create_copy_engine(
-                device_to_cpu=False,
-                host_memory_is_pinned=host_memory_is_pinned,
-                page_sizes=page_sizes,
-                autotune=autotune,
-            )
+            # Every rank enters run_autotune, also one that can't use Triton,
+            # so no rank is left waiting in the collective.
+            measured = run_autotune(tune) if run_autotune else tune()
+            if load_engine is None:
+                # The measured cutoff holds only for the measured copy sizes;
+                # other sizes keep the default.
+                load_engine = create_load_engine(
+                    (lambda *_: measured[copy_sizes])
+                    if copy_sizes in measured
+                    else None
+                )
 
         self._load_handler = make_handler(device_to_cpu=False, engine=load_engine)
         # Own stream, so expedited loads do not queue behind regular loads.
