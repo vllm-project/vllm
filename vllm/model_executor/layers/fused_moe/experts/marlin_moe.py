@@ -4,6 +4,7 @@
 
 import math
 from collections.abc import Callable
+from typing import TYPE_CHECKING
 
 import torch
 
@@ -35,10 +36,11 @@ from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import (
 )
 from vllm.model_executor.layers.fused_moe.utils import _resize_cache
 from vllm.model_executor.layers.quantization.utils.marlin_utils import (
-    get_marlin_input_dtype,
     get_marlin_workspace,
     marlin_moe_intermediate_size,
-    marlin_quant_input,
+)
+from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
+    mxfp8_e4m3_quant_dequant,
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
@@ -51,11 +53,15 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kInt4StaticAsym,
     kInt8Static,
     kMxfp4Static,
+    kMxfp8Dynamic,
     kMxfp8Static,
     kNvfp4Static,
 )
 from vllm.platforms import current_platform
 from vllm.scalar_type import ScalarType, scalar_types
+
+if TYPE_CHECKING:
+    from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
 
 
 def _fused_marlin_moe(
@@ -78,8 +84,6 @@ def _fused_marlin_moe(
     activation: MoEActivation = MoEActivation.SILU,
     activation_func: Callable[..., None] | None = None,
     topk_ids: torch.Tensor | None = None,
-    input_global_scale1: torch.Tensor | None = None,
-    input_global_scale2: torch.Tensor | None = None,
     global_scale1: torch.Tensor | None = None,
     global_scale2: torch.Tensor | None = None,
     w1_zeros: torch.Tensor | None = None,
@@ -88,7 +92,6 @@ def _fused_marlin_moe(
     intermediate_cache13: torch.Tensor | None = None,
     intermediate_cache2: torch.Tensor | None = None,
     output: torch.Tensor | None = None,
-    input_dtype: torch.dtype | None = None,
     activation_config: ApplyMoEActivationConfig | None = None,
     mul_topk_weights_in_gemm2: bool = True,
 ) -> torch.Tensor:
@@ -121,22 +124,12 @@ def _fused_marlin_moe(
 
     intermediate_cache2 = _resize_cache(intermediate_cache2, (M * num_topk, N))
 
-    a_scales1 = None
-    gate_up_input = hidden_states
-    if input_dtype == torch.int8:
-        gate_up_input, a_scales1 = marlin_quant_input(hidden_states, input_dtype)
-        if input_global_scale1 is not None:
-            a_scales1 = a_scales1 * input_global_scale1
-    elif input_dtype == torch.float8_e4m3fn:
-        gate_up_input, a_scales1 = marlin_quant_input(hidden_states, input_dtype)
-
     intermediate_cache1 = ops.moe_wna16_marlin_gemm(
-        gate_up_input,
+        hidden_states,
         intermediate_cache1,
         w1,
         bias1,
         w1_scale,
-        a_scales1,
         global_scale1,
         w1_zeros,
         workspace,
@@ -182,25 +175,12 @@ def _fused_marlin_moe(
     if output is None:
         output = intermediate_cache3
 
-    a_scales2 = None
-    if input_dtype == torch.int8:
-        intermediate_cache2, a_scales2 = marlin_quant_input(
-            intermediate_cache2, input_dtype
-        )
-        if input_global_scale2 is not None:
-            a_scales2 = a_scales2 * input_global_scale2
-    elif input_dtype == torch.float8_e4m3fn:
-        intermediate_cache2, a_scales2 = marlin_quant_input(
-            intermediate_cache2, input_dtype
-        )
-
     output = ops.moe_wna16_marlin_gemm(
         intermediate_cache2,
         output,
         w2,
         bias2,
         w2_scale,
-        a_scales2,
         global_scale2,
         w2_zeros,
         workspace,
@@ -240,8 +220,6 @@ def fused_marlin_moe(
     activation_func: Callable[..., None] | None = None,
     moe_sum: Callable[..., torch.Tensor | None] | None = None,
     expert_map: torch.Tensor | None = None,
-    input_global_scale1: torch.Tensor | None = None,
-    input_global_scale2: torch.Tensor | None = None,
     global_scale1: torch.Tensor | None = None,
     global_scale2: torch.Tensor | None = None,
     w1_zeros: torch.Tensor | None = None,
@@ -250,7 +228,6 @@ def fused_marlin_moe(
     intermediate_cache13: torch.Tensor | None = None,
     intermediate_cache2: torch.Tensor | None = None,
     output: torch.Tensor | None = None,
-    input_dtype: torch.dtype | None = None,
     activation_config: ApplyMoEActivationConfig | None = None,
     mul_topk_weights_in_gemm2: bool = True,
 ) -> torch.Tensor:
@@ -280,10 +257,6 @@ def fused_marlin_moe(
             topk dimension. Defaults to `ops.moe_sum` / `torch.sum`.
         expert_map (torch.Tensor|None): Maps global expert indices to the
             local expert space of this expert parallel shard.
-        input_global_scale1 (torch.Tensor|None): NVFP4 global input scale for
-            the first GEMM.
-        input_global_scale2 (torch.Tensor|None): NVFP4 global input scale for
-            the second GEMM.
         global_scale1 (torch.Tensor|None): NVFP4 global weight scale for w1.
         global_scale2 (torch.Tensor|None): NVFP4 global weight scale for w2.
         w1_zeros (torch.Tensor|None): Optional zero points to be used for w1.
@@ -295,8 +268,6 @@ def fused_marlin_moe(
             second intermediate activation.
         output (torch.Tensor|None): Tensor to write the result into. A new
             tensor is allocated when omitted.
-        input_dtype (torch.dtype|None): dtype the activations are quantized
-            to. A 1-byte dtype raises the M block size to at least 16.
         activation_config (ApplyMoEActivationConfig|None): Extra
             configuration forwarded to the activation.
         mul_topk_weights_in_gemm2 (bool): Apply top-k weights in GEMM2.
@@ -347,9 +318,6 @@ def fused_marlin_moe(
         if M * topk / E / block_size_m < 0.9:
             break
 
-    if input_dtype is not None and input_dtype.itemsize == 1:
-        block_size_m = max(block_size_m, 16)
-
     sorted_token_ids, expert_ids, num_tokens_post_padded = moe_align_block_size(
         topk_ids,
         block_size_m,
@@ -380,8 +348,6 @@ def fused_marlin_moe(
         activation=activation,
         activation_func=activation_func,
         activation_config=activation_config,
-        input_global_scale1=input_global_scale1,
-        input_global_scale2=input_global_scale2,
         global_scale1=global_scale1,
         global_scale2=global_scale2,
         w1_zeros=w1_zeros,
@@ -390,7 +356,6 @@ def fused_marlin_moe(
         intermediate_cache13=intermediate_cache13,
         intermediate_cache2=intermediate_cache2,
         output=None,
-        input_dtype=input_dtype,
         mul_topk_weights_in_gemm2=mul_topk_weights_in_gemm2,
     ).view(-1, topk, K)
 
@@ -420,8 +385,6 @@ def batched_fused_marlin_moe(
     global_num_experts: int = -1,
     activation: MoEActivation = MoEActivation.SILU,
     expert_map: torch.Tensor | None = None,
-    input_global_scale1: torch.Tensor | None = None,
-    input_global_scale2: torch.Tensor | None = None,
     global_scale1: torch.Tensor | None = None,
     global_scale2: torch.Tensor | None = None,
     w1_zeros: torch.Tensor | None = None,
@@ -430,7 +393,6 @@ def batched_fused_marlin_moe(
     intermediate_cache13: torch.Tensor | None = None,
     intermediate_cache2: torch.Tensor | None = None,
     output: torch.Tensor | None = None,
-    input_dtype: torch.dtype | None = None,
     activation_func: Callable[..., None] | None = None,
     activation_config: ApplyMoEActivationConfig | None = None,
 ) -> torch.Tensor:
@@ -509,9 +471,6 @@ def batched_fused_marlin_moe(
             block_size_m = b_m
             break
 
-    if input_dtype is not None and input_dtype.itemsize == 1:
-        block_size_m = max(block_size_m, 16)
-
     sorted_token_ids, expert_ids, num_tokens_post_padded = batched_moe_align_block_size(
         max_tokens_per_batch=BATCH_TOKENS_MAX,
         block_size=block_size_m,
@@ -545,8 +504,6 @@ def batched_fused_marlin_moe(
         sorted_token_ids=sorted_token_ids,
         expert_ids=expert_ids,
         num_tokens_post_padded=num_tokens_post_padded,
-        input_global_scale1=input_global_scale1,
-        input_global_scale2=input_global_scale2,
         global_scale1=global_scale1,
         global_scale2=global_scale2,
         w1_zeros=w1_zeros,
@@ -555,7 +512,6 @@ def batched_fused_marlin_moe(
         intermediate_cache13=intermediate_cache13,
         intermediate_cache2=intermediate_cache2,
         output=output.view(-1, K) if output is not None else output,
-        input_dtype=input_dtype,
     )
 
     output = output.view(B, BATCH_TOKENS_MAX, K)
@@ -579,7 +535,6 @@ class MarlinExpertsBase(mk.FusedMoEExpertsModular):
             or quant_config.use_int8_w8a16
             or quant_config.use_fp8_w8a16
         ), "Supports only {mxfp,nvfp,int}4_w4a16, int8_w8a16 or fp8_w8a16"
-        self.input_dtype = get_marlin_input_dtype()
 
         super().__init__(
             moe_config=moe_config,
@@ -587,6 +542,9 @@ class MarlinExpertsBase(mk.FusedMoEExpertsModular):
             max_num_tokens=max_num_tokens,
             num_dispatchers=num_dispatchers,
         )
+        # Round the inputs of both GEMMs to MXFP8 values when the experts were
+        # trained against MXFP8 activations.
+        self.emulate_mxfp8_activations = moe_config.qat_activation_key == kMxfp8Dynamic
 
     @staticmethod
     def _supports_current_device() -> bool:
@@ -596,6 +554,13 @@ class MarlinExpertsBase(mk.FusedMoEExpertsModular):
     @staticmethod
     def _supports_no_act_and_mul() -> bool:
         return True
+
+    @staticmethod
+    def executed_activation_key(
+        weight_key: QuantKey | None,
+        activation_key: QuantKey | None,
+    ) -> QuantKey | None:
+        return None
 
     @staticmethod
     def _supports_quant_scheme(
@@ -617,7 +582,7 @@ class MarlinExpertsBase(mk.FusedMoEExpertsModular):
             kInt4StaticAsym,
             kInt4Static32Asym,
         ]
-        return weight_key in SUPPORTED_W
+        return weight_key in SUPPORTED_W and activation_key is None
 
     @staticmethod
     def _supports_activation(activation: MoEActivation) -> bool:
@@ -650,6 +615,22 @@ class MarlinExpertsBase(mk.FusedMoEExpertsModular):
         else:
             raise NotImplementedError("Unsupported quantization type.")
 
+    def _maybe_emulate_act_quant(self, x: torch.Tensor) -> torch.Tensor:
+        if not self.emulate_mxfp8_activations:
+            return x
+        return mxfp8_e4m3_quant_dequant(x)
+
+    def activation(
+        self,
+        activation: MoEActivation,
+        output: torch.Tensor,
+        input: torch.Tensor,
+        **kwargs,
+    ) -> None:
+        super().activation(activation, output, input, **kwargs)
+        if self.emulate_mxfp8_activations:
+            mxfp8_e4m3_quant_dequant(output, out=output)
+
     def moe_problem_size(
         self,
         a1: torch.Tensor,
@@ -680,6 +661,27 @@ class MarlinExpertsBase(mk.FusedMoEExpertsModular):
 
 class MarlinExperts(LoRAExpertsMixin, MarlinExpertsBase):
     """Marlin-based fused MoE expert implementation."""
+
+    @staticmethod
+    def prepare_fp8_weights(
+        layer: "RoutedExperts",
+        w13: torch.Tensor,
+        w2: torch.Tensor,
+        w13_scale: torch.Tensor,
+        w2_scale: torch.Tensor,
+        w13_input_scale: torch.Tensor | None,
+        w2_input_scale: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        from vllm.model_executor.layers.quantization.utils.marlin_utils_fp8 import (
+            prepare_fp8_moe_layer_for_marlin,
+            prepare_mxfp8_moe_layer_for_marlin,
+        )
+
+        if getattr(layer, "weight_block_size", None) == [1, 32]:
+            return prepare_mxfp8_moe_layer_for_marlin(
+                layer, w13, w2, w13_scale, w2_scale
+            )
+        return prepare_fp8_moe_layer_for_marlin(layer, w13, w2, w13_scale, w2_scale)
 
     def finalize_weight_and_reduce_impl(self) -> mk.TopKWeightAndReduce:
         return TopKWeightAndReduceNoOP()
@@ -741,6 +743,7 @@ class MarlinExperts(LoRAExpertsMixin, MarlinExpertsBase):
         assert self.w1_scale is not None
         assert self.w2_scale is not None
 
+        hidden_states = self._maybe_emulate_act_quant(hidden_states)
         hooked = self._uses_post_gemm2_hook(hidden_states.shape[0])
         ctx = self._lora_context
         if hooked and (apply_router_weight_on_input or ctx is not None):
@@ -773,8 +776,6 @@ class MarlinExperts(LoRAExpertsMixin, MarlinExpertsBase):
                 topk_ids=topk_ids,
                 global_scale1=self.g1_alphas,
                 global_scale2=self.g2_alphas,
-                input_global_scale1=self.a1_gscale,
-                input_global_scale2=self.a2_gscale,
                 w1_zeros=self.w1_zp,
                 w2_zeros=self.w2_zp,
                 quant_type_id=self.quant_type_id,
@@ -790,7 +791,6 @@ class MarlinExperts(LoRAExpertsMixin, MarlinExpertsBase):
                 # output buffer allocation. Please refer to workspace_shapes().
                 intermediate_cache13=workspace2,
                 intermediate_cache2=workspace13,
-                input_dtype=self.input_dtype,
                 mul_topk_weights_in_gemm2=not hooked,
             )
             return
@@ -886,8 +886,6 @@ class MarlinExperts(LoRAExpertsMixin, MarlinExpertsBase):
             topk_ids=topk_ids,
             global_scale1=self.g1_alphas,
             global_scale2=self.g2_alphas,
-            input_global_scale1=self.a1_gscale,
-            input_global_scale2=self.a2_gscale,
             w1_zeros=self.w1_zp,
             w2_zeros=self.w2_zp,
             quant_type_id=self.quant_type_id,
@@ -901,7 +899,6 @@ class MarlinExperts(LoRAExpertsMixin, MarlinExpertsBase):
             output=output,
             intermediate_cache13=workspace2,
             intermediate_cache2=workspace13,
-            input_dtype=self.input_dtype,
         )
 
     def moe_sum(
@@ -985,6 +982,7 @@ class BatchedMarlinExperts(MarlinExpertsBase):
         apply_router_weight_on_input: bool,
     ):
         assert expert_tokens_meta is not None, "Num valid tokens per batch is required"
+        hidden_states = self._maybe_emulate_act_quant(hidden_states)
 
         def activation_func(
             act: MoEActivation,
@@ -1018,14 +1016,11 @@ class BatchedMarlinExperts(MarlinExpertsBase):
             global_num_experts=global_num_experts,
             activation=activation,
             expert_map=expert_map,
-            input_global_scale1=self.a1_gscale,
-            input_global_scale2=self.a2_gscale,
             output=output,
             intermediate_cache13=workspace13,
             intermediate_cache2=workspace2,
             w1_zeros=self.w1_zp,
             w2_zeros=self.w2_zp,
-            input_dtype=self.input_dtype,
             activation_func=activation_func,
             activation_config=self.activation_config,
         )

@@ -1,6 +1,8 @@
 # auto (from_token_zero)
 sequence
-  tag `` text `</think>`
+  sequence
+    tokens excluding [`</think>`]
+    token `</think>`
   triggered_tags [`<|tool_calls_section_begin|>`] excluding [`<think>`, `</think>`, `<|tool_call_begin|>`]
     tag `<|tool_calls_section_begin|>` .. `<|tool_calls_section_end|>`
       tags_with_separator `` at_least_one
@@ -17,7 +19,9 @@ sequence
 
 # required (from_token_zero)
 sequence
-  tag `` text `</think>`
+  sequence
+    tokens excluding [`</think>`]
+    token `</think>`
   sequence
     `<|tool_calls_section_begin|>`
     tags_with_separator `` at_least_one
@@ -35,7 +39,9 @@ sequence
 
 # named (from_token_zero)
 sequence
-  tag `` text `</think>`
+  sequence
+    tokens excluding [`</think>`]
+    token `</think>`
   sequence
     `<|tool_calls_section_begin|>`
     tag `<|tool_call_begin|>functions.get_weather:` .. `<|tool_call_end|>`
@@ -47,7 +53,9 @@ sequence
 
 # auto_schema_calls (from_token_zero)
 sequence
-  tag `` text `</think>`
+  sequence
+    tokens excluding [`</think>`]
+    token `</think>`
   or
     sequence
       `<|tool_calls_section_begin|>`

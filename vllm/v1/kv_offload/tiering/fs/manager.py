@@ -14,18 +14,11 @@ File naming:  <base_path>_r<rank>/<hhh>/<hh>_g<group_idx>/<hash_hex>.bin
               (hash-based subdirectories to limit directory fan-out)
 """
 
-import functools
 import json
 import os
 from collections.abc import Iterable
+from contextlib import contextmanager
 from typing import TYPE_CHECKING, ClassVar
-
-try:
-    from vllm.fs_io_C import batch_lookup as batch_lookup_C
-
-    _HAS_BATCH_LOOKUP_C = True
-except ImportError:
-    _HAS_BATCH_LOOKUP_C = False
 
 from typing_extensions import override
 
@@ -38,13 +31,14 @@ from vllm.v1.kv_offload.base import (
     OffloadKey,
     ReqContext,
 )
+from vllm.v1.kv_offload.config import OffloadAccessMode
 from vllm.v1.kv_offload.file_mapper import FileMapper
-from vllm.v1.kv_offload.tiering.async_lookup import AsyncLookupManager
+from vllm.v1.kv_offload.fs.lookup import FsAsyncLookupManager
 from vllm.v1.kv_offload.tiering.backpressure import BackpressureDetector
 from vllm.v1.kv_offload.tiering.base import (
     JobId,
     JobResult,
-    RequestOffloadingContext,
+    ParentContext,
     ScheduleEndContext,
     SecondaryTierManager,
     TransferJob,
@@ -61,26 +55,8 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
-
-class FsAsyncLookupManager(AsyncLookupManager):
-    """Async lookup manager for FileSystemTierManager."""
-
-    def __init__(
-        self,
-        tier: "FileSystemTierManager",
-        tier_type: str,
-    ) -> None:
-        super().__init__(tier_type=tier_type)
-        self._tier = tier
-
-    def batch_lookup(
-        self, keys: list[OffloadKey], req_context: ReqContext
-    ) -> Iterable[bool]:
-        paths = [self._tier.file_mapper.get_file_name(k) for k in keys]
-        if _HAS_BATCH_LOOKUP_C:
-            # C extension: GIL released for the entire faccessat() batch.
-            return batch_lookup_C(paths)
-        return (os.path.exists(p) for p in paths)
+# How long a load worker waits on the manager lock between drain checks.
+_MANAGER_LOCK_POLL_S: float = 0.5
 
 
 class FileSystemTierManager(SecondaryTierManager):
@@ -95,21 +71,22 @@ class FileSystemTierManager(SecondaryTierManager):
 
     Cross-process sharing:
         KV cache sharing between multiple vLLM instances using the same
-        ``root_dir`` (e.g., via a shared PVC) works by default: ``NONE_HASH``
+        `root_dir` (e.g., via a shared PVC) works by default: `NONE_HASH`
         (the chain-hash seed for block content hashes) is derived from a fixed
         default seed, so identical token content produces identical block
-        filenames across instances. Setting the ``PYTHONHASHSEED`` environment
+        filenames across instances. Setting the `PYTHONHASHSEED` environment
         variable to the same value on all instances overrides the default seed,
         and is required to share a cache when using a non-cryptographic
-        prefix-caching hash algorithm, which seeds ``NONE_HASH`` randomly.
+        prefix-caching hash algorithm, which seeds `NONE_HASH` randomly.
     """
 
+    allows_deferred_primary: ClassVar[bool] = True
     medium: ClassVar[Medium] = Medium.STORAGE
 
     def __init__(
         self,
         offloading_spec: "OffloadingSpec",
-        primary_kv_view: memoryview,
+        parent_ctx: "ParentContext",
         tier_type: str,
         root_dir: str,
         n_read_threads: int = 16,
@@ -117,11 +94,12 @@ class FileSystemTierManager(SecondaryTierManager):
         enable_kv_events: bool = False,
         locality: str | None = None,
         backpressure_detector: BackpressureDetector | None = None,
+        access_mode: OffloadAccessMode | str = OffloadAccessMode.READWRITE,
     ):
         """Args:
         offloading_spec: Contains normalized offloading configuration and
             blocks_per_chunk.
-        primary_kv_view: Memoryview of the primary tier's CPU KV cache.
+        parent_ctx: Handles into the composing tiering manager.
         tier_type: Tier type identifier, set by SecondaryTierFactory.
         root_dir: Root directory for block files.
         n_read_threads: Number of read-priority I/O threads.
@@ -132,10 +110,17 @@ class FileSystemTierManager(SecondaryTierManager):
         locality: Whether this tier's storage is LOCAL or REMOTE relative
             to the publishing vLLM instance.
         backpressure_detector: Optional backpressure detector.
+        access_mode: `read` serves loads but never writes blocks, `write`
+            writes blocks but never serves loads, and `readwrite` (default)
+            does both.
 
         """
         super().__init__(
-            offloading_spec, primary_kv_view, tier_type, backpressure_detector
+            offloading_spec,
+            parent_ctx,
+            tier_type,
+            backpressure_detector,
+            access_mode=access_mode,
         )
         self.locality = Locality(locality) if locality is not None else None
 
@@ -155,8 +140,8 @@ class FileSystemTierManager(SecondaryTierManager):
         # Keys of in-flight load (promotion) jobs, so a failed load can mark
         # its own cached lookup verdicts False (see get_finished_jobs).
         self._load_job_keys: dict[JobId, list[OffloadKey]] = {}
-        # Block count per in-flight job, used to report transfer_bytes.
-        self._job_block_counts: dict[JobId, int] = {}
+        # Fatal errors recorded by FS worker threads.
+        self._job_errors: dict[JobId, Exception] = {}
         # Per load job: how many blocks loaded before a failure (partial keep).
         # Written by the pool worker inside the load task before it raises (so
         # before task_done publishes the job); read on the scheduler thread in
@@ -164,12 +149,12 @@ class FileSystemTierManager(SecondaryTierManager):
         # the GIL that read cannot observe the finished job without the prior
         # write, so no extra lock is needed (get_finished is itself lock-free).
         self._load_progress: dict[JobId, int] = {}
+        # Block count per in-flight job, used to report transfer_bytes. Loads
+        # count their keys; stores count the blocks actually written (set by
+        # the pool worker, same ordering as _load_progress).
+        self._job_block_counts: dict[JobId, int] = {}
 
-        # Extract block size from primary view
-        assert primary_kv_view.strides is not None, (
-            "primary_kv_view.strides cannot be None"
-        )
-        self._block_size: int = primary_kv_view.strides[0]
+        self._block_size: int = self.block_size_bytes
 
         # Opt in; FileMapper enables it only for a parallelism-invariant block.
         self.file_mapper = FileMapper.from_offloading_spec(
@@ -179,18 +164,24 @@ class FileSystemTierManager(SecondaryTierManager):
             parallel_agnostic=True,
         )
 
-        # Write config file
         config_path = self.file_mapper.get_config_file_path()
-        os.makedirs(os.path.dirname(config_path), exist_ok=True)
-        if not os.path.exists(config_path):
-            with open(config_path, "w") as f:
-                json.dump(
-                    self.file_mapper.get_run_config(), f, indent=2, sort_keys=True
-                )
+
+        # Write config file. A read-only tier must not write anything, and may
+        # be backed by a read-only mount (where even mkdir fails), so only a
+        # writable tier touches the directory or creates the file.
+        if self.access_mode.can_write:
+            os.makedirs(os.path.dirname(config_path), exist_ok=True)
+            if not os.path.exists(config_path):
+                with open(config_path, "w") as f:
+                    json.dump(
+                        self.file_mapper.get_run_config(), f, indent=2, sort_keys=True
+                    )
 
         # Prefer O_DIRECT to bypass the page cache, but fall back to buffered
         # I/O on filesystems that reject it (e.g. overlayfs, some NFS mounts)
         # rather than failing every block.
+        # This can result in a write as part of the probe even if we are in
+        # read only mode.
         self._use_o_direct = probe_o_direct(os.path.dirname(config_path))
         if not self._use_o_direct:
             logger.warning(
@@ -206,11 +197,9 @@ class FileSystemTierManager(SecondaryTierManager):
             thread_name_prefix="vllm_kv_py_fs",
         )
 
-        self._lookup_manager = FsAsyncLookupManager(tier=self, tier_type=self.tier_type)
-
-    @override
-    def on_new_request(self, req_context: ReqContext) -> RequestOffloadingContext:
-        return RequestOffloadingContext()
+        self._lookup_manager = FsAsyncLookupManager(self.file_mapper, self.tier_type)
+        # Set while drain_jobs() / shutdown waits on the pool
+        self._draining = False
 
     @override
     def lookup(self, key: OffloadKey, req_context: ReqContext) -> LookupResult:
@@ -221,31 +210,51 @@ class FileSystemTierManager(SecondaryTierManager):
 
     @override
     def submit_store(self, job_metadata: TransferJob) -> None:
+        job_id = job_metadata.job_id
         keys = list(job_metadata.keys)
-        self._store_jobs[job_metadata.job_id] = job_metadata
-        task = functools.partial(
-            batch_store_block,
-            [self.file_mapper.get_file_name(key) for key in keys],
-            self._primary_kv_view,
-            [int(cid) * self._block_size for cid in job_metadata.chunk_ids],
-            self._block_size,
-            self._use_o_direct,
-        )
-        self._job_block_counts[job_metadata.job_id] = len(keys)
-        self._pool.enqueue_store(job_metadata.job_id, 1, [task])
+        self._store_jobs[job_id] = job_metadata
+        paths = [self.file_mapper.get_file_name(key) for key in keys]
+        offsets = [int(cid) * self._block_size for cid in job_metadata.chunk_ids]
+
+        def store_task() -> None:
+            self._job_block_counts[job_id] = batch_store_block(
+                paths,
+                self._primary_kv_view,
+                offsets,
+                self._block_size,
+                self._use_o_direct,
+            )
+
+        self._pool.enqueue_store(job_id, 1, [store_task])
 
     @override
     def submit_load(self, job_metadata: TransferJob) -> None:
         job_id = job_metadata.job_id
-        # Track this load's keys so a failed promotion can mark only its failed
-        # keys as a miss (see get_finished_jobs).
-        keys = list(job_metadata.keys)
-        self._load_job_keys[job_id] = keys
-        self._job_block_counts[job_id] = len(keys)
-        paths = [self.file_mapper.get_file_name(key) for key in keys]
-        offsets = [int(cid) * self._block_size for cid in job_metadata.chunk_ids]
 
         def load_task() -> None:
+            try:
+                materialized = self._materialize_under_lock(job_metadata)
+            except Exception as exc:
+                # Allocation raised an error that must be propagated
+                # to the scheduler thread.
+                self._job_errors[job_id] = exc
+                raise
+            if not materialized:
+                # Job materialization failed / could not acquire lock;
+                # Setup state for safe job reaping.
+                self._job_block_counts[job_id] = 0
+                self._load_job_keys[job_id] = []
+                return
+
+            keys = list(job_metadata.keys)
+            self._job_block_counts[job_id] = len(keys)
+            self._load_job_keys[job_id] = list(keys)
+            # TODO (varun): Path generation is expensive. Consider doing in
+            # Scheduler thread.
+            paths = [self.file_mapper.get_file_name(k) for k in keys]
+            offsets = [int(cid) * self._block_size for cid in job_metadata.chunk_ids]
+            assert len(paths) == len(offsets)
+
             try:
                 batch_load_block(
                     paths,
@@ -278,22 +287,32 @@ class FileSystemTierManager(SecondaryTierManager):
     def get_finished_jobs(self) -> Iterable[JobResult]:
         """Collect finished jobs; a failed promotion marks only its failed keys
         as a miss here (scheduler thread)."""
+        if self._job_errors:
+            # Raise allocation errors in scheduler thread.
+            raise next(iter(self._job_errors.values()))
         results = []
         for job_id, success, transfer_time in self._pool.get_finished():
-            block_count = self._job_block_counts.pop(job_id, 0)
-            transfer_bytes = block_count * self._block_size if block_count else None
+            block_count = self._job_block_counts.pop(job_id, None)
+            transfer_bytes = (
+                block_count * self._block_size if block_count is not None else None
+            )
             job = self._store_jobs.pop(job_id, None)
             if job is not None and success:
                 # Successful store makes previously absent keys known-present.
                 self._lookup_manager.mark_present(job.keys)
                 if self.events is not None and job.keys:
+                    keys = list(job.keys)
                     self.events.append(
                         OffloadingEvent(
-                            keys=list(job.keys),
+                            keys=keys,
                             medium=self.medium,
                             removed=False,
                             locality=self.locality,
-                            req_context=job.req_context,
+                            req_id=job.req_context.req_id,
+                            positions=[
+                                job.req_context.get_offload_key_position(k)
+                                for k in keys
+                            ],
                         )
                     )
             load_keys = self._load_job_keys.pop(job_id, None)
@@ -332,10 +351,36 @@ class FileSystemTierManager(SecondaryTierManager):
             yield from self.events
             self.events.clear()
 
+    @contextmanager
+    def _drain_scope(self):
+        """Mark the tier as draining when the block runs"""
+        self._draining = True
+        try:
+            yield
+        finally:
+            self._draining = False
+
+    def _materialize_under_lock(self, transfer_job: TransferJob) -> bool:
+        """Determine if the manager_lock can be acquired and materialize
+        job under the lock.
+        Returns True, if lock acquired and materialization successful.
+        Returns False, if lock can't be acquired or materialization failed.
+        Raise if materialize() raises.
+        """
+        while True:
+            if self._draining:
+                return False
+            if self.manager_lock.acquire(timeout=_MANAGER_LOCK_POLL_S):
+                try:
+                    return transfer_job.materialize()
+                finally:
+                    self.manager_lock.release()
+
     @override
     def drain_jobs(self) -> None:
         """Block until all in-flight transfers in the threadpool finish."""
-        self._pool.wait_idle()
+        with self._drain_scope():
+            self._pool.wait_idle()
 
     def on_request_finished(self, req_context: ReqContext) -> None:
         self._lookup_manager.cleanup(req_context.req_id)
@@ -352,4 +397,5 @@ class FileSystemTierManager(SecondaryTierManager):
         clearing pending tasks and waiting for active threads to complete.
         """
         self._lookup_manager.shutdown()
-        self._pool.shutdown(wait=True)
+        with self._drain_scope():
+            self._pool.shutdown(wait=True)

@@ -10,7 +10,6 @@ from vllm.config import SpeculativeConfig
 from vllm.config.model import PROCESSED_LOGPROBS_MODES
 from vllm.triton_utils import tl, triton
 from vllm.v1.outputs import LogprobsTensors
-from vllm.v1.spec_decode.utils import unconditional_to_conditional_rates
 from vllm.v1.watermarking.gpu_sampler import GPUWatermarkSampler
 from vllm.v1.worker.gpu.input_batch import (
     InputBatch,
@@ -34,8 +33,19 @@ MAX_CHUNK_BYTES = 2**30  # 1GB
 _FP32_BYTES = 4
 
 
+def unconditional_to_conditional_rates(rates: list[float]) -> list[float]:
+    """Convert per-position unconditional rates to per-position conditional
+    rates for the early-terminating rejection loop (c_i = p_i / p_{i-1})."""
+    return [p / q if q > 0.0 else 0.0 for p, q in zip(rates, [1.0, *rates[:-1]])]
+
+
 def get_max_chunk_logits(vocab_size: int) -> int:
     """Largest number of logits rows one verification chunk may hold."""
+    if vocab_size == 0:
+        # Pooling-only models (e.g. Terratorch) have no vocabulary;
+        # adaptive verification is never enabled for them so this value
+        # is never used, but we must not divide by zero.
+        return 1
     return max(1, MAX_CHUNK_BYTES // (vocab_size * _FP32_BYTES))
 
 
@@ -74,7 +84,7 @@ def _flatten_sampled_kernel(
         tl.store(flat_sampled_ptr + start_idx + i, token_id)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["num_logits"])
 def _gather_draft_sampled_kernel(
     # [num_logits]
     draft_sampled_ptr,
@@ -174,6 +184,9 @@ class RejectionSampler:
                 dtype=torch.float32,
                 device=device,
             )
+            # Optional FLy cost overlay: entropy is computed but never defers.
+            if spec_config.fly_window_size is not None:
+                self.fly_window_size = spec_config.fly_window_size
         elif rejection_sample_method == "block":
             self.use_block_verification = True
         elif rejection_sample_method == "fly":
@@ -240,9 +253,9 @@ class RejectionSampler:
         contexts = self.sampler._get_contexts(
             expanded_idx_mapping, expanded_local_pos, draft_sampled
         )
-        watermarking_skip_mask = None
+        watermarking_skip_mask = (contexts < 0).any(dim=-1)
         if self.sampler.deduplicate_contexts != "none":
-            watermarking_skip_mask = self.sampler._get_repeated_contexts(
+            watermarking_skip_mask |= self.sampler._get_repeated_contexts(
                 expanded_idx_mapping, contexts, expanded_local_pos
             )
         return {
@@ -288,11 +301,15 @@ class RejectionSampler:
             self.sampler.sampling_states.seeds.gpu,
             self.num_speculative_steps,
             self.synthetic_conditional_rates,
+            draft_temperature=self.sampler.sampling_states.draft_temperature.gpu,
             use_fp64=self.sampler.use_fp64_gumbel,
             use_block_verification=self.use_block_verification,
             fly_window_size=self.fly_window_size,
             fly_entropy_threshold=self.fly_entropy_threshold,
             fly_entropy_top_k=self.fly_entropy_top_k,
+            skip_masked_vocab_blocks=bool(
+                np.any(self.sampler.may_mask_logits[idx_mapping_np])
+            ),
             **self._watermarking_kwargs(
                 draft_sampled, expanded_idx_mapping, expanded_local_pos
             ),

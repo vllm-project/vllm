@@ -62,7 +62,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
 )
-from vllm.model_executor.models.qwen2_moe import Qwen2MoeMLP as Qwen3NextMLP
+from vllm.model_executor.models.qwen3_moe import Qwen3MoeMLP as Qwen3NextMLP
 from vllm.model_executor.models.utils import sequence_parallel_chunk
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
@@ -87,9 +87,8 @@ from .utils import (
     make_layers,
     maybe_fuse_shared_experts,
     maybe_prefix,
+    spec_decode_needs_target_embed,
 )
-
-KVCache = tuple[torch.Tensor, torch.Tensor]
 
 
 def _should_use_sequence_parallel(vllm_config: VllmConfig) -> bool:
@@ -97,7 +96,6 @@ def _should_use_sequence_parallel(vllm_config: VllmConfig) -> bool:
     parallel_config = vllm_config.parallel_config
     return (
         parallel_config.use_sequence_parallel_moe
-        and parallel_config.pipeline_parallel_size == 1
         and getattr(config, "num_experts", 0) > 0
         and not getattr(config, "mlp_only_layers", [])
         and getattr(config, "decoder_sparse_step", 1) == 1
@@ -174,12 +172,15 @@ class Qwen3NextSparseMoeBlock(nn.Module):
                 quant_config,
                 f"{prefix}.shared_expert.down_proj",
             )
-            self.replicate_shared_expert = _should_replicate_misaligned_shared_expert(
+            replicate_misaligned = _should_replicate_misaligned_shared_expert(
                 config.shared_expert_intermediate_size,
                 self.tp_size,
                 shared_expert_group_size,
                 parallel_config.enable_expert_parallel,
                 self.is_sequence_parallel,
+            )
+            self.replicate_shared_expert = (
+                self._run_shared_expert_outside_moe(vllm_config) or replicate_misaligned
             )
         if self.tp_size > config.num_experts:
             raise ValueError(
@@ -196,9 +197,18 @@ class Qwen3NextSparseMoeBlock(nn.Module):
         self.n_physical_experts = self.n_logical_experts + self.n_redundant_experts
         self.n_local_physical_experts = self.n_physical_experts // self.ep_size
 
+        # INC/AutoRound decides per layer whether the routed gate is quantized
+        # (Intel/Qwen3-Coder-Next-int4-AutoRound stores it as int4); other
+        # formats keep the historical unquantized gate.
+        gate_quant_config = (
+            quant_config
+            if quant_config is not None and quant_config.get_name() == "inc"
+            else None
+        )
         self.gate = GateLinear(
             config.hidden_size,
             config.num_experts,
+            quant_config=gate_quant_config,
             prefix=f"{prefix}.gate",
         )
 
@@ -251,6 +261,11 @@ class Qwen3NextSparseMoeBlock(nn.Module):
             if self.shared_expert is None
             else None,
         )
+
+    def _run_shared_expert_outside_moe(self, vllm_config: VllmConfig) -> bool:
+        """Subclasses return True to run the shared expert next to, not inside,
+        the fused MoE (as for a replicated shared expert)."""
+        return False
 
     def forward(
         self,
@@ -317,9 +332,6 @@ class Qwen3NextAttention(nn.Module):
         self.q_size = self.num_heads * self.head_dim
         self.kv_size = self.num_kv_heads * self.head_dim
         self.scaling = self.head_dim**-0.5
-        self.dual_chunk_attention_config = getattr(
-            config, "dual_chunk_attention_config", None
-        )
         self.attn_output_gate = getattr(config, "attn_output_gate", True)
 
         self.qkv_proj = QKVParallelLinear(
@@ -345,7 +357,6 @@ class Qwen3NextAttention(nn.Module):
             head_size=self.head_dim,
             max_position=config.max_position_embeddings,
             rope_parameters=config.rope_parameters,
-            dual_chunk_attention_config=self.dual_chunk_attention_config,
             mrope_positions_factor=mrope_positions_factor,
         )
 
@@ -367,12 +378,6 @@ class Qwen3NextAttention(nn.Module):
             quant_config=quant_config,
             prefix=f"{prefix}.attn",
             attn_type=attn_type,
-            **{
-                "layer_idx": extract_layer_index(prefix),
-                "dual_chunk_attention_config": self.dual_chunk_attention_config,
-            }
-            if self.dual_chunk_attention_config
-            else {},
         )
 
         self.q_norm = Qwen3NextRMSNorm(self.head_dim, eps=config.rms_norm_eps)
@@ -393,12 +398,14 @@ class Qwen3NextAttention(nn.Module):
             torch.float16,
             torch.bfloat16,
         )
-        self.use_fused_qk_norm_rope_gate = (
+        self.supports_fused_qk_norm_rope_gate = (
             self.attn_output_gate
             and getattr(self.rotary_emb, "is_neox_style", False)
-            and (current_platform.is_cuda() or current_platform.is_xpu())
             and supports_dtype
             and (text_only or supports_mrope)
+        )
+        self.use_fused_qk_norm_rope_gate = self.supports_fused_qk_norm_rope_gate and (
+            current_platform.is_cuda() or current_platform.is_xpu()
         )
 
         # Off by default; Qwen3.5 enables the fused sigmoid-gate-mul Triton
@@ -413,7 +420,7 @@ class Qwen3NextAttention(nn.Module):
         """Return post-norm, post-RoPE (q, k, v) and the pre-sigmoid gate.
 
         Dispatches between the fused Triton kernel and the eager
-        split + QK-RMSNorm + RoPE path. ``gate`` is ``None`` when output
+        split + QK-RMSNorm + RoPE path. `gate` is `None` when output
         gating is disabled.
         """
         if self.use_fused_qk_norm_rope_gate:
@@ -682,10 +689,13 @@ class Qwen3NextModel(nn.Module, EagleModelMixin):
 
         self.vocab_size = config.vocab_size
 
-        self.embed_tokens = VocabParallelEmbedding(
-            self.vocab_size,
-            config.hidden_size,
-        )
+        if get_pp_group().is_first_rank or spec_decode_needs_target_embed(vllm_config):
+            self.embed_tokens = VocabParallelEmbedding(
+                self.vocab_size,
+                config.hidden_size,
+            )
+        else:
+            self.embed_tokens = PPMissingLayer()
 
         def get_layer(prefix: str):
             return Qwen3NextDecoderLayer(
@@ -703,7 +713,9 @@ class Qwen3NextModel(nn.Module, EagleModelMixin):
             enable_eplb=parallel_config.enable_eplb,
         )
         self.make_empty_intermediate_tensors = make_empty_intermediate_tensors_factory(
-            ["hidden_states", "residual"], config.hidden_size
+            ["hidden_states", "residual"],
+            config.hidden_size,
+            sequence_parallel=self.use_sequence_parallel,
         )
 
         if get_pp_group().is_last_rank:
@@ -739,9 +751,8 @@ class Qwen3NextModel(nn.Module, EagleModelMixin):
             residual = intermediate_tensors["residual"]
 
         full_num_tokens = positions.shape[-1]
-        if self.use_sequence_parallel:
+        if self.use_sequence_parallel and get_pp_group().is_first_rank:
             hidden_states = sequence_parallel_chunk(hidden_states)
-            assert residual is None
 
         aux_hidden_states = self._maybe_add_hidden_state([], 0, hidden_states, residual)
         for layer_idx, layer in enumerate(
@@ -873,11 +884,14 @@ class Qwen3NextForCausalLM(
             vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model")
         )
 
-        self.lm_head = ParallelLMHead(
-            config.vocab_size,
-            config.hidden_size,
-            prefix=maybe_prefix(prefix, "lm_head"),
-        )
+        if get_pp_group().is_last_rank:
+            self.lm_head = ParallelLMHead(
+                config.vocab_size,
+                config.hidden_size,
+                prefix=maybe_prefix(prefix, "lm_head"),
+            )
+        else:
+            self.lm_head = PPMissingLayer()
         self.logits_processor = LogitsProcessor(config.vocab_size)
         self.make_empty_intermediate_tensors = (
             self.model.make_empty_intermediate_tensors

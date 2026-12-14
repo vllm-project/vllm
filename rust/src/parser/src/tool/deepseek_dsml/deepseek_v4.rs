@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-use vllm_tokenizer::{DecodedText, DynTokenizer, Tokenizer};
+use vllm_tokenizer::{DecodedText, Tokenizer};
 
 use super::{DeepSeekDsmlToolParser, DsmlTokens};
-use crate::tool::{Result, StructuralTagBuilder, Tool, ToolParser, ToolParserOutput};
+use crate::tool::{
+    Result, StructuralTagBuilder, Tool, ToolParser, ToolParserContext, ToolParserOutput,
+};
 
 /// Tool parser for DeepSeek V4 models.
 ///
@@ -23,7 +25,7 @@ use crate::tool::{Result, StructuralTagBuilder, Tool, ToolParser, ToolParserOutp
 /// </｜DSML｜tool_calls>
 /// ```
 ///
-/// Arguments are emitted only after a full `invoke` block is parsed.
+/// Arguments stream as their parameter values arrive.
 ///
 /// V4 reuses the V3.2 DSML invoke/parameter grammar but wraps calls in
 /// `<｜DSML｜tool_calls>` instead of `<｜DSML｜function_calls>`.
@@ -46,16 +48,13 @@ impl DeepSeekV4ToolParser {
             DsmlTokens::V4,
         ))
     }
+
+    pub fn create(ctx: ToolParserContext<'_>) -> Result<Box<dyn ToolParser>> {
+        Ok(Box::new(Self::new(ctx.tools, ctx.tokenizer.as_ref())))
+    }
 }
 
 impl ToolParser for DeepSeekV4ToolParser {
-    fn create(tools: &[Tool], tokenizer: DynTokenizer) -> Result<Box<dyn ToolParser>>
-    where
-        Self: Sized + 'static,
-    {
-        Ok(Box::new(Self::new(tools, tokenizer.as_ref())))
-    }
-
     fn preserve_special_tokens(&self) -> bool {
         true
     }
@@ -92,7 +91,7 @@ mod tests {
     use super::DeepSeekV4ToolParser;
     use crate::tool::test_utils::{decode_ids, test_tools};
     use crate::tool::tests::assert_tool_framing_preserves_body_whitespace_with;
-    use crate::tool::{ToolParser, ToolParserOutput};
+    use crate::tool::{ToolParser, ToolParserContext, ToolParserOutput};
 
     fn build_tool_call(function_name: &str, params: &[(&str, &str)]) -> String {
         let params = params
@@ -190,7 +189,8 @@ mod tests {
 
     #[test]
     fn tool_framing_preserves_body_whitespace_across_chunk_boundaries() {
-        assert_tool_framing_preserves_body_whitespace_with::<DeepSeekV4ToolParser>(
+        assert_tool_framing_preserves_body_whitespace_with(
+            DeepSeekV4ToolParser::create,
             tokenizer(),
             "\n\n",
             "<｜DSML｜tool_calls><｜DSML｜invoke name=\"get_weather\"></｜DSML｜invoke></｜DSML｜tool_calls>",
@@ -258,7 +258,7 @@ mod tests {
     #[test]
     fn deepseek_v4_ordinary_block_closers_inside_parameter_value_stay_value() {
         let opener = "<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"get_weather\">\n<｜DSML｜parameter name=\"location\" string=\"true\">";
-        let quoted = "</｜DSML｜invoke></｜DSML｜tool_calls>";
+        let quoted = "</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜tool_calls>";
         let closer = "</｜DSML｜parameter>\n</｜DSML｜invoke>\n</｜DSML｜tool_calls>";
         let ids = [
             dedicated(opener),
@@ -286,15 +286,19 @@ mod tests {
     #[test]
     fn deepseek_v4_without_dsml_token_matches_markers_by_spelling() {
         let tokenizer = TestTokenizer::new();
-        let mut parser =
-            DeepSeekV4ToolParser::create(&test_tools(), Arc::new(tokenizer.clone())).unwrap();
+        let mut parser = DeepSeekV4ToolParser::create(ToolParserContext {
+            tools: &test_tools(),
+            tokenizer: Arc::new(tokenizer.clone()),
+        })
+        .unwrap();
         let call = build_tool_call("get_weather", &[("location", "SF")]);
         let ids = tokenizer.encode_ordinary(&call).unwrap();
 
         let mut output = ToolParserOutput::default();
         parser.parse_into(decode_ids(&tokenizer, &ids), &mut output).unwrap();
         output.append(parser.finish().unwrap());
+        let output = output.coalesce();
         assert_eq!(output.calls().len(), 1);
-        assert_eq!(location(&output.coalesce()), json!("SF"));
+        assert_eq!(location(&output), json!("SF"));
     }
 }

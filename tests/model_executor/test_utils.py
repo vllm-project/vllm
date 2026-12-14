@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from pathlib import Path
 
 import pytest
 import torch
+from safetensors.torch import safe_open, save_file
 
 from vllm.model_executor.kernels.linear.mixed_precision.MPLinearKernel import (
     MPLinearKernel,
@@ -14,6 +16,7 @@ from vllm.model_executor.parameter import (
     permute_param_layout_,
 )
 from vllm.model_executor.utils import (
+    copy_weight_,
     get_live_param,
     kernel_parameters,
     move_parameter,
@@ -423,6 +426,103 @@ def test_transposed_kept_param_keeps_checkpoint_dims(single_rank_tp: None) -> No
     assert layer.weight is weight
     assert torch.equal(weight, torch.arange(6.0).view(2, 3).t())
     assert (weight.input_dim, weight.output_dim) == (1, 0)
+
+
+@pytest.fixture
+def prefault_on(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Take the integrated-GPU path of `copy_weight_` without a GPU."""
+    monkeypatch.setattr(
+        "vllm.model_executor.utils._is_integrated_gpu", lambda device: True
+    )
+
+
+@pytest.mark.parametrize(
+    "src",
+    [
+        torch.tensor(0.5),
+        torch.empty(0, 8),
+        torch.randn(64, 1024).to(torch.bfloat16),
+        torch.randint(0, 256, (64, 1024), dtype=torch.uint8).view(torch.float8_e4m3fn),
+        torch.randn(64, 1024).narrow(1, 512, 512),
+        torch.arange(2, dtype=torch.float32)[::2],
+    ],
+    ids=["0d", "empty", "bf16", "fp8", "dim1_narrow", "strided_1elem"],
+)
+def test_copy_weight_prefault_copies_exact_bytes(
+    prefault_on: None, src: torch.Tensor
+) -> None:
+    """The touch only runs on integrated GPUs, which CI doesn't have. It must
+    accept the shapes and dtypes weight loaders pass and leave the copy
+    unchanged.
+    """
+    dst = torch.empty_like(src, memory_format=torch.contiguous_format)
+    copy_weight_(dst, src)
+    expected = src.clone(memory_format=torch.contiguous_format)
+    assert torch.equal(
+        dst.reshape(-1).view(torch.uint8), expected.reshape(-1).view(torch.uint8)
+    )
+
+
+E8M0, F4 = torch.float8_e8m0fnu, torch.float4_e2m1fn_x2
+E4M3, E5M2 = torch.float8_e4m3fn, torch.float8_e5m2
+
+
+@pytest.mark.parametrize(
+    "src_dtype,dst_dtype",
+    [
+        (E8M0, torch.uint8),
+        (torch.uint8, E8M0),
+        (torch.int8, torch.uint8),
+        (F4, torch.uint8),
+        (torch.uint8, F4),
+    ],
+    ids=str,
+)
+def test_copy_weight_keeps_bytes(src_dtype, dst_dtype) -> None:
+    """Byte containers copy as bytes, NaN encodings included."""
+    data = torch.arange(256).to(torch.uint8)
+    dst = torch.empty(256, dtype=dst_dtype)
+    copy_weight_(dst, data.view(src_dtype))
+    assert torch.equal(dst.view(torch.uint8), data)
+
+
+@pytest.mark.parametrize(
+    "src_dtype,dst_dtype", [(E4M3, E5M2), (E8M0, E4M3), (torch.uint8, E4M3)], ids=str
+)
+def test_copy_weight_converts_float8_values(src_dtype, dst_dtype) -> None:
+    src = torch.tensor([1.0, 2.0, 4.0, 8.0]).to(src_dtype)
+    dst = torch.empty(4, dtype=dst_dtype)
+    copy_weight_(dst, src)
+    assert torch.equal(dst.float(), src.float())
+
+
+def test_copy_weight_prefault_maps_the_mmap_view(
+    prefault_on: None, tmp_path: Path
+) -> None:
+    """Every page of the safetensors view must be mapped before the copy: a
+    host-to-device copy that takes those faults itself is the slow path on
+    integrated GPUs (#58726). The meta destination keeps the copy itself from
+    reading the source.
+    """
+    path = str((tmp_path / "w.safetensors").resolve())
+    save_file({"w": torch.randn(1 << 20)}, path)
+
+    def mapped_bytes() -> int:
+        total, in_file = 0, False
+        with open("/proc/self/smaps") as smaps:
+            for line in smaps:
+                fields = line.split()
+                if ":" not in fields[0]:
+                    in_file = fields[-1] == path
+                elif in_file and fields[0] == "Rss:":
+                    total += int(fields[1]) * 1024
+        return total
+
+    with safe_open(path, framework="pt") as f:
+        src = f.get_tensor("w")
+        assert mapped_bytes() < src.nbytes
+        copy_weight_(torch.empty_like(src, device="meta"), src)
+        assert mapped_bytes() >= src.nbytes
 
 
 @pytest.mark.parametrize(

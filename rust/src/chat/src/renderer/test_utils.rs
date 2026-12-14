@@ -6,7 +6,7 @@ use std::fs;
 use std::path::Path;
 
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::EffortValue;
 use crate::event::{AssistantContentBlock, AssistantToolCall};
@@ -31,14 +31,14 @@ pub(crate) struct FixtureRequestOptions {
 pub(crate) fn fixture_chat_request(path: &Path, options: FixtureRequestOptions) -> ChatRequest {
     let fixture = fs::read_to_string(path).unwrap();
     let fixture: FixtureFile = serde_json::from_str(&fixture).unwrap();
-    fixture.into_request().into_chat_request(options)
+    fixture.into_chat_request(options)
 }
 
 /// Fixture file format for chat-renderer tests.
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]
 pub(crate) enum FixtureFile {
-    WithRequest(FixtureRequest),
+    WithRequest(Box<FixtureRequest>),
     MessagesOnly(Vec<FixtureMessage>),
 }
 
@@ -61,9 +61,14 @@ pub(crate) struct FixtureRequest {
 }
 
 impl FixtureFile {
+    /// Convert the fixture into a [`ChatRequest`] using the provided options.
+    pub(crate) fn into_chat_request(self, options: FixtureRequestOptions) -> ChatRequest {
+        self.into_request().into_chat_request(options)
+    }
+
     fn into_request(self) -> FixtureRequest {
         match self {
-            Self::WithRequest(request) => request,
+            Self::WithRequest(request) => *request,
             Self::MessagesOnly(messages) => FixtureRequest {
                 tools: Vec::new(),
                 messages,
@@ -94,7 +99,7 @@ pub(crate) enum FixtureMessage {
     },
     Assistant {
         #[serde(default)]
-        content: String,
+        content: FixtureContent,
         #[serde(default)]
         reasoning_content: String,
         #[serde(default)]
@@ -138,6 +143,8 @@ pub(crate) struct FixtureTool {
 struct FixtureToolFunction {
     name: String,
     description: Option<String>,
+    /// Omitted parameters are `null`, as the server lowers them.
+    #[serde(default)]
     parameters: Value,
     #[serde(default)]
     strict: Option<bool>,
@@ -220,8 +227,19 @@ fn fixture_message_to_chat_message(index: usize, message: FixtureMessage) -> Cha
                     text: reasoning_content,
                 });
             }
-            if !content.is_empty() {
-                blocks.push(AssistantContentBlock::Text { text: content });
+            match content {
+                FixtureContent::Text(text) => {
+                    if !text.is_empty() {
+                        blocks.push(AssistantContentBlock::Text { text });
+                    }
+                }
+                // One text block per part, as the server lowers them.
+                FixtureContent::Parts(parts) => {
+                    blocks.extend(parts.into_iter().map(|part| match part {
+                        FixtureContentPart::Text { text } => AssistantContentBlock::Text { text },
+                        _ => panic!("assistant fixture content parts must be text"),
+                    }))
+                }
             }
             blocks.extend(
                 tool_calls.into_iter().enumerate().map(|(tool_index, tool_call)| {
@@ -283,4 +301,68 @@ fn to_chat_tools(tools: &[FixtureTool]) -> Vec<ChatTool> {
             defer_loading: None,
         })
         .collect()
+}
+
+/// One tool with a description, optionally deferred.
+pub(crate) fn tool(
+    name: &str,
+    description: &str,
+    parameters: Value,
+    defer_loading: bool,
+) -> ChatTool {
+    ChatTool {
+        name: name.to_string(),
+        description: Some(description.to_string()),
+        parameters,
+        strict: None,
+        defer_loading: defer_loading.then_some(true),
+    }
+}
+
+/// A DeepSeek tool search turn with thinking off: `tool_search` and two
+/// deferred tools, and a search result referencing `references`, followed by
+/// user text. Matches the Messages request of the deepseek-recipe goldens.
+pub(crate) fn tool_search_request(references: &[&str]) -> ChatRequest {
+    let messages = vec![
+        ChatMessage::user("weather in Paris?"),
+        ChatMessage::assistant_blocks(vec![AssistantContentBlock::ToolCall(AssistantToolCall {
+            id: "call_1".to_string(),
+            name: "tool_search".to_string(),
+            arguments: r#"{"query": "weather"}"#.to_string(),
+        })]),
+        ChatMessage::tool_response(
+            references
+                .iter()
+                .map(|name| ChatContentPart::tool_reference(*name))
+                .collect::<Vec<_>>(),
+            "call_1",
+        ),
+        ChatMessage::user("go on"),
+    ];
+    let tools = vec![
+        tool(
+            "tool_search",
+            "Search tools",
+            json!({"type": "object", "properties": {"query": {"type": "string"}}}),
+            false,
+        ),
+        tool(
+            "get_weather",
+            "Weather",
+            json!({"type": "object", "properties": {"city": {"type": "string"}}}),
+            true,
+        ),
+        tool("get_time", "Time", json!({"type": "object"}), true),
+    ];
+    let tool_context = ResolvedToolContext::new(&messages, tools, None, true).unwrap();
+    let mut request = ChatRequest {
+        messages,
+        tool_context,
+        ..ChatRequest::for_test()
+    };
+    request
+        .chat_options
+        .template_kwargs
+        .insert("thinking".into(), Value::Bool(false));
+    request
 }
