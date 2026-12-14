@@ -929,12 +929,13 @@ def _check_eonly_encoder_outputs(worker, batches):
     """Compare real E-only replay with eager, retaining outputs across replay."""
     import torch
 
+    from vllm.v1.worker.encoder_cudagraph import EncoderCudaGraphManager
     from vllm.v1.worker.mm_encoder_model_runner import MMEncoderModelRunner
 
     runner = worker.model_runner
     assert isinstance(runner, MMEncoderModelRunner)
     manager = runner.model_state.encoder_runner.cudagraph_manager
-    assert manager is not None and manager.is_captured()
+    assert isinstance(manager, EncoderCudaGraphManager) and manager.is_captured()
     retained: list[tuple[torch.Tensor, torch.Tensor]] = []
     max_error = 0.0
     stats = []
@@ -966,12 +967,13 @@ def _check_eonly_encoder_outputs(worker, batches):
 def _check_deepseek_ocr2_encoder_outputs(worker, batches):
     import torch
 
+    from vllm.v1.worker.encoder_cudagraph import EncoderCudaGraphManager
     from vllm.v1.worker.mm_encoder_model_runner import MMEncoderModelRunner
 
     runner = worker.model_runner
     assert isinstance(runner, MMEncoderModelRunner)
     manager = runner.model_state.encoder_runner.cudagraph_manager
-    assert manager is not None and manager.is_captured()
+    assert isinstance(manager, EncoderCudaGraphManager) and manager.is_captured()
     assert manager.path_token_budgets == {
         "global": [256],
         "local": [0, 144, 288],

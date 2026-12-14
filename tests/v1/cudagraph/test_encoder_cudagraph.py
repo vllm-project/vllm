@@ -32,6 +32,8 @@ from vllm.model_executor.models.interfaces import SupportsEncoderCudaGraph
 from vllm.platforms import current_platform
 from vllm.v1.worker.encoder_cudagraph import (
     EncoderCudaGraphManager,
+    MultiTowerEncoderCudaGraphManager,
+    create_encoder_cudagraph_manager,
 )
 from vllm.v1.worker.encoder_cudagraph_defs import (
     EncoderCudaGraphCaptureInputs,
@@ -2426,6 +2428,126 @@ class TestQwen3OmniAudioEncoderCudaGraphReplay:
         for out, ref in zip(result, expected):
             torch.testing.assert_close(out, ref, rtol=0, atol=0)
             assert out.untyped_storage().nbytes() == out.numel() * out.element_size()
+
+
+# ---------------------------------------------------------------------------
+# Multi-tower encoder CUDA graphs
+# ---------------------------------------------------------------------------
+
+
+class _ConfigurableTower(_MockModel):
+    """Protocol implementation with configurable modalities for CPU tests."""
+
+    def __init__(
+        self,
+        modalities: list[str],
+        min_budget: int = 4,
+        max_budget: int = 128,
+    ):
+        super().__init__(min_budget=min_budget, max_budget=max_budget)
+        self._modalities = modalities
+
+    def get_encoder_cudagraph_config(self) -> EncoderCudaGraphConfig:
+        return EncoderCudaGraphConfig(
+            modalities=list(self._modalities),
+            buffer_keys=["dummy_buf"],
+            out_hidden_size=32,
+        )
+
+    def get_encoder_cudagraph_budget_range(self, vllm_config):
+        assert self._modalities, "inactive towers must not be initialized"
+        return super().get_encoder_cudagraph_budget_range(vllm_config)
+
+
+class _MultiTowerModel:
+    supports_multi_tower_encoder_cudagraph = True
+
+    def __init__(self, towers: list[_ConfigurableTower]):
+        self._towers = towers
+
+    def get_encoder_cudagraph_towers(self):
+        return self._towers
+
+
+def _make_encoder_vllm_config(
+    model_dir,
+    dtype: torch.dtype = torch.float32,
+    *,
+    token_budgets: list[int] | None = None,
+    max_vision_items: int = 0,
+    max_frames_per_batch: int | None = None,
+    limit_mm_per_prompt: dict[str, int] | None = None,
+    mm_encoder_attn_backend: str | None = None,
+    skip_tokenizer_init: bool = False,
+):
+    from vllm.config import CompilationConfig, ModelConfig, VllmConfig
+
+    mc_kwargs: dict[str, Any] = {
+        "model": str(model_dir),
+        "dtype": "bfloat16" if dtype == torch.bfloat16 else "float32",
+        "max_model_len": 2048,
+        "limit_mm_per_prompt": limit_mm_per_prompt or {},
+        "skip_tokenizer_init": skip_tokenizer_init,
+    }
+    if mm_encoder_attn_backend is not None:
+        mc_kwargs["mm_encoder_attn_backend"] = mm_encoder_attn_backend
+    return VllmConfig(
+        model_config=ModelConfig(**mc_kwargs),
+        compilation_config=CompilationConfig(
+            cudagraph_mm_encoder=True,
+            encoder_cudagraph_token_budgets=token_budgets or [104, 256],
+            encoder_cudagraph_max_vision_items_per_batch=max_vision_items,
+            encoder_cudagraph_max_frames_per_batch=max_frames_per_batch,
+        ),
+    )
+
+
+class TestMultiTowerEncoderCudaGraphManager:
+    """Factory and routing logic for `MultiTowerEncoderCudaGraphManager`."""
+
+    @pytest.fixture
+    def vllm_config(self, tmp_path):
+        from transformers import Gemma3Config
+
+        Gemma3Config(architectures=["Gemma3ForConditionalGeneration"]).save_pretrained(
+            tmp_path
+        )
+        return _make_encoder_vllm_config(
+            tmp_path, token_budgets=[16, 32], skip_tokenizer_init=True
+        )
+
+    def test_returns_none_when_all_towers_inactive(self, vllm_config):
+        """A multi-tower model whose towers have no graph modalities gets no manager."""
+        empty_model = _MultiTowerModel([_ConfigurableTower([]), _ConfigurableTower([])])
+        assert (
+            create_encoder_cudagraph_manager(
+                vllm_config, torch.device("cpu"), torch.float32, empty_model
+            )
+            is None
+        )
+
+    def test_skips_inactive_towers_and_routes_modalities(self, vllm_config):
+        """Active towers get one manager shared by their modalities; inactive
+        towers are never initialized and unknown/precomputed inputs stay eager."""
+        active_model = _MultiTowerModel(
+            [
+                _ConfigurableTower([]),
+                _ConfigurableTower(["audio"], min_budget=16, max_budget=64),
+                _ConfigurableTower(["image", "video"], min_budget=8, max_budget=64),
+            ]
+        )
+        multi = create_encoder_cudagraph_manager(
+            vllm_config, torch.device("cpu"), torch.float32, active_model
+        )
+        assert isinstance(multi, MultiTowerEncoderCudaGraphManager)
+        assert [mgr.config.modalities for mgr in multi.managers] == [
+            ["audio"],
+            ["image", "video"],
+        ]
+        assert multi.get_num_graphs_to_capture() == 4
+        assert multi.supports_batch("video", {})
+        assert not multi.supports_batch("image", {"image_embeds": None})
+        assert not multi.supports_batch("other", {})
 
 
 # ---------------------------------------------------------------------------

@@ -28,7 +28,10 @@ from vllm.v1.worker.utils import (
 )
 
 if TYPE_CHECKING:
-    from vllm.v1.worker.encoder_cudagraph import EncoderCudaGraphManager
+    from vllm.v1.worker.encoder_cudagraph import (
+        EncoderCudaGraphManager,
+        MultiTowerEncoderCudaGraphManager,
+    )
 
 logger = init_logger(__name__)
 
@@ -42,7 +45,9 @@ class EncoderRunner:
         encoder_cache: EncoderCache,
         dtype: torch.dtype,
         device: torch.device,
-        cudagraph_manager: "EncoderCudaGraphManager | None" = None,
+        cudagraph_manager: (
+            "EncoderCudaGraphManager | MultiTowerEncoderCudaGraphManager | None"
+        ) = None,
         enable_timing: bool = False,
     ):
         self.model = model
@@ -194,7 +199,7 @@ class EncoderRunner:
         ):
             cg_manager = self.cudagraph_manager
             cudagraph_output = (
-                cg_manager.execute(mm_kwargs_batch)
+                cg_manager.execute(mm_kwargs_batch, modality=modality)
                 if cg_manager is not None
                 and cg_manager.is_captured()
                 and cg_manager.supports_batch(modality, mm_kwargs_batch)

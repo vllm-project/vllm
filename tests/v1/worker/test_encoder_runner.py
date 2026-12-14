@@ -58,7 +58,7 @@ def test_encoder_graph_configuration(enabled, enforce_eager, supported, expected
     config.compilation_config.cudagraph_mm_encoder = enabled
     model = MagicMock(spec=SupportsEncoderCudaGraph) if supported else torch.nn.Module()
     state = _model_state(EncoderCache())
-    with patch("vllm.v1.worker.gpu.model_states.interface.EncoderCudaGraphManager"):
+    with patch("vllm.v1.worker.encoder_cudagraph.EncoderCudaGraphManager"):
         ModelState.__init__(state, config, model, state.encoder_cache, state.device)
     assert state.encoder_runner.has_cudagraph() is expected
 

@@ -2169,3 +2169,33 @@ def supports_encoder_cudagraph(
     model: type[object] | object,
 ) -> TypeIs[type[SupportsEncoderCudaGraph]] | TypeIs[SupportsEncoderCudaGraph]:
     return isinstance(model, SupportsEncoderCudaGraph)
+
+
+@runtime_checkable
+class SupportsMultiTowerEncoderCudaGraph(Protocol):
+    """Interface for models with multiple independent encoder towers that each
+    support CUDA graph capture/replay."""
+
+    supports_multi_tower_encoder_cudagraph: ClassVar[Literal[True]] = True
+
+    def get_encoder_cudagraph_towers(
+        self,
+    ) -> Sequence[SupportsEncoderCudaGraph]: ...
+
+
+@overload
+def supports_multi_tower_encoder_cudagraph(
+    model: type[object],
+) -> TypeIs[type[SupportsMultiTowerEncoderCudaGraph]]: ...
+
+
+@overload
+def supports_multi_tower_encoder_cudagraph(
+    model: object,
+) -> TypeIs[SupportsMultiTowerEncoderCudaGraph]: ...
+
+
+def supports_multi_tower_encoder_cudagraph(
+    model: type[object] | object,
+) -> bool:
+    return isinstance(model, SupportsMultiTowerEncoderCudaGraph)

@@ -84,6 +84,7 @@ For two-tower vision encoders such as DeepSeek-OCR (SAM + CLIP with dynamic tili
 The encoder CUDA Graph system uses a **budget-based capture/replay** strategy, managed by [EncoderCudaGraphManager][vllm.v1.worker.encoder_cudagraph.EncoderCudaGraphManager]. The system contains the following core components:
 
 * [EncoderCudaGraphManager][vllm.v1.worker.encoder_cudagraph.EncoderCudaGraphManager]: orchestrates capture, replay, dispatch, and data-parallel execution for encoder CUDA Graphs.
+* [MultiTowerEncoderCudaGraphManager][vllm.v1.worker.encoder_cudagraph.MultiTowerEncoderCudaGraphManager]: routes each modality to the `EncoderCudaGraphManager` of its encoder tower, for models implementing [SupportsMultiTowerEncoderCudaGraph][vllm.model_executor.models.interfaces.SupportsMultiTowerEncoderCudaGraph].
 * [SupportsEncoderCudaGraph][vllm.model_executor.models.interfaces.SupportsEncoderCudaGraph]: a runtime-checkable protocol that models implement to opt-in to encoder CUDA Graphs.
 * [EncoderItemSpec][vllm.v1.worker.encoder_cudagraph_defs.EncoderItemSpec]: describes a single encoder input item (image or video) with its input size and output token count.
 * [BudgetGraphMetadata][vllm.v1.worker.encoder_cudagraph.BudgetGraphMetadata]: holds the captured CUDA Graph and its associated I/O buffers for a single token budget level.
@@ -140,6 +141,10 @@ it does not insert newline tokens.
 
 !!! note
     The dual-path design enables partial CUDA graph coverage — one path can hit while the other falls back to eager. This avoids wasted compute on zero-padded patch buffers for untiled images and avoids graph invalidation caused by variable `crop_shape` per image.
+
+### Multi-Tower Graph Capture
+
+Multi-path splits one tower's forward pass. Multi-tower covers models with a separate encoder per modality, such as Qwen3-Omni's audio tower and its shared image/video vision tower. These models implement `get_encoder_cudagraph_towers()` and return one `SupportsEncoderCudaGraph` adapter per tower. Each tower keeps its own manager, budgets, and buffers, and all towers capture into one shared graph pool. A tower without supported modalities (disabled through `limit_mm_per_prompt`, or on an unsupported attention backend) is skipped and runs eagerly while the other towers keep their graphs. The encoder CUDA graph fields in `CompilationConfig` apply to every tower.
 
 ### One Replay per Batch
 
