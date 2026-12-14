@@ -284,3 +284,23 @@ vllm-rs serve Qwen/Qwen3-0.6B --remote-generation-url http://worker:50051 --max-
 ```
 
 The frontend sends stop strings to a worker that has a tokenizer, and the worker ends the request on a match. The worker matches stop strings with its own tokenizer and checks them against its own `VLLM_MAX_STOP_STRINGS`, so use the same tokenizer and the same `VLLM_MAX_STOP_STRINGS` on both sides. With a different tokenizer, the frontend may not find a match the worker stopped on, and the stop string stays in the text. With `--skip-tokenizer-init` or `--tokens-only` on the worker, the frontend matches stop strings itself and cancels the request. The frontend reads this from the worker's `vllm.Control` service whenever the worker turns serving, and matches stop strings itself if that read fails. Where that service is not reachable, for example behind a gateway that routes only `vllm.Inference`, the frontend assumes a tokenizer, so a worker without one returns an error for stop strings; route `vllm.Control` to such workers.
+
+### Render fingerprint check
+
+The frontend renders the prompt and the worker runs its token IDs, so the two must render the same way. Each computes a render fingerprint at startup, `rf1:<digest>:<renderer tag>`. The digest covers the tokenizer, chat template, config and processor files, and the flags that change rendering, such as `--chat-template`, `--default-chat-template-kwargs` and `--hf-overrides`. For a multimodal model it also covers `--max-model-len`.
+
+The frontend sends its fingerprint with each request as `x-render-fingerprint` gRPC metadata. A worker that has a fingerprint compares the two before generation starts. It computes one with `--enable-scale-out` or `--require-render-fingerprint`:
+
+```bash
+vllm-rs serve Qwen/Qwen3-0.6B --grpc-port 50051 --require-render-fingerprint
+```
+
+| Worker flag | Default | Effect |
+| --- | --- | --- |
+| `--render-fingerprint-compare` | `inputs` | `inputs` compares the digest and the renderer name. `full` compares the whole string, so only the same build matches. |
+| `--on-render-fingerprint-mismatch` | `reject` | `reject` fails the request. `warn` accepts it, logs the pair and counts it. |
+| `--require-render-fingerprint` | off | Also reject requests that send no fingerprint. The worker doesn't start if it can't compute its own. |
+
+A rejected mismatch is `FAILED_PRECONDITION` with a `google.rpc.ErrorInfo` whose reason is `RENDER_FINGERPRINT_MISMATCH` and whose metadata holds the `received` and `expected` values. The frontend returns it as HTTP 409. A worker without a tokenizer renders nothing, so only the layout version and the digest are compared with it.
+
+The worker exports its fingerprint as the `vllm:render_fingerprint_info` metric and counts each check by result in `vllm:render_fingerprint_checks_total`.

@@ -98,6 +98,10 @@ pub enum ErrorKind {
     /// such as a media URL that cannot be fetched (HTTP 422 / gRPC
     /// `INVALID_ARGUMENT`).
     Unprocessable,
+    /// The request is valid but conflicts with the state of the deployment,
+    /// such as a worker whose render configuration differs from the
+    /// frontend's (HTTP 409 / gRPC `FAILED_PRECONDITION`).
+    Conflict,
     /// The request could not be taken now, so retrying later may succeed
     /// (HTTP 503 / gRPC `UNAVAILABLE`).
     Unavailable,
@@ -168,6 +172,7 @@ impl Error {
                 LlmError::MmEmbedsExceedEncoderCache { .. }
                 | LlmError::InvalidMultimodalInput { .. }
                 | LlmError::RemoteInvalidRequest { .. } => ErrorKind::invalid_request(),
+                LlmError::RemoteConflict { .. } => ErrorKind::Conflict,
                 LlmError::EngineCoreClient(error) => engine_core_error_kind(error),
                 LlmError::Unavailable { .. }
                 | LlmError::QueueFull

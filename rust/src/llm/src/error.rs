@@ -61,6 +61,10 @@ pub enum Error {
     /// A remote implementation rejected the request as invalid.
     #[error("{message}")]
     RemoteInvalidRequest { message: String },
+    /// A remote implementation refused the request because this frontend and
+    /// the remote are configured differently.
+    #[error("{message}")]
+    RemoteConflict { message: String },
     /// A remote implementation failed the request.
     #[error("remote error: {message}")]
     Remote { message: String },

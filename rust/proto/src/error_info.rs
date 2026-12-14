@@ -14,6 +14,21 @@ const ERROR_INFO_TYPE_URL: &str = "type.googleapis.com/google.rpc.ErrorInfo";
 /// Domain of the reasons that vLLM servers report.
 pub const ERROR_DOMAIN: &str = "vllm";
 
+/// Metadata key of the caller's render fingerprint on a `vllm.Inference`
+/// request, and of the server's own on its response.
+pub const RENDER_FINGERPRINT_METADATA_KEY: &str = "x-render-fingerprint";
+
+/// Reason of a request rejected because the caller's render fingerprint does
+/// not match the server's.
+pub const RENDER_FINGERPRINT_MISMATCH: &str = "RENDER_FINGERPRINT_MISMATCH";
+
+/// Reason of a request rejected because it carries no render fingerprint and
+/// the server requires one.
+pub const RENDER_FINGERPRINT_REQUIRED: &str = "RENDER_FINGERPRINT_REQUIRED";
+
+/// Reason of a request rejected because its render fingerprint is malformed.
+pub const RENDER_FINGERPRINT_INVALID: &str = "RENDER_FINGERPRINT_INVALID";
+
 /// `google.rpc.Status`, the payload of the `grpc-status-details-bin` trailer.
 #[derive(Clone, PartialEq, prost::Message)]
 struct RpcStatus {

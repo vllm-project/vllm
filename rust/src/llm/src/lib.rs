@@ -104,6 +104,12 @@ pub trait Llm: Any + Send + Sync {
     /// or while a remote one is unreachable.
     fn subscribe_readiness(&self) -> watch::Receiver<bool>;
 
+    /// Tell this `Llm` the render fingerprint of the frontend that owns it. An
+    /// `Llm` that generates on a remote worker sends it with each request, so
+    /// that the worker can refuse token IDs of a differently configured
+    /// renderer.
+    fn set_render_fingerprint(&self, _render_fingerprint: &str) {}
+
     /// Whether this `Llm` has not failed.
     fn is_healthy(&self) -> bool {
         *self.subscribe_health().borrow()

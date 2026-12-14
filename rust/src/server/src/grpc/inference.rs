@@ -174,7 +174,8 @@ impl InferenceServiceImpl {
         if let Some(own) =
             render_fingerprint_check::response_metadata(self.state.render_fingerprint.as_deref())
         {
-            response.metadata_mut().insert(render_fingerprint_check::METADATA_KEY, own);
+            (response.metadata_mut())
+                .insert(vllm_proto::error_info::RENDER_FINGERPRINT_METADATA_KEY, own);
         }
         response
     }
@@ -418,6 +419,7 @@ fn kind_to_status(kind: vllm_text::ErrorKind, message: String) -> Status {
         vllm_text::ErrorKind::InvalidRequest { .. } | vllm_text::ErrorKind::Unprocessable => {
             Status::invalid_argument(message)
         }
+        vllm_text::ErrorKind::Conflict => Status::failed_precondition(message),
         vllm_text::ErrorKind::Unavailable => Status::unavailable(message),
         vllm_text::ErrorKind::Internal => Status::internal(message),
     }

@@ -13,18 +13,13 @@ use tonic::metadata::{AsciiMetadataValue, MetadataMap};
 use tonic::{Code, Status};
 use tracing::warn;
 use vllm_metrics::{METRICS, RenderFingerprintCheckLabels};
-use vllm_proto::error_info::status_with_reason;
+use vllm_proto::error_info::{
+    RENDER_FINGERPRINT_INVALID as INVALID_REASON, RENDER_FINGERPRINT_METADATA_KEY as METADATA_KEY,
+    RENDER_FINGERPRINT_MISMATCH as MISMATCH_REASON, RENDER_FINGERPRINT_REQUIRED as REQUIRED_REASON,
+    status_with_reason,
+};
 
 use crate::config::{RenderFingerprintCheck, RenderFingerprintCompare, RenderFingerprintMismatch};
-
-/// gRPC metadata key of the caller's fingerprint on a request, and of the
-/// server's own on its response.
-pub(crate) const METADATA_KEY: &str = "x-render-fingerprint";
-
-/// `ErrorInfo.reason` of a rejected mismatch.
-pub(crate) const MISMATCH_REASON: &str = "RENDER_FINGERPRINT_MISMATCH";
-const REQUIRED_REASON: &str = "RENDER_FINGERPRINT_REQUIRED";
-const INVALID_REASON: &str = "RENDER_FINGERPRINT_INVALID";
 
 const MAX_LENGTH: usize = 256;
 const LOG_INTERVAL: Duration = Duration::from_secs(60);

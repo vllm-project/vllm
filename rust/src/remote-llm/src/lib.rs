@@ -7,6 +7,7 @@ mod convert;
 
 use std::num::NonZeroU32;
 use std::sync::Arc;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -16,8 +17,9 @@ use thiserror_ext::AsReport as _;
 use tokio::sync::watch;
 use tokio::time::sleep;
 use tokio_util::task::AbortOnDropHandle;
+use tonic::metadata::AsciiMetadataValue;
 use tonic::transport::{Channel, Endpoint};
-use tonic::{Code, Status};
+use tonic::{Code, Request, Status};
 use tonic_health::ServingStatus;
 use tonic_health::pb::HealthCheckRequest;
 use tonic_health::pb::health_client::HealthClient;
@@ -29,6 +31,10 @@ use vllm_llm::{
 };
 
 use vllm_proto as pb;
+use vllm_proto::error_info::{
+    RENDER_FINGERPRINT_INVALID, RENDER_FINGERPRINT_METADATA_KEY, RENDER_FINGERPRINT_MISMATCH,
+    RENDER_FINGERPRINT_REQUIRED, error_info,
+};
 
 use self::pb::control_client::ControlClient;
 use self::pb::inference_client::InferenceClient;
@@ -46,6 +52,8 @@ pub struct GrpcLlm {
     channel: Channel,
     info: LlmInfo,
     health: watch::Sender<bool>,
+    /// The frontend's render fingerprint, sent with each request.
+    render_fingerprint: OnceLock<AsciiMetadataValue>,
     /// Whether the worker matches stop strings, which needs a tokenizer. Read
     /// from its `ModelInfo` whenever it turns serving; `false` while unknown.
     worker_matches_stop_strings: Arc<AtomicBool>,
@@ -128,6 +136,7 @@ impl GrpcLlm {
             _readiness_task: AbortOnDropHandle::new(readiness_task),
             info,
             health: watch::channel(true).0,
+            render_fingerprint: OnceLock::new(),
             worker_matches_stop_strings,
         }
     }
@@ -145,6 +154,12 @@ impl Llm for GrpcLlm {
 
     fn subscribe_readiness(&self) -> watch::Receiver<bool> {
         self.readiness.clone()
+    }
+
+    fn set_render_fingerprint(&self, render_fingerprint: &str) {
+        if let Ok(value) = render_fingerprint.parse() {
+            let _ = self.render_fingerprint.set(value);
+        }
     }
 
     async fn check_health_generate(&self, _timeout: Duration) -> std::result::Result<(), NotReady> {
@@ -173,7 +188,11 @@ impl Llm for GrpcLlm {
         }
         let external_request_id = std::mem::take(&mut request.request_id);
         let rpc_request_id = Uuid::new_v4();
-        let grpc_request = convert::to_grpc_request(rpc_request_id, request)?;
+        let mut grpc_request = Request::new(convert::to_grpc_request(rpc_request_id, request)?);
+        if let Some(render_fingerprint) = self.render_fingerprint.get() {
+            (grpc_request.metadata_mut())
+                .insert(RENDER_FINGERPRINT_METADATA_KEY, render_fingerprint.clone());
+        }
         let mut client = InferenceClient::new(self.channel.clone())
             .max_decoding_message_size(MAX_RESPONSE_MESSAGE_BYTES);
         let response = client.generate_stream(grpc_request).await.map_err(status_to_llm_error)?;
@@ -375,6 +394,17 @@ fn tokenizer_from_model_info(
 
 fn status_to_llm_error(status: Status) -> Error {
     let message = status.to_report_string();
+    // The render fingerprint is this frontend's, not the client's: a refusal
+    // over it is neither a bad request nor a failure of the worker.
+    match error_info(&status).as_ref().map(|info| info.reason.as_str()) {
+        // The worker renders differently, or requires a fingerprint that this
+        // frontend could not compute.
+        Some(RENDER_FINGERPRINT_MISMATCH | RENDER_FINGERPRINT_REQUIRED) => {
+            return Error::RemoteConflict { message };
+        }
+        Some(RENDER_FINGERPRINT_INVALID) => return remote_error(message),
+        _ => {}
+    }
     match status.code() {
         Code::InvalidArgument | Code::OutOfRange | Code::FailedPrecondition => {
             Error::RemoteInvalidRequest { message }
@@ -388,8 +418,53 @@ fn status_to_llm_error(status: Status) -> Error {
 mod tests {
     use tonic_health::server::HealthReporter;
     use vllm_llm::GenerateOutputStreamExt as _;
+    use vllm_proto::error_info::status_with_reason;
 
     use super::*;
+
+    /// A fingerprint mismatch is told apart from a bad request by its reason,
+    /// since both can be FAILED_PRECONDITION.
+    #[test]
+    fn a_render_fingerprint_mismatch_is_a_conflict() {
+        let mismatch = status_with_reason(
+            Code::FailedPrecondition,
+            "mismatch",
+            RENDER_FINGERPRINT_MISMATCH,
+            [],
+        );
+
+        assert!(matches!(
+            status_to_llm_error(mismatch),
+            Error::RemoteConflict { .. }
+        ));
+        assert!(matches!(
+            status_to_llm_error(Status::failed_precondition("LoRA is disabled")),
+            Error::RemoteInvalidRequest { .. }
+        ));
+    }
+
+    /// The client did not send the fingerprint, so a refusal over a missing
+    /// or malformed one must not read as its bad request.
+    #[test]
+    fn a_refused_render_fingerprint_is_not_a_bad_request() {
+        let refused = |reason| {
+            status_to_llm_error(status_with_reason(
+                Code::InvalidArgument,
+                "refused",
+                reason,
+                [],
+            ))
+        };
+
+        assert!(matches!(
+            refused(RENDER_FINGERPRINT_REQUIRED),
+            Error::RemoteConflict { .. }
+        ));
+        assert!(matches!(
+            refused(RENDER_FINGERPRINT_INVALID),
+            Error::Remote { .. }
+        ));
+    }
 
     #[test]
     fn stop_finish_preserves_explicit_stop_details_and_omits_eos() {

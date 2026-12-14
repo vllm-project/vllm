@@ -208,6 +208,9 @@ async fn build_state(
         resolved_model_files,
     } = backends;
 
+    // A provided `Llm` may generate on a remote worker, which checks the
+    // fingerprint of the frontend that rendered the prompt.
+    let mut provided_llm = false;
     let (llm, engine_core) = match llm {
         LlmSource::EngineCore(engine_core) => {
             let (llm, server_info) = connect_engine_core(
@@ -228,13 +231,15 @@ async fn build_state(
             if mm_processor_cache.is_some() {
                 bail!("the shm multimodal processor cache requires an engine-core `Llm`");
             }
+            provided_llm = true;
             (llm, None)
         }
     };
     // Requiring the caller's fingerprint needs one to compare it with.
     let require_render_fingerprint = config.api_server_options.render_fingerprint_check.require;
     let render_fingerprint =
-        if config.api_server_options.enable_scale_out || require_render_fingerprint {
+        if config.api_server_options.enable_scale_out || require_render_fingerprint || provided_llm
+        {
             render_fingerprint::log_failure_and_omit(
                 render_fingerprint::for_server(
                     config,
@@ -249,6 +254,9 @@ async fn build_state(
         } else {
             None
         };
+    if let Some(render_fingerprint) = &render_fingerprint {
+        llm.set_render_fingerprint(render_fingerprint);
+    }
     if require_render_fingerprint && render_fingerprint.is_none() {
         bail!(
             "--require-render-fingerprint is set, but this server has no render fingerprint to \

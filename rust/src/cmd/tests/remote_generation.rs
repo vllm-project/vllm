@@ -307,3 +307,89 @@ async fn remote_engine_gets_kv_event_address_only_with_grpc() -> Result<()> {
     }
     Ok(())
 }
+
+/// A worker that requires a render fingerprint serves a frontend configured
+/// like it, and refuses one whose render flags differ with 409, not 400: the
+/// request is valid, the deployment is skewed.
+#[tokio::test]
+async fn remote_worker_refuses_a_frontend_with_other_render_flags() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let model = dir.path();
+    std::fs::write(
+        model.join("config.json"),
+        r#"{"model_type":"qwen3","vocab_size":128}"#,
+    )?;
+    let worker_socket = model.join("worker.sock");
+
+    let grpc = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+    let grpc_port = grpc.local_addr()?.port();
+    let handshake_port = allocate_handshake_port("127.0.0.1")?;
+    drop(grpc);
+    let mut worker = serve(
+        model,
+        &worker_socket,
+        "test-model",
+        &[
+            "--data-parallel-size-local",
+            "0",
+            "--handshake-port",
+            &handshake_port.to_string(),
+            "--grpc-port",
+            &grpc_port.to_string(),
+            "--require-render-fingerprint",
+        ],
+    )?;
+    let (stop_engine, engine) = spawn_mock_engine_task(
+        format!("tcp://127.0.0.1:{handshake_port}"),
+        EngineId::from_engine_index(0),
+        |dealer, push| {
+            Box::pin(async move {
+                // Only the matching frontend's request reaches the engine.
+                let request = decode_add_request(&dealer.recv().await.unwrap().into_vec());
+                assert_eq!(decode_prompt_token_ids(&request).unwrap(), [21, 43]);
+                let outputs: EngineCoreOutputs = RequestBatchOutputs {
+                    outputs: vec![EngineCoreOutput {
+                        request_id: request.request_id.clone(),
+                        new_token_ids: vec![17],
+                        finish_reason: Some(EngineCoreFinishReason::Length),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }
+                .into();
+                push.send(ZmqMessage::from(encode_msgpack(&outputs).unwrap())).await.unwrap();
+            })
+        },
+    );
+    wait_for_server(&mut worker, &worker_socket).await?;
+
+    let remote = format!("http://127.0.0.1:{grpc_port}");
+    let mut statuses = Vec::new();
+    for (name, render_flags) in [
+        ("skewed", &["--trust-request-chat-template"][..]),
+        ("matching", &[][..]),
+    ] {
+        let socket = model.join(format!("{name}.sock"));
+        let args = [
+            &["--remote-generation-url", &remote, "--max-model-len", "5"],
+            render_flags,
+        ];
+        let mut frontend = serve(model, &socket, "chat", &args.concat())?;
+        let client = wait_for_server(&mut frontend, &socket).await?;
+        let response = client
+            .post("http://localhost/v1/completions")
+            .timeout(Duration::from_secs(10))
+            .json(&json!({"model": "chat", "prompt": [21, 43], "max_tokens": 1}))
+            .send()
+            .await?;
+        statuses.push((name, response.status().as_u16()));
+        frontend.kill().await?;
+    }
+
+    assert_eq!(statuses, [("skewed", 409), ("matching", 200)]);
+
+    worker.kill().await?;
+    drop(stop_engine);
+    engine.await?;
+    Ok(())
+}

@@ -226,6 +226,9 @@ fn classified_error(
         vllm_text::ErrorKind::Unprocessable => {
             ApiError::unprocessable_entity(error.to_report_string(), None)
         }
+        vllm_text::ErrorKind::Conflict => ApiError::Conflict {
+            message: error.to_report_string(),
+        },
         vllm_text::ErrorKind::Unavailable => ApiError::ServiceUnavailable {
             message: error.to_report_string(),
         },
