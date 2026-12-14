@@ -423,6 +423,7 @@ class AttentionScheduler {
     int32_t max_num_q_per_iter;  // max Q head num can be hold in registers
     int32_t kv_block_alignment;  // context length alignment requirement
     bool enable_kv_split;
+    bool fixed_kv_splits;
     int32_t* dynamic_causal;
   };
 
@@ -454,13 +455,15 @@ class AttentionScheduler {
     // Pack all query heads of a KV head into one iteration when they fit.
     // Divisible groups pack any query length; other groups pack only queries
     // that fit one iteration. Groups larger than an iteration use MHA.
+    const bool fixed_kv_splits = input.enable_kv_split && input.fixed_kv_splits;
     const auto request_q_head_group = [&](const int32_t req_id) {
       if (original_q_head_per_kv > max_num_q_per_iter) {
         return 1;
       }
       if (max_num_q_per_iter % original_q_head_per_kv == 0 ||
-          request_q_token_num(req_id) * original_q_head_per_kv <=
-              max_num_q_per_iter) {
+          (!fixed_kv_splits &&
+           request_q_token_num(req_id) * original_q_head_per_kv <=
+               max_num_q_per_iter)) {
         return original_q_head_per_kv;
       }
       return 1;
@@ -561,6 +564,50 @@ class AttentionScheduler {
         const int32_t q_start_pos = seq_len - q_token_num;
         const int32_t kv_start_pos = 0;
         const int32_t kv_end_pos = seq_len;
+        if (fixed_kv_splits) {
+          // Align query tiles to sequence positions so dropping a cached prefix
+          // does not move the tile boundaries of the remaining queries.
+          for (int32_t token_id = 0; token_id < q_token_num;) {
+            const int32_t q_pos = q_start_pos + token_id;
+            const int32_t tile_tokens = std::min(
+                max_num_q_token_per_iter - q_pos % max_num_q_token_per_iter,
+                q_token_num - token_id);
+            const auto [kv_left, kv_right] = calcu_kv_tile_pos(
+                kv_start_pos, kv_end_pos, q_pos, q_pos + tile_tokens,
+                sliding_window_size, req_causal);
+            const auto [aligned_left, aligned_right] =
+                align_kv_tile_pos(kv_left, kv_right, kv_len_alignment);
+            // Bound reduction scratch space while keeping split boundaries
+            // independent of the other tiles and the number of workers.
+            constexpr int32_t max_splits = 4;
+            const int32_t aligned_blocks =
+                (aligned_right - aligned_left) / kv_len_alignment;
+            const int32_t split_size =
+                std::max(min_split_kv_len,
+                         ((aligned_blocks + max_splits - 1) / max_splits) *
+                             kv_len_alignment);
+            const int32_t num_splits =
+                (aligned_right - aligned_left + split_size - 1) / split_size;
+            if (num_splits > 1) {
+              reduce_workitems.push_back(
+                  {req_id, token_id, tile_tokens, request_group, num_splits});
+            }
+            for (int32_t split = 0; split < num_splits; ++split) {
+              const int32_t start = aligned_left + split * split_size;
+              const int32_t end =
+                  start + std::min(split_size, kv_right - start);
+              auto& item = workitems.emplace_back(req_id, token_id, start, end,
+                                                  request_group);
+              item.q_token_num = tile_tokens;
+              item.local_split_id = split;
+              if (num_splits > 1) {
+                item.reduction = reduce_workitems.size() - 1;
+              }
+            }
+            token_id += tile_tokens;
+          }
+          continue;
+        }
         const bool grouped_query = request_group > 1 && q_token_num > 1;
         // Keep coalesced fragments comparable to MHA in physical query rows.
         const int64_t fragment_kv_budget = kv_len_per_thread / request_group;
@@ -716,6 +763,11 @@ class AttentionScheduler {
         }
       }
       result.offsets.resize(thread_num + 1, 0);
+      if (fixed_kv_splits) {
+        // The final partition emits each work item as a separate task.
+        result.offsets.back() = workitems.size();
+        return result;
+      }
       std::partial_sum(workitem_num_per_thread.begin(),
                        workitem_num_per_thread.end(),
                        result.offsets.begin() + 1);
