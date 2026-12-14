@@ -2998,26 +2998,27 @@ class LookupKeyClient:
     def prefetch(
         self,
         req_id: str,
-        keys: Sequence[KVKey],
+        keys: Callable[[], Sequence[KVKey]],
         block_hashes: Sequence[BlockHash],
         mode: bytes,
     ) -> bool:
-        """Start a lookup for a newly added request; a later lookup(req_id)
-        reuses it. At most `lookup_prefetch_limit` prefetches are in flight;
-        beyond that, returns False and the scheduler looks up as usual."""
+        """Start a lookup of `keys()` for a newly added request; a later
+        lookup(req_id) reuses it. At most `lookup_prefetch_limit` prefetches are
+        in flight; beyond that, returns False without building the keys, and
+        the scheduler looks up as usual."""
         assert req_id not in self._lookups
         slots = self._prefetch_slots
         if slots is None or not slots.acquire(blocking=False):
             return False
-        if not self.circuit_breaker.allow():
+        if not (lookup_keys := keys()) or not self.circuit_breaker.allow():
             slots.release()
             return False
         try:
             deadline = time.monotonic() + self._lookup_timeout_s
             future = self.executor.submit(
                 self._lookup,
-                self._frames(keys, block_hashes, mode),
-                len(keys),
+                self._frames(lookup_keys, block_hashes, mode),
+                len(lookup_keys),
                 deadline,
             )
         except RuntimeError:  # executor shut down
@@ -3026,7 +3027,7 @@ class LookupKeyClient:
         future.add_done_callback(lambda _: slots.release())
         self._lookups[req_id] = LookupState(
             future=future,
-            signature=_lookup_signature(keys),
+            signature=_lookup_signature(lookup_keys),
             deadline=deadline,
         )
         return True

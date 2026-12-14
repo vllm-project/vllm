@@ -76,7 +76,7 @@ def _resolve_lookup(
     client: worker.LookupKeyClient, req_id: str, mode: str
 ) -> list[bool]:
     if mode == "prefetch":
-        assert client.prefetch(req_id, KEYS, HASHES, LOOKUP_MODE)
+        assert client.prefetch(req_id, lambda: KEYS, HASHES, LOOKUP_MODE)
     deadline = time.monotonic() + 5
     while time.monotonic() < deadline:
         result = _lookup(client, req_id, non_block=mode != "blocking")

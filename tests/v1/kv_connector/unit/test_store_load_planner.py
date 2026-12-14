@@ -10,6 +10,7 @@ from vllm.distributed.kv_transfer.kv_connector.store.loads import StoreLoadPlann
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
 from vllm.v1.core.single_type_kv_cache_manager import (
+    HiSparseHostManager,
     MambaManager,
     SlidingWindowManager,
 )
@@ -223,21 +224,45 @@ def test_full_local_hit_loads_nothing():
     assert planner.take_load_jobs() == []
 
 
-def test_hit_cut_short_inside_a_block_loads_the_key_that_held_it():
-    """Another group may end the hit inside a block that the store holds only
-    as a longer key; the load reads that key, whose tokens past the hit are
-    computed again."""
+@pytest.mark.parametrize("num_tokens", [64, 65, 80])
+def test_hit_cut_short_inside_a_block_loads_the_key_that_held_it(num_tokens):
+    """The hit may end inside a block that the store holds only as a longer
+    key, whether another group or the last token ends it there; the load reads
+    that key, whose tokens past the hit are computed again."""
     kv_cache_config = make_kv_cache_config(
         32, mamba_enabled=True, enable_prefix_caching=True
     )
     kv_cache_config.cache_hit_alignment_tokens = 16
     store = HeldKeysStore({(0, 32), (0, 64), (1, 48)})
     planner = _planner(store, kv_cache_config, prefix_match_unit=16)
-    request = create_request(num_tokens=80, block_size=16)
+    request = create_request(num_tokens=num_tokens, block_size=16)
 
     assert planner.get_num_new_matched_tokens(request, 0) == (48, True)
     keys, _ = _load_keys(planner, request, _blocks([1, 2], [0, 3]), num_tokens=48)
     assert keys == [(0, 0, 32), (0, 32, 64), (1, 32, 48)]
+
+
+def test_group_keeping_a_longer_hit_loads_only_the_shared_hit():
+    """A group whose hit search keeps a longer prefix (the HiSparse host
+    tier) loads only the blocks of the hit every group shares."""
+    kv_cache_config = KVCacheConfig(
+        num_blocks=100,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            make_kv_cache_group(["host"], _attention(16), HiSparseHostManager),
+            make_kv_cache_group(["indexer"], _attention(16)),
+        ],
+    )
+    store = HeldKeysStore({(0, 16), (0, 32), (0, 48), (0, 64), (1, 16), (1, 32)})
+    planner = _planner(store, kv_cache_config)
+    request = create_request(num_tokens=65, block_size=16)
+
+    assert planner.get_num_new_matched_tokens(request, 0) == (32, True)
+    keys, block_ids = _load_keys(
+        planner, request, _blocks([1, 2], [3, 4]), num_tokens=32
+    )
+    assert keys == [(0, 0, 16), (0, 16, 32), (1, 0, 16), (1, 16, 32)]
+    assert block_ids == [1, 2, 3, 4]
 
 
 def test_lookup_asks_only_for_blocks_a_hit_can_end_on():

@@ -10,7 +10,7 @@ request can use is decided by core's prefix-cache rules
 
 import enum
 from abc import ABC, abstractmethod
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
 from vllm.v1.core.kv_cache_utils import BlockHash
@@ -81,11 +81,12 @@ class KVStoreConnector(ABC):
     def prefetch(  # noqa: B027
         self,
         request_id: str,
-        keys: Sequence[KVKey],
+        keys: Callable[[], Sequence[KVKey]],
         block_hashes: Sequence[BlockHash],
     ) -> None:
-        """Start finding `keys` for a request that has just arrived, so the
-        answer can be ready when the request is first scheduled."""
+        """Start finding the keys `keys()` builds for a request that has just
+        arrived, so the answer can be ready when the request is first
+        scheduled. Call `keys()` only to start a lookup."""
 
     @abstractmethod
     def prepare_load(

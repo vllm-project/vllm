@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Scheduler side of Mooncake Store as a KV store."""
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 
 import vllm.envs as envs
 from vllm.config import VllmConfig
@@ -42,7 +42,7 @@ class MooncakeKVStore(KVStoreConnector):
     def prefetch(
         self,
         request_id: str,
-        keys: Sequence[KVKey],
+        keys: Callable[[], Sequence[KVKey]],
         block_hashes: Sequence[BlockHash],
     ) -> None:
         if self._non_block:

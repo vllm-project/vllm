@@ -1029,11 +1029,16 @@ def test_lookup_prefetch_cap_bounds_in_flight_prefetches(limit):
     gate = threading.Event()
     sock.recv.side_effect = _gated_recv(gate)
     try:
-        assert client.prefetch("first", _keys(), _HASHES, protocol.LOOKUP_MODE) == bool(
+        assert client.prefetch("first", _keys, _HASHES, protocol.LOOKUP_MODE) == bool(
             limit
         )
+
+        def unbuilt_keys() -> list[KVKey]:
+            raise AssertionError("keys built for a prefetch that cannot start")
+
         assert (
-            client.prefetch("second", _keys(), _HASHES, protocol.LOOKUP_MODE) is False
+            client.prefetch("second", unbuilt_keys, _HASHES, protocol.LOOKUP_MODE)
+            is False
         )
         assert "second" not in client._lookups
         # Scheduler probes bypass the cap.
@@ -1048,7 +1053,7 @@ def test_lookup_prefetch_cap_bounds_in_flight_prefetches(limit):
             gate.set()
             client._lookups["first"].future.result(timeout=5)
             deadline = time.monotonic() + 5.0
-            while not client.prefetch("later", _keys(), _HASHES, protocol.LOOKUP_MODE):
+            while not client.prefetch("later", _keys, _HASHES, protocol.LOOKUP_MODE):
                 assert time.monotonic() < deadline
                 time.sleep(0.005)
             client._lookups["later"].future.result(timeout=5)
@@ -1075,7 +1080,7 @@ def test_lookup_client_refreshes_changed_or_expired_query(monkeypatch, change):
     monkeypatch.setattr(worker.time, "monotonic", lambda: clock[0])
     keys = _keys()
     try:
-        assert client.prefetch("req", keys, _HASHES, protocol.LOOKUP_MODE)
+        assert client.prefetch("req", lambda: keys, _HASHES, protocol.LOOKUP_MODE)
         state = client._lookups["req"]
         first = state.future
         _wait_completed(state)
@@ -1123,7 +1128,7 @@ def test_pending_lookup_is_not_restarted_by_ttl(monkeypatch, prefetched):
     monkeypatch.setattr(worker.time, "monotonic", lambda: clock[0])
     try:
         if prefetched:
-            assert client.prefetch("req", _keys(), _HASHES, protocol.LOOKUP_MODE)
+            assert client.prefetch("req", _keys, _HASHES, protocol.LOOKUP_MODE)
         else:
             assert (
                 client.lookup(
@@ -1153,7 +1158,7 @@ def test_pending_lookup_is_not_restarted_by_ttl(monkeypatch, prefetched):
 def test_prefetch_after_close_starts_nothing():
     client, _ = _make_lookup_client({"lookup_prefetch_limit": 1})
     client.close()
-    assert client.prefetch("req", _keys(), _HASHES, protocol.LOOKUP_MODE) is False
+    assert client.prefetch("req", _keys, _HASHES, protocol.LOOKUP_MODE) is False
     assert client._lookups == {}
     assert client._prefetch_slots.acquire(blocking=False)
 
