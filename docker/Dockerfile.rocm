@@ -604,15 +604,19 @@ RUN --mount=type=bind,from=wheel,src=/dist,target=/dist \
     && unzip -Z1 /csrc/*.whl 'vllm/*.so' | sed "s|^|/out$sp/|" | xargs rm \
     && python3 -m compileall -q -j 0 -s /out -p / /out
 
+# Pure Python, shared by the serving and test images so CI runs the routes it serves.
+FROM runtime AS amd-kernels
+ARG AMD_KERNELS_REPO="https://github.com/Inferact/amd-kernels.git"
+ARG AMD_KERNELS_TAG="v20261207.03+84f1871"
+RUN pip install --no-cache-dir --no-deps --root /out \
+    "amd-kernels @ git+${AMD_KERNELS_REPO}@${AMD_KERNELS_TAG}"
+
 FROM runtime AS vllm-openai
 COPY --link --from=native /out /
 COPY --link --from=install /out /
+COPY --link --from=amd-kernels /out /
 COPY --link benchmarks /app/vllm/benchmarks
 COPY --link examples /app/vllm/examples
-ARG AMD_KERNELS_REPO="https://github.com/Inferact/amd-kernels.git"
-ARG AMD_KERNELS_TAG="v20261207.03+84f1871"
-RUN pip install --no-cache-dir --no-deps \
-    "amd-kernels @ git+${AMD_KERNELS_REPO}@${AMD_KERNELS_TAG}"
 ARG CI_ARCH
 LABEL ai.vllm.rocm.ci-arch=${CI_ARCH}
 ARG VLLM_VERSION
@@ -667,6 +671,7 @@ RUN --mount=type=bind,source=.buildkite/scripts/hardware_ci/amd_ci_fault_trap.c,
 COPY --link --from=build_torchao /opt/quantization-deps /opt/quantization-deps
 COPY --link --from=native /out /
 COPY --link --from=install /out /
+COPY --link --from=amd-kernels /out /
 COPY --link --exclude=vllm --exclude=.git . /vllm-workspace/
 # Source under src/ so it does not shadow the installed package in tests.
 COPY --link vllm /vllm-workspace/src/vllm

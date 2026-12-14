@@ -367,6 +367,53 @@ def test_mamba_page_covers_a_drafter_with_more_kv_per_token(draft_kv_heads):
     assert cache_config.mamba_page_size_padded == max(target_page, draft_page)
 
 
+@pytest.mark.parametrize("enable_prefix_caching", [False, True])
+def test_packed_hybrid_block_size_hook_sets_the_block_size(
+    monkeypatch, enable_prefix_caching
+):
+    """A hybrid model that packs every layer's page into one block row sizes
+    that block itself, with `get_packed_hybrid_block_size`. The startup block
+    size update must ask the model and use its answer without padding any Mamba
+    page. If the call is dropped, such models start with a different KV cache
+    layout and no error."""
+    from tests.v1.attention.utils import create_vllm_config
+    from vllm.model_executor.models import ModelRegistry
+
+    # Qwen3.5-0.8B is hybrid; give its class a hook that records each call.
+    vllm_config = create_vllm_config(model_name="Qwen/Qwen3.5-0.8B")
+    cache_config = vllm_config.cache_config
+    cache_config.enable_prefix_caching = enable_prefix_caching
+    model_config = vllm_config.model_config
+    model_cls, _ = ModelRegistry.resolve_model_cls(
+        model_config.architecture, model_config=model_config
+    )
+    packed_block_size = 37 * 64  # not a size the default sizing gives
+    calls = []
+
+    def hook(cls, config, attn_page_size_1_token, mamba_page_size, alignment):
+        calls.append((attn_page_size_1_token, mamba_page_size, alignment))
+        return packed_block_size
+
+    monkeypatch.setattr(
+        model_cls, "get_packed_hybrid_block_size", classmethod(hook), raising=False
+    )
+    backends = [_mock_backend([MultipleOf(64)])]
+    monkeypatch.setattr(
+        Platform, "_find_non_ssm_backends", classmethod(lambda cls, c: backends)
+    )
+
+    Platform.update_block_size_for_backend(vllm_config)
+
+    assert len(calls) == 1, "get_packed_hybrid_block_size was not called"
+    attn_page_size_1_token, mamba_page_size, alignment = calls[0]
+    assert attn_page_size_1_token > 0 and mamba_page_size > 0
+    assert alignment % 64 == 0  # the backend's kernel block
+    assert cache_config.block_size == packed_block_size
+    assert cache_config.mamba_page_size_padded is None
+    if enable_prefix_caching:
+        assert cache_config.mamba_block_size == packed_block_size
+
+
 def test_xpu_gdn_rounding_rejected_by_a_sibling_backend_raises(monkeypatch):
     # XPU's GDN rounding runs after super()'s check, so it must check again.
     try:
