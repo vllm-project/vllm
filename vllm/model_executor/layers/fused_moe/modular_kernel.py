@@ -48,7 +48,7 @@ from vllm.v1.worker.ubatching import (
 from vllm.v1.worker.workspace import current_workspace_manager
 
 if TYPE_CHECKING:
-    pass
+    from vllm.distributed.device_communicators.fp8_combine import Fp8ColumnCombine
 
 #
 # This file defines a set of base classes used to make MoE kernels more modular.
@@ -504,6 +504,16 @@ class FusedMoEPrepareAndFinalizeModular(FusedMoEPrepareAndFinalize):
         obj.finalize(output, ...)
         """
         raise NotImplementedError
+
+    def column_combine(
+        self, output: torch.Tensor, num_tokens: int, num_blocks: int
+    ) -> "Fp8ColumnCombine | None":
+        """A combine into `output` of the expert outputs for `num_tokens`
+        dispatched rows, fed one block of columns at a time by experts with
+        `gemm2_column_blocks == num_blocks`, in place of `finalize` (not
+        `finalize_async`); or None to run `finalize`. Must decide the same on
+        every rank."""
+        return None
 
 
 class FusedMoEPrepareAndFinalizeMonolithic(FusedMoEPrepareAndFinalize):
@@ -978,6 +988,15 @@ class FusedMoEExpertsModular(FusedMoEExperts):
     """An abstract base class for the [Permute-Experts-Unpermute] step described
     above.
     """
+
+    # Experts that compute GEMM2 in this many blocks of output columns can
+    # combine each block as soon as it is computed (see
+    # `FusedMoEPrepareAndFinalizeModular.column_combine`). Their output must be
+    # reduced over top-k by GEMM2 (`TopKWeightAndReduceNoOP`).
+    gemm2_column_blocks: int = 0
+    # Set by the modular kernel for one `apply`: the experts `add` each block
+    # to it and leave `output` unwritten.
+    column_combine: "Fp8ColumnCombine | None" = None
 
     @staticmethod
     def is_monolithic() -> bool:
@@ -1747,6 +1766,14 @@ class FusedMoEKernelModularImpl:
         if lora_ctx is not None:
             lora_ctx.original_hidden_states = hidden_states
 
+        column_combine = None
+        num_blocks = self.fused_experts.gemm2_column_blocks
+        if num_blocks and a1q.shape[0] > 0:
+            column_combine = self.prepare_finalize.column_combine(
+                output, a1q.shape[0], num_blocks
+            )
+        self.fused_experts.column_combine = column_combine
+
         fused_out = self._fused_experts(
             in_dtype=hidden_states.dtype,
             a1q=a1q,
@@ -1761,11 +1788,17 @@ class FusedMoEKernelModularImpl:
             expert_map=expert_map,
             apply_router_weight_on_input=apply_router_weight_on_input,
             expert_tokens_meta=expert_tokens_meta,
-            output_alias=output,
+            # The combine writes `output` while the experts run.
+            output_alias=output if column_combine is None else None,
         )
 
         if lora_ctx is not None:
             lora_ctx.original_hidden_states = None
+        self.fused_experts.column_combine = None
+
+        if column_combine is not None:
+            column_combine.finish()
+            return output
 
         if isinstance(fused_out, UnfinalizedMoEOutput):
             # Nothing below can run on an unfinalized output: finalize is the

@@ -9,9 +9,10 @@ adds its own rows (not quantized) and the dequantized peer rows in fp32, in
 rank order. Lossy; opt in with `VLLM_MOE_AG_RS_FP8_COMBINE`. CUDA graph
 capturable. Used by `CudaCommunicator.moe_combine`, after the batch-invariant
 and the ROCm AITER custom reduce-scatter paths (the latter only in FULL CUDA
-graphs of uniform batches).
+graphs of uniform batches), and by `Fp8ColumnCombine`.
 """
 
+from functools import cache
 from typing import TYPE_CHECKING
 
 import torch
@@ -19,6 +20,7 @@ import torch
 import vllm.envs as envs
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
+from vllm.utils.torch_utils import current_stream
 
 if TYPE_CHECKING:
     from vllm.distributed.device_communicators.pynccl import PyNcclCommunicator
@@ -179,6 +181,24 @@ def dequant_sum(
     return output
 
 
+def exchange_rows(
+    pynccl_comm: "PyNcclCommunicator",
+    packed: torch.Tensor,
+    sizes: list[int],
+    stream: torch.cuda.Stream | None = None,
+) -> torch.Tensor:
+    """Send each other rank its rows of `packed` (`quantize_rows` of rows split
+    by `sizes`, without this rank's) and receive this rank's rows from every
+    other rank, in rank order."""
+    rank, world_size = pynccl_comm.rank, pynccl_comm.world_size
+    num_rows = sizes[rank]
+    received = packed.new_empty(((world_size - 1) * num_rows, packed.shape[1]))
+    recv_sizes = [0 if peer == rank else num_rows for peer in range(world_size)]
+    send_sizes = [0 if peer == rank else size for peer, size in enumerate(sizes)]
+    pynccl_comm.all_to_all_single(received, packed, recv_sizes, send_sizes, stream)
+    return received
+
+
 def fp8_combine(
     pynccl_comm: "PyNcclCommunicator",
     hidden_states: torch.Tensor,
@@ -190,9 +210,94 @@ def fp8_combine(
     rank, world_size = pynccl_comm.rank, pynccl_comm.world_size
     num_rows, start = sizes[rank], sum(sizes[:rank])
     packed = quantize_rows(hidden_states, start, num_rows)
-    received = packed.new_empty(((world_size - 1) * num_rows, packed.shape[1]))
-    recv_sizes = [0 if peer == rank else num_rows for peer in range(world_size)]
-    send_sizes = [0 if peer == rank else size for peer, size in enumerate(sizes)]
-    pynccl_comm.all_to_all_single(received, packed, recv_sizes, send_sizes)
+    received = exchange_rows(pynccl_comm, packed, sizes)
     own = hidden_states.narrow(0, start, num_rows)
     return dequant_sum(own, received, world_size, rank, output)
+
+
+@cache
+def column_combine_stream(device: torch.device) -> torch.cuda.Stream:
+    """The stream to overlap `Fp8ColumnCombine` blocks on, one per device.
+    Create it before CUDA graph capture."""
+    _, greatest = torch.cuda.Stream.priority_range()
+    return torch.cuda.Stream(device=device, priority=greatest)
+
+
+class Fp8ColumnCombine:
+    """`fp8_combine` into `output` of expert outputs computed one block of
+    columns at a time. Block `i` is a contiguous [rows, width] tensor with
+    columns `i * width:(i + 1) * width` of all the rows (rows split by `sizes`),
+    where `width = output.shape[1] // num_blocks` is a multiple of `GROUP_SIZE`:
+    the result and the bytes exchanged are those of `fp8_combine` of the whole
+    tensor.
+
+    `add` with a stream combines the block on that stream right away,
+    overlapping the computation of the next block; that computation first waits
+    for the block to be quantized, so that the all-to-all is not held up behind
+    it. The stream shares the communicator of the current stream, which issues
+    no collectives until `finish`. `finish` combines the other blocks with one
+    all-to-all on the current stream, then has the current stream wait for the
+    overlapped blocks. CUDA graph capturable.
+    """
+
+    def __init__(
+        self,
+        pynccl_comm: "PyNcclCommunicator",
+        sizes: list[int],
+        output: torch.Tensor,
+        num_blocks: int,
+    ) -> None:
+        assert output.shape[1] % (num_blocks * GROUP_SIZE) == 0
+        self.pynccl_comm = pynccl_comm
+        self.sizes = sizes
+        self.output = output
+        self.width = output.shape[1] // num_blocks
+        self._start = sum(sizes[: pynccl_comm.rank])
+        self._pending: list[tuple[int, torch.Tensor]] = []
+        # Tensors read or written on `_stream`, kept until `finish` joins it.
+        self._in_use: list[torch.Tensor] = []
+        self._stream: torch.cuda.Stream | None = None
+
+    def _quantize(self, block: torch.Tensor) -> torch.Tensor:
+        return quantize_rows(block, self._start, self.sizes[self.pynccl_comm.rank])
+
+    def _dequant_sum(
+        self, index: int, block: torch.Tensor, received: torch.Tensor
+    ) -> None:
+        rank, world_size = self.pynccl_comm.rank, self.pynccl_comm.world_size
+        own = block.narrow(0, self._start, self.sizes[rank])
+        output = self.output.narrow(1, index * self.width, self.width)
+        dequant_sum(own, received, world_size, rank, output)
+
+    def add(
+        self,
+        index: int,
+        block: torch.Tensor,
+        stream: torch.cuda.Stream | None = None,
+    ) -> None:
+        if stream is None:
+            self._pending.append((index, block))
+            return
+        compute = current_stream()
+        stream.wait_stream(compute)
+        with torch.cuda.stream(stream):
+            packed = self._quantize(block)
+            compute.wait_stream(stream)
+            received = exchange_rows(self.pynccl_comm, packed, self.sizes, stream)
+            self._dequant_sum(index, block, received)
+        self._in_use += (block, packed, received)
+        self._stream = stream
+
+    def finish(self) -> None:
+        if self._pending:
+            packed = [self._quantize(block) for _, block in self._pending]
+            self.pynccl_comm.group_start()
+            received = [exchange_rows(self.pynccl_comm, p, self.sizes) for p in packed]
+            self.pynccl_comm.group_end()
+            for (index, block), r in zip(self._pending, received):
+                self._dequant_sum(index, block, r)
+            self._pending.clear()
+        if self._stream is not None:
+            current_stream().wait_stream(self._stream)
+            self._in_use.clear()
+            self._stream = None

@@ -31,6 +31,7 @@ from vllm.utils.import_utils import (
 from vllm.utils.math_utils import round_up
 
 from .base_device_communicator import All2AllManagerBase, Cache
+from .fp8_combine import Fp8ColumnCombine
 
 if TYPE_CHECKING:
     from flashinfer.fused_moe import QuantFormat
@@ -191,6 +192,31 @@ class AgRsAll2AllManager(All2AllManagerBase):
             dist_group,
         )
         return dist_group.device_communicator.moe_combine(hidden_states, sizes, output)
+
+    def fp8_column_combine(
+        self,
+        output: torch.Tensor,
+        num_tokens: int,
+        num_blocks: int,
+        is_sequence_parallel: bool = False,
+    ) -> Fp8ColumnCombine | None:
+        """`combine_into_output` of `num_tokens` dispatched rows as an
+        `Fp8ColumnCombine`, or None where `moe_combine` would not use the FP8
+        combine (the ROCm AITER custom reduce-scatter aside)."""
+        if (
+            not envs.VLLM_MOE_AG_RS_FP8_COMBINE
+            or envs.VLLM_BATCH_INVARIANT
+            or num_tokens < envs.VLLM_MOE_AG_RS_FP8_COMBINE_MIN_TOKENS
+        ):
+            return None
+        dist_group = self._get_comm_group(is_sequence_parallel)
+        pynccl_comm = getattr(dist_group.device_communicator, "pynccl_comm", None)
+        if pynccl_comm is None or pynccl_comm.disabled:
+            return None
+        sizes = self._get_sizes(num_tokens // dist_group.world_size, dist_group)
+        assert sum(sizes) == num_tokens
+        assert sizes[dist_group.rank_in_group] == output.shape[0]
+        return Fp8ColumnCombine(pynccl_comm, sizes, output, num_blocks)
 
     def destroy(self):
         pass
