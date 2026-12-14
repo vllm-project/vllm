@@ -64,6 +64,8 @@ class DSparkMarkovHead(nn.Module):
         prefix: str,
         quant_config: QuantizationConfig | None = None,
         retain_weight_for_gather: bool = False,
+        *,
+        rnn_hidden_size: int | None = None,
     ) -> None:
         super().__init__()
         self.markov_w1 = nn.Embedding(vocab_size, markov_rank)
@@ -77,6 +79,35 @@ class DSparkMarkovHead(nn.Module):
         )
         self.markov_w2._retain_weight_for_gather = retain_weight_for_gather
         self.markov_w2.is_w4a16_nvfp4 = False
+
+        self.joint_proj: ReplicatedLinear | None = None
+        if rnn_hidden_size is not None:
+            self.joint_proj = ReplicatedLinear(
+                2 * markov_rank + rnn_hidden_size,
+                3 * markov_rank,
+                bias=True,
+                return_bias=False,
+                disable_tp=True,
+                prefix=maybe_prefix(prefix, "joint_proj"),
+            )
+
+    def step(
+        self,
+        token_ids: torch.Tensor,
+        draft_hidden: torch.Tensor,
+        /,
+        state: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return the Markov embedding and the next state for this proposal."""
+        assert self.joint_proj is not None
+        embeds = self.embed(token_ids)
+        if state is None:
+            state = torch.zeros_like(embeds)
+        joint = self.joint_proj(torch.cat((state, embeds, draft_hidden), dim=-1))
+        gate, candidate, output = joint.chunk(3, dim=-1)
+        gate = gate.sigmoid()
+        next_state = gate * state + (1 - gate) * candidate.tanh()
+        return output.tanh(), next_state
 
     def embed(self, token_ids: torch.Tensor) -> torch.Tensor:
         """r-dim Markov embedding of `token_ids` ([B] -> [B, r])."""
@@ -210,6 +241,11 @@ class Qwen3DSparkModel(DFlashQwen3Model):
             config.markov_rank,
             prefix=maybe_prefix(prefix, "markov_head"),
             quant_config=self.quant_config,
+            rnn_hidden_size=(
+                config.hidden_size
+                if getattr(config, "markov_head_type", None) == "rnn"
+                else None
+            ),
             retain_weight_for_gather=(
                 getattr(config, "dspark_draft_topk", None) is not None
             ),
@@ -247,6 +283,12 @@ class Qwen3DSparkForCausalLM(DFlashQwen3ForCausalLM):
             prefix=maybe_prefix(prefix, "model"),
             start_layer_id=target_layer_num,
         )
+
+        self.has_recurrent_markov_head = self.model.markov_head.joint_proj is not None
+        if self.has_recurrent_markov_head and hasattr(self, "sample_sequential"):
+            raise NotImplementedError(
+                "Specialized DSpark sampling does not support recurrent Markov heads."
+            )
 
         logit_scale = getattr(self.config, "logit_scale", 1.0)
         self.lm_head = ParallelLMHead(
@@ -289,6 +331,14 @@ class Qwen3DSparkForCausalLM(DFlashQwen3ForCausalLM):
 
     def markov_embed(self, token_ids: torch.Tensor) -> torch.Tensor:
         return self.model.markov_head.embed(token_ids)
+
+    def markov_step(
+        self,
+        token_ids: torch.Tensor,
+        draft_hidden: torch.Tensor,
+        state: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        return self.model.markov_head.step(token_ids, draft_hidden, state)
 
     def markov_bias(self, markov_embed: torch.Tensor) -> torch.Tensor:
         return self.model.markov_head.bias(markov_embed, self.logits_processor)
