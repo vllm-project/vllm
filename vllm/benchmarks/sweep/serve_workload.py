@@ -107,7 +107,7 @@ def _load_completed_workloads(
 
     def load(bench_params: ParameterSweepItem, value: int):
         overrides = bench_params | {workload_var: value}
-        if not _comb_is_valid(serve_comb, overrides, link_vars):
+        if not _comb_is_valid(serve_comb, overrides, link_vars):  # ty: ignore[invalid-argument-type]
             return []
         base_path = _get_comb_base_path(
             experiment_dir,
@@ -118,7 +118,7 @@ def _load_completed_workloads(
         rows = _load_completed_runs(
             base_path,
             serve_comb,
-            overrides,
+            overrides,  # ty: ignore[invalid-argument-type]
             num_runs,
             validate_result,
         )
@@ -130,7 +130,7 @@ def _load_completed_workloads(
                 and _load_completed_run(
                     base_path / "warmup.json",
                     serve_comb,
-                    overrides | {"num_prompts": warmup_num_prompts},
+                    overrides | {"num_prompts": warmup_num_prompts},  # ty: ignore[invalid-argument-type]
                     -1,
                     validate_result,
                 )
@@ -145,8 +145,8 @@ def _load_completed_workloads(
         if require_complete:
             raise
         return []
-    serial = load(bench_comb | {"max_concurrency": 1}, 1)
-    batch = load(bench_comb | {"max_concurrency": dataset_size}, dataset_size)
+    serial = load(bench_comb | {"max_concurrency": 1}, 1)  # ty: ignore[invalid-argument-type]
+    batch = load(bench_comb | {"max_concurrency": dataset_size}, dataset_size)  # ty: ignore[invalid-argument-type]
     intermediate: list[dict[str, object]] = []
     if serial and batch:
         try:
@@ -236,7 +236,7 @@ def explore_comb_workloads(
             server,
             bench_cmd,
             serve_comb=serve_comb,
-            bench_comb=bench_comb | {"max_concurrency": 1},
+            bench_comb=bench_comb | {"max_concurrency": 1},  # ty: ignore[invalid-argument-type]
             link_vars=link_vars,
             experiment_dir=experiment_dir,
             num_runs=num_runs,
@@ -250,7 +250,7 @@ def explore_comb_workloads(
             server,
             bench_cmd,
             serve_comb=serve_comb,
-            bench_comb=bench_comb | {"max_concurrency": dataset_size},
+            bench_comb=bench_comb | {"max_concurrency": dataset_size},  # ty: ignore[invalid-argument-type]
             link_vars=link_vars,
             experiment_dir=experiment_dir,
             num_runs=num_runs,

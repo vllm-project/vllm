@@ -256,7 +256,7 @@ def _comb_needs_server(
             and _load_completed_run(
                 base_path / "warmup.json",
                 serve_comb,
-                bench_comb | {"num_prompts": warmup_num_prompts},
+                bench_comb | {"num_prompts": warmup_num_prompts},  # ty: ignore[invalid-argument-type]
                 -1,
             )
             is None

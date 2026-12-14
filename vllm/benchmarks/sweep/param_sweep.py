@@ -2,10 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import json
 import os
-from typing import TypeVar
-
-_K = TypeVar("_K", bound=str)
-_V = TypeVar("_V")
 
 
 class ParameterSweep(list["ParameterSweepItem"]):
@@ -65,7 +61,7 @@ class ParameterSweepItem(dict[str, object]):
 
         return cls(record)
 
-    def __or__(self, other: dict[_K, _V], /) -> "ParameterSweepItem":  # type: ignore[override]
+    def __or__(self, other: dict[str, object], /) -> "ParameterSweepItem":  # type: ignore[override]
         return ParameterSweepItem(super().__or__(other))
 
     @property
