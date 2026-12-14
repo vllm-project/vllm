@@ -17,7 +17,7 @@ imagePullSecrets: []
 # -- Existing ServiceAccount name (e.g. for AKS Workload Identity, EKS IRSA, or GKE Workload Identity)
 serviceAccountName: ""
 
-# -- RuntimeClass for GPU pods (set to "" on clusters without an `nvidia` RuntimeClass, e.g. AKS default GPU pools)
+# -- RuntimeClass for GPU pods (set to "" on clusters without an `nvidia` RuntimeClass, e.g. AKS-managed GPU node pools)
 runtimeClassName: "nvidia"
 
 # -- Container port

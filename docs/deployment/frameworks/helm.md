@@ -81,7 +81,7 @@ The following table describes configurable parameters of the chart in `values.ya
 | image.tag | string | "latest" | Image tag |
 | imagePullSecrets | list | [] | Image pull secrets for private container registries (e.g. ACR, ECR, GAR) |
 | serviceAccountName | string | "" | Existing ServiceAccount name (e.g. for AKS Workload Identity, EKS IRSA, or GKE Workload Identity) |
-| runtimeClassName | string | "nvidia" | RuntimeClass for GPU pods (set to `""` on clusters without an `nvidia` RuntimeClass, such as default AKS GPU node pools) |
+| runtimeClassName | string | "nvidia" | RuntimeClass for GPU pods (set to `""` on clusters without an `nvidia` RuntimeClass, such as AKS-managed GPU node pools) |
 | livenessProbe | object | {"failureThreshold":3,"httpGet":{"path":"/health","port":8000},"initialDelaySeconds":15,"periodSeconds":10} | Liveness probe configuration |
 | livenessProbe.failureThreshold | int | 3 | Number of times after which if a probe fails in a row, Kubernetes considers that the overall check has failed: the container is not alive |
 | livenessProbe.httpGet | object | {"path":"/health","port":8000} | Configuration of the kubelet http request on the server |
@@ -145,6 +145,8 @@ extraInit:
 
 ### Using Azure Blob Storage and Azure Container Registry (AKS)
 
+On Azure Kubernetes Service, we recommend [AKS-managed GPU node pools](https://learn.microsoft.com/en-us/azure/aks/aks-managed-gpu-nodes?tabs=add-ubuntu-gpu-node-pool) (`--enable-managed-gpu=true`), which install and maintain the NVIDIA driver, Kubernetes device plugin, and DCGM metrics exporter automatically without requiring a custom `nvidia` `RuntimeClass`.
+
 To pull the vLLM container image from a private Azure Container Registry (ACR) and stream model weights directly from Azure Blob Storage with Run:ai Model Streamer (`--load-format runai_streamer`):
 
 ```yaml
@@ -173,7 +175,7 @@ labels:
   environment: "production"
   release: "vllm"
   azure.workload.identity/use: "true" # Required so AKS Workload Identity injects federated credentials
-runtimeClassName: "" # Default AKS GPU node pools do not require an `nvidia` RuntimeClass
+runtimeClassName: "" # AKS-managed GPU node pools do not require an `nvidia` RuntimeClass
 gpuModels: [] # Omit GPU Operator NFD label affinity on AKS; use nodeSelector if needed
 
 extraInit:
