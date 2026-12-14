@@ -394,8 +394,8 @@ class OffloadingManager(ABC):
 
         Timing: this runs while the request is being considered for
         scheduling, after `on_new_request` and before its device blocks are
-        allocated. A manager that pins (the tiering manager does; the CPU
-        manager does not yet) reserves the offloaded side only: an
+        allocated. A manager that pins (the CPU and tiering managers do)
+        reserves the offloaded side only: an
         unscheduled request's pins are released at the end of the step, and
         its plan at finish or cache reset. An empty `keys` releases the plan, so it must
         be handled as a release, not a no-op. A repeat call re-pins recorded
