@@ -13,11 +13,11 @@ import numpy as np
 import pytest
 
 from vllm.v1.kv_offload.tiering.p2p.data import nixl as nixl_module
-from vllm.v1.kv_offload.tiering.p2p.data.base import (
+from vllm.v1.kv_offload.tiering.p2p.data.base import PollResult
+from vllm.v1.kv_offload.tiering.p2p.data.nixl import (
     UCX_ERROR_HANDLING_MODE_KEY,
-    PollResult,
+    NixlTransport,
 )
-from vllm.v1.kv_offload.tiering.p2p.data.nixl import NixlTransport
 
 
 class nixlRemoteDisconnectError(Exception):  # noqa: N801

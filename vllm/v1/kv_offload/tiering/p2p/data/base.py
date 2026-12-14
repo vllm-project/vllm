@@ -115,10 +115,6 @@ from typing import Literal, NamedTuple
 
 CancelMode = Literal["immediate", "wait"]
 
-# ConnectMsg wire key of the UCX error handling mode — the one connect-compat
-# field a transport currently declares (see DataTransport.connect_compat_fields).
-UCX_ERROR_HANDLING_MODE_KEY = "ucx_error_handling_mode"
-
 
 class ConnectCompatField(NamedTuple):
     """A ConnectMsg field peers must agree on to exchange blocks.

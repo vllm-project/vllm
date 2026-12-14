@@ -47,7 +47,6 @@ from vllm.distributed.nixl_utils import NixlWrapper as _NixlAgent
 from vllm.distributed.nixl_utils import nixl_agent_config as _NixlAgentConfig
 from vllm.logger import init_logger
 from vllm.v1.kv_offload.tiering.p2p.data.base import (
-    UCX_ERROR_HANDLING_MODE_KEY,
     CancelMode,
     ConnectCompatField,
     DataTransport,
@@ -82,6 +81,10 @@ _PEER_FAULT_ERRORS = {
 _RESERVED_UCX_BACKEND_PARAMS = frozenset(
     {"engine_config", "num_threads", "num_workers"}
 )
+
+# ConnectMsg wire key of the UCX error handling mode — the one connect-compat
+# field this transport declares (see DataTransport.connect_compat_fields).
+UCX_ERROR_HANDLING_MODE_KEY = "ucx_error_handling_mode"
 
 # Values NIXL's UCX plugin accepts for ucx_error_handling_mode. UCX wireup
 # rejects endpoints whose modes differ (UCS_ERR_UNSUPPORTED, "asymmetric

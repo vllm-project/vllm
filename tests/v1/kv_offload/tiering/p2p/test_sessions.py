@@ -30,10 +30,8 @@ from vllm.v1.kv_offload.base import (
 )
 from vllm.v1.kv_offload.tiering.base import ClaimResult
 from vllm.v1.kv_offload.tiering.manager import TieringTransferJob
-from vllm.v1.kv_offload.tiering.p2p.data.base import (
-    UCX_ERROR_HANDLING_MODE_KEY,
-    ConnectCompatField,
-)
+from vllm.v1.kv_offload.tiering.p2p.data.base import ConnectCompatField
+from vllm.v1.kv_offload.tiering.p2p.data.nixl import UCX_ERROR_HANDLING_MODE_KEY
 from vllm.v1.kv_offload.tiering.p2p.session import (
     LoadResult,
     P2PSession,
@@ -275,7 +273,7 @@ def _peer_connect_msg(
     if fingerprint is not None:
         msg[ConnectMsg.CONFIG_FINGERPRINT] = fingerprint
     if ucx_err_mode is not None:
-        msg[ConnectMsg.UCX_ERR_MODE] = ucx_err_mode
+        msg[UCX_ERROR_HANDLING_MODE_KEY] = ucx_err_mode
     return msg
 
 
@@ -643,7 +641,7 @@ class TestConnectHandshake:
         """Session advertises the transport's UCX error handling mode."""
         transport = FakeDataTransport(ucx_error_handling_mode="none")
         _, conn, _ = _make_session(transport=transport)
-        assert conn._sent[0][ConnectMsg.UCX_ERR_MODE] == "none"
+        assert conn._sent[0][UCX_ERROR_HANDLING_MODE_KEY] == "none"
 
     def test_ucx_mode_mismatch_marks_dead(self):
         """Mismatched UCX error handling modes reject the peer.
@@ -667,7 +665,7 @@ class TestConnectHandshake:
         """
         transport = FakeDataTransport(ucx_error_handling_mode="none")
         session, conn, _ = _make_session(transport=transport)
-        conn.enqueue(_peer_connect_msg())  # no UCX_ERR_MODE → "peer"
+        conn.enqueue(_peer_connect_msg())  # no mode field → "peer"
         session.poll()
         assert "peer:8000" not in transport._remote_peers
         assert not session.alive
@@ -685,7 +683,7 @@ class TestConnectHandshake:
     def test_missing_ucx_mode_allowed_with_default_local(self):
         """A peer predating the field interoperates with an unset local mode."""
         session, conn, transport = _make_session()  # local default "peer"
-        conn.enqueue(_peer_connect_msg())  # no UCX_ERR_MODE
+        conn.enqueue(_peer_connect_msg())  # no mode field
         session.poll()
         assert "peer:8000" in transport._remote_peers
         assert session.alive
