@@ -1710,6 +1710,7 @@ def test_nixl_keeps_device_block_count_with_hisparse_host_pool(kernel_block_size
     fake_platform.get_nixl_memory_type.return_value = "VRAM"
     physical_per_logical = spec.block_size // kernel_block_size
     physical_page_bytes = spec.page_size_bytes // physical_per_logical
+    host_pool = hisparse_runtime.HiSparseHostPool(vllm_config, kv_cache_config)
     # Only pinning the host pool needs a GPU; NIXL reads where it is.
     with patch.object(hisparse_runtime, "pin_tensor"):
         caches = allocate_hisparse_kv_caches(
@@ -1717,7 +1718,7 @@ def test_nixl_keeps_device_block_count_with_hisparse_host_pool(kernel_block_size
             torch.device("cpu"),
             KVCacheLayout.LBNHC,
             [kernel_block_size] * 2,
-            hisparse_runtime.HiSparseHostPool(vllm_config, kv_cache_config),
+            host_pool,
         )
 
     with (
@@ -1744,6 +1745,21 @@ def test_nixl_keeps_device_block_count_with_hisparse_host_pool(kernel_block_size
         caches[name].data_ptr() for (name,) in worker.region_members
     ]
     assert worker.block_stride_per_layer == [physical_page_bytes] * 2
+    # NIXL registers the device allocation and the host pool's whole pinned
+    # range, which extends past the host blocks to a page boundary.
+    device_allocation, _ = caches.memory.allocations
+    registered = host_pool.registered
+    assert registered is not None and registered.nbytes > host_pool.backing.nbytes
+    ((ranges, mem_type),) = (
+        call.args for call in worker.nixl_wrapper.get_reg_descs.call_args_list
+    )
+    assert mem_type == "DRAM"
+    assert sorted(ranges) == sorted(
+        [
+            (device_allocation.data_ptr(), device_allocation.nbytes, 0, ""),
+            (registered.data_ptr(), registered.nbytes, 0, ""),
+        ]
+    )
 
 
 def _make_host_buffer_worker(copy_op):

@@ -1521,7 +1521,6 @@ class NixlBaseConnectorWorker:
             self.use_host_buffer,
         )
 
-        registration_ranges: dict[str, dict[int, tuple[int, int, int, str]]] = {}
         layout = KVCacheLayout[self.kv_cache_layout].layer_view_order
         region_mem_types: list[str] = []
         base_addrs: list[int] = []
@@ -1564,8 +1563,6 @@ class NixlBaseConnectorWorker:
             )
             if self.use_host_buffer:
                 # Our own staging copy of the layer: compact blocks.
-                storage = cache.untyped_storage()
-                memory_ranges = [(storage.data_ptr(), storage.nbytes())]
                 base_addr = cache.data_ptr()
                 block_stride = block_len = cache.stride(0) * cache.element_size()
                 num_blocks = cache.shape[0]
@@ -1575,23 +1572,15 @@ class NixlBaseConnectorWorker:
                 page_regions = memory.placement.layers[layer_name]
                 pool = page_regions[0].pool
                 base_addr = memory.address(page_regions[0])
-                memory_ranges = [
-                    (r.data_ptr(), r.nbytes) for r in memory.registration_ranges[pool]
-                ]
                 block_stride = page_regions[0].block_stride // physical_blocks
                 block_len = sum(r.length for r in page_regions) // physical_blocks
                 num_blocks = config.pool_num_blocks(pool) * physical_blocks
                 contiguous = len(page_regions) == 1
             if cache.device.type == "cpu":
                 mem_type = "DRAM"
-                region_device_id = 0
             else:
                 mem_type = self.nixl_memory_type
-                region_device_id = max(cache.get_device(), 0)
-                self.device_id = region_device_id
-            ranges = registration_ranges.setdefault(mem_type, {})
-            for ptr, nbytes in memory_ranges:
-                ranges.setdefault(ptr, (ptr, nbytes, region_device_id, ""))
+                self.device_id = max(cache.get_device(), 0)
             if cache.ndim == 4 and layer_spec.has_layer_views:
                 block = byte_view(cache)
             else:
@@ -1628,8 +1617,23 @@ class NixlBaseConnectorWorker:
                 "Mixed-device KV registration is only supported for MLA "
                 "models without Mamba layers."
             )
+        # Each separately backed range once: our own staging copy of each
+        # layer, or the registration ranges of the layers' block pools.
+        if self.use_host_buffer:
+            backed = [xfer_buffers[name] for names in region_layers for name in names]
+        else:
+            pools = dict.fromkeys(
+                memory.placement.layers[names[0]][0].pool for names in region_layers
+            )
+            backed = [r for pool in pools for r in memory.registration_ranges[pool]]
+        registration_ranges: dict[str, list[tuple[int, int, int, str]]] = {}
+        for tensor in backed:
+            mem_type = "DRAM" if tensor.device.type == "cpu" else self.nixl_memory_type
+            registration_ranges.setdefault(mem_type, []).append(
+                (tensor.data_ptr(), tensor.nbytes, max(tensor.get_device(), 0), "")
+            )
         self._registration_ranges = {
-            mem_type: list(ranges.values())
+            mem_type: ranges
             for mem_type, ranges in sorted(registration_ranges.items())
             if not (mem_type == "DRAM" and self._skip_dram_xfer)
         }
