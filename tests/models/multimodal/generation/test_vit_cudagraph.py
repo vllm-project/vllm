@@ -15,7 +15,7 @@ from vllm.platforms import current_platform
 from vllm.tokenizers.mistral import MistralTokenizer
 
 from ....conftest import IMAGE_ASSETS, VIDEO_ASSETS
-from ...utils import dummy_hf_overrides
+from ...utils import check_logprobs_close, dummy_hf_overrides
 from .vlm_utils.builders import sample_frames_with_video_metadata
 
 
@@ -168,6 +168,18 @@ def _phi4siglip_dummy_hf_overrides(hf_config):
                 "num_hidden_layers": 2,
             }
         )
+    return hf_config
+
+
+def _qwen3_omni_dummy_hf_overrides(hf_config):
+    """Shrink Qwen3-Omni for dummy tests while keeping DeepStack layers."""
+    hf_config = dummy_hf_overrides(
+        hf_config,
+        model_arch="Qwen3OmniMoeThinkerForConditionalGeneration",
+        num_hidden_layers=2,
+    )
+    if getattr(hf_config, "vision_config", None) is not None:
+        hf_config.vision_config.update({"depth": 2, "deepstack_visual_indexes": [0, 1]})
     return hf_config
 
 
@@ -1960,6 +1972,87 @@ def test_phi4siglip_encoder_cudagraph(dist_init, tmp_path):
             with gpu_sync_allowed():
                 last_model.multi_modal_projector.linear_1.to("cpu")
             assert last_model.get_encoder_cudagraph_config().modalities == []
+
+
+def _check_qwen3_omni_dual_tower_stats(worker):
+    from vllm.v1.worker.encoder_cudagraph import MultiTowerEncoderCudaGraphManager
+
+    mgr = worker.model_runner.model_state.encoder_runner.cudagraph_manager
+    assert isinstance(mgr, MultiTowerEncoderCudaGraphManager) and mgr.is_captured()
+    stats = {}
+    for m in mgr.managers:
+        s = m.get_cumulative_stats()
+        stats[",".join(m.config.modalities)] = [s["graph_hits"], s["graph_misses"]]
+    return stats
+
+
+@pytest.mark.core_model
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA graphs")
+def test_qwen3_omni_dual_tower_cudagraph(
+    vllm_runner, image_assets, video_assets, audio_assets, monkeypatch
+):
+    """Dual-tower audio + vision graphs hit both towers and match eager in LLM."""
+    from vllm import SamplingParams
+
+    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+    img = "<|vision_start|><|image_pad|><|vision_end|>"
+    vid = "<|vision_start|><|video_pad|><|vision_end|>"
+    aud = "<|audio_start|><|audio_pad|><|audio_end|>"
+    imgs = [a.pil_image for a in image_assets[:2]]
+    auds = [a.audio_and_sample_rate for a in audio_assets[:2]]
+    video = sample_frames_from_video(video_assets[0].np_ndarrays, 16)
+    requests = [
+        {"prompt": qwen_vl_chat_template(text), "multi_modal_data": mm}
+        for text, mm in (
+            (f"{img}What is in this image?", {"image": imgs[0]}),
+            (f"{vid}Describe this video in one sentence.", {"video": video}),
+            (f"{aud}What is in this audio?", {"audio": auds[0]}),
+            (f"{img}{aud}Describe both.", {"image": imgs[1], "audio": auds[1]}),
+        )
+    ]
+    sampling_params = SamplingParams(temperature=0.0, max_tokens=16, logprobs=5)
+    outputs = {}
+    for cudagraph_mm_encoder in (False, True):
+        compilation_config = {
+            "mode": 0,
+            "cudagraph_mode": "NONE",
+            "cudagraph_mm_encoder": cudagraph_mm_encoder,
+            "encoder_cudagraph_token_budgets": [1024, 4096],
+            "encoder_cudagraph_max_vision_items_per_batch": 4,
+            "encoder_cudagraph_max_frames_per_batch": 16,
+        }
+        with vllm_runner(
+            "Qwen/Qwen3-Omni-30B-A3B-Instruct",
+            dtype="bfloat16",
+            max_model_len=4096,
+            max_num_seqs=4,
+            limit_mm_per_prompt={"image": 1, "video": 1, "audio": 1},
+            compilation_config=compilation_config,
+            load_format="dummy",
+            hf_overrides=_qwen3_omni_dummy_hf_overrides,
+            gpu_memory_utilization=0.80,
+        ) as vllm_model:
+            req_outputs = vllm_model.llm.generate(requests, sampling_params)
+            outputs[cudagraph_mm_encoder] = [
+                (
+                    list(o.outputs[0].token_ids),
+                    o.outputs[0].text,
+                    o.outputs[0].logprobs,
+                )
+                for o in req_outputs
+            ]
+            if cudagraph_mm_encoder:
+                stats = vllm_model.llm.collective_rpc(
+                    _check_qwen3_omni_dual_tower_stats
+                )
+                assert stats == [{"audio": [2, 0], "image,video": [3, 0]}]
+
+    check_logprobs_close(
+        outputs_0_lst=outputs[False],
+        outputs_1_lst=outputs[True],
+        name_0="eager_encoder",
+        name_1="cudagraph_encoder",
+    )
 
 
 @pytest.mark.core_model
