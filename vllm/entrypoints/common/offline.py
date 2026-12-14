@@ -154,6 +154,35 @@ class OfflineInferenceMixin:
             prompt_extras=prompt_extras,
         )
 
+    def _iter_preprocess_cmpl(
+        self,
+        prompts: Sequence[PromptType],
+        tokenization_kwargs: dict[str, Any] | None = None,
+        mm_processor_kwargs: dict[str, Any] | None = None,
+    ) -> Iterable[EngineInput]:
+        if not prompts:
+            return iter(())
+        renderer = self.renderer
+        model_config = self.model_config
+
+        parsed_prompts = [
+            parse_model_prompt(model_config, prompt) for prompt in prompts
+        ]
+        tok_params = renderer.default_cmpl_tok_params.with_kwargs(
+            **(tokenization_kwargs or {})
+        )
+        prompt_extras = (
+            None
+            if mm_processor_kwargs is None
+            else {"mm_processor_kwargs": mm_processor_kwargs}
+        )
+
+        return renderer.iter_render_cmpl(
+            parsed_prompts,
+            tok_params,
+            prompt_extras=prompt_extras,
+        )
+
     def _preprocess_cmpl_one(
         self,
         prompt: PromptType,
@@ -330,17 +359,15 @@ class OfflineInferenceMixin:
         seq_priority = self._priority_to_seq(priority, len(seq_prompts))
 
         return self._render_and_add_requests(
-            prompts=(
-                self._preprocess_cmpl_one(
-                    prompt,
+            prompts=maybe_tqdm(
+                self._iter_preprocess_cmpl(
+                    seq_prompts,
                     tokenization_kwargs,
                     mm_processor_kwargs=mm_processor_kwargs,
-                )
-                for prompt in maybe_tqdm(
-                    seq_prompts,
-                    use_tqdm=use_tqdm,
-                    desc="Rendering prompts",
-                )
+                ),
+                use_tqdm=use_tqdm,
+                total=len(seq_prompts),
+                desc="Rendering prompts",
             ),
             params=seq_params,
             lora_requests=seq_lora_requests,
@@ -457,9 +484,9 @@ class OfflineInferenceMixin:
             seq_params = self._adjust_params_for_parsing(seq_params)
 
         return self._render_and_add_requests(
-            prompts=(
-                self._preprocess_chat_one(
-                    conversation,
+            prompts=maybe_tqdm(
+                self._iter_preprocess_chat(
+                    seq_convs,
                     chat_template=chat_template,
                     chat_template_content_format=chat_template_content_format,
                     chat_template_kwargs=chat_template_kwargs,
@@ -468,16 +495,66 @@ class OfflineInferenceMixin:
                     tools=tools,
                     tokenization_kwargs=tokenization_kwargs,
                     mm_processor_kwargs=mm_processor_kwargs,
-                )
-                for conversation in maybe_tqdm(
-                    seq_convs,
-                    use_tqdm=use_tqdm,
-                    desc="Rendering conversations",
-                )
+                ),
+                use_tqdm=use_tqdm,
+                total=len(seq_convs),
+                desc="Rendering conversations",
             ),
             params=seq_params,
             lora_requests=seq_lora_requests,
             priorities=seq_priority,
+        )
+
+    def _iter_preprocess_chat(
+        self,
+        conversations: Sequence[list[ChatCompletionMessageParam]],
+        chat_template: str | None = None,
+        chat_template_content_format: ChatTemplateContentFormatOption = "auto",
+        chat_template_kwargs: dict[str, Any] | None = None,
+        add_generation_prompt: bool = True,
+        continue_final_message: bool = False,
+        tools: list[dict[str, Any]] | None = None,
+        tokenization_kwargs: dict[str, Any] | None = None,
+        mm_processor_kwargs: dict[str, Any] | None = None,
+    ) -> Iterable[EngineInput]:
+        if not conversations:
+            return iter(())
+        renderer = self.renderer
+
+        chat_params = ChatParams(
+            chat_template=(
+                self.chat_template if chat_template is None else chat_template
+            ),
+            chat_template_content_format=chat_template_content_format,
+            chat_template_kwargs=merge_kwargs(
+                chat_template_kwargs,
+                dict(
+                    add_generation_prompt=add_generation_prompt,
+                    continue_final_message=continue_final_message,
+                    tools=tools,
+                    tokenize=(
+                        renderer.is_mistral_tokenizer
+                        or self.model_config.enable_prompt_embeds
+                    ),
+                ),
+            ),
+            mm_processor_kwargs=mm_processor_kwargs,
+        )
+        tokenization_kwargs = {
+            "add_special_tokens": False,
+            **(tokenization_kwargs or {}),
+        }
+        tok_params = renderer.default_chat_tok_params.with_kwargs(**tokenization_kwargs)
+        prompt_extras = (
+            None
+            if mm_processor_kwargs is None
+            else {"mm_processor_kwargs": mm_processor_kwargs}
+        )
+        return renderer.iter_render_chat(
+            conversations,
+            chat_params,
+            tok_params,
+            prompt_extras=prompt_extras,
         )
 
     def _adjust_params_for_parsing(

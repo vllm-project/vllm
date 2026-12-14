@@ -3,6 +3,7 @@
 from abc import ABC, abstractmethod
 from collections import defaultdict, deque
 from collections.abc import Callable, Generator, ItemsView, Iterable, Mapping, Sequence
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from functools import lru_cache
@@ -1034,6 +1035,19 @@ class MultiModalProcessingResult(NamedTuple):
     prompt_updates: MultiModalPromptUpdates
 
 
+@dataclass(slots=True)
+class _StagedMultiModalProcessing:
+    """Stateless stage-1 output ready to be committed in order on the main thread."""
+
+    inputs: ProcessorInputs
+    mm_hashes: MultiModalHashes
+    has_passthrough_data: bool
+    computed_items: MultiModalDataItems
+    computed_kwargs_scope: Mapping[str, object]
+    computed_kwargs: MultiModalKwargsItems
+    mm_is_cached_hint: MultiModalIsCached | None
+
+
 class BaseMultiModalProcessor(ABC, Generic[_I]):
     """Abstract base class to process multi-modal inputs to be used in vLLM.
 
@@ -1466,16 +1480,11 @@ class BaseMultiModalProcessor(ABC, Generic[_I]):
         """
         return prompt
 
-    def _get_cache_missing_items(
+    def _build_missing_data_items(
         self,
-        cache: BaseMultiModalProcessorCache,
         mm_data_items: MultiModalDataItems,
-        mm_hashes: MultiModalHashes,
-    ) -> tuple[MultiModalIsCached, MultiModalDataItems]:
-        mm_is_cached = {
-            modality: cache.is_cached(hashes) for modality, hashes in mm_hashes.items()
-        }
-
+        mm_is_cached: MultiModalIsCached,
+    ) -> MultiModalDataItems:
         mm_missing_idxs = {
             modality: [
                 idx
@@ -1510,8 +1519,18 @@ class BaseMultiModalProcessor(ABC, Generic[_I]):
                 f"Cache miss for {missing_items} but data is not provided."
             )
 
-        mm_missing_items = self.info.parse_mm_data(mm_missing_data, validate=False)
+        return self.info.parse_mm_data(mm_missing_data, validate=False)
 
+    def _get_cache_missing_items(
+        self,
+        cache: BaseMultiModalProcessorCache,
+        mm_data_items: MultiModalDataItems,
+        mm_hashes: MultiModalHashes,
+    ) -> tuple[MultiModalIsCached, MultiModalDataItems]:
+        mm_is_cached = {
+            modality: cache.is_cached(hashes) for modality, hashes in mm_hashes.items()
+        }
+        mm_missing_items = self._build_missing_data_items(mm_data_items, mm_is_cached)
         return mm_is_cached, mm_missing_items
 
     def _recompute_cached_prompt_update(
@@ -2130,6 +2149,281 @@ class BaseMultiModalProcessor(ABC, Generic[_I]):
 
         return prompt_ids, mm_placeholders
 
+    def _maybe_partition_epd_video_kwargs(
+        self,
+        inputs: ProcessorInputs,
+    ) -> ProcessorInputs:
+        if EPD_VIDEO_PARTITION_KEY not in inputs.hf_processor_mm_kwargs:
+            return inputs
+
+        kwargs = dict(inputs.hf_processor_mm_kwargs)
+        partition = kwargs.pop(EPD_VIDEO_PARTITION_KEY)
+        if (
+            not isinstance(partition, list)
+            or len(partition) != 2
+            or any(type(value) is not int for value in partition)
+            or not 0 <= partition[0] < partition[1]
+        ):
+            raise VLLMValidationError(
+                "Invalid EPD video position.",
+                parameter="mm_processor_kwargs",
+            )
+        self._reject_unsupported_epd_video_kwargs(kwargs)
+        return self._partition_video_kwargs(
+            replace(inputs, hf_processor_mm_kwargs=kwargs), *partition
+        )
+
+    def _build_mm_input(
+        self,
+        inputs: ProcessorInputs,
+        mm_res: MultiModalProcessingResult,
+        timing_ctx: TimingContext,
+    ) -> MultiModalInput:
+        with timing_ctx.record("apply_prompt_updates"):
+            prompt_ids, mm_placeholders = self._maybe_apply_prompt_updates(
+                mm_items=inputs.mm_data_items,
+                mm_res=mm_res,
+            )
+
+        mm_placeholder_ranges = {
+            modality: [item.to_range() for item in placeholders]
+            for modality, placeholders in mm_placeholders.items()
+        }
+
+        return mm_input(
+            prompt_token_ids=prompt_ids,
+            mm_kwargs=mm_res.kwargs,
+            mm_hashes=mm_res.hashes,
+            mm_placeholders=mm_placeholder_ranges,
+        )
+
+    def _run_hf_processor_kwargs(
+        self,
+        mm_items: MultiModalDataItems,
+        hf_kwargs: Mapping[str, object],
+        timing_ctx: TimingContext,
+    ) -> MultiModalKwargsItems:
+        if not mm_items:
+            return MultiModalKwargsItems({})
+        with timing_ctx.record("apply_hf_processor"):
+            processed = self._apply_hf_processor_main(
+                mm_items=mm_items,
+                hf_kwargs=hf_kwargs,
+            )
+        return MultiModalKwargsItems.from_hf_inputs(
+            processed,
+            self._get_mm_fields_config(processed, hf_kwargs),
+        )
+
+    @staticmethod
+    def _index_missing_outputs(
+        out: dict[
+            str, dict[int, tuple[MultiModalKwargsItem, Sequence[ResolvedPromptUpdate]]]
+        ],
+        mask: MultiModalIsCached,
+        kwargs: MultiModalKwargsItems,
+        updates: MultiModalPromptUpdates,
+    ) -> None:
+        for modality, flags in mask.items():
+            missing_idxs = [idx for idx, ok in enumerate(flags) if not ok]
+            mod_kwargs = kwargs.get(modality, [])
+            mod_updates = updates.get(modality, [])
+            for pos, idx in enumerate(missing_idxs):
+                out[modality][idx] = (mod_kwargs[pos], mod_updates[pos])
+
+    def prepare_apply(
+        self,
+        inputs: ProcessorInputs,
+        timing_ctx: TimingContext,
+        *,
+        cache_lock: AbstractContextManager[Any] | None = None,
+        claimed_hashes: dict[str, int] | None = None,
+        prompt_idx: int = 0,
+    ) -> _StagedMultiModalProcessing:
+        """Run stateless multimodal preprocessing (stage 1 of parallel render).
+
+        Never mutates `inputs.cache` and never touches the tokenizer for prompt
+        updates, so it is safe to run across worker threads while stage 2
+        (`commit_apply`) commits results in prompt order on the main thread.
+        """
+        inputs = self._maybe_partition_epd_video_kwargs(inputs)
+        cache = inputs.cache
+        has_passthrough_data = any(
+            len(items.get_passthrough_data()) > 0
+            for items in inputs.mm_data_items.values()
+        )
+
+        with timing_ctx.record("get_mm_hashes"):
+            mm_hashes = inputs.mm_hashes_override or self._get_mm_hashes(inputs)
+
+        if cache is None or has_passthrough_data:
+            mm_kwargs = self._run_hf_processor_kwargs(
+                inputs.mm_data_items, inputs.hf_processor_mm_kwargs, timing_ctx
+            )
+            return _StagedMultiModalProcessing(
+                inputs=inputs,
+                mm_hashes=mm_hashes,
+                has_passthrough_data=has_passthrough_data,
+                computed_items=inputs.mm_data_items,
+                computed_kwargs_scope=inputs.hf_processor_mm_kwargs,
+                computed_kwargs=mm_kwargs,
+                mm_is_cached_hint=None,
+            )
+
+        with timing_ctx.record("get_cache_missing_items"):
+            lock_ctx = cache_lock if cache_lock is not None else nullcontext()
+            mm_is_cached_hint: MultiModalIsCached = {}
+            with lock_ctx:
+                for modality, hashes in mm_hashes.items():
+                    flags: list[bool] = []
+                    for item_hash in hashes:
+                        is_cached = cache.is_cached_item(item_hash)
+                        if not is_cached and claimed_hashes is not None:
+                            owner = claimed_hashes.get(item_hash)
+                            if owner is not None and owner < prompt_idx:
+                                is_cached = True
+                            elif owner is None or prompt_idx < owner:
+                                claimed_hashes[item_hash] = prompt_idx
+                        flags.append(is_cached)
+                    mm_is_cached_hint[modality] = flags
+
+            mm_missing_data_items = self._build_missing_data_items(
+                inputs.mm_data_items, mm_is_cached_hint
+            )
+
+        missing_processor_kwargs = self._get_cache_missing_processor_kwargs(
+            inputs, mm_is_cached_hint
+        )
+        mm_missing_kwargs = self._run_hf_processor_kwargs(
+            mm_missing_data_items, missing_processor_kwargs, timing_ctx
+        )
+
+        return _StagedMultiModalProcessing(
+            inputs=inputs,
+            mm_hashes=mm_hashes,
+            has_passthrough_data=False,
+            computed_items=mm_missing_data_items,
+            computed_kwargs_scope=missing_processor_kwargs,
+            computed_kwargs=mm_missing_kwargs,
+            mm_is_cached_hint=mm_is_cached_hint,
+        )
+
+    def commit_apply(
+        self,
+        staged: _StagedMultiModalProcessing,
+        timing_ctx: TimingContext,
+        *,
+        cache_lock: AbstractContextManager[Any] | None = None,
+    ) -> MultiModalInput:
+        """Commit staged multimodal outputs in order on the main thread (stage 2).
+
+        Preserves exact P0/P1 cache update order (#38418) and recomputes any
+        item that was skipped in stage 1 but evicted before stage 2 ran.
+        """
+        inputs = staged.inputs
+        cache = inputs.cache
+        mm_hashes = staged.mm_hashes
+
+        if cache is None or staged.has_passthrough_data:
+            mm_prompt_updates = self._get_mm_prompt_updates(
+                inputs.mm_data_items,
+                inputs.hf_processor_mm_kwargs,
+                staged.computed_kwargs,
+            )
+            mm_res = MultiModalProcessingResult(
+                prompt_ids=self._postprocess_prompt(inputs.prompt),
+                kwargs=staged.computed_kwargs,
+                hashes=mm_hashes,
+                prompt_updates=mm_prompt_updates,
+            )
+            return self._build_mm_input(inputs, mm_res, timing_ctx)
+
+        assert staged.mm_is_cached_hint is not None
+        staged_prompt_updates: MultiModalPromptUpdates = (
+            self._get_mm_prompt_updates(
+                staged.computed_items,
+                staged.computed_kwargs_scope,
+                staged.computed_kwargs,
+            )
+            if staged.computed_items
+            else {}
+        )
+
+        precomputed_by_idx: dict[
+            str, dict[int, tuple[MultiModalKwargsItem, Sequence[ResolvedPromptUpdate]]]
+        ] = defaultdict(dict)
+        self._index_missing_outputs(
+            precomputed_by_idx,
+            staged.mm_is_cached_hint,
+            staged.computed_kwargs,
+            staged_prompt_updates,
+        )
+
+        lock_ctx = cache_lock if cache_lock is not None else nullcontext()
+        with lock_ctx:
+            actual_is_cached: MultiModalIsCached = {
+                modality: cache.is_cached(hashes)
+                for modality, hashes in mm_hashes.items()
+            }
+
+        # Recompute any item skipped in stage 1 that was evicted or not cached
+        # by the time this prompt reached stage 2.
+        evicted_mask: MultiModalIsCached = {
+            modality: [
+                actual_is_cached[modality][idx] or (idx in precomputed_by_idx[modality])
+                for idx in range(len(hashes))
+            ]
+            for modality, hashes in mm_hashes.items()
+        }
+        if any(not ok for flags in evicted_mask.values() for ok in flags):
+            evicted_items = self._build_missing_data_items(
+                inputs.mm_data_items, evicted_mask
+            )
+            evicted_scope = self._get_cache_missing_processor_kwargs(
+                inputs, evicted_mask
+            )
+            evicted_kwargs = self._run_hf_processor_kwargs(
+                evicted_items, evicted_scope, timing_ctx
+            )
+            evicted_updates = self._get_mm_prompt_updates(
+                evicted_items, evicted_scope, evicted_kwargs
+            )
+            self._index_missing_outputs(
+                precomputed_by_idx, evicted_mask, evicted_kwargs, evicted_updates
+            )
+
+        mm_missing_kwargs_dict: dict[str, list[MultiModalKwargsItem]] = {}
+        mm_missing_updates_dict: dict[str, list[Sequence[ResolvedPromptUpdate]]] = {}
+        for modality, flags in actual_is_cached.items():
+            pairs = [
+                precomputed_by_idx[modality][idx]
+                for idx, is_cached in enumerate(flags)
+                if not is_cached
+            ]
+            if pairs:
+                mm_missing_kwargs_dict[modality] = [kw for kw, _ in pairs]
+                mm_missing_updates_dict[modality] = [upd for _, upd in pairs]
+
+        with timing_ctx.record("merge_mm_kwargs"), lock_ctx:
+            try:
+                mm_kwargs, mm_prompt_updates = self._merge_mm_kwargs(
+                    cache,
+                    mm_hashes=mm_hashes,
+                    mm_is_cached=actual_is_cached,
+                    mm_missing_kwargs=MultiModalKwargsItems(mm_missing_kwargs_dict),
+                    mm_missing_prompt_updates=mm_missing_updates_dict,
+                )
+            finally:
+                cache.release_sender_touches()
+
+        mm_res = MultiModalProcessingResult(
+            prompt_ids=self._postprocess_prompt(inputs.prompt),
+            kwargs=mm_kwargs,
+            hashes=mm_hashes,
+            prompt_updates=mm_prompt_updates,
+        )
+        return self._build_mm_input(inputs, mm_res, timing_ctx)
+
     def apply(
         self,
         inputs: ProcessorInputs,
@@ -2148,42 +2442,9 @@ class BaseMultiModalProcessor(ABC, Generic[_I]):
         4. Extract information about the placeholder tokens from the
            processed token IDs.
         """
-        if EPD_VIDEO_PARTITION_KEY in inputs.hf_processor_mm_kwargs:
-            kwargs = dict(inputs.hf_processor_mm_kwargs)
-            partition = kwargs.pop(EPD_VIDEO_PARTITION_KEY)
-            if (
-                not isinstance(partition, list)
-                or len(partition) != 2
-                or any(type(value) is not int for value in partition)
-                or not 0 <= partition[0] < partition[1]
-            ):
-                raise VLLMValidationError(
-                    "Invalid EPD video position.",
-                    parameter="mm_processor_kwargs",
-                )
-            self._reject_unsupported_epd_video_kwargs(kwargs)
-            inputs = self._partition_video_kwargs(
-                replace(inputs, hf_processor_mm_kwargs=kwargs), *partition
-            )
+        inputs = self._maybe_partition_epd_video_kwargs(inputs)
         mm_res = self._cached_apply_hf_processor(inputs, timing_ctx)
-
-        with timing_ctx.record("apply_prompt_updates"):
-            prompt_ids, mm_placeholders = self._maybe_apply_prompt_updates(
-                mm_items=inputs.mm_data_items,
-                mm_res=mm_res,
-            )
-
-        mm_placeholder_ranges = {
-            modality: [item.to_range() for item in placeholders]
-            for modality, placeholders in mm_placeholders.items()
-        }
-
-        return mm_input(
-            prompt_token_ids=prompt_ids,
-            mm_kwargs=mm_res.kwargs,
-            mm_hashes=mm_res.hashes,
-            mm_placeholders=mm_placeholder_ranges,
-        )
+        return self._build_mm_input(inputs, mm_res, timing_ctx)
 
 
 class EncDecMultiModalProcessor(BaseMultiModalProcessor[_I]):

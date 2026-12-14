@@ -25,6 +25,7 @@ import contextlib
 import functools
 import importlib
 import os
+import threading
 from collections.abc import Generator, Mapping
 from contextlib import suppress
 from typing import Any, Literal, cast
@@ -595,6 +596,9 @@ def _setup_tilelang_jit_hook() -> None:
     _tilelang_hook_installed = True
 
 
+_numba_workqueue_lock = threading.Lock()
+
+
 @contextlib.contextmanager
 def numba_workqueue_threading_layer() -> Generator[None]:
     """Force numba's fork-safe `workqueue` threading layer for this block.
@@ -606,19 +610,23 @@ def numba_workqueue_threading_layer() -> Generator[None]:
     `@njit(parallel=True)` function must happen under `workqueue` instead.
     The threading layer choice is sticky for the life of the process once
     launched, so restoring the config on exit does not undo the effect.
+
+    Serialized with a process-wide lock because numba's `workqueue` layer
+    aborts on concurrent access from multiple Python threads.
     """
     import numba
 
-    key = "NUMBA_THREADING_LAYER"
-    previous_env = os.environ.get(key)
-    previous_config = numba.config.THREADING_LAYER
-    os.environ[key] = "workqueue"
-    numba.config.THREADING_LAYER = "workqueue"
-    try:
-        yield
-    finally:
-        if previous_env is None:
-            os.environ.pop(key, None)
-        else:
-            os.environ[key] = previous_env
-        numba.config.THREADING_LAYER = previous_config
+    with _numba_workqueue_lock:
+        key = "NUMBA_THREADING_LAYER"
+        previous_env = os.environ.get(key)
+        previous_config = numba.config.THREADING_LAYER
+        os.environ[key] = "workqueue"
+        numba.config.THREADING_LAYER = "workqueue"
+        try:
+            yield
+        finally:
+            if previous_env is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = previous_env
+            numba.config.THREADING_LAYER = previous_config
