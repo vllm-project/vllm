@@ -62,6 +62,15 @@ pub trait Tokenizer: Send + Sync {
     /// Decode one token sequence into text.
     fn decode(&self, token_ids: &[u32], skip_special_tokens: bool) -> Result<String>;
 
+    /// Whether `decode(a ++ b)` matches `decode(a) ++ decode(b)` once neither
+    /// side ends mid-character (no trailing U+FFFD).
+    ///
+    /// Byte-level GPT-2 style decoders qualify; merge-based decoders do not.
+    /// [`DecodeStream`] uses this to skip a second full decode on the emit path.
+    fn decode_concatenates_tokens(&self) -> bool {
+        false
+    }
+
     /// Decode one token ID for per-token metadata, such as logprob token
     /// strings.
     ///

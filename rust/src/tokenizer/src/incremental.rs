@@ -37,6 +37,8 @@ pub(crate) struct DecodeStream<'a, T: Tokenizer + ?Sized> {
     tokenizer: &'a T,
     skip_special_tokens: bool,
     min_bytes_to_buffer: usize,
+    /// See [`Tokenizer::decode_concatenates_tokens`].
+    concatenative: bool,
     // mutated state
     ids: Vec<u32>,
     prefix: String,
@@ -60,6 +62,7 @@ impl<'a, T: Tokenizer + ?Sized> DecodeStream<'a, T> {
             tokenizer,
             skip_special_tokens,
             min_bytes_to_buffer,
+            concatenative: tokenizer.decode_concatenates_tokens(),
             ids: prompt_token_ids.to_vec(),
             prefix: String::new(),
             prefix_index: 0,
@@ -223,7 +226,15 @@ impl<T: Tokenizer + ?Sized> IncrementalDecoder for DecodeStream<'_, T> {
             }
         }
         self.ids.drain(..self.prefix_index);
-        self.prefix = self.tokenizer.decode(&self.ids, self.skip_special_tokens)?;
+        // Concatenative decoders (byte-level) satisfy
+        // `decode(prefix_ids ++ suffix_ids) == decode(prefix_ids) ++ decode(suffix_ids)`
+        // once `string` has no trailing U+FFFD. Reuse `new_chunk` as the next
+        // prefix instead of decoding `self.ids` again.
+        self.prefix = if self.concatenative {
+            new_chunk.to_owned()
+        } else {
+            self.tokenizer.decode(&self.ids, self.skip_special_tokens)?
+        };
         self.prefix_index = self.ids.len();
         Ok(new_chunk.len())
     }
@@ -290,6 +301,10 @@ mod tests {
         fn decode(&self, token_ids: &[u32], _skip_special_tokens: bool) -> Result<String> {
             let bytes = token_ids.iter().map(|id| *id as u8).collect::<Vec<_>>();
             Ok(String::from_utf8_lossy(&bytes).into_owned())
+        }
+
+        fn decode_concatenates_tokens(&self) -> bool {
+            true
         }
 
         fn token_to_id(&self, _token: &str) -> Option<u32> {
@@ -620,5 +635,51 @@ mod tests {
         let (last_chunk, full) = decoder.flush(None).unwrap();
         assert_eq!(last_chunk, None);
         assert_eq!(full.text, "");
+    }
+
+    /// Counts `decode` calls so the concatenative emit path can prove it skips
+    /// the trailing prefix re-decode.
+    struct CountingUtf8Backend {
+        decodes: std::sync::atomic::AtomicUsize,
+    }
+
+    impl Tokenizer for CountingUtf8Backend {
+        fn encode_with(
+            &self,
+            _text: &str,
+            _add_special_tokens: bool,
+            _added_tokens: AddedTokens,
+        ) -> Result<Vec<u32>> {
+            unreachable!()
+        }
+
+        fn decode(&self, token_ids: &[u32], _skip_special_tokens: bool) -> Result<String> {
+            self.decodes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let bytes = token_ids.iter().map(|id| *id as u8).collect::<Vec<_>>();
+            Ok(String::from_utf8_lossy(&bytes).into_owned())
+        }
+
+        fn decode_concatenates_tokens(&self) -> bool {
+            true
+        }
+
+        fn token_to_id(&self, _token: &str) -> Option<u32> {
+            unreachable!()
+        }
+
+        fn id_to_token(&self, id: u32) -> Option<String> {
+            Some(id.to_string())
+        }
+    }
+
+    #[test]
+    fn concatenative_emit_skips_prefix_redecode() {
+        let backend = CountingUtf8Backend { decodes: 0.into() };
+        let mut decoder = backend.create_decode_stream(&[], false, 0);
+        assert_eq!(decoder.push_token(b'a' as u32).unwrap(), 1);
+        assert_eq!(decoder.push_token(b'b' as u32).unwrap(), 1);
+        assert_eq!(decoder.output(), "ab");
+        // One decode per emitting push (no second decode to rebuild the prefix).
+        assert_eq!(backend.decodes.load(std::sync::atomic::Ordering::Relaxed), 2);
     }
 }
