@@ -878,14 +878,12 @@ def _reject_reserved_placeholder_in_tool_calls(
             continue
         for call in calls:
             function = call["function"]
-            values = [
-                value
-                for value in function["arguments"].values()
-                if not isinstance(value, ToolCallArgumentMarker)
-            ]
-            _reject_reserved_placeholder_in_text(
-                repr([function.get("name"), values]), model_config
-            )
+            arguments = {
+                key: "" if isinstance(value, ToolCallArgumentMarker) else value
+                for key, value in function["arguments"].items()
+            }
+            plain_call = {**call, "function": {**function, "arguments": arguments}}
+            _reject_reserved_placeholder_in_text(repr(plain_call), model_config)
 
 
 def parse_chat_messages(
