@@ -111,11 +111,17 @@ def chunk_ranges(padded_bytes: int) -> list[tuple[int, int]]:
     ]
 
 
-def _gpu_numa_node() -> int:
+@functools.cache
+def _device_numa_node(device: int) -> int:
+    # Cached: each query initializes and shuts down amdsmi.
     nodes = current_platform.get_all_device_numa_nodes()
     if nodes is None:
         raise RuntimeError("the GPU's NUMA node is unknown")
-    return nodes[torch.accelerator.current_device_index()]
+    return nodes[device]
+
+
+def _gpu_numa_node() -> int:
+    return _device_numa_node(torch.accelerator.current_device_index())
 
 
 def _host_allocation_prop(numa_node: int) -> _AllocationProp:
