@@ -21,9 +21,11 @@ from vllm.entrypoints.generate.base.protocol import (
     FunctionCall,
     ToolCall,
 )
+from vllm.exceptions import GenerationError
 from vllm.logger import init_logger
 from vllm.parser.abstract_parser import Parser, StreamState
 from vllm.parser.engine.events import EventType, SemanticEvent
+from vllm.parser.engine.json_arg_stream import JsonArgumentStream
 from vllm.parser.engine.parser_engine_config import (
     ArgValueExtender,
     ParserEngineConfig,
@@ -71,6 +73,7 @@ class ToolCallSlot:
         "_streamed_joined",
         "extend_open_value",
         "open_value_streams",
+        "json_stream",
         "_name_window",
         "_name_parts_seen",
         "_json_name",
@@ -89,6 +92,7 @@ class ToolCallSlot:
         self._streamed_joined: str | None = ""
         self.extend_open_value: ArgValueExtender | None = None
         self.open_value_streams: bool = False
+        self.json_stream: JsonArgumentStream | None = None
         self._name_window = ""
         self._name_parts_seen = 0
         self._json_name: str | None = None
@@ -209,6 +213,7 @@ class ParserEngine(Parser):
         self._arg_value_extender = parser_engine_config.arg_value_extender
         self._arg_member_key = parser_engine_config.arg_member_key
         self._stream_arg_deltas = parser_engine_config.stream_arg_deltas
+        self._stream_json_arg_values = parser_engine_config.stream_json_arg_values
         self._strip_trailing_reasoning_ws = (
             parser_engine_config.strip_trailing_reasoning_whitespace
         )
@@ -694,16 +699,21 @@ class ParserEngine(Parser):
             )
         self._reset()
         self._streaming_initialized = True
-        result = self.extract_tool_calls_streaming(
-            previous_text="",
-            current_text=model_output,
-            delta_text=model_output,
-            previous_token_ids=[],
-            current_token_ids=[],
-            delta_token_ids=[],
-            request=request,
-        )
-        finish_delta = self.finish_streaming()
+        emit_arg_deltas = self._emit_arg_deltas
+        self._emit_arg_deltas = emit_arg_deltas and not self._stream_json_arg_values
+        try:
+            result = self.extract_tool_calls_streaming(
+                previous_text="",
+                current_text=model_output,
+                delta_text=model_output,
+                previous_token_ids=[],
+                current_token_ids=[],
+                delta_token_ids=[],
+                request=request,
+            )
+            finish_delta = self.finish_streaming()
+        finally:
+            self._emit_arg_deltas = emit_arg_deltas
         return self._build_extracted_result(result, finish_delta)
 
     def extract_tool_calls_from_content(
@@ -1046,9 +1056,10 @@ class ParserEngine(Parser):
         slot = self._tool_slots[idx]
         slot.name = name
         slot.name_sent = True
-        slot.string_keys = self._streamable_string_keys(
-            find_tool_properties(self._tools, name)
-        )
+        properties = find_tool_properties(self._tools, name)
+        slot.string_keys = self._streamable_string_keys(properties)
+        if self._emit_arg_deltas and self._stream_json_arg_values:
+            slot.json_stream = JsonArgumentStream.from_schema(properties)
         self._ensure_tool_id(slot, name)
         deltas.append(
             DeltaToolCall(
@@ -1228,21 +1239,24 @@ class ParserEngine(Parser):
             return None
 
         try:
-            current_json, maybe_complete = self._streaming_args_json(slot)
+            converted_json, maybe_complete = self._streaming_args_json(slot)
         except (json.JSONDecodeError, ValueError, TypeError):
             logger.debug("arg converter failed (streaming): %s", slot.args[:80])
             return None
 
-        if not current_json:
+        if not converted_json:
             self._hold_open_value(slot)
             return None
 
+        current_json = converted_json
+        prev = slot.streamed_json
+        stream = slot.json_stream
         if slot.name and maybe_complete:
             current_json = self._fix_arg_types(
-                current_json, slot.name, slot.streamed_json
+                current_json, slot.name, "" if stream and stream.started else prev
             )
-
-        prev = slot.streamed_json
+        if stream and stream.started:
+            current_json = stream.wire_json(current_json)
         safe_json, value_streams = self._safe_streaming_prefix(slot, current_json)
 
         if not safe_json:
@@ -1256,11 +1270,18 @@ class ParserEngine(Parser):
                 slot.open_value_streams = False
             return None
 
-        slot.streamed_json = safe_json
         if self._arg_value_extender is not None:
             # Deltas that only extend the open value skip the conversion above.
-            slot.extend_open_value = self._new_value_extender(slot)
+            extend = self._new_value_extender(slot)
+            if stream and extend is not None and not value_streams:
+                wrapped = stream.extend_value(extend, converted_json)
+                if wrapped is not None:
+                    extend, head = wrapped
+                    safe_json += head
+                    value_streams = True
+            slot.extend_open_value = extend
             slot.open_value_streams = value_streams
+        slot.streamed_json = safe_json
         return safe_json[len(prev) :] or None
 
     def _flush_arg_converter(self, idx: int) -> str | None:
@@ -1273,12 +1294,20 @@ class ParserEngine(Parser):
             final_json = converter(slot.args, False)
         except (json.JSONDecodeError, ValueError, TypeError):
             logger.debug("arg converter failed (flush): %s", slot.args[:80])
-            return None
-
-        if final_json:
-            final_json = self._fix_arg_types(final_json, slot.name, slot.streamed_json)
+            final_json = ""
 
         prev = slot.streamed_json
+        stream = slot.json_stream
+        if stream and stream.started:
+            # Coerce first: duplicate members change the wire prefix, not its value.
+            if final_json:
+                final_json = stream.wire_json(
+                    self._fix_arg_types(final_json, slot.name), final=True
+                )
+            if not final_json or not final_json.startswith(prev):
+                raise GenerationError("Incomplete or changed streamed tool arguments")
+        elif final_json:
+            final_json = self._fix_arg_types(final_json, slot.name, prev)
         if final_json and len(final_json) > len(prev):
             if prev and not final_json.startswith(prev):
                 return None
