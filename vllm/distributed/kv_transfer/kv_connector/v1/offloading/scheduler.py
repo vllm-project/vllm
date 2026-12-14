@@ -163,7 +163,7 @@ class _StoreJobSink:
         return manager.prepare_store(keys, req_context, trigger=self._trigger)
 
     @property
-    def retry_drains(self) -> bool:
+    def transfers_completed(self) -> bool:
         return self._scheduler._retry_drains
 
     def record_allocation_failure(self) -> None:

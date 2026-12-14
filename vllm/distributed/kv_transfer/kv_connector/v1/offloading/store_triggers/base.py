@@ -51,7 +51,7 @@ class StoreJobSink(Protocol):
         ...
 
     @property
-    def retry_drains(self) -> bool:
+    def transfers_completed(self) -> bool:
         """Whether a transfer completed since the previous pass while a drain
         was pending, so the tier may have room the previous pass did not."""
         ...
