@@ -881,6 +881,12 @@ class LLM(
     def reset_prefix_cache(
         self, reset_running_requests: bool = False, reset_connector: bool = False
     ) -> bool:
+        """Reset the KV prefix cache.
+
+        Returns False if the cache could not be reset, including when
+        `reset_connector=True` and the connector does not support resetting
+        its cache.
+        """
         return self.llm_engine.reset_prefix_cache(
             reset_running_requests, reset_connector
         )

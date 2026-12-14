@@ -1232,6 +1232,10 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
             prom_metrics,
         )
 
-    def reset_cache(self) -> bool:
-        results = [c.reset_cache() is not False for c in self._connectors]
-        return all(results)
+    def reset_cache(self) -> bool | None:
+        results = [c.reset_cache() for c in self._connectors]
+        if any(result is False for result in results):
+            return False
+        if any(result is None for result in results):
+            return None
+        return True

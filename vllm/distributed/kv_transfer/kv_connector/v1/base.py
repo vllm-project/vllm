@@ -985,7 +985,9 @@ class KVConnectorBase_V1(ABC):
         """Reset the connector's internal cache.
 
         Returns:
-            bool: True if the cache was successfully reset, False otherwise.
+            bool: True if the cache was successfully reset, False if reset
+            failed, or None if the connector does not support resetting its
+            cache.
 
         """
         logger.debug(
