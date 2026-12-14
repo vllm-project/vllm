@@ -560,7 +560,9 @@ def _communicator(aiter_rs: bool | None):
     communicator.aiter_ar_comm = (
         None
         if aiter_rs is None
-        else SimpleNamespace(disabled=False, should_custom_rs=lambda *_: aiter_rs)
+        else SimpleNamespace(
+            disabled=False, should_custom_rs=lambda *_, **__: aiter_rs
+        )
     )
     communicator.pynccl_comm = SimpleNamespace(rank=0, world_size=2, disabled=False)
     return communicator
