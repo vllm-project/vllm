@@ -131,6 +131,8 @@ def _shard_groupmax_kernel(
     expanded_idx_mapping_ptr,
     expanded_local_pos_ptr,
     temp_ptr,
+    # the draft logits' temperature (the target's unless a draft scale is set)
+    draft_temp_ptr,
     vocab_start,
     vocab_local,
     num_logits,
@@ -164,7 +166,8 @@ def _shard_groupmax_kernel(
                 mask=(cols < vocab_local) & (vocab_start + cols < draft_vocab),
                 other=float("-inf"),
             ).to(tl.float32)
-            dmax, dsum = _compute_max_and_sumexp(d / temp)
+            draft_temp = tl.load(draft_temp_ptr + req).to(tl.float32)
+            dmax, dsum = _compute_max_and_sumexp(d / draft_temp)
             tl.store(dstat_ptr + (r * num_blocks + b) * 2, dmax)
             tl.store(dstat_ptr + (r * num_blocks + b) * 2 + 1, dsum)
 
@@ -341,6 +344,7 @@ def _verify_rows_kernel(
     expanded_idx_mapping_ptr,
     expanded_local_pos_ptr,
     temp_ptr,
+    draft_temp_ptr,
     seed_ptr,
     top_k_ptr,
     num_logits,
@@ -400,13 +404,14 @@ def _verify_rows_kernel(
             draft_at_token = tl.sum(
                 tl.where(owner > 0.0, tl.load(rec_r + 3 * K + 2), 0.0), axis=0
             )
-            tl.store(draft_logprob_ptr + r, draft_at_token / temp - draft_lse)
+            draft_temp = tl.load(draft_temp_ptr + req).to(tl.float32)
+            tl.store(draft_logprob_ptr + r, draft_at_token / draft_temp - draft_lse)
 
             # The residual max(p - q, 0) this row resamples from if its draft
             # is rejected, in the rejection sampler's log form.
             draft_values = tl.load(rec_f32_ptr + src * rec_stride + 2 * K + j)
             target_log_probs = values - target_lse
-            draft_log_probs = draft_values / temp - draft_lse
+            draft_log_probs = draft_values / draft_temp - draft_lse
             ratio = tl.exp(draft_log_probs - target_log_probs)
             residual = tl.where(
                 ratio < 1.0,
@@ -525,6 +530,7 @@ def shard_records(
     expanded_idx_mapping: torch.Tensor,
     expanded_local_pos: torch.Tensor,
     temperature: torch.Tensor,
+    draft_temperature: torch.Tensor,
     k: int,
 ) -> torch.Tensor:
     """This rank's [num_logits, record_width(k)] fp32 records."""
@@ -555,6 +561,7 @@ def shard_records(
         expanded_idx_mapping,
         expanded_local_pos,
         temperature,
+        draft_temperature,
         vocab_start,
         vocab_local,
         num_logits,
@@ -634,6 +641,7 @@ def verify_from_records(
     expanded_idx_mapping: torch.Tensor,
     expanded_local_pos: torch.Tensor,
     temperature: torch.Tensor,
+    draft_temperature: torch.Tensor,
     seed: torch.Tensor,
     top_k: torch.Tensor,
     num_speculative_steps: int,
@@ -665,6 +673,7 @@ def verify_from_records(
         expanded_idx_mapping,
         expanded_local_pos,
         temperature,
+        draft_temperature,
         seed,
         top_k,
         num_logits,
@@ -803,6 +812,7 @@ class VocabShardedVerifier:
             idx,
             local_pos,
             states.temperature.gpu,
+            states.draft_temperature.gpu,
             k,
         )
         verify_from_records(
@@ -817,6 +827,7 @@ class VocabShardedVerifier:
             idx,
             local_pos,
             states.temperature.gpu,
+            states.draft_temperature.gpu,
             states.seeds.gpu,
             states.top_k.gpu,
             self.rejection_sampler.num_speculative_steps,
@@ -892,6 +903,7 @@ class VocabShardedVerifier:
             input_batch.expanded_idx_mapping,
             input_batch.expanded_local_pos,
             states.temperature.gpu,
+            states.draft_temperature.gpu,
             k,
         )
         sampled, num_sampled = verify_from_records(
@@ -906,6 +918,7 @@ class VocabShardedVerifier:
             input_batch.expanded_idx_mapping,
             input_batch.expanded_local_pos,
             states.temperature.gpu,
+            states.draft_temperature.gpu,
             states.seeds.gpu,
             states.top_k.gpu,
             self.rejection_sampler.num_speculative_steps,

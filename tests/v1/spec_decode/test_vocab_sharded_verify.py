@@ -16,6 +16,7 @@ import numpy as np
 import pytest
 import torch
 
+from vllm.sampling_params import _MAX_TEMP
 from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p
 from vllm.v1.worker.gpu.sample.gumbel import apply_temperature
 from vllm.v1.worker.gpu.spec_decode import vocab_sharded_verify as vsv
@@ -43,6 +44,14 @@ BATCHES = {
 # Draft logits cache: over the full vocabulary, over a prefix of it, or none
 # (one-hot drafts).
 DRAFTS = {"full": VOCAB, "short_vocab": VOCAB - 3000, "one_hot": None}
+# draft_temperature_scale: the draft's temperature is the target's times this
+# (0: greedy drafting, which caches no draft logits).
+DRAFT_SCALES = [
+    pytest.param(draft, scale, id=f"{draft}-scale{scale}")
+    for draft in DRAFTS
+    for scale in (1.0, 0.6, 0.0)
+    if scale != 0.0 or DRAFTS[draft] is None
+]
 
 
 def _case(
@@ -53,6 +62,7 @@ def _case(
     draft_noise: float,
     synthetic: bool,
     draft_vocab: int | None = VOCAB,
+    draft_scale: float = 1.0,
 ) -> dict:
     num_reqs = len(temps)
     num_logits = num_reqs * ROWS
@@ -77,10 +87,19 @@ def _case(
         )
         cache.values.copy_(draft)
     temp = torch.tensor(temps, dtype=torch.float32, device=DEVICE)
-    probs = torch.softmax(
-        draft.float() / temp.clamp(min=1e-3).view(num_reqs, 1, 1), dim=-1
+    # As SamplingStates sets the draft temperature.
+    draft_temp = (
+        torch.where(temp != 0.0, (temp * draft_scale).clamp(min=_MAX_TEMP), 0.0)
+        if draft_scale != 0.0
+        else torch.zeros_like(temp)
     )
-    drafts = torch.multinomial(probs.view(-1, dv), 1, generator=gen)
+    if draft_scale == 0.0:
+        drafts = draft.float().view(-1, dv).argmax(dim=-1, keepdim=True)
+    else:
+        probs = torch.softmax(
+            draft.float() / draft_temp.clamp(min=1e-3).view(num_reqs, 1, 1), dim=-1
+        )
+        drafts = torch.multinomial(probs.view(-1, dv), 1, generator=gen)
     draft_sampled = torch.zeros(num_reqs, ROWS, dtype=torch.int64, device=DEVICE)
     draft_sampled[:, 1:] = drafts.view(num_reqs, NUM_SPEC)
     if num_reqs > 2:
@@ -92,6 +111,7 @@ def _case(
         target=target,
         cache=cache,
         temp=temp,
+        draft_temp=draft_temp,
         seeds=torch.randint(0, 2**62, (num_reqs,), generator=gen, device=DEVICE),
         top_k=torch.tensor(top_ks, dtype=torch.int32, device=DEVICE),
         draft_sampled=draft_sampled.view(-1),
@@ -130,6 +150,7 @@ def _gathered(c: dict) -> tuple[torch.Tensor, torch.Tensor]:
         c["seeds"],
         NUM_SPEC,
         c["rates"],
+        draft_temperature=c["draft_temp"],
     )
 
 
@@ -154,6 +175,7 @@ def _sharded(c: dict, tp_size: int, max_top_k: int, padding: int = 64):
                 c["exp_idx"],
                 c["exp_pos"],
                 c["temp"],
+                c["draft_temp"],
                 k,
             )
         )
@@ -169,6 +191,7 @@ def _sharded(c: dict, tp_size: int, max_top_k: int, padding: int = 64):
         c["exp_idx"],
         c["exp_pos"],
         c["temp"],
+        c["draft_temp"],
         c["seeds"],
         c["top_k"],
         NUM_SPEC,
@@ -185,10 +208,12 @@ def _same(sampled_g, num_g, sampled_s, num_s) -> bool:
 
 @pytest.mark.parametrize("tp_size", [2, 4, 8])
 @pytest.mark.parametrize("batch", list(BATCHES))
-@pytest.mark.parametrize("draft", list(DRAFTS))
+@pytest.mark.parametrize(("draft", "draft_scale"), DRAFT_SCALES)
 @pytest.mark.parametrize("synthetic", [False, True])
 @pytest.mark.parametrize("draft_noise", [0.05, 0.7])
-def test_matches_gathered_verification(tp_size, batch, draft, synthetic, draft_noise):
+def test_matches_gathered_verification(
+    tp_size, batch, draft, draft_scale, synthetic, draft_noise
+):
     """Accepted lengths and sampled tokens match the gathered path trial by
     trial, and their distribution matches across trials."""
     temps, top_ks = BATCHES[batch]
@@ -201,7 +226,16 @@ def test_matches_gathered_verification(tp_size, batch, draft, synthetic, draft_n
     }
     for trial in range(trials):
         gen.manual_seed(7919 * trial + tp_size)
-        c = _case(gen, VOCAB, temps, top_ks, draft_noise, synthetic, DRAFTS[draft])
+        c = _case(
+            gen,
+            VOCAB,
+            temps,
+            top_ks,
+            draft_noise,
+            synthetic,
+            DRAFTS[draft],
+            draft_scale,
+        )
         sampled_g, num_g = _gathered(c)
         sampled_s, num_s = _sharded(c, tp_size, max_top_k)
         agree += _same(sampled_g, num_g, sampled_s, num_s)
