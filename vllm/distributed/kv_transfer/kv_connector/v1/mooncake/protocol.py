@@ -33,10 +33,19 @@ class MooncakeXferMetadata(
     # peer did not send the field, so the run must not be promoted.
     registered_row_offsets: list[int] = msgspec.field(default_factory=list)
     remote_pp_size: int = 1
+    # Physical blocks per logical block, as this worker's cache packs them.
+    # Only a reader that plans the copy itself needs this.
+    physical_blocks_per_logical: int = 1
+    # Whether the sending worker's KV cache is replicated across its TP ranks.
+    # Only a reader that plans the copy itself needs this.
+    producer_cache_replicated: bool = False
     # Random per register_kv_caches, so ids never repeat across restarts.
     # 0 means the peer sends the layout on every pull.
     layout_id: int = 0
     requires_draft_context_kv: bool = False
+    # Prefiller's read-lease timeout (seconds), sent to pull readers with its
+    # layout so they renew fast enough even if their local timeout is longer.
+    read_lease_timeout_s: float | None = None
 
     remote_engine_id: str = ""
     remote_pp_rank: int = 0
@@ -80,6 +89,9 @@ class MooncakeXferResponse(
     ok_reqs: list[ReqId] | None = None
     err_reqs: list[ReqId] | None = None
     err_msg: str | None = None
+    # A pull answer: the prefiller's regions when the reader asked for them,
+    # and the blocks it resolved for this wave.
+    metadata: MooncakeXferMetadata | None = None
     # The pull's layout_id once P holds that layout. D omits the layout only
     # after seeing it, so a P that predates this field always gets it.
     layout_id: int = 0

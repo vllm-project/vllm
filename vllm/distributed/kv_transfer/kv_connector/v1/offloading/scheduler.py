@@ -3,7 +3,7 @@
 import time
 from collections import Counter
 from collections.abc import Callable, Collection, Generator, Iterable, Sequence
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -1042,12 +1042,21 @@ class OffloadingConnectorScheduler:
                     req_status.deferred_lookup_start_time = lookup_start
             else:
                 self._maybe_observe_lookup_async_delay(req_status)
+        if num_hit_tokens == 0:
+            self._release_plan(req_status)
         req_status.update_num_hit_chunks(num_computed_tokens + (num_hit_tokens or 0))
 
         sync_load = self._reserve_sync_load(
             req_status, num_computed_tokens, num_hit_tokens
         )
         return num_hit_tokens, bool(num_hit_tokens) and not sync_load
+
+    def _release_plan(self, req_status: RequestOffloadState) -> None:
+        """Release any prior committed load plan for this request."""
+        if req_status.load_sources:
+            self.manager.commit_hits((), req_status.make_req_context())
+            req_status.load_sources = {}
+        req_status.partial_tail_boundary = None
 
     def _commit_load(
         self,
@@ -1249,6 +1258,15 @@ class OffloadingConnectorScheduler:
     def update_state_after_alloc(
         self, request: Request, blocks: KVCacheBlocks, num_external_tokens: int
     ):
+        # A deferred async load arrives from update_from_output(), outside
+        # schedule(): hold the manager for this call only.
+        in_step = self._step_region is not None
+        with nullcontext() if in_step else self.manager.lock:
+            self._update_state_after_alloc(request, blocks, num_external_tokens)
+
+    def _update_state_after_alloc(
+        self, request: Request, blocks: KVCacheBlocks, num_external_tokens: int
+    ):
         req_status = self._req_status[request.request_id]
         num_locally_computed_tokens = req_status.num_locally_computed_tokens
         if num_external_tokens == 0:
@@ -1266,14 +1284,11 @@ class OffloadingConnectorScheduler:
                 )
             # Core dropped the external hit after the connector committed it.
             # Release whatever the commit took; a no-op if nothing was.
-            self._acquire_step()
-            self.manager.commit_hits((), req_status.make_req_context())
-            req_status.load_sources = {}
+            self._release_plan(req_status)
             return
 
         # prepare_load() below pins keys that get_num_new_matched_tokens()
         # already saw as HIT, so both must sit inside the same region.
-        self._acquire_step()
 
         sync_load = request.request_id in self._current_batch_sync_loads
 

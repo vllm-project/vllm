@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import asyncio
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from vllm.config import KVTransferConfig
@@ -51,6 +51,10 @@ class SendBlockMeta:
     need_send: int = 0
     sent: int = 0
     sending: int = 0
+    # Set when the prefiller drops the transfer, so a connector whose peer
+    # waits for these blocks stops waiting instead of running into its own
+    # timeout.
+    aborted: asyncio.Event = field(default_factory=asyncio.Event)
     kv_checksums: bytes | None = None
 
 
