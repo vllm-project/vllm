@@ -91,6 +91,51 @@ def test_covariance_policy_disperses_coactivated_experts_and_gates_churn():
     # Re-running on the already-dispersed layout produces zero churn.
     assert torch.equal(policy.rebalance_experts(stats, new_p2l), new_p2l)
 
+    # Physical token-payback gate skips low-traffic intervals and admits
+    # high-traffic intervals; load_duplication scales expected load by TP size.
+    low_stats = CovarianceEplbStats(
+        global_expert_load_window=load_sum,
+        expert_load_gram=load_gram,
+        active_steps=act_steps,
+        num_replicas=E,
+        num_groups=1,
+        num_nodes=1,
+        num_gpus=R,
+        step_interval=10,
+        load_duplication=1,
+    )
+    assert torch.equal(policy.rebalance_experts(low_stats, old_p2l), old_p2l)
+
+    high_stats = CovarianceEplbStats(
+        global_expert_load_window=load_sum,
+        expert_load_gram=load_gram,
+        active_steps=act_steps,
+        num_replicas=E,
+        num_groups=1,
+        num_nodes=1,
+        num_gpus=R,
+        step_interval=2000,
+        load_duplication=1,
+    )
+    high_p2l = policy.rebalance_experts(high_stats, old_p2l)
+    assert torch.equal(high_p2l, new_p2l)
+
+    dup_stats = CovarianceEplbStats(
+        global_expert_load_window=load_sum,
+        expert_load_gram=load_gram,
+        active_steps=act_steps,
+        num_replicas=E,
+        num_groups=1,
+        num_nodes=1,
+        num_gpus=R,
+        step_interval=2000,
+        load_duplication=8,
+    )
+    assert torch.equal(policy.rebalance_experts(dup_stats, old_p2l), old_p2l)
+
+    # Stateless A/B/A check: calling on another window leaves no hidden state.
+    assert torch.equal(policy.rebalance_experts(high_stats, old_p2l), high_p2l)
+
     # Redundant-replica (kK > 0) and multi-node configurations fall back cleanly.
     for num_replicas, num_nodes in ((E + R, 1), (E, 2)):
         fb_stats = CovarianceEplbStats(
