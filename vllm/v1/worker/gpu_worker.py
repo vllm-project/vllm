@@ -1336,15 +1336,10 @@ class Worker(WorkerBase):
         )
 
     def _maybe_cap_torch_memory(self) -> None:
-        """Cap torch's caching allocator beside a KV cache that is not
-        extensible, as `measure_kv_cache_blocks` does beside an extensible one.
-
-        Without the cap (a connector registering the KV cache on ROCm,
-        kv_cache_memory_bytes, ...), serving steps larger or more varied than
-        the profiled ones grow torch's cache until the device is full, and
-        allocations outside it fail, such as the kernel scratch ROCr maps when a
-        kernel first needs it.
-        """
+        """Cap torch's caching allocator beside a non-extensible KV cache, as
+        `measure_kv_cache_blocks` does beside an extensible one, so serving
+        steps larger than the profiled ones cannot fill the device and starve
+        allocations outside torch (e.g. ROCr kernel scratch)."""
         # Sleep mode frees memory torch still counts as reserved, so a cap
         # would keep colocated code from using it. cudaMallocAsync checks the
         # fraction against live allocations, not against what it reserves.
@@ -1355,7 +1350,9 @@ class Worker(WorkerBase):
         ):
             return
         # The fraction applies to the whole process: stay within one the host
-        # process set, and restore it at shutdown.
+        # process set, and restore it at shutdown. Elastic EP re-warms on every
+        # scale event: lift our cap first, so the fraction read is the host's.
+        self._restore_torch_memory_fraction()
         self._prior_torch_memory_fraction = torch.cuda.get_per_process_memory_fraction(
             self.device
         )

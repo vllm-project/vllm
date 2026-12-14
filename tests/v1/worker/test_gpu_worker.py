@@ -1053,17 +1053,19 @@ GiB = GiB_bytes
 
 
 @pytest.mark.parametrize(
-    ("free", "prior_fraction", "limit", "empty_cache_calls"),
+    ("free", "prior_fraction", "limit", "rewarm_limit", "empty_cache_calls"),
     [
-        # Within the fraction the host process set.
-        (6 * GiB, 0.05, 5 * GiB, 0),
+        # Within the fraction the host process set, also when re-warmed.
+        (6 * GiB, 0.05, 5 * GiB, 5 * GiB, 0),
         # Short of the memory kept free: torch hands back 3 GiB of cached
         # segments first, then may hold 1 GiB plus the 3.25 GiB free, less
         # 1 GiB for multimodal IPC and the reserve for allocations outside it.
+        # Re-warmed with 2 GiB more free, the cap grows past the first one.
         (
             GiB // 4,
             1.0,
             3 * GiB + GiB // 4 - extensible_kv_cache.KV_CACHE_NON_TORCH_RESERVE_BYTES,
+            5 * GiB + GiB // 4 - extensible_kv_cache.KV_CACHE_NON_TORCH_RESERVE_BYTES,
             1,
         ),
     ],
@@ -1073,13 +1075,15 @@ def test_fixed_kv_cache_caps_torch_memory(
     free: int,
     prior_fraction: float,
     limit: int,
+    rewarm_limit: int,
     empty_cache_calls: int,
 ):
     """Without the extensible KV cache, warmup caps torch's caching allocator,
     taking the multimodal IPC reservation from the config (elastic EP scale-up
-    skips profiling); shutdown restores the fraction the cap replaced."""
+    skips profiling). An elastic EP re-warm caps it again against the host's
+    fraction, not the first cap; shutdown restores the host's fraction."""
     device = SimpleNamespace(free=free, reserved=4 * GiB, empty_cache_calls=0)
-    fractions: list[float] = []
+    fractions: list[float] = [prior_fraction]
 
     def empty_cache():
         device.empty_cache_calls += 1
@@ -1101,7 +1105,7 @@ def test_fixed_kv_cache_caps_torch_memory(
     )
     monkeypatch.setattr(torch.cuda.memory, "get_allocator_backend", lambda: "native")
     monkeypatch.setattr(
-        torch.cuda, "get_per_process_memory_fraction", lambda device: prior_fraction
+        torch.cuda, "get_per_process_memory_fraction", lambda device: fractions[-1]
     )
     monkeypatch.setattr(
         torch.cuda,
@@ -1125,9 +1129,21 @@ def test_fixed_kv_cache_caps_torch_memory(
     assert worker._torch_memory_limit == limit
     assert device.empty_cache_calls == empty_cache_calls
 
+    device.free += 2 * GiB
+    worker._maybe_cap_torch_memory()
+
+    assert worker._torch_memory_limit == rewarm_limit
+
     worker._restore_torch_memory_fraction()
 
-    assert fractions == [limit / (100 * GiB), prior_fraction]
+    # The re-warm lifts the first cap before capping again.
+    assert fractions == [
+        prior_fraction,
+        limit / (100 * GiB),
+        prior_fraction,
+        rewarm_limit / (100 * GiB),
+        prior_fraction,
+    ]
     assert worker._torch_memory_limit is None
 
 
