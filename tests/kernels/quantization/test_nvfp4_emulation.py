@@ -1058,6 +1058,7 @@ def test_rdna35_nvfp4_dot_crossover_tracks_grid_size():
 def test_rdna3_nvfp4_schedules():
     from vllm.model_executor.kernels.linear.nvfp4.rdna3.config import (
         NvFp4GemmConfig,
+        NvFp4RowSplitConfig,
         Schedule,
         select_config,
         select_schedule,
@@ -1071,6 +1072,41 @@ def test_rdna3_nvfp4_schedules():
     for k in (4096, 8448, 12288):
         config = select(24, 768, k, cu=20, is_rdna35=True).config
         assert isinstance(config, NvFp4GemmConfig) and config.workgroup_split_k == 4
+
+    for m, rows in [(17, 32), (41, 48), (64, 64), (80, 96)]:
+        config = select(m, 4096, 8192, cu=20, is_rdna35=True).config
+        assert isinstance(config, NvFp4GemmConfig)
+        assert config.group_tile_m == rows and config.packed_stage_offset
+
+    for m, n, local, global_k in [(32, 10240, 2, 1), (48, 512, 4, 1), (96, 512, 1, 4)]:
+        config = select(m, n, 8192, cu=20, is_rdna35=True).config
+        assert isinstance(config, NvFp4GemmConfig)
+        assert (config.workgroup_split_k, config.split_k) == (local, global_k)
+
+    for cu, n, rows, splits in [(20, 704, 16, 1), (20, 768, 48, 4), (24, 768, 16, 1)]:
+        config = select(41, n, 8192, cu=cu, is_rdna35=True).config
+        assert isinstance(config, NvFp4GemmConfig)
+        assert (config.group_tile_m, config.split_k) == (rows, splits)
+
+    for m, k, paired in [
+        (48, 14336, True),
+        (64, 14336, True),
+        (65, 12288, False),
+        (96, 14336, False),
+        (96, 16384, True),
+        (96, 17408, True),
+        (96, 24576, True),
+    ]:
+        config = select(m, 4096, k, cu=20, is_rdna35=True).config
+        assert isinstance(config, NvFp4GemmConfig)
+        assert config.paired_weight_loads is paired
+
+    tail = select(257, 6144, 4096, cu=20, is_rdna35=True).config
+    assert isinstance(tail, NvFp4RowSplitConfig) and tail.split_row == 256
+    for m in (256, 273, 513):
+        assert isinstance(
+            select(m, 6144, 4096, cu=20, is_rdna35=True).config, NvFp4GemmConfig
+        )
 
     assert select(8192, 576, 7168) == Schedule(None, 512, True)
     assert select(8192, 5120, 2048) == Schedule(None)
@@ -1113,6 +1149,42 @@ def test_rdna3_nvfp4_schedules():
             8448,
             24,
             id="rdna35-narrow-prefill",
+        ),
+        pytest.param(
+            "compressed-tensors",
+            True,
+            torch.bfloat16,
+            768,
+            8192,
+            40,
+            id="rdna35-narrow-global-split",
+        ),
+        pytest.param(
+            "compressed-tensors",
+            True,
+            torch.bfloat16,
+            2560,
+            2048,
+            40,
+            id="rdna35-three-fragment-tile",
+        ),
+        pytest.param(
+            "compressed-tensors",
+            True,
+            torch.bfloat16,
+            2560,
+            2048,
+            88,
+            id="rdna35-six-fragment-tile",
+        ),
+        pytest.param(
+            "compressed-tensors",
+            True,
+            torch.bfloat16,
+            4096,
+            14336,
+            88,
+            id="rdna35-deep-k-single-loads",
         ),
         pytest.param(
             "compressed-tensors",

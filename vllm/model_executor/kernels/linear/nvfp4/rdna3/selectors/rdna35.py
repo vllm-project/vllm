@@ -162,9 +162,66 @@ def select_config(
     return config
 
 
+def _select_short_prefill(
+    m: int, n: int, k: int, num_cu: int
+) -> NvFp4GemmConfig | None:
+    if n % 64 or k < 2048 or k % 128:
+        return None
+
+    # Reuse decoded weights across one row tile. Narrow grids need K splits
+    # to keep enough workgroups in flight.
+    if 20 * num_cu <= n <= 64 * num_cu and m > 48 and 4096 <= k <= 12288:
+        rows = cdiv(m, 32) * 32
+        columns, waves_m, waves_n = 32, rows // 32, 1
+        split, local_split = 4, 1
+    elif n >= 128 * num_cu and m <= 96:
+        # The standard 64-row tile is faster at these strides and grid sizes.
+        if 32 < m <= 48 and k % 16384 == 0:
+            return None
+        if 48 < m <= 64 and (n > 448 * num_cu or k >= 16384):
+            return None
+
+        # Three fragments per wave avoid padding 48 and 96 rows.
+        rows = cdiv(m, 16) * 16 if m <= 64 else 96
+        waves_m = 1 if rows <= 48 else 2
+        split, local_split = 1, 1
+        if rows == 32 and n > 448 * num_cu:
+            columns, waves_n, local_split = 16, 1, 2
+        elif rows == 96 and k >= 24576:
+            columns, waves_n = 64, 2
+        else:
+            columns, waves_n = 32, 2 if rows <= 48 else 1
+    else:
+        return None
+    # On gfx1151 the six-fragment 96x32 tile spills at deep K strides.
+    # Single loads reduce scratch while retaining the same wave layout.
+    single_loads = (
+        rows == 96
+        and waves_m == 2
+        and columns == 32
+        and k >= 10240
+        and k % 1024 == 0
+        and k % 8192 >= 2048
+    )
+    return NvFp4GemmConfig(
+        group_tile_m=rows,
+        group_tile_n=columns,
+        waves_per_group_m=waves_m,
+        waves_per_group_n=waves_n,
+        split_k=split,
+        workgroup_split_k=local_split,
+        palette_in_lds=True,
+        paired_weight_loads=not single_loads,
+        packed_stage_offset=True,
+    )
+
+
 def _select_small_m_config(
     m: int, n: int, k: int, num_cu: int
 ) -> NvFp4GemmConfig | None:
+    if 16 < m <= 128 and n > 16 * num_cu:
+        return _select_short_prefill(m, n, k, num_cu)
+
     tiny = n <= 8 * num_cu
     short_projection = tiny and k <= 5632
     split_k_in_workgroup = (
@@ -316,10 +373,16 @@ def _select_narrow_prefill(
     m: int, n: int, k: int, num_cu: int
 ) -> NvFp4GemmConfig | None:
     if (
-        28 * num_cu <= n <= 60 * num_cu
+        16 * num_cu < n <= 60 * num_cu
         and n % 16 == 0
         and k % 256 == 0
-        and (6144 <= k <= 7936 or (16 < m <= 32 and n % 64 == 0 and 4096 <= k <= 12288))
+        and (
+            n >= 28 * num_cu
+            and 6144 <= k <= 7936
+            or 16 < m <= 48
+            and n % 64 == 0
+            and 4096 <= k <= 12288
+        )
     ):
         if k % 512 and n <= 48 * num_cu:
             # Dot tiles process a partial final K stage in this band.
@@ -334,6 +397,18 @@ def _select_narrow_prefill(
             workgroup_split_k = 2
             last_split_k_row = 96 if 38 * num_cu <= n <= 42 * num_cu else 64
         if first_split_k_row <= m <= last_split_k_row:
+            # With enough columns, one 48-row tile avoids decoding weights
+            # three times. Split across workgroups to keep partials out of LDS.
+            if 32 < m <= 48 and n >= 36 * num_cu and n % 64 == 0:
+                return NvFp4GemmConfig(
+                    group_tile_m=48,
+                    group_tile_n=16,
+                    waves_per_group_n=1,
+                    split_k=4,
+                    palette_in_lds=True,
+                    paired_weight_loads=True,
+                    packed_stage_offset=True,
+                )
             # Reduce equal K slices within each 16-column tile.
             return NvFp4GemmConfig(
                 group_tile_m=32 if m >= 64 or m % 32 == 0 else 16,
@@ -764,11 +839,11 @@ def _select_gemm_config(
         and 0 < tail_rows <= 16
         and n >= 192 * num_cu
         and n % 64 == 0
-        and k >= 12288
+        and (k >= 12288 or (bf16_aligned and m <= 264 and k >= 2048))
         and k % 64 == 0
     ):
         # Give a short tail its own schedule so it does not add a padded
-        # 128- or 256-row tile to the deep-K prefill GEMM.
+        # 128- or 256-row tile to the prefill GEMM.
         split_row = m - tail_rows
         bulk = select_config(split_row, n, k, num_cu)
         tail = select_config(tail_rows, n, k, num_cu, bf16_aligned=bf16_aligned)
