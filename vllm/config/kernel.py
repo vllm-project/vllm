@@ -157,6 +157,7 @@ InTreeMoEBackend = Literal[
     "hpc",
     "emulation",
     "rdna3",
+    "rdna4",
     "rdna3_int4_int8",
 ]
 # Out-of-tree platforms add names via `Platform.get_moe_backends`.
@@ -499,6 +500,7 @@ class KernelConfig:
       otherwise; auto-selected for `quantization_config.moe.activation`
       `int8_per_group_32`
     - "hpc": Use HPC kernels (FP8 and Hopper only)
+    - "rdna4": Use native HIP MXFP4 MoE with FP8 activations (gfx1200/gfx1201)
     - "emulation": use BF16/FP16 GEMM, dequantizing weights and
                    running QDQ on activations.
     """

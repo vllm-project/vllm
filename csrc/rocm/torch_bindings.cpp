@@ -12,6 +12,25 @@
 // https://github.com/pytorch/pytorch/blob/main/aten/src/ATen/native/README.md#annotations
 
 TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, rocm_ops) {
+#ifdef VLLM_ROCM_RDNA4
+  rocm_ops.def("mxfp4_moe_repack_rdna4(Tensor b_q) -> Tensor");
+  rocm_ops.impl("mxfp4_moe_repack_rdna4", torch::kCUDA,
+                &mxfp4_moe_repack_rdna4);
+  rocm_ops.def("mxfp4_moe_fold_base_rdna4(Tensor b_scales) -> Tensor");
+  rocm_ops.impl("mxfp4_moe_fold_base_rdna4", torch::kCUDA,
+                &mxfp4_moe_fold_base_rdna4);
+  rocm_ops.def(
+      "mxfp4_moe_block_size_rdna4(int num_tokens, int top_k, "
+      "int num_experts) -> int",
+      &mxfp4_moe_block_size_rdna4);
+  rocm_ops.def(
+      "moe_mxfp4_gemm_rdna4(Tensor a_fp8, Tensor a_scale, Tensor! c, "
+      "Tensor b_q, Tensor b_scales, Tensor topk_weights, "
+      "Tensor sorted_token_ids, Tensor expert_ids, "
+      "Tensor num_tokens_post_padded, int top_k, int block_size_m, "
+      "bool mul_topk_weight, Tensor? bias, Tensor b_base) -> ()");
+  rocm_ops.impl("moe_mxfp4_gemm_rdna4", torch::kCUDA, &moe_mxfp4_gemm_rdna4);
+#endif
   // vLLM custom ops for rocm. The skinny GEMMs (LLMM1, wvSplitK*, swmmacGEMM)
   // are registered into this namespace by torch_bindings_stable.cpp.
 

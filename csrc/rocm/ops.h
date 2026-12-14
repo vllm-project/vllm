@@ -2,6 +2,19 @@
 
 #include <torch/all.h>
 
+torch::Tensor mxfp4_moe_repack_rdna4(const torch::Tensor& b_q);
+torch::Tensor mxfp4_moe_fold_base_rdna4(const torch::Tensor& b_scales);
+int64_t mxfp4_moe_block_size_rdna4(int64_t num_tokens, int64_t top_k,
+                                   int64_t num_experts);
+void moe_mxfp4_gemm_rdna4(
+    const torch::Tensor& a_fp8, const torch::Tensor& a_scale, torch::Tensor& c,
+    const torch::Tensor& b_q, const torch::Tensor& b_scales,
+    const torch::Tensor& topk_weights, const torch::Tensor& sorted_token_ids,
+    const torch::Tensor& expert_ids,
+    const torch::Tensor& num_tokens_post_padded, int64_t top_k,
+    int64_t block_size_m, bool mul_topk_weight,
+    const std::optional<torch::Tensor>& bias, const torch::Tensor& b_base);
+
 torch::Tensor mxfp4_w4a8_gemv_rdna3(const at::Tensor& a, const at::Tensor& b_q,
                                     const at::Tensor& b_scale);
 

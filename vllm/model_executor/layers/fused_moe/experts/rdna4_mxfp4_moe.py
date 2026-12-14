@@ -18,8 +18,8 @@ Weights are stored fragment-major ([E, K/32, N, 4] uint32, see
 base ([E, N] uint8) is derived from the scales once per layer.
 
 The checkpoint is weight-only MXFP4 (activation key None); the FP8 activation
-quantization is an implementation detail of this backend, like the dense
-RDNA4 path, so it is routed by the W4A16 scheme.
+quantization is performed inside the experts, so the backend uses the
+weight-only MXFP4 weight-loading contract.
 
 Registered as `Mxfp4MoeBackend.RDNA4_MXFP4` in the oracle and gated on gfx12.
 """
@@ -94,6 +94,26 @@ def _first_set(*values: float | None) -> float:
 class RDNA4Mxfp4Experts(mk.FusedMoEExpertsModular):
     """MXFP4 (W4A8) MoE experts on the native RDNA4 HIP kernels (gfx12 only)."""
 
+    kept_constants = ("w1_base", "w2_base")
+
+    @staticmethod
+    def prepare_mxfp4_weights(
+        layer: torch.nn.Module,
+        w13: torch.Tensor,
+        w2: torch.Tensor,
+        w13_scale: torch.Tensor,
+        w2_scale: torch.Tensor,
+        w13_bias: torch.Tensor | None,
+        w2_bias: torch.Tensor | None,
+        activation_key: QuantKey | None,
+    ) -> mk.Mxfp4MoEWeights:
+        deinterleave = layer.moe_config.activation == MoEActivation.SWIGLUOAI
+        w13, w13_scale = repack_experts_rdna4(w13, w13_scale, deinterleave)
+        w2, w2_scale = repack_experts_rdna4(w2, w2_scale, deinterleave=False)
+        if deinterleave and w13_bias is not None:
+            w13_bias = torch.cat([w13_bias[:, ::2], w13_bias[:, 1::2]], dim=1)
+        return w13, w2, w13_scale, w2_scale, w13_bias, w2_bias
+
     def __init__(
         self,
         moe_config: FusedMoEConfig,
@@ -114,10 +134,10 @@ class RDNA4Mxfp4Experts(mk.FusedMoEExpertsModular):
             alpha=_first_set(quant_config.gemm1_alpha, moe_config.swiglu_alpha, 1.702),
             beta=_first_set(quant_config.gemm1_beta, moe_config.swiglu_beta, 1.0),
         )
-        # Per-column E5M2 fold base, derived from the scales once per layer and
-        # keyed on the scale tensor (one backend instance may serve one layer,
-        # but the quant config can be rebuilt).
-        self._fold_base: dict[int, torch.Tensor] = {}
+        # Fold validation synchronizes with the device, so do it before capture.
+        assert quant_config.w1_scale is not None and quant_config.w2_scale is not None
+        self.w1_base = _rocm_ops().mxfp4_moe_fold_base_rdna4(quant_config.w1_scale)
+        self.w2_base = _rocm_ops().mxfp4_moe_fold_base_rdna4(quant_config.w2_scale)
 
     @staticmethod
     def activation_format() -> mk.FusedMoEActivationFormat:
@@ -129,9 +149,9 @@ class RDNA4Mxfp4Experts(mk.FusedMoEExpertsModular):
 
         if not current_platform.is_rocm():
             return False
-        from vllm.platforms.rocm import on_gfx12x
+        from vllm.platforms.rocm import on_rdna4
 
-        return on_gfx12x()
+        return on_rdna4() and hasattr(_rocm_ops(), "moe_mxfp4_gemm_rdna4")
 
     @staticmethod
     def _supports_no_act_and_mul() -> bool:
@@ -152,6 +172,10 @@ class RDNA4Mxfp4Experts(mk.FusedMoEExpertsModular):
 
     @staticmethod
     def _supports_parallel_config(moe_parallel_config: FusedMoEParallelConfig) -> bool:
+        return not moe_parallel_config.use_ep
+
+    @staticmethod
+    def _supports_expert_bias() -> bool:
         return True
 
     def finalize_weight_and_reduce_impl(self) -> mk.TopKWeightAndReduce:
@@ -190,14 +214,6 @@ class RDNA4Mxfp4Experts(mk.FusedMoEExpertsModular):
         # down GEMM reuses that region.
         scratch = M * topk * (N + max(2 * N, K))
         return ((M, K), (scratch,), (M, K))
-
-    def _base_for(self, scale: torch.Tensor) -> torch.Tensor:
-        key = scale.data_ptr()
-        base = self._fold_base.get(key)
-        if base is None:
-            base = _rocm_ops().mxfp4_moe_fold_base_rdna4(scale)
-            self._fold_base[key] = base
-        return base
 
     @staticmethod
     def _quant_rows(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -245,12 +261,8 @@ class RDNA4Mxfp4Experts(mk.FusedMoEExpertsModular):
         w2_bias = qc.w2_bias
         fused_w1_bias = None if w1_bias is None else w1_bias.to(dtype).contiguous()
         fused_w2_bias = None if w2_bias is None else w2_bias.to(dtype).contiguous()
-        base1 = self._base_for(qc.w1_scale)
-        base2 = self._base_for(qc.w2_scale)
 
-        # gate_up GEMM: per-token FP8 activations, bias fused. The epilogue is
-        # (acc * topk_w) + bias, which is the right order when the router
-        # weight scales the input (bias is not scaled).
+        # Modular prepare already scales the activations when requested.
         a_fp8, a_sc = self._quant_rows(hidden_states)
         rocm.moe_mxfp4_gemm_rdna4(
             a_fp8,
@@ -258,15 +270,15 @@ class RDNA4Mxfp4Experts(mk.FusedMoEExpertsModular):
             w1_out,
             w1,
             qc.w1_scale,
-            topk_w_f32 if apply_router_weight_on_input else empty_tw,
+            empty_tw,
             sti,
             eid,
             ntp,
             top_k,
             block_size_m,
-            apply_router_weight_on_input,
+            False,
             fused_w1_bias,
-            base1,
+            self.w1_base,
         )
 
         if activation == MoEActivation.SWIGLUOAI:
@@ -300,7 +312,7 @@ class RDNA4Mxfp4Experts(mk.FusedMoEExpertsModular):
             block_size_m,
             kernel_weights,
             fused_w2_bias,
-            base2,
+            self.w2_base,
         )
         if not apply_router_weight_on_input and not kernel_weights:
             w2_out.mul_(topk_weights.reshape(-1, 1).to(dtype))
