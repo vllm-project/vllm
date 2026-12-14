@@ -371,12 +371,19 @@ class CPUOffloadingSpec(OffloadingSpec):
         budget = max(budget, 0)
         if registered <= budget:
             return None
-        cpu_bytes = int(self.extra_config["cpu_bytes_to_use"])
+        cpu_bytes = int(self.extra_config.get("cpu_bytes_to_use") or 0)
+        if cpu_bytes:
+            size = f"cpu_bytes_to_use={cpu_bytes / GiB_bytes:.1f} GiB registers"
+            fits = f"{cpu_bytes * budget // registered / GiB_bytes:.1f} GiB fits"
+        else:
+            # Sized by default_num_blocks.
+            blocks = self.num_chunks * self.blocks_per_chunk
+            size = f"{blocks} offloaded blocks register"
+            fits = f"{blocks * budget // registered} blocks fit"
         return (
-            f"cpu_bytes_to_use={cpu_bytes / GiB_bytes:.1f} GiB registers "
-            f"{registered / GiB_bytes:.1f} GiB per host, over the host "
-            f"registration budget of {budget / GiB_bytes:.1f} GiB; about "
-            f"{cpu_bytes * budget // registered / GiB_bytes:.1f} GiB fits (see "
+            f"{size} {registered / GiB_bytes:.1f} GiB per host, over the "
+            f"host registration budget of {budget / GiB_bytes:.1f} GiB; about "
+            f"{fits} (see "
             "https://docs.vllm.ai/en/latest/features/kv_offloading_usage/"
             "#rocm-host-memory-limit)"
         )

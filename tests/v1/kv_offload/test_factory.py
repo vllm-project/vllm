@@ -724,6 +724,40 @@ def test_cpu_spec_rocm_kfd_budget(monkeypatch, tmp_path, replicated, over_limit)
     assert spec.replicated_layout is (replicated and not over_limit)
 
 
+@pytest.mark.parametrize("over_limit", [False, True], ids=["fits", "one-byte-over"])
+def test_cpu_spec_rocm_kfd_budget_with_default_num_blocks(
+    caplog_vllm, monkeypatch, tmp_path, over_limit
+):
+    # Without cpu_bytes_to_use, default_num_blocks sizes both the shared region
+    # and the private buffers that replace it over the limit.
+    world_size = 4
+    _install_rocm(
+        monkeypatch,
+        tmp_path,
+        _PAGE * 16 * world_size + _KFD_WORKER_HEADROOM * world_size - over_limit,
+    )
+    spec = _create_spec(
+        cpu_bytes_to_use=None,
+        default_num_blocks=16,
+        worker_kv_bytes_per_block=_PAGE,
+        world_size=world_size,
+        replicated_layout=True,
+    )
+
+    assert isinstance(spec, CPUOffloadingSpec)
+    assert spec._uses_shared_region() is not over_limit
+    assert spec.num_chunks == 16
+    warnings = [
+        r.getMessage() for r in caplog_vllm.records if r.levelno == logging.WARNING
+    ]
+    if over_limit:
+        (message,) = warnings
+        assert "16 offloaded blocks register" in message
+        assert "about 15 blocks fit" in message
+    else:
+        assert warnings == []
+
+
 def test_cpu_spec_rocm_multi_node_keeps_private_buffers(monkeypatch, tmp_path):
     # Each node has its own limit, so workers on several nodes keep the private
     # buffers even with the limit lifted.
