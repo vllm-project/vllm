@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import math
-from bisect import bisect_right
 from collections.abc import Container, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from enum import IntEnum, StrEnum, unique
@@ -12,7 +11,6 @@ from fractions import Fraction
 from functools import cached_property
 from itertools import product
 from math import prod
-from operator import attrgetter
 from typing import TYPE_CHECKING, NamedTuple, Self
 
 import torch
@@ -1161,12 +1159,6 @@ class KVCachePlacement:
     """Each layer's page, as one region per gapless byte run: one unless the
     layout puts its heads apart (LHBNC, BHLNC). A padded page is one run,
     padding included. Layers sharing another layer's KV cache are absent."""
-
-    def segment_of(self, region: KVCacheRegion) -> KVCacheRegion:
-        """The segment whose block slots hold `region`."""
-        pool_offset = attrgetter("pool", "offset")
-        i = bisect_right(self.segments, pool_offset(region), key=pool_offset)
-        return self.segments[i - 1]
 
 
 def get_kv_cache_placement(

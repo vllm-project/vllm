@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from collections import Counter, defaultdict
+from collections import defaultdict
 from typing import NamedTuple
 
 import torch
@@ -120,21 +120,15 @@ class OffloadingConnectorWorker:
                 )
                 unpadded_page_size_bytes[layer_name] = unpadded // len(regions)
 
-        # Packed layouts (e.g. DSv4) place several layers' pages in each block
-        # slot of a segment. Offload the whole slot as a single transfer region.
+        # Packed layouts (e.g. DSv4) place several layers' pages in the block
+        # slots of the only segment. Offload the whole slot as one transfer region.
         pages = {r for n in tensors_per_block for r in memory.placement.layers[n]}
-        regions_per_segment = Counter(map(memory.placement.segment_of, pages))
-        packed_segment = next(
-            (segment for segment, count in regions_per_segment.items() if count > 1),
-            None,
-        )
-        if (
-            packed_segment is not None
-            and kv_cache_config.hisparse_host_num_blocks is None
-        ):
-            stride = packed_segment.block_stride
+        segments = memory.placement.segments
+        if len(segments) == 1 and len(pages) > 1:
+            (segment,) = segments
+            stride = segment.block_stride
             packed = memory.region_view(
-                packed_segment, kv_cache_config.pool_num_blocks(packed_segment.pool)
+                segment, kv_cache_config.pool_num_blocks(segment.pool)
             )
             self._init_worker(
                 CanonicalKVCaches(

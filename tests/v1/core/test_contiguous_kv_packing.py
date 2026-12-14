@@ -318,10 +318,14 @@ def test_placement_covers_exactly_what_the_views_address(groups, layout, num_blo
             assert min(held) == min(viewed) and viewed <= held
             assert len(held) == pages[name]
         for region in regions:
-            segment = placement.segment_of(region)
-            assert (
-                region.offset + region.length <= segment.offset + segment.block_stride
-            )
+            slots = [
+                s
+                for s in placement.segments
+                if (s.pool, s.block_stride) == (region.pool, region.block_stride)
+                and s.offset <= region.offset
+                and region.offset + region.length <= s.offset + s.block_stride
+            ]
+            assert len(slots) == 1
     # Segments are disjoint runs of whole block slots.
     end = 0
     for segment in placement.segments:
