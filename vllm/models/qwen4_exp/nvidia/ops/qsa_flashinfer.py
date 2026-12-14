@@ -107,8 +107,11 @@ def _zero_partial_tail_kernel(
     ROW: tl.constexpr,
     ROW_BLOCK: tl.constexpr,
     KV_BLOCK: tl.constexpr,
+    launch_pdl: tl.constexpr = False,
 ):
     req = tl.program_id(0)
+    if launch_pdl:
+        tl.extra.cuda.gdc_wait()
     seq_len = tl.load(seq_lens_ptr + req).to(tl.int64)
     block_end = (seq_len + KV_BLOCK - 1) // KV_BLOCK * KV_BLOCK
     cols = tl.arange(0, ROW_BLOCK)
@@ -123,6 +126,8 @@ def _zero_partial_tail_kernel(
                     tl.zeros([ROW_BLOCK], dtype=kv_cache_ptr.dtype.element_ty),
                     mask=cols < ROW,
                 )
+    if launch_pdl:
+        tl.extra.cuda.gdc_launch_dependents()
 
 
 @triton.jit

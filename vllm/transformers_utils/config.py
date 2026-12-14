@@ -185,6 +185,7 @@ _CONFIG_REGISTRY: dict[str, type[PreTrainedConfig]] = LazyConfigDict(
     bailing_moe_v3_vl="BailingMoeV3VLConfig",
     beam="BeamConfig",
     chatglm="ChatGLMConfig",
+    cohere_asr_v2="CohereAsrV2Config",
     ultravbert="ColUltraVBertConfig",
     colqwen3="ColQwen3Config",
     ops_colqwen3="OpsColQwen3Config",
@@ -444,6 +445,18 @@ class HFConfigParser(ConfigParserBase):
             }
             kwargs.setdefault("name_or_path", str(model))
             config = Gemma4TextConfig.from_dict(config_dict, **kwargs)
+        elif model_type == "qwen4_moe":
+            from transformers import Qwen4ExpConfig
+
+            # Temporary adapter until Transformers supports qwen4_moe configs.
+            for section in ("text", "vision"):
+                if f"{section}_config" in config_dict:
+                    config_dict[f"{section}_config"]["model_type"] = (
+                        f"qwen4_exp_{section}"
+                    )
+            config_dict["model_type"] = "qwen4_exp"
+            kwargs.setdefault("name_or_path", str(model))
+            config = Qwen4ExpConfig.from_dict(config_dict, **kwargs)
         elif model_type in _THINKER_MODEL_TYPES and "thinker_config" in config_dict:
             thinker_config = config_dict.pop("thinker_config")
             kwargs.setdefault("name_or_path", str(model))
