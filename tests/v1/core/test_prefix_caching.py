@@ -7966,6 +7966,49 @@ def test_reserved_blocks_keep_a_new_request_in_whole_slabs(reserved_blocks):
         assert manager.slab_pool.get_num_free_slabs() == 1
 
 
+def test_lookup_shortens_a_hit_the_pool_cannot_hold():
+    """A hit spread over more slabs than the pool has falls back to the longest
+    hit the request can start from: a cached block holds its whole slab while a
+    recomputed one shares a slab with the request's other blocks."""
+    spec = AttentionSpec(
+        block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32
+    )
+    config = KVCacheConfig(
+        num_blocks=6,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            new_kv_cache_group([f"layer{k}"], spec, blocks_per_slab=k) for k in (4, 1)
+        ],
+    )
+    manager = make_kv_cache_manager(
+        config, max_model_len=256, enable_caching=True, hash_block_size=16
+    )
+    prompt = list(range(3 * 16 + 1))
+    warm = make_request("warm", prompt, 16, sha256)
+    # Cache two prompt blocks per group, each block in its own slab.
+    for group_id, m in enumerate(manager.coordinator.single_type_managers):
+        pool = m.block_pool
+        blocks = [pool._claim_slab(1)[0] for _ in range(2)]
+        pool.cache_full_blocks(warm, blocks, 0, 2, 16, group_id)
+        pool.free_blocks(blocks)
+    assert manager.get_num_free_slabs() == 5
+
+    # Both hit blocks take 6 slabs: 2 + 2 hit slabs and 2 for the rest.
+    request = make_request("request", prompt, 16, sha256)
+    longest, num_longest, _ = manager.coordinator.find_longest_cache_hit(
+        request.block_hashes, len(prompt) - 1
+    )
+    assert num_longest == 2 * 16
+    blocks = manager.create_kv_cache_blocks(longest)
+    assert manager.allocate_slots(request, len(prompt) - 32, 32, blocks) is None
+
+    # One hit block takes 5: 1 + 1 hit slabs and 3 for the rest.
+    blocks, num_hits, _ = manager.get_computed_blocks(request)
+    assert num_hits == 16
+    assert manager.allocate_slots(request, len(prompt) - 16, 16, blocks)
+    assert manager.get_num_free_slabs() == 0
+
+
 def test_full_sequence_estimate_counts_free_blocks_of_reopened_slabs():
     """The blocks hits leave free in the slabs they reopen count toward the step,
     so a request that fits the whole pool is admitted."""

@@ -320,6 +320,70 @@ class KVCacheCoordinator(ABC):
         }
         return plan.num_slabs(extra=extra)
 
+    def fits_alone(
+        self,
+        request: Request,
+        hits: tuple[Sequence[KVCacheBlock], ...],
+        num_hit_tokens: int,
+    ) -> bool:
+        """Whether the request could hold its whole sequence from these hits
+        with the pool to itself. A cached block holds its whole slab, so a hit
+        spread over many slabs can take more than recomputing it."""
+        if self.defers_hit(hits):
+            # The hit waits a step for its blocks rather than being shortened.
+            return True
+        counts: dict[str, Any] = {
+            "total_computed_tokens": num_hit_tokens,
+            "num_local_computed_tokens": num_hit_tokens,
+            "num_tokens_main_model": request.num_tokens,
+            "num_tokens": request.num_tokens,
+        }
+        groups = []
+        for m in self.device_managers:
+            kept = m.keep_hits(
+                request.request_id, hits[m.kv_cache_group_id], num_hit_tokens
+            )
+            num_blocks = m.get_num_blocks_to_reserve(request, kept, **counts)
+            groups.append(GroupStep(m, kept, num_blocks, None, 0, set()))
+        plan = StepPlan(request, hits, counts, groups)
+        # Slab 0 holds the null blocks.
+        num_slabs = len(self.slab_pool.slabs) - 1
+        # Most hits fit even with a slab per hit block.
+        if sum(len(g.hits) for g in groups) + plan.num_slabs() <= num_slabs:
+            return True
+        for g in groups:
+            k = g.manager.block_pool.blocks_per_slab
+            hit_ids = {block.block_id for block in g.hits if not block.is_null}
+            g.reopened_slabs = {i // k for i in hit_ids}
+            g.num_free_blocks = k * len(g.reopened_slabs) - len(hit_ids)
+        return plan.num_slabs() <= num_slabs
+
+    def find_cache_hit(
+        self, request: Request, max_cache_hit_length: int
+    ) -> tuple[tuple[list[KVCacheBlock], ...], int, int]:
+        """The longest cache hit the request could start from with the pool to
+        itself, or the longest hit if none, not even recomputing, could."""
+
+        def find(max_length: int) -> tuple[tuple[list[KVCacheBlock], ...], int, int]:
+            return self.find_longest_cache_hit(
+                request.block_hashes, max_length, request.num_tokens
+            )
+
+        hit = find(max_cache_hit_length)
+        if not hit[1] or self.fits_alone(request, *hit[:2]):
+            return hit
+        # The slabs a hit holds grow with its length: bisect for the longest
+        # hit that fits.
+        lo, hi = 0, hit[1] - 1
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            probe = find(mid)
+            if self.fits_alone(request, *probe[:2]):
+                hit, lo = probe, mid + 1
+            else:
+                hi = probe[1] - 1
+        return hit
+
     def allocate(
         self, plan: StepPlan, keep_free: int, reserved: Mapping[int, int]
     ) -> list[BlockSelection] | None:

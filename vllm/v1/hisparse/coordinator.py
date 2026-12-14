@@ -1210,6 +1210,16 @@ class HiSparseKVCacheCoordinator(KVCacheCoordinator):
 
     hisparse: HiSparseCoordinator
 
+    def fits_alone(
+        self,
+        request: Request,
+        hits: tuple[Sequence[KVCacheBlock], ...],
+        num_hit_tokens: int,
+    ) -> bool:
+        # Pages released to the host free their device slabs, so the device
+        # never has to hold the whole sequence.
+        return True
+
     def get_remaining_blocks(
         self, request: Request, num_tokens: int, main_end: int
     ) -> Counter[int]:
