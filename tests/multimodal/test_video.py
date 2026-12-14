@@ -2550,3 +2550,70 @@ def test_clef_omni_backend_samples_reference_frames(tmp_path):
     assert metadata["do_sample_frames"] is False
     for frame, idx in zip(frames, [0, 15, 30, 45]):
         assert abs(round(float(np.asarray(frame).mean())) - idx) <= 1
+
+
+def test_dynamic_video_backend_prepare_source_estimates_missing_metadata():
+    # Missing fps with known duration: estimate fps = total_frames_num / duration.
+    prepared = DynamicVideoBackend._prepare_source(
+        VideoSourceMetadata(total_frames_num=100, original_fps=0.0, duration=10.0)
+    )
+    assert prepared == VideoSourceMetadata(
+        total_frames_num=100, original_fps=10.0, duration=10.0
+    )
+
+    # Missing duration with known fps: preserve existing duration estimation.
+    prepared = DynamicVideoBackend._prepare_source(
+        VideoSourceMetadata(total_frames_num=100, original_fps=10.0, duration=0.0)
+    )
+    assert prepared == VideoSourceMetadata(
+        total_frames_num=100, original_fps=10.0, duration=11
+    )
+
+    # Both known: unchanged.
+    source = VideoSourceMetadata(total_frames_num=100, original_fps=25.0, duration=4.0)
+    assert DynamicVideoBackend._prepare_source(source) == source
+
+    # Both missing: stays zero without dividing by zero.
+    prepared = DynamicVideoBackend._prepare_source(
+        VideoSourceMetadata(total_frames_num=100, original_fps=0.0, duration=0.0)
+    )
+    assert prepared == VideoSourceMetadata(
+        total_frames_num=100, original_fps=0.0, duration=0
+    )
+
+
+@pytest.mark.parametrize(
+    ("total_frames", "duration", "fps", "max_duration", "expected_len"),
+    [
+        pytest.param(100, 10.0, 2, 300, 20, id="short-video"),
+        pytest.param(6000, 600.0, 2, 300, 600, id="long-video"),
+    ],
+)
+def test_dynamic_video_backend_zero_fps_with_known_duration(
+    total_frames: int,
+    duration: float,
+    fps: int,
+    max_duration: int,
+    expected_len: int,
+):
+    target = VideoTargetMetadata(num_frames=-1, fps=fps, max_duration=max_duration)
+    zero_fps_source = VideoSourceMetadata(
+        total_frames_num=total_frames, original_fps=0.0, duration=duration
+    )
+    known_fps_source = VideoSourceMetadata(
+        total_frames_num=total_frames,
+        original_fps=total_frames / duration,
+        duration=duration,
+    )
+
+    indices = DynamicVideoBackend.compute_frames_index_to_sample(
+        zero_fps_source, target
+    )
+    expected = DynamicVideoBackend.compute_frames_index_to_sample(
+        known_fps_source, target
+    )
+
+    assert indices == expected
+    assert len(indices) == expected_len
+    assert indices[0] == 0
+    assert indices[-1] > 0

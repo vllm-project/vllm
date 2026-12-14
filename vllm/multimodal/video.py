@@ -712,18 +712,20 @@ class DynamicVideoBackend(VideoBackend):
 
     @classmethod
     def _prepare_source(cls, source: VideoSourceMetadata) -> VideoSourceMetadata:
-        # Estimate duration from frame count and fps when the container
-        # does not report it (common for WebM/streaming inputs).
-        if source.duration:
+        # Estimate missing duration or fps from the other and frame count
+        # (common for WebM/streaming inputs where containers omit one of them).
+        duration = source.duration
+        original_fps = source.original_fps
+        if duration > 0 and original_fps > 0:
             return source
-        if source.original_fps > 0:
+        if duration > 0:
+            original_fps = source.total_frames_num / duration
+        elif original_fps > 0:
             max_frame_idx = source.total_frames_num - 1
-            duration = round(max_frame_idx / source.original_fps) + 1
+            duration = round(max_frame_idx / original_fps) + 1
         else:
             duration = 0
-        return VideoSourceMetadata(
-            source.total_frames_num, source.original_fps, duration
-        )
+        return VideoSourceMetadata(source.total_frames_num, original_fps, duration)
 
     @classmethod
     def compute_frames_index_to_sample(
@@ -732,6 +734,7 @@ class DynamicVideoBackend(VideoBackend):
         target: VideoTargetMetadata,
         **kwargs,
     ) -> list[int]:
+        source = cls._prepare_source(source)
         total_frames_num = source.total_frames_num
         duration = source.duration
         original_fps = source.original_fps
