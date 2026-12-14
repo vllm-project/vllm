@@ -27,7 +27,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
     _TransferMetricName,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.state import (
+    CommittedLoadPlan,
     GroupOffloadConfig,
+    LoadPlanInputs,
     RequestGroupState,
     RequestOffloadState,
     SchedulerOffloadConfig,
@@ -1017,7 +1019,6 @@ class OffloadingConnectorScheduler:
         req_status.num_locally_computed_tokens = num_computed_tokens
 
         num_hit_tokens: int | None
-        probe = _LookupProbe()
         if (
             request.skip_reading_external_kv
             or req_status.load_failed
@@ -1030,9 +1031,9 @@ class OffloadingConnectorScheduler:
             num_hit_tokens = 0
         else:
             lookup_start = time.monotonic()
-            num_hit_tokens = self._lookup(req_status, max_num_new_tokens, probe=probe)
-            if num_hit_tokens:
-                num_hit_tokens = self._commit_load(req_status, num_hit_tokens, probe)
+            num_hit_tokens = self._plan_load(
+                req_status, num_computed_tokens, max_num_new_tokens
+            )
             self._connector_stats.observe_histogram(
                 _ConnectorMetricName.LOOKUP_SYNC_DELAY,
                 time.monotonic() - lookup_start,
@@ -1056,13 +1057,66 @@ class OffloadingConnectorScheduler:
         if req_status.load_sources:
             self.manager.commit_hits((), req_status.make_req_context())
             req_status.load_sources = {}
+        req_status.committed_plan = None
         req_status.partial_tail_boundary = None
+
+    def _plan_load(
+        self,
+        req_status: RequestOffloadState,
+        num_computed_tokens: int,
+        max_num_new_tokens: int | None,
+    ) -> int | None:
+        """Commit the committed plan again while its inputs hold; otherwise
+        walk and commit a new one.
+
+        Returns the hit count once the committed set is readable, None while
+        pending, and 0 if nothing can be committed.
+        """
+        inputs = req_status.load_plan_inputs(num_computed_tokens, max_num_new_tokens)
+        plan = req_status.committed_plan
+        if plan is not None:
+            if plan.inputs == inputs:
+                num_hit_tokens = self._recommit_plan(req_status, plan)
+                if num_hit_tokens != 0:
+                    return num_hit_tokens
+            else:
+                # The local prefix grew, a cap moved, or the request changed.
+                self._release_plan(req_status)
+        probe = _LookupProbe()
+        num_hit_tokens = self._lookup(req_status, max_num_new_tokens, probe=probe)
+        if num_hit_tokens:
+            num_hit_tokens = self._commit_load(
+                req_status, num_hit_tokens, probe, inputs
+            )
+        return num_hit_tokens
+
+    def _recommit_plan(
+        self, req_status: RequestOffloadState, plan: CommittedLoadPlan
+    ) -> int | None:
+        """Commit a waiting plan's keys again, without re-walking them.
+
+        Returns the plan's hit count once its keys are readable, None while
+        pending, and 0 if the commit is refused.
+        """
+        if self._chunks_being_loaded and not self._chunks_being_loaded.isdisjoint(
+            plan.keys
+        ):
+            # Another request is loading some of these chunks; wait for it.
+            return None
+        committed = self.manager.commit_hits(plan.keys, req_status.make_req_context())
+        if committed is None:
+            req_status.committed_plan = None
+            req_status.load_sources = {}
+            return 0
+        req_status.load_sources = dict(committed.sources)
+        return plan.num_hit_tokens if committed.readable else None
 
     def _commit_load(
         self,
         req_status: RequestOffloadState,
         num_hit_tokens: int,
         probe: _LookupProbe,
+        inputs: LoadPlanInputs,
     ) -> int | None:
         """Commit the keys the load will read.
 
@@ -1076,8 +1130,8 @@ class OffloadingConnectorScheduler:
             return 0
 
         # Commit to the keys this load reads; None means they cannot all be served.
-        sources = self.manager.commit_hits(keys, req_status.make_req_context())
-        if sources is None:
+        committed = self.manager.commit_hits(keys, req_status.make_req_context())
+        if committed is None:
             logger.debug(
                 "Offloading manager refused to commit %d keys for %s; "
                 "recomputing instead of waiting",
@@ -1089,11 +1143,14 @@ class OffloadingConnectorScheduler:
             self._pin_junction_for_recompute(req_status)
             return 0
 
-        req_status.load_sources = dict(sources)
+        req_status.load_sources = dict(committed.sources)
+        req_status.committed_plan = CommittedLoadPlan(
+            tuple(keys), num_hit_tokens, inputs
+        )
         # The walk just looked up every committed key; one it saw pending is
-        # still pending, so wait and walk again next step.
+        # still pending, so wait and commit the plan again next step.
         unreadable = [key for key in keys if key not in probe.readable_keys]
-        if unreadable:
+        if unreadable or not committed.readable:
             logger.debug(
                 "Offloading manager committed %d keys for %s with %d unreadable; "
                 "deferring until the committed set is readable",
@@ -1382,6 +1439,7 @@ class OffloadingConnectorScheduler:
         src_spec = self.manager.prepare_load(
             keys_to_load, req_status.make_req_context()
         )
+        req_status.committed_plan = None
         dst_spec = GPULoadStoreSpec(
             dst_block_ids, group_sizes=group_sizes, block_indices=block_indices
         )
@@ -2063,6 +2121,7 @@ class OffloadingConnectorScheduler:
         for req_id, status in self._req_status.items():
             status.transfer_jobs.clear()
             status.partial_tail_boundary = None
+            status.committed_plan = None
             # The ON_COMPUTE store handler restarts from chunk 0 below.
             # Sliding-window blocks before its progress may have been freed and
             # reused without being zeroed, so take the scheduler's ids.

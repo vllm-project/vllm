@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import math
 from collections import OrderedDict
-from collections.abc import Collection, Iterable, Mapping, Sequence
+from collections.abc import Collection, Iterable, Sequence
 from dataclasses import dataclass, field, replace
 from time import monotonic
 
@@ -13,6 +13,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
 )
 from vllm.logger import init_logger
 from vllm.v1.kv_offload.base import (
+    CommittedHits,
     ConfigInfoMapping,
     LoadStoreSpec,
     LookupResult,
@@ -338,13 +339,15 @@ class CPUOffloadingManager(OffloadingManager):
     @override
     def commit_hits(
         self, keys: Collection[OffloadKey], req_context: ReqContext
-    ) -> Mapping[OffloadKey, CacheHitSource] | None:
+    ) -> CommittedHits | None:
         # No pins yet: a present key is committable, even while still pending.
-        if not keys or any(
-            self.lookup(key, req_context) is LookupResult.MISS for key in keys
-        ):
+        results = [self.lookup(key, req_context) for key in keys]
+        if not keys or LookupResult.MISS in results:
             return None
-        return dict.fromkeys(keys, CacheHitSource.HOST)
+        return CommittedHits(
+            dict.fromkeys(keys, CacheHitSource.HOST),
+            readable=all(result is LookupResult.HIT for result in results),
+        )
 
     @override
     def prepare_load(

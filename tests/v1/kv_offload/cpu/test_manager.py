@@ -395,11 +395,25 @@ def test_commit_hits_refuses_a_missing_key_and_reports_host():
     manager.prepare_store([stored], _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE)
     manager.complete_store([stored], _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE)
 
-    assert manager.commit_hits([stored], _EMPTY_REQ_CTX) == {
+    assert manager.commit_hits([stored], _EMPTY_REQ_CTX).sources == {
         stored: CacheHitSource.HOST
     }
     assert manager.commit_hits([stored, missing], _EMPTY_REQ_CTX) is None
     assert manager.commit_hits([], _EMPTY_REQ_CTX) is None
+
+
+def test_commit_hits_is_readable_once_every_store_completes():
+    manager = make_cpu_manager()
+    keys = to_keys([1, 2])
+    trigger = StoreTrigger.ON_COMPUTE
+    manager.prepare_store(keys, _EMPTY_REQ_CTX, trigger=trigger)
+    manager.complete_store(keys[:1], _EMPTY_REQ_CTX, trigger=trigger)
+    pending = manager.commit_hits(keys, _EMPTY_REQ_CTX)
+    assert pending is not None and not pending.readable
+
+    manager.complete_store(keys[1:], _EMPTY_REQ_CTX, trigger=trigger)
+    committed = manager.commit_hits(keys, _EMPTY_REQ_CTX)
+    assert committed is not None and committed.readable
 
 
 def test_filter_reused_manager_reports_stores_skipped_counter():
