@@ -390,9 +390,12 @@ def test_hisparse_layout_shares_host_pool_for_tp_replicated_sources(
         block_size=64,
     )
     config = SimpleNamespace(
+        attention_config=SimpleNamespace(
+            hisparse_config=SimpleNamespace(auto_total_host_mem_gib=None)
+        ),
         model_config=SimpleNamespace(
             max_model_len=128, get_total_num_kv_heads=lambda: 1
-        )
+        ),
     )
 
     layout = hisparse_layout_module.create_hisparse_layout(
@@ -450,9 +453,12 @@ def test_hisparse_host_budget_charges_every_source_its_unique_bytes(
         block_size=64,
     )
     config = SimpleNamespace(
+        attention_config=SimpleNamespace(
+            hisparse_config=SimpleNamespace(auto_total_host_mem_gib=None)
+        ),
         model_config=SimpleNamespace(
             max_model_len=128, get_total_num_kv_heads=lambda: total_heads
-        )
+        ),
     )
     budget = 10_000 * unit
 

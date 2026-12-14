@@ -195,12 +195,14 @@ def test_hisparse_groups_sdsa_cores_indexers_and_gdp(fp8):
 
     regular = [g for g in groups if g.layer_names == ["model.layers.99.mixer"]]
     assert len(regular) == 1
-    assert isinstance(next(iter(regular[0].distinct_specs)), MambaSpec)
+    assert isinstance(next(iter(regular[0].kv_cache_specs.values())), MambaSpec)
     # Each hot and resident page is one SDSA core page.
-    core_page = next(iter(source.distinct_specs)).page_size_bytes
+    core_page = next(iter(source.kv_cache_specs.values())).page_size_bytes
     assert core_page == PAGE * 512 * (1 if fp8 else 2)
     assert {
-        spec.page_size_bytes for g in resident + hot for spec in g.distinct_specs
+        spec.page_size_bytes
+        for g in resident + hot
+        for spec in g.kv_cache_specs.values()
     } == {core_page}
 
 
@@ -282,7 +284,9 @@ def test_hisparse_splits_state_layers_to_the_sparse_layer_count():
     groups, pool = _plan(layers, block_size)
 
     state_groups = [
-        g for g in groups if isinstance(next(iter(g.distinct_specs)), MambaSpec)
+        g
+        for g in groups
+        if isinstance(next(iter(g.kv_cache_specs.values())), MambaSpec)
     ]
     assert [len(g.layer_names) for g in state_groups] == [10, 10, 10, 10]
     names = [name for g in state_groups for name in g.layer_names]
@@ -298,7 +302,9 @@ def test_hisparse_keeps_state_layers_whole_when_not_far_above_sparse_count():
     layers = _super_like_layers(12, 13, block_size, core_page)
     groups, _ = _plan(layers, block_size)
     state_groups = [
-        g for g in groups if isinstance(next(iter(g.distinct_specs)), MambaSpec)
+        g
+        for g in groups
+        if isinstance(next(iter(g.kv_cache_specs.values())), MambaSpec)
     ]
     assert [len(g.layer_names) for g in state_groups] == [13]
 
