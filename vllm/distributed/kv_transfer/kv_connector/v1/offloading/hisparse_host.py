@@ -10,7 +10,11 @@ from dataclasses import dataclass
 import numpy as np
 
 from vllm.v1.core.block_pool import BlockPool
-from vllm.v1.core.kv_cache_utils import KVCacheBlock, resolve_block_hashes
+from vllm.v1.core.kv_cache_utils import (
+    BlockHash,
+    KVCacheBlock,
+    resolve_block_hashes,
+)
 from vllm.v1.kv_offload.base import (
     LookupResult,
     OffloadKey,
@@ -96,7 +100,7 @@ class HiSparseHostPrimary(RegionPrimary):
 
     def _cached_block(self, key: OffloadKey) -> KVCacheBlock | None:
         blocks = self.block_pool.get_cached_block(
-            get_offload_block_hash(key), [self.group_id]
+            BlockHash(get_offload_block_hash(key)), [self.group_id]
         )
         return None if blocks is None else blocks[0]
 
@@ -198,7 +202,10 @@ class HiSparseHostPrimary(RegionPrimary):
             return
         new_blocks = list(blocks[start:])
         self.block_pool.touch(new_blocks)
-        keys = [OffloadKey(block.block_hash) for block in new_blocks]  # type: ignore[arg-type]
+        keys = []
+        for block in new_blocks:
+            assert block.block_hash is not None
+            keys.append(OffloadKey(block.block_hash))
         self._publications.append(
             HostPublication(req_id, start, first_new, keys, new_blocks)
         )

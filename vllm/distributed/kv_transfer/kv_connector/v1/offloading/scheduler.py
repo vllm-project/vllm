@@ -1128,8 +1128,9 @@ class OffloadingConnectorScheduler:
         max_num_new_tokens: int | None,
         probe: _LookupProbe,
     ) -> int | None:
+        host = self._host
         host_keys: list[OffloadKey] | None = []
-        if self._host is not None and max_num_new_tokens is not None:
+        if host is not None and max_num_new_tokens is not None:
             # The host prefix bounds the load; restore what the tiers hold
             # beyond it, then load the rest once it is a host prefix hit.
             host_keys = self._lookup_host_restore(
@@ -1138,10 +1139,10 @@ class OffloadingConnectorScheduler:
             if host_keys is None:
                 return None
         if host_keys:
-            assert max_num_new_tokens is not None
+            assert host is not None and max_num_new_tokens is not None
             num_hit_tokens = self._lookup(
                 req_status,
-                max_num_new_tokens + len(host_keys) * self._host.block_size,
+                max_num_new_tokens + len(host_keys) * host.block_size,
                 probe=probe,
             )
             if not num_hit_tokens:
@@ -1150,7 +1151,7 @@ class OffloadingConnectorScheduler:
             host_keys = [
                 key for key in host_keys if req_status.key_index.positions[key] <= end
             ]
-            if any(self._host.lookup(key) is not LookupResult.HIT for key in host_keys):
+            if any(host.lookup(key) is not LookupResult.HIT for key in host_keys):
                 return self._commit_load(req_status, num_hit_tokens, probe, host_keys)
             # The load cannot reach a restore: look up within the host prefix.
             probe = _LookupProbe()

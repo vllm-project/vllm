@@ -75,12 +75,6 @@ class KVRegion:
     def is_contiguous(self) -> bool:
         return len(self.segments) == 1
 
-    @property
-    def segment_nbytes(self) -> tuple[int, ...]:
-        """Sizes of a row's pieces, in order; peers exchanging rows of this
-        region must agree on them."""
-        return tuple(segment.nbytes for segment in self.segments)
-
     def row_spans(self, row: int) -> list[tuple[int, int]]:
         """``(byte offset, nbytes)`` of each piece of ``row``."""
         if not 0 <= row < self.num_rows:
@@ -126,15 +120,6 @@ class KVRows:
         region = self.regions[index]
         return [
             region.buffer[offset : offset + nbytes]
-            for offset, nbytes in region.row_spans(local)
-        ]
-
-    def row_addresses(self, row: int) -> list[tuple[int, int]]:
-        """``(address, nbytes)`` of each piece of ``row``, in order."""
-        index, local = self.locate(row)
-        region = self.regions[index]
-        return [
-            (region.base_addr + offset, nbytes)
             for offset, nbytes in region.row_spans(local)
         ]
 
