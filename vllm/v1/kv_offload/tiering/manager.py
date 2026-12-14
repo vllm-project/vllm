@@ -111,7 +111,8 @@ class RequestState:
     pending_cascade_keys: list[OffloadKey] = field(default_factory=list)
     # Committed plan's key -> source map, populated only by commit_hits().
     plan_sources: dict[OffloadKey, CacheHitSource] = field(default_factory=dict)
-    # Commit pins held on readable chunks of the committed plan.
+    # Pins held on readable chunks of the committed plan: taken by the commit,
+    # or by its promotion as it claims primary slots, and as each key lands.
     commit_pins: set[OffloadKey] = field(default_factory=set)
 
     # Promotion jobs submitted on account of this request.
@@ -1043,13 +1044,14 @@ class TieringOffloadingManager(OffloadingManager):
         Promotes every key held only by a secondary tier, all or nothing: if
         a key is not present, or the request cannot promote every key that
         needs it, the whole set is released, nothing is queued, and None is
-        returned. Readable keys are pinned now; a promoted key is pinned
-        when it lands.
+        returned. Readable keys are pinned now if nothing is promoted;
+        otherwise the promotion pins them as it claims primary slots, so the
+        request holds both or neither. A promoted key is pinned when it lands.
 
         Runs while the request is considered for scheduling, before its device
         blocks are allocated; an unscheduled request's pins are released at
         the end of the step. A repeat call reconciles the plan, promotes a key
-        evicted since, and re-pins readable keys; an empty set releases it.
+        evicted since, or else re-pins readable keys; an empty set releases it.
 
         Args:
             keys: Every key the load will read.
@@ -1101,7 +1103,8 @@ class TieringOffloadingManager(OffloadingManager):
 
         for key in keys:
             state.plan_sources.setdefault(key, CacheHitSource.HOST)
-        self._pin_readable(state, keys)
+        if not to_promote:
+            self._pin_readable(state, keys)
         return {key: state.plan_sources[key] for key in keys}
 
     def _pin_readable(self, state: RequestState, keys: Collection[OffloadKey]) -> None:
@@ -1155,13 +1158,20 @@ class TieringOffloadingManager(OffloadingManager):
         offload_keys: Collection[OffloadKey],
         req_context: ReqContext,
     ) -> tuple[list[OffloadKey], np.ndarray] | None:
-        """Allocate primary tier slots for promotion"""
+        """Allocate primary tier slots for promotion, after pinning the
+        request's readable plan keys so the allocation cannot evict them.
+        If the allocation fails, the request keeps no pins."""
+        state = self._req_state.get(req_context.req_id)
+        if state is not None:
+            self._pin_readable(state, list(state.plan_sources))
         primary_write_result = self.primary_tier.prepare_write(
             offload_keys, req_context
         )
 
         if primary_write_result is None:
             # Primary tier is full
+            if state is not None:
+                self._unpin(state, list(state.commit_pins))
             self._metrics.on_promotion_allocation_failure()
             return None
 
