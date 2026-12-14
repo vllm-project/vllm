@@ -122,6 +122,9 @@ void fused_experts_int4_w4a8_kernel_impl(
       // 1.a load A
       const int32_t* A_ids = sorted_ids + mb * BLOCK_M;
       int64_t m_size = offsets[mb + 1] - offsets[mb];
+      if (m_size == 0) {
+        continue;
+      }
       const bool use_brgemm = can_use_brgemm<int8_t>(m_size);
       is_brgemm_used = is_brgemm_used || use_brgemm;
       // copy to A [BLOCK_M, K]
@@ -190,22 +193,23 @@ void fused_experts_int4_w4a8_kernel_impl(
   });
 
   // stage 1.5: intermediate_cache1 = activation(intermediate_cache0)
+  const int64_t valid_tokens = offsets[MB];
   if (act_func == CPUActMethod::gelu_tanh_and_mul) {
-    at::parallel_for(0, M * topk, 0, [&](int64_t begin, int64_t end) {
+    at::parallel_for(0, valid_tokens, 0, [&](int64_t begin, int64_t end) {
       for (int64_t m = begin; m < end; ++m) {
         gelu_tanh_and_mul_stub(ic1 + m * N, ic0 + m * 2 * N, ic0 + m * 2 * N + N, N);
       }
     });
   } else {
-    at::parallel_for(0, M * topk, 0, [&](int64_t begin, int64_t end) {
+    at::parallel_for(0, valid_tokens, 0, [&](int64_t begin, int64_t end) {
       for (int64_t m = begin; m < end; ++m) {
         silu_and_mul_stub(ic1 + m * N, ic0 + m * 2 * N, ic0 + m * 2 * N + N, N);
       }
     });
   }
 
-  // stage 1.5: quantize ic1 to uint8, [M * topk, N]
-  at::parallel_for(0, M * topk, 0, [&](int64_t begin, int64_t end) {
+  // stage 1.5: quantize ic1 to uint8, [valid_tokens, N]
+  at::parallel_for(0, valid_tokens, 0, [&](int64_t begin, int64_t end) {
     for (int64_t m = begin; m < end; ++m) {
       quantize_row_int8<scalar_t>(Aq_tmp + m * N, As_tmp[m], ic1 + m * N, N);
     }
@@ -231,6 +235,9 @@ void fused_experts_int4_w4a8_kernel_impl(
       int64_t nb = i % NB2;
 
       int64_t m_size = offsets[mb + 1] - offsets[mb];
+      if (m_size == 0) {
+        continue;
+      }
       int64_t n_size = std::min(OC - nb * BLOCK_N, BLOCK_N);
       const bool use_brgemm = can_use_brgemm<int8_t>(m_size);
       is_brgemm_used = is_brgemm_used || use_brgemm;

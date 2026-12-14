@@ -221,6 +221,9 @@ void fused_moe_impl(scalar_t* __restrict__ output, scalar_t* __restrict__ input,
     std::memset(token_num_per_group_buffer, 0, expert_num * sizeof(int32_t));
     for (int32_t i = 0; i < token_num * topk_num; ++i) {
       int32_t curr_expert_id = topk_id[i];
+      if (curr_expert_id < 0 || curr_expert_id >= expert_num) {
+        continue;
+      }
       ++token_num_per_group_buffer[curr_expert_id];
     }
 
@@ -232,11 +235,22 @@ void fused_moe_impl(scalar_t* __restrict__ output, scalar_t* __restrict__ input,
       token_num_sum += token_num_per_group_buffer[i];
     }
 
+    if (token_num_sum == 0) {
+      std::memset(
+          static_cast<void*>(output), 0,
+          static_cast<size_t>(token_num) * output_size_2 * sizeof(scalar_t));
+      return;
+    }
+
     for (int32_t i = 0; i < token_num; ++i) {
       int32_t* curr_topk_id = topk_id + i * topk_num;
       int32_t* curr_index_buffer = expand_token_id_index_buffer + i * topk_num;
       for (int32_t j = 0; j < topk_num; ++j) {
         int32_t curr_expert_id = curr_topk_id[j];
+        if (curr_expert_id < 0 || curr_expert_id >= expert_num) {
+          curr_index_buffer[j] = -1;
+          continue;
+        }
         int32_t curr_index = token_index_buffer[curr_expert_id];
         ++token_index_buffer[curr_expert_id];
         expand_token_id_buffer[curr_index] = i;
@@ -306,24 +320,32 @@ void fused_moe_impl(scalar_t* __restrict__ output, scalar_t* __restrict__ input,
         if (act_type == FusedMOEAct::SwigluOAIAndMul) {
           // For SwigluOAIAndMul, up and down weights are interleaved
           w13_weight_ptr_0 =
-              w13 + curr_expert_id * input_size_13 * output_size_13 +
+              w13 +
+              static_cast<int64_t>(curr_expert_id) * input_size_13 *
+                  output_size_13 +
               curr_output_group_id * w13_n_tile_size * input_size_13;
           w13_weight_ptr_1 =
               w13_weight_ptr_0 + actual_n_tile_size / 2 * input_size_13;
           if (w13_bias != nullptr) {
-            w13_bias_ptr_0 = w13_bias + curr_expert_id * output_size_13 +
-                             curr_output_group_id * w13_n_tile_size;
+            w13_bias_ptr_0 =
+                w13_bias +
+                static_cast<int64_t>(curr_expert_id) * output_size_13 +
+                curr_output_group_id * w13_n_tile_size;
             w13_bias_ptr_1 = w13_bias_ptr_0 + actual_n_tile_size / 2;
           }
         } else {
           w13_weight_ptr_0 =
-              w13 + curr_expert_id * input_size_13 * output_size_13 +
+              w13 +
+              static_cast<int64_t>(curr_expert_id) * input_size_13 *
+                  output_size_13 +
               curr_output_group_id * (w13_n_tile_size / 2) * input_size_13;
           w13_weight_ptr_1 =
               w13_weight_ptr_0 + output_size_13 / 2 * input_size_13;
           if (w13_bias != nullptr) {
-            w13_bias_ptr_0 = w13_bias + curr_expert_id * output_size_13 +
-                             curr_output_group_id * (w13_n_tile_size / 2);
+            w13_bias_ptr_0 =
+                w13_bias +
+                static_cast<int64_t>(curr_expert_id) * output_size_13 +
+                curr_output_group_id * (w13_n_tile_size / 2);
             w13_bias_ptr_1 = w13_bias_ptr_0 + output_size_13 / 2;
           }
         }
@@ -480,11 +502,14 @@ void fused_moe_impl(scalar_t* __restrict__ output, scalar_t* __restrict__ input,
             cu_token_num_per_group_buffer[curr_expert_id] * output_size_2 +
             curr_output_group_id * w2_n_tile_size;
         scalar_t* __restrict__ w2_weight_ptr =
-            w2 + curr_expert_id * output_size_2 * input_size_2 +
+            w2 +
+            static_cast<int64_t>(curr_expert_id) * output_size_2 *
+                input_size_2 +
             curr_output_group_id * w2_n_tile_size * input_size_2;
         scalar_t* __restrict__ w2_bias_ptr = nullptr;
         if (w2_bias != nullptr) {
-          w2_bias_ptr = w2_bias + curr_expert_id * output_size_2 +
+          w2_bias_ptr = w2_bias +
+                        static_cast<int64_t>(curr_expert_id) * output_size_2 +
                         curr_output_group_id * w2_n_tile_size;
         }
 
@@ -568,85 +593,96 @@ void fused_moe_impl(scalar_t* __restrict__ output, scalar_t* __restrict__ input,
         scalar_t* __restrict__ curr_output_buffer =
             output + token_id * output_size_2;
 
-        if (skip_weighted) {
-          // Only for topk_num == 1
-          *curr_weight = 1.0f;
+        int32_t valid_indices[64];
+        std::vector<int32_t> valid_indices_heap;
+        int32_t* valid_idx_ptr = valid_indices;
+        if (topk_num > 64) {
+          valid_indices_heap.resize(topk_num);
+          valid_idx_ptr = valid_indices_heap.data();
+        }
+        int32_t valid_cnt = 0;
+        for (int32_t idx = 0; idx < topk_num; ++idx) {
+          if (curr_expand_token_id_index_buffer[idx] >= 0) {
+            valid_idx_ptr[valid_cnt++] = idx;
+          }
         }
 
-        if (topk_num > 1) {
+        if (valid_cnt == 0) {
+          std::memset(static_cast<void*>(curr_output_buffer), 0,
+                      static_cast<size_t>(output_size_2) * sizeof(scalar_t));
+        } else if (valid_cnt == 1) {
+          const int32_t idx0 = valid_idx_ptr[0];
+          const int32_t w2_output_idx = curr_expand_token_id_index_buffer[idx0];
+          float* __restrict__ w2_output_iter =
+              w2_gemm_output_buffer +
+              static_cast<int64_t>(w2_output_idx) * output_size_2;
+          scalar_t* __restrict__ curr_output_buffer_iter = curr_output_buffer;
+          vec_op::FP32Vec16 weight_vec(skip_weighted ? 1.0f
+                                                     : curr_weight[idx0]);
+          for (int32_t i = 0; i < output_size_2; i += 16) {
+            vec_op::FP32Vec16 vec(w2_output_iter);
+            vec = vec * weight_vec;
+            scalar_vec_t out_vec(vec);
+            out_vec.save(curr_output_buffer_iter);
+            w2_output_iter += 16;
+            curr_output_buffer_iter += 16;
+          }
+        } else {
           {
-            int32_t w2_output_idx = curr_expand_token_id_index_buffer[0];
+            const int32_t idx0 = valid_idx_ptr[0];
+            const int32_t w2_output_idx =
+                curr_expand_token_id_index_buffer[idx0];
             float* __restrict__ w2_output_iter =
-                w2_gemm_output_buffer + w2_output_idx * output_size_2;
+                w2_gemm_output_buffer +
+                static_cast<int64_t>(w2_output_idx) * output_size_2;
             float* __restrict__ ws_output_buffer_iter = ws_output_buffer;
-            vec_op::FP32Vec16 weight_vec(curr_weight[0]);
+            vec_op::FP32Vec16 weight_vec(curr_weight[idx0]);
             for (int32_t i = 0; i < output_size_2; i += 16) {
               vec_op::FP32Vec16 vec(w2_output_iter);
               vec = vec * weight_vec;
               vec.save(ws_output_buffer_iter);
-
-              // update
               w2_output_iter += 16;
               ws_output_buffer_iter += 16;
             }
           }
-
-          {
-            for (int32_t idx = 1; idx < topk_num - 1; ++idx) {
-              int32_t w2_output_idx = curr_expand_token_id_index_buffer[idx];
-              float* __restrict__ w2_output_iter =
-                  w2_gemm_output_buffer + w2_output_idx * output_size_2;
-              float* __restrict__ ws_output_buffer_iter = ws_output_buffer;
-              vec_op::FP32Vec16 weight_vec(curr_weight[idx]);
-              for (int32_t i = 0; i < output_size_2; i += 16) {
-                vec_op::FP32Vec16 vec(w2_output_iter);
-                vec_op::FP32Vec16 sum(ws_output_buffer_iter);
-                sum = sum + vec * weight_vec;
-                sum.save(ws_output_buffer_iter);
-
-                // update
-                w2_output_iter += 16;
-                ws_output_buffer_iter += 16;
-              }
+          for (int32_t v = 1; v < valid_cnt - 1; ++v) {
+            const int32_t idx = valid_idx_ptr[v];
+            const int32_t w2_output_idx =
+                curr_expand_token_id_index_buffer[idx];
+            float* __restrict__ w2_output_iter =
+                w2_gemm_output_buffer +
+                static_cast<int64_t>(w2_output_idx) * output_size_2;
+            float* __restrict__ ws_output_buffer_iter = ws_output_buffer;
+            vec_op::FP32Vec16 weight_vec(curr_weight[idx]);
+            for (int32_t i = 0; i < output_size_2; i += 16) {
+              vec_op::FP32Vec16 vec(w2_output_iter);
+              vec_op::FP32Vec16 sum(ws_output_buffer_iter);
+              sum = sum + vec * weight_vec;
+              sum.save(ws_output_buffer_iter);
+              w2_output_iter += 16;
+              ws_output_buffer_iter += 16;
             }
           }
-
           {
-            int32_t idx = topk_num - 1;
-            int32_t w2_output_idx = curr_expand_token_id_index_buffer[idx];
+            const int32_t idx_last = valid_idx_ptr[valid_cnt - 1];
+            const int32_t w2_output_idx =
+                curr_expand_token_id_index_buffer[idx_last];
             float* __restrict__ w2_output_iter =
-                w2_gemm_output_buffer + w2_output_idx * output_size_2;
+                w2_gemm_output_buffer +
+                static_cast<int64_t>(w2_output_idx) * output_size_2;
             float* __restrict__ ws_output_buffer_iter = ws_output_buffer;
             scalar_t* __restrict__ curr_output_buffer_iter = curr_output_buffer;
-            vec_op::FP32Vec16 weight_vec(curr_weight[idx]);
+            vec_op::FP32Vec16 weight_vec(curr_weight[idx_last]);
             for (int32_t i = 0; i < output_size_2; i += 16) {
               vec_op::FP32Vec16 vec(w2_output_iter);
               vec_op::FP32Vec16 sum(ws_output_buffer_iter);
               sum = sum + vec * weight_vec;
               scalar_vec_t out_vec(sum);
               out_vec.save(curr_output_buffer_iter);
-
-              // update
               w2_output_iter += 16;
               ws_output_buffer_iter += 16;
               curr_output_buffer_iter += 16;
             }
-          }
-        } else {
-          int32_t w2_output_idx = curr_expand_token_id_index_buffer[0];
-          float* __restrict__ w2_output_iter =
-              w2_gemm_output_buffer + w2_output_idx * output_size_2;
-          scalar_t* __restrict__ curr_output_buffer_iter = curr_output_buffer;
-          vec_op::FP32Vec16 weight_vec(curr_weight[0]);
-          for (int32_t i = 0; i < output_size_2; i += 16) {
-            vec_op::FP32Vec16 vec(w2_output_iter);
-            vec = vec * weight_vec;
-            scalar_vec_t out_vec(vec);
-            out_vec.save(curr_output_buffer_iter);
-
-            // update
-            w2_output_iter += 16;
-            curr_output_buffer_iter += 16;
           }
         }
       }
