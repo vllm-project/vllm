@@ -269,6 +269,8 @@ inverse_std_variences = "inverse_std_variences"
 # Muse Spark K3 monokernel: threads an expert
 TPE = "TPE"
 stride_bse = "stride_bse"
+# prometheus_client multiprocess mmap db class
+MmapedDict = "MmapedDict"
 
 [tool.typos.default.extend-words]
 # Muse Spark monokernel: shuffled-weight / scale tags, o_proj flag region
