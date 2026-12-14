@@ -426,7 +426,7 @@ class TrtLlmNvFp4ExpertsModular(TrtLlmNvFp4ExpertsBase, mk.FusedMoEExpertsModula
         routed_output = convert_flashinfer_moe_output(
             flashinfer_output,
             do_finalize=False,
-            num_tokens=topk_ids.shape[0],
+            num_tokens=hidden_states.shape[0],
             top_k=self.topk,
         )
         assert isinstance(routed_output, UnfinalizedMoEOutput)
