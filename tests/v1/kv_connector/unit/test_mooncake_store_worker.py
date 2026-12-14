@@ -3634,14 +3634,17 @@ def pp_stage_layouts(tmp_path, monkeypatch):
             worker, "draft_layer_names", lambda _: frozenset(draft_layers)
         )
         stage = range(*worker.get_pp_indices(num_layers, rank, pp_size))
-        stage_groups = [
-            make_kv_cache_group(
-                [f"model.layers.{i}.self_attn.attn" for i in stage], _PP_ATTENTION
-            )
-        ]
+        layer_names = [f"model.layers.{i}.self_attn.attn" for i in stage]
         if rank == pp_size - 1:
-            for name in draft_layers:
-                stage_groups[0].kv_cache_specs[name] = _PP_ATTENTION
+            layer_names.extend(draft_layers)
+        if layer_names:
+            stage_groups = [make_kv_cache_group(layer_names, _PP_ATTENTION)]
+        else:
+            # Mirror _project_kv_cache_groups_to_worker for a 0-layer PP stage.
+            base = make_kv_cache_group(["placeholder"], _PP_ATTENTION)
+            stage_groups = [
+                replace(base, kv_cache_specs={}, unprojected_specs=(_PP_ATTENTION,))
+            ]
         w = worker.MooncakeStoreWorker(
             _make_vllm_config(
                 rank=rank,
@@ -3737,8 +3740,8 @@ def test_store_pp_size_stores_draft_model_layers_with_the_last_range(
 ):
     """A draft model runs whole on the last PP stage and numbers its layers
     from 0. With store_pp_size its layers belong to the last layer range at
-    every PP size, and with Store TP that range's keys tell instances with and
-    without the draft model apart."""
+    every PP size, and that range's keys tell instances with and without the
+    draft model apart."""
     config = {"store_pp_size": 2, **store_config}
     draft = tuple(f"draft_model.model.layers.{i}.self_attn.attn" for i in range(2))
 
@@ -3750,12 +3753,85 @@ def test_store_pp_size_stores_draft_model_layers_with_the_last_range(
     assert type(pp1) is layout_cls
     assert {pp1.range_objects.layers[name][0] for name in draft} == {1}
     assert _layout_keys(pp1) == _layout_keys(stages[0]) + _layout_keys(stages[1])
-    if store_config:
-        with_draft = _layout_keys(pp1)
-        without_draft = _layout_keys(pp_stage_layouts(1, 0, config)[0])
-        first_range = len(_layout_keys(stages[0]))
-        assert without_draft[:first_range] == with_draft[:first_range]
-        assert set(without_draft[first_range:]).isdisjoint(with_draft[first_range:])
+    with_draft = _layout_keys(pp1)
+    without_draft = _layout_keys(pp_stage_layouts(1, 0, config)[0])
+    first_range = len(_layout_keys(stages[0]))
+    assert without_draft[:first_range] == with_draft[:first_range]
+    assert set(without_draft[first_range:]).isdisjoint(with_draft[first_range:])
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "store_config",
+    [
+        {},
+        {"store_pp_size": 2},
+        {"store_tp_size": 2},
+        {"store_pp_size": 2, "store_tp_size": 2},
+    ],
+)
+def test_zero_layer_pp_stage_draft_layers_and_keys(
+    pp_stage_layouts, monkeypatch, store_config
+):
+    """A 0-layer final PP stage ('4,4,0') holding draft layers resolves to an
+    (8, 8) range, and partitions with different draft counts do not collide."""
+    draft = tuple(f"draft_model.model.layers.{i}.self_attn.attn" for i in range(2))
+
+    def stage_keys(
+        partition: str, draft_layers: tuple[str, ...] = ()
+    ) -> list[list[str]]:
+        pp_size = len(partition.split(","))
+        monkeypatch.setenv("VLLM_PP_LAYER_PARTITION", partition)
+        return [
+            _layout_keys(
+                pp_stage_layouts(
+                    pp_size, rank, store_config, num_layers=8, draft_layers=draft_layers
+                )[0]
+            )
+            for rank in range(pp_size)
+        ]
+
+    k_44_draft = stage_keys("4,4", draft)
+    k_440_draft = stage_keys("4,4,0", draft)
+    assert k_440_draft[2] and all("@layers:8-8@" in k for k in k_440_draft[2])
+    assert k_44_draft[0] == k_440_draft[0]
+    assert set(k_44_draft[1]).isdisjoint(k_440_draft[1])
+    assert set(k_44_draft[1]).isdisjoint(stage_keys("4,4")[1])
+    assert set(k_44_draft[1]).isdisjoint(stage_keys("4,4", draft[:1])[1])
+    if "store_pp_size" in store_config:
+        assert stage_keys("8", draft)[0] == sum(k_44_draft, [])
+        assert sum(stage_keys("8,0", draft), []) == sum(k_440_draft, [])
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("partition", ["0,4,4", "4,0,4"])
+def test_zero_layer_pp_stage_skips_empty_ranges_and_objects(
+    pp_stage_layouts, monkeypatch, partition
+):
+    """Empty 0-layer PP stages emit no objects and do not leak empty ranges."""
+    monkeypatch.setenv("VLLM_PP_LAYER_PARTITION", partition)
+    monkeypatch.setattr(
+        worker,
+        "_decoder_layer_index",
+        lambda name: pytest.fail(f"unexpected multi-range lookup for {name}"),
+    )
+    layouts = [pp_stage_layouts(3, rank, {}, num_layers=8)[0] for rank in range(3)]
+    assert [bool(layout.local_shard_ids) for layout in layouts] == [
+        bool(int(n)) for n in partition.split(",")
+    ]
+    keys = [k for layout in layouts for k in _layout_keys(layout)]
+    assert len(keys) == 2 and "@layers:0-4@" in keys[0] and "@layers:4-8@" in keys[1]
+
+
+@pytest.mark.cpu_test
+def test_group_range_objects_rejects_empty_layer_ranges_with_draft_layer():
+    """Empty layer_ranges with a draft layer raises ValueError, not IndexError."""
+    draft = "draft_model.model.layers.0.self_attn.attn"
+    group = make_kv_cache_group([draft], _PP_ATTENTION)
+    with pytest.raises(ValueError, match="not in the Store layer ranges"):
+        worker._group_range_objects(
+            KeyMetadata("test-model", 0, 0, 0, (8, 8)), group, (), frozenset([draft])
+        )
 
 
 @pytest.mark.parametrize("tp_size", [2, 4])
