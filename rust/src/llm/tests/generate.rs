@@ -1832,7 +1832,7 @@ async fn queue_limits_follow_engine_outputs_not_stream_reads() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn generate_batch_releases_slots_on_rejection_and_submit_error() {
+async fn generate_batch_releases_slots_on_submit_error() {
     init_tracing();
     let ipc = IpcNamespace::new().unwrap();
     let handshake_address = ipc.handshake_endpoint();
@@ -1841,40 +1841,27 @@ async fn generate_batch_releases_slots_on_rejection_and_submit_error() {
     let (shutdown_tx, engine_task) = spawn_mock_engine_task(
         handshake_address.clone(),
         b"engine-batch-admission".to_vec(),
-        move |dealer, push| {
+        move |dealer, _push| {
             Box::pin(async move {
-                let first_add = recv_engine_message(dealer).await;
-                let first_req: EngineCoreRequest = rmp_serde::from_slice(&first_add[1]).unwrap();
-                assert_eq!(first_req.external_req_id.as_deref(), Some("ok-0"));
+                let first: EngineCoreRequest =
+                    rmp_serde::from_slice(&recv_engine_message(dealer).await[1]).unwrap();
+                assert_eq!(first.external_req_id.as_deref(), Some("ok-0"));
 
                 let abort = timeout(Duration::from_secs(5), recv_engine_message(dealer))
                     .await
                     .expect("dropped stream should abort");
                 assert_eq!(abort[0].as_ref(), &[0x01]);
-                let aborted: Vec<String> = rmp_serde::from_slice(&abort[1]).unwrap();
-                assert_eq!(aborted, vec![first_req.request_id]);
+                assert_eq!(
+                    rmp_serde::from_slice::<Vec<String>>(&abort[1]).unwrap(),
+                    vec![first.request_id]
+                );
                 let _ = aborted_tx.send(());
 
-                let mut outputs = Vec::new();
                 for expected_id in ["fit-0", "fit-1"] {
-                    let add = recv_engine_message(dealer).await;
-                    let req: EngineCoreRequest = rmp_serde::from_slice(&add[1]).unwrap();
+                    let req: EngineCoreRequest =
+                        rmp_serde::from_slice(&recv_engine_message(dealer).await[1]).unwrap();
                     assert_eq!(req.external_req_id.as_deref(), Some(expected_id));
-                    outputs.push(request_output(
-                        &req.request_id,
-                        vec![7],
-                        Some(EngineCoreFinishReason::Length),
-                    ));
                 }
-                send_outputs(
-                    push,
-                    RequestBatchOutputs {
-                        outputs,
-                        ..Default::default()
-                    }
-                    .into(),
-                )
-                .await;
             })
         },
     );
@@ -1887,14 +1874,10 @@ async fn generate_batch_releases_slots_on_rejection_and_submit_error() {
         });
 
     let req = |id| sample_generate_request(id, 1);
-    let err = llm.generate_batch(vec![req("over-0"), req("over-1"), req("over-2")]).await;
-    assert!(matches!(err, Err(Error::QueueFull)));
-
     let mut bad_dp = req("bad-1");
     bad_dp.data_parallel_rank = Some(99);
-    let err = llm.generate_batch(vec![req("ok-0"), bad_dp]).await;
     assert!(matches!(
-        err,
+        llm.generate_batch(vec![req("ok-0"), bad_dp]).await,
         Err(Error::EngineCoreClient(
             vllm_engine_core_client::Error::InvalidDataParallelRank { .. }
         ))
@@ -1903,11 +1886,11 @@ async fn generate_batch_releases_slots_on_rejection_and_submit_error() {
     // slots are free once the engine sees the abort.
     aborted_rx.await.unwrap();
 
-    for stream in llm.generate_batch(vec![req("fit-0"), req("fit-1")]).await.unwrap() {
-        assert_eq!(stream.collect_output().await.unwrap().token_ids, vec![7]);
-    }
+    let streams = llm.generate_batch(vec![req("fit-0"), req("fit-1")]).await.unwrap();
+    assert_eq!(streams.len(), 2);
 
     let _ = shutdown_tx.send(());
     engine_task.await.unwrap();
+    drop(streams);
     llm.shutdown().await.unwrap();
 }

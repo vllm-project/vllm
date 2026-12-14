@@ -108,9 +108,6 @@ impl Admission {
     /// returning one guard per request.
     pub(crate) fn admit(&self, n: u32, prompt_len: u64) -> Result<Vec<AdmissionGuard>> {
         let n = u64::from(n);
-        if n == 0 {
-            return Ok(Vec::new());
-        }
         self.reserve(n, n * prompt_len)?;
         Ok((0..n)
             .map(|_| AdmissionGuard {
@@ -280,37 +277,21 @@ mod tests {
     }
 
     #[test]
-    fn check_rejects_without_reserving_and_counts_once() {
-        let by_reqs = with_limits(Some(3), None);
-        assert!(by_reqs.check(0).is_ok());
-        let held = by_reqs.admit(1, 5).unwrap();
-        assert!(by_reqs.check(2).is_ok());
-        assert!(matches!(by_reqs.check(3), Err(Error::QueueFull)));
-        assert_eq!(counts(&by_reqs), (1, 5));
-        assert_eq!(rejections(&by_reqs), (1, 0));
-        drop(held);
-
-        let by_tokens = with_limits(None, Some(10));
-        let held = by_tokens.admit(1, 10).unwrap();
-        assert!(matches!(by_tokens.check(1), Err(Error::PrefillBacklogFull)));
-        assert_eq!(counts(&by_tokens), (1, 10));
-        assert_eq!(rejections(&by_tokens), (0, 1));
-        drop(held);
-    }
-
-    #[test]
-    fn admit_batch_tracks_per_request_tokens_and_rejects_atomically() {
+    fn batch_admission_and_check_enforce_limits_atomically() {
         let admission = with_limits(Some(4), Some(10));
+        assert!(admission.check(0).is_ok());
         assert!(admission.admit_batch(&[]).unwrap().is_empty());
 
         let mut first = admission.admit_batch(&[3, 5]).unwrap();
         assert_eq!(counts(&admission), (2, 8));
+        assert!(admission.check(2).is_ok());
+        assert!(matches!(admission.check(3), Err(Error::QueueFull)));
         assert!(matches!(
             admission.admit_batch(&[1, 1, 1]),
             Err(Error::QueueFull)
         ));
         assert_eq!(counts(&admission), (2, 8));
-        assert_eq!(rejections(&admission), (1, 0));
+        assert_eq!(rejections(&admission), (2, 0));
 
         // Checked once for the batch: 8 < 10 admits both prompts together.
         let mut second = admission.admit_batch(&[4, 6]).unwrap();
@@ -318,12 +299,13 @@ mod tests {
 
         drop(first.remove(0));
         assert_eq!(counts(&admission), (3, 15));
+        assert!(matches!(admission.check(1), Err(Error::PrefillBacklogFull)));
         assert!(matches!(
             admission.admit_batch(&[1]),
             Err(Error::PrefillBacklogFull)
         ));
         assert_eq!(counts(&admission), (3, 15));
-        assert_eq!(rejections(&admission), (1, 1));
+        assert_eq!(rejections(&admission), (2, 2));
 
         first[0].observe_output(&EngineCoreOutput::default());
         second[0].observe_output(&EngineCoreOutput::default());
@@ -342,7 +324,7 @@ mod tests {
             let handles: Vec<_> = (0..16)
                 .map(|_| scope.spawn(|| admission.admit_batch(&[2, 3, 4]).ok()))
                 .collect();
-            handles.into_iter().filter_map(|handle| handle.join().unwrap()).collect()
+            handles.into_iter().filter_map(|h| h.join().unwrap()).collect()
         });
         assert_eq!(admitted.len(), 2);
         assert_eq!(counts(&admission), (6, 18));

@@ -417,9 +417,6 @@ impl EngineCoreLlm {
         &self,
         requests: Vec<GenerateRequest>,
     ) -> Result<Vec<GenerateOutputStream>> {
-        if requests.is_empty() {
-            return Ok(Vec::new());
-        }
         let prepared: Vec<_> = requests
             .into_iter()
             .map(|req| self.prepare_request(req))

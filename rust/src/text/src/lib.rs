@@ -31,7 +31,7 @@ pub use request::{Prompt, SamplingParams, TextRequest, normalize_top_k, validate
 use trait_set::trait_set;
 use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputBackend;
 pub use vllm_llm::FinishReason;
-use vllm_llm::{BoxGenerateOutputStream, GenerateRequest, Llm};
+use vllm_llm::{GenerateRequest, Llm};
 use vllm_metrics::{METRICS, RenderRequestType};
 use vllm_tokenizer::DynTokenizer;
 
@@ -339,7 +339,8 @@ impl TextLlm {
             return Err(Error::GreedyParallelSampling { n: n.get() });
         }
 
-        let raw_streams = self.submit(generate_request, n).await?;
+        self.check_structured_outputs(&generate_request)?;
+        let raw_streams = self.llm.generate_n(generate_request, n).await?;
         let tokenizer = self.processor.tokenizer();
         Ok(raw_streams
             .into_iter()
@@ -361,18 +362,13 @@ impl TextLlm {
         &self,
         requests: Vec<PreparedTextRequest>,
     ) -> Result<Vec<impl TextOutputStream + use<>>> {
-        let mut text_requests = Vec::with_capacity(requests.len());
-        let mut generate_requests = Vec::with_capacity(requests.len());
-        for PreparedTextRequest {
-            text_request,
-            generate_request,
-        } in requests
-        {
-            self.check_structured_outputs(&generate_request)?;
-            text_requests.push(text_request);
-            generate_requests.push(generate_request);
+        for request in &requests {
+            self.check_structured_outputs(&request.generate_request)?;
         }
-
+        let (text_requests, generate_requests): (Vec<_>, Vec<_>) = requests
+            .into_iter()
+            .map(|request| (request.text_request, request.generate_request))
+            .unzip();
         let raw_streams = self.llm.generate_batch(generate_requests).await?;
         let tokenizer = self.processor.tokenizer();
         Ok(text_requests
@@ -398,16 +394,6 @@ impl TextLlm {
             return Err(Error::TokenizerUnavailable);
         }
         Ok(())
-    }
-
-    /// Submit one lowered request to the engine as `n` parallel samples.
-    async fn submit(
-        &self,
-        generate_request: GenerateRequest,
-        n: NonZeroU32,
-    ) -> Result<Vec<BoxGenerateOutputStream>> {
-        self.check_structured_outputs(&generate_request)?;
-        Ok(self.llm.generate_n(generate_request, n).await?)
     }
 
     /// Abort in-flight requests by their external (user-supplied) request ids.
