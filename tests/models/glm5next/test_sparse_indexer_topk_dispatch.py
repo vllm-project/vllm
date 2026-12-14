@@ -102,11 +102,13 @@ def test_kpool_decode_topk_backend_never_auto_selects_aiter_under_full_cudagraph
 
 
 @pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm-only warmup")
+@pytest.mark.parametrize("index_kpool, warmed", [(4, True), (16, False), (1, False)])
 def test_kpool_aiter_topk_warmup_matches_decode_shape(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, index_kpool: int, warmed: bool
 ) -> None:
     """An explicit aiter backend warms FlyDSL at the kpool decode shape:
-    k // kpool pools over max_pool_len columns, up to the decode row bound."""
+    k // kpool pools over max_pool_len columns, up to the decode row bound,
+    only when that k is one AITER takes."""
     from types import SimpleNamespace
 
     from transformers import Glm5NextTextConfig
@@ -124,9 +126,9 @@ def test_kpool_aiter_topk_warmup_matches_decode_shape(
         rocm_aiter_ops, "is_gfx942_dsa_decode_top_k_enabled", lambda: True
     )
 
-    text_cfg = Glm5NextTextConfig(index_kpool=4)
+    text_cfg = Glm5NextTextConfig(index_kpool=index_kpool)
     max_num_seqs, num_spec, max_model_len = 64, 3, 262_144
-    max_pool_len = max_model_len // text_cfg.index_kpool
+    max_pool_len = max_model_len // index_kpool
     cfg = VllmConfig(
         scheduler_config=SchedulerConfig(
             max_num_seqs=max_num_seqs,
@@ -150,19 +152,26 @@ def test_kpool_aiter_topk_warmup_matches_decode_shape(
             topk_indices_buffer=torch.empty(8, 2176, dtype=torch.int32, device="cuda"),
         )
 
-    select_k = text_cfg.index_topk // text_cfg.index_kpool
+    select_k = text_cfg.index_topk // index_kpool
     rows = max_num_seqs * (1 + num_spec)
-    (kwargs,) = registered
-    assert kernel.get_warmup_keys(**kwargs) == [
+    expected = [
         kernel.CompileKey(select_k, max_pool_len, 1),
         kernel.CompileKey(select_k, max_pool_len, rows),
     ]
+    keys = [kernel.get_warmup_keys(**kwargs) for kwargs in registered]
+    assert keys == ([expected] if warmed else [])
 
 
 @pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm-only workspace")
-@pytest.mark.parametrize("backend", ["torch", "aiter"])
+@pytest.mark.parametrize(
+    "backend, text_kwargs",
+    [
+        pytest.param("torch", {}, id="torch"),
+        pytest.param("aiter", {"index_kpool": 4}, id="aiter"),
+    ],
+)
 def test_kpool_profiling_reserves_decode_logits_workspace(
-    monkeypatch: pytest.MonkeyPatch, backend: str
+    monkeypatch: pytest.MonkeyPatch, backend: str, text_kwargs: dict
 ) -> None:
     """Profiling must reserve worst-case decode logits in WorkspaceManager so a
     subsequent decode step of SparseAttnIndexerKpool does not grow a locked
@@ -205,7 +214,7 @@ def test_kpool_profiling_reserves_decode_logits_workspace(
     get_indexer_topk.cache_clear()
 
     device = torch.device("cuda")
-    text_cfg = Glm5NextTextConfig(index_kpool=4)
+    text_cfg = Glm5NextTextConfig(**text_kwargs)
     head_dim = text_cfg.index_head_dim
     n_heads = text_cfg.index_n_heads
     topk_tokens = text_cfg.index_topk

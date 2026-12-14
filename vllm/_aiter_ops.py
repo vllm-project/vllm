@@ -3545,8 +3545,7 @@ class rocm_aiter_ops:
         """Select each row's top-`topk_tokens` logits.
 
         On MI300X/MI325X, unstable calls without `values` run AITER's FlyDSL
-        kernel; callers bound them with `is_indexer_top_k_supported`, except
-        kpool decode on an explicit `aiter` backend.
+        kernel; callers bound them with `is_indexer_top_k_supported`.
 
         Args:
             logits: Per-row scores of shape `[num_rows, max_model_len]`.

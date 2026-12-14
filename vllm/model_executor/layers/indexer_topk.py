@@ -29,6 +29,8 @@ GVR2_PREFILL_MIN_ROWS = 1024
 # validated against the same bound.
 AUTO_COOPERATIVE_MAX_ROWS = 64
 
+AITER_TOPK_TOKENS = (512, 1024, 2048, 4096)
+
 # ---------------------------------------------------------------------------
 # DeepSelect (vllm._deepselect_C)
 # ---------------------------------------------------------------------------
@@ -262,9 +264,9 @@ class SparseIndexerTopk(torch.nn.Module):
                 failures.append(
                     "AITER has no tuned indexer top-k kernels for this GPU arch"
                 )
-            if topk_tokens not in (512, 1024, 2048, 4096):
+            if topk_tokens not in AITER_TOPK_TOKENS:
                 failures.append(
-                    f"topk_tokens must be in (512, 1024, 2048, 4096), got {topk_tokens}"
+                    f"topk_tokens must be in {AITER_TOPK_TOKENS}, got {topk_tokens}"
                 )
         elif self._backend == "flashinfer":
             if not self._is_cuda:

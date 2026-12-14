@@ -11,7 +11,10 @@ from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import CUDAGraphMode, get_current_vllm_config_or_none
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.custom_op import CustomOp
-from vllm.model_executor.layers.indexer_topk import get_indexer_topk
+from vllm.model_executor.layers.indexer_topk import (
+    AITER_TOPK_TOKENS,
+    get_indexer_topk,
+)
 from vllm.models.glm5next.amd.ops import kpool_compress as kpool_ops
 from vllm.models.glm5next.common.sparse_indexer import (
     RADIX_TOPK_WORKSPACE_SIZE,
@@ -662,7 +665,7 @@ def sparse_attn_indexer_kpool(
             index_kpool=index_kpool,
             full_cudagraph=full_cudagraph,
         )
-        get_indexer_topk(resolved_backend, allow_gfx942_aiter=True)(
+        get_indexer_topk(resolved_backend, allow_gfx942_aiter=index_kpool > 1)(
             logits,
             seq_lens,
             next_n,
@@ -781,7 +784,11 @@ class SparseAttnIndexerKpool(CustomOp):
                     kpool=index_kpool,
                     head_dim=head_dim,
                 )
-            if self.topk_backend == "aiter" and cfg is not None:
+            if (
+                self.topk_backend == "aiter"
+                and cfg is not None
+                and topk_tokens // index_kpool in AITER_TOPK_TOKENS
+            ):
                 from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
                     _GFX942_FLYDSL_DECODE_TOP_K_KERNEL,
                     _max_decode_logits_rows,
