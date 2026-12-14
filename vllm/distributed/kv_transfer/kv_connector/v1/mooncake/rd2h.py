@@ -13,7 +13,7 @@ import secrets
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Any, NamedTuple
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple
 
 from vllm.config import VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
@@ -50,6 +50,8 @@ from vllm.v1.kv_offload.base import (
     StoreTrigger,
     make_offload_key,
 )
+from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
+from vllm.v1.kv_offload.cpu.manager import CPUOffloadingManager
 from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec
 from vllm.v1.kv_offload.cpu.worker import CPUOffloadingWorker
 from vllm.v1.kv_offload.pointer_utils import resolve_device_pointers
@@ -63,7 +65,6 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 _FULL_RETENTION_MANAGERS = (FullAttentionManager, SinkFullAttentionManager)
-_STAGE1_READY = object()
 
 
 @dataclass(frozen=True, slots=True)
@@ -244,6 +245,7 @@ class _Job:
 class _ReqState:
     req: "Request"
     req_context: ReqContext
+    positions: dict[OffloadKey, int]
     active_job: _Job | None = None
     held_pins: tuple[OffloadKey, ...] = ()
     planned_keys: tuple[OffloadKey, ...] = ()
@@ -273,7 +275,9 @@ class MooncakeRD2HScheduler:
         make_pull: Callable[["Request", int, list[list[int]], list[list[int]]], Any],
     ):
         self.spec = spec
-        self.manager = spec.get_manager()
+        manager = spec.get_manager()
+        assert isinstance(manager, CPUOffloadingManager)
+        self.manager = manager
         self.world_size = vllm_config.parallel_config.world_size
         self._get_remote_prefill_token_count = get_remote_prefill_token_count
         self._release_remote_kv = release_remote_kv
@@ -305,9 +309,7 @@ class MooncakeRD2HScheduler:
     ) -> OffloadKey:
         hash_idx = (block_idx + 1) * group.hashes_per_block - 1
         key = make_offload_key(state.req.block_hashes[hash_idx], group.group_id)
-        state.req_context.set_offload_key_position(
-            key, (block_idx + 1) * group.tokens_per_block
-        )
+        state.positions[key] = (block_idx + 1) * group.tokens_per_block
         return key
 
     def _get_or_create_state(self, request: "Request") -> _ReqState | None:
@@ -316,14 +318,16 @@ class MooncakeRD2HScheduler:
             return state
         if not (request.kv_transfer_params or {}).get("do_remote_prefill"):
             return None
+        positions: dict[OffloadKey, int] = {}
         req_context = ReqContext(
             req_id=request.request_id,
+            _offload_key_positions=positions,
             kv_transfer_params=request.kv_transfer_params,
             kv_hints=request.kv_hints,
             session_id=request.session_id,
         )
         self.manager.on_new_request(req_context)
-        state = _ReqState(req=request, req_context=req_context)
+        state = _ReqState(req=request, req_context=req_context, positions=positions)
         self._states[request.request_id] = state
         return state
 
@@ -371,13 +375,13 @@ class MooncakeRD2HScheduler:
 
             if do_remote_prefill:
                 stage1 = self._plan_stage1(state, num_computed_tokens)
-                if stage1 is not _STAGE1_READY:
+                if stage1 is not True:
                     return stage1
             return self._plan_stage2(state, num_computed_tokens, do_remote_prefill)
 
     def _plan_stage1(
         self, state: _ReqState, num_computed_tokens: int
-    ) -> tuple[int | None, bool] | None | object:
+    ) -> tuple[int | None, bool] | None | Literal[True]:
         """Scan [start, remote_end) without stopping at MISS; pull exact holes."""
         request = state.req
         params = request.kv_transfer_params or {}
@@ -428,7 +432,7 @@ class MooncakeRD2HScheduler:
 
         missing = [k for group_keys in missing_by_group for k in group_keys]
         if not missing:
-            return _STAGE1_READY
+            return True
 
         # Pin warm hits BEFORE prepare_store so LRU/ARC cannot evict this
         # request's own warm chunks while allocating or pulling the holes.
@@ -458,6 +462,7 @@ class MooncakeRD2HScheduler:
             self._drop_for_d2d(state)
             return None
 
+        assert isinstance(prep.store_spec, CPULoadStoreSpec)
         chunk_ids = [int(cid) for cid in prep.store_spec.block_ids]
         host_block_ids: list[list[int]] = []
         offset = 0

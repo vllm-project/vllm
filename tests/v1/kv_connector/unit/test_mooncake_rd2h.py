@@ -17,6 +17,7 @@ from tests.v1.kv_connector.unit.test_mooncake_connector import (
 )
 from tests.v1.kv_connector.unit.utils import (
     EOS_TOKEN_ID,
+    as_single_stage,
     create_vllm_config,
 )
 from vllm import SamplingParams
@@ -66,6 +67,9 @@ _LAYER_NAMES = ("model.layers.0.self_attn", "model.layers.1.self_attn")
 
 class _MemmoveStream(CopyStream):
     def wait_for_compute(self) -> None:
+        pass
+
+    def make_compute_wait(self) -> None:
         pass
 
     def wait_for(self, previous: CopyStream) -> None:
@@ -165,8 +169,10 @@ def _make_kv_config(
             block_size=block_size,
         )
         groups.append(make_kv_cache_group(["model.layers.2.mamba"], mamba_spec))
-    return KVCacheConfig(
-        num_blocks=num_blocks, kv_cache_tensors=[], kv_cache_groups=groups
+    return as_single_stage(
+        KVCacheConfig(
+            num_blocks=num_blocks, kv_cache_tensors=[], kv_cache_groups=groups
+        )
     )
 
 
@@ -597,26 +603,24 @@ def test_rd2h_protocol_version_and_layout_guards():
         xfer.rd2h_block_sizes = [16]
         local_regions, remote_regions, err = p_worker._prepare_transfer_regions(xfer)
         assert err is None
-        null_send = SendBlockMeta(
-            p_req_id="p1",
-            transfer_id="tx1",
-            local_block_ids=[[NULL_BLOCK_ID]],
-            ready=asyncio.Event(),
-        )
-        with pytest.raises(ValueError, match="skipped producer block"):
-            p_worker._get_request_block_runs(
-                "r1", null_send, xfer, local_regions, remote_regions
+        for blocks, reason in (
+            ([NULL_BLOCK_ID], "skipped producer block"),
+            ([], "out of range"),
+        ):
+            send = SendBlockMeta(
+                p_req_id="p1",
+                transfer_id="tx1",
+                local_block_ids=[blocks],
+                ready=asyncio.Event(),
             )
-        oob_send = SendBlockMeta(
-            p_req_id="p2",
-            transfer_id="tx1",
-            local_block_ids=[[]],
-            ready=asyncio.Event(),
-        )
-        with pytest.raises(ValueError, match="out of range"):
-            p_worker._get_request_block_runs(
-                "r1", oob_send, xfer, local_regions, remote_regions
+            src, dst, lengths, errors, msg = asyncio.run(
+                p_worker._build_transfer_params(
+                    [("r1", send)], xfer, local_regions, remote_regions
+                )
             )
+            assert src.size == dst.size == lengths.size == 0
+            assert errors == ["r1"]
+            assert msg is not None and reason in msg
 
         d_worker.shutdown()
         p_worker.shutdown()
