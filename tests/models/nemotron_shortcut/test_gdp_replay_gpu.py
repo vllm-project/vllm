@@ -697,6 +697,8 @@ def test_flashinfers_norm_matches_the_layers_norm(forward_context, monkeypatch):
 
     monkeypatch.setattr(fused.out_proj, "forward", out_proj)
     fused_rows = rows.clone()
+    # The model plans the step ahead of the layers (`nemotron_shortcut_gdp_plan`).
+    fused.plan_replay_step()
     fused.forward_projected(fused_rows)
     (normed,) = out_proj_inputs
     # The op clamps the decay itself: the decay logits stay as projected.
@@ -1356,7 +1358,7 @@ def test_a_hit_prefills_from_the_published_block(forward_context):
 
     prompt = rows(5)
     no_state = torch.zeros(1, dtype=torch.bool, device="cuda")
-    mixer._replay_prefill(prompt.clone(), _loc([5]), ints(1), no_state, None, True)
+    mixer._replay_prefill(prompt.clone(), _loc([5]), ints(1), no_state, None)
     kept, position = [], 5
     for keep in (4, 4, 2, 4):
         window = rows(TOKENS)
@@ -1384,9 +1386,7 @@ def test_a_hit_prefills_from_the_published_block(forward_context):
     assert trackers.trackers[:, 3].tolist() == [0, 0, 0, 0]
     suffix = rows(11)
     has_state = torch.ones(1, dtype=torch.bool, device="cuda")
-    out = mixer._replay_prefill(
-        suffix.clone(), _loc([11]), ints(3), has_state, None, True
-    )
+    out = mixer._replay_prefill(suffix.clone(), _loc([11]), ints(3), has_state, None)
     outputs = [out.view(-1, HEADS, 64)]
     windows = [rows(TOKENS) for _ in range(2)]
     for window in windows:
