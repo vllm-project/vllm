@@ -108,14 +108,18 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
         However, we still need to handle the do_remote_prefill case where D
         needs to know how many tokens will be pushed.
         """
-        params = request.kv_transfer_params
         logger.debug(
             "NixlPushConnector get_num_new_matched_tokens: "
             "num_computed_tokens=%s, kv_transfer_params=%s",
             num_computed_tokens,
-            params,
+            request.kv_transfer_params,
         )
+        return self._count_matched_tokens(request, num_computed_tokens)
 
+    def _count_matched_tokens(
+        self, request: Request, num_computed_tokens: int
+    ) -> tuple[int, bool]:
+        params = request.kv_transfer_params
         if params is not None and params.get("do_remote_prefill"):
             actual = self._get_remote_prefill_token_count(request)
             count = actual - num_computed_tokens

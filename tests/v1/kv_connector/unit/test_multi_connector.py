@@ -337,6 +337,7 @@ def test_cache_hit_sources_delegate_to_selected_connector(mc: MultiConnector):
     )
 
 
+@pytest.mark.parametrize("may_start_lookup", [True, False])
 @pytest.mark.parametrize(
     "known, expected",
     [
@@ -347,15 +348,24 @@ def test_cache_hit_sources_delegate_to_selected_connector(mc: MultiConnector):
     ],
 )
 def test_lookahead_matched_tokens_forwarded_to_every_connector(
-    mc: MultiConnector, known, expected
+    mc: MultiConnector, known, expected, may_start_lookup: bool
 ):
     request = MagicMock(request_id="request")
     for connector, value in zip(mc._connectors, known):
+        assert isinstance(connector, MagicMock)
         connector.lookahead_num_new_matched_tokens.return_value = value
 
-    assert mc.lookahead_num_new_matched_tokens(request, 16) == expected
+    assert (
+        mc.lookahead_num_new_matched_tokens(
+            request, 16, may_start_lookup=may_start_lookup
+        )
+        == expected
+    )
     for connector in mc._connectors:
-        connector.lookahead_num_new_matched_tokens.assert_called_once_with(request, 16)
+        assert isinstance(connector, MagicMock)
+        connector.lookahead_num_new_matched_tokens.assert_called_once_with(
+            request, 16, may_start_lookup=may_start_lookup
+        )
 
 
 # Helper function to compare directories recursively

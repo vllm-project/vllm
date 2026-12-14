@@ -977,6 +977,37 @@ class _NoIter(list):
         raise AssertionError("running requests scanned")
 
 
+@pytest.mark.parametrize(
+    ("use_kv_connector", "expected"),
+    [
+        # NIXL knows from kv_transfer_params that the remote prompt is loaded,
+        # all but its last token: 400 + 1 = 401 tokens -> ceil(401 / 4).
+        ("NixlConnector", 101),
+        # A connector without a lookahead: both prompts in full, 800 / 4.
+        (mock_kv(matched_tokens=384, is_async=True), 200),
+    ],
+)
+def test_pp_microbatch_cap_counts_connector_lookahead(use_kv_connector, expected: int):
+    """Waiting requests count the tokens the KV connector reports ahead of
+    admission as cached; a connector that reports none leaves the estimate as
+    without one."""
+    from tests.v1.kv_connector.unit.utils import create_request
+
+    scheduler = _create_async_pp_scheduler(
+        num_spec=0,
+        pp_size=4,
+        num_blocks=1000,
+        use_kv_connector=use_kv_connector,
+        kv_role="kv_consumer",
+    )
+    cap = _pp_cap(scheduler, 16)
+    scheduler.add_request(
+        create_request(num_tokens=400, max_tokens=1, do_remote_prefill=True)
+    )
+    scheduler.add_request(create_requests(1, 400, max_tokens=1, req_ids=["l"])[0])
+    assert cap.apply(512) == expected
+
+
 def test_pp_microbatch_cap_default_on(monkeypatch: pytest.MonkeyPatch):
     """On by default (4096 floor): a lone 18k prefill at budget 16k. The cap is
     recomputed from the remaining prompt each step, hence the 1212-token tail."""

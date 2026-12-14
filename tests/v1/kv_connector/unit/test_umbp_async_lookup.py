@@ -222,11 +222,63 @@ def _request(request_id: str = "r"):
     )
 
 
+def _lookahead(scheduler, request, *, may_start_lookup: bool = True):
+    return scheduler.lookahead_num_new_matched_tokens(
+        request, 0, may_start_lookup=may_start_lookup
+    )
+
+
 def test_lookahead_is_off_by_default(monkeypatch):
     scheduler, queries = _lookahead_scheduler(monkeypatch)
     try:
-        assert scheduler.lookahead_num_new_matched_tokens(_request(), 0) is None
+        assert _lookahead(scheduler, _request()) is None
         assert queries == []
+    finally:
+        scheduler.close()
+
+
+@pytest.mark.parametrize("lookup_prefetch_limit", [0, 4])
+def test_lookahead_without_may_start_lookup_starts_no_lookup(
+    monkeypatch, lookup_prefetch_limit
+):
+    scheduler, queries = _lookahead_scheduler(
+        monkeypatch, lookup_prefetch_limit=lookup_prefetch_limit
+    )
+    try:
+        assert _lookahead(scheduler, _request(), may_start_lookup=False) is None
+        assert queries == []
+        assert scheduler._pending_lookups == {}
+    finally:
+        scheduler.close()
+
+
+def test_lookahead_without_may_start_lookup_reads_finished_lookup(monkeypatch):
+    """A lookup started ahead of admission is read once finished by a call
+    that may not start one."""
+    scheduler, queries = _lookahead_scheduler(monkeypatch, lookup_prefetch_limit=4)
+    request = _request()
+    try:
+        assert _lookahead(scheduler, request) is None
+        assert _lookahead(scheduler, request, may_start_lookup=False) is None
+        queries[0][1].set_result([True] * len(queries[0][0]))
+        assert _lookahead(scheduler, request, may_start_lookup=False) == 16
+        assert len(queries) == 1
+    finally:
+        scheduler.close()
+
+
+def test_lookahead_without_may_start_lookup_reads_admission_lookup(monkeypatch):
+    """With lookups ahead of admission off, a finished lookup admission started
+    (lookup_async) is still read, and admission then loads from it."""
+    scheduler, queries = _lookahead_scheduler(monkeypatch, lookup_async=True)
+    request = _request()
+    try:
+        assert scheduler.get_num_new_matched_tokens(request, 0) == (None, False)
+        assert _lookahead(scheduler, request, may_start_lookup=False) is None
+        queries[0][1].set_result([True] * len(queries[0][0]))
+        assert _lookahead(scheduler, request, may_start_lookup=False) == 16
+        assert scheduler.get_num_new_matched_tokens(request, 0) == (16, True)
+        assert len(queries) == 1
     finally:
         scheduler.close()
 
@@ -241,11 +293,11 @@ def test_lookahead_lookup_is_read_then_reused_by_admission(monkeypatch, lookup_a
     request = _request()
     try:
         for _ in range(3):
-            assert scheduler.lookahead_num_new_matched_tokens(request, 0) is None
+            assert _lookahead(scheduler, request) is None
         assert len(queries) == 1
         queries[0][1].set_result([True] * len(queries[0][0]))
         for _ in range(2):
-            assert scheduler.lookahead_num_new_matched_tokens(request, 0) == 16
+            assert _lookahead(scheduler, request) == 16
 
         assert scheduler.get_num_new_matched_tokens(request, 0) == (16, True)
         assert len(queries) == 1
@@ -257,12 +309,12 @@ def test_lookahead_bounds_lookups_in_flight(monkeypatch):
     scheduler, queries = _lookahead_scheduler(monkeypatch, lookup_prefetch_limit=1)
     first, second = _request("first"), _request("second")
     try:
-        assert scheduler.lookahead_num_new_matched_tokens(first, 0) is None
-        assert scheduler.lookahead_num_new_matched_tokens(second, 0) is None
+        assert _lookahead(scheduler, first) is None
+        assert _lookahead(scheduler, second) is None
         assert len(queries) == 1
         queries[0][1].set_result([False] * len(queries[0][0]))
-        assert scheduler.lookahead_num_new_matched_tokens(first, 0) == 0
-        assert scheduler.lookahead_num_new_matched_tokens(second, 0) is None
+        assert _lookahead(scheduler, first) == 0
+        assert _lookahead(scheduler, second) is None
         assert len(queries) == 2
     finally:
         scheduler.close()
@@ -275,7 +327,7 @@ def test_admission_looks_up_afresh_after_lookahead_ttl(monkeypatch):
     )
     request = _request()
     try:
-        assert scheduler.lookahead_num_new_matched_tokens(request, 0) is None
+        assert _lookahead(scheduler, request) is None
         queries[0][1].set_result([True] * len(queries[0][0]))
         time.sleep(0.01)
         # Sync-lookup mode looks up afresh in place; the fake runtime misses.

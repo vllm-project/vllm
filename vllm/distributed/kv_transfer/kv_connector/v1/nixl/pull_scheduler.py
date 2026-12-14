@@ -51,14 +51,18 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
               asynchronously (between scheduler steps).
 
         """
-        params = request.kv_transfer_params
         logger.debug(
             "NIXLConnector get_num_new_matched_tokens: "
             "num_computed_tokens=%s, kv_transfer_params=%s",
             num_computed_tokens,
-            params,
+            request.kv_transfer_params,
         )
+        return self._count_matched_tokens(request, num_computed_tokens)
 
+    def _count_matched_tokens(
+        self, request: "Request", num_computed_tokens: int
+    ) -> tuple[int, bool]:
+        params = request.kv_transfer_params
         if params is not None and params.get("do_remote_prefill"):
             # Remote prefill: get all prompt blocks from remote.
             actual = self._get_remote_prefill_token_count(request)

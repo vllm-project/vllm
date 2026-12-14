@@ -438,7 +438,10 @@ class Scheduler(SchedulerInterface):
         # Shared by the scheduling policies that size decisions from the
         # prefill backlog.
         self.prefill_estimator = WaitingPrefillEstimator(
-            self.kv_cache_manager, self.prefix_replay_tokens
+            self.kv_cache_manager,
+            self.prefix_replay_tokens,
+            self.block_size,
+            self.connector,
         )
         # Cross-DP prefill hold; replaces `throttle_prefills` when set.
         self.prefill_hold = (

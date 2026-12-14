@@ -70,7 +70,7 @@ class ShortestPrefillFirst:
             # Block-aligned, as admission presents the local hit.
             num_cached -= num_cached % self.block_size
             num_external = self.connector.lookahead_num_new_matched_tokens(
-                request, num_cached
+                request, num_cached, may_start_lookup=True
             )
             if num_external is None:
                 return None

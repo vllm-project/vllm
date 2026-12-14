@@ -6,7 +6,7 @@ import random
 import pytest
 
 from tests.v1.core.utils import create_requests, create_scheduler
-from tests.v1.kv_connector.unit.utils import MockKVConfig
+from tests.v1.kv_connector.unit.utils import MockKVConfig, create_request
 from vllm.config import ModelConfig
 from vllm.v1.core.sched import dp_prefill_hold as dph
 from vllm.v1.core.sched.dp_prefill_hold import PrefillHoldPolicy, _RankRow
@@ -448,6 +448,35 @@ def test_queue_scan_stops_at_kv_without_double_probe(monkeypatch):
     scheduler.finish_requests(dec.request_id, RequestStatus.FINISHED_ABORTED)
     row = hold.local_row()
     assert row.x == 316 and row.queued == 2
+
+
+def test_queue_scan_charges_blocks_of_remote_prefill():
+    """A request whose prompt the KV connector loads (P/D) queues no prefill
+    tokens, but its load still fills KV blocks: once a release stops for lack
+    of them, the scan charges those blocks before the requests behind it."""
+    scheduler, hold = _hold_scheduler(
+        num_blocks=30,
+        block_size=16,
+        max_model_len=1024,
+        use_kv_connector="NixlConnector",
+        kv_role="kv_consumer",
+    )
+    (dec,) = create_requests(num_requests=1, num_tokens=200, req_ids=["d"])
+    scheduler.add_request(dec)
+    _finish_step(scheduler, scheduler.schedule())
+
+    remote = create_request(num_tokens=300, do_remote_prefill=True)
+    (local,) = create_requests(num_requests=1, num_tokens=200, req_ids=["l"])
+    scheduler.add_request(remote)
+    scheduler.add_request(local)
+    assert scheduler.schedule().num_scheduled_tokens.keys() == {"d"}
+    assert scheduler.prefill_kv_stopped
+
+    scheduler.finish_requests(dec.request_id, RequestStatus.FINISHED_ABORTED)
+    row = hold.local_row()
+    # 29 free blocks: the remote prompt's 19 leave 10, short of the 13 that
+    # the local one needs.
+    assert row.x == 0 and row.queued == 0
 
 
 def test_queue_scan_stops_at_free_slots():

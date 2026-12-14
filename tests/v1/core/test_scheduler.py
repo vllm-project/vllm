@@ -1838,6 +1838,7 @@ def test_shortest_prefill_first_uses_known_connector_hits(hits, expected):
     )
     scheduler.add_request(long)
     scheduler.add_request(short)
+    assert scheduler.shortest_prefill_first is not None
     for request in (long, short):
         if hits is not None:
             scheduler.shortest_prefill_first.record_hit(
@@ -1857,8 +1858,8 @@ def test_shortest_prefill_first_asks_connector_for_lookahead_hits(monkeypatch):
     )
     asked = []
 
-    def lookahead(request, num_computed_tokens):
-        asked.append((request.request_id, num_computed_tokens))
+    def lookahead(request, num_computed_tokens, *, may_start_lookup):
+        asked.append((request.request_id, num_computed_tokens, may_start_lookup))
         return {"long": 192, "short": 0}[request.request_id]
 
     monkeypatch.setattr(
@@ -1869,7 +1870,8 @@ def test_shortest_prefill_first_asks_connector_for_lookahead_hits(monkeypatch):
 
     output = scheduler.schedule()
     assert [r.req_id for r in output.scheduled_new_reqs] == ["long", "short"]
-    assert sorted(asked) == [("long", 0), ("short", 0)]
+    # Ordering may start the connector's lookups.
+    assert sorted(asked) == [("long", 0, True), ("short", 0, True)]
 
 
 def test_shortest_prefill_first_keeps_preempted_request_in_place():
@@ -1881,6 +1883,7 @@ def test_shortest_prefill_first_keeps_preempted_request_in_place():
     scheduler.add_request(other)
     long.status = RequestStatus.PREEMPTED
 
+    assert scheduler.shortest_prefill_first is not None
     scheduler.shortest_prefill_first.reorder(
         scheduler.running, scheduler.kv_holding_waiting, (scheduler.waiting,)
     )

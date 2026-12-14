@@ -226,6 +226,15 @@ class NixlBaseConnector(KVConnectorBase_V1, SupportsHMA):
             request, num_computed_tokens
         )
 
+    def lookahead_num_new_matched_tokens(
+        self, request: "Request", num_computed_tokens: int, *, may_start_lookup: bool
+    ) -> int:
+        # Decided by the request's kv_transfer_params alone, without a lookup.
+        assert self.connector_scheduler is not None
+        return self.connector_scheduler.lookahead_num_new_matched_tokens(
+            request, num_computed_tokens
+        )
+
     def update_state_after_alloc(
         self, request: "Request", blocks: "KVCacheBlocks", num_external_tokens: int
     ):

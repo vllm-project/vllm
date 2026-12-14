@@ -637,16 +637,20 @@ class KVConnectorBase_V1(ABC):
         pass
 
     def lookahead_num_new_matched_tokens(
-        self, request: "Request", num_computed_tokens: int
+        self, request: "Request", num_computed_tokens: int, *, may_start_lookup: bool
     ) -> int | None:
         """For a waiting request not yet reached by admission: the number of
         new tokens `get_num_new_matched_tokens(request, num_computed_tokens)`
         would report, if already known, else None.
 
         Used to order waiting requests (e.g. by the "shortest_prefill_first"
-        scheduling policy), which may call it for many requests every step.
-        It must not block. A connector may start a lookup here, provided a
+        scheduling policy) and to estimate their prefill work, which may call
+        it for many requests every step. It must not block. With
+        `may_start_lookup`, a connector may start a lookup here, provided a
         later `get_num_new_matched_tokens` with the same arguments uses it.
+        Without it, the connector only reports what it already knows (e.g.
+        from `kv_transfer_params` or a finished lookup): it starts no I/O and
+        changes no state.
         """
         return None
 

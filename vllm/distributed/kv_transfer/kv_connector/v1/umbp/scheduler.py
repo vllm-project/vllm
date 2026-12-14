@@ -554,22 +554,28 @@ class UMBPStoreConnectorScheduler:
         return need_to_load, load_async
 
     def lookahead_num_new_matched_tokens(
-        self, request: Request, num_computed_tokens: int
+        self, request: Request, num_computed_tokens: int, *, may_start_lookup: bool
     ) -> int | None:
         """Non-blocking: start a lookup for a waiting request ahead of
         admission, or read its result once finished without consuming it.
 
-        Off unless `lookup_prefetch_limit` > 0. The lookup is the one a later
-        get_num_new_matched_tokens with the same arguments uses.
+        Starting needs `may_start_lookup` and is off unless
+        `lookup_prefetch_limit` > 0. The lookup is the one a later
+        get_num_new_matched_tokens with the same arguments uses. Without
+        `may_start_lookup`, a finished lookup is read whatever the limit,
+        including one admission started (`lookup_async`).
         """
         if not self.enable_lookup:
             return 0
-        if self.lookup_prefetch_limit <= 0 or self.runtime is None:
-            return None
-        if not self._can_look_up(request, num_computed_tokens):
-            return 0
+        if may_start_lookup:
+            if self.lookup_prefetch_limit <= 0 or self.runtime is None:
+                return None
+            if not self._can_look_up(request, num_computed_tokens):
+                return 0
         pending = self._pending_lookups.get(request.request_id)
         if pending is None:
+            if not may_start_lookup:
+                return None
             in_flight = sum(
                 p.prefetched_at is not None and not p.future.done()
                 for p in self._pending_lookups.values()
