@@ -215,13 +215,13 @@ def test_sparse_decode_launcher_checks_once_and_raises_on_a_mismatch(monkeypatch
         launcher()(query, torch.zeros_like(expected), tables, lengths)
 
 
-def _cake_case(width: int, shared_slot: bool = False):
+def _cake_case(width: int, shared_slot: bool = False, batch: int = 3):
     """`call(fn, pool)`, one CAKE MTP call of `fn` (FlashInfer's function or a
     launcher) on a state pool into a new output that it returns, and the pool
     to copy for it: a decode that writes its state back in place (width 1) or
-    a verify window that scatters a state per token. `shared_slot` puts every
-    row on one read slot."""
-    batch, heads, n, key, value = 3, 8, 2, 128, 64
+    a verify window that scatters a state per token, for `batch` rows.
+    `shared_slot` puts every row on one read slot."""
+    heads, n, key, value = 8, 2, 128, 64
     gen = torch.Generator(device="cuda").manual_seed(width)
 
     def randn(*shape, dtype=torch.bfloat16):
@@ -359,16 +359,19 @@ def test_cake_mtp_launcher_skips_the_wrapper(monkeypatch):
     or bool(missing_gdp_kernels()),
     reason="needs FlashInfer's CAKE GDP kernels on SM90 or SM10x",
 )
+@pytest.mark.parametrize("batch", [3, 512], ids=["three_rows", "warmup_batch"])
 @torch.inference_mode()
-def test_cake_mtp_launcher_defers_the_check_when_rows_share_a_slot():
+def test_cake_mtp_launcher_defers_the_check_when_rows_share_a_slot(batch):
     """A first call whose rows share a state slot (FlashInfer's output is then
     undefined) goes through the wrapper without the check; the next call of
-    the same key, with a slot per row, is checked and builds the launch."""
+    the same key, with a slot per row, is checked and builds the launch. With
+    512 rows on one slot, as in CUDA graph warm-up batches, FlashInfer's rows
+    race on that slot, so a check of that first call could fail."""
     launcher = mixed_fast.CakeMtpLauncher()
-    shared, pool = _cake_case(1, shared_slot=True)
+    shared, pool = _cake_case(1, shared_slot=True, batch=batch)
     shared(launcher, pool.clone())
     assert not launcher.entries
-    call, pool = _cake_case(1)
+    call, pool = _cake_case(1, batch=batch)
     expected_pool = pool.clone()
     expected = call(launcher.wrapper, expected_pool)
     state = pool.clone()
