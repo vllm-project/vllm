@@ -821,11 +821,6 @@ class Scheduler(SchedulerInterface):
                 # to match worker-side sampled-tokens broadcast slot ring cadence.
                 return True
 
-            if defer_prefills and request.is_prefill_chunk:
-                # DP prefill balancing: defer this in-progress prefill chunk to a
-                # cadence-aligned step; decodes still run to fill this step.
-                return True
-
             if self._ec_transfer_pending(
                 request, request.num_computed_tokens - request.num_output_placeholders
             ):
@@ -935,7 +930,10 @@ class Scheduler(SchedulerInterface):
                     if not self._request_blocks_can_be_freed(preempted_req):
                         break
 
-                    if preempted_req is not self.running[-1]:
+                    if (
+                        preempted_req is not self.running[-1]
+                        or preempted_req.request_id in num_scheduled_tokens
+                    ):
                         preempted_encoder_inputs = scheduled_encoder_inputs.get(
                             preempted_req.request_id
                         )
@@ -983,8 +981,7 @@ class Scheduler(SchedulerInterface):
                                         preempted_encoder_inputs
                                     )
                     else:
-                        # The last running request is not scheduled before
-                        # this one: nothing of this step to roll back.
+                        # Nothing of this step to roll back.
                         self.running.pop()
 
                     self._preempt_request(
@@ -1057,17 +1054,32 @@ class Scheduler(SchedulerInterface):
                     running_encoder_evictions[request_id] = evictions
             return True
 
-        # First, schedule the RUNNING requests.
+        # First, schedule the RUNNING requests: the decodes, then the prefill
+        # chunks with the budget the decodes leave.
+        prefills = self._inflight_prefills
+        # DP prefill balancing: a deferred step runs decodes only; the prefill
+        # chunks wait for a cadence-aligned step.
+        schedule_prefills = bool(prefills) and not defer_prefills
         while req_index < len(self.running) and token_budget > 0:
             if input_budget <= draft_slots:
                 break
             request = self.running[req_index]
-            if not schedule_running_request(request):
+            if prefills and request in prefills:
+                req_index += 1
+            elif not schedule_running_request(request):
+                schedule_prefills = False
                 break
-            if request.status == RequestStatus.RUNNING:
+            elif request.status == RequestStatus.RUNNING:
                 # Otherwise it preempted itself, and `req_index` already points
                 # at the next request.
                 req_index += 1
+        if schedule_prefills:
+            for request in list(prefills):
+                if token_budget <= 0 or input_budget <= draft_slots:
+                    break
+                # A chunk drops out of `prefills` when it is preempted.
+                if request in prefills and not schedule_running_request(request):
+                    break
 
         # Record the LoRAs of all running requests, including those not
         # scheduled in this step, which can join a later batch.

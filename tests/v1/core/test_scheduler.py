@@ -2223,6 +2223,78 @@ def test_long_prefill_threshold_floored_by_fair_share():
     assert output.num_scheduled_tokens[short_req.request_id] == 10
 
 
+def _prefilling_long_and_short(scheduler, short_tokens: int, num_steps: int):
+    """Run a 128-token request, admitted first and prefilling in 32-token
+    chunks, and a shorter one for `num_steps` steps."""
+    long_req, short_req = (
+        create_requests(1, num_tokens, max_tokens=64, req_ids=[req_id])[0]
+        for req_id, num_tokens in (("long", 128), ("short", short_tokens))
+    )
+    scheduler.add_request(long_req)
+    scheduler.add_request(short_req)
+    for _ in range(num_steps):
+        output = scheduler.schedule()
+        sampled = [
+            [] if scheduler.requests[req_id].is_prefill_chunk else [0]
+            for req_id in output.num_scheduled_tokens
+        ]
+        _model_output(scheduler, output, sampled)
+    assert scheduler.running == [long_req, short_req]
+    assert long_req.is_prefill_chunk and not short_req.is_prefill_chunk
+    return long_req, short_req
+
+
+@pytest.mark.parametrize("policy", ["fcfs", "priority"])
+def test_running_decodes_are_scheduled_before_prefill_chunks(policy):
+    """A running prefill chunk takes the token budget the decodes leave, even
+    when it was admitted before them, so a tight step still runs every decode."""
+    scheduler = create_scheduler(
+        max_num_batched_tokens=64,
+        long_prefill_token_threshold=32,
+        scheduling_policy=policy,
+    )
+    _prefilling_long_and_short(scheduler, short_tokens=8, num_steps=1)
+
+    # A step capped below the chunk's share plus the decode, as by the PP
+    # microbatch cap.
+    scheduler.max_num_scheduled_tokens = 16
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens == {"short": 1, "long": 15}
+
+
+@pytest.mark.parametrize(
+    "num_blocks,short_tokens,num_steps",
+    [
+        # The decode needs no block, is scheduled, then rolled back.
+        (9, 18, 3),
+        # The decode needs a block and preempts itself.
+        (5, 32, 1),
+    ],
+    ids=["decode_rolled_back", "decode_preempts_itself"],
+)
+def test_prefill_chunk_gets_blocks_of_later_admitted_decode_in_same_step(
+    num_blocks, short_tokens, num_steps
+):
+    """Out of KV blocks, a prefill chunk still takes those of the decode
+    admitted after it in the step that needs them, though decodes go first."""
+    scheduler = create_scheduler(
+        max_num_batched_tokens=48 if num_steps > 1 else 64,
+        long_prefill_token_threshold=32,
+        num_blocks=num_blocks,
+        block_size=16,
+        scheduler_reserve_full_isl=False,
+    )
+    long_req, short_req = _prefilling_long_and_short(scheduler, short_tokens, num_steps)
+    assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == 0
+
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens == {"long": 32}
+    assert output.scheduled_cached_reqs.req_ids == ["long"]
+    assert output.preempted_req_ids == {"short"}
+    assert short_req.status == RequestStatus.PREEMPTED
+    assert scheduler.running == [long_req]
+
+
 def test_update_from_output_routes_sampling_masks_by_request():
     """Each request receives the sampler row at its own batch index."""
     scheduler = create_scheduler()
