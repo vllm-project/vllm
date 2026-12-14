@@ -6,9 +6,11 @@ use std::ops::Range;
 use crate::{Result, Tokenizer};
 
 mod attribution;
+mod bytes;
 
 use attribution::AttributedTextBuffer;
 pub use attribution::{DecodedText, TokenAnchor, TokenAttribution};
+pub(crate) use bytes::ByteDecodeStream;
 
 /// Stateful incremental decoder that emits text chunks one token at a time.
 pub trait IncrementalDecoder: Send {
