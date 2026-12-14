@@ -1197,6 +1197,11 @@ class GdpReplayTrackers:
         return self._steps.get(id(metadata))
 
 
+_REPLAY_CONNECTORS = frozenset(
+    {"NixlConnector", "NixlPullConnector", "OffloadingConnector"}
+)
+
+
 def validate_gdp_replay(vllm_config: VllmConfig) -> None:
     """Reject configurations FlashInfer's `gdp_conv_replay` cannot run, and
     warn about the Mamba rounding options it ignores."""
@@ -1253,18 +1258,27 @@ def validate_gdp_replay(vllm_config: VllmConfig) -> None:
     ):
         raise ValueError("GDP replay does not support adaptive verification")
     kv_transfer_config = vllm_config.kv_transfer_config
-    if (
-        kv_transfer_config is not None
-        and kv_transfer_config.is_kv_transfer_instance
-        and kv_transfer_config.kv_connector != "NixlConnector"
-    ):
-        # A producer's pages are canonical after its prefill, and the decode
-        # side resets a loaded request's cursors (`reset_arrived`). Offload
-        # would copy live decode pages, whose rings are not folded yet.
-        raise ValueError(
-            "GDP replay supports only the NIXL connector (P/D disaggregation), "
-            f"not {kv_transfer_config.kv_connector} (KV cache offload) yet"
-        )
+    if kv_transfer_config is not None and kv_transfer_config.is_kv_transfer_instance:
+        # What a connector stores is a published (canonical) page: a producer's
+        # page after its prefill, or a prefix-cache boundary block. A loaded
+        # request's cursors are reset (`reset_arrived`).
+        unsupported = [
+            name
+            for name in kv_transfer_config.connector_names()
+            if name not in _REPLAY_CONNECTORS
+        ]
+        if unsupported:
+            raise ValueError(
+                f"GDP replay supports the {sorted(_REPLAY_CONNECTORS)} "
+                f"connectors, not {unsupported}"
+            )
+        if kv_transfer_config.has_connector("OffloadingConnector") and (
+            not cache_config.enable_prefix_caching
+        ):
+            raise ValueError(
+                "GDP replay offloads only the prefix-cache boundary pages: "
+                "enable prefix caching"
+            )
     mamba_config = vllm_config.mamba_config
     if (
         mamba_config.enable_stochastic_rounding
