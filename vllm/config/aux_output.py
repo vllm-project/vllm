@@ -16,6 +16,10 @@ class AuxOutputConfig:
     enable_return_routed_experts: bool = False
     """Capture and return routed-experts auxiliary outputs."""
 
+    compact_layers: bool = False
+    """Give the layer axis only the layer visits that route tokens (the MoE
+    layers), in layer-visit order, instead of every decoder layer visit."""
+
     max_bytes: int | None = Field(default=None, gt=0)
     """Initial capacity, or `None` to derive it from the KV cache capacity.
     Grows when every object is referenced."""
