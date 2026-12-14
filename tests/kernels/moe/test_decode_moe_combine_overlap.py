@@ -1,13 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""GEMM2 by blocks of output columns with the FP8 combine of each block
-overlapped (VLLM_ROCM_AITER_MOE_COMBINE_OVERLAP_PARTS) for ROCm AITER's
-DeepSeek-V4.1 a4w4 MoE.
+"""GEMM2 by column blocks (blocks of output columns) with the FP8 combine of
+each block overlapped (VLLM_ROCM_AITER_MOE_COMBINE_OVERLAP_PARTS) for ROCm
+AITER's DeepSeek-V4.1 a4w4 MoE.
 
-The rearranged w2 blocks are AITER's shuffle of the column slices; GEMM2 by
-blocks computes what AITER's MoE computes; on two DP ranks the column-block
-combine gives the bytes of `fp8_combine`, eager and replayed from a CUDA graph,
-and the MoE stays within the FP8 combine's error; by default nothing changes.
+The rearranged w2 column blocks are AITER's shuffle of the column slices; GEMM2
+by column blocks computes what AITER's MoE computes; on two DP ranks the
+column-block combine gives the bytes of `fp8_combine`, eager and replayed from a
+CUDA graph, and the MoE stays within the FP8 combine's error; by default nothing
+changes.
 """
 
 import dataclasses
@@ -662,7 +663,7 @@ def _dp2(rank: int, dp_port: int):
 
 def _combine_blocks(manager, output, blocks, stream) -> None:
     """The manager's column combine into `output` of `blocks` [n, rows, width],
-    each block as GEMM2 by blocks writes it."""
+    each block as GEMM2 by column blocks writes it."""
     num_blocks, rows, _ = blocks.shape
     column_combine = manager.fp8_column_combine(output, rows, num_blocks)
     for i in range(num_blocks):
@@ -852,8 +853,9 @@ def test_dp2_moe_within_fp8_combine_error():
     replayed from a CUDA graph) is the sum of the ranks' expert outputs within
     the FP8 combine's error, for a rank without tokens, below the FP8 combine's
     threshold (no FP8), below the overlap's (the stock FP8 combine) and
-    overlapped, also with even sizes, where the stock combine would use AITER's
-    custom reduce-scatter."""
+    overlapped, with equal and unequal rows per rank. The ROCm AITER custom
+    reduce-scatter does not run here (no FULL CUDA graph of a uniform batch);
+    `test_column_combine_where_moe_combine_takes_fp8` covers that decision."""
     from vllm.utils.network_utils import get_open_port
 
     _skip_without_stage2_override()

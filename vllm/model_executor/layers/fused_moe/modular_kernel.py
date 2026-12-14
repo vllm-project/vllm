@@ -200,8 +200,8 @@ class TopKWeightAndReduce(ABC):
 
 
 class ColumnCombine(Protocol):
-    """A combine of the expert outputs fed one block of output columns at a
-    time (see `FusedMoEPrepareAndFinalizeModular.column_combine`)."""
+    """A combine of the expert outputs fed one column block (a block of output
+    columns) at a time; see `FusedMoEPrepareAndFinalizeModular.column_combine`."""
 
     def add(self, index: int, block: torch.Tensor, stream: torch.cuda.Stream) -> None:
         """Combine block `index`, a contiguous [rows, width] tensor of all the
@@ -1001,8 +1001,8 @@ class FusedMoEExpertsModular(FusedMoEExperts):
     above.
     """
 
-    # Experts that compute GEMM2 in this many blocks of output columns can
-    # combine each block as soon as it is computed (see
+    # Experts that compute GEMM2 in this many column blocks can combine each
+    # block as soon as it is computed (see
     # `FusedMoEPrepareAndFinalizeModular.column_combine`). Their output must be
     # reduced over top-k by GEMM2 (`TopKWeightAndReduceNoOP`).
     gemm2_column_blocks: int = 0

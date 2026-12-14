@@ -571,10 +571,11 @@ def rearrange_column_blocks_(
 
 
 def column_blocks(t: torch.Tensor, num_blocks: int) -> list[torch.Tensor]:
-    """Views of the blocks of a shuffled w2 [E, H, I / 2] or of its scale
-    [E * H, S] after `rearrange_column_blocks_(t, E, num_blocks)`: the block of
-    output columns `i * H / num_blocks:(i + 1) * H / num_blocks` of every
-    expert, as AITER's shuffle lays out those columns of the unshuffled tensor."""
+    """Views of the column blocks of a shuffled w2 [E, H, I / 2] or of its
+    scale [E * H, S] after `rearrange_column_blocks_(t, E, num_blocks)`: block
+    `i` holds the output columns `i * H / num_blocks:(i + 1) * H / num_blocks`
+    of every expert, as AITER's shuffle lays out those columns of the
+    unshuffled tensor."""
     if t.dim() == 3:
         shape = (t.shape[0], t.shape[1] // num_blocks, *t.shape[2:])
     else:
@@ -640,11 +641,10 @@ def _gemm2_in_column_blocks(
     stream: torch.cuda.Stream | None,
 ) -> torch.Tensor:
     """AITER `_stage2_override` for w2 and its scale rearranged into column
-    blocks: GEMM2 one block of output columns at a time, each into its own
-    contiguous [M, H / num_blocks] slice of AITER's output. Each block goes to
-    `combine`, which combines it on `stream` while the next block is computed;
-    without `combine` the blocks are copied into `output` [M, H]. Returns
-    `output`."""
+    blocks: GEMM2 one column block at a time, each into its own contiguous
+    [M, H / num_blocks] slice of AITER's output. Each block goes to `combine`,
+    which combines it on `stream` while the next block is computed; without
+    `combine` the blocks are copied into `output` [M, H]. Returns `output`."""
     a2, w1, w2, sorted_ids, sorted_expert_ids, num_valid_ids, moe_out, topk = (
         _checked_stage2_args(stage2_args, stage2_kwargs, output)
     )
@@ -1210,7 +1210,7 @@ class AiterMxfp4Experts(AiterExperts):
         return None
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
-        """Rearrange w2 and its scale into blocks of output columns for
+        """Rearrange w2 and its scale into column blocks for
         `_gemm2_in_column_blocks` (VLLM_ROCM_AITER_MOE_COMBINE_OVERLAP_PARTS)
         and mark both with `gemm2_column_blocks`; marked tensors are not
         rearranged again. The layer then computes GEMM2 by column blocks on
@@ -1229,7 +1229,13 @@ class AiterMxfp4Experts(AiterExperts):
         if not rearranged:
             reason = self._gemm2_column_blocks_unsupported(w2, w2_scale, num_blocks)
             if reason is not None:
-                logger.warning_once(
+                # Expected for layers of other models, e.g. a draft model's.
+                log_once = (
+                    logger.warning_once
+                    if self.moe_config.use_mxfp4_w4a4_dsv4
+                    else logger.info_once
+                )
+                log_once(
                     "VLLM_ROCM_AITER_MOE_COMBINE_OVERLAP_PARTS=%d is not used for "
                     "an MoE layer: %s.",
                     num_blocks,
@@ -1243,8 +1249,8 @@ class AiterMxfp4Experts(AiterExperts):
         self.gemm2_column_blocks = num_blocks
         self._overlap_stream = column_combine_stream(w2.device)
         logger.info_once(
-            "AITER MoE computes GEMM2 in %d blocks of output columns and "
-            "FP8-combines each block as soon as it is computed.",
+            "AITER MoE computes GEMM2 in %d column blocks and FP8-combines "
+            "each block as soon as it is computed.",
             num_blocks,
         )
 

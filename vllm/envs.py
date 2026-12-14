@@ -1446,13 +1446,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
         os.getenv("VLLM_ROCM_AITER_MOE_DISPATCH_POLICY", "0")
     ),
     # DeepSeek-V4.1 a4w4 AITER MoE with data parallelism and no expert
-    # parallelism, with VLLM_MOE_AG_RS_FP8_COMBINE=1: compute GEMM2 as this many
-    # blocks of output columns (2 or 4; 0 = off) and FP8-combine each block
-    # while the next one is computed. Applies to the steps that take the FP8
-    # combine, so not where the ROCm AITER custom reduce-scatter runs (see
-    # VLLM_MOE_AG_RS_FP8_COMBINE). Needs an AITER whose _fused_moe_impl takes
-    # _stage2_override and, for the layer's shapes, a two-stage AITER MoE config
-    # (AITER raises for a one-stage one).
+    # parallelism, with VLLM_MOE_AG_RS_FP8_COMBINE=1: compute GEMM2 in this many
+    # column blocks (blocks of output columns; 2 or 4, 0 = off) and FP8-combine
+    # each block while the next one is computed. Applies to the steps that take
+    # the FP8 combine, so not where the ROCm AITER custom reduce-scatter runs
+    # (see VLLM_MOE_AG_RS_FP8_COMBINE). Needs an AITER whose _fused_moe_impl
+    # takes _stage2_override and, for the layer's shapes, a two-stage AITER MoE
+    # config (AITER raises for a one-stage one).
     "VLLM_ROCM_AITER_MOE_COMBINE_OVERLAP_PARTS": lambda: int(
         env_with_choices(
             "VLLM_ROCM_AITER_MOE_COMBINE_OVERLAP_PARTS", "0", ["0", "2", "4"]
