@@ -11,23 +11,25 @@ import threading
 import time
 from collections import deque
 from collections.abc import Callable, Iterable
-from typing import NamedTuple
+from typing import Generic, NamedTuple, TypeVar
 
 from vllm.logger import init_logger
-from vllm.v1.kv_offload.tiering.base import JobId
 
 logger = init_logger(__name__)
 
+# Caller's token for a job, handed back unchanged on completion.
+T = TypeVar("T")
 
-class FinishedJob(NamedTuple):
-    job_id: JobId
+
+class FinishedJob(NamedTuple, Generic[T]):
+    job_id: T
     success: bool
     transfer_time: float
     # `time.monotonic()` when the job's last task finished.
     finished_at: float
 
 
-class JobState:
+class JobState(Generic[T]):
     """Thread-safe completion tracker for a set of per-block I/O tasks.
 
     Each task calls task_done(success) when it finishes.
@@ -42,8 +44,8 @@ class JobState:
         "_lock",
     )
 
-    def __init__(self, job_id: JobId, n_tasks: int) -> None:
-        self._job_id: JobId = job_id
+    def __init__(self, job_id: T, n_tasks: int) -> None:
+        self._job_id: T = job_id
         self._n_tasks = n_tasks
         self._completed = 0
         self._success = True
@@ -51,7 +53,7 @@ class JobState:
         self._lock = threading.Lock()
 
     @property
-    def job_id(self) -> JobId:
+    def job_id(self) -> T:
         return self._job_id
 
     def task_done(
@@ -66,7 +68,7 @@ class JobState:
             return self._completed == self._n_tasks, self._success, self._transfer_time
 
 
-class DualQueueThreadPool:
+class DualQueueThreadPool(Generic[T]):
     """Thread pool with two task queues (load and store) and two thread groups.
 
     Load-priority threads drain the load queue first, then fall back to the
@@ -88,7 +90,7 @@ class DualQueueThreadPool:
         self._idle = threading.Condition(lock)
         self._stop = False
         self._threads: list[threading.Thread] = []
-        self._finished_q: deque[FinishedJob] = deque()
+        self._finished_q: deque[FinishedJob[T]] = deque()
         self._inflight_jobs = 0  # guarded by _condition
 
         for i in range(n_read_threads):
@@ -113,7 +115,7 @@ class DualQueueThreadPool:
 
     def enqueue_load(
         self,
-        job_id: JobId,
+        job_id: T,
         n_tasks: int,
         tasks: Iterable[Callable],
     ) -> None:
@@ -127,7 +129,7 @@ class DualQueueThreadPool:
 
     def enqueue_store(
         self,
-        job_id: JobId,
+        job_id: T,
         n_tasks: int,
         tasks: Iterable[Callable],
     ) -> None:
@@ -139,7 +141,7 @@ class DualQueueThreadPool:
                 self._store_q.append((fn, state))
             self._condition.notify(n_tasks)
 
-    def get_finished(self) -> list[FinishedJob]:
+    def get_finished(self) -> list[FinishedJob[T]]:
         # No lock needed: deque is thread-safe for concurrent append/popleft,
         # and the manager is the sole popper.
         jobs = []
