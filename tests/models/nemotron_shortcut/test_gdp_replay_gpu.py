@@ -36,7 +36,7 @@ from vllm.utils.torch_utils import set_default_torch_dtype
 from vllm.v1.attention.backends.utils import compute_causal_conv1d_metadata
 from vllm.v1.worker.mamba_utils import PrefixCachePublish
 
-from .utils import make_config, make_kv_cache_config
+from .utils import make_config, make_kv_cache_config, run_replay
 
 pytestmark = pytest.mark.skipif(
     not current_platform.is_cuda()
@@ -200,7 +200,7 @@ def test_replay_matches_the_cake_decode_path(forward_context, g_clamp):
         cake_out = _normed(cake, cake_out, projected)
         replay_md = _metadata(replay_blocks, num_accepted)
         replay._gdn_metadata = _returning(replay_md)
-        replay._forward_replay(projected, replay_out)
+        run_replay(replay, projected, replay_out)
 
         error = (replay_out.float() - cake_out.float()).norm()
         assert error <= 3e-2 * cake_out.float().norm(), f"step {step}: {error}"
@@ -374,7 +374,7 @@ def _decode(mixer: NemotronShortcutGDPMixer, steps) -> tuple[list[torch.Tensor],
         out = torch.zeros(batch * TOKENS, mixer.num_heads, 64, dtype=torch.bfloat16)
         out = out.cuda()
         mixer._gdn_metadata = _returning(_metadata(blocks, accepted))
-        mixer._forward_replay(rows.clone(), out)
+        run_replay(mixer, rows.clone(), out)
         trackers.commit_sampled(accepted, batch)
         outs.append(out)
         flushes += int(trackers.ring_bank[1]) != bank
@@ -409,11 +409,9 @@ def test_replay_continues_a_real_prefill(forward_context, g_clamp):
         1 + torch.arange(batch, dtype=torch.int32, device="cuda"),
         torch.zeros(batch, dtype=torch.bool, device="cuda"),
         None,
-        resets=True,
     )
     trackers = replay.gdp_replay_trackers
     assert trackers is not None
-    assert trackers.hist_len[1 : 1 + batch].tolist() == [0] * batch
 
     outs, flushes = _decode(replay, steps)
     _assert_windows_match(outs, windows)
@@ -447,7 +445,6 @@ def test_replay_decodes_a_prefill_from_a_different_tp(forward_context, naive_cut
         blocks,
         torch.zeros(batch, dtype=torch.bool, device="cuda"),
         None,
-        resets=True,
     )
     taps = prefill.kv_cache[0][blocks.long(), :3]  # [batch, 3, 704 * heads]
     checkpoint = prefill.kv_cache[1][blocks.long()]  # [batch, heads, 64, 128]
@@ -635,7 +632,7 @@ def test_a_mixed_step_in_place_matches_the_gathered_one(forward_context):
             # layer behind the GPU. (The first step compiles kernels.)
             torch.cuda.set_sync_debug_mode("error" if step else 0)
             try:
-                mixer._forward_replay(projected, out)
+                run_replay(mixer, projected, out)
             finally:
                 torch.cuda.set_sync_debug_mode(0)
             assert mixer.gdp_replay_trackers is not None
@@ -714,7 +711,7 @@ def test_flashinfers_norm_matches_the_layers_norm(forward_context, monkeypatch):
         fi, "gated_rmsnorm", lambda x, z, w, eps, out, enable_pdl=False: out
     )
     core = torch.zeros(tokens, HEADS, 64, dtype=torch.bfloat16, device="cuda")
-    plain._forward_replay(rows.clone(), core)
+    run_replay(plain, rows.clone(), core)
     for a, b in zip(fused.kv_cache, plain.kv_cache):
         assert torch.equal(a, b)
 
@@ -850,7 +847,7 @@ def test_a_rebind_to_the_committed_prefix_compiles_nothing(forward_context):
         mixer._gdn_metadata = _returning(_metadata(blocks, accepted))
         rows = torch.randn(BATCH * TOKENS, width, device="cuda").to(torch.bfloat16)
         out = torch.zeros(BATCH * TOKENS, mixer.num_heads, 64, device="cuda")
-        mixer._forward_replay(rows, out.to(torch.bfloat16))
+        run_replay(mixer, rows, out.to(torch.bfloat16))
 
     step()
     compiled = _compiled_replay_kernels()
@@ -1061,7 +1058,7 @@ def test_a_published_block_continues_like_the_live_request(forward_context):
         )
         md = _metadata(slots.unsqueeze(1).repeat(1, TOKENS), torch.ones_like(slots))
         mixer._gdn_metadata = _returning(md)
-        mixer._forward_replay(torch.cat(windows), out)
+        run_replay(mixer, torch.cat(windows), out)
         outputs = out.view(batch, TOKENS, HEADS, 64).float()
         for family, (_, publisher_kept, _) in enumerate(families):
             if step >= len(publisher_kept):
@@ -1272,7 +1269,7 @@ def test_a_moved_request_continues_bitwise_like_one_that_stayed(forward_context)
             blocks = torch.full((1, TOKENS), block, dtype=torch.int32, device="cuda")
             mixer._gdn_metadata = _returning(_metadata(blocks, ints(1)))
             out = torch.zeros(TOKENS, HEADS, 64, dtype=torch.bfloat16, device="cuda")
-            mixer._forward_replay(window.clone(), out)
+            run_replay(mixer, window.clone(), out)
             trackers = mixer.gdp_replay_trackers
             assert trackers is not None
             trackers.commit_sampled(keep, 1)
@@ -1352,7 +1349,7 @@ def test_a_hit_prefills_from_the_published_block(forward_context):
         out = torch.zeros(TOKENS, HEADS, 64, dtype=torch.bfloat16, device="cuda")
         blocks = torch.full((1, TOKENS), block, dtype=torch.int32, device="cuda")
         mixer._gdn_metadata = _returning(_metadata(blocks, ints(1)))
-        mixer._forward_replay(window.clone(), out)
+        run_replay(mixer, window.clone(), out)
         return out
 
     prompt = rows(5)

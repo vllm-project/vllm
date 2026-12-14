@@ -663,16 +663,14 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         parts then read their rows and write their outputs in place. A short
         prefill chunk can sort among the spec requests; such a step gathers
         and scatters its rows. The model plans the step for every KV-cache
-        group before its first in_proj (`plan_replay_step`), else the
-        forward's first GDP layer does; the first layer of each group resets
-        that group's prefilled blocks.
+        group before its first in_proj (`plan_replay_step`), which also
+        resets the cursors of the step's prefilled blocks.
         """
         md = self._gdn_metadata()
         if md is None:
             core_out.zero_()
             return
         assert self.gate_params is not None and self.gdp_replay_trackers is not None
-        resets = self.gdp_replay_trackers.claim(md)
         if (
             self.A_log.data_ptr() != self.gate_params[0].data_ptr()
             or self.dt_bias.data_ptr() != self.gate_params[1].data_ptr()
@@ -684,7 +682,7 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         # Rows past the step's tokens pad a captured graph; nothing below writes
         # them.
         core_out[num_tokens:].zero_()
-        step = self._replay_step(md)
+        step = self.gdp_replay_trackers.step_of(md)
         num_replay = 0 if step is None else step.num_rows
         if (
             step is None
@@ -699,10 +697,7 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
             if num_replay < num_tokens:
                 rows = slice(num_replay, num_tokens)
                 self._replay_prefill(
-                    projected[rows],
-                    *self._prefill_inputs(md),
-                    resets,
-                    out=core_out[rows],
+                    projected[rows], *self._prefill_inputs(md), out=core_out[rows]
                 )
             return
         spec_idx, prefill_idx = md.spec_token_indx, md.non_spec_token_indx
@@ -710,9 +705,7 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         spec_out = self._replay_rows(projected.index_select(0, spec_idx), step)
         core_out.index_copy_(0, spec_idx, spec_out)
         prefill_rows = projected.index_select(0, prefill_idx)
-        prefill_out = self._replay_prefill(
-            prefill_rows, *self._prefill_inputs(md), resets
-        )
+        prefill_out = self._replay_prefill(prefill_rows, *self._prefill_inputs(md))
         core_out.index_copy_(0, prefill_idx, prefill_out)
 
     @staticmethod
@@ -765,29 +758,33 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         return result
 
     def plan_replay_step(self) -> None:
-        """Plan this step for every KV-cache group.
-
-        The model calls this at the start of its forward, ahead of the first
-        GDP layer's in_proj (`nemotron_shortcut_gdp_plan`), so the bookkeeping
-        kernel never sits between an in_proj GEMM and the replay op: the op
-        overlaps in_proj's tail with PDL, and the step's inputs it reads before
-        its PDL wait are written long before it starts. A layer that finds no
-        plan for its step makes one itself (`_replay_step`)."""
-        md = self._gdn_metadata()
-        if md is not None:
-            self._replay_step(md)
-
-    def _replay_step(self, md: GDNAttentionMetadata) -> GdpReplayStep | None:
-        """This step's op inputs for this layer's KV-cache group: spec-verify
-        windows of up to 1 + num_spec tokens per request, or one-token decodes
-        in a step in which no request drafts (warmup, or one-token chunks);
-        None for a step without either. The forward's first GDP layer plans
-        every group in one launch."""
+        """Start this step's replay bookkeeping: plan the op inputs of every
+        KV-cache group, then reset the cursors of the blocks the step
+        prefills. The model calls this on its first GDP layer once per
+        forward, ahead of every in_proj (`nemotron_shortcut_gdp_plan`), so the
+        bookkeeping kernel never sits between an in_proj GEMM and the replay
+        op: the op overlaps in_proj's tail with PDL, and the step's inputs it
+        reads before its PDL wait are written long before it starts."""
         trackers = self.gdp_replay_trackers
         assert trackers is not None
-        step = trackers.step_of(md)
-        if step is not None:
-            return step
+        trackers.begin_step()
+        md = self._gdn_metadata()
+        if md is None:
+            return
+        step = self._plan_replay(md)
+        if (0 if step is None else step.num_rows) < md.num_actual_tokens:
+            # The prefilled blocks' checkpoints are now the post-prompt states
+            # and their conv rows 0..2 the last three prompt inputs. Only the
+            # first group's blocks (this layer's) hold cursors.
+            trackers.reset(self._prefill_inputs(md)[1])
+
+    def _plan_replay(self, md: GDNAttentionMetadata) -> GdpReplayStep | None:
+        """Plan this step for every KV-cache group, in one launch: spec-verify
+        windows of up to 1 + num_spec tokens per request, or one-token decodes
+        in a step in which no request drafts (warmup, or one-token chunks).
+        Returns this layer's group's plan; None for a step without either."""
+        trackers = self.gdp_replay_trackers
+        assert trackers is not None
         if md.spec_sequence_masks is not None:
             assert md.spec_query_start_loc is not None
             batch, tokens = md.num_spec_decodes, self.num_spec + 1
@@ -926,14 +923,10 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         state_indices: torch.Tensor,
         has_initial_state: torch.Tensor | None,
         conv_metadata: GDNAttentionMetadata | None,
-        resets: bool,
         out: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """The regular prefill on whole in_proj rows and the gated norm, into
-        `out` if given; then, with `resets` (the group's first GDP layer this
-        step), zero the trackers of the prefilled blocks, whose checkpoint is
-        now the post-prompt state and whose conv rows 0..2 hold the last three
-        prompt inputs.
+        `out` if given.
 
         The norm is FlashInfer's `gated_rmsnorm`, the kernel and arithmetic of
         the replay op's own norm, so prefill and decode rows take the same
@@ -968,9 +961,6 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         gated_rmsnorm(
             out, gate, self.norm.weight, self.norm.eps, out=out, enable_pdl=True
         )
-        if resets:
-            assert self.gdp_replay_trackers is not None
-            self.gdp_replay_trackers.reset(state_indices)
         return out
 
     def _prefill(

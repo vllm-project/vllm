@@ -22,8 +22,8 @@ that column belongs to the request alone.
 Each step, one kernel plans the op inputs for every group (`GdpReplayStep`)
 and draws the step's stochastic-rounding seeds, one per GDP layer. The model
 launches it at the start of its forward, before any in_proj, so no layer's
-in_proj -> replay op PDL chain has it in between; a GDP layer that runs
-without that plan makes it itself. After sampling, the model runner commits
+in_proj -> replay op PDL chain has it in between, and resets the cursors of
+the blocks the step prefills. After sampling, the model runner commits
 the step's accepted counts (`commit_sampled`) and, with prefix caching,
 publishes states at block boundaries; before the next forward it moves
 requests that changed blocks (`migrate`).
@@ -48,11 +48,6 @@ if TYPE_CHECKING:
 # The op's default flush threshold: a step with hist_len >= FLUSH_MIN folds
 # the history into the checkpoint.
 FLUSH_MIN = 9
-
-# Set on a step's attention metadata by the first GDP layer of its group to
-# run, and the step's plan for the group.
-_CLAIMED = "_gdp_replay_claimed"
-_STEP = "_gdp_replay_step"
 
 # Rows per program of the after-sampling commit.
 _COMMIT_BLOCK = 128
@@ -601,6 +596,10 @@ class GdpReplayTrackers:
         """The GDP layers sharing these trackers, in model order."""
         self._group_layers: list[str] | None = None
         """One layer per KV-cache group, the first layer's group first."""
+        self._steps: dict[int, GdpReplayStep] = {}
+        """This step's plan of each KV-cache group, by the id of the group's
+        attention metadata, which every layer of the group shares; cleared at
+        the start of every step (`begin_step`)."""
         self._no_dst = torch.empty(1, dtype=torch.int64)
         self.step_slots = torch.zeros(0, dtype=torch.int32)
         """The last plan's slot per row (first group), for `commit_sampled`."""
@@ -725,17 +724,10 @@ class GdpReplayTrackers:
         16-B aligned int64 [1]."""
         return self.seeds[layer, :1]
 
-    @staticmethod
-    def claim(metadata: object) -> bool:
-        """True for the first GDP layer of a KV-cache group to run this step.
-
-        Every layer of a group gets the same attention metadata object, and
-        the runner builds a new one each step, so the first layer to see it
-        resets the group's prefilled blocks and the rest skip it."""
-        if getattr(metadata, _CLAIMED, False):
-            return False
-        setattr(metadata, _CLAIMED, True)
-        return True
+    def begin_step(self) -> None:
+        """Drop the last step's plans; the model's planning op calls this
+        first every step."""
+        self._steps.clear()
 
     def group_metadata(
         self, context: Mapping[str, object] | None, metadata: object
@@ -765,10 +757,9 @@ class GdpReplayTrackers:
         return groups
 
     def reset(self, slots: torch.Tensor) -> None:
-        """Zero the trackers of freshly prefilled blocks. Padding rows hold
-        NULL_BLOCK_ID (0), a block no request owns, so writing it is harmless.
-        Every group resets its own blocks; only the first group's are read,
-        and the others' columns belong to no other request.
+        """Zero the trackers of freshly prefilled blocks, the first group's.
+        Padding rows hold NULL_BLOCK_ID (0), a block no request owns, so
+        writing it is harmless.
         `index_fill_`, not `tracker[index] = 0`: assigning a Python scalar
         copies it to the device with a blocking memcpy."""
         self.trackers.index_fill_(1, slots.long(), 0)
@@ -785,8 +776,8 @@ class GdpReplayTrackers:
         """Plan this step's op inputs for every KV-cache group, `padded` rows
         of `tokens`-wide windows over `num_rows` scheduled tokens; group g's
         slots are `slots[g]` (the first group's hold the cursors). Called once
-        per step, by the model's planning op or else the forward's first GDP
-        layer; each group's plan is kept on its metadata for its layers."""
+        per step, by the model's planning op; each group's layers find its
+        plan with `step_of`."""
         num_groups = len(slots)
         batch = slots[0].size(0)
         loc = query_start_loc[: batch + 1].contiguous()
@@ -839,7 +830,7 @@ class GdpReplayTrackers:
                 padded=padded,
                 dst=dst,
             )
-            setattr(metadata, _STEP, step)
+            self._steps[id(metadata)] = step
             steps.append(step)
         return steps
 
@@ -1302,11 +1293,10 @@ class GdpReplayTrackers:
 
         return launch
 
-    @staticmethod
-    def step_of(metadata: object) -> GdpReplayStep | None:
-        """The plan of `metadata`'s group this step, if the model's planning
-        op or the forward's first GDP layer has made it."""
-        return getattr(metadata, _STEP, None)
+    def step_of(self, metadata: object) -> GdpReplayStep | None:
+        """This step's plan of `metadata`'s group; None for a step without
+        replay rows."""
+        return self._steps.get(id(metadata))
 
 
 def validate_gdp_replay(vllm_config: VllmConfig) -> None:

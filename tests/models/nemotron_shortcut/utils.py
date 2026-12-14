@@ -13,6 +13,14 @@ from vllm.platforms import current_platform
 from .configuration_nemotron4 import Nemotron4Config, Nemotron4TextConfig
 
 
+def run_replay(mixer, rows: torch.Tensor, out: torch.Tensor) -> None:
+    """A GDP layer's replay forward as the model runs it: the forward's first
+    GDP layer plans the step first (`nemotron_shortcut_gdp_plan`)."""
+    if mixer.gdp_replay_layer == 0:
+        mixer.plan_replay_step()
+    mixer._forward_replay(rows, out)
+
+
 def make_config(**overrides) -> Nemotron4TextConfig:
     kwargs = dict(
         vocab_size=128,

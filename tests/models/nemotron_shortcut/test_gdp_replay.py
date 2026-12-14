@@ -29,7 +29,7 @@ from vllm.models.nemotron_shortcut.nvidia.gdp_replay import (
 )
 from vllm.v1.worker.mamba_utils import PrefixCachePublish
 
-from .utils import make_config, make_kv_cache_config
+from .utils import make_config, make_kv_cache_config, run_replay
 
 HEADS, NUM_BLOCKS = 2, 12
 
@@ -365,16 +365,17 @@ def test_a_copy_on_write_after_a_rebind_copies_the_cursors():
     assert trackers.trackers[:, 7].tolist() == [5, 2, 1, 4]
 
 
-def test_the_first_layer_to_see_a_steps_metadata_claims_it():
-    step, other_group, next_step = (
-        SimpleNamespace(),
-        SimpleNamespace(),
-        SimpleNamespace(),
-    )
-    assert GdpReplayTrackers.claim(step)
-    assert not GdpReplayTrackers.claim(step)
-    assert GdpReplayTrackers.claim(other_group)
-    assert GdpReplayTrackers.claim(next_step)
+def test_each_step_starts_without_the_last_steps_plans():
+    """A runner may hand a later step the same metadata object; it must not
+    find the last step's plan on it."""
+    trackers = _bound_trackers(NUM_BLOCKS, 8)
+    group = SimpleNamespace()
+    loc = torch.tensor([0, 1], dtype=torch.int32)
+    slots = [torch.tensor([5], dtype=torch.int32)]
+    trackers.plan_step([group], slots, loc, tokens=1, padded=1, num_rows=1)
+    assert trackers.step_of(group) is not None
+    trackers.begin_step()
+    assert trackers.step_of(group) is None
 
 
 # --- The mixer -----------------------------------------------------------
@@ -630,7 +631,7 @@ def test_the_forwards_first_layer_plans_every_group():
         num_rows=5,
     )
     for group, step in zip(groups, steps):
-        assert GdpReplayTrackers.step_of(group) is step
+        assert trackers.step_of(group) is step
     assert steps[0].slots.tolist() == [5, 7, 0] and steps[1].slots.tolist() == [2, 9, 0]
     # One cursor set per request, shared by the groups.
     assert steps[0].valid_len is steps[1].valid_len
@@ -638,7 +639,7 @@ def test_the_forwards_first_layer_plans_every_group():
     assert steps[0].valid_len.tolist() == [4, 1, 0]
     # Request 1's single token lands at row 4 of the 2 x 4 rectangle.
     assert steps[0].dst is not None and steps[0].dst.tolist() == [0, 1, 2, 3, 4]
-    assert GdpReplayTrackers.step_of(SimpleNamespace()) is None
+    assert trackers.step_of(SimpleNamespace()) is None
 
 
 def test_the_cursors_live_at_the_first_groups_blocks():
@@ -706,12 +707,12 @@ class _Pool:
 def test_every_group_gets_its_requests_cursors_over_many_steps(
     seed, num_groups, tokens
 ):
-    """Requests arrive (every group resets its new blocks, as the prefill
-    does), finish and free blocks that later go to any group, sit out steps and
-    change batch order; ragged windows and padding rows. Every group's plan
-    carries its own blocks and the request's cursors by the op's rule, each
-    step committed right after sampling (the runner passes every batch row,
-    prefill rows after the planned ones)."""
+    """Requests arrive (their new blocks' cursors reset, as the planner does
+    for prefilled blocks), finish and free blocks that later go to any group,
+    sit out steps and change batch order; ragged windows and padding rows.
+    Every group's plan carries its own blocks and the request's cursors by the
+    op's rule, each step committed right after sampling (the runner passes
+    every batch row, prefill rows after the planned ones)."""
     rng = random.Random(seed)
     modulus = 4 + 4 * ((tokens + 3) // 4)
     num_blocks = 1 + num_groups * 24
@@ -800,7 +801,7 @@ def test_a_standalone_layer_keeps_its_own_trackers(forward_context):
 def _run(mixer, metadata, projected):
     mixer._gdn_metadata = lambda: metadata
     core_out = torch.zeros(projected.size(0), HEADS, 64, dtype=projected.dtype)
-    mixer._forward_replay(projected, core_out)
+    run_replay(mixer, projected, core_out)
     return core_out
 
 
@@ -829,6 +830,29 @@ def _spec_metadata(slots, query_lens, num_accepted, num_spec):
         spec_query_start_loc=loc,
         num_accepted_tokens=torch.tensor(num_accepted, dtype=torch.int32),
     )
+
+
+def test_the_planner_resets_the_blocks_a_step_prefills(forward_context):
+    """A mixed step: the spec rows' blocks keep their cursors for the op, the
+    prefilled block's start over from its new checkpoint."""
+    first, _ = _replay_group(num_spec=3)
+    trackers = first.gdp_replay_trackers
+    trackers.trackers[:, 5] = torch.tensor([1, 3, 1, 0], dtype=torch.int32)
+    trackers.trackers[:, 9] = torch.tensor([2, 6, 1, 0], dtype=torch.int32)
+    metadata = _spec_metadata([5, 7], [4, 4], [1, 1], num_spec=3)
+    metadata.num_actual_tokens += 3
+    metadata.num_prefills = 1
+    metadata.non_spec_query_start_loc = torch.tensor([0, 3], dtype=torch.int32)
+    metadata.non_spec_state_indices_tensor = torch.tensor([9], dtype=torch.int32)
+    metadata.has_initial_state = torch.zeros(1, dtype=torch.bool)
+    first._gdn_metadata = lambda: metadata
+
+    first.plan_replay_step()
+
+    assert trackers.trackers[:, 9].tolist() == [0, 0, 0, 0]
+    assert trackers.trackers[:, 5].tolist()[:3] == [1, 3, 1]
+    step = trackers.step_of(metadata)
+    assert step is not None and step.base.tolist()[:2] == [1, 0]
 
 
 def test_gate_params_are_the_loaded_parameters(forward_context):
@@ -976,7 +1000,7 @@ def test_profile_runs_zero_the_output(forward_context, fake_op):
     first, _ = _replay_group(num_spec=3)
     first._gdn_metadata = lambda: None
     core_out = torch.full((4, HEADS, 64), float("nan"), dtype=torch.bfloat16)
-    first._forward_replay(_projected(4), core_out)
+    run_replay(first, _projected(4), core_out)
     assert not fake_op.calls and not core_out.any()
 
 
@@ -988,7 +1012,7 @@ def test_full_windows_write_the_layer_output_in_place(forward_context, fake_op):
     projected = _projected(10)
     core_out = torch.full((10, HEADS, 64), float("nan"), dtype=torch.bfloat16)
     first._gdn_metadata = lambda: metadata
-    first._forward_replay(projected, core_out)
+    run_replay(first, projected, core_out)
 
     args, kwargs = fake_op.calls[0]
     assert kwargs["out"].data_ptr() == core_out.data_ptr()
@@ -1147,7 +1171,7 @@ class _SeedRecordingOp(_FakeOp):
 def test_one_plan_per_step_serves_every_group_and_layer(forward_context, monkeypatch):
     """GDP layers in KV-cache groups as vLLM lays them out (layer i in group
     i % G): the step is planned once for every group, by the model ahead of
-    the first in_proj or else by the forward's first GDP layer,
+    the first in_proj,
     each layer gets its group's blocks and the request's cursors, and every
     layer rounds with its own seed, fresh each step."""
     op = _install(_SeedRecordingOp(), monkeypatch)
@@ -1182,11 +1206,9 @@ def test_one_plan_per_step_serves_every_group_and_layer(forward_context, monkeyp
         with set_forward_context(context, get_current_vllm_config()):
             for i, m in enumerate(mixers):
                 m._gdn_metadata = lambda md=metadatas[i % num_groups]: md
-            if step % 2 == 0:
-                # The model plans ahead of the first in_proj; on odd steps the
-                # first layer plans when it gets there, with the same result.
-                mixers[0].plan_replay_step()
-                assert len(plans) == step + 1 and not op.inputs
+            # The model plans ahead of the first in_proj.
+            mixers[0].plan_replay_step()
+            assert len(plans) == step + 1 and not op.inputs
             for m in mixers:
                 projected = _projected(2 * tokens)
                 out = torch.zeros(2 * tokens, HEADS, 64, dtype=projected.dtype)
