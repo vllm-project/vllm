@@ -5,10 +5,12 @@ import threading
 from contextlib import ExitStack, contextmanager
 from copy import deepcopy
 from dataclasses import dataclass, replace
+from types import SimpleNamespace
 
 import msgspec
 import pytest
 import torch
+import torch.distributed as dist
 import zmq
 from prometheus_client import REGISTRY
 
@@ -39,8 +41,13 @@ from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import (
     MultiConnector,
     MultiKVConnectorHandshakeMetadata,
 )
-from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1 import owner, worker
+from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1 import (
+    owner,
+    transport,
+    worker,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1 import scheduler as policy
+from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.config import PeerL1Config
 from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.connector import (
     PeerL1Connector,
     supported_groups,
@@ -1026,3 +1033,73 @@ def test_pin_budget_counts_retained_sliding_block(peer_config):
         counts = peer._local_sliding_counts(request, 0, lambda *_: False)
         # 48 tokens need three full blocks and nine sliding blocks.
         assert peer._full_budget(48, 0, peer.pin_cap, counts) == 32
+
+
+def test_ipc_worker_registers_dp_caches_in_index_mode_without_rdma(
+    peer_config, monkeypatch
+):
+    config = peer_config.vllm_config
+    config.parallel_config.data_parallel_size = 2
+    config.cache_config.kv_cache_layout = "BLHNC"
+    cache, views = allocate_kv_caches(
+        config,
+        peer_config.kv_cache_config.kv_cache_groups,
+        peer_config.kv_cache_config.num_blocks,
+        device="cpu",
+    )
+    monkeypatch.setenv("PEER_INDEX_TEST_SECRET", "local")
+    options = dict(
+        index_endpoint="tcp://127.0.0.1:25002",
+        control_host="127.0.0.1",
+        control_port=25010,
+        shared_secret_env="PEER_INDEX_TEST_SECRET",
+    )
+    settings = PeerL1Config.from_options(options)
+    for name in options.keys() - {"index_endpoint"}:
+        with pytest.raises(ValueError):
+            PeerL1Config.from_options({k: v for k, v in options.items() if k != name})
+    monkeypatch.setattr(transport, "TRANSPORTS", {})
+    (base,) = views.memory.base_tensors
+    storage = base.untyped_storage()
+    monkeypatch.setattr(torch.UntypedStorage, "device", torch.device("cuda"))
+    monkeypatch.setattr(torch.UntypedStorage, "_share_cuda_", lambda _: (0, b"handle"))
+    monkeypatch.setattr(torch.UntypedStorage, "_new_shared_cuda", lambda *_: storage)
+    monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 0)
+    monkeypatch.setattr(
+        torch.cuda, "Stream", lambda **_: SimpleNamespace(synchronize=lambda: None)
+    )
+    monkeypatch.setattr(worker, "IpcCopier", lambda *args: object())
+    monkeypatch.setattr(
+        worker, "get_dp_group", lambda: SimpleNamespace(cpu_group=object())
+    )
+    monkeypatch.setattr(dist, "get_world_size", lambda group: 2)
+
+    def gather(output, value, group):
+        local, secret = value
+        other = replace(
+            local,
+            rank=1,
+            endpoint=settings.endpoint(1),
+            epoch=42,
+            instance_id="other-engine",
+            handles={0: (0, b"remote handle")},
+        )
+        output[:] = [value, (other, secret)]
+
+    monkeypatch.setattr(dist, "all_gather_object", gather)
+    peer = PeerWorker(config, cache, peer_config=settings)
+    try:
+        peer.register_kv_caches(views)
+        handshake = peer.get_handshake_metadata()
+        assert handshake is not None
+        a, b = handshake.members
+        assert (a.endpoint, b.endpoint) == (settings.endpoint(0), settings.endpoint(1))
+        assert (
+            a.instance_id == b.instance_id
+            and handshake.credential == settings.credential
+        )
+        assert not (a.rdma or b.rdma or a.handles or b.handles)
+        assert peer._imported_storages == {1: storage}
+        assert peer._rdma is None
+    finally:
+        peer.close()

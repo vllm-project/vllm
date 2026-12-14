@@ -84,8 +84,9 @@ vllm serve ibm-research/PowerMoE-3b \
 
 - Every instance needs `"kv_load_failure_policy": "recompute"` and the same
   secret.
-- An instance reads only from the instances it reaches through `peer_seeds`.
-  To share in both directions, list each instance in the other's seeds.
+- With direct discovery, an instance reads from the instances it reaches
+  through `peer_seeds`. To share in both directions, list each instance in
+  the other's seeds.
 - DP rank `r` listens on TCP port `control_port + r`.
   Allow peers to reach this port and each KV events port (base port plus DP index).
 - All instances must use the same prefix-caching hash algorithm and the same
@@ -134,6 +135,23 @@ cross-instance options above:
 }
 ```
 
+## Start a placement index
+
+Direct discovery is the default. To use an index, set the same secret in the
+environment of the index and every engine, then start the membership service
+on a numeric IP address reachable by all ranks.
+
+```bash
+python -m vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.index \
+  --endpoint tcp://10.0.0.1:28000 --shared-secret-env PEER_L1_SECRET
+```
+
+The membership service uses the endpoint port (28000 here). The placement
+forwarder publishes on the next port (28001). Anyone who can reach this PUB
+port can read the same prompt content as on the KV events ports. Restrict both
+index ports to participating ranks on a trusted network. In the cross-instance
+example, replace `peer_seeds` with `"index_endpoint": "tcp://10.0.0.1:28000"`.
+
 ## Options
 
 Set these options in `kv_connector_extra_config`. Unknown keys are rejected.
@@ -145,6 +163,7 @@ Set these options in `kv_connector_extra_config`. Unknown keys are rejected.
 | `control_host` | Empty | Numeric IPv4 address that other instances use to reach this instance. Required across instances. |
 | `control_port` | `0` | Base TCP port. DP rank `r` uses `control_port + r`, which must be between 1 and 65535. |
 | `peer_seeds` | `[]` | Control endpoints of other instances, as `tcp://<IP>:<port>`. At most 128. |
+| `index_endpoint` | Unset | TCP membership endpoint of the placement index. Requires `control_host`, `control_port` and `shared_secret_env`. |
 | `shared_secret_env` | Empty | Name of an environment variable that holds the shared secret. Required with `control_host`. The variable must be set and nonempty for every worker. The secret cannot be set directly. |
 | `rdma_transport` | Unset | RDMA transport name; `mori` is the only one provided. If unset, exactly one transport must be installed. |
 | `read_timeout_s` | `1.0` | RDMA only. A read that makes no progress for this many seconds fails, and the prefix is recomputed. |

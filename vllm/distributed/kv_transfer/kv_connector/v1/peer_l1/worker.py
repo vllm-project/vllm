@@ -96,10 +96,8 @@ def memory_descriptor(
     )
     return PeerMemory(
         rank=rank,
-        endpoint=peer_config.endpoint(rank)
-        if peer_config.instance_id
-        else ipc_endpoint(),
-        ipc_endpoint=ipc_endpoint() if peer_config.instance_id else "",
+        endpoint=peer_config.endpoint(rank) if peer_config.host else ipc_endpoint(),
+        ipc_endpoint=ipc_endpoint() if peer_config.host else "",
         kv_events_endpoint=kv_events_endpoint(vllm_config, peer_config.host),
         epoch=epoch,
         host=socket.gethostname(),

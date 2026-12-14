@@ -20,7 +20,7 @@ from vllm.v1.metrics.loggers import StatLoggerBase
 @multi_gpu_test(num_gpus=2)
 @pytest.mark.distributed
 @pytest.mark.parametrize("async_scheduling", [False, True])
-def test_peer_worker_restores_prefix_on_another_dp_rank(async_scheduling):
+def test_peer_worker_restores_prefix_on_another_dp_rank(async_scheduling, peer_options):
     prompt = "Explain how a computer executes a program. " * 32
 
     async def run(peer, expected=None):
@@ -64,7 +64,9 @@ def test_peer_worker_restores_prefix_on_another_dp_rank(async_scheduling):
                 if peer
                 else None,
                 kv_transfer_config=KVTransferConfig(
-                    kv_connector="PeerL1Connector", kv_role="kv_both"
+                    kv_connector="PeerL1Connector",
+                    kv_role="kv_both",
+                    kv_connector_extra_config=peer_options,
                 )
                 if peer
                 else None,

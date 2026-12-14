@@ -8,6 +8,7 @@ import math
 import os
 from dataclasses import dataclass, field
 from typing import Any
+from urllib.parse import urlsplit
 
 import regex as re
 
@@ -24,6 +25,28 @@ _MAX_CONTROL_PORT = 65535
 _MAX_SEEDS = 128
 
 
+def tcp_address(endpoint: str) -> tuple[str, int]:
+    parsed = urlsplit(endpoint)
+    host, port = parsed.hostname or "", parsed.port
+    ip = ipaddress.ip_address(host)
+    authority = f"[{host}]" if ip.version == 6 else host
+    if (
+        ip.is_unspecified
+        or port is None
+        or not 0 < port <= _MAX_CONTROL_PORT
+        or endpoint != f"tcp://{authority}:{port}"
+    ):
+        raise ValueError("Expected a numeric TCP endpoint.")
+    return host, port
+
+
+def feed_endpoint(endpoint: str) -> str:
+    _, port = tcp_address(endpoint)
+    if port == _MAX_CONTROL_PORT:
+        raise ValueError("index_endpoint must leave room for its PUB port.")
+    return f"{endpoint.rsplit(':', 1)[0]}:{port + 1}"
+
+
 @dataclass(frozen=True)
 class PeerL1Config:
     """An empty instance ID selects IPC within the local DP group."""
@@ -36,6 +59,7 @@ class PeerL1Config:
     credential: bytes = field(default=b"", repr=False)
     rdma_transport: str | None = None
     timeout_s: float = _DEFAULT_READ_TIMEOUT_S
+    index_endpoint: str = ""
 
     @classmethod
     def from_options(cls, options: dict[str, Any]) -> "PeerL1Config":
@@ -45,6 +69,7 @@ class PeerL1Config:
             "control_host",
             "control_port",
             "peer_seeds",
+            "index_endpoint",
             "shared_secret_env",
             "rdma_transport",
             "read_timeout_s",
@@ -67,6 +92,7 @@ class PeerL1Config:
         if options.get("control_host") and not secret_env:
             raise ValueError("control_host requires shared_secret_env.")
         result = cls(
+            index_endpoint=options.get("index_endpoint", ""),
             instance_id=str(options.get("instance_id", "")),
             kv_compatibility_id=str(options.get("kv_compatibility_id", "")),
             host=str(options.get("control_host", "")),
@@ -80,24 +106,31 @@ class PeerL1Config:
             raise ValueError("read_timeout_s must be finite and positive.")
         if result.rdma_transport is not None:
             transport_loader(result.rdma_transport)
-        configured = (
-            result.instance_id
-            or result.kv_compatibility_id
-            or result.host
-            or result.port
-            or result.seeds
-        )
-        if configured:
-            if not (
-                result.instance_id
-                and result.kv_compatibility_id
-                and result.host
-                and 0 < result.port <= _MAX_CONTROL_PORT
+        cross_instance = bool(result.instance_id or result.kv_compatibility_id)
+        if "index_endpoint" in options:
+            if not isinstance(result.index_endpoint, str) or not result.index_endpoint:
+                raise ValueError("index_endpoint must be a nonempty TCP endpoint.")
+            feed_endpoint(result.index_endpoint)
+            if result.rdma_transport and not cross_instance:
+                raise ValueError(
+                    "An indexed RDMA transport requires cross-instance IDs."
+                )
+            if result.seeds:
+                raise ValueError("Omit peer_seeds when using index_endpoint.")
+        elif result.host or result.port or result.seeds:
+            cross_instance = True
+        if cross_instance or result.index_endpoint:
+            if cross_instance and not (
+                result.instance_id and result.kv_compatibility_id
             ):
                 raise ValueError(
                     "PeerL1Connector requires instance_id, kv_compatibility_id, "
                     f"control_host and a control_port from 1 to {_MAX_CONTROL_PORT} "
                     "for cross-instance sharing."
+                )
+            if not result.host or not 0 < result.port <= _MAX_CONTROL_PORT:
+                raise ValueError(
+                    "Peer L1 TCP requires control_host and a valid control_port."
                 )
             address = ipaddress.ip_address(result.host)
             if address.version == 6:

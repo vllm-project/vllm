@@ -3,7 +3,9 @@
 """Three processes batch IPC reads from two owners and release their grants."""
 
 from contextlib import ExitStack
+from dataclasses import replace
 
+import msgspec
 import pytest
 import torch
 import torch.distributed as dist
@@ -12,11 +14,26 @@ import torch.multiprocessing as mp
 from tests.v1.core.test_prefix_caching import make_request
 from tests.v1.core.utils import new_kv_cache_group
 from tests.v1.kv_connector.unit.peer_l1.utils import wait_until
+from vllm.distributed.kv_events import BlockStored, KVEventBatch, ZmqEventPublisher
+from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.config import (
+    PeerL1Config,
+    feed_endpoint,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.data import PeerMemory
+from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.index import IndexResolver
 from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.owner import PeerOwner
+from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.placement import (
+    ForwardedPlacement,
+    PlacementReplica,
+    PlacementSlot,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.ranges import (
     ByteRanges,
     RangePlan,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.registry import (
+    MANIFEST_VERSION,
+    Manifest,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.session import (
     Granted,
@@ -35,7 +52,7 @@ from vllm.v1.core.kv_cache_utils import init_none_hash
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig
 
 
-def _copy_rank(rank, rendezvous, group_bytes):
+def _copy_rank(rank, rendezvous, group_bytes, options):
     device = rank % 2
     torch.accelerator.set_device_index(device)
     world = 3
@@ -46,10 +63,12 @@ def _copy_rank(rank, rendezvous, group_bytes):
     source = ((rank << 50) + (block_ids << 32) + columns).contiguous()
     torch.accelerator.synchronize()
     storage = source.untyped_storage()
+    config = PeerL1Config.from_options(options)
+    private = ipc_endpoint()
     local = PeerMemory(
         rank,
-        ipc_endpoint(),
-        f"tcp://127.0.0.1:{5557 + rank}",
+        config.endpoint(rank) if options else private,
+        f"tcp://127.0.0.1:{config.port + world + rank}",
         rank + 1,
         "local",
         "ipc-test",
@@ -57,8 +76,11 @@ def _copy_rank(rank, rendezvous, group_bytes):
         tuple((((0, block_bytes, length),),) for length in group_bytes),
         {peer: storage._share_cuda_() for peer in range(world) if peer != rank},
         backing_bytes=storage.nbytes(),
+        instance_id="ipc-test",
+        ipc_endpoint=private if options else "",
     )
-    handshake = exchange_handshake(local, group=dist.group.WORLD)
+    handshake = exchange_handshake(local, config.credential, group=dist.group.WORLD)
+    members = tuple(replace(m, handles={}, ipc_endpoint="") for m in handshake.members)
     group = new_kv_cache_group(
         ["kv"],
         AttentionSpec(block_size=16, num_kv_heads=1, head_size=8, dtype=torch.float16),
@@ -68,7 +90,16 @@ def _copy_rank(rank, rendezvous, group_bytes):
     )
     pool = BlockPool(32, enable_caching=True, hash_block_size=16)
     owner.bind(pool)
-    owner.server = OwnerServer(local.endpoint, local.epoch, handshake.credential)
+    owner.server = OwnerServer(
+        private,
+        local.epoch,
+        handshake.credential,
+        tcp_endpoint=local.endpoint if options else "",
+        descriptor=msgspec.json.encode(members[rank]),
+        members=msgspec.json.encode(
+            Manifest(MANIFEST_VERSION, local.instance_id, members, world)
+        ),
+    )
     init_none_hash(sha256)
     request = make_request("source", list(range(129)), 16, sha256)
     blocks = pool.get_new_blocks(8)
@@ -87,13 +118,45 @@ def _copy_rank(rank, rendezvous, group_bytes):
     with ExitStack() as stack:
         stack.callback(dist.destroy_process_group)
         stack.callback(owner.close)
+        if options:
+            publisher = ZmqEventPublisher(
+                rank, endpoint=f"tcp://*:{config.port + world}"
+            )
+            stack.callback(publisher.shutdown)
+            table = PlacementReplica(len(peers))
+            feed = ForwardedPlacement(feed_endpoint(config.index_endpoint), (0,))
+            stack.callback(feed.close)
+            sources = [members[p] for p in peers]
+            slots = tuple(
+                PlacementSlot(m.kv_events_endpoint, table, i)
+                for i, m in enumerate(sources)
+            )
+            resolver = IndexResolver(config, members[rank], sources, feed, slots)
+            resolver.start()
+            stack.callback(resolver.close)
+            event = BlockStored([rank], None, [], 1, None, "GPU", None, group_idx=0)
+
+            def placed():
+                publisher.publish(KVEventBatch(ts=0, events=[event]))
+                ready = torch.tensor(
+                    int(
+                        all(
+                            p in slot
+                            for p, slot in zip(peers, table.slots, strict=True)
+                        )
+                    )
+                )
+                dist.all_reduce(ready, op=dist.ReduceOp.MIN)
+                return ready.item()
+
+            wait_until(placed, timeout=60)
         channels = []
         sequences = []
         replies = {}
         for i, peer in enumerate(peers):
             member = handshake.members[peer]
             channel = ReaderChannel(
-                member.endpoint,
+                member.ipc_endpoint or member.endpoint,
                 member.epoch,
                 (local.instance_id, local.rank, local.epoch),
                 handshake.credential,
@@ -154,13 +217,14 @@ def _copy_rank(rank, rendezvous, group_bytes):
 
 
 @pytest.mark.distributed
-def test_three_rank_ipc_copies_and_release(tmp_path):
+def test_three_rank_ipc_copies_and_release(tmp_path, peer_options):
     rendezvous = f"file://{tmp_path}/gloo"
     mp.spawn(
         _copy_rank,
         args=(
             rendezvous,
             (1160640, 1160640, 1315008, 1017792, 1244160),
+            peer_options,
         ),
         nprocs=3,
         join=True,

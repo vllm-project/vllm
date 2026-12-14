@@ -37,6 +37,25 @@ could not refresh for 10 seconds. The scheduler adopts a new snapshot at a
 lookup or step when no read is waiting
 for allocation, so discovery never blocks request ingress.
 
+### Placement index
+
+With `index_endpoint`, each instance's DP rank 0 registers its control endpoint
+with the index. The index verifies the ranks through authenticated `MEMBERS`
+and `HELLO` requests and expires registrations after 10 seconds. Readers use
+this membership to identify owners by control endpoint and epoch. Local owners
+must match the DP handshake and remote owners must pass compatibility checks.
+
+The index subscribes once to each member's KV events port and forwards the
+original topic, publisher sequence and payload on a single PUB socket. Each
+reader needs one SUB. On each upstream disconnect the index discards the SUB
+and its buffer and opens a fresh SUB. If it forwarded data for that owner since
+the last reset, it sends a member reset. The reader clears that owner's hints.
+
+A forwarder session and sequence cover every batch, reset and one-second
+heartbeat. A session change, sequence gap or three seconds of silence clears
+all hints. New stores repopulate the empty table.
+Accepted grants, copies and releases still go directly between reader and owner.
+
 IPC candidates are considered first. An RDMA plan must improve on the best
 prefix found so far by at least four cache-hit alignment units. The scheduler
 rechecks RDMA eligibility before it accepts a grant.

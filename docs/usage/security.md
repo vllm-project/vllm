@@ -58,11 +58,17 @@ Each rank also publishes KV cache events on an unauthenticated TCP port
 trusted network. Anyone who can connect can read prompt content from the
 token IDs, extra keys and session IDs in `BlockStored` events.
 
-Across instances, DP rank `r` listens on TCP port `control_port + r` of
-`control_host`. Setting `control_host` requires `shared_secret_env`, which
-names an environment variable holding a secret shared by all instances. Its
-SHA-256 digest replaces the random credential. The secret cannot be set
-directly in the configuration.
+Across instances or with an index, DP rank `r` listens on TCP port
+`control_port + r` of `control_host`. Setting `control_host` requires
+`shared_secret_env`, which names an environment variable holding a secret
+shared by all instances. Its SHA-256 digest replaces the random credential. The
+secret cannot be set directly in the configuration.
+
+The optional placement index authenticates membership requests on
+`index_endpoint` with the engines' shared credential. Its unauthenticated
+PUB socket on the next TCP port forwards the original KV events, including
+prompt token IDs, extra keys and session IDs. Restrict both index ports and
+each KV events port to the trusted network.
 
 This is a static shared-secret check. The credential is sent in clear text and
 can be replayed. There is no encryption, no server authentication, and no

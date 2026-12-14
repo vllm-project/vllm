@@ -281,6 +281,7 @@ class TcpMembers:
     create: Callable
     publish: Callable
     store: Callable
+    publishers: dict[str, ZmqEventPublisher]
     credential: bytes
 
 
@@ -289,6 +290,12 @@ def tcp_members(peer_config):
     auth = hashlib.sha256(b"deployment secret").digest()
     with ExitStack() as stack:
         publishers = {}
+
+        def shutdown_publishers():
+            for publisher in publishers.values():
+                publisher.shutdown()
+
+        stack.callback(shutdown_publishers)
 
         def create(
             rank=0,
@@ -303,7 +310,6 @@ def tcp_members(peer_config):
             )
             port = get_open_port()
             publisher = ZmqEventPublisher(0, endpoint=f"tcp://*:{port}")
-            stack.callback(publisher.shutdown)
             events_endpoint = f"tcp://127.0.0.1:{port}"
             publishers[events_endpoint] = publisher
             member = make_member(
@@ -347,7 +353,7 @@ def tcp_members(peer_config):
 
             wait_until(received)
 
-        yield TcpMembers(create, publish, store, auth)
+        yield TcpMembers(create, publish, store, publishers, auth)
 
 
 @dataclass

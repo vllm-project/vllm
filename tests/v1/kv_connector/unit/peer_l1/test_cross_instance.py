@@ -4,6 +4,7 @@
 import threading
 import time
 from concurrent.futures import Future
+from contextlib import ExitStack, contextmanager
 from copy import deepcopy
 from dataclasses import replace
 
@@ -15,6 +16,7 @@ import zmq
 from tests.v1.core.test_prefix_caching import make_request
 from tests.v1.kv_connector.unit.peer_l1.utils import (
     COPY_BLOCKS,
+    bind_control_pair,
     bound_scheduler,
     copy_bytes,
     copy_example,
@@ -26,6 +28,7 @@ from tests.v1.kv_connector.unit.peer_l1.utils import (
     wait_until,
 )
 from tests.v1.kv_connector.unit.utils import allocate_kv_caches
+from vllm.distributed.kv_events import ZmqEventPublisher
 from vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_engine import (
     MoRIIOWrapper,
 )
@@ -48,9 +51,16 @@ from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.data import (
     PeerHandshake,
     PeerWorkerMetadata,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.index import (
+    IndexResolver,
+    Membership,
+    PlacementIndex,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.placement import (
+    ForwardedPlacement,
     PlacementListener,
     PlacementReplica,
+    PlacementSlot,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.ranges import ByteRanges
 from vllm.distributed.kv_transfer.kv_connector.v1.peer_l1.registry import (
@@ -905,3 +915,135 @@ def test_idle_reader_wakes_each_pass_until_quarantine_drains(
     clock.advance(1)
     assert not peer.pending()
     assert local_scheduler.manager.block_pool.blocks[1].ref_cnt == 0
+
+
+@contextmanager
+def running_index(auth, endpoint=None):
+    index = (
+        PlacementIndex(endpoint, auth)
+        if endpoint
+        else bind_control_pair(
+            lambda port: PlacementIndex(f"tcp://127.0.0.1:{port}", auth)
+        )
+    )
+    thread = threading.Thread(target=index.run)
+    thread.start()
+    try:
+        yield index
+    finally:
+        index.stop()
+        thread.join()
+        index.close()
+
+
+def test_index_bounds_remote_members(tcp_members):
+    _, member = tcp_members.create()
+    owners = tuple(
+        replace(member, endpoint=f"tcp://127.0.0.1:{20000 + i}", instance_id=str(i))
+        for i in range(257)
+    )
+    local = replace(member, instance_id="reader")
+    feed = ForwardedPlacement(member.kv_events_endpoint, (0,))
+    try:
+        resolver = IndexResolver(PeerL1Config(), local, [], feed, ())
+        resolver._adopt(Membership(1, 1, owners))
+        assert resolver.snapshot().members == owners[:256]
+    finally:
+        feed.close()
+
+
+def test_index_reregisters_live_instances_after_restart(tcp_members):
+    auth = tcp_members.credential
+    a, first = tcp_members.create()
+    sibling, second = tcp_members.create(rank=1, epoch=20)
+    tcp_members.publish([(a, first), (sibling, second)])
+    b, other = tcp_members.create()
+    other = replace(other, instance_id="another")
+    b.owner.server.descriptor = msgspec.json.encode(other)
+    b.owner.server.members = msgspec.json.encode(Manifest(1, "another", (other,), 1))
+    with ExitStack() as readers:
+        with running_index(auth) as index:
+            config = PeerL1Config(index_endpoint=index.endpoint, credential=auth)
+
+            def reader(local, peers):
+                table = PlacementReplica(len(peers))
+                feed = ForwardedPlacement(index.feed, (0,))
+                readers.callback(feed.close)
+                slots = tuple(
+                    PlacementSlot(m.kv_events_endpoint, table, i)
+                    for i, m in enumerate(peers)
+                )
+                resolver = IndexResolver(config, local, peers, feed, slots)
+                resolver.start()
+                readers.callback(resolver.close)
+                return resolver, slots
+
+            local, (ipc,) = reader(first, [second])
+            remote, _ = reader(other, [])
+            reader_b, (rank_zero,) = reader(second, [first])
+            observer, _ = reader(
+                replace(other, rank=1, instance_id="observer", hash_settings="other"),
+                [],
+            )
+
+            def snapshot(resolver, members):
+                view = resolver.snapshot()
+                return view if view and view.members == members else None
+
+            wait_until(lambda: snapshot(remote, (first, second)))
+            wait_until(lambda: snapshot(local, (other,)))
+            wait_until(lambda: snapshot(observer, ()))
+            before = index.membership
+            assert before.owners == (other, first, second)
+            with zmq.Context.instance().socket(zmq.REQ) as sock:
+                sock.linger = 0
+                sock.rcvtimeo = 3000
+                sock.connect(index.endpoint)
+                query = msgspec.json.encode(
+                    (before.session, before.version, first.endpoint)
+                )
+                sock.send(auth + query)
+                assert sock.recv() == b"="
+                sock.send(bytes(32) + query)
+                assert sock.recv() == b""
+
+            # This rank reads from rank zero of each instance.
+            wait_until(lambda: snapshot(reader_b, (other,)))
+            (foreign_zero,) = snapshot(reader_b, (other,)).slots
+            tcp_members.store(rank_zero, 7)
+            tcp_members.store(foreign_zero, 9)
+            assert 9 not in rank_zero.replica.slots[rank_zero.index]
+            assert 7 not in foreign_zero.replica.slots[foreign_zero.index]
+
+            original = snapshot(remote, (first, second))
+            left, right = original.slots
+            tcp_members.store(left, 11)
+            tcp_members.store(right, 22)
+            tcp_members.store(ipc, 22)
+            assert 22 not in left.replica.slots[left.index]
+            assert 11 not in right.replica.slots[right.index]
+
+            endpoint = second.kv_events_endpoint
+            tcp_members.publishers.pop(endpoint).shutdown()
+            wait_until(lambda: 22 not in right.replica.slots[right.index])
+            assert 11 in left.replica.slots[left.index]
+            port = endpoint.rsplit(":", 1)[1]
+            tcp_members.publishers[endpoint] = ZmqEventPublisher(
+                0, endpoint=f"tcp://*:{port}"
+            )
+            tcp_members.store(right, 23)
+            tcp_members.store(ipc, 23)
+        wait_until(lambda: 23 not in ipc.replica.slots[ipc.index])
+        with running_index(auth, config.index_endpoint) as restarted:
+            wait_until(lambda: restarted.membership.owners == before.owners)
+            assert restarted.membership.session != before.session
+            wait_until(
+                lambda: (
+                    (view := snapshot(remote, (first, second)))
+                    and view.version > original.version
+                )
+            )
+            left, right = snapshot(remote, (first, second)).slots
+            tcp_members.store(left, 33)
+            tcp_members.store(right, 44)
+            tcp_members.store(ipc, 44)

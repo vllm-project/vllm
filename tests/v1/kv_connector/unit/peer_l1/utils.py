@@ -2,15 +2,18 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import ctypes
+import errno
 import time
 from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass
+from secrets import randbelow
 from uuid import uuid4
 
 import msgspec
 import pytest
 import torch
+import zmq
 
 from tests.v1.core.test_prefix_caching import make_request
 from tests.v1.core.utils import new_kv_cache_group
@@ -38,6 +41,16 @@ from vllm.v1.core.kv_cache_utils import (
 from vllm.v1.kv_cache_interface import AttentionSpec
 from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.outputs import KVConnectorOutput
+
+
+def bind_control_pair(bind):
+    for _ in range(100):
+        try:
+            return bind(20000 + randbelow(12000))
+        except (OSError, zmq.ZMQError) as error:
+            if error.errno != errno.EADDRINUSE:
+                raise
+    raise RuntimeError("No adjacent ports available for the placement index.")
 
 
 def wait_until(condition, timeout=5):

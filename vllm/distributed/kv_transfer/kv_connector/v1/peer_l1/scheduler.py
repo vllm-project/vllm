@@ -28,7 +28,7 @@ from vllm.v1.kv_cache_interface import KVCacheConfig, get_reusable_prefix_length
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request
 
-from .config import MIN_GAIN_BLOCKS, PeerL1Config
+from .config import MIN_GAIN_BLOCKS, PeerL1Config, feed_endpoint
 from .data import (
     CopyJob,
     Grant,
@@ -39,8 +39,20 @@ from .data import (
 )
 from .lookup import ExternalKVCacheLookup
 from .owner import PeerOwner
-from .placement import PlacementListener, PlacementReplica, PlacementSlot, placement_key
-from .registry import MANIFEST_VERSION, CandidateReplicas, Manifest, Resolver
+from .placement import (
+    ForwardedPlacement,
+    PlacementListener,
+    PlacementReplica,
+    PlacementSlot,
+    placement_key,
+)
+from .registry import (
+    MANIFEST_VERSION,
+    CandidateReplicas,
+    Manifest,
+    ReplicaResolver,
+    Resolver,
+)
 from .session import (
     CREDENTIAL_BYTES,
     Granted,
@@ -363,7 +375,7 @@ class PeerScheduler:
         self._rdma_disabled = False
         self._cooldowns: dict[str, _Cooldown] = {}
         self._quarantine_poll: float | None = None
-        self._resolver: Resolver | None = None
+        self._resolver: ReplicaResolver | None = None
         self._local_replica: PlacementReplica | None = None
         self._remote_version = 0
         self._reader: Reader
@@ -469,17 +481,32 @@ class PeerScheduler:
             )
             stack.callback(server.close)
             server.wakeup = self._wake
-            if peers or self.peer_config.seeds:
-                self._listener = PlacementListener(
-                    tuple(
-                        PlacementSlot(m.kv_events_endpoint, replica, i)
-                        for i, m in enumerate(peers)
-                    ),
+            local_slots = tuple(
+                PlacementSlot(m.kv_events_endpoint, replica, i)
+                for i, m in enumerate(peers)
+            )
+            if self.peer_config.index_endpoint:
+                from .index import IndexResolver
+
+                feed = ForwardedPlacement(
+                    feed_endpoint(self.peer_config.index_endpoint),
                     self.supported_group_ids,
                 )
-            if self.peer_config.seeds:
-                assert self._listener is not None
-                self._resolver = Resolver(self.peer_config, local, self._listener)
+                self._listener = feed
+                self._resolver = IndexResolver(
+                    self.peer_config,
+                    local,
+                    [m for m in public if m.rank != self.rank],
+                    feed,
+                    local_slots,
+                )
+            elif peers or self.peer_config.seeds:
+                self._listener = PlacementListener(
+                    local_slots, self.supported_group_ids
+                )
+                if self.peer_config.seeds:
+                    self._resolver = Resolver(self.peer_config, local, self._listener)
+            if self._resolver:
                 self._resolver.start()
             self._channels = channels
             self._channels_by_owner = {(ch.endpoint, ch.epoch): ch for ch in channels}
@@ -561,7 +588,7 @@ class PeerScheduler:
     def _drain_channel(self, channel: ReaderChannel) -> None:
         retired = channel.retired
         channel.drain()
-        if not retired and channel.retired and self._resolver:
+        if not retired and channel.retired and isinstance(self._resolver, Resolver):
             self._resolver.invalidate(channel.endpoint)
 
     def _drain(self) -> None:
@@ -1011,7 +1038,7 @@ class PeerScheduler:
         )
 
     def _update_cooldowns(self, meta: PeerWorkerMetadata) -> None:
-        if self._resolver is not None:
+        if isinstance(self._resolver, Resolver):
             for endpoint in meta.failed_peers:
                 self._resolver.invalidate(endpoint)
         for endpoint, acquired_before in meta.successful_peers.items():

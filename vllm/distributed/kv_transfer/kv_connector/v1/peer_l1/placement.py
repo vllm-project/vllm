@@ -3,6 +3,7 @@
 """Maintain peer placement hints from vLLM KV cache events."""
 
 from threading import Event, Lock, Thread
+from time import monotonic
 from typing import NamedTuple
 
 import msgspec
@@ -65,6 +66,8 @@ class PlacementListener:
         self._peers = self._local
         self._lock = Lock()
         self._groups = groups
+        self._decoder = msgspec.msgpack.Decoder(_Batch)
+        self._sequences: dict[PlacementSlot, int] = {}
         self._stop = Event()
         self._thread = Thread(target=self._run, name="peer-l1-placement", daemon=True)
         self._thread.start()
@@ -73,15 +76,13 @@ class PlacementListener:
         peers = self._local.union(slots)
         with self._lock:
             for slot in self._peers - peers:
-                slot.replica.slots[slot.index].clear()
+                self._clear(slot)
             self._peers = peers
 
     def _run(self) -> None:
-        decoder = msgspec.msgpack.Decoder(_Batch)
         poller = zmq.Poller()
         sockets: dict[PlacementSlot, zmq.Socket] = {}
         slots: dict[zmq.Socket, PlacementSlot] = {}
-        sequences: dict[zmq.Socket, int] = {}
         active = frozenset()
         try:
             while not self._stop.is_set():
@@ -91,7 +92,6 @@ class PlacementListener:
                         sock = sockets.pop(slot)
                         poller.unregister(sock)
                         del slots[sock]
-                        sequences.pop(sock, None)
                         sock.close(linger=0)
                     for slot in peers - active:
                         sock = zmq.Context.instance().socket(zmq.SUB)
@@ -108,24 +108,27 @@ class PlacementListener:
                     with self._lock:
                         if slot not in self._peers:
                             continue
-                        try:
-                            _, seq, payload = frames
-                            sequence = int.from_bytes(seq, "big")
-                            batch = decoder.decode(payload)
-                        except (ValueError, msgspec.DecodeError):
-                            slot.replica.slots[slot.index].clear()
-                            sequences.pop(sock, None)
-                            continue
-                        previous = sequences.get(sock)
-                        if previous is not None and sequence != previous + 1:
-                            slot.replica.slots[slot.index].clear()
-                        sequences[sock] = sequence
-                        self._apply(slot, batch)
+                        self._receive(slot, frames)
         finally:
             for sock in sockets.values():
                 sock.close(linger=0)
 
-    def _apply(self, slot: PlacementSlot, batch: _Batch) -> None:
+    def _clear(self, slot: PlacementSlot) -> None:
+        slot.replica.slots[slot.index].clear()
+        self._sequences.pop(slot, None)
+
+    def _receive(self, slot: PlacementSlot, frames: list[bytes]) -> None:
+        try:
+            _, seq, payload = frames
+            sequence = int.from_bytes(seq, "big")
+            batch = self._decoder.decode(payload)
+        except (ValueError, msgspec.DecodeError):
+            self._clear(slot)
+            return
+        previous = self._sequences.get(slot)
+        if previous is not None and sequence != previous + 1:
+            self._clear(slot)
+        self._sequences[slot] = sequence
         for event in batch.events:
             if isinstance(event, AllBlocksCleared):
                 slot.replica.slots[slot.index].clear()
@@ -138,3 +141,70 @@ class PlacementListener:
     def close(self) -> None:
         self._stop.set()
         self._thread.join()
+
+
+class ForwardedPlacement(PlacementListener):
+    def __init__(self, endpoint: str, groups: tuple[int, ...]):
+        self._endpoint = endpoint
+        self._session = 0
+        self._routes: dict[tuple[str, int], PlacementSlot] = {}
+        super().__init__((), groups)
+
+    def set_routes(
+        self, session: int, routes: dict[tuple[str, int], PlacementSlot]
+    ) -> None:
+        with self._lock:
+            for owner, slot in self._routes.items():
+                if session != self._session or routes.get(owner) != slot:
+                    self._clear(slot)
+            self._routes = routes
+            self._session = session
+
+    def _outage(self) -> None:
+        for slot in self._routes.values():
+            self._clear(slot)
+
+    def _run(self) -> None:
+        last = None
+        deadline = 0.0
+        with zmq.Context.instance().socket(zmq.SUB) as sock:
+            sock.linger = 0
+            sock.ipv6 = 1
+            sock.subscribe(b"")
+            sock.connect(self._endpoint)
+            while not self._stop.is_set():
+                frames = sock.recv_multipart() if sock.poll(50) else None
+                now = monotonic()
+                with self._lock:
+                    if last is not None and now >= deadline:
+                        self._outage()
+                        last = None
+                    if frames is None:
+                        continue
+                    if len(frames) not in (2, 4, 7) or any(
+                        len(f) != 8 for f in frames[:2]
+                    ):
+                        self._outage()
+                        last = None
+                        continue
+                    session, seq = (int.from_bytes(f, "big") for f in frames[:2])
+                    if last is not None and last != (session, seq - 1):
+                        self._outage()
+                    last = session, seq
+                    deadline = now + 3
+                    if session != self._session or len(frames) == 2:
+                        continue
+                    try:
+                        owner = (
+                            frames[2].decode("ascii"),
+                            int.from_bytes(frames[3], "big"),
+                        )
+                    except UnicodeDecodeError:
+                        continue
+                    slot = self._routes.get(owner)
+                    if slot is None:
+                        continue
+                    if len(frames) == 4:
+                        self._clear(slot)
+                    else:
+                        self._receive(slot, frames[4:])
