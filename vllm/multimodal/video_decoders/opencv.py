@@ -9,7 +9,7 @@ import threading
 from concurrent.futures import ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
 from io import BytesIO
-from typing import Any
+from multiprocessing.connection import Connection
 
 import numpy as np
 import numpy.typing as npt
@@ -19,9 +19,11 @@ from vllm.logger import init_logger
 from vllm.utils.import_utils import PlaceholderModule
 
 from .base import (
+    SampledFramesCharge,
     VideoSourceMetadata,
     VideoTargetMetadata,
     charge_sampled_frames,
+    charging_sampled_frames,
     check_frame_pixel_limit,
 )
 
@@ -59,32 +61,16 @@ def _reset_decode_pool() -> None:
             _DECODE_POOL = None
 
 
-def _shutdown_decode_pool() -> None:
-    global _DECODE_POOL
-    with _DECODE_POOL_LOCK:
-        if _DECODE_POOL is not None:
-            _DECODE_POOL.shutdown(wait=False, cancel_futures=True)
-            _DECODE_POOL = None
+atexit.register(_reset_decode_pool)
 
 
-atexit.register(_shutdown_decode_pool)
+def _decode_with_budget(conn: Connection, fn, /, *args, **kwargs):
+    def charge(num_bytes: int) -> None:
+        conn.send_bytes(str(num_bytes).encode())
+        conn.recv_bytes()  # Wait for the request's budget before allocating frames.
 
-
-def _decode_opencv_worker(
-    loader_cls: type,
-    data: bytes,
-    target: VideoTargetMetadata,
-    sampling_kwargs: dict[str, Any],
-    frame_recovery: bool,
-) -> tuple[npt.NDArray, VideoSourceMetadata, list[int], list[int]]:
-    """Top-level worker entry so it can be pickled into a spawn child."""
-    return _decode_opencv_inprocess(
-        loader_cls,
-        data,
-        target,
-        sampling_kwargs,
-        frame_recovery=frame_recovery,
-    )
+    with conn, charging_sampled_frames(SampledFramesCharge(charge)):
+        return fn(*args, **kwargs)
 
 
 def _run_in_opencv_decode_process(fn, /, *args, **kwargs):
@@ -95,7 +81,21 @@ def _run_in_opencv_decode_process(fn, /, *args, **kwargs):
     `ValueError` so the request fails closed.
     """
     try:
-        return _get_decode_pool().submit(fn, *args, **kwargs).result()
+        pool = _get_decode_pool()
+        charge = SampledFramesCharge.current()
+        if charge is None:
+            return pool.submit(fn, *args, **kwargs).result()
+
+        parent, worker = multiprocessing.Pipe()
+        with parent, worker:
+            future = pool.submit(_decode_with_budget, worker, fn, *args, **kwargs)
+            # Opening the video can fail before the worker requests a charge.
+            while not future.done():
+                if parent.poll(0.1):
+                    charge(int(parent.recv_bytes()))
+                    parent.send_bytes(b"")
+                    break
+        return future.result()
     except BrokenProcessPool as exc:
         _reset_decode_pool()
         raise ValueError(
@@ -103,12 +103,9 @@ def _run_in_opencv_decode_process(fn, /, *args, **kwargs):
             "the input. The request was rejected to keep the API server "
             "process alive."
         ) from exc
-    except Exception:
-        # A worker that raises leaves the pool usable; no reset needed.
-        raise
 
 
-def _decode_opencv_inprocess(
+def _decode_opencv_worker(
     loader_cls,
     data: bytes,
     target: VideoTargetMetadata,
@@ -157,7 +154,7 @@ def decode_opencv(
         data,
         target,
         sampling_kwargs,
-        frame_recovery,
+        frame_recovery=frame_recovery,
     )
 
 

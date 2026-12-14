@@ -270,25 +270,20 @@ def test_video_media_io_survives_opencv_decode_worker_abort(
     monkeypatch.setenv("VLLM_VIDEO_LOADER_BACKEND", "opencv")
     opencv_decoders._reset_decode_pool()
 
-    image_path = f"{tmp_path}/media_io_frame.png"
-    Image.new("RGB", (8, 8), color=(0, 255, 0)).save(image_path)
-    video_path = f"{tmp_path}/media_io_clip.mp4"
-    create_video_from_image(image_path, video_path, num_frames=6, fps=6.0)
-    with open(video_path, "rb") as f:
-        data = f.read()
+    data = _write_opencv_test_video(tmp_path, side=8, num_frames=6)
+    budget = MediaDecodedBudget()
+    video_io = VideoMediaIO(ImageMediaIO(decoded_budget=budget), num_frames=4)
+    with monkeypatch.context() as m:
+        m.setattr(
+            opencv_decoders, "_decode_opencv_worker", _media_opencv_decode_worker_abort
+        )
+        with pytest.raises(ValueError, match="terminated unexpectedly"):
+            video_io.load_bytes(data)
+    assert budget.used == 0
 
-    video_io = VideoMediaIO(ImageMediaIO(), num_frames=4)
-    monkeypatch.setattr(
-        opencv_decoders, "_decode_opencv_worker", _media_opencv_decode_worker_abort
-    )
-    with pytest.raises(ValueError, match="terminated unexpectedly"):
-        video_io.load_bytes(data)
-
-    monkeypatch.undo()
-    opencv_decoders._reset_decode_pool()
-    loaded = VideoMediaIO(ImageMediaIO(), num_frames=4).load_bytes(data)
-    frames, metadata = loaded.media
+    frames, metadata = video_io.load_bytes(data).media
     assert frames.shape[0] == 4
+    assert budget.used == frames.nbytes
     assert metadata["video_backend"] == "opencv"
 
 

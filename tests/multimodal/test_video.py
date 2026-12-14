@@ -1367,6 +1367,14 @@ def test_cosmos3_edge_uses_qwen3_vl_video_backend():
     assert isinstance(VIDEO_LOADER_REGISTRY.load(backend), Qwen3VLVideoBackend)
 
 
+def _decode_instrumented_opencv(loader, data, target, *, frame_recovery=False):
+    """Run the worker locally so it sees the test's OpenCV instrumentation."""
+    frames, source, _, valid = opencv_decoders._decode_opencv_worker(
+        loader, data, target, {}, frame_recovery=frame_recovery
+    )
+    return frames, loader.create_hf_metadata(source, valid, "opencv")
+
+
 def test_qwen3_vl_unknown_source_fps_matches_hf(
     dummy_video_path, monkeypatch: pytest.MonkeyPatch
 ):
@@ -1382,8 +1390,9 @@ def test_qwen3_vl_unknown_source_fps_matches_hf(
     monkeypatch.setattr(
         OpenCVVideoBackendMixin, "get_video_metadata", staticmethod(unknown_fps)
     )
-    _, metadata = Qwen3VLVideoBackend.load_bytes(
-        dummy_video_path.read_bytes(), fps=2, backend="opencv"
+    target = VideoTargetMetadata(num_frames=-1, fps=2, max_duration=300)
+    _, metadata = _decode_instrumented_opencv(
+        Qwen3VLVideoBackend, dummy_video_path.read_bytes(), target
     )
 
     total_frames = metadata["total_num_frames"]
@@ -1393,7 +1402,6 @@ def test_qwen3_vl_unknown_source_fps_matches_hf(
     assert metadata["fps"] == hf_metadata.fps
 
     source = VideoSourceMetadata(total_frames, original_fps=0.0, duration=0.0)
-    target = VideoTargetMetadata(num_frames=-1, fps=2, max_duration=300)
     assert (
         Qwen3VLVideoBackend.compute_frames_index_to_sample(source, target) == hf_indices
     )
@@ -1623,14 +1631,14 @@ def test_video_backend_handles_broken_frames(monkeypatch: pytest.MonkeyPatch):
     "make_video",
     [create_long_gop_video, create_live_webm_video, create_raw_h264_video],
 )
-@pytest.mark.parametrize("loader", [VideoBackend, Qwen2VLVideoBackend])
-def test_opencv_reuses_capture_for_metadata(make_video, loader, monkeypatch):
+@pytest.mark.parametrize("loader,fps", [(VideoBackend, -1), (Qwen2VLVideoBackend, 2)])
+def test_opencv_reuses_capture_for_metadata(make_video, loader, fps, monkeypatch):
     """Reading metadata must not open another decoder for the same video."""
     import cv2
 
     data = make_video(num_frames=20, fps=10)
     expected_frames, expected_metadata = loader.load_bytes(
-        data, num_frames=4, backend="opencv"
+        data, num_frames=4, fps=fps, backend="opencv"
     )
     native_capture = cv2.VideoCapture
     decoder_opens = 0
@@ -1642,7 +1650,8 @@ def test_opencv_reuses_capture_for_metadata(make_video, loader, monkeypatch):
         return native_capture(stream, backend, params)
 
     monkeypatch.setattr(cv2, "VideoCapture", track_capture)
-    frames, metadata = loader.load_bytes(data, num_frames=4, backend="opencv")
+    target = VideoTargetMetadata(num_frames=4, fps=fps, max_duration=300)
+    frames, metadata = _decode_instrumented_opencv(loader, data, target)
 
     np.testing.assert_array_equal(frames, expected_frames)
     assert metadata == expected_metadata
@@ -1805,14 +1814,16 @@ def test_video_recovery_simulated_failures(monkeypatch: pytest.MonkeyPatch):
         # Frame 17: real corruption, recovery window [17, 21) -> use frame 18
 
         # Test WITHOUT recovery - should have fewer frames due to failures
-        frames_no_recovery, meta_no = loader.load_bytes(
-            video_data, num_frames=8, frame_recovery=False, backend="opencv"
+        target = VideoTargetMetadata(num_frames=8, fps=-1, max_duration=300)
+        frames_no_recovery, meta_no = _decode_instrumented_opencv(
+            loader, video_data, target, frame_recovery=False
         )
 
         # Test WITH recovery - should recover using next valid frames
-        frames_with_recovery, meta_yes = loader.load_bytes(
-            video_data, num_frames=8, frame_recovery=True, backend="opencv"
+        frames_with_recovery, meta_yes = _decode_instrumented_opencv(
+            loader, video_data, target, frame_recovery=True
         )
+        assert fail_on_frames.isdisjoint(meta_no["frames_indices"])
 
         # With recovery should have MORE frames than without
         # Without: 5 frames (3, 10, 17 all fail)
