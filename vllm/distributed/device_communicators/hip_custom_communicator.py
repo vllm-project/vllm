@@ -10,7 +10,7 @@ import signal
 import threading
 import warnings
 import weakref
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field, fields, replace
 from enum import IntEnum
@@ -40,8 +40,6 @@ Op = Literal[
 ]
 
 Quantization = Literal["exact", "int4"]
-
-_QUANTIZATIONS: tuple[Quantization, ...] = ("exact", "int4")
 
 AllReduceAlgorithm = Literal[
     "one_shot_pull",
@@ -97,12 +95,6 @@ _EXIT_SIGNALS = (signal.SIGTERM, signal.SIGINT)
 _exit_hooks_installed = False
 
 SignalHandler = Callable[[int, FrameType | None], None] | int | None
-
-_DTYPES: Mapping[str, torch.dtype] = {
-    "f16": torch.float16,
-    "bf16": torch.bfloat16,
-    "f32": torch.float32,
-}
 
 _INPUT_DTYPES = (torch.float16, torch.bfloat16)
 
@@ -1388,7 +1380,7 @@ class HipCustomCommunicator:
 
     @final
     @contextmanager
-    def capture(self) -> Iterator[None]:
+    def capture(self) -> Generator[None]:
         """Wrap a CUDA graph capture. Registers its inputs with the peers on exit."""
         with self.lifecycle.lock:
             if self.lifecycle.status != "open":

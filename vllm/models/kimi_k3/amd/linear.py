@@ -22,6 +22,7 @@ from vllm.distributed.device_communicators.hip_custom_communicator import (
     HipCustomCommunicator,
     get_hip_custom_communicator,
 )
+from vllm.logger import init_logger
 from vllm.model_executor.layers.activation import SiluAndMul, SituAndMul
 from vllm.model_executor.layers.fused_moe import (
     FusedMoEFactory,
@@ -97,6 +98,8 @@ from vllm.v1.worker.workspace import (
     current_workspace_manager,
     is_workspace_manager_initialized,
 )
+
+logger = init_logger(__name__)
 
 # DSA indexer weight rename mapping. Specific rules must come before the
 # generic ".self_attn.indexer." rule: the loop breaks on the first match.
