@@ -1,22 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""End-to-end PRQ tests through vLLM's LLM engine on SM12x."""
+"""End-to-end PRQ generation through vLLM on SM12x."""
 
-import gc
-import json
-import shutil
-from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
 import torch
+from safetensors.torch import load_file, save_file
 
-from tests.quantization.test_modelopt_prq import _GPU_SKIP
+from tests.models.utils import check_logprobs_close
+from tests.quantization.test_modelopt_prq import _b12x_gpu
 
-RECIPE = {"quant_algo": "PRQ2", "group_size": 128}
 
-
-def _tiny_nemotron_h(path: Path) -> None:
+def _prq_checkpoint(path: Path) -> None:
+    """Write a tiny PRQ2 Nemotron-H checkpoint with routed and shared experts."""
     transformers = pytest.importorskip("transformers")
     if not hasattr(transformers, "NemotronHForCausalLM"):
         pytest.skip("transformers has no NemotronH")
@@ -45,183 +42,74 @@ def _tiny_nemotron_h(path: Path) -> None:
     )
     torch.manual_seed(0)
     model = transformers.NemotronHForCausalLM(config).to(torch.bfloat16)
-    model.save_pretrained(path, safe_serialization=True)
-    index = path / "model.safetensors.index.json"
-    if not index.exists():
-        from safetensors import safe_open
-
-        with safe_open(path / "model.safetensors", "pt") as f:
-            keys = list(f.keys())
-        index.write_text(
-            json.dumps({"weight_map": dict.fromkeys(keys, "model.safetensors")})
-        )
-
-
-def _prq_checkpoint(src: Path, dst: Path, patterns: list[str]) -> None:
-    """Create a MIXED_PRECISION PRQ2 G128 checkpoint from `src`."""
-    from fnmatch import fnmatch
-
-    from safetensors.torch import load_file, save_file
-
-    shutil.copytree(src, dst)
-    tensors = load_file(dst / "model.safetensors")
-
-    def recipe_key(module):
-        head, sep, _ = module.partition(".experts.")
-        return head + ".experts" if sep else module
-
-    modules = [k.removesuffix(".weight") for k in tensors if k.endswith("_proj.weight")]
-    chosen = {recipe_key(m) for m in modules if any(fnmatch(m, p) for p in patterns)}
+    # Transformers exports the routed projections as separate per-expert weights.
+    src = path.parent / "bf16"
+    model.save_pretrained(src, safe_serialization=True)
+    tensors = load_file(src / "model.safetensors")
+    recipe = {"quant_algo": "PRQ2", "group_size": 128}
+    layers = {}
     generator = torch.Generator().manual_seed(0)
-    for module in modules:
-        if recipe_key(module) not in chosen:
+    for key in list(tensors):
+        if not key.endswith("_proj.weight"):
             continue
-        n, k = tensors[f"{module}.weight"].shape
-        seeds = torch.randint(0, 65536, (n, k // 8), generator=generator)
-        tensors[f"{module}.weight"] = (
-            seeds.to(torch.int32).to(torch.uint16).view(torch.uint8)
+        module = key.removesuffix(".weight")
+        if ".mixer.experts." in module:
+            prefix = module.split(".experts.", 1)[0] + ".experts"
+        elif ".mixer.shared_experts." in module:
+            prefix = module
+        else:
+            continue
+        layers[prefix] = recipe
+        n, k = tensors[key].shape
+        tensors[key] = torch.randint(
+            256, (n, k // 4), dtype=torch.uint8, generator=generator
         )
-        signs = torch.randint(0, 2, (n, k // 128), generator=generator) * 2 - 1
-        scales = signs.float() / (2.64 * k**0.5)
-        tensors[f"{module}.weight_scale"] = scales.to(torch.float8_e4m3fn)
-    save_file(tensors, dst / "model.safetensors")
-    index = {"weight_map": dict.fromkeys(tensors, "model.safetensors")}
-    (dst / "model.safetensors.index.json").write_text(json.dumps(index))
-    config = json.loads((dst / "config.json").read_text())
-    config["quantization_config"] = {
+        signs = 2 * torch.randint(2, (n, k // 128), generator=generator) - 1
+        scales = (signs / (2.64 * k**0.5)).to(torch.float8_e4m3fn)
+        tensors[f"{module}.weight_scale"] = scales
+        saved_range = (6.0 * scales.float().abs().max() * 2.1).bfloat16()
+        tensors[f"{module}.prefill_global"] = saved_range.float() / 2688
+        tensors[f"{module}.input_scale"] = torch.tensor(0.25 / 2688)
+    config.quantization_config = {
         "quant_method": "modelopt",
         "quant_algo": "MIXED_PRECISION",
-        "quantized_layers": dict.fromkeys(sorted(chosen), RECIPE),
+        "quantized_layers": layers,
     }
-    (dst / "config.json").write_text(json.dumps(config))
+    config.save_pretrained(path)
+    save_file(tensors, path / "model.safetensors")
 
 
-def _with_scales(base: Path, dst: Path, kinds: tuple[str, ...]) -> None:
-    """Copy `base` and add optional `<module>.<kind>` tensors for PRQ experts."""
-    from b12x._lib.prq_codec import w2s_global
-    from safetensors import safe_open
-    from safetensors.torch import save_file
-
-    shutil.copytree(base, dst)
-    index_path = dst / "model.safetensors.index.json"
-    index = json.loads(index_path.read_text())
-    extra = {}
-    for key, shard in index["weight_map"].items():
-        if not key.endswith("_proj.weight_scale") or ".mixer." not in key:
-            continue
-        module = key.removesuffix(".weight_scale")
-        if "prefill_global" in kinds:
-            with safe_open(dst / shard, "pt") as f:
-                g = f.get_tensor(key).float().abs().max()
-            extra[f"{module}.prefill_global"] = w2s_global(
-                (6.0 * g * 2.1).reshape(()).bfloat16()
-            ).reshape(())
-        if "input_scale" in kinds:
-            extra[f"{module}.input_scale"] = torch.tensor(0.25 / 2688.0)
-    save_file(extra, dst / "extra_scales.safetensors")
-    index["weight_map"].update(dict.fromkeys(extra, "extra_scales.safetensors"))
-    index_path.write_text(json.dumps(index))
-
-
-@contextmanager
-def _open_llm(model: Path, **kwargs):
-    from vllm import LLM
-    from vllm.distributed import cleanup_dist_env_and_memory
-
-    defaults = dict(
-        enforce_eager=True,
-        max_model_len=256,
-        max_num_seqs=1,
-        gpu_memory_utilization=0.2,
-        skip_tokenizer_init=True,
-    )
-    llm = LLM(str(model), **(defaults | kwargs))
-    try:
-        yield llm
-    finally:
-        del llm
-        gc.collect()
-        cleanup_dist_env_and_memory()
-
-
-def _prompt_logprobs(model: Path, prompt: list[int]) -> torch.Tensor:
-    from vllm import SamplingParams
-
-    with _open_llm(model) as llm:
-        out = llm.generate(
-            [{"prompt_token_ids": prompt}],
-            SamplingParams(max_tokens=1, temperature=0.0, prompt_logprobs=0),
-        )[0]
-        logprobs = out.prompt_logprobs
-        assert logprobs is not None
-        return torch.tensor(
-            [entry[tok].logprob for entry, tok in zip(logprobs[1:], prompt[1:])]
-        )
-
-
-def _greedy(model: Path, prompts: list[list[int]], enforce_eager: bool):
-    from vllm import SamplingParams
-
-    with _open_llm(
-        model,
-        enforce_eager=enforce_eager,
-        compilation_config=(
-            None if enforce_eager else {"cudagraph_mode": "FULL_AND_PIECEWISE"}
-        ),
-        max_num_seqs=4,
-        max_num_batched_tokens=64,
-    ) as llm:
-        outs = llm.generate(
-            [{"prompt_token_ids": p} for p in prompts],
-            SamplingParams(max_tokens=8, temperature=0.0, logprobs=5),
-        )
-        return [(list(o.outputs[0].token_ids), "", o.outputs[0].logprobs) for o in outs]
-
-
-@_GPU_SKIP
-def test_llm_compiled_cuda_graphs_match_eager(tmp_path):
-    """Compiled + FULL_AND_PIECEWISE graphs match eager across mixed steps."""
-    from tests.models.utils import check_logprobs_close
-
-    src, w1 = tmp_path / "src", tmp_path / "w1"
-    _tiny_nemotron_h(src)
-    _prq_checkpoint(src, w1, ["*.mixer.experts.0.up_proj", "*.mixer.shared_experts.*"])
+@pytest.mark.skipif(not _b12x_gpu(), reason="requires PRQ support on SM12x")
+def test_llm_compiled_cuda_graphs_match_eager(tmp_path, vllm_runner):
+    """Compare greedy generation for prompts that share prefill and decode steps."""
+    model = tmp_path / "prq"
+    _prq_checkpoint(model)
     prompts = [
         [(7 * i + 3 * n) % 1000 + 1 for i in range(length)]
         for n, length in enumerate((5, 100, 17, 150))
     ]
+    outputs = []
+    for eager in (True, False):
+        with vllm_runner(
+            str(model),
+            enforce_eager=eager,
+            compilation_config=None
+            if eager
+            else {"cudagraph_mode": "FULL_AND_PIECEWISE"},
+            max_model_len=256,
+            max_num_seqs=4,
+            max_num_batched_tokens=64,
+            enable_chunked_prefill=True,
+            kernel_config={"enable_jit_warmup": True},
+            gpu_memory_utilization=0.2,
+            skip_tokenizer_init=True,
+        ) as llm:
+            outputs.append(
+                llm.generate_greedy_logprobs(prompts, max_tokens=8, num_logprobs=5)
+            )
     check_logprobs_close(
-        outputs_0_lst=_greedy(w1, prompts, enforce_eager=True),
-        outputs_1_lst=_greedy(w1, prompts, enforce_eager=False),
+        outputs_0_lst=outputs[0],
+        outputs_1_lst=outputs[1],
         name_0="eager",
         name_1="compiled",
     )
-
-
-@_GPU_SKIP
-def test_llm_w2s_and_static_scales_change_prefill(tmp_path):
-    """Optional prefill_global and input_scale tensors load and change A4 logprobs."""
-    src, w1, scaled = tmp_path / "src", tmp_path / "w1", tmp_path / "scaled"
-    _tiny_nemotron_h(src)
-    _prq_checkpoint(src, w1, ["*.mixer.experts.0.up_proj", "*.mixer.shared_experts.*"])
-    _with_scales(w1, scaled, ("prefill_global", "input_scale"))
-
-    prompt = [(7 * i + 3) % 1000 + 1 for i in range(100)]
-    base = _prompt_logprobs(w1, prompt)
-    with_opt = _prompt_logprobs(scaled, prompt)
-    assert torch.isfinite(base).all() and torch.isfinite(with_opt).all()
-    assert not torch.allclose(base, with_opt, atol=1e-4)
-
-
-@_GPU_SKIP
-def test_llm_refuses_prq_with_sleep_mode(tmp_path, monkeypatch):
-    """PRQ layers refuse weight reloads, so LLM fails at load with sleep mode."""
-    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
-    src, dst = tmp_path / "src", tmp_path / "prq"
-    _tiny_nemotron_h(src)
-    _prq_checkpoint(src, dst, ["*.mixer.shared_experts.*"])
-    with (
-        pytest.raises(Exception, match="PRQ does not support sleep mode"),
-        _open_llm(dst, enable_sleep_mode=True),
-    ):
-        pass

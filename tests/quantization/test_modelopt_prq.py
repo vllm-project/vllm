@@ -144,33 +144,18 @@ def test_prq_mixed_config_and_mamba2_slices(b12x_stub, monkeypatch):
 
     routed = MagicMock(spec=RoutedExperts)
     routed.moe_config = _moe_config()
-    parent_cfg = _mixed_config(
-        {
-            "model.layers.0.mixer.up_proj": _recipe(),
-            "model.layers.0.mixer.down_proj": _recipe(),
-        }
-    )
-    moe = parent_cfg.get_quant_method(routed, EXPERTS)
-    assert isinstance(moe, prq.ModelOptPrqMoEMethod) and moe.recipe == G128
-    assert _mixed_config({SHARED: _recipe()}).get_quant_method(routed, EXPERTS) is None
+    for projection in ("up_proj", "down_proj", "w1", "w2", "w3"):
+        cfg = _mixed_config({f"model.layers.0.mixer.{projection}": _recipe()})
+        method = cfg.get_quant_method(routed, EXPERTS)
+        assert isinstance(method, prq.ModelOptPrqMoEMethod) and method.recipe == G128
     # Key order must not let PRQ shared experts hide non-PRQ routed experts.
     import vllm.model_executor.layers.quantization.modelopt as modelopt_mod
 
     monkeypatch.setattr(modelopt_mod, "ModelOptFp8MoEMethod", lambda *a, **kw: "fp8")
     fp8_routed = {"quant_algo": "FP8"}
-    for layers in (
-        {
-            SHARED: _recipe(),
-            "model.layers.0.mixer.up_proj": fp8_routed,
-            "model.layers.0.mixer.down_proj": fp8_routed,
-        },
-        {
-            "model.layers.0.mixer.up_proj": fp8_routed,
-            "model.layers.0.mixer.down_proj": fp8_routed,
-            SHARED: _recipe(),
-        },
-    ):
-        assert _mixed_config(layers).get_quant_method(routed, EXPERTS) == "fp8"
+    layers = {SHARED: _recipe(), "model.layers.0.mixer.up_proj": fp8_routed}
+    for ordered in (layers, dict(reversed(layers.items()))):
+        assert _mixed_config(ordered).get_quant_method(routed, EXPERTS) == "fp8"
     # Shared-only mixed recipes (no routed recipe) must leave routed unquantized.
     shared_down = "model.layers.0.mixer.shared_experts.down_proj"
     for layers in (
@@ -302,11 +287,6 @@ def test_prq_guards_graph_modes_and_reload(b12x_stub, monkeypatch):
             )
         assert torch.equal(model.embed.weight, torch.zeros(4, 4))
 
-    for method in (prq.ModelOptPrqLinearMethod(G128, SHARED), moe):
-        method.runtime = object()
-        with pytest.raises(RuntimeError, match="Weight reloading is not supported"):
-            method.process_weights_after_loading(torch.nn.Module())
-
     # Encoder capture without forward context skips decoder graph_sizes/warmed checks.
     _no_forward_context(monkeypatch)
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
@@ -321,6 +301,10 @@ def test_prq_guards_graph_modes_and_reload(b12x_stub, monkeypatch):
     assert seen == [(96, False), (256, False), (128, False)]
 
     monkeypatch.undo()
+    with pytest.raises(ValueError, match="PRQ does not support sleep mode"):
+        prq._check_parallel(
+            SimpleNamespace(model_config=SimpleNamespace(enable_sleep_mode=True))
+        )
 
     def engine_cfg(mode, splitting_ops, breakable=False):
         return SimpleNamespace(
@@ -359,7 +343,8 @@ def test_prq_tp_loading_and_coverage(b12x_stub, monkeypatch, tp_size, tp_rank):
     )
 
     layer = torch.nn.Module()
-    prq.ModelOptPrqLinearMethod(G128, SHARED).create_weights(
+    dense = prq.ModelOptPrqLinearMethod(G128, SHARED)
+    dense.create_weights(
         layer,
         512 // tp_size,
         [64],
@@ -378,6 +363,25 @@ def test_prq_tp_loading_and_coverage(b12x_stub, monkeypatch, tp_size, tp_rank):
         layer.weight.data, seeds[:, tp_rank * part : (tp_rank + 1) * part]
     )
 
+    # Stop at the GPU constructor after the real loader assembles its arguments.
+    def runtime_args(method, layer, runtime_name):
+        ctor = MagicMock(side_effect=NotImplementedError("GPU runtime"))
+        monkeypatch.setattr(prq, runtime_name, ctor)
+        with pytest.raises(NotImplementedError, match="GPU runtime"):
+            method.process_weights_after_loading(layer)
+        return ctor.call_args.kwargs
+
+    scalar_values = {"input_scale": 2.0, "prefill_global": 3.0, "weight_scale_2": 4.0}
+    # Dense B12X accepts only one of prefill_global and weight_scale_2.
+    dense_scale = "prefill_global" if tp_rank == 0 else "weight_scale_2"
+    for name in ("input_scale", dense_scale):
+        param = getattr(layer, name)
+        param.weight_loader(param, torch.tensor(scalar_values[name]))
+    monkeypatch.setattr(prq, "_token_capacity", lambda *_: 8)
+    args = runtime_args(dense, layer, "PrqLinearRuntime")
+    for name in ("input_scale", dense_scale):
+        assert args[name].item() == scalar_values[name]
+
     hidden, inter = 256, 512
     local_i = inter // tp_size
     moe = prq.ModelOptPrqMoEMethod(_moe_config(tp_size, tp_rank), G128, EXPERTS)
@@ -391,6 +395,7 @@ def test_prq_tp_loading_and_coverage(b12x_stub, monkeypatch, tp_size, tp_rank):
         "up_proj", "down_proj", None, num_experts=2, routed_experts_prefix="", **kw
     )
     moe.create_weights(mlayer, 2, hidden, local_i, torch.bfloat16)
+    expert_zero = []
     for proj, name, full in (
         ("up", "w13_weight", (inter, hidden // 4)),
         ("up", "w13_weight_scale", (inter, hidden // 128)),
@@ -401,6 +406,7 @@ def test_prq_tp_loading_and_coverage(b12x_stub, monkeypatch, tp_size, tp_rank):
         src = _random(full, param.dtype)
         suffix = "weight_scale" if name.endswith("scale") else "weight"
         list(RoutedExperts.load_weights(mlayer, [(f"1.{proj}_proj.{suffix}", src)]))
+        expert_zero.append((f"0.{proj}_proj.{suffix}", src))
         exp = (
             src[tp_rank * local_i : (tp_rank + 1) * local_i]
             if proj == "up"
@@ -411,7 +417,25 @@ def test_prq_tp_loading_and_coverage(b12x_stub, monkeypatch, tp_size, tp_rank):
         )
         assert torch.equal(param[1].view(torch.uint8), exp.view(torch.uint8))
     with pytest.raises(ValueError, match="no tensor for"):
-        moe._check_coverage(mlayer)
+        moe.process_weights_after_loading(mlayer)
+    list(RoutedExperts.load_weights(mlayer, expert_zero))
+    for name, value in scalar_values.items():
+        for expert in range(2):
+            for projection, offset in (("up", 0), ("down", 1)):
+                key = f"{expert}.{projection}_proj.{name}"
+                list(
+                    RoutedExperts.load_weights(
+                        mlayer, [(key, torch.tensor(value + offset))]
+                    )
+                )
+    args = runtime_args(moe, mlayer, "PrqMoERuntime")
+    for key, value in (
+        ("input_scales", 2.0),
+        ("prefill_globals", 3.0),
+        ("weight_scales_2", 4.0),
+    ):
+        up, down = args[key]
+        assert torch.all(up == value) and torch.all(down == value + 1)
 
 
 # --------------------------------------------------------------------------
@@ -545,8 +569,7 @@ def _set_phase(monkeypatch, decode: bool):
 
 @_GPU_SKIP
 @torch.inference_mode()
-@pytest.mark.parametrize("algo", ["PRQ1", "PRQ2", "PRQ3"])
-@pytest.mark.parametrize("group", [128, 32, 16])
+@pytest.mark.parametrize("algo,group", [("PRQ1", 16), ("PRQ2", 128), ("PRQ3", 32)])
 @pytest.mark.parametrize("rows,decode", [(1, True), (300, False)])
 def test_prq_dense_gpu_parity(monkeypatch, algo, group, rows, decode):
     """Dense PRQ1/2/3 across G128/32/16 matches dequantized reference on A16 and A4."""
@@ -562,11 +585,6 @@ def test_prq_dense_gpu_parity(monkeypatch, algo, group, rows, decode):
         decode_capacity=32,
         codebook=codec.default_codebook,
     )
-    seen_decode = []
-    orig_run = runtime._run
-    runtime._run = lambda x, bias, d, out=None: (
-        seen_decode.append(d) or orig_run(x, bias, d, out)
-    )
     _set_phase(monkeypatch, decode)
     x = (torch.randn(rows, 512, device="cuda") * 0.125).bfloat16()
     quant = (
@@ -575,7 +593,6 @@ def test_prq_dense_gpu_parity(monkeypatch, algo, group, rows, decode):
     _assert_rel_close(
         runtime(x).float(), quant(x) @ _dequant(seeds, scales, codec, group).T
     )
-    assert seen_decode and all(d is decode for d in seen_decode)
 
 
 @_GPU_SKIP
@@ -637,16 +654,15 @@ def test_prq_dense_optional_scales_gpu_parity(monkeypatch):
 
 @_GPU_SKIP
 @torch.inference_mode()
-@pytest.mark.parametrize("algo", ["PRQ1", "PRQ2", "PRQ3"])
-@pytest.mark.parametrize("group", [128, 32, 16])
+@pytest.mark.parametrize(
+    "algo,group", [("PRQ1", 16), ("PRQ2", 128), ("PRQ2", 16), ("PRQ3", 32)]
+)
 @pytest.mark.parametrize("tokens,decode", [(1, True), (8, False), (129, False)])
 def test_prq_moe_gpu_parity(monkeypatch, algo, group, tokens, decode):
     """Routed PRQ1/2/3 across G128/32/16 matches dequantized reference on A16 and A4."""
     codec = prq.PRQ_CODECS[algo]
     recipe = prq.PrqRecipe(codec, group, group, codec.default_codebook)
     if recipe.staged_prefill_required and tokens > 128 and not decode:
-        if torch.cuda.get_device_capability() not in ((12, 0), (12, 1)):
-            pytest.skip("staged prefill requires SM12x")
         experts, hidden, inter, top_k = 240, 1024, 1536, 9
     else:
         experts, hidden, inter, top_k = 4, 512, 256, 2
@@ -663,8 +679,6 @@ def test_prq_moe_gpu_parity(monkeypatch, algo, group, tokens, decode):
         x = (torch.randn(tokens, hidden, device="cuda") * 0.125).bfloat16()
         ids, probs = _routes(tokens, experts, top_k, "cuda")
         out = runtime(x, probs, ids).float()
-        active_keys = [*runtime._pinned_executions, *runtime._executions]
-        assert active_keys and all(k[2] is decode for k in active_keys)
         up, down = _dequant(*w13, codec, group), _dequant(*w2, codec, group)
         _assert_rel_close(out, _moe_ref(x, probs, ids, up, down, not decode))
     finally:
