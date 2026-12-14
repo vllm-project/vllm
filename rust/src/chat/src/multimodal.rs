@@ -34,7 +34,6 @@ use vllm_engine_core_client::protocol::dtype::ModelDtype;
 use vllm_engine_core_client::protocol::multimodal::{
     MmFeatureSpec, MmFeatures, MmKwargsItem, PlaceholderRange,
 };
-use vllm_engine_core_client::protocol::tensor::WireTensor;
 use vllm_mm_cache::{MmCacheEntry, MmProcessorShmCache};
 use vllm_text::Prompt;
 use vllm_text::tokenizer::{DynTokenizer, Tokenizer};
@@ -60,7 +59,7 @@ mod timing;
 mod tracker;
 mod video;
 
-use self::expand::expand_prompt_token_ids;
+use self::expand::{expand_prompt_token_ids, replacement_range};
 pub use self::input::{MultimodalInput, PreExpandedRawMedia};
 pub(crate) use self::models::register_builtin;
 pub use self::registry::MultimodalRegistry;
@@ -1314,11 +1313,10 @@ impl MultimodalModelInfo {
 
         let mut parts = Vec::with_capacity(pre_expanded_raw.len());
         let mut expectations = Vec::with_capacity(pre_expanded_raw.len());
-        let mut needs_bytes_for_hash = false;
         let mut total_media_tokens: usize =
             features.iter().map(|feature| feature.mm_position.length).sum();
 
-        for item in pre_expanded_raw {
+        for (index, item) in pre_expanded_raw.into_iter().enumerate() {
             let modality = media_part_limit_modality(&item.part).ok_or_else(|| {
                 Error::InvalidPreprocessedMultimodal {
                     message: "pre-expanded media item must carry a media payload".to_owned(),
@@ -1330,17 +1328,27 @@ impl MultimodalModelInfo {
                     modality.as_str()
                 );
             }
+            // A uuid keys the item as `uuid:<uuid>`, so a warm cache would
+            // serve it without the bytes the hash claims to identify. Only a
+            // uuid-less item gets the `content:` key `mm_hash` is checked
+            // against.
+            let has_uuid = matches!(
+                &item.part,
+                MediaContentPart::ImageUrl { uuid: Some(_), .. }
+                    | MediaContentPart::ImageBase64 { uuid: Some(_), .. }
+                    | MediaContentPart::ImageData { uuid: Some(_), .. }
+            );
+            if item.expected_mm_hash.is_some() && has_uuid {
+                bail_invalid_preprocessed_multimodal!(
+                    "pre-expanded image[{index}] cannot carry both mm_hash and uuid"
+                );
+            }
             preprocessed::validate_placeholder_range(
                 modality,
                 &item.placeholder,
                 prompt_token_ids.len(),
             )?;
             total_media_tokens = total_media_tokens.saturating_add(item.placeholder.length);
-            if item.expected_mm_hash.is_some()
-                && !matches!(item.part, MediaContentPart::ImageData { .. })
-            {
-                needs_bytes_for_hash = true;
-            }
             parts.push(item.part);
             expectations.push((item.placeholder, item.expected_mm_hash));
         }
@@ -1357,29 +1365,20 @@ impl MultimodalModelInfo {
             token_budget: max_model_len.map(|limit| limit.saturating_sub(text_prompt_length)),
         };
 
-        // When a non-inline item declares an `mm_hash`, fetch its bytes instead
-        // of skipping via a warm UUID cache hit so the worker always recomputes
-        // and verifies the hash rather than trusting it.
-        let fetch_cache = (!needs_bytes_for_hash).then_some(mm_cache).flatten();
-        let fetched = self.fetch_raw_media(parts, fetch_cache).await?;
+        let fetched = self.fetch_raw_media(parts, mm_cache).await?;
         debug_assert!(fetched.videos.is_empty() && fetched.audios.is_empty());
 
-        for (index, ((input, _), (_, expected_mm_hash))) in
+        // Items with an `mm_hash` carry no uuid, so the tracker always fetched
+        // their bytes and keyed them by their `content:` hash.
+        for (index, ((_, key), (_, expected_mm_hash))) in
             fetched.images.iter().zip(&expectations).enumerate()
         {
-            if let Some(expected) = expected_mm_hash {
-                let actual = input.content_hash().ok_or_else(|| {
-                    Error::InvalidPreprocessedMultimodal {
-                        message: format!(
-                            "pre-expanded image[{index}] declares mm_hash `{expected}` without verifiable media bytes"
-                        ),
-                    }
-                })?;
-                if actual != *expected {
-                    bail_invalid_preprocessed_multimodal!(
-                        "pre-expanded image[{index}] mm_hash mismatch: wire declared `{expected}`, worker computed `{actual}`"
-                    );
-                }
+            if let Some(expected) = expected_mm_hash
+                && key != expected
+            {
+                bail_invalid_preprocessed_multimodal!(
+                    "pre-expanded image[{index}] mm_hash mismatch: wire declared `{expected}`, worker computed `{key}`"
+                );
             }
         }
 
@@ -1614,31 +1613,27 @@ fn validate_pre_expanded_replacement(
     embed_token_id: u32,
     prompt_token_ids: &[u32],
 ) -> Result<PlaceholderRange> {
-    if replacement.tokens.is_empty() {
-        bail_multimodal!("pre-expanded placeholder expanded to no tokens");
-    }
-    let structural_prefix = replacement.structural_prefix;
-    let expected_len = structural_prefix + replacement.tokens.len();
-    if declared.length != expected_len {
+    let expected = replacement_range(declared.offset, replacement, embed_token_id)?;
+    if declared.length != expected.length {
         bail_invalid_preprocessed_multimodal!(
-            "pre-expanded image[{index}] placeholder length {} does not match expected {expected_len}",
-            declared.length
+            "pre-expanded image[{index}] placeholder length {} does not match expected {}",
+            declared.length,
+            expected.length
         );
     }
-
-    let mut expected_mask = Vec::with_capacity(expected_len);
-    expected_mask.extend(std::iter::repeat_n(false, structural_prefix));
-    expected_mask.extend(replacement.tokens.iter().map(|&token| token as u32 == embed_token_id));
-    if (0..expected_len).any(|i| preprocessed::embeds(declared, i) != expected_mask[i]) {
+    if (0..expected.length)
+        .any(|i| preprocessed::embeds(declared, i) != preprocessed::embeds(&expected, i))
+    {
         bail_invalid_preprocessed_multimodal!(
             "pre-expanded image[{index}] is_embed mask does not match model placeholder layout"
         );
     }
 
-    let token_start = declared.offset + structural_prefix;
-    let token_end = declared.offset + expected_len;
-    let prompt_slice = &prompt_token_ids[token_start..token_end];
-    if prompt_slice
+    // The structural prefix is the caller's own template output; only the
+    // replacement tokens after it are the model's to check.
+    let token_start = declared.offset + replacement.structural_prefix;
+    let token_end = declared.offset + expected.length;
+    if prompt_token_ids[token_start..token_end]
         .iter()
         .zip(&replacement.tokens)
         .any(|(&actual, &expected)| actual != expected as u32)
@@ -1647,14 +1642,7 @@ fn validate_pre_expanded_replacement(
             "pre-expanded image[{index}] prompt token_ids at [{token_start}..{token_end}) do not match expected placeholder tokens"
         );
     }
-
-    let is_embed =
-        WireTensor::from_bool(vec![expected_len], expected_mask).map_err(Error::Multimodal)?;
-    Ok(PlaceholderRange {
-        offset: declared.offset,
-        length: expected_len,
-        is_embed: Some(is_embed),
-    })
+    Ok(expected)
 }
 
 /// Check a video part's requested sampling rate against the model's frame
@@ -2297,6 +2285,77 @@ mod tests {
         let prepared = info.prepare_preprocessed(subset.clone(), tokens.len()).unwrap();
         assert_eq!(prepared, subset);
         assert!(!prepared[0].has_encoder_input());
+    }
+
+    /// A caller-expanded Llama 4 image is checked against the worker's own
+    /// expansion, whose structural tokens (`<|image_start|>`, the tile
+    /// separators, `<|image|>`, `<|image_end|>`) take no embedding: the
+    /// worker's mask is accepted and yields the features its own expansion
+    /// does, while an absent or all-true `is_embed` is rejected.
+    #[tokio::test]
+    async fn pre_expanded_llama4_image_requires_the_structural_mask() {
+        let info = llama4_info();
+        let mut expanded = vec![11; 100];
+        expanded.push(LLAMA4_IMAGE_ID);
+        let baseline = info
+            .prepare_multimodal(
+                vec![png_640x480()],
+                &mut expanded,
+                ModelDtype::Float32,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let span = baseline[0].mm_position.clone();
+        assert!(
+            (0..span.length).any(|i| !preprocessed::embeds(&span, i)),
+            "the Llama 4 replacement should mask its structural tokens"
+        );
+        let pre_expanded = |is_embed| PreExpandedRawMedia {
+            part: png_640x480(),
+            placeholder: PlaceholderRange {
+                is_embed,
+                ..span.clone()
+            },
+            expected_mm_hash: Some(baseline[0].identifier.clone()),
+        };
+
+        let mut features = MmFeatures::new();
+        info.append_pre_expanded_raw(
+            &mut features,
+            vec![pre_expanded(span.is_embed.clone())],
+            &expanded,
+            ModelDtype::Float32,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(features, baseline);
+
+        let all_true = vllm_engine_core_client::protocol::tensor::WireTensor::from_bool(
+            vec![span.length],
+            vec![true; span.length],
+        )
+        .unwrap();
+        for is_embed in [None, Some(all_true)] {
+            let error = info
+                .append_pre_expanded_raw(
+                    &mut MmFeatures::new(),
+                    vec![pre_expanded(is_embed)],
+                    &expanded,
+                    ModelDtype::Float32,
+                    None,
+                    None,
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                error.to_report_string().contains("is_embed mask does not match"),
+                "{error:?}"
+            );
+        }
     }
 
     /// A 640x480 image, which keeps a 30x40 patch grid (300 tokens inside

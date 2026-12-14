@@ -91,16 +91,21 @@ pub(super) fn from_proto(
         check_inline_kwargs_size(encoded_bytes)?;
     }
 
+    // Past the checks above, an item carries a placeholder exactly when it
+    // is pre-expanded raw media; every other item is a preprocessed feature.
     let mut preprocessed = Vec::new();
     let mut pre_expanded_raw = Vec::new();
-    for (index, item) in media.into_iter().enumerate() {
-        if matches!(item.source, Some(pb::media_item::Source::Features(_))) {
-            let feature = feature_from_proto(item).map_err(|error| {
-                Status::new(error.code(), format!("media[{index}]: {}", error.message()))
-            })?;
-            preprocessed.push(feature);
-        } else {
-            pre_expanded_raw.push(pre_expanded_raw_from_proto(index, item)?);
+    for (index, mut item) in media.into_iter().enumerate() {
+        match item.placeholder.take() {
+            Some(placeholder) => {
+                pre_expanded_raw.push(pre_expanded_raw_from_proto(index, item, placeholder)?);
+            }
+            None => {
+                let feature = feature_from_proto(item).map_err(|error| {
+                    Status::new(error.code(), format!("media[{index}]: {}", error.message()))
+                })?;
+                preprocessed.push(feature);
+            }
         }
     }
     Ok(MultimodalInput {
@@ -110,22 +115,14 @@ pub(super) fn from_proto(
     })
 }
 
+/// Convert one raw item and its placeholder, taken off the item, to the chat
+/// layer's type. The span, its modality, and `mm_hash` are checked there,
+/// against the worker's own preprocessing.
 fn pre_expanded_raw_from_proto(
     index: usize,
-    item: pb::MediaItem,
+    mut item: pb::MediaItem,
+    placeholder: pb::MediaPlaceholder,
 ) -> Result<PreExpandedRawMedia, Status> {
-    let modality = item.modality();
-    if modality == pb::Modality::Unspecified {
-        return Err(Status::invalid_argument(format!(
-            "media[{index}].modality is required"
-        )));
-    }
-    if modality != pb::Modality::Image {
-        return Err(Status::invalid_argument(format!(
-            "media[{index}]: pre-expanded placeholder is only supported for image media"
-        )));
-    }
-    let placeholder = item.placeholder.as_ref().ok_or_else(mixed_media_error)?;
     let offset = usize::try_from(placeholder.offset).map_err(|_| {
         Status::invalid_argument(format!(
             "media[{index}]: placeholder.offset exceeds platform limits"
@@ -136,27 +133,21 @@ fn pre_expanded_raw_from_proto(
             "media[{index}]: placeholder.length exceeds platform limits"
         ))
     })?;
-    if length == 0 || offset.checked_add(length).is_none() {
-        return Err(Status::invalid_argument(format!(
-            "media[{index}]: placeholder range must have a positive length and fit in usize"
-        )));
-    }
     let is_embed = if placeholder.is_embed.is_empty() {
         None
     } else {
         Some(
-            WireTensor::from_bool(vec![length], placeholder.is_embed.clone())
+            WireTensor::from_bool(vec![length], placeholder.is_embed)
                 .map_err(|error| Status::invalid_argument(format!("media[{index}]: {error}")))?,
         )
     };
-    let expected_mm_hash = match &item.mm_hash {
+    let expected_mm_hash = match item.mm_hash.take() {
         Some(hash) if hash.is_empty() => {
             return Err(Status::invalid_argument(format!(
                 "media[{index}]: mm_hash must be nonempty"
             )));
         }
-        Some(hash) => Some(hash.clone()),
-        None => None,
+        hash => hash,
     };
     let part = raw_part_from_proto(index, item, None)?;
     Ok(PreExpandedRawMedia {
@@ -683,6 +674,24 @@ mod tests {
         );
     }
 
+    /// `MediaItem.mm_hash` in `inference.proto` spells out the worker's image
+    /// key. These digests were computed from that recipe alone, so a change to
+    /// the worker's hasher fails here until the documented recipe follows it.
+    #[test]
+    fn image_key_follows_the_documented_mm_hash_recipe() {
+        use llm_multimodal::TransparencyPolicy;
+        let key =
+            |policy| llm_multimodal::hasher::hash_image_with_transparency(b"vllm", None, policy);
+        assert_eq!(
+            key(TransparencyPolicy::KeepAlpha),
+            "0cd2f1f13b564715b45c24415da313e551f747055003a4208dddad7d3b2169b1"
+        );
+        assert_eq!(
+            key(TransparencyPolicy::CompositeOverWhite),
+            "51a3440ce02116d7465d00955f5da5f5bf89385d8bbb7eb2c7890521d7ff701b"
+        );
+    }
+
     #[test]
     fn pre_expanded_media_wire_invariants_are_enforced() {
         let mut feature_with_placeholder = preprocessed();
@@ -702,10 +711,6 @@ mod tests {
         let mut unexpanded_with_hash = unexpanded_raw.clone();
         unexpanded_with_hash.mm_hash = Some("content:abc".to_owned());
 
-        let mut video_pre_expanded = pre_expanded_image(0, 2);
-        video_pre_expanded.modality = pb::Modality::Video as i32;
-
-        let zero_len = pre_expanded_image(0, 0);
         let mut bad_mask = pre_expanded_image(0, 2);
         bad_mask.placeholder.as_mut().unwrap().is_embed = vec![true];
 
@@ -718,8 +723,6 @@ mod tests {
             vec![unexpanded_with_hash],
             vec![unexpanded_raw.clone(), pre_expanded_image(2, 2)],
             vec![pre_expanded_image(2, 2), unexpanded_raw],
-            vec![video_pre_expanded],
-            vec![zero_len],
             vec![bad_mask],
             vec![empty_hash],
         ] {

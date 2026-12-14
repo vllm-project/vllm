@@ -371,11 +371,17 @@ enum Modality {
 }
 
 // Span of already-expanded prompt tokens occupied by one raw media item.
+// The worker preprocesses the media itself and rejects the request with
+// INVALID_ARGUMENT unless the span, the mask, and the prompt tokens in the
+// span match what it would have expanded the item to.
 message MediaPlaceholder {
   uint64 offset = 1;
   uint64 length = 2;
   // Optional per-token mask over [offset, offset + length). Empty means every
-  // token in the span receives a multimodal embedding.
+  // token in the span receives a multimodal embedding, which only holds for
+  // models whose image replacement is all embedding tokens; models with
+  // structural tokens in the span (such as Llama 4's tile separators) need
+  // the mask set false at those tokens.
   repeated bool is_embed = 3;
 }
 
@@ -390,11 +396,24 @@ message MediaItem {
   string mime_type = 5;
   string uuid = 6;
   // Present when prompt token_ids are already expanded at [offset, offset + length).
-  // Rejected on `features`, which carry their own span.
+  // Image media only. Rejected on `features`, which carry their own span.
   MediaPlaceholder placeholder = 8;
-  // Optional content hash (`content:<blake3>`) computed by the caller for
-  // routing. Only valid alongside `placeholder`; recomputed and verified by
-  // the worker rather than trusted.
+  // Optional content hash the caller routed the request by. The worker derives
+  // its own key from the item's bytes and rejects the request with
+  // INVALID_ARGUMENT when the two differ. Only valid alongside `placeholder`,
+  // and not with `uuid`, which keys the item instead of its bytes.
+  //
+  // For the item's encoded image bytes B (`raw_bytes`, the decoded `data_uri`
+  // payload, or the body fetched from `url`), with hex() the lowercase hex
+  // string of a BLAKE3-256 digest:
+  //   base    = hex(BLAKE3(B))
+  //   mm_hash = "content:" + hex(BLAKE3("smg.media.params.v1"
+  //             || u64_le(len(base)) || base || policy))
+  // `policy` is the served model's image transparency policy:
+  // "composite_over_white" unless the model's processor handles alpha itself
+  // (Kimi-K3), whose policy "keep_alpha" leaves mm_hash = "content:" + base.
+  // `llm_multimodal::hasher::hash_image_with_transparency(B, None, policy)`
+  // computes the digest after "content:".
   optional string mm_hash = 9;
 }
 

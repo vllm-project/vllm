@@ -9,9 +9,9 @@ use vllm_engine_core_client::protocol::multimodal::{MmFeatures, PlaceholderRange
 pub struct PreExpandedRawMedia {
     pub part: MediaContentPart,
     pub placeholder: PlaceholderRange,
-    /// Optional content hash (`content:<blake3>`) declared on the wire,
-    /// verified against the worker's own hash of the media bytes rather than
-    /// trusted.
+    /// The `content:` key the caller expects the worker to derive from the
+    /// media bytes, checked against that key rather than trusted. Rejected
+    /// when `part` carries a uuid, which replaces the content key.
     pub expected_mm_hash: Option<String>,
 }
 
