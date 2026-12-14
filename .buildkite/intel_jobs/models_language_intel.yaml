@@ -99,6 +99,7 @@ steps:
   - vllm/model_executor/layers/quantization/utils/mxfp8_utils.py
   - vllm/model_executor/model_loader/weight_utils.py
   - vllm/distributed/communication_op.py
+  - vllm/distributed/eplb/
   - vllm/tokenizers/ergo.py
   - vllm/triton_utils/
   - vllm/utils/torch_utils.py
@@ -112,3 +113,4 @@ steps:
       pytest -v -s
       tests/models/ergo/xpu
       tests/models/ergo/test_strict_thinking.py
+      'tests/models/test_initialization.py::test_can_initialize_large_subset[ErgoForCausalLM]'

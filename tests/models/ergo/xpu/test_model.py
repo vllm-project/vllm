@@ -66,10 +66,10 @@ def test_xpu_dispatch_imports_no_cuda_code():
 # Longer than the 33-token window and than one 256-token prefill chunk.
 PROMPT_LEN = 298
 DECODE_STEPS = 16
-# Measured at TP 1 and 2: prefill mean 0.011-0.013 / max 0.050, decode mean
-# <= 0.012 / max 0.025. The bounds leave 2x headroom and stay 5x below the
-# smallest error of a reference with one architectural detail wrong (sliding
-# window off by one: mean 0.16).
+# Measured for every case below: prefill mean 0.011-0.013 / max <= 0.052,
+# decode mean <= 0.010 / max <= 0.029. The bounds leave about 2x headroom and
+# stay 5x below the smallest error of a reference with one architectural
+# detail wrong (sliding window off by one: mean 0.16).
 MEAN_BOUND, MAX_BOUND = 0.03, 0.1
 
 
@@ -97,19 +97,71 @@ def _experts_classes(model) -> set[str]:
     }
 
 
-@pytest.mark.parametrize("tp", [1, pytest.param(2, marks=multi_gpu_marks(num_gpus=2))])
-def test_tiny_model_matches_torch_reference(vllm_runner, tmp_path, enable_pickle, tp):
+def _expert_maps(model) -> list[list[int] | None]:
+    return [
+        None if m.expert_map is None else m.expert_map.tolist()
+        for m in model.modules()
+        if getattr(getattr(m, "quant_method", None), "moe_kernel", None) is not None
+    ]
+
+
+def _eplb_maps(model) -> list[list[list[int]]]:
+    return [
+        m.eplb_state.logical_to_physical_map.tolist()
+        for m in model.modules()
+        if getattr(getattr(m, "eplb_state", None), "logical_to_physical_map", None)
+        is not None
+    ]
+
+
+_TP2 = multi_gpu_marks(num_gpus=2)
+# EPLB with a rearrangement every 8 engine steps, so the run covers placements
+# after expert weights (and the per-expert norm scales with them) moved.
+_EPLB = {
+    "enable_expert_parallel": True,
+    "enable_eplb": True,
+    "eplb_config": {
+        "num_redundant_experts": 2,
+        "window_size": 8,
+        "step_interval": 8,
+        "use_async": False,
+    },
+}
+
+
+@pytest.mark.parametrize(
+    "tp,extra",
+    [
+        pytest.param(1, {}, id="tp1"),
+        pytest.param(2, {}, marks=_TP2, id="tp2"),
+        pytest.param(2, {"enable_expert_parallel": True}, marks=_TP2, id="tp2-ep"),
+        pytest.param(2, _EPLB, marks=_TP2, id="tp2-eplb"),
+        # Graph mode, the XPU default.
+        pytest.param(1, {"enforce_eager": False}, id="tp1-graph"),
+        pytest.param(2, {"enforce_eager": False}, marks=_TP2, id="tp2-graph"),
+    ],
+)
+def test_tiny_model_matches_torch_reference(
+    vllm_runner, tmp_path, enable_pickle, tp, extra
+):
     """Seeded random weights, every layer type: the logprobs of a chunked
     prefill longer than the sliding window and of the greedy decode steps
     after it (which read the KV cache of both attention types) match an fp32
     torch reference written from the architecture, with the default XPU
-    experts and with TP-sharded experts (whose hook all-reduces the routes
-    before the norm). `TritonExperts` is covered at TP 1 by `test_moe.py`."""
+    experts: TP-sharded (whose hook all-reduces the routes before the norm),
+    expert-parallel (whose hook skips the remote routes of the expert map),
+    with EPLB rearranging the experts, and in graph mode. `TritonExperts` is
+    covered at TP 1 by `test_moe.py`."""
     prompt = [(7 * t + 3) % TINY_CONFIG["vocab_size"] for t in range(PROMPT_LEN)]
     w = random_checkpoint(tmp_path, TINY_CONFIG)
-    kwargs = _engine_kwargs(tensor_parallel_size=tp)
+    kwargs = _engine_kwargs(tensor_parallel_size=tp, **extra)
     with vllm_runner(str(tmp_path), **kwargs) as vllm:
         assert vllm.llm.apply_model(_experts_classes) == [{"XPUExperts"}] * tp
+        maps = vllm.llm.apply_model(_expert_maps)
+        if extra.get("enable_expert_parallel"):
+            # Every rank holds remote experts, which its hook must skip.
+            assert all(m is not None and -1 in m for r in maps for m in r), maps
+        placement = vllm.llm.apply_model(_eplb_maps)
         out = vllm.llm.generate(
             [{"prompt_token_ids": prompt}],
             SamplingParams(
@@ -120,6 +172,9 @@ def test_tiny_model_matches_torch_reference(vllm_runner, tmp_path, enable_pickle
                 prompt_logprobs=0,
             ),
         )[0]
+        if extra.get("enable_eplb"):
+            # The decode steps after a rearrangement ran on moved experts.
+            assert vllm.llm.apply_model(_eplb_maps) != placement
     gen = list(out.outputs[0].token_ids)
     tokens = prompt + gen
     got = [lps[t].logprob for lps, t in zip(out.prompt_logprobs[1:], prompt[1:])]
