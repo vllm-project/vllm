@@ -2077,18 +2077,14 @@ def create_new_process_for_each_test(
     """Creates a decorator that runs each test function in a new process.
 
     Args:
-        method: The process creation method. Can be either "spawn" or "fork".
-               If not specified, it defaults to "spawn" on ROCm and XPU
-               platforms and "fork" otherwise.
+        method: Defaults to "spawn" so earlier tests can initialize CUDA
+            without poisoning the child process. Pass "fork" to opt in.
 
     Returns:
         A decorator to run test functions in separate processes.
 
     """
-    if method is None:
-        method = "spawn" if requires_spawn_multiprocessing() else "fork"
-
-    assert method in ["spawn", "fork"], "Method must be either 'spawn' or 'fork'"
+    assert method in (None, "spawn", "fork"), "Method must be either 'spawn' or 'fork'"
 
     if method == "fork":
         return fork_new_process_for_each_test
