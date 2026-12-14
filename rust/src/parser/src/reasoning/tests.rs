@@ -14,7 +14,7 @@ use super::{
     Glm45ReasoningParser, Glm47ReasoningParser, KimiK2ReasoningParser, KimiReasoningParser,
     MiniMaxM2ReasoningParser, MiniMaxM3ReasoningParser, Qwen3ReasoningParser, ReasoningDelta,
     ReasoningParser, ReasoningParserContext, Result, SeedOssReasoningParser,
-    Step3p5ReasoningParser,
+    Step3p5ReasoningParser, ZayaReasoningParser,
 };
 use crate::output_grammar::OutputGrammarContext;
 
@@ -35,6 +35,7 @@ pub(crate) const TOOL_CALL_ID: u32 = 269;
 pub(crate) const MINIMAX_TOOL_CALL_ID: u32 = 270;
 pub(crate) const DSML_ID: u32 = 271;
 pub(crate) const TOOL_CALLS_SECTION_BEGIN_ID: u32 = 272;
+pub(crate) const ZAYA_TOOL_CALL_ID: u32 = 273;
 
 pub(crate) fn fake_tokenizer() -> TestTokenizer {
     TestTokenizer::new()
@@ -55,6 +56,7 @@ pub(crate) fn fake_tokenizer() -> TestTokenizer {
         .with_regular_token("<minimax:tool_call>", MINIMAX_TOOL_CALL_ID)
         .with_regular_token("｜DSML｜", DSML_ID)
         .with_regular_token("<|tool_calls_section_begin|>", TOOL_CALLS_SECTION_BEGIN_ID)
+        .with_regular_token("<zyphra_tool_call>", ZAYA_TOOL_CALL_ID)
 }
 
 /// Decode `chunks` with [`fake_tokenizer`] as the frontend streams them:
@@ -285,6 +287,12 @@ fn delimited_families() -> Vec<FamilyCase> {
             THINK_START_ID,
             "</think>",
         ),
+        (
+            "zaya",
+            ZayaReasoningParser::create,
+            THINK_START_ID,
+            "</think>",
+        ),
     ]
 }
 
@@ -408,6 +416,12 @@ fn implicit_end_families() -> Vec<ImplicitEndCase> {
             KimiK2ReasoningParser::create,
             "<|tool_calls_section_begin|>",
             Some("<|tool_calls_section_begin|>"),
+        ),
+        (
+            "zaya",
+            ZayaReasoningParser::create,
+            "<zyphra_tool_call>",
+            Some("<zyphra_tool_call>"),
         ),
     ]
 }

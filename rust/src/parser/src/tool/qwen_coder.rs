@@ -46,6 +46,9 @@ pub(crate) struct QwenCoderConfig {
     pub(crate) next_tool_call_framing: &'static str,
     /// Marker that closes a tool-call block.
     pub(crate) tool_call_end: &'static str,
+    /// Consume `next_tool_call_framing` where it ends the output after a call:
+    /// the template renders it after every call's end marker, the last included.
+    pub(crate) consume_trailing_framing: bool,
     /// Consume one template-inserted newline at each parameter value boundary.
     pub(crate) trim_parameter_newlines: bool,
     /// Builder of the model's tool-call grammar. Its declared marker tokens
@@ -60,6 +63,7 @@ const QWEN_CODER_CONFIG: QwenCoderConfig = QwenCoderConfig {
     first_tool_call_framing: "\n\n",
     next_tool_call_framing: "\n",
     tool_call_end: TOOL_CALL_END,
+    consume_trailing_framing: false,
     trim_parameter_newlines: true,
     structural_tag_builder: Some(&Model::Qwen3Coder),
 };
@@ -281,7 +285,12 @@ impl ToolParser for Qwen3CoderToolParser {
                     parser: self.config.parser_name,
                 });
             }
-            output.push_text(&self.buffer.text);
+            let trailing_framing = self.config.consume_trailing_framing
+                && self.emitted_tool_count > 0
+                && self.buffer.text == self.config.next_tool_call_framing;
+            if !trailing_framing {
+                output.push_text(&self.buffer.text);
+            }
         }
         let _ = self.reset();
         Ok(output)
