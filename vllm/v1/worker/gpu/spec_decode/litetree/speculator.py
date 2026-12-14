@@ -137,11 +137,17 @@ class LiteTreeSpeculator(LiLiCorrSpeculator):
             self.draft_model_config.hf_config.dflash_config
         )
         # At load: before memory profiling and before any graph capture.
+        # Packed weights store blocks, not the rows used by the tree head.
+        weight = getattr(embedding, "weight", None)
+        if weight is not None and weight.dtype == torch.bfloat16:
+            rows = weight[: embedding.num_embeddings]
+        else:
+            rows = embedding(torch.arange(embedding.num_embeddings, device=self.device))
         network = TreeHeadNetwork.from_checkpoint(
             self.draft_model_config.model,
             self.draft_model_config.revision,
             head_config,
-            embedding.weight[: embedding.num_embeddings],
+            rows,
             self.hidden_size,
             self.device,
         )

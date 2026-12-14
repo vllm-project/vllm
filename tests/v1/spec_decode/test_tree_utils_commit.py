@@ -452,9 +452,9 @@ def page_states(
     return tuple(states)
 
 
-def mamba_replay_step(num_nodes: int, padded: bool):
+def mamba_replay_step(num_nodes: int, padded: bool, ssm_dtype):
     """As `mamba_step`, with FlashInfer ReplaySSM: per layer the states of its
-    cache pages (conv state, SSM state, x, B and dt rings, ring trackers), and
+    cache pages (conv state, SSM state, optional scales, rings, ring trackers), and
     per cache group the one state slot of each request. The rows that the
     step appended to the ring of request 0 run across its end. With
     `padded`, request 0 is padding: the null block."""
@@ -467,10 +467,11 @@ def mamba_replay_step(num_nodes: int, padded: bool):
         state_size=HF_CONFIG.ssm_state_size,
         conv_kernel=HF_CONFIG.conv_kernel,
         num_spec=num_nodes - 1,
+        mamba_ssm_cache_dtype=ssm_dtype,
     )
     # The conv state as (blocks, columns, dim), the layout of the commit.
     if is_conv_state_dim_first():
-        base_shapes = (base_shapes[0][::-1], base_shapes[1])
+        base_shapes = (base_shapes[0][::-1], *base_shapes[1:])
     shapes = MambaStateShapeCalculator.append_replayssm_ring(
         base_shapes,
         n_groups=HF_CONFIG.n_groups,
@@ -480,9 +481,10 @@ def mamba_replay_step(num_nodes: int, padded: bool):
         num_speculative_tokens=num_nodes - 1,
     )
     dtypes = MambaStateDtypeCalculator.append_replayssm_ring(
-        (torch.bfloat16, torch.bfloat16), torch.bfloat16
+        MambaStateDtypeCalculator.mamba2_state_dtype(torch.bfloat16, "auto", ssm_dtype),
+        torch.bfloat16,
     )
-    ring_len = shapes[2][1]
+    ring_len = shapes[-4][1]
     torch.manual_seed(0)
     # The null block, a block per request and a block that no request holds.
     caches = [page_states(shapes, dtypes, 1 + NUM_REQS + 1) for _ in MAMBA_LAYERS]
@@ -496,7 +498,7 @@ def mamba_replay_step(num_nodes: int, padded: bool):
     request_trackers = [(ring_len - 6, 3), (0, 4)]
     for i, layer_caches in enumerate(caches):
         for live, ring_trackers in zip(group_slots[i % 2], request_trackers):
-            layer_caches[5][live] = torch.tensor(
+            layer_caches[-1][live] = torch.tensor(
                 ring_trackers, dtype=torch.int32, device=DEVICE
             )
     attn_metadata = {
@@ -519,26 +521,27 @@ def expected_replay_caches(after_step, attn_metadata, paths):
     expected = snapshot(after_step)
     for name, step_caches, caches in zip(MAMBA_LAYERS, after_step, expected):
         slots = attn_metadata[name].state_indices_tensor_d[:, 0].tolist()
-        ring_len = step_caches[2].shape[2]
+        ring_len = step_caches[-4].shape[2]
         for live, path in zip(slots, paths):
             if live == NULL_BLOCK_ID:
                 continue
-            first_row = sum(step_caches[5][live].tolist())
+            first_row = sum(step_caches[-1][live].tolist())
             step_line = conv_columns(step_caches[0], live, False)
             line = conv_columns(caches[0], live, False)
             for k, node in enumerate(path):
                 line[FIRST_ROW_COLUMN + k] = step_line[FIRST_ROW_COLUMN + node]
                 src = (first_row + node) % ring_len
                 dst = (first_row + k) % ring_len
-                for ring in (2, 3, 4):
+                for ring in (-4, -3, -2):
                     caches[ring][live][:, dst] = step_caches[ring][live][:, src]
     return expected
 
 
 @pytest.mark.parametrize("padded", [False, True], ids=["live", "padded"])
 @pytest.mark.parametrize("parent", TREES)
+@pytest.mark.parametrize("ssm_dtype", ["bfloat16", "int8"])
 def test_mamba_commit_moves_every_root_path_in_the_replayssm_ring(
-    monkeypatch, parent, padded
+    monkeypatch, parent, padded, ssm_dtype
 ):
     """With ReplaySSM the commit of every root path leaves the ring rows of the
     path where a chain step appends them, across the end of the ring, and the
@@ -547,7 +550,7 @@ def test_mamba_commit_moves_every_root_path_in_the_replayssm_ring(
     monkeypatch.setattr(tree_commit, "is_conv_state_dim_first", lambda: False)
     num_nodes = len(parent)
     tree = prepared_tree([parent] * NUM_REQS, CONV_HISTORY)
-    caches, attn_metadata = mamba_replay_step(num_nodes, padded)
+    caches, attn_metadata = mamba_replay_step(num_nodes, padded, ssm_dtype)
     commit = MambaCommit(tree)
     # As in a server: a first set of caches, which the commit must drop.
     for kv_caches in (snapshot(caches), caches):

@@ -11,7 +11,7 @@ more tokens are accepted per step from the same number of target rows.
 LiteTree is used when the LiLiCorr drafter checkpoint ships a tree head; a
 drafter checkpoint without one serves the chain. It is implemented for one
 model family and platform, Nemotron-H on NVIDIA GPUs with compute capability
-10.x: see [Requirements](#requirements) and [Limitations](#limitations).
+10.x or 12.x: see [Requirements](#requirements) and [Limitations](#limitations).
 
 ## Usage
 
@@ -187,16 +187,16 @@ reveal the next.
   the fill-in query layout). `draft_temperature_scale` is refused: the tree
   head drafts at the temperature of the request.
 - A Nemotron-H target whose model dtype is bfloat16, on a GPU with compute
-  capability 10.x, and `--max-num-seqs 1`.
+  capability 10.x or 12.x, and `--max-num-seqs 1`.
 - The FlashInfer attention backend with an fp8 KV cache on every attention
   layer (`--kv-cache-dtype fp8`, or `auto` where it resolves to fp8, as it does
-  for Nemotron 3.5 Super NVFP4) and quantized queries, which select the
-  trtllm-gen decode kernel (the default on compute capability 10.x), not the
-  CAKE kernels (`--attention-backend CAKE`); no sliding-window attention and
-  no fused attention output quantization.
-- `--mamba-backend flashinfer` with `--mamba-ssu-algorithm auto` (the default),
-  bfloat16 Mamba conv and SSM states (the default for a bfloat16 model) and no
-  Mamba cache stochastic rounding. ReplaySSM (`--use-replayssm`) needs a
+  for Nemotron 3.5 Super NVFP4). Use trtllm-gen with quantized queries on
+  10.x or XQA on 12.x. Neither path supports CAKE, sliding-window attention
+  or fused attention output quantization.
+- `--mamba-backend flashinfer` with `--mamba-ssu-algorithm auto` (the default)
+  and bfloat16 convolution state. Use `--use-replayssm` on 12.x. ReplaySSM
+  supports bfloat16 or int8 SSM state (`--mamba-ssm-cache-dtype int8`).
+  Only int8 ReplaySSM supports stochastic rounding. ReplaySSM needs a
   FlashInfer whose `checkpointing_ssu` takes `tree_mask`.
 - Tensor, pipeline, data and context parallel sizes of 1.
 - Full CUDA graphs for decode steps: `cudagraph_mode` `FULL_AND_PIECEWISE` (the

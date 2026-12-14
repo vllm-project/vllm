@@ -18,6 +18,7 @@ from vllm.models.nemotron_h.nvidia.ops.cute_dsl.tree_causal_conv1d import (
     _TREE_CAUSAL_CONV1D_KERNEL,
 )
 from vllm.models.nemotron_h.nvidia.ops.cute_dsl.tree_ssu import _TREE_SSU_KERNEL
+from vllm.platforms import current_platform
 from vllm.v1.attention.backends.mamba2_attn import Mamba2AttentionMetadata
 
 if TYPE_CHECKING:
@@ -72,7 +73,13 @@ class TreeMambaMixer2(MambaMixer2):
         conv_state_dtype, ssm_state_dtype = self.get_state_dtype()[:2]
         requirements = {
             # The tree state update uses packed fp32 instructions.
-            "a GPU with compute capability 10.x": self.is_blackwell,
+            "compute capability 10.x or 12.x with ReplaySSM": (
+                self.is_blackwell
+                or (
+                    self.use_replayssm
+                    and current_platform.is_device_capability_family(120)
+                )
+            ),
             # The tree kernels hold the math of this backend's kernels for "auto".
             "--mamba-backend flashinfer": (
                 mamba_config.backend == MambaBackendEnum.FLASHINFER
@@ -80,17 +87,17 @@ class TreeMambaMixer2(MambaMixer2):
             "the default Mamba SSU algorithm (--mamba-ssu-algorithm auto)": (
                 mamba_config.ssu_algorithm in (None, "auto")
             ),
-            # Activations, conv lines and SSM states are bfloat16, rounded to
-            # nearest even.
             "a bfloat16 model": self.model_config.dtype == torch.bfloat16,
             "a bfloat16 Mamba conv state (--mamba-cache-dtype)": (
                 conv_state_dtype == torch.bfloat16
             ),
-            "a bfloat16 Mamba SSM state (--mamba-ssm-cache-dtype)": (
+            "a bfloat16 SSM state or int8 with ReplaySSM": (
                 ssm_state_dtype == torch.bfloat16
+                or (self.use_replayssm and ssm_state_dtype == torch.int8)
             ),
-            "no Mamba cache stochastic rounding": (
+            "stochastic rounding only with int8 ReplaySSM": (
                 not mamba_config.enable_stochastic_rounding
+                or (self.use_replayssm and ssm_state_dtype == torch.int8)
             ),
             # The tree conv kernel is the conv of Nemotron-H: a bias, SiLU.
             "a Mamba conv bias": self.conv1d.bias is not None,
@@ -142,8 +149,10 @@ class TreeMambaMixer2(MambaMixer2):
         assert num_accepted_tokens is not None
         assert query_start_loc is not None
 
+        # Only the fused projection includes the leading Z rows.
+        width = self.tped_conv_size + self.tped_dt_size
         hidden_states_B_C, dt = torch.split(
-            projected_states[:num_tokens, self.tped_intermediate_size :],
+            projected_states[:num_tokens, -width:],
             [self.tped_conv_size, self.tped_dt_size],
             dim=-1,
         )
@@ -222,12 +231,14 @@ class TreeMambaMixer2(MambaMixer2):
         assert x.shape[0] == batch * self.num_nodes
         num_heads = self.num_heads // self.tp_size
         num_groups = self.n_groups // self.tp_size
-        x_cache, B_cache, dt_cache = self.kv_cache[2:5]
+        x_cache, B_cache, dt_cache = self.kv_cache[-4:-1]
 
         def rows(tensor: torch.Tensor, *shape: int) -> torch.Tensor:
             # The (batch, N, ...) operands of the stock call.
             return tensor.view(batch, self.num_nodes, *shape)
 
+        if self._replayssm_rand_seeds is not None:
+            self._replayssm_rand_seeds.random_(0, 2**32)
         selective_state_update_replayssm_flashinfer(
             self.kv_cache[1],
             rows(x, num_heads, self.head_dim),
@@ -249,4 +260,10 @@ class TreeMambaMixer2(MambaMixer2):
             state_batch_indices=state_indices,
             scratch=metadata.replayssm_scratch,
             tree_mask=tree.ancestors[:batch],
+            state_scale=self.ssm_state_scale if self.ssm_state_quantized else None,
+            enable_stochastic_rounding=self.mamba_config.enable_stochastic_rounding,
+            stochastic_rounding_philox_rounds=(
+                self.mamba_config.stochastic_rounding_philox_rounds
+            ),
+            rand_seed=self._replayssm_rand_seed,
         )
