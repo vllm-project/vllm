@@ -10,6 +10,7 @@ from tests.v1.core.utils import new_kv_cache_group
 from vllm.sampling_params import SamplingParams
 from vllm.utils.hashing import sha256
 from vllm.v1.core.block_pool import BlockPool
+from vllm.v1.core.kv_cache_coordinator import get_kv_cache_coordinator
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
     KVCacheBlock,
@@ -20,6 +21,7 @@ from vllm.v1.core.kv_cache_utils import (
 from vllm.v1.core.single_type_kv_cache_manager import (
     ChunkedLocalAttentionManager,
     CircularBufferManager,
+    CrossAttentionManager,
     DFlashSlidingWindowManager,
     FullAttentionManager,
     MambaManager,
@@ -28,6 +30,7 @@ from vllm.v1.core.single_type_kv_cache_manager import (
 )
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
+    KVCacheConfig,
     MambaSpec,
 )
 from vllm.v1.request import Request
@@ -1321,3 +1324,124 @@ def test_pop_blocks_for_free_trims_null_head():
     block_pool.free_blocks([null])
     assert null.ref_cnt == null_ref_cnt
     assert block_pool.get_num_free_blocks() == num_free_blocks
+
+
+def test_coordinator_precomputed_manager_subsets():
+    block_size = 4
+    spec = AttentionSpec(
+        block_size=block_size,
+        num_kv_heads=1,
+        head_size=1,
+        dtype=torch.float32,
+    )
+
+    # 1. Pure full attention: no skippable managers, no cross-attn/mamba,
+    #    cacheable only when enable_caching=True.
+    full_cfg = KVCacheConfig(
+        num_blocks=32,
+        kv_cache_tensors=[],
+        kv_cache_groups=[new_kv_cache_group(["layer0"], spec)],
+    )
+    coord_cached = get_kv_cache_coordinator(
+        kv_cache_config=full_cfg,
+        max_model_len=64,
+        max_in_flight_tokens=64,
+        enable_caching=True,
+        enable_kv_cache_events=False,
+        dcp_world_size=1,
+        scheduler_block_size=block_size,
+        hash_block_size=block_size,
+    )
+    assert not coord_cached._has_cross_attn
+    assert not coord_cached._has_special_alloc_manager
+    assert coord_cached._mamba_managers == ()
+    assert coord_cached._skippable_managers == ()
+    assert coord_cached._cacheable_managers == coord_cached.single_type_managers
+
+    coord_uncached = get_kv_cache_coordinator(
+        kv_cache_config=full_cfg,
+        max_model_len=64,
+        max_in_flight_tokens=64,
+        enable_caching=False,
+        enable_kv_cache_events=False,
+        dcp_world_size=1,
+        scheduler_block_size=block_size,
+        hash_block_size=block_size,
+    )
+    assert coord_uncached._skippable_managers == ()
+    assert coord_uncached._cacheable_managers == ()
+
+    # 2. Hybrid with FullAttention + R-SWA + SWA + CircularBuffer:
+    #    R-SWA (a FullAttentionManager subclass) and SWA must be skippable;
+    #    CircularBuffer must be excluded from both skippable and cacheable.
+    hybrid_cfg = KVCacheConfig(
+        num_blocks=64,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            new_kv_cache_group(["full"], spec),
+            new_kv_cache_group(
+                ["rswa"], RSWAManager.layer_config(spec, rswa_window=8)
+            ),
+            new_kv_cache_group(
+                ["swa"], SlidingWindowManager.layer_config(spec, sliding_window=8)
+            ),
+            new_kv_cache_group(["ring"], CircularBufferManager.layer_config(spec)),
+        ],
+    )
+    coord_hybrid = get_kv_cache_coordinator(
+        kv_cache_config=hybrid_cfg,
+        max_model_len=64,
+        max_in_flight_tokens=64,
+        enable_caching=True,
+        enable_kv_cache_events=False,
+        dcp_world_size=1,
+        scheduler_block_size=block_size,
+        hash_block_size=block_size,
+    )
+    assert not coord_hybrid._has_special_alloc_manager
+    assert tuple(type(m) for m in coord_hybrid._skippable_managers) == (
+        RSWAManager,
+        SlidingWindowManager,
+    )
+    assert tuple(type(m) for m in coord_hybrid._cacheable_managers) == (
+        FullAttentionManager,
+        RSWAManager,
+        SlidingWindowManager,
+    )
+
+    # Verify R-SWA gap eviction still runs via coordinator.remove_skipped_blocks.
+    coord_hybrid.allocate_new_blocks("r1", num_tokens=24, num_tokens_main_model=24)
+    rswa_mgr = coord_hybrid.single_type_managers[1]
+    coord_hybrid.remove_skipped_blocks(
+        "r1", processed_computed_tokens=24, num_prompt_tokens=4
+    )
+    # Prompt occupies block 0; decode window [16, 24) occupies blocks 4..5;
+    # gap blocks 1..3 must be nulled by RSWAManager.
+    assert any(b.is_null for b in rswa_mgr.req_to_blocks["r1"][1:4])
+
+    # 3. Cross-attention + Mamba trigger the specialized allocation path.
+    cross_cfg = KVCacheConfig(
+        num_blocks=32,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            new_kv_cache_group(["self"], spec),
+            new_kv_cache_group(["cross"], CrossAttentionManager.layer_config(spec)),
+        ],
+    )
+    coord_cross = get_kv_cache_coordinator(
+        kv_cache_config=cross_cfg,
+        max_model_len=64,
+        max_in_flight_tokens=64,
+        enable_caching=False,
+        enable_kv_cache_events=False,
+        dcp_world_size=1,
+        scheduler_block_size=block_size,
+        hash_block_size=block_size,
+    )
+    assert coord_cross._has_cross_attn
+    assert coord_cross._has_special_alloc_manager
+    allocated = coord_cross.allocate_new_blocks(
+        "enc", num_tokens=4, num_tokens_main_model=4, num_encoder_tokens=12
+    )
+    assert len(allocated[0]) == 1
+    assert len(allocated[1]) == 3
