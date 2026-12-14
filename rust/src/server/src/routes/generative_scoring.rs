@@ -6,7 +6,7 @@
 //!
 //! Each item becomes one ordinary text request with `max_tokens=1` that asks
 //! for the label tokens' logprobs, so sampling-parameter validation
-//! (`max_logprobs`, vocabulary range, cache salt) stays in `vllm-text`.
+//! (label count, vocabulary range, cache salt) stays in `vllm-text`.
 
 mod types;
 
@@ -193,7 +193,6 @@ fn label_read_sampling_params(label_token_ids: &[u32]) -> SamplingParams {
     SamplingParams {
         watermarking: Some(false),
         max_tokens: Some(1),
-        logprobs: Some(i32::try_from(label_token_ids.len()).unwrap_or(i32::MAX)),
         logprob_token_ids: Some(label_token_ids.to_vec()),
         ..SamplingParams::neutral()
     }
