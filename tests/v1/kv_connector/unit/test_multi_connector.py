@@ -241,8 +241,10 @@ def _lookahead_connector_config(supported: bool) -> dict[str, Any]:
     }
 
 
-@pytest.mark.parametrize("moriio", [False, True])
-def test_pd_lend_replay_requires_every_child_opt_in(moriio):
+@pytest.mark.parametrize(
+    "moriio,peer", [(False, False), (False, True), (True, False), (True, True)]
+)
+def test_pd_lend_replay_requires_every_child_opt_in(moriio, peer):
     config = KVTransferConfig(
         kv_connector="MultiConnector",
         kv_role="kv_both",
@@ -258,10 +260,18 @@ def test_pd_lend_replay_requires_every_child_opt_in(moriio):
                         "rebuild_sliding_window": moriio,
                     },
                 },
+                {
+                    "kv_connector": "PeerL1Connector",
+                    "kv_role": "kv_both",
+                    "kv_connector_extra_config": {
+                        "role": "decode",
+                        "rebuild_sliding_window": peer,
+                    },
+                },
             ],
         },
     )
-    assert MultiConnector.requests_sliding_window_replay(config) is moriio
+    assert MultiConnector.requests_sliding_window_replay(config) is (moriio and peer)
 
 
 def test_register_finished_partial_tail_notifies_every_connector():
