@@ -177,7 +177,9 @@ class DSparkSpeculator(DFlashSpeculator):
 
     def supports_batch_sharded_draft_logits(self) -> bool:
         # A model's own sample_sequential kernels write the full-size cache.
-        return not hasattr(self.model, "sample_sequential")
+        return super().supports_batch_sharded_draft_logits() and not hasattr(
+            self.model, "sample_sequential"
+        )
 
     def _sample_logits(
         self,
