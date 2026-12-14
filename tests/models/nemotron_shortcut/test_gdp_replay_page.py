@@ -207,9 +207,9 @@ def sm100(monkeypatch):
     )
 
 
-def test_validator_accepts_a_supported_config(sm100):
-    config = _vllm_config()
-    validate_gdp_replay(config)
+@pytest.mark.parametrize("prefix_caching", [False, True])
+def test_validator_accepts_a_supported_config(sm100, prefix_caching):
+    validate_gdp_replay(_vllm_config(prefix_caching=prefix_caching))
 
 
 @pytest.mark.parametrize(
@@ -229,10 +229,6 @@ def test_validator_accepts_a_supported_config(sm100):
 def test_validator_rejects_what_the_op_cannot_run(sm100, overrides, match):
     with pytest.raises(ValueError, match=match):
         validate_gdp_replay(_vllm_config(**overrides))
-
-
-def test_validator_accepts_prefix_caching(sm100):
-    validate_gdp_replay(_vllm_config(prefix_caching=True))
 
 
 def test_validator_rejects_other_gpus(monkeypatch):

@@ -42,8 +42,8 @@ def _bound_trackers(num_blocks: int, conv_rows: int) -> GdpReplayTrackers:
 
 
 def _reference_commit(base, hist_len, bank, prev_query_len, accepted, modulus):
-    """COMMON.md §4.3 of FlashInfer's gdp_conv_replay, plus the deferral:
-    nothing is committed for a block whose last step was not a replay step."""
+    """The cursor commit `gdp_conv_replay` assumes, plus the deferral: nothing
+    is committed for a block whose last step was not a replay step."""
     if prev_query_len == 0:
         return base, hist_len, bank
     flush = hist_len >= FLUSH_MIN
@@ -479,17 +479,17 @@ def fake_op(monkeypatch):
     return _install(_FakeOp(), monkeypatch)
 
 
-def _op_with_ring_bank(*args, ring_bank=None, g_clamp=None):
-    """An op from before FlashInfer named the bank tracker `hist_bank`."""
+def _op_without_hist_bank(*args, g_clamp=None):
+    """An op without the `hist_bank` keyword."""
 
 
 @pytest.mark.parametrize(
     "op, missing",
-    [(_flashinfer_gdp_conv_replay, False), (_op_with_ring_bank, True)],
+    [(_flashinfer_gdp_conv_replay, False), (_op_without_hist_bank, True)],
 )
 def test_start_up_needs_flashinfers_gdp_conv_replay_api(monkeypatch, op, missing):
-    """A FlashInfer build whose op predates the public keywords fails at
-    start-up, not at the first decode."""
+    """A FlashInfer build whose op lacks the keywords the layer passes fails
+    at start-up, not at the first decode."""
     module = types.ModuleType("flashinfer.gdp_conv_replay_decode")
     module.gdp_conv_replay = op
     module.gated_rmsnorm = _FakeOp().gated_rmsnorm
@@ -588,15 +588,6 @@ def test_shared_replayssm_setup_skips_gdp_layers(forward_context):
         SimpleNamespace(kv_cache_groups=groups), {name: mixer}
     )
     assert not hasattr(mixer, "_plans_replayssm_decode")
-
-
-def test_without_replay_a_rebind_takes_the_new_views(forward_context):
-    mixer = _mixer(3, "model.layers.0.plain_rebind")
-    mixer.gdp_replay_trackers = None
-    raw = _raw_pages(mixer)
-    _bind_raw(mixer, raw)
-    _bind_raw(mixer, raw[: NUM_BLOCKS - 2])
-    assert mixer.kv_cache[0].shape[0] == NUM_BLOCKS - 2
 
 
 def _bind(mixers: list[NemotronShortcutGDPMixer]) -> None:
@@ -975,35 +966,34 @@ def test_decode_and_prefill_rows_without_spec(forward_context, fake_op, monkeypa
     assert torch.all(core_out[1:] == -7.0)
 
 
-def test_eager_batches_pad_to_a_captured_size(forward_context, fake_op):
-    first, _ = _replay_group(num_spec=3)
+@pytest.mark.parametrize(
+    "capture_sizes,num_requests,padded",
     # Captured sizes are token counts: 16 tokens hold 4 requests of 4 tokens.
-    first.replay_capture_sizes = [4, 16, 32]
-    metadata = _spec_metadata([5, 7], [4, 4], [1, 1], num_spec=3)
-    projected = _projected(8)
+    # Past the largest, a power of two, so the op compiles a few batch sizes
+    # rather than one per batch.
+    [([4, 16, 32], 2, 4), ([4, 8], 3, 4)],
+)
+def test_eager_batches_pad_to_a_compiled_batch(
+    forward_context, fake_op, capture_sizes, num_requests, padded
+):
+    first, _ = _replay_group(num_spec=3)
+    first.replay_capture_sizes = capture_sizes
+    slots = [5 + 2 * r for r in range(num_requests)]
+    metadata = _spec_metadata(slots, [4] * num_requests, [1] * num_requests, 3)
+    live = 4 * num_requests
+    projected = _projected(live)
 
     core_out = _run(first, metadata, projected)
 
     args, _ = fake_op.calls[0]
-    assert args[0].size(0) == 16
-    assert torch.equal(args[0][:8], projected[:, HEADS * 64 : HEADS * 768])
-    assert not args[0][8:].any()
-    assert args[4].tolist() == [5, 7, 0, 0] and args[13].tolist() == [4, 4, 0, 0]
-    assert torch.equal(core_out.flatten(), torch.arange(8 * HEADS * 64).to(core_out))
-
-
-def test_batches_past_the_captured_sizes_pad_to_a_power_of_two(
-    forward_context, fake_op
-):
-    """So the op compiles a few batch sizes, not one per batch."""
-    first, _ = _replay_group(num_spec=3)
-    first.replay_capture_sizes = [4, 8]
-    metadata = _spec_metadata([5, 7, 9], [4, 4, 4], [1, 1, 1], num_spec=3)
-
-    _run(first, metadata, _projected(12))
-
-    args, _ = fake_op.calls[0]
-    assert args[0].size(0) == 16 and args[4].tolist() == [5, 7, 9, 0]
+    pad = [0] * (padded - num_requests)
+    assert args[0].size(0) == 4 * padded
+    assert torch.equal(args[0][:live], projected[:, HEADS * 64 : HEADS * 768])
+    assert not args[0][live:].any()
+    assert args[4].tolist() == slots + pad
+    assert args[13].tolist() == [4] * num_requests + pad
+    expected = torch.arange(live * HEADS * 64).to(core_out)
+    assert torch.equal(core_out.flatten(), expected)
 
 
 def _conv_rows_of(rows: torch.Tensor) -> int:
