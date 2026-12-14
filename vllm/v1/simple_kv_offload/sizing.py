@@ -20,19 +20,13 @@ def num_offload_slabs(
     kv_cache_config: KVCacheConfig, capacity_bytes: int, requested: int | None = None
 ) -> int:
     """How many slabs of the pipeline stage with the largest slabs fit in
-    `capacity_bytes`; without `pipeline_stages`, slabs of this rank. A
-    `requested` count must fit this rank."""
-    local_bytes = slab_bytes(kv_cache_config)
+    `capacity_bytes`. A `requested` count must fit."""
+    capacity = capacity_bytes // kv_cache_config.max_stage_bytes_per_block
     if requested is None:
-        largest = max(
-            (stage.bytes_per_block for stage in kv_cache_config.pipeline_stages),
-            default=local_bytes,
-        )
-        return max(1, capacity_bytes // largest)
-    local_capacity = capacity_bytes // local_bytes
-    if type(requested) is not int or not 0 < requested <= local_capacity:
+        return max(1, capacity)
+    if type(requested) is not int or not 0 < requested <= capacity:
         raise ValueError(
             f"num_cpu_blocks={requested!r} must be between 1 and "
-            f"local offload capacity {local_capacity}"
+            f"local offload capacity {capacity}"
         )
     return requested

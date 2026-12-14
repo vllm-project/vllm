@@ -1494,6 +1494,9 @@ class TieringOffloadingManager(OffloadingManager):
             success: Whether the GPU→primary transfer succeeded.
 
         """
+        req_id = req_context.req_id
+        state = self._get_req_state(req_context)
+
         # Step 1: Complete store in primary tier (makes chunks loadable)
         dropped_keys = self.primary_tier.complete_store(
             keys, req_context, trigger=trigger, success=success
@@ -1501,8 +1504,6 @@ class TieringOffloadingManager(OffloadingManager):
         if success:
             self._pin_for_plans(keys)
 
-        req_id = req_context.req_id
-        state = self._get_req_state(req_context)
         if success and dropped_keys:
             # Invalidated keys were dropped instead of stored.
             dropped = set(dropped_keys)
@@ -1522,6 +1523,17 @@ class TieringOffloadingManager(OffloadingManager):
 
         # Note: The async transfers are now in flight. Their completion is
         # tracked via get_finished_jobs() / _maybe_process_finished_jobs().
+        assert state.pending_primary_stores > 0
+        state.pending_primary_stores -= 1
+        self._maybe_finalize_request(req_id)
+
+    def _quarantine_store(
+        self, keys: Collection[OffloadKey], req_context: ReqContext
+    ) -> None:
+        """Hold the primary chunks: a late write may still reach them."""
+        self.primary_tier.quarantine_store(keys)
+        req_id = req_context.req_id
+        state = self._get_req_state(req_context)
         assert state.pending_primary_stores > 0
         state.pending_primary_stores -= 1
         self._maybe_finalize_request(req_id)
@@ -1695,6 +1707,11 @@ class TieringOffloadingManager(OffloadingManager):
     @override
     def on_step_end(self, context: StepEndContext) -> StepResult:
         for transfer in context.transfers:
+            if transfer.fatal:
+                # A fatal load is terminal in the worker, so it never completes.
+                assert transfer.trigger is not None
+                self._quarantine_store(transfer.keys, transfer.req_context)
+                continue
             if transfer.trigger is None:
                 self.complete_load(transfer.keys, transfer.req_context)
             else:

@@ -304,10 +304,10 @@ class SimpleCPUOffloadScheduler:
         num_cpu_blocks: int | None = None,
     ) -> "KVCacheConfig":
         """Derive a CPU KVCacheConfig from the GPU config: the same
-        kv_cache_groups with the same blocks per slab, and the CPU slabs that
-        fit the capacity.
+        kv_cache_groups with the same blocks per slab, and as many slabs as the
+        capacity holds for the pipeline stage with the largest slabs.
 
-        An explicit `num_cpu_blocks` is checked against local capacity."""
+        An explicit `num_cpu_blocks` is checked against that capacity."""
         return replace(
             gpu_config,
             num_blocks=num_offload_slabs(
@@ -1189,7 +1189,7 @@ class SimpleCPUOffloadScheduler:
                             extra_keys=to_event_extra_keys(extra_keys and [extra_keys]),
                             group_idx=group_idx,
                             kv_cache_spec_kind=get_kv_cache_kind(
-                                group.manager_config, group.distinct_specs
+                                group.manager_config, group.kv_cache_specs.values()
                             ).value,
                             kv_cache_spec_sliding_window=getattr(
                                 group.manager_config.params, "sliding_window", None

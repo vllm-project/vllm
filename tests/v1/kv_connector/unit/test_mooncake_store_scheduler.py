@@ -1129,11 +1129,7 @@ def test_full_external_hit_keeps_kvpool_cached_tokens_block_aligned():
     lookup_client = _StubLookupClient(hit_tokens=32)
     scheduler.client = lookup_client
 
-    request = SimpleNamespace(
-        request_id="req-0",
-        num_tokens=48,
-        block_hashes=[b"h0", b"h1", b"h2"],
-    )
+    request = _make_admission_request()
 
     need_to_allocate, load_async = scheduler.get_num_new_matched_tokens(
         request, num_computed_tokens=16
@@ -1160,11 +1156,7 @@ def test_full_external_hit_with_full_local_hit_skips_load():
     lookup_client = _StubLookupClient(hit_tokens=32)
     scheduler.client = lookup_client
 
-    request = SimpleNamespace(
-        request_id="req-0",
-        num_tokens=48,
-        block_hashes=[b"h0", b"h1", b"h2"],
-    )
+    request = _make_admission_request()
 
     need_to_allocate, load_async = scheduler.get_num_new_matched_tokens(
         request, num_computed_tokens=32
@@ -1184,6 +1176,7 @@ def test_partial_hash_hit_block_aligned_local_loads_partial_tail():
     scheduler.client = lookup_client
 
     request = SimpleNamespace(
+        skip_reading_external_kv=False,
         request_id="req-0",
         num_tokens=32,
         block_hashes=[
@@ -1219,6 +1212,7 @@ def test_partial_hash_hit_no_remote_gain_skips_load():
     scheduler.client = lookup_client
 
     request = SimpleNamespace(
+        skip_reading_external_kv=False,
         request_id="req-0",
         num_tokens=32,
         block_hashes=[
@@ -1253,6 +1247,7 @@ def test_sub_block_prompt_looks_up_with_fine_grained():
     scheduler.client = lookup_client
 
     request = SimpleNamespace(
+        skip_reading_external_kv=False,
         request_id="req-0",
         num_tokens=12,
         block_hashes=[b"h0", b"h1", b"h2"],
@@ -1275,6 +1270,7 @@ def test_sub_block_prompt_not_looked_up_without_fine_grained():
     scheduler.client = lookup_client
 
     request = SimpleNamespace(
+        skip_reading_external_kv=False,
         request_id="req-0",
         num_tokens=12,
         block_hashes=[b"h0", b"h1", b"h2"],
@@ -1287,6 +1283,18 @@ def test_sub_block_prompt_not_looked_up_without_fine_grained():
     assert need_to_allocate == 0
     assert load_async is False
     assert "req-0" not in scheduler.load_specs
+
+
+def test_request_skip_external_kv_avoids_store_lookup():
+    scheduler = _make_bare_scheduler()
+    scheduler.client = _StubLookupClient(hit_tokens=32)
+    request = _make_admission_request()
+    request.skip_reading_external_kv = True
+
+    assert scheduler.get_num_new_matched_tokens(request, 0) == (0, False)
+    assert isinstance(scheduler.client, _StubLookupClient)
+    assert scheduler.client.num_tokens == []
+    assert scheduler.load_specs == {}
 
 
 def test_failed_load_skips_store_lookup_until_finished():
