@@ -18,17 +18,7 @@ def hisparse_host_pool_gib(
 ) -> float | None:
     if kv_transfer_config is None:
         return None
-    if kv_transfer_config.kv_connector == "MultiConnector":
-        connectors = kv_transfer_config.kv_connector_extra_config.get("connectors", [])
-    else:
-        connectors = [
-            {
-                "kv_connector": kv_transfer_config.kv_connector,
-                "kv_connector_extra_config": (
-                    kv_transfer_config.kv_connector_extra_config
-                ),
-            }
-        ]
+    connectors = kv_transfer_config.connector_entries()
     entries = [
         connector.get("kv_connector_extra_config", {})
         for connector in connectors
@@ -218,6 +208,17 @@ class KVTransferConfig:
         or another process imports it, directly or in MultiConnector: each
         segment must then be backed by one physical allocation."""
         return self.kv_cache_access().needs_single_chunk()
+
+    def connector_entries(self) -> list[dict[str, Any]]:
+        """Each configured connector's entry, MultiConnector children in order."""
+        if self.kv_connector == "MultiConnector":
+            return list(self.kv_connector_extra_config.get("connectors", []))
+        return [
+            {
+                "kv_connector": self.kv_connector,
+                "kv_connector_extra_config": self.kv_connector_extra_config,
+            }
+        ]
 
     def has_connector(self, connector_name: str) -> bool:
         """Whether `connector_name` is configured, directly or in MultiConnector."""

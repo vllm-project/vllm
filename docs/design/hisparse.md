@@ -67,8 +67,14 @@ vllm serve DSA_MODEL \
     --kv-transfer-config '{"kv_connector":"NixlConnector","kv_role":"kv_both"}'
 ```
 
-A `--kv-transfer-config` that already contains `HiSparseConnector` or a KV
-offloading connector is used as written, without
+To offload both pools to secondary tiers (storage, a peer), configure an
+`OffloadingConnector` with `secondary_tiers` and no `cpu_bytes_to_use` next to
+the same flag: vLLM adds only `HiSparseConnector` and sizes that connector's
+CPU tier from the shared budget. See
+[Offloading the host pool](#offloading-the-host-pool).
+
+A `--kv-transfer-config` that already contains `HiSparseConnector` or
+`MooncakeStoreConnector` is used as written, without
 `hisparse_config.auto_total_host_mem_gib`: set `host_pool_gib` on
 `HiSparseConnector`, and add an `OffloadingConnector` with its own
 `cpu_bytes_to_use` to keep prefix caching effective.
@@ -285,6 +291,28 @@ prefix extends beyond the device indexer prefix, the scheduler asks
 `OffloadingConnector` to restore only the missing indexer suffix, capped at the
 host prefix boundary. If that suffix is unavailable, all groups fall back to
 the shorter prefix they share.
+
+### Offloading the host pool
+
+With secondary tiers configured on `OffloadingConnector`, the HiSparse host
+pool is the primary tier of the sparse-attention group's keys; the
+`OffloadingConnector` CPU tier stays the primary tier of the indexer. The host
+pool's `BlockPool` remains the only allocator and eviction policy of its
+pages, and the tiers address them in place through the host region, so no
+second CPU copy is made.
+
+- **Store.** Every host-page publication is written to the tiers, including
+  the final pages a finished request publishes once their copies land (as a
+  P/D producer does). The pages stay pinned until written, and the request's
+  tier state is released only afterwards.
+- **Restore.** Past the host prefix, the connector looks the sparse-attention
+  pages up in the tiers and restores them together with the matching indexer
+  blocks into newly allocated host blocks. The request waits for them, then
+  hits them as an ordinary host prefix. The restore is admitted only when the
+  host pool can hold every page; a failed restore publishes nothing and the
+  request recomputes.
+- **Peers.** A peer (`p2p` tier, `remote_kv_source`) is served published host
+  pages like any other primary-tier key, at the scheduler's step boundaries.
 
 ## Write-back transaction
 

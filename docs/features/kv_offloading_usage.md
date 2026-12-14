@@ -68,6 +68,24 @@ block, and the hash unit must be divisible by the DCP size.
 Partial-tail reuse follows the hit alignment and the EAGLE/MTP hash lookahead
 resolved by the core prefix cache.
 
+## HiSparse models
+
+Under HiSparse, the CPU tier holds only the indexer group. Secondary tiers
+also store and restore the HiSparse host pool, addressed in place as the
+primary tier of the sparse-attention group. Size both pools with
+`--attention-config.hisparse_config.auto_total_host_mem_gib` and leave
+`cpu_bytes_to_use` out:
+
+```bash
+vllm serve DSA_MODEL \
+    --attention-config.hisparse_config.auto_total_host_mem_gib 64 \
+    --kv-transfer-config '{"kv_connector": "OffloadingConnector",
+        "kv_role": "kv_both", "kv_connector_extra_config": {
+        "secondary_tiers": [{"type": "fs", "root_dir": "/mnt/kv"}]}}'
+```
+
+See [HiSparse](../design/hisparse.md#offloading-the-host-pool).
+
 ## Single-Tier Setup (CPU Only)
 
 ```bash

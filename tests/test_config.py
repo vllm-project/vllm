@@ -1265,16 +1265,20 @@ def test_hisparse_auto_total_host_mem_gib_composes_with_pd_connector(
 
 
 @pytest.mark.parametrize(
-    "kv_connector,extra_config",
+    "kv_connector,extra_config,match",
     [
-        ("HiSparseConnector", {"host_pool_gib": 128}),
-        ("OffloadingConnector", {"cpu_bytes_to_use": 1 << 30}),
+        ("HiSparseConnector", {"host_pool_gib": 128}, "adds HiSparseConnector"),
+        (
+            "OffloadingConnector",
+            {"cpu_bytes_to_use": 1 << 30},
+            "sizes the OffloadingConnector's CPU tier",
+        ),
     ],
 )
-def test_hisparse_auto_total_host_mem_gib_rejects_configured_hisparse_or_offload(
-    monkeypatch, kv_connector, extra_config
+def test_hisparse_auto_total_host_mem_gib_rejects_a_second_budget(
+    monkeypatch, kv_connector, extra_config, match
 ):
-    with pytest.raises(ValueError, match="adds HiSparse's connectors itself"):
+    with pytest.raises(ValueError, match=match):
         _hisparse_vllm_config(
             monkeypatch,
             attention_config=AttentionConfig(
@@ -1286,6 +1290,33 @@ def test_hisparse_auto_total_host_mem_gib_rejects_configured_hisparse_or_offload
                 kv_connector_extra_config=extra_config,
             ),
         )
+
+
+def test_hisparse_auto_total_host_mem_gib_shares_budget_with_offloading_tiers(
+    monkeypatch,
+):
+    """A configured OffloadingConnector (e.g. with secondary tiers) is the
+    indexer offload tier: HiSparseConnector is added next to it, not a
+    second OffloadingConnector."""
+    tiers = {"secondary_tiers": [{"type": "fs", "root_dir": "/kv"}]}
+    config = _hisparse_vllm_config(
+        monkeypatch,
+        attention_config=AttentionConfig(
+            hisparse_config=HiSparseConfig(auto_total_host_mem_gib=64)
+        ),
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="OffloadingConnector",
+            kv_role="kv_both",
+            kv_connector_extra_config=tiers,
+        ),
+    )
+
+    built = config.kv_transfer_config.kv_connector_extra_config["connectors"]
+    assert [c["kv_connector"] for c in built] == [
+        "OffloadingConnector",
+        "HiSparseConnector",
+    ]
+    assert built[0]["kv_connector_extra_config"] == tiers
 
 
 def test_hisparse_explicit_config_without_indexer_offload_warns(
