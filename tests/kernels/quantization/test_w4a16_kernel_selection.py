@@ -95,3 +95,25 @@ def test_choose_mp_linear_kernel_xpu(weight_type, K, group_size, expected):
     )
 
     assert choose_mp_linear_kernel(config).__name__ == expected
+
+
+@pytest.mark.skipif(not current_platform.is_xpu(), reason="XPU only")
+@pytest.mark.parametrize(
+    "weight_type,K", [(scalar_types.uint8b128, 258), (scalar_types.uint4b8, 260)]
+)
+def test_choose_mp_linear_kernel_xpu_rejects_padded_k(weight_type, K):
+    """Per-channel K that is not a multiple of the packing factor is padded in
+    the checkpoint, which the Triton repack cannot undo: reject it at load."""
+    N = 256
+    config = MPLinearLayerConfig(
+        full_weight_shape=(K, N),
+        partition_weight_shape=(K, N),
+        weight_type=weight_type,
+        act_type=torch.bfloat16,
+        group_size=-1,
+        zero_points=False,
+    )
+
+    with pytest.raises(ValueError, match=rf"Input features \({K}\) must be"):
+        choose_mp_linear_kernel(config)
+

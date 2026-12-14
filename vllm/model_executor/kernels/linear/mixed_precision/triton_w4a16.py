@@ -470,6 +470,8 @@ class TritonW4A16LinearKernel(MPLinearKernel):
             )
 
         K = c.partition_weight_shape[0]
+        if K % pack != 0:
+            return False, f"Input features ({K}) must be divisible by {pack}"
         eff_gs = gs if gs != -1 else K
         if K % eff_gs != 0:
             return (False, f"Input features {K} not divisible by group size {eff_gs}")
