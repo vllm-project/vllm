@@ -7,6 +7,7 @@ accepts a correct load whatever the TP and PP sizes, and handles a corrupted or
 unverifiable one per kv_load_failure_policy."""
 
 from dataclasses import dataclass
+from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
@@ -14,13 +15,13 @@ import pybase64 as base64
 import pytest
 import torch
 
-from vllm.config import DeviceConfig, KVTransferConfig, VllmConfig
 from vllm.distributed.kv_transfer.kv_checksum.checksum import (
     KVChecksumBlocks,
     KVChecksumGroup,
     KVChecksumRecord,
     kv_checksum_platform_supported,
 )
+from vllm.distributed.kv_transfer.kv_checksum.kernels import DCPLayout
 from vllm.distributed.kv_transfer.kv_checksum.scheduler import (
     KV_TRANSFER_PARAMS_KEY,
     KVChecksumPayload,
@@ -34,7 +35,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
 )
 from vllm.platforms import current_platform
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
-from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
+from vllm.v1.core.kv_cache_manager import KVCacheBlocks
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
@@ -241,9 +242,9 @@ class _Engine:
                         uniform_kv_heads=heads,
                         pcp_rank=pcp_rank,
                         pcp_size=pcp_size,
-                        dcp_rank=dcp_rank,
-                        dcp_size=dcp_size,
-                        cp_interleave=parallel.cp_kv_cache_interleave_size,
+                        dcp=DCPLayout(
+                            dcp_rank, dcp_size, parallel.cp_kv_cache_interleave_size
+                        ),
                         draft_layer_names=frozenset(
                             [EXTRA_LAYER] if extra_group == "draft" else []
                         ),
@@ -489,20 +490,18 @@ def _error_ids(engine_outputs) -> set[str]:
 
 
 def _cpu_scheduler(kv_cache_config: KVCacheConfig) -> KVChecksumScheduler:
+    vllm_cfg = SimpleNamespace(
+        kv_transfer_config=SimpleNamespace(enable_kv_checksum=True),
+        parallel_config=SimpleNamespace(
+            tensor_parallel_size=1,
+            pipeline_parallel_size=1,
+            prefill_context_parallel_size=1,
+            decode_context_parallel_size=1,
+        ),
+    )
     return KVChecksumScheduler(
-        VllmConfig(
-            device_config=DeviceConfig("cpu"),
-            kv_transfer_config=KVTransferConfig(
-                kv_connector="NixlConnector", kv_role="kv_consumer"
-            ),
-        ),
-        KVCacheManager(
-            kv_cache_config,
-            max_model_len=NUM_TOKENS,
-            scheduler_block_size=BLOCK_SIZE,
-            hash_block_size=BLOCK_SIZE,
-            enable_caching=False,
-        ),
+        vllm_cfg,  # type: ignore[arg-type]
+        SimpleNamespace(kv_cache_config=kv_cache_config),  # type: ignore[arg-type]
         connector=None,  # type: ignore[arg-type]
     )
 

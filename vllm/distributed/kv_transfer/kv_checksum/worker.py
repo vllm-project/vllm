@@ -91,7 +91,7 @@ class _FusedLayers:
     Triton launch."""
 
     def __init__(
-        self, views: list[_LayerView], columns: list[int], dcp: DCPLayout = _NO_DCP
+        self, views: list[_LayerView], columns: list[int], dcp: DCPLayout
     ) -> None:
         self.dcp = dcp
         self.views = views
@@ -382,7 +382,6 @@ def _build_layer_views(
     pcp_rank: int,
     pcp_size: int,
     dcp_size: int,
-    cp_interleave: int,
 ) -> list[_LayerView]:
     """The views of a group's layers, each KV cache counted once.
 
@@ -392,11 +391,6 @@ def _build_layer_views(
     """
     if group.host_resident:
         raise _UnsupportedGroupError("its KV is host-resident")
-    if dcp_size > 1 and (cp_interleave <= 0 or group.block_size % cp_interleave):
-        raise _UnsupportedGroupError(
-            f"its block size {group.block_size} is not a multiple of "
-            f"cp_kv_cache_interleave_size {cp_interleave}"
-        )
     # KV-sharing layers alias their target's cache: count each cache once,
     # under the lowest (layer number, name) that uses it.
     owners: dict[tuple[int, tuple[int, ...]], tuple[int, str]] = {}
@@ -582,12 +576,9 @@ class KVChecksumWorker:
         draft_layer_names: frozenset[str] = frozenset(),
         pcp_rank: int = 0,
         pcp_size: int = 1,
-        dcp_rank: int = 0,
-        dcp_size: int = 1,
-        cp_interleave: int = 1,
+        dcp: DCPLayout = _NO_DCP,
     ):
         self._rank = (pp_rank, pcp_rank, tp_rank)
-        dcp = DCPLayout(dcp_rank, dcp_size, cp_interleave)
         # Per group: loads check every replica of this worker's layers, while
         # a producer only needs the first replica of each layer, as any replica
         # describes the same KV and consumers check each of theirs against it.
@@ -608,7 +599,7 @@ class KVChecksumWorker:
                     if name not in draft_layer_names
                 },
             )
-            layout = dcp if group.dcp_sharded else _NO_DCP
+            group_dcp = dcp if group.dcp_sharded else _NO_DCP
             try:
                 views = _build_layer_views(
                     group,
@@ -619,8 +610,7 @@ class KVChecksumWorker:
                     tp_size=tp_size,
                     pcp_rank=pcp_rank,
                     pcp_size=pcp_size,
-                    dcp_size=layout.size,
-                    cp_interleave=layout.interleave,
+                    dcp_size=group_dcp.size,
                 )
             except _UnsupportedGroupError as e:
                 logger.warning(
@@ -631,11 +621,11 @@ class KVChecksumWorker:
                 skipped_groups.add(group_id)
                 continue
             self._fingerprints[group_id] = _group_fingerprint(group, tp_size)
-            self._block_sizes[group_id] = resolve_dcp_kv_block_size(group, dcp_size)
-            if recv_plan := _GroupPlan.create(views, layout):
+            self._block_sizes[group_id] = resolve_dcp_kv_block_size(group, dcp.size)
+            if recv_plan := _GroupPlan.create(views, group_dcp):
                 self._recv_plans[group_id] = recv_plan
             if send_plan := _GroupPlan.create(
-                [view for view in views if view.replica_key[1] == 0], layout
+                [view for view in views if view.replica_key[1] == 0], group_dcp
             ):
                 self._send_plans[group_id] = send_plan
 
@@ -754,6 +744,7 @@ def create_kv_checksum_worker(
         return None
     pcp = get_pcp_group()
     dcp_size, dcp_rank = get_dcp_world_size_and_rank()
+    interleave = vllm_config.parallel_config.cp_kv_cache_interleave_size
     return KVChecksumWorker(
         kv_cache_config,
         kv_caches,
@@ -762,9 +753,7 @@ def create_kv_checksum_worker(
         pp_rank=get_pp_group().rank_in_group,
         pcp_rank=pcp.rank_in_group,
         pcp_size=pcp.world_size,
-        dcp_rank=dcp_rank,
-        dcp_size=dcp_size,
-        cp_interleave=vllm_config.parallel_config.cp_kv_cache_interleave_size,
+        dcp=DCPLayout(dcp_rank, dcp_size, interleave),
         uniform_kv_heads=_uniform_kv_heads(vllm_config),
         draft_layer_names=draft_layer_names(vllm_config),
     )

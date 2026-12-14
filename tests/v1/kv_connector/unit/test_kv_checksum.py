@@ -7,16 +7,17 @@ the KV cache."""
 
 import copy
 from collections.abc import Iterable
-from contextlib import nullcontext
 from dataclasses import replace
 from itertools import product
+from types import SimpleNamespace
 
 import msgspec
 import numpy as np
 import pytest
 import torch
 
-from vllm.config import DeviceConfig, KVTransferConfig, ParallelConfig, VllmConfig
+from vllm.config import VllmConfig
+from vllm.distributed.kv_transfer.kv_checksum import checksum
 from vllm.distributed.kv_transfer.kv_checksum.checksum import (
     MAX_KV_HEADS_PER_LAYER,
     KVChecksumBlocks,
@@ -24,6 +25,7 @@ from vllm.distributed.kv_transfer.kv_checksum.checksum import (
     KVChecksumScheduled,
     kv_checksum_platform_supported,
 )
+from vllm.distributed.kv_transfer.kv_checksum.kernels import DCPLayout
 from vllm.distributed.kv_transfer.kv_checksum.scheduler import (
     KVChecksumPayload,
     _sum_replicas,
@@ -244,36 +246,22 @@ def _recv(worker: KVChecksumWorker, blocks=BLOCKS):
     return record.checksums["req"]
 
 
-@pytest.mark.parametrize(
-    "tp,pcp,dcp",
-    [
-        pytest.param(1, 1, 1, marks=pytest.mark.cpu_test),
-        (2, 1, 2),
-        (1, 2, 1),
-        (1, 2, 2),
-    ],
-)
-def test_kv_checksum_platform_validation(tp, pcp, dcp):
-    """Context parallelism is allowed on platforms with checksum support."""
-    parallel = ParallelConfig(
-        tensor_parallel_size=tp,
-        prefill_context_parallel_size=pcp,
-        decode_context_parallel_size=dcp,
-        distributed_executor_backend="mp",
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("platform_supported", [False, True])
+def test_unsupported_setups_fail_validation(monkeypatch, platform_supported):
+    """Enabling KV checksums where they cannot run fails startup rather than
+    silently leaving loads unverified."""
+    monkeypatch.setattr(
+        checksum, "kv_checksum_platform_supported", lambda: platform_supported
     )
-    transfer = KVTransferConfig(
-        kv_connector="NixlConnector", kv_role="kv_producer", enable_kv_checksum=True
+    config = SimpleNamespace(
+        kv_transfer_config=SimpleNamespace(enable_kv_checksum=True)
     )
-    with (
-        nullcontext()
-        if kv_checksum_platform_supported()
-        else pytest.raises(ValueError, match="need Triton")
-    ):
-        VllmConfig(
-            device_config=DeviceConfig("cpu"),
-            parallel_config=parallel,
-            kv_transfer_config=transfer,
-        )
+    if platform_supported:
+        VllmConfig._validate_kv_checksum(config)  # type: ignore[arg-type]
+    else:
+        with pytest.raises(ValueError, match="need Triton"):
+            VllmConfig._validate_kv_checksum(config)  # type: ignore[arg-type]
 
 
 @pytest.mark.cpu_test
@@ -518,9 +506,7 @@ def test_dcp_shards_and_replicas_match_logical_kv(dcp_size, interleave):
             },
             tp_rank=rank,
             tp_size=4,
-            dcp_rank=rank % dcp_size,
-            dcp_size=dcp_size,
-            cp_interleave=interleave,
+            dcp=DCPLayout(rank % dcp_size, dcp_size, interleave),
         )
         for rank in range(4)
     ]
@@ -818,7 +804,7 @@ def _mamba_reference(rank_pages: list[torch.Tensor], block_id: int) -> np.uint64
         (
             lambda: _group(_spec(1)),
             lambda: {_name(0): _cache(_LOGICAL[:, :1])},
-            {"tp_size": 2, "dcp_size": 2},
+            {"tp_size": 2, "dcp": DCPLayout(0, 2, 1)},
         ),
         (
             lambda: _group(_spec(2)),
