@@ -22,7 +22,9 @@ use super::prompt_writer::{PromptWriter, SpecialTokenizer, control};
 use crate::EffortValue;
 use crate::error::{Error, Result, bail_invalid_messages};
 use crate::reasoning::ReasoningControl;
-use crate::request::{ChatContent, ChatContentPart, ChatMessage, ChatRequest, ChatTool};
+use crate::request::{
+    ChatContent, ChatContentPart, ChatMessage, ChatRequest, ChatTool, ResolvedToolContext,
+};
 use crate::{AssistantContentBlock, AssistantMessageExt, AssistantToolCall};
 
 const BOS_TOKEN: &str = "<｜begin▁of▁sentence｜>";
@@ -168,6 +170,7 @@ pub(super) fn render_request_with_media_order(
     };
     let reasoning_effort_prompt = reasoning_prompt(reasoning, dialect);
     let request_tools = request.initial_tools();
+    let tool_context = &request.tool_context;
     let synthetic_tool_system = needs_synthetic_tool_system(request, request_tools);
     let drop_thinking = request.parse_template_bool("drop_thinking")?.unwrap_or(true)
         && !rendered_tools_present(request, request_tools);
@@ -209,7 +212,7 @@ pub(super) fn render_request_with_media_order(
     if synthetic_tool_system {
         render_system_message(
             &mut out,
-            request,
+            tool_context,
             None,
             request_tools,
             dialect,
@@ -247,7 +250,7 @@ pub(super) fn render_request_with_media_order(
                 };
                 render_system_message(
                     &mut out,
-                    request,
+                    tool_context,
                     Some((message_index, content)),
                     tools,
                     dialect,
@@ -257,7 +260,7 @@ pub(super) fn render_request_with_media_order(
             ChatMessage::Developer { content, tools } => {
                 render_developer_message(
                     &mut out,
-                    request,
+                    tool_context,
                     message_index,
                     content,
                     tools.as_deref().unwrap_or(&[]),
@@ -268,7 +271,8 @@ pub(super) fn render_request_with_media_order(
             ChatMessage::User { .. } | ChatMessage::ToolResponse { .. } => {
                 render_user_content_block(
                     &mut out,
-                    request,
+                    request.messages.as_slice(),
+                    tool_context,
                     message_index,
                     &last_tool_call_order,
                     dialect,
@@ -641,14 +645,21 @@ fn write_updated_tool_schemas(
 /// Render a system turn, optionally followed by the V4 tool preamble.
 fn render_system_message(
     out: &mut PromptWriter<'_>,
-    request: &ChatRequest,
+    tool_context: &ResolvedToolContext,
     content: Option<(usize, &ChatContent)>,
     tools: &[ChatTool],
     dialect: DsDialect,
     media_order: &mut Vec<MediaPartSource>,
 ) -> Result<()> {
     if let Some((message_index, content)) = content {
-        write_chat_content(out, request, content, dialect, message_index, media_order)?;
+        write_chat_content(
+            out,
+            tool_context,
+            content,
+            dialect,
+            message_index,
+            media_order,
+        )?;
     }
     if !tools.is_empty() {
         out.control("\n\n");
@@ -660,7 +671,7 @@ fn render_system_message(
 /// Developer messages are rendered as user-like turns with optional tools.
 fn render_developer_message(
     out: &mut PromptWriter<'_>,
-    request: &ChatRequest,
+    tool_context: &ResolvedToolContext,
     message_index: usize,
     content: &ChatContent,
     tools: &[ChatTool],
@@ -672,7 +683,14 @@ fn render_developer_message(
     }
 
     out.control(USER_SP_TOKEN);
-    write_chat_content(out, request, content, dialect, message_index, media_order)?;
+    write_chat_content(
+        out,
+        tool_context,
+        content,
+        dialect,
+        message_index,
+        media_order,
+    )?;
     if !tools.is_empty() {
         out.control("\n\n");
         render_tools(out, tools, dialect)?;
@@ -683,13 +701,13 @@ fn render_developer_message(
 /// Render contiguous user and tool-response messages as one V4 user turn.
 fn render_user_content_block(
     out: &mut PromptWriter<'_>,
-    request: &ChatRequest,
+    messages: &[ChatMessage],
+    tool_context: &ResolvedToolContext,
     message_index: usize,
     tool_call_order: &HashMap<String, usize>,
     dialect: DsDialect,
     media_order: &mut Vec<MediaPartSource>,
 ) -> Result<()> {
-    let messages = request.messages.as_slice();
     let (block_start, block_end) = user_content_block_bounds(messages, message_index);
     let mut sorted_tool_indices =
         sorted_tool_response_indices(messages, block_start, block_end, tool_call_order).into_iter();
@@ -701,7 +719,14 @@ fn render_user_content_block(
         }
         match &messages[message_index] {
             ChatMessage::User { content } => {
-                write_chat_content(out, request, content, dialect, message_index, media_order)?;
+                write_chat_content(
+                    out,
+                    tool_context,
+                    content,
+                    dialect,
+                    message_index,
+                    media_order,
+                )?;
             }
             ChatMessage::ToolResponse { .. } => {
                 let sorted_index = sorted_tool_indices
@@ -710,7 +735,14 @@ fn render_user_content_block(
                 let ChatMessage::ToolResponse { content, .. } = &messages[sorted_index] else {
                     unreachable!("sorted tool response index should reference a tool message");
                 };
-                write_tool_result(out, request, content, dialect, sorted_index, media_order)?;
+                write_tool_result(
+                    out,
+                    tool_context,
+                    content,
+                    dialect,
+                    sorted_index,
+                    media_order,
+                )?;
             }
             _ => unreachable!("user content block should only contain user content messages"),
         }
@@ -759,14 +791,21 @@ fn sorted_tool_response_indices(
 /// Render one tool response payload inside a V4 `<tool_result>` block.
 fn write_tool_result(
     out: &mut PromptWriter<'_>,
-    request: &ChatRequest,
+    tool_context: &ResolvedToolContext,
     content: &ChatContent,
     dialect: DsDialect,
     message_index: usize,
     media_order: &mut Vec<MediaPartSource>,
 ) -> Result<()> {
     out.control("<tool_result>");
-    write_chat_content(out, request, content, dialect, message_index, media_order)?;
+    write_chat_content(
+        out,
+        tool_context,
+        content,
+        dialect,
+        message_index,
+        media_order,
+    )?;
     out.control("</tool_result>");
     Ok(())
 }
@@ -899,16 +938,16 @@ fn encode_arguments_to_dsml(
 /// `IMAGE_PLACEHOLDER`); other dialects reject multimodal parts.
 fn write_chat_content(
     out: &mut PromptWriter<'_>,
-    request: &ChatRequest,
+    tool_context: &ResolvedToolContext,
     content: &ChatContent,
     dialect: DsDialect,
     message_index: usize,
     media_order: &mut Vec<MediaPartSource>,
 ) -> Result<()> {
-    let listed = |name: &str| request.tools().iter().any(|tool| tool.name == name);
+    let listed = |name: &str| tool_context.effective_tools.iter().any(|tool| tool.name == name);
     let content = match dialect {
         DsDialect::V4 if !content.tool_references().all(listed) => {
-            content.tool_references_as_schema_lines(request)
+            content.tool_references_as_schema_lines(tool_context)
         }
         DsDialect::V4 | DsDialect::V41 => Cow::Borrowed(content),
     };

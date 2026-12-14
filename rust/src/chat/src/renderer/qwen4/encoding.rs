@@ -15,7 +15,7 @@ use super::super::tool_reference::run_schema_lines;
 use super::super::{MediaPartSource, tool_call_arguments_or_empty};
 use crate::error::{Result, invalid_chat_template_kwargs, invalid_messages};
 use crate::reasoning::ReasoningControl;
-use crate::request::{ChatContent, ChatContentPart, ChatMessage, ChatRequest};
+use crate::request::{ChatContent, ChatContentPart, ChatMessage, ChatRequest, ResolvedToolContext};
 use crate::{
     AssistantContentBlock, AssistantMessageExt as _, AssistantToolCall, EffortValue, Error,
 };
@@ -201,11 +201,12 @@ pub(super) fn render_request_with_media_order(
         .iter()
         .rposition(|item| matches!(item.message, ChatMessage::User { .. }));
     let tools = request.initial_tools();
+    let tool_context = &request.tool_context;
     let mut out = Qwen4TokenWriter::new(tokenizer);
 
     render_system(
         &mut out,
-        request,
+        tool_context,
         &ChatContent::Text(format!("Reasoning effort is set to {}.", controls.effort)),
         0,
         tools,
@@ -213,16 +214,16 @@ pub(super) fn render_request_with_media_order(
     for (normalized_index, item) in messages.iter().enumerate() {
         match item.message {
             ChatMessage::System { content } | ChatMessage::Developer { content, .. } => {
-                render_system(&mut out, request, content, item.message_index, &[])?;
+                render_system(&mut out, tool_context, content, item.message_index, &[])?;
             }
             ChatMessage::User { content } => {
                 out.control(&format!("{IM_START}user\n"))?;
-                render_content(&mut out, request, content, item.message_index)?;
+                render_content(&mut out, tool_context, content, item.message_index)?;
                 out.control(&format!("{IM_END}\n"))?;
             }
             ChatMessage::ToolResponse { content, .. } => {
                 out.control(&format!("{IM_START}tool\n"))?;
-                render_content(&mut out, request, content, item.message_index)?;
+                render_content(&mut out, tool_context, content, item.message_index)?;
                 out.control(&format!("\n{IM_END}\n"))?;
             }
             ChatMessage::Assistant { content } => {
@@ -305,14 +306,14 @@ fn normalize_messages(request: &ChatRequest) -> Vec<IndexedMessage<'_>> {
 
 fn render_system(
     out: &mut Qwen4TokenWriter<'_>,
-    request: &ChatRequest,
+    tool_context: &ResolvedToolContext,
     content: &ChatContent,
     message_index: usize,
     tools: &[crate::ChatTool],
 ) -> Result<()> {
     out.control(&format!("{IM_START}system\n"))?;
     let content_start = out.token_ids.len();
-    render_content(out, request, content, message_index)?;
+    render_content(out, tool_context, content, message_index)?;
     let has_content = out.token_ids.len() != content_start;
     if !tools.is_empty() {
         if has_content {
@@ -405,7 +406,7 @@ fn render_tools(out: &mut Qwen4TokenWriter<'_>, tools: &[crate::ChatTool]) -> Re
 
 fn render_content(
     out: &mut Qwen4TokenWriter<'_>,
-    request: &ChatRequest,
+    tool_context: &ResolvedToolContext,
     content: &ChatContent,
     message_index: usize,
 ) -> Result<()> {
@@ -439,7 +440,7 @@ fn render_content(
                     // Qwen4 has no form of a tool reference: each run of them
                     // is written as one text of the tools' schema lines.
                     ChatContentPart::ToolReference { .. } => {
-                        if let Some(lines) = run_schema_lines(request, parts, part_index) {
+                        if let Some(lines) = run_schema_lines(tool_context, parts, part_index) {
                             out.ordinary(&lines)?;
                         }
                     }

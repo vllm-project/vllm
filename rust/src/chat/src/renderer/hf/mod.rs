@@ -19,7 +19,7 @@ use self::format::{
 use self::template::{CompiledChatTemplate, TemplateContext, request_template_fuel};
 use super::{ChatRenderer, RenderedPrompt, tool_call_arguments_or_empty};
 use crate::error::{Result, bail_invalid_continue_final_message, invalid_continue_final_message};
-use crate::request::{ChatContent, ChatContentPart, ChatMessage, ChatRequest};
+use crate::request::{ChatContent, ChatContentPart, ChatMessage, ChatRequest, ResolvedToolContext};
 use crate::{
     AssistantContentBlock, AssistantMessageExt, ChatTool, Error, LoadModelBackendsOptions,
 };
@@ -257,15 +257,11 @@ impl HfChatRenderer {
     ) -> Result<RenderedPrompt> {
         let lowered = effective_template.developer_role().lower(&request.messages);
         let content_format = effective_template.content_format_for(&lowered);
-        // Tool references reach the template only as parts, so only in the
-        // `openai` format.
-        let keeps_tool_references = effective_template.renders_tool_references()
-            && content_format == ChatTemplateContentFormat::OpenAi;
         let mut messages = to_template_messages(
             &lowered,
-            request,
+            &request.tool_context,
             content_format,
-            keeps_tool_references,
+            effective_template.renders_tool_references(content_format),
             self.multimodal.as_ref(),
         )?;
 
@@ -423,15 +419,11 @@ struct TemplateToolDefinition {
 }
 
 /// Convert chat messages into the JSON shape expected by Jinja chat templates.
-///
-/// Tool references become the tools' schema lines, except that with
-/// `keeps_tool_references` a tool result keeps them when the template lists
-/// every tool they name, as a template expands a reference from `tools`.
 fn to_template_messages<'a>(
     messages: &'a [ChatMessage],
-    request: &ChatRequest,
+    tool_context: &ResolvedToolContext,
     content_format: ChatTemplateContentFormat,
-    keeps_tool_references: bool,
+    renders_tool_references: bool,
     multimodal: Option<&MultimodalRenderInfo>,
 ) -> Result<Vec<TemplateMessage<'a>>> {
     messages
@@ -439,9 +431,9 @@ fn to_template_messages<'a>(
         .map(|message| {
             to_template_message(
                 message,
-                request,
+                tool_context,
                 content_format,
-                keeps_tool_references,
+                renders_tool_references,
                 multimodal,
             )
         })
@@ -450,22 +442,15 @@ fn to_template_messages<'a>(
 
 fn to_template_message<'a>(
     message: &'a ChatMessage,
-    request: &ChatRequest,
+    tool_context: &ResolvedToolContext,
     content_format: ChatTemplateContentFormat,
-    keeps_tool_references: bool,
+    renders_tool_references: bool,
     multimodal: Option<&MultimodalRenderInfo>,
 ) -> Result<TemplateMessage<'a>> {
-    let template_content = |content: &ChatContent| {
-        to_template_content(
-            &content.tool_references_as_schema_lines(request),
-            content_format,
-            multimodal,
-        )
-    };
     Ok(match message {
         ChatMessage::System { content } => TemplateMessage {
             role: "system",
-            content: template_content(content)?,
+            content: to_template_content(content, tool_context, content_format, multimodal)?,
             tools: None,
             reasoning: None,
             reasoning_content: None,
@@ -474,7 +459,7 @@ fn to_template_message<'a>(
         },
         ChatMessage::Developer { content, tools } => TemplateMessage {
             role: "developer",
-            content: template_content(content)?,
+            content: to_template_content(content, tool_context, content_format, multimodal)?,
             tools: tools.as_deref().map(to_template_tools),
             reasoning: None,
             reasoning_content: None,
@@ -483,7 +468,7 @@ fn to_template_message<'a>(
         },
         ChatMessage::User { content } => TemplateMessage {
             role: "user",
-            content: template_content(content)?,
+            content: to_template_content(content, tool_context, content_format, multimodal)?,
             tools: None,
             reasoning: None,
             reasoning_content: None,
@@ -504,7 +489,7 @@ fn to_template_message<'a>(
                 })
                 .collect();
             let content =
-                to_template_content(&ChatContent::Parts(text_parts), content_format, multimodal)?;
+                format_content(&ChatContent::Parts(text_parts), content_format, multimodal)?;
             TemplateMessage {
                 role: "assistant",
                 content,
@@ -518,28 +503,24 @@ fn to_template_message<'a>(
         ChatMessage::ToolResponse {
             content,
             tool_call_id,
-        } => {
-            // Never both forms in one result: GLM-5.3 renders only the
-            // references when the first part is one.
-            let listed = |name: &str| request.tools().iter().any(|tool| tool.name == name);
-            let content = if keeps_tool_references && content.tool_references().all(listed) {
-                Cow::Borrowed(content)
-            } else {
-                content.tool_references_as_schema_lines(request)
-            };
-            TemplateMessage {
-                role: "tool",
-                content: to_template_tool_content(&content, content_format, multimodal)?,
-                tools: None,
-                reasoning: None,
-                reasoning_content: None,
-                tool_calls: None,
-                tool_call_id: Some(tool_call_id.clone()),
-            }
-        }
+        } => TemplateMessage {
+            role: "tool",
+            content: to_template_tool_content(
+                content,
+                tool_context,
+                content_format,
+                renders_tool_references,
+                multimodal,
+            )?,
+            tools: None,
+            reasoning: None,
+            reasoning_content: None,
+            tool_calls: None,
+            tool_call_id: Some(tool_call_id.clone()),
+        },
         ChatMessage::Custom { role, content } => TemplateMessage {
             role,
-            content: template_content(content)?,
+            content: to_template_content(content, tool_context, content_format, multimodal)?,
             tools: None,
             reasoning: None,
             reasoning_content: None,
@@ -566,7 +547,59 @@ fn to_template_tool_calls(content: &[AssistantContentBlock]) -> Option<Vec<Templ
     (!tool_calls.is_empty()).then_some(tool_calls)
 }
 
+/// The content of a message other than a tool result; tool references become
+/// the tools' schema lines.
 fn to_template_content(
+    content: &ChatContent,
+    tool_context: &ResolvedToolContext,
+    content_format: ChatTemplateContentFormat,
+    multimodal: Option<&MultimodalRenderInfo>,
+) -> Result<TemplateContent> {
+    format_content(
+        &content.tool_references_as_schema_lines(tool_context),
+        content_format,
+        multimodal,
+    )
+}
+
+/// Text-only tool results reach the template as one string in both formats,
+/// like Python: most templates only handle string tool content, while clients
+/// such as Claude Code send tool results as text parts.
+///
+/// A template that renders tool references expands them from `tools`, so a
+/// result keeps its references only when every tool they name is listed there.
+/// Otherwise they all become the tools' schema lines, never both forms in one
+/// result: GLM-5.3 renders only the references when the first part is one.
+fn to_template_tool_content(
+    content: &ChatContent,
+    tool_context: &ResolvedToolContext,
+    content_format: ChatTemplateContentFormat,
+    renders_tool_references: bool,
+    multimodal: Option<&MultimodalRenderInfo>,
+) -> Result<TemplateContent> {
+    let listed = |name: &str| tool_context.effective_tools.iter().any(|tool| tool.name == name);
+    let content = if renders_tool_references && content.tool_references().all(listed) {
+        Cow::Borrowed(content)
+    } else {
+        content.tool_references_as_schema_lines(tool_context)
+    };
+    let text_only = match content.as_ref() {
+        ChatContent::Text(_) => true,
+        ChatContent::Parts(parts) => {
+            parts.iter().all(|part| matches!(part, ChatContentPart::Text { .. }))
+        }
+    };
+    if text_only {
+        Ok(TemplateContent::String(to_template_string_content(
+            &content, multimodal,
+        )?))
+    } else {
+        format_content(&content, content_format, multimodal)
+    }
+}
+
+/// Write content in the given format.
+fn format_content(
     content: &ChatContent,
     content_format: ChatTemplateContentFormat,
     multimodal: Option<&MultimodalRenderInfo>,
@@ -579,29 +612,6 @@ fn to_template_content(
             TemplateContent::OpenAi(to_template_openai_content(content, multimodal)?)
         }
     })
-}
-
-/// Text-only tool results reach the template as one string in both formats,
-/// like Python: most templates only handle string tool content, while clients
-/// such as Claude Code send tool results as text parts.
-fn to_template_tool_content(
-    content: &ChatContent,
-    content_format: ChatTemplateContentFormat,
-    multimodal: Option<&MultimodalRenderInfo>,
-) -> Result<TemplateContent> {
-    let text_only = match content {
-        ChatContent::Text(_) => true,
-        ChatContent::Parts(parts) => {
-            parts.iter().all(|part| matches!(part, ChatContentPart::Text { .. }))
-        }
-    };
-    if text_only {
-        Ok(TemplateContent::String(to_template_string_content(
-            content, multimodal,
-        )?))
-    } else {
-        to_template_content(content, content_format, multimodal)
-    }
 }
 
 fn to_template_openai_content(

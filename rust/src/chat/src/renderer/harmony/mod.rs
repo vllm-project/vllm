@@ -27,7 +27,9 @@ use crate::EffortValue;
 use crate::error::{Error, Result, invalid_messages};
 use crate::event::AssistantContentBlock;
 use crate::reasoning::ReasoningControl;
-use crate::request::{ChatContent, ChatMessage, ChatRequest, ChatTool, GenerationPromptMode};
+use crate::request::{
+    ChatContent, ChatMessage, ChatRequest, ChatTool, GenerationPromptMode, ResolvedToolContext,
+};
 
 const SYSTEM_START_DATE_ENV: &str = "VLLM_SYSTEM_START_DATE";
 const HARMONY_SYSTEM_INSTRUCTIONS_ENV: &str = "VLLM_GPT_OSS_HARMONY_SYSTEM_INSTRUCTIONS";
@@ -137,7 +139,7 @@ impl HarmonyChatRenderer {
         }
 
         let (instructions, leading_developer_tools, remaining_messages) =
-            peel_leading_instructions(request)?;
+            peel_leading_instructions(&request.messages, &request.tool_context)?;
         let conversation = Conversation {
             tool_call_names: tool_call_names(&request.messages),
             // oss-harmony adds the function-call line to every system message
@@ -161,7 +163,13 @@ impl HarmonyChatRenderer {
             &conversation,
         )?;
         for (index, message) in remaining_messages.iter().enumerate() {
-            self.write_chat_message(&mut out, request, index, message, &conversation)?;
+            self.write_chat_message(
+                &mut out,
+                &request.tool_context,
+                index,
+                message,
+                &conversation,
+            )?;
         }
 
         match request.chat_options.generation_prompt_mode {
@@ -243,7 +251,7 @@ impl HarmonyChatRenderer {
     fn write_chat_message(
         &self,
         out: &mut HarmonyWriter<'_>,
-        request: &ChatRequest,
+        tool_context: &ResolvedToolContext,
         index: usize,
         message: &ChatMessage,
         conversation: &Conversation,
@@ -255,7 +263,7 @@ impl HarmonyChatRenderer {
             // system messages use Harmony's default reasoning effort.
             // Like Python, a message without instruction text writes nothing.
             ChatMessage::System { content } => {
-                let Some(instructions) = instruction_text(request, content)? else {
+                let Some(instructions) = instruction_text(tool_context, content)? else {
                     return Ok(());
                 };
                 if self.options.use_system_instructions {
@@ -275,7 +283,7 @@ impl HarmonyChatRenderer {
             // Python keeps the instructions of a later developer message only
             // outside system-instructions mode and drops its tools; Rust keeps both.
             ChatMessage::Developer { content, tools } => {
-                let instructions = instruction_text(request, content)?;
+                let instructions = instruction_text(tool_context, content)?;
                 let tools = tools.iter().flatten().collect::<Vec<_>>();
                 if instructions.is_none() && tools.is_empty() {
                     return Ok(());
@@ -287,7 +295,7 @@ impl HarmonyChatRenderer {
             }
             // Python renders each text part as its own text content.
             ChatMessage::User { content } => {
-                match content.tool_references_as_schema_lines(request).as_ref() {
+                match content.tool_references_as_schema_lines(tool_context).as_ref() {
                     ChatContent::Text(text) => out.message(Header::Role("user"), [text.as_str()]),
                     ChatContent::Parts(parts) => out.message(
                         Header::Role("user"),
@@ -310,7 +318,7 @@ impl HarmonyChatRenderer {
                     )
                 })?;
                 let text =
-                    content.tool_references_as_schema_lines(request).try_flatten_to_text()?;
+                    content.tool_references_as_schema_lines(tool_context).try_flatten_to_text()?;
                 out.message(Header::ToolResult { name }, [text.as_str()])
             }
             ChatMessage::Custom { role, .. } => {
@@ -444,20 +452,22 @@ impl HarmonyWriter<'_> {
 /// Python only peels the first leading `system` or `developer` message. Later
 /// system/developer messages stay in the conversation and are lowered normally.
 #[allow(clippy::type_complexity)]
-fn peel_leading_instructions(
-    request: &ChatRequest,
-) -> Result<(Option<String>, Option<&[ChatTool]>, &[ChatMessage])> {
-    let messages = request.messages.as_slice();
+fn peel_leading_instructions<'a>(
+    messages: &'a [ChatMessage],
+    tool_context: &ResolvedToolContext,
+) -> Result<(Option<String>, Option<&'a [ChatTool]>, &'a [ChatMessage])> {
     let Some(first) = messages.first() else {
         return Ok((None, None, messages));
     };
 
     match first {
-        ChatMessage::System { content } => {
-            Ok((instruction_text(request, content)?, None, &messages[1..]))
-        }
+        ChatMessage::System { content } => Ok((
+            instruction_text(tool_context, content)?,
+            None,
+            &messages[1..],
+        )),
         ChatMessage::Developer { content, tools } => Ok((
-            instruction_text(request, content)?,
+            instruction_text(tool_context, content)?,
             tools.as_deref(),
             &messages[1..],
         )),
@@ -539,8 +549,11 @@ fn final_parts(content: &[AssistantContentBlock]) -> Option<Vec<&str>> {
 
 /// Instruction text of a system or developer message, or `None` for an empty
 /// part list, for which Python's `flatten_input_text_content` finds no text.
-fn instruction_text(request: &ChatRequest, content: &ChatContent) -> Result<Option<String>> {
-    let content = content.tool_references_as_schema_lines(request);
+fn instruction_text(
+    tool_context: &ResolvedToolContext,
+    content: &ChatContent,
+) -> Result<Option<String>> {
+    let content = content.tool_references_as_schema_lines(tool_context);
     match content.as_ref() {
         ChatContent::Parts(parts) if parts.is_empty() => Ok(None),
         ChatContent::Text(_) | ChatContent::Parts(_) => content.try_flatten_to_text().map(Some),

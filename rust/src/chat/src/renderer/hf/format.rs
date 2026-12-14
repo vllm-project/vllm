@@ -816,7 +816,10 @@ mod tests {
                     &ProbeContext::default(),
                 )
                 .expect("template should compile");
-                format!("{name}: {}", template.renders_tool_references())
+                format!(
+                    "{name}: {}",
+                    template.renders_tool_references(ChatTemplateContentFormat::OpenAi)
+                )
             })
             .collect::<Vec<_>>()
             .join("\n");

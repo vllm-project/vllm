@@ -22,6 +22,7 @@ use super::{
 use crate::error::{Error, Result};
 use crate::request::{
     ChatContent, ChatContentPart, ChatMessage, ChatRequest, ChatTool, ChatToolChoice,
+    ResolvedToolContext,
 };
 use crate::{AssistantContentBlock, EffortValue, RenderedPrompt};
 
@@ -59,6 +60,7 @@ impl InklingChatRenderer {
             }
         }
 
+        let tool_context = &request.tool_context;
         let mut tool_call_id_to_name = HashMap::new();
         for (index, message) in messages.iter().enumerate() {
             if !matches!(
@@ -77,7 +79,7 @@ impl InklingChatRenderer {
                     };
                     self.write_inkling2_content(
                         &mut out,
-                        request,
+                        tool_context,
                         self.special.message_system,
                         None,
                         content,
@@ -86,7 +88,7 @@ impl InklingChatRenderer {
                 ChatMessage::User { content } => {
                     self.write_inkling2_content(
                         &mut out,
-                        request,
+                        tool_context,
                         self.special.message_user,
                         None,
                         content,
@@ -102,7 +104,7 @@ impl InklingChatRenderer {
                     let name = tool_call_id_to_name.get(tool_call_id).map(String::as_str);
                     self.write_inkling2_content(
                         &mut out,
-                        request,
+                        tool_context,
                         self.special.message_tool,
                         name,
                         content,
@@ -202,12 +204,12 @@ impl InklingChatRenderer {
     fn write_inkling2_content(
         &self,
         out: &mut Vec<u32>,
-        request: &ChatRequest,
+        tool_context: &ResolvedToolContext,
         role_token_id: u32,
         author_name: Option<&str>,
         content: &ChatContent,
     ) -> Result<()> {
-        match content.tool_references_as_schema_lines(request).as_ref() {
+        match content.tool_references_as_schema_lines(tool_context).as_ref() {
             ChatContent::Text(text) => self.write_text_block(out, role_token_id, author_name, text),
             ChatContent::Parts(parts) => {
                 for part in parts {

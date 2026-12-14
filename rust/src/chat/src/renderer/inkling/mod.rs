@@ -15,7 +15,9 @@ use super::{
 use crate::EffortValue;
 use crate::error::{Error, Result};
 use crate::reasoning::ReasoningControl;
-use crate::request::{ChatContent, ChatContentPart, ChatMessage, ChatRequest, ChatTool};
+use crate::request::{
+    ChatContent, ChatContentPart, ChatMessage, ChatRequest, ChatTool, ResolvedToolContext,
+};
 use crate::{AssistantContentBlock, AssistantToolCall};
 
 /// Config `model_type` of Inkling2 checkpoints.
@@ -268,11 +270,11 @@ impl InklingChatRenderer {
     fn write_chat_content(
         &self,
         out: &mut Vec<u32>,
-        request: &ChatRequest,
+        tool_context: &ResolvedToolContext,
         role_token_id: u32,
         content: &ChatContent,
     ) -> Result<()> {
-        match content.tool_references_as_schema_lines(request).as_ref() {
+        match content.tool_references_as_schema_lines(tool_context).as_ref() {
             ChatContent::Text(text) => {
                 if !text.is_empty() {
                     self.write_text_block(out, role_token_id, None, text)?;
@@ -360,14 +362,14 @@ impl InklingChatRenderer {
     fn write_tool_response(
         &self,
         out: &mut Vec<u32>,
-        request: &ChatRequest,
+        tool_context: &ResolvedToolContext,
         content: &ChatContent,
         tool_call_id: &str,
         tool_call_id_to_name: &HashMap<String, String>,
     ) -> Result<()> {
         let role_token_id = self.special.message_tool;
         let tool_name = tool_call_id_to_name.get(tool_call_id).map(String::as_str).unwrap_or("");
-        let content = content.tool_references_as_schema_lines(request);
+        let content = content.tool_references_as_schema_lines(tool_context);
         let parts = match content.as_ref() {
             ChatContent::Text(text) => {
                 return self.write_text_block(out, role_token_id, Some(tool_name), text);
@@ -423,6 +425,7 @@ impl ChatRenderer for InklingChatRenderer {
         }
 
         let mut out = Vec::new();
+        let tool_context = &request.tool_context;
         let mut tool_call_id_to_name = HashMap::new();
         let reasoning = resolve_reasoning(ReasoningControl::resolve(
             request,
@@ -449,7 +452,7 @@ impl ChatRenderer for InklingChatRenderer {
                 ChatMessage::System { content } => {
                     self.write_chat_content(
                         &mut out,
-                        request,
+                        tool_context,
                         self.special.message_system,
                         content,
                     )?;
@@ -457,13 +460,18 @@ impl ChatRenderer for InklingChatRenderer {
                 ChatMessage::Developer { content, .. } => {
                     self.write_chat_content(
                         &mut out,
-                        request,
+                        tool_context,
                         self.special.message_system,
                         content,
                     )?;
                 }
                 ChatMessage::User { content } => {
-                    self.write_chat_content(&mut out, request, self.special.message_user, content)?;
+                    self.write_chat_content(
+                        &mut out,
+                        tool_context,
+                        self.special.message_user,
+                        content,
+                    )?;
                 }
                 ChatMessage::Assistant { content } => {
                     self.write_assistant_content(&mut out, content, &mut tool_call_id_to_name)?;
@@ -474,7 +482,7 @@ impl ChatRenderer for InklingChatRenderer {
                 } => {
                     self.write_tool_response(
                         &mut out,
-                        request,
+                        tool_context,
                         content,
                         tool_call_id,
                         &tool_call_id_to_name,

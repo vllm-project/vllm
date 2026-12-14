@@ -265,9 +265,10 @@ impl CompiledChatTemplate {
         self.developer_role
     }
 
-    /// Whether this template renders `tool_reference` parts.
-    pub fn renders_tool_references(&self) -> bool {
-        self.renders_tool_references
+    /// Whether this template renders `tool_reference` parts of messages in
+    /// `content_format`: they reach it only as parts, in the `openai` format.
+    pub fn renders_tool_references(&self, content_format: ChatTemplateContentFormat) -> bool {
+        self.renders_tool_references && content_format == ChatTemplateContentFormat::OpenAi
     }
 }
 

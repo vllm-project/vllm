@@ -681,6 +681,11 @@ impl ResolvedToolContext {
         })
     }
 
+    /// Return the available tool with this name, as a tool reference names it.
+    pub fn tool(&self, name: &str) -> Option<&ChatTool> {
+        self.effective_tools.iter().find(|tool| tool.name == name)
+    }
+
     /// Return whether tool output parsing is active for this request.
     ///
     /// An empty allowed-tools list allows no call, so it parses like `none`
@@ -838,7 +843,7 @@ impl ChatRequest {
 
     /// Return the available tool with this name, as a tool reference names it.
     pub fn tool(&self, name: &str) -> Option<&ChatTool> {
-        self.tools().iter().find(|tool| tool.name == name)
+        self.tool_context.tool(name)
     }
 
     /// Return request-level tools before message-scoped declarations.

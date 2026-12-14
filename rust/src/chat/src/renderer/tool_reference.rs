@@ -17,7 +17,7 @@ use serde::Serialize;
 use serde_json::Value;
 use serde_json_fmt::JsonFormat;
 
-use crate::request::{ChatContent, ChatContentPart, ChatRequest, ChatTool};
+use crate::request::{ChatContent, ChatContentPart, ChatTool, ResolvedToolContext};
 
 /// A tool as Python's Responses `FunctionTool` dumps it with `exclude_none`,
 /// leaving out `strict` and `defer_loading`, in that model's field order.
@@ -35,7 +35,10 @@ impl ChatContent {
     /// The content with each run of adjacent `tool_reference` parts replaced
     /// by one text part holding the referenced tools' schema lines. Borrowed
     /// unchanged when there are no references.
-    pub(super) fn tool_references_as_schema_lines(&self, request: &ChatRequest) -> Cow<'_, Self> {
+    pub(super) fn tool_references_as_schema_lines(
+        &self,
+        tool_context: &ResolvedToolContext,
+    ) -> Cow<'_, Self> {
         let Self::Parts(parts) = self else {
             return Cow::Borrowed(self);
         };
@@ -47,7 +50,7 @@ impl ChatContent {
             .enumerate()
             .filter_map(|(index, part)| match part {
                 ChatContentPart::ToolReference { .. } => {
-                    run_schema_lines(request, parts, index).map(ChatContentPart::text)
+                    run_schema_lines(tool_context, parts, index).map(ChatContentPart::text)
                 }
                 part => Some(part.clone()),
             })
@@ -61,7 +64,7 @@ impl ChatContent {
 /// writes parts in place, so that media keep their part index, writes each run
 /// once, at its first part.
 pub(super) fn run_schema_lines(
-    request: &ChatRequest,
+    tool_context: &ResolvedToolContext,
     parts: &[ChatContentPart],
     index: usize,
 ) -> Option<String> {
@@ -77,7 +80,7 @@ pub(super) fn run_schema_lines(
     let lines = parts[index..]
         .iter()
         .map_while(reference)
-        .map(|name| match request.tool(name) {
+        .map(|name| match tool_context.tool(name) {
             Some(tool) => schema_line(tool),
             // `--exclude-tools-when-tool-choice-none` dropped the request-level
             // tools after the references were checked, leaving only the name.
@@ -148,7 +151,7 @@ mod tests {
         let ChatMessage::ToolResponse { content, .. } = &request.messages[0] else {
             unreachable!();
         };
-        content.tool_references_as_schema_lines(request).into_owned()
+        content.tool_references_as_schema_lines(&request.tool_context).into_owned()
     }
 
     /// The expected text is Python's `render_loaded_tools` output for the same
