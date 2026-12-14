@@ -102,6 +102,22 @@ async def client(server: RemoteOpenAIServer):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("prompt_logprobs", [0, 1, -1])
+async def test_generate_rejects_streaming_prompt_logprobs(client, prompt_logprobs):
+    response = await client.post(
+        GEN_ENDPOINT,
+        json={
+            "model": MODEL_NAME,
+            "token_ids": [1, 2, 3],
+            "sampling_params": {"max_tokens": 1, "prompt_logprobs": prompt_logprobs},
+            "stream": True,
+        },
+    )
+    assert response.status_code == 400
+    assert "prompt_logprobs" in response.json()["error"]["message"]
+
+
+@pytest.mark.asyncio
 async def test_generate_endpoint(client):
     payload = {
         "model": MODEL_NAME,
