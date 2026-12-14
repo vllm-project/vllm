@@ -4431,12 +4431,14 @@ def test_top_level_quantization_override_does_not_warn(caplog_vllm, fresh_warnin
     assert hf_config.text_config.quantization_config == gptq
 
 
-def test_top_level_rope_override_on_plain_config_does_not_warn(
+def test_rope_override_on_config_with_its_own_value_does_not_warn(
     caplog_vllm, fresh_warning_once
 ):
-    from transformers import Qwen3Config
+    """An outer config that already has rope_parameters reads its own value."""
+    from transformers import Qwen2VLConfig
 
-    hf_config = Qwen3Config()
+    hf_config = Qwen2VLConfig()
+    hf_config.rope_parameters = {"rope_type": "default", "rope_theta": 10_000.0}
     log = _apply_overrides(caplog_vllm, hf_config, {"rope_parameters": _ROPE})
 
     assert _TOP_LEVEL_OVERRIDE_WARNING not in log

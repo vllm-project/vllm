@@ -624,7 +624,6 @@ class ModelConfig:
                 if (
                     key in _TEXT_CONFIG_ONLY_OVERRIDES
                     and attr is None
-                    and isinstance(text_config, PreTrainedConfig)
                     and text_config is not config
                     and hasattr(text_config, key)
                 ):
