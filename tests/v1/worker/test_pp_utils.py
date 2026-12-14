@@ -182,11 +182,20 @@ def _decode_batch(num_reqs):
     return batch
 
 
+@pytest.fixture(autouse=True)
+def pp_broadcast_group(monkeypatch):
+    """The coordinator `get_pp_broadcast_group` returns."""
+    group = Mock()
+    monkeypatch.setattr(pp_utils, "get_pp_broadcast_group", lambda: group)
+    return group
+
+
 def _handler(posted, pp_size=2):
-    """A non-last rank's PPHandler whose `_post_recv` records the posts."""
+    """A non-last rank's PPHandler whose `_post_recv` records the posts. It has
+    received on the current PP broadcast group."""
     handler = Mock(
         is_last_rank=False,
-        _broadcast_ready=True,
+        _recv_group=pp_utils.get_pp_broadcast_group().device_group,
         broadcasts={"sampled": Mock(spec=NcclBroadcast)},
         queue=deque([None] * pp_size),
         req_idx_gen_np=np.zeros(16, dtype=np.int32),
@@ -223,7 +232,7 @@ def test_first_receive_initializes_broadcast_immediately():
     """Only the first receive is posted before its outputs are consumed."""
     posted: list[int] = []
     handler = _handler(posted)
-    handler._broadcast_ready = False
+    handler._recv_group = None
 
     _step(handler, _decode_batch(3))
     assert posted == [3]
@@ -232,6 +241,22 @@ def test_first_receive_initializes_broadcast_immediately():
     _step(handler, _decode_batch(4))
     assert posted == [3]
     assert isinstance(handler.queue[-1], pp_utils.DeferredRecv)
+
+
+def test_first_receive_on_recreated_broadcast_group_is_immediate(
+    pp_broadcast_group,
+):
+    """A re-created PP broadcast group (e.g. restored after sleep) has a new
+    communicator, which its first receive initializes."""
+    posted: list[int] = []
+    handler = _handler(posted)
+    pp_broadcast_group.device_group = Mock()
+
+    _step(handler, _decode_batch(3))
+    assert posted == [3]
+
+    _step(handler, _decode_batch(4))
+    assert posted == [3]
 
 
 def test_copy_engine_receive_is_posted_immediately():

@@ -10,7 +10,11 @@ import numpy as np
 import torch
 
 import vllm.envs as envs
-from vllm.distributed.parallel_state import get_pp_group, get_tp_group
+from vllm.distributed.parallel_state import (
+    get_pp_broadcast_group,
+    get_pp_group,
+    get_tp_group,
+)
 from vllm.distributed.pp_transport import BroadcastSpec, NcclBroadcast, PPBroadcast
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
@@ -98,7 +102,7 @@ class PPHandler:
         self.device = device
         self.main_stream = torch.cuda.current_stream(device)
         self.broadcast_stream = torch.cuda.Stream(device)
-        self._broadcast_ready = False
+        self._recv_group: torch.distributed.ProcessGroup | None = None
 
         # On non-last ranks, a FIFO with one entry per in-flight step: the entry
         # pushed by step T's `receive` is consumed pp_size steps later. Pre-seeded
@@ -414,15 +418,17 @@ class PPHandler:
             gen_at_receive_np,
         )
         self.queue[-1] = recv
-        # The first receive initializes pp_broadcast; deferring it can block an
+        # The first receive on each pp_broadcast device group (a platform may
+        # re-create it) initializes its communicator; deferring it can block an
         # activation send on a peer that has not joined yet.
         # CPU broadcasts block the host and must also precede the next send.
+        group = get_pp_broadcast_group().device_group
         immediate = (
             self.device.type == "cpu"
-            or not self._broadcast_ready
+            or group is not self._recv_group
             or not isinstance(self.broadcasts["sampled"], NcclBroadcast)
         )
-        self._broadcast_ready = True
+        self._recv_group = group
         self._post_recvs(len(self.queue) if immediate else 1)
         return bool(need_sampled_mask.all())
 
