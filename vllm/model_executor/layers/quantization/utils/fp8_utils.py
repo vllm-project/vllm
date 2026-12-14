@@ -1086,6 +1086,8 @@ def w8a8_triton_block_scaled_mm(
     assert A.shape[:-1] == As.shape[:-1] and A.is_contiguous()
     assert triton.cdiv(A.shape[-1], block_k) == As.shape[-1]
     M = A.numel() // A.shape[-1]
+    if As.ndim > 2:
+        As = As.reshape(M, As.shape[-1])
 
     assert B.ndim == 2 and Bs.ndim == 2
     N, K = B.shape
