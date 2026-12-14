@@ -119,6 +119,7 @@ class OpenCVVideoBackendMixin:
         use_timestamps = is_ebml and cap.get(cv2.CAP_PROP_FOURCC) in (
             cv2.VideoWriter_fourcc(*"VP80"),
             cv2.VideoWriter_fourcc(*"VP90"),
+            cv2.VideoWriter_fourcc(*"AV01"),
         )
         if total_frames_num <= 0 or use_timestamps:
             return OpenCVVideoBackendMixin.demux_video_metadata(

@@ -1691,6 +1691,19 @@ def test_opencv_samples_variable_fps_webm(live):
     assert metadata["frames_indices"][-1] == 149
 
 
+@pytest.mark.parametrize("live", [True, False])
+def test_opencv_reads_variable_fps_av1_webm_metadata(live):
+    data = create_webm_video(
+        num_frames=150, fps=25, live=live, variable_fps=True, codec="libsvtav1"
+    )
+
+    metadata = OpenCVVideoBackendMixin.get_video_metadata(data)
+
+    assert metadata.total_frames_num == 150
+    assert metadata.original_fps == pytest.approx(24.94, abs=0.01)
+    assert metadata.duration == pytest.approx(6.014, abs=0.001)
+
+
 # ============================================================================
 # Frame Recovery Tests
 # ============================================================================

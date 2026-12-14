@@ -114,6 +114,7 @@ def create_webm_video(
     *,
     live: bool = True,
     variable_fps: bool = False,
+    codec: str = "libvpx",
 ) -> bytes:
     """Encode WebM, optionally without Duration/Cues or DefaultDuration."""
     import av
@@ -121,7 +122,7 @@ def create_webm_video(
     buf = io.BytesIO()
     options = {"live": "1"} if live else {}
     with av.open(buf, mode="w", format="webm", options=options) as container:
-        stream = container.add_stream("libvpx", rate=fps)
+        stream = container.add_stream(codec, rate=fps)
         stream.width = width
         stream.height = height
         stream.pix_fmt = "yuv420p"
