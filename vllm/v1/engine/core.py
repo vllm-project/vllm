@@ -216,6 +216,11 @@ class EngineCore:
             block_size=scheduler_block_size,
             hash_block_size=hash_block_size,
         )
+        mm_config = vllm_config.model_config.multimodal_config
+        if mm_config is not None and mm_config.mm_processor_cache_type == "shm":
+            self.scheduler.release_unused_shm_fanout_refs = (
+                self._release_unused_shm_fanout_refs
+            )
         self._initialize_effective_attention_block_size()
         self.use_spec_decode = vllm_config.speculative_config is not None
         self.check_for_draft_tokens = (
@@ -595,16 +600,12 @@ class EngineCore:
             # to free any pre-admission KV-transfer resources.
             self.abort_requests([request.request_id])
 
-    def abort_requests(self, request_ids: list[str] | None) -> list[Request]:
+    def abort_requests(self, request_ids: list[str]):
         """Abort requests from the scheduler."""
         # TODO: The scheduler doesn't really need to know the
         # specific finish reason, TBD whether we propagate that
         # (i.e. client-aborted vs stop criteria met).
-        aborted = self.scheduler.finish_requests(
-            request_ids, RequestStatus.FINISHED_ABORTED
-        )
-        self._release_unused_shm_fanout_refs(aborted)
-        return aborted
+        self.scheduler.finish_requests(request_ids, RequestStatus.FINISHED_ABORTED)
 
     def _release_unused_shm_fanout_refs(
         self, requests: Sequence[Request | EngineCoreRequest]
@@ -1096,7 +1097,7 @@ class EngineCore:
             raise ValueError("'wait' mode can't be used in inproc-engine mode")
 
         if mode == "abort":
-            self.abort_requests(None)
+            self.scheduler.finish_requests(None, RequestStatus.FINISHED_ABORTED)
 
         pause_state = PauseState.PAUSED_ALL if mode == "keep" else PauseState.PAUSED_NEW
         self.scheduler.set_pause_state(pause_state)
@@ -2045,7 +2046,9 @@ class EngineCoreProc(EngineCore):
                 ec_connector.request_shutdown()
 
         if time.monotonic() >= self._shutdown_deadline:
-            aborted_reqs = self.abort_requests(None)
+            aborted_reqs = self.scheduler.finish_requests(
+                None, RequestStatus.FINISHED_ABORTED
+            )
             if aborted_reqs:
                 logger.info(
                     "[shutdown] EngineCore: aborting in-flight requests count=%d",
@@ -2623,7 +2626,9 @@ class EngineCoreProc(EngineCore):
                 future.set_result(None)
 
         if mode == "abort":
-            aborted_reqs = self.abort_requests(None)
+            aborted_reqs = self.scheduler.finish_requests(
+                None, RequestStatus.FINISHED_ABORTED
+            )
             self._send_abort_outputs(aborted_reqs)
 
         pause_state = PauseState.PAUSED_ALL if mode == "keep" else PauseState.PAUSED_NEW

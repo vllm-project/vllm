@@ -3621,6 +3621,8 @@ class Scheduler(SchedulerInterface):
             if delay_free_blocks:
                 self._aborted_kv_loads.add(request.request_id)
 
+        if self.release_unused_shm_fanout_refs is not None:
+            self.release_unused_shm_fanout_refs(valid_requests)
         return valid_requests
 
     def _free_request(
