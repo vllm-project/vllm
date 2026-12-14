@@ -39,11 +39,18 @@ def set_default_max_concurrency(n: int) -> None:
 
 
 class UvaBuffer:
-    def __init__(self, size: int | Sequence[int], dtype: torch.dtype):
+    def __init__(
+        self,
+        size: int | Sequence[int],
+        dtype: torch.dtype,
+        allow_hip_vmm: bool = False,
+    ):
         if not is_uva_available():
             raise RuntimeError("UVA is not available")
         views = None
-        if envs.VLLM_ROCM_UVA_HIP_VMM and current_platform.is_rocm():
+        # Off for pool slots: they are reallocated while serving, and a freed
+        # HIP VMM buffer is unmapped at once instead of cached like pinned memory.
+        if allow_hip_vmm and envs.VLLM_ROCM_UVA_HIP_VMM and current_platform.is_rocm():
             from vllm.platforms.rocm_host_memory import alloc_uva_tensors
 
             views = alloc_uva_tensors(size, dtype)
@@ -205,7 +212,7 @@ class StagedWriteTensor:
         else:
             # For a large but not-frequently-accessed tensor, we can use UVA instead of
             # GPU to save GPU memory
-            self._uva_buf = UvaBuffer(size, dtype)
+            self._uva_buf = UvaBuffer(size, dtype, allow_hip_vmm=True)
             self.gpu = self._uva_buf.uva()
 
         self._staged_write_indices: list[int] = []

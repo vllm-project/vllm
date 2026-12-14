@@ -414,7 +414,7 @@ def _is_mapped(address: int) -> bool:
 def test_uva_buffer_hip_vmm(monkeypatch):
     """With VLLM_ROCM_UVA_HIP_VMM, a UVA buffer spanning several HIP VMM chunks
     is zeroed, CPU and GPU writes are visible to each other, staged writes land,
-    and freeing the buffer unmaps it."""
+    and freeing the buffer unmaps it. Staging pool slots stay pinned."""
     from vllm.platforms import rocm_host_memory
 
     if reason := rocm_host_memory.host_memory_unavailable_reason():
@@ -422,7 +422,7 @@ def test_uva_buffer_hip_vmm(monkeypatch):
     monkeypatch.setenv("VLLM_ROCM_UVA_HIP_VMM", "1")
     monkeypatch.setattr(rocm_host_memory, "CHUNK_BYTES", 2 << 20)
     with torch.accelerator.device_index(0):
-        buf = buffer_utils.UvaBuffer((5, 300_000), torch.int32)
+        buf = buffer_utils.UvaBuffer((5, 300_000), torch.int32, allow_hip_vmm=True)
         assert not buf.cpu.is_pinned()  # Pinned memory would be hipHostMalloc.
         assert buf.cpu.shape == buf.uva().shape == (5, 300_000)
         assert buf.uva().dtype == torch.int32
@@ -451,10 +451,12 @@ def test_uva_buffer_hip_vmm(monkeypatch):
             uva_instead_of_gpu=True,
         )
         assert not staged._uva_buf.cpu.is_pinned()
-        staged.stage_write(2, 1000, range(3000))
+        # Grows the contents pool past UVA_MIN_BYTES.
+        staged.stage_write(2, 1000, range(300_000))
         staged.apply_write()
         torch.accelerator.synchronize()
-        assert staged._uva_buf.cpu[2, 1000:4000].tolist() == list(range(3000))
+        assert staged._uva_buf.cpu[2, 1000:301_000].tolist() == list(range(300_000))
+        assert all(b.cpu.is_pinned() for b in staged.write_contents._uva_bufs)
 
 
 @pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm only.")
@@ -470,7 +472,7 @@ def test_uva_buffer_hip_vmm_falls_back_to_pinned(monkeypatch, case):
         # The allocator refuses to leave less than all host memory free.
         monkeypatch.setattr(rocm_host_memory, "NUMA_RESERVE_FRACTION", 1.0)
     with torch.accelerator.device_index(0):
-        buf = buffer_utils.UvaBuffer((2, 1 << 20), torch.int32)
+        buf = buffer_utils.UvaBuffer((2, 1 << 20), torch.int32, allow_hip_vmm=True)
         assert buf.cpu.is_pinned()
         buf.np[1, 5] = 9
         assert buf.uva()[1, 5].item() == 9

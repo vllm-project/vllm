@@ -1534,7 +1534,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # VMM host memory instead of pinned (hipHostMalloc) memory. Pinned memory
     # is a KFD userptr range, so when the kernel migrates any of its pages
     # (e.g. memory compaction), KFD evicts all of the process's GPU queues.
-    # Buffers below 1 MiB stay pinned.
+    # Staging pools, which grow while serving, and buffers below 1 MiB stay
+    # pinned.
     "VLLM_ROCM_UVA_HIP_VMM": lambda: (
         os.getenv("VLLM_ROCM_UVA_HIP_VMM", "False").lower() in ("true", "1")
     ),
