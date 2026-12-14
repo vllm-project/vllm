@@ -1,5 +1,17 @@
 # tests
 
+- **Design before you write.** Decide what the module is for, its I/O
+  contract, what failure you are guarding against, and the cheapest level that
+  reproduces it. Assert observable outcomes through public APIs and state why
+  in the name or docstring; skip trivial wiring.
+- **Reuse and minimize.** Extend existing test files, `conftest.py` fixtures,
+  and helpers; add a new file only when no nearby suite fits. One behavior per
+  test with the smallest setup that triggers it; if the test diff dwarfs the
+  code change, cut scope.
+- **No one-off kernel benchmarks here.** Put kernel perf work in
+  `benchmarks/kernels/`; prove correctness in existing pytest suites. For
+  model-affecting changes, run evals (search `tests/evals/` or use
+  `vllm bench`) and include results in the PR.
 - **Test real objects on the lightest real path.** Construct vLLM objects with
   their real constructors; do not stand them in with `SimpleNamespace` or
   `MagicMock`, set private attributes, or patch methods to reach a state. Mock
@@ -29,8 +41,14 @@
   `check_embeddings_close`, or require `VLLM_BATCH_INVARIANT=1` for exact
   equality. Never synchronize with a fixed `sleep`; poll an explicit condition
   with a timeout, and force race orderings with events.
+- **No personal-account checkpoints.** Tests must not load models from
+  personal Hugging Face accounts; see `docs/contributing/model/tests.md`
+  (Model loading) for moving them into the `vllm` org.
 - **Make sure CI runs it.** A test no step in `.buildkite/test_areas/*.yaml`
   selects never runs, which looks like passing. Check that the step's
   `commands` and pytest markers (`core_model`, `slow_test`, `distributed`)
   select the test and its `source_file_dependencies` cover the changed files;
-  update the step if not.
+  update the step if not. When a command names more than one test path
+  (including `--ignore` / `--deselect`), write it as a `>-` block with
+  `pytest -v -s` on the first line and one path per line, so concurrent PRs
+  adding tests do not conflict on the same line.

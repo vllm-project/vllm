@@ -25,10 +25,12 @@ mod glm45;
 mod hy;
 mod kimi;
 mod minimax_m3;
+mod mistral;
 mod qwen3;
 mod seed_oss;
 mod step3p5;
 
+use auto_impl::auto_impl;
 use thiserror::Error;
 use vllm_tokenizer::{DecodedText, DynTokenizer};
 use xgrammar_structural_tag::format::Format;
@@ -45,6 +47,7 @@ pub use self::glm45::Glm45ReasoningParser;
 pub(crate) use self::hy::HyReasoningParser;
 pub use self::kimi::KimiReasoningParser;
 pub use self::minimax_m3::MiniMaxM3ReasoningParser;
+pub use self::mistral::MistralReasoningParser;
 pub use self::qwen3::Qwen3ReasoningParser;
 pub use self::seed_oss::SeedOssReasoningParser;
 pub use self::step3p5::Step3p5ReasoningParser;
@@ -118,14 +121,23 @@ impl ReasoningDelta {
     }
 }
 
+/// Inputs for building one request's reasoning parser.
+///
+/// A registry builds each registered parser from this, once per request
+/// stream, with the `create` function it was registered with: by
+/// convention the parser type's inherent
+/// `create(ctx) -> Result<Box<dyn ReasoningParser>>`.
+/// [`ReasoningParser`] has only the per-stream methods, so internal
+/// components need not be constructible from a context.
+pub struct ReasoningParserContext {
+    /// The model's tokenizer.
+    pub tokenizer: DynTokenizer,
+}
+
 /// Incremental parser that splits decoded text deltas into reasoning and
 /// content.
+#[auto_impl(Box)]
 pub trait ReasoningParser: Send {
-    /// Construct a boxed parser instance for one request stream.
-    fn create(tokenizer: DynTokenizer) -> Result<Box<dyn ReasoningParser>>
-    where
-        Self: Sized + 'static;
-
     /// Initialize parser state from prompt token IDs before output deltas
     /// arrive.
     fn initialize(&mut self, _prompt_token_ids: &[u32]) -> Result<()> {
@@ -165,10 +177,6 @@ pub enum ReasoningError {
     Tokenizer(#[from] vllm_tokenizer::TokenizerError),
     #[error("tokenizer is missing reasoning delimiter token `{token}`")]
     MissingToken { token: String },
-    #[error(
-        "`{name}` only provides a unified parser; the same reasoning parser and tool parser should be specified together"
-    )]
-    DummyUnifiedParser { name: String },
 }
 
 #[cfg(test)]
