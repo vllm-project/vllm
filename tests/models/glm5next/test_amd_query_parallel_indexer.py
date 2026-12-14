@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""ShardQ pool-id all-gather restores token order across TP ranks."""
+"""Query-parallel indexer: the pool-id all-gather restores token order."""
 
 import numpy as np
 import pytest
@@ -107,7 +107,7 @@ def _selection_round_trip(rank, world, port, num_pools):
 
 @pytest.mark.distributed(num_gpus=2)
 @pytest.mark.parametrize("num_pools", [32767, 32768])
-def test_shardq_selection_matches_unsharded(num_pools):
+def test_query_parallel_selection_matches_unsharded(num_pools):
     """Scoring only a rank's own tokens and gathering selects the same pools."""
     world = 2
     if torch.accelerator.device_count() < world:
@@ -130,7 +130,7 @@ def _shared_split_round_trip(rank, world, port, num_spec):
         SpeculativeConfig,
     )
     from vllm.forward_context import set_forward_context
-    from vllm.models.glm5next.amd.sparse_indexer import _SHARDQ_MIN_SEQ_LEN
+    from vllm.models.glm5next.amd.sparse_indexer import _QUERY_PARALLEL_MIN_SEQ_LEN
     from vllm.models.glm5next.common.attention import Indexer
     from vllm.models.glm5next.common.model import get_sparse_topk_buffer_width
     from vllm.utils.torch_utils import set_default_torch_dtype
@@ -218,8 +218,8 @@ def _shared_split_round_trip(rank, world, port, num_spec):
             indexer.process_weights_after_loading()
             indexers.append(indexer)
         ops = [indexer.indexer_op for indexer in indexers]
-        assert ops[0].enable_shardq()
-        assert ops[1].enable_shardq(scores_split=False)
+        assert ops[0].enable_query_parallel()
+        assert ops[1].enable_query_parallel(scores_split=False)
 
         # The same random keys on every rank, written per pool state.
         per_block = block_size // KPOOL
@@ -295,7 +295,7 @@ def _shared_split_round_trip(rank, world, port, num_spec):
                 make_common([(s - 96, 96)], block_table[-1:], common.slot_mapping[:96]),
             ).prefill.shardq_split
             is not None
-            for s in (_SHARDQ_MIN_SEQ_LEN - 1, _SHARDQ_MIN_SEQ_LEN)
+            for s in (_QUERY_PARALLEL_MIN_SEQ_LEN - 1, _QUERY_PARALLEL_MIN_SEQ_LEN)
         ]
         assert at_floor == [False, True]
 

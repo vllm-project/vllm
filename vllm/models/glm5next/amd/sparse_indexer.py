@@ -47,7 +47,7 @@ from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
     _decode_logits_workspace,
     _max_decode_logits_rows,
     exchange_shardq_topk,
-    indexer_shardq_enabled,
+    query_parallel_indexer_enabled,
     reserve_shardq_exchange,
     shardq_q_is_compact,
 )
@@ -56,7 +56,7 @@ from vllm.v1.worker.workspace import current_workspace_manager
 logger = init_logger(__name__)
 
 # Below this the exchange costs more than the split saves.
-_SHARDQ_MIN_SEQ_LEN = 16384
+_QUERY_PARALLEL_MIN_SEQ_LEN = 16384
 
 _GFX950_KPOOL_AITER_MAX_POOLS = 256 * 1024  # (1M ctx)
 _GFX950_KPOOL_AITER_MIN_POOLS = 16 * 1024
@@ -224,8 +224,8 @@ def sparse_attn_indexer_kpool(
         _ = torch.empty(
             prefill_cap_elems, dtype=torch.uint8, device=hidden_states.device
         )
-        # The pool ids exchanged under ShardQ: this rank's rows, then every
-        # rank's.
+        # The pool ids a query-parallel indexer exchanges: this rank's rows,
+        # then every rank's.
         pool_ids = topk_indices_buffer[:, : topk_tokens // index_kpool]
         reserve_shardq_exchange(k_cache_prefix, pool_ids, pool_ids)
 
@@ -432,8 +432,8 @@ def sparse_attn_indexer_kpool(
 
             # kpool: logits are pool-granular (compress_ratio == index_kpool),
             # so topk selects pools. We pick topk_tokens // kpool pools then
-            # expand each pool back to its kpool constituent tokens, under
-            # ShardQ only after the gather below.
+            # expand each pool back to its kpool constituent tokens; a
+            # query-parallel indexer expands only after the gather below.
             if pool_buf is not None:
                 topk_dst = pool_buf[chunk.token_start : chunk.token_end]
             elif index_kpool > 1:
@@ -835,7 +835,7 @@ class SparseAttnIndexerKpool(CustomOp):
                     head_dim=head_dim,
                 )
 
-    def enable_shardq(self, scores_split: bool = True) -> bool:
+    def enable_query_parallel(self, scores_split: bool = True) -> bool:
         """Gather this rank's ShardQ top-k rows back into token order, leaving
         attention head-sharded; with `scores_split`, also split this layer's
         prefill. A layer that only reads a split, like MTP, still gathers."""
@@ -844,7 +844,7 @@ class SparseAttnIndexerKpool(CustomOp):
             cfg is None
             or self.index_kpool <= 1
             or cfg.attention_config.hisparse_config is not None
-            or not indexer_shardq_enabled(cfg)
+            or not query_parallel_indexer_enabled(cfg)
         ):
             return False
         self.k_cache.gather_shardq_topk = True
@@ -854,11 +854,11 @@ class SparseAttnIndexerKpool(CustomOp):
         if not scores_split:
             return True
         self.k_cache.use_shardq = True
-        self.k_cache.shardq_min_seq_len = _SHARDQ_MIN_SEQ_LEN
+        self.k_cache.query_parallel_min_seq_len = _QUERY_PARALLEL_MIN_SEQ_LEN
         logger.info_once(
-            "Sharding kpool indexer prefill across TP ranks by token for "
+            "Running the kpool indexer query-parallel across TP ranks for "
             "contexts of >= %d tokens (sparse_mla_shard_q).",
-            _SHARDQ_MIN_SEQ_LEN,
+            _QUERY_PARALLEL_MIN_SEQ_LEN,
         )
         return True
 
