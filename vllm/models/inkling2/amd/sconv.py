@@ -143,10 +143,7 @@ class Inkling2ConvStateManager(DFlashSlidingWindowManager):
         apply_admission_cap: bool = False,
         prefill_end: int = 0,
     ) -> int:
-        start = len(self.req_to_blocks.get(request_id, ()))
-        if request_id not in self.num_cached_block:
-            start += len(new_computed_blocks)
-        return super().get_num_blocks_to_allocate(
+        num_blocks = super().get_num_blocks_to_allocate(
             request_id,
             num_tokens,
             new_computed_blocks,
@@ -155,10 +152,41 @@ class Inkling2ConvStateManager(DFlashSlidingWindowManager):
             num_tokens_main_model,
             apply_admission_cap,
             prefill_end,
-        ) + len(
-            self._null_junction_blocks(
-                request_id, start, num_tokens, num_tokens_main_model
+        )
+        start = len(self.req_to_blocks.get(request_id, ()))
+        if request_id not in self.num_cached_block:
+            start += len(new_computed_blocks)
+            # The window below an external load's end, backed with the load.
+            skipped = self.get_num_skipped_tokens(total_computed_tokens)
+            load_tail = range(
+                max(start, skipped // self.block_size),
+                min(
+                    cdiv(total_computed_tokens, self.block_size),
+                    self._num_unbacked_leading_blocks(num_tokens_main_model),
+                ),
             )
+            num_blocks += len(load_tail)
+        junction = self._null_junction_blocks(
+            request_id, start, num_tokens, num_tokens_main_model
+        )
+        return num_blocks + len(junction)
+
+    def allocate_external_computed_blocks(
+        self,
+        request_id: str,
+        num_local_computed_tokens: int,
+        num_external_computed_tokens: int,
+        record_for_zeroing: bool = True,
+        num_tokens_main_model: int = 0,
+    ) -> None:
+        # The step's first token reads the conv state just before the load's
+        # end, so back (and load) the tail there, not below the step's end.
+        super().allocate_external_computed_blocks(
+            request_id,
+            num_local_computed_tokens,
+            num_external_computed_tokens,
+            record_for_zeroing,
+            num_local_computed_tokens + num_external_computed_tokens,
         )
 
     def allocate_new_blocks(
