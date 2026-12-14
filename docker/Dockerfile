@@ -876,13 +876,17 @@ RUN --mount=type=cache,target=/opt/uv/cache \
     fi
 
 # 2. FlashInfer with its precompiled kernels for all GPU architectures (the
-# default). Reruns only when the flashinfer-python pin changes.
+# default). Keep the installed torch and CUDA bindings: resolving FlashInfer
+# alone can replace the CUDA 13 torch wheel with a CUDA 12 build.
 # `vllm download-kernels` wraps this command but vLLM is only installed in later
 # stages, and running it there would rebuild this large layer for every wheel.
 COPY --from=requirement-pins /pins/flashinfer.txt /tmp/pins/flashinfer.txt
 RUN --mount=type=cache,target=/opt/uv/cache \
     --mount=type=cache,target=/opt/pip/cache \
-    uv pip install --system \
+    uv pip freeze --system > /tmp/pins/installed.txt \
+    && grep -E '^(torch|cuda-bindings)==' /tmp/pins/installed.txt > /tmp/pins/constraints.txt \
+    && grep -q '^torch==' /tmp/pins/constraints.txt \
+    && uv pip install --system -c /tmp/pins/constraints.txt \
         -r /tmp/pins/flashinfer.txt \
         --index-url https://pypi.org/simple \
         --extra-index-url ${PYTORCH_CUDA_INDEX_BASE_URL}/cu$(echo $CUDA_VERSION | cut -d. -f1,2 | tr -d '.') \
