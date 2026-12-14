@@ -1,0 +1,148 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Connector-agnostic checksums of KV cache blocks.
+
+One checksum covers one logical block in one KV cache group. For attention,
+a *slice* holds one KV head's keys and values for the block's valid tokens
+in one layer. The checksum combines all slices in the group. For example,
+8 layers with 4 KV heads each contribute 32 slices per block. Shared caches
+count once and drafter layers are excluded.
+
+For one layer and head, split each token's KV into 8-byte *pieces*.
+`pieces_per_token` is the size of that KV in bytes divided by 8. For
+example, if K and V each have 8 BF16 elements (2 bytes each), they occupy
+`(8 + 8) * 2 = 32` bytes, or 4 pieces.
+
+- `token_id` counts tokens from zero at the start of the request, regardless
+  of block boundaries. It is independent of the token's vocabulary ID.
+- `piece_id` counts pieces from zero within each token's KV. Piece 0 covers
+  bytes 0–7, piece 1 covers bytes 8–15, and so on.
+
+Start `checksum` at zero for each block. Read each piece in every slice as
+an unsigned little-endian integer `value` and add its weighted contribution.
+
+```python
+position = token_id * pieces_per_token + piece_id
+slice_id = layer * MAX_KV_HEADS_PER_LAYER + head
+checksum += value * (2 * position + 1) * (2 * slice_id + 1)
+checksum %= 2**64
+```
+
+In the example, bytes 16–23 of the 17th token have `token_id = 16` and
+`piece_id = 2`, so their position is `16 * 4 + 2 = 66`.
+
+`layer` is the number in the layer name. `head` is global across TP ranks.
+`MAX_KV_HEADS_PER_LAYER` reserves a separate range of slice IDs for each
+layer so every `(layer, head)` pair has a unique ID.
+If a layer has several caches (e.g. attention and indexer), number their
+heads consecutively in layer name order.
+
+Both weights are odd, so changing any single piece changes the checksum.
+The weights help detect swaps, but changes to multiple pieces can cancel.
+
+Since positions carry across block boundaries, the checksums of two adjacent
+16-token blocks sum to the checksum of one 32-token block covering the same
+tokens. Global slice IDs let the scheduler sum partial checksums across TP
+ranks and PP stages even when the producer and consumer use different
+sharding or KV cache layouts.
+
+Replicated KV (MLA, or GQA with more TP ranks than KV heads) is tracked per
+replica: a partial checksum is keyed by `(replicas, replica_index)` of the
+layers it covers, so each consumer replica can be checked on its own.
+
+Mamba state is not per token: a group's block is the request's state slot, at
+position 0. Each global head of each of a layer's `MambaSpec.components` is one
+slice, with unsigned 2- or 4-byte elements as pieces. A state that the layer
+does not declare how to split counts as one head per TP shard, so only equal TP
+sizes can compare it.
+"""
+
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
+
+import numpy as np
+
+from vllm.platforms import current_platform
+from vllm.triton_utils import HAS_TRITON
+
+if TYPE_CHECKING:
+    from vllm.config import VllmConfig
+
+MAX_KV_HEADS_PER_LAYER = 1 << 16
+"""The stride between layers' slice IDs (`H` in the slice factor).
+Groups with more KV heads per layer are skipped."""
+
+ReplicaKey = tuple[int, int]
+"""`(replicas, replica_index)` of the layers a partial checksum covers."""
+
+
+@dataclass
+class KVChecksumBlocks:
+    """The blocks of one request to checksum."""
+
+    # Tokens whose KV the blocks hold; slots of the last block at or past this
+    # count are not checksummed.
+    num_tokens: int
+    # Per KV cache group id, the position of the first block and the ids of the
+    # blocks at consecutive positions from there.
+    groups: dict[int, tuple[int, list[int]]]
+
+
+@dataclass
+class KVChecksumScheduled:
+    """The requests to checksum, by request id, set by the scheduler each step."""
+
+    # Scheduled to be checksummed after this step's forward, when their KV is final.
+    reqs_to_send: dict[str, KVChecksumBlocks] = field(default_factory=dict)
+    # Scheduled to be checksummed once the KV load admitted this step finishes.
+    reqs_to_recv: dict[str, KVChecksumBlocks] = field(default_factory=dict)
+
+
+@dataclass
+class KVChecksumGroup:
+    """One worker's partial checksums of one request's blocks in one group."""
+
+    # Position of the first row.
+    start: int
+    # The replica key of each column.
+    replica_keys: list[ReplicaKey]
+    # ``(num_positions, len(replica_keys))`` uint64 partial checksums.
+    values: np.ndarray
+
+
+@dataclass
+class KVChecksumRecord:
+    """One worker's checksums for one step."""
+
+    pp_rank: int
+    tp_rank: int
+    # Partial checksums per request and group. Every request the worker
+    # processed this step has an entry, empty if none of its groups is here.
+    checksums: dict[str, dict[int, KVChecksumGroup]]
+    # Groups with layers on this worker that it cannot checksum.
+    skipped_groups: frozenset[int]
+    # Per transfer group, the sum of a hash (name, type, dtype) of each of this
+    # worker's layers in it. Summed over PP stages it identifies the group's layers.
+    fingerprints: dict[int, int]
+    # Producer checksums of loads received in connectors' own messages, per
+    # request; reported by the first worker only, as every worker receives them.
+    received: dict[str, bytes] = field(default_factory=dict)
+
+
+def num_valid_tokens(position: int, block_size: int, num_tokens: int) -> int:
+    """How many of the first `num_tokens` tokens block `position` holds."""
+    return min(block_size, max(0, num_tokens - position * block_size))
+
+
+def kv_checksum_platform_supported() -> bool:
+    """Whether this platform can run the KV checksum kernel."""
+    return HAS_TRITON and (
+        current_platform.is_cuda_alike() or current_platform.is_xpu()
+    )
+
+
+def kv_checksum_enabled(vllm_config: "VllmConfig") -> bool:
+    """Whether KV checksums are enabled; `VllmConfig` rejects setups that do
+    not support them."""
+    kv_transfer_config = vllm_config.kv_transfer_config
+    return kv_transfer_config is not None and kv_transfer_config.enable_kv_checksum

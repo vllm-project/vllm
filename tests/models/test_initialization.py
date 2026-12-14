@@ -17,9 +17,8 @@ from vllm.utils.mem_constants import GiB_bytes
 from vllm.v1.attention.backends.utils import resolve_kv_cache_layout
 from vllm.v1.core.kv_cache_planning import (
     get_global_kv_cache_groups,
-    get_kv_cache_configs,
+    plan_kv_cache,
 )
-from vllm.v1.core.kv_cache_utils import generate_scheduler_kv_cache_config
 from vllm.v1.engine.core import EngineCore as V1EngineCore
 
 from ..utils import (
@@ -137,13 +136,12 @@ def can_initialize(
         self.model_executor.set_kv_cache_layout(
             layout.name, vllm_config.parallel_config.cp_kv_cache_interleave_size
         )
-        kv_cache_configs = get_kv_cache_configs(
+        scheduler_kv_cache_config, _ = plan_kv_cache(
             vllm_config,
             layer_configs,
             [10 * GiB_bytes],
             global_kv_cache_groups,
         )
-        scheduler_kv_cache_config = generate_scheduler_kv_cache_config(kv_cache_configs)
         vllm_config.cache_config.num_gpu_blocks = scheduler_kv_cache_config.num_blocks
         kv_cache_groups = scheduler_kv_cache_config.kv_cache_groups
         if kv_cache_groups:
@@ -225,18 +223,24 @@ def can_initialize(
 
     from vllm.platforms import current_platform
 
-    # Flash is CUDA-only; unsupported platforms must reject initialization.
-    initialization_result = (
-        pytest.raises(NotImplementedError, match="HYV4 Flash requires NVIDIA CUDA")
-        if model_arch
-        in (
-            "HYV4FlashForCausalLM",
-            "HYV4FlashVLForConditionalGeneration",
-            "HYV4DFlyModel",
-        )
-        and not current_platform.is_cuda()
-        else nullcontext()
-    )
+    # Flash runs on CUDA and on ROCm gfx950; other platforms must reject it.
+    initialization_result = nullcontext()
+    if model_arch in (
+        "HYV4FlashForCausalLM",
+        "HYV4FlashVLForConditionalGeneration",
+        "HYV4DFlyModel",
+    ):
+        if current_platform.is_rocm():
+            from vllm.platforms.rocm import on_gfx950
+
+            if not on_gfx950():
+                initialization_result = pytest.raises(
+                    NotImplementedError, match="gfx950"
+                )
+        elif not current_platform.is_cuda():
+            initialization_result = pytest.raises(
+                NotImplementedError, match="HYV4 Flash requires NVIDIA CUDA"
+            )
     with (
         patch.object(V1EngineCore, "_initialize_kv_caches", _initialize_kv_caches_v1),
         monkeypatch.context() as m,
