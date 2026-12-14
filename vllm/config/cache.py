@@ -65,6 +65,7 @@ CacheDType = Literal[
     "nvfp4",
     "nvfp4_4over6",
     "mxfp4_mla",
+    "octave3_mla",
 ]
 
 # Mutable mirror of the CacheDType Literal. Custom dtypes registered by
