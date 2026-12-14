@@ -27,11 +27,11 @@ class _InvalidBody(Exception):
 
 
 class RequestDecompressionMiddleware:
-    """Decode request bodies marked with ``Content-Encoding: zstd`` or ``br``.
+    """Decode request bodies marked with `Content-Encoding: zstd` or `br`.
 
     Both the compressed input and the decoded output are capped at
-    ``max_body_bytes`` so a small request cannot expand without bound.
-    Requests without a recognized ``Content-Encoding`` pass through unchanged.
+    `max_body_bytes` so a small request cannot expand without bound.
+    Requests with no `Content-Encoding` or with `identity` pass through unchanged.
     """
 
     def __init__(self, app, max_body_bytes: int | None = None):
@@ -150,7 +150,10 @@ class RequestDecompressionMiddleware:
         total = 0
         try:
             for start in range(0, len(compressed), _CHUNK_SIZE):
-                chunk = decompressor.process(compressed[start : start + _CHUNK_SIZE])
+                chunk = decompressor.process(
+                    compressed[start : start + _CHUNK_SIZE],
+                    output_buffer_limit=self.max_body_bytes + 1 - total,
+                )
                 total += len(chunk)
                 if total > self.max_body_bytes:
                     raise _BodyTooLarge

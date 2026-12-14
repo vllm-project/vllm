@@ -31,9 +31,7 @@ def make_client(max_body_bytes: int = 1024) -> TestClient:
             "content-length": request.headers.get("content-length"),
         }
 
-    app.add_middleware(
-        RequestDecompressionMiddleware, max_body_bytes=max_body_bytes
-    )
+    app.add_middleware(RequestDecompressionMiddleware, max_body_bytes=max_body_bytes)
     return TestClient(app)
 
 
@@ -107,15 +105,27 @@ def test_malformed_body_returns_400(encoding, payload):
     assert "Invalid" in response.json()["error"]["message"]
 
 
-def test_decompressed_body_over_limit_returns_413():
+@pytest.mark.parametrize("encoding", ["zstd", "br"])
+def test_decoded_body_size_limit(encoding):
     body = b"x" * 100
-    compressed = zstandard.ZstdCompressor().compress(body)
+    compressed = (
+        zstandard.ZstdCompressor().compress(body)
+        if encoding == "zstd"
+        else brotli.compress(body)
+    )
+    assert len(compressed) < len(body) - 1
+    headers = {"content-encoding": encoding}
 
-    response = make_client(max_body_bytes=10).post(
-        "/echo", content=compressed, headers={"content-encoding": "zstd"}
+    at_limit = make_client(max_body_bytes=len(body)).post(
+        "/echo", content=compressed, headers=headers
+    )
+    over_limit = make_client(max_body_bytes=len(body) - 1).post(
+        "/echo", content=compressed, headers=headers
     )
 
-    assert response.status_code == 413
+    assert at_limit.status_code == 200
+    assert at_limit.json() == {"body": body.decode()}
+    assert over_limit.status_code == 413
 
 
 def test_compressed_body_over_limit_returns_413():
