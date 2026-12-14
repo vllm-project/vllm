@@ -201,21 +201,26 @@ class AgRsAll2AllManager(All2AllManagerBase):
         is_sequence_parallel: bool = False,
     ) -> Fp8ColumnCombine | None:
         """`combine_into_output` of `num_tokens` dispatched rows as an
-        `Fp8ColumnCombine`, or None where `moe_combine` would not use the FP8
-        combine (the ROCm AITER custom reduce-scatter aside)."""
-        if (
-            not envs.VLLM_MOE_AG_RS_FP8_COMBINE
-            or envs.VLLM_BATCH_INVARIANT
-            or num_tokens < envs.VLLM_MOE_AG_RS_FP8_COMBINE_MIN_TOKENS
-        ):
+        `Fp8ColumnCombine`, where `moe_combine` would take the FP8 combine
+        (`moe_combine_uses_fp8`) and `num_tokens` is at least
+        VLLM_ROCM_AITER_MOE_COMBINE_OVERLAP_MIN_TOKENS; otherwise None, and the
+        step takes `combine_into_output`."""
+        if num_tokens < envs.VLLM_ROCM_AITER_MOE_COMBINE_OVERLAP_MIN_TOKENS:
             return None
         dist_group = self._get_comm_group(is_sequence_parallel)
-        pynccl_comm = getattr(dist_group.device_communicator, "pynccl_comm", None)
-        if pynccl_comm is None or pynccl_comm.disabled:
+        device_communicator = dist_group.device_communicator
+        if device_communicator is None:
             return None
         sizes = self._get_sizes(num_tokens // dist_group.world_size, dist_group)
         assert sum(sizes) == num_tokens
         assert sizes[dist_group.rank_in_group] == output.shape[0]
+        combine_input = torch.empty(
+            (num_tokens, output.shape[1]), dtype=output.dtype, device="meta"
+        )
+        if not device_communicator.moe_combine_uses_fp8(combine_input, sizes):
+            return None
+        pynccl_comm = device_communicator.pynccl_comm
+        assert pynccl_comm is not None and not pynccl_comm.disabled
         return Fp8ColumnCombine(pynccl_comm, sizes, output, num_blocks)
 
     def destroy(self):

@@ -48,6 +48,7 @@ pytestmark = pytest.mark.skipif(
 # parallelism (intermediate size per rank), a shape AITER tunes.
 NUM_EXPERTS, TOPK, HIDDEN, INTERMEDIATE = 384, 6, 5120, 1152
 FP8_MIN_TOKENS = 256
+OVERLAP_MIN_TOKENS = 512
 PARTS_ENV = "VLLM_ROCM_AITER_MOE_COMBINE_OVERLAP_PARTS"
 
 
@@ -350,6 +351,70 @@ def test_modular_kernel_hands_combine_to_column_block_experts(num_blocks, has_co
         assert torch.equal(out, gathered[:3])
 
 
+def _communicator(aiter_rs: bool | None):
+    """A `CudaCommunicator` of rank 0 of two, whose ROCm AITER custom
+    reduce-scatter accepts (True) or declines (False) every input, or which
+    has none (None)."""
+    from vllm.distributed.device_communicators.cuda_communicator import (
+        CudaCommunicator,
+    )
+
+    communicator = object.__new__(CudaCommunicator)
+    communicator.use_aiter_ag_rs = aiter_rs is not None
+    communicator.aiter_ar_comm = (
+        None
+        if aiter_rs is None
+        else SimpleNamespace(disabled=False, should_custom_rs=lambda *_: aiter_rs)
+    )
+    communicator.pynccl_comm = SimpleNamespace(rank=0, world_size=2, disabled=False)
+    return communicator
+
+
+@pytest.mark.parametrize("aiter_rs", [None, False, True])
+@pytest.mark.parametrize(
+    "sizes", [[100, 100], [300, 200], [300, 300], [600, 600], [700, 500]]
+)
+def test_column_combine_where_moe_combine_takes_fp8(monkeypatch, aiter_rs, sizes):
+    """`moe_combine` and the column combine decide alike: no FP8 below the FP8
+    combine's threshold or where the ROCm AITER custom reduce-scatter accepts
+    the step (here: a FULL CUDA graph of a uniform batch with equal rows per
+    rank), and no column combine below the overlap threshold either."""
+    from vllm.config.compilation import CUDAGraphMode
+    from vllm.distributed.device_communicators.all2all import AgRsAll2AllManager
+
+    monkeypatch.setenv("VLLM_MOE_AG_RS_FP8_COMBINE", "1")
+    monkeypatch.setenv("VLLM_MOE_AG_RS_FP8_COMBINE_MIN_TOKENS", str(FP8_MIN_TOKENS))
+    monkeypatch.setenv(
+        "VLLM_ROCM_AITER_MOE_COMBINE_OVERLAP_MIN_TOKENS", str(OVERLAP_MIN_TOKENS)
+    )
+    monkeypatch.setattr(
+        "vllm.forward_context.get_forward_context",
+        lambda: SimpleNamespace(
+            cudagraph_runtime_mode=CUDAGraphMode.FULL,
+            batch_descriptor=SimpleNamespace(uniform=True),
+        ),
+    )
+    communicator = _communicator(aiter_rs)
+    rows = sum(sizes)
+    aiter_takes_it = bool(aiter_rs) and sizes[0] == sizes[1]
+    fp8 = rows >= FP8_MIN_TOKENS and not aiter_takes_it
+
+    decided: list[bool] = []
+    communicator._reduce_scatterv = lambda *args, fp8: decided.append(fp8)
+    communicator.moe_combine(torch.empty(rows, HIDDEN, dtype=torch.bfloat16), sizes)
+    assert decided == [fp8]
+
+    manager = object.__new__(AgRsAll2AllManager)
+    group = SimpleNamespace(
+        world_size=2, rank_in_group=0, device_communicator=communicator
+    )
+    manager._get_comm_group = lambda is_sequence_parallel: group
+    manager._get_sizes = lambda num_local_tokens, comm_group: sizes
+    output = torch.empty(sizes[0], HIDDEN, dtype=torch.bfloat16)
+    column_combine = manager.fp8_column_combine(output, rows, 2)
+    assert (column_combine is not None) == (fp8 and rows >= OVERLAP_MIN_TOKENS)
+
+
 def _contributions(sizes: list[int], rank: int, device) -> torch.Tensor:
     """This rank's expert outputs for all tokens, with per-row magnitudes
     spanning four orders of magnitude (the same draws on every rank)."""
@@ -413,6 +478,9 @@ def _combine_blocks(manager, output, blocks, stream) -> None:
 def _column_combine_worker(rank: int, dp_port: int, cases: list[list[int]]):
     os.environ["VLLM_MOE_AG_RS_FP8_COMBINE"] = "1"
     os.environ["VLLM_MOE_AG_RS_FP8_COMBINE_MIN_TOKENS"] = str(FP8_MIN_TOKENS)
+    os.environ["VLLM_ROCM_AITER_MOE_COMBINE_OVERLAP_MIN_TOKENS"] = str(
+        OVERLAP_MIN_TOKENS
+    )
     from vllm.distributed import get_dp_group, get_ep_group
 
     with _dp2(rank, dp_port) as metadata:
@@ -425,40 +493,39 @@ def _column_combine_worker(rank: int, dp_port: int, cases: list[list[int]]):
             rows = sum(sizes)
             x = _contributions(sizes, rank, device)
             output = x.new_empty((sizes[rank], HIDDEN))
-            if rows < FP8_MIN_TOKENS:
+            if rows < OVERLAP_MIN_TOKENS:
                 assert manager.fp8_column_combine(output, rows, 2) is None
                 continue
             fresh = x.flip(0)
             references = [fp8_combine(pynccl_comm, t, sizes) for t in (x, fresh)]
             for num_blocks in (2, 4):
-                for stream in (None, side):
-                    # Block i holds columns i * width:(i + 1) * width of every
-                    # row, contiguously.
-                    blocks = x.view(rows, num_blocks, -1).transpose(0, 1).contiguous()
-                    _combine_blocks(manager, output, blocks, stream)
-                    torch.accelerator.synchronize()
-                    case = (sizes, num_blocks, stream is not None)
-                    assert torch.equal(output, references[0]), case
+                # Block i holds columns i * width:(i + 1) * width of every row,
+                # contiguously.
+                blocks = x.view(rows, num_blocks, -1).transpose(0, 1).contiguous()
+                _combine_blocks(manager, output, blocks, side)
+                torch.accelerator.synchronize()
+                case = (sizes, num_blocks)
+                assert torch.equal(output, references[0]), case
 
-                    graph = torch.cuda.CUDAGraph()
-                    with torch.cuda.graph(graph):
-                        _combine_blocks(manager, output, blocks, stream)
-                    blocks.copy_(fresh.view(rows, num_blocks, -1).transpose(0, 1))
-                    output.zero_()
-                    graph.replay()
-                    torch.accelerator.synchronize()
-                    assert torch.equal(output, references[1]), case
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph):
+                    _combine_blocks(manager, output, blocks, side)
+                blocks.copy_(fresh.view(rows, num_blocks, -1).transpose(0, 1))
+                output.zero_()
+                graph.replay()
+                torch.accelerator.synchronize()
+                assert torch.equal(output, references[1]), case
 
 
 @requires_two_gpus
 def test_column_combine_is_fp8_combine_on_two_ranks():
-    """Blocks combined one at a time, overlapped on a side stream or with one
-    exchange, give the bytes of `fp8_combine` of the whole expert output, in
-    eager mode and replayed from a CUDA graph; below the FP8 combine's token
-    threshold the manager declines."""
+    """Blocks combined one at a time on a side stream give the bytes of
+    `fp8_combine` of the whole expert output, in eager mode and replayed from a
+    CUDA graph; below the FP8 combine's or the overlap's token threshold the
+    manager declines."""
     from vllm.utils.network_utils import get_open_port
 
-    cases = [[96, 96], [100, 50], [0, 300], [5, 1100], [700, 645]]
+    cases = [[96, 96], [100, 300], [0, 600], [5, 1100], [700, 645]]
     torch.multiprocessing.spawn(
         _column_combine_worker, args=(get_open_port(), cases), nprocs=2
     )
@@ -600,9 +667,9 @@ def test_dp2_moe_within_fp8_combine_error():
     """On two real DP ranks, the MoE with GEMM2 by column blocks (eager and
     replayed from a CUDA graph) is the sum of the ranks' expert outputs within
     the FP8 combine's error, for a rank without tokens, below the FP8 combine's
-    threshold (no FP8), with one exchange (below 1024 tokens), and overlapped,
-    also with even sizes, where the stock combine would use AITER's custom
-    reduce-scatter."""
+    threshold (no FP8), below the overlap's (the stock FP8 combine) and
+    overlapped, also with even sizes, where the stock combine would use AITER's
+    custom reduce-scatter."""
     from vllm.utils.network_utils import get_open_port
 
     _skip_without_stage2_override()

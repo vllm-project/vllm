@@ -1448,9 +1448,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # DeepSeek-V4.1 a4w4 AITER MoE with data parallelism and no expert
     # parallelism, with VLLM_MOE_AG_RS_FP8_COMBINE=1: compute GEMM2 as this many
     # blocks of output columns (2 or 4; 0 = off) and FP8-combine each block
-    # while the next one is computed. Uses the FP8 combine also where the
-    # ROCm AITER custom reduce-scatter would run. Needs an AITER whose
-    # _fused_moe_impl takes _stage2_override.
+    # while the next one is computed. Applies to the steps that take the FP8
+    # combine, so not where the ROCm AITER custom reduce-scatter runs (see
+    # VLLM_MOE_AG_RS_FP8_COMBINE). Needs an AITER whose _fused_moe_impl takes
+    # _stage2_override.
     "VLLM_ROCM_AITER_MOE_COMBINE_OVERLAP_PARTS": lambda: int(
         env_with_choices(
             "VLLM_ROCM_AITER_MOE_COMBINE_OVERLAP_PARTS", "0", ["0", "2", "4"]
@@ -1458,8 +1459,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
         or 0
     ),
     # With VLLM_ROCM_AITER_MOE_COMBINE_OVERLAP_PARTS, overlap steps of at least
-    # this many tokens summed over the ranks; smaller steps combine all the
-    # blocks with one exchange.
+    # this many tokens summed over the ranks. Smaller steps, and steps that do
+    # not take the FP8 combine, compute GEMM2 by column blocks, copy the blocks
+    # back and take the stock combine.
     "VLLM_ROCM_AITER_MOE_COMBINE_OVERLAP_MIN_TOKENS": lambda: int(
         os.getenv("VLLM_ROCM_AITER_MOE_COMBINE_OVERLAP_MIN_TOKENS", "1024")
     ),

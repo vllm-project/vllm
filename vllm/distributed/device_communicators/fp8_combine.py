@@ -231,13 +231,12 @@ class Fp8ColumnCombine:
     the result and the bytes exchanged are those of `fp8_combine` of the whole
     tensor.
 
-    `add` with a stream combines the block on that stream right away,
-    overlapping the computation of the next block; that computation first waits
-    for the block to be quantized, so that the all-to-all is not held up behind
-    it. The stream shares the communicator of the current stream, which issues
-    no collectives until `finish`. `finish` combines the other blocks with one
-    all-to-all on the current stream, then has the current stream wait for the
-    overlapped blocks. CUDA graph capturable.
+    `add` combines the block on the given stream right away, overlapping the
+    computation of the next block; that computation first waits for the block
+    to be quantized, so that the all-to-all is not held up behind it. The
+    stream shares the communicator of the current stream, which issues no
+    collectives until `finish`. `finish` has the current stream wait for the
+    blocks. CUDA graph capturable.
     """
 
     def __init__(
@@ -253,7 +252,6 @@ class Fp8ColumnCombine:
         self.output = output
         self.width = output.shape[1] // num_blocks
         self._start = sum(sizes[: pynccl_comm.rank])
-        self._pending: list[tuple[int, torch.Tensor]] = []
         # Tensors read or written on `_stream`, kept until `finish` joins it.
         self._in_use: list[torch.Tensor] = []
         self._stream: torch.cuda.Stream | None = None
@@ -269,15 +267,7 @@ class Fp8ColumnCombine:
         output = self.output.narrow(1, index * self.width, self.width)
         dequant_sum(own, received, world_size, rank, output)
 
-    def add(
-        self,
-        index: int,
-        block: torch.Tensor,
-        stream: torch.cuda.Stream | None = None,
-    ) -> None:
-        if stream is None:
-            self._pending.append((index, block))
-            return
+    def add(self, index: int, block: torch.Tensor, stream: torch.cuda.Stream) -> None:
         compute = current_stream()
         stream.wait_stream(compute)
         with torch.cuda.stream(stream):
@@ -289,14 +279,6 @@ class Fp8ColumnCombine:
         self._stream = stream
 
     def finish(self) -> None:
-        if self._pending:
-            packed = [self._quantize(block) for _, block in self._pending]
-            self.pynccl_comm.group_start()
-            received = [exchange_rows(self.pynccl_comm, p, self.sizes) for p in packed]
-            self.pynccl_comm.group_end()
-            for (index, block), r in zip(self._pending, received):
-                self._dequant_sum(index, block, r)
-            self._pending.clear()
         if self._stream is not None:
             current_stream().wait_stream(self._stream)
             self._in_use.clear()

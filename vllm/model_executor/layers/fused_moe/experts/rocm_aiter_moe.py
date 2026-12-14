@@ -612,7 +612,7 @@ def _gemm2_in_column_blocks(
     """AITER `_stage2_override` for w2 and its scale rearranged into column
     blocks: GEMM2 one block of output columns at a time, each into its own
     contiguous [M, H / num_blocks] slice of AITER's output. Each block goes to
-    `combine` (overlapped on `stream`, if given) as soon as it is computed;
+    `combine`, which combines it on `stream` while the next block is computed;
     without `combine` the blocks are copied into `output` [M, H]. Returns
     `output`."""
     a2, w1, w2, sorted_ids, sorted_expert_ids, num_valid_ids, moe_out, topk = (
@@ -644,6 +644,7 @@ def _gemm2_in_column_blocks(
             **kwargs,
         )
         if combine is not None:
+            assert stream is not None
             combine.add(i, blocks[i], stream)
     if combine is None:
         output.view(num_rows, num_blocks, width).copy_(blocks.transpose(0, 1))
@@ -1206,13 +1207,12 @@ class AiterMxfp4Experts(AiterExperts):
     def _stage2_override(self, output: torch.Tensor) -> Callable | None:
         if not self.gemm2_column_blocks:
             return None
-        overlap = output.shape[0] >= envs.VLLM_ROCM_AITER_MOE_COMBINE_OVERLAP_MIN_TOKENS
         return partial(
             _gemm2_in_column_blocks,
             num_blocks=self.gemm2_column_blocks,
             output=output,
             combine=self.column_combine,
-            stream=self._overlap_stream if overlap else None,
+            stream=self._overlap_stream,
         )
 
 
