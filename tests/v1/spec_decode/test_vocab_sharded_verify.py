@@ -4,8 +4,8 @@
 
 The ranks of a tensor-parallel group are emulated on one device: each rank
 builds its records from its column slice of the full logits, and the
-all-gather is a concatenation. The gathered path is the sampler's temperature
-and top-k on the full rows, then `rejection_sample`. Both draw the same
+all-gather is a concatenation. The gathered path is the sampler's temperature,
+min_p, top-k and top-p on the full rows, then `rejection_sample`. Both draw the same
 uniforms and Gumbel noise, so for the same logits they agree trial by trial
 except where a log-sum-exp summed in another order flips a comparison.
 """
@@ -18,7 +18,9 @@ import torch
 
 from vllm.sampling_params import _MAX_TEMP
 from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p
+from vllm.v1.worker.gpu.metrics.logits import get_num_nans
 from vllm.v1.worker.gpu.sample.gumbel import apply_temperature
+from vllm.v1.worker.gpu.sample.min_p import apply_min_p
 from vllm.v1.worker.gpu.spec_decode import vocab_sharded_verify as vsv
 from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
 from vllm.v1.worker.gpu.spec_decode.rejection_sampler_utils import rejection_sample
@@ -31,12 +33,18 @@ NUM_SPEC = 7
 ROWS = NUM_SPEC + 1
 VOCAB = 20011
 
-# (temperature, top_k) per request.
+# (temperature, top_k[, top_p, min_p]) per request.
 BATCHES = {
     "temperature_top_k": ([1.0] * 8, [64] * 8),
     "mixed": (
         [1.0, 0.7, 0.0, 1.3, 1.0, 0.0, 0.5, 1.0],
         [64, 20, 64, 1, 128, 5, 64, 33],
+    ),
+    "top_p_min_p": (
+        [1.0, 0.7, 0.0, 1.3, 1.0, 2.0, 0.5, 1.0],
+        [64, 20, 64, 128, 128, 33, 64, 20],
+        [0.9, 0.95, 0.5, 1.0, 0.3, 0.8, 1.0, 0.6],
+        [0.0, 0.05, 0.1, 0.2, 0.0, 0.01, 0.3, 0.02],
     ),
     "greedy": ([0.0] * 6, [64] * 6),
     "one_request": ([1.0], [64]),
@@ -63,6 +71,8 @@ def _case(
     synthetic: bool,
     draft_vocab: int | None = VOCAB,
     draft_scale: float = 1.0,
+    top_ps: list[float] | None = None,
+    min_ps: list[float] | None = None,
 ) -> dict:
     num_reqs = len(temps)
     num_logits = num_reqs * ROWS
@@ -114,6 +124,8 @@ def _case(
         draft_temp=draft_temp,
         seeds=torch.randint(0, 2**62, (num_reqs,), generator=gen, device=DEVICE),
         top_k=torch.tensor(top_ks, dtype=torch.int32, device=DEVICE),
+        top_p=torch.tensor(top_ps or [1.0] * num_reqs, device=DEVICE),
+        min_p=torch.tensor(min_ps or [0.0] * num_reqs, device=DEVICE),
         draft_sampled=draft_sampled.view(-1),
         cu=torch.arange(num_reqs + 1, dtype=torch.int32, device=DEVICE) * ROWS,
         idx=idx,
@@ -131,12 +143,13 @@ def _case(
 def _gathered(c: dict) -> tuple[torch.Tensor, torch.Tensor]:
     logits = c["target"].clone()
     apply_temperature(logits, c["exp_idx"], c["temp"])
+    apply_min_p(logits, c["exp_idx"], c["min_p"])
     sampled_rows = c["temp"][c["exp_idx"].long()] != 0.0
     # The sampler applies top-k to sampled rows only.
     k = torch.where(sampled_rows, c["top_k"][c["exp_idx"].long()], logits.shape[-1]).to(
         torch.int32
     )
-    logits = apply_top_k_top_p(logits, k, None)
+    logits = apply_top_k_top_p(logits, k, c["top_p"][c["exp_idx"].long()])
     return rejection_sample(
         logits,
         c["cache"],
@@ -154,7 +167,14 @@ def _gathered(c: dict) -> tuple[torch.Tensor, torch.Tensor]:
     )
 
 
-def _sharded(c: dict, tp_size: int, max_top_k: int, padding: int = 64):
+def _sharded_records(
+    c: dict,
+    tp_size: int,
+    max_top_k: int,
+    padding: int = 64,
+    masked_token_ids: list[int] | None = None,
+) -> torch.Tensor:
+    """The ranks' records, rank-major as the all-gather returns them."""
     vocab = c["target"].shape[1]
     # The lm_head's local width: the padded vocabulary split evenly.
     width = -(-vocab // (tp_size * padding)) * padding
@@ -177,12 +197,22 @@ def _sharded(c: dict, tp_size: int, max_top_k: int, padding: int = 64):
                 c["temp"],
                 c["draft_temp"],
                 k,
+                masked_columns=(
+                    vsv.shard_columns(masked_token_ids, start, end - start, DEVICE)
+                    if masked_token_ids
+                    else None
+                ),
+                count_nans=True,
             )
         )
+    return torch.cat(records)
+
+
+def _sharded(c: dict, tp_size: int, max_top_k: int, **kwargs):
     return vsv.verify_from_records(
-        torch.cat(records),
+        _sharded_records(c, tp_size, max_top_k, **kwargs),
         tp_size,
-        k,
+        vsv.records_k(max_top_k),
         c["cache"] is not None,
         c["draft_sampled"],
         c["cu"],
@@ -194,6 +224,8 @@ def _sharded(c: dict, tp_size: int, max_top_k: int, padding: int = 64):
         c["draft_temp"],
         c["seeds"],
         c["top_k"],
+        c["top_p"],
+        c["min_p"],
         NUM_SPEC,
         c["rates"],
     )
@@ -206,7 +238,7 @@ def _same(sampled_g, num_g, sampled_s, num_s) -> bool:
     )
 
 
-@pytest.mark.parametrize("tp_size", [2, 4, 8])
+@pytest.mark.parametrize("tp_size", [2, 3, 4, 8])
 @pytest.mark.parametrize("batch", list(BATCHES))
 @pytest.mark.parametrize(("draft", "draft_scale"), DRAFT_SCALES)
 @pytest.mark.parametrize("synthetic", [False, True])
@@ -216,7 +248,7 @@ def test_matches_gathered_verification(
 ):
     """Accepted lengths and sampled tokens match the gathered path trial by
     trial, and their distribution matches across trials."""
-    temps, top_ks = BATCHES[batch]
+    temps, top_ks, *top_ps_min_ps = BATCHES[batch]
     max_top_k = max([k for k, t in zip(top_ks, temps) if t != 0.0] or [1])
     gen = torch.Generator(device=DEVICE)
     trials, agree = 40, 0
@@ -235,6 +267,7 @@ def test_matches_gathered_verification(
             synthetic,
             DRAFTS[draft],
             draft_scale,
+            *top_ps_min_ps,
         )
         sampled_g, num_g = _gathered(c)
         sampled_s, num_s = _sharded(c, tp_size, max_top_k)
@@ -283,7 +316,16 @@ def test_rows_with_many_equal_logits(tp_size):
     agree = 0
     for trial in range(10):
         gen.manual_seed(trial)
-        c = _case(gen, VOCAB, [1.0, 0.0, 1.0], [64, 64, 7], 0.3, False)
+        c = _case(
+            gen,
+            VOCAB,
+            [1.0, 0.0, 1.0, 1.0],
+            [64, 64, 7, 64],
+            0.3,
+            False,
+            top_ps=[1.0, 1.0, 1.0, 0.5],
+            min_ps=[0.0, 0.0, 0.0, 0.1],
+        )
         # Three distinct values per row: thousands of tokens tie at the max.
         c["target"] = torch.randint(
             0, 3, c["target"].shape, generator=gen, device=DEVICE
@@ -292,3 +334,34 @@ def test_rows_with_many_equal_logits(tp_size):
         sampled_s, num_s = _sharded(c, tp_size, 64)
         agree += _same(sampled_g, num_g, sampled_s, num_s)
     assert agree >= 9
+
+
+@pytest.mark.parametrize("tp_size", [2, 3])
+def test_masked_tokens_and_nan_counts(tp_size):
+    """masked_token_ids (-inf before verification) match the gathered path,
+    and the records' NaN counts sum to the full rows' counts after masking."""
+    gen = torch.Generator(device=DEVICE)
+    agree, trials = 0, 10
+    for trial in range(trials):
+        gen.manual_seed(100 + trial)
+        c = _case(gen, VOCAB, [1.0, 0.0, 0.7, 1.0], [64, 64, 20, 5], 0.3, False)
+        # The rows' best tokens, so that masking them changes every row.
+        masked = sorted(set(c["target"].argmax(dim=-1)[::3].tolist()))
+        sampled_s, num_s = _sharded(c, tp_size, 64, masked_token_ids=masked)
+        c["target"][:, masked] = float("-inf")
+        sampled_g, num_g = _gathered(c)
+        agree += _same(sampled_g, num_g, sampled_s, num_s)
+    assert agree >= trials - 1, agree
+
+    # NaN logits, also in a masked column, which the gathered path masks
+    # before it counts.
+    nan_columns = torch.randint(0, VOCAB, (50,), generator=gen, device=DEVICE)
+    c["target"][1::2, nan_columns] = float("nan")
+    c["target"][::3, masked[0]] = float("nan")
+    gathered = _sharded_records(c, tp_size, 64, masked_token_ids=masked)
+    reference = c["target"].clone()
+    reference[:, masked] = float("-inf")
+    assert torch.equal(
+        vsv.num_nans_from_records(gathered, tp_size, vsv.records_k(64)),
+        get_num_nans(reference),
+    )

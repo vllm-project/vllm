@@ -607,6 +607,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                         self.vocab_size,
                         self.dtype,
                         self.device,
+                        self.model_config.masked_token_ids,
                     )
             self.prompt_logprobs_worker = PromptLogprobsWorker(
                 self.max_num_reqs,

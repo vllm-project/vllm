@@ -5,9 +5,9 @@
 Under tensor parallelism each rank's lm_head computes one contiguous shard of
 the vocabulary, and the default path all-gathers full logits rows before
 verification. When every request of a batch samples greedily or from at most
-`MAX_TOP_K` tokens (and nothing else edits its logits), the target
-distribution of a row is supported on at most k tokens, and verification only
-reads:
+`MAX_TOP_K` tokens (which min_p and top-p may narrow, and nothing else edits
+its logits), the target distribution of a row is supported on at most k
+tokens, and verification only reads:
 
   * the target's processed logits at those tokens (and their log-sum-exp),
   * the draft's logits at those tokens and at the drafted token, and
@@ -119,6 +119,8 @@ def _shard_groupmax_kernel(
     gmax_ptr,
     # [num_logits, num_blocks, 2] (max, sum-exp) of the draft block
     dstat_ptr,
+    # [num_logits] NaN logits of the row's columns (COUNT_NANS), zeroed
+    nans_ptr,
     # [num_logits, >= vocab_local] this rank's logits columns
     logits_ptr,
     logits_stride,
@@ -140,6 +142,7 @@ def _shard_groupmax_kernel(
     BLOCK: tl.constexpr,
     GROUP: tl.constexpr,
     HAS_DRAFT_LOGITS: tl.constexpr,
+    COUNT_NANS: tl.constexpr,
 ):
     r = tl.program_id(0).to(tl.int64)
     b = tl.program_id(1)
@@ -151,6 +154,13 @@ def _shard_groupmax_kernel(
     NG: tl.constexpr = BLOCK // GROUP
     gmax = tl.max(tl.reshape(key, (NG, GROUP)), axis=1)
     tl.store(gmax_ptr + (r * num_blocks + b) * NG + tl.arange(0, NG), gmax)
+
+    if COUNT_NANS:
+        cols = b * BLOCK + tl.arange(0, BLOCK)
+        x = tl.load(
+            logits_ptr + r * logits_stride + cols, mask=cols < vocab_local, other=0.0
+        )
+        tl.atomic_add(nans_ptr + r, tl.sum((x != x).to(tl.int32), axis=0))
 
     if HAS_DRAFT_LOGITS:  # noqa: SIM102 (constexpr)
         if temp != 0.0 and not _is_bonus_logit(expanded_local_pos_ptr, r, num_logits):
@@ -234,6 +244,7 @@ def _shard_record_kernel(
     count_ptr,
     threshold_ptr,
     dstat_ptr,
+    nans_ptr,
     logits_ptr,
     logits_stride,
     draft_ptr,
@@ -317,6 +328,7 @@ def _shard_record_kernel(
     tl.store(rec + 3 * K + 1, dsum)
     tl.store(rec + 3 * K + 2, draft_at_token)
     tl.store(rec + 3 * K + 3, owner)
+    tl.store(rec + 3 * K + 4, tl.load(nans_ptr + r).to(tl.float32))
 
 
 @triton.jit
@@ -347,17 +359,22 @@ def _verify_rows_kernel(
     draft_temp_ptr,
     seed_ptr,
     top_k_ptr,
+    top_p_ptr,
+    min_p_ptr,
     num_logits,
     K: tl.constexpr,
     TP_SIZE: tl.constexpr,
+    # TP_SIZE rounded up to a power of 2 (tl.arange's sizes)
+    TP_PADDED: tl.constexpr,
     HAS_DRAFT_LOGITS: tl.constexpr,
 ):
     r = tl.program_id(0).to(tl.int64)
-    n = tl.arange(0, TP_SIZE * K)
+    n = tl.arange(0, TP_PADDED * K)
     shard = (n // K).to(tl.int64)
     j = n % K
     src = shard * num_logits + r
-    keys = tl.load(rec_u64_ptr + src * (rec_stride // 2) + j)
+    in_records = shard < TP_SIZE
+    keys = tl.load(rec_u64_ptr + src * (rec_stride // 2) + j, mask=in_records, other=0)
     req = tl.load(expanded_idx_mapping_ptr + r).to(tl.int64)
     temp = tl.load(temp_ptr + req).to(tl.float32)
     k = tl.load(top_k_ptr + req)
@@ -369,7 +386,26 @@ def _verify_rows_kernel(
     kept = (keys >= threshold) & (keys != 0)
     values = _key_value(keys)
     tokens = _key_token(keys)
-    tl.store(target_argmax_ptr + r, _key_token(tl.max(keys, axis=0)))
+    best = tl.max(keys, axis=0)
+    tl.store(target_argmax_ptr + r, _key_token(best))
+
+    if temp != 0.0:
+        # min_p (0: no bound), then top-p over the top-k, as the sampler
+        # applies them after the temperature.
+        min_p = tl.load(min_p_ptr + req).to(tl.float32)
+        min_value = _key_value(best) + tl.log(min_p)
+        kept &= values >= min_value
+        top_p = tl.load(top_p_ptr + req).to(tl.float32)
+        if top_p < 1.0:
+            # The smallest prefix of the kept tokens, best first, whose mass
+            # reaches top_p of theirs.
+            ranked = (srt >= threshold) & (srt != 0)
+            ranked &= _key_value(srt) >= min_value
+            weight = tl.where(ranked, tl.exp(_key_value(srt) - _key_value(best)), 0.0)
+            nucleus = ranked & (
+                tl.cumsum(weight, 0) - weight < top_p * tl.sum(weight, axis=0)
+            )
+            kept &= keys >= tl.min(tl.where(nucleus, srt, 0xFFFFFFFFFFFFFFFF), axis=0)
 
     vmax = tl.max(tl.where(kept, values, float("-inf")), axis=0)
     target_lse = vmax + tl.log(tl.sum(tl.where(kept, tl.exp(values - vmax), 0.0)))
@@ -380,7 +416,7 @@ def _verify_rows_kernel(
         u = murmur3_uniform32(seed, pos, tokens)
         noise = -tl.log(-_log1p_neg_stable(u))
     else:
-        noise = tl.zeros([TP_SIZE * K], dtype=tl.float32)
+        noise = tl.zeros([TP_PADDED * K], dtype=tl.float32)
     # Bonus token, or the row after a placeholder draft: the target itself.
     tl.store(target_sample_ptr + r, _argmax_token(values + noise, tokens, kept))
 
@@ -394,22 +430,26 @@ def _verify_rows_kernel(
         )
         tl.store(target_logprob_ptr + r, target_logprob)
         if HAS_DRAFT_LOGITS:
-            shards = tl.arange(0, TP_SIZE).to(tl.int64)
+            shards = tl.arange(0, TP_PADDED).to(tl.int64)
+            has_shard = shards < TP_SIZE
             rec_r = rec_f32_ptr + (shards * num_logits + r) * rec_stride
-            dmax = tl.load(rec_r + 3 * K)
-            dsum = tl.load(rec_r + 3 * K + 1)
+            dmax = tl.load(rec_r + 3 * K, mask=has_shard, other=float("-inf"))
+            dsum = tl.load(rec_r + 3 * K + 1, mask=has_shard, other=0.0)
             gmax = tl.max(dmax, axis=0)
             draft_lse = gmax + tl.log(tl.sum(dsum * tl.exp(dmax - gmax), axis=0))
-            owner = tl.load(rec_r + 3 * K + 3)
+            owner = tl.load(rec_r + 3 * K + 3, mask=has_shard, other=0.0)
             draft_at_token = tl.sum(
-                tl.where(owner > 0.0, tl.load(rec_r + 3 * K + 2), 0.0), axis=0
+                tl.where(owner > 0.0, tl.load(rec_r + 3 * K + 2, mask=has_shard), 0.0),
+                axis=0,
             )
             draft_temp = tl.load(draft_temp_ptr + req).to(tl.float32)
             tl.store(draft_logprob_ptr + r, draft_at_token / draft_temp - draft_lse)
 
             # The residual max(p - q, 0) this row resamples from if its draft
             # is rejected, in the rejection sampler's log form.
-            draft_values = tl.load(rec_f32_ptr + src * rec_stride + 2 * K + j)
+            draft_values = tl.load(
+                rec_f32_ptr + src * rec_stride + 2 * K + j, mask=in_records
+            )
             target_log_probs = values - target_lse
             draft_log_probs = draft_values / draft_temp - draft_lse
             ratio = tl.exp(draft_log_probs - target_log_probs)
@@ -510,8 +550,9 @@ def _verify_accept_kernel(
 
 
 def record_width(k: int) -> int:
-    """fp32 words per record: 2K key words, K draft values, 4 scalars."""
-    return 3 * k + 4
+    """fp32 words per record: 2K key words, K draft values, 4 scalars and the
+    NaN count, and a word that keeps the keys 8-byte aligned."""
+    return 3 * k + 6
 
 
 def records_k(max_top_k: int) -> int:
@@ -532,10 +573,16 @@ def shard_records(
     temperature: torch.Tensor,
     draft_temperature: torch.Tensor,
     k: int,
+    masked_columns: torch.Tensor | None = None,
+    count_nans: bool = False,
 ) -> torch.Tensor:
-    """This rank's [num_logits, record_width(k)] fp32 records."""
+    """This rank's [num_logits, record_width(k)] fp32 records. Sets the
+    `masked_columns` (local ids, see `shard_columns`) of `local_logits` to -inf
+    first, as the gathered path does `masked_token_ids`."""
     num_logits = local_logits.shape[0]
     device = local_logits.device
+    if masked_columns is not None:
+        local_logits.index_fill_(-1, masked_columns, float("-inf"))
     has_draft = draft_logits_cache is not None
     if draft_logits_cache is not None:
         draft = draft_logits_cache.values
@@ -548,9 +595,11 @@ def shard_records(
     num_groups = num_blocks * (SHARD_BLOCK // SHARD_GROUP)
     gmax = torch.empty(num_logits, num_groups, dtype=torch.uint64, device=device)
     dstat = torch.empty(num_logits, num_blocks, 2, dtype=torch.float32, device=device)
+    nans = torch.zeros(num_logits, dtype=torch.int32, device=device)
     _shard_groupmax_kernel[(num_logits, num_blocks)](
         gmax,
         dstat,
+        nans,
         local_logits,
         local_logits.stride(0),
         draft,
@@ -569,6 +618,7 @@ def shard_records(
         BLOCK=SHARD_BLOCK,
         GROUP=SHARD_GROUP,
         HAS_DRAFT_LOGITS=has_draft,
+        COUNT_NANS=count_nans,
     )
     threshold = torch.empty(num_logits, dtype=torch.uint64, device=device)
     count = torch.empty(num_logits, dtype=torch.int32, device=device)
@@ -604,6 +654,7 @@ def shard_records(
         count,
         threshold,
         dstat,
+        nans,
         local_logits,
         local_logits.stride(0),
         draft,
@@ -644,6 +695,8 @@ def verify_from_records(
     draft_temperature: torch.Tensor,
     seed: torch.Tensor,
     top_k: torch.Tensor,
+    top_p: torch.Tensor,
+    min_p: torch.Tensor,
     num_speculative_steps: int,
     synthetic_conditional_rates: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -676,9 +729,12 @@ def verify_from_records(
         draft_temperature,
         seed,
         top_k,
+        top_p,
+        min_p,
         num_logits,
         K=k,
         TP_SIZE=tp_size,
+        TP_PADDED=triton.next_power_of_2(tp_size),
         HAS_DRAFT_LOGITS=has_draft_logits,
     )
     sampled = draft_sampled.new_empty(
@@ -708,6 +764,24 @@ def verify_from_records(
     return sampled, num_sampled
 
 
+def num_nans_from_records(gathered: torch.Tensor, tp_size: int, k: int) -> torch.Tensor:
+    """[num_logits] int32 NaN logits per row, from records built with
+    `count_nans`."""
+    counts = gathered.view(tp_size, -1, record_width(k))[..., 3 * k + 4]
+    return counts.sum(dim=0).to(torch.int32)
+
+
+def shard_columns(
+    token_ids: list[int], vocab_start: int, vocab_local: int, device: torch.device
+) -> torch.Tensor:
+    """The local columns of the `token_ids` in this rank's vocabulary shard."""
+    return torch.tensor(
+        [t - vocab_start for t in token_ids if 0 <= t - vocab_start < vocab_local],
+        dtype=torch.int64,
+        device=device,
+    )
+
+
 def gather_draft_logits(
     cache: DraftLogitsCache, idx_mapping: torch.Tensor, num_steps: int
 ) -> None:
@@ -733,6 +807,8 @@ class VocabShardedVerifier:
         rejection_sampler: RejectionSampler,
         vocab_start: int,
         vocab_local: int,
+        # Local columns of the model's masked_token_ids (`shard_columns`).
+        masked_columns: torch.Tensor | None = None,
     ) -> None:
         self.tp_size = get_tp_group().world_size
         self.model = model
@@ -740,6 +816,7 @@ class VocabShardedVerifier:
         self.rejection_sampler = rejection_sampler
         self.vocab_start = vocab_start
         self.vocab_local = vocab_local
+        self.masked_columns = masked_columns
 
     @classmethod
     def create(
@@ -752,6 +829,7 @@ class VocabShardedVerifier:
         vocab_size: int,
         dtype: torch.dtype,
         device: torch.device,
+        masked_token_ids: list[int] | None = None,
     ) -> "VocabShardedVerifier | None":
         """The verifier, or None (with a warning) if the model cannot use it."""
         tp = get_tp_group()
@@ -782,7 +860,14 @@ class VocabShardedVerifier:
             start,
             end,
         )
-        verifier = cls(model, sampler, rejection_sampler, start, end - start)
+        masked_columns = (
+            shard_columns(masked_token_ids, start, end - start, device)
+            if masked_token_ids
+            else None
+        )
+        verifier = cls(
+            model, sampler, rejection_sampler, start, end - start, masked_columns
+        )
         draft_logits = getattr(speculator, "draft_logits", None)
         if draft_logits is not None:
             # A drafter may then write only these columns of its rows.
@@ -814,6 +899,7 @@ class VocabShardedVerifier:
             states.temperature.gpu,
             states.draft_temperature.gpu,
             k,
+            count_nans=self.sampler.compute_nans,
         )
         verify_from_records(
             record.repeat(self.tp_size, 1),
@@ -830,6 +916,8 @@ class VocabShardedVerifier:
             states.draft_temperature.gpu,
             states.seeds.gpu,
             states.top_k.gpu,
+            states.top_p.gpu,
+            states.min_p.gpu,
             self.rejection_sampler.num_speculative_steps,
             self.rejection_sampler.synthetic_conditional_rates,
         )
@@ -849,8 +937,6 @@ class VocabShardedVerifier:
             return "logprobs"
         if np.any(sampler.uses_logits_processors[idx]):
             return "logits processors"
-        if np.any(states.min_p.np[idx] != 0.0) or np.any(states.top_p.np[idx] != 1.0):
-            return "min_p or top_p"
         sampled = states.temperature.np[idx] != 0.0
         if np.any(states.top_k.np[idx][sampled] > MAX_TOP_K):
             return f"top-k off or above {MAX_TOP_K}"
@@ -905,9 +991,12 @@ class VocabShardedVerifier:
             states.temperature.gpu,
             states.draft_temperature.gpu,
             k,
+            masked_columns=self.masked_columns,
+            count_nans=self.sampler.compute_nans,
         )
+        gathered = tensor_model_parallel_all_gather(record, dim=0)
         sampled, num_sampled = verify_from_records(
-            tensor_model_parallel_all_gather(record, dim=0),
+            gathered,
             self.tp_size,
             k,
             draft_logits is not None,
@@ -921,6 +1010,8 @@ class VocabShardedVerifier:
             states.draft_temperature.gpu,
             states.seeds.gpu,
             states.top_k.gpu,
+            states.top_p.gpu,
+            states.min_p.gpu,
             self.rejection_sampler.num_speculative_steps,
             self.rejection_sampler.synthetic_conditional_rates,
         )
@@ -934,7 +1025,11 @@ class VocabShardedVerifier:
         return SamplerOutput(
             sampled_token_ids=sampled,
             logprobs_tensors=None,
-            num_nans=None,
+            num_nans=(
+                num_nans_from_records(gathered, self.tp_size, k)
+                if self.sampler.compute_nans
+                else None
+            ),
             num_sampled=num_sampled,
             num_rejected=num_rejected,
         )

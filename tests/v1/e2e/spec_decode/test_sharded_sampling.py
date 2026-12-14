@@ -238,23 +238,26 @@ def test_vocab_sharded_verification_equivalence(
     monkeypatch: pytest.MonkeyPatch, draft_sample_method: str
 ):
     """Vocab-sharded verification must match gathered verification for greedy
-    and top-k requests up to near-tie noise, and requests it does not cover
-    (repetition penalty, top-p, logprobs) must keep their gathered-path
-    outputs, also when they share steps with covered requests."""
+    and top-k requests (also with top-p and min_p) up to near-tie noise, and
+    requests it does not cover (repetition penalty, logprobs) must keep their
+    gathered-path outputs, also when they share steps with covered requests."""
     tp_size = 2
     _skip_if_insufficient_gpus_for_tp(tp_size)
     model_name = "Qwen/Qwen3-0.6B"
     test_prompts = get_test_prompts(mm_enabled=False, num_prompts=20)
     top_k = SamplingParams(temperature=1.0, top_k=20, seed=33, max_tokens=32)
-    top_p = SamplingParams(temperature=1.0, top_k=20, top_p=0.5, seed=33, max_tokens=32)
+    penalty = SamplingParams(
+        temperature=1.0, top_k=20, repetition_penalty=1.3, seed=33, max_tokens=32
+    )
     sampling = {
         "greedy": greedy_sampling(),
         "top_k": top_k,
-        "penalty": SamplingParams(
-            temperature=1.0, top_k=20, repetition_penalty=1.3, seed=33, max_tokens=32
+        "top_p_min_p": SamplingParams(
+            temperature=1.0, top_k=20, top_p=0.8, min_p=0.05, seed=33, max_tokens=32
         ),
+        "penalty": penalty,
         # Covered and uncovered requests in the same steps.
-        "mixed": [top_p if i % 2 else top_k for i in range(len(test_prompts))],
+        "mixed": [penalty if i % 2 else top_k for i in range(len(test_prompts))],
         "logprobs": SamplingParams(temperature=0, logprobs=5, max_tokens=16),
     }
 
@@ -311,11 +314,11 @@ def test_vocab_sharded_verification_equivalence(
 
     # The comparison is not vacuous: covered batches ran on the verifier, and
     # batches with an uncovered request fell back to the gathered path.
-    for name in ("greedy", "top_k"):
+    for name in ("greedy", "top_k", "top_p_min_p"):
         assert verifier_steps[name]["taken"] > 0, (name, verifier_steps)
     for name in ("penalty", "mixed", "logprobs"):
         assert verifier_steps[name]["skipped"] > 0, (name, verifier_steps)
-    for name in ("greedy", "top_k", "penalty", "mixed"):
+    for name in ("greedy", "top_k", "top_p_min_p", "penalty", "mixed"):
         divergent = [
             i
             for i, (r, o) in enumerate(zip(ref[name], out[name]))

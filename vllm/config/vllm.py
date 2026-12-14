@@ -3841,8 +3841,6 @@ class VllmConfig:
             "use_fp64_gumbel is set": model.use_fp64_gumbel,
             "enable_trace_replay is set": model.enable_trace_replay,
             "return_sampling_mask is set": model.return_sampling_mask,
-            "masked_token_ids is set": bool(model.masked_token_ids),
-            "VLLM_COMPUTE_NANS_IN_LOGITS is set": envs.VLLM_COMPUTE_NANS_IN_LOGITS,
         }
         if blockers := [reason for reason, blocked in checks.items() if blocked]:
             raise ValueError(

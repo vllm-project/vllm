@@ -731,10 +731,11 @@ class SpeculativeConfig:
     logits: each TP rank reduces its share of the vocabulary to its top
     candidates and draft-logit partials, and the ranks all-gather those
     instead. Applies to steps whose requests sample greedily or with top-k up
-    to 128 and use no other logits processing. Steps with a larger or no
-    top-k, min_p, top_p, penalties, logit bias, logprobs, structured output
-    or other logits processors use the gathered logits as usual. Needs a
-    target model that implements `compute_logits_local`."""
+    to 128 (with or without min_p and top_p) and use no other logits
+    processing. Steps with a larger or no top-k, penalties, logit bias,
+    logprobs, structured output or other logits processors use the gathered
+    logits as usual. Needs a target model that implements
+    `compute_logits_local`."""
 
     fly_window_size: int | None = Field(default=None, ge=1)
     """Number of subsequent native acceptance decisions checked by FLy.
