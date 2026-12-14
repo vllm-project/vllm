@@ -2915,9 +2915,9 @@ def _get_and_verify_max_len(
             # loading HF config
             rope_type = rp["rope_type"]
 
-            # YaRN variants leave max_position_embeddings already scaled, as
-            # Transformers' _compute_yarn_parameters assumes, so `factor` must
-            # not be applied to it again.
+            # YaRN variants and proportional RoPE leave max_position_embeddings
+            # already scaled, as Transformers assumes, so `factor` must not be
+            # applied to it again.
             if rope_type not in (
                 "su",
                 "longrope",
@@ -2925,6 +2925,7 @@ def _get_and_verify_max_len(
                 "yarn",
                 "deepseek_yarn",
                 "deepseek_llama_scaling",
+                "proportional",
             ):
                 # NOTE: rope_type == "default" does not define factor https://github.com/huggingface/transformers/blob/v4.45.2/src/transformers/modeling_rope_utils.py
                 # NOTE: This assumes all layer types have the same scaling factor.
