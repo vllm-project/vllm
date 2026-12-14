@@ -84,21 +84,23 @@ For example, Qwen3-Next-80B-A3B-Instruct-FP8 on one GPU with a bfloat16 KV cache
 
 ### Allocating blocks
 
-A request's step is counted before anything changes. Each group's manager says how many new blocks the group needs, and its block pool counts the free blocks of the slabs the group holds once the request's prefix-cache hits are held, plus the free slabs those hits reopen. A group needs at least `ceil(max(0, new blocks - free blocks) / blocks_per_slab)` free slabs, and the step needs these and the reopened slabs. If the free slabs cover the step, every group gets its blocks whatever order the groups allocate in; otherwise nothing changes. A step that must leave slabs to others, the admission watermark or slabs reserved for in-flight KV loads, must fit where its groups prefer to put the blocks: squeezing into slabs other requests hold would evict their cached blocks. A reservation for an in-flight KV load counts whole slabs, since the free blocks of held slabs serve every request of the group.
+A free slab can serve any group. A free block in a held slab can serve only its current group. The coordinator accounts for these two resources before claiming any blocks.
 
-The step then holds every hit and claims new blocks group by group. A group takes whole slabs beyond its minimum only from the spare slabs, those left after every group's minimum and the slabs admission keeps free. It prefers them over free blocks of held slabs only while room for the running requests' prefix-cached Mamba states to grow by a few tokens stays free.
+Each group counts the new blocks it needs and the holes that will remain after holding its prefix hits. Its minimum cost is the number of idle slabs the hits reopen plus `ceil(max(0, new blocks - holes) / blocks_per_slab)` fresh slabs. The coordinator adds in-flight KV reservations to the group's demand before rounding. When a step must leave room for a reservation or the admission watermark, an exclusive group may count only contiguous holes after its own last block.
 
-Within that budget, the block pool first tries the block right after the request's last block: if it is free and in the same slab, the request's blocks stay contiguous. After that, `--slab-sharing-preference` decides where the remaining blocks come from:
+The step can run if the pool covers the sum of the group costs and the watermark. The coordinator holds every hit before claiming any new slab, so no group can evict another group's hits.
 
-- `exclusive` (the default) prefers whole slabs, so that a slab is freed whole when its request finishes. It continues the request's own slab, evicting a cached block if needed, then takes free slabs while it prefers them, and only then uses free blocks in slabs that other requests of the group hold.
-- `shared` prefers individual blocks: it uses uncached free blocks in slabs the group holds before it takes a free slab.
+A group may take extra slabs to preserve cached blocks or to keep requests separate. For groups sharing a pool, the coordinator first sets aside the gap between each group's capacity for one request and the slabs it will already hold. For groups that take a whole slab per block and grow with the sequence, this allowance covers at least one slab per active request. These limits apply only to optional placements. For example, if full attention needs the last free slab, a sliding window with a hole in a held slab can still advance by filling that hole.
+
+The block pool tries to keep consecutive blocks of the request together. Then `--slab-sharing-preference` controls how it uses the available space.
+
+- `exclusive` (the default) continues the request's slab, evicting a cached successor if needed. It then prefers whole slabs so the request can release them together.
+- `shared` fills uncached holes before claiming slabs. When both choices would evict cached data, it chooses the older release.
 
 Packed groups always allocate in the `shared` order, so a new request's ring takes a free block of a slab another ring already uses.
 
 ![Allocation policy](../assets/design/hybrid_kv_cache_manager/allocation_policy-light.svg#only-light)
 ![Allocation policy](../assets/design/hybrid_kv_cache_manager/allocation_policy-dark.svg#only-dark)
-
-When either policy has to evict and the spare slabs allow, it compares a cached free block in a held slab with the next free slab, and evicts the one that was released first.
 
 ### Eviction
 
@@ -114,7 +116,7 @@ A prefix-cache hit on a block of a free slab takes the slab out of the free slab
 
 ### Admission
 
-Admission decides whether a waiting or preempted request starts now, and it sees only slab counts, never which blocks a step would take. While other requests are running, it keeps a watermark of free slabs for them, which includes headroom for their prefix-cached Mamba states to grow, and the step must fit beside it. With `scheduler_reserve_full_isl` (the default), the request must also fit a bound on the slabs of its full sequence, counted from the same free blocks and reopened slabs as the step.
+Admission decides whether a waiting or preempted request starts now, and it sees only slab counts, never which blocks a step would take. While other requests are running, it keeps a watermark of free slabs for them, which includes headroom for their prefix-cached Mamba states to grow, and the step must fit beside it. With `scheduler_reserve_full_isl` (the default), the request must also fit a bound on the slabs of its full sequence, counted from the same free blocks and reopened slabs as the step. The bound includes lookahead slots. Sliding windows count only resident blocks. Chunked Mamba prefill can hold the previous and next state simultaneously, along with a detached checkpoint when the chunk can contain one.
 
 ## Prefix caching
 

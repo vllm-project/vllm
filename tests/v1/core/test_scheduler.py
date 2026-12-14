@@ -63,6 +63,7 @@ from vllm.outputs import RequestError
 from vllm.pooling_params import PoolingParams
 from vllm.sampling_params import SamplingParams, StructuredOutputsParams
 from vllm.utils.hashing import sha256
+from vllm.utils.math_utils import cdiv
 from vllm.v1.core.encoder_cache_manager import EncoderCacheManager
 from vllm.v1.core.kv_cache_coordinator import HybridKVCacheCoordinator
 from vllm.v1.core.kv_cache_manager import KVCacheManager
@@ -114,6 +115,7 @@ from .utils import (
     create_scheduler,
     mock_kv,
     new_kv_cache_group,
+    new_kv_cache_layer,
     new_sliding_window_layer,
 )
 
@@ -2838,6 +2840,57 @@ def test_schedule_order(enable_chunked_prefill: bool):
         # and scheduling subsequent short requests in advance,
         # even though there is still token budgets remaining.
         assert len(scheduler_output1.scheduled_new_reqs) == 1
+
+
+@pytest.mark.parametrize("sharing", ["exclusive", "shared"])
+@pytest.mark.parametrize("enable_caching", [False, True])
+@pytest.mark.parametrize(("prompt", "mtp"), [(95, False), (79, False), (80, True)])
+def test_chunked_prefill_reuses_window_slab_to_finish(
+    sharing, enable_caching, prompt, mtp
+):
+    """A single request fits in six full-attention slabs and one SWA slab.
+    Crossing the window slab boundary must leave room for the final chunk."""
+    model = "Qwen/Qwen3-Next-80B-A3B-Instruct" if mtp else "facebook/opt-125m"
+    spec = None
+    if mtp:
+        spec = SpeculativeConfig(
+            method="mtp",
+            num_speculative_tokens=1,
+            target_model_config=ModelConfig(
+                model=model, max_model_len=96, skip_tokenizer_init=True
+            ),
+            target_parallel_config=ParallelConfig(),
+        )
+    scheduler = create_scheduler(
+        model=model,
+        speculative_config=spec,
+        skip_tokenizer_init=True,
+        max_num_seqs=1,
+        max_num_batched_tokens=16,
+        max_model_len=96,
+        num_blocks=8,  # Seven usable slabs.
+        enable_prefix_caching=enable_caching,
+        kv_cache_layer_config=new_sliding_window_layer(32, num_kv_heads=1),
+        blocks_per_slab=4,
+        mamba_layer_config=new_kv_cache_layer(num_kv_heads=4),
+        slab_sharing_preference=sharing,
+    )
+    max_tokens = 1 if mtp else 96 - prompt
+    (req,) = create_requests(num_requests=1, num_tokens=prompt, max_tokens=max_tokens)
+    scheduler.add_request(req)
+    for _ in range(cdiv(prompt, 16) + max_tokens - 1):
+        output = scheduler.schedule()
+        assert req.request_id in output.num_scheduled_tokens
+        scheduler.update_from_output(
+            output,
+            ModelRunnerOutput(
+                req_ids=[req.request_id],
+                sampled_token_ids=[
+                    [7] if req.num_computed_tokens >= req.num_tokens else []
+                ],
+            ),
+        )
+    assert req.is_finished() and req.num_preemptions == 0
 
 
 def test_preempt_during_execution():

@@ -1125,11 +1125,42 @@ def test_allocate_reuses_held_hit_slab(sharing, width):
     assert pool.get_num_free_blocks() == available and hit.ref_cnt == 0
 
     pool.touch(hits)
-    new, num_slabs = pool.allocate(width + 1, hit, available - 1, available - 1)
+    before = pool.slab_pool.get_num_free_slabs()
+    new = pool.get_new_blocks(width + 1, hit)
     # The hit's slab gives `width - 1` blocks; the rest take new slabs.
-    assert num_slabs == cdiv(2, width)
+    assert before - pool.slab_pool.get_num_free_slabs() == cdiv(2, width)
     assert hit not in new and all(block.ref_cnt == 1 for block in new)
     assert hit.ref_cnt == 2
+
+
+@pytest.mark.parametrize("sharing", ["exclusive", "shared"])
+@pytest.mark.parametrize("width", [1, 2, 3, 4])
+def test_slab_allocation_uses_the_minimum_for_every_hit_pattern(sharing, width):
+    """All subsets of one slab, including repeated and null hits."""
+    for mask in range(1, 1 << width):
+        pool = BlockPool(
+            4, True, 16, blocks_per_slab=width, slab_sharing_preference=sharing
+        )
+        source = pool.get_new_blocks(width)
+        pool.free_blocks(source)
+        held = [b for i, b in enumerate(source) if mask & (1 << i)]
+        hits = [*held, pool.null_block, held[0]]
+        pool.touch(hits)
+        holes = width - len(held)
+        before = pool.slab_pool.get_num_free_slabs()
+        for count in range(1, holes + before * width + 1):
+            limit = pool.slabs_to_cover(count)
+            blocks = pool.get_new_blocks(count, held[-1], max_new_slabs=limit)
+            assert len({b.block_id for b in blocks}) == count
+            assert all(b not in held for b in blocks)
+            assert before - pool.slab_pool.get_num_free_slabs() == cdiv(
+                max(0, count - holes), width
+            )
+            pool.free_blocks(blocks)
+            assert pool.num_held_slabs == 1
+        with pytest.raises(ValueError):
+            pool.get_new_blocks(holes + before * width + 1)
+        assert pool.get_num_free_blocks() == holes + before * width
 
 
 def test_exclusive_successor_stays_in_request_slab():

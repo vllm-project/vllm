@@ -571,18 +571,16 @@ class HiSparseCoordinator:
         if self.get_num_releasable_slabs(request_id) < shortfall:
             return False
         counts = [m.get_num_required_blocks(request_id) for m in self.hot_managers]
-        min_slabs = [
+        needed = [
             m.block_pool.slabs_to_cover(count)
             for m, count in zip(self.hot_managers, counts)
         ]
-        spare = self.gpu_pool.slab_pool.get_num_free_slabs() - sum(min_slabs)
-        if spare < 0:
+        if sum(needed) > self.gpu_pool.slab_pool.get_num_free_slabs():
             return False
-        for manager, count, num_min in zip(self.hot_managers, counts, min_slabs):
-            blocks, num_slabs = manager.block_pool.allocate(
-                count, manager.last_block(request_id), num_min + spare, num_min + spare
+        for manager, count, limit in zip(self.hot_managers, counts, needed):
+            blocks = manager.block_pool.get_new_blocks(
+                count, manager.last_block(request_id), max_new_slabs=limit
             )
-            spare -= num_slabs - num_min
             manager.preallocate(request_id, blocks)
         self.update_residency(request_id)
         return True
@@ -1215,6 +1213,7 @@ class HiSparseKVCacheCoordinator(KVCacheCoordinator):
         request: Request,
         hits: tuple[Sequence[KVCacheBlock], ...],
         num_hit_tokens: int,
+        num_lookahead_tokens: int = 0,
     ) -> bool:
         # Pages released to the host free their device slabs, so the device
         # never has to hold the whole sequence.
@@ -1260,8 +1259,8 @@ class HiSparseKVCacheCoordinator(KVCacheCoordinator):
             **{**counts, "num_tokens_main_model": import_end, "num_tokens": import_end},
         )
         full_count += importing * hisparse.reserved_import_pages
-        num_host_slabs = len(reopened) + cdiv(
-            max(0, full_count - num_free_blocks), host.block_pool.blocks_per_slab
+        num_host_slabs = len(reopened) + host.block_pool.slabs_to_cover(
+            full_count, num_free_blocks
         )
         if num_host_slabs > host.block_pool.slab_pool.get_num_free_slabs():
             # Host exhaustion makes admission impossible regardless of GPU space.
@@ -1292,9 +1291,7 @@ class HiSparseKVCacheCoordinator(KVCacheCoordinator):
         request, counts = plan.request, plan.counts
         host_step = self.plan_group(host, request, plan.hits[host_id], counts)
         host_pool = host.block_pool
-        num_host_slabs = len(host_step.reopened_slabs) + host_step.num_new_slabs(
-            host_step.num_blocks
-        )
+        num_host_slabs = host_step.num_slabs()
         if num_host_slabs > host_pool.slab_pool.get_num_free_slabs():
             return None
         selections = super().allocate(plan, keep_free, reserved)
@@ -1319,13 +1316,7 @@ class HiSparseKVCacheCoordinator(KVCacheCoordinator):
         if selections is None:
             return None
         host_pool.touch(host_step.hits)
-        num_free_host_slabs = host_pool.slab_pool.get_num_free_slabs()
-        host_blocks, _ = host_pool.allocate(
-            host_step.num_blocks,
-            host_step.last,
-            num_free_host_slabs,
-            num_free_host_slabs,
-        )
+        host_blocks = host_pool.get_new_blocks(host_step.num_blocks, host_step.last)
         selections.insert(host_id, (host_step.hits, host_blocks))
         if counts["total_computed_tokens"] > counts["num_local_computed_tokens"]:
             import_end = (

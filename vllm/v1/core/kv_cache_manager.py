@@ -12,7 +12,7 @@ from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.block_pool import BlockPool, free_blocks
 from vllm.v1.core.kv_cache_coordinator import (
-    MAMBA_STATE_HEADROOM_TOKENS,
+    STATE_HEADROOM_TOKENS,
     HybridKVCacheCoordinator,
     get_kv_cache_coordinator,
 )
@@ -149,8 +149,10 @@ class KVCacheManager:
         metrics_collector: KVCacheMetricsCollector | None = None,
         watermark: float = 0.0,
         enable_mamba_shared_prefix_checkpoint: bool = False,
+        num_lookahead_tokens: int = 0,
     ) -> None:
         self.max_model_len = max_model_len
+        self.num_lookahead_tokens = num_lookahead_tokens
         # When unset, fall back to `max_model_len` so the recycling-aware cap
         # collapses to the prior (uncapped) admission behavior. The scheduler
         # always supplies the real value at runtime.
@@ -389,7 +391,9 @@ class KVCacheManager:
         # could slightly improve performance in the future.
         max_cache_hit_length = request.get_max_cache_hit_length(max_cache_hit_length)
         computed_blocks, num_new_computed_tokens, num_uncached = (
-            self.coordinator.find_cache_hit(request, max_cache_hit_length)
+            self.coordinator.find_cache_hit(
+                request, max_cache_hit_length, self.num_lookahead_tokens
+            )
         )
 
         # When kv_cache_report_mode is "full", emit BlockStored events
@@ -453,7 +457,7 @@ class KVCacheManager:
         )
         num_local = per_group_hits[fa_group_id]
         if any(hit > num_local for hit in per_group_hits) or not coordinator.fits_alone(
-            request, computed, num_local
+            request, computed, num_local, self.num_lookahead_tokens
         ):
             # A lagging group hit deeper than full attention means its
             # full-attention blocks were evicted; use the reconciled boundary
@@ -646,7 +650,7 @@ class KVCacheManager:
                 if full_sequence_must_fit
                 else None,
                 headroom=self.coordinator.get_num_state_headroom_slabs(
-                    request.request_id, MAMBA_STATE_HEADROOM_TOKENS
+                    request.request_id, STATE_HEADROOM_TOKENS
                 ),
             )
             margin = self.admission.admit(

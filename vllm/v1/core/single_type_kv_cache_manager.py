@@ -189,6 +189,7 @@ class SingleTypeKVCacheManager(ABC):
         needs_kv_cache_zeroing: bool = False,
         max_admission_blocks_per_request: int | None = None,
         retention_interval: int | None = None,
+        max_in_flight_tokens: int | None = None,
     ) -> None:
         """Initializes the SingleTypeKVCacheManager.
 
@@ -210,6 +211,7 @@ class SingleTypeKVCacheManager(ABC):
                 block until the request finishes.
             retention_interval: The prefix-cache retention interval; `None`
                 is dense (see `cache_blocks`).
+            max_in_flight_tokens: Upper bound on the length of a prefill chunk.
 
         """
         self.manager_config = kv_cache_group.manager_config
@@ -226,6 +228,7 @@ class SingleTypeKVCacheManager(ABC):
         self.enable_caching = enable_caching
         self.retention_interval = retention_interval
         self.max_admission_blocks_per_request = max_admission_blocks_per_request
+        self.max_in_flight_tokens = max_in_flight_tokens
         # Record newly allocated block ids only when worker-side zeroing will
         # consume them and this manager's blocks get zeroed.
         self._record_new_block_ids = needs_kv_cache_zeroing and self.zeroes_new_blocks
@@ -332,6 +335,14 @@ class SingleTypeKVCacheManager(ABC):
         num_blocks = max(0, cdiv(num_tokens, self.block_size) - num_covered)
         return num_blocks + copy_tail
 
+    def get_growth_blocks(self, num_tokens: int) -> int:
+        """Additional blocks for a speculative step."""
+        return cdiv(num_tokens, self.block_size)
+
+    def get_state_headroom_blocks(self, request_id: str, num_tokens: int) -> int:
+        """State blocks for other running requests to advance by `num_tokens`."""
+        return 0
+
     def get_num_blocks_to_reserve(
         self,
         request: Request,
@@ -341,6 +352,7 @@ class SingleTypeKVCacheManager(ABC):
         num_local_computed_tokens: int,
         num_tokens_main_model: int,
         num_tokens: int,
+        step_end: int | None = None,
         num_encoder_tokens: int = 0,
         delay_cache_blocks: bool = False,
     ) -> int:
@@ -359,7 +371,12 @@ class SingleTypeKVCacheManager(ABC):
         cap = self.max_admission_blocks_per_request
         if cap is None:
             return num_blocks
-        return max(0, num_blocks - max(0, cdiv(num_tokens, self.block_size) - cap))
+        # The cap counts resident blocks. Positions already outside the
+        # window stay in the block table as nulls and consume no capacity.
+        processed = max(0, total_computed_tokens - request.num_in_flight_tokens)
+        skipped = self.get_num_skipped_tokens(processed) // self.block_size
+        span = cdiv(num_tokens, self.block_size) - skipped
+        return max(0, num_blocks - max(0, span - cap))
 
     def last_block(
         self, request_id: str, kept_hits: Sequence[KVCacheBlock] = ()
@@ -1463,6 +1480,7 @@ class DFlashSlidingWindowManager(SlidingWindowManager):
         num_local_computed_tokens: int,
         num_tokens_main_model: int,
         num_tokens: int,
+        step_end: int | None = None,
         num_encoder_tokens: int = 0,
         delay_cache_blocks: bool = False,
     ) -> int:
@@ -1852,6 +1870,16 @@ class MambaManager(SingleTypeKVCacheManager):
         prefill_checkpoint_alignment: int | None = None
         prefill_chunk_alignment: int = 1
 
+        def max_states(self, decode_hold: bool) -> int:
+            if not self.enable_prefix_caching:
+                return 1 + self.num_speculative_blocks
+            return (
+                2
+                + decode_hold
+                + self.num_speculative_blocks
+                + self.num_prefill_checkpoint_blocks
+            )
+
     block_table_token_alignment: ClassVar[int | None] = None
 
     @classmethod
@@ -1864,29 +1892,14 @@ class MambaManager(SingleTypeKVCacheManager):
     ) -> int:
         params = config.params
         assert isinstance(params, MambaManager.Params)
-        if params.enable_prefix_caching:
-            # Sparse retention holds the decode state at the last boundary of the
-            # common block grid (LCM of all groups' block sizes) so a follow-up
-            # turn can resume from it. When that grid is coarser than the Mamba
-            # block, the held state lags behind the running state and needs a
-            # third block next to the usual two (previous state copied from, and
-            # current state). Mamba and attention blocks normally have the same
-            # token size, so in practice this happens only with DCP > 1, where
-            # attention blocks are DCP times larger, or when the Mamba block was
-            # lowered below the attention block.
-            dcp_size = vllm_config.parallel_config.decode_context_parallel_size
-            attn_block_size = vllm_config.cache_config.block_size or block_size
-            decode_hold = int(
-                vllm_config.cache_config.prefix_cache_retention_interval == 0
-                and attn_block_size * dcp_size > block_size
-            )
-            return (
-                2
-                + decode_hold
-                + params.num_speculative_blocks
-                + params.num_prefill_checkpoint_blocks
-            )
-        return 1 + params.num_speculative_blocks
+        # With a coarser attention grid, sparse retention also holds the
+        # decode state at the last common block boundary.
+        dcp_size = vllm_config.parallel_config.decode_context_parallel_size
+        attn_block_size = vllm_config.cache_config.block_size or block_size
+        return params.max_states(
+            vllm_config.cache_config.prefix_cache_retention_interval == 0
+            and attn_block_size * dcp_size > block_size
+        )
 
     @classmethod
     def max_num_blocks_per_req(
@@ -1935,6 +1948,10 @@ class MambaManager(SingleTypeKVCacheManager):
         # Sparse retention caches the latest decode state when freed.
         self.keep_decode_resume_state = (
             self.enable_caching and self.retention_interval == 0
+        )
+        self.max_admission_blocks_per_request = params.max_states(
+            self.keep_decode_resume_state
+            and self.scheduler_block_size > self.block_size
         )
         self._pending_prefill_checkpoints: dict[str, tuple[int, KVCacheBlock]] = {}
         if self.prefix_caching:
@@ -2308,6 +2325,51 @@ class MambaManager(SingleTypeKVCacheManager):
         )
         num_blocks = num_adopted + num_table_new + has_producer_tail + has_checkpoint
         return num_blocks
+
+    def get_growth_blocks(self, num_tokens: int) -> int:
+        # The table already includes speculative states.
+        return 0
+
+    def get_state_headroom_blocks(self, request_id: str, num_tokens: int) -> int:
+        if not self.prefix_caching:
+            return 0
+        others = len(self.req_to_blocks) - (request_id in self.req_to_blocks)
+        return cdiv(others * num_tokens, self.block_size)
+
+    def get_num_blocks_to_reserve(
+        self,
+        request: Request,
+        kept_hits: Sequence[KVCacheBlock],
+        *,
+        step_end: int | None = None,
+        **counts: Any,
+    ) -> int:
+        end = counts["num_tokens_main_model"]
+        if (
+            self.prefix_caching
+            and not counts["total_computed_tokens"]
+            and step_end is not None
+            and self._num_required_blocks(step_end) < self._num_required_blocks(end)
+        ):
+            # The next chunk reads the first state while writing its own.
+            # A detached checkpoint must be strictly inside a later chunk.
+            checkpoint = self._step_checkpoint(
+                request,
+                total_computed_tokens=step_end,
+                num_tokens_main_model=end,
+                delay_cache_blocks=counts.get("delay_cache_blocks", False),
+            )
+            if (
+                self.max_in_flight_tokens is not None
+                and self.max_in_flight_tokens
+                <= max(
+                    self.block_pool.hash_block_size,
+                    self.prefill_checkpoint_alignment or 0,
+                )
+            ):
+                checkpoint = 0
+            return 2 + self.num_speculative_blocks + bool(checkpoint)
+        return self.get_num_blocks_to_allocate(request, kept_hits, **counts)
 
     def _fits_allocated_blocks(
         self, request_id: str, num_tokens_main_model: int
@@ -3474,5 +3536,7 @@ def create_single_type_manager(
     )
     if max_admission_blocks is not None:
         kwargs["max_admission_blocks_per_request"] = max_admission_blocks
-    manager = manager_class(kv_cache_group, **kwargs)
+    manager = manager_class(
+        kv_cache_group, max_in_flight_tokens=max_in_flight_tokens, **kwargs
+    )
     return manager

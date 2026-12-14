@@ -7860,9 +7860,11 @@ def test_block_candidates_follow_cache_and_watcher_changes(
 
     expected = [clean] + release_order
     assert not reused
-    allocated, num_slabs = pool.allocate(3, None, 0, 0)
+    before = pool.slab_pool.get_num_free_slabs()
+    allocated = pool.get_new_blocks(3)
     assert [b.block_id for b in allocated] == [b.block_id for b in expected]
-    assert num_slabs == 0 and reused == [watched.block_id]
+    assert pool.slab_pool.get_num_free_slabs() == before
+    assert reused == [watched.block_id]
     assert all(block.ref_cnt == 1 for block in expected)
 
 
@@ -7880,13 +7882,10 @@ def test_exclusive_continues_own_slab_then_prefers_slabs():
     successor, tail = blocks[2], blocks[3]
     pool.evict_blocks({tail.block_id})
 
-    def allocate(last, preferred_new_slabs):
-        blocks, num_slabs = pool.allocate(1, last, 1, preferred_new_slabs)
-        return [b.block_id for b in blocks], num_slabs
-
-    assert allocate(blocks[1], 1) == ([successor.block_id], 0)
-    assert allocate(None, 0) == ([tail.block_id], 0)
-    assert allocate(None, 1) == ([8], 1)
+    assert pool.get_new_blocks(1, blocks[1]) == [successor]
+    assert pool.get_new_blocks(1, max_new_slabs=0) == [tail]
+    assert pool.slab_pool.get_num_free_slabs() == 2
+    assert pool.get_new_blocks(1)[0].block_id == 8
 
 
 @pytest.mark.parametrize("hit_slab_older", [False, True])
@@ -7907,9 +7906,10 @@ def test_prefix_hit_preserves_sibling_eviction_age(hit_slab_older):
     pool.touch(hit_blocks[:1])
     expected = (hit_blocks if hit_slab_older else held_blocks)[-1]
     assert expected.ref_cnt == 0 and expected.block_hash is not None
-    allocated, num_slabs = pool.allocate(1, None, 0, 0)
+    before = pool.slab_pool.get_num_free_slabs()
+    allocated = pool.get_new_blocks(1)
     assert [b.block_id for b in allocated] == [expected.block_id]
-    assert num_slabs == 0
+    assert pool.slab_pool.get_num_free_slabs() == before
     assert expected.ref_cnt == 1 and expected.block_hash is None
     assert hit_blocks[0].ref_cnt == 1
 
@@ -7966,7 +7966,8 @@ def test_reserved_blocks_keep_a_new_request_in_whole_slabs(reserved_blocks):
         assert manager.slab_pool.get_num_free_slabs() == 1
 
 
-def test_lookup_shortens_a_hit_the_pool_cannot_hold():
+@pytest.mark.parametrize("lookahead", [0, 1])
+def test_lookup_shortens_a_hit_the_pool_cannot_hold(lookahead):
     """A hit spread over more slabs than the pool has falls back to the longest
     hit the request can start from: a cached block holds its whole slab while a
     recomputed one shares a slab with the request's other blocks."""
@@ -7981,9 +7982,13 @@ def test_lookup_shortens_a_hit_the_pool_cannot_hold():
         ],
     )
     manager = make_kv_cache_manager(
-        config, max_model_len=256, enable_caching=True, hash_block_size=16
+        config,
+        max_model_len=256,
+        enable_caching=True,
+        hash_block_size=16,
+        num_lookahead_tokens=lookahead,
     )
-    prompt = list(range(3 * 16 + 1))
+    prompt = list(range(3 * 16 + 1 - lookahead))
     warm = make_request("warm", prompt, 16, sha256)
     # Cache two prompt blocks per group, each block in its own slab.
     for group_id, m in enumerate(manager.coordinator.single_type_managers):
@@ -8000,12 +8005,19 @@ def test_lookup_shortens_a_hit_the_pool_cannot_hold():
     )
     assert num_longest == 2 * 16
     blocks = manager.create_kv_cache_blocks(longest)
-    assert manager.allocate_slots(request, len(prompt) - 32, 32, blocks) is None
+    assert (
+        manager.allocate_slots(
+            request, len(prompt) - 32, 32, blocks, num_lookahead_tokens=lookahead
+        )
+        is None
+    )
 
     # One hit block takes 5: 1 + 1 hit slabs and 3 for the rest.
     blocks, num_hits, _ = manager.get_computed_blocks(request)
     assert num_hits == 16
-    assert manager.allocate_slots(request, len(prompt) - 16, 16, blocks)
+    assert manager.allocate_slots(
+        request, len(prompt) - 16, 16, blocks, num_lookahead_tokens=lookahead
+    )
     assert manager.get_num_free_slabs() == 0
 
 
@@ -8018,11 +8030,18 @@ def test_lookup_keeps_longest_fitting_sliding_window_hit():
     )
     prompt = list(range(256))
     warm = make_request("warm", prompt[:208], 16, sha256)
+    # Pin old window blocks so that the cached prefix spans four slabs.
+    pool = manager.coordinator.single_type_managers[1].block_pool
+    pinned = []
     while warm.num_computed_tokens < warm.num_tokens:
         manager.new_step_starts()
-        assert manager.allocate_slots(warm, 16) is not None
+        chunk = manager.allocate_slots(warm, 16)
+        assert chunk is not None
+        pool.touch(chunk.blocks[1])
+        pinned.extend(chunk.blocks[1])
         warm.num_computed_tokens += 16
     manager.free(warm)
+    pool.free_blocks(pinned)
     manager.new_step_starts()
 
     # The two-block window straddles slabs at 144 and 208 tokens, but fits
@@ -8034,6 +8053,177 @@ def test_lookup_keeps_longest_fitting_sliding_window_hit():
         request, 16, num_hits, blocks, full_sequence_must_fit=True
     )
     assert allocated is not None
+
+
+@pytest.mark.parametrize("sharing", ["exclusive", "shared"])
+def test_chunked_prefill_reuses_hit_slab_for_mixed_block_sizes(sharing):
+    """The 16-token group must grow into the holes before its hit, leaving
+    four whole slabs for the 32-token group."""
+    config = _make_hybrid_kv_cache_config(16, 6, ["full", "full"])
+    config.slab_sharing_preference = sharing
+    config.kv_cache_groups[0] = replace(config.kv_cache_groups[0], blocks_per_slab=8)
+    _replace_group(config, 1, block_size=32)
+    manager = make_kv_cache_manager(config, max_model_len=128, hash_block_size=16)
+    prompt = list(range(127))
+    # Fill the first six slots with unrelated data, then cache the hit at the end.
+    other = make_request("other", [500] * 95, 16, sha256)
+    warm = make_request("warm", prompt[:32], 16, sha256)
+    assert manager.allocate_slots(other, 95) is not None
+    assert manager.allocate_slots(warm, 32) is not None
+    manager.free(other)
+    manager.free(warm)
+    manager.new_step_starts()
+
+    req = make_request("request", prompt, 16, sha256)
+    hits, length, _ = manager.get_computed_blocks(req)
+    assert length == 32
+    first = manager.allocate_slots(req, 64, length, hits, full_sequence_must_fit=True)
+    assert first is not None
+    req.num_computed_tokens = length + 64
+    req.status = RequestStatus.RUNNING
+    manager.new_step_starts()
+    assert manager.allocate_slots(req, 31) is not None
+
+
+@pytest.mark.parametrize("sharing", ["exclusive", "shared"])
+def test_slab_preserves_tool_prefixes_while_another_request_runs(sharing):
+    config = _make_hybrid_kv_cache_config(16, 33, ["full", "sliding_window"])
+    config.slab_sharing_preference = sharing
+    config.kv_cache_groups = [
+        replace(group, blocks_per_slab=4) for group in config.kv_cache_groups
+    ]
+    manager = make_kv_cache_manager(
+        config, max_model_len=256, max_in_flight_tokens=64, hash_block_size=16
+    )
+    held = make_request("held", [500] * 16, 16, sha256)
+    assert manager.allocate_slots(held, 16) is not None
+
+    # Each tool result extends one of six branches. Reusing the same
+    # three holes beside the running request would evict every branch.
+    for turn in range(3):
+        for branch in range(6):
+            manager.new_step_starts()
+            prompt = [branch] * 32 + list(range(16 * turn + 1))
+            req = make_request(f"{turn}-{branch}", prompt, 16, sha256)
+            hits, length, _ = manager.get_computed_blocks(req)
+            assert length == (16 * (turn + 1) if turn else 0)
+            assert manager.allocate_slots(req, len(prompt) - length, length, hits)
+            manager.free(req)
+    manager.free(held)
+    assert manager.get_num_free_slabs() == 32
+    assert all(
+        m.block_pool.num_held_slabs == 0 for m in manager.coordinator.device_managers
+    )
+
+
+def test_slab_keeps_whole_blocks_for_active_requests():
+    config = _make_hybrid_kv_cache_config(16, 10, ["full", "sliding_window"])
+    config.kv_cache_groups[1] = replace(config.kv_cache_groups[1], blocks_per_slab=4)
+    manager = make_kv_cache_manager(
+        config, max_model_len=64, max_in_flight_tokens=64, hash_block_size=16
+    )
+    running = []
+    for i, size in enumerate((48, 16)):
+        req = make_request(str(i), [i] * (size + 16), 16, sha256)
+        assert manager.allocate_slots(req, size) is not None
+        req.num_computed_tokens = size
+        req.status = RequestStatus.RUNNING
+        running.append(req)
+
+    # FA already holds four slabs and SWA holds two. A third request can
+    # use an SWA hole, leaving both running requests room to cross a boundary.
+    assert manager.get_num_free_slabs() == 3
+    other = make_request("other", [2] * 16, 16, sha256)
+    assert manager.allocate_slots(other, 16) is not None
+    assert manager.get_num_free_slabs() == 2
+    manager.new_step_starts()
+    for req in running:
+        assert manager.allocate_slots(req, 16) is not None
+    assert manager.get_num_free_slabs() == 0
+
+
+@pytest.mark.parametrize("tokens", [80, 128])
+def test_shared_prefill_uses_holes_regardless_of_remaining_length(tokens):
+    manager = make_slab_kv_cache_manager(3, "shared")
+    held = make_request("held", [500] * 16, 16, sha256)
+    assert manager.allocate_slots(held, 16) is not None
+    req = make_request("request", list(range(tokens)), 16, sha256)
+    assert manager.allocate_slots(req, 16, full_sequence_must_fit=False) is not None
+    assert manager.get_num_free_slabs() == 1
+
+    manager.free(held)
+    req.status = RequestStatus.RUNNING
+    req.num_computed_tokens = 16
+    manager.new_step_starts()
+    assert manager.allocate_slots(req, tokens - 16) is not None
+
+
+def test_async_reservation_protects_cached_siblings_during_chunked_prefill():
+    manager = make_slab_kv_cache_manager(4)
+    other = make_request("other", list(range(64)), 16, sha256)
+    blocks = manager.allocate_slots(other, 64)
+    assert blocks is not None
+    manager.block_pool.touch(blocks.blocks[0][:1])
+    manager.free(other)
+    manager.new_step_starts()
+
+    req = make_request("request", list(range(100, 228)), 16, sha256)
+    loaded = manager.allocate_slots(
+        req,
+        0,
+        num_external_computed_tokens=16,
+        delay_cache_blocks=True,
+        full_sequence_must_fit=True,
+        reserved_blocks={0: 4},
+    )
+    assert loaded is not None
+    assert all(block.block_hash is not None for block in blocks.blocks[0])
+    assert manager.get_num_free_slabs() == 1
+
+
+def test_window_reservation_excludes_skipped_blocks():
+    config = _make_hybrid_kv_cache_config(16, 16, ["full", "sliding_window"])
+    manager = make_kv_cache_manager(
+        config, max_model_len=160, max_in_flight_tokens=16, hash_block_size=16
+    )
+    req = make_request("request", list(range(160)), 16, sha256)
+    for _ in range(6):
+        manager.new_step_starts()
+        assert manager.allocate_slots(req, 16) is not None
+        req.num_computed_tokens += 16
+
+    # Four FA blocks remain. SWA can hold four blocks, two of which survive
+    # the next window slide. The four skipped positions consume no capacity.
+    assert manager.get_remaining_blocks(req, 160, 160) == {0: 4, 1: 2}
+
+
+@pytest.mark.parametrize(
+    ("usable_slabs", "chunk", "checkpoint"),
+    [(2, 16, False), (3, 16, False), (2, 64, False), (3, 16, True)],
+)
+def test_chunked_prefill_needs_two_mamba_states(usable_slabs, chunk, checkpoint):
+    """The second chunk reads the first state while writing a new one."""
+    config = _make_hybrid_kv_cache_config(16, usable_slabs + 1, ["full", "mamba"])
+    config.kv_cache_groups[0] = replace(config.kv_cache_groups[0], blocks_per_slab=4)
+    if checkpoint:
+        _replace_group(
+            config, 1, num_prefill_checkpoint_blocks=1, prefill_checkpoint_alignment=16
+        )
+    manager = make_kv_cache_manager(
+        config, max_model_len=64, max_in_flight_tokens=chunk, hash_block_size=16
+    )
+    req = make_request("request", list(range(64)), 16, sha256)
+    first = manager.allocate_slots(req, chunk, full_sequence_must_fit=True)
+    if usable_slabs == 2 and chunk < req.num_tokens:
+        assert first is None
+        assert manager.get_num_free_slabs() == usable_slabs
+        return
+    assert first is not None
+    req.status = RequestStatus.RUNNING
+    for computed in range(chunk, req.num_tokens, chunk):
+        req.num_computed_tokens = computed
+        manager.new_step_starts()
+        assert manager.allocate_slots(req, chunk) is not None
 
 
 def test_full_sequence_estimate_counts_free_blocks_of_reopened_slabs():

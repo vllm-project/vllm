@@ -304,11 +304,10 @@ class CacheConfig:
     ReplaySSM with Triton prefill). Decode writes honor the Mamba
     stochastic-rounding settings; prefill uses nearest rounding."""
     slab_sharing_preference: SlabSharingPreference = "exclusive"
-    """Prefer the next uncached free block in a slab this group holds, then other
-    uncached capacity. "shared" prefers individual blocks; "exclusive" prefers slabs.
-    For eviction, "shared" compares the oldest block and slab. "exclusive"
-    continues the request's slab, evicting if needed, then takes slabs while
-    the held Mamba states keep room to grow, then individual blocks."""
+    """Choose placements within the available slab budget. "exclusive" continues
+    the request's slab, evicting a cached successor if needed, then prefers whole
+    slabs. "shared" uses uncached holes first and evicts the older of a cached
+    block and a cached slab."""
     enable_mamba_shared_prefix_checkpoint: bool = False
     """Also register a Mamba checkpoint at the shared-prefix junction --
     where a sibling request was observed to resume -- instead of only at the
