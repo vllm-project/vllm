@@ -110,7 +110,9 @@ With the Python Hugging Face renderer on `/v1/chat/completions`, you can replace
 
 `arguments` keeps its standard form, a JSON object encoded as a string. Set each argument named in `prompt_embeds` to `""` in `arguments`; do not send the original value. Other arguments are rendered normally. vLLM removes `prompt_embeds` from the call before applying the chat template.
 
-Supply embeddings for **only the string interior as rendered by the chat template**. For JSON serialization, embed the escaped string without the surrounding quotes. If the template writes the string directly, embed its raw text. vLLM passes a string placeholder to the template and rejects the request if a placeholder is missing or rendered more than once. The splice preserves the value's location in the rendered call, but does not guarantee the same tokenization at its boundaries as a plaintext render.
+Supply embeddings for **only the string interior as rendered by the chat template**. For JSON serialization, embed the escaped string without the surrounding quotes. If the template writes the string directly, embed its raw text. vLLM passes a string placeholder to the template and rejects the request if a placeholder is missing or rendered more than once. With stable ordering, the splice preserves the value's location in the rendered call, but does not guarantee the same tokenization at its boundaries as a plaintext render.
+
+The template must preserve the relative order of embedded arguments when numbered markers are replaced by identical placeholders. Value-dependent ordering, such as `dictsort(by='value', reverse=True)`, is unsupported and can silently place embeddings in the wrong arguments even if each marker appears exactly once.
 
 Several arguments of one call can be embedded, alongside arguments of any JSON type that are rendered normally:
 
