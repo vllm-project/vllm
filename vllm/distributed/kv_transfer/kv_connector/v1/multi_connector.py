@@ -889,6 +889,21 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
             )
         return (toks, load_async) if toks > 0 else (0, False)
 
+    def get_num_ready_matched_tokens(
+        self,
+        request: "Request",
+        num_computed_tokens: int,
+    ) -> int:
+        counts = (
+            c.get_num_ready_matched_tokens(request, num_computed_tokens)
+            for c in self._connectors
+        )
+        if self._range_load:
+            # Range loads can combine the hits; the largest is a lower bound.
+            return max(counts, default=0)
+        # Admission loads from the first connector with a hit.
+        return next((n for n in counts if n > 0), 0)
+
     def get_external_cache_hit_sources(
         self,
         request: "Request",

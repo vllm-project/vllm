@@ -2677,3 +2677,18 @@ def test_multi_connector_mixed_hma_disables_hybrid_kv_cache(monkeypatch):
             assert mc._all_support_hma is False
         finally:
             llm.llm_engine.engine_core.shutdown()
+
+
+@pytest.mark.parametrize(
+    ("range_load", "counts", "expected"),
+    [(False, [0, 32, 64], 32), (False, [0, 0], 0), (True, [32, 64, 0], 64)],
+)
+def test_multi_connector_ready_matched_tokens(range_load, counts, expected):
+    """The first connector with a ready hit counts, as at admission; with
+    range loads the largest hit is a lower bound of the combined one."""
+    connector = object.__new__(MultiConnector)
+    connector._range_load = range_load
+    connector._connectors = [
+        MagicMock(**{"get_num_ready_matched_tokens.return_value": n}) for n in counts
+    ]
+    assert connector.get_num_ready_matched_tokens(MagicMock(), 16) == expected

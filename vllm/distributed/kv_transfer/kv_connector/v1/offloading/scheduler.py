@@ -83,6 +83,7 @@ from vllm.v1.kv_offload.base import (
 )
 from vllm.v1.kv_offload.config import OffloadAccessMode
 from vllm.v1.kv_offload.cpu.manager import CPUOffloadingManager
+from vllm.v1.kv_offload.tiering.manager import TieringOffloadingManager
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request, RequestStatus
@@ -115,6 +116,9 @@ class _LookupProbe:
     # Readable tokens of the full-attention prefix. The tail search may extend
     # past it, but the shared-prefix junction may not.
     readable_full_attention_boundary: int | None = None
+    # If set, the walk reads only this tier's ready chunks and records nothing
+    # (get_num_ready_matched_tokens).
+    peek_tier: CPUOffloadingManager | None = None
 
 
 def _manager_lookup(
@@ -145,27 +149,6 @@ def _create_req_context(req: Request) -> ReqContext:
         num_prompt_tokens=req.num_prompt_tokens,
         num_tokens=req.num_tokens,
     )
-
-
-class _ReadyPrimaryHits:
-    """Stands in for the manager during a side-effect-free lookup: reports only
-    chunks ready in the primary (CPU) tier and never reaches a secondary tier,
-    whose lookup could start a promotion."""
-
-    def __init__(self, primary: CPUOffloadingManager):
-        self._primary = primary
-
-    def lookup(self, key: OffloadKey, req_context: ReqContext) -> LookupResult:
-        if self._primary.lookup(key, req_context) is LookupResult.HIT:
-            return LookupResult.HIT
-        return LookupResult.MISS
-
-
-class _NoLookupEvents:
-    """Drops the lookup events a side-effect-free lookup would record."""
-
-    def record_lookup(self, *args: Any, **kwargs: Any) -> None:
-        pass
 
 
 @dataclass(slots=True)
@@ -541,6 +524,20 @@ class OffloadingConnectorScheduler(OffloadingParent):
         for handler in self._store_handlers.values():
             handler.on_request_removed(req_id)
 
+    def _lookup_key(
+        self, key: OffloadKey, req_context: ReqContext, probe: _LookupProbe
+    ) -> LookupResult:
+        """The manager's lookup, or with `probe.peek_tier`, a read of that tier
+        alone that reports only ready chunks and changes nothing."""
+        if probe.peek_tier is None:
+            return _manager_lookup(self, key, req_context, probe=probe)
+        if (
+            probe.peek_tier.lookup(key, req_context, record_sync=False)
+            is LookupResult.HIT
+        ):
+            return LookupResult.HIT
+        return LookupResult.MISS
+
     def _maximal_prefix_lookup(
         self,
         keys: Iterable[OffloadKey],
@@ -559,13 +556,13 @@ class OffloadingConnectorScheduler(OffloadingParent):
         in_readable_prefix = True
         defer_lookup = False
         for local_idx, key in enumerate(keys):
-            result = _manager_lookup(self, key, req_context, probe=probe)
+            result = self._lookup_key(key, req_context, probe)
             match result:
                 case LookupResult.HIT | LookupResult.HIT_PENDING:
                     # HIT_PENDING is present, just not readable yet (a store or
                     # promotion is in flight). It counts as a hit, and the
                     # request defers until the committed set is readable.
-                    if probe.scheduling:
+                    if probe.scheduling and probe.peek_tier is None:
                         self._events_tracker.record_lookup(
                             req,
                             group_config,
@@ -608,7 +605,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
         consecutive_hits = 0
         required_window = initial_window_size or sliding_window_size
         for idx in range(len(keys) - 1, -1, -1):
-            match _manager_lookup(self, keys[idx], req_context, probe=probe):
+            match self._lookup_key(keys[idx], req_context, probe):
                 case LookupResult.HIT:
                     probe.readable_keys.add(keys[idx])
                     consecutive_hits += 1
@@ -1266,15 +1263,17 @@ class OffloadingConnectorScheduler(OffloadingParent):
         """Complete-chunk tokens beyond `num_computed_tokens` ready in the CPU
         tier, under the same group rules as a real lookup.
 
-        Side-effect free: the walk sees only ready primary-tier chunks (one
-        dict get per key: no LRU touch, promotion, events or stats), and the
-        request fields the walk writes are restored.
+        Side-effect free: the walk reads only ready chunks of the CPU tier (no
+        LRU touch, promotion, events or stats), and the request fields the
+        walk writes are restored.
         """
         req_status = self._req_status.get(request.request_id)
-        primary = getattr(self.manager, "primary_tier", self.manager)
+        cpu_tier = self.manager
+        if isinstance(cpu_tier, TieringOffloadingManager):
+            cpu_tier = cpu_tier.primary_tier
         if (
             req_status is None
-            or not isinstance(primary, CPUOffloadingManager)
+            or not isinstance(cpu_tier, CPUOffloadingManager)
             or req_status.transfer_jobs
             or req_status.load_failed
             or request.skip_reading_external_kv
@@ -1286,16 +1285,14 @@ class OffloadingConnectorScheduler(OffloadingParent):
         self._acquire_step()
         saved_computed = req_status.num_locally_computed_tokens
         saved_ends = [s.lookup_hit_end_chunk_idx for s in req_status.group_states]
-        manager, events = self.manager, self._events_tracker
-        self.manager = _ReadyPrimaryHits(primary)  # type: ignore[assignment]
-        self._events_tracker = _NoLookupEvents()  # type: ignore[assignment]
         req_status.num_locally_computed_tokens = num_computed_tokens
         try:
             num_hit_tokens, _ = self._lookup_complete_chunks(
-                req_status, max_num_new_tokens, probe=_LookupProbe()
+                req_status,
+                max_num_new_tokens,
+                probe=_LookupProbe(scheduling=False, peek_tier=cpu_tier),
             )
         finally:
-            self.manager, self._events_tracker = manager, events
             req_status.num_locally_computed_tokens = saved_computed
             for state, end in zip(req_status.group_states, saved_ends):
                 state.lookup_hit_end_chunk_idx = end

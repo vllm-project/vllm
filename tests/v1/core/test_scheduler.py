@@ -1820,6 +1820,10 @@ def test_cache_aware_admission_max_wait_goes_first():
     short.arrival_time = long.arrival_time - 1
     scheduler._reorder_waiting_by_cached_prefix()
     assert [r.request_id for r in scheduler.waiting] == ["short", "long"]
+    # Aged requests are ranked by age alone, so the connector is not asked.
+    scheduler.connector = Mock(**{"get_num_ready_matched_tokens.return_value": 0})
+    scheduler._reorder_waiting_by_cached_prefix()
+    scheduler.connector.get_num_ready_matched_tokens.assert_not_called()
 
 
 @pytest.mark.parametrize(

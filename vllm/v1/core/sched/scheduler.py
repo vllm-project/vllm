@@ -3277,20 +3277,22 @@ class Scheduler(SchedulerInterface):
         if len(slots) < 2:
             return
 
-        # Deepest cached prefix first, or fewest prompt tokens left to compute;
-        # queue order breaks ties. Requests past the max wait go first, oldest
-        # first (earlier reorders can leave the queue out of arrival order).
-        if self.cache_aware_key == "uncached":
-            rank = {i: (1, self._num_uncached_prompt_tokens(head[i])) for i in slots}
-        else:
-            get_num_cached = self.kv_cache_manager.get_num_cached_tokens
-            rank = {i: (1, -get_num_cached(head[i])) for i in slots}
-        if self.cache_aware_max_wait:
-            deadline = time.time() - self.cache_aware_max_wait
-            for i in slots:
-                if head[i].arrival_time < deadline:
-                    rank[i] = (0, head[i].arrival_time)
-        order = sorted(slots, key=lambda i: (rank[i], i))
+        # Requests waiting longer than the max wait go first, oldest first
+        # (earlier reorders can leave the queue out of arrival order); the rest
+        # by deepest cached prefix or fewest prompt tokens left to compute.
+        # Queue order breaks ties.
+        deadline = time.time() - self.cache_aware_max_wait
+        uncached_key = self.cache_aware_key == "uncached"
+
+        def sort_key(i: int) -> tuple[bool, float]:
+            request = head[i]
+            if self.cache_aware_max_wait and request.arrival_time < deadline:
+                return False, request.arrival_time
+            if uncached_key:
+                return True, self._num_uncached_prompt_tokens(request)
+            return True, -self.kv_cache_manager.get_num_cached_tokens(request)
+
+        order = sorted(slots, key=lambda i: (sort_key(i), i))
         if order == slots:
             return
 
