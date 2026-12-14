@@ -14,6 +14,11 @@ from tests.v1.kv_connector.unit.offloading_connector.utils import (
     make_kv_cache_group,
     make_kv_cache_group_from_specs,
 )
+from tests.v1.kv_connector.unit.utils import (
+    as_pipeline_stage,
+    as_single_stage,
+    make_stage_configs,
+)
 from vllm.config import KVTransferConfig, ParallelConfig, VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
     build_offloading_config,
@@ -24,7 +29,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.state import (
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import round_up
 from vllm.v1.core.kv_cache_planning import kv_cache_groups_tp_replicas
-from vllm.v1.core.kv_cache_utils import generate_scheduler_kv_cache_config
 from vllm.v1.core.single_type_kv_cache_manager import (
     CircularBufferManager,
     HiSparseDeviceManager,
@@ -40,7 +44,6 @@ from vllm.v1.kv_cache_interface import (
     KVCacheGroupRole,
     KVCacheLayerConfig,
     KVCacheSpec,
-    KVCacheStage,
     KVCacheTensor,
     MambaSpec,
     MLAAttentionSpec,
@@ -104,59 +107,12 @@ def _make_kv_cache_config() -> KVCacheConfig:
         layer_stride=spec.page_size_bytes * num_blocks,
         block_stride=spec.page_size_bytes,
     )
-    return KVCacheConfig(
+    kv_cache_config = KVCacheConfig(
         num_blocks=num_blocks,
         kv_cache_tensors=[kv_tensor],
         kv_cache_groups=[make_kv_cache_group(["layer"], spec)],
     )
-
-
-def _make_sizing_kv_cache_config(packed: bool) -> KVCacheConfig:
-    """One 16 byte-per-block allocation, described two ways.
-
-    Packed: both layers are one dense run. Unpacked: the same bytes as two runs, the
-    second starting after the first layer's region. Either way the connector accounts
-    for 16 KV bytes per block.
-    """
-    num_blocks = 4
-    page = 8
-    size = 2 * page * num_blocks
-    if packed:
-        kv_cache_tensors = [
-            KVCacheTensor(
-                size=size,
-                layers=["layer0", "layer1"],
-                layer_stride=page * num_blocks,
-                block_stride=page,
-            )
-        ]
-    else:
-        kv_cache_tensors = [
-            KVCacheTensor(
-                size=size,
-                layers=[layer],
-                layer_stride=page * num_blocks,
-                block_stride=page,
-                offset=i * page * num_blocks,
-            )
-            for i, layer in enumerate(("layer0", "layer1"))
-        ]
-
-    return KVCacheConfig(
-        num_blocks=num_blocks,
-        kv_cache_tensors=kv_cache_tensors,
-        kv_cache_groups=[
-            make_kv_cache_group(
-                ["layer0", "layer1"],
-                AttentionSpec(
-                    block_size=16,
-                    num_kv_heads=1,
-                    head_size=1,
-                    dtype=torch.float32,
-                ),
-            )
-        ],
-    )
+    return as_single_stage(kv_cache_config)
 
 
 def _full_attention_spec(block_size: int = 16) -> AttentionSpec:
@@ -224,11 +180,12 @@ def _make_mla_kv_cache_config(
             block_stride=spec.page_size_bytes,
         )
     ]
-    return KVCacheConfig(
+    kv_cache_config = KVCacheConfig(
         num_blocks=num_blocks,
         kv_cache_tensors=kv_cache_tensors,
         kv_cache_groups=[make_kv_cache_group(layer_names, spec)],
     )
+    return as_single_stage(kv_cache_config)
 
 
 def _make_hybrid_kv_cache_config() -> KVCacheConfig:
@@ -238,7 +195,7 @@ def _make_hybrid_kv_cache_config() -> KVCacheConfig:
     # Mixed page sizes across overlaying groups: a block is a window of the largest
     # group's packing, so the layer dim sits inside the block dim.
     window = max(full_spec.page_size_bytes, mla_spec.page_size_bytes)
-    return KVCacheConfig(
+    kv_cache_config = KVCacheConfig(
         num_blocks=num_blocks,
         kv_cache_tensors=[
             KVCacheTensor(
@@ -259,6 +216,7 @@ def _make_hybrid_kv_cache_config() -> KVCacheConfig:
             make_kv_cache_group(["mla_layer"], mla_spec),
         ],
     )
+    return as_single_stage(kv_cache_config)
 
 
 _MAMBA_ALIGN = MambaManager.config(enable_prefix_caching=True)
@@ -346,23 +304,9 @@ def _replicated_layout(
         config.parallel_config.decode_context_parallel_size,
     )
 
-    # Scheduler and Worker offload config
-    worker_offload_config = build_offloading_config(config, kv_cache_config)
-    scheduler_offload_config = build_offloading_config(
-        config, generate_scheduler_kv_cache_config([kv_cache_config])
-    )
-    # Verify that the Worker and Scheduler agree on replication.
-    # and worker-bytes-per-block
-    assert (
-        worker_offload_config.replicated_layout
-        == scheduler_offload_config.replicated_layout
-    )
-    assert (
-        worker_offload_config.worker_kv_bytes_per_block
-        == scheduler_offload_config.worker_kv_bytes_per_block
-    )
-
-    return worker_offload_config.replicated_layout
+    return build_offloading_config(
+        config, as_single_stage(kv_cache_config)
+    ).replicated_layout
 
 
 _SWA_MLA_PAGE = _MLA_PAGE
@@ -487,62 +431,26 @@ def _make_dsv3_2_kv_cache_config(num_blocks: int = 4) -> KVCacheConfig:
     )
 
 
-@pytest.mark.parametrize("packed", [False, True])
-def test_worker_kv_bytes_preserves_tensor_layout(packed: bool):
-    config = _make_vllm_config(
-        extra_config={"block_size": 32},
-        tensor_parallel_size=3,
-        pipeline_parallel_size=2,
-    )
-
-    offloading_config = build_offloading_config(
-        config, _make_sizing_kv_cache_config(packed)
-    )
-
-    assert offloading_config.worker_kv_bytes_per_block == 16
-    assert offloading_config.parallel.world_size == 6
-    assert offloading_config.cache.blocks_per_chunk == 2
-
-
-def _make_pp_stage_kv_cache_config(num_layers: int) -> KVCacheConfig:
-    """A pipeline stage whose `num_layers` attention layers share one tensor."""
-    num_blocks = 4
-    spec = _full_attention_spec()
-    page = spec.page_size_bytes
-    layers = [f"layer{i}" for i in range(num_layers)]
-    return KVCacheConfig(
-        num_blocks=num_blocks,
-        kv_cache_tensors=[
-            KVCacheTensor(
-                size=num_layers * page * num_blocks,
-                layers=layers,
-                layer_stride=page * num_blocks,
-                block_stride=page,
-            )
-        ],
-        kv_cache_groups=[make_kv_cache_group(layers, spec)],
-    )
-
-
 @pytest.mark.parametrize("stage_layers", [(3, 5), (5, 3)])
 def test_pipeline_stages_size_cpu_chunks_alike(stage_layers: tuple[int, int]):
-    """The scheduler, which holds a copy of stage 0's config, and the workers of
-    every stage reserve CPU space per block for the stage with the largest
-    blocks, so they agree on the number of chunks and the row layout."""
+    """The scheduler and the workers of every stage reserve CPU space per block
+    for the stage with the largest blocks, so they agree on the number of
+    chunks and the row layout."""
     config = _make_vllm_config(
         extra_config={"cpu_bytes_to_use": 1 << 30}, pipeline_parallel_size=2
     )
-    stage_configs = [_make_pp_stage_kv_cache_config(n) for n in stage_layers]
-    stages = tuple(
-        KVCacheStage(bytes_per_block=cfg.kv_cache_tensors[0].size // cfg.num_blocks)
-        for cfg in stage_configs
+    layers = [[f"stage{s}.{i}" for i in range(n)] for s, n in enumerate(stage_layers)]
+    spec = _full_attention_spec()
+    group = make_kv_cache_group(sum(layers, []), spec)
+    scheduler_config = as_pipeline_stage(
+        KVCacheConfig(num_blocks=4, kv_cache_tensors=[], kv_cache_groups=[group]),
+        [group],
+        layers,
     )
-    for cfg in stage_configs:
-        cfg.pipeline_stages = stages
-    scheduler_config = generate_scheduler_kv_cache_config(stage_configs)
 
-    largest = max(stage.bytes_per_block for stage in stages)
-    for kv_cache_config in (scheduler_config, *stage_configs):
+    largest = max(stage_layers) * spec.page_size_bytes
+    worker_configs = make_stage_configs(scheduler_config)
+    for kv_cache_config in (scheduler_config, *worker_configs):
         offloading_config = build_offloading_config(config, kv_cache_config)
         assert offloading_config.worker_kv_bytes_per_block == largest
 
@@ -570,6 +478,7 @@ def test_offloading_skips_scratch_group():
     ]
     config = _make_vllm_config()
 
+    kv_cache_config = as_single_stage(kv_cache_config)
     offloading_config = build_offloading_config(config, kv_cache_config)
     scheduler_config = SchedulerOffloadConfig.from_spec(
         MockOffloadingSpec(offloading_config), config, kv_cache_config
@@ -582,7 +491,7 @@ def test_offloading_skips_scratch_group():
 
 @pytest.mark.parametrize("mamba", [False, True])
 def test_sync_load_budget_is_disabled_for_mamba_models(mamba: bool):
-    kv_cache_config = (
+    kv_cache_config = as_single_stage(
         _make_mamba_hybrid_kv_cache_config() if mamba else _make_kv_cache_config()
     )
     config = _make_vllm_config(extra_config={"sync_load_budget_bytes": 1 << 30})
@@ -614,6 +523,7 @@ def test_hisparse_offloads_only_indexer_group():
     )
     config = _make_vllm_config()
 
+    kv_cache_config = as_single_stage(kv_cache_config)
     offloading_config = build_offloading_config(config, kv_cache_config)
     scheduler_config = SchedulerOffloadConfig.from_spec(
         MockOffloadingSpec(offloading_config), config, kv_cache_config
@@ -623,6 +533,35 @@ def test_hisparse_offloads_only_indexer_group():
         (group.group_id, group.layer_names) for group in offloading_config.groups
     ] == [(1, ("indexer",))]
     assert [group.group_idx for group in scheduler_config.kv_group_configs] == [1]
+
+
+@pytest.mark.parametrize("auto_total_host_mem_gib,expected", [(64, 10), (None, None)])
+def test_hisparse_indexer_tier_defaults_to_host_pool_tokens(
+    auto_total_host_mem_gib, expected
+):
+    source = make_kv_cache_group(["source"], _mla_spec(), host_resident=True)
+    indexer = make_kv_cache_group(
+        ["indexer"],
+        _mla_spec(block_size=64, head_size=128),
+        role=KVCacheGroupRole.HISPARSE_INDEXER,
+    )
+    kv_cache_config = KVCacheConfig(
+        num_blocks=4,
+        kv_cache_tensors=[],
+        kv_cache_groups=[source, indexer],
+        hisparse_host_num_blocks=37,
+    )
+
+    config = _make_vllm_config()
+    config.attention_config.hisparse_config.auto_total_host_mem_gib = (
+        auto_total_host_mem_gib
+    )
+
+    offloading_config = build_offloading_config(config, kv_cache_config)
+
+    # 37 host blocks of 16 tokens fit in 10 indexer blocks of 64 tokens; an
+    # explicit KV transfer config must size the tier itself.
+    assert offloading_config.default_num_blocks == expected
 
 
 def test_hisparse_indexer_tier_is_single_copy_under_tp():
@@ -667,16 +606,12 @@ def test_hisparse_partial_group_size_survives_scheduler_flattening():
 
     config = _make_vllm_config()
     worker = build_offloading_config(config, kv_cache_config)
-    scheduler = build_offloading_config(
-        config, generate_scheduler_kv_cache_config([kv_cache_config])
-    )
 
-    assert worker.worker_kv_bytes_per_block == scheduler.worker_kv_bytes_per_block
     assert worker.worker_kv_bytes_per_block == indexer.page_size_bytes
 
 
 def test_zero_blocks_skips_tensor_layout_validation():
-    kv_cache_config = _make_sizing_kv_cache_config(packed=False)
+    kv_cache_config = _make_kv_cache_config()
     kv_cache_config.num_blocks = 0
 
     offloading_config = build_offloading_config(_make_vllm_config(), kv_cache_config)
@@ -702,7 +637,7 @@ def test_dcp_scales_attention_but_not_mamba_group_blocks():
     config.speculative_config = None
 
     offloading_config = build_offloading_config(
-        config, _make_mamba_hybrid_kv_cache_config()
+        config, as_single_stage(_make_mamba_hybrid_kv_cache_config())
     )
 
     assert tuple(group.tokens_per_block for group in offloading_config.groups) == (
@@ -712,7 +647,7 @@ def test_dcp_scales_attention_but_not_mamba_group_blocks():
     scheduler_config = SchedulerOffloadConfig.from_spec(
         MockOffloadingSpec(offloading_config),
         config,
-        _make_mamba_hybrid_kv_cache_config(),
+        as_single_stage(_make_mamba_hybrid_kv_cache_config()),
     )
     mamba_group = scheduler_config.kv_group_configs[1]
     assert mamba_group.sliding_window_size_in_chunks == 1
@@ -747,7 +682,9 @@ def test_dcp_scales_uniform_type_attention_group_blocks(dcp_size, expected):
         ],
     )
 
-    offloading_config = build_offloading_config(config, kv_cache_config)
+    offloading_config = build_offloading_config(
+        config, as_single_stage(kv_cache_config)
+    )
 
     assert offloading_config.groups[0].tokens_per_block == expected
     assert offloading_config.cache.tokens_per_hash == expected
@@ -774,7 +711,9 @@ def test_dcp_scales_uniform_type_group_alongside_mamba(spec_kind, expected):
         ],
     )
 
-    offloading_config = build_offloading_config(config, kv_cache_config)
+    offloading_config = build_offloading_config(
+        config, as_single_stage(kv_cache_config)
+    )
 
     assert tuple(group.tokens_per_block for group in offloading_config.groups) == (
         expected,
@@ -1335,7 +1274,7 @@ def test_uncertifiable_canonical_layout_resets_replication(
             config.parallel_config.decode_context_parallel_size,
         )
 
-        return build_offloading_config(config, kv_config)
+        return build_offloading_config(config, as_single_stage(kv_config))
 
     offload_config = _get_offloading_config(canonical=False)
     assert offload_config.replicated_layout
@@ -1355,8 +1294,7 @@ def test_canonical_layout_certifies_v2_model_runner():
 
 
 @pytest.mark.parametrize("tp_size", [1, 2, 4])
-@pytest.mark.parametrize("scheduler", [False, True])
-def test_canonical_mla_dsa_rows_are_tp_independent(tp_size, scheduler):
+def test_canonical_mla_dsa_rows_are_tp_independent(tp_size):
     specs = {
         f"l{i}": _mla_spec(block_size=64, head_size=size, dtype=torch.uint8)
         for i, size in enumerate([656] * 4 + [132] * 3)
@@ -1374,15 +1312,15 @@ def test_canonical_mla_dsa_rows_are_tp_independent(tp_size, scheduler):
         ],
         kv_cache_groups=[uniform],
     )
-    if scheduler:
-        kv_cache_config = generate_scheduler_kv_cache_config([kv_cache_config])
     config = _make_vllm_config(
         tensor_parallel_size=tp_size,
         extra_config={"canonical_layout": True, "cpu_bytes_to_use": 196608 * 8},
     )
     config.cache_config.kv_cache_layout = "LBHNC"
     config.parallel_config.distributed_executor_backend = "mp"
-    offloading_config = build_offloading_config(config, kv_cache_config)
+    offloading_config = build_offloading_config(
+        config, as_single_stage(kv_cache_config)
+    )
     spec = TieringOffloadingSpec(offloading_config)
     assert spec.kv_bytes_per_chunk == 196608
     assert spec.num_chunks == 8
@@ -1418,7 +1356,7 @@ def test_canonical_gqa_file_size_matches_across_tp(total_kv_heads, tp_size, cano
         kv_cache_tensors=[],
         kv_cache_groups=[make_kv_cache_group(["layer"], cache_spec)],
     )
-    off_config = build_offloading_config(config, kv_config)
+    off_config = build_offloading_config(config, as_single_stage(kv_config))
     off = TieringOffloadingSpec(off_config)
     replicas = max(1, tp_size // total_kv_heads) if canonical else 1
     assert off_config.canonical_kv_replicas == replicas

@@ -630,7 +630,7 @@ def test_hisparse_indexer_offload_is_capped_by_missing_host_prefix():
 def test_connector_completes_partial_prefix_without_importing_missing_host_kv(
     nested, available_tokens, imported_tokens, host_blocks
 ):
-    from tests.v1.kv_connector.unit.utils import create_vllm_config
+    from tests.v1.kv_connector.unit.utils import as_single_stage, create_vllm_config
     from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
     from vllm.v1.kv_offload.base import (
         CompletedTransfer,
@@ -666,7 +666,7 @@ def test_connector_completes_partial_prefix_without_importing_missing_host_kv(
             )
     config = create_vllm_config(block_size=HISPARSE_BLOCK_SIZE, **options)
     connector = KVConnectorFactory.create_connector(
-        config, KVConnectorRole.SCHEDULER, manager.kv_cache_config
+        config, KVConnectorRole.SCHEDULER, as_single_stage(manager.kv_cache_config)
     )
     connector.bind_kv_cache_manager(manager)
     scheduler = SimpleNamespace(connector=connector, kv_cache_manager=manager)
