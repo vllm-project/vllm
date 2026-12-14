@@ -559,7 +559,7 @@ pub struct AllowedTool {
 }
 
 /// Tool reference of the Responses API `allowed_tools` tool choice.
-#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "type")]
 #[serde(rename_all = "snake_case")]
 pub enum ToolReference {
@@ -567,6 +567,22 @@ pub enum ToolReference {
     Function { name: String },
     #[serde(untagged)]
     Hosted(HostedToolReference),
+}
+
+impl<'de> Deserialize<'de> for ToolReference {
+    /// Dispatches on `type`, so an unknown type gets an error that names it.
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = Value::deserialize(deserializer)?;
+        if value.get("type").and_then(Value::as_str) == Some("function") {
+            let FunctionChoice { name } =
+                FunctionChoice::deserialize(value).map_err(de::Error::custom)?;
+            Ok(Self::Function { name })
+        } else {
+            HostedToolReference::deserialize(value)
+                .map(Self::Hosted)
+                .map_err(de::Error::custom)
+        }
+    }
 }
 
 /// A reference to a hosted tool (`{"type": "mcp", "server_label": ...}`,
@@ -581,7 +597,7 @@ pub struct HostedToolReference {
     pub fields: Map<String, Value>,
 }
 
-/// The hosted tool types of the OpenAI Responses API.
+/// Hosted tool choices also accept `computer_use` alongside the types in `ResponsesTool`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HostedToolType {

@@ -264,8 +264,9 @@ def _fused_moe_lora_one_shot_kernel(
     # Clamp rank offsets so OOB rows of A / B map to address 0; the mask
     # zeros the loaded values. Required when BLOCK_R > actual_rank
     # (e.g. rank=4 padded to 16) -- without clamping, tl.load would address
-    # the next expert's memory.
-    safe_offs_r = tl.where(rank_mask, offs_r, 0)
+    # the next expert's memory. Skipped otherwise: the clamp hides the
+    # contiguity of B's rank dim and scalarizes its loads.
+    safe_offs_r = offs_r if actual_rank == BLOCK_R else tl.where(rank_mask, offs_r, 0)
     offs_k = tl.arange(0, BLOCK_K)
 
     x_ptrs = x_ptr + offs_x_row[:, None] * stride_xm + offs_k[None, :] * stride_xk
@@ -616,8 +617,8 @@ def _fused_moe_lora_small_batch_kernel(
     # Clamp OOB rank lanes so they address row 0 of A/B; the mask zeros
     # the loaded values. Required when BLOCK_R > actual_rank (e.g. rank=4
     # padded to 16) -- without clamping, tl.load would address the next
-    # expert's memory.
-    safe_offs_r = tl.where(rank_mask, offs_r, 0)
+    # expert's memory. Skipped otherwise, as in the one-shot kernel.
+    safe_offs_r = offs_r if actual_rank == BLOCK_R else tl.where(rank_mask, offs_r, 0)
     offs_k = tl.arange(0, BLOCK_K)
 
     # Persistent stride loop: when grid < work_total each program walks
@@ -1080,7 +1081,11 @@ def _fused_moe_lora_kernel(
     )
     # get a_ptr,b_ptr,c_ptr
     cur_a_ptr = a_ptr + (slice_id % num_slice_a) * slice_a_size
-    cur_b_ptr = tl.load(b_ptr + slice_id).to(tl.pointer_type(c_ptr.dtype.element_ty))
+    if c_ptr.dtype.element_ty == tl.float32:
+        w_dtype = a_ptr.dtype.element_ty
+    else:
+        w_dtype = c_ptr.dtype.element_ty
+    cur_b_ptr = tl.load(b_ptr + slice_id).to(tl.pointer_type(w_dtype))
     cur_c_ptr = c_ptr + (slice_id % num_slice_c) * slice_c_size
 
     offs_k = pid_sk * BLOCK_SIZE_K + tl.arange(0, BLOCK_SIZE_K)
@@ -1177,8 +1182,7 @@ def _fused_moe_lora_kernel(
         # branches (TMA desc path returns fp32, tl.load returns the pointer's
         # element type). Casting to bfloat16 here silently changes fp16 LoRA
         # operands and can produce incorrect results.
-        dot_dtype = a_ptr.dtype.element_ty
-        accumulator += tl.dot(a.to(dot_dtype), b.to(dot_dtype))
+        accumulator += tl.dot(a.to(w_dtype), b.to(w_dtype))
 
     if MUL_ROUTED_WEIGHT:
         moe_weight = tl.load(topk_weights_ptr + offs_token, mask=token_mask, other=0.0)
@@ -1662,7 +1666,7 @@ def _fused_moe_lora(
 
     a_intermediate_cache1 = torch.zeros(
         intermediate_cache_shape,
-        dtype=output.dtype,
+        dtype=torch.float32 if shrink_split_k > 1 else output.dtype,
         device=device,
     )
 
