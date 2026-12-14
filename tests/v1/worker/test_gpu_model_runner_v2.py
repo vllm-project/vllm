@@ -58,6 +58,7 @@ def test_prompt_tail_keeps_decode_graph_bound(monkeypatch, eligible, expected_bo
     runner = Mock(
         lora_config=None,
         aux_output_connector=None,
+        hidden_state_handoff=None,
         encoder_cache=None,
         pcp_manager=None,
         is_encoder_decoder=False,
