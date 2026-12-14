@@ -284,11 +284,7 @@ def lm_head_padding_size(tp_size: int) -> int:
 # The kernel-selection scheme of each copy, and the errors of a backend that
 # has no kernel for it.
 _COPY_SCHEMES = {"fp8": "fp8_w8a8", "nvfp4": "nvfp4_w4a16"}
-_NO_KERNEL_ERRORS = (
-    "Failed to find a kernel",
-    "requires a kernel",
-    "Forced NVFP4 kernel",
-)
+_NO_KERNEL_ERRORS = ("Failed to find a kernel", "requires a kernel")
 
 
 def _forced_backend_has_no_kernel(error: ValueError, quantization: str) -> bool:
