@@ -492,7 +492,12 @@ class Qwen4ExpModel(nn.Module):
             device = self.hyper_connection_mixer.hc_norm.weight.device
             torch.utils.swap_tensors(buffer, torch.empty_like(buffer, device=device))
         if self.mono is not None:
-            self.mono.build()
+            if self.mono.runner is None:
+                self.mono.build()
+            else:
+                # a weight reload (RL weight sync): rebuilding would move every
+                # packed view and table the captured CUDA graphs hold
+                self.mono.repack()
 
     def mono_forward(
         self,

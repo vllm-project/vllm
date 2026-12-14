@@ -811,6 +811,47 @@ class MonoDecode:
             nbytes / 2**30,
         )
 
+    def repack(self) -> int:
+        """A weight reload: re-pack every view into the tensors packed at build, so
+        the pointer tables and captured CUDA graphs keep their addresses. Returns the
+        bytes written."""
+        P = _mono().packing
+        layers = self.model.layers
+        n = 0
+        with torch.inference_mode():
+            if self.full:
+                for i, k in enumerate(self.kinds):
+                    new = (
+                        _Views.build(layers[i], self.moe_fmt)
+                        if k == "gdn"
+                        else _att_views(layers[i], self.moe_fmt)
+                    )
+                    n += _refill(self.views[i], new, f"views[{i}]")
+                for i in self.ple_views:
+                    n += _refill(
+                        self.ple_views[i], P.pack_ple(layers[i].ple), f"ple_views[{i}]"
+                    )
+                n += _refill(
+                    self.final_views,
+                    _mixer_views(self.model.hyper_connection_mixer),
+                    "final_views",
+                )
+            else:
+                for i in sorted(self.in_group):
+                    new = _Views.build(layers[i], self.moe_fmt)
+                    n += _refill(self.views[i], new, f"views[{i}]")
+                for i in self.heads:
+                    new = _Views.build(
+                        layers[i],
+                        self.moe_fmt,
+                        moe_only=True,
+                        o_proj=self.head_kind[i] == "qsa",
+                    )
+                    n += _refill(self.views[i], new, f"views[{i}]")
+        torch.accelerator.synchronize()
+        logger.info("Qwen4 monokernel: re-packed %.2f GB of views", n / 2**30)
+        return n
+
     def _full_keys(self, R: int, caches) -> list:
         C = _mono().config
         conv, ssm = caches
@@ -1347,6 +1388,25 @@ class MonoDraft:
         self._precompiled = False
         logger.info("Qwen4 monokernel: the MTP drafter's steps as launches")
 
+    def repack(self) -> int:
+        """A weight reload: re-pack the QSA layer, final mixer and input fusion in
+        place (see `MonoDecode.repack`). Returns the bytes written."""
+        P = _mono().packing
+        n = 0
+        with torch.inference_mode():
+            n += _refill(
+                self.views, _att_views(self.model.layers[0], self.moe_fmt), "views"
+            )
+            n += _refill(
+                self.final_views,
+                _mixer_views(self.model.hyper_connection_mixer),
+                "final_views",
+            )
+            n += _refill(self.fusion, P.pack_mtp_fusion(self.model), "fusion")
+        torch.accelerator.synchronize()
+        logger.info("Qwen4 monokernel drafter: re-packed %.2f GB", n / 2**30)
+        return n
+
     def _key(self, R: int, n: int):
         C = _mono().config
         return C.MonoBuild(
@@ -1476,20 +1536,58 @@ def _compile_key(key) -> None:
 
 def precompile(keys) -> None:
     """Compile `keys` in up to 16 processes (FlyDSL's compile-only mode, to its
-    disk cache)."""
+    disk cache); in this process when it is daemonic (e.g. an engine worker
+    started by a Ray actor), as a daemonic process cannot have children."""
+    import multiprocessing
     import time
     from concurrent.futures import ProcessPoolExecutor
-    from multiprocessing import get_context
 
     keys = list(dict.fromkeys(keys))
     t0 = time.perf_counter()
-    with ProcessPoolExecutor(min(16, len(keys)), mp_context=get_context("spawn")) as ex:
-        list(ex.map(_compile_key, keys))
+    if multiprocessing.current_process().daemon:
+        for key in keys:
+            _compile_key(key)
+    else:
+        ctx = multiprocessing.get_context("spawn")
+        with ProcessPoolExecutor(min(16, len(keys)), mp_context=ctx) as ex:
+            list(ex.map(_compile_key, keys))
     logger.info(
         "Qwen4 monokernel: compiled %d launches in %.0f s",
         len(keys),
         time.perf_counter() - t0,
     )
+
+
+def _refill(old, new, path: str) -> int:
+    """Copy the freshly packed views `new` into the views `old` packed at build,
+    leaf by leaf; returns the bytes written. A leaf that aliases a vLLM param
+    whose storage a reload replaced still gets its new values, as the copy lands
+    in the storage the launches read."""
+    if isinstance(old, torch.Tensor):
+        if not isinstance(new, torch.Tensor) or (old.shape, old.dtype) != (
+            new.shape,
+            new.dtype,
+        ):
+            raise ValueError(f"Qwen4 monokernel reload: {path} changed layout")
+        if old.data_ptr() == new.data_ptr():
+            return 0
+        old.copy_(new)
+        return old.numel() * old.element_size()
+    if isinstance(old, dict):
+        if not isinstance(new, dict) or old.keys() != new.keys():
+            raise ValueError(f"Qwen4 monokernel reload: {path} keys changed")
+        return sum(_refill(old[k], new[k], f"{path}.{k}") for k in old)
+    if isinstance(old, (list, tuple)):
+        if not isinstance(new, (list, tuple)) or len(old) != len(new):
+            raise ValueError(f"Qwen4 monokernel reload: {path} length changed")
+        return sum(
+            _refill(o, x, f"{path}[{i}]") for i, (o, x) in enumerate(zip(old, new))
+        )
+    if old != new:
+        raise ValueError(
+            f"Qwen4 monokernel reload: {path} changed ({old!r} -> {new!r})"
+        )
+    return 0
 
 
 def _tensors(v):
