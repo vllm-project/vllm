@@ -79,25 +79,70 @@ def rotate_indexer(x, positions, rope_dim, parameters, inverse=None):
     return torch.cat((nope, rotated.to(x.dtype)), dim=-1)
 
 
-def expand_groups(group_ids, positions, ratio, active=None):
-    offsets = torch.arange(ratio, device=group_ids.device)
-    upper = positions // ratio
-    live = positions >= 0
-    if active is not None:
-        live = live & active
-    history = group_ids[..., None] * ratio + offsets
-    valid = (group_ids >= 0) & (group_ids < upper[:, None]) & live[:, None]
-    history = torch.where(valid[..., None], history, -1)
-    tail = upper[:, None] * ratio + offsets
-    tail = torch.where(live[:, None] & (tail <= positions[:, None]), tail, -1)
-    candidates = torch.cat((history.flatten(1), tail), -1).int()
-    valid = candidates >= 0
-    destinations = torch.where(
-        valid,
-        valid.long().cumsum(-1) - 1,
-        valid.sum(-1, keepdim=True) + (~valid).long().cumsum(-1) - 1,
+@triton.jit(do_not_specialize=["groups"])
+def _expand_groups_kernel(
+    out_ptr,
+    group_ids_ptr,
+    positions_ptr,
+    active_ptr,
+    group_stride,
+    out_stride,
+    groups,
+    RATIO: tl.constexpr,
+    BLOCK: tl.constexpr,
+    HAS_ACTIVE: tl.constexpr,
+):
+    # One program per token: selected groups expand to their member tokens,
+    # then the current partial group up to the position; live entries are
+    # packed to the front and the rest of the row is -1.
+    token = tl.program_id(0).to(tl.int64)
+    position = tl.load(positions_ptr + token).to(tl.int64)
+    live = position >= 0
+    if HAS_ACTIVE:
+        live = live & (tl.load(active_ptr + token) != 0)
+    upper = tl.where(position >= 0, position // RATIO, -1)
+    j = tl.arange(0, BLOCK).to(tl.int64)
+    history_len = groups * RATIO
+    in_history = j < history_len
+    group = tl.load(
+        group_ids_ptr + token * group_stride + j // RATIO, mask=in_history, other=-1
+    ).to(tl.int64)
+    history_ok = in_history & (group >= 0) & (group < upper) & live
+    tail = upper * RATIO + (j - history_len)
+    tail_ok = (j >= history_len) & (j < history_len + RATIO) & live & (tail <= position)
+    valid = history_ok | tail_ok
+    candidate = tl.where(history_ok, group * RATIO + j % RATIO, tail)
+    destination = tl.cumsum(valid.to(tl.int32), axis=0) - 1
+    num_valid = tl.sum(valid.to(tl.int32), axis=0)
+    tl.store(out_ptr + token * out_stride + destination, candidate.to(tl.int32), mask=valid)
+    tl.store(
+        out_ptr + token * out_stride + j,
+        tl.full((BLOCK,), -1, tl.int32),
+        mask=(j >= num_valid) & (j < history_len + RATIO),
     )
-    return torch.empty_like(candidates).scatter(-1, destinations, candidates)
+
+
+def expand_groups(group_ids, positions, ratio, active=None):
+    # The kernel walks each row's groups and the per-token vectors with unit stride.
+    group_ids, positions = group_ids.contiguous(), positions.contiguous()
+    active = None if active is None else active.contiguous()
+    rows, groups = group_ids.shape
+    width = groups * ratio + ratio
+    out = torch.empty((rows, width), dtype=torch.int32, device=group_ids.device)
+    if rows:
+        _expand_groups_kernel[(rows,)](
+            out,
+            group_ids,
+            positions,
+            positions if active is None else active,
+            group_ids.stride(0),
+            out.stride(0),
+            groups,
+            RATIO=ratio,
+            BLOCK=triton.next_power_of_2(width),
+            HAS_ACTIVE=active is not None,
+        )
+    return out
 
 
 def select_groups(logits, upper, budget):
