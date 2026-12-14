@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -86,7 +86,7 @@ def get_fake_allocate_slots_fn(original_allocate_slots_fn: Callable):
         delay_cache_blocks: bool = False,
         num_encoder_tokens: int = 0,
         full_sequence_must_fit: bool = False,
-        reserved_slabs: int = 0,
+        reserved_blocks: Mapping[int, int] | None = None,
         has_scheduled_reqs: bool = True,
         skip_zeroing_group_ids: tuple[int, ...] = (),
     ):
@@ -101,7 +101,7 @@ def get_fake_allocate_slots_fn(original_allocate_slots_fn: Callable):
             delay_cache_blocks,
             num_encoder_tokens,
             full_sequence_must_fit,
-            reserved_slabs,
+            reserved_blocks,
             has_scheduled_reqs,
             skip_zeroing_group_ids,
         )

@@ -18,7 +18,7 @@ import heapq
 import itertools
 import math
 import time
-from collections import deque
+from collections import Counter, deque
 from collections.abc import Iterator, Mapping, Sequence
 from typing import TYPE_CHECKING, NamedTuple
 
@@ -586,10 +586,9 @@ class PrefillHold:
                 yield remaining
         sched = self._scheduler
         num_prefill_tokens = sched.prefill_estimator.num_prefill_tokens
-        # Free KV slabs if the last release stopped for lack of them.
-        free = (
-            sched.kv_cache_manager.get_num_free_slabs()
-            - sched._inflight_prefill_reserved_slabs()
+        # KV blocks to hold if the last release stopped for lack of slabs.
+        held = (
+            sched._inflight_prefill_reserved_blocks()
             if sched.prefill_kv_stopped
             else None
         )
@@ -603,9 +602,9 @@ class PrefillHold:
             if slots < 0:
                 return
             remaining = num_prefill_tokens(req)
-            if free is not None:
-                free -= self._num_slabs_to_admit(req, req.num_tokens - remaining)
-                if free < 0:
+            if held is not None:
+                held += self._num_blocks_to_admit(req, req.num_tokens - remaining)
+                if sched.kv_cache_manager.get_num_free_slabs(held) < 0:
                     return
             # Full prefix hits leave 1 token, which the scheduler never defers.
             if remaining > 1:
@@ -629,13 +628,19 @@ class PrefillHold:
         )
         return filter(sched._can_start_waiting, head)
 
-    def _num_slabs_to_admit(self, request: "Request", cached_tokens: int) -> int:
-        """Roughly the KV slabs a waiting request needs to be admitted: those
-        of its full sequence it lacks, less its prefix hit's share."""
-        slabs = self._scheduler._remaining_prefill_slabs(request)
+    def _num_blocks_to_admit(
+        self, request: "Request", cached_tokens: int
+    ) -> Counter[int]:
+        """Roughly the KV blocks per group a waiting request needs to be
+        admitted: those of its full sequence it lacks, less its prefix hit's
+        share."""
+        blocks = self._scheduler._request_remaining_blocks(request)
         if request.num_computed_tokens or not cached_tokens:
-            return slabs
-        return slabs - slabs * cached_tokens // max(request.num_tokens, 1)
+            return blocks
+        num_tokens = max(request.num_tokens, 1)
+        return Counter(
+            {g: n - n * cached_tokens // num_tokens for g, n in blocks.items()}
+        )
 
     def on_dp_sync(self, rows: Sequence[Sequence[float]], idle: bool) -> None:
         """Apply all ranks' rows from a DP state sync, resetting if all idle."""

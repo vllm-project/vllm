@@ -1210,7 +1210,9 @@ class HiSparseKVCacheCoordinator(KVCacheCoordinator):
 
     hisparse: HiSparseCoordinator
 
-    def remaining_slabs(self, request: Request, num_tokens: int, main_end: int) -> int:
+    def get_remaining_blocks(
+        self, request: Request, num_tokens: int, main_end: int
+    ) -> Counter[int]:
         hisparse = self.hisparse
         host = hisparse.host_manager
         assert host is not None
@@ -1225,8 +1227,11 @@ class HiSparseKVCacheCoordinator(KVCacheCoordinator):
         )
         if needed > host.block_pool.get_num_free_blocks():
             # Keep new prefills waiting until the admitted request can finish on host.
-            return hisparse.gpu_pool.num_gpu_blocks + 1
-        return super().remaining_slabs(request, num_tokens, main_end)
+            device = hisparse.device_managers[0]
+            return Counter(
+                {device.kv_cache_group_id: 2 * len(device.block_pool.blocks)}
+            )
+        return super().get_remaining_blocks(request, num_tokens, main_end)
 
     def estimate_full_slabs(self, plan: StepPlan, full_num_tokens: int) -> int:
         hisparse = self.hisparse
@@ -1266,7 +1271,9 @@ class HiSparseKVCacheCoordinator(KVCacheCoordinator):
                 )
         return required
 
-    def allocate(self, plan: StepPlan, keep_free: int) -> list[BlockSelection] | None:
+    def allocate(
+        self, plan: StepPlan, keep_free: int, reserved: Mapping[int, int]
+    ) -> list[BlockSelection] | None:
         """Allocate host blocks and device blocks, releasing pages for the hot
         buffer if short."""
         hisparse = self.hisparse
@@ -1280,7 +1287,7 @@ class HiSparseKVCacheCoordinator(KVCacheCoordinator):
         )
         if num_host_slabs > host_pool.slab_pool.get_num_free_slabs():
             return None
-        selections = super().allocate(plan, keep_free)
+        selections = super().allocate(plan, keep_free, reserved)
         # Allocating the hot buffer could evict a prefix hit before it is claimed.
         if selections is None and hisparse.device_managers and not any(plan.hits):
             # Bound the shortfall as if no free block of a held slab is reused.
@@ -1289,15 +1296,16 @@ class HiSparseKVCacheCoordinator(KVCacheCoordinator):
                 for g in plan.groups
             )
             available = hisparse.gpu_pool.slab_pool.get_num_free_slabs()
+            kept = keep_free + self.get_num_slabs(reserved)
             if hisparse.try_preallocate_hot(
                 request.request_id,
-                keep_free + new_slabs - available,
-                available - keep_free,
+                kept + new_slabs - available,
+                available - kept,
                 counts["total_computed_tokens"],
                 counts["num_local_computed_tokens"],
             ):
                 plan = self.plan_step(request, plan.hits, **counts)
-                selections = super().allocate(plan, keep_free)
+                selections = super().allocate(plan, keep_free, reserved)
         if selections is None:
             return None
         host_pool.touch(host_step.hits)

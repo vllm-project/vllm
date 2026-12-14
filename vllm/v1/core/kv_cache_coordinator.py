@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from abc import ABC, abstractmethod
-from collections.abc import Iterable, Sequence, Set
+from collections import Counter
+from collections.abc import Iterable, Mapping, Sequence, Set
 from dataclasses import dataclass
 from typing import Any
 
@@ -73,10 +74,18 @@ class StepPlan:
     counts: dict[str, Any]
     groups: list[GroupStep]
 
-    def num_slabs(self, preferred: bool = False) -> int:
-        """Free slabs the step takes, at least or where the groups prefer."""
+    def num_slabs(
+        self, preferred: bool = False, extra: Mapping[int, int] | None = None
+    ) -> int:
+        """Free slabs the step takes, with `extra` more blocks per group id, at
+        least or where the groups prefer. Each group's free blocks count once
+        for all of its blocks."""
+        extra = extra or {}
         return sum(
-            len(g.reopened_slabs) + g.num_new_slabs(g.num_blocks, preferred)
+            len(g.reopened_slabs)
+            + g.num_new_slabs(
+                g.num_blocks + extra.get(g.manager.kv_cache_group_id, 0), preferred
+            )
             for g in self.groups
         )
 
@@ -229,23 +238,31 @@ class KVCacheCoordinator(ABC):
             manager.block_size for manager in self.single_type_managers
         )
 
-    def remaining_slabs(self, request: Request, num_tokens: int, main_end: int) -> int:
-        """Reserve the remaining sequence of an already admitted request in whole
-        slabs: free blocks of held slabs serve every request of the group, so a
-        reservation cannot count on them."""
+    def get_remaining_blocks(
+        self, request: Request, num_tokens: int, main_end: int
+    ) -> Counter[int]:
+        """Blocks per group id an admitted request still takes to hold
+        `num_tokens` tokens."""
         computed = request.num_computed_tokens
-        return sum(
-            cdiv(
-                m.get_num_blocks_to_reserve(
+        return Counter(
+            {
+                m.kv_cache_group_id: m.get_num_blocks_to_reserve(
                     request,
                     (),
                     total_computed_tokens=computed,
                     num_local_computed_tokens=computed,
                     num_tokens_main_model=main_end,
                     num_tokens=num_tokens,
-                ),
-                m.block_pool.blocks_per_slab,
-            )
+                )
+                for m in self.device_managers
+            }
+        )
+
+    def get_num_slabs(self, blocks: Mapping[int, int]) -> int:
+        """Free slabs `blocks` more blocks per group id take beyond the free
+        blocks of held slabs."""
+        return sum(
+            m.block_pool.slabs_to_cover(blocks.get(m.kv_cache_group_id, 0))
             for m in self.device_managers
         )
 
@@ -293,22 +310,24 @@ class KVCacheCoordinator(ABC):
             "num_tokens_main_model": full_num_tokens,
             "num_tokens": full_num_tokens,
         }
-        return sum(
-            len(g.reopened_slabs)
-            + g.num_new_slabs(
-                max(
-                    g.num_blocks,
-                    g.manager.get_num_blocks_to_reserve(plan.request, g.hits, **counts),
-                )
+        extra = {
+            g.manager.kv_cache_group_id: max(
+                0,
+                g.manager.get_num_blocks_to_reserve(plan.request, g.hits, **counts)
+                - g.num_blocks,
             )
             for g in plan.groups
-        )
+        }
+        return plan.num_slabs(extra=extra)
 
-    def allocate(self, plan: StepPlan, keep_free: int) -> list[BlockSelection] | None:
-        """Claim the planned blocks if the free slabs cover them and `keep_free`
-        more, or return None and change nothing.
+    def allocate(
+        self, plan: StepPlan, keep_free: int, reserved: Mapping[int, int]
+    ) -> list[BlockSelection] | None:
+        """Claim the planned blocks if the free slabs cover them, the `reserved`
+        blocks per group id and `keep_free` more slabs, or return None and
+        change nothing.
 
-        A step that leaves slabs to others must fit where its groups prefer to
+        A step that leaves room to others must fit where its groups prefer to
         put the blocks: squeezing into slabs other requests hold would evict
         their cached blocks. Every group gets the slabs it needs at least;
         whole slabs beyond those come from the spare ones in group order. Groups
@@ -316,14 +335,15 @@ class KVCacheCoordinator(ABC):
         Mamba states of other requests keep room to grow.
         """
         num_free_slabs = self.slab_pool.get_num_free_slabs()
-        if not any(g.num_blocks or g.hits for g in plan.groups):
+        leaves_room = keep_free or any(reserved.values())
+        if not leaves_room and not any(g.num_blocks or g.hits for g in plan.groups):
             # Most decode steps stay in their blocks.
-            if keep_free > num_free_slabs:
-                return None
             return [(g.hits, []) for g in plan.groups]
-        if keep_free and plan.num_slabs(preferred=True) + keep_free > num_free_slabs:
+        if leaves_room and (
+            plan.num_slabs(preferred=True, extra=reserved) + keep_free > num_free_slabs
+        ):
             return None
-        spare = num_free_slabs - keep_free - plan.num_slabs()
+        spare = num_free_slabs - keep_free - plan.num_slabs(extra=reserved)
         if spare < 0:
             return None
         preferred = spare
@@ -352,13 +372,15 @@ class KVCacheCoordinator(ABC):
             selections.append((g.hits, blocks))
         return selections
 
-    def get_num_growth_slabs(self, num_tokens: int) -> int:
-        """Slabs a running request takes to grow by `num_tokens`. Mamba managers
-        already account for their speculative state blocks."""
-        return sum(
-            cdiv(cdiv(num_tokens, m.block_size), m.block_pool.blocks_per_slab)
-            for m in self.single_type_managers
-            if not isinstance(m, MambaManager)
+    def get_growth_blocks(self, num_tokens: int) -> Counter[int]:
+        """Blocks per group id a running request takes to grow by `num_tokens`.
+        Mamba managers already account for their speculative state blocks."""
+        return Counter(
+            {
+                m.kv_cache_group_id: cdiv(num_tokens, m.block_size)
+                for m in self.device_managers
+                if not isinstance(m, MambaManager)
+            }
         )
 
     def get_num_state_headroom_slabs(self, request_id: str, num_tokens: int) -> int:

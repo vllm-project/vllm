@@ -1044,7 +1044,7 @@ def test_hisparse_hot_transition_releases_pages_before_next_prefill_chunk(
     # preallocated hot buffer.
     reserved = 3 if packed_indexer else 0
     blocks = manager.allocate_slots(
-        request, 2 * HISPARSE_BLOCK_SIZE, reserved_slabs=reserved
+        request, 2 * HISPARSE_BLOCK_SIZE, reserved_blocks={2: reserved}
     )
 
     assert blocks is not None
@@ -1299,9 +1299,9 @@ def test_hisparse_inflight_host_import_reserves_remaining_gpu_pages():
     imported_tokens = 4 * HISPARSE_BLOCK_SIZE
 
     assert allocate_external_prefix(manager, request, imported_tokens) is not None
-    required = manager.coordinator.remaining_slabs(
+    required = manager.coordinator.get_remaining_blocks(
         request, request.num_tokens, request.num_tokens
-    )
+    ).total()
 
     assert required == 4
 
@@ -1380,9 +1380,9 @@ def test_hisparse_async_import_preserves_hot_transition_reservation(tmp_path):
     assert manager.get_num_free_slabs() == 13
     second = _add_hisparse_request(scheduler, "second", 2, offset=1000)
     assert second.status == RequestStatus.WAITING
-    assert scheduler._remaining_prefill_slabs(first) == 14
+    assert scheduler._request_remaining_blocks(first).total() == 14
     assert manager.get_num_free_slabs() == 13
-    assert manager.allocate_slots(first, 2 * block, reserved_slabs=8) is None
+    assert manager.allocate_slots(first, 2 * block, reserved_blocks={2: 8}) is None
     assert manager.get_num_free_slabs() == 13
     assert manager.allocate_slots(first, 2 * block) is not None
 
@@ -6282,9 +6282,9 @@ def test_can_fit_full_sequence_swa_cap_admits_long_prompt(make_layer, num_blocks
     assert (blocks is not None) is fits
 
 
-@pytest.mark.parametrize(("reserved_slabs", "fits"), [(4, True), (10, False)])
+@pytest.mark.parametrize(("reserved_blocks", "fits"), [(4, True), (10, False)])
 def test_full_sequence_admission_reserves_device_blocks_for_immediate_chunk(
-    reserved_slabs, fits
+    reserved_blocks, fits
 ):
     """Reservations constrain the current allocation, not the entire prompt."""
     block_size = 16
@@ -6312,7 +6312,7 @@ def test_full_sequence_admission_reserves_device_blocks_for_immediate_chunk(
         request,
         block_size,
         full_sequence_must_fit=True,
-        reserved_slabs=reserved_slabs,
+        reserved_blocks={0: reserved_blocks},
     )
 
     assert (blocks is not None) is fits
@@ -7918,10 +7918,10 @@ def test_group_order_cannot_fail_an_allocation_that_fits():
     assert manager.slab_pool.get_num_free_slabs() == 0
 
 
-@pytest.mark.parametrize("reserved_slabs", [1, 2])
-def test_reserved_slabs_keep_reservations_free_blocks(reserved_slabs):
-    """A request that must leave slabs reserved takes whole slabs or waits: the
-    reservations count on the free blocks of held slabs."""
+@pytest.mark.parametrize("reserved_blocks", [4, 8])
+def test_reserved_blocks_keep_a_new_request_in_whole_slabs(reserved_blocks):
+    """A request that must leave blocks reserved takes whole slabs or waits:
+    squeezing into slabs other requests hold would evict their cached blocks."""
     manager = make_slab_kv_cache_manager(4)
     held = make_request("held", list(range(16)), 16, sha256)
     assert manager.allocate_slots(held, 16) is not None
@@ -7930,9 +7930,12 @@ def test_reserved_slabs_keep_reservations_free_blocks(reserved_slabs):
 
     request = make_request("request", list(range(100, 148)), 16, sha256)
     blocks = manager.allocate_slots(
-        request, 48, reserved_slabs=reserved_slabs, has_scheduled_reqs=False
+        request,
+        48,
+        reserved_blocks={0: reserved_blocks},
+        has_scheduled_reqs=False,
     )
-    if reserved_slabs == 2:
+    if reserved_blocks == 8:
         assert blocks is None
         assert manager.slab_pool.get_num_free_slabs() == 2
     else:

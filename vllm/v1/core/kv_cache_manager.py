@@ -2,7 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import itertools
-from collections.abc import Iterable, Sequence
+from collections import Counter
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Literal, overload
 
@@ -259,19 +260,22 @@ class KVCacheManager:
         """
         return self.slab_pool.get_usage()
 
-    def get_num_free_slabs(self) -> int:
-        """Free slabs, including those that keep cached blocks."""
-        return self.slab_pool.get_num_free_slabs()
+    def get_num_free_slabs(self, reserved: Mapping[int, int] | None = None) -> int:
+        """Free slabs, including those that keep cached blocks, left once the
+        `reserved` blocks per group id are held."""
+        num_free_slabs = self.slab_pool.get_num_free_slabs()
+        return num_free_slabs - self.coordinator.get_num_slabs(reserved or {})
 
-    def get_num_growth_slabs(self, num_tokens: int) -> int:
-        """Slabs a running request takes to grow by `num_tokens`."""
-        return self.coordinator.get_num_growth_slabs(num_tokens)
+    def get_growth_blocks(self, num_tokens: int) -> Counter[int]:
+        """Blocks per group id a running request takes to grow by `num_tokens`."""
+        return self.coordinator.get_growth_blocks(num_tokens)
 
-    def get_remaining_slabs(
+    def get_remaining_blocks(
         self, request: Request, num_tokens: int, main_end: int
-    ) -> int:
-        """Slabs an admitted request still takes to hold `num_tokens` tokens."""
-        return self.coordinator.remaining_slabs(request, num_tokens, main_end)
+    ) -> Counter[int]:
+        """Blocks per group id an admitted request still takes to hold
+        `num_tokens` tokens."""
+        return self.coordinator.get_remaining_blocks(request, num_tokens, main_end)
 
     def make_prefix_cache_stats(self) -> PrefixCacheStats | None:
         """Get (and reset) the prefix cache stats.
@@ -469,7 +473,7 @@ class KVCacheManager:
         delay_cache_blocks: bool = False,
         num_encoder_tokens: int = 0,
         full_sequence_must_fit: bool = False,
-        reserved_slabs: int = 0,
+        reserved_blocks: Mapping[int, int] | None = None,
         has_scheduled_reqs: bool = True,
         skip_zeroing_group_ids: tuple[int, ...] = (),
     ) -> KVCacheBlocks | None:
@@ -497,11 +501,11 @@ class KVCacheManager:
                 free blocks to hold the full sequence, accounting for prefix cache hits
                 and sliding window. Used as an admission gate to prevent over-admitting
                 requests when chunked prefill would otherwise only check the first chunk
-            reserved_slabs: Number of free slabs that must be left available for
-                other in-flight sequences to complete. The actual allocation is only
-                made if it fits within (free slabs - reserved_slabs). Used to gate
+            reserved_blocks: Blocks per KV cache group id that must stay available
+                for other in-flight sequences to complete. The allocation is only
+                made if the free slabs still hold them afterwards. Used to gate
                 async KV-connector loads so their initial allocation cannot consume
-                slabs an already in-flight (prefilling) sequence is relying on.
+                blocks an already in-flight (prefilling) sequence is relying on.
             has_scheduled_reqs: Whether any requests are already scheduled to run
                 this step, controls whether watermark is applied.
             skip_zeroing_group_ids: Groups whose external-token blocks will be
@@ -630,7 +634,8 @@ class KVCacheManager:
             num_encoder_tokens=num_encoder_tokens,
             delay_cache_blocks=delay_cache_blocks,
         )
-        keep_free = reserved_slabs
+        reserved_blocks = reserved_blocks or {}
+        keep_free = 0
         if request.status in (RequestStatus.WAITING, RequestStatus.PREEMPTED):
             demand = SlabDemand(
                 full=self.coordinator.estimate_full_slabs(
@@ -647,9 +652,9 @@ class KVCacheManager:
             )
             if margin is None:
                 return None
-            keep_free += margin
+            keep_free = margin
 
-        selections = self.coordinator.allocate(plan, keep_free)
+        selections = self.coordinator.allocate(plan, keep_free, reserved_blocks)
         if selections is None:  # Allocation Failed
             return None
         new_blocks = self.coordinator.post_process_allocation(

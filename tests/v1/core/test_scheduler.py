@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import dataclasses
 import random
+from collections import Counter
 from concurrent.futures import Future
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -9412,8 +9413,8 @@ def test_async_load_admission_reads_parked_reservations_from_cache(monkeypatch):
         scheduler.add_request(request)
     scheduler.update_from_output(scheduler.schedule(), EMPTY_MODEL_RUNNER_OUTPUT)
 
-    remaining = Mock(wraps=scheduler._remaining_prefill_slabs)
-    monkeypatch.setattr(scheduler, "_remaining_prefill_slabs", remaining)
+    remaining = Mock(wraps=scheduler._request_remaining_blocks)
+    monkeypatch.setattr(scheduler, "_request_remaining_blocks", remaining)
     new_ids = [f"new{i}" for i in range(8)]
     for request in create_requests(num_requests=8, num_tokens=80, req_ids=new_ids):
         scheduler.add_request(request)
@@ -9421,7 +9422,9 @@ def test_async_load_admission_reads_parked_reservations_from_cache(monkeypatch):
 
     assert [call.args[0].request_id for call in remaining.call_args_list] == new_ids
     parked = scheduler._parked_reservations
-    assert scheduler._parked_reserved_slabs == sum(map(remaining, parked)) > 0
+    reserved = scheduler._parked_reserved_blocks
+    assert reserved == sum(map(remaining, parked), Counter())
+    assert reserved.total() > 0
 
 
 def test_failed_load_reservation_keeps_new_async_loads_out():
@@ -9484,8 +9487,8 @@ def _run_async_load_events(spec, num_spec_tokens, seed, on_demand):
 
     def check_reservations():
         parked = s._parked_reservations
-        assert parked == {r: s._remaining_prefill_slabs(r) for r in parked}
-        assert s._parked_reserved_slabs == sum(parked.values())
+        assert parked == {r: s._request_remaining_blocks(r) for r in parked}
+        assert s._parked_reserved_blocks == sum(parked.values(), Counter())
         if any(r.status != RequestStatus.WAITING_FOR_REMOTE_KVS for r in parked):
             events.add("promoted_load_held")
         # The queues' tally follows every transition too.
