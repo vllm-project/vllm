@@ -3776,7 +3776,7 @@ def test_cascade_store_feeds_backpressure_only_written_bytes(
     manager = TieringOffloadingManager(
         lock=manager_lock, primary_tier=primary, secondary_tiers=[tier]
     )
-    block_size = tier._block_size
+    block_size = tier.block_size_bytes
 
     update_bytes: list[int] = []
     real_update = detector.update
