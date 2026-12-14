@@ -505,6 +505,33 @@ def _prepare_topk_ids_for_cutlass_fp4_moe(
     return remap_topk_to_local(topk_ids, expert_map, out_dtype=torch.int32)
 
 
+def _uses_fused_fp4_silu_quant(
+    activation: MoEActivation,
+    activation_config: ApplyMoEActivationConfig | None,
+) -> bool:
+    return activation == MoEActivation.SILU and (
+        activation_config is None or activation_config.clamp_limit is None
+    )
+
+
+def _fp4_workspace_shapes(
+    experts: mk.FusedMoEExpertsModular,
+    M: int,
+    N: int,
+    K: int,
+    topk: int,
+    activation: MoEActivation,
+) -> tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...]]:
+    workspace1 = (M * topk, max(N, K))
+    workspace2 = (
+        (0,)
+        if _uses_fused_fp4_silu_quant(activation, experts.activation_config)
+        else (M * topk, experts.adjust_N_for_activation(N, activation))
+    )
+    output = (M, K)
+    return (workspace1, workspace2, output)
+
+
 def run_cutlass_moe_fp4(
     output: torch.Tensor,
     a: torch.Tensor,
@@ -520,7 +547,7 @@ def run_cutlass_moe_fp4(
     topk_ids: torch.Tensor,
     activation: MoEActivation,
     workspace13: torch.Tensor,
-    workspace2: torch.Tensor,
+    workspace2: torch.Tensor | None,
     m: int,
     n: int,
     k: int,
@@ -638,7 +665,6 @@ def run_cutlass_moe_fp4(
         num_topk,
     )
     c1 = _resize_cache(workspace13, (m * topk, w1_n))
-    c2 = _resize_cache(workspace2, (m * topk, n))
     c3 = _resize_cache(workspace13, (m * topk, k))
     ops.cutlass_fp4_moe_mm(
         c1,
@@ -652,9 +678,7 @@ def run_cutlass_moe_fp4(
         blockscale_offsets[:-1],
     )
     del rep_a_fp4, rep_a_blockscale
-    if activation == MoEActivation.SILU and (
-        activation_config is None or activation_config.clamp_limit is None
-    ):
+    if _uses_fused_fp4_silu_quant(activation, activation_config):
         # Fused SiLU+Mul+NVFP4 quantization
         # Note: c2 workspace is no longer needed since SiLU is fused with quantization.
         # c3 reuses workspace13 after c1 is consumed.
@@ -662,6 +686,8 @@ def run_cutlass_moe_fp4(
             c1, a2_gscale, expert_offsets, blockscale_offsets, num_topk
         )
     else:
+        assert workspace2 is not None
+        c2 = _resize_cache(workspace2, (m * topk, n))
         apply_moe_activation(
             activation,
             c2,
@@ -782,10 +808,7 @@ class CutlassExpertsFp4(mk.FusedMoEExpertsModular):
         expert_tokens_meta: mk.ExpertTokensMetadata | None,
         activation: MoEActivation,
     ) -> tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...]]:
-        workspace1 = (M * topk, max(2 * N, K))
-        workspace2 = (M * topk, N)
-        output = (M, K)
-        return (workspace1, workspace2, output)
+        return _fp4_workspace_shapes(self, M, N, K, topk, activation)
 
     def apply(
         self,
@@ -846,7 +869,7 @@ def run_cutlass_moe_mxfp4(
     topk_ids: torch.Tensor,
     activation: MoEActivation,
     workspace13: torch.Tensor,
-    workspace2: torch.Tensor,
+    workspace2: torch.Tensor | None,
     m: int,
     n: int,
     k: int,
@@ -932,7 +955,6 @@ def run_cutlass_moe_mxfp4(
         sorted_expert_ids,
     )
     c1 = _resize_cache(workspace13, (m * topk, w1_n))
-    c2 = _resize_cache(workspace2, (m * topk, n))
     c3 = _resize_cache(workspace13, (m * topk, k))
 
     ops.cutlass_mxfp4_moe_mm(
@@ -946,9 +968,7 @@ def run_cutlass_moe_mxfp4(
         blockscale_offsets[:-1],
     )
     del rep_a_fp4, rep_a_blockscale
-    if activation == MoEActivation.SILU and (
-        activation_config is None or activation_config.clamp_limit is None
-    ):
+    if _uses_fused_fp4_silu_quant(activation, activation_config):
         int_fp4, int_blockscale = ops.silu_and_mul_mxfp4_experts_quant(
             c1,
             expert_offsets,
@@ -958,6 +978,8 @@ def run_cutlass_moe_mxfp4(
             sorted_expert_ids,
         )
     else:
+        assert workspace2 is not None
+        c2 = _resize_cache(workspace2, (m * topk, n))
         apply_moe_activation(
             activation,
             c2,
@@ -1153,10 +1175,7 @@ class CutlassExpertsMxfp4(mk.FusedMoEExpertsModular):
         expert_tokens_meta: mk.ExpertTokensMetadata | None,
         activation: MoEActivation,
     ) -> tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...]]:
-        workspace1 = (M * topk, max(2 * N, K))
-        workspace2 = (M * topk, N)
-        output = (M, K)
-        return (workspace1, workspace2, output)
+        return _fp4_workspace_shapes(self, M, N, K, topk, activation)
 
     def apply(
         self,

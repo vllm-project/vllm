@@ -726,26 +726,21 @@ class MarlinExperts(LoRAExpertsMixin, MarlinExpertsBase):
         expert_tokens_meta: mk.ExpertTokensMetadata | None,
         activation: MoEActivation,
     ) -> tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...]]:
-        # Modular Kernel provisions output buffer from workspace1. However in
-        # the fused_marlin_moe() function, the final torch.sum(), is defined
-        # essentially as,
-        # `torch.sum(workspace1, dim=1, out=output)`
+        # Modular Kernel provisions output buffer from workspace1 (sizing
+        # common_workspace to max(prod(workspace1), prod(output))). However in
+        # the fused_marlin_moe() function, the final torch.sum() is defined
+        # essentially as:
+        # `torch.sum(intermediate_cache13, dim=1, out=output)`
         # Having overlapping input and output tensors for torch.sum seems
         # error prone and depends on how the torch.sum is implemented.
-        # For this reason we swap let the output buffer provision from
-        # workspace2.
-
-        # Workspace/IntermediateCache allocation matching fused_marlin_moe()
-        # workspace1 = (M * topk * max(2 * N, K),)
-        # workspace2 = (M * topk, N)
-
-        # Workspace/IntermediateCache allocation accounting for output buffer
-        # provisioning
-        workspace1 = (M * topk, max(N, K))
-        workspace2 = (M * topk * max(2 * N, K),)
+        # For this reason MarlinExperts.apply swaps the caches: workspace1
+        # holds intermediate_cache2 and workspace2 holds intermediate_cache13.
+        w13_num_shards = 2 if activation.is_gated else 1
+        intermediate_cache2_shape = (M * topk, N)
+        intermediate_cache13_shape = (M * topk * max(w13_num_shards * N, K),)
         output = (M, K)
 
-        return (workspace1, workspace2, output)
+        return (intermediate_cache2_shape, intermediate_cache13_shape, output)
 
     def apply(
         self,
