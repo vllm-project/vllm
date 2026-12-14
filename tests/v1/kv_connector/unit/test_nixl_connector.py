@@ -5070,7 +5070,7 @@ def test_compatibility_hash_validation(
         device="cpu",
     )
     decode_connector = NixlConnector(
-        local_vllm_config, KVConnectorRole.WORKER, kv_cache_config
+        local_vllm_config, KVConnectorRole.WORKER, as_single_stage(kv_cache_config)
     )
     decode_worker = decode_connector.connector_worker
     assert decode_worker is not None
