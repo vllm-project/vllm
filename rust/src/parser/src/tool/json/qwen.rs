@@ -1,8 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+use vllm_tokenizer::DecodedText;
+
 use super::{JsonToolCallConfig, JsonToolCallParser, JsonToolCallWhitespace};
-use crate::tool::{Result, StructuralTagBuilder, Tool, ToolParser, ToolParserOutput};
+use crate::tool::{
+    Result, StructuralTagBuilder, Tool, ToolParser, ToolParserContext, ToolParserOutput,
+};
 
 const QWEN3_JSON_CONFIG: JsonToolCallConfig = JsonToolCallConfig {
     parser_name: "Qwen3 JSON",
@@ -42,21 +46,18 @@ impl Qwen3JsonToolParser {
             inner: JsonToolCallParser::new(QWEN3_JSON_CONFIG),
         }
     }
+
+    pub fn create(ctx: ToolParserContext<'_>) -> Result<Box<dyn ToolParser>> {
+        Ok(Box::new(Self::new(ctx.tools)))
+    }
 }
 
 impl ToolParser for Qwen3JsonToolParser {
-    fn create(tools: &[Tool]) -> Result<Box<dyn ToolParser>>
-    where
-        Self: Sized + 'static,
-    {
-        Ok(Box::new(Self::new(tools)))
-    }
-
     fn structural_tag_builder(&self) -> Option<&dyn StructuralTagBuilder> {
         Some(xgrammar_structural_tag::Model::Qwen3.builder())
     }
 
-    fn parse_into(&mut self, chunk: &str, output: &mut ToolParserOutput) -> Result<()> {
+    fn parse_into(&mut self, chunk: DecodedText, output: &mut ToolParserOutput) -> Result<()> {
         self.inner.parse_into(chunk, output)
     }
 
@@ -73,6 +74,7 @@ impl ToolParser for Qwen3JsonToolParser {
 mod tests {
     use expect_test::expect;
     use thiserror_ext::AsReport;
+    use vllm_tokenizer::DecodedText;
 
     use super::Qwen3JsonToolParser;
     use crate::tool::test_utils::{collect_stream, split_by_chars, test_tools};
@@ -215,7 +217,7 @@ mod tests {
             let mut parser = Qwen3JsonToolParser::new(&test_tools());
             let mut output = ToolParserOutput::default();
 
-            parser.parse_into(chunk, &mut output).unwrap();
+            parser.parse_into(DecodedText::unattributed(chunk), &mut output).unwrap();
 
             // Not a tool-call start: released without waiting for the end of the stream.
             assert_eq!(output.normal_text(), chunk);
@@ -287,8 +289,7 @@ mod tests {
 
         let error = parser.finish().unwrap_err();
 
-        expect!["tool parser parsing failed: incomplete Qwen3 JSON tool call"]
-            .assert_eq(&error.to_report_string());
+        expect!["incomplete Qwen3 JSON tool call"].assert_eq(&error.to_report_string());
     }
 
     #[test]
@@ -310,7 +311,8 @@ mod tests {
 
     #[test]
     fn tool_framing_preserves_body_whitespace_across_chunk_boundaries() {
-        assert_tool_framing_preserves_body_whitespace::<Qwen3JsonToolParser>(
+        assert_tool_framing_preserves_body_whitespace(
+            Qwen3JsonToolParser::create,
             "\n",
             "<tool_call>\n{\"name\":\"get_weather\",\"arguments\":{}}\n</tool_call>",
         );

@@ -2,10 +2,16 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 use vllm_tokenizer::{DecodedText, DynTokenizer, Tokenizer};
+use winnow::Parser;
+use winnow::combinator::alt;
+use winnow::error::ErrMode;
+use winnow::stream::StreamIsPartial;
 use xgrammar_structural_tag::format::Format;
 
 use super::{ReasoningDelta, ReasoningError, Result};
-use crate::utils::partial_prefix_len;
+use crate::utils::{
+    Attributed, Marker, MarkerToken, attributed_with_markers, peek_markers, safe_text_len_mul,
+};
 
 /// Build a delimited reasoning parser with fixed text at each boundary.
 pub(crate) struct DelimitedReasoningParserBuilder {
@@ -16,6 +22,7 @@ pub(crate) struct DelimitedReasoningParserBuilder {
     after_start: &'static str,
     before_end: &'static str,
     after_end: &'static str,
+    implicit_ends: Vec<Marker>,
 }
 
 impl DelimitedReasoningParserBuilder {
@@ -33,6 +40,7 @@ impl DelimitedReasoningParserBuilder {
             after_start: "",
             before_end: "",
             after_end: "",
+            implicit_ends: Vec::new(),
         }
     }
 
@@ -60,6 +68,16 @@ impl DelimitedReasoningParserBuilder {
         self
     }
 
+    /// End reasoning without the end marker where any of `markers` begins,
+    /// such as a tool-call opener the model emits before closing its
+    /// reasoning. The marker itself stays in the content, for the tool parser.
+    /// Accepts an `Option`, so a tokenizer without the opener token adds none.
+    /// The output grammar excludes from reasoning the token a marker begins with.
+    pub(crate) fn with_implicit_ends(mut self, markers: impl IntoIterator<Item = Marker>) -> Self {
+        self.implicit_ends.extend(markers);
+        self
+    }
+
     /// Create one delimited parser state machine.
     pub(crate) fn build(self) -> Result<DelimitedReasoningParser> {
         let start_token_id = self.tokenizer.token_to_id(&self.start_token).ok_or_else(|| {
@@ -73,17 +91,33 @@ impl DelimitedReasoningParserBuilder {
             }
         })?;
 
+        let delimiter = |token: String, id: u32, before: &str| {
+            let token = MarkerToken { text: token, id };
+            (
+                Marker::token(&token),
+                Marker::text(before).then_token(&token),
+            )
+        };
+        let (start, framed_start) = delimiter(self.start_token, start_token_id, self.before_start);
+        let (end, framed_end) = delimiter(self.end_token, end_token_id, self.before_end);
+        let preserve_special_tokens = self.tokenizer.is_special_id(start_token_id)
+            || self.tokenizer.is_special_id(end_token_id);
+
         Ok(DelimitedReasoningParser {
             tokenizer: self.tokenizer,
-            framed_start_token: format!("{}{}", self.before_start, self.start_token),
-            start_token: self.start_token,
-            framed_end_token: format!("{}{}", self.before_end, self.end_token),
-            end_token: self.end_token,
+            start,
+            framed_start,
+            end,
+            framed_end,
             start_token_id,
             end_token_id,
+            before_start: self.before_start,
             after_start: self.after_start,
             after_end: self.after_end,
+            preserve_special_tokens,
+            implicit_ends: self.implicit_ends,
             current_in_reasoning: false,
+            prompt_closed_reasoning: false,
             buffer: DecodedText::default(),
             pending_after: "",
         })
@@ -101,28 +135,48 @@ impl DelimitedReasoningParserBuilder {
 /// hardcoding model-family conventions. That means families with the same
 /// delimiters can often reuse this implementation even if their chat templates
 /// prefill different prompts.
+///
+/// A delimiter counts only where its dedicated token produced it: the same
+/// bytes spelled by ordinary tokens (the model quoting `</think>`) stay body
+/// text, as in the Python parsers' streaming path. The parser therefore needs
+/// attributed input; fed unattributed text, it never crosses a delimiter.
 pub(crate) struct DelimitedReasoningParser {
     tokenizer: DynTokenizer,
-    start_token: String,
-    framed_start_token: String,
-    end_token: String,
+    start: Marker,
+    framed_start: Marker,
+    end: Marker,
+    framed_end: Marker,
     start_token_id: u32,
     end_token_id: u32,
+    before_start: &'static str,
     after_start: &'static str,
     after_end: &'static str,
-    framed_end_token: String,
+    /// The tokenizer marks a delimiter special, so decoding must keep special
+    /// tokens or the delimiter never reaches the parser.
+    preserve_special_tokens: bool,
+    /// Markers that end reasoning in place of the end marker; see
+    /// [`DelimitedReasoningParserBuilder::with_implicit_ends`].
+    implicit_ends: Vec<Marker>,
 
     // Mutable state.
     current_in_reasoning: bool,
+    /// The prompt's last reasoning boundary is an end marker.
+    prompt_closed_reasoning: bool,
     buffer: DecodedText,
     pending_after: &'static str,
 }
 
 impl DelimitedReasoningParser {
+    /// Whether decoding must keep special tokens for the delimiters to arrive.
+    pub(crate) fn preserve_special_tokens(&self) -> bool {
+        self.preserve_special_tokens
+    }
+
     /// Initialize the starting state and remaining framing from prompt tokens.
     pub(crate) fn initialize(&mut self, prompt_token_ids: &[u32]) -> Result<()> {
         self.buffer = DecodedText::default();
         self.current_in_reasoning = false;
+        self.prompt_closed_reasoning = false;
         self.pending_after = "";
         if let Some((index, in_reasoning)) = last_reasoning_boundary_position(
             prompt_token_ids,
@@ -131,6 +185,7 @@ impl DelimitedReasoningParser {
             self.tokenizer.as_ref(),
         ) {
             self.current_in_reasoning = in_reasoning;
+            self.prompt_closed_reasoning = !in_reasoning;
             self.pending_after = if in_reasoning {
                 self.after_start
             } else {
@@ -149,29 +204,64 @@ impl DelimitedReasoningParser {
         self.current_in_reasoning
     }
 
+    /// The end delimiter, guarded by its token.
+    pub(crate) fn end_marker(&self) -> &Marker {
+        &self.end
+    }
+
     /// Wrap visible output from the initialized reasoning and framing state.
     pub(crate) fn wrap_visible_format(&self, visible: &Format) -> Format {
-        let begin = if self.current_in_reasoning {
-            "".to_string()
-        } else {
-            self.framed_start_token.clone()
-        };
-        let mut reasoning = Format::tag(begin, Format::any_text(), self.end_token.clone());
-        if !self.after_end.is_empty() {
-            reasoning = Format::sequence(vec![reasoning, Format::const_string(self.after_end)]);
-        }
-        if !self.current_in_reasoning {
-            reasoning = Format::optional(reasoning);
-            if !self.pending_after.is_empty() {
-                return Format::sequence(vec![
-                    Format::const_string(self.pending_after),
-                    reasoning,
-                    visible.clone(),
-                ]);
+        // A prompt that closed reasoning (e.g. thinking disabled in the chat
+        // template) leaves only its unconsumed separator before visible output,
+        // as Python constrains it from the first generated token.
+        if self.prompt_closed_reasoning {
+            if self.pending_after.is_empty() {
+                return visible.clone();
             }
+            return Format::sequence(vec![
+                Format::const_string(self.pending_after),
+                visible.clone(),
+            ]);
         }
 
-        Format::sequence(vec![reasoning, visible.clone()])
+        Format::sequence(vec![self.reasoning_format(), visible.clone()])
+    }
+
+    /// The reasoning block before visible output, matched by marker tokens as
+    /// the parser matches it.
+    ///
+    /// The parser opens reasoning only on the start token and leaves it only on
+    /// the end token, so a delimiter spelled by ordinary tokens never opens or
+    /// closes reasoning. The body excludes the end token, which is therefore
+    /// the only way out of reasoning. It also excludes the token an implicit-end
+    /// marker begins with, which the parser treats as control there, so the
+    /// grammar keeps the explicit end mandatory rather than leaving reasoning
+    /// at the opener. A marker that begins with text (DeepSeek V4's
+    /// `<｜DSML｜tool_calls>`) is not excluded: masking its token would turn the
+    /// model aside after the leading text is already accepted.
+    fn reasoning_format(&self) -> Format {
+        let mut elements = Vec::new();
+        if !self.current_in_reasoning {
+            if !self.before_start.is_empty() {
+                elements.push(Format::const_string(self.before_start));
+            }
+            elements.push(Format::token(self.start.as_str()));
+        }
+        let excluded: Vec<&str> = std::iter::once(self.end.as_str())
+            .chain(self.implicit_ends.iter().filter_map(Marker::leading_token))
+            .collect();
+        elements.push(Format::any_tokens_excluding(&excluded));
+        elements.push(Format::token(self.end.as_str()));
+        if !self.after_end.is_empty() {
+            elements.push(Format::const_string(self.after_end));
+        }
+
+        let reasoning = Format::sequence(elements);
+        if self.current_in_reasoning {
+            reasoning
+        } else {
+            Format::optional(reasoning)
+        }
     }
 
     /// Parse one decoded text delta and return its reasoning/content split.
@@ -202,39 +292,64 @@ impl DelimitedReasoningParser {
             }
 
             let (marker, framed_marker) = if self.current_in_reasoning {
-                (&self.end_token, &self.framed_end_token)
+                (&self.end, &self.framed_end)
             } else {
-                (&self.start_token, &self.framed_start_token)
+                (&self.start, &self.framed_start)
             };
-            if let Some(index) = self.buffer.text.find(marker) {
-                let before = &framed_marker[..framed_marker.len() - marker.len()];
-                let body_len = if self.buffer.text[..index].ends_with(before) {
-                    index - before.len()
-                } else {
-                    index
-                };
-                let boundary_len = index + marker.len() - body_len;
-                let body = self.buffer.drain_prefix(body_len);
-                self.push_body(&mut delta, body);
-                let _ = self.buffer.drain_prefix(boundary_len);
-                self.current_in_reasoning = !self.current_in_reasoning;
-                self.pending_after = if self.current_in_reasoning {
-                    self.after_start
-                } else {
-                    self.after_end
-                };
-                continue;
+            let implicit_ends: &[Marker] = if self.current_in_reasoning {
+                &self.implicit_ends
+            } else {
+                &[]
+            };
+            let mut input = attributed_with_markers(&self.buffer, &());
+            if finishing {
+                // Partial delimiters at the end of the stream are body text.
+                let _ = input.complete();
             }
-
-            let keep_len = if finishing {
-                0
-            } else {
-                partial_prefix_len(&self.buffer.text, marker)
-                    .max(partial_prefix_len(&self.buffer.text, framed_marker))
+            let boundary = alt((
+                alt((framed_marker, marker))
+                    .map(|delimiter: &str| Boundary::Delimiter(delimiter.len())),
+                |input: &mut Attributed<'_>| {
+                    peek_markers(input, implicit_ends).map(|()| Boundary::ImplicitEnd)
+                },
+            ))
+            .parse_next(&mut input);
+            let body_len = match boundary {
+                Ok(boundary) => {
+                    // Zero-width tokens before the delimiter stay in the current state.
+                    let body = self.buffer.drain_prefix(0);
+                    self.push_body(&mut delta, body);
+                    self.current_in_reasoning = !self.current_in_reasoning;
+                    self.pending_after = match boundary {
+                        Boundary::Delimiter(len) => {
+                            let _ = self.buffer.drain_prefix(len);
+                            if self.current_in_reasoning {
+                                self.after_start
+                            } else {
+                                self.after_end
+                            }
+                        }
+                        // The marker stays in the buffer as content, and the
+                        // end framing does not apply without the end marker.
+                        Boundary::ImplicitEnd => "",
+                    };
+                    continue;
+                }
+                // A delimiter may start here once more input arrives.
+                Err(ErrMode::Incomplete(_)) => None,
+                // Body text runs up to the next delimiter that may start; the
+                // rest is held back. Fails only on an empty input.
+                Err(_) => {
+                    let stops: Vec<&Marker> =
+                        [framed_marker, marker].into_iter().chain(implicit_ends).collect();
+                    safe_text_len_mul(&mut input, &stops).ok()
+                }
             };
-            let body = self.buffer.drain_prefix(self.buffer.text.len() - keep_len);
+            let body = self.buffer.drain_prefix(body_len.unwrap_or(0));
             self.push_body(&mut delta, body);
-            break;
+            if body_len.is_none() {
+                break;
+            }
         }
         delta
     }
@@ -257,6 +372,14 @@ pub(crate) fn last_reasoning_boundary(
 ) -> Option<bool> {
     last_reasoning_boundary_position(prompt_token_ids, start_token_id, end_token_id, tokenizer)
         .map(|(_, in_reasoning)| in_reasoning)
+}
+
+/// A reasoning boundary at the cursor.
+enum Boundary {
+    /// The start or end delimiter, of this length including its framing.
+    Delimiter(usize),
+    /// An implicit end marker, which stays in the buffer.
+    ImplicitEnd,
 }
 
 fn last_reasoning_boundary_position(

@@ -6,7 +6,7 @@ import queue
 from pathlib import Path
 from typing import TypeAlias, TypeVar
 
-from transformers import AutoTokenizer, PythonBackend, TokenizersBackend
+from transformers import AutoTokenizer, BatchEncoding, PythonBackend, TokenizersBackend
 
 from vllm.transformers_utils.config import get_sentence_transformer_tokenizer_config
 
@@ -14,6 +14,20 @@ from .protocol import TokenizerLike
 
 HfTokenizer: TypeAlias = PythonBackend | TokenizersBackend
 _T = TypeVar("_T", bound=TokenizerLike)
+
+
+def encode_with_special_tokens_mask(
+    tokenizer: TokenizerLike, text: str, **kwargs
+) -> BatchEncoding:
+    """Encode text with a best-effort mask of tokenizer-added special tokens."""
+    kwargs["return_special_tokens_mask"] = True
+    try:
+        return tokenizer(text, **kwargs)
+    except (TypeError, NotImplementedError):
+        kwargs.pop("return_special_tokens_mask")
+        encoding = copy.copy(tokenizer(text, **kwargs))
+        encoding.pop("special_tokens_mask", None)
+        return encoding
 
 
 class ThreadSafeHFTokenizerMixin:
@@ -28,9 +42,9 @@ def maybe_make_thread_pool(tokenizer: _T, copies: int = 1):
     through a deep-copied tokenizer pool.
 
     Note that:
-    - Only ``TokenizerLike``'s public interface is thread-safe.
-      This doesn't include ``_tokenizer`` property nor any mutation
-      methods like ``add_special_tokens`` or ``add_tokens``.
+    - Only `TokenizerLike`'s public interface is thread-safe.
+      This doesn't include `_tokenizer` property nor any mutation
+      methods like `add_special_tokens` or `add_tokens`.
     - Adjacent method calls could happen on different deep copies.
     """
     if not isinstance(tokenizer, TokenizersBackend) or isinstance(
@@ -130,7 +144,7 @@ def get_cached_tokenizer(tokenizer: HfTokenizer) -> HfTokenizer:
         with contextlib.suppress(NotImplementedError):
             max_token_id = max(max_token_id, tokenizer.vocab_size - 1)
 
-    class CachedTokenizer(tokenizer.__class__):  # type: ignore
+    class CachedTokenizer(tokenizer.__class__):
         @property
         def all_special_ids(self) -> list[int]:
             return tokenizer_all_special_ids
