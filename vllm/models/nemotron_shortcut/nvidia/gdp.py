@@ -281,21 +281,6 @@ def _pad_spec_window(t: torch.Tensor, dst: torch.Tensor, size: int) -> torch.Ten
     return t.new_zeros((size, *t.shape[1:])).index_copy_(0, dst, t)
 
 
-_SPEC_ROWS_LEAD = "_gdp_spec_rows_lead"
-
-
-def _spec_rows_lead(metadata: GDNAttentionMetadata) -> bool:
-    """Whether a mixed step's spec requests are its leading requests, so that
-    their tokens are the step's first `num_spec_decode_tokens` rows and the
-    other requests' tokens follow. Read from the host masks once per step."""
-    lead = getattr(metadata, _SPEC_ROWS_LEAD, None)
-    if lead is None:
-        masks = metadata.spec_sequence_masks_cpu
-        lead = masks is not None and bool(masks[: metadata.num_spec_decodes].all())
-        setattr(metadata, _SPEC_ROWS_LEAD, lead)
-    return lead
-
-
 def _make_gdp_sharded_weight_loader(
     blocks: list[tuple[int, int]], tp_size: int, tp_rank: int
 ):
@@ -650,21 +635,15 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
 
         Replay rows take the op on whole in_proj rows (it slices the conv
         channels, gate logits and norm gate itself); the other rows take the
-        regular prefill and FlashInfer's `gated_rmsnorm`, and reset their
-        trackers. A row with replay history must not reach the prefill path,
-        which starts from the checkpoint alone. A one-token prompt chunk with
-        prior state still runs as a decode (as for every ReplaySSM model), and
-        would lose its token if the prompt then prefilled again; the scheduler
-        gives a prompt such a chunk mid-prompt only in contrived budgets, not
-        under ordinary loads.
+        regular prefill and FlashInfer's `gated_rmsnorm`. A row with replay
+        history must not reach the prefill path, which starts from the
+        checkpoint alone.
 
-        The batch reorder puts decoding requests first, so the replay rows are
-        usually the step's leading tokens and the prefill tokens follow; both
-        parts then read their rows and write their outputs in place. A short
-        prefill chunk can sort among the spec requests; such a step gathers
-        and scatters its rows. The model plans the step for every KV-cache
-        group before its first in_proj (`plan_replay_step`), which also
-        resets the cursors of the step's prefilled blocks.
+        The batch reorder puts decoding requests first, so both parts usually
+        read their rows and write their outputs in place; a step whose replay
+        rows do not lead (`GdpReplayStep.rows_lead`) gathers and scatters
+        them. The model plans the step before its first in_proj
+        (`plan_replay_step`).
         """
         md = self._gdn_metadata()
         if md is None:
@@ -684,12 +663,7 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         core_out[num_tokens:].zero_()
         step = self.gdp_replay_trackers.step_of(md)
         num_replay = 0 if step is None else step.num_rows
-        if (
-            step is None
-            or num_replay == num_tokens
-            or md.spec_sequence_masks is None
-            or _spec_rows_lead(md)
-        ):
+        if step is None or num_replay == num_tokens or step.rows_lead:
             # The prefill runs after the replay, so it overwrites the +0 the op
             # stores for padding requests on rows that are the prefill's.
             if step is not None:
@@ -789,6 +763,10 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
             assert md.spec_query_start_loc is not None
             batch, tokens = md.num_spec_decodes, self.num_spec + 1
             loc, num_rows = md.spec_query_start_loc, md.num_spec_decode_tokens
+            # Read from the host masks: whether the spec requests lead the
+            # batch, so their tokens are the step's first rows.
+            masks = md.spec_sequence_masks_cpu
+            rows_lead = masks is not None and bool(masks[:batch].all())
 
             def slots_of(group: Any) -> torch.Tensor:
                 assert group.spec_state_indices_tensor is not None
@@ -797,6 +775,7 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         elif md.num_decodes > 0:
             assert md.non_spec_state_indices_tensor is not None
             batch, tokens, num_rows = md.num_decodes, 1, md.num_decode_tokens
+            rows_lead = True
             device = md.non_spec_state_indices_tensor.device
             loc = torch.arange(batch + 1, dtype=torch.int32, device=device)
 
@@ -812,7 +791,9 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         )
         batches = self._replay_batches(tokens)
         i = bisect.bisect_left(batches, batch)
-        padded = batches[i] if i < len(batches) else batch
+        # Past the captured sizes, a power of two: the op compiles a few more
+        # batch sizes, not one per batch.
+        padded = batches[i] if i < len(batches) else 1 << (batch - 1).bit_length()
         steps = trackers.plan_step(
             groups,
             [slots_of(group) for group in groups],
@@ -820,13 +801,15 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
             tokens,
             padded,
             num_rows,
+            rows_lead,
         )
         return next(step for group, step in zip(groups, steps) if group is md)
 
     def _replay_batches(self, tokens: int) -> list[int]:
         """The batch sizes warmup compiled the op for at `tokens` tokens per
         request, ascending: the request counts of the FULL decode graphs. An
-        eager step pads up to one, so the op never compiles mid-serving."""
+        eager step pads up to one, so the op does not compile mid-serving for
+        batches up to the largest."""
         batches = self._replay_batch_cache.get(tokens)
         if batches is None:
             sizes = set(self.replay_capture_sizes)

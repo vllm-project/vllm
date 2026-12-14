@@ -708,7 +708,7 @@ class NemotronShortcutTextModel(nn.Module):
         if config.index_topk is not None:
             self.sdsa_buffers = allocate_sdsa_buffers(vllm_config, config.index_topk)
 
-        # The replay cursors that every GDP layer shares under --use-replayssm.
+        # Under --use-replayssm every GDP layer shares one set of replay trackers.
         self.gdp_replay_trackers = (
             GdpReplayTrackers() if vllm_config.cache_config.use_replayssm else None
         )

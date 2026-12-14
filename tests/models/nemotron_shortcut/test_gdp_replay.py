@@ -992,6 +992,20 @@ def test_eager_batches_pad_to_a_captured_size(forward_context, fake_op):
     assert torch.equal(core_out.flatten(), torch.arange(8 * HEADS * 64).to(core_out))
 
 
+def test_batches_past_the_captured_sizes_pad_to_a_power_of_two(
+    forward_context, fake_op
+):
+    """So the op compiles a few batch sizes, not one per batch."""
+    first, _ = _replay_group(num_spec=3)
+    first.replay_capture_sizes = [4, 8]
+    metadata = _spec_metadata([5, 7, 9], [4, 4, 4], [1, 1, 1], num_spec=3)
+
+    _run(first, metadata, _projected(12))
+
+    args, _ = fake_op.calls[0]
+    assert args[0].size(0) == 16 and args[4].tolist() == [5, 7, 9, 0]
+
+
 def _conv_rows_of(rows: torch.Tensor) -> int:
     """Where a view of in_proj rows starts its conv channels."""
     return rows.data_ptr() + HEADS * 64 * 2

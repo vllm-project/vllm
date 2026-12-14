@@ -85,6 +85,9 @@ class GdpReplayStep:
     dst: torch.Tensor | None = None
     """Where each ragged-window token goes in the `batch * tokens`
     rectangle; None when every window is full."""
+    rows_lead: bool = True
+    """Whether the replay rows are the step's leading token rows; a short
+    prefill chunk sorted among the spec requests makes the mixer gather them."""
 
     @property
     def num_rows(self) -> int:
@@ -767,6 +770,7 @@ class GdpReplayTrackers:
         tokens: int,
         padded: int,
         num_rows: int,
+        rows_lead: bool = True,
     ) -> list[GdpReplayStep]:
         """Plan this step's op inputs for every KV-cache group, `padded` rows
         of `tokens`-wide windows over `num_rows` scheduled tokens; group g's
@@ -800,6 +804,7 @@ class GdpReplayTrackers:
                 tokens=tokens,
                 padded=padded,
                 dst=dst,
+                rows_lead=rows_lead,
             )
             self._steps[id(metadata)] = step
             steps.append(step)

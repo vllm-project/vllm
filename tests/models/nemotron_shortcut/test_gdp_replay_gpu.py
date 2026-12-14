@@ -623,7 +623,8 @@ def test_a_mixed_step_in_place_matches_the_gathered_one(forward_context):
         for step in range(steps):
             md = _mixed_metadata(BATCH, prompt, accepted[step])
             if not in_place:
-                md._gdp_spec_rows_lead = False
+                # As if a prefill chunk sorted first: the replay rows no longer lead.
+                md.spec_sequence_masks_cpu = md.spec_sequence_masks_cpu.roll(1)
             mixer._gdn_metadata = _returning(md)
             out = torch.full(
                 (rows[step].size(0), HEADS, 64), float("nan"), dtype=torch.bfloat16
