@@ -37,6 +37,7 @@ from vllm.model_executor.layers.fused_moe.config import (
 )
 from vllm.model_executor.layers.fused_moe.experts.trtllm_nvfp4_moe import (
     TrtLlmNvFp4ExpertsModular,
+    TrtLlmNvFp4ExpertsMonolithic,
 )
 from vllm.model_executor.layers.fused_moe.post_expert_norm import (
     fused_post_expert_finalize,
@@ -326,9 +327,11 @@ def test_trtllm_fp4_moe_no_graph(
             scales = torch.randn(e, k, device=a.device)
             reference = torch.empty_like(a)
 
+            expected_ids = topk_ids
+
             def normalize_routes(routes, output):
                 ids = routes.topk_ids
-                torch.testing.assert_close(ids, topk_ids)
+                torch.testing.assert_close(ids.long(), expected_ids.long())
                 idx = routes.expanded_idx_to_permuted_idx
                 rows = routes.gemm2_permuted[idx.long()].float()
                 normalized = torch.nn.functional.rms_norm(rows, (k,), eps=1e-6)
@@ -363,6 +366,34 @@ def test_trtllm_fp4_moe_no_graph(
             torch.testing.assert_close(
                 normalized_output, reference, atol=0.002, rtol=0.02
             )
+
+            if not per_token_activation:
+                # Distinct logits give a known route order for replay.
+                logits = torch.randn(m, e, device=a.device).argsort().float() / 16
+                expected_ids = logits.topk(topk).indices
+                moe_config.routing_method = RoutingMethodType.Renormalize
+                mono = TrtLlmNvFp4ExpertsMonolithic(moe_config, quant_config)
+                mono.post_gemm2_hook = normalize_routes
+                assert quant_config.a1_gscale is not None
+                packed, sf = ops.scaled_fp4_quant(
+                    a, quant_config.a1_gscale[0], is_sf_swizzled_layout=False
+                )
+                replay = torch.full((m, topk), -1, device=a.device, dtype=torch.int16)
+                for buffer in (None, replay):
+                    result = mono.apply(
+                        hidden_states=packed,
+                        w1=w1_q,
+                        w2=w2_q,
+                        router_logits=logits,
+                        activation=activation,
+                        global_num_experts=e,
+                        expert_map=None,
+                        a1q_scale=sf,
+                        apply_router_weight_on_input=False,
+                        routing_replay_out=buffer,
+                    )
+                    torch.testing.assert_close(result, reference, atol=0.002, rtol=0.02)
+                torch.testing.assert_close(replay.long(), expected_ids)
 
         # Reference: round-trip activations and weights through FP4
         # quant/dequant so the comparison isolates kernel/activation behavior

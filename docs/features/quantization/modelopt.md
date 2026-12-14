@@ -73,7 +73,9 @@ For Ergo checkpoints with ModelOpt mixed precision, select
 `--moe-backend flashinfer_trtllm` on Blackwell for NVFP4 routed experts.
 Mark each quantized `layers.N.feed_forward.experts` entry as `NVFP4` with
 group size 16 in `quantized_layers`. The backend applies per-expert RMSNorm
-before summing the weighted routes.
+before summing the weighted routes. Use expert parallelism if the modular
+kernel splits the tokens across multiple launches; TP-sharded experts
+require a single launch.
 
 For Muse Spark NVFP4 on NVIDIA, the prepared-input FlashInfer TRT-LLM path
 skips CUDA-graph padding rows when routing runs outside the expert kernel.

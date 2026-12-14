@@ -3,9 +3,9 @@
 """Ergo feed-forward layers: the dense ReLU² MLP and the MoE with a per-expert
 output RMSNorm before the top-k sum, plus a shared expert."""
 
-import re
 from collections.abc import Iterable
 
+import regex as re
 import torch
 from torch import nn
 
@@ -65,11 +65,30 @@ from ..configs import ErgoConfig
 from .norm import ErgoNormScale
 from .ops.moe import pack_routes
 
-
 _NVFP4_SLAB = re.compile(
     r"(up_proj|down_proj)(?:_(weight_scale_2|weight_scale|input_scale))?"
     r"\[(\d+):(\d+)\]"
 )
+
+
+def _nvfp4_expert_rows(
+    name: str, weight: torch.Tensor, num_experts: int
+) -> Iterable[tuple[str, torch.Tensor]]:
+    slab = _NVFP4_SLAB.fullmatch(name)
+    if slab is None:
+        yield name, weight
+        return
+    proj, field, lo, hi = slab.groups()
+    start, end = int(lo), int(hi)
+    if (
+        not 0 <= start < end <= num_experts
+        or weight.ndim == 0
+        or weight.shape[0] != end - start
+    ):
+        raise ValueError(f"Invalid expert range for {name}")
+    # Logical IDs let RoutedExperts handle replicas and remote input scales.
+    for i, row in enumerate(weight.unbind(), start):
+        yield f"{i}.{proj}.{field or 'weight'}", row
 
 
 def non_expert_linear_quant_config(
@@ -194,6 +213,7 @@ class ErgoMoE(nn.Module):
         mx_experts = isinstance(quant, (Mxfp4Config, ModelOptMxFp8Config))
         self.nvfp4_experts = (
             isinstance(quant, ModelOptMixedPrecisionConfig)
+            and not quant.is_layer_excluded(f"{prefix}.experts")
             and quant._resolve_quant_algo(f"{prefix}.experts") == "NVFP4"
         )
 
@@ -307,19 +327,12 @@ class ErgoMoE(nn.Module):
         for name, weight in weights:
             if name.startswith(("up_proj", "down_proj")):
                 # Stacked `[E, ...]` routed experts and their scales.
-                slab = _NVFP4_SLAB.fullmatch(name) if self.nvfp4_experts else None
-                if slab is None:
-                    experts_loaded = self.experts.load_weights([(name, weight)])
-                else:
-                    proj, field, start, end = slab.groups()
-                    if weight.shape[0] != int(end) - int(start):
-                        raise ValueError(f"Invalid expert range for {name}")
-                    # Logical IDs let RoutedExperts handle EPLB replicas and
-                    # global input scales, including those of remote experts.
-                    experts_loaded = self.experts.load_weights(
-                        (f"{i}.{proj}.{field or 'weight'}", row)
-                        for i, row in enumerate(weight.unbind(), int(start))
-                    )
+                rows = (
+                    _nvfp4_expert_rows(name, weight, self.n_logical_experts)
+                    if self.nvfp4_experts
+                    else [(name, weight)]
+                )
+                experts_loaded = self.experts.load_weights(rows)
                 loaded.update(f"experts.{n}" for n in experts_loaded)
                 continue
             param = params[name]
@@ -343,7 +356,7 @@ class ErgoMoE(nn.Module):
         if not isinstance(experts, hookable):
             raise NotImplementedError(
                 "Ergo normalizes every route before the top-k sum, which needs "
-                "DeepGEMM, Humming, Marlin, Triton or TRTLLM-Gen MXFP4/NVFP4 experts; got "
+                "DeepGEMM, Humming, Marlin, Triton or TRTLLM-Gen MXFP4/NVFP4; got "
                 f"{type(experts).__name__} from {type(quant_method).__name__}."
             )
         experts.post_gemm2_hook = self._finalize_routes
@@ -356,6 +369,11 @@ class ErgoMoE(nn.Module):
         permuted_idx: torch.Tensor | None = unfinalized.expanded_idx_to_permuted_idx
         if self.tp_experts:
             assert self._tp_shared is not None
+            # A modular launch has no offset into the full shared output.
+            if self.nvfp4_experts and output.shape[0] != self._tp_shared.shape[0]:
+                raise NotImplementedError(
+                    "Chunked Ergo NVFP4 TP is unsupported; use EP."
+                )
             rows = tensor_model_parallel_all_reduce(
                 pack_routes(routed, permuted_idx, self._tp_shared)
             )
