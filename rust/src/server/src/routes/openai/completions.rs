@@ -181,7 +181,7 @@ pub async fn completions(
     }
 
     if stream {
-        let chunk_streams = streams_by_prompt
+        let mut chunk_streams: Vec<Vec<_>> = streams_by_prompt
             .into_iter()
             .map(|(echo, text_streams)| {
                 text_streams
@@ -202,8 +202,16 @@ pub async fn completions(
                     .collect()
             })
             .collect();
-        let sse_stream = openai_sse_stream(merge_batch_choice_chunk_streams(chunk_streams))
-            .instrument_stream(request_span);
+        // A single prompt with n = 1 is already indexed 0 and carries its own
+        // final usage; skip the select_all / FuturesUnordered merge.
+        let chunk_stream = if let [choices] = &mut chunk_streams[..]
+            && choices.len() == 1
+        {
+            Either::Left(choices.pop().expect("one choice"))
+        } else {
+            Either::Right(merge_batch_choice_chunk_streams(chunk_streams))
+        };
+        let sse_stream = openai_sse_stream(chunk_stream).instrument_stream(request_span);
 
         Ok(sse_response(
             sse_stream,
