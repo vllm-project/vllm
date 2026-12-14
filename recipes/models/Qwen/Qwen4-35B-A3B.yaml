@@ -5,7 +5,7 @@ meta:
   provider: "Qwen"
   description: "Qwen4 multimodal MoE (35B with 3B active, plus 20B N-gram embeddings and 2B MTP) with a native NVFP4 KV cache, built-in MTP and a 1M-token context window"
   date_added: 2026-12-04
-  date_updated: 2026-12-08
+  date_updated: 2026-12-14
   tasks:
     - multimodal
     - text
@@ -284,8 +284,10 @@ guide: |
     the FP8 checkpoint, and one RTX 5090 (32 GB) fits the RadixArk NVFP4
     checkpoint.
     GPU-resident weights take 39.7 GB (FP8), 72.7 GB (BF16) or 26.4 GB (NVFP4).
-  - **Host memory:** 20.5 GB (FP8 and NVFP4) or 41 GB (BF16) for the N-gram
-    table, which is offloaded to host RAM by default, plus runtime headroom.
+  - **Host memory:** the N-gram table alone uses 20.5 GB (FP8 and NVFP4) or
+    41 GB (BF16) of host RAM by default. For NVFP4, `docker stats` showed
+    43 GiB in the initial test and up to 53 GiB in follow-up tests, including
+    the runtime. Leave room for the OS and other applications.
   - **vLLM:** the `vllm/vllm-openai:qwen4` Docker image or a nightly wheel
     on NVIDIA, `vllm/vllm-openai-rocm:qwen4` on AMD MI350X and MI355X, and
     the Zhenwu PPU image on M890 and 810E.
@@ -309,13 +311,19 @@ guide: |
     the [RadixArk NVFP4 checkpoint](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4).
     With the default `--max-num-seqs`, CUDA graphs are captured up to 512
     tokens and no memory is left for the KV cache, so the command sets
-    `--max-num-seqs 16`. `--kv-cache-memory 3900006400` (3.63 GiB) is the value
-    vLLM suggests at startup "to fit into requested memory" on a card that
-    drives no display; it gives a 498,304-token window and up to 10
-    concurrent requests of about 1,500 tokens. Without it, profiled sizing
-    gives 182,784 tokens and 4 concurrent requests. If the card also drives a
-    display, start once without `--kv-cache-memory` and use a value from the
-    startup log instead.
+    `--max-num-seqs 16`. On a dedicated card, `--kv-cache-memory 3900006400`
+    (3.63 GiB) gave a 498,304-token window, compared with 182,784 tokens
+    with automatic sizing. For short prompts and 1,500 output tokens per chat,
+    peak running requests were 10 with the fixed cache and 4 with automatic
+    sizing. These counts depend on the workload. Extra requests queue when
+    there are too few free KV cache blocks.
+
+    If the card drives a display, start once without `--kv-cache-memory`.
+    The startup log's "fully utilize" value can leave too little space for
+    image requests. Try setting `--kv-cache-memory` to that value minus 512 MiB
+    (536870912 bytes). To keep the larger context window, try the full suggested
+    value with `-e PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` in Docker.
+
     `--mm-processor-kwargs` caps images at 4 MP (4,096 image tokens): with
     the KV cache pinned, a 4096x4096 image (16,423 tokens) runs the vision
     encoder out of memory. **Text only** is not offered here, because the
