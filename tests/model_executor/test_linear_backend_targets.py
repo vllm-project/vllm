@@ -448,23 +448,39 @@ def test_drafter_lm_head_copy_matches_as_draft_model(use_config, monkeypatch):
     assert resolve_layer_linear_backend("language_model.lm_head") == "b12x"
 
 
+_NO_KERNEL = "Failed to find a kernel."
+
+
 @pytest.mark.parametrize(
-    ("kernel", "hint"),
+    ("kernel", "error", "hint"),
     [
-        ({"linear_backend": "b12x"}, True),
-        ({"linear_backend_per_quant": {"fp8_w8a8": "b12x"}}, True),
-        ({}, False),  # automatic selection: nothing to override
+        ({"linear_backend": "b12x"}, _NO_KERNEL, True),
+        ({"linear_backend_per_quant": {"fp8_w8a8": "b12x"}}, _NO_KERNEL, True),
+        ({}, _NO_KERNEL, False),  # automatic selection: nothing to override
+        # Only other schemes, or this one left automatic, are forced.
+        ({"linear_backend_per_quant": {"nvfp4_w4a16": "b12x"}}, _NO_KERNEL, False),
+        (
+            {
+                "linear_backend": "b12x",
+                "linear_backend_per_quant": {"fp8_w8a8": "auto"},
+            },
+            _NO_KERNEL,
+            False,
+        ),
         (
             {
                 "linear_backend": "b12x",
                 "linear_backend_targets": {"draft_model.*": "cutlass"},
             },
+            _NO_KERNEL,
             False,  # already given its own backend
         ),
+        # Not a kernel-selection failure.
+        ({"linear_backend": "b12x"}, "in_features must be divisible by 16", False),
     ],
 )
 def test_drafter_lm_head_copy_error_names_its_pattern(
-    use_config, monkeypatch, kernel, hint
+    use_config, monkeypatch, kernel, error, hint
 ):
     """When a forced backend cannot run the drafter's head copy, the error
     names the pattern that selects another backend for it (#70671)."""
@@ -475,7 +491,7 @@ def test_drafter_lm_head_copy_error_names_its_pattern(
 
     class NoKernel(_RecordingMethod):
         def __init__(self):
-            raise ValueError("Failed to find a kernel.")
+            raise ValueError(error)
 
     monkeypatch.setitem(lm_head._LM_HEAD_METHODS, "fp8", NoKernel)
     use_config(**kernel)
@@ -491,7 +507,7 @@ def test_drafter_lm_head_copy_error_names_its_pattern(
         prefix="language_model.lm_head",
         disable_tp=True,
     )
-    with pytest.raises(ValueError, match="Failed to find a kernel") as exc:
+    with pytest.raises(ValueError, match=error) as exc:
         lm_head.quantized_lm_head_copy(source, "fp8")
     expected = '"draft_model.language_model.lm_head": "auto"'
     assert (expected in str(exc.value)) is hint

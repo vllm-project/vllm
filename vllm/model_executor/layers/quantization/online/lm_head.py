@@ -281,16 +281,22 @@ def lm_head_padding_size(tp_size: int) -> int:
     return lcm(DEFAULT_VOCAB_PADDING_SIZE, 16 * tp_size)
 
 
-def _linear_backend_forced() -> bool:
-    """Whether --linear-backend or linear_backend_per_quant forces a backend."""
-    from vllm.config import get_current_vllm_config_or_none
+# The kernel-selection scheme of each copy, and the errors of a backend that
+# has no kernel for it.
+_COPY_SCHEMES = {"fp8": "fp8_w8a8", "nvfp4": "nvfp4_w4a16"}
+_NO_KERNEL_ERRORS = (
+    "Failed to find a kernel",
+    "requires a kernel",
+    "Forced NVFP4 kernel",
+)
 
-    config = get_current_vllm_config_or_none()
-    if config is None:
-        return False
-    kernel_config = config.kernel_config
-    return kernel_config.linear_backend != "auto" or bool(
-        kernel_config.linear_backend_per_quant
+
+def _forced_backend_has_no_kernel(error: ValueError, quantization: str) -> bool:
+    """Whether `error` is a forced linear backend failing to run the copy."""
+    from vllm.model_executor.kernels.linear import _get_linear_backend
+
+    return any(m in str(error) for m in _NO_KERNEL_ERRORS) and (
+        _get_linear_backend(quantization=_COPY_SCHEMES[quantization]) != "auto"
     )
 
 
@@ -326,7 +332,9 @@ def _quantize_copy(lm_head: ParallelLMHead, quantization: str) -> ParallelLMHead
                     quant_method=_LM_HEAD_METHODS[quantization](),
                 )
         except ValueError as e:
-            if backend is not None or not _linear_backend_forced():
+            if backend is not None or not _forced_backend_has_no_kernel(
+                e, quantization
+            ):
                 raise
             name = matching_name(lm_head.prefix)
             raise ValueError(
