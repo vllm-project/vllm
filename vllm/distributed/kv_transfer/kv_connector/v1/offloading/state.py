@@ -262,10 +262,16 @@ class SchedulerOffloadConfig(NamedTuple):
             retention_interval=retention_interval,
             dcp_world_size=dcp_world_size,
             sync_load_budget_bytes=sync_load_budget_bytes,
-            kv_bytes_per_token=sum(
-                kv_cache_config.kv_cache_groups[g.group_id].page_size_bytes
-                // g.tokens_per_block
-                for g in spec.config.groups
+            # Sized for the pipeline stage with the most bytes per token.
+            kv_bytes_per_token=max(
+                sum(
+                    groups[g.group_id].page_size_bytes // g.tokens_per_block
+                    for g in spec.config.groups
+                )
+                for groups in (
+                    kv_cache_config.stage_groups(stage.layers)
+                    for stage in kv_cache_config.pipeline_stages
+                )
             ),
             num_hash_lookahead_tokens=vllm_config.num_hash_lookahead_tokens,
             cache_hit_alignment_tokens=cache_hit_alignment,
