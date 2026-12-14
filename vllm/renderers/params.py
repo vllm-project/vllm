@@ -343,7 +343,7 @@ class TokenizeParams:
             )
 
     def with_kwargs(self, **tokenization_kwargs: Any):
-        has_max_length = "max_length" in tokenization_kwargs
+        has_max_length = tokenization_kwargs.get("max_length") is not None
         max_length = tokenization_kwargs.pop("max_length", self.max_input_tokens)
         pad_prompt_tokens = tokenization_kwargs.pop(
             "pad_prompt_tokens", self.pad_prompt_tokens
@@ -374,7 +374,7 @@ class TokenizeParams:
 
         if truncation := tokenization_kwargs.pop("truncation", None):
             if truncation in (True, "longest_first"):
-                truncate_prompt_tokens = max_length
+                truncate_prompt_tokens = max_length if has_max_length else -1
             elif truncation in (False, "do_not_truncate"):
                 truncate_prompt_tokens = None
             else:
