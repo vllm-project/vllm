@@ -5,7 +5,7 @@ meta:
   provider: "Thinking Machines Lab"
   description: "Looped multimodal (text and image in, text out) MoE from Thinking Machines Lab with 26B total and 3.5B active parameters and up to 1M context: its 12 middle layers run three passes per token, each with its own KV cache and gated messages from the previous pass. Bundles a DSpark speculator."
   date_added: 2026-11-20
-  date_updated: 2026-11-30
+  date_updated: 2026-12-14
   difficulty: intermediate
   tasks:
     - multimodal
@@ -20,13 +20,19 @@ meta:
     h100: verified
     h200: verified
     dgx_spark_gb10: verified
+    mi300x: verified
+    mi325x: supported
+    mi350x: supported
+    mi355x: verified
 
 model:
   model_id: "thinkingmachines/Inkling-2-Mini"
   # Inkling2LoopForConditionalGeneration is not in v0.34.0; the next release at the earliest.
   min_vllm_version: "0.35.0"
   nightly_required: true
-  docker_image: "vllm/vllm-openai:nightly"
+  docker_image:
+    nvidia: "vllm/vllm-openai:nightly"
+    amd: "vllm/vllm-openai-rocm:nightly"
   architecture: moe
   parameter_count: "26B"
   active_parameters: "3.5B"
@@ -57,9 +63,22 @@ opt_in_features:
 
 variants:
   default:
+    # Empty precision_hardware lifts the NVFP4 => NVIDIA Blackwell default;
+    # supported_hardware lists the eligible GPUs (meta.hardware marks the
+    # verified ones).
     precision: nvfp4
+    precision_hardware: {}
+    supported_hardware:
+      - arch:sm89
+      - arch:sm90
+      - arch:sm100
+      - arch:sm103
+      - arch:sm120
+      - arch:sm121
+      - arch:gfx942
+      - arch:gfx950
     vram_minimum_gb: 24
-    description: "Routed experts in NVFP4 (layers 0-19) and MXFP8 (layers 20-23) with activations quantized to the same format; attention, routers, attention-residual queries, loop controllers and the LM head in BF16/FP32. ~20 GB on disk including the 0.6 GB DSpark draft."
+    description: "Routed experts in NVFP4 (layers 0-19) and MXFP8 (layers 20-23); attention, routers, attention-residual queries, loop controllers and the LM head in BF16/FP32. ~20 GB on disk including the 0.6 GB DSpark draft. Blackwell quantizes expert activations to the same format; Hopper, Ampere/Ada, and AMD (CDNA3, CDNA4, RDNA4) keep expert activations in BF16 (W4A16/W8A16)."
 
 compatible_strategies:
   - single_node_tp
@@ -109,24 +128,33 @@ guide: |
   ## Runtime
 
   Inkling 2 Mini is supported in vLLM main. Use the `vllm/vllm-openai:nightly` image or a
-  nightly wheel until it is in a vLLM release.
+  nightly wheel until it is in a vLLM release; on AMD, use `vllm/vllm-openai-rocm:nightly`.
 
   ## Configurations
 
-  Inkling 2 Mini runs on NVIDIA Blackwell (B200, GB200, B300, GB300), Hopper (H100, H200) and
-  DGX Spark, and is verified on GB200, B300, GB300, H100, H200 and DGX Spark. The configurations
-  below were verified on GB200 with DSpark and the reasoning parser enabled:
+  Inkling 2 Mini runs on NVIDIA Blackwell (B200, GB200, B300, GB300), Hopper (H100, H200),
+  DGX Spark, and AMD Instinct (MI300X, MI325X, MI350X, MI355X) and Radeon RDNA4 (`gfx1200`,
+  `gfx1201`) GPUs. It is verified on GB200, B300, GB300, H100, H200, DGX Spark, MI300X, and
+  MI355X. The configurations below were verified on GB200 with DSpark and the reasoning parser
+  enabled:
 
   - **One GPU, TP1:** the full 1,048,576-token context (a GB200 holds about 1.8 concurrent
-    1M-token requests). This is the most efficient way to serve the model; TP4 gives lower
-    output throughput per GPU. On H100 and DGX Spark, the recipe caps the context at 262,144
-    tokens to fit in memory.
+    1M-token requests; MI300X, MI325X, MI350X, and MI355X also hold the full 1M context at
+    TP1). This is the most efficient way to serve the model; TP4 gives lower output throughput
+    per GPU. On H100 and DGX Spark, the recipe caps the context at 262,144 tokens to fit in
+    memory.
 
   On one GPU, the KV cache bounds the number of concurrent long sessions: with 32K, 64K and
   128K-token sessions, about 45, 32 and 20 sessions run at 100 tokens/s per user.
 
-  Ampere and Ada GPUs (SM80, SM86, SM89) are supported, with BF16 expert activations. FP8 KV
-  cache (`--kv-cache-dtype fp8`) is also supported.
+  Ampere and Ada GPUs (SM80, SM86, SM89) and AMD GPUs (CDNA3 `gfx942`, CDNA4 `gfx950`, and
+  RDNA4 `gfx1200`/`gfx1201`) run with BF16 expert activations (W4A16/W8A16). FP8 KV cache
+  (`--kv-cache-dtype fp8`) is also supported on NVIDIA GPUs.
+
+  On AMD RDNA4 GPUs, use `"num_speculative_tokens": 3` in `--speculative-config` for DSpark:
+  32 GB cards (e.g., Radeon AI PRO R9700) serve the full multimodal model at TP1; 16 GB cards
+  (e.g., RX 9070 XT) serve text-only at TP2 with `HSA_ENABLE_IPC_MODE_LEGACY=0` and
+  `--language-model-only --kv-cache-memory 2684354560`.
 
   Tool calling uses the `inkling` tool-call parser (opt-in above).
 
