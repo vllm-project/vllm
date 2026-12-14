@@ -3,11 +3,14 @@
 """Tests for EP weight filtering during model loading."""
 
 import glob
+import importlib
 import tempfile
+from types import SimpleNamespace
 
 import huggingface_hub.constants
 import pytest
 import torch
+import torch.nn as nn
 
 from vllm.model_executor.model_loader.ep_weight_filter import (
     compute_eplb_local_expert_ids,
@@ -18,6 +21,7 @@ from vllm.model_executor.model_loader.ep_weight_filter import (
 from vllm.model_executor.model_loader.weight_utils import (
     safetensors_weights_iterator,
 )
+from vllm.platforms import current_platform
 
 # ---------------------------------------------------------------------------
 # Unit tests for parse_expert_id
@@ -686,7 +690,6 @@ class TestDefaultModelLoaderEpWeightFilter:
             set_current_vllm_config,
         )
         from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
-        from vllm.platforms import current_platform
 
         if not current_platform.is_cuda_alike():
             pytest.skip("EPLB validation requires CUDA or ROCm platform.")
@@ -753,3 +756,74 @@ class TestDefaultModelLoaderEpWeightFilter:
             loader._init_ep_weight_filter(dense_stage, model_config)
 
         assert loader.local_expert_ids == set(range(192, 384))
+
+    @pytest.mark.parametrize(
+        "dspark_module_name",
+        [
+            "vllm.models.deepseek_v41.nvidia.dspark",
+            pytest.param(
+                "vllm.models.deepseek_v41.amd.dspark",
+                marks=pytest.mark.skipif(
+                    not current_platform.is_rocm(), reason="requires ROCm"
+                ),
+            ),
+        ],
+    )
+    def test_dspark_v41_exposes_logical_experts_to_ep_weight_filter(
+        self, tmp_path, monkeypatch: pytest.MonkeyPatch, dspark_module_name: str
+    ):
+        from vllm.config import (
+            DeviceConfig,
+            LoadConfig,
+            ParallelConfig,
+            VllmConfig,
+            set_current_vllm_config,
+        )
+        from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
+        from vllm.model_executor.models.interfaces import (
+            get_mixture_of_experts_model,
+        )
+
+        dspark_mod = importlib.import_module(dspark_module_name)
+        moe = object.__new__(dspark_mod.DeepseekV4MoE)
+        nn.Module.__init__(moe)
+        moe.n_logical_experts = 128
+        moe.n_physical_experts = 128
+        moe.n_local_physical_experts = 64
+        moe.n_routed_experts = 128
+        moe.n_shared_experts = 1
+        moe.n_redundant_experts = 0
+        moe.experts = nn.Module()
+
+        layer = object.__new__(dspark_mod.DeepseekV4DecoderLayer)
+        nn.Module.__init__(layer)
+        layer.ffn = moe
+
+        draft_model = object.__new__(dspark_mod.DSparkDeepseekV4ForCausalLM)
+        nn.Module.__init__(draft_model)
+        draft_model.config = SimpleNamespace(n_group=1)
+        draft_model.model = SimpleNamespace(layers=[layer])
+        draft_model.set_moe_parameters()
+
+        moe_model = get_mixture_of_experts_model(draft_model)
+        assert moe_model is draft_model
+        assert moe_model.num_logical_experts == 128
+
+        model_config = _make_target_moe_model_config(tmp_path, num_target_experts=384)
+        parallel_config = ParallelConfig(
+            data_parallel_size=2,
+            enable_expert_parallel=True,
+            enable_ep_weight_filter=True,
+            enable_eplb=False,
+        )
+        vllm_config = VllmConfig(
+            device_config=DeviceConfig(device="cpu"),
+            parallel_config=parallel_config,
+        )
+        monkeypatch.setattr("vllm.distributed.get_dp_group", lambda: _DpGroupStub(1))
+
+        loader = DefaultModelLoader(LoadConfig())
+        with set_current_vllm_config(vllm_config):
+            loader._init_ep_weight_filter(draft_model, model_config)
+
+        assert loader.local_expert_ids == set(range(64, 128))
