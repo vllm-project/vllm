@@ -25,7 +25,8 @@ def swizzle_blockscale(scale: torch.Tensor) -> torch.Tensor:
         scale: The FP4 block-scale tensor to swizzle.
 
     Returns:
-        The swizzled tensor with the same logical shape as `scale`.
+        The swizzled, contiguous tensor on `scale.device` with `M` padded
+        up to a multiple of 128 and `K` padded up to a multiple of 4.
 
     """
     assert scale.dtype == torch.float8_e4m3fn, (
@@ -50,7 +51,7 @@ def swizzle_blockscale(scale: torch.Tensor) -> torch.Tensor:
 
     # Reshape / permute to the layout required by the kernel.
     padded = padded.reshape(B, M_padded // 128, 4, 32, K_padded // 4, 4)
-    swizzled = padded.permute(0, 1, 4, 3, 2, 5).contiguous().cuda()
+    swizzled = padded.permute(0, 1, 4, 3, 2, 5).contiguous()
 
     if scale_ndim == 2:
         return swizzled.reshape(M_padded, K_padded)
