@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-use std::fmt::Write as _;
 use std::sync::Arc;
 
 use axum::body::Bytes;
@@ -75,9 +74,7 @@ impl KvTransferConfig {
             .collect();
         let Some(connector) = connector else {
             return Err(format!(
-                "connector is required with MultiConnector: pass one of {} or {}.",
-                py_list_repr(&names),
-                py_str_repr(RPC_FANOUT)
+                "connector is required with MultiConnector: pass one of {names:?} or {RPC_FANOUT:?}."
             ));
         };
         let matches = names.iter().filter(|name| **name == Some(connector)).count();
@@ -88,52 +85,11 @@ impl KvTransferConfig {
                 "is unknown"
             };
             return Err(format!(
-                "connector {} {reason} among MultiConnector children {}.",
-                py_str_repr(connector),
-                py_list_repr(&names)
+                "connector {connector:?} {reason} among MultiConnector children {names:?}."
             ));
         }
         Ok(())
     }
-}
-
-/// Python `repr()` of a `list[str | None]`, as in `f"{names}"`.
-fn py_list_repr(names: &[Option<&str>]) -> String {
-    let items: Vec<String> = names
-        .iter()
-        .map(|name| name.map_or_else(|| "None".to_owned(), py_str_repr))
-        .collect();
-    format!("[{}]", items.join(", "))
-}
-
-/// Python `repr()` of a `str`: single-quoted unless the string contains a
-/// single quote and no double quote.
-fn py_str_repr(value: &str) -> String {
-    let quote = if value.contains('\'') && !value.contains('"') {
-        '"'
-    } else {
-        '\''
-    };
-    let mut repr = String::with_capacity(value.len() + 2);
-    repr.push(quote);
-    for c in value.chars() {
-        match c {
-            '\\' => repr.push_str("\\\\"),
-            '\n' => repr.push_str("\\n"),
-            '\r' => repr.push_str("\\r"),
-            '\t' => repr.push_str("\\t"),
-            c if c == quote => {
-                repr.push('\\');
-                repr.push(c);
-            }
-            c if (c as u32) < 0x20 || c as u32 == 0x7f => {
-                let _ = write!(repr, "\\x{:02x}", c as u32);
-            }
-            c => repr.push(c),
-        }
-    }
-    repr.push(quote);
-    repr
 }
 
 /// Deliver a generic control RPC to the scheduler-side KV connector.
@@ -153,6 +109,13 @@ fn py_str_repr(value: &str) -> String {
 /// per-child results (see `MultiConnector.decode_fanout_reply`). `connector`
 /// must not be set for any other KV connector.
 ///
+/// Registered only when `VLLM_SERVER_DEV_MODE` is set.
+///
+/// Limitations: a `MultiConnector` nested inside another cannot be targeted,
+/// and a `MultiConnector` subclass or a connector loaded through
+/// `kv_connector_module_path` is not recognized by the `connector` name check,
+/// which rejects a target with 400.
+///
 /// Experimental: this endpoint and the `KVConnectorBase_V1.on_rpc` hook are
 /// experimental. Their path, parameters, status codes, and semantics may
 /// change or be removed in any release without a deprecation period.
@@ -160,10 +123,10 @@ fn py_str_repr(value: &str) -> String {
 /// Status codes:
 /// - 200: The connector handled the RPC. The body is the response bytes (an
 ///   empty body is a valid success/ack).
-/// - 400: `dp_rank` is missing while this server fronts several engines, or
-///   names an engine this server does not front; or `connector` is missing,
-///   unknown, or ambiguous for this KV connector.
-/// - 422: `dp_rank` is not a non-negative integer, as in the Python frontend.
+/// - 400: `dp_rank` is missing while this server fronts several engines,
+///   names an engine this server does not front, or is not a non-negative
+///   integer; or `connector` is missing, unknown, or ambiguous for this KV
+///   connector.
 /// - 404: No KV connector is configured.
 /// - 501: The connector does not implement the RPC hook.
 /// - 500: The connector's handler raised.
@@ -172,17 +135,9 @@ pub async fn kv_connector_rpc(
     params: Result<Query<KvConnectorRpcParams>, QueryRejection>,
     payload: Bytes,
 ) -> Result<impl IntoResponse, ApiError> {
-    let Query(params) = params.map_err(|rejection| {
-        ApiError::http_exception(StatusCode::UNPROCESSABLE_ENTITY, rejection.body_text())
-    })?;
+    let Query(params) = params?;
     let client = state.engine_core_client();
 
-    // TODO: engines report their `VllmConfig` only under
-    // `VLLM_SERVER_DEV_MODE`. Without it this frontend cannot tell whether a
-    // KV connector is configured, so the RPC is dispatched and an engine
-    // without one answers 501 where Python answers 404. Likewise `connector`
-    // is not validated here, so a bad target fails in the engine and answers
-    // 500 where Python answers 400.
     let kv_transfer_config =
         client.ready_response().vllm_config.as_ref().map(|config| {
             config.pointer("/kv_transfer_config").unwrap_or(&serde_json::Value::Null)

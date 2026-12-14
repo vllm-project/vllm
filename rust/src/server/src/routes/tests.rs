@@ -15044,7 +15044,7 @@ async fn kv_connector_rpc_route_rejects_unresolvable_targets_without_engine_call
     expect_test::expect![[r#"
         [
             "?dp_rank=0: 400 Bad Request {\"error\":{\"message\":\"dp_rank=0 is not served by this server (DP ranks []).\",\"type\":\"Bad Request\",\"param\":null,\"code\":400}}",
-            "?dp_rank=-1: 422 Unprocessable Entity {\"error\":{\"message\":\"Failed to deserialize query string: dp_rank: invalid digit found in string\",\"type\":\"Unprocessable Entity\",\"param\":null,\"code\":422}}",
+            "?dp_rank=-1: 400 Bad Request {\"error\":{\"message\":\"Failed to deserialize query string: dp_rank: invalid digit found in string\",\"type\":\"Bad Request\",\"param\":\"query.dp_rank\",\"code\":400}}",
             "?connector=B: 400 Bad Request {\"error\":{\"message\":\"connector selects a MultiConnector child, but the configured KV connector is TestConnector.\",\"type\":\"Bad Request\",\"param\":null,\"code\":400}}",
         ]
     "#]].assert_debug_eq(&responses);
@@ -15059,12 +15059,33 @@ async fn kv_connector_rpc_route_is_not_found_without_a_kv_connector() {
     let (state, engine_task) =
         test_admin_state_with_ready_and_engine_script(ready, |_, _| boxed_test_future(async {}))
             .await;
-    // The route is not a development endpoint.
-    let app = build_router_with_gates(state, RouteGates::default());
+    // Development-only routes are enabled to reach the handler.
+    let app = build_router_with_gates(
+        state,
+        RouteGates {
+            dev_mode: true,
+            ..Default::default()
+        },
+    );
 
     let (status, _, body) = post_kv_connector_rpc(&app, "", b"ping").await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     expect_test::expect![[r#"{"error":{"message":"No KV connector is configured.","type":"Not Found","param":null,"code":404}}"#]].assert_eq(&String::from_utf8_lossy(&body));
+    engine_task.abort_and_join().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn kv_connector_rpc_route_requires_dev_mode() {
+    let mut ready = default_ready_response();
+    ready.vllm_config = Some(json!({"kv_transfer_config": {"kv_connector": "TestConnector"}}));
+    let (state, engine_task) =
+        test_admin_state_with_ready_and_engine_script(ready, |_, _| boxed_test_future(async {}))
+            .await;
+    let app = build_router_with_gates(state, RouteGates::default());
+
+    let (status, _, _) = post_kv_connector_rpc(&app, "", b"ping").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
     engine_task.abort_and_join().await;
 }
 
@@ -15146,10 +15167,10 @@ async fn kv_connector_rpc_route_rejects_invalid_connector_without_engine_calls()
     }
     expect_test::expect![[r#"
         [
-            ": 400 Bad Request {\"error\":{\"message\":\"connector is required with MultiConnector: pass one of ['A', 'B', 'A', \\\"it's\\\"] or '*'.\",\"type\":\"Bad Request\",\"param\":null,\"code\":400}}",
-            "?connector=C: 400 Bad Request {\"error\":{\"message\":\"connector 'C' is unknown among MultiConnector children ['A', 'B', 'A', \\\"it's\\\"].\",\"type\":\"Bad Request\",\"param\":null,\"code\":400}}",
-            "?connector=A: 400 Bad Request {\"error\":{\"message\":\"connector 'A' is ambiguous among MultiConnector children ['A', 'B', 'A', \\\"it's\\\"].\",\"type\":\"Bad Request\",\"param\":null,\"code\":400}}",
-            "?connector=x%27: 400 Bad Request {\"error\":{\"message\":\"connector \\\"x'\\\" is unknown among MultiConnector children ['A', 'B', 'A', \\\"it's\\\"].\",\"type\":\"Bad Request\",\"param\":null,\"code\":400}}",
+            ": 400 Bad Request {\"error\":{\"message\":\"connector is required with MultiConnector: pass one of [Some(\\\"A\\\"), Some(\\\"B\\\"), Some(\\\"A\\\"), Some(\\\"it's\\\")] or \\\"*\\\".\",\"type\":\"Bad Request\",\"param\":null,\"code\":400}}",
+            "?connector=C: 400 Bad Request {\"error\":{\"message\":\"connector \\\"C\\\" is unknown among MultiConnector children [Some(\\\"A\\\"), Some(\\\"B\\\"), Some(\\\"A\\\"), Some(\\\"it's\\\")].\",\"type\":\"Bad Request\",\"param\":null,\"code\":400}}",
+            "?connector=A: 400 Bad Request {\"error\":{\"message\":\"connector \\\"A\\\" is ambiguous among MultiConnector children [Some(\\\"A\\\"), Some(\\\"B\\\"), Some(\\\"A\\\"), Some(\\\"it's\\\")].\",\"type\":\"Bad Request\",\"param\":null,\"code\":400}}",
+            "?connector=x%27: 400 Bad Request {\"error\":{\"message\":\"connector \\\"x'\\\" is unknown among MultiConnector children [Some(\\\"A\\\"), Some(\\\"B\\\"), Some(\\\"A\\\"), Some(\\\"it's\\\")].\",\"type\":\"Bad Request\",\"param\":null,\"code\":400}}",
         ]
     "#]].assert_debug_eq(&responses);
     engine_task.abort_and_join().await;

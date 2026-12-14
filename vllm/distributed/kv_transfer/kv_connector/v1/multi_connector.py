@@ -1327,6 +1327,11 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
             `decode_fanout_reply`); a child that raises is reported in its
             entry instead of aborting the fan-out.
 
+        Limitations: a `MultiConnector` nested inside another cannot be
+        targeted, and a `MultiConnector` subclass or a connector loaded through
+        `kv_connector_module_path` is not recognized by the API-side name
+        check, which rejects a target with 400.
+
         """
         assert self._kv_transfer_config is not None
         self.check_rpc_target(self._kv_transfer_config, target)

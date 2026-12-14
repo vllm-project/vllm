@@ -961,8 +961,6 @@ class EngineCore:
     ) -> bytes | None:
         kv_connector = self.scheduler.get_kv_connector()
         if kv_connector is None:
-            # The HTTP layer returns 404 before dispatch when no KV connector
-            # is configured; guard anyway for direct utility callers.
             return None
         return kv_connector.on_rpc_to(connector, payload)
 
