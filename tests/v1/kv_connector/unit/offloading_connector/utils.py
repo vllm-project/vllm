@@ -12,6 +12,7 @@ import torch
 from tests.v1.core.utils import uniform_spec
 from tests.v1.kv_connector.unit.utils import (
     EOS_TOKEN_ID,
+    as_single_stage,
     create_model_runner_output,
     create_vllm_config,
 )
@@ -215,6 +216,10 @@ class MockOffloadingWorker(OffloadingWorker):
         self.flushed_jobs |= job_ids
         self.complete_jobs(job_ids)
 
+    def make_compute_wait(self, job_ids: set[int]) -> None:
+        self.flushed_jobs |= job_ids
+        self.complete_jobs(job_ids)
+
 
 def record_transfers(manager: MagicMock, context: StepEndContext) -> StepResult:
     """Record each completed transfer as a complete_load() or complete_store()
@@ -233,6 +238,8 @@ def record_transfers(manager: MagicMock, context: StepEndContext) -> StepResult:
 
 
 class MockOffloadingSpec(OffloadingSpec):
+    extra_config_keys = OffloadingSpec.extra_config_keys | {"async_init"}
+
     def __init__(self, config: OffloadingConfig):
         super().__init__(config)
         self.async_init = bool(self.extra_config.get("async_init", False))
@@ -391,10 +398,12 @@ class RequestRunner:
             for group in kv_cache_groups
         ]
 
-        kv_cache_config = KVCacheConfig(
-            num_blocks=num_gpu_blocks,
-            kv_cache_tensors=kv_cache_tensors,
-            kv_cache_groups=kv_cache_groups,
+        kv_cache_config = as_single_stage(
+            KVCacheConfig(
+                num_blocks=num_gpu_blocks,
+                kv_cache_tensors=kv_cache_tensors,
+                kv_cache_groups=kv_cache_groups,
+            )
         )
         vllm_config.cache_config.num_gpu_blocks = num_gpu_blocks
         self.num_kv_groups = len(kv_cache_config.kv_cache_groups)
@@ -635,11 +644,13 @@ class RequestRunner:
             # Strict-always-False frees the request immediately on EOS, but
             # the worker may still have a deferred store queued. In production
             # the next request's step drains it; in single-request tests we
-            # must keep stepping until the scheduler sees no in-flight jobs
-            # and no pending finished_req_ids awaiting build_connector_meta.
+            # must keep stepping until the scheduler sees no in-flight jobs,
+            # no pending finished_req_ids awaiting build_connector_meta, and no
+            # drain that another idle step can advance.
             if (
                 not self.scheduler.requests
                 and not self.connector_scheduler._job_statuses
+                and not self.connector_scheduler._retry_drains
                 and not self.scheduler.finished_req_ids
             ):
                 break
@@ -728,7 +739,11 @@ class RequestRunner:
                     # Request still running, just exhausted decoded_tokens.
                     break
                 if not self.scheduler.finished_req_ids and (
-                    not complete_transfers or not self.connector_scheduler._job_statuses
+                    not complete_transfers
+                    or not (
+                        self.connector_scheduler._job_statuses
+                        or self.connector_scheduler._retry_drains
+                    )
                 ):
                     break
 

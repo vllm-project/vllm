@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from vllm.config import CacheConfig, VllmConfig
 from vllm.config.attention import AttentionConfig, HiSparseConfig
 from vllm.model_executor.layers.attention.attention import (
     Attention,
@@ -14,6 +15,8 @@ from vllm.model_executor.layers.attention.attention import (
 )
 from vllm.v1.attention.backend import AttentionType, MultipleOf
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
+from vllm.v1.attention.backends.triton_attn import TritonAttentionBackend
+from vllm.v1.attention.backends.ultraquant_attn import UltraQuantAttentionBackend
 from vllm.v1.attention.selector import get_attn_spec_kind
 from vllm.v1.core.kv_cache_planning import unify_kv_cache_spec_page_size
 from vllm.v1.core.single_type_kv_cache_manager import (
@@ -103,6 +106,7 @@ def test_sliding_window_spec_unifies_without_padding(
         cache_config=SimpleNamespace(
             block_size=primary_block_size,
             skip_page_size_padded=skip_page_size_padded,
+            mamba_page_size_padded=None,
         ),
         speculative_config=None,
     )
@@ -172,6 +176,86 @@ def test_target_sliding_window_skip_page_size_padded(
     assert sw_config.spec.block_size == 16
     assert sw_config.spec.page_size_padded == expected_padded
     assert sw_config.spec.page_size_bytes == skip_page_size_padded
+
+
+def _draft_sw_layer(kv_cache_dtype: str, dtype: torch.dtype) -> SimpleNamespace:
+    # Qwen3.8-27B DFlash2 draft layer: sliding window, 8 KV heads of 128.
+    return SimpleNamespace(
+        attn_type=AttentionType.DECODER,
+        kv_cache_dtype=kv_cache_dtype,
+        kv_cache_torch_dtype=dtype,
+        sliding_window=2048,
+        attn_backend=TritonAttentionBackend,
+        num_kv_heads=8,
+        head_size=128,
+        head_size_v=128,
+        layer_name="draft.layers.0.self_attn.attn",
+        is_draft_layer=True,
+    )
+
+
+def _ultraquant_target_spec(block_size: int) -> AttentionSpec:
+    # Qwen3.8-27B full-attention layer: 4 KV heads of 256, 1088 B per token.
+    return UltraQuantAttentionBackend.customize_spec(
+        AttentionSpec(
+            block_size=block_size,
+            num_kv_heads=4,
+            head_size=256,
+            dtype=torch.uint8,
+            kv_quant_mode=get_kv_quant_mode("ultraquant_4bit"),
+        )
+    )
+
+
+@pytest.mark.parametrize(
+    "kv_cache_dtype,dtype,expected_block",
+    [("auto", torch.bfloat16, 784), ("fp8", torch.float8_e4m3fn, 1568)],
+)
+def test_draft_sliding_window_fits_hybrid_page(kv_cache_dtype, dtype, expected_block):
+    # UltraQuant hybrid target: 3136-token manager block, 3,411,968 B page. At
+    # 3136 tokens the draft page would be 4x (bf16) or 2x (fp8) the target
+    # page, and unify would pad every target page up to it.
+    manager_block = 3136
+    target_spec = _ultraquant_target_spec(manager_block)
+    vllm_config = VllmConfig(
+        cache_config=CacheConfig(
+            block_size=manager_block,
+            mamba_page_size_padded=target_spec.page_size_bytes,
+        )
+    )
+    draft_config = Attention.get_kv_cache_config(
+        _draft_sw_layer(kv_cache_dtype, dtype), vllm_config
+    )
+    assert draft_config is not None
+    assert draft_config.manager_cls is SlidingWindowManager
+    draft_spec = draft_config.spec
+    assert isinstance(draft_spec, AttentionSpec)
+    assert draft_spec.block_size == expected_block
+    assert manager_block % draft_spec.block_size == 0
+    assert draft_spec.page_size_bytes == target_spec.page_size_bytes
+
+    unified = unify_kv_cache_spec_page_size(
+        {
+            "draft": draft_config,
+            "full": FullAttentionManager.layer_config(target_spec),
+        }
+    )
+    assert unified["full"].spec == target_spec
+    assert unified["draft"].spec.page_size_bytes == target_spec.page_size_bytes
+
+
+def test_draft_sliding_window_that_fits_keeps_primary_block():
+    # A draft page that already fits the hybrid page keeps the primary block.
+    vllm_config = VllmConfig(
+        cache_config=CacheConfig(block_size=784, mamba_page_size_padded=3411968)
+    )
+    draft_config = Attention.get_kv_cache_config(
+        _draft_sw_layer("auto", torch.bfloat16), vllm_config
+    )
+    assert draft_config is not None
+    assert isinstance(draft_config.spec, AttentionSpec)
+    assert draft_config.spec.block_size == 784
+    assert draft_config.spec.page_size_padded is None
 
 
 @pytest.mark.parametrize(
