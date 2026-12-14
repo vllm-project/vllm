@@ -33,6 +33,9 @@ class InputBuffers:
             max_num_reqs + 1, dtype=torch.int32, device=device
         )
         self.seq_lens = torch.zeros(max_num_reqs, dtype=torch.int32, device=device)
+        # Rows of the step's leading decode requests, counted on the GPU
+        # (phase_split.count_decode_tokens) when a layer asks for it.
+        self.num_decode_tokens = torch.zeros(1, dtype=torch.int32, device=device)
         # DCP: per-request local seq_lens buffer
         self.dcp_local_seq_lens = torch.zeros(
             max_num_reqs, dtype=torch.int32, device=device
@@ -134,6 +137,9 @@ class InputBatch:
     # Per-Mamba-group explicit prefill checkpoints indexed by batch row:
     # group_id -> {row_idx: (checkpoint_offset, checkpoint_block_id)}.
     mamba_prefill_checkpoints: dict[int, dict[int, tuple[int, int]]] | None = None
+    # GPU int32 [1]: rows of the leading decode requests (ForwardContext
+    # num_decode_tokens). Set only when a layer asks for it.
+    num_decode_tokens: torch.Tensor | None = None
 
     @classmethod
     def make_dummy(

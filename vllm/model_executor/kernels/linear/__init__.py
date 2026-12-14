@@ -254,6 +254,9 @@ from vllm.model_executor.kernels.linear.nvfp4.humming import (
     HummingHadamardNvFp4LinearKernel,
     HummingNvFp4LinearKernel,
 )
+from vllm.model_executor.kernels.linear.nvfp4.hybrid import (
+    NvFp4HybridLinearKernel,
+)
 from vllm.model_executor.kernels.linear.nvfp4.marlin import (
     MarlinNvFp4LinearKernel,
 )
@@ -327,6 +330,7 @@ _LINEAR_BACKEND_KERNEL_MAP: dict[str, set[type[LinearKernel]]] = {
         B12xNvFp4LinearKernel,
         B12xNvFp4W4A16LinearKernel,
         B12xTensorFp8LinearKernel,
+        NvFp4HybridLinearKernel,
     },
     "cutlass": {
         CutlassInt8LinearKernel,
@@ -341,6 +345,7 @@ _LINEAR_BACKEND_KERNEL_MAP: dict[str, set[type[LinearKernel]]] = {
         FlashInferCutlassMxfp8LinearKernel,
         FlashInferCutlassNvFp4LinearKernel,
         FlashInferMxFp4LinearKernel,
+        NvFp4HybridLinearKernel,
     },
     "flashinfer_cutedsl": {
         FlashInferCuteDslNvFp4LinearKernel,
@@ -637,6 +642,9 @@ _POSSIBLE_MXFP8_KERNELS: dict[PlatformEnum, list[type[Mxfp8LinearKernel]]] = {
 
 _POSSIBLE_NVFP4_KERNELS: dict[PlatformEnum, list[type[NvFp4LinearKernel]]] = {
     PlatformEnum.CUDA: [
+        # SM12x with B12X: W4A4 prefill rows (FlashInfer CUTLASS) and W4A16
+        # decode rows (B12X) on the same weights; elsewhere it is unsupported.
+        NvFp4HybridLinearKernel,
         FlashInferCuteDslNvFp4LinearKernel,
         FlashInferCutlassNvFp4LinearKernel,
         FlashInferB12xNvFp4LinearKernel,
@@ -1563,6 +1571,7 @@ __all__ = [
     "B12xMxFp4LinearKernel",
     "B12xNvFp4LinearKernel",
     "B12xNvFp4W4A16LinearKernel",
+    "NvFp4HybridLinearKernel",
     "init_mxfp4_linear_kernel",
     "MxFp4LinearKernel",
     "MxFp4LinearLayerConfig",

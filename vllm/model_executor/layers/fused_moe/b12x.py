@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """b12x modular tensor-parallel fused MoE backend."""
 
+import functools
 from collections.abc import Iterable
 from typing import Any
 
@@ -58,6 +59,23 @@ def _b12x_activation_name(activation: MoEActivation) -> str:
     if activation in (MoEActivation.RELU2, MoEActivation.RELU2_NO_MUL):
         return "relu2"
     return activation.value
+
+
+@functools.cache
+def _b12x_supports_gelu_tanh() -> bool:
+    """Whether the installed B12X runs gated GELU (tanh) experts in both its
+    NVFP4 A4 and W4A16 kernels. flashinfer-python 0.7.4 plans neither; some
+    later builds list gelu_tanh but run it only in the A4 kernels (their W4A16
+    gated kernel computes SiLU), and their W4A16 kernel module does not import
+    GELU_TANH."""
+    try:
+        from b12x.moe._shared.kernels import activations
+        from b12x.moe._shared.kernels.w4a16 import kernel as w4a16_kernel
+    except ImportError:
+        return False
+    return "gelu_tanh" in getattr(
+        activations, "SUPPORTED_MOE_ACTIVATIONS", ()
+    ) and hasattr(w4a16_kernel, "GELU_TANH")
 
 
 def _b12x_scratch_nbytes(plan: Any) -> int:
@@ -644,6 +662,9 @@ class B12xExperts(mk.FusedMoEExpertsModular):
 
     @staticmethod
     def _supports_activation(activation: MoEActivation) -> bool:
+        if activation == MoEActivation.GELU_TANH:
+            # Gated GELU (tanh) on the gate half, as GeGLU in Gemma 4.
+            return _b12x_supports_gelu_tanh()
         return activation in (
             MoEActivation.SILU,
             MoEActivation.SITU,

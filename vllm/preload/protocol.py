@@ -119,10 +119,12 @@ def check_ipc_quant_support(model: torch.nn.Module) -> None:
     """
     for name, module in model.named_modules():
         quant_method = getattr(module, "quant_method", None)
+        # A linear kernel can need post-processing too (NVFP4 hybrid).
+        kernel = getattr(quant_method, "kernel", None)
         if (
             isinstance(quant_method, QuantizeMethodBase)
             and not quant_method.supports_pre_processed_weights
-        ):
+        ) or not getattr(kernel, "supports_pre_processed_weights", True):
             raise UnsupportedQuantForIPCError(
                 f"layer {name or '<root>'}: {type(quant_method).__name__} "
                 "does not support loading from pre-processed weights."

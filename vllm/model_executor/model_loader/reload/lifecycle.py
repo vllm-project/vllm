@@ -23,6 +23,26 @@ def weight_update_active() -> bool:
     return _weight_update_active
 
 
+def weight_update_reason(config) -> str | None:
+    """The engine feature that updates weights after load (weight transfer,
+    sleep mode), or None. Quant methods that refuse weight reloads
+    (`WeightReloadValidator`) refuse these features at load."""
+    if getattr(config, "weight_transfer_config", None) is not None:
+        return "weight transfer"
+    # Sleep level 2 discards the weights, and the reload after wake-up is not
+    # supported. Sleep mode is engine-wide: a draft model's own ModelConfig
+    # does not carry the target's flag, so check every model.
+    spec = getattr(config, "speculative_config", None)
+    models = (
+        getattr(config, "model_config", None),
+        getattr(spec, "target_model_config", None),
+        getattr(spec, "draft_model_config", None),
+    )
+    if any(getattr(m, "enable_sleep_mode", False) for m in models):
+        return "sleep mode"
+    return None
+
+
 def start_reload(model: torch.nn.Module) -> None:
     """Begin a weight update in the configured mode."""
     global _weight_update_active

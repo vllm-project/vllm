@@ -325,7 +325,12 @@ class MoERunner(MoERunnerInterface):
                 yield getattr(gate, "quant_method", None)
         if isinstance(self._shared_experts, torch.nn.Module):
             for module in self._shared_experts.modules():
-                yield getattr(module, "quant_method", None)
+                method = getattr(module, "quant_method", None)
+                # Compressed-tensors and Quark keep the kernel on the scheme.
+                scheme = getattr(module, "scheme", None)
+                yield method
+                yield getattr(method, "kernel", None)
+                yield getattr(scheme, "kernel", None)
 
     def _select_forward(self) -> Callable:
         # A quant method may need the shared experts on the main stream (PRQ:
@@ -336,6 +341,13 @@ class MoERunner(MoERunnerInterface):
             for method in self._runner_quant_methods()
         ):
             self._shared_experts.on_main_stream = True
+
+        for method in self._runner_quant_methods():
+            factory = getattr(method, "moe_forward_entry", None)
+            if factory is not None:
+                entry = factory(self._shared_experts is not None)
+                if entry is not None:
+                    return entry
 
         if current_platform.is_tpu():
             # TODO: Once the OOM issue for the TPU backend is resolved, we

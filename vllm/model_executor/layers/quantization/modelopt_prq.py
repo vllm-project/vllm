@@ -2,13 +2,14 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """ModelOpt PRQ1/PRQ2/PRQ3 random-seed weights through FlashInfer B12X.
 
-Calls up to the maximum decode batch size use BF16 activations (A16).
-Larger calls use NVFP4 activations (A4) on the same uint8 seed planes.
+PRQ uses BF16 activations for decode and NVFP4 for prefill. Model Runner V2
+can select the decode prefix on the GPU from the two results.
 Optional checkpoint scalars: `prefill_global`
 (W2-s A4 scales), `input_scale` (static A4 quantizer multiplier 1/input_scale),
 and `weight_scale_2` (per-tensor multiplier applied by B12X).
 """
 
+import inspect
 import weakref
 from collections import OrderedDict
 from contextlib import ExitStack, nullcontext
@@ -25,10 +26,35 @@ from vllm.model_executor.layers.fused_moe.config import FusedMoEConfig
 from vllm.model_executor.layers.fused_moe.fused_moe_method_base import (
     FusedMoEMethodBase,
 )
+from vllm.model_executor.layers.fused_moe.runner.moe_runner import (
+    _layer_name_type,
+    _resolve_layer_name,
+    get_layer_from_name,
+)
+from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.linear import (
     LinearMethodBase,
     register_weight_loader_v2_supported_method,
 )
+from vllm.model_executor.layers.quantization.utils.phase_split import (
+    decode_bound as _decode_bound,
+)
+from vllm.model_executor.layers.quantization.utils.phase_split import (
+    decode_query as _decode_query,
+)
+from vllm.model_executor.layers.quantization.utils.phase_split import (
+    decode_rows as _decode_rows,
+)
+from vllm.model_executor.layers.quantization.utils.phase_split import (
+    device_split as _device_split,
+)
+from vllm.model_executor.layers.quantization.utils.phase_split import (
+    enable_device_split as _enable_device_split,
+)
+from vllm.model_executor.layers.quantization.utils.phase_split import (
+    select_decode_rows as _select_decode_rows,
+)
+from vllm.model_executor.layers.quantization.utils.quant_utils import kNvfp4Dynamic
 from vllm.model_executor.model_loader.reload.types import WeightReloadValidator
 from vllm.model_executor.parameter import ModelWeightParameter
 from vllm.platforms import current_platform
@@ -37,9 +63,16 @@ from vllm.utils.b12x import (
     get_b12x_blockscaled,
     get_b12x_fused_moe,
 )
+from vllm.utils.torch_utils import direct_register_custom_op
 
 logger = init_logger(__name__)
 
+# Ops that hold PRQ layers; piecewise CUDA graphs split around them.
+_PRQ_SPLITTING_OPS = (
+    "vllm::prq_linear_out",
+    "vllm::prq_linear_nvfp4_out",
+    "vllm::prq_moe_forward_out",
+)
 # Routed prefill chunks in this token range run the B12X staged kernels. Up to
 # 128 tokens the fused A4 loop is bitwise equal to them and faster on GB10.
 _STAGED_PREFILL_TOKENS = (129, 131072)
@@ -227,15 +260,9 @@ def prq_moe_layout(activation: MoEActivation) -> PrqMoELayout:
 # --------------------------------------------------------------------------
 
 
-def _decode_capacity(config) -> int:
-    from vllm.v1.attention.backend import max_decode_query_len
-
-    return config.scheduler_config.max_num_seqs * max_decode_query_len(config)
-
-
-def _pieces(rows: int, size: int):
-    for start in range(0, rows, size):
-        yield slice(start, start + size)
+def _pieces(start: int, stop: int, size: int):
+    for i in range(start, stop, size):
+        yield slice(i, min(i + size, stop))
 
 
 def _token_capacity(config) -> int:
@@ -261,16 +288,10 @@ def _prefill_rows(config) -> int:
 def _check_parallel(config) -> None:
     if envs.VLLM_BATCH_INVARIANT:
         raise ValueError("PRQ does not support VLLM_BATCH_INVARIANT=1")
-    if getattr(config, "weight_transfer_config", None) is not None:
-        raise ValueError("PRQ does not support weight transfer")
-    spec = getattr(config, "speculative_config", None)
-    models = (
-        getattr(config, "model_config", None),
-        getattr(spec, "target_model_config", None),
-        getattr(spec, "draft_model_config", None),
-    )
-    if any(getattr(m, "enable_sleep_mode", False) for m in models):
-        raise ValueError("PRQ does not support sleep mode")
+    from vllm.model_executor.model_loader.reload.lifecycle import weight_update_reason
+
+    if reason := weight_update_reason(config):
+        raise ValueError(f"PRQ does not support {reason}")
     offload = getattr(config, "offload_config", None)
     if offload is not None and (
         offload.prefetch.offload_group_size > 0 or offload.uva.cpu_offload_gb > 0
@@ -466,9 +487,61 @@ def _prq_linear_out_fake(x, bias, out, prefix) -> None:
     return None
 
 
+@torch.library.custom_op("vllm::prq_linear_nvfp4_out", mutates_args=("out",))
+def _prq_linear_nvfp4_out_op(
+    data: torch.Tensor,
+    scale: torch.Tensor,
+    unquantized: torch.Tensor,
+    bias: torch.Tensor | None,
+    out: torch.Tensor,
+    prefix: str,
+) -> None:
+    """prq_linear_out on a dual producer output (NVFP4 data, its swizzled scales
+    and the unquantized rows): the runtime picks A16 or A4 per row each step."""
+    layer = _linear_layer(prefix)
+    qa = QuantizedActivation(
+        data, scale, unquantized.dtype, unquantized.shape, kNvfp4Dynamic, unquantized
+    )
+    layer.quant_method.runtime.call_nvfp4_input(qa, bias, out=out)
+
+
+@_prq_linear_nvfp4_out_op.register_fake
+def _prq_linear_nvfp4_out_fake(data, scale, unquantized, bias, out, prefix) -> None:
+    return None
+
+
+def _configure_split(layer, config):
+    compilation = config.compilation_config
+    # A mixed FULL graph has no per-step decode count. Piecewise graphs
+    # must run the split outside capture to read the current step's count.
+    if compilation.cudagraph_mode.name == "FULL" or compilation.use_breakable_cudagraph:
+        raise ValueError(
+            "PRQ row splitting does not support FULL or breakable CUDA graphs"
+        )
+    _enable_device_split(layer)
+    ops = compilation.splitting_ops
+    if ops is not None:
+        ops.extend(op for op in _PRQ_SPLITTING_OPS if op not in ops)
+    bound = _decode_bound(config)
+    sizes = compilation.cudagraph_capture_sizes or ()
+    return bound, tuple(m for m in sizes if m <= bound)
+
+
+def _split(rows, runtime):
+    bound = runtime.decode_capacity
+    split = _device_split(rows, bound)
+    if split is not None:
+        return split
+    return _decode_rows(rows, bound, runtime.decode_query, runtime.single_request), None
+
+
 class PrqLinearRuntime:
     """Prepared B12X PRQ dense matrix: an A16 plan for decode rows and an A4
     plan for prefill rows, on the same packed weight."""
+
+    single_request = False  # the engine schedules one request (max_num_seqs 1)
+    static_input = False  # a static A4 input scale (input_scale) was loaded
+    decode_query = 1
 
     def __init__(
         self,
@@ -517,6 +590,7 @@ class PrqLinearRuntime:
             if weight_scale_2 is None
             else "multiplier"
         )
+        self.static_input = input_scale is not None
         self.activation_scale = (
             torch.ones(1, dtype=torch.float32, device=self.device)
             if input_scale is None
@@ -572,6 +646,94 @@ class PrqLinearRuntime:
             options["activation_global_scale"] = self.activation_scale
         self.api.mm(x, self.packed, out, plan=self.plans[decode], bias=bias, **options)
 
+    def nvfp4_input_key(self):
+        """kNvfp4Dynamic for steps with prefill rows, else None: what vLLM's
+        NVFP4 producers may hand this layer (QuantizedActivation with the
+        unquantized rows). Decode-only steps keep the BF16 input. A traced
+        graph serves every step, so under torch.compile the key is always
+        offered: a dual producer then writes both outputs and the splitting op
+        picks A16 or A4 per row at run time."""
+        from vllm.forward_context import (
+            get_forward_context,
+            is_forward_context_available,
+        )
+
+        if torch.compiler.is_compiling():
+            return kNvfp4Dynamic
+        if not is_forward_context_available():
+            return None
+        descriptor = get_forward_context().batch_descriptor
+        if descriptor is None:
+            return None
+        rows = descriptor.num_tokens
+        if _split(rows, self)[0] >= rows:
+            return None
+        return kNvfp4Dynamic
+
+    def call_nvfp4_input(self, x, bias=None, out=None) -> torch.Tensor:
+        """A step on a producer-quantized activation (QuantizedActivation,
+        kNvfp4Dynamic: packed E2M1 `[M, K/2]`, F8_128x4 E4M3 scales, global
+        scale 1, plus the unquantized rows). Prefill rows run the A4 plan on the
+        NVFP4 data through mm_nvfp4_input; decode rows (the first ones) run A16
+        on the unquantized rows. The swizzled scales cannot be sliced at an
+        arbitrary row, so the A4 GEMM covers all rows and the decode rows of
+        its result are replaced. With `out` ([..., N], BF16) the GEMMs write
+        into it (B12X mm_nvfp4_input out=)."""
+        if self.static_input:
+            # Producers quantize with their own multiplier, which several
+            # consumers may share; a static-scale layer quantizes its input itself.
+            raise RuntimeError("PRQ layers with a static input scale take BF16 input")
+        values = x.data
+        if values.shape[-1] * 2 != self.k:
+            raise ValueError("PRQ NVFP4 input K does not match the weights")
+        rows = values.numel() // (self.k // 2)
+        if rows > self.capacity:
+            # Above the A4 plan (a multimodal encoder call can exceed the
+            # decoder token budget). The swizzled scales cannot be sliced at an
+            # arbitrary row: run the 16-bit rows in pieces of the capacity.
+            if x.unquantized is None:
+                raise ValueError(
+                    f"PRQ NVFP4 input of {rows} rows exceeds the A4 plan "
+                    f"capacity {self.capacity} and has no unquantized rows"
+                )
+            return self(x.unquantized.reshape(*x.orig_shape), bias, out=out)
+        decode, count = _split(rows, self)
+        if decode and x.unquantized is None:
+            raise RuntimeError(
+                "PRQ needs the unquantized rows (needs_unquantized_rows) for the "
+                "decode rows of an NVFP4 input"
+            )
+        shape = (*x.orig_shape[:-1], self.outputs)
+        if decode == rows:
+            return self(x.unquantized.reshape(*x.orig_shape), bias, out=out)
+        if out is None:
+            out = values.new_empty(shape, dtype=torch.bfloat16)
+        options: dict[str, Any] = {"out": out.view(rows, self.outputs)}
+        if self.workspace_bytes[False]:
+            options["workspace"] = _workspace_views(
+                (((self.workspace_bytes[False],), torch.uint8),),
+                self.device,
+            )[0]
+        result = self.api.mm_nvfp4_input(
+            values.reshape(rows, self.k // 2),
+            x.scale,
+            self.packed,
+            plan=self.plans[False],
+            **options,
+        )
+        if decode:
+            source = x.unquantized.reshape(rows, self.k)
+            # With a GPU count the A16 rows go to a buffer and replace the A4
+            # rows below the count.
+            a16 = result if count is None else result.new_empty((decode, self.outputs))
+            for piece in _pieces(0, decode, self.decode_capacity):
+                self._run(_aligned_contiguous(source[piece]), None, True, a16[piece])
+            if count is not None:
+                _select_decode_rows(result, a16, count)
+        if bias is not None:
+            result += bias
+        return out
+
     def __call__(
         self,
         x: torch.Tensor,
@@ -586,15 +748,27 @@ class PrqLinearRuntime:
             out = x.new_empty(shape)
         if not rows:
             return out
-        source = x.reshape(-1, self.k)
+        decode, count = _split(rows, self)
+        source = _aligned_contiguous(x.reshape(-1, self.k))
         target = out.view(rows, self.outputs)
-        if rows <= self.decode_capacity:
-            self._run(_aligned_contiguous(source), bias, True, target)
-        else:
-            for piece in _pieces(rows, self.capacity):
-                self._run(
-                    _aligned_contiguous(source[piece]), bias, False, target[piece]
-                )
+        if count is not None:
+            # GPU split: A4 on all rows, A16 on the first `decode` rows (the
+            # most a step can hold), and the rows below the count keep A16.
+            self._run(source, bias, False, target)
+            a16 = target.new_empty((decode, self.outputs))
+            for piece in _pieces(0, decode, self.decode_capacity):
+                self._run(_aligned_contiguous(source[piece]), bias, True, a16[piece])
+            _select_decode_rows(target, a16, count)
+            return out
+        # Decode rows come first in a step; they run A16 in pieces of at most
+        # the decode capacity, the prefill rows after them run A4 in pieces of
+        # at most the A4 plan's capacity (encoder calls can exceed the step's
+        # token budget).
+        pieces = [(r, True) for r in _pieces(0, decode, self.decode_capacity)]
+        pieces += [(r, False) for r in _pieces(decode, rows, self.capacity)]
+        for piece, is_decode in pieces:
+            rows_in = source if piece == slice(0, rows) else source[piece]
+            self._run(_aligned_contiguous(rows_in), bias, is_decode, target[piece])
         return out
 
 
@@ -610,6 +784,9 @@ class ModelOptPrqLinearMethod(LinearMethodBase):
     """Load PRQ seeds and scales and run the prepared B12X dense API."""
 
     shared_experts_on_main_stream = True
+
+    def moe_forward_entry(self, has_shared_experts):
+        return prq_moe_forward_entry(has_shared_experts)
 
     def __init__(self, recipe: PrqRecipe, prefix: str):
         self.recipe = recipe
@@ -668,9 +845,7 @@ class ModelOptPrqLinearMethod(LinearMethodBase):
         layer.weight_scale_2.prq_layer = self.prefix
         config = get_current_vllm_config()
         _check_parallel(config)
-        self.decode_capacity = _decode_capacity(config)
-        sizes = config.compilation_config.cudagraph_capture_sizes or ()
-        self.graph_sizes = tuple(m for m in sizes if m <= self.decode_capacity)
+        self.decode_capacity, self.graph_sizes = _configure_split(layer, config)
         # prq_linear_out finds the layer through the forward context, or without
         # one (a compiled multimodal encoder) by its prefix in this process.
         forward_context = config.compilation_config.static_forward_context
@@ -728,6 +903,8 @@ class ModelOptPrqLinearMethod(LinearMethodBase):
             ),
         )
         del layer.prefill_global, layer.input_scale, layer.weight_scale_2
+        self.runtime.decode_query = _decode_query(config)
+        self.runtime.single_request = config.scheduler_config.max_num_seqs == 1
         # The packed weight owns the storage; drop the loader parameters.
         del layer.weight, layer.weight_scale
         layer.register_buffer("prq2_seed_pairs", self.runtime.packed.values)
@@ -741,6 +918,28 @@ class ModelOptPrqLinearMethod(LinearMethodBase):
             ),
             persistent=False,
         )
+        if (
+            hasattr(self.runtime.api, "mm_nvfp4_input")
+            and not self.runtime.static_input
+        ):
+            # vLLM's NVFP4 producers may feed prefill steps (with the
+            # unquantized rows for the decode rows). They read the inverse
+            # global input scale (B12X A4 uses 1). A producer quantizes once
+            # for all its consumers (for example the Mamba2 in_proj groups),
+            # so a static-scale layer quantizes its own BF16 input.
+            # Older B12X builds have mm_nvfp4_input without out=, which
+            # call_nvfp4_input always passes: keep the BF16 input there.
+            takes_out = (
+                "out" in inspect.signature(self.runtime.api.mm_nvfp4_input).parameters
+            )
+            if takes_out:
+                layer.needs_unquantized_rows = True
+                layer.input_quant_key_for_step = self.runtime.nvfp4_input_key
+            layer.register_buffer(
+                "input_global_scale_inv",
+                torch.ones(1, dtype=torch.float32, device=self.runtime.device),
+                persistent=False,
+            )
         # Prepare every decode graph size before capture.
         for rows in sorted(self.graph_sizes):
             self.runtime(
@@ -754,6 +953,33 @@ class ModelOptPrqLinearMethod(LinearMethodBase):
 
     def apply(self, layer, x, bias=None):
         runtime = self.runtime
+        if (
+            isinstance(x, QuantizedActivation)
+            and runtime.static_input
+            and x.unquantized is not None
+        ):
+            # A static-scale layer quantizes its own input (see call_nvfp4_input).
+            x = x.unquantized.reshape(*x.orig_shape)
+        if isinstance(x, QuantizedActivation):
+            if x.quant_key != kNvfp4Dynamic:
+                raise ValueError(f"PRQ cannot consume a {x.quant_key} activation")
+            if torch.compiler.is_compiling():
+                if x.unquantized is None:
+                    raise ValueError("PRQ needs the unquantized rows under compile")
+                # As prq_linear_out: a splitting op into a traced output.
+                out = x.data.new_empty(
+                    (*x.orig_shape[:-1], runtime.outputs), dtype=x.orig_dtype
+                )
+                torch.ops.vllm.prq_linear_nvfp4_out(
+                    x.data.reshape(-1, x.data.shape[-1]),
+                    x.scale,
+                    x.unquantized.reshape(-1, x.orig_shape[-1]),
+                    bias,
+                    out.view(-1, runtime.outputs),
+                    self.prefix,
+                )
+                return out
+            return runtime.call_nvfp4_input(x, bias)
         if not torch.compiler.is_compiling():
             return runtime(x, bias)
         # Keep B12X plan selection outside the traced code.
@@ -779,6 +1005,8 @@ class PrqMoERuntime:
     admits the shape."""
 
     prefill_rows = 0  # the largest prefill call; 0: exact plans above 128 rows
+    decode_query = 1
+    single_request = False
 
     def __init__(
         self,
@@ -902,11 +1130,7 @@ class PrqMoERuntime:
         `max_rows` rows can exceed 128 and B12X has no A4 kernel above 128
         tokens for these experts (PRQ1, PRQ3, G256/G64/G32/G16)."""
         low, _ = _STAGED_PREFILL_TOKENS
-        if (
-            max_rows <= self.decode_capacity
-            or max_rows < low
-            or not self.staged_prefill_required
-        ):
+        if max_rows < low or not self.staged_prefill_required:
             return
         group = self.experts.plan.source.prq2_group_size
         if not self._staged_geometry(top_k):
@@ -1132,23 +1356,143 @@ class PrqMoERuntime:
         if topk_weights.dtype != torch.float32:
             topk_weights = topk_weights.float()
         topk_weights = topk_weights.contiguous()
-        if rows <= self.decode_capacity:
+        decode, count = _split(rows, self)
+        if decode == rows <= self.decode_capacity:
             return self._run(x, topk_weights, topk_ids, True)
+        if count is not None:
+            output = self._prefill(x, topk_weights, topk_ids)
+            a16 = self._run(x[:decode], topk_weights[:decode], topk_ids[:decode], True)
+            _select_decode_rows(output, a16, count)
+            return output
+        if not decode:
+            return self._prefill(x, topk_weights, topk_ids)
+        parts = [
+            self._run(x[r], topk_weights[r], topk_ids[r], True)
+            for r in _pieces(0, decode, self.decode_capacity)
+        ]
+        if decode < rows:
+            parts.append(
+                self._prefill(x[decode:], topk_weights[decode:], topk_ids[decode:])
+            )
+        return torch.cat(parts)
+
+    def _prefill(self, x, topk_weights, topk_ids):
+        rows = x.shape[0]
         limit = self._prefill_chunk_limit(topk_ids.shape[1])
         if rows <= limit:
             return self._run(x, topk_weights, topk_ids, False)
         return torch.cat(
             [
                 self._run(x[r], topk_weights[r], topk_ids[r], False)
-                for r in _pieces(rows, limit)
+                for r in _pieces(0, rows, limit)
             ]
         )
+
+
+def _prq_moe_forward_out(
+    hidden_states: torch.Tensor,
+    router_logits: torch.Tensor,
+    shared_experts_input: torch.Tensor | None,
+    input_ids: torch.Tensor | None,
+    layer_name: _layer_name_type,
+    out: torch.Tensor,
+    shared_out: torch.Tensor | None,
+) -> None:
+    """The MoE layer (routing, shared experts, PRQ routed experts) into caller
+    outputs. As a piecewise splitting op its outputs must keep their addresses
+    between capture and replay (the next graph piece reads them), so the entry
+    allocates them in traced code, as for attention."""
+    layer = get_layer_from_name(_resolve_layer_name(layer_name))
+    result = layer._forward_impl(
+        hidden_states, router_logits, shared_experts_input, input_ids
+    )
+    shared, routed = result if isinstance(result, tuple) else (None, result)
+    out.copy_(routed)
+    if shared_out is not None:
+        shared_out.copy_(shared)
+
+
+def _prq_moe_forward_out_fake(
+    hidden_states,
+    router_logits,
+    shared_experts_input,
+    input_ids,
+    layer_name,
+    out,
+    shared_out,
+) -> None:
+    return None
+
+
+direct_register_custom_op(
+    op_name="prq_moe_forward_out",
+    op_func=_prq_moe_forward_out,
+    mutates_args=["out", "shared_out"],
+    fake_impl=_prq_moe_forward_out_fake,
+    tags=(torch.Tag.needs_exact_strides,),
+)
+
+
+def _routed_out(hidden_states: torch.Tensor, hidden_dim_unpadded: int):
+    """The routed output buffer, as the moe_forward fake: narrower than the
+    input when the routed kernel writes an unpadded hidden size (e.g. PRQ
+    shared experts next to TRT-LLM MXFP4 routed experts)."""
+    if hidden_dim_unpadded > 0:
+        return hidden_states.new_empty((*hidden_states.shape[:-1], hidden_dim_unpadded))
+    return torch.empty_like(hidden_states)
+
+
+def prq_moe_forward_entry(has_shared_experts: bool):
+    """The MoE forward entry for a layer whose routed or shared experts hold PRQ
+    layers: the splitting op keeps the PRQ calls out of piecewise graphs."""
+    return _prq_moe_shared_entry if has_shared_experts else _prq_moe_entry
+
+
+def _call_prq_moe_entry(
+    hidden_states,
+    router_logits,
+    shared_experts_input,
+    input_ids,
+    layer_name,
+    hidden_dim_unpadded,
+    *,
+    with_shared: bool,
+):
+    out = _routed_out(hidden_states, hidden_dim_unpadded)
+    shared_out = (
+        torch.empty_like(
+            hidden_states if shared_experts_input is None else shared_experts_input
+        )
+        if with_shared
+        else None
+    )
+    torch.ops.vllm.prq_moe_forward_out(
+        hidden_states,
+        router_logits,
+        shared_experts_input,
+        input_ids,
+        layer_name,
+        out,
+        shared_out,
+    )
+    return (shared_out, out) if with_shared else out
+
+
+def _prq_moe_entry(*args):
+    return _call_prq_moe_entry(*args, with_shared=False)
+
+
+def _prq_moe_shared_entry(*args):
+    return _call_prq_moe_entry(*args, with_shared=True)
 
 
 class ModelOptPrqMoEMethod(FusedMoEMethodBase):
     """Load PRQ expert seeds and scales and run the B12X PRQ fused MoE."""
 
     shared_experts_on_main_stream = True  # see ModelOptPrqLinearMethod
+
+    def moe_forward_entry(self, has_shared_experts):
+        return prq_moe_forward_entry(has_shared_experts)
 
     def __init__(self, moe_config: FusedMoEConfig, recipe: PrqRecipe, prefix: str):
         super().__init__(moe_config)
@@ -1265,9 +1609,7 @@ class ModelOptPrqMoEMethod(FusedMoEMethodBase):
         _check_parallel(config)
         if getattr(config, "lora_config", None) is not None:
             raise ValueError("PRQ routed experts do not support LoRA")
-        self.decode_capacity = _decode_capacity(config)
-        sizes = config.compilation_config.cudagraph_capture_sizes or ()
-        self.graph_sizes = tuple(m for m in sizes if m <= self.decode_capacity)
+        self.decode_capacity, self.graph_sizes = _configure_split(layer, config)
         layer._prq_no_reload = _PrqNoReload()
 
     def weight_loader(
@@ -1395,6 +1737,8 @@ class ModelOptPrqMoEMethod(FusedMoEMethodBase):
             weight_scales_2=self._pop_optional_pair(layer, "weight_scale_2"),
         )
         config = get_current_vllm_config()
+        self.runtime.decode_query = _decode_query(config)
+        self.runtime.single_request = config.scheduler_config.max_num_seqs == 1
         self.runtime.prefill_rows = _prefill_rows(config)
         self.runtime.check_long_prefill(
             self.moe.experts_per_token, self.runtime.prefill_rows

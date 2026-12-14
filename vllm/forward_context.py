@@ -160,6 +160,12 @@ class ForwardContext:
     # the producer does not set it.
     is_padding: torch.Tensor | None = None
 
+    # GPU int32 [1]: rows of the step's leading decode requests (Model Runner
+    # V2, in non-FULL steps with prefill rows when a layer asks for it). PRQ
+    # and NVFP4 hybrid layers split their rows with it on the GPU. None when
+    # the producer does not set it: those layers then use the host rule.
+    num_decode_tokens: torch.Tensor | None = None
+
     # If True, bypass the compiled model call, e.g. by using .forward() directly
     skip_compiled: bool = False
 
@@ -234,6 +240,7 @@ def create_forward_context(
     additional_kwargs: dict[str, Any] | None = None,
     skip_compiled: bool = False,
     is_padding: torch.Tensor | None = None,
+    num_decode_tokens: torch.Tensor | None = None,
 ):
     if vllm_config.compilation_config.fast_moe_cold_start:
         all_moe_layers = vllm_config.compilation_config.static_all_moe_layers
@@ -252,6 +259,7 @@ def create_forward_context(
         skip_compiled=skip_compiled,
         additional_kwargs=additional_kwargs or {},
         is_padding=is_padding,
+        num_decode_tokens=num_decode_tokens,
     )
 
 
@@ -282,6 +290,7 @@ def set_forward_context(
     slot_mapping: dict[str, torch.Tensor] | list[dict[str, torch.Tensor]] | None = None,
     skip_compiled: bool = False,
     is_padding: torch.Tensor | None = None,
+    num_decode_tokens: torch.Tensor | None = None,
 ):
     """A context manager that stores the current forward context,
     can be attention metadata, etc.
@@ -349,6 +358,7 @@ def set_forward_context(
         additional_kwargs,
         skip_compiled,
         is_padding=is_padding,
+        num_decode_tokens=num_decode_tokens,
     )
 
     try:

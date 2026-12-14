@@ -47,10 +47,11 @@ following `quantization.quant_algo` values:
   Each input width per rank must divide evenly into groups of 16, 32, 64, 128,
   or 256 weights. Groups of 64 and 256 require a build with
   [FlashInfer B12X native support](https://github.com/flashinfer-ai/flashinfer/pull/10844).
-  Dense layers, shared experts, and routed ReLU2 experts use BF16 activations
-  for calls with at most `max_num_seqs * max_decode_query_len(config)` rows.
-  Larger calls use NVFP4 for all rows, including decode rows in mixed batches.
-  Use tensor parallelism only.
+  PRQ uses BF16 for decode and NVFP4 for prefill. With a GPU decode count,
+  calls up to `max_num_seqs * max_decode_query_len(config)` rows use BF16.
+  Larger calls use NVFP4 and replace the decode prefix with BF16 results.
+  Dual producers supply both activations to compatible dense layers.
+  Use tensor parallelism only. Disable breakable graphs and avoid `FULL` mode.
   Weight reload, sleep mode, weight transfer, and offloading are unsupported.
 
 For per-tensor `FP8`, vLLM converts E4M3FN weights and scales to E4M3FNUZ
