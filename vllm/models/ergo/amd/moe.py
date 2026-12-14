@@ -5,6 +5,7 @@ output RMSNorm before the top-k sum, plus a shared expert."""
 
 from collections.abc import Iterable
 from dataclasses import replace
+from functools import cache
 
 import torch
 from torch import nn
@@ -29,10 +30,7 @@ from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
     AiterMxfp4Experts,
 )
 from vllm.model_executor.layers.fused_moe.experts.triton_moe import TritonExperts
-from vllm.model_executor.layers.fused_moe.moe_output import (
-    UnfinalizedMoEOutput,
-    route_major_moe_output,
-)
+from vllm.model_executor.layers.fused_moe.moe_output import UnfinalizedMoEOutput
 from vllm.model_executor.layers.fused_moe.post_expert_norm import (
     fused_post_expert_finalize,
 )
@@ -50,7 +48,11 @@ from vllm.model_executor.utils import set_weight_attrs
 
 from ..configs import ErgoConfig
 from .norm import ErgoNormScale
-from .ops.moe import pack_routes, rocm_aiter_relu2_mxfp4_routes
+from .ops.moe import (
+    pack_routes,
+    rocm_aiter_relu2_mxfp4_routes,
+    route_major_permuted_idx,
+)
 
 logger = init_logger(__name__)
 
@@ -97,6 +99,11 @@ class ErgoMLP(nn.Module):
         up, _ = self.up(x)
         output, _ = self.down(self.act_fn(up))
         return output
+
+
+@cache
+def _ones(numel: int, device: torch.device) -> torch.Tensor:
+    return torch.ones(numel, dtype=torch.float32, device=device)
 
 
 class ErgoAiterMxfp4Experts(AiterMxfp4Experts):
@@ -153,6 +160,7 @@ class ErgoAiterMxfp4Experts(AiterMxfp4Experts):
                 self.quant_config.w2_scale,
                 topk_ids,
                 expert_map,
+                self._unit_route_weights(num_tokens * top_k, topk_ids.device),
             )
         else:
             # AITER's stage 2 sums the top-k routes, so run every route as its
@@ -171,7 +179,7 @@ class ErgoAiterMxfp4Experts(AiterMxfp4Experts):
                 hidden_states.repeat_interleave(top_k, dim=0),
                 w1,
                 w2,
-                torch.ones_like(topk_weights, dtype=torch.float32).view(-1, 1),
+                self._unit_route_weights(num_tokens * top_k, topk_ids.device),
                 topk_ids.reshape(-1, 1),
                 activation,
                 global_num_experts,
@@ -183,15 +191,25 @@ class ErgoAiterMxfp4Experts(AiterMxfp4Experts):
                 expert_tokens_meta,
                 False,
             )
-        unfinalized = route_major_moe_output(
-            routes.view(num_tokens, top_k, -1), topk_weights, topk_ids, None
+        # AITER takes the 0/1 expert mask, not the -1/local-slot map, and
+        # leaves the rows of routes to other ranks zero.
+        unfinalized = UnfinalizedMoEOutput(
+            gemm2_permuted=routes,
+            expert_weights=topk_weights,
+            expanded_idx_to_permuted_idx=route_major_permuted_idx(topk_ids, expert_map),
+            route_major=True,
+            topk_ids=topk_ids,
         )
-        if expert_map is not None:
-            # AITER takes the 0/1 expert mask, not the -1/local-slot map, so
-            # mark the routes to other ranks here. AITER leaves their rows zero.
-            remote = expert_map[topk_ids.clamp(min=0)] == 0
-            unfinalized.expanded_idx_to_permuted_idx.masked_fill_(remote, -1)
         self._run_post_gemm2_hook(unfinalized, output)
+
+    def _unit_route_weights(
+        self, num_routes: int, device: torch.device
+    ) -> torch.Tensor:
+        """`[num_routes, 1]` ones from one buffer shared by every layer."""
+        moe = self.moe_config
+        max_routes = moe.max_num_tokens * moe.dp_size * moe.experts_per_token
+        assert num_routes <= max_routes
+        return _ones(max_routes, device)[:num_routes].view(-1, 1)
 
     def _splits_routes(
         self,
