@@ -114,7 +114,8 @@ def _eplb_maps(model) -> list[list[list[int]]]:
 
 
 def _count_hook_calls(model) -> None:
-    """Counts the Python calls of every layer's `post_gemm2_hook`. A replayed
+    """Counts the Python calls of every layer's `post_gemm2_hook` (a spy on
+    the public hook; there is no public graph-replay counter). A replayed
     graph runs the captured kernels without calling it."""
     for m in model.modules():
         kernel = getattr(getattr(m, "quant_method", None), "moe_kernel", None)
@@ -197,13 +198,12 @@ def test_tiny_model_matches_torch_reference(
                 prompt_logprobs=0,
             ),
         )[0]
-        calls = [c for r in vllm.llm.apply_model(_hook_calls) for c in r]
-        # Eager runs the hook in every forward (2 prefill chunks, 15 decode
-        # steps); in graph mode the replayed decode steps skip it.
-        graphs = not kwargs["enforce_eager"]
-        assert all(c < DECODE_STEPS if graphs else c >= DECODE_STEPS for c in calls), (
-            calls
-        )
+        calls = {c for r in vllm.llm.apply_model(_hook_calls) for c in r}
+        # Eager runs the hook in every forward; in graph mode only the two
+        # prefill chunks (mixed batches) do, the decode steps replay a graph.
+        chunks = -(-PROMPT_LEN // kwargs["max_num_batched_tokens"])
+        expected = chunks if not kwargs["enforce_eager"] else chunks + DECODE_STEPS - 1
+        assert calls == {expected}, calls
         if extra.get("enable_eplb"):
             # The decode steps after a rearrangement ran on moved experts.
             assert vllm.llm.apply_model(_eplb_maps) != placement

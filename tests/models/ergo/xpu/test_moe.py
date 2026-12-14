@@ -255,25 +255,43 @@ def test_moe_block_matches_torch(
             _check_hook_rows(block, kernel.fused_experts, x.to(DEVICE), config)
 
 
+def _kernel_has_env(name: str) -> bool:
+    if not current_platform.is_xpu():
+        return False
+    from vllm_xpu_kernels import fused_moe_interface
+
+    return name in vars(fused_moe_interface).values()
+
+
 @pytest.mark.parametrize(
-    "env,quant",
+    "env,value,quant",
     [
-        ("VLLM_XPU_FUSED_MOE_USE_REF", None),
-        ("FORCE_XE3P_KERNEL", "mxfp4"),
-        ("VLLM_XPU_FUSED_MOE_USE_MXFP4_FP8", "mxfp4"),
+        ("VLLM_XPU_FUSED_MOE_USE_REF", "1", None),
+        ("VLLM_XPU_FUSED_MOE_NATIVE_MXFP8", "0", "mxfp8"),
+        ("FORCE_XE3P_KERNEL", "1", "mxfp4"),
+        ("FORCE_XE3P_KERNEL", "1", "mxfp8"),
+        pytest.param(
+            "VLLM_XPU_FUSED_MOE_USE_MXFP4_FP8",
+            "1",
+            "mxfp4",
+            marks=pytest.mark.skipif(
+                not _kernel_has_env("VLLM_XPU_FUSED_MOE_USE_MXFP4_FP8"),
+                reason="vllm-xpu-kernels selects W4A8 by activation dtype",
+            ),
+        ),
     ],
 )
 def test_moe_block_rejects_kernel_paths_without_hooks(
-    tmp_path, monkeypatch, env, quant
+    tmp_path, monkeypatch, env, value, quant
 ):
     """The vllm-xpu-kernels reference path and its quantized-activation
     recipes do not run Ergo's hook; loading fails instead of the first
     forward."""
-    monkeypatch.setenv(env, "1")
+    monkeypatch.setenv(env, value)
     gen = torch.Generator().manual_seed(0)
     with (
         _ergo_moe(tmp_path, "auto", quant, 64, 512, gen) as (_, block, _, _),
-        pytest.raises(NotImplementedError, match="MoE hook"),
+        pytest.raises(NotImplementedError, match="^Ergo"),
     ):
         block.process_weights_after_loading()
 

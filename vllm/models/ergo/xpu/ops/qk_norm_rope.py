@@ -14,17 +14,22 @@ eps) * w)` and the rotation are computed in fp32 and rounded to the qkv dtype
 once, as in the CUDA op. v and the KV cache are not touched.
 
 The tensor-descriptor path (`USE_TD`, RFC
-https://github.com/vllm-project/vllm/issues/42545) loads and stores the head
-tiles through descriptors; the cos/sin gather stays a pointer access (rows
+https://github.com/vllm-project/vllm/issues/42545), taken where
+`use_tensor_descriptor()` holds (`VLLM_TRITON_USE_TD`; unset = on for XPU) and
+`qkv` can back a descriptor, loads and stores the head tiles through
+descriptors; the cos/sin gather stays a pointer access (rows
 indexed per token). Both paths compute the same values in the same order.
 """
 
 import torch
 
-from vllm.triton_utils import tl, triton
+from vllm.triton_utils import (
+    tensor_descriptor_compatible,
+    tl,
+    triton,
+    use_tensor_descriptor,
+)
 from vllm.utils.torch_utils import direct_register_custom_op
-
-from .platform import use_kernel_td
 
 _BLOCK_T = 16
 _NUM_WARPS = 4
@@ -155,7 +160,7 @@ def _qk_norm_rope_impl(
         num_q_heads,
         num_kv_heads,
         head_dim,
-        use_kernel_td(qkv),
+        use_tensor_descriptor() and tensor_descriptor_compatible(qkv),
     )
 
 

@@ -62,9 +62,9 @@ Note: Online FP8 = [Online Quantization](https://docs.vllm.ai/en/latest/features
 Amazon-FMR/Ergo (`ErgoForCausalLM`) runs on Arc Pro B-Series GPUs with tensor or expert
 parallelism, in graph mode or eager. LoRA is not supported, and the MXFP4 and MXFP8
 checkpoints do not load on Xe3P GPUs yet. Only parts of the checkpoints were validated
-against the CUDA implementation (the first 4 and 8 layers of the MXFP4 `Amazon-FMR/Ergo`,
-the first 4 of `Amazon-FMR/Ergo-mxfp8`); the full checkpoint needs more device memory than
-one node of eight Arc Pro B70 cards and has not been run on XPU.
+against the CUDA implementation (the first 4 and 8 layers of the MXFP4 `Amazon-FMR/Ergo`
+and of `Amazon-FMR/Ergo-mxfp8`, the first 4 of `Amazon-FMR/Ergo-bf16`); the full checkpoint
+needs more device memory than one node of eight Arc Pro B70 cards and has not been run on XPU.
 
 ### Multimodal Language Models
 

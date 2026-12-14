@@ -95,12 +95,17 @@ steps:
   - vllm/model_executor/layers/logits_processor.py
   - vllm/model_executor/layers/vocab_parallel_embedding.py
   - vllm/model_executor/layers/rotary_embedding/
+  - vllm/model_executor/layers/quantization/__init__.py
+  - vllm/model_executor/layers/quantization/base_config.py
   - vllm/model_executor/layers/quantization/modelopt.py
   - vllm/model_executor/layers/quantization/mxfp4.py
   - vllm/model_executor/layers/quantization/utils/mxfp8_utils.py
   - vllm/model_executor/layers/quantization/utils/quant_utils.py
   - vllm/model_executor/model_loader/weight_utils.py
   - vllm/model_executor/utils.py
+  - vllm/model_executor/models/interfaces.py
+  - vllm/model_executor/models/utils.py
+  - vllm/sequence.py
   - vllm/config/kernel.py
   - vllm/forward_context.py
   - vllm/distributed/communication_op.py

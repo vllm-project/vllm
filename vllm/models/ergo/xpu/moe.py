@@ -247,26 +247,31 @@ class ErgoMoE(nn.Module):
         quant_method = self.experts.routed_experts.quant_method
         moe_kernel = getattr(quant_method, "moe_kernel", None)
         experts = None if moe_kernel is None else moe_kernel.fused_experts
-        # TritonExperts subclasses (the emulation experts) may renumber
-        # topk_ids, which the hook uses to index the per-expert norm scales.
+        # TritonExperts subclasses (e.g. the OCP MX emulation experts) may
+        # renumber topk_ids, which the hook uses to index the norm scales.
         if not (type(experts) is TritonExperts or isinstance(experts, XPUExperts)):
             raise NotImplementedError(
                 "Ergo normalizes every route before the top-k sum, which needs "
                 "TritonExperts or XPU experts on XPU; got "
                 f"{type(experts).__name__} from {type(quant_method).__name__}."
             )
+        # Pre-processed weights bind `fused_moe_impl` at the first forward.
         impl = experts.fused_moe_impl if isinstance(experts, XPUExperts) else None
-        if impl is not None and (
-            impl._use_ref
-            or impl.recipe == "mxfp4_fp8"
-            or (impl.recipe != "bf16" and not impl._uses_xe2)
+        if (
+            experts.quant_dtype is not None and not experts.expects_unquantized_inputs
+        ) or (
+            impl is not None
+            and (
+                impl._use_ref
+                or impl.recipe == "mxfp4_fp8"
+                or (impl.recipe != "bf16" and not impl._uses_xe2)
+            )
         ):
             raise NotImplementedError(
                 "Ergo's per-route norm runs as a vllm-xpu-kernels MoE hook, "
                 "which needs the kernel path with unquantized activations; on "
                 f"this GPU and environment {type(experts).__name__} takes the "
-                f"reference path or quantizes the activations (recipe "
-                f"{impl.recipe!r})."
+                "reference path or quantizes the activations."
             )
         experts.post_gemm2_hook = self._finalize_routes
 
