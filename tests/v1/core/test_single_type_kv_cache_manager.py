@@ -1103,7 +1103,7 @@ def test_rswa_remove_skipped_blocks_gap_range():
 
 def selected_slab_count(pool, count, hits=()):
     """Count the free slabs `count` new blocks and `hits` take at least."""
-    num_free_blocks, reopened, _ = pool.get_hit_capacity(hits, None)
+    num_free_blocks, reopened = pool.get_hit_capacity(hits)
     return len(reopened) + cdiv(max(0, count - num_free_blocks), pool.blocks_per_slab)
 
 
@@ -1120,8 +1120,8 @@ def test_allocate_reuses_held_hit_slab(sharing, width):
     available = pool.get_num_free_blocks()
     # Counting changes nothing.
     # The hit's slab is reopened, with the hit's successors free.
-    reopened = {hit.block_id // width}
-    assert pool.get_hit_capacity(hits, hit) == (width - 1, reopened, width - 1)
+    assert pool.get_hit_capacity(hits) == (width - 1, {hit.block_id // width})
+    assert pool.get_num_free_successors(hit, hits) == width - 1
     assert pool.get_num_free_blocks() == available and hit.ref_cnt == 0
 
     pool.touch(hits)

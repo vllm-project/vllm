@@ -627,7 +627,6 @@ class KVCacheManager:
         keep_free = reserved_slabs
         if request.status in (RequestStatus.WAITING, RequestStatus.PREEMPTED):
             demand = SlabDemand(
-                step=plan.num_slabs(preferred=True) + reserved_slabs,
                 full=self.coordinator.estimate_full_slabs(
                     plan, min(request.num_tokens, self.max_model_len)
                 )

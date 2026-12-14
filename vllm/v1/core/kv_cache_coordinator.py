@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from abc import ABC, abstractmethod
-from collections.abc import Sequence
+from collections.abc import Sequence, Set
 from dataclasses import dataclass
 from typing import Any
 
@@ -49,17 +49,17 @@ class GroupStep:
     # Free blocks of the group's slabs once its hits are held.
     num_free_blocks: int
     # Free slabs the hits reopen.
-    reopened_slabs: set[int]
-    # Free blocks right after the request's last block, in its slab.
-    num_successors: int
+    reopened_slabs: Set[int]
 
     def num_new_slabs(self, num_blocks: int, preferred: bool = False) -> int:
         """Free slabs `num_blocks` new blocks need beyond the reopened ones, at
         least or where the group's sharing preference puts them."""
+        if not num_blocks:
+            return 0
         pool = self.manager.block_pool
         room = self.num_free_blocks
         if preferred and pool.slab_sharing_preference == "exclusive":
-            room = self.num_successors
+            room = pool.get_num_free_successors(self.last, self.hits)
         return cdiv(max(0, num_blocks - room), pool.blocks_per_slab)
 
 
@@ -265,7 +265,7 @@ class KVCacheCoordinator(ABC):
             group_hits,
             num_blocks,
             last,
-            *manager.block_pool.get_hit_capacity(group_hits, last),
+            *manager.block_pool.get_hit_capacity(group_hits),
         )
 
     def plan_step(
@@ -304,13 +304,23 @@ class KVCacheCoordinator(ABC):
         """Claim the planned blocks if the free slabs cover them and `keep_free`
         more, or return None and change nothing.
 
-        Every group gets the slabs it needs at least; whole slabs beyond those
-        come from the spare ones in group order. Groups prefer them over free
-        blocks of held slabs only while the prefix-cached Mamba states of other
-        requests keep room to grow.
+        A step that leaves slabs to others must fit where its groups prefer to
+        put the blocks: squeezing into slabs other requests hold would evict
+        their cached blocks and take the free blocks their reservations count
+        on. Every group gets the slabs it needs at least; whole slabs beyond
+        those come from the spare ones in group order. Groups prefer them over
+        free blocks of held slabs only while the prefix-cached Mamba states of
+        other requests keep room to grow.
         """
-        spare = self.block_pool.slab_pool.get_num_free_slabs()
-        spare -= keep_free + plan.num_slabs()
+        num_free_slabs = self.block_pool.slab_pool.get_num_free_slabs()
+        if not any(g.num_blocks or g.hits for g in plan.groups):
+            # Most decode steps stay in their blocks.
+            if keep_free > num_free_slabs:
+                return None
+            return [(g.hits, []) for g in plan.groups]
+        if keep_free and plan.num_slabs(preferred=True) + keep_free > num_free_slabs:
+            return None
+        spare = num_free_slabs - keep_free - plan.num_slabs()
         if spare < 0:
             return None
         preferred = spare

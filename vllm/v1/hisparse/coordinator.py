@@ -1236,7 +1236,7 @@ class HiSparseKVCacheCoordinator(KVCacheCoordinator):
         total = counts["total_computed_tokens"]
         local = counts["num_local_computed_tokens"]
         host_hits = host.keep_hits(request.request_id, plan.hits[host_id], total)
-        num_free_blocks, reopened, _ = host.block_pool.get_hit_capacity(host_hits, None)
+        num_free_blocks, reopened = host.block_pool.get_hit_capacity(host_hits)
         importing = total > local
         import_end = full_num_tokens + importing * hisparse.import_step_tokens
         full_count = host.get_num_blocks_to_reserve(

@@ -84,7 +84,7 @@ For example, Qwen3-Next-80B-A3B-Instruct-FP8 on one GPU with a bfloat16 KV cache
 
 ### Allocating blocks
 
-A request's step is counted before anything changes. Each group's manager says how many new blocks the group needs, and its block pool counts the free blocks of the slabs the group holds once the request's prefix-cache hits are held, plus the free slabs those hits reopen. A group needs at least `ceil(max(0, new blocks - free blocks) / blocks_per_slab)` free slabs, and the step needs these and the reopened slabs. If the free slabs cover the step, every group gets its blocks whatever order the groups allocate in; otherwise nothing changes.
+A request's step is counted before anything changes. Each group's manager says how many new blocks the group needs, and its block pool counts the free blocks of the slabs the group holds once the request's prefix-cache hits are held, plus the free slabs those hits reopen. A group needs at least `ceil(max(0, new blocks - free blocks) / blocks_per_slab)` free slabs, and the step needs these and the reopened slabs. If the free slabs cover the step, every group gets its blocks whatever order the groups allocate in; otherwise nothing changes. A step that must leave slabs to others, the admission watermark or slabs reserved for in-flight KV loads, must fit where its groups prefer to put the blocks: squeezing into slabs other requests hold would evict their cached blocks and take the free blocks the reservations count on.
 
 The step then holds every hit and claims new blocks group by group. A group takes whole slabs beyond its minimum only from the spare slabs, those left after every group's minimum and the slabs admission keeps free. It prefers them over free blocks of held slabs only while room for the running requests' prefix-cached Mamba states to grow by a few tokens stays free.
 
@@ -114,7 +114,7 @@ A prefix-cache hit on a block of a free slab takes the slab out of the free slab
 
 ### Admission
 
-Admission decides whether a waiting or preempted request starts now, and it sees only slab counts, never which blocks a step would take. While other requests are running, it keeps a watermark of free slabs for them, which includes headroom for their prefix-cached Mamba states to grow. The request then starts only once its step fits beside the watermark where its groups prefer to put the blocks, so it does not squeeze into slabs other requests hold and evict their cached blocks. With `scheduler_reserve_full_isl` (the default), the request must also fit a bound on the slabs of its full sequence, counted from the same free blocks and reopened slabs as the step.
+Admission decides whether a waiting or preempted request starts now, and it sees only slab counts, never which blocks a step would take. While other requests are running, it keeps a watermark of free slabs for them, which includes headroom for their prefix-cached Mamba states to grow, and the step must fit beside it. With `scheduler_reserve_full_isl` (the default), the request must also fit a bound on the slabs of its full sequence, counted from the same free blocks and reopened slabs as the step.
 
 ## Prefix caching
 

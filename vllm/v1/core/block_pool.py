@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import weakref
 from collections import OrderedDict, defaultdict
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence, Set
 from functools import partial
 from itertools import count
 from typing import Any
@@ -869,23 +869,31 @@ class BlockPool:
             num_blocks, req_last_block, num_free_slabs, num_free_slabs
         )[0]
 
-    def get_hit_capacity(
-        self, hits: Sequence[KVCacheBlock], last: KVCacheBlock | None
-    ) -> tuple[int, set[int], int]:
-        """Count a request's room in this pool once its `hits` are held: the free
-        blocks of the pool's slabs, the free slabs the hits reopen, and the free
-        blocks right after `last` in its slab."""
+    def get_hit_capacity(self, hits: Sequence[KVCacheBlock]) -> tuple[int, Set[int]]:
+        """Count the free blocks of this pool's slabs once `hits` are held, and
+        return them with the free slabs the hits reopen."""
+        if not hits:
+            return len(self._candidates), frozenset()
         hit_ids = {b.block_id for b in hits if not (b.ref_cnt or b.is_null)}
         k = self.blocks_per_slab
         reopened = {i // k for i in hit_ids if not self.slab_pool.ref_counts[i // k]}
+        return len(self._candidates) + k * len(reopened) - len(hit_ids), reopened
+
+    def get_num_free_successors(
+        self, last: KVCacheBlock | None, hits: Sequence[KVCacheBlock]
+    ) -> int:
+        """Count the free blocks right after `last` in its slab, once `hits` are
+        held."""
+        if last is None:
+            return 0
+        k = self.blocks_per_slab
+        hit_ids = {block.block_id for block in hits}
         num_successors = 0
-        if last is not None:
-            for i in range(last.block_id + 1, (last.block_id // k + 1) * k):
-                if self.blocks[i].ref_cnt or i in hit_ids:
-                    break
-                num_successors += 1
-        num_free_blocks = len(self._candidates) + k * len(reopened) - len(hit_ids)
-        return num_free_blocks, reopened, num_successors
+        for i in range(last.block_id + 1, (last.block_id // k + 1) * k):
+            if self.blocks[i].ref_cnt or i in hit_ids:
+                break
+            num_successors += 1
+        return num_successors
 
     def allocate(
         self,

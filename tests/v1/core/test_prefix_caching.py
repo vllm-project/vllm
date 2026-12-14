@@ -7917,6 +7917,29 @@ def test_group_order_cannot_fail_an_allocation_that_fits():
     assert manager.slab_pool.get_num_free_slabs() == 0
 
 
+@pytest.mark.parametrize("reserved_slabs", [1, 2])
+def test_reserved_slabs_keep_reservations_free_blocks(reserved_slabs):
+    """A request that must leave slabs reserved takes whole slabs or waits: the
+    reservations count on the free blocks of held slabs."""
+    manager = make_slab_kv_cache_manager(4)
+    held = make_request("held", list(range(16)), 16, sha256)
+    assert manager.allocate_slots(held, 16) is not None
+    # Slab 1 holds three free blocks; slabs 2 and 3 are free.
+    assert manager.slab_pool.get_num_free_slabs() == 2
+
+    request = make_request("request", list(range(100, 148)), 16, sha256)
+    blocks = manager.allocate_slots(
+        request, 48, reserved_slabs=reserved_slabs, has_scheduled_reqs=False
+    )
+    if reserved_slabs == 2:
+        assert blocks is None
+        assert manager.slab_pool.get_num_free_slabs() == 2
+    else:
+        assert blocks is not None
+        assert blocks.get_block_ids() == ([8, 9, 10],)
+        assert manager.slab_pool.get_num_free_slabs() == 1
+
+
 def test_full_sequence_estimate_counts_free_blocks_of_reopened_slabs():
     """The blocks hits leave free in the slabs they reopen count toward the step,
     so a request that fits the whole pool is admitted."""
