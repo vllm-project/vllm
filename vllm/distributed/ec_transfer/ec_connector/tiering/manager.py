@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import secrets
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Protocol
@@ -185,6 +186,17 @@ class ECTieringManager:
     def request_finished(self, request_id: str) -> None:
         self.release_prefetch(request_id)
         self._secondary.release_request(request_id)
+
+    def reset(self) -> None:
+        """Stop promoting encodings from before a weight update."""
+        # Rotate only the key digest, keeping the shared directory and its
+        # capacity accounting intact. Engines can reset to different weights,
+        # so a process-local counter would allow collisions.
+        self._namespace_digest = secrets.token_hex(32)
+        self._descriptors.clear()
+        for request_id in tuple(self._prefetch_requests):
+            self.request_finished(request_id)
+        # Keep pending reads and writes until poll() releases their CPU blocks.
 
     def _forget_prefetch(self, identifier: str) -> None:
         for request_id in tuple(self._prefetch_waiters.get(identifier, ())):
