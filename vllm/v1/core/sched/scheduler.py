@@ -3328,11 +3328,9 @@ class Scheduler(SchedulerInterface):
         for req_id in scheduled:
             request = self.requests[req_id]
             pending = self._pending_encoder_input_ids.get(req_id)
-            if pending is None:
-                continue
-            encoding = scheduled_encoder_inputs.get(req_id, ())
             if not pending:
                 continue
+            encoding = scheduled_encoder_inputs.get(req_id, ())
 
             # schedule() advances progress before execution. Exclude in-flight
             # prefill and speculative placeholders to obtain confirmed progress.
@@ -4249,13 +4247,11 @@ class Scheduler(SchedulerInterface):
             # One block-id list per KV cache group; single-group layouts are
             # enforced by _handle_invalid_blocks.
             (req_block_ids,) = self.kv_cache_manager.get_block_ids(req_id)
-            # Tokens of in-flight steps attend to the invalid blocks, so only
-            # committed tokens can be kept (stale shares are already excluded).
+            # Scan only blocks that may hold loaded KV: in-flight steps compute
+            # their tokens rather than load them.
             req_num_computed_tokens = request.num_computed_tokens - (
                 request.num_in_flight_tokens - request.num_stale_output_tokens
             )
-            # We iterate only over blocks that may contain externally computed
-            # tokens
             req_num_computed_blocks = (
                 req_num_computed_tokens + self.block_size - 1
             ) // self.block_size

@@ -11131,7 +11131,7 @@ def test_cpu_encoder_input_updates_resend_after_kv_load_failure(prefix_hit):
     )
     assert request.num_computed_tokens == 0
     replay = scheduler.schedule()
-    # The rewound request is re-sent in full, pixels included.
+    # The preempted request is reinstalled, pixels included.
     [resent] = replay.scheduled_new_reqs
     assert resent.mm_features[0].data is not None
     assert replay.scheduled_encoder_inputs == {request.request_id: [0]}
