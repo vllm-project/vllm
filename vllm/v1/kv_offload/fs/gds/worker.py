@@ -196,10 +196,6 @@ class GDSOffloadingWorker(ThreadPoolFSWorker):
                         handle, op.device_ptr, op.size_bytes, op.file_offset
                     )
                     if ret != op.size_bytes:
-                        # Stores skip existing files, so remove one that lacks
-                        # data for the block to be stored again.
-                        with contextlib.suppress(OSError):
-                            os.remove(file_path)
                         raise RuntimeError(
                             f"cuFileRead short read: {ret}/{op.size_bytes}"
                         )

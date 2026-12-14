@@ -273,23 +273,10 @@ def test_read_block_reads_ops_at_their_offsets(worker, cufile, tmp_path):
     ]
 
 
-def test_read_block_short_read_raises_and_removes_file(worker, cufile, tmp_path):
-    """A file shorter than the requested ops (e.g. truncated) fails the load
-    and is removed, so later lookups miss and the block is stored again."""
+def test_read_block_short_read_raises(worker, cufile, tmp_path):
+    """A file shorter than the requested ops (e.g. truncated) fails the load."""
     path = tmp_path / "block.bin"
     path.write_bytes(bytes(_PAGE_SIZE))
 
     with pytest.raises(RuntimeError, match="cuFileRead short read"):
         worker.read_block(str(path), [FileOp(0x11, _PAGE_SIZE, _PAGE_SIZE)])
-    assert not path.exists()
-
-
-def test_read_block_error_keeps_file(worker, cufile, tmp_path):
-    """A read error is not proof of corruption, so the file stays."""
-    path = tmp_path / "block.bin"
-    path.write_bytes(bytes(_PAGE_SIZE))
-    cufile.fail = "cuFileRead"
-
-    with pytest.raises(RuntimeError, match="cuFileRead failed"):
-        worker.read_block(str(path), [FileOp(0x11, _PAGE_SIZE, 0)])
-    assert path.exists()
