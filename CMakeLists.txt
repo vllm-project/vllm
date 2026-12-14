@@ -431,7 +431,7 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
     "csrc/quantization/w8a8/int8/scaled_quant.cu"
     "csrc/quantization/w8a8/fp8/common.cu"
     "csrc/quantization/w8a8/fp8/per_token_group_quant.cu"
-    "csrc/quantization/gptq/q_gemm.cu"
+    "csrc/quantization/gptq/shuffle.cu"
     "csrc/pos_encoding_kernels.cu"
     # Fused MUSE-Spark qknorm/rope/kv-insert is instantiated one unit per
     # head_dim: with the whole op in one unit it is one of the longest compiles
@@ -808,6 +808,13 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
     SRCS "csrc/beam/allreduce_norm.cu"
     DEFINES VLLM_ENABLE_BEAM_KERNELS=1
     COMPILE_OPTIONS --fmad=false
+  )
+
+  # Ergo's all-reduce fused with its sublayer boundary uses NVLink multicast.
+  optional_cuda_sources(ergo
+    ARCHS 9.0a 10.0af 10.3af
+    SRCS "csrc/ergo/allreduce_norm.cu"
+    DEFINES VLLM_ENABLE_ERGO_KERNELS=1
   )
 
   # Inkling2's fused all-reduce uses NVLink multicast and thread-block
