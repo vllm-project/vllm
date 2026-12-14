@@ -12,6 +12,7 @@ completes its own load.
 
 from __future__ import annotations
 
+import logging
 import time
 from collections.abc import Callable, Sequence
 from concurrent.futures import Future
@@ -1744,6 +1745,89 @@ class TestLookupFlow:
         assert resp[LookupRespMsg.KV_REQUEST_ID] == "req-1"
         assert resp[LookupRespMsg.KEYS] == [b"hX", b"hY", b"hZ"]
         assert resp[LookupRespMsg.HITS] == [False, False, False]
+
+    def test_symmetric_fetch_without_probes_fails_load_without_crashing(self, caplog):
+        """A second symmetric fetch after probes were already consumed must
+        fail the offending load and log an error instead of asserting."""
+        session, conn, _ = _make_session()
+        _activate(session, conn)
+
+        session.register_lookup("req-1", b"hA")
+        session.flush_pending_lookups()
+        _answer_lookup(session, conn, {b"hA": True})
+        session.request_blocks(
+            job_id=1, kv_request_id="req-1", keys=[OffloadKey(b"hA")], block_ids=[0]
+        )
+
+        sent_before = len(conn._sent)
+        round_before = session._client._requests["req-1"].round_seq
+        with caplog.at_level(logging.ERROR):
+            session.request_blocks(
+                job_id=2, kv_request_id="req-1", keys=[OffloadKey(b"hA")], block_ids=[1]
+            )
+
+        assert [
+            m for m in conn._sent[sent_before:] if m[TYPE_KEY] == FetchMsg.TYPE
+        ] == []
+        assert session._client._requests["req-1"].round_seq == round_before
+        assert "no active probes" in caplog.text
+        assert session.has_pending_work
+        assert session.poll().loads == [
+            LoadResult(job_id=2, kv_request_id="req-1", success=False)
+        ]
+
+        # The original in-flight load (job 1) still completes cleanly.
+        conn.enqueue(
+            {
+                TYPE_KEY: TransferDoneMsg.TYPE,
+                TransferDoneMsg.KV_REQUEST_ID: "req-1",
+                TransferDoneMsg.SUCCESS: True,
+                TransferDoneMsg.ROUND_SEQ: 0,
+            }
+        )
+        assert session.poll().loads == [
+            LoadResult(job_id=1, kv_request_id="req-1", success=True)
+        ]
+
+    @pytest.mark.parametrize("case", ["miss", "pending", "unprobed"])
+    def test_symmetric_fetch_with_unconfirmed_key_fails_load_without_crashing(
+        self, caplog, case
+    ):
+        """A symmetric fetch naming a key whose probe is MISS, still pending,
+        or absent must fail the load cleanly without sending a FetchMsg."""
+        session, conn, _ = _make_session()
+        _activate(session, conn)
+
+        session.register_lookup("req-1", b"hA")
+        if case in ("miss", "pending"):
+            session.register_lookup("req-1", b"hB")
+        session.flush_pending_lookups()
+        answers = {b"hA": True}
+        if case == "miss":
+            answers[b"hB"] = False
+        _answer_lookup(session, conn, answers)
+
+        sent_before = len(conn._sent)
+        with caplog.at_level(logging.ERROR):
+            session.request_blocks(
+                job_id=2,
+                kv_request_id="req-1",
+                keys=[OffloadKey(b"hA"), OffloadKey(b"hB")],
+                block_ids=[0, 1],
+            )
+
+        assert [
+            m for m in conn._sent[sent_before:] if m[TYPE_KEY] == FetchMsg.TYPE
+        ] == []
+        st = session._client._requests["req-1"]
+        assert st.round_seq == 0
+        assert st.peer_lookup_open is True
+        assert "unconfirmed probe keys" in caplog.text
+        assert session.has_pending_work
+        assert session.poll().loads == [
+            LoadResult(job_id=2, kv_request_id="req-1", success=False)
+        ]
+        assert not session.has_pending_work
 
 
 # ---------------------------------------------------------------------------
