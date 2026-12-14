@@ -133,11 +133,11 @@ class Molmo3TextConfig(PreTrainedConfig):
         tie_word_embeddings: bool = False,
         **kwargs: Any,
     ) -> None:
-        if rope_parameters is None:
-            rope_parameters = {
-                "rope_theta": self.default_theta,
-                "rope_type": "default",
-            }
+        self.rope_parameters = (
+            dict(rope_parameters)
+            if rope_parameters is not None
+            else {"rope_theta": self.default_theta, "rope_type": "default"}
+        )
         self.hidden_size = hidden_size
         self.num_attention_heads = num_attention_heads
         self.num_key_value_heads = num_key_value_heads
@@ -148,7 +148,6 @@ class Molmo3TextConfig(PreTrainedConfig):
         self.intermediate_size = intermediate_size
         self.hidden_act = hidden_act
         self.max_position_embeddings = max_position_embeddings
-        self.rope_parameters = dict(rope_parameters)
         self.rms_norm_eps = rms_norm_eps
         self.qk_norm_type = qk_norm_type
         self.attention_bias = attention_bias
@@ -178,20 +177,20 @@ class Molmo3Config(PreTrainedConfig):
         vision_config: dict[str, Any] | Molmo3VisionConfig | None = None,
         adapter_config: dict[str, Any] | Molmo3AdapterConfig | None = None,
         text_config: dict[str, Any] | Molmo3TextConfig | None = None,
-        image_patch_id: int | None = 151938,
-        image_low_res_id: int | None = 151942,
-        image_col_id: int | None = 151939,
-        image_start_token_id: int | None = 151936,
-        low_res_image_start_token_id: int | None = 151940,
-        image_end_token_id: int | None = 151937,
-        frame_start_token_id: int | None = 151943,
-        frame_end_token_id: int | None = 151944,
-        point_patch_id: int | None = 151950,
-        point_subpatch_id: int | None = 151951,
-        point_loc_id: int | None = 151952,
-        seg_mask_id: int | None = 151953,
-        center_patch_id: int | None = 151954,
-        corresponding_patch_id: int | None = 151955,
+        image_patch_id: int = 151938,
+        image_low_res_id: int = 151942,
+        image_col_id: int = 151939,
+        image_start_token_id: int = 151936,
+        low_res_image_start_token_id: int = 151940,
+        image_end_token_id: int = 151937,
+        frame_start_token_id: int = 151943,
+        frame_end_token_id: int = 151944,
+        point_patch_id: int = 151950,
+        point_subpatch_id: int = 151951,
+        point_loc_id: int = 151952,
+        seg_mask_id: int = 151953,
+        center_patch_id: int = 151954,
+        corresponding_patch_id: int = 151955,
         point_query_dims: list[int] | tuple[int, ...] = (512, 512, 32),
         subpatch_location_size: int = 4,
         subpatch_hidden_size: int = 512,
@@ -204,23 +203,21 @@ class Molmo3Config(PreTrainedConfig):
         tie_word_embeddings: bool = False,
         **kwargs: Any,
     ) -> None:
-        if vision_config is None:
-            vision_config = Molmo3VisionConfig()
-        elif isinstance(vision_config, dict):
-            vision_config = Molmo3VisionConfig(**vision_config)
-        self.vision_config: Molmo3VisionConfig = vision_config
-
-        if adapter_config is None:
-            adapter_config = Molmo3AdapterConfig()
-        elif isinstance(adapter_config, dict):
-            adapter_config = Molmo3AdapterConfig(**adapter_config)
-        self.adapter_config: Molmo3AdapterConfig = adapter_config
-
-        if text_config is None:
-            text_config = Molmo3TextConfig()
-        elif isinstance(text_config, dict):
-            text_config = Molmo3TextConfig(**text_config)
-        self.text_config: Molmo3TextConfig = text_config
+        self.vision_config: Molmo3VisionConfig = (
+            Molmo3VisionConfig(**vision_config)
+            if isinstance(vision_config, dict)
+            else vision_config or Molmo3VisionConfig()
+        )
+        self.adapter_config: Molmo3AdapterConfig = (
+            Molmo3AdapterConfig(**adapter_config)
+            if isinstance(adapter_config, dict)
+            else adapter_config or Molmo3AdapterConfig()
+        )
+        self.text_config: Molmo3TextConfig = (
+            Molmo3TextConfig(**text_config)
+            if isinstance(text_config, dict)
+            else text_config or Molmo3TextConfig()
+        )
 
         self.adapter_config.text_hidden_size = self.text_config.hidden_size
 
@@ -252,7 +249,7 @@ class Molmo3Config(PreTrainedConfig):
         super().__init__(tie_word_embeddings=tie_word_embeddings, **kwargs)
 
     @property
-    def vision_token_ids(self) -> list[int | None]:
+    def vision_token_ids(self) -> list[int]:
         return [
             self.image_patch_id,
             self.image_low_res_id,

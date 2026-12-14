@@ -132,8 +132,8 @@ def _compute_image_layout(
 ) -> dict[str, Any]:
     grid_h, grid_w = crop_h // patch_size, crop_w // patch_size
     n_patches = grid_h * grid_w
-    left, right = int(overlap_margins[0]), int(overlap_margins[1])
-    pool_h, pool_w = int(pooling_size[0]), int(pooling_size[1])
+    left, right = overlap_margins
+    pool_h, pool_w = pooling_size
 
     margin_px = patch_size * (left + right)
     window_h = (grid_h - left - right) * patch_size
@@ -253,13 +253,11 @@ class Molmo2ImageProcessor(TorchvisionBackend):
         patch_size = images_kwargs.get("patch_size", self.patch_size)
         pooling_size = images_kwargs.get("pooling_size", self.pooling_size)
         size = images_kwargs.get("size", self.size)
-        crop_h = size.height if isinstance(size, SizeDict) else size["height"]
-        crop_w = size.width if isinstance(size, SizeDict) else size["width"]
         layout = _compute_image_layout(
             height,
             width,
-            crop_h=crop_h,
-            crop_w=crop_w,
+            crop_h=size["height"],
+            crop_w=size["width"],
             patch_size=patch_size,
             overlap_margins=overlap_margins,
             pooling_size=pooling_size,
@@ -409,24 +407,16 @@ class Molmo3VideoProcessor(BaseVideoProcessor):
         max_frames: int | None = None,
         **kwargs,
     ) -> np.ndarray:
-        target_frames = (
-            max_frames
-            if max_frames is not None
-            else (num_frames if num_frames is not None else self.num_frames)
-        )
-        target_fps = (
-            max_fps
-            if max_fps is not None
-            else (float(fps) if fps is not None else self.max_fps)
-        )
-        total_frames = int(metadata.total_num_frames)
-        video_fps = float(metadata.fps) if metadata.fps else 1.0
+        target_frames = max_frames or num_frames or self.num_frames
+        target_fps = max_fps or fps or self.max_fps
+        total_frames = metadata.total_num_frames
+        video_fps = metadata.fps or 1.0
         duration = (
-            float(metadata.duration)
+            metadata.duration
             if metadata.duration is not None
             else total_frames / video_fps
         )
-        times = _sample_times(duration, int(target_frames), float(target_fps))
+        times = _sample_times(duration, target_frames, target_fps)
         return np.minimum(np.round(times * video_fps).astype(int), total_frames - 1)
 
     def _preprocess(
@@ -448,7 +438,7 @@ class Molmo3VideoProcessor(BaseVideoProcessor):
         crop_h, crop_w = size.height, size.width
         grid_h, grid_w = crop_h // patch_size, crop_w // patch_size
         n_patches = grid_h * grid_w
-        pool_h, pool_w = int(pooling_size[0]), int(pooling_size[1])
+        pool_h, pool_w = pooling_size
         pooled_h = math.ceil(grid_h / pool_h)
         pooled_w = math.ceil(grid_w / pool_w)
         base_pooling = _pool_windows(
@@ -523,6 +513,29 @@ class Molmo3Processor(ProcessorMixin):
     tokenizer_class = "AutoTokenizer"
     video_processor_class = "AutoVideoProcessor"
 
+    image_token: str = IMAGE_PROMPT
+    video_token: str = VIDEO_PROMPT
+    image_patch_token: str = IMAGE_PATCH_TOKEN
+    image_low_res_token: str = IMAGE_LOW_RES_TOKEN
+    image_start_token: str = IMAGE_START_TOKEN
+    low_res_image_start_token: str = LOW_RES_IMAGE_START_TOKEN
+    image_end_token: str = IMAGE_END_TOKEN
+    image_col_token: str = IMAGE_COL_TOKEN
+    frame_start_token: str = FRAME_START_TOKEN
+    frame_end_token: str = FRAME_END_TOKEN
+    _TOKEN_ATTRS = (
+        "image_token",
+        "video_token",
+        "image_patch_token",
+        "image_low_res_token",
+        "image_start_token",
+        "low_res_image_start_token",
+        "image_end_token",
+        "image_col_token",
+        "frame_start_token",
+        "frame_end_token",
+    )
+
     def __init__(
         self,
         image_processor=None,
@@ -533,33 +546,9 @@ class Molmo3Processor(ProcessorMixin):
         **kwargs,
     ):
         self.subpatch_location_size = subpatch_location_size
-        self.image_token = getattr(tokenizer, "image_token", None) or IMAGE_PROMPT
-        self.video_token = getattr(tokenizer, "video_token", None) or VIDEO_PROMPT
-        self.image_patch_token = (
-            getattr(tokenizer, "image_patch_token", None) or IMAGE_PATCH_TOKEN
-        )
-        self.image_low_res_token = (
-            getattr(tokenizer, "image_low_res_token", None) or IMAGE_LOW_RES_TOKEN
-        )
-        self.image_start_token = (
-            getattr(tokenizer, "image_start_token", None) or IMAGE_START_TOKEN
-        )
-        self.low_res_image_start_token = (
-            getattr(tokenizer, "low_res_image_start_token", None)
-            or LOW_RES_IMAGE_START_TOKEN
-        )
-        self.image_end_token = (
-            getattr(tokenizer, "image_end_token", None) or IMAGE_END_TOKEN
-        )
-        self.image_col_token = (
-            getattr(tokenizer, "image_col_token", None) or IMAGE_COL_TOKEN
-        )
-        self.frame_start_token = (
-            getattr(tokenizer, "frame_start_token", None) or FRAME_START_TOKEN
-        )
-        self.frame_end_token = (
-            getattr(tokenizer, "frame_end_token", None) or FRAME_END_TOKEN
-        )
+        for attr in self._TOKEN_ATTRS:
+            if val := getattr(tokenizer, attr, None):
+                setattr(self, attr, val)
         if tokenizer is not None:
             self.image_token_id = tokenizer.convert_tokens_to_ids(self.image_token)
             self.video_token_id = tokenizer.convert_tokens_to_ids(self.video_token)
@@ -629,7 +618,7 @@ class Molmo3Processor(ProcessorMixin):
                 pretrained_model_name_or_path, **hub_kwargs, **kwargs
             )
         if chat_template is None:
-            chat_template = getattr(tokenizer, "chat_template", None)
+            chat_template = tokenizer.chat_template
 
         return cls(
             image_processor=image_processor,
@@ -666,9 +655,9 @@ class Molmo3Processor(ProcessorMixin):
         videos=None,
         **kwargs: Unpack[Molmo3ProcessorKwargs],
     ) -> BatchFeature:
-        if isinstance(images, list) and len(images) == 0:
+        if isinstance(images, list) and not images:
             images = None
-        if isinstance(videos, list) and len(videos) == 0:
+        if isinstance(videos, list) and not videos:
             videos = None
         if images is not None and videos is not None:
             raise ValueError(
@@ -732,9 +721,11 @@ class Molmo3Processor(ProcessorMixin):
             videos_kwargs["return_metadata"] = True
             videos_kwargs["return_tensors"] = "pt"
             video_inputs = self.video_processor(videos=videos, **videos_kwargs)
-            video_metadata = video_inputs.pop("video_metadata", None)
-            if want_metadata and video_metadata is not None:
-                video_inputs["video_metadata"] = video_metadata
+            video_metadata = (
+                video_inputs["video_metadata"]
+                if want_metadata
+                else video_inputs.pop("video_metadata", None)
+            )
 
             video_grids = video_inputs["image_grids"]
             video_num_crops = video_inputs["image_num_crops"]
@@ -749,21 +740,9 @@ class Molmo3Processor(ProcessorMixin):
                         n_frames = int(video_num_crops[vid_idx])
                         rows, cols = video_grids[vid_idx, :2].tolist()
                         tokens_per_frame = (rows // n_frames) * cols
-                        meta = (
-                            video_metadata[vid_idx]
-                            if video_metadata is not None
-                            and vid_idx < len(video_metadata)
-                            else None
-                        )
-                        if (
-                            meta is not None
-                            and meta.frames_indices is not None
-                            and meta.fps
-                        ):
-                            timestamps = [
-                                float(idx) / float(meta.fps)
-                                for idx in meta.frames_indices
-                            ]
+                        meta = video_metadata[vid_idx] if video_metadata else None
+                        if meta and meta.frames_indices is not None and meta.fps:
+                            timestamps = [idx / meta.fps for idx in meta.frames_indices]
                         else:
                             timestamps = [float(i) for i in range(n_frames)]
                         replacement = self._expand_video_tokens(

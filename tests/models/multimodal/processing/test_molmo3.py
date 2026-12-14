@@ -9,7 +9,7 @@ import torch
 from PIL import Image
 
 from vllm.config.multimodal import MultiModalDummyOptions, VideoDummyOptions
-from vllm.model_executor.models.molmo3 import Molmo3VideoBackend
+from vllm.model_executor.models.molmo3 import Molmo3VideoBackend, _build_image_tokens
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.cache import MultiModalProcessorOnlyCache
 from vllm.multimodal.video import VideoSourceMetadata, VideoTargetMetadata
@@ -71,8 +71,12 @@ def test_multi_image_t_continuity_and_partial_cache_hit():
     assert pos1[0, :, 0].unique().tolist() == [2]
     assert 3 in pos1[1:, :, 0].unique().tolist()
 
-    for ph in uncached["mm_placeholders"]["image"]:
-        assert ph.extract_embeds_range() == [(ph.offset, ph.offset + ph.length - 1)]
+    for ph, item in zip(
+        uncached["mm_placeholders"]["image"], uncached["mm_kwargs"]["image"]
+    ):
+        low_h, low_w, high_h, high_w = _get_tensor(item, "image_grids").tolist()
+        assert ph.get_num_embeds() == low_h * low_w + high_h * high_w
+        assert len(ph.extract_embeds_range()) == 1 + high_h
 
     # Pre-warm cache with img0 alone, then process [img0, img1] (partial cache hit).
     cache = MultiModalProcessorOnlyCache(ctx.model_config)
@@ -123,10 +127,13 @@ def test_crop_kwargs_match_processed_image_tokens(max_crops: int):
             mm_items=processor.info.parse_mm_data({"image": images}),
             hf_processor_mm_kwargs={} if on_engine else kwargs,
         )
+        hf_config = processor.info.get_hf_config()
         for ph, item in zip(
             result["mm_placeholders"]["image"], result["mm_kwargs"]["image"]
         ):
-            expected = _get_tensor(item, "image_tokens").tolist()
+            expected = _build_image_tokens(
+                _get_tensor(item, "image_grids").tolist(), hf_config
+            )
             assert ph.length == len(expected)
             assert (
                 result["prompt_token_ids"][ph.offset : ph.offset + ph.length]
@@ -177,13 +184,13 @@ def test_video_placeholders_and_prefix_ranges_match_hf_processor(kwargs: dict):
         )
         assert processed["prompt_token_ids"] == expected_ids
         data = processed["mm_kwargs"].get_data()
-        num_video_tokens = data["num_video_tokens"]
+        num_pooled = data["video_num_pooled_patches"]
         num_frames = int(data["video_num_crops"].sum())
-        assert isinstance(num_video_tokens, torch.Tensor)
+        assert isinstance(num_pooled, torch.Tensor)
         ph = processed["mm_placeholders"]["video"][0]
-        assert ph.get_num_embeds() == int(num_video_tokens.sum())
-        # <frame_start> + one span per frame (last frame includes <frame_end>).
-        assert len(ph.extract_embeds_range()) == num_frames + 1
+        assert ph.get_num_embeds() == int(num_pooled.sum())
+        # One contiguous visual-feature span per frame.
+        assert len(ph.extract_embeds_range()) == num_frames
         assert data["video_patch_pos_ids"][:, 0, 0].tolist() == list(range(num_frames))
 
 
