@@ -55,7 +55,10 @@ def test_live_counts_match_indexer_rows(window):
     seq_lens, query_start_loc, positions = _logical_positions()
     num_tokens = positions.numel()
     if window:
-        rows = swa.window_indices(positions, window, width)
+        metadata, _ = _window_metadata(*zip(*REQUESTS), num_tokens)
+        buffer = torch.empty(num_tokens, width, dtype=torch.int32, device=DEVICE)
+        indexer = swa.FlashWindowIndexer(window, buffer, "layer.attn")
+        rows = _run_window_indexer(indexer, metadata, num_tokens)
     else:
         upper = (positions // ratio).int()
         torch.manual_seed(0)
@@ -162,21 +165,25 @@ def _run_window_indexer(indexer, metadata, rows):
         return indexer(hidden, None, None)
 
 
-@pytest.mark.parametrize("window", [1, 100, 128])
-def test_window_indexer_matches_reference(window):
+@pytest.mark.parametrize("decodes", [0, 1100])
+@pytest.mark.parametrize("window", [1, 100, 128, 512])
+def test_window_indexer_matches_reference(window, decodes):
     """Each live row holds its causal window front-packed; padding rows and
     rows past `num_actual_tokens` stay -1."""
     width = round_up(window, 128)
-    buffer = torch.full((64, 256), 7, dtype=torch.int32, device=DEVICE)
+    buffer = torch.full((decodes + 64, 512), 7, dtype=torch.int32, device=DEVICE)
     indexer = swa.FlashWindowIndexer(window, buffer, "layer.attn")
-    # Prefill, decode deep in history, an empty request, a short extend; the
-    # last live token is cut by num_actual_tokens and 4 padding rows follow.
-    seq_lens, query_lens, rows = [9, 700, 0, 130], [9, 1, 0, 3], 17
-    metadata, starts = _window_metadata(seq_lens, query_lens, 12)
+    # Decodes, a prefill, a decode deep in history, an empty request, a short
+    # extend; the last live token is cut by num_actual_tokens and 4 padding rows
+    # follow.
+    seq_lens = [300] * decodes + [9, 700, 0, 130]
+    query_lens = [1] * decodes + [9, 1, 0, 3]
+    live, rows = decodes + 12, decodes + 17
+    metadata, starts = _window_metadata(seq_lens, query_lens, live)
 
     out = _run_window_indexer(indexer, metadata, rows)
 
-    expected = _window_rows_reference(seq_lens, starts, 12, rows, window, width)
+    expected = _window_rows_reference(seq_lens, starts, live, rows, window, width)
     assert out.shape == (rows, width)
     torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
 
