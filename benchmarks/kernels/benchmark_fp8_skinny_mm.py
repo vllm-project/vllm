@@ -21,6 +21,7 @@ from flashinfer.autotuner import autotune
 
 from vllm import _custom_ops as ops
 from vllm.model_executor.kernels.linear.fp8.skinny import _max_skinny_tokens
+from vllm.platforms import current_platform
 from vllm.utils.flashinfer import flashinfer_scaled_fp8_mm
 
 # (N, K) of the FP8 linears of Qwen4-35B-A3B (GDN in_proj_qkvz, attention qkv,
@@ -112,7 +113,8 @@ def main():
                 fn.__name__: time_us(fn, a, weights, a_scale, b_scale, args.iters)
                 for fn in (skinny, flashinfer, cutlass)
             }
-            used = "yes" if m <= _max_skinny_tokens(n, k) else "no"
+            cap = _max_skinny_tokens(n, k, current_platform.is_device_capability(121))
+            used = "yes" if m <= cap else "no"
             print(
                 f"{n:>6} {k:>6} {m:>3} {r['skinny']:>8.2f} {r['flashinfer']:>10.2f} "
                 f"{r['cutlass']:>8.2f} {used:>5}"

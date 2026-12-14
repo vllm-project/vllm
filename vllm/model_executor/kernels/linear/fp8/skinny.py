@@ -21,7 +21,7 @@ MAX_SKINNY_TOKENS = 16
 
 
 @cache
-def _max_skinny_tokens(n: int, k: int) -> int:
+def _max_skinny_tokens(n: int, k: int, sm121: bool) -> int:
     # Against autotuned bmm_fp8 on SM120: above 48 MiB of weight bmm_fp8 is
     # at DRAM bandwidth from 4 tokens on when N >= K (e.g. 28672x4096) and
     # from about 16 when K > N (e.g. 4096x14336); 6144x4096 is level at 10.
@@ -33,7 +33,7 @@ def _max_skinny_tokens(n: int, k: int) -> int:
         tokens = MAX_SKINNY_TOKENS
     # On SM121 (GB10) FlashInfer catches up sooner when K is large: with
     # K = 14336 it is level at 8 tokens and ~5% faster at 12 to 16.
-    if k > 8192 and current_platform.is_device_capability(121):
+    if k > 8192 and sm121:
         tokens = min(tokens, 8)
     return tokens
 
@@ -75,6 +75,8 @@ class SkinnyFp8LinearKernel(FlashInferFp8LinearKernel):
         bias: torch.Tensor | None,
         output_shape: list,
     ) -> torch.Tensor:
+        # can_implement admits only bfloat16 output; both paths return it.
+        assert out_dtype == torch.bfloat16
         return _skinny_fp8_mm_op(A, B, As, Bs, bias)
 
 
@@ -86,7 +88,8 @@ def _skinny_fp8_mm(
     bias: torch.Tensor | None,
 ) -> torch.Tensor:
     # b is the [K, N] view of the [N, K] checkpoint weight.
-    if a.shape[0] <= _max_skinny_tokens(b.shape[1], b.shape[0]):
+    sm121 = current_platform.is_device_capability(121)
+    if a.shape[0] <= _max_skinny_tokens(b.shape[1], b.shape[0], sm121):
         return ops.fp8_skinny_mm(a, b.t(), a_scale, b_scale, bias)
     return flashinfer_scaled_fp8_mm(
         a, b, out_dtype=torch.bfloat16, scale_a=a_scale, scale_b=b_scale, bias=bias
