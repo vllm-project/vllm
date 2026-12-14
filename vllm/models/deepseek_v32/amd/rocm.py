@@ -73,7 +73,10 @@ class DeepseekV32MLAAttention(DeepseekV32Attention):
                 topk_indices_buffer,
                 skip_k_cache_insert=not self.use_pcp,
             )
-        self._fp8_kv = is_quantized_kv_cache(self.kv_cache_dtype)
+        # fp8 query only where the backend takes one (fp8_ds_mla needs bf16 q).
+        self._fp8_kv = is_quantized_kv_cache(self.kv_cache_dtype) and getattr(
+            self.impl, "supports_quant_query_input", True
+        )
         self._fp8_kv_needs_view = self._fp8_kv and self.kv_cache_dtype != "fp8_ds_mla"
 
     def forward(  # type: ignore[override]
