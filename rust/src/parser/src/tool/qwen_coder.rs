@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-use vllm_tokenizer::{DecodedText, DynTokenizer, Tokenizer};
+use vllm_tokenizer::{DecodedText, Tokenizer};
 use winnow::ascii::multispace0 as ws0;
 use winnow::combinator::{alt, delimited, eof, repeat, seq, terminated};
 use winnow::prelude::*;
@@ -14,7 +14,10 @@ use super::utils::{
     Attributed, AttributedExt as _, Marker, MarkerScanState, MarkerToken,
     parse_buffered_event_attributed, safe_text_len_mul, take_until_marker,
 };
-use super::{JsonStyle, Result, ToolCallDelta, ToolParser, ToolParserError, ToolParserOutput};
+use super::{
+    JsonStyle, Result, ToolCallDelta, ToolParser, ToolParserContext, ToolParserError,
+    ToolParserOutput,
+};
 use crate::output_grammar::{self, OutputGrammarContext};
 use crate::tool::{StructuralTagBuilder, Tool};
 
@@ -142,6 +145,9 @@ pub struct Qwen3CoderToolParser {
     tool_parameters: ToolSchemas,
     config: QwenCoderConfig,
     markers: QwenCoderMarkers,
+    /// The tokenizer marks a tool-call wrapper special, so decoding must keep
+    /// special tokens or the wrapper never reaches the parser.
+    preserve_special_tokens: bool,
     /// The tokenizer has every marker the grammar builder declares as a token,
     /// so the grammar forces those tokens rather than any spelling of them.
     token_marker_grammar: bool,
@@ -172,6 +178,10 @@ impl Qwen3CoderToolParser {
             emitted_tool_count: 0,
             tool_parameters: ToolSchemas::from_tools(tools),
             markers: QwenCoderMarkers::new(&config, tokenizer),
+            preserve_special_tokens: [config.tool_call_start, config.tool_call_end]
+                .into_iter()
+                .filter_map(|marker| tokenizer.token_to_id(marker))
+                .any(|id| tokenizer.is_special_id(id)),
             config,
             token_marker_grammar,
         }
@@ -212,14 +222,15 @@ impl Qwen3CoderToolParser {
         self.emitted_tool_count = 0;
         std::mem::take(&mut self.buffer).text
     }
+
+    pub fn create(ctx: ToolParserContext<'_>) -> Result<Box<dyn ToolParser>> {
+        Ok(Box::new(Self::new(ctx.tools, ctx.tokenizer.as_ref())))
+    }
 }
 
 impl ToolParser for Qwen3CoderToolParser {
-    fn create(tools: &[Tool], tokenizer: DynTokenizer) -> Result<Box<dyn ToolParser>>
-    where
-        Self: Sized + 'static,
-    {
-        Ok(Box::new(Self::new(tools, tokenizer.as_ref())))
+    fn preserve_special_tokens(&self) -> bool {
+        self.preserve_special_tokens
     }
 
     fn structural_tag_builder(&self) -> Option<&dyn StructuralTagBuilder> {
@@ -402,7 +413,24 @@ mod tests {
         collect_attributed_stream, decode_ids, split_by_chars, test_tools,
     };
     use crate::tool::tests::assert_tool_framing_preserves_body_whitespace_with;
-    use crate::tool::{Result, ToolParserOutput};
+    use crate::tool::{Result, ToolParserContext, ToolParserOutput};
+
+    #[test]
+    fn preserves_special_tokens_only_for_special_wrappers() {
+        let create = |tokenizer: TestTokenizer| {
+            Qwen3CoderToolParser::create(ToolParserContext {
+                tools: &test_tools(),
+                tokenizer: std::sync::Arc::new(tokenizer),
+            })
+            .unwrap()
+        };
+        let special = TestTokenizer::new()
+            .with_special_token(TOOL_CALL_START, 300)
+            .with_special_token(TOOL_CALL_END, 301);
+        assert!(create(special).preserve_special_tokens());
+        assert!(!create(tokenizer()).preserve_special_tokens());
+        assert!(!create(TestTokenizer::new()).preserve_special_tokens());
+    }
 
     /// The Qwen3 tokenizers have the tool-call wrappers as added tokens.
     fn tokenizer() -> TestTokenizer {
@@ -488,7 +516,6 @@ mod tests {
         use crate::output_grammar::{OutputGrammarContext, ToolStrictLevel};
         use crate::tool::{MiMoToolParser, Step5ToolParser};
 
-        type Create = fn(&[Tool], vllm_tokenizer::DynTokenizer) -> Result<Box<dyn ToolParser>>;
         let tools = test_tools();
         let ctx = OutputGrammarContext {
             tools: &tools[..1],
@@ -501,13 +528,19 @@ mod tests {
             .with_regular_token("<think>", 258)
             .with_regular_token("</think>", 259);
 
-        for (name, create) in [
-            ("qwen3_coder", Qwen3CoderToolParser::create as Create),
+        type Create = fn(ToolParserContext<'_>) -> Result<Box<dyn ToolParser>>;
+        let creators: [(&str, Create); 3] = [
+            ("qwen3_coder", Qwen3CoderToolParser::create),
             ("mimo", MiMoToolParser::create),
             ("step5", Step5ToolParser::create),
-        ] {
+        ];
+        for (name, create) in creators {
             let grammar = |tokenizer: TestTokenizer| {
-                let parser = create(&tools, Arc::new(tokenizer)).unwrap();
+                let parser = create(ToolParserContext {
+                    tools: &tools,
+                    tokenizer: Arc::new(tokenizer),
+                })
+                .unwrap();
                 serde_json::to_value(parser.build_call_format(&ctx).unwrap().unwrap()).unwrap()
             };
             let tag = &grammar(with_think.clone())["tags"][0];
@@ -1116,7 +1149,8 @@ mod tests {
 
     #[test]
     fn tool_framing_preserves_body_whitespace_across_chunk_boundaries() {
-        assert_tool_framing_preserves_body_whitespace_with::<Qwen3CoderToolParser>(
+        assert_tool_framing_preserves_body_whitespace_with(
+            Qwen3CoderToolParser::create,
             tokenizer(),
             "\n\n",
             "<tool_call>\n<function=get_weather>\n</function>\n</tool_call>",

@@ -118,6 +118,18 @@ def test_default_supports_dbo_follows_supports_async():
         assert mono.supports_dbo()
 
 
+def _make_two_rank_ep_group():
+    def gather_two_ranks(hidden, weights, ids, *, extra_tensors=None, **kwargs):
+        gathered = tuple(torch.cat([t, t]) for t in (hidden, weights, ids))
+        if extra_tensors is None:
+            return gathered
+        return (*gathered, [torch.cat([t, t]) for t in extra_tensors])
+
+    ep_group = MagicMock()
+    ep_group.dispatch.side_effect = gather_two_ranks
+    return ep_group
+
+
 def test_monolithic_prepare_routed_dispatches_topk_not_logits():
     """DP padding skip routes locally and gathers the -1 ids of padded rows, so
     no rank's experts see them; logits must not be dispatched."""
@@ -128,11 +140,7 @@ def test_monolithic_prepare_routed_dispatches_topk_not_logits():
         MoEPrepareAndFinalizeNaiveDPEPMonolithic,
     )
 
-    def gather_two_ranks(hidden, weights, ids, **kwargs):
-        return tuple(torch.cat([t, t]) for t in (hidden, weights, ids))
-
-    ep_group = MagicMock()
-    ep_group.dispatch.side_effect = gather_two_ranks
+    ep_group = _make_two_rank_ep_group()
     pf = MoEPrepareAndFinalizeNaiveDPEPMonolithic()
     hidden = torch.randn(3, 8)
     weights = torch.rand(3, 2)
@@ -147,3 +155,82 @@ def test_monolithic_prepare_routed_dispatches_topk_not_logits():
     assert a1q.shape == (6, 8) and a1q_scale is None
     torch.testing.assert_close(out_ids, torch.cat([ids, ids]))
     torch.testing.assert_close(out_weights, torch.cat([weights, weights]))
+
+
+def test_naive_dp_modular_prepare_defers_quant_for_fp8_triton_lora():
+    """DP without EP uses naive gather, so FP8 TritonExperts with LoRA must
+    defer input quant until after dispatch while DP=1 and non-LoRA do not."""
+    from dataclasses import replace
+
+    from tests.kernels.moe.utils import make_dummy_moe_config
+    from vllm.model_executor.layers.fused_moe.all2all_utils import (
+        maybe_make_prepare_finalize,
+    )
+    from vllm.model_executor.layers.fused_moe.config import (
+        FusedMoEParallelConfig,
+        FusedMoEQuantConfig,
+    )
+    from vllm.model_executor.layers.fused_moe.experts.triton_moe import TritonExperts
+    from vllm.model_executor.layers.fused_moe.modular_kernel import (
+        FusedMoEKernel,
+        FusedMoEKernelModularImpl,
+    )
+    from vllm.platforms import current_platform
+
+    quant_config = FusedMoEQuantConfig.make(
+        current_platform.fp8_dtype(), per_act_token_quant=True
+    )
+    dp_par = replace(
+        FusedMoEParallelConfig.make_no_parallel(), tp_size=2, dp_size=2, use_ep=False
+    )
+    dp_cfg = replace(
+        make_dummy_moe_config(
+            num_experts=4, experts_per_token=2, hidden_dim=16, intermediate_size=16
+        ),
+        moe_parallel_config=dp_par,
+        is_lora_enabled=True,
+    )
+    experts = TritonExperts(dp_cfg, quant_config)
+    assert not experts.expects_unquantized_inputs
+
+    local_mapping = torch.tensor([0, 1, -1], dtype=torch.int32, device="cpu")
+    lora_ctx = MagicMock(local_token_lora_mapping=None)
+    lora_ctx.punica_wrapper.token_mapping_meta.token_lora_mapping = local_mapping
+    experts.set_lora_context(lora_ctx)
+    assert experts.expects_unquantized_inputs
+
+    dp1_experts = TritonExperts(
+        replace(dp_cfg, moe_parallel_config=FusedMoEParallelConfig.make_no_parallel()),
+        quant_config,
+    )
+    dp1_experts.set_lora_context(lora_ctx)
+    assert not dp1_experts.expects_unquantized_inputs
+
+    pf = maybe_make_prepare_finalize(
+        dp_cfg,
+        quant_config,
+        allow_new_interface=True,
+        all2all_manager=SimpleNamespace(world_size=2),
+    )
+    assert isinstance(pf, MoEPrepareAndFinalizeNaiveDPEPModular)
+    pf.set_lora_context(lora_ctx)
+    kernel = FusedMoEKernel(pf, experts)
+    assert isinstance(kernel.impl, FusedMoEKernelModularImpl)
+
+    hidden = torch.randn(3, 16, dtype=torch.bfloat16, device="cpu")
+    weights = torch.full((3, 2), 0.5, dtype=torch.float32, device="cpu")
+    ids = torch.tensor([[0, 1], [1, 2], [2, 3]], dtype=torch.int32, device="cpu")
+    with patch.object(
+        naive_dp_ep, "get_ep_group", return_value=_make_two_rank_ep_group()
+    ):
+        a1q, a1q_scale, _, out_ids, out_weights = kernel.impl._prepare(
+            hidden, weights, ids, 4, None, False
+        )
+
+    assert a1q.dtype == torch.bfloat16 and a1q_scale is None
+    torch.testing.assert_close(a1q, torch.cat([hidden, hidden]))
+    torch.testing.assert_close(out_ids, torch.cat([ids, ids]))
+    torch.testing.assert_close(out_weights, torch.cat([weights, weights]))
+    torch.testing.assert_close(
+        lora_ctx.local_token_lora_mapping, torch.cat([local_mapping, local_mapping])
+    )

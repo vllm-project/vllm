@@ -14,13 +14,11 @@ use std::collections::HashSet;
 use std::num::NonZeroU32;
 use std::sync::Arc;
 
-use axum::Json;
 use axum::extract::State;
-use axum::extract::rejection::JsonRejection;
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
 use futures::future;
-use tracing_futures::Instrument as _;
+use tracing::Instrument as _;
 use vllm_text::{
     CollectedTextOutput, FinishReason, Prompt, PromptTruncation, PromptTruncationLimit,
     SamplingParams, TextDecodeOptions, TextOutputStreamExt as _, TextRequest, TruncationSide,
@@ -34,15 +32,14 @@ use crate::error::{
 };
 use crate::routes::openai::utils::types::Usage;
 use crate::state::AppState;
-use crate::utils::{resolve_request_context, unix_timestamp};
+use crate::utils::{Json, resolve_request_context, unix_timestamp};
 
 /// Score every item of one request, each as its own engine request.
 pub async fn generative_scoring(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    request: Result<Json<GenerativeScoringRequest>, JsonRejection>,
+    Json(request): Json<GenerativeScoringRequest>,
 ) -> Result<Response, ApiError> {
-    let Json(request) = request?;
     let ctx = resolve_request_context(
         &headers,
         "generative-scoring-",

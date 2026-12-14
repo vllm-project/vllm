@@ -42,6 +42,7 @@ from vllm.v1.simple_kv_offload.worker import (
 )
 
 if TYPE_CHECKING:
+    from vllm.config import KVTransferConfig
     from vllm.forward_context import ForwardContext
     from vllm.v1.attention.backend import AttentionMetadata
     from vllm.v1.core.block_pool import BlockPool
@@ -76,6 +77,20 @@ class SimpleCPUOffloadConnector(KVConnectorBase_V1, SupportsHMA):
     @property
     def supports_transfer_polling(self) -> bool:
         return True
+
+    @classmethod
+    def only_restores_canonical_kv(cls, kv_transfer_config: "KVTransferConfig") -> bool:
+        # The CPU pool is a per-process mirror of this engine's own KV cache:
+        # whole blocks are copied byte for byte, GPU -> host on store and
+        # host -> GPU on load, and the pool never outlives the process. The
+        # claim changes which attention path some backends select, so the
+        # operator opts in. The disk backend reads back from a file and is not
+        # claimed.
+        extra_config = kv_transfer_config.kv_connector_extra_config or {}
+        return (
+            extra_config.get("canonical_kv") is True
+            and extra_config.get("kv_offload_backend", "cpu") == "cpu"
+        )
 
     def __init__(
         self,

@@ -913,6 +913,7 @@ def get_model_params(config):
         "Qwen2MoeForCausalLM",
         "Qwen3MoeForCausalLM",
         "Qwen3NextForCausalLM",
+        "ZayaForCausalLM",
     ):
         E = config.num_experts
         topk = config.num_experts_per_tok
@@ -922,6 +923,7 @@ def get_model_params(config):
         "Qwen3VLMoeForConditionalGeneration",
         "Qwen3_5MoeForConditionalGeneration",
         "Qwen3_5MoeTextConfig",
+        "Qwen4MoeForConditionalGeneration",
     ):
         text_config = config.get_text_config()
         E = text_config.num_experts
