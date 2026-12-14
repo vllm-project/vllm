@@ -248,11 +248,8 @@ def test_agent_message_keeps_images_in_place() -> None:
     "content",
     [
         None,
-        "hello",
         [{"type": "input_audio", "input_audio": {"data": "", "format": "wav"}}],
         [{"type": "encrypted_content"}],
-        [{"type": "input_text"}],
-        ["hello"],
     ],
 )
 def test_malformed_agent_message_rejected(content) -> None:

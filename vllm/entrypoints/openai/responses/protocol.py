@@ -1082,9 +1082,13 @@ class ResponsesRequest(OpenAIBaseModel):
             )
 
         parts: list[dict[str, Any]] = []
+        texts: list[str] = []
         for part in content:
             part_type = part.get("type") if isinstance(part, dict) else None
             if part_type == "input_image":
+                if texts:
+                    parts.append({"type": "input_text", "text": "".join(texts)})
+                    texts = []
                 parts.append(part)
                 continue
             if part_type == "input_text":
@@ -1099,10 +1103,9 @@ class ResponsesRequest(OpenAIBaseModel):
                     "agent_message input item",
                     parameter="input",
                 )
-            if parts and parts[-1]["type"] == "input_text":
-                parts[-1]["text"] += text
-            else:
-                parts.append({"type": "input_text", "text": text})
+            texts.append(text)
+        if texts:
+            parts.append({"type": "input_text", "text": "".join(texts)})
 
         return {"type": "message", "role": "user", "content": parts}
 
