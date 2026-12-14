@@ -154,6 +154,12 @@ def load_audio_pyav(
         if not container.streams.audio:
             raise ValueError("No audio stream found.")
         stream = container.streams.audio[0]
+        # PyAV sets codec_context to None when FFmpeg has no decoder for the stream.
+        if stream.codec_context is None:
+            raise ValueError(
+                "Unsupported audio codec: no decoder is available for this "
+                "audio stream."
+            )
         stream.thread_type = "AUTO"
         native_sr = stream.rate
         sr = sr or native_sr
