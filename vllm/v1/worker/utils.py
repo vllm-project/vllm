@@ -831,7 +831,7 @@ def profile_mm_embed_input_ids(
         elif isinstance(
             getattr(model, "deepstack_input_embeds", None), IntermediateTensors
         ):
-            model.deepstack_input_embeds = None
+            setattr(model, "deepstack_input_embeds", None)  # noqa: B010
 
 
 def reserve_encoder_cache_residency(
