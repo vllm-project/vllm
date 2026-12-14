@@ -8,10 +8,15 @@ Run `pytest tests/kernels/quantization/test_w4a16_kernel_selection.py`.
 
 import pytest
 import torch
+from compressed_tensors.quantization import QuantizationArgs
 
 from vllm.model_executor.kernels.linear import (
     MPLinearLayerConfig,
     choose_mp_linear_kernel,
+)
+from vllm.model_executor.layers.quantization.compressed_tensors.schemes import (
+    CompressedTensorsWNA4Int,
+    CompressedTensorsWNA8Int,
 )
 from vllm.platforms import current_platform
 from vllm.scalar_type import scalar_types
@@ -117,3 +122,31 @@ def test_choose_mp_linear_kernel_xpu_rejects_padded_k(weight_type, K):
     with pytest.raises(ValueError, match=rf"Input features \({K}\) must be"):
         choose_mp_linear_kernel(config)
 
+
+@pytest.mark.skipif(not current_platform.is_xpu(), reason="XPU only")
+@pytest.mark.parametrize(
+    "scheme_cls,act_bits",
+    [(CompressedTensorsWNA8Int, 8), (CompressedTensorsWNA4Int, 4)],
+)
+def test_xpu_rejects_8bit_weights_with_activation_quant(
+    dist_init, scheme_cls, act_bits
+):
+    """TritonW4A16LinearKernel does not quantize activations, so 8-bit weight
+    layers that request dynamic activation quantization must not load."""
+    input_quant = QuantizationArgs(
+        num_bits=act_bits, type="int", strategy="token", symmetric=True, dynamic=True
+    )
+    scheme = scheme_cls(
+        num_bits=8, strategy="group", group_size=128, input_quant=input_quant
+    )
+
+    with pytest.raises(ValueError, match="does not quantize activations"):
+        scheme.create_weights(
+            torch.nn.Module(),
+            output_size=256,
+            input_size=256,
+            output_partition_sizes=[256],
+            input_size_per_partition=256,
+            params_dtype=torch.bfloat16,
+            weight_loader=lambda *args, **kwargs: None,
+        )
