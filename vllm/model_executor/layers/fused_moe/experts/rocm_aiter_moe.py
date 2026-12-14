@@ -1039,9 +1039,25 @@ class AiterMxfp4Experts(AiterExperts):
             fixed_mxfp8 = cls._uses_fixed_mxfp8(moe_config)
             if executed_key is None and fixed_mxfp8:
                 return False, "interleaved MXFP4 MoE uses MXFP8 for this model"
-            if executed_key == kMxfp8Dynamic and not fixed_mxfp8:
+            if (
+                executed_key == kMxfp8Dynamic
+                and not fixed_mxfp8
+                and not cls._relu2_mxfp8_requested(moe_config)
+            ):
                 return False, "this model or layout keeps its AITER activation policy"
         return True, None
+
+    @staticmethod
+    def _relu2_mxfp8_requested(moe_config: FusedMoEConfig) -> bool:
+        """ReLU² experts run on MXFP8 only as split per-route stages that a
+        model provides (Ergo), and only when the user asks for MXFP8."""
+        from vllm.config.quantization import user_activation_override
+
+        return (
+            moe_config.activation == MoEActivation.RELU2_NO_MUL
+            and user_activation_override("moe", get_current_vllm_config_or_none())[0]
+            == kMxfp8Dynamic
+        )
 
     @staticmethod
     def _supports_no_act_and_mul() -> bool:
@@ -1059,6 +1075,20 @@ class AiterMxfp4Experts(AiterExperts):
 
 class AiterMxfp4Mxfp8Experts(AiterMxfp4Experts):
     """Interleaved MXFP4 weights with MXFP8 activations from AITER or MoRI."""
+
+    def __init__(
+        self,
+        moe_config: FusedMoEConfig,
+        quant_config: FusedMoEQuantConfig,
+        *args,
+        **kwargs,
+    ):
+        if moe_config.activation == MoEActivation.RELU2_NO_MUL:
+            raise NotImplementedError(
+                "AITER's fused MoE has no MXFP8 ReLU² experts; models that "
+                "split the route stages replace this class."
+            )
+        super().__init__(moe_config, quant_config, *args, **kwargs)
 
     @staticmethod
     def executed_activation_key(
