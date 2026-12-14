@@ -47,6 +47,9 @@ impl HfChatBackend {
         let model_config = load_model_config(files.config_path.as_deref())?;
         let model_type = model_config.model_type().unwrap_or_default();
         let multimodal_model_info = if options.language_model_only {
+            if !options.mm_processor_provider.is_smg() {
+                bail_multimodal!("a multimodal processor provider requires multimodal processing");
+            }
             None
         } else {
             MultimodalModelInfo::from_paths(
@@ -63,6 +66,7 @@ impl HfChatBackend {
                 &options.mm_processor_kwargs,
                 &options.media_access,
                 &registry.multimodal,
+                &options.mm_processor_provider,
             )?
         };
         if multimodal_model_info.is_none() && !options.mm_processor_kwargs.is_empty() {
@@ -352,6 +356,7 @@ mod tests {
                 limit_mm_per_prompt: HashMap::new(),
                 mm_processor_kwargs: HashMap::new(),
                 media_access: Default::default(),
+                mm_processor_provider: Default::default(),
                 skip_tokenizer_init: false,
                 hf_token: None,
             },
