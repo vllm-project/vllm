@@ -1,8 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """The XPU KDA wrappers must match the recurrence of the Triton functions
-they replace. The reference transcribes the Triton kernels' per-token math
-in PyTorch, so it covers both gate forms on any XPU software stack."""
+they replace, and fall back to Triton for inputs the SYCL ops do not cover.
+The reference transcribes the Triton kernels' per-token math in PyTorch,
+because the Triton bounded-gate chunk kernel does not run on XPU."""
+
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -13,15 +16,29 @@ from vllm.platforms import current_platform
 H, D = 4, 128
 DTYPE = torch.bfloat16
 DEVICE = current_platform.device_type
+_MISSING_OPS = (
+    "vllm-xpu-kernels lacks _xpu_C.kda_prefill / kda_recurrent "
+    "(vllm-project/vllm-xpu-kernels#480; not in the pinned release)"
+)
 
 
-def _require(op_available: str) -> None:
+def _xpu_kda():
+    """The wrapper module, skipping unless the SYCL ops are present."""
     if not current_platform.is_xpu():
         pytest.skip("Requires XPU")
     from vllm.models.kimi_k3.xpu.ops import kda
 
-    if not getattr(kda, op_available)():
-        pytest.skip("vllm-xpu-kernels lacks the SYCL KDA op")
+    if not (kda.xpu_kda_prefill_available() and kda.xpu_kda_recurrent_available()):
+        pytest.skip(_MISSING_OPS)
+    return kda
+
+
+@pytest.fixture
+def no_fallback(monkeypatch):
+    """Fail if a wrapper falls back to Triton."""
+    xpu_kda = _xpu_kda()
+    monkeypatch.setattr(xpu_kda, "triton_kda", SimpleNamespace())
+    return xpu_kda
 
 
 def _gate_params() -> tuple[torch.Tensor, torch.Tensor]:
@@ -37,7 +54,7 @@ def _beta(num_tokens: int, strided: bool) -> torch.Tensor:
     return torch.randn(1, num_tokens, H, device=DEVICE)
 
 
-def _reference_step(
+def _reference(
     state: torch.Tensor,
     q: torch.Tensor,
     k: torch.Tensor,
@@ -47,49 +64,68 @@ def _reference_step(
     A_log: torch.Tensor,
     dt_bias: torch.Tensor,
     lower_bound: float | None,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """One KDA token: state [H, V, K] fp32, q/k/v/raw_g [H, D], raw_beta [H]."""
-    q, k, v = (x.float() for x in (q, k, v))
+) -> tuple[torch.Tensor, list[torch.Tensor]]:
+    """KDA over one sequence: q/k/v/raw_g [T, H, D], raw_beta [T, H] and an
+    fp32 state [H, V, K]. Returns the outputs and the state after each token."""
+    q, k, v, g = (x.float() for x in (q, k, v, raw_g))
     q = q / torch.sqrt((q * q).sum(-1, keepdim=True) + 1e-6) * D**-0.5
     k = k / torch.sqrt((k * k).sum(-1, keepdim=True) + 1e-6)
-    g = raw_g.float() + dt_bias.view(H, D)
     a = A_log.exp()[:, None]
+    g = g + dt_bias.view(H, D)
     gate = lower_bound * torch.sigmoid(a * g) if lower_bound else -a * F.softplus(g)
-    state = state * gate.exp()[:, None, :]
-    v = (v - (state * k[:, None, :]).sum(-1)) * raw_beta.float().sigmoid()[:, None]
-    state = state + v[:, :, None] * k[:, None, :]
-    return (state * q[:, None, :]).sum(-1), state
+    beta = raw_beta.float().sigmoid()
+    outs, states = [], []
+    for t in range(q.shape[0]):
+        state = state * gate[t].exp()[:, None, :]
+        u = (v[t] - (state * k[t][:, None, :]).sum(-1)) * beta[t][:, None]
+        state = state + u[:, :, None] * k[t][:, None, :]
+        outs.append((state * q[t][:, None, :]).sum(-1))
+        states.append(state)
+    return torch.stack(outs), states
 
 
 def _close(actual: torch.Tensor, expected: torch.Tensor) -> None:
     torch.testing.assert_close(actual.float(), expected.float(), atol=2e-2, rtol=2e-2)
 
 
+def _cu_seqlens(seq_lens: list[int], dtype=torch.int32) -> torch.Tensor:
+    starts = [0, *torch.tensor(seq_lens).cumsum(0).tolist()]
+    return torch.tensor(starts, dtype=dtype, device=DEVICE)
+
+
+# The long batch (average >= 128 tokens) takes the Xe2 chunked kernel; its
+# second sequence saturates the gate, which the kernel hands back to the
+# token-serial path on the device.
+@pytest.mark.parametrize(
+    "seq_lens,saturated", [([37, 100, 128], None), ([200, 300, 130], 1)]
+)
 @pytest.mark.parametrize("state_dtype", [torch.float32, DTYPE])
 @pytest.mark.parametrize("lower_bound", [None, -5.0])
 @pytest.mark.parametrize("strided", [False, True])
 @torch.inference_mode()
-def test_chunk_kda_with_fused_gate(state_dtype, lower_bound, strided) -> None:
-    _require("xpu_kda_prefill_available")
-    from vllm.models.kimi_k3.xpu.ops import kda as xpu_kda
-
+def test_chunk_kda_with_fused_gate(
+    no_fallback, seq_lens, saturated, state_dtype, lower_bound, strided
+) -> None:
     torch.manual_seed(0)
-    seq_lens = [37, 100, 128]
-    offsets = [0, 64, 64]
-    num_tokens = sum(seq_lens)
-    starts = [0, *torch.tensor(seq_lens).cumsum(0).tolist()]
-    cu_seqlens = torch.tensor(starts, dtype=torch.int32, device=DEVICE)
+    num_seqs, num_tokens = len(seq_lens), sum(seq_lens)
+    cu_seqlens = _cu_seqlens(seq_lens)
+    starts = cu_seqlens.tolist()
     # Strided Q/K/V are token-strided views of one packed projection.
     q, k, v = torch.randn(1, num_tokens, 3, H, D, device=DEVICE, dtype=DTYPE).unbind(2)
     if not strided:
         q, k, v = (x.contiguous() for x in (q, k, v))
     raw_g = torch.randn(1, num_tokens, H, D, device=DEVICE, dtype=DTYPE)
+    if saturated is not None:
+        raw_g[:, starts[saturated] : starts[saturated + 1]] = 8.0
     raw_beta = _beta(num_tokens, strided)
     A_log, dt_bias = _gate_params()
-    initial_state = (0.1 * torch.randn(3, H, D, D, device=DEVICE)).to(state_dtype)
-    checkpoint_state = torch.zeros(3, H, D, D, device=DEVICE, dtype=state_dtype)
+    initial_state = (0.1 * torch.randn(num_seqs, H, D, D, device=DEVICE)).to(
+        state_dtype
+    )
+    offsets = [64 * (n % 2) for n in range(num_seqs)]
+    checkpoint_state = torch.zeros_like(initial_state)
 
-    out, final_state = xpu_kda.chunk_kda_with_fused_gate(
+    out, final_state = no_fallback.chunk_kda_with_fused_gate(
         q=q,
         k=k,
         v=v,
@@ -108,23 +144,22 @@ def test_chunk_kda_with_fused_gate(state_dtype, lower_bound, strided) -> None:
 
     assert final_state is not None
     for n, (start, end) in enumerate(zip(starts, starts[1:])):
-        state = initial_state[n].float()
-        for t in range(start, end):
-            o, state = _reference_step(
-                state,
-                q[0, t],
-                k[0, t],
-                v[0, t],
-                raw_g[0, t],
-                raw_beta[0, t],
-                A_log,
-                dt_bias,
-                lower_bound,
-            )
-            _close(out[0, t], o)
-            if offsets[n] and t - start + 1 == offsets[n]:
-                _close(checkpoint_state[n], state)
-        _close(final_state[n], state)
+        tokens = slice(start, end)
+        expected, states = _reference(
+            initial_state[n].float(),
+            q[0, tokens],
+            k[0, tokens],
+            v[0, tokens],
+            raw_g[0, tokens],
+            raw_beta[0, tokens],
+            A_log,
+            dt_bias,
+            lower_bound,
+        )
+        _close(out[0, tokens], expected)
+        _close(final_state[n], states[-1])
+        if offsets[n]:
+            _close(checkpoint_state[n], states[offsets[n] - 1])
 
 
 def _state_pool(num_slots: int, state_dtype: torch.dtype) -> torch.Tensor:
@@ -135,17 +170,17 @@ def _state_pool(num_slots: int, state_dtype: torch.dtype) -> torch.Tensor:
 @pytest.mark.parametrize("lower_bound", [None, -5.0])
 @pytest.mark.parametrize("num_spec", [0, 2])
 @torch.inference_mode()
-def test_fused_recurrent_kda(state_dtype, lower_bound, num_spec) -> None:
-    _require("xpu_kda_recurrent_available")
-    from vllm.models.kimi_k3.xpu.ops import kda as xpu_kda
-
+def test_fused_recurrent_kda(no_fallback, state_dtype, lower_bound, num_spec) -> None:
     torch.manual_seed(0)
     num_seqs, seq_len = 5, 1 + num_spec
     num_tokens = num_seqs * seq_len
     cu_seqlens = torch.arange(
         0, num_tokens + 1, seq_len, dtype=torch.int32, device=DEVICE
     )
+    # Slot 0 and negative slots are padding: zero output, no state update.
     slots = (torch.randperm(32, device=DEVICE)[:num_tokens] + 1).to(torch.int32)
+    if not num_spec:
+        slots[1], slots[3] = 0, -1
     state_indices = slots.view(num_seqs, seq_len) if num_spec else slots
     num_accepted_tokens = (
         torch.randint(1, seq_len + 1, (num_seqs,), dtype=torch.int32, device=DEVICE)
@@ -159,7 +194,7 @@ def test_fused_recurrent_kda(state_dtype, lower_bound, num_spec) -> None:
     pool = _state_pool(40, state_dtype)
     initial_pool = pool.clone()
 
-    out, _ = xpu_kda.fused_recurrent_kda(
+    out, _ = no_fallback.fused_recurrent_kda(
         q=q,
         k=k,
         v=v,
@@ -177,32 +212,33 @@ def test_fused_recurrent_kda(state_dtype, lower_bound, num_spec) -> None:
     indices = state_indices.view(num_seqs, seq_len).tolist()
     accepted = num_accepted_tokens.tolist() if num_spec else [1] * num_seqs
     for n in range(num_seqs):
+        tokens = slice(n * seq_len, (n + 1) * seq_len)
         # Spec decode resumes from the last accepted token's slot and stores
         # the state after each token in that token's slot.
-        state = initial_pool[indices[n][accepted[n] - 1]].float()
-        for i in range(seq_len):
-            t = n * seq_len + i
-            o, state = _reference_step(
-                state,
-                q[0, t],
-                k[0, t],
-                v[0, t],
-                raw_g[0, t],
-                raw_beta[0, t],
-                A_log,
-                dt_bias,
-                lower_bound,
-            )
-            _close(out[0, t], o)
-            _close(pool[indices[n][i]], state)
+        read = indices[n][accepted[n] - 1]
+        if read <= 0:
+            assert not out[0, tokens].any()
+            continue
+        expected, states = _reference(
+            initial_pool[read].float(),
+            q[0, tokens],
+            k[0, tokens],
+            v[0, tokens],
+            raw_g[0, tokens],
+            raw_beta[0, tokens],
+            A_log,
+            dt_bias,
+            lower_bound,
+        )
+        _close(out[0, tokens], expected)
+        for slot, state in zip(indices[n], states):
+            _close(pool[slot], state)
+    torch.testing.assert_close(pool[0], initial_pool[0], atol=0, rtol=0)
 
 
 @pytest.mark.parametrize("lower_bound", [None, -5.0])
 @torch.inference_mode()
-def test_fused_recurrent_kda_packed_decode(lower_bound) -> None:
-    _require("xpu_kda_recurrent_available")
-    from vllm.models.kimi_k3.xpu.ops import kda as xpu_kda
-
+def test_fused_recurrent_kda_packed_decode(no_fallback, lower_bound) -> None:
     torch.manual_seed(0)
     num_tokens = 6
     # Post-conv QKV is a row-strided view of a wider buffer.
@@ -216,7 +252,7 @@ def test_fused_recurrent_kda_packed_decode(lower_bound) -> None:
     pool = _state_pool(20, torch.float32)
     initial_pool = pool.clone()
 
-    out, _ = xpu_kda.fused_recurrent_kda_packed_decode(
+    out, _ = no_fallback.fused_recurrent_kda_packed_decode(
         mixed_qkv=mixed_qkv,
         raw_g=raw_g,
         raw_beta=raw_beta,
@@ -229,19 +265,108 @@ def test_fused_recurrent_kda_packed_decode(lower_bound) -> None:
 
     q, k, v = mixed_qkv.unflatten(-1, (3, H, D)).unbind(1)
     for t, slot in enumerate(slots.tolist()):
-        o, state = _reference_step(
+        expected, states = _reference(
             initial_pool[slot],
-            q[t],
-            k[t],
-            v[t],
-            raw_g[0, t],
-            raw_beta[0, t],
+            q[t : t + 1],
+            k[t : t + 1],
+            v[t : t + 1],
+            raw_g[0, t : t + 1],
+            raw_beta[0, t : t + 1],
             A_log,
             dt_bias,
             lower_bound,
         )
-        _close(out[0, t], o)
-        _close(pool[slot], state)
+        _close(out[0, t], expected[0])
+        _close(pool[slot], states[0])
+
+
+@torch.inference_mode()
+def test_int64_metadata_matches_int32(no_fallback) -> None:
+    """int64 index tensors are normalized, not rejected."""
+    torch.manual_seed(0)
+    seq_lens = [3, 3]
+    num_tokens = sum(seq_lens)
+    q, k, v = torch.randn(3, 1, num_tokens, H, D, device=DEVICE, dtype=DTYPE)
+    raw_g = torch.randn(1, num_tokens, H, D, device=DEVICE, dtype=DTYPE)
+    raw_beta = _beta(num_tokens, strided=False)
+    A_log, dt_bias = _gate_params()
+    pool = _state_pool(8, torch.float32)
+    state_indices = torch.tensor([[1, 2, 3], [4, 5, 6]], device=DEVICE)
+    num_accepted_tokens = torch.tensor([2, 3], device=DEVICE)
+
+    results = []
+    for dtype in (torch.int32, torch.int64):
+        prefill, _ = no_fallback.chunk_kda_with_fused_gate(
+            q, k, v, raw_g, raw_beta, A_log, dt_bias,
+            use_qk_l2norm_in_kernel=True,
+            cu_seqlens=_cu_seqlens(seq_lens, dtype),
+        )  # fmt: skip
+        state = pool.clone()
+        spec, _ = no_fallback.fused_recurrent_kda(
+            q, k, v, raw_g, raw_beta, A_log, dt_bias, None, state,
+            _cu_seqlens(seq_lens, dtype),
+            state_indices.to(dtype),
+            num_accepted_tokens.to(dtype),
+        )  # fmt: skip
+        results.append((prefill, spec, state))
+    for actual, expected in zip(*results):
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
+@torch.inference_mode()
+def test_unsupported_inputs_fall_back_to_triton(monkeypatch) -> None:
+    """Non-square heads (K != V) run on Triton instead of failing."""
+    xpu_kda = _xpu_kda()
+    from vllm.models.kimi_k3.nvidia.ops.third_party import kda as triton_kda
+
+    calls = []
+
+    def counted(fn):
+        def wrapper(*args, **kwargs):
+            calls.append(fn.__name__)
+            return fn(*args, **kwargs)
+
+        return wrapper
+
+    monkeypatch.setattr(
+        xpu_kda,
+        "triton_kda",
+        SimpleNamespace(
+            chunk_kda_with_fused_gate=counted(triton_kda.chunk_kda_with_fused_gate),
+            fused_recurrent_kda=counted(triton_kda.fused_recurrent_kda),
+        ),
+    )
+    torch.manual_seed(0)
+    num_tokens, V = 4, D // 2
+    # Triton needs one token stride for Q/K/V: views of a packed projection.
+    qkv = torch.randn(1, num_tokens, H * (2 * D + V), device=DEVICE, dtype=DTYPE)
+    q, k, v = (
+        x.unflatten(-1, (H, -1)) for x in qkv.split([H * D, H * D, H * V], dim=-1)
+    )
+    raw_g = torch.randn(1, num_tokens, H, D, device=DEVICE, dtype=DTYPE)
+    raw_beta = _beta(num_tokens, strided=False)
+    A_log, dt_bias = _gate_params()
+    cu_seqlens = _cu_seqlens([num_tokens])
+    xpu_kda.chunk_kda_with_fused_gate(
+        q, k, v.clone(), raw_g, raw_beta, A_log, dt_bias, cu_seqlens=cu_seqlens
+    )
+    pool = torch.zeros(4, H, V, D, device=DEVICE)
+    xpu_kda.fused_recurrent_kda(
+        q, k, v, raw_g, raw_beta, A_log, dt_bias, None, pool,
+        _cu_seqlens([1] * num_tokens),
+        torch.arange(num_tokens, device=DEVICE, dtype=torch.int32),
+    )  # fmt: skip
+    assert calls == ["chunk_kda_with_fused_gate", "fused_recurrent_kda"]
+
+
+def test_bounded_gate_prefill_requires_sycl_op(monkeypatch) -> None:
+    if not current_platform.is_xpu():
+        pytest.skip("Requires XPU")
+    from vllm.models.kimi_k3.xpu.ops import kda as xpu_kda
+
+    monkeypatch.setattr(xpu_kda, "xpu_kda_prefill_available", lambda: False)
+    with pytest.raises(RuntimeError, match="gate_lower_bound"):
+        xpu_kda.check_bounded_gate_prefill_supported()
 
 
 @torch.inference_mode()
@@ -260,4 +385,7 @@ def test_fused_rms_norm_gated_xpu(default_vllm_config) -> None:
     # The model's output gate is a row-strided slice of its projection.
     g = torch.randn(num_tokens, H * D + 16, device=DEVICE, dtype=DTYPE)[:, : H * D]
     g = g.unflatten(-1, (H, D))
-    _close(norm.forward_xpu(x, g), norm.forward_native(x, g))
+    expected = norm.forward_native(x, g)
+    # Like the Triton kernel, it normalizes `x` in place.
+    assert norm.forward_xpu(x, g) is x
+    _close(x, expected)
