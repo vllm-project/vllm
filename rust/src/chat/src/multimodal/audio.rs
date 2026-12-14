@@ -10,7 +10,7 @@ use vllm_engine_core_client::protocol::dtype::ModelDtype;
 
 use super::timing::MM_STAGE_TARGET;
 use super::{
-    AudioModalitySupport, MmModality, MmProcessorCache, MultimodalModelInfo, PreparedMedia,
+    AudioModalitySupport, MmCachePins, MmModality, MultimodalModelInfo, PreparedMedia,
     RawMediaInput,
 };
 use crate::error::{Result, multimodal};
@@ -30,7 +30,7 @@ impl MultimodalModelInfo {
     pub(super) async fn prepare_audios(
         &self,
         sources: Vec<(RawMediaInput<AudioSource>, String)>,
-        mm_cache: Option<&MmProcessorCache>,
+        mm_cache: Option<&MmCachePins>,
     ) -> Result<PreparedMedia> {
         let support = self
             .audio
