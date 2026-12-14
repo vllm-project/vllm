@@ -647,11 +647,12 @@ class SpeculativeConfig:
     drafter and its KV cache layout for transfer to the decode instance."""
 
     draft_early_exit: bool | None = None
-    """Whether an autoregressive drafter (EAGLE, MTP) stops drafting early in a
-    step once one more draft position is expected to add fewer accepted tokens
-    than it costs, as adaptive verification prices drafts. The draft steps run
-    in a CUDA graph WHILE node, so stopping needs no host synchronization.
-    Needs enable_adaptive_verification and FULL CUDA graphs for draft decodes."""
+    """Whether an autoregressive drafter (EAGLE, MTP) stops drafting early within
+    a step once the next draft position is expected to add fewer accepted tokens
+    than it costs, both priced by adaptive verification's cost model. The draft
+    steps run in a CUDA graph WHILE node, so stopping needs no host
+    synchronization. Requires enable_adaptive_verification and FULL CUDA graphs
+    for draft decodes."""
 
     prefill_context_kv_only: bool = False
     """Set on a P/D prefill instance (Model Runner V2, DFlash-based speculators)
