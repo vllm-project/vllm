@@ -530,11 +530,12 @@ def test_host_buffer_save_hybrid_attention_and_mamba():
     assert req_id not in connector_scheduler._reqs_need_save
 
 
-def test_host_buffer_save_hybrid_mamba_prefix_caching_copies_new_blocks():
-    """With prefix caching the SSM state moves to the blocks each
-    chunk allocates (the previous slot is nulled), so each chunk copies the SSM
-    blocks allocated for it, as on main. The attention group is still saved by
-    token position."""
+def test_host_buffer_save_hybrid_mamba_prefix_caching_copies_final_state():
+    """With prefix caching the SSM state moves to a new slot as the prefill
+    advances, and ends in the table's last slot (no speculative scratch slots
+    here), the one request_finished exchanges. Only the last chunk copies it;
+    copying each chunk's new blocks would miss a state that ends in an older
+    slot. The attention group is still saved by token position."""
     block_size, num_tokens = 16, 40
     vllm_config = create_vllm_config(
         block_size=block_size,
@@ -558,27 +559,23 @@ def test_host_buffer_save_hybrid_mamba_prefix_caching_copies_new_blocks():
     req_id = request.request_id
     scheduler.add_request(request)
 
-    ssm_saved: list[int] = []
-    while req_id in connector_scheduler._reqs_need_save or not ssm_saved:
+    ssm_saves: list[list[int]] = []
+    while not ssm_saves or req_id in connector_scheduler._reqs_need_save:
         start = request.num_computed_tokens
         out = scheduler.schedule()
         attn, ssm = _saved_blocks(out, req_id)
-        if out.scheduled_new_reqs:
-            new_blocks = out.scheduled_new_reqs[0].block_ids
-        else:
-            (new_blocks,) = out.scheduled_cached_reqs.new_block_ids
-            assert new_blocks is not None
         attn_table, ssm_table = scheduler.kv_cache_manager.get_block_ids(req_id)
         end = request.num_computed_tokens
+        last_chunk = end >= request.num_prompt_tokens
         assert attn == attn_table[start // block_size : -(-end // block_size)]
-        assert ssm == new_blocks[1] and ssm == ssm_table[-1:]
-        ssm_saved += ssm
+        assert ssm == (ssm_table[-1:] if last_chunk else [])
+        ssm_saves.append(ssm)
         model_output = create_model_runner_output([request])
-        if end < request.num_prompt_tokens:
+        if not last_chunk:
             model_output.sampled_token_ids = [[]]
         scheduler.update_from_output(out, model_output)
-    # One state slot per chunk, each copied once.
-    assert len(ssm_saved) == len(set(ssm_saved)) > 1
+    # Several chunks, and the SSM state is copied once, by the last.
+    assert len(ssm_saves) > 1 and sum(map(len, ssm_saves)) == 1
 
 
 @pytest.mark.parametrize("group_kind", ["mixed_head_sizes", "chunked_local"])
@@ -676,7 +673,16 @@ def _group(
         ),
         (
             _group(MambaSpec(**_MAMBA), MambaManager, enable_prefix_caching=True),
-            ("allocated", 0),
+            ("ssm_state", 0),
+        ),
+        (
+            _group(
+                MambaSpec(**_MAMBA),
+                MambaManager,
+                enable_prefix_caching=True,
+                num_speculative_blocks=2,
+            ),
+            ("ssm_state", 2),
         ),
     ],
 )

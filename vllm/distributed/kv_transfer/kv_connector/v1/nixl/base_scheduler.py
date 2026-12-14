@@ -56,7 +56,7 @@ logger = init_logger(__name__)
 
 # How the host-buffer save picks a KV cache group's blocks for a prefill chunk,
 # with the group's tokens per block or speculative scratch slots.
-HostBufferSaveRule = tuple[Literal["position", "ssm_state", "allocated"], int]
+HostBufferSaveRule = tuple[Literal["position", "ssm_state"], int]
 
 
 def host_buffer_save_rule(group: "KVCacheGroup", dcp_size: int) -> HostBufferSaveRule:
@@ -73,13 +73,9 @@ def host_buffer_save_rule(group: "KVCacheGroup", dcp_size: int) -> HostBufferSav
         # Blocks map to token positions.
         return "position", group.block_size * (dcp_size if group.dcp_sharded else 1)
     if isinstance(params := group.manager_config.params, MambaManager.Params):
-        if params.enable_prefix_caching:
-            # With prefix caching, state blocks are nulled and relocated, so the
-            # state slot can't be found by position: copy the blocks allocated
-            # this step.
-            return "allocated", 0
-        # Each chunk rewrites the state in place: copy its slot once the last
-        # chunk has written it.
+        # The running state ends in the slot before the speculative scratch
+        # slots, with or without prefix caching, and that slot is the one
+        # request_finished exchanges: copy it once the last chunk has written it.
         return "ssm_state", params.num_speculative_blocks
     raise NotImplementedError(
         "NIXL host-buffer save has no rule for KV cache groups managed by "
@@ -643,9 +639,7 @@ class NixlBaseConnectorScheduler:
         assert scheduler_output.num_scheduled_tokens is not None
         block_state = scheduler_output.kv_connector_block_state
         assert block_state is not None
-        for req_id, new_block_id_groups, is_full_table in yield_req_data(
-            scheduler_output
-        ):
+        for req_id, _, is_full_table in yield_req_data(scheduler_output):
             req = self._reqs_need_save.get(req_id)
             if req is None:
                 continue
@@ -659,24 +653,17 @@ class NixlBaseConnectorScheduler:
             end = req.num_computed_tokens + num_scheduled_tokens
             last_chunk = end >= req.num_prompt_tokens
             to_save: list[list[int]] = []
-            for rule, blocks, new_blocks in zip(
-                self._save_rules,
-                table,
-                new_block_id_groups or [[] for _ in table],
-                strict=True,
-            ):
+            for rule, blocks in zip(self._save_rules, table, strict=True):
                 if rule is None:
                     to_save.append([])
                     continue
                 kind, n = rule
                 if kind == "position":
                     to_save.append(blocks[saved // n : cdiv(end, n)])
-                elif kind == "ssm_state":
+                else:
                     to_save.append(
                         clip_ssm_state_blocks(blocks, n) if last_chunk else []
                     )
-                else:
-                    to_save.append(list(new_blocks))
 
             assert req.kv_transfer_params is not None
             meta.add_new_req_to_save(
