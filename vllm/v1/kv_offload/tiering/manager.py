@@ -1403,7 +1403,7 @@ class TieringOffloadingManager(OffloadingManager):
         # source blocks are already free.
         excluded: set[OffloadKey] = set()
         deferred: list[OffloadKey] = []
-        if self.primary_tier.num_chunks_short(keys):
+        if self.primary_tier.num_chunks_short(keys, req_context, drain=drain):
             copies = self._secondary_copies(keys, req_context)
             excluded = copies.held
             if copies.unresolved and not drain:

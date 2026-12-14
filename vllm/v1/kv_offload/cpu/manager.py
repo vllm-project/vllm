@@ -34,9 +34,13 @@ from vllm.v1.kv_offload.cpu.common import (
     CPUOffloadingInfo,
     CPUOffloadingMetrics,
 )
+from vllm.v1.kv_offload.cpu.hints import (
+    INVALIDATE_ACTION_TYPE,
+    RETAIN_ACTION_TYPE,
+)
 from vllm.v1.kv_offload.cpu.policies.base import CachePolicy, ChunkStatus
 from vllm.v1.kv_offload.cpu.policies.factory import CachePolicyFactory
-from vllm.v1.kv_offload.cpu.retention import RetentionLeases
+from vllm.v1.kv_offload.cpu.retention import HintKeyOutcomes, RetentionLeases
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 
 logger = init_logger(__name__)
@@ -161,27 +165,41 @@ class CPUOffloadingManager(OffloadingManager):
 
     # --- chunk pool ---
 
-    def num_chunks_short(self, keys: Collection[OffloadKey]) -> int:
+    def num_chunks_short(
+        self,
+        keys: Collection[OffloadKey],
+        req_context: ReqContext,
+        *,
+        drain: bool = False,
+    ) -> int:
         """How many more chunks than there is room for an offer of `keys` adds.
 
         Read-only; ignores store admission, so it can only overestimate.
         """
-        num_new = 0
-        num_evictable_offered = 0
-        for key in keys:
-            chunk = self._policy.get(key)
-            if chunk is None:
-                num_new += 1
-            elif chunk.ref_cnt == 0:
-                num_evictable_offered += 1
-        return max(0, num_new - self._store_room(num_evictable_offered))
+        num_new = sum(1 for key in keys if self._policy.get(key) is None)
+        if not num_new:
+            return 0
+        protected = self._store_protected_keys(keys, req_context, drain)
+        return max(0, num_new - self._store_room(protected))
 
-    def _store_room(self, num_evictable_offered: int) -> int:
-        """Chunks a store can take; offered chunks are not evicted for it."""
+    def _store_protected_keys(
+        self, keys: Collection[OffloadKey], req_context: ReqContext, drain: bool
+    ) -> set[OffloadKey]:
+        """Chunks a store does not evict. Offered chunks must stay in the cache,
+        and a drain extends the request's stored prefix, so evicting that
+        prefix would make the stored suffix unreachable."""
+        protected = set(keys)
+        state = self._request_accesses.get(req_context.req_id)
+        if drain and state is not None:
+            protected |= state.inserted_keys
+        return protected
+
+    def _store_room(self, protected: set[OffloadKey]) -> int:
+        """Chunks a store can take; protected chunks are not evicted for it."""
         return (
             self._get_num_free_chunks()
             + self._num_evictable_cache_chunks
-            - num_evictable_offered
+            - sum(1 for key in protected if self.is_evictable(key))
         )
 
     def _get_num_free_chunks(self) -> int:
@@ -223,13 +241,28 @@ class CPUOffloadingManager(OffloadingManager):
                 OffloadingEvent(keys=keys, medium=self.medium, removed=True)
             )
 
+    def _count_hint_keys(self, action_type: str, outcomes: HintKeyOutcomes) -> None:
+        for outcome, count in zip(outcomes._fields, outcomes):
+            if count:
+                self._chunk_stats.increase_counter(
+                    CPUOffloadingMetrics.HINT_KEYS,
+                    count,
+                    labelvalues=(action_type, outcome),
+                )
+
     def _invalidate(self, keys: Iterable[OffloadKey]) -> None:
         """Drop keys no live lease retains; ones in use are dropped once released."""
         removed_keys: list[OffloadKey] = []
+        applied = not_cached = retained = 0
         for key in keys:
             chunk = self._policy.get(key)
-            if chunk is None or chunk.invalidated or chunk.retained:
+            if chunk is None or chunk.invalidated:
+                not_cached += 1
                 continue
+            if chunk.retained:
+                retained += 1
+                continue
+            applied += 1
             if chunk.ref_cnt == 0:
                 self._num_evictable_cache_chunks -= 1
                 assert self._num_evictable_cache_chunks >= 0
@@ -238,6 +271,10 @@ class CPUOffloadingManager(OffloadingManager):
             else:
                 chunk.invalidated = True
         self._add_removed_event(removed_keys)
+        self._count_hint_keys(
+            INVALIDATE_ACTION_TYPE,
+            HintKeyOutcomes(applied=applied, not_cached=not_cached, retained=retained),
+        )
 
     def _get_load_store_spec(
         self,
@@ -471,16 +508,12 @@ class CPUOffloadingManager(OffloadingManager):
         # aged out; the threshold applies only to new store candidates.
         keys_to_store: list[OffloadKey] = []
         ready_existing_keys: list[OffloadKey] = []
-        evictable_existing_keys: set[OffloadKey] = set()
         for key in keys:
             chunk = self._policy.get(key)
             if chunk is None:
                 keys_to_store.append(key)
-            else:
-                if chunk.is_ready and not chunk.invalidated:
-                    ready_existing_keys.append(key)
-                if chunk.ref_cnt == 0:
-                    evictable_existing_keys.add(key)
+            elif chunk.is_ready and not chunk.invalidated:
+                ready_existing_keys.append(key)
 
         if self.counts is not None:
             admitted_keys: list[OffloadKey] = []
@@ -518,9 +551,11 @@ class CPUOffloadingManager(OffloadingManager):
                 evicted_keys=[],
             )
 
+        protected = self._store_protected_keys(keys, req_context, drain)
+
         keys_to_retry: list[OffloadKey] = []
         if allow_partial:
-            num_storable_keys = self._store_room(len(evictable_existing_keys))
+            num_storable_keys = self._store_room(protected)
             if len(keys_to_store) > num_storable_keys:
                 # Store the lowest positions, so that the groups stay aligned.
                 order = store_order(keys, req_context)
@@ -548,14 +583,6 @@ class CPUOffloadingManager(OffloadingManager):
                 return None
             # There is a still a chance for eviction failure as some of the
             # idle chunks might be in the protected list.
-
-            # Chunks from the original input are excluded from eviction candidates:
-            # a chunk that was already stored must remain in the cache after this call.
-            protected = set(keys)
-            if drain:
-                # A drain extends the request's stored prefix; evicting that
-                # prefix would make the stored suffix unreachable.
-                protected |= state.inserted_keys
             evicted = self._policy.evict(num_chunks_to_evict, protected)
             if evicted is None:
                 return None
@@ -684,7 +711,8 @@ class CPUOffloadingManager(OffloadingManager):
         # Keys a request-scoped invalidate drops are not retained.
         keys = state.seen_keys - stored_keys if stored_keys else state.seen_keys
         # After policy finalization and all of the request's prepare_store calls.
-        self._retention.on_request_finished(req_context, keys)
+        outcomes = self._retention.on_request_finished(req_context, keys)
+        self._count_hint_keys(RETAIN_ACTION_TYPE, outcomes)
         if stored_keys:
             # An expired lease keeps no key, even before on_schedule_end sweeps it.
             self._retention.sweep_expired()
@@ -823,5 +851,10 @@ class CPUOffloadingManager(OffloadingManager):
                 self.stores_skipped_in_current_batch,
             )
             self.stores_skipped_in_current_batch = 0
+
+        for labels, count in self._retention.take_action_outcomes().items():
+            stats.increase_counter(
+                CPUOffloadingMetrics.HINT_ACTIONS, count, labelvalues=labels
+            )
 
         return stats
