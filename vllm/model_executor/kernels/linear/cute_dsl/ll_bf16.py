@@ -74,6 +74,12 @@ _SM90_TUNED_SPLITK_CONFIGS: dict[tuple[int, int], dict[int, tuple[int, int]]] = 
     },
 }
 
+# SM120-specific tuned configs for the DeepSeek-V4.1 router GEMM. Every M in
+# 5..32 shares this split-K key, so the M<=16 warmup covers the whole range.
+_SM120_TUNED_SPLITK_CONFIGS: dict[tuple[int, int], dict[int, tuple[int, int]]] = {
+    (5120, 384): {M: (2, 4) for M in range(5, 33)},
+}
+
 
 def _arch_tuned_configs() -> tuple[
     dict[tuple[int, int], dict[int, int]],
@@ -91,6 +97,8 @@ def _arch_tuned_configs() -> tuple[
             _SM90_TUNED_DOTPROD_BS,
             _SM90_TUNED_SPLITK_CONFIGS,
         )
+    if current_platform.is_device_capability_family(120):
+        return {}, _SM120_TUNED_SPLITK_CONFIGS
     return {}, {}
 
 
