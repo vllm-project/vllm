@@ -214,7 +214,7 @@ _TEXT_GENERATION_MODELS = {
     "SolarForCausalLM": ("solar", "SolarForCausalLM"),
     "UnlimitedOCR2TextForCausalLM": ("unlimited_ocr", "UnlimitedOCR2TextForCausalLM"),
     "Zamba2ForCausalLM": ("zamba2", "Zamba2ForCausalLM"),
-    "ZayaForCausalLM": ("zaya", "ZayaForCausalLM"),
+    "ZayaForCausalLM": ("vllm.models.zaya", "ZayaForCausalLM"),
 }
 
 _EMBEDDING_MODELS = {
@@ -243,6 +243,7 @@ _EMBEDDING_MODELS = {
     "CLIPModel": ("clip", "CLIPEmbeddingModel"),
     "ColPaliForRetrieval": ("colpali", "ColPaliModel"),
     "EmbeddingGemma2Model": ("embedding_gemma2", "EmbeddingGemma2Model"),
+    "KananaVDecideModel": ("kanana_v_decide", "KananaVDecideModel"),
     "LlamaNemotronVLModel": ("nemotron_vl", "LlamaNemotronVLForEmbedding"),
     "LlavaNextForConditionalGeneration": (
         "llava_next",
@@ -251,6 +252,7 @@ _EMBEDDING_MODELS = {
     "Phi3VForCausalLM": ("phi3v", "Phi3VForCausalLM"),
     "Qwen2VLForConditionalGeneration": ("qwen2_vl", "Qwen2VLForConditionalGeneration"),
     "SiglipModel": ("siglip", "SiglipEmbeddingModel"),
+    "Siglip2Model": ("siglip2", "Siglip2EmbeddingModel"),
     # Technically Terratorch models work on images, both in
     # input and output. I am adding it here because it piggy-backs on embedding
     # models for the time being.
@@ -566,6 +568,7 @@ _MULTIMODAL_MODELS = {
     ),
     "MolmoForCausalLM": ("molmo", "MolmoForCausalLM"),
     "Molmo2ForConditionalGeneration": ("molmo2", "Molmo2ForConditionalGeneration"),
+    "Molmo3ForConditionalGeneration": ("molmo3", "Molmo3ForConditionalGeneration"),
     "Moondream3ForCausalLM": ("moondream3", "Moondream3ForCausalLM"),
     "MossAudioModel": ("moss_audio", "MossAudioModel"),
     "HfMoondream": ("moondream3", "Moondream3ForCausalLM"),
@@ -727,6 +730,7 @@ _SPECULATIVE_DECODING_MODELS = {
         "MiniMaxM3DSparkForCausalLM",
     ),
     "Qwen3DSparkModel": ("qwen3_dspark", "Qwen3DSparkForCausalLM"),
+    "CohereDSparkModel": ("cohere_dspark", "CohereDSparkModel"),
     "Qwen3OmniDSparkModel": ("qwen3_dspark", "Qwen3DSparkForCausalLM"),
     # Serving under method="dflash" means EAGLEConfig rewrites the draft
     # architecture to DFlash{arch}, so that is the name the registry is asked
@@ -1043,8 +1047,6 @@ class _ModelInfo:
     supports_mm_device_do_normalize: bool
     # Fully-qualified name of `SpeculativeDraftModel.speculator_config_class`.
     speculator_config_class: str | None
-    # Whether a draft model may reuse the target's input embedding under PP.
-    may_use_target_embed: bool
 
     @staticmethod
     def from_model_cls(model: type[nn.Module]) -> "_ModelInfo":
@@ -1091,7 +1093,6 @@ class _ModelInfo:
                 if (config_cls := getattr(model, "speculator_config_class", None))
                 else None
             ),
-            may_use_target_embed=hasattr(model, "has_own_embed_tokens"),
         )
 
 

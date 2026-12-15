@@ -389,7 +389,7 @@ fn strip_root_path(mut request: Request, root_path: &str) -> Request {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 #[cfg(test)]
 mod http_client_tests;
