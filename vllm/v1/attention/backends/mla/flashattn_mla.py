@@ -470,18 +470,34 @@ class XPUFlashAttnMLAImpl(FlashAttnMLAImpl):
         if not q_in.is_contiguous():
             q_in = q_in.contiguous()
 
-        max_query_len = max(attn_metadata.decode.max_query_len, 1)
+        seq_lens = attn_metadata.decode.seq_lens
+        block_table = attn_metadata.decode.block_table
+        query_len = attn_metadata.decode.max_query_len
+        if query_len > 1:
+            # Chunk prefill cannot handle MLA's 576-wide heads. Encode causality
+            # in the KV length of each single-token paged decode row instead.
+            offsets = torch.arange(
+                1 - query_len, 1, dtype=seq_lens.dtype, device=seq_lens.device
+            )
+            seq_lens = (seq_lens.unsqueeze(1) + offsets).flatten()
+            block_table = block_table.repeat_interleave(query_len, dim=0)
+            decode_cu_seqlens_q = torch.arange(
+                q_in.shape[0] + 1,
+                dtype=decode_cu_seqlens_q.dtype,
+                device=q_in.device,
+            )
+
         attn_out = flash_attn_varlen_func(
             q_in,
             cache,
             cache.narrow(-1, 0, self.kv_lora_rank),
-            max_seqlen_q=max_query_len,
+            max_seqlen_q=1,
             cu_seqlens_q=decode_cu_seqlens_q,
             max_seqlen_k=attn_metadata.decode.max_seq_len,
-            seqused_k=attn_metadata.decode.seq_lens,
-            block_table=attn_metadata.decode.block_table,
+            seqused_k=seq_lens,
+            block_table=block_table,
             softmax_scale=self.scale,
-            causal=max_query_len > 1,
+            causal=False,
             fa_version=2,
             return_softmax_lse=self.need_to_return_lse_for_decode,
         )
