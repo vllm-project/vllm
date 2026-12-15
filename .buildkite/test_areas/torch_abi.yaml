@@ -11,6 +11,7 @@ steps:
   - csrc/
   - cmake/
   - setup.py
+  working_dir: "/vllm-workspace/"
   commands:
   - python3 /vllm-workspace/.buildkite/check-torch-abi.py
   mirror:

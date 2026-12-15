@@ -35,6 +35,25 @@ def is_weights_pre_processed() -> bool:
     return _weights_pre_processed.get()
 
 
+_sparse_patch_load: ContextVar[bool] = ContextVar("sparse_patch_load", default=False)
+
+
+@contextmanager
+def sparse_patch_load_scope():
+    """Mark weight loaders called in this scope as loading NaN-masked sparse
+    checkpoint patches, where NaN means "keep the current value".
+    """
+    token = _sparse_patch_load.set(True)
+    try:
+        yield
+    finally:
+        _sparse_patch_load.reset(token)
+
+
+def is_sparse_patch_load() -> bool:
+    return _sparse_patch_load.get()
+
+
 def set_weight_attrs(
     weight: torch.Tensor,
     weight_attrs: dict[str, Any] | None,
@@ -272,6 +291,18 @@ def replace_parameter(
         set_weight_attrs(new_param, {"weight_loader": weight_loader})
 
     setattr(layer, param_name, new_param)
+
+
+def register_or_replace_parameter(
+    layer: torch.nn.Module, name: str, param: torch.nn.Parameter
+) -> None:
+    """`replace_parameter`, except that a parameter not registered yet is
+    registered as `param` itself rather than as a plain `Parameter`, keeping
+    its class: kernels such as Marlin and Conch require vLLM parameter types."""
+    if getattr(layer, name, None) is None:
+        layer.register_parameter(name, param)
+    else:
+        replace_parameter(layer, name, param)
 
 
 @overload
