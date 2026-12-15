@@ -45,6 +45,7 @@ NETWORK_NAME="docker-net-${RUN_DIR##*/}"
 OWNER_PID="$$"
 OWNER_LABEL="vllm.multi_node.owner_pid"
 NETWORK_LABEL="vllm.multi_node.network"
+SUBNET="192.168.10.0/24"
 
 owner_is_confirmed_dead() {
     local pid=$1
@@ -52,26 +53,28 @@ owner_is_confirmed_dead() {
         return 1
     fi
     if [ -d /proc ]; then
-        if [ ! -d "/proc/$pid" ]; then
-            return 0
-        fi
-        if [ ! -r "/proc/$pid/cmdline" ]; then
-            # Fail closed if we cannot verify the live process is unrelated.
-            return 1
-        fi
-        local cmdline
-        cmdline=$(tr '\0' ' ' < "/proc/$pid/cmdline") || return 1
-        if [[ "$cmdline" == *"run-multi-node-test.sh"* ]]; then
-            return 1
-        fi
+        [ ! -d "/proc/$pid" ]
+        return $?
+    fi
+    # Non-Linux fallback (e.g. local macOS unit tests): exit 1 with empty output
+    # means no matching process; any other non-zero exit or error text fails closed.
+    local ps_out=""
+    local ps_rc=0
+    ps_out=$(ps -p "$pid" -o pid= 2>&1) || ps_rc=$?
+    if [ "$ps_rc" -eq 1 ] && [ -z "$ps_out" ]; then
         return 0
     fi
-    # Non-Linux fallback (e.g. local macOS unit tests).
-    ! ps -p "$pid" > /dev/null 2>&1
+    return 1
 }
 
 cleanup_stale_network() {
     local net=$1
+    local subnet
+    subnet=$(docker network inspect --format '{{range .IPAM.Config}}{{.Subnet}}{{end}}' "$net") || return 1
+    if [ "$subnet" != "$SUBNET" ]; then
+        return 0
+    fi
+
     local owner_pid
     owner_pid=$(docker network inspect --format "{{with .Labels}}{{index . \"$OWNER_LABEL\"}}{{end}}" "$net") || return 1
     local has_owner_label=0
@@ -129,13 +132,13 @@ start_network() {
     local net
     while IFS= read -r net; do
         case "$net" in
-            docker-net|docker-net-tmp.*)
+            docker-net|docker-net-tmp.??????????)
                 cleanup_stale_network "$net" || return 1
                 ;;
         esac
     done <<< "$existing_networks"
 
-    docker network create --subnet=192.168.10.0/24 \
+    docker network create --subnet="$SUBNET" \
         --label "${OWNER_LABEL}=${OWNER_PID}" \
         "$NETWORK_NAME"
     NETWORK_CREATED=1
