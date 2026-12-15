@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import asyncio
+from typing import Any
 
 from fastapi import Request
 
@@ -51,6 +52,14 @@ class BaseServingDecisions(BaseServing):
         )
         return joint
 
+    def _read_kwargs(self, read_kwargs: dict[str, Any] | None) -> dict[str, Any]:
+        """The request's `read_kwargs` as an argument of the strategy's read,
+        once the strategy has checked them."""
+        if not read_kwargs:
+            return {}
+        self.strategy.check_read_kwargs(read_kwargs)
+        return {"read_kwargs": read_kwargs}
+
 
 class OpenAIServingDecisions(BaseServingDecisions):
     async def create_decisions(
@@ -73,6 +82,7 @@ class OpenAIServingDecisions(BaseServingDecisions):
                 )
                 for i, question in enumerate(request.questions)
             ]
+            read_kwargs = self._read_kwargs(request.read_kwargs)
             lora_request = self._maybe_get_adapters(request)  # type: ignore[arg-type]
             joint = self._admit(questions, request.joint)
             trace_headers = (
@@ -93,6 +103,8 @@ class OpenAIServingDecisions(BaseServingDecisions):
                 priority=0,
                 cache_salt=request.cache_salt,
                 trace_headers=trace_headers,
+                data_parallel_rank=self._get_data_parallel_rank(raw_request),
+                **read_kwargs,
             )
         except StructuredDecisionError as exc:
             return self.create_error_response(exc)

@@ -202,7 +202,7 @@ mod tests {
     #[test]
     fn kv_fetch_reqs_by_stage_are_recorded_into_stage_gauges() {
         let metrics = Metrics::new();
-        let handles = metrics.scheduler.resolve_handles("model", 0);
+        let handles = metrics.scheduler.resolve_handles("model", 0, Default::default());
         // Series of one family render in hash order, so sort them.
         let kv_fetch_series = || {
             metrics
