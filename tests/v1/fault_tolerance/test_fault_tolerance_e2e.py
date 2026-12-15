@@ -11,11 +11,14 @@ import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from typing import Any
 
+import numpy as np
 import psutil
 import pytest
 import requests
+from transformers import AutoConfig
 
 from tests.utils import RemoteOpenAIServer, multi_gpu_test
 from vllm.utils.import_utils import has_nixl_ep
@@ -614,19 +617,45 @@ def test_injected_fault_retry_recovers_all_ranks(monkeypatch, tmp_path, target):
         )
 
 
+def _write_per_layer_plan(path: Path, ep_size: int) -> str:
+    """An EPLB initial placement for MODEL_NAME that differs in every layer: a
+    random permutation of the experts plus NUM_REDUNDANT_EXPERTS replicas."""
+    config = AutoConfig.from_pretrained(MODEL_NAME)
+    rng = np.random.default_rng(0)
+    phys2log = [
+        np.concatenate(
+            [
+                rng.permutation(config.num_experts),
+                rng.choice(config.num_experts, NUM_REDUNDANT_EXPERTS, replace=False),
+            ]
+        )
+        for _ in range(config.num_hidden_layers)
+    ]
+    np.savez(
+        path,
+        phys2log=np.stack(phys2log),
+        layer_ids=np.arange(config.num_hidden_layers),
+        world_size=ep_size,
+    )
+    return str(path)
+
+
 @pytest.mark.skipif(not has_nixl_ep(), reason="Requires nixl_ep all2all backend")
 @multi_gpu_test(num_gpus=4)
 @pytest.mark.parametrize(
-    ("quantization", "proactive", "rebalance"),
+    ("quantization", "proactive", "rebalance", "planned"),
     [
-        (None, False, True),
-        ("fp8_per_block", False, True),
-        (None, True, True),
-        (None, False, False),
+        (None, False, True, False),
+        ("fp8_per_block", False, True, False),
+        (None, True, True, False),
+        (None, False, False, False),
+        (None, False, False, True),
     ],
-    ids=["detected", "detected-fp8", "idle-pause", "static-eplb"],
+    ids=["detected", "detected-fp8", "idle-pause", "static-eplb", "planned-eplb"],
 )
-def test_scale_down_removes_dead_rank_and_recovers(quantization, proactive, rebalance):
+def test_scale_down_removes_dead_rank_and_recovers(
+    quantization, proactive, rebalance, planned, tmp_path
+):
     """Preserve physical expert IDs and reload recovered placement after scale-down.
 
     Survivors keep serving with a smaller DP group, including processed FP8
@@ -641,8 +670,11 @@ def test_scale_down_removes_dead_rank_and_recovers(quantization, proactive, reba
     UNHEALTHY, so trying `retry` on the victim records a rejection reason.
 
     Accuracy is measured before the fault and after scale_down; the survivor
-    must stay within ACCURACY_TOL of the pre-fault baseline.
+    must stay within ACCURACY_TOL of the pre-fault baseline. With a per-layer
+    initial placement, the reload must load the experts the plan put in each
+    checkpoint slot.
     """
+    dp_size = 4
     eplb_args = [
         "--enable-eplb",
         "--eplb-config.num_redundant_experts",
@@ -650,9 +682,11 @@ def test_scale_down_removes_dead_rank_and_recovers(quantization, proactive, reba
     ]
     if not rebalance:
         eplb_args.append("--eplb-config.rebalance=false")
+    if planned:
+        plan = _write_per_layer_plan(tmp_path / "plan.npz", dp_size)
+        eplb_args.append(f"--eplb-config.initial_placement={plan}")
     if quantization is not None:
         eplb_args.extend(["--quantization", quantization])
-    dp_size = 4
     # The static placement gives rank 1 experts that have no surviving replica.
     victim_rank = 0 if rebalance else 1
     with _ft_manager(eplb_args, dp_size=dp_size) as servers:
