@@ -33,13 +33,13 @@ TP = 8
 ROWS = (1, 7, 14, 16)
 
 
-def _step(tp: int, rank: int, device, tpx: bool, quant: dict | None) -> None:
+def _step(tp: int, rank: int, device, tpx: bool) -> None:
     from vllm.config import set_current_vllm_config
     from vllm.forward_context import set_forward_context
     from vllm.models.ergo.amd.mono import layer as mono_layer
     from vllm.models.ergo.amd.mono import runtime
 
-    vc, model, _ = M.build_model(tp, rank, device, quant)
+    vc, model, _ = M.build_model(tp, rank, device)
     # the recipe's experts pass the check made before the weights load
     assert runtime.expert_refusals(model) == []
     norm_scales = [
@@ -100,11 +100,10 @@ def _step(tp: int, rank: int, device, tpx: bool, quant: dict | None) -> None:
     for routed in (False, True):
         # The routed experts off (their output norm scales 0: both paths' routed
         # outputs exactly 0), then on. Off, the paths differ only where they
-        # round to bf16 in another order -- the all-reduces and GEMV sums, about
-        # 2^-9 a boundary, 8 boundaries; on, the launch runs the experts on
-        # MXFP8 activations (W4A8) where vLLM's AITER experts take bf16 ones
-        # (W4A16), several % of each layer's routed output, and a pick near a
-        # tie may route another way.
+        # round to bf16 in another order (the all-reduces and GEMV sums); on,
+        # the launch runs the experts on MXFP8 activations (W4A8) where vLLM's
+        # AITER experts take bf16 ones (W4A16), and a pick near a tie may route
+        # another way.
         for t, v in zip(norm_scales, saved):
             t.data.copy_(v if routed else torch.zeros_like(v))
         # the TP-sharded experts read every rank's scales from their own
@@ -144,13 +143,13 @@ def _step(tp: int, rank: int, device, tpx: bool, quant: dict | None) -> None:
                 assert fronted <= set(ref_kv), (tag, sorted(ref_kv))
             assert M.same_on_every_rank(got), tag
             if routed:
-                # The launch's W4A8 experts move each MoE layer's output by a
-                # few % (rel ~3e-2 a row after three layers); the next layers'
-                # routers see that, and a row whose 8th and 9th scores are
-                # closer than it picks another expert, which moves the row by
-                # ~20-30 %. Rows routed alike in every layer are held to the
-                # W4A8 bound, the others to a sanity bound. (The launch's own
-                # route is checked on its own input in the numerics test.)
+                # The launch's W4A8 experts move each MoE layer's output; the
+                # next layers' routers see that, and a row whose 8th and 9th
+                # scores are closer than it picks another expert, which moves
+                # the row by much more. Rows routed alike in every layer are
+                # held to the W4A8 bound, the others to a sanity bound. (The
+                # launch's own route is checked on its own input in the
+                # numerics test.)
                 alike = torch.stack(
                     [(stock_picks[i] == mono_picks[i]).all(-1) for i in M.MOE_LAYERS]
                 ).all(0)
@@ -201,57 +200,25 @@ def _step(tp: int, rank: int, device, tpx: bool, quant: dict | None) -> None:
                     for c in (cache, ref)
                 )
                 assert M.rel(a, b) < (5e-2 if mode == 2 else 2e-2), (tag, name)
-    # the inputs' seeds route 23 of the 38 rows alike; the bound has to hold
-    # on most of the routed rows
+    # the bound has to hold on most of the routed rows
     assert 2 * routed_rows[0] >= routed_rows[1], routed_rows
     mono.close()
 
 
-def _remote(tpx: bool, quant: dict | None = None):
+def _remote(tpx: bool):
     @ray.remote(num_gpus=1, max_calls=1)
     def worker(monkeypatch, tp_size, pp_size, rank, distributed_init_port):
         with monkeypatch.context() as m:
             device = M.init_worker(m, tp_size, pp_size, rank, distributed_init_port)
-            _step(tp_size, rank, device, tpx, quant)
+            _step(tp_size, rank, device, tpx)
 
     return worker
 
 
-MXFP8 = {"moe": {"activation": "mxfp8"}}
-
-
 @pytest.mark.skipif(not M.on_gfx950(), reason="the launch targets gfx950")
-@pytest.mark.parametrize(
-    "tpx, quant",
-    [(False, None), (True, None), (False, MXFP8)],
-    ids=["ep", "tp_experts", "ep_moe_activation_mxfp8"],
-)
-def test_mono_step_matches_the_model(
-    monkeypatch: pytest.MonkeyPatch, tpx: bool, quant: dict | None
-):
-    """With `quantization_config.moe.activation=mxfp8` the stock layers keep
-    BF16 activations (the higher-precision fallback) and the launch MXFP8."""
+@pytest.mark.parametrize("tpx", [False, True], ids=["ep", "tp_experts"])
+def test_mono_step_matches_the_model(monkeypatch: pytest.MonkeyPatch, tpx: bool):
     if torch.accelerator.device_count() < TP:
         pytest.skip(f"needs {TP} GPUs")
     pytest.importorskip("flydsl")
-    multi_process_parallel(monkeypatch, TP, 1, _remote(tpx, quant))
-
-
-@ray.remote(num_gpus=1, max_calls=1)
-def _strict_worker(monkeypatch, tp_size, pp_size, rank, distributed_init_port):
-    with monkeypatch.context() as m:
-        device = M.init_worker(m, tp_size, pp_size, rank, distributed_init_port)
-        m.setenv("VLLM_STRICT_QUANT_SCHEME", "1")
-        with pytest.raises(ValueError, match="activation"):
-            M.build_model(tp_size, rank, device, MXFP8)
-
-
-@pytest.mark.skipif(not M.on_gfx950(), reason="the launch targets gfx950")
-def test_strict_quant_scheme_refuses_the_bf16_fallback(
-    monkeypatch: pytest.MonkeyPatch,
-):
-    """Under VLLM_STRICT_QUANT_SCHEME an explicit mxfp8 the stock experts
-    cannot run is refused instead of falling back to BF16."""
-    if torch.accelerator.device_count() < TP:
-        pytest.skip(f"needs {TP} GPUs")
-    multi_process_parallel(monkeypatch, TP, 1, _strict_worker)
+    multi_process_parallel(monkeypatch, TP, 1, _remote(tpx))

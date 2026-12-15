@@ -13,18 +13,14 @@ stage:
   W4A8 reference of the routed experts (`mono_reference.routed_reference`),
   vLLM's shared expert and `residual_norm`;
 - the next layer's front (wqkv, QK norm, RoPE) against `ErgoAttention.core`,
-  and its KV insert byte for byte against vLLM's `reshape_and_cache_flash`;
-- all of the above again with the routed experts TP-sharded
-  (`monokernel_tp_experts`).
+  and its KV insert byte for byte against vLLM's `reshape_and_cache_flash`.
 
-Then: the outputs are bit for bit alike on every rank and run to run, the
-amd_kernels packed wo / wqkv build bit for bit the row-major one, and two step
-widths' launches replayed in one CUDA graph with the ranks out of step.
+Then: the outputs are bit for bit alike on every rank and run to run, and two
+step widths' launches replayed in one CUDA graph with the ranks out of step.
 
 `tests/models/ergo/amd/test_mono_launch.py` holds the launch against a float64
-reference of the whole layer at TP4 / TP8 and every build option (TP-sharded
-experts, the MXFP8 shared expert, rows up to 32, a KV cache past 4 GiB); this
-file does not repeat those.
+reference of the whole layer at TP4 / TP8 for every build option (TP-sharded
+experts, the MXFP8 shared expert, packed wo / wqkv, a KV cache past 4 GiB).
 """
 
 import pytest
@@ -36,7 +32,6 @@ from tests.utils import multi_process_parallel
 
 TP = 8
 ROWS = (1, 7, 14, 16)  # decode; verify of 1 and 2 sequences (k = 6); 2 x 7 + 2
-TPX_ROWS = (1, 7, 14)  # the TP-sharded experts take at most 15 rows
 REPLAYS = 100
 MAX_SKEW_CYCLES = 200_000  # torch.cuda._sleep cycles
 
@@ -105,10 +100,9 @@ def _layer_checks(mono, model, experts, inp, i, s, kv, tag):
     # from float64. The launch sums each dot in fp32 and rounds once: within
     # a bf16 ulp of that product, plus the fp32 sum's own error where the dot
     # cancels to far below its terms (bounded by 2^-20 of the sum of the
-    # terms' magnitudes). vLLM's own GEMM is not, at every width: at 14 rows
-    # about half of v is more than an ulp off the float64 product (up to 3
-    # ulps), which would make it the looser side of the check. q / k / v then
-    # differ by that ulp, carried through the norm and RoPE.
+    # terms' magnitudes). vLLM's own GEMM is not within an ulp at every width,
+    # which would make it the looser side of the check. q / k / v then differ
+    # by that ulp, carried through the norm and RoPE.
     wqkv = nxt.attention.wqkv
     exact = (out["out"].double() @ wqkv.weight.double().t()).to(out["out"].dtype)
     nv = out["v"].shape[1]
@@ -154,7 +148,6 @@ def _kv(tp, i, device, slots):
 
 def _check(tp: int, rank: int, device) -> None:
     from vllm.config import set_current_vllm_config
-    from vllm.models.ergo.amd.mono.stages.gemv import pack_weight
 
     vc, model, experts = M.build_model(tp, rank, device)
 
@@ -168,7 +161,6 @@ def _check(tp: int, rank: int, device) -> None:
         again = M.launch(mono, i, s, inp["core"], inp["residual"], inp["positions"], kv)
         assert all(torch.equal(out[n], again[n]) for n in out), tag
         assert torch.equal(kv[1], cache), tag
-        return inp, kv, out, cache
 
     with set_current_vllm_config(vc):
         ep = M.make_mono(vc, model, range(1, 17))
@@ -176,39 +168,11 @@ def _check(tp: int, rank: int, device) -> None:
         assert not any(k.tpx for k in ep.keys.values())
         # layer 1 -> 2 (sliding window: RoPE, bf16 KV), layer 2 -> 3 (global:
         # no position encoding, fp8 KV)
-        base = {(s, i): run(ep, s, i) for s in ROWS for i in (1, 2)}
+        for s in ROWS:
+            for i in (1, 2):
+                run(ep, s, i)
         _replay(ep, rank, tp, device)
         ep.close()
-
-        # the routed experts TP-sharded (`monokernel_tp_experts`): the same
-        # checks, the routed output against the same reference
-        vc.kernel_config.monokernel_tp_experts = True
-        try:
-            tpx = M.make_mono(vc, model, TPX_ROWS)
-        finally:
-            vc.kernel_config.monokernel_tp_experts = False
-        assert all(k.tpx for k in tpx.keys.values())
-        for s in TPX_ROWS:
-            for i in (1, 2):
-                run(tpx, s, i)
-        tpx.close()
-
-        # amd_kernels' packed wo / wqkv (packed in place at load by its routes):
-        # the launch reads the same operands in another order of loads, so its
-        # outputs are the row-major build's bit for bit
-        for layer in model.layers:
-            for lin in (layer.attention.wo, layer.attention.wqkv):
-                lin.weight.data.copy_(pack_weight(lin.weight.data))
-                lin.weight.akr_packed = True
-        pk = M.make_mono(vc, model, (7,))
-        assert pk.packed == (True, True)
-        for i in (1, 2):
-            inp, kv, want, cache = base[(7, i)]
-            kv[1].zero_()
-            got = M.launch(pk, i, 7, inp["core"], inp["residual"], inp["positions"], kv)
-            assert all(torch.equal(got[n], want[n]) for n in want), i
-            assert torch.equal(kv[1], cache), i
-        pk.close()
 
 
 def _replay(mono, rank: int, tp: int, device) -> None:

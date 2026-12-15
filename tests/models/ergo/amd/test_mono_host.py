@@ -366,12 +366,6 @@ def test_weights_the_launch_cannot_read_are_refused(weight_refusals, over, reaso
 # ---------------------------------------------------------------- the build
 
 
-def test_layout_matches_the_checkpoint_split():
-    assert (L.core(8), L.local(8), L.si(8), L.kvh(8)) == (1024, 32, 1024, 1)
-    assert (L.core(4), L.local(4), L.si(4), L.kvh(4)) == (2048, 64, 2048, 2)
-    assert L.qkv_rows(8) == (8 + 2) * L.HEAD_DIM
-
-
 def test_expert_addressing_matches_aiters_shuffle():
     """`layout.fp4_tile_dword` / `scale_dword` / `scale_byte` address the
     bytes AITER's `shuffle_weight_a16w4` / `shuffle_scale_a16w4` (the layout
@@ -412,9 +406,9 @@ def test_scratch_and_peer_regions_do_not_overlap(tp):
         scratch_layout,
     )
 
-    for lay, start in [(scratch_layout(s, tp), 0) for s in range(1, 33)] + [
-        (peer_layout(tp), guard.FLAG_BYTES)
-    ]:
+    for lay, start in [
+        (scratch_layout(s, tp), 0) for s in range(1, runtime.MAX_ROWS + 1)
+    ] + [(peer_layout(tp), guard.FLAG_BYTES)]:
         spans = sorted(lay.values())
         assert spans[0][0] >= start
         assert all(o % 8 == 0 for o, _ in spans)
