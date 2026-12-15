@@ -114,6 +114,13 @@ class WorkerSentinel:
         self._device_cleanup_executor = ThreadPoolExecutor(
             max_workers=1, thread_name_prefix="FTDeviceCleanup"
         )
+        self._eplb_cleanup_threads: list[threading.Thread] = []
+
+    def wait_for_eplb_cleanup(self) -> None:
+        """Finish all prior scale-downs before reusing EPLB rank slots."""
+        for thread in self._eplb_cleanup_threads:
+            thread.join()
+        self._eplb_cleanup_threads.clear()
 
     def shutdown(self) -> None:
         # Finish communicator retirement before distributed shutdown so global
@@ -240,11 +247,13 @@ class WorkerSentinel:
             with suppress(RuntimeError):
                 self._device_cleanup_executor.submit(
                     self._run_device_cleanup, [disconnect_eplb_peers]
-                )
+                ).result()
 
-        threading.Thread(
+        cleanup_thread = threading.Thread(
             target=wait_for_eplb, name="FTEplbCleanup", daemon=True
-        ).start()
+        )
+        cleanup_thread.start()
+        self._eplb_cleanup_threads.append(cleanup_thread)
 
         if self.worker.parallel_config.all2all_backend == "nixl_ep":
             newly_dead_ep_ranks = compute_dead_ep_ranks(

@@ -641,7 +641,7 @@ def test_injected_fault_retry_recovers_all_ranks(monkeypatch, tmp_path, target):
 def test_scale_down_removes_dead_rank_and_recovers(
     quantization, proactive, rebalance, monkeypatch
 ):
-    """Recover the placement after scale-down, then restore Elastic EP scale-up.
+    """Recover after scale-down and scale back up when EPLB rebalancing is enabled.
 
     Survivors keep serving with a smaller DP group, including processed FP8
     weights whose checkpoint layout differs from their runtime layout. The
@@ -664,16 +664,17 @@ def test_scale_down_removes_dead_rank_and_recovers(
     )
     dp_size = 4
     eplb_args = [
-        "--enable-elastic-ep",
-        "--elastic-ep-max-dp-size",
-        str(dp_size),
         "--enable-eplb",
         "--eplb-config.num_redundant_experts",
         str(NUM_REDUNDANT_EXPERTS),
         "--eplb-config.use_async",
         "false",
     ]
-    if not rebalance:
+    if rebalance:
+        eplb_args.extend(
+            ["--enable-elastic-ep", "--elastic-ep-max-dp-size", str(dp_size)]
+        )
+    else:
         eplb_args.append("--eplb-config.rebalance=false")
     if quantization is not None:
         eplb_args.extend(["--quantization", quantization])
@@ -781,6 +782,9 @@ def test_scale_down_removes_dead_rank_and_recovers(
             f"(diff: {recovered_accuracy - initial_accuracy:+.3f})\n"
             f"  Tolerance:        {ACCURACY_TOL:.3f}"
         )
+
+        if not rebalance:
+            return  # Elastic EP does not support static EPLB.
 
         # 8. Stop the old rank 0 without waiting for the other GPUs to be freed.
         victim._terminate_process_tree()

@@ -331,6 +331,8 @@ class ElasticEPScalingExecutor:
 
     def _prepare_eplb_communicator(self, eplb_group) -> None:
         assert eplb_group is not None
+        if (sentinel := self.worker.worker_sentinel) is not None:
+            sentinel.wait_for_eplb_cleanup()
         model_runner = self.worker.model_runner
         eplb_state = model_runner.eplb_state
         assert eplb_state is not None
