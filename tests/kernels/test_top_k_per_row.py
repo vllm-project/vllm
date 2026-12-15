@@ -3632,6 +3632,11 @@ def test_top_k_per_row_decode_canonical_strided(num_cols: int, top_k: int) -> No
         top_k // 2, num_cols + 1, (batch_size,), dtype=torch.int32, device="cuda"
     )
     seq_lens[0] = num_cols
+    # Rows a little longer than top_k: on the split path (10 blocks) every
+    # block of these rows has at most top_k columns.
+    seq_lens[1:4] = torch.tensor(
+        [top_k + 1, 3 * top_k + 5, min(10 * top_k + 9, num_cols)]
+    )
     out = torch.full((batch_size, top_k), -2, dtype=torch.int32, device="cuda")
     torch.ops._C.top_k_per_row_decode(
         logits, 1, seq_lens, out, batch_size, logits.stride(0), 2, top_k

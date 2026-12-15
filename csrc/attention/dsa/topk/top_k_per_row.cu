@@ -288,6 +288,9 @@ __device__ bool processHistogramStep(
     return !finalBinFits;
   }
 
+  // The strided loop below passes absolute columns, vectorized_process
+  // row-local ones.
+  const int colOffset = stride1 == 1 ? rowStart : 0;
   auto processBins = [&](float logit, int idx) {
     if (isPartialMatch<patternShift>(logit, logitPattern)) {
       uint32_t binIdx = extractBinIdx<step>(logit);
@@ -303,7 +306,7 @@ __device__ bool processHistogramStep(
         if constexpr (mergeBlocks) {
           smemOutput[dstIdx] = indices[idx];
         } else if constexpr (multipleBlocksPerRow) {
-          smemOutput[dstIdx] = idx + rowStart;
+          smemOutput[dstIdx] = idx + colOffset;
           reinterpret_cast<float*>(smemOutput + topK)[dstIdx] = logit;
         } else {
           smemOutput[dstIdx] = idx;
@@ -317,7 +320,7 @@ __device__ bool processHistogramStep(
           if constexpr (mergeBlocks) {
             smemFinal.items.indices[dstIdx] = indices[idx];
           } else if constexpr (multipleBlocksPerRow) {
-            smemFinal.items.indices[dstIdx] = idx + rowStart;
+            smemFinal.items.indices[dstIdx] = idx + colOffset;
           } else {
             smemFinal.items.indices[dstIdx] = idx;
           }
@@ -330,7 +333,7 @@ __device__ bool processHistogramStep(
             if constexpr (mergeBlocks) {
               smemOutput[dstIdx] = indices[idx];
             } else if constexpr (multipleBlocksPerRow) {
-              smemOutput[dstIdx] = idx + rowStart;
+              smemOutput[dstIdx] = idx + colOffset;
               reinterpret_cast<float*>(smemOutput + topK)[dstIdx] = logit;
             } else {
               smemOutput[dstIdx] = idx;
@@ -617,7 +620,8 @@ static __device__ void topKPerRowJob(const int* indices, const float* logits,
          rowIt += kNumThreadsPerBlock) {
       if constexpr (multipleBlocksPerRow) {
         outIndices[rowIt] = rowIt + rowStart;
-        outLogits[rowIt] = logits[rowIt + rowStart];
+        outLogits[rowIt] =
+            logits[static_cast<int64_t>(rowIt + rowStart) * stride1];
       } else {
         outIndices[rowIt] = rowIt;
       }
