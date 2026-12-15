@@ -460,7 +460,7 @@ class XPUFlashAttnMLAImpl(FlashAttnMLAImpl):
             "(num_heads_kv=1)?, kv_lora_rank+qk_rope_head_dim]"
         )
 
-        if type(q) is tuple:  # noqa: SIM108
+        if isinstance(q, tuple):  # noqa: SIM108
             q_in = torch.cat(q, dim=-1)
         else:
             q_in = q
