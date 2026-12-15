@@ -207,6 +207,7 @@ class P2PSession:
         return (
             self._pending_registration is not None
             or self._client.has_active_loads
+            or self._client.has_pending_results
             or self._server.has_inflight_transfers
         )
 
