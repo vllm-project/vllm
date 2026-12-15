@@ -79,7 +79,9 @@ class ShortestPrefillFirstOrdering(Ordering):  # unref: ignore[unused-class]
     not yet computed, or else not in the local prefix cache. A KV connector
     may hit more, which only a lookup tells: the hit of the request's last
     lookup counts, and requests not looked up yet go after the others, in
-    arrival order, rather than be ranked by their local hit alone.
+    arrival order, rather than be ranked by their local hit alone. The
+    scheduler asks the connector ahead of admission for the hits of the first
+    `REFRESH_TOP_K` of those (`connector_lookahead`).
 
     Requests that arrived more than `--shortest-prefill-first-max-wait`
     seconds ago go ahead of all others, in arrival order, except that a
@@ -90,6 +92,7 @@ class ShortestPrefillFirstOrdering(Ordering):  # unref: ignore[unused-class]
 
     refreshes_queues = True
     orders_running_prefills = True
+    connector_lookahead = REFRESH_TOP_K
 
     def __init__(self, context: OrderingContext) -> None:
         super().__init__(context)

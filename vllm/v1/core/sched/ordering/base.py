@@ -40,6 +40,13 @@ class Ordering:
     each ahead of the waiting request next to be admitted if
     `chunk_goes_first`. Otherwise the chunks go first, in the order they
     started. Running decodes go before both either way."""
+    connector_lookahead: int = 0
+    """With a KV connector: on steps that can admit a prefill, before
+    `refresh_queues`, the scheduler asks the connector for the hits of up to
+    this many waiting requests, earliest arrival first, whose hit
+    `prefill_estimator` still awaits (`awaits_lookup`), and records the hits
+    the connector already knows (`KVConnectorBase_V1.
+    lookahead_num_new_matched_tokens`)."""
 
     def __init__(self, context: OrderingContext) -> None:
         self.context = context

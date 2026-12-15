@@ -69,6 +69,10 @@ class WaitingPrefillEstimator:
             and self._lookup_hit(request) is None
         )
 
+    def num_cached_tokens(self, request: Request) -> int:
+        """Tokens of the request's prompt in the local prefix cache."""
+        return self._num_cached_tokens(request)
+
     def record_lookup(self, request: Request, num_hit_tokens: int) -> None:
         """The scheduler looked up the prefix hit of a waiting request: the
         local prefix cache and the KV connector together save it computing

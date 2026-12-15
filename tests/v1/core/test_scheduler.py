@@ -2099,6 +2099,63 @@ def test_shortest_prefill_first_uses_known_connector_hits(hits, expected):
     assert [r.req_id for r in output.scheduled_new_reqs] == expected
 
 
+@pytest.mark.parametrize(
+    "hits, expected",
+    [
+        # The connector knows neither hit yet: arrival order.
+        ({"long": None, "short": None}, ["long", "short"]),
+        ({"long": 0, "short": 0}, ["short", "long"]),
+        ({"long": 192, "short": 0}, ["long", "short"]),
+        # A known hit goes ahead of an unknown one.
+        ({"long": None, "short": 0}, ["short", "long"]),
+    ],
+)
+def test_shortest_prefill_first_looks_ahead_for_connector_hits(
+    monkeypatch, hits, expected
+):
+    """Before admitting, the scheduler asks the connector for the hits of the
+    waiting requests whose hit is unknown, with their block-aligned local hit,
+    and orders them by the hits the connector already knows."""
+    scheduler, long, short = _long_and_short(
+        scheduling_policy="shortest_prefill_first",
+        use_kv_connector=mock_kv(matched_tokens=0, is_async=False),
+    )
+    asked = []
+
+    def lookahead(request, num_computed_tokens):
+        asked.append((request.request_id, num_computed_tokens))
+        return hits[request.request_id]
+
+    monkeypatch.setattr(
+        scheduler.connector, "lookahead_num_new_matched_tokens", lookahead
+    )
+    scheduler.add_request(long)
+    scheduler.add_request(short)
+
+    output = scheduler.schedule()
+    assert [r.req_id for r in output.scheduled_new_reqs] == expected
+    assert sorted(asked) == [("long", 0), ("short", 0)]
+
+
+def test_fcfs_does_not_look_ahead_for_connector_hits(monkeypatch):
+    """Only orderings with `connector_lookahead` ask the connector ahead."""
+    scheduler, long, short = _long_and_short(
+        use_kv_connector=mock_kv(matched_tokens=0, is_async=False)
+    )
+
+    def lookahead(request, num_computed_tokens):
+        raise AssertionError("FCFS asked the connector ahead of admission")
+
+    monkeypatch.setattr(
+        scheduler.connector, "lookahead_num_new_matched_tokens", lookahead
+    )
+    scheduler.add_request(long)
+    scheduler.add_request(short)
+
+    output = scheduler.schedule()
+    assert [r.req_id for r in output.scheduled_new_reqs] == ["long", "short"]
+
+
 def test_shortest_prefill_first_follows_a_hit_that_grows_while_queued():
     """`b` shares the prompt of `a`, which is still prefilling when `b` and the
     shorter `c` are queued behind it for the only slot. Once `a` frees it, `b`

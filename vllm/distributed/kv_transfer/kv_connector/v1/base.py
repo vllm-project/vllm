@@ -692,10 +692,12 @@ class KVConnectorBase_V1(ABC):
         would report, if already known, else None. A connector that knows
         only a lower bound of it returns that bound.
 
-        Used to order waiting requests (e.g. by the "shortest_prefill_first"
-        scheduling policy), which may call it for many requests every step.
-        It must not block. A connector may start a lookup here, provided a
-        later `get_num_new_matched_tokens` with the same arguments uses it.
+        The scheduler calls it to order waiting requests, for scheduling
+        policies that rank them by their hit (`Ordering.connector_lookahead`,
+        e.g. "shortest_prefill_first"), on every step that can admit a
+        prefill and for many requests per step. It must not block. A connector
+        may start a lookup here, provided a later `get_num_new_matched_tokens`
+        with the same arguments uses it.
         """
         return None
 

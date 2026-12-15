@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import heapq
 import time
 from collections import defaultdict, deque
 from collections.abc import Iterable, Sequence
@@ -1240,6 +1241,8 @@ class Scheduler(SchedulerInterface):
                 and len(self.running) + self.num_waiting_for_streaming_input
                 < self.max_num_active_reqs
             ):
+                if self.connector is not None and self.ordering.connector_lookahead:
+                    self._look_ahead_connector_hits(self.ordering.connector_lookahead)
                 self.ordering.refresh_queues(
                     self.waiting, self.async_kv_waiting, self.kv_holding_waiting
                 )
@@ -3225,6 +3228,30 @@ class Scheduler(SchedulerInterface):
         if ec_events:
             batch = ECEventBatch(ts=time.time(), events=ec_events)
             self.ec_event_publisher.publish(batch)
+
+    def _look_ahead_connector_hits(self, max_requests: int) -> None:
+        """Ask the KV connector for the hits of up to `max_requests` waiting
+        requests, earliest arrival first, whose hit the prefill estimate still
+        awaits, and record the hits it already knows. The connector may start
+        lookups here; it does not block (`lookahead_num_new_matched_tokens`)."""
+        connector = self.connector
+        assert connector is not None
+        estimator = self.prefill_estimator
+        awaiting = (r for r in self.waiting if estimator.awaits_lookup(r))
+        for request in heapq.nsmallest(
+            max_requests, awaiting, key=lambda r: r.arrival_time
+        ):
+            local_hit = estimator.num_cached_tokens(request)
+            # As at admission: the connector sees the block-aligned local hit.
+            block_aligned_local = local_hit - local_hit % self.block_size
+            ext_tokens = connector.lookahead_num_new_matched_tokens(
+                request, block_aligned_local
+            )
+            if ext_tokens is None:
+                continue
+            hit = max(local_hit, block_aligned_local + ext_tokens)
+            # SWA bounded replay recomputes the hit's last window.
+            estimator.record_lookup(request, max(0, hit - self.prefix_replay_tokens))
 
     def _ec_transfer_pending(self, request: Request, num_computed_tokens: int) -> bool:
         """Whether an encoder input this request needs is still in transit."""
