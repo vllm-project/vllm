@@ -103,7 +103,7 @@ class SparseMLAIndexGroup:
             attn_metadata.block_size,
             block_stride_rows=block_stride_rows,
             return_valid_counts=return_valid_counts,
-            topk_start=getattr(attn_metadata, "topk_start", 0),
+            topk_start=attn_metadata.topk_start,
         )
 
     def _convert_once(
@@ -253,7 +253,7 @@ class HiSparseMLAIndexGroup(SparseMLAIndexGroup):
                 block_stride_rows=leader.view.attention_block_stride,
                 return_valid_counts=return_valid_counts,
                 idx_mapping=leader.runtime.request_state_indices,
-                topk_start=getattr(attn_metadata, "topk_start", 0),
+                topk_start=attn_metadata.topk_start,
             )
         host_block_table = cache.host_block_table
         assert host_block_table is not None

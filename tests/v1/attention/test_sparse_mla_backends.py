@@ -1638,7 +1638,10 @@ def test_index_group_convert_during_piecewise_capture():
         num_requests * blocks_per_req, dtype=torch.int32, device=device
     ).view(num_requests, blocks_per_req)
     attn_metadata = SimpleNamespace(
-        req_id_per_token=req_id, block_table=block_table, block_size=block_size
+        req_id_per_token=req_id,
+        block_table=block_table,
+        block_size=block_size,
+        topk_start=0,
     )
     expected = triton_convert_req_index_to_global_index(
         req_id,
@@ -2741,6 +2744,7 @@ def test_sparse_mla_index_group_converts_decode_indices_once(monkeypatch):
         req_id_per_token=torch.tensor([0, 1], dtype=torch.int32, device=device),
         num_decode_tokens=2,
         num_actual_tokens=2,
+        topk_start=0,
     )
     calls = []
     convert = index_group_module.triton_convert_req_index_to_global_index
@@ -2793,6 +2797,7 @@ def test_sparse_mla_index_group_falls_back_for_prefill_sized_batch(monkeypatch):
         ),
         block_size=4,
         req_id_per_token=torch.arange(4, dtype=torch.int32, device=device),
+        topk_start=0,
     )
     calls = 0
     convert = index_group_module.triton_convert_req_index_to_global_index
@@ -2877,7 +2882,7 @@ def test_sparse_mla_index_group_shares_shardq_rows_after_decode_rows(
     if hisparse:
         caches = [
             _StubHiSparseCacheHandle(
-                all_context_pages_resident=True,
+                all_context_pages_on_device=True,
                 num_decode_tokens=num_decode_tokens,
                 num_actual_tokens=8,
                 runtime=SimpleNamespace(
@@ -5314,6 +5319,7 @@ def test_hisparse_device_prefill_reads_residency_by_state_row(
         max_query_len=1 if num_decode_tokens == 3 else 2,
         num_reqs=3,
         req_id_per_token=torch.tensor([0, 1, 2], dtype=torch.int32, device=DEVICE_TYPE),
+        topk_start=0,
     )
 
     # Repeat after compilation so its host delay cannot hide a stream race, and
