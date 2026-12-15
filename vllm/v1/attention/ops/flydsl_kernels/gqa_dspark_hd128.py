@@ -680,14 +680,23 @@ def _reduce_hd128_bf16(
     tl.store(OUT + token * o_stride_0 + head * o_stride_1 + d, accum * inverse)
 
 
+# Cap splits per sequence so small batches (e.g. c1/c4) do not over-split
+# into a 1024-way FP32 partial reduction; n == 1 needs no cross-sequence
+# balancing and stays on the single-sequence path.
+_MAX_SPLITS_PER_SEQ = 128
+
+
 def compute_balance_map(
     seq_lens: torch.Tensor, kvh: int, query_len: int, sliding_window: int
 ) -> tuple[int, int, torch.Tensor, torch.Tensor] | None:
     n = seq_lens.numel()
+    if n < 2:
+        return None
     cus = num_compute_units(seq_lens.device.index)
     wg_per_cu = 4 if kvh <= 2 else 2
-    groups = wg_per_cu * cus
-    if n <= 0 or n >= groups:
+    max_groups = wg_per_cu * cus
+    groups = min(max_groups, triton.next_power_of_2(n * _MAX_SPLITS_PER_SEQ))
+    if n >= groups:
         return None
     wgmap = torch.empty((groups, 4), dtype=torch.int32, device=seq_lens.device)
     wgstart = torch.empty(n + 1, dtype=torch.int32, device=seq_lens.device)
