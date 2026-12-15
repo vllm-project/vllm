@@ -383,6 +383,14 @@ mismatches with HTTP 400 before engine submission. Image grids must describe
 exactly one frame. Both frontends return HTTP 400 for a reserved `self` field
 in `kwargs_data` or `mm_metadata` for any model or modality.
 
+### Return the handoff from the encoder
+
+For tokenized prompts with unexpanded media markers, send `content_parts`
+and `return_prompt_features: true` to E's non-streaming Generate endpoint.
+Forward its `prompt_token_ids` as `token_ids`, layout-only `features`, and
+`ec_transfer_params` to P/PD.
+See [Token-level HTTP handoff](../../features/disagg_encoder.md#token-level-http-handoff).
+
 ### Payload shape
 
 #### Render response
