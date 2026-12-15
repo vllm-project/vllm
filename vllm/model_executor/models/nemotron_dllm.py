@@ -38,6 +38,7 @@ from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.utils.torch_version import is_torch_equal_or_newer
 from vllm.v1.outputs import LogprobsTensors
+from vllm.v1.worker.beam_logprobs import beam_logit_rows
 from vllm.v1.worker.gpu.attn_utils import build_attn_metadata
 from vllm.v1.worker.gpu.buffer_utils import UvaBackedTensor
 from vllm.v1.worker.gpu.input_batch import InputBatch
@@ -774,6 +775,7 @@ class MaskedDiffusionSampler:
         slots: torch.Tensor,
         keep: torch.Tensor,
         num_logprobs: int,
+        beam_mask: np.ndarray,
     ) -> None:
         """Stash the top-k of `slots` where `keep` (the step they converged).
 
@@ -783,7 +785,10 @@ class MaskedDiffusionSampler:
         assert self._topk_stash is not None
         n, CL, vocab = logits_3d.shape
         new = compute_topk_scores(
-            logits_3d.reshape(n * CL, vocab), num_logprobs, canvas_rows.reshape(-1)
+            logits_3d.reshape(n * CL, vocab),
+            num_logprobs,
+            canvas_rows.reshape(-1),
+            stable_rows=beam_logit_rows(np.repeat(beam_mask, CL), logits_3d.device),
         )
         masked_stash_write(self._topk_stash, slots, keep, new)
 
@@ -808,7 +813,12 @@ class MaskedDiffusionSampler:
         for i in wide_rows_np[converged_np[wide_rows_np]].tolist():
             k = int(valid_len_np[i])
             self._wide_logprobs[int(slots_np[i])] = compute_topk_scores(
-                logits_3d[i, :k], num_logprobs, canvas_rows[i, :k]
+                logits_3d[i, :k],
+                num_logprobs,
+                canvas_rows[i, :k],
+                stable_rows=slice(None)
+                if self.sampling_states.stable_logprob_topk[slots_np[i]]
+                else None,
             )
 
     def _canvas_rows(
@@ -1106,6 +1116,9 @@ class MaskedDiffusionSampler:
                     topk_slots,
                     keep,
                     num_logprobs,
+                    beam_mask=self.sampling_states.stable_logprob_topk[
+                        decode_slots_np[topk_rows_np]
+                    ],
                 )
             lp_rows_np = np.flatnonzero(dec_num_logprobs_np >= 0)
             if len(wide_rows_np) > 0:

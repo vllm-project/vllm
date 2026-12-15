@@ -10,6 +10,7 @@ import vllm.envs as envs
 from vllm.config import VllmConfig
 from vllm.config.model import PROCESSED_LOGPROBS_MODES, LogprobsMode
 from vllm.sampling_params import SamplingParams
+from vllm.v1.worker.beam_logprobs import beam_logit_rows
 from vllm.v1.worker.gpu.input_batch import InputBatch, get_num_sampled_and_rejected
 from vllm.v1.worker.gpu.metrics.logits import get_num_nans
 from vllm.v1.worker.gpu.sample.bad_words import BadWordsState
@@ -182,6 +183,11 @@ class Sampler:
                 expanded_idx_mapping=input_batch.expanded_idx_mapping,
                 max_per_req_token_ids=max_per_req_token_ids,
                 logits_mode=self.logprobs_mode in ("raw_logits", "processed_logits"),
+                stable_rows=beam_logit_rows(
+                    self.sampling_states.stable_logprob_topk[idx_mapping_np],
+                    logits.device,
+                    cu_num_logits_np if expanded_logits else None,
+                ),
             )
         else:
             logprobs_tensors = None

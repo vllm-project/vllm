@@ -18,6 +18,7 @@ from vllm.platforms import current_platform
 from vllm.sampling_params import SamplingParams
 from vllm.v1.outputs import LogprobsTensors, SamplingMaskLists
 from vllm.v1.watermarking.watermarker import RandomSampler, Watermarker
+from vllm.v1.worker.beam_logprobs import beam_logit_rows
 from vllm.v1.worker.cpu.gumbel import gumbel_sample
 from vllm.v1.worker.cpu.input_batch import InputBatch, get_num_sampled_and_rejected
 from vllm.v1.worker.cpu.logits_processors import (
@@ -313,6 +314,7 @@ class CPUSamplingStates:
         self.num_logprobs = np.empty(self.max_num_reqs, dtype=np.int32)
         # -1 means no logprobs are requested.
         self.num_logprobs.fill(NO_LOGPROBS)
+        self.stable_logprob_topk = np.zeros(max_num_reqs, dtype=bool)
 
     def add_request(self, req_idx: int, sampling_params: SamplingParams) -> bool:
         temperature = sampling_params.temperature
@@ -339,6 +341,7 @@ class CPUSamplingStates:
         elif num_logprobs == -1:
             num_logprobs = self.vocab_size
         self.num_logprobs[req_idx] = num_logprobs
+        self.stable_logprob_topk[req_idx] = sampling_params._stable_logprob_topk
 
         return temperature != 0.0 and (
             temperature != 1.0
@@ -650,6 +653,11 @@ class CPUSampler:
                 expanded_idx_mapping=input_batch.expanded_idx_mapping,
                 max_per_req_token_ids=max_per_req_token_ids,
                 logits_mode=self.logprobs_mode in ("raw_logits", "processed_logits"),
+                stable_rows=beam_logit_rows(
+                    self.sampling_states.stable_logprob_topk[idx_mapping_np],
+                    logits.device,
+                    cu_num_logits_np if expanded_logits else None,
+                ),
             )
         else:
             logprobs_tensors = None

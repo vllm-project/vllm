@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import MagicMock
 
+import numpy as np
 import pytest
 import torch
 
@@ -30,13 +31,14 @@ from vllm.entrypoints.generate.beam_search.utils import (
 )
 from vllm.exceptions import VLLMValidationError
 from vllm.inputs import EngineInput, TokensInput
-from vllm.logprobs import Logprob, SampleLogprobs
+from vllm.logprobs import FlatLogprobs, Logprob, SampleLogprobs
 from vllm.sampling_params import (
     MAX_LOGPROB_TOKEN_IDS,
     BeamSearchParams,
     StructuredOutputsParams,
 )
 from vllm.v1.structured_output.backend_types import StructuredOutputBackend
+from vllm.v1.worker.beam_logprobs import beam_logit_rows, topk_logprob_ids
 
 
 @pytest.fixture
@@ -175,6 +177,162 @@ async def test_online_beam_search_bounds_finished_histories(
         assert output.cumulative_logprob == -float(winning_length)
         assert output.finish_reason == "stop"
         assert output.stop_reason == eos
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("response_logprobs", [None, 5, -1])
+async def test_online_beam_search_response_logprobs(monkeypatch, response_logprobs):
+    serving = _AsyncServing()
+    client = _EngineClient()
+
+    async def generate(prompt, params, *args, **kwargs):
+        assert params.logprobs == (response_logprobs or 2)
+        result = await anext(client.generate(prompt, params))
+        # EOS ranks third. If admitted as a candidate on the first step,
+        # it would beat the best two-token continuation.
+        tokens = [11, 12, _Tokenizer.eos_token_id, 13, 14]
+        if params.logprobs != -1:
+            tokens = tokens[: params.logprobs]
+        result.outputs[0].token_ids = [tokens[0]]
+        result.outputs[0].logprobs = [
+            {
+                token: Logprob(logprob=-3.0 - rank, rank=rank)
+                for rank, token in enumerate(tokens, 1)
+            }
+        ]
+        yield result
+
+    monkeypatch.setattr(serving.engine_client, "generate", generate)
+    result = await anext(
+        serving.beam_search(
+            {"type": "token", "prompt_token_ids": [1]},
+            "beam-test",
+            BeamSearchParams(beam_width=1, max_tokens=2, length_penalty=0),
+            response_logprobs=response_logprobs,
+        )
+    )
+    output = result.outputs[0]
+    assert output.token_ids == [11, 11]
+    assert output.logprobs is not None
+    expected_count = 2 if response_logprobs is None else 5
+    assert [len(step) for step in output.logprobs] == [expected_count] * 2
+
+
+@pytest.mark.parametrize("tensor_offsets", [False, True], ids=["host", "device"])
+@pytest.mark.parametrize(
+    "device",
+    [
+        "cpu",
+        pytest.param(
+            "cuda",
+            marks=pytest.mark.skipif(
+                not torch.cuda.is_available(), reason="requires CUDA"
+            ),
+        ),
+    ],
+)
+def test_beam_logit_rows_for_expanded_requests(device, tensor_offsets):
+    device = torch.device(device)
+    starts = np.array([0, 2, 5, 7])
+    offsets = torch.as_tensor(starts, device=device) if tensor_offsets else starts
+    rows = beam_logit_rows(np.array([True, False, True]), device, offsets)
+    assert torch.arange(7, device=device)[rows].tolist() == [0, 5]
+
+
+def test_beam_topk_preserves_batch_invariant_order_for_other_rows():
+    # More tied tokens than fit in the top-k. Only the beam row needs
+    # a deterministic choice across the cutoff.
+    logits = torch.zeros(2, 8)
+    k = 3
+    ids = topk_logprob_ids(logits, k, slice(0, 1), batch_invariant=True)
+    assert ids[0].tolist() == list(range(k))
+    expected = logits[1].topk(k).indices.sort().values
+    assert torch.equal(ids[1], expected)
+
+
+@pytest.mark.asyncio
+async def test_wider_beam_logprobs_preserve_tied_candidates(monkeypatch):
+    serving = _AsyncServing()
+    client = _EngineClient()
+
+    widths = []
+    _peer_width = 0
+
+    async def generate(prompt, params, *args, **kwargs):
+        widths.append(params.logprobs)
+        result = await anext(client.generate(prompt, params))
+        # Mixed batches select at the maximum k then trim to each request.
+        batch_k = max(params.logprobs, _peer_width)
+        mask = [params._stable_logprob_topk]
+        if _peer_width:
+            mask.append(False)
+        scores = torch.zeros((len(mask), 8))
+        rows = beam_logit_rows(np.array(mask), scores.device)
+        ids = topk_logprob_ids(scores, batch_k, rows)
+        if _peer_width:
+            assert torch.equal(ids[1], scores[1].topk(batch_k).indices)
+        topk = ids[0, : params.logprobs].tolist()
+        row = {7: Logprob(-3.0, rank=8)}
+        row.update({t: Logprob(-2.0, rank=r) for r, t in enumerate(topk, 1)})
+        result.outputs[0].token_ids = [7]
+        logprobs = FlatLogprobs()
+        logprobs.append(row)
+        result.outputs[0].logprobs = logprobs
+        yield result
+
+    monkeypatch.setattr(serving.engine_client, "generate", generate)
+    monkeypatch.setattr(_Tokenizer, "eos_token_id", 4)
+    outcomes = []
+    for k, _peer_width in [(2, 0), (2, 5), (5, 0)]:
+        result = await anext(
+            serving.beam_search(
+                {"type": "token", "prompt_token_ids": [1]},
+                "beam-test",
+                BeamSearchParams(beam_width=1, max_tokens=2, length_penalty=0),
+                response_logprobs=k,
+            )
+        )
+        output = result.outputs[0]
+        outcomes.append((list(output.token_ids), output.finish_reason))
+        assert output.logprobs is not None
+        for token, row in zip(output.token_ids, output.logprobs, strict=True):
+            assert token in row
+            assert set(row) == set(range(k))
+    control, mixed, widened = outcomes
+    assert len(control[0]) == 2 and control[1] == "length"
+    assert mixed == widened == control
+    assert widths == [2, 2, 2, 2, 5, 5]
+
+
+@pytest.mark.asyncio
+async def test_chat_beam_returns_top_alternative(monkeypatch):
+    serving = _AsyncServing()
+    client = _EngineClient()
+
+    async def generate(prompt, params, *args, **kwargs):
+        result = await anext(client.generate(prompt, params))
+        result.outputs[0].logprobs = [
+            {10: Logprob(-0.1, rank=1), 11: Logprob(-2.0, rank=2)}
+        ]
+        yield result
+
+    monkeypatch.setattr(serving.engine_client, "generate", generate)
+    output = await anext(
+        serving.beam_search(
+            {"type": "token", "prompt_token_ids": [1]},
+            "beam-test",
+            BeamSearchParams(beam_width=2, max_tokens=1),
+            response_logprobs=1,
+        )
+    )
+    first, second = output.outputs
+    assert first.token_ids == [10]
+    assert second.token_ids == [11]
+    # Chat takes the first entry for top_logprobs=1 and looks up the emitted
+    # token separately. Both beams came from the same next-token distribution.
+    assert first.logprobs is not None and second.logprobs is not None
+    assert list(first.logprobs[0]) == [10]
+    assert list(second.logprobs[0]) == [10, 11]
 
 
 class _OfflineServing(BeamSearchOfflineMixin):
