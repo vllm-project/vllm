@@ -243,7 +243,12 @@ async def weight_checker(
     action: Annotated[Literal["checksum", "reset", "compare"], Body(embed=True)],
     baseline: Annotated[dict[str, str] | None, Body(embed=True)] = None,
 ) -> JSONResponse:
-    """Checksum, reset, or compare model weights against a baseline."""
+    """Checksum, reset, or compare model weights against a baseline.
+
+    ``action="reset"`` perturbs every parameter rather than zeroing it, so a
+    later weight update that omits a parameter, all-zero ones included, shows
+    up in ``compare``.
+    """
     client = engine_client(raw_request)
     if action == "reset":
         await client.collective_rpc("reset_weights")

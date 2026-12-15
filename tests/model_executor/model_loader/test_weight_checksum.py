@@ -13,6 +13,7 @@ from vllm.model_executor import parameter
 from vllm.model_executor.model_loader import weight_checksum
 from vllm.model_executor.model_loader.weight_checksum import (
     compute_tensor_digests,
+    randomize_weights,
     zero_weights,
 )
 from vllm.v1.worker import gpu_worker
@@ -50,6 +51,47 @@ def test_zero_weights_changes_every_parameter_and_no_buffer():
     after = compute_tensor_digests(model)
     assert all(before[name] != after[name] for name in before)
     assert model.k_scale.item() == 2.0
+
+
+def test_randomized_reset_moves_every_parameter_dtype_and_layout():
+    model = _Model()
+    model.fp16 = nn.Parameter(torch.ones(3, 2, dtype=torch.float16))
+    before = compute_tensor_digests(model)
+    randomize_weights(model)
+    after = compute_tensor_digests(model)
+    assert all(before[name] != after[name] for name in before)
+    # Loading never restores buffers, so reset must leave them alone.
+    assert model.k_scale.item() == 2.0
+
+
+def test_randomized_reset_leaves_memory_outside_a_strided_view_alone():
+    base = torch.arange(1.0, 7.0)
+    model = nn.Module()
+    model.strided = nn.Parameter(base[::2])
+    randomize_weights(model)
+    assert model.strided.data.tolist() != [1.0, 3.0, 5.0]
+    # The elements the view does not cover belong to someone else.
+    assert base[1].item() == 2.0
+    assert base[3].item() == 4.0
+    assert base[5].item() == 6.0
+
+
+def test_randomized_reset_catches_an_omitted_all_zero_parameter():
+    model = _Model()
+    zero_weights(model)
+    baseline = compute_tensor_digests(model)
+
+    # An update that skips linear.weight leaves a zeroed parameter looking
+    # untouched, which is the blind spot randomize_weights closes.
+    zero_weights(model)
+    with torch.no_grad():
+        model.linear.bias.add_(1.0)
+    assert compute_tensor_digests(model)["linear.weight"] == baseline["linear.weight"]
+
+    randomize_weights(model)
+    with torch.no_grad():
+        model.linear.bias.add_(1.0)
+    assert compute_tensor_digests(model)["linear.weight"] != baseline["linear.weight"]
 
 
 def test_shared_weight_partitions_are_hashed_and_reset(monkeypatch):
