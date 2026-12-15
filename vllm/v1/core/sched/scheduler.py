@@ -1175,19 +1175,24 @@ class Scheduler(SchedulerInterface):
                 # Otherwise it preempted itself, and `req_index` already points
                 # at the next request.
                 req_index += 1
+        # The running prefill chunks not scheduled yet in this step, in the
+        # order they take the budget.
         pending_chunks: deque[Request] = deque()
 
-        def schedule_prefill_chunks(before: Any = None) -> bool:
-            """Schedule the pending prefill chunks, up to the first one whose key
-            is past `before` if given. Returns False if they ran out of KV
-            blocks."""
+        def schedule_next_chunk() -> bool:
+            """Schedule the first pending prefill chunk. Returns False if it ran
+            out of KV blocks, which ends prefill scheduling for the step."""
+            request = pending_chunks.popleft()
+            # A chunk drops out of `prefills` when it is preempted.
+            if request in prefills and not schedule_prefill_chunk(request):
+                pending_chunks.clear()
+                return False
+            return True
+
+        def schedule_remaining_chunks() -> bool:
+            """Schedule the pending prefill chunks while the budget lasts."""
             while pending_chunks and token_budget > 0 and input_budget > draft_slots:
-                if before is not None and self.ordering.key(pending_chunks[0]) > before:
-                    break
-                request = pending_chunks.popleft()
-                # A chunk drops out of `prefills` when it is preempted.
-                if request in prefills and not schedule_prefill_chunk(request):
-                    pending_chunks.clear()
+                if not schedule_next_chunk():
                     return False
             return True
 
@@ -1200,7 +1205,7 @@ class Scheduler(SchedulerInterface):
                 prefill_scheduled = True
             else:
                 pending_chunks.extend(chunks)
-                schedule_prefill_chunks()
+                schedule_remaining_chunks()
 
         # Record the LoRAs of all running requests, including those not
         # scheduled in this step, which can join a later batch.
@@ -1313,22 +1318,21 @@ class Scheduler(SchedulerInterface):
                     skip_request(request_queue)
                     continue
 
-                # Requests holding KV blocks go ahead of the prefill chunks too.
+                # The next running prefill chunk goes first unless this request
+                # has the smaller key. Requests holding KV blocks go ahead of
+                # the chunks regardless.
                 if (
                     pending_chunks
                     and not loads_only
                     and request_queue is not self.kv_holding_waiting
+                    and self.ordering.key(pending_chunks[0])
+                    <= self.ordering.key(request)
                 ):
-                    num_pending = len(pending_chunks)
-                    if (
-                        not schedule_prefill_chunks(self.ordering.key(request))
-                        or preempted_reqs
-                    ):
+                    if not schedule_next_chunk() or preempted_reqs:
                         stopped_on_kv = True
                         break
-                    if len(pending_chunks) < num_pending:
-                        # The chunks took budget: see what is left for it.
-                        continue
+                    # The chunk took budget: see what is left for this request.
+                    continue
 
                 num_external_computed_tokens = 0
                 load_kv_async = False
@@ -1925,7 +1929,7 @@ class Scheduler(SchedulerInterface):
             if not defer_prefills:
                 _, num_waiting = self.get_request_counts()
                 self.prefill_capacity_bound = num_waiting > len(self.deferred_waiting)
-        if pending_chunks and (not schedule_prefill_chunks() or preempted_reqs):
+        if pending_chunks and (not schedule_remaining_chunks() or preempted_reqs):
             stopped_on_kv = True
         if not defer_prefills:
             self.prefill_kv_stopped = stopped_on_kv
