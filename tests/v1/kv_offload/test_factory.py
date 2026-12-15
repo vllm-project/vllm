@@ -5,6 +5,7 @@
 import logging
 import os
 import uuid
+from dataclasses import replace
 from typing import Any
 from unittest.mock import MagicMock
 
@@ -14,6 +15,7 @@ import torch
 from tests.v1.kv_offload.conftest import make_offloading_config
 from vllm.v1.kv_offload.base import (
     CanonicalKVCaches,
+    OffloadingGaugeMetadata,
     OffloadingHistogramMetadata,
     OffloadingManager,
     OffloadingSpec,
@@ -23,11 +25,37 @@ from vllm.v1.kv_offload.config import (
     OffloadingGroupConfig,
 )
 from vllm.v1.kv_offload.cpu.common import CPUOffloadingInfo
+from vllm.v1.kv_offload.cpu.platforms.base import RuntimeCapabilities
 from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
 from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec
 from vllm.v1.kv_offload.factory import OffloadingSpecFactory
-from vllm.v1.kv_offload.tiering.manager import CPUPrimaryTierOffloadingManager
+from vllm.v1.kv_offload.tiering.manager import (
+    CPUPrimaryTierOffloadingManager,
+    TieringOffloadingManager,
+)
 from vllm.v1.kv_offload.tiering.spec import TieringOffloadingSpec
+
+
+def _install_runtime(
+    monkeypatch,
+    *,
+    shared_region: bool,
+    cpu_offload: bool = True,
+    async_init: bool = False,
+):
+    """Install a fake platform runtime with the requested capabilities."""
+    import vllm.v1.kv_offload.cpu.spec as cpu_spec
+    import vllm.v1.kv_offload.tiering.spec as tiering_spec
+
+    runtime = MagicMock()
+    runtime.capabilities = RuntimeCapabilities(
+        cpu_offload=cpu_offload,
+        shared_region=shared_region,
+        async_init=async_init,
+    )
+    monkeypatch.setattr(cpu_spec, "get_device_runtime", lambda: runtime)
+    monkeypatch.setattr(tiering_spec, "get_device_runtime", lambda: runtime)
+    return runtime
 
 
 @pytest.fixture(autouse=True)
@@ -87,6 +115,33 @@ def test_create_cpu_offloading_spec():
     spec = _create_spec()
     assert isinstance(spec, CPUOffloadingSpec)
     assert spec.num_chunks > 0
+
+
+@pytest.mark.parametrize(
+    "spec_name, extra_config",
+    [
+        ("CPUOffloadingSpec", {}),
+        (
+            "SingleArgExternalOffloadingSpec",
+            {"spec_module_path": "tests.v1.kv_offload.test_factory"},
+        ),
+    ],
+)
+def test_spec_rejects_canonical_layout_by_default(spec_name, extra_config):
+    """Specs that don't apply the canonical mapping, including custom ones,
+    would store local pages under canonical names; fail at startup."""
+    with pytest.raises(
+        ValueError, match=f"canonical_layout is not supported by {spec_name}"
+    ):
+        _create_spec(
+            spec_name=spec_name, canonical_layout=True, extra_config=extra_config
+        )
+
+
+def test_tiering_spec_accepts_canonical_layout():
+    spec = _create_spec(spec_name="TieringOffloadingSpec", canonical_layout=True)
+    assert isinstance(spec, TieringOffloadingSpec)
+    assert spec.config.canonical_layout
 
 
 @pytest.mark.parametrize("shared_region", [False, True])
@@ -180,12 +235,7 @@ def test_cpu_config_info_capacity_dedups_a_replicated_layout(
     monkeypatch, local_world_size, chunks
 ):
     """One page-aligned copy per host counts against the engine's budget."""
-    import vllm.v1.kv_offload.cpu.spec as cpu_spec_module
-
-    monkeypatch.setattr(cpu_spec_module.current_platform, "is_cuda_alike", lambda: True)
-    # Pin the ROCm answer too: on a ROCm runner the shared-region path is off,
-    # and the dedup under test never engages.
-    monkeypatch.setattr(cpu_spec_module.current_platform, "is_rocm", lambda: False)
+    _install_runtime(monkeypatch, shared_region=True)
     alignment = SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT
     tokens_per_block = 8
     spec = _create_spec(
@@ -340,6 +390,25 @@ def test_tiering_spec_passes_the_cpu_facts_to_the_primary_tier():
         manager.shutdown()
 
 
+@pytest.mark.skip_global_cleanup
+@pytest.mark.skipif(not os.path.isdir("/dev/shm"), reason="requires /dev/shm")
+def test_tiering_spec_forwards_cpu_manager_params_to_the_primary_tier():
+    """A CPU manager parameter in extra_config reaches the tiering primary tier."""
+    spec = _create_spec(
+        spec_name="TieringOffloadingSpec",
+        engine_id=f"test-tiering-{uuid.uuid4().hex}",
+        blocks_per_chunk=2,
+        max_model_len=1024,
+        extra_config={"max_tracker_size": 17},
+    )
+    manager = spec.get_manager()
+    assert isinstance(manager, TieringOffloadingManager)
+    try:
+        assert manager.primary_tier.max_tracker_size == 17
+    finally:
+        manager.shutdown()
+
+
 def test_tiering_spec_aligns_row_size():
     alignment = SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT
     spec = _create_spec(
@@ -399,12 +468,20 @@ def test_tiering_spec_create_worker_uses_single_slot_for_replicated_layout(monke
         region_calls.append(kwargs)
         return region
 
+    endpoint = MagicMock()
+    endpoint_calls: list[dict[str, Any]] = []
+
     def fake_worker_ctor(**kwargs):
         worker_calls.append(kwargs)
         return MagicMock()
 
+    def fake_endpoint_ctor(**kwargs):
+        endpoint_calls.append(kwargs)
+        return endpoint
+
     monkeypatch.setattr(tiering_spec_module, "SharedOffloadRegion", fake_region_ctor)
     monkeypatch.setattr(tiering_spec_module, "CPUOffloadingWorker", fake_worker_ctor)
+    monkeypatch.setattr(tiering_spec_module, "LocalCPUEndpoint", fake_endpoint_ctor)
     monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 5)
 
     kv_caches = MagicMock()
@@ -414,20 +491,31 @@ def test_tiering_spec_create_worker_uses_single_slot_for_replicated_layout(monke
     # Workers share the slot, so each pre-faults only its share of the region.
     assert region_calls[0]["populate_shard"] == (1, 2)
     assert region_calls[0]["kv_bytes_per_chunk"] == worker_kv_bytes_per_block
-    assert worker_calls[0]["kv_caches"] is kv_caches
-    assert worker_calls[0]["mmap_region"] is region
+    assert endpoint_calls[0]["mmap_region"] is region
+    assert worker_calls[0]["endpoint"] is endpoint
 
 
-def test_tiering_spec_create_worker_uses_worker_rank_for_sharded_layout(monkeypatch):
+@pytest.mark.parametrize(
+    "rank,replicas,expected_slot",
+    [(1, 1, 1), (3, 4, 0), (3, 2, 1)],
+    ids=["sharded", "fully-replicated", "partially-replicated"],
+)
+def test_tiering_spec_create_worker_uses_correct_population_slot(
+    monkeypatch, rank, replicas, expected_slot
+):
     import vllm.v1.kv_offload.tiering.spec as tiering_spec_module
 
-    spec = _create_spec(
-        spec_name="TieringOffloadingSpec",
-        worker_kv_bytes_per_block=4096,
-        rank=1,
-        world_size=4,
+    config = replace(
+        make_offloading_config(
+            spec_name="TieringOffloadingSpec",
+            worker_kv_bytes_per_block=32768,
+            rank=rank,
+            world_size=4,
+        ),
+        canonical_layout=replicas > 1,
+        canonical_kv_replicas=replicas,
     )
-    assert isinstance(spec, TieringOffloadingSpec)
+    spec = TieringOffloadingSpec(config)
 
     region_calls: list[dict[str, Any]] = []
 
@@ -437,6 +525,7 @@ def test_tiering_spec_create_worker_uses_worker_rank_for_sharded_layout(monkeypa
 
     monkeypatch.setattr(tiering_spec_module, "SharedOffloadRegion", fake_region_ctor)
     monkeypatch.setattr(tiering_spec_module, "CPUOffloadingWorker", MagicMock())
+    monkeypatch.setattr(tiering_spec_module, "LocalCPUEndpoint", MagicMock())
     monkeypatch.setattr(
         torch.accelerator,
         "current_device_index",
@@ -445,7 +534,9 @@ def test_tiering_spec_create_worker_uses_worker_rank_for_sharded_layout(monkeypa
 
     spec.create_worker(MagicMock())
 
-    assert region_calls[0]["rank"] == 1
+    args = region_calls[0]
+    assert args["rank"] == expected_slot
+    assert (args["rank"] + 1) * args["cpu_page_size"] <= args["kv_bytes_per_chunk"]
     assert region_calls[0]["populate_shard"] is None
 
 
@@ -497,19 +588,16 @@ def test_tiering_spec_warns_when_secondary_tiers_are_topology_bound(
 
 
 @pytest.mark.parametrize(
-    ("cuda", "xpu", "expected"),
-    [(True, False, True), (False, True, True), (False, False, False)],
-    ids=["cuda", "xpu", "other"],
+    ("supported", "expected"),
+    [(True, True), (False, False)],
+    ids=["supported", "other"],
 )
 def test_cpu_spec_async_init_platform_gate(
-    monkeypatch, cuda: bool, xpu: bool, expected: bool
+    monkeypatch, supported: bool, expected: bool
 ):
-    # async_init is honored on CUDA and XPU, and falls back to a synchronous
-    # setup elsewhere.
-    import vllm.v1.kv_offload.cpu.spec as cpu_spec_module
-
-    monkeypatch.setattr(cpu_spec_module.current_platform, "is_cuda", lambda: cuda)
-    monkeypatch.setattr(cpu_spec_module.current_platform, "is_xpu", lambda: xpu)
+    # async_init is honored where the platform runtime supports it (CUDA, XPU),
+    # and falls back to a synchronous setup elsewhere.
+    _install_runtime(monkeypatch, shared_region=True, async_init=supported)
     spec = _create_spec(extra_config={"async_init": True})
 
     assert isinstance(spec, CPUOffloadingSpec)
@@ -520,10 +608,8 @@ def test_cpu_spec_async_init_platform_gate(
 def test_cpu_spec_replicated_sizing_on_shared_region(monkeypatch, world_size: int):
     # On CUDA the default spec honors
     # replicated layout: a single MLA copy (num_copies=1), matching tiering.
-    import vllm.v1.kv_offload.cpu.spec as cpu_spec_module
 
-    monkeypatch.setattr(cpu_spec_module.current_platform, "is_cuda_alike", lambda: True)
-    monkeypatch.setattr(cpu_spec_module.current_platform, "is_rocm", lambda: False)
+    _install_runtime(monkeypatch, shared_region=True)
     worker_kv_bytes_per_block = SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT
     spec = _create_spec(
         cpu_bytes_to_use=worker_kv_bytes_per_block * 8,
@@ -539,20 +625,16 @@ def test_cpu_spec_replicated_sizing_on_shared_region(monkeypatch, world_size: in
     assert spec.num_chunks == 8
 
 
-@pytest.mark.parametrize("rocm", [False, True], ids=["non-cuda-alike", "rocm"])
 @pytest.mark.parametrize("world_size", [2, 4, 8])
 def test_cpu_spec_replicated_disabled_without_shared_region(
-    monkeypatch, world_size: int, rocm: bool
+    monkeypatch, world_size: int
 ):
     # Data-loss guard: platforms without shared regions keep a private pinned
     # tensor (no shared medium), so replicated layout MUST stay off. Otherwise
     # the rank-0 writer gate would ack rank>0 stores without writing, leaving
     # those private buffers empty and corrupting subsequent loads.
-    import vllm.v1.kv_offload.cpu.spec as cpu_spec_module
 
-    monkeypatch.setattr(cpu_spec_module.current_platform, "is_xpu", lambda: False)
-    monkeypatch.setattr(cpu_spec_module.current_platform, "is_cuda_alike", lambda: rocm)
-    monkeypatch.setattr(cpu_spec_module.current_platform, "is_rocm", lambda: rocm)
+    _install_runtime(monkeypatch, shared_region=False)
     worker_kv_bytes_per_block = SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT
     spec = _create_spec(
         cpu_bytes_to_use=worker_kv_bytes_per_block * world_size * 2,
@@ -583,13 +665,8 @@ def test_cpu_spec_replicated_layout_truth_matrix(
 ):
     # replicated_layout is enabled iff the config gate passes AND the deployment
     # actually allocates on the shared region.
-    import vllm.v1.kv_offload.cpu.spec as cpu_spec_module
 
-    monkeypatch.setattr(cpu_spec_module.current_platform, "is_xpu", lambda: False)
-    monkeypatch.setattr(
-        cpu_spec_module.current_platform, "is_cuda_alike", lambda: cuda_alike
-    )
-    monkeypatch.setattr(cpu_spec_module.current_platform, "is_rocm", lambda: rocm)
+    _install_runtime(monkeypatch, shared_region=cuda_alike and not rocm)
     worker_kv_bytes_per_block = SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT
     spec = _create_spec(
         cpu_bytes_to_use=worker_kv_bytes_per_block * 8,
@@ -605,6 +682,7 @@ def test_cpu_spec_replicated_layout_truth_matrix(
 def test_cpu_spec_create_worker_uses_mmap_on_cuda(monkeypatch):
     import vllm.v1.kv_offload.cpu.spec as cpu_spec_module
 
+    _install_runtime(monkeypatch, shared_region=True)
     worker_kv_bytes_per_block = SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT
     spec = _create_spec(
         cpu_bytes_to_use=worker_kv_bytes_per_block * 8,
@@ -621,14 +699,20 @@ def test_cpu_spec_create_worker_uses_mmap_on_cuda(monkeypatch):
         region_calls.append(kwargs)
         return region
 
+    endpoint = MagicMock()
+    endpoint_calls: list[dict[str, Any]] = []
+
     def fake_worker_ctor(**kwargs):
         worker_calls.append(kwargs)
         return MagicMock()
 
-    monkeypatch.setattr(cpu_spec_module.current_platform, "is_cuda_alike", lambda: True)
-    monkeypatch.setattr(cpu_spec_module.current_platform, "is_rocm", lambda: False)
+    def fake_endpoint_ctor(**kwargs):
+        endpoint_calls.append(kwargs)
+        return endpoint
+
     monkeypatch.setattr(cpu_spec_module, "SharedOffloadRegion", fake_region_ctor)
     monkeypatch.setattr(cpu_spec_module, "CPUOffloadingWorker", fake_worker_ctor)
+    monkeypatch.setattr(cpu_spec_module, "LocalCPUEndpoint", fake_endpoint_ctor)
     monkeypatch.setattr(cpu_spec_module, "check_shm_free_space", MagicMock())
     monkeypatch.setattr(cpu_spec_module, "_all_workers_barrier", MagicMock())
     monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 5)
@@ -640,16 +724,14 @@ def test_cpu_spec_create_worker_uses_mmap_on_cuda(monkeypatch):
     assert region_calls[0]["engine_id"] == "test-engine_0"
     assert region_calls[0]["rank"] == 0
     assert region_calls[0]["kv_bytes_per_chunk"] == worker_kv_bytes_per_block
-    assert worker_calls[0]["kv_caches"] is kv_caches
-    assert worker_calls[0]["mmap_region"] is region
+    assert endpoint_calls[0]["mmap_region"] is region
+    assert worker_calls[0]["endpoint"] is endpoint
 
 
-@pytest.mark.parametrize("rocm", [False, True], ids=["non-cuda-alike", "rocm"])
-def test_cpu_spec_create_worker_uses_tensor_path_without_shared_region(
-    monkeypatch, rocm
-):
+def test_cpu_spec_create_worker_uses_tensor_path_without_shared_region(monkeypatch):
     import vllm.v1.kv_offload.cpu.spec as cpu_spec_module
 
+    _install_runtime(monkeypatch, shared_region=False)
     spec = _create_spec(worker_kv_bytes_per_block=4096, world_size=4)
     assert isinstance(spec, CPUOffloadingSpec)
 
@@ -660,21 +742,27 @@ def test_cpu_spec_create_worker_uses_tensor_path_without_shared_region(
         region_calls.append(kwargs)
         return MagicMock()
 
+    endpoint = MagicMock()
+    endpoint_calls: list[dict[str, Any]] = []
+
     def fake_worker_ctor(**kwargs):
         worker_calls.append(kwargs)
         return MagicMock()
 
-    monkeypatch.setattr(cpu_spec_module.current_platform, "is_xpu", lambda: False)
-    monkeypatch.setattr(cpu_spec_module.current_platform, "is_cuda_alike", lambda: rocm)
-    monkeypatch.setattr(cpu_spec_module.current_platform, "is_rocm", lambda: rocm)
+    def fake_endpoint_ctor(**kwargs):
+        endpoint_calls.append(kwargs)
+        return endpoint
+
     monkeypatch.setattr(cpu_spec_module, "SharedOffloadRegion", fake_region_ctor)
     monkeypatch.setattr(cpu_spec_module, "CPUOffloadingWorker", fake_worker_ctor)
+    monkeypatch.setattr(cpu_spec_module, "LocalCPUEndpoint", fake_endpoint_ctor)
 
     spec.create_worker(MagicMock())
 
     # ROCm and non-CUDA-alike platforms use the per-rank pinned-tensor path.
     assert region_calls == []
-    assert worker_calls[0]["mmap_region"] is None
+    assert endpoint_calls[0]["mmap_region"] is None
+    assert worker_calls[0]["endpoint"] is endpoint
 
 
 def test_cpu_spec_create_worker_skips_mmap_for_empty_cache(monkeypatch):
@@ -682,6 +770,7 @@ def test_cpu_spec_create_worker_skips_mmap_for_empty_cache(monkeypatch):
 
     # worker_kv_bytes_per_block=0 yields num_chunks=0; a zero-byte region cannot
     # be mmap'd, so even on CUDA this must fall back to the tensor path.
+    _install_runtime(monkeypatch, shared_region=True)
     spec = _create_spec(worker_kv_bytes_per_block=0, world_size=4)
     assert isinstance(spec, CPUOffloadingSpec)
     assert spec.num_chunks == 0
@@ -689,8 +778,13 @@ def test_cpu_spec_create_worker_skips_mmap_for_empty_cache(monkeypatch):
     region_calls: list[dict[str, Any]] = []
     worker_calls: list[dict[str, Any]] = []
 
-    monkeypatch.setattr(cpu_spec_module.current_platform, "is_cuda_alike", lambda: True)
-    monkeypatch.setattr(cpu_spec_module.current_platform, "is_rocm", lambda: False)
+    endpoint = MagicMock()
+    endpoint_calls: list[dict[str, Any]] = []
+
+    def fake_endpoint_ctor(**kwargs):
+        endpoint_calls.append(kwargs)
+        return endpoint
+
     monkeypatch.setattr(
         cpu_spec_module,
         "SharedOffloadRegion",
@@ -701,11 +795,13 @@ def test_cpu_spec_create_worker_skips_mmap_for_empty_cache(monkeypatch):
         "CPUOffloadingWorker",
         lambda **kwargs: worker_calls.append(kwargs),
     )
+    monkeypatch.setattr(cpu_spec_module, "LocalCPUEndpoint", fake_endpoint_ctor)
 
     spec.create_worker(MagicMock())
 
     assert region_calls == []
-    assert worker_calls[0]["mmap_region"] is None
+    assert endpoint_calls[0]["mmap_region"] is None
+    assert worker_calls[0]["endpoint"] is endpoint
 
 
 @pytest.mark.parametrize(
@@ -742,8 +838,7 @@ def test_cpu_spec_create_worker_region_assignment(
 ):
     import vllm.v1.kv_offload.cpu.spec as cpu_spec_module
 
-    monkeypatch.setattr(cpu_spec_module.current_platform, "is_cuda_alike", lambda: True)
-    monkeypatch.setattr(cpu_spec_module.current_platform, "is_rocm", lambda: False)
+    _install_runtime(monkeypatch, shared_region=True)
     worker_kv_bytes_per_block = SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT
     spec = _create_spec(
         cpu_bytes_to_use=worker_kv_bytes_per_block * 8,
@@ -765,6 +860,7 @@ def test_cpu_spec_create_worker_region_assignment(
 
     monkeypatch.setattr(cpu_spec_module, "SharedOffloadRegion", fake_region_ctor)
     monkeypatch.setattr(cpu_spec_module, "CPUOffloadingWorker", MagicMock())
+    monkeypatch.setattr(cpu_spec_module, "LocalCPUEndpoint", MagicMock())
     monkeypatch.setattr(cpu_spec_module, "check_shm_free_space", memory_check)
     monkeypatch.setattr(cpu_spec_module, "_all_workers_barrier", barrier)
     monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: device_index)
@@ -858,6 +954,28 @@ def test_cpu_spec_missing_cpu_bytes_to_use_raises():
         _create_spec(cpu_bytes_to_use=None)
 
 
+@pytest.mark.parametrize("blocks_per_chunk", [1, 4])
+def test_cpu_spec_default_num_blocks_sizes_without_cpu_bytes(blocks_per_chunk):
+    spec = _create_spec(
+        cpu_bytes_to_use=None,
+        default_num_blocks=37,
+        blocks_per_chunk=blocks_per_chunk,
+        world_size=4,
+    )
+
+    assert isinstance(spec, CPUOffloadingSpec)
+    assert spec.num_chunks == -(-37 // blocks_per_chunk)
+
+
+def test_cpu_spec_cpu_bytes_to_use_overrides_default_num_blocks():
+    spec = _create_spec(cpu_bytes_to_use=65536, default_num_blocks=1)
+    baseline = _create_spec(cpu_bytes_to_use=65536)
+
+    assert isinstance(spec, CPUOffloadingSpec)
+    assert isinstance(baseline, CPUOffloadingSpec)
+    assert spec.num_chunks == baseline.num_chunks
+
+
 def test_duplicate_registration_raises():
     with pytest.raises(ValueError, match="is already registered"):
         OffloadingSpecFactory.register_spec(
@@ -908,6 +1026,21 @@ def test_build_metric_definitions_returns_counter_at_threshold():
     assert CPUOffloadingMetrics.STORES_SKIPPED in metrics
 
 
+def test_build_metric_definitions_retention_gauges():
+    from vllm.v1.kv_offload.cpu.common import CPUOffloadingMetrics
+
+    spec_cls = OffloadingSpecFactory.get_spec_cls({"spec_name": "CPUOffloadingSpec"})
+    metrics = spec_cls.build_metric_definitions({})
+
+    for name in (
+        CPUOffloadingMetrics.CPU_CACHE_RETAINED_PERC,
+        CPUOffloadingMetrics.CPU_CACHE_RESIDENT_PERC,
+    ):
+        metadata = metrics[name]
+        assert isinstance(metadata, OffloadingGaugeMetadata)
+        assert metadata.documentation
+
+
 @pytest.mark.parametrize(
     ("secondary_tiers", "spanning_group", "rejected"),
     [
@@ -950,8 +1083,10 @@ def test_tiering_spec_rejects_secondary_tiers_across_nodes(
     monkeypatch.setattr(parallel_state, "in_the_same_node_as", same_node_as)
     region_ctor = MagicMock()
     worker_ctor = MagicMock()
+    endpoint_ctor = MagicMock()
     monkeypatch.setattr(tiering_spec_module, "SharedOffloadRegion", region_ctor)
     monkeypatch.setattr(tiering_spec_module, "CPUOffloadingWorker", worker_ctor)
+    monkeypatch.setattr(tiering_spec_module, "LocalCPUEndpoint", endpoint_ctor)
 
     if rejected:
         with pytest.raises(NotImplementedError, match="span several nodes"):
@@ -959,10 +1094,12 @@ def test_tiering_spec_rejects_secondary_tiers_across_nodes(
         # Rejected before any CPU memory is allocated.
         region_ctor.assert_not_called()
         worker_ctor.assert_not_called()
+        endpoint_ctor.assert_not_called()
     else:
         spec.create_worker(MagicMock())
         region_ctor.assert_called_once()
         worker_ctor.assert_called_once()
+        endpoint_ctor.assert_called_once()
     # Without secondary tiers each node's region serves its own workers. With
     # them every group is queried, even after one spans nodes, since each
     # query is a collective that the group's other ranks also join.
