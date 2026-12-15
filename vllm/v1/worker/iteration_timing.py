@@ -117,6 +117,10 @@ class EPWaitExchange:
 
     The wait is a lower bound: the times are summed over the sampled layers
     before the subtraction, so waits in different layers can cancel.
+
+    With `records_max_wait`, set on one rank, the rank also records the
+    longest wait of any rank in the iteration (the slowest rank's time minus
+    the fastest's), so a wait that several ranks shared counts once.
     """
 
     # Iterations shared per sync. More than the one a step finishes, so a
@@ -128,7 +132,8 @@ class EPWaitExchange:
     # Sync numbers wrap so they fit the all-reduce's int32 rows.
     _SYNC_MASK = 2**31 - 1
 
-    def __init__(self) -> None:
+    def __init__(self, records_max_wait: bool = False) -> None:
+        self.records_max_wait = records_max_wait
         self.num_syncs = 0
         self._unshared: deque[tuple[int, SchedulerIterationDetails]] = deque()
         self._finished: list[SchedulerIterationDetails] = []
@@ -162,11 +167,15 @@ class EPWaitExchange:
         syncs, dispatch, combine = rows.view(3, self.SLOTS, -1)
         min_dispatch_us: dict[int, int] = {}
         min_combine_us: dict[int, int] = {}
+        max_dispatch_us: dict[int, int] = {}
+        max_combine_us: dict[int, int] = {}
         for slot in range(self.SLOTS):
             dp_sync = int(syncs[slot, 0])
             if dp_sync >= 0 and bool(torch.all(syncs[slot] == dp_sync)):
                 min_dispatch_us[dp_sync] = int(dispatch[slot].min())
                 min_combine_us[dp_sync] = int(combine[slot].min())
+                max_dispatch_us[dp_sync] = int(dispatch[slot].max())
+                max_combine_us[dp_sync] = int(combine[slot].max())
         # An iteration older than another rank's oldest can no longer match:
         # that rank dropped it, so it goes out without a wait.
         newest_oldest = int(syncs[0].max())
@@ -183,6 +192,13 @@ class EPWaitExchange:
                 record.ep_combine_wait_ms = (
                     combine_us - min_combine_us[dp_sync]
                 ) / 1000
+                if self.records_max_wait:
+                    record.ep_dispatch_max_wait_ms = (
+                        max_dispatch_us[dp_sync] - min_dispatch_us[dp_sync]
+                    ) / 1000
+                    record.ep_combine_max_wait_ms = (
+                        max_combine_us[dp_sync] - min_combine_us[dp_sync]
+                    ) / 1000
             elif dp_sync >= newest_oldest:
                 break
             self._finished.append(record)

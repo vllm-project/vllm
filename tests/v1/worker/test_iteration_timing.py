@@ -384,6 +384,17 @@ def test_ep_wait_is_the_time_above_the_fastest_rank():
     assert [waits(r) for r in ranks] == [[(7.0, 0.5)], [(0.0, 3.5)], [(1.0, 0.0)]]
 
 
+def test_ep_max_wait_counts_a_shared_wait_once():
+    ranks = [EPWaitExchange(records_max_wait=rank == 0) for rank in range(3)]
+    for exchange, times in zip(ranks, [(4.0, 2.0), (4.0, 5.0), (1.0, 1.5)]):
+        exchange.add(1, ep_record(*times))
+    dp_sync(ranks)
+    (record,) = ranks[0].take_finished()
+    # Ranks 0 and 1 both waited 3 ms in dispatch for rank 2.
+    assert (record.ep_dispatch_max_wait_ms, record.ep_combine_max_wait_ms) == (3.0, 3.5)
+    assert ranks[1].take_finished()[0].ep_dispatch_max_wait_ms is None
+
+
 def test_ep_wait_waits_for_every_rank_to_finish_the_iteration():
     ranks = [EPWaitExchange() for _ in range(2)]
     ranks[0].add(1, ep_record(2.0, 1.0))

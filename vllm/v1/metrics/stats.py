@@ -215,6 +215,9 @@ class SchedulerIterationDetails:
     # data parallelism. See EPWaitExchange in vllm/v1/worker/iteration_timing.py.
     ep_dispatch_wait_ms: float | None = None
     ep_combine_wait_ms: float | None = None
+    # The longest of those waits over all DP ranks; set on DP rank 0 only.
+    ep_dispatch_max_wait_ms: float | None = None
+    ep_combine_max_wait_ms: float | None = None
     num_encoder_inputs: int = 0
     num_encoder_output_tokens: int = 0
     is_dummy: bool = False

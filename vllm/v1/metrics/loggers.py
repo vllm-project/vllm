@@ -215,6 +215,11 @@ class LoggingStatLogger(StatLoggerBase):
                 f", EP dispatch wait: {details.ep_dispatch_wait_ms:.2f} ms"
                 f", EP combine wait: {details.ep_combine_wait_ms:.2f} ms"
             )
+        if details.ep_dispatch_max_wait_ms is not None:
+            elapsed_msg += (
+                f", EP max dispatch wait: {details.ep_dispatch_max_wait_ms:.2f} ms"
+                f", EP max combine wait: {details.ep_combine_max_wait_ms:.2f} ms"
+            )
 
         logger.info(
             "%sIteration(%d): %d context requests, %d context tokens, "
@@ -993,6 +998,27 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
         self.histogram_ep_combine_wait = create_metric_per_engine(
             histogram_ep_combine_wait, per_engine_labelvalues
         )
+        # Recorded by DP rank 0 only, so a wait several ranks shared counts once.
+        histogram_ep_dispatch_max_wait = self._histogram_cls(
+            name="vllm:ep_dispatch_max_wait_seconds",
+            documentation="Histogram of the longest time per iteration any DP "
+            "rank waited in EP dispatch for the slowest rank, in seconds.",
+            buckets=ep_wait_buckets,
+            labelnames=labelnames,
+        )
+        self.histogram_ep_dispatch_max_wait = create_metric_per_engine(
+            histogram_ep_dispatch_max_wait, per_engine_labelvalues
+        )
+        histogram_ep_combine_max_wait = self._histogram_cls(
+            name="vllm:ep_combine_max_wait_seconds",
+            documentation="Histogram of the longest time per iteration any DP "
+            "rank waited in EP combine for the slowest rank, in seconds.",
+            buckets=ep_wait_buckets,
+            labelnames=labelnames,
+        )
+        self.histogram_ep_combine_max_wait = create_metric_per_engine(
+            histogram_ep_combine_max_wait, per_engine_labelvalues
+        )
 
         histogram_request_time_per_output_token = self._histogram_cls(
             name="vllm:request_time_per_output_token_seconds",
@@ -1222,6 +1248,14 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
                 if record.ep_combine_wait_ms is not None:
                     self.histogram_ep_combine_wait[engine_idx].observe(
                         record.ep_combine_wait_ms / 1000
+                    )
+                if record.ep_dispatch_max_wait_ms is not None:
+                    self.histogram_ep_dispatch_max_wait[engine_idx].observe(
+                        record.ep_dispatch_max_wait_ms / 1000
+                    )
+                if record.ep_combine_max_wait_ms is not None:
+                    self.histogram_ep_combine_max_wait[engine_idx].observe(
+                        record.ep_combine_max_wait_ms / 1000
                     )
 
             self.counter_prefix_cache_queries[engine_idx].inc(
