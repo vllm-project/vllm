@@ -51,8 +51,12 @@ requires_primts_nvfp4 = pytest.mark.skipif(
     reason="PrimTS NVFP4 requires SM100, SM103, or SM107",
 )
 requires_triton_nvfp4 = pytest.mark.skipif(
+    not current_platform.has_device_capability(110),
+    reason="QSA uses the Triton NVFP4 kernel on SM11x-12x only",
+)
+requires_triton_nvfp4_kernel = pytest.mark.skipif(
     not current_platform.has_device_capability(90),
-    reason="QSA uses the Triton NVFP4 kernel on SM11x-12x and for HiSparse on SM90+",
+    reason="The Triton NVFP4 kernel serves HiSparse on SM90+",
 )
 
 
@@ -710,7 +714,7 @@ def test_qsa_nvfp4_readers_match_reference_and_graph(is_prefill, nvfp4_reader_in
 
 
 @requires_qsa_kernels
-@requires_triton_nvfp4
+@requires_triton_nvfp4_kernel
 @pytest.mark.parametrize("num_rows", [1, 8, 64, 256])
 def test_qsa_nvfp4_triton_correctness(num_rows):
     """The Triton NVFP4 kernel matches dense attention over the dequantized
@@ -2598,7 +2602,7 @@ def test_qsa_attention_consumes_hisparse_physical_indices(fp8: bool) -> None:
 
 
 @requires_qsa_kernels
-@requires_triton_nvfp4
+@requires_triton_nvfp4_kernel
 def test_qsa_nvfp4_triton_consumes_hisparse_physical_indices() -> None:
     """Resolved HiSparse rows into an NVFP4 cache with padded pages bypass the
     logical block table and read only each row's valid count."""
