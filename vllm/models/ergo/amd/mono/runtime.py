@@ -66,6 +66,31 @@ def _attend_cached(attn, q, k, v):
         attn.kv_sharing_target_layer_name = saved
 
 
+def _device_refusals() -> list[str]:
+    """The GPU and FlyDSL: the launch keeps one CTA resident on every compute
+    unit, so a partitioned GPU (fewer compute units) cannot run it."""
+    import importlib.util
+
+    from .common.arch import GFX950_BLOCKS
+
+    reasons = []
+    if importlib.util.find_spec("flydsl") is None:
+        reasons.append("needs FlyDSL")
+    if torch.cuda.is_available():
+        props = torch.cuda.get_device_properties(
+            torch.accelerator.current_device_index()
+        )
+        arch = props.gcnArchName.split(":")[0]
+        if arch == "gfx950" and props.multi_processor_count < GFX950_BLOCKS:
+            reasons.append(
+                f"needs all {GFX950_BLOCKS} compute units of the gfx950 "
+                f"(the device has {props.multi_processor_count}: partitioned?)"
+            )
+        elif arch != "gfx950" and not arch.startswith("gfx125"):
+            reasons.append(f"needs gfx950 or gfx1250 (the device is {arch})")
+    return reasons
+
+
 def config_refusals(vllm_config) -> list[str]:
     from vllm.platforms import current_platform
 
@@ -76,12 +101,16 @@ def config_refusals(vllm_config) -> list[str]:
     reasons = []
     if not current_platform.is_rocm():
         reasons.append("needs ROCm")
+    else:
+        reasons += _device_refusals()
     if pc.tensor_parallel_size not in L.SUPPORTED_TPS or not pc.enable_expert_parallel:
         reasons.append(f"needs TP in {L.SUPPORTED_TPS} with expert parallelism")
     if pc.pipeline_parallel_size != 1 or pc.data_parallel_size != 1:
         reasons.append("no pipeline or data parallelism")
     if pc.enable_eplb or pc.use_sequence_parallel_moe:
         reasons.append("no EPLB or sequence-parallel MoE")
+    if pc.use_ubatching:
+        reasons.append("no micro-batching (DBO)")
     got = tuple(getattr(hf, n, None) for n in L.SHAPE_NAMES)
     if got != L.SHAPES:
         reasons.append(f"built for {dict(zip(L.SHAPE_NAMES, L.SHAPES))}")
@@ -91,11 +120,12 @@ def config_refusals(vllm_config) -> list[str]:
     ):
         reasons.append("needs FULL CUDA graphs for decode")
     opts = vllm_config.kernel_config.mono
-    from .stages.tpx import MAX_ROWS as TPX_MAX_ROWS
-
-    top = min(TPX_MAX_ROWS, opts.max_rows or MAX_ROWS)
-    if any(not 1 <= s <= top for s in opts.tp_experts):
-        reasons.append(f"tp_experts widths must be in 1 .. {top}")
+    max_rows = opts.max_rows or MAX_ROWS
+    if max_rows > L.MAX_TOKENS:
+        reasons.append(f"mono.max_rows={max_rows} (at most {L.MAX_TOKENS})")
+    top = min(L.TPX_MAX_TOKENS, max_rows)
+    if bad := sorted(w for w in set(opts.tp_experts) if not 1 <= w <= top):
+        reasons.append(f"mono.tp_experts {bad} outside 1 .. {top}")
     return reasons
 
 
@@ -208,7 +238,10 @@ def _weight_refusals(model, tp_size: int, mx: tuple[bool, bool]) -> list[str]:
             not isinstance(experts, ErgoAiterMxfp4Experts)
             or t["w13"].numel() != local * L.w1_expert_bytes()
         ):
-            reasons.append(f"layer {i}: routed experts are not MXFP4 (AITER)")
+            reasons.append(
+                f"layer {i}: routed experts are not AITER's MXFP4 experts "
+                "(VLLM_ROCM_USE_AITER=1 --moe-backend aiter)"
+            )
         if t["w_o"].dtype != torch.bfloat16 or any(
             not m and t[n].dtype != torch.bfloat16 for m, n in zip(mx, ("w_su", "w_sd"))
         ):
@@ -317,12 +350,11 @@ class ErgoMono:
         lo = ticks & 0xFFFFFFFF
         self.epoch[guard.GUARD_DEADLINE] = lo - (1 << 32) if lo >= 1 << 31 else lo
         self.epoch[guard.GUARD_DEADLINE + 1] = ticks >> 32
-        # the widths the launch beats the stock layer at
-        max_rows = vllm_config.kernel_config.mono.max_rows or MAX_ROWS
-        self.widths = tuple(range(1, min(max_rows, L.MAX_TOKENS) + 1))
+        opts = vllm_config.kernel_config.mono
+        self.widths = tuple(range(1, (opts.max_rows or MAX_ROWS) + 1))
         eps = model.layers[0].post_attention_norm.variance_epsilon
         kv_bs = vllm_config.cache_config.block_size
-        tpx = set(vllm_config.kernel_config.mono.tp_experts) & set(self.widths)
+        tpx = set(opts.tp_experts)
         self.keys = {
             s: LayerBuild(
                 tokens=s,

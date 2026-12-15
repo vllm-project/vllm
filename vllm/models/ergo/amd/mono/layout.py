@@ -70,6 +70,9 @@ QBLOCK = 32  # an MX block
 
 # rows a launch: up to two 16-row MFMA token tiles
 MAX_TOKENS = 32
+# rows a TP-sharded experts launch: a 16-row build's LDS exceeds what a CTA
+# can use
+TPX_MAX_TOKENS = TILE_M - 1
 
 
 def ntiles(s: int) -> int:

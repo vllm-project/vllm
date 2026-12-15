@@ -48,8 +48,6 @@ from vllm.models.ergo.amd.mono.stages.route import pick_weight
 
 H, I, E, TOPK = L.HIDDEN, L.INTER, L.EXPERTS, L.TOPK  # noqa: E741
 ROWS, TILE_M = L.ROWS, L.TILE_M
-# the widest TPX step: a 16-row build's LDS exceeds the 160 KiB a CTA can use
-MAX_ROWS = TILE_M - 1
 UG_COLS = X.UG_COLS
 INTERS_WORDS = X.INTERS_WORDS
 

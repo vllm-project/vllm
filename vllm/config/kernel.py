@@ -399,11 +399,12 @@ class MonokernelConfig:
     model's default."""
 
     tp_experts: list[int] = Field(default_factory=list)
-    """Ergo on ROCm: the step widths (tokens) whose routed experts run
-    tensor-parallel inside the launch (every rank works every picked expert
-    on its slices of the weights) instead of expert-parallel, which evens out
-    the ranks' expert work. Any width costs a second, sliced copy of the
-    routed experts on every rank, taken from the KV cache."""
+    """Ergo on ROCm: the step widths (tokens, 1 to 15 and at most `max_rows`)
+    whose routed experts run tensor-parallel inside the launch (every rank
+    works every picked expert on its slices of the weights) instead of
+    expert-parallel, which evens out the ranks' expert work. Any width costs a
+    second, sliced copy of the routed experts on every rank, taken from the KV
+    cache."""
 
 
 @config
