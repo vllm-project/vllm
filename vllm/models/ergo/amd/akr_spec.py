@@ -21,9 +21,11 @@
 - `ergo_draft_context_store`: K norm + RoPE + the 5 layers' context K/V cache
   inserts in one launch (`attention.kv_norm_rope_insert_multilayer`).
 
-The drafter routes bind when the DSpark draft model of an Ergo target loads
+The Ergo target registers `ErgoAmdQwen3DSparkForCausalLM` for its Qwen3 DSpark
+draft (`register_drafter`), which binds the drafter routes after loading
 (`attach_drafter`): the Markov routes as its `sample_sequential` /
-`sample_markov_chain`, the others on its layers. The target's model state warms
+`sample_markov_chain`, the attention on its layers and the context store as
+its context K/V writer. The target's model state warms
 them up before graph capture.
 
 The mono decode kernel replaces only the target forward, so these routes serve
@@ -39,6 +41,13 @@ from vllm.logger import init_logger
 from vllm.model_executor.amd_kernels_routes import AmdKernelsRoutes, covered
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     UnquantizedEmbeddingMethod,
+)
+from vllm.model_executor.models.qwen3_dspark import Qwen3DSparkForCausalLM
+from vllm.utils.torch_utils import (
+    LayerNameType,
+    _encode_layer_name,
+    _resolve_layer_name,
+    direct_register_custom_op,
 )
 
 logger = init_logger(__name__)
@@ -206,6 +215,35 @@ def model_state_cls():
 # The draft models `attach_drafter` bound in this process; the target's model
 # state warms them up and polls them.
 _ATTACHED: "weakref.WeakSet[torch.nn.Module]" = weakref.WeakSet()
+
+
+# The DSpark draft architecture `register_drafter` builds with the routes.
+DRAFT_ARCH = "Qwen3DSparkModel"
+
+
+class ErgoAmdQwen3DSparkForCausalLM(Qwen3DSparkForCausalLM):
+    """The Qwen3 DSpark draft of an Ergo target with the drafter routes bound
+    after loading."""
+
+    def process_weights_after_loading(self) -> None:
+        from vllm.config import get_current_vllm_config
+
+        super().process_weights_after_loading()
+        attach_drafter(self, get_current_vllm_config())
+
+
+def register_drafter() -> None:
+    """Serve Qwen3 DSpark drafts with `ErgoAmdQwen3DSparkForCausalLM` in this
+    process, dropping a draft class resolved earlier (as Ergo NVIDIA's
+    specialized decode `register`)."""
+    from vllm.model_executor.model_loader import utils as loader_utils
+    from vllm.model_executor.models.registry import ModelRegistry
+
+    ModelRegistry.register_model(DRAFT_ARCH, ErgoAmdQwen3DSparkForCausalLM)
+    cached = loader_utils._MODEL_ARCH_BY_HASH
+    for key, (cls, _) in list(cached.items()):
+        if cls is Qwen3DSparkForCausalLM:
+            del cached[key]
 
 
 def attach_drafter(model: torch.nn.Module, vllm_config) -> None:
@@ -469,10 +507,9 @@ def _bind_attention(model, vllm_config) -> None:
         logger.info("amd_kernels ergo_draft_attention: stock attention (%s)", reasons)
         return
     for a in layers:
-        # the module's forward branches on it, the op reads it off the layer
-        a.akr_draft_attention = a.attn.akr_draft_attention = DraftAttention(
-            a, ql, max_reqs
-        )
+        # the op reads the handle off the attention layer
+        a.attn.akr_draft_attention = DraftAttention(a, ql, max_reqs)
+        a.attn.forward = DraftAttentionCall(a.attn)
     logger.info(
         "amd_kernels ergo_draft_attention: on (%d layers, ql %d)", len(layers), ql
     )
@@ -482,7 +519,7 @@ def warm_up_drafter(model) -> None:
     """Compile the draft-attention variants for the allocated caches and build
     the context store's pointer table."""
     layers = [layer.self_attn for layer in model.model.layers]
-    bound = [a for a in layers if getattr(a, "akr_draft_attention", None)]
+    bound = [a for a in layers if getattr(a.attn, "akr_draft_attention", None)]
     if bound:
         from amd_kernels.attention.swa_draft_block_bf16kv_gqa8_d128_w32k import (
             warmup_swa_draft_block_bf16kv,
@@ -490,7 +527,7 @@ def warm_up_drafter(model) -> None:
 
         try:
             for bs, causal in {(a.attn.kv_cache.shape[2], a.causal) for a in bound}:
-                h = bound[0].akr_draft_attention
+                h = bound[0].attn.akr_draft_attention
                 warmup_swa_draft_block_bf16kv(
                     bound[0].attn.kv_cache.device,
                     h.ql,
@@ -505,13 +542,63 @@ def warm_up_drafter(model) -> None:
             for a in bound:
                 a.attn.akr_draft_attention = None
     inner = model.model
-    if inner.akr_context_store is not None:
+    store = inner._fused_context_kv_writer
+    if isinstance(store, ContextStore):
         try:
-            warm_up_context_store(inner, next(model.parameters()).device)
+            warm_up_context_store(store, next(model.parameters()).device)
         except Exception as e:
             logger.exception("amd_kernels ergo_draft_context_store: warm-up failed")
             ROUTES.fail("ergo_draft_context_store", f"{type(e).__name__}: {e}")
-            inner.akr_context_store = None
+            inner._fused_context_kv_writer = store.previous
+
+
+class DraftAttentionCall:
+    """`forward` of a draft attention layer with route `ergo_draft_attention`:
+    the stock KV cache write, then the draft-block attention op."""
+
+    def __init__(self, attn) -> None:
+        self.attn = attn
+
+    def __call__(
+        self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor
+    ) -> torch.Tensor:
+        attn = self.attn
+        name = _encode_layer_name(attn.layer_name)
+        dep = torch.ops.vllm.unified_kv_cache_update(
+            k.view(-1, attn.num_kv_heads, attn.head_size),
+            v.view(-1, attn.num_kv_heads, attn.head_size_v),
+            name,
+        )
+        output = torch.empty(
+            q.shape[0],
+            attn.num_heads * attn.head_size_v,
+            dtype=q.dtype,
+            device=q.device,
+        )
+        torch.ops.vllm.akr_draft_attention(
+            q.view(-1, attn.num_heads, attn.head_size),
+            output.view(-1, attn.num_heads, attn.head_size_v),
+            name,
+            dep,
+        )
+        return output
+
+
+def akr_draft_attention(
+    query: torch.Tensor,
+    output: torch.Tensor,
+    layer_name: LayerNameType,
+    kv_cache_dummy_dep: torch.Tensor | None = None,
+) -> None:
+    """A custom op, so the attention metadata is read when it runs."""
+    draft_attention_forward(query, output, _resolve_layer_name(layer_name))
+
+
+direct_register_custom_op(
+    op_name="akr_draft_attention",
+    op_func=akr_draft_attention,
+    mutates_args=["output"],
+)
 
 
 def draft_attention_forward(
@@ -589,50 +676,50 @@ def _draft_attention_call_reason(handle, query, md, kv_cache) -> str | None:
 
 
 class ContextStore:
-    """Route `ergo_draft_context_store`: the context rows' K norm, RoPE and the
-    K/V inserts of every draft layer in one launch."""
+    """Route `ergo_draft_context_store`, the draft model's context K/V writer
+    (`DFlashQwen3Model._fused_context_kv_writer`): the context rows' K norm,
+    RoPE and the K/V inserts of every draft layer in one launch. Where the
+    kernel declines, the writer it replaced or the stock ops run."""
 
     def __init__(self, inner) -> None:
         self.inner = inner
+        self.previous = inner._fused_context_kv_writer
         self.cos_sin = inner._rope_cos_sin_cache.to(torch.bfloat16).contiguous()
         self.ready: set[tuple[int, ...]] = set()
 
-    def caches(self) -> list[torch.Tensor]:
-        return [a.kv_cache for a in self.inner._attn_layers]
+    def __call__(
+        self, attn_layers, all_kv, k_norm_weights, positions, cos_sin, slots, eps
+    ) -> None:
+        """`all_kv` [n, L, 2, nkv, hd]; `slots` shared by every layer."""
+        if not self._serve(attn_layers, all_kv, k_norm_weights, positions, slots):
+            if self.previous is not None:
+                self.previous(
+                    attn_layers, all_kv, k_norm_weights, positions, cos_sin, slots, eps
+                )
+            else:
+                self._stock(attn_layers, all_kv, positions, slots)
 
-    def __call__(self, all_kv: torch.Tensor, positions, slot_mapping) -> bool:
-        """`all_kv` [n, L, 2, nkv, hd] (a view of the fused projection's rows)."""
+    def _serve(self, attn_layers, all_kv, k_norm_weights, positions, slots) -> bool:
         from amd_kernels.attention import (
             kv_norm_rope_insert_multilayer,
             kv_norm_rope_insert_multilayer_blocker,
         )
 
-        inner = self.inner
         n = all_kv.shape[0]
-        kv = all_kv.view(n, -1)
-        nl = inner._num_attn_layers
-        if isinstance(slot_mapping, (list, tuple)):
-            slots = list(slot_mapping)
-        else:
-            slots = [slot_mapping] * nl
-        if any(s is None for s in slots):
-            return False
-        slots = [s[:n] for s in slots]
-        caches = self.caches()
+        caches = [a.kv_cache for a in attn_layers]
         args = (
-            kv,
-            positions[:n] if positions.shape[0] != n else positions,
-            inner._k_norm_weights,
+            all_kv.view(n, -1),
+            positions[:n],
+            k_norm_weights,
             self.cos_sin,
             caches,
-            slots,
+            [slots[:n]] * len(attn_layers),
             None,
             None,
-            inner._rms_norm_eps,
+            self.inner._rms_norm_eps,
         )
         key = tuple(c.data_ptr() for c in caches)
-        capturing = torch.cuda.is_current_stream_capturing()
-        if capturing and key not in self.ready:
+        if torch.cuda.is_current_stream_capturing() and key not in self.ready:
             return covered(
                 "ergo_draft_context_store", "first call of a cache set inside capture"
             )
@@ -644,6 +731,15 @@ class ContextStore:
         kv_norm_rope_insert_multilayer(*args)
         self.ready.add(key)
         return True
+
+    def _stock(self, attn_layers, all_kv, positions, slots) -> None:
+        """`DFlashQwen3Model.precompute_and_store_context_kv`'s stock ops."""
+        inner = self.inner
+        all_kv = all_kv.permute(2, 1, 0, 3, 4).contiguous()
+        all_k = inner._normalize_context_k(all_kv[0])
+        inner._apply_context_rope(all_k, positions)
+        for attn, k, v in zip(attn_layers, all_k, all_kv[1]):
+            attn.impl.do_kv_cache_update(attn, k, v, attn.kv_cache, slots)
 
 
 def context_store_reason(inner) -> str | None:
@@ -672,23 +768,23 @@ def _bind_context_store(model) -> None:
     if reason is not None:
         logger.info("amd_kernels ergo_draft_context_store: stock store (%s)", reason)
         return
-    inner.akr_context_store = ContextStore(inner)
+    inner._fused_context_kv_writer = ContextStore(inner)
     logger.info("amd_kernels ergo_draft_context_store: on")
 
 
-def warm_up_context_store(inner, device) -> None:
+def warm_up_context_store(store: ContextStore, device) -> None:
     """The first eager call per cache set builds the kernel's pointer table
     (before graph capture): all slots -1, nothing is written."""
-    store = getattr(inner, "akr_context_store", None)
-    if store is None:
+    inner = store.inner
+    layers = inner._attn_layers
+    if any(a.kv_cache.numel() == 0 for a in layers):
         return
-    caches = store.caches()
-    if any(c.numel() == 0 for c in caches):
-        return
-    n = 8
-    width = inner._num_attn_layers * 2 * inner._num_kv_heads * inner._head_dim
-    kv = torch.zeros(n, width, dtype=torch.bfloat16, device=device)
+    n, nl = 8, inner._num_attn_layers
+    kv = torch.zeros(
+        n, nl, 2, inner._num_kv_heads, inner._head_dim, dtype=torch.bfloat16,
+        device=device,
+    )  # fmt: skip
     pos = torch.zeros(n, dtype=torch.int64, device=device)
     slots = torch.full((n,), -1, dtype=torch.int64, device=device)
-    store(kv.view(n, inner._num_attn_layers, 2, inner._num_kv_heads, -1), pos, slots)
+    store._serve(layers, kv, inner._k_norm_weights, pos, slots)
     torch.accelerator.synchronize(device)

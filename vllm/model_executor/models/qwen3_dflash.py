@@ -267,27 +267,6 @@ direct_register_custom_op(
 )
 
 
-def akr_draft_attention(
-    query: torch.Tensor,
-    output: torch.Tensor,
-    layer_name: LayerNameType,
-    kv_cache_dummy_dep: torch.Tensor | None = None,
-) -> None:
-    """The attention of a layer with an `amd_kernels` draft-attention route
-    (`vllm.models.ergo.amd.akr_spec`), a custom op so the metadata is read when
-    it runs."""
-    from vllm.models.ergo.amd.akr_spec import draft_attention_forward
-
-    draft_attention_forward(query, output, _resolve_layer_name(layer_name))
-
-
-direct_register_custom_op(
-    op_name="akr_draft_attention",
-    op_func=akr_draft_attention,
-    mutates_args=["output"],
-)
-
-
 class DFlashQwen3Attention(nn.Module):
     """Attention for DFlash speculative decoding.
 
@@ -400,8 +379,6 @@ class DFlashQwen3Attention(nn.Module):
         self.k_norm = RMSNorm(self.head_dim, eps=rms_norm_eps)
         # Set after loading (`DFlashQwen3Model._build_fused_kv_buffers`).
         self.fuse_qknorm_rope_kv_insert = False
-        # Set by an `amd_kernels` draft-attention route at load.
-        self.akr_draft_attention = None
 
     def can_fuse_qknorm_rope_kv_insert(self) -> bool:
         """Whether `dflash_qknorm_rope_kv_insert` implements this layer's QK norm,
@@ -463,37 +440,8 @@ class DFlashQwen3Attention(nn.Module):
 
         if self.v_scale is not None:
             v = v * self.v_scale
-        if self.akr_draft_attention is not None:
-            attn_output = self._akr_attention(q, k, v)
-        else:
-            attn_output = self.attn(q, k, v)
+        attn_output = self.attn(q, k, v)
         output, _ = self.o_proj(attn_output)
-        return output
-
-    def _akr_attention(
-        self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor
-    ) -> torch.Tensor:
-        """`self.attn(q, k, v)` with the attention op of the draft-attention
-        route; the KV cache write is the stock one."""
-        attn = self.attn
-        name = _encode_layer_name(attn.layer_name)
-        dep = torch.ops.vllm.unified_kv_cache_update(
-            k.view(-1, attn.num_kv_heads, attn.head_size),
-            v.view(-1, attn.num_kv_heads, attn.head_size_v),
-            name,
-        )
-        output = torch.empty(
-            q.shape[0],
-            attn.num_heads * attn.head_size_v,
-            dtype=q.dtype,
-            device=q.device,
-        )
-        torch.ops.vllm.akr_draft_attention(
-            q.view(-1, attn.num_heads, attn.head_size),
-            output.view(-1, attn.num_heads, attn.head_size_v),
-            name,
-            dep,
-        )
         return output
 
 
@@ -590,8 +538,6 @@ class DFlashQwen3Model(nn.Module):
     decoder_layer_cls = DFlashQwen3DecoderLayer
     # Set after loading (`_build_fused_kv_buffers`).
     _fused_context_kv_writer: ContextKVWriter | None = None
-    # Set by an `amd_kernels` context-store route at load.
-    akr_context_store = None
 
     hf_to_vllm_mapper = WeightsMapper(
         orig_to_new_regex={
@@ -1011,17 +957,7 @@ class DFlashQwen3Model(nn.Module):
             )
             return
 
-        store = self.akr_context_store
-        if store is not None and context_slot_mapping is not None:
-            all_kv = self._project_context_kv_token_major(
-                context_states, num_ctx, L, nkv, hd
-            )
-            if store(all_kv, context_positions, context_slot_mapping):
-                return
-            all_kv = all_kv.permute(2, 1, 0, 3, 4).contiguous()
-            all_k, all_v = all_kv[0], all_kv[1]
-        else:
-            all_k, all_v = self._project_context_kv(context_states, num_ctx, L, nkv, hd)
+        all_k, all_v = self._project_context_kv(context_states, num_ctx, L, nkv, hd)
         all_k_normed = self._normalize_context_k(all_k)
 
         self._apply_context_rope(all_k_normed, context_positions)

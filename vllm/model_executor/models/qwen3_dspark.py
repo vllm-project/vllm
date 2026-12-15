@@ -20,7 +20,7 @@ from collections.abc import Iterable
 import torch
 import torch.nn as nn
 
-from vllm.config import VllmConfig, get_current_vllm_config_or_none
+from vllm.config import VllmConfig
 from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization import QuantizationConfig
@@ -271,20 +271,6 @@ class Qwen3DSparkForCausalLM(DFlashQwen3ForCausalLM):
             )
         else:
             self.draft_id_to_target_id = None
-
-    def process_weights_after_loading(self) -> None:
-        super().process_weights_after_loading()
-        vllm_config = get_current_vllm_config_or_none()
-        if (
-            current_platform.is_rocm()
-            and vllm_config is not None
-            and vllm_config.model_config is not None
-            and vllm_config.model_config.hf_config.model_type == "ergo"
-        ):
-            # Ergo's amd_kernels drafter routes.
-            from vllm.models.ergo.amd.akr_spec import attach_drafter
-
-            attach_drafter(self, vllm_config)
 
     def get_draft_kv_cache_layer_names(self) -> list[str]:
         return [layer.self_attn.attn.layer_name for layer in self.model.layers]
