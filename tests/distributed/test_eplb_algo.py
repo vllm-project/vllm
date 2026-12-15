@@ -938,3 +938,27 @@ def test_lpt_2d_replans_a_far_from_balanced_layer():
         policy.max_moved_replicas_per_layer
     )
     assert (_imbalance(total, new, num_gpus) < 1.05).all()
+
+
+def test_lpt_2d_replans_when_decode_and_prefill_peak_on_different_gpus():
+    """Decode load only on GPUs 0-3 and prefill load only on GPUs 4-7 of the
+    checkpoint order: every GPU's larger load is equal, yet each step kind is
+    2x imbalanced, so the layer is re-planned from scratch."""
+    num_gpus, num_replicas, num_experts = 8, 72, 64
+    old = (torch.arange(num_replicas) % num_experts).repeat(3, 1)
+    # Experts 8-35 sit only on GPUs 0-3 and experts 36-63 only on GPUs 4-7; the
+    # GPU 0 / GPU 7 expert carries the load of a full 9-slot GPU.
+    decode = torch.zeros(3, num_experts)
+    decode[:, 8:36] = 1000
+    decode[:, 8] = 9000
+    prefill = torch.zeros(3, num_experts)
+    prefill[:, 36:] = 100
+    prefill[:, 63] = 900
+    policy = Lpt2dEplbPolicy()
+    new = policy.rebalance_experts(
+        PhasedEplbStats(decode + prefill, num_replicas, 1, 1, num_gpus, prefill), old
+    )
+    _check_placement(new, num_experts, num_gpus)
+    for load in (decode, prefill):
+        assert (_imbalance(load, old, num_gpus) == 2).all()
+        assert (_imbalance(load, new, num_gpus) < 1.2).all()

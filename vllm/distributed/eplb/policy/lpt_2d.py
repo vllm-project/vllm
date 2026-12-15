@@ -4,8 +4,10 @@
 
 Per layer, the expert load of decode steps and that of prefill-carrying steps
 (`PhasedEplbStats`) are two objectives, each normalised to sum 1; a GPU's cost
-is the larger of its two loads. A layer whose cost imbalance (max / mean over
-GPUs) exceeds `full_replan_imbalance` is planned from scratch (replicas to the
+is the larger of its two loads. A layer whose largest cost exceeds
+`full_replan_imbalance` times the balanced load `1 / num_gpus` (the mean of
+the costs underrates it when the two objectives peak on different GPUs) is
+planned from scratch (replicas to the
 largest peak per-replica shares, then vector LPT), its GPU blocks matched to
 the old ones; any other layer moves at most `max_moved_replicas_per_layer`
 replicas by greedy swaps and replica retargets that lower a smooth max of the
@@ -199,7 +201,8 @@ class Lpt2dEplbPolicy(AbstractEplbPolicy):
     gates_itself = True
 
     full_replan_imbalance: float = 1.3
-    """A layer above this imbalance is planned from scratch."""
+    """A layer whose decode or prefill imbalance exceeds this is planned from
+    scratch."""
     max_moved_replicas_per_layer: int = 8
     """Replicas an incremental re-placement may move per layer."""
     min_improvement: float = 0.01
@@ -244,7 +247,7 @@ class Lpt2dEplbPolicy(AbstractEplbPolicy):
                 rows.append(_plan_layer(V, num_slots, num_gpus))
                 continue
             cost = _gpu_loads(V, prev, num_gpus).max(1)
-            if cost.max() / cost.mean() > self.full_replan_imbalance:
+            if cost.max() * num_gpus > self.full_replan_imbalance:
                 new = _plan_layer(V, num_slots, num_gpus)
                 rows.append(_match_gpus(new, prev, num_gpus))
             else:
