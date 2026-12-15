@@ -8,15 +8,26 @@ use std::time::{Duration, Instant};
 
 use dynamo_multimodal::MmError;
 use dynamo_multimodal::processor::DecodedMedia;
+use dynamo_multimodal::video::VideoOptions;
 use dynamo_multimodal::video_decode::{self, RgbConversion, Video, VideoDecodeLimits};
 
 use crate::error::{Result, multimodal};
 
 /// A family's frame sampling: the source frame indices of a clip of
-/// `total_frames` frames at `source_fps`, at the request's `fps` when it
-/// names one.
+/// `total_frames` frames at `source_fps` that lasts `duration` seconds, under
+/// the request's video options.
 pub(crate) type FrameSampler =
-    Arc<dyn Fn(u64, f64, Option<f64>) -> dynamo_multimodal::Result<Vec<u64>> + Send + Sync>;
+    Arc<dyn Fn(u64, f64, f64, &VideoOptions) -> dynamo_multimodal::Result<Vec<u64>> + Send + Sync>;
+
+/// The request `fps` of a sampler that takes no other option.
+pub(crate) fn fps_only(options: &VideoOptions) -> dynamo_multimodal::Result<Option<f64>> {
+    if options.num_frames.is_some() || options.max_frames.is_some() {
+        return Err(MmError::invalid_input(
+            "this model takes no video num_frames",
+        ));
+    }
+    Ok(options.fps)
+}
 
 /// The frame bounds of the engine's video loader.
 const MIN_FRAMES: u64 = 4;
@@ -55,11 +66,11 @@ pub(crate) fn even_rounded(
 pub(super) async fn decode(
     bytes: Vec<u8>,
     sample: FrameSampler,
-    fps: Option<f64>,
+    options: VideoOptions,
 ) -> Result<DecodedMedia> {
     let deadline = Instant::now() + DECODE_TIMEOUT;
     let decoding =
-        tokio::task::spawn_blocking(move || decode_blocking(&bytes, &sample, fps, deadline));
+        tokio::task::spawn_blocking(move || decode_blocking(&bytes, &sample, &options, deadline));
     let Ok(joined) = tokio::time::timeout(DECODE_TIMEOUT, decoding).await else {
         return Err(timed_out().into());
     };
@@ -76,7 +87,7 @@ fn timed_out() -> MmError {
 fn decode_blocking(
     bytes: &[u8],
     sample: &FrameSampler,
-    fps: Option<f64>,
+    options: &VideoOptions,
     deadline: Instant,
 ) -> dynamo_multimodal::Result<DecodedMedia> {
     if Instant::now() >= deadline {
@@ -86,7 +97,7 @@ fn decode_blocking(
     limits.max_output_bytes = MAX_DECODED_BYTES;
     let video = Video::open(&bytes, &limits)?;
     let info = video.info();
-    let frame_indices = sample(info.frame_count, info.average_fps, fps)?;
+    let frame_indices = sample(info.frame_count, info.average_fps, info.duration, options)?;
     // OpenCV's FFmpeg backend converts with swscale; dmm's swscale path refuses
     // odd heights, so those take the float conversion.
     let conversion = match info.height % 2 {
@@ -114,8 +125,9 @@ mod tests {
     /// has given up on it, returns without opening the clip.
     #[test]
     fn a_decode_started_past_its_deadline_decodes_nothing() {
-        let sample: FrameSampler = Arc::new(|_, _, _| panic!("the clip was opened"));
-        let Err(error) = decode_blocking(&[], &sample, None, Instant::now()) else {
+        let sample: FrameSampler = Arc::new(|_, _, _, _| panic!("the clip was opened"));
+        let Err(error) = decode_blocking(&[], &sample, &VideoOptions::default(), Instant::now())
+        else {
             panic!("expected a refusal");
         };
         expect!["video decoding timed out after 30 seconds"].assert_eq(&error.to_report_string());

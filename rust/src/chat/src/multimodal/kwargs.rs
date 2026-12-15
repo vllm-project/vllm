@@ -7,9 +7,12 @@
 
 use std::sync::Arc;
 
+use dynamo_multimodal::models::glm5_next::{Glm5NextVideoBudget, Glm5NextVideoFit};
 use dynamo_multimodal::models::muse_spark::MuseSparkAudioSpec;
 use dynamo_multimodal::processor::{Geometry, Modality, ProcessedItem, Tensor, TensorData};
 use dynamo_multimodal::registry::ProcessorSpec;
+use dynamo_multimodal::video::VideoOptions;
+use dynamo_multimodal::video::sample::{RequestFps, plan_frames};
 use half::{bf16, f16};
 use vllm_engine_core_client::protocol::dtype::ModelDtype;
 use vllm_engine_core_client::protocol::multimodal::{
@@ -57,7 +60,7 @@ const QWEN3_VL_VIDEO_FPS: f64 = 2.0;
 
 /// The row of a family dmm serves; `None` for a family this frontend does not
 /// serve. `sampling_rate` is the checkpoint's audio feature extractor rate.
-pub(super) fn dmm_family(spec: &ProcessorSpec, sampling_rate: Option<u32>) -> Option<DmmRow> {
+pub(super) fn dmm_family(spec: &mut ProcessorSpec, sampling_rate: Option<u32>) -> Option<DmmRow> {
     let ids = spec.model_facts().ok()?.token_ids;
     let image_only = [Some(ids.image), None, None];
     let mut video_frames = None;
@@ -65,13 +68,33 @@ pub(super) fn dmm_family(spec: &ProcessorSpec, sampling_rate: Option<u32>) -> Op
         ProcessorSpec::QwenVl(spec) => {
             let video = spec.video.as_ref().map(|video| video.video_token_id);
             if video.is_some() {
-                video_frames = Some(Arc::new(|total, fps, requested: Option<f64>| {
+                video_frames = Some(Arc::new(|total, fps, _, requested: &VideoOptions| {
+                    let requested = video::fps_only(requested)?;
                     video::even_rounded(total, fps, requested.unwrap_or(QWEN3_VL_VIDEO_FPS))
                 }) as FrameSampler);
             }
             (Arc::new(grid_thw), [Some(ids.image), video, None])
         }
-        ProcessorSpec::Glm5NextImage(_) => (Arc::new(grid_thw), image_only),
+        ProcessorSpec::Glm5NextImage(glm) => {
+            // vLLM's GLM video reference is the transformers processor.
+            if let Some(video) = &mut glm.planner.video {
+                video.fit = Glm5NextVideoFit::Pad;
+                video.budget = Glm5NextVideoBudget::PerVideo;
+            }
+            let rule = spec.frame_rule().ok().flatten();
+            if let Some(rule) = rule {
+                video_frames = Some(Arc::new(
+                    move |total, fps, duration, requested: &VideoOptions| {
+                        let rule = rule.limit(requested, RequestFps::Replace)?;
+                        plan_frames(&rule, total, fps, Some(duration))
+                    },
+                ) as FrameSampler);
+            }
+            (
+                Arc::new(grid_thw),
+                [Some(ids.image), rule.and(ids.video), None],
+            )
+        }
         ProcessorSpec::KimiK25(_) => (Arc::new(|b, i| moonvit(b, i, "grid_thws")), image_only),
         ProcessorSpec::KimiK3(_) => (Arc::new(|b, i| moonvit(b, i, "image_grid_thw")), image_only),
         ProcessorSpec::DeepseekV41(spec) => {
@@ -106,8 +129,7 @@ pub(super) fn dmm_family(spec: &ProcessorSpec, sampling_rate: Option<u32>) -> Op
     })
 }
 
-/// Qwen-VL and GLM images and Qwen3-VL video: flat patches sized by their
-/// grid.
+/// Qwen-VL and GLM images and video: flat patches sized by their grid.
 fn grid_thw(batch: &mut Batch, index: usize) -> Result<MmKwargsItem> {
     let item = &mut batch.items[index];
     let (grid, patches, pixels) = match item.modality {

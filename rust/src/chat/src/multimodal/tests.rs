@@ -237,6 +237,7 @@ async fn qwen3_vl_serves_video_at_a_request_fps_in_range() {
         url: Arc::new(format!("data:video/webm;base64,{TEST_VP8_WEBM_BASE64}")),
         uuid: None,
         fps: Some(fps),
+        num_frames: None,
         max_long_side_pixel: None,
     };
     let mut tokens = vec![1, QWEN3_VIDEO_PAD_ID, 2];
@@ -479,6 +480,7 @@ async fn request_video_fps_scopes_the_uuid() {
         url: Arc::new(String::new()),
         uuid: Some("clip".to_owned()),
         fps,
+        num_frames: None,
         max_long_side_pixel: None,
     };
     let items = (qwen3_vl_info().fetcher)
@@ -882,6 +884,7 @@ async fn the_same_bytes_get_a_cache_key_per_modality() {
         url: url.clone(),
         uuid: None,
         fps: None,
+        num_frames: None,
         max_long_side_pixel: None,
     };
     let items = (fetcher.fetch_all(vec![png_part(url.as_str(), None), video], |_| false))
@@ -929,19 +932,41 @@ fn processor_config_without_media_sections_is_text_only() {
     );
 }
 
-#[test]
-fn processor_kwargs_fail_launch_for_dmm_families() {
-    let kwargs = HashMap::from([("max_pixels".to_owned(), json!(1024))]);
-    let error = load(
-        qwen3_vl_config(),
-        &qwen3_vl_files(),
-        HashMap::new(),
-        &kwargs,
-        &MediaAccess::default(),
-    )
-    .err()
-    .unwrap();
-    expect!["multimodal preprocessing error: mm_processor_kwargs is not supported by the Rust frontend for this model"].assert_eq(&error.to_report_string());
+/// A dmm family runs `mm_processor_kwargs` as patches on the processor
+/// config of each modality.
+#[tokio::test]
+async fn processor_kwargs_patch_the_processor_configs_of_dmm_families() {
+    let load_with = |files: &[(&str, Value)], kwargs: Value| {
+        let kwargs = serde_json::from_value(kwargs).unwrap();
+        load(
+            qwen3_vl_config(),
+            files,
+            HashMap::new(),
+            &kwargs,
+            &MediaAccess::default(),
+        )
+    };
+    let image_tokens = async |kwargs| {
+        let info = load_with(&qwen3_vl_files(), kwargs).unwrap().unwrap();
+        let (_, features) = prepare(&info, vec![test_png()], None).await.unwrap();
+        features[0].mm_position.length
+    };
+    let size = json!({"size": {"longest_edge": 1024, "shortest_edge": 1024}});
+    let capped = json!({"images_kwargs": size});
+    expect![[r#"
+        (
+            64,
+            1,
+        )
+    "#]]
+    .assert_debug_eq(&(image_tokens(json!({})).await, image_tokens(capped).await));
+
+    let image_config_only = (qwen3_vl_files().into_iter())
+        .filter(|(name, _)| *name != "video_preprocessor_config.json")
+        .collect::<Vec<_>>();
+    let scoped = json!({"videos_kwargs": size});
+    let error = load_with(&image_config_only, scoped).err().unwrap();
+    expect!["multimodal preprocessing error: mm_processor_kwargs.videos_kwargs differs from images_kwargs, but this model reads its video and image processor configs from one file"].assert_eq(&error.to_report_string());
 }
 
 #[test]
@@ -1221,6 +1246,7 @@ fn video_url_part() -> MediaContentPart {
         url: "https://example.com/clip.mp4".to_string().into(),
         uuid: None,
         fps: None,
+        num_frames: None,
         max_long_side_pixel: None,
     }
 }

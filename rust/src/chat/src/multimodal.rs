@@ -25,6 +25,8 @@ use dynamo_multimodal::processor::{
     DecodedMedia, Geometry, MmFamilyProcessor, Modality, ProcessedItem, Tensor, TensorData,
     TextEncoder,
 };
+use dynamo_multimodal::registry::{MediaSettings, ModalitySettings};
+use dynamo_multimodal::video::VideoOptions;
 use itertools::Either;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -463,14 +465,10 @@ impl MultimodalModelInfo {
                 .map_err(|error| multimodal!("failed to link the model files: {error}"))?
         {
             let dir = dir.as_ref().either(|dir| *dir, tempfile::TempDir::path);
-            match resolve_dmm_family(dir, &tokenizer, sampling_rate) {
+            let settings = dmm_media_settings(&files, mm_processor_kwargs)?;
+            match resolve_dmm_family(dir, &tokenizer, sampling_rate, &settings) {
                 Ok(found) => family = found,
                 Err(error) => refusal = Some(error),
-            }
-            if family.is_some() && !mm_processor_kwargs.is_empty() {
-                bail_multimodal!(
-                    "mm_processor_kwargs is not supported by the Rust frontend for this model"
-                );
             }
         }
         let Some(family) = family else {
@@ -672,16 +670,75 @@ fn checkpoint_dir<'a>(
     Ok(Some(Either::Right(links)))
 }
 
-/// The dynamo-multimodal family of a checkpoint directory, `None` when this
-/// frontend does not serve the family it resolves, or dynamo-multimodal's
-/// refusal.
+/// `--mm-processor-kwargs` as merge patches on the processor config of each
+/// modality, which dynamo-multimodal refuses on a file it does not read. Every
+/// modality takes the same patches, so one spec serves them all.
+fn dmm_media_settings(
+    files: &MultimodalConfigFiles<'_>,
+    kwargs: &HashMap<String, Value>,
+) -> Result<MediaSettings> {
+    if kwargs.is_empty() {
+        return Ok(MediaSettings::default());
+    }
+    let video_file = match files.video_preprocessor_config {
+        Some(_) => "video_preprocessor_config.json",
+        None => "preprocessor_config.json",
+    };
+    let mut config_patches = BTreeMap::<String, Value>::new();
+    for (section, file, scope) in [
+        (
+            "image_processor",
+            "preprocessor_config.json",
+            "images_kwargs",
+        ),
+        ("video_processor", video_file, "videos_kwargs"),
+    ] {
+        let patch = resolve_processor_config_overrides(Default::default(), kwargs, scope)?;
+        let in_sections = load_preprocessor_config(None, file, files.processor_config, section)?;
+        let (file, patch) = match in_sections {
+            Some(_) => (
+                "processor_config.json",
+                serde_json::json!({ section: patch }),
+            ),
+            None => (file, patch),
+        };
+        match config_patches.get_mut(file) {
+            None => drop(config_patches.insert(file.to_owned(), patch)),
+            Some(Value::Object(sections)) if file == "processor_config.json" => sections.extend(
+                patch.as_object().into_iter().flatten().map(|(k, v)| (k.clone(), v.clone())),
+            ),
+            Some(existing) if *existing == patch => {}
+            Some(_) => bail_multimodal!(
+                "mm_processor_kwargs.videos_kwargs differs from images_kwargs, but this model reads its video and image processor configs from one file"
+            ),
+        }
+    }
+    let modality = ModalitySettings {
+        config_patches,
+        ..ModalitySettings::default()
+    };
+    Ok(MediaSettings {
+        image: modality.clone(),
+        video: modality.clone(),
+        audio: modality,
+    })
+}
+
+/// The dynamo-multimodal family of a checkpoint directory under `settings`,
+/// `None` when this frontend does not serve the family it resolves, or
+/// dynamo-multimodal's refusal.
 fn resolve_dmm_family(
     dir: &Path,
     tokenizer: &DynTokenizer,
     sampling_rate: Option<u32>,
+    settings: &MediaSettings,
 ) -> dynamo_multimodal::Result<Option<Family>> {
-    let spec = dynamo_multimodal::registry::spec_from_model_dir(dir)?;
-    let Some(row) = kwargs::dmm_family(&spec, sampling_rate) else {
+    let specs = settings.specs(dir);
+    let mut spec = match (specs.image, specs.video, specs.audio) {
+        (Ok(served), ..) | (_, Ok(served), _) | (.., Ok(served)) => served.spec,
+        (Err(error), ..) => return Err(error),
+    };
+    let Some(row) = kwargs::dmm_family(&mut spec, sampling_rate) else {
         return Ok(None);
     };
     let processor = dynamo_multimodal::registry::build_processor(spec)?;
@@ -809,6 +866,7 @@ fn extract_media_parts(
                 url: Arc::new(video_url.clone()),
                 uuid: uuid.clone(),
                 fps: None,
+                num_frames: None,
                 max_long_side_pixel: None,
             }),
             ChatContentPart::InputAudio { data, format, uuid } => {
@@ -1167,7 +1225,12 @@ impl MultimodalModelInfo {
             let bytes = self.fetcher.bytes(item).await?;
             media.push(match (modality, &self.video_frames) {
                 (MmModality::Video, Some(sample)) => {
-                    Either::Left(video::decode(bytes, Arc::clone(sample), item.fps).await?)
+                    let options = VideoOptions {
+                        fps: item.fps,
+                        num_frames: item.num_frames,
+                        ..VideoOptions::default()
+                    };
+                    Either::Left(video::decode(bytes, Arc::clone(sample), options).await?)
                 }
                 _ => Either::Right(bytes),
             });

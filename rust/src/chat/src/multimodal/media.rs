@@ -50,6 +50,8 @@ pub(super) struct MediaItem {
     pub bytes: Option<Vec<u8>>,
     /// The frame rate the request samples a video at.
     pub fps: Option<f64>,
+    /// The frames the request samples from a video.
+    pub num_frames: Option<u64>,
     /// The source of a warm UUID reference, fetched only on a cache miss.
     deferred: Option<Source>,
     modality_index: usize,
@@ -117,9 +119,11 @@ impl Fetcher {
         let mut missing = IndexMap::<MmModality, Vec<usize>>::new();
         let mut planned = Vec::with_capacity(parts.len());
         for part in parts {
-            let fps = match &part {
-                MediaContentPart::VideoUrl { fps, .. } => *fps,
-                _ => None,
+            let (fps, num_frames) = match &part {
+                MediaContentPart::VideoUrl {
+                    fps, num_frames, ..
+                } => (*fps, *num_frames),
+                _ => (None, None),
             };
             if let Some(fps) = fps.filter(|fps| !SAMPLE_FPS.contains(fps)) {
                 let (min, max) = SAMPLE_FPS.into_inner();
@@ -139,7 +143,7 @@ impl Fetcher {
                 Source::File(_) => true,
             };
             // Frames sampled at a request's rate are not the media alone.
-            let key = uuid.map(|uuid| scoped(format!("uuid:{uuid}"), fps));
+            let key = uuid.map(|uuid| scoped(format!("uuid:{uuid}"), fps, num_frames));
             let warm = key.as_deref().is_some_and(&is_cached);
             if key.is_some() && !warm && !has_content {
                 missing.entry(modality).or_default().push(modality_index);
@@ -151,7 +155,11 @@ impl Fetcher {
                     key => {
                         let bytes = self.fetch(modality, source).await?;
                         let key = key.unwrap_or_else(|| {
-                            scoped(format!("content:{}", content_hash(modality, &bytes)), fps)
+                            scoped(
+                                format!("content:{}", content_hash(modality, &bytes)),
+                                fps,
+                                num_frames,
+                            )
                         });
                         (key, Some(bytes), None)
                     }
@@ -161,6 +169,7 @@ impl Fetcher {
                     key,
                     bytes,
                     fps,
+                    num_frames,
                     deferred,
                     modality_index,
                 })
@@ -360,12 +369,15 @@ fn url_source(url: &str) -> Result<Source> {
     })
 }
 
-/// `key` scoped by the rate a request samples a video at.
-fn scoped(key: String, fps: Option<f64>) -> String {
-    match fps {
-        Some(fps) => format!("{key}@fps={fps}"),
-        None => key,
+/// `key` scoped by the rate and frame count a request samples a video at.
+fn scoped(mut key: String, fps: Option<f64>, num_frames: Option<u64>) -> String {
+    if let Some(fps) = fps {
+        key = format!("{key}@fps={fps}");
     }
+    if let Some(num_frames) = num_frames {
+        key = format!("{key}@num_frames={num_frames}");
+    }
+    key
 }
 
 /// The cache identity of encoded media bytes decoded as `modality`.

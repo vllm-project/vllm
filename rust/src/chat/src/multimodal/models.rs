@@ -16,7 +16,7 @@ use serde_json::Value;
 use vllm_engine_core_client::protocol::multimodal::MmKwargsItem;
 
 use super::kwargs::{self, Batch};
-use super::video::FrameSampler;
+use super::video::{self, FrameSampler};
 use super::{MmModality, MultimodalRegistry};
 use crate::error::Result;
 
@@ -98,8 +98,8 @@ pub(crate) fn register_builtin(registry: &mut MultimodalRegistry) {
             let sampler = Arc::clone(&processor);
             Ok(Some(LocalProcessor {
                 placeholders: processor.markers(ckpt.token),
-                video_frames: Some(Arc::new(move |total, fps, requested| {
-                    sampler.frame_indices(total, fps, requested)
+                video_frames: Some(Arc::new(move |total, fps, _, requested| {
+                    sampler.frame_indices(total, fps, video::fps_only(requested)?)
                 })),
                 processor,
             }))

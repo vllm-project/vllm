@@ -90,6 +90,9 @@ pub enum MediaContentPart {
         /// MiniMax-M3 extension: frames per second to sample at.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         fps: Option<f64>,
+        /// vLLM `media_io_kwargs.video.num_frames`: the frames to sample.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        num_frames: Option<u64>,
         /// MiniMax-M3 extension: cap each sampled frame's long side.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         max_long_side_pixel: Option<u32>,

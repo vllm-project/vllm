@@ -39,6 +39,8 @@ enum Media {
     Wide,
     /// One second of mono 16 kHz audio.
     Audio,
+    /// A 4-frame VP8 WebM clip.
+    Video,
 }
 
 impl Media {
@@ -48,6 +50,7 @@ impl Media {
             Self::Alpha => "alpha",
             Self::Wide => "wide",
             Self::Audio => "audio",
+            Self::Video => "video",
         }
     }
 
@@ -69,11 +72,16 @@ impl Media {
                 format: Some(InputAudioFormat::Wav),
                 uuid: None,
             }],
+            Self::Video => vec![ChatContentPart::video_url(format!(
+                "data:video/webm;base64,{VP8_WEBM_BASE64}"
+            ))],
         };
         parts.push(ChatContentPart::text("Describe the media."));
         parts
     }
 }
+
+const VP8_WEBM_BASE64: &str = "GkXfo59ChoEBQveBAULygQRC84EIQoKEd2VibUKHgQJChYECGFOAZwEAAAAAAAQtEU2bdLpNu4tTq4QVSalmU6yBoU27i1OrhBZUrmtTrIHWTbuMU6uEElTDZ1OsggEqTbuMU6uEHFO7a1OsggQX7AEAAAAAAABZAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAVSalmsCrXsYMPQkBNgIxMYXZmNjMuMS4xMDJXQYxMYXZmNjMuMS4xMDJEiYhAj0AAAAAAABZUrmvPrgEAAAAAAABG14EBc8WIVER+beLZQMycgQAitZyDdW5kiIEAhoVWX1ZQOIOBASPjg4QF9eEA4IiwggEAuoIBAFXugQDsAQAAAAAAAAIAABJUw2fXc3OfY8CAZ8iZRaOHRU5DT0RFUkSHjExhdmY2My4xLjEwMnNzsmPAi2PFiFREfm3i2UDMZ8ihRaOIRFVSQVRJT05Eh5MwMDowMDowMS4wMDAwMDAwMDAAH0O2dUKL54EAo0CrgQAAgHAQAJ0BKgABAAEARwiFhYiFhIgCAgJ1qgP4AgaGhPcGgWSfa9ubJzh7Jzh7Jzh7Jzh7Jzh7Jzh7Jzh7Jzh7Jzh7Jzh7Jzh7Jzh7Jzh7Jzh7Jzh7Jzh7Jzh7Jzh7Jzh7Jzh7Jzh7Jzh7Jzh7Jzh7Jzh7Jzh7Jzh7Jzh7Jzh7Jzh7Jzh7Jzh7Jzh7JzhkAP7rZF/9nd+nd+nd/gY//esr71lfesr/vSEAo+eBAGQAcQkAARAQABgAGG/n9AAD+EhVVqqtVVaqrVVaqrVVaqrVVaqrVVaqrVVaqrVVaqrVVaqrVVaqrVVaqrVVaqrVVaqrVVaqrVVaqrVVaqoA/sDP/6En4JPwSfun/1ZT3Vz3ZUgAo8WBAMgAMQUAARAQABgAGG/n9Bf6BgYAA/hIlKlUqlSqVSpVKpUqlUqVSqVKpVKlUmD+wM//oSfgk/BJ+6f/VlPdXPdlSACjrYEBLABxAgABEBAAGAcwCBr08s1NPLNQAPzk/sDP/6nBg58/KI/9x/+s2X+vwKOmgQGQANEBAAEQEAAYABhv9AwAAPzk/t7WHlDkWOQE//TRRhTH20CjqoEB9AARAgABEBAAGAAYb+f0AAP4T2jQ/sDP/6EdFDQ90/+rKe6ue7KkAKOpgQJYABECAAEQEAAYABhv9AwAA/JAsAD+34A/9GC4Dge+l5ExI9JIQACjo4ECvADRAQABEBAAGAAYb/QMAAD85P7ESGF/5Z2KzsVn/CAAo6aBAyAA0QEAARAQABgAGG/0DAAA/OSb/9COihoe6f/9b/6ggP0gAKOtgQOEABECAAEQEAAYABhv5/QAA/hPaND+7c7f/v9V4v4H/uN/84ia4ia4l8wAHFO7a5G7j7OBALeK94EB8YIBhvCBAw==";
 
 /// A deterministic RGB image with structure in every channel.
 fn rgb_image(width: u32, height: u32) -> DynamicImage {
@@ -297,7 +305,7 @@ mm_parity_tests! {
     qwen3_5 => "Qwen/Qwen3.5-0.8B" [Images],
     deepseek_v41 => "deepseek-ai/DeepSeek-V4.1-Flash" [Images, Alpha] as BFloat16,
     gemma4 => "google/gemma-4-E4B-it" [Images, Alpha, Audio],
-    glm53_flash => "zai-org/GLM-5.3-Flash" [Images, Alpha],
+    glm53_flash => "zai-org/GLM-5.3-Flash" [Images, Alpha, Video],
     inkling => "thinkingmachines/Inkling-Small" [Images, Audio],
     inkling2 => "thinkingmachines/Inkling-2-Mini" [Images],
     kimi_k25 => "moonshotai/Kimi-K2.5" [Images, Alpha],
