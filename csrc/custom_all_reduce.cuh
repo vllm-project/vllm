@@ -259,17 +259,20 @@ class CustomAllreduce {
     RankData* ptrs;
     cudaStreamCaptureStatus status;
     CUDACHECK(cudaStreamIsCapturing(stream, &status));
-    if (status == cudaStreamCaptureStatusActive) {
+    auto registered = buffers_.find(input);
+    if (registered != buffers_.end()) {
+      // Pre-registered buffers already hold every rank's pointer. Graphs
+      // must use them: peers mapped through symmetric memory on other nodes
+      // cannot be reached through CUDA IPC handles.
+      ptrs = registered->second;
+    } else if (status == cudaStreamCaptureStatusActive) {
       ptrs = d_rank_data_base_ + graph_unreg_buffers_.size();
       graph_unreg_buffers_.push_back(input);
     } else {
-      auto it = buffers_.find(input);
-      if (it == buffers_.end())
-        throw std::runtime_error(
-            "buffer address " +
-            std::to_string(reinterpret_cast<uint64_t>(input)) +
-            " is not registered!");
-      ptrs = it->second;
+      throw std::runtime_error(
+          "buffer address " +
+          std::to_string(reinterpret_cast<uint64_t>(input)) +
+          " is not registered!");
     }
 
     size /= d;
