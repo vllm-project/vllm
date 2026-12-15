@@ -10,10 +10,7 @@ import torch
 import torch.nn as nn
 
 from vllm.config import ModelConfig
-from vllm.config.expert_load import (
-    ExpertLoadStatsConfig,
-    resolve_expert_load_stats_mode,
-)
+from vllm.config.expert_load import ExpertLoadStatsConfig
 from vllm.config.utils import hash_config_cached
 from vllm.distributed.eplb.eplb_state import EplbState
 from vllm.distributed.expert_load import ExpertLoadState
@@ -22,6 +19,7 @@ from vllm.model_executor.models.interfaces import (
     MixtureOfExperts,
     get_mixture_of_experts_model,
 )
+from vllm.v1.worker.expert_load_stats import ExpertLoadStatsSettings
 
 if TYPE_CHECKING:
     from vllm.v1.worker.gpu.model_runner import GPUModelRunner
@@ -176,23 +174,12 @@ class EPLBController:
         self.suppressed = False
         self._has_registered_models = False
         self.stats_owner = False
-        stats_mode = resolve_expert_load_stats_mode(
-            stats_config,
-            (
-                parallel_config.eplb_config.log_balancedness
-                if stats_config is None and parallel_config.enable_eplb
-                else False
-            ),
-            eplb_enabled=parallel_config.enable_eplb,
+        self.stats_settings = ExpertLoadStatsSettings.resolve(
+            parallel_config, stats_config
         )
-        self.compatibility_reporting = stats_mode == "legacy"
-        self.stats_enabled = stats_mode == "explicit"
-        self.reporting_config = stats_config
-        if self.compatibility_reporting:
-            self.reporting_config = ExpertLoadStatsConfig(
-                enabled=True,
-                log_interval=parallel_config.eplb_config.log_balancedness_interval,
-            )
+        self.compatibility_reporting = self.stats_settings.mode == "legacy"
+        self.stats_enabled = self.stats_settings.mode == "explicit"
+        self.reporting_config = self.stats_settings.reporting_config
         self.stats_recording = False
         self._load_step_prepared = False
         self._load_step_clear = False

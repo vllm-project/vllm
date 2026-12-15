@@ -251,20 +251,31 @@ def _registered_stats_worker(rank: int, init_method: str, trace_dir: str) -> Non
                     raise ValueError("injected compatibility registration failure")
                 return SimpleNamespace(close=lambda: None)
 
-            with patch.object(
-                ExpertLoadStats,
-                "_create",
-                classmethod(create_with_one_rank_failure),
+            for registration_config, required in (
+                (compatibility_config, False),
+                (config, True),
             ):
-                assert (
-                    ExpertLoadStats.create(
-                        compatibility_config,
-                        torch.nn.Module(),
-                        device,
-                        compatibility_mode=True,
-                    )
-                    is None
-                )
+                with patch.object(
+                    ExpertLoadStats,
+                    "_create",
+                    classmethod(create_with_one_rank_failure),
+                ):
+                    if required:
+                        with pytest.raises(ValueError):
+                            ExpertLoadStats.create(
+                                registration_config,
+                                torch.nn.Module(),
+                                device,
+                            )
+                    else:
+                        assert (
+                            ExpertLoadStats.create(
+                                registration_config,
+                                torch.nn.Module(),
+                                device,
+                            )
+                            is None
+                        )
             assert not ExpertLoadStats.agree_optional_registration_attempt(
                 rank == 0, device, "draft"
             )
@@ -337,7 +348,6 @@ def _registered_stats_worker(rank: int, init_method: str, trace_dir: str) -> Non
                 draft_model,
                 device,
                 attempted=True,
-                enabled=True,
                 model_role="draft",
             )
             assert draft_stats is not None
@@ -376,7 +386,6 @@ def _registered_stats_worker(rank: int, init_method: str, trace_dir: str) -> Non
                     mismatched_draft,
                     device,
                     attempted=True,
-                    enabled=True,
                     model_role="draft",
                 )
                 is None
@@ -406,7 +415,6 @@ def _registered_stats_worker(rank: int, init_method: str, trace_dir: str) -> Non
                     error_model,
                     device,
                     attempted=True,
-                    enabled=True,
                     model_role="draft",
                 )
                 is None

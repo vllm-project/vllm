@@ -40,6 +40,7 @@ from vllm.v1.worker.expert_load_stats import (
     ExpertLoadStats,
     ExpertLoadStatsGroup,
     ExpertLoadStatsMetadata,
+    ExpertLoadStatsSettings,
     _advance_trace_window,
     _balancedness_range,
     _can_flush_trace_window_locally,
@@ -168,7 +169,6 @@ def test_dense_legacy_mode_skips_registration_vote(monkeypatch):
             None,
             torch.device("cpu"),
             attempted=False,
-            enabled=True,
             model_role="target",
         )
         is None
@@ -807,6 +807,34 @@ def test_compatibility_mode_is_resolved_from_omitted_config():
     )
     assert not explicitly_disabled.compatibility_reporting
     assert not explicitly_disabled.stats_enabled
+
+
+def test_owner_factories_use_resolved_trace_settings():
+    stats_config = ExpertLoadStatsConfig(
+        enabled=True, window_size=4, trace_output_dir="unused"
+    )
+    parallel_config = ParallelConfig(
+        enable_expert_parallel=True,
+        enable_eplb=True,
+        tensor_parallel_size=2,
+        eplb_config=EPLBConfig(rebalance=True, window_size=3),
+    )
+    vllm_config = VllmConfig(
+        expert_load_stats_config=stats_config, parallel_config=parallel_config
+    )
+    settings = ExpertLoadStatsSettings.resolve(parallel_config, stats_config)
+
+    load_state = ExpertLoadStats.create_state_owner(
+        vllm_config, torch.device("cpu"), settings=settings
+    )
+    metadata = ExpertLoadStats.create_metadata_owner(vllm_config, settings=settings)
+
+    assert load_state is not None
+    assert load_state.policy_window_size == 3
+    assert load_state.trace_window_size == stats_config.window_size
+    assert load_state.history_size == 3 + stats_config.window_size
+    assert metadata is not None
+    assert metadata.snapshot_capacity == 3
 
 
 def test_compatibility_reporting_does_not_commit_outside_policy_window():
@@ -1455,7 +1483,11 @@ def test_eplb_moe_runner_registers_one_shared_load_row(monkeypatch, compatibilit
         is_moe_model=True,
         data_parallel_rank=0,
         all2all_backend="passthrough",
-        eplb_config=SimpleNamespace(window_size=1, log_balancedness=compatibility),
+        eplb_config=SimpleNamespace(
+            window_size=1,
+            log_balancedness=compatibility,
+            log_balancedness_interval=1,
+        ),
     )
     config = SimpleNamespace(
         expert_load_stats_config=None if compatibility else stats_config,
@@ -1479,8 +1511,6 @@ def test_eplb_moe_runner_registers_one_shared_load_row(monkeypatch, compatibilit
         model,
         torch.device("cpu"),
         load_state_owner=owner,
-        config_override=stats_config if compatibility else None,
-        compatibility_mode=compatibility,
         map_metadata_owner=metadata,
         _registration_layout_agreed=True,
     )

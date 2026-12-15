@@ -23,6 +23,7 @@ import torch
 from vllm.config import VllmConfig
 from vllm.config.expert_load import (
     ExpertLoadStatsConfig,
+    ExpertLoadStatsMode,
     resolve_expert_load_stats_mode,
 )
 from vllm.config.utils import hash_config_cached
@@ -44,6 +45,33 @@ _EXPORT_WORK_IN_FLIGHT = 0
 _SUMMARY_WORK_LIMIT = 2
 _SUMMARY_WORK_LOCK = Lock()
 _SUMMARY_WORK_IN_FLIGHT = 0
+
+
+@dataclass(frozen=True, slots=True)
+class ExpertLoadStatsSettings:
+    mode: ExpertLoadStatsMode
+    reporting_config: ExpertLoadStatsConfig | None
+
+    @classmethod
+    def resolve(
+        cls, parallel_config: Any, stats_config: ExpertLoadStatsConfig | None
+    ) -> ExpertLoadStatsSettings:
+        mode = resolve_expert_load_stats_mode(
+            stats_config,
+            (
+                parallel_config.eplb_config.log_balancedness
+                if stats_config is None and parallel_config.enable_eplb
+                else False
+            ),
+            eplb_enabled=parallel_config.enable_eplb,
+        )
+        reporting_config = stats_config
+        if mode == "legacy":
+            reporting_config = ExpertLoadStatsConfig(
+                enabled=True,
+                log_interval=parallel_config.eplb_config.log_balancedness_interval,
+            )
+        return cls(mode, reporting_config)
 
 
 class _DaemonExportExecutor:
@@ -1216,21 +1244,17 @@ class ExpertLoadStats:
     @staticmethod
     def create_metadata_owner(
         vllm_config: VllmConfig,
+        *,
+        settings: ExpertLoadStatsSettings | None = None,
     ) -> ExpertLoadStatsMetadata | None:
         parallel = vllm_config.parallel_config
-        stats_config = vllm_config.expert_load_stats_config
-        mode = resolve_expert_load_stats_mode(
-            stats_config,
-            (
-                parallel.eplb_config.log_balancedness
-                if stats_config is None and parallel.enable_eplb
-                else False
-            ),
-            eplb_enabled=parallel.enable_eplb,
+        settings = settings or ExpertLoadStatsSettings.resolve(
+            parallel, vllm_config.expert_load_stats_config
         )
-        if mode == "disabled":
+        if settings.mode == "disabled":
             return None
         snapshot_capacity = 0
+        stats_config = settings.reporting_config
         if (
             stats_config is not None
             and stats_config.enabled
@@ -1241,24 +1265,21 @@ class ExpertLoadStats:
 
     @staticmethod
     def create_state_owner(
-        vllm_config: VllmConfig, device: torch.device
+        vllm_config: VllmConfig,
+        device: torch.device,
+        *,
+        settings: ExpertLoadStatsSettings | None = None,
     ) -> ExpertLoadState | None:
         parallel = vllm_config.parallel_config
-        stats_config = vllm_config.expert_load_stats_config
-        mode = resolve_expert_load_stats_mode(
-            stats_config,
-            (
-                parallel.eplb_config.log_balancedness
-                if stats_config is None and parallel.enable_eplb
-                else False
-            ),
-            eplb_enabled=parallel.enable_eplb,
+        settings = settings or ExpertLoadStatsSettings.resolve(
+            parallel, vllm_config.expert_load_stats_config
         )
+        stats_config = settings.reporting_config
         if not parallel.enable_eplb:
             return None
         trace_window_size = (
             stats_config.window_size
-            if mode != "disabled"
+            if settings.mode != "disabled"
             and stats_config is not None
             and stats_config.trace_output_dir
             else 0
@@ -1347,11 +1368,21 @@ class ExpertLoadStats:
             return str(value_dtype) if value_dtype is not None else None
 
         modules = _expert_load_registration_modules(model)
+
+        def is_native_megamoe(module: Any) -> bool:
+            return any(
+                cls.__name__ == "DeepGemmMegaMoEExperts"
+                and cls.__module__
+                == "vllm.model_executor.layers.fused_moe.deep_gemm_mega_moe"
+                for cls in type(module).__mro__
+            )
+
         module_types = tuple(
             (type(module).__module__, type(module).__qualname__)
             for module in modules
             if getattr(module, "moe_config", None) is not None
             or _is_aiter_mega_moe_experts(module)
+            or is_native_megamoe(module)
         )
         signature = []
         load_buffer_aliases: dict[int, int] = {}
@@ -1368,7 +1399,8 @@ class ExpertLoadStats:
         for module in modules:
             moe_config = getattr(module, "moe_config", None)
             is_aiter = _is_aiter_mega_moe_experts(module)
-            if moe_config is None and not is_aiter:
+            is_native = is_native_megamoe(module)
+            if moe_config is None and not is_aiter and not is_native:
                 continue
             layer_state = _expert_load_layer_state(module)
             routed_experts = getattr(module, "routed_experts", None)
@@ -1414,13 +1446,27 @@ class ExpertLoadStats:
                     getattr(module, "layer_id", None),
                     type(router).__module__ if router is not None else None,
                     type(router).__qualname__ if router is not None else None,
+                    getattr(module, "prefix", None),
                     getattr(
                         moe_config,
                         "num_logical_experts",
                         getattr(module, "num_logical_experts", None),
                     ),
-                    getattr(moe_config, "num_experts", None),
-                    getattr(moe_config, "sp_size", 1 if is_aiter else None),
+                    getattr(
+                        moe_config,
+                        "num_experts",
+                        getattr(module, "num_experts", None),
+                    ),
+                    getattr(
+                        moe_config,
+                        "sp_size",
+                        getattr(
+                            module,
+                            "expert_load_sp_size",
+                            1 if is_aiter else None,
+                        ),
+                    ),
+                    getattr(module, "num_local_experts", None),
                     getattr(module, "expert_placement_strategy", None),
                     type(quant_method).__module__ if quant_method is not None else None,
                     type(quant_method).__qualname__
@@ -1493,28 +1539,18 @@ class ExpertLoadStats:
         device: torch.device,
         *,
         attempted: bool,
-        enabled: bool,
         model_role: str,
+        settings: ExpertLoadStatsSettings | None = None,
         load_state_owner: ExpertLoadState | None = None,
         summary_job_owner: _SummaryJobOwner | None = None,
-        config_override: ExpertLoadStatsConfig | None = None,
-        compatibility_mode: bool = False,
         map_metadata_owner: ExpertLoadStatsMetadata | None = None,
         defer_trace_collective: bool = False,
     ) -> ExpertLoadStats | None:
-        if not enabled:
-            return None
         parallel = vllm_config.parallel_config
-        mode = resolve_expert_load_stats_mode(
-            vllm_config.expert_load_stats_config,
-            (
-                parallel.eplb_config.log_balancedness
-                if vllm_config.expert_load_stats_config is None and parallel.enable_eplb
-                else False
-            ),
-            eplb_enabled=parallel.enable_eplb,
+        settings = settings or ExpertLoadStatsSettings.resolve(
+            parallel, vllm_config.expert_load_stats_config
         )
-        if mode != "explicit" and not (mode == "legacy" and compatibility_mode):
+        if settings.mode == "disabled":
             return None
         if (
             model_role == "target"
@@ -1528,30 +1564,18 @@ class ExpertLoadStats:
             return None
         if not cls.agree_registration_layout(model, model_role, required=False):
             return None
-        stats = None
-        error = None
-        try:
-            stats = cls.create(
-                vllm_config,
-                model,
-                device,
-                model_role=model_role,
-                load_state_owner=load_state_owner,
-                summary_job_owner=summary_job_owner,
-                config_override=config_override,
-                compatibility_mode=compatibility_mode,
-                map_metadata_owner=map_metadata_owner,
-                defer_trace_collective=defer_trace_collective,
-                _registration_layout_agreed=True,
-            )
-        except Exception as exc:
-            error = exc
-        return cls.agree_registration_result(
-            stats,
-            error,
+        return cls._create_and_agree(
+            vllm_config,
+            model,
             device,
-            model_role,
+            model_role=model_role,
+            settings=settings,
+            load_state_owner=load_state_owner,
+            summary_job_owner=summary_job_owner,
+            map_metadata_owner=map_metadata_owner,
+            defer_trace_collective=defer_trace_collective,
             required=False,
+            registration_layout_agreed=True,
         )
 
     @classmethod
@@ -1562,26 +1586,18 @@ class ExpertLoadStats:
         device: torch.device,
         *,
         model_role: str = "target",
+        settings: ExpertLoadStatsSettings | None = None,
         load_state_owner: ExpertLoadState | None = None,
         summary_job_owner: _SummaryJobOwner | None = None,
-        config_override: ExpertLoadStatsConfig | None = None,
-        compatibility_mode: bool = False,
         map_metadata_owner: ExpertLoadStatsMetadata | None = None,
         defer_trace_collective: bool = False,
         _registration_layout_agreed: bool = False,
     ) -> ExpertLoadStats | None:
-        stats_config = vllm_config.expert_load_stats_config
         parallel = vllm_config.parallel_config
-        mode = resolve_expert_load_stats_mode(
-            stats_config,
-            (
-                parallel.eplb_config.log_balancedness
-                if stats_config is None and parallel.enable_eplb
-                else False
-            ),
-            eplb_enabled=parallel.enable_eplb,
+        settings = settings or ExpertLoadStatsSettings.resolve(
+            parallel, vllm_config.expert_load_stats_config
         )
-        if mode != "explicit" and not (mode == "legacy" and compatibility_mode):
+        if settings.mode == "disabled":
             return None
         if (
             model_role == "target"
@@ -1600,18 +1616,46 @@ class ExpertLoadStats:
                 model,
                 device,
                 model_role=model_role,
+                settings=settings,
                 load_state_owner=load_state_owner,
                 summary_job_owner=summary_job_owner,
-                config_override=config_override,
-                compatibility_mode=compatibility_mode,
                 map_metadata_owner=map_metadata_owner,
                 defer_trace_collective=defer_trace_collective,
                 _registration_layout_agreed=_registration_layout_agreed,
             )
 
-        required_registration = mode == "explicit"
-        if not cls.agree_registration_layout(
-            model, model_role, required=required_registration
+        return cls._create_and_agree(
+            vllm_config,
+            model,
+            device,
+            model_role=model_role,
+            settings=settings,
+            load_state_owner=load_state_owner,
+            summary_job_owner=summary_job_owner,
+            map_metadata_owner=map_metadata_owner,
+            defer_trace_collective=defer_trace_collective,
+            required=settings.mode == "explicit",
+            registration_layout_agreed=_registration_layout_agreed,
+        )
+
+    @classmethod
+    def _create_and_agree(
+        cls,
+        vllm_config: VllmConfig,
+        model: torch.nn.Module | None,
+        device: torch.device,
+        *,
+        model_role: str,
+        settings: ExpertLoadStatsSettings,
+        load_state_owner: ExpertLoadState | None,
+        summary_job_owner: _SummaryJobOwner | None,
+        map_metadata_owner: ExpertLoadStatsMetadata | None,
+        defer_trace_collective: bool,
+        required: bool,
+        registration_layout_agreed: bool,
+    ) -> ExpertLoadStats | None:
+        if not registration_layout_agreed and not cls.agree_registration_layout(
+            model, model_role, required=required
         ):
             return None
         stats = None
@@ -1622,22 +1666,21 @@ class ExpertLoadStats:
                 model,
                 device,
                 model_role=model_role,
+                settings=settings,
                 load_state_owner=load_state_owner,
                 summary_job_owner=summary_job_owner,
-                config_override=config_override,
-                compatibility_mode=compatibility_mode,
                 map_metadata_owner=map_metadata_owner,
                 defer_trace_collective=defer_trace_collective,
                 _registration_layout_agreed=True,
             )
-        except ValueError as exc:
+        except Exception as exc:
             error = exc
         return cls.agree_registration_result(
             stats,
             error,
             device,
             model_role,
-            required=required_registration,
+            required=required,
         )
 
     @classmethod
@@ -1648,16 +1691,19 @@ class ExpertLoadStats:
         device: torch.device,
         *,
         model_role: str = "target",
+        settings: ExpertLoadStatsSettings | None = None,
         load_state_owner: ExpertLoadState | None = None,
         summary_job_owner: _SummaryJobOwner | None = None,
-        config_override: ExpertLoadStatsConfig | None = None,
-        compatibility_mode: bool = False,
         map_metadata_owner: ExpertLoadStatsMetadata | None = None,
         defer_trace_collective: bool = False,
         _registration_layout_agreed: bool = False,
     ) -> ExpertLoadStats | None:
-        stats_config = config_override or vllm_config.expert_load_stats_config
         parallel = vllm_config.parallel_config
+        settings = settings or ExpertLoadStatsSettings.resolve(
+            parallel, vllm_config.expert_load_stats_config
+        )
+        stats_config = settings.reporting_config
+        compatibility_mode = settings.mode == "legacy"
         if stats_config is None or not stats_config.enabled:
             return None
         assert stats_config is not None
@@ -1682,17 +1728,10 @@ class ExpertLoadStats:
             )
             if isinstance(module, DeepGemmMegaMoEExperts):
                 tp_size = parallel.tensor_parallel_size
-                if (
-                    not has_shared_eplb_load
-                    and tp_size > 1
-                    and (
-                        not parallel.enable_eplb
-                        or module.expert_load_sp_size != tp_size
-                    )
-                ):
+                if not has_shared_eplb_load and tp_size > 1:
                     raise ValueError(
-                        "MegaMoE expert-load stats require EPLB-backed source "
-                        "sharding for TP greater than one"
+                        "MegaMoE expert-load stats require a shared EPLB load "
+                        "view for TP greater than one"
                     )
                 modules.append(module)
                 continue
@@ -1857,10 +1896,7 @@ class ExpertLoadStats:
             if (
                 _expert_load_layer_state(module) is not None
                 and shared is None
-                and not (
-                    isinstance(module, DeepGemmMegaMoEExperts)
-                    and not vllm_config.parallel_config.enable_eplb
-                )
+                and not isinstance(module, DeepGemmMegaMoEExperts)
             ):
                 raise ValueError("Expert-load stats require EPLB's physical load view")
             if shared is not None:
@@ -2656,7 +2692,6 @@ class ExpertLoadStats:
                 self._queue_report(
                     step, plan, trace_generations, summary_generations, maps
                 )
-            self.dropped = 0
 
     def _store_pending_summary(
         self,

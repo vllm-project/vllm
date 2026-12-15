@@ -53,7 +53,9 @@ from vllm.v1.worker.gpu.spec_decode.standalone_ar import speculator as ar_module
 from vllm.v1.worker.gpu.spec_decode.utils import get_drafter_hidden_states
 
 
-def test_zero_token_dp_call_without_stats_skips_unpaired_eplb_step():
+def test_zero_token_dp_call_without_stats_skips_unpaired_eplb_step(monkeypatch):
+    finish_eplb = Mock()
+    monkeypatch.setattr(model_runner_module, "finish_eplb_step_no_forward", finish_eplb)
     runner = Mock(
         parallel_config=ParallelConfig(data_parallel_size=2),
         expert_load_stats=None,
@@ -66,13 +68,12 @@ def test_zero_token_dp_call_without_stats_skips_unpaired_eplb_step():
     runner.draft_tokens_handler.begin_step.return_value = None
     runner._merge_ec_connector_no_forward.return_value = output
     scheduler_output = SchedulerOutput.make_empty()
-    scheduler_output.num_scheduled_tokens = {}
-    scheduler_output.total_num_scheduled_tokens = 0
 
     result = GPUModelRunner.execute_model(runner, scheduler_output)
 
     assert result is output
     runner.kv_connector.no_forward.assert_called_once_with(scheduler_output)
+    finish_eplb.assert_not_called()
 
 
 @pytest.mark.parametrize("eligible,expected_bound", [(True, 8), (False, None)])

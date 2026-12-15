@@ -91,12 +91,15 @@ when the selected provider exposes the physical load and destination ownership
 views. This includes a one-rank EP group, static placement, active EPLB maps,
 and ROCm AITER MegaMoE when EPLB is enabled. Native DeepGEMM MegaMoE supports
 TP>1 with active EPLB when its provider exposes source-shard ownership;
-standalone stats at TP>1 remain unsupported. Dense-only PP stages register no
-reporter. Standalone recording does not support the `moonep` or `passthrough`
-all-to-all backends or LoRA. An EPLB-backed provider can report through EPLB's
-shared pass with `passthrough`, because stats do not install a standalone
-recorder on that path. Unsupported explicit providers fail during startup;
-unsupported compatibility reporting warns once and skips the collector.
+standalone stats at TP>1 remain unsupported. At TP=1, a native MegaMoE draft
+without a shared EPLB load view may use standalone recording while EPLB is
+enabled for the target, subject to the standalone backend restrictions below.
+Dense-only PP stages register no reporter. Standalone recording does not
+support the `moonep` or `passthrough` all-to-all backends or LoRA. An
+EPLB-backed provider can report through EPLB's shared pass with `passthrough`,
+because stats do not install a standalone recorder on that path.
+Unsupported explicit providers fail during startup; unsupported compatibility
+reporting warns once and skips the collector.
 Existing EPLB restrictions still apply, including any limits on ubatching or
 context parallelism for a selected backend.
 

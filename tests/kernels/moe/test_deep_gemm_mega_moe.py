@@ -109,7 +109,6 @@ def _native_megamoe_stats_registration_worker(rank: int, init_method: str) -> No
         destroy_distributed_environment,
         destroy_model_parallel,
         ensure_model_parallel_initialized,
-        get_ep_group,
         get_tp_group,
     )
     from vllm.distributed.expert_load import ExpertLoadState
@@ -146,8 +145,10 @@ def _native_megamoe_stats_registration_worker(rank: int, init_method: str) -> No
         )
         native_model_config = SimpleNamespace(
             model="native-test",
+            is_moe=True,
             get_num_experts=lambda: 4,
             compile_factors=lambda: {},
+            sleep_mode_offload_cudagraph=False,
         )
         native_config.model_config = native_model_config
         with set_current_vllm_config(native_config):
@@ -180,6 +181,57 @@ def _native_megamoe_stats_registration_worker(rank: int, init_method: str) -> No
                     expert_load_sp_size=world_size,
                     prefix="model.layers.3.moe.experts",
                 )
+                mismatched_width = DeepGemmMegaMoEExperts(
+                    native_config,
+                    num_experts=4 if rank == 0 else 6,
+                    num_local_experts=2 if rank == 0 else 3,
+                    experts_start_idx=rank * (2 if rank == 0 else 3),
+                    num_logical_experts=4,
+                    top_k=2,
+                    hidden_size=128,
+                    intermediate_size=128,
+                    activation=MegaMoEActivation(),
+                    weight_format=MEGA_MOE_MXFP4,
+                    expert_load_sp_size=1,
+                    prefix="model.layers.4.moe.experts",
+                )
+                mismatched_layers = [experts]
+                if rank == 1:
+                    mismatched_layers.append(
+                        DeepGemmMegaMoEExperts(
+                            native_config,
+                            num_experts=4,
+                            num_local_experts=2,
+                            experts_start_idx=rank * 2,
+                            num_logical_experts=4,
+                            top_k=2,
+                            hidden_size=128,
+                            intermediate_size=128,
+                            activation=MegaMoEActivation(),
+                            weight_format=MEGA_MOE_MXFP4,
+                            expert_load_sp_size=1,
+                            prefix="model.layers.5.moe.experts",
+                        )
+                    )
+
+            assert not ExpertLoadStats.agree_registration_layout(
+                torch.nn.ModuleList([mismatched_width]), "draft", required=False
+            )
+            assert not ExpertLoadStats.agree_registration_layout(
+                torch.nn.ModuleList(mismatched_layers), "draft", required=False
+            )
+
+            assert (
+                ExpertLoadStats.create_optional(
+                    native_config,
+                    torch.nn.ModuleList([experts]),
+                    device,
+                    attempted=True,
+                    model_role="draft",
+                )
+                is None
+            )
+
             load_owner = ExpertLoadState(device, history_size=0)
             load_state = load_owner.add_model(1, 4)
             load_buffer = load_state.current_buffer
@@ -199,6 +251,20 @@ def _native_megamoe_stats_registration_worker(rank: int, init_method: str) -> No
             assert stats is not None
             assert get_tp_group().rank_in_group == rank
             assert stats.shared_count_observers == [True]
+            stats.warmup()
+            stats.active = True
+            stats.begin_step(4)
+            rank_summary = torch.zeros(
+                (1, world_size), dtype=torch.int64, device=device
+            )
+            stage_rank_summary = stats.reporter._stage_rank_summary
+
+            def capture_rank_summary(*args, **kwargs):
+                stage_rank_summary(*args, **kwargs)
+                if rank == 0:
+                    rank_summary.copy_(args[0])
+
+            stats.reporter._stage_rank_summary = capture_rank_summary
             load_buffer[0].copy_(
                 torch.tensor(
                     [1, 2, 0, 0] if rank == 0 else [0, 0, 3, 4],
@@ -206,8 +272,13 @@ def _native_megamoe_stats_registration_worker(rank: int, init_method: str) -> No
                     device=device,
                 )
             )
-            dist.all_reduce(stats.counts, group=get_ep_group().device_group)
-            assert stats.counts.tolist() == [[1, 2, 3, 4]]
+            stats.finish_step()
+            assert stats.report_snapshot.shape == (1, 1, 4)
+            if rank == 0:
+                torch.testing.assert_close(
+                    rank_summary,
+                    torch.tensor([[3, 7]], dtype=torch.int64, device=device),
+                )
     finally:
         if stats is not None:
             stats.close()
@@ -238,7 +309,8 @@ def test_native_megamoe_stats_registration():
     )
 
 
-def test_expert_load_stats_records_mega_moe_without_eplb(dist_init):
+@pytest.mark.parametrize("target_eplb_enabled", [False, True])
+def test_expert_load_stats_records_standalone_mega_moe(dist_init, target_eplb_enabled):
     from vllm.config import ParallelConfig, VllmConfig
     from vllm.config.expert_load import ExpertLoadStatsConfig
     from vllm.model_executor.layers.fused_moe.routed_experts_capturer import (
@@ -264,15 +336,28 @@ def test_expert_load_stats_records_mega_moe_without_eplb(dist_init):
         parallel_config=ParallelConfig(
             tensor_parallel_size=1,
             data_parallel_size=1,
+            prefill_context_parallel_size=2 if target_eplb_enabled else 1,
             enable_expert_parallel=True,
+            enable_eplb=target_eplb_enabled,
             is_moe_model=True,
             all2all_backend="deepep_high_throughput",
         ),
     )
 
-    stats = ExpertLoadStats.create(vllm_config, torch.nn.ModuleList([experts]), device)
+    model = torch.nn.ModuleList([experts])
+    if target_eplb_enabled:
+        stats = ExpertLoadStats.create_optional(
+            vllm_config,
+            model,
+            device,
+            attempted=True,
+            model_role="draft",
+        )
+    else:
+        stats = ExpertLoadStats.create(vllm_config, model, device)
 
     assert stats is not None
+    assert stats.model_role == ("draft" if target_eplb_enabled else "target")
     assert stats.shared_counts == [None]
     assert experts.capture_fn is None
     assert experts.expert_load_stats_fn is not None

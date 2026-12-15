@@ -444,10 +444,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if model is None and load_dummy_weights:
             self.load_config.load_format = "dummy"
         self.expert_load_state = ExpertLoadStats.create_state_owner(
-            self.vllm_config, self.device
+            self.vllm_config, self.device, settings=self.eplb.stats_settings
         )
         self.expert_load_stats_metadata = ExpertLoadStats.create_metadata_owner(
-            self.vllm_config
+            self.vllm_config, settings=self.eplb.stats_settings
         )
         self.eplb.prepare_load(self.expert_load_state, self.expert_load_stats_metadata)
         eplb_models_added = False
@@ -648,8 +648,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.device,
             load_state_owner=self.expert_load_state,
             summary_job_owner=self._summary_job_owner,
-            config_override=self.eplb.reporting_config,
-            compatibility_mode=self.eplb.compatibility_reporting,
+            settings=self.eplb.stats_settings,
             map_metadata_owner=self.expert_load_stats_metadata,
             defer_trace_collective=True,
         )
@@ -704,12 +703,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             draft_model,
             self.device,
             attempted=draft_registration_attempted,
-            enabled=(self.eplb.stats_enabled or self.eplb.compatibility_reporting),
             model_role="draft",
             load_state_owner=self.expert_load_state,
             summary_job_owner=self._summary_job_owner,
-            config_override=self.eplb.reporting_config,
-            compatibility_mode=self.eplb.compatibility_reporting,
+            settings=self.eplb.stats_settings,
             map_metadata_owner=self.expert_load_stats_metadata,
             defer_trace_collective=True,
         )
