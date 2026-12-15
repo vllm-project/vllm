@@ -171,6 +171,12 @@ def test_splitk_admission_preserves_decode_and_bounds_verification(
         options["mm_prefix"] = torch.zeros(
             (num_seqs, 1, 2), dtype=torch.int32, device="cpu"
         )
+    if current_platform.is_rocm():
+        from vllm.platforms import rocm as rocm_platform
+
+        # Keep the baseline admission table exercising default BLOCK_M=16
+        # (BLOCK_Q=2); gfx950's BLOCK_M=64 admission is tested separately below.
+        monkeypatch.setattr(rocm_platform, "on_gfx950", lambda: False)
     scratch = _scratch(options.pop("scratch_rows", num_seqs * query_len))
     assert _uses_splitk(monkeypatch, query_len, scratch, **options) is expected
 
@@ -608,6 +614,7 @@ def ref_paged_attn(
     scale: float,
     sliding_window: int | None = None,
     soft_cap: float | None = None,
+    causal: bool = True,
 ) -> torch.Tensor:
     num_seqs = len(query_lens)
     block_tables = block_tables.cpu().numpy()
@@ -635,7 +642,10 @@ def ref_paged_attn(
             v = torch.repeat_interleave(v, q.shape[1] // v.shape[1], dim=1)
         attn = torch.einsum("qhd,khd->hqk", q, k).float()
         empty_mask = torch.ones(query_len, kv_len)
-        mask = torch.triu(empty_mask, diagonal=kv_len - query_len + 1).bool()
+        if causal:
+            mask = torch.triu(empty_mask, diagonal=kv_len - query_len + 1).bool()
+        else:
+            mask = torch.zeros(query_len, kv_len, dtype=torch.bool)
         if sliding_window is not None:
             sliding_window_mask = (
                 torch.triu(
@@ -645,6 +655,11 @@ def ref_paged_attn(
                 .logical_not()
             )
             mask |= sliding_window_mask
+            if not causal:
+                right_mask = torch.triu(
+                    empty_mask, diagonal=kv_len - query_len + sliding_window
+                ).bool()
+                mask |= right_mask
         if soft_cap is not None and soft_cap > 0:
             attn = soft_cap * torch.tanh(attn / soft_cap)
         attn.masked_fill_(mask, float("-inf"))
@@ -1672,3 +1687,171 @@ def test_triton_unified_attn_window_aware_segments(
             sliding_window=sliding_window,
         )
         torch.testing.assert_close(output, ref_output, atol=1.5e-2, rtol=1e-2)
+
+
+@pytest.mark.parametrize(
+    "is_gfx950,query_len,options,expect_bm64,expect_3d",
+    [
+        # Qualifying causal 3D multi-token queries with q * nq > 16 on gfx950
+        # select BLOCK_M=64 (BLOCK_Q=8 for GQA=8), keeping B=8, Q=8 on 3D.
+        (True, 5, {"num_seqs": 4}, True, True),
+        (True, 8, {"num_seqs": 8}, True, True),
+        # Non-power-of-2 GQA ratio <= 8 and head_size <= 128 qualify (8*5=40 > 16).
+        (True, 8, {"num_seqs": 4, "num_query_heads": 5, "head_size": 96}, True, True),
+        # Shapes already fitting in BLOCK_M=16 (q * nq <= 16) stay on BLOCK_M=16.
+        (True, 2, {"num_seqs": 4}, False, True),
+        (True, 2, {"num_seqs": 4, "num_query_heads": 1}, False, True),
+        # 2D launches (exceeding seq_threshold_3D=8 or non-causal) keep BLOCK_M=16
+        # to avoid reducing CU occupancy on the 2D grid.
+        (True, 8, {"num_seqs": 9}, False, False),
+        (True, 8, {"num_seqs": 4, "causal": False}, False, False),
+        # Other non-qualifying cases keep default BLOCK_M=16.
+        (False, 8, {"num_seqs": 4}, False, False),
+        (True, 1, {"num_seqs": 4}, False, True),
+        (True, MAX_3D_QUERY_LEN + 1, {"num_seqs": 2}, False, False),
+        (True, 8, {"num_seqs": 2, "num_query_heads": 16}, False, False),
+        (True, 8, {"num_seqs": 2, "head_size": 256}, False, True),
+        (True, 8, {"num_seqs": 2, "batch_invariant": True}, False, False),
+    ],
+)
+def test_gfx950_block_m64_launch_selection(
+    monkeypatch, is_gfx950, query_len, options, expect_bm64, expect_3d
+) -> None:
+    """Verify gfx950 BLOCK_M=64 selection, launch params, and 3D admission."""
+    from vllm.platforms import rocm as rocm_platform
+
+    options = options.copy()
+    batch_invariant = options.pop("batch_invariant", False)
+    monkeypatch.setattr(attention, "is_batch_invariant", batch_invariant)
+    monkeypatch.setattr(attention, "is_gfx1100", False)
+    monkeypatch.setattr(attention, "is_gfx1201", False)
+    platform = type(current_platform)
+    monkeypatch.setattr(platform, "is_rocm", lambda self: True)
+    monkeypatch.setattr(platform, "is_cuda", lambda self: False)
+    monkeypatch.setattr(platform, "is_xpu", lambda self: False)
+    monkeypatch.setattr(rocm_platform, "on_gfx950", lambda: is_gfx950)
+
+    num_seqs = options["num_seqs"]
+    num_query_heads = options.get("num_query_heads", 8)
+    head_size = options.get("head_size", 128)
+    rows = num_seqs * query_len
+    scratch = [
+        torch.empty(
+            (rows, num_query_heads, 16, next_power_of_2(head_size)),
+            dtype=torch.float32,
+            device="cpu",
+        ),
+        torch.empty((rows, num_query_heads, 16), dtype=torch.float32, device="cpu"),
+        torch.empty((rows, num_query_heads, 16), dtype=torch.float32, device="cpu"),
+    ]
+    kernel, _ = _launch_kwargs(monkeypatch, query_len, scratch, **options)
+    assert kernel["BLOCK_M"] == (64 if expect_bm64 else 16)
+    assert kernel["IS_3D"] is expect_3d
+    if expect_bm64:
+        assert kernel.get("num_warps") == 4
+        assert kernel.get("num_stages") == 2
+    else:
+        assert "num_warps" not in kernel
+        assert "num_stages" not in kernel
+
+
+@pytest.mark.parametrize("num_heads", [(8, 1), (5, 1), (7, 1), (1, 1)])
+@pytest.mark.parametrize("head_size", [64, 96, 128])
+@pytest.mark.parametrize("causal", [True, False])
+@pytest.mark.parametrize("sliding_window", [None, 256])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@torch.inference_mode()
+def test_gfx950_block_m64_correctness(
+    num_heads: tuple[int, int],
+    head_size: int,
+    causal: bool,
+    sliding_window: int | None,
+    dtype: torch.dtype,
+) -> None:
+    """Correctness of gfx950 BLOCK_M=64 path across causal 3D split-K (including
+    B=36 > 32), non-causal 2D draft blocks, non-divisor GQA ratios, non-pow2
+    head sizes, ragged query lengths, and sliding windows."""
+    if not current_platform.is_rocm():
+        pytest.skip("ROCm gfx950 test")
+    from vllm.platforms.rocm import on_gfx950
+
+    if not on_gfx950():
+        pytest.skip("gfx950-only test")
+
+    torch.set_default_device(DEVICE_TYPE)
+    set_random_seed(0)
+    num_query_heads, num_kv_heads = num_heads
+    block_size = 16
+    scale = head_size**-0.5
+
+    # 36 sequences with ragged query lengths in [2, 8]: with default BLOCK_M=16
+    # (BLOCK_Q=2 at GQA=8) 36 * ceil(8/2) = 144 > 128 would fall back to 2D;
+    # with BLOCK_M=64 (BLOCK_Q=8) 36 * 1 <= 128 stays on the 3D split-K path
+    # when causal=True, and uses 2D when causal=False.
+    num_seqs = 36
+    q_lens = [8 if i % 3 == 0 else (2 + (i % 7)) for i in range(num_seqs)]
+    kv_lens = [max(q_lens[i], 32 + (i * 47) % 640) for i in range(num_seqs)]
+    total_q = sum(q_lens)
+    max_q = max(q_lens)
+    max_kv = max(kv_lens)
+    max_blocks_per_seq = (max_kv + block_size - 1) // block_size
+    num_blocks = num_seqs * max_blocks_per_seq
+
+    query = torch.randn(total_q, num_query_heads, head_size, dtype=dtype) * 0.5
+    key_cache = (
+        torch.randn(num_blocks, block_size, num_kv_heads, head_size, dtype=dtype) * 0.5
+    )
+    value_cache = (
+        torch.randn(num_blocks, block_size, num_kv_heads, head_size, dtype=dtype) * 0.5
+    )
+    cu_q = torch.tensor(
+        [0] + list(torch.cumsum(torch.tensor(q_lens), dim=0).tolist()),
+        dtype=torch.int32,
+    )
+    seqused_k = torch.tensor(kv_lens, dtype=torch.int32)
+    block_tables = torch.arange(num_blocks, dtype=torch.int32).view(
+        num_seqs, max_blocks_per_seq
+    )
+    output = torch.empty_like(query)
+
+    num_segments = 16
+    segm_shape = (total_q, num_query_heads, num_segments)
+    unified_attention(
+        q=query,
+        k=key_cache,
+        v=value_cache,
+        out=output,
+        cu_seqlens_q=cu_q,
+        seqused_k=seqused_k,
+        max_seqlen_q=max_q,
+        max_seqlen_k=max_kv,
+        softmax_scale=scale,
+        causal=causal,
+        window_size=(sliding_window - 1, 0) if sliding_window else (-1, -1),
+        block_table=block_tables,
+        softcap=0,
+        q_descale=None,
+        k_descale=None,
+        v_descale=None,
+        seq_threshold_3D=128,
+        num_par_softmax_segments=num_segments,
+        softmax_segm_output=torch.empty(
+            (*segm_shape, next_power_of_2(head_size)), dtype=torch.float32
+        ),
+        softmax_segm_max=torch.empty(segm_shape, dtype=torch.float32),
+        softmax_segm_expsum=torch.empty(segm_shape, dtype=torch.float32),
+    )
+
+    ref_output = ref_paged_attn(
+        query=query.clone(),
+        key_cache=key_cache,
+        value_cache=value_cache,
+        query_lens=q_lens,
+        kv_lens=kv_lens,
+        block_tables=block_tables,
+        scale=scale,
+        sliding_window=sliding_window,
+        causal=causal,
+    )
+    tol = 2e-2 if dtype == torch.bfloat16 else 1e-2
+    torch.testing.assert_close(output, ref_output, atol=tol, rtol=tol)

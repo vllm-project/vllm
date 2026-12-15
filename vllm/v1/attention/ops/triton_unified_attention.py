@@ -1149,6 +1149,43 @@ def unified_attention(
     launch_num_stages: int | None = None
     tuned_prefill_tile: int | None = None
 
+    # On gfx950, causal multi-token short queries on the 3D split-K path whose
+    # query-head rows exceed the default BLOCK_M=16 tile (e.g. spec-decode
+    # verify Q=4..8, GQA=8 -> 32..64 rows) launch 2-4 Q blocks per sequence
+    # under BLOCK_M=16 (BLOCK_Q=2), re-reading KV per Q block and tripping
+    # seq_threshold_3D early (e.g. B >= 33 at Q=8, threshold=128). Promoting to
+    # BLOCK_M=64 (BLOCK_Q=8) folds each sequence into one Q block and keeps
+    # larger batches on the 3D split-K path (~1.7-1.8x faster on MI350X at
+    # B=36..64, Q=8, GQA=8). Keep 2D launches (where fewer Q blocks reduce CU
+    # occupancy) and shapes that already fit in BLOCK_M=16 on the default tile.
+    if (
+        current_platform.is_rocm()
+        and not is_batch_invariant
+        and 1 < max_seqlen_q <= MAX_3D_QUERY_LEN
+        and num_queries_per_kv <= 8
+        and max_seqlen_q * num_queries_per_kv > BLOCK_M
+        and head_size <= 128
+        and q.element_size() == 2
+        and use_causal
+        and not use_per_seq_causal
+        and not use_mm_prefix
+        and seq_threshold_3D is not None
+        and num_par_softmax_segments is not None
+        and softmax_segm_output is not None
+        and softmax_segm_max is not None
+        and softmax_segm_expsum is not None
+        and softmax_segm_max.shape[0] >= q.shape[0]
+        and num_seqs * triton.cdiv(max_seqlen_q, 64 // num_queries_per_kv)
+        <= seq_threshold_3D
+    ):
+        from vllm.platforms.rocm import on_gfx950
+
+        if on_gfx950():
+            BLOCK_M = 64
+            BLOCK_Q = BLOCK_M // num_queries_per_kv
+            launch_num_warps = 4
+            launch_num_stages = 2
+
     # Prefill-shaped head_size 256 batches (diffusion-gemma canvas, gemma-4
     # sliding layers) are under-tiled by the decode defaults. BLOCK_M=32 is
     # ~2x faster on B200 (128 KV tile, 8 warps) and ~1.6x on B70 (4 warps:
