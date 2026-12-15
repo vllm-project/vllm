@@ -2511,19 +2511,34 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         # 1.2: Process the remaining part
         conv_input_non_spec = mixed_qkv_non_spec
         num_decode_tokens = attn_metadata.num_decode_tokens
+        split_non_spec = (
+            spec_sequence_masks is None
+            and attn_metadata.num_prefills > 0
+            and attn_metadata.num_decodes > 0
+        )
+        can_use_fused_prefill_conv = (
+            self.conv1d.bias is None
+            and self.activation in ("silu", "swish")
+            and self.A_log.dtype == torch.float32
+            and not envs.VLLM_BATCH_INVARIANT
+        )
         prefill_post_conv = None
+        conv_output_decode = None
+        use_split_fused_conv = False
         if (
             attn_metadata.num_prefills > 0
             and attn_metadata.num_decodes == 0
-            and self.conv1d.bias is None
-            and self.activation in ("silu", "swish")
+            and mixed_qkv_non_spec is not None
+            and can_use_fused_prefill_conv
             and gdn_prefill_conv_supported(
-                mixed_qkv, conv_weights, conv_state, self.head_k_dim, self.head_v_dim
+                mixed_qkv_non_spec,
+                conv_weights,
+                conv_state,
+                self.head_k_dim,
+                self.head_v_dim,
             )
-            and not envs.VLLM_BATCH_INVARIANT
         ):
             # Prefill portion: conv + post-conv prep in one kernel.
-            assert mixed_qkv_non_spec is not None
             assert a_non_spec is not None and b_non_spec is not None
             prefill_post_conv = gdn_prefill_conv(
                 mixed_qkv_non_spec,
@@ -2541,6 +2556,60 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 output_g_exp=self.gdn_prefill_backend == "flashinfer",
                 beta_scale=self.beta_scale,
             )
+        elif (
+            split_non_spec
+            and mixed_qkv_non_spec is not None
+            and can_use_fused_prefill_conv
+            and gdn_prefill_conv_supported(
+                mixed_qkv_non_spec[num_decode_tokens:],
+                conv_weights,
+                conv_state,
+                self.head_k_dim,
+                self.head_v_dim,
+            )
+        ):
+            # Mixed non-spec decode + prefill: convolve decodes into a fresh
+            # contiguous buffer (preserving the read-only mixed_qkv input and
+            # full raw_qkv coordinates for checkpoint export), and run the
+            # fused conv + post-conv kernel on the prefill tail.
+            assert non_spec_state_indices_tensor is not None
+            assert attn_metadata.prefill_query_start_loc is not None
+            assert attn_metadata.prefill_state_indices is not None
+            assert attn_metadata.prefill_has_initial_state is not None
+            decode_in = mixed_qkv_non_spec[:num_decode_tokens]
+            conv_output_decode = causal_conv1d_update(
+                decode_in,
+                conv_state,
+                conv_weights,
+                self.conv1d.bias,
+                self.activation,
+                conv_state_indices=non_spec_state_indices_tensor[
+                    : attn_metadata.num_decodes
+                ],
+                validate_data=False,
+                out=torch.empty(
+                    decode_in.shape,
+                    dtype=decode_in.dtype,
+                    device=decode_in.device,
+                ),
+            )
+            prefill_post_conv = gdn_prefill_conv(
+                mixed_qkv_non_spec[num_decode_tokens:],
+                conv_weights,
+                conv_state,
+                query_start_loc=attn_metadata.prefill_query_start_loc,
+                cache_indices=attn_metadata.prefill_state_indices,
+                has_initial_state=attn_metadata.prefill_has_initial_state,
+                a=a[num_decode_tokens:],
+                b=b[num_decode_tokens:],
+                A_log=self.A_log,
+                dt_bias=self.dt_bias,
+                num_k_heads=self.num_k_heads // self.tp_size,
+                head_dim=self.head_k_dim,
+                output_g_exp=self.gdn_prefill_backend == "flashinfer",
+                beta_scale=self.beta_scale,
+            )
+            use_split_fused_conv = True
         elif attn_metadata.convolve_decodes_separately:
             # Decodes use the decode conv kernel, as in a decode-only step.
             assert mixed_qkv_non_spec is not None
@@ -2628,12 +2697,6 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         else:
             mixed_qkv_non_spec = None
 
-        # Split mixed non-spec-decode+prefill to process independently
-        split_non_spec = (
-            spec_sequence_masks is None
-            and attn_metadata.num_prefills > 0
-            and attn_metadata.num_decodes > 0
-        )
         # AITER's fused prefill when it takes the batch (q/k/v are then raw
         # conv output views).
         fused_prefill = None
@@ -2802,18 +2865,24 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             core_attn_out_spec, last_recurrent_state = None, None
 
         # 2.2: Process non-spec-decode part
+        decode_in_place = False
         if split_non_spec:
+            if conv_output_decode is not None:
+                decode_conv_out = conv_output_decode
+            else:
+                assert mixed_qkv_non_spec is not None
+                decode_conv_out = mixed_qkv_non_spec[:num_decode_tokens]
             if self.use_replayssm:
                 out_decode = torch.empty(
                     num_decode_tokens,
                     1,
                     self.num_v_heads // self.tp_size,
                     self.head_v_dim,
-                    dtype=mixed_qkv_non_spec.dtype,  # type: ignore[union-attr]
-                    device=mixed_qkv_non_spec.device,  # type: ignore[union-attr]
+                    dtype=decode_conv_out.dtype,
+                    device=decode_conv_out.device,
                 )
                 self._replayssm_decode(
-                    mixed_qkv_non_spec[:num_decode_tokens].contiguous(),  # type: ignore[index]
+                    decode_conv_out.contiguous(),
                     a[:num_decode_tokens],
                     b[:num_decode_tokens],
                     non_spec_state_indices_tensor[: attn_metadata.num_decodes],  # type: ignore[index]
@@ -2821,9 +2890,32 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                     attn_metadata,
                 )
                 core_attn_out_decode = out_decode.transpose(0, 1)
+            elif (
+                use_split_fused_conv
+                and self.enable_packed_recurrent_decode
+                and decode_conv_out.stride(-1) == 1
+                and core_attn_out.is_contiguous()
+            ):
+                assert non_spec_state_indices_tensor is not None
+                fused_recurrent_gated_delta_rule_packed_decode(
+                    mixed_qkv=decode_conv_out,
+                    a=a[:num_decode_tokens],
+                    b=b[:num_decode_tokens],
+                    A_log=self.A_log,
+                    dt_bias=self.dt_bias,
+                    scale=self.head_k_dim**-0.5,
+                    initial_state=ssm_state,
+                    out=core_attn_out[:num_decode_tokens].unsqueeze(1),
+                    ssm_state_indices=non_spec_state_indices_tensor[
+                        : attn_metadata.num_decodes
+                    ],
+                    use_qk_l2norm_in_kernel=True,
+                )
+                core_attn_out_decode = None
+                decode_in_place = True
             else:
                 query_decode, key_decode, value_decode = self.rearrange_mixed_qkv(
-                    mixed_qkv_non_spec[:num_decode_tokens]  # type: ignore[index]
+                    decode_conv_out
                 )
                 core_attn_out_decode, _ = fused_sigmoid_gating_delta_rule_update(
                     A_log=self.A_log,
@@ -2966,11 +3058,18 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                     0, prefill_state_indices.long(), 0
                 )
 
-            if split_non_spec and prefill_in_place:
+            if split_non_spec and decode_in_place:
+                if not prefill_in_place:
+                    core_attn_out[num_decode_tokens:num_actual_tokens] = (
+                        core_attn_out_non_spec.squeeze(0)
+                    )
+            elif split_non_spec and prefill_in_place:
+                assert core_attn_out_decode is not None
                 core_attn_out[:num_decode_tokens] = core_attn_out_decode.squeeze(0)
             elif split_non_spec:
                 # Stitch the peeled decode outputs in front of the prefill
                 # outputs (decode-first order).
+                assert core_attn_out_decode is not None
                 core_attn_out_non_spec = torch.cat(
                     [core_attn_out_decode, core_attn_out_non_spec], dim=1
                 )
@@ -3006,7 +3105,11 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 core_attn_out.index_copy_(
                     0, spec_token_indx, core_attn_out_spec.squeeze(0)
                 )
-        if core_attn_out_non_spec is not None and not prefill_in_place:
+        if (
+            core_attn_out_non_spec is not None
+            and not prefill_in_place
+            and not decode_in_place
+        ):
             if non_spec_slice is not None:
                 core_attn_out[non_spec_slice] = core_attn_out_non_spec.squeeze(0)
             else:
