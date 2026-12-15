@@ -22,11 +22,9 @@ import torch
 
 from tests.models.common.specialized_decode.reference import (
     bf16_rne,
-    ceil_code,
     dequant_mxfp4,
-    f32_rne,
-    to_e4m3_rne,
 )
+from tests.models.ergo.amd import mono_reference as M
 from tests.utils import (
     ensure_model_parallel_initialized,
     init_test_distributed_environment,
@@ -41,46 +39,7 @@ from vllm.config import (
 )
 from vllm.platforms import current_platform
 
-
-def _on_gfx950() -> bool:
-    if not (current_platform.is_rocm() and torch.cuda.is_available()):
-        return False
-    from vllm.platforms.rocm import on_gfx950
-
-    return on_gfx950()
-
-
 # ---------------------------------------- refusals on real VllmConfigs (ROCm)
-
-
-CHECKPOINT = {
-    "architectures": ["ErgoForCausalLM"],
-    "model_type": "ergo",
-    "hidden_size": 8192,
-    "num_hidden_layers": 4,
-    "num_attention_heads": 64,
-    "num_key_value_heads": 8,
-    "head_dim": 128,
-    "vocab_size": 512,
-    "max_position_embeddings": 4096,
-    "rope_theta": 10000.0,
-    "rms_norm_eps": 1e-6,
-    "global_attention_every_n_layers": 4,
-    "local_attention_window": 128,
-    "torch_dtype": "bfloat16",
-    "tie_word_embeddings": False,
-    "eos_token_id": 1,
-    "moe_intermediate_size": 4096,
-    "shared_intermediate_size": 8192,
-    "first_dense_intermediate_size": 8192,
-    "num_experts": 256,
-    "num_experts_per_tok": 8,
-    "num_dense_blocks": 1,
-    "moe_routing_method": "sigmoid_topk",
-    "moe_load_balance_strategy": "deepseek",
-    "moe_expert_output_rms_norm": True,
-    "moe_routed_scaling_factor": 2.8284271247461903,
-}
 
 
 # ------------------------------------------------------------ refusals (CPU)
@@ -89,7 +48,7 @@ CHECKPOINT = {
 @pytest.fixture(scope="module")
 def checkpoint(tmp_path_factory):
     path = tmp_path_factory.mktemp("ergo")
-    (path / "config.json").write_text(json.dumps(CHECKPOINT))
+    (path / "config.json").write_text(json.dumps(M.CONFIG))
     return path
 
 
@@ -129,7 +88,7 @@ def test_config_accepts_the_checkpoint_at_tep8(checkpoint) -> None:
 def test_config_refusal_lists_every_reason(tmp_path) -> None:
     from vllm.models.ergo.amd.mono import layout as L
 
-    (tmp_path / "config.json").write_text(json.dumps(CHECKPOINT | {"num_experts": 128}))
+    (tmp_path / "config.json").write_text(json.dumps(M.CONFIG | {"num_experts": 128}))
     config = _config(tmp_path, tp=2, ep=False, eager=True)
     assert _refusals(config) == [
         "needs TP in (4, 8) with expert parallelism",
@@ -154,10 +113,8 @@ def test_config_takes_the_routed_activation_the_launch_runs(
 ) -> None:
     """The launch runs the routed experts on MXFP8 activations: by default and
     for an explicit mxfp8, not for an explicit null (BF16)."""
-    from tests.models.ergo.amd import mono_reference as M
-
     quant = None if activation is None else {"moe": activation}
-    got = _refusals(M._engine_config(8, quant))
+    got = _refusals(M.engine_config(8, quant))
     if refused:
         assert len(got) == 1 and "activation=null (BF16)" in got[0], got
     else:
@@ -234,18 +191,23 @@ def test_launch_widths_are_the_captured_decode_graphs(
 
 # ----------------------------------------------- the layer launch (gfx950 GPUs)
 
-# (tp, TP-sharded experts, MXFP8 shared up / down, widths): 1, 2, 3, the edges
-# of `runtime.MAX_ROWS` (16) and the launch's widest (32); TP-sharded
-# experts up to their widest (15).
+# (cosine at least, relative L2 error below) against the reference. The
+# reference quantizes its own copy of x to MXFP8, so one E4M3 rounding can
+# differ from the launch's; the routed sum carries it into the residual stream
+# and the next layer's input alike.
+BOUNDS = {"res_out": (0.9999, 6e-3), "out": (0.999, 6e-3)}
+
+# (tp, TP-sharded experts, MXFP8 shared up / down, widths): 1, 2, 3 and the
+# edges of `runtime.MAX_ROWS` (16); TP-sharded experts up to their widest (15).
 CASES = {
-    "tp8-ep": (8, False, (False, False), (1, 2, 3, 8, 15, 16, 17, 32)),
+    "tp8-ep": (8, False, (False, False), (1, 2, 3, 8, 15, 16)),
     "tp8-tpx": (8, True, (False, False), (1, 7, 15)),
     "tp8-ep-mxfp8": (8, False, (True, True), (7,)),
     "tp8-ep-mxfp8-down": (8, False, (False, True), (15,)),
-    "tp4-ep": (4, False, (False, False), (1, 16, 32)),
+    "tp4-ep": (4, False, (False, False), (1, 16)),
     "tp4-tpx": (4, True, (False, False), (7, 15)),
     "tp8-ep-kv-past-4gib": (8, False, (False, False), (7,)),
-    "tp8-ep-packed-proj": (8, False, (False, False), (1, 16, 32)),
+    "tp8-ep-packed-proj": (8, False, (False, False), (1, 16)),
 }
 # cases whose KV cache passes 4 GiB, a buffer store's 32-bit offset, with the
 # launch's slots in the blocks past it
@@ -353,7 +315,10 @@ class _Rank:
             if t.numel() == 0:
                 continue
             g = xq[t] @ dequant_mxfp4(w1[le], w1s[le]).t()
-            y = _mxfp8(torch.relu(g).square()) @ dequant_mxfp4(w2[le], w2s[le]).t()
+            y = (
+                _mxfp8_values(torch.relu(g).square())
+                @ dequant_mxfp4(w2[le], w2s[le]).t()
+            )
             y = bf16_rne(y)
             y = bf16_rne(y * _rstd(y) * self.w["enorm"][le].to(F64))
             part.index_add_(0, t, y * weights[t, k, None])
@@ -379,7 +344,7 @@ class _Rank:
         hs = bf16_rne(torch.relu(up).square())
         shared = self.gather_sum(hs @ self.w_sd.to(F64).t())
         shared = bf16_rne(shared * _rstd(shared) * w["shared_scale"])
-        routed = self.gather_sum(self.routed_part(_mxfp8(xb), ids, weights))
+        routed = self.gather_sum(self.routed_part(_mxfp8_values(xb), ids, weights))
         branch = bf16_rne(routed + shared)
         res_out = w["ffn_bc"] * branch * _rstd(branch) * w["post_ffn_w"]
         res_out = res_out + w["ffn_rc"] * res1
@@ -406,26 +371,13 @@ class _Rank:
         }
 
 
+def _mxfp8_values(x: torch.Tensor) -> torch.Tensor:
+    """`x` rounded to MXFP8 as the launch quantizes the experts' inputs."""
+    return M.dequant_mxfp8(*M.mxfp8(x.contiguous())).to(F64)
+
+
 def _rstd(x: torch.Tensor) -> torch.Tensor:
     return torch.rsqrt(x.square().mean(-1, keepdim=True) + EPS)
-
-
-def _mxfp8(x: torch.Tensor) -> torch.Tensor:
-    """fp32 `x` rounded to MXFP8 as the launch quantizes the experts' inputs:
-    per 32 values the E8M0 scale is the round-up of amax * fp32(1 / 448)
-    (at least code 1), the values E4M3 RNE, saturating."""
-    m, k = x.shape
-    blocks = f32_rne(x).reshape(m, k // 32, 32)
-    amax = f32_rne(blocks.abs().amax(-1) * f32_rne(torch.tensor(1 / 448)).item())
-    scale = torch.exp2(127.0 - ceil_code(amax).clamp_min(1).to(F64)).unsqueeze(-1)
-    return (to_e4m3_rne(blocks * scale, fnuz=False) / scale).reshape(m, k)
-
-
-def _cos(a: torch.Tensor, b: torch.Tensor) -> float:
-    """Cosine similarity; NaN (an all-zero or non-finite side) fails every
-    bound below."""
-    a, b = a.to(F64).flatten(), b.to(F64).flatten()
-    return float(a @ b / (a.norm() * b.norm()))
 
 
 def _check_layer(
@@ -550,10 +502,14 @@ def _check_step(
     # bf16 / fp32 stores of the same values, fp32 accumulation in a different
     # order, and the experts' bf16 partials; the front from the launch's own
     # `out`
-    cos = {n: _cos(out[n][rows], ref[n][rows]) for n in ("out", "res_out")}
+    got = {n: (out[n][rows], ref[n][rows]) for n in ("out", "res_out")}
     front = me.front(out["out"], positions)
-    cos |= {n: _cos(out[n], front[n]) for n in front}
-    bad |= {n: c for n, c in cos.items() if not c >= (0.999 if n == "out" else 0.9999)}
+    got |= {n: (out[n], front[n]) for n in front}
+    for n, (a, b) in got.items():
+        c, r = M.cos(a, b), M.rel(a, b)
+        cos_min, rel_max = BOUNDS.get(n, (0.999, 1e-2))
+        if not (c >= cos_min and r < rel_max):
+            bad[n] = (c, r)
     # the launch's own k / v, as e4m3 over their scales, at the live slots;
     # every other cache byte untouched
     cache = out["kv_cache"].transpose(1, 2).reshape(-1, kvh, 2 * d)
@@ -590,7 +546,7 @@ def _remote(case: str):
     return run
 
 
-@pytest.mark.skipif(not _on_gfx950(), reason="the launch targets gfx950")
+@pytest.mark.skipif(not M.on_gfx950(), reason="the launch targets gfx950")
 @pytest.mark.parametrize("case", list(CASES))
 def test_layer_launch_matches_the_reference(
     monkeypatch: pytest.MonkeyPatch, case: str

@@ -100,7 +100,7 @@ def on_gfx950() -> bool:
 # ---------------------------------------------------------------- the model
 
 
-def _engine_config(tp: int, quant: dict | None = None):
+def engine_config(tp: int, quant: dict | None = None):
     from vllm.engine.arg_utils import EngineArgs
 
     model_dir = Path(tempfile.mkdtemp(prefix="ergo_mono_"))
@@ -177,7 +177,7 @@ def _fill(name: str, t: torch.Tensor, rank: int) -> None:
         t.copy_(randn(0.02))
 
 
-def build_model(tp: int, rank: int, device, quant: dict | None = None):
+def build_model(tp: int, rank: int, device):
     """(vllm config, `ErgoModel`, every MoE layer's MXFP4 experts as loaded:
     layer -> (w13, w13 scale, w2, w2 scale), `[local experts, N, K / 2]` and
     `[local experts, N, K / 32]` uint8) on this rank. Its attention computes
@@ -187,7 +187,7 @@ def build_model(tp: int, rank: int, device, quant: dict | None = None):
     from vllm.models.ergo.amd.model import ErgoModel
     from vllm.utils.torch_utils import set_default_torch_dtype
 
-    vc = _engine_config(tp, quant)
+    vc = engine_config(tp)
     with set_current_vllm_config(vc), set_default_torch_dtype(BF16), device:
         model = ErgoModel(vllm_config=vc, prefix="model")
     for name, p in model.named_parameters():
