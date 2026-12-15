@@ -59,10 +59,12 @@ class RocmAiterUnifiedAttentionMetadata(RocmAttentionMetadata):
     mixed_decode_max_seq_len: int = 0
     mixed_prefill_cu_seqlens_q: torch.Tensor | None = None
     mixed_prefill_max_seq_len: int = 0
-    # Cached per-step length-balanced workgroup map shared across all global
-    # full-attention layers using FlyDSL gqa_verify_hd128: (is_capturing, map).
-    verify_hd128_map: (
-        tuple[bool, tuple[int, int, torch.Tensor, torch.Tensor]] | None
+    # Cached per-step length-balanced workgroup maps shared across global
+    # full-attention layers using FlyDSL gqa_verify_hd128, keyed by
+    # (is_capturing, max_seqlen_q, num_kv_heads, num_seqs).
+    verify_hd128_maps: (
+        dict[tuple[bool, int, int, int], tuple[int, int, torch.Tensor, torch.Tensor]]
+        | None
     ) = None
 
 
@@ -78,18 +80,29 @@ class RocmAiterUnifiedAttentionMetadataBuilder(RocmAttentionMetadataBuilder):
     # Step-dependent fields reference persistent input buffers directly.
     supports_draft_decode_metadata_update = True
 
+    def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
+        super().__init__(kv_cache_spec, layer_names, vllm_config, device)
+        spec_config = vllm_config.speculative_config
+        self._adaptive_verification = bool(
+            spec_config is not None and spec_config.enable_adaptive_verification
+        )
+
     def build(
         self,
         common_prefix_len: int,
         common_attn_metadata: CommonAttentionMetadata,
         fast_build: bool = False,
+        *,
+        _allow_mixed_split: bool = True,
     ) -> RocmAiterUnifiedAttentionMetadata:
         base = super().build(common_prefix_len, common_attn_metadata, fast_build)
         metadata = RocmAiterUnifiedAttentionMetadata(
             **{f.name: getattr(base, f.name) for f in fields(RocmAttentionMetadata)}
         )
         if (
-            not fast_build
+            _allow_mixed_split
+            and not fast_build
+            and not self._adaptive_verification
             and _MIXED_DECODE_MAX_Q_LEN > 0
             and base.max_query_len > _MIXED_DECODE_MAX_Q_LEN
         ):
@@ -121,12 +134,12 @@ class RocmAiterUnifiedAttentionMetadataBuilder(RocmAttentionMetadataBuilder):
 
     def update_draft_decode_metadata(self, _metadata: RocmAttentionMetadata) -> None:
         if isinstance(_metadata, RocmAiterUnifiedAttentionMetadata):
-            _metadata.verify_hd128_map = None
+            _metadata.verify_hd128_maps = None
 
     def build_for_cudagraph_capture(
         self, common_attn_metadata: CommonAttentionMetadata
     ) -> RocmAttentionMetadata:
-        attn_metadata = self.build(0, common_attn_metadata)
+        attn_metadata = self.build(0, common_attn_metadata, _allow_mixed_split=False)
         # Avoid capturing the real maximum sequence length while preserving
         # query_start_loc, which unified attention consumes during replay.
         attn_metadata.seq_lens.fill_(1)
@@ -270,8 +283,13 @@ class RocmAiterUnifiedAttentionImpl(RocmAttentionImpl):
         from vllm.platforms.rocm import on_gfx11
 
         self.unified_attention = unified_attention
-        # RDNA3 has no low precision MMA, preserve query precision
-        self.supports_quant_query_input = not on_gfx11()
+        vllm_config = get_current_vllm_config_or_none()
+        disable_q_quant = (
+            vllm_config is not None
+            and vllm_config.attention_config.disable_flashinfer_q_quantization
+        )
+        # RDNA3 has no low precision MMA; also honor explicit BF16-Q config.
+        self.supports_quant_query_input = not on_gfx11() and not disable_q_quant
 
         # Layout flag: must mirror get_kv_cache_shape, which is attn_type
         # agnostic because the allocation is shared across layers.
@@ -298,10 +316,6 @@ class RocmAiterUnifiedAttentionImpl(RocmAttentionImpl):
                 kv_cache_dtype=kv_cache_dtype,
             )
         )
-        if self._use_gqa_verify_hd128:
-            logger.info_once(
-                "Using FlyDSL length-balanced gqa_verify_hd128 for global FP8-KV verify"
-            )
 
     def _causal_attention(
         self,
@@ -322,7 +336,7 @@ class RocmAiterUnifiedAttentionImpl(RocmAttentionImpl):
             self._use_gqa_verify_hd128
             and output_scale is None
             and 1 <= max_seqlen_q <= 9
-            and query.shape[0] == seqused_k.shape[0] * max_seqlen_q
+            and query.shape[0] > 0
             and layer._k_scale is not None
             and layer._v_scale is not None
         ):
@@ -331,14 +345,18 @@ class RocmAiterUnifiedAttentionImpl(RocmAttentionImpl):
             )
 
             capturing = torch.cuda.is_current_stream_capturing()
-            cached = (
-                attn_metadata.verify_hd128_map
+            map_key = (
+                capturing,
+                int(max_seqlen_q),
+                int(key_cache.shape[2]),
+                int(seqused_k.shape[0]),
+            )
+            maps = (
+                attn_metadata.verify_hd128_maps
                 if isinstance(attn_metadata, RocmAiterUnifiedAttentionMetadata)
                 else None
             )
-            cached_map = (
-                cached[1] if cached is not None and cached[0] == capturing else None
-            )
+            cached_map = maps.get(map_key) if maps is not None else None
             res = fast_verify_hd128(
                 q=query,
                 k=key_cache,
@@ -351,13 +369,20 @@ class RocmAiterUnifiedAttentionImpl(RocmAttentionImpl):
                 v_scale=layer._v_scale,
                 query_len=max_seqlen_q,
                 cached_map=cached_map,
+                cu_seqlens_q=cu_seqlens_q,
             )
             if res is not None:
+                logger.info_once(
+                    "Using FlyDSL length-balanced gqa_verify_hd128 for "
+                    "global FP8-KV verify"
+                )
                 if (
                     isinstance(attn_metadata, RocmAiterUnifiedAttentionMetadata)
                     and cached_map is None
                 ):
-                    attn_metadata.verify_hd128_map = (capturing, res)
+                    if attn_metadata.verify_hd128_maps is None:
+                        attn_metadata.verify_hd128_maps = {}
+                    attn_metadata.verify_hd128_maps[map_key] = res
                 return
 
         self.unified_attention(
