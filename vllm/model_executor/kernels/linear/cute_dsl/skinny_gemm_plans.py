@@ -312,10 +312,11 @@ SM100_SKINNY_GEMM_PLANS: dict[tuple[int, int], SkinnyGemmPlan] = {
     (25600, 5120): {
         1: SkinnyGemmConfig(1, 32, 1, vector_width=4, static_k=5120),
     },
-    # 14B TP1 gate_up.
+    # 14B / Qwen3.8-27B TP1 gate_up.
     (34816, 5120): {
         1: SkinnyGemmConfig(1, 32, 2, k_unroll=4, vector_width=4, static_k=5120),
         2: SkinnyGemmConfig(2, 128, 2, k_unroll=4, vector_width=4, static_k=5120),
+        4: SkinnyGemmConfig(4, 64, 4, k_unroll=1, vector_width=4, static_k=5120),
     },
     # 14B TP4 lm_head, 32B TP4 lm_head.
     (37984, 5120): {
@@ -371,10 +372,26 @@ SM100_SKINNY_GEMM_PLANS: dict[tuple[int, int], SkinnyGemmPlan] = {
         1: SkinnyGemmConfig(1, 160, 2, vector_width=4, static_k=12800),
         2: SkinnyGemmConfig(2, 64, 4, k_unroll=2, static_k=12800),
     },
-    # 14B TP1 down.
+    # 14B / Qwen3.8-27B TP1 down.
     (5120, 17408): {
         1: SkinnyGemmConfig(1, 128, 2, k_unroll=4, vector_width=4, static_k=17408),
         2: SkinnyGemmConfig(2, 128, 4, vector_width=4, static_k=17408),
+        4: SkinnyGemmConfig(4, 128, 4, k_unroll=1, vector_width=8, static_k=17408),
+    },
+    # Qwen3.8-27B TP1 GDN in_proj_ba, out_proj/o_proj, and FullAttn qkv_proj.
+    (96, 5120): {
+        4: SkinnyGemmConfig(4, 64, 2, k_unroll=2, vector_width=8, static_k=5120),
+        8: SkinnyGemmConfig(8, 160, 2, k_unroll=2, vector_width=4, static_k=5120),
+        12: SkinnyGemmConfig(12, 128, 4, k_unroll=2, vector_width=4, static_k=5120),
+        16: SkinnyGemmConfig(16, 128, 2, k_unroll=2, vector_width=4, static_k=5120),
+    },
+    (5120, 6144): {
+        4: SkinnyGemmConfig(4, 128, 2, k_unroll=1, vector_width=8, static_k=6144),
+        8: SkinnyGemmConfig(8, 64, 4, k_unroll=1, vector_width=4, static_k=6144),
+        12: SkinnyGemmConfig(12, 64, 2, k_unroll=1, vector_width=8, static_k=6144),
+    },
+    (14336, 5120): {
+        4: SkinnyGemmConfig(4, 64, 4, k_unroll=4, vector_width=4, static_k=5120),
     },
     # 32B TP1 down.
     (5120, 25600): {
