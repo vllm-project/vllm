@@ -245,6 +245,13 @@ The following endpoints **do not require authentication** even when `--api-key` 
 - `/score` - Scoring API (non-`/v1` variant)
 - `/rerank` - Reranking API (non-`/v1` variant)
 
+**LoRA adapter endpoints (only when `--enable-lora` is set and `VLLM_ALLOW_RUNTIME_LORA_UPDATING=True`):**
+
+These SageMaker-compatible routes call the same handlers as the protected `/v1/load_lora_adapter` and `/v1/unload_lora_adapter` endpoints, but `--api-key` does not cover them:
+
+- `POST /adapters` - Load a LoRA adapter (can alter model behavior)
+- `DELETE /adapters/{adapter_name}` - Unload a LoRA adapter
+
 **Operational control endpoints (only when `"generate"` task is supported):**
 
 - `/scale_elastic_ep` - Trigger scaling operations
@@ -267,13 +274,6 @@ The following endpoints **do not require authentication** even when `--api-key` 
 - `/ping` - SageMaker health check
 - `/version` - Version information
 - `/load` - Server load metrics
-
-**LoRA adapter endpoints (only when `--enable-lora` is set and `VLLM_ALLOW_RUNTIME_LORA_UPDATING=True`):**
-
-These SageMaker-compatible routes call the same handlers as the protected `/v1/load_lora_adapter` and `/v1/unload_lora_adapter` endpoints, but `--api-key` does not cover them:
-
-- `POST /adapters` - Load a LoRA adapter (can alter model behavior)
-- `DELETE /adapters/{adapter_name}` - Unload a LoRA adapter
 
 **Tokenizer information endpoint (only when `--enable-tokenizer-info-endpoint` is set):**
 
