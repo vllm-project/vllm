@@ -226,15 +226,8 @@ RUN if [ "${INSTALL_RUBIN_PRERELEASE}" = "true" ]; then \
         : > /pins/rubin-prerelease.txt; \
     fi
 # Extract only the uv settings that affect test dependencies.
-COPY pyproject.toml /tmp/pyproject.toml
-RUN { echo '[tool.uv]'; \
-        awk '/^[[:space:]]*\[tool\.uv\][[:space:]]*(#.*)?$/{f=1; next} /^[[:space:]]*\[/{f=0} \
-            f && !/^[[:space:]]*(#|$)/' /tmp/pyproject.toml; \
-    } > /pins/uv-pyproject.toml \
-    && python3 -c "import tomllib; \
-        full = tomllib.load(open('/tmp/pyproject.toml', 'rb')); \
-        uv_stub = tomllib.load(open('/pins/uv-pyproject.toml', 'rb')); \
-        assert full.get('tool', {}).get('uv', {}) == uv_stub.get('tool', {}).get('uv', {}), '[tool.uv] extraction mismatch'"
+COPY pyproject.toml tools/ci/extract_uv_config.py /tmp/
+RUN python3 /tmp/extract_uv_config.py /tmp/pyproject.toml /pins/uv-pyproject.toml
 
 #################### BASE BUILD IMAGE ####################
 # Install PyTorch here and defer other runtime dependencies until after compilation.
@@ -550,8 +543,6 @@ WORKDIR /workspace
 
 # Copy pre-built csrc wheel directly
 COPY --from=csrc-build /workspace/dist /precompiled-wheels
-# Exclude .git (~362 MB) so it is not exported in the mode=max cache
-# layer on every commit; the RUNs below bind-mount .git when needed.
 COPY --exclude=.git . .
 
 # Drop the pre-built Rust artifacts into the source tree. setup.py detects
@@ -1187,9 +1178,14 @@ RUN --mount=type=bind,from=build,src=/workspace/dist,target=/tmp/vllm-dist \
 
 # Prepare the source tree independently of test dependencies.
 FROM toolchain AS test-src
-COPY . /src
+COPY --exclude=.git --exclude=.ci-merge-base . /src
 # Keep the editable install source off the import path.
 RUN cd /src && mkdir src && mv vllm src/vllm
+# A shallow checkout may lack origin/main or a common ancestor (exit 1).
+RUN --mount=type=bind,source=.git,target=/git \
+    git -c safe.directory='*' --git-dir=/git show-ref --verify --quiet refs/remotes/origin/main \
+    && git -c safe.directory='*' --git-dir=/git merge-base HEAD origin/main > /src/.ci-merge-base \
+    || { test "$?" = 1 && rm -f /src/.ci-merge-base; }
 
 # Link each tree separately so Python edits can reuse compiled layers.
 FROM test-deps AS test
