@@ -1659,14 +1659,6 @@ class _ModelRegistry:
         model_info, _ = self.inspect_model_cls(architectures, model_config)
         return model_info.supports_multimodal
 
-    def is_multimodal_raw_input_only_model(
-        self,
-        architectures: str | list[str],
-        model_config: ModelConfig,
-    ) -> bool:
-        model_info, _ = self.inspect_model_cls(architectures, model_config)
-        return model_info.supports_multimodal_raw_input_only
-
     def is_pp_supported_model(
         self,
         architectures: str | list[str],
