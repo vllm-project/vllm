@@ -2367,8 +2367,9 @@ _AITER_SITUV2_ACT_ENV = {
 def _resolve_situv2_activation() -> str:
     """VLLM_ROCM_USE_AITER_MOE_SITUV2 -> a4w4 | a8w4 | a16w4.
 
-    auto (default) means a8w4 on gfx1250 and MI325X, a16w4 on the other gfx942
-    parts and a4w4 elsewhere; the legacy 1 means a4w4 and legacy 0 a16w4.
+    auto (default) means a8w4 on gfx1250 and MI325X, a16w4 on MI300X, MI300A
+    and MI308X (the rest of gfx942), and a4w4 elsewhere; the legacy 1 means
+    a4w4 and legacy 0 a16w4.
     """
     value = envs.VLLM_ROCM_USE_AITER_MOE_SITUV2.lower()
     if value == "auto" and current_platform.is_rocm():

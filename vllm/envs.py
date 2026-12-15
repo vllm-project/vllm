@@ -1417,7 +1417,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # Activation dtype for the Kimi-K3 SiTU MXFP4 MoE (AITER FlyDSL SiTUv2):
     # auto, a4w4, a8w4 or a16w4. auto is a8w4 on gfx1250 and MI325X, a16w4 on
-    # the other gfx942 parts and a4w4 elsewhere. Legacy 1/0 mean a4w4/a16w4.
+    # MI300X, MI300A and MI308X (the rest of gfx942), and a4w4 elsewhere.
+    # Legacy 1/0 mean a4w4/a16w4.
     "VLLM_ROCM_USE_AITER_MOE_SITUV2": env_with_choices(
         "VLLM_ROCM_USE_AITER_MOE_SITUV2",
         "auto",
