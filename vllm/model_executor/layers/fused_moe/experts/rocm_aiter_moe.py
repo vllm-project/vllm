@@ -1064,9 +1064,6 @@ class AiterMxfp4Experts(AiterExperts):
                 return False, "this model or layout keeps its AITER activation policy"
         return True, None
 
-    @staticmethod
-    def _supports_no_act_and_mul() -> bool:
-        return True
 
     @classmethod
     def _supports_relu2_expert_parallel(cls) -> bool:
