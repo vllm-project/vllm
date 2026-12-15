@@ -108,6 +108,9 @@ def _draft(rank: int, soft_cap: float | None, greedy: bool):
     """The speculator, the sharded loop and the fused head of this rank."""
     from types import SimpleNamespace
 
+    from transformers import PreTrainedConfig
+
+    from vllm.config import KernelConfig, SpeculativeConfig, VllmConfig
     from vllm.models.muse_spark.amd.ops import fused_markov_sampling as fms
     from vllm.models.muse_spark.amd.ops.fused_draft_head import (
         MuseSparkFusedDraftHead,
@@ -136,11 +139,13 @@ def _draft(rank: int, soft_cap: float | None, greedy: bool):
     start, end = rank * WIDTH, min(VOCAB, (rank + 1) * WIDTH)
     local = lm_head[start : start + WIDTH].contiguous()
     model.output_soft_cap_temp = soft_cap
-    model.vllm_config = SimpleNamespace(
-        kernel_config=SimpleNamespace(monokernel=True),
-        speculative_config=SimpleNamespace(num_speculative_tokens=N_SPEC),
+    model.vllm_config = VllmConfig(
+        kernel_config=KernelConfig(monokernel=True),
+        speculative_config=SpeculativeConfig(
+            method="ngram", num_speculative_tokens=N_SPEC
+        ),
     )
-    model.config = SimpleNamespace(hidden_size=HIDDEN)
+    model.config = PreTrainedConfig(hidden_size=HIDDEN)
     model.lm_head = SimpleNamespace(weight=local)
     # Plain bf16 logits, as the launch computes them.
     model.logits_processor = _PlainLogits()

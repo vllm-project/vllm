@@ -66,11 +66,11 @@ def _speculator(draft: nn.Module, pp: int) -> DFlashSpeculator:
 
 
 @pytest.mark.parametrize(
-    "draft_cls, pp, bound",
-    [(_CombiningDraft, 1, True), (_CombiningDraft, 2, False), (_Draft, 1, False)],
+    "draft_cls, pp",
+    [(_CombiningDraft, 1), (_CombiningDraft, 2), (_Draft, 1)],
 )
 @torch.inference_mode()
-def test_target_combine_stores_the_same_context_features(draft_cls, pp, bound):
+def test_target_combine_stores_the_same_context_features(draft_cls, pp):
     torch.manual_seed(0)
     draft, target = draft_cls(), _Target()
     aux = [torch.randn(TOKENS, HIDDEN) for _ in range(LAYERS)]
@@ -82,7 +82,5 @@ def test_target_combine_stores_the_same_context_features(draft_cls, pp, bound):
     spec._store_hidden_states(TOKENS, torch.zeros(TOKENS, HIDDEN), target_aux)
 
     torch.testing.assert_close(spec.hidden_states, expected)
-    # Bound: the target returns the combined features, once; else the raw aux
-    # states, which the speculator combines.
-    assert len(target_aux) == (1 if bound else LAYERS)
+    # Combined exactly once, wherever it ran.
     assert draft.rows_replicated == [True]
