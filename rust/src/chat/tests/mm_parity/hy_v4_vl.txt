@@ -20,8 +20,17 @@ feature 0: image at 15+10 (8 embeds: 0 1*8 0)
   pixel_values: flat dim=0 slices=[Slice(SliceSpec { start: Some(0), stop: Some(24), step: None })] cpu=false F32 [24, 768] sha256:9cced4b67bc8a70f9625b816
 
 ## exif
-prompt (45 tokens): 120000 13251 120001 120039 59785 287 62 4138 506 25 19369 120025 120000 3717 120001 120118 120120*18 120119 46196 269 6347 13 120025 120000 611 10372 120001 120029
-feature 0: image at 15+20 (18 embeds: 0 1*18 0)
-  image_grid_thw: batched cpu=true I64 [3] sha256:0fed49e30ed4002a27807cde = [1, 6, 10]
+prompt (47 tokens): 120000 13251 120001 120039 59785 287 62 4138 506 25 19369 120025 120000 3717 120001 120118 120120*20 120119 46196 269 6347 13 120025 120000 611 10372 120001 120029
+feature 0: image at 15+22 (20 embeds: 0 1*20 0)
+  image_grid_thw: batched cpu=true I64 [3] sha256:0d10885ced6fecab87e5684d = [1, 10, 6]
   image_patch_counts: batched cpu=true I64 [] sha256:3fe8adee83a670dd3131f667 = [60]
-  pixel_values: flat dim=0 slices=[Slice(SliceSpec { start: Some(0), stop: Some(60), step: None })] cpu=false F32 [60, 768] sha256:4440e53b8bc5518acbba8ed7
+  pixel_values: flat dim=0 slices=[Slice(SliceSpec { start: Some(0), stop: Some(60), step: None })] cpu=false F32 [60, 768] sha256:105807c9ea3341aa305507a1
+
+## video
+prompt (187 tokens): 120000 13251 120001 120039 59785 287 62 4138 506 25 19369 120025 120000 3717 120001 120122 27 15 13 17 10253 29 120118 120124*72 120119 27 15 13 21 10253 29 120118 120124*72 120119 120123 46196 269 6347 13 120025 120000 611 10372 120001 120029
+feature 0: video at 15+162 (144 embeds: 0*8 1*72 0*8 1*72 0 0)
+  pixel_values_videos: flat dim=0 slices=[Slice(SliceSpec { start: Some(0), stop: Some(512), step: None })] cpu=false F32 [512, 768] sha256:0e0aa90588b1f87d4a5e6f87
+  video_grid_thw: batched cpu=true I64 [3] sha256:eb48a663c9f264d997a6e24d = [2, 16, 16]
+  video_patch_counts: batched cpu=true I64 [] sha256:01f629f0807a547c90252f65 = [512]
+  video_timestamp_counts: batched cpu=true I64 [] sha256:d86e8112f3c4c4442126f8e9 = [2]
+  video_timestamps: flat dim=0 slices=[Slice(SliceSpec { start: Some(0), stop: Some(2), step: None })] cpu=true F32 [2] sha256:05d45b783921b298b4ead1be

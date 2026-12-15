@@ -63,7 +63,6 @@ pub use self::input::{ImageDetail, MediaContentPart, MultimodalInput};
 use self::kwargs::{Batch, ItemKwargs};
 pub use self::media::SAMPLE_FPS;
 use self::media::{Fetcher, MediaItem};
-use self::models::Checkpoint;
 pub(crate) use self::models::register_builtin;
 pub use self::registry::MultimodalRegistry;
 use self::timing::MM_STAGE_TARGET;
@@ -365,14 +364,13 @@ struct Family {
 impl MultimodalModelInfo {
     /// Load and resolve multimodal support from model files.
     ///
-    /// Families implemented here are consulted first, then dynamo-multimodal
-    /// resolves the family from the checkpoint directory. Returns `Ok(None)`
-    /// for a text-only model: no family and no media preprocessor config (or
-    /// every modality limited to 0). A model whose media the engine accepts
-    /// but the frontend can serve none of is an error, so it fails at launch
-    /// instead of rejecting every media request. A modality the family takes
-    /// but no lane serves is warned about and rejected per request. File
-    /// read/parse failures are errors too.
+    /// dynamo-multimodal resolves the family from the checkpoint directory.
+    /// Returns `Ok(None)` for a text-only model: no family and no media
+    /// preprocessor config (or every modality limited to 0). A model whose
+    /// media the engine accepts but the frontend can serve none of is an
+    /// error, so it fails at launch instead of rejecting every media request.
+    /// A modality the family takes but no lane serves is warned about and
+    /// rejected per request. File read/parse failures are errors too.
     pub fn from_paths(
         model_id: String,
         model_type: Option<String>,
@@ -423,47 +421,12 @@ impl MultimodalModelInfo {
         let sampling_rate = (audio_config.as_ref())
             .and_then(|config| config.get("sampling_rate")?.as_u64()?.try_into().ok());
 
-        let image_processor = (image_config.clone())
-            .map(|config| {
-                resolve_processor_config_overrides(config, mm_processor_kwargs, "images_kwargs")
-            })
-            .transpose()?;
-        let video_processor = (video_config.or(image_config))
-            .map(|config| {
-                resolve_processor_config_overrides(config, mm_processor_kwargs, "videos_kwargs")
-            })
-            .transpose()?;
-        let token_id = |token: &str| tokenizer.token_to_id(token);
-        let token = |id: u32| tokenizer.id_to_token(id);
-        let checkpoint = Checkpoint {
-            model_type: registry.resolve_alias(&model_type),
-            config: &config,
-            image_processor: image_processor.as_ref(),
-            video_processor: video_processor.as_ref(),
-            token_id: &token_id,
-            token: &token,
-        };
         let mut family = None;
-        for local in registry.local_families() {
-            if let Some(found) = (local.build)(&checkpoint)? {
-                family = Some(Family {
-                    processor: found.processor,
-                    kwargs: Arc::new(local.kwargs),
-                    placeholders: found.placeholders,
-                    image_tag: None,
-                    audio_rate: None,
-                    keeps_alpha: false,
-                    video_frames: found.video_frames,
-                });
-                break;
-            }
-        }
         let mut refusal = None;
         // A family may need only config.json, which declares its modalities.
         let names_media = has_media_config || declared.contains(&true);
-        if family.is_none()
-            && let Some(dir) = checkpoint_dir(&files, names_media)
-                .map_err(|error| multimodal!("failed to link the model files: {error}"))?
+        if let Some(dir) = checkpoint_dir(&files, names_media)
+            .map_err(|error| multimodal!("failed to link the model files: {error}"))?
         {
             let dir = dir.as_ref().either(|dir| *dir, tempfile::TempDir::path);
             let mut settings = dmm_media_settings(&files, mm_processor_kwargs)?;

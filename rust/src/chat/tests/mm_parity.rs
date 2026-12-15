@@ -346,5 +346,5 @@ mm_parity_tests! {
     phi3_v => "microsoft/Phi-3.5-vision-instruct" [Images, Alpha, Exif],
     step3_vl => "stepfun-ai/Step3-VL-10B" [Images, Exif, Wide],
     step3p7 => "stepfun-ai/Step-3.7-Flash" [Images, Exif, Wide],
-    hy_v4_vl => "tencent/Hy4" [Images, Alpha, Exif],
+    hy_v4_vl => "tencent/Hy4" [Images, Alpha, Exif, Video],
 }

@@ -9,9 +9,7 @@ use std::sync::Arc;
 
 use dynamo_multimodal::engine_fields::{FieldLayout, FieldNames, rename};
 use dynamo_multimodal::models::muse_spark::MuseSparkAudioSpec;
-use dynamo_multimodal::processor::{
-    MmFamilyProcessor, Modality, ProcessedItem, Tensor, TensorData,
-};
+use dynamo_multimodal::processor::{MmFamilyProcessor, ProcessedItem, Tensor, TensorData};
 use dynamo_multimodal::registry::ProcessorSpec;
 use dynamo_multimodal::video::VideoOptions;
 use dynamo_multimodal::video::sample::{RequestFps, plan_frames};
@@ -116,7 +114,7 @@ pub(super) fn dmm_family(spec: &ProcessorSpec, sampling_rate: Option<u32>) -> Op
             }
             [Some(ids.image), video, None]
         }
-        ProcessorSpec::Glm5NextImage(_) => {
+        ProcessorSpec::Glm5NextImage(_) | ProcessorSpec::HyV4Vl(_) => {
             let rule = spec.frame_rule().ok().flatten();
             if let Some(rule) = rule {
                 video_frames = Some(Arc::new(
@@ -212,39 +210,6 @@ pub(super) fn engine_fields(
     })
 }
 
-/// HY4-VL images and video: flat patches, their grid and row count, and a
-/// video's timestamps, one per merged frame.
-pub(super) fn hy_v4_vl(batch: &mut Batch, index: usize) -> Result<MmKwargsItem> {
-    let item = &mut batch.items[index];
-    let patches = scalar(rows(&item.feature));
-    let kwargs = match item.modality {
-        Modality::Video => {
-            let timestamps = aux(item, "video_timestamps")?;
-            let count = rows(timestamps);
-            let timestamps = float(timestamps, ModelDtype::Float32)?;
-            Kwargs::default()
-                .flat(
-                    "pixel_values_videos",
-                    false,
-                    float(&mut item.feature, batch.dtype)?,
-                )
-                .batched("video_grid_thw", true, int(aux(item, "video_grid_thw")?)?)
-                .batched("video_patch_counts", true, patches)
-                .batched("video_timestamp_counts", true, scalar(count))
-                .flat("video_timestamps", true, timestamps)
-        }
-        _ => Kwargs::default()
-            .batched("image_grid_thw", true, int(aux(item, "image_grid_thw")?)?)
-            .batched("image_patch_counts", true, patches)
-            .flat(
-                "pixel_values",
-                false,
-                float(&mut item.feature, batch.dtype)?,
-            ),
-    };
-    Ok(kwargs.0)
-}
-
 #[derive(Default)]
 pub(crate) struct Kwargs(pub MmKwargsItem);
 
@@ -277,11 +242,6 @@ impl Kwargs {
         });
         self.insert(key, MmKwargValue::Tensor(tensor), field)
     }
-}
-
-pub(crate) fn aux<'a>(item: &'a mut ProcessedItem, name: &str) -> Result<&'a mut Tensor> {
-    (item.aux.iter_mut().find(|(key, _)| key == name).map(|(_, tensor)| tensor))
-        .ok_or_else(|| multimodal!("processed item has no `{name}` tensor"))
 }
 
 /// A float tensor in the wire dtype `dtype`. Its data moves out; its shape
@@ -332,39 +292,9 @@ fn plain_ints(tensor: &Tensor) -> Result<MmKwargValue> {
     }
 }
 
-pub(crate) fn scalar(value: usize) -> WireTensor {
-    WireTensor::from_i64(Vec::new(), vec![value as i64]).expect("one element")
-}
-
-pub(crate) fn rows(tensor: &Tensor) -> usize {
-    tensor.shape.first().copied().unwrap_or(1)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn video_item(rows: usize, aux: Vec<(&str, TensorData)>) -> ProcessedItem {
-        ProcessedItem {
-            modality: Modality::Video,
-            feature_token_count: rows,
-            feature: Tensor {
-                shape: vec![rows, 4],
-                data: TensorData::F32(vec![0.0; rows * 4]),
-            },
-            aux: (aux.into_iter())
-                .map(|(name, data)| {
-                    let shape = vec![match &data {
-                        TensorData::F32(values) => values.len(),
-                        TensorData::I64(values) => values.len(),
-                        _ => unreachable!(),
-                    }];
-                    (name.to_owned(), Tensor { shape, data })
-                })
-                .collect(),
-            geometry: None,
-        }
-    }
 
     /// Each kwarg's field, `keep_on_cpu` flag, dtype and shape.
     fn layouts(kwargs: ItemKwargs, item: ProcessedItem) -> Vec<String> {
@@ -392,29 +322,9 @@ mod tests {
     }
 
     #[test]
-    fn hy_v4_vl_video_ships_timestamps_flat_and_counts_on_cpu() {
-        let item = video_item(
-            8,
-            vec![
-                ("video_grid_thw", TensorData::I64(vec![2, 2, 2])),
-                ("video_timestamps", TensorData::F32(vec![0.0, 0.5])),
-            ],
-        );
-        expect_test::expect![[r#"
-            [
-                "pixel_values_videos: flat keep_on_cpu=false float32 [8, 4]",
-                "video_grid_thw: batched keep_on_cpu=true int64 [3]",
-                "video_patch_counts: batched keep_on_cpu=true int64 []",
-                "video_timestamp_counts: batched keep_on_cpu=true int64 []",
-                "video_timestamps: flat keep_on_cpu=true float32 [2]",
-            ]
-        "#]]
-        .assert_debug_eq(&layouts(Arc::new(hy_v4_vl), item));
-    }
-
-    #[test]
     fn list_fields_ship_plain_ints() {
         use dynamo_multimodal::models::nemotron_vl::{NemotronVlProcessor, NemotronVlSpec};
+        use dynamo_multimodal::processor::Modality;
 
         let spec: NemotronVlSpec = serde_json::from_value(json!({
             "image_token_id": 18,
