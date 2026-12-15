@@ -793,6 +793,7 @@ async def test_beam_search_completion(client: openai.AsyncOpenAI):
         prompt="The capital of France is",
         n=3,
         max_tokens=8,
+        logprobs=1,
         temperature=0.0,
         extra_body={"use_beam_search": True, "return_token_ids": True},
     )
@@ -800,6 +801,12 @@ async def test_beam_search_completion(client: openai.AsyncOpenAI):
     assert [choice["index"] for choice in choices] == [0, 1, 2]
     beams = [tuple(choice["token_ids"]) for choice in choices]
     assert len(set(beams)) == 3
+    for choice in choices:
+        logprobs = choice["logprobs"]
+        for token, top in zip(
+            logprobs["tokens"], logprobs["top_logprobs"], strict=True
+        ):
+            assert token in top
 
     usage = completion.usage
     assert usage.prompt_tokens == len(choices[0]["prompt_token_ids"])
