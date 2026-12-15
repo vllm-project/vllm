@@ -11,11 +11,12 @@ logits (task="generate").
 import asyncio
 import math
 import time
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from fastapi import Request
 from pydantic import Field, model_validator
 
+import vllm.envs as envs
 from vllm.engine.protocol import EngineClient
 from vllm.entrypoints.generate.base.protocol import validate_cache_salt
 from vllm.entrypoints.generate.label_reads import next_token_label_reads
@@ -64,12 +65,20 @@ class GenerativeScoringRequest(OpenAIBaseModel):
         ...,
         description="The query text or pre-tokenized query token IDs.",
     )
-    items: list[str] | list[list[int]] = Field(
+    items: (
+        Annotated[
+            list[str], Field(max_length=envs.VLLM_MAX_COMPLETION_PROMPTS)
+        ]
+        | Annotated[
+            list[list[int]], Field(max_length=envs.VLLM_MAX_COMPLETION_PROMPTS)
+        ]
+    ) = Field(
         ...,
         description="List of item texts or pre-tokenized item token IDs.",
     )
     label_token_ids: list[int] = Field(
         ...,
+        max_length=1024,
         description="List of token IDs to compute probabilities for.",
     )
     apply_softmax: bool = Field(

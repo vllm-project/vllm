@@ -402,5 +402,49 @@ class TestGeneration:
         log_exception.assert_not_called()
 
 
+class TestGenerativeScoringRequestLimits:
+    def test_items_over_limit_rejected(self):
+        from pydantic import ValidationError
+
+        from vllm import envs
+
+        with pytest.raises(ValidationError):
+            GenerativeScoringRequest(
+                query="q",
+                items=["a"] * (envs.VLLM_MAX_COMPLETION_PROMPTS + 1),
+                label_token_ids=[1],
+            )
+
+    def test_tokenized_items_over_limit_rejected(self):
+        from pydantic import ValidationError
+
+        from vllm import envs
+
+        with pytest.raises(ValidationError):
+            GenerativeScoringRequest(
+                query=[1],
+                items=[[2]] * (envs.VLLM_MAX_COMPLETION_PROMPTS + 1),
+                label_token_ids=[1],
+            )
+
+    def test_label_token_ids_over_limit_rejected(self):
+        from pydantic import ValidationError
+
+        with pytest.raises(ValidationError):
+            GenerativeScoringRequest(
+                query="q",
+                items=["a"],
+                label_token_ids=list(range(1025)),
+            )
+
+    def test_within_limits_accepted(self):
+        request = GenerativeScoringRequest(
+            query="q",
+            items=["a", "b"],
+            label_token_ids=[1, 2],
+        )
+        assert len(request.items) == 2
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
