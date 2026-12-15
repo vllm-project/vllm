@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import pytest
 
@@ -28,6 +28,7 @@ class DFlashCorrectnessConfig:
     disable_flashinfer_sampler: bool = False
     language_model_only: bool = False
     chat_template_kwargs: dict[str, object] | None = None
+    dtype: str = "auto"
 
 
 QWEN3_DFLASH = DFlashCorrectnessConfig(
@@ -76,7 +77,7 @@ QWEN3_8_DSPINE = DFlashCorrectnessConfig(
 
 QWEN3_5_4B_DFLASH2 = DFlashCorrectnessConfig(
     model="Qwen/Qwen3.5-4B",
-    draft_model="vllm-project/Qwen3.5-4B-DFlash2",
+    draft_model="vllm/Qwen3.5-4B-DFlash2",
     expected_accuracy=0.8,
     expected_acceptance_len=4.55 * 0.9,
     num_speculative_tokens=15,
@@ -85,6 +86,10 @@ QWEN3_5_4B_DFLASH2 = DFlashCorrectnessConfig(
     language_model_only=True,
     chat_template_kwargs={"enable_thinking": False},
 )
+
+# A float16 target with its bfloat16-trained draft, which keeps bfloat16: cast
+# to float16, it overflows and never gets a draft accepted.
+QWEN3_5_4B_DFLASH2_FP16_TARGET = replace(QWEN3_5_4B_DFLASH2, dtype="float16")
 
 LAGUNA_DFLASH_NVFP4 = DFlashCorrectnessConfig(
     model="poolside/Laguna-XS-2.1-NVFP4",
@@ -137,6 +142,9 @@ def test_dflash_reference_acceptance_lengths(vllm_runner):
         pytest.param(QWEN3_8_DFLASH2_ANCHOR, id="qwen3.8-dflash2-anchor"),
         pytest.param(QWEN3_8_DSPINE, id="qwen3.8-dspine"),
         pytest.param(QWEN3_5_4B_DFLASH2, id="qwen3.5-4b-dflash2"),
+        pytest.param(
+            QWEN3_5_4B_DFLASH2_FP16_TARGET, id="qwen3.5-4b-dflash2-fp16-target"
+        ),
     ],
 )
 def test_dflash_correctness(
@@ -150,6 +158,7 @@ def test_dflash_correctness(
 
     with vllm_runner(
         config.model,
+        dtype=config.dtype,
         block_size=None,
         speculative_config={
             "method": "dflash",
