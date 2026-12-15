@@ -26,7 +26,7 @@ use dynamo_multimodal::processor::{
     DecodedMedia, Geometry, MmFamilyProcessor, Modality, ProcessedItem, Tensor, TensorData,
     TextEncoder,
 };
-use dynamo_multimodal::registry::{MediaSettings, ModalitySettings};
+use dynamo_multimodal::registry::{MediaSettings, ModalityEntry, ModalitySettings};
 use dynamo_multimodal::video::VideoOptions;
 use itertools::Either;
 use serde::{Deserialize, Serialize};
@@ -194,6 +194,8 @@ pub struct MultimodalModelInfo {
     video_frames: Option<FrameSampler>,
     /// The template placeholder token of each modality a lane serves.
     placeholders: HashMap<MmModality, String>,
+    /// The registry entry of each modality the family takes.
+    entries: HashMap<MmModality, ModalityEntry>,
     /// Modalities the engine accepts for this checkpoint but no lane above
     /// serves, so requests carrying them name the Rust frontend.
     unserved_modalities: Vec<MmModality>,
@@ -351,6 +353,8 @@ struct Family {
     /// The template placeholder token of each modality it takes (image, video,
     /// audio).
     placeholders: [Option<String>; 3],
+    /// See [`MultimodalModelInfo::entries`].
+    entries: [Option<ModalityEntry>; 3],
     /// See [`MultimodalModelInfo::image_tag`].
     image_tag: Option<i32>,
     /// See [`MultimodalModelInfo::audio_rate`].
@@ -557,6 +561,9 @@ impl MultimodalModelInfo {
             keeps_alpha: family.keeps_alpha,
             video_frames: family.video_frames,
             placeholders,
+            entries: (MODALITIES.into_iter().zip(family.entries))
+                .filter_map(|(modality, entry)| Some((modality, entry?)))
+                .collect(),
             unserved_modalities,
             fetcher,
             item_limits,
@@ -745,9 +752,9 @@ fn resolve_dmm_family(
     let Some(row) = kwargs::dmm_family(&spec, sampling_rate) else {
         return Ok(None);
     };
+    let entries = MODALITIES.map(|modality| spec.entry(dmm_modality(modality)).ok());
     let placeholders = std::array::from_fn(|at| {
-        let modality = dmm_modality(MODALITIES[at]);
-        let [before, after] = spec.entry(modality).map_or([None; 2], |entry| entry.around);
+        let [before, after] = entries[at].map_or([None; 2], |entry| entry.around);
         (before.into_iter().chain([row.placeholders[at]?]).chain(after))
             .map(|id| tokenizer.id_to_token(id as u32))
             .collect()
@@ -761,6 +768,7 @@ fn resolve_dmm_family(
         kwargs: kwargs::engine_fields(Arc::clone(&processor), names),
         processor,
         placeholders,
+        entries,
         image_tag: row.placeholders[0].filter(|_| row.tags_images),
         audio_rate: row.audio_rate,
         keeps_alpha: row.keeps_alpha,
@@ -1203,6 +1211,15 @@ impl MultimodalModelInfo {
         for ((modality, (key, entry)), (start, end), feature_ranges) in
             itertools::izip!(ordered, expanded.offsets, expanded.feature_ranges)
         {
+            // vLLM's prompt replacement writes the template ids next to the run
+            // again, so the span takes them in, unembedded.
+            let [before, after] =
+                (self.entries.get(&modality)).map_or([None; 2], |entry| entry.around);
+            let holds = |at: Option<u32>, id: Option<i32>| {
+                id.is_some() && at.and_then(|at| expanded.input_ids.get(at as usize).copied()) == id
+            };
+            let start = start - u32::from(holds(start.checked_sub(1), before));
+            let end = end + u32::from(holds(Some(end + 1), after));
             let (offset, length) = (start as usize, (end - start) as usize + 1);
             let mut mask = vec![false; length];
             for range in feature_ranges {

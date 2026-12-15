@@ -8849,7 +8849,7 @@ async fn non_stream_chat_image_url_reaches_engine_step5_vl_mm_features() {
                 other => panic!("`{key}` should be a tensor, got {other:?}"),
             };
 
-            // Global view, resized to the configured 728x728 image size.
+            // Global view, resized to the fixed 728x728 size.
             let pixel_values = tensor("pixel_values");
             assert_eq!(pixel_values.dtype, TensorDtype::F32);
             assert_eq!(pixel_values.shape, vec![3, 728, 728]);
