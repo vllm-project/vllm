@@ -9,6 +9,8 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from starlette.requests import Request
+from tokenizers import Tokenizer, models
+from transformers import TokenizersBackend
 
 from vllm.config.multimodal import MultiModalConfig
 from vllm.entrypoints.generate.base.protocol import RequestResponseMetadata
@@ -1294,8 +1296,12 @@ def test_completion_logprobs_missing_sampled_token_falls_back():
     incomplete map (e.g. a recomputed prompt-logprobs pass, #61490) crashed
     the request instead of serving the placeholder.
     """
-    tokenizer = MagicMock()
-    tokenizer.decode = lambda token_id: f"tok{token_id}"
+    tokenizer = TokenizersBackend(
+        tokenizer_object=Tokenizer(
+            models.WordLevel({"[UNK]": 0, "tok10": 10, "tok11": 11}, unk_token="[UNK]")
+        ),
+        unk_token="[UNK]",
+    )
     step_logprobs = {
         11: Logprob(logprob=-0.2, decoded_token="b"),
     }
@@ -1322,8 +1328,12 @@ def test_completion_logprobs_missing_step_falls_back():
     dies with `IndexError: list index out of range` instead of serving the same
     placeholder the chat path uses for a missing step.
     """
-    tokenizer = MagicMock()
-    tokenizer.decode = lambda token_id: f"tok{token_id}"
+    tokenizer = TokenizersBackend(
+        tokenizer_object=Tokenizer(
+            models.WordLevel({"[UNK]": 0, "tok10": 10, "tok11": 11}, unk_token="[UNK]")
+        ),
+        unk_token="[UNK]",
+    )
     step_logprobs = {
         10: Logprob(logprob=-0.2, decoded_token="a"),
     }
