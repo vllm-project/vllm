@@ -1131,6 +1131,7 @@ checksum = "d0881ea181b1df73ff77ffaaf9c7544ecc11e82fba9b5f27b262a3c73a332555"
 [[package]]
 name = "dynamo-multimodal"
 version = "0.2.51"
+source = "git+https://github.com/ai-dynamo/frontend-crates?rev=10608a8328fac6b56f3099a4e99f731fdb804b29#10608a8328fac6b56f3099a4e99f731fdb804b29"
 dependencies = [
  "base64 0.22.1",
  "blake3",
