@@ -83,7 +83,7 @@ class _StoreView(CachedBlockLookup):
         hash_block_size: int,
         ends: dict[BlockHash, int],
         num_local_tokens: int,
-        available: dict[tuple[int, BlockHash], KVKey],
+        available: dict[int, dict[BlockHash, KVKey]],
     ):
         self.hash_block_size = hash_block_size
         self.null_block = _NULL_BLOCK
@@ -99,8 +99,9 @@ class _StoreView(CachedBlockLookup):
             return None
         if end <= self._num_local_tokens:
             return [_LOCAL_BLOCK] * len(kv_cache_group_ids)
-        if any((g, block_hash) not in self._available for g in kv_cache_group_ids):
-            return None
+        for group_id in kv_cache_group_ids:
+            if block_hash not in self._available[group_id]:
+                return None
         return [_STORE_BLOCK] * len(kv_cache_group_ids)
 
     def is_block_unmaterialized(self, block: KVCacheBlock) -> bool:
@@ -221,10 +222,14 @@ class StoreLoadPlanner:
         lookup: _Lookup,
         results: Sequence[LookupResult],
         num_local_tokens: int,
-    ) -> tuple[dict[tuple[int, BlockHash], KVKey], set[KVKey]]:
+    ) -> tuple[dict[int, dict[BlockHash, KVKey]], set[KVKey]]:
         """The store keys a hit past the local hit of `num_local_tokens` can
-        use, by (group id, block hash), and those whose answer is pending."""
-        available: dict[tuple[int, BlockHash], KVKey] = {}
+        use, by group id and block hash, and those whose answer is pending."""
+        available: dict[int, dict[BlockHash, KVKey]] = {
+            group_id: {}
+            for group in self._lookup_groups
+            for group_id in group.group_ids
+        }
         pending: set[KVKey] = set()
         # In a downward-closed group, the shortest held key past a key of its
         # block also serves that key. A block's keys are adjacent and ordered
@@ -241,9 +246,9 @@ class StoreLoadPlanner:
                 or key in lookup.gone
             ):
                 if longer is not None:
-                    available[key.group_id, key.block_hash] = longer
+                    available[key.group_id][key.block_hash] = longer
                 continue
-            available[key.group_id, key.block_hash] = key
+            available[key.group_id][key.block_hash] = key
             if key.group_id in self._downward_closed_group_ids:
                 longer = key
             if result is LookupResult.PENDING:
@@ -438,10 +443,10 @@ class StoreLoadPlanner:
         request: "Request",
         lookup: _Lookup,
         num_local_tokens: int,
-        available: dict[tuple[int, BlockHash], KVKey],
+        available: dict[int, dict[BlockHash, KVKey]],
     ) -> tuple[int, list[KVKey]]:
         """`_plan`'s hit and keys from the store keys in `available`."""
-        if not available:
+        if not any(available.values()):
             return num_local_tokens, []
         block_hashes = request.block_hashes
         view = _StoreView(
@@ -468,5 +473,5 @@ class StoreLoadPlanner:
                 if block is _STORE_BLOCK:
                     end = min((i + 1) * block_size, num_hit_tokens)
                     block_hash = block_hashes[end // self._hash_block_size - 1]
-                    keys.append(available[group_id, block_hash])
+                    keys.append(available[group_id][block_hash])
         return num_hit_tokens, keys
