@@ -1934,7 +1934,7 @@ def test_flashmla_bf16_preserves_unused_output_heads(
         lse, reference_lse[:, :actual_num_heads], atol=2e-4, rtol=2e-4
     )
     if padded_query:
-        if impl._should_use_bf16_small_head_kernel(num_tokens, actual_num_heads):
+        if impl._should_use_bf16_small_head_kernel(actual_num_heads):
             assert torch.all(out[:, actual_num_heads:] == 123)
         else:
             torch.testing.assert_close(out, reference, atol=0, rtol=0)
@@ -5587,7 +5587,7 @@ def test_flashmla_fp8_metadata_excludes_zero_token_decode_padding(monkeypatch):
 
 @pytest.mark.parametrize("hy_v4_sinks", [False, True])
 def test_bf16_flash_mla_kernel_limits_non_shardq_head_width(
-    workspace_init, hy_v4_sinks
+    workspace_init, monkeypatch, hy_v4_sinks
 ):
     """A non-ShardQ HiSparse call pads to its own width even when the q
     workspace is sized for every TP rank's heads. Run the same 16-head call
@@ -5618,7 +5618,10 @@ def test_bf16_flash_mla_kernel_limits_non_shardq_head_width(
         impl = object.__new__(FlashMLASparseImpl)
     impl.prefill_padding = 64
     impl.softmax_scale = 0.1
-    impl._sm_count = 128  # 16 tokens <= 128 forces the padding branch
+    # This case covers the padded kernel; SM90 would otherwise pick native.
+    monkeypatch.setattr(
+        impl, "_should_use_bf16_small_head_kernel", lambda actual_num_heads: False
+    )
 
     gen = torch.Generator(device=device).manual_seed(0)
     q = torch.randn(
@@ -5677,8 +5680,7 @@ def test_bf16_flash_mla_kernel_small_head_out_keeps_workspace_layout(workspace_i
     impl = object.__new__(FlashMLASparseImpl)
     impl.prefill_padding = 64
     impl.softmax_scale = 0.1
-    impl._sm_count = 1  # 16 tokens > 2 * 1 selects the small-head kernel
-    assert impl._should_use_bf16_small_head_kernel(num_tokens, heads)
+    assert impl._should_use_bf16_small_head_kernel(heads)
 
     gen = torch.Generator(device=device).manual_seed(0)
     q = torch.randn(

@@ -1169,13 +1169,11 @@ def _run_mla_benchmark_batched(
                     "flashmla_small_head_kernel only applies to FLASHMLA_SPARSE"
                 )
             if small_head_kernel == "native":
-                impl._should_use_bf16_small_head_kernel = (
-                    lambda num_tokens, actual_num_heads: actual_num_heads in (8, 16, 32)
+                impl._should_use_bf16_small_head_kernel = lambda actual_num_heads: (
+                    actual_num_heads in (8, 16, 32)
                 )
             elif small_head_kernel == "padded":
-                impl._should_use_bf16_small_head_kernel = (
-                    lambda num_tokens, actual_num_heads: False
-                )
+                impl._should_use_bf16_small_head_kernel = lambda actual_num_heads: False
             else:
                 raise ValueError(
                     "flashmla_small_head_kernel must be 'native' or 'padded', "
