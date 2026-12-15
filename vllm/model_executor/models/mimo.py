@@ -35,15 +35,12 @@ import torch.nn as nn
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig
 from vllm.distributed import get_pp_group
-from vllm.logger import init_logger
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
 from vllm.sequence import IntermediateTensors
 
 from .qwen3 import Qwen3ForCausalLM, Qwen3Model, use_qwen2_attention
 from .utils import AutoWeightsLoader, PPMissingLayer, WeightsMapper, maybe_prefix
-
-logger = init_logger(__name__)
 
 
 @support_torch_compile(
