@@ -755,14 +755,16 @@ def _assert_same_selection(
     reason="requires SM120",
 )
 def test_sm120_candidate_indexer_keeps_paged_metadata(default_vllm_config):
-    from vllm.models.deepseek_v41.attention import DeepseekV4IndexerCache
+    from vllm.models.deepseek_v41.nvidia.ops.sm120_candidate_indexer import (
+        SM120IndexerCache,
+    )
     from vllm.v1.attention.backends.mla.indexer import DeepseekV41IndexerBackend
 
     config = default_vllm_config
     config.attention_config.indexer_sparse_logits = True
     config.cache_config.block_size = 64
     config.cache_config.cache_dtype = "fp8_ds_mla"
-    cache = DeepseekV4IndexerCache(132, torch.uint8, INDEXER_LAYER, config.cache_config)
+    cache = SM120IndexerCache(132, torch.uint8, INDEXER_LAYER, config.cache_config)
     assert cache.get_attn_backend() is DeepseekV41IndexerBackend
     assert cache.get_kv_cache_config(config).spec.block_stride_alignment is None
 

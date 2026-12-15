@@ -1352,14 +1352,7 @@ class DeepseekV4IndexerCache(torch.nn.Module, AttentionLayerBase):
         self.dtype = dtype
         self.compress_ratio = compress_ratio
         vllm_config = get_current_vllm_config()
-        sparse_logits = vllm_config.attention_config.indexer_sparse_logits
-        self.flashinfer_candidates = (
-            sparse_logits
-            and current_platform.is_cuda()
-            and current_platform.is_device_capability(120)
-        )
-        # FlashInfer consumes the regular paged indexer metadata and cache layout.
-        self.sparse_logits = sparse_logits and not self.flashinfer_candidates
+        self.sparse_logits = vllm_config.attention_config.indexer_sparse_logits
         self.candidate_indexer = False
         # aiter's paged MXFP4 kernels write this cache and read it in place.
         self.rocm_mxfp4 = current_platform.is_rocm() and dsa_indexer_uses_fp4(
@@ -1543,8 +1536,11 @@ class DeepseekV4Indexer(nn.Module):
 
         # Candidate consumers can score only the candidate blocks;
         # the candidate source and pre-candidate indexers stay dense.
-        is_consumer = candidate_block_buffer is not None and not candidate_write
-        use_sparse_logits = k_cache.sparse_logits and is_consumer
+        use_sparse_logits = (
+            vllm_config.attention_config.indexer_sparse_logits
+            and candidate_block_buffer is not None
+            and not candidate_write
+        )
         self.indexer_op: (
             SparseAttnIndexer
             | SparseMQAIndexer
@@ -1581,12 +1577,7 @@ class DeepseekV4Indexer(nn.Module):
                 candidate_block_size,
             )
         else:
-            attn_cls = self.attn_cls
-            if is_consumer and k_cache.flashinfer_candidates:
-                from .nvidia.ops.sm120_candidate_indexer import SM120CandidateIndexer
-
-                attn_cls = SM120CandidateIndexer
-            self.indexer_op = attn_cls(
+            self.indexer_op = self.attn_cls(
                 self.k_cache,
                 self.quant_block_size,
                 self.scale_fmt,

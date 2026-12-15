@@ -7,11 +7,16 @@ from functools import cache
 import torch
 
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
+from vllm.config import get_current_vllm_config
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.sparse_attn_indexer import SparseAttnIndexer
+from vllm.models.deepseek_v41.attention import DeepseekV4Indexer, DeepseekV4IndexerCache
 from vllm.triton_utils import tl, triton
 from vllm.utils.flashinfer import has_flashinfer
-from vllm.v1.attention.backends.mla.indexer import DeepseekV32IndexerMetadata
+from vllm.v1.attention.backends.mla.indexer import (
+    DeepseekV32IndexerMetadata,
+    dsa_indexer_uses_fp4,
+)
 
 
 @cache
@@ -103,11 +108,45 @@ def try_sm120_candidate_topk(
     return True
 
 
-class SM120CandidateIndexer(SparseAttnIndexer):
-    """Score published blocks with FlashInfer for one query per decode row."""
+class SM120IndexerCache(DeepseekV4IndexerCache):
+    """Use the regular paged indexer metadata and cache layout for FlashInfer."""
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
+        self.sparse_logits = False
+
+
+class SM120CandidateIndexer(SparseAttnIndexer):
+    """Score published blocks with FlashInfer for one query per decode row."""
+
+    weights_dtype = torch.float32
+
+    def __init__(
+        self,
+        k_cache: SM120IndexerCache,
+        topk_tokens: int,
+        head_dim: int,
+        max_total_seq_len: int,
+        topk_indices_buffer: torch.Tensor,
+        candidate_blocks: torch.Tensor,
+        candidate_block_size: int,
+    ) -> None:
+        config = get_current_vllm_config()
+        super().__init__(
+            k_cache,
+            128,
+            "ue8m0",
+            topk_tokens,
+            head_dim,
+            config.model_config.max_model_len // k_cache.compress_ratio,
+            max_total_seq_len,
+            topk_indices_buffer,
+            skip_k_cache_insert=True,
+            use_fp4_cache=dsa_indexer_uses_fp4(config),
+            compress_ratio=k_cache.compress_ratio,
+            candidate_blocks=candidate_blocks,
+            candidate_block_size=candidate_block_size,
+        )
         parallel = self._parallel_config
         if (
             self.use_fp4_cache
@@ -166,3 +205,7 @@ class SM120CandidateIndexer(SparseAttnIndexer):
                     output[rows : hidden_states.shape[0]].fill_(-1)
                 return output
         return super().forward_cuda(hidden_states, q_quant, k, weights)
+
+
+class SM120Indexer(DeepseekV4Indexer):
+    mqa_cls = SM120CandidateIndexer
