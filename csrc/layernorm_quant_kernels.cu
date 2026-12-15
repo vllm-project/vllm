@@ -57,7 +57,7 @@ __global__ void rms_norm_static_fp8_quant_kernel(
   __syncthreads();
 
   // invert scale to avoid division
-  float const scale_inv = 1.0f / *scale;
+  float const scale_inv = fp8_reciprocal_scale(*scale);
 
   auto* v_in = reinterpret_cast<const vec_n_t<scalar_t, VEC_SIZE>*>(input_row);
   auto* v_w = reinterpret_cast<const vec_n_t<scalar_t, VEC_SIZE>*>(weight);
@@ -133,7 +133,7 @@ fused_add_rms_norm_static_fp8_quant_kernel(
   __syncthreads();
 
   // invert scale to avoid division
-  float const scale_inv = 1.0f / *scale;
+  float const scale_inv = fp8_reciprocal_scale(*scale);
 
   for (int idx = threadIdx.x; idx < vec_hidden_size; idx += blockDim.x) {
     int64_t id = token_idx * vec_hidden_size + idx;
@@ -191,7 +191,7 @@ fused_add_rms_norm_static_fp8_quant_kernel(
   __syncthreads();
 
   // invert scale to avoid division
-  float const scale_inv = 1.0f / *scale;
+  float const scale_inv = fp8_reciprocal_scale(*scale);
 
   for (int idx = threadIdx.x; idx < hidden_size; idx += blockDim.x) {
     float x = (float)residual[token_idx * hidden_size + idx];

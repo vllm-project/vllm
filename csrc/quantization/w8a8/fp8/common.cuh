@@ -40,9 +40,10 @@ __device__ __forceinline__ float atomicMaxFloat(float* addr, float value) {
   return old;
 }
 
-// Reciprocal scale for scaled_fp8_conversion_vec. A zero scale only comes
-// with all-zero data, which must quantize to zero: 0 * inf is NaN, and the
-// saturating cvt, unlike a clamp, keeps NaN.
+// Reciprocal scale for scaled_fp8_conversion and scaled_fp8_conversion_vec. A
+// zero scale (e.g. dynamic scale of all-zero data) must quantize to zero:
+// 0 * inf is NaN, which fmaxf(-max, fminf(x, max)) maps to +fp8_max and
+// saturating cvt keeps as NaN.
 __device__ __forceinline__ float fp8_reciprocal_scale(float const scale) {
   return scale == 0.0f ? 0.0f : 1.0f / scale;
 }
