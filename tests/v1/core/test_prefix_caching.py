@@ -67,6 +67,7 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     HiSparseHostManager,
     HiSparseHotManager,
     MambaManager,
+    SparseSlidingWindowManager,
 )
 from vllm.v1.hisparse.coordinator import get_hisparse_coordinator
 from vllm.v1.hisparse.types import HiSparsePageTransfer, HiSparseTransferCommand
@@ -7920,3 +7921,196 @@ def test_mamba_sync_external_hit_fits_its_prediction(
     # The prediction is exact: everything reserved was taken.
     assert pool.get_num_free_blocks() == 0
     pool.free_blocks(filler)
+
+
+def _sparse_swa_kv_cache_manager(num_blocks: int = 200) -> KVCacheManager:
+    spec = {"num_kv_heads": 1, "head_size": 1, "dtype": torch.float32}
+    kv_cache_config = KVCacheConfig(
+        num_blocks=num_blocks,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            new_kv_cache_group(["full"], AttentionSpec(block_size=16, **spec)),
+            new_kv_cache_group(
+                ["conv"],
+                SparseSlidingWindowManager.layer_config(
+                    AttentionSpec(block_size=4, **spec),
+                    sliding_window=4,
+                    max_in_flight_steps=2,
+                ),
+            ),
+        ],
+    )
+    return make_kv_cache_manager(
+        kv_cache_config=kv_cache_config,
+        max_model_len=8192,
+        enable_caching=True,
+        hash_block_size=4,
+        retention_interval=0,
+    )
+
+
+def _prefill_sparse_swa_in_chunks(
+    manager, request, chunks, computed_blocks=None, num_hit=0
+):
+    """Allocate `chunks` and assert every step's conv history stays backed."""
+    conv_manager = manager.coordinator.single_type_managers[1]
+    start = num_hit
+    for num_new_tokens in chunks:
+        blocks = manager.allocate_slots(
+            request,
+            num_new_tokens,
+            num_hit if start == num_hit else 0,
+            computed_blocks if start == num_hit else None,
+            full_sequence_must_fit=True,
+        )
+        assert blocks is not None
+        conv_blocks = conv_manager.req_to_blocks[request.request_id]
+        for position in range(max(start - 3, 0), start):
+            assert not conv_blocks[position // 4].is_null, position
+        num_held_blocks = sum(not block.is_null for block in conv_blocks)
+        assert num_held_blocks <= conv_manager.max_admission_blocks_per_request
+        start += num_new_tokens
+        request.num_computed_tokens = start
+    return conv_manager.req_to_blocks[request.request_id]
+
+
+@pytest.mark.parametrize("chunks", [(100,), (13, 51, 36), (97, 3)])
+@pytest.mark.parametrize("follow_up", [list(range(100)), list(range(150))])
+def test_sparse_swa_reuses_prompt_prefix(chunks, follow_up):
+    manager = _sparse_swa_kv_cache_manager()
+    request = make_request("0", list(range(100)), 4, sha256)
+    computed_blocks, _, _ = manager.get_computed_blocks(request)
+    _prefill_sparse_swa_in_chunks(manager, request, chunks, computed_blocks)
+    manager.free(request)
+
+    follower = make_request("1", follow_up, 4, sha256)
+    _, num_hit_tokens, _ = manager.get_computed_blocks(follower)
+    assert num_hit_tokens == 96
+
+
+def test_sparse_swa_reuses_shared_prefix_junction():
+    manager = _sparse_swa_kv_cache_manager()
+    req0 = make_request("0", list(range(100)), 4, sha256)
+    computed_blocks, _, _ = manager.get_computed_blocks(req0)
+    _prefill_sparse_swa_in_chunks(manager, req0, (100,), computed_blocks)
+    manager.free(req0)
+
+    req1 = make_request("1", list(range(70)) + [999] * 40, 4, sha256)
+    computed_blocks, num_hit_tokens, boundary = manager.get_computed_blocks(req1)
+    assert num_hit_tokens == 0
+    assert boundary == 64
+    req1.shared_prefix_boundary = boundary
+    _prefill_sparse_swa_in_chunks(manager, req1, (110,), computed_blocks)
+    manager.free(req1)
+
+    req2 = make_request("2", list(range(70)) + [888] * 40, 4, sha256)
+    _, num_hit_tokens, _ = manager.get_computed_blocks(req2)
+    assert num_hit_tokens == 64
+
+
+def test_sparse_swa_resumes_a_hit_from_a_backed_tail():
+    manager = _sparse_swa_kv_cache_manager()
+    request = make_request("0", list(range(100)), 4, sha256)
+    computed_blocks, _, _ = manager.get_computed_blocks(request)
+    conv_blocks = _prefill_sparse_swa_in_chunks(
+        manager, request, (64, 36), computed_blocks
+    )
+    assert [i for i, b in enumerate(conv_blocks) if not b.is_null] == [15, 23, 24]
+    manager.free(request)
+    assert manager.block_pool.get_usage() == 0
+
+    follower = make_request("1", list(range(140)), 4, sha256)
+    computed_blocks, num_hit_tokens, _ = manager.get_computed_blocks(follower)
+    assert num_hit_tokens == 96
+    conv_blocks = _prefill_sparse_swa_in_chunks(
+        manager, follower, (44,), computed_blocks, num_hit=96
+    )
+    assert not conv_blocks[23].is_null
+
+
+def test_sparse_swa_load_backs_the_rows_before_its_hit():
+    manager = _sparse_swa_kv_cache_manager()
+    conv_manager = manager.coordinator.single_type_managers[1]
+    request = make_request("0", list(range(164)), 4, sha256)
+    free_blocks = manager.block_pool.get_num_free_blocks()
+    assert manager.allocate_slots(request, 100, num_external_computed_tokens=64)
+    conv_blocks = conv_manager.req_to_blocks[request.request_id]
+    backed = [i for i, block in enumerate(conv_blocks) if not block.is_null]
+    assert backed == [15, 39, 40]
+    num_full_attention_blocks = 11
+    assert free_blocks - manager.block_pool.get_num_free_blocks() == (
+        num_full_attention_blocks + len(backed)
+    )
+
+
+def test_kv_cache_manager_encapsulation_helpers():
+    null_blk = KVCacheBlock(block_id=0, is_null=True)
+    hashed_0 = KVCacheBlock(block_id=1)
+    hashed_0.set_block_hash(make_block_hash_with_group_id(BlockHash(b"h0"), 0))
+    unhashed_1 = KVCacheBlock(block_id=2)
+    hashed_2 = KVCacheBlock(block_id=3)
+    hashed_2.set_block_hash(make_block_hash_with_group_id(BlockHash(b"h2"), 1))
+    blocks = KVCacheBlocks(blocks=([null_blk, hashed_0, unhashed_1], [hashed_2]))
+    assert blocks.get_num_hashed_blocks_per_group() == (1, 1)
+
+    block_size = 16
+    kv_cache_config = KVCacheConfig(
+        num_blocks=32,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            new_kv_cache_group(
+                ["full"],
+                AttentionSpec(
+                    block_size=block_size * 2,
+                    num_kv_heads=1,
+                    head_size=1,
+                    dtype=torch.float16,
+                ),
+            ),
+            new_kv_cache_group(
+                ["mamba"],
+                _mamba_layer(
+                    block_size=block_size * 2,
+                    shapes=((2, 2),),
+                    dtypes=(torch.float32,),
+                    enable_prefix_caching=True,
+                ),
+            ),
+        ],
+    )
+    manager = make_kv_cache_manager(
+        kv_cache_config=kv_cache_config,
+        max_model_len=1024,
+        enable_caching=True,
+        hash_block_size=block_size,
+    )
+
+    initial_free = manager.get_num_free_blocks()
+    assert initial_free == 31
+    assert manager.hash_block_size == block_size
+    assert manager.group_block_sizes == (32, 32)
+    assert manager.enable_partial_hash_hits is True
+
+    req = make_request("r0", list(range(64)), block_size, sha256)
+    assert manager.get_request_remaining_blocks(req) > 0
+    allocated = manager.allocate_slots(req, 32)
+    assert allocated is not None
+    req.num_computed_tokens = 32
+    assert manager.get_num_free_blocks() < initial_free
+
+    fa_bid = manager.get_block_ids(req.request_id)[0][0]
+    assert manager.has_cached_block(req.block_hashes[1], 0) is True
+    assert manager.has_cached_block(BlockHash(b"missing"), 0) is False
+    assert manager.get_num_cached_tokens_per_group(req) == (32, 32)
+
+    # Deferred block return round-trip.
+    popped = manager.pop_blocks_for_free(req)
+    assert popped
+    manager.free_blocks(reversed(popped))
+    assert manager.get_num_free_blocks() == initial_free
+
+    # Block-ID refcount pinning round-trip.
+    manager.touch_block_ids([fa_bid])
+    assert manager.get_num_free_blocks() == initial_free - 1
+    manager.free_block_ids([fa_bid])
+    assert manager.get_num_free_blocks() == initial_free
