@@ -48,10 +48,14 @@ steps:
   - vllm/third_party/flash_linear_attention/ops/kda.py
   - tests/models/language/generation/test_kimi_linear.py
   - tests/models/kimi_k3/test_xpu_kda_ops.py
+  - tests/models/kimi_k3/test_xpu_kda_dispatch.py
+  - tests/models/kimi_k3/test_xpu_kda_model.py
   commands:
     - pytest -v -s tests/models/language/generation/test_hybrid.py -k apc
     - pytest -v -s tests/models/language/generation/test_kimi_linear.py
     - pytest -v -s tests/models/kimi_k3/test_xpu_kda_ops.py
+    - pytest -v -s tests/models/kimi_k3/test_xpu_kda_dispatch.py
+    - pytest -v -s tests/models/kimi_k3/test_xpu_kda_model.py
 
 - label: ":intel: (BMG) Language Models (Pooling)"
   key: language-models-pooling
