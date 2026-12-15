@@ -222,6 +222,11 @@ class SingleTypeKVCacheManager(ABC):
         self.block_size = kv_cache_group.block_size * self.dcp_world_size
         self.block_pool = block_pool
         self.enable_caching = enable_caching
+        self._is_prefix_cacheable = self.prefix_cacheable(self.manager_config)
+        self._has_unbacked_leading_blocks = (
+            type(self)._num_unbacked_leading_blocks
+            is not SingleTypeKVCacheManager._num_unbacked_leading_blocks
+        )
         self.retention_interval = retention_interval
         self.max_admission_blocks_per_request = max_admission_blocks_per_request
         # Record newly allocated block ids only when worker-side zeroing will
@@ -337,7 +342,8 @@ class SingleTypeKVCacheManager(ABC):
             The number of blocks to allocate.
 
         """
-        num_required_blocks = cdiv(num_tokens, self.block_size)
+        block_size = self.block_size
+        num_required_blocks = -(num_tokens // -block_size)
         if apply_admission_cap and self.max_admission_blocks_per_request is not None:
             # Recycling-aware specs (SWA, chunked-local) cap the per-request
             # reservation here so admission matches the startup pool sizer
@@ -350,8 +356,13 @@ class SingleTypeKVCacheManager(ABC):
             num_required_blocks = min(
                 num_required_blocks, self.max_admission_blocks_per_request
             )
-        num_req_blocks = len(self.req_to_blocks.get(request_id, ()))
-        num_unbacked_blocks = self._num_unbacked_leading_blocks(num_tokens_main_model)
+        req_blocks = self.req_to_blocks.get(request_id)
+        num_req_blocks = len(req_blocks) if req_blocks is not None else 0
+        num_unbacked_blocks = (
+            self._num_unbacked_leading_blocks(num_tokens_main_model)
+            if self._has_unbacked_leading_blocks
+            else 0
+        )
 
         if request_id in self.num_cached_block:
             # Fast-path: a running request won't have any new prefix-cache hits.
@@ -359,9 +370,13 @@ class SingleTypeKVCacheManager(ABC):
             # NOTE: With speculative decoding, request's blocks may be allocated
             # for draft tokens which are later rejected. In this case,
             # num_required_blocks may be smaller than num_req_blocks.
-            return max(
-                num_required_blocks - max(num_req_blocks, num_unbacked_blocks), 0
+            covered = (
+                num_req_blocks
+                if num_req_blocks >= num_unbacked_blocks
+                else num_unbacked_blocks
             )
+            diff = num_required_blocks - covered
+            return diff if diff > 0 else 0
 
         num_skipped_tokens = self.get_num_skipped_tokens(total_computed_tokens)
         num_local_computed_blocks = len(new_computed_blocks) + num_req_blocks
@@ -522,8 +537,8 @@ class SingleTypeKVCacheManager(ABC):
             The new allocated blocks.
 
         """
-        cow_blocks: list[KVCacheBlock] = []
-        if request_id in self._partial_hit_reqs:
+        cow_blocks: list[KVCacheBlock] | None = None
+        if self._partial_hit_reqs and request_id in self._partial_hit_reqs:
             # Partial hit: redirect the shared tail to a private CoW block.
             # Replacing in place keeps the length-based allocation below
             # correct; the extra block was reserved by
@@ -532,25 +547,34 @@ class SingleTypeKVCacheManager(ABC):
             cow_block = self.block_pool.get_new_blocks(1)[0]
             self._apply_cow(request_id, block_idx, source_block, cow_block)
             self.new_block_ids.append(cow_block.block_id)
-            cow_blocks.append(cow_block)
+            cow_blocks = [cow_block]
 
         req_blocks = self.req_to_blocks[request_id]
         # The nulls are new block-table entries the worker must append too.
-        null_blocks = [self._null_block] * max(
-            self._num_unbacked_leading_blocks(num_tokens_main_model) - len(req_blocks),
-            0,
-        )
-        req_blocks.extend(null_blocks)
-        num_required_blocks = cdiv(num_tokens, self.block_size)
+        null_blocks: list[KVCacheBlock] | None = None
+        if self._has_unbacked_leading_blocks:
+            num_null = (
+                self._num_unbacked_leading_blocks(num_tokens_main_model)
+                - len(req_blocks)
+            )
+            if num_null > 0:
+                null_blocks = [self._null_block] * num_null
+                req_blocks.extend(null_blocks)
+
+        num_required_blocks = -(num_tokens // -self.block_size)
         num_new_blocks = num_required_blocks - len(req_blocks)
         if num_new_blocks <= 0:
-            return null_blocks + cow_blocks
-        else:
-            new_blocks = self.block_pool.get_new_blocks(num_new_blocks)
-            req_blocks.extend(new_blocks)
-            if self._record_new_block_ids:
-                self.new_block_ids.extend(b.block_id for b in new_blocks)
-            return null_blocks + cow_blocks + new_blocks
+            if null_blocks is None and cow_blocks is None:
+                return []
+            return (null_blocks or []) + (cow_blocks or [])
+
+        new_blocks = self.block_pool.get_new_blocks(num_new_blocks)
+        req_blocks.extend(new_blocks)
+        if self._record_new_block_ids:
+            self.new_block_ids.extend(b.block_id for b in new_blocks)
+        if null_blocks is None and cow_blocks is None:
+            return new_blocks
+        return (null_blocks or []) + (cow_blocks or []) + new_blocks
 
     def _num_unbacked_leading_blocks(self, num_tokens_main_model: int) -> int:
         """Leading blocks that allocations, including external-token ones,
@@ -655,7 +679,7 @@ class SingleTypeKVCacheManager(ABC):
                 can resume at, from `replay_boundaries`.
 
         """
-        if not self.prefix_cacheable(self.manager_config):
+        if not self._is_prefix_cacheable:
             return
         num_cached_blocks = self.num_cached_block.get(request.request_id, 0)
         num_hashed_tokens = len(request.block_hashes) * self.block_pool.hash_block_size

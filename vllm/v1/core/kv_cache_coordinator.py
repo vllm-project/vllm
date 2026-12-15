@@ -12,9 +12,11 @@ from vllm.v1.core.kv_cache_utils import (
     partial_hash_hits_enabled,
 )
 from vllm.v1.core.single_type_kv_cache_manager import (
+    CircularBufferManager,
     CrossAttentionManager,
     FullAttentionManager,
     MambaManager,
+    SingleTypeKVCacheManager,
     SlidingWindowManager,
     create_single_type_manager,
 )
@@ -151,6 +153,34 @@ class KVCacheCoordinator(ABC):
         self.group_block_sizes = tuple(
             manager.block_size for manager in self.single_type_managers
         )
+        # Precompute static manager capabilities once so per-request hot paths
+        # skip repeated isinstance() checks, generator allocations, and no-op
+        # dispatches on managers that never skip blocks or cache prefixes.
+        self._has_cross_attn = any(
+            isinstance(m, CrossAttentionManager) for m in self.single_type_managers
+        )
+        self._mamba_managers: tuple[MambaManager, ...] = tuple(
+            m for m in self.single_type_managers if isinstance(m, MambaManager)
+        )
+        self._has_special_alloc_manager = self._has_cross_attn or bool(
+            self._mamba_managers
+        )
+        self._skippable_managers = tuple(
+            m
+            for m in self.single_type_managers
+            if (
+                type(m).remove_skipped_blocks
+                is not SingleTypeKVCacheManager.remove_skipped_blocks
+                or type(m).get_num_skipped_tokens
+                is not SingleTypeKVCacheManager.get_num_skipped_tokens
+            )
+            and not isinstance(m, CircularBufferManager)
+        )
+        self._cacheable_managers = tuple(
+            m
+            for m in self.single_type_managers
+            if m.enable_caching and m.prefix_cacheable(m.manager_config)
+        )
 
     def get_num_blocks_to_allocate(
         self,
@@ -195,6 +225,39 @@ class KVCacheCoordinator(ABC):
 
         """
         num_blocks_to_allocate = 0
+        if not self._has_special_alloc_manager:
+            if not apply_admission_cap:
+                for i, manager in enumerate(self.single_type_managers):
+                    num_blocks_to_allocate += manager.get_num_blocks_to_allocate(
+                        request_id,
+                        num_tokens,
+                        new_computed_blocks[i],
+                        total_computed_tokens,
+                        num_local_computed_tokens,
+                        num_tokens_main_model,
+                        False,
+                        prefill_end,
+                    )
+                return num_blocks_to_allocate
+            for i, manager in enumerate(self.single_type_managers):
+                reservation = manager.get_num_blocks_to_reserve(
+                    request_id, num_tokens
+                )
+                if reservation is not None:
+                    num_blocks_to_allocate += reservation
+                    continue
+                num_blocks_to_allocate += manager.get_num_blocks_to_allocate(
+                    request_id,
+                    num_tokens,
+                    new_computed_blocks[i],
+                    total_computed_tokens,
+                    num_local_computed_tokens,
+                    num_tokens_main_model,
+                    True,
+                    prefill_end,
+                )
+            return num_blocks_to_allocate
+
         for i, manager in enumerate(self.single_type_managers):
             if isinstance(manager, CrossAttentionManager):
                 # For cross-attention, we issue a single static allocation
@@ -318,16 +381,45 @@ class KVCacheCoordinator(ABC):
             The new allocated blocks.
 
         """
-        return tuple(
-            manager.allocate_new_blocks(
-                request_id,
-                num_encoder_tokens
-                if isinstance(manager, CrossAttentionManager)
-                else num_tokens,
-                num_tokens_main_model,
+        if not self._has_cross_attn:
+            return tuple(
+                [
+                    manager.allocate_new_blocks(
+                        request_id, num_tokens, num_tokens_main_model
+                    )
+                    for manager in self.single_type_managers
+                ]
             )
-            for manager in self.single_type_managers
+        return tuple(
+            [
+                manager.allocate_new_blocks(
+                    request_id,
+                    num_encoder_tokens
+                    if isinstance(manager, CrossAttentionManager)
+                    else num_tokens,
+                    num_tokens_main_model,
+                )
+                for manager in self.single_type_managers
+            ]
         )
+
+    def prepare_prefill_checkpoint(
+        self,
+        request: Request,
+        total_computed_tokens: int,
+        num_tokens_main_model: int,
+        prefill_end: int,
+    ) -> None:
+        if not self._mamba_managers:
+            return
+        for mgr in self._mamba_managers:
+            mgr.prepare_prefill_checkpoint(
+                request=request,
+                total_computed_tokens=total_computed_tokens,
+                num_tokens_main_model=num_tokens_main_model,
+                prefill_end=prefill_end,
+                retention_interval=self.retention_interval,
+            )
 
     def get_num_cacheable_tokens(self, num_computed_tokens: int) -> int:
         """Return the prefix eligible for hashing."""
@@ -343,14 +435,14 @@ class KVCacheCoordinator(ABC):
                 (including tokens that are already cached).
 
         """
+        if not self._cacheable_managers:
+            return
         boundaries = replay_boundaries(
             request.num_prompt_tokens,
             num_hash_lookahead_tokens=self.block_pool.num_hash_lookahead_tokens,
         )
         num_cacheable_tokens = self.get_num_cacheable_tokens(num_computed_tokens)
-        for manager in self.single_type_managers:
-            if not manager.enable_caching:
-                continue
+        for manager in self._cacheable_managers:
             manager.cache_blocks(
                 request,
                 num_cacheable_tokens,
@@ -431,7 +523,9 @@ class KVCacheCoordinator(ABC):
                 manager types ignore it.
 
         """
-        for manager in self.single_type_managers:
+        if not self._skippable_managers:
+            return
+        for manager in self._skippable_managers:
             manager.remove_skipped_blocks(
                 request_id, processed_computed_tokens, num_prompt_tokens
             )
@@ -439,8 +533,10 @@ class KVCacheCoordinator(ABC):
     def get_blocks(self, request_id: str) -> tuple[list[KVCacheBlock], ...]:
         """Get the blocks for the request."""
         return tuple(
-            manager.req_to_blocks.get(request_id) or []
-            for manager in self.single_type_managers
+            [
+                manager.req_to_blocks.get(request_id) or []
+                for manager in self.single_type_managers
+            ]
         )
 
     @abstractmethod
