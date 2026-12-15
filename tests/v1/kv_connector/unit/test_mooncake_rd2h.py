@@ -130,7 +130,7 @@ def _patch_cpu_offload_runtime(monkeypatch):
         lambda: _CPUSharedRegionRuntime(),
     )
     monkeypatch.setattr(
-        "vllm.v1.kv_offload.cpu.worker.get_device_runtime",
+        "vllm.v1.kv_offload.cpu.endpoints.local.get_device_runtime",
         lambda: _CPUSharedRegionRuntime(),
     )
 
@@ -448,9 +448,13 @@ def test_rd2h_end_to_end_data_plane_roundtrip_and_row_aligned_host_mrs():
         assert d_worker._rd2h.host_layout.registered_row_offsets == [-1, -1]
 
         # Regression: host_buffer_regions cuts strictly on row_stride multiples.
+        from vllm.v1.kv_offload.cpu.endpoints.local import LocalCPUEndpoint
+
         offload_worker = d_worker._rd2h._offload_worker
-        assert offload_worker is not None and offload_worker._mmap_region is not None
-        row_stride = offload_worker._mmap_region._row_stride
+        assert offload_worker is not None
+        assert isinstance(offload_worker._endpoint, LocalCPUEndpoint)
+        assert offload_worker._endpoint._mmap_region is not None
+        row_stride = offload_worker._endpoint._mmap_region._row_stride
         split_regions = offload_worker.host_buffer_regions(
             max_chunk_bytes=row_stride * 2 + 4096
         )
