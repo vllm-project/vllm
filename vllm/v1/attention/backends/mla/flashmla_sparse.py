@@ -471,9 +471,10 @@ class FlashMLASparseMetadataBuilder(
 
         self.num_heads = self.model_config.get_num_attention_heads(parallel_config)
 
-        self.use_fp8_kv_cache = (
-            cache_config.cache_dtype in QUANTIZED_DS_MLA_CACHE_FORMATS
+        kv_cache_dtype = (
+            getattr(kv_cache_spec, "cache_dtype_str", None) or cache_config.cache_dtype
         )
+        self.use_fp8_kv_cache = kv_cache_dtype in QUANTIZED_DS_MLA_CACHE_FORMATS
         max_num_seqs = vllm_config.scheduler_config.max_num_seqs
         # Shape: [max_num_seqs], all elements = topk_tokens (constant for full-CG)
         self.topk_tokens_tensor = torch.full(
@@ -497,10 +498,10 @@ class FlashMLASparseMetadataBuilder(
         layer = vllm_config.compilation_config.static_forward_context[layer_names[0]]
         self.fp8_use_mixed_batch = layer.impl.fp8_use_mixed_batch
 
-        if self.pcp_dcp_kv_gather and cache_config.cache_dtype != "fp8_ds_mla":
+        if self.pcp_dcp_kv_gather and kv_cache_dtype != "fp8_ds_mla":
             raise NotImplementedError(
                 "PCP+DCP sparse prefill gathers the KV through the fp8_ds_mla "
-                f"upconvert; got a {cache_config.cache_dtype} cache"
+                f"upconvert; got a {kv_cache_dtype} cache"
             )
         # The bf16 kernel returns the LSE for every token and pads the
         # DCP-gathered heads itself, so only fp8 caches are restricted.

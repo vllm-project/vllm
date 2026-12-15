@@ -69,6 +69,20 @@ llm = LLM(
 )
 ```
 
+### Per-Layer KV-Cache Dtypes for MLA Models
+
+For sparse MLA models (e.g. DeepSeek-V3.2), `--kv-cache-dtype-per-layer` sets the packed DS-MLA format of individual layers. It maps a format to the layer indices or ranges that use it. Layers not listed use `--kv-cache-dtype`. Only `fp8_ds_mla` and `nvfp4_ds_mla` are accepted.
+
+Automatic backend selection uses each layer's cache format. If you specify an attention backend, it must support every requested format on your GPU.
+
+```bash
+# Use fp8_ds_mla for layers 0-2 and 59.
+vllm serve <model> \
+  --kv-cache-dtype nvfp4_ds_mla \
+  --kv-cache-dtype-per-layer '{"fp8_ds_mla": "0-2,59"}' \
+  --attention-backend FLASHMLA_SPARSE
+```
+
 ### Hybrid NVFP4/FP8 KV Cache for Sliding-Window Models (`nvfp4_swa_fp8`)
 
 For hybrid models that interleave full-attention and sliding-window attention (SWA) layers, the `nvfp4_swa_fp8` and `nvfp4_4over6_swa_fp8` values of `--kv-cache-dtype` store full-attention layers in NVFP4 (or NVFP4 4over6) and sliding-window layers in FP8. This is opt-in; the default `--kv-cache-dtype auto` keeps every layer in the model's dtype. Like NVFP4 KV cache on its own, these recipes require SM100 GPUs with the FlashInfer TRT-LLM attention path.

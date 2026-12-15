@@ -5034,6 +5034,21 @@ def test_transfer_mode_changes_compatibility_hash():
 
 
 @pytest.mark.skip_global_cleanup
+def test_kv_cache_dtype_per_layer_changes_compatibility_hash():
+    config = create_vllm_config()
+    default_hash = compute_nixl_compatibility_hash(config, "FLASH_ATTN")
+
+    hashes = []
+    for layers in ("0-1", "0,1", "2"):
+        config.cache_config = replace(
+            config.cache_config, kv_cache_dtype_per_layer={"fp8_ds_mla": layers}
+        )
+        hashes.append(compute_nixl_compatibility_hash(config, "FLASH_ATTN"))
+
+    assert hashes[0] == hashes[1]
+    assert len({default_hash, hashes[0], hashes[2]}) == 3
+
+
 def test_kv_cache_dtype_recipe_changes_compatibility_hash():
     # `nvfp4_swa_fp8` and `nvfp4` share `cache_dtype="nvfp4"` but store
     # sliding-window layers in different dtypes.

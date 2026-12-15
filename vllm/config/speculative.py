@@ -1965,6 +1965,12 @@ class SpeculativeConfig:
             if (value := getattr(self, src)) is not None:
                 sub_config = replace(getattr(vllm_config, config_name), **{dst: value})
                 vllm_config = replace(vllm_config, **{config_name: sub_config})
+        # Per-layer KV cache dtypes index target layers, not draft layers.
+        if vllm_config.cache_config.kv_cache_dtype_per_layer:
+            cache_config = replace(
+                vllm_config.cache_config, kv_cache_dtype_per_layer={}
+            )
+            vllm_config = replace(vllm_config, cache_config=cache_config)
         return self.apply_draft_eplb_overrides(vllm_config)
 
     @field_validator("moe_backend")
