@@ -1011,6 +1011,83 @@ def test_load_from_a_cache_tier_is_not_checksummed(monkeypatch):
     assert output.kv_checksum_scheduled is None
 
 
+@pytest.mark.cpu_test
+def test_resumed_producers_checksum_current_prompt_blocks():
+    """One producer recomputes the prompt and the other reuses it after preemption."""
+    config = create_vllm_config(kv_role="kv_producer")
+    assert config.kv_transfer_config is not None
+    config.kv_transfer_config.enable_kv_checksum = True
+    scheduler = create_scheduler(config, num_blocks=32)
+    requests = [
+        create_request(
+            num_tokens=BLOCK_SIZE, common_prefix_len=BLOCK_SIZE, max_tokens=3
+        )
+        for _ in range(2)
+    ]
+    for request in requests:
+        request.kv_transfer_params = {"do_remote_decode": True}
+        scheduler.add_request(request)
+
+    prefill = scheduler.schedule()
+    scheduler.update_from_output(prefill, create_model_runner_output(requests))
+    assert scheduler.reset_prefix_cache(reset_running_requests=True)
+
+    resumed = scheduler.schedule()
+    # Both replay one sampled token. Only the first recomputes the prompt.
+    assert sorted(resumed.num_scheduled_tokens.values()) == [1, BLOCK_SIZE + 1]
+    checksums = resumed.kv_checksum_scheduled
+    assert checksums is not None
+    assert set(checksums.reqs_to_send) == {req.request_id for req in requests}
+    for request in requests:
+        req_id = request.request_id
+        (block_ids,) = scheduler.kv_cache_manager.get_block_ids(req_id)
+        assert checksums.reqs_to_send[req_id] == KVChecksumBlocks(
+            BLOCK_SIZE, {0: (0, block_ids[:1])}
+        )
+
+    scheduler.update_from_output(resumed, create_model_runner_output(requests))
+    assert scheduler.schedule().kv_checksum_scheduled is None
+
+
+@_NEEDS_TRITON
+def test_resumed_nixl_producer_checksum_payload(vllm_runner, monkeypatch):
+    """A producer that replays a sampled token still checksums just the prompt."""
+    from vllm import SamplingParams
+    from vllm.config import KVTransferConfig
+
+    from .test_nixl_connector import FakeNixlWrapper
+
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    monkeypatch.setattr(
+        "vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker.NixlWrapper",
+        FakeNixlWrapper,
+    )
+    with vllm_runner(
+        "Qwen/Qwen3-0.6B",
+        max_model_len=128,
+        gpu_memory_utilization=0.2,
+        enforce_eager=True,
+        async_scheduling=False,
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="NixlConnector", kv_role="kv_producer", enable_kv_checksum=True
+        ),
+    ) as runner:
+        engine = runner.llm.llm_engine
+        params = SamplingParams(
+            temperature=0,
+            max_tokens=2,
+            ignore_eos=True,
+            extra_args={"kv_transfer_params": {"do_remote_decode": True}},
+        )
+        engine.add_request("producer", {"prompt_token_ids": [42] * BLOCK_SIZE}, params)
+        engine.step()
+        assert engine.reset_prefix_cache(reset_running_requests=True)
+        (output,) = engine.step()
+        assert output.finished
+        data = base64.b64decode(output.kv_transfer_params[KV_TRANSFER_PARAMS_KEY])
+        assert KVChecksumPayload.from_bytes(data).num_tokens == BLOCK_SIZE
+
+
 @_NEEDS_TRITON
 def test_requests_without_pd_params_are_not_checksummed():
     """Only requests with do_remote_decode (producers) or do_remote_prefill
