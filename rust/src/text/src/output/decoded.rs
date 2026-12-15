@@ -794,11 +794,8 @@ mod tests {
         }
     }
 
-    /// Without detokenization, a request gets token IDs, logprob values, usage
-    /// and finish info without any tokenizer call.
-    #[tokio::test]
-    async fn detokenize_false_keeps_sampled_metadata_without_tokenizer() {
-        let logprobs = |token_ids: &[u32]| Logprobs {
+    fn logprobs(token_ids: &[u32]) -> Logprobs {
+        Logprobs {
             positions: token_ids
                 .iter()
                 .map(|&token_id| PositionLogprobs {
@@ -809,7 +806,13 @@ mod tests {
                     }],
                 })
                 .collect(),
-        };
+        }
+    }
+
+    /// Without detokenization, a request gets token IDs, logprob values, usage
+    /// and finish info without any tokenizer call.
+    #[tokio::test]
+    async fn detokenize_false_keeps_sampled_metadata_without_tokenizer() {
         let prompt = ascii_tokens("hi");
         let mut output = GenerateOutput::for_test(
             Some(Arc::from(prompt.clone())),
@@ -985,6 +988,17 @@ mod tests {
             [20879, 72496, 72496, 72496, 72496, 240] [["", "!"], ["ធ", "�!"], ["ធ", "�!"], ["ធ", "�!"], ["ធ", "�!"], ["ធ", "�!"]]
         "#]]
         .assert_eq(&(results.join("\n") + "\n"));
+
+        // The unscored first token contains the space and the first two bytes
+        // of 🐱. Scoring the next token must not release the space again.
+        let prompt = tokenizer.encode(" 🐱!", false).unwrap();
+        let decoded =
+            decode_prompt_logprobs(Some(tokenizer.as_ref()), &prompt, &logprobs(&prompt[1..]))
+                .unwrap();
+        let tokens = std::iter::once(decoded.first_token.as_str())
+            .chain(decoded.scored_positions.iter().map(|row| row.entries[0].token.as_str()))
+            .collect::<Vec<_>>();
+        assert_eq!(tokens, [" ", "", "🐱", "!"]);
     }
 
     /// `skip_special_tokens` applies to the output text: logprob tokens of
