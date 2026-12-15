@@ -194,15 +194,12 @@ class ActiveKVConnector(KVConnector):
         # with polling they are also looked for between steps.
         self._channel: KVConnectorChannelSender | None = None
         self._polls = self.kv_connector.supports_transfer_polling
-        # Steps reported by post_forward(), and the last one whose
-        # post_forward() sent a step-bound report.
+        # Steps reported by post_forward().
         self._num_steps = 0
-        self._last_bound_step = 0
         # Copies of the KV checksums of loads found by polls, each with the step
         # after whose post_forward() it was queued.
         self._polled_checksums = deque[tuple[int, KVChecksumCopy]]()
         self._checksums_lock = threading.Lock()
-        self._has_sync_loads = False
         self._polls_paused = False
         # Raised by the next post_forward(); polls have no RPC to fail.
         self._poll_error: Exception | None = None
@@ -239,13 +236,11 @@ class ActiveKVConnector(KVConnector):
         )
         if self.kv_checksum_worker is not None:
             self.kv_checksum_worker.bind(scheduler_output.kv_checksum_scheduled)
-
-        self._has_sync_loads = scheduler_output.has_sync_kv_loads
-        if self._has_sync_loads or self.kv_checksum_worker is not None:
-            # Leave the loads' failures, or checksums that must follow this
-            # step's GPU work, to this step's post_forward().
+            # Leave checksums that must follow this step's GPU work to this
+            # step's post_forward().
             self._polls_paused = True
-        if self._has_sync_loads:
+
+        if scheduler_output.has_sync_kv_loads:
             # Sync loads need to run before this step's forward.
             self._start_load_kv()
         # Otherwise start the async load after forward to keep submission
@@ -298,7 +293,6 @@ class ActiveKVConnector(KVConnector):
         if self._pending_load_kwargs is not None:
             self._start_load_kv()
 
-        has_sync_loads, self._has_sync_loads = self._has_sync_loads, False
         self._polls_paused = False
         if self._poll_error is not None:
             error, self._poll_error = self._poll_error, None
@@ -313,12 +307,9 @@ class ActiveKVConnector(KVConnector):
         self._num_steps += 1
         if self._channel is not None:
             if not output.is_empty():
-                # Results of this step's sync loads, and every result of a
-                # connector that does not poll, are applied with its output.
-                step_bound = has_sync_loads or not self._polls
-                self._channel.send(output, step_bound=step_bound)
-                if step_bound:
-                    self._last_bound_step = self._num_steps
+                # A connector that does not poll has its results applied with
+                # the output of their step.
+                self._channel.send(output, step_bound=not self._polls)
                 output = KVConnectorOutput()
             output.kv_report_fence = self._channel.fence
         output.kv_connector_stats = self.kv_connector.get_kv_connector_stats()
@@ -432,8 +423,7 @@ class ActiveKVConnector(KVConnector):
     ) -> list[KVChecksumCopy]:
         # With the uniproc executor or sync scheduling the model thread waited
         # for the GPU instead of polling between RPCs: what finished meanwhile
-        # is applied with this output, unless a later step's output must be
-        # processed first.
+        # is applied with this output.
         polled = (
             threading.get_ident() == self._model_thread
             and self.next_poll_time() is not None
@@ -443,7 +433,7 @@ class ActiveKVConnector(KVConnector):
         if kv_output is None:
             # Polled checksums wait for an output that can carry them.
             return []
-        if polled and self._last_bound_step <= step:
+        if polled:
             assert self._channel is not None
             kv_output.kv_report_fence = self._channel.fence
         taken = self._take_polled_checksums(step)

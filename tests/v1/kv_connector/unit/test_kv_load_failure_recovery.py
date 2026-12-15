@@ -520,3 +520,52 @@ def test_sync_load_failure_drops_in_flight_steps():
     # The tokens of the step that read the failed block are dropped.
     for request in (loader, reader):
         assert request.is_finished() and 100 not in request.output_token_ids
+
+
+@pytest.mark.parametrize("policy", ["fail", "recompute"])
+def test_sync_load_failure_handled_with_an_earlier_output(policy):
+    """With async scheduling, a sync load's failure may be handled with the
+    output of an earlier step, before the output of the step that loaded. The
+    loader is still failed or preempted, and the token that step computed from
+    the failed KV is not delivered."""
+    vllm_config = create_vllm_config(kv_load_failure_policy=policy)
+    vllm_config.scheduler_config.async_scheduling = True
+    scheduler = create_scheduler(vllm_config)
+    other = create_request(num_tokens=16, max_tokens=8)
+    loader = create_request(num_tokens=64, max_tokens=8)
+    scheduler.connector = create_mock_connector()
+    scheduler.connector.get_num_new_matched_tokens.side_effect = (
+        _make_get_num_new_matched_tokens({loader.request_id: 48}, False)
+    )
+    scheduler.connector.request_finished.return_value = (False, None)
+    scheduler.connector.take_events.return_value = ()
+
+    scheduler.add_request(other)
+    first = scheduler.schedule()
+    scheduler.add_request(loader)
+    second = scheduler.schedule()
+    [new_req] = second.scheduled_new_reqs
+    assert new_req.num_computed_tokens == 48
+    invalid_block = new_req.block_ids[0][1]
+
+    engine_outputs = [
+        scheduler.update_from_output(
+            first,
+            create_model_runner_output([other], invalid_block_ids={invalid_block}),
+        ),
+        scheduler.update_from_output(
+            second, create_model_runner_output([other, loader], token_id=102)
+        ),
+    ]
+    delivered = [
+        token_id
+        for step_outputs in engine_outputs
+        for client_outputs in step_outputs.values()
+        for output in client_outputs.outputs
+        if output.request_id == loader.request_id
+        for token_id in output.new_token_ids
+    ]
+    assert delivered == []
+    assert loader.status == (
+        RequestStatus.FINISHED_ERROR if policy == "fail" else RequestStatus.PREEMPTED
+    )

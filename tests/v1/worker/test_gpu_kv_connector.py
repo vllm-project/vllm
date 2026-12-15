@@ -237,21 +237,15 @@ def _collect(output: ModelRunnerOutput | AsyncModelRunnerOutput):
     return output.kv_connector_output
 
 
-def _sync_load_step(connector: ActiveKVConnector, block_id: int) -> KVConnectorOutput:
-    """Run a step whose sync loads fail to load `block_id`."""
-    backend = _backend(connector)
-    connector.pre_forward(_scheduler_output(True, has_pending_kv_transfers=True))
-    backend.get_block_ids_with_load_errors.return_value = {block_id}
-    kv_output = connector.post_forward(set())
-    backend.get_block_ids_with_load_errors.return_value = set()
-    assert kv_output is not None
-    return kv_output
-
-
-def test_polling_only_while_loads_pending(monkeypatch: pytest.MonkeyPatch):
+@pytest.mark.parametrize("has_sync_kv_loads", [False, True])
+def test_polling_only_while_loads_pending(
+    monkeypatch: pytest.MonkeyPatch, has_sync_kv_loads: bool
+):
     connector, _ = _worker_end(monkeypatch)
     assert connector.next_poll_time() is None
-    connector.pre_forward(_scheduler_output(False, has_pending_kv_transfers=True))
+    connector.pre_forward(
+        _scheduler_output(has_sync_kv_loads, has_pending_kv_transfers=True)
+    )
     assert connector.next_poll_time() is not None
     connector.pre_forward(_scheduler_output(False, has_pending_kv_transfers=False))
     assert connector.next_poll_time() is None
@@ -569,10 +563,10 @@ class _RecordingSender:
 def test_results_stay_with_their_step_unless_the_connector_polls(
     monkeypatch: pytest.MonkeyPatch, polls: bool, has_sync_kv_loads: bool
 ):
-    """The results of a step's sync loads, and every result of a connector
-    that does not poll, are applied with that step's output: the scheduler gets
-    such a connector's results, worker metadata included, from all workers of a
-    step at once."""
+    """Every result of a connector that does not poll is applied with its
+    step's output: the scheduler gets such a connector's results, worker
+    metadata included, from all workers of a step at once. A polling
+    connector's results are not, sync loads' included."""
     sender = _RecordingSender()
     monkeypatch.setattr(
         kv_connector_module, "KVConnectorChannelSender", lambda *_args: sender
@@ -584,25 +578,7 @@ def test_results_stay_with_their_step_unless_the_connector_polls(
         _scheduler_output(has_sync_kv_loads, has_pending_kv_transfers=True)
     )
     connector.post_forward(set())
-    assert sender.step_bound == [has_sync_kv_loads or not polls]
-
-
-def test_consecutive_sync_load_steps_name_their_own_reports(
-    monkeypatch: pytest.MonkeyPatch,
-):
-    """With async scheduling, later steps report before an earlier step's output
-    is processed; each step's output names the report of its own sync loads."""
-    connector, channel = _connector_with_channel(monkeypatch)
-    fences = [_sync_load_step(connector, i).kv_report_fence for i in (1, 2)]
-    _backend(connector).get_transfer_results.side_effect = [
-        KVConnectorTransferResults(finished_recving={"async"})
-    ]
-    connector.poll()
-    assert fences == [{0: 1}, {0: 2}]
-
-    reports = channel.take({0: 3})
-    assert [r.invalid_block_ids for r in reports] == [{1}, {2}, set()]
-    assert reports[2].finished_recving == {"async"}
+    assert sender.step_bound == [not polls]
 
 
 def test_next_output_names_a_lost_outputs_report(monkeypatch: pytest.MonkeyPatch):
@@ -610,10 +586,14 @@ def test_next_output_names_a_lost_outputs_report(monkeypatch: pytest.MonkeyPatch
     drops a deferred step when it drains the batch queue). The next output
     still names that step's step-bound report, so the worker's stream does not
     stall."""
-    connector, channel = _connector_with_channel(monkeypatch)
-    _sync_load_step(connector, 7)
+    connector, channel = _connector_with_channel(monkeypatch, polls=False)
+    backend = _backend(connector)
+    connector.pre_forward(_scheduler_output(False))
+    backend.get_block_ids_with_load_errors.return_value = {7}
+    connector.post_forward(set())
+    backend.get_block_ids_with_load_errors.return_value = set()
 
-    connector.pre_forward(_scheduler_output(False, has_pending_kv_transfers=True))
+    connector.pre_forward(_scheduler_output(False))
     kv_output = connector.post_forward(set())
     assert kv_output is not None and kv_output.kv_report_fence == {0: 1}
     [report] = channel.take(kv_output.kv_report_fence)
@@ -665,30 +645,6 @@ def test_output_polls_only_on_model_thread(
         assert report.finished_recving == {"a"}
     else:
         assert fence is None
-
-
-def test_output_poll_waits_for_a_later_steps_report(monkeypatch: pytest.MonkeyPatch):
-    """Uniproc with async scheduling collects an output after the next step has
-    reported; what that output's poll finds cannot overtake that report."""
-    connector, channel = _connector_with_channel(
-        monkeypatch,
-        KVConnectorTransferResults(),
-        KVConnectorTransferResults(),
-        KVConnectorTransferResults(finished_recving={"a"}),
-    )
-    connector.pre_forward(_scheduler_output(False, has_pending_kv_transfers=True))
-    output = _empty_output()
-    output.kv_connector_output = connector.post_forward(set())
-    wrapped = connector.wrap_output(output)
-    next_kv_output = _sync_load_step(connector, 7)
-
-    _collect(wrapped)
-    assert output.kv_connector_output is not None
-    assert output.kv_connector_output.kv_report_fence is None
-    assert next_kv_output.kv_report_fence == {0: 1}
-    reports = channel.take({0: 2})
-    assert [r.invalid_block_ids for r in reports] == [{7}, set()]
-    assert reports[1].finished_recving == {"a"}
 
 
 def test_outputs_not_wrapped_when_disabled_or_not_polling(

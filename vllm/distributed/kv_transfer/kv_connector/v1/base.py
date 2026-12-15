@@ -219,9 +219,9 @@ class KVConnectorBase_V1(ABC):
         fraction of a millisecond and with no finished request IDs, to report
         finished transfers sooner, followed by `build_connector_worker_meta()`
         when they find any. These calls are made on the thread that runs the
-        model, on its stream. Results other than those of a step's sync loads
-        then reach the scheduler as each worker reports them, not with the
-        output of the step that found them. Defaults to False.
+        model, on its stream. Results then reach the scheduler as each worker
+        reports them, not with the output of the step that found them.
+        Defaults to False.
         """
         return False
 
