@@ -92,8 +92,20 @@ def test_qsa_hisparse_starts_with_automatic_cache_layout(
         architectures=["Qwen4ExpForConditionalGeneration"],
         text_config={
             **_TINY_QSA_TEXT_CONFIG,
-            # QSA NVFP4 requires head_dim 256.
-            **({"head_dim": 256} if kv_cache_dtype == "nvfp4" else {}),
+            # QSA NVFP4 requires head_dim 256; partial RoPE keeps the rotary
+            # dims within the 128-dim index head, as in the real model.
+            **(
+                {
+                    "head_dim": 256,
+                    "rope_parameters": {
+                        "rope_type": "default",
+                        "rope_theta": 10000.0,
+                        "partial_rotary_factor": 0.25,
+                    },
+                }
+                if kv_cache_dtype == "nvfp4"
+                else {}
+            ),
             "vocab_size": 128,
             "num_hidden_layers": 2,
             "layer_types": ["linear_attention", "indexed_attention"],
