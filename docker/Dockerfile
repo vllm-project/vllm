@@ -225,8 +225,7 @@ RUN if [ "${INSTALL_RUBIN_PRERELEASE}" = "true" ]; then \
     else \
         : > /pins/rubin-prerelease.txt; \
     fi
-# The [tool.uv] section cut out of pyproject.toml so unrelated pyproject.toml
-# edits leave test-deps cached. Fails closed if tomllib disagrees.
+# Extract only the uv settings that affect test dependencies.
 COPY pyproject.toml /tmp/pyproject.toml
 RUN { echo '[tool.uv]'; \
         awk '/^[[:space:]]*\[tool\.uv\][[:space:]]*(#.*)?$/{f=1; next} /^[[:space:]]*\[/{f=0} \
@@ -1059,9 +1058,7 @@ RUN apt-get update -y \
 # We can specify the standard or nightly build of PyTorch
 ARG PYTORCH_NIGHTLY
 
-# Prebuilt hybrid-model test extensions. --no-deps --offline: their dependencies
-# come only from the hash-pinned test requirements installed below. Installed
-# first so a test requirement change does not rebuild this layer.
+# Install hybrid test wheels offline. The test lock supplies their dependencies.
 RUN --mount=type=bind,from=hybrid-test-wheels,source=/wheels,target=/tmp/hybrid-test-wheels \
     --mount=type=cache,target=/opt/uv/cache \
     if ls /tmp/hybrid-test-wheels/*.whl >/dev/null 2>&1; then \
@@ -1075,9 +1072,7 @@ COPY requirements/lint.txt requirements/lint.txt
 COPY requirements/test/cuda.in requirements/test/cuda.in
 COPY requirements/test/cuda.txt requirements/test/cuda.txt
 COPY requirements/dev.txt requirements/dev.txt
-# uv reads `[tool.uv]` (exclude-dependencies, no-build-isolation-package)
-# from here. Keyed on the extracted section so unrelated pyproject.toml
-# edits leave test-deps cached.
+# Use the extracted uv settings when installing test dependencies.
 COPY --from=requirement-pins /pins/uv-pyproject.toml pyproject.toml
 COPY tools/use_existing_torch.py tools/use_existing_torch.py
 COPY --from=base /workspace/torch_lib_versions.txt torch_lib_versions.txt
@@ -1106,10 +1101,7 @@ RUN --mount=type=cache,target=/opt/uv/cache \
         fi \
     fi
 
-# KV connectors for the P/D and connector suites, so CI jobs never install them
-# at runtime. Lock entries the image lacks are installed hash-verified, and the
-# install must not change any preinstalled package. The test-wheel stage checks
-# the environment against the lock after installing vLLM. Targets the stable x86_64 CUDA 13 image.
+# Install missing KV connectors from the lock on stable x86 CUDA 13.
 COPY requirements/test/kv_connectors_cuda.txt requirements/test/kv_connectors_cuda.txt
 COPY tools/kv_connector_lock.py tools/kv_connector_lock.py
 RUN --mount=type=cache,target=/opt/uv/cache \
@@ -1129,10 +1121,7 @@ RUN --mount=type=cache,target=/opt/uv/cache \
         && rm -f /tmp/kv-before.txt /tmp/kv-after.txt /tmp/kv-new.txt; \
     fi
 
-# vLLM's own runtime requirements must hold in the finished environment. The
-# locked installs above can leave them unmet, so settle them here, in a layer
-# that changes with requirements/, and not in the per-commit wheel install:
-# the test-wheel stage fails if the wheel still has to change a package.
+# Resolve runtime dependencies here so installing the wheel cannot change them.
 COPY requirements/cuda.txt requirements/cuda.txt
 RUN --mount=type=bind,source=tools/uv_install_cuda.sh,target=/tmp/uv_install_cuda.sh \
     --mount=type=cache,target=/opt/uv/cache \
@@ -1161,31 +1150,24 @@ RUN --mount=type=cache,target=/opt/uv/cache \
         exit 1; \
     fi
 
-# Test helpers, installed editable from their place in the source tree that the
-# test stage copies in.
+# Install the test helpers at their final source paths.
 COPY tests/vllm_test_utils tests/vllm_test_utils
 RUN --mount=type=cache,target=/opt/uv/cache \
     uv pip install --system -e tests/vllm_test_utils
 
-# The DeepEP wheels built by extensions-build. Last in test-deps (and in
-# vllm-base before the vLLM wheel) because their bytes change whenever
-# extensions-build reruns: here that rebuilds one small layer, not every
-# test dependency layer. Only the checksum enters the image; the wheels are
-# bind-mounted.
+# Install DeepEP last so wheel changes leave other test dependencies cached.
 COPY --from=extensions-build /tmp/ep_kernels_workspace/dist/wheels.sha256 /tmp/ep-kernels-wheels.sha256
 RUN --mount=type=bind,from=extensions-build,src=/tmp/ep_kernels_workspace/dist,target=/tmp/ep-kernels-dist \
     --mount=type=bind,source=tools/uv_install_cuda.sh,target=/tmp/uv_install_cuda.sh \
     --mount=type=cache,target=/opt/uv/cache \
     /tmp/uv_install_cuda.sh 0 "${CUDA_VERSION}" "${PYTORCH_CUDA_INDEX_BASE_URL}" /tmp/ep-kernels-dist/*.whl
 
-# Helper, not shipped: pip-installs the vLLM wheel on top of test-deps, then
-# sorts the installed files into /split/{native,rust,python} for the test stage.
+# Split the installed wheel into native, Rust and Python files.
 FROM test-deps AS test-wheel
 
 COPY tools/ci/split_vllm_install.py /tmp/split_vllm_install.py
 COPY --from=build /workspace/dist/wheel.sha256 /tmp/vllm-wheel.sha256
-# The test stage takes only vLLM's own files from here, so the install must not
-# change any other package: test dependencies come from the lock in test-deps.
+# Only vLLM files reach the final stage. Reject changes to other packages.
 RUN --mount=type=bind,from=build,src=/workspace/dist,target=/tmp/vllm-dist \
     --mount=type=bind,source=tools/uv_install_cuda.sh,target=/tmp/uv_install_cuda.sh \
     --mount=type=cache,target=/opt/uv/cache \
@@ -1201,27 +1183,15 @@ RUN --mount=type=bind,from=build,src=/workspace/dist,target=/tmp/vllm-dist \
         && [ "$TARGETPLATFORM" != "linux/arm64" ]; then \
         python3 tools/kv_connector_lock.py verify requirements/test/kv_connectors_cuda.txt; \
     fi \
-    # Moves the files, so this layer holds vLLM once.
     && python3 /tmp/split_vllm_install.py /split
 
-# Helper, not shipped: the source tree as the test image lays it out.
-# Branches from toolchain rather than test-deps so this stage runs in parallel
-# with vllm-runtime-base/test-deps and does not invalidate on requirements/ edits.
+# Prepare the source tree independently of test dependencies.
 FROM toolchain AS test-src
 COPY . /src
-# Source code is used in the `python_only_compile.sh` test
-# We hide it inside `src/` so that this source code
-# will not be imported by other tests
+# Keep the editable install source off the import path.
 RUN cd /src && mkdir src && mv vllm src/vllm
 
-# image to run unit testing suite
-# note that this uses vllm installed by `pip` (in the test-wheel stage)
-#
-# Every layer below is a `COPY --link` of one tree from a helper stage. Such a
-# layer is reused whenever the copied files are unchanged, whatever happened in
-# the layers under it, so a host that has the previous commit's image pulls
-# only what the new commit changed: usually the Python files and the source
-# tree, not the compiled extensions.
+# Link each tree separately so Python edits can reuse compiled layers.
 FROM test-deps AS test
 
 COPY --link --from=test-wheel /split/native/ /
