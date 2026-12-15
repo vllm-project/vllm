@@ -25,6 +25,7 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     MambaManager,
     RSWAManager,
     SlidingWindowManager,
+    SparseSlidingWindowManager,
 )
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
@@ -434,6 +435,66 @@ def test_dflash_window_admission_reserves_at_most_the_request_span(
         new_dflash_window_layer(), num_gpu_blocks=64, max_admission_blocks=12
     )
     assert manager.get_num_blocks_to_reserve("r", num_tokens) == num_reserved_blocks
+
+
+def test_sparse_swa_capped_admission_defers_same_step_hit():
+    """Capped admission defers hits cached in the same step when
+    `same_step_hits=False`, then admits them once the next step starts."""
+    layer = SparseSlidingWindowManager.layer_config(
+        AttentionSpec(block_size=4, num_kv_heads=1, head_size=1, dtype=torch.float32),
+        sliding_window=4,
+        same_step_hits=False,
+        max_in_flight_steps=2,
+    )
+    pool = BlockPool(num_gpu_blocks=64, enable_caching=True, hash_block_size=4)
+    manager = SparseSlidingWindowManager(
+        new_kv_cache_group(["layer"], layer),
+        block_pool=pool,
+        enable_caching=True,
+        kv_cache_group_id=0,
+        scheduler_block_size=16,
+        max_admission_blocks_per_request=9,
+        retention_interval=0,
+    )
+    init_none_hash(sha256)
+    producer = Request(
+        request_id="producer",
+        prompt_token_ids=list(range(100)),
+        sampling_params=SamplingParams(max_tokens=1),
+        pooling_params=None,
+        block_hasher=get_request_block_hasher(4, sha256),
+    )
+    manager.allocate_new_blocks("producer", 100, 100, reachable_boundaries=(99, 100, 0))
+    manager.cache_blocks(
+        producer, 100, retention_interval=0, replay_boundaries=(99, 100)
+    )
+
+    (hit_blocks,), hit_tokens = SparseSlidingWindowManager.find_longest_cache_hit(
+        producer.block_hashes,
+        max_length=96,
+        kv_cache_group_ids=[0],
+        block_pool=pool,
+        block_size=4,
+        manager_config=manager.manager_config,
+        alignment_tokens=16,
+    )
+    assert hit_tokens == 96
+
+    def capped_needed() -> int:
+        return manager.get_num_blocks_to_allocate(
+            "follower",
+            100,
+            hit_blocks,
+            hit_tokens,
+            hit_tokens,
+            100,
+            apply_admission_cap=True,
+            reachable_boundaries=(99, 100, 0),
+        )
+
+    assert capped_needed() > pool.get_num_free_blocks()
+    manager.new_step_starts()
+    assert capped_needed() <= pool.get_num_free_blocks()
 
 
 @pytest.mark.parametrize(
