@@ -140,7 +140,7 @@ def _markov_select_kernel(
 
 
 class FusedMarkovSampler:
-    """``DSparkSpeculator._sample_sequential``'s hook. Its scratch is allocated
+    """`DSparkSpeculator._sample_sequential`'s hook. Its scratch is allocated
     at model init, so XPU graphs keep the addresses."""
 
     def __init__(

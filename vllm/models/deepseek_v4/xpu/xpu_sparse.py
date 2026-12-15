@@ -112,7 +112,6 @@ class DeepseekV4XPUAttention(DeepseekV4Attention):
     """XPU sparse MLA attention layer for DeepSeek V4."""
 
     backend_cls = DeepseekV4XPUSparseBackend
-    use_flashmla_fp8_layout = True
     PREFILL_CHUNK_AREA: ClassVar[int] = 16384
 
     def __init__(self, *args, token_parallel: bool = False, **kwargs) -> None:

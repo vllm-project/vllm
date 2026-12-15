@@ -3,11 +3,11 @@
 """XPU DeepSeek-V4.1 sparse MLA attention.
 
 Follows the SM120 (FlashInfer) execution path of
-``nvidia/flashinfer_sparse.py``: ``fp8_ds_mla`` KV record (V4.1 528 B with
+`nvidia/flashinfer_sparse.py`: `fp8_ds_mla` KV record (V4.1 528 B with
 deepklox, else V4 584 B). Decode runs the FP8 sparse decode kernel over the
 sliding-window cache plus the kv source's compressed cache; prefill gathers
 both to BF16 and runs the sparse prefill kernel, as
-``nvidia/flashmla.py`` does.
+`nvidia/flashmla.py` does.
 """
 
 from typing import TYPE_CHECKING, cast
@@ -53,7 +53,7 @@ class DeepseekV41XPUSparseBackend(DeepseekV4SparseMLABackend):
 
 
 def _rope_gptj_(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> None:
-    """In-place GPT-J (interleaved) RoPE on the trailing rope dims of ``x``."""
+    """In-place GPT-J (interleaved) RoPE on the trailing rope dims of `x`."""
     rope = x[..., -2 * cos.shape[-1] :]
     xf = rope.float()
     x1, x2 = xf[..., 0::2], xf[..., 1::2]
@@ -171,8 +171,8 @@ class DeepseekV41XPUAttention(DeepseekV4Attention):
     def _kv_rope_insert(
         self, kv: torch.Tensor, slot_mapping: torch.Tensor, positions: torch.Tensor
     ) -> None:
-        """KV-only insert for decoder replay's ``forward_kv``: the same kernel
-        as ``_fused_qnorm_rope_kv_insert``, with a one-head dummy query."""
+        """KV-only insert for decoder replay's `forward_kv`: the same kernel
+        as `_fused_qnorm_rope_kv_insert`, with a one-head dummy query."""
         swa_kv_cache = self.swa_cache_layer.kv_cache
         swa_kv_cache_2d = swa_kv_cache.view(swa_kv_cache.shape[0], -1)
         block_size = self.swa_cache_layer.block_size

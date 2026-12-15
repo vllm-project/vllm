@@ -2,13 +2,13 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """DSpark draft model for DeepSeek-V4.1 on Intel XPU.
 
-Port of ``nvidia/dspark.py``, kept line-by-line aligned with it. XPU deltas
-(same as ``deepseek_v4/xpu/dspark.py``):
-  - tilelang ``mhc_post`` -> the ``MHCPostOp`` custom op;
+Port of `nvidia/dspark.py`, kept line-by-line aligned with it. XPU deltas
+(same as `deepseek_v4/xpu/dspark.py`):
+  - tilelang `mhc_post` -> the `MHCPostOp` custom op;
   - context KV insert -> the V4.1 XPU attention's torch RoPE + Triton
-    ``quantize_and_insert_k_cache`` (see ``xpu_sparse.py``);
+    `quantize_and_insert_k_cache` (see `xpu_sparse.py`);
   - no sequence parallel;
-  - text only: the VL image-token router bias ``ffn.gate.bias_vl`` is dropped.
+  - text only: the VL image-token router bias `ffn.gate.bias_vl` is dropped.
 """
 
 from collections.abc import Iterable
@@ -69,7 +69,7 @@ def _duplicate_context_wkv_weights(
 ) -> Iterable[tuple[str, torch.Tensor]]:
     """Load every draft layer's WKV into the cross-layer projection.
 
-    Copy of ``deepseek_v4/nvidia/dspark.py``'s helper, which is not importable
+    Copy of `deepseek_v4/nvidia/dspark.py`'s helper, which is not importable
     on XPU (tilelang imports).
     """
     for name, weight in weights:
@@ -183,7 +183,7 @@ class DSparkDeepseekV4Model(nn.Module):
     def combine_hidden_states(self, aux_hidden_states: torch.Tensor) -> torch.Tensor:
         """main_x = main_norm(main_proj(concat of target aux hidden states)).
 
-        ``aux_hidden_states`` is [T, hidden_size * len(target_layer_ids)].
+        `aux_hidden_states` is [T, hidden_size * len(target_layer_ids)].
         """
         return self.main_norm(self.main_proj(aux_hidden_states))
 
@@ -197,8 +197,8 @@ class DSparkDeepseekV4Model(nn.Module):
         """Insert the sliding-window context KV for every draft layer.
 
         Each layer derives its context KV from the SAME projected target hidden
-        ``main_x``, via that layer's own ``wkv`` + ``kv_norm`` + RoPE + quant,
-        then writes it at the layer's context slots. A ``None`` slot mapping
+        `main_x`, via that layer's own `wkv` + `kv_norm` + RoPE + quant,
+        then writes it at the layer's context slots. A `None` slot mapping
         runs the projection only (profiling).
         """
         all_kv = self.context_wkv_proj(main_x).view(
@@ -258,7 +258,7 @@ def _insert_context_kv(
 ) -> None:
     """RoPE + quant + paged-cache insert of (already kv_norm'd) context KV.
 
-    Mirrors the KV half of ``DeepseekV41XPUAttention._fused_qnorm_rope_kv_insert``
+    Mirrors the KV half of `DeepseekV41XPUAttention._fused_qnorm_rope_kv_insert`
     (fp8_ds_mla record).
     """
     swa_cache = attn.swa_cache_layer.kv_cache
@@ -407,10 +407,10 @@ class DSparkDeepseekV4ForCausalLM(nn.Module):
     # --- Weight loading ----------------------------------------------------
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
-        """Load the ``mtp.{0,1,2}.*`` draft weights from the target checkpoint.
+        """Load the `mtp.{0,1,2}.*` draft weights from the target checkpoint.
 
         Non-mtp weights (embed/head/main layers) belong to the target model and
-        are skipped here. ``embed_tokens``/``lm_head`` are aliased from the target.
+        are skipped here. `embed_tokens`/`lm_head` are aliased from the target.
         """
         first_layer = self.model.layers[0]
         use_mega_moe = first_layer.ffn.use_mega_moe
@@ -549,7 +549,7 @@ class DSparkDeepseekV4ForCausalLM(nn.Module):
         self._finalize_moe()
 
     def _remap_dspark_name(self, name: str) -> str | None:
-        """Map a checkpoint ``mtp.{i}.*`` name to this model's parameter path.
+        """Map a checkpoint `mtp.{i}.*` name to this model's parameter path.
 
         Returns None for non-mtp weights (owned by the target model).
         """

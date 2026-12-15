@@ -102,7 +102,7 @@ def _fused_kv_compress_norm_rope_insert_sparse_attn_xpu(
 ) -> bool:
     """Handle XPU sparse-attn dispatch for head_dim=512.
 
-    The SYCL kernel is used whenever the installed ``vllm_xpu_kernels`` build
+    The SYCL kernel is used whenever the installed `vllm_xpu_kernels` build
     exposes it and the cache layout it supports is in use; otherwise the caller
     falls back to Triton.
 

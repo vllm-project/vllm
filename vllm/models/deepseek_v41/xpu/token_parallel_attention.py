@@ -2,33 +2,33 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Token-parallel attention for DeepSeek-V4.1 eager-SP prefill on XPU.
 
-Enabled with ``--enable-eager-sp-token-parallel-attn`` and used for eager-SP
+Enabled with `--enable-eager-sp-token-parallel-attn` and used for eager-SP
 steps with prefills (other steps keep head-parallel attention). The
 head-parallel eager-SP attention all-gathers the hidden state, runs 1/TP of the
 heads for every token and reduce-scatters the output. Here every rank instead
 runs *all* heads for the prefill tokens of its own SP token chunk -- context
 parallelism inside the TP group, on the same token layout as eager SP:
 
-* ``wq_b``, ``wo_a``, ``wo_b`` and ``attn_sink`` are loaded replicated (the
-  attention is built with ``replicate_heads``), the rule eager SP uses for the
+* `wq_b`, `wo_a`, `wo_b` and `attn_sink` are loaded replicated (the
+  attention is built with `replicate_heads`), the rule eager SP uses for the
   shared experts: the other steps run head-parallel on TP views of them
-  (``build_weight_views``), so no rank holds a second copy. Every GEMM runs
+  (`build_weight_views`), so no rank holds a second copy. Every GEMM runs
   through its linear layer's kernel, in the layout that kernel chose.
 * The KV of every token is still inserted into the KV cache on every rank, so
   the cache layout is unchanged.
-* ``wo_b`` directly yields this rank's output chunk, so the attention
+* `wo_b` directly yields this rank's output chunk, so the attention
   reduce-scatter disappears.
 * On mixed steps the decode tokens (first in the batch) stay head-parallel on
-  the TP views: decode kernel, then an all-reduce of their small ``wo_b``
+  the TP views: decode kernel, then an all-reduce of their small `wo_b`
   partial, from which each rank keeps the decode rows of its chunk.
 * On prefill-only steps where every rank has rows (and, on indexer layers, the
   indexer splits the same rows across ranks), q_a, q_norm and the indexer query
   / weights projections are computed only for the rank's own rows. The indexer
   scores only its rank's prefill rows and all-gathers the top-k indices
-  (``SparseAttnIndexer.tp_row_split``), on mixed steps too.
+  (`SparseAttnIndexer.tp_row_split`), on mixed steps too.
 
-``DeepseekV41XPUAttention`` calls into this module while ``attn._tpa_shard`` is
-set; the decoder layer enters through ``token_parallel_forward``.
+`DeepseekV41XPUAttention` calls into this module while `attn._tpa_shard` is
+set; the decoder layer enters through `token_parallel_forward`.
 """
 
 from dataclasses import dataclass
@@ -44,7 +44,6 @@ from vllm.distributed import (
     tensor_model_parallel_all_reduce,
 )
 from vllm.forward_context import get_forward_context
-from vllm.logger import init_logger
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
     xpu_mxfp8_quantize,
@@ -64,16 +63,14 @@ from vllm.utils.math_utils import cdiv
 from vllm.v1.attention.backends.mla.indexer import DeepseekV32IndexerMetadata
 from vllm.v1.worker.workspace import current_workspace_manager
 
-logger = init_logger(__name__)
-
 
 @dataclass(frozen=True)
 class _TokenShard:
-    """This rank's SP chunk of ``rows_per_rank`` rows from ``chunk_start``, and
-    the prefill rows ``[start, end)`` of it that run token-parallel.
+    """This rank's SP chunk of `rows_per_rank` rows from `chunk_start`, and
+    the prefill rows `[start, end)` of it that run token-parallel.
 
     Decode tokens come first in the batch, so on a mixed step the chunk may
-    open with ``num_own_decode`` decode rows, which run head-parallel.
+    open with `num_own_decode` decode rows, which run head-parallel.
     """
 
     chunk_start: int
@@ -95,7 +92,7 @@ class _TokenShard:
 
 @dataclass
 class _DecodeRows:
-    """The head-parallel decode tokens ``[0, num_decode_tokens)`` of a mixed
+    """The head-parallel decode tokens `[0, num_decode_tokens)` of a mixed
     step: their local-head query, then the attention output."""
 
     q: torch.Tensor | None = None
@@ -128,7 +125,7 @@ def _shard_proj(proj: nn.Module, dim: int, start: int, size: int) -> nn.Module:
 
 
 def build_weight_views(attn) -> None:
-    """Build ``attn.tp_weights`` from the replicated weights.
+    """Build `attn.tp_weights` from the replicated weights.
 
     Call once at load time, after the per-layer quant finalize (the views
     follow the layout the kernels settled on).
@@ -180,7 +177,7 @@ def _token_shard(
 
 def _alloc_attn_output(attn, shard: _TokenShard, device) -> torch.Tensor:
     """Full-head output of the chunk rows; the prefill kernel writes
-    ``[start, end)``."""
+    `[start, end)`."""
     shape = (shard.rows_per_rank, attn.n_heads, attn.head_dim)
     out = torch.empty(shape, dtype=torch.bfloat16, device=device)
     # Zero the rest: own decode rows (replaced after the projection) and rows
@@ -425,7 +422,7 @@ def _output_projection(attn, o, positions):
 
 
 def wq_b_proj(attn, qr, qr_scale=None) -> torch.Tensor:
-    """Full-head wq_b for the shard rows (``attn._tpa_shard`` is set); on a
+    """Full-head wq_b for the shard rows (`attn._tpa_shard` is set); on a
     mixed step also the local-head wq_b of the decode rows."""
     shard = attn._tpa_shard
     decode = attn._tpa_decode
@@ -514,10 +511,10 @@ def forward_mqa(attn, q, output, attn_metadata) -> None:
 def _sparse_prefill(
     attn, q, kv_cache, output, attn_metadata, swa_metadata, swa_only, shard: _TokenShard
 ):
-    """Prefill sparse MLA for query rows ``[shard.start, shard.end)`` only.
+    """Prefill sparse MLA for query rows `[shard.start, shard.end)` only.
 
-    Same chunk plan and KV gather as the default prefill; ``q`` is indexed
-    relative to ``shard.start`` and ``output`` to ``shard.chunk_start``.
+    Same chunk plan and KV gather as the default prefill; `q` is indexed
+    relative to `shard.start` and `output` to `shard.chunk_start`.
     """
     num_decodes = swa_metadata.num_decodes
     num_decode_tokens = swa_metadata.num_decode_tokens
@@ -598,8 +595,8 @@ def _sparse_prefill(
 
 
 def indexer_forward_q_own_rows(indexer, original_forward_q):
-    """Wrap one indexer instance's ``forward_q`` so that, while
-    ``indexer._tpa_shard`` is set, it projects only the shard rows."""
+    """Wrap one indexer instance's `forward_q` so that, while
+    `indexer._tpa_shard` is set, it projects only the shard rows."""
 
     def forward_q(qr, qr_scale, indexer_weights, positions, rotary_emb):
         shard = getattr(indexer, "_tpa_shard", None)
