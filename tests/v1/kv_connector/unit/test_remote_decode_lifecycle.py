@@ -11,7 +11,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl import (
     NixlBaseConnectorScheduler,
     NixlConnectorMetadata,
 )
-from vllm.v1.core.kv_cache_utils import generate_scheduler_kv_cache_config
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.core.single_type_kv_cache_manager import (
@@ -610,8 +609,8 @@ def test_host_buffer_save_resaves_straddling_block_of_other_attention_groups(
             ChunkedLocalAttentionManager,
             ChunkedLocalAttentionManager.config(attention_chunk_size=64),
         )
-    kv_cache_config = generate_scheduler_kv_cache_config(
-        [KVCacheConfig(num_blocks=100, kv_cache_tensors=[], kv_cache_groups=[group])]
+    kv_cache_config = KVCacheConfig(
+        num_blocks=100, kv_cache_tensors=[], kv_cache_groups=[group]
     )
     scheduler = create_scheduler(vllm_config, kv_cache_config=kv_cache_config)
     _host_buffer_scheduler(scheduler)
@@ -726,8 +725,8 @@ def test_host_buffer_save_skips_groups_outside_the_transfer():
             enable_kv_transfer=False,
         ),
     ]
-    kv_cache_config = generate_scheduler_kv_cache_config(
-        [KVCacheConfig(num_blocks=100, kv_cache_tensors=[], kv_cache_groups=groups)]
+    kv_cache_config = KVCacheConfig(
+        num_blocks=100, kv_cache_tensors=[], kv_cache_groups=groups
     )
     kv_cache_config.hash_block_size = block_size
     scheduler = create_scheduler(vllm_config, kv_cache_config=kv_cache_config)
