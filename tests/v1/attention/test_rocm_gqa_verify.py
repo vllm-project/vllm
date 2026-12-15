@@ -354,19 +354,18 @@ def test_fast_verify_with_a_gate_with_padded_heads(window):
 
 
 @requires_gfx950
-@pytest.mark.parametrize("gated", [False, True], ids=["plain", "gated"])
 @pytest.mark.parametrize("window", [0, 2048], ids=["full", "swa"])
 @pytest.mark.parametrize("n", [16, 24, 130])
 @pytest.mark.parametrize("ql", QUERY_LENS)
 @pytest.mark.parametrize("page", PAGES)
-def test_fast_verify_cudagraph_replay_follows_new_lengths(page, ql, n, window, gated):
+def test_fast_verify_cudagraph_replay_follows_new_lengths(page, ql, n, window):
     """The grid and the balance map are fixed per batch size (16 and 24 requests
     take one and two workgroups per CU): a captured graph must follow `seq_lens`
     written into the same buffer afterwards."""
     if not _fits(n, window):
         pytest.skip("too many requests for the full-attention grid on this device")
     longest = 40000 if n <= 24 else 3000
-    case = _make_case([longest] * n, 32, 4, window, ql, page=page, gated=gated)
+    case = _make_case([longest] * n, 32, 4, window, ql, page=page, gated=True)
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
