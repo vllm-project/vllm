@@ -104,8 +104,7 @@ ARG UV_KEYRING_PROVIDER=${PIP_KEYRING_PROVIDER}
 ARG INSTALL_KV_CONNECTORS=false
 
 #################### TOOLCHAIN IMAGE ####################
-# Compilers, sccache and the uv-managed /opt/venv. No Python packages yet, so
-# nothing here changes with requirements/.
+# Keep the compiler toolchain independent of Python requirements.
 FROM ${BUILD_BASE_IMAGE} AS toolchain
 
 ARG TARGETPLATFORM
@@ -202,11 +201,7 @@ ENV VLLM_ENABLE_CUDA_COMPATIBILITY=0
 WORKDIR /workspace
 
 #################### REQUIREMENT PINS ####################
-# Pins cut out of requirements/ and pyproject.toml into one small file each.
-# A stage that COPYs one of these files reruns only when that pin changes,
-# because BuildKit keys `COPY --from` on the copied file's content.
-# Unrelated requirement edits preserve the extracted pins; downstream stages
-# still rebuild when their own inputs change.
+# Extract pins so each stage copies only the versions it needs.
 FROM toolchain AS requirement-pins
 ARG INSTALL_RUBIN_PRERELEASE
 COPY requirements/cuda.txt /tmp/cuda.txt
@@ -214,8 +209,7 @@ RUN mkdir /pins \
     && grep -E '^(torch|torchaudio|torchvision)==' /tmp/cuda.txt \
         | sed 's/[[:space:]]*#.*$//' > /pins/torch.txt \
     && test "$(wc -l < /pins/torch.txt)" -eq 3
-# The Rubin pins, empty unless this is a Rubin build, so an edit to them leaves
-# every other build's PyTorch layers and native builds cached.
+# Keep this file empty for builds that don't use Rubin pins.
 COPY requirements/rubin-prerelease.txt /tmp/rubin-prerelease.txt
 RUN if [ "${INSTALL_RUBIN_PRERELEASE}" = "true" ]; then \
         cp /tmp/rubin-prerelease.txt /pins/rubin-prerelease.txt; \
@@ -224,9 +218,7 @@ RUN if [ "${INSTALL_RUBIN_PRERELEASE}" = "true" ]; then \
     fi
 
 #################### BASE BUILD IMAGE ####################
-# toolchain + PyTorch: all that the native builds (csrc-build, extensions-build,
-# hybrid-test-wheels) compile against. Deliberately not the full runtime
-# requirements, so a dependency bump does not recompile them.
+# Install PyTorch here and defer other runtime dependencies until after compilation.
 FROM toolchain AS base
 
 ARG INSTALL_RUBIN_PRERELEASE
@@ -238,9 +230,7 @@ ARG PYTORCH_NIGHTLY
 
 COPY tools/use_existing_torch.py tools/use_existing_torch.py
 COPY --from=requirement-pins /pins/rubin-prerelease.txt /tmp/vllm-requirements/rubin-prerelease.txt
-# Only the PyTorch pins, under the name setup.py reads for a wheel's dependency
-# metadata. The wheel csrc-build makes is just a carrier for the compiled
-# extensions; the build stage repackages them from the full source tree.
+# setup.py reads this path when packaging the compiled extensions.
 COPY --from=requirement-pins /pins/torch.txt requirements/cuda.txt
 RUN --mount=type=cache,target=/opt/uv/cache \
     if [ "${INSTALL_RUBIN_PRERELEASE}" = "true" ]; then \
@@ -309,10 +299,7 @@ RUN --mount=type=cache,target=/opt/uv/cache \
 #################### HYBRID TEST WHEELS IMAGE ####################
 
 #################### RUST BUILD IMAGE ####################
-# Build the Rust frontend (`vllm-rs`) in a dedicated stage so the main wheel
-# build stage doesn't need the rust toolchain or the rust source.
-# This stage reuses the Python environment from toolchain (it needs no PyTorch)
-# and runs in parallel with csrc-build/extensions-build.
+# Rust can build alongside the CUDA extensions without PyTorch.
 FROM toolchain AS rust-build-cache
 ARG USE_SCCACHE
 ARG SCCACHE_ENDPOINT
@@ -371,8 +358,7 @@ RUN --mount=type=cache,target=/root/.cargo/registry,sharing=locked \
 #################### RUST BUILD IMAGE ####################
 
 #################### BUILD DEPS IMAGE ####################
-# Build requirements shared by csrc-build and build. Reruns only when base or
-# requirements/build/cuda.txt changes.
+# Share build requirements between csrc-build and build.
 FROM base AS build-deps
 
 ARG PIP_INDEX_URL UV_INDEX_URL
@@ -475,22 +461,12 @@ RUN --mount=type=cache,target=/root/.cache/ccache \
 #################### CSRC BUILD IMAGE ####################
 
 #################### KERNEL SYMBOL MAP ####################
-# Kernel symbol map for CI test selection: which source file produced each GPU
-# kernel symbol, read from the objects csrc-build compiled. Only when
-# VLLM_KERNEL_SYMBOL_MAP=1 (nightly). Exported on its own by the CI bake target
-# `kernel-symbol-map` (ci-infra docker/ci.hcl) with output=type=local, so the
-# map becomes a build artifact.
-#
-# These stages are off the path to every image on purpose. The map takes the
-# commit as a build arg, so its step reruns on every commit; as a step of
-# csrc-build it made each image build download that stage's compile layer just
-# to run it.
+# Keep the per-commit CI symbol map outside the image build path.
 FROM csrc-build AS kernel-symbol-map-build
 ARG VLLM_KERNEL_SYMBOL_MAP=""
 ARG buildkite_commit=""
 COPY tools/ci/kernel_symbol_map.py tools/ci/kernel_symbol_map.py
-# The generator exits 0 without a map on error, so export a directory that may
-# be empty: a missing map must not fail the image bake that builds this target.
+# The optional map generator can leave the export directory empty.
 RUN mkdir -p /kernel-symbol-map \
     && if [ "${VLLM_KERNEL_SYMBOL_MAP}" = "1" ]; then \
         python3 tools/ci/kernel_symbol_map.py \
@@ -502,8 +478,7 @@ FROM scratch AS kernel-symbol-map
 COPY --from=kernel-symbol-map-build /kernel-symbol-map/ /
 
 #################### EXTENSIONS BUILD IMAGE ####################
-# Build DeepEP - runs in PARALLEL with csrc-build
-# This stage is independent and doesn't affect csrc cache
+# Build DeepEP independently of csrc-build.
 FROM base AS extensions-build
 ARG CUDA_VERSION
 
@@ -544,8 +519,7 @@ RUN --mount=type=cache,target=/opt/uv/cache \
         ${NVSHMEM_VER:+--nvshmem-ver "$NVSHMEM_VER"} && \
     find /tmp/ep_kernels_workspace/nvshmem -name '*.a' -delete
 
-# Checksum for the stages that install these wheels: they COPY it to rerun when
-# a wheel changes, and bind-mount the wheels so those never become a layer.
+# The checksum invalidates installs when the mounted wheels change.
 RUN sha256sum /tmp/ep_kernels_workspace/dist/*.whl \
     > /tmp/ep_kernels_workspace/dist/wheels.sha256
 #################### EXTENSIONS BUILD IMAGE ####################
@@ -640,10 +614,7 @@ RUN --mount=type=cache,target=/opt/uv/cache \
         sed -i 's/^humming-kernels\[cu13\]/humming-kernels[cu12]/' requirements/cuda.txt; \
     fi \
     && if [ "$(uname -m)" = "aarch64" ]; then \
-        # The manylinux 2_28 (glibc 2.28) aarch64 builder cannot use these
-        # manylinux_2_34-only cp314 wheels. PyNvVideoCodec has no sdist, and
-        # tilelang's sdist and its z3-solver dependency take ~13 min to
-        # build. The Ubuntu runtime image installs their wheels.
+        # Install these wheels on Ubuntu. They require a newer glibc on Arm.
         sed -i '/^PyNvVideoCodec\b/d; /^tilelang\b/d' requirements/cuda.txt; \
     fi \
     && if [ "${INSTALL_RUBIN_PRERELEASE}" = "true" ] || [ "${PYTORCH_NIGHTLY}" = "1" ]; then \
