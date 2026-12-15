@@ -122,6 +122,27 @@ class InklingSconvBackend(AttentionBackend):
         return InklingSconvMetadataBuilder
 
 
+def _supports_sparse_history(vllm_config: VllmConfig) -> bool:
+    """Whether every reader of the conv history tolerates null rows."""
+    # Connectors read the retention interval even with prefix caching off.
+    if vllm_config.cache_config.prefix_cache_retention_interval != 0:
+        return False
+    # A later microbatch can read conv rows from inside the same scheduler step.
+    if vllm_config.parallel_config.use_ubatching:
+        return False
+    kv_transfer_config = vllm_config.kv_transfer_config
+    if kv_transfer_config is None:
+        return True
+    extra_config = kv_transfer_config.kv_connector_extra_config
+    # Only native offloading is validated with null rows, and larger chunks
+    # floor hits below the boundaries the allocator keeps.
+    return (
+        kv_transfer_config.kv_connector == "OffloadingConnector"
+        and extra_config.get("block_size") is None
+        and int(extra_config.get("blocks_per_chunk") or 1) == 1
+    )
+
+
 class InklingConvState(nn.Module, AttentionLayerBase):
     """Per-decoder-layer owner emitting one sliding-window conv-state spec."""
 
@@ -211,14 +232,7 @@ class InklingConvState(nn.Module, AttentionLayerBase):
         # One launch writes the current tokens' conv inputs and reads the
         # earlier ones (see `ops/sconv.py`): no hits on blocks other requests
         # fill in the same step.
-        if (
-            self.sparse_history
-            and (
-                not vllm_config.cache_config.enable_prefix_caching
-                or vllm_config.cache_config.prefix_cache_retention_interval == 0
-            )
-            and not vllm_config.parallel_config.use_ubatching
-        ):
+        if self.sparse_history and _supports_sparse_history(vllm_config):
             return SparseSlidingWindowManager.layer_config(
                 spec,
                 sliding_window=self.sliding_window,
