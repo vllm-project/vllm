@@ -17,6 +17,7 @@ from urllib.request import url2pathname
 import aiohttp
 import numpy as np
 import numpy.typing as npt
+import regex as re
 import requests
 import torch
 from PIL import Image, UnidentifiedImageError
@@ -51,6 +52,13 @@ global_thread_pool = ThreadPoolExecutor(
     max_workers=envs.VLLM_MEDIA_LOADING_THREAD_COUNT
 )
 atexit.register(global_thread_pool.shutdown)
+
+# Names written by _media_cache_path and _put_cached_bytes; the cache directory
+# may hold other files.
+_MEDIA_CACHE_TMP_PREFIX = "vllm-media-tmp-"
+_MEDIA_CACHE_ENTRY = re.compile(
+    rf"[0-9a-f]{{20}}(\.[^.]+)?|{_MEDIA_CACHE_TMP_PREFIX}\w+"
+)
 
 MEDIA_CONNECTOR_REGISTRY = ExtensionManager()
 
@@ -316,7 +324,10 @@ class MediaConnector:
         tmp_path = None
         try:
             with tempfile.NamedTemporaryFile(
-                mode="wb", dir=self._media_cache_dir, delete=False
+                mode="wb",
+                dir=self._media_cache_dir,
+                prefix=_MEDIA_CACHE_TMP_PREFIX,
+                delete=False,
             ) as tmp_file:
                 tmp_file.write(data)
                 tmp_path = tmp_file.name
@@ -337,7 +348,7 @@ class MediaConnector:
         total_size = 0
         now = time.time()
         for f in cache_dir.iterdir():
-            if f.name.startswith("."):
+            if not _MEDIA_CACHE_ENTRY.fullmatch(f.name):
                 continue
             try:
                 stat = f.stat()
