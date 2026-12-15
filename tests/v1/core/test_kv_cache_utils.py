@@ -1090,6 +1090,29 @@ def test_free_kv_cache_block_queue_reset_cached_head():
     assert [b.block_id for b in queue.get_all_free_blocks()] == [0, 1, 2, 3]
 
 
+def test_block_pool_free_blocks_evict_first_preserves_uncached_head():
+    """evict_first cached blocks go behind uncached empty blocks and before LRU."""
+    from vllm.v1.core.block_pool import BlockPool
+
+    pool = BlockPool(num_gpu_blocks=8, enable_caching=True, hash_block_size=16)
+    cached_a, cached_b, cached_c, uncached_d = pool.get_new_blocks(4)
+    for idx, blk in enumerate((cached_a, cached_b, cached_c)):
+        blk.set_block_hash(
+            make_block_hash_with_group_id(BlockHash(f"h{idx}".encode()), 0)
+        )
+
+    # Free normal cached block C, then evict_first cached blocks A, B and
+    # uncached block D together.
+    pool.free_blocks([cached_c])
+    pool.free_blocks([cached_a, uncached_d, cached_b], evict_first=True)
+
+    free_ids = [b.block_id for b in pool.free_block_queue.get_all_free_blocks()]
+    # Leading empty/uncached blocks precede evict_first cached [A, B],
+    # which precede normal LRU cached [C].
+    assert free_ids[-3:] == [cached_a.block_id, cached_b.block_id, cached_c.block_id]
+    assert pool.get_new_blocks(1)[0].block_hash is None
+
+
 def test_generate_block_hash_extra_keys():
     request = make_request(
         request_id="0",

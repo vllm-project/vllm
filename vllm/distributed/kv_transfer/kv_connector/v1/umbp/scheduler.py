@@ -92,26 +92,6 @@ def _decode_lazy_block_hash(
     return group_id, block_hash, codec.key(block_hash, group_id)
 
 
-def _free_to_cached_front(pool: BlockPool, block_ids: Sequence[int]) -> None:
-    """Free blocks so they are the first cached blocks the pool evicts.
-
-    Core keeps uncached blocks at the front of the free queue, to be reused
-    first. `evict_first` alone would put these blocks ahead of them and drop a
-    prefix-cache hit while empty blocks are still free.
-    """
-    queue = pool.free_block_queue
-    uncached = 0
-    for block in queue.iter_blocks_after(None):
-        if block.block_hash is not None:
-            break
-        uncached += 1
-    front = queue.popleft_n(uncached)
-    pool.free_blocks(
-        (pool.blocks[block_id] for block_id in block_ids), evict_first=True
-    )
-    queue.prepend_n(front)
-
-
 @dataclass(slots=True)
 class _StoreEvent:
     plan_groups: tuple[Sequence[BlockTransferPlan], ...]
@@ -1851,7 +1831,13 @@ class UMBPStoreConnectorScheduler:
                 )
                 if event.lazy_window_block_ids:
                     # These were picked because they were next to be evicted.
-                    _free_to_cached_front(pool, event.lazy_window_block_ids)
+                    pool.free_blocks(
+                        (
+                            pool.blocks[block_id]
+                            for block_id in event.lazy_window_block_ids
+                        ),
+                        evict_first=True,
+                    )
             if self.enable_kv_cache_events:
                 self._queue_event_objects(event)
         self._reconcile_kv_events()
