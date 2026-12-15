@@ -1,18 +1,23 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""The detokenizer buffers output text and joins it lazily. These tests cover
-outputs long enough to span several buffered chunks."""
+"""Output text buffering in the detokenizer. Text read only at the end (FINAL_ONLY)
+is kept in chunks and joined lazily; text read every step stays one str. These tests
+run both on outputs long enough to span several buffered chunks."""
 
 import random
 
 import pytest
 
-from vllm.sampling_params import SamplingParams
+from vllm.sampling_params import RequestOutputKind, SamplingParams
 from vllm.v1.engine import EngineCoreRequest
 from vllm.v1.engine.detokenizer import (
     _OUTPUT_TEXT_CHUNK_PIECES,
     BaseIncrementalDetokenizer,
+    _ChunkedText,
+    _StrText,
 )
+
+OUTPUT_KINDS = [RequestOutputKind.FINAL_ONLY, RequestOutputKind.DELTA]
 
 NUM_TOKENS = 5 * _OUTPUT_TEXT_CHUNK_PIECES + 7
 
@@ -28,11 +33,14 @@ class _PiecesDetokenizer(BaseIncrementalDetokenizer):
         return self.pieces[next_token_id]
 
 
-def _make_request(stop=None, include_stop_str_in_output=False, min_tokens=0):
+def _make_request(
+    output_kind, stop=None, include_stop_str_in_output=False, min_tokens=0
+):
     params = SamplingParams(
         stop=stop,
         include_stop_str_in_output=include_stop_str_in_output,
         min_tokens=min_tokens,
+        output_kind=output_kind,
     )
     return EngineCoreRequest(
         request_id="test",
@@ -66,10 +74,24 @@ def _steps(num_tokens: int, seed: int) -> list[list[int]]:
     return steps
 
 
+@pytest.mark.parametrize(
+    "output_kind,store",
+    [
+        (RequestOutputKind.FINAL_ONLY, _ChunkedText),
+        (RequestOutputKind.DELTA, _StrText),
+        (RequestOutputKind.CUMULATIVE, _StrText),
+    ],
+)
+def test_output_kind_selects_text_store(output_kind, store):
+    detok = _PiecesDetokenizer(_make_request(output_kind), [])
+    assert type(detok._text) is store
+
+
+@pytest.mark.parametrize("output_kind", OUTPUT_KINDS)
 @pytest.mark.parametrize("seed", range(3))
-def test_output_text_matches_decoded_pieces(seed):
+def test_output_text_matches_decoded_pieces(seed, output_kind):
     pieces = _random_pieces(seed)
-    detok = _PiecesDetokenizer(_make_request(), pieces)
+    detok = _PiecesDetokenizer(_make_request(output_kind), pieces)
     expected = ""
     for step in _steps(len(pieces), seed):
         assert detok.update(step, False) is None
@@ -78,11 +100,12 @@ def test_output_text_matches_decoded_pieces(seed):
     assert detok.get_next_output_text(finished=True, delta=False) == expected
 
 
+@pytest.mark.parametrize("output_kind", OUTPUT_KINDS)
 @pytest.mark.parametrize("seed", range(3))
 @pytest.mark.parametrize("stop", [None, ["zz\n"]])
-def test_streamed_deltas_reassemble_output_text(seed, stop):
+def test_streamed_deltas_reassemble_output_text(seed, stop, output_kind):
     pieces = _random_pieces(seed)
-    detok = _PiecesDetokenizer(_make_request(stop=stop), pieces)
+    detok = _PiecesDetokenizer(_make_request(output_kind, stop=stop), pieces)
     buffer_length = detok.stop_buffer_length
     # Built from the pieces: reading output_text would join the buffered chunks.
     full = "".join(pieces)
@@ -99,16 +122,21 @@ def test_streamed_deltas_reassemble_output_text(seed, stop):
     assert streamed == expected
 
 
+@pytest.mark.parametrize("output_kind", OUTPUT_KINDS)
 @pytest.mark.parametrize("include_stop_str_in_output", [False, True])
 @pytest.mark.parametrize("step_size", [1, 3])
-def test_stop_string_after_several_chunks(include_stop_str_in_output, step_size):
+def test_stop_string_after_several_chunks(
+    include_stop_str_in_output, step_size, output_kind
+):
     # The stop string straddles token boundaries well past the first chunk.
     stop_at = 3 * _OUTPUT_TEXT_CHUNK_PIECES + 5
     pieces = ["a"] * NUM_TOKENS
     pieces[stop_at : stop_at + 3] = ["xS", "T", "OPy"]
     detok = _PiecesDetokenizer(
         _make_request(
-            stop=["STOP"], include_stop_str_in_output=include_stop_str_in_output
+            output_kind,
+            stop=["STOP"],
+            include_stop_str_in_output=include_stop_str_in_output,
         ),
         pieces,
     )
@@ -127,10 +155,11 @@ def test_stop_string_after_several_chunks(include_stop_str_in_output, step_size)
     assert detok.get_next_output_text(finished=True, delta=False) == expected_text
 
 
+@pytest.mark.parametrize("output_kind", OUTPUT_KINDS)
 @pytest.mark.parametrize("include_stop_str_in_output", [False, True])
 @pytest.mark.parametrize("step_size", [1, 3])
 def test_stop_string_across_chunk_boundary_streams_deltas(
-    include_stop_str_in_output, step_size
+    include_stop_str_in_output, step_size, output_kind
 ):
     # "STOP" starts in the last piece of the first chunk and ends in the next piece.
     split_at = _OUTPUT_TEXT_CHUNK_PIECES - 1
@@ -138,7 +167,9 @@ def test_stop_string_across_chunk_boundary_streams_deltas(
     pieces[split_at : split_at + 2] = ["xST", "OPy"]
     detok = _PiecesDetokenizer(
         _make_request(
-            stop=["STOP"], include_stop_str_in_output=include_stop_str_in_output
+            output_kind,
+            stop=["STOP"],
+            include_stop_str_in_output=include_stop_str_in_output,
         ),
         pieces,
     )
