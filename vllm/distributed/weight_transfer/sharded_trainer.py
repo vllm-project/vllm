@@ -1254,7 +1254,7 @@ class ShardedTrainerWeightTransferEngine(TrainerWeightTransferEngine[TTrainerIni
         device = next((t.device for t in refs.values() if t.is_cuda), None)
         if device is not None:
             ready = torch.cuda.Event(interprocess=True)
-            ready.record(torch.cuda.current_stream(device))
+            ready.record(torch.accelerator.current_stream(device))
             handle = ready.ipc_handle()
         # Storages exported last sync too (parameters, export slots) stay
         # imported; only temporaries are dropped, so the trainer can reuse them.

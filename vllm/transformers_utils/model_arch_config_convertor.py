@@ -265,6 +265,7 @@ class ModelArchConfigConvertorBase:
                         "FP8",
                         "FP8_PER_CHANNEL_PER_TOKEN",
                         "FP8_PB_WO",
+                        "W8A16_FP8",
                     }:
                         quant_cfg["quant_method"] = "modelopt"
                     elif quant_algo_upper == "NVFP4":
@@ -384,6 +385,7 @@ class ModelArchConfigConvertorBase:
             "bagel",
             "gemma3",
             "molmo2",
+            "molmo3",
             "moondream3",
             "paligemma",
             "shieldgemma2",
@@ -486,6 +488,8 @@ class ModelArchConfigConvertorBase:
 
 
 class CohereAsrModelArchConfigConvertor(ModelArchConfigConvertorBase):
+    # Version-2 checkpoints (model_type cohere_asr_v2) use the base convertor:
+    # their Transformers config carries the standard attention fields.
     def get_vocab_size(self) -> int:
         return self.hf_text_config.head["num_classes"]
 

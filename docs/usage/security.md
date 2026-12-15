@@ -245,6 +245,13 @@ The following endpoints **do not require authentication** even when `--api-key` 
 - `/score` - Scoring API (non-`/v1` variant)
 - `/rerank` - Reranking API (non-`/v1` variant)
 
+**LoRA adapter endpoints (only when `--enable-lora` is set and `VLLM_ALLOW_RUNTIME_LORA_UPDATING=True`):**
+
+These SageMaker-compatible routes call the same handlers as the protected `/v1/load_lora_adapter` and `/v1/unload_lora_adapter` endpoints, but `--api-key` does not cover them:
+
+- `POST /adapters` - Load a LoRA adapter (can alter model behavior)
+- `DELETE /adapters/{adapter_name}` - Unload a LoRA adapter
+
 **Operational control endpoints (only when `"generate"` task is supported):**
 
 - `/scale_elastic_ep` - Trigger scaling operations
@@ -447,7 +454,7 @@ To disable the Python code interpreter specifically, omit `code_interpreter` fro
 
 vLLM supports dynamically loading and unloading LoRA adapters at runtime via the `/v1/load_lora_adapter` and `/v1/unload_lora_adapter` API endpoints. This functionality is **not enabled by default** — it requires both `--enable-lora` and the environment variable `VLLM_ALLOW_RUNTIME_LORA_UPDATING=True` to be set.
 
-**Warning:** Dynamic LoRA loading is not a secure operation and should not be enabled in deployments exposed to untrusted clients. If you must enable dynamic LoRA loading, restrict access to the `/v1/load_lora_adapter` and `/v1/unload_lora_adapter` endpoints to trusted administrators only, using a reverse proxy or network-level access controls. Do not expose these endpoints to end users. For details on configuring LoRA adapters, see the [LoRA Adapters documentation](../features/lora.md).
+**Warning:** Dynamic LoRA loading is not a secure operation and should not be enabled in deployments exposed to untrusted clients. If you must enable dynamic LoRA loading, restrict access to the `/v1/load_lora_adapter` and `/v1/unload_lora_adapter` endpoints, and to their SageMaker-compatible `/adapters` routes, to trusted administrators only, using a reverse proxy or network-level access controls. Do not expose these endpoints to end users. For details on configuring LoRA adapters, see the [LoRA Adapters documentation](../features/lora.md).
 
 ## Endpoint Plugins
 
@@ -474,7 +481,7 @@ vLLM provides optional gRPC `Inference`, `Control`, and `KvEvents` services on a
 An attacker who can reach the gRPC port can:
 
 1. **Run arbitrary inference** via the `Generate` and `GenerateStream` RPCs without any credentials
-2. **Mutate engine state** by pausing generation, sleeping the engine, or initiating configured RL weight updates through the `Control` service
+2. **Mutate engine state** by pausing generation, sleeping the engine, resetting the prefix cache, starting the profiler when one is configured, or initiating configured RL weight updates through the `Control` service. Unlike the HTTP `/reset_prefix_cache` route, `ResetPrefixCache` does not require `VLLM_SERVER_DEV_MODE`
 3. **Consume GPU and compute resources** by submitting unbounded generation requests
 4. **Stop a managed engine** through `Control.Shutdown`, or cause denial of service by exploiting bugs in the gRPC interface.
 5. **Read other users' prompt and output tokens** through `KvEvents.SubscribeKvEvents` when KV cache events are enabled, because the events carry the token IDs of every cached block

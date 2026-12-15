@@ -230,7 +230,7 @@ class ShardedNIXLTrainerWeightTransferEngine(
         ready = None
         if refs:
             ready = torch.cuda.Event()
-            ready.record(torch.cuda.current_stream(next(iter(refs.values())).device))
+            ready.record(torch.accelerator.current_stream(next(iter(refs.values())).device))
         return (refs, ready, keep), refs, ready
 
     def _all_gather_server_names(self, world: int, rank: int) -> list[str]:

@@ -51,6 +51,7 @@ from vllm.model_executor.layers.fused_moe import (
 from vllm.model_executor.layers.fused_moe.router.base_router import (
     get_moe_padding_mask,
 )
+from vllm.model_executor.layers.fusion.fused_act_quant import maybe_fused_act_quant
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
@@ -335,7 +336,7 @@ class Gemma4MLP(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         gate_up, _ = self.gate_up_proj(x)
-        x = self.act_fn(gate_up)
+        x = maybe_fused_act_quant(self.act_fn, gate_up, self.down_proj)
         x, _ = self.down_proj(x)
         return x
 
@@ -463,6 +464,7 @@ class Gemma4Attention(nn.Module):
         cache_config: CacheConfig | None = None,
         quant_config: QuantizationConfig | None = None,
         attn_logits_soft_cap: float | None = None,
+        full_attention_mm_prefix: bool = False,
         prefix: str = "",
     ) -> None:
         super().__init__()
@@ -607,6 +609,7 @@ class Gemma4Attention(nn.Module):
             # window; the runner keeps the full range and the kernel bounds it
             # per-query here.
             mm_prefix_clamp_sliding_window=self.is_sliding,
+            use_mm_prefix=self.is_sliding or full_attention_mm_prefix,
             prefix=f"{prefix}.attn",
         )
         self.fast_prefill_reader_layer_name: str | None = None
@@ -693,6 +696,7 @@ class Gemma4DecoderLayer(nn.Module):
         config,
         cache_config: CacheConfig | None = None,
         quant_config: QuantizationConfig | None = None,
+        full_attention_mm_prefix: bool = False,
         prefix: str = "",
     ) -> None:
         super().__init__()
@@ -719,6 +723,7 @@ class Gemma4DecoderLayer(nn.Module):
             cache_config=cache_config,
             quant_config=quant_config,
             attn_logits_soft_cap=getattr(config, "attn_logit_softcapping", None),
+            full_attention_mm_prefix=full_attention_mm_prefix,
             prefix=f"{prefix}.self_attn",
         )
 
@@ -1175,7 +1180,13 @@ def _get_kv_reader(
 class Gemma4Model(nn.Module, EagleModelMixin, SupportsQuant):
     supports_aux_hidden_states_over_pp = True
 
-    def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
+    def __init__(
+        self,
+        *,
+        vllm_config: VllmConfig,
+        prefix: str = "",
+        full_attention_mm_prefix: bool = False,
+    ):
         super().__init__()
         config = _get_text_config(vllm_config.model_config.hf_config)
         cache_config = vllm_config.cache_config
@@ -1267,6 +1278,7 @@ class Gemma4Model(nn.Module, EagleModelMixin, SupportsQuant):
                 config,
                 cache_config=cache_config,
                 quant_config=quant_config,
+                full_attention_mm_prefix=full_attention_mm_prefix,
                 prefix=prefix,
             ),
             prefix=f"{prefix}.layers",
