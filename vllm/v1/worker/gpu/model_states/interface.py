@@ -24,7 +24,7 @@ from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
 from vllm.v1.worker.gpu.mm.encoder_runner import EncoderRunner
 from vllm.v1.worker.gpu.states import RequestState
-from vllm.v1.worker.utils import AttentionGroup
+from vllm.v1.worker.utils import AttentionGroup, StateGroupLayout
 
 
 class ModelSpecificAttnMetadata:
@@ -52,6 +52,8 @@ class ModelState(ABC):
 
     postprocess_writes_kv: bool = False
     """Whether `postprocess_state` writes to KV cache pages."""
+
+    _state_group_layouts: tuple[StateGroupLayout, ...] = ()
 
     def __init__(
         self,
@@ -104,6 +106,33 @@ class ModelState(ABC):
                     and observability_config.enable_mm_processor_stats
                 ),
             )
+
+    @property
+    def state_group_layouts(self) -> tuple[StateGroupLayout, ...]:
+        """The pages of each state group; empty for a model without one.
+
+        The runner sets it once it binds a KV cache allocation, before
+        `initialize_kv_cache` and `capture_cudagraphs`, and clears it when it
+        releases that allocation (the profiling teardown, or shutdown); sleep
+        and wake keep it. It stays unchanged for the allocation's life:
+        `extend_kv_cache` rebinds the layers to views of the same pages, not
+        the layout. Read it in those hooks and keep only what a graph needs,
+        and do not retain a layout or its tensors past `clear_cudagraphs` or
+        `shutdown`.
+
+        A component's page count is `tensor.shape[0]`. It covers every block
+        id the allocation can address and the scheduler assigns, which is the
+        reservation capacity under the extensible KV cache, otherwise the
+        allocated block count. A held request's page keeps its block id and
+        address until the request's terminal finish, so a graph may reach it
+        by block id at replay. Under the extensible KV cache core guarantees
+        memory only behind block id 0 at capture (two blocks for a
+        block-outermost layout, and a capture after wake follows a recommit)
+        and other pages may have none, so a capture addresses only block id 0
+        or memory the model owns, and takes held pages' block ids as per-step
+        data.
+        """
+        return self._state_group_layouts
 
     @property
     def max_model_len(self) -> int:
@@ -186,6 +215,13 @@ class ModelState(ABC):
         graph-memory estimate and then released through `clear_cudagraphs`.
         Finish every warm-up and replay this call started before returning or
         raising.
+
+        This runs at the profiling, serving and after-wake captures, each
+        against that allocation's `state_group_layouts`. A capture addresses
+        only block id 0 or memory the model owns, because other pages may have
+        no memory behind them until the runner extends the KV cache, and
+        reaches a held request's page by its block id at replay, which then
+        needs no recapture when the cache grows.
         """
         return None
 
@@ -194,8 +230,9 @@ class ModelState(ABC):
         was kept from the KV cache they ran on. Must tolerate a state that
         captured nothing.
 
-        Called by `GPUModelRunner.release_graphs` when
-        `needs_cudagraph_capture()` returns `True`.
+        Called by `GPUModelRunner.release_graphs`, and before the runner
+        recaptures the graphs after a wake, when `needs_cudagraph_capture()`
+        returns `True`.
         """
         return None
 
@@ -250,6 +287,11 @@ class ModelState(ABC):
         num_sampled: torch.Tensor,
         num_computed_tokens: torch.Tensor | None = None,
     ) -> None:
+        return None
+
+    def take_failed_requests(self) -> set[str] | None:
+        """Ids of the requests whose state this step could not advance; the
+        runner asks once, after `postprocess_state`."""
         return None
 
     @abstractmethod

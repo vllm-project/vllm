@@ -1,14 +1,27 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+from http import HTTPStatus
 from typing import Any
 
-from vllm.exceptions import VLLMServerError
+from vllm.exceptions import GracefulHTTPError, VLLMServerError
 
 
 class EngineGenerateError(VLLMServerError):
     """Raised when a AsyncLLM.generate() fails. Recoverable."""
 
     pass
+
+
+class StreamAdmissionError(GracefulHTTPError):
+    """The engine refused to admit a persistent-state stream, with `reason`
+    `engine_paused` or `active_limit`. Returns HTTP 503 (Service Unavailable)
+    so that clients retry, as for a full request queue."""
+
+    def __init__(self, reason: str):
+        super().__init__(
+            f"Stream admission refused: {reason}", HTTPStatus.SERVICE_UNAVAILABLE
+        )
+        self.reason = reason
 
 
 class EngineDeadError(VLLMServerError):
