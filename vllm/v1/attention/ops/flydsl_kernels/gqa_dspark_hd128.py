@@ -14,12 +14,9 @@ import os
 
 import torch
 
-from vllm.logger import init_logger
 from vllm.triton_utils import tl, triton
 from vllm.utils.platform_utils import num_compute_units
 from vllm.v1.attention.ops.flydsl_kernels import is_flydsl_available
-
-logger = init_logger(__name__)
 
 QL_MAX = 9
 GQA = 8
@@ -517,13 +514,13 @@ def _build_launcher(
             ids0.append(_raw(page_id(clamp(begin + NS + j))))
         init = o0 + n0 + t0 + l0 + slots0 + ids0
 
-        for gi, st in range(0, lead_groups, 1, init=init):  # type: ignore[call-overload]
+        for gi, st in range(0, lead_groups, 1, init=init):  # type: ignore[call-overload]  # ty: ignore[no-matching-overload, not-iterable]
             c0 = begin + fx.Int32(arith.index_cast(T.i32, _raw(gi))) * NS
             fin0 = yield group_step(c0, st, True)
-        for gi, st in range(0, ngroups, 1, init=list(fin0)):  # type: ignore[call-overload]
+        for gi, st in range(0, ngroups, 1, init=list(fin0)):  # type: ignore[call-overload]  # ty: ignore[no-matching-overload, not-iterable]
             c0 = lead_done + fx.Int32(arith.index_cast(T.i32, _raw(gi))) * NS
             fin1 = yield group_step(c0, st, False)
-        for gi, st in range(0, tail_groups, 1, init=list(fin1)):  # type: ignore[call-overload]
+        for gi, st in range(0, tail_groups, 1, init=list(fin1)):  # type: ignore[call-overload]  # ty: ignore[no-matching-overload, not-iterable]
             c0 = mid + fx.Int32(arith.index_cast(T.i32, _raw(gi))) * NS
             fin2 = yield group_step(c0, st, True)
 
