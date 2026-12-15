@@ -152,6 +152,7 @@ impl SchedulerStatsRecorder {
         }
 
         if let Some(cudagraph_stats) = &stats.cudagraph_stats {
+            handles.cudagraph.record(cudagraph_stats);
             handles.log_stats.observe_cudagraph(
                 cudagraph_stats.num_unpadded_tokens,
                 cudagraph_stats.num_padded_tokens,

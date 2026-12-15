@@ -236,6 +236,21 @@ The configured limits are those of [Cudagraph Capture](torch_compile.md#cudagrap
 
 Any change to capture sizes moves graph memory and startup time, so compare the `Graph capturing finished in ... secs, took ... GiB` line and the KV cache size before and after. With `VLLM_LOGGING_LEVEL=DEBUG`, each interval also logs the step count for every padded size. The `LLM` class disables stats logging by default; pass `disable_log_stats=False` together with `cudagraph_metrics=True`.
 
+The server also exports the same steps on `/metrics`, without `--cudagraph-metrics`, labeled by `runtime_mode` and `batch` as in the summary:
+
+* `vllm:cudagraph_step_tokens` (histogram): unpadded tokens per step. `_count` counts steps and `_sum` their tokens; the buckets show how many steps exceeded a capture limit.
+* `vllm:cudagraph_padding_tokens_total` (counter): padding tokens added to fit steps to the captured sizes.
+
+Being cumulative, they map onto benchmark phases after the fact: scrape them before and after each run, or query the time range of each run. For example, the share of eager steps, and the eager steps with more than 2048 tokens:
+
+```promql
+sum(rate(vllm:cudagraph_step_tokens_count{runtime_mode="NONE"}[1m]))
+  / sum(rate(vllm:cudagraph_step_tokens_count[1m]))
+
+sum(vllm:cudagraph_step_tokens_count{runtime_mode="NONE"})
+  - sum(vllm:cudagraph_step_tokens_bucket{runtime_mode="NONE", le="2048.0"})
+```
+
 ## About the Performance
 
 See the following links for examples:

@@ -233,7 +233,6 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.speculative_config is not None
             and self.speculative_config.uses_separate_workspace_lane
         )
-        self.observability_config = vllm_config.observability_config
         self.jit_warmup_registry = JitWarmupRegistry(vllm_config)
 
         self.device = device
@@ -2048,10 +2047,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 batch_req_state = batch_req_state._replace(num_tokens=num_toks)
             # Common case.
             # Prepare all the inputs and copy to the input buffers.
-            if self.observability_config.cudagraph_metrics:
-                cudagraph_stats = make_cudagraph_stats(
-                    batch_desc, num_toks, batch_req_state.decode_graph_eligible
-                )
+            cudagraph_stats = make_cudagraph_stats(
+                batch_desc, num_toks, batch_req_state.decode_graph_eligible
+            )
             input_batch = self.prepare_inputs(
                 scheduler_output, batch_req_state, batch_desc, num_active_loras
             )

@@ -6,8 +6,6 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
-use serde::{Deserialize, Serialize};
-
 /// CUDA graph sample key used for periodic text-log aggregation.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct CudagraphLogKey {
@@ -98,20 +96,6 @@ impl SchedulerLogStatsAccumulator {
         let mut inner = self.inner.lock().expect("scheduler log stats accumulator poisoned");
         std::mem::take(&mut *inner)
     }
-}
-
-/// Original Python definition:
-/// <https://github.com/vllm-project/vllm/blob/bc2c0c86efb28e77677a3cfb8687e976914a313a/vllm/compilation/cuda_graph.py#L28-L33>
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct CudagraphStats {
-    /// Number of real tokens in the captured batch before padding.
-    pub num_unpadded_tokens: u64,
-    /// Number of padded tokens in the captured batch.
-    pub num_padded_tokens: u64,
-    /// Number of padding positions added for capture/runtime shape alignment.
-    pub num_paddings: u64,
-    /// Runtime mode string associated with this CUDA graph sample.
-    pub runtime_mode: String,
 }
 
 #[cfg(test)]

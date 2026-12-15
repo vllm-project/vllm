@@ -907,6 +907,34 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
             histogram_iteration_tokens, per_engine_labelvalues
         )
 
+        cudagraph_labelnames = labelnames + ["runtime_mode", "batch"]
+        histogram_cudagraph_step_tokens = self._histogram_cls(
+            name="vllm:cudagraph_step_tokens",
+            documentation=(
+                "Histogram of unpadded tokens per engine step, by CUDA graph "
+                "runtime mode and batch kind (decode or prefill)."
+            ),
+            buckets=iteration_tokens_buckets,
+            labelnames=cudagraph_labelnames,
+        )
+        counter_cudagraph_padding_tokens = self._counter_cls(
+            name="vllm:cudagraph_padding_tokens",
+            documentation=(
+                "Number of padding tokens added to fit engine steps to CUDA graph "
+                "sizes, by runtime mode and batch kind (decode or prefill)."
+            ),
+            labelnames=cudagraph_labelnames,
+        )
+        self.cudagraph_step_metrics = {
+            (idx, mode, is_decode): (
+                histogram_cudagraph_step_tokens.labels(*labelvalues, mode, batch),
+                counter_cudagraph_padding_tokens.labels(*labelvalues, mode, batch),
+            )
+            for idx, labelvalues in per_engine_labelvalues.items()
+            for mode in ("FULL", "PIECEWISE", "NONE")
+            for is_decode, batch in ((True, "decode"), (False, "prefill"))
+        }
+
         histogram_max_num_generation_tokens_request = self._histogram_cls(
             name="vllm:request_max_num_generation_tokens",
             documentation="Histogram of maximum number of requested generation tokens.",
@@ -1222,6 +1250,13 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
 
             if scheduler_stats.perf_stats is not None:
                 self.perf_metrics_prom.observe(scheduler_stats.perf_stats, engine_idx)
+
+            if (cg_stat := scheduler_stats.cudagraph_stats) is not None:
+                step_tokens, padding_tokens = self.cudagraph_step_metrics[
+                    engine_idx, cg_stat.runtime_mode, cg_stat.is_decode
+                ]
+                step_tokens.observe(cg_stat.num_unpadded_tokens)
+                padding_tokens.inc(cg_stat.num_paddings)
 
             if (
                 self.kv_cache_metrics_enabled
