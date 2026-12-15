@@ -184,6 +184,9 @@ class LoRAConfig:
         return self
 
     def verify_with_parallel_config(self, parallel_config: ParallelConfig) -> None:
+        from vllm.lora.dp_manager import resolve_dp_lora_mode
+
+        resolve_dp_lora_mode(self, parallel_config)
         if parallel_config.enable_eplb:
             raise ValueError(
                 "EPLB is not supported with LoRA: redundant experts are not "
