@@ -1583,6 +1583,39 @@ def test_qwen35_streamed_tool_header(qwen35_model, choice, opener):
         assert json.loads(collect_tool_arguments(results)) == {}
 
 
+@pytest.mark.parametrize(
+    ("first", "weather_args"),
+    [
+        ("<function=get_weather", {}),
+        (
+            "<function=get_weather>\n<parameter=city>Paris</parameter>\n</tool_call>",
+            {"city": "Paris"},
+        ),
+    ],
+)
+def test_qwen35_recovers_unclosed_call(qwen35_model, first, weather_args):
+    config, tokenizer = qwen35_model
+    request = ChatCompletionRequest(
+        messages=[{"role": "user", "content": "Weather and time in Paris?"}],
+        tools=[
+            {"type": "function", "function": {"name": name}}
+            for name in ("get_weather", "get_time")
+        ],
+        tool_choice="auto",
+    )
+    parser = Qwen3Parser(tokenizer, request.tools, model_config=config)
+    text = (
+        f"<tool_call>\n{first}\n"
+        "<tool_call>\n<function=get_time>\n"
+        "<parameter=zone>CET</parameter>\n</function>\n</tool_call>"
+    )
+    result = parser.extract_tool_calls_from_content(text, request)
+    assert [
+        (call.function.name, json.loads(call.function.arguments))
+        for call in result.tool_calls
+    ] == [("get_weather", weather_args), ("get_time", {"zone": "CET"})]
+
+
 def test_qwen35_literal_tool_opener(qwen35_model):
     config, tokenizer = qwen35_model
     request = ChatCompletionRequest(
