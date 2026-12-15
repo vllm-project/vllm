@@ -265,6 +265,8 @@ class CPUOffloadingSpec(OffloadingSpec):
             # some padding. i.e. each offloaded chunk is of the form,
             # |--- W0-C0---|---- W1-C0---| ... |---- Wn-C0---| *** maybe-pad *** |
             # or |--- C0 (single copy) ---| *** maybe-pad *** |
+            # or |--- S0-C0 ---| ... |--- Sm-C0 ---| *** maybe-pad *** |
+            # (canonical layout: one cell per slot, shared by all workers)
             self.kv_bytes_per_chunk = aligned_kv_bytes_per_chunk
 
         self.cpu_info = CPUOffloadingInfo.from_config(

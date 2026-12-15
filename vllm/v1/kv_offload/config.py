@@ -118,7 +118,8 @@ class OffloadingParallelConfig:
 class OffloadingConfig:
     groups: tuple[OffloadingGroupConfig, ...]
     # CPU bytes reserved for each worker per block, the same on every pipeline
-    # stage: the largest stage's KV bytes per block.
+    # stage: the largest stage's KV bytes per block. The canonical layout sizes
+    # its rows by canonical_slot_sizes instead.
     worker_kv_bytes_per_block: int
     # Whether the scheduler emits KV cache events. When true,
     # the offloading backend should emit events as well.
