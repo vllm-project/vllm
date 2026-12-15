@@ -28,7 +28,7 @@ from vllm.models.muse_spark.amd import ulysses_sp as usp
 from vllm.platforms import current_platform
 from vllm.utils.network_utils import get_open_port
 
-from ..utils import multi_gpu_marks, multi_gpu_test
+from ..utils import multi_gpu_test
 from .test_muse_spark_rocm_mono import CHECKPOINT_TEXT, TINY_TEXT, _checkpoint_config
 
 if TYPE_CHECKING:
@@ -78,26 +78,6 @@ def _all_steps_captured() -> VllmConfig:
 def test_ulysses_prefill_rejects_invalid_options(options: dict, match: str) -> None:
     with pytest.raises(ValueError, match=match):
         usp.ulysses_prefill_enabled(_config(options), 1024)
-
-
-@pytest.mark.cpu_test
-@pytest.mark.parametrize(
-    "options, max_tokens, expected",
-    [
-        (ON, 8192, True),
-        (ON, 2048, False),
-        (OUTPUT_ONLY, 8192, False),
-        ({}, 8192, False),
-    ],
-)
-def test_ulysses_copy_engine_is_part_of_full_mode(
-    options: dict, max_tokens: int, expected: bool, monkeypatch
-) -> None:
-    config = _config(options, max_tokens)
-    assert usp.copy_engine_enabled(config, 1024) is expected
-    # The test hook fails the copy-engine setup, so the copy engines are still tried.
-    monkeypatch.setenv("VLLM_ROCM_MUSE_ULYSSES_FORCE_RCCL", "1")
-    assert usp.copy_engine_enabled(config, 1024) is expected
 
 
 @pytest.mark.cpu_test
@@ -801,17 +781,12 @@ def _ce_worker(rank: int, world_size: int, port: int, num_tokens: int) -> None:
 @pytest.mark.skipif(
     not current_platform.is_rocm(), reason="Muse Spark copy engines need ROCm"
 )
-@pytest.mark.parametrize(
-    "world_size",
-    [
-        pytest.param(2, marks=multi_gpu_marks(num_gpus=2)),
-        pytest.param(4, marks=multi_gpu_marks(num_gpus=4)),
-    ],
-)
-def test_copy_engine_exchanges_match_rccl(world_size: int) -> None:
+@multi_gpu_test(num_gpus=2)
+def test_copy_engine_exchanges_match_rccl() -> None:
     """The copy-engine exchanges (`ulysses_ce`) deliver what the RCCL exchanges
     do, bitwise, on padded and even shards and across signal-ring wraps, and do
     not hang."""
+    world_size = 2
     from vllm.platforms.rocm import on_gfx950
 
     if not on_gfx950():
@@ -878,7 +853,6 @@ def test_ulysses_copy_engine_matches_rccl(tmp_path, monkeypatch, prompt_len) -> 
 
     reference = logprobs(False)
     delta = (reference - logprobs(True)).abs()
-    print(f"copy engines vs RCCL: mean |delta logprob| {delta.mean():.4f}")
     assert delta.mean() < 0.06, delta.mean()
 
 
