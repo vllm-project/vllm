@@ -81,6 +81,14 @@ dimensions in compatible FlashAttention 3 or 4 configurations. Enable it with
 `--decode-context-parallel-size`, subject to the same tensor-parallel and KV-head
 constraints described above.
 
+### Parallelism Groups
+
+Some layers can use a TP, PCP or DCP size that differs from the rest of the model's. They belong to a parallelism group, whose size is set by appending the group's name to the flag: `-tp.<group>`, `-pcp.<group>` or `-dcp.<group>`. `-qp` and `-kvp` are aliases of `-pcp` and `-dcp`. Groups are nested, and a group without a size of its own uses its parent's. When a group flag is passed, the server logs each group's resolved sizes at startup, and each worker warns about a TP or DCP size that no layer of the model uses.
+
+| Group | Layers | Example |
+| ----- | ------ | ------- |
+| `mamba` | Linear-attention / Mamba layers in hybrid models (such as GLM-5.3-Flash KDA layers), which require causal full-sequence recurrence (`pcp.mamba=1`) and shard heads across all `tp * pcp` ranks (`tp.mamba=tp*pcp`). | `-pcp 4 -tp.mamba 4 -pcp.mamba 1` (or `-tp 2 -pcp 2 -tp.mamba 4 -pcp.mamba 1`). On Mamba and hybrid models with `-pcp > 1`, `tp.mamba` defaults to `tp * pcp` and `pcp.mamba` defaults to `1`. |
+
 ## Technical Discussions
 
 The main discussions happen in the `#sig-context-parallel` channel of [vLLM Slack](https://slack.vllm.ai/).

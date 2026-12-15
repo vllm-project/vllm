@@ -10,14 +10,19 @@ import torch
 from torch.nn.parameter import Parameter
 
 import vllm.envs as envs
-from vllm.config import get_current_vllm_config, get_current_vllm_config_or_none
+from vllm.config import (
+    ParallelGroup,
+    get_current_vllm_config,
+    get_current_vllm_config_or_none,
+)
 from vllm.distributed import (
+    GroupCoordinator,
     divide,
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
+    get_tp_group,
+    model_parallel_is_initialized,
     split_tensor_along_last_dim,
-    tensor_model_parallel_all_gather,
-    tensor_model_parallel_all_reduce,
 )
 from vllm.logger import init_logger
 from vllm.model_executor.custom_op import PluggableLayer
@@ -253,6 +258,41 @@ def apply_flattened(
     return fn(x.view(-1, x.shape[-1])).view(*x.shape[:-1], -1)
 
 
+def _resolve_tp_group_rank_size(
+    disable_tp: bool,
+    parallel_group: ParallelGroup | None = None,
+    tp_rank: int | None = None,
+    tp_size: int | None = None,
+) -> tuple[GroupCoordinator | None, int, int]:
+    if disable_tp:
+        return None, 0, 1
+    if parallel_group is None:
+        tp_group = get_tp_group() if model_parallel_is_initialized() else None
+        resolved_rank = (
+            tp_rank if tp_rank is not None else get_tensor_model_parallel_rank()
+        )
+        resolved_size = (
+            tp_size if tp_size is not None else get_tensor_model_parallel_world_size()
+        )
+        return tp_group, resolved_rank, resolved_size
+    tp_group = get_tp_group(parallel_group) if model_parallel_is_initialized() else None
+    resolved_rank = (
+        tp_rank
+        if tp_rank is not None
+        else tp_group.rank_in_group
+        if tp_group is not None
+        else get_tensor_model_parallel_rank()
+    )
+    resolved_size = (
+        tp_size
+        if tp_size is not None
+        else tp_group.world_size
+        if tp_group is not None
+        else get_tensor_model_parallel_world_size()
+    )
+    return tp_group, resolved_rank, resolved_size
+
+
 class LinearBase(PluggableLayer):
     """Base linear layer.
 
@@ -284,6 +324,7 @@ class LinearBase(PluggableLayer):
         disable_tp: bool = False,
         tp_rank: int | None = None,
         tp_size: int | None = None,
+        parallel_group: ParallelGroup | None = None,
     ):
         super().__init__()
 
@@ -307,17 +348,12 @@ class LinearBase(PluggableLayer):
             raise ValueError("All linear layers should support quant method.")
         self.return_bias = return_bias
         self.disable_tp = disable_tp
-        if disable_tp:
-            self.tp_rank, self.tp_size = 0, 1
-        else:
-            self.tp_rank = (
-                tp_rank if tp_rank is not None else get_tensor_model_parallel_rank()
-            )
-            self.tp_size = (
-                tp_size
-                if tp_size is not None
-                else get_tensor_model_parallel_world_size()
-            )
+        self.tp_group, self.tp_rank, self.tp_size = _resolve_tp_group_rank_size(
+            disable_tp=disable_tp,
+            parallel_group=parallel_group,
+            tp_rank=tp_rank,
+            tp_size=tp_size,
+        )
 
     def update_param_tp_status(self):
         # Single source of truth for a parameter's TP state. BasevLLMParameter
@@ -491,19 +527,15 @@ class ColumnParallelLinear(LinearBase):
         disable_tp: bool = False,
         tp_rank: int | None = None,
         tp_size: int | None = None,
+        parallel_group: ParallelGroup | None = None,
     ):
         # Divide the weight matrix along the last dimension.
-        if disable_tp:
-            self.tp_rank, self.tp_size = 0, 1
-        else:
-            self.tp_rank = (
-                tp_rank if tp_rank is not None else get_tensor_model_parallel_rank()
-            )
-            self.tp_size = (
-                tp_size
-                if tp_size is not None
-                else get_tensor_model_parallel_world_size()
-            )
+        _, self.tp_rank, self.tp_size = _resolve_tp_group_rank_size(
+            disable_tp=disable_tp,
+            parallel_group=parallel_group,
+            tp_rank=tp_rank,
+            tp_size=tp_size,
+        )
         self.input_size_per_partition = input_size
         self.output_size_per_partition = divide(output_size, self.tp_size)
         self.output_partition_sizes = [self.output_size_per_partition]
@@ -525,6 +557,7 @@ class ColumnParallelLinear(LinearBase):
             disable_tp=disable_tp,
             tp_rank=self.tp_rank,
             tp_size=self.tp_size,
+            parallel_group=parallel_group,
         )
 
         self._maybe_allow_fp8_block_shape_mismatch()
@@ -635,8 +668,9 @@ class ColumnParallelLinear(LinearBase):
         output_parallel = apply_flattened(apply, input_)
 
         if self.gather_output and self.tp_size > 1:
+            assert self.tp_group is not None
             # All-gather across the partitions.
-            output = tensor_model_parallel_all_gather(output_parallel)
+            output = self.tp_group.all_gather(output_parallel)
         else:
             output = output_parallel
 
@@ -794,10 +828,13 @@ class MergedColumnParallelLinear(StackedColumnParallelLinear):
         return_bias: bool = True,
         disable_tp: bool = False,
         padding_size: int = 0,
+        parallel_group: ParallelGroup | None = None,
     ):
         self.padding_size = padding_size
-        self.tp_size = get_tensor_model_parallel_world_size() if not disable_tp else 1
-        self.tp_rank = get_tensor_model_parallel_rank() if not disable_tp else 0
+        _, self.tp_rank, self.tp_size = _resolve_tp_group_rank_size(
+            disable_tp=disable_tp,
+            parallel_group=parallel_group,
+        )
         self.output_sizes = output_sizes
         if padding_size:
             self.output_sizes = output_sizes + [padding_size * self.tp_size]
@@ -815,6 +852,7 @@ class MergedColumnParallelLinear(StackedColumnParallelLinear):
             prefix=prefix,
             return_bias=return_bias,
             disable_tp=disable_tp,
+            parallel_group=parallel_group,
         )
         if padding_size:
             for param in (self.weight, self.bias):
@@ -1770,10 +1808,13 @@ class RowParallelLinear(LinearBase):
         *,
         return_bias: bool = True,
         disable_tp: bool = False,
+        parallel_group: ParallelGroup | None = None,
     ):
         # Divide the weight matrix along the first dimension.
-        self.tp_rank = get_tensor_model_parallel_rank() if not disable_tp else 0
-        self.tp_size = get_tensor_model_parallel_world_size() if not disable_tp else 1
+        _, self.tp_rank, self.tp_size = _resolve_tp_group_rank_size(
+            disable_tp=disable_tp,
+            parallel_group=parallel_group,
+        )
         self.input_size_per_partition = divide(input_size, self.tp_size)
         self.output_size_per_partition = output_size
         self.output_partition_sizes = [output_size]
@@ -1788,6 +1829,9 @@ class RowParallelLinear(LinearBase):
             prefix,
             return_bias=return_bias,
             disable_tp=disable_tp,
+            tp_rank=self.tp_rank,
+            tp_size=self.tp_size,
+            parallel_group=parallel_group,
         )
 
         self.input_is_parallel = input_is_parallel
@@ -1885,7 +1929,8 @@ class RowParallelLinear(LinearBase):
         output_parallel = apply_flattened(apply, input_parallel)
 
         if self.reduce_results and self.tp_size > 1:
-            output = tensor_model_parallel_all_reduce(output_parallel)
+            assert self.tp_group is not None
+            output = self.tp_group.all_reduce(output_parallel)
         else:
             output = output_parallel
 
