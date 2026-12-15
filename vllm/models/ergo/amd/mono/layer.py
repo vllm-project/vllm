@@ -143,7 +143,8 @@ def step_tag(epoch, slot):
     """This launch's mailbox tag: the step epoch (bumped once a step) and the
     launch's slot, so no pair of another step or launch passes."""
     e = uniform(ld_i32(epoch, 0))
-    return (e % (1 << 22)) * TAG_SLOTS + slot + 1
+    # masks, not `%`: the int32 epoch wraps negative after 2^31 steps
+    return (e & ((1 << 22) - 1)) * TAG_SLOTS + slot + 1
 
 
 def scratch_layout(s: int, tp: int = L.TP) -> dict:
@@ -251,7 +252,7 @@ def _peers(peers, own, epoch, tp: int):
     rank's own (`<region>_own`)."""
     play = peer_layout(tp)
     half = _half_bytes(tp)
-    par = uniform(ld_i32(epoch, 0)) % 2
+    par = uniform(ld_i32(epoch, 0)) & 1  # signed `% 2` is -1 once it wraps
     bases = peer_bases(peers, tp)
     out = {}
     for region in PEER_REGIONS + TPX_REGIONS:
