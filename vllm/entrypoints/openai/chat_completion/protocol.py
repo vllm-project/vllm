@@ -687,6 +687,7 @@ class ChatCompletionRequest(OpenAIBaseModel):
             ),
             media_io_kwargs=self.media_io_kwargs,
             reasoning_effort=self.reasoning_effort,
+            thinking_token_budget=self.thinking_token_budget,
             # No-tools requests default to tool_choice="none" at the API
             # layer. Collapse that default before rendering, so K3 emits a
             # model-visible tool-choice instruction only for requests with a

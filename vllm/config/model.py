@@ -2204,6 +2204,11 @@ class ModelConfig:
         else:
             diff_sampling_param = {}
 
+        # stop_token_ids is a vLLM sampling option. Only honor explicit
+        # server overrides here, leaving HF eos_token_id to the engine.
+        if stop_ids := self.override_generation_config.get("stop_token_ids"):
+            diff_sampling_param["stop_token_ids"] = stop_ids
+
         if diff_sampling_param and src != "vllm":
             logger.warning_once(
                 "Default vLLM sampling parameters have been overridden by %s: `%s`. "

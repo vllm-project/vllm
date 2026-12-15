@@ -164,6 +164,9 @@ class RawChatParams(_BaseChatParams):
     reasoning_effort: str | None = None
     """Raw request-level reasoning effort, resolved before rendering."""
 
+    thinking_token_budget: int | None = None
+    """Request budget for renderers that derive the thinking switch from it."""
+
 
 @dataclass(frozen=True, slots=True)
 class ChatParams(_BaseChatParams):

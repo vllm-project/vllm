@@ -759,6 +759,7 @@ class ResponsesRequest(OpenAIBaseModel):
             ),
             media_io_kwargs=self.media_io_kwargs,
             reasoning_effort=reasoning.effort if reasoning is not None else None,
+            thinking_token_budget=self.thinking_token_budget,
             tool_choice=self.tool_choice if self.tools else None,
             parallel_tool_calls=self.parallel_tool_calls is not False,
         )
@@ -872,6 +873,12 @@ class ResponsesRequest(OpenAIBaseModel):
                 "skip_special_tokens", True
             )
 
+        # Match Chat Completions: an explicit stop must not drop server stops.
+        stop_token_ids = self.stop_token_ids
+        defaults = default_sampling_params.get("stop_token_ids")
+        if defaults:
+            stop_token_ids = list(dict.fromkeys([*(stop_token_ids or []), *defaults]))
+
         stop = self.stop if self.stop else []
         if isinstance(stop, str):
             stop = [stop]
@@ -892,7 +899,7 @@ class ResponsesRequest(OpenAIBaseModel):
             min_tokens=self.min_tokens,
             logprobs=self.top_logprobs if self.is_include_output_logprobs() else None,
             stop=stop,
-            stop_token_ids=self.stop_token_ids,
+            stop_token_ids=stop_token_ids,
             frequency_penalty=frequency_penalty,
             presence_penalty=presence_penalty,
             repetition_penalty=repetition_penalty,
