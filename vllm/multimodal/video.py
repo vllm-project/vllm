@@ -1511,6 +1511,9 @@ class ClefOmniVideoBackend(VideoBackend):
     frame."""
 
     MAX_FRAMES = 768
+    # `fps <= 0` means "unset" for the video backends: the base loader
+    # documents -1 as the original rate and `load_bytes` defaults to 2.
+    _DEFAULT_FPS: ClassVar[float] = 2.0
 
     @classmethod
     def compute_frames_index_to_sample(
@@ -1521,14 +1524,15 @@ class ClefOmniVideoBackend(VideoBackend):
     ) -> list[int]:
         if source.original_fps <= 0:
             raise ValueError("video has an unknown frame rate")
-        step = source.original_fps / target.fps
+        fps = target.fps if target.fps > 0 else cls._DEFAULT_FPS
+        step = source.original_fps / fps
         indices = []
         k = 0
         while (index := math.ceil(k * step - 1e-6)) < source.total_frames_num:
             indices.append(index)
             if len(indices) > cls.MAX_FRAMES:
                 raise ValueError(
-                    f"video is longer than {cls.MAX_FRAMES / target.fps:.0f} seconds"
+                    f"video is longer than {cls.MAX_FRAMES / fps:.0f} seconds"
                 )
             k += 1
         if not indices:

@@ -2634,3 +2634,21 @@ def test_clef_omni_backend_samples_reference_frames(tmp_path):
     assert metadata["do_sample_frames"] is False
     for frame, idx in zip(frames, [0, 15, 30, 45]):
         assert abs(round(float(np.asarray(frame).mean())) - idx) <= 1
+
+
+@pytest.mark.parametrize("fps", [0, -1])
+def test_clef_omni_backend_treats_non_positive_fps_as_unset(tmp_path, fps):
+    """`fps <= 0` means "unset", so sample at the backend's default 2 fps.
+
+    `load_bytes` defaults to 2 fps and the base loader documents -1 as the
+    "original fps" sentinel, so a request can carry either value. Before the
+    guard, 0 raised `ZeroDivisionError`, and -1 produced a negative step, so
+    the sampler emitted negative indices and the nonsense error "video is
+    longer than -768 seconds".
+    """
+    pytest.importorskip("cv2")
+
+    path = _write_gray_video(tmp_path, total_frames=60, fps=30)
+    frames, metadata = ClefOmniVideoBackend.load_bytes(path.read_bytes(), fps=fps)
+    assert metadata["frames_indices"] == [0, 15, 30, 45]
+    assert len(frames) == 4
