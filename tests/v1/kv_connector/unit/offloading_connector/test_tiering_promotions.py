@@ -84,7 +84,7 @@ def _groups(layout):
     return [new_kv_cache_group([f"layer{i}"], s) for i, s in enumerate(specs)]
 
 
-def _run(layout, prompt_chunks, expected_hit_tokens):
+def _run(layout, prompt_chunks, expected_hit_tokens, extra_config=None):
     mixed = layout == "full/full8"
     vllm_config = create_vllm_config(
         block_size=2 * BS if mixed else BS,
@@ -100,6 +100,7 @@ def _run(layout, prompt_chunks, expected_hit_tokens):
             "cpu_bytes_to_use": CAPACITY_CHUNKS
             * SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT,
             "secondary_tiers": [{"type": "example"}],
+            **(extra_config or {}),
         },
     )
     kv_cache_config = KVCacheConfig(
@@ -193,3 +194,9 @@ def _run(layout, prompt_chunks, expected_hit_tokens):
 )
 def test_tiering_promotion_shrink(layout, prompt_chunks, expected_hit_tokens):
     _run(layout, prompt_chunks, expected_hit_tokens)
+
+
+def test_lazy_load_loads_a_prefix_larger_than_the_cpu_tier():
+    # The worker fetches the hit in waves, so it need not fit in the 12 chunks:
+    # compare ("full", 16, 48) above.
+    _run("full", 16, 64, extra_config={"lazy_load": True})

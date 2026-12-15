@@ -39,6 +39,7 @@ Native offload core
 | `OffloadingSpec` | Backend factory: creates one manager and one worker; declares capabilities. | Executing transfers or scheduling. |
 | `OffloadingManager` | Scheduler-side cache index: key lifetime, refcounts, lookup/commit/prepare lifecycle. | GPU memory, I/O, model layout. |
 | `OffloadingWorker` | Worker-side async transfer for exactly one medium. | Scheduling, eviction, hashes beyond the spec. |
+| `LazyPipeline` (opt-in `lazy_store` / `lazy_load`) | A connector-worker thread that, for a small primary tier, takes and recycles primary chunks through the manager's lock only while a copy runs, and fetches a request's secondary-tier hits in waves. | Scheduling, request lifecycle, hit policy. Needs the scheduler and worker in one process. |
 | CPU primary tier manager | Chunk pool, refcounts, prepare/complete, eviction delegated to `CachePolicy`. Stays request-stateless where possible. | Secondary tiers, byte movement. |
 | `CachePolicy` | Eviction decision from keys and residency. | Bytes, requests, I/O. |
 | `RetentionLeases` | Per-request lease lifetime and expiry. | Bytes or I/O. |
@@ -55,6 +56,8 @@ Native offload core
    thread. When a tier runs work off-thread, the tiering manager's lock is the
    only shared entry point. No I/O, construction, or blocking wait on that
    thread; background drains and off-thread polling only where the tier opts in.
+   `LazyPipeline` is the one worker-side caller of the manager: opt-in, under
+   the same lock, and only when the scheduler and worker share a process.
 2. **Bytes.** Only `OffloadingWorker` touches device memory. Managers deal in
    keys, block ids, specs, and pointers; a secondary tier moves bytes only
    between the primary tier and its own medium, through async jobs.

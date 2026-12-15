@@ -15,6 +15,15 @@ Configuration via kv_connector_extra_config:
   - cache_policy_module_path: (optional) Python import path to load
     eviction_policy from when it names an out-of-tree CachePolicy not
     registered via CachePolicyFactory
+  - lazy_store: (optional, default false) For a small primary tier. Copies
+    GPU->primary stores from a worker thread, taking primary chunks only when
+    a copy runs. Needs the scheduler and worker in one process.
+  - lazy_load: (optional, default false) For a small primary tier. The worker
+    fetches a request's secondary-tier hits in waves through a few recycled
+    primary chunks, so a hit larger than the primary tier can still load.
+    Needs the scheduler and worker in one process. lazy_load_max_slots (8),
+    lazy_load_copy_batch (8), lazy_load_retries (3) and
+    lazy_store_stall_timeout_s (3.0) tune lazy_store and lazy_load.
   - secondary_tiers: (optional) List of secondary tier configurations
     Each secondary tier config is a dict with:
       - type: (required) Type of secondary tier (e.g., "example", "fs",
@@ -112,6 +121,12 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
     STORE_TRIGGERS_ALLOWED = (StoreTrigger.ON_COMPUTE,)
     extra_config_keys = CPUOffloadingSpec.extra_config_keys | {
         "backpressure",
+        "lazy_load",
+        "lazy_load_copy_batch",
+        "lazy_load_max_slots",
+        "lazy_load_retries",
+        "lazy_store",
+        "lazy_store_stall_timeout_s",
         "secondary_tiers",
         "tier_poll_interval_s",
     }
@@ -500,6 +515,8 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
                     primary_tier=primary_tier,
                     secondary_tiers=secondary_tiers,
                     tier_poll_interval_s=self.tier_poll_interval_s,
+                    lazy_store=bool(self.extra_config.get("lazy_store", False)),
+                    lazy_load=bool(self.extra_config.get("lazy_load", False)),
                 )
                 self._manager = tiering_manager
             except Exception:
