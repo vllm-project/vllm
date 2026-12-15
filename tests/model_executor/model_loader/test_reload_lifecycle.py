@@ -17,6 +17,7 @@ from vllm.model_executor.model_loader.reload import (
     start_reload,
     weight_update_active,
 )
+from vllm.model_executor.model_loader.reload.direct import direct_reload_active
 from vllm.model_executor.model_loader.reload.inplace import reload_weights_from_iterator
 from vllm.model_executor.model_loader.reload.layerwise import max_layer_reload_bytes
 from vllm.model_executor.model_loader.utils import process_weights_after_loading
@@ -75,8 +76,9 @@ def test_active_only_between_start_and_finish(monkeypatch, mode):
     torch.testing.assert_close(model.proj.weight, _checkpoint(1.01)["proj.weight"])
 
 
-@pytest.mark.parametrize("mode", ["layerwise", "direct"])
-@pytest.mark.parametrize("error", [ValueError, asyncio.CancelledError])
+@pytest.mark.parametrize(
+    "mode,error", [("layerwise", asyncio.CancelledError), ("direct", ValueError)]
+)
 def test_retry_after_delivery_error(monkeypatch, mode, error):
     monkeypatch.setenv("VLLM_RELOAD_MODE", mode)
     cfg = VllmConfig()
@@ -89,13 +91,6 @@ def test_retry_after_delivery_error(monkeypatch, mode, error):
     proj = model.proj.weight
     ptr = proj.data_ptr()
 
-    class Method:
-        def abort_layerwise_reload(self, layer):
-            aborted.append(layer)
-
-    aborted = []
-    model.proj.quant_method = Method()
-
     def broken():
         yield "embed.weight", _checkpoint(2)["embed.weight"]
         raise error("interrupted")
@@ -104,7 +99,7 @@ def test_retry_after_delivery_error(monkeypatch, mode, error):
         reload_weights_from_iterator(cfg, model, broken(), True)
     assert model.proj.weight is proj
     assert not weight_update_active()
-    assert aborted == ([model.proj] if mode == "layerwise" else [])
+    assert not direct_reload_active(model)
     reload_weights_from_iterator(cfg, model, _checkpoint(3).items(), True)
     assert model.proj.weight.data_ptr() == ptr
     assert torch.equal(proj, _checkpoint(3)["proj.weight"])

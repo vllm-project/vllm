@@ -102,11 +102,12 @@ def test_mega_moe_predicate_matches_only_native_mega_moe_layers(monkeypatch) -> 
     kimi_name = "vllm.models.kimi_k3.nvidia.model"
     minimax_name = "vllm.models.minimax_m3.nvidia.model"
     glm_name = "vllm.models.glm5next.common.model"
-    for model_module in (name, ergo_name, kimi_name, minimax_name, glm_name):
+    modules = {name, ergo_name, kimi_name, minimax_name, glm_name}
+    for model_module in modules:
         monkeypatch.delitem(sys.modules, model_module, raising=False)
     other = SimpleNamespace(use_native_mega_moe=True, use_mega_moe=True)
     assert not deep_gemm_warmup._mega_moe_may_use_deep_gemm(other)
-    assert not {name, ergo_name, kimi_name, minimax_name, glm_name} & set(sys.modules)
+    assert modules.isdisjoint(sys.modules)
 
     moe_cls = type("DeepseekV4MoE", (), {})
     monkeypatch.setitem(sys.modules, name, SimpleNamespace(DeepseekV4MoE=moe_cls))
@@ -114,7 +115,6 @@ def test_mega_moe_predicate_matches_only_native_mega_moe_layers(monkeypatch) -> 
     native.use_native_mega_moe, fused.use_native_mega_moe = True, False
     assert deep_gemm_warmup._mega_moe_may_use_deep_gemm(native)
     assert not deep_gemm_warmup._mega_moe_may_use_deep_gemm(fused)
-    assert not deep_gemm_warmup._mega_moe_may_use_deep_gemm(other)
 
     ergo_cls = type("ErgoMegaMoE", (), {})
     monkeypatch.setitem(sys.modules, ergo_name, SimpleNamespace(ErgoMegaMoE=ergo_cls))
@@ -196,9 +196,7 @@ def test_mega_moe_m_values_cover_replicated_small_steps(
     monkeypatch.setattr(deep_gemm_warmup, "_import_deep_gemm", lambda: None)
     module = SimpleNamespace(
         gate=None,
-        experts=SimpleNamespace(
-            get_block_m=lambda _: 16, weight_format=MEGA_MOE_MXFP4, max_num_tokens=7
-        ),
+        experts=SimpleNamespace(get_block_m=lambda _: 16, weight_format=MEGA_MOE_MXFP4),
         use_sequence_parallel=True,
         use_hybrid_moe=hybrid,
         tp_size=8,

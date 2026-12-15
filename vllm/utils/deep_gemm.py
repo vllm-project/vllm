@@ -611,8 +611,7 @@ def requantize_fp8_weights_for_sm90_mega_moe(
 def clamp_fp4_exponent_span_for_sm90_mega_moe(
     w: torch.Tensor, sf: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Raise the FP4 groups of a row whose UE8M0 exponents lie below the SM90
-    MegaMoE range, re-rounding their codes; `w` is packed, not relayouted."""
+    """Clamp each row's exponent span and reround packed FP4 codes before relayout."""
     _lazy_init()
     if _clamp_fp4_exponent_span_for_sm90_mega_moe_impl is None:
         return _missing()

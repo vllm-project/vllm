@@ -179,12 +179,6 @@ def _check_online_mxfp8(vllm_config: VllmConfig, prefix: str) -> None:
 def _weight_format(
     vllm_config: VllmConfig, config: ErgoConfig, prefix: str
 ) -> MegaMoEWeightFormat:
-    """Select the routed format with fused (SM100) or separate (SM90) shared MLP.
-
-    Raises:
-        NotImplementedError: If MegaMoE cannot run this configuration.
-
-    """
     if not vllm_config.parallel_config.enable_expert_parallel:
         raise NotImplementedError(
             "Ergo MegaMoE requires expert parallel. Enable it with "
@@ -227,11 +221,8 @@ class _Sm90Fp4Method(QuantizeMethodBase):
 
 
 class ErgoMegaMoEExperts(DeepGemmMegaMoEExperts):
-    """Ergo's SM100 experts also own the fused BF16 or online MXFP8 shared MLP.
-
-    Pre-quantized experts are stored `[E, out, in]` with `<name>_scale`
-    scales. BF16 experts are stored `[E, in, out]` and quantized to MXFP8 as
-    they load, once per local logical expert.
+    """Prequantized experts use `[E, out, in]` with `<name>_scale` scales.
+    BF16 experts use `[E, in, out]` and load as MXFP8 once per local logical expert.
     """
 
     def __init__(
@@ -281,7 +272,6 @@ class ErgoMegaMoEExperts(DeepGemmMegaMoEExperts):
     def load_weights(
         self, weights: Iterable[tuple[str, torch.Tensor]]
     ) -> Iterable[str]:
-        """Load stacked routed experts and any fused shared weights."""
         for name, weight in weights:
             leaf = name.removesuffix("_scale")
             if (
@@ -555,7 +545,7 @@ class ErgoHybridMoEExperts(ErgoMegaMoEExperts):
 
 
 class ErgoMegaMoE(nn.Module):
-    """Ergo's shared expert stays TP-sharded on SM90 and runs fused on SM100."""
+    """MegaMoE fuses the shared expert on SM100. SM90 and TRT-LLM use TP shards."""
 
     # Checkpoint tensors (after the model's mapper) the experts own.
     _SHARED_TENSORS = {

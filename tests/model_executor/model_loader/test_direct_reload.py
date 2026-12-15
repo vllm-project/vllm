@@ -343,11 +343,9 @@ class TestUnsent:
 
         class Tied(torch.nn.ModuleDict):
             def load_weights(self, weights):
-                loaded = set()
-                for key, weight in weights:
-                    self.alias.weight.data.copy_(weight)
-                    loaded.add(key)
-                return loaded
+                ((key, weight),) = weights
+                self.alias.weight.data.copy_(weight)
+                return {key}
 
         layer = Packed(lambda _: None)
         layer.weight = torch.nn.Parameter(torch.ones(2, 2), requires_grad=False)

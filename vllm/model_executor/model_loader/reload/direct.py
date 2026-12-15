@@ -389,10 +389,9 @@ def begin_direct_reload(model: torch.nn.Module) -> None:
 
 
 def end_direct_reload(model: torch.nn.Module) -> set[str] | None:
-    """Stop tracking delivery, including when a failed update needs a full retry."""
+    """Stop tracking and return the names reported during delivery."""
     if not model.__dict__.pop("_direct_reload_begun", False):
-        # e.g. a retry after a failed finish, which may have processed some
-        # modules already: only a new full update repairs the model
+        # A failed finish may have already repacked some layers.
         raise RuntimeError(
             "direct reload: finish without a begin; start a new full update"
         )
@@ -418,8 +417,7 @@ def finish_direct_reload(
     for module in model.modules():
         if isinstance(getattr(module, "quant_method", None), QuantizeMethodBase):
             module.__dict__.pop("_already_called_process_weights_after_loading", None)
-            # A load plan bypasses weight loaders. Coupled transforms must know
-            # which checkpoint tensors arrived and which kept their runtime bytes.
+            # Planned copies bypass loaders, and preserved weights are already packed.
             prepare = getattr(module, "prepare_direct_reload", None)
             if prepare is not None and delivered is not None:
                 params = module.named_parameters(recurse=False, remove_duplicate=False)

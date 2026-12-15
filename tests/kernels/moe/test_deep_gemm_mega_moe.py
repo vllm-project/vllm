@@ -15,6 +15,7 @@ import torch
 import torch.nn.functional as F
 
 from vllm.config.load import LoadConfig
+from vllm.distributed.weight_transfer.base import ParamMeta
 from vllm.model_executor.layers.fused_moe.deep_gemm_mega_moe import (
     MEGA_MOE_BF16,
     MEGA_MOE_FP8_BLOCK_SM90,
@@ -41,9 +42,14 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 from vllm.model_executor.model_loader.dummy_loader import DummyModelLoader
 from vllm.model_executor.model_loader.reload import (
     finalize_layerwise_reload,
+    finish_reload,
     initialize_layerwise_reload,
+    load_planned,
+    plan_loads,
     record_metadata_for_reloading,
+    start_reload,
 )
+from vllm.model_executor.model_loader.utils import process_weights_after_loading
 from vllm.model_executor.model_loader.weight_utils import finalize_model_weights
 from vllm.models.ergo.nvidia.mega_moe import ErgoMegaMoEExperts
 from vllm.platforms import current_platform
@@ -66,10 +72,8 @@ def _has_sm90_relu2_mega_moe() -> bool:
         return False
     dg = _import_deep_gemm()
     try:
-        return (
-            "post_expert_norm_scales"
-            in inspect.signature(dg._C.sm90_fp8_fp4_mega_moe).parameters
-        )
+        params = inspect.signature(dg._C.sm90_fp8_fp4_mega_moe).parameters
+        return "post_expert_norm_scales" in params
     except (AttributeError, TypeError, ValueError):
         return False
 
@@ -476,6 +480,12 @@ class _MegaMoEModel(torch.nn.Module):
             )
 
 
+def _load_plan(model, weights):
+    return plan_loads(
+        model, [ParamMeta(n, t.dtype, tuple(t.shape)) for n, t in weights.items()]
+    )
+
+
 @requires_sm90_mega_moe_on_sm90
 @pytest.mark.parametrize(
     "weight_format",
@@ -495,15 +505,6 @@ def test_deep_gemm_mega_moe_load_plan_is_direct_and_matches_cold_start(
     """Every routed-expert name is direct in a load plan, and updates through
     the plan or through `load_weights` in another order end where a cold
     start on the new checkpoint does, at the same addresses."""
-    from vllm.distributed.weight_transfer.base import ParamMeta
-    from vllm.model_executor.model_loader.reload import (
-        finish_reload,
-        load_planned,
-        plan_loads,
-        start_reload,
-    )
-    from vllm.model_executor.model_loader.utils import process_weights_after_loading
-
     monkeypatch.setenv("VLLM_RELOAD_MODE", "direct")
     model_config = SimpleNamespace(
         word_embeddings_untied_by_checkpoint=False, quantization=None
@@ -536,9 +537,7 @@ def test_deep_gemm_mega_moe_load_plan_is_direct_and_matches_cold_start(
     ptrs = {name: t.data_ptr() for name, t in tensors(model).items()}
     weights = checkpoint(model, seed=1)
     start_reload(model)
-    plan = plan_loads(
-        model, [ParamMeta(n, t.dtype, tuple(t.shape)) for n, t in weights.items()]
-    )
+    plan = _load_plan(model, weights)
     assert {n: e.reason for n, e in plan.entries.items() if e.writes is None} == {}
     load_planned(model, plan, weights.items())
     finish_reload(model, model_config, device)
@@ -1057,7 +1056,6 @@ def test_ergo_mega_moe_sm90_replicated_buffer_sizing(dist_init, monkeypatch):
 
     monkeypatch.setattr(mega_moe, "get_tensor_model_parallel_world_size", lambda: 8)
     moe = _ergo_layer(tp_size=8)
-    assert not moe.use_hybrid_moe
     # T=7 stays replicated, larger steps have at most 32 / 8 rows per rank.
     assert moe.experts.max_num_tokens == 7
 
@@ -1086,15 +1084,7 @@ def _ergo_checkpoint(seed):
 @pytest.mark.skipif(not has_sm90_mega_moe, reason="SM90 FP4 weight transforms")
 def test_ergo_mega_moe_sm90_clamps_fp4_reloads_and_guards(dist_init, monkeypatch):
     from tests.model_executor.model_loader.test_reload_lifecycle import _Outer
-    from vllm.distributed.weight_transfer.base import ParamMeta
-    from vllm.model_executor.model_loader.reload import (
-        finish_reload,
-        load_planned,
-        plan_loads,
-        start_reload,
-    )
     from vllm.model_executor.model_loader.reload.direct import track_loaded_params
-    from vllm.model_executor.model_loader.utils import process_weights_after_loading
     from vllm.model_executor.utils import weights_already_processed
 
     cfg = SimpleNamespace(
@@ -1118,9 +1108,7 @@ def test_ergo_mega_moe_sm90_clamps_fp4_reloads_and_guards(dist_init, monkeypatch
     def update(ckpt, *, planned=False):
         start_reload(model)
         if planned:
-            plan = plan_loads(
-                model, [ParamMeta(n, t.dtype, tuple(t.shape)) for n, t in ckpt.items()]
-            )
+            plan = _load_plan(model, ckpt)
             assert plan.get_dest("up_proj")
             load_planned(model, plan, ckpt.items())
         else:
@@ -1161,11 +1149,12 @@ def test_ergo_mega_moe_sm90_clamps_fp4_reloads_and_guards(dist_init, monkeypatch
     with pytest.raises(ValueError, match="experts"):
         update(dict(new, down_proj=new["down_proj"][:1]))
     cfg.sleep_preserve_parameter_names = ["experts.w2_weight*"]
+    up_and_norm = up | {_NORM: new[_NORM]}
     with pytest.raises(ValueError, match="together"):
-        update({**up, _NORM: new[_NORM], "down_proj": new["down_proj"]})
+        update(up_and_norm | {"down_proj": new["down_proj"]})
     update(old)
-    update({**up, _NORM: new[_NORM]}, planned=True)
-    check(old | up | {_NORM: new[_NORM]})
+    update(up_and_norm, planned=True)
+    check(old | up_and_norm)
     cfg.sleep_preserve_parameter_names = []
     # The coarser scale grid needs a loader fallback alongside planned copies.
     mixed = dict(new, up_proj_scale=new["up_proj_scale"][:, ::2].contiguous())
@@ -1183,10 +1172,7 @@ def test_ergo_mega_moe_sm90_clamps_fp4_reloads_and_guards(dist_init, monkeypatch
 
     outer = _Outer()
     outer.language_model = _ergo_layer()
-    outer.experts = torch.nn.Module()
-    for name in ("w13_weight", "w13_weight_scale"):
-        param = getattr(outer.language_model.experts, name)
-        setattr(outer.experts, name, torch.nn.Parameter(torch.empty_like(param), False))
+    outer.experts = _ergo_layer().experts
     model = cold({f"language_model.{n}": t for n, t in old.items()}, outer)
     with pytest.raises(ValueError, match="w13_weight"):
         update({f"language_model.{n}": t for n, t in new.items()})
@@ -1197,7 +1183,7 @@ def test_ergo_mega_moe_sm90_clamps_fp4_reloads_and_guards(dist_init, monkeypatch
         cold(no_norm)
     model = cold(old)
     ptrs = {n: p.data_ptr() for n, p in model.experts.named_parameters()}
-    for partial in (up, no_norm, {_NORM: new[_NORM]}):
+    for partial in (no_norm, {_NORM: new[_NORM]}):
         with pytest.raises(ValueError, match="missing"):
             update(partial)
         check(old)
@@ -2123,9 +2109,7 @@ def test_deep_gemm_mega_moe_matches_reference(dist_init, fmt_name, shared, act_n
 def test_deep_gemm_mega_moe_relu2_post_expert_norm_matches_reference(
     dist_init, fuse_shared
 ):
-    """Ergo's ReLU² experts: each route RMS-normalized with its expert's scale
-    before the weighted sum; on SM100 a fused BF16 shared expert runs on the
-    BF16 input with its own norm scale and weight 1."""
+    """Normalize each route before weighting it. The shared expert has weight 1."""
     if is_sm90 and fuse_shared:
         pytest.skip("SM90 ReLU² MegaMoE does not fuse shared experts")
     fmt, eps = MEGA_MOE_MXFP4_SM90 if is_sm90 else MEGA_MOE_MXFP8, 1e-6

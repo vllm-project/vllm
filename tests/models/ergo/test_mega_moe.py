@@ -1,14 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Ergo on DeepGEMM MegaMoE through the engine, against DeepGEMM FusedMoE on
-the same online MXFP8 experts, on a tiny random checkpoint: the prompt
-logprobs of both, each position conditioned on the same prompt."""
+"""Compare Ergo MegaMoE with Humming on SM90 and DeepGEMM FusedMoE on SM100."""
 
 import asyncio
 import functools
 import json
-import subprocess
-import sys
 from pathlib import Path
 from typing import Any
 
@@ -16,7 +12,7 @@ import pytest
 import torch
 from safetensors.torch import save_file
 
-from tests.utils import create_new_process_for_each_test, multi_gpu_marks
+from tests.utils import multi_gpu_marks, multi_gpu_test, spawn_new_process_for_each_test
 from vllm import SamplingParams
 from vllm.engine.arg_utils import AsyncEngineArgs
 from vllm.inputs import TokensPrompt
@@ -75,46 +71,32 @@ SAMPLING_PARAMS = SamplingParams(
     output_kind=RequestOutputKind.FINAL_ONLY,
 )
 
-_SM100_RELU2_MEGA_MOE_PROBE = """
-from vllm.platforms import current_platform
-from vllm.utils.deep_gemm import is_deep_gemm_supported
-if not (
-    current_platform.is_device_capability_family(100) and is_deep_gemm_supported()
-):
-    raise SystemExit(1)
-"""
 
-_SM90_RELU2_MEGA_MOE_PROBE = """
-import inspect
-from vllm.platforms import current_platform
-from vllm.utils.deep_gemm import _import_deep_gemm, is_deep_gemm_supported
-if not (current_platform.is_device_capability(90) and is_deep_gemm_supported()):
-    raise SystemExit(1)
-dg = _import_deep_gemm()
-if "post_expert_norm_scales" not in inspect.signature(
-    dg._C.sm90_fp8_fp4_mega_moe
-).parameters:
-    raise SystemExit(1)
-"""
+@spawn_new_process_for_each_test
+def _require_relu2_mega_moe(sm: int) -> None:
+    """Keep the pytest process free of CUDA contexts."""
+    from vllm.utils.deep_gemm import is_deep_gemm_supported
+
+    if not current_platform.is_cuda() or not is_deep_gemm_supported():
+        pytest.skip("Needs CUDA and DeepGEMM")
+    if sm == 100:
+        if not current_platform.is_device_capability_family(100):
+            pytest.skip("Needs SM100 and DeepGEMM MegaMoE")
+    else:
+        from tests.kernels.moe.test_deep_gemm_mega_moe import has_sm90_relu2_mega_moe
+
+        if not has_sm90_relu2_mega_moe:
+            pytest.skip("Needs SM90 and DeepGEMM with SM90 ReLU² MegaMoE")
 
 
-@functools.cache
-def _run_probe(script: str) -> bool:
-    """Probed in a subprocess, so this process keeps no CUDA context."""
-    if not current_platform.is_cuda():
-        return False
-    probe = subprocess.run([sys.executable, "-c", script])
-    return probe.returncode == 0
+@pytest.fixture(scope="module")
+def sm100_relu2_mega_moe():
+    _require_relu2_mega_moe(100)
 
 
-requires_sm100_relu2_mega_moe = pytest.mark.skipif(
-    not _run_probe(_SM100_RELU2_MEGA_MOE_PROBE),
-    reason="Needs SM100 and DeepGEMM MegaMoE",
-)
-requires_sm90_relu2_mega_moe = pytest.mark.skipif(
-    not _run_probe(_SM90_RELU2_MEGA_MOE_PROBE),
-    reason="Needs SM90 and DeepGEMM with SM90 ReLU² MegaMoE",
-)
+@pytest.fixture(scope="module")
+def sm90_relu2_mega_moe():
+    _require_relu2_mega_moe(90)
 
 
 def _write_checkpoint(path: Path, *, mxfp4: bool = False) -> list[list[int]]:
@@ -134,14 +116,14 @@ def _write_checkpoint(path: Path, *, mxfp4: bool = False) -> list[list[int]]:
     def norm(*shape):
         return 1 + 0.1 * torch.randn(*shape, generator=g)
 
-    def mxfp4_expert(rows: int, cols: int) -> tuple[torch.Tensor, torch.Tensor]:
+    def fp4(rows: int, cols: int) -> tuple[torch.Tensor, torch.Tensor]:
         codes = torch.randint(
             0, 256, (num_experts, rows, cols // 2), dtype=torch.uint8, generator=g
         )
         scales = torch.randint(
             119, 123, (num_experts, rows, cols // 32), dtype=torch.uint8, generator=g
         )
-        # Span > 11 exercises SM90 exponent clamping with negligible output shift.
+        # A span above 11 forces SM90 exponent clamping.
         scales[0, 0, 0], scales[0, 0, 1] = 123, 110
         return codes, scales
 
@@ -174,28 +156,20 @@ def _write_checkpoint(path: Path, *, mxfp4: bool = False) -> list[list[int]]:
             CONFIG["shared_intermediate_size"],
         )
         f = p + "feed_forward."
+        state[f + "gate_kernel"] = w(hidden, num_experts).float()
+        state[f + "router_bias"] = 0.1 * torch.randn(num_experts, generator=g)
+        if not mxfp4:
+            state[f + "up_proj"] = w(num_experts, hidden, inner)
+            state[f + "down_proj"] = w(num_experts, inner, hidden)
         state |= {
-            f + "gate_kernel": w(hidden, num_experts).float(),
-            f + "router_bias": 0.1 * torch.randn(num_experts, generator=g),
             f + "expert_output_norm.scale": norm(num_experts, hidden),
             f + "shared_up_proj": w(hidden, shared),
             f + "shared_down_proj": w(shared, hidden),
             f + "shared_expert_output_norm.scale": norm(hidden),
         }
         if mxfp4:
-            up_w, up_s = mxfp4_expert(inner, hidden)
-            dn_w, dn_s = mxfp4_expert(hidden, inner)
-            state |= {
-                f + "up_proj": up_w,
-                f + "up_proj_scale": up_s,
-                f + "down_proj": dn_w,
-                f + "down_proj_scale": dn_s,
-            }
-        else:
-            state |= {
-                f + "up_proj": w(num_experts, hidden, inner),
-                f + "down_proj": w(num_experts, inner, hidden),
-            }
+            state[f + "up_proj"], state[f + "up_proj_scale"] = fp4(inner, hidden)
+            state[f + "down_proj"], state[f + "down_proj_scale"] = fp4(hidden, inner)
     cfg = (
         CONFIG | {"quantization_config": {"quant_method": "mxfp4"}} if mxfp4 else CONFIG
     )
@@ -295,22 +269,7 @@ def _assert_close(
     assert gap.mean() <= mean_gap and gap.max() <= max_gap, gap
 
 
-def _spawned(f):
-    """The test in a fresh interpreter, free of earlier tests' CUDA."""
-    return create_new_process_for_each_test("spawn")(f)
-
-
-def _spawned_multi_gpu_test(num_gpus: int):
-    def wrapper(f):
-        f = _spawned(f)
-        for mark in reversed(multi_gpu_marks(num_gpus=num_gpus)):
-            f = mark(f)
-        return f
-
-    return wrapper
-
-
-@requires_sm100_relu2_mega_moe
+@pytest.mark.usefixtures("sm100_relu2_mega_moe")
 @pytest.mark.parametrize(
     "quantization_config,max_gap",
     [
@@ -332,7 +291,7 @@ def _spawned_multi_gpu_test(num_gpus: int):
 @pytest.mark.parametrize(
     "tp_size", [1, pytest.param(2, marks=multi_gpu_marks(num_gpus=2))]
 )
-@_spawned
+@spawn_new_process_for_each_test
 def test_mega_moe_matches_deep_gemm_experts(
     vllm_runner, tmp_path: Path, monkeypatch, tp_size, quantization_config, max_gap
 ):
@@ -366,8 +325,8 @@ def test_mega_moe_matches_deep_gemm_experts(
     _assert_close(outputs["deep_gemm"], outputs["deep_gemm_mega_moe"], max_gap)
 
 
-@requires_sm100_relu2_mega_moe
-@_spawned_multi_gpu_test(num_gpus=2)
+@pytest.mark.usefixtures("sm100_relu2_mega_moe")
+@multi_gpu_test(num_gpus=2, method="spawn")
 def test_gemm_rs_fuses_wo(vllm_runner, tmp_path: Path, monkeypatch):
     """Under TP with `VLLM_ENABLE_GEMM_RS=1`, attention's `wo` runs fused with
     the reduce-scatter on steps of at least 768 rows and matches the unfused
@@ -456,8 +415,8 @@ def _dp_prompt_logprobs(
     return asyncio.run(run())
 
 
-@requires_sm100_relu2_mega_moe
-@_spawned_multi_gpu_test(num_gpus=4)
+@pytest.mark.usefixtures("sm100_relu2_mega_moe")
+@multi_gpu_test(num_gpus=4, method="spawn")
 def test_mega_moe_dp_tp_eplb_matches_deep_gemm_experts(tmp_path: Path, monkeypatch):
     """DP2 x TP2 EP4 with EPLB replicas and idle DP ranks: MegaMoE with the
     token-sharded residual scores prompts like DeepGEMM FusedMoE."""
@@ -471,11 +430,11 @@ def test_mega_moe_dp_tp_eplb_matches_deep_gemm_experts(tmp_path: Path, monkeypat
     )
 
 
-@requires_sm90_relu2_mega_moe
+@pytest.mark.usefixtures("sm90_relu2_mega_moe")
 @pytest.mark.parametrize(
     "tp_size", [1, pytest.param(2, marks=multi_gpu_marks(num_gpus=2))]
 )
-@_spawned
+@spawn_new_process_for_each_test
 def test_sm90_mxfp4_mega_moe_matches_reference(
     vllm_runner, tmp_path: Path, monkeypatch, tp_size
 ):
@@ -493,9 +452,8 @@ def test_sm90_mxfp4_mega_moe_matches_reference(
         detokenize=False,
         output_kind=RequestOutputKind.FINAL_ONLY,
     )
-    outputs = {}
-    decodes = {}
-    for backend in ("humming", "deep_gemm_mega_moe"):
+
+    def run(backend):
         with vllm_runner(
             str(tmp_path),
             tensor_parallel_size=tp_size,
@@ -515,18 +473,17 @@ def test_sm90_mxfp4_mega_moe_matches_reference(
                 functools.partial(_mega_moe_layout, fused=False)
             )
             assert all(layout == expected for layout in layouts), layouts
-            outputs[backend] = _prompt_logprobs(
-                llm.llm.generate(prompts, SAMPLING_PARAMS)
-            )
+            prefill = _prompt_logprobs(llm.llm.generate(prompts, SAMPLING_PARAMS))
             dec = llm.llm.generate([prompts[0]], decode_params)[0].outputs[0]
             assert dec.logprobs is not None
-            decodes[backend] = torch.tensor(
+            return prefill, torch.tensor(
                 [dec.logprobs[i][tok].logprob for i, tok in enumerate(decode_tokens)]
             )
+
     # W4A8 MegaMoE rounds activations and clamps weights, unlike W4A16 Humming.
-    _assert_close(
-        outputs["humming"], outputs["deep_gemm_mega_moe"], max_gap=2.0, mean_gap=0.15
-    )
-    decode_gap = (decodes["deep_gemm_mega_moe"] - decodes["humming"]).abs()
+    ref_prompt, ref_decode = run("humming")
+    prompt, decode = run("deep_gemm_mega_moe")
+    _assert_close(ref_prompt, prompt, max_gap=2.0, mean_gap=0.15)
+    decode_gap = (decode - ref_decode).abs()
     print(f"T=1 decode logprob gap: {decode_gap.tolist()}")
     assert decode_gap.max() <= MAX_GAP, decode_gap
