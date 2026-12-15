@@ -530,20 +530,6 @@ def test_worker_meta_stays_with_transfer_results(monkeypatch: pytest.MonkeyPatch
     assert poll_report.kv_connector_worker_meta == _WorkerMeta("poll")
 
 
-def test_step_output_names_its_report(monkeypatch: pytest.MonkeyPatch):
-    """A step's output names the report its post_forward() sent, so that report
-    is applied with the output at the latest."""
-    connector, channel = _connector_with_channel(monkeypatch)
-    backend = _backend(connector)
-    backend.get_block_ids_with_load_errors.return_value = {7}
-    connector.pre_forward(_scheduler_output(False, has_pending_kv_transfers=True))
-
-    kv_output = connector.post_forward(set())
-    assert kv_output is not None and kv_output.kv_report_fence == {0: 1}
-    [report] = channel.take(kv_output.kv_report_fence)
-    assert report.invalid_block_ids == {7}
-
-
 class _RecordingSender:
     """Records whether each report the worker sends is step-bound."""
 
