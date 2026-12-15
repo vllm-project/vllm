@@ -101,6 +101,7 @@ class Fp8Config(QuantizationConfig):
         ignored_layers: list[str] | None = None,
         weight_block_size: list[int] | None = None,
         store_dtype: str | None = None,
+        scale_fmt: str | None = None,
     ) -> None:
         super().__init__()
 
@@ -134,6 +135,8 @@ class Fp8Config(QuantizationConfig):
                     f"{activation_scheme} activation scheme."
                 )
         self.weight_block_size = weight_block_size
+        # "ue8m0": the checkpoint expects power-of-two dynamic activation scales.
+        self.scale_fmt = scale_fmt
         self.use_deep_gemm: bool | None = None
 
     @classmethod
@@ -176,6 +179,7 @@ class Fp8Config(QuantizationConfig):
             ignored_layers=ignored_layers,
             weight_block_size=weight_block_size,
             store_dtype=store_dtype,
+            scale_fmt=cls.get_from_keys_or(config, ["scale_fmt"], None),
         )
 
     def get_quant_method(
@@ -379,6 +383,9 @@ class Fp8LinearMethod(LinearMethodBase):
             out_dtype=self.out_dtype,
             force_kernel=self.force_kernel,
             module_name=self.__class__.__name__,
+            # XPU only; on CUDA, DeepGEMM follows its own E8M0 setting.
+            activation_scale_ue8m0=current_platform.is_xpu()
+            and self.quant_config.scale_fmt == "ue8m0",
         )
 
         self.use_marlin = isinstance(self.fp8_linear, MarlinFp8LinearKernel)

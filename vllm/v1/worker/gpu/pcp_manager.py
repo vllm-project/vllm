@@ -21,6 +21,7 @@ from vllm.v1.worker.gpu.input_batch import (
 
 if TYPE_CHECKING:
     from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
+    from vllm.v1.worker.gpu.dp_utils import DPSyncState
     from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
 
 logger = init_logger(__name__)
@@ -81,6 +82,7 @@ class PCPManager:
         self.dcp_rank = dcp_rank
         self.cp_interleave = cp_interleave
         self.shard_decode_requests = shard_decode_requests
+        self.moe_gathers_tokens = moe_gathers_tokens
 
         self._global_batch: InputBatch | None = None
         self._local_batch: InputBatch | None = None
@@ -725,10 +727,34 @@ class PCPManager:
         )
         return self._local_batch
 
+    def should_partition_profile(self, is_profile: bool) -> bool:
+        """Profile a rank-local prefill only when MoE keeps tokens local."""
+        return is_profile and not self.moe_gathers_tokens
+
     def prepare_inputs_for_capture_or_profile(
-        self, input_batch: InputBatch
-    ) -> InputBatch:
-        """Stage a capture or dummy batch in persistent PCP input buffers."""
+        self,
+        input_batch: InputBatch,
+        batch_desc: "BatchExecutionDescriptor | None" = None,
+        dp_sync_state: "DPSyncState | None" = None,
+    ) -> tuple[InputBatch, "DPSyncState | None"]:
+        """Shard fresh profile prefills and stage all other dummy batches in full."""
+        if input_batch.has_prefill:
+            assert batch_desc is not None
+            input_batch = self.partition_batch(input_batch, batch_desc)
+            if dp_sync_state is not None:
+                # Each DP rank runs the same padded PCP shard size. The forward
+                # context and drafter must see that size and prefill semantics.
+                dp_sync_state = replace(
+                    dp_sync_state,
+                    num_tokens_across_dp=torch.full_like(
+                        dp_sync_state.num_tokens_across_dp,
+                        input_batch.num_tokens_after_padding,
+                    ),
+                    uniform_token_count=None,
+                    max_query_len=None,
+                )
+            return input_batch, dp_sync_state
+
         input_buffers = self.input_buffers
         num_reqs = input_batch.num_reqs_after_padding
         num_tokens = input_batch.num_tokens_after_padding
@@ -744,7 +770,7 @@ class PCPManager:
             ),
             seq_lens=input_buffers.seq_lens[:num_reqs].copy_(input_batch.seq_lens),
         )
-        return input_batch
+        return input_batch, dp_sync_state
 
     def moe_is_padding(self, is_padding: torch.Tensor) -> torch.Tensor:
         """Expand a capture/dummy padding mask, identical on every PCP rank, to
