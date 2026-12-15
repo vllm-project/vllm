@@ -17,11 +17,12 @@ Run on one CUDA or XPU GPU with::
 from __future__ import annotations
 
 import json
+import multiprocessing
 import os
 import time
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from threading import Barrier, Thread
+from threading import Barrier
 from typing import Any
 
 import pytest
@@ -35,6 +36,7 @@ from vllm.config import ECTransferConfig
 from vllm.multimodal.utils import encode_image_url
 from vllm.outputs import RequestOutput
 from vllm.platforms import current_platform
+from vllm.utils.system_utils import kill_process_tree
 
 MODEL = os.environ.get("MODEL", "Qwen/Qwen3-VL-8B-Instruct")
 _ITEM_UUID = "ec-tiering-image"
@@ -141,28 +143,7 @@ def _wait_for_entries(cache_root: Path, timeout: float = 60) -> list[Path]:
     raise AssertionError("no complete .ec entry was published before timeout")
 
 
-def _within(seconds: float, fn: Any, *args: Any) -> Any:
-    result: Future[Any] = Future()
-
-    def run() -> None:
-        try:
-            result.set_result(fn(*args))
-        except BaseException as e:
-            result.set_exception(e)
-
-    Thread(target=run, daemon=True).start()
-    return result.result(timeout=seconds)
-
-
-def test_keep_pause_completes_while_an_image_request_waits(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    if not current_platform.is_cuda() or current_platform.device_count() < 1:
-        pytest.skip("Requires one CUDA GPU")
-
-    monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "1")
-    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "1")
-    cache_root = tmp_path / "encoder-cache"
+def _keep_pause_with_waiting_image_request(cache_root: Path) -> None:
     prompt = {
         "prompt": "<|im_start|>user\n<|vision_start|><|image_pad|><|vision_end|>"
         "Describe this image briefly.<|im_end|>\n<|im_start|>assistant\n",
@@ -183,23 +164,40 @@ def test_keep_pause_completes_while_an_image_request_waits(
 
     engine = llm.llm_engine
     client: Any = engine.engine_core
-
-    def finish() -> list[Any]:
-        outputs = []
+    outputs = []
+    try:
+        client.call_utility("pause_generation", "keep", False)
+        engine.add_request("waiting", prompt, params)
+        client.call_utility("pause_generation", "keep", True)
+        client.call_utility("resume_scheduler")
         while engine.has_unfinished_requests():
             outputs.extend(engine.step())
-        return outputs
-
-    try:
-        _within(60, client.call_utility, "pause_generation", "keep", False)
-        engine.add_request("waiting", prompt, params)
-        _within(60, client.call_utility, "pause_generation", "keep", True)
-        client.call_utility("resume_scheduler")
-        [output] = [o for o in _within(300, finish) if o.finished]
     finally:
         client.shutdown()
+    [output] = [o for o in outputs if o.finished]
     assert isinstance(output, RequestOutput)
     assert output.outputs[0].text == first.outputs[0].text
+
+
+def test_keep_pause_completes_while_an_image_request_waits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if not current_platform.is_cuda() or current_platform.device_count() < 1:
+        pytest.skip("Requires one CUDA GPU")
+
+    monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "1")
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "1")
+    process = multiprocessing.get_context("spawn").Process(
+        target=_keep_pause_with_waiting_image_request,
+        args=(tmp_path / "encoder-cache",),
+    )
+    process.start()
+    process.join(timeout=600)
+    if process.is_alive():
+        kill_process_tree(process.pid)
+        process.join()
+        pytest.fail("pause and resume did not finish within 600 seconds")
+    assert process.exitcode == 0
 
 
 @pytest.mark.parametrize("request_count", [1, 2], ids=["single", "concurrent"])
