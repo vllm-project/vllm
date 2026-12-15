@@ -197,8 +197,8 @@ def scratch_bytes(layout: dict) -> int:
 
 
 PEER_REGIONS = ("ar1", "ar2", "ar3", "st1", "st2")
-# TPX: UGF and SSQE mailboxes, INTER / INTERS every rank pushes its part of
-TPX_REGIONS = ("tugf", "tssqe", "tinter", "tinters")
+# TPX: the SSQE mailbox, INTER / INTERS every rank pushes its part of
+TPX_REGIONS = ("tssqe", "tinter", "tinters")
 
 
 def peer_layout(tp: int = L.TP):
@@ -211,7 +211,6 @@ def peer_layout(tp: int = L.TP):
     return pair_layout(
         [("ar1", ar), ("ar2", ar), ("ar3", ar), ("st1", st), ("st2", st)]
         + [
-            ("tugf", L.EXPERTS * E.UG_GROUPS),
             ("tssqe", picks * BLOCKS),
             ("tinter", picks * L.INTER // 8),
             ("tinters", picks * E.INTERS_WORDS * 4 // 8),
@@ -284,7 +283,8 @@ def build_layer(key: LayerBuild):
     tpx = key.tpx
     if tpx:
         L.need(s <= L.TILE_M, f"TPX takes <= {L.TILE_M} rows")
-        L.need(key.upto != "ug", "TPX has no upto='ug' build")
+        L.need(key.upto in ("route", "all"), "TPX builds run to 'route' or 'all'")
+        L.need(F.N0 + F.heads(tp) < BLOCKS, "TPX: no CTA past the heads")
     nexp = L.EXPERTS if tpx else local  # route flag entries
     nslot = TX.slots_max(s) if tpx else local  # union slots
     ylocal = TX.slots_cta(s, tp) if tpx else local  # a CTA's down slots
@@ -475,8 +475,6 @@ def build_layer(key: LayerBuild):
             if const_expr(tpx):
                 pr = c["peer"]
                 c |= {
-                    "tugf": pr["tugf"],
-                    "ugf": pr["tugf_own"],
                     "tssqe": pr["tssqe"],
                     "ssqe": pr["tssqe_own"],
                     "inter": pr["tinter_own"].value,
@@ -565,6 +563,10 @@ def build_layer(key: LayerBuild):
                 if bid < NRED:
                     B.stage_ffn_boundary(c, bid)
                     stamp(c, 16)
+                if const_expr(tpx):  # noqa: SIM102
+                    # OUTF also releases the INTER re-arm below
+                    if (front == 0) & (bid < NRED):
+                        CP.publish(c, "outf", bid)
                 # ---- the next layer's attention front (`front` != 0)
                 if front != 0:
                     if bid < NRED:
@@ -582,6 +584,11 @@ def build_layer(key: LayerBuild):
                     if (bid >= F.N0) & (bid < F.N0 + F.heads(tp)):
                         F.stage_head(c, bid - F.N0)
                         stamp(c, 21)
+                if const_expr(tpx):
+                    # the CTAs past the heads re-arm INTER (`TX.inter_ready`)
+                    ra0 = F.N0 + F.heads(tp)
+                    if bid >= ra0:
+                        TX.stage_inter_rearm(c, bid - ra0, BLOCKS - ra0)
 
     @flyc.jit
     def launch(

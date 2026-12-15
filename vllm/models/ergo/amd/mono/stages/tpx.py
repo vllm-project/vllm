@@ -6,10 +6,10 @@ all experts, w1 rows r I/TP .. (its intermediate columns) and w2 rows
 r H/TP .. (its hidden columns), both whole along K:
 
     ug      (|U| x I/TP/32 tasks): as `experts.ug_task`, its MXFP8 INTER
-            columns pushed to every rank's INTER, then UGF on every rank
+            columns pushed to every rank's INTER (its own ready tag)
     down    (CTA b: hidden row groups 2 (b % P), +1 of this rank's columns,
             slot group b // P of the union, P = H / TP / 32): every rank's
-            INTER of a slot (its UGF from all ranks) x w2 -> bf16 y in LDS;
+            INTER of a slot (polled until written) x w2 -> bf16 y in LDS;
             the pick's partial sum of squares -> every rank's SSQE
     enorm   (a CTA a pick, every pick): the 256 partials (rank, row pair
             order) -> RSTD
@@ -21,13 +21,13 @@ The per-pick norm needs only the partial sums of squares across ranks."""
 
 import flydsl.expr as fx
 from aiter.ops.flydsl.kernels import buffer_ops as bo
-from flydsl.expr import gpu, range_constexpr
+from flydsl.expr import const_expr, gpu, range_constexpr
 from flydsl.expr.typing import T
 
 from vllm.models.ergo.amd.mono import layout as L
 from vllm.models.ergo.amd.mono.base import BLOCKS, THREADS
-from vllm.models.ergo.amd.mono.common.ops import sfresh64, sload64, wait_vmem
-from vllm.models.ergo.amd.mono.common.sync import Addr
+from vllm.models.ergo.amd.mono.common.ops import sfresh64, sload64
+from vllm.models.ergo.amd.mono.common.sync import Addr, _spin
 from vllm.models.ergo.amd.mono.ops import (
     CM_NT,
     CM_SYS,
@@ -43,6 +43,7 @@ from vllm.models.ergo.amd.mono.ops import (
 )
 from vllm.models.ergo.amd.mono.stages import allreduce as AR
 from vllm.models.ergo.amd.mono.stages import experts as X
+from vllm.models.ergo.amd.mono.stages import front as F
 from vllm.models.ergo.amd.mono.stages.boundary import e8m0, fp8x2
 from vllm.models.ergo.amd.mono.stages.route import pick_weight
 
@@ -90,7 +91,7 @@ def w2_bytes(tp):
 
 def _treg(c, region):
     """Every rank's TPX peer region `region` (tinter / tinters: addresses,
-    tugf / tssqe: mailboxes), re-loaded from the peers table where used (one
+    tssqe: a mailbox), re-loaded from the peers table where used (one
     opaque base a call, so neither hoisted nor kept live across stages)."""
     base = sfresh64(c["peers_tab"])
     off = fx.Int64(c["tpx_offs"][region]) + c["par_half"]
@@ -131,8 +132,7 @@ def ug_loads(c, task, live=None):
 
 @traced
 def ug_task(c, task, ops):
-    """One ug task: MFMAs, ReLU², MXFP8 INTER pushed to every rank, then the
-    task's UGF on every rank once the stores are done."""
+    """One ug task: MFMAs, ReLU², MXFP8 INTER pushed to every rank."""
     s, tid, lane, wave, red, rt, sp, tp = (
         c["S"],
         c["tid"],
@@ -183,7 +183,8 @@ def ug_task(c, task, ops):
         amax = xred(amax, 1 << off, fx.max)
     code = e8m0(amax)
     pair = fp8x2(v, xshfl(v, 1), code)
-    word = pair | (xshfl(pair, 2) << 16)
+    # sign bits clear even for a NaN, so a written word never reads as pending
+    word = (pair | (xshfl(pair, 2) << 16)) & 0x7F7F7F7F
     k = fx.ptr_load(rt["kof"] + (fx.min(u, slots_max(s) - 1) * sp + fx.min(ti, s - 1)))
     tinter, tinters = _treg(c, "tinter"), _treg(c, "tinters")
     if (ti < s) & (k >= 0):
@@ -204,12 +205,79 @@ def ug_task(c, task, ops):
                     pick * INTERS_WORDS + gi,
                     cache_modifier=CM_SYS,
                 )
-    wait_vmem()
+    # no ready flag (INTER is its own, `inter_ready`); the barrier keeps the
+    # next task's `red` stores behind this one's reads
     gpu.barrier()
-    tugf = _treg(c, "tugf")
-    for p in range_constexpr(tp):
-        if tid == p:
-            c["put"](tugf[p], u * X.UG_GROUPS + gi, 1)
+
+
+TAG_DATA = -0x7F7F7F80  # 0x80808080: every e4m3 byte's sign bit (clear in INTER)
+TAG_SENT = -1  # a re-armed INTER / INTERS word
+
+
+def _inter_flat(xs):
+    w = []
+    for lo, hi, sb in xs:
+        w += [lo[d] for d in range(4)] + [hi[d] for d in range(4)] + [sb]
+    return fx.Vector.from_elements(w, fx.Int32)
+
+
+def _inter_unflat(v, n):
+    return [
+        (
+            fx.Vector.from_elements([v[9 * i + d] for d in range(4)], fx.Int32),
+            fx.Vector.from_elements([v[9 * i + 4 + d] for d in range(4)], fx.Int32),
+            v[9 * i + 8],
+        )
+        for i in range(n)
+    ]
+
+
+@traced
+def inter_ready(c, u, ops):
+    """Slot u's INTER operands of `ops` (`down_loads`) re-loaded until no byte
+    carries the sentinel's sign bit and no scale word has bits above its e8m0
+    code: this wave's K eighth is one rank's ug output, so the wave waits on
+    that rank's tasks only."""
+    xs = ops[-1]
+    n = len(xs)
+
+    def load_all():
+        return _inter_flat(X._load_inter_tile(c, u, 0))
+
+    def pending(v):
+        d = v[0]
+        sbs = v[8]
+        for i in range_constexpr(n):
+            for e in range_constexpr(8):
+                if const_expr(i or e):
+                    d = d | v[9 * i + e]
+            if const_expr(i):
+                sbs = sbs | v[9 * i + 8]
+        return ((d & fx.Int32(TAG_DATA)) != 0) | ((sbs & fx.Int32(-256)) != 0)
+
+    v = _spin(load_all, pending, first=_inter_flat(xs))
+    return (*ops[:-1], _inter_unflat(v, n))
+
+
+@traced
+def stage_inter_rearm(c, k, n):
+    """This rank's INTER / INTERS of the launch's picks := the sentinel, on CTA
+    k of n, once `out` is complete on this rank (every down on this rank has read
+    its INTER by then). A peer writes them again only in a later launch, after
+    this rank's next AR1 push."""
+    s, tid = c["S"], c["tid"]
+    F.wait_out(c)
+    sent = fx.Vector.filled(4, TAG_SENT, fx.Int32)
+    for base, nbytes in (
+        (c["inter"], s * TOPK * I),
+        (c["inters"], s * TOPK * INTERS_WORDS * 4),
+    ):
+        n16 = nbytes // 16
+        r = rsrc(base, nbytes)
+        for q in range_constexpr(-(-n16 // (n * THREADS))):
+            e = (q * n + k) * THREADS + tid
+            if e < n16:
+                bo.buffer_store(sent, r, e * 4, cache_modifier=CM_SYS)
 
 
 @traced
@@ -247,7 +315,7 @@ def down_loads(c, u, live=None):
 
 
 def down_wloads(c, u, live=None):
-    """`down_loads`' w2 part (it needs no UGF)."""
+    """`down_loads`' w2 part (it waits on nothing)."""
     s, lane, wave, a, rt, tp = (
         c["S"],
         c["lane"],
@@ -289,20 +357,21 @@ def _down_slots(c, nu, w0):
     tp = c["tp"]
     sg = c["bid"] // pairs(tp)
     rgs = _rgs(c)
-    if sg < nu:
-        X.wait_ug_slot(c, sg)
     live = sg < nu
     ops = (*w0, X._load_inter_tile(c, sg, 0, live))
     u = sg
     j = fx.Int32(0)
     while u + tp < nu:
-        X.wait_ug_slot(c, u + tp)
+        # slot u's INTER checked before the next slot's loads issue, so a
+        # re-poll queues behind nothing newer than slot u's loads
+        ops = inter_ready(c, u, ops)
         nxt = down_loads(c, u + tp)
         X.down_slot(c, u, ops, rgs=rgs, j=j)
         ops = nxt
         u = u + tp
         j = j + 1
     if sg < nu:
+        ops = inter_ready(c, u, ops)
         X.down_slot(c, u, ops, rgs=rgs, j=j)
 
 
