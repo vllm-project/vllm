@@ -167,6 +167,8 @@ def _register_group(group: "GroupCoordinator") -> None:
 
 def _apply_to_device_comms(
     action: Callable[[DeviceCommunicatorBase], None],
+    *,
+    reverse: bool = False,
 ) -> None:
     """Apply `action` to every group's device communicator.
 
@@ -183,13 +185,13 @@ def _apply_to_device_comms(
             continue
         comms.append(dc)
 
-    for dc in comms:
+    for dc in reversed(comms) if reverse else comms:
         action(dc)
 
 
 def suspend_device_comms() -> None:
     """Release device communicator memory (collective; comms must be idle)."""
-    _apply_to_device_comms(lambda comm: comm.suspend())
+    _apply_to_device_comms(lambda comm: comm.suspend(), reverse=True)
 
 
 def resume_device_comms() -> None:
@@ -2575,16 +2577,32 @@ def ensure_model_parallel_initialized(
     )
 
 
-def checkpoint_prepare_distributed_state() -> None:
-    """Prepare every device communicator for a process checkpoint."""
+def checkpoint_prepare_distributed_state(*, suspend_comms: bool = False) -> None:
+    """Prepare every device communicator for a process checkpoint.
+
+    Runs in two reverse-order (global LIFO) passes across parallel groups:
+    auxiliary workspaces first so unsupported workspaces fail fast, then
+    communicator suspension when `suspend_comms` is True.
+    """
     torch.accelerator.synchronize()
-    _apply_to_device_comms(lambda comm: comm.checkpoint_prepare())
+    _apply_to_device_comms(lambda comm: comm.checkpoint_prepare(), reverse=True)
+    if suspend_comms:
+        _apply_to_device_comms(
+            lambda comm: comm.suspend(include_workspaces=False), reverse=True
+        )
     torch.accelerator.synchronize()
 
 
-def checkpoint_restore_distributed_state() -> None:
-    """Restore every device communicator after a process checkpoint."""
+def checkpoint_restore_distributed_state(*, resume_comms: bool = False) -> None:
+    """Restore every device communicator after a process checkpoint.
+
+    Exact reverse of `checkpoint_prepare_distributed_state`: resumes
+    communicators first in group-creation order when `resume_comms` is True,
+    then restores auxiliary workspaces.
+    """
     torch.accelerator.synchronize()
+    if resume_comms:
+        _apply_to_device_comms(lambda comm: comm.resume(include_workspaces=False))
     _apply_to_device_comms(lambda comm: comm.checkpoint_restore())
     torch.accelerator.synchronize()
 

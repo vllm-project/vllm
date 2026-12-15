@@ -109,14 +109,19 @@ def test_checkpoint_restore_sets_kv_engine_id_before_the_connector(monkeypatch):
     """The KV connector restores under the engine id the engine sent."""
     worker = object.__new__(gpu_worker.Worker)
     kv_transfer_config = SimpleNamespace(engine_id="source")
-    worker.vllm_config = SimpleNamespace(kv_transfer_config=kv_transfer_config)
+    worker.vllm_config = SimpleNamespace(
+        kv_transfer_config=kv_transfer_config,
+        model_config=SimpleNamespace(enable_nccl_comm_suspend=False),
+    )
     seen = []
     connector = MagicMock()
     connector.checkpoint_restore.side_effect = lambda: seen.append(
         kv_transfer_config.engine_id
     )
     monkeypatch.setattr(
-        gpu_worker, "checkpoint_restore_distributed_state", lambda: None
+        gpu_worker,
+        "checkpoint_restore_distributed_state",
+        lambda *, resume_comms=False: None,
     )
     monkeypatch.setattr(gpu_worker, "has_kv_transfer_group", lambda: True)
     monkeypatch.setattr(gpu_worker, "get_kv_transfer_group", lambda: connector)

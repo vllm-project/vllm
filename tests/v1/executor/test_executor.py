@@ -323,3 +323,20 @@ def test_ft_rpc_failure_keeps_next_rpc_responses_aligned(
         "recovered0",
         "recovered1",
     ]
+
+
+def test_executor_sleep_forwards_suspend_comms_only_when_disabled():
+    """Omit `suspend_comms` on the default path to keep custom workers compatible."""
+    obj = object.__new__(MultiprocExecutor)
+    obj.sleeping_tags = set()
+    calls: list[tuple[str, dict[str, Any]]] = []
+    obj.collective_rpc = lambda method, *, kwargs: calls.append((method, kwargs))  # type: ignore[method-assign]
+
+    obj.sleep(1)
+    obj.sleeping_tags.clear()
+    obj.sleep(2, suspend_comms=False)
+
+    assert calls == [
+        ("sleep", {"level": 1}),
+        ("sleep", {"level": 2, "suspend_comms": False}),
+    ]

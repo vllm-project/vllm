@@ -924,28 +924,30 @@ class CudaCommunicator(DeviceCommunicatorBase):
         bd = ctx.batch_descriptor
         return bd is not None and bd.uniform
 
-    def suspend(self) -> None:
-        from .flashinfer_all_reduce import checkpoint_prepare_fi_ar_workspaces
+    def suspend(self, *, include_workspaces: bool = True) -> None:
+        if include_workspaces:
+            from .flashinfer_all_reduce import checkpoint_prepare_fi_ar_workspaces
 
-        # FlashInfer AR syncs over the gloo cpu_group, so order vs. NCCL is free.
-        checkpoint_prepare_fi_ar_workspaces(self.cpu_group, skip_unsupported=True)
+            # FlashInfer AR syncs over the gloo cpu_group, so order vs. NCCL is free.
+            checkpoint_prepare_fi_ar_workspaces(self.cpu_group, skip_unsupported=True)
         if self.pynccl_comm is not None:
             self.pynccl_comm.suspend()
 
-    def resume(self) -> None:
-        from .flashinfer_all_reduce import checkpoint_restore_fi_ar_workspaces
-
+    def resume(self, *, include_workspaces: bool = True) -> None:
         if self.pynccl_comm is not None:
             self.pynccl_comm.resume()
-        checkpoint_restore_fi_ar_workspaces(self.cpu_group, skip_unsupported=True)
+        if include_workspaces:
+            from .flashinfer_all_reduce import checkpoint_restore_fi_ar_workspaces
+
+            checkpoint_restore_fi_ar_workspaces(self.cpu_group, skip_unsupported=True)
 
     def checkpoint_prepare(self) -> None:
         # Only FlashInfer all-reduce and FlashInfer all2all are supported for now.
         from .flashinfer_all_reduce import checkpoint_prepare_fi_ar_workspaces
 
-        checkpoint_prepare_fi_ar_workspaces(self.cpu_group)
         if self.all2all_manager is not None:
             self.all2all_manager.checkpoint_prepare()
+        checkpoint_prepare_fi_ar_workspaces(self.cpu_group)
 
     def checkpoint_restore(self) -> None:
         # Only FlashInfer all-reduce and FlashInfer all2all are supported for now.

@@ -698,19 +698,20 @@ class PyNcclCommunicator:
                 "memory suspension."
             )
             return
-        for stream_comm in self._stream_comms.values():
+        for stream_comm in reversed(list(self._stream_comms.values())):
             stream_comm.suspend()
         self.nccl.ncclCommSuspend(self.comm, _NCCL_SUSPEND_MEM)
         self._suspended = True
 
     def resume(self):
         """Restore a suspended comm (collective); no-op unless suspended."""
-        if self.disabled or not self._suspended:
+        if self.disabled:
             return
+        if self._suspended:
+            self.nccl.ncclCommResume(self.comm)
+            self._suspended = False
         for stream_comm in self._stream_comms.values():
             stream_comm.resume()
-        self.nccl.ncclCommResume(self.comm)
-        self._suspended = False
 
     def batch_isend_irecv(self, p2p_ops: list, stream: torch.Stream | None = None):
         if self.disabled:
