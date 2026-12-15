@@ -5,6 +5,7 @@
 Run `pytest tests/kernels/test_moe.py`.
 """
 
+import dataclasses
 import functools
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -2325,6 +2326,85 @@ def test_humming_post_gemm2_hook_matches_topk_reduce(
     # of the largest output; a misrouted row is off by the output's magnitude.
     ulp = torch.finfo(layer.params_dtype).eps * expected.abs().max().item()
     torch.testing.assert_close(actual, expected, atol=2 * ulp, rtol=0)
+
+
+@pytest.mark.skipif(not current_platform.is_xpu(), reason="Requires XPU execution")
+@pytest.mark.parametrize("ep_rank,ep_size", [(0, 1), (1, 2)])
+def test_xpu_post_gemm2_hook_matches_topk_reduce(ep_rank: int, ep_size: int):
+    """The hook gets unweighted rows that it can reduce to the stock output; the
+    row map is -1 exactly for the routes this EP rank does not own."""
+    from vllm.model_executor.layers.fused_moe.experts.xpu_moe import XPUExperts
+
+    set_random_seed(0)
+    num_experts, top_k, num_tokens, hidden, inter = 8, 2, 13, 256, 128
+    num_local = num_experts // ep_size
+    moe_config = make_dummy_moe_config(
+        num_experts=num_experts,
+        num_local_experts=num_local,
+        experts_per_token=top_k,
+        hidden_dim=hidden,
+        intermediate_size=inter,
+    )
+    moe_config.moe_parallel_config = dataclasses.replace(
+        moe_config.moe_parallel_config,
+        ep_rank=ep_rank,
+        ep_size=ep_size,
+        use_ep=ep_size > 1,
+    )
+    w13 = torch.randn(num_local, 2 * inter, hidden, device=DEVICE_TYPE) / hidden**0.5
+    w2 = torch.randn(num_local, hidden, inter, device=DEVICE_TYPE) / inter**0.5
+    x = torch.randn(num_tokens, hidden, dtype=torch.bfloat16, device=DEVICE_TYPE)
+    scores = torch.rand(num_tokens, num_experts, device=DEVICE_TYPE)
+    topk_weights, topk_ids = torch.topk(scores, top_k)
+    topk_ids = topk_ids.to(torch.int32)
+    if ep_size > 1:
+        # EP routing marks dropped routes with -1.
+        topk_ids[0, -1] = -1
+    row_maps = []
+
+    def reduce_routes(unfinalized, output):
+        idx = unfinalized.expanded_idx_to_permuted_idx
+        row_maps.append(idx)
+        rows = unfinalized.gemm2_permuted[idx.clamp(min=0).long()].float()
+        # Unreferenced rows are never written and may hold NaN.
+        rows = torch.where((idx >= 0).unsqueeze(-1), rows, 0.0)
+        output.copy_((rows * unfinalized.expert_weights.unsqueeze(-1)).sum(dim=1))
+
+    def run(hook) -> torch.Tensor:
+        experts = XPUExperts(moe_config, FUSED_MOE_UNQUANTIZED_CONFIG)
+        experts.post_gemm2_hook = hook
+        # XpuFusedMoe relayouts the weights it binds in place.
+        w1_, w2_ = w13.bfloat16(), w2.bfloat16()
+        experts.initialize_weights(w1_, w2_, top_k, MoEActivation.SILU, None)
+        experts.fused_moe_impl.prepack_weights()
+        output = torch.empty_like(x)
+        experts.apply(
+            output=output,
+            hidden_states=x,
+            w1=w1_,
+            w2=w2_,
+            topk_weights=topk_weights,
+            topk_ids=topk_ids,
+            activation=MoEActivation.SILU,
+            global_num_experts=num_experts,
+            expert_map=None,
+            a1q_scale=None,
+            a2_scale=None,
+            workspace13=torch.empty(0),
+            workspace2=torch.empty(0),
+            expert_tokens_meta=None,
+            apply_router_weight_on_input=False,
+        )
+        return output
+
+    expected = run(None)
+    actual = run(reduce_routes)
+
+    is_local = (topk_ids >= ep_rank * num_local) & (
+        topk_ids < (ep_rank + 1) * num_local
+    )
+    assert len(row_maps) == 1 and torch.equal(row_maps[0] >= 0, is_local)
+    torch.testing.assert_close(actual, expected)
 
 
 @pytest.mark.parametrize("ep_size", [1, 2])

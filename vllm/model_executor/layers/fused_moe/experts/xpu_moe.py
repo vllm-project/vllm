@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import inspect
 from collections.abc import Callable
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import torch
 
@@ -17,6 +18,7 @@ from vllm.model_executor.layers.fused_moe.experts.lora_context import MoELoRACon
 from vllm.model_executor.layers.fused_moe.experts.lora_experts_mixin import (
     LoRAExpertsMixin,
 )
+from vllm.model_executor.layers.fused_moe.moe_output import UnfinalizedMoEOutput
 from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import (
     TopKWeightAndReduceNoOP,
 )
@@ -71,6 +73,15 @@ class XPUExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
     @property
     def expects_unquantized_inputs(self) -> bool:
         return self._expects_unquantized_inputs
+
+    @property
+    def supports_post_gemm2_hook(self) -> bool:
+        """Whether ``post_gemm2_hook`` can replace the kernel's top-k reduction.
+
+        Requires ``XpuFusedMoe.apply(..., finalize=False)`` from vllm-xpu-kernels,
+        which returns the unweighted GEMM2 rows and their row map.
+        """
+        return "finalize" in inspect.signature(XpuFusedMoe.apply).parameters
 
     @staticmethod
     def activation_format() -> mk.FusedMoEActivationFormat:
@@ -226,7 +237,24 @@ class XPUExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
             # expert not owned by this rank so they are skipped.
             sentinel = global_num_experts - 1 if self.moe_config.ep_rank == 0 else 0
             topk_ids = torch.where(topk_ids < 0, sentinel, topk_ids)
-        self._apply_experts(
+        if not self._uses_post_gemm2_hook(topk_ids.size(0)):
+            self._apply_experts(
+                output,
+                hidden_states,
+                w1,
+                w2,
+                topk_weights,
+                topk_ids,
+                expert_map,
+                a1q_scale,
+            )
+            return
+        if apply_router_weight_on_input:
+            raise NotImplementedError(
+                "post_gemm2_hook needs unweighted GEMM2 rows; it does not support "
+                "router weights on the input."
+            )
+        unfinalized = self._apply_experts(
             output,
             hidden_states,
             w1,
@@ -235,6 +263,15 @@ class XPUExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
             topk_ids,
             expert_map,
             a1q_scale,
+            finalize=False,
+        )
+        self._run_post_gemm2_hook(
+            UnfinalizedMoEOutput(
+                gemm2_permuted=unfinalized.gemm2_output,
+                expert_weights=topk_weights,
+                expanded_idx_to_permuted_idx=unfinalized.row_map,
+            ),
+            output,
         )
 
     def _apply_experts(
@@ -247,9 +284,12 @@ class XPUExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
         topk_ids: torch.Tensor,
         expert_map: torch.Tensor | None,
         a1q_scale: torch.Tensor | None,
-    ) -> None:
+        finalize: bool = True,
+    ) -> Any:
+        """Run the fused MoE; with ``finalize=False``, return its unreduced
+        GEMM2 rows and row map instead of writing ``output``."""
         assert self.fused_moe_impl is not None
-        hooks = {}
+        hooks: dict[str, Any] = {}
         if self._lora_context is not None:
             hooks = self._lora_hooks(
                 self._lora_context,
@@ -258,7 +298,9 @@ class XPUExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
                 topk_ids,
                 expert_map,
             )
-        self.fused_moe_impl.apply(
+        if not finalize:
+            hooks["finalize"] = False
+        return self.fused_moe_impl.apply(
             output=output,
             hidden_states=hidden_states,
             topk_weights=topk_weights,
