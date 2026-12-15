@@ -59,6 +59,8 @@ def _kv_connector_enabled() -> bool:
 class RocmAiterUnifiedAttentionMetadataBuilder(RocmAttentionMetadataBuilder):
     # Step-dependent fields reference persistent input buffers directly.
     supports_draft_decode_metadata_update = True
+    # The unified_attention warmup compiles for the served block-table width.
+    requires_block_table_width = True
 
     def __init__(
         self,
@@ -66,9 +68,10 @@ class RocmAiterUnifiedAttentionMetadataBuilder(RocmAttentionMetadataBuilder):
         layer_names: list[str],
         vllm_config: VllmConfig,
         device: torch.device,
+        block_table_width: int | None = None,
     ):
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
-        if not vllm_config.kernel_config.enable_jit_warmup:
+        if block_table_width is None or not vllm_config.kernel_config.enable_jit_warmup:
             return
         layers = get_layers_from_vllm_config(vllm_config, Attention, layer_names)
         for layer in layers.values():
@@ -78,7 +81,10 @@ class RocmAiterUnifiedAttentionMetadataBuilder(RocmAttentionMetadataBuilder):
                 and layer.impl.kv_sharing_target_layer_name is None
             ):
                 AITER_UNIFIED_ATTENTION_WARMUP.register_warmup(
-                    layer=layer, vllm_config=vllm_config, prefills=True
+                    layer=layer,
+                    vllm_config=vllm_config,
+                    prefills=True,
+                    block_table_width=block_table_width,
                 )
 
     def update_draft_decode_metadata(self, _metadata: RocmAttentionMetadata) -> None:

@@ -604,6 +604,8 @@ class AiterFlashAttentionMetadataBuilder(
     _cudagraph_support = AttentionCGSupport.UNIFORM_BATCH
 
     asm_kv_scale_tables: ClassVar[AsmKvScaleTables] = AsmKvScaleTables()
+    # The unified_attention warmup compiles for the served block-table width.
+    requires_block_table_width = True
 
     def __init__(
         self,
@@ -611,6 +613,7 @@ class AiterFlashAttentionMetadataBuilder(
         layer_names: list[str],
         vllm_config: VllmConfig,
         device: torch.device,
+        block_table_width: int | None = None,
     ):
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
 
@@ -651,14 +654,21 @@ class AiterFlashAttentionMetadataBuilder(
             windowed.append(layer.impl.sliding_window[0] != -1)
             if vllm_config.kernel_config.enable_jit_warmup:
                 # Decodes that forward() sends to unified_attention.
-                if not rocm_aiter_ops.is_shuffle_kv_cache_enabled() and (
-                    layer.impl.sliding_window[0] != -1
-                    or layer.impl.sinks is not None
-                    or layer.impl.head_size < 64
-                    or max_decode_query_len(vllm_config) > 1
+                if (
+                    block_table_width is not None
+                    and not rocm_aiter_ops.is_shuffle_kv_cache_enabled()
+                    and (
+                        layer.impl.sliding_window[0] != -1
+                        or layer.impl.sinks is not None
+                        or layer.impl.head_size < 64
+                        or max_decode_query_len(vllm_config) > 1
+                    )
                 ):
                     AITER_UNIFIED_ATTENTION_WARMUP.register_warmup(
-                        layer=layer, vllm_config=vllm_config, prefills=False
+                        layer=layer,
+                        vllm_config=vllm_config,
+                        prefills=False,
+                        block_table_width=block_table_width,
                     )
                 _AITER_FA_EXTEND_KERNEL.register_warmup(
                     dtype=self.model_config.dtype,

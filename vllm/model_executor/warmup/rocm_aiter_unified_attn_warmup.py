@@ -10,34 +10,46 @@ they serve with. The warmup makes that call over the batches the scheduler can
 build. Launches only compile, so no batch reads the cache.
 """
 
+import weakref
 from collections.abc import Generator, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from contextvars import ContextVar
+from dataclasses import dataclass, field
 
 import torch
 
 from vllm.config import VllmConfig
 from vllm.model_executor.warmup.jit_warmup import VllmJitKernel
 from vllm.platforms import current_platform
-from vllm.utils.math_utils import cdiv
 from vllm.v1.attention.backend import max_decode_query_len
+
+# Set only on the thread that is running a warmup sweep.
+_COMPILE_ONLY: ContextVar[bool] = ContextVar("aiter_ua_compile_only", default=False)
 
 
 @contextmanager
 def _compile_only() -> Generator[None]:
-    """Make Triton and Gluon launches compile without running."""
+    """Make this thread's Triton and Gluon launches compile without running.
+
+    `JITFunction.run` is wrapped for the duration of the sweep, but the wrapper
+    changes only calls made while `_COMPILE_ONLY` is set, which is only in the
+    sweeping thread. Launches from other threads go through unchanged.
+    """
     from triton.runtime.jit import JITFunction
 
     run = JITFunction.run
 
-    def compile_only(self, *args, **kwargs):
-        kwargs["warmup"] = True
+    def run_or_compile(self, *args, **kwargs):
+        if _COMPILE_ONLY.get():
+            kwargs["warmup"] = True
         return run(self, *args, **kwargs)
 
-    JITFunction.run = compile_only
+    JITFunction.run = run_or_compile
+    token = _COMPILE_ONLY.set(True)
     try:
         yield
     finally:
+        _COMPILE_ONLY.reset(token)
         JITFunction.run = run
 
 
@@ -53,7 +65,8 @@ def _lengths(lo: int, hi: int) -> list[int]:
 
 def _powers_of_two(lo: int, hi: int) -> list[int]:
     """Powers of two in [lo, hi], and hi."""
-    return sorted({hi} | {1 << j for j in range(hi.bit_length()) if lo <= 1 << j})
+    sizes = {hi} | {1 << j for j in range(hi.bit_length())}
+    return sorted(n for n in sizes if lo <= n <= hi)
 
 
 def warmup_batches(
@@ -61,19 +74,22 @@ def warmup_batches(
     max_num_seqs: int,
     max_model_len: int,
     max_num_batched_tokens: int,
+    prefills: bool,
 ) -> Iterator[tuple[int, int, int, int]]:
     """Yield (requests, first query length, other query length, context).
 
-    Decode batches, plus one prefill chunk with decodes if there is a token
-    budget. Every request count is used: it sets the KV split.
+    Decode batches, plus one prefill chunk with decodes if `prefills`. Every
+    request count is used: it sets the KV split. No batch has more than
+    `max_num_batched_tokens` query tokens, the most the scheduler issues.
     """
     contexts = _lengths(1, max_model_len)
     for query_len in decode_query_lens:
-        for num_seqs in range(1, max_num_seqs + 1):
+        max_seqs = min(max_num_seqs, max_num_batched_tokens // query_len)
+        for num_seqs in range(1, max_seqs + 1):
             for context in contexts:
                 if context >= query_len:
                     yield num_seqs, query_len, query_len, context
-    if max_num_batched_tokens == 0:
+    if not prefills:
         return
     decode_len = max(decode_query_lens)
     chunk_contexts = _powers_of_two(1, max_model_len)
@@ -99,6 +115,7 @@ class AiterUnifiedAttentionKernel(VllmJitKernel["AiterUnifiedAttentionKernel.Key
         num_heads: int
         num_kv_heads: int
         head_size: int
+        head_size_v: int
         sliding_window: tuple[int, int]
         has_sinks: bool
         has_alibi: bool
@@ -108,15 +125,17 @@ class AiterUnifiedAttentionKernel(VllmJitKernel["AiterUnifiedAttentionKernel.Key
         v_strides: tuple[int, ...]
         cache_ptr_range: int
         decode_query_lens: tuple[int, ...]
+        prefills: bool
         max_num_seqs: int
         max_model_len: int
         max_num_batched_tokens: int
         block_table_width: int
-
-    def __init__(self) -> None:
-        super().__init__()
-        # Tensors stay out of the hashable key.
-        self._inputs: dict = {}
+        # The layer whose cache this key compiles against. It is not part of
+        # the key and is held weakly, so neither a key kept by the kernel nor
+        # a later warmup with an equal key keeps a layer's KV cache alive.
+        layer_ref: "weakref.ref[torch.nn.Module]" = field(
+            compare=False, repr=False, kw_only=True
+        )
 
     def get_warmup_keys(  # type: ignore[override]
         self,
@@ -124,8 +143,13 @@ class AiterUnifiedAttentionKernel(VllmJitKernel["AiterUnifiedAttentionKernel.Key
         layer: torch.nn.Module,
         vllm_config: VllmConfig,
         prefills: bool,
+        block_table_width: int,
     ) -> list[Key]:
-        """Key for `layer`; `prefills` adds the prefill-chunk batches."""
+        """Key for `layer`; `prefills` adds the prefill-chunk batches.
+
+        `block_table_width` is the width of the block table the runner serves
+        with, which AITER passes to Triton as a stride.
+        """
         from vllm.model_executor.warmup.jit_warmup_triton_helper import (
             triton_ptr_range,
         )
@@ -137,7 +161,6 @@ class AiterUnifiedAttentionKernel(VllmJitKernel["AiterUnifiedAttentionKernel.Key
         model_dtype = vllm_config.model_config.dtype
         max_query_len = max_decode_query_len(vllm_config)
         scheduler_config = vllm_config.scheduler_config
-        max_model_len = vllm_config.model_config.max_model_len
         key = self.Key(
             impl=type(impl).__qualname__,
             q_dtype=(
@@ -151,6 +174,7 @@ class AiterUnifiedAttentionKernel(VllmJitKernel["AiterUnifiedAttentionKernel.Key
             num_heads=impl.num_heads,
             num_kv_heads=impl.num_kv_heads,
             head_size=impl.head_size,
+            head_size_v=layer.head_size_v,
             sliding_window=tuple(impl.sliding_window),
             has_sinks=impl.sinks is not None,
             has_alibi=impl.alibi_slopes is not None,
@@ -163,53 +187,65 @@ class AiterUnifiedAttentionKernel(VllmJitKernel["AiterUnifiedAttentionKernel.Key
             decode_query_lens=tuple(
                 sorted({1, max(1, max_query_len - 1), max_query_len})
             ),
+            prefills=prefills,
             max_num_seqs=scheduler_config.max_num_seqs,
-            max_model_len=max_model_len,
-            max_num_batched_tokens=(
-                scheduler_config.max_num_batched_tokens if prefills else 0
-            ),
-            block_table_width=cdiv(max_model_len, key_cache.shape[1]),
+            max_model_len=vllm_config.model_config.max_model_len,
+            max_num_batched_tokens=scheduler_config.max_num_batched_tokens,
+            block_table_width=block_table_width,
+            layer_ref=weakref.ref(layer),
         )
-        self._inputs.setdefault(key, (layer, key_cache, value_cache))
         return [key]
 
     def compile(self, compile_key: Key) -> None:
         key = compile_key
-        layer, key_cache, value_cache = self._inputs[key]
+        layer = key.layer_ref()
+        if layer is None or layer.kv_cache.numel() == 0:
+            return
+        key_cache, value_cache = layer.impl.attention_kv_views(layer.kv_cache)
         batches = list(
             warmup_batches(
                 key.decode_query_lens,
                 key.max_num_seqs,
                 key.max_model_len,
                 key.max_num_batched_tokens,
+                key.prefills,
             )
         )
+        if not batches:
+            return
         max_tokens = max(
             first + (num_seqs - 1) * rest for num_seqs, first, rest, _ in batches
         )
         device = key_cache.device
-        shape = (max_tokens, key.num_heads, key.head_size)
-        query = torch.empty(shape, dtype=key.q_dtype, device=device)
-        output = torch.empty(shape, dtype=key.out_dtype, device=device)
+        query = torch.empty(
+            (max_tokens, key.num_heads, key.head_size),
+            dtype=key.q_dtype,
+            device=device,
+        )
+        output = torch.empty(
+            (max_tokens, key.num_heads, key.head_size_v),
+            dtype=key.out_dtype,
+            device=device,
+        )
+        # Launches only compile, so nothing reads these values. The kernel is
+        # specialized on their pointers and dtype, not on their contents.
+        cu_seqlens_q = torch.zeros(
+            key.max_num_seqs + 1, dtype=torch.int32, device=device
+        )
         seq_lens = torch.ones(key.max_num_seqs, dtype=torch.int32, device=device)
         block_table = torch.zeros(
             key.max_num_seqs, key.block_table_width, dtype=torch.int32, device=device
         )
-        steps = torch.arange(key.max_num_seqs + 1, dtype=torch.int32, device=device)
         with _compile_only():
             for num_seqs, first, rest, max_seqlen_k in batches:
                 num_tokens = first + (num_seqs - 1) * rest
-                # [0, first, first + rest, ...]
-                cu_seqlens_q = (steps[: num_seqs + 1] * rest + (first - rest)).clamp_(
-                    min=0
-                )
                 layer.impl.causal_attention(
                     layer,
                     query[:num_tokens],
                     key_cache,
                     value_cache,
                     output[:num_tokens],
-                    cu_seqlens_q,
+                    cu_seqlens_q[: num_seqs + 1],
                     first,
                     seq_lens[:num_seqs],
                     max_seqlen_k,
