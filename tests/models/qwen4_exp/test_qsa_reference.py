@@ -265,6 +265,7 @@ def test_qsa_mtp_index_share_updates_cache_but_skips_selection(
         use_fused_qsa_prepare=True,
         kv_cache=torch.empty(0, 1, 1, 2),
         kv_cache_dtype="auto",
+        impl=SimpleNamespace(is_nvfp4=False),
         q_norm=SimpleNamespace(weight=torch.ones(1), variance_epsilon=1e-6),
         k_norm=SimpleNamespace(weight=torch.ones(1)),
         _k_scale_float=1.0,
