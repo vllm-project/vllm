@@ -28,6 +28,7 @@ from tests.v1.kv_connector.unit.offloading_connector.utils import make_kv_cache_
 from vllm import envs
 from vllm.config import KVTransferConfig, set_current_vllm_config
 from vllm.distributed.kv_transfer.kv_connector.utils import (
+    TransferTopology,
     kv_connector_may_load_foreign_kv,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake import (
@@ -4230,8 +4231,16 @@ async def test_send_kv_to_decode_releases_sending_on_transfer_error():
     worker.opaque_packed_storages = set()
     worker._expired_transfer_ids = {}
     worker.finished_sending_reqs = set()
-    worker.transfer_topo = MagicMock()
-    worker.transfer_topo.handshake_target_ranks.return_value = [0]
+    worker.transfer_topo = TransferTopology(
+        tp_rank=worker.tp_rank,
+        tp_size=worker.tp_size,
+        block_size=16,
+        engine_id="local",
+        is_mla=worker.use_mla,
+        is_mamba=False,
+        total_num_kv_heads=1,
+        attn_backends=[],
+    )
     worker._producer_cache_is_replicated = lambda: False
     worker._prepare_transfer_regions = lambda _meta: ([], [], None)
     worker._build_transfer_params = AsyncMock(
