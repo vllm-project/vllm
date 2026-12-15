@@ -25,12 +25,6 @@ from vllm.model_executor.layers.quantization.base_config import (
     QuantizeMethodBase,
 )
 from vllm.model_executor.model_loader.reload import record_metadata_for_reloading
-from vllm.model_executor.model_loader.weight_cache.protocol import (
-    check_ipc_quant_support,
-)
-from vllm.model_executor.model_loader.weight_cache.utils import (
-    is_draft_model_cacheable,
-)
 from vllm.model_executor.model_loader.weight_tying import maybe_retie_word_embeddings
 from vllm.model_executor.model_loader.weight_utils import finalize_model_weights
 from vllm.model_executor.models.interfaces import SupportsQuant
@@ -38,11 +32,13 @@ from vllm.model_executor.utils import (
     is_weights_pre_processed,
     weights_already_processed,
 )
+from vllm.platforms import current_platform
+from vllm.preload.protocol import check_ipc_quant_support
+from vllm.preload.utils import is_draft_model_cacheable
 from vllm.tracing import instrument
-from vllm.utils.mem_utils import release_device_memory_under_pressure
+from vllm.utils.mem_utils import format_gib, release_device_memory_under_pressure
 from vllm.utils.platform_utils import is_pin_memory_available
 from vllm.utils.torch_utils import (
-    get_accelerator_view_from_cpu_tensor,
     set_default_torch_dtype,
 )
 
@@ -58,7 +54,10 @@ def get_draft_load_config(vllm_config: VllmConfig) -> LoadConfig:
     ):
         return speculative_config.draft_load_config
     load_config = vllm_config.load_config
-    if load_config is not None and load_config.load_format != "ipc_cache":
+    if load_config is None or load_config.load_format not in (
+        "ipc_cache",
+        "model_share",
+    ):
         return load_config
     kwargs = (
         # Route the draft to the daemon's draft group.
@@ -68,7 +67,8 @@ def get_draft_load_config(vllm_config: VllmConfig) -> LoadConfig:
                 "is_draft": True,
             }
         }
-        if is_draft_model_cacheable(speculative_config)
+        if load_config.load_format == "ipc_cache"
+        and is_draft_model_cacheable(speculative_config)
         # No daemon draft group for this method; load from disk instead of
         # hitting the target daemon with a mismatching fingerprint.
         else {"load_format": "auto", "model_loader_extra_config": {}}
@@ -93,6 +93,7 @@ def initialize_model(
     from vllm.model_executor.models.expert_substitution import (
         as_expert_substitution_model,
     )
+    from vllm.model_executor.models.utils import build_target_embed_for_drafter
 
     model_class = as_expert_substitution_model(model_class, model_config)
 
@@ -105,6 +106,8 @@ def initialize_model(
         # new-style model class
         with set_current_vllm_config(vllm_config, check_compile=True, prefix=prefix):
             model = model_class(vllm_config=vllm_config, prefix=prefix)
+            build_target_embed_for_drafter(model, vllm_config, prefix)
+            maybe_offload_embeddings(model, prefix)
             record_metadata_for_reloading(model)
             return model
 
@@ -137,9 +140,76 @@ def initialize_model(
         kwargs["scheduler_config"] = vllm_config.scheduler_config
     with set_current_vllm_config(vllm_config, check_compile=True, prefix=prefix):
         model = model_class(**kwargs)
+        maybe_offload_embeddings(model, prefix)
         record_metadata_for_reloading(model)
 
     return model
+
+
+def maybe_offload_embeddings(model: nn.Module, prefix: str) -> None:
+    """Offload the input embeddings `cpu_offload_params` selects through UVA.
+
+    Models build their embeddings directly, so `make_layers` never routes them
+    through the offloader. Output heads are never offloaded; a selected table
+    a registered head also reads (tied embeddings) is offloaded with a warning.
+    """
+    from vllm.model_executor.layers.vocab_parallel_embedding import (
+        ParallelLMHead,
+        VocabParallelEmbedding,
+    )
+    from vllm.model_executor.offloader import UVAOffloader, get_offloader
+
+    offloader = get_offloader()
+    # The non-UVA fallback only onloads inside the module's own forward, which
+    # a tied head bypasses.
+    if not (
+        isinstance(offloader, UVAOffloader)
+        and offloader.uva_offloading
+        and offloader.cpu_offload_params
+    ):
+        return
+
+    def is_head(name: str, module: nn.Module) -> bool:
+        return (
+            isinstance(module, ParallelLMHead) or name.rpartition(".")[2] == "lm_head"
+        )
+
+    # Keep aliases: some models assign `lm_head = embed_tokens`.
+    modules = list(model.named_modules(prefix=prefix, remove_duplicate=False))
+    head_params = {p for n, m in modules if is_head(n, m) for p in m.parameters()}
+    for name, module in modules:
+        if not isinstance(module, VocabParallelEmbedding) or is_head(name, module):
+            continue
+        params = [
+            p
+            for n, p in module.named_parameters()
+            if offloader.targets(f"{name}.{n}")
+            and p.device.type not in ("cpu", "meta")
+            and not getattr(p, "_vllm_is_uva_offloaded", False)
+        ]
+        if not params:
+            continue
+        size = sum(p.nbytes for p in params)
+        remaining = offloader.cpu_offload_max_bytes - offloader.cpu_offload_bytes
+        if size > remaining:
+            # A table can be several GiB: never overshoot the budget with it.
+            logger.warning(
+                "Not offloading %s (%s): %s left in the CPU offload budget.",
+                name,
+                format_gib(size),
+                format_gib(max(remaining, 0)),
+            )
+            continue
+        offloader.wrap_modules((m for m in [module]), prefix=name)
+        if any(
+            p in head_params and getattr(p, "_vllm_is_uva_offloaded", False)
+            for p in params
+        ):
+            logger.warning(
+                "Offloaded %s is shared with the output head, which now reads "
+                "it from CPU memory on every decode step.",
+                name,
+            )
 
 
 def process_weights_after_loading(
@@ -167,7 +237,8 @@ def process_weights_after_loading(
     if direct_reload_enabled():
         record_checkpoint_layout(model)  # cold start only; reloads reuse it
 
-    for name, module in model.__dict__.get("_ckpt_modules") or model.named_modules():
+    ckpt_modules = model.__dict__.get("_ckpt_modules")
+    for name, module in ckpt_modules.items() if ckpt_modules else model.named_modules():
         quant_method = getattr(module, "quant_method", None)
         if isinstance(quant_method, QuantizeMethodBase):
             if (
@@ -259,7 +330,7 @@ def device_loading_context(module: torch.nn.Module, target_device: torch.device 
                 cpu_data = torch.empty_like(
                     p.data, device="cpu", pin_memory=use_pin_memory
                 ).copy_(p.data)
-                p.data = get_accelerator_view_from_cpu_tensor(cpu_data)
+                p.data = current_platform.get_accelerator_view_from_cpu_tensor(cpu_data)
                 p._vllm_is_uva_offloaded = True
 
 
