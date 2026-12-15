@@ -1448,12 +1448,12 @@ class AsyncLLM(EngineClient):
         request: ExternalElasticEPResizeRequest,
     ) -> ExternalElasticEPSubmission:
         """Accept this client's participation without waiting for the collective."""
-        _, receipt, _ = self._start_elastic_ep_submission(request)
+        _, receipt = self._start_elastic_ep_submission(request)
         return await asyncio.wait_for(asyncio.shield(receipt), timeout=5)
 
     def _start_elastic_ep_submission(
         self, request: ExternalElasticEPResizeRequest
-    ) -> tuple[asyncio.Task[None], asyncio.Future[ExternalElasticEPSubmission], bool]:
+    ) -> tuple[asyncio.Task[None], asyncio.Future[ExternalElasticEPSubmission]]:
         parallel = self.vllm_config.parallel_config
         if not (parallel.enable_elastic_ep and parallel.data_parallel_external_lb):
             raise ValueError("Correlated resize requires external Elastic EP.")
@@ -1464,7 +1464,7 @@ class AsyncLLM(EngineClient):
                     "Another local resize request is unresolved."
                 )
             assert self._elastic_ep_receipt is not None
-            return task, self._elastic_ep_receipt, True
+            return task, self._elastic_ep_receipt
         receipt = asyncio.get_running_loop().create_future()
         receipt.add_done_callback(self._consume_receipt_exception)
         task = asyncio.create_task(
@@ -1475,7 +1475,7 @@ class AsyncLLM(EngineClient):
         self._elastic_ep_receipt = receipt
         self._elastic_ep_submission_request = request
         self._elastic_ep_submission_task = task
-        return task, receipt, False
+        return task, receipt
 
     @staticmethod
     def _consume_receipt_exception(
@@ -1502,17 +1502,6 @@ class AsyncLLM(EngineClient):
                 receipt = await self.engine_core.accept_external_elastic_ep_request(
                     request
                 )
-                if (
-                    not receipt.started
-                    and not receipt.finished
-                    and self.vllm_config.parallel_config.data_parallel_size
-                    == request.new_data_parallel_size
-                ):
-                    receipt = (
-                        await self.engine_core.record_external_elastic_ep_participation(
-                            request.operation_id, finished=True
-                        )
-                    )
                 acknowledgment.set_result(receipt)
                 if receipt.started or receipt.finished:
                     return
@@ -1557,16 +1546,11 @@ class AsyncLLM(EngineClient):
                 new_data_parallel_size=new_data_parallel_size,
                 drain_timeout=drain_timeout,
             )
-            task, acknowledgment, replaying = self._start_elastic_ep_submission(request)
+            task, acknowledgment = self._start_elastic_ep_submission(request)
             receipt = await asyncio.shield(acknowledgment)
             if receipt.finished and not receipt.started and receipt.error is None:
                 return None
-            if not receipt.finished:
-                if replaying:
-                    status = await self.get_external_elastic_ep_status()
-                    if status is not None and status.operation_id == operation_id:
-                        return status
-                await asyncio.shield(task)
+            await asyncio.shield(task)
             status = await self.get_external_elastic_ep_status()
             if status is None or status.operation_id != operation_id:
                 raise ExternalElasticEPScaleConflict(

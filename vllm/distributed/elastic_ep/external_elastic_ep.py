@@ -495,9 +495,6 @@ class ExternalElasticEPScaleCoordinator:
                 reconfig_store, epoch, lambda _: status
             )
             failure = failure or mirrored.error
-            if failure is None and not status.terminal:
-                # A peer may have recorded failure on the control store only.
-                failure = self._get_error(control_store, epoch)
         if failure is not None and phase != ExternalElasticEPScalePhase.FAILED:
             raise RuntimeError(failure)
 
@@ -545,7 +542,10 @@ class ExternalElasticEPScaleCoordinator:
         maximum = parallel.elastic_ep_max_dp_size
         if not 0 < request.new_data_parallel_size <= maximum:
             raise ValueError(f"Data parallel size must be within [1, {maximum}].")
-        if request.new_data_parallel_size != status.effective_data_parallel_size:
+        same_size = (
+            request.new_data_parallel_size == status.effective_data_parallel_size
+        )
+        if not same_size:
             self._calculate_num_redundant_experts(
                 status.effective_data_parallel_size, request.new_data_parallel_size
             )
@@ -561,6 +561,7 @@ class ExternalElasticEPScaleCoordinator:
             request=request,
             first_rank=parallel.data_parallel_rank,
             local_size=parallel.data_parallel_size_local,
+            finished=same_size,
         )
         return self._submission
 

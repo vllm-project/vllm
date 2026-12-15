@@ -317,9 +317,7 @@ def test_external_elastic_ep_status_is_atomic_during_completion(
     assert after.topology_token != racing.topology_token
 
 
-@pytest.mark.parametrize(
-    "failure_window", ["control_update", "mirror_update", "control_only"]
-)
+@pytest.mark.parametrize("failure_window", ["control_update", "mirror_update"])
 def test_external_elastic_ep_failure_wins_over_a_racing_commit(
     external_eep_coordinator, failure_window
 ):
@@ -336,7 +334,7 @@ def test_external_elastic_ep_failure_wins_over_a_racing_commit(
                 self.fail = False
                 coordinator._publish_phase(
                     control_store,
-                    None if failure_window == "control_only" else reconfig_store,
+                    reconfig_store,
                     "epoch-1",
                     ExternalElasticEPScalePhase.FAILED,
                     error="rank failed",
@@ -360,8 +358,7 @@ def test_external_elastic_ep_failure_wins_over_a_racing_commit(
     with pytest.raises(RuntimeError, match="rank failed"):
         coordinator._publish_phase(control_store, reconfig_store, "epoch-1", phase)
 
-    if failure_window != "control_only":
-        assert control_store.get(status_key) == reconfig_store.get(status_key)
+    assert control_store.get(status_key) == reconfig_store.get(status_key)
     status = coordinator._read_shared_status(control_store)
     assert status is not None
     assert status.phase == ExternalElasticEPScalePhase.FAILED
@@ -389,6 +386,25 @@ def test_external_elastic_ep_rejects_token_from_replaced_instance(
         replacement.accept_request(request)
 
     assert replacement.get_status().local_submission is None
+
+
+def test_external_elastic_ep_accepts_same_size_as_finished(
+    external_eep_coordinator, monkeypatch
+):
+    coordinator = external_eep_coordinator()
+    store = DictStore({})
+    monkeypatch.setattr(
+        "vllm.distributed.utils.get_cached_tcp_store_client", lambda *_: store
+    )
+    request = ExternalElasticEPResizeRequest(
+        operation_id="same-size",
+        base_topology_token=coordinator.get_status().topology_token,
+        new_data_parallel_size=2,
+        drain_timeout=120,
+    )
+
+    receipt = coordinator.accept_request(request)
+    assert receipt.finished and not receipt.started and receipt.error is None
 
 
 @pytest.mark.parametrize(
@@ -877,10 +893,11 @@ def test_external_lb_elastic_ep_scale_up(
             assert observed["phase"] == "preparing"
             assert observed["topology_token"] != first_request["base_topology_token"]
             if not bounded_submission:
-                replay = _send_correlated_scale(rank_zero, first_request, blocking=True)
-                assert replay.status_code == 200, replay.text
-                assert replay.json()["operation_id"] == "grow"
-                assert replay.json()["phase"] == "preparing"
+                # A blocking retry stays pending until the joiner can participate.
+                with pytest.raises(requests.exceptions.ReadTimeout):
+                    _send_correlated_scale(
+                        rank_zero, first_request, blocking=True, timeout=5
+                    )
 
             for server in existing_servers:
                 payload = grow[server.url_root]

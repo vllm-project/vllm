@@ -225,7 +225,8 @@ client's `instance_id` for identifying the runtime.
 The token binds a new request to the observed runtime and topology. A restart
 behind the same Service URL or an intervening resize makes the old token stale.
 Retry the identical request with its original token and drain timeout. A
-blocking retry can return status for that operation after the token advances.
+blocking retry waits for local participation to finish, then reads status for
+that operation even if the token has advanced.
 Once a successor becomes current, a blocking retry for the earlier resize
 returns HTTP 409. A stale new request or changed parameters for the same operation
 ID also return HTTP 409. Reconcile each operation before submitting a successor.
