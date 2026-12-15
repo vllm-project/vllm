@@ -2372,11 +2372,12 @@ def _resolve_situv2_activation() -> str:
     """
     value = envs.VLLM_ROCM_USE_AITER_MOE_SITUV2.lower()
     if value == "auto" and current_platform.is_rocm():
-        from vllm.platforms.rocm import on_gfx942, on_gfx1250
+        from vllm.platforms.rocm import get_cdna_version
 
-        if on_gfx1250():
+        cdna = get_cdna_version()
+        if cdna == 5:
             return "a8w4"
-        if on_gfx942():
+        if cdna == 3:
             # gfx942 has no a4w4 SiTUv2 kernels, and AITER enables its a8w4
             # stage 1 on MI325X only (a8w4_gfx942_supported).
             if current_platform.get_device_name() == "AMD_Instinct_MI325X":
@@ -2708,9 +2709,9 @@ class rocm_aiter_ops:
         (oracle/mxfp4.py) and gate_mode (experts/rocm_aiter_moe.py) must both
         use this.
         """
-        from vllm.platforms.rocm import on_gfx942
+        from vllm.platforms.rocm import get_cdna_version
 
-        return cls._MOE_SITUV2 == "a8w4" and not on_gfx942()
+        return cls._MOE_SITUV2 == "a8w4" and get_cdna_version() != 3
 
     @classmethod
     @if_aiter_supported

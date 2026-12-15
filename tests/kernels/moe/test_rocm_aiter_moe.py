@@ -1472,7 +1472,7 @@ def test_aiter_fused_moe_mi350_mxfp4_w4a16_accuracy(activation, ref_activation):
     )
 
 
-@pytest.mark.skipif(not on_gfx942(), reason="gfx942 ROCm only")
+@pytest.mark.skipif(get_cdna_version() != 3, reason="gfx942 ROCm only")
 @pytest.mark.parametrize("num_tokens", [16, 1024])
 @pytest.mark.parametrize(("situv2", "max_rel_err"), [("a16w4", 0.02), ("a8w4", 0.06)])
 def test_aiter_fused_moe_mi325x_mxfp4_situ_accuracy(
