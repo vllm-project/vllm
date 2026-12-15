@@ -670,6 +670,9 @@ _EMBEDDING_EXAMPLE_MODELS = {
         "nvidia/llama-nemotron-embed-vl-1b-v2", trust_remote_code=True
     ),
     "LlavaNextForConditionalGeneration": _HfExamplesInfo("vllm/e5-v"),
+    "MistralContrastiveModel": _HfExamplesInfo(
+        "mistralai/Mistral-Multimodal-Embed-1B", dtype="bfloat16"
+    ),
     "Phi3VForCausalLM": _HfExamplesInfo(
         "TIGER-Lab/VLM2Vec-Full", trust_remote_code=True
     ),
