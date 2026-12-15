@@ -1024,7 +1024,7 @@ def test_wake_up_fails_requests_on_discarded_weights(steps, fails_on):
     resumes scheduling fails the queued requests with a retryable error, since
     they would run on the discarded weights. Wakes that leave a point to restore
     the weights first, and level-1 sleep, keep them."""
-    core = _pausable_engine_core_proc()
+    core, _ = _pausable_engine_core_proc()
     executor = object.__new__(UniProcExecutor)
     executor.sleeping_tags = set()
     executor.discarded_tags = set()
