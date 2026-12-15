@@ -15,7 +15,8 @@ pub use backend::{
     DefaultMaxTokens, DynTextBackend, GenerationConfigMode, SamplingHints, SamplingLimits,
     TextBackend,
 };
-pub use error::{Error, LogprobsError, Result, SamplingParamsError, TokenIdsError};
+pub use beam_search::{BeamSearchParams, PreparedBeamSearch, validate_beam_search_request};
+pub use error::{Error, ErrorKind, LogprobsError, Result, SamplingParamsError, TokenIdsError};
 use futures::Stream;
 pub use lower::{
     EffectiveSampling, PreparedTextRequest, lower_sampling_params, lower_text_request,
@@ -26,7 +27,7 @@ pub use output::{
     DecodedText, DecodedTextEvent, DecodedTokenLogprob, Finished, SampledDelta, TextDecodeOptions,
     TextOutputStreamExt, TokenAnchor, TokenAttribution,
 };
-pub use request::{Prompt, SamplingParams, TextRequest, normalize_top_k};
+pub use request::{Prompt, SamplingParams, TextRequest, normalize_top_k, validate_cache_salt};
 use trait_set::trait_set;
 use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputBackend;
 pub use vllm_llm::FinishReason;
@@ -35,6 +36,7 @@ use vllm_metrics::{METRICS, RenderRequestType};
 use vllm_tokenizer::DynTokenizer;
 
 pub mod backend;
+mod beam_search;
 mod error;
 mod lower;
 pub mod output;
@@ -207,6 +209,7 @@ pub struct TextLlm {
     /// The `model_name` label of the render metric: the frontend's primary
     /// served name, as for every other frontend metric.
     served_model_name: String,
+    beam_searches: beam_search::BeamSearches,
 }
 
 impl TextLlm {
@@ -227,6 +230,7 @@ impl TextLlm {
             llm,
             processor: TextRequestProcessor::new(backend, max_model_len),
             served_model_name,
+            beam_searches: Default::default(),
         }
     }
 
@@ -281,7 +285,7 @@ impl TextLlm {
     }
 
     /// Tokenizer vocabulary size (the number of tokens the tokenizer knows),
-    /// used to bound `allowed_token_ids` like the Python frontend `len(tokenizer)`.
+    /// like the Python frontend `len(tokenizer)`.
     pub fn tokenizer_vocab_size(&self) -> usize {
         self.processor.backend.tokenizer_vocab_size()
     }
@@ -369,6 +373,7 @@ impl TextLlm {
 
     /// Abort in-flight requests by their external (user-supplied) request ids.
     pub async fn abort(&self, external_ids: &[String]) -> Result<()> {
+        self.beam_searches.abort(external_ids);
         self.llm.abort(external_ids).await?;
         Ok(())
     }
@@ -478,10 +483,7 @@ mod tests {
         ]
         .map(|result| {
             let error = result.unwrap_err();
-            (
-                error.is_request_validation_error(),
-                error.to_report_string(),
-            )
+            (error.kind().is_invalid_request(), error.to_report_string())
         });
         expect_test::expect![[r#"
             [

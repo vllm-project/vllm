@@ -152,6 +152,7 @@ pub async fn download_speed_bench(config: SpeedBenchConfig) -> Result<String> {
 ///
 /// Filters out masked entries and optionally filters by category.
 /// Requires an output length override since SPEED-Bench has no reference outputs.
+/// With `use_token_ids`, requests also carry the prompt's token IDs (see below).
 pub fn load_speed_bench_dataset(
     tokenizer: &TokenizerKind,
     dataset_path: &str,
@@ -163,6 +164,7 @@ pub fn load_speed_bench_dataset(
     no_oversample: bool,
     disable_shuffle: bool,
     max_input_len: Option<usize>,
+    use_token_ids: bool,
 ) -> Result<Vec<SampleRequest>> {
     let content = std::fs::read_to_string(dataset_path).map_err(|e| {
         BenchError::Config(format!(
@@ -254,11 +256,22 @@ pub fn load_speed_bench_dataset(
             (Arc::from(prompt), prompt_len)
         };
 
+        // Encode with special tokens, as the server does for a text prompt, so the
+        // model input is the same with and without token IDs.
+        let prompt_token_ids = if use_token_ids {
+            let mut ids = tokenizer.encode(prompt, true)?;
+            ids.truncate(max_input_len.unwrap_or(usize::MAX));
+            Some(Arc::<[u32]>::from(ids))
+        } else {
+            None
+        };
+
         samples.push(SampleRequest {
             prompt: final_prompt,
-            prompt_len: final_len,
+            prompt_len: prompt_token_ids.as_ref().map_or(final_len, |ids| ids.len()),
             expected_output_len: output_len,
             request_id: Some(format!("{request_id_prefix}{idx}")),
+            prompt_token_ids,
             ..Default::default()
         });
         idx += 1;
@@ -307,4 +320,49 @@ pub fn load_speed_bench_dataset(
     tracing::info!(categories = %cat_str.join(", "), "computed SPEED-Bench category distribution");
 
     Ok(samples)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::str::FromStr;
+
+    use super::super::test_support::write_temp_jsonl;
+    use super::*;
+
+    const PROMPT: &str = "a process and a thread";
+
+    /// Word-level HF tokenizer that adds special tokens ([CLS] ... [SEP]).
+    fn special_tokens_tokenizer() -> TokenizerKind {
+        let json = serde_json::json!({
+            "version": "1.0",
+            "pre_tokenizer": {"type": "Whitespace"},
+            "post_processor": {"type": "BertProcessing", "cls": ["[CLS]", 0], "sep": ["[SEP]", 1]},
+            "model": {"type": "WordLevel", "unk_token": "[UNK]",
+                      "vocab": {"[CLS]": 0, "[SEP]": 1, "[UNK]": 2, "a": 3, "process": 4, "and": 5, "thread": 6}}
+        });
+        TokenizerKind::Local(Box::new(
+            tokenizers::Tokenizer::from_str(&json.to_string()).unwrap(),
+        ))
+    }
+
+    /// Token IDs are the text's encoding with special tokens, truncated to
+    /// max_input_len; prompt_len counts them.
+    #[test]
+    fn test_token_ids_match_server_encoding() {
+        let rows = serde_json::json!([{"turns": [PROMPT], "category": "c", "multiturn": false}]);
+        let path = write_temp_jsonl("speed-bench-token-ids", &rows.to_string());
+        let tokenizer = special_tokens_tokenizer();
+        let expected = tokenizer.encode(PROMPT, true).unwrap();
+        assert_eq!(expected, [0, 3, 4, 5, 3, 6, 1]);
+        for max_len in [None, Some(4)] {
+            let reqs = load_speed_bench_dataset(
+                &tokenizer, &path, 1, 8, 0, "sb-", None, true, true, max_len, true,
+            )
+            .unwrap();
+            let ids = reqs[0].prompt_token_ids.as_ref().unwrap();
+            let want = &expected[..max_len.unwrap_or(expected.len())];
+            assert_eq!(ids.as_ref(), want);
+            assert_eq!(reqs[0].prompt_len, want.len());
+        }
+    }
 }

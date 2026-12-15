@@ -23,6 +23,8 @@ vllm serve <model> --enable-scale-out
     - Render completion requests
 - [Chat Completions Render API](renderer.md) (`/v1/chat/completions/render`)
     - Render chat completions
+- [Messages Render API](renderer.md) (`/v1/messages/render`)
+    - Render an Anthropic Messages request
 - [Responses Render API](renderer.md) (`/v1/responses/render`)
     - Render a self-contained Responses request
 
@@ -155,6 +157,10 @@ exposes placeholder-metadata or `keep_on_cpu` fields (for example
 `mm_metadata` entry is a base64-encoded `MultiModalKwargsItem` containing
 only those fields, not encoder inputs such as `pixel_values`.
 
+The Python generate endpoint delegates validation of preprocessed features to
+the active model's multimodal processor before sending them to the engine.
+Forward the field layouts as returned by render.
+
 The arrays in `mm_hashes`, `mm_placeholders`, `kwargs_data`, and
 `mm_metadata` use the same per-modality item order. Downstream workers
 should split those fields:
@@ -162,7 +168,13 @@ should split those fields:
 - Encode requests keep `kwargs_data`.
 - Prefill requests may omit `kwargs_data` and send `mm_metadata` only when
   `ec_transfer_params` is also set, so embeddings are loaded by the EC
-  connector. Omitting `kwargs_data` without `ec_transfer_params` is rejected.
+  connector.
+- A separate decode worker can receive the same `token_ids` and
+  `mm_metadata` with the prefill response's
+  `kv_transfer_params` (`do_remote_prefill: true`) instead. The worker must
+  be a multimodal KV consumer. Do not forward EC parameters or media tensors
+  to it for this handoff. If remote KV does not cover an item and its encoder
+  input is missing, the request fails instead of attempting to encode metadata.
 - Legacy clients that ignore `mm_metadata` and keep sending `kwargs_data`
   continue to work.
 
@@ -250,8 +262,9 @@ sequenceDiagram
     P-->>Client: generated output
 ```
 
-`mm_metadata` is always set in this response, so `/inference/v1/generate`
-rejects it without `ec_transfer_params`.
+`mm_metadata` is always set in this response. Include the relevant EC or
+remote prefill transfer parameters when forwarding it to a worker, as
+described above.
 
 #### `"none"`
 
@@ -363,8 +376,20 @@ print(prefill_response["choices"][0]["token_ids"])
 ```
 
 Single-process clients can keep passing the full render response to
-`/inference/v1/generate` unchanged; `mm_metadata` is optional and ignored
-when `kwargs_data` is present.
+`/inference/v1/generate` unchanged. If both payloads contain the same field,
+`mm_metadata` supplies the effective value. For Qwen2-VL and Qwen2.5-VL images,
+the Python frontend rejects malformed decoded tensors or grid and placeholder
+mismatches with HTTP 400 before engine submission. Image grids must describe
+exactly one frame. Both frontends return HTTP 400 for a reserved `self` field
+in `kwargs_data` or `mm_metadata` for any model or modality.
+
+### Return the handoff from the encoder
+
+For tokenized prompts with unexpanded media markers, send `content_parts`
+and `return_prompt_features: true` to E's non-streaming Generate endpoint.
+Forward its `prompt_token_ids` as `token_ids`, layout-only `features`, and
+`ec_transfer_params` to P/PD.
+See [Token-level HTTP handoff](../../features/disagg_encoder.md#token-level-http-handoff).
 
 ### Payload shape
 
