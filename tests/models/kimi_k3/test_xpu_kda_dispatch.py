@@ -8,6 +8,7 @@ replaced by a fake whose entry points reject inputs the way
 anything), and Triton by a recorder. test_xpu_kda_ops.py runs the real ones.
 """
 
+import inspect
 import sys
 from types import SimpleNamespace
 
@@ -29,19 +30,22 @@ class KDAUnsupportedError(NotImplementedError):
         self.reason = reason
 
 
-def _reject_like_the_kernels(name, args, kwargs):
+def _bind(name, args, kwargs):
+    """Arguments by name, as the Triton signature (shared by both
+    implementations and the vLLM functions) binds them."""
+    bound = inspect.signature(getattr(kda, name)).bind(*args, **kwargs)
+    bound.apply_defaults()
+    return bound.arguments
+
+
+def _reject_like_the_kernels(name, bound):
     """The rejections of `vllm_xpu_kernels.kda_interface` exercised here."""
+    state = bound["initial_state"]
     if name == PACKED:
-        state = args[6]
         K, V = state.shape[-1], state.shape[-2]
     else:
-        state = args[8] if name == RECURRENT else kwargs["initial_state"]
-        K, V = args[0].shape[-1], args[2].shape[-1]
-    extra = set(kwargs) - {
-        "scale", "initial_state", "output_final_state", "lower_bound",
-        "use_qk_l2norm_in_kernel", "cu_seqlens", "out", "checkpoint_state",
-        "checkpoint_offsets", "num_accepted_tokens", "fuse_gate",
-    }  # fmt: skip
+        K, V = bound["q"].shape[-1], bound["v"].shape[-1]
+    extra = bound.get("kwargs")
     if extra:
         return f"unsupported arguments {sorted(extra)}"
     if K != V:
@@ -71,10 +75,11 @@ class Kernels:
 
     def _entry(self, name):
         def run(*args, **kwargs):
-            reason = _reject_like_the_kernels(name, args, kwargs)
+            bound = _bind(name, args, kwargs)
+            reason = _reject_like_the_kernels(name, bound)
             if reason is not None:
                 raise KDAUnsupportedError(name, reason)
-            self.calls.append(("sycl", name, args, kwargs))
+            self.calls.append(("sycl", name, bound))
             if self.error is not None:
                 raise self.error
             return "sycl"
@@ -94,7 +99,7 @@ def triton(monkeypatch, calls):
 
     def entry(name):
         def run(*args, **kwargs):
-            calls.append(("triton", name, args, kwargs))
+            calls.append(("triton", name, _bind(name, args, kwargs)))
             return "triton"
 
         return run
@@ -107,9 +112,18 @@ def triton(monkeypatch, calls):
     return state
 
 
+@pytest.fixture(autouse=True)
+def _fresh_probes():
+    for cached in (kda._sycl, kda._sycl_interface):
+        cached.cache_clear()
+    yield
+    for cached in (kda._sycl, kda._sycl_interface):
+        cached.cache_clear()
+
+
 def _install(monkeypatch, kernels):
-    kda._sycl_interface.cache_clear()
     monkeypatch.setattr(kda, "_sycl_interface", lambda: kernels)
+    kda._sycl.cache_clear()
 
 
 @pytest.fixture
@@ -157,11 +171,14 @@ def _inputs(name, K=8, V=8, lower_bound=None, strided_state=False, **extra):
 
 def _assert_forwarded(call, args, kwargs):
     """The callee got the caller's own objects, unchanged."""
-    _, _, got_args, got_kwargs = call
-    assert len(got_args) == len(args)
-    assert all(a is b for a, b in zip(got_args, args))
-    for key, value in kwargs.items():
-        assert got_kwargs[key] is value
+    _, name, got = call
+    expected = _bind(name, args, kwargs)
+    assert got.keys() == expected.keys()
+    for key, value in expected.items():
+        if key == "kwargs":
+            assert got[key] == value
+        else:
+            assert got[key] is value, key
 
 
 def _run(name, args, kwargs, backend=None):
@@ -405,4 +422,4 @@ def test_keyword_calls(kernels, calls, triton):
         ops = kda.get_kda_ops(backend)
         ops.fused_recurrent_kda_packed_decode(**dict(zip(names, args)), scale=0.5)
     assert [c[0] for c in calls] == ["sycl", "sycl", "triton"]
-    assert all(c[3]["scale"] == 0.5 for c in calls)
+    assert all(c[2]["scale"] == 0.5 for c in calls)
