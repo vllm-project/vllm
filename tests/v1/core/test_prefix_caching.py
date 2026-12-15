@@ -44,6 +44,7 @@ from vllm.multimodal.inputs import (
 )
 from vllm.sampling_params import SamplingParams
 from vllm.utils.hashing import sha256, sha256_cbor
+from vllm.utils.math_utils import cdiv
 from vllm.v1.core.block_pool import BlockHashToBlockMap, BlockPool
 from vllm.v1.core.kv_cache_coordinator import HybridKVCacheCoordinator
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager, Request
@@ -724,7 +725,7 @@ def allocate_external_prefix(
 @pytest.mark.parametrize("num_tokens", [1, 15, 16, 17, 31, 32, 33, 127])
 def test_nixl_hisparse_full_block_import_keeps_a_writable_tail(num_tokens):
     """Import every real token and restore the page used by last-token replay."""
-    from tests.v1.kv_connector.unit.utils import create_vllm_config
+    from tests.v1.kv_connector.unit.utils import create_request, create_vllm_config
     from vllm.distributed.kv_transfer.kv_connector.v1.nixl.pull_scheduler import (
         NixlPullConnectorScheduler,
     )
@@ -733,15 +734,18 @@ def test_nixl_hisparse_full_block_import_keeps_a_writable_tail(num_tokens):
     config = create_vllm_config(block_size=HISPARSE_BLOCK_SIZE)
     connector = NixlPullConnectorScheduler(config, "test", manager.kv_cache_config)
     connector.bind_kv_cache_manager(manager)
-    request = make_request(
-        "import", list(range(num_tokens)), HISPARSE_BLOCK_SIZE, sha256
+    num_blocks = cdiv(num_tokens, HISPARSE_BLOCK_SIZE)
+    request = create_request(
+        num_tokens=num_tokens,
+        block_size=HISPARSE_BLOCK_SIZE,
+        do_remote_prefill=True,
+        num_remote_blocks=num_blocks,
     )
-    request.kv_transfer_params = {"do_remote_prefill": True}
     count, is_async = connector.get_num_new_matched_tokens(request, 0)
     assert count == num_tokens and is_async
     assert allocate_external_prefix(manager, request, count) is not None
     host, _, device_blocks, _ = manager.get_blocks(request.request_id).blocks
-    assert len(host) == len(device_blocks) == (num_tokens + 15) // 16
+    assert len(host) == len(device_blocks) == num_blocks
     assert all(block.is_null for block in device_blocks[:-1])
     assert not device_blocks[-1].is_null
     coordinator = get_hisparse_coordinator(manager)

@@ -444,19 +444,22 @@ def test_multi_example_connector_consistency():
         )
 
     events = get_connector_events()
-    storage1_scheduler_events = _ignore_event_collection(events["storage1-SCHEDULER"])
-    storage2_scheduler_events = _ignore_event_collection(events["storage2-SCHEDULER"])
     # The cache manager is bound, completion counts queried, and handshake
     # metadata exchanged before the request is enqueued.
-    assert storage1_scheduler_events[:7] == [
+    expected_scheduler_prefix = [
         "bind_kv_cache_manager",
         "get_finished_count",
         "set_xfer_handshake_metadata_pp_aware",
+        "validate_request",
         "on_new_request",
         "get_num_new_matched_tokens 0",
         f"update_state_after_alloc num_blocks=[{expected_num_blocks}] 0",
         "build_connector_meta",
     ]
+    for connector_name in ("storage1-SCHEDULER", "storage2-SCHEDULER"):
+        actual = _ignore_event_collection(events[connector_name])
+        assert actual[: len(expected_scheduler_prefix)] == expected_scheduler_prefix
+
     # Layer hooks run before the deferred load starts after the forward pass.
     expected_worker_prefix = [
         "get_mem_pool_context",
@@ -475,15 +478,7 @@ def test_multi_example_connector_consistency():
         assert worker_events.index("start_load_kv") > worker_events.index(
             "save_kv_layer"
         )
-    assert storage2_scheduler_events[:7] == [
-        "bind_kv_cache_manager",
-        "get_finished_count",
-        "set_xfer_handshake_metadata_pp_aware",
-        "on_new_request",
-        "get_num_new_matched_tokens 0",
-        f"update_state_after_alloc num_blocks=[{expected_num_blocks}] 0",
-        "build_connector_meta",
-    ]
+
     # Reset prefix cache or else we'll just get the tokens back from there.
     llm.reset_prefix_cache()
 
@@ -570,8 +565,7 @@ def _ignore_event_collection(events: list[str]) -> list[str]:
 def _events_from_request(events: list[str]) -> list[str]:
     # The async engine-core can emit a trailing build_connector_meta from the
     # previous generation's final (idle) scheduler step. Depending on timing it
-    # may be flushed into this window ahead of on_new_request, so anchor the
-    # comparison on the new request's first event to avoid a flaky ordering.
+    # may be flushed into this window before we start tracking the next request.
     if "on_new_request" in events:
         return events[events.index("on_new_request") :]
     return events
