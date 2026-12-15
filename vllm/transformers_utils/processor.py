@@ -213,10 +213,15 @@ def get_video_processor_cls_name_from_config(
     config_file = [
         "video_preprocessor_config.json",
         "preprocessor_config.json",
+        "processor_config.json",
     ]
     for file in config_file:
         config = get_hf_file_to_dict(file, processor_name, revision=revision)
-        if config and "video_processor_type" in config:
+        if not config:
+            continue
+        if isinstance(video_cfg := config.get("video_processor"), dict):
+            config = video_cfg
+        if "video_processor_type" in config:
             return config["video_processor_type"]
 
     # Some models ship no explicit ``video_processor_type`` in their
