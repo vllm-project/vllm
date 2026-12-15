@@ -769,7 +769,9 @@ def test_every_pp_rank_runs_a_forward_before_the_sync_check(
         cache_config=SimpleNamespace(
             enable_extensible_kv_cache=False, kv_cache_memory_bytes=None
         ),
-        model_config=SimpleNamespace(enforce_eager=True, seed=0),
+        model_config=SimpleNamespace(
+            enforce_eager=True, seed=0, has_persistent_state=False
+        ),
         parallel_config=SimpleNamespace(data_parallel_index=0),
         scheduler_config=SimpleNamespace(max_num_seqs=4, max_num_batched_tokens=64),
         compilation_config=compilation_config,

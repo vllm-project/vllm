@@ -57,6 +57,7 @@ from .interfaces import (
     supports_multimodal,
     supports_multimodal_encoder_tp_data,
     supports_multimodal_raw_input_only,
+    supports_persistent_state,
     supports_pp,
     supports_replayssm,
     supports_transcription,
@@ -1057,6 +1058,12 @@ class _ModelInfo:
     has_inner_state: bool
     is_attention_free: bool
     is_hybrid: bool
+    has_persistent_state: bool
+    persistent_state_reads_positions: bool
+    persistent_state_accepts_synthetic_warmup: bool
+    # A tuple, so the JSON cache round-trips it; sorted, so it is deterministic.
+    persistent_state_resumable_stops: tuple[str, ...]
+    persistent_state_chunked_prefill: bool
     has_noops: bool
     supports_replayssm: bool
     supports_transcription: bool
@@ -1094,6 +1101,17 @@ class _ModelInfo:
             has_inner_state=has_inner_state(model),
             is_attention_free=is_attention_free(model),
             is_hybrid=is_hybrid(model),
+            has_persistent_state=supports_persistent_state(model),
+            persistent_state_reads_positions=getattr(
+                model, "persistent_state_reads_positions", True
+            ),
+            persistent_state_accepts_synthetic_warmup=getattr(
+                model, "persistent_state_accepts_synthetic_warmup", True
+            ),
+            persistent_state_resumable_stops=_resumable_stops(model),
+            persistent_state_chunked_prefill=getattr(
+                model, "persistent_state_chunked_prefill", False
+            ),
             supports_replayssm=supports_replayssm(model),
             supports_transcription=supports_transcription(model),
             supports_transcription_only=(
@@ -1113,6 +1131,16 @@ class _ModelInfo:
                 else None
             ),
         )
+
+
+def _resumable_stops(model: type[nn.Module]) -> tuple[str, ...]:
+    stops = frozenset(getattr(model, "persistent_state_resumable_stops", {"eos"}))
+    if unknown := stops - {"eos", "max_tokens"}:
+        raise ValueError(
+            f"{model.__name__}.persistent_state_resumable_stops may name only "
+            f"'eos' and 'max_tokens', not {sorted(unknown)}"
+        )
+    return tuple(sorted(stops))
 
 
 class _BaseRegisteredModel(ABC):

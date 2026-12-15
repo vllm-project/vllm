@@ -1031,6 +1031,48 @@ def is_attention_free(
 
 
 @runtime_checkable
+class SupportsPersistentState(Protocol):
+    """The interface for models that keep per-request state their tokens
+    cannot rebuild, in a `MambaSpec` group whose manager config is not
+    recomputable. Core derives its behaviour from these facts."""
+
+    supports_persistent_state: ClassVar[Literal[True]] = True
+
+    persistent_state_reads_positions: ClassVar[bool] = True
+    """The forward reads `positions`, so compaction applies a position offset."""
+
+    persistent_state_accepts_synthetic_warmup: ClassVar[bool] = True
+    """Startup may run warmup and sizing requests through the model state."""
+
+    persistent_state_resumable_stops: ClassVar[frozenset[str]] = frozenset({"eos"})
+    """The stops at which a state stream parks or takes its next input instead
+    of ending: `"eos"`, a stop-free EOS, and `"max_tokens"`, the per-turn
+    `max_tokens` stop below the position limit (`max_model_len`, counting
+    the positions compaction dropped)."""
+
+    persistent_state_chunked_prefill: ClassVar[bool] = False
+    """The forward gives the output and page contents of an unsplit input for
+    any split of it into prefill chunks, one-token chunks included, so core
+    may prefill a state request in chunks."""
+
+
+@overload
+def supports_persistent_state(
+    model: type[object],
+) -> TypeIs[type[SupportsPersistentState]]: ...
+
+
+@overload
+def supports_persistent_state(model: object) -> TypeIs[SupportsPersistentState]: ...
+
+
+def supports_persistent_state(
+    model: type[object] | object,
+) -> TypeIs[type[SupportsPersistentState]] | TypeIs[SupportsPersistentState]:
+    return getattr(model, "supports_persistent_state", False)
+
+
+@runtime_checkable
 class IsHybrid(Protocol):
     """The interface required for all models like Zamba2 that have both
     attention and mamba blocks, indicates that

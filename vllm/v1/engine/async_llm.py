@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import asyncio
+import itertools
 import os
 import socket
 import time
@@ -8,6 +9,8 @@ from collections.abc import AsyncGenerator, Iterable, Mapping
 from copy import copy
 from functools import partial
 from typing import Any
+
+import msgspec
 
 import vllm.envs as envs
 from vllm import TokensPrompt
@@ -55,6 +58,7 @@ from vllm.tokenizers import TokenizerLike
 from vllm.tracing import init_tracer, log_tracing_disabled_warning
 from vllm.transformers_utils.config import maybe_register_config_serialize_by_value
 from vllm.usage.usage_lib import UsageContext
+from vllm.utils import random_uuid
 from vllm.utils.async_utils import cancel_task_threadsafe, run_in_loop
 from vllm.utils.collection_utils import as_list
 from vllm.v1.engine import (
@@ -71,6 +75,7 @@ from vllm.v1.engine.exceptions import (
     EngineGenerateError,
     EngineSleepingError,
     EngineUnhealthyError,
+    StreamAdmissionError,
 )
 from vllm.v1.engine.input_processor import InputProcessor
 from vllm.v1.engine.output_processor import (
@@ -89,10 +94,48 @@ from vllm.v1.metrics.loggers import (
 )
 from vllm.v1.metrics.prometheus import shutdown_prometheus
 from vllm.v1.metrics.stats import IterationStats
+from vllm.v1.structured_output.request import same_structured_outputs
 
 logger = init_logger(__name__)
 
 _STAGING_POLL_INTERVAL_S = 0.5
+
+
+def _is_empty_prompt(prompt: object) -> bool:
+    """Whether a prompt carries no text, tokens, features or embeddings in any
+    prompt or rendered-input form; an encoder-decoder prompt is empty only if
+    both of its parts are."""
+    if isinstance(prompt, str):
+        return not prompt
+    if not isinstance(prompt, Mapping):
+        return False
+    if "encoder_prompt" in prompt:
+        return all(
+            part is None or _is_empty_prompt(part)
+            for part in (prompt["encoder_prompt"], prompt.get("decoder_prompt"))
+        )
+    return not (
+        prompt.get("prompt")
+        or prompt.get("prompt_token_ids")
+        or prompt.get("encoder_prompt_token_ids")
+        or prompt.get("multi_modal_data")
+        or prompt.get("mm_kwargs")
+        or prompt.get("prompt_embeds") is not None
+    )
+
+
+async def _with_credits(
+    inputs: AsyncGenerator[StreamingInput, None], credits: asyncio.Semaphore
+) -> AsyncGenerator[StreamingInput, None]:
+    """Advance `inputs` only with a credit in hand; the end returns it."""
+    while True:
+        await credits.acquire()
+        try:
+            item = await anext(inputs)
+        except StopAsyncIteration:
+            credits.release()
+            return
+        yield item
 
 
 class InputStreamError(Exception):
@@ -109,6 +152,9 @@ class InputStreamError(Exception):
 
 class AsyncLLM(EngineClient):
     """An asynchronous wrapper for the vLLM engine."""
+
+    # The model declares `SupportsPersistentState`; set from the model config.
+    persistent_state: bool = False
 
     def __init__(
         self,
@@ -160,6 +206,7 @@ class AsyncLLM(EngineClient):
         self.vllm_config = vllm_config
         self._elastic_ep_lock = asyncio.Lock()
         self.model_config = vllm_config.model_config
+        self.persistent_state = self.model_config.has_persistent_state
         self.scheduler_config = vllm_config.scheduler_config
         self.observability_config = vllm_config.observability_config
 
@@ -202,6 +249,7 @@ class AsyncLLM(EngineClient):
             stream_interval=self.vllm_config.scheduler_config.stream_interval,
             tracing_enabled=tracing_endpoint is not None,
             admission_stats=self.admission_stats,
+            persistent_state=self.persistent_state,
         )
 
         # EngineCore (starts the engine in background process).
@@ -220,6 +268,20 @@ class AsyncLLM(EngineClient):
         )
         self._dp_lora_manager = create_dp_lora_manager(vllm_config, self.engine_core)
         self._health_probe_tasks: dict[int, asyncio.Task[EngineHealthState]] = {}
+
+        if self.persistent_state:
+            # Internal ids of persistent-state streams.
+            self._state_stream_id_prefix = (
+                f"{self.engine_core.client_index}-{random_uuid()}"
+            )
+            self._state_stream_numbers = itertools.count()
+            # Processors from either source act on any request they choose.
+            from vllm.v1.worker.gpu.sample.logits_processor import loader
+
+            self._has_custom_logits_processors = bool(
+                self.model_config.logits_processors
+                or loader.entry_points(group=loader.LOGITSPROCS_GROUP)
+            )
 
         # Loggers.
         self.logger_manager: StatLoggerManager | None = None
@@ -650,6 +712,14 @@ class AsyncLLM(EngineClient):
         kv_hints: KvHintsEnvelope | None = None,
     ) -> RequestOutputCollector:
         self._validate_resumable_request()
+        state_stream = self.persistent_state
+        if state_stream:
+            if self._has_custom_logits_processors:
+                raise VLLMValidationError(
+                    "logits_processors is not supported for this model",
+                    parameter="logits_processors",
+                )
+            self._validate_state_stream_input(sampling_params)
         self._validate_streaming_input_sampling_params(sampling_params)
 
         inputs = dict(
@@ -664,6 +734,15 @@ class AsyncLLM(EngineClient):
             kv_hints=kv_hints,
         )
 
+        # Validation rewrites structured outputs in place (xgrammar turns
+        # choices into a grammar), so an input matches the stream when its
+        # constraint equals the opener's as the caller set it, copied here,
+        # or as validated, for parameters an earlier input already carried.
+        opener_structured_outputs = (
+            copy(sampling_params.structured_outputs)
+            if state_stream and isinstance(sampling_params, SamplingParams)
+            else None
+        )
         if not sampling_params.skip_clone:
             sampling_params = sampling_params.clone()
             sampling_params.skip_clone = True
@@ -677,17 +756,39 @@ class AsyncLLM(EngineClient):
             **inputs,  # type: ignore[arg-type]
         )
         await self._dp_lora_manager.ensure_loaded(final_req.lora_request)
-        self.input_processor.assign_request_id(final_req)
+        opener_constraints = (
+            opener_structured_outputs,
+            sampling_params.structured_outputs
+            if isinstance(sampling_params, SamplingParams)
+            else None,
+        )
+        if state_stream:
+            final_req.external_req_id = request_id
+            final_req.request_id = (
+                f"{request_id}-{self._state_stream_id_prefix}-"
+                f"{next(self._state_stream_numbers)}"
+            )
+        else:
+            self.input_processor.assign_request_id(final_req)
         internal_req_id = final_req.request_id
 
         queue = StreamingInputOutputCollector(
             sampling_params.output_kind, internal_req_id
         )
+        if state_stream:
+            await self._admit_state_stream(final_req, queue)
+            # Every later input continues the stream, the close included.
+            final_req.continuation = True
+            queue.credits = asyncio.Semaphore(
+                self.scheduler_config.max_pending_stream_inputs
+            )
+            input_stream = _with_credits(input_stream, queue.credits)
 
         async def handle_inputs():
             cancelled = False
             errored = False
-            any_added = False
+            # An admitted state stream is registered already.
+            any_added = state_stream
             try:
                 async for input_chunk in input_stream:
                     # Stop once the session has finished (aborted or errored).
@@ -697,8 +798,23 @@ class AsyncLLM(EngineClient):
                         internal_req_id
                     ):
                         break
+                    if state_stream and _is_empty_prompt(input_chunk.prompt):
+                        raise VLLMValidationError(
+                            "An input of this stream carries no content",
+                            parameter="prompt",
+                        )
                     sp = input_chunk.sampling_params
                     if sp:
+                        if state_stream:
+                            self._validate_state_stream_input(sp)
+                            if isinstance(sp, SamplingParams) and not any(
+                                same_structured_outputs(sp.structured_outputs, so)
+                                for so in opener_constraints
+                            ):
+                                raise VLLMValidationError(
+                                    "structured_outputs cannot change within a stream",
+                                    parameter="structured_outputs",
+                                )
                         self._validate_streaming_input_sampling_params(sp)
                     else:
                         sp = sampling_params
@@ -711,6 +827,7 @@ class AsyncLLM(EngineClient):
                         **inputs,  # type: ignore[arg-type]
                     )
                     req.external_req_id = request_id
+                    req.continuation = state_stream
                     if req.prompt_embeds is not None:
                         raise VLLMValidationError(
                             "prompt_embeds not supported for streaming inputs"
@@ -729,7 +846,14 @@ class AsyncLLM(EngineClient):
                 errored = True
             finally:
                 queue._input_stream_task = None
-                if not cancelled:
+                if state_stream and (cancelled or errored):
+                    # The output processor drops the
+                    # stream here, so it ignores the core's terminal output.
+                    if self.output_processor.abort_requests(
+                        [internal_req_id], internal=True
+                    ):
+                        await self.engine_core.abort_requests_async([internal_req_id])
+                elif not cancelled:
                     if any_added:
                         # Send empty final request to indicate that inputs have
                         # finished. Don't send if cancelled or if the session
@@ -744,6 +868,56 @@ class AsyncLLM(EngineClient):
 
         queue._input_stream_task = asyncio.create_task(handle_inputs())
         return queue
+
+    async def _admit_state_stream(
+        self, request: EngineCoreRequest, queue: RequestOutputCollector
+    ) -> None:
+        """Have the engine core admit a persistent-state stream before any of
+        its input is read; the admission carries the stream's parameters and
+        no prompt."""
+        request_id = request.request_id
+        admission = msgspec.structs.replace(
+            request, prompt_token_ids=[], resumable=True
+        )
+        self.check_admission(request_id=request_id)
+        self.output_processor.add_request(admission, None, None, 0, queue)
+        try:
+            reason = await self.engine_core.admit_stream_async(admission)
+        except BaseException:
+            # The engine core may hold the stream already.
+            self.output_processor.abort_requests([request_id], internal=True)
+            await self.engine_core.abort_requests_async([request_id])
+            raise
+        if reason is not None:
+            self.output_processor.abort_requests([request_id], internal=True)
+            raise StreamAdmissionError(reason)
+        if self.log_requests:
+            logger.info("Admitted stream %s.", request_id)
+
+    @staticmethod
+    def _validate_state_stream_input(params: SamplingParams | PoolingParams) -> None:
+        """Refuse what input streaming refuses for every model, an output kind
+        other than DELTA, and parameters whose effect outlives a turn, which
+        compaction would change."""
+        if not isinstance(params, SamplingParams):
+            return
+        refused = (
+            ("n", params.n > 1),
+            ("output_kind", params.output_kind != RequestOutputKind.DELTA),
+            ("stop", bool(params.stop)),
+            ("presence_penalty", params.presence_penalty != 0),
+            ("frequency_penalty", params.frequency_penalty != 0),
+            ("repetition_penalty", params.repetition_penalty != 1),
+            ("bad_words", bool(params.bad_words)),
+            ("prompt_logprobs", params.prompt_logprobs is not None),
+            ("thinking_token_budget", params.thinking_token_budget is not None),
+        )
+        for parameter, is_refused in refused:
+            if is_refused:
+                raise VLLMValidationError(
+                    f"{parameter} is not supported for this model",
+                    parameter=parameter,
+                )
 
     def _validate_resumable_request(self) -> None:
         if self.vllm_config.is_mm_encoder_only or self.model_config.is_diffusion:
@@ -1010,6 +1184,10 @@ class AsyncLLM(EngineClient):
             (request_id,) if isinstance(request_id, str) else as_list(request_id)
         )
         all_request_ids = self.output_processor.abort_requests(request_ids, internal)
+        if internal and self.persistent_state and not all_request_ids:
+            # A state stream the output processor has dropped may still be held by the
+            # engine core.
+            all_request_ids = list(request_ids)
         await self.engine_core.abort_requests_async(all_request_ids)
 
         if self.log_requests:

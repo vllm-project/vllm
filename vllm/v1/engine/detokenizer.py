@@ -92,6 +92,11 @@ class IncrementalDetokenizer:
     def get_next_output_text(self, finished: bool, delta: bool) -> str:
         return ""
 
+    def start_turn(self, prompt_token_ids: list[int] | None) -> None:
+        """Begin a turn of a persistent-state request on a new prompt, keeping
+        only what incremental decoding of the next token needs."""
+        self.token_ids.clear()
+
     @classmethod
     def from_new_request(
         cls,
@@ -135,6 +140,9 @@ class BaseIncrementalDetokenizer(IncrementalDetokenizer, ABC):
         else:
             self.stop_buffer_length = 0
         self._last_output_text_offset: int = 0
+        # An admitted state stream opens with no prompt; its first input
+        # initializes the decoding state.
+        self._awaiting_first_prompt = not request.prompt_token_ids
 
         # Generation data
         self.output_text = ""
@@ -204,6 +212,19 @@ class BaseIncrementalDetokenizer(IncrementalDetokenizer, ABC):
     def decode_next(self, next_token_id: int) -> str:
         raise NotImplementedError
 
+    def take_first_prompt(self) -> bool:
+        """Whether the turn about to start is the stream's first input, which
+        initializes the decoding state: nothing was seeded and nothing decoded.
+        Only the first call can return True."""
+        first = self._awaiting_first_prompt and not self.token_ids
+        self._awaiting_first_prompt = False
+        return first
+
+    def start_turn(self, prompt_token_ids: list[int] | None) -> None:
+        super().start_turn(prompt_token_ids)
+        self.output_text = ""
+        self._last_output_text_offset = 0
+
     def get_next_output_text(self, finished: bool, delta: bool) -> str:
         """If delta is True, only new text since the last call to
         this method is returned"""
@@ -234,16 +255,7 @@ class FastIncrementalDetokenizer(BaseIncrementalDetokenizer):
 
         self.tokenizer: Tokenizer = tokenizer._tokenizer
 
-        # Use native prefill to prime the decode stream with the prompt tail.
-        # Look up DecodeStream on the module so backend patches (e.g. the
-        # fastokens shim that replaces ``tokenizers.decoders.DecodeStream``)
-        # are honored regardless of import order.
-        self.stream = tokenizers.decoders.DecodeStream(
-            ids=get_decode_stream_seed(
-                self.tokenizer, request.prompt_token_ids, self.skip_special_tokens
-            ),
-            skip_special_tokens=self.skip_special_tokens,
-        )
+        self._seed_stream(request.prompt_token_ids)
 
         self.spaces_between_special_tokens = (
             sampling_params.skip_special_tokens
@@ -266,6 +278,30 @@ class FastIncrementalDetokenizer(BaseIncrementalDetokenizer):
             else:
                 # No added tokens.
                 self.spaces_between_special_tokens = True
+
+    def _seed_stream(self, prompt_token_ids: list[int] | None) -> None:
+        # Use native prefill to prime the decode stream with the prompt tail.
+        # Look up DecodeStream on the module so backend patches (e.g. the
+        # fastokens shim that replaces ``tokenizers.decoders.DecodeStream``)
+        # are honored regardless of import order.
+        self.stream = tokenizers.decoders.DecodeStream(
+            ids=get_decode_stream_seed(
+                self.tokenizer, prompt_token_ids, self.skip_special_tokens
+            ),
+            skip_special_tokens=self.skip_special_tokens,
+        )
+
+    def start_turn(self, prompt_token_ids: list[int] | None) -> None:
+        """Carry the stream, its pending bytes and `last_special` into the
+        turn. Only the stream's first input seeds them, when the stream opened
+        without a prompt."""
+        first = self.take_first_prompt()
+        super().start_turn(prompt_token_ids)
+        if first:
+            self._seed_stream(prompt_token_ids)
+        # As in other streaming input, which never touches the detokenizer
+        # between chunks, the carried `DecodeStream` grows during a run of
+        # steps that produce no text and drains on the next step that does.
 
     def decode_next(self, next_token_id: int) -> str:
         token = self._protected_step(next_token_id)
@@ -349,6 +385,33 @@ class SlowIncrementalDetokenizer(BaseIncrementalDetokenizer):
 
     def num_output_tokens(self) -> int:
         return len(self.token_ids) - self.prompt_len
+
+    def start_turn(self, prompt_token_ids: list[int] | None) -> None:
+        """Keep the tail of the tokens that decoding the next token reads,
+        with the offsets rebased to it. Only the stream's first input seeds
+        them, when the stream opened without a prompt."""
+        first = self.take_first_prompt()
+        num_kept = len(self.tokens) - self.prefix_offset
+        kept_ids = self.token_ids[max(len(self.token_ids) - num_kept, 0) :]
+        del self.tokens[: self.prefix_offset]
+        self.read_offset -= self.prefix_offset
+        self.prefix_offset = 0
+        super().start_turn(prompt_token_ids)
+        if first:
+            # The window `convert_prompt_ids_to_tokens` reads.
+            kept_ids = (prompt_token_ids or [])[
+                -(INITIAL_INCREMENTAL_DETOKENIZATION_OFFSET + 2) :
+            ]
+            self.tokens, self.prefix_offset, self.read_offset = (
+                convert_prompt_ids_to_tokens(
+                    tokenizer=self.tokenizer,
+                    prompt_ids=kept_ids,
+                    skip_special_tokens=self.skip_special_tokens,
+                )
+            )
+            gc_untrack(self.tokens)
+        self.token_ids.extend(kept_ids)
+        self.prompt_len = len(kept_ids)
 
     def decode_next(self, next_token_id: int) -> str:
         new_tokens, decoded_text, prefix_offset, read_offset = detokenize_incrementally(

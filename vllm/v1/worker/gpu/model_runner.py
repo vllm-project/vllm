@@ -217,8 +217,10 @@ from vllm.v1.worker.gpu.ubatch_utils import (
 from vllm.v1.worker.lora_model_runner_mixin import LoRAModelRunnerMixin
 from vllm.v1.worker.utils import (
     KVBlockZeroer,
+    StatePageInitializer,
     clear_layer_kv_caches,
     copy_kv_cache_blocks_inplace,
+    get_state_group_layouts,
     get_uniform_decode_token_count,
 )
 from vllm.v1.worker.workspace import lock_workspace, use_workspace_lane
@@ -257,6 +259,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # Lazily initialized in _init_kv_zero_meta() when the KV cache needs
         # zeroing (e.g. hybrid models with fp8 KV cache).
         self.kv_block_zeroer: KVBlockZeroer | None = None
+        # Set with the zeroer for a model with non-recomputable state.
+        self.state_page_initializer: StatePageInitializer | None = None
+        self.persistent_state = self.model_config.has_persistent_state
 
         self.vocab_size = self.model_config.get_vocab_size()
         masked = self.model_config.masked_token_ids
@@ -333,6 +338,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             device=self.device,
             num_prefill_lookahead=num_prefill_lookahead,
             use_dense_all_token_ids=use_dense_all_token_ids,
+            tracks_position_offset=(
+                self.persistent_state
+                and self.model_config.persistent_state_reads_positions
+            ),
         )
 
         # Speculative decoding.
@@ -941,6 +950,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.kv_caches = [
             cache for cache in kv_caches_dict.values() if cache.device == self.device
         ]
+        self.model_state._state_group_layouts = get_state_group_layouts(
+            self.kv_cache_config, self.compilation_config.static_forward_context
+        )
         self.model_state.initialize_kv_cache(self.kv_cache_config, self.block_tables)
 
         if is_profiling:
@@ -970,6 +982,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             kernel_block_sizes=self.kernel_block_sizes,
             static_forward_context=self.compilation_config.static_forward_context,
             num_blocks=self.kv_cache_config.num_blocks,
+        )
+        self.state_page_initializer = StatePageInitializer.from_kv_cache_config(
+            self.device,
+            self.kv_cache_config,
+            self.compilation_config.static_forward_context,
         )
 
     @torch.inference_mode()
@@ -1277,6 +1294,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             and self.model_state.needs_cudagraph_capture()
         )
 
+    @torch.inference_mode()
+    def recapture_model_state_graphs(self) -> None:
+        """Recapture the model state's graphs after a wake."""
+        if not self.model_state_needs_cudagraph_capture():
+            return
+        self.model_state.clear_cudagraphs()
+        self._capture_model_state_cudagraphs(profile_only=False)
+
     def _capture_model_state_cudagraphs(self, profile_only: bool) -> None:
         with (
             graph_capture(self.device) as context,
@@ -1454,6 +1479,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 all_token_ids=new_req_data.prefill_token_ids,
                 num_computed_tokens=new_req_data.num_computed_tokens,
                 max_tokens=sampling_params.max_tokens if sampling_params else 1,  # type: ignore[arg-type]
+                position_offset=new_req_data.position_offset,
             )
             req_index = self.req_states.req_id_to_index[req_id]
             if self.adaptive_verification is not None:
@@ -1524,6 +1550,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if scheduler_output.new_block_ids_to_zero:
             assert self.kv_block_zeroer is not None
             self.kv_block_zeroer.zero_block_ids(scheduler_output.new_block_ids_to_zero)
+        if scheduler_output.new_state_block_ids:
+            assert self.state_page_initializer is not None
+            self.state_page_initializer.initialize(scheduler_output.new_state_block_ids)
 
         # Apply copy-on-write block copies for partial prefix-cache hits, after
         # zeroing new blocks and before the forward pass reads them.
@@ -1726,12 +1755,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             )
 
         # Prepare positions and seq_lens.
+        position_offset = self.req_states.position_offset
         prepare_pos_seq_lens(
             idx_mapping,
             query_start_loc,
             self.req_states.num_computed_tokens.gpu,
             self.input_buffers.positions,
             self.input_buffers.seq_lens,
+            position_offset=None if position_offset is None else position_offset.gpu,
         )
         seq_lens = self.input_buffers.seq_lens[:num_reqs_padded]
 
@@ -2594,6 +2625,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             num_rejected,
             input_batch.query_start_loc,
         )
+        if self.persistent_state and (
+            failed_req_ids := self.model_state.take_failed_requests()
+        ):
+            model_runner_output.failed_req_ids = failed_req_ids
 
         if self.speculator is not None:
             assert self.sampler is not None
@@ -2766,6 +2801,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.cudagraph_manager = None
         self.fast_prefill = None
         self.pooling_runner = None
+        self.state_page_initializer = None
         if hasattr(self, "kv_caches"):
             self.kv_caches.clear()
         if hasattr(self, "kv_caches_by_layer"):

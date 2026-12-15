@@ -7359,6 +7359,12 @@
       {
         "rule": "invalid-explicit-return",
         "startColumn": 11,
+        "endColumn": 61,
+        "lineCount": 1
+      },
+      {
+        "rule": "invalid-explicit-return",
+        "startColumn": 11,
         "endColumn": 45,
         "lineCount": 1
       },

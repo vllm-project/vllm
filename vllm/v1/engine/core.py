@@ -78,6 +78,7 @@ from vllm.v1.core.kv_cache_utils import (
     resolve_cache_hit_alignment_tokens,
     resolve_kv_cache_block_sizes,
     update_kv_cache_capacity,
+    verify_persistent_state_groups,
 )
 from vllm.v1.core.sched.interface import PauseState, SchedulerInterface
 from vllm.v1.core.sched.output import SchedulerOutput
@@ -136,6 +137,17 @@ logger = init_logger(__name__)
 HANDSHAKE_TIMEOUT_MINS = 5
 
 _R = TypeVar("_R")  # Return type for collective_rpc
+
+
+def _unappliable_state_input(request: Request) -> str | None:
+    """Why the scheduler cannot fold `request`, a non-close input of a state
+    stream, or None: it has no tokens to schedule, or embeddings the fold
+    drops."""
+    if request.prompt_embeds is not None:
+        return "prompt_embeds is not supported for this model"
+    if not request.prompt_token_ids:
+        return "An input of this stream carries no prompt tokens"
+    return None
 
 
 class EngineCore:
@@ -364,6 +376,7 @@ class EngineCore:
         if max_model_len_after != max_model_len_before:
             self.collective_rpc("update_max_model_len", args=(max_model_len_after,))
 
+        verify_persistent_state_groups(vllm_config, scheduler_kv_cache_config)
         vllm_config.cache_config.num_gpu_blocks = scheduler_kv_cache_config.num_blocks
         kv_cache_groups = scheduler_kv_cache_config.kv_cache_groups
         if kv_cache_groups:
@@ -594,12 +607,59 @@ class EngineCore:
             # to free any pre-admission KV-transfer resources.
             self.abort_requests([request.request_id])
 
-    def abort_requests(self, request_ids: list[str]):
+    def abort_requests(self, request_ids: list[str]) -> list[Request]:
         """Abort requests from the scheduler."""
         # TODO: The scheduler doesn't really need to know the
         # specific finish reason, TBD whether we propagate that
         # (i.e. client-aborted vs stop criteria met).
-        self.scheduler.finish_requests(request_ids, RequestStatus.FINISHED_ABORTED)
+        return self.scheduler.finish_requests(
+            request_ids, RequestStatus.FINISHED_ABORTED
+        )
+
+    def admit_stream(self, request: EngineCoreRequest) -> str | None:
+        """Admit a persistent-state stream before any input, or return the
+        refusal reason."""
+        if not self.scheduler.has_unrecomputable_state:
+            raise ValueError("admit_stream is not supported for this model")
+        if self.scheduler.has_request(request.request_id):
+            self._end_held_stream(request.request_id, RequestStatus.FINISHED_ERROR)
+            return "duplicate_request_id"
+        # Refuse before preprocessing, which starts compiling any grammar.
+        if (reason := self.scheduler.stream_admission_refusal()) is not None:
+            return reason
+        if request.prompt_token_ids is None:
+            # A utility call carries no packed prompt; the first input brings one.
+            request.prompt_token_ids = []
+        req, _ = self.preprocess_add_request(request)
+        return self.scheduler.admit_stream(req)
+
+    def _end_held_stream(
+        self,
+        request_id: str,
+        status: RequestStatus,
+        error: RequestError | None = None,
+    ) -> None:
+        """End a held persistent-state request; a process engine core also
+        publishes its terminal output."""
+        self.scheduler.finish_requests(request_id, status)
+
+    def _held_state(self, streams_only: bool) -> str:
+        """The ids of the held persistent-state streams, or of every held
+        persistent-state request, joined; empty when none is held."""
+        scheduler = self.scheduler
+        if not scheduler.has_unrecomputable_state:
+            return ""
+        return ", ".join(
+            scheduler.held_state_streams()
+            if streams_only
+            else scheduler.held_state_requests()
+        )
+
+    def _refuse_while_state_held(self, operation: str, streams_only: bool) -> None:
+        if held := self._held_state(streams_only):
+            raise RuntimeError(
+                f"Cannot {operation} while persistent-state requests are held: {held}"
+            )
 
     @contextmanager
     def log_error_detail(self, scheduler_output: SchedulerOutput):
@@ -1007,6 +1067,9 @@ class EngineCore:
         # reset_connector=True so external connectors clear alongside
         # local caches, matching the pause_generation(clear_cache=True)
         # contract. No-op when no connector is configured.
+        # A held state request refuses the reset however running requests
+        # are treated, since the reset discards its pages.
+        self._refuse_while_state_held("reset caches", streams_only=False)
         if not self.reset_prefix_cache(
             reset_running_requests=reset_running_requests,
             reset_connector=reset_connector,
@@ -1070,6 +1133,8 @@ class EngineCore:
             raise ValueError(f"Invalid pause mode: {mode}")
         if mode == "wait":
             raise ValueError("'wait' mode can't be used in inproc-engine mode")
+        if clear_cache and mode != "abort":
+            self._refuse_while_state_held("clear the cache", streams_only=False)
 
         if mode == "abort":
             self.scheduler.finish_requests(None, RequestStatus.FINISHED_ABORTED)
@@ -1191,6 +1256,7 @@ class EngineCore:
             # Remove "scheduling" from tags if there are other tags to process.
             tags = [t for t in tags if t != "scheduling"]
 
+        was_sleeping = self.model_executor.is_sleeping
         if tags is None or tags:
             self.model_executor.wake_up(tags)
             if tags is None or "kv_cache" in tags:
@@ -1201,6 +1267,11 @@ class EngineCore:
         # Resume scheduling only once all executor memory is resident again.
         fully_awake = not self.model_executor.is_sleeping
         if fully_awake:
+            if was_sleeping and self.scheduler.has_unrecomputable_state:
+                # The in-tree sleep backends restore memory at its old
+                # addresses, which keeps the model state's graphs valid; a
+                # backend that does not would invalidate them.
+                self.collective_rpc("recapture_model_state_graphs")
             self.resume_scheduler()
         return fully_awake
 
@@ -1209,6 +1280,7 @@ class EngineCore:
         and all executor memory to be resident. Kept requests are recomputed
         after wake-up. `reset_connector` is as for `sleep`.
         """
+        self._refuse_while_state_held("release the KV cache", streams_only=False)
         if not (
             self.is_scheduler_paused()
             and not self.scheduler.has_requests()
@@ -1344,9 +1416,12 @@ class EngineCore:
         )
         if req.kv_transfer_params:
             validate_transferred_mrope_position_delta(self.vllm_config, req)
-        if req.use_structured_output:
+        # A continuation keeps its stream's grammar, so it compiles none.
+        if req.use_structured_output and not request.continuation:
             # Note on thread safety: no race condition.
-            # `grammar_init` is only invoked in input processing thread. For
+            # `grammar_init` is invoked in the input processing thread and, to
+            # admit a persistent-state stream, in the core loop. If both build
+            # the same backend first, either one serves. For
             # `structured_output_manager`, each request is independent and
             # grammar compilation is async. Scheduler always checks grammar
             # compilation status before scheduling request.
@@ -2086,9 +2161,19 @@ class EngineCoreProc(EngineCore):
             return
         elif request_type == EngineCoreRequestType.ADD:
             req, request_wave = request
-            if self._reject_add(req):
+            if (
+                self._drop_unknown_continuation(req)
+                or self._reject_add(req)
+                or self._guard_state_stream_add(req)
+            ):
                 return
             self.add_request(req, request_wave)
+            if self.scheduler.has_unrecomputable_state:
+                # Published at this ADD's boundary.
+                ended = self.scheduler.ended_state_streams
+                for stream, error in ended:
+                    self._send_terminal_output(stream, error)
+                ended.clear()
         elif request_type == EngineCoreRequestType.ABORT:
             self.abort_requests(request)
         elif request_type == EngineCoreRequestType.UTILITY:
@@ -2105,6 +2190,8 @@ class EngineCoreProc(EngineCore):
                 (client_idx, EngineCoreOutputs(utility_output=out))
             )
             self._invoke_utility_method(method_name, get_result, output, enqueue_output)
+        elif request_type == EngineCoreRequestType.REJECTED_STREAM_INPUT:
+            self._reject_preprocessed_input(*request)
         elif request_type == EngineCoreRequestType.EXECUTOR_FAILED:
             raise RuntimeError("Executor failed.")
         elif request_type == EngineCoreRequestType.FT_PAUSE:
@@ -2147,13 +2234,142 @@ class EngineCoreProc(EngineCore):
             error.code,
         )
         self._send_finish_outputs_to_client(
-            [request.request_id], request.client_index, FinishReason.ERROR, error
+            [request.request_id],
+            request.client_index,
+            FinishReason.ERROR,
+            error,
+            terminal=self.scheduler.has_unrecomputable_state and request.resumable,
         )
         if request.kv_transfer_params:
             # Let the KV connector free any remote blocks held for it.
             request.abort_immediately = True
             self.add_request(request)
         return True
+
+    def _drop_unknown_continuation(self, request: Request | EngineCoreRequest) -> bool:
+        """Drop an input of a persistent-state stream core no longer holds,
+        or whose id names a held single request."""
+        scheduler = self.scheduler
+        return (
+            request.continuation
+            and scheduler.has_unrecomputable_state
+            and not scheduler.holds_stream(request.request_id)
+        )
+
+    def _guard_state_stream_add(self, request: Request) -> bool:
+        """Handle an ADD of a state model that would break a held request or
+        that the scheduler cannot apply, and an opener that skipped
+        `admit_stream`; return whether the ADD is handled."""
+        scheduler = self.scheduler
+        if not scheduler.has_unrecomputable_state:
+            return False
+        req_id = request.request_id
+        if not request.continuation and scheduler.has_request(req_id):
+            # The opener would merge into the held one.
+            self._end_held_stream(req_id, RequestStatus.FINISHED_ERROR)
+            return True
+        if not request.resumable:
+            return False
+        problem = _unappliable_state_input(request)
+        if (
+            problem is None
+            and request.continuation
+            and scheduler.changes_structured_outputs(request)
+        ):
+            problem = "structured_outputs cannot change within a stream"
+        if problem is not None:
+            error = RequestError(code="validation_error", message=problem)
+            if request.continuation:
+                self._end_held_stream(req_id, RequestStatus.FINISHED_ERROR, error)
+            else:
+                self._send_finish_outputs_to_client(
+                    [req_id], request.client_index, FinishReason.ERROR, error, True
+                )
+            return True
+        if request.continuation:
+            return False
+        if (reason := scheduler.open_stream(request)) is not None:
+            error = RequestError(
+                code=reason,
+                message=f"The stream was not admitted: {reason}.",
+                retryable=True,
+            )
+            self._send_finish_outputs_to_client(
+                [req_id], request.client_index, FinishReason.ERROR, error, True
+            )
+        return True
+
+    def _end_held_stream(
+        self,
+        request_id: str,
+        status: RequestStatus,
+        error: RequestError | None = None,
+        mm_cache_miss_hashes: list[str] | None = None,
+    ) -> None:
+        """End a held persistent-state stream whose input was rejected, and
+        publish its terminal output once it is freed."""
+        for stream in self.scheduler.finish_requests(request_id, status):
+            self._send_terminal_output(stream, error, mm_cache_miss_hashes)
+
+    def abort_requests(self, request_ids: list[str]) -> list[Request]:
+        aborted = super().abort_requests(request_ids)
+        if self.scheduler.has_unrecomputable_state:
+            # Published after the free; an id no longer held finishes nothing
+            # and publishes nothing.
+            self._send_abort_outputs([r for r in aborted if r.resumable])
+        return aborted
+
+    def _reject_preprocessed_input(
+        self,
+        request: EngineCoreRequest,
+        error: RequestError | None,
+        mm_cache_miss_hashes: list[str] | None = None,
+    ) -> None:
+        """Give an input that preprocessing rejected the outcome its ADD would
+        get from the ordered guards; a stream's state cannot replay the input,
+        so even a retryable cache miss ends it."""
+        req_id = request.request_id
+        scheduler = self.scheduler
+        if self._drop_unknown_continuation(request):
+            return
+        if request.continuation:
+            self._end_held_stream(
+                req_id, RequestStatus.FINISHED_ERROR, error, mm_cache_miss_hashes
+            )
+            return
+        if scheduler.has_request(req_id):
+            self._end_held_stream(
+                req_id,
+                RequestStatus.FINISHED_ERROR,
+                mm_cache_miss_hashes=mm_cache_miss_hashes,
+            )
+            return
+        # A single request keeps the ordinary rejection output.
+        self._send_finish_outputs_to_client(
+            [req_id],
+            request.client_index,
+            FinishReason.ERROR,
+            error,
+            request.resumable,
+            mm_cache_miss_hashes,
+        )
+
+    def _send_terminal_output(
+        self,
+        stream: Request,
+        error: RequestError | None = None,
+        mm_cache_miss_hashes: list[str] | None = None,
+    ) -> None:
+        finish_reason = stream.get_finished_reason()
+        assert finish_reason is not None
+        self._send_finish_outputs_to_client(
+            [stream.request_id],
+            stream.client_index,
+            finish_reason,
+            error,
+            terminal=True,
+            mm_cache_miss_hashes=mm_cache_miss_hashes,
+        )
 
     def _reject_utility_in_shutdown(
         self, client_idx: int, call_id: int, method_name: str
@@ -2506,7 +2722,8 @@ class EngineCoreProc(EngineCore):
     def _handle_mm_cache_miss(
         self, request: EngineCoreRequest, err: MultiModalCacheMissError
     ) -> None:
-        """Return a retryable response for a P0/P1 cache-drift miss.
+        """Return a retryable response for a P0/P1 cache-drift miss; a state
+        stream's input takes the ordered rejection instead.
 
         Surfaces every drifted hash via `EngineCoreOutput.mm_cache_miss_hashes` so
         the frontend drops them from its sender cache and the client resends with
@@ -2519,6 +2736,18 @@ class EngineCoreProc(EngineCore):
             request.request_id,
             err.mm_hashes,
         )
+        # A single request keeps the ordinary output, which carries no error.
+        error = (
+            RequestError(
+                code="multimodal_cache_miss",
+                message="Multi-modal processor cache miss.",
+                retryable=True,
+            )
+            if request.continuation or request.resumable
+            else None
+        )
+        if self._route_stream_input_rejection(request, error, list(err.mm_hashes)):
+            return
         self.output_queue.put_nowait(
             (
                 request.client_index,
@@ -2561,18 +2790,41 @@ class EngineCoreProc(EngineCore):
         logger.exception(
             "Unexpected error pre-processing request %s", request.request_id
         )
-        self._send_error_outputs_to_client([request.request_id], request.client_index)
+        if not self._route_stream_input_rejection(request, None):
+            self._send_error_outputs_to_client(
+                [request.request_id], request.client_index
+            )
 
     def _handle_request_validation_error(
         self, request: EngineCoreRequest, error: VLLMValidationError
     ) -> None:
         logger.info("Request %s failed validation: %s", request.request_id, error)
-        self._send_finish_outputs_to_client(
-            [request.request_id],
-            request.client_index,
-            FinishReason.ERROR,
-            RequestError(code="validation_error", message=str(error)),
-        )
+        request_error = RequestError(code="validation_error", message=str(error))
+        if not self._route_stream_input_rejection(request, request_error):
+            self._send_finish_outputs_to_client(
+                [request.request_id],
+                request.client_index,
+                FinishReason.ERROR,
+                request_error,
+            )
+
+    def _route_stream_input_rejection(
+        self,
+        request: EngineCoreRequest,
+        error: RequestError | None,
+        mm_cache_miss_hashes: list[str] | None = None,
+    ) -> bool:
+        """Hand a rejected input of a persistent-state stream to the core
+        loop, which ends the stream it holds after freeing it."""
+        route = request.continuation or self.scheduler.has_unrecomputable_state
+        if route:
+            self.input_queue.put_nowait(
+                (
+                    EngineCoreRequestType.REJECTED_STREAM_INPUT,
+                    (request, error, mm_cache_miss_hashes),
+                )
+            )
+        return route
 
     def pause_scheduler(
         self,
@@ -2596,6 +2848,9 @@ class EngineCoreProc(EngineCore):
         """
         if mode not in get_args(PauseMode):
             raise ValueError(f"Invalid pause mode: {mode}")
+        if clear_cache and mode != "abort":
+            # A "wait" mode drains single requests, not streams.
+            self._refuse_while_state_held("clear the cache", mode == "wait")
 
         def engine_idle_callback(engine: "EngineCoreProc", future: Future[Any]) -> None:
             try:
@@ -2679,6 +2934,9 @@ class EngineCoreProc(EngineCore):
             )
         if release_weights and any(self.collective_rpc("has_incomplete_weight_update")):
             return "Preparing for a checkpoint requires completed weight updates"
+        if mode != "abort" and (held := self._held_state(streams_only=True)):
+            # Its drain ignores parked streams.
+            return f"Preparing for a checkpoint requires no held streams: {held}"
         self._checkpoint_state = CheckpointState.PREPARING
         self._checkpoint_release_weights = release_weights
         try:
@@ -2724,18 +2982,22 @@ class EngineCoreProc(EngineCore):
         client_index: int,
         finish_reason: FinishReason,
         error: RequestError | None = None,
+        terminal: bool = False,
+        mm_cache_miss_hashes: list[str] | None = None,
     ) -> None:
         outputs = [
-            EngineCoreOutput(req_id, [], finish_reason=finish_reason, error=error)
+            EngineCoreOutput(
+                req_id,
+                [],
+                finish_reason=finish_reason,
+                error=error,
+                terminal=terminal,
+                mm_cache_miss_hashes=mm_cache_miss_hashes,
+            )
             for req_id in req_ids
         ]
         eco = EngineCoreOutputs(finished_requests=req_ids, outputs=outputs)
         self.output_queue.put_nowait((client_index, eco))
-
-    def _send_abort_outputs_to_client(
-        self, req_ids: list[str], client_index: int
-    ) -> None:
-        self._send_finish_outputs_to_client(req_ids, client_index, FinishReason.ABORT)
 
     def _send_error_outputs_to_client(
         self, req_ids: list[str], client_index: int
@@ -2748,11 +3010,15 @@ class EngineCoreProc(EngineCore):
         # TODO(nick) this will be moved inside the scheduler
         if aborted_reqs:
             # Map client_index to list of request_ids that belong to that client.
-            by_client = defaultdict[int, set[str]](set)
+            by_client = defaultdict[tuple[int, bool], set[str]](set)
             for request in aborted_reqs:
-                by_client[request.client_index].add(request.request_id)
-            for client_index, req_ids in by_client.items():
-                self._send_abort_outputs_to_client(list(req_ids), client_index)
+                # An aborted state stream ends.
+                terminal = self.scheduler.has_unrecomputable_state and request.resumable
+                by_client[request.client_index, terminal].add(request.request_id)
+            for (client_index, terminal), req_ids in by_client.items():
+                self._send_finish_outputs_to_client(
+                    list(req_ids), client_index, FinishReason.ABORT, terminal=terminal
+                )
 
 
 class DPEngineCoreProc(EngineCoreProc):

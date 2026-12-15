@@ -1093,6 +1093,17 @@ class KVCacheManager:
             ids.extend(mgr.take_new_block_ids())
         return ids
 
+    def take_new_state_pages(self) -> dict[int, list[int]] | None:
+        """Drain the pages of non-recomputable groups allocated since the last
+        call, which the worker initializes, by KV cache group id (None when
+        there is none)."""
+        block_ids: dict[int, list[int]] = {}
+        for mgr in self.coordinator.single_type_managers:
+            if mgr.new_page_block_ids:
+                block_ids[mgr.kv_cache_group_id] = mgr.new_page_block_ids
+                mgr.new_page_block_ids = []
+        return block_ids or None
+
     def record_blocks_for_zeroing(self, request_id: str, start_token: int) -> None:
         """Re-record the request's blocks from start_token onwards for
         zeroing, e.g. blocks a failed async KV load left unwritten.

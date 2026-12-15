@@ -230,6 +230,10 @@ class SingleTypeKVCacheManager(ABC):
         # consume them and this manager's blocks get zeroed.
         self._record_new_block_ids = needs_kv_cache_zeroing and self.zeroes_new_blocks
         self.new_block_ids: list[int] = []
+        # Pages of a non-recomputable group allocated since the scheduler
+        # last drained them for the worker to initialize.
+        self.initializes_new_pages = not self.manager_config.recomputable
+        self.new_page_block_ids: list[int] = []
 
         # Mapping from request ID to blocks to track the blocks allocated
         # for each request, so that we can free the blocks when the request
@@ -573,6 +577,8 @@ class SingleTypeKVCacheManager(ABC):
             req_blocks.extend(new_blocks)
             if self._record_new_block_ids:
                 self.new_block_ids.extend(b.block_id for b in new_blocks)
+            if self.initializes_new_pages:
+                self.new_page_block_ids.extend(b.block_id for b in new_blocks)
             return null_blocks + cow_blocks + new_blocks
 
     def _num_unbacked_leading_blocks(self, num_tokens_main_model: int) -> int:
@@ -2106,6 +2112,21 @@ class MambaManager(SingleTypeKVCacheManager):
         prefill_chunk_alignment: int = 1
 
     block_table_token_alignment: ClassVar[int | None] = None
+
+    @classmethod
+    def layer_config(
+        cls, spec: KVCacheSpec, *, recomputable: bool = True, **params: Any
+    ) -> KVCacheLayerConfig:
+        config = cls.config(recomputable=recomputable, **params)
+        assert isinstance(config.params, MambaManager.Params)
+        if not recomputable and config.params.enable_prefix_caching:
+            # The prefix-caching allocator does not record the pages the
+            # worker initializes.
+            raise ValueError(
+                "enable_prefix_caching is not supported for a non-recomputable "
+                "state group"
+            )
+        return KVCacheLayerConfig(config, spec)
 
     @classmethod
     def can_share_block_table(cls, specs: Sequence[KVCacheSpec]) -> bool:

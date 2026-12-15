@@ -84,6 +84,7 @@ class Request:
         abort_immediately: bool = False,
         kv_hints: KvHintsEnvelope | None = None,
         block_hashes: list["BlockHash"] | None = None,
+        continuation: bool = False,
     ) -> None:
         self.request_id = request_id
         self.client_index = client_index
@@ -260,6 +261,10 @@ class Request:
         self.resumable = resumable
         # None entry in the queue means finished.
         self.streaming_queue: deque[StreamingUpdate | None] | None = None
+        # An input of an admitted persistent-state stream.
+        self.continuation = continuation
+        # Tokens compaction dropped; the worker adds it to each position.
+        self.position_offset = 0
 
         # If True, request should be aborted immediately after being added to
         # the scheduler so the connector's request_finished hook runs.
@@ -294,6 +299,7 @@ class Request:
             reasoning_parser_kwargs=request.reasoning_parser_kwargs,
             abort_immediately=request.abort_immediately,
             block_hashes=block_hashes,
+            continuation=request.continuation,
         )
 
     def append_output_token_ids(

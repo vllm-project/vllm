@@ -134,6 +134,9 @@ class StreamingInputOutputCollector(RequestOutputCollector):
     def __init__(self, output_kind: RequestOutputKind, request_id: str):
         super().__init__(output_kind, request_id)
         self._backlog: deque[RequestOutput] = deque()
+        # A persistent-state stream's input credits: one returns when the
+        # consumer takes the output that ends a turn.
+        self.credits: asyncio.Semaphore | None = None
 
     def put(self, output: RequestOutput | PoolingRequestOutput | Exception) -> None:
         if isinstance(output, Exception):
@@ -152,6 +155,7 @@ class StreamingInputOutputCollector(RequestOutputCollector):
         if self._backlog:
             self.output = self._backlog.popleft()
             self.ready.set()
+        self._return_credit(output)
         return output
 
     def get_nowait(self) -> RequestOutput | PoolingRequestOutput | None:
@@ -159,7 +163,14 @@ class StreamingInputOutputCollector(RequestOutputCollector):
         if self._backlog:
             self.output = self._backlog.popleft()
             self.ready.set()
+        self._return_credit(output)
         return output
+
+    def _return_credit(
+        self, output: RequestOutput | PoolingRequestOutput | None
+    ) -> None:
+        if self.credits is not None and _is_chunk_boundary(output):
+            self.credits.release()
 
 
 @dataclass(slots=True)
@@ -206,6 +217,7 @@ class RequestState:
         temperature: float | None = None,
         stream_input: bool = False,
         remote_prefill_cached_tokens: int | None = None,
+        state_stream: bool = False,
     ):
         self.request_id = request_id
         self.external_req_id = external_req_id
@@ -257,20 +269,26 @@ class RequestState:
         self.input_chunk_queue: deque[StreamingUpdate] | None = (
             deque() if stream_input else None
         )
+        # A persistent-state stream: each input replaces its history, and only
+        # the engine core's terminal output ends it.
+        self.state_stream = state_stream
 
     def apply_streaming_update(self, update: StreamingUpdate) -> None:
         # Apply the update to the request state.
         self.streaming_input = not update.final
-        # TODO also include relevant output tokens in new prompt here
-        #     (match scheduler behavior).
-        if update.prompt:
-            self.prompt = (
-                (self.prompt + update.prompt) if self.prompt else update.prompt
-            )
-        if self.prompt_token_ids:
-            self.prompt_token_ids.extend(update.prompt_token_ids or ())
+        if self.state_stream:
+            self._start_turn(update)
         else:
-            self.prompt_token_ids = gc_untrack(update.prompt_token_ids or [])
+            # TODO also include relevant output tokens in new prompt here
+            #     (match scheduler behavior).
+            if update.prompt:
+                self.prompt = (
+                    (self.prompt + update.prompt) if self.prompt else update.prompt
+                )
+            if self.prompt_token_ids:
+                self.prompt_token_ids.extend(update.prompt_token_ids or ())
+            else:
+                self.prompt_token_ids = gc_untrack(update.prompt_token_ids or [])
         assert self.prompt_token_ids is not None
         self.prompt_len = len(self.prompt_token_ids)
         if self.stats is not None:
@@ -295,6 +313,19 @@ class RequestState:
                 self.num_cached_tokens, self.num_cache_creation_tokens
             )
 
+    def _start_turn(self, update: StreamingUpdate) -> None:
+        """The new input replaces the prompt; per-turn output state restarts."""
+        self.prompt = update.prompt
+        self.prompt_token_ids = gc_untrack(update.prompt_token_ids or [])
+        if self.detokenizer is not None:
+            self.detokenizer.start_turn(update.prompt_token_ids)
+        if self.logprobs_processor is not None:
+            self.logprobs_processor.start_turn()
+        self.routed_experts_chunks.clear()
+        self.sampling_mask_chunks.clear()
+        self.weight_version_starts.clear()
+        self.sent_tokens_offset = 0
+
     @classmethod
     def from_new_request(
         cls,
@@ -306,6 +337,7 @@ class RequestState:
         queue: RequestOutputCollector | None,
         collect_stats: bool,
         stream_interval: int,
+        persistent_state: bool = False,
     ) -> "RequestState":
         remote_prefill_cached_tokens = None
         if sampling_params := request.sampling_params:
@@ -348,6 +380,7 @@ class RequestState:
             output_kind = request.pooling_params.output_kind
 
         assert request.external_req_id is not None
+        state_stream = persistent_state and request.resumable
         state = cls(
             request_id=request.request_id,
             external_req_id=request.external_req_id,
@@ -368,8 +401,12 @@ class RequestState:
             queue=queue,
             collect_stats=collect_stats,
             stream_interval=stream_interval,
-            stream_input=request.resumable,
+            # An admitted state stream has no prompt yet; it waits for its
+            # first input as a parked stream does.
+            stream_input=request.resumable
+            and not (state_stream and not request.prompt_token_ids),
             remote_prefill_cached_tokens=remote_prefill_cached_tokens,
+            state_stream=state_stream,
         )
         if state.stats is not None and sampling_params is not None:
             state.stats.is_watermarked = bool(sampling_params.watermarking)
@@ -597,6 +634,7 @@ class OutputProcessor:
         stream_interval: int = 1,
         tracing_enabled: bool = False,
         admission_stats: "SharedAdmissionStats | None" = None,
+        persistent_state: bool = False,
     ):
         self.collect_stats = collect_stats
         self.tokenizer = tokenizer
@@ -607,6 +645,7 @@ class OutputProcessor:
         self.lora_states = LoRARequestStates(collect_stats)
         self.tracing_enabled = tracing_enabled
         self.admission_stats = admission_stats
+        self.persistent_state = persistent_state
 
     def get_num_unfinished_requests(self):
         return len(self.request_states)
@@ -721,6 +760,7 @@ class OutputProcessor:
             queue=queue,
             collect_stats=self.collect_stats,
             stream_interval=self.stream_interval,
+            persistent_state=self.persistent_state,
         )
         self.request_states[request_id] = req_state
         if parent_req:
@@ -734,6 +774,10 @@ class OutputProcessor:
         self, req_state: RequestState, request: EngineCoreRequest, prompt: str | None
     ) -> None:
         """Queue a streaming update instead of immediately applying it."""
+        if not request.resumable and req_state.state_stream:
+            # The engine core's terminal output ends the stream, after any input it
+            # still runs.
+            return
         if not request.resumable:
             # Final request - just mark completion, don't add its dummy tokens.
             if req_state.input_chunk_queue is None:
@@ -892,6 +936,9 @@ class OutputProcessor:
             streaming_chunk_boundary = req_state.streaming_input and (
                 finish_reason not in (FinishReason.ABORT, FinishReason.ERROR)
             )
+            if req_state.state_stream:
+                # Only the engine core knows whether a finish ended the stream.
+                streaming_chunk_boundary = not engine_core_output.terminal
 
             # 4) Create and handle RequestOutput objects.
             if request_output := req_state.make_request_output(
@@ -923,7 +970,9 @@ class OutputProcessor:
                         req_state.input_chunk_queue = None
                 else:
                     self._finish_request(req_state)
-                    if req_state.streaming_input or not engine_core_output.finished:
+                    if (
+                        req_state.streaming_input and not engine_core_output.terminal
+                    ) or not engine_core_output.finished:
                         # EngineCore may still have the request: a stop string
                         # was detected here, or an in-flight streaming-input
                         # chunk may re-create the session.

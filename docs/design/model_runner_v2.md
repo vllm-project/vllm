@@ -210,6 +210,8 @@ A model state can capture CUDA graphs that run outside the model's forward pass,
 - `post_warmup()` runs at the end of the worker's warmup, after the stages that run the model and before the worker resets the random seed, activates JIT monitoring, freezes the heap and enables the GPU sync check. After a capture the workspace is locked, so the hook must not enlarge it.
 - `shutdown()` is called by `GPUModelRunner.shutdown` after the device synchronizes and before the runner releases the KV cache. The runner logs an exception from the hook and still releases its tensors. The hook must tolerate a model state whose initialization did not complete.
 
+For a model with persistent state, the engine core also has the runner recapture after a sleep, once all memory is resident again: the runner calls `clear_cudagraphs()` and then `capture_cudagraphs()` with `profile_only=False`.
+
 A runner that replaces `capture_model` and `needs_cudagraph_capture`, as the encoder-only runner does, calls none of the three graph hooks.
 
 ## Development Philosophy

@@ -413,6 +413,7 @@ def run_mixed_prefill_decode_warmup(
         decode_req_id: decode_prompt_len,
     }
     decode_prefill_output.total_num_scheduled_tokens = decode_prompt_len
+    _initialize_state_pages(model_runner, decode_prefill_output)
 
     decode_new_blocks = blocks.alloc(decode_block_deltas)
     cached_decode_req = CachedRequestData.make_empty()
@@ -462,6 +463,7 @@ def run_mixed_prefill_decode_warmup(
         )
         mixed_output.num_scheduled_tokens[req_id] = prefill_len
     mixed_output.total_num_scheduled_tokens = num_tokens
+    _initialize_state_pages(model_runner, mixed_output)
 
     cleanup_output = SchedulerOutput.make_empty()
     cleanup_output.finished_req_ids = {*decode_req_ids, *prefill_req_ids}
@@ -483,6 +485,22 @@ def run_mixed_prefill_decode_warmup(
     finally:
         model_runner.kv_connector.set_disabled(False)
     return True
+
+
+def _initialize_state_pages(
+    model_runner: GPUModelRunner, output: SchedulerOutput
+) -> None:
+    """Initialize the state pages the step's new requests were given."""
+    initializer = model_runner.state_page_initializer
+    if initializer is not None and output.scheduled_new_reqs:
+        output.new_state_block_ids = {
+            group_id: [
+                block_id
+                for req in output.scheduled_new_reqs
+                for block_id in req.block_ids[group_id]
+            ]
+            for group_id in initializer.group_ids
+        }
 
 
 def run_context_prefill_warmup(
@@ -540,6 +558,7 @@ def run_context_prefill_warmup(
     ]
     prefill_output.num_scheduled_tokens = dict.fromkeys(req_ids, query_len)
     prefill_output.total_num_scheduled_tokens = num_reqs * query_len
+    _initialize_state_pages(model_runner, prefill_output)
 
     cleanup_output = SchedulerOutput.make_empty()
     cleanup_output.finished_req_ids = set(req_ids)
@@ -797,6 +816,7 @@ def _warmup_kernels(
     prefill_output.scheduled_new_reqs = new_reqs
     prefill_output.num_scheduled_tokens = {rid: prompt_len for rid in req_ids}
     prefill_output.total_num_scheduled_tokens = prompt_len * num_reqs
+    _initialize_state_pages(model_runner, prefill_output)
 
     # Disable KV connector for warmup run.
     model_runner.kv_connector.set_disabled(True)
