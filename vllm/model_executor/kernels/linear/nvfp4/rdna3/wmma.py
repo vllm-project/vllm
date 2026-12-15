@@ -206,7 +206,7 @@ def _rdna3_nvfp4_wmma(
     SPLIT_K: fx.Constexpr,
     WORKGROUP_SPLIT_K: fx.Constexpr,
     PALETTE_IN_LDS: fx.Constexpr,
-    PAIRED_WEIGHT_LOADS: fx.Constexpr,
+    GROUPS_PER_LOAD: fx.Constexpr,
 ):
     MMA_M, MMA_N, MMA_K = 16, 16, 16
     WAVE_GROUPS = WAVE_GROUPS_M * WAVE_GROUPS_N
@@ -268,16 +268,7 @@ def _rdna3_nvfp4_wmma(
     HAS_EMPTY_K_STAGES = REAL_K_STAGES % (SPLIT_K * WORKGROUP_SPLIT_K) != 0
     HAS_K_TAIL = k % STAGE_K != 0
     HAS_N_TAIL = n % BLOCK_N != 0
-    groups_per_load = 1
-    if fx.const_expr(
-        PAIRED_WEIGHT_LOADS
-        and not RIGHT_IN_REGISTERS
-        and not HAS_N_TAIL
-        and STAGE_K % (2 * NVFP4_GROUP_SIZE) == 0
-        and k % (STAGE_K * K_UNROLL * SPLIT_K * WORKGROUP_SPLIT_K) == 0
-    ):
-        # Two K16 groups share one vector weight load and one scale load.
-        groups_per_load = 2
+    if fx.const_expr(GROUPS_PER_LOAD == 2):
         packed_pairs = fx.flat_divide(b_packed_buffer, (1, 1, 1, 16))
         scale_pairs = fx.flat_divide(b_scale_buffer, (1, 1, 1, 2))
         packed_pair_copy = fx.make_copy_atom(
@@ -409,9 +400,9 @@ def _rdna3_nvfp4_wmma(
         # are consecutive within a packed tile and in the stage's LDS layout.
         REPACKED_K_GROUPS = STAGE_K // NVFP4_GROUP_SIZE
         REPACKED_GROUPS = GROUP_TILE_N * REPACKED_K_GROUPS
-        GROUPS_PER_WAVE_GROUP_LOAD = THREADS_PER_GROUP * groups_per_load
+        GROUPS_PER_WAVE_GROUP_LOAD = THREADS_PER_GROUP * GROUPS_PER_LOAD
         LOADS_PER_THREAD = fx.ceildiv(REPACKED_GROUPS, GROUPS_PER_WAVE_GROUP_LOAD).value
-        GROUPS_PER_THREAD = LOADS_PER_THREAD * groups_per_load
+        GROUPS_PER_THREAD = LOADS_PER_THREAD * GROUPS_PER_LOAD
         repacked_words = fx.make_rmem_tensor(2 * GROUPS_PER_THREAD, fx.Uint32)
         repacked_scales = fx.make_rmem_tensor(GROUPS_PER_THREAD, fx.Uint8)
 
@@ -572,11 +563,11 @@ def _rdna3_nvfp4_wmma(
         # K128 stores wrap around the banks within a row. Flip lane bit 3
         # on alternate groups of four producers (two for paired loads).
         # Use the same permutation for the global load and the LDS store.
-        b_lane = b_lane ^ ((b_lane & (4 // groups_per_load)) * (2 * groups_per_load))
+        b_lane = b_lane ^ ((b_lane & (4 // GROUPS_PER_LOAD)) * (2 * GROUPS_PER_LOAD))
 
     def load_tiled_stage(tile_k, repacked_words, repacked_scales):
         for load in fx.range_constexpr(LOADS_PER_THREAD):
-            group_id = (b_lane + load * THREADS_PER_GROUP) * groups_per_load
+            group_id = (b_lane + load * THREADS_PER_GROUP) * GROUPS_PER_LOAD
             local_column = group_id // REPACKED_K_GROUPS
             local_k_group = group_id % REPACKED_K_GROUPS
             column = output_group_col * GROUP_TILE_N + local_column
@@ -587,19 +578,19 @@ def _rdna3_nvfp4_wmma(
                 else group_id < REPACKED_GROUPS
             )
             if valid:
-                slot = load * groups_per_load
+                slot = load * GROUPS_PER_LOAD
                 if fx.const_expr(PACKED_STAGE_OFFSET):
-                    packed = fx.make_rmem_tensor(8 * groups_per_load, fx.Uint8)
-                    scales = fx.make_rmem_tensor(groups_per_load, fx.Uint8)
+                    packed = fx.make_rmem_tensor(8 * GROUPS_PER_LOAD, fx.Uint8)
+                    scales = fx.make_rmem_tensor(GROUPS_PER_LOAD, fx.Uint8)
                     copy_scalar_stage(
-                        tile_k, group_id, packed, scales, groups_per_load == 2
+                        tile_k, group_id, packed, scales, GROUPS_PER_LOAD == 2
                     )
                     words = packed.load().bitcast(fx.Uint32)
-                    for word in fx.range_constexpr(2 * groups_per_load):
+                    for word in fx.range_constexpr(2 * GROUPS_PER_LOAD):
                         repacked_words[2 * slot + word] = words[word]
-                    for i in fx.range_constexpr(groups_per_load):
+                    for i in fx.range_constexpr(GROUPS_PER_LOAD):
                         repacked_scales[slot + i] = scales[i]
-                elif fx.const_expr(groups_per_load == 2):
+                elif fx.const_expr(GROUPS_PER_LOAD == 2):
                     coord = (
                         0,
                         0,
@@ -728,16 +719,16 @@ def _rdna3_nvfp4_wmma(
 
     def publish_tiled_stage(tile_k, stage):
         for load in fx.range_constexpr(LOADS_PER_THREAD):
-            first_group = (b_lane + load * THREADS_PER_GROUP) * groups_per_load
+            first_group = (b_lane + load * THREADS_PER_GROUP) * GROUPS_PER_LOAD
             valid = (
                 True
                 if REPACKED_GROUPS % GROUPS_PER_WAVE_GROUP_LOAD == 0
                 else first_group < REPACKED_GROUPS
             )
             if valid:
-                for group in fx.range_constexpr(groups_per_load):
+                for group in fx.range_constexpr(GROUPS_PER_LOAD):
                     group_id = first_group + group
-                    slot = load * groups_per_load + group
+                    slot = load * GROUPS_PER_LOAD + group
                     lo0, lo1, hi0, hi1 = load_palette_row(repacked_scales[slot])
                     valid_k = None
                     if fx.const_expr(HAS_K_TAIL or HAS_EMPTY_K_STAGES):
@@ -1031,7 +1022,7 @@ def _launch_nvfp4_wmma(
     SPLIT_K: fx.Constexpr,
     WORKGROUP_SPLIT_K: fx.Constexpr,
     PALETTE_IN_LDS: fx.Constexpr,
-    PAIRED_WEIGHT_LOADS: fx.Constexpr,
+    GROUPS_PER_LOAD: fx.Constexpr,
 ):
     m = fx.get_scalar(a.shape[0])
     WAVE_GROUPS = WAVE_GROUPS_M * WAVE_GROUPS_N
@@ -1068,7 +1059,7 @@ def _launch_nvfp4_wmma(
         SPLIT_K=SPLIT_K,
         WORKGROUP_SPLIT_K=WORKGROUP_SPLIT_K,
         PALETTE_IN_LDS=PALETTE_IN_LDS,
-        PAIRED_WEIGHT_LOADS=PAIRED_WEIGHT_LOADS,
+        GROUPS_PER_LOAD=GROUPS_PER_LOAD,
     ).launch(
         grid=(
             fx.ceildiv(m, BLOCK_M) * fx.ceildiv(n, BLOCK_N) * SPLIT_K,
@@ -1157,7 +1148,7 @@ def packed_wmma(
         SPLIT_K=config.split_k,
         WORKGROUP_SPLIT_K=config.workgroup_split_k,
         PALETTE_IN_LDS=config.palette_in_lds,
-        PAIRED_WEIGHT_LOADS=config.paired_weight_loads,
+        GROUPS_PER_LOAD=config.weight_groups_per_load(n, k),
     )
     if compiled is not None:
         _compiled_wmmas[key] = compiled

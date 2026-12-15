@@ -111,7 +111,11 @@ def select_config(
                 and not small_m.right_in_registers
                 and not small_m.lanes_per_column
             ):
-                return replace(small_m, lds_mode="swizzle")
+                return replace(
+                    small_m,
+                    lds_mode="swizzle",
+                    palette_in_lds=small_m.group_tile_n == 16,
+                )
             return small_m
         chunk_rows, _ = select_decoded_matmul_config(m, n, k, num_cu)
         if chunk_rows:
@@ -159,7 +163,6 @@ def select_config(
                 traversal_group_m=4,
                 k_unroll=1,
                 left_in_registers=False,
-                paired_weight_loads=True,
             )
         if (
             m >= 512
@@ -174,7 +177,7 @@ def select_config(
                 and k == 8192
             )
         ):
-            paired_loads = k == 8192 and m <= 10240
+            cache_palette = k == 8192 and m <= 10240
             # At 512 rows the wider tile spills accumulators; one column wave
             # with a two-stage K unroll keeps the same weight reuse at lower cost.
             short_tile = m == 512
@@ -185,10 +188,9 @@ def select_config(
                 waves_per_group_m=4,
                 waves_per_group_n=1 if short_tile else 2,
                 traversal_group_m=4,
-                k_unroll=4 if 512 < m <= 2048 or paired_loads else 2,
+                k_unroll=4 if 512 < m <= 2048 or cache_palette else 2,
                 left_in_registers=short_tile,
-                palette_in_lds=paired_loads,
-                paired_weight_loads=paired_loads or short_tile,
+                palette_in_lds=cache_palette,
             )
     config = _select_gemm_config(
         m,
@@ -221,8 +223,15 @@ def _select_short_prefill(
     # to keep enough workgroups in flight.
     if 20 * num_cu <= n <= 64 * num_cu and m > 48 and 4096 <= k <= 12288:
         rows = cdiv(m, 32) * 32
+        # Each 32-column K64 tile has 64 vector loads. Two waves
+        # cover them at M96 except near 50 columns per CU, where
+        # three waves with narrower loads were faster on gfx1151.
         columns, waves_m, waves_n = 32, rows // 32, 1
-        split, local_split = 4, 1
+        split = 4
+        if rows == 96 and k % 512 == 0 and not 48 * num_cu < n < 56 * num_cu:
+            waves_m = 2
+            split = 2 if n >= 56 * num_cu else 4
+        local_split = 1
     elif n >= 128 * num_cu and m <= 96:
         # The standard 64-row tile is faster at these strides and grid sizes.
         if 32 < m <= 48 and k % 16384 == 0:
@@ -242,16 +251,6 @@ def _select_short_prefill(
             columns, waves_n = 32, 2 if rows <= 48 else 1
     else:
         return None
-    # On gfx1151 the six-fragment 96x32 tile spills at deep K strides.
-    # Single loads reduce scratch while retaining the same wave layout.
-    single_loads = (
-        rows == 96
-        and waves_m == 2
-        and columns == 32
-        and k >= 10240
-        and k % 1024 == 0
-        and k % 8192 >= 2048
-    )
     return NvFp4GemmConfig(
         group_tile_m=rows,
         group_tile_n=columns,
@@ -260,7 +259,6 @@ def _select_short_prefill(
         split_k=split,
         workgroup_split_k=local_split,
         palette_in_lds=True,
-        paired_weight_loads=not single_loads,
         packed_stage_offset=True,
     )
 
@@ -455,7 +453,6 @@ def _select_narrow_prefill(
                     waves_per_group_n=1,
                     split_k=4,
                     palette_in_lds=True,
-                    paired_weight_loads=True,
                     packed_stage_offset=True,
                 )
             # Reduce equal K slices within each 16-column tile.
@@ -465,7 +462,6 @@ def _select_narrow_prefill(
                 waves_per_group_n=1,
                 workgroup_split_k=workgroup_split_k,
                 palette_in_lds=True,
-                paired_weight_loads=True,
             )
     if (
         96 <= m <= 144
@@ -505,7 +501,6 @@ def _select_narrow_prefill(
             workgroup_split_k=4,
             k_unroll=1,
             palette_in_lds=True,
-            paired_weight_loads=True,
         )
     if (
         448 <= m <= 640
@@ -845,7 +840,6 @@ def _select_gemm_config(
                 waves_per_group_m=2,
                 traversal_group_m=4,
                 left_in_registers=keep_a_in_registers,
-                paired_weight_loads=keep_a_in_registers,
             )
         if (192 * num_cu <= n <= 512 * num_cu and k >= 2048) or (
             n >= 1024 * num_cu and 4608 <= k <= 6144
@@ -858,6 +852,7 @@ def _select_gemm_config(
                     group_tile_n=32,
                     waves_per_group_m=2,
                     waves_per_group_n=1,
+                    palette_in_lds=rdna35_bf16 and 4096 <= k <= 6144,
                 )
             return NvFp4GemmConfig(
                 group_tile_m=128,
@@ -879,9 +874,10 @@ def _select_gemm_config(
                 config,
                 lds_stages=2,
                 lds_mode="swizzle",
-                paired_weight_loads=True,
                 palette_in_lds=True,
             )
+        if rdna35_bf16 and m <= 64 and n % 64 == 0 and config.split_k == 4:
+            return replace(config, palette_in_lds=True)
         return config
     if m <= 160:
         if m <= 32:
@@ -907,8 +903,15 @@ def _select_gemm_config(
             waves_per_group_n=2 if tile_m == 128 else 1,
             lds_stages=2 if deep_k else 1,
             lds_mode="swizzle" if deep_k else "padding",
-            paired_weight_loads=deep_k,
-            palette_in_lds=deep_k,
+            palette_in_lds=deep_k
+            or (
+                rdna35_bf16
+                and tile_m == 64
+                and 96 < m <= 128
+                and n <= 192 * num_cu
+                and n % 64 == 0
+                and k % 128 == 0
+            ),
         )
         return _split_k(config, m, n, k, 2 * num_cu, 4)
 
@@ -937,15 +940,14 @@ def _select_gemm_config(
             return NvFp4RowSplitConfig(split_row, bulk, tail)
 
     if m >= 1536 and 192 * num_cu <= n <= 512 * num_cu and k == 2048:
-        paired = bf16_aligned and m % 64 == 0 and n % 64 == 0
-        if m >= 4096 and (not paired or n < 224 * num_cu or m > 8192):
+        aligned_tile = bf16_aligned and m % 64 == 0 and n % 64 == 0
+        if m >= 4096 and (not aligned_tile or n < 224 * num_cu or m > 8192):
             return None
         # A smaller tile keeps more workgroups resident when K reuse is short.
         return NvFp4GemmConfig(
             group_tile_m=64,
             waves_per_group_m=2,
             traversal_group_m=4,
-            paired_weight_loads=paired,
         )
     if m >= 2048 and 224 * num_cu <= n <= 320 * num_cu and k >= 28672:
         if bf16_aligned and m % 256 == 0 and m <= 3072 and n % 64 == 0 and k % 256 == 0:
@@ -961,7 +963,6 @@ def _select_gemm_config(
                 k_unroll=4,
                 left_in_registers=False,
                 palette_in_lds=True,
-                paired_weight_loads=True,
             )
         return NvFp4GemmConfig(
             group_tile_m=128,
@@ -993,21 +994,20 @@ def _select_gemm_config(
                 traversal_group_m=4,
             )
         if 384 * num_cu <= n <= 416 * num_cu and 26624 <= k <= 28672:
-            paired_loads = (
+            aligned_tile = (
                 bf16_aligned and m % 16 == 0 and n % 128 == 0 and k % 256 == 0
             )
             # Both K64 tiles fit in 32 KiB. Two unrolled steps were
             # faster than four with the compact XOR layout on gfx1151.
-            swizzle = rdna35_bf16 and paired_loads
+            swizzle = rdna35_bf16 and aligned_tile
             return NvFp4GemmConfig(
                 group_tile_m=128,
                 group_tile_n=128,
                 waves_per_group_m=2,
                 waves_per_group_n=4,
                 traversal_group_m=4,
-                k_unroll=4 if paired_loads and not swizzle else 2,
+                k_unroll=4 if aligned_tile and not swizzle else 2,
                 left_in_registers=False,
-                paired_weight_loads=paired_loads,
                 lds_mode="swizzle" if swizzle else "padding",
             )
     if (
@@ -1020,13 +1020,6 @@ def _select_gemm_config(
             group_tile_m=64,
             waves_per_group_m=2,
             traversal_group_m=4,
-            paired_weight_loads=(
-                bf16_aligned
-                and m % 64 == 0
-                and n % 64 == 0
-                and k % 256 == 0
-                and (m >= 1536 or k > 8192)
-            ),
         )
     if 128 * num_cu <= n <= 512 * num_cu and k <= 4096 and m < 1024:
         # Short K leaves less time to amortize the large tiles' staging cost.
@@ -1051,8 +1044,8 @@ def _select_gemm_config(
     # NVFP4 decode. Prefer a smaller tile on short projections to keep the
     # number of independent workgroups up.
     if cdiv(m, 256) * cdiv(n, 128) < 2 * num_cu:
-        # Padded K32 tiles fit twice in 30 KiB. Shorter grids still favor
-        # the extra resident workgroups of a single stage.
+        # A 64-row tile lets two waves cover one full round of K32
+        # weight pairs while retaining two LDS slots and a cached palette.
         double_buffer = (
             rdna35_bf16
             and 2048 <= m <= 2304
@@ -1062,9 +1055,10 @@ def _select_gemm_config(
             and k % 4096 == 0
         )
         return NvFp4GemmConfig(
-            group_tile_m=128 if m > 320 else 64,
+            group_tile_m=128 if m > 320 and not double_buffer else 64,
             stage_k=32 if m > 320 else 64,
-            waves_per_group_m=2,
+            waves_per_group_m=1 if double_buffer else 2,
+            palette_in_lds=double_buffer,
             traversal_group_m=4,
             left_in_registers=False,
             lds_mode="swizzle" if double_buffer else "padding",
@@ -1096,7 +1090,6 @@ def _select_gemm_config(
             traversal_group_m=4,
             k_unroll=1,
             left_in_registers=False,
-            paired_weight_loads=True,
             lds_mode="swizzle" if swizzle else "padding",
             lds_stages=2 if double_buffer else 1,
         )

@@ -1055,6 +1055,25 @@ def test_rdna35_nvfp4_dot_crossover_tracks_grid_size():
             assert config.workgroup_split_k == (1 if m == 24 else 8)
 
 
+def test_rdna3_nvfp4_weight_load_width():
+    from dataclasses import replace
+
+    from vllm.model_executor.kernels.linear.nvfp4.rdna3.config import NvFp4GemmConfig
+
+    tile = NvFp4GemmConfig(group_tile_n=32, stage_k=128)
+    assert tile.weight_groups_per_load(64, 4096) == 2
+    assert tile.weight_groups_per_load(63, 4096) == 1
+    assert tile.weight_groups_per_load(64, 4080) == 1
+    assert replace(tile, right_in_registers=True).weight_groups_per_load(64, 4096) == 1
+    assert replace(tile, wave_groups_n=2).weight_groups_per_load(96, 4096) == 1
+    assert replace(tile, workgroup_split_k=2).weight_groups_per_load(64, 4352) == 1
+    assert replace(tile, split_k=2).weight_groups_per_load(64, 4096) == 1
+    # 128 pairs cannot be distributed evenly across three or five waves.
+    for waves in (3, 5):
+        uneven = replace(tile, waves_per_group_m=waves, waves_per_group_n=1)
+        assert uneven.weight_groups_per_load(64, 4096) == 1
+
+
 def test_rdna3_nvfp4_schedules():
     from vllm.model_executor.kernels.linear.nvfp4.rdna3.config import (
         NvFp4GemmConfig,
@@ -1088,18 +1107,30 @@ def test_rdna3_nvfp4_schedules():
         assert isinstance(config, NvFp4GemmConfig)
         assert (config.group_tile_m, config.split_k) == (rows, splits)
 
-    for m, k, paired in [
-        (48, 14336, True),
-        (64, 14336, True),
-        (65, 12288, False),
-        (96, 14336, False),
-        (96, 16384, True),
-        (96, 17408, True),
-        (96, 24576, True),
+    for m, k, groups in [
+        (48, 14336, 2),
+        (64, 14336, 2),
+        (65, 12288, 1),
+        (96, 14336, 1),
+        (96, 16384, 2),
+        (96, 17408, 2),
+        (96, 24576, 2),
     ]:
         config = select(m, 4096, k, cu=20, is_rdna35=True).config
         assert isinstance(config, NvFp4GemmConfig)
-        assert config.paired_weight_loads is paired
+        assert config.weight_groups_per_load(4096, k) == groups
+
+    for m, n, threads, groups in [
+        (96, 512, 64, 2),
+        (96, 1024, 96, 1),
+        (96, 1152, 64, 2),
+        (128, 512, 128, 1),
+        (2048, 512, 64, 2),
+    ]:
+        config = select(m, n, 8192, cu=20, is_rdna35=True).config
+        assert isinstance(config, NvFp4GemmConfig)
+        assert config.group_threads == threads
+        assert config.weight_groups_per_load(n, 8192) == groups
 
     for m, columns in [(4095, 128), (4096, 256), (4162, 256), (6301, 256), (8192, 512)]:
         config = select(m, 5120, 6144, cu=20, is_rdna35=True).config

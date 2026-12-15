@@ -77,7 +77,6 @@ def _small_wmma(m: int, n: int, k: int, num_cu: int) -> Schedule:
                 right_cache_modifier=4 if wide else 6,
                 left_in_registers=wide,
                 palette_in_lds=True,
-                paired_weight_loads=wide,
                 packed_stage_offset=not wide,
             )
         )
@@ -122,12 +121,6 @@ def _small_wmma(m: int, n: int, k: int, num_cu: int) -> Schedule:
     local_split = 1
     if columns == 16 and m <= 64:
         local_split, split = 2, 1
-    paired = (
-        columns >= 32
-        and k % (128 * split) == 0
-        and not (rows == 32 and columns == 64)
-        and not (deep and rows >= 64)
-    )
     return Schedule(
         NvFp4GemmConfig(
             group_tile_m=rows,
@@ -139,7 +132,6 @@ def _small_wmma(m: int, n: int, k: int, num_cu: int) -> Schedule:
             right_cache_modifier=6 if m <= 32 else 4,
             palette_in_lds=True,
             packed_stage_offset=True,
-            paired_weight_loads=paired,
         )
     )
 
@@ -180,7 +172,6 @@ def _prefill(m: int, n: int, k: int, num_cu: int) -> Schedule:
             k_unroll=4 if columns == 32 and rows == 128 else 2,
             right_cache_modifier=6 if m <= 128 else 0,
             palette_in_lds=True,
-            paired_weight_loads=columns == 64 and split == 1,
             packed_stage_offset=m <= 512,
         )
     )
