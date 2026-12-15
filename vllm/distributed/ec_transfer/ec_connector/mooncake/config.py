@@ -65,8 +65,6 @@ class MooncakeECConfig:
     buffer_device: str
     control_host: str
     control_port: int
-    tp_size: int
-    shards_per_replica: int
     control_addr: str
     control_timeout_ms: int
     push_wait_timeout_s: float
@@ -76,16 +74,11 @@ class MooncakeECConfig:
     store_max_pending_bytes: int = 2 * 1024**3
     store_read_buffer_bytes: int = 128 * 1024**2
 
-    def shard_port(self, pcp_rank: int, tp_rank: int) -> int:
-        return self.control_port + pcp_rank * self.tp_size + tp_rank
-
     @classmethod
     def from_vllm_config(cls, vllm_config: VllmConfig) -> MooncakeECConfig:
         parallel_config = vllm_config.parallel_config
         ec_config = vllm_config.ec_transfer_config
         assert ec_config is not None
-        pcp_size = parallel_config.prefill_context_parallel_size
-        shards_per_replica = pcp_size * parallel_config.tensor_parallel_size
 
         if ec_config.is_ec_producer:
             if parallel_config.tensor_parallel_size > 1:
@@ -95,11 +88,6 @@ class MooncakeECConfig:
             if parallel_config.pipeline_parallel_size > 1:
                 raise ValueError(
                     "ECMooncakeConnector producers do not support pipeline parallelism."
-                )
-            if pcp_size > 1:
-                raise ValueError(
-                    "ECMooncakeConnector producers require "
-                    "prefill_context_parallel_size=1."
                 )
             if parallel_config.data_parallel_size > 1:
                 raise ValueError(
@@ -126,6 +114,9 @@ class MooncakeECConfig:
                     "cross_encoder_cache requires mm_processor_cache_gb > 0 "
                     "to preserve content identifiers across Encoders and restarts"
                 )
+        shards_per_replica = parallel_config.tensor_parallel_size
+        if ec_config.is_ec_consumer:
+            shards_per_replica *= parallel_config.prefill_context_parallel_size
         control_port = int(ec_config.ec_port) + (
             parallel_config.data_parallel_index * shards_per_replica
         )
@@ -140,8 +131,6 @@ class MooncakeECConfig:
             buffer_device=str(ec_config.ec_buffer_device or "cuda").lower(),
             control_host=str(ec_config.ec_ip),
             control_port=control_port,
-            tp_size=parallel_config.tensor_parallel_size,
-            shards_per_replica=shards_per_replica,
             control_addr=make_zmq_path("tcp", ec_config.ec_ip, control_port),
             control_timeout_ms=max(
                 1,

@@ -45,8 +45,7 @@ address with `--ec-consumer-zmq-addrs`.
 ### Encoder (producer)
 
 The producer must run with `tensor_parallel_size=1`,
-`prefill_context_parallel_size=1`, `pipeline_parallel_size=1`,
-and `data_parallel_size=1`.
+`pipeline_parallel_size=1`, and `data_parallel_size=1`.
 
 ```bash
 CUDA_VISIBLE_DEVICES=0 vllm serve Qwen/Qwen2.5-VL-3B-Instruct \
@@ -161,4 +160,4 @@ consumer as described in
 | Proxy startup error about E+PD only | `--ec-consumer-zmq-addrs` used with a real `--prefill-servers-urls`. |
 | Consumer waits then errors; encoder never finishes the push | `--ec-consumer-zmq-addrs` does not match consumer `ec_ip`/`ec_port`, or producer/consumer protocols differ. |
 | TCP transfers stall on a host that also has RDMA | Export `MC_FORCE_TCP=1`. |
-| Producer rejected at startup | Encoder used tensor, prefill context, pipeline, or data parallelism. Keep the producer unsharded. |
+| Producer rejected at startup | Encoder used tensor, pipeline, or data parallelism. Keep the producer unsharded. |

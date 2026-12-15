@@ -163,14 +163,14 @@ layout. Supply the PCP-rank-0, TP-rank-0 address for each DP replica in DP-rank
 order. Replica `r` uses
 `ec_port + r * prefill_context_parallel_size * tensor_parallel_size`. The
 connector discovers the other shards on the first pipeline stage. For example,
-DP=2, PCP=2, TP=2, `ec_port=19019`:
+DP=2, PCP=1, TP=2, `ec_port=19019`:
 
 ```json
 {
   "role": "prefill_decode",
   "url": "http://pd-host:8002",
   "dp_size": 2,
-  "ec_zmq_addrs": ["tcp://pd-host:19019", "tcp://pd-host:19023"]
+  "ec_zmq_addrs": ["tcp://pd-host:19019", "tcp://pd-host:19021"]
 }
 ```
 
