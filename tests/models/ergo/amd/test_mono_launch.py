@@ -41,6 +41,18 @@ from vllm.config import (
 )
 from vllm.platforms import current_platform
 
+
+def _on_gfx950() -> bool:
+    if not (current_platform.is_rocm() and torch.cuda.is_available()):
+        return False
+    from vllm.platforms.rocm import on_gfx950
+
+    return on_gfx950()
+
+
+# ---------------------------------------- refusals on real VllmConfigs (ROCm)
+
+
 CHECKPOINT = {
     "architectures": ["ErgoForCausalLM"],
     "model_type": "ergo",
@@ -69,14 +81,6 @@ CHECKPOINT = {
     "moe_expert_output_rms_norm": True,
     "moe_routed_scaling_factor": 2.8284271247461903,
 }
-
-
-def _on_gfx950() -> bool:
-    if not (current_platform.is_rocm() and torch.cuda.is_available()):
-        return False
-    from vllm.platforms.rocm import on_gfx950
-
-    return on_gfx950()
 
 
 # ------------------------------------------------------------ refusals (CPU)

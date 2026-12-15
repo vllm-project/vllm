@@ -10,7 +10,9 @@ model. A deployment it cannot serve is refused at startup with every reason,
 and the launch inserts the next layer's KV only into a cache laid out as it
 addresses it.
 
-The host-side parts run on CPU; the build checks need FlyDSL (compile only).
+Everything here runs on a CPU; the build checks need FlyDSL (compile only).
+The refusals on real `VllmConfig`s, which need the ROCm platform's CUDA-graph
+settings, are in `test_mono_launch.py`.
 """
 
 from types import SimpleNamespace
@@ -71,7 +73,7 @@ def test_only_full_graph_captures_run_mono(step, mode):
 
 
 # ---------------------------------------------------------------- refusals
-# `tests/models/ergo/test_amd_mono.py` checks the refusals on real VllmConfigs
+# `test_mono_launch.py` checks the refusals on real VllmConfigs
 # (TP, EP, shapes, eager, DBO, the watchdog); these are
 # the rest, on a stand-in config.
 
@@ -108,7 +110,7 @@ def _config(**over):
 
 @pytest.fixture
 def refusals(monkeypatch):
-    # the GPU and FlyDSL checks: test_amd_mono.py runs on the device
+    # the GPU and FlyDSL checks: test_mono_launch.py runs on the device
     monkeypatch.setattr(runtime, "_device_refusals", lambda: [])
     return lambda **over: runtime.config_refusals(_config(**over))
 

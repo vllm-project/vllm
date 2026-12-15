@@ -281,20 +281,17 @@ steps:
   - vllm/v1/attention/backends/rocm_aiter_fa.py
   - vllm/model_executor/model_loader/reload/
   - tests/models/common/specialized_decode/reference.py
-  - tests/models/ergo/test_amd_mono.py
-  - tests/models/ergo/mono_reference.py
-  - tests/models/ergo/test_mono_decode.py
-  - tests/models/ergo/test_mono_numerics.py
-  - tests/models/ergo/test_mono_layers.py
+  - tests/models/ergo/amd/mono_reference.py
+  - tests/models/ergo/amd/test_mono_launch.py
+  - tests/models/ergo/amd/test_mono_numerics.py
+  - tests/models/ergo/amd/test_mono_layers.py
   commands:
-  - pytest -v -s tests/models/ergo/test_amd_mono.py
-  # when the launch serves a step, the remaining refusals and compile-only
-  # builds (host side)
-  - pytest -v -s tests/models/ergo/test_mono_decode.py
+  # one layer launch against a float64 reference of the layer
+  - pytest -v -s tests/models/ergo/amd/test_mono_launch.py
   # one launch, stage by stage, against vLLM's own ops; graph replay
-  - pytest -v -s tests/models/ergo/test_mono_numerics.py
+  - pytest -v -s tests/models/ergo/amd/test_mono_numerics.py
   # a whole step of ErgoModel.forward with the launch against the stock layers
-  - pytest -v -s tests/models/ergo/test_mono_layers.py
+  - pytest -v -s tests/models/ergo/amd/test_mono_layers.py
 
 - label: ":amd: (MI355) MiniMax M3 MonoKernel"
   key: minimax-m3-monokernel-mi355

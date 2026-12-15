@@ -21,7 +21,7 @@ Then: the outputs are bit for bit alike on every rank and run to run, the
 amd_kernels packed wo / wqkv build bit for bit the row-major one, and two step
 widths' launches replayed in one CUDA graph with the ranks out of step.
 
-`tests/models/ergo/test_amd_mono.py` holds the launch against a float64
+`tests/models/ergo/amd/test_mono_launch.py` holds the launch against a float64
 reference of the whole layer at TP4 / TP8 and every build option (TP-sharded
 experts, the MXFP8 shared expert, rows up to 32, a KV cache past 4 GiB); this
 file does not repeat those.
@@ -31,7 +31,7 @@ import pytest
 import ray
 import torch
 
-from tests.models.ergo import mono_reference as M
+from tests.models.ergo.amd import mono_reference as M
 from tests.utils import multi_process_parallel
 
 TP = 8

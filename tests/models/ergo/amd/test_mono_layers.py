@@ -26,7 +26,7 @@ import pytest
 import ray
 import torch
 
-from tests.models.ergo import mono_reference as M
+from tests.models.ergo.amd import mono_reference as M
 from tests.utils import multi_process_parallel
 
 TP = 8
