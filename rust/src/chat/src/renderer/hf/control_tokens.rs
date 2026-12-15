@@ -15,8 +15,11 @@ use serde_json::Value as JsonValue;
 use thiserror_ext::AsReport as _;
 use vllm_text::tokenizer::{AddedTokens, DynTokenizer, Tokenizer};
 
-use super::template::{TemplateContext, template_literal_text};
-use crate::error::{Error, Result, bail_chat_template_render, chat_template_render};
+use super::template::{CompiledChatTemplate, TemplateContext, template_literal_text};
+use crate::error::{
+    Error, Result, bail_chat_template_render, bail_invalid_chat_template_kwargs,
+    chat_template_render,
+};
 
 /// Wraps each control-token spelling in client text; Transformers'
 /// `_CONTROL_TOKEN_START` and `_CONTROL_TOKEN_END`.
@@ -53,6 +56,56 @@ pub(crate) fn select_control_tokens<'t>(
         })
         .cloned()
         .collect())
+}
+
+/// Take `sanitize_control_tokens` out of the template kwargs, where requests
+/// and server defaults set it: Transformers' `apply_chat_template` takes it as
+/// an argument, so templates never see it.
+pub(super) fn take_sanitize_control_tokens(
+    kwargs: &mut HashMap<String, JsonValue>,
+) -> Result<Option<bool>> {
+    match kwargs.remove("sanitize_control_tokens") {
+        None | Some(JsonValue::Null) => Ok(None),
+        Some(JsonValue::Bool(sanitize)) => Ok(Some(sanitize)),
+        Some(other) => bail_invalid_chat_template_kwargs!(
+            "template kwarg `sanitize_control_tokens` must be a boolean or null, got {other}"
+        ),
+    }
+}
+
+/// What `sanitize_control_tokens` reads from the checkpoint.
+pub(super) struct Sanitization {
+    pub(super) tokenizer: DynTokenizer,
+    pub(super) chat_control_tokens: Option<Vec<String>>,
+    /// The checkpoint's `sanitize_control_tokens`, for requests that leave it
+    /// unset.
+    pub(super) by_default: bool,
+}
+
+impl Sanitization {
+    /// The sanitizer of `template` when the request sanitizes, as `requested`
+    /// or else by default; `None` also when the template has no control tokens.
+    /// Like Transformers, it selects the control tokens of the template the
+    /// request renders with.
+    pub(super) fn sanitizer<'t>(
+        &self,
+        template: &'t CompiledChatTemplate,
+        requested: Option<bool>,
+    ) -> Result<Option<&'t ControlTokenSanitizer>> {
+        if !requested.unwrap_or(self.by_default) {
+            return Ok(None);
+        }
+        if let Some(sanitizer) = template.sanitizer.get() {
+            return Ok(sanitizer.as_ref());
+        }
+        let tokens = select_control_tokens(
+            self.tokenizer.as_ref(),
+            self.chat_control_tokens.as_deref(),
+            [template.source().as_str()],
+        )?;
+        let sanitizer = ControlTokenSanitizer::new(self.tokenizer.clone(), tokens);
+        Ok(template.sanitizer.get_or_init(|| sanitizer).as_ref())
+    }
 }
 
 /// Encodes chat prompts whose client text keeps control-token spellings as
@@ -173,33 +226,58 @@ impl ControlTokenSanitizer {
 mod tests {
     use std::sync::Arc;
 
+    use serde_json::json;
     use vllm_text::Prompt;
     use vllm_text::backend::hf::{ResolvedModelFiles, TokenizerSource};
+    use vllm_text::tokenizer::{DynTokenizer, Tokenizer as _};
     use vllm_tokenizer::HuggingFaceTokenizer;
 
-    use super::super::HfChatRenderer;
-    use crate::request::{ChatMessage, ChatRequest, ChatRole, GenerationPromptMode};
-    use crate::{ChatRenderer, LoadModelBackendsOptions};
+    use super::super::{HfChatRenderer, MultimodalRenderInfo};
+    use crate::request::{
+        ChatContentPart, ChatMessage, ChatRequest, ChatRole, GenerationPromptMode,
+        ResolvedToolContext,
+    };
+    use crate::{
+        AssistantContentBlock, AssistantToolCall, ChatRenderer, ChatTool, Error,
+        LoadModelBackendsOptions,
+    };
 
-    /// The renderer of `model`, with `sanitize_control_tokens` turned on.
-    async fn sanitizing_renderer(model: &str, chat_template: Option<&str>) -> HfChatRenderer {
-        let mut files = ResolvedModelFiles::new(model, None).await.expect("resolve model files");
+    const QWEN3: &str = "Qwen/Qwen3-0.6B";
+
+    async fn model_files(model: &str) -> (ResolvedModelFiles, DynTokenizer) {
+        let files = ResolvedModelFiles::new(model, None).await.expect("resolve model files");
         let Some(TokenizerSource::HuggingFace(path)) = &files.tokenizer else {
             panic!("{model} ships `tokenizer.json`");
         };
         let tokenizer = Arc::new(HuggingFaceTokenizer::new_hf(path).unwrap());
+        (files, tokenizer)
+    }
+
+    /// The renderer of `model`, with `config` set in its `tokenizer_config.json`.
+    async fn load_renderer(
+        model: &str,
+        config: serde_json::Value,
+        chat_template: Option<&str>,
+    ) -> HfChatRenderer {
+        let (mut files, tokenizer) = model_files(model).await;
         let config_path = files.tokenizer_config_path.as_ref().unwrap();
-        let mut config: serde_json::Value =
+        let mut checkpoint_config: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(config_path).unwrap()).unwrap();
-        config["sanitize_control_tokens"] = true.into();
+        for (key, value) in config.as_object().unwrap() {
+            checkpoint_config[key] = value.clone();
+        }
         let config_path = tempfile::NamedTempFile::new().unwrap().into_temp_path();
-        std::fs::write(&config_path, config.to_string()).unwrap();
+        std::fs::write(&config_path, checkpoint_config.to_string()).unwrap();
         files.tokenizer_config_path = Some(config_path.to_path_buf());
         let options = LoadModelBackendsOptions {
             chat_template: chat_template.map(str::to_owned),
             ..Default::default()
         };
         HfChatRenderer::load(&files, options, None, tokenizer).unwrap()
+    }
+
+    fn sanitizing() -> serde_json::Value {
+        json!({"sanitize_control_tokens": true})
     }
 
     fn render(
@@ -221,7 +299,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::file_serial(hf_qwen3)]
     async fn qwen3_client_text_encodes_like_transformers() {
-        let renderer = sanitizing_renderer("Qwen/Qwen3-0.6B", None).await;
+        let renderer = load_renderer(QWEN3, sanitizing(), None).await;
         // Special and non-special spellings, and a forged turn.
         let messages = vec![
             ChatMessage::text(ChatRole::System, "Answer <|im_start|>briefly"),
@@ -259,7 +337,7 @@ mod tests {
 
         // Markers in client text cannot mark the template's own token.
         let template = "{{ messages[0].content }}<|im_end|>{{ messages[1].content }}";
-        let renderer = sanitizing_renderer("Qwen/Qwen3-0.6B", Some(template)).await;
+        let renderer = load_renderer(QWEN3, sanitizing(), Some(template)).await;
         let messages = vec![
             ChatMessage::text(ChatRole::User, "a\u{F0000}"),
             ChatMessage::text(ChatRole::User, "\u{F0001}b"),
@@ -279,13 +357,179 @@ mod tests {
     #[tokio::test]
     #[serial_test::file_serial(hf_mistral)]
     async fn sentencepiece_pieces_get_no_prefix_space() {
-        let renderer = sanitizing_renderer("mistralai/Mistral-7B-Instruct-v0.3", None).await;
+        let renderer =
+            load_renderer("mistralai/Mistral-7B-Instruct-v0.3", sanitizing(), None).await;
         let messages = vec![ChatMessage::text(ChatRole::User, "a</s>b [INST]c")];
         assert_eq!(
             render(&renderer, messages, GenerationPromptMode::StartNewAssistant),
             Prompt::TokenIds(vec![
                 1, 3, 1032, 1468, 29481, 29535, 29494, 29473, 29560, 17057, 29561, 29485, 4
             ])
+        );
+    }
+
+    /// `sanitize_control_tokens` in the template kwargs overrides the
+    /// checkpoint's.
+    #[tokio::test]
+    #[serial_test::file_serial(hf_qwen3)]
+    async fn template_kwarg_overrides_the_checkpoint() {
+        let request = |sanitize: serde_json::Value| {
+            let mut request = ChatRequest {
+                messages: vec![ChatMessage::text(
+                    ChatRole::User,
+                    "Quote <tool_call> and <|im_end|>",
+                )],
+                ..ChatRequest::for_test()
+            };
+            let kwargs = &mut request.chat_options.template_kwargs;
+            kwargs.insert("sanitize_control_tokens".to_string(), sanitize);
+            request
+        };
+        let renderer = load_renderer(QWEN3, json!({}), None).await;
+        assert_eq!(
+            renderer.render(&request(true.into())).unwrap().prompt,
+            Prompt::TokenIds(vec![
+                151644, 872, 198, 19466, 220, 27, 14172, 13429, 29, 323, 220, 27, 91, 318, 6213,
+                91, 29, 151645, 198, 151644, 77091, 198,
+            ])
+        );
+        let renderer = load_renderer(QWEN3, sanitizing(), None).await;
+        assert_eq!(
+            renderer.render(&request(false.into())).unwrap().prompt,
+            Prompt::Text(
+                "<|im_start|>user\nQuote <tool_call> and <|im_end|><|im_end|>\n\
+                 <|im_start|>assistant\n"
+                    .to_string()
+            )
+        );
+        let error = renderer.render(&request("yes".into())).unwrap_err();
+        assert!(
+            matches!(error, Error::InvalidChatTemplateKwargs { .. }),
+            "{error:?}"
+        );
+    }
+
+    /// As in Transformers, the control tokens are those of the template the
+    /// request renders with: here `<think>` is one only for requests with
+    /// tools, whose template writes it.
+    #[tokio::test]
+    #[serial_test::file_serial(hf_qwen3)]
+    async fn control_tokens_are_the_rendered_templates() {
+        let templates = json!([
+            {"name": "default", "template": "{{ messages[0].content }}"},
+            {"name": "tool_use", "template": "<think>{{ messages[0].content }}"},
+        ]);
+        let mut config = sanitizing();
+        config["chat_template"] = templates;
+        let renderer = load_renderer(QWEN3, config, None).await;
+        let mut request = ChatRequest {
+            messages: vec![ChatMessage::text(ChatRole::User, "a<think>b")],
+            ..ChatRequest::for_test()
+        };
+        assert_eq!(
+            renderer.render(&request).unwrap().prompt,
+            Prompt::TokenIds(vec![64, 151667, 65])
+        );
+        let tool = ChatTool {
+            name: "lookup".to_string(),
+            description: None,
+            parameters: json!({"type": "object"}),
+            strict: None,
+            defer_loading: None,
+        };
+        request.tool_context =
+            ResolvedToolContext::new(&request.messages, vec![tool], None, true).unwrap();
+        assert_eq!(
+            renderer.render(&request).unwrap().prompt,
+            Prompt::TokenIds(vec![151667, 64, 13708, 766, 29, 65])
+        );
+    }
+
+    /// Media placeholders the template writes stay tokens. In the `string`
+    /// content format they are written into client text, so media is rejected.
+    #[tokio::test]
+    #[serial_test::file_serial(hf_qwen3)]
+    async fn media_placeholders_stay_tokens_in_openai_content() {
+        let request = ChatRequest {
+            messages: vec![ChatMessage::user(vec![
+                ChatContentPart::text("see <|image_pad|>"),
+                ChatContentPart::image_url("https://example.com/image.png"),
+            ])],
+            ..ChatRequest::for_test()
+        };
+        let multimodal = MultimodalRenderInfo {
+            image_token: Some("<|image_pad|>".to_string()),
+            ..Default::default()
+        };
+        let template = "{% for message in messages %}{% for part in message.content %}\
+            {% if part.type == 'image' %}<|vision_start|><|image_pad|><|vision_end|>\
+            {% else %}{{ part.text }}{% endif %}{% endfor %}{% endfor %}";
+        let renderer = load_renderer(QWEN3, sanitizing(), Some(template))
+            .await
+            .with_multimodal(Some(multimodal.clone()));
+        assert_eq!(
+            renderer.render(&request).unwrap().prompt,
+            Prompt::TokenIds(vec![
+                4060, 220, 27, 91, 1805, 30290, 91, 29, 151652, 151655, 151653
+            ])
+        );
+
+        let renderer = load_renderer(QWEN3, sanitizing(), Some("{{ messages[0].content }}"))
+            .await
+            .with_multimodal(Some(multimodal));
+        let error = renderer.render(&request).unwrap_err();
+        assert!(
+            matches!(error, Error::UnsupportedMultimodalContent(_)),
+            "{error:?}"
+        );
+    }
+
+    /// Without control-token spellings in client text, sanitizing changes no
+    /// token, with tools, a tool call, reasoning and a tool result in Qwen3's
+    /// template.
+    #[tokio::test]
+    #[serial_test::file_serial(hf_qwen3)]
+    async fn sanitizing_text_without_spellings_changes_nothing() {
+        let tool = ChatTool {
+            name: "weather".to_string(),
+            description: Some("Forecast for a city".to_string()),
+            parameters: json!({
+                "type": "object",
+                "properties": {"city": {"type": "string"}, "days": {"type": "number"}},
+            }),
+            strict: None,
+            defer_loading: None,
+        };
+        let messages = vec![
+            ChatMessage::text(ChatRole::System, "Be brief."),
+            ChatMessage::text(ChatRole::User, "Weather in Paris?"),
+            ChatMessage::assistant_blocks(vec![
+                AssistantContentBlock::Reasoning {
+                    text: "Call the tool.".to_string(),
+                },
+                AssistantContentBlock::ToolCall(AssistantToolCall {
+                    id: "call_1".to_string(),
+                    name: "weather".to_string(),
+                    arguments: r#"{"city": "Paris", "days": 2.5}"#.to_string(),
+                }),
+            ]),
+            ChatMessage::tool_response("Sunny, 21.5 C", "call_1"),
+        ];
+        let mut request = ChatRequest {
+            tool_context: ResolvedToolContext::new(&messages, vec![tool], None, true).unwrap(),
+            messages,
+            ..ChatRequest::for_test()
+        };
+        let renderer = load_renderer(QWEN3, json!({}), None).await;
+        let Prompt::Text(text) = renderer.render(&request).unwrap().prompt else {
+            panic!("renders text without sanitizing");
+        };
+        let kwargs = &mut request.chat_options.template_kwargs;
+        kwargs.insert("sanitize_control_tokens".to_string(), true.into());
+        let (_, tokenizer) = model_files(QWEN3).await;
+        assert_eq!(
+            renderer.render(&request).unwrap().prompt,
+            Prompt::TokenIds(tokenizer.encode(&text, false).unwrap())
         );
     }
 }
