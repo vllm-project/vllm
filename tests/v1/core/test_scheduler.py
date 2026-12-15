@@ -2909,7 +2909,9 @@ def _local_opt_model(tmp_path):
 
 
 @contextmanager
-def _shared_host_scheduler(tmp_path, host_blocks=5, policy="fcfs"):
+def _shared_host_scheduler(
+    tmp_path, host_blocks=5, policy="fcfs", *, scheduler_cls=Scheduler
+):
     from tests.v1.core.test_prefix_caching import make_hisparse_kv_cache_config
     from vllm.distributed.kv_transfer.kv_connector.v1.hisparse.connector import (
         HiSparseConnector,
@@ -2933,7 +2935,7 @@ def _shared_host_scheduler(tmp_path, host_blocks=5, policy="fcfs"):
         kv_role="kv_both",
         kv_connector_extra_config={"dp_shared_host_pool_gib": 1.0},
     )
-    scheduler = Scheduler(
+    scheduler = scheduler_cls(
         vllm_config=template.vllm_config,
         kv_cache_config=config,
         structured_output_manager=template.structured_output_manager,
@@ -2977,6 +2979,49 @@ def _host_model_output(output: SchedulerOutput, token: int) -> ModelRunnerOutput
     )
 
 
+def test_shared_host_legacy_allocation_never_returns_a_status(tmp_path):
+    """Existing callers check only for None, including on confirmed shortage."""
+    with _shared_host_scheduler(tmp_path) as (scheduler, peer):
+        manager = scheduler.kv_cache_manager
+        held = peer.try_acquire(4, 4)
+        assert isinstance(held, list)
+        (request,) = create_requests(1, num_tokens=16)
+        assert manager.allocate_slots(request, 16) is None
+        assert peer.reclamation_target() == 1
+        assert peer.respond_to_recall(0) == 0
+        assert manager.allocate_slots(request, 16) is None
+        assert peer.reclamation_target() == 0
+        peer.rollback_grant(held)
+        assert isinstance(manager.allocate_slots(request, 16), KVCacheBlocks)
+
+
+def test_shared_host_custom_schedule_requires_opt_in(tmp_path):
+    class CustomScheduler(Scheduler):
+        def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
+            return super().schedule(throttle_prefills)
+
+    with (
+        pytest.raises(ValueError, match="DEFERRED and INSUFFICIENT"),
+        _shared_host_scheduler(tmp_path, scheduler_cls=CustomScheduler),
+    ):
+        pytest.fail("A custom loop must declare support for host allocation states")
+
+    class DelegatingScheduler(CustomScheduler):
+        @classmethod
+        def supports_shared_host_pool(cls) -> bool:
+            return True
+
+    with _shared_host_scheduler(tmp_path, scheduler_cls=DelegatingScheduler) as (
+        scheduler,
+        peer,
+    ):
+        assert peer.try_acquire(4, 4) == [1, 2, 3, 4]
+        (request,) = create_requests(1, num_tokens=16)
+        scheduler.add_request(request)
+        assert scheduler.schedule().total_num_scheduled_tokens == 0
+        assert peer.reclamation_target() == 1
+
+
 def test_shared_host_deferred_decode_keeps_later_request_running(tmp_path):
     with _shared_host_scheduler(tmp_path) as (scheduler, peer):
         assert len(peer.try_acquire(2, 2)) == 2
@@ -3007,7 +3052,11 @@ def test_shared_host_full_and_step_requirements_overlap(
         assert len(peer.try_acquire(7, 7)) == 7
         (request,) = create_requests(1, num_tokens=prompt)
         result = scheduler.kv_cache_manager.allocate_slots(
-            request, step, num_lookahead_tokens=lookahead, full_sequence_must_fit=True
+            request,
+            step,
+            num_lookahead_tokens=lookahead,
+            full_sequence_must_fit=True,
+            return_host_status=True,
         )
         assert result is HostAllocationStatus.DEFERRED
         assert peer.reclamation_target() == required
@@ -3036,7 +3085,10 @@ def test_shared_host_cancel_unallocated_waiter(tmp_path, delayed):
         manager = scheduler.kv_cache_manager
         assert peer.try_acquire(4, 4) == [1, 2, 3, 4]
         (request,) = create_requests(1, num_tokens=16, req_ids=["same"])
-        assert manager.allocate_slots(request, 16) is HostAllocationStatus.DEFERRED
+        assert (
+            manager.allocate_slots(request, 16, return_host_status=True)
+            is HostAllocationStatus.DEFERRED
+        )
         assert peer.reclamation_target() == 1
         if delayed:
             blocks = manager.pop_blocks_for_free(request)
@@ -3045,7 +3097,10 @@ def test_shared_host_cancel_unallocated_waiter(tmp_path, delayed):
         assert peer.reclamation_target() == 0
 
         (replacement,) = create_requests(1, num_tokens=16, req_ids=["same"])
-        assert manager.allocate_slots(replacement, 16) is HostAllocationStatus.DEFERRED
+        assert (
+            manager.allocate_slots(replacement, 16, return_host_status=True)
+            is HostAllocationStatus.DEFERRED
+        )
         if delayed:
             manager.block_pool.free_blocks(reversed(blocks))
         # Neither the physical free nor a duplicate cancellation of the old
@@ -3091,15 +3146,23 @@ def test_hisparse_dp_advertises_selected_request_demand(
             scheduler.update_from_output(output, _host_model_output(output, 1))
             assert later.status == RequestStatus.RUNNING
 
-        first_result = manager.allocate_slots(first, block, full_sequence_must_fit=True)
+        first_result = manager.allocate_slots(
+            first, block, full_sequence_must_fit=True, return_host_status=True
+        )
         assert first_result is HostAllocationStatus.DEFERRED
         assert peer.reclamation_target() == 10
-        assert manager.allocate_slots(later, 1) is HostAllocationStatus.DEFERRED
+        assert (
+            manager.allocate_slots(later, 1, return_host_status=True)
+            is HostAllocationStatus.DEFERRED
+        )
         assert peer.reclamation_target() == expected_demand
 
         if expected_demand == 10:
             peer.rollback_grant(donor_ids[:1])
-            assert manager.allocate_slots(later, block) is HostAllocationStatus.DEFERRED
+            assert (
+                manager.allocate_slots(later, block, return_host_status=True)
+                is HostAllocationStatus.DEFERRED
+            )
             assert peer.reclamation_target() == 9
             manager.free(first)
             assert isinstance(manager.allocate_slots(later, block), KVCacheBlocks)
@@ -3113,7 +3176,7 @@ def test_hisparse_dp_advertises_selected_request_demand(
                 assert isinstance(manager.allocate_slots(later, block), KVCacheBlocks)
             manager.new_step_starts()
             assert (
-                manager.allocate_slots(first, 10 * block)
+                manager.allocate_slots(first, 10 * block, return_host_status=True)
                 is HostAllocationStatus.DEFERRED
             )
             assert peer.reclamation_target() == 10 - int(running)
@@ -3127,7 +3190,10 @@ def test_hisparse_local_blocks_only_cancel_their_own_recall(tmp_path):
         assert peer.try_acquire(2, 2) == [1, 2]
         for request in (first, second):
             assert isinstance(manager.allocate_slots(request, 16), KVCacheBlocks)
-        assert manager.allocate_slots(waiter, 32) is HostAllocationStatus.DEFERRED
+        assert (
+            manager.allocate_slots(waiter, 32, return_host_status=True)
+            is HostAllocationStatus.DEFERRED
+        )
         manager.free(first)
         assert isinstance(manager.allocate_slots(small, 16), KVCacheBlocks)
         assert peer.reclamation_target() == 2
@@ -3145,9 +3211,15 @@ def test_hisparse_host_demand_owner_replacement_requires_fresh_replies(tmp_path)
     with _shared_host_scheduler(tmp_path, policy="priority") as (scheduler, peer):
         manager = scheduler.kv_cache_manager
         assert peer.try_acquire(4, 4) == [1, 2, 3, 4]
-        assert manager.allocate_slots(first, 16) is HostAllocationStatus.DEFERRED
+        assert (
+            manager.allocate_slots(first, 16, return_host_status=True)
+            is HostAllocationStatus.DEFERRED
+        )
         assert peer.respond_to_recall(0) == 0
-        assert manager.allocate_slots(second, 16) is HostAllocationStatus.DEFERRED
+        assert (
+            manager.allocate_slots(second, 16, return_host_status=True)
+            is HostAllocationStatus.DEFERRED
+        )
         manager.free(first)
         assert peer.reclamation_target() == 1
         manager.new_step_starts()

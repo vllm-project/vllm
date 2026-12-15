@@ -4,7 +4,7 @@
 import mmap
 import multiprocessing
 from collections import deque
-from contextlib import nullcontext
+from contextlib import closing, nullcontext
 from types import SimpleNamespace
 from unittest.mock import MagicMock, call
 
@@ -589,7 +589,24 @@ def test_hisparse_unregistration_failure_keeps_mapping_until_retry(
         _ = region.base_tensor
 
 
-def _dp_host_cache_config(tmp_path):
+@pytest.mark.skip_global_cleanup
+def test_hisparse_dp_host_region_closes_after_last_unpin(tmp_path, monkeypatch):
+    pool = hisparse_runtime_module.HiSparseHostPool(
+        VllmConfig(device_config=DeviceConfig(device="cpu")),
+        _dp_host_cache_config(tmp_path),
+    )
+    region = pool._open_shared_host_region()
+    pins = [region.base_tensor]
+    # A mock recording call arguments would retain the exported buffer itself.
+    device = SimpleNamespace(unpin_tensor=lambda tensor: None)
+    monkeypatch.setattr(hisparse_runtime_module, "get_hisparse_backend", lambda: device)
+    monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
+    hisparse_runtime_module.release_pinned_state(pins, region)
+    assert not pins
+    assert region.mmap_obj is None
+
+
+def _dp_host_cache_config(tmp_path, rank=0):
     spec = MLAAttentionSpec(
         block_size=1, num_kv_heads=1, head_size=1024, dtype=torch.uint8
     )
@@ -608,13 +625,86 @@ def _dp_host_cache_config(tmp_path):
         kv_cache_groups=[new_kv_cache_group(layers, spec, host_resident=True)],
         hisparse_host_num_blocks=2,
         hisparse_host_block_stride=mmap.PAGESIZE,
-        hisparse_host_pool_session=HiSparseHostPoolSession(str(tmp_path), 0, 2),
+        hisparse_host_pool_session=HiSparseHostPoolSession(str(tmp_path), rank, 2),
         hisparse_shared_host_pool=True,
     )
 
 
 @pytest.mark.skip_global_cleanup
-def test_dp_host_region_requires_backend_support_before_mmap(tmp_path, monkeypatch):
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA or ROCm DMA")
+def test_hisparse_dp_host_region_device_readback_after_reuse(tmp_path):
+    """Reattach the same ID and verify both layer strides through driver copies."""
+    from vllm.v1.hisparse.backend import get_hisparse_backend
+    from vllm.v1.hisparse.shared_host_pool import SharedHostBlockAllocator
+    from vllm.v1.kv_cache_interface import HostAllocationStatus
+
+    config = VllmConfig(device_config=DeviceConfig(device="cuda"))
+    payload = (torch.arange(2048, device="cpu") % 127 + 1).to(torch.int8).view(2, 1024)
+
+    def roundtrip(rank, block_id, expected, previous=None):
+        pool = hisparse_runtime_module.HiSparseHostPool(
+            config, _dp_host_cache_config(tmp_path, rank)
+        )
+        host = pool.allocate(4096).view(2, 2, 1024)
+        pins, region = pool.pinned, pool.shared_region
+        del pool
+        worker = _make_hisparse_worker()
+        try:
+            if previous is not None:
+                # Synthetic bytes prove this mapping aliases the original file.
+                assert torch.equal(host[:, block_id], previous)
+            device = torch.zeros((2, 2, 1, 1024), dtype=host.dtype, device="cuda")
+            worker.backend = get_hisparse_backend()
+            worker.is_host_writer = True
+            worker.kernel_block_size = 1
+            worker.dma_stream = torch.Stream(device=device.device)
+            worker.host_write_event = torch.Event()
+            worker._pending_transfer_events = deque()
+            worker._enqueued_transfer_ids = []
+            worker.host_caches = host.unbind()
+            worker.device_caches = device.unbind()
+            runtime = SimpleNamespace(device_group_index=0, eager_host_mirror=False)
+            worker.cache_handles = _as_cache_handles(
+                *(SimpleNamespace(runtime=runtime) for _ in range(2))
+            )
+            device[:, 1, 0].copy_(expected)
+            worker._post_forward_transfers = [HiSparsePageTransfer(1, block_id, (1,))]
+            worker.submit_pending_host_writes()
+            torch.accelerator.current_stream().wait_event(worker.host_write_event)
+            # Erase the only device copy before asking the worker to restore it.
+            device.zero_()
+            worker._restore_pages(
+                [HiSparsePageTransfer(2, block_id, (1,), is_restore=True)]
+            )
+            torch.accelerator.synchronize()
+            assert worker.take_transfer_updates() == ([1, 2], [1, 2])
+            assert torch.equal(device[:, 1, 0].cpu(), expected)
+            assert torch.equal(host[:, block_id], expected)
+            assert torch.count_nonzero(host[:, 0]).item() == 0
+        finally:
+            del worker, host
+            hisparse_runtime_module.release_pinned_state(pins, region)
+
+    with (
+        closing(SharedHostBlockAllocator(tmp_path, 0, 2, 2)) as owner,
+        closing(SharedHostBlockAllocator(tmp_path, 1, 2, 2)) as peer,
+    ):
+        grant = owner.try_acquire(1, 1)
+        assert grant == [1]
+        roundtrip(0, grant[0], payload)
+        assert peer.try_acquire(1, 1) is HostAllocationStatus.DEFERRED
+        assert owner.respond_to_recall(1) == 1
+        assert peer.try_acquire(1, 1) is HostAllocationStatus.DEFERRED
+        owner.complete_reclamation(grant)
+        reused = peer.try_acquire(1, 1)
+        assert reused == grant
+        roundtrip(1, reused[0], -payload, previous=payload)
+
+
+@pytest.mark.skip_global_cleanup
+def test_hisparse_dp_host_region_requires_backend_support_before_mmap(
+    tmp_path, monkeypatch
+):
     backend = HiSparseBackend()
     monkeypatch.setattr(
         hisparse_runtime_module, "get_hisparse_backend", lambda: backend
@@ -635,7 +725,7 @@ def test_dp_host_region_requires_backend_support_before_mmap(tmp_path, monkeypat
 
 @pytest.mark.skip_global_cleanup
 @pytest.mark.parametrize("orphan", ["host-kv.layout", "host-kv.mmap"])
-def test_dp_host_region_rejects_incomplete_backing(tmp_path, orphan):
+def test_hisparse_dp_host_region_rejects_incomplete_backing(tmp_path, orphan):
     pool = hisparse_runtime_module.HiSparseHostPool(
         VllmConfig(device_config=DeviceConfig(device="cpu")),
         _dp_host_cache_config(tmp_path),
@@ -649,7 +739,9 @@ def test_dp_host_region_rejects_incomplete_backing(tmp_path, orphan):
 
 @pytest.mark.skip_global_cleanup
 @pytest.mark.parametrize("fails", [False, True])
-def test_dp_host_region_whole_mapping_registration(tmp_path, monkeypatch, fails):
+def test_hisparse_dp_host_region_whole_mapping_registration(
+    tmp_path, monkeypatch, fails
+):
     device = MagicMock(spec=HiSparseBackend)
     device.supports_node_host_pool.return_value = True
     device.pin_shared_host_region.return_value = True
@@ -679,7 +771,7 @@ def test_dp_host_region_whole_mapping_registration(tmp_path, monkeypatch, fails)
 
 
 @pytest.mark.skip_global_cleanup
-def test_dp_host_region_survives_creating_worker_and_rejects_layout_mismatch(
+def test_hisparse_dp_host_region_survives_creating_worker_and_rejects_layout_mismatch(
     tmp_path, monkeypatch
 ):
     """Workers racing to open the region share bytes, including late joiners."""

@@ -1069,6 +1069,34 @@ def test_hisparse_shared_host_pool_requires_local_dp(monkeypatch):
         VllmConfig(kv_transfer_config=transfer)
 
 
+@pytest.mark.parametrize(
+    "connector,extra",
+    [
+        ("NixlConnector", {"backends": ["UCX"]}),
+        ("HiSparseConnector", {"host_pool_gib": 8}),
+        ("HiSparseConnector", {"dp_shared_host_pool_gib": 8}),
+    ],
+)
+def test_hisparse_runtime_session_stays_out_of_config(tmp_path, connector, extra):
+    config = KVTransferConfig(
+        kv_connector=connector,
+        kv_role="kv_both",
+        kv_connector_extra_config=extra,
+        kv_buffer_device="cpu",
+    )
+    if config.uses_dp_shared_host_pool():
+        config.set_hisparse_host_pool_session(str(tmp_path), 1, 2)
+        assert config._hisparse_host_pool_session is not None
+
+    data = asdict(config)
+    assert "_hisparse_host_pool_session" not in data
+    assert asdict(KVTransferConfig(**data)) == data
+    adapter = pydantic.TypeAdapter(KVTransferConfig)
+    restored = adapter.validate_json(adapter.dump_json(config))
+    assert asdict(restored) == data
+    assert restored._hisparse_host_pool_session is None
+
+
 def test_hisparse_multi_connector_only_supports_per_replica_pools():
     from vllm.config.kv_transfer import hisparse_host_pool_gib
 
@@ -1348,6 +1376,8 @@ def test_hisparse_auto_total_host_mem_gib_composes_with_pd_connector(
     "kv_connector,extra_config",
     [
         ("HiSparseConnector", {"host_pool_gib": 128}),
+        ("HiSparseConnector", {"dp_shared_host_pool_gib": 64}),
+        ("HiSparseConnector", {"dp_shared_host_pool_gib": 63}),
         ("OffloadingConnector", {"cpu_bytes_to_use": 1 << 30}),
     ],
 )

@@ -165,11 +165,6 @@ class KVTransferConfig:
     consumer once loaded. Must be set on both sides; applies to requests with
     do_remote_decode (producer) or do_remote_prefill (consumer) set."""
 
-    _hisparse_host_pool_session: HiSparseHostPoolSession | None = field(
-        default=None, init=False, repr=False
-    )
-    """Set only inside a local EngineCore process, before KV cache planning."""
-
     def compile_factors(self) -> CompileFactors:
         """This config does not affect the compiled graph.
 
@@ -180,6 +175,9 @@ class KVTransferConfig:
         return {}
 
     def __post_init__(self) -> None:
+        # EngineCore binds this process-local state after config validation.
+        # Keep it out of dataclass fields and user-facing config dumps.
+        self._hisparse_host_pool_session: HiSparseHostPoolSession | None = None
         if self.engine_id is None:
             self.engine_id = str(uuid.uuid4())
 

@@ -5,6 +5,7 @@ import time
 from collections import defaultdict, deque
 from collections.abc import Iterable, Sequence
 from dataclasses import replace
+from functools import partial
 from math import lcm
 from typing import Any
 
@@ -110,6 +111,11 @@ logger = init_logger(__name__)
 class Scheduler(SchedulerInterface):
     _encoder_cache_epoch: int = 0
 
+    @classmethod
+    def supports_shared_host_pool(cls) -> bool:
+        """Custom scheduling loops must explicitly handle host allocation states."""
+        return cls.schedule is Scheduler.schedule
+
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -127,6 +133,14 @@ class Scheduler(SchedulerInterface):
         self.lora_config = vllm_config.lora_config
         self.model_uses_mrope = vllm_config.model_config.uses_mrope
         self.kv_cache_config = kv_cache_config
+        if (
+            kv_cache_config.hisparse_host_pool_session is not None
+            and not self.supports_shared_host_pool()
+        ):
+            raise ValueError(
+                "dp_shared_host_pool_gib requires a scheduler that handles "
+                "DEFERRED and INSUFFICIENT host allocations"
+            )
         self.kv_events_config = vllm_config.kv_events_config
         self.ec_events_config = vllm_config.ec_events_config
         self.parallel_config = vllm_config.parallel_config
@@ -426,6 +440,7 @@ class Scheduler(SchedulerInterface):
             self.vllm_config, self.kv_cache_manager, self.connector
         )
 
+        self._allocate_shared_slots = None
         if kv_cache_config.hisparse_host_pool_session is not None:
             host = self.kv_cache_manager.host_block_manager
             if not isinstance(host, HostBlockReclaimer):
@@ -435,6 +450,9 @@ class Scheduler(SchedulerInterface):
             )
             self._host_reclaimer = host
             self.host_block_fence = host.host_block_fence
+            self._allocate_shared_slots = partial(
+                self.kv_cache_manager.allocate_slots, return_host_status=True
+            )
 
         self.use_pp = self.parallel_config.pipeline_parallel_size > 1
         # PP, not with DP, whose busy loop runs a dummy batch on idle steps.
@@ -869,6 +887,9 @@ class Scheduler(SchedulerInterface):
         scheduled_timestamp = time.monotonic()
 
         self.kv_cache_manager.new_step_starts()
+        allocate_slots = (
+            self._allocate_shared_slots or self.kv_cache_manager.allocate_slots
+        )
 
         # DP prefill balancing: on a throttled (non-cadence-aligned) step, defer
         # all prefill compute unless saturated.
@@ -998,7 +1019,7 @@ class Scheduler(SchedulerInterface):
             # Schedule newly needed KV blocks for the request.
             with record_function_or_nullcontext("schedule: allocate_slots"):
                 while True:
-                    allocation = self.kv_cache_manager.allocate_slots(
+                    allocation = allocate_slots(
                         request,
                         num_new_tokens,
                         num_lookahead_tokens=self.num_lookahead_tokens,
@@ -1660,7 +1681,7 @@ class Scheduler(SchedulerInterface):
                 # Replayed tokens are already counted in the adopted hit; a
                 # chunk that ends inside the replayed range needs no new slots.
                 num_tokens_past_hit = max(num_new_tokens - num_replay_tokens, 0)
-                allocation = self.kv_cache_manager.allocate_slots(
+                allocation = allocate_slots(
                     request,
                     num_tokens_past_hit,
                     num_new_computed_tokens=num_new_local_computed_tokens,

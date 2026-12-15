@@ -992,7 +992,9 @@ class KVCacheConfig:
     hisparse_shared_host_pool: bool = False
     """Whether to map shared host storage, including DP pools with TP=1."""
 
-    hisparse_host_pool_session: HiSparseHostPoolSession | None = None
+    hisparse_host_pool_session: HiSparseHostPoolSession | None = field(
+        default=None, kw_only=True
+    )
     """Shared host storage and allocator coordinates for this DP replica."""
 
     kv_tp_replicas: int = 1

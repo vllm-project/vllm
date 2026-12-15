@@ -73,8 +73,15 @@ from vllm.v1.kv_cache_layout import KVCacheLayout
 pytestmark = pytest.mark.cpu_test
 
 
+def test_hisparse_session_preserves_kv_cache_config_positional_arguments():
+    # Existing callers pass kv_tp_replicas after the shared-mapping flag.
+    config = KVCacheConfig(64, [], [], None, None, None, None, None, None, False, 4)
+    assert config.kv_tp_replicas == 4
+    assert config.hisparse_host_pool_session is None
+
+
 @pytest.mark.parametrize("gpu_block_size", [32, 64])
-@pytest.mark.parametrize("tp_size,dp_size", [(1, 1), (2, 1), (1, 2), (1, 4)])
+@pytest.mark.parametrize("tp_size,dp_size", [(1, 1), (2, 1), (1, 2), (1, 4), (2, 2)])
 @pytest.mark.parametrize("head_size", [576, 568])
 def test_hisparse_hma_uses_resolved_gpu_block_size(
     monkeypatch, tmp_path, gpu_block_size, tp_size, dp_size, head_size
@@ -141,6 +148,17 @@ def test_hisparse_hma_uses_resolved_gpu_block_size(
                 config, groups, num_blocks=7
             )
         transfer.set_hisparse_host_pool_session(str(tmp_path), dp_size - 1, dp_size)
+        if tp_size > 1:
+            with monkeypatch.context() as platform:
+                platform.setattr(
+                    current_platform,
+                    "get_hisparse_backend_cls",
+                    lambda: "vllm.v1.hisparse.backend.ROCmHiSparseBackend",
+                )
+                with pytest.raises(ValueError, match="does not support.*TP=2"):
+                    kv_cache_planning.get_kv_cache_config_from_groups(
+                        config, groups, num_blocks=7
+                    )
     cache_config = kv_cache_planning.get_kv_cache_config_from_groups(
         config, groups, num_blocks=7
     )

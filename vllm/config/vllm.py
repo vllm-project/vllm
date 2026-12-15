@@ -1378,7 +1378,9 @@ class VllmConfig:
             )
         kv_transfer_config = self.kv_transfer_config
         if (
-            hisparse_host_pool_gib(kv_transfer_config)
+            kv_transfer_config is not None
+            and not kv_transfer_config.uses_dp_shared_host_pool()
+            and hisparse_host_pool_gib(kv_transfer_config)
             == hisparse_config.auto_total_host_mem_gib
         ):
             return
@@ -2569,14 +2571,14 @@ class VllmConfig:
             raise ValueError(
                 "HiSparse requires hisparse_config.auto_total_host_mem_gib, or a KV "
                 "transfer config with HiSparseConnector and host_pool_gib or "
-                "dp_shared_host_pool_gib. To "
-                "combine it with another connector, nest both in MultiConnector "
-                "instead of using --kv-offloading-size."
+                "dp_shared_host_pool_gib. For MultiConnector, use a "
+                "per-replica host_pool_gib budget."
             )
         if (
             self.attention_config.hisparse_config is not None
             and self.cache_config.enable_prefix_caching
             and self.kv_transfer_config is not None
+            and not self.kv_transfer_config.uses_dp_shared_host_pool()
             and not self.kv_transfer_config.has_connector("OffloadingConnector")
             and not self.kv_transfer_config.has_connector("MooncakeStoreConnector")
         ):

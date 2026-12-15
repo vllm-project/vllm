@@ -325,7 +325,16 @@ class HiSparseCoordinator:
         return allocation
 
     def prepare_allocation(
-        self, request: Request, *, host_blocks: int, reclaim_device_blocks: bool
+        self,
+        request: Request,
+        *,
+        new_computed_blocks: tuple[Sequence[KVCacheBlock], ...],
+        num_local_computed_tokens: int,
+        total_computed_tokens: int,
+        num_tokens: int,
+        num_tokens_main_model: int,
+        full_num_tokens: int | None,
+        reclaim_device_blocks: bool,
     ) -> HostAllocationStatus | None:
         """Secure host capacity before changing device residency.
 
@@ -333,11 +342,32 @@ class HiSparseCoordinator:
         No other allocation can intervene within this scheduler step.
         """
         pool = self.shared_host_pool
-        grant = None
-        if pool is not None:
-            grant = self._ensure_free_host_blocks(request, host_blocks)
-            if isinstance(grant, HostAllocationStatus):
-                return grant
+        assert pool is not None
+        manager = self.host_manager
+        assert manager is not None and self.host_group_id is not None
+        hits = new_computed_blocks[self.host_group_id]
+        full = 0
+        if full_num_tokens is not None:
+            full = manager.get_num_host_blocks_to_allocate(
+                request.request_id,
+                full_num_tokens,
+                hits,
+                total_computed_tokens,
+                num_local_computed_tokens,
+                full_num_tokens,
+                apply_admission_cap=True,
+            )
+        step = manager.get_num_host_blocks_to_allocate(
+            request.request_id,
+            num_tokens,
+            hits,
+            total_computed_tokens,
+            num_local_computed_tokens,
+            num_tokens_main_model,
+        )
+        grant = self._ensure_free_host_blocks(request, max(full, step))
+        if isinstance(grant, HostAllocationStatus):
+            return grant
 
         if reclaim_device_blocks:
             try:
@@ -345,7 +375,6 @@ class HiSparseCoordinator:
             except BaseException:
                 # The request has not consumed any of this attempt's new IDs.
                 if grant:
-                    assert pool is not None
                     pool.rollback_grant(grant)
                 raise
         return None
@@ -617,6 +646,15 @@ class HiSparseCoordinator:
             )
             for block in blocks
         )
+
+    def try_preallocate_hot(
+        self, request_id: str, shortfall: int, available: int
+    ) -> bool:
+        """Use the existing single-phase allocation hook for private pools."""
+        if not self.can_reclaim_device_blocks(request_id, shortfall, available):
+            return False
+        self._reclaim_device_blocks(request_id)
+        return True
 
     def can_reclaim_device_blocks(
         self, request_id: str, shortfall: int, available: int
@@ -1295,5 +1333,8 @@ def get_hisparse_coordinator(
     )
     if coordinator.host_manager is None:
         raise ValueError("No HiSparse cache group is configured.")
-    kv_cache_manager.host_block_manager = coordinator
+    if coordinator.shared_host_pool is None:
+        kv_cache_manager.reclaim_blocks = coordinator.try_preallocate_hot
+    else:
+        kv_cache_manager.host_block_manager = coordinator
     return coordinator

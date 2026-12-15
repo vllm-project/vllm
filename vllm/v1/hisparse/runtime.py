@@ -26,7 +26,7 @@ from vllm.utils.math_utils import cdiv, round_up
 from vllm.utils.mem_utils import get_max_shared_memory_bytes
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.attention.backend import max_decode_query_len
-from vllm.v1.hisparse.backend import get_hisparse_backend
+from vllm.v1.hisparse.backend import HiSparseBackend, get_hisparse_backend
 from vllm.v1.hisparse.types import HiSparseResidencyUpdate
 from vllm.v1.kv_offload.cpu.shared_offload_region import (
     REGION_SEGMENTS,
@@ -232,6 +232,18 @@ def pin_tensor(tensor: torch.Tensor) -> None:
     get_hisparse_backend().pin_tensor(tensor)
 
 
+def require_node_host_pool_backend(tp_size: int) -> HiSparseBackend:
+    """Check node-wide mapping support before either planning or registration."""
+    backend = get_hisparse_backend()
+    supports_pool = getattr(backend, "supports_node_host_pool", None)
+    if supports_pool is None or not supports_pool(tp_size):
+        raise ValueError(
+            f"{type(backend).__name__} does not support a HiSparse "
+            f"node host pool with TP={tp_size}."
+        )
+    return backend
+
+
 class HiSparseHostPool:
     """Keep the single host backing and its exact registration range."""
 
@@ -278,13 +290,9 @@ class HiSparseHostPool:
                 config.hisparse_host_block_stride,
             )
 
-        backend = get_hisparse_backend()
-        tp_size = self.vllm_config.parallel_config.tensor_parallel_size
-        if not backend.supports_node_host_pool(tp_size):
-            raise ValueError(
-                f"{type(backend).__name__} does not support a HiSparse "
-                f"node host pool with TP={tp_size}."
-            )
+        backend = require_node_host_pool_backend(
+            self.vllm_config.parallel_config.tensor_parallel_size
+        )
         region = self._open_shared_host_region()
         try:
             if backend.pin_shared_host_region(region.base_tensor):
@@ -486,6 +494,7 @@ def release_pinned_state(
                 backend.unpin_tensor(tensor)
                 freed_bytes += tensor.nbytes
                 pinned_host_pools.pop()
+                del tensor
         except RuntimeError as error:
             # Keep storage alive while the driver might still access it.
             _unreleased_host_pins[id(pinned_host_pools)] = (

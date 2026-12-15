@@ -20,6 +20,7 @@ from vllm.v1.core.single_type_kv_cache_manager import (
 from vllm.v1.hisparse.runtime import (
     ResolvedHiSparseConfig,
     get_hisparse_host_block_stride,
+    require_node_host_pool_backend,
     use_shared_hisparse_host_pool,
 )
 from vllm.v1.hisparse.types import ACTIVE_TAIL_PAGES
@@ -57,7 +58,7 @@ class HiSparseLayout:
     host_num_blocks: int
     host_block_stride: int
     shared_host_pool: bool
-    host_pool_session: HiSparseHostPoolSession | None
+    host_pool_session: HiSparseHostPoolSession | None = None
 
 
 def _is_sparse_spec(spec: KVCacheSpec) -> bool:
@@ -367,6 +368,7 @@ def create_hisparse_layout(
             raise ValueError(
                 "dp_shared_host_pool_gib requires replicated MLA source pages"
             )
+        require_node_host_pool_backend(vllm_config.parallel_config.tensor_parallel_size)
     elif host_pool_session is not None:
         raise ValueError("Unexpected HiSparse shared host pool session")
 

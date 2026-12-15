@@ -1704,12 +1704,60 @@ def test_hisparse_dp_block_requirements_are_read_only(
         HISPARSE_BLOCK_SIZE - int(partial),
         32,
     )
-    needs = manager.coordinator.get_block_requirements(*args)
-    assert needs.host_blocks == required
-    assert needs.device_blocks == manager.coordinator.get_num_blocks_to_allocate(*args)
-    assert needs.device_blocks > 0
+    host = get_hisparse_coordinator(manager).host_manager
+    assert host is not None
+    assert (
+        host.get_num_host_blocks_to_allocate(
+            "waiting", 32, [hit], 32, HISPARSE_BLOCK_SIZE - int(partial), 32
+        )
+        == required
+    )
+    # Two indexer blocks, one writable device tail and two hot blocks.
+    assert manager.coordinator.get_num_blocks_to_allocate(*args) == 5
     assert pool.get_num_free_blocks() == before
     assert hit.ref_cnt == int(not evictable)
+
+
+@pytest.mark.skip_global_cleanup
+def test_allocation_preserves_reclaim_blocks_hook():
+    manager = make_kv_cache_manager(
+        make_kv_cache_config(16, 3), max_model_len=128, hash_block_size=16
+    )
+    held = manager.block_pool.get_new_blocks(1)
+    request = make_request("waiting", list(range(32)), 16, sha256)
+    calls = []
+
+    def reclaim(request_id, deficit, available):
+        calls.append((request_id, deficit, available))
+        manager.block_pool.free_blocks(held)
+        return True
+
+    manager.reclaim_blocks = reclaim
+    result = manager.allocate_slots(request, 16, full_sequence_must_fit=True)
+    assert isinstance(result, KVCacheBlocks)
+    assert calls == [("waiting", 1, 1)]
+
+
+@pytest.mark.skip_global_cleanup
+@pytest.mark.parametrize("shared", [False, True])
+def test_hisparse_host_blocks_materialize_next_step(make_shared_host_manager, shared):
+    manager = (
+        make_shared_host_manager(0, 32, enable_caching=True)
+        if shared
+        else make_hisparse_kv_cache_manager(32, 5, enable_caching=True)
+    )
+    assert (manager.host_block_manager is not None) == shared
+    assert (manager.reclaim_blocks is None) == shared
+    tokens = list(range(4 * HISPARSE_BLOCK_SIZE))
+    req = make_request("producer", tokens, HISPARSE_BLOCK_SIZE, sha256)
+    assert isinstance(_allocate_scheduled(manager, req, len(tokens)), KVCacheBlocks)
+    _publish_hisparse_pages(manager)
+    pool = get_hisparse_coordinator(manager).get_host_block_pool()
+    assert pool is not None
+    blocks = manager.get_blocks(req.request_id).blocks[0]
+    assert any(block.block_hash is not None for block in blocks)
+    manager.new_step_starts()
+    assert not any(pool.is_block_unmaterialized(block) for block in blocks)
 
 
 @pytest.mark.skip_global_cleanup
@@ -1726,14 +1774,14 @@ def test_hisparse_dp_cold_prefix_releases_only_after_fence(make_shared_host_mana
     allocated = set(producer.get_block_ids(req.request_id)[0])
     assert allocated == {1, 2, 3, 4}
     assert (
-        _allocate_scheduled(consumer, peer, len(tokens))
+        _allocate_scheduled(consumer, peer, len(tokens), return_host_status=True)
         is HostAllocationStatus.DEFERRED
     )
     assert pool.allocator.reclamation_target() == 4
     consumer.free(peer)
     assert pool.allocator.reclamation_target() == 0
     assert (
-        _allocate_scheduled(consumer, peer, len(tokens))
+        _allocate_scheduled(consumer, peer, len(tokens), return_host_status=True)
         is HostAllocationStatus.DEFERRED
     )
     assert not pool.prepare_reclamation()
@@ -1755,7 +1803,7 @@ def test_hisparse_dp_cold_prefix_releases_only_after_fence(make_shared_host_mana
     assert pool.get_num_free_blocks() == 0
     assert producer.get_computed_blocks(peer)[1] == 0
     assert (
-        _allocate_scheduled(consumer, peer, len(tokens))
+        _allocate_scheduled(consumer, peer, len(tokens), return_host_status=True)
         is HostAllocationStatus.DEFERRED
     )
     pool.finish_reclamation()
@@ -1804,7 +1852,10 @@ def test_hisparse_dp_device_shortfall_withdraws_only_owner(make_shared_host_mana
     tokens = list(range(4 * HISPARSE_BLOCK_SIZE))
     owner = make_request("same", tokens, HISPARSE_BLOCK_SIZE, sha256)
     other = make_request("same", tokens, HISPARSE_BLOCK_SIZE, sha256)
-    assert manager.allocate_slots(owner, len(tokens)) is HostAllocationStatus.DEFERRED
+    assert (
+        manager.allocate_slots(owner, len(tokens), return_host_status=True)
+        is HostAllocationStatus.DEFERRED
+    )
     assert pool.allocator.reclamation_target() == 4
 
     # A retry has less device headroom. Only the original request may cancel.
@@ -1846,11 +1897,17 @@ def test_hisparse_dp_reclaim_after_host_grant(
 
     # The next chunk needs six device blocks and two Host blocks.
     chunk = 2 * HISPARSE_BLOCK_SIZE
-    assert manager.allocate_slots(req, chunk) is HostAllocationStatus.DEFERRED
+    assert (
+        manager.allocate_slots(req, chunk, return_host_status=True)
+        is HostAllocationStatus.DEFERRED
+    )
     assert peer.reclamation_target() == 1
     assert not hot.has_hot_buffer(req.request_id)
     assert peer.respond_to_recall(0) == 0
-    assert manager.allocate_slots(req, chunk) is HostAllocationStatus.INSUFFICIENT
+    assert (
+        manager.allocate_slots(req, chunk, return_host_status=True)
+        is HostAllocationStatus.INSUFFICIENT
+    )
     assert not hot.has_hot_buffer(req.request_id)
     assert manager.block_pool.get_num_free_blocks() == 4
     assert coordinator.get_num_releasable_blocks(req.request_id) == 4

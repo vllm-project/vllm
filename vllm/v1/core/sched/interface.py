@@ -53,7 +53,12 @@ class HostBlockReclaimer(Protocol):
 
 @runtime_checkable
 class SupportsHostBlockReclamation(Protocol):
-    """Schedulers serving a shared host pool must support both phases."""
+    """Schedulers serving a shared host pool must support admission and return."""
+
+    @classmethod
+    def supports_shared_host_pool(cls) -> bool:
+        """Whether the scheduling loop handles both host allocation states."""
+        ...
 
     @property
     def host_block_fence(self) -> HostBlockFence:

@@ -130,9 +130,13 @@ footprint. Host-pool metrics are listed in
 
 For replicated MLA source pages, configure `dp_shared_host_pool_gib` on a
 standalone `HiSparseConnector`. This sets the total budget for all DP replicas
-in one launch. Choose either this setting or `host_pool_gib`.
-For example, the following configuration shares 16 GiB between two local DP
-replicas and enables each replica's local prefix cache:
+in one launch. When using `dp_shared_host_pool_gib`, omit `host_pool_gib`
+and `hisparse_config.auto_total_host_mem_gib`, even if their values match.
+A shared budget cannot use a second connector for indexer offload.
+A local prefix hit still requires the replica's GPU indexer entries.
+
+The following configuration shares 16 GiB between two local DP replicas
+and enables each replica's local prefix cache.
 
 ```bash
 vllm serve MODEL --data-parallel-size 2 --enable-prefix-caching \
@@ -192,6 +196,22 @@ KV and replay its token history. New waiting requests stay queued.
 This mode requires a single local multiprocess launch, with PP, PCP and DCP
 set to one. Each replica keeps its own TP host writer. Worker failure ends
 the session. A new launch creates a fresh pool.
+
+### Scheduler and backend integration
+
+`KVCacheManager.allocate_slots()` returns `KVCacheBlocks` on success and
+`None` on failure by default. A scheduler that overrides `schedule()` must
+opt in by overriding `supports_shared_host_pool()` to return `True`. It
+can delegate to the standard loop or call `allocate_slots` with
+`return_host_status=True` and handle both host outcomes in the running
+and waiting queues. Defer on `HostAllocationStatus.DEFERRED`. On
+`HostAllocationStatus.INSUFFICIENT`, apply the local preemption policy.
+
+Backends opt in through `supports_node_host_pool(tp_size)`. All workers
+must map the launch's backing files. Each TP group orders its readers
+behind its own writer. The backend must drain device work before the
+scheduler publishes returned IDs. TP-local sharing alone cannot provide
+this guarantee across independent DP schedulers.
 
 ## QSA models
 

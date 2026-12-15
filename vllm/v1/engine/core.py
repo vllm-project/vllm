@@ -304,8 +304,13 @@ class EngineCore:
             self.step if self.batch_queue is None else self.step_with_batch_queue
         )
         if kv_cache_config.hisparse_host_pool_session is not None:
-            if not isinstance(self.scheduler, SupportsHostBlockReclamation):
-                raise TypeError("Scheduler must support shared host block reclamation")
+            if (
+                not isinstance(self.scheduler, SupportsHostBlockReclamation)
+                or not self.scheduler.supports_shared_host_pool()
+            ):
+                raise TypeError(
+                    "Scheduler must support shared host admission and reclamation"
+                )
             self._host_reclaimer = self.scheduler
             self._idle_input_timeout = _HOST_POOL_POLL_INTERVAL_S
             self.step_fn = self._step_with_host_reclamation

@@ -61,9 +61,6 @@ class SingleTypeKVCacheManager(ABC):
     # that address their pages themselves (raw storage, ring buffers) take none.
     uses_slot_mapping: ClassVar[bool] = True
 
-    # Shared host demand is accounted separately from the device block budget.
-    uses_shared_host_allocator: bool = False
-
     block_table_token_alignment: ClassVar[int | None] = 128
 
     supports_fine_grained_hash_lookup: ClassVar[bool] = False
@@ -3021,6 +3018,7 @@ class HiSparseHostManager(FullAttentionManager):
     supports_fine_grained_hash_lookup: ClassVar[bool] = False
 
     coordinator: "HiSparseCoordinator | None" = None
+    uses_shared_host_allocator = False
     # The host tier keeps prefixes the device groups have already lost.
     retains_longer_hit = True
 
@@ -3091,6 +3089,36 @@ class HiSparseHostManager(FullAttentionManager):
         apply_admission_cap: bool = False,
         prefill_end: int = 0,
     ) -> int:
+        if self.uses_shared_host_allocator:
+            # Shared capacity is checked separately at admission.
+            return 0
+        required = self.get_num_host_blocks_to_allocate(
+            request_id,
+            num_tokens,
+            new_computed_blocks,
+            total_computed_tokens,
+            num_local_computed_tokens,
+            num_tokens_main_model,
+            apply_admission_cap,
+        )
+        assert self.coordinator is not None
+        # Host blocks come from a private pool, so they never count against
+        # the GPU pool. Use the same admission sentinel as Mamba instead.
+        if required > self.block_pool.get_num_free_blocks():
+            assert self.coordinator.gpu_pool is not None
+            return self.coordinator.gpu_pool.num_gpu_blocks + 1
+        return 0
+
+    def get_num_host_blocks_to_allocate(
+        self,
+        request_id: str,
+        num_tokens: int,
+        new_computed_blocks: Sequence[KVCacheBlock],
+        total_computed_tokens: int,
+        num_local_computed_tokens: int,
+        num_tokens_main_model: int,
+        apply_admission_cap: bool = False,
+    ) -> int:
         assert self.coordinator is not None
         import_reservation = 0
         if apply_admission_cap and total_computed_tokens > num_local_computed_tokens:
@@ -3105,16 +3133,7 @@ class HiSparseHostManager(FullAttentionManager):
             num_local_computed_tokens,
             num_tokens_main_model,
         )
-        required += import_reservation
-        if self.uses_shared_host_allocator:
-            # The coordinator counts this demand separately from device blocks.
-            return required
-        # Host blocks come from a private pool, so they never count against
-        # the GPU pool. Use the same admission sentinel as Mamba instead.
-        if required > self.block_pool.get_num_free_blocks():
-            assert self.coordinator.gpu_pool is not None
-            return self.coordinator.gpu_pool.num_gpu_blocks + 1
-        return 0
+        return required + import_reservation
 
     def allocate_external_computed_blocks(
         self,
@@ -3188,6 +3207,7 @@ class HiSparseHostManager(FullAttentionManager):
         )
 
     def new_step_starts(self) -> None:
+        super().new_step_starts()
         if self.uses_shared_host_allocator:
             assert self.coordinator is not None
             self.coordinator.new_step_starts()

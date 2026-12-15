@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import itertools
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Literal, Protocol, overload
 
@@ -34,14 +34,23 @@ logger = init_logger(__name__)
 
 
 class HostBlockManager(Protocol):
-    """Prepare a host-backed cache before assigning request blocks."""
+    """Coordinate shared capacity before assigning request blocks."""
 
     def can_reclaim_device_blocks(
         self, request_id: str, shortfall: int, available: int
     ) -> bool: ...
 
     def prepare_allocation(
-        self, request: Request, *, host_blocks: int, reclaim_device_blocks: bool
+        self,
+        request: Request,
+        *,
+        new_computed_blocks: tuple[Sequence[KVCacheBlock], ...],
+        num_local_computed_tokens: int,
+        total_computed_tokens: int,
+        num_tokens: int,
+        num_tokens_main_model: int,
+        full_num_tokens: int | None,
+        reclaim_device_blocks: bool,
     ) -> HostAllocationStatus | None: ...
 
     def cancel_host_demand(self, request: Request) -> None: ...
@@ -202,6 +211,8 @@ class KVCacheManager:
                     manager.shared_prefix_checkpoint = True
         self.num_kv_cache_groups = len(kv_cache_config.kv_cache_groups)
         self.block_pool = self.coordinator.block_pool
+        # Single-phase reclaim remains available outside a shared host pool.
+        self.reclaim_blocks: Callable[[str, int, int], bool] | None = None
         self.host_block_manager: HostBlockManager | None = None
         self.retained_hit_group_ids = tuple(
             manager.kv_cache_group_id
@@ -441,6 +452,7 @@ class KVCacheManager:
         # Per-group lookups do not detect an uncached shared prefix (boundary 0).
         return blocks, num_local, 0, min(per_group_hits) < num_local
 
+    @overload
     def allocate_slots(
         self,
         request: Request,
@@ -455,6 +467,45 @@ class KVCacheManager:
         reserved_blocks: int = 0,
         has_scheduled_reqs: bool = True,
         skip_zeroing_group_ids: tuple[int, ...] = (),
+        *,
+        return_host_status: Literal[False] = False,
+    ) -> KVCacheBlocks | None: ...
+
+    @overload
+    def allocate_slots(
+        self,
+        request: Request,
+        num_new_tokens: int,
+        num_new_computed_tokens: int = 0,
+        new_computed_blocks: KVCacheBlocks | None = None,
+        num_lookahead_tokens: int = 0,
+        num_external_computed_tokens: int = 0,
+        delay_cache_blocks: bool = False,
+        num_encoder_tokens: int = 0,
+        full_sequence_must_fit: bool = False,
+        reserved_blocks: int = 0,
+        has_scheduled_reqs: bool = True,
+        skip_zeroing_group_ids: tuple[int, ...] = (),
+        *,
+        return_host_status: bool,
+    ) -> KVCacheBlocks | HostAllocationStatus | None: ...
+
+    def allocate_slots(
+        self,
+        request: Request,
+        num_new_tokens: int,
+        num_new_computed_tokens: int = 0,
+        new_computed_blocks: KVCacheBlocks | None = None,
+        num_lookahead_tokens: int = 0,
+        num_external_computed_tokens: int = 0,
+        delay_cache_blocks: bool = False,
+        num_encoder_tokens: int = 0,
+        full_sequence_must_fit: bool = False,
+        reserved_blocks: int = 0,
+        has_scheduled_reqs: bool = True,
+        skip_zeroing_group_ids: tuple[int, ...] = (),
+        *,
+        return_host_status: bool = False,
     ) -> KVCacheBlocks | HostAllocationStatus | None:
         """Add slots for a request with new tokens to append.
 
@@ -489,6 +540,8 @@ class KVCacheManager:
                 this step, controls whether watermark is applied.
             skip_zeroing_group_ids: Groups whose external-token blocks will be
                 written by an async load and must not be zeroed concurrently.
+            return_host_status: Opt into distinct shared-host failure states.
+                Callers must handle both DEFERRED and INSUFFICIENT.
 
         Blocks layout:
         ```
@@ -538,9 +591,9 @@ class KVCacheManager:
         - Allocate new blocks for tokens to be computed (`new + lookahead`)
 
         Returns:
-            Newly allocated blocks, or None on device allocation failure.
-            A shared host pool returns DEFERRED while another request owns the
-            recall or peers may still respond, and INSUFFICIENT on shortage.
+            Allocated blocks, or None if the request cannot be scheduled.
+            With `return_host_status=True`, a shared host pool returns DEFERRED
+            while replies are pending and INSUFFICIENT on confirmed shortage.
 
         """
         # A step may need no slots of its own while still adopting computed
@@ -600,12 +653,12 @@ class KVCacheManager:
 
         host = self.host_block_manager
         full_sequence_shortfall = 0
-        full_host_blocks = 0
+        full_num_tokens = None
         if full_sequence_must_fit:
             # First check whether the full request sequence fits.
             full_num_tokens = min(request.num_tokens, self.max_model_len)
 
-            full = self.coordinator.get_block_requirements(
+            full = self.coordinator.get_num_blocks_to_allocate(
                 request_id=request.request_id,
                 num_tokens=full_num_tokens,
                 new_computed_blocks=new_computed_block_list,
@@ -617,12 +670,15 @@ class KVCacheManager:
                 prefill_end=prefill_end,
                 num_prompt_tokens=request.num_prompt_tokens,
             )
-            full_host_blocks = full.host_blocks
-            required_blocks = full.device_blocks + watermark_blocks
+            required_blocks = full + watermark_blocks
             full_sequence_shortfall = (
                 required_blocks - self.block_pool.get_num_free_blocks()
             )
-            if full_sequence_shortfall > 0 and host is None:
+            if (
+                full_sequence_shortfall > 0
+                and host is None
+                and self.reclaim_blocks is None
+            ):
                 return None
 
         num_tokens_main_model = total_computed_tokens + num_new_tokens
@@ -645,7 +701,7 @@ class KVCacheManager:
             num_prompt_tokens=request.num_prompt_tokens,
         )
 
-        step = self.coordinator.get_block_requirements(
+        step = self.coordinator.get_num_blocks_to_allocate(
             request_id=request.request_id,
             num_tokens=num_tokens_need_slot,
             new_computed_blocks=new_computed_block_list,
@@ -661,30 +717,42 @@ class KVCacheManager:
         # Keep `reserved_blocks` free for other in-flight sequences, and an
         # additional watermark of headroom for waiting/preempted admissions.
         available_blocks = self.block_pool.get_num_free_blocks() - reserved_blocks
-        required_blocks = step.device_blocks + watermark_blocks
+        required_blocks = step + watermark_blocks
         deficit = required_blocks - available_blocks
         if full_sequence_shortfall > 0:
             deficit = max(deficit, full_sequence_shortfall)
         # Reclaiming device blocks could evict this request's untouched hits.
-        # Check feasibility before asking peers to evict their host prefixes.
-        if deficit > 0 and (
-            host is None
-            or any(new_computed_block_list)
-            or not host.can_reclaim_device_blocks(
-                request.request_id, deficit, available_blocks - watermark_blocks
-            )
-        ):
-            self._cancel_host_demand(request)
-            return None
-
-        if host is not None:
+        if host is None:
+            if deficit > 0 and (
+                self.reclaim_blocks is None
+                or any(new_computed_block_list)
+                or not self.reclaim_blocks(
+                    request.request_id, deficit, available_blocks - watermark_blocks
+                )
+            ):
+                return None
+        else:
+            # Check feasibility before asking peers to evict their host prefixes.
+            if deficit > 0 and (
+                any(new_computed_block_list)
+                or not host.can_reclaim_device_blocks(
+                    request.request_id, deficit, available_blocks - watermark_blocks
+                )
+            ):
+                host.cancel_host_demand(request)
+                return None
             status = host.prepare_allocation(
                 request,
-                host_blocks=max(full_host_blocks, step.host_blocks),
+                new_computed_blocks=new_computed_block_list,
+                num_local_computed_tokens=num_local_computed_tokens,
+                total_computed_tokens=total_computed_tokens,
+                num_tokens=num_tokens_need_slot,
+                num_tokens_main_model=num_tokens_main_model,
+                full_num_tokens=full_num_tokens,
                 reclaim_device_blocks=deficit > 0,
             )
             if status is not None:
-                return status
+                return status if return_host_status else None
 
         if (
             new_computed_block_list is not self.empty_kv_cache_blocks.blocks
