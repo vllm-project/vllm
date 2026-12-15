@@ -85,21 +85,20 @@ class ErgoAttention(nn.Module):
             else None,
             prefix=f"{prefix}.attn",
         )
-        # The QK-norm/RoPE kernel can also write K/V to the cache.
+        # The QK-norm/RoPE kernel can also write K/V to the cache. One flag
+        # drives both forward and the backend's prefill workspace allocation.
         backend = self.attn.attn_backend
-        self.fuse_kv_insert = (
+        self.attn.kv_cache_update_bypass = (
             backend.supports_kv_cache_update_bypass
             and not backend.forward_includes_kv_cache_update
-            and self.attn.kv_cache_dtype
-            in ("auto", "bfloat16", "fp8", "fp8_e4m3", "fp8_e5m2")
+            and self.attn.kv_cache_dtype in ("auto", "bfloat16", "fp8", "fp8_e4m3")
             and get_current_vllm_config().parallel_config.decode_context_parallel_size
             == 1
         )
-        self.attn.kv_cache_update_bypass = self.fuse_kv_insert
 
     def forward(self, positions: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
         qkv, _ = self.wqkv(x)
-        if self.fuse_kv_insert:
+        if self.attn.kv_cache_update_bypass:
             self._qk_norm_rope_kv_insert(qkv, positions)
             output = self.attn(qkv[:, : self.q_size], None, None)
         else:

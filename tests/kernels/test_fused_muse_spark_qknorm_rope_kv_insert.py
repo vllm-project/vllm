@@ -617,15 +617,23 @@ def test_norm_weights_match_qk_norm_rope_then_cache(num_tokens, use_rope):
 
 @pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm backend gate")
 @pytest.mark.parametrize(
-    "layer_id,bypass",
-    [(0, True), (3, True), (0, False)],
-    ids=["swa", "global", "no-bypass"],
+    "layer_id,backend_bypass,kv_cache_dtype,bypass",
+    [
+        (0, True, "auto", True),
+        (3, True, "auto", True),
+        (0, False, "auto", False),
+        (0, True, "fp8", True),
+        # The ROCm KV-dtype dispatch has no E5M2 case.
+        (0, True, "fp8_e5m2", False),
+    ],
+    ids=["swa", "global", "no-bypass", "fp8", "fp8_e5m2"],
 )
 def test_rocm_ergo_attention_takes_the_fused_kv_insert(
-    monkeypatch, dist_init, layer_id, bypass
+    monkeypatch, dist_init, layer_id, backend_bypass, kv_cache_dtype, bypass
 ):
     """Ergo's AMD attention writes K/V in the fused op and passes attention no
-    K/V, unless the backend keeps its own KV write."""
+    K/V, unless the backend keeps its own KV write or the cache dtype is one
+    the fused op cannot write."""
     from tests.v1.attention.utils import create_vllm_config
     from vllm.config import set_current_vllm_config
     from vllm.models.ergo.amd import attention as ergo_attention
@@ -635,10 +643,11 @@ def test_rocm_ergo_attention_takes_the_fused_kv_insert(
     from vllm.v1.attention.backends.rocm_aiter_fa import AiterFlashAttentionBackend
 
     monkeypatch.setattr(
-        AiterFlashAttentionBackend, "supports_kv_cache_update_bypass", bypass
+        AiterFlashAttentionBackend, "supports_kv_cache_update_bypass", backend_bypass
     )
     vllm_config = create_vllm_config(dtype="bfloat16")
     vllm_config.attention_config.backend = AttentionBackendEnum.ROCM_AITER_FA
+    vllm_config.cache_config.cache_dtype = kv_cache_dtype
     config = ErgoConfig(hidden_size=256, num_attention_heads=8, num_key_value_heads=1)
     with (
         set_current_vllm_config(vllm_config),
@@ -652,8 +661,9 @@ def test_rocm_ergo_attention_takes_the_fused_kv_insert(
     layer.wo.weight.data.normal_(std=0.02)
 
     num_tokens, block_size = 5, vllm_config.cache_config.block_size
+    storage = torch.bfloat16 if kv_cache_dtype == "auto" else torch.uint8
     kv_cache = torch.zeros(
-        4, 1, block_size, 2 * config.head_dim, device="cuda", dtype=torch.bfloat16
+        4, 1, block_size, 2 * config.head_dim, device="cuda", dtype=storage
     )
     slots = torch.arange(num_tokens, device="cuda", dtype=torch.int64)
     monkeypatch.setattr(
@@ -683,7 +693,6 @@ def test_rocm_ergo_attention_takes_the_fused_kv_insert(
     x = torch.randn(num_tokens, config.hidden_size, device="cuda", dtype=torch.bfloat16)
     layer(positions, x)
 
-    assert layer.fuse_kv_insert is bypass
     assert layer.attn.kv_cache_update_bypass is bypass
     ((key, value),) = attended
     if bypass:
