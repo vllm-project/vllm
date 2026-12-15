@@ -86,7 +86,7 @@ class PoolingBaseServing(ABC, BaseServing):
     ):
         budgets = MediaRequestBudgets()
         with use_media_request_budgets(budgets):
-            requests = io_processor.get_request_factory_online(ctx)
+            requests = await io_processor.prepare_requests(ctx)
 
         if len(requests) == 0:
             raise ValueError("You must pass at least one prompt")

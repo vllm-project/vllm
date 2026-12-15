@@ -11,6 +11,7 @@ from vllm.config import ModelConfig
 from vllm.exceptions import VLLMValidationError
 from vllm.inputs import MultiModalDataDict, MultiModalUUIDDict
 from vllm.renderers.chat_utils import (
+    AsyncMultiModalItemTracker,
     BaseMultiModalItemTracker,
     ChatCompletionContentPartParam,
     ChatCompletionContentPartTextParam,
@@ -193,13 +194,38 @@ def score_data_to_prompts(
             text, mm_data, mm_uuids = parse_score_data_single(
                 data, role, model_config, media_io_kwargs
             )
-            prompt: TextPrompt = TextPrompt(prompt=text)
-            if mm_data is not None:
-                prompt["multi_modal_data"] = mm_data
-            if mm_uuids is not None:
-                prompt["multi_modal_uuids"] = mm_uuids
-            prompts.append(prompt)
+            prompts.append(_score_prompt(text, mm_data, mm_uuids))
     return prompts
+
+
+async def score_data_to_prompts_async(
+    data_list: list[ScoreData],
+    role: str,
+    model_config: ModelConfig,
+    media_io_kwargs: dict[str, dict[str, Any]] | None = None,
+) -> list[PromptType]:
+    prompts: list[PromptType] = []
+    for data in data_list:
+        if isinstance(data, str):
+            prompts.append(data)
+        else:
+            tracker = AsyncMultiModalItemTracker(model_config, media_io_kwargs)
+            text = _ensure_str(_parse_score_content(role, data, tracker))
+            prompts.append(_score_prompt(text, *await tracker.resolve_items()))
+    return prompts
+
+
+def _score_prompt(
+    text: str,
+    mm_data: MultiModalDataDict | None,
+    mm_uuids: MultiModalUUIDDict | None,
+) -> TextPrompt:
+    prompt = TextPrompt(prompt=text)
+    if mm_data is not None:
+        prompt["multi_modal_data"] = mm_data
+    if mm_uuids is not None:
+        prompt["multi_modal_uuids"] = mm_uuids
+    return prompt
 
 
 def _ensure_str(content: list[ConversationMessage]) -> str:

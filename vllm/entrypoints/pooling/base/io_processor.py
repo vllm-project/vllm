@@ -76,6 +76,11 @@ class PoolingIOProcessor:
     def create_pooling_params(self, request):
         return request.to_pooling_params()
 
+    async def prepare_requests(
+        self, ctx: PoolingServeContext
+    ) -> Sequence[AnyRenderParam]:
+        return self.get_request_factory_online(ctx)
+
     def get_request_factory_online(
         self, ctx: PoolingServeContext
     ) -> Sequence[AnyRenderParam]:

@@ -38,6 +38,7 @@ from vllm.entrypoints.pooling.scoring.types import (
 from vllm.entrypoints.pooling.scoring.utils import (
     compress_token_type_ids,
     score_data_to_prompts,
+    score_data_to_prompts_async,
 )
 from vllm.entrypoints.pooling.types import (
     EncodeCMPLRenderParams,
@@ -818,6 +819,28 @@ def _call_score_data_to_prompts(
 @pytest.mark.parametrize("multimodal_reranker_processor", ["qwen3_vl"], indirect=True)
 class TestScoreDataMediaIoKwargs:
     """Request media options override model defaults before image loading."""
+
+    @pytest.mark.asyncio
+    async def test_online_mixed_prompts_match_offline(
+        self, multimodal_reranker_processor
+    ):
+        data = _make_rgba_score_data()
+        data[0]["uuid"] = "document-image"
+        media_kwargs = {"image": {"image_mode": None}}
+        expected = _call_score_data_to_prompts(
+            multimodal_reranker_processor, data, "document", media_kwargs
+        )
+        budgets = MediaRequestBudgets()
+        with use_media_request_budgets(budgets):
+            prompts = await score_data_to_prompts_async(
+                ["a", data],
+                "document",
+                multimodal_reranker_processor.model_config,
+                media_kwargs,
+            )
+
+        assert prompts == ["a", *expected]
+        assert budgets.decoded.used == 2 * 2 * 4
 
     def test_default_image_mode_converts_rgba_to_rgb(
         self, multimodal_reranker_processor

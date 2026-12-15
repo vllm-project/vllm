@@ -57,6 +57,7 @@ from .utils import (
     get_num_special_tokens_for_pair,
     parse_score_messages,
     score_data_to_prompts,
+    score_data_to_prompts_async,
     truncate_score_content,
     truncate_text_to_tokens,
     validate_score_input,
@@ -266,7 +267,7 @@ class BiEncoderIOProcessor(ScoringIOProcessor):
     #######################################
     # online APIs
 
-    def get_request_factory_online(
+    async def prepare_requests(
         self, ctx: PoolingServeContext
     ) -> Sequence[AnyRenderParam]:
         request = ctx.request
@@ -284,10 +285,10 @@ class BiEncoderIOProcessor(ScoringIOProcessor):
             getattr(self.model_config.multimodal_config, "media_io_kwargs", None),
             (ctx.prompt_extras or {}).get("media_io_kwargs"),
         )
-        data_1 = score_data_to_prompts(
+        data_1 = await score_data_to_prompts_async(
             scoring_data.data_1, "query", self.model_config, media_io_kwargs
         )
-        data_2 = score_data_to_prompts(
+        data_2 = await score_data_to_prompts_async(
             scoring_data.data_2, "document", self.model_config, media_io_kwargs
         )
         prompts = data_1 + data_2
@@ -1065,7 +1066,7 @@ class JinaRankingIOProcessor(LateInteractionIOProcessor, JinaRankingIOProcessorM
     name = "jina-reranking-scoring"
     pooling_task: PoolingTask = "token_embed"
 
-    def get_request_factory_online(
+    async def prepare_requests(
         self, ctx: PoolingServeContext
     ) -> Sequence[AnyRenderParam]:
         request = ctx.request
