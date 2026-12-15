@@ -102,10 +102,6 @@ class WatermarkConfig:
             case unreachable:
                 assert_never(unreachable)
 
-    @property
-    def supports_speculative_decoding(self) -> bool:
-        return self.speculative_decoding_mode == "native"
-
     @model_validator(mode="before")
     @classmethod
     def read_key_file(cls, data: Any) -> Any:
