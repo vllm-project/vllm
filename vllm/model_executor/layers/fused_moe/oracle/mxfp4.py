@@ -637,6 +637,8 @@ def _aiter_deferred_activation_key(
         computed_key = aiter_situv2_activation_key()
     elif config.use_mxfp4_w4a4_dsv4:
         computed_key = kMxfp4Dynamic
+    elif config.activation == MoEActivation.RELU2_NO_MUL:
+        computed_key = None
     elif (
         activation_key == kMxfp8Dynamic
         and backend == Mxfp4MoeBackend.AITER_MXFP4_MXFP8
@@ -859,10 +861,11 @@ def _filter_by_activation(
         )
 
         if not AiterMxfp4Experts._uses_fixed_mxfp8(config):
-            # gpt-oss keeps AITER's token count; SiTUv2 can select fixed BF16.
+            # gpt-oss keeps AITER's token count; SiTUv2 can select fixed BF16;
+            # AITER only has BF16 ReLU² kernels.
             preferred = (
                 Mxfp4MoeBackend.AITER_MXFP4_BF16
-                if config.activation == MoEActivation.SITU
+                if config.activation in (MoEActivation.SITU, MoEActivation.RELU2_NO_MUL)
                 else Mxfp4MoeBackend.AITER_MXFP4_A_MIXED_MXFP8
             )
         else:
