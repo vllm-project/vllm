@@ -10,8 +10,6 @@ import torch
 import torch.nn.functional as F
 
 import vllm.utils.gpu_sync_debug as gsd
-from tests.models.nemotron_shortcut.utils import make_config, save_checkpoint_config
-from vllm import SamplingParams
 from vllm.models.nemotron_shortcut.nvidia import mixed_fast
 from vllm.models.nemotron_shortcut.nvidia.gdp import missing_gdp_kernels
 from vllm.platforms import current_platform
@@ -121,10 +119,8 @@ def _decode_wrapper(keys, values, workspace, counters, top_k, bmm1, bmm2, *call)
 def test_sparse_decode_launcher_matches_the_wrapper(monkeypatch):
     """The prebuilt argument list gives FlashInfer's wrapper's output bit for
     bit: one launch over all rows, launches of 4 rows, in a CUDA graph and
-    under CI's sync check (no host wait), once the one-time check has run
-    (the next test checks it); a wrong argument (a doubled BMM1 scale) shows
-    in the output."""
-    monkeypatch.setattr(mixed_fast, "_FMHA_CHECKED", [True])
+    under CI's sync check (no host wait); a wrong argument (a doubled BMM1
+    scale) shows in the output."""
     rows, top_k, bmm1, bmm2 = 6, 2048, 0.0625 * 0.7, 1.3
     keys, values, tables, lengths, query, workspace, counters = _fmha_inputs(rows)
     operands = (keys, values, workspace, counters, top_k, bmm1, bmm2)
@@ -170,60 +166,12 @@ def test_sparse_decode_launcher_matches_the_wrapper(monkeypatch):
     assert not torch.equal(out, expected)
 
 
-@pytest.mark.skipif(
-    not current_platform.is_device_capability_family(100),
-    reason="needs trtllm-gen's SM10x token-sparse FMHA",
-)
-@torch.inference_mode()
-def test_sparse_decode_launcher_checks_once_and_raises_on_a_mismatch(monkeypatch):
-    """The process's first launch where the host may wait runs FlashInfer's
-    call and the prebuilt argument list and compares them bit for bit: equal
-    outputs pass once, a wrong argument (a doubled BMM1 scale) raises. Under
-    CI's sync check the check waits and the launch goes direct."""
-    rows, top_k, bmm1, bmm2 = 6, 2048, 0.0625 * 0.7, 1.3
-    keys, values, tables, lengths, query, workspace, counters = _fmha_inputs(rows)
-    operands = (keys, values, workspace, counters, top_k, bmm1, bmm2)
-
-    def launcher():
-        return mixed_fast.SparseDecodeLauncher(*operands)
-
-    expected = torch.zeros(rows, 32, 256, dtype=torch.bfloat16, device="cuda")
-    _decode_wrapper(*operands, query, expected, tables, lengths)
-    monkeypatch.setattr(mixed_fast, "_FMHA_CHECKED", [False])
-    out = torch.zeros_like(expected)
-
-    @_sync_checked(monkeypatch)
-    def checked_launch():
-        launcher()(query, out, tables, lengths)
-
-    checked_launch()
-    assert mixed_fast._FMHA_CHECKED[0] is False
-    assert torch.equal(out, expected)
-    out.zero_()
-    launcher().launch_all(query, out, tables, lengths, 4)
-    assert mixed_fast._FMHA_CHECKED[0] is True
-    assert torch.equal(out, expected)
-
-    args = mixed_fast.SparseDecodeLauncher.args
-
-    def wrong_scale(self, *a, **kw):
-        listed = args(self, *a, **kw)
-        listed[11] *= 2  # bmm1_scale
-        return listed
-
-    monkeypatch.setattr(mixed_fast.SparseDecodeLauncher, "args", wrong_scale)
-    monkeypatch.setattr(mixed_fast, "_FMHA_CHECKED", [False])
-    with pytest.raises(RuntimeError, match="bit for bit"):
-        launcher()(query, torch.zeros_like(expected), tables, lengths)
-
-
-def _cake_case(width: int, shared_slot: bool = False, batch: int = 3):
+def _cake_case(width: int):
     """`call(fn, pool)`, one CAKE MTP call of `fn` (FlashInfer's function or a
     launcher) on a state pool into a new output that it returns, and the pool
     to copy for it: a decode that writes its state back in place (width 1) or
-    a verify window that scatters a state per token, for `batch` rows.
-    `shared_slot` puts every row on one read slot."""
-    heads, n, key, value = 8, 2, 128, 64
+    a verify window that scatters a state per token."""
+    batch, heads, n, key, value = 3, 8, 2, 128, 64
     gen = torch.Generator(device="cuda").manual_seed(width)
 
     def randn(*shape, dtype=torch.bfloat16):
@@ -239,8 +187,6 @@ def _cake_case(width: int, shared_slot: bool = False, batch: int = 3):
     pool = randn(batch * (width + 1) + 1, heads, value, key, dtype=torch.float32)
     read = torch.arange(1, batch + 1, device="cuda", dtype=torch.int32)
     read[1] = -1  # a padding row: no read, no output, no write
-    if shared_slot:  # as CUDA graph warm-up batches: every row on one slot
-        read.fill_(1)
     if width == 1:  # the mixer's decode: the new state back into its slot
         slots = read[:, None].clone()
     else:
@@ -282,11 +228,9 @@ def _cake_case(width: int, shared_slot: bool = False, batch: int = 3):
 def test_cake_mtp_launcher_matches_the_wrapper(width, monkeypatch):
     """The prebuilt launch gives FlashInfer's wrapper's output and state pool
     bit for bit, on a call signature's first call and after, under CI's sync
-    check (no host wait, so no one-time check), for a decode that writes its
-    state back in place and for a verify window that scatters a state per
-    token. Outside the sync check a signature's first call is checked against
-    FlashInfer's call: equal outputs pass, a wrong argument (a doubled scale)
-    raises."""
+    check (no host wait), for a decode that writes its state back in place
+    and for a verify window that scatters a state per token; a wrong argument
+    (a doubled scale) shows in the output."""
     from flashinfer.cake_gdp import cake_gated_delta_product_mtp
 
     call, pool = _cake_case(width)
@@ -307,16 +251,11 @@ def test_cake_mtp_launcher_matches_the_wrapper(width, monkeypatch):
         named["scale"] *= 2
         return named
 
-    state = pool.clone()  # checked first call, outside the sync check
-    assert torch.equal(call(mixed_fast.CakeMtpLauncher(), state), expected)
-    assert torch.equal(state, expected_pool)
     monkeypatch.setattr(
         mixed_fast.CakeMtpLauncher, "_values", staticmethod(wrong_scale)
     )
     wrong = checked_call(mixed_fast.CakeMtpLauncher(), pool.clone())
     assert not torch.equal(wrong, expected)
-    with pytest.raises(RuntimeError, match="bit for bit"):
-        call(mixed_fast.CakeMtpLauncher(), pool.clone())
 
 
 @pytest.mark.skipif(
@@ -326,9 +265,9 @@ def test_cake_mtp_launcher_matches_the_wrapper(width, monkeypatch):
 )
 @torch.inference_mode()
 def test_cake_mtp_launcher_skips_the_wrapper(monkeypatch):
-    """Inside the launcher's rules the wrapper runs once, as the checked
-    first call of a signature, and not again: not on later calls, and not in
-    a CUDA graph captured after it, which replays the direct launch."""
+    """Inside the launcher's rules the wrapper never runs: not on a
+    signature's first call, not on later calls, and not in a CUDA graph
+    captured after them, which replays the direct launch."""
     from flashinfer.cake_gdp import cake_gated_delta_product_mtp
 
     call, pool = _cake_case(4)
@@ -343,7 +282,6 @@ def test_cake_mtp_launcher_skips_the_wrapper(monkeypatch):
 
     monkeypatch.setattr(launcher, "wrapper", counted)
     assert torch.equal(call(launcher, pool.clone()), expected)
-    assert wrapper_calls == [1]
     assert torch.equal(call(launcher, pool.clone()), expected)
     state = pool.clone()
     graph = torch.cuda.CUDAGraph()
@@ -353,76 +291,4 @@ def test_cake_mtp_launcher_skips_the_wrapper(monkeypatch):
     torch.accelerator.synchronize()
     assert torch.equal(got, expected)
     assert torch.equal(state, expected_pool)
-    assert wrapper_calls == [1]
-
-
-@pytest.mark.skipif(
-    not any(current_platform.is_device_capability(cap) for cap in (90, 100, 103))
-    or bool(missing_gdp_kernels()),
-    reason="needs FlashInfer's CAKE GDP kernels on SM90 or SM10x",
-)
-@pytest.mark.parametrize("batch", [3, 512], ids=["three_rows", "warmup_batch"])
-@torch.inference_mode()
-def test_cake_mtp_launcher_defers_the_check_when_rows_share_a_slot(batch):
-    """A first call whose rows share a state slot (FlashInfer's output is then
-    undefined) goes through the wrapper without the check; the next call of
-    the same key, with a slot per row, is checked and builds the launch. With
-    512 rows on one slot, as in CUDA graph warm-up batches, FlashInfer's rows
-    race on that slot, so a check of that first call could fail."""
-    launcher = mixed_fast.CakeMtpLauncher()
-    shared, pool = _cake_case(1, shared_slot=True, batch=batch)
-    shared(launcher, pool.clone())
-    assert not launcher.entries
-    call, pool = _cake_case(1, batch=batch)
-    expected_pool = pool.clone()
-    expected = call(launcher.wrapper, expected_pool)
-    state = pool.clone()
-    assert torch.equal(call(launcher, state), expected)
-    assert torch.equal(state, expected_pool)
-    assert len(launcher.entries) == 1
-
-
-@pytest.mark.skipif(
-    not any(current_platform.is_device_capability(cap) for cap in (90, 100, 103))
-    or bool(missing_gdp_kernels()),
-    reason="needs FlashInfer's CAKE GDP kernels on SM90 or SM10x",
-)
-def test_engine_starts_with_large_decode_graphs(tmp_path, vllm_runner):
-    """Startup profiles the two largest decode CUDA graphs with a GDP state
-    slot per row. Before capturing each graph, it runs the graph's batch
-    eagerly with every row on one slot. With 256 rows, FlashInfer's rows race
-    on that slot, so the CAKE MTP first-call check must not stop engine
-    startup. No MTP, so decodes reach that launcher."""
-    vocab = 32
-    text = make_config(
-        layer_types=["linear_attention", "mlp", "full_attention"],
-        vocab_size=vocab,
-        hidden_size=1024,
-        num_attention_heads=8,
-        head_dim=128,
-        # GDP's kernels take 64-dim heads and 128-dim keys.
-        gdp_num_heads=8,
-        gdp_num_groups=8,
-        gdp_head_dim=64,
-        gdp_key_head_dim=128,
-        max_position_embeddings=1024,
-        tie_word_embeddings=False,
-    )
-    # The last token id is the image token, so the prompts do not use it.
-    save_checkpoint_config(tmp_path, text, image_token_id=vocab - 1)
-    with vllm_runner(
-        str(tmp_path),
-        trust_remote_code=True,  # the checkpoint's config is remote code
-        load_format="dummy",
-        skip_tokenizer_init=True,
-        dtype="bfloat16",
-        block_size=None,  # the hybrid model picks it
-        max_num_seqs=512,
-        compilation_config={"cudagraph_capture_sizes": [256, 384, 512]},
-        limit_mm_per_prompt={"image": 0, "video": 0},
-    ) as vllm:
-        outputs = vllm.llm.generate(
-            [{"prompt_token_ids": [1, 2, 3]}, {"prompt_token_ids": [4, 5]}],
-            SamplingParams(temperature=0, max_tokens=8, ignore_eos=True),
-        )
-    assert [len(output.outputs[0].token_ids) for output in outputs] == [8, 8]
+    assert wrapper_calls == []
