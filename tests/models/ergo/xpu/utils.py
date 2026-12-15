@@ -275,6 +275,35 @@ def _relu2(x: torch.Tensor) -> torch.Tensor:
     return torch.relu(x).square()
 
 
+# e2m1 code -> value; the low nibble holds the even element.
+E2M1 = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6, -0.0, -0.5, -1, -1.5, -2, -3, -4, -6])
+
+
+def mxfp4_weights(num_experts, rows, cols, exponent, gen):
+    """Random `[E, rows, cols / 2]` packed e2m1 codes and `[E, rows, cols / 32]`
+    e8m0 block scales around `2^exponent` (checkpoint layout `[E, out, in]`),
+    and their fp32 values transposed to the reference's `[E, in, out]`."""
+    codes = torch.randint(0, 16, (num_experts, rows, cols), generator=gen)
+    scales = torch.randint(-1, 2, (num_experts, rows, cols // 32), generator=gen)
+    scales = (scales + 127 + exponent).to(torch.uint8)
+    values = E2M1[codes] * torch.exp2(scales.float() - 127).repeat_interleave(32, -1)
+    packed = (codes[..., 0::2] | codes[..., 1::2] << 4).to(torch.uint8)
+    return packed, scales, values.transpose(1, 2)
+
+
+def mxfp8_weights(num_experts, rows, cols, exponent, gen):
+    """Random `[E, rows, cols]` e4m3 values and `[E, rows, cols / 32]` e8m0
+    block scales around `2^exponent` (checkpoint layout `[E, out, in]`), and
+    their fp32 values transposed to the reference's `[E, in, out]`."""
+    codes = (2 * torch.randn(num_experts, rows, cols, generator=gen)).to(
+        torch.float8_e4m3fn
+    )
+    scales = torch.randint(-1, 2, (num_experts, rows, cols // 32), generator=gen)
+    scales = (scales + 127 + exponent).to(torch.uint8)
+    values = codes.float() * torch.exp2(scales.float() - 127).repeat_interleave(32, -1)
+    return codes, scales, values.transpose(1, 2)
+
+
 def ref_moe(
     x: torch.Tensor,
     w: dict[str, torch.Tensor],

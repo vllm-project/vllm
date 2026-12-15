@@ -5,7 +5,9 @@ output RMSNorm before the top-k sum, plus a shared expert.
 
 XPU copy of `nvidia/moe.py`. The per-route norm runs as the
 `post_gemm2_hook` of `XPUExperts` (the vllm-xpu-kernels experts for BF16,
-MXFP8 and MXFP4) or of `TritonExperts` (BF16 with `moe_backend="triton"`).
+MXFP8 and MXFP4), of `TritonExperts` (BF16 with `moe_backend="triton"`) or of
+`ErgoXpuMxExperts` (MXFP4 and MXFP8 with `moe_backend="triton"`, or where
+`XPUExperts` would quantize the activations; `mx.py`).
 """
 
 from collections.abc import Iterable
@@ -45,6 +47,7 @@ from vllm.model_executor.models.utils import sequence_parallel_chunk
 from vllm.model_executor.utils import set_weight_attrs
 
 from ..configs import ErgoConfig
+from .mx import ErgoXpuMxExperts, ergo_experts_quant_config
 from .norm import ErgoNormScale
 from .ops.moe import pack_routes
 
@@ -145,7 +148,9 @@ class ErgoMoE(nn.Module):
             hidden_size=hidden_size,
             intermediate_size=config.moe_intermediate_size,
             renormalize=True,
-            quant_config=vllm_config.quant_config,
+            quant_config=ergo_experts_quant_config(
+                vllm_config.quant_config, vllm_config.kernel_config.moe_backend
+            ),
             prefix=f"{prefix}.experts",
             scoring_func="sigmoid",
             e_score_correction_bias=self.router_bias,
@@ -247,14 +252,18 @@ class ErgoMoE(nn.Module):
         quant_method = self.experts.routed_experts.quant_method
         moe_kernel = getattr(quant_method, "moe_kernel", None)
         experts = None if moe_kernel is None else moe_kernel.fused_experts
-        # TritonExperts subclasses (e.g. the OCP MX emulation experts) may
-        # renumber topk_ids, which the hook uses to index the norm scales.
-        if not (type(experts) is TritonExperts or isinstance(experts, XPUExperts)):
+        # Other TritonExperts subclasses (e.g. the OCP MX emulation experts)
+        # may renumber topk_ids, which the hook uses to index the norm scales.
+        if not (
+            type(experts) in (TritonExperts, ErgoXpuMxExperts)
+            or isinstance(experts, XPUExperts)
+        ):
             raise NotImplementedError(
                 "Ergo normalizes every route before the top-k sum, which needs "
-                "TritonExperts or XPU experts on XPU; got "
+                "TritonExperts, ErgoXpuMxExperts or XPU experts on XPU; got "
                 f"{type(experts).__name__} from {type(quant_method).__name__}."
             )
+        assert isinstance(experts, (TritonExperts, XPUExperts))
         # Pre-processed weights bind `fused_moe_impl` at the first forward.
         # FIXME: drop the quantized-activation conditions once vllm-xpu-kernels
         # ships https://github.com/vllm-project/vllm-xpu-kernels/pull/775

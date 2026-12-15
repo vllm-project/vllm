@@ -5,9 +5,10 @@ renormalized, scaled weights, ReLU² experts, each route RMS-normalized with
 its expert's scale by the experts' `post_gemm2_hook`, and the shared expert)
 against an fp32 torch reference, for both XPU experts kernels: `XPUExperts`
 (the default; its hook runs through the vllm-xpu-kernels `output_hook`) and
-`TritonExperts` (`moe_backend="triton"`), and for MXFP4 and MXFP8 experts
-(`XPUExpertsMxFp4`, `XPUExpertsMxFp8`, whose GEMM1 input is rounded to MXFP8
-as in training)."""
+`TritonExperts` (`moe_backend="triton"`), and for MXFP4 and MXFP8 experts,
+whose GEMM1 input is rounded to MXFP8 as in training: `XPUExpertsMxFp4` and
+`XPUExpertsMxFp8` where they run bf16 activations, else and with
+`moe_backend="triton"` the Ergo Triton experts `ErgoXpuMxExperts`."""
 
 from contextlib import contextmanager
 
@@ -18,6 +19,8 @@ from tests.models.ergo.xpu.utils import (
     DEVICE,
     HIDDEN,
     TINY_CONFIG,
+    mxfp4_weights,
+    mxfp8_weights,
     ref_moe,
     requires_xpu,
     write_config,
@@ -51,22 +54,6 @@ def _inputs(gate_kernel: torch.Tensor, ids: torch.Tensor, gen: torch.Generator):
     return x.bfloat16()
 
 
-# e2m1 code -> value; the low nibble holds the even element.
-_E2M1 = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6, -0.0, -0.5, -1, -1.5, -2, -3, -4, -6])
-
-
-def _mxfp4(num_experts, rows, cols, exponent, gen):
-    """Random `[E, rows, cols / 2]` packed e2m1 codes and `[E, rows, cols / 32]`
-    e8m0 block scales around `2^exponent` (checkpoint layout `[E, out, in]`),
-    and their fp32 values transposed to the reference's `[E, in, out]`."""
-    codes = torch.randint(0, 16, (num_experts, rows, cols), generator=gen)
-    scales = torch.randint(-1, 2, (num_experts, rows, cols // 32), generator=gen)
-    scales = (scales + 127 + exponent).to(torch.uint8)
-    values = _E2M1[codes] * torch.exp2(scales.float() - 127).repeat_interleave(32, -1)
-    packed = (codes[..., 0::2] | codes[..., 1::2] << 4).to(torch.uint8)
-    return packed, scales, values.transpose(1, 2)
-
-
 def _weights(num_experts, inter, gen):
     """Checkpoint-layout tensors of one MoE layer (`Amazon-FMR/Ergo-bf16`)."""
 
@@ -85,20 +72,7 @@ def _weights(num_experts, inter, gen):
     }
 
 
-def _mxfp8(num_experts, rows, cols, exponent, gen):
-    """Random `[E, rows, cols]` e4m3 values and `[E, rows, cols / 32]` e8m0
-    block scales around `2^exponent` (checkpoint layout `[E, out, in]`), and
-    their fp32 values transposed to the reference's `[E, in, out]`."""
-    codes = (2 * torch.randn(num_experts, rows, cols, generator=gen)).to(
-        torch.float8_e4m3fn
-    )
-    scales = torch.randint(-1, 2, (num_experts, rows, cols // 32), generator=gen)
-    scales = (scales + 127 + exponent).to(torch.uint8)
-    values = codes.float() * torch.exp2(scales.float() - 127).repeat_interleave(32, -1)
-    return codes, scales, values.transpose(1, 2)
-
-
-_QUANT = {"mxfp4": _mxfp4, "mxfp8": _mxfp8}
+_QUANT = {"mxfp4": mxfp4_weights, "mxfp8": mxfp8_weights}
 
 
 @contextmanager
@@ -195,7 +169,14 @@ def _ergo_moe(tmp_path, moe_backend, quant, num_experts, inter, gen):
 
 @pytest.mark.parametrize(
     "moe_backend,quant",
-    [("auto", None), ("triton", None), ("auto", "mxfp4"), ("auto", "mxfp8")],
+    [
+        ("auto", None),
+        ("triton", None),
+        ("auto", "mxfp4"),
+        ("auto", "mxfp8"),
+        ("triton", "mxfp4"),
+        ("triton", "mxfp8"),
+    ],
 )
 @pytest.mark.parametrize("num_experts,inter", [(256, 512), (64, 1024)])
 @pytest.mark.parametrize("tokens", [1, 200])
@@ -212,6 +193,7 @@ def test_moe_block_matches_torch(
     from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
         mxfp8_e4m3_quant_dequant,
     )
+    from vllm.models.ergo.xpu.mx import ErgoXpuMxExperts, uses_triton_mx_experts
 
     gen = torch.Generator().manual_seed(num_experts * 1000 + tokens)
     with _ergo_moe(tmp_path, moe_backend, quant, num_experts, inter, gen) as (
@@ -224,11 +206,12 @@ def test_moe_block_matches_torch(
         kernel = block.experts.routed_experts.quant_method.moe_kernel
         assert kernel is not None
         expected = {
-            ("auto", None): XPUExperts,
-            ("triton", None): TritonExperts,
-            ("auto", "mxfp4"): XPUExpertsMxFp4,
-            ("auto", "mxfp8"): XPUExpertsMxFp8,
-        }[moe_backend, quant]
+            None: XPUExperts if moe_backend == "auto" else TritonExperts,
+            "mxfp4": XPUExpertsMxFp4,
+            "mxfp8": XPUExpertsMxFp8,
+        }[quant]
+        if quant and uses_triton_mx_experts(moe_backend):
+            expected = ErgoXpuMxExperts
         assert isinstance(kernel.fused_experts, expected)
         assert kernel.fused_experts.post_gemm2_hook is not None
         ids = _route(tokens, num_experts, gen)
@@ -255,6 +238,54 @@ def test_moe_block_matches_torch(
             _check_hook_rows(block, kernel.fused_experts, x.to(DEVICE), config)
 
 
+@pytest.mark.parametrize("quant", ["mxfp4", "mxfp8"])
+@pytest.mark.parametrize("tokens", [1, 200])
+def test_triton_mx_hook_gets_original_topk_ids(tmp_path, quant, tokens):
+    """`ErgoXpuMxExperts` hands the per-route norm the router's own expert
+    ids, which index the norm scales: renumbered ids (as the OCP MX
+    emulation experts make for small batches) would pick other experts'
+    scales."""
+    from vllm.forward_context import set_forward_context
+
+    gen = torch.Generator().manual_seed(tokens)
+    with _ergo_moe(tmp_path, "triton", quant, 256, 512, gen) as (config, block, w, _):
+        block.process_weights_after_loading()
+        fused = block.experts.routed_experts.quant_method.moe_kernel.fused_experts
+        seen = []
+        ergo_hook = fused.post_gemm2_hook
+
+        def spy(unfinalized, output):
+            seen.append(unfinalized.topk_ids.clone())
+            ergo_hook(unfinalized, output)
+
+        ids = _route(tokens, 256, gen)
+        x = _inputs(w["gate_kernel"], ids, gen)
+        fused.post_gemm2_hook = spy
+        try:
+            with set_forward_context(None, config), torch.inference_mode():
+                block(x.to(DEVICE))
+        finally:
+            fused.post_gemm2_hook = ergo_hook
+    assert len(seen) == 1
+    torch.testing.assert_close(
+        seen[0].cpu().long().sort(-1).values, ids.sort(-1).values, rtol=0, atol=0
+    )
+
+
+def _auto_runs_xpu_mx_experts() -> bool:
+    if not current_platform.is_xpu():
+        return False
+    from vllm.models.ergo.xpu.mx import uses_triton_mx_experts
+
+    return not uses_triton_mx_experts("auto")
+
+
+_XPU_MX_ONLY = pytest.mark.skipif(
+    not _auto_runs_xpu_mx_experts(),
+    reason="MX experts run on the Ergo Triton kernel on this GPU",
+)
+
+
 def _kernel_has_env(name: str) -> bool:
     if not current_platform.is_xpu():
         return False
@@ -267,17 +298,22 @@ def _kernel_has_env(name: str) -> bool:
     "env,value,quant",
     [
         ("VLLM_XPU_FUSED_MOE_USE_REF", "1", None),
-        ("VLLM_XPU_FUSED_MOE_NATIVE_MXFP8", "0", "mxfp8"),
-        ("FORCE_XE3P_KERNEL", "1", "mxfp4"),
-        ("FORCE_XE3P_KERNEL", "1", "mxfp8"),
+        pytest.param(
+            "VLLM_XPU_FUSED_MOE_NATIVE_MXFP8", "0", "mxfp8", marks=_XPU_MX_ONLY
+        ),
+        pytest.param("FORCE_XE3P_KERNEL", "1", "mxfp4", marks=_XPU_MX_ONLY),
+        pytest.param("FORCE_XE3P_KERNEL", "1", "mxfp8", marks=_XPU_MX_ONLY),
         pytest.param(
             "VLLM_XPU_FUSED_MOE_USE_MXFP4_FP8",
             "1",
             "mxfp4",
-            marks=pytest.mark.skipif(
-                not _kernel_has_env("VLLM_XPU_FUSED_MOE_USE_MXFP4_FP8"),
-                reason="vllm-xpu-kernels selects W4A8 by activation dtype",
-            ),
+            marks=[
+                _XPU_MX_ONLY,
+                pytest.mark.skipif(
+                    not _kernel_has_env("VLLM_XPU_FUSED_MOE_USE_MXFP4_FP8"),
+                    reason="vllm-xpu-kernels selects W4A8 by activation dtype",
+                ),
+            ],
         ),
     ],
 )

@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """The XPU Triton kernels of Ergo (`vllm/models/ergo/xpu/ops`) against fp32
 torch references at Ergo's shapes, and the descriptor path against the
-pointer path."""
+pointer path; and the MX expert GEMM of `vllm/models/ergo/xpu/mx_moe.py`."""
 
 import pytest
 import torch
@@ -15,6 +15,8 @@ from tests.models.ergo.xpu.utils import (
     NUM_HEADS,
     NUM_KV_HEADS,
     ROPE_THETA,
+    mxfp4_weights,
+    mxfp8_weights,
     ref_qk_norm_rope,
     ref_residual_norm,
     requires_xpu,
@@ -172,3 +174,59 @@ def test_pack_routes(num_tokens):
                 ref[k, t] = rows[perm[t, k]]
     ref[top_k] = shared
     assert torch.equal(out, ref)
+
+
+@pytest.mark.parametrize(
+    "quant,split_dots", [("mxfp4", True), ("mxfp4", False), ("mxfp8", False)]
+)
+@pytest.mark.parametrize("use_td", [True, False])
+# A whole number of 128-wide K tiles, and a tail of one scale group.
+@pytest.mark.parametrize("k", [1024, 1056])
+def test_mx_moe_w16(quant, split_dots, use_td, k):
+    """Each local route's row is its token times the dequantized MXFP4 /
+    MXFP8 weights of its expert (e2m1 / e4m3 times the e8m0 scale) times its
+    routing weight, on both paths and both weight loads; routes to experts
+    not on this rank (`expert_map` -1) are not computed."""
+    from vllm.model_executor.layers.fused_moe.moe_align_block_size import (
+        moe_align_block_size,
+    )
+    from vllm.models.ergo.xpu.mx_moe import mx_moe_w16
+
+    num_experts, local, n, tokens, top_k = 16, 8, 384, 40, 4
+    gen = torch.Generator().manual_seed(k)
+    weights = {"mxfp4": mxfp4_weights, "mxfp8": mxfp8_weights}[quant]
+    w, scale, values = weights(local, n, k, -6, gen)
+    a = torch.randn(tokens, k, generator=gen).bfloat16()
+    ids = torch.stack(
+        [torch.randperm(num_experts, generator=gen)[:top_k] for _ in range(tokens)]
+    )
+    route_weights = torch.rand(tokens * top_k, generator=gen)
+    # Odd experts are local, in order.
+    expert_map = torch.full((num_experts,), -1, dtype=torch.int32)
+    expert_map[1::2] = torch.arange(local, dtype=torch.int32)
+    config = {"BLOCK_SIZE_M": 16, "BLOCK_SIZE_N": 128, "BLOCK_SIZE_K": 128}
+    config["GROUP_SIZE_M"] = 1
+    align = moe_align_block_size(
+        ids.to(DEVICE, torch.int32), 16, num_experts, expert_map.to(DEVICE)
+    )
+    out = torch.empty(tokens, top_k, n, dtype=torch.bfloat16, device=DEVICE)
+    mx_moe_w16(
+        a.to(DEVICE),
+        w.to(DEVICE),
+        scale.to(DEVICE),
+        out,
+        *align[:3],
+        top_k,
+        config,
+        split_dots=split_dots,
+        use_td=use_td,
+        topk_weights=route_weights.to(DEVICE),
+    )
+    local_ids = expert_map[ids].long()
+    ref = torch.einsum("tc,tjcn->tjn", a.float(), values[local_ids.clamp(min=0)])
+    ref *= route_weights.view(tokens, top_k, 1)
+    is_local = local_ids >= 0
+    # Exact bf16 weights and fp32 accumulation: one bf16 output rounding.
+    torch.testing.assert_close(
+        out.float().cpu()[is_local], ref[is_local], rtol=2**-8, atol=1e-5
+    )
