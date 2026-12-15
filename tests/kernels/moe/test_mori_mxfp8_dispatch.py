@@ -191,7 +191,6 @@ def _dsv41_flash_experts_quant_config(monkeypatch, moe_spec, a4w4=False, moe=Non
     monkeypatch.setattr(
         dsv41_quant_config, "get_current_vllm_config", lambda: vllm_config
     )
-    monkeypatch.setattr(mxfp4_oracle, "get_current_vllm_config", lambda: vllm_config)
     monkeypatch.setattr(
         mxfp4_oracle, "get_current_vllm_config_or_none", lambda: vllm_config
     )
