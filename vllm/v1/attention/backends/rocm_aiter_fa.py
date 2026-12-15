@@ -1700,6 +1700,7 @@ class AiterFlashAttentionImpl(AttentionImpl):
             extend_rows = slice(num_decodes, num_decodes + num_extends)
             if not (
                 self.akr_prefill is not None
+                and attn_metadata.causal
                 and self.akr_prefill(
                     self,
                     layer,
