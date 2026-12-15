@@ -194,7 +194,12 @@ def make_kv_cache_manager(
             ).bind_kv_cache_manager(manager)
         else:
             get_hisparse_coordinator(
-                manager, num_reprefillable_tokens=num_reprefillable_tokens
+                manager,
+                SimpleNamespace(
+                    num_speculative_tokens=0,
+                    num_lookahead_tokens=0,
+                    num_reprefillable_tokens=num_reprefillable_tokens or 0,
+                ),
             )
     return manager
 

@@ -6355,7 +6355,7 @@ def test_hisparse_host_block_id_does_not_flush_gpu_store(async_scheduling):
     scheduler = create_scheduler(
         config, kv_cache_config=kv_cache_config, hash_block_size=4
     )
-    get_hisparse_coordinator(scheduler.kv_cache_manager)
+    get_hisparse_coordinator(scheduler.kv_cache_manager, config)
     connector = scheduler.connector
     assert isinstance(connector, OffloadingConnector)
     offloading = connector.scheduler
