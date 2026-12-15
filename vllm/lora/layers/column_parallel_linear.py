@@ -750,8 +750,6 @@ class MergedColumnParallelLinearVariableSliceWithLoRA(
     ):
         """Override to handle single tensor weights
         that need to be split into slices."""
-        self.reset_lora(index)
-
         # Handle case where checkpoint has single tensor weights
         # lora_a shape: (rank, input_size) - same for all slices, duplicate it
         if isinstance(lora_a, torch.Tensor):

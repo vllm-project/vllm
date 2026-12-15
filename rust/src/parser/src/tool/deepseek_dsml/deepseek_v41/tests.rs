@@ -13,7 +13,7 @@ use xgrammar_structural_tag::{
 use super::super::test_utils::{collect_stream, tokenizer};
 use super::DeepSeekV41ToolParser;
 use crate::tool::test_utils::split_by_chars;
-use crate::tool::{Tool, ToolParser};
+use crate::tool::{Tool, ToolParser, ToolParserContext};
 
 fn tools() -> Vec<Tool> {
     vec![Tool {
@@ -69,8 +69,12 @@ fn spaced_dsml_streaming_passes_json_values_through() {
         .chain(std::iter::once(wire.len()))
         .map(|split| vec![&wire[..split], &wire[split..]]);
     for chunks in two_chunks.chain([split_by_chars(wire, 1)]) {
-        let mut parser = DeepSeekV41ToolParser::create(&tools(), Arc::new(tokenizer())).unwrap();
-        let output = collect_stream(parser.as_mut(), &chunks);
+        let mut parser = DeepSeekV41ToolParser::create(ToolParserContext {
+            tools: &tools(),
+            tokenizer: Arc::new(tokenizer()),
+        })
+        .unwrap();
+        let output = collect_stream(&mut parser, &chunks);
         let chunks = chunks.len();
         // Protocol framing follows the current shared DSML behavior.
         assert_eq!(output.normal_text(), "summary", "{chunks} chunks");
@@ -97,9 +101,13 @@ fn spaced_dsml_keeps_parameter_without_string_attr() {
         "</｜DSML｜ invoke>\n",
         "</｜DSML｜ calls>",
     );
-    let mut parser = DeepSeekV41ToolParser::create(&tools(), Arc::new(tokenizer())).unwrap();
+    let mut parser = DeepSeekV41ToolParser::create(ToolParserContext {
+        tools: &tools(),
+        tokenizer: Arc::new(tokenizer()),
+    })
+    .unwrap();
 
-    let output = collect_stream(parser.as_mut(), &[wire]);
+    let output = collect_stream(&mut parser, &[wire]);
 
     assert!(output.normal_text().is_empty());
     assert_eq!(output.calls().len(), 1);
@@ -111,15 +119,23 @@ fn spaced_dsml_keeps_parameter_without_string_attr() {
 
 #[test]
 fn v4_tags_remain_text_in_v41_dialect() {
-    let mut parser = DeepSeekV41ToolParser::create(&tools(), Arc::new(tokenizer())).unwrap();
-    let output = collect_stream(parser.as_mut(), &["before<｜DSML｜tool_calls>after"]);
+    let mut parser = DeepSeekV41ToolParser::create(ToolParserContext {
+        tools: &tools(),
+        tokenizer: Arc::new(tokenizer()),
+    })
+    .unwrap();
+    let output = collect_stream(&mut parser, &["before<｜DSML｜tool_calls>after"]);
     expect!["before<｜DSML｜tool_calls>after"].assert_eq(&output.normal_text());
     assert!(output.calls().is_empty());
 }
 
 #[test]
 fn structural_tag_respects_parameter_schemas_and_strict() {
-    let parser = DeepSeekV41ToolParser::create(&tools(), Arc::new(tokenizer())).unwrap();
+    let parser = DeepSeekV41ToolParser::create(ToolParserContext {
+        tools: &tools(),
+        tokenizer: Arc::new(tokenizer()),
+    })
+    .unwrap();
     let builder = parser.structural_tag_builder().unwrap();
     let options = StructuralTagOptions::default().with_reasoning(false);
     for choice in [
