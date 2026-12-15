@@ -30,6 +30,7 @@ from vllm.v1.utils import ConstantList
 
 if TYPE_CHECKING:
     from vllm.lora.request import LoRARequest
+    from vllm.outputs import RequestError
     from vllm.v1.core.kv_cache_utils import BlockHash
 
 
@@ -58,6 +59,17 @@ class StreamingUpdate:
             arrival_time=request.arrival_time,
             sampling_params=request.sampling_params,
         )
+
+
+@dataclass(slots=True)
+class StreamEnd:
+    """The end entry of an input-driven stream: its close, or the input that
+    ends it, with the status and error the stream finishes with and, for a
+    multimodal cache miss, the missed hashes its terminal output carries."""
+
+    status: "RequestStatus"
+    error: "RequestError | None" = None
+    mm_cache_miss_hashes: list[str] | None = None
 
 
 class Request:
@@ -259,12 +271,16 @@ class Request:
 
         # Used for streaming
         self.resumable = resumable
-        # None entry in the queue means finished.
-        self.streaming_queue: deque[StreamingUpdate | None] | None = None
+        # None entry in the queue means finished. An input-driven stream ends
+        # its queue with a StreamEnd instead.
+        self.streaming_queue: deque[StreamingUpdate | StreamEnd | None] | None = None
         # An input of an admitted persistent-state stream.
         self.continuation = continuation
         # Tokens compaction dropped; the worker adds it to each position.
         self.position_offset = 0
+        # The positions an input-driven stream's accepted inputs reach: the sum
+        # of their lengths.
+        self.accepted_position_length = 0
 
         # If True, request should be aborted immediately after being added to
         # the scheduler so the connector's request_finished hook runs.
@@ -454,6 +470,8 @@ class RequestStatus(enum.IntEnum):
     FINISHED_IGNORED = enum.auto()
     FINISHED_ERROR = enum.auto()
     FINISHED_REPETITION = enum.auto()
+    # An input-driven plain request whose row was applied.
+    FINISHED_INPUT_COMPLETE = enum.auto()
 
     def __str__(self) -> str:
         return self.name
@@ -479,4 +497,5 @@ _FINISHED_REASON_MAP = {
     RequestStatus.FINISHED_ERROR: FinishReason.ERROR,
     RequestStatus.WAITING_FOR_STREAMING_REQ: FinishReason.STOP,
     RequestStatus.FINISHED_REPETITION: FinishReason.REPETITION,
+    RequestStatus.FINISHED_INPUT_COMPLETE: FinishReason.INPUT_COMPLETE,
 }

@@ -799,6 +799,29 @@ def test_speculator_request_hooks(gpu_model_runner_for_requests):
     assert events == [("add", "a"), ("add", "b"), ("finished", "a")]
 
 
+def test_new_request_state_reaches_the_device_in_its_step(
+    gpu_model_runner_for_requests,
+):
+    """The step that adds a request writes its tokens and computed count to
+    the device before the forward pass, whether or not the step also delivers
+    inputs to kept rows."""
+    runner = gpu_model_runner_for_requests
+    scheduler_output = SchedulerOutput.make_empty()
+    scheduler_output.scheduled_new_reqs = [
+        NewRequestData(
+            "a", [1, 2, 3], [], None, None, ([0],), 2, None, prefill_token_ids=[1, 2, 3]
+        )
+    ]
+
+    runner.add_requests(scheduler_output)
+    runner.update_requests(scheduler_output)
+
+    req_states = runner.req_states
+    index = req_states.req_id_to_index["a"]
+    assert req_states.num_computed_tokens.gpu[index].item() == 2
+    assert req_states.all_token_ids.gpu[index, :3].tolist() == [1, 2, 3]
+
+
 # The model-state hooks every `ModelState` has. A state that defines none of
 # them captures nothing and needs no call.
 

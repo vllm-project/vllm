@@ -28,7 +28,8 @@ class AsyncScheduler(Scheduler):
         )
         for req_id in scheduler_output.num_scheduled_tokens:
             request = self.requests[req_id]
-            if request.is_prefill_chunk:
+            # An input-driven row adds no placeholder.
+            if request.is_prefill_chunk or self.input_driven:
                 continue
 
             # The request will generate num_sampled_tokens_per_step new tokens

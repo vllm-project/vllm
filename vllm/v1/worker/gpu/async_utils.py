@@ -128,6 +128,7 @@ class AsyncOutput(AsyncModelRunnerOutput):
         num_drafted_tokens_per_req: torch.Tensor | None = None,
         num_verified_tokens_per_req: torch.Tensor | None = None,
         take_kv_transfer_results: Callable[[ModelRunnerOutput], None] | None = None,
+        row_bound_exceeded: torch.Tensor | None = None,
     ):
         self.take_kv_transfer_results = take_kv_transfer_results
         # NOTE(woosuk): We must retain references to the GPU tensors,
@@ -140,6 +141,11 @@ class AsyncOutput(AsyncModelRunnerOutput):
         self.pending_aux_output = pending_aux_output
         self.num_drafted_tokens_per_req = num_drafted_tokens_per_req
         self.num_verified_tokens_per_req = num_verified_tokens_per_req
+        self.row_bound_exceeded = row_bound_exceeded
+        self.main_stream = main_stream
+        self.copy_stream = copy_stream
+        self.failed_np: np.ndarray | None = None
+        self.row_bound_exceeded_np: np.ndarray | None = None
         # Blocking (sleep) event to avoid busy-polling the accelerator driver lock.
         self.copy_event = torch.Event(blocking=True)
         self._has_fault: torch.Tensor | None = None
@@ -198,6 +204,25 @@ class AsyncOutput(AsyncModelRunnerOutput):
         self.copy_stream.wait_stream(main_stream)
         self.copy_event.record(self.copy_stream)
 
+    def copy_row_statuses(self) -> None:
+        """Copy the rows' failure flags and invalid-count flags to the host.
+
+        Call once the main stream has issued every write to the flags, which
+        `ModelState.postprocess_state` may make after the token copy started.
+        The copy waits for that work on the copy stream; the main stream does
+        not wait.
+        """
+        failed = self.sampler_output.failed
+        if failed is None and self.row_bound_exceeded is None:
+            return
+        with stream(self.copy_stream, self.main_stream):
+            self.copy_stream.wait_stream(self.main_stream)
+            if failed is not None:
+                self.failed_np = async_copy_to_np(failed)
+            if self.row_bound_exceeded is not None:
+                self.row_bound_exceeded_np = async_copy_to_np(self.row_bound_exceeded)
+            self.copy_event.record(self.copy_stream)
+
     def get_output(self) -> ModelRunnerOutput:
         try:
             self.copy_event.synchronize()
@@ -248,6 +273,8 @@ class AsyncOutput(AsyncModelRunnerOutput):
             self.model_runner_output.aux_dropped_objects = (
                 self.pending_aux_output.take_dropped_objects()
             )
+        if self.failed_np is not None or self.row_bound_exceeded_np is not None:
+            self._add_row_statuses()
 
         if self._has_fault is not None and self._has_fault.item():
             mask = get_ep_all2all_manager().query_active_mask()
@@ -259,9 +286,27 @@ class AsyncOutput(AsyncModelRunnerOutput):
 
         return self.model_runner_output
 
+    def _add_row_statuses(self) -> None:
+        """Add the flagged rows to the failures the model reported on the host;
+        a row with an invalid count is reported as exceeding the row bound
+        only."""
+        output = self.model_runner_output
+        failed = set(output.failed_req_ids or ())
+        if self.failed_np is not None:
+            failed |= _flagged_req_ids(output.req_ids, self.failed_np)
+        if self.row_bound_exceeded_np is not None:
+            exceeded = _flagged_req_ids(output.req_ids, self.row_bound_exceeded_np)
+            failed -= exceeded
+            output.row_bound_exceeded_req_ids = exceeded or None
+        output.failed_req_ids = failed or None
+
     def get_kv_connector_output(self) -> KVConnectorOutput | None:
         """Get the KV connector output for this async output."""
         return self.model_runner_output.kv_connector_output
+
+
+def _flagged_req_ids(req_ids: list[str], flags: np.ndarray) -> set[str]:
+    return {req_ids[i] for i in np.flatnonzero(flags[: len(req_ids)])}
 
 
 class AsyncPoolingOutput(AsyncModelRunnerOutput):

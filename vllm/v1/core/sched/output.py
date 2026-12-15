@@ -184,17 +184,34 @@ class CachedRequestData:
     new_block_ids: list[tuple[list[int], ...] | None]
     num_computed_tokens: list[int]
     num_output_tokens: list[int]
+    # An input delivered to the kept row of an input-driven stream, keyed by request id;
+    # a request with nothing to deliver is absent from all three. Features the worker
+    # appends to the request's features: the delivered input's.
+    new_mm_features: dict[str, list[MultiModalFeatureSpec]] = field(
+        default_factory=dict
+    )
+    # The row's compacted layout: the frontier token, then the input's tokens.
+    # The worker empties the request's features before it appends the new ones.
+    new_prompt_token_ids: dict[str, list[int]] = field(default_factory=dict)
+    # `Request.position_offset`, for a model that reads positions.
+    new_position_offsets: dict[str, int] = field(default_factory=dict)
 
     # Version of dataclass repr with token IDs obfuscated.
     def anon_repr(self) -> str:
         new_token_ids_lens = [len(toks) for toks in self.new_token_ids]
+        new_prompt_token_ids_lens = {
+            req_id: len(toks) for req_id, toks in self.new_prompt_token_ids.items()
+        }
         return (
             f"CachedRequestData("
             f"req_ids={self.req_ids},"
             f"new_token_ids_lens={new_token_ids_lens},"
             f"new_block_ids={self.new_block_ids},"
             f"num_computed_tokens={self.num_computed_tokens},"
-            f"num_output_tokens={self.num_output_tokens}"
+            f"num_output_tokens={self.num_output_tokens},"
+            f"new_mm_features={self.new_mm_features},"
+            f"new_prompt_token_ids_lens={new_prompt_token_ids_lens},"
+            f"new_position_offsets={self.new_position_offsets}"
             f")"
         )
 

@@ -1176,9 +1176,10 @@ def verify_persistent_state_groups(
     vllm_config: VllmConfig, kv_cache_config: KVCacheConfig
 ) -> None:
     """Refuse a configuration whose `SupportsPersistentState` declaration and
-    state groups (manager config not recomputable) disagree, or whose state
+    state groups (manager config not recomputable) disagree, whose state
     group spec is not a `PERSISTENT_STATE` `MambaSpec` with one initial value
-    per shape and a block spanning `max_model_len`."""
+    per shape and a block spanning `max_model_len`, or whose input-driven
+    model has a recomputable group."""
     state_groups = [
         (group_id, group)
         for group_id, group in enumerate(kv_cache_config.kv_cache_groups)
@@ -1190,6 +1191,19 @@ def verify_persistent_state_groups(
             "group holds state that cannot be recomputed "
             "(ManagerConfig.recomputable=False)."
         )
+    # A recomputable group is rebuilt from a token history, which an input-driven
+    # request does not keep.
+    if (
+        state_groups
+        and vllm_config.model_config.persistent_state_stream_mode == "input_driven"
+    ):
+        for group_id, group in enumerate(kv_cache_config.kv_cache_groups):
+            if group.manager_config.recomputable:
+                raise ValueError(
+                    "persistent_state_stream_mode='input_driven' with the "
+                    f"recomputable KV cache group {group_id} is not supported "
+                    "for this model"
+                )
     max_model_len = vllm_config.model_config.max_model_len
     for group_id, group in state_groups:
         for layer_name, spec in group.kv_cache_specs.items():

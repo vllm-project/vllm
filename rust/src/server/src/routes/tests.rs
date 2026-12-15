@@ -7455,6 +7455,58 @@ async fn skip_special_tokens_defaults_to_generation_config() {
     .assert_debug_eq(&contents);
 }
 
+/// A plain request of an input-driven model finishes with `InputComplete`.
+/// Each route reports it as a stop and keeps the last token, an ordinary one,
+/// in the text. `/v1/responses` is covered in `responses.rs`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn input_complete_finish_reports_stop_and_keeps_the_last_token() {
+    let model = "Qwen/Qwen1.5-0.5B-Chat";
+    let routes = [
+        (
+            "/v1/chat/completions",
+            json!({"model": model, "messages": [{"role": "user", "content": "hello"}]}),
+            "/choices/0/message/content",
+        ),
+        (
+            "/v1/completions",
+            json!({"model": model, "prompt": "hello"}),
+            "/choices/0/text",
+        ),
+        (
+            "/inference/v1/generate",
+            json!({"token_ids": [11, 22], "output_mode": "text", "sampling_params": {}}),
+            "/choices/0/text",
+        ),
+    ];
+    let mut contents = Vec::new();
+    for (route, body, text) in routes {
+        let (mut app, engine_task) = test_app_with_stream_output_specs(vec![
+            (vec![b'h' as u32], None),
+            (
+                vec![b'i' as u32],
+                Some(EngineCoreFinishReason::InputComplete),
+            ),
+        ])
+        .await;
+        let (status, json) = post_json(&mut app, route, body).await;
+        engine_task.await.expect("mock engine task");
+        contents.push(format!(
+            "{route} -> {status}: text {}, finish_reason {}",
+            json.pointer(text).unwrap_or(&json),
+            json.pointer("/choices/0/finish_reason").unwrap_or(&json),
+        ));
+    }
+    expect_test::expect![[r#"
+        [
+            "/v1/chat/completions -> 200 OK: text \"hi\", finish_reason \"stop\"",
+            "/v1/completions -> 200 OK: text \"hi\", finish_reason \"stop\"",
+            "/inference/v1/generate -> 200 OK: text \"hi\", finish_reason \"stop\"",
+        ]
+    "#]]
+    .assert_debug_eq(&contents);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn non_stream_chat_image_url_reaches_engine_mm_features() {
@@ -14104,6 +14156,51 @@ async fn named_tool_choice_uses_stop_finish_reason() {
         assert!(text.contains("\"finish_reason\":\"stop\""), "{text}");
         assert!(!text.contains("\"finish_reason\":\"tool_calls\""), "{text}");
     }
+}
+
+/// A chat completion that parsed a tool call reports `tool_calls` when it
+/// finishes with `InputComplete`, as it does for a stop.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn input_complete_finish_with_a_tool_call_reports_tool_calls() {
+    let mut output_specs = weather_tool_call_output_specs();
+    output_specs.last_mut().expect("terminal output").1 =
+        Some(EngineCoreFinishReason::InputComplete);
+    let (mut app, engine_task) = test_app_with_backend_and_stream_output_specs(
+        Arc::new(FakeChatBackend::with_model_id("Qwen/Qwen3-0.6B")),
+        output_specs,
+    )
+    .await;
+
+    let (status, json) = post_json(
+        &mut app,
+        "/v1/chat/completions",
+        json!({
+            "model": "Qwen/Qwen1.5-0.5B-Chat",
+            "messages": [{"role": "user", "content": "hello"}],
+            "tools": [{
+                "type": "function",
+                "function": {
+                    "name": "get_weather",
+                    "description": "Get weather",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"city": {"type": "string"}}
+                    }
+                }
+            }]
+        }),
+    )
+    .await;
+    engine_task.await.expect("mock engine task");
+
+    assert_eq!(status, StatusCode::OK, "{json}");
+    let choice = &json["choices"][0];
+    assert_eq!(
+        choice["message"]["tool_calls"][0]["function"]["name"], "get_weather",
+        "{json}"
+    );
+    assert_eq!(choice["finish_reason"], "tool_calls", "{json}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

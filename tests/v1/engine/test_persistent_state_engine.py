@@ -7,10 +7,13 @@ preservation refusals and stream endings.
 Scheduler-side rules run on a real scheduler whose only KV cache group is one
 `MambaSpec` state group; engine-core rules run on a bare `EngineCoreProc`;
 `AsyncLLM` runs with its real output processor over a mocked engine core whose
-outputs each test feeds.
+outputs each test feeds. Every fixture declares the turn stream mode unless a
+test passes the input-driven one, so the turn-stream tests here describe turn
+streams.
 """
 
 import asyncio
+import functools
 import queue
 from collections import deque
 from collections.abc import Mapping
@@ -19,11 +22,15 @@ from typing import cast
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+import regex as re
 import torch
 
 import vllm.v1.engine.async_llm as async_llm_module
 import vllm.v1.worker.gpu.sample.logits_processor.loader as logits_loader
 from tests.v1.core.test_persistent_state_scheduler import (
+    INPUT_DRIVEN_FACTS,
+    ROW_BOUND,
+    STATE_FACTS,
     declare_state_facts,
 )
 from tests.v1.core.utils import (
@@ -46,9 +53,11 @@ from vllm.engine.arg_utils import EngineArgs
 from vllm.engine.protocol import StreamingInput
 from vllm.exceptions import VLLMValidationError
 from vllm.inputs import TokensPrompt
+from vllm.lora.request import LoRARequest
 from vllm.multimodal.cache.base import MultiModalCacheMissError
 from vllm.multimodal.inputs import MultiModalFeatureSpec, PlaceholderRange
 from vllm.sampling_params import (
+    RepetitionDetectionParams,
     RequestOutputKind,
     SamplingParams,
     StructuredOutputsParams,
@@ -80,6 +89,7 @@ DELTA = RequestOutputKind.DELTA
 STUB_ARCH = "StubPersistentStateForCausalLM"
 NO_WARMUP_ARCH = "StubNoWarmupPersistentStateForCausalLM"
 CHUNKED_ARCH = "StubChunkedPrefillPersistentStateForCausalLM"
+INPUT_DRIVEN_ARCH = "StubInputDrivenPersistentStateForCausalLM"
 
 
 def _engine_kwargs(arch: str = STUB_ARCH, **hf_overrides) -> dict:
@@ -106,17 +116,31 @@ def _state_spec(**kwargs) -> MambaSpec:
 # Configuration
 
 
-@pytest.fixture(scope="module", autouse=True)
-def _load_stub_model_plugin():
+def load_stub_models() -> None:
     from vllm.plugins import load_general_plugins
 
     load_general_plugins()
     # The plugin registers STUB_ARCH; register it too where plugins are off.
-    for arch in (STUB_ARCH, NO_WARMUP_ARCH, CHUNKED_ARCH):
+    for arch in (STUB_ARCH, NO_WARMUP_ARCH, CHUNKED_ARCH, INPUT_DRIVEN_ARCH):
         if arch not in ModelRegistry.get_supported_archs():
             ModelRegistry.register_model(
                 arch, f"vllm_add_dummy_model.my_persistent_state:{arch}"
             )
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _load_stub_model_plugin():
+    load_stub_models()
+
+
+@functools.cache
+def input_driven_input_processor_of_stub() -> InputProcessor:
+    """The real input processor of the input-driven stub, over the config and
+    tokenizer of `facebook/opt-125m` (no weights)."""
+    load_stub_models()
+    return InputProcessor(
+        EngineArgs(**_engine_kwargs(INPUT_DRIVEN_ARCH)).create_engine_config()
+    )
 
 
 @pytest.mark.parametrize(
@@ -237,14 +261,22 @@ def _attention_group(block_size: int = 64):
     )
 
 
-def _verify_groups(*groups, declared: bool = True, max_model_len: int = 64) -> None:
+def _verify_groups(
+    *groups,
+    declared: bool = True,
+    max_model_len: int = 64,
+    facts: Mapping[str, object] | None = None,
+) -> None:
     """The engine's startup check over `groups`, for a model that declares
-    `SupportsPersistentState` when `declared`."""
-    vllm_config = SimpleNamespace(
-        model_config=SimpleNamespace(
-            has_persistent_state=declared, max_model_len=max_model_len
-        )
-    )
+    `SupportsPersistentState` when `declared`, with `facts` overriding the
+    declaration's defaults."""
+    model_config = {
+        **STATE_FACTS,
+        **(facts or {}),
+        "has_persistent_state": declared,
+        "max_model_len": max_model_len,
+    }
+    vllm_config = SimpleNamespace(model_config=SimpleNamespace(**model_config))
     kv_cache_config = KVCacheConfig(
         num_blocks=4, kv_cache_tensors=[], kv_cache_groups=list(groups)
     )
@@ -284,6 +316,16 @@ def test_state_declaration_and_state_groups_must_agree():
         _verify_groups(_state_group(), declared=False)
 
 
+def test_input_driven_model_refuses_a_reconstructible_group():
+    """An attention group's KV cache is rebuilt from a token history, which an
+    input-driven stream does not keep."""
+    _verify_groups(_state_group(), facts=INPUT_DRIVEN_FACTS)
+    with pytest.raises(
+        ValueError, match=r"persistent_state_stream_mode.* is not supported"
+    ):
+        _verify_groups(_attention_group(), _state_group(), facts=INPUT_DRIVEN_FACTS)
+
+
 # AsyncLLM streams
 
 
@@ -320,11 +362,16 @@ def _state_llm(
     max_pending: int = 8,
     logits_processors: list[str] | None = None,
     installed_processors: bool = False,
+    stream_mode: str = "turn",
+    row_bound: int | None = None,
+    input_processor: InputProcessor | None = None,
 ) -> AsyncLLM:
     """An `AsyncLLM` with its real output processor over a mocked engine core.
 
     `llm.engine_core.feed` takes the `EngineCoreOutputs`, or an exception to
-    raise, that the engine core returns next.
+    raise, that the engine core returns next. `stream_mode` and `row_bound` are
+    the model's declarations. `input_processor` replaces the mocked input
+    processor, which passes parameters through unprocessed.
     """
     engine_core = MagicMock(client_index=3)
     engine_core.resources.engine_dead = False
@@ -342,15 +389,16 @@ def _state_llm(
         return item
 
     engine_core.get_output_async = get_output_async
-    input_processor = MagicMock()
-    input_processor.process_inputs.side_effect = _request_from
-    # The real id assignment, which sets `external_req_id` as serving does.
-    input_processor.assign_request_id.side_effect = InputProcessor.assign_request_id
-    input_processor.process_inputs_async = AsyncMock(
-        side_effect=lambda request_id, prompt, params, **kwargs: _request_from(
-            request_id=request_id, prompt=prompt, params=params, **kwargs
+    if input_processor is None:
+        input_processor = MagicMock()
+        input_processor.process_inputs.side_effect = _request_from
+        # The real id assignment, which sets `external_req_id` as serving does.
+        input_processor.assign_request_id.side_effect = InputProcessor.assign_request_id
+        input_processor.process_inputs_async = AsyncMock(
+            side_effect=lambda request_id, prompt, params, **kwargs: _request_from(
+                request_id=request_id, prompt=prompt, params=params, **kwargs
+            )
         )
-    )
     renderer = MagicMock(tokenizer=None, mm_processor_cache=None)
     for name, value in (
         ("maybe_register_config_serialize_by_value", MagicMock()),
@@ -392,9 +440,17 @@ def _state_llm(
     config.scheduler_config.max_num_queued_reqs = None
     config.scheduler_config.max_num_queued_tokens = None
     config.model_config.has_persistent_state = persistent_state
+    config.model_config.persistent_state_stream_mode = stream_mode
+    config.model_config.persistent_state_max_row_output_tokens = row_bound
     config.model_config.is_diffusion = False
     config.model_config.logits_processors = logits_processors
     return AsyncLLM(config, MagicMock(), log_stats=False, log_requests=False)
+
+
+INPUT_DRIVEN = dict(stream_mode="input_driven", row_bound=ROW_BOUND)
+"""The `_state_llm` arguments of an input-driven model."""
+
+STREAM_MODES = {"turn": {}, "input_driven": INPUT_DRIVEN}
 
 
 def _params(**kwargs) -> SamplingParams:
@@ -465,6 +521,14 @@ def _stream_id(llm: AsyncLLM) -> str:
     return admission.args[0].request_id if admission else _sent(llm)[0].request_id
 
 
+def _aborted(llm: AsyncLLM) -> list[str]:
+    return [
+        request_id
+        for call in llm.engine_core.abort_requests_async.await_args_list
+        for request_id in call.args[0]
+    ]
+
+
 def _emit(
     llm: AsyncLLM,
     request_id: str,
@@ -486,6 +550,12 @@ def _emit(
     )
 
 
+def _input_end(mode: str) -> FinishReason:
+    """The finish reason of the output that ends an input: a turn's last
+    output, or an input-driven stream's completion report."""
+    return FinishReason.STOP if mode == "turn" else FinishReason.INPUT_COMPLETE
+
+
 async def _consume(llm: AsyncLLM, chunks, params: SamplingParams | None = None):
     """Run `generate` over `chunks` to its end."""
 
@@ -493,6 +563,15 @@ async def _consume(llm: AsyncLLM, chunks, params: SamplingParams | None = None):
         return [out async for out in llm.generate(chunks, params or _params(), "ext")]
 
     return await asyncio.wait_for(consume(), WATCHDOG)
+
+
+async def _run_inputs(llm: AsyncLLM, chunks, params: SamplingParams | None = None):
+    """Open a stream, wait until its input task has ended, and return its
+    output collector."""
+    collector = await _open(llm, chunks, params)
+    input_task = collector._input_stream_task
+    await _until(input_task.done, "the input task to end")
+    return collector
 
 
 @pytest.mark.asyncio
@@ -596,14 +675,18 @@ async def test_input_iterator_is_not_advanced_while_no_credit_is_free(monkeypatc
 
 
 @pytest.mark.asyncio
-async def test_credit_returns_once_the_consumer_receives_the_turn_end(monkeypatch):
-    """Even a turn end that carries no text releases its input's credit."""
-    llm = _state_llm(monkeypatch, max_pending=2)
+@pytest.mark.parametrize("mode", STREAM_MODES)
+async def test_credit_returns_once_the_consumer_receives_the_turn_end(
+    monkeypatch, mode
+):
+    """Even a turn end or a completion report that carries no text releases
+    its input's credit."""
+    llm = _state_llm(monkeypatch, max_pending=2, **STREAM_MODES[mode])
     reads: list = []
     collector = await _open(llm, _chunks([1], [2], [3], [4], reads=reads))
     await _until(lambda: len(_sent(llm)) >= 2, "two inputs")
 
-    _emit(llm, _stream_id(llm), [], FinishReason.STOP)
+    _emit(llm, _stream_id(llm), [], _input_end(mode))
     await _until(collector.ready.is_set, "the turn end to reach the collector")
     await _let_ready_tasks_run()
     assert len(reads) == 2
@@ -619,15 +702,16 @@ async def test_credit_returns_once_the_consumer_receives_the_turn_end(monkeypatc
 
 
 @pytest.mark.asyncio
-async def test_stream_closes_and_ends_with_its_only_credit_held(monkeypatch):
+@pytest.mark.parametrize("mode", STREAM_MODES)
+async def test_stream_closes_and_ends_with_its_only_credit_held(monkeypatch, mode):
     """The close and the terminal output take no credit."""
-    llm = _state_llm(monkeypatch, max_pending=1)
+    llm = _state_llm(monkeypatch, max_pending=1, **STREAM_MODES[mode])
     consumer = asyncio.ensure_future(_consume(llm, _chunks([1])))
     await _until(lambda: _sent(llm), "the input")
     await _let_ready_tasks_run()
     assert [r.resumable for r in _sent(llm)] == [True]
 
-    _emit(llm, _stream_id(llm), [5], FinishReason.STOP)
+    _emit(llm, _stream_id(llm), [5], _input_end(mode))
     await _until(lambda: len(_sent(llm)) == 2, "the close")
     assert [r.resumable for r in _sent(llm)] == [True, False]
 
@@ -639,11 +723,85 @@ async def test_stream_closes_and_ends_with_its_only_credit_held(monkeypatch):
     assert [r.resumable for r in _sent(llm)] == [True, False]
 
 
+# AsyncLLM policy of input-driven streams
+
+
+INPUT_DRIVEN_REFUSALS = [
+    (
+        "structured_outputs",
+        dict(structured_outputs=StructuredOutputsParams(regex="a+")),
+    ),
+    ("min_tokens", dict(min_tokens=1)),
+    (
+        "repetition_detection",
+        dict(
+            repetition_detection=RepetitionDetectionParams(
+                max_pattern_size=1, min_count=2
+            )
+        ),
+    ),
+    ("trace_decode_token_ids", dict(trace_decode_token_ids=[1])),
+    ("logprobs", dict(logprobs=0)),
+    ("logprob_token_ids", dict(logprob_token_ids=[1])),
+    ("prompt_logprobs", dict(prompt_logprobs=1)),
+    ("prompt_logprob_token_ids", dict(prompt_logprob_token_ids=[[1]])),
+]
+"""Parameters no request of an input-driven model takes, each alone."""
+
+LORA = LoRARequest(lora_name="adapter", lora_int_id=1, lora_path="/adapter")
+
+
+def _assert_closed_after(llm: AsyncLLM, prompts: list[list[int]]) -> None:
+    """The stream's input task sent `prompts` and then the close, and aborted
+    nothing."""
+    assert _sent_prompts(llm)[:-1] == prompts
+    assert [r.resumable for r in _sent(llm)] == [True] * len(prompts) + [False]
+    assert not _aborted(llm)
+
+
+async def _input_error_at_close(llm: AsyncLLM, collector) -> Exception:
+    """Publish the terminal output that the close of `llm`'s stream produces,
+    and return what the collector raises in its place."""
+    _emit(llm, _stream_id(llm), [], FinishReason.STOP, terminal=True)
+    with pytest.raises(async_llm_module.InputStreamError) as raised:
+        await asyncio.wait_for(collector.get(), WATCHDOG)
+    return raised.value.cause
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("position", ["first", "update"])
+@pytest.mark.parametrize(("parameter", "params"), INPUT_DRIVEN_REFUSALS)
+async def test_input_driven_input_carrying_a_refused_parameter_ends_the_stream(
+    monkeypatch, parameter, params, position
+):
+    """After the inputs sent before it, in place of the close's terminal
+    output."""
+    llm = _state_llm(monkeypatch, **INPUT_DRIVEN)
+    refused = StreamingInput(
+        prompt=TokensPrompt(prompt_token_ids=[2]), sampling_params=_params(**params)
+    )
+    inputs = [refused, [3]] if position == "first" else [[1], refused, [3]]
+
+    collector = await _run_inputs(llm, _chunks(*inputs))
+
+    _assert_closed_after(llm, [] if position == "first" else [[1]])
+    error = await _input_error_at_close(llm, collector)
+    assert isinstance(error, VLLMValidationError)
+    assert error.parameter == parameter
+    assert re.search(f"{parameter} is not supported for this model", str(error))
+
+
 # Scheduler-side admission
 
 
-def _state_scheduler(monkeypatch: pytest.MonkeyPatch, **kwargs):
-    declare_state_facts(monkeypatch)
+def _state_scheduler(
+    monkeypatch: pytest.MonkeyPatch,
+    facts: Mapping[str, object] | None = None,
+    **kwargs,
+):
+    """A state model's scheduler, `facts` overriding the declaration's
+    defaults (`STATE_FACTS`)."""
+    declare_state_facts(monkeypatch, **(facts or {}))
     layer_config = MambaManager.layer_config(_state_spec(), recomputable=False)
     # The stub state model does not declare chunked prefill.
     kwargs.setdefault("enable_chunked_prefill", False)
@@ -690,14 +848,18 @@ def _park(scheduler, request_id: str):
 # Engine core
 
 
-def _bare_core(scheduler) -> EngineCoreProc:
+def _bare_core(scheduler, facts: Mapping[str, object] | None = None) -> EngineCoreProc:
     """A bare engine core over `scheduler` whose executor is a mock and which
-    publishes into a `_PublishLog`."""
+    publishes into a `_PublishLog`. Its model config declares the state facts
+    (`STATE_FACTS`, `facts` overriding them), as `ModelConfig` does for the
+    scheduler of `_state_scheduler`."""
     core = object.__new__(EngineCoreProc)
     core._checkpoint_state = CheckpointState.RUNNING
     core._checkpoint_error = None
     core._kv_cache_reclaimable = False
     core.vllm_config = MagicMock()
+    for name, value in {**STATE_FACTS, **(facts or {})}.items():
+        setattr(core.vllm_config.model_config, name, value)
     core.vllm_config.watermark_config = None
     core.vllm_config.aux_output_config = AuxOutputConfig()
     core.prefix_hash_config = None
@@ -765,16 +927,23 @@ class _PublishLog(queue.Queue):
 
 
 def _live_core(
-    monkeypatch: pytest.MonkeyPatch, ordinary: bool = False, **scheduler_kwargs
+    monkeypatch: pytest.MonkeyPatch,
+    ordinary: bool = False,
+    facts: Mapping[str, object] | None = None,
+    **scheduler_kwargs,
 ):
     """A bare engine core over a real scheduler, a state model's unless
-    `ordinary`, and the scheduler's free page count before any request."""
-    scheduler = (
-        create_scheduler(max_model_len=64, block_size=64, **scheduler_kwargs)
-        if ordinary
-        else _state_scheduler(monkeypatch, **scheduler_kwargs)
-    )
-    return _bare_core(scheduler), _free_pages(scheduler)
+    `ordinary`, and the scheduler's free page count before any request.
+    `facts` override the state model's declaration for the scheduler and
+    the engine core alike."""
+    if ordinary:
+        scheduler = create_scheduler(
+            max_model_len=64, block_size=64, **scheduler_kwargs
+        )
+        facts = {"has_persistent_state": False}
+    else:
+        scheduler = _state_scheduler(monkeypatch, facts, **scheduler_kwargs)
+    return _bare_core(scheduler, facts), _free_pages(scheduler)
 
 
 def _add(core: EngineCoreProc, request) -> None:
@@ -1205,11 +1374,14 @@ def test_only_an_opener_compiles_a_grammar_in_preprocessing(monkeypatch, continu
 def test_in_process_client_refuses_state_streams_only(state):
     client = object.__new__(InprocClient)
     preprocessed: list[str] = []
+
+    def preprocess_add_request(request):
+        preprocessed.append(request.request_id)
+        return request, 0
+
     client.engine_core = SimpleNamespace(
         scheduler=SimpleNamespace(has_unrecomputable_state=state),
-        preprocess_add_request=lambda request: (
-            preprocessed.append(request.request_id) or (request, 0)
-        ),
+        preprocess_add_request=preprocess_add_request,
         add_request=lambda request, wave: None,
     )
 

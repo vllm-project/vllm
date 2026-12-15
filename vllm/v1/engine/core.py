@@ -12,7 +12,7 @@ from concurrent.futures import Future
 from contextlib import ExitStack, contextmanager
 from dataclasses import asdict
 from enum import IntEnum
-from functools import partial
+from functools import cached_property, partial
 from inspect import isclass, signature
 from logging import DEBUG
 from multiprocessing.queues import Queue
@@ -105,6 +105,11 @@ from vllm.v1.engine import (
     UtilityOutput,
     UtilityResult,
     checkpoint_resources,
+)
+from vllm.v1.engine.input_driven import (
+    ParameterRefusal,
+    logits_processors_refusal,
+    refused_stream_parameter,
 )
 from vllm.v1.engine.tensor_ipc import TensorIpcReceiver
 from vllm.v1.engine.utils import (
@@ -602,6 +607,11 @@ class EngineCore:
             )
 
         self.scheduler.add_request(request)
+        if self.scheduler.has_unrecomputable_state:
+            # A plain request of an input-driven model.
+            refused = self.scheduler.refused_requests
+            while refused:
+                self._refuse_request(*refused.pop())
         if request.abort_immediately:
             # Immediately abort so the connector's request_finished hook runs
             # to free any pre-admission KV-transfer resources.
@@ -625,13 +635,44 @@ class EngineCore:
             self._end_held_stream(request.request_id, RequestStatus.FINISHED_ERROR)
             return "duplicate_request_id"
         # Refuse before preprocessing, which starts compiling any grammar.
-        if (reason := self.scheduler.stream_admission_refusal()) is not None:
+        if self._refused_stream_parameter(request) is not None:
+            return "validation_error"
+        if (
+            reason := self.scheduler.stream_admission_refusal(request=request)
+        ) is not None:
             return reason
         if request.prompt_token_ids is None:
             # A utility call carries no packed prompt; the first input brings one.
             request.prompt_token_ids = []
         req, _ = self.preprocess_add_request(request)
         return self.scheduler.admit_stream(req)
+
+    @property
+    def _input_driven(self) -> bool:
+        """Whether the model declares the input-driven stream mode."""
+        model_config = self.vllm_config.model_config
+        return model_config.persistent_state_stream_mode == "input_driven"
+
+    def _refused_stream_parameter(
+        self, request: Request | EngineCoreRequest
+    ) -> ParameterRefusal | None:
+        """For an input-driven model, what refuses the admission of a stream
+        that `request` admits or opens: a field, an adapter or a loaded custom
+        logits processor; None otherwise."""
+        if not self._input_driven:
+            return None
+        refusal = refused_stream_parameter(
+            request.sampling_params, request.lora_request
+        )
+        if refusal is not None:
+            return refusal
+        return self._logits_processors_refusal
+
+    @cached_property
+    def _logits_processors_refusal(self) -> ParameterRefusal | None:
+        # Read once: the processors a model loads are fixed at startup, and an
+        # entry-point scan costs milliseconds of the busy loop.
+        return logits_processors_refusal(self.vllm_config.model_config)
 
     def _end_held_stream(
         self,
@@ -642,6 +683,11 @@ class EngineCore:
         """End a held persistent-state request; a process engine core also
         publishes its terminal output."""
         self.scheduler.finish_requests(request_id, status)
+
+    def _refuse_request(self, request: Request, error: RequestError) -> None:
+        """Raise the refusal of a request that the scheduler refused at its
+        ADD; a process engine core publishes it instead."""
+        raise error.to_exception()
 
     def _held_state(self, streams_only: bool) -> str:
         """The ids of the held persistent-state streams, or of every held
@@ -2169,11 +2215,7 @@ class EngineCoreProc(EngineCore):
                 return
             self.add_request(req, request_wave)
             if self.scheduler.has_unrecomputable_state:
-                # Published at this ADD's boundary.
-                ended = self.scheduler.ended_state_streams
-                for stream, error in ended:
-                    self._send_terminal_output(stream, error)
-                ended.clear()
+                self._publish_ended_state_streams()
         elif request_type == EngineCoreRequestType.ABORT:
             self.abort_requests(request)
         elif request_type == EngineCoreRequestType.UTILITY:
@@ -2271,16 +2313,19 @@ class EngineCoreProc(EngineCore):
         if not request.resumable:
             return False
         problem = _unappliable_state_input(request)
+        # An input-driven stream holds no structured outputs, and the scheduler
+        # makes an input that carries any a stream-ending input.
         if (
             problem is None
             and request.continuation
+            and not self._input_driven
             and scheduler.changes_structured_outputs(request)
         ):
             problem = "structured_outputs cannot change within a stream"
         if problem is not None:
             error = RequestError(code="validation_error", message=problem)
             if request.continuation:
-                self._end_held_stream(req_id, RequestStatus.FINISHED_ERROR, error)
+                self._end_stream_at_input(req_id, RequestStatus.FINISHED_ERROR, error)
             else:
                 self._send_finish_outputs_to_client(
                     [req_id], request.client_index, FinishReason.ERROR, error, True
@@ -2288,6 +2333,16 @@ class EngineCoreProc(EngineCore):
             return True
         if request.continuation:
             return False
+        if (refusal := self._refused_stream_parameter(request)) is not None:
+            # Before the pause and capacity.
+            self._send_finish_outputs_to_client(
+                [req_id],
+                request.client_index,
+                FinishReason.ERROR,
+                refusal.to_request_error(),
+                True,
+            )
+            return True
         if (reason := scheduler.open_stream(request)) is not None:
             error = RequestError(
                 code=reason,
@@ -2297,6 +2352,9 @@ class EngineCoreProc(EngineCore):
             self._send_finish_outputs_to_client(
                 [req_id], request.client_index, FinishReason.ERROR, error, True
             )
+        else:
+            # The end of an input-driven opener that its own input ended.
+            self._publish_ended_state_streams()
         return True
 
     def _end_held_stream(
@@ -2310,6 +2368,40 @@ class EngineCoreProc(EngineCore):
         publish its terminal output once it is freed."""
         for stream in self.scheduler.finish_requests(request_id, status):
             self._send_terminal_output(stream, error, mm_cache_miss_hashes)
+
+    def _end_stream_at_input(
+        self,
+        request_id: str,
+        status: RequestStatus,
+        error: RequestError | None = None,
+        mm_cache_miss_hashes: list[str] | None = None,
+    ) -> None:
+        """End the held stream `request_id` with an input of it that core
+        cannot apply or that preprocessing rejected: a turn stream at once, an
+        input-driven stream behind the inputs it accepted before."""
+        if not self._input_driven:
+            self._end_held_stream(request_id, status, error, mm_cache_miss_hashes)
+            return
+        self.scheduler.queue_stream_end(request_id, status, error, mm_cache_miss_hashes)
+        self._publish_ended_state_streams(mm_cache_miss_hashes)
+
+    def _publish_ended_state_streams(
+        self, mm_cache_miss_hashes: list[str] | None = None
+    ) -> None:
+        """Publish the terminal output of each state stream that the scheduler
+        ended and freed while it handled this ADD, with the hashes that the
+        ADD's cache miss names, if any."""
+        # Published at this ADD's boundary.
+        ended = self.scheduler.ended_state_streams
+        for stream, error in ended:
+            self._send_terminal_output(stream, error, mm_cache_miss_hashes)
+        ended.clear()
+
+    def _refuse_request(self, request: Request, error: RequestError) -> None:
+        # Not terminal, as no output of a plain request.
+        self._send_finish_outputs_to_client(
+            [request.request_id], request.client_index, FinishReason.ERROR, error
+        )
 
     def abort_requests(self, request_ids: list[str]) -> list[Request]:
         aborted = super().abort_requests(request_ids)
@@ -2333,7 +2425,7 @@ class EngineCoreProc(EngineCore):
         if self._drop_unknown_continuation(request):
             return
         if request.continuation:
-            self._end_held_stream(
+            self._end_stream_at_input(
                 req_id, RequestStatus.FINISHED_ERROR, error, mm_cache_miss_hashes
             )
             return
@@ -2367,7 +2459,9 @@ class EngineCoreProc(EngineCore):
             stream.client_index,
             finish_reason,
             error,
-            terminal=True,
+            # Every output of a plain request of an input-driven model carries
+            # `terminal` false.
+            terminal=stream.resumable or not self._input_driven,
             mm_cache_miss_hashes=mm_cache_miss_hashes,
         )
 

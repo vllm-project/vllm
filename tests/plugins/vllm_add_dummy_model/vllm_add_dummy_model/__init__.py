@@ -31,3 +31,10 @@ def register():
             "StubPersistentStateForCausalLM",
             "vllm_add_dummy_model.my_persistent_state:StubPersistentStateForCausalLM",
         )
+
+    input_driven_arch = "StubInputDrivenPersistentStateForCausalLM"
+    if input_driven_arch not in ModelRegistry.get_supported_archs():
+        ModelRegistry.register_model(
+            input_driven_arch,
+            f"vllm_add_dummy_model.my_persistent_state:{input_driven_arch}",
+        )

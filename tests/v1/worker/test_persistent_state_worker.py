@@ -10,18 +10,27 @@ import pytest
 import torch
 
 import vllm.v1.worker.gpu.model_runner as model_runner_module
+from tests.v1.core.test_persistent_state_scheduler import (
+    INPUT_DRIVEN_FACTS,
+    ROW_BOUND,
+    STATE_FACTS,
+)
 from tests.v1.core.utils import (
     new_kv_cache_group,
 )
-from vllm.sampling_params import RequestOutputKind, SamplingParams
 from vllm.utils import torch_utils
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
+from vllm.v1.core.sched.output import (
+    NewRequestData,
+    SchedulerOutput,
+)
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
-from vllm.v1.engine import EngineCoreRequest
 from vllm.v1.kv_cache_interface import MambaSpec
 from vllm.v1.worker import gpu_worker
 from vllm.v1.worker.gpu import warmup
-from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+from vllm.v1.worker.gpu.kv_connector import NO_OP_KV_CONNECTOR
+from vllm.v1.worker.gpu.model_runner import ExecuteModelState, GPUModelRunner
+from vllm.v1.worker.gpu.model_states.interface import ModelState
 from vllm.v1.worker.utils import StatePageInitializer, get_state_group_layouts
 
 requires_cuda = pytest.mark.skipif(
@@ -135,6 +144,249 @@ def test_layout_addresses_a_page_by_block_id():
 
 
 # Per-request failure
+
+
+def _model_config(**facts) -> SimpleNamespace:
+    """The state facts a runner reads from its model config: `STATE_FACTS`,
+    with `facts` overriding them."""
+    return SimpleNamespace(**{**STATE_FACTS, **facts})
+
+
+def _sampling_runner(
+    monkeypatch,
+    *,
+    facts: dict[str, object] | None = None,
+    req_ids: tuple[str, ...] = ("a", "b"),
+    num_sampled: torch.Tensor | None = None,
+):
+    """A runner whose `sample_tokens` runs on stubs from sampling on.
+
+    Args:
+        monkeypatch: The test's monkeypatch fixture.
+        facts: The model config's state facts that override `STATE_FACTS`.
+        req_ids: The batch's request ids.
+        num_sampled: The rows' counts the sampler returns.
+
+    Returns:
+        The runner and a record of its step: `events`, the model state's hook
+        calls, the status copy and any host synchronize, in order; `outputs`,
+        each `AsyncOutput` built, with the counts it would copy;
+        `postprocessed`, the counts `postprocess_sampled` reads; and `waits`,
+        each `wait_stream`, `wait_event` or `Event.wait` the runner stream is
+        made to take.
+
+    """
+    record = SimpleNamespace(events=[], outputs=[], postprocessed=None, waits=[])
+    events = record.events
+
+    def on_runner_stream(stream) -> bool:
+        # The stub runner has no main stream of its own: it runs on the
+        # current stream.
+        return stream is None or stream == torch.cuda.current_stream()
+
+    for name in ("wait_stream", "wait_event"):
+        stream_wait = getattr(torch.cuda.Stream, name)
+
+        def record_stream_wait(stream, other, _wait=stream_wait, _name=name):
+            if on_runner_stream(stream):
+                record.waits.append(_name)
+            return _wait(stream, other)
+
+        monkeypatch.setattr(torch.cuda.Stream, name, record_stream_wait)
+    event_wait = torch.cuda.Event.wait
+
+    def record_event_wait(event, stream=None):
+        if on_runner_stream(stream):
+            record.waits.append("Event.wait")
+        return event_wait(event, stream)
+
+    monkeypatch.setattr(torch.cuda.Event, "wait", record_event_wait)
+
+    class FakeAsyncOutput:
+        def __init__(self, *, model_runner_output, num_sampled_tokens, **kwargs):
+            self.model_runner_output = model_runner_output
+            # Cloned on the runner stream: the counts the output copy reads.
+            self.num_sampled_tokens = (
+                None if num_sampled_tokens is None else num_sampled_tokens.clone()
+            )
+            self.kwargs = kwargs
+            record.outputs.append(self)
+
+        def copy_row_statuses(self):
+            events.append("copy_row_statuses")
+
+    class FakeModelState:
+        def postprocess_state(self, *args):
+            events.append("postprocess_state")
+
+        def take_failed_requests(self):
+            events.append("take_failed_requests")
+            return ModelState.take_failed_requests(self)
+
+    def postprocess_sampled(idx_mapping, sampled_tokens, counts, *args):
+        if counts is not None:
+            record.postprocessed = counts.clone()
+        fake_state.postprocess_state()
+
+    fake_state = FakeModelState()
+    for module, name in (
+        (torch.cuda, "synchronize"),
+        (torch.accelerator, "synchronize"),
+        (torch.cuda.Event, "synchronize"),
+        (torch.cuda.Stream, "synchronize"),
+    ):
+        if hasattr(module, name):
+            monkeypatch.setattr(
+                module, name, lambda *args, **kwargs: events.append("synchronize")
+            )
+    runner = GPUModelRunner.__new__(GPUModelRunner)
+    runner.model_config = _model_config(**(facts or {}))
+    runner.persistent_state = True
+    runner.eplb = SimpleNamespace(step=lambda **kwargs: None)
+    runner.is_last_pp_rank = True
+    runner.pcp_manager = None
+    runner.pp_handler = None
+    runner.speculator = None
+    runner.aux_output_connector = None
+    runner.num_speculative_steps = 0
+    runner.main_stream = None
+    runner.output_copy_stream = None
+    runner.check_ep_fault = None
+    runner.model = SimpleNamespace(compute_logits=None)
+    runner.model_state = fake_state
+    runner.kv_connector = NO_OP_KV_CONNECTOR
+    runner.prompt_logprobs_worker = SimpleNamespace(
+        compute_prompt_logprobs=lambda *args: {},
+        compute_prompt_token_id_logprobs=lambda *args: {},
+    )
+    runner.req_states = SimpleNamespace(
+        all_token_ids=SimpleNamespace(gpu=None),
+        num_computed_tokens=SimpleNamespace(gpu=None),
+        prompt_len=SimpleNamespace(np=None),
+    )
+    input_batch = SimpleNamespace(
+        req_ids=list(req_ids), idx_mapping=None, query_start_loc=None
+    )
+    runner.execute_model_state = ExecuteModelState(
+        input_batch=input_batch,
+        attn_metadata=None,
+        slot_mappings_by_layer=None,
+        hidden_states=object(),
+        aux_hidden_states=None,
+        dp_sync_state=None,
+        finished_req_ids=set(),
+        ec_connector_output=None,
+        cudagraph_stats=None,
+        num_spec_tokens_to_schedule=0,
+    )
+    num_rejected = None if num_sampled is None else torch.zeros_like(num_sampled)
+    sampler_output = SimpleNamespace(sampled_token_ids=None, num_sampled=num_sampled)
+    monkeypatch.setattr(
+        runner,
+        "sample",
+        lambda *args: (sampler_output, num_sampled, num_rejected),
+        raising=False,
+    )
+    monkeypatch.setattr(runner, "_get_num_drafted_and_verified", lambda b: (None, None))
+    monkeypatch.setattr(runner, "postprocess_sampled", postprocess_sampled)
+    monkeypatch.setattr(model_runner_module, "AsyncOutput", FakeAsyncOutput)
+    return runner, record
+
+
+# Input-driven rows
+
+
+@requires_cuda
+def test_runner_copies_row_statuses_after_the_state_postprocesses(monkeypatch):
+    """The status copy waits for every write `postprocess_state` makes to the
+    flags; neither the host nor the runner stream is made to wait."""
+    num_sampled = torch.tensor([1, 2], dtype=torch.int32, device="cuda")
+    runner, record = _sampling_runner(
+        monkeypatch, facts=INPUT_DRIVEN_FACTS, num_sampled=num_sampled
+    )
+
+    runner.sample_tokens(None)
+
+    assert record.events.count("copy_row_statuses") == 1
+    events = record.events
+    assert events.index("copy_row_statuses") > events.index("postprocess_state")
+    assert "synchronize" not in events
+    assert record.waits == []
+
+
+@requires_cuda
+def test_runner_zeroes_an_invalid_count_before_the_output_copy(monkeypatch):
+    """Counts below 0 and above the row bound are invalid: the output copy and
+    `postprocess_sampled` read 0 for them, and the copy gets their flags;
+    neither the host nor the runner stream is made to wait."""
+    num_sampled = torch.tensor(
+        [-1, ROW_BOUND + 1, ROW_BOUND - 1], dtype=torch.int32, device="cuda"
+    )
+    runner, record = _sampling_runner(
+        monkeypatch,
+        facts=INPUT_DRIVEN_FACTS,
+        req_ids=("negative", "over", "valid"),
+        num_sampled=num_sampled,
+    )
+
+    runner.sample_tokens(None)
+
+    [output] = record.outputs
+    assert output.num_sampled_tokens.tolist() == [0, 0, ROW_BOUND - 1]
+    assert record.postprocessed.tolist() == [0, 0, ROW_BOUND - 1]
+    assert output.kwargs["row_bound_exceeded"].tolist() == [True, True, False]
+    assert "synchronize" not in record.events
+    assert record.waits == []
+
+
+LAYOUT = [6, 7, 7]
+"""A delivery's compacted layout: the frontier token and a two-token input."""
+
+
+@requires_cuda
+def test_model_state_is_removed_only_for_a_request_the_runner_holds(
+    gpu_model_runner_for_requests, monkeypatch
+):
+    """For a state model, a new request reaches `ModelState.add_request` with no
+    `ModelState.remove_request` call before it. A request the runner holds and
+    receives again as new request data has its model state removed before the
+    add, and its finish removes it once more. A finish of a request the runner
+    does not hold, one never scheduled or one preempted earlier, makes no
+    call."""
+    runner = gpu_model_runner_for_requests
+    monkeypatch.setattr(runner, "persistent_state", True)
+    state = runner.model_state
+    events: list[tuple[str, str]] = []
+    add_request, remove_request = state.add_request, state.remove_request
+
+    def record_add(req_index, new_req_data):
+        events.append(("add", new_req_data.req_id))
+        add_request(req_index, new_req_data)
+
+    def record_remove(req_id):
+        events.append(("remove", req_id))
+        remove_request(req_id)
+
+    monkeypatch.setattr(state, "add_request", record_add)
+    monkeypatch.setattr(state, "remove_request", record_remove)
+    output = SchedulerOutput.make_empty()
+    output.scheduled_new_reqs = [
+        NewRequestData("s", [1], [], None, None, ([0],), 0, None, prefill_token_ids=[1])
+    ]
+
+    runner.add_requests(output)
+    first = list(events)
+    runner.add_requests(output)
+    # "s" is preempted, then finishes in a later step without running again.
+    output.preempted_req_ids = {"s"}
+    output.finished_req_ids = {"never-scheduled"}
+    runner.finish_requests(output)
+    output.preempted_req_ids = set()
+    output.finished_req_ids = {"s"}
+    runner.finish_requests(output)
+
+    assert first == [("add", "s")]
+    assert events == [("add", "s"), ("remove", "s"), ("add", "s"), ("remove", "s")]
 
 
 # Startup and resume preparation
@@ -334,31 +586,3 @@ def test_runner_shutdown_releases_the_state_pages(monkeypatch):
 
 
 # Bounded history
-
-
-NUM_TURNS = 10_000
-"""Turns each stream runs, as the design asks; a leak of one token a turn
-grows a structure by tens of kilobytes over them."""
-WINDOW = 24
-"""Walks in the reference window: one full cycle of the input and output
-lengths, straight after the queues fill, so a structure that grows for a while
-and then levels off exceeds it."""
-MAX_PENDING = 8
-"""The default `max_pending_stream_inputs`: the inputs pending, and the turns
-undelivered, that the credits allow."""
-
-
-def _chunk(prompt: list[int]) -> EngineCoreRequest:
-    return EngineCoreRequest(
-        request_id="stream",
-        prompt_token_ids=prompt,
-        mm_features=None,
-        sampling_params=SamplingParams(output_kind=RequestOutputKind.DELTA),
-        pooling_params=None,
-        arrival_time=0,
-        lora_request=None,
-        cache_salt=None,
-        data_parallel_rank=None,
-        resumable=True,
-        external_req_id="stream-ext",
-    )

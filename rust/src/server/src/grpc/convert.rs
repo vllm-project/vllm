@@ -418,6 +418,9 @@ fn to_finish_info(finished: &Finished, token_ids: &[u32]) -> Result<pb::FinishIn
 
     let finish_reason = match &finished.finish_reason {
         FinishReason::Stop(_) => PbFinishReason::Stop,
+        // An input-driven model's row ends in an
+        // ordinary token, not an EOS.
+        FinishReason::InputComplete => PbFinishReason::Stop,
         FinishReason::Repetition(_) => PbFinishReason::Repetition,
         FinishReason::Length => PbFinishReason::Length,
         FinishReason::Error(Some(error)) if error.is_validation_error() => {
@@ -436,7 +439,7 @@ fn to_finish_info(finished: &Finished, token_ids: &[u32]) -> Result<pb::FinishIn
         // echo it back as a `stop_reason`. The matched token is, by construction, the
         // last token of the terminal output batch (see vllm's `check_stop` in
         // vllm/v1/core/sched/utils.py), so we recover it from there.
-        None if finish_reason == PbFinishReason::Stop => {
+        None if matches!(finished.finish_reason, FinishReason::Stop(None)) => {
             token_ids.last().copied().map(PbStopReason::EosTokenId)
         }
         None => None,
@@ -1371,6 +1374,18 @@ mod tests {
 
         assert_eq!(info.finish_reason, PbFinishReason::Stop as i32);
         assert_eq!(info.stop_reason, Some(PbStopReason::EosTokenId(151643)));
+    }
+
+    /// An input-driven model's row ends in an ordinary token, which the EOS
+    /// recovery above would misreport as the EOS id.
+    #[test]
+    fn input_complete_reports_stop_without_a_stop_reason() {
+        let fin = finished(FinishReason::InputComplete);
+
+        let info = to_finish_info(&fin, &[1, 2, 3]).expect("finish info");
+
+        assert_eq!(info.finish_reason, PbFinishReason::Stop as i32);
+        assert_eq!(info.stop_reason, None);
     }
 
     #[test]

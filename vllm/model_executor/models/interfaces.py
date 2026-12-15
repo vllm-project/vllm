@@ -1048,12 +1048,36 @@ class SupportsPersistentState(Protocol):
     """The stops at which a state stream parks or takes its next input instead
     of ending: `"eos"`, a stop-free EOS, and `"max_tokens"`, the per-turn
     `max_tokens` stop below the position limit (`max_model_len`, counting
-    the positions compaction dropped)."""
+    the positions compaction dropped). Core reads it only in the `"turn"`
+    stream mode."""
 
     persistent_state_chunked_prefill: ClassVar[bool] = False
     """The forward gives the output and page contents of an unsplit input for
     any split of it into prefill chunks, one-token chunks included, so core
     may prefill a state request in chunks."""
+
+    persistent_state_stream_mode: ClassVar[Literal["turn", "input_driven"]] = "turn"
+    """The mode of every state request of the model. In `"turn"`, a stream ends
+    each input with a resumable stop and takes the next input through
+    compaction. In `"input_driven"`, a request keeps its row and takes each
+    input in place, and the tokens it emits never become input: a row's state
+    update and tokens depend only on the request's page and the row's input.
+
+    An input-driven model declares `persistent_state_max_row_output_tokens`,
+    has no recomputable KV cache group, does not declare
+    `persistent_state_chunked_prefill`, and, if it implements
+    `SupportsRealtime`, sets `realtime_feeds_output_tokens` false. Its sampler
+    returns each row's failure flag in `SamplerOutput.failed`, written only by
+    the work of the step that runs the row. After it reports a row failed, no
+    later row of that request may commit state or emit tokens, including rows
+    launched before the host learns of the failure, so the model keeps the
+    failure where those rows read it on the device."""
+
+    persistent_state_max_row_output_tokens: ClassVar[int | None] = None
+    """The row bound of an input-driven model: the most tokens one row returns.
+    A row returns every token the model emits for its input; a row that would
+    need more reports itself failed with a count above the bound, which ends
+    its request with the error code `row_bound_exceeded`."""
 
 
 @overload
@@ -1397,6 +1421,12 @@ class SupportsRealtime(Protocol):
     realtime_max_tokens: ClassVar[int] = 1
     """Maximum tokens to generate per streaming audio segment.
     Override in subclasses based on the model's expected output length."""
+
+    realtime_feeds_output_tokens: ClassVar[bool] = True
+    """Whether the `/v1/realtime` route puts each output's token ids on the
+    session's `input_stream`, for `buffer_realtime_audio` to read. A model
+    that declares `persistent_state_stream_mode = "input_driven"` sets it
+    false."""
 
     @classmethod
     def buffer_realtime_audio(

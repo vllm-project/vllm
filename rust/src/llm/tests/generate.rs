@@ -323,6 +323,56 @@ async fn generate_streams_outputs() {
     llm.shutdown().await.unwrap();
 }
 
+/// The engine finishes a plain request of an input-driven model with
+/// `InputComplete`: a finish of its own, with no stop reason, never `Stop`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn generate_finishes_input_complete_without_a_stop_reason() {
+    init_tracing();
+    let ipc = IpcNamespace::new().unwrap();
+    let handshake_address = ipc.handshake_endpoint();
+    let engine_id = b"engine-input-complete".to_vec();
+
+    let (shutdown_tx, engine_task) = spawn_mock_engine_task(
+        handshake_address.clone(),
+        engine_id.clone(),
+        |dealer, push| {
+            Box::pin(async move {
+                let add = recv_engine_message(dealer).await;
+                let request: EngineCoreRequest = rmp_serde::from_slice(&add[1]).unwrap();
+                send_outputs(
+                    push,
+                    RequestBatchOutputs {
+                        outputs: vec![request_output(
+                            &request.request_id,
+                            vec![1, 2],
+                            Some(EngineCoreFinishReason::InputComplete),
+                        )],
+                        finished_requests: Some(BTreeSet::from([request.request_id.clone()])),
+                        ..Default::default()
+                    }
+                    .into(),
+                )
+                .await;
+            })
+        },
+    );
+
+    let llm = connect_async_llm_with_ipc(handshake_address, 0, "test-model", &ipc).await;
+    let mut stream = llm.generate(sample_generate_request("req-input-complete", 2)).await.unwrap();
+
+    let output = stream.next().await.unwrap().unwrap();
+    assert_eq!(output.token_ids, vec![1, 2]);
+    let finish_reason = output.finish_reason.expect("finish reason");
+    assert_eq!(finish_reason, FinishReason::InputComplete);
+    assert_eq!(finish_reason.as_stop_reason(), None);
+    assert_eq!(finish_reason.into_stop_reason(), None);
+    assert!(stream.next().await.is_none());
+
+    let _ = shutdown_tx.send(());
+    engine_task.await.unwrap();
+    llm.shutdown().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn generate_merges_outputs_by_stream_interval() {
     init_tracing();

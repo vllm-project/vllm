@@ -587,7 +587,22 @@ class OfflineInferenceMixin:
         total_in_toks = 0
         total_out_toks = 0
         while self.llm_engine.has_unfinished_requests():
-            step_outputs = self.llm_engine.step()
+            try:
+                step_outputs = self.llm_engine.step()
+            except VLLMValidationError:
+                if self.llm_engine.persistent_state_stream_mode == "input_driven":
+                    # Core refused a request of the call. Drop the call's other
+                    # requests, as a failed add does, so that the next call does
+                    # not collect them: each parent with its child requests,
+                    # then every other request.
+                    output_processor = self.llm_engine.output_processor
+                    self.llm_engine.abort_request(
+                        list(output_processor.parent_requests), internal=True
+                    )
+                    self.llm_engine.abort_request(
+                        list(output_processor.request_states), internal=True
+                    )
+                raise
             for output in step_outputs:
                 assert isinstance(output, output_type)
                 if output.finished:

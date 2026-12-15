@@ -86,6 +86,9 @@ class FinishReason(enum.IntEnum):
     error - retryable request-level internal error (e.g., KV load failure).
             Invariant: always converted to 500 Internal Server Error.
     repetition - repetitive token pattern detected (hallucination)
+    input_complete - an input of an input-driven persistent-state request was
+            applied: a stream's completion report, or a plain request's
+            finish. It has no public string of its own and shows as "stop".
 
     """
 
@@ -94,8 +97,11 @@ class FinishReason(enum.IntEnum):
     ABORT = 2
     ERROR = 3
     REPETITION = 4
+    INPUT_COMPLETE = 5
 
     def __str__(self):
+        if self is FinishReason.INPUT_COMPLETE:
+            return "stop"
         return FINISH_REASON_STRINGS[self.value]
 
 
