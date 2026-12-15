@@ -253,12 +253,14 @@ def _fallbacks(worker) -> dict[str, str]:
 
 def _allowlisted(per_rank: list[dict[str, str]], allowed: dict) -> set:
     """Every rank's fallbacks as (the allowlist pattern the name fully
-    matches, else the name; reason)."""
-    return {
-        (next((p for p in allowed if re.fullmatch(p, n)), n), r)
-        for fallbacks in per_rank
-        for n, r in fallbacks.items()
-    }
+    matches, else the name; the allowlisted reason when the actual one starts
+    with it, else the actual reason)."""
+    out = set()
+    for fallbacks in per_rank:
+        for n, r in fallbacks.items():
+            p = next((p for p in allowed if re.fullmatch(p, n)), n)
+            out.add((p, allowed[p] if r.startswith(allowed.get(p, "\0")) else r))
+    return out
 
 
 def _diff(before: dict, after: dict) -> dict:
@@ -557,7 +559,12 @@ REFIT_CASES = [
     RefitCase("qwen3", "bf16", "Qwen/Qwen3-0.6B", marks=NIGHTLY),
     RefitCase("qwen3", "fp8-block", "inference-optimization/Qwen3-0.6B-FP8_BLOCK"),
     RefitCase(
-        "qwen3", "w4a16", "inference-optimization/Qwen3-0.6B-W4A16-G128", marks=NIGHTLY
+        "qwen3",
+        "w4a16",
+        "inference-optimization/Qwen3-0.6B-W4A16-G128",
+        marks=NIGHTLY,
+        # fused shards write one shared weight_shape
+        fallbacks={r".*\.(q|k|v|gate|up)_proj\.weight_shape": "writes overlap with"},
     ),
     RefitCase("deepseek-v3", "bf16", DEEPSEEK_V3, marks=NIGHTLY),
     RefitCase("deepseek-v3", "fp8", DEEPSEEK_V3_FP8),
