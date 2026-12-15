@@ -26,6 +26,14 @@ def dspark_draft_supports_eplb(draft_model_config: "ModelConfig") -> bool:
     )
 
 
+def _on_gfx950() -> bool:
+    if not current_platform.is_rocm():
+        return False
+    from vllm.platforms.rocm import on_gfx950
+
+    return on_gfx950()
+
+
 class DSparkSpeculatorConfig(DFlashSpeculatorConfig):
     base_method = "dspark"
     speculator_class = (
@@ -213,16 +221,17 @@ class DSparkSpeculatorConfig(DFlashSpeculatorConfig):
 
         assert spec.target_model_config is not None
         if spec.target_lm_head_quantization is not None and (
-            not current_platform.is_rocm()
+            not _on_gfx950()
             or "DSparkV41DraftModel" not in draft.architectures
             or spec.target_lm_head_quantization != spec.draft_lm_head_quantization
             or spec.target_model_config.head_dtype != spec.target_model_config.dtype
+            or spec.target_parallel_config.tensor_parallel_size != 2
         ):
             raise ValueError(
                 "target_lm_head_quantization needs the DeepSeek-V4.1 DSpark "
-                "drafter on ROCm, the same draft_lm_head_quantization (the "
-                "target shares that lm_head copy) and an lm_head that runs in "
-                "the model dtype"
+                "drafter on ROCm gfx950, the same draft_lm_head_quantization "
+                "(the target shares that lm_head copy), an lm_head that runs "
+                "in the model dtype and a target tensor_parallel_size of 2"
             )
         _validate_qwen3_omni_dspark(
             spec.target_model_config, draft, spec.num_speculative_tokens

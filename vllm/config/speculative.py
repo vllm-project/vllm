@@ -549,9 +549,9 @@ class SpeculativeConfig:
     """Compute the target's logits on the quantized lm_head copy that
     `draft_lm_head_quantization`, which must be set to the same value, gives
     the drafter, instead of on its fp16/bf16 lm_head. Only for DeepSeek-V4.1
-    with its DSpark drafter on ROCm. Measured on MI355X, the head GEMM is faster
-    at TP2 and slower at TP4 and TP8. No weight is added. Unlike the draft
-    option, it changes the logits every token is verified and sampled with."""
+    with its DSpark drafter at a target tensor_parallel_size of 2 on ROCm
+    gfx950. No weight is added. Unlike the draft option, it changes the logits
+    every token is verified and sampled with."""
     use_local_argmax_reduction: bool | None = None
     """Use vocab-parallel local argmax instead of all-gathering full logits
     for draft token generation. Reduces communication from O(vocab_size) to
