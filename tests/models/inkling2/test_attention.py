@@ -1131,18 +1131,24 @@ def test_inkling2_far_band_routing(
         "short-multi", "no-far-request", "under-min-request", "many-requests",
     ],
 )  # fmt: skip
+@pytest.mark.parametrize("v4", [False, True], ids=["v3", "v4"])
 @torch.inference_mode()
-def test_inkling2_prefill_far_split(monkeypatch, seqs, split):
+def test_inkling2_prefill_far_split(monkeypatch, seqs, split, v4):
     """Given the host-side far lengths and query starts, a request's far keys
     at least `_FAR_MIN_SLICE` before its chunk run in non-causal key slices
     (its query rows replicated) and the rest in the causal call, merged by
     LSE with the band: single and unequal requests, requests without far
     keys or under the minimum next to split ones, padded rows, and more
-    requests than the merge's 16-request block. The split's fixed cost is
-    zeroed so that these small shapes split."""
+    requests than the merge's 16-request block; the slices on the v3 group
+    kernel and on MHA v4 (query heads folded into rows, equal slices but the
+    last). The split's fixed cost is zeroed so that these small shapes
+    split."""
     from vllm.models.inkling2.amd.ops import attention as ops
 
     _require_far_band()
+    if v4 and not ops.far_v4():
+        pytest.skip("needs AITER's MHA v4 BF16 forward with key lengths")
+    monkeypatch.setattr(ops, "far_v4", lambda: v4)
     monkeypatch.setattr(ops, "_FAR_SPLIT_KEYS", -(1 << 40))
     ops._far_split_plan.cache_clear()
     plans = []
@@ -1186,6 +1192,10 @@ def test_inkling2_prefill_far_split(monkeypatch, seqs, split):
     if split:
         rect = [max(kv - q_len - REL_EXTENT, 0) for q_len, kv in seqs]
         assert all((n > 0) == (r >= ops._FAR_MIN_SLICE) for n, r in zip(plans[0], rect))
+        if v4:
+            assert all(
+                ops._far_v4_slices(r, n)[0] == n for n, r in zip(plans[0], rect) if n
+            )
     nt = batch.num_tokens
     expected = _gated_reference(batch, seqs, None)
     torch.testing.assert_close(out[:nt].float(), expected, atol=1e-2, rtol=1e-2)
@@ -1214,6 +1224,13 @@ def test_inkling2_far_split_plan():
         if ops.num_compute_units() <= 304:
             # 4 x 16 x 24 workgroups fill two per compute unit.
             assert plan((4096,) * 4, (59000,) * 4, 24, 1 << 30) is None
+            # On MHA v4 equal chunks split too.
+            counts, tail = plan((4096,) * 4, (59000,) * 4, 24, 1 << 30, True)
+            assert min(counts) >= 1 and tail == (4096,) * 4
+        # MHA v4's slices are of equal length but the last.
+        counts, _ = plan((4096,), (90000,), 24, 1 << 30, True)
+        n, length = ops._far_v4_slices(90000 - 4096, counts[0])
+        assert n == counts[0] and (n - 1) * length < 90000 - 4096 <= n * length
     finally:
         plan.cache_clear()
 
