@@ -302,25 +302,34 @@ def test_pcp_rejects_speculation_other_than_fixed_length_dspark(method, adaptive
 
 
 @pytest.mark.parametrize(
-    "overrides,pp_size,error",
+    "overrides,pp_size,is_cuda,error",
     [
-        ({}, 1, None),
-        ({"kv_connector": "NixlConnector"}, 1, None),
+        ({}, 1, True, None),
+        ({"kv_connector": "NixlConnector"}, 1, True, None),
         (
             {
                 "kv_connector": "NixlConnector",
                 "kv_connector_extra_config": {"transfer_mode": "push"},
             },
             1,
+            True,
             "NIXL pull connector",
         ),
-        ({"kv_connector": "NixlPushConnector"}, 1, "NIXL pull connector"),
-        ({"kv_connector_module_path": "custom_connector"}, 1, "NIXL pull connector"),
-        ({"kv_buffer_device": "cpu"}, 1, "kv_buffer_device"),
-        ({}, 2, "PP=1"),
+        ({"kv_connector": "NixlPushConnector"}, 1, True, "NIXL pull connector"),
+        (
+            {"kv_connector_module_path": "custom_connector"},
+            1,
+            True,
+            "built-in connector",
+        ),
+        ({"kv_buffer_device": "cpu"}, 1, True, "kv_buffer_device"),
+        ({}, 2, True, "PP=1"),
+        ({}, 1, False, "requires CUDA"),
     ],
 )
-def test_pcp_nixl_pull_config(default_vllm_config, overrides, pp_size, error):
+def test_pcp_nixl_pull_config(
+    default_vllm_config, monkeypatch, overrides, pp_size, is_cuda, error
+):
     config = default_vllm_config
     config.parallel_config.prefill_context_parallel_size = 2
     config.parallel_config.pipeline_parallel_size = pp_size
@@ -333,6 +342,7 @@ def test_pcp_nixl_pull_config(default_vllm_config, overrides, pp_size, error):
             | overrides
         ),
     )
+    monkeypatch.setattr(current_platform, "is_cuda", lambda: is_cuda)
 
     if error is None:
         model_module._validate_pcp_kv_transfer(config)
@@ -368,7 +378,7 @@ def test_pcp_mooncake_config(
     if accepted:
         model_module._validate_pcp_kv_transfer(config)
     else:
-        with pytest.raises(NotImplementedError, match="MooncakeConnector on CUDA"):
+        with pytest.raises(NotImplementedError, match="requires CUDA"):
             model_module._validate_pcp_kv_transfer(config)
 
 
