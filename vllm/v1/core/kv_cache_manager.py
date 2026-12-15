@@ -384,7 +384,27 @@ class KVCacheManager:
     def get_computed_blocks_for_connector(
         self, request: Request, max_cache_hit_length: int | None = None
     ) -> tuple[KVCacheBlocks, int, int, bool]:
-        """Offer a longer attention hit if the connector can restore Mamba state."""
+        """Look up the local prefix for a request scheduled with a KV connector.
+
+        Under memory pressure, full attention can still cover a prefix whose
+        Mamba state was evicted. A connector that supports divergent local
+        hits can skip transferring that attention prefix. For example, NIXL's
+        `_apply_prefix_caching` trims the attention transfer to the uncached
+        suffix but transfers the Mamba state in full.
+
+        A later Mamba state cannot fill a gap in the local attention history
+        (#46453). Only offer the longer hit when all attention groups cover
+        the same prefix, including their sliding windows, and only Mamba
+        groups lag behind. Otherwise use `get_computed_blocks`.
+
+        Returns:
+            The `get_computed_blocks` triple (blocks, local computed tokens,
+            shared prefix boundary) plus `hit_diverged`. For a divergent hit,
+            the independent lookups leave the shared prefix boundary at zero.
+            If the connector matches no external tokens, the scheduler must
+            fall back to `get_computed_blocks` to find a locally resumable prefix.
+
+        """
         coordinator = self.coordinator
         full_context_groups = coordinator.full_context_groups
         if not (
@@ -402,8 +422,6 @@ class KVCacheManager:
             request.block_hashes, max_cache_hit_length, request.num_tokens
         )
         num_local = per_group_hits[full_context_groups[0].group_ids[0]]
-        # The connector can supply missing Mamba state, but every attention
-        # group must already cover the local prefix, including its window.
         diverged = False
         for group in coordinator.attention_groups:
             hit = per_group_hits[group.group_ids[0]]
@@ -601,8 +619,10 @@ class KVCacheManager:
             num_tokens_main_model + num_lookahead_tokens, self.max_model_len
         )
 
-        # Even a failed allocation can release skipped blocks. Only retire
-        # processed tokens, since in-flight steps can still read their windows.
+        # Release skipped blocks before allocating to avoid unnecessary
+        # evictions. Even if allocation fails, the request no longer needs them.
+        # Use processed tokens because in-flight steps still read their
+        # windows and rejected speculative tokens can move the boundary back.
         self.coordinator.remove_skipped_blocks(
             request.request_id,
             max(0, total_computed_tokens - request.num_in_flight_tokens),

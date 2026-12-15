@@ -619,7 +619,12 @@ class SimpleCPUOffloadScheduler:
         list[str],
         list[dict[BlockHashWithGroupId, BlockStoreMeta]] | None,
     ]:
-        """Offload cached GPU blocks near eviction up to available CPU capacity."""
+        """Offload cached GPU blocks near eviction up to available CPU capacity.
+
+        Empty GPU blocks and blocks already copied to CPU count toward the
+        target. The scan is best effort because evicting one checkpoint can
+        change which blocks the next checkpoint will release.
+        """
         gpu_pool = self._gpu_block_pool
         if gpu_pool is None or self._target_free <= 0:
             return [], [], [], None

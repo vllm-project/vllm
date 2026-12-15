@@ -325,7 +325,13 @@ class BlockPool:
         block_size: int,
         kv_cache_group_id: int,
     ) -> None:
-        """Report newly cached or reused blocks in request order."""
+        """Emit BlockStored events without changing the cached blocks.
+
+        In full reporting mode, external consumers such as a gateway also
+        need to learn about blocks reused from the prefix cache. Sparse
+        retention can leave gaps in `block_indices`, so each contiguous run
+        gets its own event and parent hash.
+        """
         if not self.enable_kv_cache_events or not block_indices:
             return
 
@@ -385,7 +391,27 @@ class BlockPool:
         kv_cache_group_id: int,
         block_size: int,
     ) -> BlockHashWithGroupId | None:
-        """Index an existing block at a prefix boundary inside the block."""
+        """Register a partial prefix-cache entry for an existing block.
+
+        A partial entry makes the block reachable at a fine-grained prefix
+        boundary without allocating or copying a KV cache block. The first
+        entry becomes the primary hash. Shorter prefixes are aliases tracked
+        in `cached_block_hashes_by_block` so eviction removes them together.
+
+        Args:
+            request: Request whose block hashes define the prefix.
+            block: Existing block that contains the prefix boundary.
+            num_tokens: Prefix length in tokens. It must be a positive
+                multiple of `hash_block_size` covered by the request's hashes.
+            kv_cache_group_id: KV cache group that owns the entry.
+            block_size: Physical block size for this group, in tokens.
+                The key uses the hash at `num_tokens` even when the physical
+                block spans multiple hash blocks.
+
+        Returns:
+            The prefix hash with the group ID, or `None` for a null block.
+
+        """
         if block.is_null:
             return None
 
@@ -459,7 +485,12 @@ class BlockPool:
         src_block: KVCacheBlock,
         dst_block: KVCacheBlock,
     ) -> None:
-        """Move a running request's cached tail to a private copy."""
+        """Redirect the cached prefix to a private copy of the request's tail.
+
+        The request keeps writing to `src_block`. Prefix lookups and checkpoints
+        must use `dst_block` instead. The same hashes remain cached, so moving
+        them does not emit removal or store events.
+        """
         assert dst_block.block_hash is None
         assert dst_block.block_id not in self.cached_block_hashes_by_block
         num_tokens = src_block.block_hash_num_tokens
@@ -474,7 +505,16 @@ class BlockPool:
             self.checkpoint_cache.move_tail(src_block, dst_block, moved_hashes)
 
     def get_new_blocks(self, num_blocks: int) -> list[KVCacheBlock]:
-        """Allocate free blocks, reclaiming whole prefixes under pressure."""
+        """Allocate blocks, evicting checkpoints only when the free queue runs out.
+
+        A checkpoint can release more blocks than the allocation needs.
+        Leave the excess in the free queue for subsequent allocations.
+
+        Raises:
+            ValueError: If the request exceeds available capacity, including
+                blocks that can be reclaimed through eviction.
+
+        """
         queue = self.free_block_queue
         if num_blocks > self.get_num_free_blocks():
             raise ValueError(f"Cannot get {num_blocks} free blocks from the pool")
@@ -532,7 +572,13 @@ class BlockPool:
                 order.move_to_end(block.block_id, last=False)
 
     def touch(self, blocks: Sequence[KVCacheBlock]) -> None:
-        """Acquire references to reused blocks, removing idle blocks from eviction."""
+        """Acquire one reference to each non-null block.
+
+        The first reader removes an idle block from available capacity.
+        A checkpoint can still be evicted while a request reads its blocks,
+        but the pool cannot reuse those blocks until the last reader releases
+        them. Checkpoint recency is updated separately on a prefix hit.
+        """
         for block in blocks:
             if block.is_null:
                 continue
@@ -591,7 +637,13 @@ class BlockPool:
             pool.free_blocks(blocks, evict_first=evict_first)
 
     def evict_blocks(self, block_ids: set[int]) -> None:
-        """Discard failed writes and any checkpoints that depend on them."""
+        """Evict the given block IDs from the prefix cache after a failed write.
+
+        A checkpoint can survive if another block holds the same prefix for
+        the same group. Otherwise invalidate the checkpoints that depend on
+        the failed block. Blocks with active readers stay allocated until
+        those readers release them.
+        """
         discarded: dict[int, BlockHashWithGroupId] = {}
         for block_id in block_ids:
             assert block_id < len(self.blocks), (

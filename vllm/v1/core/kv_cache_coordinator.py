@@ -407,7 +407,13 @@ class KVCacheCoordinator:
     def cache_blocks(
         self, request: Request, num_computed_tokens: int, *, start: int | None = None
     ) -> None:
-        """Index individual block hashes optimistically during scheduling."""
+        """Cache blocks so later requests in this step can reuse the prompt.
+
+        Each group registers its own hashes. When `start` is supplied, also
+        index the new prompt boundaries where all groups can resume. Decode
+        checkpoints must wait for the model output to confirm which tokens
+        were computed and accepted.
+        """
         boundaries = self._replay_boundaries(request)
         num_cacheable_tokens = self.get_num_cacheable_tokens(num_computed_tokens)
         for manager in self.single_type_managers:
@@ -919,7 +925,18 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
         max_cache_hit_length: int,
         num_request_tokens: int | None = None,
     ) -> tuple[tuple[list[KVCacheBlock], ...], tuple[int, ...]]:
-        """Extend a known local prefix independently for each cacheable group."""
+        """Find how much of each group a connector can skip transferring.
+
+        All groups can reuse the matching checkpoint. Beyond it, keep each
+        group's longest hit so the connector can supply missing state.
+        The longest of these hits may be unsafe to resume from locally.
+
+        Returns:
+            Blocks and hit lengths in tokens, both indexed by KV cache group
+            ID. Groups that opt out of prefix caching have no blocks and a
+            hit length of zero.
+
+        """
         if num_request_tokens is None:
             num_request_tokens = max_cache_hit_length + 1
         alignment = self._cache_hit_alignment_tokens

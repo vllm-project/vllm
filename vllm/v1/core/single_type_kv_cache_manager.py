@@ -385,6 +385,11 @@ class SingleTypeKVCacheManager:
             # partial-hit CoW redirect.
             num_new_blocks += 1
         if cap is not None:
+            # Match the peak used by max_admission_blocks at pool startup.
+            # Sliding windows and chunked local attention release skipped
+            # blocks before each chunk, so reserving the entire sequence
+            # could prevent even a single request from starting (#39734).
+            #
             # The cap counts physical blocks. Only credit blocks that return
             # to the pool as the window advances. A cached prefix can gain
             # readers while an async load's reservation is parked.
@@ -1336,7 +1341,9 @@ class DFlashSlidingWindowManager(SlidingWindowManager):
         num_request_tokens: int,
     ) -> int:
         assert isinstance(params, DFlashSlidingWindowManager.Params)
-        # Draft attention first reads KV after the remaining prefill.
+        # Draft attention first reads KV after the remaining prefill. Those
+        # tokens refill the window, so only the part before the hit needs
+        # cached KV. A full window of new tokens needs no local hit at all.
         remaining_prefill = num_request_tokens - hit_length
         return max(0, params.window_reach - remaining_prefill)
 

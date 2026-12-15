@@ -38,7 +38,12 @@ def extend_full_context_hit(
     alignment: int,
     blocks_by_group: list[list[KVCacheBlock]] | None = None,
 ) -> int:
-    """Extend a prefix by hash. Checkpoint placement only needs the boundary."""
+    """Extend the known prefix at `start` through matching full-context blocks.
+
+    A connector needs every block in the extension. When placing a checkpoint
+    at a shared prefix, we only need its length, so we can probe at the hit
+    alignment and skip the intervening blocks.
+    """
     _, size, group_ids = group
     hash_size = pool.hash_block_size
     step = size if blocks_by_group is not None else max(size, alignment)
@@ -57,7 +62,8 @@ def extend_full_context_hit(
                     blocks_by_group[gid].append(block)
         matched = i
 
-    # Only the next block can extend the prefix with a partial hit.
+    # With fine-grained hashes, the first missing full block can still
+    # contain a cached prefix. Probe its interior from longest to shortest.
     if alignment < size:
         assert alignment == hash_size
         last = min(num_hashes, matched + stride - 1)
@@ -97,7 +103,15 @@ def find_longest_cache_hit(
     The GPU cache uses CheckpointCache for prefix lookup when enabled and
     falls back to this function for configurations without checkpoint indexing.
 
-    Return blocks, resumable tokens and any extra shared prefix.
+    Full attention gives an upper bound in one forward scan. A shorter
+    hit can reuse the same attention blocks, but it may require a different
+    sliding window or Mamba state. Check those groups at the same boundary.
+
+    Returns:
+        Blocks by group, the common hit length and the number of additional
+        shared tokens. Sparse retention can use the latter to place a
+        checkpoint where two prompts diverge.
+
     """
     if not pools:
         return (), max_length, 0
@@ -130,7 +144,9 @@ def find_longest_cache_hit(
         )
         shared = max(shared, first_hit)
 
-    # Truncate full-context hits to the common prefix.
+    # Truncate all full-context groups to the common prefix, keeping the
+    # last physical block for a partial hit. HiSparse keeps its longer host
+    # hit until external cache lookup completes.
     for group in full:
         if local and group.manager_cls.retains_longer_hit:
             continue
@@ -143,7 +159,9 @@ def find_longest_cache_hit(
             pool = pools[gid]
             if not pool.is_block_unmaterialized(blocks[-1]):
                 continue
-            # A same-step block cannot be copied before the forward pass.
+            # A partial hit requires a copy before the forward pass. A block
+            # scheduled this step has no data to copy yet, but a materialized
+            # copy may already exist under the shorter prefix's hash.
             key = block_hashes[hit // pool.hash_block_size - 1]
             cached = pool.get_cached_block(key, [gid])
             if cached and not pool.is_block_unmaterialized(cached[0]):
@@ -163,7 +181,16 @@ def match_limited_context(
     num_request_tokens: int,
     blocks_by_group: list[list[KVCacheBlock]],
 ) -> tuple[int, int]:
-    """Find the latest common prefix and the first group's independent hit."""
+    """Find the latest common prefix and the first group's independent hit.
+
+    Start at `end` and reuse the known prefix through `start`. Whenever a
+    group shortens the hit, recheck the earlier groups at the new boundary.
+    A window that was complete at the longer hit may now need older blocks.
+
+    Keep block indices aligned with the request in `blocks_by_group`. For
+    example, a hit at token 16 with 4-token blocks and an 8-token window
+    needs only the last two blocks, so the first two entries are null blocks.
+    """
     hash_block_size = block_pool.hash_block_size
     hit_length = end
     if len(groups) == 1:
