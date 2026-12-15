@@ -348,9 +348,14 @@ def _qwen35_config(thinking: bool) -> ParserEngineConfig:
             ParserState.TOOL_NAME,
             (EventType.REASONING_END, EventType.TOOL_CALL_START),
         )
-    transitions[ParserState.TOOL_BETWEEN, "TEXT_TOOL_HEADER"] = transitions[
-        ParserState.TOOL_BETWEEN, "FUNC_PREFIX"
-    ]
+    # A text header includes <function=, which can also end an unfinished call.
+    for state in (
+        ParserState.TOOL_PREAMBLE,
+        ParserState.TOOL_NAME,
+        ParserState.TOOL_ARGS,
+        ParserState.TOOL_BETWEEN,
+    ):
+        transitions[state, "TEXT_TOOL_HEADER"] = transitions[state, "FUNC_PREFIX"]
     return dataclasses.replace(config, terminals=terminals, transitions=transitions)
 
 
