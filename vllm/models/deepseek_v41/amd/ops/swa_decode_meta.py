@@ -105,9 +105,11 @@ def _decode_swa_meta_kernel(
     if NONCAUSAL:
         # The DSpark draft block, as ComputeDSparkNoncausalSWAIndicesKernel
         # builds it: every token of the block sees the window_size positions
-        # before the block and the whole block, including later tokens.
+        # before the block (clamped to replay_start) and the whole block,
+        # including later tokens.
         start = tl.maximum(prefix_len - window_size, 0)
-        swa_len = tl.where(valid, seq_len - start, 0)
+        start = tl.maximum(start, tl.load(replay_start_ptr + req, mask=valid, other=0))
+        swa_len = tl.where(valid, tl.maximum(seq_len - start, 0), 0)
     else:
         # The same window as _compute_swa_indices_and_lens_kernel without
         # images: the last window_size positions up to the token, but not

@@ -270,6 +270,34 @@ def test_prepare_dflash_inputs_never_writes_past_the_context_limit():
     assert out.query_slot_mapping[:3].tolist() == [162, 163, PAD_SLOT_ID]
 
 
+def test_prepare_dflash_inputs_never_clamps_past_block_table_stride():
+    # Positions 12..14 are below max_model_len (128), but their logical block
+    # index 3 equals block_table_stride (3). Neither query nor context rows may
+    # clamp onto the last live block (block 7).
+    out = _run_prepare(
+        target_positions=[10, 11, 12, 13],
+        block_table_values=[0, 0, 7],
+    )
+    assert out.context_slot_mapping[:4].tolist() == [
+        30,
+        31,
+        PAD_SLOT_ID,
+        PAD_SLOT_ID,
+    ]
+    assert out.query_slot_mapping[:3].tolist() == [
+        PAD_SLOT_ID,
+        PAD_SLOT_ID,
+        PAD_SLOT_ID,
+    ]
+
+    out_ctx_oob = _run_prepare(
+        target_positions=[12, 13, 14, 15],
+        block_table_values=[0, 0, 7],
+    )
+    assert out_ctx_oob.context_slot_mapping[:4].tolist() == [PAD_SLOT_ID] * 4
+    assert out_ctx_oob.query_slot_mapping[:3].tolist() == [PAD_SLOT_ID] * 3
+
+
 def test_prepare_dflash_inputs_compiles_once_for_all_query_lengths():
     def compiled_variants() -> set:
         return {

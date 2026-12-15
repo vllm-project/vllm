@@ -260,6 +260,16 @@ class ModelState(ABC):
     ) -> dict[str, Any]:
         raise NotImplementedError
 
+    def get_draft_replay_start(
+        self,
+        input_batch: InputBatch,
+        num_reqs: int,
+        dummy_run: bool = False,
+    ) -> torch.Tensor | None:
+        """Return per-request SWA replay start ([num_reqs] int32) for draft
+        attention metadata, or None when SWA bounded replay is unused."""
+        return None
+
     def custom_sampler(self, sampler: Any) -> tuple[Any, Any] | None:
         """Wrap or replace the default sampler.
 

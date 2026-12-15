@@ -490,3 +490,85 @@ def test_larger_draft_batch_uses_null_kpool_slots(
     else:
         slots = compute_slots()
     assert slots.tolist() == [24, 9, 42, 19, 36, -1, -1, -1]
+
+
+def test_append_block_ids_overwrite_shrink_clears_stale_tail():
+    """Overwriting a request row with fewer blocks must clear the old tail."""
+    device = torch.device("cuda")
+    tables = BlockTables(
+        block_sizes=[16, 32],
+        max_num_reqs=2,
+        max_num_batched_tokens=64,
+        max_num_blocks_per_group=[16, 16],
+        device=device,
+    )
+    tables.append_block_ids(
+        req_index=0,
+        new_block_ids=(list(range(1, 13)), list(range(101, 113))),
+        overwrite=True,
+    )
+    tables.apply_staged_writes()
+    torch.accelerator.synchronize()
+
+    tables.append_block_ids(
+        req_index=0,
+        new_block_ids=([50, 51, 52], [60, 61]),
+        overwrite=True,
+    )
+    tables.apply_staged_writes()
+    torch.accelerator.synchronize()
+
+    assert tables.block_tables[0].gpu[0, :3].tolist() == [50, 51, 52]
+    assert tables.block_tables[0].gpu[0, 3:].count_nonzero().item() == 0
+    assert tables.block_tables[1].gpu[0, :2].tolist() == [60, 61]
+    assert tables.block_tables[1].gpu[0, 2:].count_nonzero().item() == 0
+
+
+def test_gather_block_tables_clears_stale_tail_on_shorter_request():
+    """Reusing a batch_idx for a shorter request must not leave stale block IDs."""
+    device = torch.device("cuda")
+    tables = BlockTables(
+        block_sizes=[16, 32],
+        max_num_reqs=4,
+        max_num_batched_tokens=64,
+        max_num_blocks_per_group=[16, 16],
+        device=device,
+    )
+    tables.append_block_ids(
+        req_index=0,
+        new_block_ids=(list(range(1, 13)), list(range(101, 113))),
+        overwrite=True,
+    )
+    tables.append_block_ids(
+        req_index=1,
+        new_block_ids=([70, 71, 72], [80, 81]),
+        overwrite=True,
+    )
+    tables.apply_staged_writes()
+
+    # Long request populates batch_idx=0 up to 12 blocks.
+    tables.gather_block_tables(
+        torch.tensor([0], dtype=torch.int32, device=device), num_reqs_padded=1
+    )
+    # Shorter request reuses batch_idx=0: columns [num_blocks:] must be zeroed.
+    gathered = tables.gather_block_tables(
+        torch.tensor([1], dtype=torch.int32, device=device), num_reqs_padded=1
+    )
+    torch.accelerator.synchronize()
+
+    assert gathered[0][0, :3].tolist() == [70, 71, 72]
+    assert gathered[0][0, 3:].count_nonzero().item() == 0
+    assert gathered[1][0, :2].tolist() == [80, 81]
+    assert gathered[1][0, 2:].count_nonzero().item() == 0
+
+    # Profiling writes directly to dummy rows must also be cleared on next gather.
+    for table in tables.get_dummy_block_tables(1):
+        table.fill_(99)
+    gathered = tables.gather_block_tables(
+        torch.tensor([1], dtype=torch.int32, device=device), num_reqs_padded=1
+    )
+    torch.accelerator.synchronize()
+    assert gathered[0][0, :3].tolist() == [70, 71, 72]
+    assert gathered[0][0, 3:].count_nonzero().item() == 0
+    assert gathered[1][0, :2].tolist() == [80, 81]
+    assert gathered[1][0, 2:].count_nonzero().item() == 0
