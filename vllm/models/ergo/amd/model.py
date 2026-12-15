@@ -137,6 +137,8 @@ class ErgoModel(nn.Module, EagleModelMixin):
         self.norm = RMSNorm(
             config.hidden_size, config.rms_norm_eps, dtype=torch.float32
         )
+        # `--monokernel`: built after loading (`mono.runtime.ErgoMonoModelState`)
+        self.mono = None
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)
@@ -192,6 +194,12 @@ class ErgoForCausalLM(nn.Module, SupportsEagle3, MixtureOfExperts):
         super().__init__()
         config: ErgoConfig = vllm_config.model_config.hf_config
         self.config = config
+        self.use_mono = vllm_config.kernel_config.monokernel
+        if self.use_mono:
+            from .mono.runtime import config_refusals
+
+            if reasons := config_refusals(vllm_config):
+                raise ValueError("Ergo --monokernel: " + "; ".join(reasons))
         self.model = ErgoModel(vllm_config=vllm_config, prefix=f"{prefix}model")
         self.lm_head = ParallelLMHead(
             config.vocab_size,
@@ -230,7 +238,19 @@ class ErgoForCausalLM(nn.Module, SupportsEagle3, MixtureOfExperts):
         intermediate_tensors: IntermediateTensors | None = None,
         inputs_embeds: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
+        mono = self.model.mono
+        if mono is not None and mono.serves(positions.shape[0]):
+            return mono.forward(input_ids, positions, inputs_embeds)
         return self.model(input_ids, positions, inputs_embeds)
+
+    def get_model_state_cls(self):
+        if self.use_mono:
+            from .mono.runtime import ErgoMonoModelState
+
+            return ErgoMonoModelState
+        from vllm.v1.worker.gpu.model_states.default import DefaultModelState
+
+        return DefaultModelState
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
         return self.logits_processor(self.lm_head, hidden_states)

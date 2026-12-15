@@ -33,7 +33,7 @@ FRONT_ABI = ("w_qkv", "q_norm_w", "k_norm_w", "cos_sin", "positions", "q_out", "
              "v_out", "kv_cache", "slot_mapping", "k_scale", "v_scale")  # fmt: skip
 
 
-def _kv_target(attn, kvh: int):
+def _kv_target(attn, kvh: int, block_size: int):
     """(kv mode, cache, slot mapping, k scale, v scale) for the launch to
     insert the next layer's k / v itself: `[blocks, kvh, block_size, 2 D]`
     contiguous (bf16: 1, fp8: 2); (0, ...) otherwise (`VLLM_ERGO_MONO_KV=0`),
@@ -47,6 +47,8 @@ def _kv_target(attn, kvh: int):
         slots is None
         or cache.dim() != 4
         or cache.shape[1] != kvh
+        # one KV head (TP8) addresses `slot * 2 D`, right for any block size
+        or (kvh > 1 and cache.shape[2] != block_size)
         or cache.shape[-1] != 2 * layer.head_size
         or not cache.is_contiguous()
     ):
@@ -90,6 +92,8 @@ def config_refusals(vllm_config) -> list[str]:
         != CUDAGraphMode.FULL
     ):
         reasons.append("needs FULL CUDA graphs for decode")
+    if int(os.environ.get("VLLM_ERGO_MONO_MAX_ROWS", MAX_ROWS)) < 1:
+        reasons.append("VLLM_ERGO_MONO_MAX_ROWS must be at least 1")
     return reasons
 
 
@@ -133,9 +137,7 @@ def _front_tensors(attention, cos_sin) -> dict:
 
 
 def _weight_refusals(model, tp_size: int) -> list[str]:
-    from vllm.models.ergo.nvidia.moe import ErgoMoE
-
-    from ..akr_experts import contiguous_expert_offset
+    from ..moe import ErgoAiterMxfp4Experts, ErgoMoE
     from . import layout as L
 
     reasons = []
@@ -145,14 +147,22 @@ def _weight_refusals(model, tp_size: int) -> list[str]:
         moe = layer.feed_forward
         if not isinstance(moe, ErgoMoE):
             continue
-        if contiguous_expert_offset(moe) != rank * local:
+        slots = moe.experts.routed_experts._expert_map
+        first = rank * local
+        if slots is None or slots.tolist() != (
+            [-1] * first + list(range(local)) + [-1] * (len(slots) - first - local)
+        ):
             reasons.append(f"layer {i}: experts not contiguous by rank")
         try:
             t = _layer_tensors(layer, model.norm)
         except AttributeError as err:
             reasons.append(f"layer {i}: {err}")
             break
-        if t["w13"].numel() != local * L.w1_expert_bytes():
+        experts = moe.experts.routed_experts.quant_method.moe_kernel.fused_experts
+        if (
+            not isinstance(experts, ErgoAiterMxfp4Experts)
+            or t["w13"].numel() != local * L.w1_expert_bytes()
+        ):
             reasons.append(f"layer {i}: routed experts are not MXFP4 (AITER)")
         if t["w_o"].dtype != torch.bfloat16 or t["w_su"].dtype != torch.bfloat16:
             reasons.append(f"layer {i}: wo and the shared expert must be bf16")
@@ -174,8 +184,7 @@ class ErgoMono:
     epoch), a scratch buffer a width and every MoE layer's tensors."""
 
     def __init__(self, model, vllm_config) -> None:
-        from vllm.models.ergo.nvidia.moe import ErgoMoE
-
+        from ..moe import ErgoMoE
         from . import layout as L
         from .common import guard
         from .common.peer import PeerBuffer
@@ -323,7 +332,11 @@ class ErgoMono:
                 )
                 ft = {**front, "positions": positions, "q_out": qkv[0], "k_out": qkv[1],
                       "v_out": qkv[2]}  # fmt: skip
-                kvt = _kv_target(model.layers[i + 1].attention.attn, self.kvh)
+                kvt = _kv_target(
+                    model.layers[i + 1].attention.attn,
+                    self.kvh,
+                    self.keys[s].kv_block_size,
+                )
                 kv = kvt[0]
                 ft |= dict(zip(("kv_cache", "slot_mapping", "k_scale", "v_scale"),
                                kvt[1:] if kv else (out,) * 4))  # fmt: skip

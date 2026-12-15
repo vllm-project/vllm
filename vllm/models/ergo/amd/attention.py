@@ -86,6 +86,11 @@ class ErgoAttention(nn.Module):
         )
 
     def forward(self, positions: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
+        output, _ = self.wo(self.core(positions, x))
+        return output
+
+    def core(self, positions: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
+        """The attention output before `wo` (its input)."""
         qkv, _ = self.wqkv(x)
         rope = self.rotary_emb
         ops.fused_qk_norm_rope(
@@ -102,5 +107,4 @@ class ErgoAttention(nn.Module):
             None if rope is None else positions,
         )
         q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
-        output, _ = self.wo(self.attn(q, k, v))
-        return output
+        return self.attn(q, k, v)
