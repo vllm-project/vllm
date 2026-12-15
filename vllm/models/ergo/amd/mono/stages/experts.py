@@ -481,12 +481,35 @@ def down_slot(c, u, ops):
 
 
 @traced
-def run_down(c, nu, w0):
+def _down_slots(c, nu, w0, fin):
+    """`run_down`'s slots: slot 0's w2 from `w0`, each next slot's operands in
+    flight under this one's MFMAs, and under the last slot's `fin()`'s loads
+    (the next stage's weights; returned) instead of a dead prefetch."""
+    if nu > 0:
+        wait_ug_slot(c, fx.Int32(0))
+    u = fx.Int32(0)
+    live = nu > 0
+    ops = (*w0, _load_inter_tile(c, fx.Int32(0), 0, live) if c["S"] <= TILE_M else ())
+    while u + 1 < nu:
+        wait_ug_slot(c, u + 1)
+        nxt = down_loads(c, u + 1)
+        down_slot(c, u, ops)
+        ops = nxt
+        u = u + 1
+    late = fin() if fin is not None else None
+    if nu > 0:
+        down_slot(c, u, ops)
+    return late
+
+
+@traced
+def run_down(c, nu, w0, fin=None):
     """Both row groups of this CTA over every slot u = 0 .. nu - 1 (fused per
     slot so INTER is read once and next slot's w2 is in flight under 8 MFMAs;
-    slot 0's w2 is `w0`, from `run_ug`, and nothing past the last slot);
-    waits per slot on `ugf` so early CTAs overlap with the ug tail; each pick's
-    partial sum of squares over the CTA's 32 rows -> `SSQE[pick][CTA]`."""
+    slot 0's w2 is `w0`, from `run_ug`); waits per slot on `ugf` so early CTAs
+    overlap with the ug tail; each pick's partial sum of squares over the
+    CTA's 32 rows -> `SSQE[pick][CTA]`. Returns `fin()`'s loads, issued under
+    the last slot."""
     s, tid, bid, rt, local, sp = (
         c["S"],
         c["tid"],
@@ -495,18 +518,7 @@ def run_down(c, nu, w0):
         c["local"],
         c["s_pad"],
     )
-    if nu > 0:
-        wait_ug_slot(c, fx.Int32(0))
-        u = fx.Int32(0)
-        ops = (*w0, _load_inter_tile(c, fx.Int32(0), 0) if s <= TILE_M else ())
-        while u < nu:
-            un = fx.min(u + 1, nu - 1)
-            if u + 1 < nu:
-                wait_ug_slot(c, un)
-            nxt = down_loads(c, un, u + 1 < nu)
-            down_slot(c, u, ops)
-            ops = nxt
-            u = u + 1
+    late = _down_slots(c, nu, w0, fin)
     gpu.barrier()
     # every pick of a slot's tokens: its CTA partial -> SSQE
     for q in range_constexpr(local * sp // THREADS):
@@ -517,6 +529,7 @@ def run_down(c, nu, w0):
             if k >= 0:
                 v = fx.ptr_load(c["ssq_lds"] + (u * sp + tt))
                 c["put"](c["ssqe"], (tt * TOPK + k) * BLOCKS + bid, v)
+    return late
 
 
 @traced

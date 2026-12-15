@@ -485,10 +485,17 @@ def build_layer(key: LayerBuild):
                         E.wait_ug(c, nu)
                         stamp(c, 12)
                 if const_expr(upto >= STAGES.index("down")):
-                    E.run_down(c, nu, w0)
+                    # the shared down's weights in flight under the last slot
+                    dops = E.run_down(
+                        c,
+                        nu,
+                        w0,
+                        (lambda: [SH.down_loads(c, bid + BLOCKS * j) for j in range(2)])
+                        if upto >= STAGES.index("experts")
+                        else None,
+                    )
                     stamp(c, 13)
                 if const_expr(upto >= STAGES.index("experts")):
-                    dops = [SH.down_loads(c, bid + BLOCKS * j) for j in range(2)]
                     E.stage_enorm(c)
                     stamp(c, 14)
                     SH.wait_hs(c)
