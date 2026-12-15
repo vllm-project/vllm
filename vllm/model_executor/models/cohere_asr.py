@@ -3513,11 +3513,17 @@ class CohereAsrForConditionalGeneration(
     @property
     def _encoder_graph_batch_buckets(self) -> tuple[int, ...]:
         # A replay must not split the subsampling pass (see
-        # ConformerEncoder._pre_encode_bounded), which reads lengths on the host.
+        # ConformerEncoder._pre_encode_bounded), which reads lengths on the host,
+        # and the graph budget must fit the token budget cap.
+        config = self._encoder_graph_config
+        frame_cap = self.model.encoder.encoder_frame_cap
+        if config.encoder_cudagraph_max_token_budget and not (
+            config.encoder_cudagraph_token_budgets
+        ):
+            frame_cap = min(frame_cap, config.encoder_cudagraph_max_token_budget)
         max_items = min(
-            self._encoder_graph_config.encoder_cudagraph_max_vision_items_per_batch
-            or 8,
-            max(1, self.model.encoder.encoder_frame_cap // 512),
+            config.encoder_cudagraph_max_vision_items_per_batch or 8,
+            max(1, frame_cap // 512),
         )
         buckets = [1]
         while buckets[-1] < max_items:

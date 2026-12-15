@@ -140,7 +140,12 @@ def test_load_weights_preserves_runtime_bias_dtype() -> None:
 
 
 @pytest.fixture
-def cohere_encoder_graph(tmp_path, dist_init):
+def encoder_graph_options():
+    return {"encoder_cudagraph_max_vision_items_per_batch": 4}
+
+
+@pytest.fixture
+def cohere_encoder_graph(tmp_path, dist_init, encoder_graph_options):
     from transformers import CohereAsrConfig
 
     from vllm.utils.torch_utils import set_default_torch_dtype
@@ -223,8 +228,7 @@ def cohere_encoder_graph(tmp_path, dist_init):
             is_encoder_decoder=True,
         ),
         compilation_config=CompilationConfig(
-            cudagraph_mm_encoder=True,
-            encoder_cudagraph_max_vision_items_per_batch=4,
+            cudagraph_mm_encoder=True, **encoder_graph_options
         ),
     )
     with (
@@ -293,6 +297,22 @@ def test_encoder_graph_replay_preserves_frames_and_owned_outputs(
             assert torch.equal(first, saved)
             torch.testing.assert_close(output, target, rtol=0, atol=0)
     assert manager.get_cumulative_stats()["graph_hits"] == 2 * num_items
+
+
+@pytest.mark.parametrize(
+    "encoder_graph_options", [{"encoder_cudagraph_max_token_budget": 1024}]
+)
+def test_encoder_graph_token_budget_cap_limits_batch(cohere_encoder_graph):
+    """A token budget cap below the default batch graphs must capture smaller
+    batches rather than fail at startup."""
+    model, manager = cohere_encoder_graph
+    inputs = _cohere_audio([82_000, 27_600, 14_800])
+    with torch.inference_mode():
+        reference = _unpadded_graph_forward(model, inputs)
+        actual = manager.execute(inputs)
+    for expected, output in zip(reference, actual, strict=True):
+        torch.testing.assert_close(output, expected, rtol=0, atol=0)
+    assert manager.get_cumulative_stats()["graph_hits"] == 3
 
 
 def test_encoder_graph_oversized_axis_uses_original_eager_path(cohere_encoder_graph):
