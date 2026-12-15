@@ -14,7 +14,6 @@ chain on vocabulary shards against the stock replicated loop
   by that rounding at the step where the drafts diverge.
 """
 
-import os
 import types
 
 import pytest
@@ -187,7 +186,7 @@ def fp32_sharded_markov_matches_the_stock_loop(
 
 
 @multi_gpu_test(num_gpus=WORLD)
-def test_fp32_sharded_markov_matches_the_stock_loop():
+def test_fp32_sharded_markov_matches_the_stock_loop(monkeypatch):
     if not current_platform.is_rocm() or current_platform.device_count() < WORLD:
         pytest.skip(f"needs {WORLD} ROCm GPUs")
     from vllm.platforms.rocm import on_gfx950
@@ -195,5 +194,5 @@ def test_fp32_sharded_markov_matches_the_stock_loop():
     if not on_gfx950():
         pytest.skip("amd_kernels routes run on gfx950")
     pytest.importorskip("amd_kernels.common.rank8_comm")
-    os.environ.setdefault("VLLM_ROCM_USE_AITER", "1")
+    monkeypatch.setenv("VLLM_ROCM_USE_AITER", "1")
     distributed_run(fp32_sharded_markov_matches_the_stock_loop, WORLD)
