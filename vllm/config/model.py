@@ -1510,7 +1510,6 @@ class ModelConfig:
             # `override_quantization_method` method) must be checked in order
             # of preference (this is particularly important for GPTQ).
             overrides = [
-                "inkling2",
                 "auto_gptq",
                 "gptq",
                 "gptq_marlin",
@@ -2285,6 +2284,11 @@ class ModelConfig:
     @property
     def mrope_num_dims(self) -> int:
         return mrope_num_dims(self.hf_config)
+
+    @property
+    def hf_config_revision(self) -> str | None:
+        """Revision of the repo the HF config is loaded from."""
+        return self._hf_config_revision or self.revision
 
     @property
     def is_multimodal_model(self) -> bool:
