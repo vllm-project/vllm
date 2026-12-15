@@ -680,11 +680,16 @@ fn dmm_media_settings(
     if kwargs.is_empty() {
         return Ok(MediaSettings::default());
     }
+    if kwargs.get("audio_kwargs").is_some_and(|value| {
+        !value.is_null() && !value.as_object().is_some_and(|values| values.is_empty())
+    }) {
+        bail_multimodal!("mm_processor_kwargs.audio_kwargs is not supported");
+    }
     let video_file = match files.video_preprocessor_config {
         Some(_) => "video_preprocessor_config.json",
         None => "preprocessor_config.json",
     };
-    let mut config_patches = BTreeMap::<String, Value>::new();
+    let mut patches = Vec::with_capacity(2);
     for (section, file, scope) in [
         (
             "image_processor",
@@ -695,13 +700,21 @@ fn dmm_media_settings(
     ] {
         let patch = resolve_processor_config_overrides(Default::default(), kwargs, scope)?;
         let in_sections = load_preprocessor_config(None, file, files.processor_config, section)?;
-        let (file, patch) = match in_sections {
+        patches.push(match in_sections {
             Some(_) => (
                 "processor_config.json",
                 serde_json::json!({ section: patch }),
             ),
             None => (file, patch),
-        };
+        });
+    }
+    let shared = patches[0].0 == patches[1].0;
+    let mut config_patches = BTreeMap::<String, Value>::new();
+    for (file, patch) in patches {
+        // dynamo-multimodal refuses even an empty patch on a file it does not read.
+        if !shared && patch.as_object().is_some_and(|patch| patch.is_empty()) {
+            continue;
+        }
         match config_patches.get_mut(file) {
             None => drop(config_patches.insert(file.to_owned(), patch)),
             Some(Value::Object(sections)) if file == "processor_config.json" => sections.extend(
@@ -734,9 +747,25 @@ fn resolve_dmm_family(
     settings: &MediaSettings,
 ) -> dynamo_multimodal::Result<Option<Family>> {
     let specs = settings.specs(dir);
-    let mut spec = match (specs.image, specs.video, specs.audio) {
-        (Ok(served), ..) | (_, Ok(served), _) | (.., Ok(served)) => served.spec,
-        (Err(error), ..) => return Err(error),
+    let defaults = MediaSettings::default().specs(dir);
+    let (mut served, mut refused) = (None, None);
+    for (spec, default) in [specs.image, specs.video, specs.audio].into_iter().zip([
+        defaults.image,
+        defaults.video,
+        defaults.audio,
+    ]) {
+        match spec {
+            Ok(spec) => drop(served.get_or_insert(spec)),
+            // A patch that a served modality refuses fails the launch instead of
+            // turning that modality off.
+            Err(error) if default.is_ok() => return Err(error),
+            Err(error) => drop(refused.get_or_insert(error)),
+        }
+    }
+    let mut spec = match (served, refused) {
+        (Some(served), _) => served.spec,
+        (None, Some(error)) => return Err(error),
+        (None, None) => unreachable!("three modality specs"),
     };
     let Some(row) = kwargs::dmm_family(&mut spec, sampling_rate) else {
         return Ok(None);

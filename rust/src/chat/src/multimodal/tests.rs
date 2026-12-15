@@ -967,6 +967,18 @@ async fn processor_kwargs_patch_the_processor_configs_of_dmm_families() {
     let scoped = json!({"videos_kwargs": size});
     let error = load_with(&image_config_only, scoped).err().unwrap();
     expect!["multimodal preprocessing error: mm_processor_kwargs.videos_kwargs differs from images_kwargs, but this model reads its video and image processor configs from one file"].assert_eq(&error.to_report_string());
+
+    let refused = [
+        json!({"max_pixels": 1003520}),
+        json!({"audio_kwargs": {"sampling_rate": 8000}}),
+    ]
+    .map(|kwargs| load_with(&qwen3_vl_files(), kwargs).err().unwrap().to_report_string());
+    expect![[r#"
+        [
+            "the Rust frontend cannot serve multimodal input for model `test-model` (model_type `qwen3_vl`); pass --language-model-only to serve it as a text-only model, or set VLLM_USE_RUST_FRONTEND=0 to use the Python frontend: the spec takes no video",
+            "multimodal preprocessing error: mm_processor_kwargs.audio_kwargs is not supported",
+        ]
+    "#]].assert_debug_eq(&refused);
 }
 
 #[test]

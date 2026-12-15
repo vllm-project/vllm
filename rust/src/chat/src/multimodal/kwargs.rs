@@ -89,6 +89,7 @@ pub(super) fn dmm_family(spec: &mut ProcessorSpec, sampling_rate: Option<u32>) -
             if let Some(rule) = rule {
                 video_frames = Some(Arc::new(
                     move |total, fps, duration, requested: &VideoOptions| {
+                        video::fps_only(requested)?;
                         let rule = rule.limit(requested, RequestFps::Replace)?;
                         plan_frames(&rule, total, fps, Some(duration))
                     },
