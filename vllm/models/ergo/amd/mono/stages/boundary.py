@@ -34,6 +34,7 @@ from vllm.models.ergo.amd.mono.ops import (
     mfma_bf16,
     rsrc,
     traced,
+    uniform,
     wave_sum,
     xred,
     xshfl,
@@ -244,6 +245,46 @@ def _put_stats(c, region, j, t, mine, vals):
             )
 
 
+def folds(c):
+    """At two-shot widths the column owner's task computes the row sums from
+    the sum it broadcasts and pushes them to every rank (`push_stats`): no
+    separate stats round."""
+    return AR.two_shot(c["S"])
+
+
+@traced
+def _stage_stats(c, t, mine, vals):
+    """`_put_stats`' sums of token t -> LDS `red` `[t][STAT_SLOTS]`."""
+    sums = [wave_sum(v) for v in vals]
+    if mine & (c["lane"] == 0):
+        for q in range_constexpr(len(sums)):
+            fx.ptr_store(sums[q], c["red"] + (t * STAT_SLOTS + q))
+
+
+@traced
+def push_stats(c, region, j, nv):
+    """The owner task j's staged sums -> STAT pairs (j, t) of every rank's
+    peer region `region`, wave p < TP to rank p (one descriptor a wave)."""
+    s, lane = c["S"], c["lane"]
+    gpu.barrier()
+    mine = j * COLS // (H // c["tp"]) == c["rank"]
+    if const_expr(c["tp"] < WAVES):
+        mine = mine & (c["wave"] < c["tp"])
+    if mine:
+        npr = nv // 2
+        peer = AR._peer_at(c["peer"][region], uniform(c["wave"]), c["tp"])
+        for it in range_constexpr(-(-s * npr // 64)):
+            e = lane + 64 * it
+            if e < s * npr:
+                t, q = e // npr, 2 * (e % npr)
+                v = [fx.ptr_load(c["red"] + (t * STAT_SLOTS + q + d)) for d in range(2)]
+                c["put_words"](
+                    peer,
+                    (j * s + t) * STAT_SLOTS + q,
+                    [x.bitcast(fx.Int32) for x in v],
+                )
+
+
 @traced
 def load_stats(c, region, nv):
     """Every boundary task's `nv` partial sums of each token -> their totals
@@ -298,13 +339,16 @@ def stage_attn_boundary(c, j):
         b0, b1 = bf16_round(lo), bf16_round(hi)
         q0, q1 = rc0 * x0, rc1 * x1
         br.append((b0, b1, x0, x1))
-        _put_stats(
-            c, c["stat1"], j, t, tt < s,
-            [b0 * b0 + b1 * b1, p0 * p0 * b0 * b0 + p1 * p1 * b1 * b1,
-             p0 * b0 * q0 + p1 * b1 * q1, q0 * q0 + q1 * q1],
-        )  # fmt: skip
+        sums = [b0 * b0 + b1 * b1, p0 * p0 * b0 * b0 + p1 * p1 * b1 * b1,
+                p0 * b0 * q0 + p1 * b1 * q1, q0 * q0 + q1 * q1]  # fmt: skip
+        if const_expr(folds(c)):
+            _stage_stats(c, t, tt < s, sums)
+        else:
+            _put_stats(c, c["stat1"], j, t, tt < s, sums)
     stamp(c, 2)
-    load_stats(c, c["stat1"], 4)
+    if const_expr(folds(c)):
+        push_stats(c, "st1", j, 4)
+    load_stats(c, c["peer"]["st1_own"] if folds(c) else c["stat1"], 4)
     stamp(c, 3)
     fw0, fw1 = _f2(a["ffn_w"], col)
     for p in range_constexpr(np_):
@@ -393,16 +437,19 @@ def stage_ffn_boundary(c, j):
         q0, q1 = rc0 * x0, rc1 * x1
         vals.append((s0, s1, g0, g1, x0, x1))
         pp0, pp1 = p0 * p0, p1 * p1
-        _put_stats(
-            c, c["stat2"], j, t, tt < s,
-            [s0 * s0 + s1 * s1, g0 * g0 + g1 * g1, g0 * n0 + g1 * n1,
-             n0 * n0 + n1 * n1, pp0 * g0 * g0 + pp1 * g1 * g1,
-             pp0 * g0 * n0 + pp1 * g1 * n1, pp0 * n0 * n0 + pp1 * n1 * n1,
-             p0 * q0 * g0 + p1 * q1 * g1, p0 * q0 * n0 + p1 * q1 * n1,
-             q0 * q0 + q1 * q1],
-        )  # fmt: skip
+        sums = [s0 * s0 + s1 * s1, g0 * g0 + g1 * g1, g0 * n0 + g1 * n1,
+                n0 * n0 + n1 * n1, pp0 * g0 * g0 + pp1 * g1 * g1,
+                pp0 * g0 * n0 + pp1 * g1 * n1, pp0 * n0 * n0 + pp1 * n1 * n1,
+                p0 * q0 * g0 + p1 * q1 * g1, p0 * q0 * n0 + p1 * q1 * n1,
+                q0 * q0 + q1 * q1]  # fmt: skip
+        if const_expr(folds(c)):
+            _stage_stats(c, t, tt < s, sums)
+        else:
+            _put_stats(c, c["stat2"], j, t, tt < s, sums)
     stamp(c, 18)
-    load_stats(c, c["stat2"], 10)
+    if const_expr(folds(c)):
+        push_stats(c, "st2", j, 10)
+    load_stats(c, c["peer"]["st2_own"] if folds(c) else c["stat2"], 10)
     stamp(c, 19)
     nw0, nw1 = _f2(a["next_w"], col)
     for p in range_constexpr(np_):

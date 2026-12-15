@@ -186,14 +186,17 @@ def scratch_bytes(layout: dict) -> int:
     return max(o + n for o, n in layout.values())
 
 
-PEER_REGIONS = ("ar1", "ar2", "ar3")
+PEER_REGIONS = ("ar1", "ar2", "ar3", "st1", "st2")
 
 
 def peer_layout(tp: int = L.TP):
     """One parity's peer regions at the widest width: every rank's wo, shared
-    and routed partials, `[src rank][token][hidden]` bf16 pairs."""
+    and routed partials, `[src rank][token][hidden]` bf16 pairs; the column
+    owners' row sums (`B.push_stats`, tagged pairs)."""
+    ar = tp * S_MAX * H // 2
+    st = NRED * S_MAX * B.STAT_SLOTS
     return pair_layout(
-        {name: tp * S_MAX * H // 2 for name in PEER_REGIONS}.items(),
+        [("ar1", ar), ("ar2", ar), ("ar3", ar), ("st1", st), ("st2", st)],
         start=guard.FLAG_BYTES,
     )
 
@@ -209,9 +212,10 @@ def peer_buffer_bytes(tp: int = L.TP) -> int:
 
 
 def arm_peer_regions(peer) -> None:
-    """The guard flags := 0 and every all-reduce word := the sentinel (all
-    ones), once, before any rank launches (the caller's barrier): readers
-    re-arm what they consume."""
+    """The guard flags := 0 and every other word := all ones (an all-reduce
+    word's sentinel; a tag no step uses in the tagged-pair regions), once,
+    before any rank launches (the caller's barrier): readers re-arm what they
+    consume."""
     peer.bytes[: guard.FLAG_BYTES].zero_()
     peer.bytes[guard.FLAG_BYTES :].fill_(255)
 
