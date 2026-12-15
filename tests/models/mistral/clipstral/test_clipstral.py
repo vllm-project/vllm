@@ -14,6 +14,7 @@ import torch.nn.functional as F
 from PIL import Image
 
 from vllm.compilation.wrapper import TorchCompileWithNoGuardsWrapper
+from vllm.model_executor.layers.fusion.mm_input_norm import IdentityInputNorm
 from vllm.model_executor.models.interfaces import supports_encoder_cudagraph
 from vllm.model_executor.models.pixtral import (
     _make_merge_indices,
@@ -335,6 +336,7 @@ def test_clipstral_patch_merger_and_packed_max_pool_parity() -> None:
         image_size=84, patch_size=14, spatial_merge_size=k, vision_dim=vision_dim
     )
     vision.patch_conv = nn.Conv2d(3, vision_dim, kernel_size=14, stride=14, bias=False)
+    vision.input_norm = IdentityInputNorm()
     vision.ln_pre = None
     vision.layers = nn.ModuleList()
     vision.pre_mm_projector_norm = nn.Identity()
