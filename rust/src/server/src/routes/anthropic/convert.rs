@@ -11,8 +11,9 @@ use vllm_chat::{
 use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputsParams;
 
 use super::types::{
-    AddedTool, AssistantContent, AssistantInputBlock, ClientTool, ImageSource, InputMessage,
-    MessagesInput, MessagesRequest, OutputConfig, OutputEffort, OutputFormat, SystemBlock,
+    AddedTool, AssistantContent, AssistantInputBlock, ClientTool, Content, DocumentBlock,
+    DocumentSource, ImageSource, InputMessage, MessagesInput, MessagesRequest, OutputConfig,
+    OutputEffort, OutputFormat, ReferencePart, SearchResultBlock, SearchResultPart, SystemBlock,
     SystemContent, TextBlock, TextContent, ThinkingConfig, ToolChoice, ToolChoiceKind,
     ToolResultBlock, ToolResultContent, UserContent, UserInputBlock,
 };
@@ -307,6 +308,12 @@ fn append_user_blocks(messages: &mut Vec<ChatMessage>, blocks: Vec<UserInputBloc
             }
             UserInputBlock::Text { .. } => {}
             UserInputBlock::Image { source } => parts.push(source.into_part()),
+            UserInputBlock::Document(document) => {
+                parts.extend(non_empty(document.into_text()).map(ChatContentPart::text));
+            }
+            UserInputBlock::SearchResult(result) => {
+                parts.extend(non_empty(result.into_text()).map(ChatContentPart::text));
+            }
             UserInputBlock::ToolResult {
                 tool_use_id,
                 content,
@@ -344,6 +351,61 @@ impl ImageSource {
     }
 }
 
+const DOCUMENT_OMITTED: &str = "[Document omitted: only inline text documents can be read.]";
+const DOCUMENT_IMAGES_OMITTED: &str = "[Document images omitted.]";
+
+fn non_empty(text: String) -> Option<String> {
+    (!text.is_empty()).then_some(text)
+}
+
+/// Join the lines the Python frontend joins, so both render the same prompt.
+fn reference_text(lines: impl IntoIterator<Item = String>) -> String {
+    lines.into_iter().filter(|line| !line.is_empty()).collect::<Vec<_>>().join("\n")
+}
+
+impl DocumentBlock {
+    /// An unreadable document becomes a note, so a request carrying one in its history is served.
+    fn into_text(self) -> String {
+        let header = [
+            self.title
+                .filter(|title| !title.is_empty())
+                .map(|title| format!("Title: {title}")),
+            self.context
+                .filter(|context| !context.is_empty())
+                .map(|context| format!("Context: {context}")),
+        ];
+        let body: Vec<String> = match self.source {
+            DocumentSource::Text { data } => vec![data],
+            DocumentSource::Content {
+                content: Content::Text(text),
+            } => vec![text],
+            DocumentSource::Content {
+                content: Content::Blocks(parts),
+            } => {
+                let has_image = parts.iter().any(|part| matches!(part, ReferencePart::Image));
+                let text = parts.into_iter().filter_map(|part| match part {
+                    ReferencePart::Text { text } => Some(text),
+                    ReferencePart::Image => None,
+                });
+                text.chain(has_image.then(|| DOCUMENT_IMAGES_OMITTED.to_owned())).collect()
+            }
+            DocumentSource::Unreadable => vec![DOCUMENT_OMITTED.to_owned()],
+        };
+        reference_text(header.into_iter().flatten().chain(body))
+    }
+}
+
+impl SearchResultBlock {
+    fn into_text(self) -> String {
+        let header = [
+            non_empty(self.title).map(|title| format!("Title: {title}")),
+            non_empty(self.source).map(|source| format!("Source: {source}")),
+        ];
+        let body = self.content.into_iter().map(|SearchResultPart::Text { text }| text);
+        reference_text(header.into_iter().flatten().chain(body))
+    }
+}
+
 fn append_tool_result(
     messages: &mut Vec<ChatMessage>,
     id: String,
@@ -362,6 +424,12 @@ fn append_tool_result(
                     ToolResultBlock::Image { source } => images.push(source.into_part()),
                     ToolResultBlock::ToolReference { tool_name } => {
                         references.push(ChatContentPart::tool_reference(tool_name))
+                    }
+                    ToolResultBlock::Document(document) => {
+                        text.extend(non_empty(document.into_text()));
+                    }
+                    ToolResultBlock::SearchResult(result) => {
+                        text.extend(non_empty(result.into_text()));
                     }
                 }
             }
