@@ -198,6 +198,7 @@ from vllm.v1.worker.gpu.ubatch_utils import (
     UBatchState,
     maybe_build_ubatch_runner,
 )
+from vllm.v1.worker.iteration_timing import EPWaitExchange
 from vllm.v1.worker.lora_model_runner_mixin import LoRAModelRunnerMixin
 from vllm.v1.worker.utils import (
     KVBlockZeroer,
@@ -275,6 +276,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # Dual batch overlap. Created in initialize_kv_cache(), once everything
         # it runs the microbatched forward with exists.
         self.ubatch_runner: UBatchRunner | None = None
+
+        # Set by the worker where it times iterations with expert and data
+        # parallelism; shares EP times in the DP sync.
+        self.ep_waits: EPWaitExchange | None = None
 
         # Detect EP all2all peer faults to prevent emitting corrupted output.
         # Only meaningful for MoE + DP with an FT-capable all2all backend.
@@ -1974,6 +1979,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             ),
             uniform_decode=uniform_tok_count == self.decode_query_len,
             allow_skip_drafts=scheduler_output.skip_drafts,
+            ep_waits=self.ep_waits,
         )
 
         if batch_desc.num_tokens == 0:

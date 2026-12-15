@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+import torch
 
 import vllm.config.vllm as vllm_config_module
 import vllm.v1.worker.iteration_timing as iteration_timing
@@ -13,9 +14,10 @@ from vllm.v1.core.sched.output import IterationDetails
 from vllm.v1.executor.multiproc_executor import MultiprocExecutor
 from vllm.v1.metrics import loggers
 from vllm.v1.metrics.iteration_workload import ScheduledWorkload
-from vllm.v1.metrics.stats import SchedulerStats
+from vllm.v1.metrics.stats import SchedulerIterationDetails, SchedulerStats
 from vllm.v1.outputs import AsyncModelRunnerOutput, ModelRunnerOutput
 from vllm.v1.worker.iteration_timing import (
+    EPWaitExchange,
     IterationTimer,
     finish_iteration_timing,
     make_iteration_timer,
@@ -248,7 +250,8 @@ def test_only_the_output_rank_times_iterations():
         ({"is_mm_encoder_only": True}, False),
         ({"backend": "uni"}, True),
         ({"backend": "ray"}, False),
-        ({"api_servers": 2}, False),  # the frontend then logs no iteration details
+        # The frontend then logs no iteration details, but Prometheus records.
+        ({"api_servers": 2}, True),
         # The in-process engine does not publish the records of dummy batches.
         ({"multiprocessing": False}, False),
     ],
@@ -342,3 +345,72 @@ def test_record_without_expert_parallelism_has_no_ep_collective_time(gpu):
     worker.step()
     (record,) = worker.completed()
     assert record.ep_dispatch_ms is None and record.ep_combine_ms is None
+
+
+def ep_record(dispatch_ms, combine_ms):
+    return SchedulerIterationDetails(
+        iteration_index=0,
+        num_ctx_requests=0,
+        num_ctx_tokens=0,
+        num_generation_requests=0,
+        num_generation_tokens=0,
+        ep_dispatch_ms=dispatch_ms,
+        ep_combine_ms=combine_ms,
+    )
+
+
+def dp_sync(ranks):
+    """One DP all-reduce over the exchange rows of every rank."""
+    rows = torch.zeros(EPWaitExchange.NUM_ROWS, len(ranks), dtype=torch.int32)
+    for rank, exchange in enumerate(ranks):
+        own = torch.zeros_like(rows)
+        exchange.share(own[:, rank])
+        rows += own
+    for exchange in ranks:
+        exchange.receive(rows.clone())
+
+
+def waits(exchange):
+    return [
+        (r.ep_dispatch_wait_ms, r.ep_combine_wait_ms) for r in exchange.take_finished()
+    ]
+
+
+def test_ep_wait_is_the_time_above_the_fastest_rank():
+    ranks = [EPWaitExchange() for _ in range(3)]
+    for exchange, times in zip(ranks, [(10.0, 2.0), (3.0, 5.0), (4.0, 1.5)]):
+        exchange.add(1, ep_record(*times))
+    dp_sync(ranks)
+    assert [waits(r) for r in ranks] == [[(7.0, 0.5)], [(0.0, 3.5)], [(1.0, 0.0)]]
+
+
+def test_ep_wait_waits_for_every_rank_to_finish_the_iteration():
+    ranks = [EPWaitExchange() for _ in range(2)]
+    ranks[0].add(1, ep_record(2.0, 1.0))
+    dp_sync(ranks)
+    assert waits(ranks[0]) == []
+
+    ranks[1].add(1, ep_record(1.0, 1.0))
+    dp_sync(ranks)
+    assert [waits(r) for r in ranks] == [[(1.0, 0.0)], [(0.0, 0.0)]]
+
+
+def test_ep_wait_skips_an_iteration_a_rank_lost():
+    ranks = [EPWaitExchange() for _ in range(2)]
+    ranks[0].add(1, ep_record(2.0, 1.0))
+    for exchange in ranks:
+        exchange.add(2, ep_record(3.0, 1.0))
+    dp_sync(ranks)
+    # Rank 1 lost iteration 1, so rank 0 reports it without a wait.
+    assert waits(ranks[0]) == [(None, None)]
+    dp_sync(ranks)
+    assert [waits(r) for r in ranks] == [[(0.0, 0.0)], [(0.0, 0.0)]]
+
+
+def test_ep_wait_drains_a_backlog():
+    ranks = [EPWaitExchange() for _ in range(2)]
+    for exchange in ranks:
+        for dp_sync_number in (1, 2, 3):
+            exchange.add(dp_sync_number, ep_record(1.0, 1.0))
+    dp_sync(ranks)
+    assert len(waits(ranks[0])) == EPWaitExchange.SLOTS

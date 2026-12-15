@@ -211,6 +211,10 @@ class SchedulerIterationDetails:
     # vllm/distributed/ep_collective_timing.py.
     ep_dispatch_ms: float | None = None
     ep_combine_ms: float | None = None
+    # The part of each spent waiting for the slowest DP rank; None without
+    # data parallelism. See EPWaitExchange in vllm/v1/worker/iteration_timing.py.
+    ep_dispatch_wait_ms: float | None = None
+    ep_combine_wait_ms: float | None = None
     num_encoder_inputs: int = 0
     num_encoder_output_tokens: int = 0
     is_dummy: bool = False

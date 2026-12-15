@@ -135,6 +135,7 @@ from vllm.v1.worker.extensible_kv_cache import (
     registers_kv_cache_memory,
 )
 from vllm.v1.worker.iteration_timing import (
+    EPWaitExchange,
     finish_iteration_timing,
     make_iteration_timer,
     start_iteration_timing,
@@ -477,7 +478,9 @@ class Worker(WorkerBase):
     def _maybe_time_ep_collectives(self) -> None:
         """Time EP dispatch and combine wherever iterations are timed.
 
-        Runs before CUDA graph capture, so the captured graphs include it.
+        With data parallelism the ranks also share these times to report each
+        rank's wait for the slowest. Runs before CUDA graph capture, so the
+        captured graphs include it.
         """
         if (
             self.iteration_timer is None
@@ -490,6 +493,8 @@ class Worker(WorkerBase):
             timer = EPCollectiveTimer(self.device)
             ep_group.collective_timer = timer
             self.iteration_timer.ep_collective_timer = timer
+            if self.parallel_config.data_parallel_size > 1:
+                self.iteration_timer.ep_waits = EPWaitExchange()
 
     @instrument(span_name="Init device")
     def init_device(self):
@@ -631,6 +636,9 @@ class Worker(WorkerBase):
         )
         with self._maybe_get_memory_pool_context(tag="runtime"):
             self.model_runner: GPUModelRunner = self._make_model_runner()
+        if self.iteration_timer is not None:
+            # The runner shares EP times in its DP sync.
+            self.model_runner.ep_waits = self.iteration_timer.ep_waits
         if self.rank == 0:
             # If usage stat is enabled, collect relevant info.
             report_usage_stats(self.vllm_config)

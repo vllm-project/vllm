@@ -9,7 +9,9 @@ including host submission gaps.
 
 On expert-parallel workers the iteration also carries the GPU time spent
 inside EP dispatch and, separately, inside EP combine, see
-vllm/distributed/ep_collective_timing.py.
+vllm/distributed/ep_collective_timing.py. With data parallelism the ranks share
+those times through the per-step DP all-reduce, so each rank also reports how
+long it waited for the slowest rank, see EPWaitExchange.
 
 The end event is often still pending when the iteration's own output is built,
 so a finished timing leaves the worker as a record with the first reply built
@@ -75,6 +77,8 @@ class _TimedIteration:
     # complete with `end`, and the factor from the sampled MoE layers to all.
     ep_collective_ns: torch.Tensor | None = None
     ep_collective_scale: float | None = None
+    # The DP sync made while the iteration ran, the same on every DP rank.
+    dp_sync: int = 0
 
     def read(self) -> SchedulerIterationDetails:
         """Read the elapsed time. Both events must have completed."""
@@ -101,6 +105,90 @@ class _TimedIteration:
         )
 
 
+class EPWaitExchange:
+    """Each DP rank's wait for the slowest rank in EP dispatch and combine.
+
+    For the same iteration, a rank's time in a collective above the fastest
+    rank's is time it waited for the others. Every rank shares its finished
+    iterations' times through the DP all-reduce that each step already runs
+    and subtracts the minimum itself, so no extra collective runs and no
+    process needs to see every engine. An iteration is named by the DP sync
+    made while it ran, which is the same on every rank.
+
+    The wait is a lower bound: the times are summed over the sampled layers
+    before the subtraction, so waits in different layers can cancel.
+    """
+
+    # Iterations shared per sync. More than the one a step finishes, so a
+    # backlog drains.
+    SLOTS = 2
+    # Rows added to the DP all-reduce: per slot the iteration's sync number
+    # (-1 for none), its dispatch time and its combine time, in us.
+    NUM_ROWS = 3 * SLOTS
+    # Sync numbers wrap so they fit the all-reduce's int32 rows.
+    _SYNC_MASK = 2**31 - 1
+
+    def __init__(self) -> None:
+        self.num_syncs = 0
+        self._unshared: deque[tuple[int, SchedulerIterationDetails]] = deque()
+        self._finished: list[SchedulerIterationDetails] = []
+
+    def add(self, dp_sync: int, record: SchedulerIterationDetails) -> None:
+        if record.ep_dispatch_ms is None or record.ep_combine_ms is None:
+            self._finished.append(record)
+        else:
+            self._unshared.append((dp_sync, record))
+
+    def take_finished(self) -> list[SchedulerIterationDetails]:
+        finished, self._finished = self._finished, []
+        return finished
+
+    def share(self, column: torch.Tensor) -> None:
+        """Fill this rank's column of the rows before the all-reduce."""
+        self.num_syncs = (self.num_syncs + 1) & self._SYNC_MASK
+        column[: self.SLOTS] = -1
+        for slot, (dp_sync, record) in zip(range(self.SLOTS), self._unshared):
+            assert record.ep_dispatch_ms is not None
+            assert record.ep_combine_ms is not None
+            column[slot] = dp_sync
+            column[self.SLOTS + slot] = round(record.ep_dispatch_ms * 1000)
+            column[2 * self.SLOTS + slot] = round(record.ep_combine_ms * 1000)
+
+    def receive(self, rows: torch.Tensor) -> None:
+        """Set the waits of the iterations every rank shared.
+
+        `rows` holds the reduced rows, one column per live DP rank.
+        """
+        syncs, dispatch, combine = rows.view(3, self.SLOTS, -1)
+        min_dispatch_us: dict[int, int] = {}
+        min_combine_us: dict[int, int] = {}
+        for slot in range(self.SLOTS):
+            dp_sync = int(syncs[slot, 0])
+            if dp_sync >= 0 and bool(torch.all(syncs[slot] == dp_sync)):
+                min_dispatch_us[dp_sync] = int(dispatch[slot].min())
+                min_combine_us[dp_sync] = int(combine[slot].min())
+        # An iteration older than another rank's oldest can no longer match:
+        # that rank dropped it, so it goes out without a wait.
+        newest_oldest = int(syncs[0].max())
+        while self._unshared:
+            dp_sync, record = self._unshared[0]
+            if dp_sync in min_dispatch_us:
+                assert record.ep_dispatch_ms is not None
+                assert record.ep_combine_ms is not None
+                dispatch_us = round(record.ep_dispatch_ms * 1000)
+                combine_us = round(record.ep_combine_ms * 1000)
+                record.ep_dispatch_wait_ms = (
+                    dispatch_us - min_dispatch_us[dp_sync]
+                ) / 1000
+                record.ep_combine_wait_ms = (
+                    combine_us - min_combine_us[dp_sync]
+                ) / 1000
+            elif dp_sync >= newest_oldest:
+                break
+            self._finished.append(record)
+            self._unshared.popleft()
+
+
 class IterationTimer:
     """Times iterations on the calling thread's CUDA stream.
 
@@ -113,6 +201,8 @@ class IterationTimer:
         self._pending: deque[_TimedIteration] = deque()
         # Set by the worker once the EP group exists.
         self.ep_collective_timer: EPCollectiveTimer | None = None
+        # Set by the worker with expert and data parallelism.
+        self.ep_waits: EPWaitExchange | None = None
 
     def start(self, details: IterationDetails | None, is_dummy: bool = False) -> None:
         """Begin an iteration, dropping any that never finished.
@@ -148,18 +238,29 @@ class IterationTimer:
                     end,
                     ep_ns,
                     None if ep_timer is None else ep_timer.scale,
+                    0 if self.ep_waits is None else self.ep_waits.num_syncs,
                 )
             )
 
     def take_ready(self) -> list[SchedulerIterationDetails]:
-        """Pop the oldest iterations whose GPU work has completed."""
+        """Pop the oldest iterations whose GPU work has completed.
+
+        With an EP wait exchange, an iteration waits there until it has been
+        shared with the other DP ranks.
+        """
         records: list[SchedulerIterationDetails] = []
         while self._pending:
             with _drop_on_cuda_error():
                 if not self._pending[0].end.query():
                     break
-                records.append(self._pending[0].read())
+                record = self._pending[0].read()
+                if self.ep_waits is None:
+                    records.append(record)
+                else:
+                    self.ep_waits.add(self._pending[0].dp_sync, record)
             self._pending.popleft()
+        if self.ep_waits is not None:
+            records = self.ep_waits.take_finished()
         return records
 
 
