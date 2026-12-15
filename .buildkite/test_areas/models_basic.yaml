@@ -591,6 +591,7 @@ steps:
     - >-
       pytest -v -s
       tests/models/qwen4_exp/test_hc_ops.py
+      tests/models/qwen4_exp/test_mtp_weight_filter.py
       tests/models/qwen4_exp/test_qsa_prepare.py
       tests/models/qwen4_exp/test_qsa_reference.py
     - pytest -v -s tests/models/qwen4_exp/test_ple.py
