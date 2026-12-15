@@ -91,7 +91,9 @@ def config_refusals(vllm_config) -> list[str]:
     ):
         reasons.append("needs FULL CUDA graphs for decode")
     opts = vllm_config.kernel_config.mono
-    top = min(L.TILE_M, opts.max_rows or MAX_ROWS)
+    from .stages.tpx import MAX_ROWS as TPX_MAX_ROWS
+
+    top = min(TPX_MAX_ROWS, opts.max_rows or MAX_ROWS)
     if any(not 1 <= s <= top for s in opts.tp_experts):
         reasons.append(f"tp_experts widths must be in 1 .. {top}")
     return reasons

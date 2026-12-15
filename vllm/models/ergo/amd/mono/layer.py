@@ -291,7 +291,7 @@ def build_layer(key: LayerBuild):
     L.need(F.N0 + F.heads(tp) < BLOCKS, "no CTA past the heads")
     tpx = key.tpx
     if tpx:
-        L.need(s <= L.TILE_M, f"TPX takes <= {L.TILE_M} rows")
+        L.need(s <= TX.MAX_ROWS, f"TPX takes <= {TX.MAX_ROWS} rows")
     nexp = L.EXPERTS if tpx else local  # route flag entries
     nslot = TX.slots_max(s) if tpx else local  # union slots
     ylocal = TX.slots_cta(s, tp) if tpx else local  # a CTA's down slots
