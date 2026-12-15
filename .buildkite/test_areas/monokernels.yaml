@@ -258,13 +258,19 @@ steps:
   source_file_dependencies:
   - docker/Dockerfile.rocm_base
   - vllm/models/ergo/amd/
+  - vllm/models/ergo/configs.py
   - vllm/models/ergo/online_quant.py
   - vllm/model_executor/layers/quantization/utils/mxfp8_utils.py
+  - vllm/model_executor/layers/attention/attention.py
   - vllm/config/kernel.py
   - tests/models/common/specialized_decode/reference.py
   - tests/models/ergo/test_amd_mono.py
+  - tests/models/test_ergo_mono_decode.py
   commands:
   - pytest -v -s tests/models/ergo/test_amd_mono.py
+  # when the launch serves a step, the dispatch, the remaining refusals and
+  # compile-only builds (host side)
+  - pytest -v -s tests/models/test_ergo_mono_decode.py
 
 - label: ":amd: (MI355) MiniMax M3 MonoKernel"
   key: minimax-m3-monokernel-mi355

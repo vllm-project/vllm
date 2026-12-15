@@ -1,0 +1,497 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""When the Ergo mono decode (`--monokernel` on ROCm) runs, and on what.
+
+It runs only the steps it was built for: decode and verify steps of at most
+`KernelConfig.mono.max_rows` rows (DSpark k = 6 verifies 7 rows a sequence),
+inside a FULL CUDA-graph capture, never a PIECEWISE one, which is replayed for
+mixed batches. Every other step runs the stock model. A deployment it cannot
+serve is refused at startup with every reason, and the launch inserts the next
+layer's KV only into a cache laid out as it addresses it.
+
+The host-side parts run on CPU; the build checks need FlyDSL (compile only).
+"""
+
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from vllm.config import CUDAGraphMode
+from vllm.config.kernel import KernelConfig, MonokernelConfig
+from vllm.models.ergo.amd.mono import layout as L
+from vllm.models.ergo.amd.mono import runtime
+
+K = 6  # DSpark draft tokens: a verify step is K + 1 rows a sequence
+
+
+# ---------------------------------------------------------------- dispatch
+
+
+@pytest.fixture
+def step(monkeypatch):
+    """`ErgoMono.serves` for a step of `rows` rows in forward context `mode`
+    (None: no forward context), with the launches built for `max_rows`."""
+
+    def serves(rows, mode=CUDAGraphMode.FULL, max_rows=None):
+        ctx = SimpleNamespace(cudagraph_runtime_mode=mode)
+        monkeypatch.setattr(runtime, "is_forward_context_available", lambda: bool(mode))
+        monkeypatch.setattr(runtime, "get_forward_context", lambda: ctx)
+        # the widths `ErgoMono` builds (`config_refusals` caps max_rows)
+        widths = range(1, (max_rows or runtime.MAX_ROWS) + 1)
+        mono = SimpleNamespace(keys=dict.fromkeys(widths))
+        return runtime.ErgoMono.serves(mono, rows)
+
+    return serves
+
+
+@pytest.mark.parametrize("seqs", [1, 2])
+def test_verify_steps_of_one_and_two_sequences_run_mono(step, seqs):
+    assert step(seqs * (K + 1))
+
+
+def test_decode_steps_run_mono_up_to_max_rows(step):
+    assert all(step(rows) for rows in range(1, runtime.MAX_ROWS + 1))
+    assert not step(runtime.MAX_ROWS + 1)
+    assert not step(3 * (K + 1))  # 21 rows: the stock model
+
+
+def test_max_rows_sets_the_widest_step(step):
+    assert step(8, max_rows=8) and not step(9, max_rows=8)
+    assert step(21, max_rows=21) and not step(22, max_rows=21)
+    assert step(L.MAX_TOKENS, max_rows=L.MAX_TOKENS)
+
+
+@pytest.mark.parametrize("mode", [None, CUDAGraphMode.NONE, CUDAGraphMode.PIECEWISE])
+def test_only_full_graph_captures_run_mono(step, mode):
+    """Replays never call the model; a PIECEWISE graph is replayed for mixed
+    batches and an eager step may be a prefill, so neither records it."""
+    assert not step(K + 1, mode)
+
+
+def test_max_rows_must_be_positive():
+    assert KernelConfig().mono.max_rows is None
+    assert KernelConfig(mono={"max_rows": 14}).mono.max_rows == 14
+    with pytest.raises(ValueError):
+        MonokernelConfig(max_rows=0)
+
+
+class _Backbone:
+    def __init__(self, mono):
+        self.mono = mono
+        self.calls = []
+
+    def __call__(self, *args):
+        self.calls.append(args)
+        return "stock"
+
+
+class _Mono:
+    def __init__(self, serves: bool):
+        self._serves = serves
+        self.calls = []
+
+    def serves(self, rows):
+        return self._serves
+
+    def forward(self, *args):
+        self.calls.append(args)
+        return "mono"
+
+
+@pytest.mark.parametrize("mono", [None, _Mono(False), _Mono(True)])
+def test_forward_takes_mono_only_on_the_steps_it_serves(mono):
+    from vllm.models.ergo.amd.model import ErgoForCausalLM
+
+    model = SimpleNamespace(model=_Backbone(mono))
+    ids, pos = torch.zeros(7, dtype=torch.long), torch.arange(7)
+    out = ErgoForCausalLM.forward(model, ids, pos)
+    served = mono is not None and mono._serves
+    assert out == ("mono" if served else "stock")
+    assert len(model.model.calls) == (not served)
+    if served:
+        assert mono.calls == [(ids, pos, None)]
+
+
+def test_monokernel_picks_the_mono_model_state():
+    from vllm.models.ergo.amd.model import ErgoForCausalLM
+    from vllm.v1.worker.gpu.model_states.default import DefaultModelState
+
+    pick = ErgoForCausalLM.get_model_state_cls
+    assert pick(SimpleNamespace(use_mono=True)) is runtime.ErgoMonoModelState
+    assert pick(SimpleNamespace(use_mono=False)) is DefaultModelState
+
+
+# ---------------------------------------------------------------- refusals
+# `tests/models/ergo/test_amd_mono.py` checks the refusals on real VllmConfigs
+# (TP, EP, shapes, eager, max_rows, tp_experts, DBO, the watchdog); these are
+# the rest, on a stand-in config.
+
+
+def _config(**over):
+    """The recipe's configuration (TP8 + EP8, FULL decode graphs)."""
+    shapes = dict(zip(L.SHAPE_NAMES, L.SHAPES))
+    par = dict(
+        tensor_parallel_size=8, enable_expert_parallel=True, pipeline_parallel_size=1,
+        data_parallel_size=1, enable_eplb=False, use_sequence_parallel_moe=False,
+        use_ubatching=False,
+    )  # fmt: skip
+    for k in list(over):
+        if k in par:
+            par[k] = over.pop(k)
+        elif k in shapes:
+            shapes[k] = over.pop(k)
+    mode = over.pop("cudagraph_mode", CUDAGraphMode.FULL_AND_PIECEWISE)
+    timeout = over.pop("watchdog_timeout", 600.0)
+    mono = MonokernelConfig(**over)
+    return SimpleNamespace(
+        parallel_config=SimpleNamespace(**par),
+        model_config=SimpleNamespace(hf_config=SimpleNamespace(**shapes)),
+        compilation_config=SimpleNamespace(cudagraph_mode=mode),
+        kernel_config=SimpleNamespace(mono=mono),
+        watchdog_config=SimpleNamespace(timeout=timeout),
+    )
+
+
+@pytest.fixture
+def refusals(monkeypatch):
+    from vllm.platforms import current_platform
+
+    monkeypatch.setattr(current_platform, "is_rocm", lambda: True)
+    # the GPU and FlyDSL checks: test_amd_mono.py runs on the device
+    monkeypatch.setattr(runtime, "_device_refusals", lambda: [])
+    return lambda **over: runtime.config_refusals(_config(**over))
+
+
+@pytest.mark.parametrize(
+    "over",
+    [
+        {},
+        {"tensor_parallel_size": 4},
+        {"cudagraph_mode": CUDAGraphMode.FULL_DECODE_ONLY},
+        {"tp_experts": [7, 14]},
+        {"max_rows": 8, "tp_experts": [7]},
+    ],
+)
+def test_the_recipe_is_served(refusals, over):
+    assert refusals(**over) == []
+
+
+@pytest.mark.parametrize(
+    "over, reason",
+    [
+        ({"pipeline_parallel_size": 2}, "no pipeline or data parallelism"),
+        ({"data_parallel_size": 2}, "no pipeline or data parallelism"),
+        ({"enable_eplb": True}, "no EPLB"),
+        ({"use_sequence_parallel_moe": True}, "no EPLB or sequence-parallel"),
+        # a PIECEWISE decode graph is replayed for mixed batches
+        ({"cudagraph_mode": CUDAGraphMode.PIECEWISE}, "needs FULL CUDA graphs"),
+        ({"tp_experts": [0]}, "mono.tp_experts [0] outside 1 .. 15"),
+    ],
+)
+def test_unservable_deployments_are_refused(refusals, over, reason):
+    got = refusals(**over)
+    assert len(got) == 1 and reason in got[0], got
+
+
+def test_every_reason_is_reported(refusals, monkeypatch):
+    from vllm.platforms import current_platform
+
+    monkeypatch.setattr(current_platform, "is_rocm", lambda: False)
+    got = refusals(
+        pipeline_parallel_size=2,
+        enable_eplb=True,
+        cudagraph_mode=CUDAGraphMode.PIECEWISE,
+    )
+    assert got == [
+        "needs ROCm",
+        "no pipeline or data parallelism",
+        "no EPLB or sequence-parallel MoE",
+        "needs FULL CUDA graphs for decode",
+    ], got
+
+
+# ---------------------------------------------------------------- KV insert
+
+
+SLOTS = torch.zeros(4, dtype=torch.int64)
+
+
+@pytest.fixture
+def kv_target(monkeypatch):
+    """`_kv_target` of an attention layer whose cache and slot mapping are
+    `cache` / `slots`, for a launch built for KV blocks of 64."""
+    from vllm.model_executor.layers.attention import attention
+
+    def target(cache, kvh=1, slots=SLOTS):
+        layer = SimpleNamespace(head_size=L.HEAD_DIM, _k_scale="k", _v_scale="v")
+        monkeypatch.setattr(
+            attention, "get_attention_context", lambda name: (None, layer, cache, slots)
+        )
+        return runtime._kv_target(SimpleNamespace(layer_name="l"), kvh, 64)
+
+    return target
+
+
+def _cache(blocks=4, kvh=1, block=64, d=2 * L.HEAD_DIM, dtype=torch.bfloat16):
+    return torch.zeros(blocks, kvh, block, d, dtype=dtype)
+
+
+def test_kv_insert_follows_the_cache_dtype(kv_target):
+    """bf16 caches (the sliding-window layers) take mode 1, fp8 ones mode 2
+    with the layer's scales."""
+    cache = _cache()
+    assert kv_target(cache)[:2] == (1, cache)
+    got = kv_target(_cache(dtype=torch.uint8))
+    assert got[0] == 2 and got[3:] == ("k", "v")
+
+
+def test_one_kv_head_takes_any_block_size(kv_target):
+    """TP8 holds one KV head: a slot's row is `slot * 2 D` whatever the block
+    size (the sliding-window layers may get their own)."""
+    assert kv_target(_cache(block=128))[0] == 1
+    assert kv_target(_cache(kvh=2, block=128), kvh=2) == (0,)
+    assert kv_target(_cache(kvh=2), kvh=2)[0] == 1
+
+
+@pytest.mark.parametrize(
+    "cache, slots",
+    [
+        (_cache(kvh=2), SLOTS),  # another head count
+        (_cache(d=L.HEAD_DIM), SLOTS),  # k and v apart
+        (_cache().transpose(1, 2), SLOTS),
+        (_cache()[0], SLOTS),
+        (_cache(), None),  # no slot mapping (profiling)
+    ],
+)
+def test_other_caches_are_left_to_the_attention(kv_target, cache, slots):
+    assert kv_target(cache, slots=slots) == (0,)
+
+
+def test_kv_insert_can_be_turned_off(kv_target, monkeypatch):
+    monkeypatch.setenv("VLLM_ERGO_MONO_KV", "0")
+    assert kv_target(_cache()) == (0,)
+
+
+class _Attention:
+    layer_name = "model.layers.2.attention.attn"
+    kv_sharing_target_layer_name = None
+
+    def __init__(self, fail=False):
+        self.fail = fail
+        self.seen = None
+
+    def __call__(self, q, k, v):
+        self.seen = self.kv_sharing_target_layer_name
+        if self.fail:
+            raise RuntimeError
+        return q
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_attention_on_inserted_kv_skips_the_cache_update(fail):
+    """The launch inserted k / v: the attention runs as a layer sharing its
+    own cache (no update), and is a normal layer again afterwards."""
+    attn = _Attention(fail)
+    try:
+        runtime._attend_cached(attn, "q", "k", "v")
+    except RuntimeError:
+        assert fail
+    assert attn.seen == attn.layer_name
+    assert attn.kv_sharing_target_layer_name is None
+
+
+# ---------------------------------------------------------------- weights
+
+
+def _weights(rank=0, tp=8, **over):
+    """One MoE layer's weights as the recipe loads them (meta tensors)."""
+    from vllm.models.ergo.amd.moe import ErgoAiterMxfp4Experts, ErgoMoE
+
+    meta = dict(device="meta")
+    local = L.local(tp)
+    expert_map = [-1] * L.EXPERTS
+    expert_map[rank * local : (rank + 1) * local] = range(local)
+    t = lambda *shape, dtype=torch.bfloat16: torch.empty(*shape, dtype=dtype, **meta)  # noqa: E731
+    experts = ErgoAiterMxfp4Experts.__new__(ErgoAiterMxfp4Experts)
+    experts.quant_config = SimpleNamespace(w1_scale=t(1), w2_scale=t(1))
+    routed = SimpleNamespace(
+        _expert_map=torch.tensor(over.pop("expert_map", expert_map)),
+        quant_method=SimpleNamespace(
+            moe_kernel=SimpleNamespace(fused_experts=over.pop("experts", experts))
+        ),
+        w13_weight=over.pop("w13", t(local * L.w1_expert_bytes(), dtype=torch.uint8)),
+        w2_weight=t(1),
+        expert_output_norm_scale=t(1),
+    )
+    moe = ErgoMoE.__new__(ErgoMoE)
+    torch.nn.Module.__init__(moe)
+    moe.experts = SimpleNamespace(routed_experts=routed)
+    moe.gate = SimpleNamespace(weight=t(1))
+    moe.router_bias = t(1)
+    moe.shared_up_proj = SimpleNamespace(weight=over.pop("w_su", t(1)))
+    moe.shared_down_proj = SimpleNamespace(weight=t(1))
+    moe.shared_expert_output_norm = SimpleNamespace(scale=t(1))
+    norm = SimpleNamespace(weight=t(1))
+    res = SimpleNamespace(branch_coefficient=t(1), residual_coefficient=t(1))
+    layer = SimpleNamespace(
+        feed_forward=moe,
+        attention=SimpleNamespace(wo=SimpleNamespace(weight=over.pop("w_o", t(1)))),
+        post_attention_norm=norm, post_attention_residual=res, ffn_norm=norm,
+        post_ffn_norm=norm, post_ffn_residual=res,
+    )  # fmt: skip
+    assert not over
+    return SimpleNamespace(layers=[layer], norm=norm)
+
+
+@pytest.fixture
+def weight_refusals(monkeypatch):
+    def run(rank=0, tp=8, mx=(False, False), **over):
+        monkeypatch.setattr(
+            runtime, "get_tp_group", lambda: SimpleNamespace(rank_in_group=rank)
+        )
+        return runtime._weight_refusals(_weights(rank, tp, **over), tp, mx)
+
+    return run
+
+
+@pytest.mark.parametrize("rank, tp", [(0, 8), (5, 8), (3, 4)])
+def test_the_recipes_weights_are_taken(weight_refusals, rank, tp):
+    assert weight_refusals(rank, tp) == []
+
+
+def test_mxfp8_shared_expert_weights_are_taken(weight_refusals):
+    fp8 = torch.empty(1, dtype=torch.float8_e4m3fn, device="meta")
+    assert weight_refusals(mx=(True, False), w_su=fp8) == []
+    assert "must be bf16" in weight_refusals(w_su=fp8)[0]
+
+
+@pytest.mark.parametrize(
+    "over, reason",
+    [
+        ({"expert_map": list(range(L.EXPERTS))}, "not contiguous by rank"),
+        ({"expert_map": [-1] * 32 + list(range(32)) + [-1] * 192}, "not contiguous"),
+        # another backend's experts (Triton's take the same weight attributes)
+        (
+            {
+                "experts": SimpleNamespace(
+                    quant_config=SimpleNamespace(w1_scale=None, w2_scale=None)
+                )
+            },
+            "not AITER's MXFP4 experts",
+        ),
+        ({"w13": torch.empty(7, dtype=torch.uint8, device="meta")}, "MXFP4 experts"),
+        (
+            {"w_o": torch.empty(1, dtype=torch.float8_e4m3fn, device="meta")},
+            "wo and the shared expert must be bf16",
+        ),
+    ],
+)
+def test_weights_the_launch_cannot_read_are_refused(weight_refusals, over, reason):
+    got = weight_refusals(**over)
+    assert len(got) == 1 and reason in got[0], got
+
+
+# ---------------------------------------------------------------- the build
+
+
+def test_layout_matches_the_checkpoint_split():
+    assert (L.core(8), L.local(8), L.si(8), L.kvh(8)) == (1024, 32, 1024, 1)
+    assert (L.core(4), L.local(4), L.si(4), L.kvh(4)) == (2048, 64, 2048, 2)
+    assert L.qkv_rows(8) == (8 + 2) * L.HEAD_DIM
+
+
+def test_expert_addressing_matches_aiters_shuffle():
+    """`layout.fp4_tile_dword` / `scale_dword` / `scale_byte` address the
+    bytes AITER's `shuffle_weight_a16w4` / `shuffle_scale_a16w4` (the layout
+    of vLLM's AITER MXFP4 experts) put each weight and scale at."""
+    shuffle = pytest.importorskip("aiter.ops.shuffle")
+    g = torch.Generator().manual_seed(0)
+    e, n, k = 2, 64, 512  # rows a multiple of 32, K of 256
+    w = torch.randint(0, 256, (e, n, k // 2), generator=g, dtype=torch.uint8)
+    s = torch.randint(0, 256, (e * n, k // 32), generator=g, dtype=torch.uint8)
+    ws = shuffle.shuffle_weight_a16w4(w.view(torch.float4_e2m1fn_x2), 16, False)
+    ss = shuffle.shuffle_scale_a16w4(s.view(torch.float8_e8m0fnu), e, False)
+    ws, ss = ws.view(torch.uint8).reshape(e, -1), ss.view(torch.uint8).reshape(-1)
+    for x in range(e):
+        dw = ws[x].view(torch.int32)
+        for rg in range(n // 16):
+            for st in range(k // 128):
+                for lane in range(64):
+                    gq, r = divmod(lane, 16)
+                    row, col = rg * 16 + r, (st * 128 + 32 * gq) // 2
+                    at = L.fp4_tile_dword(rg, k, st, lane)
+                    got = dw[at : at + 4].view(torch.uint8)
+                    assert torch.equal(got, w[x, row, col : col + 16])
+                    word = int(
+                        ss.view(torch.int32)[L.scale_dword(x, n, k, rg, st, lane)]
+                    )
+                    byte = (word >> (8 * L.scale_byte(rg, st))) & 0xFF
+                    assert byte == int(s[x * n + row, st * 4 + gq])
+
+
+@pytest.mark.parametrize("tp", [4, 8])
+def test_scratch_and_peer_regions_do_not_overlap(tp):
+    pytest.importorskip("flydsl")
+    from vllm.models.ergo.amd.mono.common import guard
+    from vllm.models.ergo.amd.mono.layer import (
+        peer_buffer_bytes,
+        peer_layout,
+        scratch_bytes,
+        scratch_layout,
+    )
+
+    for lay, start in [(scratch_layout(s, tp), 0) for s in range(1, 33)] + [
+        (peer_layout(tp), guard.FLAG_BYTES)
+    ]:
+        spans = sorted(lay.values())
+        assert spans[0][0] >= start
+        assert all(o % 8 == 0 for o, _ in spans)
+        assert all(a + n <= b for (a, n), (b, _) in zip(spans, spans[1:])), spans
+    assert peer_buffer_bytes(tp) >= guard.FLAG_BYTES + 2 * (
+        scratch_bytes(peer_layout(tp)) - guard.FLAG_BYTES
+    )
+
+
+@pytest.mark.parametrize(
+    "over, what",
+    [
+        ({"tokens": 0}, "rows"),
+        ({"tokens": L.MAX_TOKENS + 1}, "rows"),
+        ({"tp": 2}, "tp 2"),
+        ({"tokens": 16, "tpx": True}, "TPX takes"),
+    ],
+)
+def test_unbuildable_launches_are_refused(over, what):
+    pytest.importorskip("flydsl")
+    from vllm.models.ergo.amd.mono.layer import LayerBuild, build_layer
+
+    with pytest.raises(ValueError, match=what):
+        build_layer(LayerBuild(**{"tokens": 7, **over}))
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        dict(tokens=1),
+        dict(tokens=7),
+        dict(tokens=14),
+        dict(tokens=16),
+        dict(tokens=7, tpx=True),
+        dict(tokens=14, tpx=True),
+        dict(tokens=7, shared_up_mxfp8=True, shared_down_mxfp8=True),
+        dict(tokens=7, wo_packed=True, wqkv_packed=True),
+        dict(tokens=7, tp=4),
+    ],
+)
+def test_launch_compiles(key):
+    """The builds the recipe and its options take compile for gfx950 (no
+    launch: the GPU tests run them)."""
+    flyc = pytest.importorskip("flydsl.compiler")
+    from vllm.models.ergo.amd.mono.common.arch import ARCH
+    from vllm.models.ergo.amd.mono.layer import ABI, LayerBuild, build_layer
+
+    if ARCH != "gfx950":
+        pytest.skip("builds for gfx950 (VLLM_ERGO_MONO_ARCH=gfx950 without one)")
+    launch = build_layer(LayerBuild(**{"kv_block_size": 64, "eps": 1e-12, **key}))
+    flyc.compile(launch, *[0] * len(ABI), compile_only=True)
