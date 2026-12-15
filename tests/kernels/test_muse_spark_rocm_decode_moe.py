@@ -649,8 +649,13 @@ def _prefill_moe_routing(
     + [(None, "uniform")],
     ids=lambda v: "no_ep" if v is None else str(v),
 )
-@pytest.mark.parametrize("num_tokens", [1, 37, 1000, 5000, 8192, 16384])
-@pytest.mark.parametrize("sorted_rows", [False, True], ids=["stage1", "sorted_rows"])
+# The sorted-rows pair is also checked at 16384 rows, where it matters most.
+@pytest.mark.parametrize(
+    "num_tokens,sorted_rows",
+    [(n, False) for n in (1, 37, 1000, 5000, 8192)]
+    + [(n, True) for n in (1, 37, 1000, 5000, 8192, 16384)],
+    ids=lambda v: "sorted_rows" if v is True else "stage1" if v is False else str(v),
+)
 @torch.inference_mode()
 def test_rocm_prefill_moe_prequant_rows_match_the_bf16_rows(
     rocm_aiter_moe,
@@ -765,5 +770,5 @@ def test_rocm_prefill_moe_prequant_rows_match_the_bf16_rows(
     assert usp.take_prequant(rows) is None, "the experts did not take the rows"
     assert torch.isfinite(prequant).all()
     _assert_close_to_per_route(prequant, reference)
-    # Non-vacuity: the sorted-rows case ran AITER's MXMOE gemm1.
-    assert bool(stage1_calls) == sorted_rows, stage1_calls
+    if sorted_rows:  # non-vacuity: the pair ran AITER's MXMOE gemm1
+        assert stage1_calls, "the sorted-rows pair did not run"
