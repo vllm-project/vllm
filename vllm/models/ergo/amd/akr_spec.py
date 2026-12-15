@@ -959,7 +959,9 @@ def warm_up_drafter(spec) -> None:
     """Compile the draft-attention variants for the allocated caches and build
     the context store's pointer table, before the draft graphs are captured."""
     model = getattr(spec, "model", None)
-    if model is None or not ROUTES.routes():
+    # Only the drafter bind_drafter accepted (an Ergo target); other DSpark
+    # targets (e.g. DeepSeek-V4.1) have nothing bound here.
+    if model is None or _SPECULATOR is not spec or not ROUTES.routes():
         return
     layers = [layer.self_attn for layer in model.model.layers]
     bound = [a for a in layers if getattr(a, "akr_draft_attention", None)]
