@@ -126,10 +126,10 @@ class BlockCausalScheduler(Scheduler):
         self.layouts.pop(request.request_id, None)
         return super()._free_request(request, *args, **kwargs)
 
-    def _reserve_prefill_lookahead(
+    def _clip_prefill_chunk_end(
         self, request: Request, num_computed_tokens: int, num_new_tokens: int
     ) -> int:
-        num_new_tokens = super()._reserve_prefill_lookahead(
+        num_new_tokens = super()._clip_prefill_chunk_end(
             request, num_computed_tokens, num_new_tokens
         )
         layout = self.layouts.get(request.request_id)
