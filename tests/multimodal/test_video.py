@@ -572,9 +572,9 @@ def test_pynvvideocodec_failed_rebuild_retires_decoder_slot(
     class FakeDecoder:
         poisoned = False
 
-        def reconfigure_decoder(self, file_path: str):
+        def reconfigure_decoder(self, source: bytes):
             self.poisoned = True
-            events.append(("reconfigure", file_path))
+            events.append(("reconfigure", source))
             raise RuntimeError("reconfigure failed")
 
         def stop(self):
@@ -583,7 +583,7 @@ def test_pynvvideocodec_failed_rebuild_retires_decoder_slot(
     old_decoder = FakeDecoder()
     slot = PyNvVideoCodecDecoderSlot(FakeStream())
     slot.decoder = old_decoder
-    slot.source_path = "valid.mp4"
+    slot.source = b"valid.mp4"
     slot.max_width = 4096
     slot.max_height = 4096
 
@@ -592,10 +592,10 @@ def test_pynvvideocodec_failed_rebuild_retires_decoder_slot(
             RGB = "rgb"
 
         @staticmethod
-        def SimpleDecoder(file_path: str, **kwargs):
-            events.append(("construct", file_path))
+        def SimpleDecoder(source: bytes, **kwargs):
+            events.append(("construct", source))
             assert slot.decoder is None
-            assert slot.source_path is None
+            assert slot.source is None
             raise RuntimeError("construct failed")
 
     pool = _pynv_decoder_pool
@@ -615,7 +615,7 @@ def test_pynvvideocodec_failed_rebuild_retires_decoder_slot(
         ):
             assert borrowed is slot
             borrowed.get_decoder(
-                "unsupported-8k.mp4",
+                b"unsupported-8k.mp4",
                 FakeNvc,
                 device_index=0,
                 max_width=4096,
@@ -623,15 +623,15 @@ def test_pynvvideocodec_failed_rebuild_retires_decoder_slot(
             )
 
         assert events == [
-            ("reconfigure", "unsupported-8k.mp4"),
+            ("reconfigure", b"unsupported-8k.mp4"),
             ("synchronize", "cuda-stream"),
             ("stop", "valid.mp4"),
-            ("construct", "unsupported-8k.mp4"),
+            ("construct", b"unsupported-8k.mp4"),
             ("synchronize", "cuda-stream"),
         ]
         assert old_decoder.poisoned
         assert slot.decoder is None
-        assert slot.source_path is None
+        assert slot.source is None
         assert pool.slots == []
         assert pool.active == 0
 
@@ -710,7 +710,7 @@ def test_pynvvideocodec_rejects_unsupported_decoder_caps():
 
     class FakeNvc:
         @staticmethod
-        def CreateDemuxer(file_path):
+        def CreateDemuxer(read):
             return FakeDemuxer()
 
         @staticmethod
@@ -735,7 +735,7 @@ def test_pynvvideocodec_rejects_unsupported_decoder_caps():
         match=r"^Invalid or unsupported video file\.$",
     ):
         PyNvVideoCodecVideoBackendMixin._validate_decoder_caps(
-            "unsupported-8k.mp4", FakeNvc
+            b"unsupported-8k.mp4", FakeNvc
         )
 
 
@@ -758,7 +758,7 @@ def test_pynvvideocodec_uses_bounded_orientation_envelope_by_default():
 
     class FakeNvc:
         @staticmethod
-        def CreateDemuxer(file_path):
+        def CreateDemuxer(read):
             return FakeDemuxer()
 
         @staticmethod
@@ -773,7 +773,7 @@ def test_pynvvideocodec_uses_bounded_orientation_envelope_by_default():
             }
 
     assert PyNvVideoCodecVideoBackendMixin._validate_decoder_caps(
-        "valid.mp4", FakeNvc
+        b"valid.mp4", FakeNvc
     ) == (1920, 1920)
 
 
@@ -796,7 +796,7 @@ def test_pynvvideocodec_default_orientation_envelope_respects_decoder_caps():
 
     class FakeNvc:
         @staticmethod
-        def CreateDemuxer(file_path):
+        def CreateDemuxer(read):
             return FakeDemuxer()
 
         @staticmethod
@@ -811,7 +811,7 @@ def test_pynvvideocodec_default_orientation_envelope_respects_decoder_caps():
             }
 
     assert PyNvVideoCodecVideoBackendMixin._validate_decoder_caps(
-        "valid.mp4", FakeNvc
+        b"valid.mp4", FakeNvc
     ) == (4096, 2160)
 
 
@@ -834,7 +834,7 @@ def test_pynvvideocodec_validates_configured_decoder_bounds():
 
     class FakeNvc:
         @staticmethod
-        def CreateDemuxer(file_path):
+        def CreateDemuxer(read):
             return FakeDemuxer()
 
         @staticmethod
@@ -849,7 +849,7 @@ def test_pynvvideocodec_validates_configured_decoder_bounds():
             }
 
     assert PyNvVideoCodecVideoBackendMixin._validate_decoder_caps(
-        "valid.mp4",
+        b"valid.mp4",
         FakeNvc,
         max_width=3840,
         max_height=2160,
@@ -860,14 +860,14 @@ def test_pynvvideocodec_validates_configured_decoder_bounds():
         match=r"^Invalid or unsupported video file\.$",
     ):
         PyNvVideoCodecVideoBackendMixin._validate_decoder_caps(
-            "valid.mp4",
+            b"valid.mp4",
             FakeNvc,
             max_width=1280,
             max_height=720,
         )
 
     assert PyNvVideoCodecVideoBackendMixin._validate_decoder_caps(
-        "valid.mp4",
+        b"valid.mp4",
         FakeNvc,
         max_width=16384,
         max_height=16384,
@@ -893,7 +893,7 @@ def test_pynvvideocodec_clamps_configured_bounds_per_codec():
 
     class FakeNvc:
         @staticmethod
-        def CreateDemuxer(file_path):
+        def CreateDemuxer(read):
             return FakeDemuxer()
 
         @staticmethod
@@ -908,7 +908,7 @@ def test_pynvvideocodec_clamps_configured_bounds_per_codec():
             }
 
     assert PyNvVideoCodecVideoBackendMixin._validate_decoder_caps(
-        "h264.mp4",
+        b"h264.mp4",
         FakeNvc,
         max_width=7680,
         max_height=4320,
@@ -939,8 +939,10 @@ def test_pynvvideocodec_caches_decoder_caps_per_stream_format():
 
     class FakeNvc:
         @staticmethod
-        def CreateDemuxer(file_path):
-            return FakeDemuxer("hevc" if "hevc" in file_path else "h264")
+        def CreateDemuxer(read):
+            buffer = bytearray(16)
+            source = buffer[: read(buffer)]
+            return FakeDemuxer("hevc" if b"hevc" in source else "h264")
 
         @staticmethod
         def GetDecoderCaps(device_index, codec, chroma_format, bit_depth):
@@ -954,9 +956,9 @@ def test_pynvvideocodec_caches_decoder_caps_per_stream_format():
                 "mb_num_max": 262144,
             }
 
-    for path in ("a.mp4", "b.mp4", "c-hevc.mp4", "d-hevc.mp4"):
+    for source in (b"a.mp4", b"b.mp4", b"c-hevc.mp4", b"d-hevc.mp4"):
         assert PyNvVideoCodecVideoBackendMixin._validate_decoder_caps(
-            path, FakeNvc
+            source, FakeNvc
         ) == (1280, 1280)
     assert calls == ["h264", "hevc"]
     cache_size = _get_decoder_caps.cache_info().maxsize
@@ -1115,11 +1117,11 @@ def test_pynvvideocodec_decoder_slot_retains_simple_decoder():
         cuda_stream = "cuda-stream"
 
     class FakeDecoder:
-        def __init__(self, file_path: str, **kwargs):
+        def __init__(self, source: bytes, **kwargs):
             events.append(
                 (
                     "create",
-                    file_path,
+                    source,
                     kwargs["gpu_id"],
                     kwargs["cuda_stream"],
                     kwargs["decoder_cache_size"],
@@ -1128,8 +1130,8 @@ def test_pynvvideocodec_decoder_slot_retains_simple_decoder():
                 )
             )
 
-        def reconfigure_decoder(self, file_path: str):
-            events.append(("reconfigure", file_path))
+        def reconfigure_decoder(self, source: bytes):
+            events.append(("reconfigure", source))
 
     class FakeNvc:
         class OutputColorType:
@@ -1140,7 +1142,7 @@ def test_pynvvideocodec_decoder_slot_retains_simple_decoder():
     slot = PyNvVideoCodecDecoderSlot(FakeStream())
 
     decoder = slot.get_decoder(
-        "first.mp4",
+        b"first.mp4",
         FakeNvc,
         device_index=7,
         max_width=4096,
@@ -1148,7 +1150,7 @@ def test_pynvvideocodec_decoder_slot_retains_simple_decoder():
     )
     assert (
         slot.get_decoder(
-            "first.mp4",
+            b"first.mp4",
             FakeNvc,
             device_index=7,
             max_width=4096,
@@ -1158,7 +1160,7 @@ def test_pynvvideocodec_decoder_slot_retains_simple_decoder():
     )
     assert (
         slot.get_decoder(
-            "second.mp4",
+            b"second.mp4",
             FakeNvc,
             device_index=7,
             max_width=4096,
@@ -1170,16 +1172,16 @@ def test_pynvvideocodec_decoder_slot_retains_simple_decoder():
     assert events == [
         (
             "create",
-            "first.mp4",
+            b"first.mp4",
             7,
             "cuda-stream",
             PYNVVIDEOCODEC_DECODER_CACHE_SIZE,
             4096,
             4096,
         ),
-        ("reconfigure", "second.mp4"),
+        ("reconfigure", b"second.mp4"),
     ]
-    assert slot.source_path == "second.mp4"
+    assert slot.source == b"second.mp4"
 
 
 def test_pynvvideocodec_decoder_slot_rebuilds_for_larger_bounds():
@@ -1353,6 +1355,24 @@ def test_pynvvideocodec_chunked_decode_preserves_frame_order():
     assert metadata["frames_indices"] == list(range(65))
     mean_green = frames[..., 1].reshape(65, -1).mean(axis=1)
     np.testing.assert_allclose(mean_green, np.arange(65), atol=5)
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA")
+def test_pynvvideocodec_reconfigures_retained_decoder_from_bytes():
+    """A retained decoder decodes the next in-memory video without a rebuild."""
+    with _fresh_decoder_pool() as pool:
+        loader = VIDEO_LOADER_REGISTRY.load(PYNVVIDEOCODEC_VIDEO_BACKEND)
+        decoders = []
+        for num_frames, width in ((6, 96), (4, 64)):
+            video = create_long_gop_video(num_frames=num_frames, width=width)
+            frames, _ = loader.load_bytes(video, num_frames=-1, hw_decoders=1)
+
+            assert frames.shape == (num_frames, 64, width, 3)
+            mean_green = frames[..., 1].reshape(num_frames, -1).mean(axis=1)
+            np.testing.assert_allclose(mean_green, np.arange(num_frames), atol=5)
+            decoders.append(pool.slots[0].decoder)
+
+    assert decoders[0] is decoders[1]
 
 
 # ============================================================================
