@@ -125,18 +125,22 @@ def test_amr_file_matches_in_memory_decode(tmp_path, header, frame_bytes, sample
     np.testing.assert_array_equal(audio, expected)
 
 
-@pytest.mark.parametrize("loader", [load_audio, load_audio_pyav, load_audio_torchcodec])
-@pytest.mark.parametrize("source_type", ["buffer", "file"])
-def test_audio_reference_script_rejected(tmp_path, monkeypatch, loader, source_type):
-    """A valid local WAV must not be readable through a concat script."""
+@pytest.fixture
+def audio_reference_script(tmp_path, monkeypatch) -> Path:
     monkeypatch.chdir(tmp_path)
     sf.write("private.wav", np.zeros(800, dtype=np.float32), 8000)
-    data = b"ffconcat version 1.0\nfile 'private.wav'\n"
+    path = tmp_path / "audio.wav"
+    path.write_bytes(b"ffconcat version 1.0\nfile 'private.wav'\n")
+    return path
+
+
+@pytest.mark.parametrize("loader", [load_audio, load_audio_pyav, load_audio_torchcodec])
+@pytest.mark.parametrize("source_type", ["buffer", "file"])
+def test_audio_reference_script_rejected(audio_reference_script, loader, source_type):
+    """A valid local WAV must not be readable through a concat script."""
+    source = audio_reference_script
     if source_type == "buffer":
-        source = BytesIO(data)
-    else:
-        source = tmp_path / "audio.wav"
-        source.write_bytes(data)
+        source = BytesIO(source.read_bytes())
     with pytest.raises(ValueError, match="playlists and stream descriptions"):
         loader(source, sr=None)
 
@@ -443,6 +447,24 @@ def test_ffmpeg_audio_stream_and_path_decode_identically(
     file_audio, file_rate = loader(path, sr=None)
     assert file_rate == buffer_rate
     np.testing.assert_array_equal(file_audio, buffer_audio)
+
+
+def test_pyav_audio_decoder_blocks_native_file_open(audio_reference_script):
+    av_log = audio_module.av.logging
+    previous_level = av_log.get_level()
+    try:
+        av_log.set_level(av_log.ERROR)
+        # Exercise the native decoder independently of the format check.
+        with (
+            patch.object(audio_module, "validate_media_source"),
+            av_log.Capture() as logs,
+            pytest.raises(ValueError),
+        ):
+            load_audio_pyav(audio_reference_script, sr=None)
+    finally:
+        av_log.set_level(previous_level)
+
+    assert any("Protocol 'file' not on whitelist" in msg for _, _, msg in logs)
 
 
 def test_pyav_audio_decoder_forbids_secondary_io(tmp_path):
