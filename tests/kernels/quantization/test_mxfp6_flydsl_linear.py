@@ -62,7 +62,9 @@ ACTIVATIONS = {
     "e4m3": kMxfp8Dynamic,
 }
 # (weight, activation) pairs the FlyDSL GEMM takes: at least one MXFP6 operand,
-# the MXFP6-activation or MXFP6-weight side of the matrix.
+# the MXFP6-activation or MXFP6-weight side of the matrix. This is the grid of
+# pairs vLLM may claim; aiter itself has no kernel for (e4m3, e3m2), which the
+# GPU test below skips through `mx_linear_supported`.
 PAIRS = [
     (w, a)
     for w in WEIGHTS
@@ -82,10 +84,10 @@ def fake_aiter(monkeypatch):
 
 @pytest.mark.cpu_test
 def test_registered_before_emulation_on_rocm():
-    for table, real, _ in (
-        (_POSSIBLE_MXFP4_KERNELS, AiterFlyDSLMxfp4LinearKernel, None),
-        (_POSSIBLE_MXFP6_KERNELS, AiterFlyDSLMxfp6LinearKernel, None),
-        (_POSSIBLE_MXFP8_KERNELS, AiterFlyDSLMxfp8Fp6LinearKernel, None),
+    for table, real in (
+        (_POSSIBLE_MXFP4_KERNELS, AiterFlyDSLMxfp4LinearKernel),
+        (_POSSIBLE_MXFP6_KERNELS, AiterFlyDSLMxfp6LinearKernel),
+        (_POSSIBLE_MXFP8_KERNELS, AiterFlyDSLMxfp8Fp6LinearKernel),
     ):
         kernels = table[PlatformEnum.ROCM]
         assert real in kernels

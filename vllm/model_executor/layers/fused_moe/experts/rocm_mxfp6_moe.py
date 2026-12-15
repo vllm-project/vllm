@@ -20,7 +20,6 @@ import functools
 import torch
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
-from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.activation import (
     ApplyMoEActivationConfig,
     MoEActivation,
@@ -67,9 +66,6 @@ def flydsl_mxfp6_moe_unavailable_reason() -> str | None:
             f"prepare_mxfp6_moe_packed_weights (ROCm/aiter PR 8942): {e}"
         )
     return None
-
-
-logger = init_logger(__name__)
 
 
 class RocmMxfp6Experts(TritonExperts):
@@ -208,12 +204,6 @@ class RocmMxfp6Experts(TritonExperts):
                 "The FlyDSL MXFP6 MoE needs bf16 activations, no expert map and "
                 "router weights applied on the output"
             )
-        logger.info_once(
-            "RocmMxfp6Experts: first call of aiter flydsl_mxfp6_moe (weights %s, "
-            "activations %s)",
-            self.w_fmt,
-            self.a_fmt,
-        )
         alpha, limit = self.swiglu
         if activation == MoEActivation.SILU:
             if limit > 0.0:
