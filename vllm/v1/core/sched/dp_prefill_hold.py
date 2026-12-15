@@ -58,9 +58,9 @@ class _RankRow(NamedTuple):
     period: float
     # Prefill tokens that finished step ran, full prefix hits excluded.
     done_tokens: float
-    # 1 if the rank has prefill to run (an in-flight prefill, or startable
-    # waiting requests, excluding full prefix hits unless capacity-blocked),
-    # else 0.
+    # 1 if the rank has prefill to run (an in-flight prefill, or one of its
+    # first `_MAX_QUEUE_SCAN` waiting requests can start), else 0. Full prefix
+    # hits alone don't count.
     work: float
     # Prefill tokens the rank would run next step if released; 0 with `work`
     # set means it has prefill but no room to run it.
@@ -560,9 +560,7 @@ class PrefillHold:
         ]
         num_running, num_waiting = sched.get_request_counts()
         decodes = float(max(0, len(sched.running) - len(chunks)))
-        waiting = self._startable_waiting()
-        first_waiting = next(waiting, None)
-        if not chunks and first_waiting is None:
+        if not chunks and next(self._startable_waiting(), None) is None:
             return _RankRow(done, period, done_tokens, 0.0, 0.0, decodes, 0.0)
 
         budget = self.policy.prefill_budget(decodes)
@@ -571,31 +569,23 @@ class PrefillHold:
 
         # Per-request prefill token cap for the next step (0 = uncapped).
         cap = sched._effective_long_prefill_threshold(num_running + num_waiting)
-        all_waiting = (
-            itertools.chain((first_waiting,), waiting)
-            if first_waiting is not None
-            else iter(())
-        )
         x = queued = 0
-        blocked = False
-        for remaining in self._prefill_queue(chunks, all_waiting):
+        work = 0.0
+        for remaining in self._prefill_queue(chunks):
+            work = 1.0
             if remaining is None:
-                blocked = True
                 break
             if x < budget:
                 step_cap = min(remaining, cap) if cap > 0 else remaining
                 x += min(step_cap, budget - x)
             queued += 1
-        work = 1.0 if queued > 0 or blocked else 0.0
         return _RankRow(
             done, period, done_tokens, work, float(x), decodes, float(queued)
         )
 
-    def _prefill_queue(
-        self, chunks: list["Request"], waiting: Iterator["Request"]
-    ) -> Iterator[int | None]:
+    def _prefill_queue(self, chunks: list["Request"]) -> Iterator[int | None]:
         """Yield queued requests' tokens left to prefill in admission order,
-        ending with `None` if a waiting request is stopped by slots or KV."""
+        then `None` if slots or KV blocks run out."""
         for req in sorted(chunks, key=lambda r: r.arrival_time):
             remaining = req.num_tokens - req.num_computed_tokens
             if remaining > 0:
@@ -612,7 +602,10 @@ class PrefillHold:
         # Sessions waiting for their next streaming input keep their slots.
         slots = sched.max_num_active_reqs - sched.num_waiting_for_streaming_input
         slots -= len(sched.running)
-        for req in waiting:
+        if slots <= 0:
+            yield None
+            return
+        for req in self._startable_waiting():
             slots -= 1
             if slots < 0:
                 yield None
