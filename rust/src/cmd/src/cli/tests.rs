@@ -3978,19 +3978,20 @@ fn serve_args_mm_processor_cache_numeric_defaults_match_python() {
 
 #[test]
 fn serve_args_mm_processor_cache_gb_zero_disables_cache() {
-    let args = parse_serve_flags(&[
-        "--mm-processor-cache-type",
-        "shm",
-        "--mm-processor-cache-gb",
-        "0",
-        "--data-parallel-size",
-        "2",
-    ])
-    .unwrap();
-
-    let (shm_config, python_args) = managed_mm_cache(&args);
-    assert!(shm_config.is_none());
-    assert!(!has_mm_cache_args(&python_args), "{python_args:?}");
+    for flags in [
+        &["--mm-processor-cache-gb", "0"][..],
+        &[
+            "--mm-processor-cache-type",
+            "shm",
+            "--mm-processor-cache-gb",
+            "0",
+        ],
+    ] {
+        let args = parse_serve_flags(flags).unwrap();
+        let (shm_config, python_args) = managed_mm_cache(&args);
+        assert!(shm_config.is_none());
+        assert!(!has_mm_cache_args(&python_args), "{python_args:?}");
+    }
 }
 
 #[test]
@@ -3998,6 +3999,20 @@ fn serve_args_reject_negative_mm_processor_cache_gb() {
     let error = parse_serve_flags(&["--mm-processor-cache-gb", "-1"]).unwrap_err();
 
     assert!(error.to_string().contains("unexpected argument '-1'"));
+}
+
+#[test]
+fn serve_args_reject_infinite_mm_shm_cache() {
+    let args = parse_serve_flags(&[
+        "--mm-processor-cache-type",
+        "shm",
+        "--mm-processor-cache-gb",
+        "inf",
+    ])
+    .unwrap();
+
+    let error = args.check_mm_shm_cache_support().unwrap_err();
+    assert!(error.contains("must be non-negative and finite"), "{error}");
 }
 
 #[test]
@@ -4099,6 +4114,25 @@ fn serve_args_mm_shm_cache_rejects_remote_only_engines() {
 }
 
 #[test]
+fn frontend_args_json_accepts_zero_mm_processor_cache_gb() {
+    Cli::try_parse_from([
+        "vllm-rs",
+        "frontend",
+        "--listen-fd",
+        "3",
+        "--input-listener-fd",
+        "4",
+        "--output-listener-fd",
+        "5",
+        "--args-json",
+        r#"{"model_tag":"Qwen/Qwen3-0.6B","mm_processor_cache_gb":0}"#,
+    ])
+    .unwrap()
+    .frontend_config()
+    .unwrap();
+}
+
+#[test]
 fn frontend_args_json_rejects_mm_processor_cache_type() {
     let error = Cli::try_parse_from([
         "vllm-rs",
@@ -4127,6 +4161,10 @@ fn frontend_args_json_validates_mm_processor_cache_options() {
         (r#""mm_processor_cache_gb":8"#, "--mm-processor-cache-gb"),
         (
             r#""mm_shm_cache_max_object_size_mb":64"#,
+            "--mm-shm-cache-max-object-size-mb",
+        ),
+        (
+            r#""mm_processor_cache_gb":0,"mm_shm_cache_max_object_size_mb":64"#,
             "--mm-shm-cache-max-object-size-mb",
         ),
     ] {
