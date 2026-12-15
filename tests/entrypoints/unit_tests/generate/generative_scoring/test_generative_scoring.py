@@ -70,6 +70,9 @@ class MockModelConfig:
     def get_diff_sampling_param(self):
         return self.diff_sampling_param or {}
 
+    def get_override_max_tokens(self):
+        return None
+
     def get_vocab_size(self):
         return self.vocab_size
 

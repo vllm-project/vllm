@@ -233,6 +233,19 @@ class TestGetMaxTokens:
         )
         assert result == 2048
 
+    def test_default_below_cap_when_request_unset(self):
+        """--default-max-tokens with a --override-generation-config cap: an
+        unset request gets the default, an explicit one may go up to the cap."""
+        kwargs = dict(
+            max_model_len=24000,
+            input_length=100,
+            default_sampling_params={"max_tokens": 1024},
+            override_max_tokens=8192,
+        )
+        assert get_max_tokens(max_tokens=None, **kwargs) == 1024
+        assert get_max_tokens(max_tokens=4096, **kwargs) == 4096
+        assert get_max_tokens(max_tokens=16000, **kwargs) == 8192
+
     def test_max_model_len_still_caps_output(self):
         """max_model_len - input_length is always the hard ceiling."""
         result = get_max_tokens(
