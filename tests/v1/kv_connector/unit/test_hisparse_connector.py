@@ -25,6 +25,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.hisparse.worker import (
     HiSparseConnectorWorker,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import MultiConnector
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
+    OffloadingConnector,
+)
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.hisparse import runtime as runtime_module
 from vllm.v1.hisparse.coordinator import get_hisparse_coordinator
@@ -74,6 +77,17 @@ def test_cache_manager_binding_preserves_hisparse_and_legacy_pool_hooks(
 def test_hisparse_requires_block_outermost_device_layout(use_mla, layout):
     config = MagicMock()
     config.model_config.use_mla = use_mla
+    assert HiSparseConnector.get_required_kvcache_layout(config) == layout
+
+
+@pytest.mark.parametrize(("use_mla", "layout"), [(True, "BLHNC"), (False, "BLNHC")])
+def test_offloading_matches_hisparse_layout(use_mla, layout):
+    """OffloadingConnector must request the same layout as HiSparseConnector,
+    or a MultiConnector combining both fails with a layout mismatch."""
+    config = MagicMock()
+    config.model_config.use_mla = use_mla
+    config.attention_config.hisparse_config = object()
+    assert OffloadingConnector.get_required_kvcache_layout(config) == layout
     assert HiSparseConnector.get_required_kvcache_layout(config) == layout
 
 
