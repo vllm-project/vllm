@@ -276,6 +276,35 @@ fn serve_render_and_args_json_read_media_access_flags() {
     assert_eq!(args.media.media_access(), media_access);
 }
 
+/// `serve`, `render` and the `--args-json` Python passes read
+/// `--renderer-num-workers` into one media concurrency, Python's 4 by default.
+#[test]
+fn serve_render_and_args_json_read_renderer_num_workers() {
+    let parse = |subcommand: &str, flags: &[&str]| {
+        let args = ["vllm-rs", subcommand, "Qwen/Qwen3-0.6B"].into_iter();
+        Cli::try_parse_from(args.chain(flags.iter().copied())).map(|cli| cli.command)
+    };
+    let media_concurrency = |command| match command {
+        Command::Serve(serve) => serve.to_server_config().media_concurrency.get(),
+        Command::Render(render) => render.into_config().media_concurrency.get(),
+        _ => panic!("expected serve or render args"),
+    };
+    for subcommand in ["serve", "render"] {
+        assert_eq!(media_concurrency(parse(subcommand, &[]).unwrap()), 4);
+        let flags = ["--renderer-num-workers", "2"];
+        assert_eq!(media_concurrency(parse(subcommand, &flags).unwrap()), 2);
+        assert!(parse(subcommand, &["--renderer-num-workers", "0"]).is_err());
+    }
+    let json = |workers| {
+        format!(r#"{{"model_tag": "Qwen/Qwen3-0.6B", "renderer_num_workers": {workers}}}"#)
+    };
+    let args = parse_runtime_args_json(&json("2")).unwrap();
+    assert_eq!(args.media.media_concurrency().get(), 2);
+    let args = parse_runtime_args_json(&json("null")).unwrap();
+    assert_eq!(args.media.media_concurrency().get(), 4);
+    assert!(parse_runtime_args_json(&json("0")).is_err());
+}
+
 #[test]
 fn render_args_build_config_with_tls() {
     let cli = Cli::try_parse_from([
@@ -288,6 +317,7 @@ fn render_args_build_config_with_tls() {
         "/tmp/cert.pem",
         "--ssl-keyfile",
         "/tmp/key.pem",
+        "--enable-ssl-refresh",
     ])
     .unwrap();
 
@@ -299,6 +329,7 @@ fn render_args_build_config_with_tls() {
     let tls = config.tls.expect("TLS should be enabled");
     assert_eq!(tls.cert_file.as_deref(), Some("/tmp/cert.pem"));
     assert_eq!(tls.key_file.as_deref(), Some("/tmp/key.pem"));
+    assert!(tls.enable_ssl_refresh);
 }
 
 #[test]
@@ -419,6 +450,7 @@ fn serve_args_forward_python_flags_with_separator() {
                         media: MediaArgs {
                             allowed_local_media_path: None,
                             allowed_media_domains: None,
+                            renderer_num_workers: None,
                             media_cache: None,
                             media_fetch_max_retries: None,
                             media_url_allow_redirects: None,
@@ -487,6 +519,7 @@ fn serve_args_forward_python_flags_with_separator() {
                             ssl_ca_certs: None,
                             ssl_cert_reqs: 0,
                             ssl_ciphers: None,
+                            enable_ssl_refresh: false,
                         },
                         root_path: None,
                         profiler_config: None,
@@ -610,7 +643,6 @@ fn serve_args_accept_python_bool_flag_inverses() {
         "--no-data-parallel-external-lb",
         "--no-enforce-eager",
         "--disable-ssl-refresh",
-        "--no-enable-ssl-refresh",
         "--no-enable-flash-late-interaction",
         "--no-hf-token",
     ])
@@ -625,14 +657,13 @@ fn serve_args_accept_python_bool_flag_inverses() {
     assert!(!args.runtime.trust_request_chat_template);
     assert_eq!(args.runtime.log_error_stack, Some(false));
     assert!(!args.runtime.disable_access_log);
+    assert!(!args.runtime.ssl.enable_ssl_refresh);
     assert_eq!(args.runtime.enable_scale_out, Some(false));
     // Undeclared flags, and the off spellings of flags the frontend does not
     // implement, go to Python unchanged.
     expect![[r#"
         [
             "--no-enforce-eager",
-            "--disable-ssl-refresh",
-            "--no-enable-ssl-refresh",
             "--no-enable-flash-late-interaction",
             "--no-hf-token",
         ]
@@ -2183,6 +2214,7 @@ fn serve_passes_tls_into_config() {
     assert_eq!(tls.key_file.as_deref(), Some("/tmp/key.pem"));
     assert_eq!(tls.ca_certs.as_deref(), Some("/tmp/ca.pem"));
     assert_eq!(tls.cert_reqs, 2);
+    assert!(!tls.enable_ssl_refresh);
 }
 
 #[test]
@@ -2256,7 +2288,7 @@ fn frontend_args_json_passes_tls_into_config() {
         "--output-listener-fd",
         "999998",
         "--args-json",
-        r#"{"model_tag":"Qwen/Qwen3-0.6B","ssl_certfile":"/tmp/cert.pem","ssl_keyfile":"/tmp/key.pem"}"#,
+        r#"{"model_tag":"Qwen/Qwen3-0.6B","ssl_certfile":"/tmp/cert.pem","ssl_keyfile":"/tmp/key.pem","enable_ssl_refresh":true}"#,
     ])
     .unwrap();
 
@@ -2267,6 +2299,7 @@ fn frontend_args_json_passes_tls_into_config() {
     let tls = config.server.tls.expect("tls configured");
     assert_eq!(tls.cert_file.as_deref(), Some("/tmp/cert.pem"));
     assert_eq!(tls.key_file.as_deref(), Some("/tmp/key.pem"));
+    assert!(tls.enable_ssl_refresh);
 }
 
 #[test]
@@ -2543,7 +2576,7 @@ fn serve_args_reject_unknown_renderer_value() {
         .validate()
         .unwrap_err();
 
-    expect!["unknown renderer `definitely_missing` (expected one of: auto, hf, deepseek_v32, deepseek_v4, deepseek_v41, ergo, glm5_next, harmony, inkling, kimi_k3, qwen4)"]
+    expect!["unknown renderer `definitely_missing` (expected one of: auto, hf, deepseek_v32, deepseek_v4, deepseek_v41, ergo, glm5_next, harmony, hy_v4, inkling, kimi_k3, qwen4)"]
         .assert_eq(&format!("{error:#}"));
 }
 
@@ -3954,19 +3987,20 @@ fn serve_args_mm_processor_cache_numeric_defaults_match_python() {
 
 #[test]
 fn serve_args_mm_processor_cache_gb_zero_disables_cache() {
-    let args = parse_serve_flags(&[
-        "--mm-processor-cache-type",
-        "shm",
-        "--mm-processor-cache-gb",
-        "0",
-        "--data-parallel-size",
-        "2",
-    ])
-    .unwrap();
-
-    let (shm_config, python_args) = managed_mm_cache(&args);
-    assert!(shm_config.is_none());
-    assert!(!has_mm_cache_args(&python_args), "{python_args:?}");
+    for flags in [
+        &["--mm-processor-cache-gb", "0"][..],
+        &[
+            "--mm-processor-cache-type",
+            "shm",
+            "--mm-processor-cache-gb",
+            "0",
+        ],
+    ] {
+        let args = parse_serve_flags(flags).unwrap();
+        let (shm_config, python_args) = managed_mm_cache(&args);
+        assert!(shm_config.is_none());
+        assert!(!has_mm_cache_args(&python_args), "{python_args:?}");
+    }
 }
 
 #[test]
@@ -3974,6 +4008,20 @@ fn serve_args_reject_negative_mm_processor_cache_gb() {
     let error = parse_serve_flags(&["--mm-processor-cache-gb", "-1"]).unwrap_err();
 
     assert!(error.to_string().contains("unexpected argument '-1'"));
+}
+
+#[test]
+fn serve_args_reject_infinite_mm_shm_cache() {
+    let args = parse_serve_flags(&[
+        "--mm-processor-cache-type",
+        "shm",
+        "--mm-processor-cache-gb",
+        "inf",
+    ])
+    .unwrap();
+
+    let error = args.check_mm_shm_cache_support().unwrap_err();
+    assert!(error.contains("must be non-negative and finite"), "{error}");
 }
 
 #[test]
@@ -4075,6 +4123,25 @@ fn serve_args_mm_shm_cache_rejects_remote_only_engines() {
 }
 
 #[test]
+fn frontend_args_json_accepts_zero_mm_processor_cache_gb() {
+    Cli::try_parse_from([
+        "vllm-rs",
+        "frontend",
+        "--listen-fd",
+        "3",
+        "--input-listener-fd",
+        "4",
+        "--output-listener-fd",
+        "5",
+        "--args-json",
+        r#"{"model_tag":"Qwen/Qwen3-0.6B","mm_processor_cache_gb":0}"#,
+    ])
+    .unwrap()
+    .frontend_config()
+    .unwrap();
+}
+
+#[test]
 fn frontend_args_json_rejects_mm_processor_cache_type() {
     let error = Cli::try_parse_from([
         "vllm-rs",
@@ -4103,6 +4170,10 @@ fn frontend_args_json_validates_mm_processor_cache_options() {
         (r#""mm_processor_cache_gb":8"#, "--mm-processor-cache-gb"),
         (
             r#""mm_shm_cache_max_object_size_mb":64"#,
+            "--mm-shm-cache-max-object-size-mb",
+        ),
+        (
+            r#""mm_processor_cache_gb":0,"mm_shm_cache_max_object_size_mb":64"#,
             "--mm-shm-cache-max-object-size-mb",
         ),
     ] {
@@ -4353,6 +4424,7 @@ fn serve_args_accept_handshake_aliases() {
                         media: MediaArgs {
                             allowed_local_media_path: None,
                             allowed_media_domains: None,
+                            renderer_num_workers: None,
                             media_cache: None,
                             media_fetch_max_retries: None,
                             media_url_allow_redirects: None,
@@ -4421,6 +4493,7 @@ fn serve_args_accept_handshake_aliases() {
                             ssl_ca_certs: None,
                             ssl_cert_reqs: 0,
                             ssl_ciphers: None,
+                            enable_ssl_refresh: false,
                         },
                         root_path: None,
                         profiler_config: None,
@@ -4678,6 +4751,7 @@ fn serve_frontend_config_uses_dp_address_as_advertised_host() {
                     allowed_domains: None,
                     allowed_local_media_path: None,
                 },
+                media_concurrency: 4,
                 chat_template_content_format: Auto,
                 max_logprobs: None,
                 api_server_options: ApiServerOptions {
@@ -4844,6 +4918,7 @@ fn serve_frontend_config_keeps_tcp_transport_for_non_local_only_topology() {
                     allowed_domains: None,
                     allowed_local_media_path: None,
                 },
+                media_concurrency: 4,
                 chat_template_content_format: Auto,
                 max_logprobs: None,
                 api_server_options: ApiServerOptions {
@@ -5116,6 +5191,7 @@ fn frontend_config_uses_external_coordinator_when_coordinator_address_is_present
                     allowed_domains: None,
                     allowed_local_media_path: None,
                 },
+                media_concurrency: 4,
                 chat_template_content_format: Auto,
                 max_logprobs: None,
                 api_server_options: ApiServerOptions {
