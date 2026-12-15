@@ -137,8 +137,15 @@ class ExpertModel(MixtureOfExperts):
         self.num_redundant_experts = num_physical_experts - num_logical_experts
         self.num_local_physical_experts = len(expert_weights[0][0])
 
-    def set_eplb_state(self, *args) -> None:
+    def set_eplb_state(
+        self, expert_load_view, logical_to_physical_map, logical_replica_count
+    ) -> None:
         pass
+
+    def update_physical_experts_metadata(
+        self, num_physical_experts, num_local_physical_experts
+    ) -> None:
+        raise NotImplementedError
 
 
 @functools.cache
