@@ -5,8 +5,9 @@
 The model's `load_weights` method still handles checkpoint-name mapping,
 TP slicing, and packed parameters. Sparse patches use NaN to mark unchanged
 checkpoint elements. The supported sparse-loader contract permits only final
-same-shaped floating-point `Tensor.copy_` writes. Composed, multi-stage, and
-custom-write loaders are unsupported.
+same-shaped floating-point `Tensor.copy_` writes. A loader may transform the
+incoming weight if the transform keeps NaN; loaders that transform the stored
+parameter, multi-stage loaders, and custom-write loaders are unsupported.
 """
 
 from __future__ import annotations
@@ -222,8 +223,9 @@ def load_checkpoint_weight_patches(
     sparse patch creates a full checkpoint-shaped tensor whose NaNs mark unchanged
     elements. Each locally applied sparse patch must use one final same-shaped
     floating-point `Tensor.copy_`. Intermediate or unrelated `copy_` calls,
-    composed loaders, and custom write paths are unsupported. `max_chunk_bytes`
-    is a batching target; one tensor may exceed it.
+    loaders that transform the stored parameter, and custom write paths are
+    unsupported. `max_chunk_bytes` is a batching target; one tensor may exceed
+    it.
 
     Online checkpoint-format dense updates require the caller to manage vLLM's
     layerwise reload lifecycle. Sparse online updates modify initialized model
