@@ -1497,6 +1497,200 @@ class D3Strategy(ReadStrategy):
         return reads
 
 
+class StartLuxLetterStrategy(ReadStrategy):
+    """StartLux-Decision letter-readout models. Each question is one classify
+    read of the prompt the checkpoint's `startlux_decide` writes: an Evidence
+    block with the state, the question, and one lettered line per option. The
+    checkpoint's head scores the letters A-Z at the last token, and a
+    question's probabilities are the softmax of its own options' letters at the
+    temperature the checkpoint fits per question type."""
+
+    task = "classify"
+    # The Instant checkpoints read text only.
+    modalities = frozenset()
+
+    SYSTEM_PROMPT = (
+        "Apply the criterion to the evidence. Choose exactly one listed option. "
+        "Answer with its letter only."
+    )
+    EMPTY_STATE = "(none)"
+    DEFAULT_INSTRUCTIONS = "Which answer fits the evidence?"
+    LETTERS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    MAX_OPTIONS = 26
+    MAX_SCORE_LEVELS = 10
+    #: What a noul question's false and true options say without a description.
+    NOUL_NAMES = ("no", "yes")
+    #: Score levels without a name are numbered from 0.
+    SCORE_ORDER_ERROR = "a score has 2 to {max} levels"
+
+    def __init__(self, context: ReadContext):
+        super().__init__(context)
+        model_config = context.engine_client.model_config
+        decision = getattr(model_config.hf_config, "decision_config", None)
+        if not isinstance(decision, dict):
+            raise ValueError("StartLux checkpoints need a decision_config.json")
+        tokens = decision.get("letter_token_ids")
+        if not isinstance(tokens, list) or len(tokens) != len(self.LETTERS):
+            raise ValueError(
+                "decision_config.json must list one token id per answer letter"
+            )
+        temperatures = decision.get("temperature_by_type")
+        if not isinstance(temperatures, dict):
+            raise ValueError(
+                "decision_config.json must give a temperature per question type"
+            )
+        self.temperature = {kind: float(value) for kind, value in temperatures.items()}
+        if any(not 0 < value < float("inf") for value in self.temperature.values()):
+            raise ValueError("the per-type temperatures must be finite and positive")
+        self.max_model_len = model_config.max_model_len
+        self.tokenizer = context.online_renderer.renderer.get_tokenizer()
+
+    def limits(self) -> DecisionLimits:
+        return DecisionLimits(
+            max_questions=64, max_options=self.MAX_OPTIONS, labeled=False
+        )
+
+    def render_state(self, state: Any) -> str:
+        if state is None or state == "":
+            return self.EMPTY_STATE
+        return state_text(state)
+
+    def _options(self, q: Question) -> tuple[str, list[str], list[int]]:
+        """The question type, each option's text in the model's letter order, and
+        the index of each of `q.options` in that order."""
+        if q.type.name == "noul":
+            yes, no = q.options
+            texts = [
+                no.description or self.NOUL_NAMES[0],
+                yes.description or self.NOUL_NAMES[1],
+            ]
+            return "noul", texts, [1, 0]
+        if q.type.name == "choice":
+            texts = [
+                o.name if o.description is None else f"{o.name}: {o.description}"
+                for o in q.options
+            ]
+            if len(texts) > self.MAX_OPTIONS:
+                raise StructuredDecisionError(
+                    f"question {q.id!r}: a choice has at most "
+                    f"{self.MAX_OPTIONS} options"
+                )
+            if any(not o.name for o in q.options):
+                raise StructuredDecisionError(
+                    f"question {q.id!r}: option names must be non-empty"
+                )
+            return "choice", texts, list(range(len(texts)))
+        if q.type.name == "score":
+            if not 2 <= len(q.options) <= self.MAX_SCORE_LEVELS:
+                raise StructuredDecisionError(
+                    f"question {q.id!r}: "
+                    + self.SCORE_ORDER_ERROR.format(max=self.MAX_SCORE_LEVELS)
+                )
+            return "score", [o.name for o in q.options], list(range(len(q.options)))
+        raise StructuredDecisionError(
+            f"question {q.id!r}: this model does not answer {q.type.name!r} questions"
+        )
+
+    def _prompt(self, state: str, q: Question) -> str:
+        kind, texts, _ = self._options(q)
+        lines = [
+            "Evidence:",
+            state,
+            "",
+            "Question: " + (q.instructions or self.DEFAULT_INSTRUCTIONS),
+            "Options:",
+            *(f"{self.LETTERS[k]}) {text}" for k, text in enumerate(texts)),
+        ]
+        # The Instant prompt ends in the empty think block, which the chat
+        # template writes when thinking is off.
+        return self.tokenizer.apply_chat_template(
+            [
+                {"role": "system", "content": self.SYSTEM_PROMPT},
+                {"role": "user", "content": "\n".join(lines)},
+            ],
+            tokenize=False,
+            add_generation_prompt=True,
+            enable_thinking=False,
+        )
+
+    def _tokens(self, text: str) -> list[int]:
+        return self.tokenizer.encode(text, add_special_tokens=False)
+
+    async def read(
+        self,
+        questions: list[Question],
+        instructions: str | None,
+        state: str,
+        *,
+        request_id: str,
+        chat_template_kwargs: dict[str, Any] | None,
+        lora_request: LoRARequest | None,
+        priority: int,
+        cache_salt: str | None = None,
+        trace_headers: Mapping[str, str] | None = None,
+        media: Mapping[str, Sequence[str]] | None = None,
+        data_parallel_rank: int | None = None,
+    ) -> list[QuestionRead]:
+        if instructions:
+            raise StructuredDecisionError(
+                "this model reads a fixed prompt, so it takes no instructions"
+            )
+        if media:
+            raise StructuredDecisionError("this model takes text only")
+        prompts = [self._prompt(state, q) for q in questions]
+        prompt_ids = [self._tokens(p) for p in prompts]
+        for q, ids in zip(questions, prompt_ids):
+            if len(ids) > self.max_model_len:
+                raise StructuredDecisionError(
+                    f"question {q.id!r}: the prompt has {len(ids)} tokens, more "
+                    f"than max_model_len={self.max_model_len}; nothing is truncated"
+                )
+
+        async def read_one(n: int, ids: list[int]) -> list[float]:
+            result = None
+            async for result in self.context.engine_client.encode(  # noqa: B007
+                tokens_input(ids, cache_salt=cache_salt),
+                PoolingParams(task="classify", use_activation=False),
+                f"{request_id}-{n}",
+                lora_request=lora_request,
+                trace_headers=trace_headers,
+                priority=priority,
+            ):
+                pass
+            if result is None:
+                raise ValueError("Failed to score the question")
+            if result.error is not None:
+                raise ValueError(
+                    f"Failed to score the question: {result.error.message}"
+                )
+            return result.outputs.data.tolist()
+
+        logits = await asyncio.gather(
+            *(read_one(n, ids) for n, ids in enumerate(prompt_ids))
+        )
+
+        reads = []
+        for q, ids, letter_logits in zip(questions, prompt_ids, logits):
+            kind, texts, order = self._options(q)
+            temperature = self.temperature.get(kind)
+            if temperature is None:
+                raise StructuredDecisionError(
+                    f"decision_config.json has no temperature for {kind!r} questions"
+                )
+            scaled = [v / temperature for v in letter_logits[: len(texts)]]
+            probs = label_softmax(scaled)
+            reads.append(
+                QuestionRead(
+                    probs=[probs[i] for i in order],
+                    label_mass=1.0,
+                    argmax_is_label=True,
+                    input_tokens=len(ids),
+                    output_tokens=0,
+                )
+            )
+        return reads
+
+
 def _nemotron_dumps(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, allow_nan=False)
 
@@ -3115,6 +3309,7 @@ READ_STRATEGIES: dict[str, type[ReadStrategy]] = {
     "Qwen3_5MoeForConditionalGeneration": NextTokenStrategy,
     "DiffusionGemmaForBlockDiffusion": DiffusionGemmaCanvasStrategy,
     "NemotronForDecision": NemotronDecisionStrategy,
+    "StartLuxDecisionForSequenceClassification": StartLuxLetterStrategy,
 }
 
 

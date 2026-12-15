@@ -31,6 +31,7 @@ used for classification and routing.
 | `KananaVDecideModel`                    | T + I<sup>+</sup>                     | `KananaVDecideStrategy`        | `embed`          | N/A               | `kakaocorp/kanana-2-v-decide-3b-2611`    |
 | `Lfm2VlForConditionalGeneration`        | T + I<sup>+</sup>                     | `LiquidStrategy`               | `generate`       | N/A               | `LiquidAI/d1-3B`                         |
 | `Qwen3_5ForConditionalGeneration`       | T + I<sup>E+</sup> + V<sup>E+</sup>   | `NextTokenStrategy`            | `generate`       | N/A               | `Qwen/Qwen3.5-0.8B`, etc.                |
+| `StartLuxDecisionForSequenceClassification` | T                                 | `StartLuxLetterStrategy`       | `classify`       | Linear (`score`)  | `startlux-models/StartLux-Decision-4B`   |
 | `Qwen3_5MoeForConditionalGeneration`    | T + I<sup>E+</sup> + V<sup>E+</sup>   | `NextTokenStrategy`            | `generate`       | N/A               | `Qwen/Qwen3.5-35B-A3B`, etc.             |
 | `DiffusionGemmaForBlockDiffusion`       | T + I<sup>+</sup> + V<sup>+</sup>     | `DiffusionGemmaCanvasStrategy` | `generate`       | N/A               | `google/diffusiongemma-26B-A4B-it`, etc. |
 

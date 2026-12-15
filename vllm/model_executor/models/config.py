@@ -1874,6 +1874,82 @@ class D3ForSequenceClassificationConfig(Qwen3_5ForConditionalGenerationConfig):
             pooler_config.use_activation = False
 
 
+class StartLuxDecisionConfig(Qwen3_5ForConditionalGenerationConfig):
+    """Apply the contract declared by a StartLux `decision_config.json`."""
+
+    @staticmethod
+    def verify_and_update_model_config(model_config: "ModelConfig") -> None:
+        hf_config = model_config.hf_config
+        # The checkpoint ships its letter ids and attention mode; the loader
+        # reaches them through the flattened config dict.
+        decision = _startlux_decision_config(model_config)
+        if decision is None:
+            raise ValueError("StartLux checkpoints need a decision_config.json")
+
+        tokens = decision.get("letter_token_ids")
+        if not isinstance(tokens, list) or not tokens:
+            raise ValueError(
+                "decision_config.json must list the letter token ids it reads"
+            )
+        # Reading one row per answer letter is what keeps the head small; tell
+        # the loader to build it from those rows instead of the whole lm_head.
+        # `load_weights_no_post_processing` reads both fields from the text
+        # config, so they must land there and not only on the wrapper config.
+        letter_tokens = [
+            _startlux_letter_token(model_config, token_id) for token_id in tokens
+        ]
+        for config in {
+            id(config): config for config in (hf_config, model_config.hf_text_config)
+        }.values():
+            config.classifier_from_token = letter_tokens
+            config.method = "no_post_processing"
+            config.id2label = dict(enumerate(range(len(tokens))))
+
+        attention_mode = decision.get("prompt_attention", "causal")
+        if attention_mode not in ("causal", "bidirectional"):
+            raise ValueError(
+                f"unsupported decision_config.json prompt_attention {attention_mode!r}"
+            )
+        # Full attention layers read the complete Instant prompt in both
+        # directions; the linear attention layers keep their causal update.
+        is_causal = attention_mode == "causal"
+        for config in {
+            id(config): config for config in (hf_config, model_config.hf_text_config)
+        }.values():
+            config.is_causal = is_causal
+
+        # The reference read-out projects in fp32.
+        if getattr(hf_config, "head_dtype", None) is None:
+            hf_config.head_dtype = "float32"
+
+        # Probabilities only exist over a question's own options, so the head
+        # returns raw letter logits unless activation is requested.
+        pooler_config = model_config.pooler_config
+        assert pooler_config is not None
+        if pooler_config.use_activation is None:
+            pooler_config.use_activation = False
+
+
+def _startlux_decision_config(model_config: "ModelConfig") -> dict | None:
+    return getattr(model_config.hf_config, "decision_config", None)
+
+
+def _startlux_letter_token(model_config: "ModelConfig", token_id: int) -> str:
+    """Map a letter token id back to the token text the loader looks up."""
+    from vllm.tokenizers import get_tokenizer
+
+    tokenizer = get_tokenizer(
+        model_config.model,
+        model_config.revision,
+        model_config.tokenizer_mode,
+        model_config.trust_remote_code,
+    )
+    token = tokenizer.convert_ids_to_tokens(token_id)
+    if token is None:
+        raise ValueError(f"decision_config.json lists unknown token id {token_id}")
+    return token
+
+
 def _verify_slot_overrides(
     model_config: "ModelConfig", key: str, causal_layer: str, trained_len: int
 ) -> None:
@@ -2212,6 +2288,7 @@ MODELS_CONFIG_MAP: dict[str, type[VerifyAndUpdateConfig]] = {
     "ColBERTJinaRobertaModel": JinaRobertaModelConfig,
     "ColQwen3_5": ColQwen3_5Config,
     "D3ForSequenceClassification": D3ForSequenceClassificationConfig,
+    "StartLuxDecisionForSequenceClassification": StartLuxDecisionConfig,
     "DeepseekV4ForCausalLM": DeepseekV4ForCausalLMConfig,
     "DeepseekV4ForConditionalGeneration": DeepseekV4ForCausalLMConfig,
     "DeepseekV41ForCausalLM": DeepseekV4ForCausalLMConfig,
