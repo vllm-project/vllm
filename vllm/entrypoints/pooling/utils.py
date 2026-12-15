@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import asyncio
 import json
 import math
-from collections.abc import Callable, Sequence
+from collections.abc import AsyncIterator, Callable, Sequence
 from dataclasses import dataclass, replace
 from functools import partial
 from typing import Any, Literal
@@ -190,8 +191,15 @@ def build_pooling_bytes_streaming_response(
         }
     )
 
+    async def stream_chunks() -> AsyncIterator[bytes]:
+        # The chunks are already encoded. Avoid a thread-pool hop per row,
+        # but keep a cancellation point even when send() does not block.
+        for chunk in content:
+            yield chunk
+            await asyncio.sleep(0)
+
     return StreamingResponse(
-        content=content,
+        content=stream_chunks(),
         headers=headers,
         media_type="application/octet-stream",
     )
