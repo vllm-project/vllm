@@ -436,22 +436,23 @@ def build_layer(key: LayerBuild):
             stamp(c, 0)
             is_r = (bid >= R0) & (bid < R0 + R.R_TASKS)
             is_u = (bid >= U0) & (bid < U0 + SH.UP_CTAS)
-            # ---- wo and its all-reduce push (the router's and the shared
-            # up's weights in flight first), then the attention boundary
+            # ---- wo and its all-reduce push, then the router's and the shared
+            # up's weights (in flight in the AR1 window, not ahead of the wo
+            # operands every AR1 owner waits on), then the attention boundary
             if is_r:
                 issued = B.o_issue(c)
-                rops = R.router_loads(c, bid - R0)
                 B.run_oproj(c, issued)
                 stamp(c, 17)
+                rops = R.router_loads(c, bid - R0)
                 B.wait_x(c)
                 stamp(c, 5)
                 R.stage_router(c, bid - R0, rops)
                 stamp(c, 6)
             if is_u:
                 issued = B.o_issue(c)
-                uops = SH.up_loads(c, bid - U0)
                 B.run_oproj(c, issued)
                 stamp(c, 17)
+                uops = SH.up_loads(c, bid - U0)
                 B.wait_x(c)
                 stamp(c, 5)
                 SH.stage_up(c, bid - U0, uops)
