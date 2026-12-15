@@ -787,11 +787,8 @@ class EplbState:
         is_dummy: bool = False,
         is_profile: bool = False,
         stats_record: bool = False,
-        stats_trace: bool = False,
-        load_committed: bool = False,
-        clear_load_state: bool = False,
     ) -> None:
-        """Step the EPLB state.
+        """Record the shared load pass and advance EPLB.
 
         Args:
             is_dummy (bool): If `True`, this is a dummy step and the load
@@ -802,36 +799,33 @@ class EplbState:
                 `profile_run` to reserve enough memory
                 for the communication buffer.
             stats_record (bool): If `True`, collect load for the stats reader.
-            stats_trace (bool): If `True`, retain this step in the shared trace window.
-            load_committed (bool): If `True`, the owner already committed this step.
-            clear_load_state (bool): If `True`, clear the owner's pass counters.
 
         """
+        if is_dummy:
+            self.expert_load_state.clear_current()
+        elif not is_profile:
+            policy_record = self._should_record_current_step()
+            self.expert_load_state.commit_step(
+                policy_record=policy_record,
+                trace_record=False,
+                clear_current=policy_record or stats_record,
+            )
+        self.advance_step(is_profile, stats_record=stats_record)
+
+    def advance_step(
+        self,
+        is_profile: bool = False,
+        *,
+        stats_record: bool = False,
+    ) -> None:
+        """Advance EPLB after the shared load pass has been consumed."""
         ep_group = get_ep_group().device_group
-        if is_dummy and not load_committed:
-            # Do not record load metrics for dummy steps
-            for eplb_model_state in self.model_states.values():
-                eplb_model_state.expert_load_state.current.zero_()
 
         rebalance = self.parallel_config.eplb_config.rebalance
         if is_profile:
             if rebalance:
                 self.rearrange(is_profile=True)
             return
-
-        # Update the expert load sliding window
-        if not is_dummy:
-            if load_committed:
-                if clear_load_state:
-                    self.expert_load_state.clear_current()
-            else:
-                policy_record = self._should_record_current_step()
-                should_record = self._should_record_current_step() or stats_trace
-                self.expert_load_state.commit_step(
-                    policy_record=policy_record,
-                    trace_record=stats_trace,
-                    clear_current=should_record or stats_record,
-                )
 
         # Step the expert rearrangement step
         # Note that even if this is a dummy step, we still increment the

@@ -70,26 +70,25 @@ def finish_eplb_step(
         skip_counter_clear=skip_counter_clear,
         stats_scheduler_step=stats_scheduler_step,
     )
-    if eplb.suppressed:
-        if stats is not None:
-            stats.discard_step()
+    try:
+        if eplb.suppressed:
+            if stats is not None:
+                stats.discard_step()
+            return
+        if stats is not None and (not is_dummy or stats_scheduler_step):
+            if skip_compatibility_reporting and eplb.compatibility_reporting:
+                stats.discard_step()
+            else:
+                stats.finish_step(
+                    clear_shared=skip_eplb,
+                    history_step=history_step,
+                )
+    finally:
         eplb.finish_load_step()
-        return
-    if stats is not None and (not is_dummy or stats_scheduler_step):
-        if skip_compatibility_reporting and eplb.compatibility_reporting:
-            stats.discard_step()
-        else:
-            stats.finish_step(
-                clear_shared=skip_eplb,
-                history_step=history_step,
-            )
     if skip_eplb:
-        eplb.finish_load_step()
         return
     if advance_eplb:
         eplb.step(is_dummy=is_dummy, is_profile=is_profile if is_dummy else False)
-    else:
-        eplb.finish_load_step()
 
 
 def finish_eplb_step_no_forward(model_runner: Any) -> None:
@@ -181,7 +180,6 @@ class EPLBController:
         self.stats_enabled = self.stats_settings.mode == "explicit"
         self.reporting_config = self.stats_settings.reporting_config
         self.stats_recording = False
-        self._load_step_prepared = False
         self._load_step_clear = False
         self._suppressed_clear_pending = False
 
@@ -305,7 +303,6 @@ class EPLBController:
         skip_counter_clear: bool = False,
         stats_scheduler_step: bool = False,
     ) -> int | None:
-        self._load_step_prepared = False
         self._load_step_clear = False
         if self.suppressed:
             if (
@@ -338,8 +335,6 @@ class EPLBController:
             assert self.expert_load_state is not None
             if not skip_counter_clear:
                 self.expert_load_state.clear_current()
-            self._load_step_prepared = True
-            self._load_step_clear = not skip_counter_clear
             return None
 
         policy_recording = self._should_record_policy_sample(
@@ -357,23 +352,20 @@ class EPLBController:
             trace_record=stats_trace,
             clear_current=False,
         )
-        self._load_step_prepared = True
         self._load_step_clear = not skip_counter_clear and (
             skip_eplb or policy_recording or stats_trace or self.stats_recording
         )
         return history_step
 
     def finish_load_step(self) -> None:
-        if self._load_step_prepared and self._load_step_clear:
+        if self._load_step_clear:
             assert self.expert_load_state is not None
             self.expert_load_state.clear_current()
-        self._load_step_prepared = False
         self._load_step_clear = False
 
     def abort_load_step(self) -> None:
         if self.expert_load_state is not None:
             self.expert_load_state.clear_current()
-        self._load_step_prepared = False
         self._load_step_clear = False
 
     def maybe_register_speculator(
@@ -445,7 +437,6 @@ class EPLBController:
 
     def step(self, is_dummy: bool = False, is_profile: bool = False) -> None:
         if self.suppressed:
-            self.finish_load_step()
             return
         if (
             not self.parallel_config.enable_eplb
@@ -454,24 +445,7 @@ class EPLBController:
         ):
             return
 
-        load_committed = self._load_step_prepared
-        clear_load_state = self._load_step_clear
-        self._load_step_prepared = False
-        self._load_step_clear = False
-        self.state.step(
-            is_dummy,
-            is_profile,
-            stats_record=self.stats_recording,
-            stats_trace=(
-                not is_dummy
-                and self.stats_recording
-                and self.stats_config is not None
-                and self.stats_config.enabled
-                and bool(self.stats_config.trace_output_dir)
-            ),
-            load_committed=load_committed,
-            clear_load_state=clear_load_state,
-        )
+        self.state.advance_step(is_profile, stats_record=self.stats_recording)
 
     def prepare_forward(
         self,

@@ -324,7 +324,13 @@ def test_fault_tolerance_reporting_remains_eligible(legacy, monkeypatch, caplog_
 
 
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA required")
-def test_compatibility_and_explicit_modes_share_stats_reporting(caplog_vllm):
+def test_compatibility_and_explicit_modes_share_stats_reporting(
+    caplog_vllm, monkeypatch
+):
+    monkeypatch.setattr(
+        "vllm.v1.worker.expert_load_stats._reduce_to_ep_leader",
+        lambda *_args, **_kwargs: True,
+    )
     parallel = ParallelConfig(
         enable_fault_tolerance=True,
         enable_expert_parallel=True,
@@ -433,7 +439,7 @@ def test_sentinel_retry_resets_stats_without_resetting_report_clock(
     reset_eplb_async_state(runner)
 
     assert stats.iteration == 11
-    assert stats.first_trace_step == 12
+    assert tracker_group.report_groups[0].first_trace_step == 12
     assert not stats.counts.any()
     assert not load_state.history_buffer.any()
     assert stats.active == (not suppressed)
@@ -464,10 +470,12 @@ def test_sentinel_retry_agrees_on_group_trace_resume_iteration(timeout, suppress
 
     ep_group = SimpleNamespace(ranks=[10, 11], world_size=2, rank_in_group=0)
     stats = SimpleNamespace(
+        iterations=[8, 8],
+        iteration_for_tracker=lambda _index: 8,
         trackers=[
             SimpleNamespace(iteration=7, ep_group=ep_group),
             SimpleNamespace(iteration=8, ep_group=ep_group),
-        ]
+        ],
     )
 
     class RecoveryStore:
@@ -543,7 +551,7 @@ def test_trace_window_after_retry_starts_at_resume_boundary(
     tracker_group = ExpertLoadStatsGroup([stats])
     stats.iteration = 8
     tracker_group.reset_trace_window([8])
-    assert stats.first_trace_step == 9
+    assert tracker_group.report_groups[0].first_trace_step == 9
     monkeypatch.setattr(stats_module, "_reduce_to_ep_leader", lambda *_args: True)
     reports = []
 
@@ -1115,7 +1123,8 @@ def test_singleton_static_placement_reports_summary_and_trace(
     reduce.assert_not_called()
 
 
-def test_dummy_eplb_step_clears_load_pass_once(monkeypatch):
+@pytest.mark.parametrize("skip_eplb", [False, True])
+def test_dummy_eplb_step_clears_load_pass_once(monkeypatch, skip_eplb):
     from vllm.distributed.eplb import eplb_state as eplb_state_module
     from vllm.v1.worker.gpu.eplb_utils import finish_eplb_step_no_forward
 
@@ -1140,7 +1149,7 @@ def test_dummy_eplb_step_clears_load_pass_once(monkeypatch):
     clear_current = Mock(wraps=load_state.clear_current)
     load_state.clear_current = clear_current
 
-    finish_eplb_step(runner, is_dummy=True)
+    finish_eplb_step(runner, is_dummy=True, skip_eplb=skip_eplb)
 
     assert clear_current.call_count == 1
     assert not model_state.current.any()
@@ -2139,9 +2148,7 @@ def test_summary_only_tracker_skips_trace_scratch():
         torch.device("cpu"),
     )
 
-    assert stats.report_collective is None
-    assert stats.collective_snapshot is None
-    assert stats.collective_rank_counts is None
+    assert stats.report_snapshot.shape == (1, 1, 2)
     assert stats.pending_summary is None
     stats.close()
 
@@ -2192,7 +2199,7 @@ def test_nonleader_trace_tracker_skips_export_slots(tmp_path):
         is_ep_leader=False,
     )
 
-    assert stats.report_collective is not None
+    assert stats.report_snapshot.shape == (3, 1, 2)
     assert stats.slots == []
     assert stats.current is None
     assert stats.copy_stream is None
@@ -2209,7 +2216,6 @@ def test_trace_collective_storage_matches_tracker_grouping(tmp_path):
         2,
         {"ep_rank": 0},
         torch.device("cpu"),
-        defer_trace_collective=True,
         is_ep_leader=False,
     )
     draft = _make_shared_trace_stats(
@@ -2219,13 +2225,8 @@ def test_trace_collective_storage_matches_tracker_grouping(tmp_path):
         {"ep_rank": 0},
         torch.device("cpu"),
         model_role="draft",
-        defer_trace_collective=True,
         is_ep_leader=False,
     )
-    assert target._report_snapshot is None
-    assert draft._report_snapshot is None
-    assert target.report_collective is None
-    assert draft.report_collective is None
 
     grouped = ExpertLoadStatsGroup([target, draft])
     report_group = grouped.report_groups[0]
@@ -2233,10 +2234,16 @@ def test_trace_collective_storage_matches_tracker_grouping(tmp_path):
     assert report_group.payload is not None
     assert report_group.collective_payload is not None
     assert report_group.payload.data_ptr() == report_group.collective_payload.data_ptr()
-    assert target._report_snapshot is not None
-    assert draft._report_snapshot is not None
-    assert target.report_collective is None
-    assert draft.report_collective is None
+    assert report_group.summary_payload is None
+    assert report_group.collective_payload.numel() == report_group.payload.numel()
+    assert [view.numel() for view in report_group.payload_slices] == [
+        target.report_snapshot.numel(),
+        draft.report_snapshot.numel(),
+    ]
+    assert all(
+        tracker.report_snapshot.data_ptr() == role_payload.data_ptr()
+        for tracker, role_payload in zip([target, draft], report_group.payload_slices)
+    )
 
     single = _make_shared_trace_stats(
         config,
@@ -2244,17 +2251,205 @@ def test_trace_collective_storage_matches_tracker_grouping(tmp_path):
         2,
         {"ep_rank": 0},
         torch.device("cpu"),
-        defer_trace_collective=True,
         is_ep_leader=False,
     )
-    assert single._report_snapshot is None
     single_group = ExpertLoadStatsGroup([single])
-    assert single.report_collective is not None
-    assert single.collective_snapshot is single.report_snapshot
-    assert single.collective_snapshot.data_ptr() == single.report_snapshot.data_ptr()
+    single_report_group = single_group.report_groups[0]
+    assert single_report_group.payload is not None
+    assert (
+        single_report_group.payload_slices[0].numel() == single.report_snapshot.numel()
+    )
+    assert single_report_group.payload.data_ptr() == single.report_snapshot.data_ptr()
 
     grouped.close(wait_timeout=0)
     single_group.close(wait_timeout=0)
+
+
+def test_report_group_keeps_target_and_draft_token_counts_separate():
+    config = ExpertLoadStatsConfig(enabled=True, log_interval=1)
+    target = ExpertLoadStats(config, [0], 2, {"dp_rank": 0}, torch.device("cpu"))
+    draft = ExpertLoadStats(
+        config,
+        [0],
+        2,
+        {"dp_rank": 0},
+        torch.device("cpu"),
+        model_role="draft",
+    )
+    group = ExpertLoadStatsGroup([target, draft])
+    group.active = True
+
+    group.begin_step(5)
+    group.set_valid_tokens(7)
+    draft.set_valid_tokens(3)
+
+    assert target.num_valid_tokens.item() == 7
+    assert draft.num_valid_tokens.item() == 3
+    group.discard_step()
+    group.close()
+
+
+def test_single_trace_report_uses_group_reduction(tmp_path, monkeypatch):
+    from vllm.v1.worker import expert_load_stats as stats_module
+
+    stats = _make_shared_trace_stats(
+        ExpertLoadStatsConfig(
+            enabled=True,
+            log_interval=1,
+            window_size=2,
+            trace_output_dir=str(tmp_path),
+        ),
+        [0],
+        3,
+        {"ep_rank": 0},
+        torch.device("cpu"),
+        is_ep_leader=False,
+    )
+    stats.ep_group = SimpleNamespace(
+        world_size=2,
+        rank_in_group=0,
+        ranks=[0, 1],
+        device_group=object(),
+    )
+    stats.reporter.slot_owners = [np.asarray([1, 0, 1])]
+    group = ExpertLoadStatsGroup([stats])
+    report_group = group.report_groups[0]
+    stats.report_snapshot[0].copy_(torch.tensor([[1, 2, 3]]))
+    remote_counts = torch.zeros_like(report_group.collective_payload)
+    remote_counts[:3] = torch.tensor([5, 7, 11])
+
+    def add_remote_counts(payload, ep_group):
+        assert ep_group is stats.ep_group
+        assert payload.numel() == report_group.collective_payload.numel()
+        payload.add_(remote_counts)
+        return True
+
+    reduce = Mock(side_effect=add_remote_counts)
+    monkeypatch.setattr(stats_module, "_reduce_to_ep_leader", reduce)
+    summaries = []
+
+    def capture_summary(counts, *_args, **_kwargs):
+        assert _kwargs["already_reduced"]
+        summaries.append(counts.clone())
+
+    stats.reporter._stage_rank_summary = capture_summary
+
+    stats.pending_report = stats_module._PendingReport(
+        step_end=1,
+        plan=_ExpertLoadReportPlan(True, (), False),
+        trace_generations=[],
+        summary_generations=[0],
+        maps={},
+    )
+    group.flush_pending_reports()
+
+    reduce.assert_called_once()
+    assert summaries[0].tolist() == [[9, 20]]
+    group.close(wait_timeout=0)
+
+
+def test_trace_group_reduces_physical_counts_before_destination_aggregation(
+    tmp_path, monkeypatch
+):
+    from vllm.v1.worker import expert_load_stats as stats_module
+
+    config = ExpertLoadStatsConfig(
+        enabled=True,
+        log_interval=1,
+        window_size=2,
+        trace_output_dir=str(tmp_path),
+    )
+    target = _make_shared_trace_stats(
+        config,
+        [0],
+        3,
+        {"ep_rank": 0},
+        torch.device("cpu"),
+        is_ep_leader=False,
+    )
+    draft = _make_shared_trace_stats(
+        config,
+        [0],
+        2,
+        {"ep_rank": 0},
+        torch.device("cpu"),
+        model_role="draft",
+        is_ep_leader=False,
+    )
+    ep_group = SimpleNamespace(
+        world_size=2,
+        rank_in_group=0,
+        ranks=[0, 1],
+        device_group=object(),
+    )
+    target.ep_group = draft.ep_group = ep_group
+    target.reporter.slot_owners = [np.asarray([1, 0, 1])]
+    draft.reporter.slot_owners = [np.asarray([1, 0])]
+
+    group = ExpertLoadStatsGroup([target, draft])
+    report_group = group.report_groups[0]
+    assert report_group.payload is not None
+    target.report_snapshot[0].copy_(torch.tensor([[1, 2, 3]]))
+    target.report_snapshot[1].copy_(torch.tensor([[50, 60, 70]]))
+    draft.report_snapshot[0].copy_(torch.tensor([[6, 8]]))
+    draft.report_snapshot[1].copy_(torch.tensor([[80, 90]]))
+
+    remote_counts = torch.zeros_like(report_group.payload)
+    remote_target = remote_counts[: target.report_snapshot.numel()].view_as(
+        target.report_snapshot
+    )
+    remote_draft = remote_counts[target.report_snapshot.numel() :].view_as(
+        draft.report_snapshot
+    )
+    remote_target[0].copy_(torch.tensor([[5, 7, 11]]))
+    remote_target[1].copy_(torch.tensor([[500, 600, 700]]))
+    remote_draft[0].copy_(torch.tensor([[2, 3]]))
+    remote_draft[1].copy_(torch.tensor([[800, 900]]))
+
+    def add_remote_counts(payload, ep_group):
+        assert ep_group is target.ep_group
+        assert payload.numel() == report_group.payload.numel()
+        payload.add_(remote_counts)
+        return True
+
+    reduce = Mock(side_effect=add_remote_counts)
+    monkeypatch.setattr(stats_module, "_reduce_to_ep_leader", reduce)
+    summaries = {"target": [], "draft": []}
+
+    def capture_summary(role):
+        def capture(counts, *_args, **_kwargs):
+            assert _kwargs["already_reduced"]
+            summaries[role].append(counts.clone())
+
+        return capture
+
+    for tracker in (target, draft):
+        tracker.reporter._stage_rank_summary = capture_summary(tracker.model_role)
+        tracker.pending_report = stats_module._PendingReport(
+            step_end=1,
+            plan=_ExpertLoadReportPlan(True, (1,), False),
+            trace_generations=[[0]],
+            summary_generations=[0],
+            maps={},
+        )
+
+    group.flush_pending_reports()
+
+    reduce.assert_called_once()
+    assert report_group.collective_payload.numel() == report_group.payload.numel()
+    assert [view.shape for view in report_group.payload_slices] == [
+        target.report_shape,
+        draft.report_shape,
+    ]
+    torch.testing.assert_close(target.report_snapshot[0], torch.tensor([[6, 9, 14]]))
+    torch.testing.assert_close(
+        target.report_snapshot[1], torch.tensor([[550, 660, 770]])
+    )
+    torch.testing.assert_close(draft.report_snapshot[0], torch.tensor([[8, 11]]))
+    torch.testing.assert_close(draft.report_snapshot[1], torch.tensor([[880, 990]]))
+    assert summaries["target"][0].tolist() == [[9, 20]]
+    assert summaries["draft"][0].tolist() == [[11, 8]]
+    group.close(wait_timeout=0)
 
 
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA required")
@@ -2518,7 +2713,6 @@ def test_resize_trace_flush_keeps_pending_summary_and_merges_maps(
             [1],
             {(0, 1): (1, 0)},
             payload=payload,
-            already_reduced=True,
         )
         for slot in stats.slots:
             if slot.future is not None:
@@ -2925,53 +3119,13 @@ def test_summary_logging_is_bounded_and_keeps_vectors_in_jsonl(tmp_path, caplog_
     assert all(record["counts"] == [1] * 64 for record in summaries)
 
 
-@pytest.mark.parametrize(
-    "active,num_tokens,record",
-    [
-        (False, 3, False),
-        (True, 0, False),
-        (True, 3, True),
-    ],
-)
-def test_record_context_excludes_inactive_and_zero_token_calls(
-    active, num_tokens, record
-):
-    stats: Any = object.__new__(ExpertLoadStats)
-    stats.active = active
-    stats.recording_enabled = False
-    stats.record_enabled = torch.tensor(False)
-    stats.record_layers = []
-    stats.shared_load_buffer = None
-    stats.begin, stats.end = Mock(), Mock()
-    execute = Mock(return_value="output")
-    with stats.record(num_tokens):
-        assert execute() == "output"
-    assert stats.begin.call_count == stats.end.call_count == int(record)
-
-
-def test_failed_forward_disarms_recording():
-    stats: Any = object.__new__(ExpertLoadStats)
-    stats.active = True
-    stats.recording_enabled = False
-    stats.record_enabled = torch.tensor(False)
-    stats.record_layers = []
-    stats.begin, stats.end = Mock(), Mock()
-    stats.num_valid_tokens = torch.tensor(3)
-    stats.counts = torch.ones((2, 3))
-    with pytest.raises(RuntimeError, match="failed"), stats.record(3):
-        raise RuntimeError("failed")
-    assert stats.num_valid_tokens.item() == 0
-    assert torch.count_nonzero(stats.counts) == 0
-    stats.end.assert_not_called()
-
-
-def test_activation_discards_warmup_counts_and_summary(monkeypatch):
+def test_activation_discards_warmup_counts_and_report_snapshot(monkeypatch):
     from vllm.v1.worker import expert_load_stats as stats_module
 
     stats: Any = object.__new__(ExpertLoadStats)
     stats.config = ExpertLoadStatsConfig(enabled=True)
     stats.counts = torch.ones((1, 64), dtype=torch.int64)
-    stats.summary = torch.full_like(stats.counts, 9)
+    stats.report_snapshot = torch.zeros((1, 1, 64), dtype=torch.int64)
     stats.num_valid_tokens = torch.tensor(4)
     stats.trace_history = None
     stats.shared_load_buffer = None
@@ -2979,8 +3133,11 @@ def test_activation_discards_warmup_counts_and_summary(monkeypatch):
     finish = Mock()
     monkeypatch.setattr(stats_module, "finish_expert_load_iteration", {(1,): finish})
     stats.warmup()
-    assert [call.kwargs["LATEST"] for call in finish.call_args_list] == [False, True]
-    assert not stats.counts.any() and not stats.summary.any()
+    assert [call.kwargs["WRITE_SUMMARY"] for call in finish.call_args_list] == [
+        False,
+        True,
+    ]
+    assert not stats.counts.any() and not stats.report_snapshot.any()
     assert stats.num_valid_tokens.item() == 0
 
 
@@ -3245,7 +3402,6 @@ def test_reports_reduce_once_per_distinct_ep_group(monkeypatch, defer_report):
             config=ExpertLoadStatsConfig(enabled=True),
             report_snapshot=snapshot,
             _report_snapshot=snapshot,
-            report_collective=None,
             pending_report=report,
             ep_group=ep_group,
             device=torch.device("cpu"),
@@ -3339,14 +3495,14 @@ def test_topology_flush_exports_trace_without_latest_summary(tmp_path, monkeypat
     reduce = Mock(return_value=True)
     monkeypatch.setattr(stats_module, "_reduce_to_ep_leader", reduce)
     for step in range(1, 4):
-        stats.begin_step(1)
-        dummy_stats.begin_step(0, is_dummy=True)
+        group.begin_step(1)
+        dummy_stats.num_valid_tokens.zero_()
+        dummy_stats.step_dummy = True
         if stats.recording_enabled:
             stats.counts.copy_(
                 torch.tensor([[0, 3, 0, 0]], dtype=torch.int64, device="cuda")
             )
-        stats.finish_step()
-        dummy_stats.finish_step()
+        group.finish_step()
         if step == 1:
             group.flush_trace_window()
             assert reduce.call_count == 0
@@ -3422,12 +3578,12 @@ def test_flush_after_report_skips_collective_until_next_trace_lookback(
     monkeypatch.setattr(stats_module, "_reduce_to_ep_leader", reduce)
 
     for _step in range(1, 6):
-        stats.begin_step(1)
+        group.begin_step(1)
         if stats.recording_enabled:
             stats.counts.copy_(
                 torch.tensor([[1, 2, 0, 0]], dtype=torch.int64, device="cuda")
             )
-        stats.finish_step()
+        group.finish_step()
 
     assert reduce.call_count == 1
     group.flush_trace_window()
@@ -3595,19 +3751,15 @@ def test_trace_window_copy_restores_chronological_order():
 def test_gpu_finish_promotes_shared_int32_counts_without_clearing_them():
     counts = torch.tensor([3, 4], dtype=torch.int32, device="cuda")
     summary = torch.tensor([10, 20], dtype=torch.int64, device="cuda")
-    trace = torch.zeros_like(summary)
     finish_expert_load_iteration[(1,)](
         counts,
         summary,
-        trace,
         2,
-        True,
         256,
-        LATEST=True,
         CLEAR_COUNTS=False,
+        WRITE_SUMMARY=True,
     )
     torch.testing.assert_close(summary.cpu(), torch.tensor([3, 4]))
-    torch.testing.assert_close(trace.cpu(), torch.tensor([3, 4]))
     torch.testing.assert_close(counts.cpu(), torch.tensor([3, 4], dtype=torch.int32))
 
 

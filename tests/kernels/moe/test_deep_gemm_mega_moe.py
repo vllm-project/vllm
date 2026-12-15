@@ -117,7 +117,10 @@ def _native_megamoe_stats_registration_worker(rank: int, init_method: str) -> No
         DeepGemmMegaMoEExperts,
         MegaMoEActivation,
     )
-    from vllm.v1.worker.expert_load_stats import ExpertLoadStats
+    from vllm.v1.worker.expert_load_stats import (
+        ExpertLoadStats,
+        ExpertLoadStatsGroup,
+    )
 
     world_size = 2
     dist.init_process_group(
@@ -128,6 +131,7 @@ def _native_megamoe_stats_registration_worker(rank: int, init_method: str) -> No
         timeout=timedelta(seconds=30),
     )
     stats = None
+    stats_group = None
     try:
         torch.accelerator.set_device_index(rank)
         device = torch.device("cuda", rank)
@@ -252,8 +256,9 @@ def _native_megamoe_stats_registration_worker(rank: int, init_method: str) -> No
             assert get_tp_group().rank_in_group == rank
             assert stats.shared_count_observers == [True]
             stats.warmup()
-            stats.active = True
-            stats.begin_step(4)
+            stats_group = ExpertLoadStatsGroup([stats])
+            stats_group.active = True
+            stats_group.begin_step(4)
             rank_summary = torch.zeros(
                 (1, world_size), dtype=torch.int64, device=device
             )
@@ -272,7 +277,7 @@ def _native_megamoe_stats_registration_worker(rank: int, init_method: str) -> No
                     device=device,
                 )
             )
-            stats.finish_step()
+            stats_group.finish_step()
             assert stats.report_snapshot.shape == (1, 1, 4)
             if rank == 0:
                 torch.testing.assert_close(
@@ -280,7 +285,9 @@ def _native_megamoe_stats_registration_worker(rank: int, init_method: str) -> No
                     torch.tensor([[3, 7]], dtype=torch.int64, device=device),
                 )
     finally:
-        if stats is not None:
+        if stats_group is not None:
+            stats_group.close()
+        elif stats is not None:
             stats.close()
         destroy_model_parallel()
         destroy_distributed_environment()

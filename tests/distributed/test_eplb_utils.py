@@ -731,7 +731,7 @@ def _make_registered_test_controller(
     model_config = _EplbTestModelConfig("test")
     assert controller.maybe_register_model(_EplbTestModel(4, 0), model_config)
     assert controller.has_registered_model(model_config)
-    assert not controller.has_registered_model(_EplbTestModelConfig("draft"))
+    assert not controller.has_registered_model(_EPLB_TEST_MODEL_CONFIGS[1])
     return controller, model_config
 
 

@@ -5,10 +5,9 @@ from __future__ import annotations
 
 import json
 import math
-from collections.abc import Callable, Generator, Hashable, Sequence
+from collections.abc import Callable, Hashable, Sequence
 from concurrent.futures import Future
 from concurrent.futures import TimeoutError as FutureTimeoutError
-from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from queue import Queue
@@ -1218,11 +1217,21 @@ class _PendingSummary:
 @dataclass
 class _ExpertLoadStatsReportGroup:
     trackers: list[ExpertLoadStats]
-    layer_slices: list[tuple[int, int, int]]
     payload: torch.Tensor | None
+    payload_slices: list[torch.Tensor]
     summary_slices: list[tuple[int, int]]
     summary_payload: torch.Tensor | None
-    collective_payload: torch.Tensor | None
+    iteration: int = 0
+    first_trace_step: int = 1
+    step: int | None = None
+    sample_step: bool = False
+    report_plan: _ExpertLoadReportPlan | None = None
+    completed_step: int = 0
+
+    @property
+    def collective_payload(self) -> torch.Tensor | None:
+        payload = self.payload if self.payload is not None else self.summary_payload
+        return payload.view(-1) if payload is not None else None
 
 
 @dataclass
@@ -1544,7 +1553,6 @@ class ExpertLoadStats:
         load_state_owner: ExpertLoadState | None = None,
         summary_job_owner: _SummaryJobOwner | None = None,
         map_metadata_owner: ExpertLoadStatsMetadata | None = None,
-        defer_trace_collective: bool = False,
     ) -> ExpertLoadStats | None:
         parallel = vllm_config.parallel_config
         settings = settings or ExpertLoadStatsSettings.resolve(
@@ -1573,7 +1581,6 @@ class ExpertLoadStats:
             load_state_owner=load_state_owner,
             summary_job_owner=summary_job_owner,
             map_metadata_owner=map_metadata_owner,
-            defer_trace_collective=defer_trace_collective,
             required=False,
             registration_layout_agreed=True,
         )
@@ -1590,7 +1597,6 @@ class ExpertLoadStats:
         load_state_owner: ExpertLoadState | None = None,
         summary_job_owner: _SummaryJobOwner | None = None,
         map_metadata_owner: ExpertLoadStatsMetadata | None = None,
-        defer_trace_collective: bool = False,
         _registration_layout_agreed: bool = False,
     ) -> ExpertLoadStats | None:
         parallel = vllm_config.parallel_config
@@ -1620,7 +1626,6 @@ class ExpertLoadStats:
                 load_state_owner=load_state_owner,
                 summary_job_owner=summary_job_owner,
                 map_metadata_owner=map_metadata_owner,
-                defer_trace_collective=defer_trace_collective,
                 _registration_layout_agreed=_registration_layout_agreed,
             )
 
@@ -1633,7 +1638,6 @@ class ExpertLoadStats:
             load_state_owner=load_state_owner,
             summary_job_owner=summary_job_owner,
             map_metadata_owner=map_metadata_owner,
-            defer_trace_collective=defer_trace_collective,
             required=settings.mode == "explicit",
             registration_layout_agreed=_registration_layout_agreed,
         )
@@ -1650,7 +1654,6 @@ class ExpertLoadStats:
         load_state_owner: ExpertLoadState | None,
         summary_job_owner: _SummaryJobOwner | None,
         map_metadata_owner: ExpertLoadStatsMetadata | None,
-        defer_trace_collective: bool,
         required: bool,
         registration_layout_agreed: bool,
     ) -> ExpertLoadStats | None:
@@ -1670,7 +1673,6 @@ class ExpertLoadStats:
                 load_state_owner=load_state_owner,
                 summary_job_owner=summary_job_owner,
                 map_metadata_owner=map_metadata_owner,
-                defer_trace_collective=defer_trace_collective,
                 _registration_layout_agreed=True,
             )
         except Exception as exc:
@@ -1695,7 +1697,6 @@ class ExpertLoadStats:
         load_state_owner: ExpertLoadState | None = None,
         summary_job_owner: _SummaryJobOwner | None = None,
         map_metadata_owner: ExpertLoadStatsMetadata | None = None,
-        defer_trace_collective: bool = False,
         _registration_layout_agreed: bool = False,
     ) -> ExpertLoadStats | None:
         parallel = vllm_config.parallel_config
@@ -2102,7 +2103,6 @@ class ExpertLoadStats:
             is_ep_leader=ep_group.rank_in_group == 0,
             summary_job_owner=summary_job_owner,
             compatibility_mode=compatibility_mode,
-            defer_trace_collective=defer_trace_collective,
         )
         stats.ep_group = ep_group
         stats.vllm_config = vllm_config
@@ -2194,7 +2194,6 @@ class ExpertLoadStats:
         is_ep_leader: bool = True,
         summary_job_owner: _SummaryJobOwner | None = None,
         compatibility_mode: bool = False,
-        defer_trace_collective: bool = False,
     ):
         self.config = config
         self.compatibility_mode = compatibility_mode
@@ -2206,8 +2205,9 @@ class ExpertLoadStats:
         self.step_pending = False
         self.step_dummy = False
         self.report_step: int | None = None
+        self.pending_step: int | None = None
+        self.pending_sample_step: bool | None = None
         self.iteration = 0
-        self.first_trace_step = 1
         self.step_map_generations: list[int] = []
         self.dropped = 0
         self.pending_trace_steps: set[int] = set()
@@ -2229,7 +2229,6 @@ class ExpertLoadStats:
             if shared_load_buffer is not None
             else torch.zeros(shape, dtype=torch.int64, device=device)
         )
-        self.summary = torch.zeros(shape, dtype=torch.int64, device=device)
         self.shared_counts = shared_counts or [None] * len(layers)
         self.shared_count_observers = shared_count_observers or [True] * len(layers)
         self.num_valid_tokens = torch.zeros((), dtype=torch.int32, device=device)
@@ -2247,19 +2246,12 @@ class ExpertLoadStats:
             )
         capacity = config.window_size if config.trace_output_dir else 0
         self.report_shape = (capacity + 1, *shape)
-        self._report_snapshot: torch.Tensor | None = (
-            None
-            if config.trace_output_dir
-            else torch.zeros(self.report_shape, dtype=torch.int64, device=device)
+        self._report_snapshot = torch.zeros(
+            self.report_shape, dtype=torch.int64, device=device
         )
-        self.report_collective: torch.Tensor | None = None
-        self.collective_snapshot: torch.Tensor | None = None
-        self.collective_rank_counts: torch.Tensor | None = None
         self.pending_summary: torch.Tensor | None = None
         if config.trace_output_dir:
             self.pending_summary = torch.empty(shape, dtype=torch.int64, device=device)
-            if not defer_trace_collective:
-                self._enable_private_trace_collective(ep_group_size)
         self.pending_summary_metadata: _PendingSummary | None = None
         self.pending_report: _PendingReport | None = None
         self.slots = (
@@ -2316,8 +2308,7 @@ class ExpertLoadStats:
             len(layers),
             model_role,
             self.counts.nbytes
-            + self.summary.nbytes
-            + math.prod(self.report_shape) * self.summary.element_size()
+            + math.prod(self.report_shape) * self.report_snapshot.element_size()
             + (
                 self.trace_history.nbytes
                 if self.trace_history is not None and not self.eplb_shared_load_buffer
@@ -2327,27 +2318,8 @@ class ExpertLoadStats:
             sum(slot.host.nbytes for slot in self.slots),
         )
 
-    def _enable_private_trace_collective(self, ep_group_size: int | None) -> None:
-        if not self.config.trace_output_dir or self.report_collective is not None:
-            return
-        snapshot_size = math.prod(self.report_shape)
-        ep_size = ep_group_size or 1
-        self.report_collective = torch.empty(
-            snapshot_size + self.report_shape[1] * ep_size,
-            dtype=torch.int64,
-            device=self.device,
-        )
-        self.collective_snapshot = self.report_collective[:snapshot_size].view(
-            self.report_shape
-        )
-        self.collective_rank_counts = self.report_collective[snapshot_size:].view(
-            self.report_shape[1], ep_size
-        )
-        self.report_snapshot = self.collective_snapshot
-
     @property
     def report_snapshot(self) -> torch.Tensor:
-        assert self._report_snapshot is not None
         return self._report_snapshot
 
     @report_snapshot.setter
@@ -2385,17 +2357,30 @@ class ExpertLoadStats:
         *,
         is_dummy: bool = False,
         report_step: int | None = None,
+        scheduled_step: int | None = None,
+        sample_step: bool | None = None,
+        recording_enabled: bool | None = None,
     ) -> None:
         if not self.active or self.step_pending:
             return
         self.begin(num_tokens)
-        step = (
-            report_step
-            if self.compatibility_mode and report_step is not None
-            else self.iteration + 1
-        )
+        step = scheduled_step
+        if step is None:
+            step = (
+                report_step
+                if self.compatibility_mode and report_step is not None
+                else self.iteration + 1
+            )
+        self.pending_step = step
         self.report_step = step if self.compatibility_mode else None
-        self._set_recording(self._step_is_eligible(step))
+        self._set_recording(
+            self._step_is_eligible(step)
+            if recording_enabled is None
+            else recording_enabled
+        )
+        self.pending_sample_step = (
+            self._needs_sample(step) if sample_step is None else sample_step
+        )
         self.step_pending = True
         self.step_dummy = is_dummy
 
@@ -2445,11 +2430,22 @@ class ExpertLoadStats:
         clear_shared: bool = False,
         history_step: int | None = None,
         defer_report: bool = False,
+        scheduled_step: int | None = None,
+        sample_step: bool | None = None,
+        report_due: bool | None = None,
+        report_plan: _ExpertLoadReportPlan | None = None,
+        first_trace_step: int | None = None,
     ) -> None:
         if self.step_pending:
             report_step = self.report_step
-            step = report_step if report_step is not None else self.iteration + 1
-            needs_sample = self._needs_sample(step)
+            step = scheduled_step if scheduled_step is not None else self.pending_step
+            if step is None:
+                step = report_step if report_step is not None else self.iteration + 1
+            needs_sample = sample_step
+            if needs_sample is None:
+                needs_sample = self.pending_sample_step
+            if needs_sample is None:
+                needs_sample = self._needs_sample(step)
             is_dummy = self.step_dummy
             if self.shared_load_buffer is None and not self.step_dummy and needs_sample:
                 for index, shared in enumerate(self.shared_counts):
@@ -2473,7 +2469,14 @@ class ExpertLoadStats:
                 defer_report=defer_report,
                 is_dummy=is_dummy,
                 report_step=report_step,
+                scheduled_step=step,
+                sample_step=needs_sample,
+                report_due=report_due,
+                report_plan=report_plan,
+                first_trace_step=first_trace_step,
             )
+            self.pending_step = None
+            self.pending_sample_step = None
 
     def abort_step(self) -> None:
         self.pending_report = None
@@ -2490,6 +2493,8 @@ class ExpertLoadStats:
         self.step_pending = False
         self.step_dummy = False
         self.report_step = None
+        self.pending_step = None
+        self.pending_sample_step = None
         self.num_valid_tokens.zero_()
         self._set_recording(False)
         if not self.eplb_shared_load_buffer:
@@ -2501,16 +2506,16 @@ class ExpertLoadStats:
     def reset_trace_window(self, resume_iteration: int | None = None) -> None:
         if resume_iteration is not None:
             self.iteration = max(self.iteration, resume_iteration)
-        self.first_trace_step = self.iteration + 1
         self.step_pending = False
         self.step_dummy = False
+        self.pending_step = None
+        self.pending_sample_step = None
         self.pending_report = None
         self.pending_summary_metadata = None
         self.trace_step_to_row.clear()
         self.trace_step_generations.clear()
         self.pending_trace_steps.clear()
         self.counts.zero_()
-        self.summary.zero_()
         self.report_snapshot.zero_()
         if self.pending_summary is not None:
             self.pending_summary.zero_()
@@ -2535,7 +2540,6 @@ class ExpertLoadStats:
         """Compile export kernels before the serving-time JIT guard is enabled."""
         self.num_valid_tokens.zero_()
         self.counts.zero_()
-        self.summary.zero_()
         slots = getattr(self, "slots", ())
         if self.config.trace_output_dir:
             assert self.trace_history is not None
@@ -2549,17 +2553,15 @@ class ExpertLoadStats:
                 }
             )
         )
-        for latest in (False, True):
+        for write_summary in (False, True):
             for clear_counts in clear_counts_values:
                 finish_expert_load_iteration[(triton.cdiv(self.counts.numel(), 256),)](
                     self.counts,
-                    self.summary,
-                    None,
+                    self.report_snapshot[0],
                     self.counts.numel(),
-                    False,
                     256,
-                    LATEST=latest,
                     CLEAR_COUNTS=clear_counts,
+                    WRITE_SUMMARY=write_summary,
                 )
         if self.trace_history is not None:
             warmup_buffer = slots[0].device if slots else self.report_snapshot
@@ -2576,21 +2578,37 @@ class ExpertLoadStats:
         defer_report: bool = False,
         is_dummy: bool = False,
         report_step: int | None = None,
+        scheduled_step: int | None = None,
+        completed_iteration: int | None = None,
+        sample_step: bool | None = None,
+        report_due: bool | None = None,
+        report_plan: _ExpertLoadReportPlan | None = None,
+        first_trace_step: int | None = None,
     ) -> None:
-        self.iteration += 1
-        step = report_step if report_step is not None else self.iteration
+        self.iteration = (
+            completed_iteration
+            if completed_iteration is not None
+            else self.iteration + 1
+        )
+        step = scheduled_step
+        if step is None:
+            step = report_step if report_step is not None else self.iteration
         if (
             self.load_state is not None
             and self.load_state.trace_window_size
             and not self.eplb_shared_load_buffer
         ):
             self.load_state.advance_step()
-        report = step % self.config.log_interval == 0
+        report = (
+            report_due
+            if report_due is not None
+            else step % self.config.log_interval == 0
+        )
         trace = bool(self.config.trace_output_dir)
         trace_sample = trace and not (
             is_dummy and self.shared_trace_history is not None
         )
-        if not self._needs_sample(step):
+        if not (self._needs_sample(step) if sample_step is None else sample_step):
             if clear_shared:
                 if self.shared_load_buffer is not None:
                     self.shared_load_buffer.zero_()
@@ -2599,6 +2617,7 @@ class ExpertLoadStats:
                     for shared in self.shared_counts:
                         if shared is not None:
                             shared.zero_()
+            self.num_valid_tokens.zero_()
             self.report_step = None
             return
 
@@ -2617,18 +2636,18 @@ class ExpertLoadStats:
             history_row = _trace_history_row(
                 trace_history.shape[0], history_step, owner_history_row
             )
+        if report:
+            self.report_snapshot.zero_()
         finish_expert_load_iteration[(triton.cdiv(self.counts.numel(), 256),)](
             self.counts,
-            self.summary,
-            None,
+            self.report_snapshot[0],
             self.counts.numel(),
-            False,
             256,
-            LATEST=report or trace,
             CLEAR_COUNTS=(
                 self.shared_load_buffer is None
                 or (clear_shared and self.load_state is None)
             ),
+            WRITE_SUMMARY=report,
         )
         if self.load_state is not None and not self.eplb_shared_load_buffer:
             self.load_state.clear_current()
@@ -2637,31 +2656,31 @@ class ExpertLoadStats:
         if trace:
             self.trace_step_generations[step] = self.step_map_generations
             first_retained_step = max(1, step - self.config.window_size + 1)
-            for sample_step in tuple(self.trace_step_generations):
-                if sample_step < first_retained_step:
-                    del self.trace_step_generations[sample_step]
+            for trace_step in tuple(self.trace_step_generations):
+                if trace_step < first_retained_step:
+                    del self.trace_step_generations[trace_step]
         if trace_sample:
             self.trace_step_to_row[step] = history_row
             first_retained_step = max(1, step - self.config.window_size + 1)
-            for sample_step in tuple(self.trace_step_to_row):
-                if sample_step < first_retained_step:
-                    del self.trace_step_to_row[sample_step]
+            for trace_step in tuple(self.trace_step_to_row):
+                if trace_step < first_retained_step:
+                    del self.trace_step_to_row[trace_step]
 
         if report:
             self._acquire()
-            plan = _make_report_plan(
+            plan = report_plan or _make_report_plan(
                 step,
                 self.config,
-                trace_slot_available=self.current is not None,
-                first_trace_step=self.first_trace_step,
+                trace_slot_available=True,
+                first_trace_step=(1 if first_trace_step is None else first_trace_step),
             )
             assert plan is not None
             shared_trace_rows = _trace_rows_for_steps(
                 self.trace_step_to_row, plan.trace_steps
             )
             trace_generations = []
-            for sample_step in plan.trace_steps:
-                generations = self.trace_step_generations.get(sample_step)
+            for trace_step in plan.trace_steps:
+                generations = self.trace_step_generations.get(trace_step)
                 if generations is None:
                     raise RuntimeError(
                         "Missing expert-load map generation for trace step"
@@ -2669,9 +2688,6 @@ class ExpertLoadStats:
                 trace_generations.append(generations)
             summary_generations = self.step_map_generations
             maps = self._capture_maps(trace_generations, summary_generations)
-            self.report_snapshot.zero_()
-            self.report_snapshot[0].copy_(self.summary)
-            self.summary.zero_()
             if trace and plan.trace_steps:
                 assert self.trace_history is not None
                 _copy_trace_rows(
@@ -2756,57 +2772,14 @@ class ExpertLoadStats:
         maps: dict[tuple[int, int], tuple[int, ...]],
         *,
         payload: torch.Tensor | None = None,
-        already_reduced: bool = False,
-        rank_counts: torch.Tensor | None = None,
     ) -> None:
         ep_group = self.ep_group
         payload = self.report_snapshot if payload is None else payload
-        if not self.config.trace_output_dir and plan.report_summary:
-            ep_size = ep_group.world_size if ep_group is not None else 1
-            if rank_counts is None:
-                rank_counts = self.reporter._aggregate_rank_counts(
-                    payload[0], self.reporter.slot_owners, ep_size
-                )
-            self.reporter._stage_rank_summary(
-                rank_counts,
-                step_end,
-                ep_group,
-                [
-                    _SummaryLogModel(
-                        self.model_role,
-                        self.reporter.model_name,
-                        0,
-                        len(self.reporter.layers),
-                    )
-                ],
-                already_reduced=already_reduced,
-            )
-            return
-        if not already_reduced:
-            if self.config.trace_output_dir and plan.report_summary:
-                assert self.collective_snapshot is not None
-                assert self.collective_rank_counts is not None
-                assert self.report_collective is not None
-                if payload is not self.collective_snapshot:
-                    self.collective_snapshot.copy_(payload)
-                local_rank_counts = self.reporter._aggregate_rank_counts(
-                    payload[0],
-                    self.reporter.slot_owners,
-                    ep_group.world_size if ep_group is not None else 1,
-                )
-                self.collective_rank_counts.copy_(local_rank_counts)
-                if not _reduce_to_ep_leader(self.report_collective, ep_group):
-                    return
-                payload = self.collective_snapshot
-                rank_counts = self.collective_rank_counts
-            elif not _reduce_to_ep_leader(payload, ep_group):
-                return
         if plan.report_summary:
-            if rank_counts is None:
-                ep_size = ep_group.world_size if ep_group is not None else 1
-                rank_counts = self.reporter._aggregate_rank_counts(
-                    payload[0], self.reporter.slot_owners, ep_size
-                )
+            ep_size = ep_group.world_size if ep_group is not None else 1
+            rank_counts = self.reporter._aggregate_rank_counts(
+                payload[0], self.reporter.slot_owners, ep_size
+            )
             self.reporter._stage_rank_summary(
                 rank_counts,
                 step_end,
@@ -2958,29 +2931,6 @@ class ExpertLoadStats:
         slot.future = _submit_reserved_export(_write_export_slot, self.reporter, slot)
         self.current = None
 
-    @contextmanager
-    def record(
-        self, num_tokens: int, *, history_step: int | None = None
-    ) -> Generator[None, None, None]:
-        """Bound collection to a real model forward, outside graph capture."""
-        if not self.active or num_tokens == 0:
-            yield
-            return
-        self.begin(num_tokens)
-        self._set_recording(True)
-        try:
-            yield
-        except BaseException:
-            self.num_valid_tokens.zero_()
-            self.counts.zero_()
-            self._set_recording(False)
-            raise
-        self.end(
-            clear_shared=self.shared_load_buffer is not None,
-            history_step=history_step,
-        )
-        self._set_recording(False)
-
     def _wait_for_writers(self, deadline: float | None) -> bool:
         for slot in self.slots:
             future = slot.future
@@ -3065,7 +3015,7 @@ class ExpertLoadStats:
 
 
 class ExpertLoadStatsGroup:
-    """Coordinate target and draft reporters for one model-runner step."""
+    """Own reporting cadence and EP reductions for model-role trackers."""
 
     def __init__(self, trackers: list[ExpertLoadStats]):
         self.trackers = trackers
@@ -3078,84 +3028,94 @@ class ExpertLoadStatsGroup:
 
         self.report_groups: list[_ExpertLoadStatsReportGroup] = []
         for group_trackers in trackers_by_group.values():
+            config = group_trackers[0].config
+            if any(
+                tracker.config.log_interval != config.log_interval
+                or tracker.config.window_size != config.window_size
+                or tracker.config.trace_output_dir != config.trace_output_dir
+                or getattr(tracker, "compatibility_mode", False)
+                != getattr(group_trackers[0], "compatibility_mode", False)
+                for tracker in group_trackers[1:]
+            ):
+                raise ValueError(
+                    "Expert-load model roles in one EP group must share "
+                    "a report schedule"
+                )
+            iterations = {
+                getattr(tracker, "iteration", 0) for tracker in group_trackers
+            }
+            if len(iterations) > 1:
+                raise RuntimeError(
+                    "Expert-load model roles in one EP group have diverged "
+                    "report clocks"
+                )
             payload = None
-            layer_slices = []
+            payload_slices = []
             summary_payload = None
             summary_slices = []
-            collective_payload = None
-            if len(group_trackers) == 1:
-                tracker = group_trackers[0]
-                tracker._enable_private_trace_collective(
-                    tracker.ep_group.world_size if tracker.ep_group is not None else 1
+            shapes = [tracker.report_snapshot.shape for tracker in group_trackers]
+            summary_start = 0
+            for shape in shapes:
+                summary_end = summary_start + shape[1]
+                summary_slices.append((summary_start, summary_end))
+                summary_start = summary_end
+            trace_enabled = any(
+                tracker.config.trace_output_dir for tracker in group_trackers
+            )
+            ep_group = group_trackers[0].ep_group
+            ep_size = ep_group.world_size if ep_group is not None else 1
+            if trace_enabled:
+                payload = torch.zeros(
+                    sum(math.prod(shape) for shape in shapes),
+                    dtype=torch.int64,
+                    device=group_trackers[0].device,
                 )
-            if len(group_trackers) > 1:
-                for tracker in group_trackers:
-                    if tracker._report_snapshot is None:
-                        tracker.report_snapshot = torch.zeros(
-                            tracker.report_shape,
-                            dtype=torch.int64,
-                            device=tracker.device,
-                        )
-                    elif tracker.report_collective is not None:
-                        tracker.report_snapshot = torch.zeros_like(
-                            tracker.report_snapshot
-                        )
-                        tracker.report_collective = None
-                        tracker.collective_snapshot = None
-                        tracker.collective_rank_counts = None
-                shapes = [tracker.report_snapshot.shape for tracker in group_trackers]
-                assert all(shape[0] == shapes[0][0] for shape in shapes)
-                layer_start = 0
-                summary_start = 0
+                start = 0
                 for shape in shapes:
-                    layer_end = layer_start + shape[1]
-                    layer_slices.append((layer_start, layer_end, shape[2]))
-                    summary_end = summary_start + shape[1]
-                    summary_slices.append((summary_start, summary_end))
-                    layer_start = layer_end
-                    summary_start = summary_end
-                trace_enabled = any(
-                    tracker.config.trace_output_dir for tracker in group_trackers
+                    end = start + math.prod(shape)
+                    payload_slices.append(payload[start:end].view(shape))
+                    start = end
+                for tracker, role_payload in zip(group_trackers, payload_slices):
+                    tracker.report_snapshot = role_payload
+            else:
+                summary_payload = torch.zeros(
+                    (summary_start, ep_size),
+                    dtype=torch.int64,
+                    device=group_trackers[0].device,
                 )
-                ep_group = group_trackers[0].ep_group
-                ep_size = ep_group.world_size if ep_group is not None else 1
-                if trace_enabled:
-                    physical_shape = (
-                        shapes[0][0],
-                        layer_start,
-                        max(shape[2] for shape in shapes),
-                    )
-                    physical_size = math.prod(physical_shape)
-                    collective_payload = torch.zeros(
-                        physical_size + summary_start * ep_size,
-                        dtype=torch.int64,
-                        device=group_trackers[0].device,
-                    )
-                    payload = collective_payload[:physical_size].view(physical_shape)
-                    summary_payload = collective_payload[physical_size:].view(
-                        summary_start, ep_size
-                    )
-                else:
-                    summary_payload = torch.zeros(
-                        (summary_start, ep_size),
-                        dtype=torch.int64,
-                        device=group_trackers[0].device,
-                    )
-                    collective_payload = summary_payload.view(-1)
             self.report_groups.append(
                 _ExpertLoadStatsReportGroup(
                     group_trackers,
-                    layer_slices,
                     payload,
+                    payload_slices,
                     summary_slices,
                     summary_payload,
-                    collective_payload,
+                    iteration=max(
+                        getattr(tracker, "iteration", 0) for tracker in group_trackers
+                    ),
+                    first_trace_step=1,
+                    completed_step=max(
+                        getattr(tracker, "iteration", 0) for tracker in group_trackers
+                    ),
                 )
             )
 
     @property
     def active(self) -> bool:
         return bool(self.trackers) and all(tracker.active for tracker in self.trackers)
+
+    @property
+    def iterations(self) -> list[int]:
+        return [
+            self.iteration_for_tracker(index) for index in range(len(self.trackers))
+        ]
+
+    def iteration_for_tracker(self, index: int) -> int:
+        tracker = self.trackers[index]
+        for report_group in self.report_groups:
+            if tracker in report_group.trackers:
+                return report_group.iteration
+        raise ValueError("Tracker is not registered with an EP report group")
 
     @active.setter
     def active(self, enabled: bool) -> None:
@@ -3175,12 +3135,46 @@ class ExpertLoadStatsGroup:
         is_dummy: bool = False,
         report_step: int | None = None,
     ) -> None:
-        for tracker in self.trackers:
-            tracker.begin_step(num_tokens, is_dummy=is_dummy, report_step=report_step)
+        for report_group in self.report_groups:
+            trackers = report_group.trackers
+            if not all(
+                tracker.active and not tracker.step_pending for tracker in trackers
+            ):
+                continue
+            config = trackers[0].config
+            step = (
+                report_step
+                if trackers[0].compatibility_mode and report_step is not None
+                else report_group.iteration + 1
+            )
+            recording = _step_is_eligible(step, config)
+            sample = _requires_sample(step, config, recording)
+            report_group.step = step
+            report_group.sample_step = sample
+            report_group.report_plan = (
+                _make_report_plan(
+                    step,
+                    config,
+                    trace_slot_available=True,
+                    first_trace_step=report_group.first_trace_step,
+                )
+                if step % config.log_interval == 0
+                else None
+            )
+            for tracker in trackers:
+                tracker.begin_step(
+                    0 if tracker.model_role == "draft" else num_tokens,
+                    is_dummy=is_dummy,
+                    report_step=report_step,
+                    scheduled_step=step,
+                    sample_step=sample,
+                    recording_enabled=recording,
+                )
 
     def set_valid_tokens(self, num_tokens: int) -> None:
         for tracker in self.trackers:
-            tracker.set_valid_tokens(num_tokens)
+            if tracker.model_role != "draft":
+                tracker.set_valid_tokens(num_tokens)
 
     def finish_step(
         self,
@@ -3189,19 +3183,35 @@ class ExpertLoadStatsGroup:
         history_step: int | None = None,
         defer_report: bool = False,
     ) -> None:
-        if len(self.trackers) == 1:
-            self.trackers[0].finish_step(
-                clear_shared=clear_shared,
-                history_step=history_step,
-                defer_report=defer_report,
-            )
-            return
-        for tracker in self.trackers:
-            tracker.finish_step(
-                clear_shared=clear_shared,
-                history_step=history_step,
-                defer_report=True,
-            )
+        for report_group in self.report_groups:
+            trackers = report_group.trackers
+            step = report_group.step
+            if step is None:
+                for tracker in trackers:
+                    tracker.finish_step(
+                        clear_shared=clear_shared,
+                        history_step=history_step,
+                        defer_report=defer_report,
+                    )
+                continue
+            for tracker in trackers:
+                tracker.finish_step(
+                    clear_shared=clear_shared,
+                    history_step=history_step,
+                    defer_report=True,
+                    scheduled_step=step,
+                    sample_step=report_group.sample_step,
+                    report_due=report_group.report_plan is not None,
+                    report_plan=report_group.report_plan,
+                    first_trace_step=report_group.first_trace_step,
+                )
+            report_group.iteration += 1
+            report_group.completed_step = step
+            for tracker in trackers:
+                tracker.iteration = report_group.iteration
+            report_group.step = None
+            report_group.report_plan = None
+            report_group.sample_step = False
         if not defer_report:
             self.flush_pending_reports()
 
@@ -3222,6 +3232,20 @@ class ExpertLoadStatsGroup:
             summary_payload[start:end].copy_(rank_counts)
         return summary_payload
 
+    def _reduce_report_group(self, report_group: _ExpertLoadStatsReportGroup) -> bool:
+        if report_group.payload is None:
+            self._pack_summary_payload(report_group)
+        else:
+            for tracker, role_payload in zip(
+                report_group.trackers, report_group.payload_slices
+            ):
+                if role_payload.data_ptr() != tracker.report_snapshot.data_ptr():
+                    role_payload.copy_(tracker.report_snapshot)
+        assert report_group.collective_payload is not None
+        return _reduce_to_ep_leader(
+            report_group.collective_payload, report_group.trackers[0].ep_group
+        )
+
     def flush_pending_reports(self) -> None:
         for report_group in self.report_groups:
             trackers = report_group.trackers
@@ -3232,39 +3256,16 @@ class ExpertLoadStatsGroup:
                 raise RuntimeError(
                     "Expert-load model roles have diverged reporting steps"
                 )
-            if len(trackers) == 1:
-                tracker = trackers[0]
-                report = pending[0]
-                assert report is not None
-                tracker._queue_report(
-                    report.step_end,
-                    report.plan,
-                    report.trace_generations,
-                    report.summary_generations,
-                    report.maps,
-                )
-                tracker.pending_report = None
-                continue
-            payload = report_group.payload
-            if payload is not None:
-                payload.zero_()
-                for tracker, (layer_start, layer_end, experts) in zip(
-                    trackers, report_group.layer_slices
-                ):
-                    payload[:, layer_start:layer_end, :experts].copy_(
-                        tracker.report_snapshot
-                    )
-            summary_payload = self._pack_summary_payload(report_group)
-            assert report_group.collective_payload is not None
             ep_group = trackers[0].ep_group
-            is_leader = _reduce_to_ep_leader(report_group.collective_payload, ep_group)
-            if is_leader and payload is None:
+            is_leader = self._reduce_report_group(report_group)
+            if is_leader and report_group.payload is None:
+                assert report_group.summary_payload is not None
                 for tracker, report, (start, end) in zip(
                     trackers, pending, report_group.summary_slices
                 ):
                     assert report is not None
                     tracker.reporter._stage_rank_summary(
-                        summary_payload[start:end],
+                        report_group.summary_payload[start:end],
                         report.step_end,
                         ep_group,
                         [
@@ -3278,25 +3279,18 @@ class ExpertLoadStatsGroup:
                         already_reduced=True,
                     )
             elif is_leader:
-                assert payload is not None
-                for index, (tracker, report) in enumerate(zip(trackers, pending)):
+                assert report_group.payload is not None
+                for tracker, report, role_payload in zip(
+                    trackers, pending, report_group.payload_slices
+                ):
                     assert report is not None
-                    report_payload = payload
-                    if report_group.layer_slices:
-                        layer_start, layer_end, experts = report_group.layer_slices[
-                            index
-                        ]
-                        report_payload = payload[:, layer_start:layer_end, :experts]
-                    summary_start, summary_end = report_group.summary_slices[index]
                     tracker._queue_report(
                         report.step_end,
                         report.plan,
                         report.trace_generations,
                         report.summary_generations,
                         report.maps,
-                        payload=report_payload,
-                        already_reduced=True,
-                        rank_counts=summary_payload[summary_start:summary_end],
+                        payload=role_payload,
                     )
         for tracker in self.trackers:
             tracker.pending_report = None
@@ -3324,20 +3318,11 @@ class ExpertLoadStatsGroup:
             ]
             if not trace_trackers:
                 continue
-            step_ends = {tracker.iteration for tracker in trace_trackers}
-            window_sizes = {tracker.config.window_size for tracker in trace_trackers}
-            log_intervals = {tracker.config.log_interval for tracker in trace_trackers}
-            if len(step_ends) != 1 or len(window_sizes) != 1 or len(log_intervals) != 1:
-                logger.warning(
-                    "Dropping expert-load trace window before Elastic EP resize "
-                    "because model roles have diverged report clocks."
-                )
-                continue
-            step_end = next(iter(step_ends))
+            step_end = report_group.completed_step
             steps = _trace_flush_steps(
                 step_end,
                 trace_trackers[0].config,
-                max(tracker.first_trace_step for tracker in trace_trackers),
+                report_group.first_trace_step,
             )
             if not steps:
                 continue
@@ -3368,19 +3353,8 @@ class ExpertLoadStatsGroup:
                 )
                 trace_generations_by_tracker[id(tracker)] = generations_for_steps
 
-            payload = report_group.payload
-            if payload is not None:
-                payload.zero_()
-                for tracker, (layer_start, layer_end, experts) in zip(
-                    trackers, report_group.layer_slices
-                ):
-                    payload[:, layer_start:layer_end, :experts].copy_(
-                        tracker.report_snapshot
-                    )
-            else:
-                payload = trackers[0].report_snapshot
             try:
-                is_leader = _reduce_to_ep_leader(payload, trackers[0].ep_group)
+                is_leader = self._reduce_report_group(report_group)
             except Exception as exc:
                 logger.warning(
                     "Dropping expert-load trace window before Elastic EP resize "
@@ -3390,15 +3364,11 @@ class ExpertLoadStatsGroup:
                 )
                 is_leader = False
             if is_leader:
-                for index, tracker in enumerate(trackers):
+                for tracker, report_payload in zip(
+                    trackers, report_group.payload_slices
+                ):
                     if tracker not in trace_trackers:
                         continue
-                    report_payload = payload
-                    if report_group.layer_slices:
-                        layer_start, layer_end, experts = report_group.layer_slices[
-                            index
-                        ]
-                        report_payload = payload[:, layer_start:layer_end, :experts]
                     trace_generations = trace_generations_by_tracker[id(tracker)]
                     summary_generations = tracker._current_map_generations()
                     maps = tracker._capture_maps(trace_generations, summary_generations)
@@ -3413,7 +3383,6 @@ class ExpertLoadStatsGroup:
                         summary_generations,
                         maps,
                         payload=report_payload,
-                        already_reduced=True,
                     )
             for tracker in trace_trackers:
                 tracker._finalize_pending_trace_steps()
@@ -3423,21 +3392,45 @@ class ExpertLoadStatsGroup:
     def abort_step(self) -> None:
         for tracker in self.trackers:
             tracker.abort_step()
+        for report_group in self.report_groups:
+            report_group.step = None
+            report_group.report_plan = None
+            report_group.sample_step = False
 
     def discard_step(self) -> None:
         for tracker in self.trackers:
             tracker.discard_step()
+        for report_group in self.report_groups:
+            report_group.step = None
+            report_group.report_plan = None
+            report_group.sample_step = False
 
     def reset_trace_window(
         self, resume_iterations: Sequence[int] | None = None
     ) -> None:
         if resume_iterations is not None:
             assert len(resume_iterations) == len(self.trackers)
-        for index, tracker in enumerate(self.trackers):
-            resume_iteration = (
-                resume_iterations[index] if resume_iterations is not None else None
-            )
-            tracker.reset_trace_window(resume_iteration)
+        tracker_index = {
+            id(tracker): index for index, tracker in enumerate(self.trackers)
+        }
+        for report_group in self.report_groups:
+            resume_iteration = report_group.iteration
+            if resume_iterations is not None:
+                resume_iteration = max(
+                    (
+                        resume_iterations[tracker_index[id(tracker)]]
+                        for tracker in report_group.trackers
+                    ),
+                    default=report_group.iteration,
+                )
+            report_group.iteration = max(report_group.iteration, resume_iteration)
+            report_group.completed_step = report_group.iteration
+            report_group.first_trace_step = report_group.iteration + 1
+            report_group.step = None
+            report_group.report_plan = None
+            report_group.sample_step = False
+            for tracker in report_group.trackers:
+                tracker.reset_trace_window(report_group.iteration)
 
     def warmup(self) -> None:
         for tracker in self.trackers:

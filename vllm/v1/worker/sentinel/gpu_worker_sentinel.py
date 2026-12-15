@@ -61,7 +61,7 @@ def _synchronize_expert_load_stats_iterations(
     if stats is None:
         return None
 
-    resume_iterations = [tracker.iteration for tracker in stats.trackers]
+    resume_iterations = stats.iterations
     groups: dict[tuple[int, ...], list[int]] = {}
     for index, tracker in enumerate(stats.trackers):
         ep_group = tracker.ep_group
@@ -81,7 +81,7 @@ def _synchronize_expert_load_stats_iterations(
 
         group_key = "_".join(map(str, ranks))
         prefix = f"ft_stats_clock_{recovery_round}_{group_key}"
-        local_iteration = max(stats.trackers[index].iteration for index in indices)
+        local_iteration = max(stats.iteration_for_tracker(index) for index in indices)
         store.set(f"{prefix}_{ep_group.rank_in_group}", str(local_iteration).encode())
         keys = [f"{prefix}_{rank}" for rank in alive_ranks]
         if timeout is None:

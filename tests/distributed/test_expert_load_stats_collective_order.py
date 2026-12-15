@@ -359,9 +359,21 @@ def _registered_stats_worker(rank: int, init_method: str, trace_dir: str) -> Non
                 "draft",
             ]
             assert stats_group.report_groups[0].payload is not None
-            assert stats_group.report_groups[0].payload.shape == (3, 2, 4)
+            assert stats_group.report_groups[0].payload.shape == (
+                stats.report_snapshot.numel() + draft_stats.report_snapshot.numel(),
+            )
+            assert (
+                stats.report_snapshot.shape
+                == draft_stats.report_snapshot.shape
+                == (
+                    3,
+                    1,
+                    4,
+                )
+            )
             stats_group.active = True
             stats_group.begin_step(2)
+            draft_stats.set_valid_tokens(2)
             if stats.record_layers:
                 routed_ids = torch.tensor(
                     [[0, 1], [2, 3]], dtype=torch.int64, device=device

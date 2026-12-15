@@ -43,7 +43,7 @@ class FakeEplbState:
         self.expert_load_state = expert_load_state
         self.stats_metadata_owner = stats_metadata_owner
         self.add_model_calls: list[tuple[Any, Any, str | None]] = []
-        self.step_calls: list[tuple[bool, bool, bool]] = []
+        self.step_calls: list[tuple[bool, bool]] = []
         self.async_started = False
         self.async_stopped = 0
         self.is_async = True
@@ -62,15 +62,13 @@ class FakeEplbState:
     def _update_layer_should_record(self, *, stats_record: bool) -> None:
         pass
 
-    def step(
+    def advance_step(
         self,
-        is_dummy: bool,
         is_profile: bool,
         *,
         stats_record: bool = False,
-        stats_trace: bool = False,
     ) -> None:
-        self.step_calls.append((is_dummy, is_profile, stats_record))
+        self.step_calls.append((is_profile, stats_record))
 
     def start_async_loop(self) -> None:
         self.async_started = True

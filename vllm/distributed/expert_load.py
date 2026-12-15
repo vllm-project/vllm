@@ -338,21 +338,17 @@ def _record_expert_load(
 def finish_expert_load_iteration(
     counts,
     summary,
-    trace,
     SIZE: tl.constexpr,
-    TRACE: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
-    LATEST: tl.constexpr = False,
     CLEAR_COUNTS: tl.constexpr = True,
+    WRITE_SUMMARY: tl.constexpr = True,
 ):
     offsets = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     mask = offsets < SIZE
     values = tl.load(counts + offsets, mask=mask, other=0)
-    old = tl.load(summary + offsets, mask=mask, other=0)
-    values = values.to(summary.dtype.element_ty)
-    tl.store(summary + offsets, values if LATEST else old + values, mask=mask)
-    if TRACE:
-        tl.store(trace + offsets, values.to(trace.dtype.element_ty), mask=mask)
+    if WRITE_SUMMARY:
+        values = values.to(summary.dtype.element_ty)
+        tl.store(summary + offsets, values, mask=mask)
     if CLEAR_COUNTS:
         tl.store(counts + offsets, 0, mask=mask)
 

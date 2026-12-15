@@ -650,7 +650,6 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             summary_job_owner=self._summary_job_owner,
             settings=self.eplb.stats_settings,
             map_metadata_owner=self.expert_load_stats_metadata,
-            defer_trace_collective=True,
         )
         if target_stats is not None:
             stats_trackers.append(target_stats)
@@ -708,7 +707,6 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             summary_job_owner=self._summary_job_owner,
             settings=self.eplb.stats_settings,
             map_metadata_owner=self.expert_load_stats_metadata,
-            defer_trace_collective=True,
         )
         if isinstance(self.speculator, DraftModelSpeculator):
             self.speculator.set_expert_load_stats(draft_stats)

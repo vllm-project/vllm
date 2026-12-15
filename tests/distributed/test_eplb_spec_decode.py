@@ -10,6 +10,7 @@ import torch
 
 from tests.utils import large_gpu_mark
 from tests.v1.spec_decode.utils import fake_speculative_config
+from vllm.config import EPLBConfig, ParallelConfig
 from vllm.platforms import current_platform
 from vllm.v1.worker.gpu.eplb_utils import EPLBController
 
@@ -57,7 +58,14 @@ def get_model_args(
 class FakeEplbState:
     instances: list[FakeEplbState] = []
 
-    def __init__(self, parallel_config, device: torch.device):
+    def __init__(
+        self,
+        parallel_config,
+        device: torch.device,
+        trace_window_size: int = 0,
+        expert_load_state=None,
+        stats_metadata_owner=None,
+    ):
         self.add_model_calls: list[tuple[object, object, str | None]] = []
         FakeEplbState.instances.append(self)
 
@@ -78,9 +86,12 @@ def dspark_vllm_config():
         hf_config=SimpleNamespace(model_type="deepseek_v4"),
     )
     return SimpleNamespace(
-        parallel_config=SimpleNamespace(
+        parallel_config=ParallelConfig(
+            tensor_parallel_size=2,
+            enable_expert_parallel=True,
             enable_eplb=True,
             enable_elastic_ep=False,
+            eplb_config=EPLBConfig(),
         ),
         speculative_config=fake_speculative_config(
             method="dspark",
