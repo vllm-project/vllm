@@ -12,6 +12,7 @@ from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.flashinfer import has_flashinfer_topk_varlen_gvr2
 from vllm.utils.math_utils import round_up
+from vllm.utils.mem_utils import get_max_shared_memory_bytes
 
 _TOPK_WORKSPACE_BYTES = 1024 * 1024
 _DECODE_BLOCK_N = 64
@@ -428,6 +429,15 @@ def _prefill_logits(
         TILE_R, STAGES, num_warps = 64, 2, 4
     BLOCK_N = 64
     K_TILES = 16
+    # Halve TILE_R until the Q tile and STAGES K tiles fit in shared memory.
+    head_bytes = q.element_size() * max(16, triton.next_power_of_2(q.shape[2]))
+    num_heads_padded = triton.next_power_of_2(q.shape[1])
+    max_shared = get_max_shared_memory_bytes(q.device.index)
+    while (
+        TILE_R > 16
+        and head_bytes * (TILE_R * num_heads_padded + STAGES * BLOCK_N) > max_shared
+    ):
+        TILE_R //= 2
     grid = (
         page_table.shape[0],
         triton.cdiv(min(num_queries, max_query_len), TILE_R),
