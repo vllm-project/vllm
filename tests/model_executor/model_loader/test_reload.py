@@ -17,7 +17,7 @@ from torch.nn.parameter import UninitializedParameter
 
 import vllm.model_executor.model_loader.reload.layerwise as reload_layerwise
 import vllm.model_executor.model_loader.reload.meta as reload_meta
-from vllm.config import CacheConfig, ModelConfig
+from vllm.config import CacheConfig, ModelConfig, WeightTransferConfig
 from vllm.distributed.weight_transfer.sparse_nccl_engine import (
     SparseNCCLWeightTransferEngine,
 )
@@ -1649,6 +1649,52 @@ def test_online_quantize_reload(
         mul_perp = llm.generate_prompt_perplexity(["3 4 = 12"], mask=["3 4 ="])[0]
         add_perp = llm.generate_prompt_perplexity(["3 4 = 7"], mask=["3 4 ="])[0]
         assert add_perp < mul_perp
+
+
+@pytest.mark.skipif(_fp8_reload_unsupported(), reason="Requires FP8 support")
+def test_weight_update_restarted_after_a_failed_chunk(monkeypatch, vllm_runner):
+    """A trainer whose update fails partway starts a new full update; the model
+    must end up exactly as after a clean reload of the same checkpoint."""
+    monkeypatch.setenv("VLLM_RELOAD_MODE", "layerwise")
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    add_model = "inference-optimization/Qwen3-0.6B-debug-add"
+    path = Path(hf_api().snapshot_download(add_model))
+    files = sorted(str(f) for f in path.glob("*.safetensors"))
+
+    def checkpoint():
+        return safetensors_weights_iterator(files, use_tqdm_on_load=False)
+
+    def fails_after_first_q_proj():
+        # leaves the first qkv_proj with only its q shard buffered
+        for name, tensor in checkpoint():
+            yield name, tensor
+            if name.endswith("q_proj.weight"):
+                raise RuntimeError("trainer lost")
+
+    prompt, mask = ["3 4 = 7"], ["3 4 ="]
+    with vllm_runner(
+        model_name="Qwen/Qwen3-0.6B",
+        quantization="fp8_per_tensor",
+        distributed_executor_backend="uni",
+        weight_transfer_config=WeightTransferConfig(backend="inproc"),
+        enable_prefix_caching=False,
+        max_model_len=16,
+        max_num_seqs=1,
+        gpu_memory_utilization=CacheConfig.DEFAULT_GPU_MEMORY_UTILIZATION,
+    ) as runner:
+        runner.collective_rpc("reload_weights", kwargs={"weights_path": add_model})
+        clean = runner.generate_prompt_perplexity(prompt, mask=mask)[0]
+
+        llm = runner.llm
+        llm.init_weight_transfer_engine({"init_info": {}})
+        llm.start_weight_update()
+        with pytest.raises(RuntimeError):
+            llm.update_weights({"update_info": {"weights": fails_after_first_q_proj()}})
+        llm.start_weight_update()
+        llm.update_weights({"update_info": {"weights": checkpoint()}})
+        llm.finish_weight_update()
+
+        assert runner.generate_prompt_perplexity(prompt, mask=mask)[0] == clean
 
 
 class _TwoLayerModel(torch.nn.Module):
