@@ -241,9 +241,9 @@ def test_engine_core_process_shutdown_timeout(
     assert shutdown_calls == [(manager.processes, process_timeout)]
 
 
+@pytest.mark.parametrize("is_rocm", [True, False])
 @pytest.mark.parametrize(
     (
-        "is_rocm",
         "shutdown_state",
         "has_work",
         "shutdown_timeout",
@@ -251,22 +251,14 @@ def test_engine_core_process_shutdown_timeout(
         "expected_calls",
     ),
     [
-        (
-            True,
-            EngineShutdownState.SHUTTING_DOWN,
-            False,
-            0,
-            None,
-            ["shutdown", "freeze"],
-        ),
-        (False, EngineShutdownState.SHUTTING_DOWN, False, 0, None, ["shutdown"]),
-        (True, EngineShutdownState.RUNNING, False, 0, None, ["shutdown"]),
-        (True, EngineShutdownState.SHUTTING_DOWN, True, 0, None, ["shutdown"]),
-        (True, EngineShutdownState.SHUTTING_DOWN, False, 7, None, ["shutdown"]),
-        (True, EngineShutdownState.SHUTTING_DOWN, False, 0, 1, ["shutdown"]),
+        (EngineShutdownState.SHUTTING_DOWN, False, 0, None, ["shutdown", "freeze"]),
+        (EngineShutdownState.RUNNING, False, 0, None, ["shutdown"]),
+        (EngineShutdownState.SHUTTING_DOWN, True, 0, None, ["shutdown"]),
+        (EngineShutdownState.SHUTTING_DOWN, False, 7, None, ["shutdown"]),
+        (EngineShutdownState.SHUTTING_DOWN, False, 0, 1, ["shutdown"]),
     ],
 )
-def test_freeze_gc_after_clean_rocm_engine_core_shutdown(
+def test_freeze_gc_after_clean_engine_core_shutdown(
     monkeypatch: pytest.MonkeyPatch,
     is_rocm: bool,
     shutdown_state: EngineShutdownState,
