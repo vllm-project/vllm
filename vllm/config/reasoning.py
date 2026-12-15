@@ -26,6 +26,11 @@ class ReasoningConfig:
     reasoning_end_str: str = ""
     """String forced when the thinking budget is exhausted."""
 
+    prefer_reasoning_effort: bool = False
+    """On Qwen3.5, let the mapped request effort take precedence over the
+    template's enable_thinking flag. Without an effort, a positive thinking
+    token budget enables thinking. Disabled by default."""
+
     _reasoning_start_token_ids: list[int] | None = field(
         default=None, init=False, repr=False
     )

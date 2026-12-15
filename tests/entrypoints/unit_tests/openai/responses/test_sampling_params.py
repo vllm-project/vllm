@@ -80,6 +80,18 @@ class TestResponsesRequestSamplingParams:
         assert sampling_params.thinking_token_budget == 128
         assert sampling_params.extra_args == {"custom": "value"}
 
+    @pytest.mark.parametrize("stops", [None, [], [7, 8]])
+    @pytest.mark.parametrize("ignore_eos", [False, True])
+    def test_merge_server_stop_ids(self, stops, ignore_eos):
+        request = ResponsesRequest(
+            input="Hello", stop_token_ids=stops, ignore_eos=ignore_eos
+        )
+        defaults = {"stop_token_ids": [8, 9]}
+        params = request.to_sampling_params(32, defaults)
+        assert params.stop_token_ids == ([7, 8, 9] if stops else [8, 9])
+        assert request.stop_token_ids == stops
+        assert defaults == {"stop_token_ids": [8, 9]}
+
     def test_stop_string_conversion(self):
         """Test that single stop string is converted to list."""
         request = ResponsesRequest(

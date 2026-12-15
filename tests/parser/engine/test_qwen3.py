@@ -19,12 +19,16 @@ from tests.parser.engine.streaming_helpers import (
     collect_tool_arguments,
     simulate_tool_streaming,
 )
+from vllm.config import ModelConfig
+from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
 from vllm.parser.engine.parser_engine import ParserEngine
 from vllm.parser.qwen3 import (
     TOOL_CALL_END,
     TOOL_CALL_START,
+    Qwen3Parser,
     qwen3_config,
 )
+from vllm.tokenizers import cached_tokenizer_from_config
 
 
 @pytest.fixture
@@ -1534,3 +1538,65 @@ def test_mimo_preserves_verbatim_parameter_values(
     )
     assert collect_function_name(results) == "run"
     assert json.loads(collect_tool_arguments(results)) == {"text": value}
+
+
+@pytest.fixture(scope="module")
+def qwen35_model():
+    config = ModelConfig(model="Qwen/Qwen3.5-0.8B")
+    return config, cached_tokenizer_from_config(config)
+
+
+@pytest.mark.parametrize("choice", ["auto", "none"])
+@pytest.mark.parametrize("opener", [["<tool_call>"], ["<tool_", "call>"]])
+def test_qwen35_streamed_tool_header(qwen35_model, choice, opener):
+    """The same opener can arrive as a control token or ordinary text."""
+    config, tokenizer = qwen35_model
+    request = ChatCompletionRequest(
+        messages=[{"role": "user", "content": "What's the weather?"}],
+        tools=[{"type": "function", "function": {"name": "weather"}}],
+        tool_choice=choice,
+    )
+    parser = Qwen3Parser(
+        tokenizer,
+        request.tools,
+        model_config=config,
+        chat_template_kwargs={"enable_thinking": False},
+    )
+    chunks = [
+        "Answer: ",
+        *opener,
+        "\n<func",
+        "tion=weather>\n</function>",
+        "</tool_call>",
+    ]
+    results = []
+    for i, text in enumerate(chunks):
+        ids = tokenizer.encode(text, add_special_tokens=False)
+        delta = parser.parse_delta(text, ids, request, finished=i == len(chunks) - 1)
+        results.append((delta, text))
+    if choice == "none":
+        assert collect_content(results) == "".join(chunks)
+        assert collect_function_name(results) is None
+    else:
+        assert collect_content(results).strip() == "Answer:"
+        assert collect_function_name(results) == "weather"
+        assert json.loads(collect_tool_arguments(results)) == {}
+
+
+def test_qwen35_literal_tool_opener(qwen35_model):
+    config, tokenizer = qwen35_model
+    request = ChatCompletionRequest(
+        messages=[{"role": "user", "content": "Explain this tag."}],
+        tools=[{"type": "function", "function": {"name": "weather"}}],
+    )
+    parser = Qwen3Parser(
+        tokenizer,
+        request.tools,
+        model_config=config,
+        chat_template_kwargs={"enable_thinking": False},
+    )
+    chunks = ["Write <tool_", "call> to start a call."]
+    ids = [i for s in chunks for i in tokenizer.encode(s, add_special_tokens=False)]
+    _, text, calls = parser.parse("".join(chunks), request, True, ids)
+    assert text == "".join(chunks)
+    assert not calls
