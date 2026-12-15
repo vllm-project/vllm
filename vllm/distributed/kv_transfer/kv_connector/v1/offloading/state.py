@@ -25,6 +25,7 @@ from vllm.v1.kv_offload.base import (
     OffloadKey,
     ReqContext,
     RequestOffloadingContext,
+    StoreTrigger,
     TierFilter,
     TierMatcher,
     get_offload_block_hash,
@@ -122,6 +123,7 @@ class SchedulerOffloadConfig(NamedTuple):
     # Lookahead block hashes already cover positions past the computed tokens.
     num_hash_lookahead_tokens: int = 0
     cache_hit_alignment_tokens: int | None = None
+    store_triggers: tuple[StoreTrigger, ...] = (StoreTrigger.ON_COMPUTE,)
 
     @property
     def supports_handoff(self) -> bool:
@@ -196,6 +198,12 @@ class SchedulerOffloadConfig(NamedTuple):
         has_partial_recurrent_group = any(
             config.requires_cow_source for config in kv_group_configs
         )
+        store_triggers = spec.store_triggers
+        if StoreTrigger.ON_PREEMPTION in store_triggers and has_partial_recurrent_group:
+            raise ValueError(
+                "store_trigger='on_preemption' is not supported for models with "
+                "Mamba prefix-caching KV cache groups."
+            )
         # Store sub-block tails only when core can reuse them. Recurrent blocks
         # stay unsharded under DCP and must divide the full-attention chunk.
         dcp_world_size = vllm_config.parallel_config.decode_context_parallel_size
@@ -275,6 +283,7 @@ class SchedulerOffloadConfig(NamedTuple):
             ),
             num_hash_lookahead_tokens=vllm_config.num_hash_lookahead_tokens,
             cache_hit_alignment_tokens=cache_hit_alignment,
+            store_triggers=store_triggers,
         )
 
 
