@@ -171,6 +171,16 @@ def test_dspark_context_keys_use_the_fp32_rope_table(drafter, monkeypatch):
     rope = drafter.layers[0].self_attn.rotary_emb
     table = rope.cos_sin_cache
     assert table.dtype == torch.float32
+    # The normalized keys as rotated: K-norm implementations may round a value
+    # near a BF16 midpoint either way, which this test does not judge.
+    normed: list[torch.Tensor] = []
+    rotate = rope.forward_cuda
+
+    def record(positions, query, key=None, *args, **kwargs):
+        normed.append(query.clone())
+        return rotate(positions, query, key, *args, **kwargs)
+
+    monkeypatch.setattr(rope, "forward_cuda", record)
 
     context = torch.randn(NUM_TOKENS, HIDDEN)
     positions = torch.randint(0, MAX_POSITION, (NUM_TOKENS,))
@@ -182,11 +192,14 @@ def test_dspark_context_keys_use_the_fp32_rope_table(drafter, monkeypatch):
     assert len(stored) == NUM_LAYERS
     if not _rotates_off_the_table(ir.ops.rotary_embedding_query_only):
         return
-    # K-norm as the drafter rounds it, then the rotation.
+    # The rotated keys are the layers' QK norm of the projections, to one BF16
+    # rounding.
     kv = drafter._project_muse_context_kv(context)
-    k32 = kv[..., :kv_size].unflatten(-1, (NUM_KV_HEADS, HEAD_DIM)).float()
-    eps = drafter.layers[0].self_attn.rms_norm_eps
-    keys = (k32 * torch.rsqrt(k32.pow(2).mean(-1, keepdim=True) + eps)).to(kv.dtype)
+    raw = kv[..., :kv_size].unflatten(-1, (NUM_KV_HEADS, HEAD_DIM)).contiguous()
+    (keys,) = normed
+    keys = keys.view(raw.shape)
+    reference = drafter.layers[0].self_attn.qk_norm(raw)
+    torch.testing.assert_close(keys, reference, rtol=2**-7, atol=0)
     for layer_idx, (got, k) in enumerate(zip(stored, keys)):
         _assert_rotated(got, k, table, positions, f"context key, layer {layer_idx}")
 

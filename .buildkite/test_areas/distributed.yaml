@@ -118,6 +118,8 @@ steps:
   - vllm/entrypoints/serve/instrumentator/health.py
   - tests/entrypoints/e2e/launchers/api_server/test_multi_api_servers.py
   - tests/v1/e2e/general/test_sharded_sampling.py
+  - vllm/model_executor/models/deepseek_v2.py
+  - vllm/model_executor/models/qwen3_moe.py
   - tests/v1/e2e/spec_decode/mtp/qwen3_5/test_mtp.py
   - tests/v1/e2e/spec_decode/test_sharded_sampling.py
   - tests/v1/e2e/spec_decode/utils.py
@@ -157,6 +159,8 @@ steps:
       - tests/v1/distributed
       - tests/entrypoints/e2e/launchers/api_server/test_multi_api_servers.py
       - tests/v1/e2e/general/test_sharded_sampling.py
+      - vllm/model_executor/models/deepseek_v2.py
+      - vllm/model_executor/models/qwen3_moe.py
       - tests/models/inkling2/test_model.py
       - vllm/models/inkling2/
       - vllm/models/inkling/
@@ -578,6 +582,11 @@ steps:
       - vllm/platforms/rocm.py
       - vllm/models/muse_spark/amd/mono/
       - tests/distributed/test_muse_spark_drafter_fp8_kv.py
+      - vllm/models/muse_spark/amd/
+      - vllm/v1/worker/gpu/sample/gumbel.py
+      - vllm/v1/worker/gpu/spec_decode/draft_logits.py
+      - tests/distributed/test_muse_spark_fused_draft_head.py
+      - tests/models/test_muse_spark_rocm_fused_markov_sampling.py
       commands:
       - export NCCL_CUMEM_HOST_ENABLE=0
       # TODO(akaratza): drop NCCL_RAS_ENABLE once RCCL's RAS thread no longer
@@ -587,6 +596,7 @@ steps:
       - export TORCH_CPP_LOG_LEVEL=INFO
       - torchrun --nproc-per-node=8 examples/features/torchrun/torchrun_dp_example_offline.py --tp-size=2 --pp-size=1 --dp-size=4 --enable-ep
       - pytest -v -s tests/distributed/test_muse_spark_drafter_fp8_kv.py -m 'distributed(num_gpus=8)'
+      - pytest -v -s tests/distributed/test_muse_spark_fused_draft_head.py
 
 # Key kept from the former A100 step's mirror for job history and retries.
 - label: ':amd: (MI355) Distributed'

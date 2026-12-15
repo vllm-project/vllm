@@ -65,13 +65,13 @@ class Sampler:
 
         lp_req_state = LogitsProcRequestState.from_request_state(req_states)
         self.penalties_state = PenaltiesState(vllm_config, lp_req_state)
-        logit_bias_state = LogitBiasState(vllm_config, lp_req_state)
+        self.logit_bias_state = LogitBiasState(vllm_config, lp_req_state)
         bad_words_state = BadWordsState(vllm_config, lp_req_state)
 
         # List order is pipeline order: bias adds, penalties scale, so the
         # two do not commute.
         self.logits_processors: list[LogitsProcessor] = [
-            logit_bias_state,
+            self.logit_bias_state,
             self.penalties_state,
             bad_words_state,
             *custom_logits_processors,
@@ -88,6 +88,10 @@ class Sampler:
         # Whether processing may leave -inf in a request's logits (filters,
         # forcing, logits processors) rather than only scale them.
         self.may_mask_logits = np.zeros(max_num_reqs, dtype=bool)
+        # Whether a logits processor other than `logit_bias_state` (allowed
+        # token ids, logit bias, min_tokens) edits a request's logits (beyond
+        # temperature, min_p, top-k, top-p and the thinking budget).
+        self.uses_logits_processors = np.zeros(max_num_reqs, dtype=bool)
         self.num_speculative_tokens = num_speculative_tokens
         self.return_sampling_mask = return_sampling_mask
         self.use_flashinfer = (
@@ -100,10 +104,14 @@ class Sampler:
 
     def add_request(self, req_idx: int, sampling_params: SamplingParams) -> None:
         needs_processing = self.sampling_states.add_request(req_idx, sampling_params)
-        may_mask = self.sampling_states.masks_logits(req_idx)
-        may_mask |= self.thinking_budget_state.add_request(req_idx, sampling_params)
+        processed = self.thinking_budget_state.add_request(req_idx, sampling_params)
+        uses_processors = False
         for processor in self.logits_processors:
-            may_mask |= processor.add_request(req_idx, sampling_params)
+            used = processor.add_request(req_idx, sampling_params)
+            processed |= used
+            uses_processors |= used and processor is not self.logit_bias_state
+        self.uses_logits_processors[req_idx] = uses_processors
+        may_mask = self.sampling_states.masks_logits(req_idx) or processed
         self.needs_logits_processing[req_idx] = needs_processing or may_mask
         self.may_mask_logits[req_idx] = may_mask
 
