@@ -599,18 +599,21 @@ def test_frontend_endpoint_carries_the_same_stream(random_port, tmp_path):
 
     from .conftest import MockSubscriber
 
+    assert KVEventsConfig().grpc_snapshot
     frontend_endpoint = f"ipc://{tmp_path}/kv"
     config = KVEventsConfig(
         enable_kv_cache_events=True,
         publisher="zmq",
         endpoint=f"tcp://*:{random_port}",
         topic="kv",
+        grpc_snapshot=False,
     )
     config._frontend_endpoint = frontend_endpoint
     publisher = EventPublisherFactory.create(config, DP_RANK)
     resolved = publisher.get_publisher_config()
     assert isinstance(resolved, KVEventsConfig)
     assert resolved._frontend_endpoint == frontend_endpoint
+    assert not resolved.grpc_snapshot
 
     user = MockSubscriber(f"tcp://127.0.0.1:{random_port}", topic="kv")
     frontend = MockSubscriber(frontend_endpoint, topic="kv")
@@ -640,3 +643,25 @@ def test_frontend_endpoint_carries_the_same_stream(random_port, tmp_path):
     config._frontend_endpoint = f"ipc://{tmp_path}/kv-off"
     assert isinstance(EventPublisherFactory.create(config, DP_RANK), NullEventPublisher)
     assert not (tmp_path / "kv-off").exists()
+
+
+def test_rust_snapshot_medium_and_cache_spec_kinds_match_python():
+    """Pin the medium and KVCacheSpecKind strings mirrored in Rust snapshots."""
+    from vllm.distributed.kv_events import MEDIUM_GPU
+    from vllm.v1.kv_cache_interface import KVCacheSpecKind
+
+    assert MEDIUM_GPU == "GPU"
+    tracked = {"full_attention", "mla_attention", "sink_full_attention"}
+    skipped = {
+        "sliding_window",
+        "sliding_window_mla",
+        "mamba",
+        "chunked_local_attention",
+        "encoder_only_attention",
+        "cross_attention",
+        "unknown",
+    }
+    assert {k.value for k in KVCacheSpecKind} == tracked | skipped, (
+        "KVCacheSpecKind changed: update is_tracked_kind in "
+        "rust/src/server/src/grpc/kv_events/snapshot.rs"
+    )
