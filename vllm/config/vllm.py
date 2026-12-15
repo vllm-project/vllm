@@ -3862,7 +3862,8 @@ class VllmConfig:
             # and execute different numbers of all-reduce handoffs.
             if model_config is not None and (
                 (
-                    model_config.architecture == "HYV4ForCausalLM"
+                    model_config.architecture
+                    in ("HYV4ForCausalLM", "HYV4VLForConditionalGeneration")
                     and getattr(model_config.hf_text_config, "enable_ihc", False)
                 )
                 or (

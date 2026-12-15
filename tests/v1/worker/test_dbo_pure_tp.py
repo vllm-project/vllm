@@ -157,9 +157,14 @@ def test_tp_ep_dbo_rejects_backend_owned_communication(backend):
 
 
 @pytest.mark.parametrize("ep", [False, True])
-def test_all_reduce_overlap_rejects_ihc_sequence_parallel(ep):
-    cfg = _config(ep=ep, schedule="all-reduce-overlap" if ep else None)
-    cfg.model_config.architecture = "HYV4ForCausalLM"
+@pytest.mark.parametrize("arch", ["HYV4ForCausalLM", "HYV4VLForConditionalGeneration"])
+def test_all_reduce_overlap_rejects_ihc_sequence_parallel(ep, arch):
+    cfg = _config(
+        ep=ep,
+        mm=(arch == "HYV4VLForConditionalGeneration" and not ep),
+        schedule="all-reduce-overlap" if ep else None,
+    )
+    cfg.model_config.architecture = arch
     assert not VllmConfig._get_dbo_unsupported_features(cfg)
     cfg.model_config.hf_text_config.enable_ihc = True
     unsupported = VllmConfig._get_dbo_unsupported_features(cfg)
@@ -195,70 +200,61 @@ def _parallel(threshold_prefill=8192, threshold_decode=32768):
 
 
 @pytest.mark.parametrize(
-    ("num_tokens", "uniform_decode", "allow", "expected_ubatches"),
+    (
+        "num_tokens",
+        "uniform_decode",
+        "allow",
+        "need_eager",
+        "expected_mode",
+        "expected_ubatches",
+    ),
     [
-        (16384, False, True, 2),  # prefill above its threshold: split
-        (4096, False, True, 1),  # below: whole
-        (16384, True, True, 1),  # a decode step uses the decode threshold
-        (16384, False, False, 1),  # the caller did not allow a split
+        # prefill above its threshold: split
+        (16384, False, True, True, CUDAGraphMode.NONE, 2),
+        # below: whole
+        (4096, False, True, True, CUDAGraphMode.NONE, 1),
+        # a decode step uses the decode threshold
+        (16384, True, True, True, CUDAGraphMode.NONE, 1),
+        # the caller did not allow a split
+        (16384, False, False, True, CUDAGraphMode.NONE, 1),
+        # decode at/above threshold with FULL graph candidate: split eagerly
+        (32768, True, True, False, CUDAGraphMode.NONE, 2),
+        # decode below threshold with FULL graph candidate: keep FULL graph
+        (16384, True, True, False, CUDAGraphMode.FULL, 1),
     ],
 )
 def test_single_dp_rank_splits_on_its_own(
-    num_tokens, uniform_decode, allow, expected_ubatches
+    num_tokens,
+    uniform_decode,
+    allow,
+    need_eager,
+    expected_mode,
+    expected_ubatches,
 ):
+    cg_manager = None
+    if not need_eager:
+        full_desc = BatchExecutionDescriptor(
+            cg_mode=CUDAGraphMode.FULL,
+            num_tokens=num_tokens,
+            num_reqs=num_tokens,
+            uniform_token_count=1,
+        )
+        cg_manager = SimpleNamespace(dispatch=lambda *args, **kwargs: full_desc)
     desc, sync = dispatch_cg_and_sync_dp(
-        None,
-        num_reqs=2,
+        cg_manager,  # type: ignore[arg-type]
+        num_reqs=2 if need_eager else num_tokens,
         num_tokens=num_tokens,
-        uniform_token_count=None,
+        uniform_token_count=None if need_eager else 1,
         dp_size=1,
         dp_rank=0,
-        need_eager=True,
+        need_eager=need_eager,
         parallel_config=_parallel(),
         allow_ubatching=allow,
         uniform_decode=uniform_decode,
     )
     assert sync is None
     assert desc.num_ubatches == expected_ubatches
-    if expected_ubatches > 1:
-        # a split step runs eager
-        assert desc.cg_mode == CUDAGraphMode.NONE
-
-
-@pytest.mark.parametrize(
-    ("threshold_decode", "expected_mode", "expected_ubatches"),
-    [
-        (32, CUDAGraphMode.NONE, 2),  # at/above decode threshold: split eagerly
-        (65536, CUDAGraphMode.FULL, 1),  # below decode threshold: keep FULL graph
-    ],
-)
-def test_all_reduce_overlap_respects_decode_threshold_with_full_cudagraph(
-    threshold_decode, expected_mode, expected_ubatches
-):
-    full_desc = BatchExecutionDescriptor(
-        cg_mode=CUDAGraphMode.FULL,
-        num_tokens=32,
-        num_reqs=32,
-        uniform_token_count=1,
-    )
-    cg_manager = SimpleNamespace(dispatch=lambda *args, **kwargs: full_desc)
-    desc, sync = dispatch_cg_and_sync_dp(
-        cg_manager,  # type: ignore[arg-type]
-        num_reqs=32,
-        num_tokens=32,
-        uniform_token_count=1,
-        dp_size=1,
-        dp_rank=0,
-        need_eager=False,
-        parallel_config=_parallel(
-            threshold_prefill=256, threshold_decode=threshold_decode
-        ),
-        allow_ubatching=True,
-        uniform_decode=True,
-    )
-    assert sync is None
     assert desc.cg_mode == expected_mode
-    assert desc.num_ubatches == expected_ubatches
 
 
 @pytest.mark.parametrize(
