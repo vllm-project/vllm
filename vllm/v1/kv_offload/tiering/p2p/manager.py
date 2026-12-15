@@ -247,7 +247,6 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
 
     cache_hit_source: ClassVar[CacheHitSource] = CacheHitSource.P2P
     tolerates_off_thread_polling: ClassVar[bool] = True
-    supports_kv_regions: ClassVar[bool] = True
 
     def __init__(
         self,
@@ -402,7 +401,7 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
                     config_fields=config_fields,
                     backends=backends,
                     num_threads=int(num_threads),
-                    extra_regions=offloading_spec.extra_kv_regions,
+                    host_layers=parent_ctx.host_layers,
                     ucx_backend_params=ucx_backend_params,
                 )
             except Exception:

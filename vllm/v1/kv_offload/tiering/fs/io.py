@@ -7,9 +7,6 @@ import mmap
 import os
 import threading
 import uuid
-from collections.abc import Sequence
-
-from vllm.v1.kv_offload.region import KVRegion
 
 try:
     from vllm.fs_io_C import (  # pyright: ignore[reportMissingImports]
@@ -69,53 +66,32 @@ def probe_o_direct(directory: str) -> bool:
             os.remove(path)
 
 
-def region_is_o_direct_aligned(region: KVRegion) -> bool:
-    """Whether every row piece of ``region`` meets O_DIRECT's alignment: its
-    address, its length and its offset within the row's file."""
-    align = mmap.PAGESIZE
-    file_offset = 0
-    for segment in region.segments:
-        if (
-            (region.base_addr + segment.offset) % align
-            or segment.stride % align
-            or segment.nbytes % align
-            or file_offset % align
-        ):
-            return False
-        file_offset += segment.nbytes
-    return True
-
-
 def _ensure_dirs(path: str) -> None:
     """Create parent directories of *path* if they don't exist."""
     os.makedirs(os.path.dirname(path), exist_ok=True)
 
 
-def _c_row(row: Sequence[memoryview]) -> memoryview | Sequence[memoryview]:
-    """The C extension takes a contiguous row as one buffer, a split row as a
-    list of its pieces (written and read with vectored I/O)."""
-    return row[0] if len(row) == 1 else row
+def _validate_offsets(view: memoryview, offsets: list[int], block_size: int) -> None:
+    """Raise if any block would read/write past the bounds of `view`.
 
-
-_IOV_MAX = os.sysconf("SC_IOV_MAX")
-
-
-def _writev_all(fd: int, row: Sequence[memoryview], dest_path: str) -> None:
-    for first in range(0, len(row), _IOV_MAX):
-        pieces = row[first : first + _IOV_MAX]
-        if os.writev(fd, pieces) < sum(len(piece) for piece in pieces):
-            # writev(2) sets no errno on a short write, so name the likely
-            # cause. Keep in sync with the message in csrc/fs_io.cpp.
-            raise OSError(
-                f"Encountered short-write error when writing {dest_path}. "
-                "This could be a hardware error or the filesystem may be "
-                "full (ENOSPC)"
+    Without this, an out-of-range offset silently clips to a shorter (or
+    empty) slice instead of failing, since memoryview slicing follows
+    Python's slice-clamping semantics rather than raising.
+    """
+    total_len = len(view.cast("B"))
+    for offset in offsets:
+        if offset < 0 or offset + block_size > total_len:
+            raise ValueError(
+                f"block offset {offset} (block_size {block_size}) is out of "
+                f"bounds for a buffer of size {total_len}"
             )
 
 
 def _store_block(
     dest_path: str,
-    row: Sequence[memoryview],
+    buffer: memoryview,
+    offset: int,
+    block_size: int,
     use_o_direct: bool = True,
 ) -> bool:
     """Write to a temp file then atomically replace the target.
@@ -132,6 +108,9 @@ def _store_block(
     # Ensure parent directories exist
     _ensure_dirs(dest_path)
 
+    # Write block atomically. Cast to a flat byte view so the slice uses byte
+    # indices; the raw memoryview may be multi-dimensional with itemsize > 1.
+    view_slice = buffer.cast("B")[offset : offset + block_size]
     o_direct = O_DIRECT if use_o_direct else 0
     # Only clean up after acquiring our own temp file.
     fd = os.open(
@@ -141,7 +120,15 @@ def _store_block(
     )
     try:
         try:
-            _writev_all(fd, row, dest_path)
+            written = os.write(fd, view_slice)
+            if written < len(view_slice):
+                # write(2) sets no errno on a short write, so name the likely
+                # cause. Keep in sync with the message in csrc/fs_io.cpp.
+                raise OSError(
+                    f"Encountered short-write error when writing {dest_path}. "
+                    "This could be a hardware error or the filesystem may be "
+                    "full (ENOSPC)"
+                )
         finally:
             os.close(fd)
         try:
@@ -164,26 +151,22 @@ def _store_block(
 
 def _load_block(
     source_path: str,
-    row: Sequence[memoryview],
+    view: memoryview,
+    offset: int,
+    block_size: int,
     use_o_direct: bool = True,
 ) -> None:
     """Read one KV block from disk; remove the file only on a provable short
     read (a too-short file is genuine corruption) and leave it untouched on any
     other error."""
     fd: int | None = None
-    row_nbytes = sum(len(piece) for piece in row)
+    view_slice = view.cast("B")[offset : offset + block_size]
     o_direct = O_DIRECT if use_o_direct else 0
 
     try:
         fd = os.open(source_path, os.O_RDONLY | o_direct)
-        bytes_read = 0
-        for first in range(0, len(row), _IOV_MAX):
-            pieces = row[first : first + _IOV_MAX]
-            n = os.readv(fd, pieces)
-            bytes_read += n
-            if n < sum(len(piece) for piece in pieces):
-                break
-        if bytes_read < row_nbytes:
+        bytes_read = os.readv(fd, [view_slice])
+        if bytes_read < block_size:
             # A failure to remove must not mask the short-read error below.
             try:
                 os.remove(source_path)
@@ -193,7 +176,7 @@ def _load_block(
                     source_path,
                     cleanup_exc,
                 )
-            raise OSError(f"Short read: expected {row_nbytes} bytes, read {bytes_read}")
+            raise OSError(f"Short read: expected {block_size} bytes, read {bytes_read}")
     finally:
         if fd is not None:
             os.close(fd)
@@ -201,51 +184,61 @@ def _load_block(
 
 def batch_store_block(
     paths: list[str],
-    rows: Sequence[Sequence[memoryview]],
+    view: memoryview,
+    offsets: list[int],
+    block_size: int,
     use_o_direct: bool = True,
 ) -> int:
-    """Store a batch of KV rows to disk in one call.
+    """Store a batch of KV blocks from a shared buffer to disk in one call.
 
-    Row ``i`` (the concatenation of its pieces) is written atomically to
-    ``paths[i]`` via a temp-file rename. Rows whose file already exists are
+    Each block buffer[offsets[i] : offsets[i]+block_size] is written atomically
+    to paths[i] via a temp-file rename. Blocks whose file already exists are
     skipped. Raises on first error.
 
     Returns:
-        The number of bytes transferred, including rows another writer
+        The number of blocks transferred, including blocks another writer
         published during the call (written, then dropped).
 
     """
+    _validate_offsets(view, offsets, block_size)
+
     if _HAS_FSIO_C:
+        view_B = view.cast("B")
+        view_slices = [view_B[x : x + block_size] for x in offsets]
         tmp_paths = [p + _get_tmp_suffix() for p in paths]
-        return batch_store_block_C(
-            tmp_paths, paths, [_c_row(row) for row in rows], use_o_direct
-        )
+        return batch_store_block_C(tmp_paths, paths, view_slices, use_o_direct)
     return sum(
-        sum(len(piece) for piece in row)
-        for path, row in zip(paths, rows)
-        if _store_block(path, row, use_o_direct)
+        _store_block(path, view, offset, block_size, use_o_direct)
+        for path, offset in zip(paths, offsets)
     )
 
 
 def batch_load_block(
     paths: list[str],
-    rows: Sequence[Sequence[memoryview]],
+    view: memoryview,
+    offsets: list[int],
+    block_size: int,
     use_o_direct: bool = True,
 ) -> None:
-    """Load a batch of KV rows from disk in one call.
+    """Load a batch of KV blocks from disk into a shared buffer in one call.
 
-    ``paths[i]`` is read into the pieces of row ``i``, in order. Raises on
-    first error (see _load_block for the delete-on-short-read policy). On
-    failure the raised OSError carries ``num_succeeded`` = the number of rows
-    loaded before the failing one, so the tier can keep them.
+    Block i is read from source_paths[i] into view[offsets[i] : offsets[i]+block_size].
+    Raises on first error (see _load_block for the delete-on-short-read policy).
+    On failure the raised OSError carries `num_succeeded` = the number of
+    blocks loaded before the failing one, so the tier can keep them.
     """
+    _validate_offsets(view, offsets, block_size)
+
     if _HAS_FSIO_C:
-        return batch_load_block_C(paths, [_c_row(row) for row in rows], use_o_direct)
-    for i, (path, row) in enumerate(zip(paths, rows)):
-        try:
-            _load_block(path, row, use_o_direct)
-        except OSError as exc:
-            # Rows 0..i-1 loaded fine; record the count for partial keep.
-            # The C path sets the same attribute via PyObject_SetAttrString.
-            exc.num_succeeded = i  # type: ignore[attr-defined]
-            raise
+        view_B = view.cast("B")
+        view_slices = [view_B[x : x + block_size] for x in offsets]
+        return batch_load_block_C(paths, view_slices, use_o_direct)
+    else:
+        for i, (path, offset) in enumerate(zip(paths, offsets)):
+            try:
+                _load_block(path, view, offset, block_size, use_o_direct)
+            except OSError as exc:
+                # Blocks 0..i-1 loaded fine; record the count for partial keep.
+                # The C path sets the same attribute via PyObject_SetAttrString.
+                exc.num_succeeded = i  # type: ignore[attr-defined]
+                raise

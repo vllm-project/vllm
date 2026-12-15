@@ -702,7 +702,6 @@ class P2PSession:
                 base_addr=msg[ConnectMsg.BASE_ADDR],
                 num_blocks=msg[ConnectMsg.NUM_BLOCKS],
                 block_len=msg[ConnectMsg.BLOCK_LEN],
-                extra_regions=ConnectMsg.extra_regions(msg),
             )
         except ValueError as exc:
             logger.error("P2PSession %s: rejecting peer connect: %s", self.peer_id, exc)
@@ -777,10 +776,6 @@ class P2PSession:
             ConnectMsg.BLOCK_LEN: self._transport.block_len,
             ConnectMsg.CONFIG_FINGERPRINT: self._transport.config_fingerprint,
             ConnectMsg.HASH_SEED: self._local_hash_seed,
-            ConnectMsg.EXTRA_REGIONS: [
-                [layout.num_rows, [list(piece) for piece in layout.segments]]
-                for layout in self._transport.extra_region_layouts
-            ],
         }
         compat = {
             key: field.value

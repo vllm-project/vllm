@@ -472,7 +472,7 @@ class OffloadingConnectorScheduler:
         )
         self._host_publication_pending = coordinator.has_pending_publication
         with self._manager_locked():
-            manager.attach_region_primary(self._host)
+            manager.attach_host_pool(self._host)
         coordinator.add_publish_listener(
             lambda request, blocks, first_new: self._on_host_published(
                 manager, request, blocks, first_new

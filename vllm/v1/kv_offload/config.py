@@ -7,7 +7,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any
+from typing import Any, NamedTuple
 
 
 class OffloadAccessMode(Enum):
@@ -114,14 +114,21 @@ class OffloadingParallelConfig:
     is_parallelism_agnostic: bool
 
 
+class HostLayer(NamedTuple):
+    address: int
+    stride: int
+    page_bytes: int
+    num_blocks: int
+
+
 @dataclass(frozen=True, slots=True)
 class OffloadingHostPoolConfig:
     """A host pool owned outside the offloading connector (the HiSparse host
     pool) that serves as the primary tier of one cache group's blocks.
 
-    Every rank and the scheduler map it as one shared region. Block ``b``'s
+    Every rank and the scheduler map it as one shared region. Block `b`'s
     bytes are the concatenation of its page in each segment, the segment
-    ``(offset, stride, nbytes)`` placing it at ``offset + b * stride``.
+    `(offset, stride, nbytes)` placing it at `offset + b * stride`.
     """
 
     # SharedOffloadRegion engine id of the mapping.

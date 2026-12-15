@@ -8,7 +8,9 @@ if [ -z "${CUDA_VERSION:-}" ]; then
     exit 0
 fi
 
-uv pip install --system "kvcr==0.2.0"
+# TODO: Use the PyPI wheel once it is published.
+uv pip install --system \
+    "kvcr @ git+https://github.com/ai-dynamo/kvcr.git@5ce23b1527725cf623a3fc7feb94dc6d3d5fafaa"
 
 # Keep only the NIXL wheel matching the CI image's CUDA runtime.
 NIXL_VERSION=$(uv pip show --system nixl | sed -n 's/^Version: //p')

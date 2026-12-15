@@ -291,7 +291,7 @@ def drop_hisparse_host_pool(vllm_config: VllmConfig) -> None:
 
 
 def hisparse_host_pool_offloaded(vllm_config: VllmConfig) -> bool:
-    """Whether a KV offloading connector with secondary tiers manages the
+    """Whether a KV offloading connector with P2P manages the
     HiSparse host pool, so the scheduler maps it."""
     kv_transfer_config = vllm_config.kv_transfer_config
     if kv_transfer_config is None:
@@ -310,7 +310,10 @@ def hisparse_host_pool_offloaded(vllm_config: VllmConfig) -> bool:
         elif (
             connector == "OffloadingConnector"
             and extra_config.get("spec_name") == "TieringOffloadingSpec"
-            and extra_config.get("secondary_tiers")
+            and any(
+                t.get("type") == "p2p"
+                for t in extra_config.get("secondary_tiers") or ()
+            )
         ):
             return True
     return False

@@ -7,7 +7,6 @@ from collections.abc import Iterable
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
-import numpy as np
 import pytest
 import torch
 
@@ -33,7 +32,6 @@ from vllm.v1.kv_offload.base import (
     StoreTrigger,
     make_offload_key,
 )
-from vllm.v1.kv_offload.region import KVRegion, RowSegment
 from vllm.v1.kv_offload.tiering.base import (
     JobResult,
     ParentContext,
@@ -126,21 +124,9 @@ class Setup:
         primary = CPUPrimaryTierOffloadingManager(
             num_chunks=NUM_PRIMARY_CHUNKS, mmap_region=region
         )
-        # Two layer slabs, each holding one page per host block.
-        self.host_bytes = np.zeros(2 * NUM_HOST_BLOCKS * HOST_PAGE_BYTES, np.uint8)
-        host_region = KVRegion(
-            memoryview(self.host_bytes),
-            NUM_HOST_BLOCKS,
-            (
-                RowSegment(0, HOST_PAGE_BYTES, HOST_PAGE_BYTES),
-                RowSegment(
-                    NUM_HOST_BLOCKS * HOST_PAGE_BYTES, HOST_PAGE_BYTES, HOST_PAGE_BYTES
-                ),
-            ),
-        )
         lock = threading.Lock()
         self.tier = ScriptedTier(
-            offloading_spec=SimpleNamespace(extra_kv_regions=(host_region,)),
+            offloading_spec=SimpleNamespace(),
             parent_ctx=ParentContext(lock=lock, kv_view=primary_view),
             tier_type="scripted",
             request_level=request_level,
@@ -150,6 +136,7 @@ class Setup:
             primary_tier=primary,
             secondary_tiers=[self.tier],
             tier_poll_interval_s=0.001 if poll else 0,
+            host_block_bytes=2 * HOST_PAGE_BYTES,
         )
         self.pool = pool or BlockPool(
             NUM_HOST_BLOCKS,
@@ -162,7 +149,7 @@ class Setup:
         self.host = HiSparseHostPrimary(
             self.pool, SOURCE_GROUP, BLOCK_SIZE, request_of=self.requests.get
         )
-        self.manager.attach_region_primary(self.host)
+        self.manager.attach_host_pool(self.host)
 
         self.request = make_request(
             "req", list(range(4 * BLOCK_SIZE)), BLOCK_SIZE, sha256
@@ -575,3 +562,14 @@ def test_off_thread_lookup_of_a_cached_key_asks_for_a_step():
         assert not s.manager.has_pending_work()
     finally:
         s.manager.shutdown()
+
+
+def test_cancel_before_submission_releases_host_reservation():
+    s = Setup()
+    key = s.source_key(0)
+    s.tier.keys.add(key)
+    assert s.manager.commit_hits([key], s.req_context())
+    s.manager.on_request_finished(s.req_context())
+    s.end_step()
+    assert not s.tier.loads
+    assert s.host.lookup(key) is LookupResult.MISS

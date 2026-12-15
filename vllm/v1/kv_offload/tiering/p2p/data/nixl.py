@@ -42,20 +42,19 @@ from collections.abc import Iterable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Any, NamedTuple
 
+import msgspec
 import numpy as np
 
 from vllm.distributed.nixl_utils import NixlWrapper as _NixlAgent
 from vllm.distributed.nixl_utils import nixl_agent_config as _NixlAgentConfig
 from vllm.logger import init_logger
-from vllm.v1.kv_offload.region import KVRegion
+from vllm.v1.kv_offload.config import HostLayer
 from vllm.v1.kv_offload.tiering.nixl_params import to_nixl_param
 from vllm.v1.kv_offload.tiering.p2p.data.base import (
     CancelMode,
     ConnectCompatField,
     DataTransport,
     PollResult,
-    RegionLayout,
-    RowDescriptors,
 )
 
 logger = init_logger(__name__)
@@ -135,6 +134,29 @@ def _is_terminal_state_error(exc: Exception) -> bool:
     return _peer_fault_status(exc) == "NIXL_ERR_REMOTE_DISCONNECT"
 
 
+_HOST_METADATA = b"vllm-host-v1\0"
+
+
+def _descriptors(
+    base: int, count: int, size: int, layers: Sequence[HostLayer]
+) -> list[tuple[int, int, int]]:
+    blocks = [(base + i * size, size, 0) for i in range(count)]
+    if layers:
+        blocks.extend(
+            (layer.address + i * layer.stride, layer.page_bytes, 0)
+            for i in range(layers[0].num_blocks)
+            for layer in layers
+        )
+    return blocks
+
+
+def _expand(rows: np.ndarray, host: np.ndarray, cpu: int, width: int) -> np.ndarray:
+    # Group CPU and host blocks identically at both ends of the transfer.
+    starts = cpu + (rows[host] - cpu) * width
+    pages = starts[:, None] + np.arange(width, dtype=np.int32)
+    return np.concatenate((rows[~host], pages.ravel()))
+
+
 def _in_range(rows: np.ndarray, num_rows: int) -> bool:
     return not len(rows) or (rows.min() >= 0 and rows.max() < num_rows)
 
@@ -175,10 +197,16 @@ class NixlTransport(DataTransport):
         config_fields: dict | None = None,
         backends: list[str] | None = None,
         num_threads: int = 4,
-        extra_regions: Sequence[KVRegion] = (),
+        host_layers: Sequence[HostLayer] = (),
         ucx_backend_params: dict[str, Any] | None = None,
     ) -> None:
-        super().__init__(view, config_fields=config_fields, extra_regions=extra_regions)
+        self._host_layers = tuple(host_layers)
+        if host_layers:
+            config_fields = {
+                **(config_fields or {}),
+                "host_pages_v1": [layer.page_bytes for layer in host_layers],
+            }
+        super().__init__(view, config_fields=config_fields)
         self._agent_name = agent_name
         self._backends = list(backends) if backends else ["UCX"]
         self._num_threads = num_threads
@@ -202,13 +230,7 @@ class NixlTransport(DataTransport):
         self._reg: Any = None
         self._local_dlist: Any = None
         self._remote_dlists: dict[str, object] = {}
-        self._local_rows = RowDescriptors(
-            self._base_addr,
-            self._num_blocks,
-            self._block_len,
-            self.extra_region_layouts,
-        )
-        self._remote_rows: dict[str, RowDescriptors] = {}
+        self._peer_blocks: dict[str, tuple[int, int]] = {}
         self._peer_nixl_names: dict[str, str] = {}
         # transfer_id → _Inflight(peer_id, handle).
         self._inflight: dict[int, _Inflight] = {}
@@ -356,24 +378,35 @@ class NixlTransport(DataTransport):
 
         total_size = self._num_blocks * self._block_len
         reg_descs = [(self._base_addr, total_size, 0, "")]
-        reg_descs += [
-            (region.base_addr, len(region.buffer), 0, "")
-            for region in self._extra_regions
-        ]
+        reg_descs.extend(
+            (
+                layer.address,
+                (layer.num_blocks - 1) * layer.stride + layer.page_bytes,
+                0,
+                "",
+            )
+            for layer in self._host_layers
+        )
         self._reg = self._agent.register_memory(reg_descs, mem_type="DRAM")
 
-        xfer_dlist = self._agent.get_xfer_descs(self._local_rows.descs, mem_type="DRAM")
+        block_tuples = _descriptors(
+            self._base_addr, self._num_blocks, self._block_len, self._host_layers
+        )
+        xfer_dlist = self._agent.get_xfer_descs(block_tuples, mem_type="DRAM")
         self._local_dlist = self._agent.prep_xfer_dlist("NIXL_INIT_AGENT", xfer_dlist)
         logger.info(
             "NixlTransport %s: registered %d blocks in %d regions",
             self._agent_name,
-            self._local_rows.num_rows,
-            1 + len(self._extra_regions),
+            self._num_blocks,
+            1 + len(self._host_layers),
         )
 
     def get_agent_metadata(self) -> bytes:
         assert self._agent is not None
-        return self._agent.get_agent_metadata()
+        metadata = self._agent.get_agent_metadata()
+        if not self._host_layers:
+            return metadata
+        return _HOST_METADATA + msgspec.msgpack.encode((metadata, self._host_layers))
 
     # ------------------------------------------------------------------
     # Peer management
@@ -386,10 +419,9 @@ class NixlTransport(DataTransport):
         base_addr: int,
         num_blocks: int,
         block_len: int,
-        extra_regions: Sequence[RegionLayout] = (),
     ) -> None:
         self.add_remote_peer_async(
-            peer_id, agent_metadata, base_addr, num_blocks, block_len, extra_regions
+            peer_id, agent_metadata, base_addr, num_blocks, block_len
         ).result()
 
     def add_remote_peer_async(
@@ -399,23 +431,30 @@ class NixlTransport(DataTransport):
         base_addr: int,
         num_blocks: int,
         block_len: int,
-        extra_regions: Sequence[RegionLayout] = (),
     ) -> Future[None]:
-        local_pieces = [layout.piece_nbytes for layout in self.extra_region_layouts]
-        remote_pieces = [layout.piece_nbytes for layout in extra_regions]
-        if remote_pieces != local_pieces:
-            raise ValueError(
-                f"extra region layout mismatch from {peer_id}: "
-                f"remote piece sizes={remote_pieces}, local={local_pieces}"
+        host_layers: tuple[HostLayer, ...] = ()
+        if agent_metadata.startswith(_HOST_METADATA):
+            agent_metadata, host_layers = msgspec.msgpack.decode(
+                agent_metadata[len(_HOST_METADATA) :],
+                type=tuple[bytes, tuple[HostLayer, ...]],
             )
+        if len(host_layers) != len(self._host_layers) or any(
+            remote.page_bytes != local.page_bytes
+            or remote.address <= 0
+            or remote.stride < remote.page_bytes
+            or remote.num_blocks <= 0
+            or remote.num_blocks != host_layers[0].num_blocks
+            for local, remote in zip(self._host_layers, host_layers)
+        ):
+            raise ValueError(f"host layer layout mismatch from {peer_id}")
         gen = self._begin_registration(peer_id)
 
         def register() -> None:
-            rows = RowDescriptors(base_addr, num_blocks, block_len, extra_regions)
             nixl_name, remote_dlist = self._build_peer_handles(
-                peer_id, agent_metadata, rows
+                peer_id, agent_metadata, base_addr, num_blocks, block_len, host_layers
             )
-            if not self._publish_peer(peer_id, gen, nixl_name, remote_dlist, rows):
+            counts = (num_blocks, host_layers[0].num_blocks if host_layers else 0)
+            if not self._publish_peer(peer_id, gen, nixl_name, remote_dlist, counts):
                 raise RuntimeError(
                     f"registration for peer {peer_id} was superseded "
                     "(peer removed or re-registered while registering)"
@@ -430,7 +469,7 @@ class NixlTransport(DataTransport):
             self._peer_gen[peer_id] = self._peer_gen.get(peer_id, 0) + 1
             nixl_name = self._peer_nixl_names.pop(peer_id, None)
             dlist = self._remote_dlists.pop(peer_id, None)
-            self._remote_rows.pop(peer_id, None)
+            self._peer_blocks.pop(peer_id, None)
         self._peer_strikes.pop(peer_id, None)
         self._peer_faults.pop(peer_id, None)
         # Transfers still inflight here may still be writing. Retire them so
@@ -458,7 +497,10 @@ class NixlTransport(DataTransport):
         self,
         peer_id: str,
         agent_metadata: bytes,
-        rows: RowDescriptors,
+        base_addr: int,
+        num_blocks: int,
+        block_len: int,
+        host_layers: Sequence[HostLayer],
     ) -> tuple[str, Any]:
         """The expensive half: agent wireup plus one descriptor per piece.
 
@@ -468,7 +510,8 @@ class NixlTransport(DataTransport):
         """
         nixl_name = self._agent.add_remote_agent(agent_metadata)
         try:
-            xfer_dlist = self._agent.get_xfer_descs(rows.descs, mem_type="DRAM")
+            block_descs = _descriptors(base_addr, num_blocks, block_len, host_layers)
+            xfer_dlist = self._agent.get_xfer_descs(block_descs, mem_type="DRAM")
             remote_dlist = self._agent.prep_xfer_dlist(nixl_name, xfer_dlist)
         except Exception:
             # All builds run on the single-worker _reg_executor, so another
@@ -486,7 +529,7 @@ class NixlTransport(DataTransport):
         gen: int,
         nixl_name: str,
         remote_dlist: Any,
-        rows: RowDescriptors,
+        counts: tuple[int, int],
     ) -> bool:
         """Install freshly built handles, unless *gen* is stale.
 
@@ -499,7 +542,7 @@ class NixlTransport(DataTransport):
             if fresh:
                 self._peer_nixl_names[peer_id] = nixl_name
                 # Rows first: write_blocks reads them once it sees the dlist.
-                self._remote_rows[peer_id] = rows
+                self._peer_blocks[peer_id] = counts
                 self._remote_dlists[peer_id] = remote_dlist
         if fresh:
             return True
@@ -576,35 +619,32 @@ class NixlTransport(DataTransport):
             peer_id,
             len(local_idxs),
         )
-        local_rows = np.asarray(local_idxs, dtype=np.int64)
-        remote_rows = np.asarray(remote_idxs, dtype=np.int64)
-        remote_descs = self._remote_rows.get(peer_id)
-        if remote_descs is None:
-            # The peer was removed since its dlist was read.
+        counts = self._peer_blocks.get(peer_id)
+        if counts is None or len(local_idxs) != len(remote_idxs):
             return None
-        if not (
-            len(local_rows) == len(remote_rows)
-            and _in_range(local_rows, self._local_rows.num_rows)
-            and _in_range(remote_rows, remote_descs.num_rows)
-            and np.array_equal(
-                self._local_rows.region[local_rows], remote_descs.region[remote_rows]
-            )
+        remote_cpu, remote_host = counts
+        local_host = self._host_layers[0].num_blocks if self._host_layers else 0
+        local_arr = np.asarray(local_idxs, dtype=np.int64)
+        remote_arr = np.asarray(remote_idxs, dtype=np.int64)
+        if not _in_range(local_arr, self._num_blocks + local_host) or not _in_range(
+            remote_arr, remote_cpu + remote_host
         ):
-            logger.warning(
-                "NixlTransport %s: write_blocks peer=%s pairs rows of different "
-                "regions or rows out of range",
-                self._agent_name,
-                peer_id,
-            )
             return None
+        if self._host_layers:
+            host = local_arr >= self._num_blocks
+            if not np.array_equal(host, remote_arr >= remote_cpu):
+                return None
+            width = len(self._host_layers)
+            local_arr = _expand(local_arr, host, self._num_blocks, width)
+            remote_arr = _expand(remote_arr, host, remote_cpu, width)
         handle = None
         try:
             handle = self._agent.make_prepped_xfer(
                 "WRITE",
                 self._local_dlist,
-                self._local_rows.expand(local_rows),
+                local_arr.astype(np.int32, copy=False),
                 remote_dlist,
-                remote_descs.expand(remote_rows),
+                remote_arr.astype(np.int32, copy=False),
             )
             # transfer() reports a failed post as "ERR" instead of raising.
             if self._agent.transfer(handle) == "ERR":

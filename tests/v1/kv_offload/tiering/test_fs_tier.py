@@ -44,12 +44,8 @@ from vllm.v1.kv_offload.config import (
     OffloadingModelConfig,
     OffloadingParallelConfig,
 )
-from vllm.v1.kv_offload.region import KVRegion, RowSegment
 from vllm.v1.kv_offload.tiering.base import ParentContext, TransferJob
 from vllm.v1.kv_offload.tiering.factory import SecondaryTierFactory
-from vllm.v1.kv_offload.tiering.fs.io import (
-    region_is_o_direct_aligned as io_region_aligned,
-)
 from vllm.v1.kv_offload.tiering.fs.manager import (
     FileSystemTierManager,
 )
@@ -110,7 +106,6 @@ def _make_offloading_spec(
         replicated_layout=replicated_layout,
     )
     spec.blocks_per_chunk = 1
-    spec.extra_kv_regions = ()
     spec.kv_events_config = OffloadingKVEventsConfig(
         enable_kv_cache_events=enable_kv_cache_events,
         self_describing_kv_events=False,
@@ -345,7 +340,7 @@ def test_store_accepts_block_published_by_another_writer(fs_tier, monkeypatch):
     assert len(results) == 1
     assert results[0].success
     # The bytes were written before the rename lost, so they count.
-    assert results[0].transfer_bytes == tier.block_size_bytes
+    assert results[0].transfer_bytes == tier._block_size
     assert os.listdir(os.path.dirname(dest)) == [os.path.basename(dest)]
     with open(dest, "rb") as f:
         assert f.read() == published
@@ -652,7 +647,7 @@ def test_store_load_data_integrity(fs_tier, monkeypatch, use_c_ext, batch_size):
     load_results = drain(tier)
     assert len(load_results) == 1
     assert load_results[0].success
-    assert load_results[0].transfer_bytes == len(keys) * tier.block_size_bytes
+    assert load_results[0].transfer_bytes == len(keys) * tier._block_size
 
     for i, cid in enumerate(load_chunk_ids):
         assert torch.allclose(tensor[cid], expected[i]), (
@@ -677,7 +672,7 @@ def test_store_reports_only_newly_written_blocks(fs_tier, monkeypatch, use_c_ext
     results = drain(tier)
     assert len(results) == 1
     assert results[0].success
-    assert results[0].transfer_bytes == 2 * tier.block_size_bytes
+    assert results[0].transfer_bytes == 2 * tier._block_size
     with open(published, "rb") as f:
         published_bytes = f.read()
 
@@ -687,7 +682,7 @@ def test_store_reports_only_newly_written_blocks(fs_tier, monkeypatch, use_c_ext
     results = drain(tier)
     assert len(results) == 1
     assert results[0].success
-    assert results[0].transfer_bytes == tier.block_size_bytes
+    assert results[0].transfer_bytes == tier._block_size
     with open(published, "rb") as f:
         assert f.read() == published_bytes
     assert os.path.exists(tier.file_mapper.get_file_name(key(3)))
@@ -698,7 +693,7 @@ def test_store_reports_only_newly_written_blocks(fs_tier, monkeypatch, use_c_ext
     assert len(results) == 1
     assert results[0].success
     assert results[0].transfer_bytes == 0
-    assert tier._job_bytes == {}
+    assert tier._job_block_counts == {}
 
 
 def test_tmp_suffix_ignores_global_seed():
@@ -740,7 +735,7 @@ def test_store_load_roundtrip_without_o_direct(tmp_path, monkeypatch):
         n_write_threads=4,
     )
     try:
-        assert not tier._region_o_direct.any()
+        assert tier._use_o_direct is False
 
         keys = [key(0), key(1)]
         expected = tensor[:2].clone()
@@ -755,87 +750,6 @@ def test_store_load_roundtrip_without_o_direct(tmp_path, monkeypatch):
             assert torch.allclose(tensor[bid], expected[i])
     finally:
         tier.shutdown()
-
-
-def _layer_major_region(num_layers: int, num_rows: int, page: int):
-    """A host pool laid out layer-major: layer ``l``'s page of row ``r`` at
-    ``l * num_rows * page + r * page``, so each row has one piece per layer."""
-    buffer = bytearray(num_layers * num_rows * page)
-    segments = tuple(
-        RowSegment(offset=layer * num_rows * page, stride=page, nbytes=page)
-        for layer in range(num_layers)
-    )
-    return buffer, KVRegion(memoryview(buffer), num_rows, segments)
-
-
-@pytest.mark.parametrize("use_c_ext", [True, False])
-def test_split_rows_roundtrip_through_contiguous_files(
-    tmp_path, monkeypatch, use_c_ext
-):
-    """A row split across layer slabs is stored as the concatenation of its
-    pieces and loads back into the pieces of another row, in jobs that mix
-    split rows with the primary tier's contiguous rows."""
-    import vllm.v1.kv_offload.tiering.fs.io as io_mod
-
-    if use_c_ext and not io_mod._HAS_FSIO_C:
-        pytest.skip("fs_io_C extension not built")
-    monkeypatch.setattr(io_mod, "_HAS_FSIO_C", use_c_ext)
-
-    num_layers, num_rows, page = 3, 4, 1000
-    buffer, region = _layer_major_region(num_layers, num_rows, page)
-    rng = np.random.default_rng(0)
-    buffer[:] = rng.integers(0, 256, len(buffer), dtype=np.uint8).tobytes()
-
-    spec = _make_offloading_spec()
-    spec.extra_kv_regions = (region,)
-    primary = _page_aligned_rand_tensor(2, _BLOCK_ELEMENTS)
-    tier = FileSystemTierManager(
-        offloading_spec=spec,
-        parent_ctx=_parent_ctx(memoryview(primary.numpy())),
-        tier_type="fs",
-        root_dir=str(tmp_path),
-        n_read_threads=2,
-        n_write_threads=2,
-    )
-    rows = tier.kv_rows
-    # Global rows 0-1 are the primary tier's; 2-5 are the split region's.
-    expected = {row: b"".join(rows.row_pieces(row)) for row in range(6)}
-    try:
-        keys = [key(10), key(11), key(12)]
-        tier.submit_store(make_job(0, keys[2:], [1]))
-        assert [r.success for r in drain(tier)] == [True]
-        tier.submit_store(make_job(1, keys, [3, 4, 1]))
-        results = drain(tier)
-        assert [r.success for r in results] == [True]
-        row_bytes = num_layers * page
-        # The primary row was already on disk.
-        assert results[0].transfer_bytes == 2 * row_bytes
-        for k, row in zip(keys, [3, 4, 1]):
-            with open(tier.file_mapper.get_file_name(k), "rb") as f:
-                assert f.read() == expected[row]
-
-        buffer[:] = bytes(len(buffer))
-        primary.zero_()
-        tier.submit_load(make_job(2, keys, [5, 2, 0], is_promotion=True))
-        results = drain(tier)
-        assert [r.success for r in results] == [True]
-        assert results[0].transfer_bytes == 2 * row_bytes + primary[0].nbytes
-        assert b"".join(rows.row_pieces(5)) == expected[3]
-        assert b"".join(rows.row_pieces(2)) == expected[4]
-        assert b"".join(rows.row_pieces(0)) == expected[1]
-        assert not any(any(b"".join(rows.row_pieces(r))) for r in (3, 4))
-    finally:
-        tier.shutdown()
-
-
-def test_unaligned_split_rows_use_buffered_io():
-    """O_DIRECT needs every piece aligned in memory and in the row's file;
-    an unaligned layer page must fall back to buffered I/O."""
-    page = mmap.PAGESIZE
-    aligned = KVRegion.from_rows(memoryview(_page_aligned_zero_tensor(2, page).numpy()))
-    assert io_region_aligned(aligned)
-    _, unaligned = _layer_major_region(num_layers=2, num_rows=2, page=page + 512)
-    assert not io_region_aligned(unaligned)
 
 
 @pytest.mark.parametrize("use_c_ext", [True, False])
@@ -863,7 +777,7 @@ def test_store_short_write_names_likely_cause(tmp_path, monkeypatch, use_c_ext):
     resource.setrlimit(resource.RLIMIT_FSIZE, (64 * 1024, hard))
     try:
         with pytest.raises(OSError) as exc_info:
-            io_mod.batch_store_block([str(dest)], [[buf]], use_o_direct=False)
+            io_mod.batch_store_block([str(dest)], buf, [0], block, use_o_direct=False)
     finally:
         resource.setrlimit(resource.RLIMIT_FSIZE, (soft, hard))
         signal.signal(signal.SIGXFSZ, old_handler)

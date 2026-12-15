@@ -42,7 +42,6 @@ from vllm.v1.kv_offload.config import (
     OffloadingModelConfig,
     OffloadingParallelConfig,
 )
-from vllm.v1.kv_offload.region import KVRegion, RowSegment
 from vllm.v1.kv_offload.tiering.base import (
     JobResult,
     ParentContext,
@@ -116,7 +115,6 @@ def _make_offloading_config(
 _OFFLOADING_SPEC = SimpleNamespace(
     config=_make_offloading_config(enable_kv_cache_events=False),
     async_init=False,
-    extra_kv_regions=(),
     blocks_per_chunk=1,
 )
 
@@ -307,7 +305,6 @@ def _make_events_spec(enable_kv_cache_events: bool) -> SimpleNamespace:
     return SimpleNamespace(
         config=_make_offloading_config(enable_kv_cache_events),
         async_init=False,
-        extra_kv_regions=(),
         blocks_per_chunk=1,
         kv_events_config=OffloadingKVEventsConfig(
             enable_kv_cache_events=enable_kv_cache_events,
@@ -1426,7 +1423,6 @@ def test_obj_tier_replicated_layout_collapses_mapper_identity(make_tier):
             False, tp_size=2, world_size=2, rank=1, replicated_layout=True
         ),
         async_init=False,
-        extra_kv_regions=(),
         blocks_per_chunk=1,
         kv_events_config=OffloadingKVEventsConfig(
             enable_kv_cache_events=False,
@@ -1438,7 +1434,6 @@ def test_obj_tier_replicated_layout_collapses_mapper_identity(make_tier):
             False, tp_size=4, world_size=4, rank=3, replicated_layout=True
         ),
         async_init=False,
-        extra_kv_regions=(),
         blocks_per_chunk=1,
         kv_events_config=OffloadingKVEventsConfig(
             enable_kv_cache_events=False,
@@ -1467,7 +1462,6 @@ def test_obj_tier_namespace_includes_blocks_per_chunk(make_tier):
         spec = SimpleNamespace(
             config=_make_offloading_config(False, blocks_per_chunk=blocks_per_chunk),
             async_init=False,
-            extra_kv_regions=(),
             blocks_per_chunk=blocks_per_chunk,
         )
         tiers.append(make_tier(offloading_spec=spec)[0])
@@ -1706,54 +1700,3 @@ def test_obj_tier_eviction_and_cross_tp_restart_promotion(manager_lock):
             shared_objects[tiers[0]._file_mapper.get_file_name(k)]
             == row.numpy().tobytes()
         )
-
-
-def test_split_rows_stage_through_whole_objects():
-    """Rows split into layer pieces upload as one object holding the
-    concatenated pieces and download back into another row's pieces, in a
-    job mixed with the primary tier's rows (which transfer in place)."""
-    num_layers, num_rows, page = 3, 4, 96
-    buffer = np.random.default_rng(0).integers(
-        0, 256, num_layers * num_rows * page, dtype=np.uint8
-    )
-    region = KVRegion(
-        memoryview(buffer),
-        num_rows,
-        tuple(
-            RowSegment(layer * num_rows * page, page, page)
-            for layer in range(num_layers)
-        ),
-    )
-    spec = SimpleNamespace(
-        config=_make_offloading_config(enable_kv_cache_events=False),
-        async_init=False,
-        extra_kv_regions=(region,),
-        blocks_per_chunk=1,
-    )
-    primary = torch.rand((2, _BLOCK_ELEMENTS), dtype=_DTYPE)
-    objects: dict[str, bytes] = {}
-    tier, _ = _make_tier(
-        offloading_spec=spec,
-        primary_kv_view=memoryview(primary.numpy()),
-        shared_objects=objects,
-    )
-    rows = tier.kv_rows
-    expected = {row: b"".join(rows.row_pieces(row)) for row in range(6)}
-    try:
-        keys = [key(1), key(2), key(3)]
-        tier.submit_store(make_job(1, keys, [3, 1, 4]))
-        tier.drain_jobs()
-        assert [r.success for r in tier.get_finished_jobs()] == [True]
-        assert sorted(objects.values()) == sorted(expected[row] for row in (3, 1, 4))
-
-        buffer[:] = 0
-        primary.zero_()
-        tier.submit_load(make_job(2, keys, [5, 0, 2]))
-        tier.drain_jobs()
-        assert [r.success for r in tier.get_finished_jobs()] == [True]
-        assert b"".join(rows.row_pieces(5)) == expected[3]
-        assert b"".join(rows.row_pieces(0)) == expected[1]
-        assert b"".join(rows.row_pieces(2)) == expected[4]
-        assert not any(b"".join(rows.row_pieces(3)))
-    finally:
-        tier.shutdown()

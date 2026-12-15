@@ -342,7 +342,7 @@ def test_hisparse_tp1_host_pool_is_shared_only_when_tiers_offload_it(
     monkeypatch, nested
 ):
     """The scheduler maps the host pool to offload it, so a lone rank
-    shares it exactly when an offloading connector has secondary tiers."""
+    shares it exactly when an offloading connector has P2P enabled."""
     monkeypatch.setattr(
         hisparse_runtime_module, "get_hisparse_backend", CUDAHiSparseBackend
     )
@@ -354,13 +354,15 @@ def test_hisparse_tp1_host_pool_is_shared_only_when_tiers_offload_it(
     )
     tiered = SimpleNamespace(
         parallel_config=parallel,
-        kv_transfer_config=_offloading_transfer_config([{"type": "fs"}], nested=nested),
+        kv_transfer_config=_offloading_transfer_config(
+            [{"type": "p2p"}], nested=nested
+        ),
     )
     assert hisparse_runtime_module.use_shared_hisparse_host_pool(tiered)
 
     untiered = SimpleNamespace(
         parallel_config=parallel,
-        kv_transfer_config=_offloading_transfer_config([], nested=nested),
+        kv_transfer_config=_offloading_transfer_config([{"type": "fs"}], nested=nested),
     )
     assert not hisparse_runtime_module.use_shared_hisparse_host_pool(untiered)
 

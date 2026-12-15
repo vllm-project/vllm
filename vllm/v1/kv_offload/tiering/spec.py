@@ -68,7 +68,11 @@ from vllm.v1.kv_offload.base import (
     OffloadingMetricMetadata,
     StoreTrigger,
 )
-from vllm.v1.kv_offload.config import OffloadingConfig, OffloadingHostPoolConfig
+from vllm.v1.kv_offload.config import (
+    HostLayer,
+    OffloadingConfig,
+    OffloadingHostPoolConfig,
+)
 from vllm.v1.kv_offload.cpu.endpoints.local import LocalCPUEndpoint
 from vllm.v1.kv_offload.cpu.platforms.factory import get_device_runtime
 from vllm.v1.kv_offload.cpu.shared_offload_region import (
@@ -77,7 +81,6 @@ from vllm.v1.kv_offload.cpu.shared_offload_region import (
 )
 from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec
 from vllm.v1.kv_offload.cpu.worker import CPUOffloadingWorker
-from vllm.v1.kv_offload.region import KVRegion, RowSegment
 from vllm.v1.kv_offload.tiering.base import (
     TIER_LABEL,
     ParentContext,
@@ -423,7 +426,6 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
 
         # Scheduler-side mmap (rank=None); kept for cleanup
         self._scheduler_mmap: SharedOffloadRegion | None = None
-        # Scheduler-side mapping of config.host_pool; kept for cleanup
         self._host_pool_mmap: SharedOffloadRegion | None = None
 
         # Set by create_worker when canonical_layout is enabled: True when
@@ -470,10 +472,6 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
                     populate=False,
                 )
                 self._scheduler_mmap = scheduler_mmap
-                if self.config.host_pool is not None:
-                    self.extra_kv_regions = (
-                        self._map_host_pool(self.config.host_pool),
-                    )
 
                 # Create primary tier (CPU-based)
                 primary_tier = CPUPrimaryTierOffloadingManager(
@@ -487,6 +485,9 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
                 parent_ctx = ParentContext(
                     lock=threading.Lock(),
                     kv_view=primary_tier.get_kv_memoryview(),
+                    host_layers=self._map_host_pool(self.config.host_pool)
+                    if self.config.host_pool
+                    else (),
                 )
                 for i, tier_config in enumerate(self.secondary_tier_configs):
                     tier = SecondaryTierFactory.create_secondary_tier(
@@ -507,6 +508,9 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
                     primary_tier=primary_tier,
                     secondary_tiers=secondary_tiers,
                     tier_poll_interval_s=self.tier_poll_interval_s,
+                    host_block_bytes=sum(
+                        layer.page_bytes for layer in parent_ctx.host_layers
+                    ),
                 )
                 self._manager = tiering_manager
             except Exception:
@@ -538,7 +542,6 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
                 if self._host_pool_mmap is not None:
                     self._host_pool_mmap.cleanup()
                     self._host_pool_mmap = None
-                self.extra_kv_regions = ()
                 raise
 
             logger.info(
@@ -564,7 +567,9 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
 
         return self._manager
 
-    def _map_host_pool(self, host_pool: OffloadingHostPoolConfig) -> KVRegion:
+    def _map_host_pool(
+        self, host_pool: OffloadingHostPoolConfig
+    ) -> tuple[HostLayer, ...]:
         """Map the host pool the workers created and kept for the scheduler."""
         self._host_pool_mmap = SharedOffloadRegion(
             engine_id=host_pool.region_id,
@@ -577,10 +582,14 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
         )
         # Every process has mapped it now; a killed engine must not leak it.
         self._host_pool_mmap.unlink()
-        return KVRegion(
-            memoryview(self._host_pool_mmap.base_tensor.numpy()),
-            host_pool.num_blocks,
-            tuple(RowSegment(*segment) for segment in host_pool.segments),
+        for offset, stride, size in host_pool.segments:
+            end = offset + (host_pool.num_blocks - 1) * stride + size
+            if not 0 < size <= stride or offset < 0 or end > host_pool.total_bytes:
+                raise ValueError(f"Invalid host layer span [{offset}, {end})")
+        base = self._host_pool_mmap.base_tensor.data_ptr()
+        return tuple(
+            HostLayer(base + offset, stride, size, host_pool.num_blocks)
+            for offset, stride, size in host_pool.segments
         )
 
     @classmethod

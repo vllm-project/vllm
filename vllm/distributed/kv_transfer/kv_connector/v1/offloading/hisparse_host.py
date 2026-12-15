@@ -23,7 +23,6 @@ from vllm.v1.kv_offload.base import (
     get_offload_group_idx,
     make_offload_key,
 )
-from vllm.v1.kv_offload.tiering.region_primary import RegionPrimary
 from vllm.v1.request import Request
 
 
@@ -34,7 +33,7 @@ class _Restore:
     block: KVCacheBlock | None = None
 
 
-class HiSparseHostPrimary(RegionPrimary):
+class HiSparseHostPrimary:
     """Serve the HiSparse source group's keys from the HiSparse host pool.
 
     The pool's `BlockPool` stays the only allocator and eviction policy of
@@ -133,7 +132,7 @@ class HiSparseHostPrimary(RegionPrimary):
                 del self._reading[key]
 
     def reserve_restores(
-        self, keys: Sequence[OffloadKey], req_context: ReqContext
+        self, keys: Collection[OffloadKey], req_context: ReqContext
     ) -> bool:
         """Claim every one of `keys` for a restore, or none of them.
 
@@ -160,7 +159,7 @@ class HiSparseHostPrimary(RegionPrimary):
             assert restore.block is None
         self._num_unallocated -= len(keys)
 
-    def allocate_restores(self, keys: Sequence[OffloadKey]) -> np.ndarray | None:
+    def allocate_restores(self, keys: Collection[OffloadKey]) -> np.ndarray | None:
         """Allocate blocks for reserved keys, or drop them all if the pool
         cannot hold them."""
         self._num_unallocated -= len(keys)

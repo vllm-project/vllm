@@ -20,7 +20,6 @@ from collections.abc import Iterable
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, ClassVar
 
-import numpy as np
 from typing_extensions import override
 
 from vllm.logger import init_logger
@@ -48,7 +47,6 @@ from vllm.v1.kv_offload.tiering.fs.io import (
     batch_load_block,
     batch_store_block,
     probe_o_direct,
-    region_is_o_direct_aligned,
 )
 from vllm.v1.kv_offload.tiering.fs.thread_pool import DualQueueThreadPool
 
@@ -84,7 +82,6 @@ class FileSystemTierManager(SecondaryTierManager):
 
     allows_deferred_primary: ClassVar[bool] = True
     medium: ClassVar[Medium] = Medium.STORAGE
-    supports_kv_regions: ClassVar[bool] = True
 
     def __init__(
         self,
@@ -152,10 +149,12 @@ class FileSystemTierManager(SecondaryTierManager):
         # the GIL that read cannot observe the finished job without the prior
         # write, so no extra lock is needed (get_finished is itself lock-free).
         self._load_progress: dict[JobId, int] = {}
-        # Bytes per in-flight job, used to report transfer_bytes. Loads count
-        # their rows; stores count the rows actually written (set by the pool
-        # worker, same ordering as _load_progress).
-        self._job_bytes: dict[JobId, int] = {}
+        # Block count per in-flight job, used to report transfer_bytes. Loads
+        # count their keys; stores count the blocks actually written (set by
+        # the pool worker, same ordering as _load_progress).
+        self._job_block_counts: dict[JobId, int] = {}
+
+        self._block_size: int = self.block_size_bytes
 
         # Opt in; FileMapper enables it only for a parallelism-invariant block.
         self.file_mapper = FileMapper.from_offloading_spec(
@@ -183,17 +182,8 @@ class FileSystemTierManager(SecondaryTierManager):
         # rather than failing every block.
         # This can result in a write as part of the probe even if we are in
         # read only mode.
-        o_direct = probe_o_direct(os.path.dirname(config_path))
-        # O_DIRECT needs every piece's address, length and file offset
-        # aligned; a region whose rows are not keeps buffered I/O.
-        self._region_o_direct = np.array(
-            [
-                o_direct and region_is_o_direct_aligned(region)
-                for region in self.kv_rows.regions
-            ]
-        )
-        self._all_o_direct = bool(self._region_o_direct.all())
-        if not o_direct:
+        self._use_o_direct = probe_o_direct(os.path.dirname(config_path))
+        if not self._use_o_direct:
             logger.warning(
                 "O_DIRECT is not supported at '%s'; falling back to buffered "
                 "I/O for the '%s' KV offload tier.",
@@ -224,12 +214,16 @@ class FileSystemTierManager(SecondaryTierManager):
         keys = list(job_metadata.keys)
         self._store_jobs[job_id] = job_metadata
         paths = [self.file_mapper.get_file_name(key) for key in keys]
-        chunk_ids = job_metadata.chunk_ids.tolist()
-        use_o_direct = self._rows_o_direct(job_metadata.chunk_ids)
+        offsets = [int(cid) * self._block_size for cid in job_metadata.chunk_ids]
 
         def store_task() -> None:
-            rows = [self.kv_rows.row_pieces(cid) for cid in chunk_ids]
-            self._job_bytes[job_id] = batch_store_block(paths, rows, use_o_direct)
+            self._job_block_counts[job_id] = batch_store_block(
+                paths,
+                self._primary_kv_view,
+                offsets,
+                self._block_size,
+                self._use_o_direct,
+            )
 
         self._pool.enqueue_store(job_id, 1, [store_task])
 
@@ -248,24 +242,27 @@ class FileSystemTierManager(SecondaryTierManager):
             if not materialized:
                 # Job materialization failed / could not acquire lock;
                 # Setup state for safe job reaping.
-                self._job_bytes[job_id] = 0
+                self._job_block_counts[job_id] = 0
                 self._load_job_keys[job_id] = []
                 return
 
             keys = list(job_metadata.keys)
+            self._job_block_counts[job_id] = len(keys)
             self._load_job_keys[job_id] = list(keys)
             # TODO (varun): Path generation is expensive. Consider doing in
             # Scheduler thread.
             paths = [self.file_mapper.get_file_name(k) for k in keys]
-            chunk_ids = job_metadata.chunk_ids
-            assert len(paths) == len(chunk_ids)
-            self._job_bytes[job_id] = self.kv_rows.rows_nbytes(
-                self._valid_rows(chunk_ids)
-            )
-            rows = [self.kv_rows.row_pieces(cid) for cid in chunk_ids.tolist()]
+            offsets = [int(cid) * self._block_size for cid in job_metadata.chunk_ids]
+            assert len(paths) == len(offsets)
 
             try:
-                batch_load_block(paths, rows, self._rows_o_direct(chunk_ids))
+                batch_load_block(
+                    paths,
+                    self._primary_kv_view,
+                    offsets,
+                    self._block_size,
+                    self._use_o_direct,
+                )
             except OSError as exc:
                 # Runs on the pool worker thread. Record how many blocks loaded
                 # before the failure so get_finished_jobs can keep them; this
@@ -286,16 +283,6 @@ class FileSystemTierManager(SecondaryTierManager):
 
         self._pool.enqueue_load(job_id, 1, [load_task])
 
-    def _valid_rows(self, rows: np.ndarray) -> np.ndarray:
-        """``rows`` within kv_rows; the others fail in the I/O task."""
-        return rows[(rows >= 0) & (rows < self.kv_rows.num_rows)]
-
-    def _rows_o_direct(self, rows: np.ndarray) -> bool:
-        if self._all_o_direct:
-            return True
-        indices = self.kv_rows.region_indices(self._valid_rows(rows))
-        return bool(self._region_o_direct[indices].all())
-
     @override
     def get_finished_jobs(self) -> Iterable[JobResult]:
         """Collect finished jobs; a failed promotion marks only its failed keys
@@ -305,7 +292,10 @@ class FileSystemTierManager(SecondaryTierManager):
             raise next(iter(self._job_errors.values()))
         results = []
         for finished in self._pool.get_finished():
-            transfer_bytes = self._job_bytes.pop(finished.job_id, None)
+            block_count = self._job_block_counts.pop(finished.job_id, None)
+            transfer_bytes = (
+                block_count * self._block_size if block_count is not None else None
+            )
             job = self._store_jobs.pop(finished.job_id, None)
             if job is not None and finished.success:
                 # Successful store makes previously absent keys known-present.

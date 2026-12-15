@@ -84,7 +84,6 @@ def build_hisparse_host_pool_config(
         hisparse_host_pool_offloaded,
         hisparse_host_region_id,
     )
-    from vllm.v1.kv_offload.tiering.factory import SecondaryTierFactory
 
     num_blocks = kv_cache_config.hisparse_host_num_blocks
     if num_blocks is None or not hisparse_host_pool_offloaded(vllm_config):
@@ -102,8 +101,7 @@ def build_hisparse_host_pool_config(
             "size > 1)."
         )
     for tier_config in extra_config.get("secondary_tiers", []):
-        tier_cls = SecondaryTierFactory.get_tier_class(tier_config)
-        if not tier_cls.supports_kv_regions:
+        if tier_config.get("type") != "p2p":
             raise ValueError(
                 f"Secondary tier {tier_config.get('type')!r} cannot move the "
                 "layer-split blocks of the HiSparse host pool."

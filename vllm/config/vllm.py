@@ -1348,14 +1348,9 @@ class VllmConfig:
         self.kv_transfer_config.kv_role = "kv_both"
 
     def _build_hisparse_kv_transfer_config(self) -> None:
-        """Add HiSparse's connectors for `hisparse_config.auto_total_host_mem_gib`,
-        with an indexer offload tier sharing the budget under prefix caching,
-        next to any other connector (e.g. P/D) the user configured.
-
-        A user-configured OffloadingConnector (e.g. with secondary tiers) is
-        that indexer offload tier, and its CPU primary takes its share of the
-        budget too.
-        """
+        """Add HiSparse's connectors for `hisparse_config.auto_total_host_mem_gib`, with
+        an indexer offload tier sharing the budget under prefix caching, next
+        to any other connector (e.g. P/D) the user configured."""
         hisparse_config = self.attention_config.hisparse_config
         if hisparse_config is None or hisparse_config.auto_total_host_mem_gib is None:
             return
@@ -1372,30 +1367,18 @@ class VllmConfig:
             return
         if kv_transfer_config is not None and any(
             kv_transfer_config.has_connector(name)
-            for name in ("HiSparseConnector", "MooncakeStoreConnector")
+            for name in (
+                "HiSparseConnector",
+                "OffloadingConnector",
+                "MooncakeStoreConnector",
+            )
         ):
             raise ValueError(
-                "hisparse_config.auto_total_host_mem_gib adds HiSparseConnector "
-                "itself; remove HiSparseConnector and MooncakeStoreConnector "
+                "hisparse_config.auto_total_host_mem_gib adds HiSparse's connectors "
+                "itself; remove HiSparseConnector and KV offloading connectors "
                 "from --kv-transfer-config, or configure them there without "
                 "hisparse_config.auto_total_host_mem_gib."
             )
-        user_offloading = kv_transfer_config is not None and (
-            kv_transfer_config.has_connector("OffloadingConnector")
-        )
-        if user_offloading:
-            assert kv_transfer_config is not None
-            for connector in kv_transfer_config.connector_entries():
-                extra = connector.get("kv_connector_extra_config") or {}
-                if (
-                    connector.get("kv_connector") == "OffloadingConnector"
-                    and "cpu_bytes_to_use" in extra
-                ):
-                    raise ValueError(
-                        "hisparse_config.auto_total_host_mem_gib sizes the "
-                        "OffloadingConnector's CPU tier; remove its "
-                        "cpu_bytes_to_use."
-                    )
         connectors: list[dict[str, Any]] = [
             {
                 "kv_connector": "HiSparseConnector",
@@ -1405,7 +1388,7 @@ class VllmConfig:
                 },
             }
         ]
-        if self.cache_config.enable_prefix_caching and not user_offloading:
+        if self.cache_config.enable_prefix_caching:
             connectors.append(
                 {"kv_connector": "OffloadingConnector", "kv_role": "kv_both"}
             )

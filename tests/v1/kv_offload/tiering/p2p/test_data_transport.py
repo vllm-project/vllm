@@ -12,9 +12,9 @@ from unittest.mock import MagicMock, patch
 import numpy as np
 import pytest
 
-from vllm.v1.kv_offload.region import KVRegion, RowSegment
+from vllm.v1.kv_offload.config import HostLayer
 from vllm.v1.kv_offload.tiering.p2p.data import nixl as nixl_module
-from vllm.v1.kv_offload.tiering.p2p.data.base import PollResult, RegionLayout
+from vllm.v1.kv_offload.tiering.p2p.data.base import PollResult
 from vllm.v1.kv_offload.tiering.p2p.data.nixl import (
     UCX_ERROR_HANDLING_MODE_KEY,
     NixlTransport,
@@ -1359,86 +1359,68 @@ class TestNixlAgentConfigSelection:
         )
 
 
-class TestSplitRegions:
-    """Rows of an extra region continue the block index space; each row
-    moves as one descriptor per piece."""
+class TestHostLayers:
+    PAGE = 16
 
-    NUM_BLOCKS, BLOCK_LEN = 4, 64
-    LAYERS, ROWS, PAGE = 2, 3, 16
-
-    def _region(self) -> KVRegion:
-        buffer = np.zeros(self.LAYERS * self.ROWS * self.PAGE, dtype=np.uint8)
-        return KVRegion(
-            memoryview(buffer),
-            self.ROWS,
-            tuple(
-                RowSegment(layer * self.ROWS * self.PAGE, self.PAGE, self.PAGE)
-                for layer in range(self.LAYERS)
-            ),
-        )
-
-    def _make_transport(self, region: KVRegion) -> NixlTransport:
-        view = memoryview(np.zeros((self.NUM_BLOCKS, self.BLOCK_LEN), np.uint8))
+    def _make_transport(self, blocks=4, rows=3, addresses=(0x2000, 0x3000), page=PAGE):
+        layers = [HostLayer(addr, page, page, rows) for addr in addresses]
+        view = memoryview(np.zeros((blocks, 64), np.uint8))
         agent = MagicMock()
+        agent.get_agent_metadata.return_value = b"native"
         agent.get_xfer_descs.side_effect = lambda descs, mem_type: list(descs)
         with (
-            patch(
-                "vllm.v1.kv_offload.tiering.p2p.data.nixl._NixlAgent",
-                return_value=agent,
-            ),
-            patch("vllm.v1.kv_offload.tiering.p2p.data.nixl._NixlAgentConfig"),
+            patch.object(nixl_module, "_NixlAgent", return_value=agent),
+            patch.object(nixl_module, "_NixlAgentConfig"),
         ):
-            return NixlTransport("test:1", view, extra_regions=(region,))
+            return NixlTransport("test:1", view, host_layers=layers), agent
 
-    def _remote_layout(self) -> list[RegionLayout]:
-        return [RegionLayout(5, [(0x9000, 0x10, self.PAGE), (0xA000, 0x10, self.PAGE)])]
-
-    def test_registers_every_piece_and_maps_rows_to_pieces(self):
-        region = self._region()
-        transport = self._make_transport(region)
-        agent = transport._agent
-        (reg_descs,), _ = agent.register_memory.call_args
-        assert (region.base_addr, len(region.buffer), 0, "") in reg_descs
-
-        transport.add_remote_peer(
-            "peer", b"meta", 0x1000, 6, self.BLOCK_LEN, self._remote_layout()
-        )
-        remote_descs = agent.get_xfer_descs.call_args_list[-1].args[0].tolist()
-        # Six contiguous blocks, then two pieces per split row.
-        assert remote_descs[6:8] == [[0x9000, self.PAGE, 0], [0xA000, self.PAGE, 0]]
-        assert remote_descs[10:12] == [
-            [0x9020, self.PAGE, 0],
-            [0xA020, self.PAGE, 0],
+    def test_mixed_transfer_across_different_pool_sizes(self):
+        local, agent = self._make_transport()
+        peer, _ = self._make_transport(6, 5, (0x9000, 0xA000))
+        assert local.config_fingerprint == peer.config_fingerprint
+        (registered,), _ = agent.register_memory.call_args
+        assert registered[1:] == [
+            (addr, 3 * self.PAGE, 0, "") for addr in (0x2000, 0x3000)
         ]
-
-        # Local block 1 -> remote block 0; local split row 1 (global row 5)
-        # -> remote split row 2 (global row 8).
-        assert transport.write_blocks("peer", [1, 5], [0, 8]) is not None
-        args = agent.make_prepped_xfer.call_args.args
-        assert args[2].tolist() == [1, 4 + 2, 4 + 3]
-        assert args[4].tolist() == [0, 6 + 4, 6 + 5]
-
-    def test_rejects_rows_of_different_regions(self):
-        transport = self._make_transport(self._region())
-        transport.add_remote_peer(
-            "peer", b"meta", 0x1000, 6, self.BLOCK_LEN, self._remote_layout()
+        local.add_remote_peer(
+            "peer",
+            peer.get_agent_metadata(),
+            peer.base_addr,
+            peer.num_blocks,
+            peer.block_len,
         )
-        assert transport.write_blocks("peer", [5], [0]) is None
-        transport._agent.make_prepped_xfer.assert_not_called()
+        agent.add_remote_agent.assert_called_once_with(b"native")
+        remote = agent.get_xfer_descs.call_args_list[-1].args[0]
+        assert remote[6:8] == [(0x9000, self.PAGE, 0), (0xA000, self.PAGE, 0)]
+        assert remote[10:12] == [(0x9020, self.PAGE, 0), (0xA020, self.PAGE, 0)]
 
-    def test_rejects_peer_with_other_piece_sizes(self):
-        transport = self._make_transport(self._region())
+        # Host block 1 to 2 and CPU block 1 to 0, in one transfer.
+        assert local.write_blocks("peer", [5, 1], [8, 0]) is not None
+        args = agent.make_prepped_xfer.call_args.args
+        assert args[2].tolist() == [1, 6, 7]
+        assert args[4].tolist() == [0, 10, 11]
+
+    def test_rejects_mismatched_or_out_of_range_blocks(self):
+        local, agent = self._make_transport()
+        peer, _ = self._make_transport(6, 5)
+        local.add_remote_peer("peer", peer.get_agent_metadata(), peer.base_addr, 6, 64)
+        assert local.write_blocks("peer", [5], [0]) is None
+        assert local.write_blocks("peer", [7], [6]) is None
+        assert local.write_blocks("peer", [4], [11]) is None
+        agent.make_prepped_xfer.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "addresses,page", [((), 16), ((0x9000,), 16), ((0x9000, 0xA000), 32)]
+    )
+    def test_rejects_incompatible_peer_metadata(self, addresses, page):
+        local, agent = self._make_transport()
+        peer, _ = self._make_transport(addresses=addresses, page=page)
+        assert local.config_fingerprint != peer.config_fingerprint
         with pytest.raises(ValueError, match="layout mismatch"):
-            transport.add_remote_peer(
-                "peer",
-                b"meta",
-                0x1000,
-                6,
-                self.BLOCK_LEN,
-                [RegionLayout(5, [(0x9000, 0x20, 2 * self.PAGE)])],
+            local.add_remote_peer(
+                "peer", peer.get_agent_metadata(), peer.base_addr, 4, 64
             )
-        with pytest.raises(ValueError, match="layout mismatch"):
-            transport.add_remote_peer("peer", b"meta", 0x1000, 6, self.BLOCK_LEN)
+        agent.add_remote_agent.assert_not_called()
 
 
 def test_write_to_a_peer_removed_mid_submit_is_refused(registration_transport):

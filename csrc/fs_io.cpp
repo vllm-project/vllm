@@ -5,11 +5,8 @@
 
 #include <errno.h>
 #include <fcntl.h>
-#include <limits.h>
-#include <sys/uio.h>
 #include <unistd.h>
 
-#include <algorithm>
 #include <filesystem>
 #include <string>
 #include <vector>
@@ -36,87 +33,50 @@ inline int ensure_parent_dirs(const std::string& path) {
   return ec ? ec.value() : 0;
 }
 
-// A row is the concatenation of one or more pieces of memory, moved with one
-// vectored syscall per IOV_MAX pieces.
-using Row = std::vector<struct iovec>;
-
-inline size_t row_size(const Row& row) {
-  size_t size = 0;
-  for (const auto& piece : row) {
-    size += piece.iov_len;
-  }
-  return size;
-}
-
-// Runs readv/writev until the whole row has moved, IOV_MAX pieces at a time.
-// Returns the number of bytes moved, short of the row once a call moves less
-// than it was given (end of file, or a full filesystem); -1 sets errno.
-using VectoredIo = ssize_t (*)(int, const struct iovec*, int);
-
-inline ssize_t transfer_row(int fd, Row row, VectoredIo vectored_io) {
-  size_t moved = 0;
-  size_t first = 0;
-  while (first < row.size()) {
-    const int count =
-        static_cast<int>(std::min<size_t>(row.size() - first, IOV_MAX));
-    size_t requested = 0;
-    for (int i = 0; i < count; ++i) {
-      requested += row[first + i].iov_len;
-    }
-    const ssize_t n = vectored_io(fd, row.data() + first, count);
-    if (n < 0) {
-      if (errno == EINTR) {
-        continue;
-      }
-      return -1;
-    }
-    moved += static_cast<size_t>(n);
-    if (static_cast<size_t>(n) < requested) {
-      break;
-    }
-    first += count;
-  }
-  return static_cast<ssize_t>(moved);
-}
-
 // Returned by _store_block when dest_path already exists and nothing is
 // written.
 constexpr int kAlreadyPresent = -1;
 
-// Returned by _store_block when writev(2) stored only part of a row. It is
+// Returned by _store_block when write(2) stored only part of a block. It is
 // not an errno: a short write sets none, so there is no real one to report.
 constexpr int kShortWrite = -2;
 
-// Core single-row store. Returns 0 on success, kAlreadyPresent if dest_path
-// exists, kShortWrite on a short write, or the errno of the failing step on
-// failure -- captured before any subsequent cleanup call can overwrite it.
-// On failure, the temp file is removed.
+// Core single-block store: src/size are raw pointer + byte count. Returns 0
+// on success, kAlreadyPresent if dest_path exists, kShortWrite on a short
+// write, or the errno of the failing step on failure -- captured before any
+// subsequent cleanup call can overwrite it. On failure, the temp file is
+// removed.
 inline int _store_block(const char* tmp_path, const char* dest_path,
-                        const Row& row, bool use_o_direct) {
+                        const char* src, size_t size, bool use_o_direct) {
   if (access(dest_path, F_OK) == 0) {
     return kAlreadyPresent;
   }
+
   if (const int err = ensure_parent_dirs(dest_path); err != 0) {
     return err;
   }
+
   const int o_direct_flag = use_o_direct ? kODirectFlag : 0;
   const int fd = open(
       tmp_path, O_CREAT | O_EXCL | O_WRONLY | O_TRUNC | o_direct_flag, 0644);
   if (fd < 0) {
     return errno;
   }
-  const ssize_t written = transfer_row(fd, row, writev);
-  if (written < 0 || static_cast<size_t>(written) != row_size(row)) {
+
+  const ssize_t written = write(fd, src, size);
+  if (written < 0 || static_cast<size_t>(written) != size) {
     const int err = written < 0 ? errno : kShortWrite;
     close(fd);  // Best-effort cleanup; the real error is already captured.
     unlink(tmp_path);
     return err;
   }
+
   if (close(fd) != 0) {
     const int err = errno;
     unlink(tmp_path);
     return err;
   }
+
   if (rename(tmp_path, dest_path) != 0) {
     const int err = errno;
     unlink(tmp_path);
@@ -127,35 +87,39 @@ inline int _store_block(const char* tmp_path, const char* dest_path,
     // accounting the block still counts as transferred.
     return err == EEXIST ? 0 : err;
   }
+
   return 0;
 }
 
-// Core single-row load. Returns 0 on success, or the errno of the failing
-// step on failure. Removes the source file ONLY on a provable short read
-// (the read reached end of file before filling the row): stores are atomic,
-// so a too-short file is genuine corruption. Open failures and read errors
-// are transient/ambiguous and leave the file untouched; a close failure
-// after a full read is harmless and does not fail the load.
-inline int _load_block(const char* source_path, const Row& row,
+// Core single-block load: dst/size are raw pointer + byte count. Returns 0
+// on success, or the errno of the failing step on failure. Removes the source
+// file ONLY on a provable short read (the read completed but returned fewer
+// bytes than requested): stores are atomic, so a too-short file is genuine
+// corruption. Open failures and read errors (bytes_read < 0) are
+// transient/ambiguous and leave the file untouched; a close failure after a
+// full read is harmless and does not fail the load.
+inline int _load_block(const char* source_path, char* dst, size_t size,
                        bool use_o_direct) {
   const int o_direct_flag = use_o_direct ? kODirectFlag : 0;
   const int fd = open(source_path, O_RDONLY | o_direct_flag, 0);
   if (fd < 0) {
     return errno;
   }
-  const ssize_t bytes_read = transfer_row(fd, row, readv);
+
+  const ssize_t bytes_read = read(fd, dst, size);
   if (bytes_read < 0) {
     // Transient read error: leave the file untouched.
     const int err = errno;
     close(fd);
     return err;
   }
-  if (static_cast<size_t>(bytes_read) < row_size(row)) {
-    // Provable short read: the row is genuinely corrupt, so remove it.
+  if (static_cast<size_t>(bytes_read) < size) {
+    // Provable short read: the block is genuinely corrupt, so remove it.
     close(fd);
     unlink(source_path);
     return EIO;
   }
+
   // A close error after a successful full read is harmless: the data is
   // already in the destination buffer, so the load succeeds.
   close(fd);
@@ -182,47 +146,17 @@ inline bool extract_str_list(PyObject* list, Py_ssize_t n,
   return true;
 }
 
-// Acquires the buffers of row ``obj``: one bytes-like object, or a list of
-// them (the row's pieces, in order). Appends each acquired buffer
-// to ``held`` (the caller must PyBuffer_Release them all) and its span to
-// ``row``. Returns false with a Python exception set on error.
-inline bool extract_row(PyObject* obj, int flags, std::vector<Py_buffer>& held,
-                        Row& row) {
-  auto add_piece = [&](PyObject* piece) {
-    Py_buffer buf;
-    if (PyObject_GetBuffer(piece, &buf, flags | PyBUF_C_CONTIGUOUS) != 0) {
-      return false;
-    }
-    held.push_back(buf);
-    row.push_back({buf.buf, static_cast<size_t>(buf.len)});
-    return true;
-  };
-  if (!PyList_Check(obj)) {
-    return add_piece(obj);
-  }
-  const Py_ssize_t n = PyList_Size(obj);
-  if (n <= 0) {
-    PyErr_SetString(PyExc_ValueError, "a row needs at least one buffer");
-    return false;
-  }
+// Helper: extract a Py_buffer per element of a list[bytes-like] of length n.
+// On success, `out` holds n acquired buffers (caller must PyBuffer_Release
+// each). On failure, any buffers already acquired are released before
+// returning false, and a Python exception is set.
+inline bool extract_buffer_list(PyObject* list, Py_ssize_t n, int flags,
+                                std::vector<Py_buffer>& out) {
   for (Py_ssize_t i = 0; i < n; i++) {
-    if (!add_piece(PyList_GetItem(obj, i))) {
-      return false;
-    }
-  }
-  return true;
-}
-
-// Acquires every row of ``list`` (length n). On failure every buffer already
-// acquired is released and a Python exception is set.
-inline bool extract_rows(PyObject* list, Py_ssize_t n, int flags,
-                         std::vector<Py_buffer>& held, std::vector<Row>& rows) {
-  for (Py_ssize_t i = 0; i < n; i++) {
-    if (!extract_row(PyList_GetItem(list, i), flags, held, rows[i])) {
-      for (auto& buf : held) {
-        PyBuffer_Release(&buf);
+    if (PyObject_GetBuffer(PyList_GetItem(list, i), &out[i], flags) != 0) {
+      for (Py_ssize_t j = 0; j < i; j++) {
+        PyBuffer_Release(&out[j]);
       }
-      held.clear();
       return false;
     }
   }
@@ -234,6 +168,7 @@ inline void release_buffer_list(std::vector<Py_buffer>& buffers) {
     PyBuffer_Release(&buf);
   }
 }
+
 }  // namespace
 
 /// @brief Check file existence for a batch of paths.
@@ -271,16 +206,14 @@ static PyObject* batch_lookup(PyObject* /*self*/, PyObject* args) {
   return result;
 }
 
-/// @brief Store a batch of rows to disk, one file per row.
-/// @param tmp_paths    list[str] – one temp path per row.
-/// @param dest_paths   list[str] – one destination path per row.
-/// @param buffers      list[bytes-like | list[bytes-like]] – each row as one
-///                     buffer, or as its pieces in order (written with
-///                     writev).
+/// @brief Store a batch of blocks, each from its own buffer, to disk.
+/// @param tmp_paths    list[str] – one temp path per block.
+/// @param dest_paths   list[str] – one destination path per block.
+/// @param buffers      list[bytes-like] – one source buffer per block.
 /// @param use_o_direct bool – whether to open files with O_DIRECT
 ///                     (default True). Ignored where O_DIRECT is unsupported
 ///                     by the platform.
-/// @return int – number of bytes transferred; rows already on disk at the
+/// @return int – number of blocks transferred; blocks already on disk at the
 ///                pre-check are skipped.
 /// @note Releases the GIL for the entire batch. Raises on first error.
 static PyObject* batch_store_block(PyObject* /*self*/, PyObject* args) {
@@ -309,20 +242,21 @@ static PyObject* batch_store_block(PyObject* /*self*/, PyObject* args) {
   if (!extract_str_list(tmp_paths_obj, n, tmp_paths)) return nullptr;
   if (!extract_str_list(dest_paths_obj, n, dest_paths)) return nullptr;
 
-  std::vector<Py_buffer> buffers;
-  std::vector<Row> rows(n);
-  if (!extract_rows(buffers_obj, n, PyBUF_SIMPLE, buffers, rows)) {
+  std::vector<Py_buffer> buffers(n);
+  if (!extract_buffer_list(buffers_obj, n, PyBUF_SIMPLE, buffers)) {
     return nullptr;
   }
 
   Py_ssize_t failed_index = -1;
   int failure_errno = 0;
-  size_t bytes_written = 0;
+  Py_ssize_t num_written = 0;
 
   {
     Py_BEGIN_ALLOW_THREADS for (Py_ssize_t i = 0; i < n; i++) {
+      const char* buf = static_cast<const char*>(buffers[i].buf);
       const int err =
-          _store_block(tmp_paths[i], dest_paths[i], rows[i], use_o_direct);
+          _store_block(tmp_paths[i], dest_paths[i], buf,
+                       static_cast<size_t>(buffers[i].len), use_o_direct);
       if (err == kAlreadyPresent) {
         continue;
       }
@@ -331,7 +265,7 @@ static PyObject* batch_store_block(PyObject* /*self*/, PyObject* args) {
         failure_errno = err;
         break;
       }
-      bytes_written += row_size(rows[i]);
+      num_written++;
     }
     Py_END_ALLOW_THREADS
   }
@@ -353,14 +287,13 @@ static PyObject* batch_store_block(PyObject* /*self*/, PyObject* args) {
                                           dest_paths[failed_index]);
   }
 
-  return PyLong_FromSize_t(bytes_written);
+  return PyLong_FromSsize_t(num_written);
 }
 
-/// @brief Load a batch of rows from disk, one file per row.
-/// @param source_paths list[str] – one source path per row.
-/// @param buffers      list[writable bytes-like | list[writable bytes-like]]
-///                     – each destination row as one buffer, or as its
-///                     pieces in order (read with readv).
+/// @brief Load a batch of blocks from disk, each into its own buffer.
+/// @param source_paths list[str] – one source path per block.
+/// @param buffers      list[writable bytes-like] – one destination buffer
+///                     per block.
 /// @param use_o_direct bool – whether to open files with O_DIRECT
 ///                     (default True). Ignored where O_DIRECT is unsupported
 ///                     by the platform.
@@ -385,9 +318,8 @@ static PyObject* batch_load_block(PyObject* /*self*/, PyObject* args) {
   std::vector<const char*> source_paths(n);
   if (!extract_str_list(source_paths_obj, n, source_paths)) return nullptr;
 
-  std::vector<Py_buffer> buffers;
-  std::vector<Row> rows(n);
-  if (!extract_rows(buffers_obj, n, PyBUF_WRITABLE, buffers, rows)) {
+  std::vector<Py_buffer> buffers(n);
+  if (!extract_buffer_list(buffers_obj, n, PyBUF_WRITABLE, buffers)) {
     return nullptr;
   }
 
@@ -396,7 +328,10 @@ static PyObject* batch_load_block(PyObject* /*self*/, PyObject* args) {
 
   {
     Py_BEGIN_ALLOW_THREADS for (Py_ssize_t i = 0; i < n; i++) {
-      const int err = _load_block(source_paths[i], rows[i], use_o_direct);
+      char* buf = static_cast<char*>(buffers[i].buf);
+      const int err =
+          _load_block(source_paths[i], buf, static_cast<size_t>(buffers[i].len),
+                      use_o_direct);
       if (err != 0) {
         failed_index = i;
         failure_errno = err;
@@ -438,18 +373,18 @@ static PyMethodDef fs_io_C_methods[] = {
      "Check file existence for a batch of paths."},
     {"batch_store_block", batch_store_block, METH_VARARGS,
      "batch_store_block(tmp_paths: list[str], dest_paths: list[str],\n"
-     "                  buffers: list[bytes-like | list[bytes-like]],\n"
+     "                  buffers: list[bytes-like],\n"
      "                  use_o_direct: bool = True) -> int\n"
      "\n"
-     "Store a batch of rows, each one buffer or a list of pieces, to disk. "
-     "Returns the number transferred; rows already on disk are skipped. "
-     "Raises on first error."},
+     "Store a batch of blocks, each from its own buffer, to disk. Returns the "
+     "number transferred; blocks already on disk are skipped. Raises on first "
+     "error."},
     {"batch_load_block", batch_load_block, METH_VARARGS,
      "batch_load_block(source_paths: list[str],\n"
-     "                 buffers: list[writable bytes-like | list[...]],\n"
+     "                 buffers: list[writable bytes-like],\n"
      "                 use_o_direct: bool = True) -> None\n"
      "\n"
-     "Load a batch of rows from disk into corresponding buffers. "
+     "Load a batch of blocks from disk into corresponding buffers. "
      "Raises on first error."},
     {nullptr, nullptr, 0, nullptr},
 };

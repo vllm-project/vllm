@@ -19,7 +19,6 @@ from concurrent.futures import Future
 from types import SimpleNamespace
 from unittest.mock import patch
 
-import msgspec
 import numpy as np
 import pytest
 
@@ -32,7 +31,7 @@ from vllm.v1.kv_offload.base import (
 )
 from vllm.v1.kv_offload.tiering.base import ClaimResult
 from vllm.v1.kv_offload.tiering.manager import TieringTransferJob
-from vllm.v1.kv_offload.tiering.p2p.data.base import ConnectCompatField, RegionLayout
+from vllm.v1.kv_offload.tiering.p2p.data.base import ConnectCompatField
 from vllm.v1.kv_offload.tiering.p2p.data.nixl import UCX_ERROR_HANDLING_MODE_KEY
 from vllm.v1.kv_offload.tiering.p2p.session import (
     LoadResult,
@@ -87,10 +86,8 @@ class FakeDataTransport:
         block_len: int = 4096,
         config_fingerprint: str = "",
         defer_registration: bool = False,
-        extra_region_layouts: list | None = None,
         ucx_error_handling_mode: str = "peer",
     ) -> None:
-        self.extra_region_layouts = extra_region_layouts or []
         # When True, add_remote_peer_async parks the registration until
         # complete_registrations() resolves it, standing in for the real
         # transport's worker thread.
@@ -137,40 +134,23 @@ class FakeDataTransport:
         return b"fake-metadata"
 
     def add_remote_peer(
-        self,
-        peer_id,
-        agent_metadata,
-        base_addr,
-        num_blocks,
-        block_len,
-        extra_regions=(),
+        self, peer_id, agent_metadata, base_addr, num_blocks, block_len
     ) -> None:
         self._remote_peers[peer_id] = {
             ConnectMsg.AGENT_METADATA: agent_metadata,
             ConnectMsg.BASE_ADDR: base_addr,
             "num_blocks": num_blocks,
             "block_len": block_len,
-            "extra_regions": list(extra_regions),
         }
 
     def add_remote_peer_async(
-        self,
-        peer_id,
-        agent_metadata,
-        base_addr,
-        num_blocks,
-        block_len,
-        extra_regions=(),
+        self, peer_id, agent_metadata, base_addr, num_blocks, block_len
     ) -> Future[None]:
-        if [r.piece_nbytes for r in extra_regions] != [
-            r.piece_nbytes for r in self.extra_region_layouts
-        ]:
-            raise ValueError("extra region layout mismatch")
         future: Future[None] = Future()
 
         def apply() -> None:
             self.add_remote_peer(
-                peer_id, agent_metadata, base_addr, num_blocks, block_len, extra_regions
+                peer_id, agent_metadata, base_addr, num_blocks, block_len
             )
 
         if self.defer_registration:
@@ -605,29 +585,6 @@ class TestConnectHandshake:
         session.poll()
         # Queued fetch is now sent.
         assert any(m[TYPE_KEY] == FetchMsg.TYPE for m in conn._sent)
-
-    @pytest.mark.parametrize("matching", [True, False])
-    def test_extra_regions_cross_the_wire(self, matching):
-        """A peer's ConnectMsg, through msgpack, registers its extra region
-        layout; a layout with other piece sizes rejects the peer."""
-        ours = [RegionLayout(4, [(0x9000, 64, 32), (0xA000, 64, 32)])]
-        theirs = ours if matching else [RegionLayout(4, [(0x9000, 64, 64)])]
-        sender, sender_conn, _ = _make_session(
-            transport=FakeDataTransport(extra_region_layouts=theirs),
-            peer_id="local:9000",
-            local_id="peer:8000",
-        )
-        receiver_transport = FakeDataTransport(extra_region_layouts=ours)
-        receiver, conn, _ = _make_session(transport=receiver_transport)
-        connect = next(m for m in sender_conn._sent if m[TYPE_KEY] == ConnectMsg.TYPE)
-        conn.enqueue(msgspec.msgpack.decode(msgspec.msgpack.encode(connect)))
-        receiver.poll()
-        if matching:
-            peer = receiver_transport._remote_peers["peer:8000"]
-            assert peer["extra_regions"] == ours
-        else:
-            assert "peer:8000" not in receiver_transport._remote_peers
-            assert not receiver.alive
 
     def test_block_len_mismatch_marks_dead(self):
         """Mismatched block_len rejects peer and marks connection dead."""

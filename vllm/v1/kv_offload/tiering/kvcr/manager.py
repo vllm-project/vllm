@@ -74,7 +74,6 @@ from vllm.v1.kv_offload.base import (
     get_offload_block_hash,
 )
 from vllm.v1.kv_offload.config import OffloadAccessMode
-from vllm.v1.kv_offload.region import KVRows
 from vllm.v1.kv_offload.tiering.base import (
     JobResult,
     ParentContext,
@@ -215,9 +214,9 @@ class _FrameworkPinAdapter:
             descriptors: dict[BlockKey, list[MemoryRef] | None] = dict.fromkeys(
                 cast(tuple[BlockKey, ...], offload_keys)
             )
-            make_descriptors = self._tier._make_descriptors
+            make_descriptor = self._tier._make_descriptor
             for key, chunk_id in zip(job_keys, job.chunk_ids.tolist()):
-                descriptors[BlockKey(key)] = make_descriptors(chunk_id)
+                descriptors[BlockKey(key)] = [make_descriptor(chunk_id)]
             pin_handle = f"kvcr-job-{job.job_id}"
             self._pin_jobs[pin_handle] = job.job_id
             # A pin request is the demand; the read itself happens remotely.
@@ -252,49 +251,6 @@ class _FrameworkPinAdapter:
         return results
 
 
-class _PoolLayout:
-    """KVCR pools and framework registrations for the rows of a KVRows.
-
-    A single contiguous region keeps the unnamed pool. Otherwise region 0 is
-    pool ``r0`` and each piece size of region ``i`` is pool ``r{i}_{nbytes}``,
-    with one ``pool:segment`` registration per row segment, so a row of a
-    layer-split region is one KVCR key of several labelled pieces.
-    """
-
-    def __init__(self, kv_rows: KVRows) -> None:
-        self.pool_layouts: list[tuple[str, int]] = []
-        self.regions: list[RegionDescriptor] = []
-        self.labels: list[list[str]] = []
-        self.pieces_per_row: dict[str, int] = {}
-        unnamed = len(kv_rows.regions) == 1
-        for index, region in enumerate(kv_rows.regions):
-            labels = []
-            for number, segment in enumerate(region.segments):
-                if unnamed:
-                    pool = label = ""
-                elif index == 0:
-                    assert region.is_contiguous
-                    pool = label = "r0"
-                else:
-                    pool = f"r{index}_{segment.nbytes}"
-                    label = f"{pool}:{number}"
-                if pool not in self.pieces_per_row:
-                    self.pool_layouts.append((pool, segment.nbytes))
-                    self.pieces_per_row[pool] = 0
-                self.pieces_per_row[pool] += 1
-                labels.append(label)
-                self.regions.append(
-                    RegionDescriptor(
-                        addr=region.base_addr + segment.offset,
-                        stride=segment.stride,
-                        size=segment.nbytes,
-                        count=region.num_rows,
-                        label=label,
-                    )
-                )
-            self.labels.append(labels)
-
-
 class _VllmKeyAdapter:
     """Convert between KVCR keys and vLLM key representations."""
 
@@ -326,8 +282,6 @@ _RETAINED_NATIVE_BUFFERS: list[object] = []
 
 class KVCRSecondaryTierManager(SecondaryTierManager):
     """Secondary tier wrapper around the KVCR KV P2P API."""
-
-    supports_kv_regions: ClassVar[bool] = True
 
     # Serves framework pin requests from serve_external_requests(), but only
     # once per step for now: opting in would also poll the KVCR library from
@@ -376,10 +330,7 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
             backpressure_detector,
             access_mode=access_mode,
         )
-        kv_rows = self.kv_rows
-        self._kv_rows = kv_rows
-        layout = _PoolLayout(kv_rows)
-        self._pool_labels = layout.labels
+        primary_kv_view = parent_ctx.kv_view
         selected_policy = _resolve_policy(policy)
         if (kvcr_service_socket_path is None) != (compatibility_digest is None):
             raise ValueError(
@@ -451,19 +402,20 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
                     "kvcr_service_socket_path is configured"
                 )
             else:
-                # secondary_g2_slots rows of each region.
-                pool_sizes = [
-                    secondary_g2_slots * layout.pieces_per_row[pool] * nbytes
-                    for pool, nbytes in layout.pool_layouts
-                ]
-                local_mapping = mmap.mmap(-1, sum(pool_sizes))
+                local_mapping = mmap.mmap(
+                    -1, secondary_g2_slots * self.block_size_bytes
+                )
                 exclude_from_core_dump(local_mapping)
-                address = ctypes.addressof(ctypes.c_char.from_buffer(local_mapping))
-                pools = []
-                for (pool, _), size in zip(layout.pool_layouts, pool_sizes):
-                    pools.append((pool, address, size))
-                    address += size
-                local_dram = LocalDramOptions(pools=pools, backend=local_dram_backend)
+                local_dram = LocalDramOptions(
+                    pools=[
+                        (
+                            "",
+                            ctypes.addressof(ctypes.c_char.from_buffer(local_mapping)),
+                            len(local_mapping),
+                        )
+                    ],
+                    backend=local_dram_backend,
+                )
         guard_config = (
             KVCRGuardConfig(
                 kvcr_service_socket_path=kvcr_service_socket_path,
@@ -485,7 +437,7 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
         try:
             self._kvcr = KVCR(
                 KVCRConfig(
-                    pool_layouts=layout.pool_layouts,
+                    pool_layouts=[("", self.block_size_bytes)],
                     enable_telemetry=enable_telemetry,
                     operation_timeout_ms=operation_timeout_ms,
                     abandon_timeout_ms=abandon_timeout_ms,
@@ -506,7 +458,15 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
                     policy=selected_policy,
                 ),
                 KVCRBackendConfigs(
-                    framework_regions=layout.regions,
+                    framework_regions=[
+                        RegionDescriptor(
+                            addr=ctypes.addressof(
+                                ctypes.c_char.from_buffer(primary_kv_view)
+                            ),
+                            size=self.block_size_bytes,
+                            count=len(primary_kv_view),
+                        )
+                    ],
                     local_dram=local_dram,
                     g3=g3_config,
                     remote_fw_dram=RemoteFWDramOptions(
@@ -521,10 +481,8 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
         except BaseException as exc:
             if not isinstance(exc, Exception) or isinstance(exc, KVCRStartupError):
                 # Native work may still touch these.
-                _RETAINED_NATIVE_BUFFERS.extend(
-                    ctypes.c_char.from_buffer(region.buffer)
-                    for region in kv_rows.regions
-                    if len(region.buffer)
+                _RETAINED_NATIVE_BUFFERS.append(
+                    ctypes.c_char.from_buffer(primary_kv_view)
                 )
                 if local_mapping is not None:
                     _RETAINED_NATIVE_BUFFERS.append(
@@ -559,9 +517,9 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
             )
             return
         blocks = {
-            self._key_adapter.decode_from_framework(key): self._make_descriptors(
-                chunk_id
-            )
+            self._key_adapter.decode_from_framework(key): [
+                self._make_descriptor(chunk_id)
+            ]
             for key, chunk_id in zip(
                 job_metadata.keys, job_metadata.chunk_ids.tolist(), strict=True
             )
@@ -585,9 +543,9 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
     @override
     def submit_store(self, job_metadata: TransferJob) -> None:
         blocks = {
-            self._key_adapter.decode_from_framework(key): self._make_descriptors(
-                chunk_id
-            )
+            self._key_adapter.decode_from_framework(key): [
+                self._make_descriptor(chunk_id)
+            ]
             for key, chunk_id in zip(
                 job_metadata.keys, job_metadata.chunk_ids.tolist(), strict=True
             )
@@ -787,11 +745,8 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
             )
         )
 
-    def _make_descriptors(self, chunk_id: int) -> list[MemoryRef]:
-        region, row = self._kv_rows.locate(chunk_id)
-        return [
-            MemoryRef(
-                end_point_name=self._nixl_agent_name, label=label, element_index=row
-            )
-            for label in self._pool_labels[region]
-        ]
+    def _make_descriptor(self, chunk_id: int) -> MemoryRef:
+        return MemoryRef(
+            end_point_name=self._nixl_agent_name,
+            element_index=chunk_id,
+        )

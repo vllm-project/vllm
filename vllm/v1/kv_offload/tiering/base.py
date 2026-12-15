@@ -7,7 +7,6 @@ import time
 from abc import ABC, abstractmethod
 from collections.abc import Collection, Iterable
 from dataclasses import dataclass
-from functools import cached_property
 from typing import TYPE_CHECKING, Any, ClassVar, NamedTuple
 
 import numpy as np
@@ -24,8 +23,7 @@ from vllm.v1.kv_offload.base import (
     RequestOffloadingContext,
     ScheduleEndContext,
 )
-from vllm.v1.kv_offload.config import OffloadAccessMode
-from vllm.v1.kv_offload.region import KVRegion, KVRows
+from vllm.v1.kv_offload.config import HostLayer, OffloadAccessMode
 from vllm.v1.kv_offload.tiering.backpressure import (
     BackpressureDetector,
 )
@@ -184,6 +182,7 @@ class ParentContext:
     lock: threading.Lock
     # The primary tier's KV buffer.
     kv_view: memoryview
+    host_layers: tuple[HostLayer, ...] = ()
 
 
 class ParentManager(ABC):
@@ -283,9 +282,6 @@ class SecondaryTierManager(ABC):
     """
 
     medium: ClassVar[Medium | None] = None
-    # Whether the tier moves any row of kv_rows. A tier that only handles the
-    # CPU primary tier's rows cannot run alongside extra host regions.
-    supports_kv_regions: ClassVar[bool] = False
     # Cache tier reported for hits served from this tier. Derived from
     # ``medium`` unless a subclass sets it; ``None`` medium means unknown.
     cache_hit_source: ClassVar[CacheHitSource] = CacheHitSource.EXTERNAL_UNSPECIFIED
@@ -359,18 +355,6 @@ class SecondaryTierManager(ABC):
     @property
     def block_size_bytes(self) -> int:
         return self._block_size_bytes
-
-    @cached_property
-    def kv_rows(self) -> KVRows:
-        """The rows TransferJob.chunk_ids index: the CPU primary tier's rows
-        first, then those of host pools the offloading connector maps but
-        does not own, whose rows may be split into pieces."""
-        return KVRows(
-            (
-                KVRegion.from_rows(self._primary_kv_view),
-                *self._offloading_spec.extra_kv_regions,
-            )
-        )
 
     @property
     def bp_detector(self) -> BackpressureDetector | None:

@@ -68,24 +68,6 @@ block, and the hash unit must be divisible by the DCP size.
 Partial-tail reuse follows the hit alignment and the EAGLE/MTP hash lookahead
 resolved by the core prefix cache.
 
-## HiSparse models
-
-Under HiSparse, the CPU tier holds only the indexer group. Secondary tiers
-also store and restore the HiSparse host pool, addressed in place as the
-primary tier of the sparse-attention group. Size both pools with
-`--attention-config.hisparse_config.auto_total_host_mem_gib` and leave
-`cpu_bytes_to_use` out:
-
-```bash
-vllm serve DSA_MODEL \
-    --attention-config.hisparse_config.auto_total_host_mem_gib 64 \
-    --kv-transfer-config '{"kv_connector": "OffloadingConnector",
-        "kv_role": "kv_both", "kv_connector_extra_config": {
-        "secondary_tiers": [{"type": "fs", "root_dir": "/mnt/kv"}]}}'
-```
-
-See [HiSparse](../design/hisparse.md#offloading-the-host-pool).
-
 ## Single-Tier Setup (CPU Only)
 
 ```bash
@@ -387,7 +369,7 @@ Most tiers only ever see the scheduler thread, which holds the lock for the leng
 Two consequences worth knowing:
 
 - Any tier can be reached from that thread indirectly, because serving a peer looks keys up through the tiering manager, which fans out to the other tiers. Tier state must therefore not assume a particular thread, only that the manager lock is held.
-- Work the thread deliberately leaves alone is batched per step: a promotion it initiates is submitted at the next `on_schedule_end()`, not immediately. Only an engine step submits that promotion and collects its completion, so the thread wakes an idle engine for one step when it leaves such work, as it does when a peer asks for HiSparse host pages, which are served only from the scheduler thread. An engine with nothing left for a step goes idle. Work the thread can finish by itself, such as serving a peer's lookup and fetch, does not count as pending, so a producer that peers keep fetching from still goes idle. A promotion in flight still counts, since it emits KV events when it lands. Pause does not stop the P2P server either: it stops scheduling and quiesces the device, and a paused engine keeps serving peers from its CPU tier.
+- Work the thread deliberately leaves alone is batched per step: a promotion it initiates is submitted at the next `on_schedule_end()`, not immediately. Because only an engine step submits that promotion and collects its completion, a multi-tier setup that includes an opted-in tier (for example `p2p` alongside `fs`) keeps the engine stepping even when idle, so pause and graceful shutdown wait there too. A setup whose only secondary tier is the opted-in one still goes idle, since a peer's claim cannot promote out of it. Work the thread can finish by itself, such as serving a peer's lookup and fetch, does not count as pending, so a producer that peers keep fetching from still goes idle. A promotion in flight still counts, since it emits KV events when it lands. Pause does not stop the P2P server either: it stops scheduling and quiesces the device, and a paused engine keeps serving peers from its CPU tier.
 
 Setting `tier_poll_interval_s` to `0` disables the thread; opted-in tiers then get serviced once per engine step, as they were before it existed. With the thread disabled the engine keeps stepping for such a tier's lifetime, so an idle engine does not report itself idle and pause and graceful shutdown do not complete on their own. A round that keeps failing does not stop the thread: after 30 s of consecutive failures it backs off to a slower interval — the larger of 1 s and `tier_poll_interval_s` — and keeps retrying, so peers are still served while the engine is idle. Failing rounds log at most one message every 30 s: a full traceback for the first failure of a run, a one-line summary for the rest.
 

@@ -68,8 +68,6 @@ compatible model configurations (model, dtype, block sizes). Mismatches
 are rejected during the handshake.
 """
 
-from vllm.v1.kv_offload.tiering.p2p.data.base import RegionLayout
-
 TYPE_KEY = "type"
 
 
@@ -130,10 +128,6 @@ class ConnectMsg:
             if set, otherwise the built-in default). Block hashes chain from a
             seed derived from it, so peers with different values compute
             different hashes for identical content and must not exchange blocks.
-        EXTRA_REGIONS: Optional. The peer's extra regions, whose rows continue
-            the block index space: a list of ``[num_rows, [[addr, stride,
-            nbytes], ...]]``, one segment triple per piece of a row. Absent
-            means none. Piece sizes must match between peers.
         TRANSPORT_COMPAT: Dict of transport-declared values peers must agree
             on, keyed by wire name (see
             DataTransport.connect_compat_fields). A key absent from the dict
@@ -148,7 +142,6 @@ class ConnectMsg:
     BLOCK_LEN = "block_len"
     CONFIG_FINGERPRINT = "config_fingerprint"
     HASH_SEED = "hash_seed"
-    EXTRA_REGIONS = "extra_regions"
     TRANSPORT_COMPAT = "transport_compat"
 
     @staticmethod
@@ -160,28 +153,8 @@ class ConnectMsg:
         _require_pos_int(msg, ConnectMsg.NUM_BLOCKS)
         _require_pos_int(msg, ConnectMsg.BLOCK_LEN)
         _require(msg, ConnectMsg.HASH_SEED, str)
-        ConnectMsg.extra_regions(msg)
         if ConnectMsg.TRANSPORT_COMPAT in msg:
             _require(msg, ConnectMsg.TRANSPORT_COMPAT, dict)
-
-    @staticmethod
-    def extra_regions(msg: dict) -> list[RegionLayout]:
-        """Parse EXTRA_REGIONS; raise ValueError if malformed."""
-        regions = msg.get(ConnectMsg.EXTRA_REGIONS, [])
-        if not isinstance(regions, list):
-            raise ValueError(f"{ConnectMsg.EXTRA_REGIONS}: expected list")
-        layouts = []
-        for region in regions:
-            try:
-                num_rows, segments = region
-                pieces = [(addr, stride, nbytes) for addr, stride, nbytes in segments]
-            except (TypeError, ValueError) as exc:
-                raise ValueError(f"{ConnectMsg.EXTRA_REGIONS}: bad region") from exc
-            values = [num_rows, *(v for piece in pieces for v in piece)]
-            if not pieces or not all(isinstance(v, int) and v >= 0 for v in values):
-                raise ValueError(f"{ConnectMsg.EXTRA_REGIONS}: bad region {region!r}")
-            layouts.append(RegionLayout(num_rows, pieces))
-        return layouts
 
 
 class ConnectAckMsg:
