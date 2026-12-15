@@ -3,6 +3,7 @@
 
 
 from collections.abc import Iterator
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -15,7 +16,10 @@ from vllm.model_executor.layers.mamba.ops.causal_conv1d import (
 )
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import set_random_seed
-from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
+from vllm.v1.attention.backends.utils import (
+    NULL_BLOCK_ID,
+    compute_causal_conv1d_metadata,
+)
 
 DEVICE = current_platform.device_type
 
@@ -489,3 +493,152 @@ def _create_ragged_varlen_ref_outs(
             max_query_len=max_query_len,
         )
         yield out_ref
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda(),
+    reason="CUDA Graph capture test requires CUDA",
+)
+def test_causal_conv1d_fn_does_not_resize_metadata_buffers():
+    dev = torch.device(DEVICE)
+    qsl_small_cpu = torch.tensor([0, 64, 128], dtype=torch.int32)
+    qsl_small = qsl_small_cpu.to(dev)
+    nums_small, bp, off = compute_causal_conv1d_metadata(qsl_small_cpu, device=dev)
+    meta_small = SimpleNamespace(
+        nums_dict=nums_small, batch_ptr=bp, token_chunk_offset_ptr=off
+    )
+
+    dim, seqlen, width = 64, 128, 4
+    set_random_seed(42)
+    x = torch.randn(seqlen, dim, dtype=torch.bfloat16, device=dev).transpose(0, 1)
+    weight = torch.randn(dim, width, dtype=torch.bfloat16, device=dev)
+    bias = torch.randn(dim, dtype=torch.bfloat16, device=dev)
+    conv_states = torch.zeros(
+        4, width - 1, dim, dtype=torch.bfloat16, device=dev
+    ).transpose(1, 2)
+    cache_indices = torch.tensor([1, 2], dtype=torch.int32, device=dev)
+    has_initial_state = torch.tensor([False, False], dtype=torch.bool, device=dev)
+
+    ref_out = causal_conv1d_fn(
+        x,
+        weight,
+        bias,
+        conv_states=conv_states.clone(),
+        query_start_loc=qsl_small,
+        cache_indices=cache_indices,
+        has_initial_state=has_initial_state,
+        activation="silu",
+        metadata=meta_small,
+    ).clone()
+    torch.accelerator.synchronize()
+
+    graph = torch.cuda.CUDAGraph()
+    cs_g = conv_states.clone()
+    with torch.cuda.graph(graph):
+        out_g = causal_conv1d_fn(
+            x,
+            weight,
+            bias,
+            conv_states=cs_g,
+            query_start_loc=qsl_small,
+            cache_indices=cache_indices,
+            has_initial_state=has_initial_state,
+            activation="silu",
+            metadata=meta_small,
+        )
+    torch.accelerator.synchronize()
+
+    old_bp_ptr, old_off_ptr = bp.data_ptr(), off.data_ptr()
+    old_bp_numel, old_off_numel = bp.numel(), off.numel()
+    old_nb = bp.untyped_storage().nbytes()
+
+    # Larger eager call reusing bp/off with nums_dict[8]["batch_ptr"] unset
+    qsl_large_cpu = torch.tensor([0, 8800, 17600], dtype=torch.int32)
+    qsl_large = qsl_large_cpu.to(dev)
+    nums_large, _, _ = compute_causal_conv1d_metadata(qsl_large_cpu, device=dev)
+    nums_large[8]["batch_ptr"] = None
+    nums_large[8]["token_chunk_offset_ptr"] = None
+    meta_large = SimpleNamespace(
+        nums_dict=nums_large, batch_ptr=bp, token_chunk_offset_ptr=off
+    )
+    x_large = torch.randn(17600, dim, dtype=torch.bfloat16, device=dev).transpose(0, 1)
+    _ = causal_conv1d_fn(
+        x_large,
+        weight,
+        bias,
+        conv_states=conv_states.clone(),
+        query_start_loc=qsl_large,
+        cache_indices=cache_indices,
+        has_initial_state=has_initial_state,
+        activation="silu",
+        metadata=meta_large,
+    )
+    del x_large
+    torch.accelerator.synchronize()
+
+    assert bp.data_ptr() == old_bp_ptr
+    assert off.data_ptr() == old_off_ptr
+    assert bp.numel() == old_bp_numel
+    assert off.numel() == old_off_numel
+
+    # Reclaim any freed blocks if buffers had been resized
+    probes = [
+        torch.ones((max(128, old_nb // 4),), dtype=torch.int32, device=dev)
+        for _ in range(32)
+    ]
+    cs_g.zero_()
+    out_g.zero_()
+    graph.replay()
+    torch.accelerator.synchronize()
+    del probes
+    torch.testing.assert_close(out_g, ref_out, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(),
+    reason="Requires GPU to test CPU-to-device metadata transfer",
+)
+def test_causal_conv1d_fn_moves_cpu_nums_dict_batch_ptr():
+    dev = torch.device(DEVICE)
+    qsl_cpu = torch.tensor([0, 16, 40], dtype=torch.int32)
+    qsl = qsl_cpu.to(dev)
+    nums_dict, bp_gpu, off_gpu = compute_causal_conv1d_metadata(qsl_cpu, device=dev)
+    nums_dict[8]["batch_ptr"] = bp_gpu.cpu()
+    nums_dict[8]["token_chunk_offset_ptr"] = off_gpu.cpu()
+    meta = SimpleNamespace(
+        nums_dict=nums_dict, batch_ptr=bp_gpu, token_chunk_offset_ptr=off_gpu
+    )
+
+    dim, seqlen, width = 64, 40, 4
+    set_random_seed(0)
+    x = torch.randn(seqlen, dim, dtype=torch.bfloat16, device=dev).transpose(0, 1)
+    weight = torch.randn(dim, width, dtype=torch.bfloat16, device=dev)
+    bias = torch.randn(dim, dtype=torch.bfloat16, device=dev)
+    conv_states = torch.zeros(
+        4, width - 1, dim, dtype=torch.bfloat16, device=dev
+    ).transpose(1, 2)
+    cache_indices = torch.tensor([1, 2], dtype=torch.int32, device=dev)
+    has_initial_state = torch.tensor([False, False], dtype=torch.bool, device=dev)
+
+    expected = causal_conv1d_fn(
+        x,
+        weight,
+        bias,
+        conv_states=conv_states.clone(),
+        query_start_loc=qsl,
+        cache_indices=cache_indices,
+        has_initial_state=has_initial_state,
+        activation="silu",
+    )
+    actual = causal_conv1d_fn(
+        x,
+        weight,
+        bias,
+        conv_states=conv_states.clone(),
+        query_start_loc=qsl,
+        cache_indices=cache_indices,
+        has_initial_state=has_initial_state,
+        activation="silu",
+        metadata=meta,
+    )
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
