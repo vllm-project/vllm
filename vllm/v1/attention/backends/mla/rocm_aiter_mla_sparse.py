@@ -63,6 +63,8 @@ from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
     build_ragged_indices_from_dense,
     rocm_sparse_attn_decode_bf16,
     rocm_sparse_attn_prefill,
+    rocm_sparse_attn_prefill_fp8_dots,
+    rocm_sparse_attn_prefill_fp8_dots_preferred,
     rocm_sparse_decode_bf16_num_splits,
 )
 from vllm.v1.attention.ops.shardq import gather_full_sinks_
@@ -1345,7 +1347,8 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
     use_aiter_sparse_mla = False
     use_hisparse = False
     # gfx942's aiter kernel takes no fp8 q. With an fp8 cache it gets q in the
-    # model dtype and quantizes it itself, under fp8 dots.
+    # model dtype and quantizes it itself, under fp8 dots. So does the in-tree
+    # kernel that takes the prefill-sized calls there.
     aiter_sparse_mla_quantizes_q = False
 
     def __init__(
@@ -1886,7 +1889,8 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
 
         Reads the same index stream, but needs no q head padding and no
         persistent metadata, and its launch depends on shapes only, so it is
-        CUDA-graph capturable.
+        CUDA-graph capturable. So is the choice of the in-tree fp8-dots
+        kernel for prefill-sized calls on gfx942.
         """
         num_actual_tokens = attn_metadata.num_actual_tokens
         output = torch.empty(
@@ -1896,6 +1900,24 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
         )
         q = q[:num_actual_tokens]
         assert attn_metadata.paged_kv_indptr is not None
+        attn_sink = self._attn_sink(q)
+        # gfx942 with an fp8 cache: aiter's split-K kernel is the faster one
+        # for decode, the in-tree fp8-dots kernel for prefill-sized calls.
+        if (
+            self.aiter_sparse_mla_quantizes_q
+            and attn_sink is None
+            and rocm_sparse_attn_prefill_fp8_dots_preferred(q.shape[0], q.shape[1])
+        ):
+            rocm_sparse_attn_prefill_fp8_dots(
+                q=q,
+                kv=kv_c_and_k_pe_cache.view(-1, q.shape[-1]),
+                indices=attn_metadata.paged_kv_indices,
+                indptr=attn_metadata.paged_kv_indptr[: q.shape[0] + 1],
+                scale=self.scale,
+                kv_scale=layer._k_scale,
+                output=output[:num_actual_tokens],
+            )
+            return output
         rocm_aiter_ops.triton_sparse_mla_fwd(
             q,
             kv_c_and_k_pe_cache.view(-1, 1, 1, q.shape[-1]),
@@ -1907,7 +1929,7 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
             qk_rope_head_dim=self.qk_rope_head_dim,
             q_scale=layer._q_scale,
             kv_scale=layer._k_scale,
-            attn_sink=self._attn_sink(q),
+            attn_sink=attn_sink,
             dot_precision="fp8" if self.aiter_sparse_mla_quantizes_q else None,
             # triton_convert_req_index_to_global_index writes 0, never -1,
             # for an invalid top-k entry, so no slot in the stream is negative.

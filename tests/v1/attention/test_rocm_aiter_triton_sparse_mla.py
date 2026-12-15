@@ -232,6 +232,54 @@ def test_forward_mqa_prepares_triton_sparse_mla_inputs(
     assert lse is None
 
 
+@pytest.mark.parametrize("num_heads", [16, 24], ids=["tp4", "uneven_head_block"])
+@torch.inference_mode()
+def test_sparse_attn_prefill_fp8_dots_matches_reference(num_heads: int) -> None:
+    """The fp8-dots prefill kernel against float32 attention over what the
+    cache holds: ragged rows, a row without keys, a cache scale."""
+    from vllm.platforms.rocm import on_gfx942
+    from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
+        rocm_sparse_attn_prefill_fp8_dots,
+    )
+
+    if not on_gfx942():
+        pytest.skip("the fp8-dots prefill kernel is routed on gfx942 only")
+    device = torch.device("cuda")
+    gen = torch.Generator().manual_seed(0)
+    head_dim, num_kv, kv_scale = 512, 4096, 0.5
+    lens = [0, 1, 31, 32, 33, 100, 2048, 2048]
+    indptr = torch.tensor([0] + lens).cumsum(0).to(device, torch.int32)
+    indices = torch.randint(num_kv, (sum(lens),), generator=gen).to(device, torch.int32)
+    kv = torch.randn(num_kv, head_dim, generator=gen).clamp_(-3, 3) / kv_scale
+    kv = kv.to(device).to(current_platform.fp8_dtype())
+    q = torch.randn(len(lens), num_heads, head_dim, generator=gen).to(
+        device, torch.bfloat16
+    )
+    scale = head_dim**-0.5
+    out = torch.full_like(q, float("nan"))
+
+    rocm_sparse_attn_prefill_fp8_dots(
+        q=q,
+        kv=kv,
+        indices=indices,
+        indptr=indptr,
+        scale=scale,
+        kv_scale=torch.tensor(kv_scale, device=device),
+        output=out,
+    )
+
+    kv_f32 = kv.float() * kv_scale
+    for row, num_keys in enumerate(lens):
+        got = out[row].float()
+        if num_keys == 0:
+            assert not got.any()
+            continue
+        keys = kv_f32[indices[indptr[row] : indptr[row + 1]].long()]
+        ref = torch.softmax(q[row].float() @ keys.T * scale, dim=-1) @ keys
+        # q, the softmax weights and both dots are fp8: 3% on random rows.
+        assert torch.linalg.norm(got - ref) / torch.linalg.norm(ref) < 0.05
+
+
 @pytest.mark.parametrize(
     ("model", "compress_ratio"),
     [("deepseek_v41", 1), ("deepseek_v41", 2), ("deepseek_v4", 4)],

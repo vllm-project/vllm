@@ -1491,7 +1491,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # ROCM_AITER_MLA_SPARSE backend (DeepSeek V3.2, GLM-5.x) and DeepSeek
     # V4 / V4.1. gfx950 only, except that the ROCM_AITER_MLA_SPARSE backend
     # also uses it on gfx942 for rope-free sparse MLA (GLM-5.3-Flash) with an
-    # fp8 KV cache, when the installed aiter has a gfx942 kernel. By default is
+    # fp8 KV cache, when the installed aiter has a gfx942 kernel. Prefill-sized
+    # calls there run an in-tree fp8-dots kernel instead. By default is
     # disabled.
     "VLLM_ROCM_USE_AITER_TRITON_SPARSE_MLA": lambda: (
         os.getenv("VLLM_ROCM_USE_AITER_TRITON_SPARSE_MLA", "False").lower()
