@@ -199,6 +199,7 @@ class DeepseekV4AiterMegaMoEExperts(nn.Module):
         (physical `p` holds `p % num_logical`).
         """
         super().__init__()
+        self.quant = envs.VLLM_ROCM_EP_MEGA_MOE_QUANT
         ep_group = get_ep_group()
         self.ep_rank = ep_group.rank_in_group
         self.ep_size = ep_group.world_size
@@ -338,6 +339,7 @@ class DeepseekV4AiterMegaMoEExperts(nn.Module):
 
         return build_mega_moe_bundle_plan(
             max_tok_per_rank,
+            a_dtype="fp4" if self.quant == "a4w4" else "fp8",
             experts_per_rank=self.num_local_experts,
             model_dim=self.hidden_size,
             inter_dim=self.intermediate_size,
@@ -354,6 +356,7 @@ class DeepseekV4AiterMegaMoEExperts(nn.Module):
             self.intermediate_size,
             max_tok_per_rank,
             self.swiglu_limit,
+            self.quant,
         )
         runtime = self._runtime_cache.get(key)
         if runtime is None:
@@ -366,7 +369,10 @@ class DeepseekV4AiterMegaMoEExperts(nn.Module):
                 inter_dim=self.intermediate_size,
                 experts=self.num_experts,
                 topk=self.top_k,
-                quant="a8w4",
+                quant=self.quant,
+                # AITER's auto transport is capacity-dependent, not activation-
+                # dependent: both modes retain the same Stage2 wire precision.
+                stage2_p2p_quant="auto",
                 w1=self.w13_weight,
                 w1_scale=self.w13_weight_scale,
                 w2=self.w2_weight,
@@ -375,6 +381,21 @@ class DeepseekV4AiterMegaMoEExperts(nn.Module):
                 swiglu_limit=self.swiglu_limit,
             )
             self._runtime_cache[key] = runtime
+            logger.info_once(
+                "Using AITER EP MegaMoEV2 quant=%s max_tok_per_rank=%d "
+                "stage2_p2p_quant=auto resolved=%s fused_shared_expert=%s",
+                self.quant,
+                max_tok_per_rank,
+                ",".join(
+                    sorted(
+                        {
+                            entry.config.p2p_quant
+                            for entry in runtime._bundle_plan.entries
+                        }
+                    )
+                ),
+                self.fuse_shared_expert,
+            )
         return runtime
 
     def select_runtime(self, num_tokens: int) -> Any:
