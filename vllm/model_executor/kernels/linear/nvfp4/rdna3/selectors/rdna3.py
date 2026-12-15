@@ -33,7 +33,7 @@ def _dot(m: int, n: int, k: int, num_cu: int) -> Schedule:
             right_cache_modifier=6,
             scale_cache_modifier=2,
             right_in_registers=True,
-            b_lds_mode="baseline",
+            lds_mode="baseline",
         )
     )
 

@@ -23,7 +23,7 @@ class NvFp4GemmConfig:
     left_cache_modifier: int = 0
     left_in_registers: bool = True
     right_in_registers: bool = False
-    b_lds_mode: str = "padding"
+    lds_mode: str = "padding"
     lanes_per_column: int = 0
     workgroup_split_k: int = 1
     palette_in_lds: bool = False
@@ -33,6 +33,8 @@ class NvFp4GemmConfig:
     lds_stages: int = 1
 
     def __post_init__(self) -> None:
+        if self.lds_mode not in ("baseline", "padding", "swizzle"):
+            raise ValueError("lds_mode must be baseline, padding, or swizzle")
         if self.lds_stages not in (1, 2):
             raise ValueError("lds_stages must be 1 or 2")
 

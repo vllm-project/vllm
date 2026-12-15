@@ -104,6 +104,14 @@ def select_config(
             return narrow_prefill
         small_m = _select_small_m_config(m, n, k, num_cu)
         if small_m is not None:
+            if (
+                not rdna3_fallback
+                and small_m.stage_k == 128
+                and small_m.split_k <= 2
+                and not small_m.right_in_registers
+                and not small_m.lanes_per_column
+            ):
+                return replace(small_m, lds_mode="swizzle")
             return small_m
         chunk_rows, _ = select_decoded_matmul_config(m, n, k, num_cu)
         if chunk_rows:
@@ -352,7 +360,7 @@ def _select_small_m_config(
         waves_per_group_n=4,
         k_unroll=1,
         right_in_registers=True,
-        b_lds_mode="baseline",
+        lds_mode="baseline",
         lanes_per_column=4,
     )
     if m == 1:
@@ -672,7 +680,7 @@ def _select_gemm_config(
             stage_k=128,
             waves_per_group_n=1,
             right_in_registers=True,
-            b_lds_mode="baseline",
+            lds_mode="baseline",
         )
         return _split_k(config, m, n, k, 8 * num_cu, 16)
 
@@ -700,7 +708,7 @@ def _select_gemm_config(
                 group_tile_n=32,
                 waves_per_group_n=1,
                 right_in_registers=True,
-                b_lds_mode="baseline",
+                lds_mode="baseline",
             )
             return _split_k(config, m, n, k, 128 * num_cu, 16)
         config = NvFp4GemmConfig(
@@ -742,7 +750,7 @@ def _select_gemm_config(
                 group_tile_n=32,
                 stage_k=128,
                 right_in_registers=True,
-                b_lds_mode="baseline",
+                lds_mode="baseline",
             )
         if (
             m == 1
@@ -769,7 +777,7 @@ def _select_gemm_config(
                     group_tile_n=32,
                     waves_per_group_n=1,
                     right_in_registers=True,
-                    b_lds_mode="baseline",
+                    lds_mode="baseline",
                 ),
                 m,
                 n,
@@ -867,7 +875,13 @@ def _select_gemm_config(
             and k % 2048 == 0
             and 6 * num_cu < n // config.block_n * config.split_k <= 7 * num_cu
         ):
-            return replace(config, lds_stages=2)
+            return replace(
+                config,
+                lds_stages=2,
+                lds_mode="swizzle",
+                paired_weight_loads=True,
+                palette_in_lds=True,
+            )
         return config
     if m <= 160:
         if m <= 32:
@@ -876,21 +890,25 @@ def _select_gemm_config(
             tile_m = 128
         else:
             tile_m = 64
+        # With a deep K loop each workgroup reuses the palette across
+        # enough stages to amortize the initial 4 KiB copy.
+        deep_k = (
+            rdna35_bf16
+            and 32 < m <= 64
+            and 192 * num_cu <= n <= 416 * num_cu
+            and n % 1024 == 0
+            and 16384 <= k <= 32768
+            and k % 4096 == 0
+        )
         config = NvFp4GemmConfig(
             group_tile_m=tile_m,
             stage_k=32,
             waves_per_group_m=2,
             waves_per_group_n=2 if tile_m == 128 else 1,
-            lds_stages=2
-            if (
-                rdna35_bf16
-                and 32 < m <= 64
-                and 192 * num_cu <= n <= 416 * num_cu
-                and n % 1024 == 0
-                and 16384 <= k <= 32768
-                and k % 4096 == 0
-            )
-            else 1,
+            lds_stages=2 if deep_k else 1,
+            lds_mode="swizzle" if deep_k else "padding",
+            paired_weight_loads=deep_k,
+            palette_in_lds=deep_k,
         )
         return _split_k(config, m, n, k, 2 * num_cu, 4)
 
@@ -907,7 +925,14 @@ def _select_gemm_config(
         # 128- or 256-row tile to the prefill GEMM.
         split_row = m - tail_rows
         bulk = select_config(split_row, n, k, num_cu)
-        tail = select_config(tail_rows, n, k, num_cu, bf16_aligned=bf16_aligned)
+        tail = select_config(
+            tail_rows,
+            n,
+            k,
+            num_cu,
+            bf16_aligned=bf16_aligned,
+            rdna3_fallback=not rdna35_bf16,
+        )
         if isinstance(bulk, NvFp4GemmConfig) and isinstance(tail, NvFp4GemmConfig):
             return NvFp4RowSplitConfig(split_row, bulk, tail)
 
@@ -971,15 +996,19 @@ def _select_gemm_config(
             paired_loads = (
                 bf16_aligned and m % 16 == 0 and n % 128 == 0 and k % 256 == 0
             )
+            # Both K64 tiles fit in 32 KiB. Two unrolled steps were
+            # faster than four with the compact XOR layout on gfx1151.
+            swizzle = rdna35_bf16 and paired_loads
             return NvFp4GemmConfig(
                 group_tile_m=128,
                 group_tile_n=128,
                 waves_per_group_m=2,
                 waves_per_group_n=4,
                 traversal_group_m=4,
-                k_unroll=4 if paired_loads else 2,
+                k_unroll=4 if paired_loads and not swizzle else 2,
                 left_in_registers=False,
                 paired_weight_loads=paired_loads,
+                lds_mode="swizzle" if swizzle else "padding",
             )
     if (
         1024 <= m <= 4096
@@ -1038,6 +1067,7 @@ def _select_gemm_config(
             waves_per_group_m=2,
             traversal_group_m=4,
             left_in_registers=False,
+            lds_mode="swizzle" if double_buffer else "padding",
             lds_stages=2 if double_buffer else 1,
         )
     # Avoid an extra 128 padded rows at a tile boundary unless M is
@@ -1055,6 +1085,9 @@ def _select_gemm_config(
         # Reuse A across twice as many columns on deep-K partial tiles.
         # Larger grids can hide the publication barrier with one LDS slot.
         double_buffer = m <= 384 or (n < 256 * num_cu and (k <= 16384 or k % 2048 != 0))
+        # With five row tiles the swizzle helps. With seven
+        # row tiles the padded layout is faster despite more bank conflicts.
+        swizzle = not double_buffer and m <= 640
         return NvFp4GemmConfig(
             group_tile_m=128,
             group_tile_n=128,
@@ -1064,6 +1097,7 @@ def _select_gemm_config(
             k_unroll=1,
             left_in_registers=False,
             paired_weight_loads=True,
+            lds_mode="swizzle" if swizzle else "padding",
             lds_stages=2 if double_buffer else 1,
         )
     tile_m = 256 if tall else 128

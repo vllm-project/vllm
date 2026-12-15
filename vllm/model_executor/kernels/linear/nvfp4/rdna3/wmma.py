@@ -22,13 +22,36 @@ _compiled_wmmas: dict[
 ] = {}
 
 
-def _b_lds_row_layout(rows, width, mode):
-    """Return the row shape, element strides, and physical pitch for B in LDS."""
-    row_pitch = width + (0 if mode == "baseline" else 8)
-    if mode == "padding_swizzle":
-        row_strides = (4 * row_pitch, 2 * row_pitch, row_pitch, 8 * row_pitch)
-        return (2, 2, 2, rows // 8), row_strides, row_pitch
-    return rows, row_pitch, row_pitch
+def _a_lds_row_layout(rows, pitch, permute):
+    if not permute:
+        return rows, pitch
+    # Four lanes per A row. Swap bits 0 and 2 to write rows 0 and 4.
+    return (2, 2, 2, rows // 8), (4 * pitch, 2 * pitch, pitch, 8 * pitch)
+
+
+def _b_lds_row_layout(rows, pitch, permute):
+    if not permute:
+        return rows, pitch
+    # Two lanes per unpaired B row. Swap bits 1 and 2 so eight
+    # consecutive lanes write rows 0, 1, 4, 5 on distinct banks.
+    return (2, 2, 2, rows // 8), (pitch, 4 * pitch, 2 * pitch, 8 * pitch)
+
+
+def _uses_chunk_swizzle(mode, stage_k):
+    return mode == "swizzle" and stage_k in (64, 128)
+
+
+def _slice_stage(staging_view, stage, mode, stage_k):
+    # Slice first so a dynamic slot offset stays outside the XOR transform.
+    view = fx.slice(staging_view, (stage, None, None))
+    if fx.const_expr(not _uses_chunk_swizzle(mode, stage_k)):
+        return view
+    # XOR the low three row bits into the 16-byte chunk index. The
+    # source bits start at bit 6 for K64 and bit 7 for K128.
+    shift = 3 if stage_k == 64 else 4
+    swizzle = fx.static(fx.SwizzleType.get(3, 3, shift))
+    layout = fx.make_composed_layout(swizzle, 0, view.layout)
+    return fx.make_view(fx.get_iter(view), layout)
 
 
 def _copy_valid_columns(atom, source, destination, coordinates, extent, width):
@@ -54,29 +77,34 @@ def _copy_valid_columns(atom, source, destination, coordinates, extent, width):
 
 
 def _create_staging_views(
-    a_group_global_view,
     GROUP_TILE_M,
     GROUP_TILE_N,
     STAGE_K,
+    LDS_MODE,
+    LDS_STAGES,
     LEFT_IN_REGISTERS,
+    RIGHT_IN_REGISTERS,
     WAVE_GROUPS_M,
     WAVE_GROUPS_N,
     group_row,
     group_col,
-    RIGHT_IN_REGISTERS,
-    b_lds_row_layout,
     element_type,
     shared,
 ):
-    WAVE_GROUPS = WAVE_GROUPS_M * WAVE_GROUPS_N
+    """Return LDS views indexed by (stage, row, K) for the active wave group."""
+    stage_groups = WAVE_GROUPS_M * WAVE_GROUPS_N
+    WAVE_GROUPS = stage_groups * LDS_STAGES
+    swizzle_chunks = _uses_chunk_swizzle(LDS_MODE, STAGE_K)
+    permute_rows = LDS_MODE == "swizzle" and STAGE_K == 32
+    pitch = STAGE_K if LDS_MODE == "baseline" or swizzle_chunks else STAGE_K + 8
+    a_group_size = GROUP_TILE_M * pitch
+    b_group_size = GROUP_TILE_N * pitch
 
     @fx.struct
     class ASharedStorage:
-        a: fx.Array[element_type, WAVE_GROUPS * GROUP_TILE_M * (STAGE_K + 8), 16]
+        a: fx.Array[element_type, WAVE_GROUPS * a_group_size, 16]
 
     if fx.const_expr(not RIGHT_IN_REGISTERS):
-        row_shape, row_strides, row_pitch = b_lds_row_layout
-        b_group_size = row_pitch * GROUP_TILE_N
 
         @fx.struct
         class BSharedStorage:
@@ -84,7 +112,7 @@ def _create_staging_views(
 
         @fx.struct
         class BothSharedStorage:
-            a: fx.Array[element_type, WAVE_GROUPS * GROUP_TILE_M * (STAGE_K + 8), 16]
+            a: fx.Array[element_type, WAVE_GROUPS * a_group_size, 16]
             b: fx.Array[element_type, WAVE_GROUPS * b_group_size, 16]
 
     if fx.const_expr(not LEFT_IN_REGISTERS and not RIGHT_IN_REGISTERS):
@@ -94,31 +122,57 @@ def _create_staging_views(
     elif fx.const_expr(not RIGHT_IN_REGISTERS):
         lds = shared.allocate(BSharedStorage).peek()
 
-    a_group_staging_view = a_group_global_view
+    a_group_staging_view = None
     if fx.const_expr(not LEFT_IN_REGISTERS):
+        a_rows, a_strides = _a_lds_row_layout(GROUP_TILE_M, pitch, permute_rows)
         a_lds_all = lds.a.view(
             fx.make_layout(
-                (WAVE_GROUPS_M, WAVE_GROUPS_N, GROUP_TILE_M, STAGE_K),
+                (LDS_STAGES, WAVE_GROUPS_M, WAVE_GROUPS_N, a_rows, STAGE_K),
                 (
-                    WAVE_GROUPS_N * GROUP_TILE_M * (STAGE_K + 8),
-                    GROUP_TILE_M * (STAGE_K + 8),
-                    STAGE_K + 8,
+                    stage_groups * a_group_size,
+                    WAVE_GROUPS_N * a_group_size,
+                    a_group_size,
+                    a_strides,
                     1,
                 ),
             )
         )
-        a_group_staging_view = fx.slice(a_lds_all, (group_row, group_col, None, None))
+        a_group_staging_view = fx.slice(
+            a_lds_all, (None, group_row, group_col, None, None)
+        )
+
     b_group_staging_view = None
     if fx.const_expr(not RIGHT_IN_REGISTERS):
-        # B is viewed in logical (N,K) order in both physical layouts.
+        b_rows, b_strides = _b_lds_row_layout(GROUP_TILE_N, pitch, permute_rows)
         b_lds_all = lds.b.view(
             fx.make_layout(
-                (WAVE_GROUPS_M, WAVE_GROUPS_N, row_shape, STAGE_K),
-                (WAVE_GROUPS_N * b_group_size, b_group_size, row_strides, 1),
+                (LDS_STAGES, WAVE_GROUPS_M, WAVE_GROUPS_N, b_rows, STAGE_K),
+                (
+                    stage_groups * b_group_size,
+                    WAVE_GROUPS_N * b_group_size,
+                    b_group_size,
+                    b_strides,
+                    1,
+                ),
             )
         )
-        b_group_staging_view = fx.slice(b_lds_all, (group_row, group_col, None, None))
+        b_group_staging_view = fx.slice(
+            b_lds_all, (None, group_row, group_col, None, None)
+        )
+
     return a_group_staging_view, b_group_staging_view
+
+
+def _b_word_view(tile, row, col, word_slot, swizzle_chunks):
+    if fx.const_expr(swizzle_chunks):
+        offset = fx.crd2idx((row, col + word_slot * 8), tile.layout)
+        ptr = fx.get_iter(tile) + fx.get_scalar(offset)
+    else:
+        # Keep the column stride explicit for linear rows.
+        rows = fx.slice(tile, (None, 0))
+        offset = fx.crd2idx(row, rows.layout)
+        ptr = fx.get_iter(tile) + fx.get_scalar(offset) + col + word_slot * 8
+    return fx.make_view(ptr, fx.make_layout(8, 1))
 
 
 @flyc.kernel
@@ -147,7 +201,7 @@ def _rdna3_nvfp4_wmma(
     LEFT_CACHE_MODIFIER: fx.Constexpr,
     LEFT_IN_REGISTERS: fx.Constexpr,
     RIGHT_IN_REGISTERS: fx.Constexpr,
-    B_LDS_MODE: fx.Constexpr,
+    LDS_MODE: fx.Constexpr,
     GROUP_M: fx.Constexpr,
     SPLIT_K: fx.Constexpr,
     WORKGROUP_SPLIT_K: fx.Constexpr,
@@ -292,44 +346,25 @@ def _rdna3_nvfp4_wmma(
     a_group_models = fx.flat_divide(a_block_model, (GROUP_TILE_M, STAGE_K))
     a_group_global_view = fx.slice(a_group_models, (None, None, 0, 0))
 
-    b_lds_row_layout = _b_lds_row_layout(GROUP_TILE_N, STAGE_K, B_LDS_MODE)
-
-    # Direct A uses the global shape model and skips LDS allocation for A.
     shared = fx.SharedAllocator()
     a_group_staging_view, b_group_staging_view = _create_staging_views(
-        a_group_global_view,
         GROUP_TILE_M,
         GROUP_TILE_N,
         STAGE_K,
+        LDS_MODE,
+        LDS_STAGES,
         LEFT_IN_REGISTERS,
-        WAVE_GROUPS_M * WORKGROUP_SPLIT_K * LDS_STAGES,
+        RIGHT_IN_REGISTERS,
+        WAVE_GROUPS_M * WORKGROUP_SPLIT_K,
         WAVE_GROUPS_N,
         group_row * WORKGROUP_SPLIT_K + workgroup_split,
         group_col,
-        RIGHT_IN_REGISTERS,
-        b_lds_row_layout,
         element_type,
         shared,
     )
-
-    # Each slot spans all wave groups and local K splits.
-    stage_groups = WAVE_GROUPS * WORKGROUP_SPLIT_K
-
-    def a_stage(slot):
-        if fx.const_expr(LDS_STAGES == 1):
-            return a_group_staging_view
-        offset = slot * stage_groups * GROUP_TILE_M * (STAGE_K + 8)
-        return fx.make_view(
-            fx.get_iter(a_group_staging_view) + offset, a_group_staging_view.layout
-        )
-
-    def b_stage(slot):
-        if fx.const_expr(LDS_STAGES == 1):
-            return b_group_staging_view
-        offset = slot * stage_groups * GROUP_TILE_N * b_lds_row_layout[2]
-        return fx.make_view(
-            fx.get_iter(b_group_staging_view) + offset, b_group_staging_view.layout
-        )
+    a_group_model = a_group_global_view
+    if fx.const_expr(not LEFT_IN_REGISTERS):
+        a_group_model = _slice_stage(a_group_staging_view, 0, LDS_MODE, STAGE_K)
 
     thread_mma = mma.thr_slice(thread_id_in_wave_group)
     c_accum = thread_mma.make_fragment_C(c_group_view)
@@ -361,7 +396,7 @@ def _rdna3_nvfp4_wmma(
         a_staging_thread_copy = fx.make_tiled_copy(
             copy_128b, a_staging_copy_tv, a_staging_copy_tile
         ).get_slice(thread_id_in_wave_group)
-        a_staging_destination = a_staging_thread_copy.partition_D(a_group_staging_view)
+        a_staging_destination = a_staging_thread_copy.partition_D(a_group_model)
         a_staging_fragment = fx.make_fragment_like(a_staging_destination)
         a_global_thread_copy = fx.make_tiled_copy(
             a_gmem_load, a_staging_copy_tv, a_staging_copy_tile
@@ -381,7 +416,11 @@ def _rdna3_nvfp4_wmma(
         repacked_scales = fx.make_rmem_tensor(GROUPS_PER_THREAD, fx.Uint8)
 
     # MMA copies for A and B.
-    a_group_staging_tiled = fx.flat_divide(a_group_staging_view, (GROUP_TILE_M, MMA_K))
+    # Explicit 128-bit reads keep the composed layout vectorized.
+    swizzle_chunks = _uses_chunk_swizzle(LDS_MODE, STAGE_K)
+    read_a = copy_128b if swizzle_chunks and not LEFT_IN_REGISTERS else copy_16b
+    read_b = copy_128b if swizzle_chunks and not RIGHT_IN_REGISTERS else copy_16b
+    a_group_staging_tiled = fx.flat_divide(a_group_model, (GROUP_TILE_M, MMA_K))
     a_group_staging_mma_initial_view = fx.slice(
         a_group_staging_tiled, (None, None, 0, 0)
     )
@@ -395,7 +434,7 @@ def _rdna3_nvfp4_wmma(
         )
         a_r_destination = a_r_tile
     else:
-        a_lds2reg_thread_copy = fx.make_tiled_copy_A(copy_16b, mma).get_slice(
+        a_lds2reg_thread_copy = fx.make_tiled_copy_A(read_a, mma).get_slice(
             thread_id_in_wave_group
         )
         a_r_destination = a_lds2reg_thread_copy.retile(a_r_tile)
@@ -403,7 +442,7 @@ def _rdna3_nvfp4_wmma(
     if fx.const_expr(RIGHT_IN_REGISTERS):
         # A typed shape model gives the WMMA register layout of (N,K).
         b_group_model = fx.make_view(
-            fx.get_iter(a_group_staging_view),
+            fx.get_iter(a_group_model),
             fx.make_layout((GROUP_TILE_N, STAGE_K), (1, GROUP_TILE_N)),
         )
         b_stage_model = fx.flat_divide(b_group_model, (GROUP_TILE_N, MMA_K))
@@ -428,18 +467,15 @@ def _rdna3_nvfp4_wmma(
         b_first_column = output_group_col * GROUP_TILE_N + wave_n * MMA_N
         b_first_column = b_first_column + thread_id_in_wave_group % MMA_N
     else:
-        row_shape, row_strides, _ = b_lds_row_layout
-        b_row_offsets = fx.make_layout(row_shape, row_strides)
-        b_group_staging_tiled = fx.flat_divide(
-            b_group_staging_view, (GROUP_TILE_N, MMA_K)
-        )
+        b_group_model = _slice_stage(b_group_staging_view, 0, LDS_MODE, STAGE_K)
+        b_group_staging_tiled = fx.flat_divide(b_group_model, (GROUP_TILE_N, MMA_K))
 
         # One K=16 slice of B determines the operand register shape.
         b_group_staging_initial_view = fx.slice(
             b_group_staging_tiled, (None, None, 0, 0)
         )
 
-        b_group_staging2reg_copy_plan = fx.make_tiled_copy_B(copy_16b, mma)
+        b_group_staging2reg_copy_plan = fx.make_tiled_copy_B(read_b, mma)
 
         b_lds2reg_thread_copy = b_group_staging2reg_copy_plan.get_slice(
             thread_id_in_wave_group
@@ -531,11 +567,16 @@ def _rdna3_nvfp4_wmma(
         else:
             scale_bytes[0] = fx.Uint8(scales)
 
+    b_lane = thread_id_in_wave_group
+    if fx.const_expr(LDS_MODE == "swizzle" and STAGE_K == 128):
+        # K128 stores wrap around the banks within a row. Flip lane bit 3
+        # on alternate groups of four producers (two for paired loads).
+        # Use the same permutation for the global load and the LDS store.
+        b_lane = b_lane ^ ((b_lane & (4 // groups_per_load)) * (2 * groups_per_load))
+
     def load_tiled_stage(tile_k, repacked_words, repacked_scales):
         for load in fx.range_constexpr(LOADS_PER_THREAD):
-            group_id = (
-                thread_id_in_wave_group + load * THREADS_PER_GROUP
-            ) * groups_per_load
+            group_id = (b_lane + load * THREADS_PER_GROUP) * groups_per_load
             local_column = group_id // REPACKED_K_GROUPS
             local_k_group = group_id % REPACKED_K_GROUPS
             column = output_group_col * GROUP_TILE_N + local_column
@@ -687,9 +728,7 @@ def _rdna3_nvfp4_wmma(
 
     def publish_tiled_stage(tile_k, stage):
         for load in fx.range_constexpr(LOADS_PER_THREAD):
-            first_group = (
-                thread_id_in_wave_group + load * THREADS_PER_GROUP
-            ) * groups_per_load
+            first_group = (b_lane + load * THREADS_PER_GROUP) * groups_per_load
             valid = (
                 True
                 if REPACKED_GROUPS % GROUPS_PER_WAVE_GROUP_LOAD == 0
@@ -712,14 +751,13 @@ def _rdna3_nvfp4_wmma(
                         decoded = decode_palette_word(
                             word, lo0, lo1, hi0, hi1, element_type, valid_k
                         )
-                        destination = fx.make_view(
-                            fx.get_iter(b_stage(stage))
-                            + fx.get_scalar(
-                                fx.crd2idx(group_id // REPACKED_K_GROUPS, b_row_offsets)
-                            )
-                            + (group_id % REPACKED_K_GROUPS) * NVFP4_GROUP_SIZE
-                            + word_slot * 8,
-                            fx.make_layout(8, 1),
+                        row = group_id // REPACKED_K_GROUPS
+                        col = (group_id % REPACKED_K_GROUPS) * NVFP4_GROUP_SIZE
+                        tile = _slice_stage(
+                            b_group_staging_view, stage, LDS_MODE, STAGE_K
+                        )
+                        destination = _b_word_view(
+                            tile, row, col, word_slot, swizzle_chunks
                         )
                         fx.copy(copy_128b, decoded, destination)
 
@@ -758,7 +796,9 @@ def _rdna3_nvfp4_wmma(
             fx.copy(
                 copy_128b,
                 a_staging_fragment,
-                a_staging_thread_copy.partition_D(a_stage(stage)),
+                a_staging_thread_copy.partition_D(
+                    _slice_stage(a_group_staging_view, stage, LDS_MODE, STAGE_K)
+                ),
             )
         if fx.const_expr(RIGHT_IN_REGISTERS):
             publish_b_registers(tile_k)
@@ -768,9 +808,15 @@ def _rdna3_nvfp4_wmma(
 
     def compute_stage(stage):
         if fx.const_expr(not LEFT_IN_REGISTERS):
-            a_tiled = fx.flat_divide(a_stage(stage), (GROUP_TILE_M, MMA_K))
+            a_tiled = fx.flat_divide(
+                _slice_stage(a_group_staging_view, stage, LDS_MODE, STAGE_K),
+                (GROUP_TILE_M, MMA_K),
+            )
         if fx.const_expr(not RIGHT_IN_REGISTERS):
-            b_tiled = fx.flat_divide(b_stage(stage), (GROUP_TILE_N, MMA_K))
+            b_tiled = fx.flat_divide(
+                _slice_stage(b_group_staging_view, stage, LDS_MODE, STAGE_K),
+                (GROUP_TILE_N, MMA_K),
+            )
         for inner_k in fx.range_constexpr(STAGE_K // MMA_K):
             if fx.const_expr(LEFT_IN_REGISTERS):
                 # Keep the three inner axes that match a_r_tile. The outer
@@ -785,8 +831,8 @@ def _rdna3_nvfp4_wmma(
             else:
                 b_mma_view = fx.slice(b_tiled, (None, None, 0, inner_k))
                 b_source = b_lds2reg_thread_copy.partition_S(b_mma_view)
-            fx.copy(copy_16b, a_source, a_r_destination)
-            fx.copy(copy_16b, b_source, b_r_destination)
+            fx.copy(read_a, a_source, a_r_destination)
+            fx.copy(read_b, b_source, b_r_destination)
             fx.gemm(mma_atom, c_accum, a_r_tile, b_r_tile, c_accum)
 
     # Prime one stage, then prefetch the next stage before consuming the current one.
@@ -980,7 +1026,7 @@ def _launch_nvfp4_wmma(
     LEFT_CACHE_MODIFIER: fx.Constexpr,
     LEFT_IN_REGISTERS: fx.Constexpr,
     RIGHT_IN_REGISTERS: fx.Constexpr,
-    B_LDS_MODE: fx.Constexpr,
+    LDS_MODE: fx.Constexpr,
     GROUP_M: fx.Constexpr,
     SPLIT_K: fx.Constexpr,
     WORKGROUP_SPLIT_K: fx.Constexpr,
@@ -1017,7 +1063,7 @@ def _launch_nvfp4_wmma(
         LEFT_CACHE_MODIFIER=LEFT_CACHE_MODIFIER,
         LEFT_IN_REGISTERS=LEFT_IN_REGISTERS,
         RIGHT_IN_REGISTERS=RIGHT_IN_REGISTERS,
-        B_LDS_MODE=B_LDS_MODE,
+        LDS_MODE=LDS_MODE,
         GROUP_M=GROUP_M,
         SPLIT_K=SPLIT_K,
         WORKGROUP_SPLIT_K=WORKGROUP_SPLIT_K,
@@ -1106,7 +1152,7 @@ def packed_wmma(
         LEFT_CACHE_MODIFIER=config.left_cache_modifier,
         LEFT_IN_REGISTERS=config.left_in_registers,
         RIGHT_IN_REGISTERS=config.right_in_registers,
-        B_LDS_MODE=config.b_lds_mode,
+        LDS_MODE=config.lds_mode,
         GROUP_M=config.traversal_group_m,
         SPLIT_K=config.split_k,
         WORKGROUP_SPLIT_K=config.workgroup_split_k,
