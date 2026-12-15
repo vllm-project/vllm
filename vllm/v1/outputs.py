@@ -295,10 +295,6 @@ class KVConnectorOutput:
     # added this step. The scheduler forwards it in kv_transfer_params so a
     # decode instance without the multimodal inputs can still place its tokens.
     mrope_position_deltas: dict[str, int] | None = None
-    # Structured load-failure regions reported by connectors that support
-    # the hole-repair policy (``kv_load_failure_policy="repair"``). Absent
-    # or empty for every other connector: behavior is byte-identical.
-    load_failure_reports: list[KVLoadFailureReport] | None = None
     # Configuration describing how many finished sending/receiving
     # notifications should be expected for each request. This allows
     # handshake-based connectors like Nixl to update the KVOutputAggregator.
@@ -307,6 +303,12 @@ class KVConnectorOutput:
     expected_finished_count: int = 0
     # KV checksum records produced this step, concatenated across workers.
     kv_checksums: list[KVChecksumRecord] | None = None
+    # Structured load-failure regions reported by connectors that support
+    # the hole-repair policy (``kv_load_failure_policy="repair"``). Absent
+    # or empty for every other connector: behavior is byte-identical.
+    # Appended last: external positional constructors keep binding the
+    # pre-existing fields.
+    load_failure_reports: list[KVLoadFailureReport] | None = None
 
     def is_empty(self):
         return (
