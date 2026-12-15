@@ -25,7 +25,7 @@ from flydsl.expr import const_expr, gpu, range_constexpr
 from flydsl.expr.typing import T
 
 from vllm.models.ergo.amd.mono import layout as L
-from vllm.models.ergo.amd.mono.base import BLOCKS, THREADS
+from vllm.models.ergo.amd.mono.base import BLOCKS, THREADS, WAVES
 from vllm.models.ergo.amd.mono.common.ops import sfresh64, sload64
 from vllm.models.ergo.amd.mono.common.sync import Addr, _spin
 from vllm.models.ergo.amd.mono.ops import (
@@ -131,8 +131,10 @@ def ug_loads(c, task, live=None):
 
 
 @traced
-def ug_task(c, task, ops):
-    """One ug task: MFMAs, ReLU², MXFP8 INTER pushed to every rank."""
+def ug_task(c, task, ops, half, close):
+    """One ug task: MFMAs, ReLU², MXFP8 INTER pushed to every rank. It reduces
+    in `red` half `half` (the CTA's next task uses the other, so only the
+    CTA's last task, `close`, needs a closing barrier before `red` is reused)."""
     s, tid, lane, wave, red, rt, sp, tp = (
         c["S"],
         c["tid"],
@@ -144,6 +146,7 @@ def ug_task(c, task, ops):
         c["tp"],
     )
     assert s <= TILE_M
+    red = red + half * (WAVES * 64 * 4)
     gn = ug_groups(tp)
     tiles, words = ops
     u, g = task // gn, task % gn
@@ -205,9 +208,9 @@ def ug_task(c, task, ops):
                     pick * INTERS_WORDS + gi,
                     cache_modifier=CM_SYS,
                 )
-    # no ready flag (INTER is its own, `inter_ready`); the barrier keeps the
-    # next task's `red` stores behind this one's reads
-    gpu.barrier()
+    # no ready flag: INTER is its own (`inter_ready`)
+    if const_expr(close):
+        gpu.barrier()
 
 
 TAG_DATA = -0x7F7F7F80  # 0x80808080: every e4m3 byte's sign bit (clear in INTER)
@@ -290,15 +293,17 @@ def run_ug(c, nu):
     task = c["bid"]
     ops = ug_loads(c, fx.max(fx.min(task, last), 0), task < total)
     X.xq_to_lds(c)
+    half = fx.Int32(0)
     while task + BLOCKS < total:
         nxt = ug_loads(c, task + BLOCKS)
-        ug_task(c, task, ops)
+        ug_task(c, task, ops, half, close=False)
+        half = 1 - half
         ops = nxt
         task = task + BLOCKS
     sg = c["bid"] // pairs(c["tp"])
     w0 = down_wloads(c, sg, sg < nu)
     if task < total:
-        ug_task(c, task, ops)
+        ug_task(c, task, ops, half, close=True)
     return w0
 
 
@@ -441,17 +446,39 @@ def stage_combine(c):
     np_ = pairs(tp)
     sg = bid // np_
     rp0 = bid % np_
+    half_thr = (ROWS // 2) * s
+    act = tid < 2 * half_thr
+    tc = fx.min(tid, 2 * half_thr - 1)
+    part = tc // half_thr
+    rem = tc % half_thr
+    t, rp = rem // (ROWS // 2), rem % (ROWS // 2)
+    rgd = 2 * rp0 + part
+    col0 = c["rank"] * hslice(tp) + rgd * ROWS
+    r_en = rsrc(a["enorm"], E * H * 4)
+    # every (pick, row) norm scale this thread needs, in flight before the
+    # RSTD poll (out of range, so not read, for another slot group's picks)
+    scs = []
+    for k in range_constexpr(TOPK):
+        e = fx.ptr_load(rt["route"] + (t * 2 * TOPK + k))
+        mine = act & (fx.ptr_load(rt["flag"] + e) % tp == sg)
+        scs.append(
+            [
+                fx.Float32(
+                    bo.buffer_load(
+                        r_en,
+                        mine.select(e * H + col0 + 2 * rp + d, fx.Int32(0x1FFFFFFF)),
+                        vec_width=1,
+                        dtype=T.f32,
+                    )
+                )
+                for d in range(2)
+            ]
+        )
     if tid < s * TOPK:
         r = c["poll"]([(c["rstd"], tid, 1)])[0][0]
         fx.ptr_store(r.bitcast(fx.Float32), c["rstd_lds"] + tid)
     gpu.barrier()
-    half_thr = (ROWS // 2) * s
-    if tid < 2 * half_thr:
-        part = tid // half_thr
-        rem = tid % half_thr
-        t, rp = rem // (ROWS // 2), rem % (ROWS // 2)
-        rgd = 2 * rp0 + part
-        col0 = c["rank"] * hslice(tp) + rgd * ROWS
+    if act:
         acc = [fx.Float32(0.0), fx.Float32(0.0)]
         for k in range_constexpr(TOPK):
             e = fx.ptr_load(rt["route"] + (t * 2 * TOPK + k))
@@ -465,16 +492,7 @@ def stage_combine(c):
                 )
                 ys = bf2_f32(yw)
                 for d in range_constexpr(2):
-                    row = 2 * rp + d
-                    sc = fx.Float32(
-                        bo.buffer_load(
-                            rsrc(a["enorm"], E * H * 4),
-                            e * H + col0 + row,
-                            vec_width=1,
-                            dtype=T.f32,
-                        )
-                    )
-                    acc[d] = acc[d] + bf16_round(ys[d] * r * sc) * wt
+                    acc[d] = acc[d] + bf16_round(ys[d] * r * scs[k][d]) * wt
         v0, v1 = bf16_round(acc[0]), bf16_round(acc[1])
         AR.push(c, "ar3", t, col0 + 2 * rp, [v0, v1], src=sg)
     gpu.barrier()
