@@ -203,6 +203,12 @@ class NemotronShortcutMultiTokenPredictor(nn.Module):
             name = self._sparse_attentions[0].core.layer_name
             self.layers["0"].block.moe.draft_prefill = (name, rows)
 
+    def set_prefill_read_rows(self, rows: torch.Tensor | None) -> None:
+        """The rows of the next draft prefills' output that are read, padding
+        included (None: all). Only the routed experts skip the other rows;
+        every other op, cache writes included, sees every token."""
+        self.layers["0"].block.moe.experts.set_read_rows(rows)
+
     def set_skip_topk(self, skip: bool) -> None:
         for attention in self._sparse_attentions:
             attention.skip_topk = skip

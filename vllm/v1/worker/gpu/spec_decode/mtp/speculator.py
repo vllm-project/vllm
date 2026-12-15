@@ -46,7 +46,21 @@ class MTPSpeculator(TargetDependentARSpeculator):
             and hasattr(draft_model.model, "set_skip_topk")
             and hasattr(draft_model.model, "compact_topk_indices")
         )
+        self.set_prefill_read_rows = getattr(
+            draft_model.model, "set_prefill_read_rows", None
+        )
         return draft_model
+
+    def _prefill(self, num_reqs: int, *args, **kwargs) -> None:
+        if self.set_prefill_read_rows is None:
+            return super()._prefill(num_reqs, *args, **kwargs)
+        # A view of the buffer that prepare_prefill_inputs updates in place. A
+        # capture passes the graph's request bound, so replays read every row.
+        self.set_prefill_read_rows(self.last_token_indices[:num_reqs])
+        try:
+            super()._prefill(num_reqs, *args, **kwargs)
+        finally:
+            self.set_prefill_read_rows(None)
 
     def on_prefill_begin(self, num_reqs: int) -> None:
         # Step 0 computes its own top-k. Unconditional, so a step that died
