@@ -15,6 +15,7 @@ from vllm.multimodal.inputs import MultiModalFeatureSpec, PlaceholderRange
 from vllm.v1.core.encoder_cache_manager import (
     EncoderCacheManager,
     EncoderDecoderCacheManager,
+    SingleUseEncoderCacheManager,
     compute_mm_encoder_budget,
 )
 
@@ -644,3 +645,55 @@ def test_create_manager_keeps_custom_constructor_compatible(enable_events):
 
     expected = [ECStored(mm_hashes=["img1"], medium="GPU")] if enable_events else []
     assert manager.take_events() == expected
+
+
+def test_single_use_manager_evicts_an_entry_at_its_last_release():
+    manager = SingleUseEncoderCacheManager(cache_size=10)
+    first = MockRequest("r1", ["imgA"], [4])
+    second = MockRequest("r2", ["imgA"], [4])
+    assert manager.can_allocate(first, 0, int(1e9), 0)
+    manager.allocate(first, 0)
+    assert manager.check_and_update_cache(second, 0)
+
+    manager.free(first)
+    assert manager.cached["imgA"] == {"r2"}
+    assert manager.get_freed_mm_hashes() == []
+    manager.free(second)
+
+    assert "imgA" not in manager.cached
+    assert not manager.freeable
+    assert manager.num_free_slots == manager.num_freeable_slots == 10
+    assert manager.get_freed_mm_hashes() == ["imgA"]
+
+
+@pytest.mark.parametrize("new_count", [4, 6])
+def test_single_use_manager_reports_an_identifier_allocated_again(new_count):
+    """An identifier evicted and allocated again before the report is reported:
+    the step that allocated it encodes it, and the worker drops the old tensor
+    first, whatever the count."""
+    manager = SingleUseEncoderCacheManager(cache_size=10)
+    old = MockRequest("old", ["imgA"], [4])
+    assert manager.can_allocate(old, 0, int(1e9), 0)
+    manager.allocate(old, 0)
+    manager.free(old)
+    new = MockRequest("new", ["imgA"], [new_count])
+
+    assert not manager.check_and_update_cache(new, 0)
+    assert manager.can_allocate(new, 0, int(1e9), 0)
+    manager.allocate(new, 0)
+
+    assert manager.get_freed_mm_hashes() == ["imgA"]
+    assert manager.num_embeds_by_hash["imgA"] == new_count
+
+
+def test_single_use_manager_refuses_to_roll_back_an_allocation():
+    """The manager evicts at the last release, so it has no allocation to
+    roll back and refuses the call instead of corrupting its accounting."""
+    manager = SingleUseEncoderCacheManager(cache_size=10)
+    request = MockRequest("r1", ["imgA"], [4])
+    assert manager.can_allocate(request, 0, int(1e9), 0)
+    manager.allocate(request, 0)
+
+    with pytest.raises(NotImplementedError):
+        manager.try_rollback_allocations(request, [0])
+    assert manager.cached["imgA"] == {"r1"}

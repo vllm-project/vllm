@@ -16,6 +16,11 @@ from collections import deque
 
 import pytest
 
+from vllm.v1.core.encoder_cache_manager import (
+    EncoderCacheManager,
+    EncoderDecoderCacheManager,
+    SingleUseEncoderCacheManager,
+)
 from vllm.v1.engine import FinishReason
 from vllm.v1.request import RequestStatus
 
@@ -255,7 +260,8 @@ def test_input_that_does_not_fit_keeps_none_of_its_encoder_selection(monkeypatch
     """`s`'s first image fits the encoder cache that `q`'s leaves and its
     second does not, so the step stops at `s` and leaves `r`, which it does not
     reach, for the next step. The attempt keeps no part of the cache, which
-    holds `q`'s image alone; the next step runs `s` and then `r`."""
+    holds nothing once the step has released `q`'s image, a stream's, and
+    evicted it; the next step runs `s` and then `r`."""
     scheduler = input_driven(
         monkeypatch,
         model=LLAVA,
@@ -284,37 +290,33 @@ def test_input_that_does_not_fit_keeps_none_of_its_encoder_selection(monkeypatch
     assert request.num_computed_tokens == 1
     assert request.num_tokens == 1 + 310
     assert not manager.get_cached_input_ids(request)
-    assert set(manager.cached) == {"q-image"}
+    assert not manager.cached
+    assert first.free_encoder_mm_hashes == []
     second = scheduler.schedule()
     assert second.num_scheduled_tokens == {"s": 310, "r": 210}
     assert second.scheduled_encoder_inputs == {"s": [0, 1], "r": [0]}
 
 
-def test_input_fits_an_encoder_cache_that_released_entries_fill(monkeypatch):
-    """`p`'s and `q`'s images leave 50 slots of the cache unused once their
-    step has released them; `r`'s image of 500 slots fits the next step,
-    because the cache counts an entry that no request references as free."""
-    scheduler = input_driven(
-        monkeypatch,
-        model=LLAVA,
-        max_num_seqs=3,
-        encoder_cache_size=ENCODER_CACHE,
-        **LARGE,
-    )
-    manager = scheduler.encoder_cache_manager
-    for req_id, num_tokens, size in (("p", 400, 350), ("q", 300, 200), ("r", 510, 500)):
-        image = with_images(
-            req_id, num_tokens, (f"{req_id}-image", 5, size), continuation=True
-        )
-        open_input_driven(scheduler, req_id, image)
+@pytest.mark.parametrize(
+    ("facts", "encoder_decoder_model", "manager_cls"),
+    [
+        (INPUT_DRIVEN_FACTS, False, SingleUseEncoderCacheManager),
+        (INPUT_DRIVEN_FACTS, True, EncoderDecoderCacheManager),
+        ({}, False, EncoderCacheManager),
+    ],
+    ids=["input_driven", "encoder_decoder", "turn_mode"],
+)
+def test_scheduler_selects_the_encoder_cache_manager(
+    monkeypatch, facts, encoder_decoder_model, manager_cls
+):
+    """An input-driven model that is not an encoder-decoder model gets a cache
+    that keeps no unreferenced entry; other models keep their manager."""
+    if encoder_decoder_model:
+        scheduler = encoder_decoder(monkeypatch)
+    else:
+        scheduler = make_scheduler(monkeypatch, facts=facts, model=LLAVA)
 
-    first, _ = rows_step(scheduler)
-    assert first.num_scheduled_tokens == {"p": 400, "q": 300}
-    assert manager.num_free_slots == ENCODER_CACHE - 350 - 200
-    second, _ = rows_step(scheduler)
-
-    assert second.num_scheduled_tokens == {"r": 510}
-    assert second.scheduled_encoder_inputs == {"r": [0]}
+    assert type(scheduler.encoder_cache_manager) is manager_cls
 
 
 @pytest.mark.parametrize("behind", ["running", "waiting"])
