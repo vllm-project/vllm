@@ -2,7 +2,7 @@
 
 NixlConnector is a high-performance KV cache transfer connector for vLLM's disaggregated prefilling feature. It provides fully asynchronous send/receive operations using the NIXL library for efficient cross-process KV cache transfer.
 
-`NixlPullConnector` is the canonical name for the pull connector; `NixlConnector` remains an alias, including inside `MultiConnector`. Both names use the same configuration checks and defaults.
+`NixlPullConnector` is the canonical name for the pull (READ-based) connector; `NixlConnector` remains an alias (defaulting to pull mode, or push mode when `"transfer_mode": "push"` is set in `kv_connector_extra_config`), including inside `MultiConnector`. `NixlPushConnector` is the push (WRITE-based) connector; see [Push Mode (WRITE-based Transfer)](#push-mode-write-based-transfer) for its router contract.
 
 For feature compatibility details (supported model architectures, TP configurations, and feature interactions), see the [NixlConnector Compatibility Matrix](nixl_connector_compatibility.md).
 
@@ -163,6 +163,35 @@ NIXL pull transfers with `--decode-context-parallel-size` greater than 1 require
 Set `"enable_kv_checksum": true` in `--kv-transfer-config` on both the prefiller and the decoder to verify transferred KV blocks.
 `NixlConnector` pull mode carries checksums through `kv_transfer_params`, and `NixlPushConnector` carries them on its completion notifications.
 See [KV cache checksums](disagg_prefill.md#kv-cache-checksums) for configuration details and limits.
+
+## Push Mode (WRITE-based Transfer)
+
+By default, `NixlConnector` uses **pull mode** (`NIXL READ`), where the decoder reads KV blocks from the prefiller after prefill finishes. **Push mode** (`NIXL WRITE`) reverses the transfer direction so the prefiller writes KV blocks directly into the decoder's pre-allocated memory.
+
+Enable push mode on **both** P and D instances using either `"kv_connector": "NixlPushConnector"` or `"kv_connector": "NixlConnector"` with `"kv_connector_extra_config": {"transfer_mode": "push"}` (under `MultiConnector`, set `"transfer_mode": "push"` in the NIXL child's `kv_connector_extra_config`). See [NIXL push-mode KV transfer](../design/nixl_kv_push_connector.md) for architecture details.
+
+```bash
+# Prefiller (push mode)
+vllm serve <MODEL> \
+  --kv-transfer-config '{
+    "kv_connector": "NixlConnector",
+    "kv_role": "kv_producer",
+    "kv_connector_extra_config": {"transfer_mode": "push"}
+  }'
+
+# Decoder (push mode)
+vllm serve <MODEL> \
+  --kv-transfer-config '{
+    "kv_connector": "NixlConnector",
+    "kv_role": "kv_consumer",
+    "kv_connector_extra_config": {"transfer_mode": "push"}
+  }'
+```
+
+!!! warning "Router requirement: `transfer_id` must be set on both P and D requests"
+    Push mode requires the external router or proxy to generate a unique, non-empty string `transfer_id` per dispatch and include it in `kv_transfer_params["transfer_id"]` on **both** the prefill (P) request and the decode (D) request (introduced in [#59758](https://github.com/vllm-project/vllm/pull/59758); see the [matching contract](../design/nixl_kv_push_connector.md#writer-local-matching-tables) and the reference implementation in [`toy_proxy_server.py`](../../tests/v1/kv_connector/nixl_integration/toy_proxy_server.py)).
+
+    Request IDs (`X-Request-Id`) cannot be used for pairing because routers may forward client-supplied IDs that repeat across retries. If a router omits `transfer_id` (or sends an empty/blank value), KV transfer is skipped: P frees its prefilled blocks immediately without pushing and D falls back to local prefill. Each skipped request is counted in `vllm:nixl_num_missing_transfer_id_reqs` and reported in periodic `KV Transfer metrics` logs (`Num missing transfer_id reqs`) on both P and D.
 
 ## Environment Variables
 
@@ -510,6 +539,7 @@ as interval counts in the same line and via Prometheus (see
 | `Avg number of descriptors` | count | Mean number of NIXL memory descriptors (scatter-gather segments) submitted per transfer. More descriptors indicate more fragmented or larger KV cache allocations; very high counts can increase descriptor-registration overhead. |
 | `Num failed transfers` | count | Failed NIXL transfers, handshakes, and completion notifications (`send_notif`) in the interval, grouped because all are sporadic lower-transport-layer events. |
 | `Num KV expired reqs` | count | Requests whose KV blocks expired before being read. Reported separately from the failure counts above because it is an autoscaler/lease-tuning signal rather than a transport issue. |
+| `Num missing transfer_id reqs` | count | Push-mode requests that skipped KV transfer because `transfer_id` was missing (or blank) in `kv_transfer_params` (tracked on both P and D). |
 
 ### Prometheus metrics
 
@@ -527,12 +557,18 @@ exported when NixlConnector is active:
 | `vllm:nixl_num_kv_expired_reqs` | Counter | Requests whose KV blocks expired on the prefiller before the decoder read them (tracked on the P instance). Kept separate from the failure counters above: KV expiry is an autoscaler/lease-tuning signal, not a transport issue. |
 | `vllm:nixl_num_notifications_after_expiry` | Counter | Completion notifications that arrive for a request that is no longer tracked, usually because its KV lease expired first. Pull connector: counted on P, where it means the decoder may have read blocks that were already reused; each matches a "Potentially invalid KV blocks" error log. Push connector: counted on whichever instance tracks the request as neither a send nor a receive (P after the lease expired, or D after the receive completed or was abandoned); each matches an "Unrecognized request" error log. Counted per notification, not per request: each remote rank notifies separately, so with TP > 1 or heterogeneous TP one late request counts several times, and the value is not comparable to `vllm:nixl_num_kv_expired_reqs`. |
 | `vllm:nixl_num_declined_expired_reads` | Counter | Remote reads the consumer declined because the producer's lease had run out before the read reached it (the blocks may have been recycled); each one is a request that follows `kv_load_failure_policy`. Tracked on the reading instance; the producer-side view is `vllm:nixl_num_kv_expired_reqs`. |
+| `vllm:nixl_num_missing_transfer_id_reqs` | Counter | Push-mode requests that skipped KV transfer because `transfer_id` was missing (or blank) in `kv_transfer_params`: P drops its prefilled KV and D prefills locally. Tracked on both P and D instances; a non-zero value indicates the router is not setting `transfer_id` as required by push mode. |
 
 !!! tip
     High `vllm:nixl_num_kv_expired_reqs` indicates that the prefiller's lease
     duration (`kv_lease_duration`) is too short for your network or workload.
     Increase it via `--kv-transfer-config '{"kv_connector_extra_config":
     {"kv_lease_duration": <seconds>}}'`.
+
+    A non-zero `vllm:nixl_num_missing_transfer_id_reqs` in push mode indicates
+    that the router is omitting `transfer_id` from `kv_transfer_params`, causing
+    every request to skip KV transfer and fall back to local prefill on D.
+    See [Push Mode (WRITE-based Transfer)](#push-mode-write-based-transfer).
 
 ## Example Scripts/Code
 

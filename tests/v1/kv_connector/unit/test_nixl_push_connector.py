@@ -753,7 +753,8 @@ class TestPushWriterTransferId:
         ]
         assert pushes == [(p_1, ([1],), "decode-1"), (p_2, ([2],), "decode-2")]
 
-    def test_registration_without_transfer_id_is_dropped(self, caplog):
+    @pytest.mark.parametrize("bad_transfer_id", [None, "", "   "])
+    def test_registration_without_transfer_id_is_dropped(self, caplog, bad_transfer_id):
         # Given
         caplog.set_level(
             logging.CRITICAL,
@@ -767,7 +768,9 @@ class TestPushWriterTransferId:
         # When
         w._handle_push_reg_notif(
             PUSH_REG_NOTIF_PREFIX
-            + msgspec.msgpack.encode(_registration_data(d_1, transfer_id=None))
+            + msgspec.msgpack.encode(
+                _registration_data(d_1, transfer_id=bad_transfer_id)
+            )
         )
 
         # Then
@@ -2310,3 +2313,372 @@ def test_layer_handshake_rejects_unsupported_geometry(
     assert not worker.kv_caches_base_addr
     with pytest.raises(KeyError):
         worker.transfer_topo.get_engine_info(metadata.engine_id)
+
+
+class TestMissingTransferIdObservability:
+    """Tests for observability when push-mode requests omit transfer_id."""
+
+    @pytest.mark.parametrize(
+        "params",
+        [
+            {},
+            {"transfer_id": None},
+            {"transfer_id": ""},
+            {"transfer_id": "   "},
+            {"transfer_id": "\t\n"},
+            {"transfer_id": 123},
+            {"transfer_id": True},
+            {"transfer_id": ["tx-1"]},
+            {"transfer_id": {"id": "tx-1"}},
+        ],
+    )
+    def test_get_transfer_id_rejects_missing_blank_and_non_string(self, params):
+        from vllm.distributed.kv_transfer.kv_connector.v1.nixl.utils import (
+            get_transfer_id,
+        )
+
+        assert get_transfer_id(params) is None
+
+    @pytest.mark.parametrize("transfer_id", ["tx-1", "xfer-uuid-123", " tx-1 "])
+    def test_get_transfer_id_accepts_non_blank_strings(self, transfer_id):
+        from vllm.distributed.kv_transfer.kv_connector.v1.nixl.utils import (
+            get_transfer_id,
+        )
+
+        assert get_transfer_id({"transfer_id": transfer_id}) == transfer_id
+
+    def test_d_side_missing_transfer_id_counts_every_skipped_request(self):
+        sched = make_nixl_push_scheduler()
+        _stub_sw_clipping(sched)
+        bad_values: list[Any] = [..., None, "", "   ", 123]
+
+        first_req = None
+        for idx, bad_val in enumerate(bad_values):
+            req = _make_request(request_id=f"req-d-{idx}", transfer_id=None)
+            req.prompt_token_ids = list(range(64))
+            if bad_val is not ...:
+                req.kv_transfer_params["transfer_id"] = bad_val
+            if first_req is None:
+                first_req = req
+            assert sched.get_num_new_matched_tokens(req, 0) == (0, False)
+            assert req.kv_transfer_params["do_remote_prefill"] is False
+
+        # Re-evaluating an already-flipped request must not double-count.
+        assert first_req is not None
+        assert sched.get_num_new_matched_tokens(first_req, 0) == (0, False)
+
+        stats = sched.get_kv_connector_stats()
+        assert isinstance(stats, NixlKVConnectorStats)
+        assert not stats.is_empty()
+        assert stats.data["num_missing_transfer_id_reqs"] == [1] * len(bad_values)
+        reduced = stats.reduce()
+        assert reduced["Num successful transfers"] == 0
+        assert reduced["Num missing transfer_id reqs"] == len(bad_values)
+        # Stats reset once collected.
+        assert sched.get_kv_connector_stats() is None
+
+    def test_p_side_missing_transfer_id_counts_every_skipped_request(self):
+        from vllm.v1.request import RequestStatus
+
+        sched = make_nixl_push_scheduler()
+        _stub_sw_clipping(sched)
+        cases: list[tuple[Any, RequestStatus]] = [
+            (..., RequestStatus.FINISHED_LENGTH_CAPPED),
+            (None, RequestStatus.FINISHED_STOPPED),
+            ("", RequestStatus.FINISHED_LENGTH_CAPPED),
+            ("   ", RequestStatus.FINISHED_STOPPED),
+            (42, RequestStatus.FINISHED_LENGTH_CAPPED),
+        ]
+
+        for idx, (bad_val, status) in enumerate(cases):
+            req = _make_request(
+                request_id=f"req-p-{idx}", is_d_side=False, transfer_id=None
+            )
+            req.status = status
+            if bad_val is not ...:
+                req.kv_transfer_params["transfer_id"] = bad_val
+            assert sched.request_finished(req, ([1, 2],)) == (False, None)
+            assert f"req-p-{idx}" in sched._reqs_not_processed
+
+        stats = sched.get_kv_connector_stats()
+        assert isinstance(stats, NixlKVConnectorStats)
+        assert stats.data["num_missing_transfer_id_reqs"] == [1] * len(cases)
+        assert stats.reduce()["Num missing transfer_id reqs"] == len(cases)
+        assert sched.get_kv_connector_stats() is None
+
+    def test_non_transfer_valid_and_aborted_requests_do_not_increment(self):
+        from vllm.v1.request import RequestStatus
+
+        sched = make_nixl_push_scheduler()
+        _stub_sw_clipping(sched)
+
+        # 1. Request with kv_transfer_params=None.
+        local_none = _make_request(request_id="local-none", transfer_id=None)
+        local_none.kv_transfer_params = None
+        assert sched.get_num_new_matched_tokens(local_none, 0) == (0, False)
+        assert sched.request_finished(local_none, ([1],)) == (False, None)
+
+        # 2. Request with both remote flags False and no transfer_id.
+        local_false = _make_request(request_id="local-false", transfer_id=None)
+        local_false.kv_transfer_params = {
+            "do_remote_decode": False,
+            "do_remote_prefill": False,
+        }
+        assert sched.get_num_new_matched_tokens(local_false, 0) == (0, False)
+        assert sched.request_finished(local_false, ([1],)) == (False, None)
+
+        # 3. Valid D-side and P-side requests with transfer_id set.
+        valid_d = _make_request(request_id="valid-d", transfer_id="tx-1")
+        valid_d.prompt_token_ids = list(range(64))
+        assert sched.get_num_new_matched_tokens(valid_d, 0) == (64, True)
+
+        valid_p = _make_request(
+            request_id="valid-p", is_d_side=False, transfer_id="tx-1"
+        )
+        delay, ret_params = sched.request_finished(valid_p, ([1, 2],))
+        assert delay is True
+        assert ret_params is not None
+
+        # 4. Aborted P-side request without transfer_id.
+        aborted_p = _make_request(
+            request_id="aborted-p", is_d_side=False, transfer_id=None
+        )
+        aborted_p.status = RequestStatus.FINISHED_ABORTED
+        assert sched.request_finished(aborted_p, ([1],)) == (False, None)
+
+        # 5. Aborted D-side request that never ran get_num_new_matched_tokens.
+        aborted_d = _make_request(request_id="aborted-d", transfer_id=None)
+        aborted_d.status = RequestStatus.FINISHED_ABORTED
+        assert sched.request_finished(aborted_d, ([1],)) == (False, None)
+
+        assert sched.get_kv_connector_stats() is None
+
+    def test_connector_facade_delegates_scheduler_stats(self):
+        from vllm.distributed.kv_transfer.kv_connector.v1.nixl import (
+            NixlPullConnector,
+        )
+        from vllm.distributed.kv_transfer.kv_connector.v1.nixl.pull_scheduler import (
+            NixlPullConnectorScheduler,
+        )
+
+        # Push connector scheduler facade returns scheduler stats.
+        push_sched = make_nixl_push_scheduler()
+        push_conn = object.__new__(NixlPushConnector)
+        push_conn.connector_worker = None
+        push_conn.connector_scheduler = push_sched
+
+        assert push_conn.get_kv_connector_stats() is None
+        req = _make_request(request_id="d-missing", transfer_id=None)
+        req.prompt_token_ids = list(range(64))
+        push_conn.get_num_new_matched_tokens(req, 0)
+
+        stats = push_conn.get_kv_connector_stats()
+        assert isinstance(stats, NixlKVConnectorStats)
+        assert stats.data["num_missing_transfer_id_reqs"] == [1]
+        assert push_conn.get_kv_connector_stats() is None
+
+        # Pull connector scheduler facade returns None.
+        pull_conn = object.__new__(NixlPullConnector)
+        pull_conn.connector_worker = None
+        pull_conn.connector_scheduler = object.__new__(NixlPullConnectorScheduler)
+        assert pull_conn.get_kv_connector_stats() is None
+
+    def test_prom_metrics_logging_aggregation_and_legacy_dict_compat(self):
+        from prometheus_client import CollectorRegistry, Counter, Gauge, Histogram
+
+        from vllm.distributed.kv_transfer.kv_connector.v1.metrics import (
+            KVConnectorLogging,
+        )
+        from vllm.distributed.kv_transfer.kv_connector.v1.nixl.stats import (
+            NixlPromMetrics,
+        )
+
+        registry = CollectorRegistry()
+
+        class RegistryGauge(Gauge):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, registry=registry, **kwargs)
+
+        class RegistryCounter(Counter):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, registry=registry, **kwargs)
+
+        class RegistryHistogram(Histogram):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, registry=registry, **kwargs)
+
+        prom = NixlPromMetrics(
+            MagicMock(kv_transfer_config=None),
+            {
+                Gauge: RegistryGauge,
+                Counter: RegistryCounter,
+                Histogram: RegistryHistogram,
+            },
+            labelnames=["engine"],
+            per_engine_labelvalues={0: ["engine-0"]},
+        )
+
+        def counter_value(name: str) -> float:
+            for metric in registry.collect():
+                for sample in metric.samples:
+                    if sample.name == name:
+                        return sample.value
+            raise AssertionError(f"metric {name} not found in registry")
+
+        # 1. Scheduler-only stats (zero worker transfers).
+        sched_stats = NixlKVConnectorStats()
+        for _ in range(3):
+            sched_stats.record_missing_transfer_id_req()
+        prom.observe(sched_stats.to_dict(), engine_idx=0)
+        assert counter_value("vllm:nixl_num_missing_transfer_id_reqs_total") == 3.0
+
+        # Periodic CLI logging emits the non-zero missing transfer_id count.
+        kv_logging = KVConnectorLogging(kv_transfer_config=None)
+        kv_logging.connector_cls = NixlPushConnector
+        kv_logging.observe(sched_stats.to_dict())
+        log_records: list[tuple[Any, ...]] = []
+        kv_logging.log(log_fn=lambda *args: log_records.append(args))
+        assert len(log_records) == 1
+        assert "Num missing transfer_id reqs=3" in log_records[0][1]
+
+        # 2. Worker + scheduler stats aggregate cleanly.
+        worker_stats = NixlKVConnectorStats()
+        worker_stats.record_failed_transfer()
+        more_sched_stats = NixlKVConnectorStats()
+        more_sched_stats.record_missing_transfer_id_req()
+        more_sched_stats.record_missing_transfer_id_req()
+        merged = worker_stats.aggregate(more_sched_stats)
+        prom.observe(merged.to_dict(), engine_idx=0)
+        assert counter_value("vllm:nixl_num_failed_transfers_total") == 1.0
+        assert counter_value("vllm:nixl_num_missing_transfer_id_reqs_total") == 5.0
+
+        # 3. Partial legacy dict missing the new key works without KeyError.
+        legacy_dict: dict[str, list[float | int]] = {
+            "transfer_duration": [],
+            "post_duration": [],
+            "bytes_transferred": [],
+            "num_descriptors": [],
+            "num_failed_transfers": [1],
+            "num_failed_notifications": [],
+            "num_failed_handshakes": [],
+            "num_kv_expired_reqs": [],
+            "num_notifications_after_expiry": [],
+            "num_declined_expired_reads": [],
+        }
+        legacy_stats = NixlKVConnectorStats(data=legacy_dict)
+        assert not legacy_stats.is_empty()
+        assert legacy_stats.reduce()["Num missing transfer_id reqs"] == 0
+        prom.observe(legacy_dict, engine_idx=0)
+        assert counter_value("vllm:nixl_num_failed_transfers_total") == 2.0
+        assert counter_value("vllm:nixl_num_missing_transfer_id_reqs_total") == 5.0
+
+        # Aggregating new stats into a legacy container populates the missing key.
+        extra = NixlKVConnectorStats()
+        extra.record_missing_transfer_id_req()
+        legacy_stats.aggregate(extra)
+        assert legacy_stats.data["num_missing_transfer_id_reqs"] == [1]
+
+    def test_multi_connector_push_missing_transfer_id_stats_and_prom(self):
+        from prometheus_client import CollectorRegistry, Counter, Gauge, Histogram
+
+        from vllm.config.kv_transfer import KVTransferConfig
+        from vllm.distributed.kv_transfer.kv_connector.v1.metrics import (
+            KVConnectorLogging,
+        )
+        from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import (
+            MultiConnector,
+            MultiKVConnectorStats,
+        )
+
+        # Build a MultiConnector in scheduler role wrapping NixlPushConnector.
+        push_sched = make_nixl_push_scheduler()
+        _stub_sw_clipping(push_sched)
+        push_conn = object.__new__(NixlPushConnector)
+        push_conn.connector_worker = None
+        push_conn.connector_scheduler = push_sched
+
+        mc = object.__new__(MultiConnector)
+        mc._connectors = [push_conn]
+        mc._range_load = False
+        mc._requests_to_connector = {}
+        mc._load_plans = {}
+        mc._async_load_connectors_to_send = {}
+        mc._extra_async_saves = {}
+
+        # Trigger missing transfer_id on both D-side and P-side through MultiConnector.
+        d_req = _make_request(request_id="mc-d-1", transfer_id=None)
+        d_req.prompt_token_ids = list(range(64))
+        assert mc.get_num_new_matched_tokens(d_req, 0) == (0, False)
+
+        p_req = _make_request(request_id="mc-p-1", is_d_side=False, transfer_id=None)
+        assert mc.request_finished(p_req, ([1, 2],)) == (False, None)
+
+        multi_stats = mc.get_kv_connector_stats()
+        assert isinstance(multi_stats, MultiKVConnectorStats)
+        assert "NixlPushConnector" in multi_stats.data
+        assert multi_stats.data["NixlPushConnector"].data[
+            "num_missing_transfer_id_reqs"
+        ] == [1, 1]
+        assert mc.get_kv_connector_stats() is None
+
+        # Round-trip serialized dict via build_kv_connector_stats and logging.
+        payload = multi_stats.to_dict()
+        rebuilt = MultiConnector.build_kv_connector_stats(data=payload)
+        assert isinstance(rebuilt, MultiKVConnectorStats)
+        assert (
+            rebuilt.reduce()["NixlPushConnector"]["Num missing transfer_id reqs"] == 2
+        )
+
+        kv_transfer_config = KVTransferConfig(
+            kv_connector="MultiConnector",
+            kv_role="kv_both",
+            kv_connector_extra_config={
+                "connectors": [
+                    {
+                        "kv_connector": "NixlConnector",
+                        "kv_role": "kv_producer",
+                        "kv_connector_extra_config": {"transfer_mode": "push"},
+                    }
+                ]
+            },
+        )
+        kv_logging = KVConnectorLogging(kv_transfer_config)
+        kv_logging.observe(payload)
+        log_records: list[tuple[Any, ...]] = []
+        kv_logging.log(log_fn=lambda *args: log_records.append(args))
+        assert len(log_records) == 1
+        assert "'Num missing transfer_id reqs': 2" in log_records[0][1]
+
+        # Build Prom metrics for MultiConnector + NixlConnector(push).
+        registry = CollectorRegistry()
+
+        class RegistryGauge(Gauge):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, registry=registry, **kwargs)
+
+        class RegistryCounter(Counter):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, registry=registry, **kwargs)
+
+        class RegistryHistogram(Histogram):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, registry=registry, **kwargs)
+
+        prom = MultiConnector.build_prom_metrics(
+            MagicMock(kv_transfer_config=kv_transfer_config),
+            {
+                Gauge: RegistryGauge,
+                Counter: RegistryCounter,
+                Histogram: RegistryHistogram,
+            },
+            labelnames=["engine"],
+            per_engine_labelvalues={0: ["engine-0"]},
+        )
+        prom.observe(payload, engine_idx=0)
+
+        samples = {
+            sample.name: sample.value
+            for metric in registry.collect()
+            for sample in metric.samples
+        }
+        assert samples["vllm:nixl_num_missing_transfer_id_reqs_total"] == 2.0
