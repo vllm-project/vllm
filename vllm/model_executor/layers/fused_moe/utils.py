@@ -197,6 +197,40 @@ def _count_expert_num_tokens(
         tl.store(expert_num_tokens_ptr + curr_expert, tl.sum(acc))
 
 
+_COUNT_HIST_MIN_NUMEL = 8192
+
+
+@triton.jit
+def _count_expert_num_tokens_hist(
+    topk_ids_ptr,
+    expert_num_tokens_ptr,
+    num_experts,
+    topk_numel,
+    expert_map,
+    HAS_EXPERT_MAP: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+    NUM_BINS: tl.constexpr,
+):
+    offsets = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    mask = offsets < topk_numel
+    expert_ids = tl.load(topk_ids_ptr + offsets, mask=mask, other=-1).to(tl.int32)
+    if HAS_EXPERT_MAP:
+        expert_ids = tl.load(
+            expert_map + expert_ids, mask=expert_ids >= 0, other=-1
+        ).to(tl.int32)
+
+    valid = (expert_ids >= 0) & (expert_ids < num_experts)
+    expert_ids = tl.where(valid, expert_ids, NUM_BINS - 1)
+    counts = tl.histogram(expert_ids, NUM_BINS)
+    bins = tl.arange(0, NUM_BINS)
+    tl.atomic_add(
+        expert_num_tokens_ptr + bins,
+        counts.to(tl.int32),
+        mask=(bins < num_experts) & (counts > 0),
+        sem="relaxed",
+    )
+
+
 def count_expert_num_tokens(
     topk_ids: torch.Tensor, num_local_experts: int, expert_map: torch.Tensor | None
 ) -> torch.Tensor:
@@ -215,19 +249,39 @@ def count_expert_num_tokens(
 
     """
     assert topk_ids.dtype.is_signed, "The kernel uses -1 to represent invalid topk_ids"
+    topk_numel = topk_ids.numel()
+    if topk_numel >= _COUNT_HIST_MIN_NUMEL:
+        expert_num_tokens = torch.zeros(
+            (num_local_experts,), device=topk_ids.device, dtype=torch.int32
+        )
+        BLOCK_SIZE = 4096
+        grid = (triton.cdiv(topk_numel, BLOCK_SIZE),)
+        _count_expert_num_tokens_hist[grid](
+            topk_ids,
+            expert_num_tokens,
+            num_local_experts,
+            topk_numel,
+            expert_map,
+            HAS_EXPERT_MAP=expert_map is not None,
+            BLOCK_SIZE=BLOCK_SIZE,
+            NUM_BINS=triton.next_power_of_2(num_local_experts + 1),
+            num_warps=8,
+        )
+        return expert_num_tokens
+
     expert_num_tokens = torch.empty(
         (num_local_experts), device=topk_ids.device, dtype=torch.int32
     )
 
     grid = num_local_experts
-    BLOCK_SIZE = min(topk_ids.numel(), 1024)
+    BLOCK_SIZE = min(topk_numel, 1024)
     BLOCK_SIZE = triton.next_power_of_2(BLOCK_SIZE)
 
     _count_expert_num_tokens[(grid,)](
         topk_ids,
         expert_num_tokens,
         num_local_experts,
-        topk_ids.numel(),
+        topk_numel,
         expert_map,
         HAS_EXPERT_MAP=expert_map is not None,
         BLOCK_SIZE=BLOCK_SIZE,
