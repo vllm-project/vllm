@@ -44,6 +44,12 @@ def tuned_configs_enabled() -> bool:
     return _tuned_configs_enabled
 
 
+def reset_triton_autotune() -> None:
+    """Keep a subsequent in-process engine from inheriting tuned lookups."""
+    global _tuned_configs_enabled
+    _tuned_configs_enabled = False
+
+
 def get_autotune_cache_dir(table_name: str) -> str:
     from vllm.triton_utils import triton
     from vllm.version import __version_tuple__
@@ -203,13 +209,13 @@ def triton_autotune(worker: Worker) -> None:
     graph capture. Must be called on every rank."""
     if not worker.vllm_config.kernel_config.enable_triton_autotune:
         return
-    global _tuned_configs_enabled
-    _tuned_configs_enabled = True
     from vllm.distributed.parallel_state import get_world_group
 
     start = time.perf_counter()
     results = run_config_tuning(_tables(), worker, get_world_group())
     torch.accelerator.empty_cache()
+    global _tuned_configs_enabled
+    _tuned_configs_enabled = True
     if results:
         logger.info(
             "Triton autotune saved %d configs in %.1f s.",

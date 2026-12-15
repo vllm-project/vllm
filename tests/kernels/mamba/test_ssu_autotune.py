@@ -17,6 +17,8 @@ from vllm.model_executor.layers.mamba.ops.mamba_ssm import (
     get_ssm_config_file_name,
     get_ssm_configs,
     get_ssm_device_name,
+    save_ssm_configs,
+    try_get_optimal_ssm_config,
 )
 from vllm.model_executor.layers.mamba.ops.ssu_tuning import (
     NUM_WARPS_CHOICES,
@@ -27,8 +29,12 @@ from vllm.model_executor.layers.mamba.ops.ssu_tuning import (
     validate_ssu_config,
 )
 from vllm.model_executor.warmup import mamba_ssu_autotune
-from vllm.model_executor.warmup.triton_autotune import run_config_tuning
+from vllm.model_executor.warmup.triton_autotune import (
+    run_config_tuning,
+    triton_autotune,
+)
 from vllm.platforms import current_platform
+from vllm.v1.worker.gpu.shutdown import free_before_shutdown
 
 pytestmark = pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="GPU")
 
@@ -141,6 +147,21 @@ def test_table_fills_missing_configs_then_has_nothing_left(ssu_table, worker):
     worker.scheduler_config.max_num_seqs = 64
     pending = ssu_table.pending_items(worker)
     assert sorted(item.bucket for item in pending) == [16, 32, 64]
+
+
+def test_worker_shutdown_disables_tuned_lookups(ssu_table, worker):
+    worker.vllm_config.kernel_config.enable_triton_autotune = True
+    worker.scheduler_config.max_num_seqs = 1
+    save_ssm_configs(64, 16, "float32", {8: {"BLOCK_SIZE_M": 16, "num_warps": 2}})
+    args = (64, 16, 1, 8, "float32", False)
+    try:
+        triton_autotune(worker)
+        assert try_get_optimal_ssm_config(*args) == (16, 2)
+    finally:
+        free_before_shutdown(worker.vllm_config)
+    assert try_get_optimal_ssm_config(*args) == _get_default_ssm_launch_config(
+        16, False
+    )
 
 
 def test_user_table_covers_the_whole_shape(ssu_table, worker, monkeypatch, tmp_path):
