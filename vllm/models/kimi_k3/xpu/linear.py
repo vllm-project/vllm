@@ -68,10 +68,6 @@ from vllm.model_executor.models.utils import (
     maybe_prefix,
 )
 from vllm.models.kimi_k3.nvidia.dsa import KimiK3DSAAttention
-from vllm.models.kimi_k3.nvidia.model import (
-    _DSA_RENAME_PARAMS_MAPPING,
-    _DSA_STACKED_PARAMS_MAPPING,
-)
 from vllm.models.kimi_k3.nvidia.specialized_decode.runtime import (
     specialized_decode_config,
 )
@@ -88,6 +84,23 @@ from vllm.v1.worker.workspace import (
     current_workspace_manager,
     is_workspace_manager_initialized,
 )
+
+# Kept local (as in amd/linear.py) so the XPU model does not import the NVIDIA
+# model and, through it, the NVIDIA KDA layer.
+# (param_name, shard_name, shard_id) for the merged DSA wkv_index.
+_DSA_STACKED_PARAMS_MAPPING = [
+    (".self_attn.dsa_indexer.wkv_index.", ".self_attn.indexer.wk.", 0),
+    (".self_attn.dsa_indexer.wkv_index.", ".self_attn.indexer.weights_proj.", 1),
+]
+
+# DSA indexer weight rename mapping. Specific rules must come before the
+# generic ".self_attn.indexer." rule: the loop breaks on the first match.
+_DSA_RENAME_PARAMS_MAPPING = [
+    (".self_attn.dsa_indexer.wq_index.", ".self_attn.indexer.wq_b."),
+    (".self_attn.dsa_indexer.k_index_norm.", ".self_attn.indexer.k_norm."),
+    # Generic fallback for already-nested indexer names
+    (".self_attn.dsa_indexer.", ".self_attn.indexer."),
+]
 
 
 class KimiMLP(nn.Module):
