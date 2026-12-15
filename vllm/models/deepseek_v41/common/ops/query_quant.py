@@ -214,21 +214,12 @@ def can_fuse_query_quant(
     if row_major:
         if not current_platform.is_rocm():
             return False
-        from vllm.model_executor.kernels.linear.mxfp8.rocm_native import (
-            RocmDotScaledMxfp8LinearKernel,
-        )
+        # The same layout contract as the other ROCm producers (the MXFP8 input
+        # quant of fused_wqa_wkv and the shared expert): every kernel ROCm tries
+        # for MXFP8 that reads row-major E8M0 scales as is.
+        from vllm.models.deepseek_v4.amd.model import takes_rocm_mxfp8_input
 
-        return all(
-            get_input_quant_key(linear) == kMxfp8Dynamic
-            and isinstance(
-                kernel := getattr(
-                    getattr(linear, "quant_method", None), "kernel", None
-                ),
-                RocmDotScaledMxfp8LinearKernel,
-            )
-            and kernel.supports_quantized_input(linear)
-            for linear in linears
-        )
+        return all(takes_rocm_mxfp8_input(linear) for linear in linears)
     if not current_platform.is_cuda():
         return False
     from vllm.model_executor.kernels.linear.mxfp8.flashinfer import (
