@@ -33,25 +33,17 @@ logger = init_logger(__name__)
 
 
 def _reap_process_group(pending: list["ProcessGroup"]) -> threading.Thread:
-    """Leave and release the group in `pending` on a thread nobody waits for.
+    """Free the group in `pending` on a background thread nobody waits for.
 
-    Releasing a process group finalizes its transport, and a transport whose peer
-    is still in the group can take arbitrarily long to finalize: measured on
-    oneCCL (`xccl`), `~ProcessGroupXCCL` blocks in the KVS handshake for exactly
-    as long as the peer keeps its end open. In weight transfer the peer routinely
-    outlives us -- the trainer finishes, the inference server keeps serving -- so
-    this would hold the trainer's process open for the rest of the server's life.
+    Freeing an `xccl` group blocks until the other side leaves it too. The
+    trainer usually finishes while the vLLM server keeps running, so freeing the
+    group on the caller's thread would keep the trainer alive as long as the
+    server. `abort()` and `shutdown()` don't help: the wait happens in the
+    group's destructor. A daemon thread can wait there; Python exits without it.
 
-    Neither `abort()` nor `shutdown()` avoids it: both return promptly and leave
-    the finalization to the destructor. So everything from here on happens on a
-    daemon thread: the interpreter never waits for one, and a thread still parked
-    in the transport's teardown dies with the process. Unregistering goes with it,
-    because that can drop the registry's reference and finalize right there.
-
-    The group arrives inside a one-element list, and the caller must hold no
-    reference of its own: whoever drops the *last* reference is the one who runs
-    the destructor, so the caller handing over a group it still holds would race
-    the reaper for it -- and lose about half the time.
+    The group comes in a one-element list and the caller must keep no reference
+    of its own: whoever drops the last reference runs the destructor, so it has
+    to be this thread.
     """
 
     def reap() -> None:
