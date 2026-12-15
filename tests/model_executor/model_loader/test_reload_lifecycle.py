@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from vllm.model_executor.layers.quantization.base_config import QuantizeMethodBase
 from vllm.model_executor.model_loader.reload import (
     finish_reload,
     record_metadata_for_reloading,
@@ -183,3 +184,46 @@ def test_cpu_offloaded_table_keeps_storage_and_loader_across_updates(monkeypatch
             assert torch.equal(table.finalized[-1][name], expected[name])
         assert linear.weight is linear_weight
         assert torch.equal(linear.weight, new_linear_weight)
+
+
+class _DoublingMethod(QuantizeMethodBase):
+    """A kernel format that differs from the checkpoint format."""
+
+    def create_weights(self, layer, *weight_args, **extra_weight_attrs):
+        pass
+
+    def apply(self, layer, *args, **kwargs):
+        raise NotImplementedError
+
+    def process_weights_after_loading(self, layer):
+        layer.weight.data.mul_(2)
+        layer.bias.data.mul_(2)
+
+
+def _load(layer: torch.nn.Module, name: str, value: float) -> None:
+    param = getattr(layer, name)
+    loader = getattr(param, "weight_loader", default_weight_loader)
+    loader(param, torch.full(param.shape, value))
+
+
+def test_restart_after_an_unfinished_update_drops_its_buffered_weights(monkeypatch):
+    """An update that fails between chunks never reaches `finish_reload`, and the
+    worker lets the trainer start over. What it buffered for a half-loaded layer
+    must not count toward the new update, or the layer is processed one load
+    early and the trailing tensor is written unprocessed."""
+    monkeypatch.setenv("VLLM_RELOAD_MODE", "layerwise")
+    layer = torch.nn.Linear(4, 4)
+    layer.quant_method = _DoublingMethod()
+    record_metadata_for_reloading(layer)
+    process_weights_after_loading(layer, _MODEL_CONFIG, _DEVICE)
+
+    start_reload(layer)
+    _load(layer, "weight", 9.0)  # the update fails before `bias` arrives
+
+    start_reload(layer)
+    _load(layer, "weight", 2.0)
+    _load(layer, "bias", 2.0)
+    finish_reload(layer, _MODEL_CONFIG, _DEVICE)
+
+    assert torch.equal(layer.weight, torch.full((4, 4), 4.0))
+    assert torch.equal(layer.bias, torch.full((4,), 4.0))
