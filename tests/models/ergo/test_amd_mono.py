@@ -141,6 +141,13 @@ def test_config_takes_tp_experts_at_tep8_only(checkpoint) -> None:
     assert len(got) == 1 and got[0].startswith("monokernel_tp_experts needs TP8"), got
 
 
+def test_config_refuses_sleep_mode_and_returned_routed_experts(checkpoint) -> None:
+    config = _config(checkpoint)
+    config.model_config.enable_sleep_mode = True
+    config.aux_output_config.enable_return_routed_experts = True
+    assert _refusals(config) == ["no sleep mode", "no returned routed experts"]
+
+
 def test_config_refuses_dbo_only_on_served_decode_widths(checkpoint) -> None:
     """DBO micro-batches decode steps of at least its decode threshold: above
     the widest served step the launch never sees one."""

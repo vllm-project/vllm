@@ -262,7 +262,10 @@ def _config(**over):
     assert not over, over
     return SimpleNamespace(
         parallel_config=SimpleNamespace(**par),
-        model_config=SimpleNamespace(hf_config=SimpleNamespace(**shapes)),
+        model_config=SimpleNamespace(
+            hf_config=SimpleNamespace(**shapes), enable_sleep_mode=False
+        ),
+        aux_output_config=SimpleNamespace(enable_return_routed_experts=False),
         compilation_config=SimpleNamespace(cudagraph_mode=mode),
         watchdog_config=SimpleNamespace(timeout=timeout),
         weight_transfer_config=transfer,

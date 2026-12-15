@@ -154,7 +154,15 @@ def config_refusals(vllm_config) -> list[str]:
             "monokernel_tp_experts needs TP8: at a smaller TP size the sliced "
             "copy of the routed experts does not fit next to the weights"
         )
-    if getattr(vllm_config, "weight_transfer_config", None):
+    if vllm_config.model_config.enable_sleep_mode:
+        # the peer buffer, scratch and the derived weight copies are not
+        # released and restored by sleep / wake
+        reasons.append("no sleep mode")
+    if vllm_config.aux_output_config.enable_return_routed_experts:
+        # the launch routes inside the kernel; the captured routing would miss
+        # every step it serves
+        reasons.append("no returned routed experts")
+    if vllm_config.weight_transfer_config is not None:
         # the launch keeps weights it derives once after loading (the MXFP8
         # shared expert, TP-sharded experts); an update would leave them stale
         reasons.append("no weight transfer (weights are not updatable)")
