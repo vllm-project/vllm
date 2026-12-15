@@ -757,6 +757,8 @@ def make_kv_cache_config(
     sw_size: int = 128,
     num_blocks: int = 100,
     enable_prefix_caching: bool = False,
+    bounded_replay: bool = False,
+    num_speculative_blocks: int = 0,
 ) -> KVCacheConfig:
     kv_cache_groups = [
         make_kv_cache_group(
@@ -780,7 +782,9 @@ def make_kv_cache_config(
                     dtype=torch.float16,
                 ),
                 SlidingWindowManager,
-                SlidingWindowManager.config(sliding_window=sw_size),
+                SlidingWindowManager.config(
+                    sliding_window=sw_size, bounded_replay=bounded_replay
+                ),
             )
         )
     if mamba_enabled:
@@ -793,7 +797,10 @@ def make_kv_cache_config(
                     dtypes=(torch.float16,),
                 ),
                 MambaManager,
-                MambaManager.config(enable_prefix_caching=enable_prefix_caching),
+                MambaManager.config(
+                    enable_prefix_caching=enable_prefix_caching,
+                    num_speculative_blocks=num_speculative_blocks,
+                ),
             )
         )
     return as_single_stage(
@@ -801,18 +808,6 @@ def make_kv_cache_config(
             num_blocks=num_blocks, kv_cache_tensors=[], kv_cache_groups=kv_cache_groups
         )
     )
-
-
-def _bind_handoff_planner(sched, bounded_replay: bool = False) -> None:
-    """Give a NIXL scheduler built via __new__ the core handoff planner over
-    its `vllm_config` and `kv_cache_config`."""
-    from vllm.distributed.kv_transfer.kv_connector.handoff.planner import (
-        HandoffPlanner,
-    )
-
-    sched._handoff = HandoffPlanner(sched.vllm_config, sched.kv_cache_config, sched)
-    # No KV cache group of these configs replays a prefix.
-    sched._handoff._bounded_replay = bounded_replay
 
 
 def make_nixl_scheduler(
@@ -824,10 +819,14 @@ def make_nixl_scheduler(
 ):
     """Create a NixlConnectorScheduler via __new__ (skipping __init__).
 
-    Only sets the fields needed by the tests.
+    Only sets the fields needed by the tests. `bounded_replay` adds a
+    sliding-window group that replays a bounded prefix.
     """
     from types import SimpleNamespace
 
+    from vllm.distributed.kv_transfer.kv_connector.handoff.planner import (
+        HandoffPlanner,
+    )
     from vllm.distributed.kv_transfer.kv_connector.v1.nixl.scheduler import (
         NixlConnectorScheduler,
     )
@@ -835,8 +834,9 @@ def make_nixl_scheduler(
     sched = object.__new__(NixlConnectorScheduler)
     sched.kv_cache_config = make_kv_cache_config(
         block_size=16,
-        swa_enabled=swa_enabled,
+        swa_enabled=swa_enabled or bounded_replay,
         mamba_enabled=has_mamba,
+        bounded_replay=bounded_replay,
     )
     sched.kv_cache_config.hash_block_size = 16
     sched.vllm_config = SimpleNamespace(
@@ -854,7 +854,7 @@ def make_nixl_scheduler(
             kv_connector="NixlConnector", kv_role="kv_both"
         ),
     )
-    _bind_handoff_planner(sched, bounded_replay)
+    sched._handoff = HandoffPlanner(sched.vllm_config, sched.kv_cache_config, sched)
 
     sched._heartbeat_by_engine = {}
     sched._heartbeat_req_engine = {}
@@ -875,8 +875,6 @@ def make_nixl_scheduler(
     sched.side_channel_port = 5555
     sched._registration_generation = 0
     sched.is_bidirectional_kv_xfer_enabled = False
-    sched.decoder_kv_blocks_ttl = 480
-    sched.kv_recompute_threshold = 64
     return sched
 
 
@@ -896,6 +894,9 @@ def make_nixl_push_scheduler(
     """
     from unittest.mock import MagicMock
 
+    from vllm.distributed.kv_transfer.kv_connector.handoff.planner import (
+        HandoffPlanner,
+    )
     from vllm.distributed.kv_transfer.kv_connector.v1.nixl.push_scheduler import (
         NixlPushConnectorScheduler,
     )
@@ -936,7 +937,7 @@ def make_nixl_push_scheduler(
         kv_connector="NixlConnector", kv_role="kv_both"
     )
     sched.vllm_config = vllm_config
-    _bind_handoff_planner(sched)
+    sched._handoff = HandoffPlanner(vllm_config, sched.kv_cache_config, sched)
 
     # Push-specific state.
     sched._push_pending_registrations = {}

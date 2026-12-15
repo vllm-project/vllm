@@ -3,7 +3,7 @@
 """Core's side of a P/D handoff, called from a V1 connector's scheduler hooks."""
 
 from collections.abc import Sequence
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from vllm.distributed.kv_transfer.kv_connector.handoff.interface import (
     GPUBlocks,
@@ -14,14 +14,11 @@ from vllm.distributed.kv_transfer.kv_connector.handoff.interface import (
 )
 from vllm.distributed.kv_transfer.kv_connector.utils import (
     BlockIds,
-    clip_ssm_state_blocks,
     sliding_window_transfer_blocks,
+    ssm_state_block_index,
 )
 from vllm.logger import init_logger
-from vllm.v1.core.single_type_kv_cache_manager import (
-    FullAttentionManager,
-    MambaManager,
-)
+from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 from vllm.v1.request import RequestStatus
 
 if TYPE_CHECKING:
@@ -65,9 +62,7 @@ class HandoffPlanner:
         )
         # Without the hybrid manager every group is laid out as full attention.
         groups = kv_cache_config.transfer_groups
-        hybrid = not vllm_config.scheduler_config.disable_hybrid_kv_cache_manager and (
-            any(not issubclass(g.manager_cls, FullAttentionManager) for g in groups)
-        )
+        hybrid = not vllm_config.scheduler_config.disable_hybrid_kv_cache_manager
         self._window_blocks = [
             sliding_window_transfer_blocks(g) if hybrid else 0 for g in groups
         ]
@@ -100,16 +95,19 @@ class HandoffPlanner:
         """
         if len(block_ids) == 0:
             return ()
+        config = self._kv_cache_config
         groups = []
-        for i, group_id in enumerate(self._kv_cache_config.transfer_group_ids):
-            ids = list(block_ids[group_id])
+        for i, (group_id, ids) in enumerate(
+            zip(config.transfer_group_ids, config.select_transfer_block_ids(block_ids))
+        ):
             first = first_blocks[group_id] if first_blocks else 0
             if n := self._window_blocks[i]:
                 first += max(0, len(ids) - n)
                 ids = ids[-n:]
             elif clip_state and ids and (n_spec := self._spec_blocks[i]) is not None:
-                first += len(ids) - min(n_spec, len(ids) - 1) - 1
-                ids = clip_ssm_state_blocks(ids, n_spec)
+                state = ssm_state_block_index(len(ids), n_spec)
+                first += state
+                ids = ids[state : state + 1]
             groups.append(GroupBlocks(group_id, first, ids))
         return tuple(groups)
 
@@ -118,10 +116,13 @@ class HandoffPlanner:
         if not params:
             return
         if params.get("do_remote_decode"):
-            self._truncate(request)
+            self._truncate(request, params)
         transfer = self._connector.incoming(RequestInfo(request.request_id, params))
-        if transfer is not None:
-            self._incoming[request.request_id] = transfer
+        if transfer is None:
+            # Nothing to load: the request prefills locally.
+            params["do_remote_prefill"] = False
+            return
+        self._incoming[request.request_id] = transfer
 
     def get_num_new_matched_tokens(
         self, request: "Request", num_computed_tokens: int
@@ -173,10 +174,13 @@ class HandoffPlanner:
         ):
             return False, None
         blocks = self.transfer_blocks(block_ids)
-        transfer = self._connector.outgoing(info, request.num_computed_tokens, blocks)
+        held = any(g.block_ids for g in blocks)
+        transfer = self._connector.outgoing(
+            info, request.num_computed_tokens if held else 0, blocks
+        )
         if transfer is None:
             return False, None
-        return any(g.block_ids for g in blocks), transfer.kv_transfer_params
+        return held, transfer.kv_transfer_params
 
     def _min_backoff(self) -> int:
         """Trailing prompt tokens a handed-off prefill never computes.
@@ -218,18 +222,13 @@ class HandoffPlanner:
             return num_prompt_tokens - checkpoint
         return backoff
 
-    def _truncate(self, request: "Request") -> None:
+    def _truncate(self, request: "Request", params: dict[str, Any]) -> None:
         """Drop the trailing `_num_backoff_tokens()` prompt tokens of a
         prefill handed off to a peer, which stops short of what the decoder
-        recomputes.
-
-        Guarded by `_p_side_truncated` against truncating again after a
-        preemption."""
+        recomputes, and mark it `_p_side_truncated`."""
         backoff = self._num_backoff_tokens(request.num_prompt_tokens)
-        params = request.kv_transfer_params
         if (
             not backoff
-            or params is None
             or params.get("_p_side_truncated")
             # A request that skips reading external KV (prompt logprobs)
             # loads nothing on the decoder, which recomputes past its local hit.

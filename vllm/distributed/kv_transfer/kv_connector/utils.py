@@ -92,14 +92,18 @@ def get_max_offload_tokens(kv_transfer_params: dict[str, Any] | None) -> int | N
     return None
 
 
+def ssm_state_block_index(num_blocks: int, num_spec_blocks: int) -> int:
+    """Where the running-state slot sits in a non-empty SSM block list: before
+    its speculative scratch slots, or last before they are allocated."""
+    return num_blocks - 1 - min(num_spec_blocks, num_blocks - 1)
+
+
 def clip_ssm_state_blocks(blocks: list[int], num_spec_blocks: int) -> list[int]:
     """Drop speculative scratch slots and keep only the running-state slot."""
     if not blocks:
         return blocks
-    # Keep at least the running-state slot, even before scratch allocation.
-    if num_scratch := min(num_spec_blocks, len(blocks) - 1):
-        blocks = blocks[:-num_scratch]
-    return blocks[-1:]
+    i = ssm_state_block_index(len(blocks), num_spec_blocks)
+    return blocks[i : i + 1]
 
 
 def draft_layer_names(vllm_config: VllmConfig) -> frozenset[str]:

@@ -14,6 +14,7 @@ import zmq
 
 from vllm import envs
 from vllm.distributed.kv_transfer.kv_connector.handoff.interface import (
+    GPUBlocks,
     KVHandoffConnector,
     RequestInfo,
 )
@@ -39,7 +40,6 @@ from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.utils.network_utils import make_zmq_path
 from vllm.v1.core.sched.output import SchedulerOutput
-from vllm.v1.request import RequestStatus
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -112,9 +112,8 @@ class NixlBaseConnectorScheduler(KVHandoffConnector):
         # Requests that need to start recv/send.
         # New requests are added by update_state_after_alloc in
         # the scheduler. Used to make metadata passed to Worker.
-        self._reqs_need_recv: dict[
-            ReqId, tuple[RequestInfo, BlockIds, tuple[int, ...], bool]
-        ] = {}
+        # Each with the blocks to receive into and whether the request waits.
+        self._reqs_need_recv: dict[ReqId, tuple[RequestInfo, GPUBlocks, bool]] = {}
         self._reqs_need_save: dict[ReqId, Request] = {}
         # Reqs to send and their expiration time
         self._reqs_need_send: dict[ReqId, float] = {}
@@ -411,18 +410,12 @@ class NixlBaseConnectorScheduler(KVHandoffConnector):
         meta = NixlConnectorMetadata()
 
         # Loop through scheduled reqs and convert to ReqMeta.
-        for req_id, (
-            req,
-            block_ids,
-            first_blocks,
-            awaiting_kvs,
-        ) in self._reqs_need_recv.items():
-            assert req.kv_transfer_params is not None
+        for req_id, (req, blocks, awaiting_kvs) in self._reqs_need_recv.items():
             meta.add_new_req_to_recv(
                 request_id=req_id,
-                local_block_ids=block_ids,
+                local_block_ids=tuple(group.block_ids for group in blocks),
                 kv_transfer_params=req.kv_transfer_params,
-                local_first_blocks=first_blocks,
+                local_first_blocks=tuple(group.first_block for group in blocks),
                 awaiting_kvs=awaiting_kvs,
             )
 
@@ -505,11 +498,10 @@ class NixlBaseConnectorScheduler(KVHandoffConnector):
         # Stop heartbeating for aborted requests that never reached finished_recving:
         # normal path cleans up in update_connector_output.
         self._stop_heartbeat(request.request_id)
-        if request.kv_transfer_params and request.status not in (
-            RequestStatus.FINISHED_LENGTH_CAPPED,
-            RequestStatus.FINISHED_STOPPED,
-        ):
-            # E.g. an aborted prefill: workers stop tracking it.
+        delay_free_blocks, params = self._handoff.request_finished(request, block_ids)
+        if request.kv_transfer_params and not delay_free_blocks:
+            # No peer reads its blocks, e.g. an aborted prefill: workers stop
+            # tracking it.
             self._reqs_not_processed.add(request.request_id)
             self._reqs_need_save.pop(request.request_id, None)
-        return self._handoff.request_finished(request, block_ids)
+        return delay_free_blocks, params

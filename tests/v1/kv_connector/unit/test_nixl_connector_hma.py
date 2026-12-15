@@ -26,6 +26,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker import _Local
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.worker import (
     NixlConnectorWorker,
 )
+from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.single_type_kv_cache_manager import (
     FullAttentionManager,
     SlidingWindowManager,
@@ -411,7 +412,6 @@ def test_dcp_pull_pairs_sliding_window_blocks_by_request_position(
     block at the same position in the request."""
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks
     from vllm.v1.core.kv_cache_utils import KVCacheBlock
-    from vllm.v1.core.sched.output import SchedulerOutput
     from vllm.v1.request import RequestStatus
 
     # 225 tokens: 8 full-attention blocks of 32 tokens under DCP 2, and 15
@@ -536,14 +536,13 @@ def test_update_state_after_alloc_tracks_cached_blocks_per_group():
     scheduler.on_new_request(request)
     scheduler.update_state_after_alloc(request, blocks, num_external_tokens=2)
 
-    _, local_block_ids, local_first_blocks, awaiting_kvs = scheduler._reqs_need_recv[
-        request.request_id
-    ]
-    assert local_block_ids == ([2], [11, 12])
-    assert local_first_blocks == (2, 1)
+    meta = scheduler.build_connector_meta(SchedulerOutput.make_empty())
+    recv = meta.reqs_to_recv[request.request_id]
+    assert recv.local_block_ids == ([2], [11, 12])
+    assert recv.local_first_blocks == (2, 1)
     # There are external tokens to pull, so the scheduler parks the request and
     # is waiting to see it in finished_recving.
-    assert awaiting_kvs is True
+    assert recv.awaiting_kvs is True
 
 
 @pytest.mark.cpu_test
@@ -565,9 +564,10 @@ def test_full_local_hit_is_not_awaited_by_the_scheduler():
 
     scheduler.update_state_after_alloc(request, blocks, num_external_tokens=0)
 
-    _, local_block_ids, _, awaiting_kvs = scheduler._reqs_need_recv[request.request_id]
-    assert not local_block_ids  # full local hit: nothing to pull
-    assert awaiting_kvs is False
+    meta = scheduler.build_connector_meta(SchedulerOutput.make_empty())
+    recv = meta.reqs_to_recv[request.request_id]
+    assert not recv.local_block_ids  # full local hit: nothing to pull
+    assert recv.awaiting_kvs is False
 
 
 @pytest.mark.cpu_test

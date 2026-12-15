@@ -69,7 +69,7 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
             and has_remote_blocks
         ):
             return IncomingTransfer(
-                params.get("remote_num_tokens") or 0,
+                params.get("remote_num_tokens"),
                 min_tokens=self.kv_recompute_threshold,
             )
         return None
@@ -77,14 +77,9 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
     def load(self, request: RequestInfo, num_tokens: int, blocks: GPUBlocks) -> None:
         # No blocks: a full local prefix hit, or a request that finished
         # first. The worker then only notifies the remote to free its blocks.
-        self._reqs_need_recv[request.request_id] = (
-            request,
-            tuple(group.block_ids for group in blocks),
-            tuple(group.first_block for group in blocks),
-            # Parked in WAITING_FOR_REMOTE_KVS only when there is
-            # something to pull; a full local hit stays RUNNING.
-            num_tokens > 0,
-        )
+        # Parked in WAITING_FOR_REMOTE_KVS only when there is something to
+        # pull; a full local hit stays RUNNING.
+        self._reqs_need_recv[request.request_id] = (request, blocks, num_tokens > 0)
 
     def outgoing(
         self, request: RequestInfo, num_tokens: int, blocks: GPUBlocks
@@ -109,8 +104,6 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
             # Lets the consumer decline reads of recycled blocks.
             blocks_expiry_time = time.perf_counter() + ttl
             self._reqs_need_send[request.request_id] = blocks_expiry_time
-        else:
-            num_tokens = 0
         return OutgoingTransfer(
             dict(
                 do_remote_prefill=is_p_node,

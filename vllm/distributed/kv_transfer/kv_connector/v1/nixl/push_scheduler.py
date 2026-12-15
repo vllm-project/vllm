@@ -124,7 +124,6 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
             logger.debug(
                 "Missing transfer_id, prefilling %s locally", request.request_id
             )
-            params["do_remote_prefill"] = False
             return None
         self._track_heartbeat(request)
         return IncomingTransfer(params.get("remote_num_tokens"))
@@ -132,23 +131,17 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
     def load(self, request: RequestInfo, num_tokens: int, blocks: GPUBlocks) -> None:
         """D stores registration data for the worker to send to P via NIXL
         notification (deferred to `build_connector_meta`)."""
-        params = request.kv_transfer_params
-        # In push mode D doesn't know P's blocks; P determines them from the
-        # registration. ``remote_block_ids`` is seeded to an empty tuple so
-        # the base scheduler's ``add_new_req_to_recv`` can build the ReqMeta
-        # without a KeyError: the actual remote block IDs are learned by P
-        # over the NIXL handshake at WRITE time.
-        params["remote_block_ids"] = ()
+        # Tracked as needing recv; with blocks, the worker waits for P's WRITE.
+        self._reqs_need_recv[request.request_id] = (request, blocks, False)
         if not num_tokens:
             # Nothing to receive: a full prefix-cache hit on D, or a request
             # that finished first. No registration to stage.
-            self._reqs_need_recv[request.request_id] = (request, (), (), False)
             return
         logger.debug(
             "KV PUSH mode: D node storing registration for request %s",
             request.request_id,
         )
-        local_block_ids = tuple(group.block_ids for group in blocks)
+        params = request.kv_transfer_params
         # ``remote_*`` fields are P's coordinates (from D's perspective).
         # ``decode_*`` fields are D's own info that P needs for the
         # reverse handshake before WRITE-ing.
@@ -159,7 +152,7 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
             "decode_host": self.side_channel_host,
             "decode_port": self.side_channel_port,
             "decode_tp_size": (self.vllm_config.parallel_config.tensor_parallel_size),
-            "local_block_ids": local_block_ids,
+            "local_block_ids": tuple(group.block_ids for group in blocks),
             "remote_engine_id": params["remote_engine_id"],
             "remote_host": params["remote_host"],
             "remote_port": params["remote_port"],
@@ -169,8 +162,6 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
         self._push_registration_deadlines[request.request_id] = (
             time.perf_counter() + self._push_registration_timeout
         )
-        # Tracked as needing recv so the engine waits for P's WRITE completion.
-        self._reqs_need_recv[request.request_id] = (request, local_block_ids, (), False)
 
     def request_finished(
         self,
@@ -203,8 +194,6 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
             logger.debug(
                 "Missing transfer_id, not pushing KV for %s", request.request_id
             )
-            self._reqs_not_processed.add(request.request_id)
-            self._reqs_need_save.pop(request.request_id, None)
             return None
 
         block_ids = tuple(group.block_ids for group in blocks)
@@ -225,8 +214,6 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
                 block_ids,
                 transfer_id,
             )
-        else:
-            num_tokens = 0
 
         return OutgoingTransfer(
             dict(

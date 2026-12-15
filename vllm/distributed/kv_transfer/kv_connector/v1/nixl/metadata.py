@@ -376,7 +376,8 @@ class NixlConnectorMetadata(KVConnectorMetadata):
             awaiting_kvs,
         )
         req.remote = RemoteMeta(
-            block_ids=kv_transfer_params["remote_block_ids"],
+            # Absent in push mode: P picks its blocks once D registers.
+            block_ids=kv_transfer_params.get("remote_block_ids", ()),
             engine_id=kv_transfer_params["remote_engine_id"],
             request_id=kv_transfer_params["remote_request_id"],
             host=kv_transfer_params["remote_host"],
