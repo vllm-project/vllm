@@ -5,7 +5,6 @@ that reads its incoming messages, and one read of a peer's memory; and a
 worker's startup on it."""
 
 import ctypes
-import dataclasses
 import json
 import multiprocessing
 import queue
@@ -313,7 +312,7 @@ def test_a_malformed_registration_is_refused(startup, standin):
 
 def test_a_read_that_never_ends_fails_after_the_stall_time(startup, monkeypatch):
     server, api, info = startup
-    api.connect(dataclasses.replace(info, stall_timeout_s=0.3), 3)
+    api.connect(info, 3)
     arena = torch.zeros(64, dtype=torch.uint8)
     api.pin(arena)
     api.register([[[("w", ((0, 8),))]]])
@@ -321,6 +320,7 @@ def test_a_read_that_never_ends_fails_after_the_stall_time(startup, monkeypatch)
     pull = api.issue(_bucket(), 0, arena[:32])
     server._publish(0, {"w": torch.arange(8, dtype=torch.float32)})
     assert api.wait([pull]) == [pull]
+    api._stall_s = 0.3  # a loaded node may need >0.3s to answer the first pull
     monkeypatch.setattr(_Wrapper, "check_xfer_state", lambda self, handle: "PROC")
     with pytest.raises(RuntimeError, match="stall: 1 read.* of sync 0"):
         api.get([pull], [arena[:32]])
