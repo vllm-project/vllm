@@ -8,6 +8,7 @@ from dataclasses import replace
 from itertools import islice
 from typing import Any
 
+import numpy as np
 import regex as re
 import torch
 import torch.nn as nn
@@ -20,6 +21,7 @@ from vllm.distributed import (
     get_pp_group,
     get_tensor_model_parallel_world_size,
 )
+from vllm.distributed.eplb import initial_placement
 from vllm.logger import init_logger
 from vllm.model_executor.kernels.linear.mxfp8.aiter import (
     AiterFlyDSLMxfp8LinearKernel,
@@ -41,6 +43,7 @@ from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
     mxfp4_w4a16_extra_kwargs,
     rocm_aiter_fused_experts,
 )
+from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import Mxfp4MoeBackend
 from vllm.model_executor.layers.fused_moe.router.fused_topk_bias_router import (
     fused_topk_bias,
 )
@@ -570,9 +573,12 @@ class DeepseekV4HeterogeneousSharedRoutedExperts(RoutedExperts):
         ):
             raise RuntimeError("Heterogeneous shared weights were not prepared.")
 
+        quant_method = self.quant_method
+        assert isinstance(quant_method, DeepseekV4HeterogeneousMxfp4MoEMethod)
+        use_mxfp8 = quant_method.mxfp4_backend == Mxfp4MoeBackend.AITER_MXFP4_MXFP8
         if _use_heterogeneous_fhmoe(x.shape[0]):
             self._ensure_moe_quant_config_init()
-            quant_config = self.quant_method.moe_quant_config
+            quant_config = quant_method.moe_quant_config
             if quant_config is None:
                 raise RuntimeError("The routed MXFP4 config is unavailable.")
             return rocm_aiter_fused_experts(
@@ -593,7 +599,9 @@ class DeepseekV4HeterogeneousSharedRoutedExperts(RoutedExperts):
                 shared_w1_scale=self.shared_w1_scale,
                 shared_w2_scale=self.shared_w2_scale,
                 shared_expert_id=self.shared_expert_id,
-                **mxfp4_w4a16_extra_kwargs(quant_config, self.moe_config),
+                **mxfp4_w4a16_extra_kwargs(
+                    quant_config, self.moe_config, use_mxfp8=use_mxfp8
+                ),
             )
 
         shared_expert = self._shared_expert_ref()
@@ -617,7 +625,9 @@ class DeepseekV4HeterogeneousSharedRoutedExperts(RoutedExperts):
             quant_type=derive_aiter_quant_type(self._routed_quant_config),
             output_dtype=x.dtype,
             moe_sorting_dispatch_policy=rocm_aiter_ops.get_moe_dispatch_policy(),
-            **mxfp4_w4a16_extra_kwargs(self._routed_quant_config, self.moe_config),
+            **mxfp4_w4a16_extra_kwargs(
+                self._routed_quant_config, self.moe_config, use_mxfp8=use_mxfp8
+            ),
         )
         return routed + shared_out
 
@@ -664,6 +674,18 @@ def _validate_aiter_mega_moe_config(
             )
     if getattr(vllm_config.model_config.hf_config, "expert_dtype", "fp4") != "fp4":
         raise NotImplementedError("AITER MegaMoE only supports fp4 experts.")
+
+
+def _initial_placement_row(
+    parallel_config, prefix: str, num_logical: int, num_physical: int, ep_size: int
+) -> np.ndarray | None:
+    """The layer's row of the EPLB initial placement, None without one."""
+    plan = parallel_config.eplb_config.initial_placement
+    if not parallel_config.enable_eplb or not plan:
+        return None
+    return initial_placement.load(initial_placement.resolve(plan)).row(
+        extract_layer_index(prefix), num_logical, num_physical, ep_size
+    )
 
 
 class DeepseekV4MoE(nn.Module):
@@ -830,6 +852,13 @@ class DeepseekV4MoE(nn.Module):
                 vllm_config,
                 num_experts=self.n_physical_experts,
                 num_logical_experts=self.n_logical_experts,
+                phys2log=_initial_placement_row(
+                    parallel_config,
+                    prefix,
+                    self.n_logical_experts,
+                    self.n_physical_experts,
+                    ep_size,
+                ),
                 top_k=config.num_experts_per_tok,
                 hidden_size=config.hidden_size,
                 intermediate_size=config.moe_intermediate_size,

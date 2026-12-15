@@ -115,7 +115,7 @@ def _record_sources(
         if t.device == device:
             t.record_stream(stream)
         elif t.device.type != "cpu":  # host copies are synchronous
-            t.record_stream(current_platform.current_stream(t.device))
+            t.record_stream(torch.accelerator.current_stream(t.device))
 
 
 def dtype_name(dtype: torch.dtype) -> str:
@@ -289,7 +289,7 @@ def packed_nccl_broadcast_producer(
     capacity = chunk_capacity(buffer_size_bytes)
     device = group.device
     streams = _get_streams(device.index, num_buffers)
-    caller_stream = current_platform.current_stream(device)
+    caller_stream = torch.accelerator.current_stream(device)
     done: list[torch.Event | None] = [None] * num_buffers
     bufs: list[torch.Tensor | None] = [None] * num_buffers
     k = 0  # the chunk being packed
@@ -307,7 +307,7 @@ def packed_nccl_broadcast_producer(
             prev.synchronize()
             done[slot] = None
         # On the caller stream, so the source's next writes wait for the copies.
-        with current_platform.stream(caller_stream):
+        with torch.accelerator.device_index(device.index), caller_stream:
             buf = bufs[slot] = grow_buffer(bufs[slot], end, capacity, device, filled)
             dsts, srcs = _pack_copies(buf, pieces, tensors)
             torch._foreach_copy_(dsts, srcs)
@@ -456,7 +456,7 @@ def packed_ipc_producer(
     """
     capacity = chunk_capacity(buffer_size_bytes)
     device = torch.device("cuda", device_index)
-    caller_stream = torch.cuda.current_stream(device)
+    caller_stream = torch.accelerator.current_stream(device)
     buf: torch.Tensor | None = None  # at the first byte: none for no bytes
     filled = 0  # the bytes of the current chunk's copied pieces end at
     items = iter(iterator)
@@ -479,7 +479,7 @@ def packed_ipc_producer(
     def pack(pieces: list[Piece]) -> None:
         nonlocal buf, filled
         end = _bytes_end(pieces)
-        with torch.cuda.stream(caller_stream):
+        with torch.accelerator.device_index(device_index), caller_stream:
             if end:
                 buf = grow_buffer(buf, end, capacity, device, filled)
                 filled = end
