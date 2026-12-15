@@ -1,0 +1,495 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Ergo's `--monokernel` on ROCm (`vllm/models/ergo/amd/mono/`).
+
+- The startup refusals, on vLLM configs at the checkpoint's shapes.
+- The layer launch at the Ergo checkpoint's TP4 / TP8 shapes on random
+  weights, against a float64 torch reference of the same layer: wo and its
+  all-reduce, the attention and FFN boundaries, the router, the shared and
+  routed experts (EP, and TP-sharded with `tp_experts`), the next layer's
+  q / k / v and their KV cache insert. The reference rounds where the launch
+  stores (bf16 activations, MXFP8 expert inputs, fp8 KV), so the bounds only
+  absorb fp32 accumulation order. A row whose top-8 sits at a near tie in the
+  reference may route differently in the launch; at most a quarter of a
+  step's rows (one at two or three rows) may be set aside for that.
+"""
+
+import json
+
+import pytest
+import ray
+import torch
+
+from tests.models.common.specialized_decode.reference import (
+    bf16_rne,
+    ceil_code,
+    dequant_mxfp4,
+    f32_rne,
+    to_e4m3_rne,
+)
+from tests.utils import (
+    ensure_model_parallel_initialized,
+    init_test_distributed_environment,
+    multi_process_parallel,
+)
+from vllm.config import (
+    CompilationConfig,
+    KernelConfig,
+    ModelConfig,
+    ParallelConfig,
+    VllmConfig,
+)
+from vllm.config.kernel import MonokernelConfig
+from vllm.platforms import current_platform
+
+CHECKPOINT = {
+    "architectures": ["ErgoForCausalLM"],
+    "model_type": "ergo",
+    "hidden_size": 8192,
+    "num_hidden_layers": 4,
+    "num_attention_heads": 64,
+    "num_key_value_heads": 8,
+    "head_dim": 128,
+    "vocab_size": 512,
+    "max_position_embeddings": 4096,
+    "rope_theta": 10000.0,
+    "rms_norm_eps": 1e-6,
+    "global_attention_every_n_layers": 4,
+    "local_attention_window": 128,
+    "torch_dtype": "bfloat16",
+    "tie_word_embeddings": False,
+    "eos_token_id": 1,
+    "moe_intermediate_size": 4096,
+    "shared_intermediate_size": 8192,
+    "first_dense_intermediate_size": 8192,
+    "num_experts": 256,
+    "num_experts_per_tok": 8,
+    "num_dense_blocks": 1,
+    "moe_routing_method": "sigmoid_topk",
+    "moe_load_balance_strategy": "deepseek",
+    "moe_expert_output_rms_norm": True,
+    "moe_routed_scaling_factor": 2.8284271247461903,
+}
+
+
+def _on_gfx950() -> bool:
+    if not (current_platform.is_rocm() and torch.cuda.is_available()):
+        return False
+    from vllm.platforms.rocm import on_gfx950
+
+    return on_gfx950()
+
+
+# ------------------------------------------------------------ refusals (CPU)
+
+
+@pytest.fixture(scope="module")
+def checkpoint(tmp_path_factory):
+    path = tmp_path_factory.mktemp("ergo")
+    (path / "config.json").write_text(json.dumps(CHECKPOINT))
+    return path
+
+
+def _config(checkpoint, tp=8, ep=True, eager=False, **mono) -> VllmConfig:
+    return VllmConfig(
+        model_config=ModelConfig(
+            model=str(checkpoint),
+            tokenizer_mode="skip",
+            dtype="bfloat16",
+            max_model_len=4096,
+            enforce_eager=eager,
+        ),
+        # "mp" skips the executor's local GPU count check
+        parallel_config=ParallelConfig(
+            tensor_parallel_size=tp,
+            enable_expert_parallel=ep,
+            distributed_executor_backend="mp",
+        ),
+        compilation_config=CompilationConfig(
+            cudagraph_mode="NONE" if eager else "FULL_AND_PIECEWISE"
+        ),
+        kernel_config=KernelConfig(monokernel=True, mono=MonokernelConfig(**mono)),
+    )
+
+
+def _refusals(config: VllmConfig) -> list[str]:
+    from vllm.models.ergo.amd.mono.runtime import config_refusals
+
+    platform = [] if current_platform.is_rocm() else ["needs ROCm"]
+    reasons = config_refusals(config)
+    assert reasons[: len(platform)] == platform
+    return reasons[len(platform) :]
+
+
+def test_config_accepts_the_checkpoint_at_tep8(checkpoint) -> None:
+    assert _refusals(_config(checkpoint)) == []
+    assert _refusals(_config(checkpoint, max_rows=32, tp_experts=[1, 7, 15])) == []
+
+
+def test_config_refusal_lists_every_reason(tmp_path) -> None:
+    from vllm.models.ergo.amd.mono import layout as L
+
+    (tmp_path / "config.json").write_text(json.dumps(CHECKPOINT | {"num_experts": 128}))
+    config = _config(
+        tmp_path, tp=2, ep=False, eager=True, max_rows=40, tp_experts=[0, 7, 16]
+    )
+    assert _refusals(config) == [
+        "needs TP in (4, 8) with expert parallelism",
+        f"built for {dict(zip(L.SHAPE_NAMES, L.SHAPES))}",
+        "needs FULL CUDA graphs for decode",
+        "mono.max_rows=40 (at most 32)",
+        "mono.tp_experts [0, 16] outside 1 .. 15",
+    ]
+
+
+def test_config_refuses_tp_experts_past_max_rows(checkpoint) -> None:
+    config = _config(checkpoint, max_rows=8, tp_experts=[7, 14])
+    assert _refusals(config) == ["mono.tp_experts [14] outside 1 .. 8"]
+
+
+def test_config_refuses_dbo(checkpoint) -> None:
+    config = _config(checkpoint)
+    config.parallel_config.enable_dbo = True
+    assert _refusals(config) == ["no micro-batching (DBO)"]
+
+
+# ----------------------------------------------- the layer launch (gfx950 GPUs)
+
+# (tp, TP-sharded experts, MXFP8 shared up / down, widths): 1, 2, 3, the edges
+# of the default `max_rows` (16) and the launch's widest (32); TP-sharded
+# experts up to their widest (15).
+CASES = {
+    "tp8-ep": (8, False, (False, False), (1, 2, 3, 8, 15, 16, 17, 32)),
+    "tp8-tpx": (8, True, (False, False), (1, 7, 15)),
+    "tp8-ep-mxfp8": (8, False, (True, True), (7,)),
+    "tp8-ep-mxfp8-down": (8, False, (False, True), (15,)),
+    "tp4-ep": (4, False, (False, False), (1, 16, 32)),
+    "tp4-tpx": (4, True, (False, False), (7, 15)),
+}
+STEPS = 2
+KV_BLOCKS, KV_BLOCK = 64, 16
+K_SCALE, V_SCALE = 0.5, 2.0
+MAX_POS = 4096
+EPS = 1e-12
+F64, BF = torch.float64, torch.bfloat16
+
+
+class _Rank:
+    """This rank's seeded random tensors, and the float64 reference."""
+
+    def __init__(self, tp: int, rank: int, device) -> None:
+        from vllm.models.ergo.amd.mono import layout as L
+
+        self.L, self.tp, self.rank, self.device = L, tp, rank, device
+        self.h, self.local = L.HIDDEN, L.local(tp)
+        self.qh, self.kvh = L.qh(tp), L.kvh(tp)
+
+    def randn(self, seed, shape, scale=1.0, dtype=torch.float32):
+        g = torch.Generator(device=self.device).manual_seed(seed)
+        x = torch.randn(shape, generator=g, device=self.device) * scale
+        return x.to(dtype)
+
+    def randbytes(self, seed, shape, lo=0, hi=256):
+        g = torch.Generator(device=self.device).manual_seed(seed)
+        return torch.randint(
+            lo, hi, shape, generator=g, device=self.device, dtype=torch.uint8
+        )
+
+    def weights(self, mxfp8: tuple[bool, bool]) -> dict:
+        from aiter.ops.shuffle import shuffle_scale_a16w4, shuffle_weight_a16w4
+
+        from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
+            dequant_mxfp8_to_bf16,
+            mxfp8_e4m3_quantize,
+        )
+        from vllm.models.ergo.amd.mono.stages.shared import pack_mxfp8
+
+        L, h, r, local = self.L, self.h, self.rank, self.local
+        si, inter, d = L.si(self.tp), L.INTER, L.HEAD_DIM
+        w = {
+            "w_o": self.randn(100 + r, (h, L.core(self.tp)), 0.03, BF),
+            "post_attn_w": 1 + self.randn(1, (h,), 0.1),
+            "attn_bc": torch.sigmoid(self.randn(2, (h,))),
+            "attn_rc": torch.sigmoid(self.randn(3, (h,))),
+            "ffn_w": 1 + self.randn(4, (h,), 0.1),
+            "w_gate": self.randn(5, (L.EXPERTS, h), 0.02, BF),
+            "router_bias": self.randn(6, (L.EXPERTS,), 0.02),
+            "w_su": self.randn(200 + r, (si, h), 0.02, BF),
+            "w_sd": self.randn(300 + r, (h, si), 0.02, BF),
+            "enorm": 1 + self.randn(400 + r, (local, h), 0.1),
+            "shared_scale": 1 + self.randn(7, (h,), 0.1),
+            "post_ffn_w": 1 + self.randn(8, (h,), 0.1),
+            "ffn_bc": torch.sigmoid(self.randn(9, (h,))),
+            "ffn_rc": torch.sigmoid(self.randn(10, (h,))),
+            "next_w": 1 + self.randn(11, (h,), 0.1),
+            "w_qkv": self.randn(900 + r, (L.qkv_rows(self.tp), h), 0.02, BF),
+            "q_norm_w": 1 + self.randn(12, (d,), 0.1),
+            "k_norm_w": 1 + self.randn(13, (d,), 0.1),
+        }
+        inv = 1.0 / (1e6 ** (torch.arange(0, d, 2, device=self.device) / d))
+        f = torch.arange(MAX_POS, device=self.device)[:, None] * inv[None]
+        w["cos_sin"] = torch.cat([f.cos(), f.sin()], -1).contiguous()
+        # the experts as AITER's MXFP4 MoE holds them, and their values
+        w1 = self.randbytes(500 + r, (local, inter, h // 2))
+        w1s = self.randbytes(600 + r, (local, inter, h // 32), 119, 122)
+        w2 = self.randbytes(700 + r, (local, h, inter // 2))
+        w2s = self.randbytes(800 + r, (local, h, inter // 32), 119, 122)
+        self.experts = (w1, w1s, w2, w2s)
+        w["w13"] = shuffle_weight_a16w4(w1, 16, False).contiguous()
+        w["w13s"] = shuffle_scale_a16w4(w1s.reshape(-1, h // 32), local, False)
+        w["w2"] = shuffle_weight_a16w4(w2, 16, False).contiguous()
+        w["w2s"] = shuffle_scale_a16w4(w2s.reshape(-1, inter // 32), local, False)
+        w["w13s"], w["w2s"] = w["w13s"].contiguous(), w["w2s"].contiguous()
+        self.w_su, self.w_sd = w["w_su"], w["w_sd"]
+        for mx, name in zip(mxfp8, ("w_su", "w_sd")):
+            if mx:
+                codes, scales = mxfp8_e4m3_quantize(w[name].contiguous())
+                setattr(self, name, dequant_mxfp8_to_bf16(codes, scales))
+                w[name] = pack_mxfp8(w[name])
+        self.w = w
+        return w
+
+    def gather_sum(self, part: torch.Tensor) -> torch.Tensor:
+        """Every rank's `part` as the bf16 partial it pushes, summed over the
+        ranks and rounded to bf16 as the all-reduce stores it."""
+        part = bf16_rne(part)
+        parts = [torch.empty_like(part) for _ in range(self.tp)]
+        torch.distributed.all_gather(parts, part)
+        return bf16_rne(sum(parts))
+
+    def routed_part(self, xq, ids, weights) -> torch.Tensor:
+        """This rank's experts' share of the routed output (`xq` the
+        MXFP8-rounded FFN input)."""
+        w1, w1s, w2, w2s = self.experts
+        part = torch.zeros(xq.shape[0], self.h, dtype=F64, device=self.device)
+        for le in range(self.local):
+            t, k = torch.nonzero(ids == self.rank * self.local + le, as_tuple=True)
+            if t.numel() == 0:
+                continue
+            g = xq[t] @ dequant_mxfp4(w1[le], w1s[le]).t()
+            y = _mxfp8(torch.relu(g).square()) @ dequant_mxfp4(w2[le], w2s[le]).t()
+            y = bf16_rne(y)
+            y = bf16_rne(y * _rstd(y) * self.w["enorm"][le].to(F64))
+            part.index_add_(0, t, y * weights[t, k, None])
+        return part
+
+    def reference(self, x: dict) -> dict:
+        """`res_out` and `out`, and the rows whose top-8 is not within 1e-4
+        (well past fp32 logit rounding) of a tie: there the launch may pick
+        another expert."""
+        L = self.L
+        w = {n: t.to(F64) for n, t in self.w.items() if t.is_floating_point()}
+        branch = self.gather_sum(x["core"].to(F64) @ w["w_o"].t())
+        res1 = w["attn_bc"] * branch * _rstd(branch) * w["post_attn_w"]
+        res1 = res1 + w["attn_rc"] * x["residual"].to(F64)
+        xb = bf16_rne(res1 * _rstd(res1) * w["ffn_w"])
+        scores = torch.sigmoid(xb @ w["w_gate"].t())
+        biased, ids = torch.topk(scores + w["router_bias"], L.TOPK + 1, dim=-1)
+        clear = biased[:, -2] - biased[:, -1] > 1e-4
+        ids = ids[:, : L.TOPK]
+        weights = scores.gather(1, ids)
+        weights = weights / weights.sum(-1, keepdim=True) * L.ROUTED_SCALE
+        up = bf16_rne(xb @ self.w_su.to(F64).t())
+        hs = bf16_rne(torch.relu(up).square())
+        shared = self.gather_sum(hs @ self.w_sd.to(F64).t())
+        shared = bf16_rne(shared * _rstd(shared) * w["shared_scale"])
+        routed = self.gather_sum(self.routed_part(_mxfp8(xb), ids, weights))
+        branch = bf16_rne(routed + shared)
+        res_out = w["ffn_bc"] * branch * _rstd(branch) * w["post_ffn_w"]
+        res_out = res_out + w["ffn_rc"] * res1
+        out = bf16_rne(res_out * _rstd(res_out) * w["next_w"]).to(BF)
+        return {"res_out": res_out, "out": out, "clear": clear}
+
+    def front(self, out, positions) -> dict:
+        """The next layer's q, k, v from `out` (q / k norm, then the rotary
+        embedding of a sliding-window layer)."""
+        d, qh, kvh, w = self.L.HEAD_DIM, self.qh, self.kvh, self.w
+        heads = bf16_rne(out.to(F64) @ w["w_qkv"].to(F64).t())
+        heads = heads.view(-1, qh + 2 * kvh, d)
+        qk = heads[:, : qh + kvh]
+        norm = torch.stack([w["q_norm_w"]] * qh + [w["k_norm_w"]] * kvh).to(F64)
+        qk = bf16_rne(qk * _rstd(qk) * norm)
+        cs = w["cos_sin"][positions].to(F64)
+        c, s = cs[:, None, : d // 2], cs[:, None, d // 2 :]
+        x0, x1 = qk[..., 0::2], qk[..., 1::2]
+        qk = bf16_rne(torch.stack([x0 * c - x1 * s, x1 * c + x0 * s], -1).flatten(-2))
+        return {
+            "q_out": qk[:, :qh].reshape(-1, qh * d),
+            "k_out": qk[:, qh:].reshape(-1, kvh * d),
+            "v_out": heads[:, qh + kvh :].reshape(-1, kvh * d),
+        }
+
+
+def _rstd(x: torch.Tensor) -> torch.Tensor:
+    return torch.rsqrt(x.square().mean(-1, keepdim=True) + EPS)
+
+
+def _mxfp8(x: torch.Tensor) -> torch.Tensor:
+    """fp32 `x` rounded to MXFP8 as the launch quantizes the experts' inputs:
+    per 32 values the E8M0 scale is the round-up of amax * fp32(1 / 448)
+    (at least code 1), the values E4M3 RNE, saturating."""
+    m, k = x.shape
+    blocks = f32_rne(x).reshape(m, k // 32, 32)
+    amax = f32_rne(blocks.abs().amax(-1) * f32_rne(torch.tensor(1 / 448)).item())
+    scale = torch.exp2(127.0 - ceil_code(amax).clamp_min(1).to(F64)).unsqueeze(-1)
+    return (to_e4m3_rne(blocks * scale, fnuz=False) / scale).reshape(m, k)
+
+
+def _cos(a: torch.Tensor, b: torch.Tensor) -> float:
+    """Cosine similarity; NaN (an all-zero or non-finite side) fails every
+    bound below."""
+    a, b = a.to(F64).flatten(), b.to(F64).flatten()
+    return float(a @ b / (a.norm() * b.norm()))
+
+
+def _check_layer(tp: int, rank: int, device, tpx: bool, mxfp8, widths) -> None:
+    from vllm.distributed import get_tp_group
+    from vllm.models.ergo.amd.mono import layer as K
+    from vllm.models.ergo.amd.mono.common import guard
+    from vllm.models.ergo.amd.mono.common.peer import PeerBuffer
+    from vllm.models.ergo.amd.mono.common.precompile import compile_only
+    from vllm.models.ergo.amd.mono.runtime import _tpx_tensors
+
+    group = get_tp_group().cpu_group
+    peer = PeerBuffer(K.peer_buffer_bytes(tp), group, rank, tp, device)
+    K.arm_peer_regions(peer)
+    torch.accelerator.synchronize()
+    torch.distributed.barrier(group=group)
+    epoch = torch.zeros(guard.GUARD_WORDS + K.BLOCKS, dtype=torch.int32, device=device)
+    ticks = guard.deadline_ticks(20.0)
+    lo = ticks & 0xFFFFFFFF
+    epoch[guard.GUARD_DEADLINE] = lo - (1 << 32) if lo >= 1 << 31 else lo
+    epoch[guard.GUARD_DEADLINE + 1] = ticks >> 32
+
+    me = _Rank(tp, rank, device)
+    ep = me.weights(mxfp8)
+    # TP-sharded: this rank's slices of every expert, from every rank's own
+    tensors = ep | (_tpx_tensors(ep, tp) if tpx else {})
+    failures = []
+    try:
+        for s in widths:
+            key = K.LayerBuild(
+                tokens=s,
+                tp=tp,
+                kv_block_size=KV_BLOCK,
+                tpx=tpx,
+                shared_up_mxfp8=mxfp8[0],
+                shared_down_mxfp8=mxfp8[1],
+            )
+            # every rank compiles before the first launch's waits start
+            compile_only(K.build_layer(key))
+            scratch = torch.zeros(
+                K.scratch_bytes(K.scratch_layout(s, tp)),
+                dtype=torch.uint8,
+                device=device,
+            )
+            K.arm_scratch(scratch, s, tp)
+            for step in range(STEPS):
+                failures += _check_step(me, key, tensors, scratch, peer, epoch, step)
+    finally:
+        peer.close()
+    assert not failures, failures
+
+
+def _check_step(me, key, tensors, scratch, peer, epoch, step) -> list[str]:
+    from vllm.distributed import get_tp_group
+    from vllm.models.ergo.amd.mono import layer as K
+    from vllm.models.ergo.amd.mono.common import guard
+
+    L, s, tp, rank, device = me.L, key.tokens, me.tp, me.rank, me.device
+    kvh, d = L.kvh(tp), L.HEAD_DIM
+    seed = 7 * s + step
+    x = {
+        "core": me.randn(1000 * seed + rank, (s, L.core(tp)), 1.0, BF),
+        "residual": me.randn(1000 * seed + 99, (s, L.HIDDEN)),
+    }
+    g = torch.Generator(device=device).manual_seed(seed)
+    positions = torch.randint(0, MAX_POS, (s,), generator=g, device=device)
+    slots = torch.randperm(KV_BLOCKS * KV_BLOCK, generator=g, device=device)
+    slots = slots[:s].clone()
+    if s > 2:
+        slots[-1] = -1  # a padding row
+    out = {
+        "out": torch.zeros(s, L.HIDDEN, dtype=BF, device=device),
+        "res_out": torch.zeros(s, L.HIDDEN, device=device),
+        "q_out": torch.zeros(s, L.qh(tp) * d, dtype=BF, device=device),
+        "k_out": torch.zeros(s, kvh * d, dtype=BF, device=device),
+        "v_out": torch.zeros(s, kvh * d, dtype=BF, device=device),
+        "kv_cache": torch.zeros(
+            KV_BLOCKS, kvh, KV_BLOCK, 2 * d, dtype=torch.uint8, device=device
+        ),
+    }
+    args = tensors | x | out
+    args |= {
+        "positions": positions,
+        "slot_mapping": slots,
+        "k_scale": torch.full((1,), K_SCALE, device=device),
+        "v_scale": torch.full((1,), V_SCALE, device=device),
+    }
+    epoch[:1].add_(1)
+    torch.accelerator.synchronize()
+    torch.distributed.barrier(group=get_tp_group().cpu_group)
+    K.run_layer(
+        key, args, scratch=scratch, peers=peer.addresses, rank=rank,
+        epoch=epoch, layer=0, front=True, rope=True, kv=2,
+    )  # fmt: skip
+    torch.accelerator.synchronize()
+    where = f"rank {rank} rows {s} step {step}"
+    errors = epoch[list(guard.ERROR_WORDS)].tolist()
+    if any(errors):
+        return [f"{where}: guard error words {errors}"]
+    ref = me.reference(x)
+    rows = ref["clear"]
+    bad: dict = {}
+    if int((~rows).sum()) > max(1, s // 4):
+        bad["near-tie rows"] = int((~rows).sum())
+    # bf16 / fp32 stores of the same values, fp32 accumulation in a different
+    # order, and the experts' bf16 partials; the front from the launch's own
+    # `out`
+    cos = {n: _cos(out[n][rows], ref[n][rows]) for n in ("out", "res_out")}
+    front = me.front(out["out"], positions)
+    cos |= {n: _cos(out[n], front[n]) for n in front}
+    bad |= {n: c for n, c in cos.items() if not c >= (0.999 if n == "out" else 0.9999)}
+    # the launch's own k / v, as e4m3 over their scales, at the live slots;
+    # every other cache byte untouched
+    cache = out["kv_cache"].transpose(1, 2).reshape(-1, kvh, 2 * d)
+    live = slots >= 0
+    k = out["k_out"][live].view(-1, kvh, d).float() / K_SCALE
+    v = out["v_out"][live].view(-1, kvh, d).float() / V_SCALE
+    want = torch.cat([k, v], -1).to(torch.float8_e4m3fn).view(torch.uint8)
+    got = cache[slots[live]]
+    cache[slots[live]] = 0
+    if not torch.equal(got, want) or cache.any():
+        bad["kv_cache"] = float((got == want).float().mean())
+    return [f"{where}: {bad}"] if bad else []
+
+
+def _worker(monkeypatch, tp_size, pp_size, rank, port, case) -> None:
+    with monkeypatch.context() as m:
+        m.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+        device = torch.device(f"cuda:{rank}")
+        torch.accelerator.set_device_index(device)
+        init_test_distributed_environment(tp_size, pp_size, rank, port)
+        ensure_model_parallel_initialized(tp_size, pp_size)
+        _, tpx, mxfp8, widths = CASES[case]
+        _check_layer(tp_size, rank, device, tpx, mxfp8, widths)
+
+
+def _remote(case: str):
+    @ray.remote(num_gpus=1, max_calls=1)
+    def run(monkeypatch, tp_size, pp_size, rank, distributed_init_port):
+        _worker(monkeypatch, tp_size, pp_size, rank, distributed_init_port, case)
+
+    return run
+
+
+@pytest.mark.skipif(not _on_gfx950(), reason="the launch targets gfx950")
+@pytest.mark.parametrize("case", list(CASES))
+def test_layer_launch_matches_the_reference(
+    monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    tp = CASES[case][0]
+    if torch.accelerator.device_count() < tp:
+        pytest.skip(f"needs {tp} GPUs")
+    pytest.importorskip("flydsl")
+    multi_process_parallel(monkeypatch, tp, 1, _remote(case))

@@ -245,6 +245,27 @@ steps:
   - pytest -v -s tests/models/test_dsv4_mono_numerics.py
   - pytest -v -s tests/models/test_dsv4_mono_layers.py
 
+- label: ':amd: (MI355) Ergo MonoKernel'
+  key: ergo-monokernel-amd
+  automatic_shard: true
+  dind: false
+  device: mi355_8
+  num_devices: 8
+  timeout_in_minutes: 45
+  working_dir: /vllm-workspace/
+  depends_on:
+  - image-build-amd
+  source_file_dependencies:
+  - docker/Dockerfile.rocm_base
+  - vllm/models/ergo/amd/
+  - vllm/models/ergo/online_quant.py
+  - vllm/model_executor/layers/quantization/utils/mxfp8_utils.py
+  - vllm/config/kernel.py
+  - tests/models/common/specialized_decode/reference.py
+  - tests/models/ergo/test_amd_mono.py
+  commands:
+  - pytest -v -s tests/models/ergo/test_amd_mono.py
+
 - label: ":amd: (MI355) MiniMax M3 MonoKernel"
   key: minimax-m3-monokernel-mi355
   automatic_shard: true
