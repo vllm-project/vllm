@@ -1541,13 +1541,39 @@ class DeepseekV4Indexer(nn.Module):
             and candidate_block_buffer is not None
             and not candidate_write
         )
+        use_sm120_candidate_topk = bool(
+            use_sparse_logits
+            and current_platform.is_cuda()
+            and current_platform.is_device_capability(120)
+        )
+        if use_sm120_candidate_topk:
+            from vllm.model_executor.kernels.attention.dsa.sm120_candidate import (
+                has_sm120_candidate_topk,
+            )
+
+            parallel = vllm_config.parallel_config
+            if (
+                self.use_fp4_kv
+                or parallel.tensor_parallel_size != 1
+                or parallel.decode_context_parallel_size != 1
+                or parallel.prefill_context_parallel_size != 1
+                or parallel.use_ubatching
+                or vllm_config.kernel_config.sparse_indexer_topk_backend != "auto"
+                or vllm_config.attention_config.indexer_logits_dtype == "bfloat16"
+                or not has_sm120_candidate_topk()
+            ):
+                raise ValueError(
+                    "SM120 candidate-only scoring requires the FlashInfer DSA "
+                    "indexer, FP8 KV, FP32 logits, auto top-k, TP1, and no "
+                    "context parallelism or microbatching."
+                )
         self.indexer_op: (
             SparseAttnIndexer
             | SparseMQAIndexer
             | RocmSparseMQAIndexer
             | CandidateIndexer
         )
-        if use_sparse_logits:
+        if use_sparse_logits and not use_sm120_candidate_topk:
             # DeepGEMM's sparse kernels (SM100) take either indexer cache;
             # aiter's ROCm path is MXFP4-only.
             if current_platform.is_rocm() and not self.use_fp4_kv:
@@ -1592,6 +1618,7 @@ class DeepseekV4Indexer(nn.Module):
                 candidate_blocks=candidate_block_buffer,
                 candidate_block_size=candidate_block_size,
                 candidate_write=candidate_write,
+                use_sm120_candidate_topk=use_sm120_candidate_topk,
             )
         # The fused Q kernel writes the per-head weights in the dtype the
         # scoring kernels take, so no cast runs per step. Its FP8 path emits
