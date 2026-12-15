@@ -66,6 +66,18 @@ For elastic scaling, also set `--enable-elastic-ep`, `--enable-eplb`,
 intended DP size. See [Elastic Expert Parallelism](online_serving/README.md#elastic-expert-parallelism-eep)
 for the scaling API.
 
+By default, new ranks receive their non-expert weights from existing ranks on
+scale-up. With `--elastic-ep-load-weights-from-disk`, they load them from the
+checkpoint instead, so load-time weight processing runs on real weights. Expert
+weights still arrive through the EPLB rearrangement. Limitations:
+
+- Every node must be able to read the checkpoint, and new ranks get the
+  checkpoint weights, not weights updated at runtime.
+- Only the default safetensors loader skips expert tensors; other loaders read
+  the whole checkpoint.
+- MoE quantization methods with per-rank activation scales (for example FP8
+  per-tensor) are not supported; the new rank fails to load.
+
 ## Single Node Deployment
 
 ### Configuration

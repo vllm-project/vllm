@@ -177,6 +177,7 @@ def _base_serve_args(
     max_dp_size: int = 4,
     enforce_eager: bool = False,
     all2all_backend: str = DEFAULT_ALL2ALL_BACKEND,
+    load_weights_from_disk: bool = False,
 ) -> list[str]:
     args = [
         "--tensor-parallel-size",
@@ -215,29 +216,50 @@ def _base_serve_args(
         args.extend(["--data-parallel-address", leader_address])
     if enforce_eager:
         args.append("--enforce-eager")
+    if load_weights_from_disk:
+        args.append("--elastic-ep-load-weights-from-disk")
 
     return args
 
 
 @pytest.mark.parametrize(
-    ("enforce_eager", "traffic_mode", "all2all_backend"),
+    ("enforce_eager", "traffic_mode", "all2all_backend", "load_weights_from_disk"),
     [
-        pytest.param(True, "none", DEFAULT_ALL2ALL_BACKEND, id="enforce_eager_none"),
-        pytest.param(True, "light", DEFAULT_ALL2ALL_BACKEND, id="enforce_eager_light"),
-        pytest.param(True, "heavy", DEFAULT_ALL2ALL_BACKEND, id="enforce_eager_heavy"),
+        pytest.param(
+            True, "none", DEFAULT_ALL2ALL_BACKEND, False, id="enforce_eager_none"
+        ),
+        pytest.param(
+            True, "light", DEFAULT_ALL2ALL_BACKEND, False, id="enforce_eager_light"
+        ),
+        pytest.param(
+            True, "heavy", DEFAULT_ALL2ALL_BACKEND, False, id="enforce_eager_heavy"
+        ),
         pytest.param(
             False,
             "heavy",
             DEFAULT_ALL2ALL_BACKEND,
+            False,
             id="cuda_graphs_heavy",
         ),
-        pytest.param(False, "heavy", "nixl_ep", id="cuda_graphs_heavy_nixl_ep"),
-        pytest.param(False, "heavy", "mooncake_ep", id="cuda_graphs_heavy_mooncake_ep"),
+        pytest.param(False, "heavy", "nixl_ep", False, id="cuda_graphs_heavy_nixl_ep"),
+        pytest.param(
+            False,
+            "heavy",
+            DEFAULT_ALL2ALL_BACKEND,
+            True,
+            id="cuda_graphs_heavy_load_weights_from_disk",
+        ),
+        pytest.param(
+            False, "heavy", "mooncake_ep", False, id="cuda_graphs_heavy_mooncake_ep"
+        ),
     ],
 )
 @multi_gpu_test(num_gpus=4)
 def test_elastic_ep_scaling(
-    enforce_eager: bool, traffic_mode: str, all2all_backend: str
+    enforce_eager: bool,
+    traffic_mode: str,
+    all2all_backend: str,
+    load_weights_from_disk: bool,
 ):
     from vllm.distributed.eplb.eplb_communicator import has_nixl
     from vllm.utils.import_utils import has_mooncake_ep, has_nixl_ep
@@ -255,7 +277,11 @@ def test_elastic_ep_scaling(
     target_dp_size = int(os.getenv("VLLM_TEST_ELASTIC_EP_TARGET_DP", "4"))
     assert target_dp_size > initial_dp_size
     vllm_serve_args = _base_serve_args(
-        initial_dp_size, target_dp_size, enforce_eager, all2all_backend
+        initial_dp_size,
+        target_dp_size,
+        enforce_eager,
+        all2all_backend,
+        load_weights_from_disk,
     )
 
     with RemoteOpenAIServer(
