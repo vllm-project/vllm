@@ -12,6 +12,7 @@ from __future__ import annotations
 import hashlib
 import itertools
 import json
+import time
 from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from dataclasses import fields as dataclass_fields
@@ -875,6 +876,26 @@ class TransferJobState:
     failed_keys: set[str] = field(default_factory=set)
     error: str | None = None
     plan_bytes: tuple[int, ...] | None = None
+    # Read through the module, so one clock covers every timestamp here.
+    created_at: float = field(default_factory=lambda: time.monotonic())
+    # Set by the runtime when a transfer thread picks the job up, which is
+    # also where the job's deadline starts.
+    started_at: float | None = None
+    finished_at: float | None = None
+
+    @property
+    def queued_seconds(self) -> float | None:
+        """Wait for a transfer thread; None while the job has not started."""
+        if self.started_at is None:
+            return None
+        return self.started_at - self.created_at
+
+    @property
+    def execution_seconds(self) -> float | None:
+        """Runtime work, over the same span the job's deadline covers."""
+        if self.started_at is None or self.finished_at is None:
+            return None
+        return self.finished_at - self.started_at
 
     @property
     def keys(self) -> Sequence[str]:
@@ -935,6 +956,7 @@ class TransferJobState:
                 if self.failed_keys
                 else TransferJobStatus.COMPLETED
             )
+            self.finished_at = time.monotonic()
 
 
 @dataclass
