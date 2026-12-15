@@ -215,7 +215,7 @@ class OpenCUADummyInputsBuilder(_OpenCUADummyInputsBuilderBase):
 )
 class OpenCUAForConditionalGeneration(Qwen2_5_VLForConditionalGeneration):
     # Its processor emits unpruned image placeholders.
-    supports_image_pruning = False  # type: ignore[assignment]
+    supports_image_pruning = False  # ty: ignore[invalid-assignment]
 
     packed_modules_mapping = {
         "qkv_proj": ["q_proj", "k_proj", "v_proj"],

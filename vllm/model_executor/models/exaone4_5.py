@@ -320,7 +320,7 @@ class Exaone4_5_ProcessingInfo(Qwen2VLProcessingInfo):
 )
 class Exaone4_5_ForConditionalGeneration(Qwen2_5_VLForConditionalGeneration):
     # Its processor emits unpruned image placeholders.
-    supports_image_pruning = False  # type: ignore[assignment]
+    supports_image_pruning = False  # ty: ignore[invalid-assignment]
 
     hf_to_vllm_mapper = Qwen2_5_VLForConditionalGeneration.hf_to_vllm_mapper | (
         WeightsMapper(orig_to_new_prefix={"mtp.": None})
