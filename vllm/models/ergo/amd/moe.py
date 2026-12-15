@@ -36,6 +36,9 @@ from vllm.model_executor.layers.fused_moe.moe_output import (
 from vllm.model_executor.layers.fused_moe.post_expert_norm import (
     fused_post_expert_finalize,
 )
+from vllm.model_executor.layers.fused_moe.router.base_router import (
+    get_moe_padding_mask,
+)
 from vllm.model_executor.layers.fused_moe.router.gate_linear import GateLinear
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
@@ -47,10 +50,18 @@ from vllm.model_executor.layers.quantization.mxfp4 import Mxfp4Config
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.utils import sequence_parallel_chunk
 from vllm.model_executor.utils import set_weight_attrs
+from vllm.utils.torch_utils import aux_stream
 
 from ..configs import ErgoConfig
 from .norm import ErgoNormScale
-from .ops.moe import pack_routes, rocm_aiter_relu2_mxfp4_routes
+from .ops.moe import (
+    ROUTES,
+    AkrExperts,
+    AkrRelu2Mlp,
+    ffn_packed_weights,
+    pack_routes,
+    rocm_aiter_relu2_mxfp4_routes,
+)
 
 logger = init_logger(__name__)
 
@@ -92,8 +103,22 @@ class ErgoMLP(nn.Module):
             prefix=f"{prefix}.down",
         )
         self.act_fn = ReLUSquaredActivation()
+        # amd_kernels route `dense_ffn`, set at load
+        self.akr: AkrRelu2Mlp | None = None
+        self.akr_weights = ffn_packed_weights() if ROUTES.on("dense_ffn") else "off"
+
+    def process_weights_after_loading(self) -> None:
+        if self.akr_weights != "off":
+            self.akr = AkrRelu2Mlp.prepare("dense_ffn", self.up, self.down, fp8=False)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self.akr is not None and self.akr.serves(x):
+            # amd_kernels route `dense_ffn` (decoder relu2_mlp). The partial is
+            # left unreduced when the `ergo_boundary_ffn` route reduces it.
+            out = self.akr(x)
+            if self.down.reduce_results:
+                out = tensor_model_parallel_all_reduce(out)
+            return out
         up, _ = self.up(x)
         output, _ = self.down(self.act_fn(up))
         return output
@@ -360,6 +385,14 @@ class ErgoMoE(nn.Module):
         )
         self.shared_act_fn = ReLUSquaredActivation()
         self.shared_expert_output_norm = ErgoNormScale(hidden_size)
+        # amd_kernels routes `moe_experts` / `moe_router` and `shared_ffn`,
+        # set at load
+        self.akr_experts: AkrExperts | None = None
+        self.akr_shared: AkrRelu2Mlp | None = None
+        self.akr_shared_weights = (
+            ffn_packed_weights() if ROUTES.on("shared_ffn") else "off"
+        )
+        self.overlap_shared = False
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         params = dict(self.named_parameters())
@@ -395,6 +428,30 @@ class ErgoMoE(nn.Module):
                     "Ergo's AITER MXFP4 experts only run on BF16 activations."
                 )
         experts.post_gemm2_hook = self._finalize_routes
+        self._prepare_amd_kernels(experts)
+
+    def _prepare_amd_kernels(self, experts) -> None:
+        if self.tp_experts or self.is_sequence_parallel:
+            return
+        if self.akr_shared_weights != "off":
+            self.akr_shared = AkrRelu2Mlp.prepare(
+                "shared_ffn",
+                self.shared_up_proj,
+                self.shared_down_proj,
+                fp8=self.akr_shared_weights == "mxfp8",
+            )
+        if not ROUTES.on("moe_experts"):
+            return
+        if not isinstance(experts, ErgoAiterMxfp4Experts):
+            reason = f"{type(experts).__name__} experts, not AITER MXFP4"
+        elif self.n_redundant_experts:
+            reason = "EPLB"
+        else:
+            reason = None
+        self.akr_experts = AkrExperts.prepare(self, experts, reason)
+        self.overlap_shared = self.akr_experts is not None and ROUTES.on(
+            "shared_overlap"
+        )
 
     @property
     def _expert_slot_map(self) -> torch.Tensor | None:
@@ -430,13 +487,84 @@ class ErgoMoE(nn.Module):
 
     def _shared_expert(self, x: torch.Tensor) -> torch.Tensor:
         """The TP-sharded shared expert before its norm, on the rows of `x`."""
+        if self.akr_shared is not None and self.akr_shared.serves(x):
+            shared = self._shared_partial(x)
+            if self.shared_down_proj.reduce_results:
+                shared = tensor_model_parallel_all_reduce(shared)
+            return shared
         up, _ = self.shared_up_proj(x)
         shared, _ = self.shared_down_proj(self.shared_act_fn(up))
         return shared
 
+    def _shared_partial(self, x: torch.Tensor) -> torch.Tensor:
+        """This rank's partial of the shared expert (before the all-reduce)."""
+        mlp = self.akr_shared
+        if mlp is not None and mlp.serves(x):
+            # amd_kernels route `shared_ffn` (decoder relu2_mlp)
+            return mlp(x)
+        up, _ = self.shared_up_proj(x)
+        down = self.shared_down_proj
+        return down.quant_method.apply(down, self.shared_act_fn(up))
+
+    def _routing(
+        self, x: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor, torch.Tensor]:
+        """(rows, MXFP8 scales or None for bf16 rows, top-k weights, top-k
+        global expert ids) for the `moe_experts` route."""
+        akr = self.akr_experts
+        assert akr is not None
+        r = akr.route(x)
+        if r is not None:
+            # amd_kernels route `moe_router` (moe.expert_routing)
+            return r.codes, r.scales, r.topk_weights, r.topk_ids
+        router_logits, _ = self.gate(x)
+        router = self.experts.router
+        topk_weights, topk_ids = router.select_experts(
+            hidden_states=x,
+            router_logits=router_logits,
+            topk_indices_dtype=torch.int32,
+        )
+        is_padding = get_moe_padding_mask(x.shape[0])
+        if is_padding is not None and not router.masks_padding:
+            topk_ids = topk_ids.masked_fill(is_padding.unsqueeze(1), -1)
+        return x, None, topk_weights, topk_ids
+
+    def _forward_amd_kernels(
+        self, x: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """`forward` with the routed experts on amd_kernels (MXFP8 rows, each
+        expert's output norm and the weighted top-k sum in the kernel)."""
+        akr = self.akr_experts
+        assert akr is not None
+        stream = None
+        if self.overlap_shared:
+            # amd_kernels route `shared_overlap`: the shared expert's GEMMs on
+            # the aux stream beside the routing and the experts; both
+            # all-reduces stay on the main stream.
+            stream = aux_stream()
+            assert stream is not None
+            stream.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(stream):
+                shared = self._shared_partial(x)
+        else:
+            shared = self._shared_partial(x)
+        rows, scales, topk_weights, topk_ids = self._routing(x)
+        routed = akr(rows, scales, topk_weights, topk_ids, self.eps)
+        if stream is not None:
+            torch.cuda.current_stream().wait_stream(stream)
+        # The `ergo_boundary_ffn` route (model.py `defer_reductions`) reduces
+        # both partials itself in its fused boundary.
+        if not self.experts.routed_experts.moe_config.skip_final_all_reduce:
+            routed = tensor_model_parallel_all_reduce(routed)
+        if self.shared_down_proj.reduce_results:
+            shared = tensor_model_parallel_all_reduce(shared)
+        return routed, shared
+
     def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """The routed output and the shared expert's output before its norm,
         which the block boundary applies."""
+        if self.akr_experts is not None and self.akr_experts.serves(x):
+            return self._forward_amd_kernels(x)
         shared = self._shared_expert(x)
         # The hook swaps the partial shared row for the reduced one.
         self._tp_shared = shared if self.tp_experts else None

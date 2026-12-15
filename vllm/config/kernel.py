@@ -351,12 +351,34 @@ class AmdKernelsConfig:
     compress ratio; a layer whose bound exceeds the kernel's limit stays on the
     stock indexer."""
 
+    ergo_replicated_vocab_table: bool = False
+    """Ergo `ergo_vocab_embed` route: keep the whole fp32 vocabulary table on
+    every rank (+7.5 GiB per GPU at TP8) so that the embedding lookup and the
+    first input norm run in one launch, without the all-reduce."""
+
     prefill_warmup: bool = True
     """DeepSeek-V4.1: before CUDA graph capture, run every linear layer at each
     AITER tuned-GEMM token bucket above the captured sizes plus a few
     prefill-sized dummy steps, so that the kernel variants only prefill steps
     select are built at startup instead of stalling every DP rank while
     serving."""
+
+    ergo_attn_proj_dual_weights: bool = False
+    """Ergo `attn_qkv_fused` / `attn_wo_skinny` routes: keep the row-major
+    wqkv / wo weights next to the packed copies the `amd_kernels` kernels read
+    (+38 MiB per layer, ~2.4 GiB per GPU at TP8), so the rows those routes do
+    not serve run the stock GEMM directly. Off: the weights are packed in place
+    (no extra memory); rows above the kernels' range unpack the layer's weight
+    into a shared scratch before the stock GEMM, and decode rows <= 16 run the
+    kernels too (they are faster there and the row-major weight is gone)."""
+
+    ergo_ffn_packed_weights: Literal["off", "bf16", "mxfp8"] = "off"
+    """Ergo routes `shared_ffn` / `dense_ffn`: a copy of the shared-expert and
+    layer-0 dense FFN weights in the decode ReLU² MLP kernel's layout (the
+    stock row-major weights stay for prefill and steps of up to 16 rows).
+    "bf16": +2.1 GiB per GPU at TP8; "mxfp8": the shared expert in MXFP8
+    (+1.1 GiB per GPU; changes its output by about 5% rel L2), layer 0 stays
+    bf16. "off": no copy, both routes stay on the stock linears."""
 
     @field_validator("disabled_routes", mode="before")
     @classmethod

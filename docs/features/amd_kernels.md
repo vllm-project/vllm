@@ -11,6 +11,8 @@ This page covers DeepSeek-V4.1-Flash served with data and expert parallelism on
 8 GPUs (DEP8: `--data-parallel-size 8 --tensor-parallel-size 1
 --enable-expert-parallel --moe-backend aiter_mega_moe`). Each model that uses
 amd-kernels declares its own routes; a model reads only its own.
+[Amazon Ergo](#ergo-tp8--ep8) served with TP8 + EP8 has its own routes,
+listed at the end.
 
 ## Requirements and defaults
 
@@ -82,4 +84,48 @@ shared expert after the routed experts on one stream.
 | `serving_transient_gib` | `null` | Torch memory growth (GiB) the KV cache sizing keeps free for serving transients while routes are on, when the extensible KV cache is off (e.g. with a KV connector such as UMBP); the extensible KV cache measures this growth after warmup instead. `null` takes the largest a model with routes on declares (DeepSeek-V4.1: 20). |
 | `disabled_routes` | `[]` | Routes that keep the stock kernels. A route whose prerequisite is disabled is off too. |
 | `indexer_max_ctx` | `0` | Longest indexer row (compressed entries) the `indexer` kernel is sized for; 0 derives it from `--max-model-len` and each layer's compress ratio. A layer whose bound exceeds the kernel's limit stays on the stock indexer. |
+| `ergo_replicated_vocab_table` | `false` | Ergo: keep the whole fp32 vocabulary table on every rank (+7.5 GiB per GPU at TP8) for `ergo_vocab_embed`. |
+| `ergo_attn_proj_dual_weights` | `false` | Ergo: keep the row-major `wqkv` / `wo` next to the packed copies of `attn_qkv_fused` / `attn_wo_skinny` (+2.4 GiB per GPU at TP8). Off: weights are packed in place and unpacked into a shared scratch for rows the routes do not serve. |
+| `ergo_ffn_packed_weights` | `"off"` | Ergo: a copy of the shared-expert and layer-0 dense FFN weights for `shared_ffn` / `dense_ffn`: `"bf16"` (+2.1 GiB per GPU) or `"mxfp8"` (shared expert in MXFP8, +1.1 GiB per GPU). |
 | `prefill_warmup` | `true` | Before CUDA graph capture, run every linear at each AITER GEMM bucket above the captured sizes and a few prefill-sized dummy steps, so FlyDSL does not trace kernel variants while serving (adds about 90 s to startup). |
+
+## Ergo (TP8 + EP8)
+
+Amazon-FMR/Ergo on 8 x MI355X with `--tensor-parallel-size 8
+--enable-expert-parallel` and DSpark speculative decoding. Decode and verify
+steps of at most 16 rows are left to the mono decode kernel, so the decode
+routes start at 17 rows; prefill routes take any size their entry accepts.
+Every route checks its amd-kernels entry's blocker and runs the stock path
+(logging the reason once) where it declines. The routes are declared in
+`vllm/models/ergo/amd/akr_attention.py`, `akr_glue.py`, `akr_spec.py` and
+`ops/moe.py`.
+
+| Route | Replaces | Rows | Needs |
+| --- | --- | --- | --- |
+| `attn_qkv_fused` | `wqkv` GEMM, q/k RMSNorm, RoPE and KV insert in one launch | 17-512 | |
+| `attn_wo_skinny` | `wo` GEMM where the skinny kernel measured faster | 17-288 | |
+| `attn_verify_fp8kv` | verify attention of the global (FP8 KV) layers | > 16, causal | |
+| `attn_swa_verify` | verify attention of the sliding-window (BF16 KV) layers | > 16, causal | |
+| `attn_prefill_fp8kv` | global-layer prefill / extend attention | <= 4096 new tokens per sequence | |
+| `moe_experts` | AITER ReLU² MXFP4 stages + per-expert norm + weighted top-k sum | >= 17 | |
+| `moe_router` | gate GEMM, sigmoid top-8, expert sort and MXFP8 rows in one launch | 17-288 | `moe_experts` |
+| `shared_ffn` / `dense_ffn` | shared expert / layer-0 dense ReLU² MLP | 17-72 | `ergo_ffn_packed_weights` |
+| `shared_overlap` | shared expert GEMMs on the aux stream beside the routed experts | | `moe_experts` |
+| `ergo_boundary_attn` / `ergo_boundary_ffn` | TP all-reduce + residual / sandwich norms (+ next input norm) in one launch | 17-16384 (without a shared-expert term: 17-112, 4096-16384) | |
+| `ergo_vocab_embed` | vocab-parallel embedding + all-reduce + layer-0 input norm | > 16 | `ergo_replicated_vocab_table` |
+| `ergo_aux_staging` | concatenation of DSpark aux hidden states and DBO micro-batch outputs | > 16 | |
+| `ergo_lm_head` | TP8 `lm_head` shard GEMM (weight permuted in place at load, so every caller uses it) | all | |
+| `ergo_verify_sampler` | logits all-gather + synthetic rejection sampling, per vocab shard | > 16, <= 64 requests | |
+| `ergo_draft_markov` | the k sequential DSpark Markov steps in one launch | > 16 | |
+| `ergo_draft_markov_sharded` | draft `lm_head` + Markov chain over the vocab shards | all draft steps | `ergo_verify_sampler` |
+| `ergo_draft_attention` | drafter sliding-window draft-block attention (TRITON_ATTN) | > 16 | |
+| `ergo_draft_context_store` | drafter context K norm, RoPE and the K/V inserts of all draft layers | any | |
+
+`ergo_verify_sampler` only serves steps whose sampling parameters vLLM would
+not process (temperature 0 or 1, no top-k/top-p/min-p, penalties, bias,
+logprobs or structured output); the rest run the stock sampler.
+
+```bash
+# Ergo with every route except the sharded draft Markov chain
+--kernel-config '{"amd_kernels": {"disabled_routes": ["ergo_draft_markov_sharded"]}}'
+```

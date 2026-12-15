@@ -6,12 +6,19 @@ The residual stream stays in fp32 and is rounded to the model dtype only at
 projection inputs. Module names follow the checkpoint.
 """
 
+import functools
 from collections.abc import Iterable
 
 import torch
 from torch import nn
 
 from vllm.config import VllmConfig
+from vllm.distributed import (
+    get_tensor_model_parallel_world_size,
+    get_tp_group,
+    tensor_model_parallel_all_gather,
+)
+from vllm.logger import init_logger
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.vocab_parallel_embedding import (
@@ -25,12 +32,25 @@ from vllm.model_executor.models.interfaces import (
 )
 from vllm.model_executor.models.utils import AutoWeightsLoader, WeightsMapper
 from vllm.sequence import IntermediateTensors
+from vllm.v1.worker.ubatching import dbo_current_ubatch_token_offset, dbo_enabled
 
 from ..configs import ErgoConfig
+from .akr_glue import (
+    MIN_ROWS,
+    ROUTES,
+    prepared,
+    replicated_vocab_table_enabled,
+)
+from .akr_spec import install_lm_head_method, model_state_cls
 from .attention import ErgoAttention
 from .moe import ErgoMLP, ErgoMoE, non_expert_linear_quant_config
 from .norm import ErgoResidual
-from .ops.norm import residual_norm
+from .ops.norm import AllReduceBoundary, residual_norm
+
+logger = init_logger(__name__)
+
+# From this many rows the FlyDSL aux store beats a strided `copy_`.
+AUX_STORE_KERNEL_MIN_ROWS = 1024
 
 
 class ErgoDecoderLayer(nn.Module):
@@ -74,6 +94,28 @@ class ErgoDecoderLayer(nn.Module):
             )
         self.post_ffn_norm = RMSNorm(hidden_size, eps, dtype=torch.float32)
         self.post_ffn_residual = ErgoResidual(hidden_size)
+        self.attn_boundary: AllReduceBoundary | None = None
+        self.ffn_boundary: AllReduceBoundary | None = None
+
+    def defer_reductions(self, attn: bool, ffn: bool) -> None:
+        """Have `wo` (`attn`) and the FFN's row-parallel outputs (`ffn`) return
+        their TP partials, which the boundaries reduce."""
+        if attn:
+            self.attention.wo.reduce_results = False
+            self.attn_boundary = AllReduceBoundary("ergo_boundary_attn")
+        if not ffn:
+            return
+        ffn_module = self.feed_forward
+        if isinstance(ffn_module, ErgoMoE):
+            # Without EP the routes are reduced with the shared row in the
+            # experts' hook.
+            if ffn_module.tp_experts or ffn_module.is_sequence_parallel:
+                return
+            ffn_module.experts.routed_experts.moe_config.skip_final_all_reduce = True
+            ffn_module.shared_down_proj.reduce_results = False
+        else:
+            ffn_module.down.reduce_results = False
+        self.ffn_boundary = AllReduceBoundary("ergo_boundary_ffn")
 
     def forward(
         self,
@@ -81,10 +123,12 @@ class ErgoDecoderLayer(nn.Module):
         residual: torch.Tensor,
         attention_input: torch.Tensor,
         next_norm: RMSNorm,
+        next_input: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Takes the normed attention input, returns the new residual and the
-        input of `next_norm`'s projection (the next block or the head)."""
-        residual, ffn_input = residual_norm(
+        input of `next_norm`'s projection (the next block or the head), into
+        `next_input` when given."""
+        residual, ffn_input = (self.attn_boundary or residual_norm)(
             self.attention(positions, attention_input),
             residual,
             self.post_attention_norm.weight,
@@ -99,7 +143,7 @@ class ErgoDecoderLayer(nn.Module):
             shared_scale = self.feed_forward.shared_expert_output_norm.scale
         else:
             ffn_output = self.feed_forward(ffn_input)
-        return residual_norm(
+        return (self.ffn_boundary or residual_norm)(
             ffn_output,
             residual,
             self.post_ffn_norm.weight,
@@ -109,6 +153,7 @@ class ErgoDecoderLayer(nn.Module):
             self.post_ffn_norm.variance_epsilon,
             shared=shared,
             shared_scale=shared_scale,
+            next_input=next_input,
         )
 
 
@@ -137,9 +182,163 @@ class ErgoModel(nn.Module, EagleModelMixin):
         self.norm = RMSNorm(
             config.hidden_size, config.rms_norm_eps, dtype=torch.float32
         )
+        parallel_config = vllm_config.parallel_config
+        self.num_ubatches = (
+            parallel_config.num_ubatches if parallel_config.enable_dbo else 1
+        )
+        self.max_num_tokens = vllm_config.scheduler_config.max_num_batched_tokens
+        attn, ffn = (ROUTES.on(f"ergo_boundary_{r}") for r in ("attn", "ffn"))
+        multi_rank = parallel_config.tensor_parallel_size > 1
+        if multi_rank and (attn or ffn):
+            for layer in self.layers:
+                layer.defer_reductions(attn, ffn)
+        self.vocab_table = None
+        self.use_vocab_table = ROUTES.on("ergo_vocab_embed")
+        if self.use_vocab_table and not replicated_vocab_table_enabled():
+            logger.info(
+                "amd_kernels ergo_vocab_embed: stock path (needs "
+                "kernel_config.amd_kernels.ergo_replicated_vocab_table)"
+            )
+            self.use_vocab_table = False
+        self.use_aux_staging = ROUTES.on("ergo_aux_staging")
+        # Persistent outputs of `ergo_aux_staging`, allocated at the first
+        # forward outside graph capture.
+        self.aux_staging: torch.Tensor | None = None
+        self.final_staging: torch.Tensor | None = None
+
+    def process_weights_after_loading(self) -> None:
+        self._prepare_boundaries()
+        if self.use_vocab_table:
+            self._prepare_vocab_table()
+
+    def _prepare_boundaries(self) -> None:
+        layers = [m for m in self.layers if m.attn_boundary or m.ffn_boundary]
+        if not layers or (layers[0].attn_boundary or layers[0].ffn_boundary).comms:
+            return  # off, or a reload
+        for layer in layers:
+            ffn = layer.feed_forward
+            if isinstance(ffn, ErgoMoE) and ffn.experts._fused_output_is_reduced:
+                # An experts kernel that reduces its own output has no partial.
+                ROUTES.fail("ergo_boundary_ffn", "the experts reduce their output")
+                ffn.experts.routed_experts.moe_config.skip_final_all_reduce = False
+                ffn.shared_down_proj.reduce_results = True
+                layer.ffn_boundary = None
+        layers = [m for m in layers if m.attn_boundary or m.ffn_boundary]
+        if not layers:
+            return
+        from amd_kernels.norm import prepare_ergo_boundary_comm
+
+        tp = get_tp_group()
+        device = torch.device("cuda", torch.accelerator.current_device_index())
+        comms = []
+        for _ in range(self.num_ubatches):
+            comm = prepared(
+                "ergo_boundary",
+                prepare_ergo_boundary_comm(
+                    tp.rank_in_group,
+                    tp.cpu_group,
+                    device,
+                    hidden=self.config.hidden_size,
+                ),
+            )
+            if comm is None:
+                # The boundaries keep reducing the partials on the stock path.
+                return
+            comms.append(comm)
+        for layer in layers:
+            for boundary in (layer.attn_boundary, layer.ffn_boundary):
+                if boundary is not None:
+                    boundary.comms = comms
+        self._warm_up_boundaries(layers[-1])
+
+    @torch.inference_mode()
+    def _warm_up_boundaries(self, layer: ErgoDecoderLayer) -> None:
+        """Compile every variant the routes run (collective: every rank makes
+        the same calls) before graph capture."""
+        hidden = self.config.hidden_size
+        weight = layer.post_ffn_norm.weight
+        for boundary in (layer.attn_boundary, layer.ffn_boundary):
+            if boundary is None:
+                continue
+            for comm in boundary.comms:
+                # Below and from the combined variant's first row count.
+                for rows, with_shared in (
+                    (MIN_ROWS + 1, False),
+                    (MIN_ROWS + 1, True),
+                    (32, True),
+                ):
+                    x = torch.zeros(
+                        rows, hidden, dtype=torch.bfloat16, device=weight.device
+                    )
+                    residual = torch.zeros(
+                        rows, hidden, dtype=torch.float32, device=weight.device
+                    )
+                    comm.allreduce_residual_norm(
+                        x,
+                        residual,
+                        weight,
+                        weight,
+                        weight,
+                        weight,
+                        1e-6,
+                        x.clone() if with_shared else None,
+                        weight if with_shared else None,
+                    )
+        torch.accelerator.synchronize()
+
+    def _prepare_vocab_table(self) -> None:
+        from amd_kernels.embedding.vocab_embed_rmsnorm_f32_h8192 import (
+            VocabTable,
+            warmup_vocab_embed_rmsnorm,
+        )
+
+        shard = self.embed_tokens.weight.data
+        vocab = self.config.vocab_size
+        if self.vocab_table is None:
+            if shard.shape[0] * get_tensor_model_parallel_world_size() != vocab:
+                ROUTES.fail("ergo_vocab_embed", "padded vocabulary shards")
+                self.use_vocab_table = False
+                return
+            table = tensor_model_parallel_all_gather(shard.contiguous(), dim=0)
+            self.vocab_table = VocabTable(table)
+        else:
+            self.vocab_table.table.copy_(
+                tensor_model_parallel_all_gather(shard.contiguous(), dim=0)
+            )
+        norm = self.layers[0].attention_norm
+        warmup_vocab_embed_rmsnorm(self.vocab_table, norm.weight, norm.variance_epsilon)
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)
+
+    def _staging(
+        self, num_tokens: int
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        """This micro-batch's rows of the aux buffer and, under DBO, of the
+        output buffer (`ergo_aux_staging`); None where they do not hold it."""
+        start = dbo_current_ubatch_token_offset()
+        if not self.use_aux_staging or start + num_tokens > self.max_num_tokens:
+            return None, None
+        width = len(self.aux_hidden_state_layers) * self.config.hidden_size
+        # Allocated at the first eager forward that needs them (the profile
+        # run), never under graph capture.
+        if not torch.cuda.is_current_stream_capturing():
+            new = functools.partial(
+                torch.empty, dtype=self.dtype, device=self.norm.weight.device
+            )
+            if width and (
+                self.aux_staging is None or self.aux_staging.shape[1] != width
+            ):
+                self.aux_staging = new(self.max_num_tokens, width)
+            if self.num_ubatches > 1 and self.final_staging is None:
+                self.final_staging = new(self.max_num_tokens, self.config.hidden_size)
+        rows = slice(start, start + num_tokens)
+        aux = self.aux_staging
+        final = self.final_staging if dbo_enabled() else None
+        return (
+            aux[rows] if width and aux is not None and aux.shape[1] == width else None,
+            None if final is None else final[rows],
+        )
 
     def forward(
         self,
@@ -147,27 +346,64 @@ class ErgoModel(nn.Module, EagleModelMixin):
         positions: torch.Tensor,
         inputs_embeds: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
-        if inputs_embeds is None:
-            assert input_ids is not None
-            inputs_embeds = self.embed_input_ids(input_ids)
-        residual = inputs_embeds.float()
-        hidden_states = self.layers[0].attention_norm(residual).to(self.dtype)
+        num_tokens = positions.shape[-1]
+        if (
+            inputs_embeds is None
+            and self.vocab_table is not None
+            and num_tokens > MIN_ROWS
+        ):
+            from amd_kernels.embedding.vocab_embed_rmsnorm_f32_h8192 import (
+                vocab_embed_rmsnorm,
+            )
+
+            # amd_kernels route `ergo_vocab_embed`
+            norm = self.layers[0].attention_norm
+            residual, hidden_states = vocab_embed_rmsnorm(
+                input_ids, self.vocab_table, norm.weight, norm.variance_epsilon
+            )
+        else:
+            if inputs_embeds is None:
+                assert input_ids is not None
+                inputs_embeds = self.embed_input_ids(input_ids)
+            residual = inputs_embeds.float()
+            hidden_states = self.layers[0].attention_norm(residual).to(self.dtype)
+        aux_rows, out_rows = self._staging(num_tokens)
         aux_hidden_states: list[torch.Tensor] = []
+        hidden = self.config.hidden_size
         for layer_id, layer in enumerate(self.layers):
             # The aux state of layer i is the output of layer i - 1.
             if layer_id in self.aux_hidden_state_layers:
-                aux_hidden_states.append(residual.to(self.dtype))
-            next_norm = (
-                self.layers[layer_id + 1].attention_norm
-                if layer_id + 1 < len(self.layers)
-                else self.norm
-            )
+                if aux_rows is None:
+                    aux_hidden_states.append(residual.to(self.dtype))
+                else:
+                    # amd_kernels route `ergo_aux_staging`
+                    j = len(aux_hidden_states)
+                    aux = aux_rows[:, j * hidden : (j + 1) * hidden]
+                    aux_hidden_states.append(store_aux_hidden_state(residual, aux))
+            last = layer_id + 1 == len(self.layers)
+            next_norm = self.norm if last else self.layers[layer_id + 1].attention_norm
+            # Under DBO the micro-batches' outputs land in one buffer.
             residual, hidden_states = layer(
-                positions, residual, hidden_states, next_norm
+                positions,
+                residual,
+                hidden_states,
+                next_norm,
+                out_rows if last else None,
             )
         if aux_hidden_states:
             return hidden_states, aux_hidden_states
         return hidden_states
+
+
+def store_aux_hidden_state(residual: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+    """`out = residual.to(out.dtype)` into a column slice of the aux buffer."""
+    if residual.shape[0] >= AUX_STORE_KERNEL_MIN_ROWS:
+        from amd_kernels.decoder.aux_hidden_store_bf16_h8192 import (
+            aux_hidden_store,
+        )
+
+        return aux_hidden_store(residual, out)
+    return out.copy_(residual)
 
 
 class ErgoForCausalLM(nn.Module, SupportsEagle3, MixtureOfExperts):
@@ -198,6 +434,7 @@ class ErgoForCausalLM(nn.Module, SupportsEagle3, MixtureOfExperts):
             config.hidden_size,
             prefix=f"{prefix}lm_head",
         )
+        install_lm_head_method(self.lm_head)
         self.logits_processor = LogitsProcessor(config.vocab_size)
 
         moe_ffns = [m for m in self.modules() if isinstance(m, ErgoMoE)]
@@ -212,6 +449,11 @@ class ErgoForCausalLM(nn.Module, SupportsEagle3, MixtureOfExperts):
         # The shared expert is never a routed (EPLB) expert slot.
         self.num_shared_experts = 0
         self.num_redundant_experts = example.n_redundant_experts
+
+    @staticmethod
+    def get_model_state_cls():
+        # amd_kernels route `ergo_verify_sampler` (see akr_spec)
+        return model_state_cls()
 
     def update_physical_experts_metadata(
         self,
