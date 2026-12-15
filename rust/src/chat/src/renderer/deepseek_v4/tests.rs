@@ -225,15 +225,18 @@ fn tools_keep_historical_developer() {
         strict: None,
         defer_loading: None,
     };
-    let request = thinking_request(vec![
-        ChatMessage::developer("old instruction", Some(vec![tool])),
-        ChatMessage::assistant_text("old answer"),
-        ChatMessage::user("next question"),
-    ]);
+    for content in ["old instruction", ""] {
+        let request = thinking_request(vec![
+            ChatMessage::developer(content, Some(vec![tool.clone()])),
+            ChatMessage::assistant_text("old answer"),
+            ChatMessage::user("next question"),
+        ]);
 
-    let rendered = render_request(&request);
+        let rendered = render_request(&request);
 
-    assert!(rendered.contains("<｜User｜>old instruction"));
+        assert!(rendered.contains(&format!("<｜User｜>{content}\n\n## Tools")));
+        assert!(rendered.contains("\"name\": \"lookup\""));
+    }
 }
 
 #[test]
