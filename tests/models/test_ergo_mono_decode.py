@@ -251,15 +251,17 @@ SLOTS = torch.zeros(4, dtype=torch.int64)
 @pytest.fixture
 def kv_target(monkeypatch):
     """`_kv_target` of an attention layer whose cache and slot mapping are
-    `cache` / `slots`, for a launch built for KV blocks of 64."""
+    `cache` / `slots`, for a launch built for KV blocks of 64; `bypass`: its
+    backend takes a model-written cache (`kv_cache_update_bypass`)."""
     from vllm.model_executor.layers.attention import attention
 
-    def target(cache, kvh=1, slots=SLOTS):
+    def target(cache, kvh=1, slots=SLOTS, bypass=True):
         layer = SimpleNamespace(head_size=L.HEAD_DIM, _k_scale="k", _v_scale="v")
         monkeypatch.setattr(
             attention, "get_attention_context", lambda name: (None, layer, cache, slots)
         )
-        return runtime._kv_target(SimpleNamespace(layer_name="l"), kvh, 64)
+        attn = SimpleNamespace(layer_name="l", kv_cache_update_bypass=bypass)
+        return runtime._kv_target(attn, kvh, 64)
 
     return target
 
@@ -299,32 +301,33 @@ def test_other_caches_are_left_to_the_attention(kv_target, cache, slots):
     assert kv_target(cache, slots=slots) == (0,)
 
 
-class _Attention:
-    layer_name = "model.layers.2.attention.attn"
-    kv_sharing_target_layer_name = None
-
-    def __init__(self, fail=False):
-        self.fail = fail
-        self.seen = None
-
-    def __call__(self, q, k, v):
-        self.seen = self.kv_sharing_target_layer_name
-        if self.fail:
-            raise RuntimeError
-        return q
+def test_kv_insert_needs_a_backend_that_takes_a_model_written_cache(kv_target):
+    """Without `kv_cache_update_bypass` (e.g. AITER's shuffled KV layout,
+    which the launch does not write) the attention updates its cache."""
+    assert kv_target(_cache(), bypass=False) == (0,)
 
 
-@pytest.mark.parametrize("fail", [False, True])
-def test_attention_on_inserted_kv_skips_the_cache_update(fail):
-    """The launch inserted k / v: the attention runs as a layer sharing its
-    own cache (no update), and is a normal layer again afterwards."""
-    attn = _Attention(fail)
-    try:
-        runtime._attend_cached(attn, "q", "k", "v")
-    except RuntimeError:
-        assert fail
-    assert attn.seen == attn.layer_name
-    assert attn.kv_sharing_target_layer_name is None
+def test_the_launch_writes_kv_of_moe_layers_after_a_moe_layer():
+    """Layer i + 1's q / k / v come from layer i's launch: both MoE layers
+    (the first `num_dense_blocks` are dense)."""
+    from vllm.models.ergo.configs import ErgoConfig
+
+    config = ErgoConfig.__new__(ErgoConfig)
+    config.num_experts, config.num_dense_blocks = L.EXPERTS, 1
+    got = [runtime.launch_writes_kv(config, i) for i in range(4)]
+    assert got == [False, False, True, True]
+    config.num_experts = 0
+    assert not any(runtime.launch_writes_kv(config, i) for i in range(4))
+
+
+def test_weight_reload_is_refused():
+    """The launch keeps weights derived once after loading (the MXFP8 shared
+    expert, TP-sharded experts), which a reload would leave stale."""
+    from vllm.models.ergo.amd.model import ErgoForCausalLM
+
+    model = SimpleNamespace(model=SimpleNamespace(mono=object()))
+    with pytest.raises(NotImplementedError, match="reloading or updating"):
+        ErgoForCausalLM.load_weights(model, iter([]))
 
 
 # ---------------------------------------------------------------- weights

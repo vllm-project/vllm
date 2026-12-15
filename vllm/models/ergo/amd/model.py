@@ -270,6 +270,14 @@ class ErgoForCausalLM(nn.Module, SupportsEagle3, MixtureOfExperts):
             yield name, weight
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        if self.model.mono is not None:
+            # built after the first load (`ErgoMonoModelState`)
+            raise NotImplementedError(
+                "Ergo --monokernel keeps copies of weights it derives once "
+                "after loading (the MXFP8 shared expert, TP-sharded experts); "
+                "reloading or updating weights (e.g. for RL) is not supported. "
+                "Restart without --monokernel to update weights."
+            )
         return AutoWeightsLoader(self).load_weights(
             self._transpose_in_out(weights), mapper=self.hf_to_vllm_mapper
         )

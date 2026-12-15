@@ -7,7 +7,7 @@ import torch
 from torch import nn
 
 from vllm import _custom_ops as ops
-from vllm.config import CacheConfig
+from vllm.config import CacheConfig, get_current_vllm_config
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import (
@@ -84,6 +84,18 @@ class ErgoAttention(nn.Module):
             else None,
             prefix=f"{prefix}.attn",
         )
+        # `--monokernel`: the launch of the MoE layer before this one writes
+        # this layer's k / v to the cache and runs attention with key=None
+        # (`mono.runtime`), where the backend supports a model-written cache.
+        if get_current_vllm_config().kernel_config.monokernel:
+            from .mono.runtime import launch_writes_kv
+
+            backend = self.attn.attn_backend
+            self.attn.kv_cache_update_bypass = (
+                launch_writes_kv(config, layer_id)
+                and backend.supports_kv_cache_update_bypass
+                and not backend.forward_includes_kv_cache_update
+            )
 
     def forward(self, positions: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
         output, _ = self.wo(self.core(positions, x))

@@ -35,13 +35,28 @@ FRONT_ABI = ("w_qkv", "q_norm_w", "k_norm_w", "cos_sin", "positions", "q_out", "
              "v_out", "kv_cache", "slot_mapping", "k_scale", "v_scale")  # fmt: skip
 
 
+def launch_writes_kv(config, layer_id: int) -> bool:
+    """Whether the launch of layer `layer_id - 1` computes this layer's q / k /
+    v and may write its k / v to the cache: both are MoE layers (a launch
+    each)."""
+    return (
+        layer_id > 0
+        and config.is_moe_layer(layer_id - 1)
+        and config.is_moe_layer(layer_id)
+    )
+
+
 def _kv_target(attn, kvh: int, block_size: int):
     """(kv mode, cache, slot mapping, k scale, v scale) for the launch to
-    insert the next layer's k / v itself: `[blocks, kvh, block_size, 2 D]`
-    contiguous (bf16: 1, fp8: 2); (0, ...) otherwise, and the attention
-    updates its cache."""
+    insert the next layer's k / v itself: an attention layer whose backend
+    takes a model-written cache (`kv_cache_update_bypass`, set in
+    `ErgoAttention`) over a `[blocks, kvh, block_size, 2 D]` contiguous cache
+    (bf16: 1, fp8: 2); (0, ...) otherwise, and the attention updates its
+    cache."""
     from vllm.model_executor.layers.attention.attention import get_attention_context
 
+    if not attn.kv_cache_update_bypass:
+        return (0,)
     _, layer, cache, slots = get_attention_context(attn.layer_name)
     if (
         slots is None
@@ -55,17 +70,6 @@ def _kv_target(attn, kvh: int, block_size: int):
         return (0,)
     return (1 if cache.element_size() == 2 else 2, cache, slots, layer._k_scale,
             layer._v_scale)  # fmt: skip
-
-
-def _attend_cached(attn, q, k, v):
-    """The attention on k / v the launch already wrote to the cache: the
-    shared-cache path, which skips the cache update."""
-    saved = attn.kv_sharing_target_layer_name
-    attn.kv_sharing_target_layer_name = attn.layer_name
-    try:
-        return attn(q, k, v)
-    finally:
-        attn.kv_sharing_target_layer_name = saved
 
 
 def deadline_s(vllm_config) -> float:
@@ -505,7 +509,8 @@ class ErgoMono:
             if qkv is None:
                 core = layer.attention.core(positions, hidden)
             elif kv_done:
-                core = _attend_cached(layer.attention.attn, *qkv)
+                # k / v are in the cache already (`kv_cache_update_bypass`)
+                core = layer.attention.attn(qkv[0], None, None)
             else:
                 core = layer.attention.attn(*qkv)
             out = torch.empty(
