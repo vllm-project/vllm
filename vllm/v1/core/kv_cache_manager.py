@@ -12,6 +12,7 @@ from vllm.utils.math_utils import cdiv
 from vllm.v1.core.kv_cache_coordinator import (
     HybridKVCacheCoordinator,
     get_kv_cache_coordinator,
+    replay_boundaries,
 )
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import KVCacheBlock, KVCacheBlockCopy, trim_null_head
@@ -581,6 +582,12 @@ class KVCacheManager:
         # Matches the scheduler's own prefill boundary: `num_tokens - 1`
         # extends it to resumed requests replaying their output tokens.
         prefill_end = max(request.num_prompt_tokens, request.num_tokens - 1)
+        boundaries = (
+            *replay_boundaries(
+                request.num_prompt_tokens, self.block_pool.num_hash_lookahead_tokens
+            ),
+            request.shared_prefix_boundary,
+        )
 
         full_sequence_shortfall = 0
         if full_sequence_must_fit:
@@ -637,6 +644,7 @@ class KVCacheManager:
             num_tokens_main_model=num_tokens_main_model,
             prefill_end=prefill_end,
             num_prompt_tokens=request.num_prompt_tokens,
+            reachable_boundaries=boundaries,
         )
 
         # Keep `reserved_blocks` free for other in-flight sequences, and an
@@ -678,6 +686,7 @@ class KVCacheManager:
             num_tokens_need_slot,
             num_tokens_main_model,
             num_encoder_tokens,
+            reachable_boundaries=boundaries,
         )
 
         # P/D: delay caching blocks if we have to recv from
@@ -823,7 +832,11 @@ class KVCacheManager:
         """Get block ids covering the request's computed tokens."""
         block_ids = self.get_block_ids(request_id)
         clipped_block_ids: list[list[int]] = []
-        for group, ids in zip(self.kv_cache_config.kv_cache_groups, block_ids):
+        for group, manager, ids in zip(
+            self.kv_cache_config.kv_cache_groups,
+            self.coordinator.single_type_managers,
+            block_ids,
+        ):
             is_attention = all(
                 isinstance(spec, AttentionSpec)
                 for spec in group.kv_cache_specs.values()
@@ -832,7 +845,7 @@ class KVCacheManager:
                 clipped_block_ids.append(ids)
                 continue
 
-            num_valid_blocks = cdiv(num_computed_tokens, group.block_size)
+            num_valid_blocks = cdiv(num_computed_tokens, manager.block_size)
             clipped_block_ids.append(ids[:num_valid_blocks])
         return tuple(clipped_block_ids)
 

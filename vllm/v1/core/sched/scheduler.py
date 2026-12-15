@@ -939,7 +939,9 @@ class Scheduler(SchedulerInterface):
             )
             evictions: list[tuple[str, int]] = []
             new_encoder_compute_budget = encoder_compute_budget
+            new_cache_hits: list[int] | None = None
             if request.has_encoder_inputs:
+                new_cache_hits = []
                 (
                     encoder_inputs_to_schedule,
                     num_new_tokens,
@@ -954,6 +956,7 @@ class Scheduler(SchedulerInterface):
                     encoder_compute_budget,
                     shift_computed_tokens=self.num_prefill_lookahead,
                     publication_inputs=publication_inputs,
+                    new_cache_hits=new_cache_hits,
                 )
 
             num_new_tokens = self._clip_prefill_chunk_end(
@@ -961,6 +964,8 @@ class Scheduler(SchedulerInterface):
             )
 
             if num_new_tokens == 0:
+                for input_id in new_cache_hits or ():
+                    self.encoder_cache_manager.free_encoder_input(request, input_id)
                 # The request cannot be scheduled because one of the following
                 # reasons:
                 # 1. No new tokens to schedule. This may happen when
@@ -1084,6 +1089,9 @@ class Scheduler(SchedulerInterface):
                     # it was removed from `self.running`, so `req_index`
                     # already points at the next one.
                     continue
+                if request.status == RequestStatus.RUNNING:
+                    for input_id in new_cache_hits or ():
+                        self.encoder_cache_manager.free_encoder_input(request, input_id)
                 # Cannot schedule this request.
                 break
 
@@ -2344,6 +2352,7 @@ class Scheduler(SchedulerInterface):
         shift_computed_tokens: int,
         *,
         publication_inputs: list[int] | None = None,
+        new_cache_hits: list[int] | None = None,
     ) -> tuple[list[int], int, int, list[int], list[int], list[tuple[str, int]]]:
         with self.encoder_cache_manager.plan_evictions() as evictions:
             inputs = self._try_schedule_encoder_inputs(
@@ -2354,6 +2363,7 @@ class Scheduler(SchedulerInterface):
                 shift_computed_tokens=shift_computed_tokens,
                 pending_evictions=evictions,
                 publication_inputs=publication_inputs,
+                new_cache_hits=new_cache_hits,
             )
         return (*inputs, evictions)
 
@@ -2367,6 +2377,7 @@ class Scheduler(SchedulerInterface):
         *,
         pending_evictions: list[tuple[str, int]] | None = None,
         publication_inputs: list[int] | None = None,
+        new_cache_hits: list[int] | None = None,
     ) -> tuple[list[int], int, int, list[int], list[int]]:
         """Determine which encoder inputs need to be scheduled in the current step,
         and update `num_new_tokens` and encoder token budget accordingly.
@@ -2507,7 +2518,13 @@ class Scheduler(SchedulerInterface):
                 ):
                     return [], 0, encoder_compute_budget, [], []
 
+                already_referenced = (
+                    new_cache_hits is None
+                    or i in self.encoder_cache_manager.get_cached_input_ids(request)
+                )
                 if self.encoder_cache_manager.check_and_update_cache(request, i):
+                    if new_cache_hits is not None and not already_referenced:
+                        new_cache_hits.append(i)
                     # The encoder input is already computed and cached from a
                     # previous step.
                     continue
@@ -2689,10 +2706,7 @@ class Scheduler(SchedulerInterface):
             # load. Identify affected requests and adjust their computed token
             # count to trigger recomputation of the invalid blocks.
             failed_kv_load_req_ids.update(
-                self._handle_invalid_blocks(
-                    kv_connector_output.invalid_block_ids,
-                    num_scheduled_tokens,
-                )
+                self._handle_invalid_blocks(kv_connector_output.invalid_block_ids)
             )
         if kv_connector_output and kv_connector_output.mrope_position_deltas:
             # Record before the loop below can finish (and free) a request.
@@ -3331,23 +3345,9 @@ class Scheduler(SchedulerInterface):
         for req_id in scheduled:
             request = self.requests[req_id]
             pending = self._pending_encoder_input_ids.get(req_id)
-            if pending is None:
+            if not pending:
                 continue
             encoding = scheduled_encoder_inputs.get(req_id, ())
-            if not pending and not encoding:
-                continue
-            for input_id in encoding:
-                feature = request.mm_features[input_id]
-                data = feature.data
-                if (
-                    input_id not in pending
-                    and data is not None
-                    and "address" not in data
-                    and feature.shm_encoder_input_source is None
-                ):
-                    # A running request may rewind without being reinstalled.
-                    updates.setdefault(req_id, {})[input_id] = data
-                    pending.add(input_id)
 
             # schedule() advances progress before execution. Exclude in-flight
             # prefill and speculative placeholders to obtain confirmed progress.
@@ -4230,20 +4230,19 @@ class Scheduler(SchedulerInterface):
         self,
         requests: Iterable[Request],
         invalid_block_ids: set[int],
-        num_scheduled_tokens: dict[str, int],
         evict_blocks: bool = True,
     ) -> tuple[set[str], int, set[int]]:
         """Identify and update requests affected by invalid KV cache blocks.
 
-        This method scans the given requests, detects those with invalid blocks
-        and adjusts their `num_computed_tokens` to the longest valid prefix.
-        For observability, it also accumulates the total number of tokens that
-        will need to be recomputed across all affected requests.
+        Scans `requests` for blocks in `invalid_block_ids`. For async requests
+        (`evict_blocks=False`, still waiting on remote KV), truncates
+        `num_computed_tokens` to the longest valid prefix. For running sync
+        requests (`evict_blocks=True`), collects invalid and downstream blocks
+        for eviction so `_handle_invalid_blocks` can evict and preempt them.
 
         Args:
             requests: The set of requests to scan for invalid blocks.
             invalid_block_ids: IDs of invalid blocks.
-            num_scheduled_tokens: req_id -> number of scheduled tokens.
             evict_blocks: Whether to collect blocks for eviction (False for
                 async requests which aren't cached yet).
 
@@ -4260,23 +4259,16 @@ class Scheduler(SchedulerInterface):
         affected_req_ids: set[str] = set()
         total_affected_tokens = 0
         blocks_to_evict: set[int] = set()
-        # If a block is invalid and shared by multiple requests in the batch,
-        # these requests must be rescheduled, but only the first will recompute
-        # it. This set tracks blocks already marked for recomputation.
-        marked_invalid_block_ids: set[int] = set()
         for request in requests:
-            is_affected = False
-            marked_invalid_block = False
             req_id = request.request_id
             # One block-id list per KV cache group; single-group layouts are
             # enforced by _handle_invalid_blocks.
             (req_block_ids,) = self.kv_cache_manager.get_block_ids(req_id)
-            # We iterate only over blocks that may contain externally computed
-            # tokens
-            req_num_computed_tokens = (
-                request.num_computed_tokens - num_scheduled_tokens.get(req_id, 0)
+            # Scan only blocks that may hold loaded KV: in-flight steps compute
+            # their tokens rather than load them.
+            req_num_computed_tokens = request.num_computed_tokens - (
+                request.num_in_flight_tokens - request.num_stale_output_tokens
             )
-
             req_num_computed_blocks = (
                 req_num_computed_tokens + self.block_size - 1
             ) // self.block_size
@@ -4284,50 +4276,16 @@ class Scheduler(SchedulerInterface):
                 if block_id not in invalid_block_ids:
                     continue
 
-                is_affected = True
-
-                if block_id in marked_invalid_block_ids:
-                    # This invalid block is shared with a previous request
-                    # and was already marked for recomputation.
-                    # This means this request can still consider this block
-                    # as computed when rescheduled.
-                    # Currently this only applies to sync loading; Async
-                    # loading does not yet support block sharing
-                    continue
-
-                marked_invalid_block_ids.add(block_id)
-
-                if marked_invalid_block:
-                    # This request has already marked an invalid block for
-                    # recomputation and updated its num_computed_tokens.
-                    continue
-
-                marked_invalid_block = True
-                # Truncate the computed tokens at the first failed block
-                request.num_computed_tokens = idx * self.block_size
-                num_affected_tokens = (
-                    req_num_computed_tokens - request.num_computed_tokens
-                )
-                total_affected_tokens += num_affected_tokens
-
-                # collect invalid block and all downstream dependent blocks
+                valid_prefix_tokens = idx * self.block_size
+                total_affected_tokens += req_num_computed_tokens - valid_prefix_tokens
+                affected_req_ids.add(req_id)
                 if evict_blocks:
+                    # Collect the invalid block and all downstream dependent blocks.
                     blocks_to_evict.update(req_block_ids[idx:])
-
-            if is_affected:
-                if not marked_invalid_block:
-                    # All invalid blocks of this request are shared with
-                    # previous requests and will be recomputed by them.
-                    # Revert to considering only cached tokens as computed.
-                    # Currently this only applies to sync loading; Async
-                    # loading does not yet support block sharing
-                    total_affected_tokens += (
-                        request.num_computed_tokens - req_num_computed_tokens
-                    )
-                    request.num_computed_tokens = req_num_computed_tokens
-
-                affected_req_ids.add(request.request_id)
-                self._refresh_queued_workload(request)
+                else:
+                    request.num_computed_tokens = valid_prefix_tokens
+                    self._refresh_queued_workload(request)
+                break
 
         return affected_req_ids, total_affected_tokens, blocks_to_evict
 
@@ -4348,9 +4306,7 @@ class Scheduler(SchedulerInterface):
                     request.has_failed_kv_load = True
         return set() if self.recompute_kv_load_failures else affected_req_ids
 
-    def _handle_invalid_blocks(
-        self, invalid_block_ids: set[int], num_scheduled_tokens: dict[str, int]
-    ) -> set[str]:
+    def _handle_invalid_blocks(self, invalid_block_ids: set[int]) -> set[str]:
         """Handle requests affected by invalid KV cache blocks.
 
         Returns:
@@ -4378,10 +4334,7 @@ class Scheduler(SchedulerInterface):
         )
         async_failed_req_ids, num_failed_tokens, _ = (
             self._update_requests_with_invalid_blocks(
-                async_load_reqs,
-                invalid_block_ids,
-                num_scheduled_tokens,
-                evict_blocks=False,
+                async_load_reqs, invalid_block_ids, evict_blocks=False
             )
         )
 
@@ -4391,7 +4344,7 @@ class Scheduler(SchedulerInterface):
         # handle sync loads (may be cached, collect blocks for eviction)
         sync_failed_req_ids, num_failed_tokens, sync_blocks_to_evict = (
             self._update_requests_with_invalid_blocks(
-                self.running, invalid_block_ids, num_scheduled_tokens, evict_blocks=True
+                self.running, invalid_block_ids, evict_blocks=True
             )
         )
 
@@ -4401,10 +4354,9 @@ class Scheduler(SchedulerInterface):
         if not total_failed_requests:
             return set()
 
-        # evict invalid blocks and downstream dependent blocks from cache
-        # only when not using recompute policy (where blocks will be recomputed
-        # and reused by other requests sharing them)
-        if sync_blocks_to_evict and not self.recompute_kv_load_failures:
+        # Evict invalid blocks and downstream dependent blocks from the prefix cache
+        # before failing or preempting so no request can hit stale KV.
+        if sync_blocks_to_evict:
             self.kv_cache_manager.evict_blocks(sync_blocks_to_evict)
 
         if should_fail:
@@ -4429,5 +4381,19 @@ class Scheduler(SchedulerInterface):
         self.failed_recving_kv_req_ids |= async_failed_req_ids
         for req_id in async_failed_req_ids | sync_failed_req_ids:
             self.requests[req_id].has_failed_kv_load = True
+
+        # Preempt affected running requests so they drop in-flight stale steps
+        # and resume cleanly via the normal prefix-cache recompute path.
+        if sync_failed_req_ids:
+            timestamp = time.monotonic()
+            preempt_reqs = [
+                req for req in self.running if req.request_id in sync_failed_req_ids
+            ]
+            self.running = [
+                req for req in self.running if req.request_id not in sync_failed_req_ids
+            ]
+            for req in reversed(preempt_reqs):
+                self._preempt_request(req, timestamp, drop_stale_output=True)
+
         # Return sync affected IDs to skip in update_from_output
         return sync_failed_req_ids

@@ -357,7 +357,8 @@ def _resolve_gdn_prefill_backend(
     * one of the following:
       - Hopper (SM90);
       - Blackwell (SM10.x) with `head_k_dim == 128`, `cuda_runtime >= 13`;
-      - Blackwell (SM12.x) with `head_k_dim == 128`, `cuda_runtime >= 13`.
+      - Blackwell (SM12.x) with `head_k_dim == 128`, `cuda_runtime >= 13`;
+      - SM8.x.
 
     In-tree CuteDSL GDN prefill kernel is chosen when:
     * "cutedsl" is requested; (opt-in only)
@@ -476,14 +477,14 @@ def _resolve_gdn_prefill_backend(
     if not current_platform.is_cuda():
         return backend, "triton"
 
-    if envs.VLLM_BATCH_INVARIANT:
-        # Only the FLA chunks are per-request; FlashInfer is not covered.
-        if backend not in ("auto", "triton"):
-            logger.warning_once(
-                "VLLM_BATCH_INVARIANT=1 replaces the requested GDN prefill backend "
-                "'%s' with 'triton'.",
-                backend,
-            )
+    if envs.VLLM_BATCH_INVARIANT and backend not in ("auto", "triton", "flashinfer"):
+        # FLA and FlashInfer (without context parallelism) chunk each request on
+        # its own; CuteDSL is not covered.
+        logger.warning_once(
+            "VLLM_BATCH_INVARIANT=1 replaces the requested GDN prefill backend "
+            "'%s' with 'triton'.",
+            backend,
+        )
         return backend, "triton"
 
     supports_flashinfer = False
@@ -510,6 +511,8 @@ def _resolve_gdn_prefill_backend(
         and current_platform.get_cuda_runtime_major() >= 13
     ):
         # The in-tree CuteDSL kernel targets SM100/SM110 only, so it stays off here.
+        supports_flashinfer = head_v_dim == 128
+    elif current_platform.is_device_capability_family(80) and head_k_dim == 128:
         supports_flashinfer = head_v_dim == 128
 
     if backend in ["flashinfer", "auto"] and supports_flashinfer:
@@ -3003,9 +3006,11 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         plan = attn_metadata.flashinfer_checkpoint_plan
         # The CP route takes no separate write rows, and it pays off only for
         # a few long sequences: FlashInfer takes it with fewer (sequence, head)
-        # tiles than SMs on every GPU, and never with checkpoint slots.
+        # tiles than SMs on every GPU, and never with checkpoint slots. Whether
+        # it runs depends on what shares the step, so batch invariance skips it.
         use_cp = (
-            attn_metadata.num_prefill_tokens >= _FI_GDN_PREFILL_CP_MIN_TOKENS
+            not envs.VLLM_BATCH_INVARIANT
+            and attn_metadata.num_prefill_tokens >= _FI_GDN_PREFILL_CP_MIN_TOKENS
             and attn_metadata.num_prefills * v.shape[-2]
             < current_platform.num_compute_units(v.device.index)
             and (plan is None or plan.slots is None)
