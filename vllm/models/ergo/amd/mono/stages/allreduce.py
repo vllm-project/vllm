@@ -14,7 +14,13 @@ import flydsl.expr as fx
 from flydsl.expr import range_constexpr
 
 from vllm.models.ergo.amd.mono import layout as L
-from vllm.models.ergo.amd.mono.common.sync import Addr, poll_sent, put_sent, sent_word
+from vllm.models.ergo.amd.mono.common.sync import (
+    Addr,
+    poll_sent_many,
+    put_sent,
+    rearm_sent,
+    sent_word,
+)
 from vllm.models.ergo.amd.mono.ops import bf2_f32, bf16_pair, traced
 
 H = L.HIDDEN
@@ -37,17 +43,6 @@ def _word(src, s, t, col):
     return ((src * s + t) * H + col) // 2
 
 
-def _sum_words(own, s, t, col, live, tp):
-    """The TP ranks' words of (t, col) in `own`, summed in fp32 in rank order."""
-    ws = poll_sent(own, [_word(src, s, t, col) for src in range(tp)], [live] * tp)
-    acc0, acc1 = bf2_f32(ws[0])
-    for src in range_constexpr(1, tp):
-        lo, hi = bf2_f32(ws[src])
-        acc0 = acc0 + lo
-        acc1 = acc1 + hi
-    return acc0, acc1
-
-
 @traced
 def push(c, region, t, col, vs):
     """This rank's bf16 partial pair `vs` of (token t, columns col, col + 1)."""
@@ -63,24 +58,63 @@ def push(c, region, t, col, vs):
 
 
 @traced
-def reduce(c, region, t, col, live):
+def reduce_many(c, items):
     """The fp32 sum (rank order) of every rank's pair of (token t, columns
-    col, col + 1). A sentinel word has one reader: a caller whose `t` repeats
-    another thread's (a padding pass) passes `live` False and gets garbage."""
-    s, tp = c["S"], c["tp"]
-    own_cols = H // tp
-    own = c["peer"][region + "_own"]
+    col, col + 1) for every item (region, t, col, live) of this thread's
+    column pair `col` (one col), in one wait: no poll waits behind another's
+    re-arm or pushes. A sentinel word has one reader: an item whose `t`
+    repeats another thread's (a padding pass) passes `live` False and gets
+    garbage. Returns [(lo, hi)]."""
+    s, tp, rank = c["S"], c["tp"], c["rank"]
+    col = items[0][2]
+    own = {r: c["peer"][r + "_own"] for r, _, _, _ in items}
     if fx.const_expr(not two_shot(s)):
-        return _sum_words(own, s, t, col, live, tp)
-    owner = col // own_cols
-    lo, hi = fx.Float32(0.0), fx.Float32(0.0)
-    if owner == c["rank"]:
-        lo, hi = _sum_words(own, s, t, col, live, tp)
-        w = sent_word(bf16_pair(lo, hi))
-        if live:
-            for p in range_constexpr(tp):
-                if p != c["rank"]:
-                    put_sent(c["peer"][region][p], _word(owner, s, t, col), w)
+        specs = [
+            (own[r], _word(src, s, t, col), lv)
+            for r, t, _, lv in items
+            for src in range(tp)
+        ]
+        ws = poll_sent_many(specs)
+        for r, t, _, lv in items:
+            rearm_sent(own[r], [_word(src, s, t, col) for src in range(tp)], [lv] * tp)
+        return [_rank_sum(ws[i * tp : (i + 1) * tp]) for i in range(len(items))]
+    owner = col // (H // tp)
+    n = len(items)
+    out = fx.Vector.filled(2 * n, 0.0, fx.Float32)
+    if owner == rank:
+        wo = poll_sent_many(
+            [
+                (own[r], _word(src, s, t, col), lv)
+                for r, t, _, lv in items
+                for src in range(tp)
+            ]
+        )
+        sums = [_rank_sum(wo[i * tp : (i + 1) * tp]) for i in range(n)]
+        for i in range_constexpr(len(items)):
+            r, t, _, lv = items[i]
+            w = sent_word(bf16_pair(sums[i][0], sums[i][1]))
+            if lv:
+                for p in range_constexpr(tp):
+                    if p != rank:
+                        put_sent(c["peer"][r][p], _word(owner, s, t, col), w)
+        for r, t, _, lv in items:
+            rearm_sent(own[r], [_word(src, s, t, col) for src in range(tp)], [lv] * tp)
+        out = fx.Vector.from_elements([x for lh in sums for x in lh], fx.Float32)
     else:
-        lo, hi = bf2_f32(poll_sent(own, [_word(owner, s, t, col)], [live])[0])
-    return lo, hi
+        wn = poll_sent_many(
+            [(own[r], _word(owner, s, t, col), lv) for r, t, _, lv in items]
+        )
+        for r, t, _, lv in items:
+            rearm_sent(own[r], [_word(owner, s, t, col)], [lv])
+        out = fx.Vector.from_elements([x for w in wn for x in bf2_f32(w)], fx.Float32)
+    return [(out[2 * i], out[2 * i + 1]) for i in range(n)]
+
+
+def _rank_sum(ws):
+    """Words of the TP ranks summed in fp32 in rank order."""
+    acc0, acc1 = bf2_f32(ws[0])
+    for w in ws[1:]:
+        lo, hi = bf2_f32(w)
+        acc0 = acc0 + lo
+        acc1 = acc1 + hi
+    return acc0, acc1

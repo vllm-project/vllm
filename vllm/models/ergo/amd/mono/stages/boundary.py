@@ -315,6 +315,19 @@ def _rsq(c, ssq):
     return hw_rsq(ssq * fx.Float32(1.0 / H) + fx.Float32(c["eps"]))
 
 
+def _reduce_passes(c, regions, col):
+    """Every token pass's `regions` words in one `AR.reduce_many` ->
+    `[pass][region]` (lo, hi)."""
+    s, tid = c["S"], c["tid"]
+    items = []
+    for p in range(token_passes(s)):
+        tt = tid // 64 + WAVES * p
+        items += [(r, fx.min(tt, s - 1), col, tt < s) for r in regions]
+    got = AR.reduce_many(c, items)
+    n = len(regions)
+    return [got[p * n : (p + 1) * n] for p in range(token_passes(s))]
+
+
 # ---------------------------------------------------------------- after attention
 @traced
 def stage_attn_boundary(c, j):
@@ -331,11 +344,12 @@ def stage_attn_boundary(c, j):
     rc0, rc1 = _f2(a["attn_rc"], col)
     p0, p1 = bc0 * pw0, bc1 * pw1
     br = []
+    got = _reduce_passes(c, ("ar1",), col)
     for p in range_constexpr(np_):
         tt = tid // 64 + WAVES * p
         t = fx.min(tt, s - 1)
         x0, x1 = _f2(a["residual"], t * H + col)
-        lo, hi = AR.reduce(c, "ar1", t, col, tt < s)
+        lo, hi = got[p][0]
         b0, b1 = bf16_round(lo), bf16_round(hi)
         q0, q1 = rc0 * x0, rc1 * x1
         br.append((b0, b1, x0, x1))
@@ -426,12 +440,12 @@ def stage_ffn_boundary(c, j):
     rc0, rc1 = _f2(a["ffn_rc"], col)
     p0, p1 = bc0 * pw0, bc1 * pw1
     vals = []
+    got = _reduce_passes(c, ("ar2", "ar3"), col)
     for p in range_constexpr(np_):
         tt = tid // 64 + WAVES * p
         t = fx.min(tt, s - 1)
         x0, x1 = _f2(c["res1"], t * H + col)
-        s0, s1 = AR.reduce(c, "ar2", t, col, tt < s)
-        g0, g1 = AR.reduce(c, "ar3", t, col, tt < s)
+        (s0, s1), (g0, g1) = got[p]
         s0, s1, g0, g1 = bf16_round(s0), bf16_round(s1), bf16_round(g0), bf16_round(g1)
         n0, n1 = s0 * ss0, s1 * ss1
         q0, q1 = rc0 * x0, rc1 * x1

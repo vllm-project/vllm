@@ -401,6 +401,38 @@ def poll_sent(a, idxs, lives=None, rearm=True):
     return [v[e] for e in range(len(idxs))]
 
 
+def poll_sent_many(specs):
+    """`poll_sent` over (region, word, live) specs of several regions in one
+    wait, no re-arm (`rearm_sent` each region's words after use)."""
+
+    def load_all():
+        return fx.Vector.from_elements(
+            [
+                fx.Int32(
+                    bo.buffer_load(
+                        rsrc(a.value),
+                        fx.Int32(i),
+                        vec_width=1,
+                        dtype=T.i32,
+                        cache_modifier=_SCOPE_CM[a.space],
+                    )
+                )
+                for a, i, _ in specs
+            ],
+            fx.Int32,
+        )
+
+    def pending(v):
+        bad = None
+        for e in range_constexpr(len(specs)):
+            b = (v[e] == fx.Int32(SENT)) & specs[e][2]
+            bad = b if bad is None else bad | b
+        return bad
+
+    v = _spin(load_all, pending)
+    return [v[e] for e in range(len(specs))]
+
+
 def rearm_sent(a, idxs, lives=None):
     """Words `idxs` of this rank's sentinel region `a` := SENT (a dead index
     skipped), after this thread read them."""
