@@ -1038,6 +1038,15 @@ class ResponsesRequest(OpenAIBaseModel):
                     )
                 summary = decode_compaction(content, remaining_summary_bytes)
                 remaining_summary_bytes -= len(summary.encode())
+                # Replay the summary as an answer, even when it starts the history.
+                previous = processed_input[-1] if processed_input else None
+                if not isinstance(previous, dict) or previous.get("role") != "user":
+                    processed_input.append(
+                        {
+                            "role": "user",
+                            "content": "Summarize our conversation so far.",
+                        }
+                    )
                 processed_input.append(
                     {
                         "role": "assistant",
@@ -1111,15 +1120,33 @@ class ResponsesRequest(OpenAIBaseModel):
                 "Inline compaction does not support background mode.",
                 parameter="background",
             )
-        if len(self.input) == 1 and not self.previous_response_id:
+        if (
+            len(self.input) == 1
+            and not self.previous_response_id
+            and not self.previous_input_messages
+        ):
             raise VLLMValidationError(
                 "Compaction requires conversation history.", parameter="input"
             )
         self._is_compaction = True
-        self.input[-1] = {"role": "user", "content": COMPACTION_PROMPT}
+        self.input.pop()
+        previous = self.input[-1] if self.input else None
+        if isinstance(previous, dict) and previous.get("role") == "user":
+            # Strict chat templates reject consecutive user turns.
+            content = previous["content"]
+            suffix = "\n\n" + COMPACTION_PROMPT
+            self.input[-1] = {
+                **previous,
+                "content": content + suffix
+                if isinstance(content, str)
+                else [*content, {"type": "input_text", "text": suffix}],
+            }
+        else:
+            self.input.append({"role": "user", "content": COMPACTION_PROMPT})
         self.tools = []
         self.tool_choice = "none"
         self.text = None
+        self.structured_outputs = None
         self.enable_response_messages = False
         self.store = False
         return self

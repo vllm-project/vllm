@@ -33,7 +33,10 @@ async def test_inline_compaction_round_trip(client: openai.AsyncOpenAI):
         stream=True,
         store=False,
         temperature=0,
-        extra_body={"chat_template_kwargs": {"enable_thinking": False}},
+        extra_body={
+            "chat_template_kwargs": {"enable_thinking": False},
+            "structured_outputs": {"choice": ["yes", "no"]},
+        },
     )
     events = [event async for event in stream]
     assert [event.sequence_number for event in events] == list(range(len(events)))
