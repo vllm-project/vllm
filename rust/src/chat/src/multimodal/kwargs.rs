@@ -10,7 +10,7 @@ use std::sync::Arc;
 use dynamo_multimodal::engine_fields::FieldLayout;
 use dynamo_multimodal::models::muse_spark::MuseSparkAudioSpec;
 use dynamo_multimodal::processor::{
-    Geometry, MmFamilyProcessor, Modality, ProcessedItem, Tensor, TensorData,
+    MmFamilyProcessor, Modality, ProcessedItem, Tensor, TensorData,
 };
 use dynamo_multimodal::registry::ProcessorSpec;
 use dynamo_multimodal::video::VideoOptions;
@@ -19,8 +19,8 @@ use half::{bf16, f16};
 use serde_json::{Value, json};
 use vllm_engine_core_client::protocol::dtype::ModelDtype;
 use vllm_engine_core_client::protocol::multimodal::{
-    MmBatchedField, MmField, MmFieldElem, MmFlatField, MmKwargValue, MmKwargsItem, MmSharedField,
-    MmSlice, SliceSpec,
+    MmBatchedField, MmField, MmFieldElem, MmFlatField, MmKwargValue, MmKwargsItem, MmSlice,
+    SliceSpec,
 };
 use vllm_engine_core_client::protocol::tensor::WireTensor;
 
@@ -71,6 +71,8 @@ pub(super) fn dmm_spec_patch(model_type: &str) -> Value {
         // The image placeholder vLLM's Inkling renderer writes; the checkpoint config
         // leaves `image_token_id` unset.
         "inkling_mm_model" => json!({"image_token_id": 200_054}),
+        // vLLM's Step3-VL window rule: `long < 728` (the remote code has `long <= 728`).
+        "step3_vl" | "step3p7" | "step5_vl" | "step_robotics" => json!({"sizing": "vllm"}),
         _ => Value::Null,
     }
 }
@@ -109,11 +111,11 @@ pub(super) fn dmm_family(spec: &ProcessorSpec, sampling_rate: Option<u32>) -> Op
         | ProcessorSpec::KimiK3(_)
         | ProcessorSpec::DeepseekV41(_)
         | ProcessorSpec::Gemma4(_)
-        | ProcessorSpec::Llava(_) => (None, image_only),
-        ProcessorSpec::Llama4(spec) => (Some(Arc::new(llama4)), [Some(spec.image_id), None, None]),
-        ProcessorSpec::LlavaNext(_) => (Some(Arc::new(llava_next)), image_only),
-        ProcessorSpec::Phi3V(_) => (Some(Arc::new(phi3_v)), image_only),
-        ProcessorSpec::Step3Vl(_) => (Some(Arc::new(step3_vl)), image_only),
+        | ProcessorSpec::Llava(_)
+        | ProcessorSpec::LlavaNext(_)
+        | ProcessorSpec::Phi3V(_)
+        | ProcessorSpec::Step3Vl(_) => (None, image_only),
+        ProcessorSpec::Llama4(spec) => (None, [Some(spec.image_id), None, None]),
         ProcessorSpec::MuseSpark(_) => (Some(Arc::new(muse_spark)), image_only),
         ProcessorSpec::Inkling(_) => (None, image_only),
         ProcessorSpec::MuseSparkOmni(spec) => {
@@ -178,73 +180,6 @@ pub(super) fn engine_fields(processor: Arc<dyn MmFamilyProcessor>) -> ItemKwargs
         }
         Ok(kwargs.0)
     })
-}
-
-/// Llama 4 images: flat tiles and the tile grid, rows by columns.
-fn llama4(batch: &mut Batch, index: usize) -> Result<MmKwargsItem> {
-    let item = &mut batch.items[index];
-    let Some(Geometry::Grid([_, rows_, cols])) = item.geometry else {
-        return Err(multimodal!("llama4 item has no tile grid"));
-    };
-    Ok(Kwargs::default()
-        .batched(
-            "aspect_ratios",
-            false,
-            ints(vec![rows_.into(), cols.into()])?,
-        )
-        .batched("patches_per_image", false, scalar(rows(&item.feature)))
-        .flat(
-            "pixel_values",
-            false,
-            float(&mut item.feature, batch.dtype)?,
-        )
-        .0)
-}
-
-/// LLaVA-NeXT images: the HF processor pads each image's tiles to the
-/// batch's most (`do_pad`), and the model drops the padding by `image_sizes`.
-fn llava_next(batch: &mut Batch, index: usize) -> Result<MmKwargsItem> {
-    let tiles = batch.items.iter().map(|item| rows(&item.feature)).max().unwrap_or(0);
-    let item = &mut batch.items[index];
-    Ok(Kwargs::default()
-        .batched(
-            "image_sizes",
-            false,
-            unbatch(int(aux(item, "image_sizes")?)?),
-        )
-        .batched(
-            "pixel_values",
-            false,
-            pad_rows(float(&mut item.feature, batch.dtype)?, tiles),
-        )
-        .0)
-}
-
-/// Phi-3-Vision images: `num_img_tokens` lists every image of the batch.
-fn phi3_v(batch: &mut Batch, index: usize) -> Result<MmKwargsItem> {
-    let counts = (batch.items.iter())
-        .map(|item| MmKwargValue::Int(item.feature_token_count as i64))
-        .collect();
-    let batch_size = batch.items.len();
-    let item = &mut batch.items[index];
-    Ok(Kwargs::default()
-        .batched(
-            "image_sizes",
-            false,
-            unbatch(int(aux(item, "image_sizes")?)?),
-        )
-        .shared(
-            "num_img_tokens",
-            false,
-            batch_size,
-            MmKwargValue::List(counts),
-        )
-        .batched(
-            "pixel_values",
-            false,
-            float(&mut item.feature, batch.dtype)?,
-        )
-        .0)
 }
 
 /// Muse Spark: each item's pixels or samples flattened, with their counts.
@@ -397,21 +332,6 @@ impl Kwargs {
         });
         self.insert(key, MmKwargValue::Tensor(tensor), field)
     }
-
-    /// A value every item of a batch of `batch_size` shares.
-    pub fn shared(
-        self,
-        key: &str,
-        keep_on_cpu: bool,
-        batch_size: usize,
-        value: MmKwargValue,
-    ) -> Self {
-        let field = MmField::Shared(MmSharedField {
-            batch_size,
-            keep_on_cpu,
-        });
-        self.insert(key, value, field)
-    }
 }
 
 pub(crate) fn aux<'a>(item: &'a mut ProcessedItem, name: &str) -> Result<&'a mut Tensor> {
@@ -474,22 +394,6 @@ pub(crate) fn unbatch(mut tensor: WireTensor) -> WireTensor {
         tensor.shape.remove(0);
     }
     tensor
-}
-
-/// Zero-pad the first axis to `len`.
-fn pad_rows(tensor: WireTensor, len: usize) -> WireTensor {
-    let Some(&rows) = tensor.shape.first() else {
-        return tensor;
-    };
-    if rows >= len {
-        return tensor;
-    }
-    let bytes = tensor.data.as_raw_view().expect("an inline tensor");
-    let mut padded = bytes.to_vec();
-    padded.resize(bytes.len() / rows * len, 0);
-    let mut shape = tensor.shape.clone();
-    shape[0] = len;
-    WireTensor::from_raw(tensor.dtype, shape, padded)
 }
 
 #[cfg(test)]
