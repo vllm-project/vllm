@@ -9251,7 +9251,7 @@ class TestMTPOffload:
     [(True, True), (False, False), (None, False)],
 )
 @pytest.mark.cpu_test
-def test_supports_divergent_local_hybrid_hits_gates_on_align_mamba(
+def test_supports_divergent_local_hybrid_hits_gates_on_mamba_prefix_caching(
     mamba_prefix_caching, expected
 ):
     """The flag turns on only when an offloaded group holds prefix-cached
@@ -9287,7 +9287,9 @@ def test_supports_divergent_local_hybrid_hits_gates_on_align_mamba(
             )
         )
     caches = KVCacheConfig(num_blocks=64, kv_cache_tensors=[], kv_cache_groups=groups)
-    connector = OffloadingConnector(config, KVConnectorRole.SCHEDULER, caches)
+    connector = OffloadingConnector(
+        config, KVConnectorRole.SCHEDULER, as_single_stage(caches)
+    )
     assert connector.supports_divergent_local_hybrid_hits is expected
 
 

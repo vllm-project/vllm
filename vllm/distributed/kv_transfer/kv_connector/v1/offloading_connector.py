@@ -76,8 +76,8 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
         return self.connector_scheduler
 
     @cached_property
-    def _offloads_align_mamba(self) -> bool:
-        """Whether an offloaded group holds align-mode Mamba state.
+    def _offloads_mamba_prefix_caching(self) -> bool:
+        """Whether an offloaded group holds prefix-cached Mamba state.
 
         Such a group's boundary states reach the tier via the aligned
         boundary store jobs, so a load can restore the recurrent state at
@@ -113,7 +113,7 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
         # allocated slot at cdiv(boundary, block) - 1. Without tier backing
         # the lookup returns 0 and the scheduler reconciles to the boundary
         # every group agrees on.
-        return self._offloads_align_mamba
+        return self._offloads_mamba_prefix_caching
 
     def __init__(
         self,
