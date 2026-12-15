@@ -2,9 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """The `peer_ipc` weight mover: copy storages between GPUs on one host."""
 
-from collections.abc import Callable, Mapping, Sequence
-from contextlib import nullcontext
-from typing import TYPE_CHECKING, Any
+from collections.abc import Mapping
+from typing import TYPE_CHECKING
 
 import torch
 
@@ -21,6 +20,7 @@ class PeerIpcMover(WeightMover):
     """Copy storages through node-local weight-sharing handles."""
 
     name = PEER_IPC_BACKEND
+    supports_async = False
 
     def __init__(
         self,
@@ -48,10 +48,12 @@ class PeerIpcMover(WeightMover):
             "source_gpu_uuid": gpu_uuid,
         }
 
-    @staticmethod
-    def _resolve_source(
-        storages: list[Mapping], seed: Mapping
-    ) -> tuple[int, list[Any]]:
+    def copy_into(
+        self,
+        storages: list[Mapping],
+        seed: Mapping,
+        buffers: list[torch.Tensor],
+    ) -> None:
         source_index = seed["source_device_index"]
         source_gpu_uuid = seed.get("source_gpu_uuid")
         if source_gpu_uuid is not None:
@@ -71,52 +73,11 @@ class PeerIpcMover(WeightMover):
         entries = seed["storages"]
         if len(entries) != len(storages):
             raise RuntimeError("Source daemon omitted manifest storages")
-        return source_index, entries
-
-    def start_copy_into(
-        self,
-        storages: list[Mapping],
-        seed: Mapping,
-        buffers: list[torch.Tensor],
-        indices: Sequence[int],
-    ) -> Callable[[], None]:
-        source_index, entries = self._resolve_source(storages, seed)
-        sources = rebuild_entries([entries[i] for i in indices], source_index)
-        dests = [buffers[i] for i in indices]
-        gpu_device = next((buf.device for buf in dests if buf.is_cuda), None)
-        stream = (
-            torch.cuda.Stream(device=gpu_device) if gpu_device is not None else None
-        )
+        sources = []
         try:
-            with torch.cuda.stream(stream) if stream is not None else nullcontext():
-                for source, buf in zip(sources, dests, strict=True):
-                    source_bytes = record_bytes(source, buf.nbytes)
-                    buf.copy_(source_bytes, non_blocking=True)
-                    if stream is not None and buf.is_cuda:
-                        buf.record_stream(stream)
-        except BaseException:
-            if stream is not None:
-                stream.synchronize()
-            sources.clear()
-            dests.clear()
-            raise
-
-        def _wait() -> None:
-            try:
-                if stream is not None:
-                    stream.synchronize()
-            finally:
-                sources.clear()
-                dests.clear()
-
-        return _wait
-
-    def copy_into(
-        self,
-        storages: list[Mapping],
-        seed: Mapping,
-        buffers: list[torch.Tensor],
-        indices: Sequence[int] | None = None,
-    ) -> None:
-        selected = range(len(storages)) if indices is None else indices
-        self.start_copy_into(storages, seed, buffers, selected)()
+            sources.extend(rebuild_entries(entries, source_index))
+            for source, buffer in zip(sources, buffers, strict=True):
+                source_bytes = record_bytes(source, buffer.nbytes)
+                buffer.copy_(source_bytes, non_blocking=True)
+        finally:
+            torch.accelerator.synchronize()

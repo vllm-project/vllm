@@ -2,10 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Weight movers: copy storage bytes so views keep their sharing and footprint."""
 
-import threading
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING, Any, Literal
 
 import torch
@@ -57,19 +57,14 @@ def partition_storages(
 ) -> tuple[list[int], list[int]]:
     """Split manifest storage indices into `(sync_indices, async_indices)`."""
     storages = manifest["storages"]
-    sync_sub = ("scale", "kv_b_proj", "indexer.", "pos_embed", "position_embedding")
     sync = {
         i
         for i, s in enumerate(storages)
         if s["device"] != device.type or s["nbytes"] <= SYNC_STORAGE_MAX_BYTES
     }
-    for name, view in manifest["tensors"].items():
-        if (
-            not view["is_param"]
-            or any(k in name for k in sync_sub)
-            or any(p in ("gate", "router") for p in name.split("."))
-        ):
-            sync.add(view["storage"])
+    sync.update(
+        view["storage"] for view in manifest["tensors"].values() if not view["is_param"]
+    )
     return (
         [i for i in range(len(storages)) if i in sync],
         [i for i in range(len(storages)) if i not in sync],
@@ -80,6 +75,7 @@ class WeightMover(ABC):
     """One mover that copies weight storages from a source daemon."""
 
     name: SeedBackend
+    supports_async: bool = True
 
     @abstractmethod
     def prepare_seed(self, storages: list["StorageRecord"]) -> dict[str, Any]:
@@ -91,38 +87,14 @@ class WeightMover(ABC):
         storages: list[Mapping[str, Any]],
         seed: Mapping[str, Any],
         buffers: list[torch.Tensor],
-        indices: Sequence[int] | None = None,
     ) -> None:
-        """Copy source storage bytes into `buffers` (all, or only `indices`)."""
+        """Copy source storage bytes into `buffers`."""
 
-    def start_copy_into(
-        self,
-        storages: list[Mapping[str, Any]],
-        seed: Mapping[str, Any],
-        buffers: list[torch.Tensor],
-        indices: Sequence[int],
-    ) -> Callable[[], None]:
-        """Start copying `indices` asynchronously and return `wait()`."""
-        error: BaseException | None = None
-
-        def _worker() -> None:
-            nonlocal error
-            try:
-                self.copy_into(storages, seed, buffers, indices=indices)
-            except BaseException as exc:
-                error = exc
-
-        thread = threading.Thread(
-            target=_worker, name=f"vllm-{self.name}-async-load", daemon=True
-        )
-        thread.start()
-
-        def _wait() -> None:
-            thread.join()
-            if error is not None:
-                raise error
-
-        return _wait
+    def slice_seed(
+        self, seed: Mapping[str, Any], indices: Sequence[int]
+    ) -> dict[str, Any]:
+        """Return a seed restricted to the selected storage `indices`."""
+        raise NotImplementedError
 
     def start_fill(
         self,
@@ -130,24 +102,46 @@ class WeightMover(ABC):
         seed: Mapping[str, Any],
         device: torch.device,
     ) -> tuple[dict[str, torch.Tensor], Callable[[], None]]:
-        """Copy storages, overlapping large GPU weight transfers."""
+        """Copy storages, overlapping large GPU weight transfers when supported."""
         started = time.perf_counter()
         storages = manifest["storages"]
         buffers = [allocate_storage(storage, device) for storage in storages]
         sync_idx, async_idx = partition_storages(manifest, device)
-        if sync_idx:
-            self.copy_into(storages, seed, buffers, indices=sync_idx)
-        tensors = rebuild_tensors(manifest, buffers)
-        wait_copy: Callable[[], None] | None = None
-        if async_idx:
+        executor: ThreadPoolExecutor | None = None
+        future = None
+        if not self.supports_async or not async_idx:
+            self.copy_into(storages, seed, buffers)
+            tensors = rebuild_tensors(manifest, buffers)
+        else:
+            if sync_idx:
+                self.copy_into(
+                    [storages[i] for i in sync_idx],
+                    self.slice_seed(seed, sync_idx),
+                    [buffers[i] for i in sync_idx],
+                )
+            tensors = rebuild_tensors(manifest, buffers)
             for i in async_idx:
                 buffers[i].zero_()
             torch.accelerator.synchronize()
-            wait_copy = self.start_copy_into(storages, seed, buffers, async_idx)
+            async_seed = self.slice_seed(seed, async_idx)
+            executor = ThreadPoolExecutor(
+                max_workers=1,
+                thread_name_prefix=f"vllm-{self.name}-async-load",
+            )
+            future = executor.submit(
+                self.copy_into,
+                [storages[i] for i in async_idx],
+                async_seed,
+                [buffers[i] for i in async_idx],
+            )
 
         def _wait() -> None:
-            if wait_copy is not None:
-                wait_copy()
+            if future is not None:
+                assert executor is not None
+                try:
+                    future.result()
+                finally:
+                    executor.shutdown(wait=True)
                 torch.accelerator.synchronize()
             elapsed = time.perf_counter() - started
             total_gib = manifest_nbytes(manifest) / 1024**3
