@@ -75,17 +75,12 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
         return None
 
     def load(self, request: RequestInfo, num_tokens: int, blocks: GPUBlocks) -> None:
-        # Where each group's blocks start in the request, per KV cache group;
-        # the worker lines up its DCP slice with the remote's from it.
-        first_blocks = [0] * len(self.kv_cache_config.kv_cache_groups)
-        for group in blocks:
-            first_blocks[group.group_id] = group.first_block
         # No blocks: a full local prefix hit, or a request that finished
         # first. The worker then only notifies the remote to free its blocks.
         self._reqs_need_recv[request.request_id] = (
             request,
             tuple(group.block_ids for group in blocks),
-            tuple(first_blocks),
+            tuple(group.first_block for group in blocks),
             # Parked in WAITING_FOR_REMOTE_KVS only when there is
             # something to pull; a full local hit stays RUNNING.
             num_tokens > 0,
@@ -121,6 +116,7 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
                 do_remote_prefill=is_p_node,
                 do_remote_decode=not is_p_node,
                 remote_block_ids=block_ids,
+                remote_first_blocks=tuple(group.first_block for group in blocks),
                 remote_engine_id=self.engine_id,
                 remote_request_id=request.request_id,
                 remote_host=self.side_channel_host,

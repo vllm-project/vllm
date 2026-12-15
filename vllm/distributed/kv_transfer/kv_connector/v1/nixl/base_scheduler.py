@@ -414,7 +414,7 @@ class NixlBaseConnectorScheduler(KVHandoffConnector):
         for req_id, (
             req,
             block_ids,
-            cached,
+            first_blocks,
             awaiting_kvs,
         ) in self._reqs_need_recv.items():
             assert req.kv_transfer_params is not None
@@ -422,7 +422,7 @@ class NixlBaseConnectorScheduler(KVHandoffConnector):
                 request_id=req_id,
                 local_block_ids=block_ids,
                 kv_transfer_params=req.kv_transfer_params,
-                local_num_computed_blocks=cached,
+                local_first_blocks=first_blocks,
                 awaiting_kvs=awaiting_kvs,
             )
 

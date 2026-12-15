@@ -188,7 +188,7 @@ def test_region_pull_ignores_allocation_padding(
     metadata.add_new_req_to_recv(
         request_id="request",
         local_block_ids=local,
-        local_num_computed_blocks=(0, cached, 0),
+        local_first_blocks=(cached, 0),
         awaiting_kvs=True,
         kv_transfer_params={
             "remote_engine_id": "P",
@@ -278,7 +278,7 @@ def test_dcp_region_pull(region_pull_worker, num_pages, region_groups):
         local,
         local,
         tp_size=8,
-        local_num_computed_blocks=(0, 1, 2),
+        local_first_blocks=(1, 2),
         remote=RemoteMeta(
             [[10, 11, 12]],
             "localhost",
@@ -377,7 +377,7 @@ def test_dcp_pull_reads_replicated_draft_group_from_one_rank(
         local,
         local,
         tp_size=4,
-        local_num_computed_blocks=(0, 0),
+        local_first_blocks=(0, 0),
         remote=RemoteMeta([[10, 11], remote_draft], "localhost", 1, "P", "P-req"),
     )
     if short_remote_draft:
@@ -400,6 +400,65 @@ def test_dcp_pull_reads_replicated_draft_group_from_one_rank(
         if rank == tp_rank:
             expected += [(100 + 45 + i, 100 + 21 + i) for i in range(3)]
         assert reads[rank] == expected
+
+
+@pytest.mark.cpu_test
+def test_dcp_pull_pairs_sliding_window_blocks_by_request_position(
+    region_pull_worker,
+):
+    """P sends the blocks a sliding window reaches and D loads its own, both
+    past blocks the window skips: under DCP, each pairs with the other's
+    block at the same position in the request."""
+    from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+    from vllm.v1.core.kv_cache_utils import KVCacheBlock
+    from vllm.v1.core.sched.output import SchedulerOutput
+    from vllm.v1.request import RequestStatus
+
+    # 225 tokens: 8 full-attention blocks of 32 tokens under DCP 2, and 15
+    # sliding-window blocks of 16, of which a 128-token window reaches the
+    # last 9 (positions 6 to 14).
+    num_tokens = 225
+    prefill = make_nixl_scheduler(swa_enabled=True, is_hma_required=True)
+    prefill.engine_id, prefill.side_channel_port = "P", 1
+    request = create_request(num_tokens=num_tokens, do_remote_decode=True)
+    request.num_computed_tokens = num_tokens
+    request.status = RequestStatus.FINISHED_LENGTH_CAPPED
+    _, params = prefill.request_finished(
+        request, (list(range(10, 18)), list(range(70, 85)))
+    )
+
+    decode = make_nixl_scheduler(swa_enabled=True, is_hma_required=True)
+    request = create_request(num_tokens=num_tokens, do_remote_prefill=True)
+    request.kv_transfer_params = params
+    decode.on_new_request(request)
+    blocks = KVCacheBlocks(
+        (
+            [KVCacheBlock(i) for i in range(30, 38)],
+            [KVCacheBlock(0, is_null=True)] * 6
+            + [KVCacheBlock(i) for i in range(50, 59)],
+        )
+    )
+    decode.update_state_after_alloc(request, blocks, num_external_tokens=num_tokens)
+    meta = decode.build_connector_meta(SchedulerOutput.make_empty())
+
+    worker = region_pull_worker
+    worker.kv_cache_config = decode.kv_cache_config
+    worker.dcp_size, worker.dcp_rank = 2, 0
+    remote = worker.transfer_topo.get_engine_info.return_value
+    remote.remote_tp_size = remote.remote_dcp_size = 2
+    remote.remote_physical_blocks_per_logical = 1
+    worker._remote_physical_blocks_per_group = {"P": [1, 1]}
+    worker.remote_group_ids = {"P": [0, 1]}
+    remote_stage(worker, "P").pairs = region_pairs_by_index(2, groups=[0, 1])
+    _whole_block_descs(worker)
+    worker._read_blocks_for_req(
+        request.request_id, meta.reqs_to_recv[request.request_id]
+    )
+
+    read = worker._read_blocks_mixed.call_args.kwargs
+    assert list(zip(read["local_block_descs_ids"], read["remote_block_descs_ids"])) == [
+        (30 + i, 10 + i) for i in range(8)
+    ] + [(100 + 50 + i, 100 + 76 + i) for i in range(9)]
 
 
 @pytest.mark.cpu_test
@@ -452,7 +511,7 @@ def test_update_state_after_alloc_tracks_cached_blocks_per_group():
     """Hybrid SWA+FA requests can have different prefix-cache-hit counts per
     KV cache group. Each group's count must be tracked independently rather
     than collapsed to a single scalar, or DCP read-phase alignment
-    (local_num_computed_blocks) would misalign one of the groups."""
+    (local_first_blocks) would misalign one of the groups."""
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks
     from vllm.v1.core.kv_cache_utils import KVCacheBlock
 
@@ -477,11 +536,11 @@ def test_update_state_after_alloc_tracks_cached_blocks_per_group():
     scheduler.on_new_request(request)
     scheduler.update_state_after_alloc(request, blocks, num_external_tokens=2)
 
-    _, local_block_ids, local_num_computed_blocks, awaiting_kvs = (
-        scheduler._reqs_need_recv[request.request_id]
-    )
+    _, local_block_ids, local_first_blocks, awaiting_kvs = scheduler._reqs_need_recv[
+        request.request_id
+    ]
     assert local_block_ids == ([2], [11, 12])
-    assert local_num_computed_blocks == (2, 1)
+    assert local_first_blocks == (2, 1)
     # There are external tokens to pull, so the scheduler parks the request and
     # is waiting to see it in finished_recving.
     assert awaiting_kvs is True
@@ -562,7 +621,7 @@ def test_pair_blocks_matches_global_dcp_positions(
         local_ids,
         0,
         remote_ids,
-        num_computed_blocks=local_num_computed_blocks,
+        first_blocks=(local_num_computed_blocks, 0),
     )
 
     assert actual_local == expected_local
