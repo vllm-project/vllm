@@ -25,16 +25,14 @@ the mono decode kernel's) and the rows its entry accepts; anything else runs
 the stock path. `amd_kernels` imports are lazy.
 """
 
-import os
 from typing import Any
 
 import torch
 
-from vllm.logger import init_logger
 from vllm.model_executor.amd_kernels_routes import AmdKernelsRoutes, covered
 from vllm.triton_utils import tl, triton
 
-logger = init_logger(__name__)
+from ..akr_glue import MONO_ROWS, prepared
 
 ROUTES = AmdKernelsRoutes(
     "ergo_moe",
@@ -43,9 +41,8 @@ ROUTES = AmdKernelsRoutes(
 )
 
 # Decode steps of fewer than this many rows are left to the mono decode kernel
-# (VLLM_ERGO_AKR_MONO_ROWS, default 0: mono is not on main yet, so these
-# routes serve every decode size).
-MIN_ROWS = int(os.environ.get("VLLM_ERGO_AKR_MONO_ROWS", "0")) + 1
+# (`akr_glue.MONO_ROWS`, default 0: these routes serve every decode size).
+MIN_ROWS = MONO_ROWS + 1
 # Largest step of `moe_router`: above it the experts re-sort the routing launch's
 # rows, and at 2048 rows the stock gate + router are faster.
 ROUTER_MAX_ROWS = 288
@@ -210,15 +207,7 @@ def ffn_packed_weights() -> str:
 
     cfg = get_current_vllm_config_or_none()
     akr = None if cfg is None else cfg.kernel_config.amd_kernels
-    return getattr(akr, "ergo_ffn_packed_weights", "off")
-
-
-def _prepared(route: str, handle: Any) -> Any:
-    """A `prepare_<op>` result: the handle, or None after logging the reason."""
-    if isinstance(handle, str):
-        logger.info_once("amd_kernels %s: stock path (%s)", route, handle)
-        return None
-    return handle
+    return "off" if akr is None else akr.ergo_ffn_packed_weights
 
 
 _relu2_mlp_workspaces: dict[tuple, Any] = {}
@@ -364,7 +353,7 @@ class AkrExperts:
         assert offset is not None
         routing = None
         if ROUTES.on("moe_router"):
-            routing = _prepared(
+            routing = prepared(
                 "moe_router",
                 prepare_expert_routing(
                     moe.gate.weight.data,

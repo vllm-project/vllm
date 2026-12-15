@@ -44,10 +44,11 @@ ROUTES = AmdKernelsRoutes(
     ),
 )
 
-# Decode steps of at most this many rows are left to the mono decode kernel
-# (VLLM_ERGO_AKR_MONO_ROWS, default 0: mono is not on main yet, so these
-# routes serve every decode size).
-MIN_ROWS = int(os.environ.get("VLLM_ERGO_AKR_MONO_ROWS", "0"))
+# Target-model steps of at most this many rows are left to the mono decode
+# kernel (VLLM_ERGO_AKR_MONO_ROWS, default 0: every route serves every size).
+# Read here only; `akr_attention` and `ops.moe` take it from this module.
+MONO_ROWS = int(os.environ.get("VLLM_ERGO_AKR_MONO_ROWS", "0"))
+MIN_ROWS = MONO_ROWS
 # The largest step the boundary routes serve: the fused kernel takes up to
 # 32768 rows; its measured row tables (the entry's blockers) end at 16384.
 MAX_ROWS = 16384
@@ -83,7 +84,7 @@ def replicated_vocab_table_enabled() -> bool:
 
     cfg = get_current_vllm_config_or_none()
     akr = None if cfg is None else cfg.kernel_config.amd_kernels
-    return bool(getattr(akr, "ergo_replicated_vocab_table", False))
+    return akr is not None and akr.ergo_replicated_vocab_table
 
 
 # The `amd_kernels` entries each Ergo route calls, to tell an `amd_kernels` that

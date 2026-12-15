@@ -882,8 +882,11 @@ def _sharded_reason(spec, model, verify_sampler: bool = True) -> str | None:
         return "draft watermarking"
     if spec.acceptance_estimator is not None:
         return "the acceptance estimator"
-    if verify_sampler and spec.max_num_reqs > 64:
-        return f"max_num_seqs {spec.max_num_reqs} (> 64, the verify sampler's limit)"
+    if verify_sampler and spec.max_num_reqs > VERIFY_MAX_REQS:
+        return (
+            f"max_num_seqs {spec.max_num_reqs} "
+            f"(> {VERIFY_MAX_REQS}, the verify sampler's limit)"
+        )
     if spec.shared_head_dtype is not None:
         return "a draft dtype other than the shared head's"
     return None
@@ -994,7 +997,7 @@ def warm_up_drafter(spec) -> None:
 def draft_attention_forward(
     query: torch.Tensor, output: torch.Tensor, layer_name: str
 ) -> None:
-    """Body of the `ergo_akr_draft_attention` op: the draft-block kernel on the
+    """Body of the `akr_draft_attention` op: the draft-block kernel on the
     layer's TRITON_ATTN metadata, or the stock attention where it declines."""
     from vllm.model_executor.layers.attention.attention import get_attention_context
 

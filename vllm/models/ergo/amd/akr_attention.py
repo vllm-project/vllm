@@ -21,7 +21,6 @@ share one weight layout (`pack_weight`); see
 """
 
 import inspect
-import os
 from typing import TYPE_CHECKING
 
 import torch
@@ -31,6 +30,8 @@ from vllm.distributed import tensor_model_parallel_all_reduce
 from vllm.logger import init_logger
 from vllm.model_executor.amd_kernels_routes import AmdKernelsRoutes, covered
 from vllm.model_executor.layers.attention.attention import get_attention_context
+
+from .akr_glue import MONO_ROWS
 
 if TYPE_CHECKING:
     from .attention import ErgoAttention
@@ -49,9 +50,8 @@ ROUTES = AmdKernelsRoutes(
 )
 
 # Decode steps of at most this many rows are left to the mono decode kernel
-# (VLLM_ERGO_AKR_MONO_ROWS, default 0: mono is not on main yet, so these routes
-# serve every decode size).
-MONO_MAX_ROWS = int(os.environ.get("VLLM_ERGO_AKR_MONO_ROWS", "0"))
+# (`akr_glue.MONO_ROWS`, default 0: these routes serve every decode size).
+MONO_MAX_ROWS = MONO_ROWS
 QKV_MAX_ROWS = 512
 # Largest row count the skinny wo table was measured at.
 WO_MAX_ROWS = 288
