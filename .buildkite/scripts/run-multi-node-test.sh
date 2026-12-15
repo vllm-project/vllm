@@ -44,8 +44,14 @@ RUN_DIR=$(mktemp -d)
 NETWORK_NAME="docker-net-${RUN_DIR##*/}"
 OWNER_PID="$$"
 OWNER_LABEL="vllm.multi_node.owner_pid"
+OWNER_NS_LABEL="vllm.multi_node.owner_pid_ns"
 NETWORK_LABEL="vllm.multi_node.network"
 SUBNET="192.168.10.0/24"
+if [ -L /proc/self/ns/pid ]; then
+    OWNER_PID_NS=$(readlink /proc/self/ns/pid)
+else
+    OWNER_PID_NS="host:$(hostname)"
+fi
 
 owner_is_confirmed_dead() {
     local pid=$1
@@ -84,43 +90,39 @@ cleanup_stale_network() {
             echo "$net has malformed owner label '$owner_pid'; refusing to remove it." >&2
             return 1
         fi
+        local owner_ns
+        owner_ns=$(docker network inspect --format "{{with .Labels}}{{index . \"$OWNER_NS_LABEL\"}}{{end}}" "$net") || return 1
+        if [ "$owner_ns" != "$OWNER_PID_NS" ]; then
+            echo "$net belongs to a different PID namespace ('$owner_ns' != '$OWNER_PID_NS'); refusing to remove it." >&2
+            return 1
+        fi
         if ! owner_is_confirmed_dead "$owner_pid"; then
             echo "$net belongs to active or unverifiable run pid $owner_pid; refusing to remove it." >&2
             return 1
         fi
     fi
 
-    local container_count
-    container_count=$(docker network inspect --format '{{len .Containers}}' "$net") || return 1
-    if [[ ! "$container_count" =~ ^[0-9]+$ ]]; then
-        echo "Unexpected container count '$container_count' for network $net; refusing to remove it." >&2
-        return 1
-    fi
-
-    if [ "$container_count" != 0 ]; then
+    local container_ids
+    container_ids=$(docker network inspect --format '{{range $id, $_ := .Containers}}{{println $id}}{{end}}' "$net") || return 1
+    local verified_cids=()
+    local cid
+    while IFS= read -r cid; do
+        [ -n "$cid" ] || continue
         if [ "$has_owner_label" -eq 0 ]; then
             echo "$net still has attached containers and no owner label; refusing to remove it." >&2
             return 1
         fi
-
-        local container_ids
-        container_ids=$(docker network inspect --format '{{range $id, $_ := .Containers}}{{println $id}}{{end}}' "$net") || return 1
-        local verified_cids=()
-        local cid
-        while IFS= read -r cid; do
-            [ -n "$cid" ] || continue
-            local container_owner
-            container_owner=$(docker inspect --format "{{with .Config.Labels}}{{index . \"$OWNER_LABEL\"}}:{{index . \"$NETWORK_LABEL\"}}{{end}}" "$cid") || return 1
-            if [ "$container_owner" != "${owner_pid}:${net}" ]; then
-                echo "Container $cid on $net does not match dead owner ${owner_pid}:${net} (got '$container_owner'); refusing to remove it." >&2
-                return 1
-            fi
-            verified_cids+=("$cid")
-        done <<< "$container_ids"
-
-        if [ "${#verified_cids[@]}" -gt 0 ]; then
-            docker rm -f "${verified_cids[@]}" || return 1
+        local container_owner
+        container_owner=$(docker inspect --format "{{with .Config.Labels}}{{index . \"$OWNER_LABEL\"}}:{{index . \"$NETWORK_LABEL\"}}{{end}}" "$cid") || return 1
+        if [ "$container_owner" != "${owner_pid}:${net}" ]; then
+            echo "Container $cid on $net does not match dead owner ${owner_pid}:${net} (got '$container_owner'); refusing to remove it." >&2
+            return 1
         fi
+        verified_cids+=("$cid")
+    done <<< "$container_ids"
+
+    if [ "${#verified_cids[@]}" -gt 0 ]; then
+        docker rm -f "${verified_cids[@]}" || return 1
     fi
 
     docker network rm "$net"
@@ -131,15 +133,14 @@ start_network() {
     existing_networks=$(docker network ls --format '{{.Name}}') || return 1
     local net
     while IFS= read -r net; do
-        case "$net" in
-            docker-net|docker-net-tmp.??????????)
-                cleanup_stale_network "$net" || return 1
-                ;;
-        esac
+        if [[ "$net" == "docker-net" || "$net" =~ ^docker-net-tmp\.[A-Za-z0-9]{10}$ ]]; then
+            cleanup_stale_network "$net" || return 1
+        fi
     done <<< "$existing_networks"
 
     docker network create --subnet="$SUBNET" \
         --label "${OWNER_LABEL}=${OWNER_PID}" \
+        --label "${OWNER_NS_LABEL}=${OWNER_PID_NS}" \
         "$NETWORK_NAME"
     NETWORK_CREATED=1
 }
