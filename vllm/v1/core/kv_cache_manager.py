@@ -666,7 +666,7 @@ class KVCacheManager:
         # Blocks taken by the hook could evict this request's untouched hits.
         if deficit > 0 and (
             self.reclaim_blocks is None
-            or any(new_computed_block_list)
+            or any(not b.is_null for blocks in new_computed_block_list for b in blocks)
             or not self.reclaim_blocks(
                 request.request_id,
                 deficit,

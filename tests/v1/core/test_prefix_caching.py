@@ -5561,11 +5561,15 @@ def test_dflash_drafter_hit_needs_cached_drafter_kv_only_in_its_window(
     assert len(held) == num_held_blocks
 
 
-def test_dflash_external_hit_backs_only_the_drafter_blocks_a_local_hit_keeps():
+@pytest.mark.parametrize("enable_caching", [True, False])
+def test_dflash_external_hit_backs_only_the_drafter_blocks_a_local_hit_keeps(
+    enable_caching: bool,
+):
     """An external hit leaves null the drafter blocks a local hit of the same
     request would, those below (40 - 7) // 4 = 8, not only those before the
-    hit's own window (block 7). The load writes no others, so a shorter request
-    sharing the prefix finds no cached drafter block that holds no KV."""
+    hit's own window (block 7), with or without prefix caching. The load writes
+    no others, so a shorter request sharing the prefix finds no cached drafter
+    block that holds no KV."""
     block_size = 4
     kv_cache_config = KVCacheConfig(
         num_blocks=64,
@@ -5596,7 +5600,7 @@ def test_dflash_external_hit_backs_only_the_drafter_blocks_a_local_hit_keeps():
     manager = make_kv_cache_manager(
         kv_cache_config=kv_cache_config,
         max_model_len=8192,
-        enable_caching=True,
+        enable_caching=enable_caching,
         hash_block_size=block_size,
     )
 
@@ -5607,6 +5611,8 @@ def test_dflash_external_hit_backs_only_the_drafter_blocks_a_local_hit_keeps():
     assert blocks is not None
     draft_blocks = manager.coordinator.get_blocks("0")[1]
     assert [block.is_null for block in draft_blocks] == [True] * 8 + [False]
+    if not enable_caching:
+        return
 
     # The load finished: the scheduler caches the blocks it wrote.
     manager.cache_blocks(req0, 36)
