@@ -53,7 +53,7 @@ class XgrammarBackend(StructuredOutputBackend):
 
             # not self.tokenizer.vocab_size as self.tokenizer.vocab
             # collapses all decoded errors into a single token.
-            tokenizer_info = xgr.TokenizerInfo(  # type: ignore
+            tokenizer_info = xgr.TokenizerInfo(
                 encoded_vocab=self.tokenizer.vocab,
                 # NOTE: https://github.com/mlc-ai/xgrammar/blob/5e141f6ff1ca02bc31f9e512e68b61f2a8ae88e5/tests/python/test_tokenizer_info.py#L43
                 vocab_type=xgr.VocabType.RAW
@@ -67,6 +67,12 @@ class XgrammarBackend(StructuredOutputBackend):
             init_xgrammar := getattr(self.tokenizer, "init_xgrammar", None)
         ):
             tokenizer_info, _ = init_xgrammar()
+        elif callable(
+            xgrammar_tokenizer_info := getattr(
+                self.tokenizer, "xgrammar_tokenizer_info", None
+            )
+        ):
+            tokenizer_info = xgrammar_tokenizer_info(self.vocab_size)
         else:
             # tokenizer for structural tags
             # accepts some of the special tokens

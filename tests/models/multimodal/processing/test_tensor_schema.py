@@ -56,7 +56,8 @@ def _resize_data(_data: ResizedData, size_factor: float) -> ResizedData:
     # Image input
     if isinstance(_data, Image.Image):
         W, H = _data.width, _data.height
-        W, H = map(lambda x: int(x * size_factor), (W, H))
+        short = int(min(W, H) * size_factor)
+        W, H = (W * short // H, short) if W >= H else (short, H * short // W)
         return _data.resize((W, H))
     # Video input with PIL Images
     elif is_list_of(_data, Image.Image):
@@ -165,7 +166,9 @@ def initialize_dummy_model(
     cleanup_dist_env_and_memory()
 
 
-@create_new_process_for_each_test()
+# CI runs this file alone. Keep CUDA initialization in the child so cases
+# can reuse the parent's imports.
+@create_new_process_for_each_test("fork" if current_platform.is_cuda() else "spawn")
 @pytest.mark.parametrize(
     "model_id",
     skip_unavailable_models(get_model_ids_to_test(), HF_EXAMPLE_MODELS.find_hf_info),
@@ -233,11 +236,14 @@ def test_model_tensor_schema(model_id: str):
     model_cls = MULTIMODAL_REGISTRY._get_model_cls(model_config)
     assert isinstance(model_cls, type)
 
-    if (
-        model_config.hf_config.model_type == "hy_v4_flash_vl"
-        and not current_platform.is_cuda()
-    ):
-        pytest.skip("HY4 Flash is only supported on CUDA")
+    if model_config.hf_config.model_type == "hy_v4_flash_vl":
+        if current_platform.is_rocm():
+            from vllm.platforms.rocm import on_gfx950
+
+            if not on_gfx950():
+                pytest.skip("HY4 Flash on ROCm requires gfx950")
+        elif not current_platform.is_cuda():
+            pytest.skip("HY4 Flash is only supported on CUDA and ROCm")
 
     assert supports_multimodal(model_cls)
     factories = model_cls._processor_factory

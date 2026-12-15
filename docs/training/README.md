@@ -2,6 +2,12 @@
 
 vLLM is widely used as the high-throughput rollout and teacher-scoring engine for post-training workflows including RLHF, GRPO, Online DPO, and on-policy distillation.
 
+## Required: `VLLM_SERVER_DEV_MODE=1` for the HTTP Server
+
+`vllm serve` registers its RL control endpoints only when `VLLM_SERVER_DEV_MODE=1` is set. These include `/pause`, `/resume`, `/init_weight_transfer_engine`, `/start_weight_update`, `/update_weights`, `/finish_weight_update`, `/sleep`, `/wake_up`, and `/reset_prefix_cache`. Without it, these endpoints do not exist and return 404. RL training against a vLLM HTTP server therefore requires `VLLM_SERVER_DEV_MODE=1`. Using the `LLM` class in-process does not go through these endpoints and does not need it.
+
+These endpoints have no authentication, and `--api-key` does not protect them. Keep the server reachable only from the trainer and other trusted hosts on a private network. See [Minimize Exposed Endpoints](../usage/security.md#1-minimize-exposed-endpoints).
+
 ## Quick Routing Guide (Task → Doc)
 
 | What you want to do | Document | Key Flags / APIs |
@@ -12,6 +18,7 @@ vLLM is widely used as the high-throughput rollout and teacher-scoring engine fo
 | Verify that a weight update landed identically on every rank | [Weight Checker](weight_updates/weight_checker.md) | SHA-256 parameter digest check |
 | Export rollout artifacts to the trainer (MoE routing, sampling masks, teacher top-K logprobs) | [Rollout Artifacts](rollout_artifacts/README.md) | `--enable-return-routed-experts`, `prompt_logprob_token_ids` |
 | Overlap rollout generation and training (async RL / one-off pipelining) | [Async Reinforcement Learning](async_rl.md) | `pause_generation`, `resume_generation`, `weight_version` |
+| Recover crashed rollout replicas from a live peer & rebuild NCCL transfer groups | [Rollout Fault Tolerance](fault_tolerance.md) | `--load-format modelexpress`, `/update_weight_version`, `trainer_init` |
 | Integrate vLLM with Hugging Face TRL | [Transformers Reinforcement Learning (TRL)](trl.md) | `use_vllm=True`, `vllm_mode` |
 
 ## Related Features Across vLLM
@@ -19,6 +26,7 @@ vLLM is widely used as the high-throughput rollout and teacher-scoring engine fo
 These capabilities live under `docs/features/` because they also serve general inference, but are frequently used in RL and post-training setups:
 
 - **[Sleep Mode](../features/sleep_mode.md)**: Free GPU memory (weights and KV cache) between rollout and training phases in colocated RL.
+- **[Peer-to-Peer Weight Loading](../features/peer_weight_loading.md)**: Pull post-processed GPU weight shards directly from a live serving peer over RDMA/NVLink (`--load-format modelexpress`) for fast replica scaling and crash recovery.
 - **[Batch Invariance](../features/batch_invariance.md)**: Reduce train–inference numerical mismatch by making rollout outputs invariant to batching.
 - **[Online Quantization](../features/quantization/online.md)**: Quantize full-precision trainer weights on the fly during [direct](weight_updates/direct_reload.md#online-quantization) or [layerwise](weight_updates/layerwise.md#layerwise-loading-with-online-quantization) reload.
 - **[Hidden State Extraction](../features/speculative_decoding/extract_hidden_states.md)**: Export per-token hidden states via a connector for training speculative-decoding draft models (e.g., EAGLE).
