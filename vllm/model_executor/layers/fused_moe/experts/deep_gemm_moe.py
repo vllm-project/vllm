@@ -563,6 +563,9 @@ class DeepGemmExperts(mk.FusedMoEExpertsModular):
                 **gemm_kwargs,
             )
 
+        if in_place:
+            return
+
         if self._uses_post_gemm2_hook(topk_ids.size(0)):
             assert inv_perm is not None
             if apply_router_weight_on_input:
@@ -582,8 +585,6 @@ class DeepGemmExperts(mk.FusedMoEExpertsModular):
         if apply_router_weight_on_input:
             topk_weights = torch.ones_like(topk_weights)
 
-        if in_place:
-            return
         if grouped_input:
             assert expert_ids is not None
             ep_gather(
