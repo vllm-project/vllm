@@ -783,14 +783,14 @@ _CAPTURE_SIZE_FIELDS = (
 )
 
 
-def _select_capture_defaults_platform(monkeypatch, sm100):
+def _select_capture_defaults_platform(monkeypatch, major):
     from vllm.platforms.cuda import CudaPlatformBase
     from vllm.platforms.interface import DeviceCapability
 
     class CaptureDefaultsPlatform(CudaPlatformBase):
         @classmethod
         def get_device_capability(cls, device_id=0):
-            return DeviceCapability(10, 0) if sm100 else DeviceCapability(9, 0)
+            return DeviceCapability(major, 0)
 
     monkeypatch.setattr("vllm.config.vllm.current_platform", CaptureDefaultsPlatform())
 
@@ -803,7 +803,7 @@ def _resolve_capture_sizes(
 ) -> CompilationConfig:
     """Resolve the capture sizes twice: a resolved config, as
     dataclasses.replace resolves it again, must stay as it is."""
-    _select_capture_defaults_platform(monkeypatch, sm100)
+    _select_capture_defaults_platform(monkeypatch, 10 if sm100 else 8)
     compilation_config = CompilationConfig(cudagraph_mode=mode, **kwargs)
     config = _mock_config_for_cudagraph_sizes(
         max_num_seqs=1024,
@@ -838,6 +838,30 @@ def test_sm100_defaults_cover_max_num_seqs_within_the_decode_budget(monkeypatch)
     # The 8192-token decode budget stops K=15 (q=16) at 512 requests.
     assert _widest_covered_request_count(compilation_config, 16, 1024) == 512
     assert compilation_config.max_cudagraph_capture_size == 8192
+
+
+@pytest.mark.parametrize("major", [9, 12])
+def test_sm90_and_sm120_defaults_widen_prefill_graphs(monkeypatch, major):
+    """On SM90 and SM120, prefill graphs reach 2048 tokens and decode graphs keep
+    the 512-token budget: 128 requests at MTP K=3, wider ones take the prefill
+    graphs."""
+    _select_capture_defaults_platform(monkeypatch, major)
+    compilation_config = CompilationConfig(
+        cudagraph_mode=CUDAGraphMode.FULL_AND_PIECEWISE
+    )
+    config = _mock_config_for_cudagraph_sizes(
+        max_num_seqs=1024,
+        num_speculative_tokens=3,
+        max_num_batched_tokens=8192,
+        compilation_config=compilation_config,
+        method="mtp",
+    )
+    VllmConfig._set_cudagraph_sizes(config)
+
+    assert compilation_config.max_prefill_cudagraph_capture_tokens == 2048
+    assert compilation_config.max_decode_cudagraph_capture_tokens == 512
+    assert _widest_covered_request_count(compilation_config, 4, 1024) == 128
+    assert compilation_config.max_cudagraph_capture_size == 2048
 
 
 def test_full_decode_only_records_no_prefill_sizes(monkeypatch):
@@ -1074,7 +1098,7 @@ def test_adaptive_verification_sees_the_resolved_decode_sizes(
     must reject every config whose resolved decode grid is empty, at config
     time, and accept the rest. Validation runs on the resolved sizes, as in
     `VllmConfig.__post_init__`."""
-    _select_capture_defaults_platform(monkeypatch, sm100)
+    _select_capture_defaults_platform(monkeypatch, 10 if sm100 else 8)
     compilation_config = CompilationConfig(cudagraph_mode=graph_mode, **kwargs)
     config = _mock_config_for_cudagraph_sizes(
         max_num_seqs=1024,
@@ -1572,7 +1596,7 @@ def test_blackwell_cudagraph_default(monkeypatch, is_blackwell, expected_max_siz
         cudagraph_mode=CUDAGraphMode.FULL_AND_PIECEWISE,
     )
 
-    _select_capture_defaults_platform(monkeypatch, is_blackwell)
+    _select_capture_defaults_platform(monkeypatch, 10 if is_blackwell else 8)
     vllm_config._set_cudagraph_sizes()
 
     assert (
