@@ -13,19 +13,8 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 
-from vllm import envs
 from vllm.config.kv_transfer import KVCacheAccess
-from vllm.device_allocator.alloc_conf import (
-    EXPANDABLE_SEGMENTS,
-    LARGE_SEGMENT_SIZE,
-    alloc_conf_from_env,
-    can_override_large_segment_size,
-    current_alloc_conf,
-    expandable_segments_enabled,
-    restore_default_large_segment_size,
-    set_alloc_conf,
-    with_conf_flag,
-)
+from vllm.device_allocator.alloc_conf import rocm_segment_settings
 from vllm.distributed.kv_transfer import (
     ensure_kv_transfer_initialized,
     get_kv_transfer_group,
@@ -401,8 +390,8 @@ class ExtensibleKVCache:
         self.num_committed_blocks = 0
         self.commit(num_blocks)
         if (limit := self._released_torch_memory_limit) is not None:
-            self._released_torch_memory_limit = None
             self.set_torch_memory_limit(limit)
+            self._released_torch_memory_limit = None
 
     def set_torch_memory_limit(self, num_bytes: int | None) -> None:
         """Cap what torch's caching allocator reserves on this device, or lift
@@ -415,52 +404,26 @@ class ExtensibleKVCache:
         larger request fails at the cap with that memory free. An
         `expandable_segments` setting in the environment is left alone.
         """
-        self.torch_memory_limit = num_bytes
         total = torch.accelerator.get_memory_info(self.buffer.device)[1]
         fraction = 1.0 if num_bytes is None else min(num_bytes / total, 1.0)
         # torch.accelerator has no per-process memory fraction.
         if current_platform.is_xpu():
             torch.xpu.set_per_process_memory_fraction(fraction, self.buffer.device)
+        elif current_platform.is_rocm():
+            with rocm_segment_settings(
+                num_bytes is not None, self._overrode_segment_size
+            ) as overridden:
+                torch.cuda.set_per_process_memory_fraction(fraction, self.buffer.device)
+            self._overrode_segment_size = overridden
         else:
             torch.cuda.set_per_process_memory_fraction(fraction, self.buffer.device)
-        if current_platform.is_rocm():
-            self._set_expandable_segments(num_bytes is not None)
-
-    def _set_expandable_segments(self, enabled: bool) -> None:
-        restoring = not enabled and self._overrode_segment_size
-        if not restoring:
-            if EXPANDABLE_SEGMENTS in alloc_conf_from_env():
-                return
-            current = expandable_segments_enabled()
-            if current is None or current == enabled:
-                return
-
-        conf = with_conf_flag(current_alloc_conf(), EXPANDABLE_SEGMENTS, enabled)
-        if enabled:
-            size_mb = envs.VLLM_ROCM_LARGE_SEGMENT_SIZE_MB
-            if (
-                size_mb is not None
-                and torch.cuda.memory.get_allocator_backend() == "native"
-                and can_override_large_segment_size(conf)
-            ):
-                if size_mb <= 10:
-                    raise ValueError("VLLM_ROCM_LARGE_SEGMENT_SIZE_MB must exceed 10")
-                set_alloc_conf(f"{conf},{LARGE_SEGMENT_SIZE}:{size_mb}")
-                self._overrode_segment_size = True
-                return
-        else:
-            # Torch does not reuse cached expandable blocks once it is off.
-            torch.accelerator.empty_cache()
-            if restoring:
-                conf = restore_default_large_segment_size(conf)
-                self._overrode_segment_size = False
-        set_alloc_conf(conf)
+        self.torch_memory_limit = num_bytes
 
     def free(self) -> None:
         # The process may start another engine, which must not inherit the cap.
-        self._released_torch_memory_limit = None
         if self.torch_memory_limit is not None:
             self.set_torch_memory_limit(None)
+        self._released_torch_memory_limit = None
         self.buffer.free()
         self.num_committed_blocks = 0
 

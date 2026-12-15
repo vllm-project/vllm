@@ -91,19 +91,74 @@ def with_conf_flag(conf: str, key: str, enabled: bool) -> str:
     return ",".join(fields)
 
 
-def can_override_large_segment_size(conf: str) -> bool:
-    # Both split limits must be at least as large as the segment size.
+def _large_segment_size(conf: str) -> int | None:
+    from vllm import envs
+
+    value = envs.VLLM_ROCM_LARGE_SEGMENT_SIZE_MB
     protected = (LARGE_SEGMENT_SIZE, "max_split_size_mb", "max_non_split_rounding_mb")
-    return not any(key in conf for key in protected)
+    if (
+        value is None
+        or torch.cuda.memory.get_allocator_backend() != "native"
+        or any(key in conf for key in protected)
+    ):
+        return None
+    try:
+        size = int(value)
+    except ValueError:
+        raise ValueError("VLLM_ROCM_LARGE_SEGMENT_SIZE_MB must be an integer") from None
+    if size <= 10:
+        raise ValueError("VLLM_ROCM_LARGE_SEGMENT_SIZE_MB must exceed 10")
+    return size
 
 
-def restore_default_large_segment_size(conf: str) -> str:
-    # PyTorch retains the last segment size when omitted. Reset it explicitly
-    # before removing our override from the reported allocator configuration.
-    fields = [f for f in conf.split(",") if f.partition(":")[0] != LARGE_SEGMENT_SIZE]
-    restored = ",".join(fields)
-    set_alloc_conf(f"{restored},{LARGE_SEGMENT_SIZE}:20")
-    return restored
+def _write_segment_settings(conf: str, *, enabled: bool, reset_size: bool) -> None:
+    # PyTorch retains both settings when omitted. Restore their live values
+    # before restoring the original settings string.
+    explicit = conf
+    if EXPANDABLE_SEGMENTS not in conf:
+        explicit = with_conf_flag(conf, EXPANDABLE_SEGMENTS, enabled)
+    if reset_size:
+        explicit = f"{explicit},{LARGE_SEGMENT_SIZE}:20"
+    if explicit != conf:
+        set_alloc_conf(explicit)
+    set_alloc_conf(conf)
+
+
+@contextmanager
+def rocm_segment_settings(
+    enabled: bool, overridden: bool
+) -> Generator[bool, None, None]:
+    """Apply segment settings with the memory cap and roll back on failure."""
+    restoring = not enabled and overridden
+    if not restoring and (
+        EXPANDABLE_SEGMENTS in alloc_conf_from_env()
+        or expandable_segments_enabled() in (None, enabled)
+    ):
+        yield overridden
+        return
+
+    original = current_alloc_conf()
+    conf = with_conf_flag(original, EXPANDABLE_SEGMENTS, enabled)
+    size = _large_segment_size(conf) if enabled else None
+    if size is not None:
+        conf = f"{conf},{LARGE_SEGMENT_SIZE}:{size}"
+    if not enabled:
+        # Torch does not reuse cached expandable blocks once it is off.
+        torch.accelerator.empty_cache()
+    if restoring:
+        conf = ",".join(
+            field
+            for field in conf.split(",")
+            if field.partition(":")[0].strip() != LARGE_SEGMENT_SIZE
+        )
+    try:
+        _write_segment_settings(conf, enabled=enabled, reset_size=restoring)
+        yield size is not None
+    except Exception:
+        _write_segment_settings(
+            original, enabled=not enabled, reset_size=size is not None
+        )
+        raise
 
 
 def expandable_segments_enabled_from_env(

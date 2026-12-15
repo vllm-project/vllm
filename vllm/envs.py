@@ -147,7 +147,7 @@ if TYPE_CHECKING:
     VLLM_MXFP4_EMULATION_DEQUANT_AT_LOAD: bool = False
     VLLM_MXFP8_EMULATION_DEQUANT_AT_LOAD: bool = True
     VLLM_RESIDUAL_SP_MIN_TOKENS: int = 1024
-    VLLM_ROCM_LARGE_SEGMENT_SIZE_MB: int | None = None
+    VLLM_ROCM_LARGE_SEGMENT_SIZE_MB: str | None = None
     VLLM_ROCM_USE_AITER: bool = False
     VLLM_ROCM_USE_AITER_CUSTOM_AR: bool = True
     VLLM_ROCM_MUSE_MOE_REDUCE_DTYPE: str = "fp32"
@@ -1363,8 +1363,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Override PyTorch's large segment size in MiB (e.g. 64, must exceed 10)
     # only while vLLM enables expandable segments after KV cache sizing on
     # ROCm. Unset by default. Explicit PyTorch segment and split settings win.
-    "VLLM_ROCM_LARGE_SEGMENT_SIZE_MB": lambda: maybe_convert_int(
-        os.getenv("VLLM_ROCM_LARGE_SEGMENT_SIZE_MB")
+    "VLLM_ROCM_LARGE_SEGMENT_SIZE_MB": lambda: os.getenv(
+        "VLLM_ROCM_LARGE_SEGMENT_SIZE_MB"
     ),
     # Disable aiter ops unless specifically enabled.
     # Acts as a parent switch to enable the rest of the other operations.

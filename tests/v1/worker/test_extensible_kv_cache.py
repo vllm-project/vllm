@@ -9,6 +9,7 @@ import pytest
 import torch
 
 from tests.v1.core.utils import full_layer, new_kv_cache_group
+from vllm import envs
 from vllm.config import ModelConfig, VllmConfig
 from vllm.device_allocator.alloc_conf import (
     current_alloc_conf,
@@ -16,7 +17,7 @@ from vllm.device_allocator.alloc_conf import (
     set_alloc_conf,
 )
 from vllm.platforms import current_platform
-from vllm.platforms.interface import Platform
+from vllm.platforms.interface import Platform, UnspecifiedPlatform
 from vllm.utils.vmm_driver import vmm_unavailable_reason
 from vllm.v1.core.kv_cache_planning import get_kv_cache_config_from_groups
 from vllm.v1.kv_cache_interface import (
@@ -543,6 +544,82 @@ def test_capped_torch_serves_a_tensor_whose_cached_block_was_split(vmm):
     finally:
         kv_cache.free()
     assert expandable_segments_enabled() == expandable
+
+
+@requires_vmm_device
+@pytest.mark.parametrize("value", ["64", "64MiB"])
+def test_large_segment_size_ignored_on_non_rocm(vmm, monkeypatch, value):
+    """A ROCm-only option must not break env caching or affect other allocators."""
+    config, _ = _make_config(KVCacheLayout.LBNHC)
+    cache = ExtensibleKVCache(config, DEVICE, KVCacheLayout.LBNHC)
+    if current_platform.is_rocm():
+        monkeypatch.setattr(
+            extensible_kv_cache, "current_platform", UnspecifiedPlatform()
+        )
+    monkeypatch.setenv("VLLM_ROCM_LARGE_SEGMENT_SIZE_MB", value)
+    original = current_alloc_conf()
+    try:
+        envs.enable_envs_cache()
+        cache.set_torch_memory_limit(torch.accelerator.get_memory_info(DEVICE)[1])
+        assert current_alloc_conf() == original
+    finally:
+        envs.disable_envs_cache()
+        cache.free()
+
+
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm allocator policy")
+@pytest.mark.parametrize("value", ["10", "64MiB"])
+def test_invalid_large_segment_size_preserves_cap(vmm, monkeypatch, value):
+    config, _ = _make_config(KVCacheLayout.LBNHC)
+    cache = ExtensibleKVCache(config, DEVICE, KVCacheLayout.LBNHC)
+    monkeypatch.setenv("VLLM_ROCM_LARGE_SEGMENT_SIZE_MB", value)
+    fraction = torch.cuda.memory.get_per_process_memory_fraction()
+    limit = torch.accelerator.get_memory_info(DEVICE)[1] // 2
+    try:
+        with pytest.raises(ValueError, match="VLLM_ROCM_LARGE_SEGMENT_SIZE_MB"):
+            cache.set_torch_memory_limit(limit)
+        assert cache.torch_memory_limit is None
+        assert torch.cuda.memory.get_per_process_memory_fraction() == fraction
+    finally:
+        cache.free()
+
+
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm allocator policy")
+@pytest.mark.parametrize("releasing", [False, True], ids=["enable", "release"])
+def test_large_segment_size_failed_write_is_retryable(vmm, monkeypatch, releasing):
+    """Fail after PyTorch mutates its settings, including the final restore write."""
+    monkeypatch.setenv("VLLM_ROCM_LARGE_SEGMENT_SIZE_MB", "64")
+    config, _ = _make_config(KVCacheLayout.LBNHC)
+    cache = ExtensibleKVCache(config, DEVICE, KVCacheLayout.LBNHC)
+    limit = torch.accelerator.get_memory_info(DEVICE)[1] // 2
+    setter = torch._C._accelerator_setAllocatorSettings
+
+    def fail_after_write(conf):
+        setter(conf)
+        if (releasing and "large_segment_size_mb" not in conf) or (
+            not releasing and "large_segment_size_mb:64" in conf
+        ):
+            raise RuntimeError("allocator write failed")
+
+    try:
+        if releasing:
+            cache.set_torch_memory_limit(limit)
+        original = current_alloc_conf()
+        expandable = expandable_segments_enabled()
+        fraction = torch.cuda.memory.get_per_process_memory_fraction()
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                torch._C, "_accelerator_setAllocatorSettings", fail_after_write
+            )
+            with pytest.raises(RuntimeError, match="allocator write failed"):
+                cache.set_torch_memory_limit(None if releasing else limit)
+        assert current_alloc_conf() == original
+        assert expandable_segments_enabled() is expandable
+        assert torch.cuda.memory.get_per_process_memory_fraction() == fraction
+        assert cache.torch_memory_limit == (limit if releasing else None)
+    finally:
+        cache.free()
+    assert "large_segment_size_mb" not in current_alloc_conf()
 
 
 @pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm allocator policy")
