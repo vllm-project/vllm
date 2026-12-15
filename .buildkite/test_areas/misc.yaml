@@ -93,6 +93,7 @@ steps:
     - vllm/transformers_utils/
     - vllm/utils/
     - vllm/v1/
+    - examples/disaggregated/kv_load_failure_recovery_offline/
     - tests/v1/core
     - tests/v1/executor
     - tests/v1/kv_offload
