@@ -5,7 +5,7 @@ meta:
   provider: "Qwen"
   description: "Qwen4 multimodal MoE (35B with 3B active, plus 20B N-gram embeddings and 2B MTP) with a native NVFP4 KV cache, built-in MTP and a 1M-token context window"
   date_added: 2026-12-04
-  date_updated: 2026-12-14
+  date_updated: 2026-12-15
   tasks:
     - multimodal
     - text
@@ -275,6 +275,10 @@ hardware_overrides:
       - "--monokernel"
     extra_env:
       VLLM_ROCM_USE_AITER: "1"
+  mi355x:
+    extra_args:
+      - "--compilation-config"
+      - '{"max_prefill_cudagraph_capture_tokens":8192}'
 
 notes:
   - title: "BW1100 device and host memory"
