@@ -274,7 +274,7 @@ class SplitBeforeOutputQKV(PlainQKV):
         super().__init__()
         self.o_proj = nn.Linear(32, 32, bias=False)
 
-    def forward(self, x, cu_seqlens):
+    def forward(self, x, cu_seqlens):  # ty: ignore[incompatible-method-override]
         q, k, v = self.q_proj(x), self.k_proj(x), self.v_proj(x)
         lengths = (cu_seqlens[1:] - cu_seqlens[:-1]).tolist()
         return self.o_proj(torch.cat(list((q * k + v).split(lengths))))
@@ -283,7 +283,9 @@ class SplitBeforeOutputQKV(PlainQKV):
 class FixedHeadsAttention(FakeAttention):
     """VideoLLaMA3-style: q/k/v are viewed with a fixed head count, not `-1`."""
 
-    def forward(self, hidden_states, **kwargs):
+    def forward(
+        self, hidden_states, attention_mask=None, past_key_values=None, **kwargs
+    ):
         shape = (*hidden_states.shape[:-1], 4, -1)
         q = self.q_proj(hidden_states).view(shape)
         k = self.k_proj(hidden_states).view(shape)
@@ -765,7 +767,9 @@ class PackedQKVAttention(nn.Module):
 class FixedHeadsPackedAttention(PackedQKVAttention):
     """Packed q/k/v, with q viewed with a fixed head count, not `-1`."""
 
-    def forward(self, hidden_states, **kwargs):
+    def forward(
+        self, hidden_states, attention_mask=None, past_key_values=None, **kwargs
+    ):
         q, k, v = self.c_attn(hidden_states).split(
             (self.embed_dim, self.kv_dim, self.kv_dim), dim=-1
         )
