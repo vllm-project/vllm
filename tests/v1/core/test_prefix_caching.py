@@ -5561,6 +5561,61 @@ def test_dflash_drafter_hit_needs_cached_drafter_kv_only_in_its_window(
     assert len(held) == num_held_blocks
 
 
+def test_dflash_external_hit_backs_only_the_drafter_blocks_a_local_hit_keeps():
+    """An external hit leaves null the drafter blocks a local hit of the same
+    request would, those below (40 - 7) // 4 = 8, not only those before the
+    hit's own window (block 7). The load writes no others, so a shorter request
+    sharing the prefix finds no cached drafter block that holds no KV."""
+    block_size = 4
+    kv_cache_config = KVCacheConfig(
+        num_blocks=64,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            new_kv_cache_group(
+                ["layer1"],
+                AttentionSpec(
+                    block_size=block_size,
+                    num_kv_heads=1,
+                    head_size=1,
+                    dtype=torch.float32,
+                ),
+            ),
+            new_kv_cache_group(
+                ["draft"],
+                _dflash_layer(
+                    sliding_window=8,
+                    num_speculative_tokens=2,
+                    block_size=block_size,
+                    num_kv_heads=1,
+                    head_size=1,
+                    dtype=torch.float32,
+                ),
+            ),
+        ],
+    )
+    manager = make_kv_cache_manager(
+        kv_cache_config=kv_cache_config,
+        max_model_len=8192,
+        enable_caching=True,
+        hash_block_size=block_size,
+    )
+
+    req0 = make_request("0", list(range(40)), block_size, sha256)
+    blocks = manager.allocate_slots(
+        req0, 0, num_external_computed_tokens=36, delay_cache_blocks=True
+    )
+    assert blocks is not None
+    draft_blocks = manager.coordinator.get_blocks("0")[1]
+    assert [block.is_null for block in draft_blocks] == [True] * 8 + [False]
+
+    # The load finished: the scheduler caches the blocks it wrote.
+    manager.cache_blocks(req0, 36)
+    req1 = make_request("1", [*range(36), 100], block_size, sha256)
+    _, num_computed_tokens, _ = manager.get_computed_blocks(req1)
+    # A 37-token request reads drafter KV from block 7, which nobody wrote.
+    assert num_computed_tokens == 28
+
+
 def test_hybrid_cache_blocks_clamped_to_lcm():
     """HybridKVCacheCoordinator.cache_blocks() clamps to scheduler_block_size.
     Chunks past the last lcm-aligned boundary can never participate in a

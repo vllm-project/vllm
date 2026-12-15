@@ -101,6 +101,15 @@ class SingleTypeKVCacheManager(ABC):
         return 0
 
     @classmethod
+    def num_null_hit_blocks(
+        cls, config: ManagerConfig, block_size: int, num_request_tokens: int
+    ) -> int:
+        """Leading blocks that every prefix hit of a request of
+        `num_request_tokens` tokens leaves null, besides those before the
+        window of the hit itself."""
+        return 0
+
+    @classmethod
     def can_share_block_table(cls, specs: Sequence[KVCacheSpec]) -> bool:
         """Whether layers with these layouts can share one block table, given
         they already share this manager's policy, block size and DCP sharding."""
@@ -1572,6 +1581,14 @@ class DFlashSlidingWindowManager(SlidingWindowManager):
         return max(num_required_blocks - num_held_blocks, 0)
 
     @classmethod
+    def num_null_hit_blocks(
+        cls, config: ManagerConfig, block_size: int, num_request_tokens: int
+    ) -> int:
+        # Drafts read only the window before the request's last token.
+        reach = cls.sliding_window_reach(config)
+        return max(num_request_tokens - reach, 0) // block_size
+
+    @classmethod
     def find_longest_cache_hit(
         cls,
         block_hashes: BlockHashList,
@@ -1603,8 +1620,9 @@ class DFlashSlidingWindowManager(SlidingWindowManager):
         if num_request_tokens is None:
             num_request_tokens = max_length
         max_num_blocks = max_length // block_size
-        num_retained_tokens = cls.sliding_window_reach(manager_config)
-        first_block = max(num_request_tokens - num_retained_tokens, 0) // block_size
+        first_block = cls.num_null_hit_blocks(
+            manager_config, block_size, num_request_tokens
+        )
         computed_blocks: tuple[list[KVCacheBlock], ...] = tuple(
             [block_pool.null_block] * max_num_blocks for _ in kv_cache_group_ids
         )

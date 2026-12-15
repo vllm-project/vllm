@@ -568,6 +568,23 @@ class KVCacheManager:
             num_local_computed_tokens + num_external_computed_tokens,
             self.max_model_len,
         )
+        if num_external_computed_tokens > 0:
+            # Give the hit's external part the null blocks a local hit has
+            # there, so the load backs, and later caches, only blocks it writes.
+            groups = list(new_computed_block_list)
+            for group_id, manager in enumerate(self.coordinator.single_type_managers):
+                num_null_blocks = min(
+                    manager.num_null_hit_blocks(
+                        manager.manager_config, manager.block_size, request.num_tokens
+                    ),
+                    cdiv(total_computed_tokens, manager.block_size),
+                ) - len(groups[group_id])
+                if num_null_blocks > 0:
+                    groups[group_id] = [
+                        *groups[group_id],
+                        *[manager.block_pool.null_block] * num_null_blocks,
+                    ]
+            new_computed_block_list = tuple(groups)
 
         watermark_blocks = 0
         # The watermark is applied to waiting/preempted requests only, and only
