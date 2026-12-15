@@ -8,13 +8,17 @@ rank's picked experts. Every rank computes the same logits from the same x,
 so every rank routes alike."""
 
 import flydsl.expr as fx
+from flydsl._mlir.dialects import llvm
 from flydsl.expr import gpu, range_constexpr
+from flydsl.expr.typing import T
 
 from vllm.models.ergo.amd.mono import layout as L
 from vllm.models.ergo.amd.mono.base import THREADS, WAVES, block_excl_scan, row_sum
 from vllm.models.ergo.amd.mono.ops import (
+    ballot,
     butterfly,
     ld,
+    readlane,
     sigmoid,
     traced,
     uniform,
@@ -75,53 +79,102 @@ def stage_router(c, task, ops):
         gpu.barrier()
 
 
+def _cttz64(v):
+    return fx.Int32(
+        fx.Int64(
+            llvm.call_intrinsic(
+                T.i64,
+                "llvm.cttz.i64",
+                [fx.Int64(v).ir_value(), fx.Boolean(True).ir_value()],
+                [],
+                [],
+            )
+        )
+    )
+
+
+def _better(a, b):
+    """Candidate a = (score, expert, weight) ahead of b: the higher score,
+    the lower expert on a tie."""
+    return (a[0] > b[0]) | ((a[0] == b[0]) & (a[1] < b[1]))
+
+
+def _sorted4(cands):
+    """A lane's candidates best first (`_better`), a 4-input network."""
+    cs = list(cands)
+
+    def cx(i, j):
+        sw = _better(cs[j], cs[i])
+        a, b = cs[i], cs[j]
+        cs[i] = tuple(sw.select(y, x) for x, y in zip(a, b))
+        cs[j] = tuple(sw.select(x, y) for x, y in zip(a, b))
+
+    for i, j in ((0, 1), (2, 3), (0, 2), (1, 3), (1, 2)):
+        cx(i, j)
+    return cs
+
+
+@traced
+def _top8_round(lane, cs):
+    """One top-8 round on a token's lane-sorted candidates `cs`: the wave's
+    best head (one wave max; the lowest expert among tied heads only when
+    the max is tied) -> (expert, weight); the winning lane pops its head."""
+    h, he, hw = cs[0]
+    m = wave_max(h)
+    ball = ballot(h == m)
+    e = readlane(he, _cttz64(ball))
+    if (ball & (ball - 1)) != 0:
+        e = uniform(
+            butterfly((h == m).select(he, fx.Int32(E)), (32, 16, 8, 4, 2, 1), fx.min)
+        )
+    g = readlane(hw, e % 64)
+    pop = lane == e % 64
+    nxt = cs[1:] + [(fx.Float32(NEG), fx.Int32(E), fx.Float32(0.0))]
+    new = [tuple(pop.select(y, x) for x, y in zip(a, b)) for a, b in zip(cs, nxt)]
+    return e, g, new
+
+
 @traced
 def local_route(c):
-    """Every CTA routes the step's tokens itself, a wave a token: the top-8
-    of the biased scores (the higher score first, the lower expert on a tie)
-    -> LDS route (`rt["route"]`: token t's experts at 2 TOPK t, its weights
-    after them)."""
+    """Every CTA routes the step's tokens itself: the top-8 of the biased
+    scores (the higher score first, the lower expert on a tie) -> LDS route
+    (`rt["route"]`: token t's experts at 2 TOPK t, its weights after them).
+    Each lane sorts its 4 candidates once, a round is one wave max and a
+    ballot; a wave's tokens (ceil(s / WAVES)) are polled together and their
+    rounds interleaved."""
     s, lane, wave, rt = c["S"], c["lane"], c["wave"], c["rt"]
     per = E // 64
     bias = [ld(c["args"]["router_bias"], lane + 64 * i, fx.Float32) for i in range(per)]
-    for p in range_constexpr(-(-s // WAVES)):
-        t = wave + WAVES * p
-        if t < s:
-            got = c["poll"]([(c["rlog"], t * E + lane + 64 * i, 1) for i in range(per)])
-            sc, ch = [], []
-            for i in range_constexpr(per):
-                g = sigmoid(got[i][0].bitcast(fx.Float32))
-                sc.append(g)
-                ch.append(g + bias[i])
-            mine_e = fx.Int32(0)
-            mine_w = fx.Float32(0.0)
-            total = fx.Float32(0.0)
-            for j in range_constexpr(TOPK):
-                m = ch[0]
-                for i in range_constexpr(1, per):
-                    m = fx.max(m, ch[i])
-                m = wave_max(m)
-                # the lowest expert holding the max
-                cand = fx.Int32(E)
-                for i in range_constexpr(per - 1, -1, -1):
-                    cand = (ch[i] == m).select(fx.Int32(lane + 64 * i), cand)
-                e = butterfly(cand, (32, 16, 8, 4, 2, 1), fx.min)
-                g = fx.Float32(0.0)
-                for i in range_constexpr(per):
-                    hit = fx.Int32(lane + 64 * i) == e
-                    g = hit.select(sc[i], g)
-                    ch[i] = hit.select(fx.Float32(NEG), ch[i])
-                g = butterfly(g, (32, 16, 8, 4, 2, 1), fx.max)
-                total = total + g
-                sel = lane == j
-                mine_e = sel.select(e, mine_e)
-                mine_w = sel.select(g, mine_w)
-            w = mine_w / total * fx.Float32(L.ROUTED_SCALE)
-            if lane < TOPK:
-                fx.ptr_store(mine_e, rt["route"] + (t * 2 * TOPK + lane))
-                fx.ptr_store(
-                    w.bitcast(fx.Int32), rt["route"] + (t * 2 * TOPK + TOPK + lane)
-                )
+    np_ = -(-s // WAVES)
+    tts = [wave + WAVES * p for p in range(np_)]
+    ts = [fx.min(tt, s - 1) for tt in tts]
+    got = c["poll"](
+        [(c["rlog"], t * E + lane + 64 * i, 1) for t in ts for i in range(per)]
+    )
+    css = []
+    for p in range_constexpr(np_):
+        cands = []
+        for i in range_constexpr(per):
+            g = sigmoid(got[p * per + i][0].bitcast(fx.Float32))
+            cands.append((g + bias[i], fx.Int32(lane + 64 * i), g))
+        css.append(_sorted4(cands))
+    mine_e = [fx.Int32(0) for _ in range(np_)]
+    mine_w = [fx.Float32(0.0) for _ in range(np_)]
+    total = [fx.Float32(0.0) for _ in range(np_)]
+    for j in range_constexpr(TOPK):
+        for p in range_constexpr(np_):
+            e, g, css[p] = _top8_round(lane, css[p])
+            total[p] = total[p] + g
+            sel = lane == j
+            mine_e[p] = sel.select(e, mine_e[p])
+            mine_w[p] = sel.select(g, mine_w[p])
+    for p in range_constexpr(np_):
+        w = mine_w[p] / total[p] * fx.Float32(L.ROUTED_SCALE)
+        if (lane < TOPK) & (tts[p] < s):
+            fx.ptr_store(mine_e[p], rt["route"] + (ts[p] * 2 * TOPK + lane))
+            fx.ptr_store(
+                w.bitcast(fx.Int32), rt["route"] + (ts[p] * 2 * TOPK + TOPK + lane)
+            )
     gpu.barrier()
 
 
