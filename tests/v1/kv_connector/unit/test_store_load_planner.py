@@ -239,21 +239,25 @@ def test_full_local_hit_loads_nothing():
 
 
 @pytest.mark.parametrize("num_tokens", [64, 65, 80])
-def test_hit_cut_short_inside_a_block_loads_the_key_that_held_it(num_tokens):
-    """The hit may end inside a block that the store holds only as a longer
-    key, whether another group or the last token ends it there; the load reads
-    that key, whose tokens past the hit are computed again."""
+@pytest.mark.parametrize("hit_key_held", [True, False])
+def test_hit_cut_short_inside_a_block_loads_the_shortest_key_holding_it(
+    num_tokens, hit_key_held
+):
+    """The hit may end inside a block, whether another group or the last token
+    ends it there; the load reads the shortest held key of that block reaching
+    the hit, and a longer key's tokens past the hit are computed again."""
     kv_cache_config = make_kv_cache_config(
         32, mamba_enabled=True, enable_prefix_caching=True
     )
     kv_cache_config.cache_hit_alignment_tokens = 16
-    store = HeldKeysStore({(0, 32), (0, 64), (1, 48)})
+    held = {(0, 32), (0, 64), (1, 48)}
+    store = HeldKeysStore(held | {(0, 48)} if hit_key_held else held)
     planner = _planner(store, kv_cache_config, prefix_match_unit=16)
     request = create_request(num_tokens=num_tokens, block_size=16)
 
     assert planner.get_num_new_matched_tokens(request, 0) == (48, True)
     keys, _ = _load_keys(planner, request, _blocks([1, 2], [0, 3]), num_tokens=48)
-    assert keys == [(0, 0, 32), (0, 32, 64), (1, 32, 48)]
+    assert keys == [(0, 0, 32), (0, 32, 48 if hit_key_held else 64), (1, 32, 48)]
 
 
 def test_group_keeping_a_longer_hit_loads_only_the_shared_hit():

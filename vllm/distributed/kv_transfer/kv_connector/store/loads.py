@@ -64,7 +64,7 @@ _NULL_BLOCK = KVCacheBlock(block_id=NULL_BLOCK_ID, is_null=True)
 # The blocks that stand for the local hit and for store keys in hit searches
 # over `_StoreView`; never GPU blocks.
 _LOCAL_BLOCK = KVCacheBlock(block_id=-1)
-_STORE_BLOCK_ID = -2
+_STORE_BLOCK = KVCacheBlock(block_id=-2)
 
 
 class _StoreView(CachedBlockLookup):
@@ -93,16 +93,9 @@ class _StoreView(CachedBlockLookup):
             return None
         if end <= self._num_local_tokens:
             return [_LOCAL_BLOCK] * len(kv_cache_group_ids)
-        try:
-            keys = [self._available[g, block_hash] for g in kv_cache_group_ids]
-        except KeyError:
+        if any((g, block_hash) not in self._available for g in kv_cache_group_ids):
             return None
-        # A block carries its key's end, which may lie past the prefix: a hit
-        # that ends inside the block loads the key.
-        return [
-            KVCacheBlock(block_id=_STORE_BLOCK_ID, block_hash_num_tokens=key.end)
-            for key in keys
-        ]
+        return [_STORE_BLOCK] * len(kv_cache_group_ids)
 
     def is_block_unmaterialized(self, block: KVCacheBlock) -> bool:
         return False
@@ -426,15 +419,13 @@ class StoreLoadPlanner:
             return num_local_tokens, []
         keys: list[KVKey] = []
         for group_id, blocks in enumerate(hit_blocks):
-            # A group may keep a longer hit (`retains_longer_hit`); the load
-            # fills only the blocks allocated for this one.
-            num_blocks = cdiv(num_hit_tokens, self._block_sizes[group_id])
-            for block in blocks[:num_blocks]:
-                if block.block_id != _STORE_BLOCK_ID:
-                    continue
-                end = block.block_hash_num_tokens
-                assert end is not None
-                keys.append(
-                    available[group_id, block_hashes[end // self._hash_block_size - 1]]
-                )
+            # Each block loads its prefix within the shared hit: another group
+            # may have cut the hit short of this group's blocks
+            # (`retains_longer_hit`) or of the key its search found.
+            block_size = self._block_sizes[group_id]
+            for i, block in enumerate(blocks[: cdiv(num_hit_tokens, block_size)]):
+                if block is _STORE_BLOCK:
+                    end = min((i + 1) * block_size, num_hit_tokens)
+                    block_hash = block_hashes[end // self._hash_block_size - 1]
+                    keys.append(available[group_id, block_hash])
         return num_hit_tokens, keys
