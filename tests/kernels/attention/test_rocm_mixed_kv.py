@@ -1,0 +1,203 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+
+import pytest
+import torch
+
+from vllm.model_executor.layers.quantization.turboquant.centroids import get_centroids
+from vllm.v1.attention.backends.turboquant_attn import _build_hadamard
+from vllm.v1.attention.ops.rocm_mixed_kv.attention import (
+    fused_attention,
+    native_decode,
+    restored_attention,
+    write_native,
+)
+from vllm.v1.attention.ops.rocm_mixed_kv.restore import (
+    flash_restored_attention,
+    plan_restoration,
+)
+from vllm.v1.attention.ops.rocm_mixed_kv.storage import (
+    MixedKVCapacity,
+    NativePagePolicy,
+)
+from vllm.v1.attention.ops.triton_turboquant_store import triton_turboquant_store
+
+
+def test_sidecar_budget_includes_block_map():
+    plan = MixedKVCapacity.from_budget(1009, 32, 128, 2, 64, 7)
+    assert plan.num_blocks == 18
+    assert plan.total_bytes <= 1009 < plan.total_bytes + 36
+    aligned = MixedKVCapacity.from_budget(460, 32, 128, 1, packed_alignment=128)
+    assert aligned.num_blocks == 8
+    assert aligned.total_bytes <= 460
+    # The next logical block would round the packed backing up to 384 B.
+    assert 384 + 128 + 9 * 4 > 460
+
+
+def test_sidecar_eviction_and_reuse():
+    policy = NativePagePolicy(2)
+    assert policy.update([1, 2, 3], [3, 2, 1], [1, 2, 3]) == {3: 0, 2: 1}
+    assert policy.update([4], [4, 1, 3, 2], [4]) == {2: -1, 4: 1}
+    assert policy.update([3], [4, 3], []) == {3: -1}
+    assert policy.update([], [3, 4], [3]) == {3: 0}
+    # A cache hit on a previously demoted generation cannot recover native KV.
+    assert policy.update([], [2, 3], []) == {4: -1}
+    assert policy.slots == {3: 0}
+
+
+def _unpack_tq4(
+    cache: torch.Tensor,
+    rotation: torch.Tensor,
+    centroids: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    cache = cache.contiguous()
+    dim = rotation.shape[0]
+    codes = cache[..., : dim // 2]
+    key_indices = torch.stack((codes & 15, codes >> 4), dim=-1).flatten(-2)
+    norm = cache[..., dim // 2 : dim // 2 + 2].contiguous().view(torch.float16)
+    key = torch.nn.functional.normalize(centroids[key_indices.long()], dim=-1)
+    key = (key * norm.float()) @ rotation.T
+    codes = cache[..., dim // 2 + 2 : dim + 2]
+    value_indices = torch.stack((codes & 15, codes >> 4), dim=-1).flatten(-2)
+    scale_offset = cache[..., dim + 2 :].contiguous().view(torch.float16).float()
+    value = value_indices * scale_offset[..., :1] + scale_offset[..., 1:]
+    return key, value
+
+
+@pytest.mark.skipif(
+    not torch.version.hip or not torch.cuda.is_available(), reason="ROCm MixedKV"
+)
+@pytest.mark.parametrize("head_dim", [128, 256])
+@pytest.mark.parametrize("selected_pages", [(), (2, 3), (1, 2, 3, 4)])
+def test_mixed_attention_matches_reconstructed_cache(head_dim, selected_pages):
+    device = torch.device("cuda")
+    torch.manual_seed(12)
+    num_blocks, page_size, kv_heads, query_heads = 5, 16, 2, 8
+    slots = torch.arange(page_size, num_blocks * page_size, device=device)
+    shape = (slots.numel(), kv_heads, head_dim)
+    keys = torch.randn(shape, device=device, dtype=torch.bfloat16)
+    values = torch.randn_like(keys)
+    packed = torch.zeros(
+        (num_blocks, page_size, kv_heads, head_dim + 6),
+        device=device,
+        dtype=torch.uint8,
+    )
+    rotation = _build_hadamard(head_dim, str(device))
+    centroids = get_centroids(head_dim, 4).to(device)
+    midpoints = (centroids[1:] + centroids[:-1]) / 2
+    triton_turboquant_store(
+        keys, values, packed, slots, rotation, midpoints, 4, head_dim // 2 + 2, 4
+    )
+
+    if not selected_pages:
+        optimized = torch.zeros_like(packed)
+        triton_turboquant_store(
+            keys,
+            values,
+            optimized,
+            slots,
+            rotation,
+            midpoints,
+            4,
+            head_dim // 2 + 2,
+            4,
+            inline_hadamard=True,
+        )
+        for original, actual in zip(
+            _unpack_tq4(packed, rotation, centroids),
+            _unpack_tq4(optimized, rotation, centroids),
+        ):
+            torch.testing.assert_close(actual, original, atol=0.001, rtol=0.001)
+
+    native_map = torch.full((num_blocks,), -1, device=device, dtype=torch.int32)
+    sidecar_shape = (max(1, len(selected_pages)), page_size, kv_heads, head_dim)
+    native_kv = (
+        keys.new_full(sidecar_shape, torch.nan),
+        values.new_full(sidecar_shape, torch.nan),
+    )
+    for slot, block in enumerate(selected_pages):
+        native_map[block] = slot
+    write_native(keys, values, native_kv, slots, native_map)
+    for slot, block in enumerate(selected_pages):
+        start = (block - 1) * page_size
+        torch.testing.assert_close(native_kv[0][slot], keys[start : start + page_size])
+        torch.testing.assert_close(
+            native_kv[1][slot], values[start : start + page_size]
+        )
+
+    table = torch.tensor([[3, 1, 0], [2, 3, 4]], device=device, dtype=torch.int32)
+    seq_lens = torch.tensor([21, 35], device=device, dtype=torch.int32)
+    query_starts = torch.tensor([0, 1, 7], device=device, dtype=torch.int32)
+    # One extra query models graph padding; both consumers must write zero.
+    query = torch.randn((8, query_heads, head_dim), device=device, dtype=keys.dtype)
+    scale = head_dim**-0.5
+    reference_k, reference_v = _unpack_tq4(packed, rotation, centroids)
+    for slot, block in enumerate(selected_pages):
+        reference_k[block] = native_kv[0][slot]
+        reference_v[block] = native_kv[1][slot]
+
+    expected = torch.zeros_like(query)
+    for batch, (start, end, length) in enumerate([(0, 1, 21), (1, 7, 35)]):
+        k = reference_k[table[batch]].flatten(0, 1)[:length]
+        v = reference_v[table[batch]].flatten(0, 1)[:length]
+        k = k.repeat_interleave(query_heads // kv_heads, dim=1)
+        v = v.repeat_interleave(query_heads // kv_heads, dim=1)
+        logits = torch.einsum("qhd,khd->hqk", query[start:end].float(), k) * scale
+        q_positions = torch.arange(length - (end - start), length, device=device)
+        mask = torch.arange(length, device=device) > q_positions[:, None]
+        weights = logits.masked_fill(mask, -torch.inf).softmax(dim=-1)
+        expected[start:end] = torch.einsum("hqk,khd->qhd", weights, v)
+
+    args = (
+        query,
+        packed,
+        native_kv,
+        native_map,
+        table,
+        query_starts,
+        seq_lens,
+        rotation,
+        centroids,
+        scale,
+    )
+    fused = fused_attention(*args, num_splits=4, block_kv=8, query_tile_tokens=3)
+    if not selected_pages:
+        packed_args = (query, packed, None, None, *args[4:])
+        predicted = fused_attention(*packed_args, num_splits=4)
+        torch.testing.assert_close(predicted, expected, atol=0.008, rtol=0.016)
+    if len(selected_pages) == 4:
+        decode_queries = query[[0, 6]].contiguous()
+        decoded = torch.empty_like(decode_queries)
+        native_decode(
+            decode_queries, native_kv, native_map, table, seq_lens, scale, 4, decoded
+        )
+        torch.testing.assert_close(decoded, expected[[0, 6]], atol=0.008, rtol=0.016)
+    restored = restored_attention(
+        *args, max_seq_len=35, max_query_len=6, tile_tokens=16
+    )
+    torch.testing.assert_close(fused, expected, atol=0.008, rtol=0.016)
+    torch.testing.assert_close(restored, expected, atol=0.008, rtol=0.016)
+
+    from vllm.v1.attention.backends.fa_utils import is_flash_attn_varlen_func_available
+
+    if is_flash_attn_varlen_func_available():
+        flash = flash_restored_attention(
+            *args[:5], *args[6:], plan_restoration([0, 1, 7], [21, 35], 16, device), 16
+        )
+        torch.testing.assert_close(flash, expected, atol=0.008, rtol=0.016)
+
+    if head_dim == 128 and selected_pages == (2, 3):
+        # The same captured addresses must observe new page choices on replay.
+        graph_output = torch.empty_like(query)
+        fused_attention(*args, num_splits=4, output=graph_output)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            fused_attention(*args, num_splits=4, output=graph_output)
+        graph.replay()
+        torch.testing.assert_close(graph_output, expected, atol=0.008, rtol=0.016)
+        native_map.fill_(-1)
+        query.mul_(-1)
+        packed_args = (query, packed, None, None, *args[4:])
+        packed_only = fused_attention(*packed_args, num_splits=4)
+        graph.replay()
+        torch.testing.assert_close(graph_output, packed_only, atol=0.008, rtol=0.016)

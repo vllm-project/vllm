@@ -42,6 +42,23 @@ class HiSparseConfig:
 
 
 @config
+class RocmMixedKVConfig:
+    """Options for the experimental ROCm page-wise KV backend."""
+
+    native_slots: int = Field(default=64, ge=0)
+    """Maximum BF16 pages per layer, shared by all requests."""
+
+    recent_tokens: int = Field(default=1024, ge=1)
+    """Best-effort recency window per scheduled request."""
+
+    execution_mode: Literal["adaptive", "fused", "restore"] = "adaptive"
+    """Consumer for cached context. Fresh prefill uses original BF16 KV."""
+
+    restore_tile_tokens: Literal[512, 1024, 2048] = 1024
+    """Maximum number of historical tokens restored at once per request."""
+
+
+@config
 class AttentionConfig:
     """Configuration for attention mechanisms in vLLM."""
 
@@ -64,6 +81,9 @@ class AttentionConfig:
     An entry overrides `backend` for layers of the matching kind; kinds not
     listed fall back to `backend` (or automatic selection). A selected backend
     that is invalid for that kind raises at startup."""
+
+    rocm_mixed_kv: RocmMixedKVConfig = field(default_factory=RocmMixedKVConfig)
+    """Experimental ROCM_MIXED_KV storage and execution options."""
 
     flash_attn_version: Literal[2, 3, 4] | None = None
     """Force vllm to use a specific flash-attention version (2, 3, or 4).
@@ -302,6 +322,13 @@ class AttentionConfig:
         if self.indexer_logits_dtype == "auto":
             return default
         return self.indexer_logits_dtype
+
+    def uses_rocm_mixed_kv(self) -> bool:
+        return (
+            self.backend == AttentionBackendEnum.ROCM_MIXED_KV
+            or self.backend_per_kind.get("full_attention")
+            == AttentionBackendEnum.ROCM_MIXED_KV
+        )
 
     def compile_factors(self) -> CompileFactors:
         """Provide a hash that uniquely identifies all the configs

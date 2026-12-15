@@ -49,6 +49,12 @@ def _tq_decode_stage1(
     # Block table and sequence info
     Block_table_ptr,  # [B, max_num_blocks] int32
     Seq_lens_ptr,  # [B] int32
+    # Optional native sidecar and row mapping for ragged query batches.
+    Native_Q_ptr,
+    Native_K_ptr,
+    Native_V_ptr,
+    Native_slots_ptr,
+    Table_rows_ptr,
     # TQ parameters
     Centroids_ptr,  # [n_centroids] float32
     # Output (intermediate for stage2)
@@ -83,6 +89,8 @@ def _tq_decode_stage1(
     KEY_FP8: tl.constexpr,  # 1 if K is stored as FP8
     NORM_CORRECTION: tl.constexpr = 0,  # 1 = re-normalize centroids
     FP8_E4B15: tl.constexpr = 0,  # 1 = use e4b15 (Ampere/Ada), 0 = e4nv (Hopper+)
+    HAS_NATIVE: tl.constexpr = False,
+    HAS_TABLE_ROWS: tl.constexpr = False,
 ):
     bid = tl.program_id(0)  # batch index
     hid = tl.program_id(1)  # q_head index
@@ -128,7 +136,13 @@ def _tq_decode_stage1(
     l_prev = 0.0
     acc = tl.zeros([BLOCK_D], dtype=tl.float32)
 
-    bt_base = bid * stride_bt_b
+    if HAS_NATIVE:
+        native_q_base = (bid.to(tl.int64) * tl.num_programs(1) + hid) * HEAD_DIM
+        native_q = tl.load(
+            Native_Q_ptr + native_q_base + d_offs, mask=d_mask, other=0.0
+        ).to(tl.float32)
+    table_row = tl.load(Table_rows_ptr + bid) if HAS_TABLE_ROWS else bid
+    bt_base = table_row.to(tl.int64) * stride_bt_b
 
     # ================================================================
     # TILED LOOP: process BLOCK_KV tokens per iteration
@@ -145,6 +159,18 @@ def _tq_decode_stage1(
             other=0,
         ).to(tl.int64)
 
+        packed_mask = kv_mask
+        if HAS_NATIVE:
+            native_slots = tl.load(
+                Native_slots_ptr + block_nums, mask=kv_mask, other=-1
+            ).to(tl.int64)
+            native_mask = kv_mask & (native_slots >= 0)
+            packed_mask = kv_mask & ~native_mask
+            native_addresses = (
+                ((native_slots * BLOCK_SIZE + page_off) * NUM_KV_HEADS + kv_head)
+                * HEAD_DIM
+            )[:, None] + d_offs[None, :]
+
         slot_bases = (
             block_nums * stride_cache_block
             + page_off.to(tl.int64) * stride_cache_pos
@@ -158,7 +184,7 @@ def _tq_decode_stage1(
             k_addrs = slot_bases[:, None] + d_offs[None, :]
             k_raw = tl.load(
                 KV_cache_ptr + k_addrs,
-                mask=kv_mask[:, None] & d_mask[None, :],
+                mask=packed_mask[:, None] & d_mask[None, :],
                 other=0,
             )
             if FP8_E4B15:
@@ -172,18 +198,18 @@ def _tq_decode_stage1(
                 )
                 * ATTN_SCALE
             )
-            scores = tl.where(kv_mask, scores, -float("inf"))
+            scores = tl.where(packed_mask, scores, -float("inf"))
         else:
             # MSE unpack + norms
             mse_addrs0 = slot_bases[:, None] + mse_byte_idx[None, :]
             mse_raw0 = tl.load(
                 KV_cache_ptr + mse_addrs0,
-                mask=kv_mask[:, None] & d_mask[None, :],
+                mask=packed_mask[:, None] & d_mask[None, :],
                 other=0,
             ).to(tl.int32)
             mse_raw1 = tl.load(
                 KV_cache_ptr + mse_addrs0 + 1,
-                mask=kv_mask[:, None] & d_mask[None, :],
+                mask=packed_mask[:, None] & d_mask[None, :],
                 other=0,
             ).to(tl.int32)
             raw16 = mse_raw0 | (mse_raw1 << 8)
@@ -192,7 +218,7 @@ def _tq_decode_stage1(
             # Centroid gather + dot product
             c_vals = tl.load(
                 Centroids_ptr + mse_idx,
-                mask=kv_mask[:, None] & d_mask[None, :],
+                mask=packed_mask[:, None] & d_mask[None, :],
                 other=0.0,
             )
 
@@ -212,16 +238,25 @@ def _tq_decode_stage1(
 
             # Load norms (fp16 -> fp32): norms are at MSE_BYTES offset
             norm_bases = slot_bases + MSE_BYTES
-            n_lo = tl.load(KV_cache_ptr + norm_bases, mask=kv_mask, other=0).to(
+            n_lo = tl.load(KV_cache_ptr + norm_bases, mask=packed_mask, other=0).to(
                 tl.uint16
             )
-            n_hi = tl.load(KV_cache_ptr + norm_bases + 1, mask=kv_mask, other=0).to(
+            n_hi = tl.load(KV_cache_ptr + norm_bases + 1, mask=packed_mask, other=0).to(
                 tl.uint16
             )
             vec_norms = (n_lo | (n_hi << 8)).to(tl.float16, bitcast=True).to(tl.float32)
 
             scores = vec_norms * term1 * ATTN_SCALE
-            scores = tl.where(kv_mask, scores, -float("inf"))
+            scores = tl.where(packed_mask, scores, -float("inf"))
+
+        if HAS_NATIVE:
+            native_k = tl.load(
+                Native_K_ptr + native_addresses,
+                mask=native_mask[:, None] & d_mask[None, :],
+                other=0.0,
+            ).to(tl.float32)
+            native_scores = tl.sum(native_k * native_q[None, :], axis=1)
+            scores = tl.where(native_mask, native_scores * ATTN_SCALE, scores)
 
         # ============================================================
         # ONLINE SOFTMAX UPDATE (block-level)
@@ -239,31 +274,31 @@ def _tq_decode_stage1(
             val_addrs0 = val_bases[:, None] + val_byte_idx[None, :]
             val_raw0 = tl.load(
                 KV_cache_ptr + val_addrs0,
-                mask=kv_mask[:, None] & d_mask[None, :],
+                mask=packed_mask[:, None] & d_mask[None, :],
                 other=0,
             ).to(tl.int32)
             val_raw1 = tl.load(
                 KV_cache_ptr + val_addrs0 + 1,
-                mask=kv_mask[:, None] & d_mask[None, :],
+                mask=packed_mask[:, None] & d_mask[None, :],
                 other=0,
             ).to(tl.int32)
             raw16 = val_raw0 | (val_raw1 << 8)
             v_idx = ((raw16 >> val_bit_shift[None, :]) & 0x7).to(tl.float32)
 
             sc_bases = val_bases + VAL_DATA_BYTES
-            sc_lo = tl.load(KV_cache_ptr + sc_bases, mask=kv_mask, other=0).to(
+            sc_lo = tl.load(KV_cache_ptr + sc_bases, mask=packed_mask, other=0).to(
                 tl.uint16
             )
-            sc_hi = tl.load(KV_cache_ptr + sc_bases + 1, mask=kv_mask, other=0).to(
+            sc_hi = tl.load(KV_cache_ptr + sc_bases + 1, mask=packed_mask, other=0).to(
                 tl.uint16
             )
             v_scales = (
                 (sc_lo | (sc_hi << 8)).to(tl.float16, bitcast=True).to(tl.float32)
             )
-            zr_lo = tl.load(KV_cache_ptr + sc_bases + 2, mask=kv_mask, other=0).to(
+            zr_lo = tl.load(KV_cache_ptr + sc_bases + 2, mask=packed_mask, other=0).to(
                 tl.uint16
             )
-            zr_hi = tl.load(KV_cache_ptr + sc_bases + 3, mask=kv_mask, other=0).to(
+            zr_hi = tl.load(KV_cache_ptr + sc_bases + 3, mask=packed_mask, other=0).to(
                 tl.uint16
             )
             v_zeros = (zr_lo | (zr_hi << 8)).to(tl.float16, bitcast=True).to(tl.float32)
@@ -274,31 +309,39 @@ def _tq_decode_stage1(
             val_addrs = val_bases[:, None] + vb_idx[None, :]
             val_raw = tl.load(
                 KV_cache_ptr + val_addrs,
-                mask=kv_mask[:, None] & d_mask[None, :],
+                mask=packed_mask[:, None] & d_mask[None, :],
                 other=0,
             ).to(tl.int32)
             v_idx = ((val_raw >> vb_shift[None, :]) & 0xF).to(tl.float32)
 
             sc_bases = val_bases + VAL_DATA_BYTES
-            sc_lo = tl.load(KV_cache_ptr + sc_bases, mask=kv_mask, other=0).to(
+            sc_lo = tl.load(KV_cache_ptr + sc_bases, mask=packed_mask, other=0).to(
                 tl.uint16
             )
-            sc_hi = tl.load(KV_cache_ptr + sc_bases + 1, mask=kv_mask, other=0).to(
+            sc_hi = tl.load(KV_cache_ptr + sc_bases + 1, mask=packed_mask, other=0).to(
                 tl.uint16
             )
             v_scales = (
                 (sc_lo | (sc_hi << 8)).to(tl.float16, bitcast=True).to(tl.float32)
             )
-            zr_lo = tl.load(KV_cache_ptr + sc_bases + 2, mask=kv_mask, other=0).to(
+            zr_lo = tl.load(KV_cache_ptr + sc_bases + 2, mask=packed_mask, other=0).to(
                 tl.uint16
             )
-            zr_hi = tl.load(KV_cache_ptr + sc_bases + 3, mask=kv_mask, other=0).to(
+            zr_hi = tl.load(KV_cache_ptr + sc_bases + 3, mask=packed_mask, other=0).to(
                 tl.uint16
             )
             v_zeros = (zr_lo | (zr_hi << 8)).to(tl.float16, bitcast=True).to(tl.float32)
             values = v_idx * v_scales[:, None] + v_zeros[:, None]
 
         # ============================================================
+        if HAS_NATIVE:
+            native_v = tl.load(
+                Native_V_ptr + native_addresses,
+                mask=native_mask[:, None] & d_mask[None, :],
+                other=0.0,
+            ).to(tl.float32)
+            values = tl.where(native_mask[:, None], native_v, values)
+
         # WEIGHTED VALUE ACCUMULATION
         # ============================================================
         acc = acc * re_scale + tl.sum(p[:, None] * values, 0)
@@ -503,6 +546,10 @@ def triton_turboquant_decode_attention(
     lse_buf: torch.Tensor | None = None,
     buf_holder: Any = None,
     max_num_kv_splits: int = 32,  # fixed split count (must be constant for cudagraph)
+    native_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
+    native_slot_by_block: torch.Tensor | None = None,
+    block_table_rows: torch.Tensor | None = None,
+    block_kv: int = 4,
 ) -> torch.Tensor:
     """Launch fused TQ decode attention (Triton stage1 + stage2).
 
@@ -513,6 +560,12 @@ def triton_turboquant_decode_attention(
     block_size = kv_cache.shape[1]
     kv_group_size = Hq // Hk
     device = query.device
+
+    if (native_kv is None) != (native_slot_by_block is None):
+        raise ValueError(
+            "Native KV and its logical block map must be supplied together"
+        )
+    native_k, native_v = native_kv if native_kv is not None else (None, None)
 
     cfg = _get_layout(D, mse_bits, value_quant_bits, key_packed_size)
 
@@ -549,13 +602,17 @@ def triton_turboquant_decode_attention(
 
     # Stage 1: split-KV tiled attention scoring + value accumulation
     fp8_e4b15 = _use_fp8_e4b15(device.index or 0)
-    BLOCK_KV = 4
     grid = (B, Hq, NUM_KV_SPLITS)
     _tq_decode_stage1[grid](
         q_rot,
         kv_cache,
         block_table,
         seq_lens,
+        query.contiguous() if native_kv is not None else None,
+        native_k,
+        native_v,
+        native_slot_by_block,
+        block_table_rows,
         centroids,
         mid_o,
         q_rot.stride(0),
@@ -579,10 +636,12 @@ def triton_turboquant_decode_attention(
         VAL_DATA_BYTES=cfg["val_data_bytes"],
         ATTN_SCALE=scale,
         BLOCK_D=cfg["BLOCK_D"],
-        BLOCK_KV=BLOCK_KV,
+        BLOCK_KV=block_kv,
         KEY_FP8=1 if key_fp8 else 0,
         NORM_CORRECTION=1 if norm_correction else 0,
         FP8_E4B15=fp8_e4b15,
+        HAS_NATIVE=native_kv is not None,
+        HAS_TABLE_ROWS=block_table_rows is not None,
         num_warps=1,
         num_stages=1,
     )
