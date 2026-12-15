@@ -6,12 +6,15 @@ and which step sizes the boundary routes take; both must agree on every TP
 rank."""
 
 import pytest
+import torch
 
 from vllm.config import KernelConfig, VllmConfig, set_current_vllm_config
 from vllm.config.kernel import AmdKernelsConfig
 from vllm.model_executor import amd_kernels_routes
 from vllm.models.ergo.amd import akr_attention, akr_glue, akr_spec
 from vllm.models.ergo.amd.ops import moe as ops_moe
+from vllm.v1.worker.gpu.spec_decode.dflash.speculator import _concat_columns
+from vllm.v1.worker.gpu.ubatch_utils import adjacent_rows, merge_ubatch_outputs
 
 ALL_ROUTES = (akr_attention.ROUTES, akr_glue.ROUTES, akr_spec.ROUTES, ops_moe.ROUTES)
 
@@ -94,3 +97,34 @@ def test_mono_rows_refused_with_monokernel(monkeypatch):
     cfg = VllmConfig(kernel_config=KernelConfig(monokernel=True))
     with pytest.raises(ValueError, match="VLLM_ERGO_AKR_MONO_ROWS"):
         ergo_model.ErgoModel(vllm_config=cfg)
+
+
+def test_adjacent_rows_is_a_view_only_for_consecutive_rows():
+    """`ergo_aux_staging` writes each micro-batch's rows in place; merging
+    them must alias that buffer, and anything else must fall back to a cat."""
+    buf = torch.arange(24.0).reshape(6, 4)
+    merged = adjacent_rows([buf[:2], buf[2:5]])
+    assert merged is not None
+    assert merged.data_ptr() == buf.data_ptr()
+    assert torch.equal(merged, buf[:5])
+    assert adjacent_rows([buf[:2], buf[3:5]]) is None  # gap
+    assert adjacent_rows([buf[2:4], buf[:2]]) is None  # out of order
+    assert adjacent_rows([buf[:2], torch.zeros(2, 4)]) is None  # other buffer
+    split = merge_ubatch_outputs([buf[:2], buf[3:]])
+    assert torch.equal(split, torch.cat([buf[:2], buf[3:]]))
+
+
+def test_concat_columns_is_a_view_only_for_adjacent_columns():
+    """DSpark aux hidden states staged as column slices of one buffer are
+    concatenated without a copy; other inputs match `torch.cat`."""
+    buf = torch.arange(40.0).reshape(4, 10)
+    parts = [buf[:3, 0:3], buf[:3, 3:6], buf[:3, 6:9]]
+    merged = _concat_columns(parts)
+    assert merged.data_ptr() == buf.data_ptr()
+    assert torch.equal(merged, torch.cat(parts, dim=-1))
+    gap = [buf[:, 0:3], buf[:, 4:7]]
+    out = _concat_columns(gap)
+    assert out.data_ptr() != buf.data_ptr()
+    assert torch.equal(out, torch.cat(gap, dim=-1))
+    loose = [torch.ones(2, 3), torch.zeros(2, 3)]
+    assert torch.equal(_concat_columns(loose), torch.cat(loose, dim=-1))
