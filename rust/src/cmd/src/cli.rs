@@ -61,7 +61,7 @@ use crate::cli::logging::LoggingArgs;
 use crate::cli::media::MediaArgs;
 use crate::cli::model::ModelArgs;
 use crate::cli::ssl::SslArgs;
-use crate::cli::unsupported::{Fixed, UnsupportedArgs};
+use crate::cli::unsupported::{AtMost, Fixed, UnsupportedArgs};
 
 /// Top-level parser for the `vllm-rs` binary.
 #[derive(Debug, Parser)]
@@ -323,6 +323,7 @@ impl RenderArgs {
             limit_mm_per_prompt: self.limit_mm_per_prompt,
             mm_processor_kwargs: self.mm_processor_kwargs,
             media_access: self.media.media_access(),
+            media_concurrency: self.media.media_concurrency(),
             tls,
         }
     }
@@ -599,6 +600,14 @@ pub struct SharedRuntimeArgs {
     #[arg(long, value_parser = parse_json::<HashMap<String, Value>>, value_name = "JSON", default_value = "{}")]
     #[serde(default)]
     pub mm_processor_kwargs: HashMap<String, Value>,
+
+    /// Fraction of video tokens the engine prunes from each video; pruning is
+    /// enabled when it is greater than 0. The Rust frontend's multimodal
+    /// processors expand every video token, so only values up to 0 (no
+    /// pruning) are accepted; use the Python frontend for video pruning.
+    #[arg(long, value_parser = f64::from_str.try_map(AtMost::<0, f64>::try_from))]
+    #[serde(default)]
+    pub video_pruning_rate: Option<AtMost<0, f64>>,
 
     /// Python's media access, fetching and decoding settings.
     #[command(flatten)]
@@ -1099,16 +1108,18 @@ impl SharedRuntimeArgs {
     }
 
     fn validate_mm_processor_cache(&self) -> Result<(), String> {
-        if self.mm_processor_cache_gb < 0.0 {
+        if !self.mm_processor_cache_gb.is_finite() || self.mm_processor_cache_gb < 0.0 {
             return Err(format!(
-                "`--mm-processor-cache-gb` must be non-negative, got {}",
+                "`--mm-processor-cache-gb` must be non-negative and finite, got {}",
                 self.mm_processor_cache_gb
             ));
         }
         if self.mm_processor_cache_type == Some(MmProcessorCacheType::Shm) {
             return Ok(());
         }
-        if self.mm_processor_cache_gb != default_mm_processor_cache_gb() {
+        if self.mm_processor_cache_gb != 0.0
+            && self.mm_processor_cache_gb != default_mm_processor_cache_gb()
+        {
             return Err(
                 "`--mm-processor-cache-gb` requires `--mm-processor-cache-type shm`".to_string(),
             );
@@ -1204,6 +1215,7 @@ impl SharedRuntimeArgs {
             limit_mm_per_prompt: self.limit_mm_per_prompt.clone(),
             mm_processor_kwargs: self.mm_processor_kwargs.clone(),
             media_access: self.media.media_access(),
+            media_concurrency: self.media.media_concurrency(),
             chat_template_content_format: self.chat_template_content_format,
             max_logprobs: self.max_logprobs,
             api_server_options: self.api_server_options(),
