@@ -20,9 +20,8 @@ above. The two projection routes share one weight layout (`pack_weight`); see
 """
 
 import inspect
-from typing import TYPE_CHECKING
-
 import os
+from typing import TYPE_CHECKING
 
 import torch
 
@@ -48,8 +47,9 @@ ROUTES = AmdKernelsRoutes(
     ),
 )
 
-# Decode steps of at most this many rows are left to the mono decode kernel (VLLM_ERGO_AKR_MONO_ROWS, default 0:
-# mono is not on main yet, so these routes serve every decode size).
+# Decode steps of at most this many rows are left to the mono decode kernel
+# (VLLM_ERGO_AKR_MONO_ROWS, default 0: mono is not on main yet, so these routes
+# serve every decode size).
 MONO_MAX_ROWS = int(os.environ.get("VLLM_ERGO_AKR_MONO_ROWS", "0"))
 QKV_MAX_ROWS = 512
 # Largest row count the skinny wo table was measured at.
@@ -79,11 +79,8 @@ class ErgoAttentionKernels:
 
     def __init__(self, layer: "ErgoAttention", is_local: bool) -> None:
         cfg = get_current_vllm_config_or_none()
-        # The mono decode kernel reads the row-major weights: keep packed copies.
-        self.dual = cfg is not None and (
-            cfg.kernel_config.amd_kernels.ergo_attn_proj_dual_weights
-            or cfg.kernel_config.monokernel
-        )
+        akr = None if cfg is None else cfg.kernel_config.amd_kernels
+        self.dual = akr is not None and akr.ergo_attn_proj_dual_weights
         self.is_local = is_local
         self.qkv = ROUTES.on("attn_qkv_fused")
         self.wo = ROUTES.on("attn_wo_skinny")
@@ -148,6 +145,8 @@ class ErgoAttentionKernels:
         packed = (pack_bf16_qkv_weight if qkv else pack_weight)(w.contiguous())
         # In place, so that captured graphs survive a weight reload.
         if not self.dual:
+            # `akr_packed`: other readers (the mono decode kernel) follow the layout
+            param.akr_packed = True
             return w.copy_(packed)
         old = self.wqkv_packed if qkv else self.wo_packed
         return packed if old is None else old.copy_(packed)
