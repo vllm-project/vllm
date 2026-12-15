@@ -18,18 +18,24 @@
 
 from typing import TYPE_CHECKING
 
+import regex as re
 import torch
 import torch.nn as nn
-from transformers import AutoModelForSequenceClassification
-from transformers.activations import ACT2FN
+from transformers import (
+    AutoModelForSequenceClassification,
+    AutoModelForTokenClassification,
+    PreTrainedModel,
+)
 
 from vllm.config.utils import getattr_iter
 from vllm.model_executor.layers.pooler import DispatchPooler
 from vllm.model_executor.layers.pooler.tokwise import pooler_for_token_classify
 from vllm.model_executor.models.interfaces import SupportsCrossEncoding
 from vllm.model_executor.models.interfaces_base import VllmModelForPooling
+from vllm.model_executor.models.utils import WeightsMapper
 
 from .base import Base
+from .causal import _OpaqueBaseModel
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -68,28 +74,55 @@ class EmbeddingMixin(VllmModelForPooling, Base):
 
 class TokenClassificationMixin(VllmModelForPooling, Base):
     default_seq_pooling_type = "CLS"
-    default_tok_pooling_type = "STEP"
 
     def __init__(self, *, vllm_config: "VllmConfig", prefix: str = ""):
         super(VllmModelForPooling, self).__init__(
             vllm_config=vllm_config, prefix=prefix
         )
-        config = self.model_config.hf_config
-        # The checkpoint has a token MLP but no HF task class to supply it.
-        width = config.classifier_hidden_size
-        with torch.device("meta"):
-            self.classifier = nn.Sequential(
-                nn.Linear(self.text_config.hidden_size, width),
-                ACT2FN[config.classifier_activation],
-                nn.Linear(width, config.num_labels),
-            )
-        self.init_parameters(self.classifier, dtype=self.model_config.head_dtype)
-        self.ignore_unexpected_prefixes.extend(config.unused_head_prefixes)
         pooler_config = self.model_config.pooler_config
         assert pooler_config is not None
-        self.pooler = pooler_for_token_classify(
-            pooler_config, classifier=self.classifier.__call__
+        head = self._head
+        del self._head
+        self.init_parameters(head, dtype=self.model_config.head_dtype)
+        # Unlike legacy sequence heads, token heads use the checkpoint bias.
+        self.hf_to_vllm_mapper |= WeightsMapper(
+            orig_to_new_substr={"score.bias": "score.bias"}
         )
+        # Keep the task forward, but register weights under their checkpoint names.
+        for name, child in head.named_children():
+            if next(child.parameters(), None) is None:
+                continue
+            if hasattr(self, name):
+                raise ValueError(f"Classification head would overwrite {name!r}")
+            self.add_module(name, child)
+
+        def classify(hidden_states: torch.Tensor) -> torch.Tensor:
+            output = head(inputs_embeds=hidden_states[None], return_dict=True)
+            return output.logits[0]
+
+        self.pooler = pooler_for_token_classify(pooler_config, classifier=classify)
+
+    def _create_model(self) -> PreTrainedModel:
+        task = AutoModelForTokenClassification.from_config(**self._from_config_kwargs)
+        base = task.base_model
+        if base is task:
+            raise ValueError(f"Cannot separate the encoder from {type(task).__name__}")
+        # The task's post_init merges its own and the encoder's ignored keys.
+        base._keys_to_ignore_on_load_unexpected = (
+            task._keys_to_ignore_on_load_unexpected
+        )
+        setattr(task, task.base_model_prefix, _OpaqueBaseModel(base))
+        self._head = task.eval()
+        return base
+
+    def _create_hf_to_vllm_mapper(self) -> None:
+        super()._create_hf_to_vllm_mapper()
+        prefix = self._head.base_model_prefix
+        if prefix != self.model.base_model_prefix:
+            outer = WeightsMapper(
+                orig_to_new_regex={re.compile(rf"^{re.escape(prefix)}\."): "model."}
+            )
+            self.hf_to_vllm_mapper = outer | self.hf_to_vllm_mapper
 
 
 class SequenceClassificationMixin(SupportsCrossEncoding, VllmModelForPooling, Base):
