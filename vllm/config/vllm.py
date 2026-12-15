@@ -1615,11 +1615,9 @@ class VllmConfig:
             return False
         if self.speculative_config is not None:
             speculative_config = self.speculative_config
-            if speculative_config.draft_sample_method != "probabilistic":
-                raise ValueError(
-                    "Speculative decoding with watermarking requires "
-                    "draft_sample_method='probabilistic'."
-                )
+            probabilistic_drafts = (
+                speculative_config.draft_sample_method == "probabilistic"
+            )
             if speculative_config.rejection_sample_method != "standard":
                 raise ValueError(
                     "Speculative decoding with watermarking requires "
@@ -1632,17 +1630,20 @@ class VllmConfig:
                     "or DSpine drafters yet."
                 )
             if (
-                not watermark_config.allow_target_only_watermarking
+                probabilistic_drafts
+                and not watermark_config.allow_target_only_watermarking
                 and not watermark_config.supports_speculative_decoding
             ):
                 raise ValueError(
                     f"The '{watermark_config.algorithm}' watermarking algorithm "
-                    "does not support speculative decoding. Set "
+                    "does not support speculative decoding with probabilistic "
+                    "drafts. Use draft_sample_method='greedy', or set "
                     "allow_target_only_watermarking=true to leave draft tokens "
                     "unwatermarked."
                 )
             if (
-                watermark_config.allow_target_only_watermarking
+                probabilistic_drafts
+                and watermark_config.allow_target_only_watermarking
                 and not watermark_config.supports_speculative_decoding
             ):
                 logger.warning_once(
@@ -1651,8 +1652,11 @@ class VllmConfig:
                     "share of output tokens supplied by accepted drafts.",
                     scope="global",
                 )
-            if watermark_config.algorithm == "dual_key_gumbel" and (
-                watermark_config.alpha != get_field(WatermarkConfig, "alpha").default
+            if (
+                probabilistic_drafts
+                and watermark_config.algorithm == "dual_key_gumbel"
+                and watermark_config.alpha
+                != get_field(WatermarkConfig, "alpha").default
             ):
                 logger.warning_once(
                     "Speculative decoding selects the watermark key by token role: "
@@ -1854,6 +1858,9 @@ class VllmConfig:
             self.model_config.verify_with_parallel_config(self.parallel_config)
 
             self.parallel_config.is_moe_model = self.model_config.is_moe
+
+            if self.ec_transfer_config is not None:
+                self.ec_transfer_config.verify_with_model_config(self.model_config)
 
         if (
             self.model_config is not None
@@ -3759,8 +3766,7 @@ class VllmConfig:
             )
 
     def _validate_kv_checksum(self) -> None:
-        """Validate `kv_transfer_config.enable_kv_checksum` against the platform
-        and parallel setup."""
+        """Validate `kv_transfer_config.enable_kv_checksum` against the platform."""
         if (
             self.kv_transfer_config is None
             or not self.kv_transfer_config.enable_kv_checksum
@@ -3773,13 +3779,6 @@ class VllmConfig:
         if not kv_checksum_platform_supported():
             raise ValueError(
                 "KV checksums (enable_kv_checksum) need Triton on CUDA, ROCm or XPU."
-            )
-        if (
-            self.parallel_config.decode_context_parallel_size > 1
-            or self.parallel_config.prefill_context_parallel_size > 1
-        ):
-            raise ValueError(
-                "KV checksums (enable_kv_checksum) do not support context parallelism."
             )
 
     def _validate_batch_sharded_sampling(self) -> None:
