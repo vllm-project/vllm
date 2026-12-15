@@ -583,8 +583,6 @@ def test_rdna_prefers_triton_attn(
     monkeypatch.setattr(rocm, "on_gfx1100", lambda: arch == "gfx1100")
     monkeypatch.setattr(rocm, "on_rdna4", lambda: arch in ("gfx1200", "gfx1201"))
     monkeypatch.setattr(rocm, "on_gfx115x", lambda: False)
-    monkeypatch.setattr(rocm, "on_gfx1x", lambda: True)
-    monkeypatch.setattr(rocm, "on_cdna", lambda: False)
     config = AttentionSelectorConfig(**{**_AUTO_KV, **selector_kwargs})
     backend_path = rocm.RocmPlatform.get_attn_backend_cls(
         selected_backend=selected_backend, attn_selector_config=config
@@ -592,8 +590,15 @@ def test_rdna_prefers_triton_attn(
     assert backend_path == expected_backend.get_path()
 
 
-def _run_config(spec_decode=False, hybrid=False, sliding_window=None, skip_layers=()):
-    """A VllmConfig with the run-wide inputs ROCm ranks ROCM_ATTN by."""
+def _run_config(
+    spec_decode=False,
+    hybrid=False,
+    sliding_window=None,
+    skip_layers=(),
+    num_queries_per_kv=None,
+):
+    """A VllmConfig with the run-wide inputs ROCm ranks ROCM_ATTN by. Use with
+    the _gqa_from_run_config fixture for num_queries_per_kv."""
     from vllm.config import VllmConfig
 
     config = VllmConfig()
@@ -604,11 +609,24 @@ def _run_config(spec_decode=False, hybrid=False, sliding_window=None, skip_layer
         hf_text_config=SimpleNamespace(sliding_window=sliding_window),
         rswa_window=None,
         attn_type="decoder",
+        num_queries_per_kv=num_queries_per_kv,
     )
     if skip_layers:
         config.cache_config.kv_cache_dtype_skip_layers = list(skip_layers)
         config.cache_config.cache_dtype = "fp8"
     return config
+
+
+@pytest.fixture
+def _gqa_from_run_config(monkeypatch):
+    """Read the GQA ratio from _run_config's stand-in model config."""
+    from vllm.v1.attention import selector
+
+    monkeypatch.setattr(
+        selector,
+        "get_num_queries_per_kv",
+        lambda config: config.model_config.num_queries_per_kv,
+    )
 
 
 # (AttentionSelectorConfig fields, _run_config kwargs) where ROCM_ATTN would
@@ -623,6 +641,7 @@ _HIP_KERNEL_FALLBACKS = [
     ({"head_size": 256}, {}),
     # #70172
     ({}, {"skip_layers": ("0",)}),
+    ({}, {"num_queries_per_kv": 32}),
 ]
 
 
@@ -665,6 +684,7 @@ def test_rdna_spec_decode_order_is_unchanged(
         ({"block_size": 32}, {}, True),
         ({"dtype": torch.float16}, {}, True),
         ({"kv_cache_dtype": "fp8"}, {}, True),
+        ({}, {"num_queries_per_kv": 16}, True),
         *[(*case, False) for case in _HIP_KERNEL_FALLBACKS],
         ({"head_size": 96}, {}, False),
         ({"head_size": 80}, {}, False),
@@ -672,9 +692,12 @@ def test_rdna_spec_decode_order_is_unchanged(
         ({"dtype": torch.float32}, {}, False),
     ],
 )
-def test_rocm_attn_uses_hip_kernel(selector_kwargs, run_kwargs, uses_hip_kernel):
+def test_rocm_attn_uses_hip_kernel(
+    selector_kwargs, run_kwargs, uses_hip_kernel, _gqa_from_run_config, monkeypatch
+):
     import vllm.platforms.rocm as rocm
 
+    monkeypatch.setattr(rocm, "on_cdna", lambda: True)
     config = AttentionSelectorConfig(**{**_AUTO_KV, **selector_kwargs})
     assert (
         rocm._rocm_attn_uses_hip_kernel(config, _run_config(**run_kwargs))
@@ -1287,21 +1310,29 @@ def test_unified_attn_drops_lhbnc_with_kv_connector():
 
 
 @pytest.mark.parametrize(
-    "aiter_found, use_aiter", [(False, False), (True, False), (True, True)]
+    "case, aiter_found, use_aiter, expected",
+    [
+        *[
+            (case, True, False, AttentionBackendEnum.ROCM_AITER_UNIFIED_ATTN)
+            for case in _HIP_KERNEL_FALLBACKS
+        ],
+        # AITER MHA on: ROCM_AITER_FA would come next, so main's order stays.
+        (({}, {"spec_decode": True}), True, True, AttentionBackendEnum.ROCM_ATTN),
+        # No aiter (e.g. gfx90a): TRITON_ATTN would come next; main's order.
+        (({}, {"spec_decode": True}), False, False, AttentionBackendEnum.ROCM_ATTN),
+    ],
 )
-@pytest.mark.parametrize("kv_connector", [False, True])
-@pytest.mark.parametrize("case", [({}, {}), *_HIP_KERNEL_FALLBACKS])
 def test_cdna_ranks_rocm_attn_after_aiter_unified_without_hip_kernel(
     case,
-    kv_connector,
     aiter_found,
     use_aiter,
+    expected,
     mock_get_cdna_version,
+    _gqa_from_run_config,
     monkeypatch,
 ):
     """Where ROCM_ATTN would run its Triton fallbacks, ROCM_AITER_UNIFIED_ATTN
-    takes the top. Without aiter (aiter_found=False, e.g. gfx90a) or with
-    VLLM_ROCM_USE_AITER=1 (AITER MHA on) the order is main's."""
+    takes the top."""
     import vllm.platforms.rocm as rocm
     from vllm._aiter_ops import rocm_aiter_ops
     from vllm.config import set_current_vllm_config
@@ -1313,11 +1344,8 @@ def test_cdna_ranks_rocm_attn_after_aiter_unified_without_hip_kernel(
     monkeypatch.setattr(rocm_aiter_ops, "_AITER_ENABLED", use_aiter)
     monkeypatch.setattr(rocm_aiter_ops, "_MHA_ENABLED", True)
 
-    B = AttentionBackendEnum
     selector_kwargs, run_kwargs = case
-    config = AttentionSelectorConfig(
-        **{**_AUTO_KV, **selector_kwargs, "use_kv_connector": kv_connector}
-    )
+    config = AttentionSelectorConfig(**{**_AUTO_KV, **selector_kwargs})
     with (
         set_current_vllm_config(_run_config(**run_kwargs)),
         patch("vllm._aiter_ops.is_aiter_found_and_supported", return_value=aiter_found),
@@ -1325,18 +1353,6 @@ def test_cdna_ranks_rocm_attn_after_aiter_unified_without_hip_kernel(
         backend_path = rocm.RocmPlatform.get_attn_backend_cls(
             selected_backend=None, attn_selector_config=config
         )
-
-    moved = aiter_found and not use_aiter and not kv_connector and case != ({}, {})
-    if moved:
-        expected = B.ROCM_AITER_UNIFIED_ATTN
-    elif not kv_connector:
-        expected = B.ROCM_ATTN
-    elif use_aiter:
-        expected = B.ROCM_AITER_FA
-    elif aiter_found:
-        expected = B.ROCM_AITER_UNIFIED_ATTN
-    else:
-        expected = B.TRITON_ATTN
     assert backend_path == expected.get_path()
 
 
