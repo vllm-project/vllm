@@ -3,7 +3,7 @@
 """Unified engine for sharing and loading post-processed model weights."""
 
 from collections.abc import Callable, Iterable
-from contextlib import suppress
+from contextlib import ExitStack, suppress
 from weakref import WeakKeyDictionary
 
 import torch
@@ -140,25 +140,20 @@ class ModelShareEngine:
         device = torch.device(
             current_platform.device_type, torch.accelerator.current_device_index()
         )
-        tensors, wait_copy = get_mover(seed["backend"]).start_fill(
-            manifest, seed, device
-        )
-
-        def finish() -> None:
-            try:
-                wait_copy()
-            finally:
-                acknowledge_lease(self.transport)
-
+        mover = get_mover(seed["backend"])
         can_overlap = (
             self.vllm_config.speculative_config is None
             and not self.model_config.word_embeddings_untied_by_checkpoint
         )
-        handled = False
-        try:
-            if not can_overlap:
-                handled = True
-                finish()
+        with ExitStack() as stack:
+            if can_overlap:
+                tensors, wait_copy = mover.fill_async(manifest, seed, device)
+                stack.callback(acknowledge_lease, self.transport)
+                stack.callback(wait_copy)
+            else:
+                tensors = mover.fill(manifest, seed, device)
+                acknowledge_lease(self.transport)
+
             model = build_model_from_processed_weights(
                 self.vllm_config,
                 self.model_config,
@@ -170,12 +165,7 @@ class ModelShareEngine:
                 load_config=self.vllm_config.load_config,
             )
             if can_overlap:
-                _PENDING_ASYNC_LOADS[model] = finish
-                handled = True
-        finally:
-            if not handled:
-                with suppress(Exception):
-                    finish()
+                _PENDING_ASYNC_LOADS[model] = stack.pop_all().close
         logger.info("Loaded %d tensors from peer (%s)", len(tensors), seed["backend"])
         return model
 

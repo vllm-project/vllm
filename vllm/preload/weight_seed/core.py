@@ -96,7 +96,7 @@ class WeightMover(ABC):
         """Return a seed restricted to the selected storage `indices`."""
         raise NotImplementedError
 
-    def start_fill(
+    def fill_async(
         self,
         manifest: Mapping[str, Any],
         seed: Mapping[str, Any],
