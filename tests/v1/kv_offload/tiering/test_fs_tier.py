@@ -1445,7 +1445,7 @@ def test_canonical_fs_upgrade_isolates_legacy_files(
     tensors[1][0].fill_(93)
     tiers = []
     try:
-        versions = (1, canonical_mapping.CANONICAL_FORMAT_VERSION)
+        versions = (2, canonical_mapping.CANONICAL_FORMAT_VERSION)
         for version, spec, tensor in zip(versions, (old_spec, new_spec), tensors):
             with monkeypatch.context() as patch:
                 patch.setattr(canonical_mapping, "CANONICAL_FORMAT_VERSION", version)
@@ -1478,8 +1478,8 @@ def test_canonical_fs_upgrade_isolates_legacy_files(
                 assert Path(tier.file_mapper.get_file_name(k)).read_bytes() == (
                     tensors[i][0].numpy().tobytes()
                 )
-        assert old.file_mapper.fields["canonical_format"] == f"v1-{family}"
-        assert new.file_mapper.fields["canonical_format"] == f"v2-{family}"
+        assert old.file_mapper.fields["canonical_format"] == f"v2-{family}"
+        assert new.file_mapper.fields["canonical_format"] == f"v3-{family}"
         assert old.file_mapper.base_path != new.file_mapper.base_path
     finally:
         for tier in tiers:
@@ -1758,6 +1758,64 @@ def test_load_materialize_raises_surfaces_original_error(fs_tier):
     # The original allocation error surfaces on the next poll.
     with pytest.raises(RuntimeError, match="alloc fail"):
         tier.get_finished_jobs()
+
+
+def test_canonical_fs_cross_dcp_restart_promotion_and_chunk_isolation(
+    tmp_path, manager_lock
+):
+    """Canonical blocks written at TP=4, DCP=2 (block_size=32) promote cleanly
+    after restart at TP=2, DCP=1 (block_size=64), while a DCP=1 engine using
+    block_size=32, blocks_per_chunk=2 stays isolated."""
+    dcp2_spec = make_gqa_offloading_spec(
+        4, dcp_size=2, canonical=True, total_kv_heads=2, block_size=32
+    )
+    dcp1_spec = make_gqa_offloading_spec(
+        2, dcp_size=1, canonical=True, total_kv_heads=2, block_size=64
+    )
+    chunk2_spec = make_gqa_offloading_spec(
+        2,
+        dcp_size=1,
+        blocks_per_chunk=2,
+        canonical=True,
+        total_kv_heads=2,
+        block_size=32,
+    )
+    chunk_bytes = dcp2_spec.kv_bytes_per_chunk
+    assert chunk2_spec.kv_bytes_per_chunk == chunk_bytes
+    expected = torch.arange(2 * chunk_bytes, dtype=torch.int64).reshape(2, -1)
+    expected = ((expected % 239) + 7).to(torch.uint8)
+    target_keys = [key(40), key(41)]
+
+    run_eviction_and_cross_tp_restart_promotion(
+        make_tier_fn=lambda spec, view, lock: FileSystemTierManager(
+            offloading_spec=spec,
+            parent_ctx=_parent_ctx(view, lock),
+            tier_type="fs",
+            root_dir=str(tmp_path),
+            n_read_threads=2,
+            n_write_threads=2,
+        ),
+        alloc_tensor_fn=lambda n, size: _page_aligned_zero_tensor(n, size, torch.uint8),
+        tp1_spec=dcp2_spec,
+        tp2_spec=dcp1_spec,
+        manager_lock=manager_lock,
+        target_keys=target_keys,
+        evict_keys=[key(42), key(43)],
+        expected=expected,
+    )
+
+    chunk2_tensor = _page_aligned_zero_tensor(2, chunk_bytes, torch.uint8)
+    chunk2_reader = FileSystemTierManager(
+        offloading_spec=chunk2_spec,
+        parent_ctx=_parent_ctx(memoryview(chunk2_tensor.numpy())),
+        tier_type="fs",
+        root_dir=str(tmp_path),
+    )
+    try:
+        assert chunk2_reader.file_mapper.fields["blocks_per_file"] == 2
+        assert lookup_and_wait(chunk2_reader, target_keys) == [LookupResult.MISS] * 2
+    finally:
+        chunk2_reader.shutdown()
 
 
 class TestFSPromotion:

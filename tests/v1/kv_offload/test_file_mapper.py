@@ -225,11 +225,11 @@ def test_canonical_layout_changes_storage_namespace():
     direct = make_mapper_from_offloading_spec()
     canonical = make_mapper_from_offloading_spec(canonical_layout=True)
     assert "canonical_format" not in direct.fields
-    assert canonical.fields["canonical_format"] == "v2-nhd"
+    assert canonical.fields["canonical_format"] == "v3-nhd"
     hnd = make_mapper_from_offloading_spec(
         canonical_layout=True, kv_cache_layout="LBHNC"
     )
-    assert hnd.fields["canonical_format"] == "v2-hnd"
+    assert hnd.fields["canonical_format"] == "v3-hnd"
     assert len({direct.base_path, canonical.base_path, hnd.base_path}) == 3
 
 
@@ -252,7 +252,7 @@ def test_canonical_namespace_does_not_repeat_the_layout():
     fm = make_mapper_from_offloading_spec(
         canonical_layout=True, kv_cache_layout="LBNHC"
     )
-    assert fm.fields["canonical_format"] == "v2-nhd"
+    assert fm.fields["canonical_format"] == "v3-nhd"
     assert "kv_cache_layout" not in fm.fields
 
 
@@ -358,3 +358,25 @@ def test_replicated_layout_run_config_tp_invariant():
     tp2 = make_mapper_from_offloading_spec(tp_size=2, world_size=2, rank=0, **shared)
     tp4 = make_mapper_from_offloading_spec(tp_size=4, world_size=4, rank=2, **shared)
     assert tp2.get_run_config() == tp4.get_run_config()
+
+
+def test_canonical_layout_unifies_replicated_and_non_replicated_mla_namespaces():
+    shared = dict(
+        model_name="mla-model",
+        groups=((64, "mla_layer"),),
+        tokens_per_hash=64,
+        canonical_layout=True,
+        kv_cache_layout="LBHNC",
+        is_parallelism_agnostic=True,
+        parallel_agnostic=True,
+    )
+    mp_dcp1 = make_mapper_from_offloading_spec(
+        tp_size=4, dcp_size=1, world_size=4, replicated_layout=True, **shared
+    )
+    dcp2 = make_mapper_from_offloading_spec(
+        tp_size=4, dcp_size=2, world_size=4, replicated_layout=False, **shared
+    )
+    assert mp_dcp1.base_path == dcp2.base_path
+    assert mp_dcp1.get_run_config() == dcp2.get_run_config()
+    assert "replicated_layout" not in mp_dcp1.fields
+    assert mp_dcp1.fields["canonical_format"] == "v3-hnd"
