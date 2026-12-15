@@ -165,7 +165,11 @@ CASES = {
     "tp8-ep-mxfp8-down": (8, False, (False, True), (15,)),
     "tp4-ep": (4, False, (False, False), (1, 16, 32)),
     "tp4-tpx": (4, True, (False, False), (7, 15)),
+    "tp8-ep-kv-past-4gib": (8, False, (False, False), (7,)),
 }
+# cases whose KV cache passes 4 GiB, a buffer store's 32-bit offset, with the
+# launch's slots in the blocks past it
+KV_PAST_4GIB = {"tp8-ep-kv-past-4gib"}
 STEPS = 2
 KV_BLOCKS, KV_BLOCK = 64, 16
 K_SCALE, V_SCALE = 0.5, 2.0
@@ -342,7 +346,9 @@ def _cos(a: torch.Tensor, b: torch.Tensor) -> float:
     return float(a @ b / (a.norm() * b.norm()))
 
 
-def _check_layer(tp: int, rank: int, device, tpx: bool, mxfp8, widths) -> None:
+def _check_layer(
+    tp: int, rank: int, device, tpx: bool, mxfp8, widths, kv_past_4gib: bool = False
+) -> None:
     from vllm.distributed import get_tp_group
     from vllm.models.ergo.amd.mono import layer as K
     from vllm.models.ergo.amd.mono.common import guard
@@ -385,13 +391,17 @@ def _check_layer(tp: int, rank: int, device, tpx: bool, mxfp8, widths) -> None:
             )
             K.arm_scratch(scratch, s, tp)
             for step in range(STEPS):
-                failures += _check_step(me, key, tensors, scratch, peer, epoch, step)
+                failures += _check_step(
+                    me, key, tensors, scratch, peer, epoch, step, kv_past_4gib
+                )
     finally:
         peer.close()
     assert not failures, failures
 
 
-def _check_step(me, key, tensors, scratch, peer, epoch, step) -> list[str]:
+def _check_step(
+    me, key, tensors, scratch, peer, epoch, step, kv_past_4gib=False
+) -> list[str]:
     from vllm.distributed import get_tp_group
     from vllm.models.ergo.amd.mono import layer as K
     from vllm.models.ergo.amd.mono.common import guard
@@ -407,6 +417,11 @@ def _check_step(me, key, tensors, scratch, peer, epoch, step) -> list[str]:
     positions = torch.randint(0, MAX_POS, (s,), generator=g, device=device)
     slots = torch.randperm(KV_BLOCKS * KV_BLOCK, generator=g, device=device)
     slots = slots[:s].clone()
+    blocks = KV_BLOCKS
+    if kv_past_4gib:
+        # the cache just past 4 GiB, the slots in its last KV_BLOCKS blocks
+        blocks = (1 << 32) // (kvh * KV_BLOCK * 2 * d) + KV_BLOCKS
+        slots += (blocks - KV_BLOCKS) * KV_BLOCK
     if s > 2:
         slots[-1] = -1  # a padding row
     out = {
@@ -416,7 +431,7 @@ def _check_step(me, key, tensors, scratch, peer, epoch, step) -> list[str]:
         "k_out": torch.zeros(s, kvh * d, dtype=BF, device=device),
         "v_out": torch.zeros(s, kvh * d, dtype=BF, device=device),
         "kv_cache": torch.zeros(
-            KV_BLOCKS, kvh, KV_BLOCK, 2 * d, dtype=torch.uint8, device=device
+            blocks, kvh, KV_BLOCK, 2 * d, dtype=torch.uint8, device=device
         ),
     }
     args = tensors | x | out
@@ -472,7 +487,7 @@ def _worker(monkeypatch, tp_size, pp_size, rank, port, case) -> None:
         init_test_distributed_environment(tp_size, pp_size, rank, port)
         ensure_model_parallel_initialized(tp_size, pp_size)
         _, tpx, mxfp8, widths = CASES[case]
-        _check_layer(tp_size, rank, device, tpx, mxfp8, widths)
+        _check_layer(tp_size, rank, device, tpx, mxfp8, widths, case in KV_PAST_4GIB)
 
 
 def _remote(case: str):
