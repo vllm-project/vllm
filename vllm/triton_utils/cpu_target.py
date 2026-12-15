@@ -4,8 +4,10 @@
 
 triton-cpu 3.8.0 targets the host CPU by name only. A guest whose CPU model
 implies AVX-512 (e.g. `skylake-avx512`) while the hypervisor hides it gets
-AVX-512 kernels that die with SIGILL. triton-lang/triton-cpu#350 fixes this;
-delete this file once requirements/cpu.txt pins a triton-cpu release with it.
+AVX-512 kernels that die with SIGILL. Its kernel cache is keyed by
+`platform.machine()` alone, so hosts that share a cache directory load each
+other's kernels. triton-lang/triton-cpu#350 and #354 fix these; delete this
+file once requirements/cpu.txt pins a triton-cpu release with both.
 """
 
 import platform
@@ -20,11 +22,18 @@ def install() -> None:
 
     features = cpu.llvm.get_cpu_features()
     # triton-cpu#350 turns this set into a dict and handles the case itself.
-    if not isinstance(features, set) or "avx512f" in features:
+    if not isinstance(features, set):
+        return
+
+    stock_hash = CPUBackend.hash
+    # Do not load kernels cached by a host with other features or without this fix.
+    CPUBackend.hash = lambda self: (
+        f"{stock_hash(self)}-{','.join(sorted(self.cpu_features))}"
+    )
+    if "avx512f" in features:
         return
 
     set_host_target = cpu.llvm.set_host_target
-    stock_hash = CPUBackend.hash
 
     def set_host_target_without_avx512(module) -> None:
         set_host_target(module)
@@ -39,5 +48,3 @@ def install() -> None:
                 function.add_fn_target_feature("-avx512f")
 
     cpu.llvm.set_host_target = set_host_target_without_avx512
-    # Do not load kernels cached without this fix or by a host with AVX-512.
-    CPUBackend.hash = lambda self: f"{stock_hash(self)}-avx512f"
