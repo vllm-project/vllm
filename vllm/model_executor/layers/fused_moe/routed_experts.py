@@ -974,7 +974,16 @@ class RoutedExperts(PluggableLayer):
                 FusedMoeWeightScaleSupported.GROUP.value,
                 FusedMoeWeightScaleSupported.BLOCK.value,
             ]:
-                scale_refine = getattr(base_quant_method, "weight_scale_refine", None)
+                refine_attr = (
+                    "w2_weight_scale_refine"
+                    if shard_id == "w2"
+                    else "w13_weight_scale_refine"
+                )
+                scale_refine = getattr(base_quant_method, refine_attr, None)
+                if scale_refine is None:
+                    scale_refine = getattr(
+                        base_quant_method, "weight_scale_refine", None
+                    )
                 if (
                     quant_method == FusedMoeWeightScaleSupported.BLOCK.value
                     and scale_refine is not None
@@ -982,12 +991,17 @@ class RoutedExperts(PluggableLayer):
                     # FP8 block scales are stored per (block_n, block_k) tile
                     # of the unsharded weight, while the TP-sharded parameters
                     # use a refined block grid (see Fp8MoEMethod). Upsample the
-                    # scales to the refined grid (lossless: the refined block
-                    # divides the checkpoint block) so per-rank slicing stays
-                    # exact. Dim -2 is the weight's N dim, dim -1 is K.
-                    loaded_weight = loaded_weight.repeat_interleave(
-                        scale_refine[0], dim=-2
-                    ).repeat_interleave(scale_refine[1], dim=-1)
+                    # scales to the refined grid along the sharded axis only
+                    # (lossless: the refined block divides the checkpoint block)
+                    # so per-rank slicing stays exact. Dim -2 is N, dim -1 is K.
+                    if scale_refine[0] > 1:
+                        loaded_weight = loaded_weight.repeat_interleave(
+                            scale_refine[0], dim=-2
+                        )
+                    if scale_refine[1] > 1:
+                        loaded_weight = loaded_weight.repeat_interleave(
+                            scale_refine[1], dim=-1
+                        )
                 self._load_model_weight_or_group_weight_scale(
                     shard_id=shard_id,
                     shard_dim=shard_dim,

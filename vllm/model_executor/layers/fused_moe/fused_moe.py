@@ -1109,8 +1109,8 @@ def invoke_fused_moe_triton_kernel(
     config = config.copy()
     config["SPLIT_K"] = 1
     BLOCK_SIZE_K = config.pop("BLOCK_SIZE_K")
-    if block_shape is not None:
-        BLOCK_SIZE_K = min(BLOCK_SIZE_K, min(block_shape[0], block_shape[1]))
+    if block_shape is not None and block_shape[1] > 0:
+        BLOCK_SIZE_K = min(BLOCK_SIZE_K, block_shape[1])
     use_tma_b = (
         bool(config.pop("USE_TMA", True))
         and use_fp8_w8a8
@@ -1646,12 +1646,15 @@ def get_default_config(
         # that benefits from L2 tile reuse.
         #
         # BLOCK_SIZE_N need not equal block_shape[0]: the kernel indexes block
-        # scales per N element (offs_bn // group_n), so any N tile dividing the
-        # quant block is valid. At decode a 128-wide N tile leaves the gate-up
-        # GEMM SM-bound; a 64-wide tile exposes ~2x the thread blocks, and the
-        # swap-AB kernel keeps it efficient on Hopper down to the smallest
-        # batches, so prefer N=64 through low batch sizes. CUDA only (validated
-        # on NVIDIA); ROCm keeps its prior tile/pipeline sizes.
+        # scales per N element (offs_bn // group_n), so any N tile dividing or
+        # spanning multiples of the quant block is valid. At decode a 128-wide N
+        # tile leaves the gate-up GEMM SM-bound; a 64-wide tile exposes ~2x the
+        # thread blocks, and the swap-AB kernel keeps it efficient on Hopper
+        # down to the smallest batches, so prefer N=64 through low batch sizes.
+        # Conversely, for asymmetric w13 blocks with narrow N (e.g. [32, 128]),
+        # widening to N=64 for M >= 128 halves N-tiles and activation reloads
+        # once batches saturate SMs. CUDA only (validated on NVIDIA); ROCm
+        # keeps its prior tile/pipeline sizes.
         if current_platform.is_rocm():
             block_n = block_shape[0]
             num_stages = num_stages_rocm
@@ -1661,6 +1664,15 @@ def get_default_config(
             # pipeline hides the weight loads; by M=8 it turns occupancy/SMEM
             # bound and the extra stages hurt.
             num_stages = 4 if M <= 4 else 3
+        elif (
+            current_platform.is_cuda()
+            and M >= 128
+            and block_shape[0] < 64 < block_shape[1]
+            and 64 % block_shape[0] == 0
+            and (2 * N) % 64 == 0
+        ):
+            block_n = 64
+            num_stages = 3
         else:
             block_n = block_shape[0]
             num_stages = 3
@@ -1827,6 +1839,7 @@ def fused_experts_op(
     w1_bias: torch.Tensor | None = None,
     w2_bias: torch.Tensor | None = None,
     per_out_ch_quant: bool | None = None,
+    w2_block_shape: list[int] | None = None,
 ) -> torch.Tensor:
     return fused_experts_impl(
         hidden_states,
@@ -1854,6 +1867,7 @@ def fused_experts_op(
         w1_bias,
         w2_bias,
         per_out_ch_quant,
+        w2_block_shape,
     )
 
 
@@ -1883,6 +1897,7 @@ def fused_experts_op_fake(
     w1_bias: torch.Tensor | None = None,
     w2_bias: torch.Tensor | None = None,
     per_out_ch_quant: bool | None = None,
+    w2_block_shape: list[int] | None = None,
 ) -> torch.Tensor:
     return torch.empty_like(hidden_states)
 
@@ -2001,6 +2016,7 @@ def fused_experts(
         block_shape=quant_config.block_shape,
         w1_bias=quant_config.w1_bias,
         w2_bias=quant_config.w2_bias,
+        w2_block_shape=quant_config.w2_block_shape,
     )
 
 
@@ -2048,6 +2064,7 @@ def fused_experts_impl(
     w1_bias: torch.Tensor | None = None,
     w2_bias: torch.Tensor | None = None,
     per_out_ch_quant: bool | None = None,
+    w2_block_shape: list[int] | None = None,
 ) -> torch.Tensor:
     if ocp_mx_scheme is not None:
         raise NotImplementedError(
@@ -2193,16 +2210,34 @@ def fused_experts_impl(
         activation_enum, intermediate_cache2, intermediate_cache1.view(-1, N)
     )
 
+    effective_w2_block_shape = (
+        w2_block_shape if w2_block_shape is not None else block_shape
+    )
     qintermediate_cache2, a2q_scale = moe_kernel_quantize_input(
         A=intermediate_cache2,
         A_scale=a2_scale,
         quant_dtype=quant_dtype,
         per_act_token_quant=per_channel_quant,
-        block_shape=block_shape,
+        block_shape=effective_w2_block_shape,
     )
 
     if expert_map is not None:
         intermediate_cache3.zero_()
+
+    if effective_w2_block_shape != block_shape:
+        down_config = {
+            **try_get_optimal_moe_config(
+                w1.size(),
+                w2.size(),
+                top_k_num,
+                config_dtype,
+                M,
+                block_shape=effective_w2_block_shape,
+            ),
+            "BLOCK_SIZE_M": config["BLOCK_SIZE_M"],
+        }
+    else:
+        down_config = config
 
     dispatch_fused_moe_kernel(
         qintermediate_cache2,
@@ -2217,14 +2252,14 @@ def fused_experts_impl(
         num_tokens_post_padded,
         not apply_router_weight_on_input,
         1,
-        config,
+        down_config,
         compute_type=compute_type,
         use_fp8_w8a8=use_fp8_w8a8,
         use_int8_w8a8=use_int8_w8a8,
         use_int8_w8a16=use_int8_w8a16,
         use_int4_w4a16=use_int4_w4a16,
         per_channel_quant=per_channel_quant,
-        block_shape=block_shape,
+        block_shape=effective_w2_block_shape,
         B_bias=w2_bias,
         per_out_ch_quant=per_out_ch_quant,
         num_input_tokens=num_tokens,

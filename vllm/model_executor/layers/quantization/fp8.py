@@ -8,7 +8,6 @@ import torch
 
 import vllm.envs as envs
 from vllm.config import get_current_vllm_config
-from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.model_executor.kernels.linear import (
     fp8_scaled_mm_is_batch_invariant,
     init_fp8_linear_kernel,
@@ -58,6 +57,7 @@ from vllm.model_executor.layers.quantization.utils.fp8_utils import (
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     GroupShape,
+    QuantKey,
     create_fp8_quant_key,
     is_layer_skipped,
     kFp8Dynamic128Sym,
@@ -510,25 +510,35 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             "weight_scale_inv" if self.block_quant else "weight_scale"
         )
 
-        self.weight_scale_refine: tuple[int, int] | None = None
+        self.w13_weight_scale_refine: tuple[int, int] | None = None
+        self.w2_weight_scale_refine: tuple[int, int] | None = None
         self.moe_block_shape = self.weight_block_size
+        self.w2_moe_block_shape = self.weight_block_size
 
         # Set weight key and activation key for kernel compatibility
+        w2_weight_key: QuantKey | None = None
         if self.block_quant:
             assert self.weight_block_size is not None
-            # Adapt the checkpoint block shape to TP sharding before
+            # Adapt the checkpoint block shapes to TP sharding before
             # building the weight key.
-            self.moe_block_shape, self.weight_scale_refine = (
-                resolve_fp8_moe_weight_block_shape(
-                    self.moe,
-                    self.weight_block_size,
-                    kFp8Dynamic128Sym,
-                    self.quant_config.is_checkpoint_fp8_serialized,
-                )
+            (
+                self.moe_block_shape,
+                self.w2_moe_block_shape,
+                self.w13_weight_scale_refine,
+                self.w2_weight_scale_refine,
+            ) = resolve_fp8_moe_weight_block_shape(
+                self.moe,
+                self.weight_block_size,
+                kFp8Dynamic128Sym,
+                self.quant_config.is_checkpoint_fp8_serialized,
             )
             weight_key = create_fp8_quant_key(
                 static=True, group_shape=GroupShape(*self.moe_block_shape)
             )
+            if self.w2_moe_block_shape != self.moe_block_shape:
+                w2_weight_key = create_fp8_quant_key(
+                    static=True, group_shape=GroupShape(*self.w2_moe_block_shape)
+                )
             activation_key = kFp8Dynamic128Sym
         else:
             weight_key = kFp8StaticTensorSym
@@ -550,6 +560,7 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             weight_key=weight_key,
             activation_key=activation_key,
             allow_vllm_cutlass=False,
+            w2_weight_key=w2_weight_key,
         )
 
     def create_weights(
@@ -570,25 +581,18 @@ class Fp8MoEMethod(FusedMoEMethodBase):
         if self.block_quant:
             assert self.weight_block_size is not None
             assert self.moe_block_shape is not None
-            moe_block_shape = self.moe_block_shape
+            assert self.w2_moe_block_shape is not None
             layer.weight_block_size = self.weight_block_size
-            block_n, block_k = (
-                self.weight_block_size[0],
-                self.weight_block_size[1],
-            )
-            if self.weight_scale_refine is None:
+            if (
+                self.w13_weight_scale_refine is None
+                and self.w2_weight_scale_refine is None
+            ):
                 validate_fp8_block_shape_moe(
                     intermediate_size_per_partition,
                     self.weight_block_size,
                 )
-            else:
-                # Use the refined block grid for the scale parameters; the
-                # loader upsamples the checkpoint scales accordingly.
-                tp_size = get_tensor_model_parallel_world_size()
-                if intermediate_size_per_partition % block_n != 0:
-                    block_n, block_k = moe_block_shape
-                if tp_size > 1 and intermediate_size_per_partition % block_k != 0:
-                    block_n, block_k = moe_block_shape
+            w13_block_n, w13_block_k = self.moe_block_shape
+            w2_block_n, w2_block_k = self.w2_moe_block_shape
 
         # WEIGHTS
         w13_weight = torch.nn.Parameter(
@@ -641,24 +645,27 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                 num_experts, self.moe.w13_num_shards, dtype=torch.float32
             )
             w2_scale_data = torch.ones(num_experts, dtype=torch.float32)
+            self.scale_block_size: list[int] | None = None
+            self.w2_scale_block_size: list[int] | None = None
         else:
             # For block quant, the scales are per block (typically 128x128).
             w13_scale_data = torch.ones(
                 num_experts,
                 self.moe.w13_num_shards
-                * ((intermediate_size_per_partition + block_n - 1) // block_n),
-                (hidden_size + block_k - 1) // block_k,
+                * ((intermediate_size_per_partition + w13_block_n - 1) // w13_block_n),
+                (hidden_size + w13_block_k - 1) // w13_block_k,
                 dtype=torch.float32,
             )
             w2_scale_data = torch.ones(
                 num_experts,
-                (hidden_size + block_n - 1) // block_n,
-                (intermediate_size_per_partition + block_k - 1) // block_k,
+                (hidden_size + w2_block_n - 1) // w2_block_n,
+                (intermediate_size_per_partition + w2_block_k - 1) // w2_block_k,
                 dtype=torch.float32,
             )
-        # The block grid the scales were allocated on, which is the refined one when
-        # the TP shard is not block aligned.
-        self.scale_block_size = [block_n, block_k] if self.block_quant else None
+            # The block grids the scales were allocated on, which are the
+            # refined ones when the TP shard is not block aligned.
+            self.scale_block_size = [w13_block_n, w13_block_k]
+            self.w2_scale_block_size = [w2_block_n, w2_block_k]
         w13_weight_scale = torch.nn.Parameter(w13_scale_data, requires_grad=False)
         w2_weight_scale = torch.nn.Parameter(w2_scale_data, requires_grad=False)
         # Note: name is weight_scale for tensor, weight_scale_inv for block.
@@ -753,6 +760,7 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             weight_key=self.weight_quant_key,
             num_w13_shards=self.moe.w13_num_shards,
             weight_block_size=self.scale_block_size,
+            w2_weight_block_size=self.w2_scale_block_size,
             static_input_scales=self.quant_config.activation_scheme == "static",
             out_dtype=layer.orig_dtype,
         )
@@ -826,6 +834,7 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             a1_scale=a1_scale,
             a2_scale=a2_scale,
             block_shape=self.moe_block_shape,
+            w2_block_shape=self.w2_moe_block_shape,
             per_act_token_quant=self.per_act_token_quant,
             # Weight scales are per-tensor or block-wise, never per-channel, even
             # with per-token activations (VLLM_BATCH_INVARIANT).

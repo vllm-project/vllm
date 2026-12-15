@@ -892,6 +892,11 @@ class FusedMoEExperts(ABC):
         """
         return False
 
+    @classmethod
+    def _supports_asymmetric_block_shape(cls) -> bool:
+        """Whether the kernel supports distinct w13 and w2 block shapes."""
+        return False
+
     #
     # Various helpers for accessing quantization parameters from the
     # quant_config.
@@ -908,6 +913,12 @@ class FusedMoEExperts(ABC):
     @property
     def block_shape(self) -> list[int] | None:
         return self.quant_config.block_shape
+
+    @property
+    def w2_block_shape(self) -> list[int] | None:
+        return (
+            self.quant_config.w2_block_shape if self.block_shape is not None else None
+        )
 
     @property
     def per_act_token_quant(self) -> bool:
