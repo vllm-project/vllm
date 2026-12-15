@@ -13,8 +13,7 @@ keeps its vLLM import and CUDA context across scenarios and only
 re-initializes the distributed environment, so the startup cost is paid once
 per file instead of once per scenario. Sharing workers across tests requires
 one process for the whole file, hence the plain marks of `multi_gpu_marks`
-instead of `multi_gpu_test` (which forks per test, and a forked child cannot
-use the parent's Ray connection).
+instead of `multi_gpu_test`, which starts a new process per test.
 """
 
 import os
@@ -382,8 +381,7 @@ def _shutdown_pool():
 
 
 def _multi_gpu(*, num_gpus: int):
-    """`multi_gpu_test` without the per-test fork, so the tests share one
-    process and can share the Ray workers."""
+    """Apply the GPU marks while sharing the Ray workers across tests."""
 
     def wrap(f):
         for mark in reversed(multi_gpu_marks(num_gpus=num_gpus)):
