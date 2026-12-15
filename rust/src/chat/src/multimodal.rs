@@ -465,7 +465,15 @@ impl MultimodalModelInfo {
                 .map_err(|error| multimodal!("failed to link the model files: {error}"))?
         {
             let dir = dir.as_ref().either(|dir| *dir, tempfile::TempDir::path);
-            let settings = dmm_media_settings(&files, mm_processor_kwargs)?;
+            let mut settings = dmm_media_settings(&files, mm_processor_kwargs)?;
+            let patch = kwargs::dmm_spec_patch(&model_type);
+            for modality in [
+                &mut settings.image,
+                &mut settings.video,
+                &mut settings.audio,
+            ] {
+                modality.spec_patch = patch.clone();
+            }
             match resolve_dmm_family(dir, &tokenizer, sampling_rate, &settings) {
                 Ok(found) => family = found,
                 Err(error) => refusal = Some(error),
@@ -762,18 +770,19 @@ fn resolve_dmm_family(
             Err(error) => drop(refused.get_or_insert(error)),
         }
     }
-    let mut spec = match (served, refused) {
+    let spec = match (served, refused) {
         (Some(served), _) => served.spec,
         (None, Some(error)) => return Err(error),
         (None, None) => unreachable!("three modality specs"),
     };
-    let Some(row) = kwargs::dmm_family(&mut spec, sampling_rate) else {
+    let Some(row) = kwargs::dmm_family(&spec, sampling_rate) else {
         return Ok(None);
     };
-    let processor = dynamo_multimodal::registry::build_processor(spec)?;
+    let processor: Arc<dyn MmFamilyProcessor> =
+        Arc::from(dynamo_multimodal::registry::build_processor(spec)?);
     Ok(Some(Family {
-        processor: Arc::from(processor),
-        kwargs: row.kwargs,
+        kwargs: (row.kwargs).unwrap_or_else(|| kwargs::engine_fields(Arc::clone(&processor))),
+        processor,
         placeholders: (row.placeholders)
             .map(|id| id.and_then(|id| tokenizer.id_to_token(id as u32))),
         image_tag: row.placeholders[0].filter(|_| row.tags_images),

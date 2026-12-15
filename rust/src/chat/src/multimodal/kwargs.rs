@@ -7,13 +7,16 @@
 
 use std::sync::Arc;
 
-use dynamo_multimodal::models::glm5_next::{Glm5NextVideoBudget, Glm5NextVideoFit};
+use dynamo_multimodal::engine_fields::FieldLayout;
 use dynamo_multimodal::models::muse_spark::MuseSparkAudioSpec;
-use dynamo_multimodal::processor::{Geometry, Modality, ProcessedItem, Tensor, TensorData};
+use dynamo_multimodal::processor::{
+    Geometry, MmFamilyProcessor, Modality, ProcessedItem, Tensor, TensorData,
+};
 use dynamo_multimodal::registry::ProcessorSpec;
 use dynamo_multimodal::video::VideoOptions;
 use dynamo_multimodal::video::sample::{RequestFps, plan_frames};
 use half::{bf16, f16};
+use serde_json::{Value, json};
 use vllm_engine_core_client::protocol::dtype::ModelDtype;
 use vllm_engine_core_client::protocol::multimodal::{
     MmBatchedField, MmField, MmFieldElem, MmFlatField, MmKwargValue, MmKwargsItem, MmSharedField,
@@ -22,7 +25,7 @@ use vllm_engine_core_client::protocol::multimodal::{
 use vllm_engine_core_client::protocol::tensor::WireTensor;
 
 use super::video::{self, FrameSampler};
-use crate::error::{Error, Result, multimodal};
+use crate::error::{Error, Result, bail_multimodal, multimodal};
 
 /// The items one `process_items` call returned for one modality, and the
 /// dtype its float kwargs take.
@@ -37,7 +40,8 @@ pub(crate) type ItemKwargs = Arc<dyn Fn(&mut Batch, usize) -> Result<MmKwargsIte
 
 /// How this frontend serves a family dmm resolves.
 pub(super) struct DmmRow {
-    pub kwargs: ItemKwargs,
+    /// The family's own kwargs; `None` takes dmm's engine fields.
+    pub kwargs: Option<ItemKwargs>,
     /// The template placeholder token id of each modality it takes (image,
     /// video, audio).
     pub placeholders: [Option<i32>; 3],
@@ -54,21 +58,30 @@ pub(super) struct DmmRow {
     pub video_frames: Option<FrameSampler>,
 }
 
-/// The image placeholder vLLM's Inkling renderer writes; the checkpoint config
-/// leaves `image_token_id` unset.
-const INKLING_IMAGE_TOKEN_ID: i32 = 200_054;
-
 /// The rate a request without `fps` samples Qwen3-VL video at: the reference
 /// video processor's default.
 const QWEN3_VL_VIDEO_FPS: f64 = 2.0;
 
+/// vLLM's knobs beyond the checkpoint for a checkpoint of `model_type`, as a
+/// JSON merge patch on its dmm spec.
+pub(super) fn dmm_spec_patch(model_type: &str) -> Value {
+    match model_type {
+        // vLLM's GLM video reference is the transformers processor.
+        "glm5_next" => json!({"video": {"fit": "pad", "budget": "per_video"}}),
+        // The image placeholder vLLM's Inkling renderer writes; the checkpoint config
+        // leaves `image_token_id` unset.
+        "inkling_mm_model" => json!({"image_token_id": 200_054}),
+        _ => Value::Null,
+    }
+}
+
 /// The row of a family dmm serves; `None` for a family this frontend does not
 /// serve. `sampling_rate` is the checkpoint's audio feature extractor rate.
-pub(super) fn dmm_family(spec: &mut ProcessorSpec, sampling_rate: Option<u32>) -> Option<DmmRow> {
+pub(super) fn dmm_family(spec: &ProcessorSpec, sampling_rate: Option<u32>) -> Option<DmmRow> {
     let ids = spec.model_facts().ok()?.token_ids;
     let image_only = [Some(ids.image), None, None];
     let mut video_frames = None;
-    let (kwargs, placeholders): (ItemKwargs, _) = match spec {
+    let (kwargs, placeholders): (Option<ItemKwargs>, _) = match spec {
         ProcessorSpec::QwenVl(spec) => {
             let video = spec.video.as_ref().map(|video| video.video_token_id);
             if video.is_some() {
@@ -77,14 +90,9 @@ pub(super) fn dmm_family(spec: &mut ProcessorSpec, sampling_rate: Option<u32>) -
                     video::even_rounded(total, fps, requested.unwrap_or(QWEN3_VL_VIDEO_FPS))
                 }) as FrameSampler);
             }
-            (Arc::new(grid_thw), [Some(ids.image), video, None])
+            (None, [Some(ids.image), video, None])
         }
-        ProcessorSpec::Glm5NextImage(glm) => {
-            // vLLM's GLM video reference is the transformers processor.
-            if let Some(video) = &mut glm.planner.video {
-                video.fit = Glm5NextVideoFit::Pad;
-                video.budget = Glm5NextVideoBudget::PerVideo;
-            }
+        ProcessorSpec::Glm5NextImage(_) => {
             let rule = spec.frame_rule().ok().flatten();
             if let Some(rule) = rule {
                 video_frames = Some(Arc::new(
@@ -95,31 +103,19 @@ pub(super) fn dmm_family(spec: &mut ProcessorSpec, sampling_rate: Option<u32>) -
                     },
                 ) as FrameSampler);
             }
-            (
-                Arc::new(grid_thw),
-                [Some(ids.image), rule.and(ids.video), None],
-            )
+            (None, [Some(ids.image), rule.and(ids.video), None])
         }
-        ProcessorSpec::KimiK25(_) => (Arc::new(|b, i| moonvit(b, i, "grid_thws")), image_only),
-        ProcessorSpec::KimiK3(_) => (Arc::new(|b, i| moonvit(b, i, "image_grid_thw")), image_only),
-        ProcessorSpec::DeepseekV41(spec) => {
-            let ratio = i64::from(spec.geometry.vision_downsample_ratio);
-            (Arc::new(move |b, i| deepseek_v41(b, i, ratio)), image_only)
-        }
-        ProcessorSpec::Gemma4(_) => (Arc::new(gemma4), image_only),
-        ProcessorSpec::Llama4(spec) => (Arc::new(llama4), [Some(spec.image_id), None, None]),
-        ProcessorSpec::Llava(_) => (Arc::new(llava), image_only),
-        ProcessorSpec::LlavaNext(_) => (Arc::new(llava_next), image_only),
-        ProcessorSpec::Phi3V(_) => (Arc::new(phi3_v), image_only),
-        ProcessorSpec::Step3Vl(_) => (Arc::new(step3_vl), image_only),
-        ProcessorSpec::MuseSpark(_) => (Arc::new(muse_spark), image_only),
-        ProcessorSpec::Inkling(spec) => {
-            spec.image_token_id = INKLING_IMAGE_TOKEN_ID;
-            (
-                Arc::new(inkling),
-                [Some(INKLING_IMAGE_TOKEN_ID), None, None],
-            )
-        }
+        ProcessorSpec::KimiK25(_)
+        | ProcessorSpec::KimiK3(_)
+        | ProcessorSpec::DeepseekV41(_)
+        | ProcessorSpec::Gemma4(_)
+        | ProcessorSpec::Llava(_) => (None, image_only),
+        ProcessorSpec::Llama4(spec) => (Some(Arc::new(llama4)), [Some(spec.image_id), None, None]),
+        ProcessorSpec::LlavaNext(_) => (Some(Arc::new(llava_next)), image_only),
+        ProcessorSpec::Phi3V(_) => (Some(Arc::new(phi3_v)), image_only),
+        ProcessorSpec::Step3Vl(_) => (Some(Arc::new(step3_vl)), image_only),
+        ProcessorSpec::MuseSpark(_) => (Some(Arc::new(muse_spark)), image_only),
+        ProcessorSpec::Inkling(_) => (None, image_only),
         ProcessorSpec::MuseSparkOmni(spec) => {
             if let Some(video) = spec.video.clone() {
                 video_frames = Some(Arc::new(move |total, fps, _, requested: &VideoOptions| {
@@ -132,7 +128,7 @@ pub(super) fn dmm_family(spec: &mut ProcessorSpec, sampling_rate: Option<u32>) -
                 }) as FrameSampler);
             }
             (
-                Arc::new(muse_spark),
+                Some(Arc::new(muse_spark)),
                 [
                     Some(ids.image),
                     ids.video,
@@ -153,74 +149,35 @@ pub(super) fn dmm_family(spec: &mut ProcessorSpec, sampling_rate: Option<u32>) -
     })
 }
 
-/// Qwen-VL and GLM images and video: flat patches sized by their grid.
-fn grid_thw(batch: &mut Batch, index: usize) -> Result<MmKwargsItem> {
-    let item = &mut batch.items[index];
-    let (grid, patches, pixels) = match item.modality {
-        Modality::Video => ("video_grid_thw", "patches_per_video", "pixel_values_videos"),
-        _ => ("image_grid_thw", "patches_per_image", "pixel_values"),
-    };
-    Ok(Kwargs::default()
-        .batched(grid, true, int(aux(item, grid)?)?)
-        .batched(patches, false, scalar(rows(&item.feature)))
-        .flat(pixels, false, float(&mut item.feature, batch.dtype)?)
-        .0)
-}
-
-/// Kimi images: MoonViT patches and their grid, `grid` in dmm's naming.
-fn moonvit(batch: &mut Batch, index: usize, grid: &str) -> Result<MmKwargsItem> {
-    let item = &mut batch.items[index];
-    Ok(Kwargs::default()
-        .batched("grid_thws", true, int(aux(item, grid)?)?)
-        .batched("patches_per_image", false, scalar(rows(&item.feature)))
-        .flat(
-            "pixel_values",
-            false,
-            float(&mut item.feature, batch.dtype)?,
-        )
-        .0)
-}
-
-/// DeepSeek-V4.1 images: patches, the ViT and LLM grids, and the role of each
-/// span position (start, image, row end, end).
-fn deepseek_v41(batch: &mut Batch, index: usize, ratio: i64) -> Result<MmKwargsItem> {
-    let item = &mut batch.items[index];
-    let (vit_h, vit_w) = (
-        int_scalar(aux(item, "n_vit_h")?)?,
-        int_scalar(aux(item, "n_vit_w")?)?,
-    );
-    let (llm_h, llm_w) = ((vit_h + ratio - 1) / ratio, (vit_w + ratio - 1) / ratio);
-    let mut types = vec![0];
-    for _ in 0..llm_h {
-        types.extend(std::iter::repeat_n(1, llm_w as usize));
-        types.push(2);
-    }
-    types.push(3);
-    let types_len = types.len();
-    Ok(Kwargs::default()
-        .batched("llm_grid", true, ints(vec![llm_h, llm_w])?)
-        .flat("patches", false, float(&mut item.feature, batch.dtype)?)
-        .batched("patches_per_image", false, scalar(rows(&item.feature)))
-        .flat("types", true, ints(types)?)
-        .batched("types_per_image", false, scalar(types_len))
-        .batched("vit_grid", true, ints(vec![vit_h, vit_w])?)
-        .0)
-}
-
-fn gemma4(batch: &mut Batch, index: usize) -> Result<MmKwargsItem> {
-    let item = &mut batch.items[index];
-    Ok(Kwargs::default()
-        .batched(
-            "pixel_position_ids",
-            false,
-            unbatch(int(aux(item, "image_position_ids")?)?),
-        )
-        .batched(
-            "pixel_values",
-            false,
-            unbatch(float(&mut item.feature, batch.dtype)?),
-        )
-        .0)
+/// The kwargs of dmm's engine fields of `batch.items[index]`.
+pub(super) fn engine_fields(processor: Arc<dyn MmFamilyProcessor>) -> ItemKwargs {
+    Arc::new(move |batch, index| {
+        let item = &mut batch.items[index];
+        let feature = Tensor {
+            shape: item.feature.shape.clone(),
+            data: TensorData::F32(Vec::new()),
+        };
+        let item = ProcessedItem {
+            modality: item.modality,
+            feature_token_count: item.feature_token_count,
+            feature: std::mem::replace(&mut item.feature, feature),
+            aux: std::mem::take(&mut item.aux),
+            geometry: item.geometry.take(),
+        };
+        let mut kwargs = Kwargs::default();
+        for mut field in processor.engine_fields(item)? {
+            let value = match field.value.data {
+                TensorData::I64(_) => int(&field.value)?,
+                _ => float(&mut field.value, batch.dtype)?,
+            };
+            kwargs = match field.layout {
+                FieldLayout::Batched => kwargs.batched(&field.name, field.keep_on_cpu, value),
+                FieldLayout::Flat => kwargs.flat(&field.name, field.keep_on_cpu, value),
+                _ => bail_multimodal!("engine field `{}` has no vLLM field layout", field.name),
+            };
+        }
+        Ok(kwargs.0)
+    })
 }
 
 /// Llama 4 images: flat tiles and the tile grid, rows by columns.
@@ -240,17 +197,6 @@ fn llama4(batch: &mut Batch, index: usize) -> Result<MmKwargsItem> {
             "pixel_values",
             false,
             float(&mut item.feature, batch.dtype)?,
-        )
-        .0)
-}
-
-fn llava(batch: &mut Batch, index: usize) -> Result<MmKwargsItem> {
-    let item = &mut batch.items[index];
-    Ok(Kwargs::default()
-        .batched(
-            "pixel_values",
-            false,
-            unbatch(float(&mut item.feature, batch.dtype)?),
         )
         .0)
 }
@@ -294,19 +240,6 @@ fn phi3_v(batch: &mut Batch, index: usize) -> Result<MmKwargsItem> {
             MmKwargValue::List(counts),
         )
         .batched(
-            "pixel_values",
-            false,
-            float(&mut item.feature, batch.dtype)?,
-        )
-        .0)
-}
-
-/// Inkling images: flat patches and the patch count of each image.
-fn inkling(batch: &mut Batch, index: usize) -> Result<MmKwargsItem> {
-    let item = &mut batch.items[index];
-    Ok(Kwargs::default()
-        .batched("num_patches", true, scalar(rows(&item.feature)))
-        .flat(
             "pixel_values",
             false,
             float(&mut item.feature, batch.dtype)?,
@@ -523,13 +456,6 @@ pub(crate) fn int(tensor: &Tensor) -> Result<WireTensor> {
     WireTensor::from_i64(tensor.shape.clone(), values.clone()).map_err(Error::Multimodal)
 }
 
-fn int_scalar(tensor: &Tensor) -> Result<i64> {
-    match &tensor.data {
-        TensorData::I64(values) if values.len() == 1 => Ok(values[0]),
-        _ => Err(multimodal!("expected an int64 scalar")),
-    }
-}
-
 pub(crate) fn ints(values: Vec<i64>) -> Result<WireTensor> {
     WireTensor::from_i64(vec![values.len()], values).map_err(Error::Multimodal)
 }
@@ -613,19 +539,6 @@ mod tests {
                 format!("{key}: {field} keep_on_cpu={keep_on_cpu} {dtype} {shape:?}")
             })
             .collect()
-    }
-
-    #[test]
-    fn qwen3_vl_video_names_primary_tensor_and_layouts() {
-        let item = video_item(6, vec![("video_grid_thw", TensorData::I64(vec![1, 2, 3]))]);
-        expect_test::expect![[r#"
-            [
-                "patches_per_video: batched keep_on_cpu=false int64 []",
-                "pixel_values_videos: flat keep_on_cpu=false float32 [6, 4]",
-                "video_grid_thw: batched keep_on_cpu=true int64 [3]",
-            ]
-        "#]]
-        .assert_debug_eq(&layouts(Arc::new(grid_thw), item));
     }
 
     #[test]
