@@ -1103,18 +1103,12 @@ class SparseMLACommonImpl(MLACommonBaseImpl[T], SharedTopkIndicesBuffer, Generic
                     NUM_TOPK_TOKENS=topk.shape[1],
                     return_valid_counts=True,
                 )
-            # A mixed ShardQ step's decode tokens take the index group's
-            # conversion, so its token-sharded ones convert here.
-            elif (
-                topk_start
-                or attn_metadata.kv_gathered
-                or (
-                    self.group_conversion_decode_only
-                    and not (
-                        index_group is not None
-                        and index_group.num_layers > 1
-                        and num_decode_tokens >= num_tokens
-                    )
+            elif attn_metadata.kv_gathered or (
+                self.group_conversion_decode_only
+                and not (
+                    index_group is not None
+                    and index_group.num_layers > 1
+                    and num_decode_tokens >= num_tokens
                 )
             ):
                 physical_topk, valid_counts = triton_convert_req_index_to_global_index(
