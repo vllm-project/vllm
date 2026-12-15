@@ -489,3 +489,55 @@ def test_torchcodec_max_decode_bytes_rejected(dummy_audio_bytes):
             sr=None,
             max_decode_bytes=audio.nbytes - 1,
         )
+
+
+@pytest.mark.parametrize("max_decode_bytes", [63_999, 64_000])
+def test_soundfile_upsampling_counts_toward_decode_limit(max_decode_bytes):
+    """Resampling to a higher sample rate grows the PCM, so the output must
+    count toward the decode limit, not only the native-rate buffer."""
+    payload = _make_flac_bytes(frames=8_000, channels=1, samplerate=8_000)
+    if max_decode_bytes < 64_000:
+        with pytest.raises(ValueError, match="VLLM_MAX_AUDIO_DECODE_BYTES"):
+            load_audio_soundfile(
+                BytesIO(payload),
+                sr=16_000,
+                max_decode_bytes=max_decode_bytes,
+            )
+    else:
+        audio, sample_rate = load_audio_soundfile(
+            BytesIO(payload),
+            sr=16_000,
+            max_decode_bytes=max_decode_bytes,
+        )
+        assert sample_rate == 16_000
+        assert audio.nbytes == 64_000
+
+
+def test_soundfile_upsampling_decode_limit_checked_before_resampling():
+    """An input whose resampled output would exceed the limit must be rejected
+    before the resampler allocates that output."""
+    payload = _make_flac_bytes(frames=8_000, channels=1, samplerate=8_000)
+    with patch.object(audio_module, "resample_audio_pyav") as resample:
+        with pytest.raises(ValueError, match="VLLM_MAX_AUDIO_DECODE_BYTES"):
+            load_audio_soundfile(
+                BytesIO(payload),
+                sr=16_000,
+                max_decode_bytes=40_000,
+            )
+        resample.assert_not_called()
+
+
+def test_soundfile_upsampling_decode_limit_checks_actual_output():
+    """The output-size estimate only admits; the decoded output is what the
+    limit is enforced against."""
+    payload = _make_flac_bytes(frames=8_000, channels=1, samplerate=8_000)
+    output = np.zeros(16_001, dtype=np.float32)
+    with (
+        patch.object(audio_module, "resample_audio_pyav", return_value=output),
+        pytest.raises(ValueError, match="VLLM_MAX_AUDIO_DECODE_BYTES"),
+    ):
+        load_audio_soundfile(
+            BytesIO(payload),
+            sr=16_000,
+            max_decode_bytes=64_000,
+        )
