@@ -33,6 +33,7 @@ from vllm.model_executor.models.interfaces import (
     EagleModelMixin,
     MixtureOfExperts,
     SupportsEagle3,
+    SupportsQuant,
 )
 from vllm.model_executor.models.utils import AutoWeightsLoader, WeightsMapper
 from vllm.models.common.ops.sequence_parallel import (
@@ -306,8 +307,25 @@ class ErgoModel(nn.Module, EagleModelMixin):
         return hidden_states
 
 
-class ErgoForCausalLM(nn.Module, SupportsEagle3, MixtureOfExperts):
+class ErgoForCausalLM(nn.Module, SupportsEagle3, MixtureOfExperts, SupportsQuant):
     hf_to_vllm_mapper = WeightsMapper(
+        # RedHatAI/Ergo-NVFP4 (compressed-tensors MoEExpertPacker output) keeps
+        # the standard Ergo names everywhere except the quantized experts: the
+        # stacked routed experts (`mlp.experts.{up,down}_proj.{weight_packed,
+        # weight_scale, weight_global_scale, input_global_scale}`) and the
+        # shared-expert FP8 block scales (`mlp.shared_experts.*.weight_scale`)
+        # live under `mlp.*`, and its config targets use the transformers
+        # module names (`mlp.*`, `self_attn.qkv_proj`/`o_proj`). The substring
+        # rules below rewrite both the checkpoint weight names and - via
+        # SupportsQuant._maybe_apply_model_mapping - the config's targets onto
+        # this implementation's names.
+        orig_to_new_substr={
+            "mlp.": "feed_forward.",
+            "shared_experts.": "shared_expert.",
+            "self_attn.": "attention.",
+            "qkv_proj": "wqkv",
+            "o_proj": "wo",
+        },
         orig_to_new_prefix={
             "tok_embeddings.": "model.embed_tokens.",
             "layers.": "model.layers.",
