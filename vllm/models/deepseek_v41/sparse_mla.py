@@ -88,7 +88,6 @@ class DeepseekV41SparseSWAMetadataBuilder(DeepseekSparseSWAMetadataBuilder):
             local_slots = cm.slot_mapping.chunk(self.pcp_size)[self.pcp_rank]
             cm = cm.replace(slot_mapping=local_slots)
         metadata = super().build(common_prefix_len, cm, fast_build, replay_start)
-        metadata.pcp_partitioned = cm.pcp_partitioned
         if cm.pcp_partitioned:
             metadata.cache_slot_mapping = common_attn_metadata.slot_mapping
             assert cm.positions is not None
