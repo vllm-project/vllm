@@ -387,7 +387,10 @@ def test_decode_metadata_matches_torch_path(monkeypatch, cls, ratio, adaptive):
         max_num_seqs=64,
         max_num_batched_tokens=2048,
         hf_config_override=dict(
-            index_n_heads=32, index_head_dim=128, candidate_block_size=8
+            index_n_heads=32,
+            index_head_dim=128,
+            index_topk=512,
+            candidate_block_size=8,
         ),
     )
     config.speculative_config = SpeculativeConfig(
