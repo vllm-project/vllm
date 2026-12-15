@@ -1330,7 +1330,9 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         Limitations: a `MultiConnector` nested inside another cannot be
         targeted, and a `MultiConnector` subclass or a connector loaded through
         `kv_connector_module_path` is not recognized by the API-side name
-        check, which rejects a target with 400.
+        check, which rejects a target with 400. Children that share a
+        `kv_connector` name are ambiguous and reachable only together through
+        `RPC_FANOUT`.
 
         """
         assert self._kv_transfer_config is not None
