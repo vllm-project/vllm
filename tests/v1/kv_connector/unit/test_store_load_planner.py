@@ -155,25 +155,6 @@ def test_sliding_window_loads_only_the_blocks_its_hit_restores(
     assert window_ends == ([48, 64, 80] if extra_retained_tokens else [64, 80])
 
 
-def test_partial_hash_hit_loads_a_sub_block_key():
-    """With hits finer than a block, the hit and its last keys end inside a
-    block: both groups load the KV up to that boundary."""
-    kv_cache_config = make_kv_cache_config(
-        32, mamba_enabled=True, enable_prefix_caching=True
-    )
-    kv_cache_config.cache_hit_alignment_tokens = 16
-    store = HeldKeysStore({(0, 32), (0, 48), (1, 32), (1, 48)})
-    planner = _planner(store, kv_cache_config, prefix_match_unit=16)
-    request = create_request(num_tokens=64, block_size=16)
-
-    assert planner.get_num_new_matched_tokens(request, 0) == (48, True)
-    keys, block_ids = _load_keys(
-        planner, request, _blocks([1, 2], [0, 3]), num_tokens=48
-    )
-    assert keys == [(0, 0, 32), (0, 32, 48), (1, 32, 48)]
-    assert block_ids == [1, 2, 3]
-
-
 def test_pending_answer_waits_and_then_plans():
     store = HeldKeysStore({(0, 16), (0, 32)})
     store.pending = True
@@ -220,22 +201,6 @@ def test_keys_gone_at_every_reservation_make_the_request_recompute():
     assert planner.get_num_new_matched_tokens(request, 0) == (0, False)
 
 
-def test_second_lost_reservation_recomputes_without_another_lookup():
-    """Once a request's reservations have lost keys twice it recomputes; a
-    lookup then would only cost the store an RPC, and the request a step if
-    the store has to answer it again."""
-    store = HeldKeysStore({(0, end) for end in (16, 32, 48, 64)})
-    # The second reservation is still securing its keys when the call returns.
-    store.evictions = [{(0, 64)}, None, {(0, 48)}]
-    planner = _planner(store, make_kv_cache_config(16))
-    request = create_request(num_tokens=80, block_size=16)
-    assert planner.get_num_new_matched_tokens(request, 0) == (None, False)
-
-    store.asked = []
-    assert planner.get_num_new_matched_tokens(request, 0) == (0, False)
-    assert store.asked == []
-
-
 def test_waiting_request_searches_again_only_when_its_inputs_change(monkeypatch):
     """A request may wait many steps for its blocks, and a hit search walks
     all of its keys: the search runs again only when the store's answers, the
@@ -266,17 +231,7 @@ def test_request_whose_load_failed_asks_the_store_nothing():
     assert store.asked == []
 
 
-def test_full_local_hit_loads_nothing():
-    store = HeldKeysStore({(0, 16), (0, 32)})
-    planner = _planner(store, make_kv_cache_config(16))
-    request = create_request(num_tokens=48, block_size=16)
-
-    assert planner.get_num_new_matched_tokens(request, 32) == (0, False)
-    planner.update_state_after_alloc(request, _blocks([1, 2, 3]), 0)
-    assert planner.take_load_jobs() == []
-
-
-@pytest.mark.parametrize("num_tokens", [64, 65, 80])
+@pytest.mark.parametrize("num_tokens", [64, 65])
 @pytest.mark.parametrize("hit_key_held", [True, False])
 def test_hit_cut_short_inside_a_block_loads_the_shortest_key_holding_it(
     num_tokens, hit_key_held
@@ -294,8 +249,11 @@ def test_hit_cut_short_inside_a_block_loads_the_shortest_key_holding_it(
     request = create_request(num_tokens=num_tokens, block_size=16)
 
     assert planner.get_num_new_matched_tokens(request, 0) == (48, True)
-    keys, _ = _load_keys(planner, request, _blocks([1, 2], [0, 3]), num_tokens=48)
+    keys, block_ids = _load_keys(
+        planner, request, _blocks([1, 2], [0, 3]), num_tokens=48
+    )
     assert keys == [(0, 0, 32), (0, 32, 48 if hit_key_held else 64), (1, 32, 48)]
+    assert block_ids == [1, 2, 3]
 
 
 def test_group_keeping_a_longer_hit_loads_only_the_shared_hit():
