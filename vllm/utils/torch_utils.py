@@ -260,6 +260,9 @@ def available_cpu_count() -> int:
 # Marks OMP_NUM_THREADS as chosen by vLLM for its worker processes rather than
 # set by the user, so a worker knows it may drop the value once startup is done.
 OMP_NUM_THREADS_SET_BY_VLLM = "VLLM_OMP_NUM_THREADS_SET_BY_VLLM"
+# Caps `startup_omp_num_threads`, for a launcher that starts several vLLM
+# servers on one node and splits the node's CPUs between them.
+STARTUP_OMP_THREADS_CAP = "_VLLM_INTERNAL_STARTUP_OMP_THREADS_CAP"
 
 
 def startup_omp_num_threads(num_local_procs: int) -> int:
@@ -271,7 +274,10 @@ def startup_omp_num_threads(num_local_procs: int) -> int:
     scheduling affinity and any cgroup CPU quota, and doesn't account for the
     other workers sharing the node.
     """
-    return max(1, available_cpu_count() // max(1, num_local_procs))
+    num_threads = max(1, available_cpu_count() // max(1, num_local_procs))
+    if cap := os.environ.get(STARTUP_OMP_THREADS_CAP):
+        num_threads = min(num_threads, int(cap))
+    return num_threads
 
 
 def set_torch_threads_for_runtime() -> None:

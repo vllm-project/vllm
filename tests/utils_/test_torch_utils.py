@@ -5,8 +5,10 @@ import pytest
 import torch
 
 from vllm.platforms import current_platform
+from vllm.utils import torch_utils
 from vllm.utils.torch_utils import (
     OMP_NUM_THREADS_SET_BY_VLLM,
+    STARTUP_OMP_THREADS_CAP,
     LayerName,
     async_tensor_h2d,
     aux_stream,
@@ -204,6 +206,17 @@ def test_startup_omp_num_threads_divides_between_local_workers():
     assert startup_omp_num_threads(2) == available // 2
     # Never zero, however many workers share the node.
     assert startup_omp_num_threads(available * 4) == 1
+
+
+def test_startup_omp_num_threads_respects_launcher_cap(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """A launcher that splits the node between servers caps each share."""
+    monkeypatch.setattr(torch_utils, "available_cpu_count", lambda: 96)
+    monkeypatch.setenv(STARTUP_OMP_THREADS_CAP, "12")
+    assert startup_omp_num_threads(4) == 12
+    # A smaller share from the process's own CPUs still wins.
+    assert startup_omp_num_threads(16) == 6
 
 
 def test_set_torch_threads_for_runtime(restore_torch_threads):

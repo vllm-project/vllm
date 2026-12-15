@@ -27,8 +27,10 @@ from vllm.logger import configure_logging_from_args, init_logger
 from vllm.utils.system_utils import (
     decorate_logs,
     kill_process_tree,
+    set_env_var,
     set_process_title,
 )
+from vllm.utils.torch_utils import STARTUP_OMP_THREADS_CAP, startup_omp_num_threads
 from vllm.v1.engine.utils import get_engine_process_shutdown_timeout
 
 from .launcher import _ENGINE_TEARDOWN_S, NoSignalServer
@@ -424,15 +426,19 @@ class DPSupervisor:
         """Launch vLLM DP Servers on separate GPUs."""
         logger.info("Launching vLLM DP Servers")
         context = multiprocessing.get_context("spawn")
-        for local_rank in range(self.args.data_parallel_size_local):
-            child_args = _build_vllm_dp_server_args(self.args, local_rank)
-            process = context.Process(
-                target=_run_vllm_dp_server,
-                name=f"APIServer_DPRank_{child_args.data_parallel_rank}",
-                args=(child_args,),
-            )
-            process.start()
-            self._processes.append(process)
+        # A child owns one rank, so cap its startup threads at its node share.
+        num_procs = self.args.data_parallel_size_local * _devices_per_rank(self.args)
+        num_threads = str(startup_omp_num_threads(num_procs))
+        with set_env_var(STARTUP_OMP_THREADS_CAP, num_threads):
+            for local_rank in range(self.args.data_parallel_size_local):
+                child_args = _build_vllm_dp_server_args(self.args, local_rank)
+                process = context.Process(
+                    target=_run_vllm_dp_server,
+                    name=f"APIServer_DPRank_{child_args.data_parallel_rank}",
+                    args=(child_args,),
+                )
+                process.start()
+                self._processes.append(process)
 
     async def _probe_all_children(self) -> None:
         """Background coroutine: probes all child endpoints on each interval.

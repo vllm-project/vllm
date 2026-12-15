@@ -137,7 +137,12 @@ can be inferred from `--node-rank` only when `--nnodes` is evenly divisible by
 is rejected and `--data-parallel-rank` must be set explicitly. When multiple
 external-LB ranks are co-located on a node, assign each process a disjoint
 device set with `CUDA_VISIBLE_DEVICES` or `--device-ids`; devices are not
-partitioned automatically between processes.
+partitioned automatically between processes. CPUs are not partitioned either:
+each rank sizes its weight-loading threads for all the CPUs it can use. Set
+`OMP_NUM_THREADS` on each rank to `max(1, usable_cpus // local_gpus)`, where
+`usable_cpus` is the CPU count or CPU quota that the ranks share and
+`local_gpus` is the number of GPUs that they use. vLLM keeps a user-set
+`OMP_NUM_THREADS` during serving.
 
 The coordinator process also runs in this scenario, co-located with the DP rank 0 engine.
 
