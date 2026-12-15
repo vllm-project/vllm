@@ -22,6 +22,7 @@ from vllm.model_executor.layers.mamba.mamba_utils import (
     MambaStateDtypeCalculator,
 )
 from vllm.model_executor.layers.quantization import QuantizationConfig
+from vllm.model_executor.utils import refill_derived
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import direct_register_custom_op
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
@@ -155,19 +156,26 @@ class ZayaCCA(MambaBase, nn.Module):
         self._attention = (attention,)
 
     def process_weights_after_loading(self) -> None:
-        """Lay the grouped conv out as `[heads, tap, in, out]` for the kernel."""
+        """Lay the grouped conv out as `[heads, tap, in, out]` for the kernel.
+
+        Runs again on a weight reload: the derived tensors are refilled in
+        place so captured CUDA graphs keep their addresses, and the cached
+        `cca_qkv` arguments are dropped so `_weights()` rebuilds them.
+        """
+        self._weight_args = None
         heads = self.num_q_heads + self.num_kv_heads
         weight = self.conv_qk_grouped.weight.view(heads, self.head_dim, -1, 2)
-        self.grouped_weight = weight.permute(0, 3, 2, 1).contiguous()
+        refill_derived(self, "grouped_weight", weight.permute(0, 3, 2, 1).contiguous())
         self.depthwise_weight = self.conv_qk_depthwise.weight.view(-1, 2)
         # The delayed value before a request's first token is v_proj_delayed(0)
         delayed_dim = self.num_kv_heads * self.head_dim // 2
         bias = self.proj.bias
-        self.delayed_init = (
-            bias[-delayed_dim:]
+        delayed_init = (
+            bias[-delayed_dim:].clone()  # refill_derived needs its own storage
             if bias is not None
             else self.proj.weight.new_zeros(delayed_dim, dtype=torch.float32)
         )
+        refill_derived(self, "delayed_init", delayed_init)
 
     def forward(
         self, proj: torch.Tensor, positions: torch.Tensor, output: torch.Tensor
