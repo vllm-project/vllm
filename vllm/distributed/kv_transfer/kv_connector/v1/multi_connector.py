@@ -204,6 +204,19 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         return False
 
     @classmethod
+    def requires_split_kv_write_ops(cls, extra_config: dict[str, Any]) -> bool:
+        connectors_config = extra_config.get("connectors", [])
+        for conn_config in connectors_config:
+            temp_ktc = KVTransferConfig(**{"kv_role": "kv_producer", **conn_config})
+            connector_cls = KVConnectorFactory.get_connector_class(temp_ktc)
+            child_extra = conn_config.get("kv_connector_extra_config", {})
+            if getattr(connector_cls, "requires_split_kv_write_ops", lambda _e: False)(
+                child_extra
+            ):
+                return True
+        return False
+
+    @classmethod
     def all_children_support_hma(cls, kv_transfer_config: "KVTransferConfig") -> bool:
         """Return True only if every configured child connector supports HMA."""
         connectors_config = kv_transfer_config.kv_connector_extra_config.get(
@@ -307,7 +320,14 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
     def _build_child_config(
         parent: "KVTransferConfig", child: dict[str, Any]
     ) -> "KVTransferConfig":
-        cfg: dict[str, Any] = {"engine_id": parent.engine_id, **child}
+        cfg: dict[str, Any] = {
+            "engine_id": parent.engine_id,
+            "kv_role": child.get("kv_role", parent.kv_role),
+            "enable_kv_checksum": child.get(
+                "enable_kv_checksum", parent.enable_kv_checksum
+            ),
+            **child,
+        }
         return KVTransferConfig(**cfg)
 
     @classmethod
@@ -375,6 +395,10 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         ret: list[tuple[type[KVConnectorBaseType], VllmConfig]] = []
         for ktc in ktcs:
             temp_config = copy.copy(vllm_config)
+            temp_config._parent_kv_transfer_config = (  # type: ignore[attr-defined]
+                getattr(vllm_config, "_parent_kv_transfer_config", None)
+                or vllm_config.kv_transfer_config
+            )
             temp_config.kv_transfer_config = cls._build_child_config(
                 vllm_config.kv_transfer_config, ktc
             )
@@ -488,6 +512,30 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
     def on_kv_cache_ready(self) -> None:
         for c in self._connectors:
             c.on_kv_cache_ready()
+
+    @property
+    def supports_split_kv_write_hook(self) -> bool:
+        return any(c.supports_split_kv_write_hook for c in self._connectors)
+
+    @property
+    def supports_indexer_kv_hooks(self) -> bool:
+        return any(c.supports_indexer_kv_hooks for c in self._connectors)
+
+    def wait_for_layer_write(self, layer_name: str) -> None:
+        for c in self._connectors:
+            if c.supports_split_kv_write_hook:
+                c.wait_for_layer_write(layer_name)
+
+    def save_kv_layer_write(
+        self,
+        layer_name: str,
+        kv_layer: torch.Tensor,
+        attn_metadata: AttentionMetadata,
+        **kwargs,
+    ) -> None:
+        for c in self._connectors:
+            if c.supports_split_kv_write_hook:
+                c.save_kv_layer_write(layer_name, kv_layer, attn_metadata, **kwargs)
 
     def wait_for_layer_load(self, layer_name: str) -> None:
         for c in self._connectors:
@@ -1150,6 +1198,23 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
                 f"All connectors must use the same layout."
             )
         return next(iter(layouts), None)
+
+    @classmethod
+    def get_kv_cache_config_builder_cls(cls, vllm_config: "VllmConfig") -> str | None:
+        assert vllm_config.kv_transfer_config is not None
+        builders: set[str] = set()
+        for connector_cls, temp_config in cls._get_connector_classes_and_configs(
+            vllm_config
+        ):
+            builder_cls = connector_cls.get_kv_cache_config_builder_cls(temp_config)
+            if builder_cls is not None:
+                builders.add(builder_cls)
+        if len(builders) > 1:
+            raise ValueError(
+                "Conflicting KVCacheConfigBuilder classes in MultiConnector: "
+                f"{sorted(builders)}"
+            )
+        return next(iter(builders), None)
 
     @classmethod
     def build_kv_connector_stats(

@@ -39,6 +39,12 @@ from vllm.model_executor.kernels.attention.dsa.fused_mqa_topk import (
     get_fused_mqa_topk_workspaces,
     use_fused_mqa_topk,
 )
+from vllm.model_executor.layers.attention.kv_transfer_utils import (
+    maybe_save_kv_layer,
+    maybe_save_kv_layer_write,
+    maybe_wait_kv_layer_load,
+    maybe_wait_kv_layer_write,
+)
 from vllm.model_executor.layers.attention.mla_attention import MLACommonMetadata
 from vllm.model_executor.layers.indexer_topk import (
     RADIX_TOPK_WORKSPACE_SIZE,
@@ -806,6 +812,7 @@ def sparse_attn_indexer(
             num_tokens //= get_pcp_group().world_size
         k = k[:num_tokens]
 
+    raw_kv_cache = kv_cache
     if not skip_k_cache_insert:
         assert k is not None
         k, slot_mapping_for_cache = maybe_gather_indexer_k(
@@ -818,6 +825,9 @@ def sparse_attn_indexer(
         # scale_fmt can be None, but the function expects str
         assert scale_fmt is not None
         assert not use_fp4_cache, "Unfused FP4 Insert is not supported yet"
+        maybe_wait_kv_layer_write(
+            k_cache_prefix, fallback_to_load=True, indexer_only=True
+        )
         ops.indexer_k_quant_and_cache(
             k,
             kv_cache,
@@ -825,13 +835,18 @@ def sparse_attn_indexer(
             quant_block_size,
             "mxfp8" if mqa_logits_use_mx_scales() else scale_fmt,
         )
+        maybe_save_kv_layer_write(k_cache_prefix, raw_kv_cache, indexer_only=True)
     dense_mha_layer = _resolve_layer_name(dense_mha_metadata_layer_name)
     if dense_mha_layer and should_skip_indexer_scoring(
         attn_metadata.get(dense_mha_layer), forward_context.cudagraph_runtime_mode
     ):
         # Deliberately leave the buffer untouched; clearing it would be
         # unnecessary work.
+        maybe_wait_kv_layer_load(k_cache_prefix, indexer_only=True)
+        maybe_save_kv_layer(k_cache_prefix, raw_kv_cache, indexer_only=True)
         return topk_indices_buffer
+
+    maybe_wait_kv_layer_load(k_cache_prefix, indexer_only=True)
 
     # The buffer must be pre-filled with -1 (the "no token" sentinel) before the
     # top-k kernels scatter valid indices into it. On the fused deepseek_v32
@@ -1204,6 +1219,7 @@ def sparse_attn_indexer(
                         start,
                         end,
                     )
+                maybe_save_kv_layer(k_cache_prefix, raw_kv_cache, indexer_only=True)
                 return topk_indices_buffer
         # With localized (DCP) seq_lens a row scores only this rank's KV
         # shard: size its logits by that, not by the whole model length.
@@ -1322,6 +1338,7 @@ def sparse_attn_indexer(
                 topk_indices
             )
 
+    maybe_save_kv_layer(k_cache_prefix, raw_kv_cache, indexer_only=True)
     return topk_indices_buffer
 
 

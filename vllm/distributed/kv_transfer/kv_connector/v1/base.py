@@ -462,6 +462,32 @@ class KVConnectorBase_V1(ABC):
         """
         pass
 
+    @property
+    def supports_split_kv_write_hook(self) -> bool:
+        """Whether this connector uses split pre-write / post-write layer hooks."""
+        return False
+
+    @property
+    def supports_indexer_kv_hooks(self) -> bool:
+        """Whether this connector handles sparse indexer KV cache layer hooks."""
+        return False
+
+    def wait_for_layer_write(self, layer_name: str) -> None:
+        """Fence HBM slot reuse or partial-tail restores before writing new KV."""
+        del layer_name
+        return
+
+    def save_kv_layer_write(
+        self,
+        layer_name: str,
+        kv_layer: torch.Tensor,
+        attn_metadata: "AttentionMetadata",
+        **kwargs: Any,
+    ) -> None:
+        """Trigger early async KV save right after new KV slots are written."""
+        del layer_name, kv_layer, attn_metadata, kwargs
+        return
+
     @abstractmethod
     def wait_for_layer_load(self, layer_name: str) -> None:
         """Block until the KV for a specific layer is loaded into vLLM's
@@ -879,6 +905,12 @@ class KVConnectorBase_V1(ABC):
         return False
 
     @classmethod
+    def get_kv_cache_config_builder_cls(cls, vllm_config: "VllmConfig") -> str | None:
+        """Optional `KVCacheConfigBuilder` qualname selected by this connector."""
+        del vllm_config
+        return None
+
+    @classmethod
     def get_required_kvcache_layout(cls, vllm_config: "VllmConfig") -> str | None:
         """Get the required KV cache layout for this connector.
 
@@ -917,6 +949,14 @@ class KVConnectorBase_V1(ABC):
             False otherwise.
 
         """
+        return False
+
+    @classmethod
+    def requires_split_kv_write_ops(cls, extra_config: dict[str, Any]) -> bool:
+        """Whether this connector requires `unified_*_kv_cache_update` custom ops
+        to remain unfused splitting boundaries under `torch.compile` / PIECEWISE.
+        """
+        del extra_config
         return False
 
     def get_finished_count(self) -> int | None:

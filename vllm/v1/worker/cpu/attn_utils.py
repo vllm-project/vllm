@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Sequence
 from contextlib import AbstractContextManager, nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
@@ -76,24 +76,32 @@ def get_kv_cache_layer_configs(
     layer_configs: dict[str, KVCacheLayerConfig] = {}
     layer_type = cast(type[Any], AttentionLayerBase)
     attn_layers = get_layers_from_vllm_config(vllm_config, layer_type)
+    shared_by_target: dict[str, list[str]] = {}
+    for layer_name, attn_module in attn_layers.items():
+        if tgt := getattr(attn_module, "kv_sharing_target_layer_name", None):
+            shared_by_target.setdefault(tgt, []).append(layer_name)
     for layer_name, attn_module in attn_layers.items():
         if getattr(attn_module, "kv_sharing_target_layer_name", None):
             # This layer will use KV cache of the sharing target layer.
             continue
         # Skip modules that don't need KV cache (eg encoder-only attention)
         if layer_config := attn_module.get_kv_cache_config(vllm_config):
-            layer_configs[layer_name] = customize_layer_config(
+            layer_config = customize_layer_config(
                 attn_module.get_attn_backend(), layer_config, layer_name
             )
+            if shared_consumers := tuple(shared_by_target.get(layer_name, ())):
+                layer_config = replace(layer_config, shared_by_layers=shared_consumers)
+            layer_configs[layer_name] = layer_config
     return layer_configs
 
 
-def get_shared_kv_cache_layers(vllm_config: VllmConfig):
-    attn_layers = get_layers_from_vllm_config(vllm_config, Attention)
+def get_shared_kv_cache_layers(vllm_config: VllmConfig) -> dict[str, str]:
+    layer_type = cast(type[Any], AttentionLayerBase)
+    attn_layers = get_layers_from_vllm_config(vllm_config, layer_type)
     return {
         layer_name: kv_tgt_layer
         for layer_name, attn_module in attn_layers.items()
-        if (kv_tgt_layer := attn_module.kv_sharing_target_layer_name)
+        if (kv_tgt_layer := getattr(attn_module, "kv_sharing_target_layer_name", None))
     }
 
 
