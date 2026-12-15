@@ -18,13 +18,15 @@ pytestmark = pytest.mark.skipif(
 )
 
 
+# 16384 is Qwen3.8-27B's qkvz width, which has a tuned AITER config.
+@pytest.mark.parametrize("qkvz_size", [1024, 16384])
 @pytest.mark.parametrize(
     "num_tokens",
     [1, MAX_FUSED_IN_PROJ_QKVZBA_TOKENS, MAX_FUSED_IN_PROJ_QKVZBA_TOKENS + 1, 1000],
 )
 @torch.inference_mode()
-def test_in_proj_qkvzba_matches_dense_gemm(num_tokens: int) -> None:
-    hidden, qkvz_size, ba_size = 5120, 1024, 96
+def test_in_proj_qkvzba_matches_dense_gemm(num_tokens: int, qkvz_size: int) -> None:
+    hidden, ba_size = 5120, 96
     torch.manual_seed(0)
     x = torch.randn(num_tokens, hidden, dtype=torch.bfloat16, device="cuda")
     weight = (
@@ -37,5 +39,5 @@ def test_in_proj_qkvzba_matches_dense_gemm(num_tokens: int) -> None:
         ba = ba.sum(0)
     ref = (x.float() @ weight.float().t()).to(x.dtype)
     torch.testing.assert_close(
-        torch.cat([qkvz, ba.to(x.dtype)], dim=-1), ref, atol=0.5, rtol=1e-2
+        torch.cat([qkvz, ba.to(x.dtype)], dim=-1), ref, atol=6e-2, rtol=1.6e-2
     )

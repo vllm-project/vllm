@@ -1126,6 +1126,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             and self.quant_config is None
             and vllm_config.lora_config is None
             and self.speculative_config is None
+            and not envs.VLLM_BATCH_INVARIANT
         )
 
     def _project_qkvz_ba_rocm(

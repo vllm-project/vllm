@@ -633,8 +633,12 @@ steps:
       - vllm/platforms/rocm.py
       - tests/models/qwen3_5/
       - tests/kernels/mamba/test_gdn_output_projection.py
+      - tests/kernels/mamba/test_gdn_in_proj_qkvzba.py
+      - tests/kernels/mamba/test_gdn_rocm_layout_dispatch.py
       commands:
       - pytest -v -s tests/models/qwen3_5/ tests/kernels/mamba/test_gdn_output_projection.py
+      # AITER's fused GDN decode and dual split-K GEMM are gated on VLLM_ROCM_USE_AITER.
+      - VLLM_ROCM_USE_AITER=1 pytest -v -s tests/kernels/mamba/test_gdn_in_proj_qkvzba.py tests/kernels/mamba/test_gdn_rocm_layout_dispatch.py
 
 - label: ":nvidia: (B200) Nemotron Shortcut"
   key: nemotron-shortcut-unit-tests-b200
