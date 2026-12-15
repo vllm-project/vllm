@@ -29,6 +29,7 @@ from vllm.model_executor.layers.attention.sparse_mla_attention import (
     SparseMLACommonMetadata,
 )
 from vllm.model_executor.layers.mamba.mamba_mixer2 import MambaMixer2
+from vllm.model_executor.models.moss_audio import MossAudioModel
 from vllm.model_executor.models.qwen3_vl import Qwen3VLForConditionalGeneration
 from vllm.multimodal.utils import get_mm_embedding_modalities
 from vllm.platforms import current_platform
@@ -1936,11 +1937,13 @@ def test_profile_mm_embed_input_ids_clears_deepstack_buffer(fail: bool):
 
 
 def test_profile_mm_embed_input_ids_drops_cached_deepstack_tensors():
-    """Models that cache deepstack features as `IntermediateTensors` drop them."""
+    """MOSS-Audio caches deepstack features as `IntermediateTensors` and drops
+    them through its `_clear_deepstack_input_embeds` hook."""
     num_tokens, item_len, hidden_size = 32, 8, 4
 
     class _CachedDeepstackModel(_RecordingModel):
         deepstack_input_embeds: IntermediateTensors | None = None
+        _clear_deepstack_input_embeds = MossAudioModel._clear_deepstack_input_embeds
 
         def embed_input_ids(self, input_ids, multimodal_embeddings=None, **kwargs):
             self.deepstack_input_embeds = IntermediateTensors(

@@ -22,7 +22,6 @@ from vllm.model_executor.models.interfaces import (
 from vllm.model_executor.models.utils import extract_layer_index
 from vllm.multimodal.utils import set_mm_embedding_modality
 from vllm.platforms import current_platform
-from vllm.sequence import IntermediateTensors
 from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import cdiv
 from vllm.utils.mem_utils import MemorySnapshot, format_gib
@@ -828,10 +827,6 @@ def profile_mm_embed_input_ids(
         clear_deepstack = getattr(model, "_clear_deepstack_input_embeds", None)
         if clear_deepstack is not None:
             clear_deepstack(num_tokens)
-        elif isinstance(
-            getattr(model, "deepstack_input_embeds", None), IntermediateTensors
-        ):
-            setattr(model, "deepstack_input_embeds", None)  # noqa: B010
 
 
 def reserve_encoder_cache_residency(
