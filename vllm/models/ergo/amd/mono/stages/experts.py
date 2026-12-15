@@ -32,6 +32,9 @@ from vllm.models.ergo.amd.mono.ops import (
     bf16_pair,
     bf16_round,
     hw_rsq,
+    lds_addr,
+    lds_signal,
+    lds_wait_ge,
     rsrc,
     traced,
     uniform,
@@ -466,6 +469,20 @@ def down_slot(c, u, ops, rgs=None, j=None):
     xs_u = u
     u = u if j is None else j
     red_stride = WAVES * 64 * 4
+    pairs = c["dn_pairs"]
+    if const_expr(pairs):
+        # consecutive slots alternate two `red` pairs, and no barrier closes a
+        # slot: each wave counts its partials in (arrivals of pair u % 2), only
+        # the waves holding output rows wait for all of them and reduce, then
+        # count out; a wave reuses a pair once its last reduction counted out
+        nred = -(-ROWS * s // 64)
+        rnd = u // 2
+        red = red + (u % 2) * (2 * red_stride)
+        arr = lds_addr(c["dnc"]) + (u % 2) * 4
+        done = arr + 8
+        nthr = 64 * nred  # the waves holding output rows
+    else:
+        nthr = ROWS * TILE_M
     for tm in range_constexpr(nt):
         xs = xs0 if const_expr(s <= TILE_M) else _inter_tile_ready(c, xs_u, tm)
         acc0 = fx.Vector.filled(4, 0.0, fx.Float32)
@@ -481,12 +498,20 @@ def down_slot(c, u, ops, rgs=None, j=None):
             acc1 = mfma_a4b8(tiles1[i], xb, acc1, sa1, sb)
         t_cnt = min(TILE_M, s - tm * TILE_M)
         if const_expr(s <= TILE_M):
-            # Dual red buffer (16 KB): reduce both row groups in ONE barrier!
+            # Dual red buffer (16 KB): both row groups reduced in one pass
+            if const_expr(pairs):
+                lds_wait_ge(done, rnd * nred)
             fx.ptr_store(acc0, red + (wave * 64 + lane) * 4)
             fx.ptr_store(acc1, red + (red_stride + (wave * 64 + lane) * 4))
-            gpu.barrier()
+            if const_expr(pairs):
+                if lane == 0:
+                    lds_signal(arr)
+                if wave < nred:
+                    lds_wait_ge(arr, (rnd + 1) * WAVES)
+            else:
+                gpu.barrier()
             sq = fx.Float32(0.0)
-            if tid < ROWS * TILE_M:
+            if tid < nthr:
                 tt, r = tid // ROWS, tid % ROWS
                 tc = fx.min(tt, t_cnt - 1)
                 y0 = bf16_round(row_sum(red, r, tc))
@@ -515,9 +540,13 @@ def down_slot(c, u, ops, rgs=None, j=None):
                 sq = y0 * y0 + y1 * y1
             for off in range_constexpr(4):
                 sq = xred(sq, 1 << off, lambda a, b: a + b)
-            if (tid < ROWS * TILE_M) & (tid % ROWS == 0):
+            if (tid < nthr) & (tid % ROWS == 0):
                 fx.ptr_store(sq, c["ssq_lds"] + (u * sp + tm * TILE_M + tid // ROWS))
-            gpu.barrier()
+            if const_expr(pairs):
+                if (wave < nred) & (lane == 0):
+                    lds_signal(done)
+            else:
+                gpu.barrier()
         else:
             # Single red buffer (8 KB) to stay <= 160 KB LDS at s=32, local=64
             sq = fx.Float32(0.0)

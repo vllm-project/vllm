@@ -25,6 +25,7 @@ import flydsl.compiler as flyc
 import flydsl.expr as fx
 import msgspec
 import torch
+from flydsl.compiler.protocol import dsl_size_of
 from flydsl.expr import const_expr
 from flydsl.expr.typing import Int32, Int64
 
@@ -63,6 +64,7 @@ TAG_SLOTS = 256
 FLAGS_OFF = 0  # the guard's peer flags, the peer buffer's first bytes
 R0 = NRED  # the router's CTAs: 64 .. 127
 U0 = R0 + 64  # the shared up's CTAs: 128 .. 255
+LDS_BYTES = 160 * 1024  # a CTA's LDS
 STAGES = ("x", "route", "ug", "down", "experts", "all")
 
 _STREAM = fx.Stream(None)
@@ -307,18 +309,28 @@ def build_layer(key: LayerBuild):
         xq: XqLds
         y: YLds
 
-    @fx.struct
-    class Smem:
-        red: fx.Array[fx.Float32, (2 if s <= L.TILE_M else 1) * WAVES * 64 * 4, 16]
-        rs: fx.Array[fx.Float32, 16, 16]
-        route: fx.Array[fx.Int32, sp * 2 * L.TOPK, 16]
-        flag: fx.Array[fx.Int32, nexp, 16]
-        expert: fx.Array[fx.Int32, nslot, 16]
-        kof: fx.Array[fx.Int32, nslot * sp, 16]
-        scan: fx.Array[fx.Int32, WAVES, 16]
-        ssq: fx.Array[fx.Float32, ylocal * sp, 16]
-        rstd: fx.Array[fx.Float32, sp * L.TOPK, 16]
-        stats: fx.Array[fx.Float32, sp * B.STAT_SLOTS, 16]
+    def smem(red_halves):
+        @fx.struct
+        class Smem:
+            red: fx.Array[fx.Float32, red_halves * WAVES * 64 * 4, 16]
+            rs: fx.Array[fx.Float32, 16, 16]
+            route: fx.Array[fx.Int32, sp * 2 * L.TOPK, 16]
+            flag: fx.Array[fx.Int32, nexp, 16]
+            expert: fx.Array[fx.Int32, nslot, 16]
+            kof: fx.Array[fx.Int32, nslot * sp, 16]
+            scan: fx.Array[fx.Int32, WAVES, 16]
+            ssq: fx.Array[fx.Float32, ylocal * sp, 16]
+            rstd: fx.Array[fx.Float32, sp * L.TOPK, 16]
+            stats: fx.Array[fx.Float32, sp * B.STAT_SLOTS, 16]
+            dnc: fx.Array[fx.Int32, 4, 16]  # `E.down_slot`'s counts by `red` pair
+
+        return Smem
+
+    # down alternates two `red` pairs by slot (`E.down_slot`) where they fit
+    dn_pairs = s <= L.TILE_M and (
+        dsl_size_of(smem(4)) + dsl_size_of(StageLds) <= LDS_BYTES
+    )
+    Smem = smem(4 if dn_pairs else 2 if s <= L.TILE_M else 1)
 
     keyed = key_tuple(key, SOURCES)
     name = f"ergo_mono_layer_tp{tp}_s{s}" + ("_tpx" if tpx else "")
@@ -416,6 +428,8 @@ def build_layer(key: LayerBuild):
                 "poll": mb.poll,
                 "poll_masked": mb.poll_masked,
                 "red": lds.red.ptr,
+                "dn_pairs": dn_pairs,
+                "dnc": lds.dnc.ptr,
                 "rs": lds.rs.ptr,
                 "xl": st_lds.o.peek().xl.ptr,
                 "xq_lds": st_lds.xq.peek().xq.ptr,
@@ -490,6 +504,8 @@ def build_layer(key: LayerBuild):
                     "par_half": pr["par_half"],
                     "tpx_offs": pr["offs"],
                 }
+            if tid < 4:
+                fx.ptr_store(fx.Int32(0), c["dnc"] + tid)
             if const_expr(key.timeline):
                 c["tl"] = timeline_row(scratch, scr["tl"][0], bid)
             stamp(c, 0)

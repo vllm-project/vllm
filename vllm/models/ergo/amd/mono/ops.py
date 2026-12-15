@@ -456,3 +456,44 @@ def sched_barrier():
     """Keep issued loads where they are (the scheduler would sink them to their
     use)."""
     rocdl.sched_barrier(0)
+
+
+def lds_addr(ptr):
+    """The LDS byte address of an LDS pointer, as an i32."""
+    return fx.Int32(fx.ptrtoint(ptr))
+
+
+def lds_signal(addr):
+    """Add 1 to the LDS word at byte address `addr` once this wave's earlier
+    LDS accesses are done (an `lgkmcnt` wait, no `vmcnt` drain). Call from one
+    lane."""
+    llvm.inline_asm(
+        res=None,
+        operands_=[fx.Int32(addr).ir_value(), fx.Int32(1).ir_value()],
+        asm_string="s_waitcnt lgkmcnt(0)\nds_add_u32 $0, $1",
+        constraints="v,v,~{memory}",
+        has_side_effects=True,
+    )
+
+
+def lds_read_now(addr):
+    """The LDS word at byte address `addr`, re-read on every call (a
+    side-effecting load, so not hoisted out of a spin loop; the memory clobber
+    keeps later LDS reads behind it)."""
+    return fx.Int32(
+        llvm.inline_asm(
+            T.i32,
+            [fx.Int32(addr).ir_value()],
+            "ds_read_b32 $0, $1\ns_waitcnt lgkmcnt(0)",
+            "=v,v,~{memory}",
+            has_side_effects=True,
+        )
+    )
+
+
+@traced
+def lds_wait_ge(addr, target):
+    """Spin until the LDS word at byte address `addr` is >= `target`."""
+    v = lds_read_now(addr)
+    while v < target:
+        v = lds_read_now(addr)
