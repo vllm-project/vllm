@@ -2573,45 +2573,49 @@ class MooncakeStoreWorker:
         """
         if self._capacity_only:
             return [False] * len(keys)
-        # Store object -> its index.
-        objects: dict[str, int] = {}
-        # The keys of one block are prefixes of each other. In the token order
-        # core sends them, a block's Store chunks are walked once: each key
-        # continues the block's walk past its last full chunk, and restarts it
-        # only if the key ends before that point. Per key: whether it restarts
-        # the walk, the objects of the full chunks it walks, and those of its
-        # partial last chunk.
-        walks: list[tuple[bool, list[int], list[int]]] = []
-        block: tuple[int, int] | None = None
+        # The Store chunks of the keys, each once: the end of its objects in
+        # `names`, and for a full chunk the full chunk before it in its block
+        # (-1 for the first). The keys of a block are prefixes of each other
+        # and come in token order, so a block's chunks, those process_tokens
+        # walks, are walked once unless a key ends before the walked chunks.
+        names: list[str] = []
+        chunk_slots: dict[int, int] = {}
+        names_end: list[int] = []
+        prev_full: list[int] = []
+        # Per key: its last full chunk and its partial last chunk, -1 if none.
+        key_full: list[int] = []
+        key_tail: list[int] = []
+        num_dbs = len(self.token_dbs)
+        block_g = block_start = full = -1
         walked = 0
         for group_id, start, end in keys:
             g_idx = self.store_group_ids[group_id]
+            if g_idx != block_g or start != block_start or end < walked:
+                block_g, block_start, walked, full = g_idx, start, start, -1
             db = self.token_dbs[g_idx]
-            restart = block != (g_idx, start) or end < walked
-            if restart:
-                block, walked = (g_idx, start), start
-            full: list[int] = []
-            tail: list[int] = []
-            for chunk_start, chunk_end, chunk_hash in db.process_tokens(
-                end, block_hashes, walked
-            ):
-                hash_hex = chunk_hash.hex()
-                chunk = [
-                    objects.setdefault(
-                        PoolKey.build_key_string(key_prefix, hash_hex), len(objects)
-                    )
-                    for key_prefix in self._lookup_key_prefixes[g_idx]
-                ]
-                if chunk_end - chunk_start == db.chunk_size:
-                    full += chunk
-                    walked = chunk_end
+            size = db.chunk_size
+            tail = -1
+            for chunk_id in range(cdiv(walked, size), cdiv(end, size)):
+                chunk_end = min((chunk_id + 1) * size, end)
+                is_full = chunk_end - chunk_id * size == size
+                slot = chunk_slots.setdefault(
+                    chunk_end * num_dbs + g_idx, len(names_end)
+                )
+                if slot == len(names_end):
+                    hash_hex = block_hashes[chunk_end // db.hash_block_size - 1].hex()
+                    for key_prefix in self._lookup_key_prefixes[g_idx]:
+                        names.append(PoolKey.build_key_string(key_prefix, hash_hex))
+                    names_end.append(len(names))
+                    prev_full.append(full if is_full else -1)
+                if is_full:
+                    full, walked = slot, chunk_end
                 else:
-                    tail = chunk
-            walks.append((restart, full, tail))
-        if not objects:
+                    tail = slot
+            key_full.append(full)
+            key_tail.append(tail)
+        if not names:
             return [False] * len(keys)
 
-        names = list(objects)
         store = self.store
         assert store is not None
         exists_fn = (
@@ -2652,16 +2656,17 @@ class MooncakeStoreWorker:
             return None
 
         held = [value == 1 for value in res]
-        present: list[bool] = []
-        # Whether the full chunks walked so far in the current block are held.
-        prefix_held = True
-        for restart, full, tail in walks:
-            if restart:
-                prefix_held = True
-            if full:
-                prefix_held = prefix_held and all(map(held.__getitem__, full))
-            present.append(prefix_held and all(map(held.__getitem__, tail)))
-        return present
+        # Per chunk: whether its objects, and for a full chunk those of every
+        # full chunk before it in its block, are held.
+        chunk_held: list[bool] = []
+        begin = 0
+        for stop, prev in zip(names_end, prev_full):
+            chunk_held.append(all(held[begin:stop]) and (prev < 0 or chunk_held[prev]))
+            begin = stop
+        return [
+            (full < 0 or chunk_held[full]) and (tail < 0 or chunk_held[tail])
+            for full, tail in zip(key_full, key_tail)
+        ]
 
     def get_kv_events(self) -> list[BlockStored]:
         if self.enable_kv_events and self.kv_send_thread is not None:

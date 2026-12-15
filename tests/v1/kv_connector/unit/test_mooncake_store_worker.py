@@ -5368,6 +5368,15 @@ def test_presence_requires_every_store_chunk_of_a_key(
 
     assert _present(worker, keys, hashes) == expected
     assert _present(worker, keys[::-1], hashes) == expected[::-1]
+    # The chunks asked are those a load of the keys reads.
+    names = worker.store.batch_is_exist.call_args.args[0]
+    assert sorted(name.rsplit("@", 1)[1] for name in names) == sorted(
+        {
+            chunk_hash.hex()
+            for _, start, end in keys
+            for *_, chunk_hash in worker.token_dbs[0].process_tokens(end, hashes, start)
+        }
+    )
 
 
 def test_presence_requires_all_dcp_rank_namespaces():
