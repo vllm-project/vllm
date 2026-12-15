@@ -116,9 +116,12 @@ class TileGemm161 {
 }  // namespace
 
 // This is a general but naive implementation based on vector instructions
-template <typename scalar_t, int64_t head_dim, typename kv_cache_scalar_t>
-class AttentionImpl<ISA::VEC16, scalar_t, head_dim, kv_cache_scalar_t>
-    : public AttentionImpl<ISA::VEC, scalar_t, head_dim, kv_cache_scalar_t> {
+template <typename scalar_t, int64_t head_dim, typename kv_cache_scalar_t,
+          int64_t head_dim_v>
+class AttentionImpl<ISA::VEC16, scalar_t, head_dim, kv_cache_scalar_t,
+                    head_dim_v>
+    : public AttentionImpl<ISA::VEC, scalar_t, head_dim, kv_cache_scalar_t,
+                           head_dim_v> {
  public:
   using query_t = scalar_t;
   using q_buffer_t = float;
@@ -133,6 +136,7 @@ class AttentionImpl<ISA::VEC16, scalar_t, head_dim, kv_cache_scalar_t>
       16;  // headdim num unit of PV phase
   constexpr static int64_t MaxQHeadNumPerIteration = 16;
   constexpr static int64_t HeadDim = head_dim;
+  constexpr static int64_t HeadDimV = head_dim_v;
   constexpr static ISA ISAType = ISA::VEC16;
   constexpr static bool scale_on_logits = false;  // apply scale on q_buffer
 
@@ -155,8 +159,8 @@ class AttentionImpl<ISA::VEC16, scalar_t, head_dim, kv_cache_scalar_t>
   // BlockSizeAlignment tokens in a block
   constexpr static int64_t v_cache_token_group_stride(
       const int32_t block_size) {
-    return head_dim * BlockSizeAlignment;  // layout of v_cache is [block_size,
-                                           // head_dim], row-major
+    return head_dim_v * BlockSizeAlignment;  // layout of v_cache is
+                                             // [block_size, head_dim_v]
   }
 
   // v_cache_head_group_stride: stride of V cache when move to next
