@@ -271,17 +271,22 @@ def test_real_mooncake_replicate_config_subbatch_slicing() -> None:
 
         assert svc.put(ks, addrs, sizes, cfg) == [0] * 6
         by_k = {ck[0]: cc for ck, cc, _ in store.puts}
-        pub_props = [
+        pub_fields = [
             name
             for name, member in type(cfg).__dict__.items()
-            if not name.startswith("_") and isinstance(member, property)
+            if not name.startswith("_")
+            and isinstance(
+                member,
+                (property, types.GetSetDescriptorType, types.MemberDescriptorType),
+            )
         ]
+        assert "group_ids" in pub_fields
         for fk, sl in (("k0", slice(0, 2)), ("k2", slice(2, 4)), ("k4", slice(4, 6))):
             sub = by_k[fk]
             assert isinstance(sub, ms.ReplicateConfig) and sub is not cfg
-            for prop in pub_props:
-                expected = groups[sl] if prop == "group_ids" else getattr(cfg, prop)
-                assert getattr(sub, prop) == expected, f"Mismatch on {prop}"
+            for field in pub_fields:
+                expected = groups[sl] if field == "group_ids" else getattr(cfg, field)
+                assert getattr(sub, field) == expected, f"Mismatch on {field}"
 
         store.pb = None
         plain = ms.ReplicateConfig()
