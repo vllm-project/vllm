@@ -17,9 +17,12 @@ import pytest
 from vllm.model_executor.layers.mamba.ops.mamba_ssm import (
     _get_default_ssm_launch_config,
     _try_get_optimal_ssm_config_cached,
+    get_ssm_autotune_config_file_path,
     get_ssm_config_file_name,
     get_ssm_configs,
     get_ssm_device_name,
+    has_static_ssm_configs,
+    load_ssm_autotune_configs,
     save_ssm_configs,
     try_get_optimal_ssm_config,
 )
@@ -197,6 +200,9 @@ def test_empty_config_falls_back_to_heuristic(monkeypatch, tmp_path):
     _write_config(tmp_path, dstate=64, payload={})
 
     monkeypatch.setenv("VLLM_TUNED_CONFIG_FOLDER", str(tmp_path))
+    monkeypatch.setattr(
+        "vllm.model_executor.layers.mamba.ops.mamba_ssm._CONFIGS_DIR", str(tmp_path)
+    )
     _clear_caches()
 
     dstate = 64
@@ -222,6 +228,29 @@ def _isolated_autotune_cache(monkeypatch, tmp_path):
     _clear_caches()
     yield
     _clear_caches()
+
+
+def test_invalid_buckets_do_not_hide_valid_configs(monkeypatch, tmp_path):
+    key = (_HEADDIM, 16, _CACHE_DTYPE)
+    invalid = {
+        "8": {"BLOCK_SIZE_M": 16},
+        "16": {"BLOCK_SIZE_M": 0, "num_warps": 2},
+        "32": {"BLOCK_SIZE_M": 8, "num_warps": True},
+        "64": {"BLOCK_SIZE_M": 8, "num_warps": 3},
+    }
+    _write_config(tmp_path, dstate=16, payload=invalid)
+    monkeypatch.setenv("VLLM_TUNED_CONFIG_FOLDER", str(tmp_path))
+    assert not has_static_ssm_configs(*key)
+
+    valid = {"BLOCK_SIZE_M": 16, "num_warps": 2}
+    triton_autotune.atomic_write_json(
+        get_ssm_autotune_config_file_path(*key), {**invalid, "128": valid}
+    )
+    assert load_ssm_autotune_configs(*key) == {128: valid}
+    assert try_get_optimal_ssm_config(_HEADDIM, 16, 1, 8, _CACHE_DTYPE, False) == (
+        16,
+        2,
+    )
 
 
 def test_tuned_tables_are_read_only_once_enabled(monkeypatch, tmp_path):

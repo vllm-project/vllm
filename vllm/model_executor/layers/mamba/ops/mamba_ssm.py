@@ -17,6 +17,7 @@ from vllm.config import get_current_vllm_config_or_none
 from vllm.logger import init_logger
 from vllm.model_executor.layers.mamba.ops.triton_helpers import fast_exp
 from vllm.model_executor.warmup.triton_autotune import (
+    Config,
     atomic_write_json,
     get_autotune_cache_dir,
     read_config_json,
@@ -65,10 +66,28 @@ def _canonical_cache_dtype(cache_dtype: str) -> str:
     return "float16" if cache_dtype == "bfloat16" else cache_dtype
 
 
+def _read_ssm_configs(path: str) -> dict[int, Config]:
+    """Ignore metadata and invalid buckets without losing valid neighbors."""
+    configs = {}
+    for key, cfg in (read_config_json(path) or {}).items():
+        if not isinstance(cfg, dict):
+            continue
+        try:
+            batch = int(key)
+        except ValueError:
+            continue
+        params = cfg.get("BLOCK_SIZE_M"), cfg.get("num_warps")
+        if batch > 0 and all(
+            type(v) is int and v > 0 and v.bit_count() == 1 for v in params
+        ):
+            configs[batch] = cfg
+    return configs
+
+
 @functools.cache
 def get_ssm_configs(
     headdim: int, dstate: int, cache_dtype: str, read_tuned: bool = True
-) -> dict[int, Any] | None:
+) -> dict[int, Config] | None:
     """Return tuned (BLOCK_SIZE_M, num_warps) configs for *selective_state_update*
     keyed by `effective_batch = batch * nheads`, or `None` if no config
     file is found for the (headdim, dstate, cache_dtype, device) combination.
@@ -99,16 +118,13 @@ def get_ssm_configs(
     config_file_paths.append(os.path.join(_CONFIGS_DIR, json_file_name))
 
     for path in config_file_paths:
-        raw = read_config_json(path)
-        if raw is not None:
+        if configs := _read_ssm_configs(path):
             logger.info_once(
                 "Using SSM config from %s for selective_state_update.",
                 path,
                 scope="global",
             )
-            # triton_version included in the config file only for reference
-            raw.pop("triton_version", None)
-            return {int(k): v for k, v in raw.items() if k.isdigit()}
+            return configs
 
     # Memory profiling looks configs up before kernel warmup enables the tuned
     # tables, so the default is expected there.
@@ -232,24 +248,21 @@ def has_static_ssm_configs(headdim: int, dstate: int, cache_dtype: str) -> bool:
     )
     folders = [envs.VLLM_TUNED_CONFIG_FOLDER, _CONFIGS_DIR]
     return any(
-        folder is not None
-        and read_config_json(os.path.join(folder, json_file_name)) is not None
+        _read_ssm_configs(os.path.join(folder, json_file_name))
         for folder in folders
+        if folder is not None
     )
 
 
 def load_ssm_autotune_configs(
     headdim: int, dstate: int, cache_dtype: str
-) -> dict[int, dict[str, int]]:
+) -> dict[int, Config]:
     path = get_ssm_autotune_config_file_path(headdim, dstate, cache_dtype)
-    raw = read_config_json(path)
-    if raw is None:
-        return {}
-    return {int(k): v for k, v in raw.items() if k.isdigit()}
+    return _read_ssm_configs(path)
 
 
 def save_ssm_configs(
-    headdim: int, dstate: int, cache_dtype: str, configs: dict[int, dict[str, int]]
+    headdim: int, dstate: int, cache_dtype: str, configs: dict[int, Config]
 ) -> str:
     path = get_ssm_autotune_config_file_path(headdim, dstate, cache_dtype)
     atomic_write_json(
