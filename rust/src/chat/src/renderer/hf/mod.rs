@@ -24,6 +24,7 @@ use crate::{
     AssistantContentBlock, AssistantMessageExt, ChatTool, Error, LoadModelBackendsOptions,
 };
 
+mod control_tokens;
 mod developer;
 mod error;
 mod format;
@@ -31,7 +32,7 @@ mod generation;
 mod template;
 mod tojson;
 
-pub(crate) use template::template_literal_text;
+pub(crate) use control_tokens::select_control_tokens;
 pub use template::{load_chat_template, resolve_chat_template};
 
 pub use self::format::ChatTemplateContentFormatOption;
