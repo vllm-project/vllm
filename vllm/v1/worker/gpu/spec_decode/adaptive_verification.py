@@ -484,14 +484,6 @@ class AdaptiveVerificationManager:
             budget = budget_limit
         return num_non_draft_tokens + budget
 
-    def has_dynamic_draft_boundaries(self) -> bool:
-        """Whether this step reallocates drafts on GPU, so host and device
-        per-request query boundaries may diverge."""
-        if self._batch_budget is None:
-            return False
-        scheduled_drafts, _, draft_budget = self._batch_budget
-        return 0 < draft_budget < int(scheduled_drafts.sum())
-
     def compact_batch(
         self,
         num_draft_tokens_per_req: np.ndarray,

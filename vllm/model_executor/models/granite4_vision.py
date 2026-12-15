@@ -55,7 +55,6 @@ from vllm.model_executor.models.utils import (
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import MultiModalFieldConfig
 from vllm.sequence import IntermediateTensors
-from vllm.v1.worker.ubatching import dbo_current_ubatch_token_offset
 
 from .blip2 import Blip2QFormerModel
 
@@ -815,11 +814,6 @@ class Granite4VisionForConditionalGeneration(
         )
 
         if not has_vision:
-            # A previous FULL replay may have left the visual buffer staged.
-            if self._ds_num_tokens:
-                for buf in self._ds_buffers:
-                    buf[: self._ds_num_tokens].zero_()
-                self._ds_remaining_tokens = 0
             self._ds_num_tokens = 0
             embeds = lm_inner.embed_input_ids(input_ids)
             return embeds * lm_inner.config.embedding_multiplier
@@ -856,16 +850,12 @@ class Granite4VisionForConditionalGeneration(
                 for b in self._ds_buffers
             ]
 
-        prev_tokens = getattr(self, "_ds_num_tokens", 0)
         for level_idx in range(len(self._ds_layer_indices)):
-            if prev_tokens > N:
-                self._ds_buffers[level_idx][N:prev_tokens].zero_()
             target = self._ds_buffers[level_idx][:N]
             target.zero_()
             target[is_multimodal] = level_features[level_idx]
 
         self._ds_num_tokens = N
-        self._ds_remaining_tokens = N
         return inputs_embeds
 
     # ----- Forward -----
@@ -885,7 +875,6 @@ class Granite4VisionForConditionalGeneration(
         # Always pass deepstack when inputs_embeds is non-None (prefill path),
         # including during CUDA graph capture (buffers are zero → no-op injection).
         # This ensures the graph captures the injection code path.
-        offset = dbo_current_ubatch_token_offset()
         if (
             inputs_embeds is not None
             and get_pp_group().is_first_rank
@@ -894,7 +883,7 @@ class Granite4VisionForConditionalGeneration(
             n = inputs_embeds.size(0)
             ds: IntermediateTensors | None = IntermediateTensors(
                 {
-                    f"ds_{llm_layer}": self._ds_buffers[lvl][offset : offset + n]
+                    f"ds_{llm_layer}": self._ds_buffers[lvl][:n]
                     for lvl, llm_layer in enumerate(self._ds_layer_indices)
                 }
             )
@@ -909,26 +898,16 @@ class Granite4VisionForConditionalGeneration(
             deepstack_input_embeds=ds,
         )
 
-        # Clear only this microbatch's disjoint range so sibling DBO threads
-        # keep their views intact until they finish.
+        # Clear buffers after use so stale features don't leak into the next request.
         if (
             inputs_embeds is not None
             and get_pp_group().is_first_rank
             and self._ds_num_tokens > 0
         ):
-            staged = self._ds_num_tokens
-            clear_end = min(offset + inputs_embeds.size(0), staged)
-            if offset < clear_end:
-                for buf in self._ds_buffers:
-                    buf[offset:clear_end].zero_()
-                remaining = getattr(self, "_ds_remaining_tokens", staged) - (
-                    clear_end - offset
-                )
-                if remaining <= 0:
-                    self._ds_num_tokens = 0
-                    self._ds_remaining_tokens = 0
-                else:
-                    self._ds_remaining_tokens = remaining
+            n = self._ds_num_tokens
+            for buf in self._ds_buffers:
+                buf[:n].zero_()
+            self._ds_num_tokens = 0
 
         return hidden_states
 

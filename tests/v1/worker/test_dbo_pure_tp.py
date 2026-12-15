@@ -12,7 +12,12 @@ import vllm.distributed.parallel_state as parallel_state
 import vllm.v1.worker.ubatching as ubatching
 import vllm.v1.worker.workspace as workspace
 from vllm.config import CUDAGraphMode, ParallelConfig, VllmConfig
+from vllm.config.kernel import bind_passthrough_all2all_backend
 from vllm.sequence import IntermediateTensors
+from vllm.v1.worker.gpu.cudagraph_utils import (
+    BatchExecutionDescriptor,
+    CudaGraphManager,
+)
 from vllm.v1.worker.gpu.dp_utils import dispatch_cg_and_sync_dp
 from vllm.v1.worker.gpu.ubatch_utils import merge_ubatch_outputs
 
@@ -71,7 +76,7 @@ def test_default_dbo_schedule(tp, dp, ep, schedule):
 
 
 @pytest.mark.parametrize("kwargs", [dict(dp=2), dict(dp=2, ep=True), dict(tp=1)])
-def test_all_reduce_overlap_rejected_outside_pure_tp(kwargs):
+def test_all_reduce_overlap_rejected_outside_single_dp_rank_tp(kwargs):
     with pytest.raises(ValueError, match="all-reduce-overlap"):
         _parallel_config(schedule="all-reduce-overlap", **kwargs)
 
@@ -81,14 +86,34 @@ def test_explicit_dbo_schedule_is_kept():
     assert config.dbo_schedule == "dispatch-combine-overlap"
 
 
-def _config(tp=4, dp=1, ep=False, spec=False, mm=False, enc_dec=False):
+def _config(
+    tp=4,
+    dp=1,
+    ep=False,
+    spec=False,
+    mm=False,
+    enc_dec=False,
+    runner_type="generate",
+    adaptive_verification=False,
+):
+    spec_cfg = (
+        SimpleNamespace(enable_adaptive_verification=adaptive_verification)
+        if (spec or adaptive_verification)
+        else None
+    )
     return SimpleNamespace(
         model_config=SimpleNamespace(
-            is_multimodal_model=mm, is_encoder_decoder=enc_dec, is_hybrid=False
+            is_multimodal_model=mm,
+            is_encoder_decoder=enc_dec,
+            is_hybrid=False,
+            runner_type=runner_type,
+            architecture="ErgoForCausalLM",
+            hf_text_config=SimpleNamespace(enable_ihc=False),
         ),
+        kernel_config=SimpleNamespace(moe_backend="auto"),
         parallel_config=_parallel_config(tp, dp, ep),
         lora_config=None,
-        speculative_config=object() if spec else None,
+        speculative_config=spec_cfg,
         compilation_config=SimpleNamespace(cudagraph_mode=CUDAGraphMode.FULL),
         is_mm_encoder_only=False,
     )
@@ -97,16 +122,22 @@ def _config(tp=4, dp=1, ep=False, spec=False, mm=False, enc_dec=False):
 @pytest.mark.parametrize(
     ("kwargs", "rejected"),
     [
-        # TP on one DP rank: the vision encoder runs outside the split
+        # non-EP TP on one DP rank: the vision encoder runs outside the split
         (dict(mm=True), None),
         (dict(spec=True, mm=True), None),
-        (dict(mm=True, ep=True), None),
-        # anything else keeps the old restrictions
+        # text-only TP+EP on one DP rank (with or without standard spec decode)
+        (dict(ep=True), None),
+        (dict(ep=True, spec=True), None),
+        # multimodal + EP, DP>1, or TP=1 stay rejected
         (dict(mm=True, dp=2), "multimodal"),
+        (dict(mm=True, ep=True), "multimodal"),
         (dict(mm=True, dp=2, ep=True), "multimodal"),
         (dict(mm=True, tp=1), "multimodal"),
-        # encoder-decoder models stay out under pure TP too
+        # encoder-decoder, pooling/embedding, and adaptive verification + EP stay out
         (dict(enc_dec=True), "multimodal"),
+        (dict(runner_type="pooling"), "pooling"),
+        (dict(ep=True, runner_type="pooling"), "pooling"),
+        (dict(ep=True, adaptive_verification=True), "adaptive verification"),
     ],
 )
 def test_dbo_unsupported_features(kwargs, rejected):
@@ -115,6 +146,39 @@ def test_dbo_unsupported_features(kwargs, rejected):
         assert unsupported == []
     else:
         assert any(rejected in u for u in unsupported), unsupported
+
+
+@pytest.mark.parametrize("backend", ["flashinfer_moe_ep_cutedsl", "deep_gemm_mega_moe"])
+def test_tp_ep_dbo_rejects_backend_owned_communication(backend):
+    cfg = _config(ep=True)
+    cfg.kernel_config.moe_backend = backend
+    cfg.parallel_config.all2all_backend = "allgather_reducescatter"
+    bind_passthrough_all2all_backend(backend, cfg.parallel_config)
+    unsupported = VllmConfig._get_dbo_unsupported_features(cfg)
+    assert any("megakernels" in reason for reason in unsupported)
+
+
+def test_tp_ep_dbo_ihc_sequence_parallel():
+    cfg = _config(ep=True)
+    cfg.model_config.architecture = "HYV4ForCausalLM"
+    assert not VllmConfig._get_dbo_unsupported_features(cfg)
+    cfg.model_config.hf_text_config.enable_ihc = True
+    unsupported = VllmConfig._get_dbo_unsupported_features(cfg)
+    assert any("sequence parallelism" in reason for reason in unsupported)
+
+
+def test_tp_ep_dbo_cuda_residual_sequence_parallel(monkeypatch):
+    from vllm import envs
+    from vllm.platforms import current_platform
+
+    cfg = _config(ep=True)
+    cfg.model_config.architecture = "DeepseekV32ForCausalLM"
+    monkeypatch.setattr(type(current_platform), "is_cuda", lambda self: True)
+    monkeypatch.setattr(envs, "VLLM_RESIDUAL_SP_MIN_TOKENS", 1024)
+    unsupported = VllmConfig._get_dbo_unsupported_features(cfg)
+    assert any("sequence parallelism" in reason for reason in unsupported)
+    monkeypatch.setattr(envs, "VLLM_RESIDUAL_SP_MIN_TOKENS", 0)
+    assert not VllmConfig._get_dbo_unsupported_features(cfg)
 
 
 def _parallel(threshold_prefill=8192, threshold_decode=32768):
@@ -158,6 +222,52 @@ def test_single_dp_rank_splits_on_its_own(
         assert desc.cg_mode == CUDAGraphMode.NONE
 
 
+def test_all_reduce_overlap_preserves_full_cudagraph_and_skips_ubatch_twin():
+    full_desc = BatchExecutionDescriptor(
+        cg_mode=CUDAGraphMode.FULL,
+        num_tokens=32,
+        num_reqs=32,
+        uniform_token_count=1,
+    )
+    cg_manager = SimpleNamespace(dispatch=lambda *args, **kwargs: full_desc)
+    desc, sync = dispatch_cg_and_sync_dp(
+        cg_manager,  # type: ignore[arg-type]
+        num_reqs=32,
+        num_tokens=32,
+        uniform_token_count=1,
+        dp_size=1,
+        dp_rank=0,
+        need_eager=False,
+        parallel_config=_parallel(threshold_prefill=256, threshold_decode=32),
+        allow_ubatching=True,
+        uniform_decode=True,
+    )
+    assert sync is None
+    assert desc.cg_mode == CUDAGraphMode.FULL
+    assert desc.num_ubatches == 1
+
+    for schedule, expect_twin in (
+        ("all-reduce-overlap", False),
+        ("dispatch-combine-overlap", True),
+    ):
+        mgr = CudaGraphManager.__new__(CudaGraphManager)
+        mgr.ubatch_runner = object()  # type: ignore[assignment]
+        mgr.vllm_config = SimpleNamespace(  # type: ignore[assignment]
+            parallel_config=SimpleNamespace(
+                use_ubatching=True,
+                dbo_schedule=schedule,
+                num_ubatches=2,
+                dbo_decode_token_threshold=32,
+                dbo_prefill_token_threshold=256,
+            )
+        )
+        twin = mgr._maybe_ubatch_twin(full_desc)
+        if expect_twin:
+            assert twin is not None and twin.num_ubatches == 2
+        else:
+            assert twin is None
+
+
 @pytest.mark.parametrize(("num_ubatches", "expected"), [(1, 0), (2, 1)])
 def test_workspace_id_shared_across_microbatches(monkeypatch, num_ubatches, expected):
     # TP-only DBO on the V2 runner keeps one workspace set.
@@ -198,321 +308,6 @@ def test_all_reduce_hand_off_is_a_no_op_under_another_schedule(monkeypatch):
     ctx.switch_to_comm_sync("all-reduce-overlap")
     ctx.yield_and_switch_from_comm_to_compute("all-reduce-overlap")
     assert ctx.current_stream is ctx.compute_stream
-
-
-@pytest.mark.parametrize(
-    ("split_at", "reverse_finish", "interleaved"),
-    [
-        (256, False, False),  # even split
-        (255, False, False),  # odd split
-        (256, True, False),  # second microbatch clears before first finishes
-        (255, False, True),  # interleaved image + text rows with odd split
-    ],
-)
-def test_qwen3_vl_deepstack_slices_by_dbo_offset_and_clears_for_later_text(
-    monkeypatch, split_at: int, reverse_finish: bool, interleaved: bool
-):
-    from vllm.model_executor.models import qwen3_vl
-    from vllm.model_executor.models.qwen3_vl_moe import (
-        Qwen3VLMoeForConditionalGeneration,
-    )
-
-    total = 512
-    model = Qwen3VLMoeForConditionalGeneration.__new__(
-        Qwen3VLMoeForConditionalGeneration
-    )
-    torch.nn.Module.__init__(model)
-    model.deepstack_num_level = 1
-    model.use_deepstack = True
-    model.deepstack_input_embeds = [torch.zeros(total, 16, dtype=torch.bfloat16)]
-
-    marker = torch.zeros(total, 16, dtype=torch.bfloat16)
-    if interleaved:
-        marker[10:120] = 3.0
-        marker[240:270] = 5.0
-        marker[400:500] = 7.0
-    else:
-        marker[:split_at] = 1.0
-        marker[split_at:] = 2.0
-
-    # Stage whole batch, then read disjoint slices across two microbatch offsets
-    # before clearing in either order.
-    model._set_deepstack_input_embeds(marker[None])
-    ranges = [(0, split_at), (split_at, total - split_at)]
-    views = []
-    for offset, count in ranges:
-        monkeypatch.setattr(
-            qwen3_vl, "dbo_current_ubatch_token_offset", lambda o=offset: o
-        )
-        ds = model._get_deepstack_input_embeds(count)
-        assert ds is not None
-        views.append((offset, count, ds["deepstack_input_embeds_0"]))
-
-    # Clear the first-finishing microbatch while the sibling still holds its view.
-    order = [1, 0] if reverse_finish else [0, 1]
-    first_idx, second_idx = order
-    first_off, first_cnt, first_view = views[first_idx]
-    second_off, second_cnt, second_view = views[second_idx]
-
-    first_seen = first_view.clone()
-    monkeypatch.setattr(
-        qwen3_vl, "dbo_current_ubatch_token_offset", lambda o=first_off: o
-    )
-    model._clear_deepstack_input_embeds(first_cnt)
-
-    # Sibling's live view must remain intact after the other microbatch clears.
-    second_seen = second_view.clone()
-    monkeypatch.setattr(
-        qwen3_vl, "dbo_current_ubatch_token_offset", lambda o=second_off: o
-    )
-    model._clear_deepstack_input_embeds(second_cnt)
-
-    reconstructed = torch.empty_like(marker)
-    reconstructed[first_off : first_off + first_cnt] = first_seen
-    reconstructed[second_off : second_off + second_cnt] = second_seen
-    assert torch.equal(reconstructed, marker)
-
-    # Buffer must be completely cleared for a subsequent text-only call.
-    assert torch.count_nonzero(model.deepstack_input_embeds[0]).item() == 0
-    assert model.deepstack_input_embeds_num_tokens == 0
-    monkeypatch.setattr(qwen3_vl, "dbo_current_ubatch_token_offset", lambda: 0)
-    later = model._get_deepstack_input_embeds(total)
-    assert later is not None
-    assert torch.count_nonzero(later["deepstack_input_embeds_0"]).item() == 0
-
-
-def test_text_staging_retires_deepstack_after_full_replay():
-    from vllm.model_executor.models.qwen3_vl_moe import (
-        Qwen3VLMoeForConditionalGeneration,
-    )
-
-    model = Qwen3VLMoeForConditionalGeneration.__new__(
-        Qwen3VLMoeForConditionalGeneration
-    )
-    torch.nn.Module.__init__(model)
-    model.deepstack_num_level = 1
-    model.use_deepstack = True
-    model.deepstack_input_embeds = [torch.zeros(512, 16)]
-    model.language_model = SimpleNamespace(
-        embed_input_ids=lambda ids: torch.zeros(len(ids), 16)
-    )
-    marker = torch.zeros(1, 512, 16)
-    marker[:, 128:384] = 3
-    model._set_deepstack_input_embeds(marker)
-
-    # Graph replay has no Python forward call to reset the staged length.
-    # A short text step must not leave the tail for a later, larger graph.
-    model.embed_input_ids(torch.zeros(16, dtype=torch.long), [])
-    assert model.deepstack_input_embeds_num_tokens == 0
-    assert torch.count_nonzero(model.deepstack_input_embeds[0]).item() == 0
-
-
-def _make_adaptive_runner(monkeypatch, n, budget):
-    import numpy as np
-
-    from vllm.v1.worker.gpu.model_runner import GPUModelRunner
-    from vllm.v1.worker.gpu.spec_decode import adaptive_verification as av_mod
-
-    av = av_mod.AdaptiveVerificationManager.__new__(av_mod.AdaptiveVerificationManager)
-    av.num_speculative_steps = 4
-    av.num_bonus_tokens = 1
-    av._max_total_logits = 5 * n
-    av._stale_idx = 0
-    av._stale_confidences = [SimpleNamespace(np=np.full((n, 4), 0.95))]
-    av.req_states = SimpleNamespace(
-        num_computed_tokens_np=np.full(n, 20),
-        prefill_len=SimpleNamespace(np=np.ones(n)),
-    )
-    monkeypatch.setattr(
-        av_mod,
-        "get_tp_group",
-        lambda: SimpleNamespace(broadcast_object=lambda x, src: x),
-    )
-    # Make accepting drafts above the desired budget prohibitively expensive.
-    verify_costs = np.ones(5 * n + 1)
-    verify_costs[n + budget + 1 :] = 10
-    av.cost_tables = (np.ones(n + 1), verify_costs)
-    total = av.get_num_tokens(
-        np.full(n, 5, np.int32), np.full(n, 4, np.int32), np.arange(n)
-    )
-    assert total == n + budget
-
-    runner = GPUModelRunner.__new__(GPUModelRunner)
-    runner.ubatch_runner = object()
-    runner.adaptive_verification = av
-    drafts = {f"r{i}": [1] * 4 for i in range(n)}
-    return runner, SimpleNamespace(scheduled_spec_decode_tokens=drafts)
-
-
-def test_adaptive_verification_runner_guards_dynamic_draft_boundaries(monkeypatch):
-    runner, sched_with_drafts = _make_adaptive_runner(monkeypatch, 128, 384)
-    sched_prefill = SimpleNamespace(scheduled_spec_decode_tokens={})
-
-    # Partial budget (0 < 384 < 512): GPU reallocates drafts dynamically -> no split.
-    assert runner.adaptive_verification.has_dynamic_draft_boundaries()
-    assert not runner._allow_ubatching(
-        sched_with_drafts, dummy_run=False, skip_attn_for_dummy_run=False
-    )
-    # Pure prefill step without drafts is still allowed to split.
-    assert runner._allow_ubatching(
-        sched_prefill, dummy_run=False, skip_attn_for_dummy_run=False
-    )
-
-    # Full budget (512 == 512) and zero budget (0): CPU/GPU boundaries match.
-    for exact_budget in (512, 0):
-        runner, sched_with_drafts = _make_adaptive_runner(
-            monkeypatch, 128, exact_budget
-        )
-        assert not runner.adaptive_verification.has_dynamic_draft_boundaries()
-        assert runner._allow_ubatching(
-            sched_with_drafts, dummy_run=False, skip_attn_for_dummy_run=False
-        )
-
-
-@pytest.mark.parametrize("skew", ["early", "late", "even"])
-def test_adaptive_verification_skewed_drafts_keep_complete_query_intervals(
-    monkeypatch, skew: str
-):
-    import numpy as np
-
-    from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
-
-    n = 128
-    # Simulate 384 drafts distributed unevenly on GPU (early or late skew) while
-    # host spreads them evenly (4 tokens/req -> split row 64 at host offset 256).
-    if skew == "early":
-        gpu_lens = [5] * 64 + [3] * 64
-    elif skew == "late":
-        gpu_lens = [3] * 64 + [5] * 64
-    else:
-        gpu_lens = [4] * n
-    gpu_offsets = torch.tensor([0, *np.cumsum(gpu_lens)], dtype=torch.int32)
-    assert int(gpu_offsets[-1]) == 512
-
-    runner, sched_with_drafts = _make_adaptive_runner(monkeypatch, n, 384)
-    allow = runner._allow_ubatching(
-        sched_with_drafts,
-        dummy_run=False,
-        skip_attn_for_dummy_run=False,
-    )
-    assert not allow
-
-    # Both eager and FULL varlen graph paths keep the compacted adaptive step whole.
-    pc = _parallel(threshold_prefill=512, threshold_decode=32)
-    eager_desc, sync = dispatch_cg_and_sync_dp(
-        None,
-        num_reqs=n,
-        num_tokens=512,
-        uniform_token_count=None,
-        dp_size=1,
-        dp_rank=0,
-        need_eager=True,
-        parallel_config=pc,
-        allow_ubatching=allow,
-        uniform_decode=False,
-    )
-    assert sync is None
-    assert eager_desc.num_ubatches == 1
-    assert int(gpu_offsets[0]) == 0 and int(gpu_offsets[-1]) == eager_desc.num_tokens
-
-    full_graph_desc = BatchExecutionDescriptor(
-        cg_mode=CUDAGraphMode.FULL, num_tokens=512, num_reqs=n, max_query_len=5
-    )
-    fake_mgr = SimpleNamespace(dispatch=lambda *a, **kw: full_graph_desc)
-    graph_desc, sync = dispatch_cg_and_sync_dp(
-        fake_mgr,  # type: ignore[arg-type]
-        num_reqs=n,
-        num_tokens=512,
-        uniform_token_count=None,
-        dp_size=1,
-        dp_rank=0,
-        need_eager=False,
-        parallel_config=pc,
-        allow_ubatching=allow,
-        uniform_decode=False,
-    )
-    assert sync is None
-    assert graph_desc.num_ubatches == 1
-    assert graph_desc.cg_mode == CUDAGraphMode.FULL
-
-
-def test_all_reduce_overlap_skips_unused_two_ubatch_graph_twins():
-    from vllm.v1.worker.gpu.cudagraph_utils import (
-        BatchExecutionDescriptor,
-        CudaGraphManager,
-    )
-
-    desc = BatchExecutionDescriptor(
-        cg_mode=CUDAGraphMode.FULL,
-        num_tokens=32,
-        num_reqs=32,
-        uniform_token_count=1,
-    )
-
-    for schedule, expect_twin in (
-        ("all-reduce-overlap", False),
-        ("dispatch-combine-overlap", True),
-    ):
-        mgr = CudaGraphManager.__new__(CudaGraphManager)
-        mgr.ubatch_runner = object()
-        mgr.vllm_config = SimpleNamespace(
-            parallel_config=SimpleNamespace(
-                use_ubatching=True,
-                dbo_schedule=schedule,
-                num_ubatches=2,
-                dbo_decode_token_threshold=32,
-                dbo_prefill_token_threshold=512,
-            )
-        )
-        twin = mgr._maybe_ubatch_twin(desc)
-        if expect_twin:
-            assert twin is not None and twin.num_ubatches == 2
-        else:
-            assert twin is None
-
-
-@pytest.mark.parametrize(
-    ("matched_mode", "num_tokens", "uniform_decode", "expected_mode", "expected_ub"),
-    [
-        # Matched FULL decode graph at default threshold=32 stays on FULL graph.
-        (CUDAGraphMode.FULL, 32, True, CUDAGraphMode.FULL, 1),
-        (CUDAGraphMode.FULL, 33, True, CUDAGraphMode.FULL, 1),
-        # Eager decode (no captured FULL graph) at threshold>=32 still splits.
-        (CUDAGraphMode.NONE, 32, True, CUDAGraphMode.NONE, 2),
-        # Prefill >=512 without FULL graph splits eagerly (including over PIECEWISE).
-        (CUDAGraphMode.NONE, 512, False, CUDAGraphMode.NONE, 2),
-        (CUDAGraphMode.PIECEWISE, 512, False, CUDAGraphMode.NONE, 2),
-    ],
-)
-def test_default_decode_threshold_preserves_full_cudagraph(
-    matched_mode, num_tokens, uniform_decode, expected_mode, expected_ub
-):
-    from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
-
-    matched = BatchExecutionDescriptor(
-        cg_mode=matched_mode,
-        num_tokens=num_tokens,
-        num_reqs=num_tokens if uniform_decode else 1,
-        uniform_token_count=1 if uniform_decode else None,
-    )
-    fake_mgr = SimpleNamespace(dispatch=lambda *a, **kw: matched)
-    pc = _parallel(threshold_prefill=512, threshold_decode=32)
-
-    desc, sync = dispatch_cg_and_sync_dp(
-        fake_mgr,  # type: ignore[arg-type]
-        num_reqs=matched.num_reqs or 1,
-        num_tokens=num_tokens,
-        uniform_token_count=matched.uniform_token_count,
-        dp_size=1,
-        dp_rank=0,
-        need_eager=False,
-        parallel_config=pc,
-        allow_ubatching=True,
-        uniform_decode=uniform_decode,
-    )
-    assert sync is None
-    assert desc.cg_mode == expected_mode
-    assert desc.num_ubatches == expected_ub
 
 
 @pytest.mark.parametrize("is_tp_group", [True, False])

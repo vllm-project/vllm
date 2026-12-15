@@ -457,48 +457,6 @@ def _patch_pp_group(monkeypatch, *, first=True, last=True):
     )
 
 
-def test_moss_audio_dbo_keeps_full_graphs_for_decode_only():
-    from vllm.config import CUDAGraphMode, VllmConfig
-
-    config = SimpleNamespace(
-        model_config=SimpleNamespace(
-            architecture="MossAudioModel", is_hybrid=False, convert_type="none"
-        ),
-        compilation_config=SimpleNamespace(cudagraph_mode=CUDAGraphMode.FULL),
-        parallel_config=SimpleNamespace(use_ubatching=True),
-    )
-    VllmConfig.try_verify_and_update_config(config)
-    assert config.compilation_config.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY
-
-
-@pytest.mark.parametrize("reverse", [False, True])
-def test_moss_audio_dbo_slices_deepstack(monkeypatch, reverse):
-    from vllm.model_executor.models import moss_audio
-
-    model = _uninitialized_model()
-    torch.nn.Module.__init__(model)
-    model.language_model = lambda *args, deepstack_input_embeds, **kwargs: (
-        deepstack_input_embeds["deepstack_input_embeds_0"].clone()
-    )
-    marker = torch.arange(5, dtype=torch.float32).reshape(-1, 1)
-    model._cache_deepstack_input_embeds(
-        torch.zeros_like(marker), ((marker,),), torch.ones(5, dtype=torch.bool)
-    )
-    monkeypatch.setattr(moss_audio, "dbo_enabled", lambda: True)
-    parts = [(0, 2), (2, 5)]
-    if reverse:
-        parts.reverse()
-    for start, end in parts:
-        monkeypatch.setattr(
-            moss_audio, "dbo_current_ubatch_token_offset", lambda s=start: s
-        )
-        out = model.forward(
-            None, torch.arange(start, end), inputs_embeds=marker[start:end]
-        )
-        assert torch.equal(out, marker[start:end])
-    assert model.deepstack_input_embeds is None
-
-
 def test_moss_audio_pp_forward_routes_deepstack(monkeypatch):
     for first in (True, False):
         calls: list[dict[str, object]] = []

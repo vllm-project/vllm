@@ -1914,27 +1914,6 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.ec_connector.no_forward(scheduler_output).ec_connector_output,
         )
 
-    def _allow_ubatching(
-        self,
-        scheduler_output: SchedulerOutput,
-        *,
-        dummy_run: bool,
-        skip_attn_for_dummy_run: bool,
-    ) -> bool:
-        """Whether this step may split into microbatches.
-
-        Microbatch slicing computes request boundaries from host token counts, so
-        steps where adaptive verification reallocates drafts on GPU stay whole.
-        """
-        if self.ubatch_runner is None or skip_attn_for_dummy_run:
-            return False
-        return not (
-            not dummy_run
-            and scheduler_output.scheduled_spec_decode_tokens
-            and self.adaptive_verification is not None
-            and self.adaptive_verification.has_dynamic_draft_boundaries()
-        )
-
     @torch.inference_mode()
     def execute_model(
         self,
@@ -2019,10 +1998,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             need_eager=is_profile or skip_compiled,
             num_active_loras=num_active_loras,
             parallel_config=self.parallel_config,
-            allow_ubatching=self._allow_ubatching(
-                scheduler_output,
-                dummy_run=dummy_run,
-                skip_attn_for_dummy_run=skip_attn_for_dummy_run,
+            allow_ubatching=(
+                self.ubatch_runner is not None and not skip_attn_for_dummy_run
             ),
             uniform_decode=uniform_tok_count == self.decode_query_len,
             allow_skip_drafts=scheduler_output.skip_drafts,

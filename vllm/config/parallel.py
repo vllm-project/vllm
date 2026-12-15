@@ -1478,8 +1478,8 @@ class ParallelConfig:
                 f"be at least the number of microbatches ({self.num_ubatches})."
             )
 
-        # With one DP rank, expert parallelism shards the experts over the TP
-        # group without all-to-all kernels: the MoE output is a TP all-reduce.
+        # VllmConfig checks for model and MoE backend exceptions once the
+        # communication backend has been resolved.
         single_dp_rank_tp = (
             self.tensor_parallel_size > 1 and self.data_parallel_size == 1
         )
