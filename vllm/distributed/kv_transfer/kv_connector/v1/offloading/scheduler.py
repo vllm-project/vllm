@@ -288,7 +288,6 @@ class OffloadingConnectorScheduler:
             and self.config.retention_interval == 0
             and self.config.supports_handoff
             and not self.config.offload_prompt_only
-            and vllm_config.speculative_config is None
         )
         self._current_batch_load_jobs: dict[int, TransferJob] = {}
         # Requests loading synchronously in the current engine step
