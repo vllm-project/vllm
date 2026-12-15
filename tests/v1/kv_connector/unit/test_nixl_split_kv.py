@@ -2,11 +2,17 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Pulling KV from prefill peers that register K and V as separate regions."""
 
+from collections import defaultdict
+from unittest.mock import MagicMock
+
 import pytest
 import torch
 
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl import NixlConnectorWorker
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
     NixlAgentMetadata,
+    RemoteMeta,
+    ReqMeta,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.split_kv import (
     SplitKVReceiver,
@@ -179,3 +185,66 @@ def test_add_peer_rejects_block_size_mismatch():
     rx, _, _ = _receiver()
     with pytest.raises(NotImplementedError, match="KV heads per rank"):
         rx.add_peer(_meta(4, block_len=HALF * 2), 0, "agent-q", [(0, 1), (2, 3)])
+
+
+def _split_kv_worker():
+    worker = object.__new__(NixlConnectorWorker)
+    worker._split_kv = MagicMock()
+    worker.transfer_topo = MagicMock()
+    worker.transfer_topo.dcp_consumer_count.return_value = 1
+    worker.tp_rank = 0
+    worker._has_mamba = False
+    worker._remote_agents = {"prefill-0": {(0, 0): "agent-p"}}
+    worker._recving_transfers = defaultdict(list)
+    worker.nixl_wrapper = MagicMock()
+    return worker
+
+
+def _recv_meta(local_block_ids):
+    remote = RemoteMeta([[10, 11, 3]], "host", 1234, "prefill-0", "req-p")
+    return ReqMeta(local_block_ids, local_block_ids, tp_size=1, remote=remote)
+
+
+@pytest.mark.parametrize("local_block_ids", [[], ()])
+def test_nothing_to_read_only_notifies_prefill(local_block_ids):
+    """A request aborted before it was scheduled ([]) or a full local hit (())
+    must free P's blocks without reading."""
+    worker = _split_kv_worker()
+    worker._read_split_kv_blocks("req", _recv_meta(local_block_ids))
+    worker.nixl_wrapper.send_notif.assert_called_once_with(
+        "agent-p", notif_msg=b"req-p:1"
+    )
+    worker._split_kv.read.assert_not_called()
+    assert "req" not in worker._recving_transfers
+
+
+def test_partial_prefix_hit_reads_only_the_uncached_suffix():
+    worker = _split_kv_worker()
+    worker._split_kv.read.return_value = 7
+    worker._read_split_kv_blocks("req", _recv_meta([[5, 6]]))
+    worker._split_kv.read.assert_called_once_with(
+        "prefill-0", 0, "req", [5, 6], [11, 3], b"req-p:1"
+    )
+    assert worker._recving_transfers["req"] == [7]
+    worker.nixl_wrapper.send_notif.assert_not_called()
+
+
+@pytest.mark.parametrize("outcome", [None, RuntimeError("setup failed")])
+def test_read_that_cannot_start_fails_the_request(outcome):
+    """Full staging (None) or a setup error fails the request and frees its
+    staging instead of leaving it waiting."""
+    worker = _split_kv_worker()
+    worker._log_failure = MagicMock()
+    worker._handle_failed_transfer = MagicMock()
+    worker._recv_failures = set()
+    if isinstance(outcome, Exception):
+        worker._split_kv.read.side_effect = outcome
+    else:
+        worker._split_kv.read.return_value = outcome
+    worker._read_split_kv_blocks("req", _recv_meta([[5, 6, 2]]))
+    failed = worker._handle_failed_transfer.call_args
+    assert failed.args == ("req", None, worker._recv_failures)
+    if isinstance(outcome, Exception):
+        assert failed.kwargs == {"error": outcome}
+        worker._split_kv.discard.assert_called_once_with("req")
+    assert "req" not in worker._recving_transfers

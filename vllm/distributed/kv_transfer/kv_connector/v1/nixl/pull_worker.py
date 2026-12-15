@@ -453,14 +453,18 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         )
         agent = self._remote_agents[engine_id][(0, remote_rank)]
         notif_id = f"{meta.remote.request_id}:{num_consumers}".encode()
-        (local_ids,), (remote_ids,) = self._apply_prefix_caching(
-            decode_block_ids=meta.local_physical_block_ids,
-            prefill_block_ids=meta.remote.block_ids,
-            decode_physical_per_logical=1,
-            prefill_physical_per_logical=1,
-        )
+        local_ids: list[int] = []
+        remote_ids: list[int] = []
+        if meta.local_physical_block_ids:
+            (local_ids,), (remote_ids,) = self._apply_prefix_caching(
+                decode_block_ids=meta.local_physical_block_ids,
+                prefill_block_ids=meta.remote.block_ids,
+                decode_physical_per_logical=1,
+                prefill_physical_per_logical=1,
+            )
         if not local_ids:
-            # Full prefix cache hit: only tell P that it can free its blocks.
+            # Nothing to read (full prefix cache hit, or aborted before it was
+            # scheduled): only tell P that it can free its blocks.
             try:
                 self.nixl_wrapper.send_notif(agent, notif_msg=notif_id)
             except Exception as e:
