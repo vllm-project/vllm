@@ -101,7 +101,6 @@ class HandoffPlanner:
         connector: KVHandoffConnector,
         kv_cache_manager: "KVCacheManager | None" = None,
     ):
-        assert vllm_config.kv_transfer_config is not None
         self._vllm_config = vllm_config
         self._kv_cache_config = kv_cache_config
         self._connector = connector
@@ -109,12 +108,6 @@ class HandoffPlanner:
         self._has_mamba = kv_cache_config.has_mamba_layers
         self._bounded_replay = any(
             g.prefix_replay_tokens > 0 for g in kv_cache_config.kv_cache_groups
-        )
-        # Opt-in, see `_num_backoff_tokens`. P and D must agree on it.
-        self._checkpoint_backoff = bool(
-            vllm_config.kv_transfer_config.get_from_extra_config(
-                "mamba_checkpoint_backoff", False
-            )
         )
         self.transfer_blocks = HandoffBlocks(vllm_config, kv_cache_config)
         # Offers of requests whose load is not planned yet.
@@ -254,7 +247,7 @@ class HandoffPlanner:
         backoff = self._min_backoff()
         if backoff and num_prompt_tokens <= backoff:
             return 0
-        if not self._checkpoint_backoff:
+        if not self._connector.mamba_checkpoint_backoff:
             return backoff
         assert self._kv_cache_manager is not None
         # A prefill of n tokens checkpoints at or below n - 1; shift n so the

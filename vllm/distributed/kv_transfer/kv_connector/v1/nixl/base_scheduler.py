@@ -142,6 +142,12 @@ class NixlBaseConnectorScheduler(KVHandoffConnector):
                 "kv_recompute_threshold", 64
             )
         )
+        # Push mode's compatibility hash includes it.
+        self.mamba_checkpoint_backoff = bool(
+            vllm_config.kv_transfer_config.get_from_extra_config(
+                "mamba_checkpoint_backoff", False
+            )
+        )
 
         # Bi-directional KV transfer feature supports KV block
         # transfers from D node to P node

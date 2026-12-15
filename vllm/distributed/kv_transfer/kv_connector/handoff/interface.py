@@ -73,6 +73,11 @@ class KVHandoffConnector(ABC):
     Core calls these methods on the engine thread; they must return promptly.
     """
 
+    mamba_checkpoint_backoff: bool = False
+    """Whether a prefix-cached Mamba model hands off at the last state
+    checkpoint instead of the last prompt token (`HandoffPlanner`). The
+    connector reads it from its own config; the peer must agree."""
+
     @abstractmethod
     def incoming(self, request: RequestInfo) -> IncomingTransfer | None:
         """The prompt KV a peer offers for a request that has just arrived,

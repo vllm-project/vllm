@@ -43,6 +43,7 @@ from .utils import (
     HandoffCore,
     as_single_stage,
     create_request,
+    create_scheduler,
     create_vllm_config,
     make_kv_cache_config,
     make_kv_cache_group,
@@ -1518,8 +1519,7 @@ def test_mamba_n1_p_side_truncation():
 def _with_mamba_checkpoints(sched, backoff: bool = True) -> HandoffCore:
     """Core over `sched` with `mamba_checkpoint_backoff` set to `backoff`, and
     a stand-in KVCacheManager with a 16-token Mamba prefix caching group."""
-    extra_config = sched.vllm_config.kv_transfer_config.kv_connector_extra_config
-    extra_config["mamba_checkpoint_backoff"] = backoff
+    sched.mamba_checkpoint_backoff = backoff
     return HandoffCore(
         sched,
         SimpleNamespace(
@@ -1583,6 +1583,38 @@ def test_mamba_checkpoint_cut_d_follows_prefiller(remote_num_tokens, expected):
 
     count, _ = sched.get_num_new_matched_tokens(req, num_computed_tokens=0)
     assert count == expected
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("backoff", [False, True], ids=["default", "backoff"])
+@pytest.mark.parametrize("multi", [False, True], ids=["nixl", "multi_connector"])
+def test_mamba_checkpoint_backoff_from_nixl_config(multi, backoff):
+    """The handoff point follows NIXL's own `mamba_checkpoint_backoff`, also
+    under a MultiConnector, whose config does not carry it; a P and a D that
+    compose NIXL differently cut at the same token."""
+    extra_config: dict[str, Any] = {"mamba_checkpoint_backoff": backoff}
+    if multi:
+        nixl = {
+            "kv_connector": "NixlConnector",
+            "kv_role": "kv_both",
+            "kv_connector_extra_config": extra_config,
+        }
+        extra_config = {"connectors": [nixl]}
+    vllm_config = create_vllm_config(
+        kv_connector="MultiConnector" if multi else "NixlConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config=extra_config,
+        disable_hybrid_kv_cache_manager=False,
+    )
+    kv_cache_config = make_kv_cache_config(
+        16, mamba_enabled=True, enable_prefix_caching=True
+    )
+    kv_cache_config.hash_block_size = 16
+    scheduler = create_scheduler(vllm_config, kv_cache_config=kv_cache_config)
+
+    request = create_request(num_tokens=50, do_remote_decode=True)
+    scheduler.add_request(request)
+    assert request.num_prompt_tokens == (48 if backoff else 49)
 
 
 # ── Hybrid MLA+SSM (KimiLinear-shaped KDA+MLA) tests ─────────────────────
