@@ -389,25 +389,6 @@ def _amd_kernels_version() -> str | None:
 
 
 @config
-class MonokernelConfig:
-    """Options of the `--monokernel` decode (`KernelConfig.monokernel`). Each
-    model reads the ones it supports and ignores the rest."""
-
-    max_rows: int | None = Field(default=None, ge=1)
-    """The widest decode step (its tokens, draft tokens included) a
-    monokernel launch runs; wider steps run the regular layers. None: the
-    model's default."""
-
-    tp_experts: list[int] = Field(default_factory=list)
-    """Ergo on ROCm: the step widths (tokens, 1 to 15 and at most `max_rows`)
-    whose routed experts run tensor-parallel inside the launch (every rank
-    works every picked expert on its slices of the weights) instead of
-    expert-parallel, which evens out the ranks' expert work. Any width costs a
-    second, sliced copy of the routed experts on every rank, taken from the KV
-    cache."""
-
-
-@config
 class KernelConfig:
     """Configuration for kernel selection and warmup behavior."""
 
@@ -463,9 +444,6 @@ class KernelConfig:
     to `--additional-config '{"decode_backend": "latency_specialized"}'`. Which
     models, hardware and parallel layouts support it is model-specific; an
     unsupported deployment is refused at startup."""
-
-    mono: MonokernelConfig = Field(default_factory=MonokernelConfig)
-    """Options of the `--monokernel` decode; see `MonokernelConfig`."""
 
     amd_kernels: AmdKernelsConfig = Field(default_factory=AmdKernelsConfig)
     """Routes to `amd_kernels` FlyDSL kernels on ROCm gfx950; see

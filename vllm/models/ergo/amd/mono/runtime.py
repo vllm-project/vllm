@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """`--monokernel` for Ergo on ROCm: a decode or verify step of at most
-`MAX_TOKENS` rows, captured in a FULL CUDA graph, runs each MoE layer's
+`MAX_ROWS` rows, captured in a FULL CUDA graph, runs each MoE layer's
 attention with vLLM's modules up to wo's input and the rest of the layer as
 one `ergo_layer` launch. Every other step runs the stock (compiled) model.
 
@@ -26,8 +26,11 @@ logger = init_logger(__name__)
 # a wait's deadline: half of the watchdog's timeout, at most this (`common.guard`)
 MAX_DEADLINE_S = 60.0
 MIN_DEADLINE_S = 5.0
-# the widest step the launch takes by default (`KernelConfig.mono.max_rows`)
+# the widest step the launch takes (the launch builds up to `layout.MAX_TOKENS`)
 MAX_ROWS = 16
+# the widths whose routed experts run TP-sharded (`stages.tpx`): none yet; they
+# cost a second, sliced copy of the routed experts on every rank
+TPX_WIDTHS: frozenset[int] = frozenset()
 FRONT_ABI = ("w_qkv", "q_norm_w", "k_norm_w", "cos_sin", "positions", "q_out", "k_out",
              "v_out", "kv_cache", "slot_mapping", "k_scale", "v_scale")  # fmt: skip
 
@@ -121,19 +124,40 @@ def config_refusals(vllm_config) -> list[str]:
     got = tuple(getattr(hf, n, None) for n in L.SHAPE_NAMES)
     if got != L.SHAPES:
         reasons.append(f"built for {dict(zip(L.SHAPE_NAMES, L.SHAPES))}")
-    if (
-        vllm_config.compilation_config.cudagraph_mode.decode_mode()
-        != CUDAGraphMode.FULL
-    ):
+    cg_mode = vllm_config.compilation_config.cudagraph_mode
+    if cg_mode.decode_mode() != CUDAGraphMode.FULL:
         reasons.append("needs FULL CUDA graphs for decode")
-    opts = vllm_config.kernel_config.mono
-    max_rows = opts.max_rows or MAX_ROWS
-    if max_rows > L.MAX_TOKENS:
-        reasons.append(f"mono.max_rows={max_rows} (at most {L.MAX_TOKENS})")
-    top = min(L.TPX_MAX_TOKENS, max_rows)
-    if bad := sorted(w for w in set(opts.tp_experts) if not 1 <= w <= top):
-        reasons.append(f"mono.tp_experts {bad} outside 1 .. {top}")
+    elif not cg_mode.separate_routine():
+        # the launch is built for the decode graphs' widths (`launch_widths`)
+        reasons.append(
+            "needs decode CUDA graphs of their own (not cudagraph_mode=FULL)"
+        )
     return reasons
+
+
+def launch_widths(vllm_config, decode_query_len: int) -> tuple[int, ...]:
+    """The token counts of the FULL decode graphs vLLM captures, as the GPU
+    model runner's `CudaGraphManager` picks them, up to `MAX_ROWS`. The launch
+    serves graph captures only, so a width no graph takes is not built."""
+    from vllm.config.compilation import (
+        decode_cudagraph_capture_max_tokens,
+        decode_cudagraph_capture_shapes,
+    )
+
+    cc = vllm_config.compilation_config
+    spec = vllm_config.speculative_config
+    if spec is not None and spec.enable_adaptive_verification:
+        sizes = vllm_config.get_varlen_decode_cudagraph_token_sizes(decode_query_len)
+    else:
+        max_reqs = vllm_config.scheduler_config.max_num_seqs
+        query_lens = vllm_config.get_decode_cudagraph_query_lens(decode_query_len)
+        shapes = decode_cudagraph_capture_shapes(
+            cc.decode_cudagraph_capture_request_sizes or [],
+            {q: min(n, max_reqs) for q, n in query_lens.items()},
+            decode_cudagraph_capture_max_tokens(cc),
+        )
+        sizes = [n * q for n, q in shapes]
+    return tuple(sorted({s for s in sizes if 1 <= s <= MAX_ROWS}))
 
 
 def _layer_tensors(layer, next_norm) -> dict:
@@ -296,7 +320,7 @@ class ErgoMono:
     """One rank's launches: the peer buffer, the guard block (word 0 the step
     epoch), a scratch buffer a width and every MoE layer's tensors."""
 
-    def __init__(self, model, vllm_config) -> None:
+    def __init__(self, model, vllm_config, decode_query_len: int = 1) -> None:
         from ..moe import ErgoMoE
         from . import layout as L
         from .common import guard
@@ -357,11 +381,16 @@ class ErgoMono:
         lo = ticks & 0xFFFFFFFF
         self.epoch[guard.GUARD_DEADLINE] = lo - (1 << 32) if lo >= 1 << 31 else lo
         self.epoch[guard.GUARD_DEADLINE + 1] = ticks >> 32
-        opts = vllm_config.kernel_config.mono
-        self.widths = tuple(range(1, (opts.max_rows or MAX_ROWS) + 1))
+        self.widths = launch_widths(vllm_config, decode_query_len)
+        if not self.widths:
+            logger.warning(
+                "Ergo monokernel: vLLM captures no FULL decode graph of at most "
+                "%d tokens; every step runs the regular layers",
+                MAX_ROWS,
+            )
         eps = model.layers[0].post_attention_norm.variance_epsilon
         kv_bs = vllm_config.cache_config.block_size
-        tpx = set(opts.tp_experts)
+        tpx = TPX_WIDTHS & set(self.widths)
         self.keys = {
             s: LayerBuild(
                 tokens=s,
@@ -432,10 +461,9 @@ class ErgoMono:
         for key in self.keys.values():
             build_layer(key)
         logger.info_once(
-            "Ergo monokernel: %d MoE layers, widths %d..%d, packed wo / wqkv %s / %s",
+            "Ergo monokernel: %d MoE layers, widths %s, packed wo / wqkv %s / %s",
             len(self.tensors),
-            self.widths[0],
-            self.widths[-1],
+            ", ".join(map(str, self.widths)),
             *self.packed,
         )
 
@@ -523,7 +551,12 @@ class ErgoMonoModelState(DefaultModelState):
     def __init__(self, vllm_config, model, encoder_cache, device):
         super().__init__(vllm_config, model, encoder_cache, device)
         backbone = model.model
-        backbone.mono = ErgoMono(backbone, vllm_config)
+        # the widest uniform decode query, as the GPU model runner takes it
+        decode_query_len = (
+            vllm_config.num_spec_tokens_for_verification
+            + self.num_new_sampled_tokens_per_step
+        )
+        backbone.mono = ErgoMono(backbone, vllm_config, decode_query_len)
         self._finalizer = weakref.finalize(self, backbone.mono.close)
         self._finalizer.atexit = False
 

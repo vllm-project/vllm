@@ -6,7 +6,7 @@
 - The layer launch at the Ergo checkpoint's TP4 / TP8 shapes on random
   weights, against a float64 torch reference of the same layer: wo and its
   all-reduce, the attention and FFN boundaries, the router, the shared and
-  routed experts (EP, and TP-sharded with `tp_experts`), the next layer's
+  routed experts (EP, and TP-sharded: `LayerBuild.tpx`), the next layer's
   q / k / v and their KV cache insert. The reference rounds where the launch
   stores (bf16 activations, MXFP8 expert inputs, fp8 KV), so the bounds only
   absorb fp32 accumulation order. A row whose top-8 sits at a near tie in the
@@ -39,7 +39,6 @@ from vllm.config import (
     ParallelConfig,
     VllmConfig,
 )
-from vllm.config.kernel import MonokernelConfig
 from vllm.platforms import current_platform
 
 CHECKPOINT = {
@@ -90,7 +89,7 @@ def checkpoint(tmp_path_factory):
     return path
 
 
-def _config(checkpoint, tp=8, ep=True, eager=False, **mono) -> VllmConfig:
+def _config(checkpoint, tp=8, ep=True, eager=False) -> VllmConfig:
     return VllmConfig(
         model_config=ModelConfig(
             model=str(checkpoint),
@@ -108,7 +107,7 @@ def _config(checkpoint, tp=8, ep=True, eager=False, **mono) -> VllmConfig:
         compilation_config=CompilationConfig(
             cudagraph_mode="NONE" if eager else "FULL_AND_PIECEWISE"
         ),
-        kernel_config=KernelConfig(monokernel=True, mono=MonokernelConfig(**mono)),
+        kernel_config=KernelConfig(monokernel=True),
     )
 
 
@@ -121,28 +120,18 @@ def _refusals(config: VllmConfig) -> list[str]:
 
 def test_config_accepts_the_checkpoint_at_tep8(checkpoint) -> None:
     assert _refusals(_config(checkpoint)) == []
-    assert _refusals(_config(checkpoint, max_rows=32, tp_experts=[1, 7, 15])) == []
 
 
 def test_config_refusal_lists_every_reason(tmp_path) -> None:
     from vllm.models.ergo.amd.mono import layout as L
 
     (tmp_path / "config.json").write_text(json.dumps(CHECKPOINT | {"num_experts": 128}))
-    config = _config(
-        tmp_path, tp=2, ep=False, eager=True, max_rows=40, tp_experts=[0, 7, 16]
-    )
+    config = _config(tmp_path, tp=2, ep=False, eager=True)
     assert _refusals(config) == [
         "needs TP in (4, 8) with expert parallelism",
         f"built for {dict(zip(L.SHAPE_NAMES, L.SHAPES))}",
         "needs FULL CUDA graphs for decode",
-        "mono.max_rows=40 (at most 32)",
-        "mono.tp_experts [0, 16] outside 1 .. 15",
     ]
-
-
-def test_config_refuses_tp_experts_past_max_rows(checkpoint) -> None:
-    config = _config(checkpoint, max_rows=8, tp_experts=[7, 14])
-    assert _refusals(config) == ["mono.tp_experts [14] outside 1 .. 8"]
 
 
 def test_config_refuses_dbo(checkpoint) -> None:
@@ -165,10 +154,45 @@ def test_wait_deadline_follows_the_watchdog(checkpoint) -> None:
     ]
 
 
+@pytest.mark.parametrize("decode_query_len", [1, 7])
+def test_launch_widths_are_the_captured_decode_graphs(
+    checkpoint, monkeypatch, decode_query_len
+) -> None:
+    """`launch_widths` builds every FULL decode graph's width up to
+    `MAX_ROWS` that the GPU model runner's `CudaGraphManager` captures, and
+    nothing else: a missing width would silently run the regular layers."""
+    from types import SimpleNamespace
+
+    from vllm.config import CUDAGraphMode
+    from vllm.models.ergo.amd.mono import runtime
+    from vllm.v1.worker.gpu import cudagraph_utils
+
+    config = _config(checkpoint)
+    monkeypatch.setattr(
+        cudagraph_utils,
+        "get_pp_group",
+        lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True),
+    )
+    monkeypatch.setattr(current_platform, "get_global_graph_pool", lambda: None)
+    manager = cudagraph_utils.CudaGraphManager(
+        config,
+        torch.device("cpu"),
+        CUDAGraphMode.FULL_DECODE_ONLY,
+        decode_query_lens=config.get_decode_cudagraph_query_lens(decode_query_len),
+    )
+    captured = {
+        d.num_tokens
+        for d in manager._capture_descs[CUDAGraphMode.FULL]
+        if d.num_tokens <= runtime.MAX_ROWS
+    }
+    widths = runtime.launch_widths(config, decode_query_len)
+    assert widths == tuple(sorted(captured)) and widths
+
+
 # ----------------------------------------------- the layer launch (gfx950 GPUs)
 
 # (tp, TP-sharded experts, MXFP8 shared up / down, widths): 1, 2, 3, the edges
-# of the default `max_rows` (16) and the launch's widest (32); TP-sharded
+# of `runtime.MAX_ROWS` (16) and the launch's widest (32); TP-sharded
 # experts up to their widest (15).
 CASES = {
     "tp8-ep": (8, False, (False, False), (1, 2, 3, 8, 15, 16, 17, 32)),

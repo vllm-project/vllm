@@ -3,11 +3,12 @@
 """When the Ergo mono decode (`--monokernel` on ROCm) runs, and on what.
 
 It runs only the steps it was built for: decode and verify steps of at most
-`KernelConfig.mono.max_rows` rows (DSpark k = 6 verifies 7 rows a sequence),
-inside a FULL CUDA-graph capture, never a PIECEWISE one, which is replayed for
-mixed batches. Every other step runs the stock model. A deployment it cannot
-serve is refused at startup with every reason, and the launch inserts the next
-layer's KV only into a cache laid out as it addresses it.
+`runtime.MAX_ROWS` rows (DSpark k = 6 verifies 7 rows a sequence) whose width
+vLLM captures as a FULL decode graph, inside that capture, never a PIECEWISE
+one, which is replayed for mixed batches. Every other step runs the stock
+model. A deployment it cannot serve is refused at startup with every reason,
+and the launch inserts the next layer's KV only into a cache laid out as it
+addresses it.
 
 The host-side parts run on CPU; the build checks need FlyDSL (compile only).
 """
@@ -18,7 +19,6 @@ import pytest
 import torch
 
 from vllm.config import CUDAGraphMode
-from vllm.config.kernel import KernelConfig, MonokernelConfig
 from vllm.models.ergo.amd.mono import layout as L
 from vllm.models.ergo.amd.mono import runtime
 
@@ -31,14 +31,15 @@ K = 6  # DSpark draft tokens: a verify step is K + 1 rows a sequence
 @pytest.fixture
 def step(monkeypatch):
     """`ErgoMono.serves` for a step of `rows` rows in forward context `mode`
-    (None: no forward context), with the launches built for `max_rows`."""
+    (None: no forward context), with the launches built for `widths` (every
+    width up to `MAX_ROWS` by default)."""
 
-    def serves(rows, mode=CUDAGraphMode.FULL, max_rows=None):
+    def serves(rows, mode=CUDAGraphMode.FULL, widths=None):
         ctx = SimpleNamespace(cudagraph_runtime_mode=mode)
         monkeypatch.setattr(runtime, "is_forward_context_available", lambda: bool(mode))
         monkeypatch.setattr(runtime, "get_forward_context", lambda: ctx)
-        # the widths `ErgoMono` builds (`config_refusals` caps max_rows)
-        widths = range(1, (max_rows or runtime.MAX_ROWS) + 1)
+        if widths is None:
+            widths = range(1, runtime.MAX_ROWS + 1)
         mono = SimpleNamespace(keys=dict.fromkeys(widths))
         return runtime.ErgoMono.serves(mono, rows)
 
@@ -56,10 +57,10 @@ def test_decode_steps_run_mono_up_to_max_rows(step):
     assert not step(3 * (K + 1))  # 21 rows: the stock model
 
 
-def test_max_rows_sets_the_widest_step(step):
-    assert step(8, max_rows=8) and not step(9, max_rows=8)
-    assert step(21, max_rows=21) and not step(22, max_rows=21)
-    assert step(L.MAX_TOKENS, max_rows=L.MAX_TOKENS)
+def test_only_built_widths_run_mono(step):
+    widths = (1, 2, 4, 8, 16)
+    assert all(step(rows, widths=widths) for rows in widths)
+    assert not any(step(rows, widths=widths) for rows in (3, 7, 15))
 
 
 @pytest.mark.parametrize("mode", [None, CUDAGraphMode.NONE, CUDAGraphMode.PIECEWISE])
@@ -69,11 +70,48 @@ def test_only_full_graph_captures_run_mono(step, mode):
     assert not step(K + 1, mode)
 
 
-def test_max_rows_must_be_positive():
-    assert KernelConfig().mono.max_rows is None
-    assert KernelConfig(mono={"max_rows": 14}).mono.max_rows == 14
-    with pytest.raises(ValueError):
-        MonokernelConfig(max_rows=0)
+def _widths_config(sizes, max_num_seqs=256, max_tokens=None, varlen=None):
+    """A stand-in config whose decode graphs take `sizes` requests (no dynamic
+    speculative decoding); `varlen`: the adaptive verification token sizes."""
+    cc = SimpleNamespace(
+        decode_cudagraph_capture_request_sizes=sizes,
+        max_cudagraph_capture_size=max_tokens or 512,
+        max_decode_cudagraph_capture_tokens=None,
+    )
+    return SimpleNamespace(
+        compilation_config=cc,
+        scheduler_config=SimpleNamespace(max_num_seqs=max_num_seqs),
+        speculative_config=SimpleNamespace(
+            enable_adaptive_verification=varlen is not None
+        ),
+        get_decode_cudagraph_query_lens=lambda q: {q: max_num_seqs},
+        get_varlen_decode_cudagraph_token_sizes=lambda q: varlen,
+    )
+
+
+SIZES = [1, 2, 4, 8, 16, 24, 32, 64]
+
+
+@pytest.mark.parametrize(
+    "config, q, widths",
+    [
+        (_widths_config(SIZES), 1, (1, 2, 4, 8, 16)),
+        # DSpark k = 6: one and two sequences
+        (_widths_config(SIZES), K + 1, (K + 1, 2 * (K + 1))),
+        (_widths_config(SIZES, max_num_seqs=1), K + 1, (K + 1,)),
+        # the request sizes past max_num_seqs are captured at it
+        (_widths_config(SIZES, max_num_seqs=3), 1, (1, 2, 3)),
+        (_widths_config(SIZES, max_tokens=8), 1, (1, 2, 4, 8)),
+        (_widths_config([]), 1, ()),
+        (
+            _widths_config(SIZES, varlen=[1, 2, 3, 5, 8, 13, 21]),
+            K + 1,
+            (1, 2, 3, 5, 8, 13),
+        ),
+    ],
+)
+def test_launches_are_built_for_the_captured_decode_widths(config, q, widths):
+    assert runtime.launch_widths(config, q) == widths
 
 
 class _Backbone:
@@ -124,7 +162,7 @@ def test_monokernel_picks_the_mono_model_state():
 
 # ---------------------------------------------------------------- refusals
 # `tests/models/ergo/test_amd_mono.py` checks the refusals on real VllmConfigs
-# (TP, EP, shapes, eager, max_rows, tp_experts, DBO, the watchdog); these are
+# (TP, EP, shapes, eager, DBO, the watchdog); these are
 # the rest, on a stand-in config.
 
 
@@ -143,12 +181,11 @@ def _config(**over):
             shapes[k] = over.pop(k)
     mode = over.pop("cudagraph_mode", CUDAGraphMode.FULL_AND_PIECEWISE)
     timeout = over.pop("watchdog_timeout", 600.0)
-    mono = MonokernelConfig(**over)
+    assert not over, over
     return SimpleNamespace(
         parallel_config=SimpleNamespace(**par),
         model_config=SimpleNamespace(hf_config=SimpleNamespace(**shapes)),
         compilation_config=SimpleNamespace(cudagraph_mode=mode),
-        kernel_config=SimpleNamespace(mono=mono),
         watchdog_config=SimpleNamespace(timeout=timeout),
     )
 
@@ -166,8 +203,6 @@ def refusals(monkeypatch):
         {},
         {"tensor_parallel_size": 4},
         {"cudagraph_mode": CUDAGraphMode.FULL_DECODE_ONLY},
-        {"tp_experts": [7, 14]},
-        {"max_rows": 8, "tp_experts": [7]},
     ],
 )
 def test_the_recipe_is_served(refusals, over):
@@ -183,7 +218,8 @@ def test_the_recipe_is_served(refusals, over):
         ({"use_sequence_parallel_moe": True}, "no EPLB or sequence-parallel"),
         # a PIECEWISE decode graph is replayed for mixed batches
         ({"cudagraph_mode": CUDAGraphMode.PIECEWISE}, "needs FULL CUDA graphs"),
-        ({"tp_experts": [0]}, "mono.tp_experts [0] outside 1 .. 15"),
+        # one routine for every batch: no decode graphs of their own
+        ({"cudagraph_mode": CUDAGraphMode.FULL}, "decode CUDA graphs of their own"),
     ],
 )
 def test_unservable_deployments_are_refused(refusals, over, reason):
