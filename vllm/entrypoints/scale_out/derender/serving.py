@@ -73,8 +73,6 @@ class ServingDerender(BaseServing):
         max_model_len = self.model_config.max_model_len
         # See ModelConfig.max_logprobs for semantics and default value.
         max_logprobs = self.model_config.max_logprobs
-        # The actual prompt token may be outside the top-k candidates.
-        max_prompt_logprobs = max_logprobs + 1
 
         if len(generate_responses) > max_n:
             return self.create_error_response(
@@ -83,6 +81,8 @@ class ServingDerender(BaseServing):
                 f"Set VLLM_MAX_N_SEQUENCES to increase this limit."
             )
 
+        # Include the prompt token outside top-k. An uncapped limit (-1) becomes 0.
+        max_prompt_logprobs = self.model_config.max_logprobs + 1
         for gen in generate_responses:
             if len(gen.choices) > max_n:
                 return self.create_error_response(
@@ -124,7 +124,7 @@ class ServingDerender(BaseServing):
                     f"in response '{gen.request_id}' exceeds "
                     f"max_model_len ({max_model_len})."
                 )
-            if gen.prompt_logprobs and max_logprobs >= 0:
+            if gen.prompt_logprobs and max_prompt_logprobs > 0:
                 for position, row in enumerate(gen.prompt_logprobs):
                     if row is not None and len(row) > max_prompt_logprobs:
                         return self.create_error_response(
