@@ -11,6 +11,40 @@ from vllm.platforms import current_platform
 
 from . import is_requested
 
+_CPU_OFFLOAD_CONNECTORS = frozenset(
+    {"SimpleCPUOffloadConnector", "OffloadingConnector"}
+)
+
+
+def _unsupported_cpu_offloading_connector(config: VllmConfig) -> str | None:
+    """Reject CPU offload connectors that this XPU path cannot restore."""
+    kv_config = config.kv_transfer_config
+    if kv_config is None:
+        return None
+
+    def find_unsupported(connector, extra_config):
+        if connector in _CPU_OFFLOAD_CONNECTORS:
+            return connector
+        if connector == "MultiConnector":
+            for child in extra_config.get("connectors", []):
+                unsupported = find_unsupported(
+                    child.get("kv_connector"),
+                    child.get("kv_connector_extra_config", {}),
+                )
+                if unsupported is not None:
+                    return unsupported
+        return None
+
+    connector = find_unsupported(
+        kv_config.kv_connector, kv_config.kv_connector_extra_config
+    )
+    if connector is not None:
+        return (
+            f"KV connector {connector} is unqualified on Qwen3.5 XPU specialized "
+            "decode: cannot restore CPU KV in this path's cache configuration"
+        )
+    return None
+
 
 def agree(reasons: list[str]) -> None:
     """Collect initialization failures before any TP rank starts execution."""
@@ -138,6 +172,9 @@ def validate_deployment(config: VllmConfig) -> None:
     )
 
     connector_reason = unsupported_kv_connector_for_fused_decode(config)
+    if connector_reason is not None:
+        reasons.append(connector_reason)
+    connector_reason = _unsupported_cpu_offloading_connector(config)
     if connector_reason is not None:
         reasons.append(connector_reason)
     if current_platform.is_xpu():

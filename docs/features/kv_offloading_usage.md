@@ -81,7 +81,12 @@ per-layer hooks are refused at startup with the missing-hook reason.
 
 This compatibility does not relax a path's other deployment restrictions. In
 particular, MiniMax M3 AMD also requires canonical KV blocks, and Qwen3.5 XPU
-continues to require prefix caching to be disabled.
+continues to require prefix caching to be disabled. Qwen3.5 XPU independently
+rejects `OffloadingConnector` and `SimpleCPUOffloadConnector`, both directly
+and at any nesting depth in a `MultiConnector`. With prefix caching disabled,
+the latter disables itself; the former fails this hybrid model's block-size
+alignment check, so neither can restore CPU KV on this path. This path-local
+restriction does not affect their admission on other fused decode paths.
 
 ## Single-Tier Setup (CPU Only)
 

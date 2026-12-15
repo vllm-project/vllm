@@ -41,10 +41,14 @@ Speculative decoding, multimodal inputs, LoRA, prefix caching, sleep/wake,
 external weight transfer, KV connectors that require per-layer hooks, prompt
 embeddings, alternate KV/SSM paths, model-weight offload, DBO, EPLB,
 expert/sequence/context parallelism and W8A8 shared projections are initially
-unqualified for explicit specialization. NIXL connectors,
-`OffloadingConnector`, `SimpleCPUOffloadConnector`, `UMBPStoreConnector`, and
-MoRIIO/Mooncake consumers transfer around the forward and are admitted; a
-`MultiConnector` must be nonempty and all its children must qualify. The other
+unqualified for explicit specialization. NIXL connectors, `UMBPStoreConnector`,
+and MoRIIO/Mooncake consumers transfer around the forward and are admitted; a
+`MultiConnector` must be nonempty and all its children must qualify.
+Independently, `OffloadingConnector` and `SimpleCPUOffloadConnector` are
+rejected both directly and at any nesting depth in a `MultiConnector`:
+`OffloadingConnector` cannot satisfy this path's hybrid block-size alignment,
+and `SimpleCPUOffloadConnector` disables itself because this path requires
+prefix caching to be disabled, so neither can restore CPU KV here. The other
 restrictions, including disabled prefix caching, still apply. These
 restrictions are a validation boundary, not a claim that the native operator
 cannot support other configurations.
