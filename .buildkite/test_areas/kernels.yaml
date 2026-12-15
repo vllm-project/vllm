@@ -264,7 +264,7 @@ steps:
   mirror:
     b300:
       label: ":nvidia: (B300) DeepSeek V4 Kernels"
-      gpu_memory_mib: 4096
+      gpu_memory_mib: 8192
     amd:
       automatic_shard: true
       label: ":amd: (MI355) DeepSeek V4 MoE Integration"
