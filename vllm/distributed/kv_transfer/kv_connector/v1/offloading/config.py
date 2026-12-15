@@ -233,7 +233,6 @@ def build_offloading_config(
     is_parallelism_agnostic = False
     canonical_slot_sizes: tuple[int, ...] = ()
     if canonical_layout:
-        tp_size = parallel_config.tensor_parallel_size
 
         def spec_certifiable(group: "KVCacheGroup", spec: KVCacheSpec) -> bool:
             """Spec certification of the mapping derivation, conservatively
@@ -262,7 +261,8 @@ def build_offloading_config(
             and parallel_config.decode_context_parallel_size == 1
             and parallel_config.prefill_context_parallel_size == 1
             and parallel_config.world_size
-            == tp_size * parallel_config.pipeline_parallel_size
+            == parallel_config.tensor_parallel_size
+            * parallel_config.pipeline_parallel_size
         )
         offloaded_groups = [global_groups[group_id] for group_id, _ in selected_groups]
         canonical_slot_sizes = canonical_row(vllm_config, offloaded_groups)
