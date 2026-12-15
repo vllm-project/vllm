@@ -246,6 +246,10 @@ def _restore_triton_side_table(state: dict[str, Any]) -> None:
         return
 
     try:
+        from triton.runtime.autotuner import Autotuner
+    except Exception:
+        Autotuner = None  # type: ignore[assignment,misc]
+    try:
         from triton.runtime.jit import JITFunction
     except Exception:
         JITFunction = None  # type: ignore[assignment,misc]
@@ -258,9 +262,14 @@ def _restore_triton_side_table(state: dict[str, Any]) -> None:
         except Exception:
             continue
 
-        # Autotune/heuristics wrappers re-import as the wrapper, but tracing
-        # expects the underlying JITFunction registered in the side table.
-        if JITFunction is not None and not isinstance(kernel, JITFunction):
+        # torch's generate_ttir merges configs[0].kwargs from an Autotuner before
+        # using its .fn, so keep Autotuners intact. It rejects other wrappers
+        # such as Heuristics, which must be unwrapped to the JITFunction.
+        if (
+            JITFunction is not None
+            and not isinstance(kernel, JITFunction)
+            and not (Autotuner is not None and isinstance(kernel, Autotuner))
+        ):
             candidate = kernel
             for _ in range(3):
                 candidate = getattr(candidate, "fn", None)
