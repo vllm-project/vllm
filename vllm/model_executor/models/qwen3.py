@@ -31,7 +31,7 @@ from torch import nn
 from transformers import PreTrainedConfig, Qwen3Config
 
 from vllm.compilation.decorators import support_torch_compile
-from vllm.config import CacheConfig, VllmConfig
+from vllm.config import CacheConfig, VllmConfig, get_current_vllm_config
 from vllm.distributed import get_pp_group, get_tensor_model_parallel_world_size
 from vllm.model_executor.layers.activation import SiluAndMul
 from vllm.model_executor.layers.attention.encoder_only_attention import (
@@ -46,7 +46,7 @@ from vllm.model_executor.layers.linear import (
 )
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization import QuantizationConfig
-from vllm.model_executor.layers.rotary_embedding import get_rope
+from vllm.model_executor.layers.rotary_embedding import RotaryEmbedding, get_rope
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
@@ -210,12 +210,96 @@ class Qwen3Attention(nn.Module):
             self.q_norm = RMSNorm(self.head_dim, eps=rms_norm_eps)
             self.k_norm = RMSNorm(self.head_dim, eps=rms_norm_eps)
 
+        config = get_current_vllm_config()
+        extra = config.additional_config
+        self.fuse_fp8_decode = False
+        if (
+            isinstance(extra, dict)
+            and extra.get("qwen3_fuse_fp8_decode") is True
+            and config.model_config.enforce_eager
+            and config.kv_transfer_config is None
+            and config.speculative_config is None
+            and config.lora_config is None
+            and config.parallel_config.world_size == 1
+            and quant_config is None
+            and attn_type == AttentionType.DECODER
+            and self.qk_norm
+            and (self.num_heads, self.num_kv_heads, self.head_dim) == (16, 8, 128)
+            and type(self.rotary_emb) is RotaryEmbedding
+            and self.rotary_emb.is_neox_style
+            and self.rotary_emb.rotary_dim == self.head_dim
+        ):
+            from vllm.platforms import current_platform
+            from vllm.v1.attention.backends.triton_attn import TritonAttentionImpl
+
+            self.fuse_fp8_decode = (
+                current_platform.is_cuda()
+                and type(self.attn.impl) is TritonAttentionImpl
+                and self.attn.kv_cache_dtype == "fp8"
+                and self.attn.query_quant is not None
+                and self.attn.kv_sharing_target_layer_name is None
+                and hasattr(torch.ops._C, "fused_qknorm_rope_cache")
+            )
+
+    def _fp8_decode(self, qkv, positions):
+        from vllm import _custom_ops as ops
+        from vllm.model_executor.layers.attention.attention import get_attention_context
+
+        attn = self.attn
+        meta, _, cache, slots = get_attention_context(attn.layer_name)
+        n = qkv.shape[0]
+        if (
+            meta is None
+            or meta.max_query_len != 1
+            or meta.num_actual_tokens != n
+            or slots is None
+            or slots.numel() != n
+            or slots.dtype != torch.int64
+            or not slots.is_contiguous()
+            or positions.shape != (n,)
+            or positions.dtype != torch.int64
+            or not positions.is_contiguous()
+            or qkv.dtype != torch.bfloat16
+            or cache.ndim != 4
+            or cache.shape[1] != self.num_kv_heads
+            or cache.shape[-1] != 2 * self.head_dim
+            or cache.stride(-1) != 1
+        ):
+            return None
+        k_cache, v_cache = cache.transpose(1, 2).split(self.head_dim, dim=-1)
+        q, _, _ = ops.fused_qknorm_rope_cache(
+            qkv,
+            self.q_norm.weight,
+            self.k_norm.weight,
+            self.rotary_emb.cos_sin_cache,
+            positions,
+            slots,
+            k_cache,
+            v_cache,
+            self.num_heads,
+            self.num_kv_heads,
+            self.head_dim,
+            self.head_dim,
+            self.q_norm.variance_epsilon,
+            q_dtype=torch.float8_e4m3fn,
+            kv_cache_dtype=attn.kv_cache_dtype,
+            q_scale=attn._q_scale_float,
+            k_scale=attn._k_scale,
+            v_scale=attn._v_scale,
+        )
+        # Triton decode reads the paged cache. Skip the second cache write.
+        return attn(q, None, None, output_dtype=qkv.dtype)
+
     def forward(
         self,
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
     ) -> torch.Tensor:
         qkv, _ = self.qkv_proj(hidden_states)
+        if self.fuse_fp8_decode and 0 < qkv.shape[0] <= 64:
+            output = self._fp8_decode(qkv, positions)
+            if output is not None:
+                return self.o_proj(output)[0]
         q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
         if self.qk_norm:
             q_by_head = self.q_norm(q.view(*q.shape[:-1], -1, self.head_dim))
