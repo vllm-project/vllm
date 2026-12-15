@@ -25,6 +25,9 @@ from vllm.model_executor.layers.linear import (
     RowParallelLinear,
 )
 from vllm.model_executor.layers.quantization.base_config import QuantizeMethodBase
+from vllm.model_executor.layers.vocab_parallel_embedding import (
+    VocabParallelEmbedding,
+)
 from vllm.model_executor.model_loader.reload import (
     finish_reload,
     lifecycle,
@@ -246,6 +249,43 @@ def test_padded_merged_reuses_load_plan_without_preserving_stale_padding(
             model.gate_up_proj.weight, expected.gate_up_proj.weight, rtol=0, atol=0
         )
         assert model.gate_up_proj.weight.data_ptr() == address
+
+
+def test_padded_vocab_reuses_load_plan_restoring_perturbed_padding(
+    default_vllm_config, dist_init
+):
+    shapes = {"embed.weight": ((50, 8), BF16)}
+
+    def make():
+        model = _Toy()
+        model.embed = VocabParallelEmbedding(
+            num_embeddings=50,
+            embedding_dim=8,
+            params_dtype=BF16,
+            padding_size=64,
+        )
+        return model
+
+    model = _cold_start(make, _checkpoint(shapes, seed=0))
+    address = model.embed.weight.data_ptr()
+    plan = None
+    for seed in (1, 2):
+        with torch.no_grad():
+            model.embed.weight[50:].fill_(float("nan"))
+        start_reload(model)
+        if plan is None:
+            plan = _plan(model, shapes)
+            assert plan.get_dest("embed.weight") is not None
+            # VocabParallelEmbedding declares PaddingSpec, so no extra fill is needed.
+            assert plan.get_fills("embed.weight") == []
+        weights = _checkpoint(shapes, seed=seed)
+        _planned_reload(model, plan, weights)
+        expected = _cold_start(make, weights)
+        torch.testing.assert_close(
+            model.embed.weight, expected.embed.weight, rtol=0, atol=0
+        )
+        assert not model.embed.weight[50:].any()
+        assert model.embed.weight.data_ptr() == address
 
 
 @pytest.mark.parametrize("tp_rank", [0, 1])
@@ -524,6 +564,12 @@ def test_noop_to_and_constant_fill_stay_direct():
     assert plan.get_dest("layer.weight") is not None
     assert model.layer.weight[4:].tolist() == [1, 1]  # ran for real
     assert model.layer.weight[:4].tolist() == [0] * 4  # the trace wrote nothing
+    # Reusing the cached plan also replays the uncovered constant fill.
+    model.layer.weight.zero_()
+    new = _checkpoint(shapes, 1)
+    load_planned(model, plan, new.items())
+    assert model.layer.weight[4:].tolist() == [1, 1]
+    assert torch.equal(model.layer.weight[:4], new["layer.weight"])
 
 
 @pytest.mark.parametrize(

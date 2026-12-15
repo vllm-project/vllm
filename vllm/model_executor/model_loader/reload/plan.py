@@ -23,7 +23,7 @@ import heapq
 import time
 from collections import defaultdict
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from math import prod
 from typing import TYPE_CHECKING
 
@@ -32,7 +32,7 @@ import torch
 from vllm.logger import init_logger
 from vllm.model_executor.utils import storage_view
 
-from .bake import Copy, Targets, Traced, trace_loads
+from .bake import ConstantFill, Copy, Targets, Traced, trace_loads
 from .direct import direct_reload_active, mark_loaded, reloads_directly
 from .geometry import (
     Box,
@@ -44,6 +44,7 @@ from .geometry import (
     byte_span,
     merge_writes,
 )
+from .padding import apply_fill_views
 
 if TYPE_CHECKING:
     from vllm.distributed.weight_transfer.base import ParamMeta
@@ -53,6 +54,7 @@ logger = init_logger(__name__)
 __all__ = ["Box", "LoadPlan", "check_plannable", "load_planned", "plan_loads"]
 
 Dest = tuple[tuple[Box, torch.Tensor], ...]
+Fill = tuple[tuple[torch.Tensor, int | float], ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -69,6 +71,7 @@ class Entry:
 class LoadPlan:
     entries: dict[str, Entry]  # per declared name, in metadata order
     dests: dict[str, Dest]  # live tensors built at plan_loads; not data
+    fills: dict[str, Fill] = field(default_factory=dict)  # uncovered constant fills
 
     def get_boxes(self, name: str) -> tuple[Box, ...] | None:
         """Parts of the checkpoint tensor this rank needs; `None`: nothing.
@@ -91,6 +94,13 @@ class LoadPlan:
         if self.entries[name].writes is None:
             return None
         return list(self.dests[name])
+
+    def get_fills(self, name: str) -> list[tuple[torch.Tensor, int | float]] | None:
+        """`(live tensor, value)` pairs for loader constant fills not already
+        covered by `PaddingSpec`; `None` for fallbacks."""
+        if self.entries[name].writes is None:
+            return None
+        return list(self.fills.get(name, ()))
 
 
 def plan_loads(model: torch.nn.Module, metadata: "Iterable[ParamMeta]") -> LoadPlan:
@@ -144,13 +154,20 @@ def plan_loads(model: torch.nn.Module, metadata: "Iterable[ParamMeta]") -> LoadP
         )
     for name, reason in _overlaps(traced, targets).items():
         traced.reasons.setdefault(name, reason)
+    for name, reason in _fill_overlaps(traced, targets).items():
+        traced.reasons.setdefault(name, reason)
     entries = {name: _entry(meta, traced, targets) for name, meta in metas.items()}
     dests = {
         name: tuple((w.src, _dest(targets, w, e.dtype)) for w in e.writes)
         for name, e in entries.items()
         if e.writes is not None
     }
-    plan = LoadPlan(entries=entries, dests=dests)
+    fills = {
+        name: tuple(_fill_dest(targets, f) for f in traced.fills[name])
+        for name, e in entries.items()
+        if e.writes is not None and traced.fills.get(name)
+    }
+    plan = LoadPlan(entries=entries, dests=dests, fills=fills)
     _report(plan, time.perf_counter() - t0)
     return plan
 
@@ -170,6 +187,7 @@ def load_planned(
     fallbacks = []
     # (name, k) -> (dst, src); a name sent again replaces its copies.
     batch: dict[tuple[str, int], tuple[torch.Tensor, torch.Tensor]] = {}
+    fills: list[tuple[torch.Tensor, int | float]] = []
     held = 0
     for name, full in weights:
         dest = plan.get_dest(name)
@@ -179,6 +197,8 @@ def load_planned(
         for k, (box, tensor) in enumerate(dest):
             part = full[tuple(slice(start, stop) for start, stop in box)]
             batch[name, k] = (tensor, part.reshape(tensor.shape))
+        if name_fills := plan.fills.get(name):
+            fills.extend(name_fills)
         if dest:
             held += full.nbytes
         for w in plan.entries[name].writes or ():  # loaded without load_weights
@@ -190,6 +210,8 @@ def load_planned(
             held = 0
     if batch:
         _copy_all(batch)
+    if fills:
+        apply_fill_views(fills)
     if fallbacks:
         model.load_weights(fallbacks)
 
@@ -322,6 +344,51 @@ def _dest(targets: Targets, write: Write, dtype: torch.dtype) -> torch.Tensor:
     offset = target.byte_offset // dtype.itemsize + r.offset
     storage = target.real.untyped_storage()
     return storage_view(storage, offset, r.shape, r.stride, dtype)
+
+
+def _fill_dest(
+    targets: Targets, fill: ConstantFill
+) -> tuple[torch.Tensor, int | float]:
+    """Live tensor view and scalar value for a traced `ConstantFill`."""
+    storage = targets.by_storage[fill.storage].real.untyped_storage()
+    offset = fill.byte_offset // fill.dtype.itemsize
+    return (
+        storage_view(storage, offset, fill.shape, fill.stride, fill.dtype),
+        fill.value,
+    )
+
+
+def _fill_overlaps(traced: Traced, targets: Targets) -> dict[str, str]:
+    """Mark a name fallback if an uncovered constant fill is unaligned or
+    overlaps any copied bytes."""
+    if not traced.fills:
+        return {}
+    copy_runs_by_storage: dict[int, list[tuple[int, int]]] = defaultdict(list)
+    for copies in traced.copies.values():
+        for c in copies:
+            if c.storage in targets.by_storage and 0 not in c.shape:
+                copy_runs_by_storage[c.storage].extend(
+                    byte_runs(c.byte_offset, c.shape, c.stride, c.dtype.itemsize)
+                )
+    for runs in copy_runs_by_storage.values():
+        runs.sort()
+
+    reasons: dict[str, str] = {}
+    for name, fills in traced.fills.items():
+        for f in fills:
+            if f.byte_offset % f.dtype.itemsize != 0:
+                reasons.setdefault(name, "constant fill has unaligned byte offset")
+                break
+            copy_runs = copy_runs_by_storage.get(f.storage)
+            if not copy_runs:
+                continue
+            fill_runs = sorted(
+                byte_runs(f.byte_offset, f.shape, f.stride, f.dtype.itemsize)
+            )
+            if _runs_intersect(fill_runs, copy_runs):
+                reasons.setdefault(name, "constant fill overlaps copied bytes")
+                break
+    return reasons
 
 
 def _overlaps(traced: Traced, targets: Targets) -> dict[str, str]:

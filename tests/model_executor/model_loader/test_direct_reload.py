@@ -42,6 +42,11 @@ from vllm.model_executor.model_loader.reload.direct import (
     reloads_directly,
     track_loaded_params,
 )
+from vllm.model_executor.model_loader.reload.padding import (
+    PaddingSpec,
+    get_padding_specs,
+    set_padding_specs,
+)
 from vllm.model_executor.model_loader.utils import process_weights_after_loading
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.utils import replace_parameter, retire_parameter
@@ -70,7 +75,10 @@ def test_output_padding_reload_keeps_unpadded_parameters_and_addresses(dist_init
     for param in model["plain"].parameters():
         assert (param == 1).all()
     for param in model["padded"].parameters():
-        assert not param.any()
+        # Region-level PaddingSpec zeroes only the padding slice so valid rows
+        # retain prior bytes if omitted from an update.
+        assert (param[:8] == 1).all()
+        assert not param[8:].any()
     weight = torch.full((8, 4), 2.0)
     bias = torch.full((8,), 3.0)
     set(model["padded"].load_weights([("weight", weight), ("bias", bias)]))
@@ -87,11 +95,15 @@ def test_output_padding_reload_keeps_unpadded_parameters_and_addresses(dist_init
 def test_output_padding_flagged_for_reload_fill(dist_init, bias):
     padded = MergedColumnParallelLinear(4, [4, 4], bias=bias, padding_size=3)
     plain = MergedColumnParallelLinear(4, [4, 4], bias=bias)
-    flagged = {
-        n for n, p in padded.named_parameters() if getattr(p, "fill_on_reload", 0)
+    declared = {
+        n: get_padding_specs(p)
+        for n, p in padded.named_parameters()
+        if get_padding_specs(p)
     }
-    assert flagged == ({"weight", "bias"} if bias else {"weight"})
-    assert not any(hasattr(p, "fill_on_reload") for p in plain.parameters())
+    expected_spec = (PaddingSpec(slices=(slice(-3, None),), fill_value=0),)
+    expected_names = {"weight", "bias"} if bias else {"weight"}
+    assert declared == {name: expected_spec for name in expected_names}
+    assert not any(get_padding_specs(p) for p in plain.parameters())
 
 
 class _Method(QuantizeMethodBase):
@@ -635,6 +647,44 @@ def test_replace_parameter_keeps_only_the_target_reload_fill_flag():
     weight = model.mimo.weight
     replace_parameter(model.mimo, "weight", weight.data.t().contiguous())  # kept
     assert model.mimo.weight is weight and weight.fill_on_reload
+
+
+def test_replace_parameter_keeps_only_the_target_padding_specs():
+    model = _cold_start(_checkpoint())
+    spec = (PaddingSpec(slices=(slice(-1, None),), fill_value=0),)
+    set_padding_specs(model.mimo.weight, spec)
+    replace_parameter(model.proj, "weight", model.mimo.weight)
+    assert not get_padding_specs(model.proj.weight)
+    weight = model.mimo.weight
+    replace_parameter(model.mimo, "weight", weight.data.t().contiguous())
+    assert model.mimo.weight is weight and get_padding_specs(weight) == spec
+
+
+def test_padding_specs_refill_only_declared_slices_with_custom_values():
+    model = torch.nn.Module()
+    model.weight = torch.nn.Parameter(torch.full((6, 4), 7.0), requires_grad=False)
+    model.scale = torch.nn.Parameter(torch.full((6,), 7.0), requires_grad=False)
+    model.sink = torch.nn.Parameter(torch.full((6,), 7.0), requires_grad=False)
+    set_padding_specs(
+        model.weight, (PaddingSpec(slices=(slice(4, None),), fill_value=0),)
+    )
+    set_padding_specs(
+        model.scale, (PaddingSpec(slices=(slice(4, None),), fill_value=1),)
+    )
+    set_padding_specs(
+        model.sink,
+        (PaddingSpec(slices=(slice(4, None),), fill_value=float("-inf")),),
+    )
+
+    record_checkpoint_layout(model)
+    begin_direct_reload(model)
+
+    assert (model.weight[:4] == 7.0).all()
+    assert (model.weight[4:] == 0.0).all()
+    assert (model.scale[:4] == 7.0).all()
+    assert (model.scale[4:] == 1.0).all()
+    assert (model.sink[:4] == 7.0).all()
+    assert torch.isneginf(model.sink[4:]).all()
 
 
 def _with_padded_rows(monkeypatch, fn=_pack, flag=True):

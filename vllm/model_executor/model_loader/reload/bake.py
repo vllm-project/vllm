@@ -28,6 +28,7 @@ from torch.utils._python_dispatch import TorchDispatchMode
 from vllm.logger import init_logger
 
 from .direct import loadable_tensors
+from .padding import padding_byte_runs, runs_covered, tensor_byte_runs
 from .trace import TraceTensor
 
 if TYPE_CHECKING:
@@ -104,6 +105,19 @@ class Copy:
 
 
 @dataclass(slots=True)
+class ConstantFill:
+    """One `dest.fill_(value)` or `dest.zero_()` on a checkpoint target not
+    already covered by a declared `PaddingSpec`."""
+
+    storage: int  # destination storage key
+    byte_offset: int
+    shape: tuple[int, ...]
+    stride: tuple[int, ...]
+    dtype: torch.dtype
+    value: int | float
+
+
+@dataclass(slots=True)
 class _PlanSink:
     """One bake's record. Traces call `accept_copy` for a `copy_` from
     them, `unsupported` for any other op outside `VIEW_OPS` and
@@ -112,6 +126,9 @@ class _PlanSink:
 
     targets: Targets
     copies: dict[str, list[Copy]] = field(default_factory=lambda: defaultdict(list))
+    fills: dict[str, list[ConstantFill]] = field(
+        default_factory=lambda: defaultdict(list)
+    )
     fallback: dict[str, str] = field(default_factory=dict)
     # Names that stopped their loader, and why. Kept even though these also
     # raise: a loader may catch the exception and carry on, and the name must
@@ -259,6 +276,45 @@ class _TargetGuard(TorchDispatchMode):
     def __init__(self, sink: _PlanSink):
         super().__init__()
         self.sink = sink
+        self._padding_runs: dict[int, list[tuple[int, int]]] = {}
+
+    def _target_padding_runs(self, key: int) -> list[tuple[int, int]]:
+        runs = self._padding_runs.get(key)
+        if runs is None:
+            runs = padding_byte_runs(self.sink.targets.by_storage[key].real)
+            self._padding_runs[key] = runs
+        return runs
+
+    def _record_constant_fill(self, packet: Any, args: tuple) -> None:
+        if packet not in (torch.ops.aten.fill_, torch.ops.aten.zero_) or not args:
+            return
+        dst = args[0]
+        if not isinstance(dst, torch.Tensor) or dst.numel() == 0:
+            return
+        key = _storage_key(dst)
+        if key is None or key not in self.sink.targets.by_storage:
+            return
+        if packet is torch.ops.aten.zero_:
+            val: int | float = 0
+        else:
+            if len(args) < 2 or not isinstance(args[1], (int, float, bool)):
+                return
+            val = int(args[1]) if isinstance(args[1], bool) else args[1]
+        if runs_covered(tensor_byte_runs(dst), self._target_padding_runs(key)):
+            return
+        name = self.sink.last_writer.get(key, self.sink.current)
+        if name is None:
+            return
+        self.sink.fills[name].append(
+            ConstantFill(
+                storage=key,
+                byte_offset=int(dst.storage_offset()) * dst.dtype.itemsize,
+                shape=tuple(dst.shape),
+                stride=tuple(dst.stride()),
+                dtype=dst.dtype,
+                value=val,
+            )
+        )
 
     def __torch_dispatch__(self, func, types, args=(), kwargs=None):
         kwargs = kwargs or {}
@@ -274,6 +330,7 @@ class _TargetGuard(TorchDispatchMode):
             # copy_(target, x) and friends write the target but read only x
             read = args[1:] if packet in _CONSTANT_WRITES else args
             self._check_reads(packet, pytree.arg_tree_leaves(*read, **kwargs))
+            self._record_constant_fill(packet, args)
         return func(*args, **kwargs)
 
     def _check_reads(self, packet: Any, leaves: list) -> None:
@@ -337,6 +394,7 @@ class Traced:
     copies: dict[str, list[Copy]]  # per name
     reasons: dict[str, str]  # fallback names and why
     lonely: list[str]  # fallbacks that wrote nothing
+    fills: dict[str, list[ConstantFill]] = field(default_factory=dict)
 
 
 def trace_loads(
@@ -351,7 +409,8 @@ def trace_loads(
     reasons = dict(sink.stops)
     for name in reasons:
         sink.copies.pop(name, None)
+        sink.fills.pop(name, None)
     lonely = [n for n in sink.fallback if n not in sink.wrote and n not in reasons]
     for name, reason in sink.fallback.items():
         reasons.setdefault(name, reason)
-    return Traced(sink.copies, reasons, lonely)
+    return Traced(sink.copies, reasons, lonely, dict(sink.fills))
