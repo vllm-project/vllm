@@ -540,17 +540,19 @@ class ErgoMoE(nn.Module):
         if self.overlap_shared:
             # amd_kernels route `shared_overlap`: the shared expert's GEMMs on
             # the aux stream beside the routing and the experts; both
-            # all-reduces stay on the main stream.
+            # all-reduces stay on the main stream. The routed chain, the
+            # critical path, is issued first: a HIP graph launch runs a fork's
+            # first captured branch on the launch stream's queue.
             stream = aux_stream()
             assert stream is not None
             stream.wait_stream(torch.cuda.current_stream())
-            with torch.cuda.stream(stream):
-                shared = self._shared_partial(x)
         else:
             shared = self._shared_partial(x)
         rows, scales, topk_weights, topk_ids = self._routing(x)
         routed = akr(rows, scales, topk_weights, topk_ids, self.eps)
         if stream is not None:
+            with torch.cuda.stream(stream):
+                shared = self._shared_partial(x)
             torch.cuda.current_stream().wait_stream(stream)
         # The `ergo_boundary_ffn` route (model.py `defer_reductions`) reduces
         # both partials itself in its fused boundary.
