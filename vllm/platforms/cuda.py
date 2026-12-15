@@ -828,8 +828,21 @@ class NvmlCudaPlatform(CudaPlatformBase):
 
     @classmethod
     @cache
+    def _get_device_capability_from_torch(
+        cls, device_id: int = 0
+    ) -> DeviceCapability | None:
+        try:
+            major, minor = torch.cuda.get_device_capability(device_id)
+            return DeviceCapability(major=major, minor=minor)
+        except RuntimeError:
+            return None
+
+    @classmethod
+    @cache
     @with_nvml_context
-    def get_device_capability(cls, device_id: int = 0) -> DeviceCapability | None:
+    def _get_device_capability_from_nvml(
+        cls, device_id: int = 0
+    ) -> DeviceCapability | None:
         try:
             physical_device_id = cls.visible_device_id_to_physical_device_id(device_id)
             handle = pynvml.nvmlDeviceGetHandleByIndex(physical_device_id)
@@ -837,6 +850,22 @@ class NvmlCudaPlatform(CudaPlatformBase):
             return DeviceCapability(major=major, minor=minor)
         except RuntimeError:
             return None
+
+    @classmethod
+    def get_device_capability(cls, device_id: int = 0) -> DeviceCapability | None:
+        # Once CUDA is initialized, torch is authoritative for visible device
+        # ordinals (which follow CUDA_DEVICE_ORDER, defaulting to FASTEST_FIRST,
+        # whereas NVML always enumerates in PCI bus order). Caching the two
+        # paths separately prevents a pre-init NVML lookup from shadowing the
+        # post-init torch answer on heterogeneous GPUs.
+        if torch.cuda.is_initialized():
+            return cls._get_device_capability_from_torch(device_id)
+        return cls._get_device_capability_from_nvml(device_id)
+
+    @classmethod
+    def clear_device_capability_cache(cls) -> None:
+        cls._get_device_capability_from_torch.cache_clear()
+        cls._get_device_capability_from_nvml.cache_clear()
 
     @classmethod
     def has_device_capability(
@@ -856,9 +885,15 @@ class NvmlCudaPlatform(CudaPlatformBase):
 
     @classmethod
     @with_nvml_context
-    def get_device_name(cls, device_id: int = 0) -> str:
+    def _get_device_name_from_nvml(cls, device_id: int = 0) -> str:
         physical_device_id = cls.device_id_to_physical_device_id(device_id)
         return cls._get_physical_device_name(physical_device_id)
+
+    @classmethod
+    def get_device_name(cls, device_id: int = 0) -> str:
+        if torch.cuda.is_initialized():
+            return torch.cuda.get_device_name(device_id)
+        return cls._get_device_name_from_nvml(device_id)
 
     @classmethod
     @with_nvml_context
@@ -869,7 +904,7 @@ class NvmlCudaPlatform(CudaPlatformBase):
 
     @classmethod
     @with_nvml_context
-    def get_device_total_memory(cls, device_id: int = 0) -> int:
+    def _get_device_total_memory_from_nvml(cls, device_id: int = 0) -> int:
         physical_device_id = cls.device_id_to_physical_device_id(device_id)
         handle = pynvml.nvmlDeviceGetHandleByIndex(physical_device_id)
         try:
@@ -880,6 +915,12 @@ class NvmlCudaPlatform(CudaPlatformBase):
             # memory.total there. Fall back to the same source
             # NonNvmlCudaPlatform reads.
             return int(cuda_get_device_properties(device_id, ("total_memory",))[0])
+
+    @classmethod
+    def get_device_total_memory(cls, device_id: int = 0) -> int:
+        if torch.cuda.is_initialized():
+            return int(torch.cuda.get_device_properties(device_id).total_memory)
+        return cls._get_device_total_memory_from_nvml(device_id)
 
     @classmethod
     @with_nvml_context
