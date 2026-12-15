@@ -6,7 +6,7 @@ import torch
 
 from vllm.platforms import current_platform
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
-from vllm.v1.worker.gpu.block_table import BlockTables
+from vllm.v1.worker.gpu.block_table import BlockTables, make_slot_mappings
 
 pytestmark = pytest.mark.skipif(
     not current_platform.is_cuda_alike(),
@@ -490,3 +490,48 @@ def test_larger_draft_batch_uses_null_kpool_slots(
     else:
         slots = compute_slots()
     assert slots.tolist() == [24, 9, 42, 19, 36, -1, -1, -1]
+
+
+def test_compute_slot_mappings_caches_views_and_respects_out():
+    device = torch.device("cuda")
+    block_tables = BlockTables(
+        block_sizes=[16, 32],
+        max_num_reqs=2,
+        max_num_batched_tokens=16,
+        max_num_blocks_per_group=[4, 4],
+        device=device,
+    )
+    block_tables.append_block_ids(0, ([1], [2]), overwrite=True)
+    block_tables.apply_staged_writes()
+
+    idx_mapping = torch.tensor([0], dtype=torch.int32, device=device)
+    query_start_loc = torch.tensor([0, 2], dtype=torch.int32, device=device)
+    positions = torch.tensor([0, 1], dtype=torch.int64, device=device)
+
+    view_4 = block_tables.compute_slot_mappings(
+        idx_mapping, query_start_loc, positions, num_tokens_padded=4
+    )
+    view_8 = block_tables.compute_slot_mappings(
+        idx_mapping, query_start_loc, positions, num_tokens_padded=8
+    )
+    view_4_again = block_tables.compute_slot_mappings(
+        idx_mapping, query_start_loc, positions, num_tokens_padded=4
+    )
+    dummy_4 = block_tables.get_dummy_slot_mappings(4)
+
+    assert view_4_again is view_4
+    assert dummy_4 is view_4
+    assert view_8 is not view_4
+
+    external_out = make_slot_mappings(2, 16, device)
+    ext_view = block_tables.compute_slot_mappings(
+        idx_mapping, query_start_loc, positions, num_tokens_padded=4, out=external_out
+    )
+    assert ext_view is not view_4
+    assert ext_view.data_ptr() == external_out.data_ptr()
+    assert (
+        block_tables.compute_slot_mappings(
+            idx_mapping, query_start_loc, positions, num_tokens_padded=4
+        )
+        is view_4
+    )

@@ -14,6 +14,9 @@ from vllm.v1.worker.gpu.buffer_utils import (
     _load_ptr,
 )
 
+_SLOT_MAPPING_VIEW_CACHE_SIZE = 32
+_SlotMappingViewCache = tuple[torch.Tensor, dict[int, torch.Tensor]]
+
 
 def make_slot_mappings(
     num_groups: int, num_tokens: int, device: torch.device
@@ -106,6 +109,7 @@ class BlockTables:
         self.slot_mappings = make_slot_mappings(
             self.num_kv_cache_groups, self.max_num_batched_tokens, self.device
         )
+        self._slot_mapping_views: _SlotMappingViewCache | None = None
 
         self.init_block_table_layout_tensors()
 
@@ -239,6 +243,27 @@ class BlockTables:
         self._num_dirty_rows = num_reqs
         return tuple(block_table[:num_reqs] for block_table in self.input_block_tables)
 
+    def _get_slot_mapping_view(self, num_tokens_padded: int) -> torch.Tensor:
+        slot_mappings = self.slot_mappings
+        cached = self._slot_mapping_views
+        if cached is None or cached[0] is not slot_mappings:
+            views_by_size: dict[int, torch.Tensor] = {}
+            self._slot_mapping_views = (slot_mappings, views_by_size)
+        else:
+            views_by_size = cached[1]
+        cached_view = views_by_size.get(num_tokens_padded)
+        if cached_view is not None:
+            return cached_view
+        if len(views_by_size) >= _SLOT_MAPPING_VIEW_CACHE_SIZE:
+            views_by_size.pop(next(iter(views_by_size)))
+        view = (
+            slot_mappings
+            if slot_mappings.shape[1] == num_tokens_padded
+            else slot_mappings[:, :num_tokens_padded]
+        )
+        views_by_size[num_tokens_padded] = view
+        return view
+
     def compute_slot_mappings(
         self,
         idx_mapping: torch.Tensor,
@@ -247,8 +272,13 @@ class BlockTables:
         num_tokens_padded: int,
         out: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        view = (
+            out[:, :num_tokens_padded]
+            if out is not None
+            else self._get_slot_mapping_view(num_tokens_padded)
+        )
         if self.num_kv_cache_groups == 0:
-            return (self.slot_mappings if out is None else out)[:, :num_tokens_padded]
+            return view
         num_reqs = idx_mapping.shape[0]
         num_groups = self.num_kv_cache_groups
         slot_mappings = self.slot_mappings if out is None else out
@@ -270,7 +300,7 @@ class BlockTables:
             PAD_ID=PAD_SLOT_ID,
             TRITON_BLOCK_SIZE=1024,
         )
-        return slot_mappings[:, :num_tokens_padded]
+        return view
 
     def get_dummy_slot_mappings(self, num_tokens: int) -> torch.Tensor:
         # Fill the entire slot_mappings tensor, not just the first `num_tokens` entries.
@@ -281,7 +311,7 @@ class BlockTables:
         # Therefore, this method must return the persistent tensor
         # with the same memory address as that used during the model's forward pass,
         # rather than allocating a new tensor.
-        return self.slot_mappings[:, :num_tokens]
+        return self._get_slot_mapping_view(num_tokens)
 
 
 @triton.jit(do_not_specialize=["num_reqs"])
