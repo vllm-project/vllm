@@ -109,6 +109,7 @@ def make_full_mamba_manager(
     num_prefill_checkpoint_blocks: int = 0,
     prefill_checkpoint_alignment: int | None = None,
     num_hash_lookahead_tokens: int = 0,
+    enable_kv_cache_events: bool = False,
 ):
     alignment = (
         (16 if prefill_checkpoint_alignment is None else prefill_checkpoint_alignment)
@@ -153,6 +154,7 @@ def make_full_mamba_manager(
         kv_cache_config=kv_cache_config,
         max_model_len=8192,
         enable_caching=True,
+        enable_kv_cache_events=enable_kv_cache_events,
         dcp_world_size=dcp_world_size,
         scheduler_block_size=scheduler_block_size,
         hash_block_size=hash_block_size,
@@ -383,36 +385,13 @@ def test_mamba_align_split_when_block_exceeds_long_prefill_threshold():
 def test_hybrid_mamba_align_partial_hash_hit():
     hash_block_size = 2
     mamba_block_size = 2 * hash_block_size
-    kv_cache_config = KVCacheConfig(
-        num_blocks=20,
-        kv_cache_tensors=[],
-        kv_cache_groups=[
-            new_kv_cache_group(
-                ["full"],
-                AttentionSpec(
-                    block_size=hash_block_size,
-                    num_kv_heads=1,
-                    head_size=1,
-                    dtype=torch.float32,
-                ),
-            ),
-            new_kv_cache_group(
-                ["mamba"],
-                MambaSpec(
-                    block_size=mamba_block_size,
-                    shapes=(1, 1),
-                    dtypes=(torch.float32,),
-                ),
-                MambaManager.config(enable_prefix_caching=True),
-            ),
-        ],
-    )
-    manager = make_kv_cache_manager(
-        kv_cache_config=kv_cache_config,
-        max_model_len=8192,
-        enable_caching=True,
-        enable_kv_cache_events=True,
+    manager = make_full_mamba_manager(
+        dcp_world_size=1,
         hash_block_size=hash_block_size,
+        full_block_size=hash_block_size,
+        mamba_block_size=mamba_block_size,
+        num_blocks=20,
+        enable_kv_cache_events=True,
     )
 
     req0 = make_request("0", [0, 0, 1, 1, 2, 2, 3], hash_block_size, sha256)
@@ -1847,36 +1826,13 @@ def test_hybrid_partial_hit_cow_target_starts_uncached():
 def test_partial_checkpoint_uses_full_block_without_reporting_partial_hash():
     hash_block_size = 2
     block_size = 2 * hash_block_size
-    kv_cache_config = KVCacheConfig(
-        num_blocks=24,
-        kv_cache_tensors=[],
-        kv_cache_groups=[
-            new_kv_cache_group(
-                ["full"],
-                AttentionSpec(
-                    block_size=block_size,
-                    num_kv_heads=1,
-                    head_size=1,
-                    dtype=torch.float32,
-                ),
-            ),
-            new_kv_cache_group(
-                ["mamba"],
-                MambaSpec(
-                    block_size=block_size,
-                    shapes=(1, 1),
-                    dtypes=(torch.float32,),
-                ),
-                MambaManager.config(enable_prefix_caching=True),
-            ),
-        ],
-    )
-    manager = make_kv_cache_manager(
-        kv_cache_config=kv_cache_config,
-        max_model_len=8192,
-        enable_caching=True,
-        enable_kv_cache_events=True,
+    manager = make_full_mamba_manager(
+        dcp_world_size=1,
         hash_block_size=hash_block_size,
+        full_block_size=block_size,
+        mamba_block_size=block_size,
+        num_blocks=24,
+        enable_kv_cache_events=True,
     )
     pool = manager.block_pool
     req = make_request(
