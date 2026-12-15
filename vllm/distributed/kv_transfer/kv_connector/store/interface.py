@@ -12,12 +12,13 @@ import enum
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from functools import partial
+from typing import NamedTuple
 
 from vllm.v1.core.kv_cache_utils import BlockHash
 
 
-@dataclass(frozen=True, slots=True)
-class KVKey:
+class KVKey(NamedTuple):
     """The KV of one block of a KV cache group, up to a prefix boundary.
 
     The block of group `group_id` that starts at token `start` holds this KV
@@ -47,6 +48,27 @@ class StoreLoadJob:
     keys: list[KVKey]
     block_ids: list[int]
     block_hashes: list[BlockHash]
+
+    def __reduce__(self):
+        # Pickled with every step's scheduler output: keys travel as plain
+        # tuples, which pickle without a Python call per key.
+        return _load_job, (
+            self.request_id,
+            list(map(tuple, self.keys)),
+            self.block_ids,
+            self.block_hashes,
+        )
+
+
+def _load_job(
+    request_id: str,
+    keys: list[tuple[int, int, int, BlockHash]],
+    block_ids: list[int],
+    block_hashes: list[BlockHash],
+) -> StoreLoadJob:
+    # `KVKey._make` without a Python call per key.
+    kv_keys: list[KVKey] = list(map(partial(tuple.__new__, KVKey), keys))
+    return StoreLoadJob(request_id, kv_keys, block_ids, block_hashes)
 
 
 class LookupResult(enum.Enum):
