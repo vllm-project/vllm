@@ -656,7 +656,22 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
         """
         for transfer in reversed(self._transfers):
             if transfer.job_id in job_ids:
-                transfer.stream.make_compute_wait()
+                if self._fatal is None:
+                    try:
+                        transfer.stream.make_compute_wait()
+                        return
+                    except Exception as e:
+                        logger.exception(
+                            "KV offload %s transfer for job %d failed while "
+                            "making the compute stream wait for it",
+                            self._direction_name,
+                            transfer.job_id,
+                        )
+                        transfer.failed = True
+                        transfer.num_bytes = 0
+                        if not isinstance(e, RuntimeError):
+                            self._mark_fatal(e)
+                self.wait(job_ids)
                 return
 
     def shutdown(self) -> None:

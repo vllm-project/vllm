@@ -63,6 +63,7 @@ class FakeCopyStream(CopyStream):
         self.aborted = 0
         self.abort_error: Exception | None = None
         self.synchronize_error: Exception | None = None
+        self.make_compute_wait_error: Exception | None = None
         self.submitted: list[tuple[CopyBatch, int]] = []
 
     def wait_for_compute(self) -> None:
@@ -70,6 +71,8 @@ class FakeCopyStream(CopyStream):
 
     def make_compute_wait(self) -> None:
         self.compute_waited += 1
+        if self.make_compute_wait_error is not None:
+            raise self.make_compute_wait_error
 
     def wait_for(self, previous: CopyStream) -> None:
         assert isinstance(previous, FakeCopyStream)
@@ -461,6 +464,52 @@ def test_wait_does_not_raise_a_fatal_store() -> None:
 
     assert transfer.failed
     assert transfer.num_bytes == 0
+
+
+@pytest.mark.parametrize("device_to_cpu", [True, False])
+def test_make_compute_wait_contains_a_failed_transfer(device_to_cpu: bool) -> None:
+    handler = _submittable_handler(device_to_cpu=device_to_cpu)
+    assert _submit(handler, 1) and _submit(handler, 2)
+    older, newest = (transfer.stream for transfer in handler._transfers)
+    newest.make_compute_wait_error = RuntimeError("failed")
+
+    handler.make_compute_wait({1, 2})
+
+    assert older.synchronized == newest.synchronized == 1
+    assert handler.get_finished() == []
+    older.ready = newest.ready = True
+    results = {r.job_id: (r.success, r.fatal) for r in handler.get_finished()}
+    assert results == {1: (True, False), 2: (False, False)}
+
+
+@pytest.mark.parametrize("fails_in", ["submit", "make_compute_wait"])
+def test_make_compute_wait_contains_a_fatal_store(fails_in: str) -> None:
+    handler = _submittable_handler()
+    assert _submit(handler, 1)
+    if fails_in == "submit":
+        handler._engine.submit_fn = MagicMock(side_effect=TimeoutError("stalled"))
+    assert _submit(handler, 2)
+    older, newest = (transfer.stream for transfer in handler._transfers)
+    newest.make_compute_wait_error = TimeoutError("stalled")
+
+    handler.make_compute_wait({1, 2})
+
+    assert newest.compute_waited == int(fails_in == "make_compute_wait")
+    assert older.synchronized == newest.synchronized == 0
+    results = {r.job_id: (r.success, r.fatal) for r in handler.get_finished()}
+    assert results == {1: (False, True), 2: (False, True)}
+
+
+def test_make_compute_wait_raises_a_fatal_load() -> None:
+    handler = _submittable_handler(device_to_cpu=False)
+    assert _submit(handler, 1)
+    handler._transfers[0].stream.make_compute_wait_error = TimeoutError("stalled")
+
+    with pytest.raises(TimeoutError, match="stalled"):
+        handler.make_compute_wait({1})
+    assert not _submit(handler, 2)
+    with pytest.raises(TimeoutError, match="stalled"):
+        handler.shutdown()
 
 
 def test_wait_ignores_a_fatal_for_other_handlers_jobs() -> None:
