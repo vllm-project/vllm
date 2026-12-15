@@ -55,6 +55,12 @@ logger = init_logger(__name__)
 class DSparkSpeculator(DFlashSpeculator):
     _speculator_name = "DSpark"
 
+    # Set by the `amd_kernels` routes of an Ergo target (ROCm gfx950), see
+    # vllm.models.ergo.amd.akr_spec. Class-level so instances built without
+    # __init__ (tests) see the unbound default.
+    akr_markov: Any | None = None
+    akr_sharded_markov: Any | None = None
+
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         super().__init__(vllm_config, device)
 
@@ -90,11 +96,6 @@ class DSparkSpeculator(DFlashSpeculator):
 
         # Whether the markov bias is fused into the Gumbel sample kernel.
         self._fuse_markov_bias: bool = False
-
-        # Set by the `amd_kernels` routes of an Ergo target (ROCm gfx950), see
-        # vllm.models.ergo.amd.akr_spec.
-        self.akr_markov: Any | None = None
-        self.akr_sharded_markov: Any | None = None
 
     def load_model(self, target_model: torch.nn.Module) -> None:
         super().load_model(target_model)
