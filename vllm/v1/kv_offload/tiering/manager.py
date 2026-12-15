@@ -885,7 +885,6 @@ class TieringOffloadingManager(OffloadingManager):
         already_in_primary = set(transfer_job.requested_keys) - set(transfer_job.keys)
         self._maybe_update_plan_sources(job_metadata, failed_keys | already_in_primary)
 
-        restored: Collection[OffloadKey] = ()
         failed_host_keys: Collection[OffloadKey] = ()
         if self.host_pool is not None:
             successful_keys, restored = self._split_host_keys(successful_keys)
@@ -903,9 +902,7 @@ class TieringOffloadingManager(OffloadingManager):
             )
             self._pin_for_plans(successful_keys)
         if not failed_keys:
-            assert (
-                completed_job.deferred_release is None or restored or failed_host_keys
-            )
+            assert completed_job.deferred_release is None or failed_host_keys
         elif completed_job.deferred_release is not None:
             chunk_ids = self.primary_tier.defer_write_release(failed_keys)
             self._deferred_releases[completed_job.job_id] = _DeferredRelease(

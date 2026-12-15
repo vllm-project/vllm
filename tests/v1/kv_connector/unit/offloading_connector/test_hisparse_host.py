@@ -439,8 +439,9 @@ def test_restored_blocks_with_a_gap_publish_separately_chained_events():
     assert s.cached(1) is None
 
 
-@pytest.mark.parametrize("success", [True, False])
-@pytest.mark.parametrize("deferred", [False, True])
+@pytest.mark.parametrize(
+    "success,deferred", [(True, False), (False, False), (False, True)]
+)
 def test_restores_and_promotions_of_a_request_share_one_job(success, deferred):
     """A peer serves a request's loads as one round (a P/D prefiller has only
     one), so host restores and primary promotions from a tier are one job."""
