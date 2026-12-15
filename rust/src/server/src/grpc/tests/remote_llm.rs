@@ -43,8 +43,21 @@ async fn remote_llm<F>(
 where
     F: for<'a> FnOnce(&'a mut DealerSocket, &'a mut PushSocket) -> TestFuture<'a> + Send + 'static,
 {
+    remote_llm_on_engine(b"engine-remote-llm", worker, serve_control, script).await
+}
+
+/// [`remote_llm`] with the worker's engine at `engine_id`.
+async fn remote_llm_on_engine<F>(
+    engine_id: impl Into<EngineId>,
+    worker: FakeTextBackend,
+    serve_control: bool,
+    script: F,
+) -> (GrpcLlm, tokio::task::JoinHandle<()>, MockEngineTask)
+where
+    F: for<'a> FnOnce(&'a mut DealerSocket, &'a mut PushSocket) -> TestFuture<'a> + Send + 'static,
+{
     let (inference, control, engine_health, engine_task) = setup_grpc_service_with_engine_script(
-        b"engine-remote-llm",
+        engine_id,
         default_ready_response(),
         Arc::new(worker),
         None,
@@ -779,6 +792,50 @@ async fn remote_llm_forwards_structured_outputs_and_stream_interval() {
         assert_eq!(structured_outputs.params, parsed.unwrap_or(sent));
         assert_eq!(request.reasoning_ended, Some(false));
     }
+    engine_task.await.expect("mock engine task");
+    server_task.abort();
+}
+
+/// `GrpcLlm` sends a request's data-parallel rank to the worker, which routes
+/// by it and rejects a rank none of its engines has.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn remote_llm_pins_the_data_parallel_rank_on_the_worker() {
+    let (llm, server_task, engine_task) = remote_llm_on_engine(
+        EngineId::from_engine_index(3),
+        FakeTextBackend::default(),
+        true,
+        |dealer, push| {
+            boxed_test_future(async move {
+                let request = recv_add_request(dealer).await;
+                hel_until_length(dealer, push, request.request_id).await;
+            })
+        },
+    )
+    .await;
+    let processor = TextRequestProcessor::new(Arc::new(FakeTextBackend::default()), 1024);
+    let request = |data_parallel_rank| {
+        let mut request = TextRequest::for_test();
+        request.data_parallel_rank = data_parallel_rank;
+        processor.prepare(request).expect("prepare request").generate_request
+    };
+
+    let error = match llm.generate(request(Some(0))).await {
+        Ok(_) => panic!("rank 0 is not on the worker"),
+        Err(error) => error,
+    };
+    assert!(
+        matches!(&error, vllm_llm::Error::RemoteInvalidRequest { message }
+            if message.contains("connected ranks: [3]")),
+        "{error}"
+    );
+
+    let outputs = llm.generate(request(Some(3))).await.expect("generate on rank 3");
+    let output = outputs.collect_output().await.expect("collect output");
+    assert_eq!(
+        output.token_ids,
+        [u32::from(b'h'), u32::from(b'e'), u32::from(b'l')]
+    );
     engine_task.await.expect("mock engine task");
     server_task.abort();
 }
