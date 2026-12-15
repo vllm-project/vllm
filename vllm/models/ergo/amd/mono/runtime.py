@@ -8,7 +8,7 @@ one `ergo_layer` launch, from `ErgoDecoderLayer.forward` (the stock
 
 Built after the weights load (`ErgoMonoModelState`), collectively over the TP
 group: every rank agrees on the verdict before anything collective runs, and
-the launches for every width compile before graph capture."""
+the launches for every width compile then, before graph capture."""
 
 from __future__ import annotations
 
@@ -338,6 +338,7 @@ class ErgoMono:
         from . import layout as L
         from .common import guard
         from .common.peer import PeerBuffer
+        from .common.precompile import compile_only
         from .layer import (
             BLOCKS,
             LayerBuild,
@@ -477,8 +478,9 @@ class ErgoMono:
             for i in self.tensors
             if i + 1 in self.tensors
         }
+        # every width compiles now, before the KV cache and graph capture
         for key in self.keys.values():
-            build_layer(key)
+            compile_only(build_layer(key))
         # the KV mode of each layer a launch's front writes (`_kv_target`)
         self.kv_modes: dict[int, int] = {}
         # each MoE layer hands a step the launch serves to it (`__call__`)
