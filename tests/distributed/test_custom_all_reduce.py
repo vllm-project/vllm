@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import random
+import types
 from unittest.mock import Mock
 
 import pytest
@@ -468,6 +469,61 @@ def test_cross_node_without_nvlink_skips_custom_allreduce(monkeypatch):
     assert communicator.disabled
     assert communicator.mnnvl_only
     mnnvl_capability_probe.assert_not_called()
+
+
+class _FakeSymmMem:
+    def __init__(self, failure: str):
+        self.failure = failure
+        self.rendezvous_calls = 0
+
+    def empty(self, numel, dtype, device):
+        if self.failure == "empty":
+            raise torch.OutOfMemoryError("CUDA out of memory")
+        return torch.ones(numel, dtype=dtype)
+
+    def rendezvous(self, buffer, group_name):
+        self.rendezvous_calls += 1
+        return types.SimpleNamespace(
+            multicast_ptr=1,
+            get_buffer=lambda peer, shape, dtype, storage_offset: buffer,
+        )
+
+
+@pytest.mark.parametrize("failure", ["empty", "peer_empty", "peer_rendezvous"])
+def test_symm_mem_buffers_disabled_unless_every_rank_succeeds(monkeypatch, failure):
+    """A failure on any rank disables the buffers on every rank, and no rank
+    enters the rendezvous after a failed allocation anywhere."""
+    fake = _FakeSymmMem(failure)
+    monkeypatch.setattr(car, "torch_symm_mem", fake)
+    monkeypatch.setattr(car.ops, "meta_size", lambda: 128)
+    monkeypatch.setattr(car.dist, "get_world_size", lambda group: 2)
+    monkeypatch.setattr(car.torch.accelerator, "synchronize", lambda: None)
+    # The agreement step at which the other rank reports a failure.
+    peer_fails_at = {"peer_empty": 0, "peer_rendezvous": 1}.get(failure)
+    agreements = []
+
+    def all_reduce_min(ok, **_kwargs):
+        agreements.append(int(ok.item()))
+        if len(agreements) - 1 == peer_fails_at:
+            ok.zero_()
+
+    monkeypatch.setattr(car.dist, "all_reduce", all_reduce_min)
+    communicator = car.CustomAllreduce.__new__(car.CustomAllreduce)
+    communicator.disabled = True
+    communicator.group = types.SimpleNamespace(group_name="tp")
+    communicator.symm_mem_group = communicator.group
+    communicator.device = torch.device("cpu")
+
+    assert communicator._create_symm_mem_buffers(100, 4096) is None
+    assert fake.rendezvous_calls == (failure == "peer_rendezvous")
+    assert (
+        agreements
+        == {
+            "empty": [0],
+            "peer_empty": [1],
+            "peer_rendezvous": [1, 1],
+        }[failure]
+    )
 
 
 @pytest.mark.parametrize("batch_invariant", [False, True])
@@ -1165,3 +1221,156 @@ def test_one_and_two_stage_allreduce_bitwise_identical(
     if not current_platform.is_fully_connected(physical_ids):
         pytest.skip("Custom all-reduce needs fully connected GPUs above 2 ranks.")
     multi_process_parallel(monkeypatch, tp_size, 1, one_and_two_stage_allreduce)
+
+
+@ray.remote(num_gpus=1, max_calls=1)
+def symm_mem_allreduce(
+    monkeypatch: pytest.MonkeyPatch,
+    tp_size,
+    pp_size,
+    rank,
+    distributed_init_port,
+):
+    with monkeypatch.context() as m:
+        m.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+        m.delenv("HIP_VISIBLE_DEVICES", raising=False)
+        # The group reports itself as spanning nodes of one NVLink fabric, so
+        # the TP group's communicator takes the cross-node setup path, as on
+        # GB200 trays. Symmetric memory and multicast work the same way
+        # within one node.
+        topology = car.get_symmetric_memory_topology
+        m.setattr(
+            car,
+            "get_symmetric_memory_topology",
+            lambda group: car.SymmetricMemoryTopology.CROSS_NODE_NVLINK,
+        )
+        m.setenv("VLLM_BATCH_INVARIANT", "1")
+        device = torch.device(f"cuda:{rank}")
+        torch.accelerator.set_device_index(device)
+        init_test_distributed_environment(tp_size, pp_size, rank, distributed_init_port)
+        ensure_model_parallel_initialized(tp_size, pp_size)
+        group = get_tp_group().device_group
+        fa = cuda_communicator(get_tp_group()).ca_comm
+        assert fa is not None and not fa.disabled
+        assert fa.mnnvl_only and fa.batch_invariant and fa.symm_mem_buffers
+        assert fa.mnnvl_multicast_ptr and not fa._capture_registered
+        dtype = torch.bfloat16
+
+        def rank_input(nbytes: int, seed: int) -> torch.Tensor:
+            numel = nbytes // dtype.itemsize
+            inputs = _order_sensitive_inputs(numel, dtype, tp_size, seed=seed)
+            return inputs[:, rank].contiguous().to(device)
+
+        def fixed_order_sum(inp: torch.Tensor) -> torch.Tensor:
+            gathered = [torch.empty_like(inp) for _ in range(tp_size)]
+            dist.all_gather(gathered, inp, group=group)
+            ref = gathered[0].float()
+            for peer in gathered[1:]:
+                ref = ref + peer.float()
+            return ref.to(dtype)
+
+        def assert_bitwise(out: torch.Tensor, ref: torch.Tensor, case: str):
+            differ = out.view(torch.int16) != ref.view(torch.int16)
+            assert not differ.any(), (
+                f"{case}: {int(differ.sum())}/{ref.numel()} elements differ"
+            )
+
+        # Decode-sized, both sides of the 1-stage/2-stage threshold, and above
+        # max_size (chunked).
+        sizes = [12 * 1024, 256 * 1024 - 16, 256 * 1024 + 16, 4 << 20]
+        sizes.append(2 * fa.max_size + 8192)
+        for nbytes in sizes:
+            inp = rank_input(nbytes, seed=nbytes)
+            assert_bitwise(
+                tensor_model_parallel_all_reduce(inp),
+                fixed_order_sum(inp),
+                f"symm mem, {nbytes} bytes",
+            )
+
+        # All-gathers still use the MNNVL buffer; reduce-scatters use NCCL.
+        inp = rank_input(64 * 1024, seed=1)
+        assert fa.should_custom_all_gather(inp)
+        assert not fa.should_custom_reduce_scatter(inp)
+        gathered = [torch.empty_like(inp) for _ in range(tp_size)]
+        dist.all_gather(gathered, inp, group=group)
+        assert_bitwise(fa.custom_all_gather(inp), torch.cat(gathered), "all-gather")
+
+        # Graph capture copies inputs into the registered buffer; replay with
+        # new inputs.
+        static = [
+            torch.empty(n // dtype.itemsize, dtype=dtype, device=device) for n in sizes
+        ]
+        with fa.capture():
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                outs = [fa.custom_all_reduce(s) for s in static]
+        for replay in range(3):
+            for nbytes, s in zip(sizes, static):
+                s.copy_(rank_input(nbytes, seed=nbytes + replay + 1))
+            graph.replay()
+            torch.accelerator.synchronize()
+            for nbytes, s, out in zip(sizes, static, outs):
+                assert out is not None
+                assert_bitwise(
+                    out, fixed_order_sum(s), f"replay {replay}, {nbytes} bytes"
+                )
+
+        # CUDA IPC buffers, batch invariance off, with graph capture copying
+        # inputs into the registered buffer (as with the cuMem graph pool).
+        m.setattr(car, "get_symmetric_memory_topology", topology)
+        m.setenv("VLLM_BATCH_INVARIANT", "0")
+        ipc = car.CustomAllreduce(
+            get_tp_group().cpu_group,
+            device,
+            register_graph_buffers=False,
+            symm_mem_group=fa.symm_mem_group,
+        )
+        assert not ipc.disabled and not ipc.mnnvl_only and not ipc.symm_mem_buffers
+        ipc_sizes = [n for n in sizes if n < ipc.max_size]
+        for nbytes in sizes:
+            inp = rank_input(nbytes, seed=nbytes)
+            assert_bitwise(
+                ipc.all_reduce(inp), fixed_order_sum(inp), f"ipc, {nbytes} bytes"
+            )
+        static = [
+            torch.empty(n // dtype.itemsize, dtype=dtype, device=device)
+            for n in ipc_sizes
+        ]
+        with ipc.capture():
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                outs = [ipc.custom_all_reduce(s) for s in static]
+        for replay in range(3):
+            for nbytes, s in zip(ipc_sizes, static):
+                s.copy_(rank_input(nbytes, seed=nbytes + replay + 1))
+            graph.replay()
+            torch.accelerator.synchronize()
+            for nbytes, s, out in zip(ipc_sizes, static, outs):
+                assert out is not None
+                assert_bitwise(
+                    out, fixed_order_sum(s), f"ipc replay {replay}, {nbytes} bytes"
+                )
+        ipc.close()
+
+
+@pytest.mark.parametrize("tp_size", [2, 4, 8])
+def test_custom_allreduce_symm_mem_buffers(monkeypatch: pytest.MonkeyPatch, tp_size):
+    """Under batch invariance, a TP group that spans nodes of one NVLink
+    fabric runs the custom all-reduce on symmetric memory buffers, with the
+    same bits as the rank-ordered sum. Runs the cross-node setup on one node.
+    Also covers graph capture of registered IPC buffers."""
+    if tp_size > torch.accelerator.device_count():
+        pytest.skip("Not enough GPUs to run the test.")
+    if not car.custom_ar or car.torch_symm_mem is None:
+        pytest.skip("Custom all-reduce ops or symmetric memory are not available.")
+    if not current_platform.is_cuda() or not current_platform.has_device_capability(
+        100
+    ):
+        pytest.skip("Cross-node custom all-reduce needs Blackwell GPUs.")
+    physical_ids = [
+        current_platform.visible_device_id_to_physical_device_id(i)
+        for i in range(tp_size)
+    ]
+    if not current_platform.is_fully_connected(physical_ids):
+        pytest.skip("Custom all-reduce needs fully connected GPUs above 2 ranks.")
+    multi_process_parallel(monkeypatch, tp_size, 1, symm_mem_allreduce)
