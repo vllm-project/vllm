@@ -32,7 +32,8 @@ from vllm.v1.kv_offload.base import (
 )
 from vllm.v1.kv_offload.tiering.base import ClaimResult
 from vllm.v1.kv_offload.tiering.manager import TieringTransferJob
-from vllm.v1.kv_offload.tiering.p2p.data.base import RegionLayout
+from vllm.v1.kv_offload.tiering.p2p.data.base import ConnectCompatField, RegionLayout
+from vllm.v1.kv_offload.tiering.p2p.data.nixl import UCX_ERROR_HANDLING_MODE_KEY
 from vllm.v1.kv_offload.tiering.p2p.session import (
     LoadResult,
     P2PSession,
@@ -87,6 +88,7 @@ class FakeDataTransport:
         config_fingerprint: str = "",
         defer_registration: bool = False,
         extra_region_layouts: list | None = None,
+        ucx_error_handling_mode: str = "peer",
     ) -> None:
         self.extra_region_layouts = extra_region_layouts or []
         # When True, add_remote_peer_async parks the registration until
@@ -98,6 +100,13 @@ class FakeDataTransport:
         self._num_blocks = num_blocks
         self._block_len = block_len
         self._config_fingerprint = config_fingerprint
+        # The connect-compat field the session must advertise and validate,
+        # as NixlTransport does (see DataTransport.connect_compat_fields).
+        self.connect_compat_fields = {
+            UCX_ERROR_HANDLING_MODE_KEY: ConnectCompatField(
+                ucx_error_handling_mode, "peer"
+            )
+        }
         self._remote_peers: dict[str, dict] = {}
         self._transfers: dict[int, tuple] = {}
         self._next_id = 0
@@ -270,6 +279,7 @@ def _peer_connect_msg(
     block_len: int = 4096,
     fingerprint: str | None = None,
     hash_seed: str = _DEFAULT_HASH_SEED,
+    ucx_err_mode: str | None = None,
 ) -> dict:
     """Build a ConnectMsg as if the peer sent it."""
     msg = {
@@ -283,6 +293,8 @@ def _peer_connect_msg(
     }
     if fingerprint is not None:
         msg[ConnectMsg.CONFIG_FINGERPRINT] = fingerprint
+    if ucx_err_mode is not None:
+        msg[ConnectMsg.TRANSPORT_COMPAT] = {UCX_ERROR_HANDLING_MODE_KEY: ucx_err_mode}
     return msg
 
 
@@ -673,6 +685,69 @@ class TestConnectHandshake:
         """Session advertises its own PYTHONHASHSEED in the ConnectMsg."""
         _, conn, _ = _make_session(local_hash_seed="777")
         assert conn._sent[0][ConnectMsg.HASH_SEED] == "777"
+
+    def test_ucx_mode_advertised_in_connect_msg(self):
+        """Session advertises the transport's UCX error handling mode."""
+        transport = FakeDataTransport(ucx_error_handling_mode="none")
+        _, conn, _ = _make_session(transport=transport)
+        assert conn._sent[0][ConnectMsg.TRANSPORT_COMPAT] == {
+            UCX_ERROR_HANDLING_MODE_KEY: "none"
+        }
+
+    def test_ucx_mode_mismatch_marks_dead(self):
+        """Mismatched UCX error handling modes reject the peer.
+
+        UCX wireup rejects mismatched modes (UCS_ERR_UNSUPPORTED,
+        "asymmetric endpoint configuration") on every transport, so the
+        handshake must catch it first with a message naming the knob.
+        """
+        session, conn, transport = _make_session()  # local default "peer"
+        conn.enqueue(_peer_connect_msg(ucx_err_mode="none"))  # mismatch
+        session.poll()
+        assert "peer:8000" not in transport._remote_peers
+        assert not session.alive
+        assert not any(m[TYPE_KEY] == ConnectAckMsg.TYPE for m in conn._sent)
+
+    def test_ucx_mode_mismatch_explicit_local_marks_dead(self):
+        """A locally-configured mode also rejects an unset remote peer.
+
+        Absent field means UCX's default "peer", so configuring "none" on
+        one peer only is a mismatch, not a silent fallback.
+        """
+        transport = FakeDataTransport(ucx_error_handling_mode="none")
+        session, conn, _ = _make_session(transport=transport)
+        conn.enqueue(_peer_connect_msg())  # no mode field → "peer"
+        session.poll()
+        assert "peer:8000" not in transport._remote_peers
+        assert not session.alive
+
+    def test_ucx_mode_match_succeeds(self):
+        """Matching UCX error handling modes register the peer and ack."""
+        transport = FakeDataTransport(ucx_error_handling_mode="none")
+        session, conn, _ = _make_session(transport=transport)
+        conn.enqueue(_peer_connect_msg(ucx_err_mode="none"))
+        session.poll()
+        assert "peer:8000" in transport._remote_peers
+        assert session.alive
+        assert any(m[TYPE_KEY] == ConnectAckMsg.TYPE for m in conn._sent)
+
+    def test_missing_ucx_mode_allowed_with_default_local(self):
+        """A peer predating the field interoperates with an unset local mode."""
+        session, conn, transport = _make_session()  # local default "peer"
+        conn.enqueue(_peer_connect_msg())  # no mode field
+        session.poll()
+        assert "peer:8000" in transport._remote_peers
+        assert session.alive
+
+    def test_non_dict_transport_compat_marks_dead(self):
+        """A non-dict TRANSPORT_COMPAT is a protocol violation."""
+        session, conn, transport = _make_session()
+        msg = _peer_connect_msg()
+        msg[ConnectMsg.TRANSPORT_COMPAT] = ["peer"]
+        conn.enqueue(msg)
+        session.poll()
+        assert "peer:8000" not in transport._remote_peers
+        assert not session.alive
 
 
 # ---------------------------------------------------------------------------

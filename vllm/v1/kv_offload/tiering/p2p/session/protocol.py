@@ -134,6 +134,10 @@ class ConnectMsg:
             the block index space: a list of ``[num_rows, [[addr, stride,
             nbytes], ...]]``, one segment triple per piece of a row. Absent
             means none. Piece sizes must match between peers.
+        TRANSPORT_COMPAT: Dict of transport-declared values peers must agree
+            on, keyed by wire name (see
+            DataTransport.connect_compat_fields). A key absent from the dict
+            means the peer runs that field's absent_default.
     """
 
     TYPE = "connect"
@@ -145,6 +149,7 @@ class ConnectMsg:
     CONFIG_FINGERPRINT = "config_fingerprint"
     HASH_SEED = "hash_seed"
     EXTRA_REGIONS = "extra_regions"
+    TRANSPORT_COMPAT = "transport_compat"
 
     @staticmethod
     def validate(msg: dict) -> None:
@@ -156,6 +161,8 @@ class ConnectMsg:
         _require_pos_int(msg, ConnectMsg.BLOCK_LEN)
         _require(msg, ConnectMsg.HASH_SEED, str)
         ConnectMsg.extra_regions(msg)
+        if ConnectMsg.TRANSPORT_COMPAT in msg:
+            _require(msg, ConnectMsg.TRANSPORT_COMPAT, dict)
 
     @staticmethod
     def extra_regions(msg: dict) -> list[RegionLayout]:

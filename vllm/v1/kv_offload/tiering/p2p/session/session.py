@@ -684,6 +684,18 @@ class P2PSession:
                     f"local={self._local_hash_seed!r}. Ensure PYTHONHASHSEED "
                     "(if set) matches on all P2P peers."
                 )
+            # Values the transport requires peers to agree on. A key the
+            # peer omits is assumed to run its absent_default.
+            remote_compat = msg.get(ConnectMsg.TRANSPORT_COMPAT, {})
+            for key, field in self._transport.connect_compat_fields.items():
+                remote_value = remote_compat.get(key, field.absent_default)
+                if remote_value != field.value:
+                    raise ValueError(
+                        f"connect compatibility mismatch from "
+                        f"{self.peer_id}: {key}: remote={remote_value!r}, "
+                        f"local={field.value!r}. Configure the same value "
+                        "on all P2P peers, or remove the key everywhere."
+                    )
             registration = self._transport.add_remote_peer_async(
                 self.peer_id,
                 agent_metadata=msg[ConnectMsg.AGENT_METADATA],
@@ -756,22 +768,27 @@ class P2PSession:
     def _send_connect(self) -> None:
         """Send our ConnectMsg announcing local NIXL metadata."""
         assert self._conn is not None
-        self._conn.send(
-            {
-                TYPE_KEY: ConnectMsg.TYPE,
-                ConnectMsg.PEER_ID: self._local_id,
-                ConnectMsg.AGENT_METADATA: self._transport.get_agent_metadata(),
-                ConnectMsg.BASE_ADDR: self._transport.base_addr,
-                ConnectMsg.NUM_BLOCKS: self._transport.num_blocks,
-                ConnectMsg.BLOCK_LEN: self._transport.block_len,
-                ConnectMsg.CONFIG_FINGERPRINT: self._transport.config_fingerprint,
-                ConnectMsg.HASH_SEED: self._local_hash_seed,
-                ConnectMsg.EXTRA_REGIONS: [
-                    [layout.num_rows, [list(piece) for piece in layout.segments]]
-                    for layout in self._transport.extra_region_layouts
-                ],
-            }
-        )
+        connect_msg = {
+            TYPE_KEY: ConnectMsg.TYPE,
+            ConnectMsg.PEER_ID: self._local_id,
+            ConnectMsg.AGENT_METADATA: self._transport.get_agent_metadata(),
+            ConnectMsg.BASE_ADDR: self._transport.base_addr,
+            ConnectMsg.NUM_BLOCKS: self._transport.num_blocks,
+            ConnectMsg.BLOCK_LEN: self._transport.block_len,
+            ConnectMsg.CONFIG_FINGERPRINT: self._transport.config_fingerprint,
+            ConnectMsg.HASH_SEED: self._local_hash_seed,
+            ConnectMsg.EXTRA_REGIONS: [
+                [layout.num_rows, [list(piece) for piece in layout.segments]]
+                for layout in self._transport.extra_region_layouts
+            ],
+        }
+        compat = {
+            key: field.value
+            for key, field in self._transport.connect_compat_fields.items()
+        }
+        if compat:
+            connect_msg[ConnectMsg.TRANSPORT_COMPAT] = compat
+        self._conn.send(connect_msg)
 
     def _send(self, msg: dict) -> None:
         if self._conn is None or not self._send_ready:
