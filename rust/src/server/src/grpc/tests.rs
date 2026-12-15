@@ -2228,11 +2228,6 @@ async fn unary_generate_invalid_structured_outputs_returns_invalid_argument() {
             Kind::Regex("a\0b".to_string()),
             "must not contain a NUL character",
         ),
-        // xgrammar would accept this schema but ignore `uniqueItems`.
-        (
-            Kind::Json(r#"{"type": "array", "uniqueItems": true}"#.to_string()),
-            "not supported by xgrammar",
-        ),
     ] {
         let status = client
             .generate(pb::GenerateRequest {

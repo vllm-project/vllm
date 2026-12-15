@@ -1178,11 +1178,17 @@ fn serve_args_select_structured_outputs_backend_and_forward_config() {
     };
 
     let (backend, python_args) = serve(&[]);
-    assert_eq!(backend, StructuredOutputBackend::Xgrammar);
+    assert_eq!(backend, StructuredOutputBackend::Auto);
     assert!(!python_args.iter().any(|arg| arg == "--structured-outputs-config"));
 
-    let (backend, _) = serve(&["--structured-outputs-config", r#"{"backend":"auto"}"#]);
-    assert_eq!(backend, StructuredOutputBackend::Xgrammar);
+    let (backend, python_args) = serve(&["--structured-outputs-config", r#"{"backend":"auto"}"#]);
+    assert_eq!(backend, StructuredOutputBackend::Auto);
+    let index = python_args
+        .iter()
+        .position(|arg| arg == "--structured-outputs-config")
+        .expect("structured outputs config flag");
+    let forwarded: serde_json::Value = serde_json::from_str(&python_args[index + 1]).unwrap();
+    assert_eq!(forwarded, serde_json::json!({ "backend": "auto" }));
 
     let (backend, python_args) = serve(&[
         "--structured-outputs-config",
@@ -1216,7 +1222,7 @@ fn serve_args_select_structured_outputs_backend_and_forward_config() {
 #[test]
 fn frontend_args_json_reads_python_structured_outputs_config() {
     for (backend, expected) in [
-        ("auto", StructuredOutputBackend::Xgrammar),
+        ("auto", StructuredOutputBackend::Auto),
         ("outlines", StructuredOutputBackend::Outlines),
     ] {
         // The Python supervisor sends the whole config once any field is set.
@@ -1256,7 +1262,7 @@ fn frontend_args_json_reads_python_structured_outputs_config() {
 }
 
 #[test]
-fn serve_args_tool_strict_level_requires_xgrammar() {
+fn serve_args_tool_strict_level_requires_auto_or_xgrammar() {
     let validate = |strict_level: &str, backend: &str| {
         let cli = Cli::try_parse_from([
             "vllm-rs",
@@ -1275,10 +1281,11 @@ fn serve_args_tool_strict_level_requires_xgrammar() {
     };
 
     assert!(validate("function", "xgrammar").is_ok());
+    assert!(validate("function", "auto").is_ok());
     assert!(validate("auto", "guidance").is_ok());
     let error = validate("function", "guidance").unwrap_err();
     assert!(
-        format!("{error:#}").contains("requires the xgrammar structured outputs backend"),
+        format!("{error:#}").contains("requires the auto or xgrammar structured outputs backend"),
         "{error:#}"
     );
 }
@@ -4826,7 +4833,7 @@ fn serve_frontend_config_uses_dp_address_as_advertised_host() {
                 tool_call_parser: Auto,
                 reasoning_parser: Auto,
                 tool_strict_level: None,
-                structured_outputs_backend: Xgrammar,
+                structured_outputs_backend: Auto,
                 renderer: Auto,
                 language_model_only: false,
                 chat_template: None,
@@ -4993,7 +5000,7 @@ fn serve_frontend_config_keeps_tcp_transport_for_non_local_only_topology() {
                 tool_call_parser: Auto,
                 reasoning_parser: Auto,
                 tool_strict_level: None,
-                structured_outputs_backend: Xgrammar,
+                structured_outputs_backend: Auto,
                 renderer: Auto,
                 language_model_only: false,
                 chat_template: None,
@@ -5266,7 +5273,7 @@ fn frontend_config_uses_external_coordinator_when_coordinator_address_is_present
                 tool_call_parser: None,
                 reasoning_parser: None,
                 tool_strict_level: None,
-                structured_outputs_backend: Xgrammar,
+                structured_outputs_backend: Auto,
                 renderer: Auto,
                 language_model_only: false,
                 chat_template: None,

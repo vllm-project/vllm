@@ -798,7 +798,7 @@ async fn remote_llm_forwards_structured_outputs_and_stream_interval() {
 
         let request = received.recv().await.expect("engine request");
         let structured_outputs = request.sampling_params.unwrap().structured_outputs.unwrap();
-        assert_eq!(structured_outputs.params, parsed.unwrap_or(sent));
+        assert_eq!(structured_outputs, parsed.unwrap_or(sent));
         assert_eq!(request.reasoning_ended, Some(false));
     }
     engine_task.await.expect("mock engine task");

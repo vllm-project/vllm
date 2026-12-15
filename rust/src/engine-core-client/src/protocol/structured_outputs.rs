@@ -12,77 +12,45 @@ use crate::error::{Error, Result};
 mod nesting;
 mod xgrammar;
 
-/// Structured-output backend selected for EngineCore grammar compilation.
+/// Configured structured-output backend.
 ///
-/// Python vLLM stores this in `StructuredOutputsParams._backend` after request
-/// validation. The Rust frontend has no request-level selection: every
-/// request uses the server's configured backend, set when the request is
-/// lowered to [`EngineCoreStructuredOutputsParams`].
+/// This is the server's configured backend, forwarded to the Python engine as
+/// part of `--structured-outputs-config`. It is not carried on individual
+/// requests; EngineCore resolves `auto` and compiles each constraint.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum StructuredOutputBackend {
-    /// The server default. Python's `auto` maps here: the Rust frontend has no
-    /// per-request fallback to another backend.
+    /// Let EngineCore prefer xgrammar and fall back when it cannot compile
+    /// the request.
     #[default]
-    #[serde(alias = "auto")]
+    Auto,
     Xgrammar,
     Guidance,
     Outlines,
 }
 
-impl StructuredOutputBackend {
-    /// Reject a constraint this backend cannot compile, or would accept but
-    /// enforce only in part, as Python's request validation for the backend
-    /// does.
-    pub fn check_supported(self, constraint: &StructuredOutputConstraint) -> Result<()> {
-        use StructuredOutputBackend::*;
-        use StructuredOutputConstraint::*;
-
-        let unsupported = |message: &str| {
-            Err(Error::InvalidStructuredOutputsParams {
-                message: message.to_string(),
-            })
-        };
-        match (self, constraint) {
-            (Xgrammar, Json(schema)) => {
-                let schema = match schema {
-                    // `StructuredOutputsParams::validate` has already parsed it.
-                    Value::String(schema) => {
-                        Cow::Owned(serde_json::from_str(schema).unwrap_or_default())
-                    }
-                    schema => Cow::Borrowed(schema),
-                };
-                if xgrammar::has_unsupported_json_features(&schema) {
-                    return unsupported(
-                        "The provided JSON schema contains features not supported by xgrammar.",
-                    );
-                }
-                Ok(())
-            }
-            (Guidance, StructuralTag(tag)) if !is_legacy_structural_tag(tag) => unsupported(
-                "The guidance structured outputs backend only supports structural tags \
-                 with `structures` and `triggers`.",
-            ),
-            (Outlines, JsonObject) => unsupported(
-                "Outlines structured outputs backend does not support json_object specifications",
-            ),
-            (Outlines, Grammar(_)) => unsupported(
-                "Outlines structured outputs backend does not support grammar specifications",
-            ),
-            (Outlines, StructuralTag(_)) => unsupported(
-                "Outlines structured outputs backend does not support structural_tag \
-                 specifications",
-            ),
-            _ => Ok(()),
-        }
+/// Reject a constraint whose JSON schema uses features xgrammar silently
+/// ignores.
+///
+/// Parser-built output grammars are xgrammar structural tags, so chat checks
+/// the user's answer constraint before composing it. Other constraints, and
+/// other xgrammar compile failures, are EngineCore's to handle per request.
+pub fn check_xgrammar_supported(constraint: &StructuredOutputConstraint) -> Result<()> {
+    let StructuredOutputConstraint::Json(schema) = constraint else {
+        return Ok(());
+    };
+    let schema = match schema {
+        // `StructuredOutputsParams::validate` has already parsed it.
+        Value::String(schema) => Cow::Owned(serde_json::from_str(schema).unwrap_or_default()),
+        schema => Cow::Borrowed(schema),
+    };
+    if xgrammar::has_unsupported_json_features(&schema) {
+        return Err(Error::InvalidStructuredOutputsParams {
+            message: "The provided JSON schema contains features not supported by xgrammar."
+                .to_string(),
+        });
     }
-}
-
-/// Whether a structural tag uses the legacy `structures`/`triggers` shape, the
-/// only one the guidance backend reads.
-fn is_legacy_structural_tag(tag: &str) -> bool {
-    serde_json::from_str::<Value>(tag)
-        .is_ok_and(|tag| tag.get("structures").is_some() && tag.get("triggers").is_some())
+    Ok(())
 }
 
 /// The single structured-output constraint selected for a request.
@@ -211,27 +179,6 @@ impl StructuredOutputsParams {
             }
             _ => Ok(()),
         }
-    }
-}
-
-/// Structured-output parameters of an EngineCore request: the request's
-/// constraint plus the backend selected to compile it.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct EngineCoreStructuredOutputsParams {
-    #[serde(flatten)]
-    pub params: StructuredOutputsParams,
-    /// Python's internal `_backend`.
-    #[serde(rename = "_backend")]
-    pub backend: StructuredOutputBackend,
-}
-
-impl EngineCoreStructuredOutputsParams {
-    /// Select `backend` for `params`, rejecting constraints that are invalid or
-    /// that the backend cannot enforce.
-    pub fn new(params: StructuredOutputsParams, backend: StructuredOutputBackend) -> Result<Self> {
-        params.validate()?;
-        backend.check_supported(&params.constraint)?;
-        Ok(Self { params, backend })
     }
 }
 
@@ -455,90 +402,27 @@ mod tests {
     }
 
     #[test]
-    fn backend_rejects_json_features_xgrammar_ignores() {
+    fn check_xgrammar_supported_rejects_ignored_json_features() {
         let schema = serde_json::json!({ "type": "array", "uniqueItems": true });
         for params in [
             StructuredOutputsParams::json(schema.clone()),
             StructuredOutputsParams::json(Value::String(schema.to_string())),
         ] {
-            assert!(
-                EngineCoreStructuredOutputsParams::new(
-                    params.clone(),
-                    StructuredOutputBackend::Guidance
-                )
-                .is_ok(),
-                "guidance enforces {schema}"
-            );
-            let error =
-                EngineCoreStructuredOutputsParams::new(params, StructuredOutputBackend::Xgrammar)
-                    .unwrap_err();
+            let error = check_xgrammar_supported(&params.constraint).unwrap_err();
             assert!(error.to_string().contains("not supported by xgrammar"));
         }
     }
 
     #[test]
-    fn backend_rejects_constraint_kinds_it_cannot_compile() {
-        use StructuredOutputBackend::*;
-
-        let legacy_tag = serde_json::json!({
-            "structures": [{ "begin": "<f>", "schema": {}, "end": "</f>" }],
-            "triggers": ["<f>"],
-        })
-        .to_string();
-        let format_tag = serde_json::json!({
-            "type": "structural_tag",
-            "format": { "type": "any_text" },
-        })
-        .to_string();
-        let grammar = StructuredOutputsParams::grammar("root ::= \"a\"");
-        let cases = [
-            (
-                Xgrammar,
-                StructuredOutputsParams::structural_tag(&format_tag),
-                None,
-            ),
-            (
-                Xgrammar,
-                StructuredOutputsParams::structural_tag(&legacy_tag),
-                None,
-            ),
-            (
-                Guidance,
-                StructuredOutputsParams::structural_tag(&legacy_tag),
-                None,
-            ),
-            (
-                Guidance,
-                StructuredOutputsParams::structural_tag(&format_tag),
-                Some("only supports structural tags with `structures` and `triggers`"),
-            ),
-            (Guidance, grammar.clone(), None),
-            (
-                Outlines,
-                StructuredOutputsParams::json_object(),
-                Some("does not support json_object"),
-            ),
-            (Outlines, grammar, Some("does not support grammar")),
-            (
-                Outlines,
-                StructuredOutputsParams::structural_tag(&legacy_tag),
-                Some("does not support structural_tag"),
-            ),
-            (
-                Outlines,
-                StructuredOutputsParams::choice(vec!["a".into()]),
-                None,
-            ),
-        ];
-        for (backend, params, expected) in cases {
-            let result = EngineCoreStructuredOutputsParams::new(params.clone(), backend);
-            match expected {
-                None => assert!(result.is_ok(), "{backend:?} {params:?}: {result:?}"),
-                Some(expected) => {
-                    let error = result.unwrap_err().to_string();
-                    assert!(error.contains(expected), "{backend:?} {params:?}: {error}");
-                }
-            }
+    fn check_xgrammar_supported_accepts_other_constraints() {
+        for params in [
+            StructuredOutputsParams::json_object(),
+            StructuredOutputsParams::regex("a+"),
+            StructuredOutputsParams::choice(vec!["a".into()]),
+            StructuredOutputsParams::grammar("root ::= \"a\""),
+            StructuredOutputsParams::structural_tag(r#"{"type":"structural_tag"}"#),
+        ] {
+            check_xgrammar_supported(&params.constraint).unwrap();
         }
     }
 
@@ -610,21 +494,17 @@ mod tests {
     }
 
     #[test]
-    fn engine_structured_outputs_serializes_through_raw_shape() {
-        let params = EngineCoreStructuredOutputsParams::new(
-            StructuredOutputsParams::structural_tag(r#"{"type":"structural_tag"}"#),
-            StructuredOutputBackend::Xgrammar,
-        )
-        .unwrap();
+    fn structured_outputs_serialize_through_raw_shape() {
+        let params = StructuredOutputsParams::structural_tag(r#"{"type":"structural_tag"}"#);
 
         let value = serde_json::to_value(&params).unwrap();
 
         assert_eq!(value["structural_tag"], r#"{"type":"structural_tag"}"#);
-        assert_eq!(value["_backend"], "xgrammar");
+        assert!(value.get("_backend").is_none());
         assert!(value.get("json").is_none());
 
         let bytes = rmp_serde::to_vec_named(&params).unwrap();
-        let decoded: EngineCoreStructuredOutputsParams = rmp_serde::from_slice(&bytes).unwrap();
+        let decoded: StructuredOutputsParams = rmp_serde::from_slice(&bytes).unwrap();
         assert_eq!(decoded, params);
     }
 }

@@ -373,9 +373,16 @@ impl ChatRequestProcessor {
         }
         let grammar = output_processors[0].build_output_grammar()?;
         // Output grammars are xgrammar structural tags. With another backend the
-        // request keeps its own constraint and parsing runs unconstrained.
+        // request keeps its own constraint and parsing runs unconstrained. Under
+        // auto, a constraint xgrammar cannot enforce also keeps the request's
+        // constraint, leaving backend selection to EngineCore.
         match text_processor.structured_outputs_backend() {
-            StructuredOutputBackend::Xgrammar => apply_output_grammar(&mut text_request, grammar)?,
+            StructuredOutputBackend::Xgrammar => {
+                apply_output_grammar(&mut text_request, grammar, false)?
+            }
+            StructuredOutputBackend::Auto => {
+                apply_output_grammar(&mut text_request, grammar, true)?
+            }
             backend => {
                 if grammar.is_some() {
                     OUTPUT_GRAMMAR_SKIPPED_ONCE.call_once(|| {
