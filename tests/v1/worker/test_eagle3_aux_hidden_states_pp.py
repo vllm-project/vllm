@@ -263,8 +263,10 @@ def minimax_pp_stage(monkeypatch):
             int(kwargs["prefix"].rsplit(".", 1)[1]), deferred[0]
         ),
     )
+    from vllm.model_executor.layers import fused_allreduce_gemma_rms_norm as far
+
     monkeypatch.setattr(
-        minimax_m3,
+        far,
         "fused_allreduce_gemma_rms_norm",
         lambda hidden_states, residual, norm: norm(hidden_states * 2, residual),
     )
