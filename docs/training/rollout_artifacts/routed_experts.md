@@ -45,6 +45,7 @@ restorer; the existing buffer-write semantics are unchanged.
 | `/inference/v1/generate` | `routed_experts` per choice (base64 `.npy`); with `stream: true`, on the final chunk |
 
 - **Shape:** `(num_tokens - 1 - routed_experts_prompt_start, num_layer_visits, num_experts_per_tok)`, `num_tokens` = prompt + output. The layer axis has one entry per decoder layer visit, in execution order; the rows of dense layers are 0. The last sampled token has no row.
+- **Compact layers.** With `--aux-output-config '{"enable_return_routed_experts": true, "compact_layers": true}'`, the layer axis has one entry per MoE layer visit, in layer-visit order, and dense layers have no row: `(…, num_moe_layer_visits, num_experts_per_tok)`. The engine logs the layer visits at startup (`capturing layer visits [...]`). Like `loop_num_passes`, it is set for the engine: objects written with a different setting do not match the rows of this engine. Models that run several routers in one layer (Ernie4.5-VL-MoE) fail at startup with it.
 - **Layer visits.** For most models a token visits each decoder layer once: `num_layer_visits` is `num_hidden_layers` and the layer axis is indexed by layer id. A loop transformer (Inkling 2 loop checkpoints) runs its core layers once per pass, so the axis follows `layer_visit_ids`: the prelude layers, every core layer of pass 0, of pass 1, and so on, then the coda. `loop_num_passes` is set for the engine, not per request: every request, and every object the engine writes, has the same number of visits, and objects written with a different pass count do not match the rows of this engine.
 - **Rows:** row `i` is position `routed_experts_prompt_start + i` of `prompt_token_ids + output_token_ids`.
 - **dtype:** `uint8` for at most 256 experts, else `uint16`; logical expert IDs.
@@ -103,12 +104,12 @@ Keeping the cache or the connector tier across an update means later turns reuse
 
 ## Sizing `max_bytes`
 
-Rows per token take `num_layer_visits × num_experts_per_tok × itemsize` bytes, with `itemsize` 1 for at most 256 experts and 2 above; every layer visit counts, dense ones included.
+Rows per token take `num_layer_visits × num_experts_per_tok × itemsize` bytes, with `itemsize` 1 for at most 256 experts and 2 above; every layer visit counts, dense ones included. With `compact_layers`, only the MoE layer visits count, but `max_bytes` is still converted to blocks at the full size per token: the store holds as many blocks and uses `num_moe_layer_visits / num_layer_visits` of the bytes.
 
-- **Default (`max_bytes` unset).** One block of rows per KV block: the KV cache token capacity, logged at startup as `KV cache size: N tokens`, times the bytes per token, doubled when a KV connector is configured. The arena is anonymous memory, committed as rows are written.
+- **Default (`max_bytes` unset).** One block of rows per KV block: the KV cache token capacity, logged at startup as `KV cache size: N tokens`, times the bytes per token, doubled when a KV connector is configured. With a local CPU offload tier (`OffloadingConnector` with `CPUOffloadingSpec` or `TieringOffloadingSpec`, `SimpleCPUOffloadConnector` in CPU mode, or `MultiConnector` wrapping them), the tokens the CPU tier holds are added, so rows stay for every block the tier can load back. The arena is anonymous memory, committed as rows are written.
 - **A smaller `max_bytes` does not save memory.** Rows of blocks in the GPU prefix cache are never evicted. When they outgrow `max_bytes`, the store copies its whole arena into one at least twice as large and logs a warning, a latency spike for the steps that wait on the store. The LRU drops only rows of blocks the scheduler no longer holds, so the rows of a session last as long as its KV does.
 - **Size the KV cache for the sessions.** Later turns hit only while `sessions per engine × average context ≤ KV cache token capacity`, with headroom for the peaks; past that, KV evicts and turns recompute whatever `max_bytes` is.
-- **Set `max_bytes` only with a KV offload tier larger than the GPU cache.** Use `(GPU KV tokens + offload tier tokens) × bytes per token × 1.25`, so rows stay for every block the tier can load back.
+- **Set `max_bytes` only with a remote or disk KV offload tier larger than the GPU cache.** Remote and disk tiers are not sized automatically, so host RAM is not sized from multi-TB storage. Use `(GPU KV tokens + offload tier tokens) × bytes per token × 1.25`, so rows stay for every block the tier can load back. A local CPU tier needs it only with `"eviction_policy": "arc"`, which can keep a block longer than its rows: raise `max_bytes` if the engine warns that it refused a hit.
 
 | Model | Bytes per token | Sessions × context per engine | Rows |
 | --- | --- | --- | --- |

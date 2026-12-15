@@ -319,14 +319,14 @@ def _verify_step5_dsa_kv_transfer_compatibility(vllm_config: VllmConfig) -> None
         children = config.kv_connector_extra_config["connectors"]
         configs = [KVTransferConfig(**child) for child in children]
     if not all(
-        c.kv_connector == "MooncakeStoreConnector"
+        c.kv_connector in ("MooncakeStoreConnector", "LMCacheMPConnector")
         or (c.kv_connector == "NixlConnector" and c.kv_buffer_device == "cuda")
         for c in configs
     ):
         raise ValueError(
             "Step5 DSA sparse summaries are only transferred by "
-            "MooncakeStoreConnector, or by NixlConnector with CUDA buffers, "
-            "directly or under a MultiConnector."
+            "MooncakeStoreConnector, LMCacheMPConnector, or NixlConnector "
+            "with CUDA buffers, directly or under a MultiConnector."
         )
 
 

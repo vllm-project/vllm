@@ -576,6 +576,7 @@ class BaseRenderer(ABC, Generic[_T]):
 
         return TokenizeParams(
             max_total_tokens=model_config.max_model_len,
+            max_output_tokens=None if model_config.runner_type == "generate" else 0,
             do_lower_case=encoder_config.get("do_lower_case", False),
             add_special_tokens=True,
         )
@@ -591,6 +592,7 @@ class BaseRenderer(ABC, Generic[_T]):
 
         return TokenizeParams(
             max_total_tokens=model_config.max_model_len,
+            max_output_tokens=None if model_config.runner_type == "generate" else 0,
             do_lower_case=encoder_config.get("do_lower_case", False),
             add_special_tokens=False,
         )
@@ -1126,12 +1128,13 @@ class BaseRenderer(ABC, Generic[_T]):
     ) -> MultiModalUUIDItems:
         model_config = self.model_config
 
-        # Skip content hashing when both caches are disabled, but preserve
-        # explicit UUIDs used to identify embeddings across EC instances.
+        # Request-local IDs are unsafe for an EC cache shared by replicas.
+        ec_config = self.config.ec_transfer_config
         if (
             model_config.multimodal_config
             and model_config.multimodal_config.mm_processor_cache_gb == 0
             and not self.config.cache_config.enable_prefix_caching
+            and (ec_config is None or not ec_config.is_ec_transfer_instance)
         ):
             mm_uuid_items = dict(mm_uuid_items)
             for modality, data_count in mm_data_items.get_all_counts().items():
