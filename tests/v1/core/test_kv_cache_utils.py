@@ -1115,7 +1115,8 @@ def test_block_pool_free_and_deprioritize_blocks_ordering():
     assert free_ids[0] == uncached.block_id
     assert free_ids[-4:] == [d1.block_id, d2.block_id, d3.block_id, c_lru.block_id]
     assert pinned.block_id not in free_ids
-    assert pool.get_new_blocks(1)[0].block_hash is None
+    assert pool.get_new_blocks(1)[0].block_id == uncached.block_id
+    assert d1.block_hash is not None
 
 
 def test_generate_block_hash_extra_keys():
