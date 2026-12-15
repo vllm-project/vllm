@@ -11,6 +11,8 @@
 
 use std::fmt::Write as _;
 use std::io::Cursor;
+use std::num::NonZeroU32;
+use std::sync::Arc;
 
 use anyhow::Result;
 use base64::Engine as _;
@@ -18,6 +20,7 @@ use image::codecs::jpeg::JpegEncoder;
 use image::{DynamicImage, ImageEncoder as _, ImageFormat, Rgb, RgbImage, Rgba, RgbaImage};
 use serial_test::file_serial;
 use sha2::{Digest as _, Sha256};
+use vllm_chat::multimodal::MmProcessorCache;
 use vllm_chat::{
     ChatContentPart, ChatMessage, ChatRequest, ChatRequestProcessor, InputAudioFormat,
     LoadModelBackendsOptions, ModelRegistry, RendererSelection, load_model_backends,
@@ -26,7 +29,8 @@ use vllm_chat::{
 use vllm_engine_core_client::protocol::dtype::{ModelDtype, TensorDtype};
 use vllm_engine_core_client::protocol::multimodal::{MmFeatureSpec, MmField, MmKwargValue};
 use vllm_engine_core_client::protocol::tensor::{WireArrayData, WireTensor};
-use vllm_text::Prompt;
+use vllm_mm_cache::MmCacheConfig;
+use vllm_text::{Prompt, TextRequestProcessor};
 
 /// One media mix sent in a single user message.
 #[derive(Clone, Copy)]
@@ -347,4 +351,55 @@ mm_parity_tests! {
     step3_vl => "stepfun-ai/Step3-VL-10B" [Images, Exif, Wide],
     step3p7 => "stepfun-ai/Step-3.7-Flash" [Images, Exif, Wide],
     hy_v4_vl => "tencent/Hy4" [Images, Alpha, Exif, Video],
+}
+
+/// Nano Omni sizes the uncached images of a request under one budget, so the
+/// same image twice through the shm processor cache gives two items of 480
+/// tokens at `--max-model-len 1024`, as in Python, not one of 800.
+#[tokio::test]
+#[file_serial(hf_nemotron_nano_omni)]
+async fn nemotron_nano_omni_sizes_a_repeated_image_by_the_request() -> Result<()> {
+    let mut registry = ModelRegistry::new();
+    registry.register(register_builtin_models);
+    let backends = load_model_backends(
+        "nvidia/Nemotron-3-Nano-Omni-30B-A3B-Reasoning-BF16",
+        LoadModelBackendsOptions {
+            renderer: RendererSelection::Auto,
+            max_model_len: Some(1024),
+            ..Default::default()
+        },
+        &registry,
+    )
+    .await?;
+    let text = TextRequestProcessor::new(backends.text_backend, 1024);
+    let processor = ChatRequestProcessor::new(backends.chat_backend, Some(ModelDtype::Float32));
+    let cache = MmProcessorCache::create(MmCacheConfig {
+        shm_name: MmCacheConfig::unique_shm_name(),
+        data_buffer_size: 64 << 20,
+        max_object_size: 64 << 20,
+    })?;
+    cache.set_n_readers(1);
+    let pins = Arc::new(cache).pins();
+
+    let image = || ChatContentPart::image_url(png_data_url(&rgb_image(1600, 500)));
+    let request = ChatRequest {
+        messages: vec![ChatMessage::user(vec![
+            image(),
+            image(),
+            ChatContentPart::text("Describe the media."),
+        ])],
+        ..ChatRequest::for_test()
+    };
+    let mut prepared = (processor.prepare(request, NonZeroU32::MIN, &text, Some(&pins))).await?;
+    let features = prepared.text_request.mm_features.as_mut().expect("media features");
+    // The cache sends shm handles in place of the kwargs.
+    features.iter_mut().for_each(|feature| feature.data = None);
+    let mut out = String::new();
+    describe(&mut out, &prepared.text_request.prompt, Some(features));
+    expect_test::expect![[r#"
+        prompt (996 tokens): 10 25708 1010 11 1010 10 3263 1010 1060 5497 1032 1049 1062 19 18*480 20 1534 5497 1032 1050 1062 19 18*480 20 1010 5847 13089 1278 7165 1046 11 1010 10 1503 19464 1010 12 1010
+        feature 0: image at 13+482 (480 embeds: 0 1*480 0)
+        feature 1: image at 500+482 (480 embeds: 0 1*480 0)
+    "#]].assert_eq(&out);
+    Ok(())
 }

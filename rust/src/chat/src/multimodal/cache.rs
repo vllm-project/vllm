@@ -12,10 +12,12 @@ use super::{MmCacheItem, MmCachePins};
 use crate::error::Result;
 
 /// Resolve each item of one modality from the cache, in request order,
-/// computing only the misses.
+/// computing only the misses. With `merge_repeats`, misses with equal content
+/// keys share one computed item.
 pub(super) async fn prepare_media(
     items: Vec<MediaItem>,
     mm_cache: Option<&MmCachePins>,
+    merge_repeats: bool,
     compute: impl AsyncFnOnce(Vec<MediaItem>) -> Result<Vec<MmCacheItem>>,
 ) -> Result<Vec<MmCacheItem>> {
     let Some(cache) = mm_cache else {
@@ -32,7 +34,7 @@ pub(super) async fn prepare_media(
             continue;
         }
         // A client UUID can name different media within the same cold batch.
-        if count > 1 && item.key.starts_with("content:") {
+        if merge_repeats && count > 1 && item.key.starts_with("content:") {
             match content_misses.entry(item.key.clone()) {
                 Entry::Occupied(entry) => {
                     let (_, duplicates) = &mut positions[*entry.get()];

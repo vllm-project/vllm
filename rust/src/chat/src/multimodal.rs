@@ -1144,7 +1144,11 @@ impl MultimodalModelInfo {
                 MmModality::Video => "preprocess_video",
                 MmModality::Audio => "preprocess_audio",
             };
-            let entries = cache::prepare_media(items, mm_cache, async |misses| {
+            // An item whose count depends on the request is sized with every other
+            // miss, repeats included, as Python sizes all uncached items together.
+            let merge_repeats =
+                !(self.entries.get(&modality)).is_some_and(|entry| entry.count_depends_on_request);
+            let entries = cache::prepare_media(items, mm_cache, merge_repeats, async |misses| {
                 self.preprocess(modality, misses, &input_ids, model_dtype).await
             })
             .instrument(tracing::info_span!(target: MM_STAGE_TARGET, "mm_stage", stage))
