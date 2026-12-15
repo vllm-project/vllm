@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import pytest
 import torch
 
 from tests.v1.core.utils import create_scheduler, new_kv_cache_group
@@ -310,7 +311,10 @@ def test_priority_preemption_rolls_back_mamba_prefill_checkpoint(monkeypatch):
     assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == num_blocks - 1
 
 
-def test_priority_preemption_evicts_uncomputed_cached_blocks():
+@pytest.mark.parametrize("async_scheduling", [False, True])
+def test_priority_preemption_evicts_uncomputed_cached_blocks(
+    async_scheduling: bool,
+):
     """Same-step PRIORITY preemption of an already-scheduled FullAttention
     request must evict newly-hashed uncomputed blocks (including partial-block
     completions) from BlockPool so later requests cannot hit stale GPU KV."""
@@ -323,6 +327,7 @@ def test_priority_preemption_evicts_uncomputed_cached_blocks():
         long_prefill_token_threshold=32,
         enable_chunked_prefill=True,
         enable_prefix_caching=True,
+        async_scheduling=async_scheduling,
         num_blocks=num_blocks,
         block_size=BLOCK_SIZE,
         skip_tokenizer_init=True,
@@ -422,6 +427,75 @@ def test_priority_preemption_evicts_partial_block_completed_in_same_step():
 
     scheduler.update_from_output(out3, mock_output(out3))
     scheduler.kv_cache_manager.free(req_b)
+    assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == num_blocks - 1
+
+
+def test_priority_preemption_evicts_decode_boundary_block():
+    """Decode-boundary preemption (`num_computed_tokens % block_size != 0`, 0 new
+    blocks) where the preempting request still cannot fit (`0` blocks popped)
+    must still evict the preempted request's newly hashed block."""
+    num_blocks = 4  # 3 usable + 1 null block
+    scheduler = create_scheduler(
+        model="facebook/opt-350m",
+        max_num_seqs=5,
+        max_num_batched_tokens=32,
+        max_model_len=MAX_MODEL_LEN,
+        long_prefill_token_threshold=0,
+        enable_chunked_prefill=True,
+        enable_prefix_caching=True,
+        async_scheduling=False,
+        num_blocks=num_blocks,
+        block_size=BLOCK_SIZE,
+        skip_tokenizer_init=True,
+        scheduling_policy="priority",
+    )
+    scheduler.scheduler_reserve_full_isl = False
+
+    tokens_a = [400 + i for i in range(14)]
+    tokens_c = [800 + i for i in range(15)]
+    tokens_b = [9000 + i for i in range(48)]
+    req_a = make_request("A", len(tokens_a), 9, 1.0, prompt_token_ids=tokens_a)
+    req_c = make_request("C", len(tokens_c), 0, 2.0, prompt_token_ids=tokens_c)
+    req_b = make_request("B", len(tokens_b), 1, 2.5, prompt_token_ids=tokens_b)
+
+    # Step 1: A computes [0, 14) -> 1 block, unhashed.
+    scheduler.add_request(req_a)
+    out1 = scheduler.schedule()
+    scheduler.update_from_output(out1, mock_output(out1, tok=100))
+    assert req_a.num_computed_tokens == 14
+
+    # Step 2: C [0, 15) (1 block), B [0, 16) (1 block), A decodes 14 -> 15
+    # (1 block, still unhashed, % BLOCK_SIZE != 0); 0 usable blocks free.
+    scheduler.add_request(req_c)
+    scheduler.add_request(req_b)
+    out2 = scheduler.schedule()
+    scheduler.update_from_output(out2, mock_output(out2, tok=101))
+    assert req_a.num_computed_tokens == 15
+    assert req_c.num_computed_tokens == 15
+    assert req_b.num_computed_tokens == 16
+    assert [r.request_id for r in scheduler.running] == ["A", "C", "B"]
+    assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == 0
+
+    # Step 3: A decodes 15 -> 16 (0 new blocks, hashes b0 = [0, 16)), C decodes
+    # 15 -> 16; B needs 2 blocks, preempts A (1 free < 2), and still cannot fit
+    # (pops 0 blocks from free_block_queue).
+    out3 = scheduler.schedule()
+    assert req_a.status == RequestStatus.PREEMPTED
+    assert "A" not in out3.num_scheduled_tokens
+    assert "C" in out3.num_scheduled_tokens
+    assert req_b.status == RequestStatus.PREEMPTED
+
+    hash_at_16 = req_a.block_hashes[0]
+    assert (
+        scheduler.kv_cache_manager.block_pool.get_cached_block(hash_at_16, [0]) is None
+    )
+    probe_tokens = tokens_a + [100, 101]
+    probe = make_request("P", len(probe_tokens), 0, 3.0, prompt_token_ids=probe_tokens)
+    _, hit_tokens, _ = scheduler.kv_cache_manager.get_computed_blocks(probe)
+    assert hit_tokens == 0
+
+    scheduler.update_from_output(out3, mock_output(out3, tok=102))
+    scheduler.kv_cache_manager.free(req_c)
     assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == num_blocks - 1
 
 
