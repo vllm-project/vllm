@@ -869,9 +869,9 @@ Some models are supported only via the [Transformers modeling backend](#transfor
     one persistent FlyDSL launch. It is off by default. It needs FlyDSL, TP4 or TP8
     with `--enable-expert-parallel`, the AITER MXFP4 experts and FULL CUDA graphs
     for decode, without pipeline or data parallelism or EPLB; other deployments are
-    refused at startup. `VLLM_ERGO_MONO_MAX_ROWS` (default 16, at most 32) sets the
-    widest step it runs; wider steps, prefill and steps outside a FULL CUDA graph
-    run the regular layers.
+    refused at startup. `--kernel-config '{"mono": {"max_rows": N}}'` (default 16,
+    at most 32) sets the widest step it runs; wider steps, prefill and steps outside
+    a FULL CUDA graph run the regular layers.
 
 !!! note
     Both Nemotron Nano architecture names and `NemotronH_Omni_Reasoning_V3` map to

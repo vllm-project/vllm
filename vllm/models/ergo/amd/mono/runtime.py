@@ -25,9 +25,7 @@ from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 logger = init_logger(__name__)
 
 DEADLINE_S = 20.0
-# Every width the launch is built for: with the attention front and the KV
-# insert it beats the stock path at 9-16 rows too (AgentX c8: 16 rows +2.6 %
-# throughput / +7.9 % P90 interactivity, 8 rows +1.1 % / +2.1 %).
+# the widest step the launch takes by default (`KernelConfig.mono.max_rows`)
 MAX_ROWS = 16
 FRONT_ABI = ("w_qkv", "q_norm_w", "k_norm_w", "cos_sin", "positions", "q_out", "k_out",
              "v_out", "kv_cache", "slot_mapping", "k_scale", "v_scale")  # fmt: skip
@@ -92,8 +90,6 @@ def config_refusals(vllm_config) -> list[str]:
         != CUDAGraphMode.FULL
     ):
         reasons.append("needs FULL CUDA graphs for decode")
-    if int(os.environ.get("VLLM_ERGO_MONO_MAX_ROWS", MAX_ROWS)) < 1:
-        reasons.append("VLLM_ERGO_MONO_MAX_ROWS must be at least 1")
     return reasons
 
 
@@ -228,8 +224,8 @@ class ErgoMono:
         lo = ticks & 0xFFFFFFFF
         self.epoch[guard.GUARD_DEADLINE] = lo - (1 << 32) if lo >= 1 << 31 else lo
         self.epoch[guard.GUARD_DEADLINE + 1] = ticks >> 32
-        # the widths the launch beats the stock layer at (VLLM_ERGO_MONO_MAX_ROWS)
-        max_rows = int(os.environ.get("VLLM_ERGO_MONO_MAX_ROWS", MAX_ROWS))
+        # the widths the launch beats the stock layer at
+        max_rows = vllm_config.kernel_config.mono.max_rows or MAX_ROWS
         self.widths = tuple(range(1, min(max_rows, L.MAX_TOKENS) + 1))
         eps = model.layers[0].post_attention_norm.variance_epsilon
         kv_bs = vllm_config.cache_config.block_size
