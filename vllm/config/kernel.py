@@ -369,13 +369,13 @@ class AmdKernelsConfig:
     (+38 MiB per layer, ~2.4 GiB per GPU at TP8), so the rows those routes do
     not serve run the stock GEMM directly. Off: the weights are packed in place
     (no extra memory); rows above the kernels' range unpack the layer's weight
-    into a shared scratch before the stock GEMM, and decode rows <= 16 run the
-    kernels too (they are faster there and the row-major weight is gone)."""
+    into a shared scratch before the stock GEMM, and decode rows left to the
+    mono decode kernel run the kernels too (the row-major weight is gone)."""
 
     ergo_ffn_packed_weights: Literal["off", "bf16", "mxfp8"] = "off"
     """Ergo routes `shared_ffn` / `dense_ffn`: a copy of the shared-expert and
     layer-0 dense FFN weights in the decode ReLU² MLP kernel's layout (the
-    stock row-major weights stay for prefill and steps of up to 16 rows).
+    stock row-major weights stay for the rows the routes do not serve).
     "bf16": +2.1 GiB per GPU at TP8; "mxfp8": the shared expert in MXFP8
     (+1.1 GiB per GPU; changes its output by about 5% rel L2), layer 0 stays
     bf16. "off": no copy, both routes stay on the stock linears."""

@@ -14,8 +14,9 @@
   (`attention.fp8kv_prefill`) of steps with at most 4096 new tokens per
   sequence.
 
-Decode rows <= 16 belong to the mono decode kernel: the decode routes start
-above. The two projection routes share one weight layout (`pack_weight`); see
+Decode steps of at most `MONO_MAX_ROWS` rows belong to the mono decode kernel
+(none by default): the decode routes start above. The two projection routes
+share one weight layout (`pack_weight`); see
 `AmdKernelsConfig.ergo_attn_proj_dual_weights`.
 """
 

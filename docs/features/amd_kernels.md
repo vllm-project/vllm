@@ -92,9 +92,12 @@ shared expert after the routed experts on one stream.
 ## Ergo (TP8 + EP8)
 
 Amazon-FMR/Ergo on 8 x MI355X with `--tensor-parallel-size 8
---enable-expert-parallel` and DSpark speculative decoding. Decode and verify
-steps of at most 16 rows are left to the mono decode kernel, so the decode
-routes start at 17 rows; prefill routes take any size their entry accepts.
+--enable-expert-parallel` and DSpark speculative decoding. The routes serve
+decode, verify and prefill steps of every size up to the bounds below, where
+their amd-kernels entry accepts the call. `VLLM_ERGO_AKR_MONO_ROWS=N` (default
+0) leaves the target-model steps of at most `N` rows to a decode kernel that
+replaces the whole target forward; the speculative-decoding routes
+(`ergo_lm_head` to `ergo_draft_context_store`) serve every size regardless.
 Every route checks its amd-kernels entry's blocker and runs the stock path
 (logging the reason once) where it declines. The routes are declared in
 `vllm/models/ergo/amd/akr_attention.py`, `akr_glue.py`, `akr_spec.py` and
@@ -102,23 +105,23 @@ Every route checks its amd-kernels entry's blocker and runs the stock path
 
 | Route | Replaces | Rows | Needs |
 | --- | --- | --- | --- |
-| `attn_qkv_fused` | `wqkv` GEMM, q/k RMSNorm, RoPE and KV insert in one launch | 17-512 | |
-| `attn_wo_skinny` | `wo` GEMM where the skinny kernel measured faster | 17-288 | |
-| `attn_verify_fp8kv` | verify attention of the global (FP8 KV) layers | > 16, causal | |
-| `attn_swa_verify` | verify attention of the sliding-window (BF16 KV) layers | > 16, causal | |
+| `attn_qkv_fused` | `wqkv` GEMM, q/k RMSNorm, RoPE and KV insert in one launch | 1-512 | |
+| `attn_wo_skinny` | `wo` GEMM where the skinny kernel measured faster | 1-512 (1-288 with `ergo_attn_proj_dual_weights`) | |
+| `attn_verify_fp8kv` | verify attention of the global (FP8 KV) layers | causal | |
+| `attn_swa_verify` | verify attention of the sliding-window (BF16 KV) layers | causal | |
 | `attn_prefill_fp8kv` | global-layer prefill / extend attention | <= 4096 new tokens per sequence | |
-| `moe_experts` | AITER ReLU² MXFP4 stages + per-expert norm + weighted top-k sum | >= 17 | |
-| `moe_router` | gate GEMM, sigmoid top-8, expert sort and MXFP8 rows in one launch | 17-288 | `moe_experts` |
-| `shared_ffn` / `dense_ffn` | shared expert / layer-0 dense ReLU² MLP | 17-72 | `ergo_ffn_packed_weights` |
+| `moe_experts` | AITER ReLU² MXFP4 stages + per-expert norm + weighted top-k sum | all | |
+| `moe_router` | gate GEMM, sigmoid top-8, expert sort and MXFP8 rows in one launch | 1-288 | `moe_experts` |
+| `shared_ffn` / `dense_ffn` | shared expert / layer-0 dense ReLU² MLP | 1-72 | `ergo_ffn_packed_weights` |
 | `shared_overlap` | shared expert GEMMs on the aux stream beside the routed experts | | `moe_experts` |
-| `ergo_boundary_attn` / `ergo_boundary_ffn` | TP all-reduce + residual / sandwich norms (+ next input norm) in one launch | 17-16384 (without a shared-expert term: 17-112, 4096-16384) | |
-| `ergo_vocab_embed` | vocab-parallel embedding + all-reduce + layer-0 input norm | > 16 | `ergo_replicated_vocab_table` |
-| `ergo_aux_staging` | concatenation of DSpark aux hidden states and DBO micro-batch outputs | > 16 | |
+| `ergo_boundary_attn` / `ergo_boundary_ffn` | TP all-reduce + residual / sandwich norms (+ next input norm) in one launch | 1-16384 (without a shared-expert term: 4-112, 4096-16384) | |
+| `ergo_vocab_embed` | vocab-parallel embedding + all-reduce + layer-0 input norm | all | `ergo_replicated_vocab_table` |
+| `ergo_aux_staging` | concatenation of DSpark aux hidden states and DBO micro-batch outputs | all | |
 | `ergo_lm_head` | TP8 `lm_head` shard GEMM (weight permuted in place at load, so every caller uses it) | all | |
-| `ergo_verify_sampler` | logits all-gather + synthetic rejection sampling, per vocab shard | > 16, <= 64 requests | |
-| `ergo_draft_markov` | the k sequential DSpark Markov steps in one launch | > 16 | |
+| `ergo_verify_sampler` | logits all-gather + synthetic rejection sampling, per vocab shard | <= 64 requests | |
+| `ergo_draft_markov` | the k sequential DSpark Markov steps in one launch | all | |
 | `ergo_draft_markov_sharded` | draft `lm_head` + Markov chain over the vocab shards (FP32 draft head: a Triton chain writing the replicated cache) | all draft steps | `ergo_verify_sampler` |
-| `ergo_draft_attention` | drafter sliding-window draft-block attention (TRITON_ATTN) | > 16 | |
+| `ergo_draft_attention` | drafter sliding-window draft-block attention (TRITON_ATTN) | all | |
 | `ergo_draft_context_store` | drafter context K norm, RoPE and the K/V inserts of all draft layers | any | |
 
 `ergo_verify_sampler` only serves steps whose sampling parameters vLLM would
