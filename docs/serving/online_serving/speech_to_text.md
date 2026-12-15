@@ -265,3 +265,7 @@ After the server receives SIGINT or SIGTERM, it accepts each new connection and 
 
 - [openai_realtime_client.py](https://github.com/vllm-project/vllm/tree/main/examples/speech_to_text/realtime/openai_realtime_client.py) - Upload and transcribe an audio file
 - [openai_realtime_microphone_client.py](https://github.com/vllm-project/vllm/tree/main/examples/speech_to_text/realtime/openai_realtime_microphone_client.py) - Gradio demo for live microphone transcription
+
+## Models with Input-Driven Streams
+
+The Transcriptions and Translations APIs refuse a model that declares the input-driven persistent-state stream mode, with status 400: they would send each audio chunk of a file as a separate request, without the state such a model carries from one chunk to the next. The Realtime API serves such a model if it implements `SupportsRealtime`; [Speech-to-text routes](../../features/input_driven_streams.md#speech-to-text-routes) describes how.

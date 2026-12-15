@@ -5,6 +5,7 @@ import asyncio
 import json
 import signal
 import threading
+from dataclasses import dataclass
 from types import SimpleNamespace
 
 import numpy as np
@@ -17,9 +18,38 @@ from vllm.entrypoints.speech_to_text.realtime.api_router import (
     router as realtime_router,
 )
 from vllm.entrypoints.speech_to_text.realtime.connection import RealtimeConnection
+from vllm.model_executor.models.interfaces import (
+    SupportsPersistentState,
+    SupportsRealtime,
+)
 from vllm.outputs import CompletionOutput, RequestOutput
+from vllm.sampling_params import SamplingParams
 
 MODEL_NAME = "mistralai/Voxtral-Mini-4B-Realtime-2602"
+
+
+class _RealtimeModel(SupportsRealtime):
+    """An ordinary realtime model that keeps the `SupportsRealtime` defaults."""
+
+
+class _NoFeedbackRealtimeModel(SupportsRealtime):
+    """A realtime model whose outputs do not feed its next input."""
+
+    realtime_max_tokens = 4
+    realtime_feeds_output_tokens = False
+
+
+class _InputDrivenRealtimeModel(SupportsPersistentState, SupportsRealtime):
+    """An input-driven realtime model that leaves output feedback on."""
+
+    persistent_state_stream_mode = "input_driven"
+    persistent_state_max_row_output_tokens = 3
+
+
+class _InputDrivenNoFeedbackRealtimeModel(_InputDrivenRealtimeModel):
+    """An input-driven realtime model that turns output feedback off."""
+
+    realtime_feeds_output_tokens = False
 
 
 def test_realtime_generation_preserves_watermarking(monkeypatch):
@@ -49,7 +79,7 @@ def test_realtime_generation_preserves_watermarking(monkeypatch):
     connection = object.__new__(RealtimeConnection)
     connection.connection_id = "test"
     connection.serving = SimpleNamespace(
-        model_cls=SimpleNamespace(realtime_max_tokens=1),
+        model_cls=_RealtimeModel,
         engine_client=EngineClient(),
     )
     connection.audio_queue = asyncio.Queue()
@@ -60,6 +90,143 @@ def test_realtime_generation_preserves_watermarking(monkeypatch):
 
     assert len(transcription_outputs) == 1
     assert transcription_outputs[0].is_watermarked is None
+
+
+class _RecordingWebSocket:
+    """A client socket that keeps each event the server sends."""
+
+    def __init__(self) -> None:
+        self.events: list[dict] = []
+
+    async def send_text(self, data: str) -> None:
+        self.events.append(json.loads(data))
+
+
+@dataclass
+class _Session:
+    sampling_params: SamplingParams
+    fed_token_ids: list[list[int]]
+    events: list[dict]
+
+
+def _output(
+    token_ids: list[int], *, text: str = "a", finished: bool = False
+) -> RequestOutput:
+    return RequestOutput(
+        request_id="rt",
+        prompt=None,
+        prompt_token_ids=[0],
+        prompt_logprobs=None,
+        outputs=[
+            CompletionOutput(
+                index=0,
+                text=text,
+                token_ids=token_ids,
+                cumulative_logprob=None,
+                logprobs=None,
+            )
+        ],
+        finished=finished,
+    )
+
+
+def _run_session(
+    model_cls: type,
+    outputs_to_return: list[list[int] | RequestOutput],
+    failure: Exception | None = None,
+) -> _Session:
+    """Run one realtime generation whose engine returns one output per entry of
+    `outputs_to_return`, given as the output or its token ids, and then raises
+    `failure`, if set.
+
+    The serving object holds only `model_cls` and the engine client, so a
+    route that read a `ModelConfig` would end the session with an error.
+    """
+    generate_kwargs: list[dict] = []
+
+    class EngineClient:
+        def generate(self, **kwargs):
+            generate_kwargs.append(kwargs)
+
+            async def outputs():
+                for entry in outputs_to_return:
+                    yield entry if isinstance(entry, RequestOutput) else _output(entry)
+                if failure is not None:
+                    raise failure
+
+            return outputs()
+
+    async def streaming_input():
+        chunk: np.ndarray
+        for chunk in ():
+            yield chunk
+
+    websocket = _RecordingWebSocket()
+    connection = RealtimeConnection(
+        websocket,
+        SimpleNamespace(model_cls=model_cls, engine_client=EngineClient()),
+    )
+    connection._is_connected = True
+    input_stream: asyncio.Queue[list[int]] = asyncio.Queue()
+
+    asyncio.run(connection._run_generation(streaming_input(), input_stream))
+
+    fed = [input_stream.get_nowait() for _ in range(input_stream.qsize())]
+    return _Session(generate_kwargs[0]["sampling_params"], fed, websocket.events)
+
+
+def test_supports_realtime_feeds_output_tokens_by_default():
+    assert SupportsRealtime.realtime_feeds_output_tokens is True
+
+
+def test_realtime_route_feeds_no_token_ids_when_the_model_turns_feedback_off():
+    """The route reads `realtime_feeds_output_tokens` through `model_cls` and,
+    when it is false, puts no token ids on `input_stream`."""
+    session = _run_session(_NoFeedbackRealtimeModel, [[5, 6], [7]])
+
+    assert session.fed_token_ids == []
+    assert session.events[-1]["type"] == "transcription.done"
+
+
+def test_realtime_route_feeds_each_output_token_ids_by_default():
+    session = _run_session(_RealtimeModel, [[5, 6], [7]])
+
+    assert session.fed_token_ids == [[5, 6], [7]]
+
+
+def _deltas(session: _Session) -> list[str]:
+    return [
+        event["delta"]
+        for event in session.events
+        if event["type"] == "transcription.delta"
+    ]
+
+
+@pytest.mark.parametrize(
+    "model_cls", [_RealtimeModel, _InputDrivenNoFeedbackRealtimeModel]
+)
+def test_realtime_route_sends_no_delta_for_an_unfinished_output_without_tokens(
+    model_cls,
+):
+    """For every realtime model, an output with no token ids that does not
+    finish the request, such as an input-driven row's empty completion report,
+    sends no `transcription.delta`; outputs with token ids still do."""
+    session = _run_session(model_cls, [[5], _output([], text=""), [7]])
+
+    assert _deltas(session) == ["a", "a"]
+    assert session.events[-1]["type"] == "transcription.done"
+
+
+def test_realtime_route_sends_the_delta_of_a_finishing_output_without_tokens():
+    """An output that finishes the request sends its delta even with no token
+    ids."""
+    session = _run_session(
+        _InputDrivenNoFeedbackRealtimeModel,
+        [[5], _output([], text="", finished=True)],
+    )
+
+    assert _deltas(session) == ["a", ""]
+    assert session.events[-1]["type"] == "transcription.done"
 
 
 async def receive_event(ws, timeout: float = 60.0) -> dict:
