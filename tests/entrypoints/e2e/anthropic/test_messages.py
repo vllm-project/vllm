@@ -310,3 +310,73 @@ async def test_count_tokens_over_max_model_len(
         await client.messages.create(
             model="claude-3-7-sonnet-latest", max_tokens=16, messages=messages
         )
+
+
+@pytest.mark.parametrize(
+    ("block", "rendered"),
+    [
+        (
+            {
+                "type": "document",
+                "title": "Release notes",
+                "source": {
+                    "type": "text",
+                    "media_type": "text/plain",
+                    "data": "The scheduler now batches prefill.",
+                },
+            },
+            "Title: Release notes\nThe scheduler now batches prefill.",
+        ),
+        (
+            {
+                "type": "search_result",
+                "title": "vLLM docs",
+                "source": "https://docs.vllm.ai",
+                "content": [{"type": "text", "text": "Serve with vllm serve."}],
+            },
+            "Title: vLLM docs\nSource: https://docs.vllm.ai\nServe with vllm serve.",
+        ),
+        (
+            {
+                "type": "document",
+                "source": {
+                    "type": "base64",
+                    "media_type": "application/pdf",
+                    "data": "JVBERi0=",
+                },
+            },
+            "[Document omitted: only inline text documents can be read.]",
+        ),
+    ],
+    ids=["text-document", "search-result", "pdf-document"],
+)
+@pytest.mark.asyncio
+async def test_document_and_search_result_are_served_as_text(
+    client: anthropic.AsyncAnthropic, block, rendered
+):
+    async def input_tokens(first_block):
+        count = await client.messages.count_tokens(
+            model="claude-3-7-sonnet-latest",
+            messages=[
+                {
+                    "role": "user",
+                    "content": [first_block, {"type": "text", "text": "Summarise it."}],
+                }
+            ],
+        )
+        return count.input_tokens
+
+    expected = await input_tokens({"type": "text", "text": rendered})
+    assert await input_tokens(block) == expected
+
+    resp = await client.messages.create(
+        model="claude-3-7-sonnet-latest",
+        max_tokens=8,
+        messages=[
+            {
+                "role": "user",
+                "content": [block, {"type": "text", "text": "Summarise it."}],
+            }
+        ],
+    )
+    assert resp.usage.input_tokens == expected
