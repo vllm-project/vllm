@@ -210,8 +210,6 @@ steps:
       - tests/models/test_muse_spark_rocm_draft_fp8.py
       - vllm/models/ergo/
       - vllm/model_executor/amd_kernels_routes.py
-      - vllm/v1/worker/gpu/ubatch_utils.py
-      - vllm/v1/worker/gpu/spec_decode/dflash/
       - tests/models/ergo/test_amd_moe.py
       - tests/models/ergo/test_mega_moe.py
       - tests/models/ergo/test_amd_kernels_routes.py
