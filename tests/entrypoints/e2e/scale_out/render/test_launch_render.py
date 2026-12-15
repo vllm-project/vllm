@@ -15,7 +15,7 @@ from tokenizers.models import WordLevel
 from transformers import LlamaConfig, TokenizersBackend
 
 from tests.utils import RemoteLaunchRenderServer
-from vllm.multimodal.utils import encode_video_url
+from vllm.multimodal.utils import encode_audio_base64, encode_video_url
 
 pytestmark = pytest.mark.skip_rust_frontend(
     "`vllm launch render` does not start the Rust frontend yet"
@@ -326,6 +326,36 @@ def test_chat_render_video_options_keep_default_count_limit():
 
     assert response.status_code == 400, response.text[:1000]
     assert "At most 32 video" in response.json()["error"]["message"]
+
+
+def test_chat_render_mistral_stereo_audio_matches_mono_mix():
+    model = "mistralai/Voxtral-Mini-3B-2507"
+    sample_rate = 16000
+    t = np.arange(sample_rate) / sample_rate
+    stereo = np.stack([np.sin(2 * np.pi * 440 * t), np.sin(2 * np.pi * 660 * t)], 1)
+    token_ids = []
+    with RemoteLaunchRenderServer(
+        model,
+        ["--tokenizer-mode", "mistral", "--config-format", "mistral"],
+    ) as server:
+        for audio in (stereo, stereo.mean(axis=1)):
+            data = encode_audio_base64(audio, sample_rate)
+            part = {
+                "type": "input_audio",
+                "input_audio": {"data": data, "format": "wav"},
+            }
+            response = httpx.post(
+                server.url_for("v1/chat/completions/render"),
+                json={
+                    "model": model,
+                    "messages": [{"role": "user", "content": [part]}],
+                },
+                timeout=30,
+            )
+            assert response.status_code == 200, response.text[:1000]
+            token_ids.append(response.json()["token_ids"])
+
+    assert token_ids[0] == token_ids[1]
 
 
 @pytest.fixture(scope="module")
