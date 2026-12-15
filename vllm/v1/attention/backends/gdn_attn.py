@@ -480,23 +480,22 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
                 )
 
         if spec_sequence_masks is None:
-            # V2 already excludes prefills from full decode graphs via
-            # has_prefill. Classify first chunks as prefills to mask recycled
-            # state; resumed one-token chunks can still use the decode kernels.
             assert m.seq_lens_cpu_upper_bound is not None
             query_lens_cpu = query_start_loc_cpu.diff()
-            no_prior_state = (query_lens_cpu > 0) & (
-                m.seq_lens_cpu_upper_bound <= query_lens_cpu
-            )
-            # Capture batches also have seq_len == query_len, but are not
-            # prefills.
-            if m.is_prefilling is not None:
-                no_prior_state &= m.is_prefilling
-            else:
-                no_prior_state = torch.zeros_like(no_prior_state)
+            prefill_mask = m.is_prefilling
+            if prefill_mask is None:
+                prefill_mask = torch.zeros_like(query_lens_cpu, dtype=torch.bool)
+            elif not (self.use_replayssm and self.use_spec_decode):
+                # Only first chunks must mask recycled state. With speculative
+                # replay, even a resumed chunk must write the canonical state.
+                prefill_mask = (
+                    prefill_mask
+                    & (query_lens_cpu > 0)
+                    & (m.seq_lens_cpu_upper_bound <= query_lens_cpu)
+                )
             num_decodes, num_prefills, num_decode_tokens, num_prefill_tokens = (
                 split_decodes_and_prefills(
-                    m.replace(is_prefilling=no_prior_state),
+                    m.replace(is_prefilling=prefill_mask),
                     decode_threshold=1,
                     treat_short_extends_as_decodes=False,
                 )

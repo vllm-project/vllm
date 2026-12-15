@@ -99,7 +99,7 @@ class _Case:
         )  # fmt: skip
         return out
 
-    def stock(self, qsl, proj):
+    def reference(self, qsl, proj):
         from vllm.model_executor.layers.mamba.ops.causal_conv1d import (
             causal_conv1d_update,
         )
@@ -108,11 +108,11 @@ class _Case:
         )
         from vllm.third_party.flash_linear_attention.ops.kda import rms_norm_gated
 
-        qkv, beta, f_a, g_a = self.split(proj)
+        qkv, beta, f_a, g_a = self.split(proj.float())
         h, m = self.h, proj.shape[0]
         weight = self.conv_weight.permute(0, 2, 3, 1).reshape(3 * h * D, 4)
         qkv = causal_conv1d_update(
-            qkv.clone(),
+            qkv,
             self.stock_conv.transpose(-1, -2),
             weight.contiguous(),
             None,
@@ -121,14 +121,15 @@ class _Case:
             num_accepted_tokens=self.acc_prev,
             query_start_loc=qsl,
             max_query_len=self.t,
+            out=torch.empty_like(qkv),
         )
         query, key, value = (x.reshape(1, m, h, D) for x in qkv.split(h * D, -1))
-        core = torch.empty(1, m, h, D, device="cuda", dtype=torch.bfloat16)
+        core = torch.empty(1, m, h, D, device="cuda", dtype=torch.float32)
         fused_recurrent_kda(
             q=query,
             k=key,
             v=value,
-            g=F.linear(f_a, self.f_b.view(h * D, D)).view(1, m, h, D),
+            g=F.linear(f_a, self.f_b.float().view(h * D, D)).view(1, m, h, D),
             beta=beta.unsqueeze(0),
             initial_state=self.stock_state,
             use_qk_l2norm_in_kernel=True,
@@ -142,11 +143,11 @@ class _Case:
             compute_gate=True,
             lower_bound=LOWER_BOUND,
         )
-        gate = F.linear(g_a, self.g_b.view(h * D, D)).view(m, h, D)
-        norm = self.norm.bfloat16()
-        return rms_norm_gated(
-            core[0], gate, norm, None, activation="sigmoid", eps=EPS
-        ).view(m, h, D)
+        gate = F.linear(g_a, self.g_b.float().view(h * D, D)).view(m, h, D)
+        out = rms_norm_gated(
+            core[0], gate, self.norm, None, activation="sigmoid", eps=EPS
+        )
+        return out.view(m, h, D).bfloat16()
 
     def advance(self, q, acc):
         """A step with c + q > L flushes the committed records into the
@@ -185,7 +186,7 @@ def test_kda_replayssm_matches_per_token_state(t, heads, n):
     for _ in range(STEPS):
         q, acc, qsl, proj = case.draw()
         m = proj.shape[0]
-        expected = case.stock(qsl, proj)
+        expected = case.reference(qsl, proj)
         out = case.replayssm(qsl, proj)
         torch.testing.assert_close(out[:m], expected, atol=3e-2, rtol=1.6e-2)
         assert not out[m:].any()
@@ -282,9 +283,14 @@ def test_materialize_matches_fp64_replay(replay_layers):
     src = torch.randperm(n, generator=g, device="cuda").int() + 1
     ring, dst = src + n, src + 2 * n
     start = torch.randint(0, R, (n,), generator=g, device="cuda").int()
-    table = torch.stack((dst, src, ring), dim=1)
+    # Put the inactive request between active rows and move one live slot.
+    batch = torch.arange(n, **cuda).roll(2)
+    live_cols = torch.ones(n, **cuda)
+    live_cols[1] = 2
+    table = torch.stack((dst, src, ring, ring), dim=1)
+    table[1, 1:] = table[1, :3].clone()
     ctx = ReplaySSMModelContext.create(
-        [(layers, spec, table)], n, materialize_prefixes=True
+        [(layers, spec, table[batch])], n, materialize_prefixes=True
     )
     for layer in layers:
         trackers = layer.kv_cache[-1]
@@ -292,17 +298,18 @@ def test_materialize_matches_fp64_replay(replay_layers):
         trackers[src, 1] = torch.tensor(flush, **cuda).sub(1).clamp_min(0)
     query_lens = torch.ones(n, **cuda)
     query_lens[0] = spec.block_size
+    query_lens = query_lens[batch]
     computed = torch.full((n,), spec.block_size, **cuda)
     computed[-1] -= 1
     ctx.postprocess(
-        idx_mapping=None,
+        idx_mapping=batch,
         query_metadata=query_lens,
         query_metadata_is_cumulative=False,
         num_computed_tokens=computed,
         num_computed_is_post_step=True,
         num_accepted_tokens=torch.ones_like(query_lens),
         is_prefilling=query_lens > 1,
-        live_cols=torch.ones_like(query_lens),
+        live_cols=live_cols,
         num_reqs=n,
     )
 
@@ -487,3 +494,9 @@ def test_verify_rows_get_state_and_ring_block(enable_prefix_caching):
     expected = table.gather(1, state_col[:, None] + torch.arange(2))
     assert meta.num_spec_decodes == len(seq_lens)
     torch.testing.assert_close(meta.spec_state_indices_tensor, expected)
+
+    # A one-token chunk inside a prompt must update the checkpoint directly.
+    mid = create_common_attn_metadata(BatchSpec([12], [1]), block_size, device)
+    mid.block_table_tensor = table[:1]
+    mid.is_prefilling = torch.tensor([True])
+    assert builder.build(0, mid).num_prefills == 1

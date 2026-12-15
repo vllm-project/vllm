@@ -1339,7 +1339,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
                 qkv_spec = qkv_proj_states
                 g1_spec = g1
                 beta_spec = beta
-            else:
+            elif replayssm_spec_out is None:
                 qkv_spec = qkv_proj_states.index_select(0, spec_token_indx)
                 g1_spec = g1.index_select(1, spec_token_indx)
                 beta_spec = beta.index_select(1, spec_token_indx)

@@ -33,9 +33,6 @@ constexpr float LOG2E = 1.4426950408889634f;
 __device__ __forceinline__ float fexp(float x) {
   return ptx::ex2_approx(x * LOG2E);
 }
-__device__ __forceinline__ float bfr(float x) {
-  return __bfloat162float(__float2bfloat16_rn(x));
-}
 // x = hi + lo exactly, hi rounded to TF32 with the low 13 bits cleared; the
 // mma ignores the low 13 bits of lo.
 __device__ __forceinline__ void tf_split(float x, uint32_t& hi, uint32_t& lo) {
@@ -134,14 +131,20 @@ constexpr int pow2_at_least(int n) {
 // two k-steps. AS is padded so those loads do not bank-conflict.
 constexpr int AS = D + 32;
 
+template <bool Shared>
 __device__ __forceinline__ void proj_load(uint4 (&b)[4][4],
                                           const __nv_bfloat16* w, int g,
                                           int tq) {
 #pragma unroll
   for (int j = 0; j < 4; ++j)
 #pragma unroll
-    for (int kp = 0; kp < 4; ++kp)
-      b[j][kp] = ptx::ld_global_v4(w + (8 * j + g) * D + 32 * kp + 8 * tq);
+    for (int kp = 0; kp < 4; ++kp) {
+      const auto* src = w + (8 * j + g) * D + 32 * kp + 8 * tq;
+      if constexpr (Shared)
+        b[j][kp] = *reinterpret_cast<const uint4*>(src);
+      else
+        b[j][kp] = ptx::ld_global_v4(src);
+    }
 }
 
 // A rows g (and g + 8 when HI) of a [rows, AS] bf16 tile in shared memory; rows
@@ -172,18 +175,6 @@ __device__ __forceinline__ void proj_mma(float (&acc)[4][4],
   }
 }
 
-// The same fragments from a bf16 copy of the weights in shared memory.
-__device__ __forceinline__ void proj_lds(uint4 (&b)[4][4],
-                                         const __nv_bfloat16* w, int g,
-                                         int tq) {
-#pragma unroll
-  for (int j = 0; j < 4; ++j)
-#pragma unroll
-    for (int kp = 0; kp < 4; ++kp)
-      b[j][kp] = *reinterpret_cast<const uint4*>(w + (8 * j + g) * D + 32 * kp +
-                                                 8 * tq);
-}
-
 struct ProjArgs {
   const __nv_bfloat16* act[2];  // f_a, g_a: [M, D] views
   int64_t s0[2];
@@ -191,7 +182,6 @@ struct ProjArgs {
   float* out;                  // [2][M][H*D]: raw gate, output-gate logits
   const int32_t* qsl;          // rows at or past qsl[N] are not computed
   int M, HD, N;
-  int round_z;  // round the output-gate logits to bf16
 };
 
 // Grid (H, 2, Z), 4 warps: warp w computes channels 32w .. of head blockIdx.x
@@ -225,11 +215,10 @@ __global__ void __launch_bounds__(128)
   };
   load_tile(blockIdx.z * PR);
   uint4 b[4][4];
-  proj_load(
+  proj_load<false>(
       b, (pj ? p.wt[1] : p.wt[0]) + (static_cast<int64_t>(h) * D + 32 * w) * D,
       g, tq);
   const int nrows = min(p.M, nrows_q);
-  const bool rnd = pj == 0 || p.round_z;
   float* out = p.out + static_cast<int64_t>(pj) * p.M * p.HD + h * D + 32 * w;
   for (int rbase = blockIdx.z * PR;; rbase += gridDim.z * PR) {
     ptx::cp_async_wait<0>();
@@ -244,9 +233,7 @@ __global__ void __launch_bounds__(128)
         const int ra = rb + g, rc = ra + 8;
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
-          float v[4];
-#pragma unroll
-          for (int e = 0; e < 4; ++e) v[e] = rnd ? bfr(acc[j][e]) : acc[j][e];
+          const auto& v = acc[j];
           if (ra < nrows)
             *reinterpret_cast<float2*>(out + static_cast<int64_t>(ra) * p.HD +
                                        8 * j + 2 * tq) = {v[0], v[1]};
@@ -264,8 +251,6 @@ __global__ void __launch_bounds__(128)
 struct StepArgs {
   kda_replayssm::Args a;
   const float* gz;  // proj_kernel output (FZ false)
-  int rounded;      // bf16-round conv and recurrent outputs
-  int round_z;      // output-gate logits rounded to bf16 (all but split_gate)
 };
 
 // Conv history, the T new conv rows and the ring records.
@@ -310,8 +295,8 @@ struct Smem {
   alignas(16) float rec_u[QR][D + 4];
   alignas(16) __nv_bfloat16 fa[TA][AS];  // f_a rows (rows q .. zero)
   alignas(16) __nv_bfloat16 ga[TA][AS];  // g_a rows (rows q .. zero)
-  alignas(16) float g1s[T][D];  // raw gate bf16(f_a f_b^T) of this head
-  alignas(16) float zs[T][D];   // output-gate logits g_a g_b^T
+  alignas(16) float g1s[T][D];           // raw gate f_a f_b^T of this head
+  alignas(16) float zs[T][D];            // output-gate logits g_a g_b^T
   alignas(16) float ef[D];
   alignas(16) float nsq[2][T][4];  // per-warp partial squared norms of q, k
   alignas(16) float ssq[T][4];
@@ -455,8 +440,7 @@ __global__ void __launch_bounds__(NTHR, FZ ? 1 : 2)
       dtb = __uint_as_float(ptx::ld_global_u32(a.dt_bias + hh * D + d));
     a_log = __uint_as_float(ptx::ld_global_u32(a.A_log + hh));
   };
-  auto store_proj = [&](float (*dst)[D], const float (&acc)[4][4], int c0,
-                        bool rnd) {
+  auto store_proj = [&](float (*dst)[D], const float (&acc)[4][4], int c0) {
 #pragma unroll
     for (int j = 0; j < 4; ++j)
 #pragma unroll
@@ -464,8 +448,7 @@ __global__ void __launch_bounds__(NTHR, FZ ? 1 : 2)
         if (g + 8 * i < T)
           *reinterpret_cast<float2*>(
               &dst[g + 8 * i < T ? g + 8 * i : 0][c0 + 8 * j + 2 * tq]) = {
-              rnd ? bfr(acc[j][2 * i]) : acc[j][2 * i],
-              rnd ? bfr(acc[j][2 * i + 1]) : acc[j][2 * i + 1]};
+              acc[j][2 * i], acc[j][2 * i + 1]};
   };
 
   // Thread 0 initializes the barriers before its scalar loads (their fence
@@ -503,7 +486,7 @@ __global__ void __launch_bounds__(NTHR, FZ ? 1 : 2)
   uint4 pw[4][4];
   auto weights_from_smem = [&]() {
     ptx::mbarrier_wait_parity(sa(&s.wbar), 0);
-    proj_lds(pw, wts + D * D + 32 * (w & 3) * D, g, tq);
+    proj_load<true>(pw, wts + D * D + 32 * (w & 3) * D, g, tq);
   };
 
   {
@@ -542,7 +525,7 @@ __global__ void __launch_bounds__(NTHR, FZ ? 1 : 2)
               ((wc[0] * hf[t] + wc[1] * hf[t + 1]) + wc[2] * hf[t + 2]) +
               wc[3] * hf[t + 3];
           const float v = __fdividef(pre, 1.f + fexp(-pre));
-          y[t] = P.rounded ? bfr(v) : v;
+          y[t] = v;
         }
         __nv_bfloat16* cs = a.conv_state + slot * a.conv_state_stride[0] +
                             p * a.conv_state_stride[2] +
@@ -573,7 +556,7 @@ __global__ void __launch_bounds__(NTHR, FZ ? 1 : 2)
           float ga[4][4] = {};
           weights_from_smem();
           proj_mma<(TA > 8)>(ga, pw, &s.fa[0][0], TA, g, tq);
-          store_proj(s.g1s, ga, 32 * (w - 4), true);
+          store_proj(s.g1s, ga, 32 * (w - 4));
         } else {
           ptx::griddep_wait();
           for (int i = d; i < 2 * T * 32; i += D) {
@@ -650,10 +633,10 @@ __global__ void __launch_bounds__(NTHR, FZ ? 1 : 2)
                 &s.B.tok.y[M + i / (S::YS / 4)][4 * (i % (S::YS / 4))]) =
                 make_float4(0.f, 0.f, 0.f, 0.f);
         if (FZ) {
-          proj_lds(pw, wts + 32 * (w - 4) * D, g, tq);
+          proj_load<true>(pw, wts + 32 * (w - 4) * D, g, tq);
           float za[4][4] = {};
           proj_mma<(TA > 8)>(za, pw, &s.ga[0][0], TA, g, tq);
-          store_proj(s.zs, za, 32 * (w - 4), P.round_z);
+          store_proj(s.zs, za, 32 * (w - 4));
         }
       }
       ptx::cp_async_wait<0>();  // the records' u
@@ -807,7 +790,7 @@ __global__ void __launch_bounds__(NTHR, FZ ? 1 : 2)
 #pragma unroll
           for (int i = 0; i <= t; ++i) ov += u_[i] * s.B.tok.cs[i][2 * t + 1];
           ov *= a.scale;
-          o[t] = P.rounded ? bfr(ov) : ov;
+          o[t] = ov;
         }
 #pragma unroll
         for (int t = 0; t < T; ++t)
@@ -891,12 +874,6 @@ void kernel_run(const Args& x, const Ctx& ctx) {
     return;
   }
   const int M = static_cast<int>(d.M), HD = static_cast<int>(d.H * d.D);
-  // Match the bf16 rounding of vLLM's backend for the shape: KdaSplit at TP4,
-  // T = 6 for M <= 16 (split) and M in 32..64 (split_gate), else FlashInfer or
-  // Triton.
-  const bool ks_route = d.H == 16 && d.T == 6;
-  const bool split = ks_route && M <= 16;
-  const bool split_gate = ks_route && M >= 32 && M <= 64;
   // up to one CTA per SM the fused weights come by bulk copy
   const bool fz = d.N * d.H <= ctx.num_sms;
   float* gz = static_cast<float*>(ctx.scratch);
@@ -908,13 +885,12 @@ void kernel_run(const Args& x, const Ctx& ctx) {
     p.out = gz;
     p.qsl = x.query_start_loc;
     p.M = M, p.HD = HD, p.N = static_cast<int>(d.N);
-    p.round_z = !split_gate;
     // about four CTAs per SM, each over one or more tiles
     const int64_t z = std::min<int64_t>(
         (M + PR - 1) / PR, std::max<int64_t>(1, 2 * ctx.num_sms / d.H));
     proj_kernel<<<dim3(d.H, 2, z), 128, 0, ctx.stream>>>(p);
   }
-  const StepArgs sa_{x, gz, !(split || split_gate), !split_gate};
+  const StepArgs sa_{x, gz};
   (d.T == 6 ? (fz ? launch_step<6, true> : launch_step<6, false>)
             : (fz ? launch_step<9, true> : launch_step<9, false>))(sa_, ctx);
 }

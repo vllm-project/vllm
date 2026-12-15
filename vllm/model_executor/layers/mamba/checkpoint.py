@@ -157,7 +157,7 @@ class MambaPrefillCheckpointExporter:
             token_indices
             if token_indices is not None
             else cu_seqlens.new_empty(0, dtype=torch.int64),
-            trackers if trackers is not None else conv_state,
+            trackers,
             raw_qkv.stride(0),
             raw_qkv.stride(1),
             conv_state.stride(0),
@@ -173,7 +173,6 @@ class MambaPrefillCheckpointExporter:
             NULL_BLOCK_ID,
             has_recurrent,
             recurrent_rows is not None,
-            trackers is not None,
             int(token_indices is not None),
             block_size,
         )
@@ -213,7 +212,6 @@ def store_cache_checkpoints_kernel(
     NULL_STATE_IDX: tl.constexpr,
     HAS_RECURRENT: tl.constexpr,
     HAS_RECURRENT_ROWS: tl.constexpr,
-    HAS_TRACKERS: tl.constexpr,
     has_token_map,
     BLOCK_SIZE: tl.constexpr,
 ):
@@ -224,7 +222,7 @@ def store_cache_checkpoints_kernel(
         checkpoint_offsets_ptr + seq_idx * checkpoint_offset_stride
     )
     valid_checkpoint = (state_idx != NULL_STATE_IDX) & (checkpoint_offset > 0)
-    if HAS_TRACKERS and tl.program_id(1) == 0:
+    if trackers_ptr is not None and tl.program_id(1) == 0:
         # Detached checkpoints are canonical, so clear any recycled slot's ring tracker.
         tracker_row = trackers_ptr + state_idx * tracker_stride_0
         tl.store(tracker_row, 0, mask=valid_checkpoint)

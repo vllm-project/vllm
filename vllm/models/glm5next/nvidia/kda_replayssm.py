@@ -23,7 +23,12 @@ from vllm.v1.attention.backends.gdn_attn import (
     GDNAttentionMetadataBuilder,
 )
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
-from vllm.v1.worker.replayssm_utils import _store_trackers, _tracker_row
+from vllm.v1.worker.replayssm_utils import (
+    _cuda_i64_ptrs,
+    _cuda_i64_slot_strides,
+    _store_trackers,
+    _tracker_row,
+)
 
 RING_LEN = 32
 WINDOW = 16
@@ -308,18 +313,15 @@ def _materialize_kernel(
 
 class KDAMaterializer:
     def __init__(self, grouped):
-        rows = [
-            (*m.kv_cache[1:5], table) for mixers, _, table in grouped for m in mixers
+        tensors = [
+            tensor
+            for mixers, _, table in grouped
+            for mixer in mixers
+            for tensor in (*mixer.kv_cache[1:5], table)
         ]
-        self.ptrs, self.strides = (
-            torch.tensor(
-                [[f(t) for t in row] for row in rows],
-                dtype=torch.int64,
-                device=rows[0][0].device,
-            )
-            for f in (torch.Tensor.data_ptr, lambda t: t.stride(0))
-        )
-        self.num_heads, self.head_dim = rows[0][0].shape[1:3]
+        self.ptrs = _cuda_i64_ptrs(tensors)
+        self.strides = _cuda_i64_slot_strides(tensors)
+        self.num_heads, self.head_dim = tensors[0].shape[1:3]
 
     def fold_before_copy(self, ctx, idx_mapping, src_cols, dst_cols, num_reqs):
         # The destination checkpoint can overwrite the source rings.
