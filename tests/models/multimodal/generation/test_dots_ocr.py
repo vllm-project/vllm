@@ -65,7 +65,6 @@ def test_dots_ocr_vision_without_host_sync(dist_init):
 def test_dots_ocr_tensor_parallel_without_host_sync(vllm_runner, monkeypatch):
     """OCR must survive strict sync checks and preserve results across TP sizes."""
     monkeypatch.setenv("VLLM_GPU_SYNC_CHECK", "error")
-    monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
     images = []
     texts = ["HELLO 1234", "TOTAL 56"]
     font = ImageFont.load_default(size=40)
@@ -82,6 +81,7 @@ def test_dots_ocr_tensor_parallel_without_host_sync(vllm_runner, monkeypatch):
     for tp_size in (1, 2):
         with vllm_runner(
             "rednote-hilab/dots.ocr",
+            trust_remote_code=True,
             tensor_parallel_size=tp_size,
             distributed_executor_backend="mp",
             dtype="bfloat16",

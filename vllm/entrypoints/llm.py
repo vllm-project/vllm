@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import warnings
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, overload
@@ -33,17 +34,17 @@ from vllm.entrypoints.common.startup import log_non_default_args
 from vllm.entrypoints.generate.beam_search.offline import BeamSearchOfflineMixin
 from vllm.entrypoints.pooling.offline import PoolingOfflineMixin
 from vllm.entrypoints.rl.offline import RLOfflineMixin
+from vllm.exceptions import VLLMValidationError
 from vllm.inputs import PromptType
 from vllm.logger import configure_logging_if_needed, init_logger
 from vllm.lora.request import LoRARequest
 from vllm.model_executor.layers.quantization import QuantizationMethods
 from vllm.outputs import PoolingRequestOutput, RequestOutput
 from vllm.platforms import current_platform
-from vllm.renderers import ChatParams
 from vllm.renderers.chat_utils import (
     ChatCompletionMessageParam,
+    ChatTemplateConfig,
     ChatTemplateContentFormatOption,
-    load_chat_template,
 )
 from vllm.sampling_params import SamplingParams
 from vllm.tokenizers import TokenizerLike
@@ -102,7 +103,13 @@ class LLM(
             a tag name, or a commit id.
         tokenizer_revision: The specific tokenizer version to use. It can be a
             branch name, a tag name, or a commit id.
-        chat_template: The chat template to apply.
+        chat_template: Deprecated. Use `chat_template_config` instead.
+        chat_template_config: Default settings for rendering chat, including the
+            template, message content format, and template kwargs. The template
+            can be inline Jinja, a file path (`str` or `Path`), or a built-in
+            template name. A template set in this config takes precedence over
+            `chat_template`, which serves as a fallback when the config leaves
+            the template unset.
         seed: The seed to initialize the random number generator for sampling.
         gpu_memory_utilization: The ratio (between 0 and 1) of GPU memory to
             reserve for the model weights, activations, and KV cache. Higher
@@ -125,7 +132,7 @@ class LLM(
         enable_extensible_kv_cache: Reserve the KV cache address range with
             device virtual memory and commit physical pages after warmup, so
             the cache is sized from the memory actually free after CUDA graph
-            capture. Defaults to on for CUDA and ROCm.
+            capture. Defaults to on for CUDA and ROCm (off on XPU).
         cpu_offload_gb: The size (GiB) of CPU memory to use for offloading
             the model weights. This virtually increases the GPU memory space
             you can use to hold the model weights, at the cost of CPU-GPU data
@@ -201,6 +208,7 @@ class LLM(
         revision: str | None = None,
         tokenizer_revision: str | None = None,
         chat_template: Path | str | None = None,
+        chat_template_config: ChatTemplateConfig | None = None,
         seed: int = 0,
         gpu_memory_utilization: float | None = None,
         cpu_offload_gb: float = 0,
@@ -257,9 +265,10 @@ class LLM(
                     raw_config_dict,
                     e,
                 )
-                # Consider re-raising a more specific vLLM error or ValueError
-                # to provide better context to the user.
-                raise ValueError(f"Invalid 'kv_transfer_config' provided: {e}") from e
+                raise VLLMValidationError(
+                    f"Invalid 'kv_transfer_config' provided: {e}",
+                    parameter="kv_transfer_config",
+                ) from e
 
         if hf_overrides is None:
             hf_overrides = {}
@@ -295,12 +304,20 @@ class LLM(
             and not _distributed_executor_backend == "external_launcher"
             and not current_platform.is_tpu()
         ):
-            raise ValueError(
+            raise VLLMValidationError(
                 f"LLM(data_parallel_size={_dp_size}) is not supported for single-"
                 "process usage and may hang. Please use "
                 "the explicit multi-process data-parallel example at "
-                "'examples/features/data_parallel/data_parallel_offline.py'."
+                "'examples/features/data_parallel/data_parallel_offline.py'.",
+                parameter="data_parallel_size",
+                value=_dp_size,
             )
+
+        # The synchronous offline renderer never uses the renderer thread pool,
+        # so keep it at one worker unless the caller asks for more.
+        # `from_engine_args()` forwards an explicit `None`, so check the value.
+        if kwargs.get("renderer_num_workers") is None:
+            kwargs["renderer_num_workers"] = 1
 
         engine_args = EngineArgs(
             model=model,
@@ -363,16 +380,38 @@ class LLM(
 
         self.runner_type = self.model_config.runner_type
         self.renderer = self.llm_engine.renderer
-        self.chat_template = load_chat_template(chat_template)
         self.input_processor = self.llm_engine.input_processor
 
-        self.renderer.warmup(ChatParams(chat_template=self.chat_template))
+        if chat_template is not None:
+            warning = (
+                "LLM(chat_template=...) is deprecated. "
+                "Use LLM(chat_template_config=ChatTemplateConfig(...)) instead."
+            )
+            if (
+                chat_template_config is not None
+                and chat_template_config.chat_template is not None
+            ):
+                warning += (
+                    " chat_template_config.chat_template overrides chat_template."
+                )
+            warnings.warn(warning, DeprecationWarning, stacklevel=2)
+
+        chat_template_config = ChatTemplateConfig.resolve_offline_chat_template_config(
+            chat_template_config, legacy_chat_template=chat_template
+        )
+        self.renderer.set_chat_template_config(chat_template_config)
+        self.renderer.warmup()
 
         # The renderer thread pool is only consumed by the async renderer
         # path; the synchronous `LLM` entrypoint runs multimodal
         # preprocessing serially. Warn so the setting is not a silent
         # no-op. See vllm-project/vllm#42901.
-        if self.model_config.renderer_num_workers > 1 and self.runner_type != "pooling":
+        renderer_num_workers = self.model_config.renderer_num_workers
+        if (
+            renderer_num_workers is not None
+            and renderer_num_workers > 1
+            and self.runner_type != "pooling"
+        ):
             logger.warning_once(
                 "`renderer_num_workers=%d` was set, but the offline `LLM` "
                 "entrypoint uses the synchronous renderer path and runs "
@@ -380,7 +419,7 @@ class LLM(
                 "renderer thread pool is only consumed by the async "
                 "renderer path used by `vllm serve` / `AsyncLLM`, so this "
                 "setting has no effect here.",
-                self.model_config.renderer_num_workers,
+                renderer_num_workers,
             )
 
         PoolingOfflineMixin.__init__(self)
@@ -470,7 +509,7 @@ class LLM(
         """
         runner_type = self.model_config.runner_type
         if runner_type != "generate":
-            raise ValueError(
+            raise RuntimeError(
                 "LLM.generate() is only supported for generative models. "
                 "Try passing `--runner generate` to use the model as a "
                 "generative model."
@@ -525,7 +564,7 @@ class LLM(
         """
         runner_type = self.model_config.runner_type
         if runner_type != "generate":
-            raise ValueError("LLM.enqueue() is only supported for generative models.")
+            raise RuntimeError("LLM.enqueue() is only supported for generative models.")
 
         if sampling_params is None:
             sampling_params = self.get_default_sampling_params()
@@ -671,7 +710,7 @@ class LLM(
                 When it is a list, the list must have the same length as the
                 prompts and it is paired one by one with the prompt.
             chat_template: The template to use for structuring the chat.
-                If not provided, the model's default chat template will be used.
+                Defaults to the configured template, then the model's template.
             chat_template_content_format: The format to render message content.
 
                 - "string" will render the content as a string.
@@ -699,7 +738,7 @@ class LLM(
         model_config = self.model_config
         runner_type = model_config.runner_type
         if runner_type != "generate":
-            raise ValueError(
+            raise RuntimeError(
                 "LLM.chat() is only supported for generative models. "
                 "Try passing `--runner generate` to use the model as a "
                 "generative model."
@@ -782,7 +821,7 @@ class LLM(
         model_config = self.model_config
         runner_type = model_config.runner_type
         if runner_type != "generate":
-            raise ValueError(
+            raise RuntimeError(
                 "LLM.enqueue_chat() is only supported for generative models. "
                 "Try passing `--runner generate` to use the model as a "
                 "generative model."
@@ -845,6 +884,10 @@ class LLM(
         return self.llm_engine.reset_prefix_cache(
             reset_running_requests, reset_connector
         )
+
+    def reset_encoder_cache(self) -> None:
+        """Drop cached encoder outputs, e.g. after a weight update."""
+        self.llm_engine.reset_encoder_cache()
 
     def sleep(
         self, level: int = 1, mode: PauseMode = "abort", reset_connector: bool = True

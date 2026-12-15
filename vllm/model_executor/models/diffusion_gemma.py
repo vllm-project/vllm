@@ -18,29 +18,38 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Sequence
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 import torch
-import torch._dynamo
 from torch import nn
-from torch.nn import functional as F
 from transformers import AutoModel, DiffusionGemmaConfig
 
-from vllm.config import VllmConfig
-from vllm.config.compilation import CUDAGraphMode
+from vllm import envs, ir
+from vllm.config import VllmConfig, get_cached_compilation_config
+from vllm.config.compilation import CompilationMode, CUDAGraphMode
 from vllm.distributed.parallel_state import get_tp_group
 from vllm.logger import init_logger
+from vllm.model_executor.layers.activation import GeluAndMul
 from vllm.model_executor.layers.fusion.mm_input_norm import build_mm_input_norm
 from vllm.model_executor.layers.layernorm import RMSNorm
+from vllm.model_executor.layers.linear import (
+    MergedColumnParallelLinear,
+    ReplicatedLinear,
+)
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
 )
+from vllm.model_executor.models.config import DiffusionGemmaDiffusionOptions
 from vllm.model_executor.models.diffusion_gemma_sampler import (
     sample_row_stats,
     sample_row_stats_reference,
+    sample_step,
+    sample_step_reference,
+    softcap_logits,
+    stability_rows,
     stash_converged_logprobs,
 )
 from vllm.model_executor.models.gemma4 import Gemma4Model
@@ -62,6 +71,7 @@ from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.platforms import current_platform
 from vllm.sampling_params import MAX_LOGPROB_TOKEN_IDS
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
+from vllm.utils.mem_utils import device_memory_info
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.outputs import LogprobsTensors
 from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p
@@ -69,7 +79,11 @@ from vllm.v1.worker.gpu.attn_utils import build_attn_metadata
 from vllm.v1.worker.gpu.buffer_utils import UvaBackedTensor
 from vllm.v1.worker.gpu.input_batch import InputBatch
 from vllm.v1.worker.gpu.model_states.interface import ModelState
-from vllm.v1.worker.gpu.sample.logprob import compute_topk_scores
+from vllm.v1.worker.gpu.sample.logprob import (
+    compute_topk_scores,
+    concat_logprob_stashes,
+    masked_stash_write,
+)
 from vllm.v1.worker.gpu.sample.output import SamplerOutput
 from vllm.v1.worker.gpu.sample.penalties import use_penalty
 from vllm.v1.worker.gpu.states import RequestState
@@ -90,25 +104,72 @@ class DiffusionGemmaSelfConditioning(nn.Module):
     """
 
     def __init__(
-        self, hidden_size: int, self_conditioning_size: int, eps: float = 1e-6
+        self,
+        hidden_size: int,
+        self_conditioning_size: int,
+        eps: float = 1e-6,
+        quant_config: QuantizationConfig | None = None,
+        prefix: str = "",
     ):
         super().__init__()
         self.pre_norm = RMSNorm(hidden_size, eps=eps)
         self.post_norm = RMSNorm(hidden_size, eps=eps, has_weight=False)
-        self.gate_proj = nn.Linear(hidden_size, self_conditioning_size, bias=False)
-        self.up_proj = nn.Linear(hidden_size, self_conditioning_size, bias=False)
-        self.down_proj = nn.Linear(self_conditioning_size, hidden_size, bias=False)
+        self.gate_up_proj = MergedColumnParallelLinear(
+            input_size=hidden_size,
+            output_sizes=[self_conditioning_size] * 2,
+            bias=False,
+            quant_config=quant_config,
+            prefix=maybe_prefix(prefix, "gate_up_proj"),
+            return_bias=False,
+            disable_tp=True,
+        )
+        self.act_fn = GeluAndMul(approximate="tanh")
+        self.down_proj = ReplicatedLinear(
+            input_size=self_conditioning_size,
+            output_size=hidden_size,
+            bias=False,
+            quant_config=quant_config,
+            prefix=maybe_prefix(prefix, "down_proj"),
+            return_bias=False,
+        )
+        compilation_config = get_cached_compilation_config()
+        self._run: Callable[[torch.Tensor, torch.Tensor], torch.Tensor]
+        if (
+            compilation_config.mode != CompilationMode.NONE
+            and compilation_config.backend != "eager"
+            and not envs.VLLM_BATCH_INVARIANT
+        ):
+            self._run = torch.compile(
+                self._forward_impl,
+                dynamic=True,
+                backend=current_platform.simple_compile_backend,
+            )
+        else:
+            self._run = self._forward_impl
+
+    def _forward_impl(
+        self,
+        inputs_embeds: torch.Tensor,
+        soft_embeds: torch.Tensor,
+    ) -> torch.Tensor:
+        # Unwrap vLLM IR ops so Inductor can trace and fuse pre_norm / post_norm
+        # here (self-conditioning runs in prepare_inputs outside VllmBackend).
+        with ir.enable_torch_wrap(False):
+            if soft_embeds.dtype != inputs_embeds.dtype:
+                soft_embeds = soft_embeds.to(inputs_embeds.dtype)
+            x = self.pre_norm(soft_embeds)
+            x = self.act_fn(self.gate_up_proj(x))
+            sc_signal = self.down_proj(x)
+            return self.post_norm(inputs_embeds + sc_signal)
 
     def forward(
         self,
         inputs_embeds: torch.Tensor,
         soft_embeds: torch.Tensor,
     ) -> torch.Tensor:
-        x = self.pre_norm(soft_embeds)
-        sc_signal = self.down_proj(
-            F.gelu(self.gate_proj(x), approximate="tanh") * self.up_proj(x)
-        )
-        return self.post_norm(inputs_embeds + sc_signal)
+        if inputs_embeds.numel() == 0:
+            return inputs_embeds.clone()
+        return self._run(inputs_embeds, soft_embeds)
 
 
 # ---------------------------------------------------------------------------
@@ -124,15 +185,6 @@ class DiffusionGemmaProcessingInfo(Gemma4ProcessingInfo):
 
     def has_audio(self) -> bool:
         return False
-
-
-@torch.compile(dynamic=True, backend=current_platform.simple_compile_backend)
-def _softcap_logits(logits: torch.Tensor, cap: float) -> torch.Tensor:
-    # fp32 before tanh for numerical stability (matches HF DiffusionGemma).
-    # Compiling fuses the cast/div/tanh/mul into one elementwise kernel over
-    # the [num_tokens, vocab] logits instead of four separate passes.
-    logits = logits.float()
-    return torch.tanh(logits / cap) * cap
 
 
 @MULTIMODAL_REGISTRY.register_processor(
@@ -158,6 +210,8 @@ class DiffusionGemmaForConditionalGeneration(
     set by DiffusionGemmaModelState.prepare_inputs().
     """
 
+    supports_mm_device_do_normalize = True
+
     hf_to_vllm_mapper = WeightsMapper(
         orig_to_new_prefix={
             "model.decoder.self_conditioning.": "self_conditioning.",
@@ -165,6 +219,10 @@ class DiffusionGemmaForConditionalGeneration(
             "model.encoder.language_model.": "model.",
             "model.encoder.vision_tower.": "vision_tower.",
             "model.encoder.embed_vision.": "embed_vision.",
+        },
+        orig_to_new_stacked={
+            "self_conditioning.gate_proj.": ("self_conditioning.gate_up_proj.", 0),
+            "self_conditioning.up_proj.": ("self_conditioning.gate_up_proj.", 1),
         },
     )
 
@@ -241,6 +299,7 @@ class DiffusionGemmaForConditionalGeneration(
         self.model = Gemma4Model(
             vllm_config=vllm_config,
             prefix=maybe_prefix(prefix, "model"),
+            full_attention_mm_prefix=True,
         )
 
         self.lm_head = ParallelLMHead(
@@ -272,7 +331,16 @@ class DiffusionGemmaForConditionalGeneration(
             hidden_size=text_config.hidden_size,
             self_conditioning_size=sc_size,
             eps=getattr(text_config, "rms_norm_eps", 1e-6),
+            prefix=maybe_prefix(prefix, "self_conditioning"),
         )
+
+        # Only CUDA and ROCm launch these kernels; elsewhere the sampler runs
+        # the PyTorch references.
+        if current_platform.is_cuda_alike():
+            if self.final_logit_softcapping is not None:
+                softcap_logits.register_warmup()
+            sample_row_stats.register_warmup()
+            sample_step.register_warmup()
 
     # ------------------------------------------------------------------ #
     # Multimodal: reuse Gemma4's image parsing, processing & embedding
@@ -343,12 +411,14 @@ class DiffusionGemmaForConditionalGeneration(
             logits = torch.nn.functional.linear(
                 hidden_states, self.lm_head.weight[allowed]
             ).float()
-            if self.final_logit_softcapping is not None:
-                logits = _softcap_logits(logits, self.final_logit_softcapping)
-            return logits
-        logits = self.logits_processor(self.lm_head, hidden_states)
+        else:
+            logits = self.logits_processor(self.lm_head, hidden_states)
         if logits is not None and self.final_logit_softcapping is not None:
-            logits = _softcap_logits(logits, self.final_logit_softcapping)
+            cap = self.final_logit_softcapping
+            if logits.is_cuda:
+                logits = softcap_logits(logits, cap)
+            else:
+                logits = torch.tanh(logits.float() / cap) * cap
         return logits
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
@@ -367,7 +437,6 @@ class DiffusionGemmaForConditionalGeneration(
         raise ValueError(f"Unsupported modality: {modality}")
 
 
-@torch.compile(dynamic=True, backend=current_platform.simple_compile_backend)
 def _compute_num_rejected(
     num_logits: torch.Tensor,
     num_sampled: torch.Tensor,
@@ -377,55 +446,6 @@ def _compute_num_rejected(
     num_rejected = num_logits - num_sampled
     is_denoise = (num_logits > 0) & (num_sampled == 0)
     return torch.where(is_denoise, query_lens, num_rejected)
-
-
-def _concat_logprob_stashes(
-    parts: list[LogprobsTensors], cu_num_generated_tokens: list[int]
-) -> LogprobsTensors:
-    """Join the logprobs stashed for the requests committing this step.
-
-    Each stash is as wide as the widest logprobs request in the batch at the
-    step that request converged, so stashes from different steps can differ
-    in width. Pad the narrow ones the way compute_topk_scores pads a mixed
-    batch: token id 0 at -inf, which the output processor never reports.
-    """
-    width = max(p.logprob_token_ids.shape[1] for p in parts)
-
-    def pad(t: torch.Tensor, value: float) -> torch.Tensor:
-        return F.pad(t, (0, width - t.shape[1]), value=value)
-
-    return LogprobsTensors(
-        logprob_token_ids=torch.cat([pad(p.logprob_token_ids, 0) for p in parts]),
-        logprobs=torch.cat([pad(p.logprobs, float("-inf")) for p in parts]),
-        selected_token_ranks=torch.cat([p.selected_token_ranks for p in parts]),
-        cu_num_generated_tokens=cu_num_generated_tokens,
-    )
-
-
-def _masked_stash_write(
-    stash: LogprobsTensors,
-    slots: torch.Tensor,
-    keep: torch.Tensor,
-    new: LogprobsTensors,
-) -> None:
-    """Write `new` ([n * W] rows) into the per-slot stash where `keep`.
-
-    The PyTorch counterpart of `stash_converged_logprobs`,
-    for constrained reads and non-CUDA runs.
-    """
-    n = slots.shape[0]
-    pad = stash.logprobs.shape[-1] - new.logprobs.shape[1]
-    ids = F.pad(new.logprob_token_ids.to(torch.int64), (0, pad))
-    lps = F.pad(new.logprobs, (0, pad), value=float("-inf"))
-    ranks = new.selected_token_ranks.to(torch.int64).view(n, -1)
-    W = ranks.shape[1]
-    for buf, rows in (
-        (stash.logprob_token_ids, ids.view(n, W, -1)),
-        (stash.logprobs, lps.view(n, W, -1)),
-        (stash.selected_token_ranks, ranks),
-    ):
-        mask = keep.view(n, *[1] * (rows.dim() - 1))
-        buf[slots, :W] = torch.where(mask, rows, buf[slots, :W])
 
 
 _MASKED_LOGIT = -1e20
@@ -461,7 +481,6 @@ def _mask_rows_to_allowed(
     return logits if out is None else out
 
 
-@torch.compile(dynamic=True, backend=current_platform.simple_compile_backend)
 def _denoise_temperature(
     step_tensor: torch.Tensor,
     slots: torch.Tensor,
@@ -475,200 +494,119 @@ def _denoise_temperature(
     return t_min + (t_max - t_min) * (remaining / max_denoising_steps)
 
 
-# Tiles specialize the graph on batch size 1, on a tile as wide as the canvas,
-# on compute_sc and on sizes that coincide with the state buffers. That set
-# is small but passes Dynamo's default of 8, after which every step would run
-# eager: about twice as slow for a self-conditioned step.
-@torch._dynamo.config.patch(recompile_limit=64)
-@torch.compile(dynamic=True, backend=current_platform.simple_compile_backend)
-def _compiled_sample_step(
-    # Per-position statistics of the temperature-scaled logits, from
-    # sample_row_stats: [num_decode, CL] each, and the softmax
-    # [num_decode, CL, vocab] in the embedding dtype when compute_sc.
-    new_tokens: torch.Tensor,
-    argmax_tokens: torch.Tensor,
-    token_entropy: torch.Tensor,
+def _store_self_conditioning(
+    sc_embeds: torch.Tensor,
+    decode_slots: torch.Tensor,
+    keep: torch.Tensor,
     probs: torch.Tensor | None,
-    # Request mapping
-    decode_slots: torch.Tensor,  # [num_decode] int64 → slot indices
-    decode_idx: torch.Tensor,  # [num_decode] int64 → position in num_reqs
-    all_slots: torch.Tensor,  # [num_reqs] int64 → all slot indices
-    valid_canvas_len: torch.Tensor,  # [num_decode] int64 → real canvas length (<=CL)
-    # State tensors (modified in-place)
-    canvas: torch.Tensor,  # [max_num_reqs, CL]
-    argmax_canvas: torch.Tensor,  # [max_num_reqs, CL]
-    step_tensor: torch.Tensor,  # [max_num_reqs]
-    is_encoder_phase: torch.Tensor,  # [max_num_reqs]
-    confident_tensor: torch.Tensor,  # [max_num_reqs]
-    sc_embeds: torch.Tensor,  # [max_num_reqs, CL, hidden]
-    embed_weight: torch.Tensor,  # [vocab, hidden]
+    pin_mask: torch.Tensor,
+    embed_weight: torch.Tensor,
     normalizer: torch.Tensor,
-    history: torch.Tensor,  # [max_num_reqs, ST, CL]
-    history_len_tensor: torch.Tensor,  # [max_num_reqs]
-    max_steps_tensor: torch.Tensor,  # [max_num_reqs] int32, per-slot step cap
-    pin_mask: torch.Tensor,  # [max_num_reqs, CL] bool, positions held at the seed
-    seed_canvas: torch.Tensor,  # [max_num_reqs, CL]
-    read_only: torch.Tensor,  # [max_num_reqs] bool, emit without a commit forward
-    # Output tensors (modified in-place)
-    sampled: torch.Tensor,  # [num_reqs, CL]
-    num_sampled: torch.Tensor,  # [num_reqs]
-    draft_tokens: torch.Tensor,  # [max_num_reqs, >=CL]
-    # Scalar config
-    confidence_threshold: float,
-    vocab_size: int,
-    CL: int,
-    ST: int,
-    # Sampler config
-    entropy_bound: float,
-    # Tensor-parallel vocab sharding for the self-conditioning matmul.
-    # ``embed_weight`` is vocab-sharded ([vocab/tp, hidden]) while ``probs``
-    # spans the full vocab; [sc_vocab_start, sc_vocab_end) is this rank's slice.
     sc_vocab_start: int,
     sc_vocab_end: int,
     tp_size: int,
     tp_group_name: str,
-    compute_sc: bool = True,
 ) -> None:
-    """Compiled decode step: confidence → accept/renoise → convergence, as
-    vectorized PyTorch ops over [num_decode, CL] tensors. The per-position
-    statistics (argmax, Gumbel-max sample, entropy, softmax) come from one
-    pass over the logits in `sample_row_stats`."""
-    num_decode = decode_slots.shape[0]
-    device = decode_slots.device
+    """Store `probs @ embed_weight * normalizer`, the soft embed the next
+    step's self-conditioning MLP consumes, for the `keep` requests and zero
+    it for the rest. `sc_embeds` and `pin_mask` are viewed at the tile's
+    width.
 
-    # ---- Phase 3: Confidence ----
-    # A canvas truncated near max_model_len is zero-padded up to CL by the
-    # caller; those padded rows are uniform (max entropy, argmax 0), so they
-    # never trigger early convergence and are stable, and only the real
-    # ``valid_canvas_len`` tokens are committed (num_sampled below).
-    mean_entropy = token_entropy.mean(dim=-1)  # [num_decode]
-    confident_tensor[decode_slots] = mean_entropy < confidence_threshold
-
-    # ---- Phase 4: Entropy-bound acceptance mask ----
-    sorted_ent, sorted_idx = torch.sort(token_entropy, dim=-1)
-    cumsum_ent = torch.cumsum(sorted_ent, dim=-1)
-    cummax_ent = torch.cummax(sorted_ent, dim=-1).values
-    sorted_mask = (cumsum_ent - cummax_ent) <= entropy_bound
-    eb_mask = torch.zeros_like(sorted_mask)
-    eb_mask.scatter_(1, sorted_idx, sorted_mask)
-
-    # ---- Phase 5: Post-sample ----
-    is_commit = is_encoder_phase[decode_slots]  # [num_decode]
-    is_denoise = ~is_commit
-    cur_step = step_tensor[decode_slots].float()
-
-    # Step update: +1 for denoise, reset to 0 for commit
-    new_step_val = torch.where(
-        is_denoise,
-        (cur_step + 1).to(step_tensor.dtype),
-        step_tensor.new_zeros(num_decode),
+    Storing the [.., hidden] soft embed instead of the full [.., vocab] probs
+    avoids a giant persistent buffer. `probs` is None when every request in
+    the tile ends after this step, so the soft embed would never be read and
+    the matmul, a full pass over the vocabulary matrix, is skipped.
+    """
+    if probs is None:
+        sc_embeds.index_fill_(0, decode_slots, 0)
+        return
+    # Under tensor parallelism the embedding is vocab-sharded ([vocab/tp,
+    # hidden]) while probs spans the full vocab, so each rank multiplies its
+    # local vocab slice [sc_vocab_start, sc_vocab_end) and the partials are
+    # summed across ranks.
+    local_probs = probs[..., sc_vocab_start:sc_vocab_end].to(embed_weight.dtype)
+    soft_embeds = torch.matmul(
+        local_probs, embed_weight[: sc_vocab_end - sc_vocab_start]
     )
-    step_tensor[decode_slots] = new_step_val
+    if tp_size > 1:
+        soft_embeds = torch.ops.vllm.all_reduce(soft_embeds, group_name=tp_group_name)
+    # A pinned position holds its seed token as input. Zero its soft embed
+    # too, or the model's own prediction there reaches the next step through
+    # self-conditioning.
+    keep = keep[:, None, None] & ~pin_mask[decode_slots, :, None]
+    sc_embeds[decode_slots] = (soft_embeds * normalizer * keep).to(sc_embeds.dtype)
 
-    # Random tokens for renoise / canvas reinit
-    # Renoise draws from the whole vocabulary even for a constrained read.
-    # The model was trained on random-vocabulary noise. Noise drawn from the
-    # allowed set looks like garbled text, and later steps denoise it into
-    # more garbled text.
-    random_tokens = torch.randint(
-        0, vocab_size, (num_decode, CL), device=device, dtype=canvas.dtype
-    )
 
-    # Compute denoise canvas (accept/renoise). Pinned positions keep the seed.
-    denoise_canvas = torch.where(eb_mask, new_tokens, random_tokens)
-    denoise_canvas = torch.where(
-        pin_mask[decode_slots], seed_canvas[decode_slots], denoise_canvas
-    )
+def _apply_self_conditioning(
+    sc_module: DiffusionGemmaSelfConditioning,
+    decode_slots_np: np.ndarray,
+    decode_idx_np: np.ndarray,
+    query_start_loc_np: np.ndarray,
+    inputs_embeds: torch.Tensor,
+    sc_embeds: torch.Tensor,
+) -> None:
+    """Apply self-conditioning MLP to every decode request's canvas span.
 
-    # Canvas: commit → random reinit, denoise → accept/renoise result
-    canvas[decode_slots] = torch.where(
-        is_commit.unsqueeze(1), random_tokens, denoise_canvas
-    )
-
-    # History: write argmax_tokens for denoise requests at circular position
-    hist_len = history_len_tensor[decode_slots]
-    write_pos = hist_len % ST
-    for i in range(ST):
-        write_here = ((write_pos == i) & is_denoise).unsqueeze(1)
-        history[decode_slots, i] = torch.where(
-            write_here, argmax_tokens, history[decode_slots, i]
+    Uses CPU metadata only (no GPU syncs) and batches all decode requests into
+    a single MLP call.
+    """
+    n_dec = len(decode_slots_np)
+    if n_dec == 0:
+        return
+    cl, h = sc_embeds.shape[1], sc_embeds.shape[-1]
+    starts = query_start_loc_np[decode_idx_np]
+    ends = query_start_loc_np[decode_idx_np + 1]
+    lengths = ends - starts
+    out_of_bounds = (lengths < 0) | (lengths > cl)
+    if bool(out_of_bounds.any()):
+        bad = int(np.flatnonzero(out_of_bounds)[0])
+        raise RuntimeError(
+            f"Self-conditioning span length {int(lengths[bad])} out of bounds "
+            f"for canvas length {cl} (slot {int(decode_slots_np[bad])})"
         )
 
-    # Argmax canvas: update for denoise, preserve for commit
-    argmax_canvas[decode_slots] = torch.where(
-        is_denoise.unsqueeze(1), argmax_tokens, argmax_canvas[decode_slots]
-    )
-
-    # History length: increment for denoise, reset for commit
-    new_hist_len = torch.where(is_denoise, hist_len + 1, hist_len.new_zeros(num_decode))
-    history_len_tensor[decode_slots] = new_hist_len
-
-    # ---- Phase 6: Stability + convergence ----
-    ref = history[decode_slots, 0]
-    mismatch = torch.zeros(num_decode, device=device, dtype=torch.int32)
-    for h in range(1, ST):
-        mismatch = mismatch + (ref != history[decode_slots, h]).sum(dim=-1).int()
-    stable = mismatch == 0
-
-    step_after = step_tensor[decode_slots]
-    converged = (stable & confident_tensor[decode_slots] & (new_hist_len >= ST)) | (
-        step_after >= max_steps_tensor[decode_slots]
-    )
-    # Commit done → denoise next (False); denoise converged → commit next (True)
-    is_encoder_phase[decode_slots] = torch.where(
-        is_commit, is_commit.new_zeros(num_decode), converged
-    )
-
-    emit = is_commit | (is_denoise & converged & read_only[decode_slots])
-    sampled[decode_idx] = argmax_canvas[decode_slots].to(sampled.dtype) * emit[:, None]
-    num_sampled[decode_idx] = (emit * valid_canvas_len).to(num_sampled.dtype)
-
-    # SC soft embedding: store ``probs @ embed_weight`` (the value the next step's
-    # self-conditioning MLP consumes) only for slots that will denoise next — i.e.
-    # this step denoised AND it isn't about to commit (is_encoder_phase now False).
-    # Masking here (rather than in the consumer) lets _apply_self_conditioning read
-    # sc_embeds directly. Storing the [.., hidden] soft embed instead of the full
-    # [.., vocab] probs avoids a giant persistent buffer.
-    sc_keep = (is_denoise & ~is_encoder_phase[decode_slots])[:, None, None]
-    if compute_sc:
-        assert probs is not None
-        # Self-conditioning soft embed = probs @ embed_tokens.weight. Under
-        # tensor parallelism the embedding is vocab-sharded ([vocab/tp,
-        # hidden]) while probs spans the full vocab, so each rank multiplies
-        # its local vocab slice [sc_vocab_start, sc_vocab_end) and the
-        # partials are summed across ranks.
-        local_probs = probs[..., sc_vocab_start:sc_vocab_end].to(embed_weight.dtype)
-        soft_embeds = torch.matmul(
-            local_probs, embed_weight[: sc_vocab_end - sc_vocab_start]
-        )
-        if tp_size > 1:
-            soft_embeds = torch.ops.vllm.all_reduce(
-                soft_embeds, group_name=tp_group_name
+    if n_dec == 1:
+        soft = sc_embeds[int(decode_slots_np[0]), : int(lengths[0])]
+    elif bool((lengths == cl).all()):
+        if bool((np.diff(decode_slots_np) == 1).all()):
+            s0 = int(decode_slots_np[0])
+            soft = sc_embeds[s0 : s0 + n_dec].reshape(n_dec * cl, h)
+        else:
+            slots_list = decode_slots_np.tolist()
+            slots_t = (
+                torch.tensor(slots_list, dtype=torch.long, device=sc_embeds.device)
+                if sc_embeds.device.type == "cpu"
+                else async_tensor_h2d(
+                    slots_list, dtype=torch.long, device=sc_embeds.device
+                )
             )
-        soft_embeds = soft_embeds * normalizer
-        # A pinned position holds its seed token as input. Zero its soft embed
-        # too, or the model's own prediction there reaches the next step
-        # through self-conditioning. The buffer is fp32 while the embedding is
-        # in the model dtype: compiled code casts on the store but eager does
-        # not, and the step runs eager once torch.compile hits its recompile
-        # limit.
-        sc_pin = (~pin_mask[decode_slots]).unsqueeze(-1)
-        sc_embeds[decode_slots] = (soft_embeds * sc_keep * sc_pin).to(sc_embeds.dtype)
+            soft = sc_embeds.index_select(0, slots_t).reshape(n_dec * cl, h)
     else:
-        # Every slot in this tile ends after this step, so the soft embed
-        # would never be read. The matmul is a full pass over the vocabulary
-        # matrix, so skip it.
-        sc_embeds[decode_slots] = 0
+        soft = torch.cat(
+            [
+                sc_embeds[slot, :ln]
+                for slot, ln in zip(
+                    decode_slots_np.tolist(), lengths.tolist(), strict=True
+                )
+            ],
+            dim=0,
+        )
 
-    # Overwrite canvas with argmax for newly converged denoise requests
-    newly_converged = (converged & is_denoise).unsqueeze(1)
-    canvas[decode_slots] = torch.where(
-        newly_converged, argmax_canvas[decode_slots], canvas[decode_slots]
-    )
-    is_encoder_phase[decode_slots] &= ~read_only[decode_slots]
+    if bool((starts[1:] == ends[:-1]).all()):
+        span = slice(int(starts[0]), int(ends[-1]))
+        inputs_embeds[span] = sc_module(inputs_embeds[span], soft)
+        return
 
-    # ---- Phase 7: Copy canvas → draft_tokens for all slots ----
-    draft_tokens[all_slots, :CL] = canvas[all_slots]
+    spans = [
+        slice(int(s), int(e))
+        for s, e in zip(starts.tolist(), ends.tolist(), strict=True)
+    ]
+    inp_cat = torch.cat([inputs_embeds[sp] for sp in spans], dim=0)
+    out_cat = sc_module(inp_cat, soft)
+    for sp, chunk in zip(
+        spans, torch.split(out_cat, lengths.tolist(), dim=0), strict=True
+    ):
+        inputs_embeds[sp] = chunk
 
 
 class DiffusionGemmaRequestStates:
@@ -902,13 +840,25 @@ class DiffusionGemmaModelState(ModelState):
         self._pending_mm_embeds: tuple[list[torch.Tensor], torch.Tensor] | None = None
 
         diffusion_config = vllm_config.diffusion_config
-        canvas_length = diffusion_config.canvas_length if diffusion_config else 32
+        assert diffusion_config is not None
+        options = diffusion_config.model_options
+        assert isinstance(options, DiffusionGemmaDiffusionOptions)
+        canvas_length = diffusion_config.canvas_length
 
         text_config = self.model_config.hf_text_config
-        self.gen_config = self.model_config.try_get_generation_config()
-        max_denoising_steps = (
-            diffusion_config.max_denoising_steps if diffusion_config else None
-        ) or self.gen_config.get("max_denoising_steps", 48)
+        overrides = {
+            "t_min": options.t_min,
+            "t_max": options.t_max,
+            "confidence_threshold": options.confidence_threshold,
+            "stability_threshold": options.stability_threshold,
+        }
+        self.gen_config = {
+            **self.model_config.try_get_generation_config(),
+            **{k: v for k, v in overrides.items() if v is not None},
+        }
+        max_denoising_steps = diffusion_config.max_denoising_steps or (
+            self.gen_config.get("max_denoising_steps", 48)
+        )
         self.diffusion_states = DiffusionGemmaRequestStates(
             max_num_reqs=self.max_num_reqs,
             canvas_length=canvas_length,
@@ -916,10 +866,7 @@ class DiffusionGemmaModelState(ModelState):
             max_denoising_steps=max_denoising_steps,
             device=device,
             hidden_size=text_config.hidden_size,
-            # In Transformers, `stability_threshold=1` (the default) means the current
-            # step must match the previous step. In vLLM, the history buffer includes
-            # the current step, so we add 1 to match the same behavior.
-            stability_threshold=self.gen_config["stability_threshold"] + 1,
+            stability_threshold=stability_rows(self.gen_config),
         )
         # compute_logits reads the step's shared allowed set from here.
         self.model.diffusion_states = self.diffusion_states
@@ -957,11 +904,14 @@ class DiffusionGemmaModelState(ModelState):
 
     def custom_sampler(self, sampler: Any) -> tuple[Any, Any] | None:
         diffusion_config = self.vllm_config.diffusion_config
+        assert diffusion_config is not None
+        options = diffusion_config.model_options
+        assert isinstance(options, DiffusionGemmaDiffusionOptions)
         gen = self.gen_config
         sampler_cfg = gen.get("sampler_config") or {}
         if "EntropyBound" not in sampler_cfg.get("_cls_name", ""):
             raise ValueError("DiffusionGemma requires an EntropyBound sampler_config")
-        entropy_bound = sampler_cfg.get("entropy_bound")
+        entropy_bound = options.entropy_bound or sampler_cfg.get("entropy_bound")
         if entropy_bound is None or entropy_bound <= 0:
             raise ValueError(
                 f"entropy_bound must be a positive float (got {entropy_bound})"
@@ -1035,29 +985,6 @@ class DiffusionGemmaModelState(ModelState):
         self._pending_mm_embeds = (mm_embeds, is_mm_embed)
         return None
 
-    def _apply_self_conditioning(
-        self,
-        decode_slots_np: np.ndarray,
-        decode_idx_np: np.ndarray,
-        query_start_loc_np: np.ndarray,
-        inputs_embeds: torch.Tensor,
-        sc_embeds: torch.Tensor,
-    ) -> None:
-        # One self-conditioning MLP call per decode request, over that request's
-        # query span [start, end) = its canvas. The span is the full canvas (CL)
-        # or, for the final canvas truncated near max_model_len, fewer than CL
-        # positions. sc_embeds already holds probs @ embed_weight from the prior
-        # denoise step, masked to zero by the sampler for slots not denoising
-        # this step; only the MLP runs here. CPU metadata -> no GPU syncs.
-        for slot, idx in zip(decode_slots_np.tolist(), decode_idx_np.tolist()):
-            start = int(query_start_loc_np[idx])
-            end = int(query_start_loc_np[idx + 1])
-            canvas = slice(start, end)
-            soft = sc_embeds[slot, : end - start]
-            inputs_embeds[canvas] = self.model.self_conditioning(
-                inputs_embeds[canvas], soft.to(inputs_embeds.dtype)
-            )
-
     def prepare_inputs(self, input_batch, req_states) -> dict[str, Any]:
         states = self.diffusion_states
         num_tokens = input_batch.num_tokens
@@ -1093,7 +1020,8 @@ class DiffusionGemmaModelState(ModelState):
             states.step_allowed = states.batch_allowed(
                 slots_np[is_decode_indices_np].tolist()
             )
-            self._apply_self_conditioning(
+            _apply_self_conditioning(
+                cast(DiffusionGemmaSelfConditioning, self.model.self_conditioning),
                 slots_np[is_decode_indices_np],
                 is_decode_indices_np,
                 input_batch.query_start_loc_np,
@@ -1208,7 +1136,7 @@ class DiffusionSampler:
         self.req_states = sampler.req_states
         self.logits_mode = sampler.logprobs_mode in ("raw_logits", "processed_logits")
         # Self-conditioning soft embed = probs @ embed_weight * normalizer,
-        # computed in the sampler (see _compiled_sample_step). ``embed_weight``
+        # computed in the sampler (see _store_self_conditioning). ``embed_weight``
         # is the vocab-parallel shard; [sc_vocab_start, sc_vocab_end) is this
         # rank's slice of the full vocab and tp_* drive the cross-rank
         # all-reduce.
@@ -1267,6 +1195,11 @@ class DiffusionSampler:
             logger.warning_once(
                 "DiffusionGemma does not support repetition/frequency/presence "
                 "penalties; ignoring them for this request."
+            )
+        if sampling_params.temperature != 1.0:
+            logger.warning_once(
+                "DiffusionGemma uses its own temperature schedule; ignoring "
+                "the request temperature."
             )
         # Purge any stale logprobs stashed under this slot by a prior request
         # that was aborted between its converging denoise and commit steps.
@@ -1517,7 +1450,7 @@ class DiffusionSampler:
                 num_logprobs,
                 max_token_ids,
             )
-            _masked_stash_write(stash, slots, keep, new)
+            masked_stash_write(stash, slots, keep, new)
             return
         ids_state = self.logprob_token_ids_state
         stash_converged_logprobs(
@@ -1622,7 +1555,7 @@ class DiffusionSampler:
             flat_offset += part.logprobs.shape[0]
         if not parts:
             return None
-        return _concat_logprob_stashes(parts, cu_gen)
+        return concat_logprob_stashes(parts, cu_gen)
 
     # ------------------------------------------------------------------
     # Main entry point
@@ -1640,7 +1573,7 @@ class DiffusionSampler:
         if input_batch.num_draft_tokens == 0:
             return self._handle_prefill(input_batch, device)
 
-        # --- CPU/NumPy setup (outside compile): split decode vs prefill, init
+        # --- CPU/NumPy setup: split decode vs prefill, init
         # canvas for any new prefills, and stage decode slot indices to GPU. ---
         states = self.diffusion_states
         slots_np = input_batch.idx_mapping_np[:num_reqs]
@@ -1685,7 +1618,7 @@ class DiffusionSampler:
 
         all_slots = input_batch.idx_mapping[:num_reqs]
 
-        # Snapshot which slots are committing BEFORE the compiled step runs,
+        # Snapshot which slots are committing BEFORE the sample step runs,
         # since it mutates is_encoder_phase (commit→False, converge→True).
         is_committing = states.is_encoder_phase[decode_slots].clone()
 
@@ -1693,7 +1626,6 @@ class DiffusionSampler:
         # so the self-conditioning matmul only needs those K embedding rows.
         allowed = states.step_allowed
         embed_weight = self.embed_weight
-        vocab_size = self.vocab_size
         sc_vocab_start, sc_vocab_end = self.sc_vocab_start, self.sc_vocab_end
         per_row = None
         if allowed is not None:
@@ -1732,15 +1664,14 @@ class DiffusionSampler:
         lp_width = 1 + max(num_logprobs, max_token_ids)
 
         # Sample per tile. Decode requests are grouped by canvas width and each
-        # tile runs the compiled step at that width over [:, :W] views of the
+        # tile runs the step over the first W columns of the
         # state, so a narrow read pays for its own rows rather than the served
-        # canvas. Widths ascend, so the last tile's canvas-to-draft copy (over
-        # all slots) is the widest. Each tile projects its own logits, and the
-        # fp32 pipeline keeps several live [tile * W, vocab] copies, so a tile
-        # is also bounded by free memory.
+        # canvas. Each tile projects its own logits, and the fp32 pipeline keeps
+        # several live [tile * W, vocab] copies, so a tile is also bounded by
+        # free memory.
         widths_np = states.canvas_width_np[decode_slots_np]
         order = np.argsort(widths_np, kind="stable")
-        free = torch.accelerator.get_memory_info()[0] if num_decode > 0 else 0
+        free = device_memory_info()[0] if num_decode > 0 else 0
         run_start = 0
         while run_start < num_decode:
             W = int(widths_np[order[run_start]])
@@ -1788,18 +1719,12 @@ class DiffusionSampler:
                 # Gumbel sampling, probs, and entropy all see the filtered
                 # distribution. The committed argmax (always the top-1 token)
                 # is unaffected; only the canvas exploration is constrained.
-                top_k, top_p, has_topp_only_rows = self.sampling_states.get_top_k_top_p(
+                top_k, top_p = self.sampling_states.get_top_k_top_p(
                     tile_slots.repeat_interleave(W, output_size=n * W),
                     decode_slots_np[sel_np],
-                    tile_logits.shape[-1],
                 )
                 if top_k is not None or top_p is not None:
-                    tile_logits = apply_top_k_top_p(
-                        tile_logits.float(),
-                        top_k,
-                        top_p,
-                        has_topp_only_rows=has_topp_only_rows,
-                    )
+                    tile_logits = apply_top_k_top_p(tile_logits.float(), top_k, top_p)
                     if phantom is not None:
                         tile_logits.masked_fill_(phantom, 0)
                 if per_row is not None:
@@ -1827,10 +1752,12 @@ class DiffusionSampler:
                 if tile_logits.is_cuda:
                     seed = int(torch.randint(0, 2**31 - 1, (1,)).item())
                     stats = sample_row_stats(tile_logits, temp, W, seed, probs_dtype)
+                    step_fn = sample_step
                 else:
                     stats = sample_row_stats_reference(
                         tile_logits, temp, W, probs_dtype
                     )
+                    step_fn = sample_step_reference
                 argmax_rows, sample_rows, entropy_rows, probs_rows = stats
                 if allowed is not None:
                     # K-space picks back to token ids. The softmax stays K wide
@@ -1845,45 +1772,47 @@ class DiffusionSampler:
                     lp_temp = torch.where(states.read_only[tile_slots], 1.0, temp)
                     lp_temp = lp_temp.clamp(min=1e-10)
 
-                _compiled_sample_step(
-                    sample_rows.view(n, W),
-                    argmax_rows.view(n, W),
-                    entropy_rows.view(n, W),
-                    probs,
-                    tile_slots,
-                    decode_idx[sel],
-                    all_slots,
-                    tile_valid,
-                    # State, viewed at this tile's width
-                    states.canvas[:, :W],
-                    states.argmax_canvas[:, :W],
-                    states.step,
-                    states.is_encoder_phase,
-                    states.confident,
+                keep = step_fn(
+                    new_tokens=sample_rows.view(n, W),
+                    argmax_tokens=argmax_rows.view(n, W),
+                    token_entropy=entropy_rows.view(n, W),
+                    # Renoise draws from the whole vocabulary even for a
+                    # constrained read. The model was trained on
+                    # random-vocabulary noise.
+                    random_tokens=torch.randint(
+                        0, self.vocab_size, (n, W), dtype=torch.int64, device=device
+                    ),
+                    decode_slots=tile_slots,
+                    decode_idx=decode_idx[sel],
+                    valid_canvas_len=tile_valid,
+                    canvas=states.canvas,
+                    argmax_canvas=states.argmax_canvas,
+                    history=states.accepted_canvas_history,
+                    pin_mask=states.pin_mask,
+                    seed_canvas=states.seed_canvas,
+                    step=states.step,
+                    is_encoder_phase=states.is_encoder_phase,
+                    confident=states.confident,
+                    history_len=states.accepted_canvas_history_len,
+                    max_steps=states.max_steps,
+                    read_only=states.read_only,
+                    sampled=sampled,
+                    num_sampled=num_sampled,
+                    confidence_threshold=self.confidence_threshold,
+                    entropy_bound=self.entropy_bound,
+                )
+                _store_self_conditioning(
                     states.self_conditioning_embeds[:, :W],
+                    tile_slots,
+                    keep,
+                    probs,
+                    states.pin_mask[:, :W],
                     embed_weight,
                     self.normalizer,
-                    states.accepted_canvas_history[:, :, :W],
-                    states.accepted_canvas_history_len,
-                    states.max_steps,
-                    states.pin_mask[:, :W],
-                    states.seed_canvas[:, :W],
-                    states.read_only,
-                    # Output
-                    sampled[:, :W],
-                    num_sampled,
-                    self.req_states.draft_tokens,
-                    # Config
-                    confidence_threshold=self.confidence_threshold,
-                    vocab_size=vocab_size,
-                    CL=W,
-                    ST=states.stability_threshold,
-                    entropy_bound=self.entropy_bound,
-                    sc_vocab_start=sc_vocab_start,
-                    sc_vocab_end=sc_vocab_end,
-                    tp_size=self.tp_size,
-                    tp_group_name=self.tp_group_name,
-                    compute_sc=compute_sc,
+                    sc_vocab_start,
+                    sc_vocab_end,
+                    self.tp_size,
+                    self.tp_group_name,
                 )
 
                 # Stash newly converged logprobs, including reads that emit now.
@@ -1918,6 +1847,10 @@ class DiffusionSampler:
                         max_token_ids,
                     )
             run_start = run_end
+
+        if num_decode > 0:
+            W = int(widths_np.max())
+            self.req_states.draft_tokens[all_slots, :W] = states.canvas[all_slots, :W]
 
         logprobs_tensors = None
         if wide_decode_np.any():

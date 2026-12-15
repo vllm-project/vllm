@@ -19,6 +19,10 @@ from transformers import BatchFeature, PreTrainedConfig
 from vllm.config import VllmConfig
 from vllm.config.multimodal import MultiModalDummyOptions
 from vllm.inputs import MultiModalDataDict
+from vllm.model_executor.layers.fusion.mm_input_norm import (
+    FusedMMInputNorm,
+    IdentityInputNorm,
+)
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.quantization.auto_awq import AutoAWQConfig
 from vllm.model_executor.models.intern_vit import (
@@ -48,6 +52,8 @@ from vllm.multimodal.processing import (
 )
 from vllm.sequence import IntermediateTensors
 from vllm.transformers_utils.processors.internvl import (
+    IMAGENET_MEAN,
+    IMAGENET_STD,
     InternVLChatImageProcessor,
     InternVLChatProcessor,
     InternVLChatVideoProcessor,
@@ -340,9 +346,10 @@ class InternVLProcessingInfo(BaseInternVLProcessingInfo):
         vision_config = config.vision_config
 
         kwargs = self.ctx.get_merged_mm_kwargs(kwargs)
-        kwargs.setdefault("image_size", vision_config.image_size)
-
-        return InternVLChatVideoProcessor(**kwargs)
+        return InternVLChatVideoProcessor(
+            image_size=kwargs.get("image_size", vision_config.image_size),
+            do_normalize=kwargs.get("do_normalize", True),
+        )
 
     @cached_property
     def ctx_video_token(self):
@@ -553,6 +560,7 @@ class InternVLChatModel(
 ):
     supports_encoder_tp_data = True
     supports_tower_connector_lora = True
+    supports_mm_device_do_normalize = True
 
     hf_to_vllm_mapper = WeightsMapper(
         orig_to_new_prefix=dict.fromkeys(
@@ -603,6 +611,16 @@ class InternVLChatModel(
         self.ps_version = config.ps_version
 
         with self._mark_tower_model(vllm_config, {"image", "video"}):
+            self.input_norm = (
+                FusedMMInputNorm(
+                    image_mean=list(IMAGENET_MEAN),
+                    image_std=list(IMAGENET_STD),
+                    rescale_factor=1 / 255,
+                    layout="bchw",
+                )
+                if multimodal_config.mm_device_do_normalize
+                else IdentityInputNorm()
+            )
             self.vision_model = self._init_vision_model(
                 config,
                 quant_config=quant_config,
@@ -618,7 +636,6 @@ class InternVLChatModel(
             )
 
         self.img_context_token_id: int | None = None
-        self.video_context_token_id: int | None = None
 
         self.make_empty_intermediate_tensors = (
             self.language_model.make_empty_intermediate_tensors
@@ -691,6 +708,8 @@ class InternVLChatModel(
         return x
 
     def extract_feature(self, pixel_values: torch.Tensor) -> torch.Tensor:
+        dtype = self.vision_model.embeddings.patch_embedding.weight.dtype
+        pixel_values = self.input_norm(pixel_values, dtype)
         vit_embeds = self.vision_model(pixel_values=pixel_values)
         vit_embeds = vit_embeds[:, 1:, :]
 
@@ -758,7 +777,6 @@ class InternVLChatModel(
             video_token_id = video_token_id.flatten().unique().item()
 
         assert isinstance(video_token_id, int)
-        self.video_context_token_id = video_token_id
 
         if pixel_values_flat_video is not None:
             expected_h = expected_w = self.config.vision_config.image_size
@@ -1024,8 +1042,13 @@ class InternVLChatModel(
         total_tiles = max(token_budget // self.num_image_token, 1)
         image_size = self.config.vision_config.image_size
 
-        dummy_pixel_values = torch.randn(
-            total_tiles, 3, image_size, image_size, device=device, dtype=dtype
+        dummy_pixel_values = torch.zeros(
+            total_tiles,
+            3,
+            image_size,
+            image_size,
+            device=device,
+            dtype=self.input_norm.input_dtype or dtype,
         )
 
         return EncoderCudaGraphCaptureInputs(
