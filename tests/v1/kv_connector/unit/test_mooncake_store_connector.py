@@ -1274,6 +1274,15 @@ def _answered_lookup(store: MooncakeKVStore, keys: list[KVKey]) -> list[LookupRe
     raise AssertionError("lookup remained pending")
 
 
+def _answered_lease(store: MooncakeKVStore, keys: list[KVKey]) -> list[bool]:
+    """Poll the store until rank 0 has answered the lease of `keys`."""
+    deadline = time.monotonic() + 5.0
+    while (kept := store.prepare_load("r1", keys, _HASHES[:4])) is None:
+        assert time.monotonic() < deadline, "lease remained pending"
+        time.sleep(0.005)
+    return list(kept)
+
+
 def _sent_mode_and_keys(sock: MagicMock) -> tuple[bytes, list[list[int]]]:
     frames = sock.send_multipart.call_args[0][0]
     return frames[1], protocol.decode_keys(frames[4]).tolist()
@@ -1316,11 +1325,7 @@ def test_selective_lease_reports_which_planned_keys_it_kept(monkeypatch):
     sock.recv.side_effect = _gated_recv(gate, protocol.encode_presence([True, False]))
     assert store.prepare_load("r1", _keys(32), _HASHES[:3]) is None
     gate.set()
-    deadline = time.monotonic() + 5.0
-    while (kept := store.prepare_load("r1", _keys(32), _HASHES[:3])) is None:
-        assert time.monotonic() < deadline, "lease remained pending"
-        time.sleep(0.005)
-    assert kept == [True, False]
+    assert _answered_lease(store, _keys(32)) == [True, False]
     assert _sent_mode_and_keys(sock) == (protocol.LEASE_MODE, [[0, 0, 16], [0, 16, 32]])
     client.close()
 
@@ -1386,13 +1391,36 @@ def test_async_lease_answer_is_reused_as_a_lookup_answer_is(monkeypatch):
     store, client, sock = _lookup_store(lookup_async=True)
     _answer_every_key(sock)
     try:
-        deadline = time.monotonic() + 5.0
-        while (kept := store.prepare_load("r1", _keys(32), _HASHES[:3])) is None:
-            assert time.monotonic() < deadline, "lease remained pending"
-            time.sleep(0.005)
-        assert kept == [True, True]
-        assert store.prepare_load("r1", _keys(32), _HASHES[:3]) == [True, True]
+        assert _answered_lease(store, _keys(32)) == [True, True]
+        assert store.prepare_load("r1", _keys(32), _HASHES[:4]) == [True, True]
         assert sock.send_multipart.call_count == 1
+    finally:
+        client.close()
+
+
+def test_lease_answer_is_reused_only_for_the_same_keys(monkeypatch):
+    """A load planned again after a key was gone may keep the count and last
+    key of the first plan, when a longer key of the same block replaces the
+    gone one: its lease asks rank 0 instead of reusing the first answer."""
+    monkeypatch.setenv("VLLM_MOONCAKE_STORE_SELECTIVE_LEASE", "1")
+    store, client, sock = _lookup_store(lookup_async=True)
+
+    def recv(flags: int = 0) -> bytes:
+        # Rank 0 holds every key but the full-attention one ending at 48.
+        rows = protocol.decode_keys(sock.send_multipart.call_args[0][0][4])
+        return protocol.encode_presence([row != [0, 32, 48] for row in rows.tolist()])
+
+    sock.recv.side_effect = recv
+    first = [
+        KVKey(0, 0, 32, _HASHES[1]),
+        KVKey(0, 32, 48, _HASHES[2]),
+        KVKey(1, 32, 48, _HASHES[2]),
+    ]
+    second = [first[0], KVKey(0, 32, 64, _HASHES[3]), first[2]]
+    try:
+        assert _answered_lease(store, first) == [True, False, True]
+        assert _answered_lease(store, second) == [True, True, True]
+        assert sock.send_multipart.call_count == 2
     finally:
         client.close()
 

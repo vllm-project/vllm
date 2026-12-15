@@ -2803,7 +2803,8 @@ RESET_TIMEOUT_S = 60.0
 @dataclasses.dataclass(slots=True)
 class LookupState:
     future: Future[list[bool]]
-    signature: tuple[int, KVKey | None]
+    # The keys asked, as `_query` identifies them.
+    signature: tuple[int, KVKey | None] | tuple[KVKey, ...]
     deadline: float
     # Freshness runs from when the RPC returned, not when it was queued.
     completed_at: float | None = None
@@ -2818,7 +2819,8 @@ class LookupState:
 
 
 def _lookup_signature(keys: Sequence[KVKey]) -> tuple[int, KVKey | None]:
-    # Keys follow the request's chained hashes; the last one identifies them.
+    # A lookup asks every candidate key of the request, in the order of its
+    # chained hashes: the last one identifies them.
     return len(keys), keys[-1] if keys else None
 
 
@@ -2925,8 +2927,10 @@ class LookupKeyClient:
         deadline: float | None = None,
     ) -> list[bool] | None:
         now = time.monotonic()
-        signature = _lookup_signature(keys)
         lease = mode == LEASE_MODE
+        # A lease asks for the keys of one planned load; two plans may share
+        # their count and last key, so only all of them identify it.
+        signature = tuple(keys) if lease else _lookup_signature(keys)
         breaker = self.lease_breaker if lease else self.circuit_breaker
         state = states.get(req_id)
         # A blocking call asks rank 0 again; an async answer is reused until
