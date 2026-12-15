@@ -35,6 +35,7 @@ def available() -> bool:
     )
 
 
+@functools.cache
 def _require_ops():
     ops = _ops()
     if not available() or ops is None:
@@ -180,39 +181,3 @@ def free(handle: int | None) -> None:
     if handle is None:
         return
     _require_ops().qwen3_dense_free(handle)
-
-
-def kv_planes(
-    kv: torch.Tensor,
-    kv_heads: int,
-    head_dim: int,
-) -> tuple[int, int, int] | None:
-    if not isinstance(kv, torch.Tensor) or kv.dtype != torch.bfloat16:
-        return None
-    row = kv_heads * head_dim
-    if (
-        kv.dim() == 5
-        and kv.shape[0] == 2
-        and tuple(kv.shape[3:])
-        == (
-            kv_heads,
-            head_dim,
-        )
-    ):
-        kv_dim, blk_dim, block_size = 0, 1, kv.shape[2]
-        inner_ok = (
-            kv.stride(4) == 1 and kv.stride(3) == head_dim and kv.stride(2) == row
-        )
-    elif kv.dim() == 4 and kv.shape[1] == 2 and kv.shape[3] == row:
-        kv_dim, blk_dim, block_size = 1, 0, kv.shape[2]
-        inner_ok = kv.stride(3) == 1 and kv.stride(2) == row
-    else:
-        return None
-    if not inner_ok or kv.stride(blk_dim) != block_size * row:
-        return None
-    element_size = kv.element_size()
-    return (
-        kv.data_ptr(),
-        kv.data_ptr() + kv.stride(kv_dim) * element_size,
-        block_size,
-    )

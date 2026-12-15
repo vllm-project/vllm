@@ -12,8 +12,6 @@ from vllm.config import VllmConfig
 from vllm.config.compilation import CompilationMode, CUDAGraphMode
 from vllm.platforms import current_platform
 
-AUTO, SPECIALIZED = "auto", "latency_specialized"
-
 
 @dataclass(frozen=True, slots=True)
 class DecodeConfig:

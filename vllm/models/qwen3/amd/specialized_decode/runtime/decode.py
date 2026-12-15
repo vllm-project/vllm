@@ -13,7 +13,7 @@ from vllm.forward_context import get_forward_context
 from vllm.platforms import current_platform
 
 from . import backend
-from .cache import gather_kv_bindings
+from .cache import KVCacheBinding, gather_kv_bindings
 from .guards import decide_step, layer_attn_metadata
 from .weights import _head_dim, build_layer_bindings, final_norm, rope_cache
 
@@ -97,7 +97,7 @@ class SpecializedDecode:
         )
 
     @staticmethod
-    def _binding_signature(binding) -> tuple:
+    def _binding_signature(binding: KVCacheBinding) -> tuple:
         return (
             binding.key_ptrs,
             binding.value_ptrs,
@@ -105,7 +105,7 @@ class SpecializedDecode:
             binding.num_blocks,
         )
 
-    def _bind(self, bindings) -> bool:
+    def _bind(self, bindings: KVCacheBinding) -> bool:
         assert self._handle is not None
         rc = backend.bind(
             self._handle,
@@ -115,7 +115,6 @@ class SpecializedDecode:
             bindings.num_blocks,
         )
         if rc:
-            self._off_reason = f"bind_failed:{rc}"
             return False
         self._kv_binding = bindings
         self._kv_signature = self._binding_signature(bindings)

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <torch/all.h>
@@ -11,11 +14,6 @@
 
 #include "rocm/ops.h"
 
-#ifdef CHECK
-  #undef CHECK
-#endif
-
-#define MK_MODEL_QWEN3_1_7B
 #include "vllm/models/qwen3/amd/specialized_decode/mono/dense_vllm.hip"
 
 namespace {
@@ -84,18 +82,6 @@ void check_bf16_contiguous(const torch::Tensor& tensor, const char* name) {
   TORCH_CHECK(tensor.is_contiguous(), name, " must be contiguous");
 }
 
-void check_bf16_tensor(const torch::Tensor& tensor, const char* name) {
-  TORCH_CHECK(tensor.is_cuda(), name, " must be a CUDA/ROCm tensor");
-  TORCH_CHECK(tensor.scalar_type() == torch::kBFloat16, name, " must use BF16");
-}
-
-mk_vllm_dense_matrix_view matrix_view_from_tensor(const torch::Tensor& tensor) {
-  return {
-      tensor.data_ptr(),
-      static_cast<uint32_t>(tensor.stride(0) / 8),
-  };
-}
-
 void check_descriptor_tensor(const torch::Tensor& tensor, const char* name,
                              int64_t rows, int64_t cols) {
   TORCH_CHECK(!tensor.is_cuda(), name, " must be a CPU tensor");
@@ -135,7 +121,6 @@ int64_t qwen3_dense_create(const torch::Tensor& matrix_ptrs,
   c10::cuda::OptionalCUDAGuard guard(device);
 
   check_bf16_row_major_matrix(embed, "embed");
-  check_same_device(embed, device, "embed");
   check_fp32_vector(out_norm, "out_norm");
   check_same_device(out_norm, device, "out_norm");
   check_bf16_contiguous(rope_cache, "rope_cache");
@@ -222,20 +207,14 @@ int64_t qwen3_dense_launch(int64_t handle, const torch::Tensor& input_ids,
   c10::cuda::OptionalCUDAGuard guard(out_hidden.device());
   const torch::Device device = out_hidden.device();
 
-  TORCH_CHECK(input_ids.is_cuda(), "input_ids must be a CUDA/ROCm tensor");
   TORCH_CHECK(input_ids.scalar_type() == torch::kInt32,
               "input_ids must use int32");
-  TORCH_CHECK(positions.is_cuda(), "positions must be a CUDA/ROCm tensor");
   TORCH_CHECK(positions.scalar_type() == torch::kInt64,
               "positions must use int64");
-  TORCH_CHECK(block_table.is_cuda(), "block_table must be a CUDA/ROCm tensor");
   TORCH_CHECK(block_table.scalar_type() == torch::kInt32,
               "block_table must use int32");
-  TORCH_CHECK(slot_mapping.is_cuda(),
-              "slot_mapping must be a CUDA/ROCm tensor");
   TORCH_CHECK(slot_mapping.scalar_type() == torch::kInt64,
               "slot_mapping must use int64");
-  TORCH_CHECK(seq_lens.is_cuda(), "seq_lens must be a CUDA/ROCm tensor");
   TORCH_CHECK(seq_lens.scalar_type() == torch::kInt32,
               "seq_lens must use int32");
   TORCH_CHECK(out_hidden.scalar_type() == torch::kBFloat16,

@@ -1984,7 +1984,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 # Exclude decode graphs while retaining token-keyed stock graphs.
                 uniform_tok_count = None
                 max_query_len = None
-            if not batch_req_state.decode_graph_eligible:
+            elif not batch_req_state.decode_graph_eligible:
                 # A query-length bound alone would admit a short prefill.
                 max_query_len = None
             if self.pcp_manager is not None:

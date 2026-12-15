@@ -8,8 +8,6 @@ from dataclasses import dataclass
 
 import torch
 
-from .backend import kv_planes
-
 
 @dataclass(frozen=True, slots=True)
 class KVCacheBinding:
@@ -42,30 +40,23 @@ def _gather_one_layer_binding(
         or kv.dim() != 4
         or kv.shape[1] != 2
         or kv.shape[3] != num_kv_heads * head_dim
+        or kv.stride(3) != 1
+        or kv.stride(2) != kv.shape[3]
+        or kv.stride(0) != kv.shape[2] * kv.shape[3]
     ):
         return None
 
-    planes = kv_planes(kv, num_kv_heads, head_dim)
-    if planes is None:
-        return None
-    key_ptr, value_ptr, block_size = planes
-
-    # Qualified ROCm_ATTN layer view:
-    #   [num_blocks, 2, block_size, num_kv_heads * head_dim] BF16
+    # Keep the two views alive for the lifetime of the native binding.
     key_cache = kv[:, 0]
     value_cache = kv[:, 1]
-    if (
-        key_cache.dim() != 3
-        or value_cache.dim() != 3
-        or key_cache.shape != value_cache.shape
-        or key_cache.stride(-1) != 1
-        or value_cache.stride(-1) != 1
-        or key_cache.stride(-2) != key_cache.shape[-1]
-        or value_cache.stride(-2) != value_cache.shape[-1]
-    ):
-        return None
-
-    return key_cache, value_cache, key_ptr, value_ptr, block_size, kv.shape[0]
+    return (
+        key_cache,
+        value_cache,
+        key_cache.data_ptr(),
+        value_cache.data_ptr(),
+        kv.shape[2],
+        kv.shape[0],
+    )
 
 
 def gather_kv_bindings(

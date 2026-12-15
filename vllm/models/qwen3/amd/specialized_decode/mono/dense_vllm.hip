@@ -1,52 +1,24 @@
-// One persistent decode kernel for a dense GQA transformer in BF16 as vLLM's single-request decode
-// step, built for one model at a time:
-//   -DMK_MODEL_LLAMA31_8B (default)  Llama-3.1-8B-Instruct
-//   -DMK_MODEL_QWEN3_1_7B            Qwen3-1.7B (per-head Q/K RMSNorm before RoPE)
-//
-// Derived from llama.cpp's src/megakernel/llama-bf16.hip (see SOURCE). What differs for vLLM:
-//   - weights are vLLM's own Hugging Face tensors (qkv_proj and gate_up_proj are row slices);
-//   - the K/V cache is vLLM's paged BF16 cache, a cell found through the request's block table;
-//   - RoPE is NeoX style (HF head order) from vLLM's own cos/sin cache;
-//   - token, position and the grid barrier generation are read on the device, so a launch is
-//     identical every step and can be captured in a HIP graph;
-//   - the kernel ends with the final RMSNorm, written as BF16 hidden states; vLLM's own LM head,
-//     logits processor and sampler run on them.
-//
-// A launch decodes one token: 64 workgroups stay resident and meet at a grid barrier, five
-// stages per layer:
-//
-//   qkv   RMSNorm of x (every block, fp32 into LDS), Q / K / V
-//   attn  per (KV head, context chunk), all 4 of its query heads: RoPE, new K/V
-//         into the cache, scores, softmax partials, P.V partials
-//   o     merge the chunk partials, O, x += o
-//   up    RMSNorm, gate and up for the same rows, ffn = silu(g) * u
-//   down  down, x += down
-//
-// then the final norm.
-//
-// GEMV: BF16 weights row-major as vLLM holds them, a wave-wide 16-byte load reads 512 contiguous
-// bytes of one row; activations stay fp32 in LDS. Wave w of a block takes the w-th eighth of K,
-// the 8 partials are summed in LDS.
-//
-//   hipcc -O3 --offload-arch=gfx1201 -shared -fPIC [-DMK_MODEL_...] -o libmk_<model>_vllm_<arch>.so dense_vllm.hip
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+
+// Cooperative BF16 Qwen3-1.7B decode kernel for vLLM's paged KV cache.
+// One launch fuses embedding, the transformer layers, and final RMSNorm.
+// vLLM consumes the resulting hidden state for its LM head and sampler.
+// Derived from llama.cpp's src/megakernel/llama-bf16.hip.
 
 #include "common.h"
 
+#include <cstdio>
+#include <cstdlib>
+#include <vector>
+
 namespace mk_dense_impl {
 
-#if defined(MK_MODEL_QWEN3_1_7B)
 constexpr int kHidden = 2048;
 constexpr int kFF = 6144;
 constexpr int kHeads = 16;
 constexpr float kEps = 1e-6f;
 constexpr bool kQKNorm = true;
-#else
-constexpr int kHidden = 4096;
-constexpr int kFF = 14336;
-constexpr int kHeads = 32;
-constexpr float kEps = 1e-5f;
-constexpr bool kQKNorm = false;
-#endif
 constexpr int kKV = 8;
 constexpr int kDim = 128;
 constexpr int kRot = kDim / 2;
@@ -57,14 +29,12 @@ static_assert(kQPK == 2 || kQPK == 4, "attention maps 2 or 4 query heads per KV 
 static_assert(kHidden % 2048 == 0 && kFF % 2048 == 0, "GEMV splits K into 8 waves x multiples of 32 chunks");
 constexpr int kBlock = 256;
 constexpr int kWaves = kBlock / 32;
-#ifndef MK_GRID
-#if !defined(MK_STANDALONE) && defined(__gfx1151__)
-#define MK_GRID 40  // the host pass still sees 64: mk_vllm_dense_create asks the device
+#if defined(__gfx1151__)
+constexpr int kGrid = 40;
 #else
-#define MK_GRID 64
+// The host queries the actual value from the device kernel.
+constexpr int kGrid = 64;
 #endif
-#endif
-constexpr int kGrid = MK_GRID;  // blocks (64 on gfx1201 and gfx1100, 40 on gfx1151)
 constexpr int kMaxChunk = 1024;
 constexpr int kMaxSplits = 64;
 // Row blocks of 32 rows per stage, and how many each block takes (row block b0 + kGrid * k).
@@ -75,9 +45,6 @@ constexpr int kKQKV = per_block(kRbQKV), kKO = per_block(kRbH), kKGU = per_block
 constexpr int cmax(int a, int b) { return a > b ? a : b; }
 // Row block rb of a stage with n row blocks exists (always, when kGrid divides n).
 __device__ __forceinline__ constexpr bool has_rb(int rb, int n) { return n % kGrid == 0 || rb < n; }
-constexpr int kProbeLayer = 5;
-constexpr int kProbeBase = 192;
-constexpr int kMaxSteps = 4096;
 
 struct Layer {
   struct MatrixView {
@@ -126,9 +93,7 @@ struct Args {
   float* part_l;
   uint16_t* const* kcache;  // [layer] -> BF16 [cell][kv][dim]: vLLM's kv_cache[0]
   uint16_t* const* vcache;  // [layer] -> vLLM's kv_cache[1]
-  float* trace;
   unsigned* bar_count;
-  unsigned long long* stamps;
   unsigned* keepalive;  // host memory written once per layer (mk_keepalive), null to skip
   unsigned* status;     // host memory: the watchdog flag after each step (mk_status), null to skip
 };
@@ -369,7 +334,7 @@ __device__ void attention(const Args& a, Smem& sm, int layer, int pos, int conte
   const int ntok = context_len;
   const float scale = 1.f / sqrtf((float)kDim);
 
-  if (t < kRot) {  // vLLM's own (llama3-scaled) table, so rotations match its prefill exactly
+  if (t < kRot) {  // vLLM's RoPE cache, so rotations match its prefill exactly
     const uint16_t* row = a.cos_sin + (size_t)pos * kDim;
     s.cs[t] = bf16_to_f32(row[t]);
     s.sn[t] = bf16_to_f32(row[kRot + t]);
@@ -382,7 +347,7 @@ __device__ void attention(const Args& a, Smem& sm, int layer, int pos, int conte
     const int g = item / nchunk, c = item % nchunk;
     const int t0 = c * chunk, t1 = min(t0 + chunk, ntok);
 
-    // RoPE for the 4 query heads (and the new K, V when this chunk holds pos).
+    // RoPE for the query heads (and the new K, V when this chunk holds pos).
     float qa = a.q[(kQPK * g + h0) * kDim + i], qb = kQPK == 4 ? a.q[(kQPK * g + h0 + 2) * kDim + i] : 0.f;
     const bool last = t1 == ntok;
     float kr = last && h0 == 0 ? a.k[g * kDim + i] : 0.f;
@@ -559,18 +524,15 @@ __host__ __device__ inline void attn_chunks(int ntok, int& nchunk, int& chunk) {
 
 // ------------------------------------------------------------------ kernel
 __device__ __forceinline__ void decode_step(const Args& a, Smem& sm, int pos, int context_len, int current_slot,
-                                            int token, unsigned& my_gen, unsigned long long* stamps, float* trace) {
+                                            int token, unsigned& my_gen) {
   const int t = threadIdx.x, lane = t & 31, wv = t >> 5;
   const int b0 = blockIdx.x;
   constexpr int KCH = kHidden / 8 / kWaves;  // chunks per wave for K = hidden
   constexpr int KCF = kFF / 8 / kWaves;
-  int ns = 0;
-  stamp(stamps, ns);
 
   for (int e = blockIdx.x * kBlock + t; e < kHidden; e += gridDim.x * kBlock)
     a.x[e] = bf16_to_f32(a.emb[(unsigned)token * kHidden + e]);
   grid_barrier(a.bar_count, my_gen);
-  stamp(stamps, ns);
 
   int nchunk, chunk;
   attn_chunks(context_len, nchunk, chunk);
@@ -578,11 +540,6 @@ __device__ __forceinline__ void decode_step(const Args& a, Smem& sm, int pos, in
   for (int layer = 0; layer < a.n_layers; layer++) {
     mk_keepalive(a.keepalive, layer);
     const Layer L = a.layers[layer];
-    auto sub = [&](int k) {
-      if (stamps && layer == kProbeLayer && blockIdx.x == 0 && t == 0) stamps[kProbeBase + k] = wall_clock64();
-    };
-    if (trace && blockIdx.x == 0)
-      for (int e = t; e < kHidden; e += kBlock) trace[(size_t)layer * kHidden + e] = a.x[e];
 
     {  // qkv: Q kRbQ row blocks, K and V kRbK each -> kKQKV per block
       float v[kG][8], w[kG][8];
@@ -591,7 +548,6 @@ __device__ __forceinline__ void decode_step(const Args& a, Smem& sm, int pos, in
       groups_rmsnorm(sm, v, w);
       store_groups(sm.u.h.x, v);
       lds_sync();
-      sub(0);
       float p[kKQKV][1];
 #pragma unroll
       for (int r = 0; r < kKQKV; r++) {
@@ -608,21 +564,17 @@ __device__ __forceinline__ void decode_step(const Args& a, Smem& sm, int pos, in
         else if (rb < kRbQ + kRbK) a.k[(rb - kRbQ) * 32 + lane] = tot[0];
         else a.v[(rb - kRbQ - kRbK) * 32 + lane] = tot[0];
       }
-      sub(1);
     }
     grid_barrier(a.bar_count, my_gen);
-    stamp(stamps, ns);
 
     attention(a, sm, layer, pos, context_len, current_slot, nchunk, chunk);
     grid_barrier(a.bar_count, my_gen);
-    stamp(stamps, ns);
 
     {  // o: kRbH row blocks -> kKO per block; x += o
       float v[kG][8];
       attention_merge(a, v, nchunk);
       store_groups(sm.u.h.x, v);
       lds_sync();
-      sub(2);
       float p[kKO][1];
 #pragma unroll
       for (int r = 0; r < kKO; r++)
@@ -632,10 +584,8 @@ __device__ __forceinline__ void decode_step(const Args& a, Smem& sm, int pos, in
       int r;
       if (reduce_partials(sm.u.h.part, p, tot, r) && has_rb(b0 + kGrid * r, kRbH))
         a.x[(b0 + kGrid * r) * 32 + lane] += tot[0];
-      sub(3);
     }
     grid_barrier(a.bar_count, my_gen);
-    stamp(stamps, ns);
 
     {  // gate, up: kRbF row blocks each -> kKGU per block
       float v[kG][8], w[kG][8];
@@ -644,7 +594,6 @@ __device__ __forceinline__ void decode_step(const Args& a, Smem& sm, int pos, in
       groups_rmsnorm(sm, v, w);
       store_groups(sm.u.h.x, v);
       lds_sync();
-      sub(4);
       // The loop stays rolled and its partials go straight to LDS: a register array
       // indexed by the rolled loop would live in scratch.
 #pragma unroll 1
@@ -675,17 +624,14 @@ __device__ __forceinline__ void decode_step(const Args& a, Smem& sm, int pos, in
           }
         }
       }
-      sub(5);
     }
     grid_barrier(a.bar_count, my_gen);
-    stamp(stamps, ns);
 
     {  // down: kRbH row blocks over K = kFF -> kKD per block; x += down
       const float4* src = (const float4*)a.ffn;
       float4* dst = (float4*)sm.u.f.x;
       for (int e = t; e < kFF / 4; e += kBlock) dst[e] = src[e];
       lds_sync();
-      sub(6);
       float p[kKD][1];
 #pragma unroll
       for (int r = 0; r < kKD; r++)
@@ -695,14 +641,10 @@ __device__ __forceinline__ void decode_step(const Args& a, Smem& sm, int pos, in
       int r;
       if (reduce_partials(sm.u.f.part, p, tot, r) && has_rb(b0 + kGrid * r, kRbH))
         a.x[(b0 + kGrid * r) * 32 + lane] += tot[0];
-      sub(7);
     }
     grid_barrier(a.bar_count, my_gen);
-    stamp(stamps, ns);
   }
 
-  if (trace && blockIdx.x == 0)
-    for (int e = t; e < kHidden; e += kBlock) trace[(size_t)a.n_layers * kHidden + e] = a.x[e];
 
   {  // final RMSNorm: every block has x after the last barrier; block 0 writes it for vLLM's LM head
     float v[kG][8], w[kG][8];
@@ -714,7 +656,6 @@ __device__ __forceinline__ void decode_step(const Args& a, Smem& sm, int pos, in
     if (blockIdx.x == 0)
       for (int e = t; e < kHidden; e += kBlock) a.out_hidden[e] = f32_to_bf16(sm.u.h.x[e]);
   }
-  stamp(stamps, ns);
 }
 
 __device__ __forceinline__ bool load_step_metadata(const Args& a, int& pos, int& context_len, int& current_slot) {
@@ -771,7 +712,7 @@ __global__ void __launch_bounds__(kBlock) decode(Args a) {
   int current_slot = 0;
   if (!load_step_metadata(a, pos, context_len, current_slot)) return;
   unsigned my_gen = 0;
-  decode_step(a, sm, pos, context_len, current_slot, a.input_ids[0], my_gen, a.stamps, a.trace);
+  decode_step(a, sm, pos, context_len, current_slot, a.input_ids[0], my_gen);
   mk_status(a.status, a.bar_count);
 }
 
@@ -779,7 +720,6 @@ __global__ void check_decode_health(const unsigned* error) {
   if (__hip_atomic_load(error, __ATOMIC_RELAXED, AGENT)) __builtin_trap();
 }
 
-static int barriers_per_step(int n_layers) { return 5 * n_layers + 1; }
 }  // namespace mk_dense_impl
 
 // ------------------------------------------------------------------ vLLM entry
@@ -982,7 +922,6 @@ int mk_vllm_dense_launch(mk_vllm_dense* mk, const int* input_ids, const long lon
 int mk_vllm_dense_status(mk_vllm_dense* mk) { return mk->status ? (int)*mk->status : 0; }
 
 int mk_vllm_dense_max_ctx() { return kMaxChunk * kMaxSplits; }
-int mk_vllm_dense_grid(mk_vllm_dense* mk) { return mk->grid; }
 
 void mk_vllm_dense_free(mk_vllm_dense* mk) {
   if (!mk) return;
