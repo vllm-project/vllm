@@ -9,7 +9,7 @@ import pytest
 import vllm.config.vllm as vllm_config_module
 import vllm.v1.worker.iteration_timing as iteration_timing
 from vllm.compilation.cuda_graph import CUDAGraphStat
-from vllm.config import VllmConfig
+from vllm.config import DeviceConfig, VllmConfig
 from vllm.v1.core.sched.output import IterationDetails
 from vllm.v1.executor.multiproc_executor import MultiprocExecutor
 from vllm.v1.metrics import loggers
@@ -143,7 +143,7 @@ def test_record_carries_the_scheduled_workload(gpu):
     assert dummy.is_dummy and dummy.scheduled_workload is None
 
 
-def test_delayed_records_carry_their_own_cudagraph_stats(gpu, monkeypatch):
+def test_delayed_records_carry_their_own_cudagraph_stats(gpu, caplog_vllm):
     worker = FakeWorker()
     full = CUDAGraphStat(3, 4, 1, "FULL")
     piecewise = CUDAGraphStat(5, 8, 3, "PIECEWISE")
@@ -162,16 +162,12 @@ def test_delayed_records_carry_their_own_cudagraph_stats(gpu, monkeypatch):
     assert second.cudagraph_stats == piecewise
     assert dummy.is_dummy and dummy.cudagraph_stats is None
 
-    info = Mock()
-    monkeypatch.setattr(loggers.logger, "info", info)
-    stat_logger = SimpleNamespace(
-        kv_cache_device="GPU", _log_prefix_for_engine=lambda engine_idx: ""
-    )
-    for record in (first, second, dummy):
-        loggers.LoggingStatLogger._log_iteration(
-            stat_logger, record, SchedulerStats(), 0
-        )
-    messages = [call.args[0] % call.args[1:] for call in info.call_args_list]
+    config = VllmConfig(device_config=DeviceConfig(device="cpu"))
+    stat_logger = loggers.LoggingStatLogger(config)
+    stats = SchedulerStats(iteration_records=[first, second, dummy])
+    stat_logger.record(stats, iteration_stats=None)
+    messages = [msg for msg in caplog_vllm.messages if "Iteration(" in msg]
+    assert len(messages) == 3
     assert "CUDA graph mode: FULL, graph tokens (unpadded/padded): 3/4" in messages[0]
     assert "CUDA graph mode: PIECEWISE" in messages[1]
     assert "graph tokens (unpadded/padded): 5/8" in messages[1]
