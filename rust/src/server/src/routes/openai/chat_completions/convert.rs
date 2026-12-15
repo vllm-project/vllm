@@ -24,8 +24,9 @@ use crate::routes::openai::utils::{
     resolve_beam_search, resolve_generation_prompt_truncation, resolve_n,
 };
 use crate::utils::{
-    ResolvedRequestContext, convert_logit_bias, merge_ec_transfer_params, merge_kv_transfer_params,
-    resolve_session_id, strip_system_billing_headers,
+    RenderMessagesReason, ResolvedRequestContext, convert_logit_bias, merge_ec_transfer_params,
+    merge_kv_transfer_params, resolve_forwarded_prompt_token_ids, resolve_session_id,
+    strip_system_billing_headers, take_kv_prompt_token_ids,
 };
 
 /// Lowered chat request plus the public response metadata carried by every SSE
@@ -71,6 +72,28 @@ pub(super) struct ResponseOptions {
     pub return_weight_versions: bool,
     /// Whether the request forces one named function tool.
     pub is_named_tool_choice: bool,
+}
+
+/// Take the prompt token IDs a prefill stage forwarded in
+/// `kv_transfer_params`, like Python's `_reused_prompt_token_ids`.
+///
+/// Both pre-rendered keys are always removed, so they never reach the engine.
+/// Returns `None` when `messages` must be rendered instead.
+pub(super) fn take_forwarded_prompt_token_ids(
+    request: &mut ChatCompletionRequest,
+    trusted: bool,
+) -> Result<Option<Vec<u32>>, ApiError> {
+    let token_ids = take_kv_prompt_token_ids(request.kv_transfer_params.as_mut());
+    let render_reason = if request.echo {
+        Some(RenderMessagesReason::Echo)
+    } else if request.return_prompt_text == Some(true) {
+        Some(RenderMessagesReason::ReturnPromptText)
+    } else if request.media_modalities().next().is_some() {
+        Some(RenderMessagesReason::Media)
+    } else {
+        None
+    };
+    resolve_forwarded_prompt_token_ids(token_ids, trusted, render_reason)
 }
 
 /// Validate and lower one OpenAI chat completion request into the internal chat
@@ -232,6 +255,7 @@ pub(super) fn prepare_chat_request(
         session_id,
         lora_request: lora_resolution.lora_request.clone(),
         return_prompt_text: request.return_prompt_text.unwrap_or(false),
+        forwarded_prompt_token_ids: None,
     };
 
     Ok(PreparedRequest {
@@ -534,7 +558,7 @@ mod tests {
     };
     use vllm_tokenizer::{Tokenizer, test_utils::TestTokenizer};
 
-    use super::prepare_chat_request;
+    use super::{prepare_chat_request, take_forwarded_prompt_token_ids};
     use crate::lora::LoraModelResolution;
     use crate::model_names::ServedModelNames;
     use crate::routes::openai::chat_completions::types::{
@@ -2378,6 +2402,35 @@ mod tests {
         assert_eq!(
             prepared.chat_request.chat_options.generation_prompt_mode,
             GenerationPromptMode::StartNewAssistant
+        );
+    }
+
+    /// Both pre-rendered keys leave `kv_transfer_params`, and messages with media
+    /// are rendered so the model sees the media, even on a trusted server.
+    #[test]
+    fn take_forwarded_prompt_token_ids_ignores_media_and_drops_features() {
+        let take = |body: serde_json::Value| {
+            let mut request: ChatCompletionRequest = serde_json::from_value(body).unwrap();
+            let ids = take_forwarded_prompt_token_ids(&mut request, true).unwrap();
+            (ids, request.kv_transfer_params)
+        };
+        let image = json!([{"type": "image_url", "image_url": {"url": "https://x/a.png"}}]);
+
+        let (ids, params) = take(json!({
+            "messages": [{"role": "user", "content": image}],
+            "kv_transfer_params": {"prompt_token_ids": [1, 2], "prompt_features": {}}
+        }));
+        assert_eq!(ids, None);
+        assert_eq!(serde_json::to_value(params).unwrap(), json!({}));
+
+        let (ids, params) = take(json!({
+            "messages": [{"role": "user", "content": "hello"}],
+            "kv_transfer_params": {"prompt_features": {}, "do_remote_prefill": true}
+        }));
+        assert_eq!(ids, None);
+        assert_eq!(
+            serde_json::to_value(params).unwrap(),
+            json!({"do_remote_prefill": true})
         );
     }
 }

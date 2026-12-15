@@ -269,6 +269,13 @@ impl ChatBackend for FrontendBackend {
 struct JoinedTextRenderer;
 
 impl ChatRenderer for JoinedTextRenderer {
+    fn template_kwargs(
+        &self,
+        _request: &ChatRequest,
+    ) -> vllm_chat::Result<HashMap<String, serde_json::Value>> {
+        Ok(Default::default())
+    }
+
     fn render(&self, request: &ChatRequest) -> vllm_chat::Result<RenderedPrompt> {
         let text = request
             .messages

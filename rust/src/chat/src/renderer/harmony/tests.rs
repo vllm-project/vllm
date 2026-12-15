@@ -18,7 +18,8 @@ use crate::EffortValue;
 use crate::error::{Error, ErrorKind};
 use crate::event::{AssistantContentBlock, AssistantToolCall};
 use crate::renderer::test_utils::{
-    FixtureFile, FixtureRequestOptions, fixture_chat_request, tool_search_request,
+    FixtureFile, FixtureRequestOptions, fixture_chat_request, render_checking_template_kwargs,
+    tool_search_request,
 };
 use crate::request::{ChatContentPart, ChatMessage, ChatRequest, GenerationPromptMode};
 
@@ -204,7 +205,7 @@ fn normalized_reasoning_respects_harmony_capability_and_deployment_effort() {
         .chat_options
         .template_kwargs
         .insert("enable_thinking".into(), serde_json::json!(true));
-    let rendered = renderer.render(&request).unwrap();
+    let rendered = render_checking_template_kwargs(&renderer, &request);
     let prompt = test_tokenizer()
         .decode(&rendered.prompt.into_token_ids().unwrap(), false)
         .unwrap();

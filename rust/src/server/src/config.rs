@@ -127,6 +127,10 @@ pub struct ApiServerOptions {
     /// accepts no other level there.
     #[educe(Default(expression = Some(LogLevel::Debug)))]
     pub request_body_log_level: Option<LogLevel>,
+    /// Submit `kv_transfer_params.prompt_token_ids` in place of rendering
+    /// `messages` on chat completions, Messages and Responses: set with a
+    /// non-offload KV transfer connector or `--enable-prompt-token-ids`.
+    pub trust_forwarded_prompt_token_ids: bool,
 }
 
 /// The Decisions API read strategies the Rust frontend implements, named
