@@ -13,7 +13,6 @@ import torch
 import vllm.envs as envs
 from vllm.config.mamba import MambaBackendEnum
 from vllm.logger import init_logger
-from vllm.model_executor.layers.mamba.mamba_mixer import MambaMixer
 from vllm.model_executor.layers.mamba.mamba_mixer2 import MambaMixer2
 from vllm.model_executor.layers.mamba.ops.mamba_ssm import (
     has_static_ssm_configs,
@@ -58,17 +57,10 @@ def discover_ssu_shapes(worker: Worker) -> set[SSUShape]:
     dtype = worker.model_config.dtype
     shapes: set[SSUShape] = set()
     for module in worker.get_model().modules():
-        if isinstance(module, MambaMixer2):
-            if module.use_replayssm:
-                continue
-            nheads, headdim, dstate = module.get_state_shape()[1]
-            ngroups = module.n_groups // module.tp_size
-        elif isinstance(module, MambaMixer):
-            # Mamba-1 state is (dim, dstate); the SSU wrapper treats it as one head.
-            headdim, dstate = module.get_state_shape()[1]
-            nheads, ngroups = 1, 1
-        else:
+        if not isinstance(module, MambaMixer2) or module.use_replayssm:
             continue
+        nheads, headdim, dstate = module.get_state_shape()[1]
+        ngroups = module.n_groups // module.tp_size
         state_dtype = module.get_state_dtype()[1]
         shapes.add(SSUShape(headdim, dstate, nheads, ngroups, dtype, state_dtype))
     return shapes

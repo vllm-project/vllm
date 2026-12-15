@@ -1,13 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import json
+from dataclasses import replace
 from itertools import product
-from types import SimpleNamespace
 
 import pytest
 import torch
 
-from vllm.config.mamba import MambaBackendEnum
+from vllm.config import CacheConfig
+from vllm.distributed.parallel_state import get_world_group
+from vllm.model_executor.layers.mamba.mamba_mixer2 import MambaMixer2
 from vllm.model_executor.layers.mamba.ops import ssu_tuning
 from vllm.model_executor.layers.mamba.ops.mamba_ssm import (
     _get_default_ssm_launch_config,
@@ -84,19 +86,31 @@ def test_winner_must_beat_the_default_by_a_margin(
     assert tune_ssu_case(CASE) == {"BLOCK_SIZE_M": chosen[0], "num_warps": chosen[1]}
 
 
-def _worker(max_num_seqs):
-    return SimpleNamespace(
-        vllm_config=SimpleNamespace(
-            mamba_config=SimpleNamespace(backend=MambaBackendEnum.TRITON)
-        ),
-        scheduler_config=SimpleNamespace(max_num_seqs=max_num_seqs),
+@pytest.fixture
+def worker(gpu_model_runner_for_requests):
+    from vllm.v1.worker.gpu_worker import Worker
+
+    runner = gpu_model_runner_for_requests
+    runner.model = MambaMixer2(
+        hidden_size=256,
+        ssm_state_size=16,
+        conv_kernel_size=4,
+        intermediate_size=512,
+        use_conv_bias=True,
+        use_bias=False,
+        num_heads=8,
+        head_dim=64,
+        model_config=runner.model_config,
+        cache_config=CacheConfig(mamba_ssm_cache_dtype="float32"),
     )
+    worker = Worker(runner.vllm_config, 0, 0, "env://")
+    worker.model_runner = runner
+    return worker
 
 
 @pytest.fixture
 def ssu_table(monkeypatch, tmp_path):
     monkeypatch.setenv("VLLM_TRITON_AUTOTUNE_CACHE_DIR", str(tmp_path / "autotune"))
-    monkeypatch.setattr(mamba_ssu_autotune, "discover_ssu_shapes", lambda w: {SHAPE})
     get_ssm_configs.cache_clear()
     _try_get_optimal_ssm_config_cached.cache_clear()
     yield mamba_ssu_autotune.MambaSSUConfigTable()
@@ -104,21 +118,25 @@ def ssu_table(monkeypatch, tmp_path):
     _try_get_optimal_ssm_config_cached.cache_clear()
 
 
-def test_table_fills_missing_configs_then_has_nothing_left(ssu_table):
-    worker = _worker(max_num_seqs=8)
-    world = SimpleNamespace(rank_in_group=0, world_size=1, cpu_group=None)
-    results = run_config_tuning([ssu_table], worker, world)
+def test_table_fills_missing_configs_then_has_nothing_left(ssu_table, worker):
+    assert mamba_ssu_autotune.discover_ssu_shapes(worker) == {
+        replace(SHAPE, dtype=worker.model_config.dtype)
+    }
+    worker.scheduler_config.max_num_seqs = 8
+    results = run_config_tuning([ssu_table], worker, get_world_group())
     assert len(results) == 2  # request batches 1 and 8
     assert set(get_ssm_configs(64, 16, "float32")) == {8, 64}  # batch * nheads
     assert ssu_table.pending_items(worker) == []
     # A later server with more requests only tunes the new request batches.
-    pending = ssu_table.pending_items(_worker(max_num_seqs=64))
+    worker.scheduler_config.max_num_seqs = 64
+    pending = ssu_table.pending_items(worker)
     assert sorted(item.bucket for item in pending) == [16, 32, 64]
 
 
-def test_user_table_covers_the_whole_shape(ssu_table, monkeypatch, tmp_path):
+def test_user_table_covers_the_whole_shape(ssu_table, worker, monkeypatch, tmp_path):
     name = get_ssm_config_file_name(64, 16, "float32", get_ssm_device_name())
     config = {"8": {"BLOCK_SIZE_M": 16, "num_warps": 4}}
     (tmp_path / name).write_text(json.dumps(config))
     monkeypatch.setenv("VLLM_TUNED_CONFIG_FOLDER", str(tmp_path))
-    assert ssu_table.pending_items(_worker(max_num_seqs=1024)) == []
+    worker.scheduler_config.max_num_seqs = 1024
+    assert ssu_table.pending_items(worker) == []
