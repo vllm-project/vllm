@@ -14,10 +14,7 @@ from vllm.model_executor.layers.mamba.mamba_utils import MambaStateCopyFuncsByTy
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadataBuilder
-from vllm.v1.attention.backends.mamba2_attn import (
-    Mamba2AttentionMetadata,
-    Mamba2AttentionMetadataBuilder,
-)
+from vllm.v1.attention.backends.mamba2_attn import Mamba2AttentionMetadataBuilder
 from vllm.v1.attention.backends.short_conv_attn import (
     PleShortConvAttentionMetadataBuilder,
     ShortConvAttentionMetadataBuilder,
@@ -104,9 +101,10 @@ class MambaHybridModelState(DefaultModelState):
         # the postprocess copy machinery, so the per-step src columns and the
         # running state_idx are kept GPU-resident.
         self.prefix_caching = self.cache_config.enable_prefix_caching
+        self.num_speculative_tokens = vllm_config.num_spec_tokens_for_verification
         self._mamba_num_accepted_tokens_batch = (
             torch.ones(self.max_num_reqs, dtype=torch.int32, device=self.device)
-            if self.prefix_caching and vllm_config.num_speculative_tokens > 0
+            if self.prefix_caching and self.num_speculative_tokens > 0
             else None
         )
         self._use_replayssm_trackers = vllm_config.use_replayssm_trackers
@@ -287,7 +285,7 @@ class MambaHybridModelState(DefaultModelState):
         # compute them during actual (non-capture) forward execution.
         num_accepted_tokens = None
         num_decode_draft_tokens_cpu = None
-        if not for_capture and self.vllm_config.num_speculative_tokens > 0:
+        if not for_capture and self.num_speculative_tokens > 0:
             accepted_batch = self._mamba_num_accepted_tokens_batch
             if accepted_batch is None:
                 num_accepted_tokens = self.num_accepted_tokens_gpu.new_ones(num_reqs)
@@ -311,10 +309,7 @@ class MambaHybridModelState(DefaultModelState):
             is_decode = (
                 ~is_prefilling_np
                 & (input_batch.num_scheduled_tokens > 0)
-                & (
-                    input_batch.num_scheduled_tokens
-                    <= self.vllm_config.num_speculative_tokens + 1
-                )
+                & (input_batch.num_scheduled_tokens <= self.num_speculative_tokens + 1)
             )
             num_decode_draft_tokens_np[: input_batch.num_reqs] = np.where(
                 is_decode, num_draft_tokens_per_req, -1
@@ -373,20 +368,16 @@ class MambaHybridModelState(DefaultModelState):
         )
         if self._use_replayssm_trackers:
             self._replayssm_query_start_loc = None
-            mamba_metadata = next(
-                (
-                    metadata
-                    for metadata in attn_metadata.values()
-                    if isinstance(metadata, Mamba2AttentionMetadata)
-                ),
-                None,
-            )
+            ctx = self._mamba_ctx
+            replayssm = None if ctx is None else ctx.replayssm
             # Autotune dummy runs and draft capture can omit Mamba metadata.
-            if mamba_metadata is not None:
+            replayssm_prefilling = (
+                None
+                if replayssm is None
+                else replayssm.prefilling_rows(attn_metadata, num_reqs)
+            )
+            if replayssm_prefilling is not None:
                 self._replayssm_query_start_loc = input_batch.query_start_loc
-                replayssm_prefilling = (
-                    torch.arange(num_reqs, device="cpu") >= mamba_metadata.num_decodes
-                )
                 async_tensor_h2d(
                     replayssm_prefilling, out=self._is_prefilling_gpu[:num_reqs]
                 )
