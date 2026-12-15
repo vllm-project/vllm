@@ -68,6 +68,7 @@ from vllm.model_executor.layers.mamba.mamba_utils import (
     MambaStateDtypeCalculator,
     MambaStateShapeCalculator,
 )
+from vllm.model_executor.layers.utils import rocm_unquantized_gemm_dispatch
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
@@ -130,7 +131,6 @@ from vllm.sequence import IntermediateTensors
 from vllm.tokenizers.registry import cached_tokenizer_from_config
 
 from ..common.fused_gdn_gated_norm import fused_gdn_gated_rms_norm
-from .ops.split_k_linear import SplitKPartialsLinearMethod
 
 
 def _fused_gdn_gated_rms_norm(
@@ -138,6 +138,25 @@ def _fused_gdn_gated_rms_norm(
 ) -> torch.Tensor:
     fused_gdn_gated_rms_norm(out=out, **kwargs)
     return out
+
+
+# o_proj / out_proj leave split-K partials for the next norm up to this many tokens.
+SPLIT_K_NORM_MAX_TOKENS = 256
+
+
+class SplitKPartialsLinearMethod(UnquantizedLinearMethod):
+    """Unquantized GEMM that returns a split-K AITER Triton GEMM's fp32 partials
+    ([num_ksplit, M, N]) unreduced, for the following norm to reduce."""
+
+    def apply(
+        self,
+        layer: torch.nn.Module,
+        x: torch.Tensor,
+        bias: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        if not x.is_cuda or x.dim() != 2 or x.shape[0] > SPLIT_K_NORM_MAX_TOKENS:
+            return super().apply(layer, x, bias)
+        return rocm_unquantized_gemm_dispatch(x, layer.weight, bias, skip_reduce=True)
 
 
 class Qwen3_5RMSNorm(nn.Module):
