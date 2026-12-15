@@ -138,7 +138,7 @@ class RocmAiterUnifiedAttentionMetadataBuilder(RocmAttentionMetadataBuilder):
 
     def build_for_cudagraph_capture(
         self, common_attn_metadata: CommonAttentionMetadata
-    ) -> RocmAttentionMetadata:
+    ) -> RocmAiterUnifiedAttentionMetadata:
         attn_metadata = self.build(0, common_attn_metadata, _allow_mixed_split=False)
         # Avoid capturing the real maximum sequence length while preserving
         # query_start_loc, which unified attention consumes during replay.
@@ -508,8 +508,12 @@ class RocmAiterUnifiedAttentionImpl(RocmAttentionImpl):
         block_table = attn_metadata.block_table
 
         if attn_metadata.causal:
-            num_dec = getattr(attn_metadata, "mixed_decode_num_reqs", 0)
-            if num_dec > 0:
+            if (
+                isinstance(attn_metadata, RocmAiterUnifiedAttentionMetadata)
+                and attn_metadata.mixed_decode_num_reqs > 0
+                and attn_metadata.mixed_prefill_cu_seqlens_q is not None
+            ):
+                num_dec = attn_metadata.mixed_decode_num_reqs
                 dec_toks = attn_metadata.mixed_decode_num_tokens
                 pref_cu_q = attn_metadata.mixed_prefill_cu_seqlens_q
                 num_reqs = num_dec + pref_cu_q.shape[0] - 1
