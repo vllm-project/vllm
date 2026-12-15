@@ -266,6 +266,7 @@ def _config(**over):
         compilation_config=SimpleNamespace(cudagraph_mode=mode),
         watchdog_config=SimpleNamespace(timeout=timeout),
         weight_transfer_config=transfer,
+        kernel_config=SimpleNamespace(monokernel_tp_experts=False),
     )
 
 

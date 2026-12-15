@@ -89,7 +89,7 @@ def checkpoint(tmp_path_factory):
     return path
 
 
-def _config(checkpoint, tp=8, ep=True, eager=False) -> VllmConfig:
+def _config(checkpoint, tp=8, ep=True, eager=False, tpx=False) -> VllmConfig:
     return VllmConfig(
         model_config=ModelConfig(
             model=str(checkpoint),
@@ -107,7 +107,7 @@ def _config(checkpoint, tp=8, ep=True, eager=False) -> VllmConfig:
         compilation_config=CompilationConfig(
             cudagraph_mode="NONE" if eager else "FULL_AND_PIECEWISE"
         ),
-        kernel_config=KernelConfig(monokernel=True),
+        kernel_config=KernelConfig(monokernel=True, monokernel_tp_experts=tpx),
     )
 
 
@@ -132,6 +132,13 @@ def test_config_refusal_lists_every_reason(tmp_path) -> None:
         f"built for {dict(zip(L.SHAPE_NAMES, L.SHAPES))}",
         "needs FULL CUDA graphs for decode",
     ]
+
+
+def test_config_takes_tp_experts_at_tep8_only(checkpoint) -> None:
+    assert _refusals(_config(checkpoint, tpx=True)) == []
+    assert _refusals(_config(checkpoint, tp=4)) == []
+    got = _refusals(_config(checkpoint, tp=4, tpx=True))
+    assert len(got) == 1 and got[0].startswith("monokernel_tp_experts needs TP8"), got
 
 
 def test_config_refuses_dbo(checkpoint) -> None:

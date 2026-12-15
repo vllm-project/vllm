@@ -141,6 +141,13 @@ def config_refusals(vllm_config) -> list[str]:
             "is not tested with a single graph routine (cudagraph_mode=FULL); "
             "use FULL_AND_PIECEWISE or FULL_DECODE_ONLY"
         )
+    if vllm_config.kernel_config.monokernel_tp_experts and pc.tensor_parallel_size < 8:
+        # the copy is the routed experts' size over the TP size, as large as the
+        # expert-parallel weights themselves
+        reasons.append(
+            "monokernel_tp_experts needs TP8: at a smaller TP size the sliced "
+            "copy of the routed experts does not fit next to the weights"
+        )
     if getattr(vllm_config, "weight_transfer_config", None):
         # the launch keeps weights it derives once after loading (the MXFP8
         # shared expert, TP-sharded experts); an update would leave them stale
