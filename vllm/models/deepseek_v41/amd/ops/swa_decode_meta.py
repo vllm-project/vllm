@@ -316,24 +316,25 @@ def build(builder, common_prefix_len, cam, fast_build, replay_start, metadata_cl
     is_valid_token = builder.is_valid_token[:num_decode_tokens]
     if replay_start is None:
         replay_start = builder.no_replay_start
-    launch(
-        slot_mapping,
-        is_valid_token,
-        indices,
-        builder.decode_swa_lens,
-        builder.decode_swa_ragged_indices_buffer,
-        builder.decode_swa_ragged_indptr_buffer,
-        builder.decode_swa_ragged_counts_buffer,
-        cam.query_start_loc,
-        cam.seq_lens,
-        token_to_req,
-        cam.block_table_tensor,
-        replay_start,
-        num_decode_tokens,
-        builder.window_size,
-        builder.block_size,
-        noncausal=noncausal,
-    )
+    if noncausal or not builder.decode_meta_prelaunched:
+        launch(
+            slot_mapping,
+            is_valid_token,
+            indices,
+            builder.decode_swa_lens,
+            builder.decode_swa_ragged_indices_buffer,
+            builder.decode_swa_ragged_indptr_buffer,
+            builder.decode_swa_ragged_counts_buffer,
+            cam.query_start_loc,
+            cam.seq_lens,
+            token_to_req,
+            cam.block_table_tensor,
+            replay_start,
+            num_decode_tokens,
+            builder.window_size,
+            builder.block_size,
+            noncausal=noncausal,
+        )
 
     # These are the fields DeepseekSparseSWAMetadataBuilder.build returns for
     # a batch without prefill tokens, and the ragged views
