@@ -190,8 +190,8 @@ async fn messages_forwards_json_schema_to_engine() {
             let sampling_params = request.sampling_params.as_ref().unwrap();
             let structured_outputs = sampling_params.structured_outputs.as_ref().unwrap();
             assert_eq!(
-                structured_outputs.params,
-                vllm_engine_core_client::protocol::structured_outputs::StructuredOutputsParams::json(expected_schema),
+                structured_outputs,
+                &vllm_engine_core_client::protocol::structured_outputs::StructuredOutputsParams::json(expected_schema),
             );
             let tokens = decode_prompt_token_ids(request).unwrap();
             let prompt = fake_chat_tokenizer().decode(&tokens, false).unwrap();

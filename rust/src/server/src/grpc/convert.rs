@@ -657,7 +657,6 @@ mod tests {
     use prost::Message as _;
     use vllm_engine_core_client::protocol::output::{RequestError, StopReason};
     use vllm_engine_core_client::protocol::sampling_mask::SamplingMask;
-    use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputBackend;
     use vllm_text::{
         FinishReason, Finished, Prompt, SamplingHints, SamplingLimits, lower_sampling_params,
     };
@@ -764,7 +763,6 @@ mod tests {
                     model_vocab_size: 512,
                     tokenizer_vocab_size: 512,
                 },
-                StructuredOutputBackend::Xgrammar,
                 &TestTokenizer::new(),
             )
             .unwrap()
@@ -801,7 +799,6 @@ mod tests {
                     model_vocab_size: 512,
                     tokenizer_vocab_size: 512,
                 },
-                StructuredOutputBackend::Xgrammar,
                 &TestTokenizer::new(),
             )
             .unwrap();
@@ -837,7 +834,6 @@ mod tests {
                 model_vocab_size: 512,
                 tokenizer_vocab_size: 512,
             },
-            StructuredOutputBackend::Xgrammar,
             &TestTokenizer::new(),
         )
         .unwrap()
@@ -877,7 +873,6 @@ mod tests {
                 model_vocab_size: 512,
                 tokenizer_vocab_size: 512,
             },
-            StructuredOutputBackend::Xgrammar,
             &TestTokenizer::new(),
         );
         assert!(
@@ -1018,7 +1013,6 @@ mod tests {
                         model_vocab_size: 512,
                         tokenizer_vocab_size: 512,
                     },
-                    StructuredOutputBackend::Xgrammar,
                     &TestTokenizer::new(),
                 )
                 .expect("reasoning controls lower to engine")
@@ -1236,7 +1230,6 @@ mod tests {
                     model_vocab_size: 512,
                     tokenizer_vocab_size: 512,
                 },
-                StructuredOutputBackend::Xgrammar,
                 1,
                 &TestTokenizer::new(),
             )
@@ -1285,7 +1278,6 @@ mod tests {
                         model_vocab_size: 512,
                         tokenizer_vocab_size: 512,
                     },
-                    StructuredOutputBackend::Xgrammar,
                     &TestTokenizer::new(),
                 )
                 .unwrap()
