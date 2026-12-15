@@ -339,7 +339,9 @@ reattached to the launcher.
 Use `POST /sleep?level=3&mode=wait` (or `mode=abort`) on an idle engine to
 hibernate the EngineCore (returns `409` if requests are active), and
 `POST /wake_up` to restore it. `/health` stays `200` as a liveness probe while
-hibernated and returns `503` if the snapshot enters `FAILED`; use
+hibernated and returns `503` if the snapshot enters `FAILED` (which also
+signals engine death to the API server; set `VLLM_KEEP_ALIVE_ON_ENGINE_DEATH=1`
+to keep the HTTP server up to inspect `/snapshot/status`); use
 `GET /snapshot/ready` for serving readiness and `GET /snapshot/status` to
 inspect the snapshot state. Keep the snapshot directory on a local,
 access-controlled filesystem and do not expose these development endpoints on a

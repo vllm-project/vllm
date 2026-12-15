@@ -83,6 +83,7 @@ class SnapshotTicket:
     root_pid: int
     marker_path: str
     root_cmdline: tuple[str, ...] = ()
+    process_tree: tuple[int, ...] = ()
 
     def identity(self, *, root_pid: int | None = None) -> dict[str, Any]:
         return {
@@ -154,6 +155,7 @@ class EngineSnapshotMiddleware:
             "/health",
             "/is_sleeping",
             "/metrics",
+            "/metrics/",
             "/ping",
             "/sleep",
             "/snapshot/ready",
@@ -302,6 +304,9 @@ class EngineSnapshotController:
         self._closing = threading.Event()
         self._lock_fd: int | None = None
         self._ticket: SnapshotTicket | None = None
+        self._active_task: (
+            tuple[asyncio.AbstractEventLoop, asyncio.Task[Any]] | None
+        ) = None
 
     def _set_status(self, **changes: Any) -> SnapshotStatus:
         with self._state_lock:
@@ -385,6 +390,12 @@ class EngineSnapshotController:
     def close(self) -> None:
         self._closing.set()
         self.provider.abort()
+        with self._state_lock:
+            active = self._active_task
+        if active is not None:
+            loop, task = active
+            with contextlib.suppress(RuntimeError):
+                loop.call_soon_threadsafe(task.cancel)
         with self._op_lock:
             snapshot_id = self.status.snapshot_id
             if snapshot_id is not None:
@@ -509,29 +520,42 @@ class EngineSnapshotController:
         Stops shielding immediately when server shutdown begins (`_closing`) so
         SIGTERM is never blocked for the full attach/prepare timeout.
         """
+        loop = asyncio.get_running_loop()
         task = asyncio.ensure_future(operation)
+        with self._state_lock:
+            self._active_task = (loop, task)
+            closing = self._closing.is_set()
+        if closing:
+            task.cancel()
         try:
-            return await asyncio.shield(task)
-        except asyncio.CancelledError:
-            while not task.done():
-                if self._closing.is_set():
-                    task.cancel()
-                    with contextlib.suppress(BaseException):
-                        await task
-                    raise
-                try:
-                    await asyncio.shield(task)
-                except asyncio.CancelledError:
-                    continue
-                except Exception:
-                    break
             try:
-                task.result()
+                return await asyncio.shield(task)
             except asyncio.CancelledError:
-                pass
-            except Exception:
-                logger.exception("Snapshot lifecycle failed after request cancellation")
-            raise
+                while not task.done():
+                    if self._closing.is_set():
+                        task.cancel()
+                        with contextlib.suppress(BaseException):
+                            await task
+                        raise
+                    try:
+                        await asyncio.shield(task)
+                    except asyncio.CancelledError:
+                        continue
+                    except Exception:
+                        break
+                try:
+                    task.result()
+                except asyncio.CancelledError:
+                    pass
+                except Exception:
+                    logger.exception(
+                        "Snapshot lifecycle failed after request cancellation"
+                    )
+                raise
+        finally:
+            with self._state_lock:
+                if self._active_task is not None and self._active_task[1] is task:
+                    self._active_task = None
 
     async def _detach_engine_io(self, ticket: SnapshotTicket) -> None:
         engine = self._require_engine()
@@ -576,6 +600,7 @@ class EngineSnapshotController:
             await asyncio.to_thread(
                 self._cleanup_consumed_snapshot, consumed_snapshot_id
             )
+        self._check_not_closing()
         status = self._set_status(
             state=SnapshotState.READY,
             generation=ticket.generation,
@@ -588,6 +613,8 @@ class EngineSnapshotController:
 
     def _cleanup_consumed_snapshot(self, snapshot_id: str) -> None:
         with self._op_lock:
+            if self._closing.is_set():
+                return
             try:
                 self.provider.cleanup_snapshot_dir(self.snapshot_root / snapshot_id)
             except Exception as exc:
@@ -787,7 +814,11 @@ class EngineSnapshotController:
                 self._check_not_closing()
                 staging.rename(committed)
                 Path(ticket.marker_path).unlink(missing_ok=True)
-                self._ticket = replace(ticket, root_cmdline=capture_result.root_cmdline)
+                self._ticket = replace(
+                    ticket,
+                    root_cmdline=capture_result.root_cmdline,
+                    process_tree=capture_result.process_tree,
+                )
                 status = self._set_status(
                     state=SnapshotState.HIBERNATED,
                     snapshot_id=ticket.snapshot_id,
@@ -812,7 +843,6 @@ class EngineSnapshotController:
         cleanup_paths: tuple[Path, ...] = (),
         discard_pid: int | None = None,
         use_handoff: bool = False,
-        notify_handoff_failed: bool = False,
     ) -> None:
         """Unified terminal-failure transition (caller must hold _op_lock)."""
         secondary: list[str] = []
@@ -827,12 +857,11 @@ class EngineSnapshotController:
             cleanup_error = self._discard_engine(discard_pid, use_handoff=use_handoff)
             if cleanup_error is not None:
                 secondary.append(f"engine cleanup: {cleanup_error}")
-                notify_handoff_failed = True
                 if _pid_alive(discard_pid):
                     remaining_pid = discard_pid
 
         full_error = f"{error_msg}; {'; '.join(secondary)}" if secondary else error_msg
-        if notify_handoff_failed and self.handoff is not None:
+        if self.handoff is not None:
             self.handoff.fail_snapshot(full_error)
 
         self._set_status(
@@ -866,7 +895,6 @@ class EngineSnapshotController:
                 cleanup_paths=(staging, committed),
                 discard_pid=None if source_exited else target_pid,
                 use_handoff=self.handoff is not None,
-                notify_handoff_failed=source_exited,
             )
             return
 
@@ -888,13 +916,7 @@ class EngineSnapshotController:
                 last_error=error_msg,
             )
         else:
-            self._set_status(
-                state=SnapshotState.FAILED,
-                snapshot_id=None,
-                root_pid=None,
-                last_error=error_msg,
-            )
-            self._clear_ticket()
+            self._enter_failed_state(error_msg)
 
     def _restore_blocking(
         self, ticket: SnapshotTicket, snapshot_dir: Path
@@ -910,6 +932,7 @@ class EngineSnapshotController:
                     snapshot_dir,
                     expected_root_pid=ticket.root_pid,
                     expected_cmdline=ticket.root_cmdline or None,
+                    expected_pids=ticket.process_tree or (ticket.root_pid,),
                 )
                 if not 1 <= result.root_pid <= _MAX_PID:
                     raise RuntimeError(f"invalid restored PID: {result.root_pid!r}")
@@ -935,7 +958,6 @@ class EngineSnapshotController:
                     cleanup_paths=(snapshot_dir,),
                     discard_pid=restored_pid if adopted else None,
                     use_handoff=adopted,
-                    notify_handoff_failed=not adopted,
                 )
                 raise
             finally:
@@ -960,7 +982,6 @@ class EngineSnapshotController:
                 cleanup_paths=cleanup_paths,
                 discard_pid=previous.root_pid,
                 use_handoff=True,
-                notify_handoff_failed=previous.root_pid is None,
             )
 
     def _peek_detach_marker_state(self, ticket: SnapshotTicket) -> str | None:
@@ -978,7 +999,8 @@ class EngineSnapshotController:
         if not isinstance(marker, dict):
             return None
         if (
-            marker.get("snapshot_id") == ticket.snapshot_id
+            marker.get("pid") == ticket.root_pid
+            and marker.get("snapshot_id") == ticket.snapshot_id
             and marker.get("nonce") == ticket.nonce
             and marker.get("generation") == ticket.generation
         ):

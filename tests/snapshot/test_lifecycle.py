@@ -94,7 +94,10 @@ class _FakeProvider:
                     proc.kill()
                     proc.wait(timeout=5)
         return SnapshotCaptureResult(
-            root_pid=root_pid, root_cmdline=("VLLM::EngineCore",), provider="fake"
+            root_pid=root_pid,
+            root_cmdline=("VLLM::EngineCore",),
+            process_tree=(root_pid, root_pid + 100_000),
+            provider="fake",
         )
 
     def restore(
@@ -103,6 +106,7 @@ class _FakeProvider:
         *,
         expected_root_pid: int,
         expected_cmdline: tuple[str, ...] | None = None,
+        expected_pids: tuple[int, ...] | None = None,
     ) -> tuple[SnapshotRestoreResult, int]:
         if self.restore_error is not None:
             exc = self.restore_error
@@ -110,6 +114,7 @@ class _FakeProvider:
             raise exc
         assert int((snapshot_dir / "root.pid").read_text()) == expected_root_pid
         assert expected_cmdline == ("VLLM::EngineCore",)
+        assert expected_pids == (expected_root_pid, expected_root_pid + 100_000)
         restored = _spawn_sigusr2_sleeper()
         self.procs.append(restored)
         return (
@@ -507,6 +512,7 @@ def test_capture_rollback_and_terminal_failure_discard_paths(
             def __init__(self, pid: int) -> None:
                 self.pid = pid
                 self.discarded = False
+                self.failed_reason: str | None = None
 
             def prepare_snapshot(self) -> int:
                 return self.pid
@@ -519,8 +525,8 @@ def test_capture_rollback_and_terminal_failure_discard_paths(
                 proc6.kill()
                 proc6.wait(timeout=5)
 
-            def fail_snapshot(self, _reason: str) -> None:
-                pass
+            def fail_snapshot(self, reason: str) -> None:
+                self.failed_reason = reason
 
         handoff6 = _TimeoutHandoff(proc6.pid)
         ctrl.handoff = handoff6  # type: ignore[assignment]
@@ -529,6 +535,7 @@ def test_capture_rollback_and_terminal_failure_discard_paths(
                 assert client.post("/sleep?level=3").status_code == 500
             assert ctrl.status.state is SnapshotState.FAILED
             assert handoff6.discarded
+            assert handoff6.failed_reason is not None
             assert proc6.returncode is not None
         finally:
             ctrl.close()
@@ -568,7 +575,8 @@ async def test_wake_cancellation_shielding_and_shutdown_order(
             assert ctrl.status.state is SnapshotState.FAILED
             assert not ctrl.gate.is_accepting
 
-            # Server close() unblocks a shielded task immediately on cancel.
+            # Server close() unblocks an already-shielded client-cancelled task
+            # AND cancels an active uncancelled task without waiting 300s.
             proc2 = _spawn_sigusr2_sleeper()
             procs.append(proc2)
             _, engine2, ctrl2, prov2 = _build_app(
@@ -579,11 +587,34 @@ async def test_wake_cancellation_shielding_and_shutdown_order(
             engine2.prepare_release = asyncio.Event()
             sleep_task = asyncio.create_task(ctrl2.sleep(3, "wait", True))
             await engine2.prepare_started.wait()
-            ctrl2.close()
             sleep_task.cancel()
+            await asyncio.sleep(0)
+            assert not sleep_task.done()
+            ctrl2.close()
             with pytest.raises(asyncio.CancelledError):
                 await asyncio.wait_for(sleep_task, timeout=2.0)
             assert prov2.aborted
+
+            proc3 = _spawn_sigusr2_sleeper()
+            procs.append(proc3)
+            _, engine3, ctrl3, prov3 = _build_app(
+                tmp_path / "w3", monkeypatch, procs=procs, root_pid=proc3.pid
+            )
+            assert ctrl3 is not None
+            engine3.prepare_started = asyncio.Event()
+            engine3.prepare_release = asyncio.Event()
+            sleep_task3 = asyncio.create_task(ctrl3.sleep(3, "wait", True))
+            await engine3.prepare_started.wait()
+            ctrl3.close()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(sleep_task3, timeout=2.0)
+            assert prov3.aborted
+
+            # _cleanup_consumed_snapshot() is a no-op once close() released flock.
+            leftover = ctrl3.snapshot_root / "snap-still-there"
+            leftover.mkdir(mode=0o700)
+            ctrl3._cleanup_consumed_snapshot("snap-still-there")
+            assert leftover.exists()
         finally:
             ctrl.close()
     finally:

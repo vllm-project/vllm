@@ -35,6 +35,7 @@ class SnapshotCaptureResult:
 
     root_pid: int
     root_cmdline: tuple[str, ...] = ()
+    process_tree: tuple[int, ...] = ()
     provider: str = "criu_cuda"
 
 
@@ -88,7 +89,10 @@ class CriuCudaSnapshotProvider:
         return cls(tools=tools, timeout_seconds=tools.timeout_s)
 
     def capture(self, root_pid: int, snapshot_dir: Path) -> SnapshotCaptureResult:
-        self.tools.validate_process_tree(root_pid)
+        with self._proc_lock:
+            if self._aborted:
+                raise RuntimeError("CRIU dump aborted by shutdown")
+        process_tree = self.tools.validate_process_tree(root_pid)
         root_cmdline = self.tools.process_command(root_pid)
         snapshot_dir.mkdir(parents=False, mode=0o700, exist_ok=False)
         images_dir = snapshot_dir / "images"
@@ -98,7 +102,12 @@ class CriuCudaSnapshotProvider:
         fd_map = snapshot_dir / "ignored-nvidia-fds.tsv"
         fd_map.touch(mode=0o600)
         remaps_before = self.tools.link_remap_names()
+        criu_started = False
         try:
+            with self._proc_lock:
+                if self._aborted:
+                    raise RuntimeError("CRIU dump aborted by shutdown")
+            criu_started = True
             self._run_criu(
                 "dump",
                 fd_map,
@@ -119,7 +128,7 @@ class CriuCudaSnapshotProvider:
             )
         except BaseException as primary:
             secondary = self._cleanup_new_link_remaps(remaps_before)
-            if not isinstance(primary, Exception):
+            if not isinstance(primary, Exception) or not criu_started:
                 raise
             detail = self._with_criu_log(primary, work_dir / "dump.log")
             # A CRIU dump timeout force-killed CRIU mid-ptrace; treat the
@@ -141,7 +150,11 @@ class CriuCudaSnapshotProvider:
                     f"{detail}\nCleanup errors: {'; '.join(secondary)}"
                 ) from primary
             raise detail from primary
-        return SnapshotCaptureResult(root_pid=root_pid, root_cmdline=root_cmdline)
+        return SnapshotCaptureResult(
+            root_pid=root_pid,
+            root_cmdline=root_cmdline,
+            process_tree=process_tree,
+        )
 
     def restore(
         self,
@@ -149,6 +162,7 @@ class CriuCudaSnapshotProvider:
         *,
         expected_root_pid: int,
         expected_cmdline: tuple[str, ...] | None = None,
+        expected_pids: tuple[int, ...] | None = None,
     ) -> tuple[SnapshotRestoreResult, int]:
         """Restore the EngineCore tree and return `(result, pinned_pidfd)`.
 
@@ -156,7 +170,7 @@ class CriuCudaSnapshotProvider:
         matching UID, command line, and restore-time watermark) and must adopt
         or close it.
         """
-        self.tools.probe_pids_free((expected_root_pid,))
+        self.tools.probe_pids_free(expected_pids or (expected_root_pid,))
         images_dir = snapshot_dir / "images"
         fd_map = snapshot_dir / "ignored-nvidia-fds.tsv"
         work_dir = snapshot_dir / f"restore-work-{uuid.uuid4().hex}"

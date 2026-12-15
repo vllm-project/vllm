@@ -447,10 +447,12 @@ class _AdoptedProcess:
     def exitcode(self) -> int | None:
         if self.is_alive():
             return None
-        if self._child_proc is not None:
+        with self._lock:
+            child_proc = self._child_proc
+        if child_proc is not None:
             with contextlib.suppress(Exception):
-                self._child_proc.join(timeout=0)
-            code = self._child_proc.exitcode
+                child_proc.join(timeout=0)
+            code = child_proc.exitcode
             return code if code is not None else -1
         return -1
 
@@ -495,6 +497,9 @@ class _AdoptedProcess:
 
     def kill_session(self, timeout: float = 5.0) -> None:
         """SIGKILL verified session members before killing the root leader."""
+        if not self.is_alive():
+            return
+        expected_uid = os.getuid()
         pidfd_send_signal = getattr(signal, "pidfd_send_signal", None)
         extra_fds: list[int] = []
         try:
@@ -504,7 +509,11 @@ class _AdoptedProcess:
                 except OSError:
                     continue
                 try:
-                    stat_text = (Path("/proc") / str(member_pid) / "stat").read_text()
+                    proc_dir = Path("/proc") / str(member_pid)
+                    if proc_dir.stat().st_uid != expected_uid:
+                        os.close(mfd)
+                        continue
+                    stat_text = (proc_dir / "stat").read_text()
                     end = stat_text.rfind(")")
                     fields = stat_text[end + 2 :].split() if end >= 0 else []
                     if len(fields) >= 4 and int(fields[3]) == self.pid:
@@ -542,22 +551,26 @@ class _AdoptedProcess:
                     os.close(mfd)
 
     def join(self, timeout: float | None = None) -> None:
-        if self._child_proc is not None:
-            with contextlib.suppress(Exception):
-                self._child_proc.join(timeout=timeout)
-            return
         with self._lock:
             pidfd = self._pidfd
-        if pidfd is None:
+            child_proc = self._child_proc
+        if pidfd is not None:
+            try:
+                poller = select.poll()
+                poller.register(pidfd, select.POLLIN | select.POLLHUP | select.POLLERR)
+                timeout_ms = None if timeout is None else max(0, int(timeout * 1000))
+                ready = poller.poll(timeout_ms)
+            except OSError as exc:
+                if exc.errno != errno.EBADF:
+                    raise
+                ready = [(pidfd, select.POLLHUP)]
+            if ready and child_proc is not None:
+                with contextlib.suppress(Exception):
+                    child_proc.join(timeout=0)
             return
-        try:
-            poller = select.poll()
-            poller.register(pidfd, select.POLLIN | select.POLLHUP | select.POLLERR)
-            timeout_ms = None if timeout is None else max(0, int(timeout * 1000))
-            poller.poll(timeout_ms)
-        except OSError as exc:
-            if exc.errno != errno.EBADF:
-                raise
+        if child_proc is not None:
+            with contextlib.suppress(Exception):
+                child_proc.join(timeout=0)
 
     def close(self) -> None:
         with self._lock:
@@ -764,13 +777,18 @@ class SnapshotProcessHandoff:
                     with self._lock:
                         if self._snapshot_failed is not None:
                             break
-                        ready = self._generation != generation or (
-                            self._snapshot_pid is None
-                            and any(proc.is_alive() for proc in self._pm.processes)
-                        )
-                    if ready:
+                        if self._generation != generation:
+                            self._replacement_event.clear()
+                            break
+                        if self._snapshot_pid is None:
+                            if any(proc.is_alive() for proc in self._pm.processes):
+                                self._replacement_event.clear()
+                                break
+                            self._snapshot_failed = (
+                                "EngineCore exited with no replacement"
+                            )
+                            break
                         self._replacement_event.clear()
-                        break
                     self._replacement_event.wait(timeout=1)
         finally:
             to_close: list[_AdoptedProcess] = []

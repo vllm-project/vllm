@@ -57,7 +57,7 @@ def test_criu_provider_capture_restore_link_remaps_and_preflight(
     tools, plugin_dir, shm_dir = _make_tools(tmp_path)
     provider = CriuCudaSnapshotProvider(tools=tools)
     monkeypatch.setattr(os, "geteuid", lambda: 0)
-    monkeypatch.setattr(tools, "_tree_pids", lambda pid: (pid,))
+    monkeypatch.setattr(tools, "_tree_pids", lambda pid: (pid, pid + 1))
     monkeypatch.setattr(tools, "_tcp_records", lambda: ())
     monkeypatch.setattr(tools, "process_command", lambda _pid: ("VLLM::EngineCore",))
 
@@ -68,10 +68,13 @@ def test_criu_provider_capture_restore_link_remaps_and_preflight(
     assert not (tmp_path / "blocked").exists()
 
     # Clean preflight: capture moves /dev/shm/link_remap.* into snapshot_dir,
-    # restore probes PID occupancy, pins session root, stages remaps back, and
-    # returns a caller-owned pidfd using symmetric _COMMON_CRIU_OPTIONS.
+    # restore probes full tree PID occupancy, pins session root, stages remaps
+    # back, and returns a caller-owned pidfd using symmetric _COMMON_CRIU_OPTIONS.
     monkeypatch.setattr(tools, "_descriptor_inventory", lambda tree: ((), {}))
-    monkeypatch.setattr(tools, "probe_pids_free", lambda pids: None)
+    probed_pids: list[tuple[int, ...]] = []
+    monkeypatch.setattr(
+        tools, "probe_pids_free", lambda pids: probed_pids.append(tuple(pids))
+    )
     r_fd, w_fd = os.pipe()
     os.close(w_fd)
     monkeypatch.setattr(tools, "pin_session_root", lambda pid, **_: os.dup(r_fd))
@@ -105,16 +108,21 @@ def test_criu_provider_capture_restore_link_remaps_and_preflight(
         cap = provider.capture(1234, snap_dir)
         assert cap.root_pid == 1234
         assert cap.root_cmdline == ("VLLM::EngineCore",)
+        assert cap.process_tree == (1234, 1235)
         assert not (shm_dir / "link_remap.42").exists()
         assert (
             snap_dir / "link-remaps" / "link_remap.42"
         ).read_bytes() == b"remap-bytes"
 
         res, restored_pidfd = provider.restore(
-            snap_dir, expected_root_pid=1234, expected_cmdline=cap.root_cmdline
+            snap_dir,
+            expected_root_pid=1234,
+            expected_cmdline=cap.root_cmdline,
+            expected_pids=cap.process_tree,
         )
         os.close(restored_pidfd)
         assert res.root_pid == 1234
+        assert probed_pids == [(1234, 1235)]
         assert not list(snap_dir.glob("restore-work-*"))
     finally:
         os.close(r_fd)
@@ -317,18 +325,27 @@ def test_criu_provider_fail_closed_timeout_and_sticky_abort(
         ["sudo", "-n", "kill", "-15", "--", "-9001"],
     ]
 
-    # Sticky abort prevents any later Popen spawn from hanging shutdown.
+    # Sticky abort prevents any later Popen or privileged subprocess calls.
     popen_called = False
+    run_called = False
 
     def _forbid_popen(*_: Any, **__: Any) -> Any:
         nonlocal popen_called
         popen_called = True
         raise AssertionError("Popen should not be called after abort()")
 
+    def _forbid_run(*_: Any, **__: Any) -> Any:
+        nonlocal run_called
+        run_called = True
+        raise AssertionError("subprocess.run should not be called after abort()")
+
     monkeypatch.setattr(subprocess, "Popen", _forbid_popen)
+    monkeypatch.setattr(subprocess, "run", _forbid_run)
     with pytest.raises(RuntimeError, match="aborted by shutdown"):
         provider.capture(5678, tmp_path / "snap_after_abort")
     assert not popen_called
+    assert not run_called
+    assert not (tmp_path / "snap_after_abort").exists()
 
 
 def _run_capture_catching(

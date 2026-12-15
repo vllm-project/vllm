@@ -394,6 +394,11 @@ def test_engine_snapshot_cli_args(serve_parser, monkeypatch):
         with pytest.raises(ValueError, match="single Python API server"):
             validate_parsed_serve_args(bad)
 
+    from vllm.entrypoints.cli.snapshot import validate_create_args
+
+    with pytest.raises(ValueError, match="--engine-snapshot-dir"):
+        validate_create_args(args)
+
 
 def test_chat_template_validation_for_sad_paths(serve_parser):
     """Ensure validation fails if the chat template doesn't exist."""

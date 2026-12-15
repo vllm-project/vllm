@@ -192,6 +192,32 @@ def test_handoff_replacement_shutdown_race_and_session_discard():
             handoff.adopt_restored_process(late.pid, pidfd=os.pidfd_open(late.pid))
         late.wait(timeout=5)
         assert late.returncode is not None
+
+        # cancel_snapshot() after the source already exited fails liveness
+        # cleanly instead of spinning in the replacement wait loop.
+        source2 = ctx.Process(target=time.sleep, args=(60.0,), name="EngineCore_0")
+        source2.start()
+        pm2 = _StubProcManager([source2])
+        handoff2 = SnapshotProcessHandoff(pm2)  # type: ignore[arg-type]
+        monitor2 = threading.Thread(target=handoff2.monitor_liveness, daemon=True)
+        monitor2.start()
+        try:
+            assert handoff2.prepare_snapshot() == source2.pid
+            source2.kill()
+            source2.join(timeout=5)
+            handoff2.wait_for_snapshot_exit(timeout=5)
+            handoff2.cancel_snapshot()
+            assert pm2.shutdown_called.wait(timeout=5)
+            monitor2.join(timeout=5)
+            assert not monitor2.is_alive()
+        finally:
+            pm2.manager_stopped.set()
+            handoff2.notify_stop()
+            handoff2.mark_shutdown_complete()
+            monitor2.join(timeout=5)
+            if source2.is_alive():
+                source2.kill()
+                source2.join(timeout=2)
     finally:
         pm.manager_stopped.set()
         handoff.notify_stop()
@@ -448,6 +474,12 @@ if __name__ == "__main__":
     while not Path({str(ready_path)!r}).exists() and time.monotonic() < deadline:
         time.sleep(0.02)
     assert adopted.is_alive(), "pidfd must stay alive after child closes child_w"
+    join_started = time.monotonic()
+    adopted.join(timeout=0.1)
+    assert time.monotonic() - join_started < 2.0, (
+        "join(timeout) must honor timeout instead of blocking on closed child_w"
+    )
+    assert adopted.is_alive()
     Path({str(release_path)!r}).write_text("go")
     adopted.join(timeout=5.0)
     assert adopted.exitcode == 0
