@@ -9,7 +9,6 @@ from compressed_tensors.quantization import (
     QuantizationArgs,
 )
 
-from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe import (
     RoutedExperts,
     SharedExperts,
@@ -45,10 +44,13 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 )
 from vllm.model_executor.utils import replace_parameter, set_weight_attrs
 
-logger = init_logger(__name__)
-
 
 class CompressedTensorsWNA16MoEMethod(CompressedTensorsMoEMethod):
+    @property
+    def supports_expert_substitution(self) -> bool:
+        # The MXINT4 layout repacks weights and group scales by physical row.
+        return self.num_bits == 4 and self.group_size == 32 and self.symmetric
+
     def __init__(
         self,
         weight_quant: QuantizationArgs,

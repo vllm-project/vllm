@@ -45,6 +45,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
 )
+from vllm.model_executor.model_loader.reload import weight_update_active
 from vllm.model_executor.models.interfaces import IsHybrid, SupportsPP
 from vllm.model_executor.models.utils import (
     AutoWeightsLoader,
@@ -56,15 +57,20 @@ from vllm.model_executor.models.utils import (
 )
 from vllm.sequence import IntermediateTensors
 
+from . import resid_fast as _resid_fast
+from . import resid_quant as _resid_quant
 from .gdp import NemotronShortcutGDPMixer, gdp_state_dtype, gdp_state_shape
 from .mlp import NemotronShortcutMLP
 from .moe import NemotronShortcutMoE
 from .sdsa import (
     SdsaAttention,
     SdsaBuffers,
-    SdsaKVCacheGrouping,
     allocate_sdsa_buffers,
     get_sdsa_config,
+)
+from .sdsa.sdsa_cache import (
+    SDSA_LAYER_TYPES,
+    packed_sdsa_block_size,
 )
 
 logger = init_logger(__name__)
@@ -192,26 +198,35 @@ class NemotronShortcutSparseAttention(nn.Module):
             quant_config=quant_config,
             prefix=f"{prefix}.attn",
         )
+        self.attn.indexer_projections = (self.indexer["q_proj"], self.indexer["k_proj"])
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         return self.forward_projected(*self.project(hidden_states))
 
-    def project(
-        self, hidden_states: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    def project(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, ...]:
         """The input projections, which precede the indexer and attention ops."""
         qkv, _ = self.qkv_proj(hidden_states)
+        if self.attn.prefill_topk_indices is not None:
+            return qkv, hidden_states
         indexer_q, _ = self.indexer["q_proj"](hidden_states)
         indexer_k, _ = self.indexer["k_proj"](hidden_states)
         return qkv, indexer_q, indexer_k
 
     def forward_projected(
-        self, qkv: torch.Tensor, indexer_q: torch.Tensor, indexer_k: torch.Tensor
+        self,
+        qkv: torch.Tensor,
+        indexer_q: torch.Tensor,
+        indexer_k: torch.Tensor | None = None,
     ) -> torch.Tensor:
         q, k, v = qkv.split(
             [self.num_heads * self.head_dim, self.head_dim, self.head_dim], dim=-1
         )
-        output, _ = self.o_proj(self.attn(indexer_q, indexer_k, q, k, v))
+        if self.attn.prefill_topk_indices is not None:
+            attention_output = self.attn(None, None, q, k, v, hidden_states=indexer_q)
+        else:
+            assert indexer_k is not None
+            attention_output = self.attn(indexer_q, indexer_k, q, k, v)
+        output, _ = self.o_proj(attention_output)
         return output
 
 
@@ -576,7 +591,7 @@ class ShortcutMoEGDPLayer(ShortcutMoELayer):
 
 def check_sdsa_indexer_loaded(model: nn.Module, loaded: set[str]) -> None:
     """Refuse to serve SDSA layers whose indexer the checkpoint did not provide."""
-    if getattr(model, "_sdsa_indexer_validated", False):
+    if weight_update_active() or getattr(model, "_sdsa_indexer_validated", False):
         return
     has_sparse = any(
         isinstance(m, NemotronShortcutSparseAttention) for m in model.modules()
@@ -637,6 +652,12 @@ def check_supported(vllm_config: VllmConfig) -> None:
             "ReplaySSM is not supported: the GDP verify kernel writes one state "
             "slot per draft token"
         )
+    if vllm_config.attention_config.hisparse_config is not None:
+        reasons.append("HiSparse is not supported yet")
+    if vllm_config.parallel_config.pipeline_parallel_size > 1:
+        # `packed_sdsa_block_size` sizes the block for the whole model's row;
+        # a stage's row holds only its own layers.
+        reasons.append("Pipeline parallelism is not supported yet")
     if reasons:
         raise ValueError(
             "Nemotron Shortcut cannot run this configuration: " + "; ".join(reasons)
@@ -682,7 +703,7 @@ class NemotronShortcutTextModel(nn.Module):
                 vllm_config.quant_config,
                 vllm_config.parallel_config,
             )
-            if layer_type in ("full_attention", "shortcut_moe_attn"):
+            if layer_type in SDSA_LAYER_TYPES:
                 return ALL_LAYER_TYPES[layer_type](
                     *args, prefix=prefix, sdsa_buffers=self.sdsa_buffers
                 )
@@ -697,6 +718,39 @@ class NemotronShortcutTextModel(nn.Module):
         self._make_empty_streams = make_empty_intermediate_tensors_factory(
             ["hidden_states"], config.hidden_size * config.wide_residual_num_streams
         )
+        # Fused wide-residual boundary kernels (resid_fast.py) where the model
+        # and the config allow them, and on top of them the residual / norm /
+        # quant folds (resid_quant.py); both bit-identical to the compiled
+        # blocks. The choice depends on the config alone, so it is part of the
+        # compile-cache key.
+        self.resid_fast = False
+        self.resid_quant = False
+        why_not = _resid_fast.model_supported(self, vllm_config)
+        if why_not is not None:
+            logger.info_once("fused residual off: %s", why_not, scope="global")
+            return
+        _resid_fast.register_ops()
+        self.resid_fast = True
+        logger.info_once(
+            "fused residual: fused wide-residual kernels enabled (small-T kernel "
+            "for T <= %d, with PDL for T <= %d)",
+            _resid_fast.SMALLT_MAX,
+            min(_resid_fast.SMALLT_PDL_MAX, _resid_fast.SMALLT_MAX),
+            scope="global",
+        )
+        max_tokens = vllm_config.scheduler_config.max_num_batched_tokens
+        if max_tokens > _resid_fast.SMALLT_MAX:
+            # The fold kernels are small-T kernels.
+            logger.info_once(
+                "residual / quant folds off: max_num_batched_tokens %d > %d",
+                max_tokens,
+                _resid_fast.SMALLT_MAX,
+                scope="global",
+            )
+            return
+        _resid_quant.prepare(self, vllm_config)
+        self.resid_quant = True
+        logger.info_once("residual / quant folds enabled", scope="global")
 
     def make_empty_intermediate_tensors(
         self, batch_size: int, dtype: torch.dtype, device: torch.device
@@ -723,6 +777,11 @@ class NemotronShortcutTextModel(nn.Module):
             streams = inputs_embeds.repeat(1, self.config.wide_residual_num_streams)
             if self.config.residual_in_fp32:
                 streams = streams.float()
+            # Single-stage only: all blocks plus the final readout norm.
+            if self.resid_quant:
+                return _resid_quant.forward_backbone(self, streams)
+            if self.resid_fast:
+                return _resid_fast.forward_backbone(self, streams)
         else:
             assert intermediate_tensors is not None
             streams = intermediate_tensors["hidden_states"]
@@ -737,7 +796,7 @@ class NemotronShortcutTextModel(nn.Module):
         return self.norm(hidden_states)
 
 
-class NemotronShortcutForCausalLM(nn.Module, SupportsPP, IsHybrid, SdsaKVCacheGrouping):
+class NemotronShortcutForCausalLM(nn.Module, SupportsPP, IsHybrid):
     hf_to_vllm_mapper = WeightsMapper(
         orig_to_new_prefix={
             "model.language_model.mtp.": None,  # consumed by NemotronShortcutMTP
@@ -799,6 +858,9 @@ class NemotronShortcutForCausalLM(nn.Module, SupportsPP, IsHybrid, SdsaKVCacheGr
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
         return self.logits_processor(self.lm_head, hidden_states)
 
+    def compute_logits_local(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        return self.logits_processor(self.lm_head, hidden_states, skip_gather=True)
+
     @classmethod
     def get_mamba_state_dtype_from_config(
         cls, vllm_config: VllmConfig
@@ -828,6 +890,19 @@ class NemotronShortcutForCausalLM(nn.Module, SupportsPP, IsHybrid, SdsaKVCacheGr
     @classmethod
     def get_mamba_state_copy_func(cls) -> tuple[MambaStateCopyFunc, MambaStateCopyFunc]:
         return MambaStateCopyFuncCalculator.gated_delta_net_state_copy_func()
+
+    @classmethod
+    def get_packed_hybrid_block_size(
+        cls,
+        vllm_config: VllmConfig,
+        attn_page_size_1_token: int,
+        mamba_page_size: int,
+        alignment: int,
+    ) -> int | None:
+        # Block-outer rows of SDSA pages hold several GDP states each.
+        return packed_sdsa_block_size(
+            vllm_config, attn_page_size_1_token, mamba_page_size, alignment
+        )
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         return load_nemotron_shortcut_weights(

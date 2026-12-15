@@ -55,7 +55,8 @@ to the worker’s address and `--max-model-len` to its effective context limit.
 
 [vLLM Recipes](https://recipes.vllm.ai/) can be converted into `config.yaml`
 and `env.sh`. See the
-[Recipes conversion tool README](../../tools/recipes/README.md) for usage.
+[Recipes conversion tool README](https://github.com/vllm-project/vllm/blob/main/tools/recipes/README.md)
+for usage.
 
 For Docker, mount both files and source `env.sh` inside the container before
 starting vLLM:

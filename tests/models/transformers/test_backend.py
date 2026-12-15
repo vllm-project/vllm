@@ -757,6 +757,7 @@ def replace_vocab_embeddings(model, **config_kwargs):
 
     stub = nn.Module()
     stub.model = model
+    stub._input_embeddings = set(model.get_input_embeddings().modules())
     stub.config = PreTrainedConfig(
         vocab_size=VOCAB_SIZE, num_positions=NUM_POSITIONS, **config_kwargs
     )
@@ -945,21 +946,32 @@ def test_attention_layer_index_is_the_modules_own():
     text_config = model.config.get_text_config()
     assert len(model.layers) * 2 == text_config.num_hidden_layers
 
-    attentions = [
-        model.get_submodule(f"layers.{i}.self_attn.{j}") for i in (0, 1) for j in (0, 1)
-    ]
+    names = [f"layers.{i}.self_attn.{j}" for i in (0, 1) for j in (0, 1)]
+    attentions = [model.get_submodule(name) for name in names]
     fusers: list[AttentionFuser] = []
     for attn in attentions:
         fuser = AttentionFuser.match(None, attn)
         assert fuser is not None
         fusers.append(fuser)
-    assert [f.layer_index(a) for f, a in zip(fusers, attentions)] == [0, 1, 2, 3]
+    indices = [f.layer_index(a, n) for f, a, n in zip(fusers, attentions, names)]
+    assert indices == [0, 1, 2, 3]
 
     # Not dispatching to vLLM yet, as a vision tower never would be. The vLLM
     # config is not consulted, only the one the module was built with.
     assert not any(f.validate(a, None) for f, a in zip(fusers, attentions))
     text_config._attn_implementation = VLLM_ATTN_IMPL
     assert all(f.validate(a, None) for f, a in zip(fusers, attentions))
+
+
+def test_attention_layer_index_falls_back_to_position():
+    """Encoders like NomicBERT don't declare `layer_idx` on their attention."""
+    model = build_model("nomic_bert")
+    for i in range(NUM_LAYERS):
+        attention = model.get_submodule(f"layers.{i}.self_attn")
+        assert not hasattr(attention, "layer_idx")
+        fuser = AttentionFuser.match(None, attention)
+        assert fuser is not None
+        assert fuser.layer_index(attention, f"model.layers.{i}.self_attn") == i
 
 
 def test_attention_dispatch_is_required():
