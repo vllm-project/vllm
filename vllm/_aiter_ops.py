@@ -2613,6 +2613,7 @@ class rocm_aiter_ops:
             "gelu": ActivationType.Gelu,
             "swiglu": ActivationType.Swiglu,
             "situ": getattr(ActivationType, "Situv2", None),
+            "relu2": getattr(ActivationType, "Relu2", None),
         }
         return mapping.get(name)
 
