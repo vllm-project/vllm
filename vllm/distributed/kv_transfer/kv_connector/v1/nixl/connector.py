@@ -435,6 +435,14 @@ class NixlPullConnector(NixlBaseConnector):
         # must be created at restore.
         return vllm_config.model_config.checkpoint_prepare_on_startup
 
+    @classmethod
+    def supports_snapshot_prefix_cache(
+        cls, kv_transfer_config: KVTransferConfig
+    ) -> bool:
+        # Prefill side: the blocks being sent stay referenced until the decode
+        # instance reads them. Receiving KV is not supported yet.
+        return kv_transfer_config.kv_role == "kv_producer"
+
     def unregister_kv_caches(self) -> None:
         assert self.connector_worker is not None
         self.connector_worker.unregister_kv_caches()

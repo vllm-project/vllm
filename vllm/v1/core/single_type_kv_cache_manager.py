@@ -45,6 +45,31 @@ if TYPE_CHECKING:
 _FALLBACK_TIP: Final = BlockHash(b"")
 
 
+def supersede_tip(
+    tips: dict[BlockHash, BlockHash | None], hit: BlockHash | None, tip: BlockHash
+) -> BlockHash | None:
+    """Advance the tip chains (`MambaManager._tips`) for a finished request
+    that resumed from `hit` and saved its state at `tip`.
+
+    Returns:
+        The state that `hit` resumed from, two turns behind `tip`, for the
+        caller to evict first; None if there is none.
+
+    """
+    if hit is None or hit not in tips:
+        tips[tip] = None
+    elif (prev := tips[hit]) == _FALLBACK_TIP:
+        # Shared fork point: stop tracking so it stays in normal LRU.
+        tips.pop(hit)
+        tips[tip] = None
+    else:
+        tips[hit] = _FALLBACK_TIP
+        tips[tip] = hit
+        if prev is not None and tips.pop(prev, None) is not None:
+            return prev
+    return None
+
+
 class SingleTypeKVCacheManager(ABC):
     """An abstract base class for a manager that handle the kv cache management
     logic of one specific type of attention layer.
@@ -2948,21 +2973,10 @@ class MambaManager(SingleTypeKVCacheManager):
         if tip_hash is None or tip_hash in (hit_hash, junction_hash):
             return
 
-        if hit_hash is None or hit_hash not in tips:
-            tips[tip_hash] = None
-        elif (prev := tips[hit_hash]) == _FALLBACK_TIP:
-            # Shared fork point: stop tracking so it stays in normal LRU.
-            tips.pop(hit_hash)
-            tips[tip_hash] = None
-        else:
-            tips[hit_hash] = _FALLBACK_TIP
-            tips[tip_hash] = hit_hash
-            if (
-                prev is not None
-                and tips.pop(prev, None) is not None
-                and (stale := pool.get_cached_block(prev, gids))
-            ):
-                pool.deprioritize_blocks(stale)
+        if (prev := supersede_tip(tips, hit_hash, tip_hash)) is not None and (
+            stale := pool.get_cached_block(prev, gids)
+        ):
+            pool.deprioritize_blocks(stale)
 
         if len(tips) > pool.num_gpu_blocks:
             self._tips = {
