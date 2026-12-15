@@ -67,6 +67,14 @@ def test_reload_keeps_moe_output(
 ) -> None:
     monkeypatch.setenv("VLLM_RELOAD_MODE", "direct")
     if moe_backend == "flashinfer_batch_invariant":
+        from vllm.model_executor.layers.fused_moe.experts.flashinfer_batch_invariant_moe import (  # noqa: E501
+            FlashInferBatchInvariantExperts,
+        )
+
+        if not FlashInferBatchInvariantExperts._supports_current_device():
+            pytest.skip(
+                "Requires FlashInfer batch-invariant MoE (SM100/103/107, CUDA >= 12.8)"
+            )
         monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
     monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
     with vllm_runner(

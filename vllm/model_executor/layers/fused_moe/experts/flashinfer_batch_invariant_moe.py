@@ -129,8 +129,6 @@ class FlashInferBatchInvariantExperts(mk.FusedMoEExpertsModular):
             return False, "kernel requires VLLM_BATCH_INVARIANT=1"
         if moe_config.in_dtype != torch.bfloat16:
             return False, f"kernel does not support {moe_config.in_dtype} activations"
-        if moe_config.has_bias:
-            return False, "kernel does not support expert biases"
         from flashinfer.fused_moe.batch_invariant.api import MAX_E
         from flashinfer.fused_moe.batch_invariant.spec import MAX_TOP_K
 
@@ -155,11 +153,23 @@ class FlashInferBatchInvariantExperts(mk.FusedMoEExpertsModular):
             current_platform.is_cuda() and has_flashinfer_batch_invariant_moe_bf16()
         ):
             return False
+        if torch.version.cuda is None:
+            return False
+        cuda_major, cuda_minor = (int(x) for x in torch.version.cuda.split(".")[:2])
+        if (cuda_major, cuda_minor) < (12, 8):
+            return False
+        from flashinfer.cute_dsl.availability import (
+            is_cute_dsl_arch_supported,
+            is_cute_dsl_available,
+        )
         from flashinfer.fused_moe import BatchInvariantBf16Config
 
         capability = current_platform.get_device_capability()
-        return capability is not None and BatchInvariantBf16Config.supported(
-            capability.to_int()
+        return (
+            capability is not None
+            and BatchInvariantBf16Config.supported(capability.to_int())
+            and is_cute_dsl_available()
+            and is_cute_dsl_arch_supported(capability.major, capability.minor)
         )
 
     @staticmethod

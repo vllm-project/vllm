@@ -175,22 +175,36 @@ def test_flashinfer_batch_invariant_moe(m, n, k, e, topk, activation, limit):
     )
 
 
+@pytest.mark.parametrize(
+    "activation,limit",
+    [
+        (MoEActivation.SILU, None),
+        (MoEActivation.SILU, _SWIGLU_LIMIT),
+        (MoEActivation.RELU2_NO_MUL, None),
+    ],
+)
 @torch.inference_mode()
-def test_flashinfer_batch_invariant_moe_is_batch_invariant():
+def test_flashinfer_batch_invariant_moe_is_batch_invariant(activation, limit):
     """A token's output row is bitwise the same whatever the batch it is in:
-    alone, in prefixes that cross the kernel's tile and record boundaries,
-    and in a permuted batch."""
+    alone, in prefixes and suffixes that cross the kernel's tile and record
+    boundaries up to M=8192, and in a permuted batch."""
     set_random_seed(11)
-    m, n, k, e, topk = 512, 768, 2048, 128, 8
+    m, n, k, e, topk = 8192, 768, 2048, 128, 8
     a, w13, w2, topk_weights, topk_ids = _random_moe_inputs(
-        m, n, k, e, topk, MoEActivation.SILU
+        m, n, k, e, topk, activation
     )
-    kernel = _Kernel(_make_moe_config(e, topk, k, n), w13, w2)
+    kernel = _Kernel(
+        _make_moe_config(e, topk, k, n, activation, swiglu_limit=limit), w13, w2
+    )
     full = kernel(a, topk_weights, topk_ids)
-    for rows in (1, 7, 16, 64, 65, 128, 257):
+    for rows in (1, 7, 16, 64, 65, 128, 257, 1024, 4097):
         assert torch.equal(
             kernel(a[:rows], topk_weights[:rows], topk_ids[:rows]), full[:rows]
         ), rows
+    tail = m - 257
+    assert torch.equal(
+        kernel(a[tail:], topk_weights[tail:], topk_ids[tail:]), full[tail:]
+    )
     perm = torch.randperm(m, device="cuda")
     assert torch.equal(kernel(a[perm], topk_weights[perm], topk_ids[perm]), full[perm])
 
@@ -260,9 +274,13 @@ def test_flashinfer_batch_invariant_backend_selection(monkeypatch):
 
     biased = _make_moe_config(8, 2, 512, 128)
     biased.has_bias = True
-    with pytest.raises(ValueError, match="expert biases"):
+    with pytest.raises(ValueError, match="expert bias"):
         select_unquantized_moe_backend(biased)
 
     monkeypatch.setenv("VLLM_BATCH_INVARIANT", "0")
     with pytest.raises(ValueError, match="VLLM_BATCH_INVARIANT"):
         select_unquantized_moe_backend(moe_config)
+
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+    monkeypatch.setattr(torch.version, "cuda", "12.6")
+    assert not FlashInferBatchInvariantExperts._supports_current_device()
