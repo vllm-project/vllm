@@ -39,7 +39,7 @@ enum Media {
     Wide,
     /// One second of mono 16 kHz audio.
     Audio,
-    /// A 4-frame VP8 WebM clip.
+    /// A one-second VP8 WebM clip.
     Video,
 }
 
@@ -316,7 +316,7 @@ mm_parity_tests! {
     llava_next => "llava-hf/llava-v1.6-mistral-7b-hf" [Images, Alpha],
     minimax_m3 => "MiniMaxAI/MiniMax-M3" [Images],
     #[ignore = "gated on the Hub: needs HF_TOKEN"]
-    muse_spark => "meta-models/Muse-Spark-Open-816B-A42B-NVFP4" [Images, Audio],
+    muse_spark => "meta-models/Muse-Spark-Open-816B-A42B-NVFP4" [Images, Audio, Video],
     nemotron_nano_omni => "nvidia/Nemotron-3-Nano-Omni-30B-A3B-Reasoning-BF16" [Images, Alpha],
     nemotron_super_vl => "nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16" [Images],
     phi3_v => "microsoft/Phi-3.5-vision-instruct" [Images, Alpha],

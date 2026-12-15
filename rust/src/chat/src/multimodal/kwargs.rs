@@ -54,6 +54,10 @@ pub(super) struct DmmRow {
     pub video_frames: Option<FrameSampler>,
 }
 
+/// The image placeholder vLLM's Inkling renderer writes; the checkpoint config
+/// leaves `image_token_id` unset.
+const INKLING_IMAGE_TOKEN_ID: i32 = 200_054;
+
 /// The rate a request without `fps` samples Qwen3-VL video at: the reference
 /// video processor's default.
 const QWEN3_VL_VIDEO_FPS: f64 = 2.0;
@@ -108,14 +112,33 @@ pub(super) fn dmm_family(spec: &mut ProcessorSpec, sampling_rate: Option<u32>) -
         ProcessorSpec::Phi3V(_) => (Arc::new(phi3_v), image_only),
         ProcessorSpec::Step3Vl(_) => (Arc::new(step3_vl), image_only),
         ProcessorSpec::MuseSpark(_) => (Arc::new(muse_spark), image_only),
-        ProcessorSpec::MuseSparkOmni(spec) => (
-            Arc::new(muse_spark),
-            [
-                Some(ids.image),
-                None,
-                spec.audio.as_ref().map(|audio| audio.audio_token_id),
-            ],
-        ),
+        ProcessorSpec::Inkling(spec) => {
+            spec.image_token_id = INKLING_IMAGE_TOKEN_ID;
+            (
+                Arc::new(inkling),
+                [Some(INKLING_IMAGE_TOKEN_ID), None, None],
+            )
+        }
+        ProcessorSpec::MuseSparkOmni(spec) => {
+            if let Some(video) = spec.video.clone() {
+                video_frames = Some(Arc::new(move |total, fps, _, requested: &VideoOptions| {
+                    let mut video = video.clone();
+                    // vLLM's Muse Spark processor keeps its default rate for fps <= 0.
+                    if let Some(rate) = video::fps_only(requested)?.filter(|&rate| rate > 0.0) {
+                        video.sampling_fps = Some(rate);
+                    }
+                    video.frame_indices(total, fps)
+                }) as FrameSampler);
+            }
+            (
+                Arc::new(muse_spark),
+                [
+                    Some(ids.image),
+                    ids.video,
+                    spec.audio.as_ref().map(|audio| audio.audio_token_id),
+                ],
+            )
+        }
         _ => return None,
     };
     Some(DmmRow {
@@ -277,6 +300,19 @@ fn phi3_v(batch: &mut Batch, index: usize) -> Result<MmKwargsItem> {
         .0)
 }
 
+/// Inkling images: flat patches and the patch count of each image.
+fn inkling(batch: &mut Batch, index: usize) -> Result<MmKwargsItem> {
+    let item = &mut batch.items[index];
+    Ok(Kwargs::default()
+        .batched("num_patches", true, scalar(rows(&item.feature)))
+        .flat(
+            "pixel_values",
+            false,
+            float(&mut item.feature, batch.dtype)?,
+        )
+        .0)
+}
+
 /// Muse Spark: each item's pixels or samples flattened, with their counts.
 fn muse_spark(batch: &mut Batch, index: usize) -> Result<MmKwargsItem> {
     let item = &mut batch.items[index];
@@ -288,6 +324,20 @@ fn muse_spark(batch: &mut Batch, index: usize) -> Result<MmKwargsItem> {
             .batched("audio_sample_counts", true, scalar(numel))
             .batched("audio_token_counts", true, scalar(item.feature_token_count))
             .flat("input_features", false, flat),
+        Modality::Video => {
+            let [frames, _, height, width] = item.feature.shape[..] else {
+                return Err(multimodal!("muse_spark video is not TCHW"));
+            };
+            Kwargs::default()
+                .batched("video_frame_counts", true, scalar(frames))
+                .batched("video_patch_counts", true, scalar(item.feature_token_count))
+                .batched(
+                    "video_target_hw",
+                    true,
+                    ints(vec![height as i64, width as i64])?,
+                )
+                .flat("videos", false, flat)
+        }
         _ => {
             let [_, height, width] = item.feature.shape[..] else {
                 return Err(multimodal!("muse_spark image is not CHW"));
