@@ -21,6 +21,9 @@ from vllm.v1.kv_offload.cpu.rows import TensorRows
 class CPUEndpoint(ABC):
     """Where one worker's CPU KV rows live and how to copy to and from them."""
 
+    slots_per_slab: tuple[int, ...] = ()
+    """Slots per group for packed CPU rows, empty for one chunk per row."""
+
     @property
     @abstractmethod
     def cpu_rows(self) -> list[TensorRows]:

@@ -505,6 +505,7 @@ def test_pcp_query_tokens(rank):
 def _group(block_size: int, replay: int = 0, dcp_sharded: bool = False):
     return SimpleNamespace(
         block_size=block_size,
+        blocks_per_slab=1,
         prefix_replay_tokens=replay,
         dcp_sharded=dcp_sharded,
         manager_config=FullAttentionManager.config(),
@@ -538,7 +539,7 @@ def test_build_batch_layout():
     assert ranges[0][0] == 1
     assert all(a[1] == b[0] for a, b in zip(ranges, ranges[1:]))
 
-    with pytest.raises(ValueError, match="KV blocks"):
+    with pytest.raises(ValueError, match="KV slabs"):
         build_batch(case, groups, 10, 1000, np.random.default_rng(0))
 
     # DCP spreads each block's tokens over the DCP ranks, like the scheduler.
@@ -558,6 +559,12 @@ def test_build_batch_layout():
     )
     assert with_drafts.group_block_ranges == [[(1, 12)], [(12, 53)]]
     assert with_drafts.expected == batch.expected
+    groups[0].blocks_per_slab = 4
+    packed = build_batch(
+        parse_case("c=1@640"), groups, 44, 1000, np.random.default_rng(0), 4
+    )
+    # Ten blocks occupy slabs 1 to 3. Group 1 can reuse ID 4 in slab 4.
+    assert packed.group_block_ranges == [[(4, 14)], [(4, 44)]]
 
 
 def test_jitter_kv_lens():
@@ -593,7 +600,6 @@ def test_bench_packed_kv_blocks():
     group = AttentionGroup(CPUMLABackend, ["cache"], spec, 0, kernel_block_size=4)
     storage = torch.ones(16, 2, 1, 4, 8)
     manager_view = storage[:, 0]
-    kernel_view = group.map_kv_cache_to_kernel_blocks(manager_view)
     batch = build_batch(
         parse_case("decode=1@129"),
         [new_kv_cache_group(["cache"], spec)],
@@ -601,8 +607,8 @@ def test_bench_packed_kv_blocks():
         1000,
         np.random.default_rng(0),
     )
-    caches = {"cache": kernel_view}
-    zero_kv_blocks(caches, [group], batch, 16)
+    caches = {"cache": manager_view}
+    zero_kv_blocks(caches, [group], batch)
     allocated = torch.zeros(storage.shape[0], dtype=torch.bool)
     for begin, end in batch.group_block_ranges[0]:
         allocated[begin:end] = True
@@ -611,9 +617,8 @@ def test_bench_packed_kv_blocks():
     assert (storage[:, 1] == 1).all()
 
 
-def test_padded_page_spreads_kernel_blocks():
-    """A padded page's kernel blocks sit evenly spaced, and its manager block
-    spans all of them."""
+def test_padded_page_requires_addressable_kernel_blocks():
+    """A block stride must contain a whole number of kernel rows."""
     spec = MLAAttentionSpec(
         block_size=16,
         num_kv_heads=1,
@@ -625,11 +630,8 @@ def test_padded_page_spreads_kernel_blocks():
     group = AttentionGroup(CPUMLABackend, ["cache"], spec, 0, kernel_block_size=4)
     storage = torch.arange(4 * 60.0).view(4, 60)
     manager_view = storage.as_strided((4, 1, 4, 8), (60, 32, 8, 1))
-    kernel_view = group.map_kv_cache_to_kernel_blocks(manager_view)
-    assert kernel_view[:, 0, 0, 0].tolist() == list(range(0, 4 * 60 - 12, 12))
-    manager_view = group.map_kv_cache_to_manager_blocks(kernel_view, 4)
-    assert manager_view[:, 0, 0, 0].tolist() == [0, 60, 120, 180]
-    assert manager_view[0].numel() >= 3 * 12 + 8
+    with pytest.raises(ValueError, match="cannot address"):
+        group.map_kv_cache_to_kernel_blocks(manager_view)
 
 
 def test_bench_speculative_mamba_blocks():
@@ -655,8 +657,8 @@ def test_bench_speculative_mamba_blocks():
         MambaAttentionBackendEnum.MAMBA2.get_class(), ["state"], spec, 0
     )
     caches = {"state": [torch.ones(13, *shape) for shape in spec.shapes]}
-    zero_kv_blocks(caches, [group], batch, 13)
-    views = touched_kv_views(caches, [group], batch, 13, 1)
+    zero_kv_blocks(caches, [group], batch)
+    views = touched_kv_views(caches, [group], batch, 1)
     snapshots = [view.clone() for view in views]
     for state in caches["state"]:
         state[1:].fill_(7)

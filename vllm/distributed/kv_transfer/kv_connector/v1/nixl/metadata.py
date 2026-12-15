@@ -77,7 +77,8 @@ KV_CHECKSUM_NOTIF_PREFIX = b"KV_CHECKSUM:"
 #  19: Require transfer_id in kv_transfer_params and PUSH_REG for push mode
 #  20: Push WRITE completion notifs can carry KV checksums
 #
-NIXL_CONNECTOR_VERSION: int = 20
+#  21: Register logical blocks with per-region capacities.
+NIXL_CONNECTOR_VERSION: int = 21
 
 
 @dataclass(slots=True)
@@ -86,15 +87,12 @@ class NixlAgentMetadata:
     agent_metadata: bytes
     kv_caches_base_addr: list[int]
     device_id: int
-    num_blocks: int
+    region_num_blocks: list[int]
     block_lens: list[int]
     block_strides: list[int]
     kv_cache_layout: str
     block_size: int
     attn_backend_name: str
-    # Kernel blocks each logical block of each cache group spans.
-    physical_blocks_per_group: list[int]
-    region_num_blocks: list[int] | None = None
     region_group_ids: list[int] | None = None
     region_mem_types: list[str] | None = None
     dcp_size: int = 1
@@ -285,8 +283,6 @@ class RemoteMeta:
 @dataclass(slots=True)
 class ReqMeta:
     local_block_ids: BlockIds
-    # To be used when logical block size does not match the kernel block size
-    local_physical_block_ids: BlockIds
     tp_size: int
     dcp_size: int = 1
     # Per-KV-cache-group logical blocks this rank already holds, i.e. its
@@ -342,7 +338,6 @@ class NixlConnectorMetadata(KVConnectorMetadata):
     ) -> ReqMeta:
         return ReqMeta(
             local_block_ids=local_block_ids,
-            local_physical_block_ids=local_block_ids,
             # P workers don't need to receive these from proxy here.
             tp_size=kv_transfer_params.get("tp_size", 1),
             dcp_size=kv_transfer_params.get("dcp_size", 1),

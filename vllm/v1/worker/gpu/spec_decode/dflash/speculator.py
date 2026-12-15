@@ -346,7 +346,6 @@ class DFlashSpeculator(DraftModelSpeculator):
         block_tables: BlockTables,
         target_input_buffers: InputBuffers,
         target_attn_groups: list[list[AttentionGroup]],
-        kernel_block_sizes: list[int],
     ) -> None:
         super().set_attn(
             model_state,
@@ -354,7 +353,6 @@ class DFlashSpeculator(DraftModelSpeculator):
             block_tables,
             target_input_buffers,
             target_attn_groups,
-            kernel_block_sizes,
         )
 
         self.draft_kv_cache_group_ids = [
@@ -631,11 +629,10 @@ class DFlashSpeculator(DraftModelSpeculator):
         # Support multiple draft KV cache groups by preparing inputs once for each
         groups: list[dict[str, Any]] = []
         for i, gid in enumerate(self.draft_kv_cache_group_ids):
-            block_stride = self.block_tables.block_sizes[gid]
-            group = self.attn_groups[gid][0]
-            if group.kernel_block_stride:
-                assert group.kernel_block_size is not None
-                block_stride = group.kernel_block_stride * group.kernel_block_size
+            block_stride = (
+                self.attn_groups[gid][0].rows_per_block
+                or self.block_tables.block_sizes[gid]
+            )
             groups.append(
                 dict(
                     query_slot_mapping=self.block_tables.slot_mappings[gid],

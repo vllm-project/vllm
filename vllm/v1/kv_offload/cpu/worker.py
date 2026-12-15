@@ -42,6 +42,8 @@ def compute_sub_block_ptrs(
     output: np.ndarray,
     rows: TensorRows,
     skip_count: int = 0,
+    slots_per_slab: int = 1,
+    slot_stride: int = 0,
 ):
     """Compute byte pointers for sub-blocks of the given block IDs.
 
@@ -60,27 +62,31 @@ def compute_sub_block_ptrs(
         output: pre-allocated pointer array to write pointers into.
         rows: the rows of the source or destination tensor.
         skip_count: sub-blocks to skip in the first block.
+        slots_per_slab: number of slots in each CPU slab row.
+        slot_stride: byte distance between slots within a slab row.
 
     """
     assert skip_count < blocks_per_chunk
 
     num_sub_blocks = len(output)
-    base_ptr = rows.base
-    row_stride = rows.stride
-
+    ids = block_ids.astype(np.uint64)
+    if slots_per_slab == 1:
+        chunk_ptrs = rows.base + ids * rows.stride
+    else:
+        chunk_ptrs = (
+            rows.base
+            + ids // slots_per_slab * rows.stride
+            + ids % slots_per_slab * slot_stride
+        )
     if blocks_per_chunk == 1:
-        # Fast path: 1:1 mapping, no sub-block expansion needed.
-        output[:] = base_ptr + block_ids.astype(np.uint64)[:num_sub_blocks] * row_stride
+        output[:] = chunk_ptrs[:num_sub_blocks]
         return
 
-    # Vectorized expansion for blocks_per_chunk > 1.
     assert rows.size % blocks_per_chunk == 0
-    block_page_size = rows.size // blocks_per_chunk
-    sub_offsets = np.arange(blocks_per_chunk, dtype=np.uint64) * block_page_size
-    # (num_blocks, 1) + (1, blocks_per_chunk) -> (num_blocks, blocks_per_chunk)
-    all_ptrs = (
-        base_ptr + block_ids.astype(np.uint64)[:, np.newaxis] * row_stride
-    ) + sub_offsets[np.newaxis, :]
+    sub_offsets = np.arange(blocks_per_chunk, dtype=np.uint64) * (
+        rows.size // blocks_per_chunk
+    )
+    all_ptrs = chunk_ptrs[:, np.newaxis] + sub_offsets
     # Flatten and apply skip_count / truncation
     flat = all_ptrs.ravel()
     output[:] = flat[skip_count : skip_count + num_sub_blocks]
@@ -157,12 +163,14 @@ class CopyPlanner:
         layer_refs_per_group: list[list[CanonicalKVCacheRef]],
         device_to_cpu: bool,
         canonical_layout: bool = False,
+        slots_per_slab: tuple[int, ...] = (),
     ):
         """Initialize a CopyPlanner.
 
         Args:
             cpu_rows: rows of each CPU KV cache tensor, one CPU chunk each.
             blocks_per_chunk: number of device blocks per CPU chunk.
+            slots_per_slab: slots per CPU slab by group, when packing.
             layer_refs_per_group: list of CanonicalKVCacheRef per group.
             device_to_cpu: if True, transfer from device to CPU; otherwise CPU
                 to device.
@@ -176,6 +184,25 @@ class CopyPlanner:
         self.device_to_cpu: bool = device_to_cpu
         self.layer_refs_per_group = layer_refs_per_group
         self.blocks_per_chunk = blocks_per_chunk
+        self._packed_rows: list[tuple[int, int, list[TensorRows]]] = []
+        if slots_per_slab:
+            assert not canonical_layout and len(cpu_rows) == 1
+            slab = cpu_rows[0]
+            assert len(slots_per_slab) == len(layer_refs_per_group)
+            for count, refs in zip(slots_per_slab, layer_refs_per_group):
+                offset = 0
+                rows = []
+                for ref in refs:
+                    size = ref.page_size_bytes * blocks_per_chunk
+                    rows.append(
+                        TensorRows(slab.base + offset, slab.stride, size, slab.num_rows)
+                    )
+                    offset += size
+                # Groups with the same slot count can share a slab, so
+                # their slot boundaries must be identical.
+                slot_stride = slab.size // count
+                assert offset <= slot_stride
+                self._packed_rows.append((count, slot_stride, rows))
 
         # Per (group, ref) static copy plans for the canonical layout
         self._canonical_copy_plans: list[list[CopyPlan]] | None = (
@@ -229,8 +256,11 @@ class CopyPlanner:
 
         Returns (op_idx past the filled descriptors, bytes added)."""
         num_bytes = 0
+        count, slot_stride, packed = (
+            self._packed_rows[g_idx] if self._packed_rows else (1, 0, None)
+        )
         for d, data_ref in enumerate(self.layer_refs_per_group[g_idx]):
-            t_idx = data_ref.tensor_idx
+            rows = self.cpu_rows[data_ref.tensor_idx] if packed is None else packed[d]
             end_idx = op_idx + group_size
 
             ptr_start = dev_ptr_offset + d * group_size
@@ -243,8 +273,10 @@ class CopyPlanner:
                 cpu_block_ids,
                 self.blocks_per_chunk,
                 cpu_out[op_idx:end_idx],
-                self.cpu_rows[t_idx],
+                rows,
                 skip_count=cpu_skip_count,
+                slots_per_slab=count,
+                slot_stride=slot_stride,
             )
             all_sizes[op_idx:end_idx] = data_ref.page_size_bytes
             num_bytes += group_size * data_ref.page_size_bytes
@@ -419,6 +451,7 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
         canonical_layout: bool = False,
         *,
         engine: CopyEngine,
+        slots_per_slab: tuple[int, ...] = (),
     ):
         """Initialize a SingleDirectionOffloadingHandler.
 
@@ -426,6 +459,7 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
             cpu_rows: rows of each CPU KV cache tensor, one CPU chunk each.
                 The caller keeps the memory they address alive.
             blocks_per_chunk: number of device blocks per CPU chunk.
+            slots_per_slab: slots per CPU slab by group, when packing.
             layer_refs_per_group: list of CanonicalKVCacheRef per group.
             device_to_cpu: if True, transfer from device to CPU; otherwise CPU
                 to device.
@@ -440,6 +474,7 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
             layer_refs_per_group,
             device_to_cpu,
             canonical_layout,
+            slots_per_slab,
         )
         self._engine = engine
 
@@ -714,6 +749,7 @@ class CPUOffloadingWorker(OffloadingWorker):
                 layer_refs_per_group=layer_refs,
                 device_to_cpu=device_to_cpu,
                 canonical_layout=canonical_layout,
+                slots_per_slab=endpoint.slots_per_slab,
                 engine=endpoint.create_engine(device_to_cpu),
             )
 

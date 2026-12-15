@@ -28,6 +28,7 @@ from vllm.v1.kv_offload.cpu.policies.arc import ARCCachePolicy
 from vllm.v1.kv_offload.cpu.policies.base import CachePolicy, ChunkStatus
 from vllm.v1.kv_offload.cpu.policies.factory import CachePolicyFactory
 from vllm.v1.kv_offload.cpu.policies.lru import LRUCachePolicy
+from vllm.v1.kv_offload.cpu.slab_allocator import CPUSlabAllocator
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 
 
@@ -660,6 +661,28 @@ def test_cpu_manager_trims_a_store_by_key_position():
     assert output.keys_to_retry == to_keys([2, 5])
 
 
+@pytest.mark.parametrize("group", [0, 1])
+def test_cpu_manager_weights_packed_usage_by_chunk_size(group):
+    manager = CPUOffloadingManager(2, slab_allocator=CPUSlabAllocator(2, {0: 4, 1: 1}))
+    keys = [make_offload_key(bytes([i]), group) for i in range(2)]
+    fraction = 0.25 if group == 0 else 1.0
+    manager.prepare_store(keys, _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE)
+    check_split_usage_stats(manager, write=fraction, read=0, total=fraction)
+    manager.complete_store(keys, _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE)
+    manager.prepare_load(keys, _EMPTY_REQ_CTX)
+    check_split_usage_stats(manager, write=0, read=fraction, total=fraction)
+    manager.complete_load(keys, _EMPTY_REQ_CTX)
+    check_split_usage_stats(manager, write=0, read=0, total=0)
+    assert (
+        manager.get_stats().reduce()[CPUOffloadingMetrics.CPU_CACHE_RESIDENT_PERC]
+        == fraction
+    )
+    manager.reset_cache()
+    assert (
+        manager.get_stats().reduce()[CPUOffloadingMetrics.CPU_CACHE_RESIDENT_PERC] == 0
+    )
+
+
 def test_cpu_manager_reports_cache_write_and_read_usage_gauges():
     manager = make_cpu_manager(num_chunks=4)
 
@@ -843,6 +866,28 @@ def test_cpu_manager():
         expected_stores=({3, 4, 5}, {6, 7, 8}),
         expected_evictions=({4, 5, 3}, {8}, {9}),
     )
+
+
+def test_load_preserves_slots_in_disjoint_slabs():
+    manager = CPUOffloadingManager(
+        num_chunks=2, slab_allocator=CPUSlabAllocator(2, {0: 2, 1: 1})
+    )
+    keys = [
+        make_offload_key(b"a", 0),
+        make_offload_key(b"b", 1),
+        make_offload_key(b"c", 0),
+    ]
+    trigger = StoreTrigger.ON_COMPUTE
+    store = manager.prepare_store(keys, _EMPTY_REQ_CTX, trigger=trigger)
+    assert store is not None and store.keys_to_store == keys
+    assert isinstance(store.store_spec, CPULoadStoreSpec)
+    a, b, c = store.store_spec.chunk_ids
+    assert a != c and a // 2 == c // 2 != b
+    manager.complete_store(keys, _EMPTY_REQ_CTX, trigger=trigger)
+    load = manager.prepare_load(keys[::-1], _EMPTY_REQ_CTX)
+    assert isinstance(load, CPULoadStoreSpec)
+    assert list(load.chunk_ids) == [c, b, a]
+    manager.complete_load(keys, _EMPTY_REQ_CTX)
 
 
 def test_prepare_load_preserves_key_order():

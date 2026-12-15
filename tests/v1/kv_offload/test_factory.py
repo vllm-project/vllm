@@ -967,6 +967,14 @@ def test_cpu_spec_default_num_blocks_sizes_without_cpu_bytes(blocks_per_chunk):
     assert spec.num_chunks == -(-37 // blocks_per_chunk)
 
 
+def test_cpu_spec_limits_slot_ids_to_int32():
+    spec = _create_spec(
+        cpu_bytes_to_use=None, default_num_blocks=2**31 + 1, blocks_per_chunk=1
+    )
+    assert isinstance(spec, CPUOffloadingSpec)
+    assert spec.num_chunks == 2**31
+
+
 def test_cpu_spec_cpu_bytes_to_use_overrides_default_num_blocks():
     spec = _create_spec(cpu_bytes_to_use=65536, default_num_blocks=1)
     baseline = _create_spec(cpu_bytes_to_use=65536)

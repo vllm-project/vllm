@@ -373,7 +373,8 @@ def test_indexer_shares_uncompressed_block_size_with_deepseek_v4_mla():
         dtype=torch.uint8,
         tokens_per_state=4,
     )
-    assert compute_layer_kv_cache_shape_bytes(spec, 2, kernel_block_size) == (
+    assert kernel_block_size == spec.block_size
+    assert compute_layer_kv_cache_shape_bytes(spec, 2) == (
         2,
         1,
         64,

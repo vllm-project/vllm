@@ -108,10 +108,8 @@ def _make_builder(
     use_recoverssm: bool = False,
     num_prefill_checkpoint_blocks: int = 0,
     mamba_block_size: int = BLOCK_SIZE,
-    prefix_match_unit: int | None = None,
+    checkpoint_grid: int | None = None,
     use_eagle: bool = False,
-    cache_hit_alignment_tokens: int | None = None,
-    hash_block_size: int | None = None,
     num_hash_lookahead_tokens: int = 0,
 ) -> _BuilderT:
     vllm_config = create_vllm_config(
@@ -131,12 +129,7 @@ def _make_builder(
     vllm_config.cache_config.enable_prefix_caching = enable_prefix_caching
     vllm_config.cache_config.use_replayssm = use_recoverssm
     vllm_config.cache_config.use_kda_recoverssm = use_recoverssm
-    vllm_config.cache_config.prefix_match_unit = prefix_match_unit
-    hash_block_size = hash_block_size or prefix_match_unit or mamba_block_size
-    vllm_config.cache_config.hash_block_size = hash_block_size
-    vllm_config.cache_config.cache_hit_alignment_tokens = (
-        cache_hit_alignment_tokens or hash_block_size
-    )
+    vllm_config.cache_config.mamba_block_size = checkpoint_grid or mamba_block_size
     vllm_config.num_hash_lookahead_tokens = num_hash_lookahead_tokens
     register_mamba_layers(
         vllm_config, ["layer.0"], 16 if num_prefill_checkpoint_blocks > 0 else None
@@ -210,7 +203,7 @@ def test_kda_recoverssm_startup_metadata_flow_without_model(monkeypatch):
             enable_prefix_caching=True,
             use_replayssm=True,
             use_kda_recoverssm=True,
-            prefix_match_unit=None,
+            checkpoint_grid=None,
         ),
         parallel_config=SimpleNamespace(decode_context_parallel_size=1),
         speculative_config=SimpleNamespace(
@@ -237,8 +230,7 @@ def test_kda_recoverssm_startup_metadata_flow_without_model(monkeypatch):
         device=DEVICE,
     )
     assert not builder.use_replayssm
-    builder_config.cache_config.hash_block_size = BLOCK_SIZE
-    builder_config.cache_config.cache_hit_alignment_tokens = BLOCK_SIZE
+    builder_config.cache_config.block_size = BLOCK_SIZE
 
     # An all-prefill speculative batch used to leave an all-false spec mask
     # alive, then access active_non_spec_mask_cpu before it was initialized.
@@ -351,9 +343,7 @@ def test_internal_checkpoint_metadata_uses_scheduler_plan(
         full_cuda_graph=False,
         enable_prefix_caching=True,
         num_prefill_checkpoint_blocks=1,
-        prefix_match_unit=16,
-        cache_hit_alignment_tokens=16,
-        hash_block_size=16,
+        checkpoint_grid=16,
         device=device,
     )
     assert isinstance(builder, KimiK3KDAMetadataBuilder)
@@ -390,7 +380,7 @@ def test_internal_checkpoint_metadata_absent_without_scheduler_plan():
         full_cuda_graph=False,
         enable_prefix_caching=True,
         num_prefill_checkpoint_blocks=1,
-        prefix_match_unit=16,
+        checkpoint_grid=16,
         device=device,
     )
     assert isinstance(builder, KimiK3KDAMetadataBuilder)
@@ -1122,9 +1112,7 @@ def test_flashinfer_kda_checkpoint_plan():
     )
     vllm_config.additional_config = {"kda_prefill_backend": "flashinfer"}
     vllm_config.cache_config.enable_prefix_caching = True
-    vllm_config.cache_config.prefix_match_unit = block_size
-    vllm_config.cache_config.hash_block_size = block_size
-    vllm_config.cache_config.cache_hit_alignment_tokens = block_size
+    vllm_config.cache_config.block_size = block_size
     register_mamba_layers(vllm_config, ["layer.0"], 32)
     builder = KimiK3KDAMetadataBuilder(
         kv_cache_spec=MambaSpec(

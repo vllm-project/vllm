@@ -1002,11 +1002,6 @@ class Worker(WorkerBase):
         # through the config.
         if kv_cache_config.kv_cache_layout is not None:
             record_kv_cache_layout(self.cache_config, kv_cache_config.kv_cache_layout)
-        self.cache_config.hash_block_size = kv_cache_config.hash_block_size
-        self.cache_config.cache_hit_alignment_tokens = (
-            kv_cache_config.cache_hit_alignment_tokens
-        )
-
         # Init kv cache connector here, because it requires
         # `kv_cache_config`.
         # NOTE(Kuntai): This need to be done before `initialize_kv_cache`,

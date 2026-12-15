@@ -196,7 +196,7 @@ def test_hybrid_cpu_hit_is_requeued_after_it_finishes(vllm_runner, tmp_path):
 
 
 def test_lazy_offload_restores_hybrid_prompt_tail(vllm_runner, monkeypatch):
-    """Lazy offload reuses a CPU prompt tail that ends inside a Mamba block."""
+    """Lazy offload reuses a complete hybrid checkpoint from CPU."""
     monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
     envs.disable_envs_cache()
     unit = 64
@@ -205,8 +205,8 @@ def test_lazy_offload_restores_hybrid_prompt_tail(vllm_runner, monkeypatch):
         max_model_len=4096,
         max_num_seqs=1,
         num_gpu_blocks_override=32,
+        block_size=2 * unit,
         enable_prefix_caching=True,
-        prefix_match_unit=unit,
         enforce_eager=True,
         kv_transfer_config=KVTransferConfig(
             kv_connector="SimpleCPUOffloadConnector",
@@ -219,7 +219,7 @@ def test_lazy_offload_restores_hybrid_prompt_tail(vllm_runner, monkeypatch):
     ) as runner:
         llm = runner.get_llm()
         block = llm.llm_engine.vllm_config.cache_config.mamba_block_size
-        assert block % unit == 0 and block > unit
+        assert block is not None
 
         def generate(tokens, max_tokens):
             params = SamplingParams(
@@ -235,9 +235,8 @@ def test_lazy_offload_restores_hybrid_prompt_tail(vllm_runner, monkeypatch):
                 assert time.monotonic() < deadline, "CPU stores did not finish"
                 llm.llm_engine.step()
 
-        # The last prompt hash boundary falls inside the second Mamba block.
-        prompt = [100 + (7 * i) % 1000 for i in range(block + unit + 1)]
-        boundary = block + unit
+        prompt = [100 + (7 * i) % 1000 for i in range(2 * block + 1)]
+        boundary = 2 * block
         first = generate(prompt, 8)
         next_turn = prompt + list(first.outputs[0].token_ids) + [11, 12]
         # Unique requests walk the first turn's blocks out of the GPU pool,

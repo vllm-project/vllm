@@ -3,12 +3,12 @@
 import heapq
 import time
 from collections import Counter
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, Sequence, Set
 from dataclasses import dataclass
 from typing import NamedTuple
 
 from vllm.logger import init_logger
-from vllm.v1.kv_offload.base import OffloadKey, ReqContext
+from vllm.v1.kv_offload.base import OffloadKey, ReqContext, get_offload_group_idx
 from vllm.v1.kv_offload.cpu.hints import parse_cpu_actions
 from vllm.v1.kv_offload.cpu.policies.base import CachePolicy, ChunkStatus
 
@@ -67,8 +67,17 @@ class RetentionLeases:
         # every edge is then idempotent, so a repeated insert or a chunk that
         # leaves twice cannot skew it, and a gauge read never walks the leases.
         self._retained_resident: set[OffloadKey] = set()
+        self.resident_by_group: Counter[int] = Counter()
         # (action_type, outcome) -> count for vllm:kv_offload_hint_actions.
         self._action_outcomes: Counter[tuple[str, str]] = Counter()
+
+    def _set_retained(self, key: OffloadKey, retained: bool) -> None:
+        if retained != (key in self._retained_resident):
+            self.resident_by_group[get_offload_group_idx(key)] += 1 if retained else -1
+            if retained:
+                self._retained_resident.add(key)
+            else:
+                self._retained_resident.remove(key)
 
     def _unlink(self, key: OffloadKey, lease_id: str) -> None:
         lease_ids = self._key_to_leases[key]
@@ -93,7 +102,7 @@ class RetentionLeases:
                 chunk.lease_cnt -= 1
                 assert chunk.lease_cnt >= 0
                 if chunk.lease_cnt == 0:
-                    self._retained_resident.discard(key)
+                    self._set_retained(key, False)
                     self._policy.on_retention_changed(key, False)
         return keys
 
@@ -150,7 +159,7 @@ class RetentionLeases:
                 self._key_to_leases.setdefault(key, set()).add(lease_id)
                 chunk.lease_cnt += 1
                 if chunk.lease_cnt == 1:
-                    self._retained_resident.add(key)
+                    self._set_retained(key, True)
                     self._policy.on_retention_changed(key, True)
         return len(resident)
 
@@ -230,7 +239,7 @@ class RetentionLeases:
         `chunk.retained` once it becomes evictable.
         """
         if (lease_ids := self._key_to_leases.get(key)) is not None:
-            self._retained_resident.add(key)
+            self._set_retained(key, True)
             chunk.lease_cnt = len(lease_ids)
 
     def on_chunk_evicted(self, key: OffloadKey) -> None:
@@ -240,7 +249,10 @@ class RetentionLeases:
         keeps the key until it is refreshed, so this is the only place that
         sees the resident retained set shrink.
         """
-        self._retained_resident.discard(key)
+        self._set_retained(key, False)
+
+    def retained_keys(self) -> Set[OffloadKey]:
+        return self._retained_resident
 
     @property
     def resident_retained(self) -> int:
@@ -250,6 +262,7 @@ class RetentionLeases:
     def reset_cache(self) -> None:
         self._leases.clear()
         self._retained_resident.clear()
+        self.resident_by_group.clear()
         self._key_to_leases.clear()
         self._expiry_heap.clear()
         self._pending_retains.clear()

@@ -69,7 +69,7 @@ class DummyModelRunnerOutput(ModelRunnerOutput):
         self,
         finished_sending: set[str] | None = None,
         finished_recving: set[str] | None = None,
-        invalid_block_ids: set[int] | None = None,
+        invalid_block_ids: set[tuple[int, int]] | None = None,
         failed_recving: set[str] | None = None,
         expected_finished_count: int = 0,
         kv_connector_worker_meta: KVConnectorWorkerMetadata | None = None,
@@ -111,7 +111,7 @@ def test_aggregate_workers_output():
     output1 = DummyModelRunnerOutput(
         finished_sending={"req1"}, finished_recving={"req2"}
     )
-    output2 = DummyModelRunnerOutput(invalid_block_ids={1})
+    output2 = DummyModelRunnerOutput(invalid_block_ids={(0, 1)})
 
     aggregated_output = aggregator.aggregate([output1, output2])
 
@@ -119,9 +119,9 @@ def test_aggregate_workers_output():
     aggregated_kv_output = output1.kv_connector_output
     assert aggregated_kv_output.finished_sending is None
     assert aggregated_kv_output.finished_recving is None
-    assert aggregated_kv_output.invalid_block_ids == {1}
+    assert aggregated_kv_output.invalid_block_ids == {(0, 1)}
 
-    output1 = DummyModelRunnerOutput(invalid_block_ids={2})
+    output1 = DummyModelRunnerOutput(invalid_block_ids={(0, 2)})
     output2 = DummyModelRunnerOutput(finished_sending={"req1"})
 
     aggregated_output = aggregator.aggregate([output1, output2])
@@ -130,12 +130,12 @@ def test_aggregate_workers_output():
     aggregated_kv_output = output1.kv_connector_output
     assert aggregated_kv_output.finished_sending == {"req1"}
     assert aggregated_kv_output.finished_recving is None
-    assert aggregated_kv_output.invalid_block_ids == {2}
+    assert aggregated_kv_output.invalid_block_ids == {(0, 2)}
 
-    output1 = DummyModelRunnerOutput(invalid_block_ids={3, 4})
+    output1 = DummyModelRunnerOutput(invalid_block_ids={(0, 3), (0, 4)})
     output2 = DummyModelRunnerOutput(
         finished_recving={"req2"},
-        invalid_block_ids={4, 5},
+        invalid_block_ids={(0, 4), (0, 5)},
         failed_recving={"req3"},
     )
 
@@ -145,7 +145,7 @@ def test_aggregate_workers_output():
     aggregated_kv_output = output1.kv_connector_output
     assert aggregated_kv_output.finished_sending is None
     assert aggregated_kv_output.finished_recving == {"req2"}
-    assert aggregated_kv_output.invalid_block_ids == {3, 4, 5}
+    assert aggregated_kv_output.invalid_block_ids == {(0, 3), (0, 4), (0, 5)}
     assert not aggregated_kv_output.failed_recving
 
     output1 = DummyModelRunnerOutput(finished_recving={"req3"})
@@ -206,7 +206,7 @@ def test_replay_preserves_get_and_clear_fields():
         finished_sending={"req1"},
         finished_recving={"req2"},
         failed_recving={"req3"},
-        invalid_block_ids={7},
+        invalid_block_ids={(0, 7)},
         kv_connector_worker_meta=DummyWorkerMeta({"salvaged"}),
         kv_cache_events=make_lmcache_events(1, 2, 3, 4),
         expected_finished_count=2,
@@ -232,7 +232,7 @@ def test_replay_preserves_get_and_clear_fields():
     assert kv.finished_sending == {"req1"}
     assert kv.finished_recving == {"req2", "req3"}
     assert kv.failed_recving == {"req3"}
-    assert kv.invalid_block_ids == {7}
+    assert kv.invalid_block_ids == {(0, 7)}
     assert isinstance(kv.kv_connector_worker_meta, DummyWorkerMeta)
     assert kv.kv_connector_worker_meta.tags == {"salvaged", "recovered"}
     assert kv.kv_cache_events is not None

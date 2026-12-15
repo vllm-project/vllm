@@ -128,7 +128,6 @@ def _make_engine_core_with_dcp_manager() -> tuple[EngineCore, KVCacheManager]:
         config,
         max_model_len=BASE_BLOCK_SIZE * DCP_WORLD_SIZE * 2,
         scheduler_block_size=BASE_BLOCK_SIZE * DCP_WORLD_SIZE,
-        hash_block_size=BASE_BLOCK_SIZE,
         dcp_world_size=DCP_WORLD_SIZE,
     )
     scheduler = SimpleNamespace(kv_cache_config=config, kv_cache_manager=manager)

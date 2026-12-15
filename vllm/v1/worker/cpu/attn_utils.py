@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
@@ -31,8 +31,6 @@ from vllm.v1.worker.utils import (
     allocate_kv_cache,
     bind_kv_cache_to_layers,
     customize_layer_config,
-    map_kv_caches_to_kernel_blocks,
-    prepare_kernel_block_sizes,
 )
 
 if TYPE_CHECKING:
@@ -126,7 +124,7 @@ def init_attn_backend(
     kv_cache_config: KVCacheConfig,
     vllm_config: VllmConfig,
     device: torch.device,
-) -> tuple[list[list[AttentionGroup]], list[int]]:
+) -> list[list[AttentionGroup]]:
     # Phase 1: discover attention groups for each kv cache group.
     attn_groups: list[list[AttentionGroup]] = []
 
@@ -152,7 +150,6 @@ def init_attn_backend(
         layer_type = cast(type[Any], AttentionLayerBase)
         attn_layers = get_layers_from_vllm_config(vllm_config, layer_type, layer_names)
         group_map: dict[tuple[tuple[str, str], KVCacheSpec, int], AttentionGroup] = {}
-        group_order: list[tuple[tuple[str, str], KVCacheSpec, int]] = []
 
         for layer_name in layer_names:
             attn_backend = attn_layers[layer_name].get_attn_backend()
@@ -179,41 +176,30 @@ def init_attn_backend(
                 group_map[key] = AttentionGroup(
                     attn_backend, [layer_name], layer_kv_cache_spec, kv_cache_group_id
                 )
-                group_order.append(key)
             else:
                 group_map[key].layer_names.append(layer_name)
 
-        attn_groups.append([group_map[key] for key in group_order])
+        attn_groups.append(list(group_map.values()))
 
-    # Phase 2: pick a kernel block size per kv cache group that is supported
-    # by all backends within that group.
-    kernel_block_sizes = prepare_kernel_block_sizes(kv_cache_config, attn_groups)
-
-    # Phase 3: create metadata builders.
+    # Phase 2: create metadata builders.
     for kv_cache_group_id, groups in enumerate(attn_groups):
-        kernel_block_size: int | None = None
-        if kv_cache_group_id < len(kernel_block_sizes):
-            kernel_block_size = kernel_block_sizes[kv_cache_group_id]
         for group in groups:
             group.create_metadata_builders(
                 vllm_config=vllm_config,
                 device=device,
-                kernel_block_size=kernel_block_size,
                 kv_cache_group=kv_cache_config.kv_cache_groups[kv_cache_group_id],
             )
 
-    return attn_groups, kernel_block_sizes
+    return attn_groups
 
 
 def init_kv_cache(
     forward_context: dict[str, Any],
     kv_cache_config: KVCacheConfig,
     device: torch.device,
-    kernel_block_sizes: list[int],
     vllm_config: VllmConfig,
+    attn_groups: list[list[AttentionGroup]],
     kv_cache_allocation_context: AbstractContextManager | None = None,
-    *,
-    attn_groups: Iterable[AttentionGroup] = (),
 ) -> dict[str, Any]:
     allocation_context = kv_cache_allocation_context or nullcontext()
     with allocation_context:
@@ -221,16 +207,20 @@ def init_kv_cache(
             kv_cache_config,
             device,
             vllm_config.cache_config.get_resolved_kv_cache_layout(),
-            kernel_block_sizes,
         )
     for layer_name, target in get_shared_kv_cache_layers(vllm_config).items():
         kv_caches[layer_name] = kv_caches[target]
 
-    bindable_caches = map_kv_caches_to_kernel_blocks(
+    bind_kv_cache_to_layers(
         {name: cache for name, cache in kv_caches.items() if name in forward_context},
+        forward_context,
         attn_groups,
+        kv_transfer=vllm_config.kv_transfer_config is not None,
     )
-    bind_kv_cache_to_layers(bindable_caches, forward_context)
+    for groups in attn_groups:
+        for group in groups:
+            if group.rows_per_block not in (None, group.kv_cache_spec.block_size):
+                raise ValueError("CPU slot mapping requires dense kernel blocks.")
     return kv_caches
 
 

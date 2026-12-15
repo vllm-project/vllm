@@ -469,7 +469,10 @@ class KVLayoutPlanner:
                     ()
                     if layout is None
                     else _page_segments(
-                        spec, tensor, config.num_blocks, KVCacheLayout[layout]
+                        spec,
+                        tensor,
+                        config.num_blocks_of(tensor),
+                        KVCacheLayout[layout],
                     )
                 )
                 if not segments and (
@@ -576,6 +579,7 @@ class KVLayoutPlanner:
         return BlockTransferPlan(
             key=key,
             block_id=block_id,
+            group_id=group_id,
             ranges=self._ranges_for_block(block_id, base_addresses, group_id),
             request_id=request_id,
         )
@@ -704,6 +708,11 @@ class BlockTransferPlan:
     token_ids: tuple[int, ...] = ()
     block_size: int = 0
     medium: str = "CPU"
+
+    @property
+    def block_key(self) -> tuple[int, int]:
+        assert self.group_id is not None
+        return self.group_id, self.block_id
 
 
 @dataclass(frozen=True)
@@ -916,16 +925,28 @@ class TransferJobState:
         self.status = TransferJobStatus.CANCELLED
 
     @property
-    def failed_block_ids(self) -> set[int]:
+    def failed_block_ids(self) -> set[tuple[int, int]]:
         if isinstance(self.plans, (BlockLoadBatch, BlockStoreBatch)):
             return {
-                block_id
-                for key, block_id in zip(
-                    self.plans.keys, self.plans.block_ids, strict=True
+                (group_id, block_id)
+                for key, group_id, block_id in zip(
+                    self.plans.keys,
+                    self.plans.group_ids,
+                    self.plans.block_ids,
+                    strict=True,
                 )
                 if key in self.failed_keys
             }
-        return {plan.block_id for plan in self.plans if plan.key in self.failed_keys}
+        failed = set()
+        for plan in self.plans:
+            if plan.key not in self.failed_keys:
+                continue
+            if plan.group_id is None:
+                # A whole-block transfer spans all the groups in its ranges.
+                failed.update((r.group_id, r.block_id) for r in plan.ranges)
+            else:
+                failed.add(plan.block_key)
+        return failed
 
     def _finish_if_done(self) -> None:
         keys = set(self.keys)

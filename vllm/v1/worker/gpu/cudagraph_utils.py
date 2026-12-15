@@ -5,6 +5,7 @@ import itertools
 from collections import defaultdict
 from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
 from contextlib import ExitStack
+from copy import copy
 from dataclasses import dataclass, replace
 from itertools import groupby, product
 from typing import TYPE_CHECKING, Any, NamedTuple
@@ -1165,19 +1166,23 @@ def _extrapolate_full_graph_memory(mem_samples: list[int], total_graphs: int) ->
 def _init_minimal_kv_cache_for_profiling(runner: "GPUModelRunner") -> None:
     """Allocate the smallest KV cache that still lets every graph be captured."""
     from vllm.v1.core.kv_cache_config_builder import get_kv_cache_config_builder
-    from vllm.v1.core.kv_cache_planning import get_kv_cache_groups_from_builder
+    from vllm.v1.core.kv_cache_planning import get_global_kv_cache_groups
 
-    builder = get_kv_cache_config_builder(runner.vllm_config)
-    kv_cache_groups = get_kv_cache_groups_from_builder(
-        builder, runner.vllm_config, runner.get_kv_cache_layer_configs()
+    # Apply kernel stride constraints to the temporary views without changing
+    # the runner's prefix grid based on just this rank's layers.
+    config = copy(runner.vllm_config)
+    config.cache_config = copy(config.cache_config)
+    kv_cache_groups = get_global_kv_cache_groups(
+        config, [runner.get_kv_cache_layer_configs()]
     )
+    builder = get_kv_cache_config_builder(config)
     # At least one block per sequence is required to capture the graphs.
     min_blocks = (
         min(runner.max_num_reqs, runner.compilation_config.max_cudagraph_capture_size)
         or 1
     )
     minimal_config = builder.get_kv_cache_config_from_groups(
-        runner.vllm_config, kv_cache_groups, num_blocks=min_blocks
+        config, kv_cache_groups, num_blocks=min_blocks
     )
 
     runner.initialize_kv_cache(minimal_config, is_profiling=True)
@@ -1190,8 +1195,6 @@ def _teardown_profiling_state(runner: "GPUModelRunner") -> None:
     torch.accelerator.synchronize()
     if hasattr(runner.model_state, "_mamba_ctx"):
         runner.model_state._mamba_ctx = None
-    if hasattr(runner, "kv_caches"):
-        runner.kv_caches.clear()
     if hasattr(runner, "attn_groups"):
         runner.attn_groups.clear()
     if hasattr(runner, "kv_cache_config"):

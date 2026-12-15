@@ -85,9 +85,8 @@ def _groups(layout):
 
 
 def _run(layout, prompt_chunks, expected_hit_tokens):
-    mixed = layout == "full/full8"
     vllm_config = create_vllm_config(
-        block_size=2 * BS if mixed else BS,
+        block_size=BS,
         max_num_batched_tokens=4096,
         disable_hybrid_kv_cache_manager=False,
     )
@@ -108,7 +107,6 @@ def _run(layout, prompt_chunks, expected_hit_tokens):
     scheduler = create_scheduler(
         vllm_config,
         kv_cache_config=kv_cache_config,
-        hash_block_size=BS if mixed else None,
     )
     try:
         connector = scheduler.connector

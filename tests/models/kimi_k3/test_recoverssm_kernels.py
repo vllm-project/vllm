@@ -35,7 +35,7 @@ from vllm.models.kimi_k3.nvidia.recoverssm.kernels import (  # noqa: E402
 D = 128
 LOWER_BOUND = -5.0
 DEVICE = torch.device("cuda")
-# Extra bytes per page: vLLM pads Mamba pages to the attention page size.
+# Exercise a page stride larger than the state payload.
 PAGE_PADDING = 4096
 
 

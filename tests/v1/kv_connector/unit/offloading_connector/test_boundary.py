@@ -66,6 +66,7 @@ def _hybrid_scheduler_config(
             dtype=torch.float32,
         ),
     )
+    kv_cache_config.block_size = attn_block_size * dcp
     kv_cache_config = as_single_stage(kv_cache_config)
     offloading_config = build_offloading_config(vllm_config, kv_cache_config)
     return SchedulerOffloadConfig.from_spec(
@@ -94,7 +95,7 @@ def _req_status(config: SchedulerOffloadConfig, request) -> RequestOffloadState:
 @pytest.mark.cpu_test
 def test_collect_finished_decode_states_uses_common_grid_384_768():
     """Finish offload aligns with Core sparse retention at lcm(384, 768)."""
-    config = _hybrid_scheduler_config(attn_block_size=384, mamba_block_size=384, dcp=2)
+    config = _hybrid_scheduler_config(attn_block_size=384, mamba_block_size=768, dcp=2)
     assert config.scheduler_block_size == 768
 
     prompt_tokens = 48
@@ -163,9 +164,8 @@ def test_collect_finished_decode_states_equal_block_sizes():
     [
         # Equal block sizes: the common grid is the Mamba block.
         (16, 16, 1, 48, 107, 0),
-        # lcm(384 * 2, 384): the retained boundary is the common grid, not the
-        # Mamba block that `num_computed_tokens` alone would pick.
-        (384, 384, 2, 48, 2784, 0),
+        # Each rank stores 384 attention tokens per replicated Mamba block.
+        (384, 768, 2, 48, 2784, 0),
         # Async scheduling: the last 5 tokens are still in flight, so the
         # confirmed boundary is 96 (not the 112 `num_computed_tokens` gives).
         (16, 16, 1, 48, 112, 5),
@@ -202,7 +202,8 @@ def test_collect_finished_decode_states_matches_core_decode_resume_idx(
     block_pool = BlockPool(
         num_gpu_blocks=num_mamba_blocks + 1,
         enable_caching=True,
-        hash_block_size=config.tokens_per_hash,
+        block_size=config.tokens_per_hash,
+        blocks_per_slab=(1, 1),
     )
     manager = MambaManager(
         make_kv_cache_group(
@@ -219,7 +220,7 @@ def test_collect_finished_decode_states_matches_core_decode_resume_idx(
         scheduler_block_size=config.scheduler_block_size,
         retention_interval=0,
     )
-    blocks = block_pool.get_new_blocks(num_mamba_blocks)
+    blocks = block_pool.get_new_blocks(num_mamba_blocks, 1)
     manager.req_to_blocks[request.request_id] = blocks
 
     confirmed_tokens = max(0, computed_tokens - in_flight_tokens)

@@ -75,7 +75,6 @@ def _make_vllm_config(
     config.num_hash_lookahead_tokens = 0
     config.cache_config.block_size = 16
     config.cache_config.enable_prefix_caching = True
-    config.cache_config.prefix_match_unit = None
     config.cache_config.cache_dtype = torch.float16
     config.cache_config.prefix_cache_retention_interval = None
     config.model_config.model = "test-model"
@@ -206,6 +205,7 @@ def _make_hybrid_kv_cache_config() -> KVCacheConfig:
     # group's packing, so the layer dim sits inside the block dim.
     window = max(full_spec.page_size_bytes, mla_spec.page_size_bytes)
     kv_cache_config = KVCacheConfig(
+        block_size=4,
         num_blocks=num_blocks,
         kv_cache_tensors=[
             KVCacheTensor(
@@ -256,6 +256,7 @@ def _multi_layer_group(layer_names: list[str], spec_kind: str) -> KVCacheGroup:
 
 def _make_mamba_hybrid_kv_cache_config() -> KVCacheConfig:
     return KVCacheConfig(
+        block_size=16,
         num_blocks=4,
         kv_cache_tensors=[],
         kv_cache_groups=[
@@ -274,6 +275,7 @@ def _parallelism_agnostic(
         extra_config={"canonical_layout": True} if canonical else None,
     )
     kv_cache_config = KVCacheConfig(
+        block_size=16,
         num_blocks=0,
         kv_cache_tensors=[],
         kv_cache_groups=kv_cache_groups,
@@ -339,6 +341,7 @@ def _make_swa_mla_kv_cache_config(
     """Single sliding-window MLA group — DSV4 sliding-window layers."""
     spec = _mla_spec()
     return KVCacheConfig(
+        block_size=16,
         num_blocks=num_blocks,
         kv_cache_tensors=[
             KVCacheTensor(
@@ -393,6 +396,7 @@ def _make_dsv4_flash_kv_cache_config(num_blocks: int = 4) -> KVCacheConfig:
     ).page_size_bytes
     all_layers = [name for g in groups for name in g.layer_names]
     return KVCacheConfig(
+        block_size=block_size,
         num_blocks=num_blocks,
         kv_cache_tensors=[
             KVCacheTensor(
@@ -428,6 +432,7 @@ def _make_dsv3_2_kv_cache_config(num_blocks: int = 4) -> KVCacheConfig:
     )
     group = make_kv_cache_group(names, spec)
     return KVCacheConfig(
+        block_size=block_size,
         num_blocks=num_blocks,
         kv_cache_tensors=[
             KVCacheTensor(
@@ -526,6 +531,7 @@ def test_hisparse_offloads_only_indexer_group():
         role=KVCacheGroupRole.HISPARSE_INDEXER,
     )
     kv_cache_config = KVCacheConfig(
+        block_size=16,
         num_blocks=4,
         kv_cache_tensors=[],
         kv_cache_groups=[host, indexer],
@@ -556,6 +562,7 @@ def test_hisparse_indexer_tier_defaults_to_host_pool_tokens(
         role=KVCacheGroupRole.HISPARSE_INDEXER,
     )
     kv_cache_config = KVCacheConfig(
+        block_size=16,
         num_blocks=4,
         kv_cache_tensors=[],
         kv_cache_groups=[source, indexer],
@@ -587,6 +594,7 @@ def test_hisparse_indexer_tier_is_single_copy_under_tp():
         manager_cls=HiSparseDeviceManager,
     )
     kv_cache_config = KVCacheConfig(
+        block_size=16,
         num_blocks=4,
         kv_cache_tensors=[],
         kv_cache_groups=[host, indexer, device],
@@ -608,6 +616,7 @@ def test_hisparse_partial_group_size_survives_scheduler_flattening():
         layer_specs, role=KVCacheGroupRole.HISPARSE_INDEXER
     )
     kv_cache_config = KVCacheConfig(
+        block_size=16,
         num_blocks=4,
         kv_cache_tensors=[],
         kv_cache_groups=[host, indexer],
@@ -678,6 +687,7 @@ def test_dcp_scales_uniform_type_attention_group_blocks(dcp_size, expected):
         tensor_parallel_size=2, decode_context_parallel_size=dcp_size
     )
     kv_cache_config = KVCacheConfig(
+        block_size=expected,
         num_blocks=4,
         kv_cache_tensors=[
             KVCacheTensor(
@@ -713,6 +723,7 @@ def test_dcp_scales_uniform_type_group_alongside_mamba(spec_kind, expected):
     config = _make_vllm_config(tensor_parallel_size=2, decode_context_parallel_size=2)
     config.speculative_config = None
     kv_cache_config = KVCacheConfig(
+        block_size=16,
         num_blocks=4,
         kv_cache_tensors=[],
         kv_cache_groups=[
@@ -767,6 +778,7 @@ def test_group_carries_the_chunks_the_tier_keeps_per_request(
     must resolve to the same bound as a single layer.
     """
     kv_cache_config = KVCacheConfig(
+        block_size=16,
         num_blocks=0,
         kv_cache_tensors=[],
         kv_cache_groups=[kv_cache_group],
@@ -786,6 +798,7 @@ def test_model_config_carries_the_longest_request():
     vllm_config = _make_vllm_config()
     vllm_config.model_config.max_model_len = 32768
     kv_cache_config = KVCacheConfig(
+        block_size=16,
         num_blocks=0,
         kv_cache_tensors=[],
         kv_cache_groups=[make_kv_cache_group(["layer"], _full_attention_spec())],
@@ -870,6 +883,7 @@ def test_replicated_layout_enabled_for_uniform_wrapper_mla():
     total_page = group.page_size_bytes
     num_blocks = 4
     kv_cache_config = KVCacheConfig(
+        block_size=16,
         num_blocks=num_blocks,
         kv_cache_tensors=[
             KVCacheTensor(
@@ -1090,6 +1104,7 @@ def test_replicated_layout_for_dsa_style_groups(
     }
 
     kv_cache_config = KVCacheConfig(
+        block_size=16,
         num_blocks=num_blocks,
         kv_cache_tensors=[
             KVCacheTensor(
@@ -1311,6 +1326,7 @@ def test_canonical_mla_dsa_rows_are_tp_independent(tp_size):
     }
     uniform = make_kv_cache_group_from_specs(specs)
     kv_cache_config = KVCacheConfig(
+        block_size=16,
         num_blocks=4,
         kv_cache_tensors=[
             KVCacheTensor(
@@ -1382,6 +1398,7 @@ def test_canonical_gqa_file_size_matches_across_tp(total_kv_heads, tp_size, cano
 def test_parallelism_agnostic_disabled_on_v2_model_runner():
     config = _make_vllm_config()
     kv_cache_config = KVCacheConfig(
+        block_size=16,
         num_blocks=0,
         kv_cache_tensors=[],
         kv_cache_groups=[make_kv_cache_group(["l0"], _full_attention_spec())],
@@ -1437,7 +1454,7 @@ def test_routed_experts_are_retained_for_the_native_cpu_tier(
     config.aux_output_config = AuxOutputConfig(enable_return_routed_experts=True)
     kv_cache_config = _make_kv_cache_config()
 
-    num_objects, hash_block_size = retained_objects(config, kv_cache_config)
+    num_objects, object_size = retained_objects(config, kv_cache_config)
 
     tier_tokens = 0
     if spec_name == "CPUOffloadingSpec":
@@ -1448,7 +1465,7 @@ def test_routed_experts_are_retained_for_the_native_cpu_tier(
         spec = TieringOffloadingSpec(build_offloading_config(config, kv_cache_config))
         tier_tokens = spec.num_chunks * spec.blocks_per_chunk * 16
         assert tier_tokens > 0
-    assert num_objects * hash_block_size == 2 * 16 * 16 + tier_tokens
+    assert num_objects * object_size == 2 * 16 * 16 + tier_tokens
 
 
 def _create_connector_spec(**extra_config: Any) -> OffloadingSpec:

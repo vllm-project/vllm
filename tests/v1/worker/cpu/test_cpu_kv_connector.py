@@ -61,8 +61,8 @@ class FakeKVTransferBackend:
             failed_recving={"failed"},
         )
 
-    def get_block_ids_with_load_errors(self) -> set[int]:
-        return {7}
+    def get_block_ids_with_load_errors(self) -> set[tuple[int, int]]:
+        return {(0, 7)}
 
     def get_kv_connector_stats(self) -> None:
         return None
@@ -147,7 +147,7 @@ def test_cpu_kv_connector_preserves_transfer_phase_order(
     assert output.finished_sending == {"sent"}
     assert output.finished_recving == {"received"}
     assert output.failed_recving == {"failed"}
-    assert output.invalid_block_ids == {7}
+    assert output.invalid_block_ids == {(0, 7)}
 
     connector.no_forward(_scheduler_output(False))
     assert backend.load_calls[-1] == (forward_context, {})

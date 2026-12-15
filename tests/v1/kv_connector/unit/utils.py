@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import math
 import tempfile
 from collections import defaultdict
 from collections.abc import Callable, Collection, Sequence
@@ -73,7 +74,6 @@ from vllm.v1.kv_cache_interface import (
     MambaSpec,
     ManagerConfig,
     MultiComponentSpec,
-    group_kernel_blocks,
 )
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
@@ -141,9 +141,7 @@ def assert_scheduler_empty(scheduler: Scheduler):
         )
         == 0
     )
-    num_free_blocks = (
-        scheduler.kv_cache_manager.block_pool.free_block_queue.num_free_blocks
-    )
+    num_free_blocks = scheduler.kv_cache_manager.block_pool.get_num_free_blocks()
     assert num_free_blocks == (scheduler.kv_cache_manager.block_pool.num_gpu_blocks - 1)
 
     # NOTE(rob): just the ref count on blocks will be 0. The hash
@@ -284,6 +282,10 @@ def as_single_stage(kv_cache_config: KVCacheConfig) -> KVCacheConfig:
     """`kv_cache_config` as the only pipeline stage of its model, unless it has
     stages. A block takes the bytes its device tensors place per block, or
     its groups' pages when it places none."""
+    if not kv_cache_config.block_size:
+        kv_cache_config.block_size = math.gcd(
+            *(g.block_size for g in kv_cache_config.kv_cache_groups)
+        )
     if kv_cache_config.pipeline_stages:
         return kv_cache_config
     groups = kv_cache_config.kv_cache_groups
@@ -308,6 +310,8 @@ def as_pipeline_stage(
     """`kv_cache_config`, the config of a pipeline stage's workers, as a stage
     of the model whose groups are `global_groups` and whose stages hold
     `stage_layers`. A block takes the bytes of its groups' pages."""
+    if not kv_cache_config.block_size:
+        kv_cache_config.block_size = math.gcd(*(g.block_size for g in global_groups))
     kv_cache_config.global_kv_cache_groups = tuple(global_groups)
     kv_cache_config.pipeline_stages = tuple(
         KVCacheStage(
@@ -333,7 +337,6 @@ def create_scheduler(
     vllm_config: VllmConfig,
     num_blocks: int = 10000,
     kv_cache_config: KVCacheConfig | None = None,
-    hash_block_size: int | None = None,
     scheduler_block_size: int | None = None,
 ) -> Scheduler | AsyncScheduler:
     """Initialize Scheduler For Testing.
@@ -363,13 +366,13 @@ def create_scheduler(
     scheduler_cls = (
         AsyncScheduler if vllm_config.scheduler_config.async_scheduling else Scheduler
     )
+    kv_cache_config.block_size = scheduler_block_size or block_size
     return scheduler_cls(
         vllm_config=vllm_config,
         kv_cache_config=as_single_stage(kv_cache_config),
         collect_stats=True,
         structured_output_manager=StructuredOutputManager(vllm_config),
         block_size=scheduler_block_size or block_size,
-        hash_block_size=hash_block_size,
     )
 
 
@@ -440,7 +443,7 @@ def create_model_runner_output(
     reqs: list[Request],
     finished_sending: set[str] | None = None,
     finished_recving: set[str] | None = None,
-    invalid_block_ids: set[int] | None = None,
+    invalid_block_ids: set[tuple[int, int]] | None = None,
     use_eos: bool = False,
     token_id: int = 0,
     kv_connector_worker_meta: KVConnectorWorkerMetadata | None = None,
@@ -525,9 +528,7 @@ class DeferredReadConnector(KVConnectorBase_V1, SupportsHMA):
         self.pending_reads: set[int] = set()
 
     def register_kv_caches(self, kv_caches):
-        self.cache = group_kernel_blocks(
-            kv_caches[self.layer_name], self._kv_cache_config.num_blocks
-        )
+        self.cache = kv_caches[self.layer_name]
 
     def get_num_new_matched_tokens(self, request, num_computed_tokens):
         return 0, False
@@ -541,24 +542,20 @@ class DeferredReadConnector(KVConnectorBase_V1, SupportsHMA):
 
     def build_connector_meta(self, scheduler_output):
         new_requests = scheduler_output.scheduled_new_reqs
-        # Any cache group can be the next owner of a released physical block.
-        reused = self.pending_reads.intersection(
+        # Block ids are per group: other groups' ids address other memory.
+        new_blocks = [
             block_id
             for request in new_requests
-            for group_blocks in request.block_ids
-            for block_id in group_blocks
-        )
+            for block_id in request.block_ids[self.group_id]
+        ]
+        reused = self.pending_reads.intersection(new_blocks)
         self.pending_reads.difference_update(reused)
+        zeroed = scheduler_output.new_block_ids_to_zero
         return DeferredReadMetadata(
-            snapshot_blocks=[
-                block_id
-                for request in new_requests
-                for block_id in request.block_ids[self.group_id]
-            ],
+            snapshot_blocks=new_blocks,
             reads_to_finish=sorted(reused),
-            checks_page_zeroing=not reused.isdisjoint(
-                scheduler_output.new_block_ids_to_zero or ()
-            ),
+            checks_page_zeroing=zeroed is not None
+            and not reused.isdisjoint(zeroed[self.group_id]),
         )
 
     def start_load_kv(self, forward_context, **kwargs):
@@ -833,7 +830,7 @@ def make_nixl_scheduler(
         block_size=16,
         mamba_enabled=has_mamba,
     )
-    sched.kv_cache_config.hash_block_size = 16
+    sched.kv_cache_config.block_size = 16
     sched.vllm_config = SimpleNamespace(
         num_prefill_lookahead_tokens=0,
         num_reprefillable_tokens=0,
@@ -913,7 +910,7 @@ def make_nixl_push_scheduler(
         block_size=16,
         mamba_enabled=has_mamba,
     )
-    sched.kv_cache_config.hash_block_size = 16
+    sched.kv_cache_config.block_size = 16
 
     # vllm_config is consulted for parallel_config.tensor_parallel_size, and by
     # `_prefill_backoff` on both the P and D prefill paths.
@@ -1272,13 +1269,13 @@ def fake_remote_layer_meta_tensors(worker, meta, regions, remote_tp_size: int) -
         block_len = worker.block_len_per_layer[local]
         if name not in worker._layer_views:
             own = KVCacheLayout[worker.kv_cache_layout].layer_view_order
-            block = worker._transfer_block(own_spec, group, block_len, own)
+            block = worker._transfer_block(own_spec, block_len, own)
             worker._layer_views[name] = (own_spec.slice_for_tp_transfer(block), True)
         spec = remote_layer_spec(own_spec, tp_size, remote_tp_size, heads.get(name))
         if not _is_ssm_spec(worker._group_spec_types[group]):
             spec = replace(spec, block_size=spec.block_size // ratio)
             block_len //= ratio
-        block = worker._transfer_block(spec, group, block_len, layout)
+        block = worker._transfer_block(spec, block_len, layout)
         meta.layer_meta_tensors.setdefault(
             name, serialize_layer_meta_tensors(spec.slice_for_tp_transfer(block))
         )

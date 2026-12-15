@@ -568,13 +568,10 @@ def _leave_rings_mid_way(worker) -> None:
 
 @pytest.mark.parametrize("model_name", [*MODELS, *GDN_MODELS])
 @pytest.mark.usefixtures("enable_pickle")
-def test_triton_replayssm_prefix_hit_inside_block_matches_baseline(
-    vllm_runner, model_name
-):
-    """A prefix-cache hit on a prefix-match-unit boundary inside a Mamba block
+def test_triton_replayssm_prefix_hit_matches_baseline(vllm_runner, model_name):
+    """A prefix-cache hit at a Mamba checkpoint
     resumes a request whose last prompt token runs as a one-token decode, in a
     copied state block whose ring cursor an earlier request left behind."""
-    unit = 16
     sampling = SamplingParams(temperature=0.0, max_tokens=32, logprobs=5)
     outputs: dict[bool, list] = {}
     for use_replayssm in (False, True):
@@ -584,7 +581,7 @@ def test_triton_replayssm_prefix_hit_inside_block_matches_baseline(
             replayssm_buffer_len=16,
             max_model_len=4096,
             enable_prefix_caching=True,
-            prefix_match_unit=unit,
+            block_size=256,
             gdn_prefill_backend="triton",
             **MODEL_KWARGS.get(model_name, {}),
         ) as runner:
@@ -593,7 +590,7 @@ def test_triton_replayssm_prefix_hit_inside_block_matches_baseline(
                 runner.collective_rpc(_leave_rings_mid_way)
             (block_size,) = set(runner.collective_rpc(_stress_mamba_block_size))
             # On the prefill checkpoint grid of both Mamba2 and GDN.
-            hit = next(n for n in range(1280, 2560, 256) if n % block_size)
+            hit = (1280 + block_size - 1) // block_size * block_size
             ids = llm.get_tokenizer()(_PC_PREFIX).input_ids
             # Caches the Mamba state at `hit`, its last prompt hash boundary.
             # The copy of that block keeps its ring region.

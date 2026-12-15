@@ -444,22 +444,17 @@ def resolve_kv_cache_layout(
         and lc.spec.uses_slot_mapping
     }
     page_sizes = {spec.page_size_bytes for spec in kv_cache_specs}
-    is_hybrid = any(isinstance(spec, MambaSpec) for spec in kv_cache_specs)
-    if len(dcp_sharding) > 1 and len(page_sizes) > 1 and not is_hybrid:
-        # Sharded target and replicated draft caches need independent groups.
-        # Block-outer layouts can pack those groups without equalizing pages.
-        # Targets with linear-attention layers (MambaSpec: Mamba, KDA, GDN) are
-        # not narrowed to block-outer layouts: they keep a layer-compact layout,
-        # and page unification pads the draft's smaller pages up to the target's.
-        # Their state pages force large blocks (1536 tokens for Kimi-K3 at TP8)
-        # that packed attention caches cannot split into kernel blocks, and NIXL
-        # cannot transfer packed rows that hold the state.
+    if len(dcp_sharding) > 1 and len(page_sizes) > 1:
         candidates = [layout for layout in candidates if layout.is_block_outermost]
         if not candidates:
             raise ValueError(
                 "DCP with a replicated draft and mixed KV page sizes requires "
                 f"a block-outer KV cache layout; supported sets: {supported_layouts}."
             )
+
+    # Block-outer layouts avoid padding unequal layer counts.
+    if len(page_sizes) > 1 or len({lc.group_key for lc in layer_configs}) > 1:
+        candidates.sort(key=lambda layout: not layout.is_block_outermost)
 
     # An extensible KV cache commits one contiguous run per layer only under a
     # block-compact layout, which KV connectors need to register its memory.

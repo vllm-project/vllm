@@ -353,7 +353,7 @@ def _as_pieces(cache: torch.Tensor, num_blocks: int) -> torch.Tensor:
         raise _UnsupportedGroupError(
             "its KV cells or strides are not whole 8-byte pieces"
         ) from e
-    # Kernel blocks subdivide manager blocks contiguously (group_kernel_blocks).
+    # Kernel blocks subdivide manager blocks contiguously.
     return pieces.unflatten(0, (num_blocks, -1))
 
 
@@ -604,7 +604,7 @@ class KVChecksumWorker:
                 views = _build_layer_views(
                     group,
                     kv_caches,
-                    kv_cache_config.num_blocks,
+                    kv_cache_config.group_num_blocks(group_id),
                     uniform_kv_heads,
                     tp_rank=tp_rank,
                     tp_size=tp_size,

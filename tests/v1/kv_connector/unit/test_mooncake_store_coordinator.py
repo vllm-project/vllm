@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from math import lcm
 
 import pytest
 import torch
@@ -40,22 +39,14 @@ def _mamba_align(block_size=32):
 
 def _make_coord(
     groups,
-    hash_block_size,
+    prefix_tokens,
     retention_interval=None,
-    enable_partial_hash_hits=False,
     num_hash_lookahead_tokens=0,
 ):
-    """Construct a coordinator using the natural LCM of group block sizes as
-    the scheduler block size — mirrors `resolve_kv_cache_block_sizes` for
-    the test fixtures."""
-    block_sizes = [g.block_size for g in groups]
-    scheduler_block_size = lcm(*block_sizes)
     return MooncakeStoreCoordinator(
         groups,
-        scheduler_block_size=scheduler_block_size,
-        hash_block_size=hash_block_size,
+        block_size=prefix_tokens,
         retention_interval=retention_interval,
-        enable_partial_hash_hits=enable_partial_hash_hits,
         num_hash_lookahead_tokens=num_hash_lookahead_tokens,
     )
 
@@ -124,7 +115,7 @@ def _hashes(n: int) -> list[BlockHash]:
 
 def test_coordinator_single_full_attention_all_hits():
     groups = [_group(["L0"], _full(16))]
-    coord = _make_coord(groups, hash_block_size=16)
+    coord = _make_coord(groups, prefix_tokens=16)
     hs = _hashes(4)
     cmap = ExternalCachedBlockPool(16, {(0, bytes(h)) for h in hs})
     masks, hit = coord.find_longest_cache_hit(hs, max_length=64, cached_block_pool=cmap)
@@ -136,7 +127,7 @@ def test_coordinator_single_full_attention_all_hits():
 
 def test_coordinator_single_full_attention_partial_prefix():
     groups = [_group(["L0"], _full(16))]
-    coord = _make_coord(groups, hash_block_size=16)
+    coord = _make_coord(groups, prefix_tokens=16)
     hs = _hashes(4)
     cmap = ExternalCachedBlockPool(16, {(0, bytes(hs[0])), (0, bytes(hs[1]))})
     masks, hit = coord.find_longest_cache_hit(hs, max_length=64, cached_block_pool=cmap)
@@ -146,7 +137,7 @@ def test_coordinator_single_full_attention_partial_prefix():
 
 def test_coordinator_single_full_attention_no_hits():
     groups = [_group(["L0"], _full(16))]
-    coord = _make_coord(groups, hash_block_size=16)
+    coord = _make_coord(groups, prefix_tokens=16)
     hs = _hashes(4)
     cmap = ExternalCachedBlockPool(16, set())
     masks, hit = coord.find_longest_cache_hit(hs, max_length=64, cached_block_pool=cmap)
@@ -158,7 +149,7 @@ def test_coordinator_single_swa_tautological_pool_masks_pre_window():
     """SWA tautological-pool: hit_length spans full prefix, mask is
     tail-window only."""
     groups = [_group(["L0"], _swa(block_size=16, sliding_window=32))]
-    coord = _make_coord(groups, hash_block_size=16)
+    coord = _make_coord(groups, prefix_tokens=16)
     hs = _hashes(4)  # 4 chunks * 16 tokens
     cmap = ExternalCachedBlockPool(16)
     masks, hit = coord.find_longest_cache_hit(hs, max_length=64, cached_block_pool=cmap)
@@ -176,7 +167,7 @@ def test_coordinator_hybrid_full_plus_swa_all_hit():
         _group(["L0"], _full(16)),
         _group(["L1"], _swa(16, 32)),
     ]
-    coord = _make_coord(groups, hash_block_size=16)
+    coord = _make_coord(groups, prefix_tokens=16)
     hs = _hashes(4)
     cmap = ExternalCachedBlockPool(16, {(g, bytes(h)) for g in (0, 1) for h in hs})
     _masks, hit = coord.find_longest_cache_hit(
@@ -196,7 +187,7 @@ def test_coordinator_hybrid_hole_in_full_clips_both():
         _group(["L0"], _full(16)),
         _group(["L1"], _swa(16, 32)),
     ]
-    coord = _make_coord(groups, hash_block_size=16)
+    coord = _make_coord(groups, prefix_tokens=16)
     hs = _hashes(4)
     exists = {(0, bytes(hs[0])), (0, bytes(hs[2])), (0, bytes(hs[3]))}
     exists |= {(1, bytes(h)) for h in hs}
@@ -207,65 +198,13 @@ def test_coordinator_hybrid_hole_in_full_clips_both():
     assert hit == 16
 
 
-def test_coordinator_group_block_size_double_hash():
-    """Group block_size=32 over hash_block_size=16 hashes: adjacent
-    hashes merge before pool lookup."""
-    groups = [
-        _group(["L0"], _full(16)),
-        _group(["L1"], _full(32)),
-    ]
-    coord = _make_coord(groups, hash_block_size=16)
-    hs = _hashes(4)
-    big_hashes = list(chunk_hashes_for_block_size(hs, 16, 32))
-    exists = {(0, bytes(h)) for h in hs}
-    exists |= {(1, bytes(bh)) for bh in big_hashes}
-    cmap = ExternalCachedBlockPool(16, exists)
-    _masks, hit = coord.find_longest_cache_hit(
-        hs, max_length=64, cached_block_pool=cmap
-    )
-    assert hit == 64
-    assert hit % 32 == 0
-
-
-# ----- Fine-grained partial hits (full attention + mamba "align") -----
-
-
-def test_coordinator_fine_grained_partial_tail_hit():
-    """K3 shape: FA + mamba-align, block_size=32 over hash_block_size=16. When
-    both groups have the sub-block boundary hash, the reconciled hit lands on
-    the hash boundary (48), not the block boundary (32)."""
-    groups = [
-        _group(["L0"], _full(32)),
-        _group(["L1"], _mamba_align(32)),
-    ]
-    coord = _make_coord(groups, hash_block_size=16, enable_partial_hash_hits=True)
-    hs = _hashes(4)  # 4 hash units of 16 = 64 tokens; block 0 = [0,32), etc.
-    # Both groups: full block 0 (key = last sub-hash hs[1]) + partial boundary
-    # at token 48 (key = hs[2]). No hs[3] -> block 1 is not full.
-    exists = {(g, bytes(h)) for g in (0, 1) for h in (hs[1], hs[2])}
-    cmap = ExternalCachedBlockPool(16, exists)
-    _masks, hit = coord.find_longest_cache_hit(
-        hs, max_length=64, cached_block_pool=cmap
-    )
-    assert hit == 48
-
-
-def test_coordinator_fine_grained_clips_when_one_group_missing_tail():
-    """If only one group has the sub-block boundary, min-convergence clips the
-    reconciled hit back to the block boundary (32)."""
-    groups = [
-        _group(["L0"], _full(32)),
-        _group(["L1"], _mamba_align(32)),
-    ]
-    coord = _make_coord(groups, hash_block_size=16)
-    hs = _hashes(4)
-    # Full block 0 for both; partial boundary hs[2] only for FA (group 0).
-    exists = {(g, bytes(hs[1])) for g in (0, 1)}
-    exists |= {(0, bytes(hs[2]))}
-    cmap = ExternalCachedBlockPool(16, exists)
-    _masks, hit = coord.find_longest_cache_hit(
-        hs, max_length=64, cached_block_pool=cmap
-    )
+@pytest.mark.parametrize("missing_group", [0, 1])
+def test_checkpoint_requires_all_groups(missing_group):
+    groups = [_group(["full"], _full(32)), _group(["mamba"], _mamba_align(32))]
+    coord = _make_coord(groups, prefix_tokens=32)
+    hs = _hashes(2)
+    exists = {(0, bytes(hs[0])), (1, bytes(hs[0])), (1 - missing_group, bytes(hs[1]))}
+    _, hit = coord.find_longest_cache_hit(hs, 64, ExternalCachedBlockPool(32, exists))
     assert hit == 32
 
 
@@ -274,7 +213,7 @@ def test_coordinator_fine_grained_clips_when_one_group_missing_tail():
 
 def test_store_mask_full_attention_all_true():
     groups = [_group(["L0"], _full(16))]
-    coord = _make_coord(groups, hash_block_size=16)
+    coord = _make_coord(groups, prefix_tokens=16)
     masks = coord.store_mask(64)
     assert masks == (None,)
 
@@ -284,7 +223,7 @@ def test_store_mask_zero_aligned_returns_empty_per_group():
         _group(["L0"], _full(16)),
         _group(["L1"], _swa(16, 32)),
     ]
-    coord = _make_coord(groups, hash_block_size=16)
+    coord = _make_coord(groups, prefix_tokens=16)
     masks = coord.store_mask(0)
     assert masks == (None, None)
 
@@ -297,7 +236,7 @@ def test_store_mask_swa_only_window_around_each_lcm_boundary():
     full = _full(32)
     swa = _swa(block_size=8, sliding_window=8)
     groups = [_group(["L0"], full), _group(["L1"], swa)]
-    coord = _make_coord(groups, hash_block_size=8)
+    coord = _make_coord(groups, prefix_tokens=32)
     masks = coord.store_mask(64)
     # Full-attn: 2 chunks * 32 tokens.
     assert masks[0] is None
@@ -311,7 +250,7 @@ def test_store_mask_swa_wider_window_covers_more_blocks_per_lcm():
     full = _full(32)
     swa = _swa(block_size=8, sliding_window=16)
     groups = [_group(["L0"], full), _group(["L1"], swa)]
-    coord = _make_coord(groups, hash_block_size=8)
+    coord = _make_coord(groups, prefix_tokens=32)
     masks = coord.store_mask(64)
     assert masks[0] is None
     # Boundary at 32: blocks ending in [16, 32) — chunks 2 and 3.
@@ -323,7 +262,7 @@ def test_store_mask_swa_prefix_stable_as_aligned_length_grows():
     full = _full(32)
     swa = _swa(block_size=8, sliding_window=8)
     groups = [_group(["L0"], full), _group(["L1"], swa)]
-    coord = _make_coord(groups, hash_block_size=8)
+    coord = _make_coord(groups, prefix_tokens=32)
 
     shorter = coord.store_mask(64)[1]
     longer = coord.store_mask(128)[1]
@@ -335,7 +274,7 @@ def test_store_mask_swa_prefix_stable_as_aligned_length_grows():
 
 def test_store_mask_dsv4_5_groups_full_mla_plus_4_swa():
     """DSV4-shaped: full-MLA(B=256) + 4 SWA groups with B in {64, 64, 4, 8}
-    and varied sliding windows. lcm=256, hash_block_size=4. Two lcm segments
+    and varied sliding windows. lcm=256, prefix_tokens=4. Two lcm segments
     (aligned_len=512). Validates that the tile-once strategy produces the
     expected per-segment tail-window pattern, repeated."""
     full_mla = _full(block_size=256)
@@ -350,8 +289,8 @@ def test_store_mask_dsv4_5_groups_full_mla_plus_4_swa():
         _group(["L3"], swa_4_sw16),
         _group(["L4"], swa_8_sw64),
     ]
-    coord = _make_coord(groups, hash_block_size=4)
-    assert coord.lcm_block_size == 256
+    coord = _make_coord(groups, prefix_tokens=256)
+    assert coord.block_size == 256
     masks = coord.store_mask(512)
 
     # Full-MLA: 2 chunks of 256, both stored.
@@ -375,8 +314,8 @@ def test_store_mask_fast_path_all_block_sizes_equal_lcm():
     full = _full(block_size=64)
     swa = _swa(block_size=64, sliding_window=128)
     groups = [_group(["L0"], full), _group(["L1"], swa)]
-    coord = _make_coord(groups, hash_block_size=64)
-    assert coord.lcm_block_size == 64
+    coord = _make_coord(groups, prefix_tokens=64)
+    assert coord.block_size == 64
     masks = coord.store_mask(256)
     # Every block in every group is True — no sub-lcm filtering possible.
     assert masks == (None, None)
@@ -387,7 +326,7 @@ def test_store_mask_fast_path_single_attention_group():
     no lcm filter applies, every chunk is True."""
     swa = _swa(block_size=16, sliding_window=32)
     groups = [_group(["L0"], swa), _group(["L1"], swa)]
-    coord = _make_coord(groups, hash_block_size=16)
+    coord = _make_coord(groups, prefix_tokens=16)
     assert len(coord.attention_groups) == 1
     masks = coord.store_mask(64)
     assert masks == (None, None)
@@ -407,7 +346,7 @@ def _retention_groups():
 def test_store_mask_dense_default_matches_every_lcm_boundary():
     """retention_interval=None (default) keeps the SWA tail at every lcm
     boundary: tokens 32/64/96/128 -> chunks 3/7/11/15."""
-    coord = _make_coord(_retention_groups(), hash_block_size=8)
+    coord = _make_coord(_retention_groups(), prefix_tokens=32)
     masks = coord.store_mask(128)
     assert masks[0] is None
     assert masks[1] == [i % 4 == 3 for i in range(16)]
@@ -417,7 +356,7 @@ def test_store_mask_retention_interval_sparsifies_swa_tails():
     """retention_interval=64 keeps an SWA tail once per 64-token segment
     (chunks 7 and 15) instead of every 32 tokens, dropping the mid-segment
     boundaries at 32 and 96."""
-    coord = _make_coord(_retention_groups(), hash_block_size=8, retention_interval=64)
+    coord = _make_coord(_retention_groups(), prefix_tokens=8, retention_interval=64)
     masks = coord.store_mask(128)
     assert masks[0] is None  # full attn unaffected
     assert masks[1] == [i in (7, 15) for i in range(16)]
@@ -427,7 +366,7 @@ def test_store_mask_retention_interval_zero_keeps_only_replay_boundaries():
     """retention_interval=0 drops all segment tails; only the replay
     boundaries are retained: a resend's (capped at num_prompt-1) and an
     extension's (num_prompt), each aligned down to lcm."""
-    coord = _make_coord(_retention_groups(), hash_block_size=8, retention_interval=0)
+    coord = _make_coord(_retention_groups(), prefix_tokens=32, retention_interval=0)
     # No replay info -> nothing reachable for the SWA group.
     assert coord.store_mask(128)[1] == [False] * 16
     # num_prompt=100 -> latest hit boundary = (100-1)//32*32 = 96 -> chunk 11.
@@ -442,14 +381,17 @@ def test_store_mask_retention_interval_zero_keeps_only_replay_boundaries():
 def test_store_mask_retention_interval_zero_round_trip():
     """An unaligned prompt's stored SWA tails let a lookup reach 96. The
     aligned prompt is covered by `test_load_mask_restores_mtp_replay_tail`."""
-    groups = _retention_groups()
-    coord = _make_coord(groups, hash_block_size=8, retention_interval=0)
-    hashes = _hashes(96 // coord.hash_block_size)
+    groups = [
+        _group(["L0"], _full(8)),
+        _group(["L1"], _swa(block_size=8, sliding_window=8)),
+    ]
+    coord = _make_coord(groups, prefix_tokens=8, retention_interval=0)
+    hashes = _hashes(96 // coord.block_size)
     exists: set[tuple[int, bytes]] = set()
     store_masks = coord.store_mask(96, num_prompt_tokens=100)
     for gid, (group, mask) in enumerate(zip(groups, store_masks, strict=True)):
         group_hashes = chunk_hashes_for_block_size(
-            hashes, coord.hash_block_size, group.block_size
+            hashes, coord.block_size, group.block_size
         )
         for chunk_id, block_hash in enumerate(group_hashes):
             if mask is None or mask[chunk_id]:
@@ -458,7 +400,7 @@ def test_store_mask_retention_interval_zero_round_trip():
     _masks, hit = coord.find_longest_cache_hit(
         hashes,
         max_length=96,
-        cached_block_pool=ExternalCachedBlockPool(coord.hash_block_size, exists),
+        cached_block_pool=ExternalCachedBlockPool(coord.block_size, exists),
     )
     assert hit == 96
 
@@ -474,14 +416,14 @@ def test_load_mask_restores_mtp_replay_tail(extra_retained_tokens):
         sliding_window=sliding_window,
         extra_retained_tokens=extra_retained_tokens,
     )
-    groups = [_group(["L0"], _full(32)), _group(["L1"], swa)]
-    coord = _make_coord(groups, hash_block_size=8, retention_interval=0)
-    hashes = _hashes(96 // coord.hash_block_size)
+    groups = [_group(["L0"], _full(8)), _group(["L1"], swa)]
+    coord = _make_coord(groups, prefix_tokens=8, retention_interval=0)
+    hashes = _hashes(96 // coord.block_size)
     exists: set[tuple[int, bytes]] = set()
     store_masks = coord.store_mask(96, num_prompt_tokens=96)
     for gid, (group, mask) in enumerate(zip(groups, store_masks, strict=True)):
         group_hashes = chunk_hashes_for_block_size(
-            hashes, coord.hash_block_size, group.block_size
+            hashes, coord.block_size, group.block_size
         )
         for chunk_id, block_hash in enumerate(group_hashes):
             if mask is None or mask[chunk_id]:
@@ -490,7 +432,7 @@ def test_load_mask_restores_mtp_replay_tail(extra_retained_tokens):
     _masks, hit = coord.find_longest_cache_hit(
         hashes,
         max_length=96,
-        cached_block_pool=ExternalCachedBlockPool(coord.hash_block_size, exists),
+        cached_block_pool=ExternalCachedBlockPool(coord.block_size, exists),
     )
     assert hit == 96
     loaded = [i for i, v in enumerate(coord.load_mask(hashes, hit)[1]) if v]
@@ -502,13 +444,13 @@ def test_load_mask_restores_mtp_replay_tail(extra_retained_tokens):
 def test_store_mask_retention_interval_keeps_segment_and_replay_tails():
     """Sparse segment tails (interval=64 -> chunks 7,15) plus the replay
     boundary tail (num_prompt=100 -> chunk 11) coexist."""
-    coord = _make_coord(_retention_groups(), hash_block_size=8, retention_interval=64)
+    coord = _make_coord(_retention_groups(), prefix_tokens=8, retention_interval=64)
     masks = coord.store_mask(128, num_prompt_tokens=100)
     assert masks[1] == [i in (7, 11, 15) for i in range(16)]
 
 
 def test_store_mask_suffix_matches_full_mask_tail():
-    coord = _make_coord(_retention_groups(), hash_block_size=8, retention_interval=64)
+    coord = _make_coord(_retention_groups(), prefix_tokens=8, retention_interval=64)
     full = coord.store_mask(128, num_prompt_tokens=100)
     suffix = coord.store_mask(128, start_token=64, num_prompt_tokens=100)
 
@@ -524,7 +466,7 @@ def test_store_mask_suffix_matches_full_mask_tail():
 
 
 def test_store_mask_retention_prefix_stable_as_aligned_length_grows():
-    coord = _make_coord(_retention_groups(), hash_block_size=8, retention_interval=0)
+    coord = _make_coord(_retention_groups(), prefix_tokens=32, retention_interval=0)
 
     shorter = coord.store_mask(64, num_prompt_tokens=100)[1]
     longer = coord.store_mask(128, num_prompt_tokens=100)[1]
@@ -544,12 +486,12 @@ def test_store_mask_excludes_mamba_groups_lookup_unaffected():
         _group(["L0"], _full(16)),
         _group(["L1"], _mamba_align(16)),
     ]
-    coord = _make_coord(groups, hash_block_size=16)
+    coord = _make_coord(groups, prefix_tokens=16)
     masks = coord.store_mask(64)
     assert masks[0] is None  # full attn stays dense
     assert masks[1] == [False] * 4
 
-    coord = _make_coord(groups, hash_block_size=16, retention_interval=32)
+    coord = _make_coord(groups, prefix_tokens=16, retention_interval=32)
     assert coord.store_mask(64)[1] == [False] * 4
 
     assert coord.lookup_mask(64)[1] is None
@@ -568,7 +510,7 @@ def test_lookup_hybrid_full_plus_mamba_no_overrun():
         _group(["L0"], _full(16)),
         _group(["L1"], _mamba(16)),
     ]
-    coord = _make_coord(groups, hash_block_size=16)
+    coord = _make_coord(groups, prefix_tokens=16)
     hs = _hashes(4)
     exists = {(0, bytes(h)) for h in hs[:3]} | {(1, bytes(h)) for h in hs}
     cmap = ExternalCachedBlockPool(16, exists)
@@ -583,7 +525,7 @@ def test_lookup_and_store_masks_match():
         _group(["full"], _full(64)),
         _group(["swa"], _swa(block_size=16, sliding_window=32)),
     ]
-    coord = _make_coord(groups, hash_block_size=16)
+    coord = _make_coord(groups, prefix_tokens=64)
 
     store_masks = coord.store_mask(128)
     lookup_masks = coord.lookup_mask(128)
@@ -594,21 +536,21 @@ def test_lookup_and_store_masks_match():
 def test_dsv4_five_group_store_lookup_round_trip():
     """Cover the five KV groups observed with DeepSeek-V4-Flash + MTP.
 
-    The two 64-token SWA groups have identical specs and must share one store
+    The two identical SWA groups have identical specs and must share one store
     mask; saving each group through its store mask must leave a prefix that
     the merged SWA lookup can consume in full.
     """
-    swa_64_sw128 = _swa(block_size=64, sliding_window=128)
+    swa = _swa(block_size=256, sliding_window=128)
     groups = [
         _group(["full_mla"], _full(block_size=256)),
-        _group(["swa"], swa_64_sw128),
-        _group(["mtp"], swa_64_sw128),
-        _group(["c4_state"], _swa(block_size=4, sliding_window=8)),
-        _group(["c128_state"], _swa(block_size=8, sliding_window=128)),
+        _group(["swa"], swa),
+        _group(["mtp"], swa),
+        _group(["c4_state"], _swa(block_size=256, sliding_window=8)),
+        _group(["c128_state"], _swa(block_size=256, sliding_window=128)),
     ]
-    coord = _make_coord(groups, hash_block_size=4)
+    coord = _make_coord(groups, prefix_tokens=256)
     token_len = 768
-    hashes = _hashes(token_len // coord.hash_block_size)
+    hashes = _hashes(token_len // coord.block_size)
 
     # Mirror MooncakeStoreWorker's aligned save: only keys selected by each
     # group's store mask are visible to the external lookup.
@@ -617,7 +559,7 @@ def test_dsv4_five_group_store_lookup_round_trip():
     assert store_masks[1] == store_masks[2]
     for gid, (group, mask) in enumerate(zip(groups, store_masks, strict=True)):
         group_hashes = chunk_hashes_for_block_size(
-            hashes, coord.hash_block_size, group.block_size
+            hashes, coord.block_size, group.block_size
         )
         for chunk_id, block_hash in enumerate(group_hashes):
             if mask is None or mask[chunk_id]:
@@ -626,6 +568,6 @@ def test_dsv4_five_group_store_lookup_round_trip():
     _masks, hit = coord.find_longest_cache_hit(
         hashes,
         max_length=token_len,
-        cached_block_pool=ExternalCachedBlockPool(coord.hash_block_size, exists),
+        cached_block_pool=ExternalCachedBlockPool(coord.block_size, exists),
     )
     assert hit == token_len

@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import dataclasses
 import random
+from collections import Counter
 from concurrent.futures import Future
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -4878,9 +4879,7 @@ def assert_scheduler_empty(scheduler: Scheduler):
         )
         == 0
     )
-    num_free_blocks = (
-        scheduler.kv_cache_manager.block_pool.free_block_queue.num_free_blocks
-    )
+    num_free_blocks = scheduler.kv_cache_manager.block_pool.get_num_free_blocks()
     assert num_free_blocks == (scheduler.kv_cache_manager.block_pool.num_gpu_blocks - 1)
 
     # NOTE(rob): just the ref count on blocks will be 0. The hash
@@ -5030,7 +5029,6 @@ def create_scheduler_with_priority(
         collect_stats=True,
         structured_output_manager=StructuredOutputManager(vllm_config),
         block_size=block_size,
-        hash_block_size=block_size,
     )
     return scheduler
 
@@ -7882,7 +7880,6 @@ def _create_encoder_decoder_scheduler(
         vllm_config=vllm_config,
         kv_cache_config=kv_cache_config,
         block_size=block_size,
-        hash_block_size=block_size,
         structured_output_manager=StructuredOutputManager(vllm_config),
     )
 
@@ -9468,7 +9465,8 @@ def test_async_load_admission_reads_parked_reservations_from_cache(monkeypatch):
 
     assert [call.args[0].request_id for call in remaining.call_args_list] == new_ids
     parked = scheduler._parked_reservations
-    assert scheduler._parked_reserved_blocks == sum(map(remaining, parked)) > 0
+    assert scheduler._parked_reserved_blocks == sum(map(remaining, parked), Counter())
+    assert scheduler._parked_reserved_blocks.total() > 0
 
 
 def test_failed_load_reservation_keeps_new_async_loads_out():
@@ -9496,7 +9494,8 @@ def test_failed_load_reservation_keeps_new_async_loads_out():
     assert failed.status == RequestStatus.WAITING
     assert failed.skip_reading_external_kv
     assert (
-        scheduler._parked_reserved_blocks == failed.num_tokens // scheduler.block_size
+        scheduler._parked_reserved_blocks.total()
+        == failed.num_tokens // scheduler.block_size
     )
     scheduler.add_request(new)
     scheduler.schedule()
@@ -9535,7 +9534,7 @@ def _run_async_load_events(spec, num_spec_tokens, seed, on_demand):
     def check_reservations():
         parked = s._parked_reservations
         assert parked == {r: s._request_remaining_blocks(r) for r in parked}
-        assert s._parked_reserved_blocks == sum(parked.values())
+        assert s._parked_reserved_blocks == sum(parked.values(), Counter())
         if any(r.status != RequestStatus.WAITING_FOR_REMOTE_KVS for r in parked):
             events.add("promoted_load_held")
         # The queues' tally follows every transition too.
@@ -9573,7 +9572,7 @@ def _run_async_load_events(spec, num_spec_tokens, seed, on_demand):
                 if x < 0.4:
                     (failed if x < 0.15 else finished).add(req_id)
                 elif x < 0.5 and blocks and not blocks[0].is_null:
-                    invalid.add(blocks[0].block_id)
+                    invalid.add(blocks[0].key)
         events |= {"received"} if finished else set()
         events |= {"failed"} if failed else set()
         events |= {"invalid_blocks"} if invalid else set()
@@ -9657,6 +9656,7 @@ def _create_hybrid_mamba_connector_scheduler(
     )
     vllm_config.cache_config.num_gpu_blocks = num_blocks
     kv_cache_config = KVCacheConfig(
+        block_size=block_size,
         num_blocks=num_blocks,
         kv_cache_tensors=[],
         kv_cache_groups=[
@@ -9685,7 +9685,6 @@ def _create_hybrid_mamba_connector_scheduler(
         kv_cache_config=kv_cache_config,
         structured_output_manager=StructuredOutputManager(vllm_config),
         block_size=block_size,
-        hash_block_size=block_size,
         collect_stats=True,
     )
 
@@ -9747,7 +9746,9 @@ def test_hybrid_per_group_hit_divergence_with_connector(
 
     # Evict the FA tail and the middle mamba states; block 0 (both groups)
     # and the deep mamba state at block 3 survive.
-    manager.block_pool.evict_blocks({fa_ids[2], fa_ids[3], mamba_ids[1], mamba_ids[2]})
+    manager.block_pool.evict_blocks(
+        {(0, fa_ids[2]), (0, fa_ids[3]), (1, mamba_ids[1]), (1, mamba_ids[2])}
+    )
 
     # A replay of the prefix plus one extra block now sees diverged
     # per-group hits: FA stops at the evicted tail, while the mamba lookup
@@ -9781,7 +9782,7 @@ def test_hybrid_divergent_hit_fallback_is_capped_at_retained_auxiliary_outputs(
     scheduler = _create_hybrid_mamba_connector_scheduler(16)
     manager = scheduler.kv_cache_manager
     _, mamba_ids = _seed_hybrid_prefix(manager, 4, block_size)
-    manager.block_pool.evict_blocks({mamba_ids[1], mamba_ids[2], mamba_ids[3]})
+    manager.block_pool.evict_blocks({(1, i) for i in mamba_ids[1:4]})
     connector = _aux_output_connector(scheduler)
     connector.max_cache_hit = Mock(  # type: ignore[method-assign]
         return_value=max_cache_hit
@@ -9838,7 +9839,7 @@ def test_hybrid_fa_deeper_hit_respects_connector_lookup_policy(
 
     # Keep all FA blocks; evict every mamba state but block 0. FA reaches 4
     # blocks, the mamba hit only reaches 1 -> diverged (FA > Mamba).
-    manager.block_pool.evict_blocks({mamba_ids[1], mamba_ids[2], mamba_ids[3]})
+    manager.block_pool.evict_blocks({(1, i) for i in mamba_ids[1:4]})
 
     [replay] = create_requests(
         num_requests=1,
@@ -11191,7 +11192,9 @@ def test_cpu_encoder_input_updates_resend_after_kv_load_failure(prefix_hit):
         second,
         dataclasses.replace(
             model_output,
-            kv_connector_output=KVConnectorOutput(invalid_block_ids={invalid_block}),
+            kv_connector_output=KVConnectorOutput(
+                invalid_block_ids={(0, invalid_block)}
+            ),
         ),
     )
     assert request.num_computed_tokens == 0

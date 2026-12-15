@@ -964,7 +964,7 @@ class MambaSpecDecodeGPUContext:
         has_baseline_temporal_state = False
         for group_local_idx, mamba_group_id in enumerate(self.mamba_group_ids):
             kv_cache_group = kv_cache_config.kv_cache_groups[mamba_group_id]
-            mixers: list[Any] = []
+            mixers: dict[MambaSpec, list[Any]] = {}
             layer_names = kv_cache_group.layer_names
             for layer_name in layer_names:
                 mamba_spec = _get_mamba_spec_for_layer(kv_cache_group, layer_name)
@@ -989,7 +989,7 @@ class MambaSpecDecodeGPUContext:
                         raise ValueError(
                             "ReplaySSM trackers require all bound cache states"
                         )
-                    mixers.append(attention)
+                    mixers.setdefault(mamba_spec, []).append(attention)
                 if len(kv_caches) < len(state_copy_funcs):
                     raise ValueError(
                         f"Expected at least {len(state_copy_funcs)} Mamba state "
@@ -1077,11 +1077,11 @@ class MambaSpecDecodeGPUContext:
                     self.state_group_indices[idx] = group_local_idx
                     idx += 1
 
-            if mixers:
+            for spec, layers in mixers.items():
                 replayssm_groups.append(
                     (
-                        mixers,
-                        _get_mamba_spec_for_layer(kv_cache_group, layer_names[0]),
+                        layers,
+                        spec,
                         aligned_index_block_tables[group_local_idx],
                     )
                 )

@@ -80,8 +80,8 @@ def build_batch(
 ) -> BenchBatch:
     """Allocate disjoint blocks and build `NewRequestData` for every request.
 
-    Groups share one block pool, so block IDs are unique across groups. Block
-    0 is the null block. Lookahead reserves space for the drafter's KV writes.
+    Groups share one pool. Each group owns whole slabs, starting after
+    the null slab. Lookahead reserves space for the drafter's KV writes.
     Every request uses `sampling_params` (default: `SamplingParams()`).
 
     With prefix P = K - Q (KV length K, query length Q):
@@ -104,23 +104,35 @@ def build_batch(
     if sampling_params is None:
         sampling_params = SamplingParams()
     expected: dict[str, tuple[int, int, bool]] = {}
-    cursor = 1
     new_reqs = []
     query_token_ids = {}
-    group_block_ranges: list[list[tuple[int, int]]] = [[] for _ in kv_cache_groups]
-    output = SchedulerOutput.make_empty()
-    for i, req in enumerate(case.requests):
-        req_id = f"bench-{i}"
-        replay = min(replay_window, req.prefix_len) if req.prefix_hit else 0
-        computed = req.prefix_len - replay
-        block_ids = []
-        for group, ranges in zip(kv_cache_groups, group_block_ranges):
+    replays = [
+        min(replay_window, req.prefix_len) if req.prefix_hit else 0
+        for req in case.requests
+    ]
+    group_block_ranges: list[list[tuple[int, int]]] = []
+    request_blocks: list[list[list[int]]] = [[] for _ in case.requests]
+    next_slab = 1
+    for group in kv_cache_groups:
+        k = group.blocks_per_slab
+        cursor = next_slab * k
+        ranges = []
+        for req, replay, blocks in zip(case.requests, replays, request_blocks):
             skipped, live = _num_blocks(
-                group, computed, req.kv_len + lookahead, dcp_size
+                group, req.prefix_len - replay, req.kv_len + lookahead, dcp_size
             )
-            block_ids.append([0] * skipped + list(range(cursor, cursor + live)))
+            blocks.append([0] * skipped + list(range(cursor, cursor + live)))
             ranges.append((cursor, cursor + live))
             cursor += live
+        group_block_ranges.append(ranges)
+        next_slab = -(-cursor // k)
+
+    output = SchedulerOutput.make_empty()
+    for i, (req, replay, block_ids) in enumerate(
+        zip(case.requests, replays, request_blocks)
+    ):
+        req_id = f"bench-{i}"
+        computed = req.prefix_len - replay
         tokens = rng.integers(0, vocab_size, req.kv_len, dtype=np.int64)
         prompt = tokens[: req.prefix_len] if req.is_decode else tokens
         query_token_ids[req_id] = tokens[computed:]
@@ -144,11 +156,11 @@ def build_batch(
             output.scheduled_spec_decode_tokens[req_id] = tokens[
                 req.prefix_len + 1 :
             ].tolist()
-    if cursor > num_kv_blocks:
+    if next_slab > num_kv_blocks:
         raise ValueError(
-            f"Case {case.name!r} needs {cursor} KV blocks, but only "
+            f"Case {case.name!r} needs {next_slab} KV slabs, but only "
             f"{num_kv_blocks} exist. Increase the KV cache size."
         )
     output.scheduled_new_reqs = new_reqs
     output.total_num_scheduled_tokens = sum(output.num_scheduled_tokens.values())
-    return BenchBatch(output, query_token_ids, group_block_ranges, cursor, expected)
+    return BenchBatch(output, query_token_ids, group_block_ranges, next_slab, expected)

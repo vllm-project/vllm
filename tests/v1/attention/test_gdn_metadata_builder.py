@@ -474,7 +474,7 @@ def test_cudagraph_capture_batch_stays_decode_only():
 
 def _create_checkpoint_builder_and_batch(
     num_spec: int,
-    prefix_match_unit: int | None = 16,
+    checkpoint_grid: int | None = 16,
     checkpoint_offset: int = 96,
     checkpoint_block_id: int = 41,
 ) -> tuple[GDNAttentionMetadataBuilder, CommonAttentionMetadata, dict]:
@@ -488,7 +488,6 @@ def _create_checkpoint_builder_and_batch(
             num_speculative_tokens=num_spec,
         )
     vllm_config.cache_config.enable_prefix_caching = True
-    vllm_config.cache_config.prefix_match_unit = prefix_match_unit
     mamba_spec = MambaSpec(
         block_size=64,
         shapes=((16, 64),),
@@ -501,8 +500,7 @@ def _create_checkpoint_builder_and_batch(
         vllm_config=vllm_config,
         device=DEVICE,
     )
-    vllm_config.cache_config.hash_block_size = prefix_match_unit or 64
-    vllm_config.cache_config.cache_hit_alignment_tokens = prefix_match_unit or 64
+    vllm_config.cache_config.mamba_block_size = checkpoint_grid or 64
     batch = BatchSpec(
         seq_lens=[65, 100, 100], query_lens=[3 if num_spec else 1, 100, 99]
     )
@@ -525,16 +523,16 @@ def _create_checkpoint_builder_and_batch(
 
 @pytest.mark.parametrize("num_spec", [0, 3])
 @pytest.mark.parametrize(
-    "prefix_match_unit, expected_offset", [(None, 64), (16, 96), (8, 96)]
+    "checkpoint_grid, expected_offset", [(None, 64), (16, 96), (8, 96)]
 )
 def test_checkpoint_metadata_preserves_non_spec_order(
-    num_spec, prefix_match_unit, expected_offset
+    num_spec, checkpoint_grid, expected_offset
 ):
     """Only eligible non-spec rows get a checkpoint in their detached page."""
     from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 
     builder, common, kwargs = _create_checkpoint_builder_and_batch(
-        num_spec, prefix_match_unit, checkpoint_offset=expected_offset
+        num_spec, checkpoint_grid, checkpoint_offset=expected_offset
     )
     actual = builder.build(0, common, **kwargs)
     assert actual.checkpoint is not None
@@ -557,7 +555,7 @@ def test_checkpoint_chunk_indices_for_aiter_flydsl(num_spec, monkeypatch):
         rocm_aiter_ops, "build_gdn_flydsl_prefill_metadata", lambda *_, **__: None
     )
     builder, common, kwargs = _create_checkpoint_builder_and_batch(
-        num_spec, prefix_match_unit=None, checkpoint_offset=64
+        num_spec, checkpoint_grid=None, checkpoint_offset=64
     )
     builder.gdn_prefill_backend = "triton"
     assert builder.build(0, common, **kwargs).aiter_checkpoint_chunk_indices is None
@@ -708,7 +706,6 @@ def test_build_packs_flashinfer_checkpoint_plan(num_spec, is_kda):
             method="ngram", num_speculative_tokens=num_spec
         )
     vllm_config.cache_config.enable_prefix_caching = True
-    vllm_config.cache_config.prefix_match_unit = block_size
     register_mamba_layers(vllm_config, ["layer.0"], block_size)
     builder = GDNAttentionMetadataBuilder(
         kv_cache_spec=MambaSpec(
@@ -723,8 +720,7 @@ def test_build_packs_flashinfer_checkpoint_plan(num_spec, is_kda):
         assert not builder.plan_flashinfer_checkpoints
     else:
         builder.plan_flashinfer_checkpoints = True  # FlashInfer may be unavailable
-    vllm_config.cache_config.hash_block_size = block_size
-    vllm_config.cache_config.cache_hit_alignment_tokens = block_size
+    vllm_config.cache_config.block_size = block_size
     seq_lens = [40, 100, 130, 25] if is_kda else [80, 200, 260, 50]
     batch = BatchSpec(seq_lens=seq_lens, query_lens=[1 + num_spec, *seq_lens[1:]])
     common = create_common_attn_metadata(

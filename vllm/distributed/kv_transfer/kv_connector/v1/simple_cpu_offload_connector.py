@@ -121,7 +121,8 @@ class SimpleCPUOffloadConnector(KVConnectorBase_V1, SupportsHMA):
                 )
             cpu_capacity_per_rank = explicit
 
-        # When set, num_cpu_blocks overrides automatic pool sizing from byte budgets
+        # When set, num_cpu_blocks, a count of CPU slabs of a GPU slab's bytes,
+        # overrides automatic pool sizing from byte budgets
         # (including cpu_bytes_to_use and cpu_bytes_to_use_per_rank), allowing ranks
         # with different KV layouts (e.g. PP stages) to use the same pool size.
         # Byte budgets still bound capacity.
@@ -199,24 +200,19 @@ class SimpleCPUOffloadConnector(KVConnectorBase_V1, SupportsHMA):
         )
         if num_cpu_blocks is not None:
             logger.info(
-                "Using explicit num_cpu_blocks=%d for offload pool sizing "
+                "Using explicit num_cpu_blocks=%d slabs for offload pool sizing "
                 "instead of automatic sizing from byte budgets.",
                 num_cpu_blocks,
             )
 
         if role == KVConnectorRole.SCHEDULER:
-            from vllm.v1.core.kv_cache_utils import resolve_kv_cache_block_sizes
-
             assert kv_cache_config is not None
-            scheduler_block_size, hash_block_size = resolve_kv_cache_block_sizes(
-                kv_cache_config, vllm_config
-            )
+            scheduler_block_size = kv_cache_config.block_size
             self.scheduler_manager = SimpleCPUOffloadScheduler(
                 vllm_config,
                 kv_cache_config,
                 cpu_capacity_per_rank,
                 scheduler_block_size=scheduler_block_size,
-                hash_block_size=hash_block_size,
                 lazy_offload=lazy_offload,
                 disk_capacity_bytes=disk_capacity_bytes if disk_mode else 0,
                 use_page_cache=use_page_cache if disk_mode else False,

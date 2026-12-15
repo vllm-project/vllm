@@ -774,7 +774,9 @@ def _block_outer_nvfp4_pages(num_pages: int) -> tuple[torch.Tensor, torch.Tensor
     # The request's blocks 1, 0, 2, ...: not in pool order.
     blocks = torch.arange(num_blocks, device="cuda")
     blocks[:2] = blocks[:2].flip(0)
-    table = blocks[:, None] * group.kernel_block_stride + torch.arange(4, device="cuda")
+    assert group.rows_per_block is not None
+    pitch = group.rows_per_block // PAGE
+    table = blocks[:, None] * pitch + torch.arange(4, device="cuda")
     return pages, table.flatten()[:num_pages].int()
 
 

@@ -718,14 +718,16 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         if vllm_config.kernel_config.enable_jit_warmup:
             from vllm.v1.attention.backends.mla.sparse_swa import (
                 _COMPUTE_PREFILL_METADATA_KERNEL,
-                _COMPUTE_SWA_INDICES_AND_LENS_KERNEL,
             )
 
             _COMPUTE_PREFILL_METADATA_KERNEL.register_warmup()
-            _COMPUTE_SWA_INDICES_AND_LENS_KERNEL.register_warmup(
-                window_size=self.window_size,
-                block_size=self.swa_cache_layer.block_size,
+            spec_config = vllm_config.speculative_config
+            self._dspark_tokens = (
+                spec_config.num_speculative_tokens
+                if spec_config is not None and spec_config.use_dspark()
+                else 0
             )
+            self.swa_cache_layer.register_page_warmup = self._register_swa_warmup
 
             if self._pads_q_by_copy:
                 _pad_interleaved_q.register_warmup(
@@ -751,18 +753,6 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
                 _PREPARE_UNIFORM_DECODE_KERNEL.register_warmup()
                 _BUILD_PREFILL_CHUNK_METADATA_KERNEL.register_warmup()
 
-            spec_config = vllm_config.speculative_config
-            if spec_config is not None and spec_config.use_dspark():
-                from vllm.v1.attention.backends.mla.sparse_swa import (
-                    _COMPUTE_DSPARK_NONCAUSAL_SWA_INDICES_KERNEL,
-                )
-
-                _COMPUTE_DSPARK_NONCAUSAL_SWA_INDICES_KERNEL.register_warmup(
-                    window_size=self.window_size,
-                    num_speculative_tokens=spec_config.num_speculative_tokens,
-                    block_size=self.swa_cache_layer.block_size,
-                )
-
             # Every backend that gathers a chunk's KV through
             # combine_topk_swa_indices needs its Triton kernel warmed, mega
             # attention included -- it calls it from _forward_prefill_mega.
@@ -776,6 +766,22 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
                 )
 
                 _COMBINE_TOPK_SWA_INDICES_KERNEL.register_warmup()
+
+    def _register_swa_warmup(self) -> None:
+        from vllm.v1.attention.backends.mla.sparse_swa import (
+            _COMPUTE_DSPARK_NONCAUSAL_SWA_INDICES_KERNEL,
+            _COMPUTE_SWA_INDICES_AND_LENS_KERNEL,
+        )
+
+        _COMPUTE_SWA_INDICES_AND_LENS_KERNEL.register_warmup(
+            window_size=self.window_size, block_size=self.swa_cache_layer.block_size
+        )
+        if self._dspark_tokens:
+            _COMPUTE_DSPARK_NONCAUSAL_SWA_INDICES_KERNEL.register_warmup(
+                window_size=self.window_size,
+                num_speculative_tokens=self._dspark_tokens,
+                block_size=self.swa_cache_layer.block_size,
+            )
 
     def forward(
         self,
@@ -1322,6 +1328,13 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             # Packed record width; head_size stays semantic (512).
             state_content_bytes=(
                 self.compressed_bytes_per_token if uses_fp8_ds_mla_layout else None
+            ),
+            # FlashMLA reads compressed V4.1 records as rows of the cache, so
+            # each group's own block stride must hold whole records.
+            block_stride_alignment=(
+                math.lcm(self.kv_page_alignment, self.compressed_bytes_per_token)
+                if uses_fp8_ds_mla_layout and self.kv_mxfp8
+                else (self.kv_page_alignment if uses_fp8_ds_mla_layout else None)
             ),
         )
 

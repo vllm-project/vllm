@@ -150,6 +150,21 @@ class AttentionBackend(ABC):
                 return True
         return False
 
+    @staticmethod
+    def bind_kv_cache_geometry(
+        cache: torch.Tensor, builders: list["AttentionMetadataBuilder"]
+    ) -> None:
+        """Set address bounds for backends that index a flat cache."""
+        return None
+
+    @classmethod
+    def supports_strided_kernel_blocks(cls) -> bool:
+        """Whether the kernels may read a block's kernel blocks in place, through
+        a strided view of its token rows, so that a block's bytes do not depend
+        on the kernel block size. Only for caches of self-contained token rows;
+        otherwise a block holds its kernel blocks as dense pages."""
+        return False
+
     @classmethod
     def customize_spec(cls, spec: "AttentionSpec") -> "AttentionSpec":
         """Adjust the layer's KV cache spec for this backend's kernels. Used when the
@@ -628,6 +643,7 @@ class AttentionMetadataBuilder(ABC, Generic[M]):
     supports_update_block_table: bool = False
     # Whether the builder constructor requires the block-table width.
     requires_block_table_width: ClassVar[bool] = False
+
     # Whether update_draft_decode_metadata() can regenerate all decode metadata
     # from persistent device buffers with capture-safe ops only. Lets a
     # speculator record the refresh inside its draft decode CUDA graph, so no

@@ -294,7 +294,6 @@ HYBRID_REVISION = "3b17b717b8f2f5d305b0a92c1491e239aeda19c8"
 @pytest.fixture
 def umbp_hybrid_llm(vllm_runner, socket_dir, tmp_path, request):
     options = {"capacity_bytes": 1 << 30, **getattr(request, "param", {})}
-    prefix_match_unit = options.pop("prefix_match_unit", None)
     with contextlib.ExitStack() as stack:
         if options.pop("standalone", False):
             server = stack.enter_context(
@@ -315,7 +314,6 @@ def umbp_hybrid_llm(vllm_runner, socket_dir, tmp_path, request):
                 max_model_len=2048,
                 enable_chunked_prefill=True,
                 enable_prefix_caching=True,
-                prefix_match_unit=prefix_match_unit,
                 disable_log_stats=False,
                 kv_transfer_config=KVTransferConfig(
                     kv_connector="UMBPStoreConnector",
@@ -381,33 +379,30 @@ def test_lazy_offload_restores_reused_blocks(umbp_llm):
     _assert_same_outputs(computed, restored)
 
 
-_UNIT16 = {"prefix_match_unit": 16, "enable_partial_hash_hits": True}
-
-
 @pytest.mark.parametrize(
     "umbp_hybrid_llm",
     [
-        pytest.param(_UNIT16, id="embedded"),
-        pytest.param({**_UNIT16, "standalone": True}, id="standalone"),
+        pytest.param({}, id="embedded"),
+        pytest.param({"standalone": True}, id="standalone"),
     ],
     indirect=True,
 )
-def test_hybrid_restores_a_boundary_inside_an_attention_block(umbp_hybrid_llm):
-    """A Mamba checkpoint inside an attention block restores like a GPU hit.
+def test_hybrid_restores_a_complete_checkpoint(umbp_hybrid_llm):
+    """A Mamba checkpoint restores like a GPU hit.
 
     Mamba hybrids have no batch-invariant kernels, so the reference is a local
     prefix hit rather than a cold run.
     """
     llm = umbp_hybrid_llm
     block_size = llm.llm_engine.vllm_config.cache_config.block_size
-    prompt = _prompt(0, 2 * block_size + 40)
+    prompt = _prompt(0, 2 * block_size + 1)
     llm.generate(prompt, PARAMS, use_tqdm=False)
     local_hit = llm.generate(prompt, PARAMS, use_tqdm=False)
-    assert local_hit[0].num_cached_tokens == 2 * block_size + 32
+    assert local_hit[0].num_cached_tokens == 2 * block_size
     _reset_gpu_prefix_cache(llm)
 
     before = _external_tokens(llm)
     restored = llm.generate(prompt, PARAMS, use_tqdm=False)
 
-    assert _external_tokens(llm) - before == 2 * block_size + 32
+    assert _external_tokens(llm) - before == 2 * block_size
     _assert_same_outputs(local_hit, restored)

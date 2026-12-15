@@ -1355,8 +1355,10 @@ def test_cascade_store_emits_fs_event_through_tiering_manager(tmp_path, manager_
 
 
 def _canonical_gqa_spec(tp_size: int, layout: str = "LBNHC") -> TieringOffloadingSpec:
-    # Larger than the platform alignment, so padding cannot hide duplicate heads.
-    return make_gqa_offloading_spec(tp_size, canonical=True, layout=layout)
+    # Fill a whole page even on hosts with 64 KiB pages.
+    return make_gqa_offloading_spec(
+        tp_size, canonical=True, layout=layout, block_size=128
+    )
 
 
 @pytest.mark.parametrize(
@@ -1377,7 +1379,7 @@ def test_fs_tier_cross_tp_round_trip(tmp_path, canonical, writer_tp, reader_tp):
     reader_size = reader_spec.kv_bytes_per_chunk if canonical else _BLOCK_ELEMENTS
     writer_tensor = _page_aligned_zero_tensor(4, writer_size, torch.uint8)
     # Independent K/V and block patterns, without consulting the calculated size.
-    payload_size = 2 * 64 * 128 * 2 if canonical else _BLOCK_ELEMENTS
+    payload_size = 2 * 128 * 128 * 2 if canonical else _BLOCK_ELEMENTS
     expected = torch.arange(2 * payload_size, dtype=torch.int64).reshape(2, -1)
     expected = ((expected % 251) + 1).to(torch.uint8)
     writer_tensor[:2, :payload_size] = expected

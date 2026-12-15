@@ -8,6 +8,7 @@ import pytest
 import torch
 
 from tests.v1.kv_connector.unit.offloading_connector.utils import make_kv_cache_group
+from vllm.config import ModelConfig, VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.v1.example_hidden_states_connector import (  # noqa: E501
     ExampleHiddenStatesConnector,
 )
@@ -21,7 +22,6 @@ from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     HiddenStateCacheSpec,
     KVCacheGroup,
-    KVCacheLayout,
     MambaSpec,
     MLAAttentionSpec,
 )
@@ -52,6 +52,12 @@ def _config(*specs):
             make_kv_cache_group([f"layer.{i}"], spec) for i, spec in enumerate(specs)
         ]
     )
+
+
+def _block_outermost_config():
+    vllm_config = VllmConfig(model_config=ModelConfig(max_model_len=1024))
+    vllm_config.cache_config.kv_cache_layout = "BLHNC"
+    return vllm_config
 
 
 # ---- _find_cache_kv_group_id ------------------------------------------------
@@ -124,14 +130,7 @@ def test_hidden_state_group_isolated_from_packed_mla_groups():
         "layers.1.swa": SlidingWindowManager.layer_config(mla, sliding_window=512),
         "cache_only_layers.61": FullAttentionManager.layer_config(_hidden(64)),
     }
-    vllm_config = SimpleNamespace(
-        cache_config=SimpleNamespace(
-            get_resolved_kv_cache_layout=lambda: KVCacheLayout.BLHNC
-        ),
-        scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=False),
-        speculative_config=None,
-    )
-    groups = get_kv_cache_groups(vllm_config, spec)
+    groups = get_kv_cache_groups(_block_outermost_config(), spec)
     hidden_group_ids = [
         i for i, group in enumerate(groups) if _has_hidden_state_layer(group)
     ]
@@ -153,14 +152,7 @@ def test_hidden_state_group_isolated_from_packed_mixed_page_groups():
         ),
         "cache_only_layers.61": FullAttentionManager.layer_config(hidden),
     }
-    vllm_config = SimpleNamespace(
-        cache_config=SimpleNamespace(
-            get_resolved_kv_cache_layout=lambda: KVCacheLayout.BLHNC
-        ),
-        scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=False),
-        speculative_config=None,
-    )
-    groups = get_kv_cache_groups(vllm_config, spec)
+    groups = get_kv_cache_groups(_block_outermost_config(), spec)
     page_sizes = {g.page_size_bytes for g in groups}
     assert len(page_sizes) > 1, "spec must exercise the packed grouping path"
     hidden_group_ids = [

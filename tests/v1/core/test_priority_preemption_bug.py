@@ -147,12 +147,11 @@ def test_priority_scheduler_preempt_skipped_request():
     assert C.status == RequestStatus.RUNNING
 
 
-def test_priority_preemption_rolls_back_mamba_prefill_checkpoint(monkeypatch):
+def test_priority_preemption_rolls_back_mamba_prefill_checkpoint():
     """Same-step PRIORITY preemption of an already-scheduled Mamba prefill
     request rolls back its detached checkpoint: it is omitted from
     SchedulerOutput, evicted from prefix cache, and returned to BlockPool."""
-    hash_block_size = 16
-    mamba_block_size = 64
+    block_size = 16
     num_blocks = 26  # 25 usable + 1 null block
 
     model_config = ModelConfig(
@@ -166,7 +165,7 @@ def test_priority_preemption_rolls_back_mamba_prefill_checkpoint(monkeypatch):
         max_num_seqs=5,
         max_num_batched_tokens=128,
         max_model_len=MAX_MODEL_LEN,
-        long_prefill_token_threshold=mamba_block_size,
+        long_prefill_token_threshold=64,
         enable_chunked_prefill=True,
         is_encoder_decoder=model_config.is_encoder_decoder,
         policy="priority",
@@ -174,11 +173,10 @@ def test_priority_preemption_rolls_back_mamba_prefill_checkpoint(monkeypatch):
         scheduler_reserve_full_isl=False,
     )
     cache_config = CacheConfig(
-        block_size=hash_block_size,
+        block_size=block_size,
         gpu_memory_utilization=0.9,
         cache_dtype="auto",
         enable_prefix_caching=True,
-        prefix_match_unit=hash_block_size,
     )
     cache_config.num_gpu_blocks = num_blocks
     vllm_config = VllmConfig(
@@ -189,12 +187,13 @@ def test_priority_preemption_rolls_back_mamba_prefill_checkpoint(monkeypatch):
     )
     kv_cache_config = KVCacheConfig(
         num_blocks=num_blocks,
+        prefix_cache_retention_interval=0,
         kv_cache_tensors=[],
         kv_cache_groups=[
             new_kv_cache_group(
                 ["attn"],
                 AttentionSpec(
-                    block_size=hash_block_size,
+                    block_size=block_size,
                     num_kv_heads=1,
                     head_size=1,
                     dtype=torch.float32,
@@ -204,13 +203,13 @@ def test_priority_preemption_rolls_back_mamba_prefill_checkpoint(monkeypatch):
                 ["mamba"],
                 MambaManager.layer_config(
                     MambaSpec(
-                        block_size=mamba_block_size,
+                        block_size=block_size,
                         shapes=((1, 1),),
                         dtypes=(torch.float32,),
                     ),
                     enable_prefix_caching=True,
                     num_prefill_checkpoint_blocks=1,
-                    prefill_checkpoint_alignment=hash_block_size,
+                    prefill_checkpoint_alignment=block_size,
                 ),
             ),
         ],
@@ -218,14 +217,13 @@ def test_priority_preemption_rolls_back_mamba_prefill_checkpoint(monkeypatch):
     scheduler = Scheduler(
         vllm_config=vllm_config,
         kv_cache_config=kv_cache_config,
-        block_size=mamba_block_size,
-        hash_block_size=hash_block_size,
+        block_size=block_size,
         collect_stats=True,
         structured_output_manager=StructuredOutputManager(vllm_config),
     )
 
     init_none_hash(sha256)
-    block_hasher = get_request_block_hasher(hash_block_size, sha256)
+    block_hasher = get_request_block_hasher(block_size, sha256)
 
     def _req(req_id: str, token_ids: list[int], priority: int, arrival: float):
         sp = SamplingParams(ignore_eos=True, max_tokens=50)
@@ -257,25 +255,11 @@ def test_priority_preemption_rolls_back_mamba_prefill_checkpoint(monkeypatch):
     scheduler.update_from_output(out2, mock_output(out2))
     assert [r.request_id for r in scheduler.running] == ["A", "B"]
 
-    allocated_offsets: list[int] = []
-    mamba_mgr = scheduler.kv_cache_manager.coordinator.single_type_managers[1]
-    assert isinstance(mamba_mgr, MambaManager)
-    orig_prepare = mamba_mgr.prepare_prefill_checkpoint
-
-    def _spy_prepare(*args, **kwargs):
-        ckpt = orig_prepare(*args, **kwargs)
-        if ckpt is not None:
-            allocated_offsets.append(ckpt[0])
-        return ckpt
-
-    monkeypatch.setattr(mamba_mgr, "prepare_prefill_checkpoint", _spy_prepare)
-
     # Step 3: A [192, 248) schedules first and allocates a detached checkpoint
     # at 240 (offset 48), leaving 1 free block; B [64, 128) needs 5 blocks and
     # preempts A in the same schedule() call, rolling back A's checkpoint.
     out3 = scheduler.schedule()
 
-    assert allocated_offsets == [48]
     assert req_a.status == RequestStatus.PREEMPTED
     assert "A" not in out3.num_scheduled_tokens
     assert "B" in out3.num_scheduled_tokens
@@ -283,7 +267,7 @@ def test_priority_preemption_rolls_back_mamba_prefill_checkpoint(monkeypatch):
 
     # Uncomputed checkpoint hash@240 must have been evicted so later requests
     # cannot hit uninitialized GPU memory.
-    ckpt_hash_240 = req_a.block_hashes[240 // hash_block_size - 1]
+    ckpt_hash_240 = req_a.block_hashes[240 // block_size - 1]
     assert (
         scheduler.kv_cache_manager.block_pool.get_cached_block(ckpt_hash_240, [1])
         is None

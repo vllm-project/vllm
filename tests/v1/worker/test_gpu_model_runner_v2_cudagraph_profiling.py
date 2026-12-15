@@ -398,7 +398,6 @@ def test_profile_cudagraph_memory_frees_throwaway_pool(monkeypatch):
     runner.compilation_config.static_forward_context = {}
     runner.model_state = SimpleNamespace(supports_mm_inputs=False)
     runner.cache_config = SimpleNamespace(num_gpu_blocks=1)
-    runner.kv_caches = []
     runner.attn_groups = []
     runner.kv_cache_config = SimpleNamespace()
     runner.lora_config = None
@@ -414,7 +413,6 @@ def test_profile_cudagraph_memory_frees_throwaway_pool(monkeypatch):
     def _init(r):
         r.events.append("init")
         kv_cache = torch.empty(allocation_bytes, dtype=torch.uint8, device="cuda")
-        r.kv_caches = [kv_cache]
         r.compilation_config.static_forward_context = {
             "layer": SimpleNamespace(kv_cache=kv_cache)
         }
@@ -458,7 +456,6 @@ def test_teardown_profiling_state_clears_mamba_align_metadata(monkeypatch):
         _mamba_ctx=object(),
     )
     runner.cache_config = SimpleNamespace(num_gpu_blocks=1)
-    runner.kv_caches = []
     runner.attn_groups = []
     runner.kv_cache_config = SimpleNamespace()
     runner.cudagraph_manager = object()

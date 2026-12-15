@@ -301,7 +301,7 @@ def _decode_metadata(dcp_size: int, interleave: int) -> MoRIIOAgentMetadata:
         engine_id="decode",
         agent_metadata=b"",
         kv_caches_base_addr=[],
-        num_blocks=NUM_BLOCKS,
+        num_blocks=dict.fromkeys(SPECS, NUM_BLOCKS),
         block_len=0,
         attn_backend_name="test",
         attention_block_sizes=dict.fromkeys(SPECS, BLOCK_SIZE),
@@ -546,6 +546,7 @@ def _handshake_worker(is_producer: bool, handshake) -> MoRIIOConnectorWorker:
     worker.write_ready_flags = {}
     worker.load_ready_flag = {}
     worker._ready_requests = queue.Queue()
+    worker._read_group_ids = [0]
     worker._invalid_block_ids = set()
     worker.tp_group = SimpleNamespace(cpu_group=None)
     worker.shutdown = lambda: None  # type: ignore[method-assign]
@@ -745,7 +746,7 @@ def test_read_refusal_fails_the_requests_on_every_tp_rank(
     assert reads == ([("req", [[5, 6]])] if outcome == "read" else [])
     assert releases == ([("t", "prefill")] if outcome == "fail" else [])
     assert worker.get_block_ids_with_load_errors() == (
-        {5, 6} if outcome == "fail" else set()
+        {(0, 5), (0, 6)} if outcome == "fail" else set()
     )
     # Only a connected peer is marked as handshaked.
     assert worker._eager_handshaked_engines == (

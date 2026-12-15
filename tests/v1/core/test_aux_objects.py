@@ -298,9 +298,8 @@ def _check(engine: _Engine):
             rows = engine.rows(key)
             assert rows[: e - s, 0, 0].tolist() == list(range(s, e))
             if not tail_re.fullmatch(key):
-                size = engine.connector._object_size
-                bh = req.block_hashes[(s + size) // _BLOCK - 1]
-                assert key == f"{_PREFIX}/{salt_dir}/{bh.hex()}" and s % size == 0
+                bh = req.block_hashes[s // _BLOCK]
+                assert key == f"{_PREFIX}/{salt_dir}/{bh.hex()}" and s % _BLOCK == 0
             cursor = e
         if aborted:
             assert cursor <= end
@@ -647,24 +646,21 @@ def test_object_run_and_worker_step_batching(rows_first):
 
 
 @pytest.mark.parametrize(
-    "key_prefix,types,bs,partial,replay,caching,expected",
+    "key_prefix,types,bs,replay,caching,expected",
     [
         (
             "job",
             (SlidingWindowManager, FullAttentionManager),
             (16, 32),
-            False,
             0,
             True,
             (1, 32),
         ),
-        ("job", (FullAttentionManager,), (32,), True, 0, True, (0, 16)),
-        (None, (FullAttentionManager,), (32,), False, 64, False, (0, 32)),
+        (None, (FullAttentionManager,), (32,), 64, False, (0, 32)),
         (
             "job",
             (FullAttentionManager,),
             (32,),
-            False,
             64,
             True,
             "--no-swa-bounded-replay",
@@ -673,22 +669,19 @@ def test_object_run_and_worker_step_batching(rows_first):
             "job",
             (FullAttentionManager,),
             (32,),
-            False,
             0,
             False,
             "needs prefix caching",
         ),
     ],
-    ids=["swa-alongside", "partial-hash", "no-prefix", "prefix-replay", "no-caching"],
+    ids=["swa-alongside", "no-prefix", "prefix-replay", "no-caching"],
 )
 def test_scheduler_connector_config_validation(
-    key_prefix, types, bs, partial, replay, caching, expected
+    key_prefix, types, bs, replay, caching, expected
 ):
     kv = SimpleNamespace(
         enable_caching=caching,
         group_block_sizes=bs,
-        hash_block_size=_BLOCK,
-        enable_partial_hash_hits=partial,
         kv_cache_config=SimpleNamespace(
             kv_cache_groups=[
                 SimpleNamespace(manager_cls=t, prefix_replay_tokens=replay)
@@ -701,7 +694,7 @@ def test_scheduler_connector_config_validation(
         assert (inline_conn._group_id, inline_conn._block_size) == expected
     elif isinstance(expected, tuple):
         obj_conn = ObjectAuxOutputSchedulerConnector(kv, key_prefix)
-        assert (obj_conn._group_id, obj_conn._object_size) == expected
+        assert (obj_conn._group_id, obj_conn._block_size) == expected
     else:
         with pytest.raises(ValueError, match=re.escape(expected)):
             ObjectAuxOutputSchedulerConnector(kv, key_prefix)

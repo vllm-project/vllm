@@ -1158,15 +1158,15 @@ class AiterFlashAttentionBackend(AttentionBackend):
         )
 
     @classmethod
+    def supports_strided_kernel_blocks(cls) -> bool:
+        # LHBNC keeps each shuffle plane dense across kernel blocks.
+        return rocm_aiter_ops.is_shuffle_kv_cache_enabled()
+
+    @classmethod
     def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:
         if rocm_aiter_ops.is_shuffle_kv_cache_enabled():
-            # pa_fwd_asm strides between pages by a whole dense page, so the two
-            # head slots customize_spec publishes have to be separate planes
-            # spanning every block: H outermost. Under LBHNC the slots alternate
-            # block by block, doubling the stride the kernel assumes. LBHNC
-            # stays listed for models whose mixed HNC shapes need a
-            # block-compact layout; those read K/V by stride instead.
-            return (KVCacheLayout.LHBNC, KVCacheLayout.LBHNC)
+            # Shuffle decode requires separate dense K and V planes.
+            return (KVCacheLayout.LHBNC,)
         # K and V come out of the content dim as transposed views rather than
         # copies, so the head dim may sit on either side of the block dim, but
         # the layer must stay outermost.

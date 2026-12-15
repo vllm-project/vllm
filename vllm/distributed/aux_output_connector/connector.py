@@ -10,7 +10,7 @@ from abc import ABC, abstractmethod
 from collections import OrderedDict, defaultdict
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
-from itertools import chain, islice
+from itertools import islice
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -27,7 +27,6 @@ from vllm.model_executor.layers.fused_moe.routed_experts_capturer import (
 from vllm.utils.math_utils import cdiv, round_up
 from vllm.v1.core.kv_cache_utils import (
     maybe_convert_block_hash,
-    resolve_kv_cache_block_sizes,
 )
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.engine import EngineCoreOutput, EngineCoreOutputs, FinishReason
@@ -86,22 +85,18 @@ def retained_objects(
 ) -> tuple[int, int]:
     """Number of hash-block objects whose routed experts the scheduler retains
     and the worker stores, and the tokens per object."""
-    block_size, hash_block_size = resolve_kv_cache_block_sizes(
-        kv_cache_config, vllm_config
-    )
+    block_size = kv_cache_config.block_size
     max_bytes = vllm_config.aux_output_config.max_bytes
     if max_bytes is not None:
-        object_nbytes = hash_block_size * get_routed_experts_bytes_per_token(
-            vllm_config
-        )
-        return max(max_bytes // object_nbytes, 1), hash_block_size
+        object_nbytes = block_size * get_routed_experts_bytes_per_token(vllm_config)
+        return max(max_bytes // object_nbytes, 1), block_size
     num_blocks = kv_cache_config.num_blocks
     if vllm_config.kv_transfer_config is not None:
         num_blocks *= 2
     num_tokens = num_blocks * block_size + _cpu_tier_tokens(
         vllm_config, kv_cache_config, block_size
     )
-    return num_tokens // hash_block_size, hash_block_size
+    return num_tokens // block_size, block_size
 
 
 def _cpu_tier_tokens(
@@ -166,7 +161,7 @@ def _cpu_tier_tokens(
             from vllm.distributed.kv_transfer.kv_connector.v1.simple_cpu_offload_connector import (  # noqa: E501
                 DEFAULT_CPU_CAPACITY_BYTES,
             )
-            from vllm.v1.simple_kv_offload.sizing import num_offload_blocks
+            from vllm.v1.simple_kv_offload.sizing import num_offload_slabs
 
             per_rank = (
                 int(extra["cpu_bytes_to_use_per_rank"])
@@ -176,7 +171,7 @@ def _cpu_tier_tokens(
             )
             if per_rank <= 0:
                 return 0
-            num_cpu_blocks = num_offload_blocks(kv_cache_config, per_rank)
+            num_cpu_blocks = num_offload_slabs(kv_cache_config, per_rank)
         elif type(num_cpu_blocks) is not int or num_cpu_blocks <= 0:
             return 0
         return num_cpu_blocks * block_size
@@ -256,7 +251,6 @@ class AuxOutputSchedulerConnector(ABC):
             0,
         )
         self._block_size = kv_cache_manager.group_block_sizes[self._group_id]
-        self._hash_block_size = kv_cache_manager.hash_block_size
 
     @abstractmethod
     def build_connector_meta(
@@ -354,16 +348,14 @@ class InlineAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
         super().__init__(kv_cache_manager)
         # Number of hashes already sent to the worker for each active request.
         self._sent_hash_counts: dict[str, int] = {}
-        self._kv_cached: OrderedDict[ExternalBlockHash, Sequence[BlockHash]] = (
-            OrderedDict()
-        )
+        self._kv_cached: OrderedDict[ExternalBlockHash, BlockHash] = OrderedDict()
         self._loading: dict[str, set[ExternalBlockHash]] = {}
         # KV blocks whose rows are not all here: loaded without rows, or
         # computed from mid-block on. Any other cached GPU block has rows.
         self._rowless: dict[ExternalBlockHash, BlockHash] = {}
         # First token each active request computes here.
         self._computed_from: dict[str, int] = {}
-        self._capacity = num_objects // (self._block_size // self._hash_block_size)
+        self._capacity = num_objects
         self._retained_hashes: list[bytes] = []
         self._released_hashes: list[bytes] = []
 
@@ -407,10 +399,10 @@ class InlineAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
 
     def max_cache_hit(self, request: Request) -> int:
         num_blocks = 0
-        for block, keys in self._kv_blocks(request.block_hashes):
+        for block, key in self._kv_blocks(request.block_hashes):
             if block in self._kv_cached:
                 self._kv_cached.move_to_end(block)
-            elif block in self._rowless or not self._gpu_cached(keys[-1]):
+            elif block in self._rowless or not self._gpu_cached(key):
                 break
             num_blocks += 1
         # A hit needs rows only from the first returned position on.
@@ -422,13 +414,13 @@ class InlineAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
     ) -> int:
         num_hit = num_local + num_external
         if num_hit <= self._emit_start(request):
-            for block, keys in islice(
+            for block, key in islice(
                 self._kv_blocks(request.block_hashes),
                 num_local // self._block_size,
                 cdiv(num_hit, self._block_size),
             ):
                 if block not in self._kv_cached:
-                    self._rowless[block] = keys[-1]
+                    self._rowless[block] = key
         elif num_hit % self._block_size or num_hit > self.max_cache_hit(request):
             if num_external:
                 logger.warning_once(
@@ -462,23 +454,22 @@ class InlineAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
         if excess <= 0:
             return
         victims = []
-        for block, keys in self._kv_cached.items():
-            if block not in loading and not self._gpu_cached(keys[-1]):
+        for block, key in self._kv_cached.items():
+            if block not in loading and not self._gpu_cached(key):
                 victims.append(block)
                 if len(victims) == excess:
                     break
         for block in victims:
-            self._released_hashes.extend(self._kv_cached.pop(block))
+            self._released_hashes.append(self._kv_cached.pop(block))
 
     def _gpu_cached(self, block_hash: BlockHash) -> bool:
         return self._kv_cache_manager.has_cached_block(block_hash, self._group_id)
 
     def _kv_blocks(
         self, hashes: Sequence[BlockHash]
-    ) -> Iterator[tuple[ExternalBlockHash, Sequence[BlockHash]]]:
-        step = self._block_size // self._hash_block_size
-        for end in range(step, len(hashes) + 1, step):
-            yield maybe_convert_block_hash(hashes[end - 1]), hashes[end - step : end]
+    ) -> Iterator[tuple[ExternalBlockHash, BlockHash]]:
+        for key in hashes:
+            yield maybe_convert_block_hash(key), key
 
     def take_output(
         self,
@@ -491,8 +482,7 @@ class InlineAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
         # exists only once its last token is known; record the block before
         # the scheduler can cache it.
         computed_from = self._computed_from.get(request_id, 0)
-        index, offset = divmod(computed_from, self._block_size)
-        last = (index + 1) * (self._block_size // self._hash_block_size) - 1
+        last, offset = divmod(computed_from, self._block_size)
         if offset and self._sent_hash_counts[request_id] <= last < len(
             request.block_hashes
         ):
@@ -536,16 +526,16 @@ class InlineAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
         computed_from = self._computed_from.pop(request_id, request.num_tokens)
         num_blocks = request.num_computed_tokens // self._block_size
         blocks = islice(self._kv_blocks(request.block_hashes), num_blocks)
-        for index, (block, keys) in enumerate(blocks):
+        for index, (block, key) in enumerate(blocks):
             if index * self._block_size >= computed_from:
                 self._rowless.pop(block, None)
             if (
                 block not in self._kv_cached
                 and block not in self._rowless
-                and self._gpu_cached(keys[-1])
+                and self._gpu_cached(key)
             ):
-                self._kv_cached[block] = keys
-                self._retained_hashes.extend(keys)
+                self._kv_cached[block] = key
+                self._retained_hashes.append(key)
         self._release_unheld()
 
     def objects_dropped(self, keys: list[str] | None) -> None:
@@ -567,7 +557,7 @@ class InlineAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
         block_hashes = request.block_hashes
         num_sent = self._sent_hash_counts[request.request_id]
         assert num_sent <= len(block_hashes), "KV block-hash history shrank"
-        num_keyed = min(len(block_hashes), num_computed_tokens // self._hash_block_size)
+        num_keyed = min(len(block_hashes), num_computed_tokens // self._block_size)
         if num_keyed <= num_sent:
             return None
         self._sent_hash_counts[request.request_id] = num_keyed
@@ -578,7 +568,7 @@ class InlineAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
         # The worker drops temporary state on generation changes; resend hashes.
         self._sent_hash_counts.clear()
         self._computed_from.clear()
-        self._released_hashes.extend(chain.from_iterable(self._kv_cached.values()))
+        self._released_hashes.extend(self._kv_cached.values())
         self._kv_cached.clear()
         self._rowless.clear()
 
@@ -615,13 +605,6 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
                 "AuxOutputConfig.object_key_prefix does not support prefix "
                 "replay: pass --no-swa-bounded-replay."
             )
-        # Positions per object: every prefix-cache hit ends on an object
-        # boundary.
-        self._object_size = (
-            self._hash_block_size
-            if kv_cache_manager.enable_partial_hash_hits
-            else self._block_size
-        )
         self._key_prefix = key_prefix
         self._requests: dict[str, _ObjectRequest] = {}
         self._runs: list[str] = []
@@ -642,7 +625,7 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
         return self._take_object_metadata()
 
     def _take_object_metadata(self) -> AuxOutputConnectorMetadata:
-        size = self._object_size
+        size = self._block_size
         for state in self._requests.values():
             # Only settled steps publish; most steps complete no span.
             if (
@@ -677,13 +660,13 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
             return
         state.running = state.in_worker = True
         state.start = state.written = round_up(
-            request.num_computed_tokens, self._object_size
+            request.num_computed_tokens, self._block_size
         )
         self._runs.append(request.request_id)
 
     def _object_key(self, state: _ObjectRequest, start: int) -> str:
         block_hash = state.request.block_hashes[
-            (start + self._object_size) // self._hash_block_size - 1
+            (start + self._block_size) // self._block_size - 1
         ]
         return f"{self._key_prefix}/{state.salt_dir}/{block_hash.hex()}"
 
@@ -691,8 +674,8 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
         """Write the full spans of the current run that end at `limit` or
         before and are hashed, whatever any KV cache group keeps: every span
         another request can hit was computed by a run that writes it."""
-        request, size = state.request, self._object_size
-        end = min(limit, len(request.block_hashes) * self._hash_block_size)
+        request, size = state.request, self._block_size
+        end = min(limit, len(request.block_hashes) * self._block_size)
         writes = [
             (self._object_key(state, start), start, start + size)
             for start in range(state.written, end - end % size, size)
@@ -718,7 +701,7 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
         request = state.request
         end = min(end, request.num_tokens - 1)
         self._write_blocks(state, limit)
-        size = self._object_size
+        size = self._block_size
         first = state.prompt_start - state.prompt_start % size
         written = min(state.written, end)
         boundary = max(written - written % size, first)
@@ -747,8 +730,8 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
         self, request: Request, num_local: int, num_external: int
     ) -> int:
         num_hit = num_local + num_external
-        hashed = len(request.block_hashes) * self._hash_block_size
-        usable = num_hit % self._object_size == 0 and num_hit <= min(
+        hashed = len(request.block_hashes) * self._block_size
+        usable = num_hit % self._block_size == 0 and num_hit <= min(
             hashed, self._before_dropped(request)
         )
         return num_external if usable else 0
@@ -774,10 +757,9 @@ class ObjectAuxOutputSchedulerConnector(AuxOutputSchedulerConnector):
     def _before_dropped(self, request: Request) -> int:
         """Start of the first object of `request` that was dropped."""
         if self._dropped:
-            step = self._object_size // self._hash_block_size
-            for end in range(step, len(request.block_hashes) + 1, step):
-                if request.block_hashes[end - 1] in self._dropped:
-                    return (end - step) * self._hash_block_size
+            for i, key in enumerate(request.block_hashes):
+                if key in self._dropped:
+                    return i * self._block_size
         return request.num_tokens
 
     def loads_failed(self, request_ids: set[str]) -> None:

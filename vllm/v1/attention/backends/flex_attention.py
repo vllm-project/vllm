@@ -4,7 +4,7 @@
 
 import math
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import cached_property
 from typing import Any, ClassVar, NamedTuple
 
@@ -129,6 +129,20 @@ class FlexAttentionBackend(AttentionBackend):
         # Flex flattens the (B, N) block/token axes into a single token dim, which
         # only LBNHC's strides allow as a zero-copy view of the layer cache.
         return (KVCacheLayout.LBNHC,)
+
+    @classmethod
+    def customize_spec(cls, spec: AttentionSpec) -> AttentionSpec:
+        # The flat token view must skip padding in whole pages.
+        return replace(spec, block_stride_alignment=spec.page_size_bytes)
+
+    @staticmethod
+    def bind_kv_cache_geometry(cache, builders) -> None:
+        pitch, rem = divmod(cache.stride(0), cache.stride(2) * cache.shape[2])
+        if rem or pitch < 1:
+            raise ValueError("FlexAttention requires a whole-page stride.")
+        for builder in builders:
+            builder.page_pitch = pitch
+            builder.num_cache_blocks = (cache.shape[0] - 1) * pitch + 1
 
     @classmethod
     def supports_mm_prefix(cls) -> bool:
@@ -852,7 +866,6 @@ class FlexAttentionMetadataBuilder(AttentionMetadataBuilder[FlexAttentionMetadat
 
         self.model_config = vllm_config.model_config
         self.parallel_config = vllm_config.parallel_config
-        self.cache_config = vllm_config.cache_config
 
         self.num_heads_q = self.model_config.get_num_attention_heads(
             self.parallel_config
@@ -862,6 +875,8 @@ class FlexAttentionMetadataBuilder(AttentionMetadataBuilder[FlexAttentionMetadat
         self.block_size = kv_cache_spec.block_size
         self.kv_cache_spec = kv_cache_spec
         layers = get_layers_from_vllm_config(vllm_config, Attention, layer_names)
+        self.num_cache_blocks = 0
+        self.page_pitch = 1
         self.uses_paged_kv = (
             get_attn_type_from_layers(vllm_config, layer_names)
             != AttentionType.ENCODER_ONLY
@@ -1037,25 +1052,21 @@ class FlexAttentionMetadataBuilder(AttentionMetadataBuilder[FlexAttentionMetadat
         query_start_loc_cpu = common_attn_metadata.query_start_loc_cpu
         seq_lens = common_attn_metadata.seq_lens
         block_table_tensor = common_attn_metadata.block_table_tensor
+        if self.page_pitch != 1:
+            block_table_tensor = block_table_tensor * self.page_pitch
         num_blocks_per_seq = cdiv(seq_lens, self.block_size)
 
         block_size = self.kv_cache_spec.block_size
         max_possible_seq_len = self.model_config.max_model_len
-        num_gpu_blocks = self.cache_config.num_gpu_blocks
+        # Without a KV cache there are no blocks to map.
+        num_blocks = self.num_cache_blocks if self.uses_paged_kv else 0
+        total_cache_tokens = num_blocks * block_size
 
-        assert num_gpu_blocks is not None, (
-            "FlexAttention requires num_gpu_blocks to be set"
-        )
-        total_cache_tokens = num_gpu_blocks * block_size
-
-        inverse_block_table = physical_to_logical_mapping(
-            block_table_tensor, seq_lens, block_size, num_gpu_blocks
-        )
         if self.persistent_physical_to_logical is None:
             max_num_seqs = self.vllm_config.scheduler_config.max_num_seqs
             self.persistent_physical_to_logical = torch.empty(
                 max_num_seqs,
-                num_gpu_blocks,
+                num_blocks,
                 dtype=torch.long,
                 device=self.device,
             )
@@ -1088,7 +1099,13 @@ class FlexAttentionMetadataBuilder(AttentionMetadataBuilder[FlexAttentionMetadat
             else self.persistent_kv_num_blocks
         )
 
-        copy_to_persistent(self.persistent_physical_to_logical, inverse_block_table)
+        if self.uses_paged_kv:
+            copy_to_persistent(
+                self.persistent_physical_to_logical,
+                physical_to_logical_mapping(
+                    block_table_tensor, seq_lens, block_size, num_blocks
+                ),
+            )
 
         offset_tensor = common_attn_metadata.compute_num_computed_tokens()
         copy_to_persistent(self.persistent_offset_tensor, offset_tensor)
@@ -1384,13 +1401,18 @@ class FlexAttentionImpl(AttentionImpl):
 
         else:
             assert self.attn_type == AttentionType.DECODER
-            kv_cache = kv_cache.transpose(1, 2)
+            # The block table skips the gaps between valid pages.
+            kv_cache = kv_cache.as_strided(
+                (
+                    attn_metadata.total_cache_tokens,
+                    self.num_kv_heads,
+                    2 * self.head_size,
+                ),
+                (kv_cache.stride(2), kv_cache.stride(1), kv_cache.stride(3)),
+            )
             hs = self.head_size
             key_cache, value_cache = kv_cache.split(hs, dim=-1)
 
-            # Flatten (num_blocks, block_size) into a single token dim.
-            key_cache = key_cache.view(-1, self.num_kv_heads, self.head_size)
-            value_cache = value_cache.view(-1, self.num_kv_heads, self.head_size)
             query, key_tensor, value_tensor = map(
                 lambda x: self.view_as_4d(x).permute(0, 2, 1, 3),
                 (query, key_cache, value_cache),

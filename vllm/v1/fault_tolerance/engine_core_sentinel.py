@@ -247,7 +247,7 @@ class EngineCoreSentinel:
         """Evict KV blocks possibly contaminated by the failed step."""
         scheduler = cast(Scheduler, self.engine.scheduler)
         kv_cache_manager = scheduler.kv_cache_manager
-        dirty_block_ids: set[int] = set()
+        dirty_block_ids: set[tuple[int, int]] = set()
 
         for request in scheduler.running:
             num_written = request.num_in_flight_tokens
@@ -256,17 +256,19 @@ class EngineCoreSentinel:
             start = max(request.num_computed_tokens - num_written, 0)
             end = request.num_computed_tokens - 1
 
-            for block_ids, block_size in zip(
-                kv_cache_manager.get_block_ids(request.request_id),
-                kv_cache_manager.group_block_sizes,
-                strict=True,
+            for group_id, (block_ids, block_size) in enumerate(
+                zip(
+                    kv_cache_manager.get_block_ids(request.request_id),
+                    kv_cache_manager.group_block_sizes,
+                    strict=True,
+                )
             ):
                 if not block_ids:
                     continue
                 blk_start = start // block_size
                 blk_end = end // block_size
                 dirty_block_ids.update(
-                    bid
+                    (group_id, bid)
                     for bid in block_ids[blk_start : blk_end + 1]
                     if bid != NULL_BLOCK_ID
                 )

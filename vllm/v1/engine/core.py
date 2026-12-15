@@ -64,15 +64,12 @@ from vllm.v1.core.kv_cache_planning import (
     finalize_extensible_kv_cache,
     get_global_kv_cache_groups,
     plan_kv_cache,
-    resolve_mamba_block_size,
 )
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
     frontend_block_hashes,
     get_request_block_hasher,
     init_none_hash,
-    resolve_cache_hit_alignment_tokens,
-    resolve_kv_cache_block_sizes,
     update_kv_cache_capacity,
 )
 from vllm.v1.core.sched.interface import PauseState, SchedulerInterface
@@ -197,18 +194,13 @@ class EngineCore:
         # Setup scheduler.
         Scheduler = vllm_config.scheduler_config.get_scheduler_cls()
 
-        scheduler_block_size, hash_block_size = resolve_kv_cache_block_sizes(
-            kv_cache_config, vllm_config
-        )
-
         self.scheduler: SchedulerInterface = Scheduler(
             vllm_config=vllm_config,
             kv_cache_config=kv_cache_config,
             structured_output_manager=self.structured_output_manager,
             include_finished_set=include_finished_set,
             collect_stats=self.collect_stats,
-            block_size=scheduler_block_size,
-            hash_block_size=hash_block_size,
+            block_size=kv_cache_config.block_size,
         )
         self._initialize_effective_attention_block_size()
         self.use_spec_decode = vllm_config.speculative_config is not None
@@ -259,13 +251,13 @@ class EngineCore:
             init_none_hash(caching_hash_fn)
 
             self.request_block_hasher = get_request_block_hasher(
-                hash_block_size,
+                kv_cache_config.block_size,
                 caching_hash_fn,
                 vllm_config.num_hash_lookahead_tokens,
             )
             self.prefix_hash_config = PrefixHashConfig(
                 hash_algo=vllm_config.cache_config.prefix_caching_hash_algo,
-                hash_block_size=hash_block_size,
+                block_size=kv_cache_config.block_size,
                 none_hash=kv_cache_utils.NONE_HASH,
                 num_lookahead_tokens=vllm_config.num_hash_lookahead_tokens,
             )
@@ -298,11 +290,7 @@ class EngineCore:
 
         # Get all kv cache needed by the model
         layer_configs = self.model_executor.get_kv_cache_layer_configs()
-        mamba_block_size = resolve_mamba_block_size(vllm_config, layer_configs)
-        if mamba_block_size is not None:
-            vllm_config.cache_config.mamba_block_size = mamba_block_size
-            self.model_executor.set_mamba_block_size(mamba_block_size)
-            layer_configs = self.model_executor.get_kv_cache_layer_configs()
+        previous_mamba_block_size = vllm_config.cache_config.mamba_block_size
 
         # Resolve the KV cache layout before memory profiling: workers that
         # capture full cudagraphs initialize a minimal KV cache during it.
@@ -321,6 +309,10 @@ class EngineCore:
         )
 
         global_kv_cache_groups = get_global_kv_cache_groups(vllm_config, layer_configs)
+        mamba_block_size = vllm_config.cache_config.mamba_block_size
+        if mamba_block_size != previous_mamba_block_size:
+            assert mamba_block_size is not None
+            self.model_executor.set_mamba_block_size(mamba_block_size)
         vllm_config.adjust_dcp_kv_cache_interleave_size(global_kv_cache_groups)
         self.model_executor.set_kv_cache_layout(
             layout.name, vllm_config.parallel_config.cp_kv_cache_interleave_size
@@ -362,19 +354,6 @@ class EngineCore:
 
         vllm_config.cache_config.num_gpu_blocks = scheduler_kv_cache_config.num_blocks
         kv_cache_groups = scheduler_kv_cache_config.kv_cache_groups
-        if kv_cache_groups:
-            # Exclude groups that opt out of prefix caching (e.g. a circular
-            # buffer, a 1-block/req scratch buffer with a small ring block):
-            # their small block_size would otherwise drag the global block_size
-            # below the real allocator block size and desync it from mamba.
-            participating = [
-                g.block_size for g in kv_cache_groups if g.prefix_cacheable
-            ]
-            vllm_config.cache_config.block_size = min(
-                participating
-                if participating
-                else [g.block_size for g in kv_cache_groups]
-            )
         # With an extensible KV cache, `num_blocks` is the reserved capacity
         # until the post-warmup measurement below.
         extensible = vllm_config.cache_config.enable_extensible_kv_cache
@@ -382,19 +361,6 @@ class EngineCore:
             update_kv_cache_capacity(vllm_config, scheduler_kv_cache_config)
 
         vllm_config.validate_block_size()
-
-        scheduler_block_size, hash_block_size = resolve_kv_cache_block_sizes(
-            scheduler_kv_cache_config, vllm_config
-        )
-        cache_hit_alignment_tokens = resolve_cache_hit_alignment_tokens(
-            scheduler_kv_cache_config,
-            vllm_config,
-            scheduler_block_size,
-            hash_block_size,
-        )
-        for config in (scheduler_kv_cache_config, *worker_configs):
-            config.hash_block_size = hash_block_size
-            config.cache_hit_alignment_tokens = cache_hit_alignment_tokens
 
         self.model_executor.initialize_from_config(worker_configs)
         compilation_times = []

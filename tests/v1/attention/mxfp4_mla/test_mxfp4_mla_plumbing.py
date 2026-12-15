@@ -3,7 +3,6 @@
 """mxfp4_mla dtype selection, page sizing, and routing to the kernels that can
 read a packed cache."""
 
-import contextlib
 import types
 from typing import Any
 
@@ -18,12 +17,12 @@ ROW = row_bytes(LATENT)
 LATENT_WIDTHS = [256, LATENT, 1024]
 
 
-def _layer_spec(block_size: int = 64, latent: int = LATENT):
-    """The spec the MLA layer publishes for a GLM-5.3 main layer."""
+def _layer_spec(block_size: int = 64, latent: int = LATENT, cache_dtype="mxfp4_mla"):
+    """The spec published by the MLA layer."""
     from vllm.model_executor.layers.attention.mla_attention import MLAAttention
 
     layer = types.SimpleNamespace(
-        kv_cache_dtype="mxfp4_mla",
+        kv_cache_dtype=cache_dtype,
         head_size=latent,
         sliding_window=None,
         indexer=None,
@@ -62,141 +61,43 @@ def test_dtype_selects_a_packed_uint8_row(latent: int):
     assert spec.page_size_bytes == 64 * (latent // 2 + latent // 32)
 
 
-def test_hybrid_block_size_matches_the_layer_page(monkeypatch):
-    """The platform sizes the hybrid block from the same row the layer uses.
-
-    GLM-5.3-Flash at TP=4 has a 1085440-byte mamba state; the glm5_next KV
-    grouping rejects the config if that exceeds the real MLA page.
-    """
-    import vllm.config.vllm as vllm_config_mod
-    from vllm.model_executor.models import ModelRegistry
-    from vllm.platforms.interface import Platform
-
-    mamba_page = 1085440
-    model_cls = types.SimpleNamespace(
-        get_mamba_specs_from_config=lambda _: [
-            types.SimpleNamespace(page_size_bytes=mamba_page)
-        ]
-    )
-    monkeypatch.setattr(
-        ModelRegistry, "resolve_model_cls", lambda *a, **k: (model_cls, None)
-    )
-    monkeypatch.setattr(
-        vllm_config_mod, "set_current_vllm_config", lambda _: contextlib.nullcontext()
-    )
-    cache = types.SimpleNamespace(
-        cache_dtype="mxfp4_mla",
-        block_size=64,
-        mamba_block_size=None,
-        user_specified_mamba_block_size=False,
-        enable_prefix_caching=False,
-        mamba_page_size_padded=None,
-        kv_cache_dtype_skip_layers=None,
-    )
-    config = types.SimpleNamespace(
-        cache_config=cache,
-        parallel_config=None,
-        model_config=types.SimpleNamespace(
-            dtype=torch.bfloat16,
-            use_mla=True,
-            architecture="GlmMoeDsaForCausalLM",
-            get_num_kv_heads=lambda _: 1,
-            get_head_size=lambda: LATENT,
-        ),
-    )
-    backend = types.SimpleNamespace(
-        get_supported_kernel_block_sizes=lambda: [64],
-        customize_spec=lambda spec: spec,
-    )
-    monkeypatch.setattr(
-        Platform, "_find_non_ssm_backends", classmethod(lambda cls, _: [backend])
-    )
-
-    Platform._align_hybrid_block_size(config, backend)
-
-    layer_page = _layer_spec(cache.block_size).page_size_bytes
-    assert layer_page >= mamba_page
-    assert cache.mamba_page_size_padded == layer_page
-
-
-@pytest.mark.parametrize("cache_dtype", ["int4_per_token_head", "fp8_per_token_head"])
-def test_hybrid_mla_block_size_honors_backend_customize_spec(
-    monkeypatch, cache_dtype: str
+@pytest.mark.parametrize(
+    "cache_dtype, latent, expected_row_bytes",
+    [
+        ("mxfp4_mla", LATENT, ROW),
+        ("int4_per_token_head", 576, 288 + 8),
+        ("fp8_per_token_head", 576, 576 + 8),
+    ],
+)
+def test_hybrid_slab_fits_mamba_and_customized_mla_pages(
+    cache_dtype, latent, expected_row_bytes
 ):
-    """Hybrid MLA alignment applies backend customize_spec so per-token-head
-    and backend-packed MLA rows match the layer's customized page."""
-    import vllm.config.vllm as vllm_config_mod
-    from vllm.model_executor.layers.attention.mla_attention import (
-        MLAAttention,
-        MLACommonBackend,
-    )
-    from vllm.model_executor.models import ModelRegistry
-    from vllm.platforms.interface import Platform
+    """GLM-5.3-Flash at TP=4 needs a 1085440-byte Mamba state per slab."""
+    from tests.v1.core.utils import full_layer, mamba_layer, plan_kv_cache
+    from vllm.config import CacheConfig, ModelConfig, VllmConfig
+    from vllm.model_executor.layers.attention.mla_attention import MLACommonBackend
+    from vllm.v1.kv_cache_interface import MambaSpec
 
-    class _TestMLABackend(MLACommonBackend):
-        @staticmethod
-        def get_impl_cls():
-            raise NotImplementedError
+    config = VllmConfig(
+        model_config=ModelConfig(max_model_len=4096),
+        cache_config=CacheConfig(block_size=64),
+    )
+    config.cache_config.kv_cache_layout = "BLHNC"
+    spec = MLACommonBackend.customize_spec(_layer_spec(64, latent, cache_dtype))
+    mamba = MambaSpec(block_size=64, shapes=((1085440,),), dtypes=(torch.uint8,))
+    layers = {"mla": full_layer(spec), "mamba": mamba_layer(mamba)}
+    plan, (worker,) = plan_kv_cache(config, [layers], [2**30])
 
-        @classmethod
-        def get_supported_kernel_block_sizes(cls, kv_cache_spec=None):
-            return [64]
-
-    head_size = 576
-    mamba_page = 1085440
-    model_cls = types.SimpleNamespace(
-        get_mamba_specs_from_config=lambda _: [
-            types.SimpleNamespace(page_size_bytes=mamba_page)
-        ]
+    mla_group, mamba_group = plan.kv_cache_groups
+    assert mla_group.page_size_bytes == 64 * expected_row_bytes
+    assert plan.max_stage_bytes_per_block >= mamba_group.blocks_per_slab * 1085440
+    mla_tensor = next(t for t in worker.kv_cache_tensors if "mla" in t.layers)
+    assert mla_tensor.block_stride is not None
+    assert mla_tensor.block_stride >= 64 * expected_row_bytes
+    assert (
+        mla_tensor.block_stride * mla_group.blocks_per_slab
+        == plan.max_stage_bytes_per_block
     )
-    monkeypatch.setattr(
-        ModelRegistry, "resolve_model_cls", lambda *a, **k: (model_cls, None)
-    )
-    monkeypatch.setattr(
-        vllm_config_mod, "set_current_vllm_config", lambda _: contextlib.nullcontext()
-    )
-    cache = types.SimpleNamespace(
-        cache_dtype=cache_dtype,
-        block_size=64,
-        mamba_block_size=None,
-        user_specified_mamba_block_size=False,
-        enable_prefix_caching=False,
-        mamba_page_size_padded=None,
-        kv_cache_dtype_skip_layers=None,
-    )
-    config = types.SimpleNamespace(
-        cache_config=cache,
-        parallel_config=None,
-        model_config=types.SimpleNamespace(
-            dtype=torch.bfloat16,
-            use_mla=True,
-            architecture="GlmMoeDsaForCausalLM",
-            get_num_kv_heads=lambda _: 1,
-            get_head_size=lambda: head_size,
-        ),
-    )
-    monkeypatch.setattr(
-        Platform,
-        "_find_non_ssm_backends",
-        classmethod(lambda cls, _: [_TestMLABackend]),
-    )
-
-    Platform._align_hybrid_block_size(config, _TestMLABackend)
-
-    layer = types.SimpleNamespace(
-        kv_cache_dtype=cache_dtype,
-        head_size=head_size,
-        sliding_window=None,
-        indexer=None,
-        topk_buffer_width=None,
-        non_causal_multi_token_decode=False,
-        attn_backend=_TestMLABackend,
-        _uses_flat_kv_cache=lambda: False,
-    )
-    raw_spec = MLAAttention.get_kv_cache_config(layer, config).spec
-    layer_page = _TestMLABackend.customize_spec(raw_spec).page_size_bytes
-    assert layer_page >= mamba_page
-    assert cache.mamba_page_size_padded == layer_page
 
 
 @pytest.mark.parametrize("latent", LATENT_WIDTHS)

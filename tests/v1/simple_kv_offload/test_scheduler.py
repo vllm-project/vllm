@@ -39,7 +39,6 @@ from vllm.v1.core.kv_cache_utils import (
     get_request_block_hasher,
     init_none_hash,
     make_block_hash_with_group_id,
-    resolve_cache_hit_alignment_tokens,
 )
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.output import (
@@ -286,15 +285,14 @@ def test_lookahead_store_retries_block_when_hash_becomes_available(finish):
 @pytest.mark.cpu_test
 @pytest.mark.parametrize(
     "num_lookahead, prompt_len, boundary",
-    [(1, 44, 40), (5, 44, 36)],
+    [(1, 50, 48), (5, 50, 32)],
 )
-def test_lookahead_mamba_partial_tail_survives_finish(
+def test_lookahead_mamba_checkpoint_survives_finish(
     num_lookahead, prompt_len, boundary
 ):
-    """Core's checkpoint and partial FA block must remain reusable from CPU."""
+    """A complete checkpoint remains reusable after the request finishes."""
     config = _make_lookahead_config(num_lookahead)
     config.scheduler_config.async_scheduling = False
-    config.cache_config.prefix_match_unit = 4
     config.cache_config.enable_prefix_caching = True
     config.cache_config.prefix_cache_retention_interval = 0
     assert config.kv_transfer_config is not None
@@ -320,10 +318,12 @@ def test_lookahead_mamba_partial_tail_survives_finish(
             block_stride=mamba.page_size_bytes,
         )
     )
-    kv_config.cache_hit_alignment_tokens = 4
     kv_config.prefix_cache_retention_interval = 0
     engine = create_scheduler(
-        config, num_blocks=32, kv_cache_config=kv_config, hash_block_size=4
+        config,
+        num_blocks=32,
+        kv_cache_config=kv_config,
+        scheduler_block_size=BLOCK_SIZE,
     )
     assert engine.num_hash_lookahead_tokens == num_lookahead
     assert isinstance(engine.connector, SimpleCPUOffloadConnector)
@@ -334,7 +334,7 @@ def test_lookahead_mamba_partial_tail_survives_finish(
         list(range(prompt_len)),
         SamplingParams(max_tokens=1),
         None,
-        block_hasher=get_request_block_hasher(4, sha256, num_lookahead),
+        block_hasher=get_request_block_hasher(BLOCK_SIZE, sha256, num_lookahead),
     )
     engine.add_request(req)
     for _ in range(4):
@@ -355,8 +355,8 @@ def test_lookahead_mamba_partial_tail_survives_finish(
     assert req.is_finished()
     final = engine.schedule().kv_connector_metadata
     assert isinstance(final, SimpleCPUOffloadMetadata)
-    assert final.store_event >= 0
-    simulate_store_completion(sched, final.store_event)
+    if final.store_event >= 0:
+        simulate_store_completion(sched, final.store_event)
     assert all(b.ref_cnt == 0 for b in engine.kv_cache_manager.block_pool.blocks)
     query = Request(
         "partial-reload",
@@ -431,7 +431,7 @@ def test_connector_explicit_cpu_blocks_align_uneven_stages(
     if backend == "disk":
         extra.update(
             disk_path=str(tmp_path / "offload.bin"),
-            disk_capacity_bytes=_BYTES_PER_BLOCK * 8,
+            disk_capacity_bytes=max(4096, _BYTES_PER_BLOCK) * 8,
         )
     assert vllm_config.kv_transfer_config is not None
     vllm_config.kv_transfer_config.kv_connector_extra_config = extra
@@ -481,15 +481,17 @@ def make_scheduler(
         kv_cache_config=as_single_stage(kv_cache_config),
         cpu_capacity_bytes=cpu_capacity_bytes,
         scheduler_block_size=BLOCK_SIZE,
-        hash_block_size=BLOCK_SIZE,
         lazy_offload=lazy,
     )
 
     # Build a real GPU block pool and bind it
     gpu_block_pool = BlockPool(
+        block_size=BLOCK_SIZE,
+        blocks_per_slab=tuple(
+            g.blocks_per_slab for g in kv_cache_config.kv_cache_groups
+        ),
         num_gpu_blocks=num_gpu_blocks,
         enable_caching=True,
-        hash_block_size=BLOCK_SIZE,
         num_hash_lookahead_tokens=vllm_config.num_hash_lookahead_tokens,
     )
     sched.bind_gpu_block_pool(gpu_block_pool)
@@ -636,7 +638,7 @@ def _allocate_gpu_blocks(
     register them in the prefix cache via cache_full_blocks so that
     re-allocation properly evicts stale hashes.
     """
-    blocks = gpu_block_pool.get_new_blocks(num_blocks)
+    blocks = gpu_block_pool.get_new_blocks(num_blocks, group_id)
     num_full = min(num_blocks, len(request.block_hashes))
     if num_full > 0:
         gpu_block_pool.cache_full_blocks(
@@ -808,8 +810,7 @@ def test_eager_store_preserves_secondary_block_hashes() -> None:
         secondary_hash, gpu_block, num_tokens=BLOCK_SIZE // 2
     )
     assert (
-        secondary_hash
-        in fix.gpu_block_pool.cached_block_hashes_by_block[gpu_block.block_id]
+        secondary_hash in fix.gpu_block_pool.cached_block_hashes_by_block[gpu_block.key]
     )
 
     sched.update_state_after_alloc(req, kv_blocks, num_external_tokens=0)
@@ -830,7 +831,7 @@ def test_eager_store_preserves_secondary_block_hashes() -> None:
     assert cpu_block.block_hash_num_tokens == primary_num_tokens
     assert (
         secondary_hash
-        in sched.cpu_block_pool.cached_block_hashes_by_block[cpu_block.block_id]
+        in sched.cpu_block_pool.cached_block_hashes_by_block[cpu_block.key]
     )
 
 
@@ -1224,7 +1225,9 @@ def test_eager_in_flight_store_dedup_across_steps() -> None:
     assert meta1.store_event >= 0
     assert len(meta1.store_cpu_blocks) == num_blocks
     # In-flight set tracks the scheduled GPU blocks until completion.
-    assert sched._in_flight_store_gpu_blocks == set(meta1.store_gpu_blocks)
+    assert sched._in_flight_store_gpu_blocks == set(
+        zip(meta1.store_group_ids, meta1.store_gpu_blocks)
+    )
     cpu_free_after_first = get_cpu_free_blocks(sched)
 
     # Second request shares the prefix and reuses the same GPU block IDs
@@ -2602,14 +2605,16 @@ def _make_cp_scheduler(
         kv_cache_config=kv_cache_config,
         cpu_capacity_bytes=cpu_capacity_bytes,
         scheduler_block_size=virtual_block_size,
-        hash_block_size=virtual_block_size,
         lazy_offload=lazy,
     )
 
     gpu_block_pool = BlockPool(
+        block_size=virtual_block_size,
+        blocks_per_slab=tuple(
+            g.blocks_per_slab for g in kv_cache_config.kv_cache_groups
+        ),
         num_gpu_blocks=num_gpu_blocks,
         enable_caching=True,
-        hash_block_size=virtual_block_size,
     )
     sched.bind_gpu_block_pool(gpu_block_pool)
 
@@ -2657,7 +2662,7 @@ def _allocate_cp_gpu_blocks(
     group_id: int = 0,
 ) -> list:
     """Allocate GPU blocks and cache them using the CP-scaled block size."""
-    blocks = gpu_block_pool.get_new_blocks(num_blocks)
+    blocks = gpu_block_pool.get_new_blocks(num_blocks, group_id)
     num_full = min(num_blocks, len(request.block_hashes))
     if num_full > 0:
         gpu_block_pool.cache_full_blocks(
@@ -2891,7 +2896,6 @@ def test_scheduler_sizes_by_the_largest_pipeline_stage() -> None:
         kv_cache_config=light,
         cpu_capacity_bytes=cpu_capacity,
         scheduler_block_size=BLOCK_SIZE,
-        hash_block_size=BLOCK_SIZE,
     )
     assert sched.num_cpu_blocks == 1
 
@@ -2903,7 +2907,6 @@ def _make_hybrid_attention_mamba_scheduler(
     attention_block_size: int = BLOCK_SIZE,
     block_size: int = 4 * BLOCK_SIZE,
     scheduler_block_size: int | None = None,
-    hash_block_size: int | None = None,
     dcp_world_size: int = 4,
     lazy: bool = False,
     enable_prefix_caching: bool = True,
@@ -2927,7 +2930,6 @@ def _make_hybrid_attention_mamba_scheduler(
         num_cpu_blocks=num_cpu_blocks,
         num_gpu_blocks=num_gpu_blocks,
         scheduler_block_size=scheduler_block_size or block_size,
-        hash_block_size=hash_block_size or block_size,
         dcp_world_size=dcp_world_size,
         lazy=lazy,
         enable_prefix_caching=enable_prefix_caching,
@@ -2942,7 +2944,6 @@ def _make_two_group_scheduler(
     num_cpu_blocks: int,
     num_gpu_blocks: int,
     scheduler_block_size: int,
-    hash_block_size: int,
     dcp_world_size: int,
     lazy: bool = False,
     enable_prefix_caching: bool = True,
@@ -2988,13 +2989,15 @@ def _make_two_group_scheduler(
         kv_cache_config=as_single_stage(kv_cache_config),
         cpu_capacity_bytes=cpu_capacity_bytes,
         scheduler_block_size=scheduler_block_size,
-        hash_block_size=hash_block_size,
         lazy_offload=lazy,
     )
     gpu_block_pool = BlockPool(
+        block_size=scheduler_block_size,
+        blocks_per_slab=tuple(
+            g.blocks_per_slab for g in kv_cache_config.kv_cache_groups
+        ),
         num_gpu_blocks=num_gpu_blocks,
         enable_caching=True,
-        hash_block_size=hash_block_size,
     )
     sched.bind_gpu_block_pool(gpu_block_pool)
     return SchedulerFixture(
@@ -3010,16 +3013,13 @@ def _make_dcp_hybrid_engine(
 ) -> Scheduler | AsyncScheduler:
     """Real scheduler with SimpleCPU offload over a hybrid layout under DCP.
 
-    Groups: Mamba with prefix caching (`BLOCK_SIZE`), DCP-sharded target attention
-    (`2 * BLOCK_SIZE`) and a replicated draft attention group (`BLOCK_SIZE`).
-    Hashes use a quarter block; the scheduler block is `2 * BLOCK_SIZE`.
+    DCP shards target attention. The draft and Mamba use replicated blocks.
+    Hashes and scheduler steps use the same DCP grid.
     """
     num_blocks = 64
-    hash_block_size = BLOCK_SIZE // 4
     config = _make_cp_vllm_config(dcp_world_size=2)
     config.scheduler_config.async_scheduling = False
     config.scheduler_config.max_num_batched_tokens = max_num_batched_tokens
-    config.cache_config.prefix_match_unit = hash_block_size
     assert config.kv_transfer_config is not None
     config.kv_transfer_config.kv_connector_extra_config = {"num_cpu_blocks": num_blocks}
     attention_spec = AttentionSpec(
@@ -3029,7 +3029,7 @@ def _make_dcp_hybrid_engine(
         dtype=DTYPE,
     )
     draft_spec = AttentionSpec(
-        block_size=BLOCK_SIZE,
+        block_size=2 * BLOCK_SIZE,
         num_kv_heads=NUM_KV_HEADS,
         head_size=HEAD_SIZE,
         dtype=DTYPE,
@@ -3038,12 +3038,13 @@ def _make_dcp_hybrid_engine(
     groups = [
         make_kv_cache_group(
             ["mamba"],
-            MambaSpec(block_size=BLOCK_SIZE, shapes=((1, 1),), dtypes=(torch.float32,)),
+            MambaSpec(
+                block_size=2 * BLOCK_SIZE, shapes=((1, 1),), dtypes=(torch.float32,)
+            ),
             manager_config=MambaManager.config(
                 enable_prefix_caching=True,
                 num_speculative_blocks=1,
                 num_prefill_checkpoint_blocks=1,
-                prefill_checkpoint_alignment=hash_block_size,
             ),
         ),
         make_kv_cache_group(["target"], attention_spec),
@@ -3070,14 +3071,11 @@ def _make_dcp_hybrid_engine(
         kv_cache_groups=groups,
         prefix_cache_retention_interval=0,
     )
-    kv_cache_config.cache_hit_alignment_tokens = resolve_cache_hit_alignment_tokens(
-        kv_cache_config, config, 2 * BLOCK_SIZE, hash_block_size
-    )
+    kv_cache_config.block_size = 2 * BLOCK_SIZE
     return create_scheduler(
         config,
         num_blocks=num_blocks,
         kv_cache_config=kv_cache_config,
-        hash_block_size=hash_block_size,
         scheduler_block_size=2 * BLOCK_SIZE,
     )
 
@@ -3095,7 +3093,7 @@ def _run_engine_request(engine: Scheduler | AsyncScheduler, prompt: list[int]) -
         prompt,
         SamplingParams(max_tokens=1),
         None,
-        block_hasher=get_request_block_hasher(BLOCK_SIZE // 4, sha256),
+        block_hasher=get_request_block_hasher(2 * BLOCK_SIZE, sha256),
     )
     engine.add_request(request)
     hit_tokens = None
@@ -3155,9 +3153,6 @@ def test_hybrid_store_uses_resolved_group_block_sizes() -> None:
         num_cpu_blocks=32,
         num_gpu_blocks=32,
         scheduler_block_size=replicated_block_size,
-        # Every prefix-cacheable group's resolved block size must be a multiple
-        # of the hash block, so it cannot exceed the smallest of them.
-        hash_block_size=BLOCK_SIZE,
         dcp_world_size=dcp_world_size,
     )
     sched = fix.scheduler
@@ -3203,279 +3198,11 @@ def test_hybrid_store_uses_resolved_group_block_sizes() -> None:
     }
 
 
-def test_dcp_mixed_cache_loads_fine_grained_external_hit() -> None:
-    """Map a fine-grained external suffix after a nonzero local prefix."""
-    hash_block_size = BLOCK_SIZE
-    mamba_block_size = 4 * BLOCK_SIZE
-    local_tokens = 4 * BLOCK_SIZE
-    # Span two Mamba blocks and end partially in the second one. This exercises
-    # both cdiv(external_tokens, mamba_block_size) > 1 and the partial tail.
-    external_tokens = 6 * BLOCK_SIZE
-    total_cached_tokens = local_tokens + external_tokens
-    fix = _make_hybrid_attention_mamba_scheduler(
-        num_cpu_blocks=32,
-        num_gpu_blocks=32,
-        block_size=mamba_block_size,
-        hash_block_size=hash_block_size,
-        dcp_world_size=2,
-    )
-    sched = fix.scheduler
-    gpu_pool = fix.gpu_block_pool
-
-    assert external_tokens % mamba_block_size != 0
-    assert sched.cpu_coordinator.enable_partial_hash_hits
-
-    producer = _make_cp_request(num_blocks=10, virtual_block_size=hash_block_size)
-    attention_blocks = _allocate_cp_gpu_blocks(
-        gpu_pool,
-        producer,
-        num_blocks=5,
-        virtual_block_size=2 * BLOCK_SIZE,
-        group_id=0,
-    )
-    mamba_blocks = gpu_pool.get_new_blocks(3)
-    gpu_pool.cache_full_blocks(
-        request=producer,
-        blocks=mamba_blocks,
-        num_cached_blocks=0,
-        num_full_blocks=2,
-        block_size=mamba_block_size,
-        kv_cache_group_id=1,
-    )
-    gpu_pool.cache_partial_block(
-        request=producer,
-        block=mamba_blocks[2],
-        num_tokens=total_cached_tokens,
-        kv_cache_group_id=1,
-        block_size=mamba_block_size,
-    )
-    producer_blocks = KVCacheBlocks(blocks=(attention_blocks, mamba_blocks))
-    sched.update_state_after_alloc(producer, producer_blocks, num_external_tokens=0)
-
-    # Positional scanning stores append-only FA blocks. Mamba align blocks use
-    # exact handoffs for every retained boundary, including the partial tail.
-    store_output = make_scheduler_output(
-        {producer.request_id: total_cached_tokens},
-        new_reqs={producer.request_id: producer_blocks.get_block_ids()},
-    )
-    store_output.kv_connector_block_state = KVConnectorBlockState(
-        req_ids=set(),
-        resolve_block_ids=lambda _: (),
-        boundary_state_offloads={
-            producer.request_id: [
-                (1, mamba_blocks[0].block_id, mamba_block_size),
-                (1, mamba_blocks[1].block_id, 2 * mamba_block_size),
-                (1, mamba_blocks[2].block_id, total_cached_tokens),
-            ]
-        },
-    )
-    store_meta = sched.build_connector_meta(store_output)
-    # The exact handoffs land in the step they arrive; the append-only FA scan
-    # picks its blocks up once the scheduler has committed the tokens.
-    assert set(store_meta.store_gpu_blocks) == {
-        block.block_id for block in mamba_blocks
-    }
-    simulate_store_completion(sched, store_meta.store_event)
-    producer.num_computed_tokens = total_cached_tokens
-    fa_meta = sched.build_connector_meta(
-        make_scheduler_output(
-            {producer.request_id: 1},
-            cached_req_new_blocks={producer.request_id: None},
-        )
-    )
-    assert set(fa_meta.store_gpu_blocks) == {
-        block.block_id for block in attention_blocks
-    }
-    simulate_store_completion(sched, fa_meta.store_event)
-
-    consumer = Request(
-        request_id="req-dcp-mixed-fine-load",
-        prompt_token_ids=producer.prompt_token_ids,
-        sampling_params=producer.sampling_params,
-        pooling_params=None,
-        mm_features=None,
-        block_hasher=producer._block_hasher,
-    )
-    hit_tokens, is_async = sched.get_num_new_matched_tokens(
-        consumer, num_computed_tokens=local_tokens
-    )
-    assert hit_tokens == external_tokens
-    assert is_async is True
-    pending_blocks, pending_tokens, _ = sched._pending_cpu_hits[consumer.request_id]
-    assert pending_tokens == external_tokens
-    assert len(pending_blocks[1]) == 2
-    assert pending_blocks[1][0].is_null
-    assert not pending_blocks[1][1].is_null
-
-    local_attention = attention_blocks[:2]
-    local_mamba = mamba_blocks[:1]
-    load_blocks = KVCacheBlocks(
-        blocks=(
-            local_attention + gpu_pool.get_new_blocks(3),
-            local_mamba + gpu_pool.get_new_blocks(2),
-        )
-    )
-    sched.update_state_after_alloc(
-        consumer,
-        load_blocks,
-        num_external_tokens=hit_tokens,
-    )
-    load_meta = sched.build_connector_meta(
-        make_scheduler_output(
-            {consumer.request_id: 1},
-            new_reqs={consumer.request_id: load_blocks.get_block_ids()},
-        )
-    )
-    assert load_meta.load_gpu_blocks == [
-        *(block.block_id for block in load_blocks.blocks[0][2:5]),
-        load_blocks.blocks[1][2].block_id,
-    ]
-    assert len(load_meta.load_cpu_blocks) == 4
-
-
-def test_finished_eager_store_caches_fa_partial_tail_for_hybrid_hit() -> None:
-    """A finished non-LCM prompt needs the FA partial tail in CPU too."""
-    hash_block_size = BLOCK_SIZE
-    mamba_block_size = BLOCK_SIZE
-    attention_block_size = 4 * BLOCK_SIZE
-    dcp_world_size = 2
-    scheduler_block_size = attention_block_size * dcp_world_size
-    total_cached_tokens = 5 * hash_block_size
-    fix = _make_hybrid_attention_mamba_scheduler(
-        num_cpu_blocks=32,
-        num_gpu_blocks=32,
-        attention_block_size=attention_block_size,
-        block_size=mamba_block_size,
-        scheduler_block_size=scheduler_block_size,
-        hash_block_size=hash_block_size,
-        dcp_world_size=dcp_world_size,
-    )
-    sched = fix.scheduler
-    gpu_pool = fix.gpu_block_pool
-    assert sched.fa_block_size == scheduler_block_size
-    assert total_cached_tokens % sched.fa_block_size != 0
-
-    producer = _make_cp_request(num_blocks=5, virtual_block_size=hash_block_size)
-    attention_blocks = gpu_pool.get_new_blocks(1)
-    gpu_pool.cache_partial_block(
-        request=producer,
-        block=attention_blocks[0],
-        num_tokens=total_cached_tokens,
-        kv_cache_group_id=0,
-        block_size=scheduler_block_size,
-    )
-    mamba_blocks = gpu_pool.get_new_blocks(5)
-    gpu_pool.cache_full_blocks(
-        request=producer,
-        blocks=mamba_blocks,
-        num_cached_blocks=0,
-        num_full_blocks=5,
-        kv_cache_group_id=1,
-        block_size=mamba_block_size,
-    )
-    producer_blocks = KVCacheBlocks(blocks=(attention_blocks, mamba_blocks))
-    sched.update_state_after_alloc(producer, producer_blocks, num_external_tokens=0)
-
-    store_output = make_scheduler_output(
-        {producer.request_id: total_cached_tokens},
-        new_reqs={producer.request_id: producer_blocks.get_block_ids()},
-    )
-    store_output.kv_connector_block_state = KVConnectorBlockState(
-        req_ids=set(),
-        resolve_block_ids=lambda _: (),
-        boundary_state_offloads={
-            producer.request_id: [
-                (1, mamba_blocks[4].block_id, total_cached_tokens),
-            ]
-        },
-    )
-    store_meta = sched.build_connector_meta(store_output)
-    simulate_store_completion(sched, store_meta.store_event)
-
-    producer.num_computed_tokens = total_cached_tokens
-    sched.request_finished_all_groups(producer, producer_blocks.get_block_ids())
-    finish_meta = sched.build_connector_meta(make_scheduler_output({}))
-    assert attention_blocks[0].block_id in finish_meta.store_gpu_blocks
-    simulate_store_completion(sched, finish_meta.store_event)
-
-    consumer = Request(
-        request_id="req-finished-partial-tail-load",
-        prompt_token_ids=producer.prompt_token_ids,
-        sampling_params=producer.sampling_params,
-        pooling_params=None,
-        mm_features=None,
-        block_hasher=producer._block_hasher,
-    )
-    hit_tokens, is_async = sched.get_num_new_matched_tokens(
-        consumer, num_computed_tokens=0
-    )
-    assert hit_tokens == total_cached_tokens
-    assert is_async is True
-
-
-def test_finished_eager_store_does_not_duplicate_completed_partial_tail() -> None:
-    """Decode can fill the boundary block; the scan then already covers it."""
-    hash_block_size = BLOCK_SIZE
-    mamba_block_size = BLOCK_SIZE
-    attention_block_size = 4 * BLOCK_SIZE
-    dcp_world_size = 2
-    scheduler_block_size = attention_block_size * dcp_world_size
-    prompt_tokens = 5 * hash_block_size
-    fix = _make_hybrid_attention_mamba_scheduler(
-        num_cpu_blocks=32,
-        num_gpu_blocks=32,
-        attention_block_size=attention_block_size,
-        block_size=mamba_block_size,
-        scheduler_block_size=scheduler_block_size,
-        hash_block_size=hash_block_size,
-        dcp_world_size=dcp_world_size,
-    )
-    sched = fix.scheduler
-    gpu_pool = fix.gpu_block_pool
-    assert prompt_tokens % sched.fa_block_size != 0
-
-    producer = _make_cp_request(num_blocks=5, virtual_block_size=hash_block_size)
-    attention_blocks = gpu_pool.get_new_blocks(1)
-    gpu_pool.cache_partial_block(
-        request=producer,
-        block=attention_blocks[0],
-        num_tokens=prompt_tokens,
-        kv_cache_group_id=0,
-        block_size=scheduler_block_size,
-    )
-    mamba_blocks = gpu_pool.get_new_blocks(5)
-    gpu_pool.cache_full_blocks(
-        request=producer,
-        blocks=mamba_blocks,
-        num_cached_blocks=0,
-        num_full_blocks=5,
-        kv_cache_group_id=1,
-        block_size=mamba_block_size,
-    )
-    producer_blocks = KVCacheBlocks(blocks=(attention_blocks, mamba_blocks))
-    sched.update_state_after_alloc(producer, producer_blocks, num_external_tokens=0)
-
-    # Decode carries the request past the physical attention block boundary, so
-    # the positional scan now considers the same block the partial tail names.
-    producer.num_computed_tokens = sched.fa_block_size
-    sched.request_finished_all_groups(producer, producer_blocks.get_block_ids())
-    finish_meta = sched.build_connector_meta(make_scheduler_output({}))
-
-    stored = finish_meta.store_gpu_blocks
-    assert attention_blocks[0].block_id in stored
-    assert len(stored) == len(set(stored))
-    assert len(finish_meta.store_cpu_blocks) == len(stored)
-
-
-def test_dcp_hybrid_offloads_prompt_tail_of_every_attention_group() -> None:
-    """A fine-grained CPU hit needs the prompt tail of every attention group:
-    here the prompt ends inside a block of both the sharded target group and
-    the replicated draft group."""
-    engine = _make_dcp_hybrid_engine(draft_sliding_window=False)
+@pytest.mark.parametrize("draft_sliding_window", [False, True])
+def test_dcp_hybrid_reuses_only_complete_blocks(draft_sliding_window):
+    engine = _make_dcp_hybrid_engine(draft_sliding_window=draft_sliding_window)
     prompt = list(range(150))
-    # A resend matches up to the last hash boundary below the prompt end.
-    boundary = 148
-    assert boundary % BLOCK_SIZE != 0
+    boundary = 128
 
     assert _run_engine_request(engine, prompt) == 0
     assert engine.reset_prefix_cache(reset_connector=False)
@@ -3493,7 +3220,7 @@ def test_gpu_prefix_hit_refreshes_cpu_mamba_boundary() -> None:
     other = _make_cp_request(num_blocks=2, virtual_block_size=block_size)
 
     def cache_on_cpu(request: Request, group_id: int) -> list[KVCacheBlock]:
-        blocks = cpu_pool.get_new_blocks(2)
+        blocks = cpu_pool.get_new_blocks(2, group_id)
         cpu_pool.cache_full_blocks(
             request=request,
             blocks=blocks,
@@ -3509,14 +3236,14 @@ def test_gpu_prefix_hit_refreshes_cpu_mamba_boundary() -> None:
     cpu_pool.free_blocks([*attention, *mamba])
     cpu_pool.free_blocks(newer)
 
-    lru_before = cpu_pool.free_block_queue.get_all_free_blocks()
+    lru_before = list(cpu_pool.iter_free_blocks())
     assert sched.get_num_new_matched_tokens(req, 2 * block_size) == (0, False)
-    assert cpu_pool.free_block_queue.get_all_free_blocks() == lru_before
+    assert list(cpu_pool.iter_free_blocks()) == lru_before
     sched.update_state_after_alloc(
         req, KVCacheBlocks(blocks=([], [])), num_external_tokens=0
     )
 
-    lru_order = cpu_pool.free_block_queue.get_all_free_blocks()
+    lru_order = list(cpu_pool.iter_free_blocks())
     assert lru_order[-3:] == [mamba[1], attention[1], attention[0]]
     assert lru_order.index(mamba[0]) < lru_order.index(newer[0])
 
@@ -3553,7 +3280,7 @@ def test_eager_store_does_not_scan_mamba_blocks_positionally() -> None:
     attn_blocks = _allocate_cp_gpu_blocks(
         gpu_pool, req, 2, virtual_block_size=block_size, group_id=0
     )
-    gpu_blocks = gpu_pool.get_new_blocks(2)
+    gpu_blocks = gpu_pool.get_new_blocks(2, 1)
     gpu_blocks[1].set_block_hash(make_block_hash_with_group_id(req.block_hashes[1], 1))
     kv_blocks = KVCacheBlocks(blocks=(attn_blocks, gpu_blocks))
     req.num_computed_tokens = 0
@@ -3626,7 +3353,7 @@ def test_boundary_handoff_dropped_for_departing_request(gone_via: str) -> None:
     attn_blocks = _allocate_cp_gpu_blocks(
         gpu_pool, req, 2, virtual_block_size=block_size, group_id=0
     )
-    mamba_blocks = gpu_pool.get_new_blocks(2)
+    mamba_blocks = gpu_pool.get_new_blocks(2, 1)
     mamba_blocks[1].set_block_hash(
         make_block_hash_with_group_id(req.block_hashes[1], 1)
     )
@@ -3682,7 +3409,7 @@ def test_boundary_handoff_keeps_block_meta_index_parallel() -> None:
     attn_blocks = _allocate_cp_gpu_blocks(
         gpu_pool, req, 2, virtual_block_size=block_size, group_id=0
     )
-    mamba_blocks = gpu_pool.get_new_blocks(2)
+    mamba_blocks = gpu_pool.get_new_blocks(2, 1)
     mamba_blocks[1].set_block_hash(
         make_block_hash_with_group_id(req.block_hashes[1], 1)
     )
@@ -3704,7 +3431,12 @@ def test_boundary_handoff_keeps_block_meta_index_parallel() -> None:
         },
     )
 
-    gpu_ids, cpu_ids, req_ids, block_meta = sched.prepare_store_specs(output)
+    transfer, req_ids = sched.prepare_store_specs(output)
+    gpu_ids, cpu_ids, block_meta = (
+        transfer.gpu_block_ids,
+        transfer.cpu_block_ids,
+        transfer.block_meta,
+    )
     assert mamba_blocks[1].block_id in gpu_ids
     assert set(gpu_ids) == {
         *(block.block_id for block in attn_blocks),
@@ -3806,12 +3538,9 @@ def _make_qsa_scheduler(
         kv_cache_config=kv_cache_config,
         cpu_capacity_bytes=_BYTES_PER_BLOCK * 8 * 2,
         scheduler_block_size=BLOCK_SIZE,
-        hash_block_size=BLOCK_SIZE,
         lazy_offload=lazy,
     )
-    gpu_pool = BlockPool(
-        num_gpu_blocks=16, enable_caching=True, hash_block_size=BLOCK_SIZE
-    )
+    gpu_pool = BlockPool(num_gpu_blocks=16, enable_caching=True, block_size=BLOCK_SIZE)
     sched.bind_gpu_block_pool(gpu_pool)
     return sched, gpu_pool
 
@@ -3883,7 +3612,6 @@ def test_cpu_shared_prefix_hit_pins_junction() -> None:
     """A fork sharing a CPU-only prefix past the last Mamba state heals."""
     config = _make_vllm_config()
     config.scheduler_config.async_scheduling = False
-    config.cache_config.prefix_match_unit = 4
     config.cache_config.prefix_cache_retention_interval = 0
     assert config.kv_transfer_config is not None
     config.kv_transfer_config.kv_connector_extra_config = {"num_cpu_blocks": 64}
@@ -3904,15 +3632,17 @@ def test_cpu_shared_prefix_hit_pins_junction() -> None:
             block_stride=mamba.page_size_bytes,
         )
     )
-    kv_config.cache_hit_alignment_tokens = 4
     kv_config.prefix_cache_retention_interval = 0
     engine = create_scheduler(
-        config, num_blocks=64, kv_cache_config=kv_config, hash_block_size=4
+        config,
+        num_blocks=64,
+        kv_cache_config=kv_config,
+        scheduler_block_size=BLOCK_SIZE,
     )
     assert isinstance(engine.connector, SimpleCPUOffloadConnector)
     sched = engine.connector.scheduler_manager
     assert isinstance(sched, SimpleCPUOffloadScheduler)
-    hasher = get_request_block_hasher(4, sha256)
+    hasher = get_request_block_hasher(BLOCK_SIZE, sha256)
 
     def make(name: str, tokens: list[int]) -> Request:
         return Request(

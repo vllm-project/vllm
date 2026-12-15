@@ -99,7 +99,12 @@ def _spec(
 
 def _config(*groups: KVCacheGroup) -> KVCacheConfig:
     return KVCacheConfig(
-        num_blocks=NUM_BLOCKS, kv_cache_tensors=[], kv_cache_groups=list(groups)
+        num_blocks=NUM_BLOCKS,
+        hisparse_host_num_blocks=(
+            NUM_BLOCKS if any(g.host_resident for g in groups) else None
+        ),
+        kv_cache_tensors=[],
+        kv_cache_groups=list(groups),
     )
 
 

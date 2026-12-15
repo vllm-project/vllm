@@ -381,7 +381,8 @@ class ConvComponentSpec(MultiComponentSpec):
             for name, size in self.parts
         }
 
-    def get_num_kernel_states(self, kernel_block_size: int) -> int:
+    @property
+    def num_states(self) -> int:
         return 1 if self.dim_first else self.state_len
 
     @property

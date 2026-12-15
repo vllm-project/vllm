@@ -356,8 +356,8 @@ class KVChecksumScheduler:
                 req_id: pending
                 for req_id, pending in self._recvs.items()
                 if all(
-                    invalid_block_ids.isdisjoint(block_ids)
-                    for _, block_ids in pending.blocks.groups.values()
+                    invalid_block_ids.isdisjoint((gid, bid) for bid in block_ids)
+                    for gid, (_, block_ids) in pending.blocks.groups.items()
                 )
             }
         for req_id in kv_connector_output.finished_recving or ():

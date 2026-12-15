@@ -102,7 +102,7 @@ def test_sync_recompute_evicts_and_preempts_running_requests(
 
     # get the allocated block IDs before invalid blocks are reported
     req_block_ids = scheduler_output.scheduled_new_reqs[0].block_ids[0]
-    invalid_block_ids = {req_block_ids[invalid_block_idx]}
+    invalid_block_ids = {(0, req_block_ids[invalid_block_idx])}
 
     outputs = recompute_scheduler.update_from_output(
         scheduler_output,
@@ -192,7 +192,7 @@ def test_sync_fail_invalid_blocks_evicted(fail_scheduler: Scheduler):
     # get allocated block IDs
     req_block_ids = scheduler_output.scheduled_new_reqs[0].block_ids[0]
     invalid_block_id = req_block_ids[invalid_block_idx]
-    invalid_block_ids = {invalid_block_id}
+    invalid_block_ids = {(0, invalid_block_id)}
 
     # verify the block is in the block pool before we report it as invalid
     block = fail_scheduler.kv_cache_manager.block_pool.blocks[invalid_block_id]
@@ -313,7 +313,7 @@ def test_async_recompute_blocks_not_cached_when_invalid(
         request.request_id
     )
     invalid_block_id = req_block_ids[invalid_block_idx]
-    invalid_block_ids = {invalid_block_id}
+    invalid_block_ids = {(0, invalid_block_id)}
 
     # get the block object to verify it's not cached yet and stays uncached
     block = recompute_scheduler.kv_cache_manager.block_pool.blocks[invalid_block_id]

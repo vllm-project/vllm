@@ -347,6 +347,7 @@ def _kv_cache_config() -> KVCacheConfig:
         block_size=16, num_kv_heads=2, head_size=8, dtype=torch.float16
     )
     return KVCacheConfig(
+        block_size=16,
         num_blocks=8,
         kv_cache_tensors=[
             KVCacheTensor(
@@ -369,6 +370,7 @@ def _hybrid_kv_cache_config() -> KVCacheConfig:
         enable_prefix_caching=True,
     )
     return KVCacheConfig(
+        block_size=16,
         num_blocks=8,
         kv_cache_tensors=[],
         kv_cache_groups=[
@@ -378,9 +380,7 @@ def _hybrid_kv_cache_config() -> KVCacheConfig:
     )
 
 
-def _vllm_config(
-    extra: dict, prefix_match_unit: int | None = None, **parallel_overrides
-) -> SimpleNamespace:
+def _vllm_config(extra: dict, **parallel_overrides) -> SimpleNamespace:
     parallel = {
         "tensor_parallel_size": 1,
         "pipeline_parallel_size": 1,
@@ -397,7 +397,6 @@ def _vllm_config(
         cache_config=SimpleNamespace(
             block_size=16,
             enable_prefix_caching=True,
-            prefix_match_unit=prefix_match_unit,
         ),
         model_config=SimpleNamespace(
             model="test-model",

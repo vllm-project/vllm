@@ -308,7 +308,7 @@ class NixlBaseConnector(KVConnectorBase_V1, SupportsHMA):
         # workers needs those reports, so pass them through.
         return self.connector_worker.get_transfer_results()
 
-    def get_block_ids_with_load_errors(self) -> set[int]:
+    def get_block_ids_with_load_errors(self) -> set[tuple[int, int]]:
         """Get block IDs that failed to load via NIXL."""
         assert self.connector_worker is not None
         return self.connector_worker.get_block_ids_with_load_errors()

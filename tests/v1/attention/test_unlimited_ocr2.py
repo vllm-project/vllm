@@ -314,7 +314,7 @@ def test_rswa_keeps_input_and_bounds_1000_output_tokens(block_size):
     prefix_blocks = (prefix + block_size - 1) // block_size
     bound = prefix_blocks + window // block_size + 1
     pool = BlockPool(
-        num_gpu_blocks=bound + 2, enable_caching=False, hash_block_size=block_size
+        num_gpu_blocks=bound + 2, enable_caching=False, block_size=block_size
     )
     layer = RSWAManager.layer_config(
         AttentionSpec(

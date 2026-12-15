@@ -69,14 +69,13 @@ def _builder(
     num_prefill_checkpoint_blocks: int = 1,
     enable_prefix_caching: bool = True,
     block_size: int = BLOCK_SIZE,
-    prefix_match_unit: int | None = None,
+    checkpoint_grid: int | None = None,
     num_spec: int = 0,
 ) -> KimiK3ROCmKDAMetadataBuilder:
     vllm_config = create_vllm_config(
         model_name="Qwen/Qwen3.5-0.8B", block_size=block_size
     )
     vllm_config.cache_config.enable_prefix_caching = enable_prefix_caching
-    vllm_config.cache_config.prefix_match_unit = prefix_match_unit
     if num_spec:
         vllm_config.speculative_config = _StubSpeculativeConfig(num_spec)
     register_mamba_layers(
@@ -94,10 +93,7 @@ def _builder(
         vllm_config=vllm_config,
         device=torch.device("cuda"),
     )
-    vllm_config.cache_config.hash_block_size = prefix_match_unit or block_size
-    vllm_config.cache_config.cache_hit_alignment_tokens = (
-        prefix_match_unit or block_size
-    )
+    vllm_config.cache_config.mamba_block_size = checkpoint_grid or block_size
     return builder
 
 
@@ -375,8 +371,8 @@ def test_checkpoint_metadata_indexes_prefill_rows_after_decodes() -> None:
 
 
 def test_conv_checkpoint_addresses_row_past_int32_limit() -> None:
-    # state_stride_0 is the whole mamba page, padded up to the attention page,
-    # so row * stride passes 2**31 a few thousand blocks into a large cache and
+    # state_stride_0 spans the entire Mamba page. In a large cache,
+    # row * stride can exceed 2**31 after a few thousand blocks and
     # an int32 wrap stores outside the tensor. The margin on the plain prefill
     # path is 1.6x, which is luck: a bigger cache, a higher utilization or the
     # wider row speculative decoding allocates all close it.
@@ -419,13 +415,13 @@ def test_conv_checkpoint_reads_row_strided_projection() -> None:
     torch.testing.assert_close(conv_state[4], x[192 - STATE_LEN : 192].transpose(0, 1))
 
 
-def test_finer_prefix_match_unit_moves_checkpoint_to_hash_grid() -> None:
-    # Scheduler-selected checkpoints on a finer prefix_match_unit grid flow
+def test_checkpoint_metadata_preserves_scheduler_offset() -> None:
+    # Scheduler-selected checkpoints on a finer checkpoint_grid grid flow
     # straight through into metadata offsets and detached block slots.
     md = _build(
         BatchSpec(seq_lens=[700], query_lens=[700]),
         block_size=256,
-        prefix_match_unit=128,
+        checkpoint_grid=128,
         checkpoints={0: (640, 1)},
     )
 
@@ -441,7 +437,7 @@ def test_checkpoint_metadata_skips_unaligned_offset() -> None:
     md = _build(
         BatchSpec(seq_lens=[700], query_lens=[700]),
         block_size=192,
-        prefix_match_unit=96,
+        checkpoint_grid=96,
     )
 
     assert md.checkpoint is None

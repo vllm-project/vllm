@@ -58,7 +58,7 @@ class KVCacheConfigBuilder(ABC):
         kv_cache_groups: list["KVCacheGroup"],
         num_blocks: int,
     ) -> "KVCacheConfig":
-        """Materialize the groups for exactly `num_blocks` blocks.
+        """Materialize the groups for exactly `num_blocks` slabs.
 
         Each device backing's size is `bytes_per_block * num_blocks`. All
         device tensors share one backing allocation unless the builder
@@ -73,7 +73,7 @@ class KVCacheConfigBuilder(ABC):
         vllm_config: "VllmConfig",
         kv_cache_groups: list["KVCacheGroup"],
     ) -> int | None:
-        """Return the device bytes one block ID consumes, or `None`.
+        """Return the device bytes one slab consumes, or `None`.
 
         Private and transitional; expected to go away with worker-driven
         allocation (RFC #42449). With `None` (the default), Core derives the

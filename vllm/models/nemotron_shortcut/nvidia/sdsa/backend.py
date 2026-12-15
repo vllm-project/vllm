@@ -94,11 +94,7 @@ def _compact_nvfp4(kv, scales, *args, **kwargs) -> None:
     compact_nvfp4_kv_cache(kv, scales, *args, **kwargs)
 
 
-# Block-outer only: a block row packs every SDSA layer's core and indexer
-# pages with the GDP states, so no page is padded to a GDP state
-# (`packed_sdsa_block_size`). The SDSA kernels address 64-key pages through
-# block tables with any page stride, and the caches are written at slots of
-# those pages (`SelfAddressed`), so vLLM splits a packed block into them.
+# SDSA addresses 64-key kernel pages at the planned block stride.
 SDSA_KV_CACHE_LAYOUTS = (KVCacheLayout.BLHNC,)
 
 

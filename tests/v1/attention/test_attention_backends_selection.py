@@ -44,7 +44,6 @@ def test_replayssm_does_not_reserve_speculative_state_blocks(
     vllm_config = SimpleNamespace(
         cache_config=SimpleNamespace(
             mamba_block_size=1,
-            mamba_page_size_padded=None,
             enable_prefix_caching=False,
             use_replayssm=use_replayssm,
         ),
@@ -67,7 +66,7 @@ def test_replayssm_does_not_reserve_speculative_state_blocks(
 def test_mamba2_config_state_shape_includes_speculative_tokens(
     model_cls, mamba_ssm_cache_dtype
 ):
-    """The config-time shape sizes the padded Mamba page, so it must match
+    """The config-time shape sizes the Mamba page, so it must match
     MambaMixer2.get_state_shape, whose conv state grows with spec tokens and
     which adds a scale page for 8-bit SSM state."""
     hf_config = SimpleNamespace(

@@ -294,7 +294,7 @@ def test_bulk_load_preserves_group_order_failures_and_new_buffers(
         result = worker.runtime.wait(job)
         assert calls[-1] == expected
         assert result.plans is supplied if batched else result.plans == tuple(plans)
-        assert result.failed_block_ids == {4}
+        assert result.failed_block_ids == {(0, 4)}
         assert result.completed_keys == {"group0", "group1"}
         assert result.completed_bytes == 112
     assert len(calls) == 2

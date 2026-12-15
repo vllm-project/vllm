@@ -98,4 +98,4 @@ def test_clear_contaminated_blocks_evicts_in_flight_range():
     sentinel._clear_contaminated_blocks()
 
     kv_cache_manager.get_block_ids.assert_called_once_with("req1")
-    kv_cache_manager.evict_blocks.assert_called_once_with({3, 5})
+    kv_cache_manager.evict_blocks.assert_called_once_with({(0, 3), (1, 5)})

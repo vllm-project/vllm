@@ -111,7 +111,7 @@ def _run_prepare(
         draft_kv_cache_group_id=0,
         draft_kv_cache_group_ids=[0],
         _layer_group_idx=None,
-        attn_groups=[attn_groups or [SimpleNamespace(kernel_block_stride=0)]],
+        attn_groups=[attn_groups or [SimpleNamespace(rows_per_block=None)]],
         block_tables=SimpleNamespace(
             slot_mappings=query_slot_mapping.unsqueeze(0),
             input_block_tables=[block_table],
@@ -227,7 +227,7 @@ def test_prepare_dflash_inputs_excludes_rejected_context_suffix_with_dcp():
 
 def test_prepare_dflash_inputs_slots_step_by_block_stride():
     # Blocks of 4 tokens that start 5 kernel blocks of 2 tokens apart.
-    group = SimpleNamespace(kernel_block_stride=5, kernel_block_size=2)
+    group = SimpleNamespace(rows_per_block=10)
     out = _run_prepare(
         target_positions=[10, 11, 12, 13],
         block_table_values=[0, 0, 7, 8, 9, 10, 11, 12],

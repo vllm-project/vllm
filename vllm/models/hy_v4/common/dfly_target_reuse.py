@@ -10,7 +10,6 @@ from vllm.config import VllmConfig, get_layers_from_vllm_config
 from vllm.model_executor.layers.attention.mla_attention import MLAAttention
 from vllm.model_executor.models.utils import PPMissingLayer
 from vllm.v1.kv_cache_interface import KVCacheConfig, MLAAttentionSpec
-from vllm.v1.worker.utils import customize_attention_spec
 
 from .dfly_inputs import build_dfly_reuse_indices
 
@@ -101,9 +100,7 @@ class HYV4DFlyTargetReuse:
                 spec = attn.mla_attn.get_kv_cache_config(vllm_config).spec
                 if not isinstance(spec, MLAAttentionSpec):
                     raise ValueError("DFly requires MLA KV cache specs")
-                customized_spec = customize_attention_spec(
-                    attn.mla_attn.get_attn_backend(), spec, attn.mla_attn.layer_name
-                )
+                customized_spec = attn.mla_attn.get_attn_backend().customize_spec(spec)
                 if not isinstance(customized_spec, MLAAttentionSpec):
                     raise ValueError("DFly backend must preserve the MLA KV cache spec")
                 storage_specs.append(

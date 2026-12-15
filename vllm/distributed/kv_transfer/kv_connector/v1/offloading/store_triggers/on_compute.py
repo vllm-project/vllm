@@ -85,8 +85,6 @@ class OnComputeStoreHandler(StoreTriggerHandler):
         # Skip prefix-hit chunks for block-level policy; for
         # request-level, the next stored chunk stays at 0 so all
         # chunks (including hits) are offloaded.
-        # Round down: after a partial-tail hit the last chunk is only
-        # checkpointed up to the hit, so it must still be offered.
         if req_status.offloading_context.policy != OffloadPolicy.CHUNK_LEVEL:
             return
         self._next_stored_chunk_idxs[req_status.req.request_id] = [

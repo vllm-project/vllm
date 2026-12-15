@@ -55,3 +55,28 @@ def test_hugepage_buffer_fails_closed_when_pool_is_short(free_hugepages, page):
         pytest.skip(f"no {page >> 20} MiB hugepage pool")
     with pytest.raises(RuntimeError, match="Cannot map"):
         alloc_host_buffer((free + 1) * page, page)
+
+
+def test_disk_slots_round_trip_without_crossing_slab_boundaries(tmp_path):
+    from types import SimpleNamespace
+
+    from vllm.v1.simple_kv_offload.sizing import DiskLayout
+
+    groups = [
+        SimpleNamespace(blocks_per_slab=2, page_size_bytes=4097),
+        SimpleNamespace(blocks_per_slab=1, page_size_bytes=12288),
+    ]
+    layout = DiskLayout(groups, use_page_cache=False)
+    assert layout.slab_bytes == 16384
+    left = layout.file_range(3, 0)
+    right = layout.file_range(2, 1)
+    assert left == (24576, 8192)
+    assert right == (32768, 12288)
+    with (tmp_path / "slots").open("w+b") as disk:
+        disk.write(b"~" * (3 * layout.slab_bytes))
+        disk.seek(right[0])
+        disk.write(b"B" * right[1])
+        disk.seek(left[0])
+        disk.write(b"A" * left[1])
+        disk.seek(0)
+        assert disk.read() == b"~" * 24576 + b"A" * 8192 + b"B" * 12288 + b"~" * 4096

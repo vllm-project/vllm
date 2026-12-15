@@ -24,7 +24,10 @@ from vllm.model_executor.layers.mamba.mamba_utils import (
 from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import round_up
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
-from vllm.v1.core.kv_cache_planning import get_kv_cache_config_from_groups
+from vllm.v1.core.kv_cache_planning import (
+    can_share_block_table,
+    get_kv_cache_config_from_groups,
+)
 from vllm.v1.core.sched.output import CachedRequestData, SchedulerOutput
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 from vllm.v1.kv_cache_interface import (
@@ -594,7 +597,9 @@ def test_replayssm_rejects_incompatible_ring_geometry_before_materialization():
         )
         for mixer in mixers
     ]
-    assert MambaManager.can_share_block_table(specs)
+    assert can_share_block_table(
+        {str(i): MambaManager.layer_config(spec) for i, spec in enumerate(specs)}
+    )
     for mixer in mixers:
         mixer.bind_kv_cache(torch.zeros((3, 1, 1, 128), dtype=torch.int8))
         mixer.A = -torch.ones(1)
@@ -675,7 +680,7 @@ def test_replayssm_precopy_moves_packed_state_and_trackers(
         ),
         block_stride_alignment=16,
     )
-    # Hybrid models pad the Mamba page to the attention page, a multiple of 16.
+    # Exercise a 16-byte-aligned stride with trailing padding.
     spec = replace(spec, page_size_padded=round_up(spec.page_size_bytes, 16) + 128)
     config = SimpleNamespace(
         cache_config=CacheConfig(),
@@ -793,9 +798,10 @@ def test_mamba_groups_support_different_state_specs():
         dtypes=(torch.float16, torch.float32),
         mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
     )
+    conv_shape = (8, 12) if is_conv_state_dim_first() else (12, 8)
     short_conv_spec = MambaSpec(
         block_size=16,
-        shapes=((12, 8),),
+        shapes=(conv_shape,),
         dtypes=(torch.float16,),
         mamba_type=MambaAttentionBackendEnum.SHORT_CONV,
     )
@@ -840,7 +846,7 @@ def test_mamba_groups_support_different_state_specs():
         )
         forward_context[layer_name] = attention
     ple_attention = MagicMock(use_flashinfer_replayssm=False)
-    ple_attention.kv_cache = (torch.empty(8, 12, 8, dtype=torch.float16),)
+    ple_attention.kv_cache = (torch.empty(8, *conv_shape, dtype=torch.float16),)
     forward_context["ple.0"] = ple_attention
     assert gdn_spec_layer_names == kv_cache_config.kv_cache_groups[0].layer_names
 
@@ -868,9 +874,10 @@ def test_mamba_groups_support_mixed_specs_in_uniform_group():
         dtypes=(torch.float16, torch.float32),
         mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
     )
+    conv_shape = (8, 12) if is_conv_state_dim_first() else (12, 8)
     short_conv_spec = MambaSpec(
         block_size=16,
-        shapes=((12, 8),),
+        shapes=(conv_shape,),
         dtypes=(torch.float16,),
         mamba_type=MambaAttentionBackendEnum.SHORT_CONV,
     )
@@ -926,7 +933,7 @@ def test_mamba_groups_support_mixed_specs_in_uniform_group():
         ),
         "ple.0": MagicMock(
             use_flashinfer_replayssm=False,
-            kv_cache=(torch.empty(8, 12, 8, dtype=torch.float16),),
+            kv_cache=(torch.empty(8, *conv_shape, dtype=torch.float16),),
         ),
     }
     ctx = _make_gpu_ctx(cfg, kv_cache_config, torch.device("cpu"), forward_context)

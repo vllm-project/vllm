@@ -969,22 +969,13 @@ def test_mamba_prefix_cache_mrv2_async_flashinfer(monkeypatch: pytest.MonkeyPatc
     ],
 )
 @create_new_process_for_each_test()
-def test_mamba_mid_block_resume_exports_into_resumed_block(
+def test_mamba_resume_exports_checkpoint(
     monkeypatch: pytest.MonkeyPatch,
     model: str,
     backend: str,
     enforce_eager: bool,
 ):
-    """A partial hit resuming mid-block whose prompt ends in the next block
-    prefills in one step, exporting the checkpoint into a detached block.
-
-    With B = 576 and hits every 64 tokens: a 776-token prompt caches its state
-    at 768 (block 1); a 1252-token prompt sharing it resumes at 768 and runs to
-    1252 at once, exporting its checkpoint (1216) into a detached block without
-    aliasing block 1. That detached block must hold the state a fresh
-    1216-token prefill ends with, block 2 the one a fresh 1252-token prefill
-    ends with, and the next turn must hit at 1216.
-    """
+    """Compare the resumed checkpoint and final state with fresh prefills."""
     monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
     envs.disable_envs_cache()
 
@@ -994,7 +985,7 @@ def test_mamba_mid_block_resume_exports_into_resumed_block(
     )
 
     B = BLOCK_SIZE
-    produced, resumed_at, checkpoint, prompt = B + 200, B + 192, 2 * B + 64, 2 * B + 100
+    produced, resumed_at, checkpoint, prompt = B + 200, B, 2 * B, 2 * B + 100
     # Distinct tokens make a shifted conv window visible.
     tokens = [(i * 7919) % 30000 + 1 for i in range(prompt + 64)]
     steps: list[tuple[int, int]] = []
@@ -1070,12 +1061,9 @@ def test_mamba_mid_block_resume_exports_into_resumed_block(
         skip_tokenizer_init=True,
         enable_prefix_caching=True,
         block_size=B,
-        prefix_match_unit=64,
         additional_config={"gdn_prefill_backend": backend},
         max_num_batched_tokens=3072,
         max_model_len=B * 4,
-        # Layer 3 is full attention: a single (GDN-only) KV cache group only
-        # hits on whole blocks, so prefix_match_unit needs a second group.
         hf_overrides={"num_hidden_layers": 4},
         seed=42,
     )
@@ -1106,8 +1094,9 @@ def test_mamba_mid_block_resume_exports_into_resumed_block(
         references = {}
         for num_tokens in (checkpoint, prompt):
             assert scheduler.reset_prefix_cache()
-            prefill(num_tokens, snapshot_cols=(2,))
-            references[num_tokens] = captured.pop("snapshot")[2]
+            col = (num_tokens - 1) // B
+            prefill(num_tokens, snapshot_cols=(col,))
+            references[num_tokens] = captured.pop("snapshot")[col]
 
         state_len = (
             engine.llm_engine.model_config.hf_text_config.linear_conv_kernel_dim - 1

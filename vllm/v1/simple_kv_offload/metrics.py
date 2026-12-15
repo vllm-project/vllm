@@ -203,9 +203,9 @@ class SimpleCPUOffloadPromMetrics(KVConnectorPromMetrics):
         self._gauge_used_blocks = self._gauge_cls(
             name="vllm:simple_kv_offload_used_blocks",
             documentation=(
-                "Offload-pool blocks currently pinned by in-flight "
+                "Offload-pool slabs currently pinned by in-flight "
                 "transfers or cache hits (capacity minus free). Evictable "
-                "cached blocks are not counted; capacity_blocks is on "
+                "cached slabs are not counted; capacity_blocks is on "
                 "vllm:simple_kv_offload_info."
             ),
             labelnames=self._labelnames,
@@ -228,7 +228,7 @@ class SimpleCPUOffloadPromMetrics(KVConnectorPromMetrics):
                 "SimpleCPUOffloadConnector deployment facts. Value is "
                 "always 1. backend is cpu or disk; page_cache and "
                 "lazy_offload are true/false; capacity_blocks is the "
-                "offload pool size."
+                "offload pool size in slabs."
             ),
             labelnames=self._labelnames + INFO_LABELS,
             multiprocess_mode="mostrecent",

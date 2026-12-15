@@ -497,10 +497,13 @@ def test_k3_dspark_mla_kv_cache_spec_groups_with_target_mla():
     """The draft's MLA layers must share a KV cache group with the target's."""
     from vllm.model_executor.layers.attention.mla_attention import MLAAttention
     from vllm.models.kimi_k3.nvidia.mla import MultiHeadLatentAttention
-    from vllm.v1.core.kv_cache_planning import _get_kv_cache_groups_uniform_page_size
+    from vllm.v1.core.kv_cache_planning import get_kv_cache_groups
 
     vllm_config = SimpleNamespace(
-        model_config=None, cache_config=SimpleNamespace(block_size=64)
+        model_config=None,
+        cache_config=SimpleNamespace(block_size=64),
+        scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=False),
+        attention_config=SimpleNamespace(hisparse_config=None),
     )
     target_attn = SimpleNamespace(
         topk_buffer_width=None,
@@ -518,6 +521,6 @@ def test_k3_dspark_mla_kv_cache_spec_groups_with_target_mla():
     layer_configs = {f"model.layers.{i}.attn": target_config for i in range(24)}
     layer_configs |= {f"draft.layers.{i}.attn": draft_config for i in range(5)}
 
-    groups = _get_kv_cache_groups_uniform_page_size(layer_configs)
+    groups = get_kv_cache_groups(vllm_config, layer_configs)
     assert len(groups) == 1
     assert len(groups[0].layer_names) == 29

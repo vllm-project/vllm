@@ -154,12 +154,15 @@ class LocalCPUEndpoint(CPUEndpoint):
         prefault_shard: tuple[int, int] | None = None,
         pin_pace: float = 2.0,
         runtime: DeviceRuntime | None = None,
+        slots_per_slab: tuple[int, ...] = (),
+        slab_bytes: int = 0,
     ):
         """defer_host_setup leaves pre-faulting and pinning mmap_region to
         start(); prefault_shard is then the share this worker pre-faults first,
         and pin_pace paces its pinning (see pin_mmap_region)."""
         self._mmap_region = mmap_region
         self._blocks_per_chunk = blocks_per_chunk
+        self.slots_per_slab = slots_per_slab
         self._layer_refs = kv_caches.group_data_refs
         self._pin_memory = PIN_MEMORY
         self._canonical_layout = canonical_layout
@@ -196,15 +199,30 @@ class LocalCPUEndpoint(CPUEndpoint):
                 if canonical_layout
                 else None
             )
-            logger.info("Allocating %d CPU tensors...", len(kv_caches.tensors))
-            for t_idx, kv_cache_tensor in enumerate(kv_caches.tensors):
-                device_page_size_bytes = kv_cache_tensor.page_size_bytes
-                cpu_page_size_bytes = device_page_size_bytes * blocks_per_chunk
+            # Overlaid tensors share one CPU row sized for the largest page.
+            # Packed groups address slots within a single slab row.
+            if slots_per_slab:
+                assert slab_bytes and not canonical_layout
+                sizes = {0: slab_bytes}
+                addresses = [0]
+            else:
+                addresses = [t.tensor.data_ptr() for t in kv_caches.tensors]
+                sizes = {}
+                for i, tensor in enumerate(kv_caches.tensors):
+                    size = (
+                        canonical_bytes_per_block[i]
+                        if canonical_bytes_per_block is not None
+                        else tensor.page_size_bytes
+                    )
+                    address = addresses[i]
+                    sizes[address] = max(sizes.get(address, 0), size * blocks_per_chunk)
 
-                if canonical_bytes_per_block is not None:
+            tensors = {}
+            for address, cpu_page_size_bytes in sizes.items():
+                if canonical_layout:
                     assert mmap_region is not None
                     cpu_tensor = mmap_region.create_next_canonical_view(
-                        canonical_bytes_per_block[t_idx] * blocks_per_chunk
+                        cpu_page_size_bytes
                     )
                 elif mmap_region is not None:
                     cpu_tensor = mmap_region.create_next_worker_view(
@@ -226,7 +244,8 @@ class LocalCPUEndpoint(CPUEndpoint):
                         time.monotonic() - t0,
                     )
 
-                self._cpu_tensors.append(cpu_tensor)
+                tensors[address] = cpu_tensor
+            self._cpu_tensors = [tensors[addr] for addr in addresses]
             self._cpu_rows = [TensorRows.of(t) for t in self._cpu_tensors]
             self._page_sizes = [
                 r.page_size_bytes for refs in kv_caches.group_data_refs for r in refs

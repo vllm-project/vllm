@@ -56,6 +56,7 @@ def _make_kv_cache_config(num_blocks: int = 16) -> KVCacheConfig:
         )
     ]
     kv_cache_config = KVCacheConfig(
+        block_size=BLOCK_SIZE,
         num_blocks=num_blocks,
         kv_cache_tensors=tensors,
         kv_cache_groups=groups,
@@ -194,6 +195,7 @@ def _make_ring_kv_cache_config(num_blocks: int = 16) -> KVCacheConfig:
         block_size=6, num_kv_heads=1, head_size=32, head_size_v=0, dtype=DTYPE
     )
     kv_cache_config = KVCacheConfig(
+        block_size=BLOCK_SIZE,
         num_blocks=num_blocks,
         kv_cache_tensors=[
             KVCacheTensor(

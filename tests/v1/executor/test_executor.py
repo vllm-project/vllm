@@ -236,7 +236,9 @@ def _make_failed_step_executor(enable_ft: bool) -> MultiprocExecutor:
                 (
                     1,
                     WorkerProc.ResponseStatus.FAILURE_WITH_KV_OUTPUT,
-                    KVConnectorOutput(finished_recving={"req1"}, invalid_block_ids={7}),
+                    KVConnectorOutput(
+                        finished_recving={"req1"}, invalid_block_ids={(0, 7)}
+                    ),
                 )
             ]
         ),
@@ -283,7 +285,7 @@ def test_collective_rpc_worker_failure_merges_kv_output(enable_ft):
         kv = aggregated.kv_connector_output
         assert kv is not None
         assert kv.finished_recving == {"req1"}
-        assert kv.invalid_block_ids == {7}
+        assert kv.invalid_block_ids == {(0, 7)}
     else:
         assert aggregator._salvaged_outputs == []
 

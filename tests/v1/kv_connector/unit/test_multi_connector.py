@@ -241,26 +241,6 @@ def _lookahead_connector_config(supported: bool) -> dict[str, Any]:
     }
 
 
-def test_register_finished_partial_tail_notifies_every_connector():
-    connector = object.__new__(MultiConnector)
-    first = MagicMock(spec_set=KVConnectorBase_V1)
-    second = MagicMock(spec_set=KVConnectorBase_V1)
-    first.register_finished_partial_tail.return_value = True
-    second.register_finished_partial_tail.return_value = False
-    connector._connectors = [first, second]
-    request = MagicMock()
-    block_ids = ([1], [2])
-    offloads = [(1, 2, 12)]
-
-    assert connector.register_finished_partial_tail(request, block_ids, offloads)
-    first.register_finished_partial_tail.assert_called_once_with(
-        request, block_ids, offloads
-    )
-    second.register_finished_partial_tail.assert_called_once_with(
-        request, block_ids, offloads
-    )
-
-
 @pytest.fixture
 def mc() -> MultiConnector:
     """MultiConnector using two mocked connectors."""
@@ -403,7 +383,7 @@ class RangeTransport(KVConnectorBase_V1, SupportsHMA):
         return self.completions
 
     def get_block_ids_with_load_errors(self):
-        return set(self.options.get("load_errors", []))
+        return {(0, bid) for bid in self.options.get("load_errors", [])}
 
     def build_connector_meta(self, scheduler_output):
         return KVConnectorMetadata()
@@ -430,7 +410,7 @@ KVConnectorFactory.register_connector("RangeTransport", __name__, "RangeTranspor
 @dataclass
 class FailedLoadMetadata(KVConnectorMetadata):
     request_ids: set[str]
-    invalid_block_ids: set[int]
+    invalid_block_ids: set[tuple[int, int]]
 
 
 class FailingLoadTransport(RangeTransport):
@@ -441,8 +421,8 @@ class FailingLoadTransport(RangeTransport):
         self.pending_loads = set()
         self.failed_loads = set()
         self.completed_loads = set()
-        self.pending_invalid_blocks: set[int] = set()
-        self.invalid_blocks: set[int] = set()
+        self.pending_invalid_blocks: set[tuple[int, int]] = set()
+        self.invalid_blocks: set[tuple[int, int]] = set()
 
     def get_num_new_matched_tokens(self, request, num_computed_tokens):
         if request.skip_reading_external_kv:
@@ -464,7 +444,7 @@ class FailingLoadTransport(RangeTransport):
                 (block_ids,) = blocks.get_block_ids()
                 block_size = self._kv_cache_config.kv_cache_groups[0].block_size
                 self.pending_invalid_blocks.add(
-                    block_ids[load_range.start_token // block_size]
+                    (0, block_ids[load_range.start_token // block_size])
                 )
 
     def build_connector_meta(self, scheduler_output):
@@ -535,7 +515,9 @@ def _range_cache(kind="full"):
             full, sliding_window=32, bounded_replay=kind == "bounded"
         )
         groups.append(make_kv_cache_group(["swa"], layer))
-    return KVCacheConfig(num_blocks=1000, kv_cache_tensors=[], kv_cache_groups=groups)
+    return KVCacheConfig(
+        num_blocks=1000, block_size=16, kv_cache_tensors=[], kv_cache_groups=groups
+    )
 
 
 def _range_loads(connector: MultiConnector):
@@ -777,7 +759,7 @@ def test_range_lookup_repolls_all_sources_after_step_changes(change):
 @pytest.mark.cpu_test
 def test_range_load_errors_are_unioned():
     connector = _range_connector([{"load_errors": [1, 2]}, {"load_errors": [2, 3]}])
-    assert connector.get_block_ids_with_load_errors() == {1, 2, 3}
+    assert connector.get_block_ids_with_load_errors() == {(0, 1), (0, 2), (0, 3)}
 
 
 @pytest.mark.parametrize("alignment", [0, -1])
@@ -802,6 +784,7 @@ def test_unknown_range_policy():
 def test_recurrent_load_uses_single_source(multi_layer, range_capable):
     spec = MambaSpec(block_size=16, shapes=((1, 1),), dtypes=(torch.float32,))
     cache = KVCacheConfig(
+        block_size=16,
         num_blocks=0,
         kv_cache_tensors=[],
         kv_cache_groups=[
@@ -819,6 +802,7 @@ def test_recurrent_load_uses_single_source(multi_layer, range_capable):
 @pytest.mark.cpu_test
 def test_range_hybrid_block_alignment():
     cache = _range_cache("swa")
+    cache.block_size = 256
     cache.kv_cache_groups[0] = make_kv_cache_group(
         ["full"],
         AttentionSpec(
@@ -1125,7 +1109,9 @@ def test_failed_load_with_persistent_hit_makes_progress(
         (block_ids,) = scheduler.kv_cache_manager.get_block_ids(request.request_id)
         scheduler.update_from_output(
             output,
-            create_model_runner_output([], invalid_block_ids={block_ids[failed_block]}),
+            create_model_runner_output(
+                [], invalid_block_ids={(0, block_ids[failed_block])}
+            ),
         )
         if failure_policy == "recompute":
             assert request.num_computed_tokens == failed_block * 16

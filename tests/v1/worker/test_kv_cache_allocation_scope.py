@@ -76,6 +76,7 @@ def test_mrv2_kv_pool_only_wraps_backing_allocation(monkeypatch, hisparse) -> No
             hisparse_config=object() if hisparse else None
         ),
         scheduler_config=SimpleNamespace(max_num_seqs=1, max_num_batched_tokens=1),
+        kv_transfer_config=None,
         cache_config=SimpleNamespace(get_resolved_kv_cache_layout=lambda: None),
         model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type="test")),
     )
@@ -83,7 +84,6 @@ def test_mrv2_kv_pool_only_wraps_backing_allocation(monkeypatch, hisparse) -> No
         {},
         SimpleNamespace(kv_cache_groups=[]),
         torch.device("cpu"),
-        [],
         config,
         kv_cache_allocation_context=scope,
         block_tables=SimpleNamespace(),

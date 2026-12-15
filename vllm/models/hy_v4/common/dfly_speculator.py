@@ -253,7 +253,6 @@ class HYV4DFlySpeculator(DraftModelSpeculator):
         block_tables: BlockTables,
         target_input_buffers: InputBuffers,
         target_attn_groups: list[list[AttentionGroup]],
-        kernel_block_sizes: list[int],
     ) -> None:
         super().set_attn(
             model_state,
@@ -261,7 +260,6 @@ class HYV4DFlySpeculator(DraftModelSpeculator):
             block_tables,
             target_input_buffers,
             target_attn_groups,
-            kernel_block_sizes,
         )
         assert self.reuse is not None
         self.reuse.validate_groups(kv_cache_config)

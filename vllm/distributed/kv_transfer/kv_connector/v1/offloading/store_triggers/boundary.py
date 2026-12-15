@@ -124,8 +124,10 @@ def build_aligned_boundary_store_jobs(
                 store_output.store_spec,
                 # A finished source already has its bytes and may be reused
                 # this step. A handoff can be produced by this step's CoW.
-                fenced_block_ids=None if finished_source else [block_id],
-                deferred_fence_block_ids=[block_id] if finished_source else None,
+                fenced_block_ids=None if finished_source else [(group_idx, block_id)],
+                deferred_fence_block_ids=[(group_idx, block_id)]
+                if finished_source
+                else None,
             )
             events_tracker.record_store(
                 req,

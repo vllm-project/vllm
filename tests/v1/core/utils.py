@@ -254,6 +254,7 @@ def create_scheduler(
             )
         )
     kv_cache_config = KVCacheConfig(
+        block_size=block_size,
         num_blocks=num_blocks,  # A large number of blocks to hold all requests
         kv_cache_tensors=[],
         kv_cache_groups=[new_kv_cache_group(["layer"], kv_cache_layer_config)]
@@ -529,6 +530,7 @@ def get_kv_cache_configs(
         replace(
             config,
             kv_cache_layout=None,
+            block_size=0,
             global_kv_cache_groups=(),
             pipeline_stages=(),
         )

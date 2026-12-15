@@ -563,7 +563,9 @@ class HF3FSKVConnector(KVConnectorBase_V1):
         # Core configuration
         self._vllm_config = vllm_config
         self._role = role
-        self._block_size = vllm_config.cache_config.block_size
+        if len(kv_cache_config.kv_cache_groups) != 1:
+            raise ValueError("HF3FS requires a single KV cache block table")
+        self._block_size = kv_cache_config.kv_cache_groups[0].block_size
         self._use_mla = vllm_config.model_config.use_mla
         self._model_config = vllm_config.model_config
 

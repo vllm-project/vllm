@@ -53,19 +53,16 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         self._send_heartbeats(metadata)
 
         for req_id, meta in metadata.reqs_to_recv.items():
-            meta.local_physical_block_ids = self._logical_to_kernel_block_ids(
-                meta.local_block_ids, self._physical_blocks_per_group
-            )
             assert meta.remote is not None
-            # Remote block IDs are kept logical here; expanded in
-            # _read_blocks_for_req using the remote engine's phys ratio.
+            # Remote block IDs of split remote blocks are expanded in
+            # _read_blocks_for_req.
             remote_engine_id = meta.remote.engine_id
             logger.debug(
                 "start_load_kv for request %s from remote engine %s. "
                 "Num local_block_ids: %s. Num remote_block_ids: %s. ",
                 req_id,
                 remote_engine_id,
-                len(meta.local_physical_block_ids),
+                len(meta.local_block_ids),
                 len(meta.remote.block_ids),
             )
             # Full local hits and aborted cleanup only notify P; no recv is awaited.
@@ -134,7 +131,7 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         clock_offset = self._engine_clock_offset.get(remote.engine_id)
         # No read for a full local hit; no deadline (older peer): read as before.
         if (
-            not meta.local_physical_block_ids
+            not meta.local_block_ids
             or remote.blocks_expiry_time is None
             or clock_offset is None
         ):
@@ -232,11 +229,10 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
         dcp_active = self.dcp_size > 1 or remote_info.remote_dcp_size > 1
         different_block_sizes = (
             self.block_size != remote_info.remote_block_size
-            or remote_info.remote_physical_blocks_per_logical
-            != self._physical_blocks_per_logical_kv_block
+            or remote_info.remote_physical_blocks_per_logical != 1
         )
-        local_block_ids = meta.local_physical_block_ids
-        num_groups = len(meta.local_block_ids)
+        local_block_ids = meta.local_block_ids
+        num_groups = len(local_block_ids)
 
         def group_ids(block_ids: BlockIds, rank: int) -> list[list[int]]:
             return [
@@ -255,11 +251,10 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
             logger.error_once(
                 "Declining remote reads from engine %s: remote_num_tokens is "
                 "required when P/D block sizes differ (local block_size=%s, "
-                "remote block_size=%s, local/remote physical_per_logical=%s/%s).",
+                "remote block_size=%s, remote blocks split in %s).",
                 engine_id,
                 self.block_size,
                 remote_info.remote_block_size,
-                self._physical_blocks_per_logical_kv_block,
                 remote_info.remote_physical_blocks_per_logical,
             )
             self._handle_failed_transfer(
@@ -267,8 +262,8 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
             )
             return
 
-        remote_block_ids = self._logical_to_kernel_block_ids(
-            meta.remote.block_ids, self._remote_physical_blocks_per_group[engine_id]
+        remote_block_ids = self._split_block_ids(
+            meta.remote.block_ids, self._remote_group_splits[engine_id]
         )
         meta.remote.block_ids = remote_block_ids
         # The remote cache group each of ours pairs with (`_pair_regions`).
@@ -285,7 +280,6 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
             local_block_ids, remote_block_ids = self._apply_prefix_caching(
                 decode_block_ids=local_block_ids,
                 prefill_block_ids=remote_block_ids,
-                decode_physical_per_logical=self._physical_blocks_per_logical_kv_block,
                 prefill_physical_per_logical=(
                     remote_info.remote_physical_blocks_per_logical
                 ),
@@ -337,7 +331,6 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                 local, remote, covered[group] = self._pair_blocks(
                     engine_id,
                     rank,
-                    group,
                     local,
                     remote_group,
                     remote,
@@ -366,9 +359,6 @@ class NixlPullConnectorWorker(NixlBaseConnectorWorker):
                     local_ids, remote_ids = self._apply_prefix_caching(
                         decode_block_ids=local_ids,
                         prefill_block_ids=remote_ids,
-                        decode_physical_per_logical=(
-                            self._physical_blocks_per_logical_kv_block
-                        ),
                         prefill_physical_per_logical=(
                             remote_info.remote_physical_blocks_per_logical
                         ),

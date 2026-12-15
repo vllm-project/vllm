@@ -16,9 +16,6 @@ from vllm.models.inkling.nvidia import short_conv as nvidia_short_conv
 from vllm.models.inkling.nvidia.ops import qkvr_prep as nvidia_qkvr_prep
 from vllm.models.inkling.nvidia.ops import sconv as nvidia_sconv
 from vllm.platforms import current_platform
-from vllm.v1.core.kv_cache_planning import unify_kv_cache_spec_page_size
-from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
-from vllm.v1.kv_cache_interface import AttentionSpec
 
 _is_rocm = current_platform.is_rocm()
 qkvr_prep = amd_qkvr_prep if _is_rocm else nvidia_qkvr_prep
@@ -275,14 +272,7 @@ def test_fused_sconv_negative_slots_skip_cache_writes():
 )
 @torch.inference_mode()
 def test_short_conv_indexes_planner_enlarged_conv_blocks(monkeypatch):
-    """Index the conv cache with the planner's block size, not the window W.
-
-    The conv owner reports W-token blocks. When an attention page is larger,
-    `unify_kv_cache_spec_page_size` scales the conv block until the pages match,
-    and slot mappings are built with that size. Indexing with W instead lands
-    conv-state reads and writes in the wrong blocks (garbage output) and, with
-    a large cache, past its end (illegal memory access).
-    """
+    """Index the conv cache on a grid larger than the convolution window."""
     kernel_size, kv_heads, head_dim = 4, 4, 128
     owner = sconv_swa_attn.InklingConvState.__new__(sconv_swa_attn.InklingConvState)
     nn.Module.__init__(owner)
@@ -294,18 +284,8 @@ def test_short_conv_indexes_planner_enlarged_conv_blocks(monkeypatch):
     owner.stream_ranges = ((0, head_dim),)
     owner.kv_cache = torch.tensor([])
 
-    attn_config = FullAttentionManager.layer_config(
-        AttentionSpec(
-            block_size=64,
-            num_kv_heads=kv_heads,
-            head_size=head_dim,
-            dtype=torch.bfloat16,
-        )
-    )
-    unified = unify_kv_cache_spec_page_size(
-        {"conv": owner.get_kv_cache_config(None), "attn": attn_config}
-    )
-    block_size = unified["conv"].spec.block_size
+    owner.block_size = 4 * kernel_size
+    block_size = owner.get_kv_cache_config(None).spec.block_size
     assert block_size == 4 * kernel_size
 
     torch.manual_seed(0)

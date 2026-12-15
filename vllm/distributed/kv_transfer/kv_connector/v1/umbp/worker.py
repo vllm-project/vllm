@@ -66,7 +66,7 @@ class UMBPStoreConnectorWorker:
         # Core maps block-level load failures to requests only with one group.
         self._report_failed_requests = report_failed_requests
         self._failed_recving: set[str] = set()
-        self._load_error_block_ids: set[int] = set()
+        self._load_error_block_ids: set[tuple[int, int]] = set()
         self._report_load_completions = False
         self._active_store_event = -1
         self._stats = UMBPStoreConnectorStats()
@@ -404,7 +404,7 @@ class UMBPStoreConnectorWorker:
         except (IndexError, ValueError):
             return None
 
-    def get_block_ids_with_load_errors(self) -> set[int]:
+    def get_block_ids_with_load_errors(self) -> set[tuple[int, int]]:
         failed = self._load_error_block_ids
         self._load_error_block_ids = set()
         return failed

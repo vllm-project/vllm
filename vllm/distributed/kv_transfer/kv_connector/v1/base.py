@@ -542,7 +542,22 @@ class KVConnectorBase_V1(ABC):
             finished_recving=set(finished_recving or ()),
         )
 
-    def get_block_ids_with_load_errors(self) -> set[int]:
+    def _group_load_errors(self, errors) -> set[tuple[int, int]]:
+        """Translate external IDs only when a single group owns them."""
+        if not errors:
+            return set()
+        groups = self._kv_cache_config.prefix_cacheable_group_ids
+        result = set()
+        for error in errors:
+            if isinstance(error, tuple):
+                result.add(error)
+            elif len(groups) == 1:
+                result.add((groups[0], error))
+            else:
+                raise ValueError("Load failures must identify the KV cache group")
+        return result
+
+    def get_block_ids_with_load_errors(self) -> set[tuple[int, int]]:
         """Get the set of block IDs that failed to load.
 
         Returns:
@@ -839,19 +854,6 @@ class KVConnectorBase_V1(ABC):
 
         """
         return False, None
-
-    def register_finished_partial_tail(
-        self,
-        request: "Request",
-        block_ids: tuple[list[int], ...],
-        partial_tail_offloads: list[tuple[int, int, int]],
-    ) -> bool:
-        """Register finish-time partial-tail sources before block cleanup.
-
-        Returns True when the connector accepts responsibility for the sources
-        and the request's blocks must remain alive until `get_finished()`.
-        """
-        return False
 
     def take_events(self) -> Iterable["KVCacheEvent"]:
         """Take the KV cache events from the connector.

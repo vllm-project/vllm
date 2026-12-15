@@ -106,7 +106,7 @@ class PrefixHashConfig:
     # The --prefix-caching-hash-algo name, e.g. "sha256".
     hash_algo: str
     # Tokens per hashed block.
-    hash_block_size: int
+    block_size: int
     # Parent hash of the first block.
     none_hash: bytes
     # Tokens after each block that its hash also covers (as extra keys), so a

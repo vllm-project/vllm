@@ -247,6 +247,7 @@ class HiSparseCoordinator:
             KVCacheBlockCopy(
                 src_block_id=source_block.block_id,
                 dst_block_id=cow_block.block_id,
+                kv_cache_group_id=cow_block.group_id,
             )
             for source_block, cow_block in pairs
         )
@@ -620,7 +621,7 @@ class HiSparseCoordinator:
         # A lookahead hash arrives only once the tokens after its page are known.
         num_computed_tokens = min(
             num_computed_tokens,
-            len(request.block_hashes) * manager.block_pool.hash_block_size,
+            len(request.block_hashes) * manager.block_pool.block_size,
         )
         request_id = request.request_id
         self._get_request_state(request_id).pending_publication = _PendingPublication(
@@ -770,11 +771,9 @@ class HiSparseCoordinator:
         pages = pages[: max(spare, 0) // num_managers]
         if not pages:
             return []
-        blocks = self.gpu_pool.get_new_blocks(len(pages) * num_managers)
-        for slot, manager in enumerate(self.device_managers):
-            revived = manager.revive_device_pages(
-                request_id, pages, blocks[slot::num_managers]
-            )
+        for manager in self.device_managers:
+            blocks = self.gpu_pool.get_new_blocks(len(pages), manager.kv_cache_group_id)
+            revived = manager.revive_device_pages(request_id, pages, blocks)
             assert len(revived) == len(pages), f"Cannot promote pages of {request_id}"
         state.stale_pages.update(
             page_idx for page_idx in pages if page_idx < state.synced_pages

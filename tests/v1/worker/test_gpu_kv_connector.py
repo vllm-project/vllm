@@ -380,7 +380,7 @@ def test_held_failures_stay_with_completions(monkeypatch: pytest.MonkeyPatch):
     )
     backend = connector.kv_connector
     assert isinstance(backend, Mock)
-    backend.get_block_ids_with_load_errors.return_value = {7}
+    backend.get_block_ids_with_load_errors.return_value = {(0, 7)}
     connector.pre_forward(_scheduler_output(False, has_pending_kv_transfers=True))
     connector.poll()
 
@@ -392,7 +392,7 @@ def test_held_failures_stay_with_completions(monkeypatch: pytest.MonkeyPatch):
     assert kv_output is not None
     assert kv_output.finished_recving == {"a"}
     assert kv_output.failed_recving == {"a"}
-    assert kv_output.invalid_block_ids == {7}
+    assert kv_output.invalid_block_ids == {(0, 7)}
 
 
 def test_no_forward_output_takes_held_results(monkeypatch: pytest.MonkeyPatch):
@@ -472,7 +472,7 @@ def test_sync_load_failures_stay_with_their_step(monkeypatch: pytest.MonkeyPatch
     assert connector.next_poll_time() is None
     take = connector.transfer_results_taker()
     assert earlier_take is not None and take is not None
-    backend.get_block_ids_with_load_errors.return_value = {7}
+    backend.get_block_ids_with_load_errors.return_value = {(0, 7)}
     connector.post_forward(set())
     backend.get_block_ids_with_load_errors.return_value = set()
     assert connector.next_poll_time() is not None
@@ -483,7 +483,7 @@ def test_sync_load_failures_stay_with_their_step(monkeypatch: pytest.MonkeyPatch
     assert earlier.kv_connector_output == KVConnectorOutput()
     output = _empty_output()
     take(output)
-    assert output.kv_connector_output.invalid_block_ids == {7}
+    assert output.kv_connector_output.invalid_block_ids == {(0, 7)}
     assert output.kv_connector_output.finished_recving == {"async"}
 
 
@@ -573,7 +573,7 @@ def test_consecutive_sync_load_failures_stay_with_their_steps(
     for block_id in (1, 2, 3):
         connector.pre_forward(_scheduler_output(True, has_pending_kv_transfers=True))
         takes.append(connector.transfer_results_taker())
-        backend.get_block_ids_with_load_errors.return_value = {block_id}
+        backend.get_block_ids_with_load_errors.return_value = {(0, block_id)}
         connector.post_forward(set())
     backend.get_block_ids_with_load_errors.return_value = set()
     connector.pre_forward(_scheduler_output(False, has_pending_kv_transfers=True))
@@ -591,7 +591,12 @@ def test_consecutive_sync_load_failures_stay_with_their_steps(
         output = _empty_output()
         take(output)
         outputs.append(output.kv_connector_output)
-    assert [o.invalid_block_ids for o in outputs] == [{1}, {2}, {3}, set()]
+    assert [o.invalid_block_ids for o in outputs] == [
+        {(0, 1)},
+        {(0, 2)},
+        {(0, 3)},
+        set(),
+    ]
     assert outputs[2].finished_recving == {"async"}
     assert not (outputs[0].finished_recving or outputs[1].finished_recving)
 

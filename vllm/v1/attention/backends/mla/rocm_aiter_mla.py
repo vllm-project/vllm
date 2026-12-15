@@ -737,6 +737,14 @@ def _adaptive_varlen_verify_enabled(vllm_config: VllmConfig) -> bool:
 
 
 class AiterMLABackend(MLACommonBackend):
+    @staticmethod
+    def bind_kv_cache_geometry(cache, builders) -> None:
+        steps = _flat_mla_index_steps(cache)
+        size = _flat_mla_kv_view(cache).nbytes
+        for builder in builders:
+            builder._flat_index_steps = steps
+            builder._kv_cache_bytes = size
+
     supported_dtypes: ClassVar[list[torch.dtype]] = [torch.float16, torch.bfloat16]
     supported_kv_cache_dtypes: ClassVar[list[CacheDType]] = [
         "auto",
@@ -1170,7 +1178,6 @@ class AiterMLAMetadataBuilder(MLACommonMetadataBuilder[AiterMLAMetadata]):
         # (e.g. 16 with Eagle3), we expand block-level indices into per-token
         # flat indices since the aiter kernel always uses page_size=1 internally.
         self.kernel_block_size = kv_cache_spec.block_size
-        self._flat_index_layer = layer_names[0]
         self._flat_index_steps: tuple[int, int] | None = None
         # Generic Triton indexes physical KV blocks; segmented MLA indexes
         # TILE subpages of them.
@@ -1252,13 +1259,7 @@ class AiterMLAMetadataBuilder(MLACommonMetadataBuilder[AiterMLAMetadata]):
         # _build_decode needs the cache dtype to pick the decode kernel; keep
         # the normalized string instead of dropping it at the end of __init__.
         self._kv_cache_dtype_str = kv_cache_dtype_str
-        # Sized per layer, matching the flat KV tensor the kernel is handed.
-        num_gpu_blocks = vllm_config.cache_config.num_gpu_blocks
-        self._kv_cache_bytes = (
-            None
-            if num_gpu_blocks is None
-            else num_gpu_blocks * kv_cache_spec.page_size_bytes
-        )
+        self._kv_cache_bytes: int | None = None
         from vllm.platforms.rocm import on_gfx950
 
         self._supports_fused_gather = (
@@ -1857,19 +1858,7 @@ class AiterMLAMetadataBuilder(MLACommonMetadataBuilder[AiterMLAMetadata]):
         )
 
     def _flat_page_index_steps(self) -> tuple[int, int]:
-        """Page and row steps for this layer's expanded page indices.
-
-        The KV cache is bound only after the builder is made.
-        """
-        if self._flat_index_steps is None:
-            layer = self.compilation_config.static_forward_context[
-                self._flat_index_layer
-            ]
-            cache = getattr(layer, "kv_cache", None)
-            if not isinstance(cache, torch.Tensor) or cache.dim() != 3:
-                return self.kernel_block_size, 1
-            self._flat_index_steps = _flat_mla_index_steps(cache)
-        return self._flat_index_steps
+        return self._flat_index_steps or (self.kernel_block_size, 1)
 
     def _build_decode(
         self,
@@ -2006,11 +1995,12 @@ class AiterMLAMetadataBuilder(MLACommonMetadataBuilder[AiterMLAMetadata]):
                     seq_lens_for_kernel.cumsum(dim=0, dtype=torch.int32),
                 ]
             )
+        kv_cache_bytes = self._kv_cache_bytes
         use_gluon_decode = AiterMLAHelper.use_gluon_decode(
             self._decode_num_heads,
             int(max_qo_len),
             self._kv_cache_dtype_str,
-            self._kv_cache_bytes,
+            kv_cache_bytes,
         )
         use_gluon_verify = AiterMLAHelper.use_gluon_verify(
             self._decode_num_heads,
@@ -2018,7 +2008,7 @@ class AiterMLAMetadataBuilder(MLACommonMetadataBuilder[AiterMLAMetadata]):
             self._kv_cache_dtype_str,
             self.dcp_world_size,
             causal,
-            self._kv_cache_bytes,
+            kv_cache_bytes,
         )
         dcp_route = _DCPDecodeRoute.PLAIN
         if self.dcp_world_size > 1:

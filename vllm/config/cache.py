@@ -177,9 +177,7 @@ def is_known_kv_cache_dtype(name: str) -> bool:
     return name in KV_CACHE_DTYPES
 
 
-# `--kv-cache-dtype` recipes: name -> (full-attention dtype, sliding-window
-# dtype). The full-attention dtype must be the more compressed one, since
-# sliding-window pages are padded up to the full-attention page.
+# Each recipe selects the full-attention and sliding-window dtypes, in order.
 KV_CACHE_DTYPE_RECIPES: dict[str, tuple[CacheDType, CacheDType]] = {
     "nvfp4_swa_fp8": ("nvfp4", "fp8"),
     "nvfp4_4over6_swa_fp8": ("nvfp4_4over6", "fp8"),
@@ -217,22 +215,6 @@ class CacheConfig:
     set the value is final and read with `get_resolved_kv_cache_layout`,
     which raises on `None`. Tests and standalone tools may pre-set a value,
     which resolution then honors as-is."""
-    prefix_match_unit: int | None = Field(default=None, gt=0)
-    """The finest token boundary (in tokens) a prefix-cache hit can land on.
-
-    Prefix-cache keys are computed every `prefix_match_unit` tokens. It can
-    be set finer than the physical KV cache block sizes (e.g. 32 vs a
-    1024-token hybrid-model block) as long as every KV cache group's
-    `block_size` is divisible by it, enabling cache hits at boundaries
-    inside a physical block. It controls matching granularity only, not how
-    often states are stored.
-
-    An explicit value fails at startup if prefix-cache hits would fall back
-    to the scheduler block size (for example, when a sliding-window group
-    requires block-aligned lookups).
-
-    This equals to the `hash_block_size` used throughout the KV cache code.
-    """
     gpu_memory_utilization: float | None = Field(default=None, gt=0, le=1)
     """The fraction of GPU memory to be used for the model executor, which can
     range from 0 to 1. For example, a value of 0.5 would imply 50% GPU memory
@@ -319,14 +301,6 @@ class CacheConfig:
     """KV cache dtype of sliding-window layers; `None` follows `cache_dtype`.
     Set only by the `KV_CACHE_DTYPE_RECIPES` recipes. Layers in
     `kv_cache_dtype_skip_layers` keep the model dtype regardless."""
-    mamba_page_size_padded: int | None = None
-    """ Optional override for mamba page size; used by hybrid mamba/attention
-    models to ensure exact alignment with attention page size."""
-    skip_page_size_padded: int | None = None
-    """Optional override for the page size of layers skipped from KV cache
-    quantization (`--kv-cache-dtype-skip-layers`) and of sliding-window layers
-    under a `KV_CACHE_DTYPE_RECIPES` recipe; set during block-size alignment so
-    these higher-precision layers pad up to the quantized primary's page."""
     mamba_block_size: int | None = Field(default=None, gt=0)
     """Size of a contiguous cache block in number of tokens for mamba cache.
     Can be set only when prefix caching is enabled."""
@@ -342,11 +316,6 @@ class CacheConfig:
     backends that declare these dtypes accept them (currently FlashInfer
     ReplaySSM with Triton prefill). Decode writes honor the Mamba
     stochastic-rounding settings; prefill uses nearest rounding."""
-    enable_mamba_shared_prefix_checkpoint: bool = False
-    """Also register a Mamba checkpoint at the shared-prefix junction --
-    where a sibling request was observed to resume -- instead of only at the
-    prompt tail. Off by default; only takes effect with prefix caching enabled
-    and a prefix match unit smaller than the Mamba block size."""
     replayssm_buffer_len: int = Field(default=16, gt=0)
     """ReplaySSM logical history length B. Mamba2 Triton standard decode and
     Gated DeltaNet (Qwen3.5, Qwen4Exp) use B physical rows, at most 32 for Gated
@@ -380,16 +349,6 @@ class CacheConfig:
     for hybrid models where requests occupy multiple KV cache groups."""
     kv_cache_max_concurrency: float | None = field(default=None, init=False)
     """Per-DP-engine maximum concurrency at max_model_len tokens."""
-    # The two differ when hashes are finer than the scheduler block but partial
-    # hash hits are off (e.g. a sliding-window group cannot look up sub-block
-    # hits), so hits only land on the scheduler block.
-    # TODO(zjy0516): Merge into one value
-    hash_block_size: int | None = field(default=None, init=False)
-    """Tokens per prefix-cache block hash."""
-    cache_hit_alignment_tokens: int | None = field(default=None, init=False)
-    """Token granularity at which prefix-cache hits land: `hash_block_size`
-    with partial hash hits, otherwise the scheduler block size."""
-
     kv_sharing_fast_prefill: bool = False
     """In some KV sharing setups, e.g. YOCO (https://arxiv.org/abs/2405.05254),
     some layers can skip tokens corresponding to prefill. This flag enables
@@ -461,10 +420,6 @@ class CacheConfig:
             "prefix_caching_hash_algo",
             "prefix_cache_retention_interval",
             # Prefix-caching implementation detail (doesn't affect compiled graph).
-            "prefix_match_unit",
-            "enable_mamba_shared_prefix_checkpoint",
-            "mamba_page_size_padded",
-            "skip_page_size_padded",
             "user_specified_block_size",
             "_block_size_resolved",
             "_extensible_kv_cache_resolved",
@@ -474,8 +429,6 @@ class CacheConfig:
             "effective_attention_block_size",
             "kv_cache_size_tokens",
             "kv_cache_max_concurrency",
-            "hash_block_size",
-            "cache_hit_alignment_tokens",
             # Feature toggles not impacting compiled graph shape
             "kv_sharing_fast_prefill",
             "swa_bounded_replay",

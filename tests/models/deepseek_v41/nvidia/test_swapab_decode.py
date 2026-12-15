@@ -593,7 +593,7 @@ def test_warmup_key_matches_launch(
         tokens_per_state=compress_ratio,
         state_content_bytes=extra_record,
     )
-    page = spec.get_num_kernel_states(kernel_block)
+    page = spec.copy_with_new_block_size(kernel_block).num_states
     num_tokens = 3
     compressed = (
         torch.zeros(2, page, 1, extra_record, dtype=torch.uint8),

@@ -50,10 +50,14 @@ def test_mixed_warmup_disables_watermarking():
         max_num_tokens=32,
         speculative_config=None,
         kv_cache_config=KVCacheConfig(
-            num_blocks=128, kv_cache_tensors=[], kv_cache_groups=[_kv_cache_group()]
+            num_blocks=128,
+            block_size=16,
+            kv_cache_tensors=[],
+            kv_cache_groups=[_kv_cache_group()],
         ),
         vllm_config=SimpleNamespace(
             num_lookahead_tokens=0,
+            max_in_flight_tokens=32,
             num_scheduled_spec_tokens=0,
             parallel_config=SimpleNamespace(decode_context_parallel_size=1),
         ),
@@ -91,10 +95,14 @@ def test_mixed_warmup_reserves_drafting_slots():
         max_num_tokens=32,
         speculative_config=SimpleNamespace(max_num_new_slots_for_drafting=1),
         kv_cache_config=KVCacheConfig(
-            num_blocks=128, kv_cache_tensors=[], kv_cache_groups=[_kv_cache_group()]
+            num_blocks=128,
+            block_size=16,
+            kv_cache_tensors=[],
+            kv_cache_groups=[_kv_cache_group()],
         ),
         vllm_config=SimpleNamespace(
             num_lookahead_tokens=0,
+            max_in_flight_tokens=32,
             num_scheduled_spec_tokens=0,
             parallel_config=SimpleNamespace(decode_context_parallel_size=1),
         ),

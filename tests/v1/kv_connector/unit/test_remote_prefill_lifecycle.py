@@ -6,7 +6,6 @@ from unittest.mock import patch
 
 import pytest
 
-from tests.v1.core.utils import uniform_spec
 from vllm.v1.kv_cache_interface import KVCacheGroup
 from vllm.v1.metrics.stats import KV_FETCH_STAGES
 from vllm.v1.outputs import (
@@ -37,6 +36,7 @@ def _replace_group_specs(group: KVCacheGroup, **changes) -> KVCacheGroup:
         group,
         kv_cache_specs=specs,
         block_size=changes.get("block_size", group.block_size),
+        dcp_sharded=changes.get("dcp_sharded", group.dcp_sharded),
     )
 
 
@@ -267,7 +267,7 @@ def test_basic_lifecycle():
     NUM_EXTERNAL_FULL_BLOCKS = 2
     NUM_TOKENS = int(BLOCK_SIZE * (NUM_EXTERNAL_FULL_BLOCKS + 0.5))
     START_FREE_BLOCK_QUEUE_SIZE = (
-        scheduler.kv_cache_manager.block_pool.free_block_queue.num_free_blocks
+        scheduler.kv_cache_manager.block_pool.get_num_free_blocks()
     )
 
     request = create_request(
@@ -301,7 +301,7 @@ def test_basic_lifecycle():
 
     # ... but should have (uncached) blocks allocated to it.
     block_pool = scheduler.kv_cache_manager.block_pool
-    assert block_pool.free_block_queue.num_free_blocks < START_FREE_BLOCK_QUEUE_SIZE
+    assert block_pool.get_num_free_blocks() < START_FREE_BLOCK_QUEUE_SIZE
     assert len(block_pool.cached_block_hash_to_block) == 0
     blocks = scheduler.kv_cache_manager.coordinator.single_type_managers[
         0
@@ -903,7 +903,7 @@ def test_p_side_chunked_prefill_mamba(mock_platform):
         mamba_enabled=True,
         num_blocks=10000,
     )
-    kv_cache_config.hash_block_size = BLOCK_SIZE
+    kv_cache_config.block_size = BLOCK_SIZE
 
     scheduler = create_scheduler(vllm_config, kv_cache_config=kv_cache_config)
 
@@ -1029,50 +1029,52 @@ def test_async_loads_both_admitted_when_pool_fits():
 
 
 @pytest.mark.parametrize(
-    ("swa_enabled", "block_size", "num_spec_tokens", "num_blocks"),
-    [(False, 16, 3, 8), (True, 16, 3, 17), (True, 64, 31, 40)],
+    ("swa_enabled", "dcp", "num_spec_tokens", "num_blocks"),
+    [(False, 1, 3, 8), (True, 1, 3, 17), (True, 4, 31, 22)],
     ids=["single-group", "multiple-groups", "different-block-sizes"],
 )
 def test_async_load_reserves_blocks_for_promotion_margin(
-    swa_enabled, block_size, num_spec_tokens, num_blocks
+    swa_enabled, dcp, num_spec_tokens, num_blocks
 ):
     """Async loads must leave enough blocks for promotion in every cache group.
 
     Otherwise two loads can fill the pool and prevent the head from being
     promoted, with nothing running to free blocks and break the deadlock.
     """
+    block_size = 16
     vllm_config = create_vllm_config(
-        block_size=block_size,
+        block_size=block_size // dcp,
         num_speculative_tokens=num_spec_tokens,
         disable_hybrid_kv_cache_manager=False,
     )
-    hash_block_size = 16
+    vllm_config.parallel_config.tensor_parallel_size = dcp
+    vllm_config.parallel_config.decode_context_parallel_size = dcp
     kv_cache_config = make_kv_cache_config(
-        hash_block_size, swa_enabled=swa_enabled, sw_size=4096, num_blocks=num_blocks
+        block_size // dcp, swa_enabled=swa_enabled, sw_size=4096, num_blocks=num_blocks
     )
-    groups = kv_cache_config.kv_cache_groups
-    groups[0] = _replace_group_specs(groups[0], block_size=block_size)
-    if swa_enabled:
+    if dcp > 1:
+        # A replicated draft covers the same tokens as the sharded target.
+        groups = kv_cache_config.kv_cache_groups
         groups[-1] = _replace_group_specs(
-            groups[-1], page_size_padded=uniform_spec(groups[0]).page_size_bytes
+            groups[-1], block_size=block_size, dcp_sharded=False
         )
     scheduler = create_scheduler(
         vllm_config,
         num_blocks=num_blocks,
         kv_cache_config=kv_cache_config,
-        hash_block_size=hash_block_size,
+        scheduler_block_size=block_size,
     )
 
     req_a = create_request(
         request_id=1,
-        block_size=hash_block_size,
+        block_size=block_size,
         num_tokens=block_size * 4,
         do_remote_prefill=True,
         max_tokens=1,
     )
     req_b = create_request(
         request_id=2,
-        block_size=hash_block_size,
+        block_size=block_size,
         num_tokens=block_size * 3,
         do_remote_prefill=True,
         max_tokens=1,
@@ -1137,7 +1139,6 @@ def test_async_load_does_not_double_reserve_mamba_spec_blocks(
         vllm_config,
         num_blocks=num_blocks,
         kv_cache_config=kv_cache_config,
-        hash_block_size=block_size,
     )
     reqs = [
         create_request(

@@ -173,7 +173,7 @@ def test_replayssm_materializes_only_accepted_boundary_with_compacted_rows(
             shapes=(*spec.shapes[:2], (heads, dim), *spec.shapes[2:]),
             dtypes=(*spec.dtypes[:2], torch.float32, *spec.dtypes[2:]),
         )
-    # Hybrid models pad the Mamba page to the attention page, a multiple of 16.
+    # Exercise a 16-byte-aligned stride with trailing padding.
     spec = replace(spec, page_size_padded=round_up(spec.page_size_bytes, 16) + 128)
     vllm_config = SimpleNamespace(
         cache_config=CacheConfig(),

@@ -11,7 +11,8 @@ import torch
 from vllm.platforms import current_platform
 from vllm.v1.attention.backends import rocm_aiter_fa
 from vllm.v1.attention.backends.rocm_aiter_fa import AiterFlashAttentionImpl
-from vllm.v1.worker.utils import clear_layer_kv_caches
+from vllm.v1.kv_cache_interface import AttentionSpec
+from vllm.v1.worker.utils import AttentionGroup, clear_layer_kv_caches
 
 pytestmark = pytest.mark.cpu_test
 
@@ -48,6 +49,26 @@ def _make_kv_cache(
     else:
         shape = (NUM_BLOCKS, NUM_KV_HEADS, BLOCK_SIZE, 2 * HEAD_SIZE)
     return torch.zeros(shape, dtype=dtype)
+
+
+def test_shuffle_kernel_blocks_preserve_planes(monkeypatch):
+    _make_impl(monkeypatch, shuffle=True)
+    backend = rocm_aiter_fa.AiterFlashAttentionBackend
+    spec = backend.customize_spec(
+        AttentionSpec(
+            block_size=64,
+            num_kv_heads=NUM_KV_HEADS,
+            head_size=HEAD_SIZE,
+            dtype=torch.float32,
+        )
+    )
+    group = AttentionGroup(backend, ["layer"], spec, 0, kernel_block_size=32)
+    planes = torch.empty(2, NUM_BLOCKS, 64, NUM_KV_HEADS * HEAD_SIZE)
+    view = group.map_kv_cache_to_kernel_blocks(planes.transpose(0, 1))
+    for side, plane in zip(view.unbind(1), planes, strict=True):
+        assert side.is_contiguous()
+        assert side.shape == (2 * NUM_BLOCKS, 32, NUM_KV_HEADS * HEAD_SIZE)
+        assert side.data_ptr() == plane.data_ptr()
 
 
 @pytest.mark.parametrize("shuffle", [False, True])

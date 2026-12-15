@@ -846,7 +846,6 @@ class DeepseekV41ModelState(DefaultModelState):
                 copy.create_metadata_builders(
                     self.vllm_config,
                     self.device,
-                    group.kernel_block_size,
                     kv_cache_group=kv_cache_group,
                 )
                 copies.append(copy)

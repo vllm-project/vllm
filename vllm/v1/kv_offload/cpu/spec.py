@@ -27,6 +27,7 @@ from vllm.v1.kv_offload.cpu.shared_offload_region import (
     REGION_SEGMENTS,
     SharedOffloadRegion,
 )
+from vllm.v1.kv_offload.cpu.slab_allocator import CPUSlabAllocator
 from vllm.v1.kv_offload.cpu.worker import CPUOffloadingWorker
 
 logger = init_logger(__name__)
@@ -90,7 +91,7 @@ class CPUOffloadingSpec(OffloadingSpec):
             ),
             CPUOffloadingMetrics.CPU_CACHE_USAGE_PERC: OffloadingGaugeMetadata(
                 documentation=(
-                    "Fraction of CPU KV-cache space currently pinned by active "
+                    "Fraction of CPU KV-cache bytes currently pinned by active "
                     "transfers (0.0 = idle, 1.0 = saturated). Sustained high "
                     "values indicate transfers (stores or promotions) may be "
                     "dropped due to insufficient capacity."
@@ -98,21 +99,21 @@ class CPUOffloadingSpec(OffloadingSpec):
             ),
             CPUOffloadingMetrics.CPU_CACHE_WRITE_USAGE_PERC: OffloadingGaugeMetadata(
                 documentation=(
-                    "Fraction of CPU KV-cache space currently pinned by "
+                    "Fraction of CPU KV-cache bytes currently pinned by "
                     "in-flight stores that have not yet "
                     "completed (0.0 = idle, 1.0 = saturated)."
                 ),
             ),
             CPUOffloadingMetrics.CPU_CACHE_READ_USAGE_PERC: OffloadingGaugeMetadata(
                 documentation=(
-                    "Fraction of CPU KV-cache space currently pinned by "
+                    "Fraction of CPU KV-cache bytes currently pinned by "
                     "in-flight loads that have not yet "
                     "completed (0.0 = idle, 1.0 = saturated)."
                 ),
             ),
             CPUOffloadingMetrics.CPU_CACHE_RETAINED_PERC: OffloadingGaugeMetadata(
                 documentation=(
-                    "Fraction of the CPU KV-cache pool whose chunks carry a "
+                    "Fraction of CPU KV-cache bytes whose chunks carry a "
                     "live retention lease (0.0 = nothing retained, 1.0 = the "
                     "whole pool is). Subtract it from "
                     "vllm:kv_offload_cpu_cache_resident_perc to get the share "
@@ -123,7 +124,7 @@ class CPUOffloadingSpec(OffloadingSpec):
             ),
             CPUOffloadingMetrics.CPU_CACHE_RESIDENT_PERC: OffloadingGaugeMetadata(
                 documentation=(
-                    "Fraction of the CPU KV-cache pool that holds KV at all: "
+                    "Fraction of CPU KV-cache bytes that hold KV at all: "
                     "allocated chunks minus the free ones, whether they are "
                     "leased or idle (0.0 = empty, 1.0 = the pool is full). A "
                     "full pool with a falling "
@@ -183,6 +184,18 @@ class CPUOffloadingSpec(OffloadingSpec):
             )
         return definitions
 
+    def _slab_geometry(self) -> tuple[int, tuple[int, ...]]:
+        config = self.config
+        # Pipeline stages can have different sets of offloadable groups.
+        if config.parallel.pp_size != 1 or not config.groups:
+            return 0, ()
+        block_bytes = tuple(group.worker_kv_bytes_per_block for group in config.groups)
+        if not all(block_bytes):
+            return 0, ()
+        largest = max(block_bytes)
+        slots = tuple(largest // size for size in block_bytes)
+        return (largest * self.blocks_per_chunk, slots) if max(slots) > 1 else (0, ())
+
     def __init__(self, config: OffloadingConfig):
         super().__init__(config)
         self._runtime = get_device_runtime()
@@ -210,6 +223,7 @@ class CPUOffloadingSpec(OffloadingSpec):
                 "cpu_bytes_to_use must be specified in kv_connector_extra_config"
             )
 
+        slab_bytes_per_worker, self._slots_per_slab = self._slab_geometry()
         world_size = config.parallel.world_size
         self.num_chunks = 0
         self.kv_bytes_per_chunk = 0
@@ -223,8 +237,10 @@ class CPUOffloadingSpec(OffloadingSpec):
                 region_copies = world_size // config.parallel.local_world_size
             region_budget = int(cpu_bytes_to_use) // region_copies
             num_copies = self._num_kv_copies()
-            kv_bytes_per_block = config.worker_kv_bytes_per_block * num_copies
-            kv_bytes_per_chunk = kv_bytes_per_block * self.blocks_per_chunk
+            kv_bytes_per_chunk = num_copies * (
+                slab_bytes_per_worker
+                or config.worker_kv_bytes_per_block * self.blocks_per_chunk
+            )
 
             # calculate cpu_page_size_per_worker
             self.cpu_page_size_per_worker = kv_bytes_per_chunk // num_copies
@@ -246,6 +262,10 @@ class CPUOffloadingSpec(OffloadingSpec):
             if not cpu_bytes_to_use:
                 assert config.default_num_blocks is not None
                 self.num_chunks = cdiv(config.default_num_blocks, self.blocks_per_chunk)
+            # The connector stores zero-based CPU slot IDs in signed int32.
+            self.num_chunks = min(
+                self.num_chunks, (1 << 31) // max(self._slots_per_slab, default=1)
+            )
             if self.num_chunks < shared_row_chunks and config.parallel.rank == 0:
                 logger.info(
                     "Per-rank CPU offload regions page-align each rank's slot: "
@@ -263,7 +283,10 @@ class CPUOffloadingSpec(OffloadingSpec):
             self.kv_bytes_per_chunk = aligned_kv_bytes_per_chunk
 
         self.cpu_info = CPUOffloadingInfo.from_config(
-            config, self.num_chunks, self.kv_bytes_per_chunk * region_copies
+            config,
+            self.num_chunks,
+            self.kv_bytes_per_chunk * region_copies,
+            self._slots_per_slab,
         )
 
         # scheduler-side
@@ -301,7 +324,17 @@ class CPUOffloadingSpec(OffloadingSpec):
     def get_manager(self) -> OffloadingManager:
         if not self._manager:
             self._manager = CPUOffloadingManager(
-                num_chunks=self.num_chunks, **self._cpu_manager_kwargs()
+                num_chunks=self.num_chunks,
+                slab_allocator=CPUSlabAllocator(
+                    self.num_chunks,
+                    {
+                        group.group_id: k
+                        for group, k in zip(self.config.groups, self._slots_per_slab)
+                    },
+                )
+                if self._slots_per_slab
+                else None,
+                **self._cpu_manager_kwargs(),
             )
         return self._manager
 
@@ -365,6 +398,8 @@ class CPUOffloadingSpec(OffloadingSpec):
             kv_caches=kv_caches,
             blocks_per_chunk=self.blocks_per_chunk,
             num_cpu_chunks=self.num_chunks,
+            slots_per_slab=self._slots_per_slab,
+            slab_bytes=self.cpu_page_size_per_worker,
             mmap_region=mmap_region,
             defer_host_setup=self.async_init,
             prefault_shard=prefault_shard,

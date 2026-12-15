@@ -97,17 +97,14 @@ NIXL_OFFLOAD = {
 
 @dataclass(frozen=True, slots=True)
 class Mode:
-    # A finer prefix_match_unit enables partial hits inside a Mamba block.
-    prefix_match_unit: int | None
     spec: bool
 
     @property
     def name(self) -> str:
-        name = "block" if self.prefix_match_unit is None else "partial"
-        return f"{name}-dspark" if self.spec else name
+        return "block-dspark" if self.spec else "block"
 
 
-MODES = [Mode(unit, spec) for spec in (False, True) for unit in (None, 128)]
+MODES = [Mode(False), Mode(True)]
 
 
 @dataclass(frozen=True, slots=True)
@@ -135,8 +132,6 @@ class Instance:
         if not self.prefix_caching:
             return args + ["--no-enable-prefix-caching"]
         args.append("--enable-prefix-caching")
-        if mode.prefix_match_unit is not None:
-            args += ["--prefix-match-unit", str(mode.prefix_match_unit)]
         return args
 
 
@@ -323,7 +318,6 @@ def _run_conversation(
     # Under P/D the prefiller computes the prompt, so hits are read from it.
     compute_url, decode_url = servers[0].url_root, servers[-1].url_root
     block_size = _block_size(compute_url)
-    hit_unit = mode.prefix_match_unit or block_size
     rng = random.Random(0)
 
     def new_tokens(n: int) -> list[int]:
@@ -341,10 +335,10 @@ def _run_conversation(
         else:
             computed = output = _complete(decode_url, prompt, "conv")
         recompute = _complete(decode_url, prompt, f"recompute-{turn}")
-        expected_cached = _expected_cached(prev_len, hit_unit)
+        expected_cached = _expected_cached(prev_len, block_size)
         if deployment.prefill is not None:
             # The prefiller stops at the checkpoint, so its hits end a unit lower.
-            expected_cached = max(expected_cached - hit_unit, 0)
+            expected_cached = max(expected_cached - block_size, 0)
         turns.append(
             Turn(
                 prompt_len=len(prompt),
@@ -374,12 +368,13 @@ def _check_resend_reuses_prompt_checkpoint(
     deployment: Deployment, prompt_len: int
 ) -> None:
     """Resends reuse the last prompt checkpoint before the final token."""
-    mode = Mode(128, True)
+    mode = Mode(True)
     salt = str(uuid4())
     rng = random.Random(0)
     prompt = [rng.randint(1000, 150000) for _ in range(prompt_len)]
     with _serve(deployment, mode) as servers:
         url = servers[0].url_root
+        block_size = _block_size(url)
         cold = _complete(url, prompt, salt, max_tokens=1)
         if deployment.offload:
             _reset_gpu_prefix_cache(url)
@@ -387,7 +382,7 @@ def _check_resend_reuses_prompt_checkpoint(
         recompute = _complete(url, prompt, f"{salt}-recompute", max_tokens=1)
 
     # DSpark keeps the trailing hash unit, unlike EAGLE.
-    expected = (prompt_len - 1) // 128 * 128
+    expected = _expected_cached(prompt_len, block_size)
     actual = _cached(resend)
     assert _cached(cold) == _cached(recompute) == 0
     assert actual == expected, f"{prompt_len=}: {actual=}, {expected=}"
