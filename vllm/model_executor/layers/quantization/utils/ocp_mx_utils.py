@@ -105,9 +105,13 @@ class OCP_MX_Scheme(StrEnum):
     w_mxfp4_a_fp8 = "w_mxfp4_a_fp8"
     w_mxfp6_e3m2 = "w_mxfp6_e3m2"
     w_mxfp6_e3m2_a_mxfp6_e3m2 = "w_mxfp6_e3m2_a_mxfp6_e3m2"
+    w_mxfp6_e3m2_a_mxfp6_e2m3 = "w_mxfp6_e3m2_a_mxfp6_e2m3"
+    w_mxfp6_e3m2_a_mxfp8 = "w_mxfp6_e3m2_a_mxfp8"
     w_mxfp6_e3m2_a_fp8 = "w_mxfp6_e3m2_a_fp8"
     w_mxfp6_e2m3 = "w_mxfp6_e2m3"
     w_mxfp6_e2m3_a_mxfp6_e2m3 = "w_mxfp6_e2m3_a_mxfp6_e2m3"
+    w_mxfp6_e2m3_a_mxfp6_e3m2 = "w_mxfp6_e2m3_a_mxfp6_e3m2"
+    w_mxfp6_e2m3_a_mxfp8 = "w_mxfp6_e2m3_a_mxfp8"
     w_mxfp6_e2m3_a_fp8 = "w_mxfp6_e2m3_a_fp8"
 
     @classmethod
@@ -130,10 +134,18 @@ class OCP_MX_Scheme(StrEnum):
             return cls.w_mxfp4_a_fp8
         elif input_dtype == "mxfp6_e3m2" and weight_dtype == "mxfp6_e3m2":
             return cls.w_mxfp6_e3m2_a_mxfp6_e3m2
+        elif input_dtype == "mxfp6_e2m3" and weight_dtype == "mxfp6_e3m2":
+            return cls.w_mxfp6_e3m2_a_mxfp6_e2m3
+        elif input_dtype == "mxfp8_e4m3" and weight_dtype == "mxfp6_e3m2":
+            return cls.w_mxfp6_e3m2_a_mxfp8
         elif input_dtype == "fp8" and weight_dtype == "mxfp6_e3m2":
             return cls.w_mxfp6_e3m2_a_fp8
         elif input_dtype == "mxfp6_e2m3" and weight_dtype == "mxfp6_e2m3":
             return cls.w_mxfp6_e2m3_a_mxfp6_e2m3
+        elif input_dtype == "mxfp6_e3m2" and weight_dtype == "mxfp6_e2m3":
+            return cls.w_mxfp6_e2m3_a_mxfp6_e3m2
+        elif input_dtype == "mxfp8_e4m3" and weight_dtype == "mxfp6_e2m3":
+            return cls.w_mxfp6_e2m3_a_mxfp8
         elif input_dtype == "fp8" and weight_dtype == "mxfp6_e2m3":
             return cls.w_mxfp6_e2m3_a_fp8
         else:
@@ -145,3 +157,20 @@ class OCP_MX_Scheme(StrEnum):
                 weight_dtype,
             )
             return None
+
+
+# MoE schemes with MXFP6 weights or MXFP6 activations and an MX activation (not
+# weight-only, not per-tensor fp8). On gfx950 these run on aiter's FlyDSL MXFP6
+# grouped MoE (`RocmMxfp6Experts`).
+OCP_MX_FP6_MOE_SCHEMES = frozenset(
+    {
+        OCP_MX_Scheme.w_mxfp4_a_mxfp6_e3m2,
+        OCP_MX_Scheme.w_mxfp4_a_mxfp6_e2m3,
+        OCP_MX_Scheme.w_mxfp6_e3m2_a_mxfp6_e3m2,
+        OCP_MX_Scheme.w_mxfp6_e3m2_a_mxfp6_e2m3,
+        OCP_MX_Scheme.w_mxfp6_e3m2_a_mxfp8,
+        OCP_MX_Scheme.w_mxfp6_e2m3_a_mxfp6_e2m3,
+        OCP_MX_Scheme.w_mxfp6_e2m3_a_mxfp6_e3m2,
+        OCP_MX_Scheme.w_mxfp6_e2m3_a_mxfp8,
+    }
+)
