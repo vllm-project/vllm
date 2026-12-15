@@ -156,7 +156,7 @@ ARG INSTALL_KV_CONNECTORS=false
 # =============================================================================
 # PHASE 1 of 5: BUILD ENVIRONMENT
 # Stages: toolchain, requirement-pins, base.
-# The compilers and the pinned PyTorch that every phase 2 stage starts from.
+# Rust uses the toolchain directly. CUDA builds also need the pinned PyTorch.
 # =============================================================================
 
 #################### STAGE: toolchain ####################
@@ -343,7 +343,7 @@ ENV TORCH_CUDA_ARCH_LIST=${torch_cuda_arch_list}
 # Stages: hybrid-test-wheels, rust-build-cache, rust-build, build-deps,
 # csrc-build, kernel-symbol-map-build, kernel-symbol-map, build,
 # extensions-build, dev.
-# Everything compiled or packaged: the wheels that phases 3-5 install.
+# Build the wheels that phases 4 and 5 install.
 # =============================================================================
 
 #################### STAGE: hybrid-test-wheels ####################
@@ -455,8 +455,7 @@ RUN --mount=type=cache,target=/opt/uv/cache \
     fi
 
 #################### STAGE: csrc-build ####################
-# Compiles the C++/CUDA extensions into a wheel with a fixed dummy version, so
-# this slow stage is keyed only by the native sources copied below.
+# A fixed wheel version keeps Git metadata out of the native build cache key.
 FROM build-deps AS csrc-build
 
 WORKDIR /workspace
@@ -541,7 +540,7 @@ COPY --from=kernel-symbol-map-build /kernel-symbol-map/ /
 
 #################### STAGE: build ####################
 # Packages the vLLM wheel from the source tree plus the prebuilt native and
-# Rust artifacts. `COPY . .` makes everything below it rerun on every commit.
+# Rust artifacts. Source edits invalidate the steps after the source copy.
 FROM build-deps AS build
 
 WORKDIR /workspace
@@ -1231,14 +1230,14 @@ ARG PIP_KEYRING_PROVIDER UV_KEYRING_PROVIDER
 # We can specify the standard or nightly build of PyTorch
 ARG PYTORCH_NIGHTLY
 
-# The DeepEP wheels: see the same install at the end of test-deps.
+# Install DeepEP first so a new vLLM wheel can reuse this layer.
 COPY --from=extensions-build /tmp/ep_kernels_workspace/dist/wheels.sha256 /tmp/ep-kernels-wheels.sha256
 RUN --mount=type=bind,from=extensions-build,src=/tmp/ep_kernels_workspace/dist,target=/tmp/ep-kernels-dist \
     --mount=type=bind,source=tools/uv_install_cuda.sh,target=/tmp/uv_install_cuda.sh \
     --mount=type=cache,target=/opt/uv/cache \
     /tmp/uv_install_cuda.sh 0 "${CUDA_VERSION}" "${PYTORCH_CUDA_INDEX_BASE_URL}" /tmp/ep-kernels-dist/*.whl
 
-# Install the vLLM wheel, with the same checksum-plus-bind-mount pattern.
+# Copy the checksum for cache invalidation and mount the wheel for installation.
 COPY --from=base /workspace/torch_lib_versions.txt torch_lib_versions.txt
 COPY --from=build /workspace/dist/wheel.sha256 /tmp/vllm-wheel.sha256
 RUN --mount=type=bind,from=build,src=/workspace/dist,target=/tmp/vllm-dist \
