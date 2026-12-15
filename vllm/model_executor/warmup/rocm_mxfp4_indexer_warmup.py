@@ -1,12 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Warm the ROCm paged MXFP4 indexer's MQA-logits launches before serving.
-
-aiter's kernel compiles a variant per launch config, which it plans from a
-prefill chunk's rows per sequence, its context and the layer's role. The
-startup dummy runs reach only a few of them, so the rest compiled on the
-first requests, each a stall of the whole step on every rank.
-"""
+"""Warm the ROCm paged MXFP4 indexer's MQA-logits launches before serving."""
 
 import time
 from typing import TYPE_CHECKING, Any

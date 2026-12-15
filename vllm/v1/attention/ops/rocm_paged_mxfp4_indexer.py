@@ -414,13 +414,12 @@ def rocm_mxfp4_consumer_rows(num_candidate_cols: int) -> int:
 def _warmup_row_counts(
     num_heads: int, head_dim: int, page_entries: int, max_rows: int
 ) -> list[int]:
-    """The smallest of each run of row counts aiter plans one launch config
-    for, up to `max_rows` rows a sequence. The config steps with the count,
-    so these reach all of them."""
+    """The smallest row count of each launch config aiter plans, up to
+    `max_rows` rows a sequence."""
     first: dict[tuple, int] = {}
     for rows in range(1, max_rows + 1):
         cfg = _aiter().select_config(num_heads, head_dim, rows, page_entries, 1, False)
-        # Grows with the count; the kernel only sees whether it passes one.
+        # The kernel only sees whether row_blocks exceeds one.
         cfg["row_blocks"] = min(cfg["row_blocks"], 2)
         first.setdefault(tuple(sorted(cfg.items())), rows)
     return sorted(first.values())
@@ -437,15 +436,10 @@ def warmup_rocm_mxfp4_indexer_logits(
     candidate_write: bool = False,
     num_candidate_cols: int = 0,
 ) -> None:
-    """Compile the MQA-logits launches one indexer layer's prefill can make.
-
-    aiter plans a packed prefill launch from its rows per sequence, so the
-    dummy runs' few shapes leave most configs to compile on the first
-    requests. One sequence at each config's smallest row count, over a
-    context short enough to walk whole and one long enough to split, reaches
-    them. A candidate consumer (`num_candidate_cols`) also gathers over its
-    pool, up to the most rows a gather launch takes. Reads page 0 of
-    `kv_cache`; writes only its own outputs.
+    """Compile the MQA-logits launches one indexer layer's prefill can make:
+    each launch config's smallest row count on a short and a long context,
+    plus the candidate gathers of a consumer (`num_candidate_cols`). Reads
+    page 0 of `kv_cache`; writes only its own outputs.
     """
     pa = _aiter()
     kv = _kv_view(kv_cache, head_dim)
@@ -453,8 +447,8 @@ def warmup_rocm_mxfp4_indexer_logits(
     device = kv.device
     budget = envs.VLLM_SPARSE_INDEXER_MAX_LOGITS_MB * 1024 * 1024
     row_counts = _warmup_row_counts(num_heads, head_dim, page_entries, max_rows)
-    # A launch reads the step's block table from its first request's row on,
-    # and the kernel specializes on the pointer's 16-byte alignment.
+    # The kernel specializes on the block table pointer's 16-byte alignment,
+    # which a launch starting at an odd row may lack.
     rows_table = torch.zeros((2, block_table_width), dtype=torch.int32, device=device)
     block_tables = [rows_table[:1]]
     if block_table_width % 4:
@@ -478,16 +472,14 @@ def warmup_rocm_mxfp4_indexer_logits(
     dense = []
     for rows in row_counts:
         cfg = pa.select_config(num_heads, head_dim, rows, page_entries, 1, False)
-        # Twice what one workgroup walks unsplit, so the walk splits even
-        # when the rows alone fill the machine.
+        # Long enough that the walk splits.
         split = 2 * cfg["max_tiles_per_split"] * cfg["block_kv"]
         long = min(logits_width, split, budget // (4 * rows))
         dense += [(rows, page_entries), (rows, long)]
     gathers = []
     if num_candidate_cols:
         most = min(max_rows, rocm_mxfp4_consumer_rows(num_candidate_cols))
-        # A gather is one row block per row, so past the machine's workgroups
-        # the rows alone fill it and the walk stops splitting.
+        # Past the machine's workgroups a gather stops splitting.
         cfg = pa.select_config(num_heads, head_dim, most, page_entries, 1, False)
         most = min(most, cfg["target_wgs"])
         gathers = sorted({n for n in row_counts if n < most} | {most})
