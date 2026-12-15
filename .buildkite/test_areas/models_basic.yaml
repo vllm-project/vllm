@@ -489,7 +489,7 @@ steps:
   key: step5-unit-tests
   automatic_shard: true
   timeout_in_minutes: 20
-  device: h200_35gb
+  device: h200_18gb
   source_file_dependencies:
   - vllm/models/step5/
   - tests/models/step5/
@@ -575,7 +575,7 @@ steps:
   key: qwen4-exp-unit-tests
   automatic_shard: true
   timeout_in_minutes: 40
-  device: h200_35gb
+  device: h200_18gb
   source_file_dependencies:
   - vllm/models/qwen4_exp/
   - vllm/config/compilation.py

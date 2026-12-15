@@ -304,11 +304,16 @@ def _qsa_mqa_paged_reference(
     token_to_req: torch.Tensor,
     visible_lengths: torch.Tensor,
 ) -> torch.Tensor:
-    pages = page_table.index_select(0, token_to_req.long()).long()
-    keys = k_cache[pages, :, 0, :].flatten(1, 2)
-    scores = torch.einsum("rhd,rnd->rnh", q.float(), keys.float())
-    logits = torch.relu(scores).sum(dim=-1) / math.sqrt(q.shape[-1])
-    positions = torch.arange(keys.shape[1], device=q.device).unsqueeze(0)
+    # Each query gathers a full page table of keys before the FP32 cast.
+    # Bound that temporary without splitting the attention dimension.
+    chunks = []
+    for rows, requests in zip(q.split(32), token_to_req.split(32)):
+        pages = page_table.index_select(0, requests.long()).long()
+        keys = k_cache[pages, :, 0, :].flatten(1, 2)
+        scores = torch.einsum("rhd,rnd->rnh", rows.float(), keys.float())
+        chunks.append(torch.relu(scores).sum(dim=-1))
+    logits = torch.cat(chunks) / math.sqrt(q.shape[-1])
+    positions = torch.arange(logits.shape[1], device=q.device).unsqueeze(0)
     return logits.masked_fill(positions >= visible_lengths.unsqueeze(1), -torch.inf)
 
 

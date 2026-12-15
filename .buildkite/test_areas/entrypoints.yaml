@@ -23,8 +23,8 @@ steps:
   commands:
   - bash .buildkite/scripts/initialized-snapshot-e2e.sh "$IMAGE_TAG" "$BUILDKITE_COMMIT"
 
-- label: ":nvidia: (H200 MIG 35GB) Entrypoints Unit"
-  device: h200_35gb
+- label: ":nvidia: (H200 MIG 18GB) Entrypoints Unit"
+  device: h200_18gb
   key: entrypoints-unit-tests
   automatic_shard: true
   timeout_in_minutes: 40
@@ -57,8 +57,8 @@ steps:
 # The Python frontend's in-process tests of the APIs whose server tests run
 # in the "Entrypoints Integration" steps below.
 
-- label: ":nvidia: (H200 MIG 35GB) Entrypoints Unit (API)"
-  device: h200_35gb
+- label: ":nvidia: (H200 MIG 18GB) Entrypoints Unit (API)"
+  device: h200_18gb
   key: entrypoints-unit-tests-api
   automatic_shard: true
   timeout_in_minutes: 40
