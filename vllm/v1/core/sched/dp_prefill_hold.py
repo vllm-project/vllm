@@ -602,23 +602,21 @@ class PrefillHold:
         # Sessions waiting for their next streaming input keep their slots.
         slots = sched.max_num_active_reqs - sched.num_waiting_for_streaming_input
         slots -= len(sched.running)
-        if slots <= 0:
-            yield None
-            return
         for req in self._startable_waiting():
+            if slots <= 0:
+                break
             slots -= 1
-            if slots < 0:
-                yield None
-                return
             remaining = num_prefill_tokens(req)
             if free is not None:
                 free -= self._num_blocks_to_admit(req, req.num_tokens - remaining)
                 if free < 0:
-                    yield None
-                    return
+                    break
             # Full prefix hits leave 1 token, which the scheduler never defers.
             if remaining > 1:
                 yield remaining
+        else:
+            return
+        yield None
 
     def _startable_waiting(self) -> Iterator["Request"]:
         """Those of the first `_MAX_QUEUE_SCAN` waiting requests that can start
