@@ -34,7 +34,6 @@ from vllm.model_executor.layers.linear import ColumnParallelLinear
 from vllm.model_executor.models.gemma3n_mm import batch_audio_features
 from vllm.model_executor.models.gemma4 import Gemma4ForCausalLM
 from vllm.model_executor.models.gemma4_mm import (
-    _SUPPORTED_SOFT_TOKENS,
     _VIDEO_MAX_FRAMES,
     _VIDEO_MAX_SOFT_TOKENS,
     Gemma4AudioInputs,
@@ -46,12 +45,12 @@ from vllm.model_executor.models.gemma4_mm import (
     Gemma4MultiModalProcessor,
     Gemma4ProcessingInfo,
     Gemma4VideoInputs,
-    _get_max_soft_tokens,
 )
 from vllm.model_executor.models.module_mapping import MultiModelKeys
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.processing.processor import PromptUpdateDetails
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
+from vllm.utils.mem_utils import device_memory_info
 
 from .utils import (
     AutoWeightsLoader,
@@ -90,7 +89,6 @@ class Gemma4UnifiedVisionEmbedder(nn.Module):
         patch_dim = config.model_patch_size**2 * 3
         mm_embed_dim = config.mm_embed_dim
 
-        self.patch_dim = patch_dim
         self.mm_embed_dim = mm_embed_dim
 
         self.patch_ln1 = nn.LayerNorm(patch_dim)
@@ -167,18 +165,14 @@ class Gemma4UnifiedProcessingInfo(Gemma4ProcessingInfo):
             **kwargs,
         )
 
+    def get_default_image_soft_tokens(self) -> int:
+        return self.get_hf_config().vision_config.num_soft_tokens
+
     def get_mm_max_tokens_per_item(
         self, seq_len: int, mm_counts: Mapping[str, int]
     ) -> Mapping[str, int] | None:
         config = self.get_hf_config()
-        # Unified field is `num_soft_tokens`.  Tower-based parent uses
-        # `default_output_length`, hence the override.
-        tokens_per_image = config.vision_config.num_soft_tokens
-        merged_kwargs = self.ctx.get_merged_mm_kwargs({})
-        val, _ = _get_max_soft_tokens(merged_kwargs)
-        if isinstance(val, int) and val in _SUPPORTED_SOFT_TOKENS:
-            tokens_per_image = val
-        tokens: dict[str, int] = {"image": tokens_per_image}
+        tokens: dict[str, int] = {"image": self.get_max_image_soft_tokens()}
         if config.audio_config is not None:
             processor = self.get_hf_processor()
             tokens["audio"] = processor.audio_seq_length
@@ -215,23 +209,19 @@ class Gemma4UnifiedProcessingInfo(Gemma4ProcessingInfo):
         image_width: int,
         image_height: int,
         max_soft_tokens: int | None = None,
+        do_resize: bool = True,
+        *,
+        is_video_frame: bool = False,
     ) -> int:
-        vision_cfg = self.get_hf_config().vision_config
-        patch_size = vision_cfg.patch_size
-        pooling_kernel_size = vision_cfg.pooling_kernel_size
-
         if max_soft_tokens is None:
-            max_soft_tokens = vision_cfg.num_soft_tokens
-
-        unit = patch_size * pooling_kernel_size
-        max_patches = max_soft_tokens * pooling_kernel_size**2
-        num_patches_orig = (image_height / patch_size) * (image_width / patch_size)
-        scale = math.sqrt(max_patches / num_patches_orig)
-        target_h = max(unit, int(math.floor(image_height * scale / unit)) * unit)
-        target_w = max(unit, int(math.floor(image_width * scale / unit)) * unit)
-        num_patches = (target_h // patch_size) * (target_w // patch_size)
-        num_soft_tokens = num_patches // (pooling_kernel_size**2)
-        return min(num_soft_tokens, max_soft_tokens)
+            max_soft_tokens = self.get_hf_config().vision_config.num_soft_tokens
+        return super()._compute_num_soft_tokens(
+            image_width,
+            image_height,
+            max_soft_tokens=max_soft_tokens,
+            do_resize=do_resize,
+            is_video_frame=is_video_frame,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -346,16 +336,6 @@ class Gemma4UnifiedForConditionalGeneration(Gemma4ForConditionalGeneration):
             self.language_model.make_empty_intermediate_tensors
         )
 
-        # --- Precompute full-attention layer indices for bidi clearing ---
-        self._full_attn_layer_idxs: frozenset[int] = frozenset()
-        text_config = config.text_config
-        if getattr(text_config, "use_bidirectional_attention", None) == "vision":
-            layer_types = getattr(text_config, "layer_types", None)
-            if layer_types:
-                self._full_attn_layer_idxs = frozenset(
-                    i for i, lt in enumerate(layer_types) if lt != "sliding_attention"
-                )
-
         # --- MixtureOfExperts delegation to language_model ---
         self.moe_layers = self.language_model.moe_layers
         self.num_moe_layers = self.language_model.num_moe_layers
@@ -416,9 +396,7 @@ class Gemma4UnifiedForConditionalGeneration(Gemma4ForConditionalGeneration):
 
         patches_per_item = pixel_values.shape[1] if pixel_values.ndim == 3 else 1
         free_bytes, total_bytes = (
-            torch.accelerator.get_memory_info()
-            if pixel_values.is_cuda
-            else (1 << 60, 1 << 60)
+            device_memory_info() if pixel_values.is_cuda else (1 << 60, 1 << 60)
         )
         max_batch = self._vision_chunk(
             patches_per_item,

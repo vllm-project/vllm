@@ -29,9 +29,8 @@ from vllm.model_executor.layers.linear import (
     RowParallelLinear,
 )
 from vllm.model_executor.layers.quantization import QuantizationConfig
-from vllm.model_executor.layers.quantization.utils.quant_utils import (
-    GroupShape,
-    scaled_dequantize,
+from vllm.model_executor.layers.quantization.dequant_linear import (
+    DequantLinearMethod,
 )
 from vllm.model_executor.layers.rotary_embedding import get_rope
 from vllm.model_executor.layers.vocab_parallel_embedding import VocabParallelEmbedding
@@ -281,6 +280,17 @@ class Dots3NoteFullAttention(DeepseekV2MLAAttention):
             topk_indices_buffer=topk_indices_buffer,
             reduce_results=False,
         )
+        if self.indexer is not None:
+            # unlike DeepSeek-V3.2, a dots3 FP8 checkpoint also quantizes the
+            # indexer's weights_proj (see `init_indexer_wk_weights_proj`)
+            self.indexer.weights_proj = ReplicatedLinear(
+                config.hidden_size,
+                self.indexer.n_head,
+                bias=False,
+                quant_config=quant_config,
+                prefix=f"{self.indexer.prefix}.weights_proj",
+            )
+            DequantLinearMethod.wrap(self.indexer.weights_proj)
         wrapper = self._modules.pop("mla_attn")
         inner_attention = wrapper.mla_attn
         vllm_config.compilation_config.static_forward_context.pop(
@@ -585,7 +595,6 @@ class Dots3NoteModel(DeepseekV32Model):
         self.device = current_platform.device_type
         self.vocab_size = config.vocab_size
         self.use_sequence_parallel = False
-        self.is_v32 = True
         self._weight_block_size = getattr(quant_config, "weight_block_size", None)
         self.topk_indices_buffer = torch.empty(
             vllm_config.scheduler_config.max_num_batched_tokens,
@@ -630,7 +639,6 @@ class Dots3NoteModel(DeepseekV32Model):
     def _adapt_weights(
         self, weights: Iterable[tuple[str, torch.Tensor]]
     ) -> Iterator[tuple[str, torch.Tensor]]:
-        pending_indexer_fp8: dict[tuple[str, str], dict[str, torch.Tensor]] = {}
         for name, weight in weights:
             if name.startswith("mtp."):
                 continue
@@ -643,41 +651,6 @@ class Dots3NoteModel(DeepseekV32Model):
                         and self.config.layer_types[layer_idx] == "sliding_attention"
                     ):
                         continue
-
-                projection = next(
-                    (
-                        candidate
-                        for candidate in ("wk", "weights_proj")
-                        if f".indexer.{candidate}." in name
-                    ),
-                    None,
-                )
-                is_fp8_weight = (
-                    name.endswith(".weight") and weight.dtype == torch.float8_e4m3fn
-                )
-                is_scale = "weight_scale" in name
-                if projection is not None and (is_fp8_weight or is_scale):
-                    layer_prefix = name.rsplit(f".{projection}.", 1)[0]
-                    key = (layer_prefix, projection)
-                    entry = pending_indexer_fp8.setdefault(key, {})
-                    entry["weight" if is_fp8_weight else "scale"] = weight
-                    if "weight" not in entry or "scale" not in entry:
-                        continue
-                    weight_fp8 = entry["weight"]
-                    scale_inv = entry["scale"]
-                    del pending_indexer_fp8[key]
-                    group_shape = GroupShape(
-                        weight_fp8.shape[0] // scale_inv.shape[0],
-                        weight_fp8.shape[1] // scale_inv.shape[1],
-                    )
-                    dequantized = scaled_dequantize(
-                        weight_fp8,
-                        scale_inv,
-                        group_shape=group_shape,
-                        out_dtype=torch.bfloat16,
-                    )
-                    yield f"{layer_prefix}.{projection}.weight", dequantized
-                    continue
             yield name, _pad_dense_mlp_weight(name, weight, self._weight_block_size)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:

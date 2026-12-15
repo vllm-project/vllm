@@ -8,8 +8,13 @@ A trace has no data, so nothing it feeds reaches memory: its `copy_` is
 recorded, and any other op on it runs on meta copies of its arguments. Ops on
 real tensors alone run for real: `_TargetGuard` makes a loader that reads a
 checkpoint tensor a fallback, and constant writes into one (`fill_`,
-`zero_`) happen, mid-update, and stay out of the plan (post-load processing
-owns padding)."""
+`zero_`) happen, mid-update, and stay out of the plan: replays don't redo
+them. `begin` zero-fills params flagged `fill_on_reload` (padded
+`RoutedExperts` params, `MergedColumnParallelLinear` output padding), so
+padding a loader fills in those stays 0 on replays, e.g. block scales under
+`tp_shard_with_padding` (1 at cold start). Padding a loader fills in
+unflagged params, such as vocab rows, keeps its bytes. Outputs are
+unaffected: the padded weights are 0."""
 
 from collections import defaultdict
 from collections.abc import Callable, Iterator
@@ -231,8 +236,8 @@ _METADATA_OPS = {
     torch.ops.aten.new_full,
 }
 # Writes into a target that do not read it: constants, or copies of tensors
-# that are not checkpoint tensors. They run, and stay out of the plan:
-# post-load processing owns padding.
+# that are not checkpoint tensors. They run, and stay out of the plan (see
+# the module docstring for the padding replays don't reset).
 _CONSTANT_WRITES = {
     torch.ops.aten.copy_,
     torch.ops.aten.fill_,
@@ -245,11 +250,10 @@ class _TargetGuard(TorchDispatchMode):
     """Ops on real tensors alone run for real. One that reads a checkpoint
     tensor (not a view, not only its metadata) makes the last name written
     into that storage (or the name being loaded) a fallback: the direct path
-    would skip it. For example `composed_weight_loader`'s
-    `param.copy_(fn(param))`, a check such as `torch.equal(param, x)`, or
-    a mirror copied from `param`. Reads that bypass the dispatcher
-    (`tolist()` or `numpy()` of a CPU tensor, a raw kernel launch) go
-    unseen."""
+    would skip it. For example `param.copy_(fn(param))`, a check such as
+    `torch.equal(param, x)`, or a mirror copied from `param`. Reads that
+    bypass the dispatcher (`tolist()` or `numpy()` of a CPU tensor, a raw
+    kernel launch) go unseen."""
 
     def __init__(self, sink: _PlanSink):
         super().__init__()
