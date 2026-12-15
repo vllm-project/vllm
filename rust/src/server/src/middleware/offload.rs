@@ -25,10 +25,14 @@ use crate::state::AppState;
 const OFFLOADED_PATHS: &[&str] = &[
     // HTTP routes:
     "/v1/chat/completions",
+    "/v1/chat/completions/render",
     "/v1/completions",
+    "/v1/completions/render",
     "/v1/responses",
+    "/v1/responses/render",
     "/v1/messages",
     "/v1/messages/count_tokens",
+    "/v1/messages/render",
     "/tokenize",
     "/detokenize",
     "/inference/v1/generate",
@@ -126,10 +130,14 @@ mod tests {
     #[test]
     fn offloads_generation_and_tokenization_paths() {
         assert!(should_offload("/v1/chat/completions"));
+        assert!(should_offload("/v1/chat/completions/render"));
         assert!(should_offload("/v1/completions"));
+        assert!(should_offload("/v1/completions/render"));
         assert!(should_offload("/v1/responses"));
+        assert!(should_offload("/v1/responses/render"));
         assert!(should_offload("/v1/messages"));
         assert!(should_offload("/v1/messages/count_tokens"));
+        assert!(should_offload("/v1/messages/render"));
         assert!(should_offload("/tokenize"));
         assert!(should_offload("/detokenize"));
         assert!(should_offload("/inference/v1/generate"));
