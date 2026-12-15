@@ -42,6 +42,10 @@ pub(crate) struct DecodeStream<'a, T: Tokenizer + ?Sized> {
     prefix: String,
     prefix_index: usize,
     prefix_seeded: bool,
+    /// Joint decode from the last `push_token` that left tokens pending, i.e.
+    /// `decode(context ++ pending)`. Used to split the pending group from the
+    /// next token when that token provably does not merge with it.
+    pending_string: Option<String>,
     decoded: AttributedTextBuffer,
 }
 
@@ -60,6 +64,7 @@ impl<'a, T: Tokenizer + ?Sized> DecodeStream<'a, T> {
             prefix: String::new(),
             prefix_index: 0,
             prefix_seeded: prompt_token_ids.is_empty(),
+            pending_string: None,
             decoded: AttributedTextBuffer::default(),
         }
     }
@@ -71,7 +76,49 @@ impl<'a, T: Tokenizer + ?Sized> DecodeStream<'a, T> {
 const SAFE_SUFFIX_MIN: usize = 4;
 const SAFE_SUFFIX_MAX: usize = 6;
 
+/// A UTF-8 character has at most 3 bytes before its last, and every token
+/// that decodes to text holds at least one byte.
+const MAX_PARTIAL_CHAR_TOKENS: usize = 3;
+
 impl<T: Tokenizer + ?Sized> DecodeStream<'_, T> {
+    /// Decide whether `token_id` can be anchored at its own first byte inside
+    /// `new_chunk`, separately from the older tokens still pending.
+    ///
+    /// Pending tokens (an incomplete UTF-8 sequence, or text still empty in
+    /// context) normally share one anchor with the token that completes them,
+    /// because the tokenizer only defines their joint decode. That sharing is
+    /// wrong when the new token does *not* merge with them, e.g. a stray
+    /// incomplete byte followed by a special token or plain ASCII: the joint
+    /// decode is then exactly `decode(pending) ++ decode([token_id])`, and the
+    /// new token's first byte is known. Returns that split offset, or `None`
+    /// when the tokens merge (byte fallback completing a character), when
+    /// nothing is pending, or when the isolated decode is not provably
+    /// consistent with the joint one. `pending` is the joint decode kept from the
+    /// push that left tokens pending. Decoded text is never changed by this;
+    /// only anchor placement is.
+    fn pending_group_split(
+        &self,
+        pending: Option<&str>,
+        token_id: u32,
+        new_chunk: &str,
+    ) -> Result<Option<usize>> {
+        let Some(pending) = pending else {
+            return Ok(None);
+        };
+        let prefix_len = self.prefix.len();
+        let pending_chunk = &pending[pending.floor_char_boundary(prefix_len)..];
+        // Empty pending text: today's shared anchor is already this token's first
+        // byte. Not a prefix: the new token completed the pending character.
+        if pending_chunk.is_empty() || !new_chunk.starts_with(pending_chunk) {
+            return Ok(None);
+        }
+        let own = self.tokenizer.decode(&[token_id], self.skip_special_tokens)?;
+        let independent = !own.is_empty()
+            && new_chunk.len() == pending_chunk.len() + own.len()
+            && new_chunk.ends_with(&own);
+        Ok(independent.then_some(pending_chunk.len()))
+    }
+
     /// Decode prompt-only context for prefix seeding.
     ///
     /// Prompt ids may come from the model vocabulary rather than the local
@@ -97,10 +144,12 @@ impl<T: Tokenizer + ?Sized> DecodeStream<'_, T> {
     }
 
     /// Seed `self.prefix` from the shortest trailing prompt suffix whose
-    /// filtered context is still long enough and whose decoded text has no
-    /// U+FFFD. A clean decode means the suffix starts and ends at valid
-    /// UTF-8/token boundaries, so priming from it is equivalent to priming from
-    /// the full prompt.
+    /// filtered context is still long enough and whose decoded text is
+    /// non-empty and has no U+FFFD. A clean decode means the suffix starts and
+    /// ends at valid UTF-8/token boundaries, so priming from it is equivalent to
+    /// priming from the full prompt. An empty decode (only skipped special
+    /// tokens) says nothing about the text before it, which may end partway
+    /// through a character.
     fn seed_prefix(&mut self) -> Result<()> {
         let prompt_len = self.ids.len();
         if prompt_len > SAFE_SUFFIX_MIN {
@@ -108,7 +157,10 @@ impl<T: Tokenizer + ?Sized> DecodeStream<'_, T> {
             for suffix_len in SAFE_SUFFIX_MIN..=max_try {
                 let start = prompt_len - suffix_len;
                 let (decoded, context_ids) = self.decode_prompt_context(&self.ids[start..])?;
-                if !decoded.contains('\u{FFFD}') && context_ids.len() >= SAFE_SUFFIX_MIN {
+                if !decoded.is_empty()
+                    && !decoded.contains('\u{FFFD}')
+                    && context_ids.len() >= SAFE_SUFFIX_MIN
+                {
                     self.prefix = decoded;
                     self.ids = context_ids;
                     self.prefix_index = self.ids.len();
@@ -118,10 +170,44 @@ impl<T: Tokenizer + ?Sized> DecodeStream<'_, T> {
         }
         let (decoded, context_ids) = self.decode_prompt_context(&self.ids)?;
         self.ids = context_ids;
+        self.prefix_index = self.ids.len();
         if !decoded.ends_with('\u{FFFD}') {
             self.prefix = decoded;
-            self.prefix_index = self.ids.len();
+            return Ok(());
         }
+        // The prompt ends partway through a character. Keep that character's
+        // tokens in the context so it decodes whole once completed (byte
+        // fallback decodes a byte run only as a whole), and keep the prompt
+        // text before it out of the output. A byte-level BPE token can hold
+        // text and partial bytes together, so trimming may give the longer
+        // prefix. Without a clean boundary within reach (a literal U+FFFD
+        // right before the partial character looks the same), the whole
+        // prompt stays in the context so no byte of the character is lost.
+        let mut prefix = decoded.trim_end_matches('\u{FFFD}').to_owned();
+        self.prefix_index = 0;
+        let mut end = self.ids.len();
+        let mut steps = 0;
+        while end > 0 && steps < MAX_PARTIAL_CHAR_TOKENS {
+            end -= 1;
+            // Skipped special tokens and ids the tokenizer cannot map decode
+            // to nothing, so they hold no byte of the character.
+            let id = self.ids[end];
+            if (self.skip_special_tokens && self.tokenizer.is_special_id(id))
+                || self.tokenizer.id_to_token(id).is_none()
+            {
+                continue;
+            }
+            steps += 1;
+            let text = self.tokenizer.decode(&self.ids[..end], self.skip_special_tokens)?;
+            if !text.ends_with('\u{FFFD}') {
+                self.prefix_index = end;
+                if text.len() > prefix.len() {
+                    prefix = text;
+                }
+                break;
+            }
+        }
+        self.prefix = prefix;
         Ok(())
     }
 }
@@ -145,16 +231,40 @@ impl<T: Tokenizer + ?Sized> IncrementalDecoder for DecodeStream<'_, T> {
             || (!produced_text && self.tokenizer.id_to_token(token_id).is_none());
         if zero_width {
             self.decoded.record_zero_width_token(token_id);
-        } else {
-            self.decoded.record_pending_token(token_id);
         }
-
         if !produced_text {
+            if !zero_width {
+                self.decoded.record_pending_token(token_id);
+                self.pending_string = Some(string);
+            }
             return Ok(0);
         }
+
         // Ensure we split at a utf-8 char boundary.
         let new_chunk = &string[string.floor_char_boundary(prefix_len)..];
-        self.decoded.append_visible_text(new_chunk);
+        // Text is released, so the pending group resolves in this push either
+        // way; never carry its joint decode into a later push.
+        let pending = self.pending_string.take();
+        let split = if zero_width {
+            None
+        } else {
+            self.pending_group_split(pending.as_deref(), token_id, new_chunk)?
+        };
+        match split {
+            Some(split) => {
+                // Older pending tokens own the prefix (including any U+FFFD from
+                // an incomplete character); this token owns exactly its own text.
+                self.decoded.append_visible_text(&new_chunk[..split]);
+                self.decoded.record_pending_token(token_id);
+                self.decoded.append_visible_text(&new_chunk[split..]);
+            }
+            None => {
+                if !zero_width {
+                    self.decoded.record_pending_token(token_id);
+                }
+                self.decoded.append_visible_text(new_chunk);
+            }
+        }
         self.ids.drain(..self.prefix_index);
         self.prefix = self.tokenizer.decode(&self.ids, self.skip_special_tokens)?;
         self.prefix_index = self.ids.len();
@@ -184,6 +294,7 @@ impl<T: Tokenizer + ?Sized> IncrementalDecoder for DecodeStream<'_, T> {
             }
         }
         self.decoded.resolve_pending_zero_width();
+        self.pending_string = None;
         self.ids.clear();
         self.prefix.clear();
         self.prefix_index = 0;
@@ -202,6 +313,7 @@ impl<T: Tokenizer + ?Sized> IncrementalDecoder for DecodeStream<'_, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::AddedTokens;
     use crate::test_utils::TestTokenizer;
 
     /// Backend that treats each token ID as a raw byte, producing lossy UTF-8.
@@ -209,11 +321,12 @@ mod tests {
     struct Utf8Backend;
 
     impl Tokenizer for Utf8Backend {
-        fn encode(&self, _text: &str, _add_special_tokens: bool) -> Result<Vec<u32>> {
-            unreachable!()
-        }
-
-        fn encode_ordinary(&self, _text: &str) -> Result<Vec<u32>> {
+        fn encode_with(
+            &self,
+            _text: &str,
+            _add_special_tokens: bool,
+            _added_tokens: AddedTokens,
+        ) -> Result<Vec<u32>> {
             unreachable!()
         }
 
@@ -287,11 +400,12 @@ mod tests {
     struct SpecialTokenBackend;
 
     impl Tokenizer for SpecialTokenBackend {
-        fn encode(&self, _text: &str, _add_special_tokens: bool) -> Result<Vec<u32>> {
-            unreachable!()
-        }
-
-        fn encode_ordinary(&self, _text: &str) -> Result<Vec<u32>> {
+        fn encode_with(
+            &self,
+            _text: &str,
+            _add_special_tokens: bool,
+            _added_tokens: AddedTokens,
+        ) -> Result<Vec<u32>> {
             unreachable!()
         }
 
@@ -433,11 +547,12 @@ mod tests {
     struct NonMonotonicBackend;
 
     impl Tokenizer for NonMonotonicBackend {
-        fn encode(&self, _text: &str, _add_special_tokens: bool) -> Result<Vec<u32>> {
-            unreachable!()
-        }
-
-        fn encode_ordinary(&self, _text: &str) -> Result<Vec<u32>> {
+        fn encode_with(
+            &self,
+            _text: &str,
+            _add_special_tokens: bool,
+            _added_tokens: AddedTokens,
+        ) -> Result<Vec<u32>> {
             unreachable!()
         }
 

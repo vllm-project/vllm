@@ -5,7 +5,7 @@ from typing import Any
 
 import pytest
 import torch
-from transformers import SiglipModel
+from transformers import AutoModel
 
 from ....conftest import IMAGE_ASSETS, HfRunner, PromptImageInput, VllmRunner
 from ...utils import check_embeddings_close
@@ -37,6 +37,7 @@ def _run_test(
     model: str,
     *,
     dtype: str,
+    mm_device_do_normalize: bool,
 ) -> None:
     with vllm_runner(
         model,
@@ -45,7 +46,11 @@ def _run_test(
         enforce_eager=True,
         max_model_len=64,
         gpu_memory_utilization=0.7,
+        mm_device_do_normalize=mm_device_do_normalize,
     ) as vllm_model:
+        mm_config = vllm_model.llm.llm_engine.model_config.multimodal_config
+        assert mm_config.mm_device_do_normalize == mm_device_do_normalize
+
         vllm_outputs_per_case = [
             vllm_model.embed(
                 input_texts,
@@ -77,7 +82,7 @@ def _run_test(
             name_1="mixed_image",
         )
 
-    with hf_runner(model, dtype=dtype, auto_cls=SiglipModel) as hf_model:
+    with hf_runner(model, dtype=dtype, auto_cls=AutoModel) as hf_model:
         hf_outputs_per_case = []
         for input_texts, input_images, tokenization_kwargs in input_cases:
             all_inputs = hf_model.get_inputs(
@@ -91,9 +96,8 @@ def _run_test(
                 inputs = hf_model.wrap_device(inputs)
 
                 if "pixel_values" in inputs:
-                    pooled_output = hf_model.model.get_image_features(
-                        pixel_values=inputs.pixel_values,
-                    )
+                    inputs.pop("input_ids", None)
+                    pooled_output = hf_model.model.get_image_features(**inputs)
                 else:
                     pooled_output = hf_model.model.get_text_features(
                         input_ids=inputs.input_ids,
@@ -115,7 +119,12 @@ def _run_test(
         )
 
 
-@pytest.mark.parametrize("model", MODELS)
+@pytest.mark.parametrize(
+    ("model", "mm_device_do_normalize"),
+    [(model, normalize) for model in MODELS for normalize in (True, False)]
+    # NaFlex patches are normalized by the HF processor.
+    + [("google/siglip2-base-patch16-naflex", False)],
+)
 @pytest.mark.parametrize("dtype", ["float"])
 def test_models(
     hf_runner,
@@ -123,6 +132,7 @@ def test_models(
     image_assets,
     model: str,
     dtype: str,
+    mm_device_do_normalize: bool,
 ) -> None:
     text_images = [None] * len(HF_TEXT_PROMPTS)
     images = [asset.pil_image for asset in image_assets]
@@ -149,7 +159,8 @@ def test_models(
     _run_test(
         hf_runner,
         vllm_runner,
-        input_cases,  # type: ignore[arg-type]
+        input_cases,
         model,
         dtype=dtype,
+        mm_device_do_normalize=mm_device_do_normalize,
     )

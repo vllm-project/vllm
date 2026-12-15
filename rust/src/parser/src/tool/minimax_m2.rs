@@ -1,15 +1,21 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+use vllm_tokenizer::DecodedText;
 use winnow::ascii::{multispace0 as ws0, multispace1 as ws1};
 use winnow::combinator::{alt, delimited, eof, repeat, seq, terminated};
 use winnow::prelude::*;
 use winnow::stream::Partial;
 use winnow::token::{literal, rest, take_until};
+use xgrammar_structural_tag::format::Format;
 
 use super::parameters::ToolSchemas;
 use super::utils::{MarkerScanState, parse_buffered_event, safe_text_len_mul, take_until_marker};
-use super::{Result, ToolCallDelta, ToolParser, ToolParserOutput};
+use super::{
+    JsonStyle, Result, ToolCallDelta, ToolParser, ToolParserContext, ToolParserError,
+    ToolParserOutput,
+};
+use crate::output_grammar::{self, OutputGrammarContext, OutputGrammarError};
 use crate::tool::{StructuralTagBuilder, Tool};
 
 const TOOL_CALL_START: &str = "<minimax:tool_call>";
@@ -85,7 +91,9 @@ impl MinimaxM2ToolParser {
             }
             MinimaxM2Event::Invoke { name, raw_params } => {
                 let arguments = self.tool_parameters.convert_params_with_schema(&name, raw_params);
-                let arguments = serde_json::to_string(&arguments)
+                // The template renders JSON values with Python separators.
+                let arguments = JsonStyle::Spaced
+                    .to_string(&arguments)
                     .map_err(|error| parsing_failed!("failed to serialize arguments: {}", error))?;
 
                 output.push_call(ToolCallDelta {
@@ -106,22 +114,51 @@ impl MinimaxM2ToolParser {
         self.emitted_tool_count = 0;
         std::mem::take(&mut self.buffer)
     }
+
+    pub fn create(ctx: ToolParserContext<'_>) -> Result<Box<dyn ToolParser>> {
+        Ok(Box::new(Self::new(ctx.tools)))
+    }
 }
 
 impl ToolParser for MinimaxM2ToolParser {
-    fn create(tools: &[Tool]) -> Result<Box<dyn ToolParser>>
-    where
-        Self: Sized + 'static,
-    {
-        Ok(Box::new(Self::new(tools)))
-    }
-
     fn structural_tag_builder(&self) -> Option<&dyn StructuralTagBuilder> {
         Some(xgrammar_structural_tag::Model::Minimax.builder())
     }
 
-    fn parse_into(&mut self, chunk: &str, output: &mut ToolParserOutput) -> Result<()> {
-        self.buffer.push_str(chunk);
+    fn build_call_format(
+        &self,
+        ctx: &OutputGrammarContext<'_>,
+    ) -> output_grammar::Result<Option<Format>> {
+        let Some(format) =
+            output_grammar::visible_format_from_builder(self.structural_tag_builder(), ctx, false)?
+        else {
+            return Ok(None);
+        };
+
+        // The MiniMax builder's reasoning=false form retains the empty
+        // thinking close and separator used by its chat template. Strip that
+        // fixed prefix so the initialized reasoning parser can supply the
+        // actual reasoning phase.
+        let Format::Sequence(sequence) = format else {
+            return Err(OutputGrammarError::UnexpectedBuilderFormat { builder: "minimax" });
+        };
+        let [
+            Format::ConstString(empty_think),
+            Format::ConstString(separator),
+            visible,
+        ] = sequence.elements.as_slice()
+        else {
+            return Err(OutputGrammarError::UnexpectedBuilderFormat { builder: "minimax" });
+        };
+        if empty_think.value != "\n</think>\n\n" || separator.value != "\n\n" {
+            return Err(OutputGrammarError::UnexpectedBuilderFormat { builder: "minimax" });
+        }
+
+        Ok(Some(visible.clone()))
+    }
+
+    fn parse_into(&mut self, chunk: DecodedText, output: &mut ToolParserOutput) -> Result<()> {
+        self.buffer.push_str(&chunk.text);
 
         while let Some((event, consumed_len)) = parse_buffered_event(&self.buffer, |input| {
             parse_next_minimax_m2_event(input, &mut self.mode)
@@ -140,7 +177,9 @@ impl ToolParser for MinimaxM2ToolParser {
                 output.push_text(&self.buffer);
             }
             MinimaxM2Mode::ToolBlock { .. } => {
-                return Err(parsing_failed!("incomplete MiniMax M2 tool call"));
+                return Err(ToolParserError::IncompleteToolCall {
+                    parser: "MiniMax M2",
+                });
             }
             MinimaxM2Mode::Done => {}
         }
@@ -607,7 +646,8 @@ mod tests {
 
     #[test]
     fn tool_framing_preserves_body_whitespace_across_chunk_boundaries() {
-        assert_tool_framing_preserves_body_whitespace::<MinimaxM2ToolParser>(
+        assert_tool_framing_preserves_body_whitespace(
+            MinimaxM2ToolParser::create,
             "\n",
             "<minimax:tool_call><invoke name=\"get_weather\"></invoke></minimax:tool_call>",
         );

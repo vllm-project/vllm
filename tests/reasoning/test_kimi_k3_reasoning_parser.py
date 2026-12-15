@@ -1,15 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from typing import cast
+
 import pytest
 
 from vllm.entrypoints.generate.base.protocol import DeltaMessage
 from vllm.entrypoints.openai.chat_completion.protocol import (
     ChatCompletionRequest,
 )
+from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
 from vllm.parser.kimi_k3 import KimiK3Parser
 from vllm.parser.parser_manager import ParserManager
 from vllm.reasoning.kimi_k3_reasoning_parser import KimiK3ReasoningParser
+from vllm.tokenizers import TokenizerLike
 
 pytestmark = pytest.mark.skip_global_cleanup
 
@@ -19,18 +23,32 @@ SEP = "<|sep|>"
 THINK_OPEN = f"{OPEN}think{SEP}"
 THINK_CLOSE = f"{CLOSE}think{SEP}"
 RESPONSE_OPEN = f"{OPEN}response{SEP}"
+OPEN_IDS = [1, 2, 3]
+CLOSE_IDS = [4, 2, 3]
+RESPONSE_OPEN_IDS = [ord(ch) for ch in RESPONSE_OPEN]
 
 
 class DummyTokenizer:
+    def __len__(self) -> int:
+        return 1
+
     def get_vocab(self) -> dict[str, int]:
         return {}
 
-    def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+    def encode(self, text: str, *args, **kwargs) -> list[int]:
         if text == THINK_OPEN:
             return [1, 2, 3]
         if text == THINK_CLOSE:
             return [4, 2, 3]
         return [ord(ch) for ch in text]
+
+    def decode(self, ids: list[int], *args, **kwargs) -> str:
+        pieces = {1: OPEN, 2: "think", 3: SEP, 4: CLOSE, 5: "response"}
+        return "".join(pieces.get(i) or chr(i) for i in ids)
+
+
+def _dummy_tokenizer() -> TokenizerLike:
+    return cast(TokenizerLike, DummyTokenizer())
 
 
 class ReasoningOnlyParser(KimiK3Parser):
@@ -81,7 +99,7 @@ def test_extract_reasoning_with_generation_prefix_consumed():
 
 
 def test_delegating_parser_strips_response_wrapper_without_tool_parser():
-    parser = ReasoningOnlyParser(DummyTokenizer())
+    parser = ReasoningOnlyParser(_dummy_tokenizer())
     request = ChatCompletionRequest(model="test-model", messages=[])
 
     reasoning, content, tool_calls = parser.parse(
@@ -117,6 +135,54 @@ def test_is_reasoning_end_ignores_stale_close_from_prior_turn():
     assert parser.is_reasoning_end([*stale_close, *new_open, *stale_close])
     # open with no close yet -> not ended
     assert not parser.is_reasoning_end([*new_open])
+
+
+@pytest.mark.parametrize(
+    ("token_ids", "expected"),
+    [
+        pytest.param(
+            [*OPEN_IDS, 9, 10, *CLOSE_IDS, *RESPONSE_OPEN_IDS, 11],
+            2,
+            id="open_and_close_markers",
+        ),
+        pytest.param(
+            [9, 10, *CLOSE_IDS, *RESPONSE_OPEN_IDS, 11],
+            2,
+            id="open_marker_consumed_as_generation_prefix",
+        ),
+        pytest.param([*RESPONSE_OPEN_IDS, 11, 12], 0, id="response_only"),
+        pytest.param([*OPEN_IDS, 9, 10], 2, id="unterminated_after_open"),
+        pytest.param([9, 10, 11], 3, id="unterminated_without_markers"),
+        pytest.param([], 0, id="empty"),
+        pytest.param([9, 4, 2, 10], 4, id="partial_close_marker_is_reasoning"),
+        pytest.param(
+            [*OPEN_IDS, 9, *RESPONSE_OPEN_IDS, 11],
+            1,
+            id="response_open_inside_open_think_ends_reasoning",
+        ),
+    ],
+)
+def test_count_reasoning_tokens_matches_think_channel(token_ids, expected):
+    """reasoning_tokens must cover exactly what extract_reasoning labels as
+    reasoning: marker tokens are excluded and a consumed generation prefix
+    means the output starts inside the think channel."""
+    parser = KimiK3ReasoningParser(DummyTokenizer())
+
+    assert parser.count_reasoning_tokens(token_ids) == expected
+
+
+def test_count_reasoning_tokens_is_zero_when_thinking_disabled():
+    parser = KimiK3ReasoningParser(
+        DummyTokenizer(), chat_template_kwargs={"thinking": False}
+    )
+
+    assert parser.count_reasoning_tokens([*OPEN_IDS, 9, 10, *CLOSE_IDS]) == 0
+
+
+def test_count_reasoning_tokens_through_delegating_parser():
+    parser = ReasoningOnlyParser(_dummy_tokenizer())
+
+    assert parser.count_reasoning_tokens([*OPEN_IDS, 9, *CLOSE_IDS, 11]) == 1
 
 
 def test_streaming_split_open_marker_is_held_back():
@@ -202,7 +268,8 @@ def test_thinking_disabled_streams_content():
 
 def test_delegating_parser_thinking_false_streams_response_content():
     parser = ReasoningOnlyParser(
-        DummyTokenizer(), chat_template_kwargs={"thinking": False}
+        _dummy_tokenizer(),
+        chat_template_kwargs={"thinking": False},
     )
     request = ChatCompletionRequest(
         model="test-model",
@@ -239,19 +306,20 @@ def test_delegating_parser_thinking_false_streams_response_content():
     assert closed is None
 
 
-def test_adjust_request_keeps_xtml_markers_contiguous():
+@pytest.mark.parametrize(
+    "req",
+    [
+        ChatCompletionRequest(model="test-model", messages=[]),
+        ResponsesRequest(model="test-model", input="hi"),
+    ],
+)
+def test_adjust_request_keeps_xtml_markers_contiguous(req):
     parser = KimiK3ReasoningParser(DummyTokenizer())
-    request = ChatCompletionRequest(model="test-model", messages=[])
 
-    adjusted = parser.adjust_request(request)
+    adjusted = parser.adjust_request(req)
 
     assert adjusted.skip_special_tokens is False
-    if hasattr(adjusted, "spaces_between_special_tokens"):
-        assert adjusted.spaces_between_special_tokens is False
-
-
-OPEN_IDS = [1, 2, 3]
-CLOSE_IDS = [4, 2, 3]
+    assert adjusted.spaces_between_special_tokens is False
 
 
 def _reference_is_reasoning_end(input_ids: list[int]) -> bool:
@@ -343,3 +411,217 @@ def test_reasoning_end_matches_reference_over_marker_dense_sequences(seed):
             assert parser.is_reasoning_end_streaming(
                 full, delta
             ) == _reference_is_reasoning_end(full), (head, delta)
+
+
+# On ~1M-token prompts K3 sometimes skips the pre-filled think channel: it writes
+# the reply directly and closes it with the response closer, never emitting
+# <|close|>think<|sep|> or <|open|>response<|sep|>.
+RESPONSE_CLOSE = f"{CLOSE}response{SEP}"
+MESSAGE_CLOSE = f"{CLOSE}message{SEP}"
+REPLY = "To find it:\n\n1. **Convert** the coordinates."
+
+
+def _ids(text: str) -> list[int]:
+    return DummyTokenizer().encode(text)
+
+
+@pytest.mark.parametrize("prefix", ["", THINK_OPEN], ids=["prefix-consumed", "open"])
+@pytest.mark.parametrize("tail", [RESPONSE_CLOSE + MESSAGE_CLOSE, RESPONSE_CLOSE])
+def test_extract_reasoning_skipped_think_channel_is_content(prefix, tail):
+    parser = KimiK3ReasoningParser(DummyTokenizer())
+    request = ChatCompletionRequest(model="test-model", messages=[])
+
+    reasoning, content = parser.extract_reasoning_content(
+        prefix + REPLY + tail, request
+    )
+
+    assert reasoning is None
+    assert content == REPLY
+
+
+def test_delegating_parser_returns_skipped_think_reply_as_content():
+    parser = ReasoningOnlyParser(_dummy_tokenizer())
+    request = ChatCompletionRequest(model="test-model", messages=[])
+
+    reasoning, content, tool_calls = parser.parse(
+        REPLY + RESPONSE_CLOSE + MESSAGE_CLOSE, request
+    )
+
+    assert reasoning is None
+    assert content == REPLY
+    assert tool_calls == []
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        f"step{THINK_CLOSE}{RESPONSE_OPEN}answer{RESPONSE_CLOSE}{MESSAGE_CLOSE}",
+        f"{THINK_OPEN}step{THINK_CLOSE}{RESPONSE_OPEN}answer{RESPONSE_CLOSE}",
+    ],
+)
+def test_response_close_after_a_closed_think_channel_keeps_the_reasoning(text):
+    parser = KimiK3ReasoningParser(DummyTokenizer())
+    request = ChatCompletionRequest(model="test-model", messages=[])
+
+    reasoning, content = parser.extract_reasoning_content(text, request)
+
+    assert reasoning == "step"
+    assert content == "answer"
+
+
+def test_is_reasoning_end_on_a_skipped_think_channel():
+    parser = KimiK3ReasoningParser(DummyTokenizer())
+    reply = [*OPEN_IDS, *_ids(REPLY)]
+
+    assert parser.is_reasoning_end(reply) is False
+    assert parser.is_reasoning_end([*reply, *_ids(RESPONSE_CLOSE)]) is True
+    # A prior turn's response closer in the prompt does not end this turn.
+    prompt = [*_ids("answer" + RESPONSE_CLOSE + MESSAGE_CLOSE), *OPEN_IDS]
+    assert parser.is_reasoning_end(prompt) is False
+    assert parser.is_reasoning_end_streaming(
+        [*reply, *_ids(RESPONSE_CLOSE)], _ids(RESPONSE_CLOSE)[-2:]
+    )
+
+
+def _stream(parser, chunks, prompt_token_ids):
+    request = ChatCompletionRequest(model="test-model", messages=[])
+    reasoning, content = "", ""
+    for i, chunk in enumerate(chunks):
+        delta = parser.parse_delta(
+            delta_text=chunk,
+            delta_token_ids=_ids(chunk)
+            if chunk not in (THINK_OPEN, THINK_CLOSE)
+            else (OPEN_IDS if chunk == THINK_OPEN else CLOSE_IDS),
+            request=request,
+            prompt_token_ids=prompt_token_ids,
+            finished=i == len(chunks) - 1,
+        )
+        if delta is not None:
+            reasoning += delta.reasoning or ""
+            content += delta.content or ""
+    return reasoning, content
+
+
+@pytest.mark.parametrize(
+    "chunks",
+    [
+        [
+            "To find it:",
+            "\n\n1. **Convert** the coordinates.",
+            RESPONSE_CLOSE,
+            MESSAGE_CLOSE,
+        ],
+        # The closer split across steps must not leak into either field.
+        [
+            "To find it:\n\n1. **Convert** the coordinates.",
+            CLOSE,
+            "response",
+            SEP,
+            MESSAGE_CLOSE,
+        ],
+        [REPLY + RESPONSE_CLOSE + MESSAGE_CLOSE],
+    ],
+    ids=["closer-whole", "closer-split", "one-chunk"],
+)
+def test_streaming_skipped_think_channel_delivers_the_reply_as_content(chunks):
+    parser = ReasoningOnlyParser(_dummy_tokenizer())
+
+    reasoning, content = _stream(parser, chunks, prompt_token_ids=OPEN_IDS)
+
+    assert content == REPLY
+    # What had already streamed as reasoning cannot be recalled; it is the reply
+    # (or a prefix of it) and never carries a marker fragment.
+    assert REPLY.startswith(reasoning)
+    assert "<|" not in reasoning
+
+
+def test_streaming_closed_think_channel_is_unchanged():
+    parser = ReasoningOnlyParser(_dummy_tokenizer())
+    chunks = [
+        "step",
+        THINK_CLOSE,
+        RESPONSE_OPEN + "answer",
+        RESPONSE_CLOSE,
+        MESSAGE_CLOSE,
+    ]
+
+    reasoning, content = _stream(parser, chunks, prompt_token_ids=OPEN_IDS)
+
+    assert reasoning == "step"
+    assert content == "answer"
+
+
+class StructuralTokenizer(DummyTokenizer):
+    """Response markers get their own ids too; the same text inside a longer
+    string is ordinary characters, as with K3's special tokens."""
+
+    def encode(self, text: str, *args, **kwargs) -> list[int]:
+        markers = {RESPONSE_OPEN: [1, 5, 3], RESPONSE_CLOSE: [4, 5, 3]}
+        return markers.get(text) or super().encode(text)
+
+
+def _parse_pieces(pieces: list[str], *, streaming: bool) -> tuple[str, str]:
+    """Run model output pieces, one token-id chunk each, through the parser."""
+    tokenizer = StructuralTokenizer()
+    parser = ReasoningOnlyParser(cast(TokenizerLike, tokenizer))
+    request = ChatCompletionRequest(model="test-model", messages=[])
+    if not streaming:
+        reasoning, content, _ = parser.parse(
+            "".join(pieces),
+            request,
+            model_output_token_ids=[i for p in pieces for i in tokenizer.encode(p)],
+        )
+        return reasoning or "", content or ""
+    reasoning, content = "", ""
+    for i, piece in enumerate(pieces):
+        delta = parser.parse_delta(
+            delta_text=piece,
+            delta_token_ids=tokenizer.encode(piece),
+            request=request,
+            prompt_token_ids=OPEN_IDS,
+            finished=i == len(pieces) - 1,
+        )
+        if delta is not None:
+            reasoning += delta.reasoning or ""
+            content += delta.content or ""
+    return reasoning, content
+
+
+@pytest.mark.parametrize("streaming", [False, True], ids=["full", "streaming"])
+def test_response_close_quoted_in_reasoning_is_not_a_skipped_think_channel(streaming):
+    """Only the marker's token ids leave the think channel, not its spelling."""
+    quoted = f"The block ends with {RESPONSE_CLOSE} so I answer."
+    pieces = [
+        *quoted,
+        THINK_CLOSE,
+        RESPONSE_OPEN,
+        "Answer.",
+        RESPONSE_CLOSE,
+        MESSAGE_CLOSE,
+    ]
+
+    assert _parse_pieces(pieces, streaming=streaming) == (quoted, "Answer.")
+
+
+@pytest.mark.parametrize("streaming", [False, True], ids=["full", "streaming"])
+@pytest.mark.parametrize("thought", ["", "step"])
+def test_response_opener_without_think_close_ends_reasoning(thought, streaming):
+    """No marker fragment reaches either field when the reply is then closed."""
+    pieces = [thought, RESPONSE_OPEN, "Ans", "wer.", RESPONSE_CLOSE, MESSAGE_CLOSE]
+    pieces = [p for p in pieces if p]
+
+    assert _parse_pieces(pieces, streaming=streaming) == (thought, "Answer.")
+
+
+def test_end_detection_and_token_count_follow_implicit_think_exits():
+    tokenizer = StructuralTokenizer()
+    parser = ReasoningOnlyParser(cast(TokenizerLike, tokenizer))
+    reply = tokenizer.encode(REPLY)
+    opener = tokenizer.encode(RESPONSE_OPEN)
+    closer = tokenizer.encode(RESPONSE_CLOSE)
+
+    assert parser.is_reasoning_end([*OPEN_IDS, *reply]) is False
+    assert parser.is_reasoning_end([*OPEN_IDS, *reply, *opener]) is True
+    # A skipped-channel reply holds no reasoning tokens.
+    assert parser.count_reasoning_tokens([*reply, *closer]) == 0
+    assert parser.count_reasoning_tokens([*reply, *opener, *reply]) == len(reply)
