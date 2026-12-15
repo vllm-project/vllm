@@ -3107,13 +3107,15 @@ __launch_bounds__(NUM_THREADS, 3) void paged_attention_ll4mi_QKV_mfma16_kernel(
         vout[h] = shared_logits[offset1][offset2][local_head_idx][offset3];
       }
 
-      const int hsz_maxp_mult = HEAD_SIZE * max_num_partitions;
+      const int64_t hsz_maxp_mult =
+          static_cast<int64_t>(HEAD_SIZE * max_num_partitions);
       scalar_t* out_ptr = out + seq_idx * total_num_heads * hsz_maxp_mult +
                           partition_idx * HEAD_SIZE;
       for (int h = 0; h < GQA_RATIO2; h++) {
         const int local_head_idx = 2 * h + rowid;
         if (local_head_idx < GQA_RATIO) {
-          const int out_head_idx = wg_start_head_idx + local_head_idx;
+          const int64_t out_head_idx =
+              static_cast<int64_t>(wg_start_head_idx + local_head_idx);
           scalar_t* out_ptr2 = out_ptr + out_head_idx * hsz_maxp_mult;
           scalar_t* out_ptr3 = out_ptr2 + head_elem_idx;
           _B16x8* out_ptr_B16x8 = reinterpret_cast<_B16x8*>(out_ptr3);
