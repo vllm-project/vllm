@@ -278,6 +278,14 @@ def test_mooncake_consumer_is_supported(supported_vllm_config):
     assert specialized_decode_config(supported_vllm_config) == DecodeConfig(q=8)
 
 
+def test_nixl_consumer_is_supported(supported_vllm_config):
+    supported_vllm_config.kv_transfer_config = KVTransferConfig(
+        kv_connector="NixlConnector",
+        kv_role="kv_consumer",
+    )
+    assert specialized_decode_config(supported_vllm_config) == DecodeConfig(q=8)
+
+
 @pytest.mark.parametrize(
     "connector", ["SimpleCPUOffloadConnector", "OffloadingConnector"]
 )
@@ -292,7 +300,6 @@ def test_step_level_offloading_is_supported(supported_vllm_config, connector):
 @pytest.mark.parametrize(
     "overrides",
     [
-        {"kv_connector": "NixlConnector"},
         {"kv_connector": "MultiConnector"},
         {
             "kv_connector": ExampleConnector.__name__,
@@ -392,10 +399,15 @@ def test_mla_without_m1_runs_vllm_ops(on_mi355x, monkeypatch, over, env, why):
         (
             {
                 "kv_transfer_config": KVTransferConfig(
-                    kv_connector="NixlConnector", kv_role="kv_consumer"
+                    kv_connector=ExampleConnector.__name__,
+                    kv_role="kv_consumer",
+                    kv_connector_module_path=__name__,
                 )
             },
-            "KV transfer connectors",
+            (
+                "KV connector ExampleConnector requires wait_for_layer_load and "
+                "save_kv_layer, which fused decode paths do not call"
+            ),
         ),
         ({"speculative_config.num_speculative_tokens": 16}, "more than 15"),
         ({"speculative_config.enable_adaptive_verification": True}, "adaptive"),

@@ -41,10 +41,13 @@ Speculative decoding, multimodal inputs, LoRA, prefix caching, sleep/wake,
 external weight transfer, KV connectors that require per-layer hooks, prompt
 embeddings, alternate KV/SSM paths, model-weight offload, DBO, EPLB,
 expert/sequence/context parallelism and W8A8 shared projections are initially
-unqualified for explicit specialization. `OffloadingConnector` and
-`SimpleCPUOffloadConnector` transfer around the forward and are admitted; the
-other restrictions still apply. These restrictions are a validation boundary,
-not a claim that the native operator cannot support other configurations.
+unqualified for explicit specialization. NIXL connectors,
+`OffloadingConnector`, `SimpleCPUOffloadConnector`, `UMBPStoreConnector`, and
+MoRIIO/Mooncake consumers transfer around the forward and are admitted; a
+`MultiConnector` must be nonempty and all its children must qualify. The other
+restrictions, including disabled prefix caching, still apply. These
+restrictions are a validation boundary, not a claim that the native operator
+cannot support other configurations.
 
 Software validation uses driver `1.15.39122+11`, Level-Zero V2 device runtime
 `20.2.0`, PyTorch `2.14.0+xpu`, and a companion `vllm-xpu-kernels` build

@@ -32,11 +32,13 @@ all known reasons.
 KV connectors must both transfer around the forward rather than requiring
 per-layer hooks and restore whole blocks produced by the same KV cache layout
 (`only_restores_canonical_kv`). `UMBPStoreConnector` supports these contracts
-in embedded and standalone modes. `SimpleCPUOffloadConnector` requires
-`canonical_kv: true` with the CPU backend; `OffloadingConnector` remains
-refused because it may restore noncanonical KV. Keep async loading and the
-hybrid KV cache manager enabled so both the FP8 attention KV and sparse-indexer
-K caches can be restored.
+with its default `key_namespace="auto"` in embedded and standalone modes.
+`SimpleCPUOffloadConnector` requires `canonical_kv: true` with the CPU backend;
+a Mooncake consumer likewise requires `canonical_kv: true`.
+`OffloadingConnector`, NIXL, and MoRIIO remain refused because they may restore
+noncanonical KV. A `MultiConnector` must be nonempty, and every child must meet
+both requirements. Keep async loading and the hybrid KV cache manager enabled
+so both the FP8 attention KV and sparse-indexer K caches can be restored.
 
 ## Fail-stop
 

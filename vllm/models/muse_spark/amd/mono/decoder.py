@@ -17,6 +17,9 @@ import torch
 from torch import nn
 
 from vllm.config import CUDAGraphMode
+from vllm.distributed.kv_transfer.kv_connector.utils import (
+    unsupported_kv_connector_for_fused_decode,
+)
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention.attention import get_attention_context
@@ -322,11 +325,9 @@ def deployment_refusals(
         reasons.append("sleep mode on")
     if vllm_config.weight_transfer_config is not None:
         reasons.append("weight transfer on")
-    if vllm_config.kv_transfer_config is not None:
-        reasons.append("KV connector on")
+    if reason := unsupported_kv_connector_for_fused_decode(vllm_config):
+        reasons.append(reason)
     cache = vllm_config.cache_config
-    if getattr(cache, "kv_offloading_size", None):
-        reasons.append("KV offloading on")
     if cache.cache_dtype not in ("auto", "bfloat16"):
         reasons.append(f"kv_cache_dtype={cache.cache_dtype} (kernel: bf16)")
     if vllm_config.model_config.dtype != torch.bfloat16:
