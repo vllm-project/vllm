@@ -260,6 +260,9 @@ from vllm.model_executor.kernels.linear.nvfp4.marlin import (
 from vllm.model_executor.kernels.linear.nvfp4.pytorch import (
     TorchNvFp4LinearKernel,
 )
+from vllm.model_executor.kernels.linear.nvfp4.rdna4_flydsl import (
+    Rdna4FlydslNvFp4LinearKernel,
+)
 from vllm.model_executor.kernels.linear.requantization_source import (
     FakeFp8LinearKernel,
     FakeInt8LinearKernel,
@@ -403,6 +406,7 @@ _LINEAR_BACKEND_KERNEL_MAP: dict[str, set[type[LinearKernel]]] = {
         AiterTritonMxfp8LinearKernel,
         AiterMxfp4LinearKernel,
     },
+    "flydsl": {Rdna4FlydslNvFp4LinearKernel},
     "machete": {
         MacheteLinearKernel,
     },
@@ -656,6 +660,7 @@ _POSSIBLE_NVFP4_KERNELS: dict[PlatformEnum, list[type[NvFp4LinearKernel]]] = {
     ],
     PlatformEnum.ROCM: [
         EmulationNvFp4LinearKernel,
+        Rdna4FlydslNvFp4LinearKernel,
     ],
 }
 
@@ -1357,12 +1362,13 @@ def init_nvfp4_linear_kernel(
     if LinearKernelOracle.maybe_skip_for_requantization_source():
         return FakeNvFp4LinearKernel()
 
-    config = NvFp4LinearLayerConfig(act_dtype=act_dtype)
+    config = NvFp4LinearLayerConfig(act_dtype=act_dtype, use_a16=use_a16)
     a16_kernels = (
         B12xNvFp4W4A16LinearKernel,
         FlashInferCuteDslNvFp4W4A16LinearKernel,
         MarlinNvFp4LinearKernel,
         HummingNvFp4LinearKernel,
+        Rdna4FlydslNvFp4LinearKernel,
     )
 
     # VLLM_BATCH_INVARIANT forces deterministic execution: Humming for W4A16,
@@ -1427,6 +1433,9 @@ def init_nvfp4_linear_kernel(
     # Auto-select from registry (or --linear-backend filtered).
     platform = current_platform._enum
     possible = list(_POSSIBLE_NVFP4_KERNELS.get(platform, []))
+    # FP8 activation rounding changes the numerics. Require an explicit opt-in.
+    if linear_backend != "flydsl" and Rdna4FlydslNvFp4LinearKernel in possible:
+        possible.remove(Rdna4FlydslNvFp4LinearKernel)
     if use_a16:
         possible = [kernel for kernel in possible if kernel in a16_kernels]
 
@@ -1588,6 +1597,7 @@ __all__ = [
     "EmulationMxfp8LinearKernel",
     "CutlassNvFp4LinearKernel",
     "EmulationNvFp4LinearKernel",
+    "Rdna4FlydslNvFp4LinearKernel",
     "FbgemmNvFp4LinearKernel",
     "FlashInferCuteDslNvFp4LinearKernel",
     "FlashInferCuteDslNvFp4W4A16LinearKernel",

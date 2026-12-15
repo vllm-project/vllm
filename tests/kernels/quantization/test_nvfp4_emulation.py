@@ -14,11 +14,15 @@ from nvfp4_utils import (
 from safetensors import safe_open
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
+from vllm import _custom_ops as ops
 from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.config.kernel import KernelConfig
 from vllm.model_executor.kernels.linear import init_nvfp4_linear_kernel
 from vllm.model_executor.kernels.linear.nvfp4.emulation import (
     EmulationNvFp4LinearKernel,
+)
+from vllm.model_executor.kernels.linear.nvfp4.rdna4_flydsl import (
+    Rdna4FlydslNvFp4LinearKernel,
 )
 from vllm.model_executor.layers.fused_moe import override_config
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
@@ -994,6 +998,79 @@ def test_nvfp4_dense_emulation(
         torch.testing.assert_close(actual, saved, atol=0, rtol=0)
     assert torch.equal(layer.weight, original_weight)
     assert torch.equal(layer.weight_scale.view(torch.uint8), original_scale)
+
+
+@pytest.mark.skipif(
+    not Rdna4FlydslNvFp4LinearKernel.is_supported()[0],
+    reason="Requires RDNA 4 and FlyDSL >= 0.4.1",
+)
+@pytest.mark.parametrize(
+    "m,n,k,use_a16,dtype",
+    [
+        (1, 32, 64, False, torch.bfloat16),
+        (19, 71, 48, True, torch.bfloat16),
+        (17, 71, 272, True, torch.float16),
+        (64, 128, 256, False, torch.float16),
+        (129, 71, 272, True, torch.bfloat16),
+    ],
+)
+def test_rdna4_nvfp4_flydsl(
+    m: int, n: int, k: int, use_a16: bool, dtype: torch.dtype
+) -> None:
+    """Exercise register and LDS tiles, uneven panels and replay with new row scales."""
+    set_random_seed(47)
+    key = "nvfp4_w4a16" if use_a16 else "nvfp4_w4a4"
+    config = KernelConfig(linear_backend_per_quant={key: "flydsl"})
+    with set_current_vllm_config(VllmConfig(kernel_config=config)):
+        kernel = init_nvfp4_linear_kernel(use_a16=use_a16, act_dtype=dtype)
+    assert isinstance(kernel, Rdna4FlydslNvFp4LinearKernel)
+
+    layer = torch.nn.Module()
+    layer.weight = torch.nn.Parameter(
+        torch.randint(256, (n, k // 2), device="cuda", dtype=torch.uint8),
+        requires_grad=False,
+    )
+    layer.weight_scale = torch.nn.Parameter(
+        torch.rand(n, k // 16, device="cuda").to(torch.float8_e4m3fn),
+        requires_grad=False,
+    )
+    layer.weight_global_scale = torch.tensor(0.125, device="cuda")
+    if not use_a16:
+        layer.input_global_scale_inv = torch.tensor(3.0, device="cuda")
+    weight = break_fp4_bytes(layer.weight, torch.float32)
+    group_scales = layer.weight_scale.float()
+    kernel.process_weights_after_loading(layer)
+    x = torch.randn(1, m, k, device="cuda", dtype=dtype)
+    bias = torch.randn(n, device="cuda", dtype=dtype)
+
+    def reference():
+        tokens = x.view(m, k)
+        if not use_a16:
+            tokens = ref_nvfp4_quant_dequant(tokens, layer.input_global_scale_inv, 16)
+        a, scales = ops.scaled_fp8_quant(tokens, use_per_token_if_dynamic=True)
+        # Apply each K16 scale to its dot product in FP32 before output rounding.
+        y = torch.zeros(m, n, device=x.device, dtype=torch.float32)
+        for group, (a16, w16) in enumerate(
+            zip(a.float().split(16, 1), weight.split(16, 1))
+        ):
+            y.addcmul_(a16 @ w16.T, group_scales[:, group])
+        y = y * layer.weight_global_scale * scales
+        return y.to(dtype).unsqueeze(0)
+
+    actual = kernel.apply_weights(layer, x)
+    torch.testing.assert_close(actual, reference())
+    assert kernel.apply_weights(layer, x[:, :0]).shape == (1, 0, n)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = kernel.apply_weights(layer, x, bias)
+    x.normal_()
+    if m > 1:
+        x[:, 0].zero_()
+        x[:, -1].mul_(4)
+    graph.replay()
+    eager = kernel.apply_weights(layer, x)
+    torch.testing.assert_close(eager, reference())
+    torch.testing.assert_close(captured, eager + bias, atol=0, rtol=0)
 
 
 @pytest.mark.skip_global_cleanup
