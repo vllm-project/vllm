@@ -445,75 +445,39 @@ def _build_common_attention_metadata(
     return common_attn_metadata, current_block
 
 
-def _create_input_tensors(
-    total_q: int,
+def _create_decode_inputs(
+    num_tokens: int,
     mla_dims: dict,
     query_format: str,
     device: torch.device,
     dtype: torch.dtype,
 ):
-    """Create input tensors for both decode and prefill modes.
-
-    MLA requires different tensor formats for decode vs prefill:
-    - Decode: Uses kv_lora_rank (512) dimension
-    - Prefill: Uses qk_nope_head_dim (128) to stay under FlashAttention's 256 limit
-
-    Args:
-        total_q: Total number of query tokens
-        mla_dims: MLA dimension configuration
-        query_format: Either "tuple" or "concat"
-        device: Target device
-        dtype: Tensor dtype
-
-    Returns:
-        Tuple of (decode_inputs, prefill_inputs)
-        - decode_inputs: Query tensor(s) for decode mode
-        - prefill_inputs: Dict with 'q', 'k_c_normed', 'k_pe', 'k_scale' for prefill
-
-    """
+    """Create the latent-space query for the selected MLA decode backend."""
+    shape = (num_tokens, mla_dims["num_q_heads"])
+    nope_dim = mla_dims["kv_lora_rank"]
+    rope_dim = mla_dims["qk_rope_head_dim"]
     if query_format == "tuple":
-        # Decode mode format: (q_nope, q_pe) where q_nope has kv_lora_rank dim
-        q_nope_decode = torch.randn(
-            total_q,
-            mla_dims["num_q_heads"],
-            mla_dims["kv_lora_rank"],
-            device=device,
-            dtype=dtype,
+        return (
+            torch.randn(*shape, nope_dim, device=device, dtype=dtype),
+            torch.randn(*shape, rope_dim, device=device, dtype=dtype),
         )
-        q_pe = torch.randn(
-            total_q,
-            mla_dims["num_q_heads"],
-            mla_dims["qk_rope_head_dim"],
-            device=device,
-            dtype=dtype,
-        )
-        decode_inputs = (q_nope_decode, q_pe)
+    return torch.randn(*shape, nope_dim + rope_dim, device=device, dtype=dtype)
 
-        # For prefill, we need q with qk_nope_head_dim instead of kv_lora_rank
-        q_nope_prefill = torch.randn(
-            total_q,
-            mla_dims["num_q_heads"],
-            mla_dims["qk_nope_head_dim"],
-            device=device,
-            dtype=dtype,
-        )
-        prefill_q = torch.cat([q_nope_prefill, q_pe], dim=-1)
-    else:  # concat
-        decode_inputs = torch.randn(
-            total_q,
-            mla_dims["num_q_heads"],
-            mla_dims["kv_lora_rank"] + mla_dims["qk_rope_head_dim"],
-            device=device,
-            dtype=dtype,
-        )
-        # For prefill with concat format
-        prefill_q = torch.randn(
-            total_q,
-            mla_dims["num_q_heads"],
-            mla_dims["qk_nope_head_dim"] + mla_dims["qk_rope_head_dim"],
-            device=device,
-            dtype=dtype,
-        )
+
+def _create_prefill_inputs(
+    total_q: int,
+    mla_dims: dict,
+    device: torch.device,
+    dtype: torch.dtype,
+):
+    """Create the expanded query and other inputs consumed by MLA prefill."""
+    prefill_q = torch.randn(
+        total_q,
+        mla_dims["num_q_heads"],
+        mla_dims["qk_nope_head_dim"] + mla_dims["qk_rope_head_dim"],
+        device=device,
+        dtype=dtype,
+    )
 
     # Create additional inputs needed for prefill forward
     k_c_normed = torch.randn(
@@ -538,15 +502,13 @@ def _create_input_tensors(
         dtype=dtype,
     )
 
-    prefill_inputs = {
+    return {
         "q": prefill_q,
         "k_c_normed": k_c_normed,
         "k_pe": k_pe,
         "k_scale": k_scale,
         "output": output,
     }
-
-    return decode_inputs, prefill_inputs
 
 
 # ============================================================================
@@ -876,7 +838,7 @@ def _run_single_benchmark(
 
     # Create decode query tensors
     if has_decode:
-        decode_inputs, _ = _create_input_tensors(
+        decode_inputs = _create_decode_inputs(
             num_decode, mla_dims, query_fmt, device, torch.bfloat16
         )
         # Cast decode query to fp8 if the backend supports it
@@ -889,8 +851,8 @@ def _run_single_benchmark(
 
     # Create prefill input tensors
     if has_prefill:
-        _, prefill_inputs = _create_input_tensors(
-            num_prefill, mla_dims, query_fmt, device, torch.bfloat16
+        prefill_inputs = _create_prefill_inputs(
+            num_prefill, mla_dims, device, torch.bfloat16
         )
 
     # Prefill FP8 output: fused (kernel writes e4m3) vs separate post-quant.
