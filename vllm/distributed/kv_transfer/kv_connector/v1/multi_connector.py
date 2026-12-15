@@ -591,20 +591,14 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         loading, but an unselected or misbehaving child's report is
         preserved rather than filtered here: attribution and identity
         are the scheduler's judgment, not the wrapper's. A child whose
-        getter raises is logged and skipped: its reports are lost for
-        the step, never fabricated, and the scheduler's fail-safe
-        consumption of the channel treats the absence conservatively.
+        getter raises propagates: an exception here means the child's
+        failure state is unknown, and reporting a partial or empty
+        list would read as healthy evidence the scheduler cannot
+        distinguish from "no failures".
         """
         evidence: list[KVLoadFailureReport] = []
         for c in self._connectors:
-            try:
-                evidence.extend(c.get_load_failure_reports())
-            except Exception:
-                logger.exception(
-                    "Child connector %s raised in get_load_failure_reports(); "
-                    "its load-failure reports are excluded for this step.",
-                    type(c).__name__,
-                )
+            evidence.extend(c.get_load_failure_reports())
         return evidence
 
     def set_host_xfer_buffer_ops(self, copy_operation: CopyBlocksOp):

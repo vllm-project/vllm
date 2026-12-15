@@ -4390,6 +4390,25 @@ class Scheduler(SchedulerInterface):
                 if kv_transfer_config is not None
                 else None
             )
+            if len(self.kv_cache_config.kv_cache_groups) > 1:
+                # Group-aware consumer invalidation is out of scope for
+                # this channel: reject the structured-report path itself
+                # as unsupported for the layout, up front, rather than
+                # running a single-group refusal that could be read as
+                # fail-closed coverage. The reporting request still
+                # fails closed to its policy's fallback; the flat
+                # per-block channel keeps its own multi-group guard.
+                consumers = self._reject_uninterpretable_reports(
+                    request,
+                    reports_by_req[req_id],
+                    "structured load-failure reports on a multi-group KV "
+                    "layout (group-aware consumer invalidation is not "
+                    "supported by this channel)",
+                    mark_external_untrusted=True,
+                )
+                failed.add(req_id)
+                failed.update(consumers)
+                continue
             consumers = self._reject_uninterpretable_reports(
                 request,
                 reports_by_req[req_id],

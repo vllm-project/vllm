@@ -6,8 +6,10 @@ The wrapper delegates external loading to child connectors, so it must
 also delegate the reporting contract's worker->scheduler half:
 structured failure reports aggregated from the children without
 dropping or merging (attribution and identity remain the scheduler's
-judgment). A child whose getter raises is logged and skipped: its
-reports are lost for the step, never fabricated.
+judgment). A child whose getter raises propagates: an exception means
+the child's failure state is unknown, and a partial or empty list
+would read as healthy evidence the scheduler cannot distinguish from
+"no failures".
 """
 
 import pytest
@@ -82,25 +84,37 @@ def test_conflicting_child_evidence_both_preserved():
     assert a in out and b in out
 
 
-def test_child_exception_skips_only_that_child():
-    """A child raising in its report getter is logged and skipped: its
-    reports are lost for the step (never fabricated as healthy), while
-    the other children's reports still flow through."""
+def test_child_exception_propagates_mixed_children():
+    """A child raising in its report getter propagates even when another
+    child has evidence: the partial list would look healthy to the
+    scheduler and could let a pending failure be silently ignored."""
     report = report_for("r1")
     children = [
         FakeChild("c0", reports=[report]),
         FakeChild("c1", raise_reports=True),
     ]
     multi = make_multi(children)
-    assert multi.get_load_failure_reports() == [report]
+    with pytest.raises(RuntimeError, match="c1 report getter exploded"):
+        multi.get_load_failure_reports()
 
 
-def test_all_children_raising_yields_empty_evidence():
+def test_all_children_raising_propagates():
+    """Every child raising must not collapse into an empty (healthy)
+    evidence list: the getter failure surfaces to the caller."""
     children = [
         FakeChild("c0", raise_reports=True),
         FakeChild("c1", raise_reports=True),
     ]
     multi = make_multi(children)
+    with pytest.raises(RuntimeError, match="report getter exploded"):
+        multi.get_load_failure_reports()
+
+
+def test_genuine_no_report_children_stay_healthy():
+    """Control: children that legitimately produce no reports still
+    aggregate to an empty list (healthy), which is distinct from a
+    getter raising."""
+    multi = make_multi([FakeChild(), FakeChild()])
     assert multi.get_load_failure_reports() == []
 
 

@@ -388,9 +388,10 @@ def test_queued_output_healthy_control_without_reports():
 
 def test_reports_on_multi_group_layouts_fail_closed_without_crash():
     """Hybrid (multi-group) layouts are outside the single-group
-    reporting contract: the report is refused loudly per request
-    (mirroring the flat per-block channel's guard) and the request fails
-    closed -- never an unpack crash on the scheduler path."""
+    reporting contract: the structured-report path is rejected up front
+    as unsupported for the layout (a named refusal, not a single-group
+    fail-closed claim) and the reporting request still fails closed --
+    never an unpack crash on the scheduler path."""
     import torch
 
     from tests.v1.kv_connector.unit.utils import make_kv_cache_group
@@ -433,6 +434,107 @@ def test_reports_on_multi_group_layouts_fail_closed_without_crash():
     assert r1.num_computed_tokens == 0
     assert r1.request_id in scheduler._untrusted_external_reqs
     assert scheduler.schedule() is not None
+
+
+def test_multi_group_rejection_with_matched_consumer():
+    """Negative control: on a multi-group layout, a second request
+    (potential consumer of shared prefix blocks) coexists with the
+    reporting request's refusal; the structured report is rejected as
+    unsupported up front, the reporter fails closed, and the engine
+    keeps serving. Group-aware consumer rewind stays explicitly out
+    of scope: the report channel itself refuses rather than claiming
+    fail-closed coverage. (A non-HMA connector cannot even schedule
+    external hits on multi-group layouts -- upstream's own single-group
+    assertion -- which is the deeper enforcement point.)"""
+    import torch
+
+    from tests.v1.kv_connector.unit.utils import make_kv_cache_group
+    from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig
+
+    vllm_config = create_vllm_config(
+        kv_load_failure_policy="recompute",
+        max_num_batched_tokens=4096,
+    )
+    vllm_config.scheduler_config.async_scheduling = False
+    spec = AttentionSpec(
+        block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32
+    )
+    scheduler = create_scheduler(
+        vllm_config,
+        kv_cache_config=KVCacheConfig(
+            num_blocks=10000,
+            kv_cache_tensors=[],
+            kv_cache_groups=[
+                make_kv_cache_group(["layer_a"], spec),
+                make_kv_cache_group(["layer_b"], spec),
+            ],
+        ),
+    )
+    r1 = create_request(num_tokens=3072)
+    scheduler.add_request(r1)
+    out1 = scheduler.schedule()
+    # A second request is scheduled beside the reporter (the real
+    # connector offers it no external hits: local compute only).
+    r2 = create_request(request_id=1, num_tokens=512)
+    r2.request_id = "id-2"
+    scheduler.add_request(r2)
+    out2 = scheduler.schedule()
+    assert r2.request_id in out2.num_scheduled_tokens
+    report = KVLoadFailureReport(
+        request_id=r1.request_id,
+        failed_block_ids=[0],
+        token_span=(16, 32),
+        rollback_boundary=16,
+        observed_failed_layers=[3],
+        healthy_above_span=True,
+        restored_extent=3072,
+    )
+    # The rejection is explicit (unsupported layout) and the reporter
+    # fails closed; the engine and the neighbor survive.
+    _, results = deliver(scheduler, out2, [r1, r2], reports=[report])
+    assert r1.num_computed_tokens == 0
+    assert r1.request_id in scheduler._untrusted_external_reqs
+    out3 = scheduler.schedule()
+    assert out3 is not None
+    assert r2.request_id in out3.num_scheduled_tokens or r2.is_finished()
+
+
+def test_multi_group_legacy_flat_channel_guard_unchanged():
+    """Legacy compatibility control: a connector reporting through the
+    existing flat invalid_block_ids channel on a multi-group layout
+    keeps the upstream guard (a loud RuntimeError), unchanged by the
+    structured-report channel."""
+    import torch
+
+    from tests.v1.kv_connector.unit.utils import make_kv_cache_group
+    from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig
+
+    vllm_config = create_vllm_config(
+        kv_load_failure_policy="recompute",
+        max_num_batched_tokens=4096,
+    )
+    vllm_config.scheduler_config.async_scheduling = False
+    spec = AttentionSpec(
+        block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32
+    )
+    scheduler = create_scheduler(
+        vllm_config,
+        kv_cache_config=KVCacheConfig(
+            num_blocks=10000,
+            kv_cache_tensors=[],
+            kv_cache_groups=[
+                make_kv_cache_group(["layer_a"], spec),
+                make_kv_cache_group(["layer_b"], spec),
+            ],
+        ),
+    )
+    r1 = create_request(num_tokens=3072)
+    scheduler.add_request(r1)
+    out1 = scheduler.schedule()
+    output = create_model_runner_output(reqs=[r1], use_eos=False)
+    output.kv_connector_output = KVConnectorOutput(invalid_block_ids={4})
+    with pytest.raises(RuntimeError, match="multiple KV cache groups"):
+        scheduler.update_from_output(out1, output)
 
 
 def test_repeated_report_delivery_is_idempotent():
