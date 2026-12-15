@@ -64,8 +64,20 @@ extern "C" {
  * calls, and fields at the end of size-versioned structs, and never removes;
  * removing anything takes a new major. */
 #define NIQL_ABI_MAJOR 2
-#define NIQL_ABI_MINOR 0
-#define NIQL_VERSION "1.0.0-rc8.24.1"
+/* rc8.34: new values, no new calls or fields: the reason NIQL_REMOTE_R_SCAN,
+ * the card reasons NIQL_REMOTE_X_SCAN (a card that could not be read; port 0
+ * when its ports could not be listed) and NIQL_REMOTE_X_RESOURCES (describe's
+ * card: out of memory), niql_pair_card.park_cpu_plus1's -1 (the rule found no
+ * vector) and NIQL_TEAM_R_NO_CARD's lb_errno (a far card's scan that failed);
+ * rc8.33: the team's zero-copy TCP frames (niql_remote_team_info's and _stats'
+ * tails); rc8.32: the egress route of a socket bound to a source
+ * (niql_remote_egress_route_from); rc8.30: niql_gpu's per-transfer choice
+ * (niql_gpu_use, niql_gpu_plan, niql_gpu_row_stats_get); the TCP egress query's
+ * output device (niql_remote_egress_route), a netdev's never rules by name
+ * (niql_remote_netdev_rules) and the #21362 review's fixes; rc8.29: niql_load;
+ * rc8.28: the team's TCP links; rc8.27: niql_remote_team */
+#define NIQL_ABI_MINOR 9
+#define NIQL_VERSION "1.0.0-rc8.34.2"
 
 #define NIQL_NO_WAIT ((uint64_t)0)
 #define NIQL_FOREVER UINT64_MAX
@@ -445,11 +457,18 @@ NIQL_API int32_t niql_waitset_stats(const niql_waitset* ws, niql_stats* out);
  * deadline is the caller's, with no clock read. slice_for_ns NIQL_FOREVER
  * slices the whole wait; slice_for_ns == slice_ns gives one slice.
  *   niql_slice s = {.size = sizeof s};
+ *   uint64_t until;
  *   niql_slice_begin(&s, deadline_ns, slice_ns, slice_for_ns);
- *   do rc = niql_doorbell_wait(d, seen, niql_slice_next(&s));
+ *   do rc = niql_doorbell_wait(d, seen, until = niql_slice_next(&s));
  *   while (rc == -ETIMEDOUT && niql_slice_repark(&s));
+ *   if (rc == -ETIMEDOUT && until != deadline_ns)
+ *       rc = niql_doorbell_wait(d, seen, NIQL_NO_WAIT);
  * (Re-arm before each park where the construct needs it, as the doorbell's
- * wait does itself.)
+ * wait does itself.) The last line looks once more after a slice's timeout:
+ * an event that came while the waiter was away past the caller's deadline is
+ * readiness, not a timeout. A park to the caller's own deadline needs no
+ * second look. The doorbell is the full library's: a vendored profile without
+ * it slices its own wait the same way.
  */
 typedef struct niql_slice {
   uint32_t size; /* in: sizeof(niql_slice) */
@@ -494,15 +513,18 @@ NIQL_API int32_t niql_slice_policy_from(uint32_t residency_us, uint32_t exit_us,
  * latency (the largest), from
  * /sys/devices/system/cpu/cpuN/cpuidle/stateK/{residency,latency,disable} under
  * sys_root (NULL:
- * ""; tests: a fake tree). 0; -ENOENT when a CPU of the set has no idle-state
- * table, or the set is empty; -EINVAL. */
+ * ""; tests: a fake tree). A state is enabled when its disable reads 0, or it
+ * has none; one whose disable can't be read is not counted (rc8.26.3). 0;
+ * -ENOENT when a CPU of the set has no idle-state table, no state is enabled on
+ * all of them, or the set is empty; -EINVAL. */
 NIQL_API int32_t niql_idle_deepest(const char* sys_root, const uint64_t* cpus,
                                    uint32_t words, uint32_t* residency_us,
                                    uint32_t* exit_us);
 /* The absolute deadline for the next park. */
 NIQL_API uint64_t niql_slice_next(niql_slice* s);
 /* After a park returned -ETIMEDOUT: 1 if it reached a slice deadline before
- * the caller's (park again), 0 if it reached the caller's deadline. */
+ * the caller's (park again), 0 if it reached the caller's deadline, or if the
+ * caller's deadline has passed since (one clock read, only when sliced). */
 NIQL_API int32_t niql_slice_repark(niql_slice* s);
 
 /* Form B, timer, for blocking calls that take no deadline (a CUDA event
@@ -514,7 +536,13 @@ NIQL_API int32_t niql_slice_repark(niql_slice* s);
  * when it is read (fs/timerfd.c), and nobody runs to read it, so "every
  * slice" is a train of one-shots, at most NIQL_TIMER_MAX per thread. The fds
  * are created on first use and closed when the thread exits (or by
- * niql_timer_release). Darwin test backend: one kqueue per thread.
+ * niql_timer_release). They are the thread's own: a forked child starts with
+ * no timers, and its arms and disarms never touch its parent's (rc8.34). The
+ * child's copies of the parent's timerfds (every thread's) stay open, unused,
+ * until exec closes them (TFD_CLOEXEC) or the child exits. A process that
+ * cannot register that fork handler gets no timers: every arm returns -ENOMEM
+ * (rc8.34.2).
+ * Darwin test backend: one kqueue per thread.
  * Arm calls return the number of timers armed, -EBUSY if this thread already
  * has timers armed, -EINVAL, -E2BIG (more than NIQL_TIMER_MAX), or -errno
  * (nothing is left armed). Disarm returns how many of them had fired.
@@ -540,7 +568,10 @@ NIQL_API int32_t niql_timer_arm_every(uint64_t slice_ns, uint64_t slice_for_ns);
  * pre-wake pair {predicted end - delta, predicted end + epsilon}. */
 NIQL_API int32_t niql_timer_arm_at(const uint64_t* expiry_ns, uint32_t n);
 /* Disarm this thread's timers: the number that had fired, 0 when none was
- * armed (no syscall), or -errno (every timer is disarmed even then). */
+ * armed (no syscall), or -errno: a timer whose disarm failed is dropped, not
+ * closed (its descriptor was no longer the timer NIQL opened: the process
+ * closed it, or the number names another file, and the timer went with its
+ * last descriptor); the others are disarmed. The next arm opens a new one. */
 NIQL_API int32_t niql_timer_disarm(void);
 /* Timers this thread has armed now. */
 NIQL_API int32_t niql_timer_armed(void);
