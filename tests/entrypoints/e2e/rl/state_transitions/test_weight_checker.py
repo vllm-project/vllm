@@ -49,7 +49,7 @@ def reset_reload_and_compare(url: str) -> None:
     try:
         weight_checker(url, "reset").raise_for_status()
         comparison = weight_checker(url, "compare", baseline).json()
-        assert ranks(comparison["mismatches"]) == ranks(baseline)
+        assert set(comparison["mismatches"]) == set(baseline)
     finally:
         requests.post(
             f"{url}/collective_rpc", json={"method": "reload_weights"}, timeout=300

@@ -3,6 +3,7 @@
 """Per-parameter weight digests and reset, for verifying weight updates."""
 
 import hashlib
+import secrets
 import threading
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
@@ -140,3 +141,41 @@ def compute_tensor_digests(model: nn.Module) -> dict[str, str]:
 def zero_weights(model: nn.Module) -> None:
     for _, weight in _weights(model):
         weight.data.zero_()
+
+
+def _perturb_bytes(weight: torch.Tensor) -> None:
+    """Add a random nonzero byte offset to every element of `weight` in place.
+
+    Byte arithmetic needs no dtype kernel (FP8/FP4 storage included), cannot
+    round away at any floating-point magnitude, and allocates no per-element
+    temporaries for contiguous tensors.
+    """
+    if weight.numel() == 0:
+        return
+    if weight.dtype == torch.bool:
+        weight.logical_not_()
+        return
+    offset = secrets.randbelow(255) + 1
+    if weight.is_contiguous():
+        weight.view(-1).view(torch.uint8).add_(offset)
+        return
+    if weight.ndim > 1 and weight.nbytes > _CHUNK_BYTES:
+        row_bytes = max(weight[0].numel() * weight.dtype.itemsize, 1)
+        rows_per_chunk = max(_CHUNK_BYTES // row_bytes, 1)
+        for start in range(0, weight.shape[0], rows_per_chunk):
+            chunk = weight[start : start + rows_per_chunk]
+            buf = chunk.contiguous()
+            buf.view(-1).view(torch.uint8).add_(offset)
+            chunk.copy_(buf)
+    else:
+        buf = weight.contiguous()
+        buf.view(-1).view(torch.uint8).add_(offset)
+        weight.copy_(buf)
+
+
+@torch.no_grad()
+def perturb_weights(model: nn.Module) -> None:
+    """Perturb every parameter away from its current bytes so omitted updates
+    (including all-zero parameters) fail checksum comparison."""
+    for _, weight in _weights(model):
+        _perturb_bytes(weight.data)

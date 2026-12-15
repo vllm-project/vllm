@@ -13,6 +13,7 @@ from vllm.model_executor import parameter
 from vllm.model_executor.model_loader import weight_checksum
 from vllm.model_executor.model_loader.weight_checksum import (
     compute_tensor_digests,
+    perturb_weights,
     zero_weights,
 )
 from vllm.v1.worker import gpu_worker
@@ -209,3 +210,64 @@ def test_digests_multi_device_and_non_default_device(monkeypatch):
     assert synced >= {dev0, dev1}
     assert dev1 in bound
     assert got == _serial_digests(model)
+
+
+def test_perturb_weights_moves_all_dtypes_layouts_and_preserves_rng(monkeypatch):
+    monkeypatch.setattr(weight_checksum, "_CHUNK_BYTES", 32)
+    base = torch.zeros(6)
+    bool_base = torch.tensor([True, False, True, False])
+    model = nn.Module()
+    model.zeros = nn.Parameter(torch.zeros(4))
+    model.scalar = nn.Parameter(torch.tensor(0.0))
+    model.bf16_large = nn.Parameter(
+        torch.full((4,), 4096.0, dtype=torch.bfloat16), requires_grad=False
+    )
+    model.fp16 = nn.Parameter(torch.ones(4, dtype=torch.float16), requires_grad=False)
+    model.int8 = nn.Parameter(torch.zeros(4, dtype=torch.int8), requires_grad=False)
+    model.fp8 = nn.Parameter(
+        torch.zeros(4, dtype=torch.float8_e4m3fn), requires_grad=False
+    )
+    model.flag = nn.Parameter(torch.tensor([True, False]), requires_grad=False)
+    model.flag_strided = nn.Parameter(bool_base[::2], requires_grad=False)
+    model.strided = nn.Parameter(base[::2], requires_grad=False)
+    model.transposed = nn.Parameter(
+        torch.zeros((8, 6), dtype=torch.float32).t(), requires_grad=False
+    )
+    model.empty = nn.Parameter(torch.empty(0, dtype=torch.float32), requires_grad=False)
+    model.register_buffer("k_scale", torch.tensor(2.0))
+
+    before = compute_tensor_digests(model)
+    rng_before = torch.get_rng_state()
+    perturb_weights(model)
+    after = compute_tensor_digests(model)
+
+    assert torch.equal(torch.get_rng_state(), rng_before)
+    assert set(after) == set(before)
+    for name in before:
+        if name == "empty":
+            assert after[name] == before[name]
+        else:
+            assert after[name] != before[name], name
+    assert model.k_scale.item() == 2.0
+    assert torch.equal(base[1::2], torch.zeros(3))
+    assert torch.equal(bool_base[1::2], torch.tensor([False, False]))
+    assert model.flag.tolist() == [False, True]
+    assert model.flag_strided.tolist() == [False, False]
+
+
+def test_perturb_weights_catches_omitted_all_zero_parameter():
+    model = nn.Module()
+    model.zeros = nn.Parameter(torch.zeros(4))
+    model.signal = nn.Parameter(torch.ones(4))
+    baseline = compute_tensor_digests(model)
+    saved = {name: p.detach().clone() for name, p in model.named_parameters()}
+
+    perturb_weights(model)
+    # Restore only the nonzero parameter, omitting the all-zero one.
+    model.signal.data.copy_(saved["signal"])
+    current = compute_tensor_digests(model)
+    assert current["signal"] == baseline["signal"]
+    assert current["zeros"] != baseline["zeros"]
+
+    model.zeros.data.copy_(saved["zeros"])
+    assert compute_tensor_digests(model) == baseline
