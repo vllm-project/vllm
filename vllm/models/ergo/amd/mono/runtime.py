@@ -536,3 +536,8 @@ class ErgoMonoModelState(DefaultModelState):
 
     def close(self) -> None:
         self._finalizer()
+
+    def full_graph_returns_outputs(self) -> bool:
+        # Every consumer of the hidden and aux states reads them within the
+        # step, before any other graph is replayed.
+        return True
