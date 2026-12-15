@@ -21,6 +21,7 @@ from flydsl.expr.typing import T
 
 from vllm.models.ergo.amd.mono import layout as L
 from vllm.models.ergo.amd.mono.base import WAVES, row_sum
+from vllm.models.ergo.amd.mono.common import copies as CP
 from vllm.models.ergo.amd.mono.ops import (
     CM_DEV,
     bf16_pair,
@@ -81,7 +82,7 @@ def loads(c, task):
 def wait_out(c):
     """Every boundary task's OUTF: `out` is complete."""
     if c["tid"] < L.NRED:
-        c["poll"]([(c["outf"], c["tid"], 1)])
+        c["poll"]([(CP.mine(c, "outf"), c["tid"], 1)])
     gpu.barrier()
 
 

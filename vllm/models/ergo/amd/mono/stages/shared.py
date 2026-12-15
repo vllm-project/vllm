@@ -12,6 +12,7 @@ from flydsl.expr.typing import T
 
 from vllm.models.ergo.amd.mono import layout as L
 from vllm.models.ergo.amd.mono.base import WAVES, row_sum
+from vllm.models.ergo.amd.mono.common import copies as CP
 from vllm.models.ergo.amd.mono.ops import (
     CM_DEV,
     bf16_pair,
@@ -89,7 +90,7 @@ def stage_up(c, cta_idx, ops):
                     cache_modifier=CM_DEV,
                 )
             gpu.barrier()
-        c["publish"](c["hsf"], rg, 1, tid == 0)
+        CP.publish(c, "hsf", rg)
         gpu.barrier()
         return
     rg, h = cta_idx // UP_PARTS, cta_idx % UP_PARTS
@@ -128,7 +129,7 @@ def stage_up(c, cta_idx, ops):
                 )
         gpu.barrier()
     if h == 0:
-        c["publish"](c["hsf"], rg, 1, tid == 0)
+        CP.publish(c, "hsf", rg)
     gpu.barrier()
 
 
@@ -139,7 +140,7 @@ def down_loads(c, rgd):
 @traced
 def wait_hs(c):
     if c["tid"] < up_groups(c["tp"]):
-        c["poll"]([(c["hsf"], c["tid"], 1)])
+        c["poll"]([(CP.mine(c, "hsf"), c["tid"], 1)])
     gpu.barrier()
 
 

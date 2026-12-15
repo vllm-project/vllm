@@ -36,6 +36,7 @@ from vllm.models.ergo.amd.mono.base import (
     pair_layout,
     peer_bases,
 )
+from vllm.models.ergo.amd.mono.common import copies as CP
 from vllm.models.ergo.amd.mono.common import guard
 from vllm.models.ergo.amd.mono.common.plan import kernel_sources, key_tuple
 from vllm.models.ergo.amd.mono.common.precompile import run_compiled
@@ -155,16 +156,13 @@ def scratch_layout(s: int, tp: int = L.TP) -> dict:
         {
             "stat1": NRED * s * B.STAT_SLOTS,
             "stat2": NRED * s * B.STAT_SLOTS,
-            "xqf": NRED,
             "rpart": R.R_TASKS * s * L.ROWS,
             "rlog": s * L.EXPERTS,
             "spart": up_groups * s * L.ROWS,
-            "hsf": up_groups,
             "ugf": local * E.UG_GROUPS,
             "ssqe": picks * BLOCKS,
             "rstd": picks,
             "fpart": s * qr * F.PARTS,
-            "outf": NRED,
         }.items()
     )
     for name, nbytes in (
@@ -178,12 +176,15 @@ def scratch_layout(s: int, tp: int = L.TP) -> dict:
         ("tl", BLOCKS * TL_POINTS * 8),
     ):
         lay |= pair_layout([(name, nbytes // 8)], 16, scratch_bytes(lay))
+    # the ready flags, `common.copies` copies each
+    for name, pairs in (("xqf", NRED), ("hsf", up_groups), ("outf", NRED)):
+        nbytes = CP.COPIES * CP.stride(pairs * 8)
+        lay |= pair_layout([(name, nbytes // 8)], 256, scratch_bytes(lay))
     return lay
 
 
 MAILBOXES = (
-    "stat1", "stat2", "xqf", "rpart", "rlog", "spart", "hsf",
-    "ugf", "ssqe", "rstd", "fpart", "outf",
+    "stat1", "stat2", "rpart", "rlog", "spart", "ugf", "ssqe", "rstd", "fpart",
 )  # fmt: skip
 BUFFERS = ("res1", "xbuf", "xq", "xqs", "hs", "inter", "inters")
 
@@ -461,6 +462,10 @@ def build_layer(key: LayerBuild):
                 c[region] = sreg(scratch, scr[region][0], region)
             for buf in BUFFERS:
                 c[buf] = scratch + fx.Int64(scr[buf][0])
+            c["cp"] = {
+                n: (sreg(scratch, scr[n][0], n), scr[n][1] // CP.COPIES)
+                for n in CP.FLAGS
+            }
             if const_expr(tpx):
                 pr = c["peer"]
                 c |= {
@@ -557,7 +562,7 @@ def build_layer(key: LayerBuild):
                 # ---- the next layer's attention front (`front` != 0)
                 if front != 0:
                     if bid < NRED:
-                        c["publish"](c["outf"], bid, 1, tid == 0)
+                        CP.publish(c, "outf", bid)
                     if (bid >= F.F0) & (bid < F.N0):
                         fops = F.loads(c, bid - F.F0)
                         F.wait_out(c)

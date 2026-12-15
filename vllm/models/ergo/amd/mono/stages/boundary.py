@@ -24,6 +24,7 @@ from flydsl.expr.typing import T
 
 from vllm.models.ergo.amd.mono import layout as L
 from vllm.models.ergo.amd.mono.base import WAVES, row_sum
+from vllm.models.ergo.amd.mono.common import copies as CP
 from vllm.models.ergo.amd.mono.common.stamps import stamp
 from vllm.models.ergo.amd.mono.ops import (
     CM_DEV,
@@ -409,14 +410,14 @@ def stage_attn_boundary(c, j):
                 bo.buffer_store(
                     codes, rsrc(c["xqs"]), t * (H // 128) + j, cache_modifier=CM_DEV
                 )
-    c["publish"](c["xqf"], j, 1, tid == 0)
+    CP.publish(c, "xqf", j)
 
 
 @traced
 def wait_x(c):
     """Every boundary task's XQF: x (XBUF, XQ, XQS) is complete."""
     if c["tid"] < NRED:
-        c["poll"]([(c["xqf"], c["tid"], 1)])
+        c["poll"]([(CP.mine(c, "xqf"), c["tid"], 1)])
     gpu.barrier()
 
 
