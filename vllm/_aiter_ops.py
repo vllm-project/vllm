@@ -413,6 +413,9 @@ def _rocm_aiter_fused_moe_impl(
 
     activation = ActivationType(activation_method)
     quant_type = QuantType(quant_method)
+    moe_sorting_dispatch_policy = (
+        0 if moe_sorting_dispatch_policy is None else moe_sorting_dispatch_policy
+    )
 
     extra_kwargs: dict = {}
     if gate_mode and rocm_aiter_ops.fused_moe_supports_gate_mode():
@@ -2512,9 +2515,14 @@ class rocm_aiter_ops:
     _MOE_DISPATCH_POLICY: int | None = None
 
     @classmethod
-    @if_aiter_supported
+    def _is_fused_moe_supported_on_current_arch(cls) -> bool:
+        return is_aiter_found_and_supported() or is_aiter_found_and_supported_on_rdna()
+
+    @classmethod
     def get_moe_dispatch_policy(cls) -> int:
         """Cached MoE sorting dispatch policy."""
+        if not cls._is_fused_moe_supported_on_current_arch():
+            return 0
         if cls._MOE_DISPATCH_POLICY is None:
             import vllm.envs as envs
 
@@ -2613,6 +2621,7 @@ class rocm_aiter_ops:
             "gelu": ActivationType.Gelu,
             "swiglu": ActivationType.Swiglu,
             "situ": getattr(ActivationType, "Situv2", None),
+            "relu2": getattr(ActivationType, "Relu2", None),
         }
         return mapping.get(name)
 
@@ -2655,9 +2664,22 @@ class rocm_aiter_ops:
         return cls.is_linear_enabled()
 
     @classmethod
-    @if_aiter_supported
+    def _is_cdna_fused_moe_enabled(cls) -> bool:
+        return (
+            is_aiter_found_and_supported() and cls._AITER_ENABLED and cls._FMOE_ENABLED
+        )
+
+    @classmethod
+    def _is_rdna_fused_moe_enabled(cls) -> bool:
+        return (
+            cls.is_rdna_aiter_enabled()
+            and cls._FMOE_ENABLED
+            and envs.is_set("VLLM_ROCM_USE_AITER_MOE")
+        )
+
+    @classmethod
     def is_fused_moe_enabled(cls) -> bool:
-        return cls._AITER_ENABLED and cls._FMOE_ENABLED
+        return cls._is_cdna_fused_moe_enabled() or cls._is_rdna_fused_moe_enabled()
 
     @classmethod
     @if_aiter_supported
@@ -3364,7 +3386,6 @@ class rocm_aiter_ops:
         return cls.is_rdna_aiter_enabled() and cls._gdn_triton_kernels_importable()
 
     @classmethod
-    @if_aiter_supported
     @functools.cache
     def fused_moe_supports_gate_mode(cls) -> bool:
         """Probe whether the installed aiter.fused_moe accepts `gate_mode`.
@@ -3372,6 +3393,8 @@ class rocm_aiter_ops:
         Added in https://github.com/ROCm/aiter/pull/3123 (>=0.1.14).
         Builds with older AITER must omit this argument.
         """
+        if not cls._is_fused_moe_supported_on_current_arch():
+            return False
         import inspect
 
         from aiter.fused_moe import fused_moe
@@ -3400,6 +3423,23 @@ class rocm_aiter_ops:
             QuantType.per_Tensor,
         }
         return fp8_quant_types.issubset(RUNTIME_SILU_LIMIT_QUANT_TYPES)
+
+    @classmethod
+    @if_aiter_supported
+    @functools.cache
+    def pa_gluon_splits_support_kv_row_size(cls) -> bool:
+        """Probe whether AITER's gluon `get_recommended_splits` accepts
+        `head_size` and `kv_cache_dtype`.
+
+        Added in https://github.com/ROCm/aiter/pull/6434 (unreleased). With them
+        the split count follows the kernel's occupancy for the KV row size.
+        """
+        import inspect
+
+        from aiter.ops.triton.gluon.pa_decode_gluon import get_recommended_splits
+
+        params = inspect.signature(get_recommended_splits).parameters
+        return "head_size" in params and "kv_cache_dtype" in params
 
     @staticmethod
     def _probe_dsv4_i384_fhmoe_capability(num_tokens: int) -> bool:

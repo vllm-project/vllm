@@ -1855,6 +1855,9 @@ class VllmConfig:
 
             self.parallel_config.is_moe_model = self.model_config.is_moe
 
+            if self.ec_transfer_config is not None:
+                self.ec_transfer_config.verify_with_model_config(self.model_config)
+
         if (
             self.model_config is not None
             and self.model_config.multimodal_config is not None
@@ -3759,8 +3762,7 @@ class VllmConfig:
             )
 
     def _validate_kv_checksum(self) -> None:
-        """Validate `kv_transfer_config.enable_kv_checksum` against the platform
-        and parallel setup."""
+        """Validate `kv_transfer_config.enable_kv_checksum` against the platform."""
         if (
             self.kv_transfer_config is None
             or not self.kv_transfer_config.enable_kv_checksum
@@ -3773,13 +3775,6 @@ class VllmConfig:
         if not kv_checksum_platform_supported():
             raise ValueError(
                 "KV checksums (enable_kv_checksum) need Triton on CUDA, ROCm or XPU."
-            )
-        if (
-            self.parallel_config.decode_context_parallel_size > 1
-            or self.parallel_config.prefill_context_parallel_size > 1
-        ):
-            raise ValueError(
-                "KV checksums (enable_kv_checksum) do not support context parallelism."
             )
 
     def _validate_batch_sharded_sampling(self) -> None:

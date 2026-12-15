@@ -249,9 +249,14 @@ _EMBEDDING_MODELS = {
         "llava_next",
         "LlavaNextForConditionalGeneration",
     ),
+    "MistralContrastiveModel": (
+        "vllm.models.mistral.clipstral",
+        "MistralContrastiveEmbeddingModel",
+    ),
     "Phi3VForCausalLM": ("phi3v", "Phi3VForCausalLM"),
     "Qwen2VLForConditionalGeneration": ("qwen2_vl", "Qwen2VLForConditionalGeneration"),
     "SiglipModel": ("siglip", "SiglipEmbeddingModel"),
+    "Siglip2Model": ("siglip2", "Siglip2EmbeddingModel"),
     # Technically Terratorch models work on images, both in
     # input and output. I am adding it here because it piggy-backs on embedding
     # models for the time being.
@@ -729,6 +734,7 @@ _SPECULATIVE_DECODING_MODELS = {
         "MiniMaxM3DSparkForCausalLM",
     ),
     "Qwen3DSparkModel": ("qwen3_dspark", "Qwen3DSparkForCausalLM"),
+    "CohereDSparkModel": ("cohere_dspark", "CohereDSparkModel"),
     "Qwen3OmniDSparkModel": ("qwen3_dspark", "Qwen3DSparkForCausalLM"),
     # Serving under method="dflash" means EAGLEConfig rewrites the draft
     # architecture to DFlash{arch}, so that is the name the registry is asked
@@ -1656,14 +1662,6 @@ class _ModelRegistry:
     ) -> bool:
         model_info, _ = self.inspect_model_cls(architectures, model_config)
         return model_info.supports_multimodal
-
-    def is_multimodal_raw_input_only_model(
-        self,
-        architectures: str | list[str],
-        model_config: ModelConfig,
-    ) -> bool:
-        model_info, _ = self.inspect_model_cls(architectures, model_config)
-        return model_info.supports_multimodal_raw_input_only
 
     def is_pp_supported_model(
         self,

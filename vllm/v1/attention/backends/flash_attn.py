@@ -414,16 +414,21 @@ class FA4DenseAttentionKernel(VllmJitKernel["FA4DenseAttentionKernel.CompileKey"
             # combine keys on the layer's query heads. After the SM90 head size
             # 512 forward it also keys on its count of 8-row tiles: it uses
             # 16-, 32- or 64-wide column blocks while tiles * 512 / width fits
-            # in the SMs, else 128-wide ones. Warm the most rows each width
-            # takes, and one row count past them.
+            # in one wave of CTAs (two waves from 100 splits), else 128-wide
+            # ones. The key holds the split count rounded up to a power of two,
+            # so 65-128 splits share a key across one and two waves. Warm the
+            # most rows each width takes under either, and one row count past.
             num_heads = compile_key.num_qo_heads
             assert capability is not None
             num_sms = get_num_sms_for_selection(
                 torch.accelerator.current_device_index(), capability.to_int()
             )
-            row_counts = {
-                num_sms // (512 // width) * 8 // num_heads for width in (16, 32, 64)
-            } | {cdiv((num_sms // 8 + 1) * 8, num_heads)}
+            row_counts = set()
+            for max_ctas in (num_sms, 2 * num_sms):
+                row_counts |= {
+                    max_ctas // (512 // width) * 8 // num_heads
+                    for width in (16, 32, 64)
+                } | {cdiv((max_ctas // 8 + 1) * 8, num_heads)}
             with FakeTensorMode():
                 for rows in sorted(row_counts - {0}):
                     _flash_attn_fwd_combine(
