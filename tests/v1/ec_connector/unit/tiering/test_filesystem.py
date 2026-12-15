@@ -638,6 +638,41 @@ def test_external_deletion_invalidates_index_without_repeated_reads(
         manager.shutdown()
 
 
+def test_missing_reads_preserve_republished_entry(tmp_path):
+    from vllm.distributed.ec_transfer.ec_connector.tiering.executor import (
+        ECFileIOExecutor,
+    )
+
+    path = get_ec_entry_path(tmp_path, _NAMESPACE_DIGEST, _CACHE_KEY)
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"data")
+    executor = ECFileIOExecutor(1, 1)
+    manager = ECFileSystemTierManager(
+        tmp_path, _NAMESPACE_DIGEST, 4, 1, 1, executor=executor
+    )
+    try:
+        assert manager.lookup(_CACHE_KEY, 4, "request")
+        path.unlink()
+        for _ in range(2):
+            assert manager.submit_read(_CACHE_KEY, [memoryview(bytearray(4))])
+        # A peer publishes the same key after both opens fail but before polling.
+        executor.drain()
+        path.write_bytes(b"data")
+        manager.drain()
+
+        reads = manager.poll_completed_reads()
+        assert len(reads) == 2 and all(not read.success for read in reads)
+        assert path.read_bytes() == b"data"
+        assert manager.used_bytes == 0
+        assert manager.lookup(_CACHE_KEY, 4, "request") is False
+        manager.release_request("request")
+        assert _resolved(manager, _CACHE_KEY, "fresh")
+        assert manager.used_bytes == 4
+        manager.release_request("fresh")
+    finally:
+        manager.shutdown()
+
+
 @pytest.mark.parametrize("stale_size", [False, True])
 def test_index_hit_skips_probe_unless_recorded_size_is_stale(
     tmp_path, monkeypatch, stale_size
