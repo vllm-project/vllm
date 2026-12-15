@@ -85,6 +85,7 @@ pub(super) fn dmm_spec_patch(model_type: &str, ctx: &SpecContext) -> Value {
         // vLLM runs the Nano Omni processor for Super VL: strict request budget, vLLM video rules.
         "nemotron_h_omni" => with_context_length(
             json!({
+                "exif_transpose": true,
                 "request_budget": "strict",
                 "video": {
                     "pruned_tokens": "first_group",
@@ -96,7 +97,9 @@ pub(super) fn dmm_spec_patch(model_type: &str, ctx: &SpecContext) -> Value {
         ),
         // vLLM budgets Nano Omni images by the served max_model_len
         // (vllm/model_executor/models/nano_nemotron_vl.py).
-        "NemotronH_Nano_Omni_Reasoning_V3" => with_context_length(Value::Null, ctx),
+        "NemotronH_Nano_Omni_Reasoning_V3" => {
+            with_context_length(json!({"exif_transpose": true}), ctx)
+        }
         _ => Value::Null,
     }
 }
