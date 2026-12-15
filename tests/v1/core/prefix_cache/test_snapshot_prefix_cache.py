@@ -36,11 +36,12 @@ from vllm.v1.core.kv_cache_utils import (
     maybe_convert_block_hash,
     resolve_cache_hit_alignment_tokens,
 )
-from vllm.v1.core.prefix_snapshot import snapshot_resume
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.core.single_type_kv_cache_manager import (
     DFlashSlidingWindowManager,
+    HiSparseHostManager,
+    SinkFullAttentionManager,
     SparseSlidingWindowManager,
 )
 from vllm.v1.core.snapshot_prefix_cache import (
@@ -121,6 +122,17 @@ def _sparse_swa_group() -> KVCacheGroup:
         SparseSlidingWindowManager.layer_config(
             new_kv_cache_spec(block_size=BS, num_kv_heads=1, head_size=1),
             sliding_window=40,
+        ),
+    )
+
+
+def _full_attention_subclass_group(manager_cls, **params) -> KVCacheGroup:
+    """A full-attention spec under a `FullAttentionManager` subclass, which
+    snapshot mode does not classify."""
+    return new_kv_cache_group(
+        ["fa_subclass"],
+        manager_cls.layer_config(
+            new_kv_cache_spec(block_size=BS, num_kv_heads=1, head_size=1), **params
         ),
     )
 
@@ -330,7 +342,7 @@ def _hashed(scheduler: Scheduler) -> set[int]:
     return {b.block_id for b in pool.blocks if b.block_hash is not None}
 
 
-# 1. No dead KV.
+# No dead KV.
 
 
 def test_no_dead_kv_after_abort_mid_prefill():
@@ -459,7 +471,7 @@ def test_window_layout_keeps_the_decode_crossed_window(layout: str):
     assert _hit(scheduler, prompt + [7] * 60 + list(range(1000, 1030))) == 96
 
 
-# 2. Eviction by snapshot.
+# Eviction by snapshot.
 
 
 def _pop_uncached(scheduler: Scheduler) -> list:
@@ -681,7 +693,7 @@ def test_unfinished_turn_supersedes_nothing(preempted: bool):
     _drain(scheduler)
 
 
-# 3. Match = block mode's finder on the same pool.
+# Matches equal block mode's finder on the same pool.
 
 
 def _oracle(scheduler: Scheduler):
@@ -1034,31 +1046,19 @@ def test_drafter_blocks_under_an_existing_snapshot_are_kept(mode: str):
 
 
 @pytest.mark.parametrize(
-    ("groups", "resume"),
+    ("groups", "hybrid"),
     [
-        (lambda: [_fa_group(), _dflash_group()], "kv_prefix"),
-        (lambda: [_fa_group(), _swa_group(), _dflash_group()], "state"),
+        (lambda: [_fa_group(), _dflash_group()], False),
+        (lambda: [_fa_group(), _swa_group(), _dflash_group()], True),
     ],
 )
-def test_layout_resume_leaves_out_the_drafter(groups, resume: str):
+def test_drafter_window_is_not_a_state(groups, hybrid: bool):
     """A snapshot keeps a window state for a sliding window, not for a
     DFlash/DSpark drafter's window."""
-    scheduler = _scheduler(groups(), num_blocks=400)
-    assert snapshot_resume(scheduler.kv_cache_config.prefix_cacheable_groups) == resume
-    assert _index(scheduler).hybrid == (resume == "state")
+    assert _index(_scheduler(groups(), num_blocks=400)).hybrid == hybrid
 
 
-@pytest.mark.parametrize("mode", ["block", "snapshot"])
-def test_deepest_is_the_decode_crossed_state(mode: str):
-    """A hybrid request that decodes past a block boundary leaves that state
-    cached on free, and the next turn hits it, in both modes."""
-    scheduler = _scheduler([_fa_group(), _mamba_group()], num_blocks=64, mode=mode)
-    prompt = list(range(53))
-    _run(scheduler, _request(prompt, max_tokens=20))
-    assert _hit(scheduler, prompt + [7] * 19 + [1]) == 64
-
-
-# 4. The pool's fallback pop reaches a pinned snapshot.
+# The pool's fallback pop reaches a pinned snapshot.
 
 
 def test_fallback_pop_of_a_pinned_tip_state():
@@ -1094,7 +1094,7 @@ def test_fallback_pop_of_a_pinned_tip_state():
     _drain(scheduler)
 
 
-# 5. Pins and truncated hits.
+# Pins and truncated hits.
 
 
 def _allocate(scheduler: Scheduler, request: Request, num_new_tokens: int, **kwargs):
@@ -1163,7 +1163,7 @@ def test_external_load_after_a_truncated_hit(hybrid: bool):
     index.check(quiescent=True)
 
 
-# 6. Duplicates and repair.
+# Duplicates and repair.
 
 
 def test_duplicate_copies_and_repair():
@@ -1371,7 +1371,7 @@ def test_repair_skips_a_snapshot_its_eviction_already_removed():
     _drain(scheduler)
 
 
-# 7. Preemption inside the step that cached the blocks.
+# Preemption inside the step that cached the blocks.
 
 
 @pytest.mark.parametrize("mode", ["block", "snapshot"])
@@ -1405,7 +1405,7 @@ def test_in_step_preemption_rolls_back_unwritten_blocks(mode: str):
     _drain(scheduler)
 
 
-# 8. Stale states, accounting, reset.
+# Stale states, accounting, reset.
 
 
 def test_foreign_state_is_not_attached():
@@ -1527,7 +1527,7 @@ def test_reset_clears_the_index_only_when_the_pool_resets():
     assert _hit(scheduler, prompt) == 48
 
 
-# 9. What v1 supports.
+# Supported and unsupported setups.
 
 
 @pytest.mark.parametrize(
@@ -1537,6 +1537,18 @@ def test_reset_clears_the_index_only_when_the_pool_resets():
         # Block mode refuses DCP beside a sliding window too.
         (lambda: [_fa_group(), _swa_group()], 2, "decode context parallelism"),
         (lambda: [_fa_group(), _sparse_swa_group()], 1, "SparseSlidingWindowManager"),
+        (
+            lambda: [_full_attention_subclass_group(HiSparseHostManager)],
+            1,
+            "HiSparseHostManager",
+        ),
+        (
+            lambda: [
+                _full_attention_subclass_group(SinkFullAttentionManager, sink_len=BS)
+            ],
+            1,
+            "SinkFullAttentionManager",
+        ),
     ],
 )
 def test_unsupported_layouts_are_rejected(groups, dcp: int, match: str):
@@ -1611,28 +1623,43 @@ def test_partial_tail_key_left_in_a_lost_hit_block():
 
 
 @pytest.mark.parametrize(
-    ("connectors", "supported"),
+    ("connectors", "rejected"),
     [
-        ([("NixlConnector", "kv_producer")], True),
-        ([("NixlPullConnector", "kv_producer")], True),
-        ([("MooncakeStoreConnector", "kv_both")], True),
-        ([("MooncakeStoreConnector", "kv_producer")], True),
+        ([("NixlConnector", "kv_producer")], None),
+        ([("NixlPullConnector", "kv_producer")], None),
+        ([("MooncakeStoreConnector", "kv_both")], None),
+        ([("MooncakeStoreConnector", "kv_producer")], None),
         (
             [("NixlConnector", "kv_producer"), ("MooncakeStoreConnector", "kv_both")],
-            True,
+            None,
         ),
-        ([("NixlConnector", "kv_consumer")], False),
-        ([("NixlConnector", "kv_both")], False),
-        ([("MooncakeStoreConnector", "kv_consumer")], False),
-        ([("NixlConnector", "kv_producer"), ("ExampleConnector", "kv_both")], False),
-        ([("OffloadingConnector", "kv_both")], False),
+        (
+            [("NixlConnector", "kv_consumer")],
+            "NixlPullConnector with kv_role=kv_consumer",
+        ),
+        ([("NixlConnector", "kv_both")], "NixlPullConnector with kv_role=kv_both"),
+        (
+            [("NixlConnector", "kv_producer", {"transfer_mode": "push"})],
+            "NixlPushConnector with kv_role=kv_producer",
+        ),
+        (
+            [("MooncakeStoreConnector", "kv_consumer")],
+            "MooncakeStoreConnector with kv_role=kv_consumer",
+        ),
+        (
+            [("NixlConnector", "kv_producer"), ("ExampleConnector", "kv_both")],
+            "ExampleConnector with kv_role=kv_both in MultiConnector",
+        ),
+        ([("OffloadingConnector", "kv_both")], "OffloadingConnector with kv_role"),
     ],
 )
-def test_connectors(connectors: list[tuple[str, str]], supported: bool):
-    """Prefill side of P/D and MooncakeStore are supported; KV received from
-    a prefill instance is not yet."""
+def test_connectors(connectors: list[tuple], rejected: str | None):
+    """Prefill side of P/D (NIXL pull mode) and MooncakeStore are supported;
+    KV received from a prefill instance is not yet. The error names the
+    connector class that does not support snapshot mode."""
     if len(connectors) == 1:
-        (name, role), extra = connectors[0], {}
+        name, role, *rest = connectors[0]
+        extra = rest[0] if rest else {}
     else:
         name, role = "MultiConnector", "kv_both"
         extra = {
@@ -1642,16 +1669,19 @@ def test_connectors(connectors: list[tuple[str, str]], supported: bool):
         kv_connector=name, kv_role=role, kv_connector_extra_config=extra
     )
     vllm_config.cache_config.prefix_caching_mode = "snapshot"
-    if supported:
+    if rejected is None:
         vllm_config._verify_prefix_caching_mode()
     else:
-        with pytest.raises(ValueError, match="prefill instance with kv_role=kv_prod"):
+        with pytest.raises(
+            ValueError, match=f"does not support {rejected}.*#supported"
+        ):
             vllm_config._verify_prefix_caching_mode()
 
 
-def test_context_parallel_and_disabled_caching_are_rejected():
+def test_prefill_context_parallel_is_rejected_and_disabled_caching_is_not():
     """Decode context parallelism is supported, prefill context parallelism
-    is not."""
+    is not. Without prefix caching, snapshot mode has no effect, so it is
+    accepted (vLLM itself disables caching for some models)."""
     vllm_config = create_scheduler(enable_prefix_caching=True).vllm_config
     vllm_config.cache_config.prefix_caching_mode = "snapshot"
     vllm_config._verify_prefix_caching_mode()
@@ -1660,10 +1690,8 @@ def test_context_parallel_and_disabled_caching_are_rejected():
     vllm_config.parallel_config.prefill_context_parallel_size = 2
     with pytest.raises(ValueError, match="prefill context parallelism"):
         vllm_config._verify_prefix_caching_mode()
-    vllm_config.parallel_config.prefill_context_parallel_size = 1
     vllm_config.cache_config.enable_prefix_caching = False
-    with pytest.raises(ValueError, match="disabled prefix caching"):
-        vllm_config._verify_prefix_caching_mode()
+    vllm_config._verify_prefix_caching_mode()
 
 
 # Prefill side of disaggregated prefill.

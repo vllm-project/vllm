@@ -1544,35 +1544,49 @@ class VllmConfig:
         """
         if self.cache_config.prefix_caching_mode != "snapshot":
             return
-        unsupported = None
-        parallel_config = self.parallel_config
-        kv_transfer_config = self.kv_transfer_config
         if not self.cache_config.enable_prefix_caching:
-            unsupported = "disabled prefix caching"
-        elif parallel_config.prefill_context_parallel_size > 1:
+            logger.info(
+                "Prefix caching is disabled; --prefix-caching-mode snapshot "
+                "has no effect."
+            )
+            return
+        unsupported = None
+        kv_transfer_config = self.kv_transfer_config
+        if self.parallel_config.prefill_context_parallel_size > 1:
             unsupported = "prefill context parallelism"
         elif kv_transfer_config is not None and kv_transfer_config.kv_connector:
             # Lazy import to avoid circular dependencies
             from vllm.distributed.kv_transfer.kv_connector.factory import (
                 KVConnectorFactory,
             )
+            from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import (
+                MultiConnector,
+            )
 
             connector_cls = KVConnectorFactory.get_connector_class(kv_transfer_config)
             if not connector_cls.supports_snapshot_prefix_cache(kv_transfer_config):
-                unsupported = (
-                    f"{kv_transfer_config.kv_connector} with kv_role="
-                    f"{kv_transfer_config.kv_role} (supported: no connector, "
-                    "MooncakeStoreConnector as kv_both or kv_producer, "
-                    "NixlConnector as kv_producer, or a MultiConnector of "
-                    "these). In disaggregated prefill, start the prefill "
-                    "instance with kv_role=kv_producer and the decode "
-                    "instance in block mode: the decode side is not "
-                    "supported yet"
-                )
+                role = kv_transfer_config.kv_role
+                unsupported = f"{connector_cls.__name__} with kv_role={role}"
+                if issubclass(connector_cls, MultiConnector):
+                    for child in kv_transfer_config.kv_connector_extra_config.get(
+                        "connectors", []
+                    ):
+                        child_config = MultiConnector._build_child_config(
+                            kv_transfer_config, child
+                        )
+                        child_cls = KVConnectorFactory.get_connector_class(child_config)
+                        if not child_cls.supports_snapshot_prefix_cache(child_config):
+                            unsupported = (
+                                f"{child_cls.__name__} with kv_role="
+                                f"{child_config.kv_role} in {connector_cls.__name__}"
+                            )
+                            break
         if unsupported is not None:
             raise ValueError(
                 f"--prefix-caching-mode snapshot does not support {unsupported}; "
-                "use --prefix-caching-mode block"
+                "use --prefix-caching-mode block. Supported setups: "
+                "https://docs.vllm.ai/en/latest/features/automatic_prefix_caching/"
+                "#supported-setups"
             )
 
     def _verify_sampling_replay_config(self) -> None:
