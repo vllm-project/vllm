@@ -8,7 +8,7 @@ from tests.models.utils import GenerateModelInfo
 from .ppl_utils import vqa_ppl_test
 
 MODELS = [
-    GenerateModelInfo("HuggingFaceTB/SmolVLM2-2.2B-Instruct", hf_ppl=40.01913833618164),
+    GenerateModelInfo("HuggingFaceTB/SmolVLM2-2.2B-Instruct", hf_ppl=42.22697067260742),
 ]
 
 

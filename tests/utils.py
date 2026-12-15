@@ -1871,11 +1871,7 @@ def fork_new_process_for_each_test(func: Callable[_P, None]) -> Callable[_P, Non
                 delete_after.pop_all()
                 try:
                     func(*args, **kwargs)
-                except Skipped as e:
-                    # convert Skipped to exit code 0
-                    print(str(e))
-                    os._exit(0)
-                except Exception as e:
+                except (Exception, Skipped) as e:
                     import traceback
 
                     tb_string = traceback.format_exc()
@@ -1883,10 +1879,11 @@ def fork_new_process_for_each_test(func: Callable[_P, None]) -> Callable[_P, Non
                     # Try to serialize the exception object first
                     exc_to_serialize: dict[str, Any]
                     try:
-                        # First, try to pickle the actual exception with
-                        # its traceback.
-                        exc_to_serialize = {"pickled_exception": e}
-                        # Test if it can be pickled
+                        # pytest's Skipped exception may fail to unpickle.
+                        if isinstance(e, Skipped):
+                            exc_to_serialize = {"skip_reason": str(e)}
+                        else:
+                            exc_to_serialize = {"pickled_exception": e}
                         cloudpickle.dumps(exc_to_serialize)
                     except (Exception, KeyboardInterrupt):
                         # Fall back to string-based approach.
@@ -1920,6 +1917,9 @@ def fork_new_process_for_each_test(func: Callable[_P, None]) -> Callable[_P, Non
                             open(exc_file_path, "rb") as f,
                         ):
                             exc_info = cloudpickle.load(f)
+
+                    if "skip_reason" in exc_info:
+                        pytest.skip(exc_info["skip_reason"])
 
                     if (
                         original_exception := exc_info.get("pickled_exception")
@@ -2078,18 +2078,14 @@ def create_new_process_for_each_test(
     """Creates a decorator that runs each test function in a new process.
 
     Args:
-        method: The process creation method. Can be either "spawn" or "fork".
-               If not specified, it defaults to "spawn" on ROCm and XPU
-               platforms and "fork" otherwise.
+        method: Defaults to "spawn" so earlier tests can initialize CUDA
+            without poisoning the child process. Pass "fork" to opt in.
 
     Returns:
         A decorator to run test functions in separate processes.
 
     """
-    if method is None:
-        method = "spawn" if requires_spawn_multiprocessing() else "fork"
-
-    assert method in ["spawn", "fork"], "Method must be either 'spawn' or 'fork'"
+    assert method in (None, "spawn", "fork"), "Method must be either 'spawn' or 'fork'"
 
     if method == "fork":
         return fork_new_process_for_each_test
