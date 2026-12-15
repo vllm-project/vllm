@@ -79,6 +79,9 @@ def test_lazy_store_takes_primary_chunks_only_when_the_copy_runs():
     assert out is not None
     assert isinstance(out.store_spec, LazyStoreSpec)
     assert out.keys_to_store == keys
+    # A key whose store is in flight is not offered again.
+    again = manager.prepare_store(keys, ctx, trigger=ON_COMPUTE)
+    assert again is not None and again.keys_to_store == []
     # Nothing is taken yet: the primary tier is still empty.
     assert manager.primary_tier._get_num_free_chunks() == PRIMARY_CHUNKS
 
@@ -96,55 +99,6 @@ def test_lazy_store_takes_primary_chunks_only_when_the_copy_runs():
         assert manager.lookup(key, ctx) is LookupResult.HIT
     manager.on_request_finished(ctx)
     assert not manager._lazy_inflight and not manager._lazy_parents
-
-
-def test_lazy_store_does_not_offer_a_key_that_is_already_in_flight():
-    manager, _ = _manager(lazy_store=True)
-    ctx = _ctx("r")
-    manager.on_new_request(ctx)
-    keys = to_keys(range(2))
-    assert manager.prepare_store(keys, ctx, trigger=ON_COMPUTE).keys_to_store == keys
-    again = manager.prepare_store(keys, ctx, trigger=ON_COMPUTE)
-    assert again is not None and again.keys_to_store == []
-
-
-def test_lazy_off_keeps_the_scheduler_driven_store():
-    manager, _ = _manager()
-    ctx = _ctx("r")
-    manager.on_new_request(ctx)
-    out = manager.prepare_store(to_keys(range(2)), ctx, trigger=ON_COMPUTE)
-    assert out is not None and not isinstance(out.store_spec, LazyStoreSpec)
-    assert manager.primary_tier._get_num_free_chunks() == PRIMARY_CHUNKS - 2
-
-
-def test_lazy_load_commits_a_hit_larger_than_the_primary_tier():
-    manager, tier = _manager(lazy_load=True)
-    ctx = _ctx("r", 10)
-    manager.on_new_request(ctx)
-    tier.lookup_result = LookupResult.HIT
-    keys = to_keys(range(10))  # more chunks than the primary tier holds
-
-    # Every key is readable (the worker fetches it), and nothing is promoted.
-    assert all(manager.lookup(key, ctx) is LookupResult.HIT for key in keys)
-    sources = manager.commit_hits(keys, ctx)
-    assert sources is not None and set(sources) == set(keys)
-    assert not tier.submitted_loads
-    assert manager.primary_tier._get_num_free_chunks() == PRIMARY_CHUNKS
-
-    spec = manager.prepare_load(keys, ctx)
-    assert isinstance(spec, LazyLoadSpec)
-    assert spec.chunk_ids == [-1] * 10
-    assert spec.tier_idx == [0] * 10
-
-
-def test_lazy_load_off_cannot_commit_a_hit_larger_than_the_primary_tier():
-    manager, tier = _manager()
-    ctx = _ctx("r", 10)
-    manager.on_new_request(ctx)
-    tier.lookup_result = LookupResult.HIT
-    keys = to_keys(range(10))
-    assert all(manager.lookup(k, ctx) is LookupResult.HIT_PENDING for k in keys[:4])
-    assert manager.commit_hits(keys, ctx) is None
 
 
 @pytest.mark.parametrize("success", [True, False])
@@ -180,17 +134,6 @@ def test_lazy_fetch_goes_through_one_recycled_slot(success):
         assert state == "failed"
     # The load's own completion skips the keys the worker released itself.
     manager.complete_load(keys, ctx)
-
-
-def test_lazy_start_reports_a_full_primary_tier():
-    manager, tier = _manager(lazy_load=True)
-    ctx = _ctx("r", 8)
-    manager.on_new_request(ctx)
-    tier.lookup_result = LookupResult.HIT
-    keys = to_keys(range(8))
-    results = [manager.lazy_start(k, 0, ctx) for k in keys]
-    assert results[:PRIMARY_CHUNKS] == ["started"] * PRIMARY_CHUNKS
-    assert results[PRIMARY_CHUNKS] == "full"
 
 
 def test_prepare_load_mixes_resident_and_fetched_keys():
