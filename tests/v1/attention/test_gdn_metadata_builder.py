@@ -240,15 +240,27 @@ def test_gdn_build_classification(test_case: GDNBuildTestCase):
         assert len(meta.spec_state_indices_tensor) == meta.num_spec_decodes
 
 
-@pytest.mark.parametrize("enable_prefix_caching", [False, True])
 @pytest.mark.parametrize("full_cuda_graph", [False, True])
+@pytest.mark.parametrize(
+    ("enable_prefix_caching", "precomputed"),
+    [(False, False), (True, False), (True, True)],
+    ids=["no-prefix-caching", "derived-indices", "precomputed-indices"],
+)
 @pytest.mark.parametrize(
     "test_case", GDN_BUILD_TEST_CASES.values(), ids=GDN_BUILD_TEST_CASES.keys()
 )
 def test_update_block_table_matches_build(
-    test_case: GDNBuildTestCase, full_cuda_graph: bool, enable_prefix_caching: bool
+    test_case: GDNBuildTestCase,
+    full_cuda_graph: bool,
+    enable_prefix_caching: bool,
+    precomputed: bool,
 ):
-    """update_block_table() on another group's metadata matches build()."""
+    """update_block_table() on another group's metadata matches build().
+
+    With prefix caching, the runner precomputes the aligned indices for its
+    own builders. A draft model's builders get none (the speculator creates
+    them) and derive them from the batch instead, as build() does.
+    """
     batch = BatchSpec(seq_lens=test_case.seq_lens, query_lens=test_case.query_lens)
     src, dst, ref = (
         _create_gdn_builder(test_case.num_speculative_tokens, full_cuda_graph)
@@ -257,8 +269,7 @@ def test_update_block_table_matches_build(
     for builder in (src, dst, ref):
         builder.vllm_config.cache_config.enable_prefix_caching = enable_prefix_caching
     common = _common_attn_metadata(ref, batch)
-    if enable_prefix_caching:
-        # MRV2 precomputes these for every Mamba group each step.
+    if precomputed:
         dst.mamba_aligned_state_indices = ref.mamba_aligned_state_indices = (
             mamba_get_block_table_tensor(
                 common.block_table_tensor,
