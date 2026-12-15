@@ -65,6 +65,8 @@ class MooncakeECConfig:
     buffer_device: str
     control_host: str
     control_port: int
+    tp_size: int
+    shards_per_replica: int
     control_addr: str
     control_timeout_ms: int
     push_wait_timeout_s: float
@@ -73,6 +75,9 @@ class MooncakeECConfig:
     store_max_pending_items: int = 32
     store_max_pending_bytes: int = 2 * 1024**3
     store_read_buffer_bytes: int = 128 * 1024**2
+
+    def shard_port(self, pcp_rank: int, tp_rank: int) -> int:
+        return self.control_port + pcp_rank * self.tp_size + tp_rank
 
     @classmethod
     def from_vllm_config(cls, vllm_config: VllmConfig) -> MooncakeECConfig:
@@ -135,6 +140,8 @@ class MooncakeECConfig:
             buffer_device=str(ec_config.ec_buffer_device or "cuda").lower(),
             control_host=str(ec_config.ec_ip),
             control_port=control_port,
+            tp_size=parallel_config.tensor_parallel_size,
+            shards_per_replica=shards_per_replica,
             control_addr=make_zmq_path("tcp", ec_config.ec_ip, control_port),
             control_timeout_ms=max(
                 1,

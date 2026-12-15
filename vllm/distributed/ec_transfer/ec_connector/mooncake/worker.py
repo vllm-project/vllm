@@ -107,8 +107,7 @@ class ECMooncakeWorker:
         self.is_producer = config.is_producer
         self.is_consumer = config.is_consumer
         self._buffer_device = config.buffer_device
-        self._control_host = config.control_host
-        self._control_port = config.control_port
+        self._config = config
         self._transfer = MooncakeTransfer(get_ip(), config.protocol)
         self._consumer_memory = ConsumerMemoryPool(
             config.pool_size,
@@ -121,8 +120,7 @@ class ECMooncakeWorker:
         )
         self._consumer_rank_resolved = vllm_config.parallel_config.world_size == 1
         self._is_receiving_rank = True
-        self._shard_rank = 0
-        self._shard_count = 1
+        self._listen_port = config.control_port
         self._control_server: ConsumerControlServer | None = None
         # Worker producer
         self._producer_memory = ProducerMemoryPool(
@@ -181,11 +179,10 @@ class ECMooncakeWorker:
             get_tp_group,
         )
 
-        tp = get_tp_group()
-        pcp = get_pcp_group()
         self._is_receiving_rank = get_pp_group().is_first_rank
-        self._shard_rank = pcp.rank_in_group * tp.world_size + tp.rank_in_group
-        self._shard_count = pcp.world_size * tp.world_size
+        self._listen_port = self._config.shard_port(
+            get_pcp_group().rank_in_group, get_tp_group().rank_in_group
+        )
         self._consumer_rank_resolved = True
 
     def start_services(self) -> None:
@@ -217,19 +214,21 @@ class ECMooncakeWorker:
             raise RuntimeError(
                 "Mooncake push mode requires a registered consumer buffer pool."
             )
-        base_port = self._control_port
+        base_port = self._config.control_port
         self._control_server = ConsumerControlServer(
             # The reservation channel hands out registered-memory addresses
             # and takes cancellations, so it listens where the Consumer
             # advertises itself (`ec_ip`), not on every interface.
-            self._control_host,
-            base_port + self._shard_rank,
+            self._config.control_host,
+            self._listen_port,
             self._reserve_push_destination,
             self._push_status,
             self._reservations.complete,
             self._reservations.cancel,
             self._reservations.expire,
-            peer_ports=list(range(base_port, base_port + self._shard_count)),
+            peer_ports=list(
+                range(base_port, base_port + self._config.shards_per_replica)
+            ),
             device=consumer_pool.device,
             drain_ready=self._reservations.drain_ready,
         )
