@@ -429,7 +429,9 @@ async def test_concurrent_single_request_admission_respects_limit():
     llm.log_requests = False
 
     requests = [
-        SimpleNamespace(request_id=f"request-{idx}", prompt_token_ids=[idx])
+        SimpleNamespace(
+            request_id=f"request-{idx}", prompt_token_ids=[idx], mm_features=None
+        )
         for idx in range(2)
     ]
     results = await asyncio.gather(

@@ -4,9 +4,9 @@
 keep them in the shared memory processor cache.
 
 The server renders a chat request, writing its images to the SHM ring, before
-it checks the prompt length, so a request that is too long never reaches the
-engine and no worker reads its images. FIFO reclaim then stopped at the first
-such image, and the cache stored no new image once the ring wrapped around.
+it validates the request, so a rejected request never reaches the engine and no
+worker reads its images. FIFO reclaim then stopped at the first such image, and
+the cache stored no new image once the ring wrapped around.
 """
 
 import uuid
@@ -21,6 +21,7 @@ from vllm.multimodal.utils import encode_image_url
 
 MODEL_NAME = "Qwen/Qwen3-VL-2B-Instruct"
 MAX_MODEL_LEN = 4096
+MAX_LOGPROBS = 5
 # More images than the 50 MiB cache holds, so that each pass cycles through it.
 NUM_IMAGES = 150
 
@@ -32,6 +33,8 @@ def server():
         str(MAX_MODEL_LEN),
         "--max-num-seqs",
         "4",
+        "--max-logprobs",
+        str(MAX_LOGPROBS),
         "--enforce-eager",
         "--limit-mm-per-prompt",
         '{"image": 1, "video": 0}',
@@ -61,7 +64,9 @@ def _image_part(image_uuid: str, index: int | None = None) -> dict:
     return {"type": "image_url", "image_url": {"url": url}, "uuid": image_uuid}
 
 
-async def _chat(client: openai.AsyncOpenAI, text: str, image: dict | None = None):
+async def _chat(
+    client: openai.AsyncOpenAI, text: str, image: dict | None = None, **kwargs
+):
     content: list[dict] = [{"type": "text", "text": text}]
     if image is not None:
         content.insert(0, image)
@@ -69,6 +74,7 @@ async def _chat(client: openai.AsyncOpenAI, text: str, image: dict | None = None
         model=MODEL_NAME,
         messages=[{"role": "user", "content": content}],
         max_completion_tokens=1,
+        **kwargs,
     )
 
 
@@ -93,13 +99,8 @@ async def _uncached_images(client: openai.AsyncOpenAI, prefix: str) -> list[int]
     return missed
 
 
-@pytest.mark.asyncio
-async def test_rejected_request_leaves_cache_usable(client: openai.AsyncOpenAI):
-    run = uuid.uuid4().hex
-    assert await _uncached_images(client, f"{run}-before") == []
-    # The cache evicted the first image, so one pass cycles through all of it.
-    assert not await _is_cached(client, f"{run}-before-0")
-
+async def _reject_for_length(client: openai.AsyncOpenAI, run: str) -> None:
+    """The chat handler rejects the request when it computes `max_tokens`."""
     # Size the text so that it fits max_model_len alone but not with the image.
     short = (await _chat(client, "word " * 100)).usage.prompt_tokens
     longer = (await _chat(client, "word " * 200)).usage.prompt_tokens
@@ -114,5 +115,30 @@ async def test_rejected_request_leaves_cache_usable(client: openai.AsyncOpenAI):
         await _chat(
             client, "word " * words, _image_part(f"{run}-rejected", NUM_IMAGES + 1)
         )
+
+
+async def _reject_for_logprobs(client: openai.AsyncOpenAI, run: str) -> None:
+    """The engine's input processor rejects the request."""
+    with pytest.raises(openai.BadRequestError, match="logprobs"):
+        await _chat(
+            client,
+            "Hi.",
+            _image_part(f"{run}-rejected", NUM_IMAGES + 1),
+            logprobs=True,
+            top_logprobs=MAX_LOGPROBS + 1,
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "reject", [_reject_for_length, _reject_for_logprobs], ids=["length", "logprobs"]
+)
+async def test_rejected_request_leaves_cache_usable(client: openai.AsyncOpenAI, reject):
+    run = uuid.uuid4().hex
+    assert await _uncached_images(client, f"{run}-before") == []
+    # The cache evicted the first image, so one pass cycles through all of it.
+    assert not await _is_cached(client, f"{run}-before-0")
+
+    await reject(client, run)
 
     assert await _uncached_images(client, f"{run}-after") == []

@@ -27,6 +27,7 @@ from vllm.multimodal import MULTIMODAL_REGISTRY, MultiModalRegistry
 from vllm.outputs import PoolingRequestOutput, RequestOutput
 from vllm.pooling_params import PoolingParams
 from vllm.renderers import renderer_from_config
+from vllm.renderers.base import discard_unsent_mm_features
 from vllm.renderers.inputs.preprocess import extract_prompt_components
 from vllm.sampling_params import SamplingParams
 from vllm.tasks import SupportedTask
@@ -302,10 +303,7 @@ class LLMEngine:
             try:
                 lora_config.validate_prompt_logprobs(request.sampling_params)
             except VLLMValidationError:
-                if request.mm_features:
-                    self.renderer.queue_mm_cache_invalidations(
-                        [f.mm_hash or f.identifier for f in request.mm_features]
-                    )
+                discard_unsent_mm_features(self.renderer, request.mm_features)
                 raise
 
         if request.lora_request is not None:

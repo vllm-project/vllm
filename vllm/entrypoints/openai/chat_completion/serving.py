@@ -64,7 +64,7 @@ from vllm.logprobs import Logprob
 from vllm.outputs import RequestOutput
 from vllm.parser import ParserManager
 from vllm.parser.abstract_parser import Parser
-from vllm.renderers.base import shm_cache_hand_outs
+from vllm.renderers.base import discard_unsent_inputs
 from vllm.renderers.chat_utils import ConversationMessage
 from vllm.renderers.online_renderer import OnlineRenderer
 from vllm.renderers.params import TokenizeParams
@@ -420,8 +420,8 @@ class OpenAIServingChat(GenerateBaseServing):
                 generators.append(generator)
         except BaseException:
             # The generators submit nothing until iterated, so none of these
-            # requests reached the engine: release their SHM cache hand-outs.
-            self.renderer.queue_mm_cache_releases(shm_cache_hand_outs(engine_inputs))
+            # requests reached the engine.
+            discard_unsent_inputs(self.renderer, engine_inputs)
             raise
 
         assert len(generators) == 1

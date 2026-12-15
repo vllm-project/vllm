@@ -73,6 +73,7 @@ from .types import ChatTemplateConfig, MultiModalRequestPolicy
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
+    from vllm.multimodal.inputs import MultiModalFeatureSpec
     from vllm.renderers.chat_utils import (
         ChatCompletionMessageParam,
         ConversationMessage,
@@ -94,9 +95,49 @@ def shm_cache_hand_outs(engine_inputs: Sequence[EngineInput]) -> list[str]:
         for singleton in split_enc_dec_input(engine_input)
         if singleton is not None and singleton["type"] == "multimodal"
         for modality, mm_hashes in singleton["mm_hashes"].items()
-        for mm_hash, item in zip(mm_hashes, singleton["mm_kwargs"][modality])
+        for mm_hash, item in zip(mm_hashes, singleton["mm_kwargs"].get(modality, ()))
         if item is not None and "address" in item
     ]
+
+
+def discard_unsent_inputs(
+    renderer: "BaseRenderer", engine_inputs: Sequence[EngineInput]
+) -> None:
+    """Undo what rendering recorded for the multimodal items of rendered
+    requests that are rejected before they are sent to the engine.
+
+    Rendering recorded the items as sent, so the sender cache resends them next
+    time. The shared memory cache also handed them out to the workers, which
+    never read them, so their hand-outs are released.
+    """
+    renderer.queue_mm_cache_invalidations(
+        [
+            mm_hash
+            for engine_input in engine_inputs
+            for singleton in split_enc_dec_input(engine_input)
+            if singleton is not None and singleton["type"] == "multimodal"
+            for mm_hashes in singleton["mm_hashes"].values()
+            for mm_hash in mm_hashes
+        ]
+    )
+    renderer.queue_mm_cache_releases(shm_cache_hand_outs(engine_inputs))
+
+
+def discard_unsent_mm_features(
+    renderer: "BaseRenderer", mm_features: "Sequence[MultiModalFeatureSpec] | None"
+) -> None:
+    """Like `discard_unsent_inputs`, for the items of a processed request."""
+    if not mm_features:
+        return
+    mm_hashes = [f.mm_hash or f.identifier for f in mm_features]
+    renderer.queue_mm_cache_invalidations(mm_hashes)
+    renderer.queue_mm_cache_releases(
+        [
+            mm_hash
+            for mm_hash, f in zip(mm_hashes, mm_features)
+            if f.data is not None and "address" in f.data
+        ]
+    )
 
 
 _T = TypeVar("_T", bound=TokenizerLike, default=TokenizerLike)
