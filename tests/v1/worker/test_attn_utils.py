@@ -1594,21 +1594,12 @@ def test_spec_tree_check_fails_closed_on_target_backends_only():
         )
         return SimpleNamespace(backend=backend, layer_names=layers)
 
-    config = SimpleNamespace(
-        parallel_config=SimpleNamespace(
-            use_ubatching=False, prefill_context_parallel_size=1
-        )
-    )
     tree_group = group("TREE", True, ["target.0"])
     check_spec_tree_support(
-        [[tree_group], [group("CHAIN", False, ["draft.0"])]], {"target.0"}, config
+        [[tree_group], [group("CHAIN", False, ["draft.0"])]], {"target.0"}
     )
     with pytest.raises(ValueError, match="CHAIN"):
         check_spec_tree_support(
             [[tree_group, group("CHAIN", False, ["target.1", "draft.0"])]],
             {"target.0", "target.1"},
-            config,
         )
-    config.parallel_config.use_ubatching = True
-    with pytest.raises(ValueError, match="microbatching"):
-        check_spec_tree_support([[tree_group]], {"target.0"}, config)

@@ -143,9 +143,9 @@ class InputBatch:
     # Set only when the speculator drafts trees; see `SpecTreeInputs`.
     spec_tree_parents: torch.Tensor | None = None
     # Set by the tree rejection sampler: `[num_reqs, num_speculative_tokens + 1]`
-    # verify row at each depth of the accepted path, and `[num_reqs]` its length.
+    # verify row at each depth of the accepted path, whose length is the
+    # request's `num_sampled` (0 within a prefill).
     spec_tree_path: torch.Tensor | None = None
-    spec_tree_path_len: torch.Tensor | None = None
 
     @classmethod
     def make_dummy(
@@ -465,33 +465,46 @@ def _apply_spec_tree_kernel(
     query_start_loc_ptr,
     cu_num_logits_ptr,
     num_reqs,
-    ROWS: tl.constexpr,
-    ROWS_P: tl.constexpr,
+    TREE_SIZE: tl.constexpr,
+    PADDED_TREE_SIZE: tl.constexpr,
 ):
-    b = tl.program_id(0)
-    r = tl.arange(0, ROWS_P)
-    real = b < num_reqs
-    n = tl.load(cu_num_logits_ptr + b + 1, mask=real, other=0) - tl.load(
-        cu_num_logits_ptr + b, mask=real, other=0
+    batch_idx = tl.program_id(0)
+    row_block = tl.arange(0, PADDED_TREE_SIZE)
+    real = batch_idx < num_reqs
+    num_rows = tl.load(cu_num_logits_ptr + batch_idx + 1, mask=real, other=0) - tl.load(
+        cu_num_logits_ptr + batch_idx, mask=real, other=0
     )
-    req = tl.load(idx_mapping_ptr + b, mask=real, other=0)
-    par = tl.load(
-        parents_ptr + req * parents_stride + r, mask=real & (r < ROWS), other=0
+    req_state_idx = tl.load(idx_mapping_ptr + batch_idx, mask=real, other=0)
+    parents = tl.load(
+        parents_ptr + req_state_idx * parents_stride + row_block,
+        mask=real & (row_block < TREE_SIZE),
+        other=0,
     )
     # Rows past the verify, and any row whose parent does not precede it,
     # are a chain.
-    par = tl.where((r > 0) & (r < n) & (par >= 0) & (par < r), par, r - 1)
-    tl.store(out_ptr + b * out_stride + r, par, mask=r < ROWS)
-    if n > 1:
-        depth = tl.zeros([ROWS_P], dtype=tl.int32)
-        for i in range(1, ROWS):
-            parent = tl.sum(tl.where(r == i, par, 0))
-            parent_depth = tl.sum(tl.where(r == parent, depth, 0))
-            depth = tl.where(r == i, parent_depth + 1, depth)
-        rows = tl.load(query_start_loc_ptr + b + 1) - n + r
-        mask = (r > 0) & (r < n)
-        pos = tl.load(pos_ptr + rows, mask=mask)
-        tl.store(pos_ptr + rows, pos + depth - r, mask=mask)
+    parents = tl.where(
+        (row_block > 0)
+        & (row_block < num_rows)
+        & (parents >= 0)
+        & (parents < row_block),
+        parents,
+        row_block - 1,
+    )
+    tl.store(
+        out_ptr + batch_idx * out_stride + row_block,
+        parents,
+        mask=row_block < TREE_SIZE,
+    )
+    if num_rows > 1:
+        depth = tl.zeros([PADDED_TREE_SIZE], dtype=tl.int32)
+        for i in range(1, TREE_SIZE):
+            parent = tl.sum(tl.where(row_block == i, parents, 0))
+            parent_depth = tl.sum(tl.where(row_block == parent, depth, 0))
+            depth = tl.where(row_block == i, parent_depth + 1, depth)
+        token_idx = tl.load(query_start_loc_ptr + batch_idx + 1) - num_rows + row_block
+        mask = (row_block > 0) & (row_block < num_rows)
+        pos = tl.load(pos_ptr + token_idx, mask=mask)
+        tl.store(pos_ptr + token_idx, pos + depth - row_block, mask=mask)
 
 
 class SpecTreeInputs:
@@ -503,9 +516,9 @@ class SpecTreeInputs:
 
     def __init__(self, parents_by_req: torch.Tensor, input_buffers: InputBuffers):
         self.parents_by_req = parents_by_req
-        rows = parents_by_req.shape[1]
+        tree_size = parents_by_req.shape[1]
         chain = torch.arange(
-            -1, rows - 1, dtype=torch.int32, device=parents_by_req.device
+            -1, tree_size - 1, dtype=torch.int32, device=parents_by_req.device
         )
         self.chain = chain.expand(input_buffers.max_num_reqs, -1).contiguous()
         self.parents = self.chain.clone()
@@ -518,7 +531,8 @@ class SpecTreeInputs:
         if dummy or input_batch.num_draft_tokens == 0:
             input_batch.spec_tree_parents = self.chain[:num_reqs_padded]
             return
-        rows = self.parents.shape[1]
+        # num_speculative_tokens + 1: the root and its drafts.
+        tree_size = self.parents.shape[1]
         _apply_spec_tree_kernel[(num_reqs_padded,)](
             self.parents_by_req,
             self.parents_by_req.stride(0),
@@ -529,8 +543,8 @@ class SpecTreeInputs:
             input_batch.query_start_loc,
             input_batch.cu_num_logits,
             input_batch.num_reqs,
-            ROWS=rows,
-            ROWS_P=triton.next_power_of_2(rows),
+            TREE_SIZE=tree_size,
+            PADDED_TREE_SIZE=triton.next_power_of_2(tree_size),
             num_warps=1,
         )
         input_batch.spec_tree_parents = self.parents[:num_reqs_padded]

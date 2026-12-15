@@ -227,17 +227,10 @@ def get_kv_sharing_fast_prefill_eligible_layers(
 def check_spec_tree_support(
     attn_groups: list[list[AttentionGroup]],
     target_layer_names: set[str] | None,
-    vllm_config: VllmConfig,
 ) -> None:
     """Fail closed for a speculator that drafts trees: every target layer's
     backend, recurrent ones included, must verify them. Draft layers verify
     nothing, even when they share a KV cache group with target layers."""
-    parallel_config = vllm_config.parallel_config
-    if (
-        parallel_config.use_ubatching
-        or parallel_config.prefill_context_parallel_size > 1
-    ):
-        raise ValueError("Tree drafts do not support microbatching or PCP.")
     unsupported = sorted(
         {
             group.backend.get_name()

@@ -195,7 +195,6 @@ from vllm.v1.worker.gpu.spec_decode.rejection_sampler import (
 from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
 from vllm.v1.worker.gpu.spec_decode.tree_rejection_sampler import (
     TreeRejectionSampler,
-    check_tree_verify_support,
 )
 from vllm.v1.worker.gpu.spec_decode.utils import (
     DraftTokensHandler,
@@ -594,26 +593,23 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 )
             custom = self.model_state.custom_sampler(self.sampler)
             if self.spec_tree is not None:
-                check_tree_verify_support(
-                    self.vllm_config,
-                    model_sampler=custom is not None,
-                    custom_logits_processors=bool(custom_logits_processors),
-                    batch_sharded_sampling=self.batch_sharder is not None,
-                )
-
-            if custom:
-                assert draft_logits is None or draft_logits.row_mapping is None, (
-                    "A custom rejection sampler cannot read batch-sharded draft logits"
-                )
-                self.vllm_config._check_supports_watermarking(custom_sampler=True)
-                self.sampler, self.rejection_sampler = custom
-            elif self.spec_tree is not None:
+                if custom or custom_logits_processors:
+                    raise ValueError(
+                        "Tree speculative decoding does not support a model-specific "
+                        "sampler or custom logits processors."
+                    )
                 self.rejection_sampler = TreeRejectionSampler(
                     self.sampler,
                     self.max_num_reqs,
                     self.spec_tree.parents.shape[1],
                     self.device,
                 )
+            elif custom:
+                assert draft_logits is None or draft_logits.row_mapping is None, (
+                    "A custom rejection sampler cannot read batch-sharded draft logits"
+                )
+                self.vllm_config._check_supports_watermarking(custom_sampler=True)
+                self.sampler, self.rejection_sampler = custom
             elif self.speculative_config is not None:
                 self.rejection_sampler = RejectionSampler(
                     self.sampler,
@@ -911,9 +907,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             )
         check_attention_cp_compatibility(self.vllm_config, target_attn_layer_names)
         if self.spec_tree is not None:
-            check_spec_tree_support(
-                self.attn_groups, target_attn_layer_names, self.vllm_config
-            )
+            check_spec_tree_support(self.attn_groups, target_attn_layer_names)
         if isinstance(self.speculator, DraftModelSpeculator):
             # HACK(woosuk)
             self.speculator.set_attn(

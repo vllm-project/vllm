@@ -161,34 +161,31 @@ A preempted request's slot is freed without a hook, and the request is added
 again when it resumes, so keep such state per slot and reset it in
 `add_request`.
 
-A speculator can draft trees instead of chains by setting
-`spec_tree_parents`: an int32 tensor of shape
-`[max_num_reqs, num_speculative_tokens + 1]` that holds, for the request in
-each request-state slot, the parent of each verify row (`-1` at the root).
-Write it in `propose` alongside the draft tokens, and set `drafts_trees` on
-its `SpeculatorConfig`. The model runner then:
+To draft trees instead of chains, set `drafts_trees` on the speculator's
+`SpeculatorConfig` and, in `propose`, write `spec_tree_parents`: an int32
+`[max_num_reqs, num_speculative_tokens + 1]` tensor holding, per
+request-state slot, each verify row's parent (`-1` for the root). The model
+runner then:
 
-- moves each verify row's position to its depth in the tree (KV slots stay a
-  chain's);
-- passes the parents, in batch order, to the attention backends as
-  `CommonAttentionMetadata.spec_tree_parents`;
-- refuses to start unless every target attention backend, recurrent ones
-  included, sets `supports_spec_tree_verify`;
-- verifies the trees by sample and match: it samples the target's token at
-  every verify row with the request's sampling parameters and accepts, from
-  the root, the child whose draft token is its parent's sample. The accepted
-  path is returned as a chain and left in `InputBatch.spec_tree_path` and
-  `spec_tree_path_len`. Before its next draft, the speculator must move that
-  path's KV and recurrent state into chain order, for example in
-  `prepare_propose`.
+- positions each verify row at its depth in the tree; KV slots stay in chain
+  order;
+- passes the parents, in batch order, to attention as
+  `CommonAttentionMetadata.spec_tree_parents`, and refuses to start unless
+  every target attention backend, recurrent ones included, sets
+  `supports_spec_tree_verify`;
+- samples the target at every verify row and, from the root, accepts the
+  child whose draft token is its parent's sample. Each request's accepted
+  rows are the first `num_sampled` entries of `InputBatch.spec_tree_path`.
+  Before drafting again, the speculator must move their KV and recurrent
+  state into chain order, for example in `prepare_propose`.
 
 Requests for logprobs, penalties, bad words, a thinking budget or structured
-outputs are rejected: a tree's verify rows don't share the history those read.
-If the model's `generation_config.json` sets a penalty, serve with
-`--generation-config vllm`. Watermarking,
-adaptive verification, rejection sampling methods other than `standard`, trace
-replay, sampling masks, custom logits processors and batch-sharded sampling
-are refused at startup.
+outputs are rejected, since a tree's verify rows don't share the history these
+read; if `generation_config.json` sets a penalty, serve with
+`--generation-config vllm`. Startup is refused with watermarking, adaptive
+verification, a non-`standard` rejection sampling method, trace replay,
+sampling masks, batch-sharded sampling, microbatching, prefill context
+parallelism, custom logits processors or a model-specific sampler.
 
 ## `--speculative-config` schema
 

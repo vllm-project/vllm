@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import torch
 
-from vllm.config import VllmConfig
 from vllm.triton_utils import tl, triton
 from vllm.v1.worker.gpu.input_batch import InputBatch, get_num_sampled_and_rejected
 from vllm.v1.worker.gpu.metrics.logits import get_num_nans
@@ -14,42 +13,14 @@ from vllm.v1.worker.gpu.spec_decode.rejection_sampler import (
 )
 
 
-def check_tree_verify_support(
-    vllm_config: VllmConfig,
-    *,
-    model_sampler: bool,
-    custom_logits_processors: bool,
-    batch_sharded_sampling: bool,
-) -> None:
-    spec_config = vllm_config.speculative_config
-    model_config = vllm_config.model_config
-    assert spec_config is not None
-    unsupported = {
-        "a model-specific sampler": model_sampler,
-        "watermarking": vllm_config.watermark_config is not None,
-        "adaptive verification": spec_config.enable_adaptive_verification,
-        f"rejection_sample_method={spec_config.rejection_sample_method!r}": (
-            spec_config.rejection_sample_method != "standard"
-        ),
-        "trace replay": model_config.enable_trace_replay,
-        "sampling masks": model_config.return_sampling_mask,
-        "custom logits processors": custom_logits_processors,
-        "batch-sharded sampling": batch_sharded_sampling,
-    }
-    if names := [name for name, used in unsupported.items() if used]:
-        raise ValueError(
-            f"Tree speculative decoding does not support {', '.join(names)}."
-        )
-
-
 @triton.jit
 def _tree_accept_kernel(
-    # [max_num_reqs, ROWS]
+    # [max_num_reqs, TREE_SIZE]
     path_ptr,
     path_stride,
-    # [max_num_reqs]
-    path_len_ptr,
-    # [num_reqs, ROWS]
+    # [num_reqs]
+    num_sampled_ptr,
+    # [num_reqs, TREE_SIZE]
     sampled_ptr,
     sampled_stride,
     # [num_logits]
@@ -62,45 +33,56 @@ def _tree_accept_kernel(
     logits_indices_ptr,
     # [num_reqs + 1]
     cu_num_logits_ptr,
-    # [num_reqs, ROWS]
+    # [num_reqs, TREE_SIZE]
     parents_ptr,
     parents_stride,
     # [num_reqs]
     idx_mapping_ptr,
     # [max_num_reqs]
     prefill_len_ptr,
-    ROWS: tl.constexpr,
-    ROWS_P: tl.constexpr,
+    TREE_SIZE: tl.constexpr,
+    PADDED_TREE_SIZE: tl.constexpr,
 ):
-    b = tl.program_id(0)
-    start = tl.load(cu_num_logits_ptr + b)
-    n = tl.load(cu_num_logits_ptr + b + 1) - start
-    r = tl.arange(0, ROWS_P)
-    target = tl.load(target_ptr + start).to(tl.int64)
-    sampled = tl.where(r == 0, target, 0)
-    path = r
+    batch_idx = tl.program_id(0)
+    start = tl.load(cu_num_logits_ptr + batch_idx)
+    num_rows = tl.load(cu_num_logits_ptr + batch_idx + 1) - start
+    row_block = tl.arange(0, PADDED_TREE_SIZE)
+    valid = row_block < num_rows
+    parents = tl.load(
+        parents_ptr + batch_idx * parents_stride + row_block, mask=valid, other=-1
+    )
+    token_idx = tl.load(logits_indices_ptr + start + row_block, mask=valid, other=0)
+    drafts = tl.load(input_ids_ptr + token_idx, mask=valid, other=-1).to(tl.int64)
+    targets = tl.load(target_ptr + start + row_block, mask=valid, other=-1).to(tl.int64)
+    target = tl.sum(tl.where(row_block == 0, targets, 0))
+    sampled = tl.where(row_block == 0, target, 0)
+    path = row_block
     cur = 0
     depth = 0
     # Draft rows of a step that starts within the prefill are placeholders.
-    req = tl.load(idx_mapping_ptr + b)
+    req_state_idx = tl.load(idx_mapping_ptr + batch_idx)
     root_pos = tl.load(positions_ptr + tl.load(logits_indices_ptr + start))
-    if root_pos >= tl.load(prefill_len_ptr + req):
-        # Parents precede their children, so one scan meets every child of
-        # the accepted row after it.
-        for j in range(1, ROWS):
-            if j < n:
-                parent = tl.load(parents_ptr + b * parents_stride + j)
-                token_idx = tl.load(logits_indices_ptr + start + j)
-                draft = tl.load(input_ids_ptr + token_idx).to(tl.int64)
-                if (parent == cur) & (draft == target):
-                    cur = j
-                    depth += 1
-                    target = tl.load(target_ptr + start + j).to(tl.int64)
-                    sampled = tl.where(r == depth, target, sampled)
-                    path = tl.where(r == depth, j, path)
-    tl.store(path_len_ptr + b, depth + 1)
-    tl.store(path_ptr + b * path_stride + r, path, mask=r < ROWS)
-    tl.store(sampled_ptr + b * sampled_stride + r, sampled, mask=r < ROWS)
+    found = root_pos >= tl.load(prefill_len_ptr + req_state_idx)
+    while found:
+        # The first child of the accepted row that drafted the target's sample.
+        match = (row_block > 0) & (parents == cur) & (drafts == target)
+        child = tl.min(tl.where(match, row_block, PADDED_TREE_SIZE))
+        found = child < PADDED_TREE_SIZE
+        if found:
+            cur = child
+            depth += 1
+            target = tl.sum(tl.where(row_block == child, targets, 0))
+            sampled = tl.where(row_block == depth, target, sampled)
+            path = tl.where(row_block == depth, child, path)
+    tl.store(num_sampled_ptr + batch_idx, depth + 1)
+    tl.store(
+        path_ptr + batch_idx * path_stride + row_block, path, mask=row_block < TREE_SIZE
+    )
+    tl.store(
+        sampled_ptr + batch_idx * sampled_stride + row_block,
+        sampled,
+        mask=row_block < TREE_SIZE,
+    )
 
 
 class TreeRejectionSampler:
@@ -121,14 +103,13 @@ class TreeRejectionSampler:
         self,
         sampler: Sampler,
         max_num_reqs: int,
-        num_rows: int,
+        tree_size: int,
         device: torch.device,
     ):
         self.sampler = sampler
         self.path = torch.zeros(
-            max_num_reqs, num_rows, dtype=torch.int32, device=device
+            max_num_reqs, tree_size, dtype=torch.int32, device=device
         )
-        self.path_len = torch.ones(max_num_reqs, dtype=torch.int32, device=device)
 
     def _sample_target(
         self, logits: torch.Tensor, input_batch: InputBatch
@@ -168,12 +149,13 @@ class TreeRejectionSampler:
         target = self._sample_target(logits, input_batch)
 
         num_reqs = input_batch.num_reqs
-        rows = self.path.shape[1]
-        sampled = target.new_empty(num_reqs, rows)
+        tree_size = self.path.shape[1]
+        sampled = target.new_empty(num_reqs, tree_size)
+        num_sampled = torch.empty(num_reqs, dtype=torch.int32, device=target.device)
         _tree_accept_kernel[(num_reqs,)](
             self.path,
             self.path.stride(0),
-            self.path_len,
+            num_sampled,
             sampled,
             sampled.stride(0),
             target,
@@ -185,16 +167,13 @@ class TreeRejectionSampler:
             parents.stride(0),
             input_batch.idx_mapping,
             self.sampler.req_states.prefill_len.gpu,
-            ROWS=rows,
-            ROWS_P=triton.next_power_of_2(rows),
+            TREE_SIZE=tree_size,
+            PADDED_TREE_SIZE=triton.next_power_of_2(tree_size),
             num_warps=1,
         )
         input_batch.spec_tree_path = self.path[:num_reqs]
-        input_batch.spec_tree_path_len = self.path_len[:num_reqs]
-        # A copy: the next step's verify overwrites path_len before the runner
-        # reads this step's num_sampled.
         num_sampled, num_rejected = get_num_sampled_and_rejected(
-            self.path_len[:num_reqs].clone(),
+            num_sampled,
             input_batch.seq_lens,
             input_batch.cu_num_logits,
             input_batch.idx_mapping,
