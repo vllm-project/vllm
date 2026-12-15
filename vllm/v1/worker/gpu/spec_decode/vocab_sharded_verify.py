@@ -95,7 +95,8 @@ def _key_value(key):
 
 @triton.jit
 def _key_token(key):
-    return (0xFFFFFFFF - (key & 0xFFFFFFFF)).to(tl.int64)
+    """0 for the key of no candidate, as an argmax over all -inf picks."""
+    return tl.where(key != 0, (0xFFFFFFFF - (key & 0xFFFFFFFF)).to(tl.int64), 0)
 
 
 @triton.jit
@@ -336,9 +337,7 @@ def _shard_record_kernel(
 @triton.jit
 def _argmax_token(score, token, mask):
     """The token with the highest score, the lowest id among equal scores."""
-    best = tl.max(tl.where(mask, _pack_key(score, token), 0), axis=0)
-    # No candidate: token 0, as an argmax over all -inf picks.
-    return tl.where(best != 0, _key_token(best), 0)
+    return _key_token(tl.max(tl.where(mask, _pack_key(score, token), 0), axis=0))
 
 
 @triton.jit(do_not_specialize=["num_logits"])

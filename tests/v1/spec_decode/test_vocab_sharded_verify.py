@@ -364,3 +364,22 @@ def test_masked_tokens_and_nan_counts(tp_size):
         vsv.num_nans_from_records(gathered, tp_size, vsv.records_k(64)),
         get_num_nans(reference),
     )
+
+
+@pytest.mark.parametrize("fill", [float("nan"), float("-inf")])
+@pytest.mark.parametrize("temperature", [0.0, 1.0])
+def test_rows_without_finite_logits(fill, temperature):
+    """Rows whose target logits are all NaN or all -inf yield in-range tokens.
+    Greedy rows match the gathered path with NaN read as -inf (token 0)."""
+    gen = torch.Generator(device=DEVICE)
+    gen.manual_seed(11)
+    c = _case(gen, VOCAB, [temperature] * 2, [64] * 2, 0.3, False)
+    # The first request's rows; the second request keeps finite logits.
+    c["target"][:ROWS] = fill
+    sampled_s, num_s = _sharded(c, 4, 64)
+    if temperature == 0.0:
+        c["target"][:ROWS] = float("-inf")
+        assert _same(*_gathered(c), sampled_s, num_s)
+    valid = torch.arange(ROWS, device=DEVICE) < num_s.unsqueeze(1)
+    assert ((num_s >= 1) & (num_s <= ROWS)).all()
+    assert ((sampled_s[valid] >= 0) & (sampled_s[valid] < VOCAB)).all()
