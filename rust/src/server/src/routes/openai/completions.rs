@@ -769,7 +769,7 @@ fn completion_finish_reason_to_openai(
     finish_reason: &FinishReason,
 ) -> Result<&'static str, ApiError> {
     match finish_reason {
-        FinishReason::Stop(_) => Ok("stop"),
+        FinishReason::Stop(_) | FinishReason::InputComplete => Ok("stop"),
         FinishReason::Repetition(_) => Ok("repetition"),
         FinishReason::Length => Ok("length"),
         FinishReason::Abort => Ok("abort"),

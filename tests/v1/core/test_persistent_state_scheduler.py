@@ -5,6 +5,11 @@
 A state group is a KV cache group whose manager config is not recomputable. The
 scheduler fixtures below hold one state group, or one attention group and one
 state group for a hybrid model.
+
+`STATE_FACTS` declares the turn stream mode, so the barrier, park, fold and
+compaction tests here describe turn streams. `INPUT_DRIVEN_FACTS` and the row
+helpers below serve the input-driven stream tests in the sibling
+`test_persistent_state_input_driven_*` files.
 """
 
 import math
@@ -13,14 +18,16 @@ import pytest
 import torch
 
 from vllm.config import ModelConfig
+from vllm.multimodal.inputs import PlaceholderRange
 from vllm.sampling_params import (
     RepetitionDetectionParams,
     RequestOutputKind,
     SamplingParams,
 )
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
+from vllm.v1.core.sched.interface import PauseState
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
-from vllm.v1.engine import FinishReason
+from vllm.v1.engine import EngineCoreOutput, FinishReason
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheLayerConfig, MambaSpec
 from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
@@ -38,10 +45,10 @@ REPEATS = RepetitionDetectionParams(max_pattern_size=1, min_count=2)
 """Ends a turn once one token is sampled twice in a row."""
 
 
-def state_layer() -> KVCacheLayerConfig:
+def state_layer(max_model_len: int = MAX_MODEL_LEN) -> KVCacheLayerConfig:
     """One page holds a request for its whole length."""
     spec = MambaSpec(
-        block_size=MAX_MODEL_LEN,
+        block_size=max_model_len,
         shapes=((1,),),
         dtypes=(torch.int64,),
         mamba_type=MambaAttentionBackendEnum.PERSISTENT_STATE,
@@ -63,8 +70,20 @@ STATE_FACTS = {
     "persistent_state_accepts_synthetic_warmup": True,
     "persistent_state_resumable_stops": frozenset({"eos"}),
     "persistent_state_chunked_prefill": False,
+    "persistent_state_stream_mode": "turn",
+    "persistent_state_max_row_output_tokens": None,
 }
 """The `SupportsPersistentState` defaults, as `ModelConfig` exposes them."""
+
+ROW_BOUND = 3
+INPUT_DRIVEN_FACTS = {
+    "persistent_state_stream_mode": "input_driven",
+    "persistent_state_max_row_output_tokens": ROW_BOUND,
+}
+"""A model whose rows each return 0 to `ROW_BOUND` tokens."""
+
+INPUT_COMPLETE = 5
+"""The wire value of `FinishReason.INPUT_COMPLETE`."""
 
 
 def declare_state_facts(monkeypatch: pytest.MonkeyPatch, **facts: object) -> None:
@@ -79,9 +98,12 @@ def make_scheduler(
     *,
     hybrid: bool = False,
     max_num_seqs: int = 2,
+    max_model_len: int = MAX_MODEL_LEN,
     facts: dict[str, object] | None = None,
     **kwargs,
 ):
+    """A state-model scheduler; `kwargs` go to `create_scheduler`, for example
+    `async_scheduling` or the token budget `max_num_scheduled_tokens`."""
     facts = {**STATE_FACTS, **(facts or {})}
     declare_state_facts(monkeypatch, **facts)
     # Chunked prefill only under the declaration.
@@ -90,20 +112,20 @@ def make_scheduler(
     )
     if hybrid:
         kwargs["kv_cache_layer_config"] = attention_layer()
-        kwargs["mamba_layer_config"] = state_layer()
+        kwargs["mamba_layer_config"] = state_layer(max_model_len)
     else:
-        kwargs["kv_cache_layer_config"] = state_layer()
+        kwargs["kv_cache_layer_config"] = state_layer(max_model_len)
     return create_scheduler(
         max_num_seqs=max_num_seqs,
-        max_model_len=MAX_MODEL_LEN,
-        block_size=math.lcm(BLOCK_SIZE, MAX_MODEL_LEN),
+        max_model_len=max_model_len,
+        block_size=math.lcm(BLOCK_SIZE, max_model_len),
         **kwargs,
     )
 
 
 def stream_input(
     req_id: str,
-    num_tokens: int,
+    prompt: int | list[int],
     *,
     resumable: bool = True,
     continuation: bool = False,
@@ -112,15 +134,20 @@ def stream_input(
     repetition_detection: RepetitionDetectionParams | None = None,
     **kwargs,
 ) -> Request:
+    """An input of the stream `req_id`: `prompt` is its token ids, or its length
+    for that many zeros."""
     params = SamplingParams(
         max_tokens=max_tokens,
         stop_token_ids=stop_token_ids,
         repetition_detection=repetition_detection,
         output_kind=RequestOutputKind.DELTA,
     )
+    if not isinstance(prompt, int):
+        kwargs["prompt_token_ids_list"] = [list(prompt)]
+        prompt = len(prompt)
     (request,) = create_requests(
         num_requests=1,
-        num_tokens=num_tokens,
+        num_tokens=prompt,
         req_ids=[req_id],
         block_size=BLOCK_SIZE,
         sampling_params=params,
@@ -131,9 +158,9 @@ def stream_input(
     return request
 
 
-def update(req_id: str, num_tokens: int, **kwargs) -> Request:
+def update(req_id: str, prompt: int | list[int], **kwargs) -> Request:
     """An input that continues the stream `req_id`."""
-    return stream_input(req_id, num_tokens, continuation=True, **kwargs)
+    return stream_input(req_id, prompt, continuation=True, **kwargs)
 
 
 def close(req_id: str) -> Request:
@@ -198,6 +225,246 @@ def finished_output(outputs, req_id: str):
     return output
 
 
+def new_request_data(output, req_id: str):
+    [data] = [r for r in output.scheduled_new_reqs if r.req_id == req_id]
+    return data
+
+
+# Input-driven streams
+
+
+def open_input_driven(
+    scheduler,
+    req_id: str,
+    *inputs: int | list[int] | Request,
+    admitted: bool = True,
+) -> Request:
+    """Open the stream `req_id` with its first input and queue the rest.
+
+    Args:
+        scheduler: A scheduler made with `INPUT_DRIVEN_FACTS`.
+        req_id: The stream's request id.
+        *inputs: Each input as a `Request`, its token ids or its length.
+        admitted: Admit the stream with `admit_stream` and send the first input
+            as a continuation; otherwise open it with the first input.
+
+    Returns:
+        The request the scheduler holds for the stream.
+
+    """
+    assert inputs
+    if admitted:
+        assert scheduler.admit_stream(admission_request(req_id)) is None
+    for i, data in enumerate(inputs):
+        if isinstance(data, Request):
+            scheduler.add_request(data)
+        elif i == 0 and not admitted:
+            scheduler.add_request(stream_input(req_id, data))
+        else:
+            scheduler.add_request(update(req_id, data))
+    return scheduler.requests[req_id]
+
+
+def rows_runner_output(
+    output,
+    rows: dict[str, list[int]],
+    *,
+    failed: set[str] | None = None,
+    overflow: set[str] | None = None,
+) -> ModelRunnerOutput:
+    """The runner's output for the scheduled step `output`: each scheduled
+    request's row returns the tokens `rows` gives it, none if absent.
+
+    Args:
+        output: The `SchedulerOutput` the rows ran.
+        rows: Row tokens by request id, 0 to `ROW_BOUND` of them.
+        failed: The ids of `failed_req_ids`.
+        overflow: The ids of `row_bound_exceeded_req_ids`; pass it only to a
+            build whose `ModelRunnerOutput` has the field.
+
+    """
+    req_ids = list(output.num_scheduled_tokens)
+    kwargs = {} if overflow is None else {"row_bound_exceeded_req_ids": overflow}
+    return ModelRunnerOutput(
+        req_ids=req_ids,
+        sampled_token_ids=[list(rows.get(r, [])) for r in req_ids],
+        failed_req_ids=failed,
+        **kwargs,
+    )
+
+
+def rows_step(
+    scheduler,
+    rows: dict[str, list[int]] | None = None,
+    *,
+    failed: set[str] | None = None,
+    overflow: set[str] | None = None,
+):
+    """Schedule one step and collect its rows (`rows_runner_output`).
+
+    Returns:
+        The `SchedulerOutput` and the outputs `update_from_output` published.
+
+    """
+    output = scheduler.schedule()
+    outputs = scheduler.update_from_output(
+        output,
+        rows_runner_output(output, rows or {}, failed=failed, overflow=overflow),
+    )
+    return output, outputs
+
+
+def reports(outputs, req_id: str) -> list[EngineCoreOutput]:
+    """The completion reports that one step's `outputs` carry for `req_id`, in
+    order: non-terminal outputs whose finish reason is `INPUT_COMPLETE`."""
+    return [
+        o
+        for eco in outputs.values()
+        for o in eco.outputs
+        if o.request_id == req_id
+        and o.finish_reason == INPUT_COMPLETE
+        and not o.terminal
+    ]
+
+
+def terminal_output(outputs, req_id: str) -> EngineCoreOutput:
+    """The one terminal output that one step's `outputs` carry for `req_id`."""
+    [output] = [
+        o
+        for eco in outputs.values()
+        for o in eco.outputs
+        if o.request_id == req_id and o.terminal
+    ]
+    return output
+
+
+def fail_allocation(monkeypatch: pytest.MonkeyPatch, scheduler, *req_ids: str):
+    """Make the KV cache manager refuse every slot allocation for `req_ids`, a
+    failure that only a broken invariant causes.
+
+    Returns:
+        The ids whose allocations fail; clear it to let them allocate again.
+
+    """
+    failing = set(req_ids)
+    allocate = scheduler.kv_cache_manager.allocate_slots
+
+    def allocate_slots(request, *args, **kwargs):
+        if request.request_id in failing:
+            return None
+        return allocate(request, *args, **kwargs)
+
+    monkeypatch.setattr(scheduler.kv_cache_manager, "allocate_slots", allocate_slots)
+    return failing
+
+
+WHISPER = "openai/whisper-large-v3-turbo"
+"""An encoder-decoder model: its prompt does not count its encoder tokens."""
+ENCODER_BUDGET = 2048
+"""An input budget at least the encoder tokens of the model's largest item, so
+that the encoder compute budget equals it."""
+
+
+def encoder_decoder(monkeypatch: pytest.MonkeyPatch, **kwargs):
+    """A scheduler for an input-driven encoder-decoder model whose encoder
+    cache holds more than twice its encoder compute budget, which is the input
+    budget (`ENCODER_BUDGET`); `kwargs` go to `make_scheduler`."""
+    scheduler = make_scheduler(
+        monkeypatch,
+        facts=INPUT_DRIVEN_FACTS,
+        model=WHISPER,
+        max_num_batched_tokens=ENCODER_BUDGET,
+        encoder_cache_size=4 * ENCODER_BUDGET,
+        **kwargs,
+    )
+    assert scheduler.is_encoder_decoder
+    assert scheduler.max_num_encoder_input_tokens == ENCODER_BUDGET
+    return scheduler
+
+
+def over_the_encoder_compute_budget(scheduler, req_id: str, **kwargs) -> Request:
+    """An input of four tokens with two audio items at position 0, each within
+    the encoder compute budget and together over it; `kwargs` go to
+    `stream_input`."""
+    length = ENCODER_BUDGET // 2 + 1
+    request = stream_input(
+        req_id,
+        4,
+        mm_hashes_list=[[f"{req_id}-first", f"{req_id}-second"]],
+        mm_positions=[[PlaceholderRange(offset=0, length=length)] * 2],
+        **kwargs,
+    )
+    for feature in request.mm_features:
+        feature.modality = "audio"
+    return request
+
+
+LLAVA = "llava-hf/llava-1.5-7b-hf"
+LARGE = {"max_model_len": 1024, "max_num_batched_tokens": 2048}
+"""Room for inputs whose images exceed the smallest llava encoder cache."""
+ENCODER_CACHE = 600
+"""An encoder cache just above one llava image, below the input budget."""
+CACHED_IMAGE = "cached-image"
+"""An image that `image_scheduler` leaves in the encoder cache with
+`CACHED_EMBEDS` embeddings."""
+CACHED_EMBEDS = 350
+REUSED_EMBEDS = 200
+"""The embedding count that `reusing_cached_image` gives `CACHED_IMAGE`."""
+
+
+def with_images(
+    req_id: str, prompt: int | list[int], *images: tuple[str, int, int], **kwargs
+) -> Request:
+    """`stream_input` whose prompt holds `images`, each an identifier, an offset
+    and a length."""
+    return stream_input(
+        req_id,
+        prompt,
+        mm_hashes_list=[[identifier for identifier, _, _ in images]],
+        mm_positions=[[PlaceholderRange(offset=o, length=n) for _, o, n in images]],
+        **kwargs,
+    )
+
+
+def leave_in_encoder_cache(scheduler, identifier: str, num_embeds: int) -> None:
+    """Run a plain request whose image is `identifier` with `num_embeds`
+    embeddings, so that the encoder cache holds the image and no request
+    references it."""
+    owner = with_images(
+        f"{identifier}-owner",
+        num_embeds + 10,
+        (identifier, 5, num_embeds),
+        resumable=False,
+    )
+    scheduler.add_request(owner)
+    rows_step(scheduler)
+    assert owner.is_finished()
+
+
+def image_scheduler(monkeypatch: pytest.MonkeyPatch, **kwargs):
+    """A scheduler of an input-driven llava model whose encoder cache of
+    `ENCODER_CACHE` embeddings holds `CACHED_IMAGE` (`leave_in_encoder_cache`);
+    `kwargs` go to `make_scheduler`."""
+    scheduler = make_scheduler(
+        monkeypatch,
+        facts=INPUT_DRIVEN_FACTS,
+        model=LLAVA,
+        encoder_cache_size=ENCODER_CACHE,
+        **{**LARGE, **kwargs},
+    )
+    leave_in_encoder_cache(scheduler, CACHED_IMAGE, CACHED_EMBEDS)
+    return scheduler
+
+
+def reusing_cached_image(req_id: str, **kwargs) -> Request:
+    """An input whose one image, at offset 5 of a prompt 10 tokens longer,
+    reuses `CACHED_IMAGE` with `REUSED_EMBEDS` embeddings, a count that
+    differs from the encoder-cache entry's; `kwargs` go to `stream_input`."""
+    return with_images(
+        req_id, REUSED_EMBEDS + 10, (CACHED_IMAGE, 5, REUSED_EMBEDS), **kwargs
+    )
+
+
 # Preservation
 
 
@@ -220,10 +487,20 @@ def test_allocation_failure_does_not_preempt_state_request(monkeypatch):
 # Fixed page address
 
 
+def state_pages(scheduler, req_id: str) -> list[list[int]]:
+    """The block ids `req_id` holds in each state group."""
+    block_ids = scheduler.kv_cache_manager.get_block_ids(req_id)
+    return [
+        list(block_ids[group_id])
+        for group_id, group in enumerate(scheduler.kv_cache_config.kv_cache_groups)
+        if not group.manager_config.recomputable
+    ]
+
+
 # Chunked prefill of a state request
 
 
-# Per-request barrier
+# Per-request barrier of turn streams
 
 
 def test_barrier_holds_state_request_while_its_step_is_in_flight(monkeypatch):
@@ -366,11 +643,15 @@ def test_fold_compacts_history_to_frontier_and_new_input(monkeypatch, queued):
 
 
 def _hold_row(scheduler, kind: str, req_id: str) -> None:
+    """Make `req_id` a row holder of `kind`, or, for `"single"`, a single
+    request that waits for an active row."""
     if kind == "admitted":
         scheduler.admit_stream(admission_request(req_id))
     elif kind == "resumed":
         scheduler.admit_stream(admission_request(req_id))
         scheduler.add_request(update(req_id, 4))
+    elif kind == "single":
+        scheduler.add_request(stream_input(req_id, 4, resumable=False))
     else:
         open_stream(scheduler, req_id, 4, [EOS if kind == "parked" else TOKEN])
 
@@ -383,10 +664,17 @@ def _hold_row(scheduler, kind: str, req_id: str) -> None:
         ("parked", "admitted"),
         ("parked", "resumed"),
         ("admitted", "resumed"),
+        ("running", "single"),
+        ("single", "admitted"),
     ],
 )
-def test_admission_counts_running_parked_and_resumed_rows(monkeypatch, first, second):
-    scheduler = make_scheduler(monkeypatch, max_num_seqs=2)
+@pytest.mark.parametrize("policy", ["fcfs", "priority"])
+def test_admission_counts_row_holders_and_waiting_single_requests(
+    monkeypatch, first, second, policy
+):
+    """A single request that waits for an active row counts as a row
+    holder does."""
+    scheduler = make_scheduler(monkeypatch, max_num_seqs=2, scheduling_policy=policy)
     _hold_row(scheduler, first, "a")
     _hold_row(scheduler, second, "b")
 
@@ -398,7 +686,96 @@ def test_admission_counts_running_parked_and_resumed_rows(monkeypatch, first, se
     assert scheduler.admit_stream(admission_request("c")) is None
 
 
+def _open(
+    scheduler,
+    opener: str,
+    req_id: str,
+    priority: int = 0,
+    arrival_time: float = 0.0,
+) -> str | None:
+    """Ask core to admit the stream `req_id` of `priority` and `arrival_time`
+    through `admit_stream` or an ADD that opens it with a 4-token input."""
+    admitted = opener == "admit_stream"
+    stream = admission_request(req_id) if admitted else stream_input(req_id, 4)
+    stream.priority = priority
+    stream.arrival_time = arrival_time
+    return (scheduler.admit_stream if admitted else scheduler.open_stream)(stream)
+
+
+@pytest.mark.parametrize(
+    "pause_state",
+    [PauseState.UNPAUSED, PauseState.PAUSED_NEW],
+    ids=["unpaused", "paused_new"],
+)
+def test_unfinished_count_subtracts_only_the_awaiting_streams_each_queue_holds(
+    monkeypatch, pause_state
+):
+    """Of a running, a parked and an admitted stream without input, only the
+    running one is unfinished. Under `PAUSED_NEW` the count reads
+    `kv_holding_waiting`, which holds the parked stream but not the admitted
+    one, so the admitted stream is not subtracted from it."""
+    scheduler = make_scheduler(monkeypatch, max_num_seqs=3)
+    for kind in ("running", "parked", "admitted"):
+        _hold_row(scheduler, kind, kind)
+    assert scheduler.requests["parked"] in scheduler.kv_holding_waiting
+    assert scheduler.requests["admitted"] not in scheduler.kv_holding_waiting
+    scheduler.set_pause_state(pause_state)
+
+    assert scheduler.get_num_unfinished_requests() == len(scheduler.running) == 1
+
+
+def test_rows_in_flight_of_a_freed_request_skip_a_request_reusing_its_id(
+    monkeypatch,
+):
+    """Under async scheduling, the row a state request has in flight when it is
+    aborted belongs to it: a later request with the same id receives none of
+    its tokens."""
+    scheduler = make_scheduler(monkeypatch, async_scheduling=True)
+    (old,) = create_requests(num_requests=1, max_tokens=20, req_ids=["r"])
+    scheduler.add_request(old)
+    in_flight = scheduler.schedule()
+    scheduler.finish_requests("r", RequestStatus.FINISHED_ABORTED)
+    (new,) = create_requests(num_requests=1, max_tokens=20, req_ids=["r"])
+    scheduler.add_request(new)
+    output = scheduler.schedule()
+
+    for done in (in_flight, output):
+        scheduler.update_from_output(
+            done,
+            ModelRunnerOutput(
+                req_ids=list(done.num_scheduled_tokens),
+                sampled_token_ids=[[TOKEN]] * len(done.num_scheduled_tokens),
+            ),
+        )
+        if done is in_flight:
+            assert new.num_output_tokens == 0
+            assert new.num_in_flight_tokens == output.num_scheduled_tokens["r"]
+
+    assert new.num_output_tokens == 1
+    assert new.num_in_flight_tokens == 0
+
+
 # Per-request failure and terminal precedence
+
+
+MODEL_FAILURE_MESSAGE = "The model could not advance the request's state"
+"""The message of the `RequestError` a failed row carries."""
+
+
+# Configuration
+
+
+@pytest.mark.parametrize("mode", ["input_driven", "turn"])
+def test_nonzero_watermark_is_refused_for_a_state_model(monkeypatch, mode):
+    """A state model never preempts, and its cache holds every active request
+    at its largest, so the watermark only delays a request that fits."""
+    facts = INPUT_DRIVEN_FACTS if mode == "input_driven" else None
+    with pytest.raises(
+        ValueError,
+        match=r"--watermark \(SchedulerConfig\.watermark\) "
+        "is not supported for this model",
+    ):
+        make_scheduler(monkeypatch, facts=facts, watermark=0.01)
 
 
 # Ordinary models

@@ -6,7 +6,7 @@ from collections.abc import Callable, Mapping
 from typing import Any, Literal
 
 import vllm.envs as envs
-from vllm.config import VllmConfig
+from vllm.config import ModelConfig, VllmConfig
 from vllm.config.utils import hash_factors
 from vllm.distributed.aux_output_connector.params import check_object_request_n
 from vllm.exceptions import VLLMValidationError
@@ -34,6 +34,7 @@ from vllm.utils.async_utils import make_async
 from vllm.utils.diffusion import validate_diffusion_sampling_params
 from vllm.utils.jsontree import json_iter_leaves
 from vllm.v1.engine import EngineCoreRequest
+from vllm.v1.engine.input_driven import not_supported, refused_parameter
 from vllm.v1.kv_hints import KvHintsEnvelope
 
 logger = init_logger(__name__)
@@ -50,6 +51,12 @@ def _has_multimodal_data(prompt: object) -> bool:
         _has_multimodal_data(prompt.get(key))
         for key in ("encoder_prompt", "decoder_prompt")
     )
+
+
+def _is_input_driven(model_config: ModelConfig) -> bool:
+    # `getattr`: callers stand in for `ModelConfig` with partial configs.
+    mode = getattr(model_config, "persistent_state_stream_mode", "turn")
+    return mode == "input_driven"
 
 
 class InputProcessor:
@@ -175,6 +182,12 @@ class InputProcessor:
             if not supported_generation_tasks:
                 raise VLLMValidationError("This model does not support generation")
 
+            if (
+                _is_input_driven(self.model_config)
+                and (refusal := refused_parameter(params)) is not None
+            ):
+                raise refusal.to_exception()
+
             params.verify(
                 self.model_config,
                 self.speculative_config,
@@ -295,6 +308,9 @@ class InputProcessor:
     def _validate_lora(self, lora_request: LoRARequest | None) -> None:
         if lora_request is None:
             return
+
+        if _is_input_driven(self.model_config):
+            raise not_supported("lora_request").to_exception()
 
         # LoRA request passed in while LoRA is not enabled
         if not self.lora_config:
