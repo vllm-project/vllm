@@ -412,13 +412,6 @@
      "success": false,
      "error_contains": "json.decoder.JSONDecodeError: Expecting value: line 1 column 1 (char 0)"
     }
-   },
-   "rust": {
-    "pr": "#67538",
-    "got": {
-     "success": false,
-     "error_contains": "Never received a valid chunk to calculate TTFT. This response will be marked as failed!"
-    }
    }
   }
  },
@@ -950,13 +943,6 @@
     "got": {
      "success": false,
      "error_contains": "json.decoder.JSONDecodeError: Expecting value: line 1 column 1 (char 0)"
-    }
-   },
-   "rust": {
-    "pr": "#67538",
-    "got": {
-     "success": false,
-     "error_contains": "Never received a valid chunk to calculate TTFT. This response will be marked as failed!"
     }
    }
   }
