@@ -281,7 +281,7 @@ Otherwise, vLLM falls back to the default `CpuPlatform` (oneDNN / sgl-kernel pat
 
 ### MXFP4 checkpoints
 
-On `ZenCpuPlatform`, zentorch serves MXFP4 MoE experts from `mxfp4` checkpoints such as `openai/gpt-oss-20b`, and MXFP4 dense linear layers, with no extra flag.
+On `ZenCpuPlatform`, zentorch serves MXFP4 MoE experts from `mxfp4` checkpoints such as `openai/gpt-oss-20b`, and MXFP4 dense linear layers, with no extra flag. This needs zentorch 2.14.0.4 or later; an older zentorch leaves these layers to vLLM's own kernels.
 
 Compressed-tensors and AutoRound MXFP4 MoE layers are not served by zentorch. The weights are never expanded or requantized: the E2M1 codes and E8M0 scales reach ZenDNN as the checkpoint stores them and stay four-bit in its packed copy, and the kernel quantizes activations to int8 per token on the fly. To confirm, start with `VLLM_LOGGING_LEVEL=DEBUG` and look for `Using ZEN_CPU Mxfp4 MoE backend` or `Using ZentorchMxFp4LinearKernel for MXFP4 GEMM`.
 

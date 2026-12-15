@@ -4,10 +4,13 @@
 
 from __future__ import annotations
 
+import functools
+import importlib.metadata
 import logging
 from typing import TYPE_CHECKING
 
 import torch
+from packaging.version import Version
 
 from vllm.platforms import current_platform
 
@@ -75,15 +78,32 @@ def check_w4_group_shape(n: int, k: int, groups: int) -> int:
     return group_size
 
 
+# zentorch numbers its builds per torch release (X.Y.Z.W for torch X.Y.Z), so
+# E2M1 starts at a different patch W in each series; 2.15.0.0 predates it.
+_ZENTORCH_E2M1_MIN_PATCH = {(2, 14, 0): 4, (2, 14, 1): 2, (2, 15, 0): 1}
+
+
+@functools.cache
 def is_zentorch_e2m1_supported() -> tuple[bool, str | None]:
     """Whether the installed zentorch decodes E2M1 weights, and why not.
 
     E2M1 is newer than the ops that take it, so their presence does not imply
     it and only the version distinguishes the two.
     """
-    # TODO: compare against the first zentorch release that carries E2M1 once
-    # it is cut; no released version can be named yet.
-    return True, None
+    try:
+        installed = importlib.metadata.version("zentorch")
+    except importlib.metadata.PackageNotFoundError:
+        return False, "zentorch is not installed"
+    release = Version(installed).release
+    base, patch = tuple(release[:3]), (release[3:4] or (0,))[0]
+    min_patch = _ZENTORCH_E2M1_MIN_PATCH.get(base)
+    if min_patch is None:
+        supported = base > max(_ZENTORCH_E2M1_MIN_PATCH)
+    else:
+        supported = patch >= min_patch
+    if supported:
+        return True, None
+    return False, f"zentorch {installed} predates E2M1; needs 2.14.0.4 or later"
 
 
 def w4_group_linear(

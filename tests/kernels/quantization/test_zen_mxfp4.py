@@ -9,10 +9,12 @@ arithmetic when zentorch is not installed.
 """
 
 import functools
+import importlib.metadata
 
 import pytest
 import torch
 
+from vllm.model_executor.kernels.linear import zentorch_utils
 from vllm.model_executor.kernels.linear.mxfp4.base import MxFp4LinearLayerConfig
 from vllm.model_executor.kernels.linear.mxfp4.zentorch import (
     ZentorchMxFp4LinearKernel,
@@ -201,6 +203,38 @@ def test_w4_group_shape_gate(n, k, groups, ok):
     else:
         with pytest.raises(ValueError):
             check_w4_group_shape(n, k, groups)
+
+
+# Each torch series starts E2M1 at its own zentorch patch; the last release
+# before it in each series is refused.
+@pytest.mark.parametrize(
+    "installed,ok",
+    [
+        ("2.14.0.3", False),
+        ("2.14.0.4", True),
+        ("2.14.1.1", False),
+        ("2.14.1.2", True),
+        ("2.15.0.0", False),
+        ("2.15.0.1", True),
+        ("2.16.0.0", True),
+        ("2.13.0.9", False),
+        (None, False),
+    ],
+)
+def test_e2m1_gate_follows_zentorch_version(monkeypatch, installed, ok):
+    def version(name):
+        if installed is None:
+            raise importlib.metadata.PackageNotFoundError(name)
+        return installed
+
+    monkeypatch.setattr(zentorch_utils.importlib.metadata, "version", version)
+    zentorch_utils.is_zentorch_e2m1_supported.cache_clear()
+    try:
+        supported, reason = zentorch_utils.is_zentorch_e2m1_supported()
+    finally:
+        zentorch_utils.is_zentorch_e2m1_supported.cache_clear()
+    assert supported == ok
+    assert (reason is None) == ok
 
 
 def test_zentorch_without_e2m1_is_declined(monkeypatch):
