@@ -137,9 +137,13 @@ pub fn init_tracing(process_label: &str, log_level: LogLevel, formatter: LogForm
 /// thread until the guard drops, for events emitted before the process-wide
 /// level and formatter are known.
 pub fn set_default_tracing(process_label: &str, log_level: LogLevel) -> DefaultGuard {
-    tracing_subscriber::registry()
-        .with(vllm_fmt_layer(process_label, log_level, LogFormatter::Text))
-        .set_default()
+    let subscriber = tracing_subscriber::registry().with(vllm_fmt_layer(
+        process_label,
+        log_level,
+        LogFormatter::Text,
+    ));
+    // A scoped formatter must not initialize the global log bridge.
+    tracing::subscriber::set_default(subscriber)
 }
 
 /// Install the process-wide vLLM-style tracing subscriber, with an
@@ -429,6 +433,8 @@ fn write_colored(
 
 #[cfg(test)]
 mod tests {
+    mod initialization;
+
     use super::*;
 
     #[test]

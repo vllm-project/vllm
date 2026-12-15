@@ -117,19 +117,20 @@ fn raise_nofile_limit() {
 
 /// Run the `vllm-rs` command-line entrypoint.
 pub fn run() -> ExitCode {
-    run_with_frontend_extension(|server, _shutdown| Ok(server))
+    run_with_frontend_extension(|_log_level| |server, _shutdown| Ok(server))
 }
 
 /// Run `vllm-rs`, configuring the Python-supervised frontend before it starts.
 ///
-/// The callback receives the server with the CLI configuration already resolved
-/// and the shutdown token used by its signal handlers. It can install a
-/// [`Server::router_extension`] without owning argument parsing or the runtime.
-/// It is not called for `frontend --dry-run` or other subcommands.
-/// An already-installed tracing subscriber is preserved.
-pub fn run_with_frontend_extension(
-    configure: impl FnOnce(Server, CancellationToken) -> Result<Server>,
-) -> ExitCode {
+/// The initializer receives the resolved log level before the default tracing
+/// subscriber is installed. It returns a callback that configures the server
+/// with its resolved settings and shutdown token, for example by installing a
+/// [`Server::router_extension`]. Neither callback runs for `frontend --dry-run`
+/// or other subcommands.
+pub fn run_with_frontend_extension<F>(initialize: impl FnOnce(LogLevel) -> F) -> ExitCode
+where
+    F: FnOnce(Server, CancellationToken) -> Result<Server>,
+{
     let process_label =
         match env::args_os().nth(1).as_deref().and_then(OsStr::to_str).unwrap_or_default() {
             "bench" => "Bench",
@@ -138,10 +139,18 @@ pub fn run_with_frontend_extension(
         };
     // Parsing warns about no-op arguments before `--log-level` is known.
     let cli = {
-        let _guard = (!tracing::dispatcher::has_been_set())
-            .then(|| vllm_tracing::set_default_tracing(process_label, LogLevel::from_env()));
+        let _guard = vllm_tracing::set_default_tracing(process_label, LogLevel::from_env());
         Cli::parse()
     };
+    run_cli(process_label, cli, initialize)
+}
+
+fn run_cli<F>(process_label: &str, cli: Cli, initialize: impl FnOnce(LogLevel) -> F) -> ExitCode
+where
+    F: FnOnce(Server, CancellationToken) -> Result<Server>,
+{
+    let configure = matches!(&cli.command, Command::Frontend(args) if !args.dry_run)
+        .then(|| initialize(cli.log_level()));
     vllm_tracing::init_tracing(process_label, cli.log_level(), cli.log_formatter());
     if matches!(
         cli.command,
@@ -180,7 +189,7 @@ fn model_registry() -> ModelRegistry {
 
 async fn async_main(
     cli: Cli,
-    configure: impl FnOnce(Server, CancellationToken) -> Result<Server>,
+    configure: Option<impl FnOnce(Server, CancellationToken) -> Result<Server>>,
 ) -> Result<()> {
     match cli.command {
         Command::Frontend(args) if args.dry_run => {
@@ -198,9 +207,12 @@ async fn async_main(
             dry_run::report(outcome)
         }
         Command::Frontend(args) => {
-            let server = args.into_config()?.into_server(model_registry());
+            let mut server = args.into_config()?.into_server(model_registry());
             let shutdown = shutdown_signal();
-            configure(server, shutdown.clone())?.serve(shutdown).await
+            if let Some(configure) = configure {
+                server = configure(server, shutdown.clone())?;
+            }
+            server.serve(shutdown).await
         }
         Command::Bench(BenchCommand::Serve(bench_args)) => {
             vllm_bench::prepare_process();

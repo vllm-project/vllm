@@ -70,14 +70,16 @@ gRPC APIs; `--grpc` and `--grpc-port` are mutually exclusive.
 
 An extension binary can depend on `vllm-cmd` and call
 `vllm_cmd::run_with_frontend_extension` to install a
-`vllm_server::Server::router_extension`. The callback receives the configured
-server and its shutdown token. `Server::config()` exposes the resolved settings
-for extensions that need to share policies such as request body limits.
+`vllm_server::Server::router_extension`. The initializer receives the resolved log
+level and can install application tracing before the default subscriber. It
+returns a callback that receives the configured server and its shutdown token.
+`Server::config()` exposes resolved settings for extensions that need to share
+policies such as request body limits.
 
 The entrypoint retains upstream CLI parsing, tracing defaults, runtime creation,
-signal handling and server lifecycle. A tracing subscriber installed by the
-caller is preserved. The callback runs only for `frontend`, before the server
-starts; other commands and `frontend --dry-run` do not load the extension.
+signal handling and server lifecycle. Both callbacks run only for `frontend`,
+before the server starts; other commands and `frontend --dry-run` do not
+initialize the extension or its logging. Dry-run retains its JSON stdout verdict.
 Set `VLLM_RUST_FRONTEND_PATH` to the extension binary when launching from Python.
 
 ### gRPC health checks
