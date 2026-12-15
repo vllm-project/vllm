@@ -20,7 +20,8 @@ from tests.v1.kv_connector.unit.utils import (
     create_vllm_config,
     make_stage_configs,
 )
-from vllm.config import KVTransferConfig, ParallelConfig, VllmConfig
+from vllm.config import AuxOutputConfig, KVTransferConfig, ParallelConfig, VllmConfig
+from vllm.distributed.aux_output_connector.connector import retained_objects
 from vllm.distributed.kv_transfer.kv_connector.v1 import KVConnectorRole
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
     build_offloading_config,
@@ -53,7 +54,7 @@ from vllm.v1.kv_cache_interface import (
     MambaSpec,
     MLAAttentionSpec,
 )
-from vllm.v1.kv_offload.base import OffloadingSpec
+from vllm.v1.kv_offload.base import OffloadingSpec, StoreTrigger
 from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec
 from vllm.v1.kv_offload.file_mapper import FileMapper
 from vllm.v1.kv_offload.fs.spec import FSOffloadingSpec
@@ -1417,6 +1418,39 @@ def test_blocks_per_chunk_must_be_positive():
         build_offloading_config(config, _make_kv_cache_config())
 
 
+@pytest.mark.parametrize(
+    "spec_name,extra_config",
+    [
+        ("CPUOffloadingSpec", {"cpu_bytes_to_use": 1 << 20}),
+        ("TieringOffloadingSpec", {"cpu_bytes_to_use": 1 << 20}),
+        ("FSOffloadingSpec", {"root_dir": "/nonexistent"}),
+    ],
+    ids=["cpu", "tiering-cpu-primary", "fs-disk-zero"],
+)
+def test_routed_experts_are_retained_for_the_native_cpu_tier(
+    spec_name: str, extra_config: dict
+):
+    """Without `max_bytes`, routed experts are retained for twice the GPU KV
+    cache plus every token a local CPU tier holds, so a prefix the tier
+    loads back keeps its rows. Non-CPU specs (e.g. disk) keep the default."""
+    config = _make_vllm_config(extra_config={"spec_name": spec_name, **extra_config})
+    config.aux_output_config = AuxOutputConfig(enable_return_routed_experts=True)
+    kv_cache_config = _make_kv_cache_config()
+
+    num_objects, hash_block_size = retained_objects(config, kv_cache_config)
+
+    tier_tokens = 0
+    if spec_name == "CPUOffloadingSpec":
+        spec = CPUOffloadingSpec(build_offloading_config(config, kv_cache_config))
+        tier_tokens = spec.num_chunks * spec.blocks_per_chunk * 16
+        assert tier_tokens > 0
+    elif spec_name == "TieringOffloadingSpec":
+        spec = TieringOffloadingSpec(build_offloading_config(config, kv_cache_config))
+        tier_tokens = spec.num_chunks * spec.blocks_per_chunk * 16
+        assert tier_tokens > 0
+    assert num_objects * hash_block_size == 2 * 16 * 16 + tier_tokens
+
+
 def _create_connector_spec(**extra_config: Any) -> OffloadingSpec:
     config = create_vllm_config(
         kv_connector="OffloadingConnector",
@@ -1456,11 +1490,29 @@ def test_builtin_spec_accepts_shared_extra_config(spec_name):
         canonical_layout=False,
         offload_prompt_only=False,
         self_describing_kv_events=True,
+        store_trigger="on_compute",
         sync_load_budget_bytes=1024,
     )
     assert spec.blocks_per_chunk == 2
     assert spec.access_mode.can_read and not spec.access_mode.can_write
     assert not spec.offload_prompt_only
+    assert spec.store_triggers == (StoreTrigger.ON_COMPUTE,)
+
+
+def test_cpu_spec_accepts_on_preemption_store_trigger():
+    spec = _create_connector_spec(
+        cpu_bytes_to_use=1 << 20,
+        store_trigger="on_preemption",
+    )
+    assert spec.store_triggers == (StoreTrigger.ON_PREEMPTION,)
+    assert spec.offload_prompt_only is False
+    for prompt_only in (True, False):
+        with pytest.raises(ValueError, match="offload_prompt_only"):
+            _create_connector_spec(
+                cpu_bytes_to_use=1 << 20,
+                store_trigger="on_preemption",
+                offload_prompt_only=prompt_only,
+            )
 
 
 def test_tiering_preserves_nested_tier_options():
