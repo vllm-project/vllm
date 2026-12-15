@@ -117,7 +117,7 @@ Every route checks its amd-kernels entry's blocker and runs the stock path
 | `ergo_lm_head` | TP8 `lm_head` shard GEMM (weight permuted in place at load, so every caller uses it) | all | |
 | `ergo_verify_sampler` | logits all-gather + synthetic rejection sampling, per vocab shard | > 16, <= 64 requests | |
 | `ergo_draft_markov` | the k sequential DSpark Markov steps in one launch | > 16 | |
-| `ergo_draft_markov_sharded` | draft `lm_head` + Markov chain over the vocab shards | all draft steps | `ergo_verify_sampler` |
+| `ergo_draft_markov_sharded` | draft `lm_head` + Markov chain over the vocab shards (FP32 draft head: a Triton chain writing the replicated cache) | all draft steps | `ergo_verify_sampler` |
 | `ergo_draft_attention` | drafter sliding-window draft-block attention (TRITON_ATTN) | > 16 | |
 | `ergo_draft_context_store` | drafter context K norm, RoPE and the K/V inserts of all draft layers | any | |
 

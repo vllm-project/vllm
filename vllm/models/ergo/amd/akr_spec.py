@@ -25,6 +25,9 @@ and the DSpark drafter (`kernel_config.amd_kernels`).
   all-gathers the batch's cache rows first. Off when the model's default
   sampling parameters would make the verify sampler decline every step (e.g.
   `generation_config.json` top_p < 1).
+  With an FP32 draft head (the amd-kernels chains take BF16 logits) the route
+  runs the Triton chain of `akr_markov_fp32.py` instead, which keeps the
+  replicated FP32 cache, so any verify sampler reads it.
 - `ergo_draft_attention`: the drafter's sliding-window draft-block attention
   (`swa_draft_block_bf16kv_gqa8_d128_w32k`) in place of TRITON_ATTN.
 - `ergo_draft_context_store`: K norm + RoPE + the 5 layers' context K/V cache
@@ -550,8 +553,9 @@ def model_state_cls():
 # -- DSpark drafter ---------------------------------------------------------------
 
 
-def markov_static_reason(spec, model) -> str | None:
-    """Why a fused Markov chain cannot serve this speculator (load time)."""
+def markov_static_reason(spec, model, dtype=torch.bfloat16) -> str | None:
+    """Why a fused Markov chain with a `dtype` draft-logits cache cannot serve
+    this speculator (load time)."""
     if not getattr(spec, "_fuse_markov_bias", False):
         return "the Markov bias is not fusable for this speculator"
     if spec.use_confidence_head:
@@ -573,8 +577,8 @@ def markov_static_reason(spec, model) -> str | None:
     cache = spec.draft_logits
     if cache is None or cache.row_mapping is not None:
         return "no replicated draft-logits cache"
-    if cache.values.dtype != torch.bfloat16:
-        return "the draft-logits cache is not bf16"
+    if cache.values.dtype != dtype:
+        return f"the draft-logits cache is {cache.values.dtype}, not {dtype}"
     head = model.model.markov_head
     for w in (head.markov_w1.weight, head.markov_w2.weight):
         if w.dtype != torch.bfloat16 or not w.is_contiguous():
@@ -805,6 +809,10 @@ def _bind_markov(spec, model) -> None:
     replicated = ROUTES.on("ergo_draft_markov")
     if not (sharded or replicated):
         return
+    cache = spec.draft_logits
+    if cache is not None and cache.values.dtype == torch.float32:
+        _bind_fp32_markov(spec, model, sharded)
+        return
     reason = markov_static_reason(spec, model)
     if reason is not None:
         logger.info("amd_kernels ergo_draft_markov: stock Markov loop (%s)", reason)
@@ -842,7 +850,30 @@ def _bind_markov(spec, model) -> None:
             ROUTES.fail("ergo_draft_markov", f"{type(e).__name__}: {e}")
 
 
-def _sharded_reason(spec, model) -> str | None:
+def _bind_fp32_markov(spec, model, sharded: bool) -> None:
+    """An FP32 draft head: the amd-kernels chains take BF16 logits, so
+    `ergo_draft_markov_sharded` runs the Triton chain of `akr_markov_fp32`
+    (replicated FP32 cache, any verify sampler)."""
+    reason = (
+        ("route ergo_draft_markov_sharded off" if not sharded else None)
+        or markov_static_reason(spec, model, torch.float32)
+        or _sharded_reason(spec, model, verify_sampler=False)
+    )
+    if reason is not None:
+        logger.info("amd_kernels ergo_draft_markov: stock Markov loop (%s)", reason)
+        return
+    from vllm.models.ergo.amd.akr_markov_fp32 import Fp32ShardedMarkov
+
+    try:
+        spec.akr_sharded_markov = Fp32ShardedMarkov(spec, model, VOCAB_SHARD)
+    except Exception as e:
+        logger.exception("amd_kernels ergo_draft_markov_sharded failed")
+        ROUTES.fail("ergo_draft_markov_sharded", f"{type(e).__name__}: {e}")
+        raise
+    logger.info("amd_kernels ergo_draft_markov_sharded: on (FP32 draft head, Triton)")
+
+
+def _sharded_reason(spec, model, verify_sampler: bool = True) -> str | None:
     from vllm.distributed import get_tp_group
 
     if get_tp_group().world_size != TP:
@@ -856,7 +887,7 @@ def _sharded_reason(spec, model) -> str | None:
         return "draft watermarking"
     if spec.acceptance_estimator is not None:
         return "the acceptance estimator"
-    if spec.max_num_reqs > 64:
+    if verify_sampler and spec.max_num_reqs > 64:
         return f"max_num_seqs {spec.max_num_reqs} (> 64, the verify sampler's limit)"
     if spec.shared_head_dtype is not None:
         return "a draft dtype other than the shared head's"
