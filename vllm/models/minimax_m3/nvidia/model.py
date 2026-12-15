@@ -8,7 +8,7 @@ The MiniMax-M3-preview config selects a single set of branches:
     * use_gemma_norm == True  -> Gemma-style RMSNorm everywhere
     * attention_output_gate == False
     * scoring_func == "sigmoid" with a routing-bias correction term
-    * "minimax_m3_sparse" layer_types -> a subset of layers run the extra
+    * "indexed_attention" layer_types -> a subset of layers run the extra
       "index" attention branch.
 """
 
@@ -105,7 +105,6 @@ from vllm.model_executor.models.utils import (
     make_empty_intermediate_tensors_factory,
     make_layers,
     maybe_prefix,
-    spec_decode_needs_target_embed,
 )
 from vllm.model_executor.models.vision import run_dp_sharded_mrope_vision_model
 from vllm.models.common.ops.sequence_parallel import (
@@ -124,6 +123,7 @@ from vllm.models.minimax_m3.common.mm_preprocess import (
     MiniMaxM3VLProcessingInfo,
 )
 from vllm.models.minimax_m3.common.sparse_attention import (
+    SPARSE_LAYER_TYPES,
     MiniMaxM3SparseBackend,
     MiniMaxM3SparseImpl,
     minimax_m3_use_flashinfer_msa,
@@ -195,7 +195,7 @@ def _supports_qkv_fused_epilogue(attn: "MiniMaxM3SparseAttention") -> bool:
 
 def _sparse_attention_layer_ids(config: PreTrainedConfig) -> set[int]:
     """Layer ids whose attention runs the extra sparse "index" branch."""
-    return {i for i, t in enumerate(config.layer_types) if t == "minimax_m3_sparse"}
+    return {i for i, t in enumerate(config.layer_types) if t in SPARSE_LAYER_TYPES}
 
 
 def _is_moe_layer(config: PreTrainedConfig, layer_id: int) -> bool:
@@ -1438,7 +1438,7 @@ class MiniMaxM3Model(nn.Module, EagleModelMixin):
 
         self.vocab_size = config.vocab_size
 
-        if get_pp_group().is_first_rank or spec_decode_needs_target_embed(vllm_config):
+        if get_pp_group().is_first_rank:
             self.embed_tokens = VocabParallelEmbedding(
                 config.vocab_size,
                 config.hidden_size,
