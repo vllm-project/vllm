@@ -66,6 +66,30 @@ vllm bench serve --model "$MODEL" --dataset-name random \
   --random-input-len 131072 --random-output-len 1 --ignore-eos
 ```
 
+## Piecewise prefix loading with MultiConnector
+
+By default, `MultiConnector` loads from the first child with a positive hit and
+saves through all children. Set `"load_policy": "range_aware"` in
+`kv_connector_extra_config` to let ordered children load adjacent ranges of one
+prefix. A suffix loader must implement `supports_load_range` and
+`update_state_after_alloc_for_range`.
+
+Load ranges follow the scheduler's and each child's alignment requirements.
+Multi-source loading is used when compatible ranges cover the longest hit and
+the selected sources use compatible load modes. Otherwise, the child with the
+longest hit handles the load. Async loading waits for every selected source to
+finish before execution resumes.
+
+### Hybrid cache support
+
+Full-attention KV is split by token range. Each sliding-window attention (SWA)
+cache group independently selects a source that provides its complete window.
+The scheduler finalizes the load plan and window sources using the adopted
+prefix length.
+
+Recurrent state and legacy hybrid loaders use the existing single-source load
+path, with bounded replay handled by the backend.
+
 ## Reusing prefill token ids on decode
 
 !!! note
@@ -104,6 +128,32 @@ If `messages` has non-text content, or `echo` or `return_prompt_text` is set, th
 When the prefill and decode stages use the [Generate API](../serving/online_serving/token_in_token_out.md) (`/inference/v1/generate`), only the decode response reaches the client, so set `output_mode` on the decode request only. A proxy that reuses the client's request body for the prefill request must reset `output_mode` to `tokens` there. A prefill instance started with `--tokens-only` has no tokenizer and rejects `output_mode: "text"` with a 400.
 
 A decode instance that returns text needs a tokenizer, so start it with `--enable-scale-out` and without `--tokens-only`. Prefill instances can keep `--tokens-only`.
+
+## KV cache checksums
+
+Set `"enable_kv_checksum": true` in `--kv-transfer-config` to verify transferred KV blocks across prefill and decode instances.
+The producer computes per-block checksums after prefill completes, and the consumer computes checksums on the loaded blocks and compares them against the producer values.
+A checksum mismatch or an unverified load follows `kv_load_failure_policy` (`"fail"` or `"recompute"`).
+
+Enable `enable_kv_checksum` on both the producer and the consumer:
+
+```bash
+# Producer (prefill)
+vllm serve <MODEL> \
+  --kv-transfer-config '{"kv_connector":"NixlConnector","kv_role":"kv_producer","enable_kv_checksum":true}'
+
+# Consumer (decode)
+vllm serve <MODEL> \
+  --kv-transfer-config '{"kv_connector":"NixlConnector","kv_role":"kv_consumer","enable_kv_checksum":true,"kv_load_failure_policy":"fail"}'
+```
+
+Notes and current limits:
+
+- **Connector support:** Connectors that forward `kv_transfer_params` (such as `NixlConnector` pull mode) carry checksums automatically. `NixlPushConnector` and `MooncakeConnector` carry checksums on their transfer side channels.
+- **Topology support** includes different tensor-parallel (TP), pipeline-parallel (PP), prefill context-parallel (PCP) and decode context-parallel (DCP) sizes, block sizes and KV cache layouts. The connector's topology limits still apply. For DCP-sharded groups, workers must split tokens across ranks that hold the same KV heads.
+- **Prefix cache hits** must leave the first loaded block aligned with a producer block. With 16 tokens per local block and DCP 2 on the producer, each checksum covers 32 tokens in a sharded group. A consumer with DCP 1 can verify a load starting at token 32. A load starting at token 16 is unverified and follows `kv_load_failure_policy`.
+- **Platform requirements:** `enable_kv_checksum` requires Triton on CUDA, ROCm, or XPU.
+- **Mamba state support:** Hybrid and Mamba models verify each request's transferred Mamba state slot. Layers that declare TP-sharded components (`MambaSpec.component_specs`, such as Gated Delta Net, Mamba2, linear attention, and short conv) match across different TP sizes and conv state layouts. Other Mamba layers verify when both sides use the same TP size or replicate state across TP, and fail verification otherwise.
 
 ## Development
 
