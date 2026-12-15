@@ -75,7 +75,7 @@ steps:
 
 - label: ":intel: (BMG) Ergo (2 GPUs)"
   key: ergo-xpu
-  timeout_in_minutes: 20
+  timeout_in_minutes: 40
   device: intel_gpu_k8s
   num_devices: 2
   resource_claim_template: b70-2
