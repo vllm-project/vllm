@@ -24,7 +24,6 @@ from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 from vllm.model_executor.layers.linear_backend_targets import (
     draft_model_scope,
     linear_backend_scope,
-    matching_name,
     resolve_layer_linear_backend,
 )
 from vllm.model_executor.layers.quantization.online.fp8 import (
@@ -281,21 +280,6 @@ def lm_head_padding_size(tp_size: int) -> int:
     return lcm(DEFAULT_VOCAB_PADDING_SIZE, 16 * tp_size)
 
 
-# The kernel-selection scheme of each copy, and the errors of a backend that
-# has no kernel for it.
-_COPY_SCHEMES = {"fp8": "fp8_w8a8", "nvfp4": "nvfp4_w4a16"}
-_NO_KERNEL_ERRORS = ("Failed to find a kernel", "requires a kernel")
-
-
-def _forced_backend_has_no_kernel(error: ValueError, quantization: str) -> bool:
-    """Whether `error` is a forced linear backend failing to run the copy."""
-    from vllm.model_executor.kernels.linear import _get_linear_backend
-
-    return any(m in str(error) for m in _NO_KERNEL_ERRORS) and (
-        _get_linear_backend(quantization=_COPY_SCHEMES[quantization]) != "auto"
-    )
-
-
 def _quantize_copy(lm_head: ParallelLMHead, quantization: str) -> ParallelLMHead:
     if (
         not isinstance(
@@ -315,30 +299,17 @@ def _quantize_copy(lm_head: ParallelLMHead, quantization: str) -> ParallelLMHead
     # `draft_model.<source prefix>`, also when it is re-derived later.
     with draft_model_scope():
         backend = resolve_layer_linear_backend(lm_head.prefix)
-        try:
-            with set_default_torch_dtype(dtype), linear_backend_scope(backend):
-                head = ParallelLMHead(
-                    lm_head.num_embeddings,
-                    lm_head.embedding_dim,
-                    params_dtype=dtype,
-                    org_num_embeddings=lm_head.org_vocab_size,
-                    padding_size=lm_head.padding_size,
-                    prefix=lm_head.prefix,
-                    disable_tp=lm_head.disable_tp,
-                    quant_method=_LM_HEAD_METHODS[quantization](),
-                )
-        except ValueError as e:
-            if backend is not None or not _forced_backend_has_no_kernel(
-                e, quantization
-            ):
-                raise
-            name = matching_name(lm_head.prefix)
-            raise ValueError(
-                f"{e} The drafter's {quantization} lm_head copy is matched as "
-                f"{name!r} and uses the forced linear backend. To select "
-                "another backend for it, add an entry such as "
-                f'"{name}": "auto" to --linear-backend.'
-            ) from e
+        with set_default_torch_dtype(dtype), linear_backend_scope(backend):
+            head = ParallelLMHead(
+                lm_head.num_embeddings,
+                lm_head.embedding_dim,
+                params_dtype=dtype,
+                org_num_embeddings=lm_head.org_vocab_size,
+                padding_size=lm_head.padding_size,
+                prefix=lm_head.prefix,
+                disable_tp=lm_head.disable_tp,
+                quant_method=_LM_HEAD_METHODS[quantization](),
+            )
     # Never loaded: a new param sharing the source storage, never a copy of it.
     head.weight = torch.nn.Parameter(lm_head.weight.data, requires_grad=False)
     with linear_backend_scope(backend):

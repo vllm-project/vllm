@@ -305,10 +305,7 @@ class LinearBase(PluggableLayer):
         self.allow_fp8_block_shape_mismatch = False
         # `kernel_config.linear_backend_targets` backend for this layer (None:
         # no pattern matches). Some quant methods pick their kernel when built.
-        self.linear_backend_override = resolve_layer_linear_backend(
-            prefix,
-            quant_config.packed_modules_mapping if quant_config is not None else None,
-        )
+        self.linear_backend_override = resolve_layer_linear_backend(prefix)
         self.quant_method: QuantizeMethodBase
         with layer_linear_backend_scope(self):
             if quant_config is None:

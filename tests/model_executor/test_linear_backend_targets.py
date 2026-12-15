@@ -192,37 +192,12 @@ def test_a_layer_matching_two_patterns_is_an_error(use_config):
         resolve_layer_linear_backend("model.layers.0.mlp.down_proj")
 
 
-_PACKED = {"qkv_proj": ["q_proj", "k_proj", "v_proj"]}
-_QKV = "model.layers.0.self_attn.qkv_proj"
-
-
-@pytest.mark.parametrize(
-    ("targets", "expected"),
-    [
-        ({"*.qkv_proj": "b12x", "*.q_proj": "cutlass"}, "b12x"),  # fused name wins
-        ({"re:.*\\.[qkv]_proj": "cutlass"}, "cutlass"),  # all shards, one backend
-        (
-            {"*.q_proj": "cutlass", "*.k_proj": "cutlass", "*.v_proj": "cutlass"},
-            "cutlass",
-        ),
-    ],
-)
-def test_fused_layers_match_by_name_or_all_shards(use_config, targets, expected):
-    use_config(linear_backend_targets=targets)
-    assert resolve_layer_linear_backend(_QKV, _PACKED) == expected
-
-
-@pytest.mark.parametrize(
-    ("targets", "error"),
-    [
-        ({"*.q_proj": "cutlass"}, "Only some shards"),
-        ({"*.q_proj": "cutlass", "re:.*\\.[kv]_proj": "b12x"}, "different backends"),
-    ],
-)
-def test_fused_layer_shards_must_agree(use_config, targets, error):
-    use_config(linear_backend_targets=targets)
-    with pytest.raises(ValueError, match=error):
-        resolve_layer_linear_backend(_QKV, _PACKED)
+def test_fused_layers_match_by_their_own_name(use_config):
+    qkv = "model.layers.0.self_attn.qkv_proj"
+    use_config(linear_backend_targets={"*.q_proj": "cutlass"})
+    assert resolve_layer_linear_backend(qkv) is None
+    use_config(linear_backend_targets={"*.qkv_proj": "cutlass"})
+    assert resolve_layer_linear_backend(qkv) == "cutlass"
 
 
 def test_draft_layers_match_under_draft_model_prefix(use_config):
@@ -448,71 +423,6 @@ def test_drafter_lm_head_copy_matches_as_draft_model(use_config, monkeypatch):
     assert resolve_layer_linear_backend("language_model.lm_head") == "b12x"
 
 
-_NO_KERNEL = "Failed to find a kernel."
-
-
-@pytest.mark.parametrize(
-    ("kernel", "error", "hint"),
-    [
-        ({"linear_backend": "b12x"}, _NO_KERNEL, True),
-        ({"linear_backend_per_quant": {"fp8_w8a8": "b12x"}}, _NO_KERNEL, True),
-        ({}, _NO_KERNEL, False),  # automatic selection: nothing to override
-        # Only other schemes, or this one left automatic, are forced.
-        ({"linear_backend_per_quant": {"nvfp4_w4a16": "b12x"}}, _NO_KERNEL, False),
-        (
-            {
-                "linear_backend": "b12x",
-                "linear_backend_per_quant": {"fp8_w8a8": "auto"},
-            },
-            _NO_KERNEL,
-            False,
-        ),
-        (
-            {
-                "linear_backend": "b12x",
-                "linear_backend_targets": {"draft_model.*": "cutlass"},
-            },
-            _NO_KERNEL,
-            False,  # already given its own backend
-        ),
-        # Not a kernel-selection failure.
-        ({"linear_backend": "b12x"}, "in_features must be divisible by 16", False),
-    ],
-)
-def test_drafter_lm_head_copy_error_names_its_pattern(
-    use_config, monkeypatch, kernel, error, hint
-):
-    """When a forced backend cannot run the drafter's head copy, the error
-    names the pattern that selects another backend for it (#70671)."""
-    from vllm.model_executor.layers.quantization.online import lm_head
-    from vllm.model_executor.layers.vocab_parallel_embedding import (
-        UnquantizedEmbeddingMethod,
-    )
-
-    class NoKernel(_RecordingMethod):
-        def __init__(self):
-            raise ValueError(error)
-
-    monkeypatch.setitem(lm_head._LM_HEAD_METHODS, "fp8", NoKernel)
-    use_config(**kernel)
-    source = SimpleNamespace(
-        num_embeddings=64,
-        embedding_dim=4,
-        weight=torch.nn.Parameter(
-            torch.zeros(64, 4, dtype=torch.bfloat16), requires_grad=False
-        ),
-        quant_method=UnquantizedEmbeddingMethod(),
-        org_vocab_size=64,
-        padding_size=64,
-        prefix="language_model.lm_head",
-        disable_tp=True,
-    )
-    with pytest.raises(ValueError, match=error) as exc:
-        lm_head.quantized_lm_head_copy(source, "fp8")
-    expected = '"draft_model.language_model.lm_head": "auto"'
-    assert (expected in str(exc.value)) is hint
-
-
 @pytest.mark.parametrize("is_draft", [False, True])
 def test_weight_cache_daemon_builds_a_drafter_under_the_draft_prefix(
     monkeypatch, is_draft
@@ -541,46 +451,3 @@ def test_weight_cache_daemon_builds_a_drafter_under_the_draft_prefix(
     server.get_model = lambda: matching_name("lm_head")
     server.load_model()
     assert server.model == ("draft_model.lm_head" if is_draft else "lm_head")
-
-
-def test_drafter_fused_layers_match_by_the_model_class_shards(use_config, monkeypatch):
-    """A drafter's own quant config has no packed modules mapping: shards are
-    matched by the mapping of the model class being built."""
-    from contextlib import nullcontext
-
-    from vllm.model_executor.model_loader import utils as loader_utils
-    from vllm.model_executor.models import expert_substitution
-    from vllm.model_executor.models import utils as model_utils
-
-    # Only the construction itself is under test.
-    monkeypatch.setattr(
-        loader_utils, "set_current_vllm_config", lambda *a, **k: nullcontext()
-    )
-    monkeypatch.setattr(loader_utils, "record_metadata_for_reloading", lambda m: None)
-    monkeypatch.setattr(
-        model_utils, "build_target_embed_for_drafter", lambda *a, **k: None
-    )
-    monkeypatch.setattr(loader_utils, "maybe_offload_embeddings", lambda *a: None)
-    monkeypatch.setattr(
-        expert_substitution, "as_expert_substitution_model", lambda cls, c: cls
-    )
-    use_config(linear_backend_targets={"draft_model.*.[qkv]_proj": "cutlass"})
-
-    class Drafter(torch.nn.Module):
-        packed_modules_mapping = _PACKED
-
-        def __init__(self, *, vllm_config, prefix=""):
-            super().__init__()
-            self.backend = resolve_layer_linear_backend(_QKV, {})
-            self.unquantized = resolve_layer_linear_backend(_QKV, None)
-
-    vllm_config = SimpleNamespace(quant_config=None)
-    model_config = SimpleNamespace()
-    with draft_model_scope():
-        assert resolve_layer_linear_backend(_QKV, {}) is None
-        drafter = loader_utils.initialize_model(
-            vllm_config, model_class=Drafter, model_config=model_config
-        )
-    assert drafter.backend == "cutlass"
-    # An unquantized layer (no quant config mapping) matches by its name only.
-    assert drafter.unquantized is None
