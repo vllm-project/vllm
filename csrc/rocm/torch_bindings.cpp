@@ -28,7 +28,8 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, rocm_ops) {
       "Tensor b_q, Tensor b_scales, Tensor topk_weights, "
       "Tensor sorted_token_ids, Tensor expert_ids, "
       "Tensor num_tokens_post_padded, int top_k, int block_size_m, "
-      "bool mul_topk_weight, Tensor? bias, Tensor b_base) -> ()");
+      "bool mul_topk_weight, Tensor? bias, Tensor b_base, "
+      "bool direct_routing=False, bool reduce_output=False) -> ()");
   rocm_ops.impl("moe_mxfp4_gemm_rdna4", torch::kCUDA, &moe_mxfp4_gemm_rdna4);
 #endif
   // vLLM custom ops for rocm. The skinny GEMMs (LLMM1, wvSplitK*, swmmacGEMM)

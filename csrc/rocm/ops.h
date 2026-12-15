@@ -13,7 +13,8 @@ void moe_mxfp4_gemm_rdna4(
     const torch::Tensor& expert_ids,
     const torch::Tensor& num_tokens_post_padded, int64_t top_k,
     int64_t block_size_m, bool mul_topk_weight,
-    const std::optional<torch::Tensor>& bias, const torch::Tensor& b_base);
+    const std::optional<torch::Tensor>& bias, const torch::Tensor& b_base,
+    bool direct_routing, bool reduce_output);
 
 torch::Tensor mxfp4_w4a8_gemv_rdna3(const at::Tensor& a, const at::Tensor& b_q,
                                     const at::Tensor& b_scale);

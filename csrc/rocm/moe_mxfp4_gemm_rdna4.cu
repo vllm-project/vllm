@@ -73,7 +73,9 @@ struct MoeArgs {
   const int32_t* num_tokens_post_padded;
   int total_slots;  // M * top_k
   int top_k;
-  int N, K;
+  int N, K, num_experts;
+  bool direct_routing;
+  bool reduce_output;
   size_t w_stride, s_stride;  // per-expert strides (elements)
   const uint8_t* b_base;      // [E][N] per-column E5M2 fold base
   uint32_t a_bytes;           // numel of aq (buffer descriptor bound)
@@ -100,26 +102,41 @@ __device__ __forceinline__ v8f32 wmma_fp8_bf8(v2i32 a, v2i32 b, v8f32 c) {
 // mxfp4_swmmac_rdna4.cu for the row-pair mapping and index constants).
 // grid = (ceil(N/16), token blocks), block = 32*KW.
 // ---------------------------------------------------------------------------
-template <typename T, int KW, int PF>
-__global__ void __launch_bounds__(32 * KW)
+template <typename T, int KW, int PF, bool FIXED_K = false, bool DIRECT = false,
+          bool REDUCE = false>
+__global__ void __launch_bounds__(REDUCE ? 128 : 32 * KW)
     moe_swmmac_kernel(MoeArgs ar, T* __restrict__ c,
                       const T* __restrict__ bias) {
-  const int blk = blockIdx.y;
-  if (blk * 8 >= ar.num_tokens_post_padded[0]) return;
-  const int e = ar.expert_ids[blk];
-  const int wave = __builtin_amdgcn_readfirstlane(threadIdx.x >> 5);
+  const int blk = REDUCE ? threadIdx.x / 32 : blockIdx.y;
+  if constexpr (!DIRECT) {
+    if (blk * 8 >= ar.num_tokens_post_padded[0]) return;
+  } else {
+    static_assert(KW == 1);
+  }
+  const int expert = ar.expert_ids[blk];
+  const int e = REDUCE ? max(0, min(expert, ar.num_experts - 1)) : expert;
+  const int wave =
+      REDUCE ? 0 : __builtin_amdgcn_readfirstlane(threadIdx.x >> 5);
   const int lane = threadIdx.x & 31;
   const int lo = lane & 15;
   const int hi = lane >> 4;
   const int n_col = blockIdx.x * 16 + lo;
   const bool n_ok = n_col < ar.N;
-  const int K = ar.K, N = ar.N;
-  const int a_r = lo >> 1;
-  const int slot = ar.sorted_token_ids[blk * 8 + a_r];
-  // Padding rows read row 0 (valid memory); their results are dropped at the
-  // store, and out-of-range columns read column N-1 for the same reason, so
-  // every load is unconditional (no execz regions, loads stay in flight).
-  const int a_row = slot < ar.total_slots ? slot / ar.top_k : 0;
+  if constexpr (DIRECT && !REDUCE) {
+    if (e < 0 || e >= ar.num_experts) {
+      if (hi == 0 && n_ok) c[(size_t)blk * ar.N + n_col] = from_f<T>(0);
+      return;
+    }
+  }
+  const int K = FIXED_K ? 2880 : ar.K;
+  const int N = ar.N;
+  int a_row;
+  if constexpr (DIRECT) {
+    a_row = blk / ar.top_k;
+  } else {
+    const int slot = ar.sorted_token_ids[blk * 8 + (lo >> 1)];
+    a_row = slot < ar.total_slots ? slot / ar.top_k : 0;
+  }
   const int n_ld = min(n_col, N - 1);
   const bool odd = (lo & 1) != 0;
   const int idx = odd ? (int)0xEEEEEEEEu : (int)0x44444444u;
@@ -132,71 +149,132 @@ __global__ void __launch_bounds__(32 * KW)
   const int g_begin = (ngroups * wave) / KW;
   const int g_end = (ngroups * (wave + 1)) / KW;
 
-  // Raw loads only: the row-pair perm and the E8M0 conversion happen at
-  // consume time so a refill never waits on its own loads.
-  auto load = [&](int g, uint4& a, unsigned long long& b, uint32_t& sc) {
-    g = min(g, ngroups - 1);  // tail refills re-read the last group
-    const int k_g = g * kGroup;
-    __builtin_memcpy(&a, ar.aq + (size_t)a_row * K + k_g + 16 * hi, 16);
+  v8f32 acc = {0, 0, 0, 0, 0, 0, 0, 0};
+  auto load_a = [&](int g) {
+    uint4 a;
+    __builtin_memcpy(&a, ar.aq + (size_t)a_row * K + g * kGroup + 16 * hi, 16);
+    return a;
+  };
+  auto load_b = [&](int g, unsigned long long& b, uint32_t& sc) {
     const auto* bp = reinterpret_cast<const unsigned long long*>(
         bq + ((size_t)g * N + n_ld) * 4 + 2 * hi);
     b = __builtin_nontemporal_load(bp);
     sc = bs[(size_t)g * N + n_ld];
   };
 
-  v8f32 acc = {0, 0, 0, 0, 0, 0, 0, 0};
-  uint4 a_r_[PF];
-  unsigned long long b_r[PF];
-  uint32_t w_r[PF];
+  auto consume = [&](uint4 a_raw, unsigned long long b_raw, uint32_t scale) {
+    uint32_t lut_lo, lut_hi, l0, h0, l1, h1;
+    mxfp4_e5m2_tables((int)scale - dbase, lut_lo, lut_hi);
+    dequant_mxfp4_8_e5m2((uint32_t)b_raw, lut_lo, lut_hi, l0, h0);
+    dequant_mxfp4_8_e5m2((uint32_t)(b_raw >> 32), lut_lo, lut_hi, l1, h1);
+    const v4i32 b = {(int)l0, (int)h0, (int)l1, (int)h1};
+    const v2i32 a = {(int)__builtin_amdgcn_perm(a_raw.y, a_raw.x, a_sel),
+                     (int)__builtin_amdgcn_perm(a_raw.w, a_raw.z, a_sel)};
+    acc = __builtin_amdgcn_swmmac_f32_16x16x32_fp8_bf8_w32(a, b, acc, idx);
+  };
+
+  uint4 a_ring[PF];
+  unsigned long long b_ring[PF];
+  uint32_t scale_ring[PF];
+  auto refill = [&](int g, int d) {
+    load_b(g, b_ring[d], scale_ring[d]);
+    a_ring[d] = load_a(g);
+  };
+  auto dot = [&](int d) { consume(a_ring[d], b_ring[d], scale_ring[d]); };
+
   #pragma unroll
-  for (int d = 0; d < PF; d++) load(g_begin + d, a_r_[d], b_r[d], w_r[d]);
-  for (int g0 = g_begin; g0 < g_end; g0 += PF) {
+  for (int d = 0; d < PF; d++) refill(min(g_begin + d, ngroups - 1), d);
+  if constexpr (FIXED_K) {
+    static_assert(KW == 1);
+    constexpr int groups = 2880 / kGroup;
+    constexpr int tail = groups % PF;
+    constexpr int last_full = groups - tail - PF;
+    for (int g0 = 0; g0 < last_full; g0 += PF) {
+  #pragma unroll
+      for (int d = 0; d < PF; d++) {
+        dot(d);
+        refill(g0 + d + PF, d);
+      }
+    }
   #pragma unroll
     for (int d = 0; d < PF; d++) {
-      const int g = g0 + d;
-      if (g >= g_end) break;
-      uint32_t lut_lo, lut_hi, l0, h0, l1, h1;
-      mxfp4_e5m2_tables((int)w_r[d] - dbase, lut_lo, lut_hi);
-      dequant_mxfp4_8_e5m2((uint32_t)b_r[d], lut_lo, lut_hi, l0, h0);
-      dequant_mxfp4_8_e5m2((uint32_t)(b_r[d] >> 32), lut_lo, lut_hi, l1, h1);
-      v4i32 b;
-      b[0] = (int)l0;
-      b[1] = (int)h0;
-      b[2] = (int)l1;
-      b[3] = (int)h1;
-      v2i32 a;
-      a[0] = (int)__builtin_amdgcn_perm(a_r_[d].y, a_r_[d].x, a_sel);
-      a[1] = (int)__builtin_amdgcn_perm(a_r_[d].w, a_r_[d].z, a_sel);
-      acc = __builtin_amdgcn_swmmac_f32_16x16x32_fp8_bf8_w32(a, b, acc, idx);
-      load(g + PF, a_r_[d], b_r[d], w_r[d]);
+      dot(d);
+      if (d < tail) refill(last_full + PF + d, d);
+    }
+  #pragma unroll
+    for (int d = 0; d < tail; d++) dot(d);
+  } else {
+    int g0 = g_begin;
+    for (; g0 < g_end; g0 += PF) {
+  #pragma unroll
+      for (int d = 0; d < PF; d++) {
+        const int g = g0 + d;
+        if (g >= g_end) break;
+        dot(d);
+        refill(min(g + PF, ngroups - 1), d);
+      }
     }
   }
-  float part[4];
-  #pragma unroll
-  for (int i = 0; i < 4; i++) part[i] = acc[2 * i] + acc[2 * i + 1];
-  if constexpr (KW > 1) {
-    __shared__ float red[KW][32][4];
-  #pragma unroll
-    for (int i = 0; i < 4; i++) red[wave][lane][i] = part[i];
+  if constexpr (REDUCE) {
+    static_assert(DIRECT && KW == 1);
+    __shared__ float contributions[4][16];
+    if (hi == 0) {
+      float scaled = 0.0f;
+      if (n_ok && expert == e) {
+  // Match the separate multiply and bias add in the direct down kernel.
+  #pragma clang fp contract(off)
+        const float bv = bias ? to_f<T>(bias[(size_t)e * N + n_col]) : 0.0f;
+        const float bsc = __uint_as_float((uint32_t)dbase << 23);
+        const float value = (acc[0] + acc[1]) * bsc * ar.ascale[a_row];
+        const float rounded = to_f<T>(from_f<T>(value + bv));
+        const float weight = to_f<T>(from_f<T>(ar.topk_w[blk]));
+        scaled = to_f<T>(from_f<T>(rounded * weight));
+      }
+      contributions[blk][lo] = scaled;
+    }
     __syncthreads();
-    if (wave != 0) return;
+    if (blk == 0 && hi == 0 && n_ok) {
+      float sum = 0.0f;
   #pragma unroll
-    for (int w = 1; w < KW; w++)
+      for (int expert_slot = 0; expert_slot < 4; expert_slot++)
+        sum += contributions[expert_slot][lo];
+      c[n_col] = from_f<T>(sum);
+    }
+  } else if constexpr (DIRECT) {
+    if (!n_ok || hi != 0) return;
+    const float bv = bias ? to_f<T>(bias[(size_t)e * N + n_col]) : 0.0f;
+    const float bsc = __uint_as_float((uint32_t)dbase << 23);
+    float v = (acc[0] + acc[1]) * bsc * ar.ascale[a_row];
+    if (ar.topk_w) v *= ar.topk_w[blk];
+    c[(size_t)blk * N + n_col] = from_f<T>(v + bv);
+  } else {
+    float part[4];
   #pragma unroll
-      for (int i = 0; i < 4; i++) part[i] += red[w][lane][i];
-  }
-  if (!n_ok) return;
-  const float bv = bias ? to_f<T>(bias[(size_t)e * N + n_col]) : 0.0f;
-  const float bsc = __uint_as_float((uint32_t)dbase << 23);
+    for (int i = 0; i < 4; i++) part[i] = acc[2 * i] + acc[2 * i + 1];
+    if constexpr (KW > 1) {
+      __shared__ float red[KW][32][4];
   #pragma unroll
-  for (int i = 0; i < 4; i++) {
-    const int r = 4 * hi + i;  // logical row within the block
-    const int s = ar.sorted_token_ids[blk * 8 + r];
-    if (s >= ar.total_slots) continue;
-    const int arow = s / ar.top_k;
-    float v = part[i] * bsc * ar.ascale[arow];
-    if (ar.topk_w) v *= ar.topk_w[s];
-    c[(size_t)s * N + n_col] = from_f<T>(v + bv);
+      for (int i = 0; i < 4; i++) red[wave][lane][i] = part[i];
+      __syncthreads();
+      if (wave != 0) return;
+  #pragma unroll
+      for (int w = 1; w < KW; w++)
+  #pragma unroll
+        for (int i = 0; i < 4; i++) part[i] += red[w][lane][i];
+    }
+    if (!n_ok) return;
+    const float bv = bias ? to_f<T>(bias[(size_t)e * N + n_col]) : 0.0f;
+    const float bsc = __uint_as_float((uint32_t)dbase << 23);
+  #pragma unroll
+    for (int i = 0; i < 4; i++) {
+      const int r = 4 * hi + i;  // logical row within the block
+      const int s = ar.sorted_token_ids[blk * 8 + r];
+      if (s >= ar.total_slots) continue;
+      const int arow = s / ar.top_k;
+      float v = part[i] * bsc * ar.ascale[arow];
+      if (ar.topk_w) v *= ar.topk_w[s];
+      c[(size_t)s * N + n_col] = from_f<T>(v + bv);
+    }
   }
 }
 
@@ -542,7 +620,8 @@ __global__ void __launch_bounds__(256)
 }
 
 #else
-template <typename T, int KW, int PF>
+template <typename T, int KW, int PF, bool FIXED_K = false, bool DIRECT = false,
+          bool REDUCE = false>
 __global__ void moe_swmmac_kernel(MoeArgs, T*, const T*) {}
 template <typename T, int MT, int KW, int PF>
 __global__ void moe_wmma_kernel(MoeArgs, T*, const T*) {}
@@ -570,6 +649,20 @@ void launch(const MoeArgs& ar, T* c, const T* bias, int block_size_m,
   const long col_tiles = (ar.N + 15) / 16;
   const dim3 grd((unsigned)col_tiles, (unsigned)num_token_blocks);
   const long blocks = col_tiles * (long)num_token_blocks;
+  if (ar.reduce_output) {
+    moe_swmmac_kernel<T, 1, 6, true, true, true>
+        <<<grd, 128, 0, st>>>(ar, c, bias);
+    return;
+  }
+  if (ar.direct_routing) {
+    moe_swmmac_kernel<T, 1, 6, true, true><<<grd, 32, 0, st>>>(ar, c, bias);
+    return;
+  }
+  if (block_size_m == 8 && ar.K == 2880) {
+    moe_swmmac_kernel<T, 1, 6, true><<<grd, 32, 0, st>>>(ar, c, bias);
+    return;
+  }
+
 #define L_SW(KW_) \
   moe_swmmac_kernel<T, KW_, 8><<<grd, 32 * (KW_), 0, st>>>(ar, c, bias)
 #define L_WM(MT_, KW_)                               \
@@ -680,7 +773,8 @@ void moe_mxfp4_gemm_rdna4(
     torch::Tensor const& expert_ids,
     torch::Tensor const& num_tokens_post_padded, int64_t top_k,
     int64_t block_size_m, bool mul_topk_weight,
-    const std::optional<torch::Tensor>& bias, torch::Tensor const& b_base) {
+    const std::optional<torch::Tensor>& bias, torch::Tensor const& b_base,
+    bool direct_routing, bool reduce_output) {
   using namespace vllm::moe_mxfp4_rdna4;
   TORCH_CHECK(a_fp8.is_cuda() && a_fp8.dim() == 2 &&
                   a_fp8.scalar_type() == at::kByte && a_fp8.is_contiguous(),
@@ -710,7 +804,22 @@ void moe_mxfp4_gemm_rdna4(
                   expert_ids.scalar_type() == at::kInt &&
                   num_tokens_post_padded.scalar_type() == at::kInt,
               "routing tensors must be int32");
-  const int num_token_blocks = (int)(sorted_token_ids.size(0) / block_size_m);
+  TORCH_CHECK(
+      !reduce_output || (direct_routing && bias.has_value() && c.size(0) == 1 &&
+                         a_fp8.size(0) == 4 && top_k == 1 && mul_topk_weight &&
+                         topk_weights.numel() == 4),
+      "fused reduction requires one token routed to four biased experts");
+  TORCH_CHECK(!direct_routing ||
+                  (block_size_m == 8 && K == 2880 && expert_ids.is_cuda() &&
+                   expert_ids.is_contiguous() &&
+                   (reduce_output
+                        ? expert_ids.numel() == 4
+                        : (expert_ids.numel() == c.size(0) && c.size(0) <= 8 &&
+                           a_fp8.size(0) * top_k == c.size(0)))),
+              "direct routing requires one expert ID per routed slot");
+  const int num_token_blocks =
+      direct_routing ? (int)c.size(0)
+                     : (int)(sorted_token_ids.size(0) / block_size_m);
   TORCH_CHECK(expert_ids.size(0) >= num_token_blocks,
               "expert_ids must have one entry per token block");
   if (bias) {
@@ -740,6 +849,9 @@ void moe_mxfp4_gemm_rdna4(
   ar.top_k = (int)top_k;
   ar.N = N;
   ar.K = K;
+  ar.num_experts = (int)b_q.size(0);
+  ar.direct_routing = direct_routing;
+  ar.reduce_output = reduce_output;
   // Weights are consumed as E5M2 with the E8M0 scale folded around the
   // per-column base from mxfp4_moe_fold_base_rdna4 (computed once at repack).
   // That op's span check is the only guard: there is no E4M3 fallback.

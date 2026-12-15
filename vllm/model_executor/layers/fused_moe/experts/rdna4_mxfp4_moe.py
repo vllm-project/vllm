@@ -50,6 +50,58 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
     kMxfp4Static,
 )
+from vllm.triton_utils import tl, tldevice, triton
+
+
+@triton.jit
+def _swiglu_quant(
+    gate_up,
+    output,
+    scales,
+    n: tl.constexpr,
+    block: tl.constexpr,
+    limit: tl.constexpr,
+    alpha: tl.constexpr,
+    beta: tl.constexpr,
+):
+    row = tl.program_id(0)
+    j = tl.arange(0, block)
+    gate = tl.load(gate_up + row * 2 * n + j, j < n, 0).to(tl.float32)
+    up = tl.load(gate_up + row * 2 * n + n + j, j < n, 0).to(tl.float32)
+    gate = tl.minimum(gate, limit).to(gate_up.dtype.element_ty).to(tl.float32)
+    up = tl.minimum(tl.maximum(up, -limit), limit)
+    act = tl.div_rn(gate, 1.0 + tldevice.exp(-gate * alpha))
+    act = act.to(gate_up.dtype.element_ty).to(tl.float32)
+    value = (act * (up + beta)).to(gate_up.dtype.element_ty).to(tl.float32)
+    absmax = tl.max(tl.where(j < n, tl.abs(value), 0.0), axis=0)
+    scale = tl.maximum(tl.div_rn(absmax, 448.0), 1.0 / (448.0 * 512.0))
+    quantized = tl.minimum(tl.maximum(tl.div_rn(value, scale), -448.0), 448.0)
+    tl.store(output + row * n + j, quantized, j < n)
+    tl.store(scales + row, scale)
+
+
+@triton.jit
+def _weighted_reduce(
+    output,
+    values,
+    weights,
+    hidden: tl.constexpr,
+    topk: tl.constexpr,
+    block: tl.constexpr,
+):
+    row = tl.program_id(0)
+    column = tl.program_id(1) * block + tl.arange(0, block)
+    acc = tl.full((block,), 0, tl.float32)
+    for slot in tl.static_range(topk):
+        offset = row * topk + slot
+        value = tl.load(values + offset * hidden + column, column < hidden, 0)
+        weight = tl.load(weights + offset).to(values.dtype.element_ty)
+        scaled = (value.to(tl.float32) * weight.to(tl.float32)).to(
+            values.dtype.element_ty
+        )
+        acc += scaled.to(tl.float32)
+    tl.store(output + row * hidden + column, acc, column < hidden)
+
 
 with contextlib.suppress(ImportError):  # non-ROCm builds
     import vllm._rocm_C  # noqa: F401
@@ -134,6 +186,9 @@ class RDNA4Mxfp4Experts(mk.FusedMoEExpertsModular):
             alpha=_first_set(quant_config.gemm1_alpha, moe_config.swiglu_alpha, 1.702),
             beta=_first_set(quant_config.gemm1_beta, moe_config.swiglu_beta, 1.0),
         )
+        from vllm.platforms.rocm import on_gfx1201
+
+        self._use_skinny_decode = on_gfx1201()
         # Fold validation synchronizes with the device, so do it before capture.
         assert quant_config.w1_scale is not None and quant_config.w2_scale is not None
         self.w1_base = _rocm_ops().mxfp4_moe_fold_base_rdna4(quant_config.w1_scale)
@@ -247,8 +302,30 @@ class RDNA4Mxfp4Experts(mk.FusedMoEExpertsModular):
         device = hidden_states.device
 
         gne = global_num_experts if global_num_experts > 0 else E
-        block_size_m = int(rocm.mxfp4_moe_block_size_rdna4(M, top_k, gne))
-        sti, eid, ntp = moe_align_block_size(topk_ids, block_size_m, gne, expert_map)
+        cfg = self.swigluoai_config
+        decode = (
+            self._use_skinny_decode
+            and 1 <= M <= 8
+            and E == gne == 32
+            and top_k == 4
+            and N == K == 2880
+            and dtype == torch.bfloat16
+            and expert_map is None
+            and activation == MoEActivation.SWIGLUOAI
+            and (cfg.clamp_limit, cfg.alpha, cfg.beta) == (7.0, 1.702, 1.0)
+        )
+        block_size_m = (
+            8 if decode else int(rocm.mxfp4_moe_block_size_rdna4(M, top_k, gne))
+        )
+        direct = decode and M == 1
+        if direct:
+            sti = torch.empty(0, device=device, dtype=torch.int32)
+            ntp = sti
+            eid = topk_ids.reshape(-1).to(dtype=torch.int32).contiguous()
+        else:
+            sti, eid, ntp = moe_align_block_size(
+                topk_ids, block_size_m, gne, expert_map
+            )
 
         scratch = workspace2.view(-1)
         act_out = scratch[: total * N].view(total, N)
@@ -279,23 +356,56 @@ class RDNA4Mxfp4Experts(mk.FusedMoEExpertsModular):
             False,
             fused_w1_bias,
             self.w1_base,
+            direct,
         )
 
-        if activation == MoEActivation.SWIGLUOAI:
-            apply_moe_activation(
-                MoEActivation.SWIGLUOAI_UNINTERLEAVE,
-                act_out,
+        if decode:
+            a2_fp8 = torch.empty((total, N), device=device, dtype=torch.float8_e4m3fn)
+            a2_sc = torch.empty(total, device=device, dtype=torch.float32)
+            _swiglu_quant[(total,)](
                 w1_out,
-                activation_config=self.swigluoai_config,
+                a2_fp8,
+                a2_sc,
+                N,
+                triton.next_power_of_2(N),
+                cfg.clamp_limit,
+                cfg.alpha,
+                cfg.beta,
+                num_warps=8,
             )
+            a2_fp8 = a2_fp8.view(torch.uint8)
         else:
-            self.activation(activation, act_out, w1_out)
+            if activation == MoEActivation.SWIGLUOAI:
+                apply_moe_activation(
+                    MoEActivation.SWIGLUOAI_UNINTERLEAVE,
+                    act_out,
+                    w1_out,
+                    activation_config=self.swigluoai_config,
+                )
+            else:
+                self.activation(activation, act_out, w1_out)
+            a2_fp8, a2_sc = self._quant_rows(act_out)
 
-        # down GEMM, one row per (token, expert) slot. The kernel adds the bias
-        # after the router weight, so with a per-expert bias the weight is
-        # applied here, before the top-k reduction; without one the kernel
-        # applies it.
-        a2_fp8, a2_sc = self._quant_rows(act_out)
+        if direct and not apply_router_weight_on_input and fused_w2_bias is not None:
+            rocm.moe_mxfp4_gemm_rdna4(
+                a2_fp8,
+                a2_sc,
+                output,
+                w2,
+                qc.w2_scale,
+                topk_w_f32,
+                sti,
+                eid,
+                ntp,
+                1,
+                block_size_m,
+                True,
+                fused_w2_bias,
+                self.w2_base,
+                True,
+                True,
+            )
+            return
         w2_out = gemm_out[: total * K].view(total, K)
         kernel_weights = not apply_router_weight_on_input and fused_w2_bias is None
         rocm.moe_mxfp4_gemm_rdna4(
@@ -313,7 +423,19 @@ class RDNA4Mxfp4Experts(mk.FusedMoEExpertsModular):
             kernel_weights,
             fused_w2_bias,
             self.w2_base,
+            direct,
         )
-        if not apply_router_weight_on_input and not kernel_weights:
-            w2_out.mul_(topk_weights.reshape(-1, 1).to(dtype))
-        torch.sum(w2_out.view(M, top_k, K), dim=1, out=output)
+        if decode and not apply_router_weight_on_input and not kernel_weights:
+            _weighted_reduce[(M, triton.cdiv(K, 256))](
+                output,
+                w2_out,
+                topk_w_f32,
+                K,
+                top_k,
+                256,
+                num_warps=4,
+            )
+        else:
+            if not apply_router_weight_on_input and not kernel_weights:
+                w2_out.mul_(topk_weights.reshape(-1, 1).to(dtype))
+            torch.sum(w2_out.view(M, top_k, K), dim=1, out=output)
