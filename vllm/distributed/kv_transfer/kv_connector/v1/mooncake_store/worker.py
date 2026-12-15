@@ -3026,12 +3026,19 @@ class LookupKeyClient:
     ) -> bool:
         """Start a lookup of `keys()` for a newly added request; a later
         lookup(req_id) reuses it. At most `lookup_prefetch_limit` prefetches are
-        in flight; beyond that, returns False without building the keys, and
-        the scheduler looks up as usual."""
+        in flight, and none while a breaker is open; otherwise returns False
+        without building the keys, and the scheduler looks up as usual."""
         assert req_id not in self._lookups
         slots = self._prefetch_slots
-        if slots is None or not slots.acquire(blocking=False):
+        if (
+            slots is None
+            or self.lease_breaker.is_open
+            or self.circuit_breaker.is_open
+            or not slots.acquire(blocking=False)
+        ):
             return False
+        # Keys first: `allow()` takes the half-open probe, which a request
+        # without keys must not.
         if not (lookup_keys := keys()) or not self._lookup_allowed():
             slots.release()
             return False

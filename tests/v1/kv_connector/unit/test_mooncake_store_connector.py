@@ -1021,6 +1021,27 @@ def test_lookup_waits_for_current_reply_after_stale_reply(reply_ready):
         client.close()
 
 
+def _unbuilt_keys() -> list[KVKey]:
+    raise AssertionError("keys built for a prefetch that cannot start")
+
+
+@pytest.mark.parametrize("breaker", ["circuit_breaker", "lease_breaker"])
+def test_lookup_prefetch_builds_no_keys_while_a_breaker_is_open(breaker):
+    """While failing lookups or leases hold a breaker open, a prefetch starts
+    no lookup, so it builds no keys."""
+    client, _ = _make_lookup_client({"lookup_prefetch_limit": 1})
+    for _ in range(worker.LOOKUP_BREAKER_FAILURE_THRESHOLD):
+        getattr(client, breaker).record_failure()
+    try:
+        assert (
+            client.prefetch("req", _unbuilt_keys, _HASHES, protocol.LOOKUP_MODE)
+            is False
+        )
+        assert "req" not in client._lookups
+    finally:
+        client.close()
+
+
 @pytest.mark.parametrize("limit", [None, 0, 1])
 def test_lookup_prefetch_cap_bounds_in_flight_prefetches(limit):
     client, sock = _make_lookup_client(
@@ -1032,12 +1053,8 @@ def test_lookup_prefetch_cap_bounds_in_flight_prefetches(limit):
         assert client.prefetch("first", _keys, _HASHES, protocol.LOOKUP_MODE) == bool(
             limit
         )
-
-        def unbuilt_keys() -> list[KVKey]:
-            raise AssertionError("keys built for a prefetch that cannot start")
-
         assert (
-            client.prefetch("second", unbuilt_keys, _HASHES, protocol.LOOKUP_MODE)
+            client.prefetch("second", _unbuilt_keys, _HASHES, protocol.LOOKUP_MODE)
             is False
         )
         assert "second" not in client._lookups
