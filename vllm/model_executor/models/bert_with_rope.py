@@ -584,11 +584,21 @@ class BertWithRope(nn.Module, SupportsQuant):
         return loaded_params
 
 
-class NomicBertModel(BertWithRope):
+class NomicBertModel(BertWithRope, SupportsLoRA):
     # for https://huggingface.co/nomic-ai/nomic-bert-2048
 
+    # LoRA adapters use the native Transformers module names (split q/k/v_proj).
+    packed_modules_mapping = {
+        "qkv_proj": ["q_proj", "k_proj", "v_proj"],
+        "gate_up_proj": ["gate_proj", "up_proj"],
+    }
+
     hf_to_vllm_mapper = WeightsMapper(
+        orig_to_new_prefix={"layers.": "encoder.layers."},
         orig_to_new_substr={
+            # Native Transformers module names (LoRA adapters only)
+            ".self_attn.o_proj": ".attn.out_proj",
+            ".self_attn.": ".attn.",
             "emb_ln": "embeddings.LayerNorm",
             "attn.Wqkv": "attn.qkv_proj",
             "norm1": "attn_ln",
@@ -601,7 +611,7 @@ class NomicBertModel(BertWithRope):
             "experts.mlp.": "",
             "experts.": "",
             "router.layer": "router",
-        }
+        },
     )
 
 
@@ -631,18 +641,6 @@ class GteNewModel(BertWithRope, SupportsLoRA):
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         return super().load_weights(self.ignore_unnecessary_layers(weights))
-
-
-class SnowflakeGteNewModel(GteNewModel):
-    # for Snowflake/snowflake-arctic-embed-m-v2.0
-
-    hf_to_vllm_mapper = WeightsMapper(
-        orig_to_new_substr={
-            "layer": "layers",
-            "attention.qkv_proj": "attn.qkv_proj",
-            "attention.o_proj": "attn.out_proj",
-        }
-    )
 
 
 class JinaRobertaModel(BertWithRope):
@@ -774,3 +772,22 @@ class GteNewForSequenceClassification(nn.Module, SupportsCrossEncoding, Supports
             inputs_embeds=inputs_embeds,
             intermediate_tensors=intermediate_tensors,
         )
+
+
+class GteForSequenceClassification(GteNewForSequenceClassification):
+    """`GteNewForSequenceClassification` for LoRA adapters trained on the native
+    Transformers GTE (`model_type: gte`), whose split `q/k/v_proj` and
+    `gate/up_proj` pack into the fused layers. Checkpoint weights load as for
+    `GteNewForSequenceClassification`."""
+
+    packed_modules_mapping = {
+        "qkv_proj": ["q_proj", "k_proj", "v_proj"],
+        "up_gate_proj": ["up_proj", "gate_proj"],
+    }
+    hf_to_vllm_mapper = WeightsMapper(
+        orig_to_new_substr={
+            ".self_attn.o_proj": ".attn.out_proj",
+            ".self_attn.": ".attn.",
+        },
+        orig_to_new_prefix={"gte.layers.": "new.encoder.layers."},
+    )

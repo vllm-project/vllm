@@ -29,6 +29,7 @@ from vllm.model_executor.layers.fused_moe.all2all_utils import (
 from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEQuantConfig,
     RoutingMethodType,
+    fp8_w8a8_moe_quant_config,
     nvfp4_moe_quant_config,
 )
 from vllm.model_executor.layers.fused_moe.experts import flashinfer_moe_ep as fi_experts
@@ -162,6 +163,8 @@ def _megakernel_moe(moe_backend: str, **overrides) -> SimpleNamespace:
         activation=MoEActivation.SILU,
         has_hash_routing=False,
         require_decomposed_backend=False,
+        require_partial_expert_execution=False,
+        require_routing_replay_capture=False,
         routing_method=RoutingMethodType.DeepseekV4,
         router_logits_dtype=torch.float32,
         hidden_dim=256,
@@ -171,6 +174,7 @@ def _megakernel_moe(moe_backend: str, **overrides) -> SimpleNamespace:
         has_bias=False,
         swiglu_alpha=None,
         swiglu_beta=None,
+        qat_activation_key=None,
     )
     fields.update(overrides)
     return SimpleNamespace(**fields)
@@ -354,6 +358,10 @@ def test_block_fp8_weights_run_on_hopper_and_fp4_on_blackwell(
         FLASHINFER_MOE_EP_CUTEDSL, routing_method=RoutingMethodType.Renormalize
     )
     monkeypatch.setattr(fi_ep, "_current_capability", lambda: (9, 0))
+    quant_config = fp8_w8a8_moe_quant_config(
+        w1_scale=None, w2_scale=None, block_shape=[128, 128]
+    )
+    assert fi_ep.sm90_weight_format(quant_config) == "fp8_block"
     assert _is_supported(cutedsl, kFp8Static128BlockSym, kFp8Dynamic128Sym) == (
         True,
         "",
@@ -362,6 +370,7 @@ def test_block_fp8_weights_run_on_hopper_and_fp4_on_blackwell(
     assert "NVFP4 weights on this GPU" in reason
 
     monkeypatch.setattr(fi_ep, "_current_capability", lambda: (10, 0))
+    assert fi_ep.sm90_weight_format(quant_config) is None
     _, reason = _is_supported(cutedsl, kFp8Static128BlockSym, kFp8Dynamic128Sym)
     assert "FP8_BLOCK weights on this GPU" in reason
 
@@ -373,6 +382,43 @@ def test_block_fp8_weights_run_on_hopper_and_fp4_on_blackwell(
     monkeypatch.setattr(fi_ep, "_current_capability", lambda: (9, 0))
     _, reason = _is_supported(cutedsl, kFp8Static128BlockSym, kFp8StaticTensorSym)
     assert "with block FP8" in reason
+
+
+def test_mxfp4_weights_run_packed_on_hopper_without_eplb(
+    megakernel_host, monkeypatch: pytest.MonkeyPatch
+):
+    """Hopper runs MXFP4 checkpoints on the CuTeDSL megakernel as loaded.
+
+    FlashInfer keeps a per-expert scale of those weights that EPLB cannot move,
+    so EPLB is rejected. FlashInfer's DeepGEMM kernel targets Blackwell.
+    """
+    monkeypatch.setattr(fi_ep, "_current_capability", lambda: (9, 0))
+    cutedsl = _megakernel_moe(FLASHINFER_MOE_EP_CUTEDSL)
+    assert _is_supported(cutedsl, kMxfp4Static, None) == (True, "")
+    _, reason = _is_supported(
+        _megakernel_moe(FLASHINFER_MOE_EP_DEEP_GEMM), kMxfp4Static, None
+    )
+    assert "FlashInfer DeepGEMM kernel on Hopper" in reason
+
+    tensors = tuple(torch.zeros(2, 2, dtype=torch.uint8) for _ in range(4))
+    weights = fi_ep.mxfp4_moe_ep_weights(FLASHINFER_MOE_EP_CUTEDSL, *tensors)
+    assert all(
+        out is src
+        for out, src in zip(
+            (weights.w13, weights.w2, weights.w13_scale, weights.w2_scale), tensors
+        )
+    )
+    quant_config = make_mxfp4_moe_quant_config(
+        Mxfp4MoeBackend.FLASHINFER_MOE_EP_CUTEDSL, w1_scale=None, w2_scale=None
+    )
+    assert fi_ep.sm90_weight_format(quant_config) == "mxfp4"
+
+    megakernel_host.parallel_config.enable_eplb = True
+    _, reason = _is_supported(cutedsl, kMxfp4Static, None)
+    assert reason.endswith("EPLB")
+    monkeypatch.setattr(fi_ep, "_current_capability", lambda: (10, 0))
+    assert _is_supported(cutedsl, kMxfp4Static, None) == (True, "")
+    assert fi_ep.sm90_weight_format(quant_config) is None
 
 
 def test_megakernels_are_oracle_backends():
@@ -421,15 +467,14 @@ def test_megakernel_is_a_modular_kernel_with_pass_through_stages():
     # Generic stages: the int32 top-k ids the megakernel wants are its concern.
     assert kernel.prepare_finalize.topk_indices_dtype() is None
     assert kernel.fused_experts.expects_unquantized_inputs
-    assert isinstance(
-        kernel.fused_experts.finalize_weight_and_reduce_impl(), TopKWeightAndReduceNoOP
-    )
-    assert kernel.fused_experts.workspace_shapes(
+    reduce_impl = kernel.fused_experts.finalize_weight_and_reduce_impl()  # type: ignore[attr-defined]
+    assert isinstance(reduce_impl, TopKWeightAndReduceNoOP)
+    assert kernel.fused_experts.workspace_shapes(  # type: ignore[attr-defined]
         16, 256, 256, 2, 8, 8, None, MoEActivation.SILU
     ) == ((0,), (0,), (16, 256))
 
     tokens = torch.zeros(4, 256, dtype=torch.bfloat16)
-    prepared = kernel.prepare_finalize.prepare(
+    prepared = kernel.prepare_finalize.prepare(  # type: ignore[attr-defined]
         tokens,
         torch.ones(4, 2),
         torch.zeros(4, 2, dtype=torch.int32),
@@ -487,7 +532,7 @@ def test_nvfp4_kernel_format_passes_megakernel_weights_through():
     """The megakernel takes the canonical tensors as they are; the oracle must
     not reject or reshape them."""
     tensors = tuple(torch.arange(4.0).reshape(2, 2) + i for i in range(8))
-    converted = convert_to_nvfp4_moe_kernel_format(
+    converted = convert_to_nvfp4_moe_kernel_format(  # type: ignore[misc]
         NvFp4MoeBackend.FLASHINFER_MOE_EP_CUTEDSL,
         SimpleNamespace(),
         *tensors,
@@ -507,9 +552,16 @@ def test_mxfp4_kernel_format_passes_megakernel_weights_through_on_sm107(monkeypa
     w13_scale[0, 0, 0] = 128
     tensors = (w13, w2, w13_scale, w2_scale)
 
+    layer = torch.nn.Module()
+    layer.moe_config = make_dummy_moe_config()
+    layer.moe_config.moe_backend = FLASHINFER_MOE_EP_CUTEDSL
+
     def convert():
         return convert_weight_to_mxfp4_moe_kernel_format(
-            Mxfp4MoeBackend.FLASHINFER_MOE_EP_CUTEDSL, torch.nn.Module(), *tensors
+            Mxfp4MoeBackend.FLASHINFER_MOE_EP_CUTEDSL,
+            FlashInferMoeEpExperts,
+            layer,
+            *tensors,
         )
 
     monkeypatch.setattr(fi_ep, "_current_capability", lambda: (10, 7))

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -13,10 +14,7 @@ from vllm.model_executor.layers.mamba.mamba_utils import MambaStateCopyFuncsByTy
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadataBuilder
-from vllm.v1.attention.backends.mamba2_attn import (
-    Mamba2AttentionMetadata,
-    Mamba2AttentionMetadataBuilder,
-)
+from vllm.v1.attention.backends.mamba2_attn import Mamba2AttentionMetadataBuilder
 from vllm.v1.attention.backends.short_conv_attn import (
     PleShortConvAttentionMetadataBuilder,
     ShortConvAttentionMetadataBuilder,
@@ -36,7 +34,7 @@ from vllm.v1.worker.mamba_utils import (
     preprocess_mamba_align_fused_kernel,
     validate_mamba_state_copy_funcs,
 )
-from vllm.v1.worker.replayssm_utils import initialize_replayssm_ring_trackers
+from vllm.v1.worker.replayssm_utils import assign_replayssm_decode_planners
 from vllm.v1.worker.utils import AttentionGroup
 
 
@@ -45,11 +43,19 @@ class MambaHybridAttnMetadata(ModelSpecificAttnMetadata):
     is_prefilling: torch.Tensor
     num_accepted_tokens: torch.Tensor | None = None
     num_decode_draft_tokens_cpu: torch.Tensor | None = None
+    mamba_prefill_checkpoints: Mapping[int, dict[int, tuple[int, int]]] | None = None
 
     def get_extra_common_attn_kwargs(
         self, kv_cache_group_id: int, num_reqs: int
     ) -> dict[str, Any]:
-        return {"is_prefilling": self.is_prefilling[:num_reqs]}
+        kwargs: dict[str, Any] = {"is_prefilling": self.is_prefilling[:num_reqs]}
+        if (
+            self.mamba_prefill_checkpoints is not None
+            and (ckpts := self.mamba_prefill_checkpoints.get(kv_cache_group_id))
+            is not None
+        ):
+            kwargs["mamba_prefill_checkpoints"] = ckpts
+        return kwargs
 
     def get_extra_attn_kwargs(
         self, attn_metadata_builder: Any, num_reqs: int
@@ -94,7 +100,13 @@ class MambaHybridModelState(DefaultModelState):
         # mamba state across block boundaries runs as a fused GPU kernel reusing
         # the postprocess copy machinery, so the per-step src columns and the
         # running state_idx are kept GPU-resident.
-        self._align_mode = self.cache_config.mamba_cache_mode == "align"
+        self.prefix_caching = self.cache_config.enable_prefix_caching
+        self.num_speculative_tokens = vllm_config.num_spec_tokens_for_verification
+        self._mamba_num_accepted_tokens_batch = (
+            torch.ones(self.max_num_reqs, dtype=torch.int32, device=self.device)
+            if self.prefix_caching and self.num_speculative_tokens > 0
+            else None
+        )
         self._use_replayssm_trackers = vllm_config.use_replayssm_trackers
         if self._use_replayssm_trackers:
             self._is_prefilling_gpu = torch.zeros(
@@ -103,10 +115,10 @@ class MambaHybridModelState(DefaultModelState):
         self.recoverssm = (
             RecoverSSMState() if self.cache_config.use_kda_recoverssm else None
         )
-        if self._align_mode or self._use_replayssm_trackers:
+        if self.prefix_caching or self._use_replayssm_trackers:
             self._mamba_ctx: MambaSpecDecodeGPUContext | None = None
             self._mamba_state_copy_funcs: MambaStateCopyFuncsByType | None = None
-        if self._align_mode:
+        if self.prefix_caching:
             self._mamba_state_idx_gpu = torch.zeros(
                 self.max_num_reqs, dtype=torch.int32, device=self.device
             )
@@ -121,7 +133,7 @@ class MambaHybridModelState(DefaultModelState):
         super().add_request(req_index, new_req_data)
         # Must reset the speculative acceptance count in this idx which could be stale.
         self.num_accepted_tokens_gpu[req_index].fill_(1)
-        if self._align_mode:
+        if self.prefix_caching:
             # Seed the running state block from the resumed/prefilled position.
             # The column is in mamba blocks. cache_config.block_size is the
             # min over prefix-cacheable groups, so a drafter group with its own
@@ -136,11 +148,11 @@ class MambaHybridModelState(DefaultModelState):
         self, kv_cache_config: KVCacheConfig, block_tables: BlockTables
     ) -> None:
         if self.cache_config.use_replayssm:
-            initialize_replayssm_ring_trackers(
+            assign_replayssm_decode_planners(
                 kv_cache_config,
                 self.vllm_config.compilation_config.static_forward_context,
             )
-        if not (self._align_mode or self._use_replayssm_trackers):
+        if not (self.prefix_caching or self._use_replayssm_trackers):
             return
         if self._mamba_state_copy_funcs is None:
             mamba_groups = get_mamba_groups(kv_cache_config)
@@ -182,9 +194,9 @@ class MambaHybridModelState(DefaultModelState):
         """Prepare each request's Mamba slot before the forward.
 
         Copy from the worker's previous live column to its actual new column.
-        ReplaySSM also migrates its shared trackers. Dummy runs skip this.
+        Dummy runs skip this.
         """
-        if not self._align_mode:
+        if not self.prefix_caching:
             return
         num_reqs = input_batch.num_reqs
         if num_reqs == 0:
@@ -211,13 +223,6 @@ class MambaHybridModelState(DefaultModelState):
             MAMBA_BLOCK_SIZE=ctx.block_size,
         )
 
-        if replayssm is not None:
-            replayssm.reset_new_slots(
-                idx_mapping=input_batch.idx_mapping,
-                src_cols=self._mamba_src_col_gpu,
-                dst_cols=self._mamba_state_idx_gpu,
-                num_reqs=num_reqs,
-            )
         ctx.run_fused_precopy(
             num_reqs,
             self._mamba_state_idx_gpu,
@@ -225,6 +230,15 @@ class MambaHybridModelState(DefaultModelState):
             self._mamba_src_off_gpu,
             input_batch.idx_mapping,
         )
+        if replayssm is not None:
+            # After the pre-copy, which also reads the null block for a missing
+            # source: resetting fresh slots last wins.
+            replayssm.reset_new_slots(
+                idx_mapping=input_batch.idx_mapping,
+                src_cols=self._mamba_src_col_gpu,
+                dst_cols=self._mamba_state_idx_gpu,
+                num_reqs=num_reqs,
+            )
 
     def prepare_attn(
         self,
@@ -271,8 +285,13 @@ class MambaHybridModelState(DefaultModelState):
         # compute them during actual (non-capture) forward execution.
         num_accepted_tokens = None
         num_decode_draft_tokens_cpu = None
-        if not for_capture and self.vllm_config.num_speculative_tokens > 0:
-            num_accepted_tokens = self.num_accepted_tokens_gpu.new_ones(num_reqs)
+        if not for_capture and self.num_speculative_tokens > 0:
+            accepted_batch = self._mamba_num_accepted_tokens_batch
+            if accepted_batch is None:
+                num_accepted_tokens = self.num_accepted_tokens_gpu.new_ones(num_reqs)
+            else:
+                num_accepted_tokens = accepted_batch[:num_reqs]
+                num_accepted_tokens[input_batch.num_reqs :].fill_(1)
             num_accepted_tokens[: input_batch.num_reqs] = self.num_accepted_tokens_gpu[
                 input_batch.idx_mapping
             ]
@@ -290,17 +309,14 @@ class MambaHybridModelState(DefaultModelState):
             is_decode = (
                 ~is_prefilling_np
                 & (input_batch.num_scheduled_tokens > 0)
-                & (
-                    input_batch.num_scheduled_tokens
-                    <= self.vllm_config.num_speculative_tokens + 1
-                )
+                & (input_batch.num_scheduled_tokens <= self.num_speculative_tokens + 1)
             )
             num_decode_draft_tokens_np[: input_batch.num_reqs] = np.where(
                 is_decode, num_draft_tokens_per_req, -1
             )
             num_decode_draft_tokens_cpu = torch.from_numpy(num_decode_draft_tokens_np)
 
-        if self._align_mode:
+        if self.prefix_caching:
             ctx = self._mamba_ctx
             assert ctx is not None
             aligned_index_builders = []
@@ -313,13 +329,23 @@ class MambaHybridModelState(DefaultModelState):
                 all_group_indices = ctx.compute_aligned_state_indices(
                     input_batch.seq_lens, num_reqs
                 )
+                assert ctx.aligned_state_indices is not None
                 for group_idx, builder in aligned_index_builders:
-                    builder.mamba_aligned_state_indices = all_group_indices[group_idx]
+                    aligned = all_group_indices[group_idx]
+                    builder.mamba_aligned_state_indices = aligned
+                    if isinstance(builder, Mamba2AttentionMetadataBuilder):
+                        graph_size = builder.decode_cudagraph_max_bs
+                        accepted = self._mamba_num_accepted_tokens_batch
+                        builder.bind_mrv2_graph_inputs(
+                            ctx.aligned_state_indices[group_idx, :graph_size],
+                            None if accepted is None else accepted[:graph_size],
+                        )
 
         mamba_attn_metadata = MambaHybridAttnMetadata(
             is_prefilling=is_prefilling,
             num_accepted_tokens=num_accepted_tokens,
             num_decode_draft_tokens_cpu=num_decode_draft_tokens_cpu,
+            mamba_prefill_checkpoints=input_batch.mamba_prefill_checkpoints,
         )
         attn_metadata = build_attn_metadata(
             attn_groups=attn_groups,
@@ -342,20 +368,16 @@ class MambaHybridModelState(DefaultModelState):
         )
         if self._use_replayssm_trackers:
             self._replayssm_query_start_loc = None
-            mamba_metadata = next(
-                (
-                    metadata
-                    for metadata in attn_metadata.values()
-                    if isinstance(metadata, Mamba2AttentionMetadata)
-                ),
-                None,
-            )
+            ctx = self._mamba_ctx
+            replayssm = None if ctx is None else ctx.replayssm
             # Autotune dummy runs and draft capture can omit Mamba metadata.
-            if mamba_metadata is not None:
+            replayssm_prefilling = (
+                None
+                if replayssm is None
+                else replayssm.prefilling_rows(attn_metadata, num_reqs)
+            )
+            if replayssm_prefilling is not None:
                 self._replayssm_query_start_loc = input_batch.query_start_loc
-                replayssm_prefilling = (
-                    torch.arange(num_reqs, device="cpu") >= mamba_metadata.num_decodes
-                )
                 async_tensor_h2d(
                     replayssm_prefilling, out=self._is_prefilling_gpu[:num_reqs]
                 )
@@ -395,7 +417,9 @@ class MambaHybridModelState(DefaultModelState):
             self.recoverssm.commit_step(
                 num_sampled,
                 idx_mapping,
-                state_indices=(self._mamba_state_idx_gpu if self._align_mode else None),
+                state_indices=(
+                    self._mamba_state_idx_gpu if self.prefix_caching else None
+                ),
                 num_accepted_tokens=self.num_accepted_tokens_gpu,
             )
 
@@ -406,7 +430,7 @@ class MambaHybridModelState(DefaultModelState):
         # acceptance leaves the sequence non-block-aligned. num_computed_tokens
         # already holds the post-step advanced count.
         if (
-            self._align_mode
+            self.prefix_caching
             and num_computed_tokens is not None
             and self._mamba_ctx is not None
         ):
@@ -457,11 +481,11 @@ class MambaHybridModelState(DefaultModelState):
             # runs the migration kernel, so the acceptance buffer is exact.
             num_accepted_tokens=(
                 ctx.num_accepted_tokens_snapshot
-                if self._align_mode
+                if self.prefix_caching
                 else self.num_accepted_tokens_gpu
             ),
             is_prefilling=self._is_prefilling_gpu[:num_reqs],
-            live_cols=(self._mamba_state_idx_gpu if self._align_mode else None),
+            live_cols=(self._mamba_state_idx_gpu if self.prefix_caching else None),
             num_reqs=num_reqs,
         )
 

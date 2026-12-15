@@ -94,8 +94,8 @@ class NCCLTrainerInitInfo(TrainerInitInfo):
     every trainer rank before contacting the workers. The check stays until
     re-init, even if planning failed and the workers fell back to
     `load_weights`. The inference server
-    must run with `VLLM_RELOAD_MODE=direct` and without EPLB; the workers
-    refuse otherwise at init."""
+    must reload directly (the default with weight updates) and run without
+    EPLB; the workers refuse otherwise at init."""
 
 
 @dataclass
@@ -219,6 +219,7 @@ class NCCLWeightTransferEngine(
         """
         from vllm.model_executor.model_loader.reload import check_plannable
 
+        self.shutdown()
         self.rank_offset = init_info.rank_offset
         self.packed = init_info.packed
         self.packed_buffer_size_bytes = init_info.packed_buffer_size_bytes
@@ -363,7 +364,7 @@ class NCCLWeightTransferEngine(
                 dtype = getattr(torch, dtype_name)
                 weight = torch.empty(shape, dtype=dtype, device=self.device)
                 self.model_update_group.broadcast(
-                    weight, src=src, stream=torch.cuda.current_stream()
+                    weight, src=src, stream=torch.accelerator.current_stream()
                 )
                 load_weights([(name, weight)])
                 del weight
@@ -633,7 +634,7 @@ class NCCLTrainerWeightTransferEngine(TrainerWeightTransferEngine[NCCLTrainerIni
                 num_buffers=self.packed_num_buffers,
             )
         else:
-            stream = torch.cuda.current_stream()
+            stream = torch.accelerator.current_stream()
             for _name, tensor in pairs:
                 # NCCL sends `numel` elements straight from `data_ptr()`, so a
                 # non-contiguous view would ship whatever follows its base
@@ -657,7 +658,7 @@ class NCCLTrainerWeightTransferEngine(TrainerWeightTransferEngine[NCCLTrainerIni
                 device=device,
             )
         else:
-            stream = torch.cuda.current_stream()
+            stream = torch.accelerator.current_stream()
             for m in meta:
                 weight = torch.empty(m.shape, dtype=m.dtype, device=device)
                 self.model_update_group.broadcast(weight, src=src, stream=stream)

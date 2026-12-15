@@ -301,7 +301,11 @@ def get_xpu_runtime_version():
 
 
 def get_pkg_version(run_lambda, pkg):
-    assert get_platform() == "linux"
+    # The packages queried below only exist on Linux (XPU/oneCCL via pip,
+    # Intel GPU stack via dpkg). On other platforms return None instead
+    # of crashing collect_env.
+    if get_platform() != "linux":
+        return None
 
     if pkg in ["vllm_xpu_kernels", "oneccl"]:
         rc, out, _ = run_lambda(f"pip show {pkg}")
@@ -436,7 +440,7 @@ def get_vllm_version():
             return f"{__version__} (git sha: {git_sha}, date: {date})"
         else:
             # it's a dev build without local changes
-            git_sha = version_str[1:]  # type: ignore
+            git_sha = version_str[1:]
             return f"{__version__} (git sha: {git_sha})"
     return __version__
 
@@ -456,7 +460,7 @@ def get_gpu_topo(run_lambda):
     if get_platform() == "linux":
         output = run_and_read_all(run_lambda, "nvidia-smi topo -m")
         if output is None:
-            output = run_and_read_all(run_lambda, "rocm-smi --showtopo")
+            output = run_and_read_all(run_lambda, "amd-smi topology")
 
     return output
 
