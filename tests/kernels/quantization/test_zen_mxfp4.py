@@ -14,8 +14,13 @@ import importlib.metadata
 import pytest
 import torch
 
-from vllm.model_executor.kernels.linear import zentorch_utils
+from vllm.model_executor.kernels.linear import (
+    _POSSIBLE_MXFP4_KERNELS,
+    _check_activation_fallback,
+    zentorch_utils,
+)
 from vllm.model_executor.kernels.linear.mxfp4.base import MxFp4LinearLayerConfig
+from vllm.model_executor.kernels.linear.mxfp4.cpu import CPUMxFp4LinearKernel
 from vllm.model_executor.kernels.linear.mxfp4.zentorch import (
     ZentorchMxFp4LinearKernel,
 )
@@ -30,7 +35,8 @@ from vllm.model_executor.layers.fused_moe.oracle import mxfp4 as mxfp4_oracle
 from vllm.model_executor.layers.quantization.utils.nvfp4_emulation_utils import (
     break_fp4_bytes,
 )
-from vllm.platforms import current_platform
+from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp4Dynamic
+from vllm.platforms import PlatformEnum, current_platform
 
 if not current_platform.is_cpu():
     pytest.skip("skipping CPU-only tests", allow_module_level=True)
@@ -271,3 +277,19 @@ def test_zen_cpu_backends_are_selectable(monkeypatch):
         mxfp4_oracle.Mxfp4MoeBackend.ZEN_CPU
     ]
     assert mxfp4_oracle.map_mxfp4_backend("cpu") == [mxfp4_oracle.Mxfp4MoeBackend.CPU]
+
+
+def test_cpu_mxfp4_linear_keeps_both_kernels():
+    """The zentorch kernel declines off Zen and the AMX one declines on it, so
+    both must stay registered for CPU, zentorch first."""
+    assert _POSSIBLE_MXFP4_KERNELS[PlatformEnum.CPU] == [
+        ZentorchMxFp4LinearKernel,
+        CPUMxFp4LinearKernel,
+    ]
+
+
+def test_mxfp4_activations_are_a_fallback(monkeypatch):
+    assert _check_activation_fallback(ZentorchMxFp4LinearKernel, None) is None
+    monkeypatch.setenv("VLLM_STRICT_QUANT_SCHEME", "1")
+    reason = _check_activation_fallback(ZentorchMxFp4LinearKernel, kMxfp4Dynamic)
+    assert reason is not None and "VLLM_STRICT_QUANT_SCHEME" in reason

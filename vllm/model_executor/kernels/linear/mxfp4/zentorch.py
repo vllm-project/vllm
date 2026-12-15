@@ -2,8 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """MXFP4 linear backed by ZenDNN's E2M1 kernel, through zentorch, on AMD Zen CPUs.
 
-The CPU had no MXFP4 linear kernel at all, so a dense MXFP4 checkpoint used to
-fail kernel selection outright; only the MoE experts path was served.
+vLLM's own CPU MXFP4 linear kernel needs AMX, which Zen does not have, so
+without this a dense MXFP4 checkpoint fails kernel selection there.
 """
 
 import torch
@@ -15,7 +15,11 @@ from vllm.model_executor.kernels.linear.zentorch_utils import (
     w4_group_linear,
     w4_group_scale_from_e8m0,
 )
-from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp4Dynamic
+from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    QuantKey,
+    kInt8DynamicTokenSym,
+    kMxfp4Dynamic,
+)
 from vllm.model_executor.utils import replace_parameter
 
 from .base import MxFp4LinearKernel, MxFp4LinearLayerConfig
@@ -37,9 +41,15 @@ class ZentorchMxFp4LinearKernel(MxFp4LinearKernel):
         return is_zentorch_e2m1_supported()
 
     @classmethod
+    def executed_activation_key(
+        cls, activation_quant_key: QuantKey | None
+    ) -> QuantKey | None:
+        # The kernel quantizes bf16 activations to int8 per token itself, so a
+        # W4A4 checkpoint's MXFP4 activations are a fallback, not what runs.
+        return kInt8DynamicTokenSym
+
+    @classmethod
     def can_implement(cls, config: MxFp4LinearLayerConfig) -> tuple[bool, str | None]:
-        # The kernel quantizes bf16 activations to int8 itself, so a W4A4
-        # checkpoint's activation scales go unused rather than unsupported.
         if config.activation_quant_key not in (None, kMxfp4Dynamic):
             return False, "only MXFP4 or unquantized activations"
         return True, None

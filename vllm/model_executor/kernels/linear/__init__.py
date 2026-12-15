@@ -685,14 +685,12 @@ _POSSIBLE_MXFP4_KERNELS: dict[PlatformEnum, list[type[MxFp4LinearKernel]]] = {
         EmulationMxfp4LinearKernel,
     ],
     PlatformEnum.CPU: [
+        ZentorchMxFp4LinearKernel,
         CPUMxFp4LinearKernel,
     ],
     PlatformEnum.XPU: [
         XPUMxFp4LinearKernel,
         TorchMxFp4LinearKernel,
-    ],
-    PlatformEnum.CPU: [
-        ZentorchMxFp4LinearKernel,
     ],
 }
 
