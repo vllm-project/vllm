@@ -57,6 +57,8 @@ from vllm.multimodal.processing import (
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
+from .modelopt_dequant import BF16TargetDequantizer
+
 
 class Glm5NextVisionPatchEmbed(nn.Module):
     def __init__(
@@ -368,8 +370,15 @@ class Glm5NextVisionTransformer(nn.Module):
         quant_config: QuantizationConfig | None = None,
         input_norm: nn.Module | None = None,
         prefix: str = "",
+        dequantize_quantized_weights: bool = False,
     ) -> None:
         super().__init__()
+        # The tower is built in BF16; a ModelOpt mixed-precision checkpoint
+        # quantizes it (MXFP8 attention, W4A16_NVFP4 MLP and merger), so those
+        # weights are dequantized to BF16 on load.
+        self.modelopt_dequantizer = (
+            BF16TargetDequantizer() if dequantize_quantized_weights else None
+        )
         use_data_parallel = is_vit_use_data_parallel()
         self.tp_size = (
             1 if use_data_parallel else get_tensor_model_parallel_world_size()
@@ -607,8 +616,14 @@ class Glm5NextVisionTransformer(nn.Module):
         return x
 
     def load_weights(self, weights) -> set[str]:
+        if self.modelopt_dequantizer is not None:
+            weights = self.modelopt_dequantizer(weights, lambda _module: True)
         loader = AutoWeightsLoader(self)
         return loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)
+
+    def process_weights_after_loading(self) -> None:
+        if self.modelopt_dequantizer is not None:
+            self.modelopt_dequantizer.finish()
 
 
 class Glm5NextProcessingInfo(Glm4vProcessingInfo):
@@ -784,6 +799,8 @@ class Glm5NextProfilingInputsBuilder(BaseDummyInputsBuilder[Glm5NextProcessingIn
 class Glm5NextProfilingProcessor(BaseMultiModalProcessor[Glm5NextProcessingInfo]):
     """Generate synthetic encoder inputs; Rust owns media preprocessing."""
 
+    requires_rust_frontend = True
+
     def __init__(
         self,
         info: Glm5NextProcessingInfo,
@@ -812,10 +829,12 @@ class Glm5NextProfilingProcessor(BaseMultiModalProcessor[Glm5NextProcessingInfo]
         *,
         cache: BaseMultiModalProcessorCache | None = None,
         scheduler_config: SchedulerConfig | None = None,
+        seq_len: int | None = None,
     ) -> MultiModalInput:
         info = self.info
         vision_config = info.get_hf_config().vision_config
-        seq_len = info.ctx.model_config.max_model_len
+        if seq_len is None:
+            seq_len = info.get_dummy_seq_len(info.ctx.model_config.max_model_len)
         if scheduler_config is not None and scheduler_config.enable_chunked_prefill:
             seq_len = min(seq_len, scheduler_config.max_num_batched_tokens)
 

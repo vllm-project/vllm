@@ -7,7 +7,6 @@ import torch
 from torch.nn import Module
 
 from vllm.config import get_current_vllm_config
-from vllm.logger import init_logger
 from vllm.model_executor.kernels.linear import (
     init_fp8_linear_kernel,
 )
@@ -27,7 +26,7 @@ from vllm.model_executor.layers.quantization.utils.marlin_utils_fp8 import (
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     is_layer_skipped,
     kFp8DynamicTokenSym,
-    kFp8StaticTokenSym,
+    kFp8StaticChannelSym,
 )
 from vllm.model_executor.layers.quantization.utils.w8a8_utils import (
     normalize_e4m3fn_to_e4m3fnuz,
@@ -38,8 +37,6 @@ from vllm.model_executor.parameter import (
 )
 from vllm.model_executor.utils import replace_parameter
 from vllm.platforms import current_platform
-
-logger = init_logger(__name__)
 
 
 class FBGEMMFp8Config(QuantizationConfig):
@@ -147,7 +144,7 @@ class FBGEMMFp8LinearMethod(LinearMethodBase):
 
         self.fp8_linear = init_fp8_linear_kernel(
             activation_quant_key=kFp8DynamicTokenSym,
-            weight_quant_key=kFp8StaticTokenSym,
+            weight_quant_key=kFp8StaticChannelSym,
             weight_shape=layer.weight.shape,
             input_dtype=self.input_dtype,
             out_dtype=self.out_dtype,
