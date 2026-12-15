@@ -1421,6 +1421,11 @@ _MULTIMODAL_EXAMPLE_MODELS = {
         "Cloudflare/clef-omni",
         max_model_len=4096,
     ),
+    "Clef2ForJointSchema": _HfExamplesInfo(
+        "Cloudflare/clef-2",
+        trust_remote_code=True,
+        max_model_len=4096,
+    ),
     "Qwen3ASRForConditionalGeneration": _HfExamplesInfo(
         "Qwen/Qwen3-ASR-0.6B",
         max_model_len=4096,

@@ -1188,7 +1188,8 @@ class JointSchemaStrategy(ReadStrategy):
 
 
 class ClefFlashStrategy(JointSchemaStrategy):
-    """Clef-Flash's joint schema prompt with Qwen3.5 image/video processing."""
+    """Clef-Flash's and Clef-2's joint schema prompt, with their backbone's
+    image/video processing."""
 
     modalities = frozenset({"image", "video"})
     MAX_LENGTH = 16384
@@ -3100,6 +3101,7 @@ class KnowLineStrategy(ReadStrategy):
 
 
 READ_STRATEGIES: dict[str, type[ReadStrategy]] = {
+    "Clef2ForJointSchema": ClefFlashStrategy,
     "ClefFlashForJointSchema": ClefFlashStrategy,
     "ClefOmniForJointSchema": JointSchemaStrategy,
     "D3ForSequenceClassification": D3Strategy,

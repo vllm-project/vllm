@@ -24,6 +24,7 @@ _NGRAM_LAYER_FIELDS = {
     "HYV4FlashVLForConditionalGeneration": "engram_layer_ids",
     "Qwen4ExpForCausalLM": "ple_layer_ids",
     "Qwen4ExpForConditionalGeneration": "ple_layer_ids",
+    "Clef2ForJointSchema": "ple_layer_ids",
     "Qwen4MoeForConditionalGeneration": "ple_layer_ids",
 }
 # Fields of models whose tables an Engram pool can split (`peer_group_size`).

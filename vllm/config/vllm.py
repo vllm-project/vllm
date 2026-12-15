@@ -144,6 +144,7 @@ DEFAULT_BREAKABLE_CUDAGRAPH_ARCHITECTURES = frozenset(
         "Qwen4ExpForConditionalGeneration",
         "Qwen4MoeForConditionalGeneration",
         "Qwen4ExpMTP",
+        "Clef2ForJointSchema",
         "Step5ForCausalLM",
         "Step5ForConditionalGeneration",
     }
@@ -181,6 +182,7 @@ def default_breakable_cudagraph_architectures() -> frozenset[str]:
                     "Qwen4ExpForConditionalGeneration",
                     "Qwen4MoeForConditionalGeneration",
                     "Qwen4ExpMTP",
+                    "Clef2ForJointSchema",
                 }
             )
             | _QWEN3_5_ARCHITECTURES
@@ -1744,6 +1746,7 @@ class VllmConfig:
                 "Qwen4ExpForCausalLM",
                 "Qwen4ExpForConditionalGeneration",
                 "Qwen4MoeForConditionalGeneration",
+                "Clef2ForJointSchema",
             )
         ):
             if self.parallel_config.use_ubatching:

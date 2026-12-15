@@ -2313,6 +2313,7 @@ def initialize_model_parallel(
                     "Qwen4ExpForCausalLM",
                     "Qwen4ExpForConditionalGeneration",
                     "Qwen4MoeForConditionalGeneration",
+                    "Clef2ForJointSchema",
                 )
                 and engram_config.dp_shared_memory
                 and not engram_config.embedding_across_dp

@@ -24,6 +24,7 @@ used for classification and routing.
 
 | Architecture                            | Inputs                                | ReadStrategy                   | Task             | Head              | Example HF Models                        |
 |-----------------------------------------|---------------------------------------|--------------------------------|------------------|-------------------|------------------------------------------|
+| `Clef2ForJointSchema`                   | T + I + V                             | `ClefFlashStrategy`            | `token_classify` | `JointSchemaHead` | `Cloudflare/clef-2`                      |
 | `ClefOmniForJointSchema`                | T + I + V                             | `JointSchemaStrategy`          | `token_classify` | `JointSchemaHead` | `Cloudflare/clef-omni`                   |
 | `D3ForSequenceClassification`           | T + I + V                             | `D3Strategy`                   | `classify`       | Linear (`score`)  | `vllm-sr/d3`, `vllm-sr/d3-mini`, etc.    |
 | `Gemma4ForConditionalGeneration`        | T + I<sup>+</sup> + V + A<sup>*</sup> | `NextTokenStrategy`            | `generate`       | N/A               | `google/gemma-4-E2B-it`, etc.            |
@@ -319,6 +320,21 @@ examples above. `choice`, `noul` and `score` questions are supported.
   400, and video soundtracks are ignored.
 - Each request performs one pooling read. `usage.input_tokens` counts the
   prompt once, `output_tokens` is 0, and `label_mass` is 1.
+
+### Clef-2
+
+[Clef-2](https://huggingface.co/Cloudflare/clef-2) puts the same joint schema
+head on a Qwen4-35B-A3B backbone. vLLM detects the head and serves the
+checkpoint as a pooling model; requests are read as for
+[Clef-Flash](#clef-flash), including `images` and `videos`.
+
+```bash
+vllm serve Cloudflare/clef-2 --trust-remote-code --max-model-len 16384 \
+    --engram-config '{"disk_offload": true}'
+```
+
+`disk_offload` keeps the n-gram table in the checkpoint files instead of
+memory; see [Engram](../features/engram.md#disk-offload-qwen4exp).
 
 ### Clef-Omni
 
