@@ -4,6 +4,7 @@
 import ctypes
 import random
 import threading
+from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -32,6 +33,7 @@ from vllm.distributed.parallel_state import (
 )
 from vllm.model_executor.models.interfaces import MixtureOfExperts
 from vllm.platforms import current_platform
+from vllm.v1.simple_kv_offload.cuda_mem_ops import _load_hip_runtime
 from vllm.v1.worker.sentinel.eplb_redistribute import reset_eplb_async_state
 
 from .eplb_utils import (
@@ -562,13 +564,10 @@ def create_eplb_communicator_or_raise(
         ) from exc
 
 
-def _hold_back_copies_out_of_the_buffer(
-    monkeypatch: pytest.MonkeyPatch,
-) -> threading.Event:
+@contextmanager
+def _hold_back_copies_out_of_the_buffer(monkeypatch: pytest.MonkeyPatch):
     """Keep each layer's copy out of the expert buffer queued on the GPU until the
     next layer's job waits for it, or has wrongly overwritten the buffer.
-
-    Returns the event that lets a copy run, for the last layer's.
     """
     release = threading.Event()
 
@@ -592,16 +591,25 @@ def _hold_back_copies_out_of_the_buffer(
 
     def held_move_from_buffer(**kwargs):
         release.clear()
-        if torch.version.cuda:
+        if torch.cuda.is_available():
+            launch_host_func = (
+                _load_hip_runtime().hipLaunchHostFunc
+                if torch.version.hip
+                else ctypes.CDLL("libcuda.so.1").cuLaunchHostFunc
+            )
             stream = ctypes.c_void_p(torch.cuda.current_stream().cuda_stream)
-            libcuda = ctypes.CDLL("libcuda.so.1")
-            assert libcuda.cuLaunchHostFunc(stream, wait_for_release, None) == 0
+            assert launch_host_func(stream, wait_for_release, None) == 0
         move_from_buffer(**kwargs)
 
     monkeypatch.setattr(torch, "Event", ObservedEvent)
     monkeypatch.setattr(async_worker, "transfer_layer", observed_transfer_layer)
     monkeypatch.setattr(eplb_state_module, "move_from_buffer", held_move_from_buffer)
-    return release
+    try:
+        yield
+    finally:
+        # The GPU must not call wait_for_release after it is freed.
+        release.set()
+        torch.accelerator.synchronize()
 
 
 def _test_async_transfer_layer_without_mtp_worker(
@@ -648,10 +656,9 @@ def _test_async_transfer_layer_without_mtp_worker(
         state = make_eplb_state(
             [model], device, eplb_communicator, shift=num_local_experts
         )
-        release = _hold_back_copies_out_of_the_buffer(monkeypatch)
-        start_async_rearrangement(state)
-        finish_async_cycle(state)
-        release.set()
+        with _hold_back_copies_out_of_the_buffer(monkeypatch):
+            start_async_rearrangement(state)
+            finish_async_cycle(state)
         state.stop_async_loop()
 
     local_ok = verify_expert_weights_after_shuffle(

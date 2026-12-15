@@ -7,11 +7,9 @@ import socket
 import sys
 import threading
 import time
-from collections import defaultdict
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import timedelta
-from unittest.mock import MagicMock
 
 import pytest
 import torch
@@ -43,8 +41,12 @@ from vllm.distributed.parallel_state import get_ep_group, get_eplb_group
 from vllm.platforms import current_platform
 from vllm.platforms.interface import Platform, PlatformEnum
 from vllm.v1.fault_tolerance.utils import FaultToleranceRequest
-from vllm.v1.worker.sentinel import gpu_worker_sentinel
+from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+from vllm.v1.worker.gpu_worker import Worker
 from vllm.v1.worker.sentinel.eplb_redistribute import reset_eplb_async_state
+from vllm.v1.worker.sentinel.gpu_worker_sentinel import WorkerSentinel
+
+from .eplb_utils import moe_model_config
 
 
 class _Platform(Platform):
@@ -656,19 +658,31 @@ def test_fault_tolerance_reset_keeps_a_failed_policy_process_failing(
     assert isinstance(exc_info.value.__cause__, EplbPolicyProcessError)
 
 
-def test_fault_tolerance_retry_fails_after_a_failed_apply(ft_async_eplb, monkeypatch):
+def test_fault_tolerance_retry_fails_after_a_failed_apply(ft_async_eplb):
     """A layer that failed to apply can leave the ranks with different
     placements. Nothing restores them, so every retry fails instead of serving
     wrong outputs.
     """
     state, model_state = ft_async_eplb
-    worker = MagicMock(rank=0)
-    worker.vllm_config.speculative_config = None
-    worker.parallel_config = ParallelConfig(all2all_backend="nixl_ep")
+    config = VllmConfig(
+        model_config=moe_model_config(0),
+        parallel_config=ParallelConfig(all2all_backend="nixl_ep"),
+    )
+    worker = Worker(config, 0, 0, "", is_driver_worker=True)
+    worker.model_runner = GPUModelRunner(config, state.device)
     worker.model_runner.eplb_state = state
-    monkeypatch.setattr(gpu_worker_sentinel, "get_cached_tcp_store_client", MagicMock())
-    sentinel = gpu_worker_sentinel.WorkerSentinel(worker)
-    request = FaultToleranceRequest("retry", defaultdict(MagicMock))
+    sentinel = WorkerSentinel(worker)
+    store = torch.distributed.TCPStore("127.0.0.1", 0, is_master=True)
+    request = FaultToleranceRequest(
+        "retry",
+        {
+            "dp_master_ip": "127.0.0.1",
+            "recovery_store_port": store.port,
+            "recovery_round": 0,
+            "dp_group_rank": 0,
+            "dp_group_size": 1,
+        },
+    )
     sentinel.retry(request)
 
     model_state.fail_commit = True
