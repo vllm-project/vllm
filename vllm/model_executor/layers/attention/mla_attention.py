@@ -522,10 +522,9 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             kv_cache_dtype = "auto"
         self.quant_config = quant_config
 
-        kv_cache_dtype_override: CacheDType | None = None
         if cache_config is not None and (
             cache_config.kv_cache_dtype_skip_layers
-            or cache_config.kv_cache_dtype_per_layer
+            or cache_config.resolved_kv_cache_dtype_per_layer
         ):
             from vllm.model_executor.models.utils import extract_layer_index
 
@@ -533,14 +532,16 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             layer_idx = extract_layer_index(kv_sharing_target_layer_name or prefix)
             if str(layer_idx) in cache_config.kv_cache_dtype_skip_layers:
                 kv_cache_dtype = "auto"
-            kv_cache_dtype_override = cache_config.get_kv_cache_dtype_per_layer().get(
+            elif override := cache_config.resolved_kv_cache_dtype_per_layer.get(
                 layer_idx
-            )
-            logger.debug(
-                "Layer %s: kv_cache_dtype=%s",
-                prefix,
-                kv_cache_dtype_override or kv_cache_dtype,
-            )
+            ):
+                if attn_backend and not attn_backend.supports_kv_cache_dtype(override):
+                    raise ValueError(
+                        f"Layer {prefix}: {attn_backend.get_name()} does not support "
+                        f"KV cache dtype {override!r}."
+                    )
+                kv_cache_dtype = override
+            logger.debug("Layer %s: kv_cache_dtype=%s", prefix, kv_cache_dtype)
 
         requested_kv_cache_dtype = kv_cache_dtype
         self._check_sliding_window_kv_cache_dtype(kv_cache_dtype, kv_cache_dtype)
@@ -571,7 +572,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
             requested_kv_cache_dtype, normalized_kv_cache_dtype
         )
         if normalized_kv_cache_dtype != kv_cache_dtype:
-            if cache_config is not None:
+            if cache_config is not None and kv_cache_dtype == cache_config.cache_dtype:
                 cache_config.cache_dtype = normalized_kv_cache_dtype
             kv_cache_dtype = normalized_kv_cache_dtype
             logger.info_once(
@@ -579,19 +580,6 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                 kv_cache_dtype,
                 self.attn_backend.get_name(),
             )
-
-        if kv_cache_dtype_override is not None:
-            self._check_sliding_window_kv_cache_dtype(
-                kv_cache_dtype_override, kv_cache_dtype_override
-            )
-            if not self.attn_backend.supports_kv_cache_dtype(kv_cache_dtype_override):
-                raise ValueError(
-                    f"Layer {prefix}: kv_cache_dtype_per_layer "
-                    f"{kv_cache_dtype_override!r} is not supported by the "
-                    f"{self.attn_backend.get_name()} backend; select a backend "
-                    "that supports it with --attention-backend."
-                )
-            kv_cache_dtype = kv_cache_dtype_override
 
         if (
             self.attn_backend.get_name() == "FLASHINFER_MLA_SPARSE"

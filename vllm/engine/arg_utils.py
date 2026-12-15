@@ -2421,7 +2421,7 @@ class EngineArgs:
             kv_offloading_backend=self.kv_offloading_backend,
         )
 
-        if per_layer := cache_config.get_kv_cache_dtype_per_layer():
+        if per_layer := cache_config.resolved_kv_cache_dtype_per_layer:
             num_layers = model_config.get_total_num_hidden_layers()
             if bad := [i for i in per_layer if i >= num_layers]:
                 raise ValueError(

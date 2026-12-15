@@ -116,7 +116,7 @@ def test_kv_cache_dtype_per_layer_validation():
         cache_dtype="nvfp4_ds_mla",
         kv_cache_dtype_per_layer={"fp8_ds_mla": "0-2,5", "nvfp4_ds_mla": "3"},
     )
-    assert cache_config.get_kv_cache_dtype_per_layer() == {
+    assert cache_config.resolved_kv_cache_dtype_per_layer == {
         0: "fp8_ds_mla",
         1: "fp8_ds_mla",
         2: "fp8_ds_mla",
