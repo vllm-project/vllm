@@ -1,14 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Re-sending a request that landed on a connection the server had closed.
+"""Sending a request again when the connection it was sent on is closed.
 
-The benchmark client keeps idle connections pooled for 60 s, while `vllm serve`
-closes them after `VLLM_HTTP_TIMEOUT_KEEP_ALIVE` seconds (5 by default).
-aiohttp only notices the close when a request reuses such a connection, which
-then fails before any part of a response arrives.  The request functions are
+`vllm bench serve` drops a pooled connection that has been idle for
+`KEEPALIVE_TIMEOUT` seconds so that it is never given to a request after the
+server's keep-alive (`VLLM_HTTP_TIMEOUT_KEEP_ALIVE`, 5 by default) has closed
+it.  Should a request still land on a connection that is closed before any
+part of a response arrives, it is sent once more.  The request functions are
 run against a local server that answers the first request on a connection and
-closes the connection when it is reused, the way the server's keep-alive timer
-does.  Only that failure may be sent again.
+closes the connection when it is reused.  Only that failure is sent again.
 """
 
 import asyncio
@@ -98,7 +98,7 @@ _REPLIES = {
 _STREAM_ENDPOINTS = ["completions", "chat", "responses"]
 
 # What the closed connection costs the request before it fails.  Long enough
-# to tell whether the retry restarted the latency clocks.
+# to tell whether the re-send restarted the latency clocks.
 CLOSE_DELAY = 0.15
 # The server reads the request and stays silent for longer than this.
 NO_RESPONSE_TIMEOUT = aiohttp.ClientTimeout(total=30, sock_read=0.3)
@@ -109,7 +109,8 @@ class _Server:
 
     `first` and `reused` say what happens to a request that arrives on a new
     and on a reused connection: `respond`, `close` (closed without a response)
-    or `reset` (likewise, with an RST).
+    or `reset` (likewise, with an RST).  Any action with the suffix `_unread`
+    closes the connection before the request body is read.
     """
 
     def __init__(
@@ -137,11 +138,16 @@ class _Server:
         self._server = TestServer(app)
 
     async def handle(self, request: web.Request) -> web.StreamResponse:
-        self.requests.append(await request.read())
         transport = request.transport
         assert transport is not None
         action = self.reused if transport in self.connections else self.first
         self.connections.add(transport)
+        unread = action.endswith("_unread")
+        if not unread:
+            self.requests.append(await request.read())
+        else:
+            # Something is still waiting in the socket, so closing sends an RST.
+            action = action.removesuffix("_unread")
 
         if self.hang:
             while not transport.is_closing():
@@ -240,11 +246,13 @@ def test_request_on_a_closed_connection_is_sent_again(endpoint: str, failure: st
     output, counts = run(server, endpoint, warm=True)
 
     assert output.success, output.error
-    assert output.retried_on_stale_connection
-    # The warm-up, then the failed attempt and its retry.
+    assert output.resent_after_disconnect
+    # The warm-up, then the failed attempt and its re-sent copy.  The server
+    # read both: a disconnect does not show that the request never arrived,
+    # which is why the client drops idle connections first (KEEPALIVE_TIMEOUT).
     assert len(server.requests) == 3
     assert server.requests[1] == server.requests[2]
-    # The retry did not use the closed connection again.
+    # The re-send did not use the closed connection again.
     assert len(server.connections) == 2
     assert counts == {"created": 2, "reused": 1}
 
@@ -257,6 +265,20 @@ def test_request_on_a_closed_connection_is_sent_again(endpoint: str, failure: st
         assert output.generated_text == "Hello"
 
 
+def test_request_the_server_never_read_is_sent_again():
+    # The case the re-send is for: the server had already closed the connection,
+    # so the request never arrived and only its re-sent copy was read.
+    server = _Server(reused="close_unread", close_delay=CLOSE_DELAY)
+    output, counts = run(server, "completions", warm=True)
+
+    assert output.success, output.error
+    assert output.resent_after_disconnect
+    # The warm-up and the re-sent request; the first attempt was not read.
+    assert len(server.requests) == 2
+    assert server.requests[0] == server.requests[1]
+    assert counts == {"created": 2, "reused": 1}
+
+
 @pytest.mark.parametrize("failure", ["close", "reset"])
 def test_second_failure_is_reported(failure: str):
     server = _Server(first=failure, reused=failure)
@@ -264,7 +286,7 @@ def test_second_failure_is_reported(failure: str):
 
     assert len(server.requests) == 2
     assert not output.success
-    assert output.retried_on_stale_connection
+    assert output.resent_after_disconnect
 
 
 def test_http_error_is_not_sent_again():
@@ -274,7 +296,7 @@ def test_http_error_is_not_sent_again():
     assert len(server.requests) == 1
     assert not output.success
     assert output.status_code == 409
-    assert not output.retried_on_stale_connection
+    assert not output.resent_after_disconnect
 
 
 def test_unreachable_server_is_not_sent_again():
@@ -295,7 +317,7 @@ def test_unreachable_server_is_not_sent_again():
 
     assert not output.success
     assert "ClientConnectorError" in output.error
-    assert not output.retried_on_stale_connection
+    assert not output.resent_after_disconnect
 
 
 def test_server_that_stays_silent_is_not_sent_again():
@@ -307,7 +329,7 @@ def test_server_that_stays_silent_is_not_sent_again():
     assert len(server.requests) == 1
     assert not output.success
     assert "TimeoutError" in output.error
-    assert not output.retried_on_stale_connection
+    assert not output.resent_after_disconnect
 
 
 def test_interrupted_stream_is_not_sent_again():
@@ -318,7 +340,7 @@ def test_interrupted_stream_is_not_sent_again():
     assert len(server.requests) == 1
     assert not output.success
     assert output.ttft > 0
-    assert not output.retried_on_stale_connection
+    assert not output.resent_after_disconnect
 
 
 def test_audio_file_is_sent_again_in_full(tmp_path):
@@ -333,8 +355,8 @@ def test_audio_file_is_sent_again_in_full(tmp_path):
     )
 
     assert output.success, output.error
-    assert output.retried_on_stale_connection
-    # aiohttp closes a file whose upload failed, so the retry uploads a fresh
+    assert output.resent_after_disconnect
+    # aiohttp closes a file whose upload failed, so the re-send uploads a fresh
     # handle: the three bodies have to be identical.
     assert [_file_field(body) for body in server.requests] == [wav, wav, wav]
 
