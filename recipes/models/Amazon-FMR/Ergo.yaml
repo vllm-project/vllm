@@ -476,12 +476,14 @@ presets:
       The image `amazon-fmr-ergo-36a9c105` is the vLLM nightly `44d15cc` with the Ergo ROCm
       model (#71245), the `amd_kernels` Ergo routes (#74450, including
       `VLLM_ROCM_AITER_FA_CP_TOKENS_PER_ITER`), the mono decode kernel (#74493,
-      `--monokernel`) and `amd_kernels` 20261215.1+4e5d7fd (the tag #74450 pins). With the
+      `--monokernel`) and `amd_kernels` `v20261215.01+4e5d7fd` (the tag #74450 pins). With the
       package installed the routes are on by default: attention projection (fused QKV,
       skinny WO), FP8-KV verify and prefill attention, sliding-window verify, the MoE
       experts and router, shared and dense FFN, shared-expert overlap, fused layer
       boundaries and the DSpark draft and verify kernels. A vLLM nightly carries all of this once #74450 and
-      #74493 are merged.
+      #74493 are merged. Pull the pinned digest
+      (`docker pull vllm/vllm-openai-rocm:amazon-fmr-ergo-36a9c105@sha256:2e8a615934d4f7bcdab8f24de7ca0e28c955b56fcc7db1c2ef4e411fc6018895`),
+      not the `amazon-fmr-ergo` tag of the variant's install step.
 
       - **Every point** runs `--monokernel`: a decode or verify step of up to 16 rows runs
         each layer as one fused kernel. The draft runs on Triton attention.
