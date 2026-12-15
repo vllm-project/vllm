@@ -89,7 +89,7 @@ class Inkling2DraftSelfAttention(nn.Module):
         self.q_size = self.num_heads * self.head_dim
         self.kv_size = self.num_kv_heads * self.head_dim
         self.eps = config.rms_norm_eps
-        self.block = config.draft_block_size
+        self.block = config.query_block_size
         self.is_local = is_local
         self.qkv_proj = QKVParallelLinear(
             hidden,
@@ -381,7 +381,7 @@ class Inkling2DSparkDecoder(nn.Module):
     def embed_block(self, input_ids: torch.Tensor) -> torch.Tensor:
         """Normalized target embedding of each block's anchor, then masks."""
         assert self.embed_tokens is not None and self.embed_norm is not None
-        block = self.config.draft_block_size
+        block = self.config.query_block_size
         ids = input_ids.view(-1, block)
         x = self.mask_embed.expand(ids.shape[0], block, -1).clone()
         x[:, 0] = self.embed_norm(self.embed_tokens(ids[:, 0].contiguous()))
@@ -422,9 +422,11 @@ class Inkling2DSparkModel(nn.Module):  # unref: ignore[unused-class]
         config = vllm_config.speculative_config.draft_model_config.hf_config
         assert isinstance(config, Inkling2DSparkConfig)
         num_spec = vllm_config.speculative_config.num_speculative_tokens
-        if num_spec != config.draft_block_size - 1:
+        # Fewer tokens than the checkpoint's block draft from a shorter block:
+        # cheaper to verify where each verified token reads more experts.
+        if not 1 <= num_spec <= config.draft_block_size - 1:
             raise ValueError(
-                "Inkling2 DSpark requires num_speculative_tokens = "
+                "Inkling2 DSpark requires 1 <= num_speculative_tokens <= "
                 f"{config.draft_block_size - 1} (the checkpoint's block size - 1)"
             )
         if vllm_config.model_config.max_model_len > config.max_position_embeddings:
@@ -433,6 +435,8 @@ class Inkling2DSparkModel(nn.Module):  # unref: ignore[unused-class]
                 f"{config.max_position_embeddings} positions; set --max-model-len "
                 "to at most that"
             )
+        # Each request's query block: the anchor and a mask per draft token.
+        config.query_block_size = num_spec + 1
         self.config = config
         self.model = Inkling2DSparkDecoder(
             config, vllm_config.model_config.max_model_len, f"{prefix}model"

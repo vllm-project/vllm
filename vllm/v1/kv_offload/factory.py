@@ -12,6 +12,7 @@ logger = init_logger(__name__)
 
 
 class OffloadingSpecFactory:
+    extra_config_keys = frozenset({"spec_name", "spec_module_path"})
     _registry: dict[str, Callable[[], type[OffloadingSpec]]] = {}
 
     @classmethod

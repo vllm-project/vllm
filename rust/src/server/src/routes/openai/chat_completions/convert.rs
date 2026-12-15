@@ -356,9 +356,6 @@ pub(crate) fn convert_message(message: ChatMessage) -> Result<VllmChatMessage, A
             convert_content(content)?,
             tool_call_id,
         )),
-        ChatMessage::Function { .. } => {
-            bail_invalid_request!("Function messages are not supported.")
-        }
         ChatMessage::Developer {
             content,
             tools,
@@ -859,7 +856,7 @@ mod tests {
         .expect("prepare tool defaults");
 
         assert_eq!(
-            prepared.chat_request.tools(),
+            prepared.chat_request.listed_tools(),
             &[VllmChatTool {
                 name: "lookup".to_string(),
                 description: None,
@@ -895,7 +892,7 @@ mod tests {
 
         let defer_loading = prepared
             .chat_request
-            .tools()
+            .listed_tools()
             .iter()
             .map(|tool| (tool.name.as_str(), tool.defer_loading))
             .collect::<Vec<_>>();
@@ -2061,7 +2058,7 @@ mod tests {
             )
             .unwrap_or_else(|error| panic!("{mode}: {error:?}"));
 
-            let tool_names = prepared.chat_request.tool_context.initial_tools.iter();
+            let tool_names = prepared.chat_request.initial_tools().iter();
             assert_eq!(
                 tool_names.map(|tool| tool.name.as_str()).collect::<Vec<_>>(),
                 ["get_weather", "get_time"]
