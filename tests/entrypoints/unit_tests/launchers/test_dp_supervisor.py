@@ -40,6 +40,8 @@ from vllm.entrypoints.launchers.dp_supervisor import (
     validate_multi_port_external_lb_args,
 )
 from vllm.logger import init_logger
+from vllm.utils import torch_utils
+from vllm.utils.torch_utils import STARTUP_OMP_THREADS_CAP
 
 logger = init_logger(__name__)
 
@@ -237,6 +239,30 @@ def test_validate_multi_port_external_lb_args_rejects_incomplete_numa_bindings(
 
     with pytest.raises(ValueError, match=f"{flag} has 7 entries for 8 local GPUs"):
         validate_multi_port_external_lb_args(args)
+
+
+def test_children_split_node_cpus_for_startup_threads(monkeypatch):
+    """Each child owns one rank, so its startup threads get a share of the node
+    sized for all local workers: DP4 x TP2 on 96 CPUs gives 12. The API
+    servers keep their default OMP_NUM_THREADS for serving."""
+    env_vars = (
+        STARTUP_OMP_THREADS_CAP,
+        "OMP_NUM_THREADS",
+        torch_utils.OMP_NUM_THREADS_SET_BY_VLLM,
+    )
+    for var in env_vars:
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setattr(torch_utils, "available_cpu_count", lambda: 96)
+    child_envs: list[tuple[str | None, ...]] = []
+    monkeypatch.setattr(
+        dp_sup.multiprocessing.get_context("spawn").Process,
+        "start",
+        lambda _self: child_envs.append(tuple(map(os.environ.get, env_vars))),
+    )
+    DPSupervisor(_make_unit_args(tensor_parallel_size=2))._start_children()
+
+    assert child_envs == [("12", None, None)] * 4
+    assert STARTUP_OMP_THREADS_CAP not in os.environ
 
 
 def test_run_vllm_dp_server_uses_python_server_by_default(monkeypatch):
