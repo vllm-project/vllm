@@ -1510,7 +1510,6 @@ class ModelConfig:
             # `override_quantization_method` method) must be checked in order
             # of preference (this is particularly important for GPTQ).
             overrides = [
-                "inkling2",
                 "auto_gptq",
                 "gptq",
                 "gptq_marlin",
@@ -2287,12 +2286,13 @@ class ModelConfig:
         return mrope_num_dims(self.hf_config)
 
     @property
-    def is_multimodal_model(self) -> bool:
-        return self.multimodal_config is not None
+    def hf_config_revision(self) -> str | None:
+        """Revision of the repo the HF config is loaded from."""
+        return self._hf_config_revision or self.revision
 
     @property
-    def is_multimodal_raw_input_only_model(self) -> bool:
-        return self._model_info.supports_multimodal_raw_input_only
+    def is_multimodal_model(self) -> bool:
+        return self.multimodal_config is not None
 
     @property
     def supports_multimodal_inputs(self) -> bool:
@@ -2360,12 +2360,6 @@ class ModelConfig:
         """For a speculative decoding draft model, the config class of the
         speculator it's for, if it declares one (see `SpeculativeDraftModel`)."""
         return self._model_info.speculator_config_class
-
-    @property
-    def may_use_target_embed(self) -> bool:
-        """For a speculative decoding draft model, whether it may reuse the
-        target's input embedding under pipeline parallelism."""
-        return self._model_info.may_use_target_embed
 
     @property
     def supports_replayssm(self) -> bool:
@@ -2921,9 +2915,9 @@ def _get_and_verify_max_len(
             # loading HF config
             rope_type = rp["rope_type"]
 
-            # YaRN variants leave max_position_embeddings already scaled, as
-            # Transformers' _compute_yarn_parameters assumes, so `factor` must
-            # not be applied to it again.
+            # YaRN variants and proportional RoPE leave max_position_embeddings
+            # already scaled, as Transformers assumes, so `factor` must not be
+            # applied to it again.
             if rope_type not in (
                 "su",
                 "longrope",
@@ -2931,6 +2925,7 @@ def _get_and_verify_max_len(
                 "yarn",
                 "deepseek_yarn",
                 "deepseek_llama_scaling",
+                "proportional",
             ):
                 # NOTE: rope_type == "default" does not define factor https://github.com/huggingface/transformers/blob/v4.45.2/src/transformers/modeling_rope_utils.py
                 # NOTE: This assumes all layer types have the same scaling factor.

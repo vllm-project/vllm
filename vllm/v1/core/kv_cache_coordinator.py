@@ -16,6 +16,7 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     FullAttentionManager,
     MambaManager,
     SlidingWindowManager,
+    SparseSlidingWindowManager,
     create_single_type_manager,
 )
 from vllm.v1.kv_cache_interface import (
@@ -164,6 +165,7 @@ class KVCacheCoordinator(ABC):
         apply_admission_cap: bool = False,
         prefill_end: int = 0,
         num_prompt_tokens: int | None = None,
+        reachable_boundaries: Sequence[int] = (),
     ) -> int:
         """Get the number of device blocks needed to be allocated for the request.
 
@@ -189,6 +191,8 @@ class KVCacheCoordinator(ABC):
                 same value the scheduler splits chunks against.
             num_prompt_tokens: Prompt token count of the request, used by Mamba
                 to select reusable prefill checkpoints.
+            reachable_boundaries: Token positions a sparse sliding-window
+                manager's cached prefix can be hit at.
 
         Returns:
             The number of blocks to allocate.
@@ -222,13 +226,6 @@ class KVCacheCoordinator(ABC):
                     retention_interval=self.retention_interval,
                 )
             else:
-                if apply_admission_cap:
-                    reservation = manager.get_num_blocks_to_reserve(
-                        request_id, num_tokens
-                    )
-                    if reservation is not None:
-                        num_blocks_to_allocate += reservation
-                        continue
                 num_blocks_to_allocate += manager.get_num_blocks_to_allocate(
                     request_id,
                     num_tokens,
@@ -238,6 +235,11 @@ class KVCacheCoordinator(ABC):
                     num_tokens_main_model,
                     apply_admission_cap=apply_admission_cap,
                     prefill_end=prefill_end,
+                    **(
+                        {"reachable_boundaries": reachable_boundaries}
+                        if isinstance(manager, SparseSlidingWindowManager)
+                        else {}
+                    ),
                 )
         return num_blocks_to_allocate
 
@@ -300,6 +302,7 @@ class KVCacheCoordinator(ABC):
         num_tokens: int,
         num_tokens_main_model: int,
         num_encoder_tokens: int = 0,
+        reachable_boundaries: Sequence[int] = (),
     ) -> tuple[list[KVCacheBlock], ...]:
         """Allocate new blocks for the request to give it at least `num_tokens`
         token slots.
@@ -313,6 +316,8 @@ class KVCacheCoordinator(ABC):
                 with spec decode, it is num_tokens - num_lookahead_tokens.
             num_encoder_tokens: The number of encoder tokens for allocating
                 blocks for cross-attention.
+            reachable_boundaries: Token positions a sparse sliding-window
+                manager's cached prefix can be hit at.
 
         Returns:
             The new allocated blocks.
@@ -325,6 +330,11 @@ class KVCacheCoordinator(ABC):
                 if isinstance(manager, CrossAttentionManager)
                 else num_tokens,
                 num_tokens_main_model,
+                **(
+                    {"reachable_boundaries": reachable_boundaries}
+                    if isinstance(manager, SparseSlidingWindowManager)
+                    else {}
+                ),
             )
             for manager in self.single_type_managers
         )
@@ -461,10 +471,34 @@ class KVCacheCoordinator(ABC):
         """
         pass
 
+    def has_unmaterialized_hit(
+        self,
+        new_computed_blocks: tuple[Sequence[KVCacheBlock], ...],
+        num_local_computed_tokens: int,
+    ) -> bool:
+        """Whether adopting `new_computed_blocks` would read a block cached in
+        the current step before its contents are materialized on device."""
+        return any(
+            manager.has_unmaterialized_hit(blocks, num_local_computed_tokens)
+            for manager, blocks in zip(self.single_type_managers, new_computed_blocks)
+        )
+
     def new_step_starts(self) -> None:
-        """Notify each manager that a new step is starting."""
+        """Notify each pool and manager that a new step is starting."""
+        self.block_pool.new_step_starts()
         for manager in self.single_type_managers:
             manager.new_step_starts()
+
+    def defers_hit(
+        self, new_computed_blocks: tuple[Sequence[KVCacheBlock], ...]
+    ) -> bool:
+        """Whether any group must wait a step to take this hit."""
+        return any(
+            manager.defers_hit(blocks)
+            for manager, blocks in zip(
+                self.single_type_managers, new_computed_blocks, strict=True
+            )
+        )
 
 
 class KVCacheCoordinatorNoPrefixCache(KVCacheCoordinator):
@@ -797,9 +831,28 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
                 continue
             group_block_size = manager.block_size
             num_blocks = cdiv(hit_length, group_block_size)
+            partial_hash = (
+                block_hashes[hit_length // self.hash_block_size - 1]
+                if hit_length % group_block_size != 0
+                else None
+            )
+            block_pool = manager.block_pool
             for group_id in group.group_ids:
                 if (blks := hit_blocks_by_group[group_id]) is not None:
                     del blks[num_blocks:]
+                    if (
+                        partial_hash is not None
+                        and blks
+                        and block_pool.is_block_unmaterialized(blks[-1])
+                    ):
+                        # Full attention is downward-closed only for
+                        # materialized blocks: an unmaterialized block from
+                        # this step cannot back a pre-forward CoW. Fall back to
+                        # an already-materialized partial block at `hit_length`
+                        # if one is cached.
+                        cached = block_pool.get_cached_block(partial_hash, [group_id])
+                        if cached and not block_pool.is_block_unmaterialized(cached[0]):
+                            blks[-1] = cached[0]
 
         # Uncached shared prefix detection: if any attn. group cached a longer
         # prefix than the reconciled hit, it is an uncached common prefix across

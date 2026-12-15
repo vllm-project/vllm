@@ -54,7 +54,7 @@ from vllm.config.mamba import MambaBackendEnum
 from vllm.config.profiler import ProfilerConfig
 from vllm.config.quantization import QuantizationConfigArgs
 from vllm.config.speculative import _validate_qwen3_omni_dspark
-from vllm.config.utils import get_field, hash_config
+from vllm.config.utils import get_field, hash_config, is_runtime_default
 from vllm.config.vllm import OPTIMIZATION_LEVEL_TO_CONFIG, OptimizationLevel
 from vllm.platforms import CpuArchEnum, current_platform
 from vllm.platforms.interface import DeviceCapability
@@ -270,7 +270,8 @@ def test_triton_replayssm_spec_decode_validates_config(
     ),
     [
         (0, MambaBackendEnum.TRITON, False, 32, 1.0, None),
-        (2, MambaBackendEnum.TRITON, False, 16, 1.0, "speculative decoding"),
+        (3, MambaBackendEnum.TRITON, False, 16, 1.0, None),
+        (8, MambaBackendEnum.TRITON, False, 16, 1.0, "at most 8 tokens"),
         (0, MambaBackendEnum.FLASHINFER, False, 16, 1.0, "--mamba-backend triton"),
         (0, MambaBackendEnum.TRITON, True, 16, 1.0, "stochastic-rounding"),
         (0, MambaBackendEnum.TRITON, False, 64, 1.0, "--replayssm-buffer-len <= 32"),
@@ -279,6 +280,7 @@ def test_triton_replayssm_spec_decode_validates_config(
     ids=[
         "stp",
         "spec",
+        "spec-window",
         "flashinfer",
         "stochastic-rounding",
         "long-buffer",
@@ -1102,7 +1104,9 @@ def test_hisparse_requires_hisparse_connector(
         "get_hisparse_backend_cls",
         lambda: "vllm.v1.hisparse.backend.CUDAHiSparseBackend",
     )
-    with pytest.raises(ValueError, match="requires a KV transfer config"):
+    with pytest.raises(
+        ValueError, match="requires hisparse_config.auto_total_host_mem_gib"
+    ):
         VllmConfig(
             attention_config=AttentionConfig(hisparse_config=HiSparseConfig()),
             cache_config=CacheConfig(kv_offloading_size=kv_offloading_size),
@@ -1170,6 +1174,135 @@ def test_hisparse_connector_implies_attention_config(monkeypatch, kv_transfer_co
         ),
     )
     assert isinstance(config.attention_config.hisparse_config, HiSparseConfig)
+
+
+def _hisparse_vllm_config(monkeypatch, **kwargs) -> VllmConfig:
+    monkeypatch.setattr(
+        current_platform,
+        "get_hisparse_backend_cls",
+        lambda: "vllm.v1.hisparse.backend.CUDAHiSparseBackend",
+    )
+    return VllmConfig(
+        scheduler_config=SchedulerConfig(
+            max_model_len=2048,
+            is_encoder_decoder=False,
+            disable_hybrid_kv_cache_manager=False,
+        ),
+        **kwargs,
+    )
+
+
+@pytest.mark.parametrize(
+    "enable_prefix_caching,connectors",
+    [
+        (True, ["HiSparseConnector", "OffloadingConnector"]),
+        (False, ["HiSparseConnector"]),
+    ],
+)
+def test_hisparse_auto_total_host_mem_gib_builds_connectors(
+    monkeypatch, enable_prefix_caching, connectors
+):
+    config = _hisparse_vllm_config(
+        monkeypatch,
+        attention_config=AttentionConfig(
+            hisparse_config=HiSparseConfig(auto_total_host_mem_gib=64)
+        ),
+        cache_config=CacheConfig(enable_prefix_caching=enable_prefix_caching),
+    )
+
+    built = config.kv_transfer_config.kv_connector_extra_config["connectors"]
+    assert [c["kv_connector"] for c in built] == connectors
+    assert built[0]["kv_connector_extra_config"] == {"host_pool_gib": 64}
+
+
+@pytest.mark.parametrize(
+    "kv_transfer_config",
+    [
+        KVTransferConfig(
+            kv_connector="NixlConnector",
+            kv_role="kv_consumer",
+            kv_connector_extra_config={"backends": ["UCX"]},
+        ),
+        KVTransferConfig(
+            kv_connector="MultiConnector",
+            kv_role="kv_consumer",
+            kv_connector_extra_config={
+                "connectors": [
+                    {
+                        "kv_connector": "NixlConnector",
+                        "kv_role": "kv_consumer",
+                        "kv_connector_extra_config": {"backends": ["UCX"]},
+                    }
+                ]
+            },
+        ),
+    ],
+    ids=["single", "multi-connector"],
+)
+def test_hisparse_auto_total_host_mem_gib_composes_with_pd_connector(
+    monkeypatch, kv_transfer_config
+):
+    config = _hisparse_vllm_config(
+        monkeypatch,
+        attention_config=AttentionConfig(
+            hisparse_config=HiSparseConfig(auto_total_host_mem_gib=64)
+        ),
+        kv_transfer_config=kv_transfer_config,
+    )
+
+    kv_transfer_config = config.kv_transfer_config
+    built = kv_transfer_config.kv_connector_extra_config["connectors"]
+    assert kv_transfer_config.kv_connector == "MultiConnector"
+    assert kv_transfer_config.kv_connector_module_path is None
+    assert kv_transfer_config.kv_role == "kv_consumer"
+    assert [c["kv_connector"] for c in built] == [
+        "NixlConnector",
+        "HiSparseConnector",
+        "OffloadingConnector",
+    ]
+    assert built[0]["kv_role"] == "kv_consumer"
+    assert built[0]["kv_connector_extra_config"] == {"backends": ["UCX"]}
+
+
+@pytest.mark.parametrize(
+    "kv_connector,extra_config",
+    [
+        ("HiSparseConnector", {"host_pool_gib": 128}),
+        ("OffloadingConnector", {"cpu_bytes_to_use": 1 << 30}),
+    ],
+)
+def test_hisparse_auto_total_host_mem_gib_rejects_configured_hisparse_or_offload(
+    monkeypatch, kv_connector, extra_config
+):
+    with pytest.raises(ValueError, match="adds HiSparse's connectors itself"):
+        _hisparse_vllm_config(
+            monkeypatch,
+            attention_config=AttentionConfig(
+                hisparse_config=HiSparseConfig(auto_total_host_mem_gib=64)
+            ),
+            kv_transfer_config=KVTransferConfig(
+                kv_connector=kv_connector,
+                kv_role="kv_both",
+                kv_connector_extra_config=extra_config,
+            ),
+        )
+
+
+def test_hisparse_explicit_config_without_indexer_offload_warns(
+    monkeypatch, caplog_vllm
+):
+    kv_transfer_config = KVTransferConfig(
+        kv_connector="HiSparseConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={"host_pool_gib": 128},
+    )
+    with caplog_vllm.at_level(logging.WARNING, logger="vllm"):
+        config = _hisparse_vllm_config(
+            monkeypatch, kv_transfer_config=kv_transfer_config
+        )
+
+    assert config.kv_transfer_config.kv_connector == "HiSparseConnector"
+    assert "nothing offloads its indexer cache" in caplog_vllm.text
 
 
 def test_hisparse_connector_preserves_explicit_attention_config(monkeypatch):
@@ -1304,12 +1437,17 @@ def test_dsa_models_default_to_breakable_cudagraph(
         ("DeepseekV32MTPModel", True, True),
         ("GlmMoeDsaForCausalLM", False, True),
         ("GlmMoeDsaForCausalLM", True, True),
+        ("Glm5NextForCausalLM", False, True),
+        ("Glm5NextForConditionalGeneration", False, True),
+        ("Glm5NextMTPModel", False, True),
         ("Qwen4ExpForCausalLM", False, True),
-        ("Qwen4ExpForCausalLM", True, False),
+        ("Qwen4ExpForCausalLM", True, True),
         ("Qwen4ExpForConditionalGeneration", False, True),
-        ("Qwen4ExpForConditionalGeneration", True, False),
+        ("Qwen4ExpForConditionalGeneration", True, True),
+        ("Qwen4MoeForConditionalGeneration", False, True),
+        ("Qwen4MoeForConditionalGeneration", True, True),
         ("Qwen4ExpMTP", False, True),
-        ("Qwen4ExpMTP", True, False),
+        ("Qwen4ExpMTP", True, True),
         ("Qwen3_5ForConditionalGeneration", True, True),
     ],
 )
@@ -1356,6 +1494,7 @@ def test_breakable_cudagraph_platform_default(
         ("qcfg-targets", 2048, (16, 8), 6144, 1, False),
         ("qcfg-moe", 2048, (16, 8), 6144, 1, True),
         ("untuned", 4096, (32, 32), 11008, 1, False),
+        ("hopper-untuned", 4096, (32, 32), 11008, 1, True),
         ("tp4-tuned", 4096, (8, 2), 12288, 4, True),
         ("list-intermediate", 2048, (16, 8), [2048, 4096], 1, False),
         ("no-table", 2048, None, 6144, 1, False),
@@ -1375,11 +1514,12 @@ def test_batch_invariant_breakable_cudagraph(
     monkeypatch.setattr(current_platform, "is_rocm", lambda: False)
     table = None if case == "no-table" else {(12288, 2048): None, (6144, 4096): None}
     monkeypatch.setattr(current_platform, "get_device_capability", lambda: None)
-    monkeypatch.setattr(bi_configs, "_get_tuned_matmul_arch_family", lambda cap: "test")
+    family = "hopper" if case == "hopper-untuned" else "test"
+    monkeypatch.setattr(bi_configs, "_get_tuned_matmul_arch_family", lambda cap: family)
     monkeypatch.setattr(
         bi_configs,
         "_BATCH_INVARIANT_MATMUL_TUNED_CONFIGS",
-        {"test": table} if table else {},
+        {family: table} if table else {},
     )
     default_breakable_cudagraph_architectures.cache_clear()
     config = object.__new__(VllmConfig)
@@ -1448,7 +1588,7 @@ def test_breakable_cudagraph_resolution_is_per_config(monkeypatch):
         qwen25_vl = _breakable_resolution_stub("Qwen2_5_VLForConditionalGeneration")
         assert VllmConfig._maybe_enable_breakable_cudagraph(qwen25_vl) is False
         assert qwen25_vl.compilation_config.use_breakable_cudagraph is False
-        assert qwen25_vl.compilation_config.mode is None
+        assert is_runtime_default(qwen25_vl.compilation_config.mode)
     finally:
         default_breakable_cudagraph_architectures.cache_clear()
 
@@ -4429,17 +4569,18 @@ def test_get_and_verify_max_len_without_length_key(max_model_len, expected_max_l
         # sarvam-105b: declares factor 40 but only serves 131072 of it
         ("deepseek_yarn", 40.0, 32768),
         ("deepseek_llama_scaling", 40.0, 32768),
-        # Non-YaRN scaling still multiplies
+        # Gemma 4 conversions with `factor` declare the extended window
+        ("proportional", 8.0, 32768),
+        # Other scaling still multiplies
         ("linear", 4.0, 131072),
     ],
 )
-def test_get_and_verify_max_len_yarn_is_already_scaled(
-    rope_type, factor, expected_max_len
-):
-    """YaRN variants must not re-apply `factor` to max_position_embeddings.
+def test_get_and_verify_max_len_already_scaled(rope_type, factor, expected_max_len):
+    """YaRN variants and proportional RoPE must not re-apply `factor` to
+    max_position_embeddings.
 
     Transformers treats max_position_embeddings as the final context length
-    for every YaRN variant, so scaling it again overstates the limit and lets
+    for these types, so scaling it again overstates the limit and lets
     requests past the end of the cos/sin cache.
     """
     from transformers import PreTrainedConfig
@@ -4902,8 +5043,8 @@ def test_enable_custom_op_by_default_is_idempotent(
     assert config.custom_ops == expected
 
 
-def test_vllm_config_defaults_are_none():
-    """Verify that optimization-level defaults are None when not set by user."""
+def test_vllm_config_defaults_are_unset():
+    """Verify that optimization-level defaults are unset when not set by user."""
     # Test all optimization levels to ensure defaults work correctly
     for opt_level in OptimizationLevel:
         config = object.__new__(VllmConfig)
@@ -4917,14 +5058,16 @@ def test_vllm_config_defaults_are_none():
         compilation_defaults = default_config["compilation_config"]
         assert isinstance(compilation_defaults, dict)
 
-        # Verify that all pass_config values are None before defaults are applied
+        # Verify that all pass_config values are unset before defaults are applied
         for pass_k in compilation_defaults["pass_config"]:
-            assert getattr(config.compilation_config.pass_config, pass_k) is None
+            assert is_runtime_default(
+                getattr(config.compilation_config.pass_config, pass_k)
+            )
 
-        # Verify that other config values are None before defaults are applied
+        # Verify that other config values are unset before defaults are applied
         for k in compilation_defaults:
             if k != "pass_config":
-                assert getattr(config.compilation_config, k) is None
+                assert is_runtime_default(getattr(config.compilation_config, k))
 
 
 def test_validate_mamba_align_subblock_prefill():
@@ -5799,17 +5942,40 @@ def test_dual_key_gumbel_alpha_warning_is_not_emitted(
     assert "is not used" not in caplog_vllm.text
 
 
-def test_dual_key_gumbel_requires_probabilistic_drafting():
+@pytest.mark.parametrize("algorithm", ["gumbel", "dual_key_gumbel"])
+def test_watermarking_allows_greedy_drafting(caplog_vllm, disable_log_dedup, algorithm):
     config = _watermarked_vllm_config()
-    config.watermark_config = WatermarkConfig(algorithm="dual_key_gumbel", key=42)
+    config.watermark_config = WatermarkConfig(algorithm=algorithm, key=42)
     config.speculative_config = fake_speculative_config(
         method="mtp",
         draft_sample_method="greedy",
         rejection_sample_method="standard",
     )
 
-    with pytest.raises(ValueError, match="draft_sample_method='probabilistic'"):
+    with caplog_vllm.at_level(logging.WARNING):
         config._check_supports_watermarking()
+
+    assert "Target-only watermarking" not in caplog_vllm.text
+
+
+def test_dual_key_gumbel_alpha_applies_with_greedy_drafts(
+    caplog_vllm, disable_log_dedup
+):
+    config = _watermarked_vllm_config()
+    config.watermark_config = WatermarkConfig(
+        algorithm="dual_key_gumbel", key=42, alpha=0.25
+    )
+    config.speculative_config = fake_speculative_config(
+        method="mtp",
+        draft_sample_method="greedy",
+        rejection_sample_method="standard",
+        parallel_drafting=False,
+    )
+
+    with caplog_vllm.at_level(logging.WARNING):
+        config._check_supports_watermarking()
+
+    assert "is not used" not in caplog_vllm.text
 
 
 @pytest.mark.parametrize("method", ["eagle", "eagle3", "mtp", "dspark", "dflash"])
@@ -5904,7 +6070,7 @@ def test_unwatermarked_beam_does_not_bypass_engine_incompatibilities():
         num_speculative_tokens=1,
     )
 
-    with pytest.raises(ValueError, match="Speculative decoding with watermarking"):
+    with pytest.raises(ValueError, match="Watermarking supports only"):
         config._check_supports_watermarking(
             BeamSearchParams(beam_width=2, max_tokens=1, watermarking=False)
         )
@@ -6388,6 +6554,86 @@ def test_hybrid_layer_counts_sparse_attention_as_attention(
             )
             == len(layer_types) - expected_attention
         )
+
+
+@pytest.mark.parametrize("ssm_dtype", ["fp8", "int8"])
+def test_mamba_ssm_cache_dtype_rejected_by_flashinfer_prefill(monkeypatch, ssm_dtype):
+    """FlashInfer prefill writes the SSM state itself, without the scales, so
+    8-bit state fails config validation even with FlashInfer ReplaySSM decode."""
+    from vllm.config.mamba import MambaConfig
+    from vllm.platforms import current_platform
+
+    # FlashInfer prefill is gated to the SM100 family.
+    monkeypatch.setattr(
+        current_platform,
+        "is_device_capability_family",
+        lambda family, *args, **kwargs: family == 100,
+    )
+    with pytest.raises(ValueError, match="flashinfer Mamba prefill backend"):
+        VllmConfig(
+            cache_config=CacheConfig(
+                use_replayssm=True, mamba_ssm_cache_dtype=ssm_dtype
+            ),
+            mamba_config=MambaConfig(
+                backend=MambaBackendEnum.FLASHINFER,
+                prefill_backend=MambaBackendEnum.FLASHINFER,
+            ),
+            device_config=DeviceConfig(device="cpu"),
+        )
+
+
+@pytest.mark.parametrize("ssm_dtype", ["fp8", "int8"])
+def test_mamba_ssm_cache_dtype_allows_stochastic_rounding(monkeypatch, ssm_dtype):
+    from vllm.config.mamba import MambaConfig
+    from vllm.platforms import current_platform
+
+    # The SR platform gate is unrelated; this checks the SSM dtype rule only.
+    monkeypatch.setattr(current_platform, "is_rocm", lambda: False)
+    monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
+    config = VllmConfig(
+        cache_config=CacheConfig(use_replayssm=True, mamba_ssm_cache_dtype=ssm_dtype),
+        mamba_config=MambaConfig(
+            backend=MambaBackendEnum.FLASHINFER, enable_stochastic_rounding=True
+        ),
+        device_config=DeviceConfig(device="cpu"),
+    )
+    assert config.mamba_config.enable_stochastic_rounding
+
+
+def test_mamba_ssm_cache_dtype_requires_automatic_ssu_algorithm():
+    from vllm.config.mamba import MambaConfig
+
+    with pytest.raises(ValueError, match="requires the automatic SSU algorithm"):
+        VllmConfig(
+            cache_config=CacheConfig(use_replayssm=True, mamba_ssm_cache_dtype="int8"),
+            mamba_config=MambaConfig(
+                backend=MambaBackendEnum.FLASHINFER, ssu_algorithm="simple"
+            ),
+            device_config=DeviceConfig(device="cpu"),
+        )
+
+
+@pytest.mark.parametrize("ssm_dtype", ["fp8", "int8"])
+def test_mamba_8bit_ssm_state_rejected_by_non_mamba2_layers(ssm_dtype):
+    from vllm.model_executor.layers.mamba.mamba_utils import MambaStateDtypeCalculator
+
+    with pytest.raises(ValueError, match="only for Mamba2"):
+        MambaStateDtypeCalculator.gated_delta_net_state_dtype(
+            torch.bfloat16, "auto", ssm_dtype
+        )
+
+
+@pytest.mark.parametrize("ssm_dtype", ["fp8", "int8"])
+def test_nemotron_h_preserves_explicit_8bit_ssm_cache_dtype(ssm_dtype):
+    from transformers import PreTrainedConfig
+
+    from vllm.model_executor.models.config import NemotronHForCausalLMConfig
+
+    cache = CacheConfig(use_replayssm=True, mamba_ssm_cache_dtype=ssm_dtype)
+    NemotronHForCausalLMConfig.update_mamba_ssm_cache_dtype(
+        cache_config=cache, hf_config=PreTrainedConfig(mamba_ssm_cache_dtype="float32")
+    )
+    assert cache.mamba_ssm_cache_dtype == ssm_dtype
 
 
 def test_layer_range_with_prefill_context_parallel(monkeypatch):

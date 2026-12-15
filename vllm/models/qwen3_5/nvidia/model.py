@@ -72,6 +72,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kFp8Dynamic128Sym,
     kFp8DynamicTokenSym,
     kFp8StaticTensorSym,
+    kInt8DynamicTokenSym,
     kNvfp4Dynamic,
 )
 from vllm.model_executor.layers.vocab_parallel_embedding import (
@@ -121,7 +122,6 @@ from vllm.model_executor.models.utils import (
     make_layers,
     maybe_prefix,
     sequence_parallel_chunk,
-    spec_decode_needs_target_embed,
 )
 from vllm.model_executor.utils import set_weight_attrs
 from vllm.multimodal import MULTIMODAL_REGISTRY
@@ -147,7 +147,7 @@ def _norm_quant_key(linear: nn.Module) -> QuantKey | None:
     them (requires_unquantized_input).
     """
     key = get_input_quant_key(linear)
-    if key in (kFp8StaticTensorSym, kFp8DynamicTokenSym):
+    if key in (kFp8StaticTensorSym, kFp8DynamicTokenSym, kInt8DynamicTokenSym):
         return key
     # Block-FP8 checkpoints: the norm writes one scale per 128 columns.
     if key == kFp8Dynamic128Sym and linear.input_size_per_partition % 128 == 0:
@@ -258,7 +258,7 @@ class Qwen3_5RMSNorm(nn.Module):
             return None, *self(x, residual)
 
         assert linear is not None
-        if key in (kFp8DynamicTokenSym, kFp8Dynamic128Sym):
+        if key in (kFp8DynamicTokenSym, kFp8Dynamic128Sym, kInt8DynamicTokenSym):
             scale = None
         elif key == kNvfp4Dynamic:
             scale = linear.input_global_scale_inv
@@ -513,10 +513,8 @@ class Qwen3_5Model(nn.Module, EagleModelMixin):
 
         self.vocab_size = config.vocab_size
 
-        if (
-            get_pp_group().is_first_rank
-            or (config.tie_word_embeddings and get_pp_group().is_last_rank)
-            or spec_decode_needs_target_embed(vllm_config)
+        if get_pp_group().is_first_rank or (
+            config.tie_word_embeddings and get_pp_group().is_last_rank
         ):
             self.embed_tokens = VocabParallelEmbedding(
                 self.vocab_size,
