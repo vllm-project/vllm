@@ -7054,6 +7054,7 @@ def test_mixed_per_layer_kv_cache_dtypes_generate(
         max_model_len=4096,
         max_num_seqs=4,
         max_num_batched_tokens=256,
+        block_size=64,
         enable_chunked_prefill=True,
         enforce_eager=True,
         gpu_memory_utilization=0.25,
