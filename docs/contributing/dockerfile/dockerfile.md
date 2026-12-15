@@ -34,10 +34,6 @@ The `vllm-runtime-base` stage explicitly installs the current Ubuntu
 certificate removals when the image is rebuilt. This complements the Python
 `certifi` bundle used by other HTTP clients.
 
-The `extensions-build` stage can also produce an optional source-built Triton
-wheel. `vllm-openai-base` installs that wheel after its other Python
-dependencies so dependency resolution cannot restore an older Triton version.
-
 When `INSTALL_KV_CONNECTORS=true`, `vllm-openai-base` also installs a minimal
 AWS EFA userspace (libfabric, aws-ofi-nccl and hwloc), which NIXL's LIBFABRIC
 backend and Mooncake's EFA transport load at runtime. Kernel modules and host
@@ -57,6 +53,9 @@ EFA, set it per connector:
 `docker/Dockerfile.efa` builds the `-efa` images on top of such a
 `vllm-openai` image. It replaces DeepEP with the amazon-contributing fork for
 NCCL GIN over EFA and sets `NCCL_NET_PLUGIN=ofi` and `NCCL_TUNER_PLUGIN=ofi`.
+The DeepEP rebuild includes SM107 when the base image's CUDA compiler supports
+`sm_107a`. Set the `DEEPEP_CUDA_ARCH_LIST` build argument to override the
+default list.
 
 ```bash
 docker build -f docker/Dockerfile.efa \

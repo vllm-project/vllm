@@ -22,8 +22,9 @@ from tests.quantization.utils import (
     quant_config_args,
 )
 from tests.single_rank_group import SingleRankGroup, override_parallel_groups
+from tests.utils import multi_gpu_test
 from vllm import _custom_ops as ops
-from vllm._aiter_ops import rocm_aiter_ops
+from vllm._aiter_ops import IS_AITER_FOUND, rocm_aiter_ops
 from vllm._custom_ops import scaled_fp4_quant
 from vllm.config.cache import CacheConfig
 from vllm.config.kernel import KernelConfig
@@ -39,6 +40,9 @@ from vllm.config.vllm import VllmConfig
 from vllm.forward_context import set_forward_context
 from vllm.model_executor.kernels import linear as linear_kernels
 from vllm.model_executor.kernels.linear import LinearKernelOracle
+from vllm.model_executor.kernels.linear.fp8 import (
+    MarlinFp8LinearKernel,
+)
 from vllm.model_executor.kernels.linear.mxfp8.emulation import (
     EmulationMxfp8LinearKernel,
 )
@@ -50,13 +54,17 @@ from vllm.model_executor.kernels.linear.requantization_source import (
     FakeFp8LinearKernel,
     FakeMxFp8LinearKernel,
 )
-from vllm.model_executor.kernels.linear.scaled_mm import (
-    MarlinFP8ScaledMMLinearKernel,
-)
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.fused_moe import FusedMoEFactory, RoutedExperts
+from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+from vllm.model_executor.layers.fused_moe.oracle import int_wna16
 from vllm.model_executor.layers.fused_moe.oracle import nvfp4 as nvfp4_oracle
 from vllm.model_executor.layers.fused_moe.oracle.base import RequantizationSourceExperts
+from vllm.model_executor.layers.fused_moe.oracle.fp8 import Fp8MoeBackend
+from vllm.model_executor.layers.fused_moe.oracle.int_wna16 import (
+    WNA16MoEBackend,
+    WNA16WeightFormat,
+)
 from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
     Mxfp4MoeBackend,
     _backend_activation_key,
@@ -89,6 +97,7 @@ from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tenso
 from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w4a4_nvfp4 import (  # noqa: E501
     CompressedTensorsW4A4Nvfp4MoEMethod,
 )
+from vllm.model_executor.layers.quantization.fp8 import Fp8Config, Fp8MoEMethod
 from vllm.model_executor.layers.quantization.modelopt import (
     ModelOptFp8Config,
     ModelOptLinearMethod,
@@ -110,6 +119,10 @@ from vllm.model_executor.layers.quantization.online.fp8 import (
     _fp8_quant_per_channel,
     _fp8_scale,
     _is_tp_sharded,
+)
+from vllm.model_executor.layers.quantization.online.int4 import (
+    Int4PerGroup32OnlineMoEMethod,
+    quantize_int4_per_group_sym,
 )
 from vllm.model_executor.layers.quantization.online.int8 import Int8OnlineMoEMethod
 from vllm.model_executor.layers.quantization.online.mxfp4 import (
@@ -140,6 +153,9 @@ from vllm.model_executor.layers.quantization.quark.quark_moe import (
 from vllm.model_executor.layers.quantization.utils import quant_utils
 from vllm.model_executor.layers.quantization.utils.marlin_utils_fp4 import (
     is_fp4_marlin_supported,
+)
+from vllm.model_executor.layers.quantization.utils.mxfp4_utils import (
+    dequantize_mxfp4_e8m0,
 )
 from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
     MXFP8_SCALE_DTYPE,
@@ -179,10 +195,14 @@ from vllm.model_executor.model_loader import weight_utils
 from vllm.model_executor.model_loader.base_loader import log_online_quantization
 from vllm.model_executor.model_loader.dummy_loader import DummyModelLoader
 from vllm.model_executor.model_loader.reload.layerwise import (
+    _get_original_loader,
+    finalize_layerwise_processing,
     finalize_layerwise_reload,
+    get_layerwise_info,
     initialize_layerwise_reload,
     record_metadata_for_reloading,
 )
+from vllm.model_executor.model_loader.reload.meta import materialize_meta_tensor
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.granitemoe import (
     GraniteMoeModel,
@@ -206,6 +226,8 @@ else:
 
 
 DEVICE = current_platform.device_type
+
+
 GRANITE_MODEL_NAME = "ibm-granite/granite-3.0-1b-a400m-base"
 PARTIALLY_PREQUANTIZED_MODEL_NAME = (
     "nm-testing/tinysmokeqwen3moe-W4A16-first-only-CTstable"
@@ -264,32 +286,63 @@ def test_online_linear_methods_resolve_activation_quant_key(
     assert resolved is not None and resolved[3].activation == activation_quant_key
 
 
+@pytest.mark.parametrize("targets", [False, True])
 @pytest.mark.parametrize(
-    ("layer_kind", "layer_cls", "weight_key", "raises"),
+    "spec",
     [
-        ("linear", _TestLinear, kFp8StaticTensorSym, True),
-        ("linear", _TestLinear, kFp8Static128BlockSym, True),
-        ("linear", _TestLinear, kMxfp8Static, True),
-        ("linear", _TestLinear, kMxfp4Static, False),
-        ("linear", _TestLinear, kNvfp4Static, True),
-        ("moe", _TestRoutedExperts, kFp8StaticTensorSym, True),
-        ("moe", _TestRoutedExperts, kFp8Static128BlockSym, True),
-        ("moe", _TestRoutedExperts, kFp8StaticChannelSym, True),
-        ("moe", _TestRoutedExperts, kMxfp8Static, True),
-        ("moe", _TestRoutedExperts, kMxfp4Static, False),
+        QuantSpec(weight=kMxfp4Static),
+        QuantSpec(activation=None),
+        QuantSpec(activation=kMxfp4Dynamic),
+        QuantSpec(activation=kMxfp8Dynamic),
     ],
 )
-@pytest.mark.parametrize("activation_quant_key", [None, kFp8DynamicTensorSym])
+def test_activation_override_config_distinguishes_omitted_and_bf16(targets, spec):
+    """Layer matching must preserve explicit BF16 without an active context."""
+    prefix = "model.layers.0.mlp.experts"
+    args = (
+        QuantizationConfigArgs(targets={prefix: spec})
+        if targets
+        else QuantizationConfigArgs(moe=spec)
+    )
+    config = OnlineQuantizationConfig(args)
+    override = config.get_activation_override(RoutedExperts, prefix)
+    if "activation" in spec.fields_set:
+        assert override is not None and override.activation == spec.activation
+    else:
+        assert override is None
+    other = config.get_activation_override(RoutedExperts, "model.layers.1.mlp.experts")
+    assert other == (None if targets else override)
+
+
+@pytest.mark.parametrize(
+    ("layer_kind", "layer_cls", "weight_key", "accepted", "error"),
+    [
+        ("linear", _TestLinear, kFp8StaticTensorSym, (), "activation override"),
+        ("linear", _TestLinear, kFp8Static128BlockSym, (), "activation override"),
+        ("linear", _TestLinear, kMxfp8Static, (), "activation override"),
+        ("linear", _TestLinear, kMxfp4Static, None, None),
+        ("linear", _TestLinear, kNvfp4Static, (), "activation override"),
+        ("moe", _TestRoutedExperts, kFp8StaticTensorSym, (), "activation override"),
+        ("moe", _TestRoutedExperts, kFp8Static128BlockSym, (), "activation override"),
+        ("moe", _TestRoutedExperts, kFp8StaticChannelSym, (), "activation override"),
+        ("moe", _TestRoutedExperts, kMxfp8Static, (kMxfp8Dynamic,), "supports only"),
+        ("moe", _TestRoutedExperts, kMxfp4Static, None, None),
+    ],
+)
+@pytest.mark.parametrize(
+    "activation_quant_key", [None, kFp8DynamicTensorSym, kMxfp8Dynamic]
+)
 def test_online_activation_override(
-    layer_kind, layer_cls, weight_key, activation_quant_key, raises
+    layer_kind, layer_cls, weight_key, accepted, error, activation_quant_key
 ) -> None:
-    """Only MXFP4 online methods honor an activation override, `null` included."""
+    """MXFP4 online methods honor any activation override, `null` included;
+    the MXFP8 MoE method honors only MXFP8 activations; others reject one."""
     args = QuantizationConfigArgs(
         **{layer_kind: QuantSpec(weight=weight_key, activation=activation_quant_key)}
     )
     config = OnlineQuantizationConfig(args)
-    if raises:
-        with pytest.raises(NotImplementedError, match="activation override"):
+    if accepted is not None and activation_quant_key not in accepted:
+        with pytest.raises(NotImplementedError, match=error):
             config.resolve_quant_method_cls(layer_cls, layer_kind)
         return
 
@@ -423,17 +476,25 @@ def test_online_hadamard_target_wraps_resolved_method(default_vllm_config) -> No
 
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="Humming requires CUDA.")
 @pytest.mark.parametrize(
-    "scheme", ["fp8_per_block", "fp8_per_channel", "mxfp8", "mxfp4"]
+    "scheme,use_targets",
+    [
+        ("fp8_per_block", False),
+        ("fp8_per_channel", False),
+        ("mxfp8", False),
+        ("mxfp4", False),
+        ("mxfp4", True),
+    ],
 )
 @pytest.mark.parametrize("requantize", [False, True])
 @pytest.mark.skip_global_cleanup
 @override_parallel_groups(SingleRankGroup())
 def test_online_moe_stages_quantized_weights_for_humming(
-    scheme, requantize, tmp_path, workspace_init
+    scheme, use_targets, requantize, tmp_path, workspace_init, monkeypatch
 ) -> None:
     """Real online conversion and reload must match a fresh Humming layer."""
     from vllm.config import set_current_vllm_config
 
+    monkeypatch.delenv("VLLM_HUMMING_INPUT_QUANT_CONFIG", raising=False)
     _write_minimal_llama_config(tmp_path)
     config = VllmConfig(
         model_config=ModelConfig(
@@ -441,7 +502,17 @@ def test_online_moe_stages_quantized_weights_for_humming(
         ),
         kernel_config=KernelConfig(moe_backend="humming"),
     )
-    online_config = OnlineQuantizationConfig(QuantizationConfigArgs(moe=scheme))
+    args = (
+        QuantizationConfigArgs(
+            targets={
+                "humming.*": QuantSpec(weight=scheme, activation=scheme),
+                "humming_default.*": QuantSpec(weight=scheme),
+            }
+        )
+        if use_targets
+        else QuantizationConfigArgs(moe=scheme)
+    )
+    online_config = OnlineQuantizationConfig(args)
     quant_config = online_config
     if requantize:
         quant_config = ModelOptNvFp4Config(is_checkpoint_nvfp4_serialized=True)
@@ -458,7 +529,7 @@ def test_online_moe_stages_quantized_weights_for_humming(
             prefix=prefix,
         )
 
-    def load(runner, factor):
+    def load(runner, factor, expected_activation="float4e2m1"):
         layer = runner.routed_experts
         for name, parameter in list(layer.named_parameters()):
             if "scale" in name:
@@ -491,9 +562,22 @@ def test_online_moe_stages_quantized_weights_for_humming(
                     )
         runner._quant_method.process_weights_after_loading(layer)
         finalize_layerwise_reload(runner, config.model_config)
+        if use_targets:
+            assert runner._quant_method.moe_quant_config.quant_dtype == (
+                expected_activation
+            )
 
     with set_current_vllm_config(config), torch.device(DEVICE):
+        if use_targets and not current_platform.has_device_capability(100):
+            with pytest.raises(ValueError, match="moe_backend='humming'.*activation="):
+                create("humming.loaded")
+            return
+
         runner = create("humming.loaded")
+        if use_targets:
+            control = create("humming_default.control")
+            record_metadata_for_reloading(control)
+            load(control, 1.0, expected_activation=None)
         record_metadata_for_reloading(runner)
         load(runner, 1.0)
         parameters = dict(runner.named_parameters())
@@ -516,6 +600,134 @@ def test_online_moe_stages_quantized_weights_for_humming(
         assert any(
             not torch.equal(tensor.view(torch.uint8), first[name].view(torch.uint8))
             for name, tensor in runner.named_parameters()
+        )
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda()
+    or not current_platform.is_device_capability_family(100),
+    reason="Requires SM100 Humming MXFP4",
+)
+@pytest.mark.skip_global_cleanup
+@override_parallel_groups(SingleRankGroup())
+def test_quark_mxfp4_humming_activation_override_is_layer_local(
+    tmp_path, workspace_init, monkeypatch
+):
+    """A checkpoint activation override survives construction on one MoE layer."""
+    from vllm.config import set_current_vllm_config
+    from vllm.model_executor.layers.quantization.quark.quark import QuarkConfig
+    from vllm.model_executor.layers.quantization.quark.quark_moe import (
+        QuarkOCP_MX_MoEMethod,
+    )
+
+    monkeypatch.delenv("VLLM_HUMMING_INPUT_QUANT_CONFIG", raising=False)
+    _write_minimal_llama_config(tmp_path)
+    config = VllmConfig(
+        model_config=ModelConfig(
+            model=str(tmp_path), dtype="bfloat16", skip_tokenizer_init=True
+        ),
+        kernel_config=KernelConfig(moe_backend="humming"),
+    )
+    quant_config = QuarkConfig(
+        {
+            "global_quant_config": {
+                "weight": {
+                    "dtype": "fp4",
+                    "qscheme": "per_group",
+                    "group_size": 32,
+                    "scale_format": "e8m0",
+                    "is_dynamic": False,
+                },
+                "input_tensors": None,
+            },
+            "layer_type_quant_config": {},
+            "layer_quant_config": {},
+            "exclude": [],
+        }
+    )
+    quant_config.online_quantization_config = OnlineQuantizationConfig(
+        QuantizationConfigArgs(
+            targets={"humming.explicit": QuantSpec(activation="mxfp4")}
+        )
+    )
+    expected = {"humming.explicit": "float4e2m1", "humming.default": None}
+    with set_current_vllm_config(config), torch.device(DEVICE):
+        layers = {
+            prefix: FusedMoEFactory(
+                num_experts=2,
+                top_k=1,
+                hidden_size=256,
+                intermediate_size=256,
+                params_dtype=torch.bfloat16,
+                quant_config=quant_config,
+                prefix=prefix,
+            ).routed_experts
+            for prefix in expected
+        }
+        for prefix, layer in layers.items():
+            method = layer.quant_method
+            assert isinstance(method, QuarkOCP_MX_MoEMethod)
+            assert method.mxfp4_backend is Mxfp4MoeBackend.HUMMING
+            for name, parameter in layer.named_parameters():
+                parameter.data.fill_(124 if name.endswith("_scale") else 0x22)
+            method.process_weights_after_loading(layer)
+            assert method.moe_quant_config is not None
+            assert method.moe_quant_config.quant_dtype == expected[prefix]
+
+
+@pytest.mark.parametrize("strict", [False, True], ids=["default", "strict"])
+@pytest.mark.skip_global_cleanup
+@override_parallel_groups(SingleRankGroup())
+def test_online_mxfp4_b12x_distinguishes_omitted_and_bf16(
+    tmp_path, monkeypatch, strict
+):
+    """Online targets preserve whether the activation was explicitly supplied."""
+    from vllm.config import set_current_vllm_config
+    from vllm.model_executor.layers.fused_moe.b12x import B12xExperts
+
+    if not B12xExperts._supports_current_device():
+        pytest.skip("Requires b12x MoE on SM12x")
+    monkeypatch.setenv("VLLM_STRICT_QUANT_SCHEME", str(int(strict)))
+    monkeypatch.setenv("VLLM_B12X_MOE_FP4_FORCE_A16", "0")
+    _write_minimal_llama_config(tmp_path)
+    config = VllmConfig(
+        model_config=ModelConfig(
+            model=str(tmp_path), dtype="bfloat16", skip_tokenizer_init=True
+        ),
+        kernel_config=KernelConfig(moe_backend="b12x"),
+    )
+    quant_config = OnlineQuantizationConfig(
+        QuantizationConfigArgs(
+            targets={
+                "b12x.default": QuantSpec(weight="mxfp4"),
+                "b12x.bf16": QuantSpec(weight="mxfp4", activation=None),
+            }
+        )
+    )
+
+    def make_layer(prefix):
+        return FusedMoEFactory(
+            num_experts=2,
+            top_k=1,
+            hidden_size=256,
+            intermediate_size=256,
+            params_dtype=torch.bfloat16,
+            quant_config=quant_config,
+            prefix=prefix,
+        )
+
+    with set_current_vllm_config(config), torch.device(DEVICE):
+        if strict:
+            with pytest.raises(ValueError, match="moe_backend='b12x'.*activation="):
+                make_layer("b12x.default")
+        else:
+            assert (
+                make_layer("b12x.default").routed_experts.quant_method.mxfp4_backend
+                is Mxfp4MoeBackend.B12X_MXFP4_MXFP8
+            )
+        assert (
+            make_layer("b12x.bf16").routed_experts.quant_method.mxfp4_backend
+            is Mxfp4MoeBackend.B12X_MXFP4_BF16
         )
 
 
@@ -567,6 +779,49 @@ def test_online_activation_only_spec_raises(tmp_path, quantization_config) -> No
         config = weight_utils.get_quant_config(model_config, LoadConfig())
         assert isinstance(config, OnlineQuantizationConfig)
         config.resolve_quant_method_cls(RoutedExperts, "model.layers.0.mlp.experts")
+
+
+@pytest.mark.parametrize(
+    "quantization_config",
+    [
+        {"linear": "fp8_per_tensor"},
+        {"targets": {"*o_proj": "fp8_per_tensor"}},
+        {"targets": {"*experts*": {"weight": "mxfp4", "activation": "mxfp8"}}},
+    ],
+    ids=["linear", "targets_shorthand", "targets_spec"],
+)
+def test_unquantized_checkpoint_weight_config_selects_online(
+    tmp_path, quantization_config
+) -> None:
+    """Weight specs on an unquantized checkpoint need no `--quantization online`."""
+    _write_minimal_llama_config(tmp_path)
+    model_config = ModelConfig(
+        model=str(tmp_path), quantization_config=quantization_config
+    )
+
+    assert model_config.quantization == "online"
+    config = weight_utils.get_quant_config(model_config, LoadConfig())
+    assert isinstance(config, OnlineQuantizationConfig)
+    assert config.args == resolve_quantization_config("online", quantization_config)
+
+
+@pytest.mark.parametrize(
+    "quantization_config",
+    [
+        {"moe": {"activation": "mxfp8"}},
+        {"targets": {"*experts*": {"activation": "mxfp8"}}},
+        {"ignore": ["lm_head"]},
+    ],
+    ids=["moe_activation", "targets_activation", "ignore_only"],
+)
+def test_unquantized_checkpoint_config_without_weights_raises(
+    tmp_path, quantization_config
+) -> None:
+    """A config that quantizes no weights of an unquantized checkpoint is rejected
+    instead of being dropped."""
+    _write_minimal_llama_config(tmp_path)
+    with pytest.raises(ValueError, match="quantizes no weights"):
+        ModelConfig(model=str(tmp_path), quantization_config=quantization_config)
 
 
 @pytest.mark.parametrize(
@@ -830,7 +1085,7 @@ def test_online_prequantized_compatibility(
 
     if isinstance(checkpoint_config, ModelOptMxFp8Config):
         assert isinstance(layer.quant_method, Mxfp8OnlineLinearMethod)
-        assert not layer.quant_method.uses_meta_device
+        assert layer.quant_method.uses_meta_device
         assert isinstance(
             layer.quant_method.requantization_source, ModelOptLinearMethod
         )
@@ -865,6 +1120,9 @@ def test_online_block_fp8_requantization_removes_source_scales(
             prefix="model.layers.0.self_attn.o_proj",
             disable_tp=True,
         )
+        # The serialized weights start on the meta device: without materializing
+        # them, the fills below are no-ops and kernels (deep_gemm) see meta tensors.
+        _materialize_requantization_source(layer)
         with torch.no_grad():
             layer.weight.fill_(1)
             layer.weight_scale.fill_(127)  # E8M0 encoding of scale 1.
@@ -882,7 +1140,7 @@ def test_online_ignore_keeps_checkpoint_quantization_linear(
 ):
     """Ignoring online quantization does not replace a checkpoint method (linear)."""
     default_vllm_config.model_config = ModelConfig()
-    quant_config = _fully_quantized_quark_config()
+    quant_config = _fully_quantized_modelopt_config()
     prefix = "model.layers.0.self_attn.o_proj"
     quant_config.online_quantization_config = OnlineQuantizationConfig(
         quant_config_args(linear="mxfp8", ignore=[prefix])
@@ -903,7 +1161,7 @@ def test_online_ignore_keeps_checkpoint_quantization_linear(
         disable_tp=True,
     )
 
-    assert isinstance(layer.quant_method, QuarkLinearMethod)
+    assert isinstance(layer.quant_method, ModelOptLinearMethod)
 
 
 @pytest.mark.skip_global_cleanup
@@ -931,6 +1189,11 @@ def test_online_quantization_configures_prequantized_moe(
 
     assert isinstance(layer._quant_method, Mxfp4OnlineMoEMethod)
     assert layer._quant_method.requantization_source is not None
+    # Serialized experts are materialized and requantized one layer at a time.
+    assert layer._quant_method.uses_meta_device
+    assert all(
+        p.is_meta for p in layer._quant_method.requantization_source_parameters.values()
+    )
 
 
 def _pack_e2m1(values: torch.Tensor) -> torch.Tensor:
@@ -964,6 +1227,22 @@ def _serialize_nvfp4_experts(
         torch.stack(block_scales),
         torch.stack(reconstructed_weights),
     )
+
+
+def _materialize_requantization_source(layer: torch.nn.Module) -> None:
+    """Materialize the serialized (meta) weights of an online MoE layer and drop its
+    layerwise tracking, as the layerwise loader does once a layer is fully loaded,
+    for tests that load or process the layer by hand."""
+    for name, parameter in list(layer.named_parameters(recurse=False)):
+        if parameter.is_meta:
+            setattr(layer, name, materialize_meta_tensor(parameter))
+            # Parameters created without a loader were wrapped around the default.
+            original_loader = _get_original_loader(parameter)
+            if original_loader is default_weight_loader:
+                del layer._parameters[name].weight_loader
+            else:
+                layer._parameters[name].weight_loader = original_loader
+    get_layerwise_info(layer).reset()
 
 
 def _make_nvfp4_moe_source(source_format: str, moe, monkeypatch):
@@ -1067,8 +1346,8 @@ def _nvfp4_moe_checkpoint_tensors(
 
 @pytest.mark.skip_global_cleanup
 @pytest.mark.parametrize("tp_rank", [0, 1])
-@pytest.mark.parametrize("projection", ["column", "row", "merged"])
-@pytest.mark.parametrize("source_format", ["modelopt_mxfp8"])
+@pytest.mark.parametrize("projection", ["column", "row", "merged", "merged_unequal"])
+@pytest.mark.parametrize("source_format", ["modelopt_mxfp8", "modelopt_nvfp4"])
 def test_weight_loading_requantization(
     source_format: str,
     projection: str,
@@ -1090,7 +1369,8 @@ def test_weight_loading_requantization(
             lambda **kwargs: Mock(),
         )
         config = _fully_quantized_modelopt_mxfp8_config()
-        expected_source_cls = ModelOptLinearMethod
+    elif source_format == "modelopt_nvfp4":
+        config = ModelOptNvFp4Config(is_checkpoint_nvfp4_serialized=True)
     else:
         pytest.fail(f"Unsupported checkpoint source: {source_format}")
     config.online_quantization_config = OnlineQuantizationConfig(
@@ -1103,24 +1383,27 @@ def test_weight_loading_requantization(
         quant_config=config,
         prefix="model.layers.0.self_attn.o_proj",
     )
-    if projection == "merged":
-        layer = MergedColumnParallelLinear(output_sizes=[64, 64], **kwargs)
+    output_sizes = [64, 32, 32] if projection == "merged_unequal" else [64, 64]
+    is_merged = projection.startswith("merged")
+    if is_merged:
+        layer = MergedColumnParallelLinear(output_sizes=output_sizes, **kwargs)
     elif projection == "row":
         layer = RowParallelLinear(output_size=64, **kwargs)
     else:
         layer = ColumnParallelLinear(output_size=64, **kwargs)
+    _materialize_requantization_source(layer)
     target = layer.quant_method
     # Online processing must remain assigned to the requested target.
     assert isinstance(target, Fp8PtpcOnlineLinearMethod)
     source = target.requantization_source
     # Checkpoint parameters must belong to the selected source method.
-    assert isinstance(source, expected_source_cls)
+    assert isinstance(source, ModelOptLinearMethod)
     for name in ("weight", "weight_scale"):
         # Source registration must choose V2 rather than the online target's loader.
         assert getattr(layer, name).weight_loader == layer.weight_loader_v2
 
     torch.manual_seed(11)
-    rows = 128 if projection == "merged" else 64
+    rows = sum(output_sizes) if is_merged else 64
     if source_format == "modelopt_mxfp8":
         checkpoint = {
             "weight": torch.randn(rows, 128, dtype=torch.bfloat16).to(
@@ -1128,16 +1411,32 @@ def test_weight_loading_requantization(
             ),
             "weight_scale": torch.randint(124, 131, (rows, 4), dtype=MXFP8_SCALE_DTYPE),
         }
+    elif source_format == "modelopt_nvfp4":
+        checkpoint = {
+            "weight": torch.full((rows, 64), 0x22, dtype=torch.uint8),
+            "weight_scale": torch.ones(rows, 8, dtype=torch.float8_e4m3fn),
+            "weight_scale_2": torch.tensor(
+                [2.0, 3.0, 5.0][: len(output_sizes)] if is_merged else [2.0]
+            ),
+        }
     else:
         pytest.fail(f"Unsupported checkpoint source: {source_format}")
     expected = {}
     for name, tensor in checkpoint.items():
         param = getattr(layer, name)
-        if projection == "merged":
-            for shard, part in enumerate(tensor.chunk(2, dim=0)):
+        if name == "weight_scale_2":
+            if is_merged:
+                for shard, scale in enumerate(tensor):
+                    param.weight_loader(param, scale, shard)
+            else:
+                param.weight_loader(param, tensor)
+            expected[name] = tensor
+        elif is_merged:
+            parts = tensor.split(output_sizes, dim=0)
+            for shard, part in enumerate(parts):
                 param.weight_loader(param, part, shard)
             expected[name] = torch.cat(
-                [part.chunk(2, dim=0)[tp_rank] for part in tensor.chunk(2, dim=0)]
+                [part.chunk(2, dim=0)[tp_rank] for part in parts]
             )
         else:
             param.weight_loader(param, tensor)
@@ -1145,11 +1444,26 @@ def test_weight_loading_requantization(
                 tp_rank
             ]
         # TP loading must preserve each source weight/scale shard exactly.
-        torch.testing.assert_close(param.cpu(), expected[name], rtol=0, atol=0)
+        torch.testing.assert_close(
+            param.cpu().float(), expected[name].float(), rtol=0, atol=0
+        )
     actual_weight = source.dequantize_weight(layer)
-    reference = source.dequantize_weight(SimpleNamespace(**expected))
+    reference = source.dequantize_weight(
+        SimpleNamespace(**expected, logical_widths=layer.logical_widths)
+    )
     # Loaded source shards must dequantize identically to their checkpoint slices.
     torch.testing.assert_close(actual_weight.cpu(), reference.cpu(), rtol=0, atol=0)
+    if source_format == "modelopt_nvfp4":
+        widths = layer.logical_widths if is_merged else [actual_weight.shape[0]]
+        expected_values = torch.repeat_interleave(
+            checkpoint["weight_scale_2"], torch.tensor(widths)
+        )
+        torch.testing.assert_close(
+            actual_weight.cpu().float(),
+            expected_values[:, None].expand_as(actual_weight),
+            rtol=0,
+            atol=0,
+        )
     # Source loading must leave the online processing method attached.
     assert layer.quant_method is target
 
@@ -1185,21 +1499,26 @@ def test_weight_loading_requantization_moe(
         quant_config_args(moe="fp8_per_tensor")
     )
     prefix = "model.layers.0.mlp.experts"
-    layer = RoutedExperts(
-        prefix,
-        torch.bfloat16,
-        config,
-        quant_config,
-        expert_map_manager=SimpleNamespace(
-            local_num_experts=2,
-            num_fused_shared_experts=0,
-            placement_strategy="linear",
-            expert_map=None,
-            expert_mask=None,
-            routing_tables=None,
-            map_global_to_local=lambda index: index,
-        ),
-    )
+
+    def make_layer() -> RoutedExperts:
+        return RoutedExperts(
+            prefix,
+            torch.bfloat16,
+            config,
+            quant_config,
+            expert_map_manager=SimpleNamespace(
+                local_num_experts=2,
+                num_fused_shared_experts=0,
+                placement_strategy="linear",
+                expert_map=None,
+                expert_mask=None,
+                routing_tables=None,
+                map_global_to_local=lambda index: index,
+            ),
+        )
+
+    layer = make_layer()
+    _materialize_requantization_source(layer)
     target = layer.quant_method
     # Construction must select the override, not execute the checkpoint method.
     assert isinstance(target, Fp8PerTensorOnlineMoEMethod)
@@ -1221,17 +1540,12 @@ def test_weight_loading_requantization_moe(
         torch.tensor([128.0, 56.0]),
     )
     # Distinct input scales expose gate/up overwrites independently of dequantization.
-    # Quark's existing input-scale loader broadcasts each shard across both slots.
     input_name = {
         "compressed_tensors": "w13_input_global_scale",
         "modelopt": "w13_input_scale",
         "quark": "w13_input_scale_2",
     }[source_format]
-    tensors[input_name] = torch.tensor(
-        [[0.25, 0.25], [0.75, 0.75]]
-        if source_format == "quark"
-        else [[0.25, 0.5], [0.75, 1.0]]
-    )
+    tensors[input_name] = torch.tensor([[0.25, 0.5], [0.75, 1.0]])
     checkpoint = []
     for name, tensor in tensors.items():
         stem, suffix = name.split("_", 1)
@@ -1242,6 +1556,18 @@ def test_weight_loading_requantization_moe(
             )
             for projection, part in zip(projections, parts, strict=True):
                 checkpoint.append((f"{expert}.{projection}.{suffix}", part))
+    # Input scales first: a loader counting them more than once would complete
+    # the layerwise element count before the last checkpoint tensor.
+    checkpoint.sort(key=lambda item: "input" not in item[0])
+
+    # Serialized sources are exactly sized: an unmaterialized layer must wait
+    # for its last checkpoint tensor before it is requantized.
+    meta_layer = make_layer()
+    meta_info = get_layerwise_info(meta_layer)
+    list(meta_layer.load_weights(checkpoint[:-1]))
+    assert meta_info.load_numel_total is not None
+    assert 0 < meta_info.load_numel < meta_info.load_numel_total
+
     loaded = set(layer.load_weights(checkpoint))
 
     # Every source parameter must be reached through checkpoint-name mapping.
@@ -1359,6 +1685,7 @@ def test_online_requantized_moe_reload(
     online_target: str,
     default_vllm_config,
     monkeypatch,
+    tmp_path,
 ) -> None:
     """Reload each online target in place and match a fresh checkpoint conversion.
 
@@ -1373,12 +1700,16 @@ def test_online_requantized_moe_reload(
         online_fp8.per_block_cast_to_fp8.__wrapped__,
     )
 
-    default_vllm_config.model_config = SimpleNamespace(dtype=torch.bfloat16)
+    _write_minimal_llama_config(tmp_path)
+    default_vllm_config.model_config = ModelConfig(
+        model=str(tmp_path), dtype="bfloat16", skip_tokenizer_init=True
+    )
 
     moe = SimpleNamespace(
         w13_num_shards=2,
         has_bias=False,
         is_act_and_mul=True,
+        activation=MoEActivation.SILU,
         tp_size=1,
         use_mxfp4_w4a4_dsv4=False,
     )
@@ -1464,6 +1795,7 @@ def test_online_requantized_moe_reload(
             params_dtype=torch.bfloat16,
             weight_loader=default_weight_loader,
         )
+        _materialize_requantization_source(layer)
         record_metadata_for_reloading(layer)
         return layer, method
 
@@ -1749,6 +2081,12 @@ def test_online_overlay_loads_checkpoint_config_file(tmp_path) -> None:
         pytest.param("mxfp4", None, False, id="mxfp4-online"),
         pytest.param("mxfp8", None, False, id="mxfp8-online"),
         pytest.param(
+            "mxfp4",
+            {"quant_method": "modelopt", "quant_algo": "NVFP4"},
+            False,
+            id="modelopt-nvfp4-to-online-mxfp4",
+        ),
+        pytest.param(
             "mxfp8",
             {"quant_method": "mxfp8", "ignored_layers": []},
             False,
@@ -1779,12 +2117,85 @@ def test_online_shorthand_selects_checkpoint_or_online_config(
 
     result = weight_utils.get_quant_config(model_config, LoadConfig())
 
-    if checkpoint_quantization_config is not None:
+    if (
+        checkpoint_quantization_config is not None
+        and checkpoint_quantization_config.get("quant_algo") == "NVFP4"
+    ):
+        assert isinstance(result, ModelOptNvFp4Config)
+        assert model_config.quantization == "modelopt_fp4"
+        assert result.online_quantization_config is not None
+        assert result.online_quantization_config.args == quant_config_args(
+            linear="mxfp4", moe="mxfp4"
+        )
+    elif checkpoint_quantization_config is not None:
         assert isinstance(result, ModelOptMxFp8Config)
         assert result.online_quantization_config is None
     else:
         assert isinstance(result, OnlineQuantizationConfig)
         assert result.online_quantization_config is None
+
+
+@pytest.mark.parametrize("quantization", [None, "mxfp4"])
+@pytest.mark.parametrize("target", ["mxfp4", {"weight": "mxfp4"}])
+def test_modelopt_nvfp4_targets_preserve_checkpoint_and_selection(
+    tmp_path, quantization, target
+) -> None:
+    """Targets keep the NVFP4 loader without quantizing untargeted linears."""
+    _write_minimal_llama_config(
+        tmp_path, {"quant_method": "modelopt", "quant_algo": "NVFP4"}
+    )
+    model_config = ModelConfig(
+        model=str(tmp_path),
+        quantization=quantization,
+        quantization_config=QuantizationConfigArgs(targets={"*mlp*": target}),
+    )
+    result = weight_utils.get_quant_config(model_config, LoadConfig())
+
+    assert isinstance(result, ModelOptNvFp4Config)
+    online_config = result.online_quantization_config
+    assert online_config is not None
+    assert online_config.args.linear is None
+    assert online_config.args.moe is None
+    selected = online_config.resolve_quant_method_cls(
+        ColumnParallelLinear, "model.layers.0.mlp.gate_proj"
+    )
+    assert selected is not None
+    assert selected[3].weight == kMxfp4Static
+    assert (
+        online_config.resolve_quant_method_cls(
+            ColumnParallelLinear, "model.layers.0.self_attn.q_proj"
+        )
+        is None
+    )
+
+
+@pytest.mark.skip_global_cleanup
+def test_checkpoint_platform_validation_applies_to_untargeted_layers(
+    tmp_path, default_vllm_config, dist_init, monkeypatch
+) -> None:
+    """A converted layer cannot make an unsupported native layer valid."""
+    monkeypatch.setattr(type(current_platform), "supported_quantization", ["online"])
+    _write_minimal_llama_config(
+        tmp_path, {"quant_method": "modelopt", "quant_algo": "NVFP4"}
+    )
+    model_config = ModelConfig(
+        model=str(tmp_path),
+        quantization_config=quant_config_args(targets={"*mlp*": "fp8_per_channel"}),
+    )
+    default_vllm_config.model_config = model_config
+    config = weight_utils.get_quant_config(model_config, LoadConfig())
+    kwargs = dict(
+        input_size=128,
+        output_size=64,
+        bias=False,
+        params_dtype=torch.bfloat16,
+        quant_config=config,
+        disable_tp=True,
+    )
+    targeted = ColumnParallelLinear(prefix="model.layers.0.mlp.proj", **kwargs)
+    assert isinstance(targeted.quant_method, Fp8PtpcOnlineLinearMethod)
+    with pytest.raises(ValueError, match="modelopt_fp4.*not supported"):
+        ColumnParallelLinear(prefix="model.layers.0.self_attn.proj", **kwargs)
 
 
 def test_log_online_quantization_for_composable_config(monkeypatch) -> None:
@@ -1810,6 +2221,73 @@ def test_log_online_quantization_for_composable_config(monkeypatch) -> None:
             "; ".join(online_config.quantized_layer_summaries),
         )
     ]
+
+
+def test_online_quantization_unmatched_target_patterns() -> None:
+    """Patterns that select no layer are reported in config order."""
+    config = OnlineQuantizationConfig(
+        quant_config_args(
+            targets={
+                r"re:.*self_atn\.o_proj": "fp8_per_tensor",
+                r"re:.*self_attn\.o_proj": "fp8_per_tensor",
+                "lm_head": "fp8_per_channel",
+                "*experts*": {"activation": "mxfp8"},
+            }
+        )
+    )
+    config.resolve_quant_method_cls(LinearBase, "model.layers.0.self_attn.o_proj")
+    # An activation-only target selects a layer without quantizing it online.
+    assert (
+        config.resolve_quant_method_cls(RoutedExperts, "model.layers.0.mlp.experts")
+        is None
+    )
+    assert not config.quantized_layers.get("model.layers.0.mlp.experts")
+
+    assert config.unmatched_target_patterns == [
+        r"re:.*self_atn\.o_proj",
+        "lm_head",
+    ]
+    assert (
+        OnlineQuantizationConfig(
+            quant_config_args(linear="fp8_per_tensor")
+        ).unmatched_target_patterns
+        == []
+    )
+
+
+@pytest.mark.parametrize(
+    ("pipeline_parallel_size", "speculative", "warns"),
+    [(1, False, True), (2, False, False), (1, True, False)],
+    ids=["single_stage", "pipeline_parallel", "speculative"],
+)
+def test_log_online_quantization_warns_on_unmatched_targets(
+    monkeypatch, pipeline_parallel_size: int, speculative: bool, warns: bool
+) -> None:
+    """An unmatched target is reported unless another stage or a drafter may
+    use it."""
+    config = OnlineQuantizationConfig(
+        QuantizationConfigArgs(
+            targets={"*o_proj": "fp8_per_tensor", "*typo_proj": "fp8_per_tensor"}
+        )
+    )
+    config.resolve_quant_method_cls(LinearBase, "model.layers.0.self_attn.o_proj")
+    vllm_config = VllmConfig(quant_config=config)
+    vllm_config.parallel_config.pipeline_parallel_size = pipeline_parallel_size
+    if speculative:
+        vllm_config.speculative_config = SimpleNamespace()
+    warnings: list[str] = []
+    monkeypatch.setattr(
+        "vllm.model_executor.model_loader.base_loader.logger.warning",
+        lambda message, *args: warnings.append(message % args),
+    )
+
+    log_online_quantization(vllm_config)
+
+    if warns:
+        assert len(warnings) == 1
+        assert "no effect: *typo_proj." in warnings[0]
+    else:
+        assert warnings == []
 
 
 def test_checkpoint_quantization_rejects_online_shorthand(tmp_path) -> None:
@@ -2115,7 +2593,13 @@ def test_nvfp4_one_sided_rejects_unsupported_input_dtype(input_dtype: torch.dtyp
             {"moe": {"weight": "mxfp4", "activation": None}},
             Mxfp4OnlineLinearMethod,
             Mxfp4OnlineMoEMethod,
-            {},
+            # AITER_MXFP4_BF16 experts compute with MXFP8 activations and reject
+            # a BF16 request; the Triton W4A16 kernel computes in BF16.
+            (
+                {"moe_backend": "aiter_triton_mxfp4_bf16"}
+                if current_platform.is_rocm()
+                else {}
+            ),
             id="mxfp4_null_activation_override",
         ),
         pytest.param(
@@ -2135,7 +2619,29 @@ def test_nvfp4_one_sided_rejects_unsupported_input_dtype(input_dtype: torch.dtyp
             id="targets_activation_override",
         ),
         pytest.param(
-            "vllm-project/Qwen3-0.6B-MXFP8",
+            GRANITE_MODEL_NAME,
+            "online",
+            {"moe": "int4_per_group_32"},
+            UnquantizedLinearMethod,
+            Int4PerGroup32OnlineMoEMethod,
+            {},
+            marks=pytest.mark.skipif(
+                not current_platform.is_rocm(),
+                reason="int4_per_group_32 MoE is ROCm-only.",
+            ),
+            id="int4_per_group_32_moe",
+        ),
+        pytest.param(
+            GRANITE_MODEL_NAME,
+            "online",
+            {"moe": {"weight": "mxfp8", "activation": "mxfp8"}},
+            UnquantizedLinearMethod,
+            Mxfp8OnlineMoEMethod,
+            {},
+            id="mxfp8_moe_mxfp8_activation",
+        ),
+        pytest.param(
+            "vllm/Qwen3-0.6B-MXFP8",
             None,
             {"linear": "fp8_per_channel"},
             Fp8PtpcOnlineLinearMethod,
@@ -2200,7 +2706,11 @@ def test_online_quantization(
     if current_platform.is_rocm():
         monkeypatch.setenv("VLLM_ROCM_USE_AITER", "1" if use_rocm_aiter else "0")
         rocm_aiter_ops.refresh_env_variables()
-        if not use_rocm_aiter and "activation" in str(online_quant_args):
+        if (
+            not use_rocm_aiter
+            and expected_moe_cls is Mxfp4OnlineMoEMethod
+            and "activation" in str(online_quant_args)
+        ):
             pytest.skip("Only AITER computes BF16 activations for MXFP4 MoE.")
 
     if current_platform.is_xpu():
@@ -2255,10 +2765,12 @@ def test_online_quantization(
             assert_source_weights_released,
         )
 
-    if model_name == "vllm-project/Qwen3-0.6B-MXFP8":
+    if model_name == "vllm/Qwen3-0.6B-MXFP8":
         original_process = Fp8PtpcOnlineLinearMethod.process_weights_after_loading
 
         def assert_source_weights_released(method, layer) -> None:
+            if getattr(layer, "_already_called_process_weights_after_loading", False):
+                return
             source_parameters = dict(method.requantization_source_parameters)
             assert set(source_parameters) == {"weight", "weight_scale"}
 
@@ -2267,7 +2779,7 @@ def test_online_quantization(
             assert not method.requantization_source_parameters
             assert layer.weight is not source_parameters["weight"]
             assert layer.weight_scale is not source_parameters["weight_scale"]
-            assert layer.weight_scale.shape[-1] == 1
+            assert layer.weight_scale.numel() == layer.output_size_per_partition
 
         monkeypatch.setattr(
             Fp8PtpcOnlineLinearMethod,
@@ -2329,7 +2841,7 @@ def test_online_quantization(
     if model_name == PARTIALLY_PREQUANTIZED_MODEL_NAME:
         o_proj = model.model.layers[1].self_attn.o_proj
         moe = model.model.layers[0].mlp.experts
-    elif model_name == "vllm-project/Qwen3-0.6B-MXFP8":
+    elif model_name == "vllm/Qwen3-0.6B-MXFP8":
         o_proj = model.model.layers[0].self_attn.o_proj
         moe = None
     elif model_name in (NVFP4_MOE_MODEL_NAME, MODELOPT_NVFP4_MOE_MODEL_NAME):
@@ -2347,10 +2859,14 @@ def test_online_quantization(
     moe_args = (
         online_quant_args.get("moe") if isinstance(online_quant_args, dict) else None
     )
-    if (isinstance(moe_args, dict) and "activation" in moe_args) or isinstance(
-        target_specs.get("*experts*"), dict
-    ):
-        assert moe._quant_method.activation_quant_key is None
+    moe_spec = moe_args if isinstance(moe_args, dict) else target_specs.get("*experts*")
+    if isinstance(moe_spec, dict) and "activation" in moe_spec:
+        activation = moe_spec["activation"]
+        assert moe._quant_method.activation_quant_key == (
+            None if activation is None else QUANT_KEY_NAMES[activation]
+        )
+    if expected_moe_cls is Mxfp8OnlineMoEMethod and on_gfx942() and use_rocm_aiter:
+        assert moe._quant_method.fp8_backend == Fp8MoeBackend.AITER_TRITON_MXFP8_MXFP8
 
     if model_name == PARTIALLY_PREQUANTIZED_MODEL_NAME and isinstance(
         o_proj.quant_method.kernel, (MarlinMxfp8LinearKernel, HummingMxfp8LinearKernel)
@@ -2384,14 +2900,10 @@ def test_online_quantization(
     elif current_platform.is_cuda() or current_platform.is_xpu():
         if current_platform.supports_fp8() and not force_marlin:
             assert o_proj.weight.dtype == torch.float8_e4m3fn
-            assert not isinstance(
-                o_proj.quant_method.fp8_linear, MarlinFP8ScaledMMLinearKernel
-            )
+            assert not isinstance(o_proj.quant_method.fp8_linear, MarlinFp8LinearKernel)
         else:
             assert o_proj.weight.dtype == torch.int32
-            assert isinstance(
-                o_proj.quant_method.fp8_linear, MarlinFP8ScaledMMLinearKernel
-            )
+            assert isinstance(o_proj.quant_method.fp8_linear, MarlinFp8LinearKernel)
     elif current_platform.is_rocm():
         assert o_proj.weight.dtype == current_platform.fp8_dtype()
     else:
@@ -2799,36 +3311,87 @@ def test_log_online_quantization(
     ]
 
 
-@pytest.mark.skipif(
-    not (
-        current_platform.is_cuda()
-        and current_platform.is_device_capability_family(100)
-        and has_flashinfer_trtllm_fused_moe()
-    ),
-    reason="nvfp4_per_token needs a Blackwell (SM100) GPU + FlashInfer TRTLLM MoE.",
+@pytest.mark.parametrize(
+    ("moe_backend", "expected_backend"),
+    [
+        pytest.param(
+            "flashinfer_trtllm",
+            "flashinfer_trtllm",
+            id="flashinfer_trtllm",
+            marks=pytest.mark.skipif(
+                not (
+                    current_platform.is_cuda()
+                    and current_platform.is_device_capability_family(100)
+                    and has_flashinfer_trtllm_fused_moe()
+                ),
+                reason="Requires Blackwell (SM100) and FlashInfer TRTLLM MoE.",
+            ),
+        ),
+        pytest.param(
+            "auto",
+            "emulation",
+            id="emulation",
+            marks=pytest.mark.skipif(
+                not current_platform.is_rocm(), reason="ROCm emulation test."
+            ),
+        ),
+    ],
 )
-def test_online_nvfp4_per_token_moe(vllm_runner, monkeypatch) -> None:
+def test_online_nvfp4_per_token_moe(
+    vllm_runner, monkeypatch, moe_backend: str, expected_backend: str
+) -> None:
     """Online NVFP4 quantizes the MoE and leaves dense layers unquantized."""
     monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
 
     with vllm_runner(
         "ibm-granite/granite-3.0-1b-a400m-base",
         quantization="nvfp4_per_token",
+        kernel_config=KernelConfig(moe_backend=moe_backend),
         enforce_eager=True,
     ) as llm:
 
         def check_model(model):
             layer = model.model.layers[0]
-            assert isinstance(
-                layer.block_sparse_moe.experts._quant_method, Nvfp4OnlineMoEMethod
-            )
+            experts = layer.block_sparse_moe.experts.routed_experts
+            method = experts.quant_method
+            assert isinstance(method, Nvfp4OnlineMoEMethod)
+            assert method.nvfp4_backend.value.lower() == expected_backend
+            assert method.per_token_activation
+            if expected_backend == "emulation":
+                assert experts.w13_weight.dtype == torch.uint8
+                assert experts.w2_weight.dtype == torch.uint8
             assert isinstance(
                 layer.self_attn.o_proj.quant_method, UnquantizedLinearMethod
             )
 
         llm.apply_model(check_model)
         outputs = llm.generate_greedy(["Hello my name is"], max_tokens=4)
-        print(outputs[0][1])
+        assert outputs[0][0]
+
+
+def _check_loaded_ep_experts(model: torch.nn.Module) -> None:
+    experts = next(
+        layer for layer in model.modules() if isinstance(layer, RoutedExperts)
+    )
+    assert experts.expert_map is not None
+    num_local = (experts.expert_map >= 0).sum().item()
+    assert 0 < num_local < experts.expert_map.numel()
+    assert experts.w2_weight.shape[0] == num_local
+    assert getattr(experts, "w2_input_scale", None) is None
+
+
+@multi_gpu_test(num_gpus=4)
+def test_modelopt_nvfp4_mxfp4_ep_loads_local_experts(vllm_runner, monkeypatch) -> None:
+    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+    with vllm_runner(
+        MODELOPT_NVFP4_MOE_MODEL_NAME,
+        quantization="mxfp4",
+        tensor_parallel_size=4,
+        enable_expert_parallel=True,
+        enforce_eager=True,
+        max_model_len=256,
+    ) as llm:
+        llm.apply_model(_check_loaded_ep_experts)
 
 
 @pytest.mark.skipif(
@@ -3160,6 +3723,794 @@ def test_nvfp4_moe_dequantization_and_fp8_requantization_numerics(
     assert relative_error < 0.2
 
 
+def _fp8_moe_source_method(
+    source: str,
+    block_size: list[int] | None,
+    channel: bool = False,
+    static: bool = False,
+):
+    """A checkpoint FP8 MoE method with only the state `dequantize_weight` reads."""
+    from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w8a8_fp8 import (  # noqa: E501
+        CompressedTensorsW8A8Fp8MoEMethod,
+    )
+    from vllm.model_executor.layers.quantization.quark.quark_moe import (
+        QuarkW8A8Fp8MoEMethod,
+    )
+
+    cls = {
+        "fp8": Fp8MoEMethod,
+        "compressed_tensors": CompressedTensorsW8A8Fp8MoEMethod,
+        "quark": QuarkW8A8Fp8MoEMethod,
+    }[source]
+    method: Any = object.__new__(cls)
+    method.moe = SimpleNamespace(w13_num_shards=2)
+    method.block_quant = block_size is not None
+    method.weight_block_size = block_size
+    if block_size:
+        method.weight_quant_key = quant_utils.QuantKey(
+            quant_utils.FP8_DTYPE,
+            quant_utils.ScaleDesc(
+                torch.float32, True, quant_utils.GroupShape(*block_size)
+            ),
+        )
+    else:
+        method.weight_quant_key = (
+            kFp8StaticChannelSym if channel else kFp8StaticTensorSym
+        )
+    # Only `Fp8MoEMethod` names block scales `weight_scale_inv`.
+    method.scale_name = (
+        "weight_scale_inv" if source == "fp8" and block_size else "weight_scale"
+    )
+    method.weight_scale_name = method.scale_name
+    method.scale_block_size = block_size
+    method.static_input_scales = static
+    method.quant_config = SimpleNamespace(
+        activation_scheme="static" if static else "dynamic"
+    )
+    return method
+
+
+@pytest.mark.parametrize(
+    "source,scheme",
+    [
+        (source, scheme)
+        for source in ("fp8", "compressed_tensors", "quark")
+        for scheme in (
+            "block_partial",
+            "block_small",
+            "per_tensor",
+            "per_channel",
+            "static_activation",
+        )
+        # `Fp8MoEMethod` only supports per-tensor and block scales.
+        if not (source == "fp8" and scheme == "per_channel")
+    ],
+)
+@pytest.mark.parametrize("chunk_experts", [1, 100])
+@pytest.mark.skip_global_cleanup
+def test_fp8_moe_dequantize_weight_numerics(
+    source, scheme, chunk_experts, monkeypatch
+) -> None:
+    """The `dequantize_weight` of FP8 checkpoint MoE methods (the source of
+    FP8 -> MXFP4/... online requantization) matches a reference for block,
+    per-tensor and per-channel scales, whatever the chunking."""
+    import vllm.model_executor.layers.quantization.utils.fp8_utils as fp8_utils
+
+    # Partial trailing blocks: each w13 shard has its own block grid.
+    block_size, inter, hidden = {
+        "block_partial": ([128, 128], 192, 320),
+        "block_small": ([64, 32], 96, 96),
+    }.get(scheme, (None, 64, 96))
+    num_experts = 4
+    expert_bytes = (2 * inter * hidden + hidden * inter) * (4 + 4 + 2)
+    monkeypatch.setattr(fp8_utils, "_DEQUANT_CHUNK_BYTES", chunk_experts * expert_bytes)
+    method = _fp8_moe_source_method(
+        source, block_size, scheme == "per_channel", scheme == "static_activation"
+    )
+
+    torch.manual_seed(5)
+    w13 = torch.randn(num_experts, 2 * inter, hidden).to(torch.float8_e4m3fn)
+    w2 = torch.randn(num_experts, hidden, inter).to(torch.float8_e4m3fn)
+    if block_size:
+        bn, bk = block_size
+        n_w13 = -(-inter // bn)
+        w13_scale = torch.rand(num_experts, 2 * n_w13, -(-hidden // bk)) + 0.5
+        w2_scale = torch.rand(num_experts, -(-hidden // bn), -(-inter // bk)) + 0.5
+        # Each w13 shard (w1, w3) has its own block grid.
+        expected_w13 = torch.cat(
+            [
+                _naive_block_fp8_dequant(
+                    w13[:, s * inter : (s + 1) * inter],
+                    w13_scale[:, s * n_w13 : (s + 1) * n_w13],
+                    block_size,
+                )
+                for s in range(2)
+            ],
+            dim=1,
+        ).float()
+        expected_w2 = _naive_block_fp8_dequant(w2, w2_scale, block_size).float()
+    elif scheme == "per_channel":
+        # compressed-tensors keeps a trailing singleton dim, Quark does not.
+        tail = (1,) if source == "compressed_tensors" else ()
+        w13_scale = torch.rand(num_experts, 2 * inter, *tail) + 0.5
+        w2_scale = torch.rand(num_experts, hidden, *tail) + 0.5
+        expected_w13 = w13.float() * w13_scale.reshape(num_experts, 2 * inter, 1)
+        expected_w2 = w2.float() * w2_scale.reshape(num_experts, hidden, 1)
+    else:
+        w13_scale = torch.rand(num_experts, 2) + 0.5
+        w2_scale = torch.rand(num_experts) + 0.5
+        expected_w13 = (
+            w13.float().reshape(num_experts, 2, inter, hidden)
+            * w13_scale[:, :, None, None]
+        ).reshape(num_experts, 2 * inter, hidden)
+        expected_w2 = w2.float() * w2_scale[:, None, None]
+
+    layer = SimpleNamespace(
+        w13_weight=w13,
+        w2_weight=w2,
+        orig_dtype=torch.bfloat16,
+        **{
+            f"w13_{method.scale_name}": w13_scale,
+            f"w2_{method.scale_name}": w2_scale,
+        },
+    )
+    if scheme == "static_activation":
+        # w1 and w3 share one input-scale slot, which the loader counts twice.
+        with pytest.raises(NotImplementedError, match="static activation"):
+            list(method.dequantize_weight(layer))
+        return
+    chunks = list(method.dequantize_weight(layer))
+
+    assert len(chunks) == -(-num_experts // min(chunk_experts, num_experts))
+    covered = [
+        e for experts, _, _ in chunks for e in range(experts.start, experts.stop)
+    ]
+    assert covered == list(range(num_experts))
+    actual_w13 = torch.cat([w13_chunk for _, w13_chunk, _ in chunks])
+    actual_w2 = torch.cat([w2_chunk for _, _, w2_chunk in chunks])
+    assert actual_w13.dtype == actual_w2.dtype == torch.bfloat16
+    torch.testing.assert_close(
+        actual_w13, expected_w13.to(torch.bfloat16), rtol=0, atol=0
+    )
+    torch.testing.assert_close(
+        actual_w2, expected_w2.to(torch.bfloat16), rtol=0, atol=0
+    )
+
+
+@pytest.mark.parametrize("defer_processing", [False, True])
+@pytest.mark.parametrize("requantization_source", [True, False])
+@pytest.mark.skip_global_cleanup
+def test_finalize_rejects_partially_loaded_requantization_source(
+    requantization_source, defer_processing, monkeypatch
+) -> None:
+    """A missing serialized tensor would be materialized as zeros and silently
+    requantized: only padded full-precision weights may be partially loaded."""
+    from vllm.model_executor.model_loader.reload import layerwise
+
+    processed = []
+    monkeypatch.setattr(
+        layerwise, "_layerwise_process", lambda layer, info: processed.append(layer)
+    )
+    layer = torch.nn.Linear(2, 2)
+    layer.quant_method = SimpleNamespace(
+        requantization_source=object() if requantization_source else None
+    )
+    info = get_layerwise_info(layer)
+    info.load_numel_total = 10
+    info.load_numel = 4
+    info.defer_processing = defer_processing
+    model = torch.nn.Sequential(layer)
+
+    if requantization_source:
+        with pytest.raises(ValueError, match="missing weights to requantize"):
+            finalize_layerwise_processing(model, SimpleNamespace())
+        assert not processed
+    else:
+        finalize_layerwise_processing(model, SimpleNamespace())
+        assert processed == [layer]
+
+
+def _naive_block_fp8_dequant(
+    weight: torch.Tensor, scale_inv: torch.Tensor, block: list[int]
+) -> torch.Tensor:
+    """Reference `[E, N, K]` block-FP8 -> bf16, one block at a time."""
+    bn, bk = block
+    out = torch.empty(weight.shape, dtype=torch.float32, device=weight.device)
+    for e in range(weight.shape[0]):
+        for i in range(0, weight.shape[1], bn):
+            for j in range(0, weight.shape[2], bk):
+                out[e, i : i + bn, j : j + bk] = (
+                    weight[e, i : i + bn, j : j + bk].float()
+                    * scale_inv[e, i // bn, j // bk]
+                )
+    return out.to(torch.bfloat16)
+
+
+def _enable_aiter_mxfp4_moe(monkeypatch) -> None:
+    """Make the MoE oracle pick the AITER MXFP4 backends (as on gfx950)."""
+    monkeypatch.setenv("VLLM_ROCM_USE_AITER", "1")
+    monkeypatch.setenv("VLLM_ROCM_USE_AITER_MOE", "1")
+    monkeypatch.setattr("vllm.platforms.rocm.on_gfx950", lambda: True)
+    rocm_aiter_ops.refresh_env_variables()
+
+
+@pytest.mark.parametrize("moe_backend", ["aiter", "aiter_mxfp4_mxfp4"])
+@pytest.mark.skip_global_cleanup
+def test_block_fp8_source_layout_ignores_pinned_moe_backend(moe_backend) -> None:
+    """A pinned --moe-backend (an FP8 one rejecting the refined block key, or the
+    target's) must not decide the layout of a block-FP8 source: the unaligned TP4
+    shard 352 refines to [32, 32] instead of being padded or raising."""
+    from vllm.model_executor.layers.fused_moe.oracle.fp8 import (
+        resolve_fp8_moe_weight_block_shape,
+    )
+
+    config = SimpleNamespace(
+        moe_backend=moe_backend,
+        tp_size=4,
+        ep_size=1,
+        intermediate_size=1408,
+        intermediate_size_per_partition=352,
+        hidden_dim=2048,
+        is_lora_enabled=False,
+        has_bias=False,
+        tp_shard_with_padding=False,
+    )
+    with skip_checkpoint_backend_selection():
+        shape, refine = resolve_fp8_moe_weight_block_shape(
+            config, [128, 128], kFp8Dynamic128Sym, True
+        )
+    assert (shape, refine) == ([32, 32], (4, 4))
+    assert not config.tp_shard_with_padding
+    assert config.intermediate_size_per_partition == 352
+
+
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="Requires ROCm AITER.")
+# 192 is not a multiple of the 128 block: the source then allocates its scales on a
+# refined block grid, which `dequantize_weight` must follow.
+@pytest.mark.parametrize("intermediate_size", [256, 192])
+@pytest.mark.skip_global_cleanup
+@override_parallel_groups(SingleRankGroup())
+def test_online_mxfp4_moe_requantizes_block_fp8_checkpoint(
+    intermediate_size, default_vllm_config, monkeypatch
+) -> None:
+    """A block-FP8 checkpoint requantized to MXFP4 by online quantization
+    (`--quantization-config.moe mxfp4`, which replaces
+    `VLLM_FP8_MOE_REQUANT=mxfp4`) yields the same MXFP4 weights as online
+    quantization of the dequantized bf16 experts."""
+    from tests.quantization.test_online_mxfp4 import assert_quantized_weights_equal
+    from vllm.model_executor.utils import replace_parameter
+
+    activation_key = kMxfp4Dynamic
+    _enable_aiter_mxfp4_moe(monkeypatch)
+    default_vllm_config.model_config = ModelConfig()
+    default_vllm_config.model_config.quantization_config = quant_config_args(
+        moe="mxfp4"
+    )
+
+    num_experts, hidden_size = 4, 256
+    block = [128, 128]
+    device = current_platform.device_type
+
+    def make_layer(prefix: str):
+        layer = FusedMoEFactory(
+            num_experts=num_experts,
+            top_k=2,
+            hidden_size=hidden_size,
+            intermediate_size=intermediate_size,
+            prefix=prefix,
+        ).routed_experts
+        layer.moe_config.moe_backend = "aiter"
+        return layer
+
+    torch.manual_seed(0)
+    with torch.device(device):
+        source_layer = make_layer("fp8_source_layer")
+        reference_layer = make_layer("bf16_layer")
+
+        # The FP8 checkpoint method only creates and loads the FP8 parameters.
+        with skip_checkpoint_backend_selection():
+            fp8_method = Fp8MoEMethod(Fp8Config(weight_block_size=block), source_layer)
+        online_method = Mxfp4OnlineMoEMethod(
+            moe=source_layer.moe_config, activation_quant_key=activation_key
+        )
+        online_method.set_requantization_source(fp8_method)
+        online_method.create_weights(
+            layer=source_layer,
+            num_experts=num_experts,
+            hidden_size=hidden_size,
+            intermediate_size_per_partition=intermediate_size,
+            params_dtype=torch.bfloat16,
+        )
+        assert online_method.uses_meta_device
+        # The block size the FP8 source sets on the layer describes the serialized
+        # weights: the target must not inherit it in its kernel selection.
+        assert source_layer.weight_block_size != block
+        _materialize_requantization_source(source_layer)
+        assert source_layer.w13_weight.dtype == torch.float8_e4m3fn
+
+        w13_fp8 = (
+            torch.randn(
+                num_experts, 2 * intermediate_size, hidden_size, dtype=torch.bfloat16
+            )
+            .clamp(-4, 4)
+            .to(torch.float8_e4m3fn)
+        )
+        w2_fp8 = (
+            torch.randn(
+                num_experts, hidden_size, intermediate_size, dtype=torch.bfloat16
+            )
+            .clamp(-4, 4)
+            .to(torch.float8_e4m3fn)
+        )
+        # Distinct scales per expert and block expose block/shard mix-ups.
+        w13_scale, w2_scale = (
+            torch.exp2(torch.randint(-6, 3, p.shape, dtype=torch.float32))
+            * (1 + torch.rand(p.shape))
+            for p in (
+                source_layer.w13_weight_scale_inv,
+                source_layer.w2_weight_scale_inv,
+            )
+        )
+        w13_scale, w2_scale = w13_scale.contiguous(), w2_scale.contiguous()
+        source_layer.w13_weight.data.copy_(w13_fp8)
+        source_layer.w2_weight.data.copy_(w2_fp8)
+        source_layer.w13_weight_scale_inv.data.copy_(w13_scale)
+        source_layer.w2_weight_scale_inv.data.copy_(w2_scale)
+        online_method.process_weights_after_loading(source_layer)
+
+        # The source parameters are released once requantized.
+        assert not hasattr(source_layer, "w13_weight_scale_inv")
+        assert not hasattr(source_layer, "w2_weight_scale_inv")
+
+        reference_method = Mxfp4OnlineMoEMethod(
+            moe=reference_layer.moe_config, activation_quant_key=activation_key
+        )
+        reference_method.create_weights(
+            layer=reference_layer,
+            num_experts=num_experts,
+            hidden_size=hidden_size,
+            intermediate_size_per_partition=intermediate_size,
+            params_dtype=torch.bfloat16,
+        )
+        replace_parameter(
+            reference_layer,
+            "w13_weight",
+            _naive_block_fp8_dequant(w13_fp8, w13_scale, fp8_method.scale_block_size),
+        )
+        replace_parameter(
+            reference_layer,
+            "w2_weight",
+            _naive_block_fp8_dequant(w2_fp8, w2_scale, fp8_method.scale_block_size),
+        )
+        reference_method.process_weights_after_loading(reference_layer)
+
+    assert online_method.mxfp4_backend == reference_method.mxfp4_backend
+    assert_quantized_weights_equal(
+        reference_layer,
+        source_layer,
+        keys=("w13_weight", "w13_weight_scale", "w2_weight", "w2_weight_scale"),
+        packed_weight_keys=("w13_weight", "w2_weight"),
+    )
+
+
+# int4_per_group_32 MoE is ROCm-only: AITER's a16wi4 kernels on gfx942, Triton
+# (or int4 emulation for SiTU) otherwise.
+_AITER_GFX942 = on_gfx942() and IS_AITER_FOUND
+requires_aiter_gfx942 = pytest.mark.skipif(
+    not _AITER_GFX942, reason="Requires AITER on gfx942."
+)
+_INT4_SITU_BETAS = {"activation_situ_beta": 1.5, "activation_situ_linear_beta": 2.0}
+# Checkpoint quantization_config, scale name, and (experts, hidden, intermediate,
+# top-k) per checkpoint format.
+_INT4_MOE_SOURCES = {
+    # Mistral Large 4's routed experts per rank under TP4.
+    "fp8": (
+        {
+            "quant_method": "fp8",
+            "activation_scheme": "dynamic",
+            "weight_block_size": [128, 128],
+        },
+        "weight_scale_inv",
+        (128, 6144, 1536, 4),
+    ),
+    # Kimi-K3's intermediate size per rank under TP8, with fewer, narrower experts.
+    "mxfp4": ({"quant_method": "mxfp4"}, "weight_scale", (64, 2048, 384, 8)),
+    "bf16": (None, None, (64, 2048, 384, 8)),
+}
+
+
+@pytest.fixture
+def set_aiter_moe(monkeypatch):
+    def set_enabled(enabled: bool) -> None:
+        for name in ("VLLM_ROCM_USE_AITER", "VLLM_ROCM_USE_AITER_MOE"):
+            monkeypatch.setenv(name, "1" if enabled else "0")
+        rocm_aiter_ops.refresh_env_variables()
+
+    yield set_enabled
+    monkeypatch.undo()
+    rocm_aiter_ops.refresh_env_variables()
+
+
+def _unpack_uint4b8(packed: torch.Tensor) -> torch.Tensor:
+    """int32 words of 8 uint4b8 codes along K, low nibble first -> int8."""
+    shifts = torch.arange(0, 32, 4, dtype=torch.int32, device=packed.device)
+    return (((packed.unsqueeze(-1) >> shifts) & 0xF).flatten(-2) - 8).to(torch.int8)
+
+
+def _int4_reference_quant(weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Symmetric int4 with one scale per 32 input channels, in the weight dtype:
+    scale = amax / 7 and code = round(w / scale), in [-7, 7]."""
+    groups = weight.unflatten(-1, (-1, 32))
+    scale = groups.abs().amax(dim=-1, keepdim=True).clamp(min=1e-6) / 7
+    codes = torch.round(groups / scale).clamp(-7, 7).to(torch.int8)
+    return codes.flatten(-2), scale.squeeze(-1)
+
+
+def _int4_reference_weight(weight: torch.Tensor) -> torch.Tensor:
+    """What the int4 kernels multiply by: the int4 codes times their scales."""
+    codes, scale = _int4_reference_quant(weight)
+    return codes.float() * scale.float().repeat_interleave(32, dim=-1)
+
+
+def _ocp_mxfp4_to_bf16(weight: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
+    """Decode MXFP4 as the OCP MX spec defines it, element 2i in the low nibble."""
+    e2m1 = (0, 0.5, 1, 1.5, 2, 3, 4, 6, -0.0, -0.5, -1, -1.5, -2, -3, -4, -6)
+    codes = torch.stack((weight & 0xF, weight >> 4), dim=-1).flatten(-2)
+    values = torch.tensor(e2m1, device=weight.device)[codes.long()]
+    block_scales = torch.ldexp(
+        torch.ones_like(scale, dtype=torch.float32), scale.int() - 127
+    )
+    values = values.unflatten(-1, (-1, 32)) * block_scales.unsqueeze(-1)
+    return values.flatten(-2).to(torch.bfloat16)
+
+
+def _int4_moe_source_experts(
+    source: str, num_experts: int, rows: int, cols: int, seed: int
+) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]:
+    """Random experts as a `source` checkpoint stores them, `(weight, scale)`,
+    and their bf16 values."""
+    gen = torch.Generator(device=DEVICE).manual_seed(seed)
+    if source == "mxfp4":
+        # Every E2M1 code, with E8M0 block scales around 2^-7.
+        kwargs = {"dtype": torch.uint8, "device": DEVICE, "generator": gen}
+        weight = torch.randint(0, 256, (num_experts, rows, cols // 2), **kwargs)
+        scale = torch.randint(117, 123, (num_experts, rows, cols // 32), **kwargs)
+        return weight, scale, _ocp_mxfp4_to_bf16(weight, scale)
+    bf16 = torch.randn(num_experts, rows, cols, device=DEVICE, generator=gen)
+    bf16 = (bf16 * cols**-0.5).to(torch.bfloat16)
+    if source == "bf16":
+        return bf16, None, bf16
+    # Block-FP8: e4m3fn values with fp32 128x128 block scales.
+    blocks = bf16.float().unflatten(1, (-1, 128)).unflatten(-1, (-1, 128))
+    scale = blocks.abs().amax(dim=(2, 4)).clamp(min=1e-12) / 448.0
+    weight = (blocks / scale[:, :, None, :, None]).to(torch.float8_e4m3fn)
+    values = (weight.float() * scale[:, :, None, :, None]).to(torch.bfloat16)
+    return weight.flatten(3).flatten(1, 2), scale, values.flatten(3).flatten(1, 2)
+
+
+def _int4_moe_quant_config(tmp_path, vllm_config, source: str) -> QuantizationConfig:
+    """The quant config the loader builds for a `source` checkpoint served with
+    `--quantization-config.moe.weight int4_per_group_32`."""
+    checkpoint_config = _INT4_MOE_SOURCES[source][0]
+    _write_minimal_llama_config(tmp_path, checkpoint_config)
+    vllm_config.model_config = ModelConfig(
+        model=str(tmp_path),
+        quantization=None if checkpoint_config else "online",
+        quantization_config=quant_config_args(moe="int4_per_group_32"),
+    )
+    return weight_utils.get_quant_config(vllm_config.model_config, LoadConfig())
+
+
+def _int4_reference_moe(x, w13, w2, topk_weights, topk_ids, activation: str):
+    """Float32 MoE over the int4 quantization of the bf16 experts `w13`, `w2`."""
+    out = torch.zeros(x.shape, dtype=torch.float32, device=x.device)
+    for e in topk_ids.unique().tolist():
+        tokens, slots = (topk_ids == e).nonzero(as_tuple=True)
+        gate_up = x[tokens].float() @ _int4_reference_weight(w13[e]).t()
+        gate, up = gate_up.chunk(2, -1)
+        if activation == "situ":
+            beta, linear_beta = _INT4_SITU_BETAS.values()
+            gate = beta * torch.tanh(gate / beta) * torch.sigmoid(gate)
+            up = linear_beta * torch.tanh(up / linear_beta)
+        else:
+            gate = torch.nn.functional.silu(gate)
+        y = (gate * up) @ _int4_reference_weight(w2[e]).t()
+        out.index_add_(0, tokens, y * topk_weights[tokens, slots, None])
+    return out
+
+
+@pytest.mark.parametrize(
+    ("reference", "dtype"),
+    [
+        ("torch", torch.bfloat16),
+        ("torch", torch.float16),
+        ("torch", torch.float32),
+        pytest.param("aiter", torch.bfloat16, marks=requires_aiter_gfx942),
+    ],
+)
+def test_int4_per_group_32_quantizer_matches_reference(reference, dtype) -> None:
+    # The torch reference runs on any platform; AITER needs the GPU.
+    device = DEVICE if reference == "aiter" else "cpu"
+    gen = torch.Generator(device=device).manual_seed(0)
+    weight = torch.randn(8, 256, 1024, device=device, generator=gen).to(dtype)
+    # An all-zero group exercises the scale clamp.
+    weight[0, 0, :32] = 0
+
+    packed, scale = quantize_int4_per_group_sym(weight, 32)
+
+    if reference == "aiter":
+        from aiter.ops.quant import per_1x32_i4_quant
+
+        ref_codes, ref_scale = per_1x32_i4_quant(weight)
+        ref_codes, ref_scale = ref_codes.view(torch.int8), ref_scale.transpose(-1, -2)
+    else:
+        ref_codes, ref_scale = _int4_reference_quant(weight)
+    assert packed.dtype == torch.int32 and packed.shape == (8, 256, 1024 // 8)
+    codes = _unpack_uint4b8(packed)
+    assert torch.equal(codes, ref_codes) and torch.equal(scale, ref_scale)
+    assert scale.dtype == dtype and not codes[0, 0, :32].any()
+    # Round to nearest, up to the rounding of the weight dtype's math.
+    step = scale.float().repeat_interleave(32, dim=-1)
+    assert ((codes.float() * step - weight.float()).abs() <= step * (0.5 + 2**-5)).all()
+
+
+@pytest.mark.parametrize(
+    "reference", ["ocp", pytest.param("aiter", marks=requires_aiter_gfx942)]
+)
+def test_mxfp4_dequant_matches_reference(reference) -> None:
+    # The OCP reference runs on any platform; AITER needs the GPU.
+    device = DEVICE if reference == "aiter" else "cpu"
+    gen = torch.Generator(device=device).manual_seed(0)
+    weight = torch.randint(
+        0, 256, (4, 256, 512), dtype=torch.uint8, device=device, generator=gen
+    )
+    # Every finite E8M0 scale; 255 is NaN.
+    scale = torch.randint(
+        0, 255, (4, 256, 32), dtype=torch.uint8, device=device, generator=gen
+    )
+
+    out = dequantize_mxfp4_e8m0(weight, scale, torch.bfloat16)
+
+    if reference == "aiter":
+        from aiter.utility import fp4_utils
+
+        values = fp4_utils.mxfp4_to_f32(weight.view(torch.float4_e2m1fn_x2))
+        scales = fp4_utils.e8m0_to_f32(scale.view(torch.float8_e8m0fnu))
+        ref = (values.view(4, 256, 32, 32) * scales.unsqueeze(-1)).view(4, 256, 1024)
+        ref = ref.to(torch.bfloat16)
+    else:
+        ref = _ocp_mxfp4_to_bf16(weight, scale)
+    assert torch.equal(out, ref)
+
+
+@requires_aiter_gfx942
+@pytest.mark.parametrize(
+    "experts_per_chunk",
+    [1, 5, 16],
+    ids=["one_expert", "uneven_last_chunk", "single_chunk"],
+)
+def test_mxfp4_requant_matches_previous_kimi_path(
+    monkeypatch, experts_per_chunk
+) -> None:
+    """MXFP4 -> int4 -> AITER a16wi4 matches Kimi-K3's previous gfx942 path,
+    where AITER quantized the dequantized experts, then shuffled and packed them."""
+    from aiter.ops.quant import per_1x32_i4_quant
+    from aiter.ops.shuffle import (
+        pack_int8_to_packed_int4,
+        shuffle_scale_for_int4,
+        shuffle_weight,
+    )
+
+    num_experts, rows, cols = 16, 256, 2048
+    monkeypatch.setattr(
+        int_wna16, "_AITER_REPACK_CHUNK_VALUES", experts_per_chunk * rows * cols
+    )
+    weight, scale, values = _int4_moe_source_experts(
+        "mxfp4", num_experts, rows, cols, seed=0
+    )
+
+    packed, int4_scale = quantize_int4_per_group_sym(
+        dequantize_mxfp4_e8m0(weight, scale, torch.bfloat16), 32
+    )
+    out_weight, out_scale = int_wna16._aiter_int4_repack(packed, int4_scale)
+
+    ref_int4, ref_scale = per_1x32_i4_quant(values)
+    ref_weight = pack_int8_to_packed_int4(shuffle_weight(ref_int4, (16, 16)))
+    ref_scale = shuffle_scale_for_int4(ref_scale, group_size=32)
+    assert out_scale.shape[0] == num_experts
+    assert torch.equal(
+        out_weight.view(torch.uint8), ref_weight.view(torch.uint8).view(weight.shape)
+    )
+    assert torch.equal(out_scale.reshape(-1), ref_scale.reshape(-1))
+
+
+@pytest.mark.parametrize(
+    ("overrides", "num_bits", "group_size", "may_have_bias", "reason"),
+    [
+        ({}, 4, 32, False, None),
+        ({}, 8, 32, False, "group size 32"),
+        ({}, 4, 128, False, "group size 32"),
+        ({"hidden_dim": 2880}, 4, 32, False, "multiples of 128"),
+        ({}, 4, 32, True, "bias"),
+        ({"in_dtype": torch.float16}, 4, 32, False, "bfloat16"),
+        # rocm_aiter_fused_experts would double the pad of a padded SiLU layer.
+        ({"intermediate_size_per_partition_unpadded": 300}, 4, 32, False, "padded"),
+        ({"intermediate_pad": 128}, 4, 32, False, "padded"),
+        ({"hidden_dim_unpadded": 1920}, 4, 32, False, "padded"),
+        (
+            {
+                "activation": MoEActivation.SITU,
+                "intermediate_size_per_partition_unpadded": 300,
+            },
+            4,
+            32,
+            False,
+            None,
+        ),
+        (
+            {"activation": MoEActivation.SITU, "hidden_dim_unpadded": 1920},
+            4,
+            32,
+            False,
+            None,
+        ),
+    ],
+)
+def test_aiter_int4_moe_backend_requirements(
+    overrides, num_bits, group_size, may_have_bias, reason
+) -> None:
+    from tests.kernels.moe.utils import make_dummy_moe_config
+
+    moe = make_dummy_moe_config(num_experts=8, hidden_dim=2048, intermediate_size=384)
+    for name, value in overrides.items():
+        setattr(moe, name, value)
+    out = int_wna16._backend_incompatibility_reason(
+        WNA16MoEBackend.AITER,
+        moe,
+        WNA16WeightFormat(num_bits=num_bits, group_size=group_size),
+        False,
+        may_have_bias,
+        True,
+    )
+    if reason is None:
+        assert out is None
+    else:
+        assert out is not None and reason in out
+
+
+def test_online_int4_moe_is_rocm_only(monkeypatch) -> None:
+    from tests.kernels.moe.utils import make_dummy_moe_config
+
+    moe = make_dummy_moe_config()
+    monkeypatch.setattr(current_platform, "is_rocm", lambda: False)
+    with pytest.raises(NotImplementedError, match="only supported on ROCm"):
+        Int4PerGroup32OnlineMoEMethod(moe=moe)
+
+
+@pytest.mark.skipif(
+    not current_platform.is_rocm(), reason="int4_per_group_32 MoE is ROCm-only."
+)
+@pytest.mark.parametrize(
+    ("source", "activation", "aiter", "num_tokens"),
+    [
+        *(("fp8", "silu", True, n) for n in (1, 16, 256, 4096)),
+        ("fp8", "silu", False, 16),
+        *(
+            ("mxfp4", activation, aiter, n)
+            for activation in ("silu", "situ")
+            for aiter in (True, False)
+            for n in (1, 256)
+        ),
+        ("bf16", "silu", True, 1),
+        ("bf16", "silu", True, 256),
+        ("bf16", "silu", False, 16),
+    ],
+)
+@pytest.mark.skip_global_cleanup
+@override_parallel_groups(SingleRankGroup())
+def test_online_int4_moe_matches_reference(
+    source,
+    activation,
+    aiter,
+    num_tokens,
+    tmp_path,
+    default_vllm_config,
+    workspace_init,
+    set_aiter_moe,
+) -> None:
+    """`int4_per_group_32` MoE from block-FP8, MXFP4 (Kimi-K3) and bf16
+    checkpoints, on the backend the oracle selects, against a float32 MoE over
+    the same int4 weights."""
+    set_aiter_moe(aiter)
+    _, scale_name, (num_experts, hidden, inter, top_k) = _INT4_MOE_SOURCES[source]
+    quant_config = _int4_moe_quant_config(tmp_path, default_vllm_config, source)
+    with set_default_torch_dtype(torch.bfloat16), torch.device(DEVICE):
+        runner = FusedMoEFactory(
+            num_experts=num_experts,
+            top_k=top_k,
+            hidden_size=hidden,
+            intermediate_size=inter,
+            params_dtype=torch.bfloat16,
+            quant_config=quant_config,
+            prefix="model.layers.0.mlp.experts",
+            activation=activation,
+            **(_INT4_SITU_BETAS if activation == "situ" else {}),
+        )
+    method = runner._quant_method
+    assert type(method) is Int4PerGroup32OnlineMoEMethod
+    if aiter and _AITER_GFX942:
+        expected_backend = WNA16MoEBackend.AITER
+    elif activation == "silu":
+        expected_backend = WNA16MoEBackend.TRITON
+    else:
+        # Triton WNA16 has no SiTU.
+        expected_backend = WNA16MoEBackend.EMULATION
+    assert method.wna16_backend == expected_backend
+
+    w13, w13_s, w13_ref = _int4_moe_source_experts(
+        source, num_experts, 2 * inter, hidden, seed=1
+    )
+    w2, w2_s, w2_ref = _int4_moe_source_experts(
+        source, num_experts, hidden, inter, seed=2
+    )
+    tensors = {"weight": (w13, w2)}
+    if scale_name is not None:
+        tensors[scale_name] = (w13_s, w2_s)
+    checkpoint = []
+    for e in range(num_experts):
+        for proj in ("gate_proj", "up_proj", "down_proj"):
+            for name, (t13, t2) in tensors.items():
+                gate, up = t13[e].chunk(2)
+                shard = {"gate_proj": gate, "up_proj": up, "down_proj": t2[e]}[proj]
+                checkpoint.append((f"{e}.{proj}.{name}", shard))
+    # The layerwise loader quantizes the experts once all of them are loaded.
+    list(runner.load_weights(checkpoint))
+    layer = runner.routed_experts
+    assert not hasattr(layer, "w13_weight_scale_inv")
+    if expected_backend == WNA16MoEBackend.AITER:
+        assert layer.w13_weight.dtype == torch.int4
+        assert layer.w13_weight.shape == (num_experts, 2 * inter, hidden // 2)
+
+    gen = torch.Generator(device=DEVICE).manual_seed(3)
+    x = torch.randn(
+        num_tokens, hidden, device=DEVICE, generator=gen, dtype=torch.bfloat16
+    )
+    logits = torch.randn(num_tokens, num_experts, device=DEVICE, generator=gen)
+    topk_weights, topk_ids = torch.topk(logits.softmax(-1), top_k, dim=-1)
+    topk_weights /= topk_weights.sum(-1, keepdim=True)
+    out = method.apply(layer, x, topk_weights, topk_ids, None, None)
+    assert isinstance(out, torch.Tensor) and out.shape == x.shape
+    ref = _int4_reference_moe(x, w13_ref, w2_ref, topk_weights, topk_ids, activation)
+    assert ((out.float() - ref).norm() / ref.norm()).item() < 0.02
+
+
+@pytest.mark.skipif(
+    not current_platform.is_rocm(), reason="int4_per_group_32 MoE is ROCm-only."
+)
+@pytest.mark.skip_global_cleanup
+@override_parallel_groups(SingleRankGroup())
+def test_fp8_moe_requant_env_conflicts_with_online_int4(
+    tmp_path, monkeypatch, default_vllm_config, set_aiter_moe
+) -> None:
+    set_aiter_moe(True)
+    monkeypatch.setenv("VLLM_FP8_MOE_REQUANT", "mxfp4")
+    quant_config = _int4_moe_quant_config(tmp_path, default_vllm_config, "fp8")
+    with (
+        pytest.raises(ValueError, match="conflicts"),
+        set_default_torch_dtype(torch.bfloat16),
+        torch.device(DEVICE),
+    ):
+        FusedMoEFactory(
+            num_experts=8,
+            top_k=2,
+            hidden_size=256,
+            intermediate_size=256,
+            params_dtype=torch.bfloat16,
+            quant_config=quant_config,
+            prefix="model.layers.0.mlp.experts",
+        )
+
+
 @pytest.mark.parametrize("scheme", ["per_tensor", "per_channel", "nvfp4"])
 def test_online_moe_tp_weight_quant_matches_ep(monkeypatch, scheme: str) -> None:
     """TP shards of w2 pack the same values and scales as full experts."""
@@ -3271,13 +4622,25 @@ def test_online_nvfp4_quantizes_original_expert_weights(staging_device: str) -> 
     reason="FP8 is not supported on this GPU type.",
 )
 @pytest.mark.parametrize(
-    "model_name, expected_model_memory_gib",
+    "model_name, expected_model_memory_gib, quantization_kwargs",
     [
         # MoE models covering both linear and MoE paths, one per modeling backend
-        (GRANITE_MODEL_NAME, 1.35),
-        ("allenai/OLMoE-1B-7B-0125-Instruct", 6.7),
+        (GRANITE_MODEL_NAME, 1.35, {"quantization": "fp8_per_tensor"}),
+        (
+            "allenai/OLMoE-1B-7B-0125-Instruct",
+            6.7,
+            {"quantization": "fp8_per_tensor"},
+        ),
+        # Requantization: the serialized weights are materialized one layer at a
+        # time, so the peak stays close to the model memory instead of holding the
+        # whole serialized model next to the requantized one.
+        (
+            "vllm/Qwen3-0.6B-MXFP8",
+            0.76,
+            {"quantization_config": {"linear": "fp8_per_channel"}},
+        ),
     ],
-    ids=["moe", "moe_transformers"],
+    ids=["moe", "moe_transformers", "requantization"],
 )
 def test_online_quant_peak_mem(
     vllm_runner,
@@ -3285,9 +4648,10 @@ def test_online_quant_peak_mem(
     monkeypatch,
     model_name,
     expected_model_memory_gib,
+    quantization_kwargs,
 ) -> None:
     _test_online_quant_peak_mem_impl(
-        "fp8_per_tensor",
+        quantization_kwargs,
         model_name,
         expected_model_memory_gib,
         vllm_runner,
@@ -3471,10 +4835,10 @@ def test_moe_oracles_skip_dispatch_for_requantization_source(
             intermediate_size_per_partition=256,
             params_dtype=torch.bfloat16,
             global_num_experts=8,
-            weight_loader=Mock(),
+            weight_loader=default_weight_loader,
         )
     assert target.requantization_source_parameters
-    assert all(not parameter.is_meta for parameter in layer.parameters())
+    assert all(parameter.is_meta for parameter in layer.parameters())
     target_dispatch.assert_called_once()
     assert not is_requantization_source()
 
@@ -3553,11 +4917,11 @@ def test_linear_dispatch_skipped_for_requantization_source(
                 input_size=128,
                 output_size=64,
                 params_dtype=torch.bfloat16,
-                weight_loader=Mock(),
+                weight_loader=default_weight_loader,
             )
         assert target.requantization_source_parameters
         assert layer.weight.shape == (64, 128)
-        assert not layer.weight.is_meta
+        assert layer.weight.is_meta
         if source_format == "modelopt":
             assert isinstance(source, ModelOptLinearMethod)
             kernel = source.kernel

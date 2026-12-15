@@ -151,6 +151,8 @@ def _write_consumer_scheduler_for_finished_request(tp_size: int = 2):
     scheduler.tp_size = tp_size
     scheduler._has_mamba = False
     scheduler._reqs_need_recv = {}
+    scheduler.transfer_id_to_request_id = {}
+    scheduler._write_recvs_in_flight = {}
     scheduler.unmap_request_id = MagicMock()  # type: ignore[method-assign]
     return scheduler
 
@@ -170,6 +172,7 @@ def _write_producer_scheduler(block_size: int = 1) -> Any:
     scheduler._group_block_sizes = [block_size]
     scheduler.transfer_id_to_request_id = {}
     scheduler._reqs_need_recv = {}
+    scheduler._reqs_need_abort = {}
     scheduler._reqs_need_save = {}
     scheduler._reqs_need_pending_save = {}
     scheduler._req_kv_params = {}
@@ -1276,6 +1279,33 @@ def test_worker_layer_to_group_routing(mock_parallel_groups):
     assert worker.layer_to_group == {"full0": 0, "sw0": 1}
 
 
+@pytest.mark.parametrize("read_mode", [False, True], ids=["write", "read"])
+@pytest.mark.parametrize("role", ["kv_producer", "kv_consumer"])
+def test_worker_accepts_decode_context_parallelism(
+    mock_parallel_groups, monkeypatch, role, read_mode
+):
+    """Prefill and decode instances with the same DCP size start in either mode."""
+    # The test model has no attention backend with DCP; an MLA model's would.
+    monkeypatch.setattr(
+        "vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_connector."
+        "get_current_attn_backends",
+        lambda vllm_config: [SimpleNamespace(get_name=lambda: "ROCM_AITER_MLA")],
+    )
+    vllm_config = create_vllm_config(role=role, read_mode=read_mode)
+    vllm_config.parallel_config.decode_context_parallel_size = 2
+    assert vllm_config.kv_transfer_config is not None
+    vllm_config.kv_transfer_config.kv_connector_extra_config.update(
+        {
+            "http_port": _find_free_port(),
+            "handshake_port": _find_free_port(),
+            "notify_port": _find_free_port(),
+        }
+    )
+    with set_current_vllm_config(vllm_config):
+        worker = FakeMoRIIOConnectorWorker(vllm_config, "engine0", hand_shake_latency=0)
+    assert (worker.dcp_size, worker.cp_kv_cache_interleave_size) == (2, 1)
+
+
 def _pp_producer_config(pp_size: int, kv_cache_layout: str = "LBNHC") -> VllmConfig:
     vllm_config = create_vllm_config(role="kv_producer")
     vllm_config.parallel_config.pipeline_parallel_size = pp_size
@@ -1305,6 +1335,7 @@ def test_pipeline_stage_has_its_own_engine_and_ports(mock_parallel_groups, pp_ra
     # One TP rank per stage, so stage s sits at offset s.
     assert worker.side_channel_port == 12347 + pp_rank
     assert worker.notify_port == 12348 + pp_rank
+    assert worker.moriio_engine is not None
     assert worker.moriio_engine.get_engine_desc().key.endswith(f":tp0:dp0:pp{pp_rank}")
 
 
