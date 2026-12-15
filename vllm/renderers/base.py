@@ -50,9 +50,10 @@ from vllm.multimodal.processing import BaseMultiModalProcessor
 from vllm.multimodal.processing import ProcessorInputs as MMProcessorInputs
 from vllm.multimodal.registry import MultiModalTimingRegistry
 from vllm.tokenizers import TokenizerLike
-from vllm.tokenizers.hf import HfTokenizer, maybe_make_thread_pool
+from vllm.tokenizers.hf import HfTokenizer, get_encoding_offsets, maybe_make_thread_pool
 from vllm.utils.async_utils import make_async
 from vllm.utils.counter import AtomicCounter
+from vllm.utils.mistral import is_mistral_tokenizer
 from vllm.utils.torch_utils import set_default_torch_num_threads
 from vllm.v1.metrics.stats import MultiModalCacheStats
 
@@ -66,13 +67,18 @@ from .inputs import (
     TokPrompt,
 )
 from .inputs.preprocess import extract_target_prompt
-from .params import ChatParams, TokenizeParams
+from .params import ChatParams, TokenizeParams, merge_kwargs
+from .types import ChatTemplateConfig, MultiModalRequestPolicy
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
     from vllm.renderers.chat_utils import (
         ChatCompletionMessageParam,
         ConversationMessage,
+    )
+    from vllm.renderers.fingerprint import (
+        RenderFingerprint,
+        RenderFingerprintSettings,
     )
 
 logger = init_logger(__name__)
@@ -117,22 +123,6 @@ class _SwappableExecutor(Executor):
 class BaseRenderer(ABC, Generic[_T]):
     _server_owned_chat_template_kwargs: ClassVar[frozenset[str]] = frozenset()
 
-    def validate_request_chat_template(self) -> None:
-        """Check whether this renderer accepts template source from a request."""
-
-    @classmethod
-    def validate_request_chat_template_kwargs(
-        cls, kwargs: Mapping[str, Any] | None
-    ) -> None:
-        if kwargs is None:
-            return
-        if reserved := cls._server_owned_chat_template_kwargs & kwargs.keys():
-            raise VLLMValidationError(
-                "chat_template_kwargs contains server-owned tokenizer options: "
-                f"{', '.join(sorted(reserved))}.",
-                parameter="chat_template_kwargs",
-            )
-
     def __init__(self, config: "VllmConfig", tokenizer: _T | None) -> None:
         super().__init__()
 
@@ -149,6 +139,9 @@ class BaseRenderer(ABC, Generic[_T]):
             tokenizer = copy.copy(tokenizer)
             self._prepare_tokenizer(tokenizer)
         self.tokenizer = tokenizer
+        self.chat_template_config = ChatTemplateConfig()
+        self.mm_request_policy = MultiModalRequestPolicy()
+        self.fingerprint_settings: RenderFingerprintSettings | None = None
 
         # Background multimodal warmup task (a future returned by
         # _mm_executor) so it overlaps engine-core initialization while
@@ -256,6 +249,27 @@ class BaseRenderer(ABC, Generic[_T]):
         if isinstance(self.tokenizer, HfTokenizer):
             maybe_make_thread_pool(self.tokenizer, pool_workers + 1)
 
+    def set_chat_template_config(self, config: ChatTemplateConfig | None) -> None:
+        """Replace startup template defaults, or reset them with None."""
+        self.chat_template_config = config or ChatTemplateConfig()
+
+    def set_mm_request_policy(self, policy: MultiModalRequestPolicy) -> None:
+        self.mm_request_policy = policy
+
+    def set_fingerprint_settings(self, settings: "RenderFingerprintSettings") -> None:
+        """Give the renderer the server settings its fingerprint records."""
+        self.fingerprint_settings = settings
+        self.__dict__.pop("fingerprint", None)
+
+    @cached_property
+    def fingerprint(self) -> "RenderFingerprint | None":
+        """The render fingerprint (layout `rf1`), or None without one."""
+        from .fingerprint import compute_render_fingerprint
+
+        if self.fingerprint_settings is None:
+            return None
+        return compute_render_fingerprint(self, self.fingerprint_settings)
+
     def _prepare_tokenizer(self, tokenizer: HfTokenizer) -> None:
         """Modify the renderer's copy of an HF tokenizer before it is pooled.
 
@@ -263,6 +277,10 @@ class BaseRenderer(ABC, Generic[_T]):
         copies.
         """
         return
+
+    @cached_property
+    def is_mistral_tokenizer(self) -> bool:
+        return is_mistral_tokenizer(self.tokenizer)
 
     def get_tokenizer(self) -> _T:
         tokenizer = self.tokenizer
@@ -403,7 +421,7 @@ class BaseRenderer(ABC, Generic[_T]):
             future.result()
             self._mm_warmup_future = None
 
-    def warmup(self, chat_params: ChatParams) -> None:
+    def warmup(self, chat_params: ChatParams | None = None) -> None:
         """Warm up this renderer to avoid first-request latency.
 
         For chat requests:
@@ -416,6 +434,12 @@ class BaseRenderer(ABC, Generic[_T]):
         it — already ran it.
         """
         from vllm.exceptions import ChatTemplateResolutionError
+
+        if chat_params is None:
+            config = self.chat_template_config
+            chat_params = (
+                config.to_chat_params() if config is not None else ChatParams()
+            )
 
         # prevent MM processor hangs
         with set_default_torch_num_threads(1):
@@ -571,6 +595,7 @@ class BaseRenderer(ABC, Generic[_T]):
 
         return TokenizeParams(
             max_total_tokens=model_config.max_model_len,
+            max_output_tokens=None if model_config.runner_type == "generate" else 0,
             do_lower_case=encoder_config.get("do_lower_case", False),
             add_special_tokens=True,
         )
@@ -586,9 +611,103 @@ class BaseRenderer(ABC, Generic[_T]):
 
         return TokenizeParams(
             max_total_tokens=model_config.max_model_len,
+            max_output_tokens=None if model_config.runner_type == "generate" else 0,
             do_lower_case=encoder_config.get("do_lower_case", False),
             add_special_tokens=False,
         )
+
+    def resolve_chat_params(
+        self,
+        chat_params: ChatParams,
+        *,
+        template_config: "ChatTemplateConfig | None" = None,
+        template_kwargs: dict[str, Any] | None = None,
+        mm_processor_kwargs: dict[str, Any] | None = None,
+    ) -> ChatParams:
+        """Resolve request reasoning effort and apply startup defaults."""
+        config = template_config or self.chat_template_config
+        # Drop unset values even when there are no defaults to merge with, so that
+        # the template and the parsers read the same kwargs.
+        chat_params = replace(
+            chat_params,
+            chat_template_kwargs=merge_kwargs(None, chat_params.chat_template_kwargs),
+        )
+        effort = chat_params.reasoning_effort
+        if config is not None:
+            effort = config.resolve_reasoning_effort(effort)
+        if effort is not None:
+            kwargs = merge_kwargs(
+                chat_params.chat_template_kwargs, {"reasoning_effort": effort}
+            )
+            kwargs.setdefault("enable_thinking", effort != "none")
+            chat_params = replace(
+                chat_params, chat_template_kwargs=kwargs, reasoning_effort=None
+            )
+        defaults = None
+        if config is not None:
+            defaults = config.default_chat_template_kwargs
+            chat_params = replace(
+                chat_params,
+                chat_template=chat_params.chat_template or config.chat_template,
+                chat_template_content_format=(
+                    config.chat_template_content_format
+                    if chat_params.chat_template_content_format == "auto"
+                    else chat_params.chat_template_content_format
+                ),
+            )
+        if template_kwargs:
+            defaults = merge_kwargs(defaults, template_kwargs)
+        return chat_params.with_defaults(
+            defaults, default_mm_processor_kwargs=mm_processor_kwargs
+        )
+
+    def validate_chat_template(
+        self,
+        request_chat_template: str | None,
+        chat_template_kwargs: dict[str, Any] | None,
+        *,
+        template_config: "ChatTemplateConfig | None" = None,
+    ) -> None:
+        """Enforce the configured trust policy for request-supplied templates."""
+        from .chat_utils.chat_template import has_request_chat_template
+
+        if not has_request_chat_template(request_chat_template, chat_template_kwargs):
+            return
+        config = template_config or self.chat_template_config
+        if config is None or not config.trust_request_chat_template:
+            raise VLLMValidationError(
+                "Chat template is passed with request, but "
+                "--trust-request-chat-template is not set. "
+                "Refused request with untrusted chat template."
+            )
+        self.validate_request_chat_template()
+
+    def validate_request_mm_kwargs(
+        self,
+        *,
+        mm_processor_kwargs: dict[str, Any] | None,
+        media_io_kwargs: dict[str, dict[str, Any]] | None,
+    ) -> None:
+        """Reject untrusted per-request multimodal kwarg overrides."""
+        self.mm_request_policy.validate(
+            mm_processor_kwargs=mm_processor_kwargs, media_io_kwargs=media_io_kwargs
+        )
+
+    def validate_request_chat_template(self) -> None:
+        """Check whether this renderer accepts template source from a request."""
+
+    @classmethod
+    def validate_request_chat_template_kwargs(
+        cls, kwargs: Mapping[str, Any] | None
+    ) -> None:
+        if kwargs is None:
+            return
+        if reserved := cls._server_owned_chat_template_kwargs & kwargs.keys():
+            raise VLLMValidationError(
+                "chat_template_kwargs contains server-owned tokenizer options: "
+                f"{', '.join(sorted(reserved))}.",
+                parameter="chat_template_kwargs",
+            )
 
     # Step 1: Convert raw inputs to prompts
     def render_prompt(
@@ -667,7 +786,7 @@ class BaseRenderer(ABC, Generic[_T]):
         params: "TokenizeParams",
     ) -> bool:
         return (
-            params.return_token_offsets
+            (params.return_token_offsets or params.retain_token_offsets)
             and self._can_produce_offsets()
             and not prompt.get("multi_modal_data")
             and not prompt.get("multi_modal_uuids")
@@ -721,15 +840,21 @@ class BaseRenderer(ABC, Generic[_T]):
         params: TokenizeParams,
     ) -> TokensPrompt:
         tokenizer = self.get_tokenizer()
+        text = prompt["prompt"]
         want_offsets = self._wants_offsets(prompt, params)
+        explicit = want_offsets and params.return_token_offsets
         kwargs = params.get_encode_kwargs()
-        if want_offsets:
-            kwargs = {**kwargs, "return_offsets_mapping": True}
-        encoding = tokenizer(prompt["prompt"], **kwargs)
+        if explicit:
+            kwargs["return_offsets_mapping"] = True
+        encoding = tokenizer(text, **kwargs)
         return self._build_tokens_prompt(
             encoding["input_ids"],
             prompt,
-            offset_mapping=encoding["offset_mapping"] if want_offsets else None,
+            offset_mapping=(
+                get_encoding_offsets(encoding, tokenizer, text, required=explicit)
+                if want_offsets
+                else None
+            ),
         )
 
     def _tokenize_text_prompt(
@@ -777,6 +902,8 @@ class BaseRenderer(ABC, Generic[_T]):
         prompt: SingletonDictPrompt,
         params: TokenizeParams,
     ) -> SingletonTokPrompt:
+        # Tokenization and truncation must not replace caller-owned fields.
+        prompt = copy.copy(prompt)
         tokenizer_truncated = False
         if "prompt_token_ids" not in prompt and "prompt_embeds" not in prompt:
             if not isinstance(prompt.get("prompt"), str):
@@ -829,6 +956,8 @@ class BaseRenderer(ABC, Generic[_T]):
         prompt: SingletonDictPrompt,
         params: TokenizeParams,
     ) -> SingletonTokPrompt:
+        # Tokenization and truncation must not replace caller-owned fields.
+        prompt = copy.copy(prompt)
         tokenizer_truncated = False
         if "prompt_token_ids" not in prompt and "prompt_embeds" not in prompt:
             if not isinstance(prompt.get("prompt"), str):
@@ -1002,12 +1131,13 @@ class BaseRenderer(ABC, Generic[_T]):
     ) -> MultiModalUUIDItems:
         model_config = self.model_config
 
-        # Skip content hashing when both caches are disabled, but preserve
-        # explicit UUIDs used to identify embeddings across EC instances.
+        # Request-local IDs are unsafe for an EC cache shared by replicas.
+        ec_config = self.config.ec_transfer_config
         if (
             model_config.multimodal_config
             and model_config.multimodal_config.mm_processor_cache_gb == 0
             and not self.config.cache_config.enable_prefix_caching
+            and (ec_config is None or not ec_config.is_ec_transfer_instance)
         ):
             mm_uuid_items = dict(mm_uuid_items)
             for modality, data_count in mm_data_items.get_all_counts().items():
@@ -1062,9 +1192,30 @@ class BaseRenderer(ABC, Generic[_T]):
         with set_default_torch_num_threads():
             mm_inputs = mm_processor.apply(mm_processor_inputs, mm_timing_ctx)
 
+        if skip_mm_cache:
+            mm_inputs["skip_mm_cache"] = True
+
         self.update_mm_cache_stats()
 
         return mm_inputs
+
+    @staticmethod
+    def _attach_prompt_metadata(
+        engine_input: TokensInput | MultiModalInput, prompt: TokensPrompt
+    ) -> TokensInput | MultiModalInput:
+        if (prompt_text := prompt.get("prompt")) is not None:
+            engine_input["prompt"] = prompt_text
+        if cache_salt := prompt.get("cache_salt"):
+            engine_input["cache_salt"] = cache_salt
+        if engine_input["type"] == "token":
+            if (offsets := prompt.get("prompt_token_offsets")) is not None:
+                engine_input["prompt_token_offsets"] = offsets
+            if (added := prompt.get("prompt_added_token_mask")) is not None:
+                engine_input["prompt_added_token_mask"] = added
+            if (echo_mask := prompt.get("prompt_echo_mask")) is not None:
+                engine_input["prompt_echo_mask"] = echo_mask
+
+        return engine_input
 
     def _process_tokens(
         self,
@@ -1090,22 +1241,7 @@ class BaseRenderer(ABC, Generic[_T]):
         else:
             engine_input = tokens_input(prompt_token_ids)
 
-        if (prompt_text := prompt.get("prompt")) is not None:
-            engine_input["prompt"] = prompt_text
-        if cache_salt := prompt.get("cache_salt"):
-            engine_input["cache_salt"] = cache_salt
-        # Narrow the union — `prompt_token_offsets` is only on TokensInput.
-        if engine_input["type"] == "token" and (
-            (offsets := prompt.get("prompt_token_offsets")) is not None
-        ):
-            engine_input["prompt_token_offsets"] = offsets
-
-        if engine_input["type"] == "token" and (
-            (echo_mask := prompt.get("prompt_echo_mask")) is not None
-        ):
-            engine_input["prompt_echo_mask"] = echo_mask
-
-        return engine_input
+        return self._attach_prompt_metadata(engine_input, prompt)
 
     def _process_embeds(self, prompt: EmbedsPrompt) -> EmbedsInput:
         if not self.model_config.enable_prompt_embeds:
@@ -1162,22 +1298,7 @@ class BaseRenderer(ABC, Generic[_T]):
         else:
             engine_input = tokens_input(prompt_token_ids)
 
-        if (prompt_text := prompt.get("prompt")) is not None:
-            engine_input["prompt"] = prompt_text
-        if cache_salt := prompt.get("cache_salt"):
-            engine_input["cache_salt"] = cache_salt
-        # Narrow the union — `prompt_token_offsets` is only on TokensInput.
-        if engine_input["type"] == "token" and (
-            (offsets := prompt.get("prompt_token_offsets")) is not None
-        ):
-            engine_input["prompt_token_offsets"] = offsets
-
-        if engine_input["type"] == "token" and (
-            (echo_mask := prompt.get("prompt_echo_mask")) is not None
-        ):
-            engine_input["prompt_echo_mask"] = echo_mask
-
-        return engine_input
+        return self._attach_prompt_metadata(engine_input, prompt)
 
     def _truncate_expanded_prompt(
         self,

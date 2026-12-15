@@ -607,27 +607,6 @@ def _ra_scale_cg(addr, *, loc=None, ip=None):
 
 
 @dsl_user_op
-def _ra_e4m3x4(w, *, loc=None, ip=None):
-    """4 packed E4M3 (byte 0 first) -> 4 fp32 (exact)"""
-    from cutlass._mlir.dialects import llvm as _llvm
-    from cutlass._mlir.extras import types as _T
-
-    out = _asm(
-        _llvm.StructType.get_literal([_T.f32()] * 4),
-        [cutlass.Int32(w)],
-        "{\n\t.reg .b16 lo, hi, a, b, c, d;\n\t.reg .b32 h0, h1;\n\tmov.b32 {lo, hi}, $4;\n\t"
-        "cvt.rn.f16x2.e4m3x2 h0, lo;\n\tcvt.rn.f16x2.e4m3x2 h1, hi;\n\tmov.b32 {a, b}, h0;\n\t"
-        "mov.b32 {c, d}, h1;\n\tcvt.f32.f16 $0, a;\n\tcvt.f32.f16 $1, b;\n\tcvt.f32.f16 $2, c;\n\t"
-        "cvt.f32.f16 $3, d;\n\t}",
-        "=f,=f,=f,=f,r",
-        side=False,
-        loc=loc,
-        ip=ip,
-    )
-    return _f4(out, loc, ip)
-
-
-@dsl_user_op
 def _ra_f(op, a, b, *, loc=None, ip=None):
     from cutlass._mlir.extras import types as _T
 
@@ -727,37 +706,6 @@ def _ra_bfly(x, off, *, loc=None, ip=None):
 
 
 @dsl_user_op
-def _ra_entry(tid, mb0, mb1, dst, src_a, src_r, *, loc=None, ip=None):
-    """Thread 0: init both W'' barriers, the first half (experts 0-3, 64 KB) by 4 bulk copies on mb0; L2 prefetch of the
-    CTA's r blob"""
-    cp = "".join(
-        f"\t@p cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes [$3+{16384 * i}], "
-        f"[$4+{16384 * i}], 16384, [$1];\n"
-        for i in range(RA_A_BYTES // 2 // 16384)
-    )
-    _asm(
-        None,
-        [
-            cutlass.Int32(tid),
-            cutlass.Int32(mb0),
-            cutlass.Int32(mb1),
-            cutlass.Int32(dst),
-            cutlass.Int64(src_a),
-            cutlass.Int64(src_r),
-        ],
-        "{\n\t.reg .pred p;\n\tsetp.eq.u32 p, $0, 0;\n\t@p mbarrier.init.shared::cta.b64 [$1], 1;\n\t"
-        "@p mbarrier.init.shared::cta.b64 [$2], 1;\n\t"
-        "@p fence.mbarrier_init.release.cluster;\n\t@p fence.proxy.async.shared::cta;\n\t"
-        f"@p mbarrier.arrive.expect_tx.shared::cta.b64 _, [$1], {RA_A_BYTES // 2};\n"
-        + cp
-        + f"\t@p cp.async.bulk.prefetch.L2.global [$5], {RA_R_BYTES};\n\t}}",
-        "r,r,r,r,l,l,~{memory}",
-        loc=loc,
-        ip=ip,
-    )
-
-
-@dsl_user_op
 def _ra_st_tag1(addr, tag, z, on, *, loc=None, ip=None):
     """TP4: one rx word (part 0 = a + r) of one (token, src, expert): tag << 32 | fp32, relaxed sys"""
     _asm(
@@ -805,10 +753,6 @@ def _ra_exit(*, loc=None, ip=None):
 # ---- router CTAs hold W'' and W' in smem (one bulk burst at entry), one FMA pass each ----
 RA_R_OFF = RA_A_BYTES  # W' slice after the W'' slice
 RA_RG = 2  # r-part experts per pass above 4 rows
-
-
-def _al(x: int, a: int) -> int:
-    return (x + a - 1) // a * a
 
 
 RC_A0 = 8  # TP4: all 8 W'' experts loaded in the entry burst (beside W' in the ring); the rest after the r-part, over W'

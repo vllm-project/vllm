@@ -7,7 +7,10 @@ import math
 import torch
 from torch import nn
 
-from vllm.compilation.breakable_cudagraph import eager_break_during_capture
+from vllm.compilation.breakable_cudagraph import (
+    BreakableCUDAGraphCapture,
+    eager_break_during_capture,
+)
 from vllm.model_executor.layers.rotary_embedding.mrope import apply_interleaved_rope
 from vllm.models.deepseek_v32.common.kernels import fused_norm_rope
 from vllm.triton_utils import tl, triton
@@ -18,6 +21,13 @@ def _bind_token_rope(
     rotary_emb: nn.Module, rows: tuple[torch.Tensor, torch.Tensor]
 ) -> None:
     """Keep this graph's rows alive and restore them before eager indexers."""
+    if (
+        BreakableCUDAGraphCapture.is_active()
+        and not torch.cuda.is_current_stream_capturing()
+    ):
+        # The segment that builds the rows is only recorded while capturing,
+        # and eager indexers use rows[0] as an index: write it now.
+        torch.arange(rows[0].shape[0], out=rows[0])
     rotary_emb._hy4_token_rope = rows
 
 

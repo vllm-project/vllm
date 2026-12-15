@@ -265,7 +265,7 @@ class DraftModelSpeculator(BaseSpeculator):
 
         self.draft_watermarker: DraftWatermarker | None = None
         watermark_config = getattr(vllm_config, "watermark_config", None)
-        if watermark_config is not None:
+        if watermark_config is not None and self.use_draft_logits:
             watermarker = create_watermarker(watermark_config)
             self.draft_watermarker = create_speculative_draft_watermarker(
                 watermarker,
@@ -560,7 +560,11 @@ class DraftModelSpeculator(BaseSpeculator):
                 if dcp_local_seq_lens is None
                 else dcp_local_seq_lens[:num_reqs_padded]
             ),
-            max_seq_len=min(self.draft_max_seq_len, self.max_model_len),
+            # A FULL replay runs kernels captured with max_model_len (see
+            # capture), so its metadata must be built for the same length.
+            max_seq_len=self.max_model_len
+            if batch_desc.cg_mode == CUDAGraphMode.FULL
+            else min(self.draft_max_seq_len, self.max_model_len),
             block_tables=block_tables,
             slot_mappings=slot_mappings,
             kv_cache_config=self.kv_cache_config,
@@ -797,6 +801,11 @@ class DraftModelSpeculator(BaseSpeculator):
                 self.block_tables.cp_rank,
                 self.block_tables.cp_interleave,
             )
+        # With DCP the groups keep their own update.
+        elif self.model_state.update_draft_decode_metadata(
+            self.attn_groups, attn_metadata
+        ):
+            return
         for groups in self.attn_groups:
             for group in groups:
                 group.update_draft_decode_metadata(attn_metadata)
