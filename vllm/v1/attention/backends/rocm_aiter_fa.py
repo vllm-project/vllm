@@ -55,8 +55,15 @@ logger = init_logger(__name__)
 _PARTITION_SIZE_ROCM = 256
 
 
+_CP_TOKENS_PER_ITER_ROCM = 32 * 1024
+
+
 def _cp_tokens_per_iter_rocm() -> int:
-    val = envs.VLLM_ROCM_AITER_FA_CP_TOKENS_PER_ITER
+    val = (
+        envs.VLLM_ROCM_AITER_FA_CP_TOKENS_PER_ITER
+        if envs.is_set("VLLM_ROCM_AITER_FA_CP_TOKENS_PER_ITER")
+        else _CP_TOKENS_PER_ITER_ROCM
+    )
     if val <= 0:
         raise ValueError(
             f"VLLM_ROCM_AITER_FA_CP_TOKENS_PER_ITER must be > 0, got {val}"
