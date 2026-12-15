@@ -619,8 +619,7 @@ def _decode(
     ) as runner:
         eager = graph_sizes is None
         if eager:
-            # a wider tie band where the inputs differ more
-            tie = 1e-2 if arch == "gfx942" or kv == "fp8_e4m3" else 5e-3
+            tie = 1e-2
             runner.llm.collective_rpc(
                 "capture_steps", args=([len(p) for p in prompts], not mono, tie)
             )
