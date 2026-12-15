@@ -3029,9 +3029,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
 def gdn_in_proj_qkvzba(
     x: torch.Tensor, weight: torch.Tensor, ba_size: int
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """(qkvz, ba) from the merged [q, k, v, z, b, a] weight. Up to
-    MAX_FUSED_IN_PROJ_QKVZBA_TOKENS tokens one dual split-K GEMM writes both, with
-    ba as [GDN_IN_PROJ_BA_SPLITS, T, ba_size] fp32 partials; above it two GEMMs."""
+    """(qkvz, ba); ba is fp32 split-K partials up to MAX_FUSED_IN_PROJ_QKVZBA_TOKENS."""
     qkvz_size = weight.size(0) - ba_size
     if x.size(0) > MAX_FUSED_IN_PROJ_QKVZBA_TOKENS:
         return (

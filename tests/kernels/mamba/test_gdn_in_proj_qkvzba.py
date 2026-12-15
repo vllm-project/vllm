@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""The fused GDN input projection matches one dense GEMM on both sides of the
-dual split-K / two-GEMM token threshold."""
+"""The fused GDN in_proj matches a dense GEMM on both sides of the token threshold."""
 
 import pytest
 import torch

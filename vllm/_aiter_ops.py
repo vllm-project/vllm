@@ -3024,8 +3024,7 @@ class rocm_aiter_ops:
     @classmethod
     @if_aiter_supported
     def is_fused_gdn_in_proj_dual_splitk_available(cls) -> bool:
-        """Dual split-K GEMM for the fused GDN in_proj, with a fused GDN decode
-        kernel that sums its split-K ba partials."""
+        """Dual split-K GEMM plus a fused GDN decode that sums its ba partials."""
         if not cls.is_fused_gdn_decode_enabled():
             return False
         try:
