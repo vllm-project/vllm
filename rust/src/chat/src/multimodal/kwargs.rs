@@ -118,7 +118,8 @@ pub(super) fn dmm_family(spec: &ProcessorSpec, sampling_rate: Option<u32>) -> Op
         | ProcessorSpec::Llava(_)
         | ProcessorSpec::LlavaNext(_)
         | ProcessorSpec::Phi3V(_)
-        | ProcessorSpec::Step3Vl(_) => (None, image_only),
+        | ProcessorSpec::Step3Vl(_)
+        | ProcessorSpec::NemotronVl(_) => (None, image_only),
         ProcessorSpec::Llama4(spec) => (None, [Some(spec.image_id), None, None]),
         ProcessorSpec::MuseSpark(_) => (Some(Arc::new(muse_spark)), image_only),
         ProcessorSpec::Inkling(_) => (None, image_only),
