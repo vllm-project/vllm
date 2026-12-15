@@ -41,7 +41,6 @@ from vllm.models.ergo.amd.mono.common import copies as CP
 from vllm.models.ergo.amd.mono.common import guard
 from vllm.models.ergo.amd.mono.common.plan import kernel_sources, key_tuple
 from vllm.models.ergo.amd.mono.common.precompile import run_compiled
-from vllm.models.ergo.amd.mono.common.stamps import TL_POINTS, stamp, timeline_row
 from vllm.models.ergo.amd.mono.common.sync import (
     Mailbox,
     preg,
@@ -74,13 +73,6 @@ class LayerBuild(msgspec.Struct, frozen=True):
     tp: int = L.TP
     kv_block_size: int = 16
     eps: float = 1e-12
-    # the wait this rank stalls at (0: none), once fault_after steps have run
-    fault_site: int = 0
-    fault_after: int = 0
-    # False: a failed wait keeps the launch running and leaves its error words
-    stop: bool = True
-    # tests: per-CTA stage stamps (`common.stamps`) in the scratch's TL region
-    timeline: bool = False
     # TP-sharded routed experts (`stages.tpx`): w13 / w13s / w2 / w2s are this
     # rank's slices of every expert, enorm every expert's scale
     tpx: bool = False
@@ -176,7 +168,6 @@ def scratch_layout(s: int, tp: int = L.TP) -> dict:
         ("hs", s * si * 2),
         ("inter", picks * L.INTER),
         ("inters", picks * E.INTERS_WORDS * 4),
-        ("tl", BLOCKS * TL_POINTS * 8),
     ):
         lay |= pair_layout([(name, nbytes // 8)], 16, scratch_bytes(lay))
     # the ready flags, `common.copies` copies each
@@ -398,9 +389,6 @@ def build_layer(key: LayerBuild):
                 rank=rank,
                 npes=tp,
                 flags_offset=FLAGS_OFF,
-                fault_site=key.fault_site or None,
-                fault_after=key.fault_after,
-                stop=key.stop,
             )
         ):
             c: dict[str, Any] = {
@@ -505,9 +493,6 @@ def build_layer(key: LayerBuild):
                 }
             if tid < 4:
                 fx.ptr_store(fx.Int32(0), c["dnc"] + tid)
-            if const_expr(key.timeline):
-                c["tl"] = timeline_row(scratch, scr["tl"][0], bid)
-            stamp(c, 0)
             is_r = (bid >= R0) & (bid < R0 + R.R_TASKS)
             is_u = (bid >= U0) & (bid < U0 + SH.UP_CTAS)
             # ---- wo and its all-reduce push, then the router's and the shared
@@ -516,40 +501,28 @@ def build_layer(key: LayerBuild):
             if is_r:
                 issued = B.o_issue(c)
                 B.run_oproj(c, issued)
-                stamp(c, 17)
                 rops = R.router_loads(c, bid - R0)
                 B.wait_x(c)
-                stamp(c, 5)
                 R.stage_router(c, bid - R0, rops)
-                stamp(c, 6)
             if is_u:
                 issued = B.o_issue(c)
                 B.run_oproj(c, issued)
-                stamp(c, 17)
                 uops = SH.up_loads(c, bid - U0)
                 B.wait_x(c)
-                stamp(c, 5)
                 SH.stage_up(c, bid - U0, uops)
-                stamp(c, 6)
             if ~(is_r | is_u):
                 B.run_oproj(c, B.o_issue(c))
-                stamp(c, 17)
-            stamp(c, 1)
             if bid < NRED:
                 B.stage_attn_boundary(c, bid)
-                stamp(c, 4)
             # ---- the route and routed experts start immediately without
             # waiting for shared_up (CTAs 0..127 overlap ug with 128..255's
             # shared_up); shared_down runs after run_down / stage_enorm so
             # wait_hs is free, rstd hand-off is hidden, and AR2 overlaps combine.
             B.wait_x(c)
-            stamp(c, 7)
             R.local_route(c)
             nu = R.load_union(c, tpx)
-            stamp(c, 8)
             X = TX if tpx else E
             w0 = X.run_ug(c, nu)
-            stamp(c, 11)
             # the shared down's weights (EP: in flight under the last
             # slot; TPX: after the SSQE pushes)
             dops = X.run_down(
@@ -558,23 +531,17 @@ def build_layer(key: LayerBuild):
                 w0,
                 lambda: [SH.down_loads(c, bid + BLOCKS * j) for j in range(2)],
             )
-            stamp(c, 13)
             # TPX: the enorm on the CTAs that finish down first, after
             # their shared down
             if const_expr(not tpx):
                 X.stage_enorm(c)
-                stamp(c, 14)
             SH.wait_hs(c)
             SH.stage_down_pair(c, bid, bid + BLOCKS, dops)
-            stamp(c, 9)
             if const_expr(tpx):
                 X.stage_enorm(c)
-                stamp(c, 14)
             X.stage_combine(c)
-            stamp(c, 15)
             if bid < NRED:
                 B.stage_ffn_boundary(c, bid)
-                stamp(c, 16)
                 # OUTF: for the next layer's front and the INTER re-arm
                 CP.publish(c, "outf", bid)
             # ---- the next layer's attention front (`front` != 0)
@@ -588,11 +555,9 @@ def build_layer(key: LayerBuild):
                         F.stage_gemv(c, bid - F.F0 + F.GEMV_CTAS, fops2)
                     else:
                         F.stage_gemv(c, bid - F.F0, fops)
-                    stamp(c, 20)
                 if (bid >= F.N0) & (bid < F.N0 + F.heads(tp) * hg):
                     h = bid - F.N0
                     F.stage_head(c, h % F.heads(tp), h // F.heads(tp), hg)
-                    stamp(c, 21)
             # the CTAs past the heads re-arm INTER (`E.inter_ready`)
             ra0 = F.N0 + F.heads(tp) * hg
             if bid >= ra0:

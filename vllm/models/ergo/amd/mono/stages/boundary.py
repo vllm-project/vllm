@@ -25,7 +25,6 @@ from flydsl.expr.typing import T
 from vllm.models.ergo.amd.mono import layout as L
 from vllm.models.ergo.amd.mono.base import WAVES, row_sum
 from vllm.models.ergo.amd.mono.common import copies as CP
-from vllm.models.ergo.amd.mono.common.stamps import stamp
 from vllm.models.ergo.amd.mono.ops import (
     CM_DEV,
     bf16_pair,
@@ -361,11 +360,9 @@ def stage_attn_boundary(c, j):
             _stage_stats(c, t, tt < s, sums)
         else:
             _put_stats(c, c["stat1"], j, t, tt < s, sums)
-    stamp(c, 2)
     if const_expr(folds(c)):
         push_stats(c, "st1", j, 4)
     load_stats(c, c["peer"]["st1_own"] if folds(c) else c["stat1"], 4)
-    stamp(c, 3)
     fw0, fw1 = _f2(a["ffn_w"], col)
     for p in range_constexpr(np_):
         tt = tid // 64 + WAVES * p
@@ -462,11 +459,9 @@ def stage_ffn_boundary(c, j):
             _stage_stats(c, t, tt < s, sums)
         else:
             _put_stats(c, c["stat2"], j, t, tt < s, sums)
-    stamp(c, 18)
     if const_expr(folds(c)):
         push_stats(c, "st2", j, 10)
     load_stats(c, c["peer"]["st2_own"] if folds(c) else c["stat2"], 10)
-    stamp(c, 19)
     nw0, nw1 = _f2(a["next_w"], col)
     for p in range_constexpr(np_):
         tt = tid // 64 + WAVES * p

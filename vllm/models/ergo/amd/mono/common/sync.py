@@ -56,57 +56,26 @@ def _spin(load_all, pending, guarded=True, first=None):
     site = g.next_site()
     # bound before the traced loops: a local whose method a loop calls becomes
     # loop state
-    deadline_of, stopped, fail, note_peer = g.deadline, g.stopped, g.fail, g.note_peer
+    stopped, fail, note_peer = g.stopped, g.fail, g.note_peer
     v = _first_load(load_all, first)
-    if const_expr(g.stop and g.fault_site != site):
-        # a failed check stops the launch inside the loop, so the loop carries no stop
-        # value: one copies the polled words every poll and spills at large batches
-        scalar_deadline, has_peers = g.scalar_deadline, g.has_peers
-        t0 = fx.Int64(0)
-        polls = fx.Int32(0)
-        while pending(v):
-            rocdl.s_sleep(1)
-            v = load_all()
-            polls = uniform(polls + 1)
-            if (polls & (CHECK_POLLS - 1)) == 0:
-                now = guard.clock()
-                t0 = (polls == CHECK_POLLS).select(now, t0)
-                if fx.Int32((now - t0) >> guard.TICK_SHIFT) > scalar_deadline():
-                    fail(site)
-                # a failed wait on this GPU has stopped the launch already
-                if const_expr(has_peers):  # noqa: SIM102
-                    if stopped():
-                        note_peer()
-        return v
-    stop = fx.Int32(0)  # 1: this wait timed out; 2: a failure elsewhere
-    if const_expr(g.fault_site == site):
-        # a test build's fault injection (`LayerBuild.fault_site`): once armed,
-        # this rank stalls here until the deadline
-        armed = g.armed()
-        t0 = guard.clock()
-        deadline = deadline_of()
-        while armed & (stop == 0):
-            rocdl.s_sleep(1)
-            v = load_all()
-            late = (guard.clock() - t0) > deadline
-            stop = late.select(fx.Int32(1), stopped().select(fx.Int32(2), fx.Int32(0)))
-    # a wait the data reaches within CHECK_POLLS polls checks nothing; the deadline
-    # runs from the first check
+    # a failed check stops the launch inside the loop, so the loop carries no stop
+    # value: one copies the polled words every poll and spills at large batches
+    scalar_deadline, has_peers = g.scalar_deadline, g.has_peers
     t0 = fx.Int64(0)
     polls = fx.Int32(0)
-    while pending(v) & (stop == 0):
+    while pending(v):
         rocdl.s_sleep(1)
         v = load_all()
-        polls = polls + 1
+        polls = uniform(polls + 1)
         if (polls & (CHECK_POLLS - 1)) == 0:
             now = guard.clock()
             t0 = (polls == CHECK_POLLS).select(now, t0)
-            late = (now - t0) > deadline_of()
-            stop = late.select(fx.Int32(1), stopped().select(fx.Int32(2), fx.Int32(0)))
-    if stop == 1:
-        fail(site)
-    if stop == 2:
-        note_peer()
+            if fx.Int32((now - t0) >> guard.TICK_SHIFT) > scalar_deadline():
+                fail(site)
+            # a failed wait on this GPU has stopped the launch already
+            if const_expr(has_peers):  # noqa: SIM102
+                if stopped():
+                    note_peer()
     return v
 
 
@@ -114,11 +83,10 @@ def _spin(load_all, pending, guarded=True, first=None):
 def _spin_masked(load, pending, gap, first=None):
     """`_spin` whose re-polls load only what is still pending: `load(v)` re-loads
     the specs of `v` not yet current (`load(None)`: every spec; `first`: its
-    words, issued already). The wait a guard bounds as `_spin`'s stopping branch
-    does; a fault-injection site or an unguarded wait re-polls every spec as
-    `_spin` does."""
+    words, issued already). The wait a guard bounds as `_spin` does; an
+    unguarded wait re-polls every spec as `_spin` does."""
     g = guard.current()
-    if const_expr(g is None or not g.stop or g.fault_site == g._sites + 1):
+    if const_expr(g is None):
         return _spin(lambda: load(None), pending, first=first)
     assert g is not None
     site = g.next_site()

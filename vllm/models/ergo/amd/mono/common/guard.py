@@ -23,7 +23,6 @@ word  meaning
 1-2   the deadline in clock ticks (int64), written by the host at build
 3     `deadline`: 1 + the site of the first wait on this GPU that timed out
 4     `peer`: set when a wait saw a failure elsewhere
-5     `fault`: set by a test build's fault injection (`LayerBuild.fault_site`)
 ====  ======================================================================
 
 A rank's error flags are `FLAG_WORDS` words at `flags_offset` of each rank's
@@ -50,8 +49,7 @@ from vllm.models.ergo.amd.mono.common.ops import clock as clock
 GUARD_DEADLINE = 1  # int64 at words 1-2
 ERR_DEADLINE = 3
 ERR_PEER = 4
-ERR_FAULT = 5
-ERROR_WORDS = (ERR_DEADLINE, ERR_PEER, ERR_FAULT)
+ERROR_WORDS = (ERR_DEADLINE, ERR_PEER)
 GUARD_WORDS = 8  # the epoch buffer's words before the per-CTA marks
 
 FLAG_WORDS = 8  # one a rank; TP 8 at most
@@ -89,8 +87,7 @@ class Guard:
     `epoch`: the launch's epoch buffer address. `own`: this rank's peer
     buffer base and `peers` the table of every rank's (traced), with `rank`,
     `npes` and `flags_offset`; without them a failure stays on this GPU (a
-    launch that never waits on peers). `stop=False` keeps a failed launch
-    running (the one-GPU test reads the words afterwards).
+    launch that never waits on peers). A failed wait stops the launch.
     """
 
     def __init__(
@@ -101,9 +98,6 @@ class Guard:
         rank=None,
         npes=1,
         flags_offset=0,
-        fault_site=None,
-        fault_after=0,
-        stop=True,
     ):
         assert (own is None) == (peers is None), (
             "own and peers come together: a rank reads the flags its peers write"
@@ -115,34 +109,7 @@ class Guard:
         self.rank = rank
         self.npes = npes
         self.flags_offset = flags_offset
-        self.fault_site = fault_site
-        self.fault_after = fault_after
-        self.stop = stop
         self._sites = 0
-
-    def armed(self):
-        """The fault injection's stall is on: `fault_after` launches have run."""
-        ep = fx.Int32(
-            bo.buffer_load(
-                rsrc(self.epoch), 0, vec_width=1, dtype=T.i32, cache_modifier=CM_DEV
-            )
-        )
-        return ep >= fx.Int32(self.fault_after)
-
-    def deadline(self):
-        """The deadline in clock ticks, loaded where a check needs it."""
-        r = rsrc(self.epoch)
-        lo = fx.Int32(
-            bo.buffer_load(
-                r, GUARD_DEADLINE, vec_width=1, dtype=T.i32, cache_modifier=CM_DEV
-            )
-        )
-        hi = fx.Int32(
-            bo.buffer_load(
-                r, GUARD_DEADLINE + 1, vec_width=1, dtype=T.i32, cache_modifier=CM_DEV
-            )
-        )
-        return (fx.Int64(hi) << 32) | (fx.Int64(lo) & fx.Int64(0xFFFFFFFF))
 
     def scalar_deadline(self):
         """The deadline >> `TICK_SHIFT` in an SGPR, so a wait's check needs no VGPRs.
@@ -192,7 +159,7 @@ class Guard:
     def stopped(self):
         """Whether this GPU already failed or saw a peer fail: later waits return
         at once."""
-        own = self._word(ERR_DEADLINE) | self._word(ERR_PEER) | self._word(ERR_FAULT)
+        own = self._word(ERR_DEADLINE) | self._word(ERR_PEER)
         return (own | self.flags()) != 0
 
     def fail(self, site):
@@ -210,22 +177,12 @@ class Guard:
                     cache_modifier=CM_SYS,
                 )
         wait_vmem()
-        if const_expr(self.stop):
-            stop_launch()
+        stop_launch()
 
     def note_peer(self):
         """A wait saw a failure elsewhere: stop the launch (the failed rank flagged
-        everyone), or without the stop keep a sticky `peer` word."""
-        if const_expr(self.stop):
-            stop_launch()
-        else:
-            old = self._word(ERR_PEER)
-            bo.buffer_store(
-                (old == 0).select(fx.Int32(1), old),
-                rsrc(self.epoch),
-                ERR_PEER,
-                cache_modifier=CM_DEV,
-            )
+        everyone)."""
+        stop_launch()
 
 
 _CURRENT: list[Guard | None] = []
