@@ -782,15 +782,19 @@ const STEP3_IM_END_ID: u32 = 151682;
 const STEP3_PATCH_START_ID: u32 = 151683;
 const STEP3_PATCH_END_ID: u32 = 151684;
 const STEP3_PATCH_NEWLINE_ID: u32 = 151685;
+const STEP3_TOKENS: [(&str, u32); 6] = [
+    ("<im_patch>", STEP3_IM_PATCH_ID),
+    ("<im_start>", STEP3_IM_START_ID),
+    ("<im_end>", STEP3_IM_END_ID),
+    ("<patch_start>", STEP3_PATCH_START_ID),
+    ("<patch_end>", STEP3_PATCH_END_ID),
+    ("<patch_newline>", STEP3_PATCH_NEWLINE_ID),
+];
 
 fn step5_vl_chat_tokenizer() -> TestTokenizer {
-    fake_chat_tokenizer()
-        .with_regular_token("<im_patch>", STEP3_IM_PATCH_ID)
-        .with_regular_token("<im_start>", STEP3_IM_START_ID)
-        .with_regular_token("<im_end>", STEP3_IM_END_ID)
-        .with_regular_token("<patch_start>", STEP3_PATCH_START_ID)
-        .with_regular_token("<patch_end>", STEP3_PATCH_END_ID)
-        .with_regular_token("<patch_newline>", STEP3_PATCH_NEWLINE_ID)
+    (STEP3_TOKENS.into_iter()).fold(fake_chat_tokenizer(), |tokenizer, (token, id)| {
+        tokenizer.with_regular_token(token, id)
+    })
 }
 
 fn step5_vl_multimodal_model_info() -> vllm_chat::multimodal::MultimodalModelInfo {
@@ -808,18 +812,33 @@ fn step5_vl_multimodal_model_info_with_limits(
         "vllm-server-step5-vl-preprocessor-config-{}.json",
         uuid::Uuid::new_v4()
     ));
-    fs::write(&config_path, r#"{"model_type":"step5_vl"}"#).expect("write step5_vl test config");
+    let tokenizer_path = std::env::temp_dir().join(format!(
+        "vllm-server-step5-vl-tokenizer-{}.json",
+        uuid::Uuid::new_v4()
+    ));
+    fs::write(
+        &config_path,
+        json!({"model_type": "step5_vl", "image_token_id": STEP3_IM_PATCH_ID}).to_string(),
+    )
+    .expect("write step5_vl test config");
     fs::write(
         &preprocessor_config_path,
         r#"{"image_size":728,"patch_size":504}"#,
     )
     .expect("write step5_vl test preprocessor config");
+    let added_tokens = STEP3_TOKENS.map(|(content, id)| json!({"id": id, "content": content}));
+    fs::write(
+        &tokenizer_path,
+        json!({"added_tokens": added_tokens}).to_string(),
+    )
+    .expect("write step5_vl test tokenizer");
     let info = vllm_chat::multimodal::MultimodalModelInfo::from_paths(
         "step5-vl-test".to_string(),
         Some("step5_vl".to_string()),
         vllm_chat::multimodal::MultimodalConfigFiles {
             config: Some(&config_path),
             preprocessor_config: Some(&preprocessor_config_path),
+            tokenizer: Some(&tokenizer_path),
             ..Default::default()
         },
         Arc::new(step5_vl_chat_tokenizer()),
@@ -833,6 +852,7 @@ fn step5_vl_multimodal_model_info_with_limits(
     .expect("step5_vl multimodal info is registered");
     let _ = fs::remove_file(config_path);
     let _ = fs::remove_file(preprocessor_config_path);
+    let _ = fs::remove_file(tokenizer_path);
     info
 }
 
@@ -8843,7 +8863,7 @@ async fn non_stream_chat_image_url_reaches_engine_step5_vl_mm_features() {
             assert!(matches!(data["patch_pixel_values"].field, MmField::Flat(_)));
 
             let patch_newline_mask = tensor("patch_newline_mask");
-            assert_eq!(patch_newline_mask.dtype, TensorDtype::U32);
+            assert_eq!(patch_newline_mask.dtype, TensorDtype::I64);
             assert_eq!(patch_newline_mask.shape, vec![0]);
             assert!(matches!(data["patch_newline_mask"].field, MmField::Flat(_)));
 
