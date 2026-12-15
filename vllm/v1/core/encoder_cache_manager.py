@@ -482,6 +482,42 @@ class EncoderCacheManager:
         return freed
 
 
+class SingleUseEncoderCacheManager(EncoderCacheManager):
+    """An `EncoderCacheManager` that retains no unreferenced entry.
+
+    For models whose requests never read an encoder output after the step
+    that schedules it. An entry is evicted as soon as no request references
+    it, instead of staying in `freeable` until `can_allocate` needs its
+    slots, so the manager and the worker hold only the entries of the inputs
+    scheduled since the last scheduler output. `freeable` stays empty, so
+    `can_allocate` never evicts.
+    """
+
+    def free_encoder_input(self, request: Request, input_id: int) -> None:
+        super().free_encoder_input(request, input_id)
+        mm_hash = request.mm_features[input_id].identifier
+        if mm_hash in self.freeable:
+            # The last reference is gone: evict the entry and report it.
+            self._evict(mm_hash, report=True)
+
+    def try_rollback_allocations(
+        self, request: Request, input_ids: list[int], *, invalidate: bool = True
+    ) -> bool:
+        # A release evicts at once, so no allocation stays to roll back. The
+        # callers, preemption and encoder connector loads, never run for the
+        # models that use this manager.
+        raise NotImplementedError(
+            "SingleUseEncoderCacheManager does not roll back allocations"
+        )
+
+    def get_freed_mm_hashes(self) -> list[str]:
+        # No entry outlives its last reference, so an identifier that is
+        # allocated again is encoded again. Report every eviction: the worker
+        # drops the old tensor before it encodes the new one.
+        freed, self.freed = self.freed, []
+        return freed
+
+
 def compute_mm_encoder_budget(
     scheduler_config: "SchedulerConfig",
     mm_max_toks_per_item: Mapping[str, int],

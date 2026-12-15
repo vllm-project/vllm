@@ -27,6 +27,7 @@ from .test_persistent_state_scheduler import (
     STOP_TOKEN,
     close,
     free_blocks,
+    hold_cached_image,
     image_scheduler,
     make_scheduler,
     new_request_data,
@@ -299,12 +300,14 @@ def test_failed_row_ends_the_request_with_a_model_failure_error(
 def _rejected_after(scheduler, req_id: str, *inputs: int, plain: bool = False):
     """Open `req_id` with `inputs` and then an input whose image reuses the
     cached image's identifier with another embedding count, or add it as a
-    plain request with that one input.
+    plain request with that one input. A request opened first holds the cached
+    image in the step that reaches that input (`hold_cached_image`).
 
     Returns:
         The request the scheduler holds.
 
     """
+    hold_cached_image(scheduler, after=len(inputs))
     if plain:
         request = reusing_cached_image(req_id, resumable=False)
         scheduler.add_request(request)

@@ -43,6 +43,7 @@ from vllm.outputs import RequestError
 from vllm.v1.core.encoder_cache_manager import (
     EncoderCacheManager,
     EncoderDecoderCacheManager,
+    SingleUseEncoderCacheManager,
 )
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
@@ -403,11 +404,14 @@ class Scheduler(InputDrivenSchedulerMixin, SchedulerInterface):
         encoder_cache_size = mm_budget.encoder_cache_size if mm_budget else 0
         manager_cls_obj = vllm_config.ec_manager_config.get_encoder_cache_manager_obj()
         if manager_cls_obj is None:
-            manager_cls_obj = (
-                EncoderDecoderCacheManager
-                if self.is_encoder_decoder
-                else EncoderCacheManager
-            )
+            if self.is_encoder_decoder:
+                manager_cls_obj = EncoderDecoderCacheManager
+            elif self.input_driven:
+                # Every input runs whole and releases its items in the step that
+                # schedules it, so no entry is read in a later step.
+                manager_cls_obj = SingleUseEncoderCacheManager
+            else:
+                manager_cls_obj = EncoderCacheManager
         self.encoder_cache_manager = manager_cls_obj.create_manager(
             cache_size=encoder_cache_size, vllm_config=vllm_config
         )

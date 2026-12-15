@@ -3618,6 +3618,13 @@ class VllmConfig:
             ),
             ("enable_fault_tolerance", no_warmup and parallel.enable_fault_tolerance),
             ("enable_elastic_ep", no_warmup and parallel.enable_elastic_ep),
+            # An input-driven model's encoder cache keeps no entry that no
+            # request references; a custom manager would.
+            (
+                "ec_manager_config.encoder_cache_manager_cls",
+                input_driven
+                and self.ec_manager_config.encoder_cache_manager_cls is not None,
+            ),
             # The watermark can refuse a guaranteed allocation.
             (
                 "--watermark (SchedulerConfig.watermark)",
