@@ -241,11 +241,14 @@ def _kv_insert(c, a, is_k, kv_h, lane, pair, y0, y1, slot, scale):
         blk = slot // bs
         off = slot % bs
         slot_idx = (blk * kvh + kv_h) * bs + off
-    e = slot_idx * (2 * D) + is_k.select(fx.Int32(0), fx.Int32(D)) + 2 * lane
+    # the slot's row base in 64 bits: a cache view can pass 4 GiB, past a
+    # buffer store's 32-bit offset; the offset within the row stays 32-bit
+    row = fx.Int64(slot_idx) * fx.Int64(2 * D)
+    e = is_k.select(fx.Int32(0), fx.Int32(D)) + 2 * lane
     if (kv == 1) & (slot >= 0):
-        st(a["kv_cache"], e // 2, pair)
+        st(fx.Int64(a["kv_cache"]) + row * 2, e // 2, pair)
     inv = fx.Float32(1.0) / scale
     code = fp8x2(y0 * inv, y1 * inv, fx.Int32(127))
     word = code | (xshfl(code, 1) << 16)
     if (kv == 2) & (slot >= 0) & (lane % 2 == 0):
-        st(a["kv_cache"], e // 4, word)
+        st(fx.Int64(a["kv_cache"]) + row, e // 4, word)
