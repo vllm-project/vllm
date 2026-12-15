@@ -1418,13 +1418,26 @@ class KVCacheStoreRecvingThread(KVTransferThread):
             block_ids = [NULL_BLOCK_ID] * (
                 max(key.start for key, _ in group_keys) // layout.block_size + 1
             )
+            # The keys as token ranges, each walked once: a key continues the
+            # range of the key before it if that one ends on a chunk boundary
+            # where this one starts, so the range's chunks are the keys'.
+            ranges: list[list[int]] = []
+            for key, block_id in group_keys:
+                block_ids[key.start // layout.block_size] = block_id
+                if (
+                    ranges
+                    and ranges[-1][1] == key.start
+                    and key.start % db.chunk_size == 0
+                ):
+                    ranges[-1][1] = key.end
+                else:
+                    ranges.append([key.start, key.end])
             # Each key's KV, as Store chunks keyed by the hash at the chunk's end.
             chunks: list[tuple[int, int]] = []
             shards: list[StoreShardId] = []
-            for key, block_id in group_keys:
-                block_ids[key.start // layout.block_size] = block_id
+            for range_start, range_end in ranges:
                 for start, end, block_hash in db.process_tokens(
-                    key.end, job.block_hashes, key.start
+                    range_end, job.block_hashes, range_start
                 ):
                     for store_shard_id in layout.local_shard_ids:
                         key_list.append(layout.key_for(store_shard_id, block_hash))

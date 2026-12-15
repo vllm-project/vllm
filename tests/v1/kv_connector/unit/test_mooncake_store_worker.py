@@ -2605,6 +2605,39 @@ def test_recv_thread_uses_single_batch_when_no_disk_offload_budget(monkeypatch):
     store.batch_get_replica_desc.assert_not_called()
 
 
+def test_recv_thread_reads_the_store_chunks_of_each_key():
+    """A load reads, in key order, the Store chunks of each key's own walk:
+    for contiguous keys, a key ending inside a chunk (its partial chunk, keyed
+    by the hash at its end) and a key after a gap."""
+    store = MagicMock()
+    store.batch_get_into_multi_buffers.side_effect = lambda keys, *_: [1] * len(keys)
+    db = _rank_local_db(
+        KeyMetadata("test-model", 0, 0, 0, (0, 2)), chunk_size=16, hash_block_size=4
+    )
+    thread = mooncake_store_worker.KVCacheStoreRecvingThread(
+        store_service=mooncake_store_worker.MooncakeStoreService(store),
+        store_group_ids={0: 0},
+        token_databases=[db],
+        block_size=16,
+        tp_rank=0,
+        ready_event=threading.Event(),
+    )
+    thread.request_queue = _TestRequestQueue()
+    hashes = [BlockHash(f"h{i}".encode()) for i in range(20)]
+    keys = [
+        KVKey(0, start, end, hashes[end // 4 - 1])
+        for start, end in [(0, 16), (16, 32), (32, 44), (64, 80)]
+    ]
+
+    thread._handle_request(StoreLoadJob("req", keys, [1, 2, 3, 5], hashes))
+
+    assert store.batch_get_into_multi_buffers.call_args.args[0] == [
+        db.store_layout.key_for(0, chunk_hash)
+        for key in keys
+        for *_, chunk_hash in db.process_tokens(key.end, hashes, key.start)
+    ]
+
+
 def test_recv_thread_logs_tier_summary_when_enabled(monkeypatch, caplog_vllm):
     monkeypatch.setenv("VLLM_MOONCAKE_STORE_TIER_LOG", "1")
     caplog_vllm.set_level(logging.INFO, logger=worker.logger.name)
