@@ -1133,12 +1133,12 @@ class TestSplitRegions:
         transport.add_remote_peer(
             "peer", b"meta", 0x1000, 6, self.BLOCK_LEN, self._remote_layout()
         )
-        remote_descs = agent.get_xfer_descs.call_args_list[-1].args[0]
+        remote_descs = agent.get_xfer_descs.call_args_list[-1].args[0].tolist()
         # Six contiguous blocks, then two pieces per split row.
-        assert remote_descs[6:8] == [(0x9000, self.PAGE, 0), (0xA000, self.PAGE, 0)]
+        assert remote_descs[6:8] == [[0x9000, self.PAGE, 0], [0xA000, self.PAGE, 0]]
         assert remote_descs[10:12] == [
-            (0x9020, self.PAGE, 0),
-            (0xA020, self.PAGE, 0),
+            [0x9020, self.PAGE, 0],
+            [0xA020, self.PAGE, 0],
         ]
 
         # Local block 1 -> remote block 0; local split row 1 (global row 5)
