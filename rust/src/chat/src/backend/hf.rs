@@ -23,7 +23,7 @@ use crate::output::{DefaultChatOutputProcessor, ResolvedParsers};
 use crate::parser::unified::{HfTemplateError, ResponseTemplate};
 use crate::registry::ModelRegistry;
 use crate::renderer::hf::{
-    HfChatRenderer, MultimodalRenderInfo, load_chat_template, template_literal_text,
+    HfChatRenderer, MultimodalRenderInfo, load_chat_template, select_control_tokens,
 };
 use crate::renderer::{DynChatRenderer, RendererContext};
 use crate::request::ChatRequest;
@@ -142,36 +142,18 @@ fn load_response_template(
     })
 }
 
-/// The tokens `apply_chat_template(..., sanitize_control_tokens=True)` protects,
-/// as Transformers' `_get_control_tokens` selects them: the special added tokens,
-/// plus the added tokens listed in `chat_control_tokens`, or else the
-/// non-whitespace added tokens the chat templates write.
+/// The control tokens of the checkpoint's chat templates.
 fn control_tokens(
     files: &ResolvedModelFiles,
     config: &HfTokenizerConfig,
     tokenizer: &dyn Tokenizer,
 ) -> Result<Vec<(String, u32)>> {
-    let template_text = match &config.chat_control_tokens {
-        Some(_) => String::new(),
-        None => chat_templates(files, config)?
-            .iter()
-            .map(|template| template_literal_text(template))
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(|error| Error::ChatTemplate(error.to_report_string()))?
-            .join("\0"),
-    };
-    Ok(tokenizer
-        .added_vocab()
-        .iter()
-        .filter(|(token, id)| {
-            tokenizer.is_special_id(*id)
-                || match &config.chat_control_tokens {
-                    Some(listed) => listed.contains(token),
-                    None => !token.trim().is_empty() && template_text.contains(token.as_str()),
-                }
-        })
-        .cloned()
-        .collect())
+    let templates = chat_templates(files, config)?;
+    select_control_tokens(
+        tokenizer,
+        config.chat_control_tokens.as_deref(),
+        templates.iter().map(String::as_str),
+    )
 }
 
 /// The checkpoint's chat templates: the dedicated template file, or else every
