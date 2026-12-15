@@ -213,9 +213,11 @@ For example, suppose two prompts share 48 tokens and the first request saved Mam
 
 Live requests and transfers hold active references. Checkpoints hold separate cache references. An idle block can be recycled only once no checkpoint needs it.
 
-The allocator takes free blocks first. Under pressure, it retires checkpoints and reclaims idle blocks that lose their last cache reference. Removing an intermediate checkpoint passes the required full-attention history and overlapping window blocks to each surviving child. In the example below, B stays out of the eviction queue while it has two children. If both children are in use, the allocator can reclaim B's idle Mamba state and leave C and D usable.
+The allocator takes free blocks first. When it needs more, it evicts checkpoints in queue order. Each surviving child inherits references to the full-attention history and overlapping window blocks it still needs. The allocator reclaims idle blocks that lose their last cache reference.
 
-![After checkpoint B is invalidated, C and D inherit the shared attention blocks between A and B.](../assets/design/hybrid_kv_cache_manager/hybrid-prefix-eviction.png)
+Suppose checkpoint A ends at token 64 and its child B ends at 80. With 16-token blocks and a two-block window, B needs the window blocks ending at 64 and 80. Evicting A frees the window block ending at 48 and the Mamba state at 64 if neither has another reader. If the allocation needs only one block, the other stays in the free queue.
+
+![Evicting A passes four full-attention blocks and one sliding-window block to B and frees two blocks.](../assets/design/hybrid_kv_cache_manager/hybrid-prefix-eviction.png)
 
 See [Automatic Prefix Caching](../features/automatic_prefix_caching.md) for the eviction order.
 
