@@ -1,6 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-
 """Select dense-only decode graphs from host sequence lengths; keep mixed batches on general graphs."""
 
 from contextvars import ContextVar
@@ -19,20 +16,12 @@ def is_dense(desc):
 
 def supported(manager, desc):
     config = manager.vllm_config
-    eligible = (
-        hasattr(manager, "model_runner")
-        and config.speculative_config is None
-        and config.parallel_config.data_parallel_size == 1
-        and config.model_config.hf_config.model_type in ("qwen4_moe", "qwen4_exp")
-        and desc.cg_mode == CUDAGraphMode.FULL
-        and (
-            desc.uniform_token_count == 1
-            or (desc.uniform_token_count is None and desc.max_query_len == 1)
-        )
-        and desc.num_tokens == desc.num_reqs
-        and desc.num_ubatches == 1
-        and desc.num_active_loras == 0
-    )
+    eligible = (hasattr(manager, "model_runner") and config.speculative_config is None
+            and config.parallel_config.data_parallel_size == 1
+            and config.model_config.hf_config.model_type in ("qwen4_moe", "qwen4_exp")
+            and desc.cg_mode == CUDAGraphMode.FULL
+            and (desc.uniform_token_count == 1 or (desc.uniform_token_count is None and desc.max_query_len == 1))
+            and desc.num_tokens == desc.num_reqs and desc.num_ubatches == 1 and desc.num_active_loras == 0)
     if not eligible:
         return False
     cache = getattr(manager, "_q4_graph_layouts", None)
@@ -40,14 +29,9 @@ def supported(manager, desc):
         cache = manager._q4_graph_layouts = {}
     key = (desc.uniform_token_count, desc.max_query_len)
     if key not in cache:
-        sizes = {
-            d.num_tokens
-            for d in manager._capture_descs.get(CUDAGraphMode.FULL, ())
-            if (d.uniform_token_count, d.max_query_len) == key
-            and d.num_tokens == d.num_reqs
-            and d.num_ubatches == 1
-            and d.num_active_loras == 0
-        }
+        sizes = {d.num_tokens for d in manager._capture_descs.get(CUDAGraphMode.FULL, ())
+                 if (d.uniform_token_count, d.max_query_len) == key and d.num_tokens == d.num_reqs
+                 and d.num_ubatches == 1 and d.num_active_loras == 0}
         cache[key] = sizes == VALIDATED_SIZES
     return cache[key]
 
@@ -65,20 +49,12 @@ def capture_forward(manager, desc, forward, mode):
 eager_bound = ContextVar("q4_eager_length_bound", default=None)
 
 
-def prepare_for_graph(
-    runner, desc, *args, q4_eager_bound=None, q4_phase_spans=None, q4_prompt_spans=None, **kwargs
-):
+def prepare_for_graph(runner, desc, *args, q4_eager_bound=None, q4_phase_spans=None, q4_prompt_spans=None, **kwargs):
     manager = runner.cudagraph_manager
-    dense = (
-        desc.cg_mode == CUDAGraphMode.FULL
-        and is_dense(desc)
-        and not kwargs.get("for_capture")
-        and desc in manager.graphs
-        and supported(manager, desc)
-    )
+    dense = (desc.cg_mode == CUDAGraphMode.FULL and is_dense(desc)
+             and not kwargs.get("for_capture") and desc in manager.graphs and supported(manager, desc))
     from q4_phase_gdn import scheduler_spans
     from q4_prefill_rows import prompt_spans
-
     prompt_token = prompt_spans.set(q4_prompt_spans)
     span_token = scheduler_spans.set(q4_phase_spans)
     boundary = eager_bound.set(q4_eager_bound)
@@ -96,27 +72,13 @@ def route(runner, desc, batch, live_tokens, dummy):
     manager = runner.cudagraph_manager
     if not supported(manager, desc) or desc not in manager.graphs:
         return desc
-
     def kind(d):
-        return "long" if d.q4_long_graph else ("dense" if is_dense(d) else "general")
-
-    desired = "general"
-    if (
-        not dummy
-        and batch is not None
-        and batch.decode_graph_eligible
-        and len(batch.idx_mapping_np) == live_tokens
-        and live_tokens > 0
-    ):
-        ends = (
-            runner.req_states.num_computed_tokens_np[batch.idx_mapping_np]
-            + batch.num_scheduled_tokens
-        )
-        desired = (
-            "dense"
-            if int(ends.max()) <= 2048
-            else ("long" if int(ends.min()) > 2048 else "general")
-        )
+        return 'long' if d.q4_long_graph else ('dense' if is_dense(d) else 'general')
+    desired = 'general'
+    if (not dummy and batch is not None and batch.decode_graph_eligible
+            and len(batch.idx_mapping_np) == live_tokens and live_tokens > 0):
+        ends = runner.req_states.num_computed_tokens_np[batch.idx_mapping_np] + batch.num_scheduled_tokens
+        desired = 'dense' if int(ends.max()) <= 2048 else ('long' if int(ends.min()) > 2048 else 'general')
     if kind(desc) == desired:
         selected = desc
     else:
@@ -125,14 +87,9 @@ def route(runner, desc, batch, live_tokens, dummy):
             cache = manager._q4_decode_routes = {}
         key = (desc, live_tokens, desired)
         if key not in cache:
-            choices = [
-                d
-                for d in manager.graphs
-                if supported(manager, d)
-                and d.max_query_len == desc.max_query_len
-                and d.uniform_token_count == desc.uniform_token_count
-                and d.num_tokens >= live_tokens
-            ]
+            choices = [d for d in manager.graphs if supported(manager, d)
+                       and d.max_query_len == desc.max_query_len and d.uniform_token_count == desc.uniform_token_count
+                       and d.num_tokens >= live_tokens]
             preferred = [d for d in choices if kind(d) == desired]
             general = [d for d in choices if kind(d) == "general"]
             valid = preferred or general
@@ -145,9 +102,6 @@ def route(runner, desc, batch, live_tokens, dummy):
         flags = manager._q4_reported_graph_classes = set()
     key = (kind(selected), selected.num_tokens)
     if not dummy and key not in flags:
-        print(
-            f"Q4_DECODE_CLASS phase={key[0]} graph={selected.num_tokens} live={live_tokens}",
-            flush=True,
-        )
+        print(f"Q4_DECODE_CLASS phase={key[0]} graph={selected.num_tokens} live={live_tokens}", flush=True)
         flags.add(key)
     return selected

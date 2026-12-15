@@ -504,7 +504,7 @@ class Qwen3_VisionBlock(nn.Module):
     ) -> torch.Tensor:
         _meta=q4_layout
         if _meta is not None:
-            from q4_vision import block
+            from q4_vision19 import block
             return block(self,x,_meta,True)
         x = x + self.attn(
             self.norm1(x),
@@ -898,7 +898,7 @@ class Qwen3_VisionTransformer(nn.Module):
             encoder_metadata = self.prepare_encoder_metadata(grid_thw_list)
 
         pos_embeds = encoder_metadata["pos_embeds"]
-        from q4_vision import layout,interp,merge
+        from q4_vision19 import layout,interp,merge
         _meta=None
         if grid_thw is not None:
             _meta=layout(grid_thw,hidden_states.device)
