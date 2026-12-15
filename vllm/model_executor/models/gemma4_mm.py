@@ -17,7 +17,7 @@ reason about temporal order.
 import dataclasses
 import itertools
 import math
-from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Generator, Hashable, Iterable, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from functools import cached_property
 from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Literal, cast
@@ -1147,7 +1147,7 @@ class Gemma4MultiModalProcessor(BaseMultiModalProcessor[Gemma4ProcessingInfo]):
 def _pack_audio_lora_rows(
     layers: Sequence[tuple[str, "ReplicatedLinearWithLoRA"]],
     features: torch.Tensor | list[torch.Tensor],
-) -> Iterator[None]:
+) -> Generator[None, None, None]:
     if not layers:
         yield
         return
