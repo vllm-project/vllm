@@ -72,7 +72,7 @@ from vllm.v1.worker.gpu.spec_decode.utils import get_drafter_hidden_states
 from vllm.v1.worker.utils import AttentionGroup, get_uniform_decode_token_count
 
 if TYPE_CHECKING:
-    from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+    from vllm.v1.worker.gpu.model_runner import ExecuteModelState, GPUModelRunner
 
 logger = init_logger(__name__)
 
@@ -140,8 +140,20 @@ def _cat_rows(fwd: InputBatch | None, name: str, rows_value: Any) -> np.ndarray:
 class HiddenStateHandoff:
     """Writes records on P and samples (and drafts) from them on D."""
 
+    @classmethod
+    def create(
+        cls, runner: "GPUModelRunner", kv_caches: dict[str, torch.Tensor]
+    ) -> "HiddenStateHandoff | None":
+        """The handoff if `kv_connector_extra_config["hidden_state_handoff"]`."""
+        kv_transfer_config = runner.vllm_config.kv_transfer_config
+        if kv_transfer_config is None or not kv_transfer_config.hidden_state_handoff:
+            return None
+        assert runner.pcp_manager is None
+        return cls(runner, kv_caches)
+
     def __init__(self, runner: "GPUModelRunner", kv_caches: dict[str, torch.Tensor]):
         vllm_config = runner.vllm_config
+        self.runner = runner
         self.model = runner.model
         self.kv_cache_config = kv_cache_config = runner.kv_cache_config
         self.block_tables = runner.block_tables
@@ -355,6 +367,38 @@ class HiddenStateHandoff:
     @property
     def has_sample_only_reqs(self) -> bool:
         return bool(self.sample_only_req_ids)
+
+    def skip_forward(self, scheduler_output: SchedulerOutput) -> "ExecuteModelState":
+        """A step whose rows all sample from records runs no forward: only the
+        KV connector's step and, with DP, a dummy forward that joins the other
+        ranks' forward and DP sync. The state for the sampling step."""
+        from vllm.v1.worker.gpu.model_runner import ExecuteModelState
+
+        runner = self.runner
+        runner.kv_connector.pre_forward(scheduler_output)
+        dp_sync_state = None
+        if runner.dp_size > 1:
+            runner._dummy_run(
+                self.decode_query_len,
+                uniform_decode=True,
+                hidden_state_record_req_ids=scheduler_output.hidden_state_record_req_ids,
+            )
+            assert runner.execute_model_state is not None
+            dp_sync_state = runner.execute_model_state.dp_sync_state
+        runner.kv_connector.finish_forward()
+        return ExecuteModelState(
+            input_batch=None,
+            attn_metadata=None,
+            slot_mappings_by_layer=None,
+            hidden_states=None,
+            aux_hidden_states=None,
+            dp_sync_state=dp_sync_state,
+            finished_req_ids=scheduler_output.finished_req_ids,
+            ec_connector_output=None,
+            cudagraph_stats=None,
+            num_spec_tokens_to_schedule=scheduler_output.num_spec_tokens_to_schedule,
+            has_structured_output_reqs=scheduler_output.has_structured_output_requests,
+        )
 
     def drafter_batch_differs(self, scheduler_output: SchedulerOutput) -> bool:
         """Whether the step's drafter runs rows its forward does not: D's

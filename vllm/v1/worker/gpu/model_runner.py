@@ -901,13 +901,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.kv_connector = NO_OP_KV_CONNECTOR
         else:
             self.kv_caches_by_layer = kv_caches_dict
-            kv_transfer_config = self.vllm_config.kv_transfer_config
-            if (
-                kv_transfer_config is not None
-                and kv_transfer_config.hidden_state_handoff
-            ):
-                assert self.pcp_manager is None
-                self.hidden_state_handoff = HiddenStateHandoff(self, kv_caches_dict)
+            self.hidden_state_handoff = HiddenStateHandoff.create(self, kv_caches_dict)
             self.kv_connector = get_kv_connector(
                 self.vllm_config,
                 self.kv_cache_config,
@@ -1962,7 +1956,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             if scheduler_output.total_num_scheduled_tokens == 0:
                 hidden_state_handoff = self.hidden_state_handoff
                 if hidden_state_handoff and hidden_state_handoff.has_sample_only_reqs:
-                    self._skip_forward_for_sampling(scheduler_output)
+                    # Every row samples from a P/D hidden-state record.
+                    state = hidden_state_handoff.skip_forward(scheduler_output)
+                    self.execute_model_state = state
                     return None
                 # No need to run the model.
                 empty_output = self.kv_connector.no_forward(scheduler_output)
@@ -2363,30 +2359,6 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 output_intermediate_tensors, model_inputs["positions"]
             )[: input_batch.num_tokens]
         return None
-
-    def _skip_forward_for_sampling(self, scheduler_output: SchedulerOutput) -> None:
-        """Every scheduled row samples from a P/D hidden-state record: run no
-        forward pass, only the KV connector and the sampling step."""
-        self.kv_connector.pre_forward(scheduler_output)
-        dp_sync_state = None
-        if self.dp_size > 1:
-            # A dummy forward joins the other ranks' forward and their DP sync.
-            self._dummy_run(
-                self.decode_query_len,
-                uniform_decode=True,
-                hidden_state_record_req_ids=scheduler_output.hidden_state_record_req_ids,
-            )
-            # The dummy forward left its state, with its DP sync; replaced below.
-            assert self.execute_model_state is not None
-            dp_sync_state = self.execute_model_state.dp_sync_state
-
-        self.kv_connector.finish_forward()
-        self.execute_model_state = ExecuteModelState(
-            dp_sync_state=dp_sync_state,
-            finished_req_ids=scheduler_output.finished_req_ids,
-            num_spec_tokens_to_schedule=scheduler_output.num_spec_tokens_to_schedule,
-            has_structured_output_reqs=scheduler_output.has_structured_output_requests,
-        )
 
     @torch.inference_mode()
     @step_eplb_after()
@@ -2794,17 +2766,17 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
 class ExecuteModelState(NamedTuple):
     # None when no forward ran: every row samples from a hidden-state record.
-    input_batch: InputBatch | None = None
-    attn_metadata: dict[str, Any] | None = None
-    slot_mappings_by_layer: dict[str, torch.Tensor] | None = None
-    hidden_states: torch.Tensor | None = None
-    aux_hidden_states: list[torch.Tensor] | None = None
-    dp_sync_state: DPSyncState | None = None
-    finished_req_ids: set[str] = set()
-    ec_connector_output: ECConnectorOutput | None = None
-    cudagraph_stats: CUDAGraphStat | None = None
-    num_spec_tokens_to_schedule: int = 0
-    has_structured_output_reqs: bool = False
+    input_batch: InputBatch | None
+    attn_metadata: dict[str, Any] | None
+    slot_mappings_by_layer: dict[str, torch.Tensor] | None
+    hidden_states: torch.Tensor | None
+    aux_hidden_states: list[torch.Tensor] | None
+    dp_sync_state: DPSyncState | None
+    finished_req_ids: set[str]
+    ec_connector_output: ECConnectorOutput | None
+    cudagraph_stats: CUDAGraphStat | None
+    num_spec_tokens_to_schedule: int
+    has_structured_output_reqs: bool
 
 
 class BatchReqState(NamedTuple):

@@ -20,8 +20,9 @@ both sides and P hands over the blocks covering them, so any connector that
 transfers whole blocks carries the record with the KV.
 
 A P/D request carries a record when its slots fit under `max_model_len`
-(`get_request_record_tokens`); P and D decide that alike from the prompt
-length and the configuration they agree on (`get_hidden_state_handoff_compat`).
+(`HiddenStateHandoffScheduler.add_request`); P and D decide that alike from the
+prompt length and the configuration they agree on
+(`get_hidden_state_handoff_compat`).
 A prompt too close to `max_model_len` takes the path without the handoff: P
 stops where the connector's backoff says and D recomputes the rest.
 
@@ -47,6 +48,7 @@ from vllm.utils.torch_utils import get_dtype_size
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup
 
 if TYPE_CHECKING:
+    from vllm.v1.core.sched.output import SchedulerOutput
     from vllm.v1.request import Request
 
 # Auxiliary hidden-state layers the target captures for an EAGLE3-style
@@ -219,21 +221,75 @@ def get_record_tail_tokens(
     return cdiv(record_bytes, head_bytes)
 
 
-def get_request_record_tokens(
-    request: "Request", tail_tokens: int, max_model_len: int, is_producer: bool
-) -> int:
-    """The token slots past a request's prompt holding its record:
-    `tail_tokens` for a P/D request whose record this instance writes (a
-    prefiller's `do_remote_decode` request) or loads (a decoder's
-    `do_remote_prefill` request), if they fit under `max_model_len`; else 0."""
-    params = request.kv_transfer_params
-    if not tail_tokens or not params:
-        return 0
-    if not params.get("do_remote_decode" if is_producer else "do_remote_prefill"):
-        return 0
-    if request.num_prompt_tokens + tail_tokens > max_model_len:
-        return 0
-    return tail_tokens
+class HiddenStateHandoffScheduler:
+    """The scheduler's side of the handoff: which requests carry a record and
+    the token slots it takes past the prompt. A record travels from the
+    prefiller's forward to the decoder's load."""
+
+    def __init__(self, vllm_config: VllmConfig, kv_cache_config: KVCacheConfig):
+        kv_transfer_config = vllm_config.kv_transfer_config
+        assert kv_transfer_config is not None
+        self.group_id = get_record_carrier_group(kv_cache_config)
+        self.tail_tokens = get_record_tail_tokens(vllm_config, kv_cache_config)
+        self.max_model_len = vllm_config.model_config.max_model_len
+        self.loads_records = not kv_transfer_config.is_kv_producer
+        # The drafter covers a sample-only row's last `window` prompt positions,
+        # all but one past the token the row schedules.
+        self.draft_slots = max(get_record_layout(vllm_config).window - 1, 0)
+
+    @classmethod
+    def create(
+        cls, vllm_config: VllmConfig, kv_cache_config: KVCacheConfig
+    ) -> "HiddenStateHandoffScheduler | None":
+        kv_transfer_config = vllm_config.kv_transfer_config
+        if kv_transfer_config is None or not kv_transfer_config.hidden_state_handoff:
+            return None
+        return cls(vllm_config, kv_cache_config)
+
+    def add_request(self, request: "Request") -> None:
+        """Set `request.hidden_state_record_tokens`: a P/D request whose record
+        this instance writes (a prefiller's `do_remote_decode` request) or
+        loads (a decoder's `do_remote_prefill` request) carries one if its
+        slots fit under max_model_len."""
+        params = request.kv_transfer_params
+        role = "do_remote_prefill" if self.loads_records else "do_remote_decode"
+        if (
+            params
+            and params.get(role)
+            and request.num_prompt_tokens + self.tail_tokens <= self.max_model_len
+        ):
+            request.hidden_state_record_tokens = self.tail_tokens
+
+    def tail(self, request: "Request", load: bool) -> int:
+        """The record's slots an allocation, a KV load or P's hand-over covers:
+        P's forward writes the record and D's load from P brings it, so P's own
+        loads (bidirectional transfers) and D's later steps cover none."""
+        return request.hidden_state_record_tokens if load == self.loads_records else 0
+
+    def loaded(self, request: "Request", loaded_group_ids: Container[int]) -> bool:
+        """Whether a finished load brought the request's record."""
+        return bool(self.tail(request, load=True)) and self.group_id in loaded_group_ids
+
+    def add_step(
+        self, request: "Request", num_tokens: int, scheduler_output: "SchedulerOutput"
+    ) -> None:
+        """Hand the worker the request (`hidden_state_record_req_ids`) if this
+        step's forward completes its prompt on P, which then writes its record,
+        or if D samples from its record in this step."""
+        if self.loads_records:
+            if not request.sample_from_hidden_state_record:
+                return
+            assert num_tokens == 1
+            request.sample_from_hidden_state_record = False
+        elif not (
+            request.num_computed_tokens - num_tokens
+            < request.num_prompt_tokens
+            <= request.num_computed_tokens
+        ):
+            return
+        if scheduler_output.hidden_state_record_req_ids is None:
+            scheduler_output.hidden_state_record_req_ids = set()
+        scheduler_output.hidden_state_record_req_ids.add(request.request_id)
 
 
 # Connectors that transfer the record with the KV.

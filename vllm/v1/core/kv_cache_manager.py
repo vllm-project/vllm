@@ -473,7 +473,8 @@ class KVCacheManager:
                 blocks an already in-flight (prefilling) sequence is relying on.
             has_scheduled_reqs: Whether any requests are already scheduled to run
                 this step, controls whether watermark is applied.
-            skip_zeroing_group_ids: Groups whose external-token blocks will be
+            skip_zeroing_group_ids: Groups whose external-token blocks, and any
+                allocated past them (a P/D hidden-state record's slots), will be
                 written by an async load and must not be zeroed concurrently.
 
         Blocks layout:
@@ -679,6 +680,15 @@ class KVCacheManager:
             num_tokens_main_model,
             num_encoder_tokens,
         )
+        if num_tokens_need_slot > total_computed_tokens:
+            for group_id in skip_zeroing_group_ids:
+                mgr = self.coordinator.single_type_managers[group_id]
+                req_blocks = mgr.req_to_blocks[request.request_id]
+                skip = {
+                    b.block_id
+                    for b in req_blocks[cdiv(total_computed_tokens, mgr.block_size) :]
+                }
+                mgr.new_block_ids = [i for i in mgr.new_block_ids if i not in skip]
 
         # P/D: delay caching blocks if we have to recv from
         # remote. Update state for locally cached blocks.
@@ -933,19 +943,6 @@ class KVCacheManager:
                 start_idx = start_token // mgr.block_size
                 blocks = mgr.req_to_blocks[request_id]
                 mgr.new_block_ids.extend(blk.block_id for blk in blocks[start_idx:])
-
-    def skip_zeroing_blocks(
-        self, request_id: str, group_id: int, start_token: int
-    ) -> None:
-        """Drop group `group_id`'s blocks of the request from start_token
-        onwards from the pending zeroing, e.g. blocks an async KV load writes
-        (zeroing them would race the load)."""
-        mgr = self.coordinator.single_type_managers[group_id]
-        if not mgr.records_new_block_ids:
-            return
-        blocks = mgr.req_to_blocks[request_id][start_token // mgr.block_size :]
-        skip = {blk.block_id for blk in blocks}
-        mgr.new_block_ids = [i for i in mgr.new_block_ids if i not in skip]
 
     def take_kv_cache_block_copies(
         self,

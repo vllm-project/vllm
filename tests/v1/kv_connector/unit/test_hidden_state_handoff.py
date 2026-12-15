@@ -104,9 +104,10 @@ def _make(
     )
     kv_cache_config.needs_kv_cache_zeroing = needs_kv_cache_zeroing
     scheduler = create_scheduler(vllm_config, kv_cache_config=kv_cache_config)
-    assert scheduler.hidden_state_record_group_id == 0
+    handoff = scheduler.hidden_state_handoff
+    assert handoff is not None and handoff.group_id == 0
     if not num_mtp_lookahead:
-        assert scheduler.hidden_state_record_tail_tokens == TAIL_TOKENS
+        assert handoff.tail_tokens == TAIL_TOKENS
     return vllm_config, scheduler
 
 
@@ -426,7 +427,8 @@ def test_sliding_window_clip_covers_record_tail(kv_connector):
         vllm_config, make_kv_cache_config(bs, swa_enabled=True, sw_size=128)
     )
     scheduler = create_scheduler(vllm_config, kv_cache_config=kv_cache_config)
-    tail = scheduler.hidden_state_record_tail_tokens
+    assert scheduler.hidden_state_handoff is not None
+    tail = scheduler.hidden_state_handoff.tail_tokens
     # Full group: (16 + 16) * 2 bytes per head, two layers; 3072 stored bytes.
     assert tail == 24
     connector = scheduler.connector
@@ -452,8 +454,9 @@ def test_sliding_window_carrier_hands_over_record_blocks():
         ),
     )
     scheduler = create_scheduler(vllm_config, kv_cache_config=kv_cache_config)
-    assert scheduler.hidden_state_record_group_id == 0
-    assert scheduler.hidden_state_record_tail_tokens == TAIL_TOKENS
+    handoff = scheduler.hidden_state_handoff
+    assert handoff is not None and handoff.group_id == 0
+    assert handoff.tail_tokens == TAIL_TOKENS
     num_tokens = 3 * bs + bs - 1
     request = create_request(
         block_size=bs, num_tokens=num_tokens, do_remote_decode=True
