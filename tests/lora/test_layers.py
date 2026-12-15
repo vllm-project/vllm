@@ -1888,7 +1888,9 @@ def test_variable_slice_lora_class_selection(default_vllm_config, dist_init):
         fully_sharded_loras=True,
     )
     selected_fully_sharded_deepseek_layer = from_layer(
-        deepseek_fused_layer,
+        DeepSeekV2FusedQkvAProjLinear(
+            4096, [2048, 2048], prefix="model.layers.1.self_attn.fused_qkv_a_proj"
+        ),
         max_loras=8,
         lora_config=fully_sharded_lora_config,
         packed_modules_list=packed_modules_two,
