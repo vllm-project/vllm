@@ -60,10 +60,7 @@ def _validate_media_file(stream: BinaryIO) -> None:
 
         if nul or not raw:
             return
-        if end_of_line:
-            prefix, overlap = b"", b""
-        else:
-            overlap = (overlap + data)[-_SDP_OVERLAP:]
+        overlap = b"\n" if end_of_line else (overlap + data)[-_SDP_OVERLAP:]
 
 
 def validate_media_source(source: BytesIO | Path | str) -> None:

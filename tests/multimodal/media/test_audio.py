@@ -108,6 +108,23 @@ def test_audio_media_io_load_file(audio_assets: AudioTestAssets):
     assert out[1] == 16000
 
 
+@pytest.mark.parametrize(
+    ("header", "frame_bytes", "sample_rate"),
+    [(b"#!AMR\n", 31, 8000), (b"#!AMR-WB\n", 58, 16000)],
+)
+def test_amr_file_matches_in_memory_decode(tmp_path, header, frame_bytes, sample_rate):
+    # AMR mode 7 starts its first frame with '<' just after the header newline.
+    data = header + b"\x3c" + bytes(frame_bytes)
+    path = tmp_path / "audio.amr"
+    path.write_bytes(data)
+    audio_io = AudioMediaIO(audio_backend="pyav")
+    expected, rate = audio_io.load_bytes(data)
+    audio, file_rate = audio_io.load_file(path)
+    assert file_rate == rate == sample_rate
+    assert audio.size == sample_rate // 50
+    np.testing.assert_array_equal(audio, expected)
+
+
 @pytest.mark.parametrize("loader", [load_audio, load_audio_pyav, load_audio_torchcodec])
 @pytest.mark.parametrize("source_type", ["buffer", "file"])
 def test_audio_reference_script_rejected(tmp_path, monkeypatch, loader, source_type):
