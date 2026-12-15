@@ -472,7 +472,7 @@ impl MultimodalModelInfo {
                 &mut settings.video,
                 &mut settings.audio,
             ] {
-                modality.spec_patch = patch.clone();
+                modality.spec_patch = patch.as_object().cloned().unwrap_or_default();
             }
             match resolve_dmm_family(dir, &tokenizer, sampling_rate, &settings) {
                 Ok(found) => family = found,
