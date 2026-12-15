@@ -23,6 +23,9 @@ if TYPE_CHECKING:
     from vllm.config import VllmConfig
 
 DEFAULT_DDR_CAPACITY_BYTES: int = 32 * (1 << 30)  # 32 GiB
+DEFAULT_ALLOWED_P2P_SIBLINGS: frozenset[str] = frozenset(
+    {"NixlConnector", "NixlPullConnector"}
+)
 
 
 class OffloadGroupRole(StrEnum):
@@ -76,9 +79,11 @@ def _is_connector_kind(c_name: Any, c_mod: Any, target: str) -> bool:
         return c_name == target
 
 
-def extract_layerwise_transfer_config(
+def _extract_layerwise_transfer_config_with_siblings(
     vllm_config: VllmConfig,
-) -> KVTransferConfig | None:
+    *,
+    allow_p2p_siblings: frozenset[str] = DEFAULT_ALLOWED_P2P_SIBLINGS,
+) -> tuple[KVTransferConfig | None, tuple[str, ...]]:
     parent_ktc: KVTransferConfig | None = getattr(
         vllm_config, "_parent_kv_transfer_config", None
     )
@@ -95,27 +100,31 @@ def extract_layerwise_transfer_config(
         raise ValueError("Nested MultiConnector is not supported.")
     ktc = parent_ktc or direct_ktc
     if ktc is None:
-        return None
+        return None, ()
     if _is_connector_kind(
         ktc.kv_connector, ktc.kv_connector_module_path, "LayerwiseOffloadConnector"
     ):
-        return ktc
+        return ktc, ()
     if not _is_connector_kind(
         ktc.kv_connector, ktc.kv_connector_module_path, "MultiConnector"
     ):
         return (
-            direct_ktc
-            if direct_ktc
-            and _is_connector_kind(
-                direct_ktc.kv_connector,
-                direct_ktc.kv_connector_module_path,
-                "LayerwiseOffloadConnector",
-            )
-            else None
+            (
+                direct_ktc
+                if direct_ktc
+                and _is_connector_kind(
+                    direct_ktc.kv_connector,
+                    direct_ktc.kv_connector_module_path,
+                    "LayerwiseOffloadConnector",
+                )
+                else None
+            ),
+            (),
         )
 
     found: KVTransferConfig | None = None
-    siblings: list[Mapping[str, Any]] = []
+    sibling_names: list[str] = []
+    sibling_raws: list[Mapping[str, Any]] = []
     for raw in (ktc.kv_connector_extra_config or {}).get("connectors", ()):
         if not isinstance(raw, Mapping):
             continue
@@ -138,21 +147,72 @@ def extract_layerwise_transfer_config(
         elif _is_connector_kind(c_name, c_mod, "MultiConnector"):
             raise ValueError("Nested MultiConnector is not supported.")
         else:
-            siblings.append(raw)
+            label = f"{c_mod}:{c_name}" if c_mod else str(c_name or "<unknown>")
+            sibling_names.append(label)
+            sibling_raws.append(raw)
 
     if found is None:
-        return None
-    if siblings:
-        s_name = siblings[0].get("kv_connector")
-        s_mod = siblings[0].get("kv_connector_module_path")
-        label = f"{s_mod}:{s_name}" if s_mod else str(s_name or "<unknown>")
-        raise ValueError(f"Unsupported MultiConnector sibling {label!r}.")
+        return None, ()
+    if disallowed := [n for n in sibling_names if n not in allow_p2p_siblings]:
+        raise ValueError(f"Unsupported MultiConnector sibling(s) {disallowed}.")
+    if len(sibling_names) > 1:
+        raise ValueError(
+            "LayerwiseOffloadConnector supports at most one NixlPullConnector sibling."
+        )
+    for sib_name, sib_raw in zip(sibling_names, sibling_raws):
+        sib_extra = sib_raw.get("kv_connector_extra_config") or {}
+        if (
+            isinstance(sib_extra, Mapping)
+            and str(sib_extra.get("transfer_mode", "pull")).lower() == "push"
+        ):
+            raise ValueError(
+                f"Unsupported push-mode sibling {sib_name!r}; only pull-mode "
+                "NixlPullConnector / NixlConnector DRAM export is supported."
+            )
+        if isinstance(sib_extra, Mapping) and (
+            sib_extra.get("bidirectional_kv_xfer", False)
+            or sib_extra.get("enable_bidirectional_kv_xfer", False)
+        ):
+            raise ValueError("DRAM export does not support bidirectional_kv_xfer=True.")
+        sib_ktc = KVTransferConfig(
+            **{
+                "engine_id": ktc.engine_id,
+                "kv_role": sib_raw.get("kv_role", ktc.kv_role),
+                **sib_raw,
+            }
+        )
+        if not sib_ktc.is_kv_producer or sib_ktc.is_kv_consumer:
+            raise ValueError(
+                "DRAM export requires kv_role='kv_producer' on the NIXL sibling "
+                f"(got {sib_ktc.kv_role!r})."
+            )
+        from vllm.platforms import current_platform
+
+        if (
+            current_platform.device_type not in ("cpu", "")
+            and sib_ktc.kv_buffer_device == "cpu"
+        ):
+            raise ValueError(
+                "DRAM export registers DDRArena zero-copy views directly; "
+                "do not set kv_buffer_device='cpu' on the NIXL sibling."
+            )
     if direct_ktc and _is_connector_kind(
         direct_ktc.kv_connector,
         direct_ktc.kv_connector_module_path,
         "LayerwiseOffloadConnector",
     ):
-        return direct_ktc
+        return direct_ktc, tuple(sibling_names)
+    return found, tuple(sibling_names)
+
+
+def extract_layerwise_transfer_config(
+    vllm_config: VllmConfig,
+    *,
+    allow_p2p_siblings: frozenset[str] = DEFAULT_ALLOWED_P2P_SIBLINGS,
+) -> KVTransferConfig | None:
+    found, _ = _extract_layerwise_transfer_config_with_siblings(
+        vllm_config, allow_p2p_siblings=allow_p2p_siblings
+    )
     return found
 
 
@@ -392,6 +452,8 @@ class LayerwiseOffloadConfig:
     sparse_producer_map: dict[str, str] = field(default_factory=dict)
     sparse_auto_full_when_topk_covers_history: bool = True
     collect_sparse_popcount_stats: bool = False
+    has_nixl_dram_export_sibling: bool = False
+    sync_d2h_on_dram_export: bool = True
 
     def __post_init__(self) -> None:
         if self.ddr_capacity_bytes <= 0:
@@ -456,6 +518,13 @@ class LayerwiseOffloadConfig:
             raise ValueError(
                 f"Unsupported sparse_index_semantics={self.sparse_index_semantics!r}"
             )
+        if self.has_nixl_dram_export_sibling:
+            if not self.sync_d2h_on_dram_export:
+                raise ValueError("DRAM export requires sync_d2h_on_dram_export=True.")
+            if not self.strict_admission_backpressure:
+                raise ValueError(
+                    "DRAM export requires strict_admission_backpressure=True."
+                )
         if self.any_layerwise_reuse and not self.reload_chunk_history:
             raise ValueError("Layerwise room reuse requires reload_chunk_history=True.")
         if self.reload_chunk_history and not self.strict_admission_backpressure:
@@ -481,9 +550,29 @@ class LayerwiseOffloadConfig:
         return None
 
     @classmethod
-    def from_vllm_config(cls, vllm_config: VllmConfig) -> LayerwiseOffloadConfig:
+    def from_vllm_config(
+        cls,
+        vllm_config: VllmConfig,
+        *,
+        allow_p2p_siblings: frozenset[str] = DEFAULT_ALLOWED_P2P_SIBLINGS,
+    ) -> LayerwiseOffloadConfig:
         validate_common_vllm_config(vllm_config)
-        ktc = extract_layerwise_transfer_config(vllm_config)
+        parent_ktc = getattr(vllm_config, "_parent_kv_transfer_config", None)
+        ktc, sibling_names = _extract_layerwise_transfer_config_with_siblings(
+            vllm_config, allow_p2p_siblings=allow_p2p_siblings
+        )
+        has_nixl = any(n in DEFAULT_ALLOWED_P2P_SIBLINGS for n in sibling_names)
+        if has_nixl:
+            from vllm.distributed.kv_transfer.kv_checksum.checksum import (
+                kv_checksum_enabled,
+            )
+
+            if (
+                kv_checksum_enabled(vllm_config)
+                or bool(getattr(parent_ktc, "enable_kv_checksum", False))
+                or bool(getattr(ktc, "enable_kv_checksum", False))
+            ):
+                raise ValueError("DRAM export is incompatible with VLLM_KV_CHECKSUM.")
         extra: Mapping[str, Any] = (
             ktc.kv_connector_extra_config if ktc else None
         ) or {}
@@ -550,7 +639,7 @@ class LayerwiseOffloadConfig:
             strict_admission_backpressure=bool(
                 extra.get(
                     "strict_admission_backpressure",
-                    any_reuse or reload_hist or enable_sparse,
+                    any_reuse or reload_hist or enable_sparse or has_nixl,
                 )
             ),
             sync_d2h_on_step_end=bool(extra.get("sync_d2h_on_step_end", False)),
@@ -574,4 +663,6 @@ class LayerwiseOffloadConfig:
             collect_sparse_popcount_stats=bool(
                 extra.get("collect_sparse_popcount_stats", False)
             ),
+            has_nixl_dram_export_sibling=has_nixl,
+            sync_d2h_on_dram_export=bool(extra.get("sync_d2h_on_dram_export", True)),
         )

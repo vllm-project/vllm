@@ -57,6 +57,12 @@ class LayerwiseOffloadConnector(KVConnectorBase_V1, SupportsHMA):
     def requires_kv_delivery(self) -> bool:
         return False
 
+    @property
+    def supports_transfer_polling(self) -> bool:
+        return bool(
+            self.config.has_nixl_dram_export_sibling or self._nixl_dram_export_bound
+        )
+
     @classmethod
     def supports_sleep_mode(cls, kv_transfer_config: KVTransferConfig) -> bool:
         del kv_transfer_config
@@ -86,6 +92,9 @@ class LayerwiseOffloadConnector(KVConnectorBase_V1, SupportsHMA):
     ) -> None:
         super().__init__(vllm_config, role, kv_cache_config)
         self.config = LayerwiseOffloadConfig.from_vllm_config(vllm_config)
+        self._nixl_dram_export_bound: bool = bool(
+            self.config.has_nixl_dram_export_sibling
+        )
         self.scheduler_manager: LayerwiseOffloadScheduler | None = None
         self.worker_handler: LayerwiseOffloadWorker | None = None
         if role == KVConnectorRole.SCHEDULER:
@@ -97,6 +106,13 @@ class LayerwiseOffloadConnector(KVConnectorBase_V1, SupportsHMA):
                 vllm_config, kv_cache_config, self.config
             )
 
+    def bind_nixl_dram_export_peer(self) -> None:
+        self._nixl_dram_export_bound = True
+        if self.scheduler_manager is not None:
+            self.scheduler_manager.validate_nixl_dram_export()
+        if self.worker_handler is not None:
+            self.worker_handler.validate_nixl_dram_export()
+
     @property
     def num_ddr_blocks(self) -> int:
         if self.worker_handler is not None:
@@ -104,6 +120,32 @@ class LayerwiseOffloadConnector(KVConnectorBase_V1, SupportsHMA):
         if self.scheduler_manager is not None:
             return self.scheduler_manager.num_ddr_blocks
         raise RuntimeError("LayerwiseOffloadConnector has no active handler.")
+
+    @property
+    def num_export_blocks(self) -> int:
+        if self.worker_handler is not None:
+            return self.worker_handler.num_export_blocks
+        if self.scheduler_manager is not None:
+            return self.scheduler_manager.num_export_blocks
+        raise RuntimeError("LayerwiseOffloadConnector has no active handler.")
+
+    def get_dram_export_kv_caches(self) -> dict[str, torch.Tensor]:
+        if self.worker_handler is None:
+            raise RuntimeError("get_dram_export_kv_caches requires WORKER role.")
+        return self.worker_handler.get_dram_export_kv_caches()
+
+    def prepare_dram_export_blocks(
+        self,
+        request: Request,
+        gpu_block_ids: tuple[list[int], ...],
+    ) -> tuple[list[int], ...] | None:
+        if self.scheduler_manager is None:
+            return None
+        return self.scheduler_manager.prepare_dram_export_blocks(request, gpu_block_ids)
+
+    def release_dram_export_lease(self, req_id: str) -> None:
+        if self.scheduler_manager is not None:
+            self.scheduler_manager.release_dram_export_lease(req_id)
 
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]) -> None:
         if self.worker_handler is not None:
@@ -116,6 +158,14 @@ class LayerwiseOffloadConnector(KVConnectorBase_V1, SupportsHMA):
     def restore_kv_caches(self) -> None:
         if self.worker_handler is not None:
             self.worker_handler.restore_kv_caches()
+
+    def suspend_for_retained_peer_registration(self) -> None:
+        if self.worker_handler is not None:
+            self.worker_handler.suspend_for_retained_peer_registration()
+
+    def clear_retained_peer_registration(self) -> None:
+        if self.worker_handler is not None:
+            self.worker_handler.clear_retained_peer_registration()
 
     def bind_connector_metadata(self, connector_metadata: KVConnectorMetadata) -> None:
         super().bind_connector_metadata(connector_metadata)

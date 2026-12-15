@@ -96,10 +96,16 @@ class GPULayerTransferView:
     planes: tuple[PlanePair4D, ...]
     gpu_whole_block_2d: torch.Tensor | None = None
     ddr_whole_block_2d: torch.Tensor | None = None
+    ddr_pad_view_2d: torch.Tensor | None = None
     kernel_split_ratio: int = 1
     kernel_block_stride: int = 1
     ddr_is_host_pinned: bool = False
     ddr_pinned_host_ptrs: tuple[int, ...] = ()
+
+
+def _ddr_pad_view(ddr_page_2d: torch.Tensor, sem_bytes: int) -> torch.Tensor | None:
+    page_b = int(ddr_page_2d.shape[1])
+    return ddr_page_2d[:, sem_bytes:page_b] if 0 <= sem_bytes < page_b else None
 
 
 def _as_uint8_storage(tensor: torch.Tensor) -> tuple[torch.Tensor, int, int]:
@@ -233,6 +239,7 @@ def _maybe_build_packed_indexer_view(
         ddr_whole_block_2d=(
             ddr_buffer.page_view_2d[:, :sem_b] if whole_g is not None else None
         ),
+        ddr_pad_view_2d=_ddr_pad_view(ddr_buffer.page_view_2d, sem_b),
         kernel_split_ratio=ratio,
         kernel_block_stride=ratio,
         ddr_is_host_pinned=ddr_buffer.is_host_pinned,
@@ -263,6 +270,7 @@ def build_gpu_layer_view(
         whole_g: torch.Tensor | None = None,
         whole_d: torch.Tensor | None = None,
         ratio: int = 1,
+        pad_from: int | None = None,
     ) -> GPULayerTransferView:
         b_stride = ratio
         if (
@@ -276,11 +284,13 @@ def build_gpu_layer_view(
         ):
             ratio = spec.num_states // int(live_kv.shape[-2])
             b_stride = int(gpu_cache.stride(0) // live_kv.stride(0))
+        sem_end = spec.unpadded_page_bytes if pad_from is None else pad_from
         return GPULayerTransferView(
             spec=spec,
             planes=planes,
             gpu_whole_block_2d=whole_g,
             ddr_whole_block_2d=whole_d,
+            ddr_pad_view_2d=_ddr_pad_view(ddr_buffer.page_view_2d, sem_end),
             kernel_split_ratio=ratio,
             kernel_block_stride=b_stride,
             ddr_is_host_pinned=ddr_buffer.is_host_pinned,
@@ -475,6 +485,7 @@ def build_gpu_layer_view(
             whole_g=whole_g,
             whole_d=ddr_buffer.page_view_2d[:, :span_b],
             ratio=ratio,
+            pad_from=span_b,
         )
     return _finish((PlanePair4D(gpu_4d, ddr_buffer.view_4d),), ratio=ratio)
 
@@ -515,6 +526,14 @@ class LayerBatchMover:
             self.d2h_stream = StreamHandle("d2h", device, None)
         self.total_h2d_bytes: int = 0
         self.total_d2h_bytes: int = 0
+        self._zero_src_buf: torch.Tensor | None = None
+
+    def _ensure_zero_buf(self, num_bytes: int, device: torch.device) -> torch.Tensor:
+        buf = self._zero_src_buf
+        if buf is None or buf.device != device or int(buf.numel()) < num_bytes:
+            buf = torch.zeros(max(1, num_bytes), dtype=torch.uint8, device=device)
+            self._zero_src_buf = buf
+        return buf
 
     def current_compute_stream(self) -> StreamHandle:
         cs = (
@@ -545,6 +564,7 @@ class LayerBatchMover:
         stream: StreamHandle,
         *,
         is_h2d: bool,
+        recorded_bytes: int | None = None,
     ) -> None:
         if len(sizes) == 0:
             return
@@ -557,7 +577,10 @@ class LayerBatchMover:
                 torch.from_numpy(sizes.view(np.int64)),
                 is_src_access_order_any=False,
             )
-        self._record_bytes(int(sizes.sum()), is_h2d=is_h2d)
+        self._record_bytes(
+            int(sizes.sum()) if recorded_bytes is None else recorded_bytes,
+            is_h2d=is_h2d,
+        )
 
     @staticmethod
     def _nb(view: GPULayerTransferView, host_t: torch.Tensor) -> bool:
@@ -574,6 +597,7 @@ class LayerBatchMover:
         is_h2d: bool,
         urgent: bool = False,
         wait_events: Sequence[EventHandle] = (),
+        zero_unwritten_ddr_suffix: bool = False,
     ) -> EventHandle | None:
         assert len(src_blocks) == len(dst_blocks)
         if not src_blocks:
@@ -588,6 +612,7 @@ class LayerBatchMover:
                 is_h2d=is_h2d,
                 urgent=urgent,
                 wait_events=wait_events,
+                zero_unwritten_ddr_suffix=zero_unwritten_ddr_suffix,
                 _label_prefix="h2d" if is_h2d else "d2h",
             )
 
@@ -595,21 +620,57 @@ class LayerBatchMover:
         stream.wait_events(wait_events)
         s_2d = view.ddr_whole_block_2d if is_h2d else view.gpu_whole_block_2d
         d_2d = view.gpu_whole_block_2d if is_h2d else view.ddr_whole_block_2d
+        pad_2d = (
+            view.ddr_pad_view_2d
+            if (
+                not is_h2d
+                and zero_unwritten_ddr_suffix
+                and view.ddr_pad_view_2d is not None
+                and int(view.ddr_pad_view_2d.shape[1]) > 0
+            )
+            else None
+        )
+        sem_total = len(src_blocks) * int(s_2d.shape[1])
         if not self._use_hw_dma:
             nb = self._nb(view, s_2d if is_h2d else d_2d)
             with stream.activate():
                 for s_b, d_b in zip(src_blocks, dst_blocks):
                     d_2d[int(d_b)].copy_(s_2d[int(s_b)], non_blocking=nb)
-            self._record_bytes(len(src_blocks) * int(s_2d.shape[1]), is_h2d=is_h2d)
+                if pad_2d is not None:
+                    p_b = int(pad_2d.shape[1])
+                    z_pad = self._ensure_zero_buf(p_b, s_2d.device)[:p_b]
+                    nb_p = self._nb(view, pad_2d)
+                    for d_b in dst_blocks:
+                        pad_2d[int(d_b)].copy_(z_pad, non_blocking=nb_p)
+            self._record_bytes(sem_total, is_h2d=is_h2d)
         else:
             s_ids = np.asarray(src_blocks, dtype=np.uint64)
             d_ids = np.asarray(dst_blocks, dtype=np.uint64)
+            s_ptrs = np.uint64(s_2d.data_ptr()) + s_ids * np.uint64(s_2d.stride(0))
+            d_ptrs = np.uint64(d_2d.data_ptr()) + d_ids * np.uint64(d_2d.stride(0))
+            sizes = np.full(len(s_ids), s_2d.shape[1], dtype=np.uint64)
+            if pad_2d is not None:
+                p_b = int(pad_2d.shape[1])
+                with stream.activate():
+                    z_buf = self._ensure_zero_buf(p_b, self.device)
+                s_ptrs = np.concatenate(
+                    [s_ptrs, np.full(len(d_ids), int(z_buf.data_ptr()), np.uint64)]
+                )
+                d_ptrs = np.concatenate(
+                    [
+                        d_ptrs,
+                        np.uint64(pad_2d.data_ptr())
+                        + d_ids * np.uint64(pad_2d.stride(0)),
+                    ]
+                )
+                sizes = np.concatenate([sizes, np.full(len(d_ids), p_b, np.uint64)])
             self._dispatch_hw_dma(
-                np.uint64(s_2d.data_ptr()) + s_ids * np.uint64(s_2d.stride(0)),
-                np.uint64(d_2d.data_ptr()) + d_ids * np.uint64(d_2d.stride(0)),
-                np.full(len(s_ids), s_2d.shape[1], dtype=np.uint64),
+                s_ptrs,
+                d_ptrs,
+                sizes,
                 stream,
                 is_h2d=is_h2d,
+                recorded_bytes=sem_total,
             )
         return stream.record_event(
             f"{'h2d' if is_h2d else 'd2h'}:{view.spec.layer_name}"
@@ -623,6 +684,7 @@ class LayerBatchMover:
         is_h2d: bool,
         urgent: bool = True,
         wait_events: Sequence[EventHandle] = (),
+        zero_unwritten_ddr_suffix: bool = False,
         _label_prefix: str | None = None,
     ) -> EventHandle | None:
         if not ranges:
@@ -630,9 +692,20 @@ class LayerBatchMover:
         stream = self._select_stream(is_h2d=is_h2d, urgent=urgent)
         stream.wait_events(wait_events)
         tag = _label_prefix or ("partial_h2d" if is_h2d else "partial_d2h")
+        zero_sfx = not is_h2d and zero_unwritten_ddr_suffix
+        pad_2d = (
+            view.ddr_pad_view_2d
+            if (
+                zero_sfx
+                and view.ddr_pad_view_2d is not None
+                and int(view.ddr_pad_view_2d.shape[1]) > 0
+            )
+            else None
+        )
 
         if not self._use_hw_dma:
             copied = 0
+            did_zero = False
             with stream.activate():
                 for src_b, dst_b, st0, st1 in ranges:
                     st0_c, st1_c = max(0, st0), min(view.spec.num_states, st1)
@@ -641,22 +714,43 @@ class LayerBatchMover:
                     for pp in view.planes:
                         s_4d = pp.ddr_view_4d if is_h2d else pp.gpu_view_4d
                         d_4d = pp.gpu_view_4d if is_h2d else pp.ddr_view_4d
+                        sub_s = int(s_4d.shape[2])
                         loc0 = max(0, st0_c - pp.state_offset)
-                        loc1 = min(int(s_4d.shape[2]), st1_c - pp.state_offset)
+                        loc1 = min(sub_s, st1_c - pp.state_offset)
+                        nb = self._nb(view, s_4d if is_h2d else d_4d)
                         if loc1 > loc0:
                             d_4d[dst_b, :, loc0:loc1].copy_(
-                                s_4d[src_b, :, loc0:loc1],
-                                non_blocking=self._nb(view, s_4d if is_h2d else d_4d),
+                                s_4d[src_b, :, loc0:loc1], non_blocking=nb
                             )
                             copied += (
                                 int(s_4d.shape[1]) * (loc1 - loc0) * int(s_4d.shape[3])
                             )
-            if copied == 0:
+                        if (
+                            zero_sfx
+                            and (sfx0 := max(0, st1_c - pp.state_offset)) < sub_s
+                        ):
+                            sfx_c = sub_s - sfx0
+                            sfx_b = int(d_4d.shape[1]) * sfx_c * int(d_4d.shape[3])
+                            z_v = self._ensure_zero_buf(sfx_b, s_4d.device)[
+                                :sfx_b
+                            ].view(int(d_4d.shape[1]), sfx_c, int(d_4d.shape[3]))
+                            d_4d[dst_b, :, sfx0:sub_s].copy_(z_v, non_blocking=nb)
+                            did_zero = True
+                    if pad_2d is not None:
+                        p_b = int(pad_2d.shape[1])
+                        z_p = self._ensure_zero_buf(
+                            p_b, view.planes[0].gpu_view_4d.device
+                        )[:p_b]
+                        pad_2d[dst_b].copy_(z_p, non_blocking=self._nb(view, pad_2d))
+                        did_zero = True
+            if copied == 0 and not did_zero:
                 return None
             self._record_bytes(copied, is_h2d=is_h2d)
             return stream.record_event(f"{tag}:{view.spec.layer_name}")
 
         s_list, d_list, sz_list = [], [], []
+        zero_d: list[int] = []
+        zero_sz: list[int] = []
         for src_b, dst_b, st0, st1 in ranges:
             st0_c, st1_c = max(0, st0), min(view.spec.num_states, st1)
             if st1_c <= st0_c:
@@ -664,29 +758,58 @@ class LayerBatchMover:
             for pp in view.planes:
                 s_4d = pp.ddr_view_4d if is_h2d else pp.gpu_view_4d
                 d_4d = pp.gpu_view_4d if is_h2d else pp.ddr_view_4d
+                sub_s = int(s_4d.shape[2])
                 loc0 = max(0, st0_c - pp.state_offset)
-                loc1 = min(int(s_4d.shape[2]), st1_c - pp.state_offset)
-                if loc1 <= loc0:
-                    continue
+                loc1 = min(sub_s, st1_c - pp.state_offset)
                 p_b = int(s_4d.shape[3])
                 s_base = s_4d.data_ptr() + src_b * s_4d.stride(0)
                 d_base = d_4d.data_ptr() + dst_b * d_4d.stride(0)
-                if s_4d.stride(2) == p_b and d_4d.stride(2) == p_b:
-                    span = (loc1 - loc0) * p_b
-                    for h_i in range(s_4d.shape[1]):
-                        s_list.append(s_base + h_i * s_4d.stride(1) + loc0 * p_b)
-                        d_list.append(d_base + h_i * d_4d.stride(1) + loc0 * p_b)
-                        sz_list.append(span)
-                else:
-                    for h_i in range(s_4d.shape[1]):
-                        for st_i in range(loc0, loc1):
-                            s_list.append(
-                                s_base + h_i * s_4d.stride(1) + st_i * s_4d.stride(2)
-                            )
-                            d_list.append(
-                                d_base + h_i * d_4d.stride(1) + st_i * d_4d.stride(2)
-                            )
-                            sz_list.append(p_b)
+                if loc1 > loc0:
+                    if s_4d.stride(2) == p_b and d_4d.stride(2) == p_b:
+                        span = (loc1 - loc0) * p_b
+                        for h_i in range(s_4d.shape[1]):
+                            s_list.append(s_base + h_i * s_4d.stride(1) + loc0 * p_b)
+                            d_list.append(d_base + h_i * d_4d.stride(1) + loc0 * p_b)
+                            sz_list.append(span)
+                    else:
+                        for h_i in range(s_4d.shape[1]):
+                            for st_i in range(loc0, loc1):
+                                s_list.append(
+                                    s_base
+                                    + h_i * s_4d.stride(1)
+                                    + st_i * s_4d.stride(2)
+                                )
+                                d_list.append(
+                                    d_base
+                                    + h_i * d_4d.stride(1)
+                                    + st_i * d_4d.stride(2)
+                                )
+                                sz_list.append(p_b)
+                if zero_sfx and (sfx0 := max(0, st1_c - pp.state_offset)) < sub_s:
+                    sfx_c = sub_s - sfx0
+                    if d_4d.stride(2) == p_b:
+                        for h_i in range(d_4d.shape[1]):
+                            zero_d.append(d_base + h_i * d_4d.stride(1) + sfx0 * p_b)
+                            zero_sz.append(sfx_c * p_b)
+                    else:
+                        for h_i in range(d_4d.shape[1]):
+                            for st_i in range(sfx0, sub_s):
+                                zero_d.append(
+                                    d_base
+                                    + h_i * d_4d.stride(1)
+                                    + st_i * d_4d.stride(2)
+                                )
+                                zero_sz.append(p_b)
+            if pad_2d is not None:
+                zero_d.append(pad_2d.data_ptr() + dst_b * pad_2d.stride(0))
+                zero_sz.append(int(pad_2d.shape[1]))
+        sem_bytes = int(sum(sz_list))
+        if zero_sz:
+            with stream.activate():
+                z_buf = self._ensure_zero_buf(max(zero_sz), self.device)
+            s_list.extend([int(z_buf.data_ptr())] * len(zero_d))
+            d_list.extend(zero_d)
+            sz_list.extend(zero_sz)
         if not sz_list:
             return None
         self._dispatch_hw_dma(
@@ -695,5 +818,6 @@ class LayerBatchMover:
             np.asarray(sz_list, dtype=np.uint64),
             stream,
             is_h2d=is_h2d,
+            recorded_bytes=sem_bytes,
         )
         return stream.record_event(f"{tag}:{view.spec.layer_name}")

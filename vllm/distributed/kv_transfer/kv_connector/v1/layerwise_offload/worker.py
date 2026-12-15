@@ -72,6 +72,8 @@ if TYPE_CHECKING:
     from vllm.v1.attention.backend import AttentionMetadata
     from vllm.v1.kv_cache_interface import KVCacheConfig
 
+_RETAINED_PINNED_ARENAS: list[DDRArena] = []
+
 
 @dataclass(slots=True)
 class _DeferredSparseBundle:
@@ -96,6 +98,9 @@ class LayerwiseOffloadWorker:
         self.vllm_config = vllm_config
         self.kv_cache_config = kv_cache_config
         self.config = config
+        self._init_sizing: DDRSizingPlan = compute_ddr_sizing(
+            vllm_config, kv_cache_config, config
+        )
 
         self.device: torch.device | None = None
         self.sizing: DDRSizingPlan | None = None
@@ -142,6 +147,10 @@ class LayerwiseOffloadWorker:
         self._step_sparse_block_tensors: dict[
             int, tuple[torch.Tensor, torch.Tensor]
         ] = {}
+        self._nixl_dram_export_bound: bool = bool(config.has_nixl_dram_export_sibling)
+        self._retained_for_peer_registration: bool = False
+        if config.has_nixl_dram_export_sibling:
+            self.validate_nixl_dram_export()
 
     def _create_mover(self, device: torch.device) -> LayerBatchMover:
         return LayerBatchMover(device)
@@ -151,6 +160,19 @@ class LayerwiseOffloadWorker:
             return None
         return resolve_tp_sync_context(self.vllm_config, shm_path=self.config.shm_path)
 
+    def _is_token_major_layout(self) -> bool:
+        cache_cfg = getattr(self.vllm_config, "cache_config", None)
+        layout_name = str(
+            self.kv_cache_config.kv_cache_layout
+            or (
+                cache_cfg.get_resolved_kv_cache_layout().name
+                if cache_cfg is not None
+                and hasattr(cache_cfg, "get_resolved_kv_cache_layout")
+                else "LBHNC"
+            )
+        )
+        return layout_name in ("LBNHC", "BLNHC")
+
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]) -> None:
         first_tensor = next(
             (t for t in kv_caches.values() if isinstance(t, torch.Tensor)), None
@@ -158,6 +180,11 @@ class LayerwiseOffloadWorker:
         if not kv_caches or first_tensor is None:
             self._empty_kv_caches_registered = True
             return
+        if self._retained_for_peer_registration and self.arena is not None:
+            raise RuntimeError(
+                "Cannot replace DDRArena while a paired RDMA peer retains live "
+                "memory registrations on the existing Host DRAM backing."
+            )
         certify_dense_layerwise_execution(self.vllm_config)
         self._empty_kv_caches_registered = False
 
@@ -197,6 +224,8 @@ class LayerwiseOffloadWorker:
             self.sizing,
             self.config,
             kv_caches,
+            reserve_export_null_row=self._nixl_dram_export_bound,
+            token_major=self._is_token_major_layout(),
             device=self.device,
             vllm_config=self.vllm_config,
             tp_sync=self._get_tp_sync_context(),
@@ -216,6 +245,7 @@ class LayerwiseOffloadWorker:
             self._kv_unregistered = False
             raise
         self._kv_unregistered = False
+        self._retained_for_peer_registration = False
 
     def _bind_views_from_arena(self, kv_caches: dict[str, torch.Tensor]) -> None:
         assert self.sizing is not None and self.arena is not None
@@ -235,17 +265,7 @@ class LayerwiseOffloadWorker:
         live_attn = get_layers_from_vllm_config(
             self.vllm_config, cast(type[Any], AttentionLayerBase)
         )
-        cache_cfg = getattr(self.vllm_config, "cache_config", None)
-        layout_name = str(
-            self.kv_cache_config.kv_cache_layout
-            or (
-                cache_cfg.get_resolved_kv_cache_layout().name
-                if cache_cfg is not None
-                and hasattr(cache_cfg, "get_resolved_kv_cache_layout")
-                else "LBHNC"
-            )
-        )
-        token_major = layout_name in ("LBNHC", "BLNHC")
+        token_major = self._is_token_major_layout()
 
         for grp in self.sizing.groups:
             target_names = [
@@ -364,12 +384,109 @@ class LayerwiseOffloadWorker:
                 self.sparse_mover.clear_cache()
             self.sparse_mover = None
             self.mask_pool = None
+        if self._nixl_dram_export_bound:
+            self.validate_nixl_dram_export()
+
+    def validate_nixl_dram_export(self) -> None:
+        self._nixl_dram_export_bound = True
+        if not self.config.sync_d2h_on_dram_export:
+            raise ValueError("DRAM export requires sync_d2h_on_dram_export=True.")
+        if not self.config.strict_admission_backpressure:
+            raise ValueError("DRAM export requires strict_admission_backpressure=True.")
+        from vllm.distributed.kv_transfer.kv_checksum.checksum import (
+            kv_checksum_enabled,
+        )
+
+        parent_ktc = getattr(self.vllm_config, "_parent_kv_transfer_config", None)
+        if kv_checksum_enabled(self.vllm_config) or bool(
+            getattr(parent_ktc, "enable_kv_checksum", False)
+        ):
+            raise ValueError("DRAM export is incompatible with VLLM_KV_CHECKSUM.")
+        sizing = self.sizing or self._init_sizing
+        if sizing.has_unoffloaded_mamba:
+            raise ValueError("DRAM export does not support unoffloaded Mamba state.")
+        if split := sorted(
+            lname
+            for lname, v in self.layer_views.items()
+            if v.kernel_split_ratio > 1 or v.kernel_block_stride > 1
+        ):
+            raise ValueError(
+                f"DRAM export does not support sub-block kernel splitting on {split}."
+            )
+        gapped: list[str] = []
+        for lname, v in self.layer_views.items():
+            pad_b = (
+                int(v.ddr_pad_view_2d.shape[1]) if v.ddr_pad_view_2d is not None else 0
+            )
+            covered = v.spec.page_size_bytes - pad_b
+            if covered <= 0:
+                continue
+            page_base = (
+                int(self.arena.layers[lname].page_view_2d.data_ptr())
+                if self.arena is not None and lname in self.arena.layers
+                else min(int(pp.ddr_view_4d.data_ptr()) for pp in v.planes)
+            )
+            ivs: list[tuple[int, int]] = []
+            for pp in v.planes:
+                d_4d = pp.ddr_view_4d
+                rel = int(d_4d.data_ptr()) - page_base
+                h_c, s_c, p_b = (
+                    int(d_4d.shape[1]),
+                    int(d_4d.shape[2]),
+                    int(d_4d.shape[3]),
+                )
+                st_h, st_s = int(d_4d.stride(1)), int(d_4d.stride(2))
+                if h_c <= 0 or s_c <= 0 or p_b <= 0:
+                    continue
+                if st_s == p_b:
+                    for h_i in range(h_c):
+                        off = rel + h_i * st_h
+                        ivs.append((off, off + s_c * p_b))
+                else:
+                    for h_i in range(h_c):
+                        for s_i in range(s_c):
+                            off = rel + h_i * st_h + s_i * st_s
+                            ivs.append((off, off + p_b))
+            ivs.sort()
+            merged: list[tuple[int, int]] = []
+            overlap = False
+            for lo, hi in ivs:
+                if not merged:
+                    merged.append((lo, hi))
+                elif lo == merged[-1][1]:
+                    merged[-1] = (merged[-1][0], hi)
+                elif lo < merged[-1][1]:
+                    overlap = True
+                    break
+                else:
+                    merged.append((lo, hi))
+            if overlap or merged != [(0, covered)]:
+                gapped.append(lname)
+        if gapped:
+            raise ValueError(
+                f"DRAM export does not support gapped intra-page strides on {gapped}."
+            )
 
     @property
     def num_ddr_blocks(self) -> int:
+        return (
+            self.arena.num_ddr_blocks
+            if self.arena is not None
+            else self._init_sizing.num_ddr_blocks
+        )
+
+    @property
+    def num_export_blocks(self) -> int:
+        if self.arena is not None:
+            return self.arena.num_export_blocks
+        return self._init_sizing.num_ddr_blocks + (
+            1 if self._nixl_dram_export_bound else 0
+        )
+
+    def get_dram_export_kv_caches(self) -> dict[str, torch.Tensor]:
         if self.arena is None:
             raise RuntimeError("DDRArena has not been initialized yet.")
-        return self.arena.num_ddr_blocks
+        return {lname: buf.export_view for lname, buf in self.arena.layers.items()}
 
     def _release_unconsumed_deferred_sparse(self) -> None:
         for bundle in self._deferred_sparse_loads.values():
@@ -420,9 +537,25 @@ class LayerwiseOffloadWorker:
             self._clear_bound_views()
             raise
         self._kv_unregistered = False
+        self.clear_retained_peer_registration()
+
+    def suspend_for_retained_peer_registration(self) -> None:
+        self.unregister_kv_caches()
+        if self.arena is not None:
+            self._retained_for_peer_registration = True
+            if self.arena not in _RETAINED_PINNED_ARENAS:
+                _RETAINED_PINNED_ARENAS.append(self.arena)
+
+    def clear_retained_peer_registration(self) -> None:
+        self._retained_for_peer_registration = False
+        if self.arena is not None and self.arena in _RETAINED_PINNED_ARENAS:
+            _RETAINED_PINNED_ARENAS.remove(self.arena)
 
     def shutdown(self) -> None:
         self.unregister_kv_caches()
+        if self._retained_for_peer_registration:
+            return
+        self.clear_retained_peer_registration()
         self._kv_unregistered = False
         self._empty_kv_caches_registered = False
         self._registered_kv_caches.clear()
@@ -1285,6 +1418,7 @@ class LayerwiseOffloadWorker:
                     save_plan.dst_ddr_blocks,
                     is_h2d=False,
                     wait_events=d2h_waits,
+                    zero_unwritten_ddr_suffix=self._nixl_dram_export_bound,
                 )
             if (
                 p_ranges := self._token_to_state_ranges(
@@ -1292,7 +1426,11 @@ class LayerwiseOffloadWorker:
                 )
             ) and (
                 ev_p := self.mover.launch_state_range_transfer(
-                    view, p_ranges, is_h2d=False, wait_events=d2h_waits
+                    view,
+                    p_ranges,
+                    is_h2d=False,
+                    wait_events=d2h_waits,
+                    zero_unwritten_ddr_suffix=self._nixl_dram_export_bound,
                 )
             ) is not None:
                 last_d2h_ev = ev_p
@@ -1333,7 +1471,8 @@ class LayerwiseOffloadWorker:
             self.sparse_mover.poll_ready_stats()
         if self._meta is None:
             return
-        if (self._meta.has_saves or self._meta.has_loads) and (
+        export_sync = bool(getattr(self._meta, "require_step_d2h_sync", False))
+        if (self._meta.has_saves or self._meta.has_loads or export_sync) and (
             self._kv_unregistered
             or (not self._registered_kv_caches and not self._empty_kv_caches_registered)
         ):
@@ -1342,11 +1481,13 @@ class LayerwiseOffloadWorker:
             self.arena is not None and self.arena.has_collective_shared_groups
         )
         if not self._meta.has_saves:
-            if shared_active and self._meta.has_loads:
-                if self.mover is not None:
-                    with gpu_sync_allowed():
-                        self.mover.urgent_h2d_stream.synchronize()
-                        self.mover.bg_h2d_stream.synchronize()
+            if shared_active and self._meta.has_loads and self.mover is not None:
+                with gpu_sync_allowed():
+                    self.mover.urgent_h2d_stream.synchronize()
+                    self.mover.bg_h2d_stream.synchronize()
+            if export_sync:
+                self._sync_d2h_and_drain_commits()
+            if shared_active and (self._meta.has_loads or export_sync):
                 assert self.arena is not None
                 self.arena.sync_shared_step()
             return
@@ -1377,7 +1518,7 @@ class LayerwiseOffloadWorker:
             self.arena is not None
             and self.arena.has_collective_shared_saves(self._meta.group_saves)
         )
-        if shared_saves or (shared_active and self._meta.has_loads):
+        if shared_saves or (shared_active and (self._meta.has_loads or export_sync)):
             if self._meta.has_loads:
                 with gpu_sync_allowed():
                     self.mover.urgent_h2d_stream.synchronize()
@@ -1387,7 +1528,7 @@ class LayerwiseOffloadWorker:
             self.arena.sync_shared_step()
             for cid in commit_ids:
                 self._completed_commits[cid] = 1
-        elif self.config.sync_d2h_on_step_end:
+        elif self.config.sync_d2h_on_step_end or export_sync:
             self._sync_d2h_and_drain_commits(commit_ids)
         else:
             ev = self.mover.d2h_stream.record_event(

@@ -325,7 +325,7 @@ class LayerwiseKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
         if not any(r.rotated for regs in planned for r in regs):
             return groups
 
-        splittable = (MambaManager,)
+        splittable = () if cfg.has_nixl_dram_export_sibling else (MambaManager,)
         anchor_bytes = max(
             (
                 _group_bytes_per_block(regs, layout)

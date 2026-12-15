@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import copy
 import math
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -55,6 +55,13 @@ if TYPE_CHECKING:
     from vllm.v1.request import Request
 
 
+def _live_in_flight_tokens(request: Any) -> int:
+    raw_if = max(0, int(getattr(request, "num_in_flight_tokens", 0) or 0))
+    stale_if = max(0, int(getattr(request, "num_stale_output_tokens", 0) or 0))
+    placeholders = max(0, int(getattr(request, "num_output_placeholders", 0) or 0))
+    return max(max(0, raw_if - stale_if), placeholders)
+
+
 def compute_confirmed_kv_frontier(
     request: Any, *, base_tokens: int | None = None
 ) -> int:
@@ -64,10 +71,7 @@ def compute_confirmed_kv_frontier(
         if base_tokens is None
         else max(0, int(base_tokens))
     )
-    raw_if = max(0, int(getattr(request, "num_in_flight_tokens", 0) or 0))
-    stale_if = max(0, int(getattr(request, "num_stale_output_tokens", 0) or 0))
-    placeholders = max(0, int(getattr(request, "num_output_placeholders", 0) or 0))
-    return max(0, computed - max(max(0, raw_if - stale_if), placeholders))
+    return max(0, computed - _live_in_flight_tokens(request))
 
 
 @dataclass(slots=True)
@@ -98,6 +102,12 @@ class _ReqOffloadState:
     pending_ext_start_tokens: int = 0
     pending_ext_end_tokens: int = 0
     sparse_ext_ranges: dict[int, tuple[int, int]] = field(default_factory=dict)
+    frontier_snapshots: dict[int, tuple[int, dict[int, list[KVCacheBlock | None]]]] = (
+        field(default_factory=dict)
+    )
+    frontier_cow_pins: dict[int, list[KVCacheBlock]] = field(default_factory=dict)
+    pending_commits: dict[int, tuple[int, int]] = field(default_factory=dict)
+    last_export_synced_tokens: int = 0
     tracked_tokens: int = 0
 
 
@@ -119,6 +129,9 @@ class LayerwiseOffloadScheduler:
         )
         self.num_ddr_blocks: int = self.sizing.num_ddr_blocks
         self.offload_groups: tuple[OffloadGroupLayout, ...] = self.sizing.groups
+        self.by_gpu_group: dict[int, OffloadGroupLayout] = {
+            g.gpu_group_idx: g for g in self.offload_groups
+        }
         if self.offload_groups and self.num_ddr_blocks < len(self.offload_groups):
             raise ValueError(
                 f"num_ddr_blocks={self.num_ddr_blocks} < "
@@ -178,9 +191,12 @@ class LayerwiseOffloadScheduler:
         self._step_reserved_ddr_blocks: int = 0
         self._step_req_reserved_ddr: dict[str, int] = {}
         self._ddr_blocked_on_pending_commits: bool = False
+        self._nixl_dram_export_bound: bool = bool(config.has_nixl_dram_export_sibling)
 
         self._block_generation: dict[int, int] = {}
         self._inflight_commit_pin_counts: dict[tuple[int, int], int] = {}
+        self._export_block_pin_counts: dict[int, int] = {}
+        self._active_export_leases: dict[str, list[KVCacheBlock]] = {}
         self._max_supported_kv_tokens = (
             self._compute_max_supported_kv_tokens() if self.offload_groups else None
         )
@@ -193,10 +209,13 @@ class LayerwiseOffloadScheduler:
         self._step_seq: int = 0
         self._next_commit_id: int = 1
         self._inflight_commits: dict[int, list[_PendingCommitItem]] = {}
+        self._inflight_commit_req_ids: dict[int, tuple[str, ...]] = {}
         self._commit_worker_counts: dict[int, int] = {}
         self._expected_worker_count: int = max(
             1, int(getattr(vllm_config.parallel_config, "world_size", 1) or 1)
         )
+        if config.has_nixl_dram_export_sibling:
+            self.validate_nixl_dram_export()
         hf_cfg = getattr(
             vllm_config.model_config,
             "hf_text_config",
@@ -250,8 +269,17 @@ class LayerwiseOffloadScheduler:
             **kw,
         )
 
+    @property
+    def num_export_blocks(self) -> int:
+        return self.num_ddr_blocks + (1 if self._nixl_dram_export_bound else 0)
+
     def should_disable_gpu_caching(self) -> bool:
-        return bool(self.config.any_layerwise_reuse or self.config.enable_sparse_load)
+        return bool(
+            self.config.any_layerwise_reuse
+            or self.config.enable_sparse_load
+            or self.config.has_nixl_dram_export_sibling
+            or self._nixl_dram_export_bound
+        )
 
     @staticmethod
     def _apply_disable_gpu_caching(kv_cache_manager: KVCacheManager) -> None:
@@ -347,8 +375,10 @@ class LayerwiseOffloadScheduler:
             + int(num_ext_computed)
         )
         state = self._req_states.get(request.request_id)
-        if state is not None and h_toks < state.tracked_tokens:
-            self._trim_rewound_blocks(state, h_toks)
+        if state is not None:
+            if h_toks < state.tracked_tokens:
+                self._trim_rewound_blocks(state, h_toks)
+            self._prune_confirmed_frontier_snapshots(state, h_toks)
         in_flight = max(0, int(getattr(request, "num_in_flight_tokens", 0) or 0))
         max_len = int(
             getattr(self.vllm_config.model_config, "max_model_len", 0) or h_toks
@@ -356,10 +386,9 @@ class LayerwiseOffloadScheduler:
         evict_toks = max(0, min(h_toks, max_len) - in_flight)
         needed = 0
         for grp in self.offload_groups:
-            slot_map = (
-                state.blocks_by_cpu_group.get(grp.cpu_group_idx, {}) if state else {}
-            )
-            cpu_grp = self._cpu_groups[grp.cpu_group_idx]
+            c_id = grp.cpu_group_idx
+            slot_map = state.blocks_by_cpu_group.get(c_id, {}) if state else {}
+            cpu_grp = self._cpu_groups[c_id]
             params = cpu_grp.manager_config.params
             if isinstance(params, SlidingWindowManager.Params):
                 keep_b0 = (
@@ -375,7 +404,12 @@ class LayerwiseOffloadScheduler:
             recyclable = sum(
                 1
                 for b_i, ent in slot_map.items()
-                if b_i < keep_b0 and ent.cpu_block.ref_cnt == 1
+                if b_i < keep_b0
+                and ent.cpu_block.ref_cnt == 1
+                and ent.cpu_block.block_id not in self._export_block_pin_counts
+                and not self._is_slot_in_frontier_snapshot(
+                    state, c_id, b_i, ent.cpu_block
+                )
             )
             grp_need = 0
             for b_i in range(
@@ -383,7 +417,7 @@ class LayerwiseOffloadScheduler:
             ):
                 ent = slot_map.get(b_i)
                 if ent is None or not self._can_extend_slot_in_place(
-                    ent, grp.block_size
+                    ent, grp.block_size, state, c_id, b_i
                 ):
                     grp_need += 1
             needed += max(0, grp_need - recyclable)
@@ -442,7 +476,7 @@ class LayerwiseOffloadScheduler:
                         > self.cpu_block_pool.get_num_free_blocks()
                     ):
                         self._ddr_blocked_on_pending_commits = bool(
-                            self._inflight_commits
+                            self._inflight_commits or self._active_export_leases
                         )
                         self._release_pending_hit(request.request_id)
                         return None
@@ -639,6 +673,12 @@ class LayerwiseOffloadScheduler:
         self._pending_hits.pop(req_id, None)
         return False
 
+    def _request_wants_dram_export(self, request: Request) -> bool:
+        if not self._nixl_dram_export_bound:
+            return False
+        params = getattr(request, "kv_transfer_params", None)
+        return bool(isinstance(params, Mapping) and params.get("do_remote_decode"))
+
     def on_new_request(self, request: Request) -> None:
         self._enforce_request_ddr_bounds(request)
         if (state := self._req_states.get(request.request_id)) is None:
@@ -709,18 +749,17 @@ class LayerwiseOffloadScheduler:
                 if active := [b for b in grp_hits[:needed] if not b.is_null]:
                     self.cpu_block_pool.touch(active)
                 slot_map = state.blocks_by_cpu_group.setdefault(c_idx, {})
-                displaced: list[KVCacheBlock] = []
                 for off_i, cb in enumerate(grp_hits[:needed]):
                     if cb.is_null:
                         continue
                     l_idx = base_logical + off_i
                     if (old := slot_map.pop(l_idx, None)) and not old.cpu_block.is_null:
-                        displaced.append(old.cpu_block)
+                        self._pin_or_free_displaced_slot(
+                            state, c_idx, l_idx, old.cpu_block
+                        )
                     slot_map[l_idx] = _BlockSlotEntry(
                         cb, self._block_generation.get(cb.block_id, 0), g_bs
                     )
-                if displaced:
-                    self.cpu_block_pool.free_blocks(displaced)
                 if (
                     not self.config.reload_chunk_history
                     and grp.gpu_group_idx in self._sparse_capable_gpu_groups
@@ -733,6 +772,10 @@ class LayerwiseOffloadScheduler:
             state.pending_ext_start_tokens = local_computed
             state.pending_ext_end_tokens = total_ext_end
             state.tracked_tokens = max(state.tracked_tokens, total_ext_end)
+            if self._request_wants_dram_export(state.request):
+                self._record_frontier_snapshot(
+                    state, total_ext_end, start_tokens=local_computed
+                )
         finally:
             if unpin := [
                 b for g_blks in hit_blocks_full for b in g_blks if not b.is_null
@@ -763,7 +806,169 @@ class LayerwiseOffloadScheduler:
                         state.gpu_blocks_by_group[g_i].extend(extra)
         return state.gpu_blocks_by_group
 
+    def _rehome_or_free_cow_pins(
+        self, state: _ReqOffloadState, pins: Sequence[KVCacheBlock]
+    ) -> None:
+        if not pins:
+            return
+        if not state.frontier_snapshots:
+            self.cpu_block_pool.free_blocks(reversed(pins))
+            return
+        still_used = {
+            id(b): f_surv
+            for f_surv, (_, sm) in state.frontier_snapshots.items()
+            for blks in sm.values()
+            for b in blks
+            if b is not None
+        }
+        to_free: list[KVCacheBlock] = []
+        for b in pins:
+            if (f_surv := still_used.get(id(b))) is not None:
+                state.frontier_cow_pins.setdefault(f_surv, []).append(b)
+            else:
+                to_free.append(b)
+        if to_free:
+            self.cpu_block_pool.free_blocks(reversed(to_free))
+
+    def _pin_or_free_displaced_slot(
+        self, state: _ReqOffloadState, c_id: int, b_i: int, old_cb: KVCacheBlock
+    ) -> None:
+        if self._nixl_dram_export_bound and state.frontier_snapshots:
+            for f_end, (_, s_map) in reversed(list(state.frontier_snapshots.items())):
+                grp_snap = s_map.get(c_id, ())
+                if b_i < len(grp_snap) and grp_snap[b_i] is old_cb:
+                    state.frontier_cow_pins.setdefault(f_end, []).append(old_cb)
+                    return
+        self.cpu_block_pool.free_blocks([old_cb])
+
+    def _record_frontier_snapshot(
+        self,
+        state: _ReqOffloadState,
+        frontier_tokens: int,
+        *,
+        start_tokens: int | None = None,
+    ) -> None:
+        if frontier_tokens <= 0:
+            return
+        eff_start = (
+            max(0, min(int(start_tokens), frontier_tokens))
+            if start_tokens is not None
+            else frontier_tokens
+        )
+        snap_by_grp: dict[int, list[KVCacheBlock | None]] = {}
+        for grp in self.offload_groups:
+            c_id = grp.cpu_group_idx
+            slot_map = state.blocks_by_cpu_group.get(c_id, {})
+            snap_by_grp[c_id] = [
+                ent.cpu_block
+                if (ent := slot_map.get(b_i)) is not None and not ent.cpu_block.is_null
+                else None
+                for b_i in range(cdiv(frontier_tokens, grp.block_size))
+            ]
+        state.frontier_snapshots.pop(frontier_tokens, None)
+        state.frontier_snapshots[frontier_tokens] = (eff_start, snap_by_grp)
+        p_cfg = getattr(self.vllm_config, "parallel_config", None)
+        pp_sz = int(getattr(p_cfg, "pipeline_parallel_size", 1) or 1)
+        max_conc = int(getattr(self.vllm_config, "max_concurrent_batches", 1) or 1)
+        max_snaps = max(8, max_conc + 4, pp_sz + 4)
+        while len(state.frontier_snapshots) > max_snaps:
+            oldest_f = next(iter(state.frontier_snapshots))
+            del state.frontier_snapshots[oldest_f]
+            if pins := state.frontier_cow_pins.pop(oldest_f, None):
+                self._rehome_or_free_cow_pins(state, pins)
+
+    @staticmethod
+    def _resolve_frontier_snapshot(
+        state: _ReqOffloadState | None, confirmed_tokens: int
+    ) -> dict[int, list[KVCacheBlock | None]] | None:
+        if state is None or confirmed_tokens <= 0 or not state.frontier_snapshots:
+            return None
+        if (exact := state.frontier_snapshots.get(confirmed_tokens)) is not None:
+            return exact[1]
+        for end_toks in sorted(state.frontier_snapshots):
+            if end_toks >= confirmed_tokens:
+                start_toks, snap_by_grp = state.frontier_snapshots[end_toks]
+                if start_toks <= confirmed_tokens <= end_toks:
+                    return snap_by_grp
+        return None
+
+    def _release_frontier_snapshots(
+        self, state: _ReqOffloadState, *, above_tokens: int = -1
+    ) -> None:
+        if above_tokens <= 0:
+            state.frontier_snapshots.clear()
+            all_pins = [b for pins in state.frontier_cow_pins.values() for b in pins]
+            state.frontier_cow_pins.clear()
+            if all_pins:
+                self.cpu_block_pool.free_blocks(reversed(all_pins))
+            return
+
+        orphaned_pins: list[KVCacheBlock] = []
+        rekeyed: list[
+            tuple[int, dict[int, list[KVCacheBlock | None]], list[KVCacheBlock]]
+        ] = []
+        for f_end in [k for k in list(state.frontier_snapshots) if k > above_tokens]:
+            start_t, snap_map = state.frontier_snapshots.pop(f_end)
+            pins = state.frontier_cow_pins.pop(f_end, [])
+            if start_t < above_tokens < f_end:
+                trimmed = {
+                    grp.cpu_group_idx: list(
+                        snap_map.get(grp.cpu_group_idx, ())[
+                            : cdiv(above_tokens, grp.block_size)
+                        ]
+                    )
+                    for grp in self.offload_groups
+                }
+                rekeyed.append((start_t, trimmed, pins))
+            else:
+                orphaned_pins.extend(pins)
+        for start_t, trimmed, pins in rekeyed:
+            if above_tokens not in state.frontier_snapshots:
+                state.frontier_snapshots[above_tokens] = (start_t, trimmed)
+            orphaned_pins.extend(pins)
+        if orphaned_pins:
+            self._rehome_or_free_cow_pins(state, orphaned_pins)
+
+    def _prune_confirmed_frontier_snapshots(
+        self, state: _ReqOffloadState | None, h_toks: int
+    ) -> None:
+        if (
+            state is None
+            or not self._nixl_dram_export_bound
+            or (not state.frontier_snapshots and not state.frontier_cow_pins)
+        ):
+            return
+        cpu_confirmed = compute_confirmed_kv_frontier(state.request, base_tokens=h_toks)
+        prune_upto = (
+            min(cpu_confirmed, min(st for st, _ in state.pending_commits.values()))
+            if state.pending_commits
+            else cpu_confirmed
+        )
+        if prune_upto <= 0:
+            return
+        orphaned: list[KVCacheBlock] = []
+        for f_toks in [k for k in list(state.frontier_snapshots) if k <= prune_upto]:
+            del state.frontier_snapshots[f_toks]
+            orphaned.extend(state.frontier_cow_pins.pop(f_toks, ()))
+        for f_toks in [k for k in list(state.frontier_cow_pins) if k <= prune_upto]:
+            orphaned.extend(state.frontier_cow_pins.pop(f_toks, ()))
+        if orphaned:
+            self._rehome_or_free_cow_pins(state, orphaned)
+
     def _trim_rewound_blocks(self, state: _ReqOffloadState, h_toks: int) -> None:
+        if h_toks <= 0:
+            state.pending_commits.clear()
+        else:
+            for cid in [
+                k for k, (_, end_t) in state.pending_commits.items() if end_t > h_toks
+            ]:
+                del state.pending_commits[cid]
+        self._release_frontier_snapshots(
+            state, above_tokens=(-1 if h_toks <= 0 else h_toks)
+        )
+        state.last_export_synced_tokens = min(
+            state.last_export_synced_tokens, max(0, h_toks)
+        )
         for grp in self.offload_groups:
             slot_map = state.blocks_by_cpu_group.get(grp.cpu_group_idx)
             if not slot_map:
@@ -840,6 +1045,7 @@ class LayerwiseOffloadScheduler:
                 )
                 if h_toks < state.tracked_tokens:
                     self._trim_rewound_blocks(state, h_toks)
+                self._prune_confirmed_frontier_snapshots(state, h_toks)
                 scheduled.append((new_req.req_id, state, h_toks, q_toks))
 
         cached = scheduler_output.scheduled_cached_reqs
@@ -855,14 +1061,17 @@ class LayerwiseOffloadScheduler:
             self._sync_scheduled_gpu_blocks(req_id, state, new_blks, append_only=True)
             if h_toks < state.tracked_tokens:
                 self._trim_rewound_blocks(state, h_toks)
+            self._prune_confirmed_frontier_snapshots(state, h_toks)
             scheduled.append((req_id, state, h_toks, q_toks))
 
         if not scheduled:
             return meta
 
         commit_items: list[_PendingCommitItem] = []
+        req_commit_spans: list[tuple[str, _ReqOffloadState, int, int]] = []
 
         for req_id, state, h_toks, q_toks in scheduled:
+            before_commits = len(commit_items)
             meta.scheduled_req_tokens[req_id] = (h_toks, q_toks)
             has_ext = state.pending_ext_end_tokens > state.pending_ext_start_tokens
             end_toks = h_toks + q_toks
@@ -878,19 +1087,19 @@ class LayerwiseOffloadScheduler:
                 slot_map = state.blocks_by_cpu_group.get(c_id)
                 write_b0 = h_toks // g_bs
                 if slot_map:
-                    evicted = [
-                        slot_map.pop(b_i).cpu_block
-                        for b_i in list(slot_map)
-                        if b_i < write_b0 and b_i < len(g_blks) and g_blks[b_i] == 0
-                    ]
-                    if evicted:
-                        self.cpu_block_pool.free_blocks(evicted)
+                    for b_i in list(slot_map):
+                        if b_i < write_b0 and b_i < len(g_blks) and g_blks[b_i] == 0:
+                            self._pin_or_free_displaced_slot(
+                                state, c_id, b_i, slot_map.pop(b_i).cpu_block
+                            )
                 else:
                     slot_map = {}
                 for b_i in range(write_b0, min(cdiv(end_toks, g_bs), len(g_blks))):
                     if g_blks[b_i] != 0 and (
                         (ent := slot_map.get(b_i)) is None
-                        or not self._can_extend_slot_in_place(ent, g_bs)
+                        or not self._can_extend_slot_in_place(
+                            ent, g_bs, state, c_id, b_i
+                        )
                     ):
                         total_needed += 1
 
@@ -1024,10 +1233,12 @@ class LayerwiseOffloadScheduler:
                     if ent is None:
                         cb, gen = self._alloc_fresh_cpu_block()
                         ent = slot_map[b_i] = _BlockSlotEntry(cb, gen, new_valid)
-                    elif not self._can_extend_slot_in_place(ent, g_bs):
+                    elif not self._can_extend_slot_in_place(
+                        ent, g_bs, state, c_id, b_i
+                    ):
                         old_cb = ent.cpu_block
                         cb, gen = self._alloc_fresh_cpu_block()
-                        self.cpu_block_pool.free_blocks([old_cb])
+                        self._pin_or_free_displaced_slot(state, c_id, b_i, old_cb)
                         ent = slot_map[b_i] = _BlockSlotEntry(cb, gen, new_valid)
                     else:
                         prev_valid = min(ent.valid_tokens, max(0, h_toks - b_i * g_bs))
@@ -1071,8 +1282,27 @@ class LayerwiseOffloadScheduler:
                         )
                     )
 
+            if len(commit_items) > before_commits:
+                req_commit_spans.append((req_id, state, h_toks, end_toks))
             state.pending_ext_start_tokens = state.pending_ext_end_tokens = 0
             state.tracked_tokens = max(state.tracked_tokens, end_toks)
+            if self._request_wants_dram_export(state.request):
+                prompt_len = int(getattr(state.request, "num_prompt_tokens", 0) or 0)
+                if prompt_len <= 0 or end_toks >= prompt_len:
+                    if self.config.sync_d2h_on_dram_export:
+                        meta.require_step_d2h_sync = True
+                        state.last_export_synced_tokens = max(
+                            state.last_export_synced_tokens, end_toks
+                        )
+                    if can_save_req:
+                        snap_start = 0 if not state.frontier_snapshots else h_toks
+                        self._record_frontier_snapshot(
+                            state, end_toks, start_tokens=snap_start
+                        )
+            elif self.config.sync_d2h_on_step_end:
+                state.last_export_synced_tokens = max(
+                    state.last_export_synced_tokens, end_toks
+                )
 
         meta.group_loads = {
             gid: p for gid, p in meta.group_loads.items() if not p.is_empty
@@ -1087,14 +1317,192 @@ class LayerwiseOffloadScheduler:
             for sp in meta.group_saves.values():
                 sp.commit_id = cid
             self._inflight_commits[cid] = commit_items
+            if req_commit_spans:
+                self._inflight_commit_req_ids[cid] = tuple(
+                    r_id for r_id, _, _, _ in req_commit_spans
+                )
+                for _, r_st, r_s, r_e in req_commit_spans:
+                    r_st.pending_commits[cid] = (r_s, r_e)
         elif commit_items:
             self._unpin_commit_items(commit_items)
 
         return meta
 
-    def _can_extend_slot_in_place(self, ent: _BlockSlotEntry, block_size: int) -> bool:
+    def validate_nixl_dram_export(self) -> None:
+        self._nixl_dram_export_bound = True
+        if not self.config.sync_d2h_on_dram_export:
+            raise ValueError("DRAM export requires sync_d2h_on_dram_export=True.")
+        if not self.config.strict_admission_backpressure:
+            raise ValueError("DRAM export requires strict_admission_backpressure=True.")
+        from vllm.distributed.kv_transfer.kv_checksum.checksum import (
+            kv_checksum_enabled,
+        )
+
+        parent_ktc = getattr(self.vllm_config, "_parent_kv_transfer_config", None)
+        if kv_checksum_enabled(self.vllm_config) or bool(
+            getattr(parent_ktc, "enable_kv_checksum", False)
+        ):
+            raise ValueError("DRAM export is incompatible with VLLM_KV_CHECKSUM.")
+        if self._kv_cache_manager is not None:
+            self._kv_cache_manager.block_pool.enable_caching = False
+            self._apply_disable_gpu_caching(self._kv_cache_manager)
+        if self.sizing.has_unoffloaded_mamba:
+            raise ValueError("DRAM export does not support unoffloaded Mamba state.")
+        if missing := [
+            gid
+            for gid in self.gpu_kv_cache_config.transfer_group_ids
+            if gid not in self.by_gpu_group
+        ]:
+            raise ValueError(
+                f"DRAM export missing Host DDR backing for transfer groups {missing}."
+            )
+
+    def prepare_dram_export_blocks(
+        self,
+        request: Request,
+        gpu_block_ids: tuple[list[int], ...],
+    ) -> tuple[list[int], ...] | None:
+        from vllm.v1.request import RequestStatus
+
+        params = request.kv_transfer_params
+        if (
+            not params
+            or not params.get("do_remote_decode")
+            or request.status
+            not in (
+                RequestStatus.FINISHED_LENGTH_CAPPED,
+                RequestStatus.FINISHED_STOPPED,
+            )
+        ):
+            return None
+
+        req_id = request.request_id
+        self.release_dram_export_lease(req_id)
+        state = self._req_states.get(req_id)
+        confirmed = compute_confirmed_kv_frontier(request)
+        live_if = _live_in_flight_tokens(request)
+        has_non_null = any(any(b != 0 for b in grp) for grp in gpu_block_ids)
+        if state is None and has_non_null and confirmed > 0:
+            raise RuntimeError(
+                f"Missing Host DDR state for exported request {req_id!r}."
+            )
+        if (
+            state is not None
+            and confirmed > 0
+            and not self.config.sync_d2h_on_step_end
+            and state.last_export_synced_tokens < confirmed
+            and any(st < confirmed for st, _ in state.pending_commits.values())
+        ):
+            raise RuntimeError(
+                f"Cannot export Host DDR blocks for {req_id!r} while D2H commits "
+                "remain unsynchronized."
+            )
+        matched_snap = self._resolve_frontier_snapshot(state, confirmed)
+        if live_if > 0 and state is not None and confirmed > 0 and matched_snap is None:
+            raise RuntimeError(
+                f"Cannot export {req_id!r} with {live_if} in-flight tokens without "
+                f"a completed snapshot at frontier {confirmed}."
+            )
+
+        ddr_groups: list[list[int]] = []
+        pinned: list[KVCacheBlock] = []
+        for g_idx, g_blks in enumerate(gpu_block_ids):
+            grp = self.by_gpu_group.get(g_idx)
+            if grp is None:
+                if g_idx in self.gpu_kv_cache_config.transfer_group_ids:
+                    raise RuntimeError(
+                        f"Transfer group {g_idx} missing in Host DDR arena."
+                    )
+                ddr_groups.append([])
+                continue
+            max_blks = cdiv(confirmed, grp.block_size) if confirmed > 0 else 0
+            eff_blks = (
+                g_blks[:max_blks]
+                if (live_if > 0 or (confirmed > 0 and len(g_blks) > max_blks))
+                else g_blks
+            )
+            snap_list = matched_snap.get(grp.cpu_group_idx) if matched_snap else None
+            slot_map = (
+                state.blocks_by_cpu_group.get(grp.cpu_group_idx, {})
+                if state is not None
+                else {}
+            )
+            translated: list[int] = []
+            for b_idx, g_blk in enumerate(eff_blks):
+                if g_blk == 0:
+                    translated.append(0)
+                    continue
+                cb_opt = (
+                    (snap_list[b_idx] if b_idx < len(snap_list) else None)
+                    if snap_list is not None
+                    else (
+                        ent.cpu_block
+                        if (ent := slot_map.get(b_idx)) is not None
+                        else None
+                    )
+                )
+                if cb_opt is None or cb_opt.is_null:
+                    raise RuntimeError(
+                        f"Missing Host DDR block for {req_id!r} group {g_idx} "
+                        f"block {b_idx}."
+                    )
+                translated.append(cb_opt.block_id)
+                pinned.append(cb_opt)
+            ddr_groups.append(translated)
+
+        if pinned:
+            self.cpu_block_pool.touch(pinned)
+            for cb in pinned:
+                self._export_block_pin_counts[cb.block_id] = (
+                    self._export_block_pin_counts.get(cb.block_id, 0) + 1
+                )
+            self._active_export_leases[req_id] = pinned
+        return tuple(ddr_groups)
+
+    def release_dram_export_lease(self, req_id: str) -> None:
+        if not (pinned := self._active_export_leases.pop(req_id, None)):
+            return
+        for cb in pinned:
+            rem = self._export_block_pin_counts.get(cb.block_id, 0) - 1
+            if rem <= 0:
+                self._export_block_pin_counts.pop(cb.block_id, None)
+            else:
+                self._export_block_pin_counts[cb.block_id] = rem
+        self.cpu_block_pool.free_blocks(reversed(pinned))
+
+    def _is_slot_in_frontier_snapshot(
+        self,
+        state: _ReqOffloadState | None,
+        cpu_group_idx: int,
+        b_i: int,
+        cb: KVCacheBlock,
+    ) -> bool:
+        if (
+            state is None
+            or not self._nixl_dram_export_bound
+            or not state.frontier_snapshots
+        ):
+            return False
+        return any(
+            b_i < len(grp_snap := s_map.get(cpu_group_idx, ())) and grp_snap[b_i] is cb
+            for _, s_map in state.frontier_snapshots.values()
+        )
+
+    def _can_extend_slot_in_place(
+        self,
+        ent: _BlockSlotEntry,
+        block_size: int,
+        state: _ReqOffloadState | None = None,
+        cpu_group_idx: int = 0,
+        b_i: int = 0,
+    ) -> bool:
         cb = ent.cpu_block
-        if cb.block_hash is not None or ent.valid_tokens >= block_size:
+        if (
+            cb.block_hash is not None
+            or ent.valid_tokens >= block_size
+            or cb.block_id in self._export_block_pin_counts
+            or self._is_slot_in_frontier_snapshot(state, cpu_group_idx, b_i, cb)
+        ):
             return False
         if cb.ref_cnt <= 1:
             return True
@@ -1136,6 +1544,8 @@ class LayerwiseOffloadScheduler:
 
     def update_connector_output(self, connector_output: KVConnectorOutput) -> None:
         self._ddr_blocked_on_pending_commits = False
+        for req_id in connector_output.finished_sending or ():
+            self.release_dram_export_lease(req_id)
         wmeta = connector_output.kv_connector_worker_meta
         if not isinstance(wmeta, LayerwiseOffloadWorkerMetadata):
             return
@@ -1148,6 +1558,9 @@ class LayerwiseOffloadScheduler:
                 self._commit_worker_counts[cid] = total
 
     def _finalize_commit(self, commit_id: int) -> None:
+        for r_id in self._inflight_commit_req_ids.pop(commit_id, ()):
+            if (r_state := self._req_states.get(r_id)) is not None:
+                r_state.pending_commits.pop(commit_id, None)
         items = self._inflight_commits.pop(commit_id, None)
         if not items:
             return
@@ -1183,6 +1596,7 @@ class LayerwiseOffloadScheduler:
             if confirmed < state.tracked_tokens:
                 self._trim_rewound_blocks(state, confirmed)
             self._backfill_inflight_hashes_for_req(req_id, state.request)
+            self._release_frontier_snapshots(state, above_tokens=-1)
             to_free = [
                 ent.cpu_block
                 for slot_map in state.blocks_by_cpu_group.values()
@@ -1193,7 +1607,10 @@ class LayerwiseOffloadScheduler:
         return False, None
 
     def has_pending_block_frees(self) -> bool:
-        return bool(self._ddr_blocked_on_pending_commits and self._inflight_commits)
+        return bool(
+            self._ddr_blocked_on_pending_commits
+            and (self._inflight_commits or self._active_export_leases)
+        )
 
     def has_pending_push_work(self) -> bool:
         return bool(self._inflight_commits)
@@ -1201,9 +1618,17 @@ class LayerwiseOffloadScheduler:
     def reset_cache(self) -> bool:
         has_live = any(
             any(bool(m) for m in st.blocks_by_cpu_group.values())
+            or bool(st.frontier_snapshots)
+            or bool(st.frontier_cow_pins)
             for st in self._req_states.values()
         )
-        if self._inflight_commits or self._pending_hits or has_live:
+        if (
+            self._export_block_pin_counts
+            or self._active_export_leases
+            or self._inflight_commits
+            or self._pending_hits
+            or has_live
+        ):
             return False
         for st in self._req_states.values():
             st.tracked_tokens = 0

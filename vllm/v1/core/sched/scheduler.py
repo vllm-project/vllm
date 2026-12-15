@@ -552,6 +552,10 @@ class Scheduler(SchedulerInterface):
         # Requests with an async KV load in progress or blocks held for a send.
         # Workers poll for finished transfers while it is non-empty.
         self._kv_transfer_req_ids: set[str] = set()
+        # Finished requests whose GPU KV blocks were freed early while their
+        # external DRAM export lease remains tracked until `finished_sending`.
+        self._early_freed_gpu_req_ids: set[str] = set()
+        self._partial_tail_delayed_req_ids: set[str] = set()
 
     def _drafts_unused(
         self, request: Request, num_computed_tokens: int, num_new_tokens: int
@@ -3602,12 +3606,14 @@ class Scheduler(SchedulerInterface):
         self._inflight_prefills.discard(request)
         self._unreserve_parked(request)
         self._set_kv_fetch_stage(request, None)
+        caller_delay_free = delay_free_blocks
         connector_delay_free_blocks, kv_xfer_params = self._connector_finished(request)
 
         # EC Connector: mirror the KV hook. The contract requires firing
         # before the encoder cache is freed so the connector can inspect
         # per-request state (e.g. which mm_hashes it recorded during
         # save_caches()) and emit ec_transfer_params for the response body.
+        ec_delay_free = False
         ec_xfer_params: dict[str, Any] | None = None
         if self.ec_connector is not None:
             ec_delay_free, ec_xfer_params = self.ec_connector.request_finished(request)
@@ -3625,14 +3631,28 @@ class Scheduler(SchedulerInterface):
         delay_free_blocks |= connector_delay_free_blocks
         if not delay_free_blocks:
             self._free_blocks(request)
+        elif (
+            not caller_delay_free
+            and not ec_delay_free
+            and request_id not in self._partial_tail_delayed_req_ids
+            and self.connector is not None
+            and self.connector.can_release_kv_blocks_early(request_id)
+        ):
+            self._free_request_blocks(request)
+            self._early_freed_gpu_req_ids.add(request_id)
 
         return kv_xfer_params, ec_xfer_params
 
     def _free_blocks(self, request: Request):
         assert request.is_finished()
-        self._free_request_blocks(request)
-        del self.requests[request.request_id]
-        self._kv_transfer_req_ids.discard(request.request_id)
+        request_id = request.request_id
+        self._partial_tail_delayed_req_ids.discard(request_id)
+        if request_id not in self._early_freed_gpu_req_ids:
+            self._free_request_blocks(request)
+        else:
+            self._early_freed_gpu_req_ids.discard(request_id)
+        del self.requests[request_id]
+        self._kv_transfer_req_ids.discard(request_id)
 
     @property
     def pause_state(self) -> PauseState:
@@ -3987,6 +4007,8 @@ class Scheduler(SchedulerInterface):
                 block_ids,
                 finished_partial_tails,
             )
+            if partial_tail_delay:
+                self._partial_tail_delayed_req_ids.add(request.request_id)
 
         if not isinstance(self.connector, SupportsHMA):
             # NOTE(Kuntai): We should deprecate this code path after we enforce

@@ -73,6 +73,7 @@ class LayerwiseOffloadMetadata(KVConnectorMetadata):
     group_loads: dict[int, GroupLoadPlan] = field(default_factory=dict)
     group_saves: dict[int, GroupSavePlan] = field(default_factory=dict)
     scheduled_req_tokens: dict[str, tuple[int, int]] = field(default_factory=dict)
+    require_step_d2h_sync: bool = False
 
     @property
     def has_loads(self) -> bool:

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import copy
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, replace
 from math import lcm
@@ -248,13 +248,16 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         if load_policy not in (None, "range_aware"):
             raise ValueError(f"Unknown MultiConnector load_policy: {load_policy!r}")
 
-        self._connectors: list[KVConnectorBase_V1] = []
-        self._ktc_kv_transfer_config = []
-        for connector_cls, temp_config in self._get_connector_classes_and_configs(
-            vllm_config
-        ):
-            self._connectors.append(connector_cls(temp_config, role, kv_cache_config))
-            self._ktc_kv_transfer_config.append(temp_config.kv_transfer_config)
+        self._early_gpu_release_reqs: set[str] = set()
+        self._dram_export_provider: Any | None = None
+        self._dram_export_nixl_peer: Any | None = None
+        cls_and_cfgs = self._get_connector_classes_and_configs(vllm_config)
+        self._connectors = self._instantiate_sub_connectors(
+            cls_and_cfgs, role, kv_cache_config
+        )
+        self._ktc_kv_transfer_config = [
+            temp_config.kv_transfer_config for _, temp_config in cls_and_cfgs
+        ]
 
         self._range_load = load_policy == "range_aware"
         self._scheduler_block_size = None
@@ -281,6 +284,101 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         # finished per request. Propagated from scheduler to worker side via
         # the connector metadata.
         self._extra_async_saves: dict[str, int] = {}
+
+    def _instantiate_sub_connectors(
+        self,
+        cls_and_cfgs: list[tuple[type[KVConnectorBaseType], "VllmConfig"]],
+        role: KVConnectorRole,
+        kv_cache_config: "KVCacheConfig",
+    ) -> list[KVConnectorBase_V1]:
+        def _is_lw_cls(c_cls: type) -> bool:
+            return any(b.__name__ == "LayerwiseOffloadConnector" for b in c_cls.__mro__)
+
+        lw_indices = [
+            i for i, (c_cls, _) in enumerate(cls_and_cfgs) if _is_lw_cls(c_cls)
+        ]
+        if not lw_indices:
+            conns = [
+                cast(KVConnectorBase_V1, c_cls(t_cfg, role, kv_cache_config))
+                for c_cls, t_cfg in cls_and_cfgs
+            ]
+            if any(
+                isinstance(c, MultiConnector) and c._dram_export_provider is not None
+                for c in conns
+            ):
+                raise ValueError("Nested MultiConnector is not supported.")
+            return conns
+
+        if any(issubclass(c_cls, MultiConnector) for c_cls, _ in cls_and_cfgs):
+            raise ValueError("Nested MultiConnector is not supported.")
+        if len(lw_indices) > 1:
+            raise ValueError(
+                "MultiConnector cannot have multiple LayerwiseOffloadConnectors."
+            )
+        lw_idx = lw_indices[0]
+        lw_cls, lw_cfg = cls_and_cfgs[lw_idx]
+        provider = cast(Any, lw_cls(lw_cfg, role, kv_cache_config))
+        if len(cls_and_cfgs) == 1:
+            return [provider]
+
+        from vllm.distributed.kv_transfer.kv_connector.v1.layerwise_offload.config import (  # noqa: E501
+            DEFAULT_ALLOWED_P2P_SIBLINGS,
+        )
+        from vllm.distributed.kv_transfer.kv_connector.v1.nixl import (
+            NixlPullConnector,
+        )
+
+        if len(cls_and_cfgs) > 2:
+            raise ValueError(
+                "LayerwiseOffloadConnector supports at most one NixlPullConnector "
+                "sibling."
+            )
+        peer_idx = 1 - lw_idx
+        peer_cls, peer_cfg = cls_and_cfgs[peer_idx]
+        if (
+            not issubclass(peer_cls, NixlPullConnector)
+            or peer_cls.__name__ not in DEFAULT_ALLOWED_P2P_SIBLINGS
+        ):
+            raise ValueError(
+                f"Unsupported MultiConnector sibling {peer_cls.__name__!r}; only "
+                "pull-mode NixlPullConnector / NixlConnector DRAM export is supported."
+            )
+        peer_ktc = peer_cfg.kv_transfer_config
+        if peer_ktc is not None:
+            if peer_ktc.get_from_extra_config(
+                "bidirectional_kv_xfer", False
+            ) or peer_ktc.get_from_extra_config("enable_bidirectional_kv_xfer", False):
+                raise ValueError(
+                    "DRAM export does not support bidirectional_kv_xfer=True."
+                )
+            if not peer_ktc.is_kv_producer or peer_ktc.is_kv_consumer:
+                raise ValueError(
+                    "DRAM export requires kv_role='kv_producer' on the NIXL sibling "
+                    f"(got {peer_ktc.kv_role!r})."
+                )
+        provider.bind_nixl_dram_export_peer()
+        peer_kv_cfg = replace(kv_cache_config, num_blocks=provider.num_export_blocks)
+        peer = cast(KVConnectorBase_V1, peer_cls(peer_cfg, role, peer_kv_cfg))
+        peer_w = getattr(peer, "connector_worker", None)
+        if peer_w is not None:
+            if bool(getattr(peer_w, "use_host_buffer", False)):
+                raise ValueError(
+                    "DRAM export registers DDRArena directly; do not enable "
+                    "NIXL use_host_buffer (kv_buffer_device='cpu')."
+                )
+            if (
+                int(getattr(peer_w, "_physical_blocks_per_logical_kv_block", 1) or 1)
+                > 1
+            ):
+                raise ValueError(
+                    "DRAM export does not support sub-block GPU kernel splitting."
+                )
+        self._dram_export_provider = provider
+        self._dram_export_nixl_peer = peer
+        out: list[KVConnectorBase_V1] = [provider, provider]
+        out[lw_idx] = provider
+        out[peer_idx] = peer
+        return out
 
     @property
     def sub_connectors(self) -> list[KVConnectorBase_V1]:
@@ -333,9 +431,46 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
     @classmethod
     def kv_cache_access(cls, kv_transfer_config: "KVTransferConfig") -> KVCacheAccess:
         access = KVCacheAccess.IN_PROCESS
-        for conn_config in kv_transfer_config.kv_connector_extra_config.get(
-            "connectors", []
+        connectors = kv_transfer_config.kv_connector_extra_config.get("connectors", [])
+
+        def _is_pull_nixl(c: Any) -> bool:
+            return (
+                isinstance(c, dict)
+                and not c.get("kv_connector_module_path")
+                and c.get("kv_connector") in ("NixlConnector", "NixlPullConnector")
+                and str(
+                    (c.get("kv_connector_extra_config") or {}).get(
+                        "transfer_mode", "pull"
+                    )
+                ).lower()
+                != "push"
+            )
+
+        has_lw = False
+        if any(_is_pull_nixl(c) for c in connectors) and any(
+            isinstance(c, dict)
+            and (
+                c.get("kv_connector") == "LayerwiseOffloadConnector"
+                or bool(c.get("kv_connector_module_path"))
+            )
+            for c in connectors
         ):
+            from vllm.distributed.kv_transfer.kv_connector.v1.layerwise_offload.config import (  # noqa: E501
+                _is_connector_kind,
+            )
+
+            has_lw = any(
+                isinstance(c, dict)
+                and _is_connector_kind(
+                    c.get("kv_connector"),
+                    c.get("kv_connector_module_path"),
+                    "LayerwiseOffloadConnector",
+                )
+                for c in connectors
+            )
+        for conn_config in connectors:
+            if has_lw and _is_pull_nixl(conn_config):
+                continue
             child_config = cls._build_child_config(kv_transfer_config, conn_config)
             access |= KVConnectorFactory.kv_cache_access(child_config)
         return access
@@ -412,17 +547,133 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
             )
         return ret
 
+    @staticmethod
+    def _peer_has_live_registrations(peer: Any) -> bool:
+        if hasattr(peer, "has_live_memory_registrations"):
+            return bool(peer.has_live_memory_registrations)
+        pw = getattr(peer, "connector_worker", None)
+        return bool(
+            pw is not None
+            and getattr(pw, "_registered_descs", None)
+            and not getattr(pw, "_kv_unregistered", False)
+        )
+
+    @staticmethod
+    def _reset_nixl_peer_for_reregister(peer: Any, export_num_blocks: int) -> None:
+        if hasattr(peer, "kv_cache_config") and peer.kv_cache_config is not None:
+            peer.kv_cache_config = replace(
+                peer.kv_cache_config, num_blocks=export_num_blocks
+            )
+        pw = getattr(peer, "connector_worker", None)
+        if pw is None:
+            return
+        if hasattr(pw, "kv_cache_config") and pw.kv_cache_config is not None:
+            pw.kv_cache_config = replace(
+                pw.kv_cache_config, num_blocks=export_num_blocks
+            )
+        pw.num_blocks = export_num_blocks
+        if hasattr(pw, "_logical_num_blocks"):
+            pw._logical_num_blocks = export_num_blocks
+        pw.device_kv_caches = {}
+        for attr in (
+            "_registered_descs",
+            "block_len_per_layer",
+            "block_stride_per_layer",
+            "region_group_ids",
+            "region_num_blocks",
+            "region_mem_types",
+            "region_members",
+            "_region_by_layer",
+            "_layer_views",
+        ):
+            obj = getattr(pw, attr, None)
+            if isinstance(obj, list | dict):
+                obj.clear()
+        pw._kv_unregistered = False
+
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]):
+        provider = self._dram_export_provider
+        peer = self._dram_export_nixl_peer
+        if provider is not None and peer is not None:
+            retained = bool(
+                getattr(
+                    getattr(provider, "worker_handler", None),
+                    "_retained_for_peer_registration",
+                    False,
+                )
+            )
+            if retained or self._peer_has_live_registrations(peer):
+                unreg_failed = False
+                try:
+                    peer.unregister_kv_caches()
+                except Exception:
+                    unreg_failed = True
+                    raise
+                finally:
+                    if unreg_failed or self._peer_has_live_registrations(peer):
+                        provider.suspend_for_retained_peer_registration()
+            provider.clear_retained_peer_registration()
+            provider.register_kv_caches(kv_caches)
+            if not kv_caches:
+                return
+            dram_caches = provider.get_dram_export_kv_caches()
+            if not dram_caches:
+                return
+            self._reset_nixl_peer_for_reregister(peer, provider.num_export_blocks)
+            try:
+                peer.register_kv_caches(dram_caches)
+            except Exception:
+                if self._peer_has_live_registrations(peer):
+                    provider.suspend_for_retained_peer_registration()
+                raise
+            return
         for c in self._connectors:
             c.register_kv_caches(kv_caches)
 
+    def _iter_teardown_order(self) -> list[KVConnectorBase_V1]:
+        p = self._dram_export_provider
+        if p is None or p not in self._connectors:
+            return list(self._connectors)
+        return [*(c for c in self._connectors if c is not p), p]
+
+    def _iter_restore_order(self) -> list[KVConnectorBase_V1]:
+        p = self._dram_export_provider
+        if p is None or p not in self._connectors:
+            return list(self._connectors)
+        return [p, *(c for c in self._connectors if c is not p)]
+
     def unregister_kv_caches(self) -> None:
-        for c in self._connectors:
-            c.unregister_kv_caches()
+        provider = self._dram_export_provider
+        peer = self._dram_export_nixl_peer
+        for c in self._iter_teardown_order():
+            unreg_failed = False
+            try:
+                c.unregister_kv_caches()
+            except Exception:
+                unreg_failed = True
+                raise
+            finally:
+                if (
+                    c is peer
+                    and provider is not None
+                    and (unreg_failed or self._peer_has_live_registrations(peer))
+                ):
+                    provider.suspend_for_retained_peer_registration()
 
     def restore_kv_caches(self) -> None:
-        for c in self._connectors:
-            c.restore_kv_caches()
+        provider = self._dram_export_provider
+        peer = self._dram_export_nixl_peer
+        for c in self._iter_restore_order():
+            try:
+                c.restore_kv_caches()
+            except Exception:
+                if (
+                    c is peer
+                    and provider is not None
+                    and self._peer_has_live_registrations(peer)
+                ):
+                    provider.suspend_for_retained_peer_registration()
+                raise
 
     def bind_kv_cache_manager(self, kv_cache_manager: "KVCacheManager") -> None:
         for connector in self._connectors:
@@ -463,10 +714,28 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
 
     def shutdown(self):
         exception: Exception | None = None
-        for c in self._connectors:
+        peer = self._dram_export_nixl_peer
+        provider = self._dram_export_provider
+        peer_failed = False
+        for c in self._iter_teardown_order():
+            if (
+                c is provider
+                and peer is not None
+                and (peer_failed or self._peer_has_live_registrations(peer))
+            ):
+                try:
+                    provider.suspend_for_retained_peer_registration()
+                except Exception as e:
+                    logger.exception("Exception suspending %s.", c.__class__.__name__)
+                    exception = exception or e
+                continue
+            if c is provider and peer is not None:
+                provider.clear_retained_peer_registration()
             try:
                 c.shutdown()
             except Exception as e:
+                if c is peer:
+                    peer_failed = True
                 logger.exception(
                     "Exception during connector %s shutdown.", c.__class__.__name__
                 )
@@ -834,14 +1103,29 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
             )
         return lcm(self._scheduler_block_size, connector_alignment)
 
+    def _sanitize_dram_export_request_params(self, request: "Request") -> None:
+        if self._dram_export_nixl_peer is None or not request.kv_transfer_params:
+            return
+        params = request.kv_transfer_params
+        if params.get("do_remote_prefill"):
+            params["do_remote_prefill"] = False
+            params.pop("remote_block_ids", None)
+            params.pop("remote_num_tokens", None)
+        elif params.get("do_remote_decode") and params.get("remote_block_ids"):
+            params.pop("remote_block_ids", None)
+            params.pop("remote_num_tokens", None)
+
     def get_num_new_matched_tokens(
         self,
         request: "Request",
         num_computed_tokens: int,
     ) -> tuple[int | None, bool]:
+        self._sanitize_dram_export_request_params(request)
         if not self._range_load:
             to_return = (0, False)
             for i, c in enumerate(self._connectors):
+                if c is self._dram_export_nixl_peer:
+                    continue
                 toks, load_async = c.get_num_new_matched_tokens(
                     request, num_computed_tokens
                 )
@@ -855,7 +1139,9 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         req_id = request.request_id
         self._load_plans.pop(req_id, None)
         raw_matches = [
-            c.get_num_new_matched_tokens(request, num_computed_tokens)
+            (0, False)
+            if c is self._dram_export_nixl_peer
+            else c.get_num_new_matched_tokens(request, num_computed_tokens)
             for c in self._connectors
         ]
         if any(toks is None for toks, _ in raw_matches):
@@ -1012,11 +1298,15 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
                 c.update_state_after_alloc(request, blocks, 0)
 
     def on_new_request(self, request: "Request") -> None:
-        for c in self._connectors:
+        self._sanitize_dram_export_request_params(request)
+        for c in self._iter_teardown_order():
             c.on_new_request(request)
 
     def may_load_async(self, request: "Request") -> bool:
-        return any(c.may_load_async(request) for c in self._connectors)
+        return any(
+            c is not self._dram_export_nixl_peer and c.may_load_async(request)
+            for c in self._connectors
+        )
 
     def build_connector_meta(
         self, scheduler_output: SchedulerOutput
@@ -1035,6 +1325,10 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         return metadata
 
     def update_connector_output(self, connector_output: KVConnectorOutput):
+        if self._early_gpu_release_reqs and connector_output.finished_sending:
+            self._early_gpu_release_reqs.difference_update(
+                connector_output.finished_sending
+            )
         multi_connector_worker_meta: MultiKVConnectorWorkerMetadata | None = None
         if connector_output.kv_connector_worker_meta is not None:
             assert isinstance(
@@ -1102,13 +1396,18 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         per_connector_fn: Callable[
             [KVConnectorBase_V1], tuple[bool, dict[str, Any] | None]
         ],
+        *,
+        connectors: Sequence[KVConnectorBase_V1] | None = None,
+        early_release_peer: KVConnectorBase_V1 | None = None,
     ) -> tuple[bool, dict[str, Any] | None]:
         async_saves = 0
+        async_children: list[KVConnectorBase_V1] = []
         kv_txfer_params = None
-        for c in self._connectors:
+        for c in connectors or self._connectors:
             async_save, txfer_params = per_connector_fn(c)
             if async_save:
                 async_saves += 1
+                async_children.append(c)
             if txfer_params is not None:
                 if kv_txfer_params is not None:
                     clashes = set(kv_txfer_params) & set(txfer_params)
@@ -1122,6 +1421,13 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
                     kv_txfer_params = txfer_params
         if async_saves > 1:
             self._extra_async_saves[request.request_id] = async_saves - 1
+        if async_children and all(
+            c is early_release_peer or c.can_release_kv_blocks_early(request.request_id)
+            for c in async_children
+        ):
+            self._early_gpu_release_reqs.add(request.request_id)
+        else:
+            self._early_gpu_release_reqs.discard(request.request_id)
 
         self._requests_to_connector.pop(request.request_id, None)
         self._load_plans.pop(request.request_id, None)
@@ -1129,14 +1435,101 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
 
         return async_saves > 0, kv_txfer_params
 
+    def can_release_kv_blocks_early(self, request_id: str) -> bool:
+        return request_id in self._early_gpu_release_reqs
+
+    def _finish_with_optional_dram_export(
+        self,
+        request: "Request",
+        grouped_block_ids: tuple[list[int], ...],
+        *,
+        single_group_api: bool,
+    ) -> tuple[bool, dict[str, Any] | None]:
+        provider = self._dram_export_provider
+        nixl_peer = self._dram_export_nixl_peer
+        ddr_grouped = (
+            provider.prepare_dram_export_blocks(request, grouped_block_ids)
+            if provider is not None and nixl_peer is not None
+            else None
+        )
+        lease_adopted = False
+        try:
+
+            def _invoke(
+                c: KVConnectorBase_V1,
+            ) -> tuple[bool, dict[str, Any] | None]:
+                nonlocal lease_adopted
+                if c is nixl_peer:
+                    if ddr_grouped is not None:
+                        res = (
+                            c.request_finished(request, ddr_grouped[0])
+                            if single_group_api
+                            else cast(SupportsHMA, c).request_finished_all_groups(
+                                request, ddr_grouped
+                            )
+                        )
+                        if res[0]:
+                            lease_adopted = True
+                            if (
+                                isinstance(res[1], dict)
+                                and "remote_num_tokens" in res[1]
+                            ):
+                                from .layerwise_offload.scheduler import (
+                                    compute_confirmed_kv_frontier,
+                                )
+
+                                res = (
+                                    res[0],
+                                    {
+                                        **res[1],
+                                        "remote_num_tokens": (
+                                            compute_confirmed_kv_frontier(request)
+                                        ),
+                                    },
+                                )
+                        elif provider is not None:
+                            provider.release_dram_export_lease(request.request_id)
+                        return res
+                    params = request.kv_transfer_params
+                    if params and (
+                        params.get("do_remote_prefill")
+                        or (
+                            params.get("do_remote_decode")
+                            and params.get("remote_block_ids")
+                        )
+                    ):
+                        return False, None
+                if single_group_api:
+                    return c.request_finished(request, grouped_block_ids[0])
+                return cast(SupportsHMA, c).request_finished_all_groups(
+                    request, grouped_block_ids
+                )
+
+            ordered = (
+                [*(c for c in self._connectors if c is not provider), provider]
+                if provider is not None and nixl_peer is not None
+                else None
+            )
+            out = self._aggregate_request_finished(
+                request,
+                _invoke,
+                connectors=ordered,
+                early_release_peer=nixl_peer if ddr_grouped is not None else None,
+            )
+            if nixl_peer is not None and not lease_adopted:
+                self._early_gpu_release_reqs.discard(request.request_id)
+            return out
+        finally:
+            if ddr_grouped is not None and not lease_adopted and provider is not None:
+                provider.release_dram_export_lease(request.request_id)
+
     def request_finished(
         self,
         request: "Request",
         blocks: list[int],
     ) -> tuple[bool, dict[str, Any] | None]:
-        return self._aggregate_request_finished(
-            request,
-            lambda c: c.request_finished(request, blocks),
+        return self._finish_with_optional_dram_export(
+            request, (blocks,), single_group_api=True
         )
 
     def register_finished_partial_tail(
@@ -1163,11 +1556,8 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
             )
             return self.request_finished(request, block_ids[0])
 
-        return self._aggregate_request_finished(
-            request,
-            lambda c: cast(SupportsHMA, c).request_finished_all_groups(
-                request, block_ids
-            ),
+        return self._finish_with_optional_dram_export(
+            request, block_ids, single_group_api=False
         )
 
     def take_events(self) -> Iterable["KVCacheEvent"]:

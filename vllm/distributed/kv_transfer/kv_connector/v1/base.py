@@ -903,6 +903,14 @@ class KVConnectorBase_V1(ABC):
         """Whether pending transfers can release blocks instead of preemption."""
         return False
 
+    def can_release_kv_blocks_early(self, request_id: str) -> bool:
+        """Whether `request_id`'s local GPU KV blocks may be released at finish
+        time while transfer tracking stays live until `finished_sending` (e.g.
+        when remote peers pull exclusively from a pinned Host DRAM lease).
+        """
+        del request_id
+        return False
+
     def has_pending_push_work(self) -> bool:
         """Return True if the connector has push-mode work that requires
         the engine main loop to keep stepping (e.g. a P-side request whose
