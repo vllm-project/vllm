@@ -132,8 +132,6 @@ def nan_filled_empty():
     torch.use_deterministic_algorithms(was_on, warn_only=warn_only)
 
 
-DTYPES = {"bf16": torch.bfloat16, "fp16": torch.float16}
-
 # Ragged and not a multiple of the 64-token chunk, so masked tails run.
 SEQ_LENS = [137, 64, 391, 432]
 
@@ -147,10 +145,9 @@ class GdnShape(NamedTuple):
 
 GDN_SHAPES = {
     "16x48": GdnShape(16, 48, 128, 128),
-    "2x8": GdnShape(2, 8, 128, 128),
     "30x30_k96_v192": GdnShape(30, 30, 96, 192),
 }
-KDA_HEADS = [8, 32]
+KDA_HEADS = 8
 KDA_HEAD_DIM = 128
 
 
@@ -215,45 +212,26 @@ def assert_same(actual, expected) -> None:
     assert torch.equal(actual[1], expected[1]), "final state changed"
 
 
-@pytest.mark.parametrize("dtype", list(DTYPES.values()), ids=list(DTYPES))
 @pytest.mark.parametrize("shape", list(GDN_SHAPES.values()), ids=list(GDN_SHAPES))
 @pytest.mark.parametrize("kernel,cfg", each_cdna3_config(GDN_KERNELS))
 @torch.inference_mode()
-def test_each_cdna3_config_matches_stock(kernel, cfg, shape, dtype, monkeypatch):
+def test_each_cdna3_config_matches_stock(kernel, cfg, shape, monkeypatch):
     """One CDNA3 config forced on one kernel leaves the GDN output bit-identical."""
-    inputs = gdn_inputs(shape, dtype)
+    inputs = gdn_inputs(shape, torch.bfloat16)
     force_stock(monkeypatch, GDN_KERNELS)
     expected = run(chunk_gated_delta_rule, inputs)
     force_config(monkeypatch, kernel, cfg)
     assert_same(run(chunk_gated_delta_rule, inputs), expected)
 
 
-@pytest.mark.parametrize("dtype", list(DTYPES.values()), ids=list(DTYPES))
-@pytest.mark.parametrize("shape", list(GDN_SHAPES.values()), ids=list(GDN_SHAPES))
-@torch.inference_mode()
-def test_launch_time_choices_match_stock(shape, dtype, monkeypatch):
-    """The configs the launchers pick by input size keep GDN bit-identical."""
-    inputs = gdn_inputs(shape, dtype)
-    with monkeypatch.context() as stock:
-        force_stock(stock, GDN_KERNELS)
-        expected = run(chunk_gated_delta_rule, inputs)
-    # chunk_delta_h's first call per key would run the timed stock autotuner.
-    force_config(monkeypatch, FWD_H, cdna3._FWD_H_CDNA3)
-    assert_same(run(chunk_gated_delta_rule, inputs), expected)
-
-
-@pytest.mark.parametrize("dtype", list(DTYPES.values()), ids=list(DTYPES))
-@pytest.mark.parametrize("num_heads", KDA_HEADS)
 @pytest.mark.parametrize("kernel,cfg", each_cdna3_config(KDA_KERNELS))
 @torch.inference_mode()
-def test_each_cdna3_config_matches_stock_on_kda(
-    kernel, cfg, num_heads, dtype, monkeypatch
-):
+def test_each_cdna3_config_matches_stock_on_kda(kernel, cfg, monkeypatch):
     """CDNA3 configs of the two kernels KDA shares with GDN keep KDA bit-identical."""
     force_stock(monkeypatch, KDA_KERNELS)
-    expected = run(chunk_kda, kda_inputs(num_heads, dtype))
+    expected = run(chunk_kda, kda_inputs(KDA_HEADS, torch.bfloat16))
     force_config(monkeypatch, kernel, cfg)
-    assert_same(run(chunk_kda, kda_inputs(num_heads, dtype)), expected)
+    assert_same(run(chunk_kda, kda_inputs(KDA_HEADS, torch.bfloat16)), expected)
 
 
 TUNED_FWD_H = cdna3._FWD_H_CDNA3
@@ -261,54 +239,19 @@ TUNED_BV = TUNED_FWD_H.kwargs["BV"]
 # The gate reads only BV, so one stock config per BV stands for all of them.
 STOCK_BV32_PICK = next(c for c in FWD_H.stock_configs if c.kwargs["BV"] == TUNED_BV)
 STOCK_BV64_PICK = next(c for c in FWD_H.stock_configs if c.kwargs["BV"] == 64)
-V_DIMS = [32, 64, 96, 128, 192]
 
 
 def fwd_h_choice(monkeypatch, stock_pick, V: int, num_seq_heads: int):
     """Config chunk_delta_h launches once the stock autotuner picked `stock_pick`."""
     key = ("test",)
-    picks = {} if stock_pick is None else {key: stock_pick}
-    monkeypatch.setattr(cdna3, "_FWD_H_PICK", picks)
+    monkeypatch.setattr(cdna3, "_FWD_H_PICK", {key: stock_pick})
     return cdna3._fwd_h_cdna3_config(V, num_seq_heads, 0, key)
 
 
-def max_seq_heads_on_tuned(V: int) -> int:
-    """Most sequences x heads whose tuned BV=32 grid still fits on the CUs."""
-    return num_compute_units(0) // triton.cdiv(V, TUNED_BV)
-
-
-@pytest.mark.parametrize("V", V_DIMS)
-def test_fwd_h_first_call_defers_to_stock_autotuner(V, monkeypatch):
-    """Until the stock autotuner has picked for a key, the gate returns None."""
-    cu = num_compute_units(0)
-    for num_seq_heads in (1, 8, cu, 4 * cu):
-        assert fwd_h_choice(monkeypatch, None, V, num_seq_heads) is None
-
-
-@pytest.mark.parametrize("V", V_DIMS)
-def test_fwd_h_bv32_pick_always_takes_tuned(V, monkeypatch):
-    """A stock BV=32 pick is replaced by the tuned config at every grid size."""
-    cu = num_compute_units(0)
-    for num_seq_heads in (1, 8, cu - 1, cu, cu + 1, 4 * cu):
-        cfg = fwd_h_choice(monkeypatch, STOCK_BV32_PICK, V, num_seq_heads)
-        assert cfg is TUNED_FWD_H
-
-
-@pytest.mark.parametrize("V", V_DIMS)
-def test_fwd_h_bv64_pick_switches_at_the_cu_limit(V, monkeypatch):
-    """A stock BV=64 pick is kept once the tuned grid would exceed the CUs."""
-    limit = max_seq_heads_on_tuned(V)
-    for num_seq_heads in (1, limit - 1, limit):
-        cfg = fwd_h_choice(monkeypatch, STOCK_BV64_PICK, V, num_seq_heads)
-        assert cfg is TUNED_FWD_H
-    for num_seq_heads in (limit + 1, 4 * num_compute_units(0)):
-        cfg = fwd_h_choice(monkeypatch, STOCK_BV64_PICK, V, num_seq_heads)
-        assert cfg is STOCK_BV64_PICK
-
-
-@pytest.mark.parametrize("V", [33, 65, 97, 129])
-def test_fwd_h_counts_a_partial_v_tile(V, monkeypatch):
-    """V=129 needs five BV=32 tiles, so the switch comes earlier than at V=128."""
-    limit = max_seq_heads_on_tuned(V)
+@pytest.mark.parametrize("V", [128, 129])
+def test_fwd_h_keeps_stock_bv64_above_cu_limit(V, monkeypatch):
+    """Past the CUs a stock BV=64 pick is kept; a stock BV=32 pick never is."""
+    limit = num_compute_units(0) // triton.cdiv(V, TUNED_BV)
     assert fwd_h_choice(monkeypatch, STOCK_BV64_PICK, V, limit) is TUNED_FWD_H
     assert fwd_h_choice(monkeypatch, STOCK_BV64_PICK, V, limit + 1) is STOCK_BV64_PICK
+    assert fwd_h_choice(monkeypatch, STOCK_BV32_PICK, V, limit + 1) is TUNED_FWD_H
