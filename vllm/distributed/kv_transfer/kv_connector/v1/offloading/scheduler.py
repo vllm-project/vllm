@@ -41,7 +41,11 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.state import (
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers import (
     OnComputeStoreHandler,
     OnHandoffStoreHandler,
+    OnPreemptionStoreHandler,
     StoreTriggerHandler,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.boundary import (  # noqa: E501
+    collect_finished_decode_states,
 )
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv, round_down
@@ -80,6 +84,10 @@ logger = init_logger(__name__)
 
 # A cache reset fence held this long is reported once.
 _RESET_FENCE_WARN_S = 60
+
+_STORE_HANDLER_CLASSES: dict[StoreTrigger, type[StoreTriggerHandler]] = {
+    cls.trigger: cls for cls in (OnComputeStoreHandler, OnPreemptionStoreHandler)
+}
 
 
 @dataclass(slots=True)
@@ -170,6 +178,10 @@ class _StoreJobSink:
                 keys, req_context, trigger=self._trigger, drain=True
             )
         return manager.prepare_store(keys, req_context, trigger=self._trigger)
+
+    @property
+    def transfers_completed(self) -> bool:
+        return self._scheduler._retry_drains
 
     def record_allocation_failure(self) -> None:
         self._scheduler._connector_stats.increase_counter(
@@ -283,6 +295,15 @@ class OffloadingConnectorScheduler:
         )
 
         self._req_status: dict[ReqId, RequestOffloadState] = {}
+        # Core keeps the latest common-grid decode state only when retention
+        # is 0. Snapshot that block in request_finished, before it is freed.
+        self._store_finished_decode = (
+            vllm_config.cache_config.enable_prefix_caching
+            and self.config.retention_interval == 0
+            and self.config.supports_handoff
+            and not self.config.offload_prompt_only
+            and vllm_config.speculative_config is None
+        )
         self._current_batch_load_jobs: dict[int, TransferJob] = {}
         # Requests loading synchronously in the current engine step
         self._current_batch_sync_loads: set[ReqId] = set()
@@ -339,14 +360,19 @@ class OffloadingConnectorScheduler:
         handler_classes: list[type[StoreTriggerHandler]] = []
         if self.config.supports_handoff:
             handler_classes.append(OnHandoffStoreHandler)
-        handler_classes.append(OnComputeStoreHandler)
+        for trigger in self.config.store_triggers:
+            handler_cls = _STORE_HANDLER_CLASSES.get(trigger)
+            if handler_cls is None:
+                raise ValueError(f"Unsupported store trigger: {trigger!r}")
+            handler_classes.append(handler_cls)
         self._store_handlers: dict[StoreTrigger, StoreTriggerHandler] = {
             handler_cls.trigger: handler_cls(self.config, self._events_tracker)
             for handler_cls in handler_classes
         }
 
-    # Read by has_pending_push_work(). Declared on the class so an instance
-    # built without __init__ still reads False rather than raising.
+    # Read by has_pending_push_work() and the store sinks. Declared on the
+    # class so an instance built without __init__ still reads False rather
+    # than raising.
     _retry_drains = False
     # Set off the scheduler thread when the manager asks for a step; cleared
     # when a step starts building its metadata.
@@ -1681,8 +1707,13 @@ class OffloadingConnectorScheduler:
                                 chunk_end - chunk_start
                             )
             if self._sliding_window_groups:
+                preempted = (
+                    scheduler_output.preempted_req_ids or ()
+                    if StoreTrigger.ON_PREEMPTION in self._store_handlers
+                    else ()
+                )
                 for req_id, req_status in self._req_status.items():
-                    if req_id in drains:
+                    if req_id in drains or req_id in preempted:
                         continue
                     # ends is the pre-extend length: later positions are fresh
                     # allocations from this step.
@@ -1753,8 +1784,12 @@ class OffloadingConnectorScheduler:
             job_id,
         )
 
+        if trigger is StoreTrigger.ON_PREEMPTION:
+            # Flush before this step's forward can overwrite the freed GPU blocks.
+            self._current_batch_jobs_to_flush.add(job_id)
+
         if req_status.req.is_finished():
-            # Register non-sliding-window blocks for flush detection.
+            # A finished source can already be allocated this step.
             for bid in job_status.deferred_fence_block_ids or ():
                 self._block_id_to_pending_jobs.setdefault(bid, set()).add(job_id)
                 if bid in self._current_batch_write_candidate_block_ids:
@@ -2131,6 +2166,7 @@ class OffloadingConnectorScheduler:
     def request_finished(
         self,
         request: Request,
+        block_ids: tuple[list[int], ...],
     ) -> tuple[bool, dict[str, Any] | None]:
         """Called when a request has finished, before its blocks are freed.
 
@@ -2156,6 +2192,12 @@ class OffloadingConnectorScheduler:
         req_status.freeze_context()
 
         self._maybe_observe_lookup_async_delay(req_status)
+
+        if self._store_finished_decode and block_ids:
+            # Save the exact sources before Core drops the request block table.
+            req_status.finished_boundary_state_offloads = (
+                collect_finished_decode_states(self.config, req_status, block_ids)
+            )
 
         # Keep req_status alive: the store handlers process finished_req_ids
         # on the next step, and the cleanup follows their store jobs.

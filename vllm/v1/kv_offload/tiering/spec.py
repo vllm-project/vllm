@@ -66,6 +66,7 @@ from vllm.v1.kv_offload.base import (
     OffloadingHistogramMetadata,
     OffloadingManager,
     OffloadingMetricMetadata,
+    StoreTrigger,
 )
 from vllm.v1.kv_offload.config import OffloadingConfig, OffloadingHostPoolConfig
 from vllm.v1.kv_offload.cpu.endpoints.local import LocalCPUEndpoint
@@ -109,6 +110,7 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
     SHARED_REGION_PER_RANK = False
     # create_worker certifies every layer for canonical offload.
     supports_canonical_layout = True
+    STORE_TRIGGERS_ALLOWED = (StoreTrigger.ON_COMPUTE,)
     extra_config_keys = CPUOffloadingSpec.extra_config_keys | {
         "backpressure",
         "secondary_tiers",

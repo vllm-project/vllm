@@ -46,7 +46,7 @@ Native offload core
 | `RegionPrimary` | The primary tier of one group's keys whose rows are an extra KV region allocated and evicted by its owner (the HiSparse host pool, implemented in the adapter). Changes its index only on the scheduler thread; off-thread calls are recorded and applied at step end, and the tier poll wakes the engine for that step. Its owner stores what it makes readable through the manager's `complete_region_store`, and releases its rows ahead of a prefix-cache reset (`release_scheduler_blocks`). | Tiers; the owner's types reach core only through this interface. |
 | `ParentManager` / `SecondaryTierManager` | One tier's I/O and key translation; the only upward channel from a tier. | Direct GPU memory, holding a lock across an upward call, heavy scheduler-thread work. |
 | `AsyncLookupManager` | Per-tier background existence probes. | Primary tier or scheduler state. |
-| Store triggers (`on_compute`, `on_handoff`) | When finished/prompt chunks become store jobs. | Other triggers, transfer backends. |
+| Store triggers (`on_compute`, `on_handoff`, `on_preemption`) | When finished/prompt/preempted chunks become store jobs. | Other triggers, transfer backends. |
 | FS thread pool | Generic priority executor for disk I/O. | Domain types such as `JobId`. |
 | `canonical_mapping` | Derives canonical byte mappings from vLLM KV layout. Lives in the adapter. | Policy. `kv_offload` imports it today; add no new imports. |
 

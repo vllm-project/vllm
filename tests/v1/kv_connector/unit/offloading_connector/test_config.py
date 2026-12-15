@@ -54,7 +54,7 @@ from vllm.v1.kv_cache_interface import (
     MambaSpec,
     MLAAttentionSpec,
 )
-from vllm.v1.kv_offload.base import OffloadingSpec
+from vllm.v1.kv_offload.base import OffloadingSpec, StoreTrigger
 from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec
 from vllm.v1.kv_offload.file_mapper import FileMapper
 from vllm.v1.kv_offload.fs.spec import FSOffloadingSpec
@@ -1538,11 +1538,29 @@ def test_builtin_spec_accepts_shared_extra_config(spec_name):
         canonical_layout=False,
         offload_prompt_only=False,
         self_describing_kv_events=True,
+        store_trigger="on_compute",
         sync_load_budget_bytes=1024,
     )
     assert spec.blocks_per_chunk == 2
     assert spec.access_mode.can_read and not spec.access_mode.can_write
     assert not spec.offload_prompt_only
+    assert spec.store_triggers == (StoreTrigger.ON_COMPUTE,)
+
+
+def test_cpu_spec_accepts_on_preemption_store_trigger():
+    spec = _create_connector_spec(
+        cpu_bytes_to_use=1 << 20,
+        store_trigger="on_preemption",
+    )
+    assert spec.store_triggers == (StoreTrigger.ON_PREEMPTION,)
+    assert spec.offload_prompt_only is False
+    for prompt_only in (True, False):
+        with pytest.raises(ValueError, match="offload_prompt_only"):
+            _create_connector_spec(
+                cpu_bytes_to_use=1 << 20,
+                store_trigger="on_preemption",
+                offload_prompt_only=prompt_only,
+            )
 
 
 def test_tiering_preserves_nested_tier_options():
