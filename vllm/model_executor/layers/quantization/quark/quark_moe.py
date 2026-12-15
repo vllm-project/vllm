@@ -1669,8 +1669,14 @@ class QuarkOCP_MX_MoEMethod(QuarkMoEMethod):
         if current_platform.is_rocm() and moe.moe_backend != "emulation":
             self._select_rocm_mxfp6_experts(moe, weight_quant_key)
 
+        # The FlyDSL MXFP6 experts replace the placeholder backend chosen above.
+        backend = (
+            "FLYDSL_MXFP6"
+            if self.experts_cls.__name__ == "RocmMxfp6Experts"
+            else self.mxfp4_backend.value
+        )
         logger.info_once(
-            f"Using {self.mxfp4_backend.value} backend for {self.ocp_mx_scheme}"
+            f"Using {backend} backend for {self.ocp_mx_scheme}"
             f" ({self.experts_cls.__name__})"
         )
 
