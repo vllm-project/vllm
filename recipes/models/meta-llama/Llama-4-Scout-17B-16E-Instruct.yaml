@@ -160,7 +160,7 @@ guide: |
 
   ### AMD ROCm
 
-  The ROCm wheel requires Python 3.12, ROCm 7.0+, and glibc >= 2.35. Use the
+  The ROCm wheel requires Python 3.14, ROCm 10.1, and glibc >= 2.39. Use the
   ROCm Docker image when your host environment does not meet those requirements.
 
   ```bash

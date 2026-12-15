@@ -110,7 +110,7 @@ guide: |
   ```
 
   ### AMD ROCm (MI300X, MI325X, MI355X)
-  > Note: The vLLM wheel for ROCm requires Python 3.12, ROCm 7.0, and glibc >= 2.35. Use the Docker flow if your environment is incompatible.
+  > Note: The vLLM wheel for ROCm requires Python 3.14, ROCm 10.1, and glibc >= 2.39. Use the Docker flow if your environment is incompatible.
   ```bash
   uv venv
   source .venv/bin/activate

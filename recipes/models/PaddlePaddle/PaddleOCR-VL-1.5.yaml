@@ -91,7 +91,7 @@ guide: |
 
   - Hardware: 1x GPU (small VRAM footprint)
   - vLLM >= 0.11.1 (nightly if not released yet)
-  - AMD ROCm wheels require Python 3.12, ROCm 7.2.3, and glibc >= 2.35.
+  - AMD ROCm wheels require Python 3.14, ROCm 10.1, and glibc >= 2.39.
 
   ### Install vLLM (NVIDIA)
 

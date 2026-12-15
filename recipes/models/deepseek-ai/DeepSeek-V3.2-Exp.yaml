@@ -104,7 +104,7 @@ guide: |
   ```
 
   ### ROCm (MI300X, MI325X, MI355X)
-  Requires Python 3.12, ROCm 7.2.1, and glibc >= 2.35. If your environment does not
+  Requires Python 3.14, ROCm 10.1, and glibc >= 2.39. If your environment does not
   meet these requirements, use the Docker-based setup described in the
   [documentation](https://docs.vllm.ai/en/latest/getting_started/installation/gpu/#pre-built-images).
   ```bash

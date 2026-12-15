@@ -45,10 +45,6 @@ ENV NIXL_HOME=/usr/local/nixl
 
 # NIXL build system dependencies and RDMA support
 RUN apt-get -y update && apt-get -y install autoconf libtool pkg-config \
-    libgrpc-dev \
-    libgrpc++-dev \
-    libprotobuf-dev \
-    protobuf-compiler-grpc \
     libcpprest-dev \
     libaio-dev \
     librdmacm1 \
@@ -112,8 +108,8 @@ RUN --mount=type=cache,id=vllm-rocm-ccache,target=/root/.cache/ccache \
 # so configure the ROCm wheel variant directly through Meson.
 # Exclude libcore and libpull from auditwheel: transitive dependencies
 # that are not shipped in the wheel and vary across base images.
-# Tag manylinux_2_35 to match the Ubuntu 22.04 base: NIXL >= 1.5 links
-# GLIBCXX_3.4.30 symbols, which manylinux_2_34 does not allow.
+# Tag manylinux_2_39 to match the Ubuntu 24.04 base: NIXL links GLIBC_2.38 and
+# GLIBCXX_3.4.32 (gcc 13) symbols, which manylinux_2_35 does not allow.
 RUN cd /opt/nixl && \
     ./contrib/tomlutil.py --wheel-name nixl-rocm pyproject.toml && \
     CC="ccache gcc" CXX="ccache g++" \
@@ -129,7 +125,7 @@ RUN cd /opt/nixl && \
         --exclude 'libcore*' \
         --exclude 'libpull*' \
         /tmp/nixl_wheels/nixl_rocm*.whl \
-        --plat manylinux_2_35_$(uname -m) \
+        --plat manylinux_2_39_$(uname -m) \
         --wheel-dir /tmp/nixl_wheels/repaired && \
     ./contrib/wheel_add_ucx_plugins.py \
         --ucx-plugins-dir ${UCX_HOME}/lib/ucx \
@@ -187,7 +183,7 @@ RUN --mount=type=cache,id=vllm-rocm-ccache,target=/root/.cache/ccache \
     PYTORCH_ROCM_ARCH="${LMCACHE_ROCM_ARCH}" \
     # rocThrust in newer ROCm needs libhipcxx from include/hipccl, which LMCache's
     # CppExtension does not add (TODO: drop once LMCache does).
-    HIPCC_COMPILE_FLAGS_APPEND="${offload_flags} -isystem ${ROCM_PATH}/include/hipccl" \
+    HIPCC_COMPILE_FLAGS_APPEND="${HIPCC_COMPILE_FLAGS_APPEND:-} ${offload_flags} -isystem ${ROCM_PATH}/include/hipccl" \
     BUILD_WITH_HIP=1 CXX=hipcc \
         python3 setup.py bdist_wheel --dist-dir=/app/install; \
     test "$(find /app/install -maxdepth 1 -name '*.whl' | wc -l)" -eq 1
@@ -217,12 +213,15 @@ ARG DEEPEP_NIC="cx7"
 # We pass --rocm-gfx942-fp8-fnuz-max 224 to align the DeepEP dispatch FP8
 # quantization bound with vLLM's own clamp
 # (vllm/model_executor/layers/quantization/utils/fp8_utils.py): 224 for E4M3FNUZ
+# DeepEP links with hipcc's default linker (LLD), not mold. On a builder with few CPUs,
+# mold 2.30 puts DeepEP's offload-entry table in a read-only segment, and the library
+# then segfaults on import.
 RUN --mount=type=cache,id=vllm-rocm-ccache,target=/root/.cache/ccache \
     export PYTORCH_ROCM_ARCH="gfx942;gfx950" \
  && git clone ${DEEPEP_REPO} \
  && cd DeepEP \
  && git checkout ${DEEPEP_BRANCH} \
- && LDFLAGS="-fuse-ld=mold" MAX_JOBS="${MAX_JOBS:-$(nproc)}" python3 setup.py --variant rocm --rocm-explicit-ctx --nic ${DEEPEP_NIC} --rocm-gfx942-fp8-fnuz-max 224 bdist_wheel --dist-dir=/app/deep_install
+ && MAX_JOBS="${MAX_JOBS:-$(nproc)}" python3 setup.py --variant rocm --rocm-explicit-ctx --nic ${DEEPEP_NIC} --rocm-gfx942-fp8-fnuz-max 224 bdist_wheel --dist-dir=/app/deep_install
 
 # mamba-ssm and causal-conv1d, the fast path transformers uses for the hybrid-model references in the
 # language model tests. CI only. Their setup.py targets HIP_ARCHITECTURES (default: the local GPU).
@@ -271,8 +270,10 @@ ARG NIC_BACKEND=all
 # The default version has been tested with ionic-dkms=26.03.3.001
 # (libionic1=54.0-187-1), required for MoRI-EP/NIXL on Pollara/AINIC.
 ARG AINIC_VERSION=1.117.5-a-77
-ARG UBUNTU_CODENAME=jammy
+# The NIC apt repos use the base image's Ubuntu codename unless this is set.
+ARG UBUNTU_CODENAME=
 RUN --mount=type=cache,target=/root/.cache/pip /bin/bash -lc 'set -euo pipefail; \
+ UBUNTU_CODENAME="${UBUNTU_CODENAME:-$(. /etc/os-release && echo "$VERSION_CODENAME")}"; \
  \
  install_ainic() { \
    apt-get update && apt-get install -y --no-install-recommends ca-certificates curl gnupg apt-transport-https; \
@@ -295,7 +296,7 @@ RUN --mount=type=cache,target=/root/.cache/pip /bin/bash -lc 'set -euo pipefail;
    curl -fsSL https://packages.broadcom.com/artifactory/api/security/keypair/PackagesKey/public \
      -o /etc/apt/keyrings/broadcom-nic.asc; \
    chmod a+r /etc/apt/keyrings/broadcom-nic.asc; \
-   echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/broadcom-nic.asc] https://packages.broadcom.com/artifactory/ethernet-nic-debian-public jammy main" \
+   echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/broadcom-nic.asc] https://packages.broadcom.com/artifactory/ethernet-nic-debian-public ${UBUNTU_CODENAME} main" \
      > /etc/apt/sources.list.d/broadcom-nic.list; \
    apt-get update && apt-get install -y --no-install-recommends \
      bnxt-rocelib=235.2.86.0 \
@@ -684,7 +685,9 @@ RUN cp .buildkite/scripts/hardware_ci/amd_ci_fast_exit.py \
 
 FROM test AS test-smoke
 # torchao must stay off the default path (see build_torchao).
+# DeepEP must load, because the test suite's startup imports it.
 RUN --network=none python3 -c "import vllm, vllm._C, vllm._rocm_C; print(vllm.__version__)" \
+    && python3 -c "import torch, deep_ep" \
     && python3 -c "import importlib.util as u; assert u.find_spec('torchao') is None, 'torchao is on the default path'" \
     && PYTHONPATH=/opt/quantization-deps python3 -c "import importlib.util as u; assert u.find_spec('torchao')"
 

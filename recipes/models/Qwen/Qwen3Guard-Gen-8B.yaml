@@ -69,7 +69,7 @@ guide: |
   ```
 
   ### ROCm
-  > Note: The vLLM wheel for ROCm requires Python 3.12, ROCm 7.0, and glibc >= 2.35.
+  > Note: The vLLM wheel for ROCm requires Python 3.14, ROCm 10.1, and glibc >= 2.39.
   ```bash
   uv venv
   source .venv/bin/activate

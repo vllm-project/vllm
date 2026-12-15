@@ -111,7 +111,7 @@ guide: |
 
   - **vLLM version:** >= 0.12.0
   - **Hardware:** 4x H100/H200 (BF16 or FP8), or 4x MI300X/MI325X/MI355X with ROCm
-  - **Python:** 3.10+ for NVIDIA; Python 3.12 with ROCm 7.0 and glibc >= 2.35 for AMD ROCm wheels
+  - **Python:** 3.10+ for NVIDIA; Python 3.14 with ROCm 10.1 and glibc >= 2.39 for AMD ROCm wheels
 
   ### Install vLLM (NVIDIA)
 
