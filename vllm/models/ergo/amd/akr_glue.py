@@ -26,7 +26,6 @@ all-reduces them itself.
 """
 
 import os
-
 from typing import Any
 
 from vllm.logger import init_logger
@@ -44,8 +43,9 @@ ROUTES = AmdKernelsRoutes(
     ),
 )
 
-# Decode steps of at most this many rows are left to the mono decode kernel (VLLM_ERGO_AKR_MONO_ROWS, default 0:
-# mono is not on main yet, so these routes serve every decode size).
+# Decode steps of at most this many rows are left to the mono decode kernel
+# (VLLM_ERGO_AKR_MONO_ROWS, default 0: mono is not on main yet, so these
+# routes serve every decode size).
 MIN_ROWS = int(os.environ.get("VLLM_ERGO_AKR_MONO_ROWS", "0"))
 # The largest step the boundary routes serve: the fused kernel takes up to
 # 32768 rows; its measured row tables (the entry's blockers) end at 16384.

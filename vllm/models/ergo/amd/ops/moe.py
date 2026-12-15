@@ -25,9 +25,8 @@ the mono decode kernel's) and the rows its entry accepts; anything else runs
 the stock path. `amd_kernels` imports are lazy.
 """
 
-from typing import Any
-
 import os
+from typing import Any
 
 import torch
 
@@ -43,8 +42,9 @@ ROUTES = AmdKernelsRoutes(
     needs={"moe_router": ("moe_experts",), "shared_overlap": ("moe_experts",)},
 )
 
-# Decode steps of fewer than this many rows are left to the mono decode kernel (VLLM_ERGO_AKR_MONO_ROWS, default 0:
-# mono is not on main yet, so these routes serve every decode size).
+# Decode steps of fewer than this many rows are left to the mono decode kernel
+# (VLLM_ERGO_AKR_MONO_ROWS, default 0: mono is not on main yet, so these
+# routes serve every decode size).
 MIN_ROWS = int(os.environ.get("VLLM_ERGO_AKR_MONO_ROWS", "0")) + 1
 # Largest step of `moe_router`: above it the experts re-sort the routing launch's
 # rows, and at 2048 rows the stock gate + router are faster.
