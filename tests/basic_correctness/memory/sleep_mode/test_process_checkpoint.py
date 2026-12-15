@@ -131,31 +131,9 @@ def test_process_checkpoint_preserves_outputs_and_graphs(tp, transport, monkeypa
                 assert current["replays"] > before_generate["replays"]
                 assert current["captures"] == 0
             graphs = after
-        llm.sleep(level=1)
-    finally:
-        llm.llm_engine.engine_core.shutdown()
 
-
-@pytest.mark.skipif(
-    os.environ.get("VLLM_TEST_CUDA_PROCESS_CHECKPOINT") != "1",
-    reason="requires exclusive GPUs and a checkpoint-capable NVIDIA driver",
-)
-def test_process_checkpoint_defers_abort_cleanup_until_wake(monkeypatch):
-    monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
-    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
-    llm = _make_checkpoint_llm(tp=1)
-    try:
-        prompt = "The capital of France is"
-        params = SamplingParams(temperature=0, max_tokens=32, ignore_eos=True)
-
-        def generate():
-            return (
-                llm.generate([prompt], params, use_tqdm=False)[0].outputs[0].token_ids
-            )
-
-        reference = generate()
         request_id = llm.enqueue(
-            [prompt],
+            ["The capital of France is"],
             SamplingParams(temperature=0, max_tokens=128, ignore_eos=True),
             use_tqdm=False,
         )[0]
@@ -163,9 +141,14 @@ def test_process_checkpoint_defers_abort_cleanup_until_wake(monkeypatch):
         llm.llm_engine.step()
         llm.sleep(level=1, mode="keep")
         llm.llm_engine.abort_request([request_id], internal=True)
-        # Drive the zero-token cleanup while workers are still checkpointed.
+        # Repeated sleep preserves the abort and must not spin on its finished ID.
+        llm.sleep(level=1, mode="abort", reset_connector=False)
+        assert not llm.wake_up(tags=["weights"])
+        # A partial wake still holds scheduling and zero-token execution steps.
         llm.llm_engine.step()
         assert llm.wake_up()
+        # The first fully awake step flushes the coalesced request cleanup.
+        llm.llm_engine.step()
         assert generate() == reference
     finally:
         llm.llm_engine.engine_core.shutdown()
