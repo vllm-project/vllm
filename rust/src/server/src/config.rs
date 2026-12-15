@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::num::NonZeroU32;
+use std::num::{NonZeroU32, NonZeroUsize};
 use std::str::FromStr;
 use std::time::Duration;
 
@@ -45,6 +45,11 @@ pub const DEFAULT_MAX_N_SEQUENCES: i64 = 16384;
 /// Default upper bound on the prompts in one completions request, like
 /// Python's `VLLM_MAX_COMPLETION_PROMPTS`.
 pub const DEFAULT_MAX_COMPLETION_PROMPTS: i64 = 1024;
+
+/// Default maximum number of concurrent multimodal render preparations
+/// (decoupled from CPU core count so memory-constrained containers survive
+/// burst loads).
+pub const DEFAULT_MAX_CONCURRENT_MM_PREP: NonZeroUsize = NonZeroUsize::new(2).unwrap();
 
 /// How the HTTP or gRPC server obtains its listening socket.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -427,6 +432,9 @@ pub struct ServerConfig {
     pub mm_processor_kwargs: HashMap<String, Value>,
     /// Which media sources a request may name besides inline data.
     pub media_access: MediaAccess,
+    /// Maximum number of multimodal render requests allowed to preprocess and
+    /// serialize simultaneously.
+    pub max_concurrent_mm_prep: NonZeroUsize,
     /// How to serialize `message.content` for chat-template rendering.
     pub chat_template_content_format: ChatTemplateContentFormatOption,
     /// Optional maximum number of top log probabilities accepted by the

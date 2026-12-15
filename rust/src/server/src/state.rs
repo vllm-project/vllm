@@ -2,12 +2,14 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 use std::any::Any;
+use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tokio::runtime::Runtime;
+use tokio::sync::Semaphore;
 use tokio::time::{Duration, Instant, sleep_until};
 use tracing::warn;
 use vllm_chat::ChatLlm;
@@ -16,7 +18,9 @@ use vllm_engine_core_client::protocol::multimodal::MmModality;
 use vllm_engine_core_client::runtime::BackgroundShutdownRuntime;
 use vllm_llm::{EngineCoreLlm, Llm};
 
-use crate::config::{AccessLogConfig, ApiServerOptions, CorsConfig, LoraModulePath};
+use crate::config::{
+    AccessLogConfig, ApiServerOptions, CorsConfig, DEFAULT_MAX_CONCURRENT_MM_PREP, LoraModulePath,
+};
 use crate::lora::{
     LoadLoraError, LoadedLora, LoraDisabledError, LoraManager, LoraModelResolution, UnloadLoraError,
 };
@@ -69,6 +73,8 @@ pub struct AppState {
     has_engine_core_client: bool,
     /// How `/v1/decisions` reads the model, when it serves the endpoint.
     decisions: Option<NextTokenReads>,
+    /// Concurrency limit for multimodal render preprocessing and serialization.
+    mm_render_semaphore: Arc<Semaphore>,
 }
 
 impl AppState {
@@ -101,6 +107,7 @@ impl AppState {
             profiler: None,
             has_engine_core_client: false,
             decisions: None,
+            mm_render_semaphore: Arc::new(Semaphore::new(DEFAULT_MAX_CONCURRENT_MM_PREP.get())),
         }
     }
 
@@ -119,6 +126,19 @@ impl AppState {
     /// How `/v1/decisions` reads the model, when it serves the endpoint.
     pub(crate) fn decisions(&self) -> Option<&NextTokenReads> {
         self.decisions.as_ref()
+    }
+
+    /// Set the concurrency limit for multimodal render preprocessing and
+    /// serialization.
+    pub fn with_max_concurrent_mm_prep(mut self, limit: NonZeroUsize) -> Self {
+        self.mm_render_semaphore = Arc::new(Semaphore::new(limit.get()));
+        self
+    }
+
+    /// Semaphore bounding concurrent multimodal render preprocessing and
+    /// response serialization.
+    pub(crate) fn mm_render_semaphore(&self) -> &Arc<Semaphore> {
+        &self.mm_render_semaphore
     }
 
     /// Set the `system_fingerprint` of chat and completion responses.

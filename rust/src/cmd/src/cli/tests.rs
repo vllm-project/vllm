@@ -431,6 +431,7 @@ fn serve_args_forward_python_flags_with_separator() {
                             video_loader_backend: None,
                             media_connector: None,
                         },
+                        max_concurrent_mm_prep: 2,
                         lora_modules: [],
                         default_mm_loras: {},
                         chat_template_content_format: Auto,
@@ -4404,6 +4405,7 @@ fn serve_args_accept_handshake_aliases() {
                             video_loader_backend: None,
                             media_connector: None,
                         },
+                        max_concurrent_mm_prep: 2,
                         lora_modules: [],
                         default_mm_loras: {},
                         chat_template_content_format: Auto,
@@ -4720,6 +4722,7 @@ fn serve_frontend_config_uses_dp_address_as_advertised_host() {
                     allowed_domains: None,
                     allowed_local_media_path: None,
                 },
+                max_concurrent_mm_prep: 2,
                 chat_template_content_format: Auto,
                 max_logprobs: None,
                 api_server_options: ApiServerOptions {
@@ -4886,6 +4889,7 @@ fn serve_frontend_config_keeps_tcp_transport_for_non_local_only_topology() {
                     allowed_domains: None,
                     allowed_local_media_path: None,
                 },
+                max_concurrent_mm_prep: 2,
                 chat_template_content_format: Auto,
                 max_logprobs: None,
                 api_server_options: ApiServerOptions {
@@ -5158,6 +5162,7 @@ fn frontend_config_uses_external_coordinator_when_coordinator_address_is_present
                     allowed_domains: None,
                     allowed_local_media_path: None,
                 },
+                max_concurrent_mm_prep: 2,
                 chat_template_content_format: Auto,
                 max_logprobs: None,
                 api_server_options: ApiServerOptions {
@@ -5507,4 +5512,70 @@ fn mm_processor_kwargs_reach_frontend_engine_and_render() {
         panic!("expected render args")
     };
     assert_eq!(args.into_config().mm_processor_kwargs, expected);
+}
+
+#[test]
+fn max_concurrent_mm_prep_defaults_and_rejects_zero() {
+    let cli = Cli::try_parse_from(["vllm-rs", "render", "Qwen/Qwen2-VL-2B-Instruct"]).unwrap();
+    let Command::Render(args) = cli.command else {
+        panic!("expected render args");
+    };
+    assert_eq!(args.into_config().max_concurrent_mm_prep.get(), 2);
+
+    let cli = Cli::try_parse_from([
+        "vllm-rs",
+        "render",
+        "Qwen/Qwen2-VL-2B-Instruct",
+        "--max-concurrent-mm-prep",
+        "4",
+    ])
+    .unwrap();
+    let Command::Render(args) = cli.command else {
+        panic!("expected render args");
+    };
+    assert_eq!(args.into_config().max_concurrent_mm_prep.get(), 4);
+
+    let cli = Cli::try_parse_from([
+        "vllm-rs",
+        "serve",
+        "Qwen/Qwen2-VL-2B-Instruct",
+        "--max-concurrent-mm-prep",
+        "3",
+    ])
+    .unwrap();
+    let Command::Serve(args) = cli.command else {
+        panic!("expected serve args");
+    };
+    assert_eq!(args.to_server_config().max_concurrent_mm_prep.get(), 3);
+
+    for bad in [
+        &[
+            "vllm-rs",
+            "render",
+            "Qwen/Qwen2-VL-2B-Instruct",
+            "--max-concurrent-mm-prep",
+            "0",
+        ][..],
+        &[
+            "vllm-rs",
+            "serve",
+            "Qwen/Qwen2-VL-2B-Instruct",
+            "--max-concurrent-mm-prep",
+            "0",
+        ][..],
+    ] {
+        assert!(Cli::try_parse_from(bad).is_err(), "{bad:?}");
+    }
+
+    let args = parse_runtime_args_json(
+        r#"{"model_tag":"Qwen/Qwen2-VL-2B-Instruct","max_concurrent_mm_prep":5}"#,
+    )
+    .unwrap();
+    assert_eq!(args.max_concurrent_mm_prep.get(), 5);
+    assert!(
+        parse_runtime_args_json(
+            r#"{"model_tag":"Qwen/Qwen2-VL-2B-Instruct","max_concurrent_mm_prep":0}"#,
+        )
+        .is_err()
+    );
 }

@@ -2,11 +2,13 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 use std::collections::{HashMap, HashSet};
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::{Context as _, Result, bail};
 use serde_json::Value;
+use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 use tracing::info;
 use vllm_chat::multimodal::{MediaAccess, MmLimitPerPrompt};
@@ -74,6 +76,9 @@ pub struct RenderConfig {
     pub mm_processor_kwargs: HashMap<String, Value>,
     /// Which media sources a request may name besides inline data.
     pub media_access: MediaAccess,
+    /// Maximum number of multimodal render requests allowed to preprocess and
+    /// serialize simultaneously.
+    pub max_concurrent_mm_prep: NonZeroUsize,
     pub tls: Option<TlsConfig>,
 }
 
@@ -112,6 +117,7 @@ pub(crate) struct RenderState {
     pub(crate) text: TextRequestProcessor,
     pub(crate) chat: ChatRequestProcessor,
     pub(crate) lora_modules: Vec<LoraModulePath>,
+    pub(crate) mm_render_semaphore: Arc<Semaphore>,
 }
 
 impl RenderState {
@@ -126,6 +132,9 @@ impl RenderState {
 pub(crate) trait RenderContext: Send + Sync + 'static {
     fn chat_processor(&self) -> &ChatRequestProcessor;
     fn text_processor(&self) -> &TextRequestProcessor;
+    /// Semaphore bounding concurrent multimodal render preprocessing and
+    /// response serialization.
+    fn mm_render_semaphore(&self) -> &Arc<Semaphore>;
     /// The primary served model name, the `model_name` label of frontend metrics.
     fn served_model_name(&self) -> &str;
     /// Resolve the requested model against the served models and LoRA adapters.
@@ -154,6 +163,10 @@ impl RenderContext for AppState {
         self.chat.text().request_processor()
     }
 
+    fn mm_render_semaphore(&self) -> &Arc<Semaphore> {
+        self.mm_render_semaphore()
+    }
+
     fn served_model_name(&self) -> &str {
         self.chat.served_model_name()
     }
@@ -170,6 +183,10 @@ impl RenderContext for RenderState {
 
     fn text_processor(&self) -> &TextRequestProcessor {
         &self.text
+    }
+
+    fn mm_render_semaphore(&self) -> &Arc<Semaphore> {
+        &self.mm_render_semaphore
     }
 
     fn served_model_name(&self) -> &str {
@@ -268,6 +285,7 @@ async fn build_state(config: &RenderConfig, registry: &ModelRegistry) -> Result<
         text,
         chat,
         lora_modules: config.lora_modules.clone(),
+        mm_render_semaphore: Arc::new(Semaphore::new(config.max_concurrent_mm_prep.get())),
     }))
 }
 
@@ -377,6 +395,7 @@ mod tests {
             limit_mm_per_prompt: Default::default(),
             mm_processor_kwargs: Default::default(),
             media_access: Default::default(),
+            max_concurrent_mm_prep: crate::config::DEFAULT_MAX_CONCURRENT_MM_PREP,
             tls: None,
         }
     }

@@ -3,24 +3,32 @@
 
 use std::collections::HashMap;
 use std::num::NonZeroU32;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Instant;
 
 use axum::Router;
+use axum::body::{Body, Bytes};
 use axum::extract::rejection::QueryRejection;
 use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::from_fn;
+use axum::response::{IntoResponse as _, Response};
 use axum::routing::{get, post};
+use http_body::{Frame, SizeHint};
 use serde::Deserialize;
 use serde_json::Value;
+use tokio::sync::OwnedSemaphorePermit;
 use vllm_chat::ChatRequest;
 use vllm_engine_core_client::protocol::request::ReasoningParserKwargs;
 use vllm_metrics::RenderRequestType;
 use vllm_text::{PreparedTextRequest, TextRequest};
 
 use crate::DEFAULT_REQUEST_BODY_LIMIT_BYTES;
-use crate::error::{ApiError, bail_invalid_request, chat_request_error, text_request_error};
+use crate::error::{
+    ApiError, bail_invalid_request, chat_request_error, server_error, text_request_error,
+};
 use crate::middleware::request_body_layer;
 use crate::render::{RenderContext, RenderState};
 use crate::routes::anthropic::{MessagesRequest, prepare_messages_request};
@@ -234,13 +242,103 @@ pub(crate) async fn lower_chat_render_request<S: RenderContext>(
     })
 }
 
+struct ChatRenderOptions {
+    model: String,
+    n: Option<u32>,
+    stream: bool,
+    stream_options: Option<StreamOptions>,
+    return_token_ids: Option<bool>,
+    mm_payload: MmPayload,
+    render_request_type: Option<RenderRequestType>,
+    error_context: &'static str,
+}
+
+/// Response body wrapper that keeps the multimodal render permit held until
+/// the response body is fully streamed or dropped.
+struct PermittedBody {
+    inner: Body,
+    _permit: OwnedSemaphorePermit,
+}
+
+impl http_body::Body for PermittedBody {
+    type Data = Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        Pin::new(&mut self.inner).poll_frame(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+/// Prepare, lower, and serialize a chat-shaped render request, bounding
+/// concurrent multimodal preparation, base64 JSON serialization, and response
+/// body streaming/retention.
+async fn finish_chat_render<S: RenderContext>(
+    state: &S,
+    chat_request: ChatRequest,
+    options: ChatRenderOptions,
+) -> Result<Response, ApiError> {
+    let render_start = options.render_request_type.map(|_| Instant::now());
+    let permit = if chat_request.has_multimodal() {
+        Some(
+            Arc::clone(state.mm_render_semaphore())
+                .acquire_owned()
+                .await
+                .map_err(|_| server_error!("mm render semaphore closed"))?,
+        )
+    } else {
+        None
+    };
+    let text_request = state
+        .chat_processor()
+        // The parallel samples of `n` are the generate request's to fan out;
+        // its output grammar is the same for every sample.
+        .prepare_for_render(chat_request, NonZeroU32::MIN, state.text_processor())
+        .await
+        .map_err(|error| chat_request_error(options.error_context, error))?
+        .text_request;
+    let prepared = prepare_render_request(state, text_request)?;
+    if let (Some(request_type), Some(start)) = (options.render_request_type, render_start) {
+        state.observe_render_duration(request_type, start);
+    }
+    let generate_request = lower_render_request(
+        prepared,
+        options.model,
+        options.n,
+        options.stream,
+        options.stream_options,
+        options.return_token_ids,
+        options.mm_payload,
+    )?;
+    let response = Json(generate_request).into_response();
+    Ok(match permit {
+        Some(permit) => response.map(|inner| {
+            Body::new(PermittedBody {
+                inner,
+                _permit: permit,
+            })
+        }),
+        None => response,
+    })
+}
+
 /// `/v1/chat/completions/render` on both the render-only server and, with
 /// `--enable-scale-out`, the engine-backed server.
 pub(crate) async fn render_chat<S: RenderContext>(
     State(state): State<Arc<S>>,
     headers: HeaderMap,
     Json(body): Json<ChatCompletionRequest>,
-) -> Result<Json<GenerateRequest>, ApiError> {
+) -> Result<Response, ApiError> {
     let n = body.n;
     let stream = body.stream;
     let stream_options = body.stream_options.clone();
@@ -250,26 +348,21 @@ pub(crate) async fn render_chat<S: RenderContext>(
         chat_request,
         model,
     } = lower_chat_render_request(state.as_ref(), body, &headers).await?;
-    let render_start = Instant::now();
-    let text_request = state
-        .chat_processor()
-        // The parallel samples of `n` are the generate request's to fan out;
-        // its output grammar is the same for every sample.
-        .prepare_for_render(chat_request, NonZeroU32::MIN, state.text_processor())
-        .await
-        .map_err(|error| chat_request_error("failed to prepare render chat request", error))?
-        .text_request;
-    let prepared = prepare_render_request(state.as_ref(), text_request)?;
-    state.observe_render_duration(RenderRequestType::Chat, render_start);
-    Ok(Json(lower_render_request(
-        prepared,
-        model,
-        n,
-        stream,
-        stream_options,
-        return_token_ids,
-        mm_payload,
-    )?))
+    finish_chat_render(
+        state.as_ref(),
+        chat_request,
+        ChatRenderOptions {
+            model,
+            n,
+            stream,
+            stream_options,
+            return_token_ids,
+            mm_payload,
+            render_request_type: Some(RenderRequestType::Chat),
+            error_context: "failed to prepare render chat request",
+        },
+    )
+    .await
 }
 
 /// Which multimodal payload render returns: `mm_payload`, else the deprecated
@@ -305,7 +398,7 @@ pub(crate) async fn render_messages<S: RenderContext>(
         mm_payload,
         return_mm_kwargs,
     }): Json<MessagesRenderRequest>,
-) -> Result<Json<GenerateRequest>, ApiError> {
+) -> Result<Response, ApiError> {
     let model = request.model().to_string();
     let lora_resolution = state.resolve_model(Some(&model)).await;
     let request_context = resolve_request_context(&headers, "chatcmpl-", None)?;
@@ -316,28 +409,25 @@ pub(crate) async fn render_messages<S: RenderContext>(
         state.text_processor().max_model_len(),
     )?;
     let stream = chat_request.intermediate;
-    let render_start = Instant::now();
-    let text_request = state
-        .chat_processor()
-        .prepare_for_render(chat_request, NonZeroU32::MIN, state.text_processor())
-        .await
-        .map_err(|error| chat_request_error("failed to prepare render Messages request", error))?
-        .text_request;
-    let prepared = prepare_render_request(state.as_ref(), text_request)?;
     // Python renders the chat request the Messages conversion produces.
-    state.observe_render_duration(RenderRequestType::Chat, render_start);
-    Ok(Json(lower_render_request(
-        prepared,
-        model,
-        None,
-        stream,
-        stream.then_some(StreamOptions {
-            include_usage: Some(true),
-            continuous_usage_stats: Some(true),
-        }),
-        None,
-        resolve_mm_payload(mm_payload, return_mm_kwargs),
-    )?))
+    finish_chat_render(
+        state.as_ref(),
+        chat_request,
+        ChatRenderOptions {
+            model,
+            n: None,
+            stream,
+            stream_options: stream.then_some(StreamOptions {
+                include_usage: Some(true),
+                continuous_usage_stats: Some(true),
+            }),
+            return_token_ids: None,
+            mm_payload: resolve_mm_payload(mm_payload, return_mm_kwargs),
+            render_request_type: Some(RenderRequestType::Chat),
+            error_context: "failed to prepare render Messages request",
+        },
+    )
+    .await
 }
 
 /// A Responses request plus the render options Python's Responses request also
@@ -364,7 +454,7 @@ pub(crate) async fn render_responses<S: RenderContext>(
         mm_payload,
         return_mm_kwargs,
     }): Json<ResponsesRenderRequest>,
-) -> Result<Json<GenerateRequest>, ApiError> {
+) -> Result<Response, ApiError> {
     if request.previous_response_id.is_some() {
         bail_invalid_request!(
             param = "previous_response_id",
@@ -385,21 +475,21 @@ pub(crate) async fn render_responses<S: RenderContext>(
     )?;
     let stream = chat_request.intermediate;
     // Like Python's `render_responses`, this records no render duration.
-    let text_request = state
-        .chat_processor()
-        .prepare_for_render(chat_request, NonZeroU32::MIN, state.text_processor())
-        .await
-        .map_err(|error| chat_request_error("failed to prepare render Responses request", error))?
-        .text_request;
-    Ok(Json(lower_render_request(
-        prepare_render_request(state.as_ref(), text_request)?,
-        model,
-        None,
-        stream,
-        None,
-        None,
-        resolve_mm_payload(mm_payload, return_mm_kwargs),
-    )?))
+    finish_chat_render(
+        state.as_ref(),
+        chat_request,
+        ChatRenderOptions {
+            model,
+            n: None,
+            stream,
+            stream_options: None,
+            return_token_ids: None,
+            mm_payload: resolve_mm_payload(mm_payload, return_mm_kwargs),
+            render_request_type: None,
+            error_context: "failed to prepare render Responses request",
+        },
+    )
+    .await
 }
 
 /// `/v1/completions/render` on both the render-only server and, with

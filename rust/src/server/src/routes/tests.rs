@@ -937,6 +937,9 @@ fn test_render_state(max_model_len: Option<u32>) -> RenderState {
         text: TextRequestProcessor::new(backend.clone(), max_model_len.unwrap_or(u32::MAX)),
         chat: ChatRequestProcessor::new(backend, None, None),
         lora_modules: Vec::new(),
+        mm_render_semaphore: Arc::new(tokio::sync::Semaphore::new(
+            crate::DEFAULT_MAX_CONCURRENT_MM_PREP.get(),
+        )),
     }
 }
 
@@ -3338,6 +3341,9 @@ fn completion_suffix_render_app(chat_renderer: DynChatRenderer) -> axum::Router 
         text: TextRequestProcessor::new(backend.clone(), 128),
         chat: ChatRequestProcessor::new(backend, None, None),
         lora_modules: Vec::new(),
+        mm_render_semaphore: Arc::new(tokio::sync::Semaphore::new(
+            crate::DEFAULT_MAX_CONCURRENT_MM_PREP.get(),
+        )),
     }))
 }
 
@@ -3747,6 +3753,9 @@ async fn render_glm_tools_for_none_follow_server_exclusion_setting() {
             chat: ChatRequestProcessor::new(backend.clone(), None, None)
                 .with_exclude_tools_when_tool_choice_none(exclude),
             lora_modules: Vec::new(),
+            mm_render_semaphore: Arc::new(tokio::sync::Semaphore::new(
+                crate::DEFAULT_MAX_CONCURRENT_MM_PREP.get(),
+            )),
         }));
         let (status, json) = post_json(
             &mut app,
@@ -7465,6 +7474,318 @@ async fn render_reads_file_urls_only_under_allowed_local_media_path() {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{result}");
+}
+
+struct ControlledMediaServer {
+    url: String,
+    active: Arc<std::sync::atomic::AtomicUsize>,
+    peak: Arc<std::sync::atomic::AtomicUsize>,
+    arrivals: tokio::sync::mpsc::UnboundedReceiver<tokio::sync::oneshot::Sender<()>>,
+}
+
+async fn spawn_controlled_media_server() -> ControlledMediaServer {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let png = BASE64.decode(TINY_PNG_DATA_URI.split_once(',').unwrap().1).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/a.png", listener.local_addr().unwrap());
+    let active = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let (arrivals_tx, arrivals_rx) = tokio::sync::mpsc::unbounded_channel();
+
+    let server_active = active.clone();
+    let server_peak = peak.clone();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let png = png.clone();
+            let active = server_active.clone();
+            let peak = server_peak.clone();
+            let arrivals_tx = arrivals_tx.clone();
+            tokio::spawn(async move {
+                let _ = stream.read(&mut [0; 4096]).await;
+                let now_active = active.fetch_add(1, Ordering::SeqCst) + 1;
+                peak.fetch_max(now_active, Ordering::SeqCst);
+
+                let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+                if arrivals_tx.send(release_tx).is_ok() {
+                    let _ = release_rx.await;
+                }
+
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: image/png\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    png.len()
+                );
+                let _ = stream.write_all(head.as_bytes()).await;
+                let _ = stream.write_all(&png).await;
+                active.fetch_sub(1, Ordering::SeqCst);
+            });
+        }
+    });
+
+    ControlledMediaServer {
+        url,
+        active,
+        peak,
+        arrivals: arrivals_rx,
+    }
+}
+
+async fn post_render_response(
+    app: &mut axum::Router,
+    uri: &str,
+    body: serde_json::Value,
+) -> axum::response::Response {
+    app.call(
+        Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .expect("build request"),
+    )
+    .await
+    .expect("call app")
+}
+
+async fn assert_permit_held_until_body_consumed(
+    app: &mut axum::Router,
+    sem: &tokio::sync::Semaphore,
+    limit: usize,
+) {
+    let response = post_render_response(
+        app,
+        "/v1/chat/completions/render",
+        render_image_request(TINY_PNG_DATA_URI),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(sem.available_permits(), limit - 1);
+    let body = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
+    let rendered: serde_json::Value =
+        serde_json::from_slice(&body).expect("decode render response");
+    assert!(rendered["features"].is_object(), "{rendered}");
+    assert_eq!(sem.available_permits(), limit);
+
+    let response = post_render_response(
+        app,
+        "/v1/chat/completions/render",
+        render_image_request(TINY_PNG_DATA_URI),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(sem.available_permits(), limit - 1);
+    drop(response);
+    assert_eq!(sem.available_permits(), limit);
+}
+
+/// Concurrent multimodal render requests across chat, messages, and responses
+/// are bounded to `K` in-flight preparations, while text-only render requests
+/// proceed unthrottled even when all `K` permits are held.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn render_bounds_concurrent_multimodal_prep_and_leaves_text_unthrottled() {
+    use std::sync::atomic::Ordering;
+
+    const LIMIT: usize = 2;
+    let mut media = spawn_controlled_media_server().await;
+    let backend = Arc::new(FakeChatBackend::with_multimodal_model_info(
+        qwen_multimodal_model_info_with_options(
+            Default::default(),
+            Default::default(),
+            &vllm_chat::multimodal::MediaAccess {
+                allowed_domains: Some(vec!["127.0.0.1".to_string()]),
+                ..Default::default()
+            },
+        ),
+    ));
+    let state = Arc::new(RenderState {
+        text: TextRequestProcessor::new(backend.clone(), u32::MAX),
+        chat: ChatRequestProcessor::new(backend, Some(ModelDtype::BFloat16), None),
+        mm_render_semaphore: Arc::new(tokio::sync::Semaphore::new(LIMIT)),
+        ..test_render_state(None)
+    });
+    let sem = state.mm_render_semaphore.clone();
+    let app = build_render_router(state);
+
+    let mm_requests = [
+        (
+            "/v1/chat/completions/render",
+            render_image_request(&media.url),
+        ),
+        (
+            "/v1/messages/render",
+            json!({
+                "model": "render-model",
+                "max_tokens": 8,
+                "messages": [{"role": "user", "content": [{
+                    "type": "image",
+                    "source": {"type": "url", "url": media.url},
+                }]}],
+            }),
+        ),
+        (
+            "/v1/responses/render",
+            json!({
+                "model": "render-model",
+                "input": [{"role": "user", "content": [{
+                    "type": "input_image",
+                    "image_url": media.url,
+                }]}],
+            }),
+        ),
+        (
+            "/v1/chat/completions/render",
+            render_image_request(&media.url),
+        ),
+    ];
+
+    let handles: Vec<_> = mm_requests
+        .into_iter()
+        .map(|(uri, body)| {
+            let mut app = app.clone();
+            tokio::spawn(async move { post_json(&mut app, uri, body).await })
+        })
+        .collect();
+
+    // Wait for the first LIMIT requests to enter prepare_for_render.
+    let mut held = Vec::with_capacity(LIMIT);
+    for _ in 0..LIMIT {
+        held.push(media.arrivals.recv().await.unwrap());
+    }
+    // Give the remaining tasks a chance to run up to the semaphore.
+    for _ in 0..16 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(sem.available_permits(), 0);
+    assert_eq!(media.active.load(Ordering::SeqCst), LIMIT);
+    assert_eq!(media.peak.load(Ordering::SeqCst), LIMIT);
+    assert!(media.arrivals.try_recv().is_err());
+
+    // Text-only render requests on all three endpoints must succeed immediately
+    // while every multimodal permit is occupied.
+    for (uri, body) in [
+        (
+            "/v1/chat/completions/render",
+            json!({"model": "render-model", "messages": [{"role": "user", "content": "hi"}]}),
+        ),
+        (
+            "/v1/messages/render",
+            json!({"model": "render-model", "max_tokens": 8, "messages": [{"role": "user", "content": "hi"}]}),
+        ),
+        (
+            "/v1/responses/render",
+            json!({"model": "render-model", "input": "hi"}),
+        ),
+    ] {
+        let mut text_app = app.clone();
+        let (status, rendered) = post_json(&mut text_app, uri, body).await;
+        assert_eq!(status, StatusCode::OK, "{uri}: {rendered}");
+    }
+
+    // Release the first batch and then the remaining queued multimodal requests.
+    for tx in held {
+        let _ = tx.send(());
+    }
+    for _ in 0..(handles.len() - LIMIT) {
+        let tx = media.arrivals.recv().await.unwrap();
+        let _ = tx.send(());
+    }
+
+    for handle in handles {
+        let (status, rendered) = handle.await.unwrap();
+        assert_eq!(status, StatusCode::OK, "{rendered}");
+        assert!(rendered["features"].is_object(), "{rendered}");
+    }
+    assert_eq!(media.peak.load(Ordering::SeqCst), LIMIT);
+    assert_eq!(sem.available_permits(), LIMIT);
+
+    let mut app = app;
+    assert_permit_held_until_body_consumed(&mut app, &sem, LIMIT).await;
+}
+
+/// Engine-backed `AppState` (scale-out) also bounds concurrent multimodal
+/// render requests via `with_max_concurrent_mm_prep` while leaving text-only
+/// render requests unthrottled.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn scale_out_render_bounds_concurrent_multimodal_prep() {
+    use std::num::NonZeroUsize;
+    use std::sync::atomic::Ordering;
+
+    let mut media = spawn_controlled_media_server().await;
+    let backend = Arc::new(FakeChatBackend::with_multimodal_model_info(
+        qwen_multimodal_model_info_with_options(
+            Default::default(),
+            Default::default(),
+            &vllm_chat::multimodal::MediaAccess {
+                allowed_domains: Some(vec!["127.0.0.1".to_string()]),
+                ..Default::default()
+            },
+        ),
+    ));
+    let (chat, engine_task) = test_models_with_engine_outputs_and_backend(
+        b"engine-mm-render-limit",
+        default_stream_output_specs(),
+        backend,
+    )
+    .await;
+    let state = Arc::new(
+        AppState::new(vec!["render-model".to_string()], chat)
+            .with_max_concurrent_mm_prep(NonZeroUsize::new(1).unwrap()),
+    );
+    let sem = state.mm_render_semaphore().clone();
+    let app = build_router_with_gates(
+        state,
+        RouteGates {
+            scale_out: true,
+            ..RouteGates::default()
+        },
+    );
+
+    let handles: Vec<_> = (0..2)
+        .map(|_| {
+            let mut app = app.clone();
+            let body = render_image_request(&media.url);
+            tokio::spawn(
+                async move { post_json(&mut app, "/v1/chat/completions/render", body).await },
+            )
+        })
+        .collect();
+
+    let first = media.arrivals.recv().await.unwrap();
+    for _ in 0..16 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(sem.available_permits(), 0);
+    assert_eq!(media.active.load(Ordering::SeqCst), 1);
+    assert_eq!(media.peak.load(Ordering::SeqCst), 1);
+    assert!(media.arrivals.try_recv().is_err());
+
+    let mut text_app = app.clone();
+    let (status, rendered) = post_json(
+        &mut text_app,
+        "/v1/chat/completions/render",
+        json!({"model": "render-model", "messages": [{"role": "user", "content": "hi"}]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{rendered}");
+
+    let _ = first.send(());
+    let second = media.arrivals.recv().await.unwrap();
+    let _ = second.send(());
+
+    for handle in handles {
+        let (status, rendered) = handle.await.unwrap();
+        assert_eq!(status, StatusCode::OK, "{rendered}");
+        assert!(rendered["features"].is_object(), "{rendered}");
+    }
+    assert_eq!(media.peak.load(Ordering::SeqCst), 1);
+    assert_eq!(sem.available_permits(), 1);
+
+    let mut app = app;
+    assert_permit_held_until_body_consumed(&mut app, &sem, 1).await;
+    drop(app);
+    engine_task.abort_and_join().await;
 }
 
 async fn render_image_chat(mm_payload: Option<&str>, uuid: Option<&str>) -> axum::body::Bytes {

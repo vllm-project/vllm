@@ -1694,6 +1694,7 @@ async fn responses_render_matches_the_prompt_responses_prefills() {
         text: TextRequestProcessor::new(Arc::new(FakeChatBackend::new()), u32::MAX),
         chat: ChatRequestProcessor::new(backend.clone(), None, None),
         lora_modules: Vec::new(),
+        mm_render_semaphore: Arc::new(tokio::sync::Semaphore::new(2)),
     }));
     let mut render_body = body.clone();
     render_body["model"] = json!("render-model");
@@ -2075,6 +2076,7 @@ async fn responses_render_writes_tool_search_results_as_the_template_allows() {
             text: TextRequestProcessor::new(Arc::new(FakeChatBackend::new()), u32::MAX),
             chat: ChatRequestProcessor::new(backend, None, None),
             lora_modules: Vec::new(),
+            mm_render_semaphore: Arc::new(tokio::sync::Semaphore::new(2)),
         }));
         let (status, rendered) = post_json(
             &mut app,

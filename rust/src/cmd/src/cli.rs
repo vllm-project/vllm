@@ -16,7 +16,7 @@ mod unsupported;
 
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
-use std::num::NonZeroU32;
+use std::num::{NonZeroU32, NonZeroUsize};
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::time::Duration;
@@ -47,10 +47,11 @@ use vllm_mm_cache::MmCacheConfig;
 use vllm_server::{
     AccessLogConfig, AdmissionLimits, ApiServerOptions, ChatTemplateContentFormatOption,
     CoordinatorMode, CorsConfig, CustomHistogramBuckets, DEFAULT_KEEP_ALIVE_TIMEOUT,
-    DEFAULT_LOG_STATS_INTERVAL, DEFAULT_MAX_COMPLETION_PROMPTS, DEFAULT_MAX_N_SEQUENCES,
-    DEFAULT_REQUEST_BODY_LIMIT_BYTES, DecisionsReadStrategy, DefaultMmLoras, EngineCoreConfig,
-    FingerprintMode, HttpListenerMode, LlmSource, LoraModulePath, OutputLogConfig, OutputLogging,
-    ParserSelection, ReasoningEffort, RenderConfig, RendererSelection, Server, ServerConfig,
+    DEFAULT_LOG_STATS_INTERVAL, DEFAULT_MAX_COMPLETION_PROMPTS, DEFAULT_MAX_CONCURRENT_MM_PREP,
+    DEFAULT_MAX_N_SEQUENCES, DEFAULT_REQUEST_BODY_LIMIT_BYTES, DecisionsReadStrategy,
+    DefaultMmLoras, EngineCoreConfig, FingerprintMode, HttpListenerMode, LlmSource, LoraModulePath,
+    OutputLogConfig, OutputLogging, ParserSelection, ReasoningEffort, RenderConfig,
+    RendererSelection, Server, ServerConfig,
 };
 use vllm_text::backend::hf::{HfOverrides, ModelFileSources};
 use vllm_tracing::{LogFormatter, LogLevel};
@@ -277,6 +278,10 @@ pub struct RenderArgs {
     /// server fetches media too.
     #[command(flatten)]
     pub media: MediaArgs,
+    /// Maximum number of concurrent multimodal render preparations
+    /// (decoding, tensor preprocessing, and JSON serialization).
+    #[arg(long, default_value_t = DEFAULT_MAX_CONCURRENT_MM_PREP)]
+    max_concurrent_mm_prep: NonZeroUsize,
     /// TLS options for HTTPS/mTLS.
     #[command(flatten)]
     ssl: SslArgs,
@@ -323,6 +328,7 @@ impl RenderArgs {
             limit_mm_per_prompt: self.limit_mm_per_prompt,
             mm_processor_kwargs: self.mm_processor_kwargs,
             media_access: self.media.media_access(),
+            max_concurrent_mm_prep: self.max_concurrent_mm_prep,
             tls,
         }
     }
@@ -612,6 +618,12 @@ pub struct SharedRuntimeArgs {
     #[command(flatten)]
     #[serde(flatten)]
     pub media: MediaArgs,
+
+    /// Maximum number of concurrent multimodal render preparations
+    /// (decoding, tensor preprocessing, and JSON serialization).
+    #[arg(long, default_value_t = DEFAULT_MAX_CONCURRENT_MM_PREP)]
+    #[serde(default = "default_max_concurrent_mm_prep")]
+    pub max_concurrent_mm_prep: NonZeroUsize,
 
     /// LoRA adapters to load before serving, each as `name=path` or a JSON
     /// object: `{"name": "name", "path": "lora_path", "base_model_name": "id"}`.
@@ -1214,6 +1226,7 @@ impl SharedRuntimeArgs {
             limit_mm_per_prompt: self.limit_mm_per_prompt.clone(),
             mm_processor_kwargs: self.mm_processor_kwargs.clone(),
             media_access: self.media.media_access(),
+            max_concurrent_mm_prep: self.max_concurrent_mm_prep,
             chat_template_content_format: self.chat_template_content_format,
             max_logprobs: self.max_logprobs,
             api_server_options: self.api_server_options(),
@@ -1387,6 +1400,10 @@ fn parse_token_count(value: &str) -> Result<u64, String> {
 
 fn default_stream_interval() -> NonZeroU32 {
     NonZeroU32::MIN
+}
+
+fn default_max_concurrent_mm_prep() -> NonZeroUsize {
+    DEFAULT_MAX_CONCURRENT_MM_PREP
 }
 
 fn default_cors_wildcard() -> JsonStringList {
