@@ -780,6 +780,9 @@ fn resolve_dmm_family(
     };
     let processor: Arc<dyn MmFamilyProcessor> =
         Arc::from(dynamo_multimodal::registry::build_processor(spec)?);
+    if !processor.capabilities().tensors() {
+        return Ok(None);
+    }
     Ok(Some(Family {
         kwargs: (row.kwargs).unwrap_or_else(|| kwargs::engine_fields(Arc::clone(&processor))),
         processor,
