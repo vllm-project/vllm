@@ -33,7 +33,7 @@ use crate::error::{Error, Result};
 use crate::lower::{EffectiveSampling, PreparedTextRequest, resolve_max_tokens};
 use crate::output::{TextDecodeOptions, decoded_text_event_stream};
 use crate::request::{SamplingParams, TextRequest};
-use crate::{TextLlm, TextOutputStream};
+use crate::{TextLlm, TextOutputStream, apply_temperature_floor};
 
 /// Parameters that only beam search reads; the rest come from the request.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -614,11 +614,12 @@ impl TextLlm {
         &self,
         PreparedBeamSearch {
             text_request,
-            step_template,
+            mut step_template,
             sampling,
             mut search,
         }: PreparedBeamSearch,
     ) -> Result<Vec<impl TextOutputStream + use<>>> {
+        apply_temperature_floor(&mut step_template, NonZeroU32::MIN);
         let prompt_token_ids: Arc<[u32]> = step_template.prompt_token_ids.as_slice().into();
         let registered = self.beam_searches.register(step_template.request_id.clone());
         for _ in 0..sampling.max_tokens {

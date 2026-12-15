@@ -18394,6 +18394,28 @@ async fn chat_completions_stream_n_indexes_chunks_and_sends_one_usage_chunk() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
+async fn completions_single_sample_preserves_the_greedy_threshold() {
+    for (temperature, expected) in [(0.000001, 0.000001), (0.00001, 0.01)] {
+        let (mut app, engine_task, requests) =
+            test_app_with_parallel_samples(vec![default_stream_output_specs()]).await;
+        let (status, json) = post_json(
+            &mut app,
+            "/v1/completions",
+            json!({"prompt": "hello", "temperature": temperature}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        engine_task.await.expect("mock engine task");
+        let requests = requests.await.expect("engine requests");
+        assert_eq!(
+            requests[0].sampling_params.as_ref().unwrap().temperature,
+            expected
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
 async fn completions_n_returns_one_choice_per_sample() {
     let (mut app, engine_task, requests) =
         test_app_with_parallel_samples(two_sample_outputs()).await;
@@ -19634,6 +19656,41 @@ mod beam_search {
         expect_test::expect![[r#"["ok bz","ok b"]"#]].assert_eq(&json!(contents).to_string());
         assert!(body["prompt_logprobs"].is_null(), "{body}");
         engine_task.abort_and_join().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn beam_search_steps_use_the_single_sample_temperature_floor() {
+        for (temperature, expected) in [
+            (Some(0.0), 0.0),
+            (Some(0.000001), 0.000001),
+            (Some(0.00001), 0.01),
+            (None, 0.01),
+            (Some(0.01), 0.01),
+            (Some(0.5), 0.5),
+        ] {
+            let mut backend = FakeChatBackend::new();
+            backend.sampling_hints.default_temperature = Some(0.00001);
+            let (mut app, engine_task, mut events) =
+                beam_test_app_with_backend(backend, None, two_step_script, |llm| llm).await;
+            let (status, body) = post_json(
+                &mut app,
+                "/v1/completions",
+                json!({"prompt": "hi", "max_tokens": 2, "n": 2, "use_beam_search": true,
+                    "temperature": temperature}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            engine_task.abort_and_join().await;
+
+            let mut temperatures = Vec::new();
+            while let Ok(event) = events.try_recv() {
+                if let EngineEvent::Add(request) = event {
+                    temperatures.push(request.sampling_params.unwrap().temperature);
+                }
+            }
+            assert_eq!(temperatures, [expected; 3], "temperature={temperature:?}");
+        }
     }
 
     /// Steps ask for the requested logprobs when more than the `2 * n` that rank
