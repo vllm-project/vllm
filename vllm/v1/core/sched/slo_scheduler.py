@@ -16,11 +16,7 @@ import vllm.envs as envs
 from vllm.logger import init_logger
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.output import SchedulerOutput
-from vllm.v1.core.sched.step_cost_model import (
-    StepCostModel,
-    best_prefill_rate,
-    median,
-)
+from vllm.v1.core.sched.step_cost_model import StepCostModel, median
 from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
 
@@ -36,6 +32,13 @@ MIN_GAIN = 0.005
 MAX_GAIN = 0.05
 MIN_WINDOW_MISSES = 20
 MAX_LOG_SCALE = math.log(4.0)
+
+# Prefill sizing: a chunk goes only once the step's fixed cost is at most
+# PREFILL_FIXED_SHARE of it; it may overdraw the credit by BORROW_STEPS step
+# budgets and add at most MAX_STALL_STEPS step budgets to its step.
+PREFILL_FIXED_SHARE = 1 / 3
+BORROW_STEPS = 2.0
+MAX_STALL_STEPS = 16.0
 
 
 @dataclass
@@ -79,6 +82,31 @@ def decode_fit(decode_ms: Callable[[int], float], step_ms: float, max_reqs: int)
     return max(
         (n for n in range(2, max_reqs + 1) if decode_ms(n) <= step_ms), default=1
     )
+
+
+def largest_within(cost: Callable[[int], float], full: int, ms: float) -> int:
+    """Largest prefix of `full` tokens whose cost fits `ms`, 0 if none. The cost
+    rises with tokens."""
+    if cost(full) <= ms:
+        return full
+    lo, hi = 0, full
+    while hi - lo > 1:
+        mid = (lo + hi) // 2
+        lo, hi = (mid, hi) if cost(mid) <= ms else (lo, mid)
+    return lo
+
+
+def efficient_chunk(cost: Callable[[int], float], full: int) -> int:
+    """Fewest of `full` tokens whose cost is at least the step's fixed cost (that
+    of one token) over PREFILL_FIXED_SHARE; `full` if even it costs less."""
+    target = cost(1) / PREFILL_FIXED_SHARE
+    if cost(full) <= target:
+        return full
+    lo, hi = 1, full
+    while hi - lo > 1:
+        mid = (lo + hi) // 2
+        lo, hi = (lo, mid) if cost(mid) >= target else (mid, hi)
+    return hi
 
 
 def tail_step(over: bool, tail: float, gain: float) -> float:
@@ -420,9 +448,10 @@ class SLOScheduler(AsyncScheduler):
         )
 
     def _scan_overdue(self) -> bool:
-        """True if a request awaiting its first token has projected TTFT >= theta,
-        which forces prefill. One with projected TTFT >= ttft_s cannot meet it
-        and counts as a TTFT miss at once, a single time."""
+        """True if a request awaiting its first token has projected TTFT in
+        [theta, ttft_s), which forces prefill. One with projected TTFT >= ttft_s
+        cannot meet it whatever prefill does now: it counts as a TTFT miss at
+        once, a single time, and does not force prefill."""
         ttft_s = self.slo.ttft_s
         if ttft_s is None:
             return False
@@ -432,8 +461,8 @@ class SLOScheduler(AsyncScheduler):
             projected = self._projected_ttft_s(request, wall)
             if projected < self.theta_s:
                 continue
-            forced = True
             if projected < ttft_s:
+                forced = True
                 continue
             account = self.accounts.get(request.request_id)
             if account is not None and not account.ttft_counted:
@@ -444,9 +473,12 @@ class SLOScheduler(AsyncScheduler):
     def _choose_prefill(
         self, num_decodes: int, pending: Sequence[int], forced: bool
     ) -> tuple[int, int, float]:
-        """(requests, tokens, reserved ms): all pending up to the token budget if
-        the credit covers it, else the most it covers, down to -credit cap when
-        forced; with no decodes, all at once and unreserved. Else (0, 0, 0)."""
+        """(requests, tokens, reserved ms): the most the credit covers, plus a
+        borrow of BORROW_STEPS step budgets (the credit cap when forced), within
+        MAX_STALL_STEPS step budgets; sent once that reaches `efficient_chunk` or
+        all pending, forced or not. A chunk ending under a quarter of that short
+        of a request's end finishes the request. With no decodes, all at once
+        and unreserved. Else (0, 0, 0)."""
         max_tokens = self.token_ceiling - num_decodes * self.decode_tokens_per_req
         ends = list(itertools.accumulate(pending))
         if not ends or ends[-1] <= 0 or max_tokens <= 0:
@@ -461,40 +493,18 @@ class SLOScheduler(AsyncScheduler):
 
         if num_decodes == 0:
             return requests(full), full, 0.0
-        spend = self.credit_ms + (self._credit_cap(num_decodes) if forced else 0.0)
-        tokens = full
-        if cost(full) > spend:
-            # Largest affordable prefix: the cost rises with tokens and requests.
-            lo, hi = 0, full
-            while hi - lo > 1:
-                mid = (lo + hi) // 2
-                lo, hi = (mid, hi) if cost(mid) <= spend else (lo, mid)
-            tokens = lo
-            if not forced and tokens < self._worth_saving_for(
-                num_decodes, full, ends, cost
-            ):
-                tokens = 0
-        if tokens <= 0:
+        budget = self.step_budget_ms
+        borrow = self._credit_cap(num_decodes) if forced else BORROW_STEPS * budget
+        floor = efficient_chunk(cost, full)
+        stall = max(MAX_STALL_STEPS * budget, cost(floor))
+        spend = min(self.credit_ms + borrow, stall)
+        tokens = largest_within(cost, full, spend)
+        if tokens < floor:
             return 0, 0, 0.0
+        end = min(ends[requests(tokens) - 1], full)
+        if end - tokens < floor / 4 and cost(end) <= stall:
+            tokens = end
         return requests(tokens), tokens, cost(tokens)
-
-    def _worth_saving_for(
-        self,
-        num_decodes: int,
-        full: int,
-        ends: Sequence[int],
-        cost: Callable[[int], float],
-    ) -> int:
-        """Prefill tokens with the best `best_prefill_rate` when the credit saves
-        for them from the step's headroom: profiled sizes, the graph fit, request
-        ends and `full`. A smaller prefill pays the step's fixed cost too often."""
-        sizes = {*self.cost_model.chunk_candidates(num_decodes, full), full}
-        sizes.update(e for e in ends if e < full)
-        decode_ms = self._decode_ms(num_decodes, self.decode_context)
-        _, best, _ = best_prefill_rate(
-            decode_ms, self.step_budget_ms, cost, sorted(sizes)
-        )
-        return best or full
 
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
         now = time.monotonic()
