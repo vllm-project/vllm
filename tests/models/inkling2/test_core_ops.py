@@ -789,6 +789,10 @@ def test_inkling2_projection_lora_matches_slice_reference(
         for slot in range(2):
             a = [values(8, 128) for _ in sizes[:6]]
             b = [values(size, 8) for size in sizes[:6]]
+            if slot == 1:
+                # K alone must stay in slice 4 despite the trailing padding.
+                a = [None, None, None, None, a[4], None]
+                b = [None, None, None, None, b[4], None]
             layer.set_lora(slot, a, b)
             adapters.append((a, b))
         xq = values(tokens, 128)
@@ -804,13 +808,15 @@ def test_inkling2_projection_lora_matches_slice_reference(
                 for row, adapter_id in enumerate(ids):
                     if adapter_id:
                         a, b = adapters[adapter_id - 1]
+                        if a[i] is None:
+                            continue
                         delta = x[row].float() @ a[i].float().T @ b[i].float().T
                         y[row] += delta.bfloat16()
                 outputs.append(y)
                 start += size
             return outputs
 
-        actual = layer(xq, xk, xv)
+        actual = layer(input_=xq, x_k=xk, x_v=xv)
         for got, expected in zip(actual, reference()):
             torch.testing.assert_close(got, expected, atol=0, rtol=0)
         graph = torch.cuda.CUDAGraph()
@@ -823,11 +829,39 @@ def test_inkling2_projection_lora_matches_slice_reference(
         layer.reset_lora(0)
         layer.reset_lora(1)
         actual = layer(xq, xk, xv)
-        start = 0
-        for got, size, x in zip(actual, sizes[:6], [xq] * 4 + [xk, xv]):
-            expected = torch.nn.functional.linear(x, base.weight[start : start + size])
+        for got, expected in zip(actual, base(input_=xq, x_k=xk, x_v=xv)):
             torch.testing.assert_close(got, expected, atol=0, rtol=0)
-            start += size
+
+
+def test_inkling2_wo_ud_lora_writes_output_buffer(dist_init):
+    from vllm.config.lora import LoRAConfig
+    from vllm.lora.layers import LoRAMapping
+    from vllm.lora.punica_wrapper import get_punica_wrapper
+    from vllm.lora.utils import from_layer
+    from vllm.model_executor.layers.linear import RowParallelLinear
+    from vllm.models.inkling2.nvidia.attention import _project_output
+
+    dtype = torch.bfloat16
+    config = LoRAConfig(max_lora_rank=8, lora_dtype=dtype)
+    with torch.device("cuda"), torch.inference_mode():
+        base = RowParallelLinear(
+            128, 128, bias=False, reduce_results=False, params_dtype=dtype
+        )
+        base.weight.fill_(1 / 128)
+        layer = from_layer(base, 1, config, [])
+        punica = get_punica_wrapper(33, 2, "cuda", lora_config=config)
+        layer.set_mapping(punica)
+        mapping = LoRAMapping([1] + [0] * 32, [1, 0], is_prefill=True)
+        punica.update_metadata(mapping, [1], 2, 128)
+        a = torch.full((8, 128), 1 / 128, dtype=dtype)
+        b = torch.ones(128, 8, dtype=dtype)
+        layer.set_lora(0, a, b)
+        x = torch.ones(33, 128, dtype=dtype)
+        out = torch.empty_like(x)
+        _project_output(layer, x, out)
+        expected = F.linear(x, base.weight)
+        expected[:1] += F.linear(F.linear(x[:1], a), b)
+        torch.testing.assert_close(out, expected, atol=0, rtol=0)
 
 
 @pytest.mark.skipif(

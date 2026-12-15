@@ -70,10 +70,11 @@ class Inkling2QKVR(MergedColumnParallelLinear):
 
     def forward(
         self,
-        x_q: torch.Tensor,
+        input_: torch.Tensor,
         x_k: torch.Tensor | None = None,
         x_v: torch.Tensor | None = None,
     ) -> list[torch.Tensor]:
+        x_q = input_
         x_k = x_q if x_k is None else x_k
         x_v = x_q if x_v is None else x_v
         split_sizes = [size // self.tp_size for size in self.output_sizes]
@@ -93,6 +94,20 @@ class Inkling2QKVR(MergedColumnParallelLinear):
         k = linear(x_k, self.weight[q_side:k_end])
         v = linear(x_v, self.weight[k_end : k_end + split_sizes[5]])
         return [*projected.split(q_splits, dim=-1)[:4], k, v]
+
+
+def _project_output(
+    wo_ud: RowParallelLinear | BaseLinearLayerWithLoRA,
+    x: torch.Tensor,
+    out: torch.Tensor | None,
+) -> torch.Tensor:
+    out = linear(x, wo_ud.weight, out)
+    if isinstance(wo_ud, BaseLinearLayerWithLoRA):
+        if wo_ud.lora_config.fully_sharded_loras:
+            raise NotImplementedError("Inkling2 does not support fully sharded LoRA")
+        delta = wo_ud._apply_lora_to_output(x, torch.zeros_like(out))
+        out.add_(delta)
+    return out
 
 
 @dataclass
@@ -405,15 +420,7 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
             output,
             pass_idx,
         )
-        out = linear(output, self.wo_ud.weight, out)
-        if isinstance(self.wo_ud, BaseLinearLayerWithLoRA):
-            if self.wo_ud.lora_config.fully_sharded_loras:
-                raise NotImplementedError(
-                    "Inkling2 does not support fully sharded LoRA"
-                )
-            delta = self.wo_ud._apply_lora_to_output(output, torch.zeros_like(out))
-            out.add_(delta)
-        return out
+        return _project_output(self.wo_ud, output, out)
 
     @eager_break_during_capture
     def _attention(

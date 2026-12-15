@@ -294,7 +294,8 @@ class Glm5NextIndexerWkWeightsWithLoRA(MergedColumnParallelLinearWithLoRA):
 class Inkling2QKVRWithLoRA(MergedColumnParallelLinearVariableSliceWithLoRA):
     """Apply packed adapters to the Q/R/gate/sink, K and V input streams."""
 
-    def forward(self, x_q, x_k=None, x_v=None):
+    def forward(self, input_, x_k=None, x_v=None):
+        x_q = input_
         x_k = x_q if x_k is None else x_k
         x_v = x_q if x_v is None else x_v
         outputs = self.base_layer(x_q, x_k, x_v)
