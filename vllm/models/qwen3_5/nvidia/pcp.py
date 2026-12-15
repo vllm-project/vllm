@@ -1,13 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Eager context parallel layers for dense, text-only Qwen3.5."""
+"""Eager context parallel layers for text-only Qwen3.5 Dense and MoE."""
 
+from dataclasses import replace
 from typing import Any, cast
 
 import torch
 from torch import nn
 
-from vllm.config import CUDAGraphMode
+from vllm.config import CUDAGraphMode, VllmConfig
 from vllm.distributed import get_pcp_group, pcp_as_tp
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
@@ -20,17 +21,68 @@ from vllm.model_executor.layers.mamba.mamba_mixer2 import (
 from vllm.v1.attention.backends.flash_attn import (
     FlashAttentionBackend,
     FlashAttentionImpl,
-    FlashAttentionMetadata,
 )
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionBackend
+from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec
 from vllm.v1.worker.gpu.input_batch import InputBatch
 from vllm.v1.worker.gpu.model_states.interface import ModelSpecificAttnMetadata
 from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
-from vllm.v1.worker.gpu.pcp_manager import PCPRecurrentBatch
+from vllm.v1.worker.gpu.pcp_manager import PCPManager, PCPRecurrentBatch
 from vllm.v1.worker.utils import AttentionGroup
 
 _RECURRENT_BATCH_KEY = "pcp_recurrent_batch"
+
+
+class Qwen35PCPManager(PCPManager):
+    @staticmethod
+    def validate_config(vllm_config: VllmConfig, supports_mm_inputs: bool) -> None:
+        model = vllm_config.model_config
+        parallel = vllm_config.parallel_config
+        if vllm_config.lora_config is not None:
+            raise NotImplementedError("MRV2 PCP does not support LoRA yet.")
+        if (
+            supports_mm_inputs
+            or model.enable_prompt_embeds
+            or not model.enforce_eager
+            or model.quantization is not None
+            or parallel.tensor_parallel_size != 1
+            or parallel.decode_context_parallel_size != 1
+            or vllm_config.speculative_config is not None
+            or vllm_config.kv_transfer_config is not None
+            or vllm_config.attention_config.backend
+            not in (None, AttentionBackendEnum.FLASH_ATTN)
+        ):
+            raise NotImplementedError(
+                "Qwen3.5 hybrid PCP requires text-only NVIDIA eager execution "
+                "with FlashAttention, unquantized weights, TP=DCP=1, "
+                "and no speculative decoding, prompt embeds, or KV transfer."
+            )
+
+    def prepare_attn(
+        self, input_batch: InputBatch
+    ) -> tuple[tuple[torch.Tensor, ...], torch.Tensor]:
+        local = super().prepare_attn(input_batch)
+        batch = self.global_batch
+        assert input_batch.pcp is not None
+        assert self._block_tables is not None
+        assert self._global_batch_slot_mappings is not None
+        assert (
+            self._hidden_restore_idx is not None and self._local_gather_idx is not None
+        )
+        input_batch.pcp = replace(
+            input_batch.pcp,
+            recurrent_batch=PCPRecurrentBatch(
+                batch=batch,
+                restore_indices=self._hidden_restore_idx,
+                local_indices=self._local_gather_idx,
+                block_tables=self._block_tables.gather_block_tables(
+                    batch.idx_mapping, batch.num_reqs_after_padding
+                ),
+                slot_mappings=self._global_batch_slot_mappings[:, : batch.num_tokens],
+            ),
+        )
+        return local
 
 
 class Qwen35PCPFlashAttentionImpl(FlashAttentionImpl):
@@ -49,33 +101,6 @@ class Qwen35PCPFlashAttentionImpl(FlashAttentionImpl):
         key = group.all_gather(key.contiguous(), dim=0)
         value = group.all_gather(value.contiguous(), dim=0)
         super().do_kv_cache_update(layer, key, value, kv_cache, slot_mapping)
-
-    def forward(
-        self,
-        layer: nn.Module,
-        query: torch.Tensor,
-        key: torch.Tensor,
-        value: torch.Tensor,
-        kv_cache: torch.Tensor,
-        attn_metadata: FlashAttentionMetadata,
-        output: torch.Tensor,
-        output_scale: torch.Tensor | None = None,
-        output_block_scale: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        # An idle rank still publishes KV before reaching this local forward.
-        if attn_metadata is not None and attn_metadata.num_actual_tokens == 0:
-            return output.zero_()
-        return super().forward(
-            layer,
-            query,
-            key,
-            value,
-            kv_cache,
-            attn_metadata,
-            output,
-            output_scale,
-            output_block_scale,
-        )
 
 
 class Qwen35PCPFlashAttentionBackend(FlashAttentionBackend):
@@ -174,6 +199,10 @@ class Qwen35PCPModelState(MambaHybridModelState):
         )
         if recurrent is None:
             return metadata
+        if input_batch.num_tokens == 0:
+            # An idle rank still updates KV. FlashAttention returns zeros
+            # without launching the attention kernel when metadata is None.
+            metadata = dict.fromkeys(metadata)
 
         recurrent_groups = [
             [g for g in groups if isinstance(g.kv_cache_spec, MambaSpec)]
