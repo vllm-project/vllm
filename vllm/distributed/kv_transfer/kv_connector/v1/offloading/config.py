@@ -29,6 +29,7 @@ from vllm.v1.kv_offload.config import (
     OffloadingModelConfig,
     OffloadingParallelConfig,
 )
+from vllm.v1.kv_offload.factory import OffloadingSpecFactory
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -44,6 +45,27 @@ def is_hisparse_offloaded_group(group: "KVCacheGroup") -> bool:
     return group.role is KVCacheGroupRole.HISPARSE_INDEXER or (
         group.enable_kv_transfer and group.prefix_cacheable and not group.host_resident
     )
+
+
+_CONNECTOR_EXTRA_CONFIG_KEYS = frozenset(
+    {"block_size", "blocks_per_chunk", "canonical_layout", "sync_load_budget_bytes"}
+)
+
+
+def validate_extra_config(config: OffloadingConfig) -> None:
+    """Reject unknown top-level keys before constructing the selected spec."""
+    spec_cls = OffloadingSpecFactory.get_spec_cls(config.extra_config)
+    allowed_keys = (
+        OffloadingSpecFactory.extra_config_keys
+        | _CONNECTOR_EXTRA_CONFIG_KEYS
+        | spec_cls.get_extra_config_keys(config.extra_config)
+    )
+    unexpected_keys = config.extra_config.keys() - allowed_keys
+    if unexpected_keys:
+        raise ValueError(
+            f"Unexpected kv_connector_extra_config keys for "
+            f"{spec_cls.__name__}: {', '.join(sorted(unexpected_keys))}"
+        )
 
 
 def get_offloading_group_ids(kv_cache_config: "KVCacheConfig") -> tuple[int, ...]:
