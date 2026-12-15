@@ -20,7 +20,7 @@ from vllm.config.utils import hash_config_cached
 from vllm.distributed import (
     cleanup_dist_env_and_memory,
     init_distributed_environment,
-    initialize_model_parallel,
+    parallel_state,
 )
 from vllm.distributed.eplb import async_worker
 from vllm.distributed.eplb.eplb_state import (
@@ -33,6 +33,7 @@ from vllm.distributed.eplb.policy_process import (
     EplbPolicyProcess,
     EplbPolicyProcessError,
 )
+from vllm.distributed.parallel_state import GroupCoordinator
 from vllm.platforms import current_platform
 from vllm.utils.network_utils import get_open_port
 from vllm.v1.fault_tolerance.utils import FaultToleranceRequest
@@ -431,11 +432,19 @@ def _overrun_warning_worker(rank: int, world_size: int, port: int):
         set_current_vllm_config(vllm_config),
         pytest.MonkeyPatch.context() as monkeypatch,
     ):
-        # Both ranks share one device.
         init_distributed_environment(
             world_size, rank, f"tcp://127.0.0.1:{port}", 0, backend="gloo"
         )
-        initialize_model_parallel(world_size, backend="gloo")
+        # Both ranks share one device, which NCCL rejects.
+        for name in ("_EP", "_EPLB"):
+            group = GroupCoordinator(
+                group_ranks=[list(range(world_size))],
+                local_rank=0,
+                torch_distributed_backend="gloo",
+                use_device_communicator=False,
+                group_name=f"overrun{name}",
+            )
+            monkeypatch.setattr(parallel_state, name, group)
         device = torch.device(current_platform.device_type, 0)
         run = make_async_eplb_state(monkeypatch, device)
         state = run.state
