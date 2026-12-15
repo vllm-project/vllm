@@ -33,7 +33,7 @@ from vllm.v1.kv_offload.tiering.p2p.session.protocol import (
 )
 
 if TYPE_CHECKING:
-    from vllm.v1.kv_offload.tiering.base import JobId, ParentManager
+    from vllm.v1.kv_offload.tiering.base import JobId, ParentManager, TransferJob
     from vllm.v1.kv_offload.tiering.p2p.data import DataTransport
 
 logger = init_logger(__name__)
@@ -72,9 +72,10 @@ class _MatchResult(NamedTuple):
     remote_idxs: list[int]
     # The set of store job IDs that contributed blocks
     job_ids: set[int]
+    keys: list[OffloadKey]
 
 
-@dataclass
+@dataclass(slots=True)
 class _OutboundRequestState:
     """Server-role state for a single fetch round of a peer request.
 
@@ -120,17 +121,20 @@ class _OutboundRequestState:
         self.pending_job_ids.add(job_id)
         local_idxs: list[int] = []
         remote_idxs: list[int] = []
+        matched_keys: list[OffloadKey] = []
         for key, local_idx in zip(keys, block_ids):
             remote_idx = self.demanded.pop(key, None)
             if remote_idx is not None:
                 local_idxs.append(local_idx)
                 remote_idxs.append(remote_idx)
+                matched_keys.append(key)
             else:
                 self.available[key] = (job_id, local_idx)
         return _MatchResult(
             local_idxs=local_idxs,
             remote_idxs=remote_idxs,
             job_ids={job_id} if local_idxs else set(),
+            keys=matched_keys,
         )
 
     def add_fetch_demand(
@@ -145,6 +149,7 @@ class _OutboundRequestState:
         local_idxs: list[int] = []
         remote_idxs: list[int] = []
         job_ids: set[int] = set()
+        matched_keys: list[OffloadKey] = []
         for key, remote_idx in zip(keys, block_indexes):
             stored_entry = self.available.pop(key, None)
             if stored_entry is not None:
@@ -152,16 +157,18 @@ class _OutboundRequestState:
                 local_idxs.append(local_idx)
                 remote_idxs.append(remote_idx)
                 job_ids.add(stored_job_id)
+                matched_keys.append(key)
             else:
                 self.demanded[key] = remote_idx
         return _MatchResult(
             local_idxs=local_idxs,
             remote_idxs=remote_idxs,
             job_ids=job_ids,
+            keys=matched_keys,
         )
 
 
-@dataclass
+@dataclass(slots=True)
 class _InflightXfer:
     """Metadata for a single inflight RDMA transfer, keyed by transfer_id."""
 
@@ -177,7 +184,7 @@ class _InflightXfer:
     submitted_at: float = field(default_factory=lambda: time.monotonic())
 
 
-@dataclass
+@dataclass(slots=True)
 class _ActiveLookup:
     """In-flight state for one inbound LookupMsg.
 
@@ -203,6 +210,9 @@ class _ActiveLookup:
     # Keys still awaiting resolution (HIT_PENDING / RETRY from
     # ``parent.lookup``); re-polled by ``_resolve_pending_lookups``.
     pending: set[OffloadKey] = field(default_factory=set)
+    # HIT_PENDING keys already claimed. A key is claimed again only once it
+    # is no longer landing (say its promotion's transfer failed).
+    claimed_pending: set[OffloadKey] = field(default_factory=set)
     # Absolute deadline (``time.monotonic``). Once reached, remaining
     # ``pending`` keys are force-resolved to MISS so the consumer
     # can fall back instead of waiting on a stuck producer.
@@ -222,7 +232,7 @@ class _PendingLookup(NamedTuple):
     round_seq: int = 0
 
 
-@dataclass
+@dataclass(slots=True)
 class _ServerRequestState:
     """Per-kv_request_id server-side state.
 
@@ -288,6 +298,8 @@ class ServerRole:
         # finish popped their parked lookup). Drained via
         # ``parent.on_request_finished`` in ``serve_external_requests``.
         self._finished_lookup_ctxs: list[ReqContext] = []
+        # Keys a peer demanded and when, until report_demand().
+        self._demands: list[tuple[list[OffloadKey], float]] = []
         self._lookup_id_counter: int = 0
         # Parked aborts awaiting drain, keyed by (kv_request_id, round)
         # with the abort start time.
@@ -357,6 +369,8 @@ class ServerRole:
         if from_lookup:
             rnd.lookup_supplied = True
         result = rnd.add_stored_blocks(keys, block_ids, job_id)
+        if result.keys:
+            self._demands.append((result.keys, time.monotonic()))
         if result.local_idxs and rnd.demand_received:
             self._submit_transfer(kv_request_id, result, rnd, round_seq)
 
@@ -394,6 +408,8 @@ class ServerRole:
         if req is None:
             req = st.outbound[round_seq] = _OutboundRequestState()
         result = req.add_fetch_demand(keys, block_indexes)
+        if result.keys:
+            self._demands.append((result.keys, time.monotonic()))
         if not keys:
             # Terminal empty fetch: close the lookup phase and drain
             # every round with no TransferDoneMsg (nothing waits on it).
@@ -512,32 +528,40 @@ class ServerRole:
                 parent.on_request_finished(ctx)
             self._finished_lookup_ctxs = []
 
+    def report_demand(self, parent: ParentManager) -> None:
+        for keys, at in self._demands:
+            parent.on_demand(keys, at)
+        self._demands.clear()
+
     def _poll_lookup_keys(
         self,
         lookup: _ActiveLookup,
         keys: Iterable[OffloadKey],
         parent: ParentManager,
     ) -> list[OffloadKey]:
-        """Poll `keys` against the tiering manager and pin any HITs.
+        """Poll `keys` against the tiering manager and claim what is present.
 
         For each key not already definitively resolved, query
         `parent.lookup` and record the outcome on `lookup`: HIT / MISS
         land in `resolved` and clear `pending`; HIT_PENDING / RETRY park
-        in `pending` for a later serve. Newly-HIT keys are pinned in one
-        batch via `_pin_and_register_hits` and also returned (for
-        caller logging).
+        in `pending` for a later serve. HIT keys, and HIT_PENDING keys not
+        claimed yet or no longer landing (`parent.is_landing`), are claimed in
+        one `parent.claim_hits` call:
+        lookup never promotes, so the claim is what promotes a key held only
+        by a secondary tier. Keys the claim pins are registered via
+        `_register_claim`, answered HIT, and returned (for caller logging).
 
         Shared by the first-sighting pass (`_process_inbound_lookup`)
         and the re-poll pass (`_resolve_pending_lookups`); callers pass
         a de-duplicated `keys` collection.
         """
-        new_hits: list[OffloadKey] = []
+        claimable: list[OffloadKey] = []
         for h in keys:
             if h in lookup.resolved:
                 continue
             result = parent.lookup(h, lookup.ctx)
             if result is LookupResult.HIT:
-                new_hits.append(h)
+                claimable.append(h)
                 lookup.resolved[h] = True
                 lookup.pending.discard(h)
             elif result is LookupResult.MISS:
@@ -545,9 +569,31 @@ class ServerRole:
                 lookup.pending.discard(h)
             else:
                 lookup.pending.add(h)
-        if new_hits:
-            self._pin_and_register_hits(lookup, new_hits, parent)
-        return new_hits
+                if result is LookupResult.HIT_PENDING and (
+                    h not in lookup.claimed_pending
+                    or not parent.is_landing(h, lookup.ctx)
+                ):
+                    claimable.append(h)
+        if not claimable:
+            return []
+        claim = parent.claim_hits(claimable, lookup.ctx)
+        lookup.claimed_pending.update(claimable)
+        if claim.job is not None:
+            self._register_claim(lookup, claim.job)
+            # A key pinned now is served, even if it was pending at lookup.
+            for h in claim.job.keys:
+                lookup.resolved[h] = True
+                lookup.pending.discard(h)
+        # A HIT evicted before the claim could pin it is pending again.
+        for h in claim.pending_keys:
+            lookup.resolved.pop(h, None)
+            lookup.pending.add(h)
+        # A key no tier holds, or that the primary cannot take now, is not
+        # served.
+        for h in (*claim.missing_keys, *claim.rejected_keys):
+            lookup.resolved[h] = False
+            lookup.pending.discard(h)
+        return [h for h in claimable if lookup.resolved.get(h)]
 
     def _process_inbound_lookup(
         self,
@@ -559,12 +605,10 @@ class ServerRole:
     ) -> None:
         """Resolve one enqueued LookupMsg against `parent`.
 
-        For each key, query the tiering manager via `parent.lookup`
-        and pin any HITs immediately via `parent.create_store_job`
-        (plumbed into the existing `add_stored_blocks` matching path so
-        the eventual FetchMsg finds them). HIT_PENDING / RETRY keys park
-        in `_ActiveLookup` for re-polling by
-        `_resolve_pending_lookups`.
+        For each key, `parent.lookup`, then one `parent.claim_hits`
+        over the HIT and HIT_PENDING keys: it pins the readable ones into
+        `add_stored_blocks` and promotes a key held only by a secondary
+        tier. Pending keys park in `_ActiveLookup` for re-polling.
 
         The outbound `LookupRespMsg` is deferred until every key has
         settled to HIT or MISS (or the batch-level `deadline` fires,
@@ -610,29 +654,25 @@ class ServerRole:
             # response now and close the synthetic request.
             self._finalize_lookup(lookup, parent)
 
-    def _pin_and_register_hits(
+    def _register_claim(
         self,
         lookup: _ActiveLookup,
-        keys: list[OffloadKey],
-        parent: ParentManager,
+        job: TransferJob,
     ) -> None:
-        """Pin primary slots for HIT keys and park them as the lookup's
-        round supply via `add_stored_blocks`.
+        """Park the claimed primary slots as the lookup's round supply.
 
-        Caller has already confirmed every key is HIT, so the JobMetadata
-        returned by `parent.create_store_job` carries parallel
-        `keys`/`block_ids` of length `len(keys)`. Nothing can evict
-        between that confirmation and the pin because the whole
+        `job.keys` are the keys the claim pinned (the readable ones); any
+        key the claim reported pending stays parked in the lookup. Nothing
+        can evict between the claim and the registration because the whole
         `serve_external_requests` call runs inside one hold of the tiering
         manager's lock -- which is why that call must never release it
         partway through.
         """
-        meta = parent.create_store_job(keys, lookup.ctx)
         self.add_stored_blocks(
             lookup.kv_request_id,
-            list(meta.keys),
-            meta.chunk_ids.tolist(),
-            meta.job_id,
+            list(job.keys),
+            job.chunk_ids.tolist(),
+            job.job_id,
             round_seq=lookup.round_seq,
             from_lookup=True,
         )
@@ -646,10 +686,11 @@ class ServerRole:
         re-calls `parent.lookup` per still-pending key, moving HIT/MISS
         results into `resolved`. If `deadline` has passed, remaining
         `pending` keys are force-resolved to MISS so the consumer
-        can fall back instead of waiting on a stuck producer. Newly-HIT
-        keys are pinned via `parent.create_store_job` in one call per
-        affected lookup. Lookups whose `pending` empties out get their
-        aggregated LookupRespMsg sent by `_finalize_lookup`.
+        can fall back instead of waiting on a stuck producer. Present
+        keys are claimed via `parent.claim_hits` in one call per
+        affected lookup (see `_poll_lookup_keys`). Lookups whose
+        `pending` empties out get their aggregated LookupRespMsg sent by
+        `_finalize_lookup`.
         """
         st = self._requests.get(kv_request_id)
         if st is None or not st.lookups:
@@ -706,7 +747,7 @@ class ServerRole:
 
         Pops every parked `_ActiveLookup` for this id (so
         `_resolve_pending_lookups` cannot promote a HIT_PENDING /
-        RETRY key into a fresh `parent.create_store_job` after this
+        RETRY key into a fresh `parent.claim_hits` after this
         point) and queues each `lookup.ctx` for
         `parent.on_request_finished` (fired by the next
         `serve_external_requests`, since no parent handle is available
