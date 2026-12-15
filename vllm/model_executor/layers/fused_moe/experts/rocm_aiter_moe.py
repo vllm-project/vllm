@@ -1013,8 +1013,6 @@ class AiterMxfp4Experts(AiterExperts):
         ]
         if (weight_key, activation_key) not in SUPPORTED_W_A:
             return False
-        # gfx942 has only the SiTUv2 a16w4 / a8w4 kernels, which
-        # is_supported_config checks.
         cdna = get_cdna_version()
         return cdna == 4 or (cdna == 3 and activation_key is None)
 
