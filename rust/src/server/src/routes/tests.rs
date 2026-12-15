@@ -18341,7 +18341,7 @@ async fn chat_completions_stream_n_indexes_chunks_and_sends_one_usage_chunk() {
             "model": "Qwen/Qwen1.5-0.5B-Chat",
             "messages": [{"role": "user", "content": "hello"}],
             "n": 2,
-            // Not greedy: Python raises it to 0.01.
+            // Parallel samples use the 0.01 floor before the request is split.
             "temperature": 0.000001,
             "stream": true,
             "stream_options": {"include_usage": true}
@@ -18356,11 +18356,11 @@ async fn chat_completions_stream_n_indexes_chunks_and_sends_one_usage_chunk() {
 
     // Unseeded samples keep the unset seed.
     let requests = requests.await.expect("engine requests");
-    assert!(
-        requests
-            .iter()
-            .all(|request| request.sampling_params.as_ref().unwrap().seed.is_none())
-    );
+    for request in requests {
+        let params = request.sampling_params.unwrap();
+        assert!(params.seed.is_none());
+        assert_eq!(params.temperature, 0.01);
+    }
 
     for (index, content, finish_reason) in [(0, "hi", "stop"), (1, "yo", "length")] {
         let choice_chunks = payloads
@@ -18404,7 +18404,7 @@ async fn completions_n_returns_one_choice_per_sample() {
             "model": "Qwen/Qwen1.5-0.5B-Chat",
             "prompt": "hello",
             "n": 2,
-            // Not greedy: Python raises it to 0.01.
+            // Parallel samples use the 0.01 floor before the request is split.
             "temperature": 0.000001,
             "seed": -1
         }),
@@ -18416,11 +18416,14 @@ async fn completions_n_returns_one_choice_per_sample() {
 
     // `-1` means unseeded, so no sample gets `seed + index`.
     let requests = requests.await.expect("engine requests");
-    let seeds = requests
+    let samples = requests
         .iter()
-        .map(|request| request.sampling_params.as_ref().unwrap().seed)
+        .map(|request| {
+            let params = request.sampling_params.as_ref().unwrap();
+            (params.seed, params.temperature)
+        })
         .collect::<Vec<_>>();
-    assert_eq!(seeds, [Some(-1), Some(-1)]);
+    assert_eq!(samples, [(Some(-1), 0.01), (Some(-1), 0.01)]);
 
     let choices = json["choices"].as_array().expect("choices");
     let choices = choices

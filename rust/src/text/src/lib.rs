@@ -328,15 +328,20 @@ impl TextLlm {
         &self,
         PreparedTextRequest {
             text_request,
-            generate_request,
+            mut generate_request,
         }: PreparedTextRequest,
         n: NonZeroU32,
     ) -> Result<Vec<impl TextOutputStream + use<>>> {
-        // Like Python's `SamplingParams`, checked against the resolved
-        // temperature, after model generation-config defaults. Python raises a
-        // positive temperature below 0.01 to 0.01 first, so only zero is greedy.
-        if n > NonZeroU32::MIN && generate_request.sampling_params.temperature == 0.0 {
-            return Err(Error::GreedyParallelSampling { n: n.get() });
+        if n > NonZeroU32::MIN {
+            let temperature = generate_request.sampling_params.temperature;
+            if temperature == 0.0 {
+                return Err(Error::GreedyParallelSampling { n: n.get() });
+            }
+            // Apply Python's parallel sampling floor after resolving defaults.
+            // Each child omits `n`, so Python would treat tiny values as greedy.
+            if temperature > 0.0 && temperature < 0.01 {
+                generate_request.sampling_params.temperature = 0.01;
+            }
         }
 
         let raw_streams = self.submit(generate_request, n).await?;

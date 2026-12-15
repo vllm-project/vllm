@@ -61,7 +61,7 @@ With `stream=true`, each chunk carries the masks of the tokens it emits.
 | --- | --- |
 | `--return-sampling-mask` | Engine-level opt-in (disables FlashInfer sampler) |
 | `--logprobs-mode processed_logprobs` | Returned logprobs are normalized over the nucleus, not full vocab |
-| `temperature > 0` | Greedy has no truncated distribution |
+| `temperature >= 1e-5` | Greedy has no truncated distribution; smaller values decode greedily when `n == 1` |
 | `top_k > 0` | Bounds mask size; pure top-p can produce vocab-sized masks |
 
 Speculative decoding is supported; each emitted token gets the support of the
