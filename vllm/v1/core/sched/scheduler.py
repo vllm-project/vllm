@@ -4099,15 +4099,19 @@ class Scheduler(SchedulerInterface):
     def _get_num_new_matched_tokens(
         self, request: Request, num_computed_tokens: int
     ) -> tuple[int | None, bool]:
-        """A peer offering the request's KV loads it; else the connector may."""
+        """The connector sees every lookup, as its later hooks expect; a peer
+        offering the request's KV loads it in the connector's place."""
         assert self.connector is not None
-        if self.handoff is not None:
-            matched = self.handoff.get_num_new_matched_tokens(
+        matched = self.connector.get_num_new_matched_tokens(
+            request, num_computed_tokens
+        )
+        if self.handoff is not None and matched[0] is not None:
+            from_peer = self.handoff.get_num_new_matched_tokens(
                 request, num_computed_tokens
             )
-            if matched[0]:
-                return matched
-        return self.connector.get_num_new_matched_tokens(request, num_computed_tokens)
+            if from_peer[0]:
+                return from_peer
+        return matched
 
     def _update_state_after_alloc(
         self, request: Request, num_external_tokens: int

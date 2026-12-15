@@ -222,9 +222,6 @@ class NixlBaseConnector(KVConnectorBase_V1, SupportsHMA):
         # Core loads through the handoff side.
         return 0, False
 
-    def may_load_async(self, request: "Request") -> bool:
-        return False
-
     def update_state_after_alloc(
         self, request: "Request", blocks: "KVCacheBlocks", num_external_tokens: int
     ):

@@ -255,6 +255,62 @@ def test_inflight_kv_loads_follow_may_load_async(monkeypatch):
     assert late.status == RequestStatus.WAITING
 
 
+def _nixl_and_store_config(num_defers_before_matching: int = 0):
+    """NIXL next to a store that matches nothing, after deferring its answer
+    `num_defers_before_matching` times."""
+    store = {
+        "kv_connector": "MockKVConnector",
+        "kv_role": "kv_both",
+        "kv_connector_extra_config": {
+            "matched_tokens": 0,
+            "is_async": False,
+            "num_defers_before_matching": num_defers_before_matching,
+        },
+    }
+    return create_vllm_config(
+        kv_connector="MultiConnector",
+        kv_connector_extra_config={
+            "connectors": [
+                {"kv_connector": "NixlConnector", "kv_role": "kv_both"},
+                store,
+            ]
+        },
+    )
+
+
+def test_remote_prefill_waits_for_a_pending_store_lookup():
+    """A store next to the handoff looks up every request, as its later hooks
+    expect: while its lookup is pending, a remote prefill waits too."""
+    scheduler = create_scheduler(_nixl_and_store_config(num_defers_before_matching=1))
+    request = create_request(num_tokens=48, do_remote_prefill=True)
+    scheduler.add_request(request)
+
+    scheduler_output = scheduler.schedule()
+    assert request.status == RequestStatus.WAITING
+    scheduler.update_from_output(scheduler_output, EMPTY_MODEL_RUNNER_OUTPUT)
+    scheduler.schedule()
+    assert request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+
+
+def test_declined_offer_does_not_wait_for_an_async_load_slot():
+    """A remote prefill whose offer the handoff declines prefills locally; a
+    store next to the handoff does not report the peer's load as its own."""
+    vllm_config = _nixl_and_store_config()
+    vllm_config.scheduler_config.max_num_inflight_kv_loads = 1
+    scheduler = create_scheduler(vllm_config)
+    offered, declined = (
+        create_request(num_tokens=48, do_remote_prefill=True) for _ in range(2)
+    )
+    # The prefill had no blocks to send.
+    declined.kv_transfer_params["remote_block_ids"] = []
+    for request in (offered, declined):
+        scheduler.add_request(request)
+
+    assert list(scheduler.async_kv_waiting) == [offered]
+    assert list(scheduler.waiting) == [declined]
+    assert _kv_fetch_stages(scheduler)[0] == 1
+
+
 def test_basic_lifecycle():
     """Test lifecycle of a remote prefill."""
     vllm_config = create_vllm_config()
