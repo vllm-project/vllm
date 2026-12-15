@@ -109,7 +109,6 @@ class ECMooncakeWorker:
         self._buffer_device = config.buffer_device
         self._control_host = config.control_host
         self._control_port = config.control_port
-        self._pcp_size = vllm_config.parallel_config.prefill_context_parallel_size
         self._transfer = MooncakeTransfer(get_ip(), config.protocol)
         self._consumer_memory = ConsumerMemoryPool(
             config.pool_size,
@@ -120,7 +119,7 @@ class ECMooncakeWorker:
             _RESERVATION_TTL_SECONDS,
             _MAX_CANCELLED_TRANSFER_IDS,
         )
-        self._consumer_rank_resolved = False
+        self._consumer_rank_resolved = vllm_config.parallel_config.world_size == 1
         self._is_receiving_rank = True
         self._shard_rank = 0
         self._shard_count = 1
@@ -175,25 +174,18 @@ class ECMooncakeWorker:
         """Place this worker in the consumer receive topology."""
         if self._consumer_rank_resolved:
             return
-        try:
-            from vllm.distributed.parallel_state import (
-                get_pcp_group,
-                get_pp_group,
-                get_tp_group,
-            )
 
-            tp_group = get_tp_group()
-            pp_group = get_pp_group()
-            pcp_rank = get_pcp_group().rank_in_group if self._pcp_size > 1 else 0
-        except AssertionError:
-            # Groups are only absent outside a distributed run, where this
-            # worker is the whole consumer.
-            if self._pcp_size > 1:
-                raise
-        else:
-            self._is_receiving_rank = pp_group.is_first_rank
-            self._shard_rank = pcp_rank * tp_group.world_size + tp_group.rank_in_group
-            self._shard_count = self._pcp_size * tp_group.world_size
+        from vllm.distributed.parallel_state import (
+            get_pcp_group,
+            get_pp_group,
+            get_tp_group,
+        )
+
+        tp = get_tp_group()
+        pcp = get_pcp_group()
+        self._is_receiving_rank = get_pp_group().is_first_rank
+        self._shard_rank = pcp.rank_in_group * tp.world_size + tp.rank_in_group
+        self._shard_count = pcp.world_size * tp.world_size
         self._consumer_rank_resolved = True
 
     def start_services(self) -> None:
