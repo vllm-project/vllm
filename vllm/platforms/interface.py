@@ -1425,6 +1425,11 @@ class Platform:
         return False
 
     @classmethod
+    def supports_pageable_memory_access(cls, device_id: int | None = 0) -> bool:
+        """Whether pageable host memory is accessed through host page tables."""
+        return False
+
+    @classmethod
     def enable_multi_stream_overlap(
         cls,
         aux_stream_list: list[torch.cuda.Stream] | None,

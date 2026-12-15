@@ -91,7 +91,10 @@ def set_weight_attrs(
 
 @functools.cache
 def _is_integrated_gpu(device: torch.device) -> bool:
-    return device.type == "cuda" and current_platform.is_integrated_gpu(device.index)
+    return device.type == "cuda" and (
+        current_platform.is_integrated_gpu(device.index)
+        or current_platform.supports_pageable_memory_access(device.index)
+    )
 
 
 # 1-byte dtypes whose bytes are the value (raw bytes, MX scales, packed FP4)

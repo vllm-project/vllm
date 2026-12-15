@@ -42,6 +42,8 @@ else:
 
 logger = init_logger(__name__)
 
+_CUDA_DEV_ATTR_PAGEABLE_MEMORY_ACCESS_USES_HOST_PAGE_TABLES = 100
+
 _P = ParamSpec("_P")
 _R = TypeVar("_R")
 
@@ -760,6 +762,20 @@ class CudaPlatformBase(Platform):
     @cache
     def is_integrated_gpu(cls, device_id: int | None = 0) -> bool:
         return bool(torch.cuda.get_device_properties(device_id).is_integrated)
+
+    @classmethod
+    @cache
+    def supports_pageable_memory_access(cls, device_id: int | None = 0) -> bool:
+        # cudaDevAttrPageableMemoryAccessUsesHostPageTables. This attribute
+        # implies pageable-memory access and is the capability relevant here.
+        from vllm import _custom_ops as ops
+
+        return bool(
+            ops.get_device_attribute(
+                _CUDA_DEV_ATTR_PAGEABLE_MEMORY_ACCESS_USES_HOST_PAGE_TABLES,
+                -1 if device_id is None else device_id,
+            )
+        )
 
     @classmethod
     def num_compute_units(cls, device_id: int = 0) -> int:
