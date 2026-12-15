@@ -304,6 +304,8 @@ def _rdna_split_kv_table() -> dict[KVQuantMode, dict[int, dict[str, Any]]] | Non
 def get_split_kv_config(
     batch_kind: str,
     head_size: int,
+    num_heads_q: int,
+    num_heads_kv: int,
     kv_cache_dtype: torch.dtype,
     kv_quant_mode: KVQuantMode,
     sliding_window: int,
@@ -319,6 +321,9 @@ def get_split_kv_config(
             kv_quant_mode == KVQuantMode.NONE
             and kv_cache_dtype not in (torch.float16, torch.bfloat16)
         )
+        # Only GQA with up to 8 KV heads per GPU is tuned.
+        or num_heads_kv > 8
+        or num_heads_q < 2 * num_heads_kv
     ):
         return None
     entry = table.get(kv_quant_mode, {}).get(head_size)
@@ -515,6 +520,8 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
         return get_split_kv_config(
             batch_kind,
             next_power_of_2(self.headdim),
+            self.num_heads_q,
+            self.num_heads_kv,
             kv_cache_spec.dtype,
             kv_cache_spec.kv_quant_mode,
             sliding_window,
