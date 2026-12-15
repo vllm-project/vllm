@@ -35,6 +35,14 @@ def _prune_configs(configs, named_args, **kwargs):
     # hits get separate autotune keys, so each could pick a different one.
     if envs.VLLM_BATCH_INVARIANT:
         return [c for c in configs if c.num_warps == 4]
+    # With K > 64, the 2-warp BV=64 tile keeps the recurrent state in local
+    # memory (about 7.8 KB per thread in the checkpoint variant). On an A100 it
+    # did not win the autotune at K=128, and benchmarking it made the CUDA
+    # driver reserve about 1.4 GiB of device memory for the whole process.
+    # Memory profiling subtracts that from the KV cache when the autotune
+    # cache is cold.
+    if not torch.version.hip and {**named_args, **kwargs}["K"] > 64:
+        return [c for c in configs if not (c.num_warps == 2 and c.kwargs["BV"] == 64)]
     return configs
 
 
