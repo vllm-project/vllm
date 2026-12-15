@@ -1103,6 +1103,18 @@ class TestTritonTopkTopp:
         ]
         assert times[1] < 10 * times[0]
 
+    @pytest.mark.parametrize("values", [8, 9])
+    def test_exact_tie_cut_on_the_last_value(self, values: int):
+        """A top-p cut on the last of a few values 1e-16 apart (all in the cut bins):
+        the tie cut walks up to 8 of them, else it leaves the row to radix select."""
+        from vllm.v1.worker.gpu.sample.topk_topp_triton import apply_top_k_top_p_triton
+
+        vocab = 131072
+        source = (torch.arange(vocab) % values * -1e-16).repeat(2, 1)
+        p = torch.full((2,), 1 - 0.5 / values)
+        actual = apply_top_k_top_p_triton(source.clone(), None, p)
+        _assert_exact_filter(source, actual, None, p)
+
     @pytest.mark.parametrize("kind", ["grammar", "bias", "huge"])
     def test_large_k_is_cut_by_all_programs(self, kind: str):
         """Top-k above 256 with fewer finite logits than k (grammar masks) or the k-th
