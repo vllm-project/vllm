@@ -76,11 +76,20 @@ features:
 
   hisparse:
     label: "HiSparse"
-    description: "Keep the sparse-attention KV cache in host memory (128 GiB per GPU of each data-parallel replica)."
-    kv_connector: { kv_connector: HiSparseConnector, kv_role: kv_both, kv_connector_extra_config: {} }
-    replica_scaled: { kv_connector_extra_config.host_pool_gib: 128 }
-    hardware: { default: unsupported, arch:sm90: supported, arch:sm100: supported, arch:sm103: supported }
-    strategies: [single_node_tp, single_node_tep, single_node_dep, multi_node_tp, multi_node_tep, multi_node_dep]
+    description: "Keep the sparse-attention KV cache in host memory, with a host pool per data-parallel replica sized to serve the full 1,048,576-token context on each GPU."
+    args:
+      - "--max-model-len"
+      - "1048576"
+    kv_connector: { kv_connector: HiSparseConnector, kv_role: kv_both }
+    hardware: { default: unsupported, h100: supported, h200: supported, b200: supported, gb200: supported, b300: supported, gb300: supported }
+    strategies: [single_node_tp, single_node_tep, multi_node_tp, multi_node_tep]
+    hardware_overrides:
+      h100: { kv_connector: { kv_connector_extra_config: { host_pool_gib: 341 } } }
+      h200: { kv_connector: { kv_connector_extra_config: { host_pool_gib: 1529 } } }
+      b200: { kv_connector: { kv_connector_extra_config: { host_pool_gib: 1177 } } }
+      gb200: { kv_connector: { kv_connector_extra_config: { host_pool_gib: 1298 } } }
+      b300: { kv_connector: { kv_connector_extra_config: { host_pool_gib: 2266 } } }
+      gb300: { kv_connector: { kv_connector_extra_config: { host_pool_gib: 2266 } } }
 
 opt_in_features:
   - spec_decoding
