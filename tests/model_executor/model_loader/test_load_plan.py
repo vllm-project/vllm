@@ -1016,3 +1016,57 @@ def test_planning_preserves_unpatched_parameter(loader, direct, in_place):
     plan = plan_loads(model, _metadata(shapes), in_place=in_place)
     assert (plan.get_dest("layer.weight") is not None) == direct
     assert torch.equal(model.layer.weight, before)
+
+
+def _sparse_toy():
+    model = _toy_model()
+    del model.proj.quant_method  # sparse plans refuse post-load relayouts
+    model.scalar = _Layer()
+    model.scalar.weight = _param(dtype=torch.float32)
+    return model
+
+
+@pytest.mark.parametrize("chunk", [1, 3, plan_module._SCATTER_CHUNK])
+@pytest.mark.parametrize("tp_rank", [0, 1])
+def test_sparse_plan_equals_cold_start(
+    default_vllm_config, monkeypatch, tp_rank, chunk
+):
+    """Two rounds of random sparse patches (every name twice, unsorted, some
+    empty) through one in-place plan leave every tensor as a cold start on
+    the patched checkpoint."""
+    from vllm.model_executor import parameter
+    from vllm.model_executor.layers import linear
+
+    for module in (linear, parameter):
+        monkeypatch.setattr(module, "get_tensor_model_parallel_rank", lambda: tp_rank)
+        monkeypatch.setattr(module, "get_tensor_model_parallel_world_size", lambda: 2)
+    monkeypatch.setattr(plan_module, "_SCATTER_CHUNK", chunk)
+    gen = torch.Generator().manual_seed(tp_rank)
+    toy_shapes = {**_TOY_SHAPES, "scalar.weight": ((), torch.float32)}
+    for make, shapes in [
+        (_linear_model(), _LINEAR_SHAPES),
+        (_linear_model(padding_size=3), _LINEAR_SHAPES),  # fill_on_reload padding
+        (_experts_model(tp_rank, 2, 0, 1), _EXPERT_SHAPES),  # unneeded experts
+        (_experts_model(0, 1, tp_rank, 2), _EXPERT_SHAPES),
+        (_sparse_toy, toy_shapes),  # transpose, cast, tied, 0-D, a fallback
+    ]:
+        weights = _checkpoint(shapes, seed=0)
+        model = _cold_start(make, weights)
+        load_plan = plan_loads(model, _metadata(shapes), in_place=True)
+        assert load_plan.get_dest(next(iter(shapes)))  # patched directly
+        plan = plan_module.SparsePlan(load_plan)
+        for _ in range(2):  # the second round reuses the plan
+            patches = []
+            for i, name in enumerate([*shapes, *shapes]):
+                (shape, dtype), flat = shapes[name], weights[name].view(-1)
+                n = int(torch.randint(flat.numel() + 1, (), generator=gen)) if i else 0
+                idx = torch.randperm(flat.numel(), generator=gen)[:n].int()
+                values = torch.randn(n, generator=gen).to(dtype)
+                flat[idx.long()] = values
+                patches.append(CheckpointWeightPatch(name, shape, dtype, values, idx))
+            plan.apply(model, patches)
+            expected = _state(_cold_start(make, weights))
+            for name, (*_, data, _) in _state(model).items():
+                assert torch.equal(
+                    data.reshape(-1).view(U8), expected[name][3].reshape(-1).view(U8)
+                ), name
