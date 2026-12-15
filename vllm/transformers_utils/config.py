@@ -186,6 +186,7 @@ _CONFIG_REGISTRY: dict[str, type[PreTrainedConfig]] = LazyConfigDict(
     beam="BeamConfig",
     chatglm="ChatGLMConfig",
     cohere_asr_v2="CohereAsrV2Config",
+    cohere_dspark="CohereDSparkConfig",
     ultravbert="ColUltraVBertConfig",
     colqwen3="ColQwen3Config",
     ops_colqwen3="OpsColQwen3Config",
