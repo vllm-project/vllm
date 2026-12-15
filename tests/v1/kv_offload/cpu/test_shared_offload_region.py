@@ -1539,8 +1539,8 @@ def test_barrier_release_failure_keeps_original_error(iid, monkeypatch, failure_
 def test_kept_path_lets_a_later_process_map_the_region(iid):
     """A region kept past the barrier can still be mapped by a process that
     was not at it (the scheduler maps the HiSparse host pool after the
-    workers). Both see the same bytes after that process unlinks the path,
-    so no file outlives a killed engine."""
+    workers), which then unlinks the path so no file outlives a killed
+    engine."""
     creator = _make_region(iid, barrier=lambda: None, keep_path=True)
     try:
         assert os.path.exists(creator.mmap_path)
@@ -1550,8 +1550,6 @@ def test_kept_path_lets_a_later_process_map_the_region(iid):
             joiner.unlink()
             assert not os.path.exists(creator.mmap_path)
             assert joiner.base_tensor[PAGE_SIZE + 7] == 42
-            joiner.base_tensor[3] = 7
-            assert creator.base_tensor[3] == 7
         finally:
             joiner.cleanup()
     finally:

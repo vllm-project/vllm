@@ -257,29 +257,6 @@ def test_restored_blocks_are_released_when_their_request_is_removed():
     assert s.pool.get_num_free_blocks() == num_free
 
 
-@pytest.mark.parametrize("deferred", [False, True])
-def test_failed_restore_publishes_nothing_and_is_not_retried(deferred):
-    s = Setup()
-    key = s.source_key(0)
-    s.tier.keys.add(key)
-    num_free = s.pool.get_num_free_blocks()
-    s.manager.commit_hits([key], s.req_context())
-    s.end_step()
-
-    release = threading.Event() if deferred else None
-    s.tier.finish(s.tier.loads[0], success=False, deferred_release=release)
-    s.end_step()
-
-    assert s.cached(0) is None
-    assert s.manager.lookup(key, s.req_context()) is LookupResult.MISS
-    if deferred:
-        # The tier may still write the failed block.
-        assert s.pool.get_num_free_blocks() == num_free - 1
-        release.set()
-        s.end_step()
-    assert s.pool.get_num_free_blocks() == num_free
-
-
 def test_commit_is_refused_when_the_host_pool_cannot_hold_every_restore():
     s = Setup()
     pinned = s.pool.get_new_blocks(s.pool.get_num_free_blocks() - 1)
@@ -439,35 +416,40 @@ def test_restored_blocks_with_a_gap_publish_separately_chained_events():
     assert s.cached(1) is None
 
 
+@pytest.mark.parametrize("with_promotion", [False, True])
 @pytest.mark.parametrize(
     "success,deferred", [(True, False), (False, False), (False, True)]
 )
-def test_restores_and_promotions_of_a_request_share_one_job(success, deferred):
+def test_restore_job_outcome(with_promotion, success, deferred):
     """A peer serves a request's loads as one round (a P/D prefiller has only
-    one), so host restores and primary promotions from a tier are one job."""
+    one), so host restores and primary promotions from a tier are one job. A
+    failed restore publishes nothing, is not retried, and keeps its block
+    until the tier can no longer write it."""
     s = Setup()
-    host_key = s.source_key(0)
-    indexer_key = make_offload_key(s.request.block_hashes[0], INDEXER_GROUP)
-    s.positions[indexer_key] = BLOCK_SIZE
-    s.tier.keys.update((host_key, indexer_key))
+    keys = [s.source_key(0)]
+    if with_promotion:
+        keys.append(make_offload_key(s.request.block_hashes[0], INDEXER_GROUP))
+        s.positions[keys[1]] = BLOCK_SIZE
+    s.tier.keys.update(keys)
+    num_free = s.pool.get_num_free_blocks()
 
-    assert s.manager.commit_hits([host_key, indexer_key], s.req_context())
+    assert s.manager.commit_hits(keys, s.req_context())
     s.end_step()
 
     (job,) = s.tier.loads
     rows = dict(zip(job.keys, job.chunk_ids.tolist()))
-    assert rows[indexer_key] < NUM_PRIMARY_CHUNKS <= rows[host_key]
-    num_free = s.pool.get_num_free_blocks()
+    assert rows[keys[0]] >= NUM_PRIMARY_CHUNKS
+    assert all(rows[key] < NUM_PRIMARY_CHUNKS for key in keys[1:])
     release = threading.Event() if deferred else None
     s.tier.finish(job, success=success, deferred_release=release)
     s.end_step()
     if release is not None:
+        assert s.pool.get_num_free_blocks() == num_free - 1
         release.set()
         s.end_step()
-    assert s.pool.get_num_free_blocks() == num_free + (not success)
+    assert s.pool.get_num_free_blocks() == num_free - success
     hit = LookupResult.HIT if success else LookupResult.MISS
-    assert s.manager.lookup(host_key, s.req_context()) is hit
-    assert s.manager.lookup(indexer_key, s.req_context()) is hit
+    assert [s.manager.lookup(key, s.req_context()) for key in keys] == [hit] * len(keys)
     assert (s.cached(0) is not None) is success
 
 

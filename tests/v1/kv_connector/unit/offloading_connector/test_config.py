@@ -639,10 +639,10 @@ def _hisparse_host_kv_cache_config(num_blocks: int, page: int) -> KVCacheConfig:
     )
 
 
-def _tiered_extra_config(tier_type: str = "p2p", **overrides) -> dict[str, Any]:
+def _tiered_extra_config(**overrides) -> dict[str, Any]:
     return {
         "spec_name": "TieringOffloadingSpec",
-        "secondary_tiers": [{"type": tier_type}],
+        "secondary_tiers": [{"type": "p2p"}],
         **overrides,
     }
 
@@ -667,24 +667,21 @@ def test_hisparse_host_pool_is_described_by_layer_slabs():
 
 
 @pytest.mark.parametrize(
-    "shared, extra_overrides, tier_type, match",
+    "shared, extra_overrides, match",
     [
-        (False, {}, "p2p", "map it"),
+        (False, {}, "map it"),
         (
             True,
             {"secondary_tiers": [{"type": "p2p"}, {"type": "fs"}]},
-            "p2p",
             "layer-split",
         ),
-        (True, {"blocks_per_chunk": 2}, "p2p", "blocks_per_chunk=1"),
+        (True, {"blocks_per_chunk": 2}, "blocks_per_chunk=1"),
     ],
 )
 def test_hisparse_host_pool_rejects_what_tiers_cannot_serve(
-    shared, extra_overrides, tier_type, match
+    shared, extra_overrides, match
 ):
-    config = _make_vllm_config(
-        extra_config=_tiered_extra_config(tier_type, **extra_overrides)
-    )
+    config = _make_vllm_config(extra_config=_tiered_extra_config(**extra_overrides))
     page = _full_attention_spec().page_size_bytes
     kv_cache_config = _hisparse_host_kv_cache_config(8, page)
     kv_cache_config.hisparse_shared_host_pool = shared
