@@ -137,9 +137,7 @@ class Qwen3_5MultiTokenPredictor(nn.Module):
 
         if mtp_layer.mlp_output_is_partial:
             # The MTP layer's MLP/MoE output is an un-reduced TP partial;
-            # fuse its all-reduce into the final norm. Imported here, as in
-            # the model module, so that importing this one does not
-            # initialize CUDA.
+            # fuse its all-reduce into the final norm.
             from vllm.model_executor.layers.fused_allreduce_gemma_rms_norm import (
                 fused_allreduce_gemma_rms_norm,
             )

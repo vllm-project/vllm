@@ -319,9 +319,6 @@ class Qwen3_5DecoderLayer(Qwen3NextDecoderLayer):
             and not self.use_attn_reduce_scatter_for_moe
         )
         if self.use_fused_allreduce_norm:
-            # The fused all-reduce modules are imported where they are used,
-            # not at the top: they import FlashInfer, which initializes CUDA,
-            # and the frontend process imports this module.
             from vllm.model_executor.layers.fused_allreduce_gemma_rms_norm import (
                 flashinfer_trtllm_fused_allreduce_norm,
             )
