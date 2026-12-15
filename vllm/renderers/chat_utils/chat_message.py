@@ -349,7 +349,7 @@ def _has_argument_embeds(call: object) -> bool:
     return (
         isinstance(call, dict)
         and isinstance(function := call.get("function"), dict)
-        and "prompt_embeds" in function
+        and function.get("prompt_embeds") is not None
     )
 
 

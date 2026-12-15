@@ -424,6 +424,41 @@ async def test_tool_argument_embeds_rejected(
 
 
 @pytest.mark.asyncio
+async def test_null_tool_argument_embeds_match_omitted(
+    client: openai.AsyncOpenAI,
+) -> None:
+    function: dict[str, str | None] = {
+        "name": "example",
+        "arguments": '{"value":"plain"}',
+    }
+    body = {
+        "model": MODEL_NAME,
+        "temperature": 0.0,
+        "max_tokens": 5,
+        "chat_template": (
+            "{% for m in messages %}{% for call in m.get('tool_calls', []) %}"
+            "{{ call.function.arguments.value }}{% endfor %}{{ m.content }}{% endfor %}"
+        ),
+        "messages": [
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {"id": "call_1", "type": "function", "function": function}
+                ],
+            },
+            {"role": "user", "content": "Continue."},
+        ],
+    }
+    plain = await client.post("/chat/completions", cast_to=ChatCompletion, body=body)
+    function["prompt_embeds"] = None
+    null = await client.post("/chat/completions", cast_to=ChatCompletion, body=body)
+    assert null.choices[0].message.content == plain.choices[0].message.content
+    assert null.usage and plain.usage
+    assert null.usage.prompt_tokens == plain.usage.prompt_tokens
+
+
+@pytest.mark.asyncio
 async def test_tool_argument_embeds_match_plaintext(
     client: openai.AsyncOpenAI,
     aligned_content_and_embeds_b64: tuple[str, str],

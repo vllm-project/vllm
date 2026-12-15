@@ -29,6 +29,7 @@ from vllm.renderers.chat_utils.chat_message import (
     _RESERVED_PLACEHOLDER_IN_TEXT_ERROR,
     MM_PARSER_MAP,
     ToolCallArgumentMarker,
+    reject_tool_call_argument_embeds,
 )
 from vllm.renderers.chat_utils.content_parser import (
     _ENABLE_PROMPT_EMBEDS_ERROR,
@@ -231,14 +232,21 @@ def test_argument_embeds_are_chat_completions_only(
 @pytest.mark.parametrize(
     "arguments, prompt_embeds",
     [
-        ('{"a": ""}', None),
         ('{"a": ""}', {}),
+        ('{"a": ""}', "invalid"),
         ('{"a": ""}', {"b": "x"}),
         ('{"a": "secret"}', {"a": "x"}),
         ('{"a": ""}', {"a": 1}),
         ('["a"]', {"a": "x"}),
     ],
-    ids=["null", "empty", "unknown-key", "non-empty", "non-string", "non-object"],
+    ids=[
+        "empty",
+        "invalid-type",
+        "unknown-key",
+        "non-empty",
+        "non-string",
+        "non-object",
+    ],
 )
 def test_parse_chat_messages_rejects_invalid_argument_embeds(
     argument_embeds_config: ModelConfig, arguments: str, prompt_embeds: object
@@ -257,6 +265,42 @@ def test_parse_chat_messages_rejects_invalid_argument_embeds(
             "string",
             allow_tool_call_argument_embeds=True,
         )
+
+
+@pytest.mark.parametrize("role", ["assistant", "user"])
+@pytest.mark.parametrize("allow_embeds", [False, True])
+def test_null_tool_argument_embeds_are_ignored(
+    argument_embeds_config: ModelConfig, role: str, allow_embeds: bool
+) -> None:
+    messages = [
+        {
+            "role": role,
+            "content": "hello",
+            "tool_calls": [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "f",
+                        "arguments": '{"a": "plain"}',
+                        "prompt_embeds": None,
+                    },
+                }
+            ],
+        }
+    ]
+    reject_tool_call_argument_embeds(messages, "on unsupported routes")
+    conversation, mm_data, _ = parse_chat_messages(
+        messages,
+        argument_embeds_config,
+        "string",
+        allow_tool_call_argument_embeds=allow_embeds,
+    )
+    assert conversation[0]["content"] == "hello"
+    if role == "assistant":
+        calls = conversation[0]["tool_calls"]
+        assert calls is not None
+        assert calls[0]["function"]["arguments"] == {"a": "plain"}
+    assert mm_data is None or "prompt_embeds" not in mm_data
 
 
 _MOCK_HIDDEN_SIZE: Final[int] = 8

@@ -145,7 +145,7 @@ Calls with and without embeddings can be mixed, within one message or across tur
 ]
 ```
 
-Only assistant messages can carry `function.prompt_embeds`; other roles return HTTP 400. Only top-level arguments can be embedded, and each must be `""` in `arguments`; a nested key, a non-string slot, or a non-empty value is rejected with a 400. To embed structured data, pass it as a JSON-encoded string argument and embed that string.
+Only assistant messages can carry non-null `function.prompt_embeds`; other roles return HTTP 400. A null value is treated as absent. Only top-level arguments can be embedded, and each must be `""` in `arguments`; a nested key, a non-string slot, or a non-empty value is rejected with a 400. To embed structured data, pass it as a JSON-encoded string argument and embed that string.
 
 The following client embeds the `contents` argument with the model's input embedding layer. Because the chat template in this example serializes arguments as JSON, the embedded text is the JSON-escaped string without its surrounding quotes:
 
