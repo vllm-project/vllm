@@ -32,8 +32,7 @@ import ray
 import torch
 
 from tests.models.ergo import mono_reference as M
-
-from ..utils import multi_process_parallel
+from tests.utils import multi_process_parallel
 
 TP = 8
 ROWS = (1, 7, 14, 16)  # decode; verify of 1 and 2 sequences (k = 6); 2 x 7 + 2

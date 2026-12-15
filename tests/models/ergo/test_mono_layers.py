@@ -17,7 +17,7 @@ routed experts off, against the stock path's k / v.
 Both with the routed experts expert-parallel and TP-sharded
 (`monokernel_tp_experts`, the widths of at most 15 rows).
 
-`test_ergo_mono_numerics.py` checks each stage of one launch against its
+`test_mono_numerics.py` checks each stage of one launch against its
 reference; this checks the glue: the weights `ErgoMono` takes off the layers,
 the per-layer dispatch, the front / KV hand-off between layers and the step.
 """
@@ -27,8 +27,7 @@ import ray
 import torch
 
 from tests.models.ergo import mono_reference as M
-
-from ..utils import multi_process_parallel
+from tests.utils import multi_process_parallel
 
 TP = 8
 ROWS = (1, 7, 14, 16)

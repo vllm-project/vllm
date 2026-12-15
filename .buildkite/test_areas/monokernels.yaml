@@ -275,21 +275,26 @@ steps:
   - vllm/model_executor/layers/fused_moe/post_expert_norm.py
   - vllm/model_executor/layers/attention/attention.py
   - vllm/config/kernel.py
+  - vllm/config/compilation.py
+  - vllm/v1/worker/gpu/cudagraph_utils.py
+  - vllm/v1/worker/gpu/model_states/
+  - vllm/v1/attention/backends/rocm_aiter_fa.py
+  - vllm/model_executor/model_loader/reload/
   - tests/models/common/specialized_decode/reference.py
   - tests/models/ergo/test_amd_mono.py
   - tests/models/ergo/mono_reference.py
-  - tests/models/test_ergo_mono_decode.py
-  - tests/models/test_ergo_mono_numerics.py
-  - tests/models/test_ergo_mono_layers.py
+  - tests/models/ergo/test_mono_decode.py
+  - tests/models/ergo/test_mono_numerics.py
+  - tests/models/ergo/test_mono_layers.py
   commands:
   - pytest -v -s tests/models/ergo/test_amd_mono.py
-  # when the launch serves a step, the dispatch, the remaining refusals and
-  # compile-only builds (host side)
-  - pytest -v -s tests/models/test_ergo_mono_decode.py
+  # when the launch serves a step, the remaining refusals and compile-only
+  # builds (host side)
+  - pytest -v -s tests/models/ergo/test_mono_decode.py
   # one launch, stage by stage, against vLLM's own ops; graph replay
-  - pytest -v -s tests/models/test_ergo_mono_numerics.py
+  - pytest -v -s tests/models/ergo/test_mono_numerics.py
   # a whole step of ErgoModel.forward with the launch against the stock layers
-  - pytest -v -s tests/models/test_ergo_mono_layers.py
+  - pytest -v -s tests/models/ergo/test_mono_layers.py
 
 - label: ":amd: (MI355) MiniMax M3 MonoKernel"
   key: minimax-m3-monokernel-mi355

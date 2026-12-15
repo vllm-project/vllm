@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Helpers of the Ergo mono decode tests (`tests/models/test_ergo_mono_*.py`).
+"""Helpers of the Ergo mono decode tests (`tests/models/ergo/test_*mono*.py`).
 
 - `build_model`: a four-layer Ergo (one dense layer, three MoE layers) at the
   checkpoint's real shapes (the launch is built for nothing else), its random
