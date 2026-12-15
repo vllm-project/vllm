@@ -839,6 +839,27 @@ def test_workers_share_the_whole_model_stages():
     assert kv_cache_config.has_mamba_layers
 
 
+def test_pp_stage_memory_check_ignores_empty_projected_groups():
+    """A PP stage's memory check counts only the KV cache groups it owns."""
+    spec = new_kv_cache_spec()
+    layer_configs = [
+        {"layer0": full_layer(spec)},
+        {"layer1": sliding_window_layer(spec, sliding_window=256)},
+    ]
+    vllm_config = VllmConfig(model_config=ModelConfig(max_model_len=1024))
+    vllm_config.cache_config.kv_cache_layout = "LBNHC"
+    vllm_config.parallel_config.pipeline_parallel_size = 2
+
+    # Each stage holds one layer, so 1024 tokens need at most 65 blocks per
+    # stage. The group projected to empty on the other stage must not claim
+    # another 64+ blocks of the stage's memory.
+    available_memory = 68 * spec.page_size_bytes
+    kv_cache_config, _ = plan_kv_cache(
+        vllm_config, layer_configs, [available_memory, available_memory]
+    )
+    assert kv_cache_config.num_blocks == 68
+
+
 def test_kv_cache_config_skips_uniform_group_owned_by_other_pp_stage():
     """A PP stage that owns none of a group's layers keeps the group, but must
     not allocate cache for the other stage's layers."""

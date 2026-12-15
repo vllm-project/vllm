@@ -1076,8 +1076,14 @@ def _max_memory_usage_bytes_from_groups(
 
     Each group independently claims blocks from the shared pool, so a request consumes
     the sum of the per-group block counts, i.e. `bytes_per_block * total_blocks`.
+    Groups with no layers on this stage (empty projections in pipeline
+    parallelism) claim no blocks.
     """
-    kv_cache_groups = [group for group in kv_cache_groups if not group.host_resident]
+    kv_cache_groups = [
+        group
+        for group in kv_cache_groups
+        if not group.host_resident and group.kv_cache_specs
+    ]
     if not kv_cache_groups:
         return 0
 
