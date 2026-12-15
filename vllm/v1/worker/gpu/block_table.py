@@ -48,6 +48,7 @@ class BlockTables:
         slot_mapping_enabled: list[bool] | None = None,
         dcp_sharded: list[bool] | None = None,
         sliding_window_reach: list[int] | None = None,
+        num_sink_blocks: list[int] | None = None,
     ):
         self.block_sizes = block_sizes
         self.max_num_reqs = max_num_reqs
@@ -77,6 +78,11 @@ class BlockTables:
         assert len(sliding_window_reach) == self.num_kv_cache_groups
         self._sliding_window_reach = sliding_window_reach
         self.has_sliding_window_groups = any(r > 0 for r in sliding_window_reach)
+        # Leading entries a sliding-window group keeps readable below its window.
+        if num_sink_blocks is None:
+            num_sink_blocks = [0] * self.num_kv_cache_groups
+        assert len(num_sink_blocks) == self.num_kv_cache_groups
+        self._num_sink_blocks = num_sink_blocks
 
         # num_kv_cache_groups x [max_num_reqs, max_num_blocks]
         self.block_tables: list[StagedWriteTensor] = []
@@ -132,6 +138,9 @@ class BlockTables:
         )
         self.sliding_window_reach = torch.tensor(
             self._sliding_window_reach, dtype=torch.int32, device=self.device
+        )
+        self.num_sink_blocks = torch.tensor(
+            self._num_sink_blocks, dtype=torch.int32, device=self.device
         )
         self.input_block_table_ptrs = self._make_ptr_tensor(self.input_block_tables)
 
@@ -217,6 +226,7 @@ class BlockTables:
             num_reqs,
             num_computed_tokens,
             self.sliding_window_reach,
+            self.num_sink_blocks,
             self.block_sizes_tensor,
             MASK_SLIDING_WINDOW=mask_sliding_window,
             BLOCK_SIZE=1024,
@@ -295,6 +305,7 @@ def _gather_block_tables_kernel(
     num_reqs,  # actual number of requests (for padding)
     num_computed_tokens_ptr,  # [max_num_reqs]
     sliding_window_reach_ptr,  # [num_kv_cache_groups]
+    num_sink_blocks_ptr,  # [num_kv_cache_groups]
     block_sizes_ptr,  # [num_kv_cache_groups]
     MASK_SLIDING_WINDOW: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
@@ -325,6 +336,7 @@ def _gather_block_tables_kernel(
     # Leading entries no query of this step can attend: null them (see
     # BlockTables.gather_block_tables).
     num_null = 0
+    num_sink = 0
     if MASK_SLIDING_WINDOW:
         reach = tl.load(sliding_window_reach_ptr + group_id)
         first_pos = tl.load(num_computed_tokens_ptr + req_idx)
@@ -332,12 +344,13 @@ def _gather_block_tables_kernel(
         num_null = tl.where(
             reach > 0, tl.maximum(first_pos - reach, 0) // block_size, 0
         )
+        num_sink = tl.load(num_sink_blocks_ptr + group_id)
 
     for i in tl.range(0, num_blocks, BLOCK_SIZE):
         offset = i + tl.arange(0, BLOCK_SIZE)
         block_ids = tl.load(
             src_row_ptr + offset,
-            mask=(offset >= num_null) & (offset < num_blocks),
+            mask=((offset >= num_null) | (offset < num_sink)) & (offset < num_blocks),
             other=0,
         )
         tl.store(dst_row_ptr + offset, block_ids, mask=offset < num_blocks)

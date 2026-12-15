@@ -364,7 +364,6 @@ def build_ultraquant_decode_hd256_module(
             query_group_size=query_group_size,
             kv_block_size=kv_block_size,
             tile_groups_per_partition=tile_groups_per_partition,
-            fuse_qrot=fuse_qrot,
             stride_q_seq=stride_q_seq,
             stride_q_head=stride_q_head,
             num_verify_tokens=int(num_verify_tokens),
@@ -810,7 +809,6 @@ def _build_verify_decode(
     query_group_size: int = QUERY_GROUP_SIZE,
     kv_block_size: int = KV_BLOCK_SIZE,
     tile_groups_per_partition: int = 1,
-    fuse_qrot: bool = True,
     stride_q_seq: int | None = None,
     stride_q_head: int | None = None,
     num_verify_tokens: int = 1,
@@ -822,15 +820,13 @@ def _build_verify_decode(
     `[num_blocks, block_size, num_kv_heads, padded_slot]` uint8 AoS.
 
     QK is always scaled FP4×E4M3 MFMA; V always uses native CVT + HW
-    transpose; tile-groups are always strided. `fuse_qrot` selects the
-    in-kernel WHT when the query layout is eligible.
+    transpose; tile-groups are always strided.
 
     Four-wave schedule for `num_verify_tokens` 2..8. One read of each KV
-    tile scores that many query tokens. Requires query group size 6.
+    tile scores that many query tokens. Q arrives rotated by a separate
+    prologue kernel. Query group size is 6, 8 or 16.
     """
-    # QG=6 (Qwen3.6 full-attention layers) reuses the 8-row WHT lane map with
-    # two inactive rows masked. Padded MFMA rows past QG are dropped by the
-    # per-row keep mask.
+    # QG=6 pads the MFMA rows past QG. The per-row keep mask drops them.
     assert query_group_size in (6, 8, 16), (
         "multi-token verify requires query_group_size 6, 8 or 16; "
         f"got {query_group_size}"
@@ -859,10 +855,6 @@ def _build_verify_decode(
     # three instructions. Width 2 is 12 rows, one instruction.
     NT = (NUM_Q * QG + 15) // 16
     QG_LOAD_ITERS = (QG * Q_GROUPS_PER_ROW) // WARP_SIZE  # 8@QG16, 4@QG8, 3@QG6
-
-    # Fuse Q rotation (q_rot = Q @ PiT) into this kernel as an in-register WHT.
-    # The 8-row lane map masks its two inactive rows for GQA-6.
-    _FUSE_QROT = bool(fuse_qrot)
 
     # Cache policy for the read-once KV code stream. gfx9 buffer aux bits:
     # bit0=sc0, bit1=nt, bit4=sc1; 0 = no hint, 2 = nt, 18 = nt|sc1.
@@ -997,44 +989,9 @@ def _build_verify_decode(
         cent_lds[c_idx_safe] = fx.Float32(cent_buf[c_idx_safe])
         gpu.barrier()
 
-        # ===== STEP B': in-kernel Q rotation (fused WHT) ==================
-        # PiT is the orthonormal Sylvester Hadamard with a column permutation
-        # folded in on the host, so q_rot = Q @ PiT is a Walsh-Hadamard
-        # transform: 8 butterfly stages instead of a 256x256 matmul, cheap
-        # enough to redo in every partition instead of a separate kernel.
-        # After the E4M3 haircut it matches the matmul bit-for-bit.
-        #
-        # Lane map: lane L owns row r = L>>3 and the 32 CONSECUTIVE head-dims
-        # d = (L&7)*32 + t. That puts butterfly stages 0..4 (strides 1..16)
-        # entirely inside one lane's registers, and leaves only stages 5..7
-        # (strides 32/64/128 == chunk XOR 1/2/4) needing a cross-lane exchange.
-        if const_expr(_FUSE_QROT):
-            _wrow, _wchk, _perm_base, _inv_sqrtD = _emit_q_lane_map(lane)
-            for _qi in range_constexpr(NUM_Q):
-                # Bind before the runtime `if`. The FlyDSL rewriter does not
-                # close a branch over a Python list.
-                _qsrc = q_rows[_qi]
-                _row_base = fx.Int32(_qi * QG)
-                for _qit in range_constexpr((QG + 7) // 8):
-                    _qrow = _wrow + _qit * 8
-                    if _qrow < QG:
-                        _qb = (
-                            _qsrc * _stride_q_seq
-                            + (kv_h * QG + _qrow) * _stride_q_head
-                            + _wchk * 32
-                        )
-                        _hc = _emit_q_wht_haircut(q_buf, _qb, _wchk, _inv_sqrtD)
-                        _emit_q_rot_store(
-                            q_lds_i32,
-                            _hc,
-                            (_row_base + _qrow) * HEAD_SIZE,
-                            _perm_base,
-                        )
-            gpu.barrier()
-
         # ===== STEP B: Load pre-rotated q_rot → row-major Q LDS ==========
-        for _qi in range_constexpr(0 if _FUSE_QROT else NUM_Q):
-            for c in range_constexpr(0 if _FUSE_QROT else QG_LOAD_ITERS):
+        for _qi in range_constexpr(NUM_Q):
+            for c in range_constexpr(QG_LOAD_ITERS):
                 row_chunk = lane + c * WARP_SIZE
                 row = row_chunk >> Q_ROW_SHIFT  # 0..QG-1
                 col_b = row_chunk & Q_COL_MASK  # 0..Q_GROUPS_PER_ROW-1

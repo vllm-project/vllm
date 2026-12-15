@@ -908,8 +908,11 @@ def flydsl_ultraquant_decode_attention(
     _q_fp8 = pool_bufs["q_fp8"]
     _q_rot_out = pool_bufs["q_rot"]
 
+    # Verify (width > 1) rotates Q once in the prologue: the in-kernel WHT
+    # would repeat in every partition.
     _inkernel_qrot = (
         _FUSE_QROT_INKERNEL
+        and num_verify_tokens == 1
         and int(D) == 256
         and QG in _ULTRAQUANT_FLYDSL_GQA
         and query.dim() == 3
@@ -936,11 +939,6 @@ def flydsl_ultraquant_decode_attention(
 
     # ---- FlyDSL kernel launch --------------------------------------------
     max_bps = int(block_table.shape[1])
-    if num_verify_tokens > 1 and not _inkernel_qrot:
-        raise ValueError(
-            "UltraQuant verify decode requires the in-kernel query rotation. "
-            "The query tensor must be a contiguous head-dim bf16 view."
-        )
     # Width 1 does not read query_start_loc. Pass seq_lens so the kernel
     # argument is a real int32 buffer.
     qsl_for_kernel = query_start_loc if query_start_loc is not None else seq_lens

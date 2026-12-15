@@ -208,29 +208,46 @@ def test_spec_as_decode_off_when_flydsl_cannot_serve(monkeypatch, kwargs):
     assert meta.num_decodes == 0
 
 
-def test_pure_verify_batch_routes_as_decode(monkeypatch):
-    builder = _verify_builder(monkeypatch)
+@pytest.mark.parametrize(
+    "num_spec_tokens,query_lens",
+    [
+        (5, [6, 4]),
+        # DSpark's k=7: seven drafts plus the bonus, the widest verify.
+        (7, [8, 8]),
+    ],
+)
+def test_pure_verify_batch_routes_as_decode(monkeypatch, num_spec_tokens, query_lens):
+    builder = _verify_builder(monkeypatch, num_spec_tokens=num_spec_tokens)
     # Two verify requests, no prefill. max_query_len > 1 must not set is_prefill.
-    meta = builder.build(0, _cam([6, 4], [128, 96]))
+    meta = builder.build(0, _cam(query_lens, [128, 96]))
     assert meta.num_decodes == 2
     assert meta.is_prefill is False
+    assert meta.max_query_len == max(query_lens)
 
     mixed = builder.build(0, _cam([6, 64], [128, 64]))
     assert mixed.num_decodes == 1
     assert mixed.is_prefill is True
 
 
-def test_mixed_verify_slice_keeps_real_width(monkeypatch):
+@pytest.mark.parametrize(
+    "num_spec_tokens,verify_lens",
+    [
+        (5, [2, 4]),
+        # DSpark's k=7, with one width-8 verify.
+        (7, [8, 6]),
+    ],
+)
+def test_mixed_verify_slice_keeps_real_width(monkeypatch, num_spec_tokens, verify_lens):
     """Prefill stays on prefill attention. The verify half keeps its width.
 
-    Query lengths [2, 4, 64] are two verify requests plus one prefill.
-    The verify slice is ragged, and its longest request is 4, so the decode
-    call carries max_query_len 4. TurboQuant's own helper stays at 1.
+    Two verify requests plus one 64-token prefill. The verify slice is ragged,
+    and the decode call carries its longest request as max_query_len.
+    TurboQuant's own helper stays at 1.
     """
-    builder = _verify_builder(monkeypatch)
-    meta = builder.build(0, _cam([2, 4, 64], [128, 96, 64]))
+    builder = _verify_builder(monkeypatch, num_spec_tokens=num_spec_tokens)
+    meta = builder.build(0, _cam([*verify_lens, 64], [128, 96, 64]))
     assert meta.num_decodes == 2
-    assert meta.num_decode_tokens == 6
+    assert meta.num_decode_tokens == sum(verify_lens)
     assert meta.is_prefill is True
 
     impl = UltraQuantAttentionImpl.__new__(UltraQuantAttentionImpl)
@@ -271,10 +288,10 @@ def test_mixed_verify_slice_keeps_real_width(monkeypatch):
     )
 
     assert seen == {
-        "decode_max_q": 4,
-        "decode_rows": 6,
+        "decode_max_q": max(verify_lens),
+        "decode_rows": sum(verify_lens),
         "decode_reqs": 2,
-        "qsl": [0, 2, 6],
+        "qsl": [0, verify_lens[0], sum(verify_lens)],
         "prefill_rows": 64,
         "prefill": True,
     }
@@ -320,6 +337,9 @@ def test_pool_rows_cover_verify_rows():
 
     # k=5 is width 6. No decode request is wider, so 6 rows per request.
     assert rows(_pool_cfg(256, 8192, [1, 2, 512], 5)) == 256 * 6
+    # DSpark's k=7 is width 8. The first allocation must hold it, because a
+    # later grow frees buffers a CUDA graph already captured.
+    assert rows(_pool_cfg(256, 8192, [1, 2, 512], 7)) == 256 * 8
 
     # max_num_batched_tokens is a hard cap on rows in one step.
     assert rows(_pool_cfg(256, 1000, [1, 2, 512], 5)) == 1000

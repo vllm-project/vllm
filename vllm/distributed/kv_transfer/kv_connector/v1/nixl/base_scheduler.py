@@ -16,6 +16,7 @@ from vllm import envs
 from vllm.distributed.kv_transfer.kv_connector.utils import (
     BlockIds,
     EngineId,
+    clip_sliding_window_blocks,
     clip_ssm_state_blocks,
     sliding_window_transfer_blocks,
     yield_req_data,
@@ -58,6 +59,9 @@ class NixlBaseConnectorScheduler:
     # pull (READ) producer from a push (WRITE) one. Overridden by the push
     # scheduler.
     _TRANSFER_MODE: str = "pull"
+    # Per transfer group, leading blocks a sliding-window group keeps readable
+    # below its window; empty when no group keeps any.
+    sink_blocks: tuple[int, ...] = ()
 
     def __init__(
         self,
@@ -151,6 +155,9 @@ class NixlBaseConnectorScheduler:
         self.blocks_per_sw = [
             sliding_window_transfer_blocks(g) for g in kv_cache_config.transfer_groups
         ]
+        self.sink_blocks = tuple(
+            g.num_sink_blocks for g in kv_cache_config.transfer_groups
+        )
 
         # Trailing scratch slots that mamba managers co-allocate per request
         # for speculative decoding; None for non-SSM groups.
@@ -340,7 +347,9 @@ class NixlBaseConnectorScheduler:
         clipped = []
         for i, blocks in enumerate(block_ids):
             if n_sw := self.blocks_per_sw[i]:
-                blocks = blocks[-n_sw:]
+                blocks = clip_sliding_window_blocks(
+                    blocks, n_sw, self.sink_blocks[i] if self.sink_blocks else 0
+                )
             elif (
                 clip_ssm
                 and blocks

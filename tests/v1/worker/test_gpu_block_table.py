@@ -391,6 +391,32 @@ def test_gather_block_tables_nulls_blocks_below_sliding_window():
     assert swa[0, :12].tolist() == swa_ids[0]
 
 
+def test_gather_block_tables_keeps_the_sink_below_sliding_window():
+    """A sliding-window group with a sink (the windowed DSpark draft) keeps its
+    leading blocks readable; only the blocks between the sink and the window
+    are nulled."""
+    device = torch.device("cuda")
+    block_tables = BlockTables(
+        block_sizes=[16],
+        max_num_reqs=2,
+        max_num_batched_tokens=64,
+        max_num_blocks_per_group=[16],
+        device=device,
+        sliding_window_reach=[31],
+        num_sink_blocks=[1],
+    )
+    swa_ids = list(range(21, 33))
+    block_tables.append_block_ids(req_index=0, new_block_ids=(swa_ids,), overwrite=True)
+    block_tables.apply_staged_writes()
+    (swa,) = block_tables.gather_block_tables(
+        torch.tensor([0], dtype=torch.int32, device=device),
+        num_reqs_padded=1,
+        num_computed_tokens=torch.tensor([145, 0], dtype=torch.int32, device=device),
+    )
+    torch.accelerator.synchronize()
+    assert swa[0, :12].tolist() == swa_ids[:1] + [0] * 6 + swa_ids[7:]
+
+
 @pytest.fixture
 def populated_block_tables():
     tables = BlockTables([16, 32], 8, 64, [3, 5], torch.device("cuda"))

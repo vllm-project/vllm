@@ -126,6 +126,16 @@ def sliding_window_transfer_blocks(group: KVCacheGroup) -> int:
     return 0
 
 
+def clip_sliding_window_blocks(
+    blocks: list[int], num_window_blocks: int, num_sink_blocks: int = 0
+) -> list[int]:
+    """Keep a sliding-window group's last `num_window_blocks` blocks, and the
+    leading `num_sink_blocks` it keeps readable below the window."""
+    if len(blocks) <= num_sink_blocks + num_window_blocks:
+        return blocks
+    return blocks[:num_sink_blocks] + blocks[-num_window_blocks:]
+
+
 def get_kv_connector_cache_layout(vllm_config: VllmConfig | None = None):
     # NOTE (NickLucche) When running disaggregated PD with NIXL, LBHNC layout is
     # used for faster transfer.

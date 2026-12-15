@@ -184,6 +184,15 @@ class AttentionBackend(ABC):
         return False
 
     @classmethod
+    def supports_kv_sink_window(cls) -> bool:
+        """Whether this backend gathers a KV sink plus a recent window.
+
+        A speculator that windows its own context (DSpark's draft) asks this
+        before it sets the layer's sliding window and sink length.
+        """
+        return False
+
+    @classmethod
     def supports_alibi_sqrt(cls) -> bool:
         return False
 
