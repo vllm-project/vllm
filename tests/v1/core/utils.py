@@ -97,6 +97,7 @@ def create_scheduler(
     cache_aware_admission_threshold: float = 0.5,
     enable_prefill_hold: bool = False,
     prefill_hold_max_wait: float = 1.0,
+    scheduler_reserve_full_isl: bool = True,
     scheduling_policy: SchedulerPolicy = "fcfs",
     diffusion_canvas_length: int | None = None,
     scheduler_cls: type[Scheduler] | None = None,
@@ -162,6 +163,7 @@ def create_scheduler(
         cache_aware_admission_threshold=cache_aware_admission_threshold,
         enable_prefill_hold=enable_prefill_hold,
         prefill_hold_max_wait=prefill_hold_max_wait,
+        scheduler_reserve_full_isl=scheduler_reserve_full_isl,
         # Ensure admission/preemption mechanics are deterministic
         watermark=0.0,
         policy=scheduling_policy,

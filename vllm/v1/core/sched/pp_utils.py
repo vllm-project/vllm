@@ -4,7 +4,6 @@ import itertools
 from typing import TYPE_CHECKING
 
 from vllm.utils.math_utils import cdiv
-from vllm.v1.request import RequestStatus
 
 if TYPE_CHECKING:
     from vllm.v1.core.sched.scheduler import Scheduler
@@ -47,7 +46,6 @@ class PPMicrobatchCap:
         prefill = sum(
             max(0, request.num_tokens - request.num_computed_tokens)
             for request in scheduler._inflight_prefills
-            if request.status == RequestStatus.RUNNING
         )
         if not prefill and not any(waiting_queues):
             return budget  # No prefill to split.

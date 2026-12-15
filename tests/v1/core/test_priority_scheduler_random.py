@@ -180,6 +180,11 @@ def _check_valid_scheduler_output(
 
     assert scheduler_output.finished_req_ids <= seen_request_ids.keys()
 
+    # Only the running requests still prefilling are indexed as in-flight.
+    assert set(scheduler._inflight_prefills) == {
+        r for r in scheduler.running if r.is_prefill_chunk
+    }
+
 
 @pytest.mark.parametrize("enable_prefix_caching", [True, False])
 @pytest.mark.parametrize("num_speculative_tokens", [None, 1, 5])

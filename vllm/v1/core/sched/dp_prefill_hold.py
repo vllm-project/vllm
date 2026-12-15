@@ -19,12 +19,10 @@ import itertools
 import math
 import time
 from collections import deque
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from typing import TYPE_CHECKING, NamedTuple
 
 from vllm.logger import init_logger
-from vllm.v1.core.sched.request_queue import SchedulingPolicy
-from vllm.v1.request import RequestStatus
 
 if TYPE_CHECKING:
     from vllm.v1.core.sched.output import SchedulerOutput
@@ -553,10 +551,7 @@ class PrefillHold:
             done_tokens = float(self._done_tokens)
             self._done_tokens = None
 
-        # HiSparse also tracks async KV loads parked in kv_holding_waiting.
-        chunks = [
-            r for r in sched._inflight_prefills if r.status == RequestStatus.RUNNING
-        ]
+        chunks = sched._inflight_prefills
         num_running, num_waiting = sched.get_request_counts()
         decodes = float(max(0, len(sched.running) - len(chunks)))
         if not chunks and next(self._startable_waiting(), None) is None:
@@ -578,7 +573,7 @@ class PrefillHold:
             done, period, done_tokens, 1.0, float(x), decodes, float(queued)
         )
 
-    def _prefill_queue(self, chunks: list["Request"]) -> Iterator[int]:
+    def _prefill_queue(self, chunks: Iterable["Request"]) -> Iterator[int]:
         """Yield queued requests' tokens left to prefill in admission order."""
         for req in sorted(chunks, key=lambda r: r.arrival_time):
             remaining = req.num_tokens - req.num_computed_tokens
@@ -618,11 +613,7 @@ class PrefillHold:
         picks."""
         sched = self._scheduler
         merged = heapq.merge(
-            sched.waiting,
-            sched.async_kv_waiting,
-            key=None
-            if sched.policy == SchedulingPolicy.PRIORITY
-            else lambda r: r.arrival_time,
+            sched.waiting, sched.async_kv_waiting, key=sched.ordering.key
         )
         head = itertools.islice(
             itertools.chain(sched.kv_holding_waiting, merged), _MAX_QUEUE_SCAN
