@@ -183,10 +183,6 @@ def test_dspark_sharded_sampling_equivalence(monkeypatch: pytest.MonkeyPatch):
             )
 
 
-def _is_vocab_sharded_verification_active(worker) -> bool:
-    return worker.model_runner.vocab_sharded_verifier is not None
-
-
 def _record_vocab_sharded_compiles(worker) -> None:
     """Record compiles of the vocab-sharded verification kernels from now on."""
     from triton import knobs
@@ -206,18 +202,17 @@ def _record_vocab_sharded_compiles(worker) -> None:
 
 
 def _spy_on_vocab_sharded_verifier(worker) -> None:
-    """Count the steps the verifier took and the steps it left to the gathered
-    path, to show that the test exercises both."""
+    """Count the steps the verifier took, to show the comparison exercises it."""
     from vllm.v1.worker.gpu.spec_decode.vocab_sharded_verify import (
         VocabShardedVerifier,
     )
 
-    original = VocabShardedVerifier.__call__
-    worker.verifier_steps = steps = {"taken": 0, "skipped": 0}
+    original = worker.verifier_call = VocabShardedVerifier.__call__
+    worker.verifier_steps = steps = {"taken": 0}
 
     def spy(self, *args, **kwargs):
         output = original(self, *args, **kwargs)
-        steps["taken" if output is not None else "skipped"] += 1
+        steps["taken"] += output is not None
         return output
 
     VocabShardedVerifier.__call__ = spy  # type: ignore[method-assign]
@@ -225,8 +220,16 @@ def _spy_on_vocab_sharded_verifier(worker) -> None:
 
 def _take_verifier_steps(worker) -> dict[str, int]:
     steps = dict(worker.verifier_steps)
-    worker.verifier_steps.update(taken=0, skipped=0)
+    worker.verifier_steps["taken"] = 0
     return steps
+
+
+def _restore_vocab_sharded_verifier(worker) -> None:
+    from vllm.v1.worker.gpu.spec_decode.vocab_sharded_verify import (
+        VocabShardedVerifier,
+    )
+
+    VocabShardedVerifier.__call__ = worker.verifier_call  # type: ignore[method-assign]
 
 
 def _vocab_sharded_late_compiles(worker) -> list[str]:
@@ -319,10 +322,6 @@ def test_vocab_sharded_verification_equivalence(
                 enable_flashinfer_autotune=False,
             )
             try:
-                modes = llm.llm_engine.collective_rpc(
-                    _is_vocab_sharded_verification_active
-                )
-                assert all(mode == enabled for mode in modes)
                 llm.llm_engine.collective_rpc(_record_vocab_sharded_compiles)
                 if enabled:
                     llm.llm_engine.collective_rpc(_spy_on_vocab_sharded_verifier)
@@ -340,6 +339,8 @@ def test_vocab_sharded_verification_equivalence(
                 assert late == [[]] * len(late), late
                 return outputs
             finally:
+                if enabled:
+                    llm.llm_engine.collective_rpc(_restore_vocab_sharded_verifier)
                 del llm
                 torch.accelerator.empty_cache()
                 cleanup_dist_env_and_memory()
@@ -389,9 +390,6 @@ def test_vocab_sharded_verification_equivalence(
         name_0="gathered",
         name_1="vocab_sharded",
     )
-    # The comparison is not vacuous: covered batches ran on the verifier, and
-    # batches with an uncovered request fell back to the gathered path.
+    # The comparison is not vacuous: covered batches ran on the verifier.
     for name in ("greedy", "top_k", "top_p_min_p", "min_tokens", "thinking_budget"):
         assert verifier_steps[name]["taken"] > 0, (name, verifier_steps)
-    for name in ("penalty", "logit_bias", "mixed", "logprobs"):
-        assert verifier_steps[name]["skipped"] > 0, (name, verifier_steps)

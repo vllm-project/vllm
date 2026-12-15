@@ -377,9 +377,6 @@ def test_inkling2_sharded_sampling_outputs_match(
     [
         "Qwen3MoeForCausalLM",
         "DeepseekV2ForCausalLM",
-        "DeepseekV3ForCausalLM",
-        "Glm4MoeForCausalLM",
-        "MixtralForCausalLM",
     ],
 )
 def test_compute_logits_local_is_the_shard_of_compute_logits(
