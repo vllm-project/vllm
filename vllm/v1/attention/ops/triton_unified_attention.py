@@ -7,6 +7,7 @@
 #  - Chih-Chieh Yang <chih.chieh.yang@ibm.com>
 #  - Thomas Parnell <tpa@zurich.ibm.com>
 
+import math
 from typing import Any
 
 import torch
@@ -410,12 +411,38 @@ def kernel_unified_attention(
     # window. Enabled by the launcher for plain causal sliding windows only;
     # ``reduce_segments`` must be launched with the same value.
     WINDOW_SEGMENTS: tl.constexpr = False,
+    # Per-token-head K/V alignment and offset of V from K (kv_tile_alignment).
+    v_cache_delta: tl.int64 = 0,
+    K_ALIGN: tl.constexpr = 1,
+    V_ALIGN: tl.constexpr = 1,
 ):
+    # Strides as visible multiples of the alignment found by kv_tile_alignment,
+    # and V addressed from K, let the K/V tile loads compile to vector loads.
+    if K_ALIGN > 1:
+        stride_k_cache_0 = stride_k_cache_0 // K_ALIGN * K_ALIGN
+        stride_k_cache_1 = stride_k_cache_1 // K_ALIGN * K_ALIGN
+        stride_k_cache_2 = stride_k_cache_2 // K_ALIGN * K_ALIGN
+    if V_ALIGN > 1:
+        value_cache_ptr = key_cache_ptr + v_cache_delta // V_ALIGN * V_ALIGN
+        stride_v_cache_0 = stride_v_cache_0 // V_ALIGN * V_ALIGN
+        stride_v_cache_1 = stride_v_cache_1 // V_ALIGN * V_ALIGN
+        stride_v_cache_2 = stride_v_cache_2 // V_ALIGN * V_ALIGN
+
     # Per-(token, head) scale caches: used iff KV_QUANT_MODE in {2, 3}.
     USE_PER_TOKEN_HEAD_SCALES: tl.constexpr = (KV_QUANT_MODE >= 2) and (
         KV_QUANT_MODE <= 3
     )
     USE_FP8_Q_DESCALE: tl.constexpr = KV_QUANT_MODE == 1 and Q_IS_FP8
+    # Apply a plain causal sliding window in the V load. At head size >= 256,
+    # masking the loaded V tile with tl.where keeps a second V tile in shared
+    # memory and lowers occupancy.
+    MASK_V_IN_LOAD: tl.constexpr = (
+        (SLIDING_WINDOW > 0)
+        and USE_CAUSAL
+        and not USE_PER_SEQ_CAUSAL
+        and not USE_TD
+        and HEAD_SIZE_PADDED >= 256
+    )
 
     if USE_TD:
         tl.static_assert(
@@ -614,9 +641,16 @@ def kernel_unified_attention(
                 other=0.0,
             )
             # V : (TILE_SIZE, HEAD_SIZE)
+            v_tile_mask = tile_mask
+            if MASK_V_IN_LOAD:
+                # P is 0 outside the window, but stale blocks may hold inf/NaN.
+                v_tile_mask = v_tile_mask & (
+                    context_len + q_block_local_idx * BLOCK_Q - seq_offset
+                    < SLIDING_WINDOW
+                )
             V_load = tl.load(
                 value_cache_ptr + v_offset,
-                mask=dim_mask[None, :] & tile_mask[:, None],
+                mask=dim_mask[None, :] & v_tile_mask[:, None],
                 other=0.0,
             )
         K = _cast_kv_tile(K_load, Q, k_scale, KV_QUANT_MODE)
@@ -691,7 +725,7 @@ def kernel_unified_attention(
         M, L, P, alpha = softmax_step(S, M, L)
         acc = acc * alpha[:, None]
 
-        if SLIDING_WINDOW:
+        if SLIDING_WINDOW and not MASK_V_IN_LOAD:
             qpos_lo = q_block_local_idx * BLOCK_Q
             dist = context_len + qpos_lo - seq_offset[:, None]
             if USE_PER_SEQ_CAUSAL:
@@ -922,6 +956,24 @@ def reduce_segments(
         + tl.arange(0, HEAD_SIZE_PADDED)
     )
     tl.store(output_ptr + output_offset, acc, mask=dim_mask)
+
+
+def kv_tile_alignment(k: torch.Tensor, v: torch.Tensor) -> tuple[int, int, int]:
+    """Alignment of per-token-head K/V tile loads, which Triton cannot infer.
+
+    Returns:
+        `(k_align, v_align, v_delta)`: the powers of two, at most 16, dividing
+        the K address and strides, and also the V strides and `v_delta`, the
+        offset of `v` from `k`. `v_align` is 1 unless `v` starts inside `k`.
+
+    """
+    if k.element_size() != 1:
+        return 1, 1, 0
+    k_align = math.gcd(16, k.data_ptr(), *k.stride()[:3])
+    v_delta = v.data_ptr() - k.data_ptr()
+    if not 0 < v_delta < k.stride(0) * k.shape[0]:
+        return k_align, 1, 0
+    return k_align, math.gcd(k_align, v_delta, *v.stride()[:3]), v_delta
 
 
 def _is_gemma3_attention(head_size: int, sliding_window: int) -> bool:
@@ -1430,10 +1482,34 @@ def unified_attention(
         tile_size = TILE_SIZE_DECODE
 
     launch_kwargs: dict[str, int] = {}
+    # SM90 / SM100, window in the V load at head size 256 with BLOCK_M 16 and
+    # the default 4 warps: up to 196 registers per thread leave two CTAs per
+    # SM. Two stages and a 168-register cap keep three (168 * 128 * 3 <= 64K).
+    # Larger heads, BLOCK_M >= 32 and tuned launches keep their defaults.
+    if (
+        sliding_window_val > 0
+        and use_causal
+        and not use_per_seq_causal
+        and not use_td
+        and head_size_padded == 256
+        and BLOCK_M == 16
+        and launch_num_warps is None
+        and current_platform.is_cuda()
+        and (
+            current_platform.is_device_capability_family(90)
+            or current_platform.is_device_capability_family(100)
+        )
+    ):
+        launch_num_stages = 2
+        launch_kwargs["maxnreg"] = 168
     if launch_num_warps is not None:
         launch_kwargs["num_warps"] = launch_num_warps
     if launch_num_stages is not None:
         launch_kwargs["num_stages"] = launch_num_stages
+
+    k_align, v_align, v_cache_delta = 1, 1, 0
+    if k_scale_cache is not None and not use_td:
+        k_align, v_align, v_cache_delta = kv_tile_alignment(k, v)
 
     kernel_unified_attention[grid](
         output_ptr=out,
@@ -1512,6 +1588,9 @@ def unified_attention(
         USE_TD_QO=use_td_qo,
         MM_PREFIX_CLAMP_SW=mm_prefix_clamp_sliding_window,
         WINDOW_SEGMENTS=window_segments,
+        v_cache_delta=v_cache_delta,
+        K_ALIGN=k_align,
+        V_ALIGN=v_align,
         **launch_kwargs,
     )
 

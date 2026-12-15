@@ -7,7 +7,7 @@ from torch import nn
 from transformers import PreTrainedConfig
 
 from vllm.config import get_current_vllm_config
-from vllm.distributed import get_ep_group, get_tensor_model_parallel_world_size
+from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.logger import init_logger
 from vllm.model_executor.layers.activation import SiluAndMul
 from vllm.model_executor.layers.fused_moe import FusedMoEFactory, GateLinear
@@ -140,10 +140,8 @@ class HYV4MoEFused(nn.Module):
         raw_swiglu_limit = getattr(config, "swiglu_limit", 0)
         use_swiglu_clamp = bool(raw_swiglu_limit) and float(raw_swiglu_limit) > 0
         moe_swiglu_limit = float(raw_swiglu_limit) if use_swiglu_clamp else None
-        if routed_input_transform is not None:
-            self.routed_expert_down_proj = routed_input_transform
-        if routed_output_transform is not None:
-            self.routed_expert_up_proj = routed_output_transform
+        self.routed_expert_down_proj = routed_input_transform
+        self.routed_expert_up_proj = routed_output_transform
 
         self.experts = FusedMoEFactory(
             num_experts=self.n_routed_experts,
@@ -172,16 +170,8 @@ class HYV4MoEFused(nn.Module):
         assert reduce_results or self.experts.moe_config.skip_final_all_reduce
         mapping = self.experts.routed_experts.expert_map_manager
         self.ep_size, self.ep_rank = mapping.ep_size, mapping.ep_rank
-        self.ep_group = get_ep_group().device_group if mapping.use_ep else None
         self.n_physical_experts = mapping.global_num_experts
         self.n_local_physical_experts = mapping.local_num_experts
-        local_ids = (
-            list(range(mapping.global_num_experts))
-            if mapping.expert_map is None
-            else (mapping.expert_map >= 0).nonzero().flatten().tolist()
-        )
-        self.physical_expert_start = min(local_ids, default=0)
-        self.physical_expert_end = max(local_ids, default=-1) + 1
         self.prefix = prefix
         if use_swiglu_clamp:
             logger.debug_once(

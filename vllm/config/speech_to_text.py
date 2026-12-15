@@ -50,6 +50,10 @@ class SpeechToTextParams:
     to_language: str | None = None
     """Target language for translation (model-dependent)."""
 
+    transcript_mode: str | None = None
+    """Transcript style, e.g. `"verbatim"` or `"clean"` (model-dependent,
+    validated by `SupportsTranscription.validate_transcript_mode`)."""
+
     extra_args: dict[str, str | int | float | list[str | int | float]] | None = None
     """Request extensions supplied through vllm_xargs."""
 
