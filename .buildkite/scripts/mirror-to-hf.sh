@@ -8,6 +8,11 @@
 
 set -euo pipefail
 
+# A missing step-level secret would prevent the Docker Hub job from starting.
+if [[ -z "${HF_REGISTRY_TOKEN:-}" && -n "${BUILDKITE_JOB_ID:-}" ]]; then
+  HF_REGISTRY_TOKEN=$(buildkite-agent secret get VLLM_HF_REGISTRY_TOKEN) || HF_REGISTRY_TOKEN=""
+fi
+
 if [ -z "${HF_REGISTRY_TOKEN:-}" ]; then
   echo "HF_REGISTRY_TOKEN not set, skipping the Hugging Face mirror"
   exit 0
