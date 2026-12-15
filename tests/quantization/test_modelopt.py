@@ -35,6 +35,8 @@ from vllm.model_executor.layers.fused_moe import RoutedExperts
 from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 from vllm.model_executor.layers.quantization.modelopt import (
     LINEAR_ALGOS,
+    WEIGHT,
+    KNvfp4Static,
     ModelOptFp8Config,
     ModelOptInt8Config,
     ModelOptLinearMethod,
@@ -634,6 +636,34 @@ def test_modelopt_mixed_precision_does_not_quantize_unlisted_fused_sibling():
         config._resolve_quant_algo("model.layers.0.linear_attn.in_proj_qkvz") == "FP8"
     )
     assert config._resolve_quant_algo("model.layers.0.linear_attn.in_proj_ba") is None
+
+
+@pytest.mark.parametrize("text_root", ["model.language_model", "language_model.model"])
+def test_modelopt_mixed_precision_resolves_text_draft_layer(text_root):
+    """A multimodal checkpoint (nvidia/GLM-5.3-Flash-FP4-Local) lists its MTP
+    layer with the language model's layers, as stored or after the target
+    model's hf_to_vllm_mapper; the MTP draft builds it as `model.layers.45`."""
+    mtp = f"{text_root}.layers.45"
+    config = _mixed_precision_config(
+        {
+            f"{mtp}.mlp.experts": {"quant_algo": "W4A16_NVFP4", "group_size": 16},
+            f"{mtp}.mlp.shared_experts.gate_proj": {"quant_algo": "MXFP8"},
+            f"{mtp}.mlp.shared_experts.up_proj": {"quant_algo": "MXFP8"},
+            f"{mtp}.self_attn.q_b_proj": {"quant_algo": "MXFP8"},
+            f"{text_root}.layers.3.mlp.experts": {"quant_algo": "NVFP4"},
+        }
+    )
+    config.packed_modules_mapping = {"gate_up_proj": ["gate_proj", "up_proj"]}
+
+    draft = "model.layers.45"
+    assert config._resolve_quant_algo(f"{draft}.mlp.experts") == "W4A16_NVFP4"
+    assert (
+        config._resolve_quant_algo(f"{draft}.mlp.shared_experts.gate_up_proj")
+        == "MXFP8"
+    )
+    assert config._resolve_quant_algo(f"{draft}.self_attn.q_b_proj") == "MXFP8"
+    assert config._resolve_quant_algo(f"{draft}.self_attn.kv_b_proj") is None
+    assert config._resolve_quant_algo("model.layers.4.mlp.experts") is None
 
 
 @pytest.mark.parametrize("prefix", ["", "model"])
@@ -2199,6 +2229,83 @@ def test_modelopt_block_quant_loads_expert_blocks_with_aligned_tp_slices(
             "w2",
             0,
         )
+
+
+@pytest.mark.parametrize("strict", [False, True])
+def test_nvfp4_fused_shards_with_different_global_scales(strict):
+    # qkv_proj loads with the max scale; a group that needs one scale rejects them.
+    layer = torch.nn.Module()
+    layer.prefix = "model.layers.0.self_attn.qkv_proj"
+    layer.requires_shared_weight_global_scale = strict
+    for name, value in (
+        ("weight_scale", torch.ones(4, 1).to(torch.float8_e4m3fn)),
+        ("weight_scale_2", torch.tensor([0.5, 1.0, 1.0])),
+    ):
+        layer.register_parameter(name, torch.nn.Parameter(value, requires_grad=False))
+    if strict:
+        with pytest.raises(ValueError, match="qkv_proj"):
+            KNvfp4Static().process(layer, WEIGHT)
+    else:
+        KNvfp4Static().process(layer, WEIGHT)
+        assert layer.weight_global_scale.item() == 1.0
+
+
+QKV = "model.layers.0.self_attn.qkv_proj"
+
+
+@pytest.mark.parametrize(
+    ("exclude_modules", "excluded"),
+    [
+        (["*.self_attn.[qkv]_proj"], True),
+        (["*.q_proj"], False),
+        (["model.layers.0.self_attn.q_proj", "*.k_proj", "*.v_proj"], True),
+        (["self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj"], True),
+        (["model.layers.0.self_attn.q_proj"], ValueError),
+    ],
+    ids=["wildcard", "some-shards", "exact-and-wildcard", "substrings", "exact"],
+)
+def test_modelopt_fused_layer_exclusions(exclude_modules, excluded):
+    """A fused layer is excluded when every shard is; exact names that cover
+    only some shards still raise."""
+    config = ModelOptNvFp4Config(
+        is_checkpoint_nvfp4_serialized=True, exclude_modules=exclude_modules
+    )
+    config.packed_modules_mapping = {"qkv_proj": ["q_proj", "k_proj", "v_proj"]}
+    if excluded is ValueError:
+        with pytest.raises(ValueError, match="some but not all shards"):
+            config.is_layer_excluded(QKV)
+    else:
+        assert config.is_layer_excluded(QKV) is excluded
+
+
+def test_directly_quantized_qkv_rejects_partial_exclusion():
+    config = _mixed_precision_config({QKV: {"quant_algo": "NVFP4"}})
+    config.packed_modules_mapping = {"qkv_proj": ["q_proj", "k_proj", "v_proj"]}
+    config.exclude_modules = ["model.layers.0.self_attn.q_proj"]
+    with pytest.raises(ValueError, match="some but not all shards"):
+        config.is_layer_excluded(QKV)
+
+
+def test_modelopt_mixed_precision_group_of_excluded_and_absent_slices():
+    # Layer 1 excludes z_proj and leaves x_proj out of quantized_layers, so its
+    # z_x_proj (registered by layer 0, which quantizes both) stays unquantized.
+    from vllm.model_executor.layers.linear import LinearBase
+
+    nvfp4 = {"quant_algo": "NVFP4"}
+    config = _mixed_precision_config(
+        {
+            "model.layers.0.mixer.z_proj": nvfp4,
+            "model.layers.0.mixer.x_proj": nvfp4,
+        }
+    )
+    config.exclude_modules = ["model.layers.1.mixer.z_proj"]
+    config.packed_modules_mapping = {"z_x_proj": ["z_proj", "x_proj"]}
+    linear = MagicMock(spec=LinearBase)
+    method = config.get_quant_method(linear, "model.layers.0.mixer.z_x_proj")
+    assert isinstance(method, ModelOptLinearMethod)
+    assert method.spec.weight is kNvfp4Static
+    method = config.get_quant_method(linear, "model.layers.1.mixer.z_x_proj")
+    assert isinstance(method, UnquantizedLinearMethod)
 
 
 @pytest.mark.parametrize(
