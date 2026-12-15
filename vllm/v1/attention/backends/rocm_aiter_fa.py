@@ -53,17 +53,13 @@ from vllm.v1.kv_cache_interface import (
 logger = init_logger(__name__)
 
 _PARTITION_SIZE_ROCM = 256
-
-
 _CP_TOKENS_PER_ITER_ROCM = 32 * 1024
 
 
 def _cp_tokens_per_iter_rocm() -> int:
-    val = (
-        envs.VLLM_ROCM_AITER_FA_CP_TOKENS_PER_ITER
-        if envs.is_set("VLLM_ROCM_AITER_FA_CP_TOKENS_PER_ITER")
-        else _CP_TOKENS_PER_ITER_ROCM
-    )
+    if not envs.is_set("VLLM_ROCM_AITER_FA_CP_TOKENS_PER_ITER"):
+        return _CP_TOKENS_PER_ITER_ROCM
+    val = envs.VLLM_ROCM_AITER_FA_CP_TOKENS_PER_ITER
     if val <= 0:
         raise ValueError(
             f"VLLM_ROCM_AITER_FA_CP_TOKENS_PER_ITER must be > 0, got {val}"
@@ -740,11 +736,12 @@ class AiterFlashAttentionMetadataBuilder(
         # and workspace, and its pure prefills keep the BF16 path, while its
         # eligible layers' extends still take the FP8 call.
         self.fp8_extend_query = bool(fp8_query) and all(fp8_query)
+        self.cp_tokens_per_iter = _cp_tokens_per_iter_rocm()
         self.extend_workspace = (
             None
             if self.fp8_extend_query
             else torch.empty(
-                [2, _cp_tokens_per_iter_rocm(), self.num_heads_kv, self.headdim],
+                [2, self.cp_tokens_per_iter, self.num_heads_kv, self.headdim],
                 dtype=self.model_config.dtype,
                 device=device,
             )
@@ -1003,7 +1000,7 @@ class AiterFlashAttentionMetadataBuilder(
             # Split the workspace only among extends that have context to read.
             num_extends_with_context = max(int((computed_kv_lens > 0).sum()), 1)
             max_context_chunk = max(
-                _cp_tokens_per_iter_rocm() // num_extends_with_context, 1
+                self.cp_tokens_per_iter // num_extends_with_context, 1
             )
             num_chunks = (
                 0
