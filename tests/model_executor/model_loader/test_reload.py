@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import gc
+import hashlib
 import importlib.machinery
 import inspect
 import sys
@@ -1651,6 +1652,17 @@ def test_online_quantize_reload(
         assert add_perp < mul_perp
 
 
+def _weight_digests(worker) -> dict[str, str]:
+    model = worker.get_model()
+    tensors = [*model.named_parameters(), *model.named_buffers()]
+    return {
+        name: hashlib.sha256(
+            t.detach().reshape(-1).view(torch.uint8).cpu().numpy()
+        ).hexdigest()
+        for name, t in tensors
+    }
+
+
 @pytest.mark.skipif(_fp8_reload_unsupported(), reason="Requires FP8 support")
 def test_weight_update_restarted_after_a_failed_chunk(monkeypatch, vllm_runner):
     """A trainer whose update fails partway starts a new full update; the model
@@ -1671,7 +1683,6 @@ def test_weight_update_restarted_after_a_failed_chunk(monkeypatch, vllm_runner):
             if name.endswith("q_proj.weight"):
                 raise RuntimeError("trainer lost")
 
-    prompt, mask = ["3 4 = 7"], ["3 4 ="]
     with vllm_runner(
         model_name="Qwen/Qwen3-0.6B",
         quantization="fp8_per_tensor",
@@ -1683,7 +1694,7 @@ def test_weight_update_restarted_after_a_failed_chunk(monkeypatch, vllm_runner):
         gpu_memory_utilization=CacheConfig.DEFAULT_GPU_MEMORY_UTILIZATION,
     ) as runner:
         runner.collective_rpc("reload_weights", kwargs={"weights_path": add_model})
-        clean = runner.generate_prompt_perplexity(prompt, mask=mask)[0]
+        (clean,) = runner.collective_rpc(_weight_digests)
 
         llm = runner.llm
         llm.init_weight_transfer_engine({"init_info": {}})
@@ -1694,7 +1705,8 @@ def test_weight_update_restarted_after_a_failed_chunk(monkeypatch, vllm_runner):
         llm.update_weights({"update_info": {"weights": checkpoint()}})
         llm.finish_weight_update()
 
-        assert runner.generate_prompt_perplexity(prompt, mask=mask)[0] == clean
+        (restarted,) = runner.collective_rpc(_weight_digests)
+        assert restarted == clean
 
 
 class _TwoLayerModel(torch.nn.Module):
