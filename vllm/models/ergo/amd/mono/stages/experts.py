@@ -134,9 +134,10 @@ def _expert(rt, u, local):
     return uniform(fx.min(fx.max(fx.ptr_load(rt["expert"] + u), 0), local - 1))
 
 
-def ug_loads(c, task):
+def ug_loads(c, task, live=None):
     """Task `task`'s w1 operands for this wave (row group 2 g + wave % 2, K
-    quarter wave / 2) and its scale words (a word two steps)."""
+    quarter wave / 2) and its scale words (a word two steps); none read
+    unless `live`."""
     lane, wave, a, rt, local = c["lane"], c["wave"], c["args"], c["rt"], c["local"]
     u, g = task // UG_GROUPS, task % UG_GROUPS
     e = _expert(rt, u, local)
@@ -147,11 +148,11 @@ def ug_loads(c, task):
     rg = 2 * g + wave % 2
     st0 = (wave // 2) * UG_STEPS
     tiles = [
-        _ld4(r_w, L.fp4_tile_dword(rg, H, st0 + i, lane), CM_NT)
+        _ld4(r_w, L.fp4_tile_dword(rg, H, st0 + i, lane), CM_NT, live)
         for i in range(UG_STEPS)
     ]
     words = [
-        _ld1(r_s, L.scale_dword(e, I, H, rg, st0 + 2 * i, lane))
+        _ld1(r_s, L.scale_dword(e, I, H, rg, st0 + 2 * i, lane), 0, live)
         for i in range(UG_STEPS // 2)
     ]
     return tiles, words
@@ -265,18 +266,23 @@ def _red_at(red, w, r, t):
 def run_ug(c, nu):
     """The union's ug tasks over every CTA, from CTA 255 down; the next task's
     weights in flight under this one's MFMAs (the first ones under the x copy
-    into LDS)."""
+    into LDS), and under the CTA's last task the first down slot's w2 tiles
+    and scale words instead (returned for `run_down`)."""
     total = nu * UG_GROUPS
     last = total - 1
     task = c["bid"]
-    ops = ug_loads(c, fx.max(fx.min(task, last), 0))
+    ops = ug_loads(c, fx.max(fx.min(task, last), 0), task < total)
     if const_expr(c["S"] <= TILE_M):
         xq_to_lds(c)
-    while task < total:
-        nxt = ug_loads(c, fx.max(fx.min(task + BLOCKS, last), 0))
+    while task + BLOCKS < total:
+        nxt = ug_loads(c, task + BLOCKS)
         ug_task(c, task, ops)
         ops = nxt
         task = task + BLOCKS
+    w0 = down_wloads(c, fx.Int32(0), nu > 0)
+    if task < total:
+        ug_task(c, task, ops)
+    return w0
 
 
 # ---------------------------------------------------------------- down
@@ -300,8 +306,9 @@ def wait_ug_slot(c, u):
     gpu.barrier()
 
 
-def _load_inter_tile(c, u, tm):
-    """Load `DN_STEPS` of INTER/INTERS for token tile `tm` of slot `u`."""
+def _load_inter_tile(c, u, tm, live_u=None):
+    """Load `DN_STEPS` of INTER/INTERS for token tile `tm` of slot `u` (none
+    read unless `live_u`)."""
     s, lane, wave, rt, local, sp = (
         c["S"],
         c["lane"],
@@ -316,6 +323,8 @@ def _load_inter_tile(c, u, tm):
     tg = fx.min(tm * TILE_M + ti, s - 1)
     k = fx.ptr_load(rt["kof"] + (fx.min(fx.max(u, 0), local - 1) * sp + tg))
     live = (k >= 0) & (tm * TILE_M + ti < s)
+    if const_expr(live_u is not None):
+        live = live & live_u
     pick = tg * TOPK + fx.max(k, 0)
     r_i = rsrc(c["inter"], s * TOPK * I)
     r_is = rsrc(c["inters"], s * TOPK * INTERS_WORDS * 4)
@@ -329,12 +338,18 @@ def _load_inter_tile(c, u, tm):
     return xs
 
 
-def down_loads(c, u):
+def down_loads(c, u, live=None):
     """Slot u's operands for both row groups of this CTA (bid, bid + BLOCKS)
     in this wave's K eighth: w2 tiles + scale words, and for s <= 16 its picks'
-    INTER loaded once and shared across both row groups."""
-    s, bid, lane, wave, a, rt, local = (
-        c["S"],
+    INTER loaded once and shared across both row groups (none read unless
+    `live`)."""
+    xs0 = _load_inter_tile(c, u, 0, live) if c["S"] <= TILE_M else ()
+    return (*down_wloads(c, u, live), xs0)
+
+
+def down_wloads(c, u, live=None):
+    """`down_loads`' w2 tiles and scale words (they do not wait on UGF)."""
+    bid, lane, wave, a, rt, local = (
         c["bid"],
         c["lane"],
         c["wave"],
@@ -349,23 +364,22 @@ def down_loads(c, u):
     st0 = wave * DN_STEPS
     rg0, rg1 = bid, bid + BLOCKS
     tiles0 = [
-        _ld4(r_w, L.fp4_tile_dword(rg0, I, st0 + i, lane), CM_NT)
+        _ld4(r_w, L.fp4_tile_dword(rg0, I, st0 + i, lane), CM_NT, live)
         for i in range(DN_STEPS)
     ]
     tiles1 = [
-        _ld4(r_w, L.fp4_tile_dword(rg1, I, st0 + i, lane), CM_NT)
+        _ld4(r_w, L.fp4_tile_dword(rg1, I, st0 + i, lane), CM_NT, live)
         for i in range(DN_STEPS)
     ]
     words0 = [
-        _ld1(r_s, L.scale_dword(e, H, I, rg0, st0 + 2 * i, lane))
+        _ld1(r_s, L.scale_dword(e, H, I, rg0, st0 + 2 * i, lane), 0, live)
         for i in range(DN_STEPS // 2)
     ]
     words1 = [
-        _ld1(r_s, L.scale_dword(e, H, I, rg1, st0 + 2 * i, lane))
+        _ld1(r_s, L.scale_dword(e, H, I, rg1, st0 + 2 * i, lane), 0, live)
         for i in range(DN_STEPS // 2)
     ]
-    xs0 = _load_inter_tile(c, u, 0) if s <= TILE_M else ()
-    return tiles0, tiles1, words0, words1, xs0
+    return tiles0, tiles1, words0, words1
 
 
 @traced
@@ -467,9 +481,10 @@ def down_slot(c, u, ops):
 
 
 @traced
-def run_down(c, nu):
+def run_down(c, nu, w0):
     """Both row groups of this CTA over every slot u = 0 .. nu - 1 (fused per
-    slot so INTER is read once and next slot's w2 is in flight under 8 MFMAs);
+    slot so INTER is read once and next slot's w2 is in flight under 8 MFMAs;
+    slot 0's w2 is `w0`, from `run_ug`, and nothing past the last slot);
     waits per slot on `ugf` so early CTAs overlap with the ug tail; each pick's
     partial sum of squares over the CTA's 32 rows -> `SSQE[pick][CTA]`."""
     s, tid, bid, rt, local, sp = (
@@ -483,12 +498,12 @@ def run_down(c, nu):
     if nu > 0:
         wait_ug_slot(c, fx.Int32(0))
         u = fx.Int32(0)
-        ops = down_loads(c, fx.Int32(0))
+        ops = (*w0, _load_inter_tile(c, fx.Int32(0), 0) if s <= TILE_M else ())
         while u < nu:
             un = fx.min(u + 1, nu - 1)
             if u + 1 < nu:
                 wait_ug_slot(c, un)
-            nxt = down_loads(c, un)
+            nxt = down_loads(c, un, u + 1 < nu)
             down_slot(c, u, ops)
             ops = nxt
             u = u + 1

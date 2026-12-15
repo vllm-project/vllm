@@ -474,13 +474,13 @@ def build_layer(key: LayerBuild):
                 nu = R.load_union(c)
                 stamp(c, 8)
                 if const_expr(upto >= STAGES.index("ug")):
-                    E.run_ug(c, nu)
+                    w0 = E.run_ug(c, nu)
                     stamp(c, 11)
                     if const_expr(upto == STAGES.index("ug")):
                         E.wait_ug(c, nu)
                         stamp(c, 12)
                 if const_expr(upto >= STAGES.index("down")):
-                    E.run_down(c, nu)
+                    E.run_down(c, nu, w0)
                     stamp(c, 13)
                 if const_expr(upto >= STAGES.index("experts")):
                     dops = [SH.down_loads(c, bid + BLOCKS * j) for j in range(2)]
