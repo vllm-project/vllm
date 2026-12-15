@@ -1342,6 +1342,39 @@ def test_supported_mm_processor_kwargs_is_cached(
     assert calls == 1
 
 
+def test_effective_mm_processor_kwargs_fill_in_processor_defaults():
+    ctx = build_model_context(
+        "Qwen/Qwen2-VL-2B-Instruct",
+        mm_processor_kwargs={"videos_kwargs": {"fps": 1.0}},
+    )
+    info = MULTIMODAL_REGISTRY.create_processor(ctx.model_config).info
+    hf_processor = info.get_hf_processor()
+
+    effective = info._get_effective_mm_processor_kwargs({})
+    merged = info._merge_and_resolve_mm_processor_kwargs({})
+
+    assert effective["videos_kwargs"]["fps"] == 1.0
+    assert (
+        effective["videos_kwargs"]["temporal_patch_size"]
+        == hf_processor.video_processor.temporal_patch_size
+    )
+    assert (
+        effective["images_kwargs"]["merge_size"]
+        == hf_processor.image_processor.merge_size
+    )
+    assert "temporal_patch_size" not in merged["videos_kwargs"]
+
+
+def test_effective_mm_processor_kwargs_apply_processor_level_defaults():
+    ctx = build_model_context("OpenGVLab/InternVL3-1B-hf")
+    info = MULTIMODAL_REGISTRY.create_processor(ctx.model_config).info
+
+    effective = info._get_effective_mm_processor_kwargs({})
+
+    assert info.get_hf_processor().image_processor.crop_to_patches is False
+    assert effective["images_kwargs"]["crop_to_patches"] is True
+
+
 def test_video_frame_limits_read_the_hf_video_processor(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1845,6 +1878,36 @@ def test_processor_inputs_hashes_ignore_unrelated_kwargs():
     assert inputs.get_mm_hashes("test-model", "blake3") == {
         "image": ["uuid:image-uuid"]
     }
+
+
+@pytest.mark.parametrize("video_uuid", [None, "video-uuid"], ids=["no-uuid", "uuid"])
+@pytest.mark.parametrize(
+    "video_media_io_kwargs",
+    [{}, {"num_frames": 16}],
+    ids=["no-video-kwargs", "video-kwargs"],
+)
+def test_processor_inputs_video_hashes_include_image_media_io_kwargs(
+    video_uuid, video_media_io_kwargs
+):
+    """`video/jpeg` frames are decoded with `media_io_kwargs["image"]`, so
+    those options must reach the video hash, also when a uuid is given."""
+    mm_data_items = MultiModalDataParser().parse_mm_data(
+        {"video": [np.zeros((2, 8, 8, 3), dtype=np.uint8)]}
+    )
+
+    def video_hash(background: list[int]) -> str:
+        media_io_kwargs = {"image": {"rgba_background_color": background}}
+        if video_media_io_kwargs:
+            media_io_kwargs["video"] = video_media_io_kwargs
+        return ProcessorInputs(
+            prompt=[],
+            mm_data_items=mm_data_items,
+            mm_uuid_items={"video": [video_uuid]},
+            media_io_kwargs=media_io_kwargs,
+        ).get_mm_hashes("test-model", "blake3")["video"][0]
+
+    white = video_hash([255, 255, 255])
+    assert white != video_hash([0, 0, 0])
 
 
 @pytest.mark.parametrize(
