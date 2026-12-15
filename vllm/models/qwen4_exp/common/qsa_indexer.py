@@ -19,18 +19,24 @@ from typing import ClassVar
 import torch
 from torch import nn
 
-from vllm.config import CacheConfig, VllmConfig
+from vllm.config import (
+    CacheConfig,
+    VllmConfig,
+    get_current_vllm_config_or_none,
+    get_layers_from_vllm_config,
+)
 from vllm.config.cache import CacheDType
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.platforms import current_platform
 from vllm.triton_utils import HAS_TRITON, tl, triton
-from vllm.utils.math_utils import cdiv, round_up
+from vllm.utils.math_utils import cdiv, next_power_of_2, round_up
 from vllm.v1.attention.backend import (
     AttentionBackend,
     AttentionCGSupport,
     AttentionMetadata,
     AttentionMetadataBuilder,
     CommonAttentionMetadata,
+    MultipleOf,
 )
 from vllm.v1.attention.backends.utils import (
     PAD_SLOT_ID,
@@ -44,7 +50,9 @@ from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheLayerConfig,
     KVCacheLayout,
+    KVCacheSpec,
     MLAAttentionSpec,
+    SparseCacheRole,
 )
 
 
@@ -200,7 +208,6 @@ def _metadata_launch_pdl() -> bool:
 @triton.jit(
     do_not_specialize=[
         "num_reqs",
-        "num_mapped_tokens",
         "num_tokens",
         "max_num_work",
         "num_search_steps",
@@ -220,7 +227,6 @@ def _build_qsa_metadata_kernel(
     block_table_stride_0: tl.constexpr,
     block_table_stride_1: tl.constexpr,
     num_reqs,
-    num_mapped_tokens,
     num_tokens,
     max_num_work,
     num_search_steps,
@@ -238,6 +244,9 @@ def _build_qsa_metadata_kernel(
         tl.extra.cuda.gdc_wait()
 
     pid = tl.program_id(0)
+    # Read the mapped-token count on device so that a replayed CUDA graph sees
+    # the padding of the replayed batch, not of the captured one.
+    num_mapped_tokens = tl.load(query_start_loc_ptr + num_reqs)
     token_idx = pid * TOKEN_BLOCK_SIZE + tl.arange(0, TOKEN_BLOCK_SIZE)
     store_mask = token_idx < num_tokens
     mapped = token_idx < num_mapped_tokens
@@ -404,12 +413,51 @@ def build_qsa_metadata_triton(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Build QSA indexer cache and optional pre-indexer work metadata."""
     num_tokens = common_attn_metadata.num_actual_tokens
-    num_mapped_tokens = int(common_attn_metadata.query_start_loc_cpu[-1])
     token_to_req = token_to_req_buffer[:num_tokens]
     logical_positions = logical_positions_buffer[:num_tokens]
     visible_blocks = visible_blocks_buffer[:num_tokens]
     slot_mapping = slot_mapping_buffer[:num_tokens]
-    num_reqs = common_attn_metadata.query_start_loc.shape[0] - 1
+    if num_tokens == 0 and k_work_metadata_buffer is None:
+        return token_to_req, logical_positions, visible_blocks, slot_mapping
+    _launch_qsa_metadata_kernel(
+        common_attn_metadata.query_start_loc,
+        common_attn_metadata.seq_lens,
+        common_attn_metadata.slot_mapping,
+        common_attn_metadata.block_table_tensor,
+        token_to_req,
+        logical_positions,
+        visible_blocks,
+        slot_mapping,
+        k_work_metadata_buffer,
+        storage_block_size=storage_block_size,
+        compress_ratio=compress_ratio,
+        circular_buffer_size=circular_buffer_size,
+        request_capacity=request_capacity,
+    )
+    if circular_buffer_size == 0 and compress_ratio == 1:
+        slot_mapping = common_attn_metadata.slot_mapping[:num_tokens]
+    return token_to_req, logical_positions, visible_blocks, slot_mapping
+
+
+def _launch_qsa_metadata_kernel(
+    query_start_loc: torch.Tensor,
+    seq_lens: torch.Tensor,
+    common_slot_mapping: torch.Tensor,
+    block_table: torch.Tensor,
+    token_to_req: torch.Tensor,
+    logical_positions: torch.Tensor,
+    visible_blocks: torch.Tensor,
+    slot_mapping: torch.Tensor,
+    k_work_metadata_buffer: torch.Tensor | None,
+    *,
+    storage_block_size: int,
+    compress_ratio: int,
+    circular_buffer_size: int,
+    request_capacity: int | None,
+) -> None:
+    """Fill QSA metadata in place; capture-safe given fixed shapes and scalars."""
+    num_tokens = token_to_req.shape[0]
+    num_reqs = query_start_loc.shape[0] - 1
     assert num_reqs > 0
 
     if k_work_metadata_buffer is not None:
@@ -423,10 +471,6 @@ def build_qsa_metadata_triton(
         request_scan_size = 1
         max_num_work = 0
 
-    if num_tokens == 0 and k_work_metadata_buffer is None:
-        return token_to_req, logical_positions, visible_blocks, slot_mapping
-
-    block_table = common_attn_metadata.block_table_tensor
     num_search_steps = int(math.ceil(math.log2(num_reqs)))
     work_search_steps = int(math.ceil(math.log2(num_reqs)))
     # The same grid covers token tiles and, for the compressed cache, work tiles.
@@ -435,9 +479,9 @@ def build_qsa_metadata_triton(
         cdiv(max_num_work, 256) if k_work_metadata_buffer is not None else 0
     )
     _build_qsa_metadata_kernel[(max(num_token_blocks, num_work_blocks, 1),)](
-        common_attn_metadata.query_start_loc,
-        common_attn_metadata.seq_lens,
-        common_attn_metadata.slot_mapping,
+        query_start_loc,
+        seq_lens,
+        common_slot_mapping,
         block_table,
         token_to_req,
         logical_positions,
@@ -447,7 +491,6 @@ def build_qsa_metadata_triton(
         block_table.stride(0),
         block_table.stride(1),
         num_reqs,
-        num_mapped_tokens,
         num_tokens,
         max_num_work,
         num_search_steps,
@@ -462,9 +505,6 @@ def build_qsa_metadata_triton(
         WORK_BLOCK_SIZE=256,
         num_warps=4,
     )
-    if circular_buffer_size == 0 and compress_ratio == 1:
-        slot_mapping = common_attn_metadata.slot_mapping[:num_tokens]
-    return token_to_req, logical_positions, visible_blocks, slot_mapping
 
 
 def _build_qsa_metadata_torch(
@@ -592,6 +632,7 @@ class QSAIndexerMetadata(AttentionMetadata):
     # Task 0 per request also saves the raw-K suffix, even without a complete group.
     # Empty for raw or uncompressed caches.
     k_work_metadata: torch.Tensor  # [num_k_work, 2]
+    common_slot_mapping: torch.Tensor
     num_actual_tokens: int
     num_decodes: int
     num_decode_tokens: int
@@ -609,6 +650,7 @@ class QSAIndexerMetadataBuilder(AttentionMetadataBuilder[QSAIndexerMetadata]):
     """Build QSA metadata from vLLM's cache-group-specific common metadata."""
 
     _cudagraph_support: ClassVar[AttentionCGSupport] = AttentionCGSupport.UNIFORM_BATCH
+    supports_draft_decode_metadata_update = HAS_TRITON
 
     def __init__(
         self,
@@ -721,6 +763,7 @@ class QSAIndexerMetadataBuilder(AttentionMetadataBuilder[QSAIndexerMetadata]):
             logical_positions=logical_positions,
             visible_blocks=visible_blocks,
             k_work_metadata=k_work_metadata,
+            common_slot_mapping=common_attn_metadata.slot_mapping,
             num_actual_tokens=num_tokens,
             num_decodes=num_decodes,
             num_decode_tokens=num_decode_tokens,
@@ -733,11 +776,33 @@ class QSAIndexerMetadataBuilder(AttentionMetadataBuilder[QSAIndexerMetadata]):
             compress_ratio=self.compress_ratio,
         )
 
+    def update_draft_decode_metadata(self, metadata: QSAIndexerMetadata) -> None:
+        if metadata.num_actual_tokens == 0:
+            return
+        build_k_work = not self.is_circular_buffer and self.compress_ratio != 1
+        _launch_qsa_metadata_kernel(
+            metadata.query_start_loc,
+            metadata.seq_lens,
+            metadata.common_slot_mapping,
+            metadata.block_table,
+            metadata.token_to_req,
+            metadata.logical_positions,
+            metadata.visible_blocks,
+            metadata.slot_mapping,
+            metadata.k_work_metadata if build_k_work else None,
+            storage_block_size=self.storage_block_size,
+            compress_ratio=self.compress_ratio,
+            circular_buffer_size=(
+                self.kv_cache_spec.block_size if self.is_circular_buffer else 0
+            ),
+            request_capacity=self.request_capacity if build_k_work else None,
+        )
+
 
 class QSAIndexerBackend(AttentionBackend):
     """Key-only dummy backend for out-of-band QSA indexer cache operations."""
 
-    supported_dtypes: ClassVar[list[torch.dtype]] = [torch.bfloat16]
+    supported_dtypes: ClassVar[list[torch.dtype]] = [torch.bfloat16, torch.float16]
     # fp8 entries allow the optional e4m3 compressed indexer cache.
     supported_kv_cache_dtypes: ClassVar[list[CacheDType]] = [
         "auto",
@@ -759,6 +824,24 @@ class QSAIndexerBackend(AttentionBackend):
     @staticmethod
     def get_builder_cls() -> type[QSAIndexerMetadataBuilder]:
         return QSAIndexerMetadataBuilder
+
+    @classmethod
+    def get_supported_kernel_block_sizes(
+        cls, kv_cache_spec: KVCacheSpec | None = None
+    ) -> list[int | MultipleOf]:
+        """Align the shared attention block to every ring and compression group."""
+        config = get_current_vllm_config_or_none()
+        if kv_cache_spec is not None or config is None:
+            # Per-cache kernels consume the already planned pages directly.
+            return super().get_supported_kernel_block_sizes(kv_cache_spec)
+        caches = get_layers_from_vllm_config(
+            config,
+            _QSAIndexerCache,  # type: ignore[type-abstract]
+        )
+        alignment = math.lcm(
+            *(cache.get_block_size_alignment(config) for cache in caches.values())
+        )
+        return [MultipleOf(alignment)]
 
     @classmethod
     def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:
@@ -817,6 +900,10 @@ class _QSAIndexerCache(nn.Module, AttentionLayerBase):
     def get_attn_backend(self) -> type[AttentionBackend]:
         return QSAIndexerBackend
 
+    def get_block_size_alignment(self, vllm_config: VllmConfig) -> int:
+        """Keep whole compression groups in each compressed-key page."""
+        return self.compress_ratio
+
 
 class QSARawKeyCache(_QSAIndexerCache):
     """Raw BF16 key, optionally followed by exact int64 MRoPE positions."""
@@ -849,14 +936,17 @@ class QSARawKeyCache(_QSAIndexerCache):
             return None
         return self.kv_cache[..., self.rope_position_offset :].view(torch.int64)
 
+    def get_block_size_alignment(self, vllm_config: VllmConfig) -> int:
+        """Round the span up to a power of two for the attention block-size LCM."""
+        return next_power_of_2(self.compress_ratio + vllm_config.num_speculative_tokens)
+
     def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig:
         # Hold the open group's committed keys plus every row a speculative
-        # step stores before acceptance is known, rounded up to whole groups so
+        # step stores before acceptance is known, rounded up to a power of two so
         # the ring divides the attention block size (it joins the LCM that sets
-        # the scheduler block size). Anything narrower lets a rejected draft row
+        # the attention block size). Anything narrower lets a rejected draft row
         # overwrite a committed key the next step needs to close the group.
-        span = self.compress_ratio + vllm_config.num_speculative_tokens
-        capacity = round_up(span, self.compress_ratio)
+        capacity = self.get_block_size_alignment(vllm_config)
         assert self.cache_config.block_size % capacity == 0, (
             f"QSA ring capacity {capacity} must divide the attention block "
             f"size {self.cache_config.block_size}"
@@ -882,6 +972,7 @@ class QSACompressedKeyCache(_QSAIndexerCache):
             head_size=self.head_size,
             dtype=self.dtype,
             tokens_per_state=self.compress_ratio,
+            cache_role=SparseCacheRole.INDEXER,
         )
         return FullAttentionManager.layer_config(spec)
 

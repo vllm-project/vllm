@@ -9,6 +9,7 @@ import functools
 
 import torch
 
+from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 
 # (max tokens, BLOCK_M, BLOCK_N, BLOCK_K, splits, num_warps) for the Muse router
@@ -18,7 +19,12 @@ _CONFIGS_CDNA4 = (
     (64, 64, 32, 128, 32, 2),
     (128, 64, 32, 128, 16, 2),
     (256, 64, 64, 128, 16, 4),
-    (1024, 128, 64, 128, 16, 8),
+    # 128/64/128 exceeds the 160 KiB of LDS on Triton 3.9, so ROCm splits it.
+    *(
+        ((512, 128, 64, 64, 16, 8), (1024, 128, 128, 64, 16, 8))
+        if current_platform.is_rocm()
+        else ((1024, 128, 64, 128, 16, 8),)
+    ),
     (4096, 128, 128, 64, 8, 8),
     (None, 128, 128, 64, 4, 8),
 )
@@ -118,15 +124,18 @@ def _reduce_splits_kernel(
     tl.store(out_ptr + offs, acc, mask=mask)
 
 
-def router_bf16x3_gemm(x: torch.Tensor, planes: torch.Tensor) -> torch.Tensor:
-    """`x @ (planes[0] + planes[1] + planes[2]).T` in fp32."""
+def router_bf16x3_gemm(
+    x: torch.Tensor, planes: torch.Tensor, reduce_splits: bool = True
+) -> torch.Tensor:
+    """`x @ (planes[0] + planes[1] + planes[2]).T` in fp32. Without
+    `reduce_splits`, the `[splits, M, N]` split-K partials, for a consumer that
+    sums them itself."""
     assert x.dtype == torch.bfloat16 and x.is_contiguous()
     m, k = x.shape
     n = planes.shape[1]
     assert planes.shape == (3, n, k)
-    out = torch.empty((m, n), dtype=torch.float32, device=x.device)
     if m == 0:
-        return out
+        return torch.empty((m, n), dtype=torch.float32, device=x.device)
     block_m, block_n, block_k, splits, num_warps = _config(m)
     part = torch.empty((splits, m, n), dtype=torch.float32, device=x.device)
     _router_bf16x3_kernel[(n // block_n, splits, triton.cdiv(m, block_m))](
@@ -142,6 +151,9 @@ def router_bf16x3_gemm(x: torch.Tensor, planes: torch.Tensor) -> torch.Tensor:
         BLOCK_K=block_k,
         num_warps=num_warps,
     )
+    if not reduce_splits:
+        return part
+    out = torch.empty((m, n), dtype=torch.float32, device=x.device)
     block = 1024
     _reduce_splits_kernel[(triton.cdiv(m * n, block),)](
         part, out, m * n, SPLITS=splits, BLOCK=block, num_warps=4

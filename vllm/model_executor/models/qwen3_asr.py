@@ -37,7 +37,6 @@ from vllm.config import ModelConfig, SpeechToTextConfig, VllmConfig
 from vllm.config.multimodal import MultiModalDummyOptions
 from vllm.config.speech_to_text import SpeechToTextParams
 from vllm.inputs import ModalityData, MultiModalDataDict, PromptType, TokensPrompt
-from vllm.logger import init_logger
 from vllm.model_executor.models.interfaces import (
     MultiModalEmbeddings,
     StreamingTranscriptionPostProcessor,
@@ -56,6 +55,7 @@ from vllm.model_executor.models.qwen2_5_omni_thinker import (
 from vllm.model_executor.models.qwen3 import Qwen3ForCausalLM
 from vllm.model_executor.models.qwen3_omni_moe_thinker import (
     Qwen3OmniMoeAudioEncoder,
+    Qwen3OmniMoeAudioEncoderCudaGraphMixin,
 )
 from vllm.model_executor.models.utils import (
     AutoWeightsLoader,
@@ -91,7 +91,6 @@ from vllm.sequence import IntermediateTensors
 from vllm.tokenizers import cached_tokenizer_from_config
 from vllm.transformers_utils.processor import cached_processor_from_config
 
-logger = init_logger(__name__)
 _ASR_TEXT_TAG = "<asr_text>"
 # User-supplied `prompt` / `response_prefix` must not inject extra ChatML turns.
 _CHATML_LIKE_TOKEN = re.compile(r"<\|[^|]+\|>")
@@ -393,6 +392,7 @@ class Qwen3ASRForConditionalGeneration(
     SupportsTranscription,
     SupportsLoRA,
     SupportsEagle3,
+    Qwen3OmniMoeAudioEncoderCudaGraphMixin,
 ):
     # LoRA support
     packed_modules_mapping = {

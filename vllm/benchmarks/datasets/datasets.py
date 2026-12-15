@@ -1598,7 +1598,12 @@ def add_dataset_parser(parser: FlexibleArgumentParser):
         action="store_true",
         help="Trust remote code from huggingface",
     )
-    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=0,
+        help="Random seed for dataset sampling and shuffling.",
+    )
     parser.add_argument(
         "--num-prompts",
         type=int,
@@ -2087,7 +2092,13 @@ def _parse_range_ratio(value: str) -> RangeRatio:
 
 
 # Backends whose endpoint applies the chat template to the prompt it receives.
-CHAT_TEMPLATE_BACKENDS = ("openai-chat", "openai-responses", "vllm-chat")
+CHAT_TEMPLATE_BACKENDS = (
+    "openai-chat",
+    "openai-responses",
+    "vllm-chat",
+    "vllm-systemone",
+    "openai-decisions",
+)
 
 
 def get_samples(
@@ -2206,11 +2217,13 @@ def get_samples(
             or args.hf_name in MultiModalConversationDataset.SUPPORTED_DATASET_PATHS
         ):
             dataset_class = MultiModalConversationDataset
+            args.hf_split = args.hf_split if args.hf_split else "train"
         elif (
             args.dataset_path in ConversationDataset.SUPPORTED_DATASET_PATHS
             or args.hf_name in ConversationDataset.SUPPORTED_DATASET_PATHS
         ):
             dataset_class = ConversationDataset
+            args.hf_split = args.hf_split if args.hf_split else "train"
         elif (
             args.dataset_path in AIMODataset.SUPPORTED_DATASET_PATHS
             or args.hf_name in AIMODataset.SUPPORTED_DATASET_PATHS
@@ -2336,6 +2349,7 @@ def get_samples(
         )
         dataset_mapping = {
             "spec_bench": lambda: SpecBench(
+                random_seed=args.seed,
                 dataset_path=args.dataset_path,
                 category=args.spec_bench_category,
                 disable_shuffle=args.disable_shuffle,
@@ -2433,6 +2447,7 @@ def get_samples(
                 no_oversample=args.no_oversample,
             ),
             "speed_bench": lambda: SpeedBench(
+                random_seed=args.seed,
                 dataset_path=args.dataset_path,
                 dataset_subset=args.speed_bench_dataset_subset,
                 category=args.speed_bench_category,
@@ -2500,14 +2515,19 @@ class CustomDataset(BenchmarkDataset):
 
         # Load the JSONL file
         if self.dataset_path.endswith(".jsonl"):
-            # Keep prompts like "00123" as strings instead of inferring numbers.
+            # Preserve both numeric-looking strings and structured pooling prompts.
             jsonl_data = pd.read_json(
-                path_or_buf=self.dataset_path, lines=True, dtype={"prompt": str}
+                path_or_buf=self.dataset_path, lines=True, dtype={"prompt": object}
             )
 
             # check if the JSONL file has a 'prompt' column
             if "prompt" not in jsonl_data.columns:
                 raise ValueError("JSONL file must contain a 'prompt' column.")
+
+            # Pooling accepts request objects. Other prompts are consumed as text.
+            prompts = jsonl_data["prompt"]
+            text_mask = prompts.map(lambda prompt: not isinstance(prompt, dict))
+            jsonl_data.loc[text_mask, "prompt"] = prompts[text_mask].astype(str)
 
             # Convert each row to a dictionary and append to self.data
             # This will convert the DataFrame to a list of dictionaries
@@ -3793,9 +3813,9 @@ class AIMODataset(HuggingFaceDataset):
     """Dataset class for processing a AIMO dataset with reasoning questions."""
 
     SUPPORTED_DATASET_PATHS = {
-        "AI-MO/aimo-validation-aime",
-        "AI-MO/NuminaMath-1.5",
-        "AI-MO/NuminaMath-CoT",
+        "project-numina/aimo-validation-aime",
+        "project-numina/NuminaMath-1.5",
+        "project-numina/NuminaMath-CoT",
     }
 
     def sample(
@@ -4616,10 +4636,10 @@ class SpeedBench(CustomDataset):
 
     Download the dataset using:
 
-    `curl -LsSf https://raw.githubusercontent.com/NVIDIA-NeMo/Skills/refs/heads/main/nemo_skills/dataset/speed-bench/prepare.py | python3 -`
+    `curl -LsSf https://raw.githubusercontent.com/NVIDIA-NeMo/Gym/refs/heads/main/benchmarks/speed-bench/prepare.py | python3 - --format raw --config all`
     """  # noqa: E501
 
-    DOWNLOAD_SCRIPT_URL = "https://raw.githubusercontent.com/NVIDIA-NeMo/Skills/refs/heads/main/nemo_skills/dataset/speed-bench/prepare.py"
+    DOWNLOAD_COMMAND = "curl -LsSf https://raw.githubusercontent.com/NVIDIA-NeMo/Gym/refs/heads/main/benchmarks/speed-bench/prepare.py | python3 - --format raw --config all"  # noqa: E501
 
     def __init__(self, **kwargs) -> None:
         self.dataset_subset = kwargs.pop("dataset_subset", "qualitative")
@@ -4635,7 +4655,7 @@ class SpeedBench(CustomDataset):
             raise ValueError(
                 f"dataset_path {self.dataset_path} is not a directory. "
                 f"Please make sure to download the dataset from HuggingFace using "
-                f"`curl -LsSf {self.DOWNLOAD_SCRIPT_URL} | python3 -`"
+                f"`{self.DOWNLOAD_COMMAND}`"
             )
 
         self.data = []
@@ -4651,7 +4671,7 @@ class SpeedBench(CustomDataset):
             raise ValueError(
                 "JSONL file must contain a 'messages' column. "
                 "Please make sure to download the dataset from HuggingFace using "
-                f"`curl -LsSf {self.DOWNLOAD_SCRIPT_URL} | python3 -`"
+                f"`{self.DOWNLOAD_COMMAND}`"
             )
 
         for _, row in jsonl_data.iterrows():

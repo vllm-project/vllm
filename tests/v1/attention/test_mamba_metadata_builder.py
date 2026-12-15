@@ -28,7 +28,7 @@ def _make_vllm_config(
         use_replayssm_trackers=False,
         cache_config=SimpleNamespace(
             block_size=block_size,
-            mamba_cache_mode="none",
+            enable_prefix_caching=False,
             use_replayssm=False,
             replayssm_buffer_len=16,
         ),
@@ -38,7 +38,7 @@ def _make_vllm_config(
             static_forward_context={},
         ),
         speculative_config=speculative_config,
-        num_speculative_tokens=num_speculative_tokens,
+        num_spec_tokens_for_verification=num_speculative_tokens,
         parallel_config=SimpleNamespace(decode_context_parallel_size=1),
         scheduler_config=SimpleNamespace(max_num_seqs=max_num_seqs),
         model_config=SimpleNamespace(max_model_len=max_model_len),

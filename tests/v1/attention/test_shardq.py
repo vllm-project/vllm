@@ -14,7 +14,14 @@ from tests.v1.attention.utils import (
     create_common_attn_metadata,
     create_vllm_config,
 )
-from vllm.config import CUDAGraphMode, ModelConfig, VllmConfig, set_current_vllm_config
+from vllm.config import (
+    CompilationConfig,
+    CUDAGraphMode,
+    HiSparseConfig,
+    ModelConfig,
+    VllmConfig,
+    set_current_vllm_config,
+)
 from vllm.distributed.parallel_state import (
     destroy_distributed_environment,
     destroy_model_parallel,
@@ -28,10 +35,234 @@ from vllm.v1.attention.ops.shardq import (
     ShardQMetadata,
     allocate_shardq_buffers,
     build_shardq_split,
+    can_use_sequence_parallel_shardq,
+    sequence_parallel_split,
     shard_q,
     unshard_out,
     zigzag_split,
 )
+
+
+@pytest.mark.parametrize("num_tokens", [1, 7, 8, 9, 1025, 8192])
+@pytest.mark.parametrize("world", [2, 4, 8])
+def test_sp_split_matches_padded_contiguous_input(num_tokens, world):
+    """No query may change owners between the SP projection and attention."""
+    split = sequence_parallel_split(num_tokens, world)
+    chunk = -(-num_tokens // world)
+    assert split.num_decode_tokens == 0
+    assert split.sequence_parallel
+    shards = np.split(split.token_ids, np.cumsum(split.num_tokens_per_rank)[:-1])
+    for rank, ids in enumerate(shards):
+        np.testing.assert_array_equal(
+            ids, np.arange(num_tokens)[rank * chunk : (rank + 1) * chunk]
+        )
+
+
+@pytest.mark.parametrize("sequence_parallel", [False, True])
+@pytest.mark.parametrize(
+    "num_tokens,input_tokens,mode,prefill_limit,capture_limit,expected",
+    [
+        (2000, 3000, CUDAGraphMode.NONE, None, None, False),
+        (3000, 3000, CUDAGraphMode.NONE, None, None, True),
+        (2001, 2002, CUDAGraphMode.NONE, None, None, True),
+        (2001, 2003, CUDAGraphMode.NONE, None, None, False),
+        (2048, 2048, CUDAGraphMode.PIECEWISE, 2048, 1024, False),
+        (2049, 2049, CUDAGraphMode.PIECEWISE, 2048, 4096, True),
+        (2048, 2048, CUDAGraphMode.PIECEWISE, None, 2048, False),
+        (2049, 2049, CUDAGraphMode.PIECEWISE, None, 2048, True),
+        (2048, 2048, CUDAGraphMode.NONE, 2048, 2048, True),
+    ],
+)
+def test_sp_shardq_requires_matching_projection_layout(
+    sequence_parallel,
+    num_tokens,
+    input_tokens,
+    mode,
+    prefill_limit,
+    capture_limit,
+    expected,
+):
+    """Graph capture and DP padding must preserve the local query layout."""
+    metadata = create_common_attn_metadata(
+        BatchSpec(seq_lens=[num_tokens], query_lens=[num_tokens]),
+        block_size=16,
+        device=torch.device("cpu"),
+    )
+    metadata.slot_mapping = torch.nn.functional.pad(
+        metadata.slot_mapping, (0, input_tokens - num_tokens), value=-1
+    )
+    compilation = CompilationConfig(
+        cudagraph_mode=mode,
+        max_prefill_cudagraph_capture_tokens=prefill_limit,
+        max_cudagraph_capture_size=capture_limit,
+    )
+    assert can_use_sequence_parallel_shardq(
+        sequence_parallel, metadata, compilation, 2
+    ) == (sequence_parallel and expected)
+
+
+def _sp_projection_round_trip(rank, world, port, model_path):
+    from vllm import _custom_ops as ops
+    from vllm.model_executor.layers.linear import ColumnParallelLinear
+    from vllm.models.common.ops.sequence_parallel import sp_all_gather, sp_shard
+
+    torch.accelerator.set_device_index(rank)
+    config = VllmConfig(model_config=ModelConfig(model=model_path))
+    config.attention_config.sparse_mla_shard_q_min_tokens = 1
+    with set_current_vllm_config(config):
+        init_distributed_environment(
+            world_size=world,
+            rank=rank,
+            local_rank=rank,
+            distributed_init_method=f"tcp://127.0.0.1:{port}",
+        )
+        ensure_model_parallel_initialized(world, 1)
+        try:
+            with torch.device("cuda"):
+                full_proj = ColumnParallelLinear(
+                    8, 32, bias=False, disable_tp=True, params_dtype=torch.float32
+                )
+                head_proj = ColumnParallelLinear(
+                    8, 32, bias=False, params_dtype=torch.float32
+                )
+            # Dyadic inputs make the GEMM exact despite its different M and N.
+            weight = torch.arange(256, device="cuda").reshape(32, 8).float() / 256
+            full_proj.weight.weight_loader(full_proj.weight, weight)
+            head_proj.weight.weight_loader(head_proj.weight, weight)
+            for tokens in (8, 11, 1025):
+                hidden = torch.arange(tokens * 8, device="cuda").reshape(tokens, 8)
+                hidden = hidden.remainder(16).float() / 16
+                local = sp_shard(hidden)
+                torch.testing.assert_close(
+                    sp_all_gather(local)[:tokens], hidden, rtol=0, atol=0
+                )
+                split = sequence_parallel_split(tokens, world)
+                metadata = ShardQMetadata(
+                    num_decode_tokens=0,
+                    num_tokens_per_rank=split.num_tokens_per_rank.tolist(),
+                    token_ids=torch.from_numpy(split.token_ids).cuda(),
+                    rank_offsets=torch.from_numpy(
+                        np.r_[0, np.cumsum(split.num_tokens_per_rank)]
+                    ).cuda(),
+                    sequence_parallel=True,
+                )
+                local_q = full_proj(local)[0].view(-1, 8, 4)
+                local_q = local_q[: split.num_tokens_per_rank[rank]]
+                restored = unshard_out(local_q, metadata, None)
+                expected = head_proj(hidden)[0].view(tokens, 8 // world, 4)
+                torch.testing.assert_close(restored, expected, rtol=0, atol=0)
+
+                # Cache writes consume all rows on every rank, including the
+                # uneven last shard. Keep packed slice strides and nontrivial
+                # slots to catch accidental local-only writes or row swaps.
+                cache_inputs = torch.arange(tokens * 704, device="cuda")
+                cache_inputs = (
+                    cache_inputs.reshape(tokens, 704).remainder(127).bfloat16() / 128
+                )
+                gathered = sp_all_gather(sp_shard(cache_inputs))[:tokens]
+                slots = torch.arange(tokens, device="cuda", dtype=torch.int64).flip(0)
+                blocks = -(-tokens // 64)
+                scale = torch.ones(1, device="cuda", dtype=torch.float32)
+                for dtype, width in (("auto", 576), ("fp8_ds_mla", 656)):
+                    storage_dtype = torch.bfloat16 if dtype == "auto" else torch.uint8
+                    actual_cache = torch.zeros(
+                        blocks, 64, width, device="cuda", dtype=storage_dtype
+                    )
+                    expected_cache = torch.zeros_like(actual_cache)
+                    for inputs, cache in (
+                        (gathered, actual_cache),
+                        (cache_inputs, expected_cache),
+                    ):
+                        ops.concat_and_cache_mla(
+                            inputs[:, :512],
+                            inputs[:, 512:576],
+                            cache,
+                            slots,
+                            dtype,
+                            scale,
+                        )
+                    torch.testing.assert_close(
+                        actual_cache, expected_cache, rtol=0, atol=0
+                    )
+                actual_index_cache = torch.zeros(
+                    blocks, 64, 132, device="cuda", dtype=torch.uint8
+                )
+                expected_index_cache = torch.zeros_like(actual_index_cache)
+                for inputs, cache in (
+                    (gathered, actual_index_cache),
+                    (cache_inputs, expected_index_cache),
+                ):
+                    ops.indexer_k_quant_and_cache(
+                        inputs[:, 576:].contiguous(), cache, slots, 128, "ue8m0"
+                    )
+                torch.testing.assert_close(
+                    actual_index_cache, expected_index_cache, rtol=0, atol=0
+                )
+
+            # DP ranks with 5000/6000 tokens split into 3000-row microbatches.
+            # The last microbatch has 2000/3000 real tokens, respectively.
+            # Also retain SP when extra padding leaves TP boundaries unchanged.
+            for tokens, padded_tokens in ((2000, 3000), (3000, 3000), (2001, 2002)):
+                common = create_common_attn_metadata(
+                    BatchSpec(seq_lens=[tokens + 128], query_lens=[tokens]),
+                    block_size=16,
+                    device=torch.device("cpu"),
+                )
+                common.slot_mapping = torch.nn.functional.pad(
+                    common.slot_mapping, (0, padded_tokens - tokens), value=-1
+                )
+                split = build_shardq_split(common, config, sequence_parallel=True)
+                assert split is not None
+                metadata = ShardQMetadata(
+                    num_decode_tokens=split.num_decode_tokens,
+                    num_tokens_per_rank=split.num_tokens_per_rank.tolist(),
+                    token_ids=torch.from_numpy(split.token_ids).cuda(),
+                    rank_offsets=torch.from_numpy(
+                        np.r_[0, np.cumsum(split.num_tokens_per_rank)]
+                    ).cuda(),
+                    sequence_parallel=split.sequence_parallel,
+                )
+                # Unique, exactly representable rows expose lost or mislabeled Q.
+                hidden = torch.arange(padded_tokens, device="cuda").float()
+                hidden[tokens:] = -1
+                hidden = hidden[:, None].expand(-1, 8).contiguous()
+                local = sp_shard(hidden)
+                if split.sequence_parallel:
+                    q = full_proj(local)[0].view(-1, 8, 4)
+                    q = q[: split.num_tokens_per_rank[rank]]
+                else:
+                    gathered = sp_all_gather(local)[:tokens]
+                    q = head_proj(gathered)[0].view(tokens, 8 // world, 4)
+                    _, q = shard_q(q, metadata)
+                restored = unshard_out(q, metadata, None)
+                expected = full_proj(hidden[:tokens])[0].view(tokens, 8, 4)
+                torch.testing.assert_close(
+                    q, expected[metadata.local_token_ids], rtol=0, atol=0
+                )
+                torch.testing.assert_close(
+                    restored,
+                    head_proj(hidden[:tokens])[0].view(tokens, 8 // world, 4),
+                    rtol=0,
+                    atol=0,
+                )
+                assert split.sequence_parallel == (tokens != 2000)
+        finally:
+            destroy_model_parallel()
+            destroy_distributed_environment()
+
+
+def test_sp_replicated_query_projection_returns_original_head_shards(tmp_path):
+    """Restore Q head shards through SP and the DP-padding fallback."""
+    if not current_platform.is_cuda() or torch.accelerator.device_count() < 2:
+        pytest.skip("requires two CUDA GPUs")
+    from transformers import DeepseekV2Config
+
+    DeepseekV2Config(
+        architectures=["DeepseekV2ForCausalLM"], index_topk=128
+    ).save_pretrained(tmp_path)
+    mp.spawn(
+        _sp_projection_round_trip, args=(2, get_open_port(), str(tmp_path)), nprocs=2
+    )
 
 
 @pytest.mark.parametrize("world", [2, 4, 8])
@@ -57,9 +288,9 @@ def test_zigzag_split_partitions_tokens(world, lens):
 @pytest.mark.parametrize("num_spec", [0, 2])
 def test_build_shardq_split_after_indexer_decodes(monkeypatch, num_spec):
     """The MLA and indexer builders derive the same split from the batch:
-    requests of at most 1 + num_spec tokens stay head-sharded, and the tokens
-    after them are split once they reach sparse_mla_shard_q_min_tokens and a
-    request is longer than the top-k."""
+    requests the builder classifies as decodes stay head-sharded, and the
+    tokens after them are split once they reach
+    sparse_mla_shard_q_min_tokens and a request is longer than the top-k."""
     monkeypatch.setattr(
         shardq, "get_tp_group", lambda: SimpleNamespace(world_size=4, rank_in_group=1)
     )
@@ -69,11 +300,19 @@ def test_build_shardq_split_after_indexer_decodes(monkeypatch, num_spec):
         block_size=16,
         device=torch.device("cpu"),
     )
-    attention_config = SimpleNamespace(sparse_mla_shard_q_min_tokens=9100)
+    attention_config = SimpleNamespace(
+        sparse_mla_shard_q_min_tokens=9100, hisparse_config=None
+    )
     hf_config = SimpleNamespace(index_topk=5299)
     vllm_config = SimpleNamespace(
+        compilation_config=CompilationConfig(),
         speculative_config=(
-            SimpleNamespace(num_speculative_tokens=num_spec) if num_spec else None
+            SimpleNamespace(
+                num_speculative_tokens=num_spec,
+                max_num_new_slots_for_drafting=0,
+            )
+            if num_spec
+            else None
         ),
         attention_config=attention_config,
         model_config=SimpleNamespace(hf_text_config=hf_config),
@@ -96,6 +335,74 @@ def test_build_shardq_split_after_indexer_decodes(monkeypatch, num_spec):
         device=torch.device("cpu"),
     )
     assert build_shardq_split(short, vllm_config) is None
+
+
+@pytest.mark.parametrize(
+    "query_lens, num_decode_tokens",
+    [([4, 2, 4096], None), ([4, 4, 4096], 8), ([1, 1, 4096], 2)],
+)
+def test_build_shardq_split_uses_hisparse_builder_boundary(
+    monkeypatch, query_lens, num_decode_tokens
+):
+    """Under HiSparse the builder classifies decodes with max_decode_query_len
+    and requires uniform decode lengths. Uniform decodes share the boundary
+    in both derivations; [4, 2, long] diverges and must skip ShardQ."""
+    monkeypatch.setattr(
+        shardq, "get_tp_group", lambda: SimpleNamespace(world_size=4, rank_in_group=1)
+    )
+    vllm_config = SimpleNamespace(
+        compilation_config=CompilationConfig(),
+        speculative_config=SimpleNamespace(
+            num_speculative_tokens=3,
+            max_num_new_slots_for_drafting=0,
+        ),
+        attention_config=SimpleNamespace(
+            hisparse_config=object(), sparse_mla_shard_q_min_tokens=1024
+        ),
+        model_config=SimpleNamespace(hf_text_config=SimpleNamespace(index_topk=2048)),
+    )
+    metadata = create_common_attn_metadata(
+        BatchSpec(seq_lens=[q + 300 for q in query_lens], query_lens=query_lens),
+        block_size=16,
+        device=torch.device("cpu"),
+    )
+    split = build_shardq_split(metadata, vllm_config)
+    if num_decode_tokens is None:
+        assert split is None
+    else:
+        assert split is not None
+        assert split.num_decode_tokens == num_decode_tokens
+        assert split.num_tokens_per_rank.sum() == 4096
+
+
+def test_build_shardq_split_uses_drafting_extra_slots(monkeypatch):
+    """max_decode_query_len includes drafter-added query slots, so a 5-token
+    request is still a decode when the drafter has one extra slot."""
+    monkeypatch.setattr(
+        shardq, "get_tp_group", lambda: SimpleNamespace(world_size=4, rank_in_group=1)
+    )
+    vllm_config = SimpleNamespace(
+        compilation_config=CompilationConfig(),
+        speculative_config=SimpleNamespace(
+            num_speculative_tokens=3,
+            max_num_new_slots_for_drafting=1,
+        ),
+        attention_config=SimpleNamespace(
+            hisparse_config=None, sparse_mla_shard_q_min_tokens=1024
+        ),
+        model_config=SimpleNamespace(hf_text_config=SimpleNamespace(index_topk=2048)),
+    )
+    metadata = create_common_attn_metadata(
+        BatchSpec(
+            seq_lens=[305, 305, 4396],
+            query_lens=[5, 5, 4096],
+        ),
+        block_size=16,
+        device=torch.device("cpu"),
+    )
+    split = build_shardq_split(metadata, vllm_config)
+    assert split is not None
+    assert split.num_decode_tokens == 10
 
 
 def _round_trip(rank, world, port, use_sm, q_dtype, num_decode_tokens):
@@ -169,10 +476,65 @@ def test_shard_q_round_trip(use_sm, q_dtype, num_decode_tokens):
     )
 
 
-def _check_builder_shardq_route(rank, world, port):
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+def test_indexer_build_survives_next_build(monkeypatch):
+    """Building the next step must not change a step's still-queued uploads."""
+    from vllm.v1.attention.backends.mla.indexer import (
+        DeepseekV32IndexerMetadataBuilder,
+    )
+    from vllm.v1.kv_cache_interface import MLAAttentionSpec
+
+    device = torch.device("cuda")
+    config = create_vllm_config(max_model_len=8192)
+    config.model_config.hf_text_config.index_topk = 2048
+    config.compilation_config.static_forward_context = {
+        "indexer": SimpleNamespace(use_shardq=True)
+    }
+    monkeypatch.setattr(
+        shardq, "get_tp_group", lambda: SimpleNamespace(world_size=2, rank_in_group=0)
+    )
+    builder = DeepseekV32IndexerMetadataBuilder(
+        kv_cache_spec=MLAAttentionSpec(
+            block_size=64, num_kv_heads=1, head_size=128, dtype=torch.bfloat16
+        ),
+        layer_names=["indexer"],
+        vllm_config=config,
+        device=device,
+        block_table_width=128,
+    )
+    # On the device up front: a blocking copy would drain the queue below.
+    steps = [
+        create_common_attn_metadata(
+            BatchSpec(seq_lens=[8192, 4096], query_lens=query_lens), 64, device
+        )
+        for query_lens in ([3000, 1200], [700, 900])
+    ]
+
+    def build_and_read(step):
+        """What the step's forward reads, queued right behind its build."""
+        prefill = builder.build(0, step).prefill
+        assert prefill is not None
+        indices = prefill.shardq_gather_indices
+        assert indices is not None
+        chunk = prefill.chunks[0]
+        return [t.clone() for t in (indices, chunk.cu_seqlen_ks, chunk.cu_seqlen_ke)]
+
+    expected = [t.cpu() for t in build_and_read(steps[0])]
+    torch.cuda._sleep(1 << 30)  # keep the uploads queued
+    queued = build_and_read(steps[0])
+    builder.build(0, steps[1])
+    torch.accelerator.synchronize()
+    for got, want in zip(queued, expected):
+        torch.testing.assert_close(got.cpu(), want)
+
+
+def _check_builder_shardq_route(rank, world, port, hisparse=False):
     from vllm.model_executor.layers.attention.mla_attention import MLAAttention
     from vllm.model_executor.layers.linear import ColumnParallelLinear
-    from vllm.v1.attention.backends.mla.flashmla_sparse import FlashMLASparseBackend
+    from vllm.v1.attention.backends.mla.flashmla_sparse import (
+        FlashMLASparseBackend,
+        FlashMLASparseMetadata,
+    )
     from vllm.v1.attention.backends.mla.sparse_utils import SparseMLAPrefillRoute
     from vllm.v1.worker.workspace import init_workspace_manager, reset_workspace_manager
 
@@ -189,6 +551,10 @@ def _check_builder_shardq_route(rank, world, port):
         dtype="bfloat16",
     )
     config.cache_config.cache_dtype = "fp8_ds_mla"
+    if hisparse:
+        config.attention_config.hisparse_config = HiSparseConfig(
+            device_buffer_size=4096,
+        )
     config.model_config = ModelConfig(
         model="deepseek-ai/DeepSeek-V3.2",
         hf_overrides={"num_attention_heads": 32},
@@ -245,18 +611,94 @@ def _check_builder_shardq_route(rank, world, port):
                 assert metadata.prefill is not None
                 expected = (
                     SparseMLAPrefillRoute.SPARSE_MQA
-                    if enabled
+                    if enabled or hisparse
                     else SparseMLAPrefillRoute.DENSE_MHA
                 )
                 assert metadata.prefill.route is expected, metadata.prefill.route
+
+            if hisparse:
+                mixed = create_common_attn_metadata(
+                    BatchSpec(
+                        seq_lens=[301, 364, 2347],
+                        query_lens=[1, 64, 2047],
+                    ),
+                    64,
+                    device,
+                    arange_block_indices=True,
+                )
+                mixed_metadata = builder.build(0, mixed)
+                assert isinstance(mixed_metadata, FlashMLASparseMetadata)
+                assert mixed_metadata.num_decodes == 1
+                assert mixed_metadata.num_decode_tokens == 1
+                assert mixed_metadata.shardq is not None
+                assert mixed_metadata.shardq.num_decode_tokens == 1
+                fp8_metadata = mixed_metadata.fp8_extra_metadata
+                assert isinstance(
+                    fp8_metadata,
+                    FlashMLASparseMetadata.FP8SeparatePrefillDecode,
+                )
+                assert fp8_metadata.is_shardq_local is False
+
+                local = mixed_metadata.shardq.attn_metadata
+                assert isinstance(local, FlashMLASparseMetadata)
+                assert local.num_decodes == 0
+                assert local.num_decode_tokens == 0
+                assert local.prefill is not None
+                assert local.prefill.host_staging_plan is not None
+                assert local.prefill.host_staging_plan.first_request == 1
+
+                expected_ids = mixed_metadata.req_id_per_token[
+                    mixed_metadata.shardq.local_token_ids
+                    + mixed_metadata.num_decode_tokens
+                ]
+                torch.testing.assert_close(
+                    local.req_id_per_token,
+                    expected_ids,
+                    atol=0,
+                    rtol=0,
+                )
+
+                local_fp8 = local.fp8_extra_metadata
+                assert isinstance(
+                    local_fp8,
+                    FlashMLASparseMetadata.FP8SeparatePrefillDecode,
+                )
+                assert local_fp8.is_shardq_local is True
+                assert local_fp8.prefill is not None
+                torch.testing.assert_close(
+                    local_fp8.prefill.request_ids,
+                    local.req_id_per_token - mixed_metadata.num_decodes,
+                    atol=0,
+                    rtol=0,
+                )
+
+                assert fp8_metadata.prefill is not None
+                full_chunks = fp8_metadata.prefill.chunks
+                full_by_start = {chunk.req_start_idx: chunk for chunk in full_chunks}
+                covered = 0
+                for chunk in local_fp8.prefill.chunks:
+                    start, stop = chunk.tokens_slice.start, chunk.tokens_slice.stop
+                    assert 0 <= start < stop <= local_fp8.num_prefill_tokens
+                    covered += stop - start
+                    full_chunk = full_by_start[chunk.req_start_idx]
+                    torch.testing.assert_close(
+                        chunk.block_table, full_chunk.block_table
+                    )
+                    torch.testing.assert_close(
+                        chunk.workspace_starts, full_chunk.workspace_starts
+                    )
+                    assert chunk.chunk_tot_seqlen == full_chunk.chunk_tot_seqlen
+                assert covered == local_fp8.num_prefill_tokens
         finally:
             reset_workspace_manager()
             destroy_model_parallel()
             destroy_distributed_environment()
 
 
-def test_builder_selects_mqa_after_shardq_split():
-    """The real builder must select the route after computing the ShardQ split."""
+@pytest.mark.parametrize("hisparse", [False, True])
+def test_builder_selects_mqa_after_shardq_split(hisparse):
+    """The real builder must select the route after computing the ShardQ split,
+    with and without HiSparse."""
     world = 2
     if not current_platform.is_cuda() or torch.accelerator.device_count() < world:
         pytest.skip("requires two CUDA GPUs for FlashMLA ShardQ")
@@ -265,4 +707,8 @@ def test_builder_selects_mqa_after_shardq_split():
     supported, reason = flashmla.is_flashmla_sparse_supported()
     if not supported:
         pytest.skip(reason)
-    mp.spawn(_check_builder_shardq_route, args=(world, get_open_port()), nprocs=world)
+    mp.spawn(
+        _check_builder_shardq_route,
+        args=(world, get_open_port(), hisparse),
+        nprocs=world,
+    )
