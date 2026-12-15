@@ -223,6 +223,12 @@ class ErgoForCausalLM(nn.Module, SupportsEagle3, MixtureOfExperts):
             if reasons := config_refusals(vllm_config):
                 raise ValueError("Ergo --monokernel: " + "; ".join(reasons))
         self.model = ErgoModel(vllm_config=vllm_config, prefix=f"{prefix}model")
+        if self.use_mono:
+            from .mono.runtime import expert_refusals
+
+            # before the weights load
+            if reasons := expert_refusals(self.model):
+                raise ValueError("Ergo --monokernel: " + "; ".join(reasons))
         self.lm_head = ParallelLMHead(
             config.vocab_size,
             config.hidden_size,

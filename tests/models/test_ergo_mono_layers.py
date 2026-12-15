@@ -41,6 +41,8 @@ def _step(tp: int, rank: int, device, tpx: bool) -> None:
     from vllm.models.ergo.amd.mono import runtime
 
     vc, model, _ = M.build_model(tp, rank, device)
+    # the recipe's experts pass the check made before the weights load
+    assert runtime.expert_refusals(model) == []
     norm_scales = [
         model.layers[i].feed_forward.experts.routed_experts.expert_output_norm_scale
         for i in M.MOE_LAYERS

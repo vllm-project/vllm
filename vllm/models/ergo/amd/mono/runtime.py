@@ -169,6 +169,25 @@ def config_refusals(vllm_config) -> list[str]:
     return reasons
 
 
+def expert_refusals(model) -> list[str]:
+    """The routed experts' backend, known once the layers are built: the launch
+    reads AITER's MXFP4 experts in their shuffled layout."""
+    from ..moe import ErgoAiterMxfp4Experts, ErgoMoE
+
+    for i, layer in enumerate(model.layers):
+        moe = layer.feed_forward
+        if not isinstance(moe, ErgoMoE):
+            continue
+        quant_method = moe.experts.routed_experts.quant_method
+        if getattr(quant_method, "experts_cls", None) is not ErgoAiterMxfp4Experts:
+            reason = (
+                f"layer {i}: routed experts are not AITER's MXFP4 experts "
+                "(VLLM_ROCM_USE_AITER=1 --moe-backend aiter)"
+            )
+            return [reason]
+    return []
+
+
 def launch_widths(vllm_config, decode_query_len: int) -> tuple[int, ...]:
     """The token counts of the FULL decode graphs vLLM captures, as the GPU
     model runner's `CudaGraphManager` picks them, up to `MAX_ROWS`. The launch
