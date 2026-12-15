@@ -540,9 +540,6 @@ class GroupCoordinator:
         assert self_cpu_group is not None
         assert self_device_group is not None
 
-        self.group_ranks = group_ranks
-        self.torch_distributed_backend = torch_distributed_backend
-
         self.cpu_group = self_cpu_group
         self.device_group = self_device_group
 
@@ -610,28 +607,6 @@ class GroupCoordinator:
         # attribute init because some subclasses replicate ``__init__``
         # without calling ``super().__init__``.
         self._pending_isends: deque[tuple[list[Handle], list[torch.Tensor]]] = deque()
-
-    def make_sibling_device_group(self, group_desc: str | None = None) -> ProcessGroup:
-        """Create a new device-side ProcessGroup with the same per-rank membership
-        as this coordinator's `device_group`, but backed by a distinct communicator.
-        This is a collective call: every world rank must invoke it. Used where we
-        want to issue ops that can run concurrently with ops on `device_group`.
-        """
-        from vllm.distributed.utils import get_distributed_timeout_or_none
-
-        device_timeout = get_distributed_timeout_or_none()
-        sibling: ProcessGroup | None = None
-        for ranks in self.group_ranks:
-            pg = torch.distributed.new_group(
-                ranks,
-                backend=self.torch_distributed_backend,
-                group_desc=group_desc,
-                timeout=device_timeout,
-            )
-            if self.rank in ranks:
-                sibling = pg
-        assert sibling is not None
-        return sibling
 
     def create_mq_broadcaster(
         self, writer_rank=0, external_writer_handle=None, blocking=True
@@ -1701,11 +1676,19 @@ def get_dcp_world_size_and_rank(enabled: bool = True) -> tuple[int, int]:
 _PP: GroupCoordinator | None = None
 # This rank alone as a PP group, created when PP > 1 for `single_pp_stage()`.
 _PP_SINGLE_STAGE: GroupCoordinator | None = None
+# The PP group's ranks on a separate communicator, created when PP > 1, so the
+# last rank's per-step broadcasts do not serialize with the inter-stage p2p ops.
+_PP_BROADCAST: GroupCoordinator | None = None
 
 
 def get_pp_group() -> GroupCoordinator:
     assert _PP is not None, "pipeline model parallel group is not initialized"
     return _PP
+
+
+def get_pp_broadcast_group() -> GroupCoordinator:
+    assert _PP_BROADCAST is not None, "PP broadcast group is not initialized"
+    return _PP_BROADCAST
 
 
 @contextmanager
@@ -2414,14 +2397,22 @@ def initialize_model_parallel(
     )
 
     # Build one PP group per rank for `single_pp_stage()`.
-    global _PP_SINGLE_STAGE
+    global _PP_SINGLE_STAGE, _PP_BROADCAST
     assert _PP_SINGLE_STAGE is None, "single-stage PP group is already initialized"
+    assert _PP_BROADCAST is None, "PP broadcast group is already initialized"
     if pipeline_model_parallel_size > 1:
         _PP_SINGLE_STAGE = init_model_parallel_group(
             [[rank] for ranks in group_ranks for rank in ranks],
             get_world_group().local_rank,
             backend,
             group_name="pp_single_stage",
+        )
+        _PP_BROADCAST = init_model_parallel_group(
+            group_ranks,
+            get_world_group().local_rank,
+            backend,
+            group_name="pp_broadcast",
+            use_device_communicator=False,
         )
 
     global _DP
@@ -2640,13 +2631,16 @@ def destroy_model_parallel():
         _PCP.destroy()
     _PCP = None
 
-    global _PP, _PP_SINGLE_STAGE
+    global _PP, _PP_SINGLE_STAGE, _PP_BROADCAST
     if _PP:
         _PP.destroy()
     _PP = None
     if _PP_SINGLE_STAGE:
         _PP_SINGLE_STAGE.destroy()
     _PP_SINGLE_STAGE = None
+    if _PP_BROADCAST:
+        _PP_BROADCAST.destroy()
+    _PP_BROADCAST = None
 
     global _DP, _ENGRAM_DP
     if _ENGRAM_DP and _ENGRAM_DP is not _DP:
