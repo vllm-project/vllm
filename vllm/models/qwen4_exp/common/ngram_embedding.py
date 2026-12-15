@@ -7,6 +7,7 @@ n-gram embedding table can be kept in pinned host memory and looked up through
 Unified Virtual Addressing on any CUDA-alike platform.
 """
 
+import contextlib
 import mmap
 import threading
 import weakref
@@ -19,7 +20,7 @@ import torch.nn.functional as F
 from torch import nn
 
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
-from vllm.config import get_current_vllm_config
+from vllm.config import get_current_vllm_config_or_none
 from vllm.distributed import (
     get_dp_group,
     get_engram_dp_group,
@@ -58,11 +59,7 @@ from vllm.model_executor.parameter import (
     ModelWeightParameter,
     PerTensorScaleParameter,
 )
-from vllm.model_executor.utils import (
-    copy_weight_,
-    is_weights_pre_processed,
-    set_weight_attrs,
-)
+from vllm.model_executor.utils import is_weights_pre_processed, set_weight_attrs
 from vllm.models.deepseek_v41.common.engram import DPSharedEngramStorage
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
@@ -306,13 +303,11 @@ class Qwen4ExpPLEEmbeddingMethod(QuantizeMethodBase):
         row_bytes = layer.embedding_dim * layer.weight.element_size()
         _lookup_ple_embedding_from_pinned_kernel[(ids.numel(),)](
             layer._uva_weight,
-            layer._device_weight if layer._device_rows else layer._uva_weight,
             ids,
             output,
             row_bytes,
             layer.shard_indices.org_vocab_start_index,
             layer.shard_indices.org_vocab_end_index,
-            layer._device_rows,
             BLOCK_D=triton.next_power_of_2(row_bytes),
         )
 
@@ -680,19 +675,15 @@ class Qwen4ExpPLEDeviceEmbedding(Qwen4ExpPLEEmbedding):
 @triton.jit
 def _lookup_ple_embedding_from_pinned_kernel(
     weight_ptr: tl.pointer_type(tl.uint8),  # type: ignore[valid-type]
-    device_weight_ptr: tl.pointer_type(tl.uint8),  # type: ignore[valid-type]  # ty: ignore[invalid-type-form]
     ids_ptr,
     output_ptr: tl.pointer_type(tl.uint8),  # type: ignore[valid-type]
     row_bytes,
     tp_vocab_start,
     tp_vocab_end,
-    device_rows,
     BLOCK_D: tl.constexpr,
 ):
     """Copy TP-owned PLE rows as raw bytes from a CUDA view of pinned host memory.
 
-    Local rows below `device_rows` are read from `device_weight_ptr` instead,
-    and `weight_ptr` starts at local row `device_rows`.
     Byte pointers keep the storage dtype out of the kernel signature, so
     dtypes Triton cannot lower on the GPU (FP8 E4M3FN before SM89) still work.
     """
@@ -700,25 +691,17 @@ def _lookup_ple_embedding_from_pinned_kernel(
     global_idx = tl.load(ids_ptr + row_id)
     in_range = (global_idx >= tp_vocab_start) & (global_idx < tp_vocab_end)
     local_idx = tl.where(in_range, global_idx - tp_vocab_start, 0)
-    on_device = in_range & (local_idx < device_rows)
-    on_host = in_range & (local_idx >= device_rows)
-    host_idx = tl.where(on_host, local_idx - device_rows, 0)
-    device_idx = tl.where(on_device, local_idx, 0)
     offsets = tl.arange(0, BLOCK_D)
     store_mask = offsets < row_bytes
-    host_values = tl.load(
-        weight_ptr + host_idx * row_bytes + offsets,
-        mask=store_mask & on_host,
-        other=0,
-    )
-    device_values = tl.load(
-        device_weight_ptr + device_idx * row_bytes + offsets,
-        mask=store_mask & on_device,
+    load_mask = store_mask & in_range
+    values = tl.load(
+        weight_ptr + local_idx * row_bytes + offsets,
+        mask=load_mask,
         other=0,
     )
     tl.store(
         output_ptr + row_id * row_bytes + offsets,
-        tl.where(on_device, device_values, host_values),
+        values,
         mask=store_mask,
     )
 
@@ -730,6 +713,73 @@ def _unregister_host_table(
     if cudart.cudaHostUnregister(pointer) != 0:
         cudart.cudaGetLastError()
         logger.warning("cudaHostUnregister of the PLE table failed")
+
+
+def _gpu_resident_bytes() -> int:
+    """Bytes of each PLE table that `EngramConfig.gpu_resident_gib` keeps on GPU."""
+    vllm_config = get_current_vllm_config_or_none()
+    if vllm_config is None or vllm_config.engram_config is None:
+        return 0
+    return int(vllm_config.engram_config.gpu_resident_gib * 2**30)
+
+
+class _MappedRange:
+    """Keeps a VMM range mapped while any tensor view of it is alive."""
+
+
+def _split_device_host_table(
+    num_embeddings: int, embedding_dim: int, dtype: torch.dtype, device_bytes: int
+) -> torch.Tensor:
+    """A PLE table in one virtual range: the leading `device_bytes` (rounded up to
+    the allocation granularity) in GPU memory and the rest in host memory on the
+    GPU's NUMA node. Lookups read it like any device tensor; rows in the host part
+    cost the same PCIe reads as a UVA view of a pinned table."""
+    from vllm.distributed.engram_pool.memory import CuMem, device_view
+
+    num_bytes = num_embeddings * embedding_dim * dtype.itemsize
+    device = CuMem(min(device_bytes, num_bytes))
+    host_bytes = num_bytes - min(device.size, num_bytes)
+    host = None
+    cu = device.cu
+    access = cu.CUmemAccessDesc()
+    access.location.type = cu.CUmemLocationType.CU_MEM_LOCATION_TYPE_DEVICE
+    access.location.id = torch.accelerator.current_device_index()
+    access.flags = cu.CUmemAccess_flags.CU_MEM_ACCESS_FLAGS_PROT_READWRITE
+    try:
+        if host_bytes:
+            host = CuMem(host_bytes, host_numa=True)
+        total = device.size + (host.size if host else 0)
+        address = int(device.call(cu.cuMemAddressReserve, total, 0, 0, 0))
+        with contextlib.ExitStack() as rollback:
+            rollback.callback(device.call, cu.cuMemAddressFree, address, total)
+            offset = 0
+            for mem in (device, host):
+                if mem is None:
+                    continue
+                device.call(cu.cuMemMap, address + offset, mem.size, 0, mem.handle, 0)
+                rollback.callback(
+                    device.call, cu.cuMemUnmap, address + offset, mem.size
+                )
+                offset += mem.size
+            device.call(cu.cuMemSetAccess, address, total, [access], 1)
+            unmap = rollback.pop_all()
+    finally:
+        # Once mapped, the mappings keep the physical memory alive.
+        for mem in (device, host):
+            if mem is not None:
+                mem.release(mem.handle)
+    owner = _MappedRange()
+    weakref.finalize(owner, unmap.close)
+    logger.info(
+        "PLE table: %.2f GiB in GPU memory, %.2f GiB in host memory",
+        min(device.size, num_bytes) / 2**30,
+        host_bytes / 2**30,
+    )
+    return (
+        device_view(address, total, owner)[:num_bytes]
+        .view(dtype)
+        .view(num_embeddings, embedding_dim)
+    )
 
 
 def _registered_host_table(
@@ -778,9 +828,6 @@ class Qwen4ExpPLEPinnedHostEmbedding(Qwen4ExpPLEEmbedding):
     """PLE table loaded into pinned CPU memory and looked up through UVA."""
 
     supports_prefetch: ClassVar[bool] = True
-    # Leading local rows held in `_device_weight` instead of host memory.
-    _device_rows: int = 0
-    _device_weight: torch.Tensor | None = None
 
     def __init__(
         self,
@@ -798,6 +845,15 @@ class Qwen4ExpPLEPinnedHostEmbedding(Qwen4ExpPLEEmbedding):
     ) -> None:
         if not is_uva_available():
             raise RuntimeError("Engram CPU offload requires UVA support")
+        if (
+            _gpu_resident_bytes()
+            and type(embedding_method).lookup_from_pinned
+            is not Qwen4ExpPLEEmbeddingMethod.lookup_from_pinned
+        ):
+            raise NotImplementedError(
+                "gpu_resident_gib does not support "
+                f"{type(embedding_method).__name__} PLE tables"
+            )
         super().__init__(
             num_embeddings,
             embedding_dim,
@@ -810,9 +866,12 @@ class Qwen4ExpPLEPinnedHostEmbedding(Qwen4ExpPLEEmbedding):
             data_parallel_rank=data_parallel_rank,
             reduce_results=reduce_results,
         )
-        if not self.weight.is_meta:
+        if self.weight.is_cuda:
+            # A gpu_resident_gib table is already device-addressable.
+            self._uva_weight = self.weight
+        elif not self.weight.is_meta:
             self._uva_weight = current_platform.get_accelerator_view_from_cpu_tensor(
-                self._pinned_rows()
+                self.weight
             )
         self._prefetch_stream: torch.cuda.Stream | None = None
         self._prefetch_buffer: torch.Tensor | None = None
@@ -820,10 +879,6 @@ class Qwen4ExpPLEPinnedHostEmbedding(Qwen4ExpPLEEmbedding):
         self._prefetch_rows = max_total_tokens * self.etp_data_parallel_size
         self._num_ngram_heads = num_ngram_heads
         self._output_dim = num_ngram_heads * self.embedding_dim
-
-    def _pinned_rows(self) -> torch.Tensor:
-        """The pinned host rows that the UVA view covers."""
-        return self.weight
 
     def allocate_embedding_weight(
         self,
@@ -835,6 +890,10 @@ class Qwen4ExpPLEPinnedHostEmbedding(Qwen4ExpPLEEmbedding):
         if torch.get_default_device().type == "meta":
             return torch.empty(
                 num_embeddings, embedding_dim, dtype=dtype, device="meta"
+            )
+        if device_bytes := _gpu_resident_bytes():
+            return _split_device_host_table(
+                num_embeddings, embedding_dim, dtype, device_bytes
             )
         table = _registered_host_table(num_embeddings, embedding_dim, dtype)
         if table is not None:
@@ -977,106 +1036,6 @@ class Qwen4ExpPLEPinnedHostEmbedding(Qwen4ExpPLEEmbedding):
             "Pinned-host PLE embedding requires "
             "start_prefetch() and finalize_prefetch()."
         )
-
-
-class Qwen4ExpPLESplitHostEmbedding(Qwen4ExpPLEPinnedHostEmbedding):
-    """Pinned-host PLE table whose leading rows live in GPU memory.
-
-    With `EngramConfig.gpu_resident_gib`, local rows below `_device_rows` are
-    loaded into a device tensor and only the remaining rows into a registered
-    host table. The full-shape weight is an anonymous mapping that is never
-    written, so it takes no host memory.
-    """
-
-    def __init__(
-        self, *args, embedding_method: Qwen4ExpPLEEmbeddingMethod, **kwargs
-    ) -> None:
-        if (
-            type(embedding_method).lookup_from_pinned
-            is not Qwen4ExpPLEEmbeddingMethod.lookup_from_pinned
-        ):
-            raise NotImplementedError(
-                "gpu_resident_gib does not support "
-                f"{type(embedding_method).__name__} PLE tables"
-            )
-        super().__init__(*args, embedding_method=embedding_method, **kwargs)
-
-    def allocate_embedding_weight(
-        self,
-        num_embeddings: int,
-        embedding_dim: int,
-        dtype: torch.dtype,
-    ) -> torch.Tensor:
-        if torch.get_default_device().type == "meta":
-            return super().allocate_embedding_weight(
-                num_embeddings, embedding_dim, dtype
-            )
-        engram_config = get_current_vllm_config().engram_config
-        assert engram_config is not None
-        row_bytes = embedding_dim * dtype.itemsize
-        # At least one row stays on the host.
-        device_rows = min(
-            int(engram_config.gpu_resident_gib * 2**30) // row_bytes,
-            num_embeddings - 1,
-        )
-        host_rows = num_embeddings - device_rows
-        self._host_weight = _registered_host_table(host_rows, embedding_dim, dtype)
-        if self._host_weight is None:
-            self._host_weight = torch.empty(
-                host_rows, embedding_dim, dtype=dtype, device="cpu", pin_memory=True
-            )
-        self._device_rows = device_rows
-        self._device_weight = torch.empty(device_rows, embedding_dim, dtype=dtype)
-        logger.info(
-            "PLE table: %.2f GiB of rows in %s memory, %.2f GiB pinned in host memory",
-            device_rows * row_bytes / 2**30,
-            self._device_weight.device,
-            host_rows * row_bytes / 2**30,
-        )
-        mapping = mmap.mmap(
-            -1, num_embeddings * row_bytes, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS
-        )
-        return (
-            torch.frombuffer(mapping, dtype=torch.uint8)
-            .view(dtype)
-            .view(num_embeddings, embedding_dim)
-        )
-
-    def _pinned_rows(self) -> torch.Tensor:
-        return self._host_weight
-
-    def weight_loader(
-        self,
-        param: torch.Tensor,
-        loaded_weight: torch.Tensor,
-        checkpoint_start: int | None = None,
-    ) -> None:
-        if param is not self.weight:
-            super().weight_loader(param, loaded_weight, checkpoint_start)
-            return
-        overlap = self._compute_shard_overlap(
-            checkpoint_start=checkpoint_start or 0,
-            checkpoint_rows=loaded_weight.shape[0],
-        )
-        if overlap is None:
-            return
-        start, rows = overlap.destination_start, overlap.row_count
-        source = loaded_weight.narrow(0, overlap.source_start, rows)
-        device_rows = min(max(self._device_rows - start, 0), rows)
-        assert self._device_weight is not None
-        with torch.no_grad():
-            if device_rows:
-                copy_weight_(
-                    self._device_weight.narrow(0, start, device_rows),
-                    source[:device_rows],
-                )
-            if device_rows < rows:
-                copy_weight_(
-                    self._host_weight.narrow(
-                        0, start + device_rows - self._device_rows, rows - device_rows
-                    ),
-                    source[device_rows:],
-                )
 
 
 class Qwen4ExpPLESharedHostEmbedding(Qwen4ExpPLEPinnedHostEmbedding):

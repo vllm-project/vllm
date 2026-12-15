@@ -60,9 +60,6 @@ from vllm.models.qwen4_exp.amd import ple_layer as amd_ple_layer
 from vllm.models.qwen4_exp.amd.ple_layer import (
     Qwen4ExpPLELayer as Qwen4ExpPLELayerAMD,
 )
-from vllm.models.qwen4_exp.common.ngram_embedding import (
-    Qwen4ExpPLESplitHostEmbedding,
-)
 from vllm.models.qwen4_exp.common.ops.ple import ple_conv
 from vllm.models.qwen4_exp.common.ple import (
     PLEShardOverlap,
@@ -1116,51 +1113,53 @@ def test_ple_pinned_embedding_loads_on_cpu_and_looks_up_through_uva(
     )
 
 
-def _resident_bytes(start: int, end: int) -> int:
-    """Resident bytes of this process's mappings inside `[start, end)`."""
-    resident, overlaps = 0, False
-    with open("/proc/self/smaps") as smaps:
-        for line in smaps:
-            if "-" in line.split()[0] and ":" not in line.split()[0]:
-                low, high = (int(x, 16) for x in line.split()[0].split("-"))
-                overlaps = low < end and start < high
-            elif overlaps and line.startswith("Rss:"):
-                resident += int(line.split()[1]) * 1024
-    return resident
+def _backing_location(address: int) -> str:
+    """Name of the CUDA VMM location type backing `address`."""
+    from cuda.bindings import driver as cu
+
+    error, handle = cu.cuMemRetainAllocationHandle(address)
+    assert error == cu.CUresult.CUDA_SUCCESS, error
+    try:
+        error, prop = cu.cuMemGetAllocationPropertiesFromHandle(handle)
+        assert error == cu.CUresult.CUDA_SUCCESS, error
+        return prop.location.type.name
+    finally:
+        cu.cuMemRelease(handle)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @pytest.mark.parametrize("fp8_checkpoint", [False, True])
-def test_ple_split_embedding_matches_pinned_table(
+def test_ple_gpu_resident_table_matches_pinned_table(
     monkeypatch: pytest.MonkeyPatch,
     fp8_checkpoint: bool,
 ) -> None:
-    """`gpu_resident_gib` serves the same rows as the fully pinned table, reads
-    the leading rows from GPU memory, and never touches the full-shape weight."""
+    """`gpu_resident_gib` serves the same rows as the fully pinned table from one
+    VMM range whose leading rows are backed by GPU memory and the rest by host
+    memory."""
     rank = 1
     _mock_etp_group(monkeypatch, world_size=2, rank=rank)
     for module in (embedding_module, parameter_module):
         monkeypatch.setattr(module, "get_tensor_model_parallel_rank", lambda: rank)
         monkeypatch.setattr(module, "get_tensor_model_parallel_world_size", lambda: 2)
-    vllm_config = SimpleNamespace(
-        engram_config=EngramConfig(gpu_resident_gib=4.5 / 1024)
-    )
-    monkeypatch.setattr(
-        ngram_embedding_module, "get_current_vllm_config", lambda: vllm_config
-    )
     dtype = torch.float8_e4m3fn if fp8_checkpoint else torch.bfloat16
     method_cls = (
         Qwen4ExpPLEFp8EmbeddingMethod
         if fp8_checkpoint
         else Qwen4ExpPLEUnquantizedEmbeddingMethod
     )
-    # 512-byte rows: 4.5 MiB keeps 9216 rows on the GPU.
+    # 512-byte rows: 4 MiB (two 2 MiB granules) keeps 8192 rows on the GPU.
     dim, rank_rows = 512 // dtype.itemsize, 3 * 4096
     table = torch.randn(2 * rank_rows, dim).to(dtype)
     layers = []
-    for cls in (Qwen4ExpPLESplitHostEmbedding, Qwen4ExpPLEPinnedHostEmbedding):
+    for gib in (4 / 1024, 0.0):
+        vllm_config = SimpleNamespace(engram_config=EngramConfig(gpu_resident_gib=gib))
+        monkeypatch.setattr(
+            ngram_embedding_module,
+            "get_current_vllm_config_or_none",
+            lambda c=vllm_config: c,
+        )
         with torch.device("cuda:0"):
-            layer = cls(
+            layer = Qwen4ExpPLEPinnedHostEmbedding(
                 2 * rank_rows,
                 dim,
                 params_dtype=torch.bfloat16,
@@ -1177,14 +1176,21 @@ def test_ple_split_embedding_matches_pinned_table(
             )
         layers.append(layer)
     split, pinned = layers
-    assert split._device_rows == 9216
-    assert split._device_weight.device.type == "cuda"
-    host = split.weight.data_ptr()
-    assert _resident_bytes(host, host + split.weight.nbytes) == 0
+    assert split.weight.is_cuda and not pinned.weight.is_cuda
+    row_bytes = dim * dtype.itemsize
+    assert _backing_location(split.weight.data_ptr()) == "CU_MEM_LOCATION_TYPE_DEVICE"
+    assert (
+        _backing_location(split.weight.data_ptr() + 8191 * row_bytes)
+        == "CU_MEM_LOCATION_TYPE_DEVICE"
+    )
+    assert (
+        _backing_location(split.weight.data_ptr() + 8192 * row_bytes)
+        == "CU_MEM_LOCATION_TYPE_HOST_NUMA"
+    )
     ids = torch.tensor(
         [
-            [rank_rows, rank_rows + 9215],
-            [rank_rows + 9216, 2 * rank_rows - 1],
+            [rank_rows, rank_rows + 8191],
+            [rank_rows + 8192, 2 * rank_rows - 1],
             [0, rank_rows - 1],
             [2 * rank_rows + 3, rank_rows + 10000],
         ],

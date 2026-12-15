@@ -55,8 +55,9 @@ class EngramConfig:
 
     gpu_resident_gib: float = Field(default=0.0, ge=0)
     """With cpu_offload, keep the first rows of each Qwen4Exp PLE table, up to
-    this many GiB per rank, in GPU memory, and pin only the remaining rows in
-    host memory. For hosts that cannot pin the whole table. 0 pins it all."""
+    this many GiB per rank, in GPU memory and the remaining rows in host memory,
+    mapped into one CUDA virtual address range. For hosts that cannot pin the
+    whole table. 0 pins it all."""
 
     embedding_across_dp: bool = False
     """Shard embeddings across TP and all DP ranks when enabled.

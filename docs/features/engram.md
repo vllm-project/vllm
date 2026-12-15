@@ -108,15 +108,17 @@ vllm serve deepseek-ai/DeepSeek-V4.1-Flash \
 
 On a host that cannot pin a whole Qwen4Exp PLE table, `gpu_resident_gib`
 keeps the first rows of each table, up to that many GiB per rank, in GPU
-memory and pins only the rest. Lookups stay in one kernel, which reads each
-row from GPU memory or through UVA. The GPU rows come out of the KV cache.
+memory and the rest in host memory. Both are mapped into one CUDA virtual
+address range, so lookups read the table like any device tensor. The GPU rows
+come out of the KV cache.
 
 ```bash
 vllm serve <qwen4exp-checkpoint> --engram-config.gpu_resident_gib 4.5
 ```
 
-It requires CUDA and an unquantized or FP8 table, and is incompatible with
-`disk_offload`, `dp_shared_memory` and `peer_group_size`.
+It requires CUDA with host virtual memory management and an unquantized or
+FP8 table, and is incompatible with `disk_offload`, `dp_shared_memory` and
+`peer_group_size`.
 
 CPU offload requires a GPU with UVA support;
 vLLM fails fast when it is unavailable.
