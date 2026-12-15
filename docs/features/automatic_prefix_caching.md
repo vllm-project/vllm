@@ -47,6 +47,8 @@ For hybrid models, saving a new decode checkpoint moves the previous decode chec
 
 When the retention interval is zero and every limited-context group needs more than one scheduler block of history, the latest decode checkpoint also goes near the front, just behind the checkpoint it supersedes. This favors prompt reuse when the next turn omits generated tokens.
 
+![After D supersedes C, the queue from front to back is X, D for tail first, C, X, P, D for prefer last, and C, D, X, P for prefer prompt.](../assets/design/hybrid_kv_cache_manager/hybrid-prefix-eviction-order.png)
+
 vLLM uses free blocks first. Under pressure, it retires checkpoints in queue order until enough blocks are free. A checkpoint may release no blocks if other checkpoints, requests or transfers still need them. See [Eviction of completed prefixes](../design/hybrid_kv_cache_manager.md#eviction-of-completed-prefixes).
 
 ### Admission headroom
