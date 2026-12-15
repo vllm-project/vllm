@@ -205,6 +205,13 @@ blocks. Other layers and
 batches use the AITER kernels. Muse Spark (128 / 16 heads of 64) is one model with
 this shape. The entry point is `vllm/v1/attention/ops/rocm_gqa_verify.py`.
 
+### FlashInfer Cake
+
+`CAKE` is the `FLASHINFER` backend with its paged decode and prefill calls on
+FlashInfer's Cake FMHA kernels (`backend="cake"`) instead of trtllm-gen, on
+NVIDIA SM100 and SM103 GPUs. FlashInfer picks the Cake route for each call;
+shapes outside Cake's optimized routes run on its slow reference kernel.
+
 ## MiniMax M3 Sparse Attention Backends
 
 Block-sparse GQA backend used by MiniMax M3 sparse ("lightning indexer")
