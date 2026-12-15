@@ -465,7 +465,16 @@ def chunk_gated_delta_rule_fwd_h(
         BT=BT,
         USE_EXP2=use_exp2,
     )
-    key = (H, K, V, BT, k.dtype, gk is None, initial_state is None)
+    key = (
+        H,
+        K,
+        V,
+        BT,
+        k.dtype,
+        gk is None,
+        initial_state is None,
+        checkpoint_state is None,
+    )
     cfg = _fwd_h_cdna3_config(V, N * H, k.device.index, key)
     if cfg is not None:
         _fwd_h_kernel_cdna3[grid](**args, **cfg.all_kwargs())
