@@ -916,8 +916,9 @@ FFmpeg build it was linked against. The shared video decoder applies the
 reference-format checks above before invoking a backend, including when a
 model-specific video loader selects it. TorchCodec 0.17 or newer also applies
 a decoder-level restriction on secondary file and network opens. OpenCV
-(the default), PyNvVideoCodec, and DeepStream rely on the pre-decode format
-checks. Select the TorchCodec backend when you need the decoder itself to
+(the default) runs decoding in a child process to contain native crashes.
+OpenCV, PyNvVideoCodec, and DeepStream rely on the pre-decode format checks
+for reference formats. Select TorchCodec when you need the decoder itself to
 deny secondary I/O. On ROCm images that bundle TorchCodec older than 0.17,
 this requires a compatible TorchCodec source build.
 
@@ -1006,11 +1007,13 @@ preprocessing. For workloads with large videos and relatively light inference,
 such as video tagging, this can alleviate bottlenecks in CPU-based video
 decoders.
 
-!!! warning
+!!! tip
     [CUDA Multi-Process Service (MPS)](https://docs.nvidia.com/deploy/mps/quick-start.html)
-    is required when using this backend. Video decoding runs in the API server
-    process while model serving runs in the engine process, so multiple CUDA
-    processes share the same GPU. Configure and start MPS before starting vLLM.
+    is recommended for the best performance with this backend, but not
+    required. Video decoding runs in the API server processes while model
+    serving runs in the engine process, so multiple CUDA processes share the
+    same GPU; MPS lets them run on it concurrently instead of time-slicing.
+    To use it, start MPS before starting vLLM.
 
 You must also set a positive `--mm-ipc-gpu-memory-gb` value to reserve VRAM for
 video decoding. vLLM carves this budget out of the memory available to the KV
@@ -1199,8 +1202,7 @@ Images with transparency, CMYK or 16-bit images, animated images and
 !!! note
     The `torchcodec` backend requires torchcodec >= 0.16 and falls back to
     Pillow when it is unavailable. Some processors only accept PIL images
-    (e.g. InternVL, DeepSeek-VL2, DeepSeek-OCR, Step3-VL and Kimi-VL) and do
-    not support this backend yet.
+    (e.g. Kimi-K2.5 and Kimi-K3) and do not support this backend yet.
 
 ### Audio Inputs
 

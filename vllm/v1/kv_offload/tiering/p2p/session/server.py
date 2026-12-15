@@ -210,6 +210,9 @@ class _ActiveLookup:
     # Keys still awaiting resolution (HIT_PENDING / RETRY from
     # ``parent.lookup``); re-polled by ``_resolve_pending_lookups``.
     pending: set[OffloadKey] = field(default_factory=set)
+    # HIT_PENDING keys already claimed. A key is claimed again only once it
+    # is no longer landing (say its promotion's transfer failed).
+    claimed_pending: set[OffloadKey] = field(default_factory=set)
     # Absolute deadline (``time.monotonic``). Once reached, remaining
     # ``pending`` keys are force-resolved to MISS so the consumer
     # can fall back instead of waiting on a stuck producer.
@@ -536,25 +539,29 @@ class ServerRole:
         keys: Iterable[OffloadKey],
         parent: ParentManager,
     ) -> list[OffloadKey]:
-        """Poll `keys` against the tiering manager and pin any HITs.
+        """Poll `keys` against the tiering manager and claim what is present.
 
         For each key not already definitively resolved, query
         `parent.lookup` and record the outcome on `lookup`: HIT / MISS
         land in `resolved` and clear `pending`; HIT_PENDING / RETRY park
-        in `pending` for a later serve. Newly-HIT keys are pinned in one
-        batch via `_register_claim` and also returned (for caller logging).
+        in `pending` for a later serve. HIT keys, and HIT_PENDING keys not
+        claimed yet or no longer landing (`parent.is_landing`), are claimed in
+        one `parent.claim_hits` call:
+        lookup never promotes, so the claim is what promotes a key held only
+        by a secondary tier. Keys the claim pins are registered via
+        `_register_claim`, answered HIT, and returned (for caller logging).
 
         Shared by the first-sighting pass (`_process_inbound_lookup`)
         and the re-poll pass (`_resolve_pending_lookups`); callers pass
         a de-duplicated `keys` collection.
         """
-        new_hits: list[OffloadKey] = []
+        claimable: list[OffloadKey] = []
         for h in keys:
             if h in lookup.resolved:
                 continue
             result = parent.lookup(h, lookup.ctx)
             if result is LookupResult.HIT:
-                new_hits.append(h)
+                claimable.append(h)
                 lookup.resolved[h] = True
                 lookup.pending.discard(h)
             elif result is LookupResult.MISS:
@@ -562,20 +569,31 @@ class ServerRole:
                 lookup.pending.discard(h)
             else:
                 lookup.pending.add(h)
-        if new_hits:
-            claim = parent.claim_hits(new_hits, lookup.ctx)
-            if claim.job is not None:
-                self._register_claim(lookup, claim.job)
-            # A HIT evicted before the claim could pin it is pending again.
-            for h in claim.pending_keys:
-                lookup.resolved.pop(h, None)
-                lookup.pending.add(h)
-            # A key no tier holds, or that the primary cannot take back now, is
-            # not served.
-            for h in (*claim.missing_keys, *claim.rejected_keys):
-                lookup.resolved[h] = False
+                if result is LookupResult.HIT_PENDING and (
+                    h not in lookup.claimed_pending
+                    or not parent.is_landing(h, lookup.ctx)
+                ):
+                    claimable.append(h)
+        if not claimable:
+            return []
+        claim = parent.claim_hits(claimable, lookup.ctx)
+        lookup.claimed_pending.update(claimable)
+        if claim.job is not None:
+            self._register_claim(lookup, claim.job)
+            # A key pinned now is served, even if it was pending at lookup.
+            for h in claim.job.keys:
+                lookup.resolved[h] = True
                 lookup.pending.discard(h)
-        return [h for h in new_hits if lookup.resolved.get(h)]
+        # A HIT evicted before the claim could pin it is pending again.
+        for h in claim.pending_keys:
+            lookup.resolved.pop(h, None)
+            lookup.pending.add(h)
+        # A key no tier holds, or that the primary cannot take now, is not
+        # served.
+        for h in (*claim.missing_keys, *claim.rejected_keys):
+            lookup.resolved[h] = False
+            lookup.pending.discard(h)
+        return [h for h in claimable if lookup.resolved.get(h)]
 
     def _process_inbound_lookup(
         self,
@@ -588,8 +606,9 @@ class ServerRole:
         """Resolve one enqueued LookupMsg against `parent`.
 
         For each key, `parent.lookup`, then one `parent.claim_hits`
-        over the HIT keys, pinning them into `add_stored_blocks`.
-        Pending keys park in `_ActiveLookup` for re-polling.
+        over the HIT and HIT_PENDING keys: it pins the readable ones into
+        `add_stored_blocks` and promotes a key held only by a secondary
+        tier. Pending keys park in `_ActiveLookup` for re-polling.
 
         The outbound `LookupRespMsg` is deferred until every key has
         settled to HIT or MISS (or the batch-level `deadline` fires,
@@ -667,10 +686,11 @@ class ServerRole:
         re-calls `parent.lookup` per still-pending key, moving HIT/MISS
         results into `resolved`. If `deadline` has passed, remaining
         `pending` keys are force-resolved to MISS so the consumer
-        can fall back instead of waiting on a stuck producer. Newly-HIT
-        keys are pinned via `parent.claim_hits` in one call per
-        affected lookup. Lookups whose `pending` empties out get their
-        aggregated LookupRespMsg sent by `_finalize_lookup`.
+        can fall back instead of waiting on a stuck producer. Present
+        keys are claimed via `parent.claim_hits` in one call per
+        affected lookup (see `_poll_lookup_keys`). Lookups whose
+        `pending` empties out get their aggregated LookupRespMsg sent by
+        `_finalize_lookup`.
         """
         st = self._requests.get(kv_request_id)
         if st is None or not st.lookups:
