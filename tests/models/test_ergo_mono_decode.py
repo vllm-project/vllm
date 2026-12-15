@@ -155,9 +155,6 @@ def _config(**over):
 
 @pytest.fixture
 def refusals(monkeypatch):
-    from vllm.platforms import current_platform
-
-    monkeypatch.setattr(current_platform, "is_rocm", lambda: True)
     # the GPU and FlyDSL checks: test_amd_mono.py runs on the device
     monkeypatch.setattr(runtime, "_device_refusals", lambda: [])
     return lambda **over: runtime.config_refusals(_config(**over))
@@ -195,16 +192,14 @@ def test_unservable_deployments_are_refused(refusals, over, reason):
 
 
 def test_every_reason_is_reported(refusals, monkeypatch):
-    from vllm.platforms import current_platform
-
-    monkeypatch.setattr(current_platform, "is_rocm", lambda: False)
+    monkeypatch.setattr(runtime, "_device_refusals", lambda: ["needs CDNA4 (gfx950)"])
     got = refusals(
         pipeline_parallel_size=2,
         enable_eplb=True,
         cudagraph_mode=CUDAGraphMode.PIECEWISE,
     )
     assert got == [
-        "needs ROCm",
+        "needs CDNA4 (gfx950)",
         "no pipeline or data parallelism",
         "no EPLB or sequence-parallel MoE",
         "needs FULL CUDA graphs for decode",
@@ -266,11 +261,6 @@ def test_one_kv_head_takes_any_block_size(kv_target):
 )
 def test_other_caches_are_left_to_the_attention(kv_target, cache, slots):
     assert kv_target(cache, slots=slots) == (0,)
-
-
-def test_kv_insert_can_be_turned_off(kv_target, monkeypatch):
-    monkeypatch.setenv("VLLM_ERGO_MONO_KV", "0")
-    assert kv_target(_cache()) == (0,)
 
 
 class _Attention:
@@ -484,14 +474,13 @@ def test_unbuildable_launches_are_refused(over, what):
         dict(tokens=7, tp=4),
     ],
 )
-def test_launch_compiles(key):
+def test_launch_compiles(key, monkeypatch):
     """The builds the recipe and its options take compile for gfx950 (no
-    launch: the GPU tests run them)."""
+    launch: the GPU tests run them), on any host: FlyDSL's own target
+    override."""
     flyc = pytest.importorskip("flydsl.compiler")
-    from vllm.models.ergo.amd.mono.common.arch import ARCH
     from vllm.models.ergo.amd.mono.layer import ABI, LayerBuild, build_layer
 
-    if ARCH != "gfx950":
-        pytest.skip("builds for gfx950 (VLLM_ERGO_MONO_ARCH=gfx950 without one)")
+    monkeypatch.setenv("FLYDSL_GPU_ARCH", "gfx950")
     launch = build_layer(LayerBuild(**{"kv_block_size": 64, "eps": 1e-12, **key}))
     flyc.compile(launch, *[0] * len(ABI), compile_only=True)

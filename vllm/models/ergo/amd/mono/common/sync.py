@@ -80,8 +80,8 @@ def _spin(load_all, pending, guarded=True, first=None):
         return v
     stop = fx.Int32(0)  # 1: this wait timed out; 2: a failure elsewhere
     if const_expr(g.fault_site == site):
-        # VLLM_ERGO_MONO_FAULT_INJECT: once armed, this rank stalls here until the
-        # deadline
+        # a test build's fault injection (`LayerBuild.fault_site`): once armed,
+        # this rank stalls here until the deadline
         armed = g.armed()
         t0 = guard.clock()
         deadline = deadline_of()

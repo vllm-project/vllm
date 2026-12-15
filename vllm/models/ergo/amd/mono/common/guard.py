@@ -23,7 +23,7 @@ word  meaning
 1-2   the deadline in clock ticks (int64), written by the host at build
 3     `deadline`: 1 + the site of the first wait on this GPU that timed out
 4     `peer`: set when a wait saw a failure elsewhere
-5     `fault`: set by the test fault injection (`VLLM_ERGO_MONO_FAULT_INJECT`)
+5     `fault`: set by a test build's fault injection (`LayerBuild.fault_site`)
 ====  ======================================================================
 
 A rank's error flags are `FLAG_WORDS` words at `flags_offset` of each rank's
@@ -31,7 +31,6 @@ peer buffer: rank r writes word r of every rank's flags, its own too.
 """
 
 import contextlib
-import os
 
 import flydsl.expr as fx
 from aiter.ops.flydsl.kernels import buffer_ops as bo
@@ -73,18 +72,6 @@ def deadline_ticks(seconds: float) -> int:
             f"use at most {MAX_DEADLINE_TICKS // CLOCK_HZ} s"
         )
     return ticks
-
-
-def fault_injection(rank: int) -> tuple[int, int] | None:
-    """This rank's test fault injection from `VLLM_ERGO_MONO_FAULT_INJECT`
-    (`rank:site[:after]`): (site, after), or None.
-
-    Once `after` launches have run, the wait at `site` stalls until it times out."""
-    spec = os.environ.get("VLLM_ERGO_MONO_FAULT_INJECT", "")
-    if not spec:
-        return None
-    r, site, after = (spec.split(":") + ["0", "0"])[:3]
-    return (int(site or 0), int(after or 0)) if int(r) == rank else None
 
 
 def stop_launch():

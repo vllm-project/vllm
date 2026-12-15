@@ -115,10 +115,8 @@ def _config(checkpoint, tp=8, ep=True, eager=False, **mono) -> VllmConfig:
 def _refusals(config: VllmConfig) -> list[str]:
     from vllm.models.ergo.amd.mono.runtime import config_refusals
 
-    platform = [] if current_platform.is_rocm() else ["needs ROCm"]
-    reasons = config_refusals(config)
-    assert reasons[: len(platform)] == platform
-    return reasons[len(platform) :]
+    # the GPU's own checks pass on a gfx950 host (`amd/` is ROCm only)
+    return config_refusals(config)
 
 
 def test_config_accepts_the_checkpoint_at_tep8(checkpoint) -> None:

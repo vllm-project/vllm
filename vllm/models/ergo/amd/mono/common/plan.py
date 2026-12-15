@@ -21,10 +21,7 @@ from pathlib import Path
 import msgspec
 
 # ---------------------------------------------------------------- execution model
-from vllm.models.ergo.amd.mono.common.arch import BLOCKS, WAVE  # noqa: E402
-
-THREADS = 512
-WAVES = THREADS // WAVE
+from vllm.models.ergo.amd.mono.base import BLOCKS, THREADS, WAVES  # noqa: E402,F401
 
 
 def first_task(bid, base):

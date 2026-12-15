@@ -11,7 +11,6 @@ the launches for every width compile before graph capture."""
 
 from __future__ import annotations
 
-import os
 import weakref
 
 import torch
@@ -36,12 +35,10 @@ FRONT_ABI = ("w_qkv", "q_norm_w", "k_norm_w", "cos_sin", "positions", "q_out", "
 def _kv_target(attn, kvh: int, block_size: int):
     """(kv mode, cache, slot mapping, k scale, v scale) for the launch to
     insert the next layer's k / v itself: `[blocks, kvh, block_size, 2 D]`
-    contiguous (bf16: 1, fp8: 2); (0, ...) otherwise (`VLLM_ERGO_MONO_KV=0`),
-    and the attention updates its cache."""
+    contiguous (bf16: 1, fp8: 2); (0, ...) otherwise, and the attention
+    updates its cache."""
     from vllm.model_executor.layers.attention.attention import get_attention_context
 
-    if os.environ.get("VLLM_ERGO_MONO_KV", "1") != "1":
-        return (0,)
     _, layer, cache, slots = get_attention_context(attn.layer_name)
     if (
         slots is None
@@ -75,42 +72,39 @@ def deadline_s(vllm_config) -> float:
 
 
 def _device_refusals() -> list[str]:
-    """The GPU and FlyDSL: the launch keeps one CTA resident on every compute
-    unit, so a partitioned GPU (fewer compute units) cannot run it."""
-    import importlib.util
-
-    from .common.arch import GFX950_BLOCKS
+    """The GPU and FlyDSL: the kernels are CDNA4 (gfx950) code, and the launch
+    keeps one CTA resident on every compute unit, so a partitioned GPU (fewer
+    compute units) cannot run it."""
+    from vllm.platforms import current_platform
+    from vllm.platforms.rocm import get_cdna_version
 
     reasons = []
-    if importlib.util.find_spec("flydsl") is None:
-        reasons.append("needs FlyDSL")
-    if torch.cuda.is_available():
-        props = torch.cuda.get_device_properties(
-            torch.accelerator.current_device_index()
-        )
-        arch = props.gcnArchName.split(":")[0]
-        if arch == "gfx950" and props.multi_processor_count < GFX950_BLOCKS:
-            reasons.append(
-                f"needs all {GFX950_BLOCKS} compute units of the gfx950 "
-                f"(the device has {props.multi_processor_count}: partitioned?)"
+    if get_cdna_version() != 4:
+        reasons.append("needs CDNA4 (gfx950)")
+    try:
+        from .base import BLOCKS
+    except ImportError as err:
+        reasons.append(f"needs FlyDSL and AITER's FlyDSL helpers ({err})")
+    else:
+        if torch.cuda.is_available():
+            cus = current_platform.num_compute_units(
+                torch.accelerator.current_device_index()
             )
-        elif arch != "gfx950" and not arch.startswith("gfx125"):
-            reasons.append(f"needs gfx950 or gfx1250 (the device is {arch})")
+            if cus < BLOCKS:
+                reasons.append(
+                    f"needs {BLOCKS} compute units, the GPU has {cus} (partitioned?)"
+                )
     return reasons
 
 
 def config_refusals(vllm_config) -> list[str]:
-    from vllm.platforms import current_platform
-
+    """Why this deployment cannot run the launch (every reason). `amd/` is
+    imported on ROCm only (`vllm/models/ergo/__init__.py`)."""
     from . import layout as L
 
     pc = vllm_config.parallel_config
     hf = vllm_config.model_config.hf_config
-    reasons = []
-    if not current_platform.is_rocm():
-        reasons.append("needs ROCm")
-    else:
-        reasons += _device_refusals()
+    reasons = _device_refusals()
     if pc.tensor_parallel_size not in L.SUPPORTED_TPS or not pc.enable_expert_parallel:
         reasons.append(f"needs TP in {L.SUPPORTED_TPS} with expert parallelism")
     if pc.pipeline_parallel_size != 1 or pc.data_parallel_size != 1:
@@ -421,7 +415,7 @@ class ErgoMono:
                 / 2**30,
             )
         # the next layer's q, k, v from the launch when that layer is a launch
-        # too (`VLLM_ERGO_MONO_FRONT=0`: its stock front)
+        # too
         cos_sin = next(
             ly.attention.rotary_emb.cos_sin_cache
             for ly in model.layers
@@ -434,7 +428,6 @@ class ErgoMono:
             )
             for i in self.tensors
             if i + 1 in self.tensors
-            and os.environ.get("VLLM_ERGO_MONO_FRONT", "1") == "1"
         }
         for key in self.keys.values():
             build_layer(key)

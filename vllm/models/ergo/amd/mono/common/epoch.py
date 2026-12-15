@@ -12,13 +12,13 @@ from aiter.ops.flydsl.kernels.kernels_common import kernel_signature
 from flydsl.expr import const_expr, gpu
 from flydsl.expr.typing import T
 
+from vllm.models.ergo.amd.mono.base import BLOCKS
 from vllm.models.ergo.amd.mono.common.guard import GUARD_WORDS
 from vllm.models.ergo.amd.mono.common.ops import (
     CM_DEV,
     global_ptr,
     rsrc,
 )
-from vllm.models.ergo.amd.mono.common.plan import BLOCKS
 from vllm.models.ergo.amd.mono.common.sync import _spin
 
 
