@@ -415,6 +415,23 @@ def test_derender_completion_accepts_empty_token_ids_on_abort(tokenizer):
     assert completion_tokens == 0
 
 
+@pytest.mark.parametrize("token_ids", [[], None])
+def test_derender_chat_rejects_empty_or_null_token_ids_when_not_aborted(
+    tokenizer, token_ids
+):
+    """Non-abort empty token_ids and null token_ids must still raise ValueError."""
+    derenderer = _make_derenderer(tokenizer)
+    request = ChatCompletionRequest(
+        model=MODEL_NAME, messages=[{"role": "user", "content": "Hello"}]
+    )
+    response = GenerateTokensResponse.model_validate(
+        _make_generate_response(token_ids, finish_reason="stop")
+    )
+
+    with pytest.raises(ValueError, match="has empty or null token_ids"):
+        derenderer._derender_chat(response, request)
+
+
 def test_derender_chat_echo_includes_refusal_parts(tokenizer):
     """`echo` takes text from every text-like part, as chat parsing does, not
     only parts with a `text` key."""

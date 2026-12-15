@@ -336,7 +336,11 @@ class OnlineDerenderer:
         role = self._response_role(chat_request)
 
         for choice in generate_response.choices:
-            token_ids = choice.token_ids or []
+            if choice.token_ids is None or (
+                not choice.token_ids and choice.finish_reason != "abort"
+            ):
+                raise ValueError(f"choice {choice.index} has empty or null token_ids")
+            token_ids = choice.token_ids
 
             resolved_logprobs = (
                 _resolve_logprobs(
@@ -1149,7 +1153,14 @@ class OnlineDerenderer:
             )
             prompt_logprobs = _resolve_prompt_logprobs(gen.prompt_logprobs, tokenizer)
             for choice in gen.choices:
-                token_ids = choice.token_ids or []
+                if choice.token_ids is None or (
+                    not choice.token_ids and choice.finish_reason != "abort"
+                ):
+                    raise ValueError(
+                        f"choice {choice.index} in response {gen.request_id} "
+                        "has empty or null token_ids"
+                    )
+                token_ids = choice.token_ids
 
                 decoded_text, stop_reason = self._decode_output(
                     tokenizer,
