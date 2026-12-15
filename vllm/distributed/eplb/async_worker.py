@@ -29,7 +29,6 @@ from .eplb_communicator import EplbCommunicator
 from .eplb_utils import device_stream
 from .migration_scheduler import MigrationFlow, schedule_migration_batches_for_layers
 from .policy import AbstractEplbPolicy, EplbStats
-from .policy_process import EplbPolicyProcess
 from .rebalance_execute import TransferMetadata, transfer_layer
 
 if TYPE_CHECKING:
@@ -38,7 +37,6 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 AsyncEplbJob = Callable[[torch.Stream], Any]
-EplbPlanner = AbstractEplbPolicy | EplbPolicyProcess
 
 
 class AsyncEplbExecutor:
@@ -93,7 +91,7 @@ class AsyncEplbExecutor:
             del item, future, job
 
 
-@dataclass
+@dataclass(slots=True)
 class AsyncEplbPlan:
     """Old and new placement of one model, on CPU."""
 
@@ -110,12 +108,12 @@ class AsyncEplbLayerResult:
     transfer_metadata: TransferMetadata
 
 
-@dataclass
+@dataclass(slots=True)
 class Idle:
     """No cycle; ready for the next one."""
 
 
-@dataclass
+@dataclass(slots=True)
 class Running:
     """The job of the first layer in `layers_left` is submitted or finished."""
 
@@ -127,14 +125,14 @@ class Running:
     start_time: float = 0.0
 
 
-@dataclass
+@dataclass(slots=True)
 class Finishing:
     """Every layer is applied; the vote on the last one is not read yet."""
 
     apply_vote: Future
 
 
-@dataclass
+@dataclass(slots=True)
 class Failed:
     """The cycle failed on some rank; every call raises until a reset."""
 
@@ -150,7 +148,7 @@ class AsyncEplbRunner:
     """
 
     def __init__(
-        self, device_index: int, policy: EplbPlanner, migration_batching: bool
+        self, device_index: int, policy: AbstractEplbPolicy, migration_batching: bool
     ) -> None:
         self._executor = AsyncEplbExecutor(device_index, get_ep_group().rank_in_group)
         self._policy = policy
@@ -170,7 +168,7 @@ class AsyncEplbRunner:
         """Start a cycle of the given models and their load stats. Every EP rank
         must call this in the same step.
         """
-        self.check_apply()
+        self.raise_if_failed()
         assert isinstance(self._state, Idle)
         self._stop = threading.Event()
         running = Running(
@@ -191,12 +189,12 @@ class AsyncEplbRunner:
         self._submit_job(running, None, main_stream_done, error)
         self._state = running
 
-    def check_apply(self) -> None:
-        """Raise on every rank if the last layer failed to apply on any rank.
+    def raise_if_failed(self) -> None:
+        """Raise on every rank if the cycle failed on any rank.
 
-        Called before every forward, so that none runs on placements that
-        differ. The workers vote right after the apply, while this thread
-        prepares the forward, so it normally does not wait here.
+        Reads the vote on the last apply, waiting for it if needed. Called before
+        every forward, so that none runs on placements that differ. The workers
+        vote while this thread prepares the forward, so it normally does not wait.
         """
         state = self._state
         if isinstance(state, Failed):
@@ -214,7 +212,7 @@ class AsyncEplbRunner:
         """Apply the layer if every rank finished its job. Called by every EP
         rank once per step; raises on every rank if a job failed on any rank.
         """
-        self.check_apply()
+        self.raise_if_failed()
         if isinstance(self._state, Running) and self._all_ranks_done(self._state):
             self._finish_layer(self._state)
 
@@ -236,7 +234,7 @@ class AsyncEplbRunner:
         the workers no longer use the EP groups and the expert buffer. Applies
         nothing; a full rearrange is expected to follow.
         """
-        self.check_apply()
+        self.raise_if_failed()
         if not isinstance(self._state, Running):
             return
         logger.info("Draining the async EPLB cycle")
@@ -372,7 +370,7 @@ class AsyncEplbRunner:
 
 def _plan(
     stream: torch.Stream | None,
-    policy: EplbPlanner,
+    policy: AbstractEplbPolicy,
     eplb_stats: EplbStats,
     physical_to_logical_map: torch.Tensor,
     migration_batching: bool,
@@ -437,7 +435,7 @@ def transfer_layer_to_buffer(
     stream: torch.Stream | None,
     *,
     plan: AsyncEplbPlan | None,
-    policy: EplbPlanner,
+    policy: AbstractEplbPolicy,
     eplb_stats: EplbStats | None,
     physical_to_logical_map: torch.Tensor,
     migration_batching: bool,

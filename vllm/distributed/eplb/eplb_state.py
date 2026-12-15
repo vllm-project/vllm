@@ -688,7 +688,7 @@ class EplbState:
 
         """
         if self.async_runner is not None:
-            self.async_runner.check_apply()
+            self.async_runner.raise_if_failed()
         model_state = self.model_states.get(hash_config_cached(model_config))
         if model_state is None or model_state.num_unpadded_tokens_tensors is None:
             return
