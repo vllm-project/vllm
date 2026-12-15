@@ -487,7 +487,7 @@ def test_rdna_prefers_built_page_size():
     assert any(v.page_size == 16 for v in hip.variants())
 
 
-@requires_gfx1151
+@requires_gfx115x_or_rdna4
 def test_window_covering_max_model_len_runs_kernels(vllm_runner, monkeypatch):
     """Phi-4-mini sets sliding_window 262144, past its max_model_len; such a
     window is full attention, so no call falls back to Triton."""
@@ -792,7 +792,7 @@ def test_prefill_plan_covers_every_tile_once(batch, window):
     """The work list covers every tile once, heaviest first, within the
     scratch's bounds."""
     target = 160
-    v = hip.prefill_variant_for(32, 8, 128, 16, 1, 0, torch.float16, 128)
+    v = hip.prefill_variant_for(32, 8, 128, 16, HND, 0, torch.float16, 128)
     # The most counters and partials the bounds allow.
     lens = (
         [(1, 32768)] * 19 + [(16, 16)] if batch == "at the bound" else _BATCHES[batch]
