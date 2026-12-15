@@ -262,8 +262,6 @@ def _prepare_megamoe_inputs_kernel(
                 mask=token_mask[:, None],
             )
 
-        # Shared-expert TMA loads need MN-major scales permuted by the runtime
-        # BLOCK_M; write them here while resident to skip an extra kernel.
         if shared_x_sf is not None:
             if USE_UE8M0:
                 shared_scale = packed_scale
@@ -271,7 +269,9 @@ def _prepare_megamoe_inputs_kernel(
                 shared_scale = tl.reshape(quant_scale, [BLOCK_M]).to(
                     shared_x_sf.dtype.element_ty, bitcast=True
                 )
-            shared_row = _shared_sf_row(token_id, SHARED_BLOCK_M)
+            shared_row = token_id
+            if SHARED_BLOCK_M is not None:
+                shared_row = _shared_sf_row(token_id, SHARED_BLOCK_M)
             tl.store(
                 shared_x_sf
                 + shared_row * shared_x_sf_stride_m
@@ -557,8 +557,8 @@ def prepare_megamoe_inputs(
         topk_weights_out: Output buffer for the repacked top-k weights.
         is_padding: Optional per-token mask; padded tokens are not routed.
         shared_x_sf: Optional output buffer for shared-expert scale factors.
-            Must be given together with `shared_block_m`.
-        shared_block_m: Block M used to lay out `shared_x_sf`.
+        shared_block_m: Block M for permuted scale pages. Omit for compact
+            SM90 FP32 scales with one row per token.
         hidden_quant: Hidden-state quantization scheme. E8M0 scales are packed
             four per int32 into `x_sf`; fp32 scales are stored as their bits.
             `None` copies the hidden states into `x` unquantized.
@@ -587,27 +587,28 @@ def prepare_megamoe_inputs(
             "MegaMoE input staging requires topk_weights and "
             "topk_ids to have the same shape."
         )
-    if (shared_x_sf is None) != (shared_block_m is None):
-        raise ValueError(
-            "MegaMoE shared input staging requires both shared_x_sf and shared_block_m."
-        )
-    if shared_x_sf is not None and not use_ue8m0 and group_k != block_k:
-        raise ValueError(
-            "MegaMoE shared input staging currently requires "
-            f"UE8M0-packed or per-{block_k} fp32 hidden scales."
-        )
+    if shared_x_sf is None and shared_block_m is not None:
+        raise ValueError("MegaMoE shared_block_m requires shared_x_sf.")
     if shared_x_sf is not None:
-        assert shared_block_m is not None
-        if shared_block_m <= 0:
-            raise ValueError("MegaMoE shared_block_m must be positive.")
+        if not quantize or (not use_ue8m0 and group_k != block_k):
+            raise ValueError(
+                "MegaMoE shared input staging currently requires "
+                f"UE8M0-packed or per-{block_k} fp32 hidden scales."
+            )
+        if use_ue8m0 and shared_block_m is None:
+            raise ValueError("MegaMoE shared UE8M0 scales require shared_block_m.")
         expected_sf_k = hidden_size // 128
         if shared_x_sf.ndim != 2 or shared_x_sf.shape[1] != expected_sf_k:
             raise ValueError(
                 "MegaMoE shared_x_sf must have shape "
                 f"(*, {expected_sf_k}), got {tuple(shared_x_sf.shape)}."
             )
-        aligned_block_m = triton.cdiv(shared_block_m, 128) * 128
-        required_rows = triton.cdiv(num_tokens, shared_block_m) * aligned_block_m
+        required_rows = num_tokens
+        if shared_block_m is not None:
+            if shared_block_m <= 0:
+                raise ValueError("MegaMoE shared_block_m must be positive.")
+            aligned_block_m = triton.cdiv(shared_block_m, 128) * 128
+            required_rows = triton.cdiv(num_tokens, shared_block_m) * aligned_block_m
         if shared_x_sf.shape[0] < required_rows:
             raise ValueError(
                 "MegaMoE shared_x_sf has insufficient rows: requires "
@@ -655,7 +656,7 @@ def prepare_megamoe_inputs(
         BLOCK_K=block_k,
         GROUP_K=group_k,
         BLOCK_TOPK=block_topk,
-        SHARED_BLOCK_M=shared_block_m or 1,
+        SHARED_BLOCK_M=shared_block_m,
         QUANTIZE=quantize,
         USE_UE8M0=use_ue8m0,
         num_warps=4,
