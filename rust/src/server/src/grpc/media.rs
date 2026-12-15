@@ -84,9 +84,10 @@ fn feature_from_proto(item: pb::MediaItem) -> Result<MmFeatureSpec, Status> {
                 .map_err(Status::invalid_argument)?,
         )
     };
-    Ok(MmFeatureSpec {
+    let data = crate::mm_wire::decode_kwargs(&bytes).map_err(Status::invalid_argument)?;
+    let mut feature = MmFeatureSpec {
         modality,
-        data: Some(crate::mm_wire::decode_kwargs(&bytes).map_err(Status::invalid_argument)?),
+        data: Some(data),
         identifier: feature.identifier,
         mm_hash: feature.mm_hash,
         mm_position: PlaceholderRange {
@@ -95,7 +96,10 @@ fn feature_from_proto(item: pb::MediaItem) -> Result<MmFeatureSpec, Status> {
             is_embed,
         },
         is_metadata_only: false,
-    })
+    };
+    // The wire has no metadata-only flag; the kwargs tell.
+    feature.is_metadata_only = !feature.has_encoder_input();
+    Ok(feature)
 }
 
 /// The `media_io_kwargs` options the Rust media loader applies; any other
@@ -141,6 +145,37 @@ fn video_fps(media_io_kwargs: Option<&prost_types::Struct>) -> Result<Option<f64
         )));
     }
     Ok(fps)
+}
+
+/// Convert one prepared feature into the preprocessed-media form accepted by
+/// [`from_proto`].
+pub(super) fn feature_to_proto(feature: MmFeatureSpec) -> Result<pb::MediaItem, Status> {
+    let kwargs = match feature.data {
+        Some(data) => Some(crate::mm_wire::encode_kwargs(&data).map_err(Status::internal)?),
+        None => None,
+    };
+    let is_embed = match &feature.mm_position.is_embed {
+        Some(mask) => crate::mm_wire::mask_to_bools(mask).map_err(Status::internal)?,
+        None => Vec::new(),
+    };
+    Ok(pb::MediaItem {
+        modality: match feature.modality {
+            MmModality::Image => pb::Modality::Image,
+            MmModality::Video => pb::Modality::Video,
+            MmModality::Audio => pb::Modality::Audio,
+        } as i32,
+        source: Some(pb::media_item::Source::Features(
+            pb::PreprocessedMediaFeatures {
+                kwargs,
+                identifier: feature.identifier,
+                offset: feature.mm_position.offset as u64,
+                length: feature.mm_position.length as u64,
+                mm_hash: feature.mm_hash,
+                is_embed,
+            },
+        )),
+        ..Default::default()
+    })
 }
 
 /// Reject inline kwargs totalling more than one gRPC request may carry.
@@ -379,6 +414,40 @@ mod tests {
         "#]].assert_debug_eq(&messages);
     }
 
+    /// A payload of only `keep_on_cpu` fields, or none, is metadata-only;
+    /// precomputed embeddings are an encoder input.
+    #[test]
+    fn features_without_gpu_fields_decode_as_metadata_only() {
+        let feature = |fields: &[(&str, bool)]| {
+            let kwargs: BTreeMap<_, _> = fields
+                .iter()
+                .map(|&(key, keep_on_cpu)| {
+                    let elem = MmFieldElem {
+                        data: Some(MmKwargValue::Int(1)),
+                        field: MmField::Batched(MmBatchedField { keep_on_cpu }),
+                    };
+                    (key, elem)
+                })
+                .collect();
+            let mut item = preprocessed();
+            let Some(pb::media_item::Source::Features(feature)) = &mut item.source else {
+                unreachable!()
+            };
+            feature.kwargs = Some(rmp_serde::to_vec_named(&kwargs).unwrap());
+            feature_from_proto(item).unwrap().is_metadata_only
+        };
+        assert!(feature(&[]));
+        assert!(feature(&[("image_grid_thw", true)]));
+        assert!(!feature(&[
+            ("image_grid_thw", true),
+            ("pixel_values", false)
+        ]));
+        assert!(!feature(&[
+            ("image_embeds", false),
+            ("image_grid_thw", true)
+        ]));
+    }
+
     #[test]
     fn protobuf_features_require_modality_inline_kwargs_and_a_matching_mask() {
         let mut missing_modality = preprocessed();
@@ -397,6 +466,34 @@ mod tests {
             let error = from_proto(vec![media], None).unwrap_err();
             assert_eq!(error.code(), tonic::Code::InvalidArgument);
             assert!(error.message().starts_with("media[0]:"));
+        }
+    }
+
+    #[test]
+    fn protobuf_features_reject_reserved_model_argument() {
+        let kwargs = BTreeMap::from([(
+            "self",
+            MmFieldElem {
+                data: Some(MmKwargValue::Int(1)),
+                field: MmField::Batched(MmBatchedField { keep_on_cpu: false }),
+            },
+        )]);
+        let encoded = rmp_serde::to_vec_named(&kwargs).unwrap();
+        for modality in [
+            pb::Modality::Image,
+            pb::Modality::Video,
+            pb::Modality::Audio,
+        ] {
+            let mut item = preprocessed();
+            item.modality = modality as i32;
+            let Some(pb::media_item::Source::Features(feature)) = &mut item.source else {
+                unreachable!()
+            };
+            feature.kwargs = Some(encoded.clone());
+
+            let error = from_proto(vec![item], None).unwrap_err();
+            assert_eq!(error.code(), tonic::Code::InvalidArgument);
+            assert!(error.message().contains("reserved key 'self'"));
         }
     }
 

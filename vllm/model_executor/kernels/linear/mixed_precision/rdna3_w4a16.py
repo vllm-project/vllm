@@ -2,9 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """W4A16 GPTQ kernel for AMD RDNA3 (gfx1100) — fp16 + bf16.
 
-Drop-in replacement for ExllamaLinearKernel on RDNA3 that adds native bf16
-support. The HIP kernel lives in `csrc/rocm/q_gemm_rdna3.cu`
-and is exposed via `torch.ops._rocm_C.gptq_gemm_rdna3`.
+The HIP kernel lives in `csrc/rocm/q_gemm_rdna3.cu` and is exposed via
+`torch.ops._rocm_C.gptq_gemm_rdna3`.
 
 Registered ahead of TritonW4A16LinearKernel for the ROCm-RDNA3 path; falls
 through to the Triton kernel on non-RDNA3 ROCm devices (e.g. CDNA/MI300).
@@ -95,7 +94,7 @@ class RDNA3W4A16LinearKernel(MPLinearKernel):
 
         return True, None
 
-    # ----- Weight prep (identical layout/shuffle as ExllamaLinearKernel) -----
+    # ----- Weight prep (GPTQ layout with the exllama shuffle) -----
 
     def process_weights_after_loading(self, layer: torch.nn.Module):
         c = self.config
@@ -109,8 +108,8 @@ class RDNA3W4A16LinearKernel(MPLinearKernel):
 
             if c.weight_type.has_bias():
                 # GPTQv1 quirk: the kernel adds 1 to the stored zero, so we
-                # encode (bias - 1) here. See exllama.py for the link to the
-                # documentation of this checkpoint-format wart.
+                # encode (bias - 1) here. See
+                # https://garden.danieldk.eu/GPTQ-Checkpoint-Format
                 zeros = torch.full(
                     (groups, out_features),
                     c.weight_type.bias - 1,
@@ -129,8 +128,8 @@ class RDNA3W4A16LinearKernel(MPLinearKernel):
             assert isinstance(x, BasevLLMParameter)
             permute_param_layout_(x, input_dim=0, output_dim=1, packed_dim=0)
             x_cont = x.data.contiguous()
-            # Same 4-bit shuffle as exllama. The RDNA3 kernel reads weights in
-            # the same shuffled int32 layout and uses the (qa & 0x000F000F)
+            # Exllama 4-bit shuffle: the RDNA3 kernel reads weights in this
+            # shuffled int32 layout and uses the (qa & 0x000F000F)
             # bit-trick on top.
             ops.gptq_shuffle(x_cont, c.weight_type.size_bits)
             return x_cont
