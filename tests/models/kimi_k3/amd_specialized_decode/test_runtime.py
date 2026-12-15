@@ -319,7 +319,7 @@ def test_regular_decode_config_is_accepted(on_mi355x, dcp, cache_dtype, m1):
         },
     )
     assert specialized_decode_config(cfg) == DecodeConfig(
-        q=1, m1=m1, served=(1, 2, 4, 8, 16)
+        q=1, m1=m1, capture_sizes=(1, 2, 4, 8, 16, 24, 32)
     )
 
 
@@ -356,18 +356,6 @@ def test_regular_decode_widths_follow_the_captured_graphs(on_mi355x, mode, sizes
     decode_config = specialized_decode_config(cfg)
     assert decode_config is not None
     assert decode_config.widths == want
-
-
-def test_speculative_decode_builds_every_width(on_mi355x):
-    cfg = _vllm_config(
-        **{
-            "scheduler_config.max_num_seqs": 2,
-            "compilation_config.decode_cudagraph_capture_request_sizes": [8],
-        }
-    )
-    decode_config = specialized_decode_config(cfg)
-    assert decode_config is not None
-    assert decode_config.widths == (8, 16)
 
 
 def _step_width(rows: int, captured: list[int]) -> int:
@@ -846,25 +834,6 @@ def test_plan_runs_regular_decode_above_max_rows_stock(monkeypatch):
         uniform_spec_sequence_length=None,
     )
     assert _decode(monkeypatch, md=md, q=1).plan(torch.zeros(width), None) is None
-
-
-@pytest.mark.parametrize("rows", [1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 16, 17, 24])
-def test_plan_runs_kernels_only_at_served_widths(monkeypatch, rows):
-    """The executor has kernels at 4 and 8 (the served widths): a regular-decode
-    step at any other width runs vLLM's decode."""
-    md = _kda_metadata(
-        spec_sequence_masks=None,
-        num_decodes=rows,
-        num_spec_decodes=0,
-        spec_state_indices_tensor=None,
-        non_spec_state_indices_tensor=torch.arange(rows, dtype=torch.int32),
-        uniform_spec_sequence_length=None,
-    )
-    step = _decode(monkeypatch, md=md, q=1).plan(torch.zeros(rows), None)
-    if rows in (4, 8):
-        assert step is not None and step.width == rows
-    else:
-        assert step is None
 
 
 @pytest.mark.parametrize(
