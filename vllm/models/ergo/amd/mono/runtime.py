@@ -216,8 +216,8 @@ def _shared_mxfp8(model, vllm_config) -> set[tuple[bool, bool]]:
         Mxfp8OnlineLinearMethod,
     )
 
-    from ...online_quant import shared_expert_mxfp8
     from ..moe import ErgoMoE
+    from .online_quant import shared_expert_mxfp8
 
     out = set()
     for layer in model.layers:

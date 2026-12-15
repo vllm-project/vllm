@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Online quantization (`--quantization-config` targets) of Ergo's shared
-expert, for the backends that fuse it."""
+expert, which the launch fuses (MXFP8 weights or BF16)."""
 
 from collections.abc import Mapping
 

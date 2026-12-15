@@ -270,7 +270,6 @@ steps:
   - docker/Dockerfile.rocm_base
   - vllm/models/ergo/amd/
   - vllm/models/ergo/configs.py
-  - vllm/models/ergo/online_quant.py
   - vllm/model_executor/layers/quantization/utils/mxfp8_utils.py
   - vllm/model_executor/layers/attention/attention.py
   - vllm/config/kernel.py
