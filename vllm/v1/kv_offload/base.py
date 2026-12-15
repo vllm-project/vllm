@@ -163,9 +163,17 @@ class OffloadPolicy(Enum):
     REQUEST_LEVEL = "request_level"
 
 
+class LookupPolicy(Enum):
+    """Whether the local retention rules bound the keys a source can serve."""
+
+    LOCAL_RETENTION = auto()
+    ALL = auto()
+
+
 @dataclass(slots=True)
 class RequestOffloadingContext:
     policy: OffloadPolicy = OffloadPolicy.CHUNK_LEVEL
+    lookup_policy: LookupPolicy = LookupPolicy.LOCAL_RETENTION
 
 
 class ScheduleEndContext(NamedTuple):

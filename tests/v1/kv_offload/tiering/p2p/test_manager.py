@@ -27,6 +27,7 @@ from tests.v1.kv_offload.tiering.test_tiering_offloading import _mock_mmap_regio
 from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_utils import DEFAULT_NONE_HASH_SEED, init_none_hash
 from vllm.v1.kv_offload.base import (
+    LookupPolicy,
     LookupResult,
     OffloadKey,
     OffloadPolicy,
@@ -166,6 +167,7 @@ def _make_manager(lock: threading.Lock | None = None) -> P2PSecondaryTierManager
     mgr._bp_detector = None
     mgr._local_id = "127.0.0.1:7777"
     mgr._hash_seed = "0"
+    mgr._retention_interval = 0
     mgr._finished_jobs = []
     mgr._failed_req_ids = set()
     mgr._fetching = {}
@@ -220,7 +222,7 @@ def _attach_fake_transports(mgr: P2PSecondaryTierManager) -> None:
 def _init_offloading_spec() -> SimpleNamespace:
     """Minimal offloading_spec for driving the real __init__."""
     return SimpleNamespace(
-        config=SimpleNamespace(parallel=SimpleNamespace(data_parallel_index=0)),
+        config=make_offloading_config(),
         async_init=False,
         blocks_per_chunk=1,
     )
@@ -1180,6 +1182,7 @@ class _FakeSession:
         self.alive = alive
         self.connected = connected
         self.ready = True
+        self.peer_retention_interval = None
         self.death_reason = "control connection lost"
         self.data_plane_fault: str | None = None
         self._loads = loads or []
@@ -1879,6 +1882,8 @@ class _FakeData:
 
 def _build_paired_managers(
     lock: threading.Lock | None = None,
+    *,
+    producer_interval: int | None = 0,
 ) -> tuple[P2PSecondaryTierManager, P2PSecondaryTierManager]:
     """Two managers each acting as both client and server toward the other.
 
@@ -1889,6 +1894,7 @@ def _build_paired_managers(
     lock = lock or threading.Lock()
     mgr_a = _make_manager(lock)
     mgr_b = _make_manager(lock)
+    mgr_b._retention_interval = producer_interval
     mgr_a._local_id = "A:1"
     mgr_b._local_id = "B:2"
 
@@ -1960,6 +1966,36 @@ class TestBidirectionalManager:
         assert mgr_a.lookup(b"key", ctx) == LookupResult.MISS
         mgr_a.on_request_finished(ctx)
         assert ctx.req_id not in mgr_a._failed_req_ids
+
+    @pytest.mark.parametrize(
+        "interval,expected",
+        [
+            (0, LookupPolicy.LOCAL_RETENTION),
+            (None, LookupPolicy.ALL),
+            (32, LookupPolicy.ALL),
+        ],
+    )
+    def test_lookup_policy_requires_matching_peer_retention(self, interval, expected):
+        consumer, producer = _build_paired_managers(producer_interval=interval)
+        params = _remote_kv_source_kv_params("B", 2)
+        pending = consumer.on_new_request(_req_context(params))
+        assert pending.lookup_policy is LookupPolicy.ALL
+        for _ in range(3):
+            list(consumer.get_finished_jobs())
+            list(producer.get_finished_jobs())
+        tiering = TieringOffloadingManager(
+            lock=consumer.manager_lock,
+            primary_tier=CPUPrimaryTierOffloadingManager(
+                num_chunks=2, mmap_region=_mock_mmap_region(2)
+            ),
+            secondary_tiers=[consumer],
+            tier_poll_interval_s=0,
+        )
+        try:
+            ctx = tiering.on_new_request(_req_context(params, req_id="next"))
+            assert ctx.lookup_policy is expected
+        finally:
+            tiering.shutdown()
 
     def test_lookup_before_handshake_ack_falls_back_to_local_prefill(self):
         """A probe never waits on a pending handshake: a gone peer would hold
@@ -2845,9 +2881,7 @@ class TestBindHostPortDefaults:
         spec = SimpleNamespace(
             async_init=False,
             blocks_per_chunk=1,
-            config=SimpleNamespace(
-                parallel=SimpleNamespace(data_parallel_index=dp_index)
-            ),
+            config=make_offloading_config(data_parallel_index=dp_index),
         )
         return P2PSecondaryTierManager(spec, _parent_ctx(memoryview(b"")), **kwargs)
 

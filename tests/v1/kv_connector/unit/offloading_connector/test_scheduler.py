@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import mmap
+import random
 import threading
 import weakref
 from collections.abc import Callable, Iterable
@@ -121,6 +122,7 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.kv_hints import KvHintsEnvelope
 from vllm.v1.kv_offload.base import (
     GPULoadStoreSpec,
+    LookupPolicy,
     LookupResult,
     Medium,
     OffloadingEvent,
@@ -5553,6 +5555,119 @@ def test_sliding_window_unaligned_initial_run(middle, expected):
         )
         == expected
     )
+
+
+@pytest.mark.parametrize("window", [1, 2, 3, 8])
+@pytest.mark.parametrize("start_chunk_idx", [0, 3, 8])
+@pytest.mark.parametrize("blocks_per_chunk", [1, 3])
+def test_sliding_window_lookup_matches_full_scan(
+    window, start_chunk_idx, blocks_per_chunk
+):
+    """Evictions and skipped gaps must break a run just like an explicit miss."""
+    scheduler = _make_final_swa_tail_scheduler(blocks_per_chunk)
+    stride, num_chunks = 8, 45
+    rng = random.Random(0)
+    keys = to_keys(range(start_chunk_idx, num_chunks))
+    chunk_window = (window + blocks_per_chunk - 1) // blocks_per_chunk
+    lookup_window = SlidingWindowManager.lookup_block_window(
+        SlidingWindowManager.config(sliding_window=window + 1),
+        block_size=1,
+        alignment_tokens=stride,
+        retention_interval=0,
+    )
+    reachable = {
+        block // blocks_per_chunk
+        for end in range(stride, num_chunks * blocks_per_chunk + 1, stride)
+        for block in range(end - window, end)
+    }
+    lookup = _as_mock(scheduler.manager.lookup)
+    for _ in range(50):
+        stored = {chunk for chunk in sorted(reachable) if rng.random() < 0.6}
+
+        def check(key, ctx, stored=stored):
+            chunk = int(get_offload_block_hash(key))
+            return LookupResult.HIT if chunk in stored else LookupResult.MISS
+
+        lookup.side_effect = check
+
+        def scan(lookup_window):
+            return scheduler._sliding_window_lookup(
+                keys,
+                chunk_window,
+                _EMPTY_REQ_CTX,
+                probe=scheduler_module._LookupProbe(),
+                start_chunk_idx=start_chunk_idx,
+                lookup_window=lookup_window,
+            )
+
+        expected = scan(None)
+        assert scan(lookup_window) == expected
+
+
+@pytest.mark.parametrize("full_block,blocks_per_chunk", [(32, 1), (18, 2), (17, 2)])
+@pytest.mark.parametrize(
+    "retention_interval,policy",
+    [
+        (0, LookupPolicy.LOCAL_RETENTION),
+        (0, LookupPolicy.ALL),
+        (72, LookupPolicy.LOCAL_RETENTION),
+        (None, LookupPolicy.LOCAL_RETENTION),
+    ],
+)
+def test_sliding_window_remote_lookup_asks_only_for_reachable_chunks(
+    full_block, blocks_per_chunk, retention_interval, policy
+):
+    """With RETRY on every key the scan visits every candidate window."""
+    config = _make_vllm_config(extra_config={"blocks_per_chunk": blocks_per_chunk})
+    config.speculative_config = None
+    config.cache_config.prefix_cache_retention_interval = retention_interval
+    attention = dict(num_kv_heads=1, head_size=1, dtype=torch.float32)
+    kv_config = as_single_stage(
+        KVCacheConfig(
+            num_blocks=20,
+            kv_cache_tensors=[],
+            kv_cache_groups=[
+                make_kv_cache_group(
+                    ["full"], AttentionSpec(block_size=full_block, **attention)
+                ),
+                make_kv_cache_group(
+                    ["window"],
+                    sliding_window_layer(block_size=4, sliding_window=8, **attention),
+                ),
+            ],
+        )
+    )
+    spec = MockOffloadingSpec(build_offloading_config(config, kv_config))
+    scheduler = OffloadingConnectorScheduler(spec, config, kv_config)
+    spec.manager.lookup.return_value = LookupResult.RETRY
+    spec.manager.on_new_request.return_value = RequestOffloadingContext(
+        lookup_policy=policy
+    )
+    alignment = full_block * blocks_per_chunk
+    request = create_request(
+        num_tokens=alignment * 10 + 1, block_size=spec.tokens_per_hash
+    )
+    scheduler.on_new_request(request)
+    assert scheduler.get_num_new_matched_tokens(request, 0) == (None, False)
+
+    chunk_size = 4 * blocks_per_chunk
+    expected = set(range(alignment * 10 // chunk_size))
+    if (
+        retention_interval == 0
+        and policy is LookupPolicy.LOCAL_RETENTION
+        and alignment % 4 == 0
+    ):
+        expected = {
+            token // chunk_size
+            for end in range(alignment, alignment * 10 + 1, alignment)
+            for token in range(end - 8, end)
+        }
+    looked_up = set()
+    for lookup_call in spec.manager.lookup.call_args_list:
+        key, ctx = lookup_call.args
+        if get_offload_group_idx(key) == 1:
+            looked_up.add(ctx.get_offload_key_position(key) // chunk_size - 1)
+    assert looked_up == expected
 
 
 class TestMaximalPrefixLookup:

@@ -128,6 +128,8 @@ class ConnectMsg:
             if set, otherwise the built-in default). Block hashes chain from a
             seed derived from it, so peers with different values compute
             different hashes for identical content and must not exchange blocks.
+        RETENTION_INTERVAL: Optional prefix cache retention interval in tokens.
+            Missing or null means the peer may store any chunk.
     """
 
     TYPE = "connect"
@@ -138,6 +140,7 @@ class ConnectMsg:
     BLOCK_LEN = "block_len"
     CONFIG_FINGERPRINT = "config_fingerprint"
     HASH_SEED = "hash_seed"
+    RETENTION_INTERVAL = "retention_interval_v1"
 
     @staticmethod
     def validate(msg: dict) -> None:
@@ -148,6 +151,9 @@ class ConnectMsg:
         _require_pos_int(msg, ConnectMsg.NUM_BLOCKS)
         _require_pos_int(msg, ConnectMsg.BLOCK_LEN)
         _require(msg, ConnectMsg.HASH_SEED, str)
+        interval = msg.get(ConnectMsg.RETENTION_INTERVAL)
+        if interval is not None and (type(interval) is not int or interval < 0):
+            raise ValueError(f"invalid retention interval: {interval!r}")
 
 
 class ConnectAckMsg:

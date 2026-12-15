@@ -58,6 +58,8 @@ and boundaries are in [ARCHITECTURE.md](ARCHITECTURE.md).
   currently violates this with `JobId`; do not copy it.
 - Return only what the caller needs; do not make it derive state the owner
   already has.
+- Tiers report lookup policy through `RequestOffloadingContext`. Only the
+  adapter translates the cache manager's block windows into chunk lookups.
 - No budgets, capacities, or algorithm constraints across a boundary; no
   boolean mode flags or anonymous boolean returns.
 - Cross a boundary through public accessors only; never read another

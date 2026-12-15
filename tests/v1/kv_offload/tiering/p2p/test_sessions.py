@@ -607,6 +607,16 @@ class TestConnectHandshake:
         session.poll()
         assert "peer:8000" in transport._remote_peers
 
+    @pytest.mark.parametrize("interval", [-1, False, "0"])
+    def test_invalid_retention_interval_rejects_peer(self, interval):
+        session, conn, transport = _make_session()
+        msg = _peer_connect_msg()
+        msg[ConnectMsg.RETENTION_INTERVAL] = interval
+        conn.enqueue(msg)
+        session.poll()
+        assert not session.alive
+        assert "peer:8000" not in transport._remote_peers
+
     def test_hash_seed_mismatch_marks_dead(self):
         """Mismatched PYTHONHASHSEED rejects peer and marks connection dead."""
         session, conn, transport = _make_session(local_hash_seed="0")

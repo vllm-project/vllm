@@ -82,6 +82,7 @@ class OffloadingCacheConfig:
     tokens_per_hash: int
     # Blocks coalesced into one offload chunk.
     blocks_per_chunk: int
+    retention_interval: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
