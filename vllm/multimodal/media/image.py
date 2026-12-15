@@ -110,9 +110,10 @@ class ImageMediaIO(MediaIO[Image.Image | torch.Tensor]):
         image_mode: str | None = "RGB",
         *,
         decoded_budget: MediaDecodedBudget | None = None,
+        max_filesize_mb: int | float | None = 256,
         **kwargs,
     ) -> None:
-        super().__init__()
+        super().__init__(max_filesize_mb=max_filesize_mb)
 
         # Target mode for loaded images; `None` keeps the original mode
         # (i.e. no conversion, alpha channel is preserved as-is).
@@ -193,6 +194,7 @@ class ImageMediaIO(MediaIO[Image.Image | torch.Tensor]):
             self.decoded_budget.charge(pixels * 4)
 
     def load_bytes(self, data: bytes) -> MediaWithBytes[Image.Image | torch.Tensor]:
+        self._validate_encoded_size(len(data))
         try:
             # Pillow allocates the WebP canvas during open.
             webp_size = _webp_canvas_size(data)
@@ -231,9 +233,11 @@ class ImageMediaIO(MediaIO[Image.Image | torch.Tensor]):
     def load_base64(
         self, media_type: str, data: str
     ) -> MediaWithBytes[Image.Image | torch.Tensor]:
+        self._validate_base64_size(data)
         return self.load_bytes(pybase64.b64decode(data, validate=True))
 
     def load_file(self, filepath: Path) -> MediaWithBytes[Image.Image | torch.Tensor]:
+        self._validate_encoded_size(filepath.stat().st_size)
         return self.load_bytes(filepath.read_bytes())
 
     def encode_base64(
