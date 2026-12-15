@@ -1,13 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import contextlib
-from collections.abc import Callable, Iterable
+from collections.abc import Iterable
 from dataclasses import asdict, fields
 from typing import TYPE_CHECKING, Any, Final, Literal, get_args
 
 from pydantic import Field, field_validator
 
-from vllm.config.utils import CompileFactors, config, get_compile_factors
+from vllm.config.utils import (
+    CompileFactors,
+    RuntimeDefault,
+    config,
+    get_compile_factors,
+)
 from vllm.logger import init_logger
 
 if TYPE_CHECKING:
@@ -153,6 +158,7 @@ InTreeMoEBackend = Literal[
     "emulation",
     "rdna3",
     "rdna3_int4_int8",
+    "rdna_hybrid",
 ]
 # Out-of-tree platforms add names via `Platform.get_moe_backends`.
 MoEBackend = InTreeMoEBackend | str
@@ -309,7 +315,6 @@ LinearBackend = Literal[
     "machete",
     "fbgemm",
     "conch",
-    "exllama",
     "emulation",
     "xpu",
     "xpu_woq",
@@ -396,7 +401,7 @@ class KernelConfig:
     v0.34.0. Kernels will be selected by the platform, as for other custom ops.
     """
 
-    enable_flashinfer_autotune: bool = None  # type: ignore[assignment]
+    enable_flashinfer_autotune: bool = RuntimeDefault()
     """Benchmark FlashInfer kernel implementations during warmup and use the
     fastest. Enabled by default except at `-O0`; disable for faster startup."""
 
@@ -494,6 +499,9 @@ class KernelConfig:
       on RDNA3/RDNA3.5 (ROCm gfx11) for up to 64 tokens, Triton WNA16
       otherwise; auto-selected for `quantization_config.moe.activation`
       `int8_per_group_32`
+    - "rdna_hybrid": Use the hybrid W4A16 kernels, HIP skinny GEMM for decode
+      and Triton for prefill (ROCm gfx115x only, symmetric int4 with
+      group size 128)
     - "hpc": Use HPC kernels (FP8 and Hopper only)
     - "emulation": use BF16/FP16 GEMM, dequantizing weights and
                    running QDQ on activations.
@@ -568,7 +576,6 @@ class KernelConfig:
     - "machete": Use Machete kernels (mixed-precision)
     - "fbgemm": Use FBGEMM kernels
     - "conch": Use Conch mixed-precision kernels
-    - "exllama": Use Exllama mixed-precision kernels
     - "emulation": Use slow dequant-to-BF16 emulation (for testing only)
     - "xpu": Use XPU kernels
     - "xpu_woq": Use XPU kernels for weight-only quantization (e.g. W8A16)
@@ -659,19 +666,6 @@ class KernelConfig:
         factors = get_compile_factors(self, ignored_factors | {"ir_op_priority"})
         factors["ir_op_priority"] = get_compile_factors(self.ir_op_priority, set())
         return factors
-
-    @field_validator(
-        "enable_flashinfer_autotune",
-        "enable_cutedsl_warmup",
-        "enable_jit_warmup",
-        mode="wrap",
-    )
-    @classmethod
-    def _skip_none_validation(cls, value: Any, handler: Callable) -> Any:
-        """Skip validation if the value is `None` when initialization is delayed."""
-        if value is None:
-            return value
-        return handler(value)
 
     def set_platform_defaults(self, vllm_config: "VllmConfig") -> None:
         """Set platform-specific defaults for the kernel config."""

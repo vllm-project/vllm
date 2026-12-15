@@ -77,6 +77,10 @@ class XPUExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
         return mk.FusedMoEActivationFormat.Standard
 
     @staticmethod
+    def _supports_expert_bias() -> bool:
+        return True
+
+    @staticmethod
     def _supports_current_device() -> bool:
         return current_platform.is_xpu()
 
@@ -470,6 +474,27 @@ class XPUExpertsMxFp4(XPUExperts):
     @classmethod
     def activation_key(cls) -> QuantKey | None:
         return None if cls._uses_unquantized_inputs() else kMxfp4Dynamic
+
+    @staticmethod
+    def prepare_mxfp4_weights(
+        layer: torch.nn.Module,
+        w13_weight: torch.Tensor,
+        w2_weight: torch.Tensor,
+        w13_weight_scale: torch.Tensor,
+        w2_weight_scale: torch.Tensor,
+        w13_bias: torch.Tensor | None,
+        w2_bias: torch.Tensor | None,
+        activation_key: QuantKey | None,
+    ) -> mk.Mxfp4MoEWeights:
+        # The XPU kernels read the checkpoint layout.
+        return (
+            w13_weight,
+            w2_weight,
+            w13_weight_scale,
+            w2_weight_scale,
+            w13_bias,
+            w2_bias,
+        )
 
     def __init__(
         self,
