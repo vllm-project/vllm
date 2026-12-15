@@ -13,6 +13,7 @@ use std::error::Error as _;
 use std::ffi::OsStr;
 use std::iter;
 use std::path::Path;
+use std::sync::OnceLock;
 
 use minijinja::machinery::{Token, tokenize};
 use minijinja::{Environment, Error as MinijinjaError, ErrorKind, Value};
@@ -22,6 +23,7 @@ use thiserror::Error as ThisError;
 use vllm_text::backend::hf::HfSpecialTokens;
 use vllm_tokenizer::parse_checkpoint_json;
 
+use super::control_tokens::ControlTokenSanitizer;
 use super::developer::DeveloperRole;
 use super::error::TemplateError;
 use super::format::{
@@ -223,6 +225,8 @@ pub(super) struct CompiledChatTemplate {
     developer_role: DeveloperRole,
     /// Whether the template renders `tool_reference` parts.
     renders_tool_references: bool,
+    /// Built by the first render with `sanitize_control_tokens`.
+    pub(super) sanitizer: OnceLock<Option<ControlTokenSanitizer>>,
 }
 
 /// How a template's content format is chosen.
@@ -271,7 +275,14 @@ impl CompiledChatTemplate {
             content_format,
             developer_role,
             renders_tool_references,
+            sanitizer: OnceLock::new(),
         })
+    }
+
+    /// The template's source, after the `generation` blocks are rewritten.
+    pub fn source(&self) -> String {
+        let template = self.env.get_template("chat").expect("compiled with the template");
+        template.source().to_owned()
     }
 
     /// Apply the compiled template to the given context and return the rendered

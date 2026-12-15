@@ -222,6 +222,16 @@ with its HF, Mistral, DeepSeek V3.2/V4/V4.1, and Kimi K3 renderers. Requests
 containing these keys in `chat_template_kwargs` receive HTTP 400 on these renderers.
 The HF and Kimi K3 renderers also reserve `return_dict` and `return_tensors`.
 
+`sanitize_control_tokens` in `chat_template_kwargs` works as in Transformers'
+`apply_chat_template`, in both the Python and Rust frontends' HF renderers: when
+`true`, control-token spellings in client text, such as `<|im_end|>` in a user
+message, encode as plain text, so only the chat template writes control tokens.
+It defaults to `sanitize_control_tokens` in the model's `tokenizer_config.json`
+(Transformers 5.26 or later for the Python frontend), and
+`--default-chat-template-kwargs` sets it for every request. The Rust frontend
+rejects media while sanitizing if the chat template takes `string` content,
+since the media placeholders are written into the message text.
+
 We support both [Vision](https://platform.openai.com/docs/guides/vision)- and
 [Audio](https://platform.openai.com/docs/guides/audio?audio-generation-quickstart-example=audio-in)-related parameters;
 see our [Multimodal Inputs](../../features/multimodal_inputs.md) guide for more information.
