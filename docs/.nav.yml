@@ -45,6 +45,7 @@ nav:
       - contributing/model/weight_reload.md
       - contributing/model/multimodal.md
       - contributing/model/transcription.md
+      - contributing/model/persistent_state.md
     - CI: contributing/ci
     - Design Documents:
       - Plugins:

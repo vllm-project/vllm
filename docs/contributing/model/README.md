@@ -17,6 +17,7 @@ Read through these pages for a step-by-step guide:
 - [Reload-Safe Weights](weight_reload.md)
 - [Multi-Modal Support](multimodal.md)
 - [Speech-to-Text Support](transcription.md)
+- [Persistent-State Support](persistent_state.md)
 
 Coding agents can run the `pr-checklist` skill (`.claude/skills/pr-checklist`) before opening the PR.
 

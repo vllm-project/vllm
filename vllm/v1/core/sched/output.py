@@ -61,6 +61,9 @@ class NewRequestData:
     prompt_embeds_offset: int = 0
     # DeepSeek-V4.1 only: SWA bounded replay; see Request.replay_start.
     replay_start: int = 0
+    # Tokens compaction dropped from a persistent-state request; added to its
+    # positions. 0 for every other request.
+    position_offset: int = 0
 
     @classmethod
     def from_request(
@@ -96,6 +99,7 @@ class NewRequestData:
             prompt_embeds_offset=offset,
             prefill_token_ids=prefill_token_ids,
             replay_start=request.replay_start,
+            position_offset=request.position_offset,
         )
 
     @property
@@ -388,6 +392,9 @@ class SchedulerOutput:
     # when the step schedules no tokens but frees encoder cache entries.
     encoder_cache_events: "list[ECCacheEvent] | None" = None
     encoder_cache_epoch: int = 0
+    # Persistent-state pages allocated, and so initialized, in this step, by
+    # KV cache group id; None if none.
+    new_state_block_ids: dict[int, list[int]] | None = None
 
     @classmethod
     def make_empty(cls) -> "SchedulerOutput":

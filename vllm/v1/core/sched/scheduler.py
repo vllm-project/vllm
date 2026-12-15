@@ -96,6 +96,7 @@ from vllm.v1.request import Request, RequestStatus, StreamingUpdate
 from vllm.v1.spec_decode.dynamic.utils import build_dynamic_sd_schedule_lookup
 from vllm.v1.spec_decode.metrics import SpecDecodingStats
 from vllm.v1.structured_output import StructuredOutputManager
+from vllm.v1.structured_output.request import same_structured_outputs
 from vllm.v1.token_buffer import extend_from_slice
 from vllm.v1.utils import record_function_or_nullcontext
 
@@ -103,6 +104,11 @@ logger = init_logger(__name__)
 
 
 class Scheduler(SchedulerInterface):
+    # Persistent-state facts of the served model; the defaults describe an
+    # ordinary model.
+    has_unrecomputable_state: bool = False
+    compacts_state_history: bool = False
+    state_reads_positions: bool = False
     _encoder_cache_epoch: int = 0
 
     def __init__(
@@ -174,6 +180,17 @@ class Scheduler(SchedulerInterface):
                     f"can't be recomputed, fewer than the {self.max_num_active_reqs} "
                     "that can be active. Lower max_num_seqs or enlarge the cache."
                 )
+            # A request with a recomputable group keeps its full history.
+            self.compacts_state_history = all(
+                not group.manager_config.recomputable
+                for group in kv_cache_config.kv_cache_groups
+            )
+            self.state_reads_positions = (
+                vllm_config.model_config.persistent_state_reads_positions
+            )
+            self.state_resumable_stops = (
+                vllm_config.model_config.persistent_state_resumable_stops
+            )
         self.max_num_scheduled_tokens = (
             self.scheduler_config.max_num_scheduled_tokens
             if self.scheduler_config.max_num_scheduled_tokens is not None
@@ -310,6 +327,9 @@ class Scheduler(SchedulerInterface):
         self.resumed_streaming_sessions: set[Request] = set()
         # Sessions whose streaming update was dropped for exceeding max_model_len.
         self.dropped_streaming_updates: list[Request] = []
+        # State streams an input ended in add_request, freed and awaiting
+        # their terminal output, each with the error that output carries.
+        self.ended_state_streams: list[tuple[Request, RequestError | None]] = []
 
         # KV Connector: requests in process of async KV loading or recving
         self.finished_recving_kv_req_ids: set[str] = set()
@@ -911,6 +931,11 @@ class Scheduler(SchedulerInterface):
                 req_index += 1
                 continue
 
+            # No step for a state request while one of its steps is in flight.
+            if self.has_unrecomputable_state and request.num_in_flight_tokens > 0:
+                req_index += 1
+                continue
+
             if self.current_step < request.next_decode_eligible_step:
                 # PP+async: enforce `pp_size` steps between same-req decodes
                 # to match worker-side sampled-tokens broadcast slot ring cadence.
@@ -945,6 +970,7 @@ class Scheduler(SchedulerInterface):
             num_new_tokens = min(
                 num_new_tokens,
                 self.max_model_len
+                - request.position_offset
                 - request.num_computed_tokens
                 - self.num_sampled_tokens_per_step,
             )
@@ -1030,6 +1056,17 @@ class Scheduler(SchedulerInterface):
                         self.connector is not None
                         and self.connector.has_pending_block_frees()
                     ):
+                        break
+
+                    if self.has_unrecomputable_state:
+                        # No state request is a preemption victim; this one waits for a
+                        # later step.
+                        logger.warning_once(
+                            "Request %s cannot be scheduled and persistent "
+                            "state is never preempted; it waits for a later "
+                            "step. Lower max_num_seqs or enlarge the cache.",
+                            request.request_id,
+                        )
                         break
 
                     # The request cannot be scheduled.
@@ -1275,6 +1312,10 @@ class Scheduler(SchedulerInterface):
                     # Deliverable stale output still in flight: resuming now
                     # could resample a position that output later delivers.
                     # It drains within the pipeline depth.
+                    skip_request(request_queue)
+                    continue
+
+                if self.has_unrecomputable_state and request.num_in_flight_tokens > 0:
                     skip_request(request_queue)
                     continue
 
@@ -2078,6 +2119,12 @@ class Scheduler(SchedulerInterface):
 
         if hold is not None:
             hold.on_scheduled(scheduler_output, self.requests)
+
+        if self.has_unrecomputable_state:
+            scheduler_output.new_state_block_ids = (
+                self.kv_cache_manager.take_new_state_pages()
+            )
+
         with record_function_or_nullcontext("schedule: update_after_schedule"):
             self._update_after_schedule(scheduler_output)
         if (
@@ -2198,10 +2245,16 @@ class Scheduler(SchedulerInterface):
         """Updates the waiting session with the next streaming update.
 
         Discards the last sampled output token from the prior input chunk.
-        Returns False if the update was dropped for exceeding max_model_len.
+        Returns False if the update was dropped for exceeding max_model_len,
+        or, for a state session, refused at its position limit; the caller
+        then ends the session.
         """
         new_num_tokens = session.num_tokens - 1 + len(update.prompt_token_ids or ())
+        if self.has_unrecomputable_state:
+            new_num_tokens = self._folded_position_length(session, update)
         if new_num_tokens + self.num_sampled_tokens_per_step > self.max_model_len:
+            if self.has_unrecomputable_state:
+                return False
             logger.warning(
                 "Dropping streaming update for request %s: session would "
                 "exceed max_model_len=%d.",
@@ -2211,8 +2264,9 @@ class Scheduler(SchedulerInterface):
             self.dropped_streaming_updates.append(session)
             return False
 
-        # Keep all output tokens but the final sampled one.
-        keep_end = session.num_tokens - 1
+        # Keep all output tokens but the final sampled one. An admitted state
+        # session has no tokens yet: its first input becomes its prompt.
+        keep_end = max(session.num_tokens - 1, 0)
         assert keep_end >= session.num_computed_tokens
         del session._all_token_ids[keep_end:]
         del session.block_hashes[keep_end // self.hash_block_size :]
@@ -2225,6 +2279,8 @@ class Scheduler(SchedulerInterface):
             session.num_prompt_tokens,
             keep_end,
         )
+        if self.compacts_state_history and keep_end:
+            self._compact_session(session, keep_end)
 
         if update.mm_features:
             base = session.num_tokens
@@ -2245,10 +2301,19 @@ class Scheduler(SchedulerInterface):
         session.max_tokens = update.max_tokens
         if session.status == RequestStatus.WAITING_FOR_STREAMING_REQ:
             self.num_waiting_for_streaming_input -= 1
-            # A session preempted before it parked has no slot.
-            if session.num_computed_tokens > 0:
+            # A session preempted before it parked has no slot. A state
+            # session is never preempted and holds its slot from admission.
+            if session.num_computed_tokens > 0 or self.has_unrecomputable_state:
                 self.resumed_streaming_sessions.add(session)
         session.status = RequestStatus.WAITING
+        if self.has_unrecomputable_state and session.use_structured_output:
+            # An admitted stream's grammar may still be compiling when its first input
+            # folds in.
+            structured_output_request = session.structured_output_request
+            assert structured_output_request is not None
+            grammar = structured_output_request.grammar
+            if grammar is None or isinstance(grammar, Exception):
+                session.status = RequestStatus.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR
         self._refresh_queued_workload(session)
 
         if self.collect_stats:
@@ -2264,6 +2329,55 @@ class Scheduler(SchedulerInterface):
                 EngineCoreOutput(req.request_id, [], finish_reason=FinishReason.LENGTH)
             )
         self.dropped_streaming_updates.clear()
+
+    def _folded_position_length(self, session: Request, update: StreamingUpdate) -> int:
+        """A state session's position length once `update` is folded in and
+        compacted, computed before the session changes."""
+        # The last sampled token is discarded. An admitted session has none.
+        num_kept = max(session.num_tokens - 1, 0)
+        if self.compacts_state_history and not self.state_reads_positions:
+            # Compaction keeps one frontier token and adds no offset.
+            num_kept = min(num_kept, 1)
+        return session.position_offset + num_kept + len(update.prompt_token_ids or ())
+
+    def _compact_session(self, session: Request, keep_end: int) -> None:
+        """Keep the frontier token and then only the new input."""
+        num_dropped = keep_end - 1
+        assert session.prompt_token_ids is not None
+        del session._all_token_ids[:num_dropped]
+        del session.prompt_token_ids[:num_dropped]
+        session.block_hashes.clear()
+        if self.state_reads_positions:
+            # Positions continue past the dropped tokens.
+            session.position_offset += num_dropped
+        session.num_computed_tokens = 1
+        if session.mm_features:
+            self.encoder_cache_manager.free(session)
+            session.mm_features = []
+
+    @staticmethod
+    def _grammar_compile_error(request: Request) -> RequestError | None:
+        """The error for `request`'s grammar if its compilation failed."""
+        struct_output_req = request.structured_output_request
+        if struct_output_req is None or not isinstance(
+            grammar := struct_output_req.grammar, Exception
+        ):
+            return None
+        return RequestError(
+            code="validation_error",
+            message=f"Invalid structured outputs: {grammar}",
+        )
+
+    def _end_parked_stream(
+        self,
+        request: Request,
+        status: RequestStatus,
+        error: RequestError | None = None,
+    ) -> None:
+        """End a parked state stream that an input ended in add_request; the
+        engine core publishes its terminal output once it is freed."""
+        self.finish_requests(request.request_id, status)
+        self.ended_state_streams.append((request, error))
 
     def _make_cached_request_data(
         self,
@@ -2748,6 +2862,8 @@ class Scheduler(SchedulerInterface):
         self._emit_dropped_streaming_updates(outputs)
         spec_decoding_stats: SpecDecodingStats | None = None
 
+        failed_req_ids = model_runner_output.failed_req_ids
+
         failed_kv_load_req_ids: set[str] = set()
         if kv_connector_output and self.kv_checksum is not None:
             # Adds the loads that fail verification to failed_recving.
@@ -2792,6 +2908,10 @@ class Scheduler(SchedulerInterface):
                     assert request.num_stale_output_tokens >= 0
             if failed_kv_load_req_ids and req_id in failed_kv_load_req_ids:
                 # skip failed or rescheduled requests from KV load failure
+                continue
+            if failed_req_ids and req_id in failed_req_ids:
+                # The model could not advance this row's state: finished as an
+                # error below, without this step's tokens and stop.
                 continue
             if request is None or request.is_finished():
                 # The request is already finished. This can happen if the
@@ -2870,6 +2990,8 @@ class Scheduler(SchedulerInterface):
             ec_transfer_params = None
             prefill_stats = None
             watermarking = None
+            terminal = False
+            grammar_ended_stream = False
             status_before_stop = request.status
 
             # Check for stop and update request status.
@@ -2922,6 +3044,10 @@ class Scheduler(SchedulerInterface):
                     req_id,
                 )
                 request.status = RequestStatus.FINISHED_ERROR
+                # A state stream's output still ends it.
+                grammar_ended_stream = (
+                    self.has_unrecomputable_state and request.resumable
+                )
                 request.resumable = False
                 stopped = True
 
@@ -2966,6 +3092,10 @@ class Scheduler(SchedulerInterface):
                 finish_reason = request.get_finished_reason()
                 finished = self._handle_stopped_request(request)
                 if finished:
+                    if self.has_unrecomputable_state:
+                        # A rejected fold ends the stream with a length stop instead.
+                        finish_reason = request.get_finished_reason()
+                        terminal = request.resumable or grammar_ended_stream
                     kv_transfer_params, ec_transfer_params = self._free_request(request)
                     aux_objects = request.aux_objects
                     if (
@@ -3034,6 +3164,7 @@ class Scheduler(SchedulerInterface):
                         num_nans_in_logits=request.num_nans_in_logits,
                         watermarking=watermarking,
                         aux_objects=aux_objects,
+                        terminal=terminal,
                     )
                 )
             else:
@@ -3066,6 +3197,9 @@ class Scheduler(SchedulerInterface):
             # An encoder input the connector can no longer obtain. Failing is
             # retryable: re-issuing the request re-runs the encode.
             error_req_ids.update(self.ec_connector.take_unavailable_requests())
+        if failed_req_ids:
+            # finish_requests ignores an id the scheduler no longer holds.
+            error_req_ids.update(failed_req_ids)
 
         if error_req_ids:
             error_reqs = self.finish_requests(
@@ -3080,6 +3214,7 @@ class Scheduler(SchedulerInterface):
                         events=request.take_events(),
                         trace_headers=request.trace_headers,
                         error=request_errors.get(request.request_id),
+                        terminal=self.has_unrecomputable_state and request.resumable,
                     )
                 )
 
@@ -3325,9 +3460,24 @@ class Scheduler(SchedulerInterface):
             < limit
         )
 
+    def _is_resumable_stop(self, request: Request) -> bool:
+        """Whether a state stream's stop ends only its turn: a stop-free EOS or
+        a per-turn `max_tokens` stop below the position limit, each only if
+        the model declares it. Every other stop ends the stream."""
+        if request.status == RequestStatus.FINISHED_STOPPED:
+            return request.stop_reason is None and "eos" in self.state_resumable_stops
+        return (
+            request.status == RequestStatus.FINISHED_LENGTH_CAPPED
+            and "max_tokens" in self.state_resumable_stops
+            # check_stop ends at the position limit with the same status.
+            and request.num_tokens + request.position_offset < self.max_model_len
+        )
+
     def _handle_stopped_request(self, request: Request) -> bool:
         """Return True if finished (can be False for resumable requests)."""
         if not request.resumable:
+            return True
+        if self.has_unrecomputable_state and not self._is_resumable_stop(request):
             return True
 
         # Drop the finished turn's in-flight work and resume from the
@@ -3348,6 +3498,9 @@ class Scheduler(SchedulerInterface):
                 return True
             if self._update_request_as_session(request, update):
                 return False
+            if self.has_unrecomputable_state:
+                request.status = RequestStatus.FINISHED_LENGTH_CAPPED
+                return True
 
         request.status = RequestStatus.WAITING_FOR_STREAMING_REQ
         self.num_waiting_for_streaming_input += 1
@@ -3533,7 +3686,22 @@ class Scheduler(SchedulerInterface):
                 existing.streaming_queue.append(update)
             elif update is not None:
                 # Commence next input chunk.
-                self._update_request_as_session(existing, update)
+                if (
+                    not self._update_request_as_session(existing, update)
+                    and self.has_unrecomputable_state
+                ):
+                    self._end_parked_stream(
+                        existing, RequestStatus.FINISHED_LENGTH_CAPPED
+                    )
+            elif self.has_unrecomputable_state:
+                # The close ends a parked state stream, with an error if its grammar
+                # failed to compile.
+                if (error := self._grammar_compile_error(existing)) is not None:
+                    self._end_parked_stream(
+                        existing, RequestStatus.FINISHED_ERROR, error
+                    )
+                else:
+                    self._end_parked_stream(existing, RequestStatus.FINISHED_STOPPED)
             else:
                 # Streaming-input session finished.
                 self.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED)
@@ -3581,6 +3749,68 @@ class Scheduler(SchedulerInterface):
     ) -> None:
         if self.prefill_hold is not None:
             self.prefill_hold.on_dp_sync(scheduler_states, idle=all_idle)
+
+    def admit_stream(self, request: Request) -> str | None:
+        """Admit `request` as a parked state stream with an empty prompt, or
+        return the refusal reason having changed nothing."""
+        if (reason := self.stream_admission_refusal()) is not None:
+            return reason
+        request.status = RequestStatus.WAITING_FOR_STREAMING_REQ
+        request.streaming_queue = deque()
+        self._enqueue_waiting_request(request)
+        self.requests[request.request_id] = request
+        self.num_waiting_for_streaming_input += 1
+        if self.collect_stats:
+            request.record_event(EngineCoreEventType.QUEUED)
+        return None
+
+    def stream_admission_refusal(self) -> str | None:
+        """Why a new state stream cannot be admitted now, or None."""
+        if self._pause_state != PauseState.UNPAUSED:
+            return "engine_paused"
+        num_active = (
+            len(self.running)
+            + self.num_waiting_for_streaming_input
+            + len(self.resumed_streaming_sessions)
+        )
+        if num_active >= self.max_num_active_reqs:
+            return "active_limit"
+        return None
+
+    def changes_structured_outputs(self, request: Request) -> bool:
+        """Whether `request`, a continuation of a held stream, carries other
+        structured outputs than the stream opened with."""
+        held = self.requests[request.request_id]
+        assert held.sampling_params is not None and request.sampling_params is not None
+        return not same_structured_outputs(
+            request.sampling_params.structured_outputs,
+            held.sampling_params.structured_outputs,
+        )
+
+    def holds_stream(self, request_id: str) -> bool:
+        """Whether `request_id` names a held state stream, not a single request."""
+        request = self.requests.get(request_id)
+        return request is not None and request.resumable
+
+    def open_stream(self, request: Request) -> str | None:
+        """Admit `request`, a state stream opened by an input instead of
+        `admit_stream`, with that input as its first, or return the refusal
+        reason having changed nothing."""
+        if (reason := self.stream_admission_refusal()) is not None:
+            return reason
+        self.add_request(request)
+        # The reservation starts now, as it would on a first input after
+        # admit_stream, so a second opener sees it.
+        self.resumed_streaming_sessions.add(request)
+        return None
+
+    def held_state_requests(self) -> Iterable[str]:
+        """Ids of the state requests held."""
+        return self.requests.keys()
+
+    def held_state_streams(self) -> Iterable[str]:
+        """Ids of the state streams held: admitted, running or parked."""
+        return (r.request_id for r in self.requests.values() if r.resumable)
 
     def finish_requests(
         self, request_ids: str | Iterable[str] | None, finished_status: RequestStatus
@@ -3845,8 +4075,14 @@ class Scheduler(SchedulerInterface):
         Otherwise, this method will only reset the KV prefix cache when there
         is no running requests taking KV cache.
         """
-        if self.has_unrecomputable_state:
-            reset_running_requests = False
+        if (
+            self.has_unrecomputable_state
+            and reset_running_requests
+            and (held := ", ".join(self.held_state_requests()))
+        ):
+            raise RuntimeError(
+                f"Cannot reset running requests while state requests are held: {held}"
+            )
         if reset_running_requests:
             # For logging.
             timestamp = time.monotonic()
@@ -4235,11 +4471,8 @@ class Scheduler(SchedulerInterface):
             struct_output_req = request.structured_output_request
             if not struct_output_req or struct_output_req.grammar is None:
                 return False
-            if isinstance(struct_output_req.grammar, Exception):
-                self.grammar_compile_error_reqs[request.request_id] = RequestError(
-                    code="validation_error",
-                    message=f"Invalid structured outputs: {struct_output_req.grammar}",
-                )
+            if (error := self._grammar_compile_error(request)) is not None:
+                self.grammar_compile_error_reqs[request.request_id] = error
                 return False
             # Grammar is ready, promote to waiting state.
             request.status = RequestStatus.WAITING

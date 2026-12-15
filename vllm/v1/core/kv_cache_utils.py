@@ -24,9 +24,11 @@ from vllm.config import VllmConfig
 from vllm.logger import init_logger
 from vllm.multimodal.utils import get_mm_features_in_window
 from vllm.utils.hashing import xxhash, xxhash_cbor
+from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     KVCacheGroup,
+    MambaSpec,
 )
 from vllm.v1.request import Request
 from vllm.v1.token_buffer import token_slice
@@ -1168,6 +1170,51 @@ def get_max_concurrency_for_kv_cache_config(
             kv_cache_config.hisparse_host_num_blocks / host_blocks_per_request
         )
     return min(limits)
+
+
+def verify_persistent_state_groups(
+    vllm_config: VllmConfig, kv_cache_config: KVCacheConfig
+) -> None:
+    """Refuse a configuration whose `SupportsPersistentState` declaration and
+    state groups (manager config not recomputable) disagree, or whose state
+    group spec is not a `PERSISTENT_STATE` `MambaSpec` with one initial value
+    per shape and a block spanning `max_model_len`."""
+    state_groups = [
+        (group_id, group)
+        for group_id, group in enumerate(kv_cache_config.kv_cache_groups)
+        if not group.manager_config.recomputable
+    ]
+    if vllm_config.model_config.has_persistent_state != bool(state_groups):
+        raise ValueError(
+            "A model declares SupportsPersistentState if and only if a KV cache "
+            "group holds state that cannot be recomputed "
+            "(ManagerConfig.recomputable=False)."
+        )
+    max_model_len = vllm_config.model_config.max_model_len
+    for group_id, group in state_groups:
+        for layer_name, spec in group.kv_cache_specs.items():
+            if (
+                not isinstance(spec, MambaSpec)
+                or spec.mamba_type != MambaAttentionBackendEnum.PERSISTENT_STATE
+            ):
+                raise ValueError(
+                    f"State layer {layer_name} needs a MambaSpec with mamba_type "
+                    f"PERSISTENT_STATE, got {spec}"
+                )
+            if spec.initial_values is not None and len(spec.initial_values) != len(
+                spec.shapes
+            ):
+                raise ValueError(
+                    f"State layer {layer_name}: {len(spec.initial_values)} "
+                    f"initial_values for {len(spec.shapes)} state shapes"
+                )
+            # One page holds a state request for its whole length.
+            if spec.block_size < max_model_len:
+                raise ValueError(
+                    f"State group {group_id} (layer {layer_name}) has block_size "
+                    f"{spec.block_size}, below max_model_len {max_model_len}; a "
+                    "state group needs a block_size of at least max_model_len"
+                )
 
 
 def get_kv_cache_capacity(

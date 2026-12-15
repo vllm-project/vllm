@@ -5,6 +5,7 @@ from collections import defaultdict
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from itertools import product as iprod
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -327,6 +328,110 @@ class KVBlockZeroer:
         """JIT-compile the zeroing kernel before the first real request."""
         if num_kv_blocks > 0:
             self.zero_block_ids([0])
+
+
+class StatePageInitializer:
+    """Writes each state group's initial values into the pages newly
+    allocated to it. Groups may overlay one memory, so a group's values go
+    only into its own pages."""
+
+    def __init__(
+        self,
+        device: torch.device,
+        pages_by_group: dict[int, list[tuple[torch.Tensor, Any]]],
+    ):
+        self.device = device
+        self._pages_by_group = pages_by_group
+        self.group_ids = list(pages_by_group)
+
+    @classmethod
+    def from_kv_cache_config(
+        cls,
+        device: torch.device,
+        kv_cache_config: KVCacheConfig,
+        static_forward_context: dict[str, Any],
+    ) -> "StatePageInitializer | None":
+        """None when the model has no non-recomputable group."""
+        pages_by_group: dict[int, list[tuple[torch.Tensor, Any]]] = {}
+        for group_id, group in enumerate(kv_cache_config.kv_cache_groups):
+            if group.manager_config.recomputable:
+                continue
+            pages = pages_by_group[group_id] = []
+            for layer_name, spec in group.kv_cache_specs.items():
+                assert isinstance(spec, MambaSpec)
+                states = static_forward_context[layer_name].kv_cache
+                values = spec.initial_values or (0,) * len(spec.shapes)
+                assert len(states) == len(values)
+                pages.extend(zip(states, values))
+        return cls(device, pages_by_group) if pages_by_group else None
+
+    def initialize(self, block_ids_by_group: dict[int, list[int]]) -> None:
+        for group_id, block_ids in block_ids_by_group.items():
+            if not block_ids:
+                continue
+            idx = async_tensor_h2d(block_ids, device=self.device, dtype=torch.int64)
+            for state, value in self._pages_by_group[group_id]:
+                state.index_fill_(0, idx, value)
+
+
+@dataclass(frozen=True, eq=False, slots=True)
+class StateComponentLayout:
+    """One component of a state layer: `tensor` holds one page per block id
+    along its first dimension. It is the startup view over the full allocation;
+    after `extend_kv_cache` the layer may read a rebound view of the same
+    pages, with the final page count."""
+
+    tensor: torch.Tensor
+
+    @property
+    def dtype(self) -> torch.dtype:
+        return self.tensor.dtype
+
+    @property
+    def page_shape(self) -> tuple[int, ...]:
+        return tuple(self.tensor.shape[1:])
+
+    @property
+    def page_stride(self) -> int:
+        """Elements of `dtype` from one page to the next."""
+        return self.tensor.stride(0)
+
+    def page(self, block_id: int) -> torch.Tensor:
+        return self.tensor[block_id]
+
+
+@dataclass(frozen=True, eq=False, slots=True)
+class StateGroupLayout:
+    """The pages of one state group: for each layer, its components in the
+    order of its spec's `shapes`. Valid from the call that gives it until the
+    runner releases that KV cache allocation (the profiling teardown, or
+    shutdown): `extend_kv_cache` rebinds the layers, not the layout. A
+    component's page count is `tensor.shape[0]` and covers every block id the
+    allocation can address, so the scheduler assigns only block ids below it.
+    A capture through it addresses only block id 0 or memory the model owns,
+    and reaches held pages by block id at replay."""
+
+    group_id: int
+    layers: Mapping[str, tuple[StateComponentLayout, ...]]
+
+
+def get_state_group_layouts(
+    kv_cache_config: KVCacheConfig, static_forward_context: dict[str, Any]
+) -> tuple[StateGroupLayout, ...]:
+    """The layout of each non-recomputable group's bound KV cache views."""
+    layouts = []
+    for group_id, group in enumerate(kv_cache_config.kv_cache_groups):
+        if group.manager_config.recomputable:
+            continue
+        layers = {
+            layer_name: tuple(
+                StateComponentLayout(state)
+                for state in static_forward_context[layer_name].kv_cache
+            )
+            for layer_name in group.kv_cache_specs
+        }
+        layouts.append(StateGroupLayout(group_id, MappingProxyType(layers)))
+    return tuple(layouts)
 
 
 @dataclass(eq=False, slots=True)
