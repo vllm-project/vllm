@@ -101,7 +101,10 @@ from vllm.third_party.flash_linear_attention.ops.chunk import l2norm_fwd
 from vllm.third_party.flash_linear_attention.ops.fused_gdn_decode_post_conv_mtp import (
     fused_gdn_decode_post_conv_mtp_triton,
 )
-from vllm.third_party.flash_linear_attention.ops.utils import FLA_CHUNK_SIZE, is_cdna3
+from vllm.third_party.flash_linear_attention.ops.utils import (
+    FLA_CHUNK_SIZE,
+    use_cdna3_launchers,
+)
 from vllm.utils.math_utils import cdiv
 from vllm.utils.multi_stream_utils import execute_in_parallel
 from vllm.utils.torch_utils import (
@@ -688,7 +691,7 @@ class ChunkGatedDeltaRule(CustomOp):
         # so the chunked prefill path stays on Triton/FLA.
 
         # FlyDSL runs the Triton/FLA prefill on steps that carry a checkpoint.
-        if is_cdna3 and (
+        if use_cdna3_launchers and (
             active_backend == "triton"
             or (
                 active_backend == "aiter_flydsl"

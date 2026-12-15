@@ -15,7 +15,7 @@ from vllm.triton_utils import tl, triton
 
 from .index import prepare_chunk_indices, prepare_chunk_offsets
 from .op import exp, exp2
-from .utils import FLA_CHUNK_SIZE, use_cuda_graph
+from .utils import FLA_CHUNK_SIZE, use_cdna3_launchers, use_cuda_graph
 
 NUM_WARPS = [2, 4, 8, 16]
 # Triton's AMD backend fails to lower this kernel with num_stages=4.
@@ -380,7 +380,7 @@ def chunk_gated_delta_rule_fwd_h(
     def grid(meta):
         return (triton.cdiv(V, meta["BV"]), N * H)
 
-    chunk_gated_delta_rule_fwd_kernel_h_blockdim64[grid](
+    args = dict(
         k=k,
         v=u,
         w=w,
@@ -402,4 +402,10 @@ def chunk_gated_delta_rule_fwd_h(
         BT=BT,
         USE_EXP2=use_exp2,
     )
+    if use_cdna3_launchers:
+        from .cdna3 import chunk_gated_delta_rule_fwd_h_cdna3
+
+        chunk_gated_delta_rule_fwd_h_cdna3(grid, args, num_seq_heads=N * H)
+    else:
+        chunk_gated_delta_rule_fwd_kernel_h_blockdim64[grid](**args)
     return h, v_new, final_state

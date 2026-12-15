@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""CDNA3 drop-ins for the shared GDN prefill launchers, with per-launch configs."""
+"""Per-launch CDNA3 configs for the shared GDN prefill kernels."""
 
 from typing import Any
 
@@ -18,7 +18,6 @@ from vllm.utils.platform_utils import num_compute_units
 from .chunk_delta_h import chunk_gated_delta_rule_fwd_kernel_h_blockdim64
 from .chunk_o import chunk_fwd_kernel_o
 from .chunk_scaled_dot_kkt import chunk_scaled_dot_kkt_fwd_kernel
-from .index import prepare_chunk_indices, prepare_chunk_offsets
 from .utils import FLA_CHUNK_SIZE
 from .wy_fast import recompute_w_u_fwd_kernel
 
@@ -79,7 +78,7 @@ def _chunk_fwd_o_warmup_inputs(
     kernel=_untuned(chunk_fwd_kernel_o),
     warmup_inputs=_chunk_fwd_o_warmup_inputs,
 )
-def _chunk_fwd_o_launch(
+def chunk_fwd_o_cdna3(
     q: Any,
     k: Any,
     v: Any,
@@ -105,57 +104,6 @@ def _chunk_fwd_o_launch(
         return (triton.cdiv(V, meta["BV"]), num_chunks, num_batch_heads)
 
     return grid, dict(T=T, H=H, Hg=Hg, K=K, V=V, BT=BT, **launch), o
-
-
-def chunk_fwd_o(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
-    h: torch.Tensor,
-    g: torch.Tensor | None = None,
-    scale: float | None = None,
-    cu_seqlens: torch.Tensor | None = None,
-    chunk_indices: torch.Tensor | None = None,
-    chunk_size: int = FLA_CHUNK_SIZE,
-    core_attn_out: torch.Tensor | None = None,
-) -> torch.Tensor:
-    B, T, Hg, K, V = *q.shape, v.shape[-1]
-    H = v.shape[-2]
-    BT = chunk_size
-    if chunk_indices is None and cu_seqlens is not None:
-        chunk_indices = prepare_chunk_indices(cu_seqlens, BT)
-    NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
-    if scale is None:
-        scale = k.shape[-1] ** -0.5
-
-    if core_attn_out is not None:
-        assert core_attn_out.numel() >= v.numel(), (
-            f"core_attn_out too small: {core_attn_out.numel()} < {v.numel()}"
-        )
-        o = core_attn_out[: v.numel()].view(*v.shape)
-    else:
-        o = torch.empty_like(v)
-
-    return _chunk_fwd_o_launch(
-        q=q,
-        k=k,
-        v=v,
-        h=h,
-        g=g,
-        o=o,
-        cu_seqlens=cu_seqlens,
-        chunk_indices=chunk_indices,
-        scale=scale,
-        T=T,
-        H=H,
-        Hg=Hg,
-        K=K,
-        V=V,
-        BT=BT,
-        num_chunks=NT,
-        num_batch_heads=B * H,
-        device=q.device.index,
-    )
 
 
 _KKT_CDNA3 = (
@@ -210,7 +158,7 @@ def _chunk_kkt_warmup_inputs(
     kernel=_untuned(chunk_scaled_dot_kkt_fwd_kernel),
     warmup_inputs=_chunk_kkt_warmup_inputs,
 )
-def _chunk_scaled_dot_kkt_launch(
+def chunk_scaled_dot_kkt_fwd_cdna3(
     k: Any,
     g: Any,
     beta: Any,
@@ -231,40 +179,6 @@ def _chunk_scaled_dot_kkt_launch(
         (num_chunks, num_batch_heads),
         dict(T=T, H=H, Hg=Hg, K=K, BT=BT, **launch),
         A,
-    )
-
-
-def chunk_scaled_dot_kkt_fwd(
-    k: torch.Tensor,
-    g: torch.Tensor | None = None,
-    beta: torch.Tensor | None = None,
-    cu_seqlens: torch.Tensor | None = None,
-    chunk_indices: torch.Tensor | None = None,
-    chunk_size: int = FLA_CHUNK_SIZE,
-    output_dtype: torch.dtype = torch.float32,
-) -> torch.Tensor:
-    B, T, Hg, K = k.shape
-    H = beta.shape[-1]
-    BT = chunk_size
-    if chunk_indices is None and cu_seqlens is not None:
-        chunk_indices = prepare_chunk_indices(cu_seqlens, BT)
-    NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
-
-    return _chunk_scaled_dot_kkt_launch(
-        k=k,
-        g=g,
-        beta=beta,
-        A=torch.empty(B, T, H, BT, device=k.device, dtype=output_dtype),
-        cu_seqlens=cu_seqlens,
-        chunk_indices=chunk_indices,
-        T=T,
-        H=H,
-        Hg=Hg,
-        K=K,
-        BT=BT,
-        num_chunks=NT,
-        num_batch_heads=B * H,
-        tokens_heads=B * T * H,
     )
 
 
@@ -304,6 +218,8 @@ def _recompute_w_u_warmup_inputs(
         K=K,
         V=V,
         BT=BT,
+        BK=64,
+        BV=64,
         num_chunks=1,
         num_batch_heads=programs,
         device=0,
@@ -314,7 +230,7 @@ def _recompute_w_u_warmup_inputs(
     kernel=_untuned(recompute_w_u_fwd_kernel),
     warmup_inputs=_recompute_w_u_warmup_inputs,
 )
-def _recompute_w_u_launch(
+def recompute_w_u_fwd_cdna3(
     k: Any,
     v: Any,
     beta: Any,
@@ -330,6 +246,8 @@ def _recompute_w_u_launch(
     K: int,
     V: int,
     BT: int,
+    BK: int,
+    BV: int,
     num_chunks: int,
     num_batch_heads: int,
     device: int,
@@ -337,46 +255,8 @@ def _recompute_w_u_launch(
     launch = _wu_cdna3_config(num_chunks * num_batch_heads, device).all_kwargs()
     return (
         (num_chunks, num_batch_heads),
-        dict(T=T, H=H, Hg=Hg, K=K, V=V, BT=BT, BK=64, BV=64, **launch),
+        dict(T=T, H=H, Hg=Hg, K=K, V=V, BT=BT, BK=BK, BV=BV, **launch),
         (w, u),
-    )
-
-
-def recompute_w_u_fwd(
-    k: torch.Tensor,
-    v: torch.Tensor,
-    beta: torch.Tensor,
-    g_cumsum: torch.Tensor,
-    A: torch.Tensor,
-    cu_seqlens: torch.Tensor | None,
-    chunk_indices: torch.Tensor | None = None,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    B, T, Hg, K, V = *k.shape, v.shape[-1]
-    H = v.shape[-2]
-    BT = A.shape[-1]
-
-    if chunk_indices is None and cu_seqlens is not None:
-        chunk_indices = prepare_chunk_indices(cu_seqlens, BT)
-    NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
-    return _recompute_w_u_launch(
-        k=k,
-        v=v,
-        beta=beta,
-        w=k.new_empty(B, T, H, K),
-        u=torch.empty_like(v),
-        A=A,
-        g=g_cumsum,
-        cu_seqlens=cu_seqlens,
-        chunk_indices=chunk_indices,
-        T=T,
-        H=H,
-        Hg=Hg,
-        K=K,
-        V=V,
-        BT=BT,
-        num_chunks=NT,
-        num_batch_heads=B * H,
-        device=k.device.index,
     )
 
 
@@ -402,94 +282,34 @@ def _fwd_h_cdna3_config(
     return _FWD_H_CDNA3 if programs <= num_compute_units(device) else pick
 
 
-def chunk_gated_delta_rule_fwd_h(
-    k: torch.Tensor,
-    w: torch.Tensor,
-    u: torch.Tensor,
-    g: torch.Tensor | None = None,
-    gk: torch.Tensor | None = None,
-    initial_state: torch.Tensor | None = None,
-    output_final_state: bool = False,
-    chunk_size: int = FLA_CHUNK_SIZE,
-    save_new_value: bool = True,
-    cu_seqlens: torch.Tensor | None = None,
-    chunk_indices: torch.Tensor | None = None,
-    chunk_offsets: torch.Tensor | None = None,
-    use_exp2: bool = False,
-    checkpoint_state: torch.Tensor | None = None,
-    checkpoint_offsets: torch.Tensor | None = None,
-) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
-    B, T, Hg, K, V = *k.shape, u.shape[-1]
-    H = u.shape[-2]
-    BT = chunk_size
-
-    if chunk_indices is None and cu_seqlens is not None:
-        chunk_indices = prepare_chunk_indices(cu_seqlens, chunk_size)
-    if cu_seqlens is None:
-        N, NT, chunk_offsets = B, triton.cdiv(T, BT), None
-    else:
-        N, NT = len(cu_seqlens) - 1, len(chunk_indices)
-        if chunk_offsets is None:
-            chunk_offsets = prepare_chunk_offsets(cu_seqlens, BT)
-    assert K <= 256, "current kernel does not support head dimension larger than 256."
-
-    h = k.new_empty(B, NT, H, V, K)
-    final_state = (
-        k.new_empty(N, H, V, K, dtype=torch.float32) if output_final_state else None
-    )
-
-    v_new = torch.empty_like(u) if save_new_value else None
-
-    def grid(meta):
-        return (triton.cdiv(V, meta["BV"]), N * H)
-
-    args = dict(
-        k=k,
-        v=u,
-        w=w,
-        v_new=v_new,
-        g=g,
-        gk=gk,
-        h=h,
-        h0=initial_state,
-        ht=final_state,
-        cu_seqlens=cu_seqlens,
-        chunk_offsets=chunk_offsets,
-        checkpoint_state=checkpoint_state,
-        checkpoint_offsets=checkpoint_offsets,
-        T=T,
-        H=H,
-        Hg=Hg,
-        K=K,
-        V=V,
-        BT=BT,
-        USE_EXP2=use_exp2,
-    )
+def chunk_gated_delta_rule_fwd_h_cdna3(
+    grid: Any, args: dict[str, Any], num_seq_heads: int
+) -> None:
+    k = args["k"]
     key = (
-        H,
-        K,
-        V,
-        BT,
+        args["H"],
+        args["K"],
+        args["V"],
+        args["BT"],
         k.dtype,
-        gk is None,
-        initial_state is None,
-        checkpoint_state is None,
+        args["gk"] is None,
+        args["h0"] is None,
+        args["checkpoint_state"] is None,
     )
-    cfg = _fwd_h_cdna3_config(V, N * H, k.device.index, key)
+    cfg = _fwd_h_cdna3_config(args["V"], num_seq_heads, k.device.index, key)
     if cfg is not None:
         _fwd_h_kernel_cdna3[grid](**args, **cfg.all_kwargs())
-        return h, v_new, final_state
+        return
     chunk_gated_delta_rule_fwd_kernel_h_blockdim64[grid](**args)
     _FWD_H_PICK[key] = _FWD_H_TUNER.best_config
     # The next launch for this key may use it, so compile it now.
     _fwd_h_kernel_cdna3.warmup(grid=grid, **args, **_FWD_H_CDNA3.all_kwargs())
-    return h, v_new, final_state
 
 
 def register_gdn_prefill_warmup(
     *, dtype: torch.dtype, H: int, Hg: int, K: int, V: int, BT: int = FLA_CHUNK_SIZE
 ) -> None:
     """Compile the per-launch prefill configs in vLLM's JIT warmup."""
-    _chunk_fwd_o_launch.register_warmup(dtype=dtype, H=H, Hg=Hg, K=K, V=V, BT=BT)
-    _chunk_scaled_dot_kkt_launch.register_warmup(dtype=dtype, H=H, Hg=Hg, K=K, BT=BT)
-    _recompute_w_u_launch.register_warmup(dtype=dtype, H=H, Hg=Hg, K=K, V=V, BT=BT)
+    chunk_fwd_o_cdna3.register_warmup(dtype=dtype, H=H, Hg=Hg, K=K, V=V, BT=BT)
+    chunk_scaled_dot_kkt_fwd_cdna3.register_warmup(dtype=dtype, H=H, Hg=Hg, K=K, BT=BT)
+    recompute_w_u_fwd_cdna3.register_warmup(dtype=dtype, H=H, Hg=Hg, K=K, V=V, BT=BT)

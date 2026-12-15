@@ -22,12 +22,14 @@ from vllm.third_party.flash_linear_attention.ops import (
 )
 from vllm.third_party.flash_linear_attention.ops.chunk import chunk_gated_delta_rule
 from vllm.third_party.flash_linear_attention.ops.kda import chunk_kda
-from vllm.third_party.flash_linear_attention.ops.utils import is_cdna3
+from vllm.third_party.flash_linear_attention.ops.utils import use_cdna3_launchers
 from vllm.triton_utils import triton
 from vllm.utils.platform_utils import num_compute_units
 from vllm.utils.torch_utils import set_random_seed
 
-pytestmark = pytest.mark.skipif(not is_cdna3, reason="CDNA3-specific configs")
+pytestmark = pytest.mark.skipif(
+    not use_cdna3_launchers, reason="CDNA3-specific configs"
+)
 
 
 def autotuner_of(jit_fn: Any) -> Any:

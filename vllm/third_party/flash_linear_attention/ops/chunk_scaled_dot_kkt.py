@@ -14,7 +14,7 @@ from vllm.triton_utils import tl, triton
 
 from .index import prepare_chunk_indices
 from .op import exp
-from .utils import FLA_CHUNK_SIZE
+from .utils import FLA_CHUNK_SIZE, use_cdna3_launchers
 
 
 @triton.heuristics(
@@ -138,7 +138,7 @@ def chunk_scaled_dot_kkt_fwd(
     NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
 
     A = torch.empty(B, T, H, BT, device=k.device, dtype=output_dtype)
-    chunk_scaled_dot_kkt_fwd_kernel[(NT, B * H)](
+    args = dict(
         k=k,
         g=g,
         beta=beta,
@@ -151,4 +151,11 @@ def chunk_scaled_dot_kkt_fwd(
         K=K,
         BT=BT,
     )
+    if use_cdna3_launchers:
+        from .cdna3 import chunk_scaled_dot_kkt_fwd_cdna3
+
+        return chunk_scaled_dot_kkt_fwd_cdna3(
+            **args, num_chunks=NT, num_batch_heads=B * H, tokens_heads=B * T * H
+        )
+    chunk_scaled_dot_kkt_fwd_kernel[(NT, B * H)](**args)
     return A

@@ -17,6 +17,7 @@ from typing import Any, Literal
 
 import torch
 
+from vllm import envs
 from vllm.platforms import current_platform
 from vllm.triton_utils import triton
 from vllm.utils.platform_utils import cuda_get_device_properties
@@ -164,6 +165,8 @@ if is_amd:
     from vllm.platforms.rocm import get_cdna_version
 
     is_cdna3 = get_cdna_version() == 3
+# The CDNA3 launchers pick configs by batch size.
+use_cdna3_launchers = is_cdna3 and not envs.VLLM_BATCH_INVARIANT
 use_cuda_graph = is_nvidia and os.environ.get("FLA_USE_CUDA_GRAPH", "0") == "1"
 is_gather_supported = hasattr(triton.language, "gather")
 is_tma_supported = (

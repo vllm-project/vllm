@@ -16,7 +16,12 @@ from vllm.triton_utils import tl, triton
 
 from .index import prepare_chunk_indices
 from .op import exp
-from .utils import FLA_CHUNK_SIZE, check_shared_mem, is_nvidia_hopper
+from .utils import (
+    FLA_CHUNK_SIZE,
+    check_shared_mem,
+    is_nvidia_hopper,
+    use_cdna3_launchers,
+)
 
 BKV_LIST = [64, 128] if check_shared_mem() else [32, 64]
 NUM_WARPS = [2, 4] if is_nvidia_hopper else [2, 4, 8]
@@ -164,19 +169,16 @@ def chunk_fwd_o(
     else:
         o = torch.empty_like(v)
 
-    def grid(meta):
-        return (triton.cdiv(V, meta["BV"]), NT, B * H)
-
-    chunk_fwd_kernel_o[grid](
-        q,
-        k,
-        v,
-        h,
-        g,
-        o,
-        cu_seqlens,
-        chunk_indices,
-        scale,
+    args = dict(
+        q=q,
+        k=k,
+        v=v,
+        h=h,
+        g=g,
+        o=o,
+        cu_seqlens=cu_seqlens,
+        chunk_indices=chunk_indices,
+        scale=scale,
         T=T,
         H=H,
         Hg=Hg,
@@ -184,4 +186,15 @@ def chunk_fwd_o(
         V=V,
         BT=BT,
     )
+    if use_cdna3_launchers:
+        from .cdna3 import chunk_fwd_o_cdna3
+
+        return chunk_fwd_o_cdna3(
+            **args, num_chunks=NT, num_batch_heads=B * H, device=q.device.index
+        )
+
+    def grid(meta):
+        return (triton.cdiv(V, meta["BV"]), NT, B * H)
+
+    chunk_fwd_kernel_o[grid](**args)
     return o
