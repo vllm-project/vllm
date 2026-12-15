@@ -989,28 +989,6 @@ def test_undeclared_mamba_state_is_unverified_across_tp_sizes(caplog_vllm):
     assert "a group holds other layers, dtypes or states" in caplog_vllm.text
 
 
-@_NEEDS_TRITON
-def test_load_from_a_cache_tier_is_not_checksummed(monkeypatch):
-    """A consumer request whose KV is loaded from a cache tier (e.g. by an
-    offloading connector in a MultiConnector) rather than from its producer is
-    not checksummed: the tier's KV need not match the producer's bit for bit."""
-    producer = _Engine("kv_producer")
-    consumer = _Engine("kv_consumer")
-    transfer = _prefill(producer, create_request(1, NUM_TOKENS, do_remote_decode=True))
-    monkeypatch.setattr(
-        consumer.scheduler.connector,
-        "get_external_cache_hit_sources",
-        lambda request, num_tokens: {CacheHitSource.HOST: num_tokens},
-    )
-
-    request = create_request(1, NUM_TOKENS, do_remote_prefill=True)
-    request.kv_transfer_params = {**transfer.params, "do_remote_prefill": True}
-    consumer.scheduler.add_request(request)
-    output = consumer.schedule()
-    assert request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
-    assert output.kv_checksum_scheduled is None
-
-
 @pytest.mark.cpu_test
 def test_resumed_producers_checksum_current_prompt_blocks():
     """One producer recomputes the prompt and the other reuses it after preemption."""
@@ -1086,6 +1064,28 @@ def test_resumed_nixl_producer_checksum_payload(vllm_runner, monkeypatch):
         assert output.finished
         data = base64.b64decode(output.kv_transfer_params[KV_TRANSFER_PARAMS_KEY])
         assert KVChecksumPayload.from_bytes(data).num_tokens == BLOCK_SIZE
+
+
+@_NEEDS_TRITON
+def test_load_from_a_cache_tier_is_not_checksummed(monkeypatch):
+    """A consumer request whose KV is loaded from a cache tier (e.g. by an
+    offloading connector in a MultiConnector) rather than from its producer is
+    not checksummed: the tier's KV need not match the producer's bit for bit."""
+    producer = _Engine("kv_producer")
+    consumer = _Engine("kv_consumer")
+    transfer = _prefill(producer, create_request(1, NUM_TOKENS, do_remote_decode=True))
+    monkeypatch.setattr(
+        consumer.scheduler.connector,
+        "get_external_cache_hit_sources",
+        lambda request, num_tokens: {CacheHitSource.HOST: num_tokens},
+    )
+
+    request = create_request(1, NUM_TOKENS, do_remote_prefill=True)
+    request.kv_transfer_params = {**transfer.params, "do_remote_prefill": True}
+    consumer.scheduler.add_request(request)
+    output = consumer.schedule()
+    assert request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    assert output.kv_checksum_scheduled is None
 
 
 @_NEEDS_TRITON
