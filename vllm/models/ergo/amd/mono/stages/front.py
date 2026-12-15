@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """The next layer's attention front at the end of the launch: its wqkv GEMV on
 `out` (bf16, fp32 accumulation, K split 4, on the front tasks), then a task a
-head: the per-head q / k RMSNorm and, on sliding-window layers, the
+(head, token group): the per-head q / k RMSNorm and, on sliding-window layers, the
 interleaved RoPE, in fp32 with `ops/attention.py`'s roundings -> `q_out`,
 `k_out`, `v_out`, the next attention's inputs, and k / v into its paged KV
 cache (`kv` != 0) in place of the attention's own cache update.
@@ -20,7 +20,7 @@ from flydsl.expr import const_expr, gpu, range_constexpr
 from flydsl.expr.typing import T
 
 from vllm.models.ergo.amd.mono import layout as L
-from vllm.models.ergo.amd.mono.base import WAVES, row_sum
+from vllm.models.ergo.amd.mono.base import BLOCKS, WAVES, row_sum
 from vllm.models.ergo.amd.mono.common import copies as CP
 from vllm.models.ergo.amd.mono.ops import (
     CM_DEV,
@@ -44,7 +44,8 @@ PARTS = 4
 PART_K = H // PARTS
 GEMV_CTAS = 160  # CTAs F0 .. N0 - 1 (1 task/CTA at TP8, 2 at TP4)
 F0 = L.NRED  # the GEMV tasks' CTAs: 64 .. 223
-N0 = F0 + GEMV_CTAS  # the head tasks' CTAs: 224 .. 224 + heads - 1
+N0 = F0 + GEMV_CTAS  # the head tasks' CTAs: 224 .. (`head_groups`)
+REARM_CTAS = 8  # CTAs at least past the heads (`experts.stage_inter_rearm`)
 
 
 def qkv_rows(tp: int = L.TP) -> int:
@@ -154,9 +155,16 @@ def stage_gemv(c, task, ops):
             gpu.barrier()
 
 
+def head_groups(s: int, tp: int = L.TP) -> int:
+    """Token groups the head tasks split a step into: one a token pass (WAVES
+    tokens), as many as leave `REARM_CTAS` CTAs past the heads."""
+    return max(1, min(-(-s // WAVES), (BLOCKS - REARM_CTAS - N0) // heads(tp)))
+
+
 @traced
-def stage_head(c, h):
-    """Head task h (q heads, then k heads, then v heads) over every token."""
+def stage_head(c, h, g, ng):
+    """Head task h (q heads, then k heads, then v heads) over token group g of
+    ng: tokens WAVES (g + ng p) + wave."""
     s, lane, wave, tp = c["S"], c["lane"], c["wave"], c["tp"]
     a = c["args"]
     qh, kvh, qr = L.qh(tp), L.kvh(tp), qkv_rows(tp)
@@ -166,8 +174,19 @@ def stage_head(c, h):
     w = is_q.select(a["q_norm_w"], a["k_norm_w"])
     w0, w1 = (v for v in ld(w, 2 * lane, fx.Float32, 2))
     rope = fx.Int32(a["rope"]) != 0
-    for p in range_constexpr(-(-s // WAVES)):
-        t = wave + WAVES * p
+    np_ = -(-s // (WAVES * ng))
+    tts = [wave + WAVES * (g + ng * p) for p in range(np_)]
+    # every pass's FPART-independent loads first (they return under the wait)
+    pre = []
+    for p in range_constexpr(np_):
+        tc = fx.min(tts[p], s - 1)
+        pos = ld(a["positions"], 2 * tc, fx.Int32)
+        cs = ld(a["cos_sin"], pos * D + lane, fx.Float32)
+        sn = ld(a["cos_sin"], pos * D + D // 2 + lane, fx.Float32)
+        pre.append((cs, sn, ld(a["slot_mapping"], 2 * tc, fx.Int32)))
+    scale = ld(is_k.select(a["k_scale"], a["v_scale"]), 0, fx.Float32)
+    for p in range_constexpr(np_):
+        t = tts[p]
         if t < s:
             # the K parts of elements 2 lane, 2 lane + 1, added in part order
             e0 = (t * qr + h * D + 2 * lane) * PARTS
@@ -181,9 +200,7 @@ def stage_head(c, h):
                 wave_sum(x0 * x0 + x1 * x1) * fx.Float32(1.0 / D) + fx.Float32(c["eps"])
             )
             n0, n1 = bf16_round(x0 * r * w0), bf16_round(x1 * r * w1)
-            pos = ld(a["positions"], 2 * t, fx.Int32)
-            cs = ld(a["cos_sin"], pos * D + lane, fx.Float32)
-            sn = ld(a["cos_sin"], pos * D + D // 2 + lane, fx.Float32)
+            cs, sn, slot = pre[p]
             cs, sn = rope.select(cs, fx.Float32(1.0)), rope.select(sn, fx.Float32(0.0))
             y0, y1 = n0 * cs - n1 * sn, n1 * cs + n0 * sn
             # v: the GEMV's bf16 values as they are
@@ -197,19 +214,27 @@ def stage_head(c, h):
                 st(a["v_out"], ((t * kvh + kv_h) * D + 2 * lane) // 2, pair)
             if ~is_q:
                 _kv_insert(
-                    c, a, t, is_k, kv_h, lane, pair, bf16_round(y0), bf16_round(y1)
+                    c,
+                    a,
+                    is_k,
+                    kv_h,
+                    lane,
+                    pair,
+                    bf16_round(y0),
+                    bf16_round(y1),
+                    slot,
+                    scale,
                 )
 
 
 @traced
-def _kv_insert(c, a, t, is_k, kv_h, lane, pair, y0, y1):
-    """K or v of token t into the next layer's paged cache (`kv`: 0 none, 1
-    bf16, 2 fp8 per-tensor scale), as `reshape_and_cache_flash`: `[blocks,
-    kvh, block_size, 2 D]`; padding slots are negative."""
+def _kv_insert(c, a, is_k, kv_h, lane, pair, y0, y1, slot, scale):
+    """K or v of a token into the next layer's paged cache at `slot` (`kv`: 0
+    none, 1 bf16, 2 fp8 per-tensor `scale`), as `reshape_and_cache_flash`:
+    `[blocks, kvh, block_size, 2 D]`; padding slots are negative."""
     kv = fx.Int32(a["kv"])
     kvh = L.kvh(c["tp"])
     bs = c["kv_bs"]
-    slot = ld(a["slot_mapping"], 2 * t, fx.Int32)
     if const_expr(kvh == 1):
         slot_idx = slot
     else:
@@ -219,7 +244,7 @@ def _kv_insert(c, a, t, is_k, kv_h, lane, pair, y0, y1):
     e = slot_idx * (2 * D) + is_k.select(fx.Int32(0), fx.Int32(D)) + 2 * lane
     if (kv == 1) & (slot >= 0):
         st(a["kv_cache"], e // 2, pair)
-    inv = fx.Float32(1.0) / ld(is_k.select(a["k_scale"], a["v_scale"]), 0, fx.Float32)
+    inv = fx.Float32(1.0) / scale
     code = fp8x2(y0 * inv, y1 * inv, fx.Int32(127))
     word = code | (xshfl(code, 1) << 16)
     if (kv == 2) & (slot >= 0) & (lane % 2 == 0):

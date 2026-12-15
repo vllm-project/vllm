@@ -288,7 +288,8 @@ def build_layer(key: LayerBuild):
 
     # INTER is re-armed at the launch's end (`E.stage_inter_rearm`)
     L.need(key.upto in ("route", "all"), "builds run to 'route' or 'all'")
-    L.need(F.N0 + F.heads(tp) < BLOCKS, "no CTA past the heads")
+    hg = F.head_groups(s, tp)
+    L.need(F.N0 + F.heads(tp) * hg < BLOCKS, "no CTA past the heads")
     tpx = key.tpx
     if tpx:
         L.need(s <= TX.MAX_ROWS, f"TPX takes <= {TX.MAX_ROWS} rows")
@@ -580,11 +581,12 @@ def build_layer(key: LayerBuild):
                         else:
                             F.stage_gemv(c, bid - F.F0, fops)
                         stamp(c, 20)
-                    if (bid >= F.N0) & (bid < F.N0 + F.heads(tp)):
-                        F.stage_head(c, bid - F.N0)
+                    if (bid >= F.N0) & (bid < F.N0 + F.heads(tp) * hg):
+                        h = bid - F.N0
+                        F.stage_head(c, h % F.heads(tp), h // F.heads(tp), hg)
                         stamp(c, 21)
                 # the CTAs past the heads re-arm INTER (`E.inter_ready`)
-                ra0 = F.N0 + F.heads(tp)
+                ra0 = F.N0 + F.heads(tp) * hg
                 if bid >= ra0:
                     E.stage_inter_rearm(c, bid - ra0, BLOCKS - ra0)
 
