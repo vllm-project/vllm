@@ -30,7 +30,7 @@ from vllm.model_executor.models.interfaces import (
     SupportsMultiModal,
 )
 from vllm.model_executor.models.utils import _merge_multimodal_embeddings
-from vllm.model_executor.utils import copy_weight_
+from vllm.model_executor.utils import _BYTE_CONTAINERS, copy_weight_
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.sequence import IntermediateTensors
 from vllm.v1.worker.encoder_cudagraph_defs import (
@@ -562,10 +562,11 @@ class Inkling2ForConditionalGeneration(
             if (
                 ".mlp.experts." in name
                 and param.dtype != weight.dtype
-                and weight.element_size() > 1
+                and not {param.dtype, weight.dtype} <= _BYTE_CONTAINERS
             ):
                 raise ValueError(
-                    f"{name}: {weight.dtype} expert weights are not supported"
+                    f"{name}: {weight.dtype} expert weights are not supported for "
+                    f"a {param.dtype} parameter"
                 )
             loader: Callable[..., None] = getattr(
                 param, "weight_loader", default_weight_loader

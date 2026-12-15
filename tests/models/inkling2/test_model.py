@@ -670,10 +670,26 @@ def _update_layer0(worker, dtype: torch.dtype) -> bool:
         )
 
 
+def _fp8_expert_bytes_error(worker) -> str | None:
+    model = worker.get_model()
+    name, param = next(
+        (n, p)
+        for n, p in model.named_parameters()
+        if ".mlp.experts." in n and p.dtype == torch.float8_e4m3fn
+    )
+    weight = param.data.view(torch.uint8).clone()
+    try:
+        model.load_weights([(name.replace("model.", "model.llm.", 1), weight)])
+    except ValueError as e:
+        return str(e)
+    return None
+
+
 @requires_hopper_or_blackwell
 def test_weight_update_in_trainer_dtypes(tmp_path, monkeypatch):
     """A weight update in a trainer's fp32 (router, short convolution) loads
-    as the checkpoint's bf16."""
+    as the checkpoint's bf16, and FP8 experts sent as uint8 raise instead of
+    being converted by value."""
     monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
     llm = LLM(
         model=_write_model(tmp_path, TINY_CONFIG),
@@ -686,6 +702,8 @@ def test_weight_update_in_trainer_dtypes(tmp_path, monkeypatch):
         limit_mm_per_prompt={"image": 0},
     )
     assert llm.collective_rpc(_update_layer0, args=(torch.float32,)) == [True]
+    (error,) = llm.collective_rpc(_fp8_expert_bytes_error)
+    assert error is not None and "torch.uint8 expert weights" in error
 
 
 @pytest.mark.parametrize("quant_algo", ["NVFP4", "MXFP8"])
