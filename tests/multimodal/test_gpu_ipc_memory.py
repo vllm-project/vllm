@@ -321,5 +321,5 @@ def test_frontend_decoder_slots_match_reservation(monkeypatch: pytest.MonkeyPatc
 
     assert hw_decoders == 3  # 7 NVDEC engines over 3 API servers, rounded up
     assert reserve_mm_ipc_gpu_memory(
-        8 * GiB_bytes, _mm_config(), api_process_count=3
-    ) == 8 * GiB_bytes - _pynvvideocodec_decoder_budget(3, hw_decoders)
+        64 * GiB_bytes, _mm_config(), api_process_count=3
+    ) == 64 * GiB_bytes - _pynvvideocodec_decoder_budget(3, hw_decoders)
