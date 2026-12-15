@@ -23,10 +23,9 @@ from vllm.v1.kv_offload.base import (
     StoreTrigger,
 )
 from vllm.v1.kv_offload.tiering.base import JobResult, ParentContext
+from vllm.v1.kv_offload.tiering.lazy import LazyLoadSpec, LazyStoreSpec
 from vllm.v1.kv_offload.tiering.manager import (
     CPUPrimaryTierOffloadingManager,
-    LazyLoadSpec,
-    LazyStoreSpec,
     TieringOffloadingManager,
 )
 
@@ -86,19 +85,19 @@ def test_lazy_store_takes_primary_chunks_only_when_the_copy_runs():
     assert manager.primary_tier._get_num_free_chunks() == PRIMARY_CHUNKS
 
     # The pipeline takes chunks piece by piece, then publishes each piece.
-    first = manager.allocate_lazy(out.store_spec, keys[:2])
+    first = manager.lazy.allocate(out.store_spec, keys[:2])
     assert first is not None and first.keys_to_store == keys[:2]
     assert manager.primary_tier._get_num_free_chunks() == PRIMARY_CHUNKS - 2
-    manager.complete_lazy_sub(out.store_spec, keys[:2], True)
-    rest = manager.allocate_lazy(out.store_spec, keys[2:])
+    manager.lazy.complete_sub(out.store_spec, keys[:2], True)
+    rest = manager.lazy.allocate(out.store_spec, keys[2:])
     assert rest is not None
-    manager.complete_lazy_sub(out.store_spec, keys[2:], True)
+    manager.lazy.complete_sub(out.store_spec, keys[2:], True)
     # The job's end only settles the request's bookkeeping.
     manager.complete_store(keys, ctx, trigger=ON_COMPUTE, success=True)
     for key in keys:
         assert manager.lookup(key, ctx) is LookupResult.HIT
     manager.on_request_finished(ctx)
-    assert not manager._lazy_inflight and not manager._lazy_parents
+    assert not manager.lazy._inflight and not manager.lazy._parents
 
 
 @pytest.mark.parametrize("success", [True, False])
@@ -112,9 +111,9 @@ def test_lazy_fetch_goes_through_one_recycled_slot(success):
     spec = manager.prepare_load(keys, ctx)
     assert isinstance(spec, LazyLoadSpec)
 
-    assert manager.lazy_start(keys[0], 0, ctx) == "started"
-    assert manager.lazy_start(keys[0], 0, ctx) == "wait"
-    assert manager.lazy_take(keys[0]) == ("pending", -1)
+    assert manager.lazy.start(keys[0], 0, ctx) == "started"
+    assert manager.lazy.start(keys[0], 0, ctx) == "wait"
+    assert manager.lazy.take(keys[0]) == ("pending", -1)
     job = tier.submitted_loads[0]
     assert job.materialize()  # a real tier does this when it starts the load
     assert manager.primary_tier._get_num_free_chunks() == PRIMARY_CHUNKS - 1
@@ -124,12 +123,12 @@ def test_lazy_fetch_goes_through_one_recycled_slot(success):
     manager.on_schedule_end(ScheduleEndContext([], (), ()))
     manager.on_schedule_end(ScheduleEndContext([], (), ()))
 
-    state, chunk_id = manager.lazy_take(keys[0])
+    state, chunk_id = manager.lazy.take(keys[0])
     if success:
         assert state == "ready" and chunk_id >= 0
         # The worker is done with the chunk: release it for the next key.
-        manager.lazy_release([keys[0]], ctx)
-        assert manager.lazy_start(keys[1], 0, ctx) == "started"
+        manager.lazy.release([keys[0]], ctx)
+        assert manager.lazy.start(keys[1], 0, ctx) == "started"
     else:
         assert state == "failed"
     # The load's own completion skips the keys the worker released itself.

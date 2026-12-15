@@ -39,7 +39,7 @@ from vllm.v1.kv_offload.base import (
     OffloadingWorker,
 )
 from vllm.v1.kv_offload.pointer_utils import resolve_device_pointers
-from vllm.v1.kv_offload.tiering import manager as tiering_manager
+from vllm.v1.kv_offload.tiering import lazy
 
 
 class _StoreJob(NamedTuple):
@@ -90,8 +90,8 @@ class OffloadingConnectorWorker:
 
     def _lazy_pipeline(self) -> LazyPipeline:
         if self._lazy is None:
-            manager = tiering_manager.ACTIVE_MANAGER
-            if manager is None:
+            staging = lazy.ACTIVE_STAGING
+            if staging is None:
                 raise RuntimeError(
                     "lazy_store and lazy_load need the scheduler and the worker "
                     "in one process (the uniproc executor)"
@@ -103,7 +103,7 @@ class OffloadingConnectorWorker:
                 self.worker,
                 self._kv_caches,
                 self._worker_lock,
-                manager,
+                staging,
                 LazyPipelineConfig(
                     load_max_slots=extra.get(
                         "lazy_load_max_slots", defaults.load_max_slots
@@ -336,7 +336,7 @@ class OffloadingConnectorWorker:
 
     def _submit_store(self, job: _StoreJob) -> None:
         assert self.worker is not None
-        if isinstance(job.dst_spec, tiering_manager.LazyStoreSpec):
+        if isinstance(job.dst_spec, lazy.LazyStoreSpec):
             self._lazy_pipeline().add_store(job.job_id, job.src_spec, job.dst_spec)
             return
         device_ptrs = resolve_device_pointers(job.src_spec, self._kv_caches)
@@ -356,7 +356,7 @@ class OffloadingConnectorWorker:
         sync_job_ids: set[int] = set()
         for job_id, entry in metadata.load_jobs.items():
             assert isinstance(entry.dst_spec, GPULoadStoreSpec)
-            if isinstance(entry.src_spec, tiering_manager.LazyLoadSpec):
+            if isinstance(entry.src_spec, lazy.LazyLoadSpec):
                 # The pipeline fetches and copies it in waves.
                 if entry.sync:
                     sync_job_ids.add(job_id)

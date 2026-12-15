@@ -39,7 +39,7 @@ Native offload core
 | `OffloadingSpec` | Backend factory: creates one manager and one worker; declares capabilities. | Executing transfers or scheduling. |
 | `OffloadingManager` | Scheduler-side cache index: key lifetime, refcounts, lookup/commit/prepare lifecycle. | GPU memory, I/O, model layout. |
 | `OffloadingWorker` | Worker-side async transfer for exactly one medium. | Scheduling, eviction, hashes beyond the spec. |
-| `LazyPipeline` (opt-in `lazy_store` / `lazy_load`) | A connector-worker thread that, for a small primary tier, takes and recycles primary chunks through the manager's lock only while a copy runs, and fetches a request's secondary-tier hits in waves. | Scheduling, request lifecycle, hit policy. Needs the scheduler and worker in one process. |
+| `LazyPipeline` and `LazyStaging` (opt-in `lazy_store` / `lazy_load`) | A connector-worker thread that, for a small primary tier, takes and recycles primary chunks through the manager's lock only while a copy runs, and fetches a request's secondary-tier hits in waves. | Scheduling, request lifecycle, hit policy. Needs the scheduler and worker in one process. |
 | CPU primary tier manager | Chunk pool, refcounts, prepare/complete, eviction delegated to `CachePolicy`. Stays request-stateless where possible. | Secondary tiers, byte movement. |
 | `CachePolicy` | Eviction decision from keys and residency. | Bytes, requests, I/O. |
 | `RetentionLeases` | Per-request lease lifetime and expiry. | Bytes or I/O. |

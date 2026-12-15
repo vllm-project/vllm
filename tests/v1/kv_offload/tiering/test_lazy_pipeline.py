@@ -37,9 +37,9 @@ from vllm.v1.kv_offload.base import (
     TransferResult,
 )
 from vllm.v1.kv_offload.tiering.base import JobResult, ParentContext
+from vllm.v1.kv_offload.tiering.lazy import LazyLoadSpec
 from vllm.v1.kv_offload.tiering.manager import (
     CPUPrimaryTierOffloadingManager,
-    LazyLoadSpec,
     TieringOffloadingManager,
 )
 
@@ -127,7 +127,7 @@ def staging():
         worker,
         _kv_caches(),
         threading.RLock(),
-        manager,
+        manager.lazy,
         LazyPipelineConfig(load_max_slots=2, load_copy_batch=2, load_retries=1),
     )
     try:
@@ -168,7 +168,7 @@ def test_store_of_more_chunks_than_the_primary_tier_recycles_it(staging):
         manager.complete_store(keys, ctx, trigger=StoreTrigger.ON_COMPUTE)
         # The newest chunks are resident, and nothing is still held.
         assert manager.lookup(keys[-1], ctx) is LookupResult.HIT
-        assert not manager._lazy_inflight and not manager._lazy_parents
+        assert not manager.lazy._inflight and not manager.lazy._parents
 
 
 def test_load_fetches_in_waves_through_few_slots(staging):
@@ -188,7 +188,7 @@ def test_load_fetches_in_waves_through_few_slots(staging):
     assert sum(len(batch) for batch in worker.loads) == NUM_KEYS
     with manager.lock:
         manager.complete_load(keys, ctx)
-        assert not manager._lazy_want and not manager._lazy_ready
+        assert not manager.lazy._want and not manager.lazy._ready
 
 
 def test_load_reports_a_block_it_cannot_fetch_and_still_finishes(staging):

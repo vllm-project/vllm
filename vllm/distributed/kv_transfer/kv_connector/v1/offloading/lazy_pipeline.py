@@ -15,7 +15,7 @@ lazy_load: the secondary-tier hits of a load are fetched by the thread in waves
     A block that cannot be fetched is reported as a load error, so the core
     keeps the prefix before it and recomputes only the rest.
 
-The thread calls the TieringOffloadingManager directly, so the scheduler and
+The thread calls the manager's LazyStaging directly, so the scheduler and
 the worker must share a process (the uniproc executor).
 """
 
@@ -97,11 +97,11 @@ class _LoadParent:
 
 
 class LazyPipeline:
-    def __init__(self, worker, kv_caches, worker_lock, manager, config):
+    def __init__(self, worker, kv_caches, worker_lock, staging, config):
         self._worker = worker
         self._kv = kv_caches
         self._worker_lock = worker_lock
-        self._mgr = manager
+        self._mgr = staging
         self._cfg = config
         self._stores: dict[int, _StoreParent] = {}
         self._loads: dict[int, _LoadParent] = {}
@@ -229,7 +229,7 @@ class LazyPipeline:
                 ]
                 if fetched:
                     with self._mgr.lock:
-                        self._mgr.lazy_release(fetched, parent.spec.req_context)
+                        self._mgr.release(fetched, parent.spec.req_context)
                 for i in idxs:
                     parent.state[i] = "done"
                 parent.inflight -= 1
@@ -242,7 +242,7 @@ class LazyPipeline:
                 continue
             parent, idxs = store_sub
             with self._mgr.lock:
-                self._mgr.complete_lazy_sub(
+                self._mgr.complete_sub(
                     parent.spec,
                     [parent.keys[i] for i in idxs],
                     r.success,
@@ -273,7 +273,7 @@ class LazyPipeline:
         n = len(p.keys)
         take = p.keys[p.next_key : p.next_key + _MAX_STORE_PIECE]
         with self._mgr.lock:
-            out = self._mgr.allocate_lazy(p.spec, take)
+            out = self._mgr.allocate(p.spec, take)
         stored = out.keys_to_store if out is not None else []
         if out is None or not stored:
             if out is not None and not out.keys_to_retry:
@@ -286,7 +286,7 @@ class LazyPipeline:
                 # request may offer again.
                 rest = p.keys[p.next_key :]
                 with self._mgr.lock:
-                    self._mgr.drop_lazy(rest)
+                    self._mgr.drop(rest)
                 p.next_key = n
                 p.failed = True
                 return True
@@ -321,9 +321,7 @@ class LazyPipeline:
             p.inflight -= 1
             p.failed = True
             with self._mgr.lock:
-                self._mgr.complete_lazy_sub(
-                    p.spec, [p.keys[i] for i in idxs], success=False
-                )
+                self._mgr.complete_sub(p.spec, [p.keys[i] for i in idxs], success=False)
         p.next_key += consumed
         p.last_progress = time.monotonic()
         return True
@@ -359,7 +357,7 @@ class LazyPipeline:
             if held >= self._cfg.load_max_slots:
                 break
             with self._mgr.lock:
-                res = self._mgr.lazy_start(keys[i], tiers[i], p.spec.req_context)
+                res = self._mgr.start(keys[i], tiers[i], p.spec.req_context)
             if res not in ("started", "ready"):
                 break  # no slot yet, or another load is fetching it
             p.state[i] = "started"
@@ -375,7 +373,7 @@ class LazyPipeline:
             if p.state[i] != "started":
                 continue
             with self._mgr.lock:
-                res, chunk_id = self._mgr.lazy_take(keys[i])
+                res, chunk_id = self._mgr.take(keys[i])
             if res == "ready":
                 p.chunk_id[i] = chunk_id
                 p.state[i] = "ready"
@@ -407,7 +405,7 @@ class LazyPipeline:
             fetched = [keys[i] for i in ready if tiers[i] >= 0]
             if fetched:
                 with self._mgr.lock:
-                    self._mgr.lazy_release(fetched, p.spec.req_context)
+                    self._mgr.release(fetched, p.spec.req_context)
             for i in ready:
                 p.state[i] = "done"
             return False
@@ -438,7 +436,7 @@ class LazyPipeline:
                 fetched = [keys[i] for i in idxs if tiers[i] >= 0]
                 if fetched:
                     with self._mgr.lock:
-                        self._mgr.lazy_release(fetched, p.spec.req_context)
+                        self._mgr.release(fetched, p.spec.req_context)
                 for i in idxs:
                     p.state[i] = "done"
                 break
