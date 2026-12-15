@@ -5569,20 +5569,6 @@
         "lineCount": 1
       }
     ],
-    "vllm/model_executor/layers/mamba/ops/causal_conv1d.py": [
-      {
-        "rule": "invalid-assignment",
-        "startColumn": 23,
-        "endColumn": 43,
-        "lineCount": 1
-      },
-      {
-        "rule": "invalid-assignment",
-        "startColumn": 27,
-        "endColumn": 51,
-        "lineCount": 1
-      }
-    ],
     "vllm/model_executor/layers/mamba/ops/mamba_ssm.py": [
       {
         "rule": "missing-union-attribute",
@@ -12025,18 +12011,6 @@
     ],
     "vllm/v1/attention/backends/cpu_attn.py": [
       {
-        "rule": "missing-union-attribute",
-        "startColumn": 50,
-        "endColumn": 63,
-        "lineCount": 1
-      },
-      {
-        "rule": "missing-union-attribute",
-        "startColumn": 19,
-        "endColumn": 32,
-        "lineCount": 1
-      },
-      {
         "rule": "missing-attribute",
         "startColumn": 16,
         "endColumn": 25,
@@ -13188,14 +13162,6 @@
         "rule": "missing-union-attribute",
         "startColumn": 37,
         "endColumn": 56,
-        "lineCount": 1
-      }
-    ],
-    "vllm/v1/kv_offload/cpu/worker.py": [
-      {
-        "rule": "missing-union-attribute",
-        "startColumn": 15,
-        "endColumn": 36,
         "lineCount": 1
       }
     ],
