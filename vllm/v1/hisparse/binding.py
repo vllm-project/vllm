@@ -44,7 +44,6 @@ from vllm.v1.kv_cache_interface import (
     MLAAttentionSpec,
     SparseCacheRole,
     create_kv_cache_views,
-    get_kv_cache_placement,
 )
 from vllm.v1.worker.utils import allocate_kv_cache, select_common_block_size
 
@@ -211,11 +210,13 @@ def allocate_hisparse_kv_caches(
     (device_allocation,) = kv_caches.memory.allocations
     (device_ranges,) = kv_caches.memory.registration_ranges
     assert host_pool.registered is not None
+    segments, layer_regions = kv_cache_config.placement(layout)
     kv_caches.memory = replace(
         kv_caches.memory,
         allocations=(device_allocation, backing),
         registration_ranges=(device_ranges, (host_pool.registered,)),
-        placement=get_kv_cache_placement(kv_cache_config, layout),
+        segments=segments,
+        layer_regions=layer_regions,
     )
     return kv_caches
 

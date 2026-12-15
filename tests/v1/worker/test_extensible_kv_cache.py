@@ -154,7 +154,7 @@ def test_committed_memory_backs_the_device_pool_with_committed_segments(vmm, lay
         base = memory.allocations[0].data_ptr()
         assert [s.data_ptr() - base for s in segments] == kv_cache.segment_offsets
         assert [s.nbytes for s in segments] == [2 * n for n in kv_cache.segment_strides]
-        for name, regions in committed.placement.layers.items():
+        for name, regions in committed.layer_regions.items():
             for block in range(2):
                 viewed = set(element_byte_addrs(kv_caches[name][block]))
                 assert region_bytes(committed, regions, block) == viewed

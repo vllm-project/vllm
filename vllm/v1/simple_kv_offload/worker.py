@@ -112,7 +112,7 @@ class SimpleCPUOffloadWorker:
         # region is a [num_blocks, block_bytes] view of one segment.
         assert self.kv_cache_config is not None
         num_blocks = self.kv_cache_config.pool_num_blocks(0)
-        device_segments = [s for s in memory.placement.segments if s.pool == 0]
+        device_segments = [s for s in memory.segments if s.pool == 0]
         unique_gpu_caches = {
             str(index): memory.region_view(segment, num_blocks)
             for index, segment in enumerate(device_segments)

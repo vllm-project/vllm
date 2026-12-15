@@ -1569,7 +1569,7 @@ class NixlBaseConnectorWorker:
                 contiguous = True
             else:
                 # A page of several runs (heads apart) starts at its first.
-                page_regions = memory.placement.layers[layer_name]
+                page_regions = memory.layer_regions[layer_name]
                 pool = page_regions[0].pool
                 base_addr = memory.address(page_regions[0])
                 block_stride = page_regions[0].block_stride // physical_blocks
@@ -1623,7 +1623,7 @@ class NixlBaseConnectorWorker:
             backed = [xfer_buffers[name] for names in region_layers for name in names]
         else:
             pools = dict.fromkeys(
-                memory.placement.layers[names[0]][0].pool for names in region_layers
+                memory.layer_regions[names[0]][0].pool for names in region_layers
             )
             backed = [r for pool in pools for r in memory.registration_ranges[pool]]
         registration_ranges: dict[str, list[tuple[int, int, int, str]]] = {}

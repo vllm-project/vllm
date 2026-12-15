@@ -111,7 +111,7 @@ class OffloadingConnectorWorker:
                         f"into kernel blocks (layer {layer_name}). Use an "
                         "attention backend that takes the full block size."
                     )
-                regions = memory.placement.layers[layer_name]
+                regions = memory.layer_regions[layer_name]
                 tensors_per_block[layer_name] = tuple(
                     memory.region_view(
                         region, kv_cache_config.pool_num_blocks(region.pool)
@@ -122,8 +122,8 @@ class OffloadingConnectorWorker:
 
         # Packed layouts (e.g. DSv4) place several layers' pages in the block
         # slots of the only segment. Offload the whole slot as one transfer region.
-        pages = {r for n in tensors_per_block for r in memory.placement.layers[n]}
-        segments = memory.placement.segments
+        pages = {r for n in tensors_per_block for r in memory.layer_regions[n]}
+        segments = memory.segments
         if len(segments) == 1 and len(pages) > 1:
             (segment,) = segments
             stride = segment.block_stride
@@ -144,7 +144,7 @@ class OffloadingConnectorWorker:
         # equal regions and share one transfer region.
         aliased_layers: dict[tuple[KVCacheRegion, ...], list[str]] = defaultdict(list)
         for layer_name in tensors_per_block:
-            aliased_layers[memory.placement.layers[layer_name]].append(layer_name)
+            aliased_layers[memory.layer_regions[layer_name]].append(layer_name)
 
         for tensor_layer_names in aliased_layers.values():
             first_layer_name = tensor_layer_names[0]

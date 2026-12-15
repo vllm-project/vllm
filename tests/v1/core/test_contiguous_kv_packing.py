@@ -308,19 +308,19 @@ def test_placement_covers_exactly_what_the_views_address(groups, layout, num_blo
         _mock_vllm_config(layout.name), groups, num_blocks
     )
     kv_caches = _bind(config, layout.name)
-    placement = kv_caches.memory.placement
+    memory = kv_caches.memory
     pages = _pages(groups)
-    assert placement.layers.keys() == pages.keys()
-    for name, regions in placement.layers.items():
+    assert memory.layer_regions.keys() == pages.keys()
+    for name, regions in memory.layer_regions.items():
         for block in (0, num_blocks - 1):
             viewed = set(element_byte_addrs(kv_caches[name][block]))
-            held = region_bytes(kv_caches.memory, regions, block)
+            held = region_bytes(memory, regions, block)
             assert min(held) == min(viewed) and viewed <= held
             assert len(held) == pages[name]
         for region in regions:
             slots = [
                 s
-                for s in placement.segments
+                for s in memory.segments
                 if (s.pool, s.block_stride) == (region.pool, region.block_stride)
                 and s.offset <= region.offset
                 and region.offset + region.length <= s.offset + s.block_stride
@@ -328,11 +328,11 @@ def test_placement_covers_exactly_what_the_views_address(groups, layout, num_blo
             assert len(slots) == 1
     # Segments are disjoint runs of whole block slots.
     end = 0
-    for segment in placement.segments:
+    for segment in memory.segments:
         assert segment.length == segment.block_stride
         assert segment.offset >= end
         end = segment.offset + num_blocks * segment.block_stride
-    assert end <= kv_caches.memory.allocations[0].numel()
+    assert end <= memory.allocations[0].numel()
 
 
 MAIN_KV_PAGE_BYTES = 2_048

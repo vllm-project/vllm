@@ -2982,7 +2982,7 @@ def test_register_block_outermost_dsv4_mla_cache_one_region_per_layer(
             len(layer_names) * spec.page_size_bytes
             for layer_names, spec in zip(group_layers, specs)
         }
-        (segment,) = kv_caches.memory.placement.segments
+        (segment,) = kv_caches.memory.segments
         assert segment.block_stride == packed_block_len
         connector.register_kv_caches(kv_caches)
 

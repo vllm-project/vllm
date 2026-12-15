@@ -49,8 +49,6 @@ from vllm.v1.kv_cache_interface import (
     KVCacheTensor,
     KVMemory,
     create_kv_cache_views,
-    get_kv_cache_placement,
-    layer_spec_for_tensor,
 )
 from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.worker.gpu.attn_utils import bind_kv_caches
@@ -155,11 +153,8 @@ class ExtensibleKVCache:
     ) -> tuple[list[int], list[int]]:
         """Offsets and block strides of the device pool's segments, which must
         tile the allocation, possibly padded apart."""
-        segments = [
-            segment
-            for segment in get_kv_cache_placement(kv_cache_config, layout).segments
-            if segment.pool == 0
-        ]
+        all_segments, _ = kv_cache_config.placement(layout)
+        segments = [segment for segment in all_segments if segment.pool == 0]
         end = 0
         for segment in segments:
             if segment.offset < end:
@@ -230,7 +225,7 @@ class ExtensibleKVCache:
         for tensor in kv_cache_config.kv_cache_tensors:
             if tensor.host_resident:
                 continue
-            group_id, spec = layer_spec_for_tensor(kv_cache_config, tensor)
+            group_id, spec = kv_cache_config.layer_spec_for_tensor(tensor)
             if not spec.has_layer_views:
                 # Laid out by the layer itself over the raw buffer, as at
                 # allocation, now over just the committed blocks.
@@ -347,7 +342,7 @@ class ExtensibleKVCache:
             if tensor.host_resident:
                 committed.append(tensor)
                 continue
-            _, spec = layer_spec_for_tensor(kv_cache_config, tensor)
+            _, spec = kv_cache_config.layer_spec_for_tensor(tensor)
             for layer_idx, layer_name in enumerate(tensor.layers):
                 start = tensor.offset + layer_idx * tensor.layer_stride
                 segment, offset = self._locate(start)
