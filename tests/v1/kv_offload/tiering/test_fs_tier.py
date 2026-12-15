@@ -1642,6 +1642,7 @@ def test_canonical_fs_eviction_and_cross_tp_restart_promotion(tmp_path, manager_
         expected=expected,
     )
 
+
 @pytest.mark.parametrize(
     "already_stored, expected_blocks",
     [
@@ -1749,6 +1750,7 @@ def test_load_materialize_raises_surfaces_original_error(fs_tier):
     # The original allocation error surfaces on the next poll.
     with pytest.raises(RuntimeError, match="alloc fail"):
         tier.get_finished_jobs()
+
 
 class TestFSPromotion:
     """Test deferred promotion. FS tier defers allocation by default."""
