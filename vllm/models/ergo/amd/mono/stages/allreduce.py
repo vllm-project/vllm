@@ -44,11 +44,12 @@ def _word(src, s, t, col):
 
 
 @traced
-def push(c, region, t, col, vs):
-    """This rank's bf16 partial pair `vs` of (token t, columns col, col + 1)."""
+def push(c, region, t, col, vs, src=None):
+    """This rank's bf16 partial pair `vs` of (token t, columns col, col + 1)
+    (`src`: the partial's slot, this rank's by default)."""
     tp = c["tp"]
     own_cols = H // tp
-    at = _word(c["rank"], c["S"], t, col)
+    at = _word(c["rank"] if src is None else src, c["S"], t, col)
     w = sent_word(bf16_pair(vs[0], vs[1]))
     if fx.const_expr(two_shot(c["S"])):
         put_sent(_peer_at(c["peer"][region], col // own_cols, tp), at, w)

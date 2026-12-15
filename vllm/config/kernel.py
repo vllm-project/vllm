@@ -398,6 +398,13 @@ class MonokernelConfig:
     monokernel launch runs; wider steps run the regular layers. None: the
     model's default."""
 
+    tp_experts: list[int] = Field(default_factory=list)
+    """Ergo on ROCm: the step widths (tokens) whose routed experts run
+    tensor-parallel inside the launch (every rank works every picked expert
+    on its slices of the weights) instead of expert-parallel, which evens out
+    the ranks' expert work. Any width costs a second, sliced copy of the
+    routed experts on every rank, taken from the KV cache."""
+
 
 @config
 class KernelConfig:

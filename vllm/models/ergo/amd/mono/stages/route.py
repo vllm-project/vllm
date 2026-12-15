@@ -9,7 +9,7 @@ so every rank routes alike."""
 
 import flydsl.expr as fx
 from flydsl._mlir.dialects import llvm
-from flydsl.expr import gpu, range_constexpr
+from flydsl.expr import const_expr, gpu, range_constexpr
 from flydsl.expr.typing import T
 
 from vllm.models.ergo.amd.mono import layout as L
@@ -179,10 +179,11 @@ def local_route(c):
 
 
 @traced
-def load_union(c):
+def load_union(c, tpx=False):
     """The LDS route -> U, the union of this rank's picked experts in expert
     order: `expert[slot]` (local id), `kof[slot][t]` (token t's pick index of
-    that expert, -1 if none). Returns |U|."""
+    that expert, -1 if none). Returns |U|. `tpx`: the union of every picked
+    expert (global ids)."""
     s, tid, lane, wave, rt, local, sp = (
         c["S"],
         c["tid"],
@@ -193,9 +194,12 @@ def load_union(c):
         c["s_pad"],
     )
     off = c["rank"] * local
-    for i in range_constexpr((local * sp + THREADS - 1) // THREADS):
+    slots = local
+    if const_expr(tpx):
+        local, off, slots = E, 0, min(E, s * TOPK)
+    for i in range_constexpr((slots * sp + THREADS - 1) // THREADS):
         j = tid + THREADS * i
-        if j < local * sp:
+        if j < slots * sp:
             fx.ptr_store(fx.Int32(-1), rt["kof"] + j)
     if tid < local:
         fx.ptr_store(fx.Int32(0), rt["flag"] + tid)

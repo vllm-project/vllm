@@ -309,19 +309,13 @@ def wait_ug_slot(c, u):
 def _load_inter_tile(c, u, tm, live_u=None):
     """Load `DN_STEPS` of INTER/INTERS for token tile `tm` of slot `u` (none
     read unless `live_u`)."""
-    s, lane, wave, rt, local, sp = (
-        c["S"],
-        c["lane"],
-        c["wave"],
-        c["rt"],
-        c["local"],
-        c["s_pad"],
-    )
+    s, lane, wave, rt, sp = c["S"], c["lane"], c["wave"], c["rt"], c["s_pad"]
     st0 = wave * DN_STEPS
     gg = lane // 16
     ti = lane % 16
     tg = fx.min(tm * TILE_M + ti, s - 1)
-    k = fx.ptr_load(rt["kof"] + (fx.min(fx.max(u, 0), local - 1) * sp + tg))
+    slots = c["slots"]
+    k = fx.ptr_load(rt["kof"] + (fx.min(fx.max(u, 0), slots - 1) * sp + tg))
     live = (k >= 0) & (tm * TILE_M + ti < s)
     if const_expr(live_u is not None):
         live = live & live_u
@@ -331,9 +325,10 @@ def _load_inter_tile(c, u, tm, live_u=None):
     xs = []
     for i in range(DN_STEPS):
         at = (pick * I + (st0 + i) * 128 + 16 * gg) // 4
-        lo = _ld4(r_i, at, CM_DEV, live)
-        hi = _ld4(r_i, at + 16, CM_DEV, live)
-        sb = _ld1(r_is, pick * INTERS_WORDS + 4 * (st0 + i) + gg, CM_DEV, live)
+        cm = c["inter_cm"]
+        lo = _ld4(r_i, at, cm, live)
+        hi = _ld4(r_i, at + 16, cm, live)
+        sb = _ld1(r_is, pick * INTERS_WORDS + 4 * (st0 + i) + gg, cm, live)
         xs.append((lo, hi, sb))
     return xs
 
@@ -383,10 +378,11 @@ def down_wloads(c, u, live=None):
 
 
 @traced
-def down_slot(c, u, ops):
-    """Both row groups (bid, bid + BLOCKS) of slot u on ONE read of INTER:
-    w2 x INTER -> bf16 y (packed pairs) -> LDS `y[u][0..1]`; writes per-token
-    sum of squares over all 32 rows into `ssq_lds`."""
+def down_slot(c, u, ops, rgs=None, j=None):
+    """Both row groups (bid, bid + BLOCKS; `rgs`) of slot u on ONE read of
+    INTER: w2 x INTER -> bf16 y (packed pairs) -> LDS `y[j][0..1]` (j = u by
+    default); writes per-token sum of squares over all 32 rows into
+    `ssq_lds`."""
     s, bid, tid, lane, wave, red, sp = (
         c["S"],
         c["bid"],
@@ -398,10 +394,12 @@ def down_slot(c, u, ops):
     )
     nt = L.ntiles(s)
     tiles0, tiles1, words0, words1, xs0 = ops
-    rg0, rg1 = bid, bid + BLOCKS
+    rg0, rg1 = (bid, bid + BLOCKS) if rgs is None else rgs
+    xs_u = u
+    u = u if j is None else j
     red_stride = WAVES * 64 * 4
     for tm in range_constexpr(nt):
-        xs = xs0 if const_expr(s <= TILE_M) else _load_inter_tile(c, u, tm)
+        xs = xs0 if const_expr(s <= TILE_M) else _load_inter_tile(c, xs_u, tm)
         acc0 = fx.Vector.filled(4, 0.0, fx.Float32)
         acc1 = fx.Vector.filled(4, 0.0, fx.Float32)
         for i in range_constexpr(DN_STEPS):

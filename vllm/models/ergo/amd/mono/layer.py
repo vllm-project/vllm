@@ -19,6 +19,8 @@ Peer regions are double-buffered by the step epoch's parity; every wait runs
 under the guard.
 """
 
+from typing import Any
+
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 import msgspec
@@ -45,13 +47,14 @@ from vllm.models.ergo.amd.mono.common.sync import (
     shift,
     sreg,
 )
-from vllm.models.ergo.amd.mono.ops import ld_i32, ld_ptr64, uniform
+from vllm.models.ergo.amd.mono.ops import CM_DEV, CM_SYS, ld_i32, ld_ptr64, uniform
 from vllm.models.ergo.amd.mono.stages import boundary as B
 from vllm.models.ergo.amd.mono.stages import experts as E
 from vllm.models.ergo.amd.mono.stages import front as F
 from vllm.models.ergo.amd.mono.stages import gemv
 from vllm.models.ergo.amd.mono.stages import route as R
 from vllm.models.ergo.amd.mono.stages import shared as SH
+from vllm.models.ergo.amd.mono.stages import tpx as TX
 
 SOURCES = kernel_sources(__name__)
 H, S_MAX = L.HIDDEN, L.MAX_TOKENS
@@ -79,6 +82,9 @@ class LayerBuild(msgspec.Struct, frozen=True):
     stop: bool = True
     # tests: per-CTA stage stamps (`common.stamps`) in the scratch's TL region
     timeline: bool = False
+    # TP-sharded routed experts (`stages.tpx`): w13 / w13s / w2 / w2s are this
+    # rank's slices of every expert, enorm every expert's scale
+    tpx: bool = False
 
 
 ABI = (
@@ -187,16 +193,25 @@ def scratch_bytes(layout: dict) -> int:
 
 
 PEER_REGIONS = ("ar1", "ar2", "ar3", "st1", "st2")
+# TPX: UGF and SSQE mailboxes, INTER / INTERS every rank pushes its part of
+TPX_REGIONS = ("tugf", "tssqe", "tinter", "tinters")
 
 
 def peer_layout(tp: int = L.TP):
     """One parity's peer regions at the widest width: every rank's wo, shared
     and routed partials, `[src rank][token][hidden]` bf16 pairs; the column
-    owners' row sums (`B.push_stats`, tagged pairs)."""
+    owners' row sums (`B.push_stats`, tagged pairs); then TPX's."""
     ar = tp * S_MAX * H // 2
     st = NRED * S_MAX * B.STAT_SLOTS
+    picks = S_MAX * L.TOPK
     return pair_layout(
-        [("ar1", ar), ("ar2", ar), ("ar3", ar), ("st1", st), ("st2", st)],
+        [("ar1", ar), ("ar2", ar), ("ar3", ar), ("st1", st), ("st2", st)]
+        + [
+            ("tugf", L.EXPERTS * E.UG_GROUPS),
+            ("tssqe", picks * BLOCKS),
+            ("tinter", picks * L.INTER // 8),
+            ("tinters", picks * E.INTERS_WORDS * 4 // 8),
+        ],
         start=guard.FLAG_BYTES,
     )
 
@@ -228,10 +243,12 @@ def _peers(peers, own, epoch, tp: int):
     par = uniform(ld_i32(epoch, 0)) % 2
     bases = peer_bases(peers, tp)
     out = {}
-    for region in PEER_REGIONS:
+    for region in PEER_REGIONS + TPX_REGIONS:
         off = play[region][0]
         out[region] = [shift(preg(b, off, region), fx.Int64(par) * half) for b in bases]
         out[region + "_own"] = shift(preg(own, off, region), fx.Int64(par) * half)
+    out["par_half"] = fx.Int64(par) * half
+    out["offs"] = {region: play[region][0] for region in TPX_REGIONS}
     return out
 
 
@@ -260,9 +277,17 @@ def build_layer(key: LayerBuild):
     class XqLds:
         xq: fx.Array[fx.Int32, E.xq_lds_words(s), 16]
 
+    tpx = key.tpx
+    if tpx:
+        L.need(s <= L.TILE_M, f"TPX takes <= {L.TILE_M} rows")
+        L.need(key.upto != "ug", "TPX has no upto='ug' build")
+    nexp = L.EXPERTS if tpx else local  # route flag entries
+    nslot = TX.slots_max(s) if tpx else local  # union slots
+    ylocal = TX.slots_cta(s, tp) if tpx else local  # a CTA's down slots
+
     @fx.struct
     class YLds:
-        y: fx.Array[fx.Int32, E.y_lds_words(local, sp), 16]
+        y: fx.Array[fx.Int32, E.y_lds_words(ylocal, sp), 16]
 
     @fx.union
     class StageLds:
@@ -275,18 +300,17 @@ def build_layer(key: LayerBuild):
         red: fx.Array[fx.Float32, (2 if s <= L.TILE_M else 1) * WAVES * 64 * 4, 16]
         rs: fx.Array[fx.Float32, 16, 16]
         route: fx.Array[fx.Int32, sp * 2 * L.TOPK, 16]
-        flag: fx.Array[fx.Int32, local, 16]
-        expert: fx.Array[fx.Int32, local, 16]
-        kof: fx.Array[fx.Int32, local * sp, 16]
+        flag: fx.Array[fx.Int32, nexp, 16]
+        expert: fx.Array[fx.Int32, nslot, 16]
+        kof: fx.Array[fx.Int32, nslot * sp, 16]
         scan: fx.Array[fx.Int32, WAVES, 16]
-        ssq: fx.Array[fx.Float32, local * sp, 16]
+        ssq: fx.Array[fx.Float32, ylocal * sp, 16]
         rstd: fx.Array[fx.Float32, sp * L.TOPK, 16]
         stats: fx.Array[fx.Float32, sp * B.STAT_SLOTS, 16]
 
     keyed = key_tuple(key, SOURCES)
-    name = f"ergo_mono_layer_tp{tp}_s{s}" + (
-        "" if key.upto == "all" else f"_{key.upto}"
-    )
+    name = f"ergo_mono_layer_tp{tp}_s{s}" + ("_tpx" if tpx else "")
+    name += "" if key.upto == "all" else f"_{key.upto}"
 
     @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])
     def klayer(
@@ -355,12 +379,14 @@ def build_layer(key: LayerBuild):
                 stop=key.stop,
             )
         ):
-            c = {
+            c: dict[str, Any] = {
                 "S": s,
                 "s_pad": sp,
                 "tp": tp,
                 "core": core_k,
                 "local": local,
+                "slots": nslot,
+                "inter_cm": CM_SYS if tpx else CM_DEV,
                 "si": si,
                 "kv_bs": key.kv_block_size,
                 "tid": tid,
@@ -435,6 +461,19 @@ def build_layer(key: LayerBuild):
                 c[region] = sreg(scratch, scr[region][0], region)
             for buf in BUFFERS:
                 c[buf] = scratch + fx.Int64(scr[buf][0])
+            if const_expr(tpx):
+                pr = c["peer"]
+                c |= {
+                    "tugf": pr["tugf"],
+                    "ugf": pr["tugf_own"],
+                    "tssqe": pr["tssqe"],
+                    "ssqe": pr["tssqe_own"],
+                    "inter": pr["tinter_own"].value,
+                    "inters": pr["tinters_own"].value,
+                    "peers_tab": peers,
+                    "par_half": pr["par_half"],
+                    "tpx_offs": pr["offs"],
+                }
             if const_expr(key.timeline):
                 c["tl"] = timeline_row(scratch, scr["tl"][0], bid)
             stamp(c, 0)
@@ -476,17 +515,19 @@ def build_layer(key: LayerBuild):
                 B.wait_x(c)
                 stamp(c, 7)
                 R.local_route(c)
-                nu = R.load_union(c)
+                nu = R.load_union(c, tpx)
                 stamp(c, 8)
+                X = TX if tpx else E
                 if const_expr(upto >= STAGES.index("ug")):
-                    w0 = E.run_ug(c, nu)
+                    w0 = X.run_ug(c, nu)
                     stamp(c, 11)
                     if const_expr(upto == STAGES.index("ug")):
                         E.wait_ug(c, nu)
                         stamp(c, 12)
                 if const_expr(upto >= STAGES.index("down")):
-                    # the shared down's weights in flight under the last slot
-                    dops = E.run_down(
+                    # the shared down's weights (EP: in flight under the last
+                    # slot; TPX: after the SSQE pushes)
+                    dops = X.run_down(
                         c,
                         nu,
                         w0,
@@ -496,12 +537,18 @@ def build_layer(key: LayerBuild):
                     )
                     stamp(c, 13)
                 if const_expr(upto >= STAGES.index("experts")):
-                    E.stage_enorm(c)
-                    stamp(c, 14)
+                    # TPX: the enorm on the CTAs that finish down first, after
+                    # their shared down
+                    if const_expr(not tpx):
+                        X.stage_enorm(c)
+                        stamp(c, 14)
                     SH.wait_hs(c)
                     SH.stage_down_pair(c, bid, bid + BLOCKS, dops)
                     stamp(c, 9)
-                    E.stage_combine(c)
+                    if const_expr(tpx):
+                        X.stage_enorm(c)
+                        stamp(c, 14)
+                    X.stage_combine(c)
                     stamp(c, 15)
             if const_expr(upto >= STAGES.index("all")):
                 if bid < NRED:

@@ -871,7 +871,10 @@ Some models are supported only via the [Transformers modeling backend](#transfor
     for decode, without pipeline or data parallelism or EPLB; other deployments are
     refused at startup. `--kernel-config '{"mono": {"max_rows": N}}'` (default 16,
     at most 32) sets the widest step it runs; wider steps, prefill and steps outside
-    a FULL CUDA graph run the regular layers.
+    a FULL CUDA graph run the regular layers. `"tp_experts": [7, 14]` runs the routed
+    experts tensor-parallel inside the launch at those step widths, which evens out
+    the ranks' expert work at a second, sliced copy of the routed experts on every
+    rank (taken from the KV cache).
 
 !!! note
     Both Nemotron Nano architecture names and `NemotronH_Omni_Reasoning_V3` map to

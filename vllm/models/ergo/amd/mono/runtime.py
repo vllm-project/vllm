@@ -90,6 +90,10 @@ def config_refusals(vllm_config) -> list[str]:
         != CUDAGraphMode.FULL
     ):
         reasons.append("needs FULL CUDA graphs for decode")
+    opts = vllm_config.kernel_config.mono
+    top = min(L.TILE_M, opts.max_rows or MAX_ROWS)
+    if any(not 1 <= s <= top for s in opts.tp_experts):
+        reasons.append(f"tp_experts widths must be in 1 .. {top}")
     return reasons
 
 
@@ -167,6 +171,32 @@ def _weight_refusals(model, tp_size: int) -> list[str]:
     return reasons
 
 
+def _tpx_tensors(t: dict, tp: int) -> dict:
+    """This rank's TPX slices of every expert from the ranks' EP experts (one
+    all-to-all a tensor): w1 rows r I / tp .., w2 rows r H / tp .. (row slices
+    of AITER's shuffled layouts are contiguous), every expert's enorm."""
+    from . import layout as L
+
+    group = get_tp_group().device_group
+    local = L.local(tp)
+    out = {}
+    for name, rows in (("w13", L.INTER), ("w13s", L.INTER), ("w2", L.HIDDEN),
+                       ("w2s", L.HIDDEN)):  # fmt: skip
+        src = t[name].contiguous().view(torch.uint8).reshape(local, -1)
+        chunk = src.shape[1] // tp
+        assert chunk % (src.shape[1] // rows * 32) == 0, name
+        send = torch.stack([src[:, d * chunk : (d + 1) * chunk] for d in range(tp)])
+        recv = torch.empty_like(send)
+        torch.distributed.all_to_all_single(recv, send, group=group)
+        out[name] = recv.reshape(-1)
+        del send
+    en = t["enorm"].contiguous()
+    gathered = torch.empty((tp, *en.shape), dtype=en.dtype, device=en.device)
+    torch.distributed.all_gather_into_tensor(gathered, en, group=group)
+    out["enorm"] = gathered.reshape(-1, en.shape[-1])
+    return out
+
+
 def tp_agree(ok: bool) -> bool:
     t = torch.tensor([int(ok)], dtype=torch.int32)
     torch.distributed.all_reduce(
@@ -229,8 +259,11 @@ class ErgoMono:
         self.widths = tuple(range(1, min(max_rows, L.MAX_TOKENS) + 1))
         eps = model.layers[0].post_attention_norm.variance_epsilon
         kv_bs = vllm_config.cache_config.block_size
+        tpx = set(vllm_config.kernel_config.mono.tp_experts) & set(self.widths)
         self.keys = {
-            s: LayerBuild(tokens=s, tp=self.tp_size, kv_block_size=kv_bs, eps=eps)
+            s: LayerBuild(
+                tokens=s, tp=self.tp_size, kv_block_size=kv_bs, eps=eps, tpx=s in tpx
+            )
             for s in self.widths
         }
         self.scratch = {
@@ -249,6 +282,17 @@ class ErgoMono:
             for i, layer in enumerate(model.layers)
             if isinstance(layer.feed_forward, ErgoMoE)
         }
+        self.tpx_tensors = {
+            i: _tpx_tensors(t, self.tp_size) if tpx else {}
+            for i, t in self.tensors.items()
+        }
+        if tpx:
+            logger.info(
+                "Ergo monokernel: TP-sharded experts at widths %s, %.1f GiB",
+                sorted(tpx),
+                sum(v.nbytes for t in self.tpx_tensors.values() for v in t.values())
+                / 2**30,
+            )
         # the next layer's q, k, v from the launch when that layer is a launch
         # too (`VLLM_ERGO_MONO_FRONT=0`: its stock front)
         cos_sin = next(
@@ -341,8 +385,9 @@ class ErgoMono:
                 ft = {n_: out for n_ in FRONT_ABI}  # unread
             run_layer(
                 self.keys[s],
-                {**self.tensors[i], **ft, "core": core, "residual": residual,
-                 "out": out, "res_out": res_out},
+                {**self.tensors[i], **(self.tpx_tensors[i] if self.keys[s].tpx else {}),
+                 **ft, "core": core, "residual": residual, "out": out,
+                 "res_out": res_out},
                 scratch=self.scratch[s], peers=self.peer.addresses, rank=self.rank,
                 epoch=self.epoch, layer=i, front=front is not None, rope=rope, kv=kv,
             )  # fmt: skip
