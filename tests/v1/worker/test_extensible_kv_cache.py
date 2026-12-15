@@ -210,8 +210,9 @@ def test_measure_kv_cache_bytes():
         == 4 * gib
     )
     # The margin is a share of that peak with a floor, taken off the headroom
-    # (floor or fraction, whichever is larger), never off an explicit budget
-    # that already leaves it free.
+    # (floor or fraction, whichever is larger). An explicit budget gives up
+    # only the part beyond the non-torch reserve, which is free outside it.
+    reserve = extensible_kv_cache.KV_CACHE_NON_TORCH_RESERVE_BYTES
     assert (
         measure_kv_cache_bytes(
             requested_memory=20 * gib,
@@ -230,16 +231,18 @@ def test_measure_kv_cache_bytes():
     )
     assert (
         measure_kv_cache_bytes(
-            requested_memory=9 * gib, **{**common, "margin_floor_bytes": gib}
+            requested_memory=9 * gib,
+            **{**common, "margin_floor_bytes": reserve + gib // 2},
         )
-        == 6 * gib
+        == 6 * gib - gib // 2
     )
     # A small explicit budget (0.5 GiB) survives a floor larger than itself.
     assert (
         measure_kv_cache_bytes(
-            requested_memory=3 * gib + gib // 2, **{**common, "margin_floor_bytes": gib}
+            requested_memory=3 * gib + gib // 2,
+            **{**common, "margin_floor_bytes": reserve + gib // 4},
         )
-        == gib // 2
+        == gib // 4
     )
     # The result never goes negative.
     assert measure_kv_cache_bytes(requested_memory=2 * gib, **common) == 0
@@ -489,8 +492,8 @@ def test_measured_sizing_counts_reclaimable_memory_on_integrated_gpu(monkeypatch
     num_blocks = measure()
 
     # headroom 101 GiB, margin 0.75 * 7, non-KV use 110 - 100 - 1 = 9 GiB:
-    # min(96 - 9, 101 - 5.25) - 7 = 80 GiB.
-    assert num_blocks == 80
+    # min(96 - 9 - (5.25 - reserve), 101 - 5.25) - 7 = 75 GiB and change.
+    assert num_blocks == 75
 
     # The raw figure would have sized it to nothing.
     monkeypatch.setattr(
