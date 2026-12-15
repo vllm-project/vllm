@@ -364,7 +364,9 @@ Mooncake environment variables (`MOONCAKE_OFFLOAD_FILE_STORAGE_PATH`,
 `1280MB`, set `disk_staging_buffer_size` in `mooncake_config.json` (or export
 the same `MOONCAKE_OFFLOAD_LOCAL_BUFFER_SIZE_BYTES` on the vLLM side) so
 GET sub-batch sizing (`VLLM_MOONCAKE_DISK_STAGING_USABLE_RATIO`, default `0.9`)
-matches the owner's staging arena.
+uses the owner's staging arena size. This is a per-call limit, not an
+arena-wide reservation: concurrent readers or clients sharing an owner can
+still exceed the arena's capacity in aggregate.
 
 To free the pool's host memory while the engine sleeps, stop the external
 `mooncake_client`; see
