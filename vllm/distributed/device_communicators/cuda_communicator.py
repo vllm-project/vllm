@@ -114,6 +114,9 @@ class CudaCommunicator(DeviceCommunicatorBase):
 
         self.ca_comm: CustomAllreduce | None = None
         self.qr_comm: QuickAllReduce | None = None
+        # Set by the prefill lane: a stream off the lane's compute units for
+        # the collectives this group runs outside CUDA graphs.
+        self.eager_comm_stream: torch.cuda.Stream | None = None
         self.symm_mem_comm: SymmMemCommunicator | None = None
         self.fi_ar_comm: FlashInferAllReduce | None = None
         self.fi_pcie_ipc_ar_comm: FlashInferPcieIpcAllReduce | None = None
@@ -396,7 +399,28 @@ class CudaCommunicator(DeviceCommunicatorBase):
     def supports_sharded_sequential_sampling(self) -> bool:
         return self.pynccl_comm is not None and not self.pynccl_comm.disabled
 
+    def _on_eager_comm_stream(self, fn, *args):
+        """Run a collective on eager_comm_stream unless a graph is capturing.
+
+        A collective spins until every rank joins. On one rank, one spinning on
+        the prefill lane's compute units can keep the lane's own collective from
+        being scheduled, while the lane on another rank waits for it and keeps
+        this collective's peer from running there: neither ever finishes.
+        """
+        stream = self.eager_comm_stream
+        if stream is None or torch.cuda.is_current_stream_capturing():
+            return fn(*args)
+        current = torch.cuda.current_stream()
+        stream.wait_stream(current)
+        with torch.cuda.stream(stream):
+            out = fn(*args)
+        current.wait_stream(stream)
+        return out
+
     def all_reduce(self, input_):
+        return self._on_eager_comm_stream(self._all_reduce, input_)
+
+    def _all_reduce(self, input_):
         fi_ar_comm = self.fi_ar_comm
         use_fi_ar = (
             fi_ar_comm is not None
@@ -516,12 +540,25 @@ class CudaCommunicator(DeviceCommunicatorBase):
         # The prefill lane stays on PyNccl: the base class runs on the process
         # group's own stream, outside the lane's stream, where it can queue
         # behind a TP collective of the main thread and deadlock with it.
-        if current_platform.is_rocm() and not self.unique_name.startswith("tp_lane"):
+        # The base class does not run on the current stream, so the PyNccl path
+        # is the one that can run on eager_comm_stream.
+        if (
+            current_platform.is_rocm()
+            and not self.unique_name.startswith("tp_lane")
+            and (
+                self.eager_comm_stream is None
+                or torch.cuda.is_current_stream_capturing()
+            )
+        ):
             out = self._maybe_aiter_all_gather(input_, dim)
             if out is not None:
                 return out
             return super().all_gather(input_, dim)
+        return self._on_eager_comm_stream(self._pynccl_all_gather, input_, dim)
 
+    def _pynccl_all_gather(self, input_: torch.Tensor, dim: int) -> torch.Tensor:
+        pynccl_comm = self.pynccl_comm
+        assert pynccl_comm is not None
         input_size = input_.size()
         output_size = (input_size[0] * self.world_size,) + input_size[1:]
         output_tensor = torch.empty(

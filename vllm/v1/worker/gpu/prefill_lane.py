@@ -22,7 +22,12 @@ from dataclasses import dataclass
 import torch
 
 from vllm.config.compilation import CUDAGraphMode
-from vllm.distributed.parallel_state import init_tp_lane_group, use_tp_lane
+from vllm.distributed.device_communicators.cuda_communicator import CudaCommunicator
+from vllm.distributed.parallel_state import (
+    get_tp_group,
+    init_tp_lane_group,
+    use_tp_lane,
+)
 from vllm.forward_context import use_thread_local_forward_context
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
@@ -186,20 +191,17 @@ def split_chunks(
     return chunks
 
 
-def _cu_masked_stream(device: torch.device, num_units: int) -> torch.cuda.Stream:
-    """A stream restricted to the last num_units compute units (ROCm)."""
-    total = torch.cuda.get_device_properties(device).multi_processor_count
-    if not current_platform.is_rocm() or not 0 < num_units < total:
-        return torch.cuda.Stream(device)
+def _cu_masked_stream(device: torch.device, units: range) -> torch.cuda.Stream:
+    """A stream restricted to the given compute units (ROCm)."""
     hip = ctypes.CDLL("libamdhip64.so")
+    total = torch.cuda.get_device_properties(device).multi_processor_count
     mask = (ctypes.c_uint32 * ((total + 31) // 32))()
-    for unit in range(total - num_units, total):
+    for unit in units:
         mask[unit // 32] |= 1 << (unit % 32)
     handle = ctypes.c_void_p()
     err = hip.hipExtStreamCreateWithCUMask(ctypes.byref(handle), len(mask), mask)
     if err != 0:
         raise RuntimeError(f"hipExtStreamCreateWithCUMask failed: {err}")
-    logger.info("Prefill lane stream on %d of %d compute units", num_units, total)
     return torch.cuda.ExternalStream(handle.value, device=device)
 
 
@@ -214,11 +216,26 @@ class PrefillLane:
         self.chunk_tokens = chunk_tokens
         self.device = main.device
         init_tp_lane_group()
-        self.stream = _cu_masked_stream(self.device, num_units)
+        total = torch.cuda.get_device_properties(self.device).multi_processor_count
+        if current_platform.is_rocm() and 0 < num_units < total:
+            self.stream = _cu_masked_stream(
+                self.device, range(total - num_units, total)
+            )
+            # The main thread's eager collectives keep off the lane's units.
+            comm = get_tp_group().device_communicator
+            if isinstance(comm, CudaCommunicator):
+                comm.eager_comm_stream = _cu_masked_stream(
+                    self.device, range(total - num_units)
+                )
+            logger.info(
+                "Prefill lane stream on %d of %d compute units", num_units, total
+            )
+        else:
+            self.stream = torch.cuda.Stream(self.device)
         # On the global aux stream the lane's work would queue behind the main
         # thread's, in an order that differs between ranks, and a main-step
         # collective waiting on a lagging rank could hold back the lane's.
-        self.aux_stream = _cu_masked_stream(self.device, num_units)
+        self.aux_stream = self.stream
         with torch.cuda.stream(self.stream):
             self.runner = PrefillLaneRunner(main)
         self.jobs: queue.Queue[tuple[PrefillJob, torch.cuda.Event]] = queue.Queue()
