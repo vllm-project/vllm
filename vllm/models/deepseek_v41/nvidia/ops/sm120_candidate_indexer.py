@@ -6,8 +6,12 @@ from functools import cache
 
 import torch
 
+from vllm.compilation.breakable_cudagraph import eager_break_during_capture
+from vllm.forward_context import get_forward_context
+from vllm.model_executor.layers.sparse_attn_indexer import SparseAttnIndexer
 from vllm.triton_utils import tl, triton
 from vllm.utils.flashinfer import has_flashinfer
+from vllm.v1.attention.backends.mla.indexer import DeepseekV32IndexerMetadata
 
 
 @cache
@@ -97,3 +101,68 @@ def try_sm120_candidate_topk(
     # vLLM represents rows that fit in top-k as an ordered prefix.
     _restore_short_prefix[(rows,)](context_lens, indices, top_k)
     return True
+
+
+class SM120CandidateIndexer(SparseAttnIndexer):
+    """Score published blocks with FlashInfer for one query per decode row."""
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        parallel = self._parallel_config
+        if (
+            self.use_fp4_cache
+            or parallel.tensor_parallel_size != 1
+            or self.dcp_world_size != 1
+            or self.use_pcp
+            or parallel.use_ubatching
+            or self.topk_backend != "auto"
+            or self.logits_dtype != torch.float32
+            or not has_sm120_candidate_topk()
+        ):
+            raise ValueError(
+                "SM120 candidate-only scoring requires the FlashInfer DSA "
+                "indexer, FP8 KV, FP32 logits, auto top-k, TP1, and no "
+                "context parallelism or microbatching."
+            )
+
+    @eager_break_during_capture
+    def forward_cuda(
+        self,
+        hidden_states: torch.Tensor,
+        q_quant: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
+        k: torch.Tensor | None,
+        weights: torch.Tensor,
+    ) -> torch.Tensor:
+        assert isinstance(q_quant, torch.Tensor) and k is None
+        assert self.candidate_blocks is not None
+        attn_metadata = get_forward_context().attn_metadata
+        if not isinstance(attn_metadata, dict):
+            return super().forward_cuda(hidden_states, q_quant, k, weights)
+
+        metadata = attn_metadata[self.k_cache.prefix]
+        assert isinstance(metadata, DeepseekV32IndexerMetadata)
+        decode = metadata.decode
+        rows = metadata.num_decode_tokens
+        if (
+            decode is not None
+            and metadata.num_prefills == 0
+            and not decode.requires_padding
+            and rows > 0
+            and decode.decode_lens.shape[0] == rows
+            and metadata.max_seq_len > self.topk_tokens
+        ):
+            output = self.topk_indices_buffer
+            if try_sm120_candidate_topk(
+                q_quant[:rows].unsqueeze(1),
+                self.k_cache.kv_cache,
+                weights[:rows],
+                decode.seq_lens[:rows],
+                decode.block_table[:rows],
+                self.candidate_blocks[:rows],
+                self.candidate_block_size,
+                output[:rows, : self.topk_tokens],
+            ):
+                if rows < hidden_states.shape[0]:
+                    output[rows : hidden_states.shape[0]].fill_(-1)
+                return output
+        return super().forward_cuda(hidden_states, q_quant, k, weights)

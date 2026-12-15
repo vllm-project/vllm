@@ -749,9 +749,27 @@ def _assert_same_selection(
         assert torch.equal(vg, ve), f"row {r}: selected values differ"
 
 
+@pytest.mark.skipif(
+    not sparse_indexer.current_platform.is_cuda()
+    or not sparse_indexer.current_platform.is_device_capability(120),
+    reason="requires SM120",
+)
+def test_sm120_candidate_indexer_keeps_paged_metadata(default_vllm_config):
+    from vllm.models.deepseek_v41.attention import DeepseekV4IndexerCache
+    from vllm.v1.attention.backends.mla.indexer import DeepseekV41IndexerBackend
+
+    config = default_vllm_config
+    config.attention_config.indexer_sparse_logits = True
+    config.cache_config.block_size = 64
+    config.cache_config.cache_dtype = "fp8_ds_mla"
+    cache = DeepseekV4IndexerCache(132, torch.uint8, INDEXER_LAYER, config.cache_config)
+    assert cache.get_attn_backend() is DeepseekV41IndexerBackend
+    assert cache.get_kv_cache_config(config).spec.block_stride_alignment is None
+
+
 @pytest.mark.parametrize("use_cuda_graph", [False, True])
 def test_sm120_paged_candidate_topk(use_cuda_graph: bool):
-    from vllm.model_executor.kernels.attention.dsa.sm120_candidate import (
+    from vllm.models.deepseek_v41.nvidia.ops.sm120_candidate_indexer import (
         has_sm120_candidate_topk,
         try_sm120_candidate_topk,
     )
@@ -802,6 +820,7 @@ def test_sm120_paged_candidate_topk(use_cuda_graph: bool):
         with torch.cuda.graph(graph):
             run()
         candidates[2].sub_(1)
+        candidates[1, 5] = 5
         lengths[1, 0] = 42
         graph.replay()
 

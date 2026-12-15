@@ -1352,7 +1352,14 @@ class DeepseekV4IndexerCache(torch.nn.Module, AttentionLayerBase):
         self.dtype = dtype
         self.compress_ratio = compress_ratio
         vllm_config = get_current_vllm_config()
-        self.sparse_logits = vllm_config.attention_config.indexer_sparse_logits
+        sparse_logits = vllm_config.attention_config.indexer_sparse_logits
+        self.flashinfer_candidates = (
+            sparse_logits
+            and current_platform.is_cuda()
+            and current_platform.is_device_capability(120)
+        )
+        # FlashInfer consumes the regular paged indexer metadata and cache layout.
+        self.sparse_logits = sparse_logits and not self.flashinfer_candidates
         self.candidate_indexer = False
         # aiter's paged MXFP4 kernels write this cache and read it in place.
         self.rocm_mxfp4 = current_platform.is_rocm() and dsa_indexer_uses_fp4(
@@ -1536,44 +1543,15 @@ class DeepseekV4Indexer(nn.Module):
 
         # Candidate consumers can score only the candidate blocks;
         # the candidate source and pre-candidate indexers stay dense.
-        use_sparse_logits = (
-            vllm_config.attention_config.indexer_sparse_logits
-            and candidate_block_buffer is not None
-            and not candidate_write
-        )
-        use_sm120_candidate_topk = bool(
-            use_sparse_logits
-            and current_platform.is_cuda()
-            and current_platform.is_device_capability(120)
-        )
-        if use_sm120_candidate_topk:
-            from vllm.model_executor.kernels.attention.dsa.sm120_candidate import (
-                has_sm120_candidate_topk,
-            )
-
-            parallel = vllm_config.parallel_config
-            if (
-                self.use_fp4_kv
-                or parallel.tensor_parallel_size != 1
-                or parallel.decode_context_parallel_size != 1
-                or parallel.prefill_context_parallel_size != 1
-                or parallel.use_ubatching
-                or vllm_config.kernel_config.sparse_indexer_topk_backend != "auto"
-                or vllm_config.attention_config.indexer_logits_dtype == "bfloat16"
-                or not has_sm120_candidate_topk()
-            ):
-                raise ValueError(
-                    "SM120 candidate-only scoring requires the FlashInfer DSA "
-                    "indexer, FP8 KV, FP32 logits, auto top-k, TP1, and no "
-                    "context parallelism or microbatching."
-                )
+        is_consumer = candidate_block_buffer is not None and not candidate_write
+        use_sparse_logits = k_cache.sparse_logits and is_consumer
         self.indexer_op: (
             SparseAttnIndexer
             | SparseMQAIndexer
             | RocmSparseMQAIndexer
             | CandidateIndexer
         )
-        if use_sparse_logits and not use_sm120_candidate_topk:
+        if use_sparse_logits:
             # DeepGEMM's sparse kernels (SM100) take either indexer cache;
             # aiter's ROCm path is MXFP4-only.
             if current_platform.is_rocm() and not self.use_fp4_kv:
@@ -1603,7 +1581,12 @@ class DeepseekV4Indexer(nn.Module):
                 candidate_block_size,
             )
         else:
-            self.indexer_op = self.attn_cls(
+            attn_cls = self.attn_cls
+            if is_consumer and k_cache.flashinfer_candidates:
+                from .nvidia.ops.sm120_candidate_indexer import SM120CandidateIndexer
+
+                attn_cls = SM120CandidateIndexer
+            self.indexer_op = attn_cls(
                 self.k_cache,
                 self.quant_block_size,
                 self.scale_fmt,
@@ -1618,7 +1601,6 @@ class DeepseekV4Indexer(nn.Module):
                 candidate_blocks=candidate_block_buffer,
                 candidate_block_size=candidate_block_size,
                 candidate_write=candidate_write,
-                use_sm120_candidate_topk=use_sm120_candidate_topk,
             )
         # The fused Q kernel writes the per-head weights in the dtype the
         # scoring kernels take, so no cast runs per step. Its FP8 path emits

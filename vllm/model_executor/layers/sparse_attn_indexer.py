@@ -642,7 +642,6 @@ def sparse_attn_indexer(
     topk_backend: str = "auto",
     logits_dtype: torch.dtype = torch.float32,
     dcp_direct_topk_max_rows: int = 0,
-    use_sm120_candidate_topk: bool = False,
 ) -> torch.Tensor:
     # careful! this will be None in dummy run
     forward_context = get_forward_context()
@@ -1169,29 +1168,6 @@ def sparse_attn_indexer(
             if use_fp4_cache
             else padded_q_quant_decode_tokens
         )
-        if (
-            use_sm120_candidate_topk
-            and candidate_blocks is not None
-            and attn_metadata_narrowed.num_prefills == 0
-            and not needs_padded_path
-            and batch_size == num_decode_tokens > 0
-            and attn_metadata_narrowed.max_seq_len > topk_tokens
-        ):
-            from vllm.model_executor.kernels.attention.dsa.sm120_candidate import (
-                try_sm120_candidate_topk,
-            )
-
-            if try_sm120_candidate_topk(
-                padded_q_quant_cast,
-                kv_cache,
-                weights[:batch_size],
-                seq_lens,
-                decode_metadata.block_table[:batch_size],
-                candidate_blocks[:batch_size],
-                candidate_block_size,
-                topk_indices_buffer[:batch_size, :topk_tokens],
-            ):
-                return topk_indices_buffer
         if chunk_decode:
             assert decode_metadata.indices is not None
             assert decode_metadata.global_seq_lens is None
@@ -1379,7 +1355,6 @@ def sparse_attn_indexer_fake(
     topk_backend: str = "auto",
     logits_dtype: torch.dtype = torch.float32,
     dcp_direct_topk_max_rows: int = 0,
-    use_sm120_candidate_topk: bool = False,
 ) -> torch.Tensor:
     return topk_indices_buffer
 
@@ -1424,7 +1399,6 @@ class SparseAttnIndexer(CustomOp):
         candidate_write: bool = False,
         cache_layout: str | None = None,
         skip_topk_buffer_clear: bool = False,
-        use_sm120_candidate_topk: bool = False,
     ):
         super().__init__()
         self.k_cache = k_cache
@@ -1451,7 +1425,6 @@ class SparseAttnIndexer(CustomOp):
         self.candidate_blocks = candidate_blocks
         self.candidate_block_size = candidate_block_size
         self.candidate_write = candidate_write
-        self.use_sm120_candidate_topk = use_sm120_candidate_topk
         self.dense_mha_metadata_layer_name = ""
         # DCP scalars are constant for the run; resolve them here (config is set
         # during model construction) and pass them into the custom op, rather
@@ -1595,7 +1568,6 @@ class SparseAttnIndexer(CustomOp):
             topk_backend=self.topk_backend,
             logits_dtype=self.logits_dtype,
             dcp_direct_topk_max_rows=self.dcp_direct_topk_max_rows,
-            use_sm120_candidate_topk=self.use_sm120_candidate_topk,
         )
 
     def forward_xpu(
