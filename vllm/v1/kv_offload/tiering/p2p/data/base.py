@@ -193,14 +193,13 @@ class DataTransport(ABC):
 
     @property
     def connect_compat_fields(self) -> dict[str, ConnectCompatField]:
-        """ConnectMsg fields this transport requires peers to agree on.
+        """Values peers must agree on, keyed by their wire name.
 
-        Maps the wire key to this transport's value plus the value a peer
-        that omits the key is assumed to run. The session advertises every
-        field in its ConnectMsg and rejects a peer whose advertised (or
-        assumed) value differs, like the hash seed check. Transports with
-        no such requirement report an empty mapping and stay compatible
-        with every peer.
+        Each entry carries the value this transport runs and the value a
+        peer that omits the key is assumed to run. The session advertises
+        the mapping in ConnectMsg.TRANSPORT_COMPAT and rejects a peer whose
+        advertised or assumed value differs. Transports with no such
+        requirement report an empty mapping.
         """
         return {}
 

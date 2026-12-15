@@ -46,6 +46,7 @@ import numpy as np
 from vllm.distributed.nixl_utils import NixlWrapper as _NixlAgent
 from vllm.distributed.nixl_utils import nixl_agent_config as _NixlAgentConfig
 from vllm.logger import init_logger
+from vllm.v1.kv_offload.tiering.nixl_params import to_nixl_param
 from vllm.v1.kv_offload.tiering.p2p.data.base import (
     CancelMode,
     ConnectCompatField,
@@ -92,18 +93,6 @@ UCX_ERROR_HANDLING_MODE_KEY = "ucx_error_handling_mode"
 # the effective mode is advertised and checked in the control-plane
 # handshake rather than left to fail at first transfer.
 _VALID_UCX_ERROR_HANDLING_MODES = frozenset({"peer", "none"})
-
-
-def _to_nixl_param(value: Any) -> str:
-    """Render a config value as a NIXL backend param string.
-
-    Booleans (and their string spellings) map to UCX's lowercase form.
-    """
-    if isinstance(value, bool):
-        return str(value).lower()
-    if isinstance(value, str) and value.lower() in ("true", "false"):
-        return value.lower()
-    return str(value)
 
 
 def _peer_fault_status(exc: Exception) -> str | None:
@@ -230,6 +219,8 @@ class NixlTransport(DataTransport):
         left to fail at first transfer. Peers that omit the field predate
         it and run UCX's default "peer".
         """
+        if any(backend != "UCX" for backend in self._backends):
+            return {}
         return {
             UCX_ERROR_HANDLING_MODE_KEY: ConnectCompatField(
                 value=self._ucx_backend_params.get(UCX_ERROR_HANDLING_MODE_KEY, "peer"),
@@ -260,7 +251,7 @@ class NixlTransport(DataTransport):
         # which would pass an equal-value handshake on both sides and then
         # fail at UCX wireup with an opaque error.
         params = {key: value for key, value in params.items() if value is not None}
-        if any(b != "UCX" for b in backends):
+        if params and any(b != "UCX" for b in backends):
             raise ValueError(
                 "ucx_backend_params is only supported with UCX-only "
                 "backends; with a non-UCX backend the UCX backend is "
@@ -279,7 +270,7 @@ class NixlTransport(DataTransport):
                 f"ucx_error_handling_mode must be one of "
                 f"{sorted(_VALID_UCX_ERROR_HANDLING_MODES)}, got {mode!r}"
             )
-        rendered = {key: _to_nixl_param(value) for key, value in params.items()}
+        rendered = {key: to_nixl_param(value) for key, value in params.items()}
         if rendered.get(UCX_ERROR_HANDLING_MODE_KEY) == "none":
             logger.warning(
                 "NixlTransport %s: ucx_error_handling_mode=none disables "

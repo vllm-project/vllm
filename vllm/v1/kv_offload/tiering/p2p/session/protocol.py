@@ -128,17 +128,10 @@ class ConnectMsg:
             if set, otherwise the built-in default). Block hashes chain from a
             seed derived from it, so peers with different values compute
             different hashes for identical content and must not exchange blocks.
-        Connect-compat fields: the data transport may declare wire fields
-            that peers must agree on (see
-            DataTransport.connect_compat_fields). Each is advertised in the
-            ConnectMsg and compared against the peer's; a peer that omits
-            a field is assumed to run its absent_default, so peers
-            predating the field interoperate with peers that leave the
-            underlying option unset. Currently the NIXL transport declares
-            the UCX error handling mode ("peer" or "none"): UCX wireup
-            rejects endpoints whose modes differ (UCS_ERR_UNSUPPORTED,
-            "asymmetric endpoint configuration") on every transport,
-            including cross-host tcp.
+        TRANSPORT_COMPAT: Dict of transport-declared values peers must agree
+            on, keyed by wire name (see
+            DataTransport.connect_compat_fields). A key absent from the dict
+            means the peer runs that field's absent_default.
     """
 
     TYPE = "connect"
@@ -149,6 +142,7 @@ class ConnectMsg:
     BLOCK_LEN = "block_len"
     CONFIG_FINGERPRINT = "config_fingerprint"
     HASH_SEED = "hash_seed"
+    TRANSPORT_COMPAT = "transport_compat"
 
     @staticmethod
     def validate(msg: dict) -> None:
@@ -159,6 +153,8 @@ class ConnectMsg:
         _require_pos_int(msg, ConnectMsg.NUM_BLOCKS)
         _require_pos_int(msg, ConnectMsg.BLOCK_LEN)
         _require(msg, ConnectMsg.HASH_SEED, str)
+        if ConnectMsg.TRANSPORT_COMPAT in msg:
+            _require(msg, ConnectMsg.TRANSPORT_COMPAT, dict)
 
 
 class ConnectAckMsg:

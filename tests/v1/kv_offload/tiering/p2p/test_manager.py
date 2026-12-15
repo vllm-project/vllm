@@ -2772,7 +2772,8 @@ class TestBindHostPortDefaults:
             manager_module,
             "NixlTransport",
             lambda agent_name, *a, **k: (
-                recorded.update(nixl_name=agent_name) or SimpleNamespace()
+                recorded.update(nixl_name=agent_name, nixl_kwargs=k)
+                or SimpleNamespace()
             ),
         )
         monkeypatch.setattr(
@@ -2843,6 +2844,19 @@ class TestBindHostPortDefaults:
         nixl_name = calls["nixl_name"]
         assert nixl_name != mgr._local_id
         assert uuid.UUID(nixl_name).version == 4
+
+    def test_ucx_backend_params_forwarded_to_transport(self, monkeypatch):
+        # A tier config's ucx_backend_params must reach the data transport;
+        # the transport tests cannot see this link.
+        calls: dict = {}
+        self._construct(
+            monkeypatch,
+            calls=calls,
+            ucx_backend_params={"ucx_error_handling_mode": "none"},
+        )
+        assert calls["nixl_kwargs"]["ucx_backend_params"] == {
+            "ucx_error_handling_mode": "none"
+        }
 
     def test_same_host_port_gets_distinct_nixl_names(self, monkeypatch):
         # The original collision: two peers sharing a host:port must still get

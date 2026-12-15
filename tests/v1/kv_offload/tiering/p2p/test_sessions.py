@@ -87,8 +87,6 @@ class FakeDataTransport:
         defer_registration: bool = False,
         ucx_error_handling_mode: str = "peer",
     ) -> None:
-        # connect-compat field the session must advertise and validate, as
-        # NixlTransport does (see DataTransport.connect_compat_fields).
         # When True, add_remote_peer_async parks the registration until
         # complete_registrations() resolves it, standing in for the real
         # transport's worker thread.
@@ -98,6 +96,8 @@ class FakeDataTransport:
         self._num_blocks = num_blocks
         self._block_len = block_len
         self._config_fingerprint = config_fingerprint
+        # The connect-compat field the session must advertise and validate,
+        # as NixlTransport does (see DataTransport.connect_compat_fields).
         self.connect_compat_fields = {
             UCX_ERROR_HANDLING_MODE_KEY: ConnectCompatField(
                 ucx_error_handling_mode, "peer"
@@ -273,7 +273,7 @@ def _peer_connect_msg(
     if fingerprint is not None:
         msg[ConnectMsg.CONFIG_FINGERPRINT] = fingerprint
     if ucx_err_mode is not None:
-        msg[UCX_ERROR_HANDLING_MODE_KEY] = ucx_err_mode
+        msg[ConnectMsg.TRANSPORT_COMPAT] = {UCX_ERROR_HANDLING_MODE_KEY: ucx_err_mode}
     return msg
 
 
@@ -641,7 +641,9 @@ class TestConnectHandshake:
         """Session advertises the transport's UCX error handling mode."""
         transport = FakeDataTransport(ucx_error_handling_mode="none")
         _, conn, _ = _make_session(transport=transport)
-        assert conn._sent[0][UCX_ERROR_HANDLING_MODE_KEY] == "none"
+        assert conn._sent[0][ConnectMsg.TRANSPORT_COMPAT] == {
+            UCX_ERROR_HANDLING_MODE_KEY: "none"
+        }
 
     def test_ucx_mode_mismatch_marks_dead(self):
         """Mismatched UCX error handling modes reject the peer.
@@ -687,6 +689,16 @@ class TestConnectHandshake:
         session.poll()
         assert "peer:8000" in transport._remote_peers
         assert session.alive
+
+    def test_non_dict_transport_compat_marks_dead(self):
+        """A non-dict TRANSPORT_COMPAT is a protocol violation."""
+        session, conn, transport = _make_session()
+        msg = _peer_connect_msg()
+        msg[ConnectMsg.TRANSPORT_COMPAT] = ["peer"]
+        conn.enqueue(msg)
+        session.poll()
+        assert "peer:8000" not in transport._remote_peers
+        assert not session.alive
 
 
 # ---------------------------------------------------------------------------

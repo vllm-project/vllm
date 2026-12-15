@@ -1202,6 +1202,27 @@ class TestNixlAgentConfigSelection:
                 ucx_backend_params={"ucx_error_handling_mode": "none"},
             )
 
+    def test_empty_ucx_backend_params_allowed_with_non_ucx_backends(self):
+        """Nothing to pass is not an error on the non-UCX branch."""
+        agent_cls = MagicMock()
+        config_fn = MagicMock(return_value=MagicMock(name="cfg"))
+        with (
+            patch("vllm.v1.kv_offload.tiering.p2p.data.nixl._NixlAgent", agent_cls),
+            patch(
+                "vllm.v1.kv_offload.tiering.p2p.data.nixl._NixlAgentConfig", config_fn
+            ),
+        ):
+            transport = NixlTransport(
+                "test:1",
+                self._make_view(),
+                backends=["MOONCAKE"],
+                ucx_backend_params={},
+            )
+
+        agent_cls.return_value.create_backend.assert_not_called()
+        # No UCX backend runs, so there is no UCX field to agree on.
+        assert transport.connect_compat_fields == {}
+
     def test_none_mode_warns_about_lost_fault_detection(self, caplog):
         """ucx_error_handling_mode=none logs the fault-detection trade."""
         import logging

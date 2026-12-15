@@ -683,14 +683,11 @@ class P2PSession:
                     f"local={self._local_hash_seed!r}. Ensure PYTHONHASHSEED "
                     "(if set) matches on all P2P peers."
                 )
-            # Connect-compat fields: wire values the transport requires
-            # peers to agree on (e.g. the UCX error handling mode, whose
-            # mismatch UCX wireup rejects on every transport). A peer that
-            # omits a field predates it and runs the field's absent_default,
-            # so such peers interoperate with peers that leave the
-            # underlying option unset.
+            # Values the transport requires peers to agree on. A key the
+            # peer omits is assumed to run its absent_default.
+            remote_compat = msg.get(ConnectMsg.TRANSPORT_COMPAT, {})
             for key, field in self._transport.connect_compat_fields.items():
-                remote_value = msg.get(key, field.absent_default)
+                remote_value = remote_compat.get(key, field.absent_default)
                 if remote_value != field.value:
                     raise ValueError(
                         f"connect compatibility mismatch from "
@@ -779,12 +776,12 @@ class P2PSession:
             ConnectMsg.CONFIG_FINGERPRINT: self._transport.config_fingerprint,
             ConnectMsg.HASH_SEED: self._local_hash_seed,
         }
-        connect_msg.update(
-            {
-                key: field.value
-                for key, field in self._transport.connect_compat_fields.items()
-            }
-        )
+        compat = {
+            key: field.value
+            for key, field in self._transport.connect_compat_fields.items()
+        }
+        if compat:
+            connect_msg[ConnectMsg.TRANSPORT_COMPAT] = compat
         self._conn.send(connect_msg)
 
     def _send(self, msg: dict) -> None:
