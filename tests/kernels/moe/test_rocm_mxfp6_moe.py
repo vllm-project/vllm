@@ -92,47 +92,56 @@ def test_quant_scheme_truth_table():
 
 def _selection_self(scheme, act_key):
     return SimpleNamespace(
-        ocp_mx_scheme=OCP_MX_Scheme(scheme), activation_quant_key=act_key
+        ocp_mx_scheme=OCP_MX_Scheme(scheme),
+        activation_quant_key=act_key,
+        experts_cls=None,
     )
+
+
+def _flydsl_unavailable(monkeypatch, reason):
+    import vllm.model_executor.layers.fused_moe.experts.rocm_mxfp6_moe as mod
+
+    monkeypatch.setattr(mod, "flydsl_mxfp6_moe_unavailable_reason", lambda: reason)
+
+
+@pytest.mark.cpu_test
+def test_selection_rejects_a_backend_that_cannot_run_the_scheme():
+    me = _selection_self("w_mxfp4_a_mxfp6_e2m3", kMxfp6E2M3Dynamic)
+    with pytest.raises(ValueError, match="moe_backend='triton'"):
+        QuarkOCP_MX_MoEMethod._select_rocm_mxfp6_experts(
+            me, SimpleNamespace(moe_backend="triton"), kMxfp4Static
+        )
+
+
+@pytest.mark.cpu_test
+def test_selection_keeps_the_emulation_path_and_says_why(monkeypatch):
+    """No FlyDSL MoE (here: not gfx950 / no aiter op): the caller's backend stays
+    and one warning names the scheme and the reason; nothing raises."""
+    import vllm.model_executor.layers.quantization.quark.quark_moe as qmoe
+
+    _flydsl_unavailable(monkeypatch, "it needs an AMD gfx950 GPU")
+    warnings = []
+    monkeypatch.setattr(
+        qmoe.logger, "warning_once", lambda *args: warnings.append(args)
+    )
+    me = _selection_self("w_mxfp4_a_mxfp6_e2m3", kMxfp6E2M3Dynamic)
+    assert not QuarkOCP_MX_MoEMethod._select_rocm_mxfp6_experts(
+        me, SimpleNamespace(moe_backend="aiter"), kMxfp4Static
+    )
+    assert me.experts_cls is None
+    assert len(warnings) == 1
+    assert "w_mxfp4_a_mxfp6_e2m3" in warnings[0][1]
+    assert "gfx950" in warnings[0][2]
 
 
 @pytest.mark.cpu_test
 @pytest.mark.parametrize(
     "scheme", ["w_mxfp6_e2m3", "w_mxfp6_e3m2", "w_mxfp6_e2m3_a_fp8"]
 )
-def test_selection_rejects_weight_only_and_per_tensor_fp8(scheme):
-    moe = SimpleNamespace(moe_backend="auto")
-    with pytest.raises(NotImplementedError, match="MX activation"):
-        QuarkOCP_MX_MoEMethod._select_rocm_mxfp6_experts(
-            _selection_self(scheme, None), moe, kMxfp6E2M3Static
-        )
-
-
-@pytest.mark.cpu_test
-def test_selection_leaves_schemes_without_fp6_alone():
-    moe = SimpleNamespace(moe_backend="auto")
-    me = _selection_self("w_mxfp4_a_mxfp4", kMxfp4Dynamic)
-    me.experts_cls = None
-    QuarkOCP_MX_MoEMethod._select_rocm_mxfp6_experts(me, moe, kMxfp4Static)
-    assert me.experts_cls is None
-
-
-@pytest.mark.cpu_test
-def test_selection_errors_name_the_reason(monkeypatch):
-    me = _selection_self("w_mxfp4_a_mxfp6_e2m3", kMxfp6E2M3Dynamic)
-    with pytest.raises(ValueError, match="moe_backend='triton'"):
-        QuarkOCP_MX_MoEMethod._select_rocm_mxfp6_experts(
-            me, SimpleNamespace(moe_backend="triton"), kMxfp4Static
-        )
-    import vllm.model_executor.layers.fused_moe.experts.rocm_mxfp6_moe as mod
-
-    monkeypatch.setattr(
-        mod, "flydsl_mxfp6_moe_unavailable_reason", lambda: "no flydsl_mxfp6_moe"
-    )
-    with pytest.raises(ValueError, match="no flydsl_mxfp6_moe"):
-        QuarkOCP_MX_MoEMethod._select_rocm_mxfp6_experts(
-            me, SimpleNamespace(moe_backend="aiter"), kMxfp4Static
-        )
+def test_schemes_without_a_real_kernel_are_not_flydsl_schemes(scheme):
+    """Weight-only and per-tensor fp8 MXFP6 stay on vLLM main's path (the caller
+    only selects the FlyDSL experts for OCP_MX_FP6_MOE_SCHEMES)."""
+    assert OCP_MX_Scheme(scheme) not in OCP_MX_FP6_MOE_SCHEMES
 
 
 def _reference_moe(x, w13, w13s, w2, w2s, topk_w, topk_ids, w_fmt, a_fmt, alpha, limit):

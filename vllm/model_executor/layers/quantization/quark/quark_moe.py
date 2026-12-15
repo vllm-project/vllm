@@ -1582,7 +1582,10 @@ class QuarkOCP_MX_MoEMethod(QuarkMoEMethod):
     ):
         self.moe_activation_override = _user_moe_activation_override()
         # `--quantization-config.moe.activation` picks the MXFP6 activation of a
-        # MXFP4 / MXFP6 checkpoint (the weights are the same for every one).
+        # MXFP4 / MXFP6 checkpoint (the weights are the same for every one), or
+        # MXFP8 for MXFP6 weights. MXFP4 weights keep their activation under an
+        # MXFP8 override (they take the aiter MXFP8 backend); a checkpoint that
+        # declares MXFP8 activations itself reaches the FlyDSL experts.
         if self.moe_activation_override in (
             kMxfp6E2M3Dynamic,
             kMxfp6E3M2Dynamic,
@@ -1666,15 +1669,15 @@ class QuarkOCP_MX_MoEMethod(QuarkMoEMethod):
         if self.experts_cls is None:
             self.experts_cls = backend_to_kernel_cls(self.mxfp4_backend)[0]
 
-        if current_platform.is_rocm() and moe.moe_backend != "emulation":
-            self._select_rocm_mxfp6_experts(moe, weight_quant_key)
-
-        # The FlyDSL MXFP6 experts replace the placeholder backend chosen above.
-        backend = (
-            "FLYDSL_MXFP6"
-            if self.experts_cls.__name__ == "RocmMxfp6Experts"
-            else self.mxfp4_backend.value
+        flydsl = (
+            current_platform.is_rocm()
+            and current_platform.supports_mx()
+            and self.ocp_mx_scheme in OCP_MX_FP6_MOE_SCHEMES
+            and moe.moe_backend != "emulation"
+            and self._select_rocm_mxfp6_experts(moe, weight_quant_key)
         )
+        # The FlyDSL MXFP6 experts replace the placeholder backend chosen above.
+        backend = "FLYDSL_MXFP6" if flydsl else self.mxfp4_backend.value
         logger.info_once(
             f"Using {backend} backend for {self.ocp_mx_scheme}"
             f" ({self.experts_cls.__name__})"
@@ -1682,52 +1685,43 @@ class QuarkOCP_MX_MoEMethod(QuarkMoEMethod):
 
     def _select_rocm_mxfp6_experts(
         self, moe: FusedMoEConfig, weight_quant_key: QuantKey
-    ) -> None:
-        """MXFP6 schemes run on aiter's FlyDSL MXFP6 MoE on gfx950, never on
-        emulation (select it explicitly with `--moe-backend emulation`)."""
+    ) -> bool:
+        """Use aiter's FlyDSL MXFP6 MoE for the schemes it computes on gfx950.
+
+        Returns False, keeping the backend chosen by the caller (emulation where
+        vLLM main has it), and logs why when the FlyDSL MoE cannot run here. It
+        raises only when the user picked a backend that cannot run the scheme.
+        """
         from vllm.model_executor.layers.fused_moe.experts.rocm_mxfp6_moe import (
             RocmMxfp6Experts,
             flydsl_mxfp6_moe_unavailable_reason,
         )
 
         scheme = self.ocp_mx_scheme
-        if scheme in (
-            "w_mxfp6_e3m2",
-            "w_mxfp6_e2m3",
-            "w_mxfp6_e3m2_a_fp8",
-            "w_mxfp6_e2m3_a_fp8",
-        ):
-            raise NotImplementedError(
-                f"OCP MX scheme {scheme}: MXFP6 weights need an MX activation "
-                "(MXFP6 or MXFP8) to run on a real kernel on ROCm; weight-only "
-                "and per-tensor fp8 activations are emulation only "
-                "(--moe-backend emulation)."
-            )
-        if scheme not in OCP_MX_FP6_MOE_SCHEMES:
-            return  # no fp6 involved: the scheme's own backend
         if moe.moe_backend not in ("auto", "aiter", "flydsl"):
             raise ValueError(
                 f"moe_backend={moe.moe_backend!r} cannot run OCP MX scheme "
                 f"{scheme}; use auto, aiter, flydsl or emulation."
             )
-        if reason := flydsl_mxfp6_moe_unavailable_reason():
-            raise ValueError(
-                f"OCP MX scheme {scheme} needs the FlyDSL MXFP6 MoE: {reason}."
+        reason = flydsl_mxfp6_moe_unavailable_reason()
+        if reason is None:
+            _, reason = RocmMxfp6Experts.is_supported_config(
+                RocmMxfp6Experts,
+                moe,
+                weight_quant_key,
+                self.activation_quant_key,
+                moe.activation_format,
             )
-        ok, reason = RocmMxfp6Experts.is_supported_config(
-            RocmMxfp6Experts,
-            moe,
-            weight_quant_key,
-            self.activation_quant_key,
-            moe.activation_format,
-        )
-        if not ok:
-            raise ValueError(
-                f"OCP MX scheme {scheme} cannot run on the FlyDSL MXFP6 MoE: {reason} "
-                "(it supports tensor parallelism only, bf16 activations, silu or "
-                "swigluoai experts without bias)."
+        if reason is not None:
+            logger.warning_once(
+                "OCP MX scheme %s runs emulated: the FlyDSL MXFP6 MoE cannot be "
+                "used (%s).",
+                scheme,
+                reason,
             )
+            return False
         self.experts_cls = RocmMxfp6Experts
+        return True
 
     def maybe_roundup_sizes(
         self,
