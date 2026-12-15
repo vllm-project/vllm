@@ -44,6 +44,7 @@ from vllm.multimodal.inputs import (
 )
 from vllm.sampling_params import SamplingParams
 from vllm.utils.hashing import sha256, sha256_cbor
+from vllm.utils.math_utils import cdiv
 from vllm.v1.core.block_pool import BlockHashToBlockMap, BlockPool
 from vllm.v1.core.kv_cache_coordinator import HybridKVCacheCoordinator
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager, Request
@@ -2523,6 +2524,31 @@ def test_prefix_cache_hit_uses_per_group_dcp_geometry(draft_sharded):
 
     manager.free(req0)
     manager.free(req1)
+
+
+@pytest.mark.parametrize("dcp", [1, 2, 4])
+def test_block_ids_for_computed_tokens_use_dcp_block_size(dcp):
+    """The block ids handed to a KV connector cover the computed tokens in
+    DCP-scaled blocks and leave out the lookahead block, which a receiver
+    allocated without lookahead does not have."""
+    block_size = 16 * dcp
+    manager = KVCacheManager(
+        make_kv_cache_config(16, 64),
+        max_model_len=8192,
+        enable_caching=True,
+        hash_block_size=block_size,
+        scheduler_block_size=block_size,
+        dcp_world_size=dcp,
+    )
+    # 3 lookahead tokens push the 62 prompt tokens into one more block.
+    req = make_request("0", list(range(62)), block_size, sha256)
+    assert manager.allocate_slots(req, 62, num_lookahead_tokens=3) is not None
+    (block_ids,) = manager.get_block_ids("0")
+    num_computed_blocks = cdiv(62, block_size)
+    assert len(block_ids) == num_computed_blocks + 1
+    assert manager.get_block_ids_for_computed_tokens("0", 62) == (
+        block_ids[:num_computed_blocks],
+    )
 
 
 @pytest.mark.parametrize("hash_fn", [sha256, sha256_cbor])
