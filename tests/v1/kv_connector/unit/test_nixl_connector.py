@@ -2541,6 +2541,8 @@ def test_mixed_memory_local_descriptors_split_by_memory_type():
     stage.region_num_blocks = [2, 2]
     worker._remote_block_splits = {}
     worker._block_units = {"P": [(1, 1)] * len(worker._group_spec_types)}
+    worker._link_groups = {"P": list(range(len(worker._group_spec_types)))}
+    worker.remote_group_ids = {"P": list(range(len(worker._group_spec_types)))}
     worker._local_desc_lists = {}
     worker.nixl_wrapper = MagicMock()
     worker.nixl_wrapper.prep_xfer_dlist.side_effect = [11, 22, 33]
@@ -2600,6 +2602,8 @@ def test_mixed_memory_hybrid_ssm_reads_each_group_own_region():
     stage.region_num_blocks = [host_blocks, device_blocks]
     worker._remote_block_splits = {}
     worker._block_units = {"P": [(1, 1)] * len(worker._group_spec_types)}
+    worker._link_groups = {"P": list(range(len(worker._group_spec_types)))}
+    worker.remote_group_ids = {"P": list(range(len(worker._group_spec_types)))}
     worker._local_desc_lists = {}
     worker.nixl_wrapper = MagicMock()
     worker.nixl_wrapper.prep_xfer_dlist.side_effect = [11, 22, 33]
