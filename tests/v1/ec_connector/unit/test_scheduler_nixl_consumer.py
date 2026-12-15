@@ -51,7 +51,10 @@ def _create_ec_scheduler(monkeypatch, session, **kwargs):
         use_ec_connector=ECTransferConfig(
             ec_connector="ECCPUConnector",
             ec_role="ec_consumer",
-            ec_connector_extra_config={"ec_enable_p2p": True},
+            ec_connector_extra_config={
+                "ec_enable_p2p": True,
+                "ec_cpu_bytes": _EC_CPU_BYTES,
+            },
         ),
         skip_tokenizer_init=True,
         max_model_len=64,
@@ -308,6 +311,10 @@ def test_pending_kv_lookup_returns_to_original_ec_fifo_position(monkeypatch):
 
 
 _N, _BS, _HID, _ES = 16, 64, 32, 2
+
+# Config validation requires a budget; the shared region itself is
+# monkeypatched to the small test region above.
+_EC_CPU_BYTES = 1 << 20
 
 
 def _feature(
@@ -1900,7 +1907,10 @@ def local_encode_scheduler(request, monkeypatch, tmp_path):
             lambda config: ECSharedRegion(str(uuid.uuid4()), _N, _BS),
         )
         monkeypatch.setattr(ECCPUScheduler, "_setup_nixl", setup_transport)
-        extra_config: dict[str, Any] = {"ec_enable_p2p": enable_p2p}
+        extra_config: dict[str, Any] = {
+            "ec_enable_p2p": enable_p2p,
+            "ec_cpu_bytes": _EC_CPU_BYTES,
+        }
         if request.param == "ECTieringConnector":
             extra_config["secondary_tiers"] = [
                 {
