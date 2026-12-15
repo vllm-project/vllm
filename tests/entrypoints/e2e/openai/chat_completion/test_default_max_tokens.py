@@ -5,7 +5,7 @@ unset; a request that sets it may ask for more."""
 
 import pytest
 
-from ....utils import RemoteOpenAIServer
+from tests.utils import RemoteOpenAIServer
 
 MODEL_NAME = "Qwen/Qwen2.5-1.5B-Instruct"
 DEFAULT_MAX_TOKENS = 8
