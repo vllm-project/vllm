@@ -117,6 +117,19 @@ fn raise_nofile_limit() {
 
 /// Run the `vllm-rs` command-line entrypoint.
 pub fn run() -> ExitCode {
+    run_with_frontend_extension(|server, _shutdown| Ok(server))
+}
+
+/// Run `vllm-rs`, configuring the Python-supervised frontend before it starts.
+///
+/// The callback receives the server with the CLI configuration already resolved
+/// and the shutdown token used by its signal handlers. It can install a
+/// [`Server::router_extension`] without owning argument parsing or the runtime.
+/// It is not called for `frontend --dry-run` or other subcommands.
+/// An already-installed tracing subscriber is preserved.
+pub fn run_with_frontend_extension(
+    configure: impl FnOnce(Server, CancellationToken) -> Result<Server>,
+) -> ExitCode {
     let process_label =
         match env::args_os().nth(1).as_deref().and_then(OsStr::to_str).unwrap_or_default() {
             "bench" => "Bench",
@@ -125,7 +138,8 @@ pub fn run() -> ExitCode {
         };
     // Parsing warns about no-op arguments before `--log-level` is known.
     let cli = {
-        let _guard = vllm_tracing::set_default_tracing(process_label, LogLevel::from_env());
+        let _guard = (!tracing::dispatcher::has_been_set())
+            .then(|| vllm_tracing::set_default_tracing(process_label, LogLevel::from_env()));
         Cli::parse()
     };
     vllm_tracing::init_tracing(process_label, cli.log_level(), cli.log_formatter());
@@ -145,7 +159,7 @@ pub fn run() -> ExitCode {
     let result = runtime
         .build()
         .context("failed to build Tokio runtime")
-        .and_then(|runtime| runtime.block_on(async_main(cli)));
+        .and_then(|runtime| runtime.block_on(async_main(cli, configure)));
 
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -164,7 +178,10 @@ fn model_registry() -> ModelRegistry {
     registry
 }
 
-async fn async_main(cli: Cli) -> Result<()> {
+async fn async_main(
+    cli: Cli,
+    configure: impl FnOnce(Server, CancellationToken) -> Result<Server>,
+) -> Result<()> {
     match cli.command {
         Command::Frontend(args) if args.dry_run => {
             let outcome = match args.into_config() {
@@ -181,7 +198,9 @@ async fn async_main(cli: Cli) -> Result<()> {
             dry_run::report(outcome)
         }
         Command::Frontend(args) => {
-            args.into_config()?.into_server(model_registry()).serve(shutdown_signal()).await
+            let server = args.into_config()?.into_server(model_registry());
+            let shutdown = shutdown_signal();
+            configure(server, shutdown.clone())?.serve(shutdown).await
         }
         Command::Bench(BenchCommand::Serve(bench_args)) => {
             vllm_bench::prepare_process();
@@ -339,6 +358,8 @@ async fn async_main(cli: Cli) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    mod frontend_extension;
+
     use std::time::Duration;
 
     use super::*;

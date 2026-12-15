@@ -389,6 +389,11 @@ impl Server {
         }
     }
 
+    /// The resolved configuration used to start this server.
+    pub fn config(&self) -> &ServerConfig {
+        &self.config
+    }
+
     /// Add an opt-in router extension.
     ///
     /// The extension receives the finalized vLLM router and can merge additional
