@@ -55,8 +55,9 @@ logger = init_logger(__name__)
 class NixlBaseConnectorScheduler:
     """Base implementation of Scheduler side methods shared by pull and push."""
 
-    # P/D hidden-state handoff (set from the config in __init__).
-    _hidden_state_handoff: bool = False
+    # P/D hidden-state handoff: whether loads bring the requests' records
+    # (on a decoder; set from the config in __init__).
+    _loads_hidden_state_records: bool = False
 
     # Emitted in kv_transfer_params so an external router can distinguish a
     # pull (READ) producer from a push (WRITE) one. Overridden by the push
@@ -112,11 +113,16 @@ class NixlBaseConnectorScheduler:
         self._bounded_replay = any(
             g.prefix_replay_tokens > 0 for g in kv_cache_config.kv_cache_groups
         )
-        # P/D hidden-state handoff: the prefiller computes the whole prompt and
-        # hands over the last positions' hidden states in the KV blocks just
-        # past the prompt (see vllm.v1.worker.gpu.hidden_state_handoff).
-        assert vllm_config.kv_transfer_config is not None
-        self._hidden_state_handoff = vllm_config.kv_transfer_config.hidden_state_handoff
+        # P/D hidden-state handoff: the prefiller computes the whole prompt of
+        # a request with a record and hands over the last positions' hidden
+        # states in the KV blocks just past the prompt, which the decoder loads
+        # (see vllm.v1.core.hidden_state_record).
+        kv_transfer_config = vllm_config.kv_transfer_config
+        assert kv_transfer_config is not None
+        hidden_state_handoff = kv_transfer_config.hidden_state_handoff
+        self._loads_hidden_state_records = (
+            hidden_state_handoff and not kv_transfer_config.is_kv_producer
+        )
 
         # Set by `bind_kv_cache_manager`, see `_num_prefill_backoff_tokens`.
         self._kv_cache_manager: KVCacheManager
@@ -160,7 +166,7 @@ class NixlBaseConnectorScheduler:
         # hand-over also covers the record's slots past the prompt.
         record_tail_tokens = (
             get_record_tail_tokens(vllm_config, kv_cache_config)
-            if self._hidden_state_handoff
+            if hidden_state_handoff
             else 0
         )
         self.blocks_per_sw = [
@@ -473,13 +479,7 @@ class NixlBaseConnectorScheduler:
         would otherwise embed the unverified drafts in the MTP layer's KV cache. The
         decoder would never rebuild them, because the update is sized by the rejection
         count, which is zero for the first decode.
-
-        With the hidden-state handoff the decoder recomputes nothing: the
-        prefiller computes every prompt token and transfers the last one's
-        hidden state.
         """
-        if self._hidden_state_handoff:
-            return 0
         return max(
             1 if self._has_mamba or self._bounded_replay else 0,
             self.vllm_config.num_reprefillable_tokens,
@@ -521,6 +521,10 @@ class NixlBaseConnectorScheduler:
         Push mode registers D's blocks before P finishes, so it relies on the
         mirrored cut alone."""
         num_prompt_tokens = len(request.prompt_token_ids or [])
+        if request.hidden_state_record_tokens:
+            # The prefiller computes the whole prompt and hands over its
+            # hidden-state record (vllm.v1.core.hidden_state_record).
+            return num_prompt_tokens
         backoff = self._prefill_backoff()
         max_tokens = (
             num_prompt_tokens - backoff
@@ -582,6 +586,8 @@ class NixlBaseConnectorScheduler:
             # A request that skips reading external KV (prompt logprobs)
             # loads nothing on the decoder, which recomputes past its local hit.
             and not request.skip_reading_external_kv
+            # With a hidden-state record the decoder recomputes nothing.
+            and not request.hidden_state_record_tokens
         ):
             if request.prompt_token_ids is not None:
                 del request.prompt_token_ids[-backoff:]
@@ -657,6 +663,11 @@ class NixlBaseConnectorScheduler:
                 kv_transfer_params=req.kv_transfer_params,
                 local_num_computed_blocks=cached,
                 awaiting_kvs=awaiting_kvs,
+                num_record_tokens=(
+                    req.hidden_state_record_tokens
+                    if self._loads_hidden_state_records
+                    else 0
+                ),
             )
 
         if self.use_host_buffer:

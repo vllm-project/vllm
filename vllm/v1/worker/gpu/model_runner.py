@@ -132,7 +132,11 @@ from vllm.v1.worker.gpu.cudagraph_utils import (
 from vllm.v1.worker.gpu.cudagraph_utils import (
     profile_cudagraph_memory as _profile_cudagraph_memory,
 )
-from vllm.v1.worker.gpu.dp_utils import DPSyncState, dispatch_cg_and_sync_dp
+from vllm.v1.worker.gpu.dp_utils import (
+    DPSyncState,
+    dispatch_cg_and_sync_dp,
+    drafter_dp_sync,
+)
 from vllm.v1.worker.gpu.ec_connector import get_ec_connector
 from vllm.v1.worker.gpu.eplb_utils import EPLBController, step_eplb_after
 from vllm.v1.worker.gpu.hidden_state_handoff import HiddenStateHandoff
@@ -944,7 +948,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         randomize_inputs: bool = False,
         num_active_loras: int | None = None,
         allow_skip_drafts: bool = False,
-        skip_drafter: bool = False,
+        hidden_state_record_req_ids: set[str] | None = None,
         **kwargs,
     ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
         if skip_attn and not is_profile:
@@ -995,6 +999,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         dummy_scheduler_output.num_scheduled_tokens = num_scheduled_tokens
         dummy_scheduler_output.num_spec_tokens_to_schedule = self.num_speculative_steps
         dummy_scheduler_output.skip_drafts = allow_skip_drafts
+        # A step whose rows all sample from P/D hidden-state records: the
+        # caller samples and drafts them after this forward.
+        dummy_scheduler_output.hidden_state_record_req_ids = hidden_state_record_req_ids
 
         # Disable any use of KVConnector for dummy runs.
         self.kv_connector.set_disabled(True)
@@ -1032,7 +1039,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # Non-last PP ranks don't produce output for sampling.
         if not self.is_last_pp_rank:
             return None, None
-        if skip_drafter:
+        if hidden_state_record_req_ids:
             # The forward only; the caller takes over self.execute_model_state.
             return None, None
 
@@ -1065,6 +1072,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.speculator.prepare_watermarking(
                     self.sampler, input_batch.idx_mapping
                 )
+            dp_sync_state = drafter_dp_sync(
+                dp_sync_state,
+                input_batch.num_reqs,
+                input_batch.num_tokens_after_padding,
+                self.dp_size,
+                self.dp_rank,
+                self.parallel_config,
+            )
             with self.draft_context():
                 self.speculator.propose(
                     input_batch=input_batch,
@@ -2004,6 +2019,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             ),
             uniform_decode=uniform_tok_count == self.decode_query_len,
             allow_skip_drafts=scheduler_output.skip_drafts,
+            drafter_batch_differs=self.hidden_state_handoff is not None
+            and self.hidden_state_handoff.drafter_batch_differs(scheduler_output),
         )
 
         if batch_desc.num_tokens == 0:
@@ -2353,9 +2370,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.kv_connector.pre_forward(scheduler_output)
         dp_sync_state = None
         if self.dp_size > 1:
-            # Dummy run DP sync serves this step's drafting.
+            # A dummy forward joins the other ranks' forward and their DP sync.
             self._dummy_run(
-                self.decode_query_len, uniform_decode=True, skip_drafter=True
+                self.decode_query_len,
+                uniform_decode=True,
+                hidden_state_record_req_ids=scheduler_output.hidden_state_record_req_ids,
             )
             # The dummy forward left its state, with its DP sync; replaced below.
             assert self.execute_model_state is not None
@@ -2557,6 +2576,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 spec_hidden_states = get_drafter_hidden_states(
                     self.model, draft_hidden_states
                 )
+            dp_sync_state = drafter_dp_sync(
+                dp_sync_state,
+                draft_batch.num_reqs,
+                draft_batch.num_tokens_after_padding,
+                self.dp_size,
+                self.dp_rank,
+                self.parallel_config,
+            )
             with self.draft_context():
                 draft_tokens = self.speculator.propose(
                     draft_batch,

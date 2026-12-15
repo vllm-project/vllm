@@ -111,22 +111,21 @@ def test_record_round_trip_through_kv_slots(num_heads_read, split):
 def test_save_gathers_records():
     """A completed prompt's record holds the model output at its last position
     and each drafter input at the window's positions, right-aligned (zeros
-    before the prompt's start); unfinished and decode rows save none."""
+    before the prompt's start); rows the scheduler names no record for save
+    none."""
     torch.manual_seed(0)
     layout = RecordLayout(hidden_size=24, window=2, num_aux=1)
     handoff, _, _ = _handoff(layout)
     handoff.saves_records = True
-    handoff.group_id = 0
-    handoff.block_tables = SimpleNamespace(
-        num_blocks=SimpleNamespace(np=np.full((1, MAX_REQS), 6, dtype=np.int32))
-    )
     # Rows: a whole 5-token prompt, a decode, a prompt's final chunk (tokens
     # 4..8 of 9), a 1-token prompt and an unfinished chunk (tokens 0..2 of 9).
+    handoff.save_req_ids = {"r0", "r2", "r3"}
     num_scheduled = np.array([5, 1, 5, 1, 3], dtype=np.int32)
     query_start_loc = np.concatenate([[0], np.cumsum(num_scheduled)])
     prefill_len = np.array([5, 4, 9, 1, 9], dtype=np.int32)
     num_computed = np.array([0, 4, 4, 0, 0], dtype=np.int32)
     batch = SimpleNamespace(
+        req_ids=[f"r{i}" for i in range(5)],
         num_reqs=5,
         idx_mapping_np=np.array([3, 0, 5, 2, 7]),
         num_scheduled_tokens=num_scheduled,

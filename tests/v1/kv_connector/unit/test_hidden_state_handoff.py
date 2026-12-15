@@ -13,6 +13,8 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_connector im
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl import NixlConnector
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.hidden_state_record import (
+    describe_hidden_state_handoff_mismatch,
+    get_hidden_state_handoff_compat,
     get_record_tail_tokens,
     resolve_record_layers,
     verify_hidden_state_handoff,
@@ -33,6 +35,7 @@ from .utils import (
     make_kv_cache_config,
     make_kv_cache_group,
     make_kv_cache_group_from_specs,
+    set_mtp_config,
 )
 from .utils import create_vllm_config as _create_vllm_config
 
@@ -77,10 +80,24 @@ def _config(vllm_config, *groups):
     )
 
 
-def _make(kv_role="kv_consumer", needs_kv_cache_zeroing=False):
+def _make(
+    kv_role="kv_consumer",
+    needs_kv_cache_zeroing=False,
+    max_model_len=None,
+    num_mtp_lookahead=0,
+    extra_config=None,
+    **kwargs,
+):
     vllm_config = create_vllm_config(
-        kv_role=kv_role, kv_load_failure_policy="recompute"
+        kv_role=kv_role,
+        kv_load_failure_policy="recompute",
+        kv_connector_extra_config={**HANDOFF, **(extra_config or {})},
+        **kwargs,
     )
+    if max_model_len is not None:
+        vllm_config.model_config.max_model_len = max_model_len
+    if num_mtp_lookahead:
+        set_mtp_config(vllm_config, num_mtp_lookahead)
     bs = vllm_config.cache_config.block_size
     kv_cache_config = _config(
         vllm_config, make_kv_cache_group(["layer0", "layer1"], _spec(bs))
@@ -88,7 +105,8 @@ def _make(kv_role="kv_consumer", needs_kv_cache_zeroing=False):
     kv_cache_config.needs_kv_cache_zeroing = needs_kv_cache_zeroing
     scheduler = create_scheduler(vllm_config, kv_cache_config=kv_cache_config)
     assert scheduler.hidden_state_record_group_id == 0
-    assert scheduler.hidden_state_record_tail_tokens == TAIL_TOKENS
+    if not num_mtp_lookahead:
+        assert scheduler.hidden_state_record_tail_tokens == TAIL_TOKENS
     return vllm_config, scheduler
 
 
@@ -192,6 +210,161 @@ def test_local_request_reserves_no_record():
     scheduler.add_request(request)
     scheduler.schedule()
     assert _num_blocks(scheduler, request) == 2
+
+
+def _abort(scheduler, request, so):
+    scheduler.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED)
+    scheduler.update_from_output(so, create_model_runner_output([]))
+
+
+def test_record_past_max_model_len_recomputes():
+    """A prompt whose record slots would end past max_model_len carries no
+    record, as no request holds slots there: D recomputes its last token
+    instead of sampling from slots past the request's blocks."""
+    max_model_len = 128
+    vllm_config, scheduler = _make(max_model_len=max_model_len)
+    bs = vllm_config.cache_config.block_size
+    for num_tokens, has_record in (
+        (max_model_len - TAIL_TOKENS, True),
+        (max_model_len - TAIL_TOKENS + 1, False),
+        (max_model_len - 1, False),
+    ):
+        request = create_request(
+            block_size=bs,
+            num_tokens=num_tokens,
+            do_remote_prefill=True,
+            num_remote_blocks=max_model_len // bs,
+            max_tokens=1,
+        )
+        scheduler.add_request(request)
+        _recv(scheduler, request)
+        so = scheduler.schedule()
+        rid = request.request_id
+        assert so.num_scheduled_tokens[rid] == 1
+        assert so.hidden_state_record_req_ids == ({rid} if has_record else None)
+        _abort(scheduler, request, so)
+
+
+def test_prefiller_writes_records_it_reserved():
+    """P's worker writes a record in the step that completes the prompt of a
+    request that reserved the record's slots: a P/D request whose record fits
+    under max_model_len. P computes the whole prompt either way."""
+    max_model_len = 128
+    vllm_config, scheduler = _make(kv_role="kv_producer", max_model_len=max_model_len)
+    bs = vllm_config.cache_config.block_size
+    budget = vllm_config.scheduler_config.max_num_batched_tokens
+    for num_tokens, do_remote_decode, has_record in (
+        (max_model_len - TAIL_TOKENS, True, True),
+        (max_model_len - 1, True, False),
+        (bs * 2, False, False),
+    ):
+        request = create_request(
+            block_size=bs, num_tokens=num_tokens, do_remote_decode=do_remote_decode
+        )
+        scheduler.add_request(request)
+        rid = request.request_id
+        # Chunked prefill: the record comes with the last chunk only.
+        for start in range(0, num_tokens, budget):
+            so = scheduler.schedule()
+            assert so.num_scheduled_tokens[rid] == min(budget, num_tokens - start)
+            last = start + budget >= num_tokens
+            assert so.hidden_state_record_req_ids == (
+                {rid} if has_record and last else None
+            )
+            if not last:
+                # A partial prefill samples no token.
+                out = create_model_runner_output([request])
+                out.sampled_token_ids = [[]]
+                scheduler.update_from_output(so, out)
+        reserved = TAIL_TOKENS if has_record else 0
+        assert _num_blocks(scheduler, request) == cdiv(num_tokens + reserved, bs)
+        _abort(scheduler, request, so)
+
+
+def test_bidirectional_history_load_reserves_no_record():
+    """A prefiller pulling a conversation's history from the decoder loads no
+    record: it registers only the blocks the decoder hands over, then reserves
+    the record's slots for the forward that completes the new prompt."""
+    vllm_config, scheduler = _make(
+        kv_role="kv_producer",
+        extra_config={"bidirectional_kv_xfer": True, "kv_recompute_threshold": 0},
+    )
+    bs = vllm_config.cache_config.block_size
+    num_history_blocks = 4
+    num_tokens = 8 * bs
+    request = create_request(
+        block_size=bs, num_tokens=num_tokens, do_remote_decode=True
+    )
+    assert request.kv_transfer_params is not None
+    request.kv_transfer_params.update(
+        remote_block_ids=[list(range(num_history_blocks))],
+        remote_num_tokens=num_history_blocks * bs,
+        remote_engine_id="decode-engine",
+        remote_request_id="decode-req",
+        remote_host="decode-host",
+        remote_port=5678,
+    )
+    scheduler.add_request(request)
+    rid = request.request_id
+    so = scheduler.schedule()
+    assert request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    (local_block_ids,) = so.kv_connector_metadata.reqs_to_recv[rid].local_block_ids
+    assert len(local_block_ids) == num_history_blocks
+    out = copy.deepcopy(EMPTY_MODEL_RUNNER_OUTPUT)
+    out.kv_connector_output = KVConnectorOutput(finished_recving={rid})
+    scheduler.update_from_output(so, out)
+    so = scheduler.schedule()
+    assert so.num_scheduled_tokens[rid] == num_tokens - num_history_blocks * bs
+    assert so.hidden_state_record_req_ids == {rid}
+    assert _num_blocks(scheduler, request) == cdiv(num_tokens + TAIL_TOKENS, bs)
+
+
+def test_decoder_pull_range_covers_record_slots():
+    """NIXL pull pairs blocks of different block sizes by their positions up to
+    the last token the remote's blocks hold. Those include the record's slots
+    past the prompt: counting only the prompt would pair P's block holding the
+    record with D's first prompt block."""
+    vllm_config, scheduler = _make()
+    bs = vllm_config.cache_config.block_size
+    request = create_request(
+        block_size=bs, num_tokens=bs, do_remote_prefill=True, num_remote_blocks=2
+    )
+    assert request.kv_transfer_params is not None
+    request.kv_transfer_params["remote_num_tokens"] = bs
+    scheduler.add_request(request)
+    so = scheduler.schedule()
+    remote = so.kv_connector_metadata.reqs_to_recv[request.request_id].remote
+    assert remote.num_tokens == bs + TAIL_TOKENS
+
+
+def test_sample_only_rows_charge_drafter_window():
+    """The drafter covers a sample-only row's last `window` prompt positions
+    (k for k-module MTP), so the scheduler charges all of them to the input
+    budget that sizes the drafter's input buffers."""
+    window = 2
+    vllm_config, scheduler = _make(num_mtp_lookahead=window, max_num_seqs=64)
+    bs = vllm_config.cache_config.block_size
+    budget = vllm_config.scheduler_config.max_num_batched_tokens
+    requests = [
+        create_request(
+            request_id=i, block_size=bs, num_tokens=2 * bs + 3, do_remote_prefill=True
+        )
+        for i in range(budget // window + 8)
+    ]
+    for request in requests:
+        scheduler.add_request(request)
+    so = scheduler.schedule()
+    assert all(r.status == RequestStatus.WAITING_FOR_REMOTE_KVS for r in requests)
+    out = copy.deepcopy(EMPTY_MODEL_RUNNER_OUTPUT)
+    out.kv_connector_output = KVConnectorOutput(
+        finished_recving={r.request_id for r in requests}
+    )
+    scheduler.update_from_output(so, out)
+    so = scheduler.schedule()
+    sample_only = so.hidden_state_record_req_ids
+    assert sample_only is not None
+    assert len(sample_only) == budget // window
+    assert all(so.num_scheduled_tokens[rid] == 1 for rid in sample_only)
 
 
 def test_record_carrier_group():
@@ -325,6 +498,59 @@ def test_record_layers_of_pipelined_prefiller(pp_size):
     )
     d_layers = resolve_record_layers(d_config, groups, (), None)
     assert p_layers == d_layers == tuple((names[i], 384) for i in last_stage)
+
+
+def test_compat_covers_record_layout(monkeypatch):
+    """P and D exchange KV only if the decoder reads the records where the
+    prefiller writes them: a pipeline partition P sets must be set on D too
+    (here 7 + 5 of 12 layers, whose last stage holds as many record slots as
+    the default 6 + 6). They must also agree on max_model_len, which decides
+    the requests that carry a record."""
+    monkeypatch.delenv("VLLM_PP_LAYER_PARTITION", raising=False)
+    p_config = create_vllm_config(kv_role="kv_producer")
+    p_config.parallel_config.pipeline_parallel_size = 2
+
+    def d_config():
+        return create_vllm_config(
+            kv_role="kv_consumer",
+            kv_connector_extra_config={
+                **HANDOFF,
+                "hidden_state_handoff_producer_pp_size": 2,
+            },
+        )
+
+    bs = p_config.cache_config.block_size
+    names = [f"model.layers.{i}.self_attn.attn" for i in range(12)]
+
+    def compat(vllm_config, last_stage):
+        kv_cache_config = KVCacheConfig(
+            num_blocks=1000,
+            kv_cache_tensors=[],
+            kv_cache_groups=[make_kv_cache_group(names, _spec(bs))],
+        )
+        as_single_stage(kv_cache_config)
+        kv_cache_config.hidden_state_record_layers = resolve_record_layers(
+            vllm_config,
+            kv_cache_config.kv_cache_groups,
+            (),
+            None if last_stage is None else {names[i] for i in last_stage},
+        )
+        return (
+            get_record_tail_tokens(vllm_config, kv_cache_config),
+            get_hidden_state_handoff_compat(vllm_config, kv_cache_config),
+        )
+
+    p_tail, p_compat = compat(p_config, range(7, 12))
+    d_tail, d_compat = compat(d_config(), None)
+    assert d_tail == p_tail and d_compat != p_compat
+    monkeypatch.setenv("VLLM_PP_LAYER_PARTITION", "7,5")
+    assert compat(d_config(), None) == (p_tail, p_compat)
+    shorter = d_config()
+    shorter.model_config.max_model_len -= 1
+    assert compat(shorter, None)[1] != p_compat
+    assert describe_hidden_state_handoff_mismatch(p_compat, p_compat) is None
+    msg = describe_hidden_state_handoff_mismatch("", p_compat)
+    assert msg is not None and "off here" in msg
 
 
 def test_handoff_is_opt_in():

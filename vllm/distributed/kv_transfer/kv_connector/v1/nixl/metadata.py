@@ -16,7 +16,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorMetadata,
 )
 from vllm.logger import init_logger
-from vllm.v1.core.hidden_state_record import get_hidden_state_handoff_compat
 
 logger = init_logger(__name__)
 
@@ -125,9 +124,10 @@ class NixlHandshakePayload(KVConnectorHandshakeMetadata):
 
     compatibility_hash: str
     agent_metadata_bytes: bytes  # NixlAgentMetadata encoded
-    # P/D hidden-state handoff: 0 when off, else the prefiller's pipeline-
-    # parallel size. Checked before the hash, for a clear error.
-    hidden_state_handoff: int = 0
+    # P/D hidden-state handoff: the record layout both sides must agree on
+    # (`get_hidden_state_handoff_compat`, empty when off). Checked before the
+    # hash, for a clear error.
+    hidden_state_handoff: str = ""
 
 
 def _get_speculative_compatibility_factors(
@@ -231,10 +231,6 @@ def compute_nixl_compatibility_hash(
         "speculative_config": _get_speculative_compatibility_factors(vllm_config),
         # push (WRITE) and pull (READ) connectors are protocol-incompatible
         "transfer_mode": transfer_mode,
-        # The hidden-state record rides in the KV blocks past the prompt, and
-        # it changes where both sides stop the prefill. Its layers depend on
-        # the prefiller's pipeline-parallel size, which both sides must agree on.
-        "hidden_state_handoff": get_hidden_state_handoff_compat(vllm_config),
     }
     # Push mode registers the decoder's blocks at the cut it mirrors before the
     # prefiller computes, so both must agree on the Mamba checkpoint backoff
@@ -284,6 +280,8 @@ class RemoteMeta:
     engine_id: str
     request_id: str
     blocks_expiry_time: float | None = None
+    # Token slots the remote's blocks hold from the request's first: the
+    # tokens it computed, plus a P/D hidden-state record's slots past them.
     num_tokens: int | None = None
     # Bumped each time the remote publishes a changed KV cache registration.
     registration_generation: int = 0
@@ -376,13 +374,19 @@ class NixlConnectorMetadata(KVConnectorMetadata):
         kv_transfer_params: dict[str, Any],
         local_num_computed_blocks: tuple[int, ...] = (),
         awaiting_kvs: bool = False,
+        num_record_tokens: int = 0,
     ):
+        """`num_record_tokens`: the slots past the remote's computed tokens
+        that its blocks also hand over, holding a P/D hidden-state record."""
         req = self._add_new_req(
             local_block_ids,
             kv_transfer_params,
             local_num_computed_blocks,
             awaiting_kvs,
         )
+        num_tokens = kv_transfer_params.get("remote_num_tokens")
+        if num_tokens is not None:
+            num_tokens += num_record_tokens
         req.remote = RemoteMeta(
             block_ids=kv_transfer_params["remote_block_ids"],
             engine_id=kv_transfer_params["remote_engine_id"],
@@ -390,7 +394,7 @@ class NixlConnectorMetadata(KVConnectorMetadata):
             host=kv_transfer_params["remote_host"],
             port=kv_transfer_params["remote_port"],
             blocks_expiry_time=kv_transfer_params.get("remote_blocks_expiry_time"),
-            num_tokens=kv_transfer_params.get("remote_num_tokens"),
+            num_tokens=num_tokens,
             registration_generation=kv_transfer_params.get(
                 "remote_registration_generation", 0
             ),

@@ -102,12 +102,17 @@ instead. The decode instance then samples the first token from them without
 running the model over the prompt, and a drafter that reads the target's
 hidden states (EAGLE, MTP, DFlash, DSpark) takes its inputs from them too.
 
-The hidden states travel in KV cache slots just past the prompt, so they need
-no extra memory or transfer setup. Supported with `NixlConnector` (pull and
-push), `MooncakeConnector` and `MooncakePullConnector`. A prefill instance with
-pipeline parallelism keeps them on its last stage: set
-`"hidden_state_handoff_producer_pp_size"` on the decode instance to the prefill
-instance's pipeline-parallel size. Not supported with context parallelism,
+The hidden states travel in KV cache slots just past the prompt, in the blocks
+the connector already registers and transfers: a request whose prompt ends
+close to a block boundary holds and sends one more block. A prompt whose slots
+past it would exceed `max_model_len` takes the path without the handoff.
+Supported with `NixlConnector` (pull and push), `MooncakeConnector` and
+`MooncakePullConnector`. Both instances need the same `max_model_len`. A
+prefill instance with pipeline parallelism keeps the hidden states on its last
+stage: set `"hidden_state_handoff_producer_pp_size"` on the decode instance to
+the prefill instance's pipeline-parallel size, and `VLLM_PP_LAYER_PARTITION`
+to the prefill instance's if it sets one. The connectors refuse transfers
+between instances that disagree. Not supported with context parallelism,
 pipeline parallelism on the decode instance, HiSparse, NIXL host buffers,
 Mooncake layer-wise transfers, attention-free or pooling models, or multimodal
 models with multi-module MTP.

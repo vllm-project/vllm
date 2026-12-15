@@ -5,8 +5,10 @@
 The prefiller (P) computes every prompt token and stores what the decoder needs
 from the last prompt positions in a per-request "record" (`RecordLayout`),
 kept in the request's own KV blocks: in the token slots just past the prompt of
-one full-attention cache group (see `vllm.v1.core.hidden_state_record`). The
-KV connector transfers it with the blocks. The decoder (D) loads all prompt
+one full-attention cache group (see `vllm.v1.core.hidden_state_record`), for
+the requests the scheduler reserved them for
+(`SchedulerOutput.hidden_state_record_req_ids`). The KV connector transfers it
+with the blocks. The decoder (D) loads all prompt
 tokens plus the record and samples the first output token from it, without
 running a forward pass for any prompt position.
 
@@ -238,7 +240,9 @@ class HiddenStateHandoff:
             and spec_config is not None
             and not spec_config.uses_dynamic_speculative_decoding()
         )
-        # Requests sampled from their record this step, in batch order, and
+        # P: requests whose records this step's forward completes.
+        self.save_req_ids: set[str] = set()
+        # D: requests sampled from their record this step, in batch order, and
         # their rows (with the loaded records) once read.
         self.sample_only_req_ids: list[str] = []
         self._rows: _SampleOnlyRows | None = None
@@ -327,10 +331,13 @@ class HiddenStateHandoff:
         )
 
     def begin_step(self, scheduler_output: SchedulerOutput) -> SchedulerOutput:
-        """Take the sample-only rows out of the batch the model runs."""
+        """Take the step's records: on P, those of the prompts this step's
+        forward completes; on D, the sample-only rows, out of the batch the
+        model runs."""
         req_ids = scheduler_output.hidden_state_record_req_ids
         self._rows = None
-        if not req_ids:
+        if self.saves_records or not req_ids:
+            self.save_req_ids = req_ids or set()
             self.sample_only_req_ids = []
             return scheduler_output
         self.sample_only_req_ids = sorted(req_ids)
@@ -348,6 +355,15 @@ class HiddenStateHandoff:
     @property
     def has_sample_only_reqs(self) -> bool:
         return bool(self.sample_only_req_ids)
+
+    def drafter_batch_differs(self, scheduler_output: SchedulerOutput) -> bool:
+        """Whether the step's drafter runs rows its forward does not: D's
+        sample-only rows."""
+        return (
+            not self.saves_records
+            and self.speculator is not None
+            and bool(scheduler_output.hidden_state_record_req_ids)
+        )
 
     def prepare_sampling(
         self,
@@ -520,26 +536,19 @@ class HiddenStateHandoff:
         drafter_hidden_states: torch.Tensor | None,
         aux_hidden_states: list[torch.Tensor] | None,
     ) -> None:
-        """Stage the records of the prompts this step's forward completed."""
-        completes_prompt = input_batch.is_prefilling_np & (
-            input_batch.num_computed_prefill_tokens_np
-            + input_batch.num_scheduled_tokens
-            >= input_batch.prefill_len_np
-        )
-        # Only P/D prefills reserve the record's slots past the prompt.
-        num_reqs = input_batch.num_reqs
-        num_slots = (
-            self.block_tables.num_blocks.np[
-                self.group_id, input_batch.idx_mapping_np[:num_reqs]
-            ]
-            * self.block_size
-        )
-        completes_prompt[:num_reqs] &= (
-            num_slots >= input_batch.prefill_len_np[:num_reqs] + self.tail_tokens
-        )
-        rows = np.flatnonzero(completes_prompt)
-        if rows.size == 0:
+        """Stage the records of the prompts this step's forward completed, for
+        the requests the scheduler reserved them for."""
+        if not self.save_req_ids:
             return
+        rows = np.array(
+            [
+                i
+                for i, req_id in enumerate(input_batch.req_ids)
+                if req_id in self.save_req_ids
+            ],
+            dtype=np.intp,
+        )
+        assert len(rows) == len(self.save_req_ids)
         logger.info_once("Saving P/D hidden-state records for completed prompts")
         layout = self.layout
         prompt_len = input_batch.prefill_len_np[rows]

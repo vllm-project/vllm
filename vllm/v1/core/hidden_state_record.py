@@ -19,6 +19,12 @@ past the prompt. The scheduler reserves the `tail` slots past the prompt on
 both sides and P hands over the blocks covering them, so any connector that
 transfers whole blocks carries the record with the KV.
 
+A P/D request carries a record when its slots fit under `max_model_len`
+(`get_request_record_tokens`); P and D decide that alike from the prompt
+length and the configuration they agree on (`get_hidden_state_handoff_compat`).
+A prompt too close to `max_model_len` takes the path without the handoff: P
+stops where the connector's backoff says and D recomputes the rest.
+
 Each slot holds the record bytes in every KV head (one copy per head), so a
 decoder at a different TP size, which receives a different head slice of each
 block, still finds a whole record in each of its heads.
@@ -32,11 +38,16 @@ scale bytes), never as NaN or Inf.
 
 from collections.abc import Container, Sequence
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 from vllm.config import VllmConfig
+from vllm.config.utils import hash_factors
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import get_dtype_size
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup
+
+if TYPE_CHECKING:
+    from vllm.v1.request import Request
 
 # Auxiliary hidden-state layers the target captures for an EAGLE3-style
 # drafter when the drafter config names none (models' default).
@@ -208,6 +219,23 @@ def get_record_tail_tokens(
     return cdiv(record_bytes, head_bytes)
 
 
+def get_request_record_tokens(
+    request: "Request", tail_tokens: int, max_model_len: int, is_producer: bool
+) -> int:
+    """The token slots past a request's prompt holding its record:
+    `tail_tokens` for a P/D request whose record this instance writes (a
+    prefiller's `do_remote_decode` request) or loads (a decoder's
+    `do_remote_prefill` request), if they fit under `max_model_len`; else 0."""
+    params = request.kv_transfer_params
+    if not tail_tokens or not params:
+        return 0
+    if not params.get("do_remote_decode" if is_producer else "do_remote_prefill"):
+        return 0
+    if request.num_prompt_tokens + tail_tokens > max_model_len:
+        return 0
+    return tail_tokens
+
+
 # Connectors that transfer the record with the KV.
 _SUPPORTED_CONNECTORS = (
     "NixlConnector",
@@ -269,10 +297,46 @@ def verify_hidden_state_handoff(vllm_config: VllmConfig) -> None:
         )
 
 
-def get_hidden_state_handoff_compat(vllm_config: VllmConfig) -> int:
-    """What a prefiller and decoder must agree on: 0 with the handoff off,
-    else the prefiller's pipeline-parallel size (where the records live)."""
+def get_hidden_state_handoff_compat(
+    vllm_config: VllmConfig, kv_cache_config: KVCacheConfig
+) -> str:
+    """What a prefiller and decoder must agree on for the decoder to read the
+    records the prefiller writes: empty with the handoff off, else a digest of
+    the record's layout (its layers with their bytes per head, which the
+    decoder derives from the prefiller's pipeline partition, and the hidden
+    states it holds) and of `max_model_len`, which decides the requests that
+    carry one."""
     kv_transfer_config = vllm_config.kv_transfer_config
     if kv_transfer_config is None or not kv_transfer_config.hidden_state_handoff:
-        return 0
-    return get_record_producer_pp_size(vllm_config)
+        return ""
+    layout = get_record_layout(vllm_config)
+    return hash_factors(
+        {
+            "layers": kv_cache_config.hidden_state_record_layers,
+            "hidden_size": layout.hidden_size,
+            "window": layout.window,
+            "num_aux": layout.num_aux,
+            "dtype": str(vllm_config.model_config.dtype),
+            "max_model_len": vllm_config.model_config.max_model_len,
+        }
+    )
+
+
+def describe_hidden_state_handoff_mismatch(local: str, remote: str) -> str | None:
+    """Why a remote instance whose `get_hidden_state_handoff_compat` is
+    `remote` cannot exchange KV with this one (`local`), or None if it can."""
+    if local == remote:
+        return None
+    if not local or not remote:
+        return (
+            f"the P/D hidden-state handoff is {'on' if local else 'off'} here but "
+            f"{'on' if remote else 'off'} on the remote; set "
+            '"hidden_state_handoff" in kv_connector_extra_config alike on both.'
+        )
+    return (
+        "the P/D hidden-state record layout differs from the remote's. The "
+        "prefiller and the decoder need the same model, dtype, drafter and "
+        "max_model_len, and the decoder needs the prefiller's pipeline "
+        'partition: "hidden_state_handoff_producer_pp_size" in '
+        "kv_connector_extra_config and the same VLLM_PP_LAYER_PARTITION."
+    )

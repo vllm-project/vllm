@@ -46,7 +46,9 @@ from vllm.v1.core.encoder_cache_manager import (
 )
 from vllm.v1.core.hidden_state_record import (
     get_record_carrier_group,
+    get_record_layout,
     get_record_tail_tokens,
+    get_request_record_tokens,
 )
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
@@ -369,9 +371,14 @@ class Scheduler(SchedulerInterface):
         )
         self.prefix_replay_tokens = replay_windows.pop() if replay_windows else 0
         # P/D hidden-state handoff: the cache group whose blocks carry the
-        # record, in the token slots just past the prompt.
+        # record, in the token slots just past the prompt. A record travels from
+        # the prefiller's forward to the decoder's load.
         self.hidden_state_record_group_id: int | None = None
         self.hidden_state_record_tail_tokens = 0
+        self.hidden_state_records_loaded = False
+        # The drafter covers a sample-only row's last `window` prompt positions
+        # (`RecordLayout`), all but one past the token the row schedules.
+        self.hidden_state_record_draft_slots = 0
         kv_transfer_config = vllm_config.kv_transfer_config
         if kv_transfer_config is not None and kv_transfer_config.hidden_state_handoff:
             self.hidden_state_record_group_id = get_record_carrier_group(
@@ -379,6 +386,10 @@ class Scheduler(SchedulerInterface):
             )
             self.hidden_state_record_tail_tokens = get_record_tail_tokens(
                 vllm_config, kv_cache_config
+            )
+            self.hidden_state_records_loaded = not kv_transfer_config.is_kv_producer
+            self.hidden_state_record_draft_slots = max(
+                get_record_layout(vllm_config).window - 1, 0
             )
         self.num_prefill_lookahead = vllm_config.num_prefill_lookahead_tokens
         # The model runner skips drafting in steps where no scheduled request
@@ -861,8 +872,6 @@ class Scheduler(SchedulerInterface):
         # Whether a request scheduled this step can use the drafts proposed after
         # it. Stays set if that request is preempted later in the step.
         drafts_needed = not self.can_skip_drafts
-        # P/D hidden-state handoff: requests sampling from a transferred record.
-        hidden_state_record_req_ids: set[str] = set()
         # Whether the running batch contains any prefill requests.
         prefill_scheduled = False
         # Whether any scheduled request has a synchronous connector KV load.
@@ -1487,6 +1496,10 @@ class Scheduler(SchedulerInterface):
                     take_async_kv = False
                     continue
 
+                request_draft_slots = draft_slots
+                if request.sample_from_hidden_state_record:
+                    # The drafter covers the record's window of prompt positions.
+                    request_draft_slots += self.hidden_state_record_draft_slots
                 if load_kv_async:
                     # KVTransfer: loading remote KV, do not allocate for new work.
                     assert num_external_computed_tokens > 0
@@ -1499,7 +1512,12 @@ class Scheduler(SchedulerInterface):
                     # compute to a cadence-aligned step.
                     break
                 else:
-                    request_token_budget = min(token_budget, input_budget - draft_slots)
+                    request_token_budget = min(
+                        token_budget, input_budget - request_draft_slots
+                    )
+                    if request_token_budget <= 0:
+                        # No room left for a sample-only step's drafting window.
+                        break
                     if did_prefix_cache_lookup:
                         # Fresh admission: local and/or sync external hit.
                         num_replay_tokens = self._mark_prefix_replay(
@@ -1639,9 +1657,10 @@ class Scheduler(SchedulerInterface):
                     0 if limit_lookahead_tokens else self.num_lookahead_tokens
                 )
                 # P/D hidden-state handoff: the record's slots past the prompt,
-                # which P hands over with the prompt's blocks.
+                # which P's forward writes and D's load from P brings.
                 effective_lookahead_tokens = max(
-                    effective_lookahead_tokens, self._record_tail_tokens(request)
+                    effective_lookahead_tokens,
+                    self._record_tail_tokens(request, load=load_kv_async),
                 )
 
                 # Determine if we need to allocate cross-attention blocks.
@@ -1702,7 +1721,7 @@ class Scheduler(SchedulerInterface):
                     stopped_on_kv = True
                     break
 
-                if load_kv_async and self._record_tail_tokens(request):
+                if load_kv_async and self._record_tail_tokens(request, load=True):
                     # The load writes the hidden-state record into the slots
                     # past the prompt; don't zero their blocks under it.
                     assert self.hidden_state_record_group_id is not None
@@ -1822,7 +1841,7 @@ class Scheduler(SchedulerInterface):
                 )
                 num_scheduled_tokens[request_id] = num_new_tokens
                 token_budget -= num_new_tokens
-                input_budget -= num_new_tokens + draft_slots
+                input_budget -= num_new_tokens + request_draft_slots
                 request.status = RequestStatus.RUNNING
                 request.num_computed_tokens = num_computed_tokens
                 self._set_kv_fetch_stage(request, None)
@@ -1830,10 +1849,6 @@ class Scheduler(SchedulerInterface):
                     request, num_computed_tokens, num_new_tokens
                 )
 
-                if request.sample_from_hidden_state_record:
-                    assert num_new_tokens == 1
-                    hidden_state_record_req_ids.add(request_id)
-                    request.sample_from_hidden_state_record = False
                 if pad_spec_decode:
                     assert num_new_tokens == 1 + self.num_spec_tokens
                     scheduled_spec_decode_tokens[request_id] = [
@@ -2025,7 +2040,6 @@ class Scheduler(SchedulerInterface):
             kv_connector_block_state=kv_connector_block_state,
             num_spec_tokens_to_schedule=num_spec_tokens_to_schedule,
             skip_drafts=not drafts_needed,
-            hidden_state_record_req_ids=hidden_state_record_req_ids or None,
         )
 
         # NOTE(Kuntai): this function is designed for multiple purposes:
@@ -2167,6 +2181,10 @@ class Scheduler(SchedulerInterface):
             # Drop from the in-flight-prefill set once it's no longer prefilling.
             if not request.is_prefill_chunk:
                 self._inflight_prefills.discard(request)
+            if request.hidden_state_record_tokens:
+                self._add_hidden_state_record_step(
+                    request, num_scheduled_token, scheduler_output
+                )
             # Safe before the step runs: a freed entry stays in the worker's
             # cache until a later step evicts it, and the worker runs steps
             # in order.
@@ -3527,6 +3545,15 @@ class Scheduler(SchedulerInterface):
         else:
             if request.resumable:
                 request.streaming_queue = deque()
+            if self.hidden_state_record_tail_tokens:
+                # Before the connector sees the request: it stops P's prefill
+                # short of the prompt only for a request without a record.
+                request.hidden_state_record_tokens = get_request_record_tokens(
+                    request,
+                    self.hidden_state_record_tail_tokens,
+                    self.max_model_len,
+                    is_producer=not self.hidden_state_records_loaded,
+                )
             if self.connector is not None:
                 # Before enqueueing: may_load_async can use what this records.
                 self.connector.on_new_request(request)
@@ -4198,7 +4225,7 @@ class Scheduler(SchedulerInterface):
             # The record came in the carrier group's blocks past the prompt.
             request.sample_from_hidden_state_record = (
                 not load_failed
-                and self.hidden_state_record_group_id is not None
+                and self._record_tail_tokens(request, load=True) > 0
                 and self.hidden_state_record_group_id
                 in self.connector.get_loaded_kv_cache_group_ids(request)
             )
@@ -4217,15 +4244,35 @@ class Scheduler(SchedulerInterface):
             return grammar is not None and not isinstance(grammar, Exception)
         return request.status != RequestStatus.WAITING_FOR_STREAMING_REQ
 
-    def _record_tail_tokens(self, request: Request) -> int:
-        """P/D hidden-state handoff: the token slots past the prompt that a P/D
-        request reserves for the record (P writes it, D loads it there)."""
-        params = request.kv_transfer_params
-        if not self.hidden_state_record_tail_tokens or not params:
+    def _record_tail_tokens(self, request: Request, load: bool = False) -> int:
+        """P/D hidden-state handoff: the token slots past the prompt that an
+        allocation, a KV load or P's hand-over covers for the request's
+        record. P's forward writes it and D's load from P brings it, so P's own
+        loads (bidirectional transfers) and D's later steps cover none."""
+        if load != self.hidden_state_records_loaded:
             return 0
-        if params.get("do_remote_decode") or params.get("do_remote_prefill"):
-            return self.hidden_state_record_tail_tokens
-        return 0
+        return request.hidden_state_record_tokens
+
+    def _add_hidden_state_record_step(
+        self, request: Request, num_tokens: int, scheduler_output: SchedulerOutput
+    ) -> None:
+        """P/D hidden-state handoff: hand the worker the request if this step's
+        forward completes its prompt on P, which then writes its record, or if
+        D samples from its record in this step."""
+        if self.hidden_state_records_loaded:
+            if not request.sample_from_hidden_state_record:
+                return
+            assert num_tokens == 1
+            request.sample_from_hidden_state_record = False
+        elif not (
+            request.num_computed_tokens - num_tokens
+            < request.num_prompt_tokens
+            <= request.num_computed_tokens
+        ):
+            return
+        if scheduler_output.hidden_state_record_req_ids is None:
+            scheduler_output.hidden_state_record_req_ids = set()
+        scheduler_output.hidden_state_record_req_ids.add(request.request_id)
 
     def _handle_blocked_waiting_request(self, request: Request) -> bool:
         """Returns True if scheduling of this request should proceed, False if

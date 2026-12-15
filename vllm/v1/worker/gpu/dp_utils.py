@@ -44,6 +44,10 @@ class DPSyncState:
     # Whether every rank's scheduler found that none of its requests can use this
     # step's drafts, so all ranks skip drafting together.
     skip_drafts: bool = False
+    # Whether some rank drafts from a batch other than this one (rows sampled
+    # from P/D hidden-state records, which ran no forward), so every rank's
+    # drafter agrees its own batch instead of reusing this agreement.
+    drafter_batch_differs: bool = False
 
 
 def sync_cudagraph_and_dp_padding(
@@ -60,13 +64,14 @@ def sync_cudagraph_and_dp_padding(
     allow_ubatching: bool = False,
     uniform_decode: bool = False,
     allow_skip_drafts: bool = False,
+    drafter_batch_differs: bool = False,
 ) -> tuple[BatchExecutionDescriptor, DPSyncState | None]:
     """Coordinates the batch descriptor and DP padding across all ranks.
 
     Returns (synced_batch_desc, sync). `sync` is None when no rank has work.
     """
     assert dp_size > 1, "DP size must be greater than 1"
-    tensor = torch.zeros(7, dp_size, dtype=torch.int32, device="cpu")
+    tensor = torch.zeros(8, dp_size, dtype=torch.int32, device="cpu")
     tensor[0][dp_rank] = num_tokens
     tensor[1][dp_rank] = desired_batch_desc.cg_mode.value
     tensor[2][dp_rank] = uniform_token_count or 0  # (0 means None)
@@ -74,6 +79,7 @@ def sync_cudagraph_and_dp_padding(
     tensor[4][dp_rank] = int(allow_ubatching)
     tensor[5][dp_rank] = num_reqs
     tensor[6][dp_rank] = int(allow_skip_drafts)
+    tensor[7][dp_rank] = int(drafter_batch_differs)
     if should_skip_dp_coordination():
         tensor[:] = tensor[:, dp_rank, None].clone()
     else:
@@ -104,7 +110,9 @@ def sync_cudagraph_and_dp_padding(
     allow_ubatching_across_dp = tensor[4]
     num_reqs_across_dp = tensor[5]
     allow_skip_drafts_across_dp = tensor[6]
+    drafter_batch_differs_across_dp = tensor[7]
     skip_drafts = bool(torch.all(allow_skip_drafts_across_dp == 1))
+    drafter_batch_differs = bool(torch.any(drafter_batch_differs_across_dp == 1))
 
     # If ranks disagree on the uniform token count, or its 0 (means None) set to None
     synced_uniform_token_count: int | None = int(uniform_token_counts_across_dp[0])
@@ -181,6 +189,7 @@ def sync_cudagraph_and_dp_padding(
                 eager=ubatch_desc.cg_mode == CUDAGraphMode.NONE,
                 num_reqs=synced_num_reqs,
                 skip_drafts=skip_drafts,
+                drafter_batch_differs=drafter_batch_differs,
             )
 
     synced_cg_mode = CUDAGraphMode(int(cg_mode_across_dp.min()))
@@ -208,6 +217,7 @@ def sync_cudagraph_and_dp_padding(
                 eager=False,
                 num_reqs=synced_num_reqs,
                 skip_drafts=skip_drafts,
+                drafter_batch_differs=drafter_batch_differs,
             )
 
     # An eager vote or a missing shared graph leaves each rank's batch unpadded.
@@ -225,6 +235,7 @@ def sync_cudagraph_and_dp_padding(
             eager=True,
             num_reqs=synced_num_reqs,
             skip_drafts=skip_drafts,
+            drafter_batch_differs=drafter_batch_differs,
         ),
     )
 
@@ -243,6 +254,7 @@ def dispatch_cg_and_sync_dp(
     allow_ubatching: bool = False,
     uniform_decode: bool = False,
     allow_skip_drafts: bool = False,
+    drafter_batch_differs: bool = False,
     dp_sync_state: DPSyncState | None = None,
 ) -> tuple[BatchExecutionDescriptor, DPSyncState | None]:
     """Pick a cudagraph descriptor for this batch, agreeing it across DP ranks.
@@ -279,6 +291,9 @@ def dispatch_cg_and_sync_dp(
         allow_skip_drafts: Whether this rank allows skipping drafts, because
             none of its requests can use this step's drafts. Agreed across ranks
             (all must allow it) into `DPSyncState.skip_drafts`.
+        drafter_batch_differs: Whether this rank's drafter runs a batch other
+            than this one. Agreed across ranks (any one suffices) into
+            `DPSyncState.drafter_batch_differs`.
         dp_sync_state: Agreement from a prior dispatch over this same batch, to reuse.
             Must come from a batch with this same padded `num_tokens` and the
             same `uniform_token_count`; `num_reqs` may differ, as neither
@@ -366,4 +381,32 @@ def dispatch_cg_and_sync_dp(
         allow_ubatching=allow_ubatching,
         uniform_decode=uniform_decode,
         allow_skip_drafts=allow_skip_drafts,
+        drafter_batch_differs=drafter_batch_differs,
     )
+
+
+def drafter_dp_sync(
+    dp_sync_state: DPSyncState | None,
+    num_reqs: int,
+    num_tokens: int,
+    dp_size: int,
+    dp_rank: int,
+    parallel_config: ParallelConfig | None = None,
+) -> DPSyncState | None:
+    """The agreement a drafter reuses for its batch of `num_reqs` requests and
+    `num_tokens` (padded) tokens: the forward's `dp_sync_state`, unless some
+    rank drafts from a batch other than its forward's
+    (`DPSyncState.drafter_batch_differs`). Then every rank agrees its draft
+    batch anew, eagerly, so each keeps the shape its batch was laid out for."""
+    if dp_sync_state is None or not dp_sync_state.drafter_batch_differs:
+        return dp_sync_state
+    return dispatch_cg_and_sync_dp(
+        None,
+        num_reqs,
+        num_tokens,
+        None,
+        dp_size,
+        dp_rank,
+        need_eager=True,
+        parallel_config=parallel_config,
+    )[1]
