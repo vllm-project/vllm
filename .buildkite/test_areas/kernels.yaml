@@ -868,8 +868,12 @@ steps:
       - vllm/model_executor/layers/fused_moe/
       - vllm/model_executor/layers/quantization/
       - vllm/model_executor/kernels/linear/
+      - vllm/model_executor/layers/fused_moe/oracle/fp8.py
+      - vllm/model_executor/layers/fused_moe/oracle/mxfp4.py
+      - vllm/model_executor/layers/fused_moe/oracle/base.py
       - vllm/v1/attention/ops/rocm_aiter_mla_sparse.py
       - tests/kernels/moe/test_rocm_aiter_moe.py
+      - tests/kernels/moe/test_moe_kernel_oracle.py
       - tests/kernels/moe/test_block_fp8.py
       - tests/kernels/quant_utils.py
       - tests/kernels/quantization/test_rocm_aiter_grouped_quant.py
@@ -880,6 +884,7 @@ steps:
       - tests/kernels/quantization/test_rocm_compressed_tensors_w4a16.py
       commands:
       - pytest -v -s tests/kernels/moe/test_rocm_aiter_moe.py
+      - pytest -v -s tests/kernels/moe/test_moe_kernel_oracle.py
       - pytest -v -s tests/kernels/quantization/test_block_fp8.py
       - pytest -v -s tests/kernels/quantization/test_rocm_aiter_grouped_quant.py
       - pytest -v -s tests/kernels/attention/test_rocm_triton_attn_dsv4.py -k mqa_logits
