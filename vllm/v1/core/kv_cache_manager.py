@@ -642,6 +642,7 @@ class KVCacheManager:
             num_local_computed_tokens + num_external_computed_tokens,
             self.max_model_len,
         )
+        local_hit_blocks = new_computed_block_list
         if num_external_computed_tokens > 0:
             # Give the hit's external part the null blocks a local hit has
             # there, so the load backs, and later caches, only blocks it writes.
@@ -747,7 +748,7 @@ class KVCacheManager:
         # Blocks taken by the hook could evict this request's untouched hits.
         if deficit > 0 and (
             self.reclaim_blocks is None
-            or any(not b.is_null for blocks in new_computed_block_list for b in blocks)
+            or any(local_hit_blocks)
             or not self.reclaim_blocks(
                 request.request_id,
                 deficit,
