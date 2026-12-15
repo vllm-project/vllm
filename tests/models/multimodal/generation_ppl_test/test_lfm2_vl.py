@@ -13,7 +13,7 @@ MODELS = [
     GenerateModelInfo(
         "LiquidAI/LFM2-VL-450M",
         ignore_token_ids=list(range(397, 500)),
-        hf_ppl=13.751879692077637,
+        hf_ppl=11.395757675170898,
     ),
 ]
 
