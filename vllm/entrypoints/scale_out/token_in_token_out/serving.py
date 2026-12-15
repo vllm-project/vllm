@@ -246,12 +246,7 @@ class ServingTokens(GenerateBaseServing):
         # ``SamplingParams.max_tokens`` falls back to its dataclass default
         # of 16 and silently truncates every generation.
         self.default_sampling_params = self.model_config.get_diff_sampling_param()
-        mc = self.model_config
-        self.override_max_tokens = (
-            self.default_sampling_params.get("max_tokens")
-            if mc.generation_config not in ("auto", "vllm")
-            else getattr(mc, "override_generation_config", {}).get("max_new_tokens")
-        )
+        self.override_max_tokens = self.model_config.get_override_max_tokens()
 
     def _load_external_mm_item(
         self,

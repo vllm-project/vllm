@@ -158,6 +158,7 @@ async def test_scale_out_reuses_token_counting_effort_probe(
     renderer = MagicMock()
     renderer.model_config.is_encoder_decoder = False
     renderer.model_config.get_diff_sampling_param.return_value = {}
+    renderer.model_config.get_override_max_tokens.return_value = None
     renderer.chat_template_config.chat_template = None
 
     async def render_chat(request, raw_request=None, **kwargs):

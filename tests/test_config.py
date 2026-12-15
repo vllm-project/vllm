@@ -4452,6 +4452,51 @@ def test_generation_config_loading():
     assert model_config.get_diff_sampling_param() == override_generation_config
 
 
+def test_default_max_tokens_is_a_default_not_a_cap(tmp_path):
+    model_id = "Qwen/Qwen2.5-1.5B-Instruct"
+
+    # Alone, it sets the default and no cap.
+    model_config = ModelConfig(
+        model_id, generation_config="vllm", default_max_tokens=4096
+    )
+    assert model_config.get_diff_sampling_param() == {"max_tokens": 4096}
+    assert model_config.get_override_max_tokens() is None
+
+    # With `max_new_tokens` in --override-generation-config, that stays the
+    # cap and default_max_tokens is the default below it.
+    model_config = ModelConfig(
+        model_id,
+        generation_config="vllm",
+        override_generation_config={"max_new_tokens": 8192},
+        default_max_tokens=4096,
+    )
+    assert model_config.get_diff_sampling_param() == {"max_tokens": 4096}
+    assert model_config.get_override_max_tokens() == 8192
+
+    # A generation config folder's `max_new_tokens` is a cap; default_max_tokens
+    # must not replace it.
+    (tmp_path / "generation_config.json").write_text(
+        json.dumps({"max_new_tokens": 8192})
+    )
+    model_config = ModelConfig(
+        model_id, generation_config=str(tmp_path), default_max_tokens=1024
+    )
+    assert model_config.get_diff_sampling_param()["max_tokens"] == 1024
+    assert model_config.get_override_max_tokens() == 8192
+
+    # Without it, nothing changes.
+    model_config = ModelConfig(model_id, generation_config=str(tmp_path))
+    assert model_config.get_diff_sampling_param()["max_tokens"] == 8192
+    assert model_config.get_override_max_tokens() == 8192
+
+
+def test_default_max_tokens_must_be_positive():
+    with pytest.raises(ValidationError):
+        ModelConfig(
+            "Qwen/Qwen2.5-1.5B-Instruct", generation_config="vllm", default_max_tokens=0
+        )
+
+
 @pytest.mark.parametrize(
     "pt_load_map_location",
     [

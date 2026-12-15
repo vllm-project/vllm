@@ -98,6 +98,11 @@ class MockModelConfig:
     def get_diff_sampling_param(self):
         return self.diff_sampling_param or {}
 
+    def get_override_max_tokens(self):
+        if self.generation_config in ("auto", "vllm"):
+            return self.override_generation_config.get("max_new_tokens")
+        return self.get_diff_sampling_param().get("max_tokens")
+
 
 @dataclass(frozen=True, slots=True)
 class CapturedRenderInputs:

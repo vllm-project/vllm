@@ -981,6 +981,7 @@ class TestInitializeToolSessions:
         model_config.max_model_len = 100
         model_config.hf_config.model_type = "test"
         model_config.get_diff_sampling_param.return_value = {}
+        model_config.get_override_max_tokens.return_value = None
         engine_client.model_config = model_config
 
         engine_client.input_processor = MagicMock()
@@ -1360,6 +1361,7 @@ class TestValidateGeneratorInput:
         model_config.max_model_len = 100
         model_config.hf_config.model_type = "test"
         model_config.get_diff_sampling_param.return_value = {}
+        model_config.get_override_max_tokens.return_value = None
         engine_client.model_config = model_config
 
         engine_client.input_processor = MagicMock()
@@ -1419,6 +1421,7 @@ def _make_qwen3_serving() -> tuple[OpenAIServingResponses, _Qwen3FakeTokenizer]:
     model_config.hf_config.model_type = "test"
     model_config.hf_text_config = MagicMock()
     model_config.get_diff_sampling_param.return_value = {}
+    model_config.get_override_max_tokens.return_value = None
     engine_client.model_config = model_config
     engine_client.input_processor = MagicMock()
     engine_client.renderer = _mock_responses_renderer()
@@ -1809,6 +1812,7 @@ def _make_serving_instance(
     model_config.hf_config.model_type = "test"
     model_config.hf_text_config = MagicMock()
     model_config.get_diff_sampling_param.return_value = {}
+    model_config.get_override_max_tokens.return_value = None
     engine_client.model_config = model_config
     engine_client.input_processor = MagicMock()
     engine_client.renderer = _mock_responses_renderer()
