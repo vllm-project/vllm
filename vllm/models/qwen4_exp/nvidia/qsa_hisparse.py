@@ -159,6 +159,7 @@ class Qwen4ExpQSAHiSparseMetadata(Qwen4ExpQSAMetadata):
     req_id_per_token: torch.Tensor
     query_start_loc: torch.Tensor
     prefill: Qwen4ExpQSAHiSparsePrefillMetadata | None
+    topk_start: int = 0
 
 
 class Qwen4ExpQSAHiSparseMetadataBuilder(Qwen4ExpQSAMetadataBuilder):

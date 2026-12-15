@@ -455,9 +455,13 @@ class EngineCore:
         if cache_manager is None:
             return
         block_sizes = {
-            manager.block_size
-            for manager in cache_manager.coordinator.single_type_managers
-            if isinstance(manager, FullAttentionManager)
+            block_size
+            for group, block_size in zip(
+                cache_manager.kv_cache_config.kv_cache_groups,
+                cache_manager.group_block_sizes,
+                strict=True,
+            )
+            if issubclass(group.manager_cls, FullAttentionManager)
         }
         cache_config.effective_attention_block_size = (
             block_sizes.pop() if len(block_sizes) == 1 else None
@@ -535,20 +539,23 @@ class EngineCore:
             return []
 
         kv_cache_manager = cast(Any, self.scheduler).kv_cache_manager
-        managers = kv_cache_manager.coordinator.single_type_managers
         return [
             KVCacheGroupMetadata(
                 group_idx=group_idx,
                 kind=get_kv_cache_kind(
                     group.manager_config, group.kv_cache_specs.values()
                 ).value,
-                block_size=manager.block_size,
+                block_size=block_size,
                 sliding_window=getattr(
                     group.manager_config.params, "sliding_window", None
                 ),
             )
-            for group_idx, (group, manager) in enumerate(
-                zip(kv_cache_config.kv_cache_groups, managers, strict=True)
+            for group_idx, (group, block_size) in enumerate(
+                zip(
+                    kv_cache_config.kv_cache_groups,
+                    kv_cache_manager.group_block_sizes,
+                    strict=True,
+                )
             )
         ]
 
