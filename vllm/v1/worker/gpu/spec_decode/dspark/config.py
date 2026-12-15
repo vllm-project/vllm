@@ -19,8 +19,6 @@ if TYPE_CHECKING:
 
 def dspark_draft_supports_eplb(draft_model_config: "ModelConfig") -> bool:
     """Return whether a DSpark draft should register with EPLB here."""
-    if current_platform.is_rocm():
-        return False
     return getattr(draft_model_config.hf_config, "model_type", None) in (
         "deepseek_v4",
         "deepseek_v41",
