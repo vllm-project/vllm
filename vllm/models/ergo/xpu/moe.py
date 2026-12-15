@@ -264,11 +264,17 @@ class ErgoMoE(nn.Module):
                 f"{type(experts).__name__} from {type(quant_method).__name__}."
             )
         assert isinstance(experts, (TritonExperts, XPUExperts))
-        # Pre-processed weights bind `fused_moe_impl` at the first forward.
-        # FIXME: drop the quantized-activation conditions once vllm-xpu-kernels
-        # ships https://github.com/vllm-project/vllm-xpu-kernels/pull/775
-        # (https://github.com/vllm-project/vllm-xpu-kernels/issues/774) and
-        # requirements/xpu.txt pins that release.
+        # Fail closed where the experts would quantize the activations or
+        # take the vllm-xpu-kernels reference path: Ergo's experts run bf16
+        # activations (GEMM1 input rounded to MXFP8 values), and the reference
+        # path does not call the hook. With `moe_backend="auto"` MX experts
+        # reach `XPUExperts` only where it runs them unquantized
+        # (`ergo_experts_quant_config`), so this rejects other `moe_backend`
+        # values there and the vllm-xpu-kernels environment switches.
+        # `XpuFusedMoe` has no public property for its activation path:
+        # `_use_ref`, `recipe` and `_uses_xe2` (its bf16-activation MX
+        # kernels) are read directly. Pre-processed weights bind
+        # `fused_moe_impl` at the first forward.
         impl = experts.fused_moe_impl if isinstance(experts, XPUExperts) else None
         if (
             experts.quant_dtype is not None and not experts.expects_unquantized_inputs
@@ -281,11 +287,12 @@ class ErgoMoE(nn.Module):
             )
         ):
             raise NotImplementedError(
-                "Ergo's per-route norm runs as a vllm-xpu-kernels MoE hook, "
-                "which needs the kernel path with unquantized activations; on "
-                f"this GPU and environment {type(experts).__name__} takes the "
-                "reference path or quantizes the activations; see "
-                "https://github.com/vllm-project/vllm-xpu-kernels/issues/774."
+                "Ergo's experts run unquantized (bf16) activations with a "
+                "per-route norm hook; on this GPU and environment "
+                f"{type(experts).__name__} takes the reference path or "
+                "quantizes the activations. Use moe_backend='auto' or "
+                "'triton', which run the MXFP4/MXFP8 experts on "
+                "ErgoXpuMxExperts."
             )
         experts.post_gemm2_hook = self._finalize_routes
 

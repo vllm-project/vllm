@@ -76,10 +76,11 @@ _QUANT = {"mxfp4": mxfp4_weights, "mxfp8": mxfp8_weights}
 
 
 @contextmanager
-def _ergo_moe(tmp_path, moe_backend, quant, num_experts, inter, gen):
+def _ergo_moe(tmp_path, moe_backend, quant, num_experts, inter, gen, spread=False):
     """An `ErgoMoE` on one rank, loaded through `load_weights` with
-    checkpoint-layout tensors and post-processed by its quant method; yields
-    the config, the block, its reference weights and its config dict.
+    checkpoint-layout tensors (MX scales as `mxfp4_weights(spread=spread)`)
+    and post-processed by its quant method; yields the config, the block, its
+    reference weights and its config dict.
     `ErgoMoE.process_weights_after_loading` (the hook setup) is left to the
     caller."""
     from vllm.distributed import (
@@ -113,9 +114,11 @@ def _ergo_moe(tmp_path, moe_backend, quant, num_experts, inter, gen):
     w = _weights(num_experts, inter, gen)
     experts = [("up_proj", w["up_proj"]), ("down_proj", w["down_proj"])]
     if quant:
-        up, up_scale, w["up_proj"] = _QUANT[quant](num_experts, inter, HIDDEN, -8, gen)
+        up, up_scale, w["up_proj"] = _QUANT[quant](
+            num_experts, inter, HIDDEN, -8, gen, spread
+        )
         down, down_scale, w["down_proj"] = _QUANT[quant](
-            num_experts, HIDDEN, inter, -6, gen
+            num_experts, HIDDEN, inter, -6, gen, spread
         )
         experts = [
             ("up_proj", up),
@@ -183,15 +186,11 @@ def _ergo_moe(tmp_path, moe_backend, quant, num_experts, inter, gen):
 def test_moe_block_matches_torch(
     tmp_path, moe_backend, quant, num_experts, inter, tokens
 ):
-    from vllm.forward_context import set_forward_context
     from vllm.model_executor.layers.fused_moe.experts.triton_moe import TritonExperts
     from vllm.model_executor.layers.fused_moe.experts.xpu_moe import (
         XPUExperts,
         XPUExpertsMxFp4,
         XPUExpertsMxFp8,
-    )
-    from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
-        mxfp8_e4m3_quant_dequant,
     )
     from vllm.models.ergo.xpu.mx import ErgoXpuMxExperts, uses_triton_mx_experts
 
@@ -214,28 +213,59 @@ def test_moe_block_matches_torch(
             expected = ErgoXpuMxExperts
         assert isinstance(kernel.fused_experts, expected)
         assert kernel.fused_experts.post_gemm2_hook is not None
-        ids = _route(tokens, num_experts, gen)
-        x = _inputs(w["gate_kernel"], ids, gen)
-        with set_forward_context(None, config), torch.inference_mode():
-            routed, shared = block(x.to(DEVICE))
-        # The shared expert and the router see `x`; MX experts see its MXFP8
-        # values.
-        x8 = mxfp8_e4m3_quant_dequant(x.to(DEVICE)).cpu() if quant else x
-        f = "layers.1.feed_forward."
-        ref_routed, ref_shared, ref_ids = ref_moe(
-            x.float(), {f + k: v for k, v in w.items()}, f, cfg, expert_x=x8.float()
-        )
-        assert (ref_ids.sort(-1).values == ids.sort(-1).values).all()
-        for name, out, ref in (
-            ("routed", routed, ref_routed),
-            ("shared", shared, ref_shared),
-        ):
-            err = (out.float().cpu() - ref).norm() / ref.norm()
-            # bf16 roundings (activations, routes, output) in fp32
-            # accumulation: a few 2^-9 relative.
-            assert err < 1e-2, f"{name} rel-L2 {err:.2e}"
+        x = _check_block(config, block, w, cfg, quant, tokens, num_experts, gen)
         if isinstance(kernel.fused_experts, XPUExperts):
             _check_hook_rows(block, kernel.fused_experts, x.to(DEVICE), config)
+
+
+def _check_block(config, block, w, cfg, quant, tokens, num_experts, gen):
+    """Runs `block` on `tokens` routed tokens and checks its routed and shared
+    outputs against `ref_moe`; returns the input."""
+    from vllm.forward_context import set_forward_context
+    from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
+        mxfp8_e4m3_quant_dequant,
+    )
+
+    ids = _route(tokens, num_experts, gen)
+    x = _inputs(w["gate_kernel"], ids, gen)
+    with set_forward_context(None, config), torch.inference_mode():
+        routed, shared = block(x.to(DEVICE))
+    # The shared expert and the router see `x`; MX experts see its MXFP8
+    # values.
+    x8 = mxfp8_e4m3_quant_dequant(x.to(DEVICE)).cpu() if quant else x
+    f = "layers.1.feed_forward."
+    ref_routed, ref_shared, ref_ids = ref_moe(
+        x.float(), {f + k: v for k, v in w.items()}, f, cfg, expert_x=x8.float()
+    )
+    assert (ref_ids.sort(-1).values == ids.sort(-1).values).all()
+    for name, out, ref in (
+        ("routed", routed, ref_routed),
+        ("shared", shared, ref_shared),
+    ):
+        err = (out.float().cpu() - ref).norm() / ref.norm()
+        # bf16 roundings (activations, routes, output) in fp32
+        # accumulation: a few 2^-9 relative.
+        assert err < 1e-2, f"{name} rel-L2 {err:.2e}"
+    return x
+
+
+@pytest.mark.parametrize("moe_backend", ["auto", "triton"])
+@pytest.mark.parametrize("quant", ["mxfp4", "mxfp8"])
+def test_moe_block_mx_scales_per_group_and_expert(tmp_path, moe_backend, quant):
+    """MX block scales that differ between the K groups of a row and between
+    experts (`2^-3` to `2^3`). The per-route RMSNorm cancels any scale error
+    that is uniform over an expert's rows (the kernel test `test_mx_moe_w16`
+    covers those); a scale read from the wrong group, row or expert, or decoded
+    wrongly for some codes, changes the normalized routes and fails here."""
+    gen = torch.Generator().manual_seed(7)
+    with _ergo_moe(tmp_path, moe_backend, quant, 64, 1024, gen, spread=True) as (
+        config,
+        block,
+        w,
+        cfg,
+    ):
+        block.process_weights_after_loading()
+        _check_block(config, block, w, cfg, quant, 200, 64, gen)
 
 
 @pytest.mark.parametrize("quant", ["mxfp4", "mxfp8"])

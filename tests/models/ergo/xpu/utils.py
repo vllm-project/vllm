@@ -279,27 +279,42 @@ def _relu2(x: torch.Tensor) -> torch.Tensor:
 E2M1 = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6, -0.0, -0.5, -1, -1.5, -2, -3, -4, -6])
 
 
-def mxfp4_weights(num_experts, rows, cols, exponent, gen):
+def _e8m0_codes(num_experts, rows, cols, exponent, gen, spread):
+    """`[E, rows, cols / 32]` e8m0 codes of `2^exponent` times random powers
+    of two in `[2^-1, 2]`, or, with `spread`, `2^(g % 5 - 2 + e % 3 - 1)` for
+    K group `g` of expert `e`: a fixed pattern up to `2^±3` that differs
+    between the K groups of one row and between experts."""
+    shape = (num_experts, rows, cols // 32)
+    if spread:
+        e = torch.arange(num_experts)[:, None, None]
+        g = torch.arange(cols // 32)[None, None, :]
+        offsets = (g % 5 - 2 + e % 3 - 1).expand(shape)
+    else:
+        offsets = torch.randint(-1, 2, shape, generator=gen)
+    return (offsets + 127 + exponent).to(torch.uint8)
+
+
+def mxfp4_weights(num_experts, rows, cols, exponent, gen, spread=False):
     """Random `[E, rows, cols / 2]` packed e2m1 codes and `[E, rows, cols / 32]`
-    e8m0 block scales around `2^exponent` (checkpoint layout `[E, out, in]`),
-    and their fp32 values transposed to the reference's `[E, in, out]`."""
+    e8m0 block scales around `2^exponent` (`_e8m0_codes`; checkpoint layout
+    `[E, out, in]`), and their fp32 values transposed to the reference's
+    `[E, in, out]`."""
     codes = torch.randint(0, 16, (num_experts, rows, cols), generator=gen)
-    scales = torch.randint(-1, 2, (num_experts, rows, cols // 32), generator=gen)
-    scales = (scales + 127 + exponent).to(torch.uint8)
+    scales = _e8m0_codes(num_experts, rows, cols, exponent, gen, spread)
     values = E2M1[codes] * torch.exp2(scales.float() - 127).repeat_interleave(32, -1)
     packed = (codes[..., 0::2] | codes[..., 1::2] << 4).to(torch.uint8)
     return packed, scales, values.transpose(1, 2)
 
 
-def mxfp8_weights(num_experts, rows, cols, exponent, gen):
+def mxfp8_weights(num_experts, rows, cols, exponent, gen, spread=False):
     """Random `[E, rows, cols]` e4m3 values and `[E, rows, cols / 32]` e8m0
-    block scales around `2^exponent` (checkpoint layout `[E, out, in]`), and
-    their fp32 values transposed to the reference's `[E, in, out]`."""
+    block scales around `2^exponent` (`_e8m0_codes`; checkpoint layout
+    `[E, out, in]`), and their fp32 values transposed to the reference's
+    `[E, in, out]`."""
     codes = (2 * torch.randn(num_experts, rows, cols, generator=gen)).to(
         torch.float8_e4m3fn
     )
-    scales = torch.randint(-1, 2, (num_experts, rows, cols // 32), generator=gen)
-    scales = (scales + 127 + exponent).to(torch.uint8)
+    scales = _e8m0_codes(num_experts, rows, cols, exponent, gen, spread)
     values = codes.float() * torch.exp2(scales.float() - 127).repeat_interleave(32, -1)
     return codes, scales, values.transpose(1, 2)
 

@@ -230,3 +230,44 @@ def test_mx_moe_w16(quant, split_dots, use_td, k):
     torch.testing.assert_close(
         out.float().cpu()[is_local], ref[is_local], rtol=2**-8, atol=1e-5
     )
+
+
+def test_mx_moe_tuned_launch_files(monkeypatch):
+    """Every shipped tuned launch file is found under the name
+    `mx_moe_launch` looks up, and a batch takes the entry of the largest key
+    not above its token count where the path and row block agree."""
+    from pathlib import Path
+
+    from vllm.models.ergo.xpu import mx_moe
+
+    files = sorted(mx_moe.TUNED_LAUNCH_DIR.glob("*.json"))
+    assert files
+    for path in files:
+        fields = dict(f.split("=", 1) for f in path.stem.split(","))
+        monkeypatch.setattr(
+            mx_moe, "get_device_name_as_file_name", lambda d=fields: d["device_name"]
+        )
+        experts, width = int(fields["E"]), int(fields["N"])
+        packed = fields["dtype"] == "mxfp4"
+        assert mx_moe.tuned_launch_file(experts, width, fields["dtype"]) == path
+        launches = mx_moe._read_tuned_launches(Path(path))
+        assert launches
+        for start, entry in launches.items():
+            config, split, up, down = mx_moe.mx_moe_launch(
+                start, 8, experts, experts, HIDDEN, width, packed
+            )
+            for got, name in ((up, "fc1"), (down, "fc2")):
+                want = entry[name]
+                assert (want["SPLIT_DOTS"], want["BLOCK_SIZE_M"]) == (
+                    split,
+                    config["BLOCK_SIZE_M"],
+                ), (path.name, start, name)
+                assert got == {
+                    "tile": (
+                        want["BLOCK_SIZE_N"],
+                        want["BLOCK_SIZE_K"],
+                        want["num_warps"],
+                        want["num_stages"],
+                    ),
+                    "td": want["USE_TD"],
+                }

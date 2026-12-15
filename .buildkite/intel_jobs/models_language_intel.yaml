@@ -100,6 +100,7 @@ steps:
   - vllm/model_executor/layers/quantization/modelopt.py
   - vllm/model_executor/layers/quantization/mxfp4.py
   - vllm/model_executor/layers/quantization/utils/mxfp8_utils.py
+  - vllm/model_executor/layers/quantization/utils/nvfp4_emulation_utils.py
   - vllm/model_executor/layers/quantization/utils/quant_utils.py
   - vllm/model_executor/model_loader/weight_utils.py
   - vllm/model_executor/utils.py
@@ -112,6 +113,7 @@ steps:
   - vllm/distributed/eplb/
   - vllm/tokenizers/ergo.py
   - vllm/triton_utils/
+  - vllm/utils/platform_utils.py
   - vllm/utils/torch_utils.py
   - vllm/platforms/xpu.py
   - vllm/v1/worker/xpu_model_runner.py

@@ -281,6 +281,9 @@ def uses_triton_mx_experts(moe_backend: str) -> bool:
     """Whether Ergo's MX experts run on `ErgoXpuMxExperts`: with
     `moe_backend="triton"`, or `"auto"` where `XPUExperts` quantizes the
     activations."""
+    # FIXME: drop the "auto" case (back to XPUExperts) once vllm-xpu-kernels
+    # has a bf16-activation MXFP4/MXFP8 MoE path on every GPU:
+    # https://github.com/vllm-project/vllm-xpu-kernels/issues/778
     return moe_backend == "triton" or (
         moe_backend == "auto" and not XPUExperts._uses_unquantized_inputs()
     )
