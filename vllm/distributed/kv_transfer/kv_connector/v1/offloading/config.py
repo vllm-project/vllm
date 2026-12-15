@@ -353,7 +353,6 @@ def build_offloading_config(
             is_parallelism_agnostic=is_parallelism_agnostic,
         ),
         replicated_layout=replicated_layout,
-        canonical_layout=canonical_layout,
         kv_cache_layout=vllm_config.cache_config.kv_cache_layout,
         canonical_slot_sizes=canonical_slot_sizes,
         default_num_blocks=default_num_blocks,

@@ -137,13 +137,17 @@ class OffloadingConfig:
     # in backends that support it. Aggregate layout decision; per-layer
     # replication metadata is planned for CanonicalKVCacheRef (#48408).
     replicated_layout: bool = False
-    # True when the canonical per-layer host byte layout was requested via
-    # kv_connector_extra_config; certified per-layer at worker registration.
-    canonical_layout: bool = False
     # Resolved KVCacheLayout name of the worker KV cache.
     kv_cache_layout: str | None = None
     # Canonical bytes per block of each slot of a CPU chunk row, in row order,
-    # for the whole model's layers; set with canonical_layout.
+    # for the whole model's layers; set when the canonical layout was
+    # requested via kv_connector_extra_config.
     canonical_slot_sizes: tuple[int, ...] = ()
     # Capacity in offloaded blocks to use when cpu_bytes_to_use is unset.
     default_num_blocks: int | None = None
+
+    @property
+    def canonical_layout(self) -> bool:
+        """Whether CPU rows hold canonical pages, certified per layer at
+        worker registration."""
+        return bool(self.canonical_slot_sizes)
