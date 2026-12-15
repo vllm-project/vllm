@@ -665,6 +665,57 @@ def test_replayssm_first_token_prefill_stays_prefill():
     assert meta.write_pos_d is None
 
 
+def test_replayssm_request_slots_commit_one_token_prefill_tail():
+    builder = _create_gdn_builder(3)
+    builder.vllm_config.cache_config.enable_prefix_caching = False
+    batch = BatchSpec(seq_lens=[65], query_lens=[1])
+    common = _common_attn_metadata(builder, batch).replace(
+        is_prefilling=torch.tensor([True])
+    )
+    meta = builder.build(
+        0,
+        common,
+        num_decode_draft_tokens_cpu=torch.tensor([-1]),
+        replay_request_indices=torch.tensor([0]),
+    )
+    assert meta.num_decodes == 0 and meta.num_prefills == 1
+    assert meta.has_initial_state.tolist() == [True]
+
+
+@pytest.mark.parametrize("num_spec", [0, 3])
+def test_replayssm_request_slots_follow_decode_rows_across_groups(num_spec):
+    builder = _create_gdn_builder(num_spec)
+    builder.vllm_config.cache_config.enable_prefix_caching = False
+    batch = BatchSpec(
+        seq_lens=[28, 16, 19, 22],
+        query_lens=[4, 8, 1, 2] if num_spec else [1, 1, 8, 2],
+    )
+    pages = torch.tensor([[11], [23], [17], [9]], dtype=torch.int32)
+    common = _common_attn_metadata(builder, batch).replace(block_table_tensor=pages)
+    mapping = torch.tensor([3, 1, 0, 2])
+    meta = builder.build(
+        0,
+        common,
+        num_accepted_tokens=torch.tensor([1, 1, 2, 3]),
+        num_decode_draft_tokens_cpu=torch.tensor([3, -1, 0, 1]) if num_spec else None,
+        replay_request_indices=mapping,
+    )
+    other = builder.update_block_table(meta, pages + 100, common.slot_mapping)
+    for m, offset in ((meta, 0), (other, 100)):
+        if num_spec:
+            assert m.spec_ring_indices.tolist() == [3, 0, 2]
+            assert m.spec_state_indices_tensor[:, 0].tolist() == [
+                11 + offset,
+                17 + offset,
+                9 + offset,
+            ]
+            assert m.num_accepted_tokens.tolist() == [1, 2, 3]
+        else:
+            assert m.num_decodes == 2
+            assert m.non_spec_ring_indices.tolist() == [3, 1, 0, 2]
+            assert m.non_spec_state_indices_tensor.equal(pages[:, 0] + offset)
+
+
 @pytest.mark.parametrize(
     "enable_prefix_caching", [False, True], ids=["no_prefix_caching", "prefix_caching"]
 )

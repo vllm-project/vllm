@@ -44,6 +44,7 @@ class MambaHybridAttnMetadata(ModelSpecificAttnMetadata):
     num_accepted_tokens: torch.Tensor | None = None
     num_decode_draft_tokens_cpu: torch.Tensor | None = None
     mamba_prefill_checkpoints: Mapping[int, dict[int, tuple[int, int]]] | None = None
+    replay_request_indices: torch.Tensor | None = None
 
     def get_extra_common_attn_kwargs(
         self, kv_cache_group_id: int, num_reqs: int
@@ -70,7 +71,7 @@ class MambaHybridAttnMetadata(ModelSpecificAttnMetadata):
             ),
         ):
             return {}
-        return {
+        kwargs = {
             "num_accepted_tokens": None
             if self.num_accepted_tokens is None
             else self.num_accepted_tokens[:num_reqs],
@@ -78,10 +79,17 @@ class MambaHybridAttnMetadata(ModelSpecificAttnMetadata):
             if self.num_decode_draft_tokens_cpu is None
             else self.num_decode_draft_tokens_cpu[:num_reqs],
         }
+        if self.replay_request_indices is not None and isinstance(
+            attn_metadata_builder, GDNAttentionMetadataBuilder
+        ):
+            kwargs["replay_request_indices"] = self.replay_request_indices[:num_reqs]
+        return kwargs
 
 
 class MambaHybridModelState(DefaultModelState):
     """Model state for hybrid attention + Mamba / linear-attention models."""
+
+    _request_replay_trackers: torch.Tensor | None = None
 
     def __init__(
         self,
@@ -108,6 +116,16 @@ class MambaHybridModelState(DefaultModelState):
             else None
         )
         self._use_replayssm_trackers = vllm_config.use_replayssm_trackers
+        if vllm_config.use_gdn_replayssm_request_slots:
+            from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
+                QwenGatedDeltaNetAttention,
+            )
+
+            self._request_replay_trackers = (
+                QwenGatedDeltaNetAttention.allocate_request_replay_buffers(
+                    vllm_config, self.max_num_reqs, device
+                )
+            )
         if self._use_replayssm_trackers:
             self._is_prefilling_gpu = torch.zeros(
                 self.max_num_reqs, dtype=torch.bool, device=self.device
@@ -130,6 +148,10 @@ class MambaHybridModelState(DefaultModelState):
             )
 
     def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
+        if self._request_replay_trackers is not None:
+            if new_req_data.num_computed_tokens:
+                raise ValueError("GDN request-slot replay requires a fresh prefill")
+            self._request_replay_trackers[req_index].zero_()
         super().add_request(req_index, new_req_data)
         # Must reset the speculative acceptance count in this idx which could be stale.
         self.num_accepted_tokens_gpu[req_index].fill_(1)
@@ -151,6 +173,7 @@ class MambaHybridModelState(DefaultModelState):
             assign_replayssm_decode_planners(
                 kv_cache_config,
                 self.vllm_config.compilation_config.static_forward_context,
+                self._request_replay_trackers,
             )
         if not (self.prefix_caching or self._use_replayssm_trackers):
             return
@@ -346,6 +369,11 @@ class MambaHybridModelState(DefaultModelState):
             num_accepted_tokens=num_accepted_tokens,
             num_decode_draft_tokens_cpu=num_decode_draft_tokens_cpu,
             mamba_prefill_checkpoints=input_batch.mamba_prefill_checkpoints,
+            replay_request_indices=(
+                input_batch.idx_mapping
+                if self._request_replay_trackers is not None
+                else None
+            ),
         )
         attn_metadata = build_attn_metadata(
             attn_groups=attn_groups,

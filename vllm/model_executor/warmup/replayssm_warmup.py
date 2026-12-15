@@ -77,12 +77,14 @@ def _temporary_replayssm_autotune_state(
         if not isinstance(module, MambaBase) or not module.use_replayssm:
             continue
         assert module.replayssm_buffer_len is not None
-        # The ring trackers are the last page state: cleared with the other states.
+        if module.request_replay_buffers is not None:
+            # Dummy requests use zero-based indices, unlike physical pages.
+            reset_tensors.append(module.request_replay_buffers[-1][:max_num_reqs])
         for tensor in module.kv_cache:
             if tensor.numel():
                 # Overlaid groups may start at the same address with different
                 # widths. Preserve each bounded view; clearing twice is harmless.
-                reset_tensors.append(tensor)
+                reset_tensors.append(tensor[1 : max_num_reqs + 1])
         # Only Mamba2 keeps 8-bit SSM state, with an FP32 scale page.
         if (
             isinstance(module, MambaMixer2)
@@ -93,7 +95,7 @@ def _temporary_replayssm_autotune_state(
             quantized_modules.append(module)
     # Warm kernels from zero state; 8-bit zero checkpoints decode with scale 1.
     for tensor in reset_tensors:
-        tensor[1 : max_num_reqs + 1].zero_()
+        tensor.zero_()
     for tensor in scale_tensors:
         tensor[1 : max_num_reqs + 1].fill_(1.0)
     # Compile the 8-bit load, store and detached-store variants here, on one
@@ -117,7 +119,7 @@ def _temporary_replayssm_autotune_state(
         if prepare_dummy_block_tables:
             runner.block_tables.get_dummy_block_tables(max_num_reqs)
         for tensor in reset_tensors:
-            tensor[1 : max_num_reqs + 1].zero_()
+            tensor.zero_()
 
 
 def replayssm_lifecycle_warmup(runner: "GPUModelRunner") -> None:

@@ -53,8 +53,9 @@ class _QwenGDNWarmupConfig:
     post_conv_g_exp: bool = False
     # (ssm_state, d, k, g) of a ReplaySSM layer; the strides are constexpr.
     replayssm_cache: tuple[torch.Tensor, ...] | None = None
+    request_slots: bool = False
     # (state, d, k, g, ring_start, num_committed) of a ReplaySSM layer that
-    # verifies speculative tokens; the trackers are page-strided views.
+    # verifies speculative tokens.
     replayssm_verify: tuple[torch.Tensor, ...] | None = None
     replayssm_buffer_len: int = 0
     # Conv weights as the layer passes them to causal_conv1d_update.
@@ -136,7 +137,7 @@ def _qwen_gdn_warmup_config(
         norm = layer.norm
         replayssm_cache = None
         if getattr(layer, "use_replayssm", False):
-            _, _, d_cache, k_cache, g_cache, _ = layer.kv_cache
+            d_cache, k_cache, g_cache, _ = layer.replayssm_buffers
             replayssm_cache = (ssm_state, d_cache, k_cache, g_cache)
 
         return _QwenGDNWarmupConfig(
@@ -159,13 +160,15 @@ def _qwen_gdn_warmup_config(
             ),
             post_conv_g_exp=getattr(layer, "gdn_prefill_backend", None) == "flashinfer",
             replayssm_cache=replayssm_cache,
+            request_slots=getattr(layer, "request_replay_buffers", None) is not None,
             replayssm_verify=(
                 (
-                    *layer.kv_cache[1:5],
+                    *replayssm_cache,
                     layer._replayssm_ring_start,
                     layer._replayssm_prev_num_accepted,
                 )
-                if getattr(layer, "use_replayssm_trackers", False)
+                if replayssm_cache is not None
+                and getattr(layer, "use_replayssm_trackers", False)
                 else None
             ),
             replayssm_buffer_len=int(getattr(layer, "replayssm_buffer_len", 0) or 0),
@@ -448,6 +451,9 @@ def _warm_replayssm_decode_kernel(
                 ssm_state_indices=torch.zeros(
                     num_reqs, dtype=torch.int32, device=device
                 ),
+                ring_indices=torch.arange(num_reqs, device=device)
+                if config.request_slots
+                else None,
                 write_pos=torch.zeros(num_reqs, dtype=torch.int32, device=device),
                 is_flush=torch.zeros(num_reqs, dtype=torch.int8, device=device),
                 use_qk_l2norm_in_kernel=True,
@@ -525,6 +531,9 @@ def _warm_gdn_replayssm_verify_kernel(
                     (num_tokens, config.hv, config.v), dtype=x_dtype, device=device
                 ),
                 max_query_len=tokens_per_req,
+                ring_indices=torch.arange(num_reqs, device=device)
+                if config.request_slots
+                else None,
                 logical_window=config.replayssm_buffer_len,
                 scale=config.k**-0.5,
             )

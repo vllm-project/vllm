@@ -512,3 +512,72 @@ def test_replayssm_standard_decode_gdn_per_row_write_pos(
         mixed_qkv, a, b, ssm_state_indices, prefix_lens
     )
     torch.testing.assert_close(out_cached, out_packed, rtol=o_rtol, atol=o_atol)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Need CUDA device")
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_gdn_request_slots_match_paged_decode(dtype):
+    from vllm.model_executor.layers.mamba.ops.gdn_replayssm import (
+        reset_gdn_replay_cursors,
+    )
+    from vllm.model_executor.layers.mamba.ops.ssu_dispatch import plan_replayssm_decode
+    from vllm.platforms import current_platform
+
+    set_random_seed(42)
+    device = current_platform.device_type
+    pages = torch.tensor([5, 2, 0, 0], device=device, dtype=torch.int32)
+    requests = torch.tensor([0, 2, 1, -1], device=device)
+    order = [5, 0, 2]
+    state = torch.randn(6, 1, 32, 32, device=device, dtype=dtype)
+    detached = state.clone()
+    rings = [
+        torch.randn(6, 1, 4, 32, device=device, dtype=dtype),
+        torch.randn(6, 1, 4, 32, device=device, dtype=dtype),
+        torch.randn(6, 1, 4, device=device),
+        torch.zeros(6, 2, device=device, dtype=torch.int32),
+    ]
+    for ring, stale in zip(rings[:3], (torch.nan, torch.inf, -torch.inf), strict=True):
+        ring[5].fill_(stale)
+    local = [t[order] for t in rings]
+    cursors = local[-1][:, 0]
+    cursors.fill_(3)
+    reset_gdn_replay_cursors[(4,)](cursors, pages, requests, 1, cursors.stride(0))
+    assert cursors.tolist() == [0, 3, 0]
+    for step in range(12):
+        if step % 2:
+            pages, requests = pages.flip(0), requests.flip(0)
+        qkv = torch.randn(4, 96, device=device, dtype=torch.bfloat16)
+        gate = torch.randn(4, 1, device=device, dtype=torch.bfloat16)
+        bias = torch.zeros(1, device=device)
+        outputs = []
+        for pool, cache, indices in ((state, rings, None), (detached, local, requests)):
+            # A filtered request must be skipped even with a non-null page.
+            slots = pages if indices is None else torch.where(indices < 0, 1, pages)
+            pos = torch.empty_like(pages)
+            flush = torch.empty_like(pages, dtype=torch.int8)
+            plan_replayssm_decode(
+                cache[-1][:, 0], slots, pos, flush, 4, ring_indices=indices
+            )
+            out = qkv.new_empty(4, 1, 1, 32)
+            fused_recurrent_gated_delta_rule_replayssm(
+                qkv,
+                gate,
+                gate,
+                bias,
+                bias,
+                32**-0.5,
+                pool,
+                *cache[:3],
+                out,
+                slots,
+                pos,
+                flush,
+                use_qk_l2norm_in_kernel=True,
+                ring_indices=indices,
+            )
+            outputs.append(out)
+        assert outputs[0].equal(outputs[1]) and outputs[1].isfinite().all()
+        assert detached.equal(state)
+        assert cursors.tolist() == [(step + 1) % 4, 3, (step + 1) % 4]
+        for a, b in zip(rings[:3], local[:3], strict=True):
+            assert a[order].view(torch.uint8).equal(b.view(torch.uint8))

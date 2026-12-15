@@ -170,6 +170,69 @@ def test_replayssm_gdn_decode_matches_baseline(vllm_runner, model_name):
     _check_replayssm_parity(vllm_runner, model_name)
 
 
+@large_gpu_mark(min_gb=40)
+@pytest.mark.parametrize("mtp", [False, True], ids=["decode", "mtp3"])
+def test_gdn_request_slots_matches_baseline_after_preemption(vllm_runner, mtp):
+    """Compare request slots with in-page replay across forced recomputation."""
+    results = []
+    for request_slots in (False, True):
+        with vllm_runner(
+            GDN_MODEL,
+            enforce_eager=True,
+            block_size=None,
+            enable_chunked_prefill=True,
+            enable_prefix_caching=False,
+            use_replayssm=True,
+            mamba_backend="triton",
+            gdn_prefill_backend="triton",
+            max_model_len=1024,
+            max_num_seqs=2,
+            async_scheduling=True,
+            disable_log_stats=False,
+            speculative_config={"method": "mtp", "num_speculative_tokens": 3}
+            if mtp
+            else None,
+            additional_config={"gdn_replayssm_request_slots": request_slots},
+        ) as runner:
+            llm = runner.get_llm()
+            engine = llm.llm_engine
+
+            params = SamplingParams(
+                temperature=0, max_tokens=64, ignore_eos=True, logprobs=5
+            )
+            engine.add_request("0", PROMPTS[0], params)
+            mixed = preempted = False
+            finished = {}
+            for _ in range(256):
+                for result in engine.step():
+                    output = result.outputs[0]
+                    if not mixed and len(output.token_ids) >= 8:
+                        engine.add_request("1", PROMPTS[1], params)
+                        mixed = True
+                    if not preempted and len(output.token_ids) >= 16:
+                        assert llm.reset_prefix_cache(reset_running_requests=True)
+                        preempted = True
+                    if result.finished:
+                        finished[result.request_id] = (
+                            output.token_ids,
+                            output.text,
+                            output.logprobs,
+                        )
+                if not engine.has_unfinished_requests():
+                    break
+            counts = _metric_counts(llm)
+            assert len(finished) == len(PROMPTS) and counts["vllm:num_preemptions"] >= 1
+            if mtp:
+                assert counts["vllm:spec_decode_num_accepted_tokens"] > 0
+            results.append([finished[k] for k in sorted(finished)])
+    check_logprobs_close(
+        outputs_0_lst=results[0],
+        outputs_1_lst=results[1],
+        name_0="paged",
+        name_1="request_slots",
+    )
+
+
 _GDN_SUBJECTS = [
     "a lighthouse keeper",
     "a retired pilot",
