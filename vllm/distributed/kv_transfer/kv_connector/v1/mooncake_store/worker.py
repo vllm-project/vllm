@@ -2265,7 +2265,7 @@ class MooncakeStoreWorker:
     def _group_tp_replication_factor(self, group: KVCacheGroup) -> int:
         if self.dcp_size > 1:
             return 1
-        inner_specs = group.distinct_specs
+        inner_specs = group.kv_cache_specs.values()
         if any(isinstance(inner, MambaSpec) for inner in inner_specs):
             return 1
         factors = [
@@ -2279,8 +2279,11 @@ class MooncakeStoreWorker:
         return min(factors, default=1)
 
     def _compute_group_tp_replication_factors(self) -> tuple[int, ...]:
+        # The whole model's groups, so every stage keys a group alike.
+        groups = self._kv_cache_config.global_kv_cache_groups
         return tuple(
-            self._group_tp_replication_factor(group) for group in self._kv_cache_groups
+            self._group_tp_replication_factor(groups[group_id])
+            for group_id in self._kv_cache_config.prefix_cacheable_group_ids
         )
 
     def _init_lookup_key_prefixes(self) -> None:
