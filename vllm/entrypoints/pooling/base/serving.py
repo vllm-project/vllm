@@ -14,7 +14,6 @@ from fastapi.responses import Response
 from vllm import PoolingRequestOutput, envs
 from vllm.config import VllmConfig
 from vllm.engine.protocol import EngineClient
-from vllm.entrypoints.generate.base.protocol import validate_request_mm_kwargs
 from vllm.entrypoints.openai.models.serving import OpenAIServingModels
 from vllm.entrypoints.serve.engine.serving import BaseServing
 from vllm.entrypoints.serve.engine.types import AnyRequest
@@ -22,6 +21,10 @@ from vllm.entrypoints.serve.utils.request_logger import RequestLogger
 from vllm.lora.request import LoRARequest
 from vllm.renderers.base import BaseRenderer
 from vllm.renderers.chat_utils import ChatTemplateConfig
+from vllm.renderers.chat_utils.item_tracker import (
+    MediaRequestBudgets,
+    use_media_request_budgets,
+)
 from vllm.utils.async_utils import make_async, merge_async_iterators
 
 from ...serve.engine.protocol import ErrorResponse
@@ -38,7 +41,7 @@ class PoolingBaseServing(ABC, BaseServing):
         models: OpenAIServingModels,
         *,
         request_logger: RequestLogger | None,
-        chat_template_config: ChatTemplateConfig,
+        chat_template_config: ChatTemplateConfig | None = None,
         return_tokens_as_token_ids: bool = False,
         log_error_stack: bool = False,
     ):
@@ -54,7 +57,6 @@ class PoolingBaseServing(ABC, BaseServing):
         self.return_tokens_as_token_ids = return_tokens_as_token_ids
         self.log_error_stack = log_error_stack
         self.chat_template_config = chat_template_config
-        self.trust_request_mm_kwargs = chat_template_config.trust_request_mm_kwargs
 
         # Shared thread pool executor for preprocessing and postprocessing.
         self._executor: Executor = self.renderer._executor
@@ -82,13 +84,15 @@ class PoolingBaseServing(ABC, BaseServing):
     async def _preprocessing(
         self, io_processor: PoolingIOProcessor, ctx: PoolingServeContext
     ):
-        requests = io_processor.get_request_factory_online(ctx)
+        budgets = MediaRequestBudgets()
+        with use_media_request_budgets(budgets):
+            requests = io_processor.get_request_factory_online(ctx)
 
         if len(requests) == 0:
             raise ValueError("You must pass at least one prompt")
 
         ctx.engine_inputs = await asyncio.gather(
-            *[io_processor.render_async(request) for request in requests]
+            *(io_processor.render_async(request, budgets) for request in requests)
         )
 
     @torch.inference_mode()
@@ -104,10 +108,9 @@ class PoolingBaseServing(ABC, BaseServing):
         request: AnyPoolingRequest,
         raw_request: Request | None = None,
     ):
-        validate_request_mm_kwargs(
+        self.renderer.validate_request_mm_kwargs(
             mm_processor_kwargs=getattr(request, "mm_processor_kwargs", None),
             media_io_kwargs=getattr(request, "media_io_kwargs", None),
-            trust_request_mm_kwargs=self.trust_request_mm_kwargs,
         )
         base_request_id = self._base_request_id(
             raw_request, getattr(request, "request_id", None)
@@ -119,11 +122,7 @@ class PoolingBaseServing(ABC, BaseServing):
         lora_request = self._maybe_get_adapters(request)
         model_name = self.models.model_name(lora_request)
         priorities = getattr(request, "priority", 0)
-        prompt_extras = {
-            k: v
-            for k in ("mm_processor_kwargs", "cache_salt", "chat_template_kwargs")
-            if (v := getattr(request, k, None)) is not None
-        }
+        prompt_extras = request.build_prompt_extras()
 
         ctx = PoolingServeContext(
             request=request,
@@ -253,7 +252,7 @@ class PoolingServing(PoolingBaseServing, ABC):
         self,
         vllm_config: VllmConfig,
         renderer: BaseRenderer,
-        chat_template_config: ChatTemplateConfig,
+        chat_template_config: ChatTemplateConfig | None,
     ) -> PoolingIOProcessor:
         raise NotImplementedError
 
