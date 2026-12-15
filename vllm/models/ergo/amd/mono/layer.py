@@ -86,6 +86,9 @@ class LayerBuild(msgspec.Struct, frozen=True):
     # TP-sharded routed experts (`stages.tpx`): w13 / w13s / w2 / w2s are this
     # rank's slices of every expert, enorm every expert's scale
     tpx: bool = False
+    # w_su / w_sd are MXFP8 (`shared.pack_mxfp8`), dequantized in registers
+    shared_up_mxfp8: bool = False
+    shared_down_mxfp8: bool = False
 
 
 ABI = (
@@ -311,6 +314,8 @@ def build_layer(key: LayerBuild):
 
     keyed = key_tuple(key, SOURCES)
     name = f"ergo_mono_layer_tp{tp}_s{s}" + ("_tpx" if tpx else "")
+    name += "_mxsu" if key.shared_up_mxfp8 else ""
+    name += "_mxsd" if key.shared_down_mxfp8 else ""
     name += "" if key.upto == "all" else f"_{key.upto}"
 
     @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])
@@ -383,6 +388,7 @@ def build_layer(key: LayerBuild):
             c: dict[str, Any] = {
                 "S": s,
                 "s_pad": sp,
+                "mx": {"w_su": key.shared_up_mxfp8, "w_sd": key.shared_down_mxfp8},
                 "tp": tp,
                 "core": core_k,
                 "local": local,

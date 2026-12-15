@@ -50,9 +50,6 @@ from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivati
 from vllm.model_executor.layers.linear import ColumnParallelLinear, RowParallelLinear
 from vllm.model_executor.layers.quantization.modelopt import ModelOptMxFp8Config
 from vllm.model_executor.layers.quantization.mxfp4 import Mxfp4Config
-from vllm.model_executor.layers.quantization.online.base import (
-    OnlineQuantizationConfig,
-)
 from vllm.model_executor.layers.quantization.utils.flashinfer_utils import (
     activation_to_flashinfer_int,
 )
@@ -69,6 +66,7 @@ from vllm.utils.multi_stream_utils import maybe_execute_in_parallel
 from vllm.utils.torch_utils import aux_stream
 
 from ..configs import ErgoConfig
+from ..online_quant import get_online_config, shared_expert_mxfp8
 from .moe import ErgoSharedExpert
 from .ops.allreduce_norm import Mxfp8Input
 
@@ -94,13 +92,6 @@ def trtllm_max_tokens(vllm_config: VllmConfig) -> int:
     return 0
 
 
-def _online_config(vllm_config: VllmConfig) -> OnlineQuantizationConfig | None:
-    quant_config = vllm_config.quant_config
-    if isinstance(quant_config, OnlineQuantizationConfig):
-        return quant_config
-    return getattr(quant_config, "online_quantization_config", None)
-
-
 def _shared_expert_spec(vllm_config: VllmConfig, prefix: str) -> MegaMoEWeightSpec:
     """The fused shared expert's MegaMoE precision: MXFP8 when online
     quantization selects MXFP8 for the shared expert at `prefix`, else BF16.
@@ -110,30 +101,19 @@ def _shared_expert_spec(vllm_config: VllmConfig, prefix: str) -> MegaMoEWeightSp
             or only one of the shared expert's linears.
 
     """
-    online_config = _online_config(vllm_config)
-    if online_config is None:
-        return MEGA_MOE_BF16.routed
     linears = {
         f"{prefix}.up_proj": ColumnParallelLinear,
         f"{prefix}.down_proj": RowParallelLinear,
     }
-    resolved = {
-        name: online_config.resolve_quant_method_cls(cls, name)
-        for name, cls in linears.items()
-    }
-    if all(r is None for r in resolved.values()):
+    mxfp8 = shared_expert_mxfp8(vllm_config, linears)
+    if not mxfp8:
         return MEGA_MOE_BF16.routed
-    if not all(
-        r is not None and r[3].weight == kMxfp8Static for r in resolved.values()
-    ):
+    if mxfp8 != set(linears):
         raise NotImplementedError(
             f"Ergo MegaMoE fuses the shared expert {prefix} in BF16 or MXFP8; "
             "online quantization must select MXFP8 for both up_proj and "
             "down_proj, or neither."
         )
-    for name, r in resolved.items():
-        assert r is not None
-        online_config.quantized_layers[name] = (r[0].value, r[1], r[2])
     return MEGA_MOE_MXFP8.routed
 
 
@@ -146,7 +126,7 @@ def _check_online_mxfp8(vllm_config: VllmConfig, prefix: str) -> None:
             MXFP8.
 
     """
-    online_config = _online_config(vllm_config)
+    online_config = get_online_config(vllm_config)
     if (
         online_config is None
         or (resolved := online_config.resolve_quant_method_cls(RoutedExperts, prefix))

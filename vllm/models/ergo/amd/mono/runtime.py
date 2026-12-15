@@ -136,7 +136,44 @@ def _front_tensors(attention, cos_sin) -> dict:
     }
 
 
-def _weight_refusals(model, tp_size: int) -> list[str]:
+def _shared_mxfp8(model, vllm_config) -> set[tuple[bool, bool]]:
+    """Every MoE layer's (shared up, shared down) online MXFP8 selection, where
+    the linear runs it."""
+    from vllm.model_executor.layers.quantization.online.mxfp8 import (
+        Mxfp8OnlineLinearMethod,
+    )
+
+    from ...online_quant import shared_expert_mxfp8
+    from ..moe import ErgoMoE
+
+    out = set()
+    for layer in model.layers:
+        if isinstance(moe := layer.feed_forward, ErgoMoE):
+            up, down = moe.shared_up_proj, moe.shared_down_proj
+            mx = shared_expert_mxfp8(
+                vllm_config, {up.prefix: type(up), down.prefix: type(down)}
+            )
+            up_mx, down_mx = (
+                lin.prefix in mx
+                and isinstance(lin.quant_method, Mxfp8OnlineLinearMethod)
+                for lin in (up, down)
+            )
+            out.add((up_mx, down_mx))
+    return out
+
+
+def _bf16_weight(linear) -> torch.Tensor:
+    """`linear`'s `[N, K]` weight in bf16, by its own kernel on the identity
+    (exact for MXFP8 weights, in whatever layout the kernel keeps them)."""
+    eye = torch.eye(
+        linear.input_size_per_partition,
+        dtype=torch.bfloat16,
+        device=linear.weight.device,
+    )
+    return linear.quant_method.apply(linear, eye).t().contiguous()
+
+
+def _weight_refusals(model, tp_size: int, mx: tuple[bool, bool]) -> list[str]:
     from ..moe import ErgoAiterMxfp4Experts, ErgoMoE
     from . import layout as L
 
@@ -164,7 +201,9 @@ def _weight_refusals(model, tp_size: int) -> list[str]:
             or t["w13"].numel() != local * L.w1_expert_bytes()
         ):
             reasons.append(f"layer {i}: routed experts are not MXFP4 (AITER)")
-        if t["w_o"].dtype != torch.bfloat16 or t["w_su"].dtype != torch.bfloat16:
+        if t["w_o"].dtype != torch.bfloat16 or any(
+            not m and t[n].dtype != torch.bfloat16 for m, n in zip(mx, ("w_su", "w_sd"))
+        ):
             reasons.append(f"layer {i}: wo and the shared expert must be bf16")
         if reasons:
             break
@@ -227,7 +266,11 @@ class ErgoMono:
         tp = get_tp_group()
         self.tp_size = tp.world_size
         self.kvh = L.kvh(self.tp_size)
-        reasons = _weight_refusals(model, self.tp_size)
+        mx = _shared_mxfp8(model, vllm_config)
+        self.mx = next(iter(mx), (False, False))
+        reasons = _weight_refusals(model, self.tp_size, self.mx)
+        if len(mx) > 1:
+            reasons.append("the shared expert's online quantization differs by layer")
         if not tp_agree(not reasons):
             raise ValueError(
                 "Ergo --monokernel: "
@@ -262,7 +305,13 @@ class ErgoMono:
         tpx = set(vllm_config.kernel_config.mono.tp_experts) & set(self.widths)
         self.keys = {
             s: LayerBuild(
-                tokens=s, tp=self.tp_size, kv_block_size=kv_bs, eps=eps, tpx=s in tpx
+                tokens=s,
+                tp=self.tp_size,
+                kv_block_size=kv_bs,
+                eps=eps,
+                tpx=s in tpx,
+                shared_up_mxfp8=self.mx[0],
+                shared_down_mxfp8=self.mx[1],
             )
             for s in self.widths
         }
@@ -282,6 +331,15 @@ class ErgoMono:
             for i, layer in enumerate(model.layers)
             if isinstance(layer.feed_forward, ErgoMoE)
         }
+        if any(self.mx):
+            from .stages.shared import pack_mxfp8
+
+            for i, t in self.tensors.items():
+                moe = model.layers[i].feed_forward
+                linears = (moe.shared_up_proj, moe.shared_down_proj)
+                for m, name, lin in zip(self.mx, ("w_su", "w_sd"), linears):
+                    if m:
+                        t[name] = pack_mxfp8(_bf16_weight(lin))
         self.tpx_tensors = {
             i: _tpx_tensors(t, self.tp_size) if tpx else {}
             for i, t in self.tensors.items()

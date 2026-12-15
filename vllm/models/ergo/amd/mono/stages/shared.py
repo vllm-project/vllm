@@ -42,9 +42,7 @@ def up_loads(c, cta_idx):
         rg, h = cta_idx, 0
     else:
         rg, h = cta_idx // UP_PARTS, cta_idx % UP_PARTS
-    return gemv.loads(
-        c["lane"], c["wave"], c["args"]["w_su"], rg * ROWS, UP_K, ldk=H, k0=h * UP_K
-    )
+    return _wloads(c, "w_su", c["si"], rg * ROWS, UP_K, ldk=H, k0=h * UP_K)
 
 
 @traced
@@ -63,10 +61,10 @@ def stage_up(c, cta_idx, ops):
     )
     if fx.const_expr(up_groups(c["tp"]) == UP_CTAS):
         rg = cta_idx
-        ops1 = gemv.loads(
-            lane, wave, c["args"]["w_su"], rg * ROWS, UP_K, ldk=H, k0=UP_K
-        )
+        ops1 = _wloads(c, "w_su", si, rg * ROWS, UP_K, ldk=H, k0=UP_K)
+        ops = _bf(c, "w_su", ops)
         accs0 = gemv.mfmas_global_tiles(lane, wave, c["xbuf"], H, 0, UP_K, s, ops)
+        ops1 = _bf(c, "w_su", ops1)
         accs1 = gemv.mfmas_global_tiles(lane, wave, c["xbuf"], H, UP_K, UP_K, s, ops1)
         for tm in range_constexpr(len(accs0)):
             acc = fx.Vector.from_elements(
@@ -94,6 +92,7 @@ def stage_up(c, cta_idx, ops):
         gpu.barrier()
         return
     rg, h = cta_idx // UP_PARTS, cta_idx % UP_PARTS
+    ops = _bf(c, "w_su", ops)
     accs = gemv.mfmas_global_tiles(lane, wave, c["xbuf"], H, h * UP_K, UP_K, s, ops)
     for tm in range_constexpr(len(accs)):
         fx.ptr_store(accs[tm], red + (wave * 64 + lane) * 4)
@@ -133,8 +132,37 @@ def stage_up(c, cta_idx, ops):
     gpu.barrier()
 
 
+def pack_mxfp8(w):
+    """(host) bf16 `[rows, K]` -> MXFP8 (vLLM's quantizer) in the uint8 layout
+    `gemv.loads_mx` reads."""
+    import torch
+
+    from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
+        mxfp8_e4m3_quantize,
+    )
+
+    m, k = w.shape
+    codes, sc = mxfp8_e4m3_quantize(w.contiguous())
+    perm = codes.view(torch.uint8).reshape(m, k // 128, 4, 4, 8).transpose(2, 3)
+    return torch.cat([perm.reshape(-1), sc.view(torch.uint8).reshape(-1)])
+
+
+def _wloads(c, name, rows, row0, k, ldk=None, k0=0):
+    """`gemv.loads` of the shared weight `name` (`w_su`, `w_sd`); MXFP8-packed
+    ones (`c["mx"]`, see `pack_mxfp8`) through `gemv.loads_mx`."""
+    w = c["args"][name]
+    if c["mx"][name]:
+        return gemv.loads_mx(c["lane"], c["wave"], w, rows, row0, k, ldk=ldk, k0=k0)
+    return gemv.loads(c["lane"], c["wave"], w, row0, k, ldk=ldk, k0=k0)
+
+
+def _bf(c, name, ops):
+    """`_wloads`' operands as bf16 (MXFP8 dequantized in registers)."""
+    return gemv.deq_mx(ops) if c["mx"][name] else ops
+
+
 def down_loads(c, rgd):
-    return gemv.loads(c["lane"], c["wave"], c["args"]["w_sd"], rgd * ROWS, c["si"])
+    return _wloads(c, "w_sd", H, rgd * ROWS, c["si"])
 
 
 @traced
@@ -160,6 +188,7 @@ def stage_down_pair(c, rg0, rg1, dops):
     per, n = gemv.chunks(si)
     g = lane // ROWS
     r_x = rsrc(c["hs"])
+    dops = [_bf(c, "w_sd", dops[0]), _bf(c, "w_sd", dops[1])]
     accs = [[fx.Vector.filled(4, 0.0, fx.Float32) for _ in range(2)] for _ in range(nt)]
     for i in range_constexpr(per):
         kk = fx.min(wave + WAVES * i, n - 1) * gemv.KCH + g * 8
@@ -226,6 +255,7 @@ def stage_down(c, rgd, ops):
         c["red"],
         c["si"],
     )
+    ops = _bf(c, "w_sd", ops)
     accs = gemv.mfmas_global_tiles(lane, wave, c["hs"], si, 0, si, s, ops)
     for tm in range_constexpr(len(accs)):
         fx.ptr_store(accs[tm], red + (wave * 64 + lane) * 4)

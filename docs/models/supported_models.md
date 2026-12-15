@@ -874,7 +874,10 @@ Some models are supported only via the [Transformers modeling backend](#transfor
     a FULL CUDA graph run the regular layers. `"tp_experts": [7, 14]` runs the routed
     experts tensor-parallel inside the launch at those step widths, which evens out
     the ranks' expert work at a second, sliced copy of the routed experts on every
-    rank (taken from the KV cache).
+    rank (taken from the KV cache). An online MXFP8 shared expert
+    (`--quantization-config '{"targets": {"*shared_up_proj": "mxfp8",
+    "*shared_down_proj": "mxfp8"}}'`) runs in the launch with MXFP8 weights and
+    BF16 activations.
 
 !!! note
     Both Nemotron Nano architecture names and `NemotronH_Omni_Reasoning_V3` map to
