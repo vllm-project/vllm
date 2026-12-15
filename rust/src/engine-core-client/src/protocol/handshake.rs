@@ -35,6 +35,10 @@ pub struct KvEventsConfig {
     pub hwm: u32,
     pub max_queue_size: u32,
     pub topic: String,
+    /// The private events address this frontend asked the engine to bind, as
+    /// bound.
+    #[serde(default, rename = "_frontend_endpoint")]
+    pub frontend_endpoint: Option<String>,
 }
 
 /// What the frontend needs to compute prompt block hashes itself, reported
@@ -145,6 +149,57 @@ pub struct EngineCoreReadyResponse {
     /// Whether expert parallelism is enabled.
     #[serde(default)]
     pub enable_expert_parallel: bool,
+    /// Whether the engine computes prompt logprobs. `false` under
+    /// `--kv-sharing-fast-prefill`, which skips prompt tokens in some layers.
+    #[serde(default = "supports_prompt_logprobs_default")]
+    pub supports_prompt_logprobs: bool,
+    /// Whether the engine accepts placeholder metadata without embedding tensors.
+    #[serde(default)]
+    pub allow_missing_mm_embeddings: bool,
+    /// Whether the engine receives KV cache transferred from another instance
+    /// (`kv_role` is `kv_consumer` or `kv_both`).
+    #[serde(default)]
+    pub is_kv_consumer: bool,
+    /// Whether the engine writes each request's auxiliary outputs to an object
+    /// store and lists them in [`EngineCoreOutput::aux_objects`].
+    ///
+    /// [`EngineCoreOutput::aux_objects`]: crate::protocol::output::EngineCoreOutput::aux_objects
+    #[serde(default)]
+    pub writes_aux_objects: bool,
+    /// Encoder cache tokens a request's distinct multimodal items may need in
+    /// total. Set without chunked prefill, when they are all encoded in one
+    /// step, so a request needing more could never be scheduled.
+    #[serde(default)]
+    pub max_mm_embeds_per_request: Option<u64>,
+    /// `DeviceConfig.device_type` of this engine, e.g. `cuda` or `cpu`;
+    /// `None` from engines that predate the field.
+    #[serde(default)]
+    pub device_type: Option<String>,
+    /// The configured KV connectors (`KVTransferConfig.connector_names()`), a
+    /// `MultiConnector`'s children in its place.
+    #[serde(default)]
+    pub kv_connectors: Vec<String>,
+    /// Whether `--kv-cache-metrics` enables the sampled KV-cache residency
+    /// metrics.
+    #[serde(default)]
+    pub kv_cache_metrics: bool,
+}
+
+impl EngineCoreReadyResponse {
+    /// The device name the stat log lines print before `KV cache usage`, as
+    /// Python's `LoggingStatLogger` derives it from the device type: `GPU` for
+    /// CUDA (and for engines that do not report a device), otherwise the device
+    /// type in upper case.
+    pub fn kv_cache_device(&self) -> String {
+        match self.device_type.as_deref() {
+            None | Some("cuda") => "GPU".to_string(),
+            Some(device_type) => device_type.to_uppercase(),
+        }
+    }
+}
+
+fn supports_prompt_logprobs_default() -> bool {
+    true
 }
 
 /// Frontend-owned ZMQ addresses that are sent to the engine during startup
@@ -159,6 +214,8 @@ pub struct HandshakeAddresses {
     pub coordinator_input: Option<String>,
     pub coordinator_output: Option<String>,
     pub frontend_stats_publish_address: Option<String>,
+    /// Private address for the engine's KV event publisher to bind.
+    pub kv_events: Option<String>,
 }
 
 /// Startup handshake payload sent from the frontend to initialize an engine

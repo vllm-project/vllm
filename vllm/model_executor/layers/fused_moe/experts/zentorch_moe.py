@@ -35,6 +35,8 @@ _ROUTING_SCORING: dict[RoutingMethodType, tuple[str, bool]] = {
     RoutingMethodType.Renormalize: ("softmax", True),
     RoutingMethodType.RenormalizeNaive: ("softmax", True),
     RoutingMethodType.MiniMax2: ("sigmoid", True),
+    # Like MiniMax2, but with expert groups.
+    RoutingMethodType.DeepSeekV3: ("sigmoid", True),
 }
 
 
@@ -72,6 +74,10 @@ class ZentorchExpertsWNA16(mk.FusedMoEExpertsMonolithic):
     @staticmethod
     def activation_format() -> mk.FusedMoEActivationFormat:
         return mk.FusedMoEActivationFormat.Standard
+
+    @staticmethod
+    def _supports_expert_bias() -> bool:
+        return True
 
     @staticmethod
     def _supports_current_device() -> bool:

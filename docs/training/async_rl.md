@@ -35,7 +35,10 @@ request racing the pause call itself may instead be treated as in-flight, and
 input to an already-open streaming-input session is still accepted. Other pauses,
 such as `sleep`, keep queueing new requests.
 
-The `clear_cache` parameter controls whether to clear the KV cache and prefix cache after pausing.
+The `clear_cache` parameter controls whether to clear the KV cache, prefix cache and encoder cache
+after pausing. With `mode="keep"`, it preempts running requests, which are recomputed with the new
+weights on resume, and keeps the multimodal processor cache, which holds preprocessed inputs rather
+than model outputs and which requests kept across the pause may still read.
 
 `clear_cache=True` also resets a configured KV connector's cache. To clear only the local caches,
 pause with `clear_cache=False`, then call
@@ -50,6 +53,8 @@ await engine.resume_generation()
 ```
 
 Resumes the scheduler after a pause. Any requests frozen with `mode="keep"` will continue generating.
+
+Wait for `pause_generation()` to finish before resuming, since a data-parallel MoE engine can reject an early resume. Once generation resumes, calling `resume_generation()` again has no effect.
 
 ### HTTP Endpoints
 
@@ -70,7 +75,7 @@ A typical async RL loop with weight syncing looks like this:
 
 1. Start generating rollouts from the current policy
 2. Once trainer has new weights to update to, pause generation with `mode="keep"`
-3. Sync the updated weights from the trainer to the inference engine (see [Weight Transfer](weight_transfer/README.md)) and set their weight version
+3. Sync the updated weights from the trainer to the inference engine (see [Weight Transfer](weight_updates/README.md)) and set their weight version
 4. Resume generation -- in-flight requests continue with the new weights
 5. Repeat
 
@@ -92,6 +97,8 @@ for span in completion.weight_versions:
 The offsets cover the whole output, so with streamed delta outputs, collect the tokens before slicing. `/inference/v1/generate` returns the same list on each choice; see [Tokens In <> Tokens Out API](../serving/online_serving/token_in_token_out.md#weight-versions).
 
 `/v1/completions` and `/v1/chat/completions` return it on each choice when the request sets `return_weight_versions: true`. The offsets count the choice's output tokens, which `return_token_ids` returns as `token_ids`, and a streamed choice gets the list on its last chunk.
+
+Rust gRPC clients receive the spans automatically in `outputs.finish_info.weight_versions.spans` on the `Generate` response or the final `GenerateStream` message.
 
 An aborted request returns spans over its partial output. If you resubmit that output as part of a new prompt, the new request's spans start again at 0, so shift them by the number of tokens already generated before joining the two lists.
 
