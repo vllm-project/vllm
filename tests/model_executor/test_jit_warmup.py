@@ -2,6 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import ast
+import os
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Any, cast
@@ -12,10 +15,12 @@ from vllm.model_executor.warmup.jit_warmup import (
     JitWarmupRegistry,
     VllmJitKernel,
     WarmupIntRange,
+    _node_shared_triton_cache,
     get_ast_full_name,
     zip_inputs,
 )
 from vllm.model_executor.warmup.jit_warmup_triton_helper import (
+    VllmTritonJitKernel,
     triton_scalar_specialization_rep,
 )
 
@@ -695,3 +700,59 @@ def test_get_ast_full_name_handles_names_attributes_and_other_nodes() -> None:
 
     assert get_ast_full_name(dotted_expr.value) == "foo.bar.baz"
     assert get_ast_full_name(call_expr.value) is None
+
+
+def test_node_shared_triton_cache(tmp_path: Any, monkeypatch: Any) -> None:
+    per_rank = str(tmp_path / "rank_0_2" / "triton_cache")
+    ci = "vllm.compilation.compiler_interface._last_inductor_triton_cache_dir"
+    monkeypatch.setattr(ci, per_rank)
+    cases = (
+        (per_rank, str(tmp_path / "triton_cache")),
+        (str(tmp_path / "triton" / "3"), str(tmp_path / "triton" / "shared")),
+        ("/custom/triton_cache", "/custom/triton_cache"),
+    )
+    for orig, expected in cases:
+        monkeypatch.setenv("TRITON_CACHE_DIR", orig)
+        with _node_shared_triton_cache():
+            assert os.environ["TRITON_CACHE_DIR"] == expected
+        assert os.environ["TRITON_CACHE_DIR"] == orig
+
+
+def test_sharded_triton_warmup(tmp_path: Any, monkeypatch: Any) -> None:
+    n, keys, bar, tls = 4, list(range(10)), threading.Barrier(4), threading.local()
+    rec: dict[bool, list[list[int]]] = {
+        k: [[] for _ in range(n)] for k in (False, True)
+    }
+
+    class FakeTriton(VllmTritonJitKernel[int]):
+        supports_parallel_compile = False
+        get_warmup_keys = lambda self: list(keys)
+        warmup_inputs = lambda self, compile_key: {}
+
+        def compile(self, compile_key: int) -> None:
+            f = tmp_path / f"{compile_key}.bin"
+            assert f.exists() if tls.p2 else f.write_text(str(tls.slot)) > 0
+            rec[tls.p2][tls.slot].append(compile_key)
+
+    monkeypatch.setenv("TRITON_CACHE_DIR", str(tmp_path))
+    shard_fn = "vllm.model_executor.warmup.jit_warmup._get_intra_node_shard"
+    monkeypatch.setattr(shard_fn, lambda c: (c.slot, n, bar))
+    barrier_fn = lambda group=None: (group.wait(), setattr(tls, "p2", True))
+    monkeypatch.setattr("torch.distributed.barrier", barrier_fn)
+
+    def run(slot: int) -> None:
+        tls.slot, tls.p2 = slot, False
+        reg = JitWarmupRegistry(SimpleNamespace(slot=slot))
+        with reg.activate():
+            FakeTriton().register_warmup()
+        reg.warmup()
+
+    with ThreadPoolExecutor(max_workers=n) as pool:
+        list(pool.map(run, range(n)))
+
+    p1, p2 = rec[False], rec[True]
+    assert sum(len(k) for k in p1) == len(keys) and set().union(*p1) == set(keys)
+    assert all(
+        set(p1[s]) | set(p2[s]) == set(keys) and len(p1[s]) + len(p2[s]) == len(keys)
+        for s in range(n)
+    )

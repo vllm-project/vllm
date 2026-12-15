@@ -9,6 +9,7 @@ import builtins
 import inspect
 import itertools
 import operator
+import os
 import textwrap
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping
@@ -16,6 +17,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, fields
 from functools import wraps
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Generic, TypeVar, cast
 
 __all__ = [
@@ -974,6 +976,68 @@ def _same_registration(
     ) and all(_same_value(left_kwargs[k], right_kwargs[k]) for k in left_kwargs)
 
 
+def _get_intra_node_shard(vllm_config: Any) -> tuple[int, int, Any]:
+    from vllm.distributed import parallel_state
+
+    pc, wg = getattr(vllm_config, "parallel_config", None), parallel_state._WORLD
+    if pc is None or wg is None:
+        return 0, 1, None
+    lws = max(1, pc.local_world_size)
+    intra = pc.nnodes_within_dp == 1 and pc.data_parallel_backend != "ray"
+    dp = max(1, pc.data_parallel_size_local) if intra else 1
+    dpr = pc.data_parallel_rank_local
+    slot = (pc.data_parallel_index % dp if dpr is None else dpr) * lws + wg.local_rank
+    n = lws * dp
+    if n <= 1 or not (0 <= slot < n):
+        return 0, 1, None
+    return slot, n, (wg.cpu_group if lws > 1 and wg.world_size > 1 else None)
+
+
+@contextmanager
+def _node_shared_triton_cache() -> Generator[None]:
+    from vllm.compilation import compiler_interface
+
+    orig = os.environ.get("TRITON_CACHE_DIR")
+    parts = Path(orig).parts if orig else ()
+    ridx = next((i for i, p in enumerate(parts) if p.startswith("rank_")), None)
+    if ridx is not None and not parts[ridx][5:].replace("_", "").isdigit():
+        ridx = None
+    shared: str | None = None
+    if ridx is not None and (
+        orig == compiler_interface._last_inductor_triton_cache_dir
+        or parts[-1] == "triton_cache"
+    ):
+        shared = str(Path(*parts[:ridx]) / "triton_cache")
+    elif len(parts) >= 2 and parts[-2] == "triton" and parts[-1].isdigit():
+        shared = str(Path(*parts[:-1]) / "shared")
+    if shared is None:
+        yield
+        return
+    os.makedirs(shared, exist_ok=True)
+    os.environ["TRITON_CACHE_DIR"] = shared
+    try:
+        yield
+    finally:
+        assert orig is not None
+        os.environ["TRITON_CACHE_DIR"] = orig
+
+
+def _shard_triton(
+    items: list[Any], slot: int, n: int, idx: int
+) -> tuple[list[Any], list[Any], int]:
+    p1, p2 = [], []
+    for kernel, keys in items:
+        own, peers = [], [[] for _ in range(n)]
+        for k in keys:
+            (own if idx % n == slot else peers[idx % n]).append(k)
+            idx += 1
+        if own:
+            p1.append((kernel, own))
+        if rest := [k for s in range(1, n) for k in peers[(slot + s) % n]]:
+            p2.append((kernel, rest))
+    return p1, p2, idx
+
+
 class JitWarmupRegistry:
     """Collect and compile JIT kernels selected during runner setup."""
 
@@ -1056,6 +1120,14 @@ class JitWarmupRegistry:
             compile_triton_warmup,
         )
 
+        slot, n, bgrp = _get_intra_node_shard(self.vllm_config)
+
+        def sync() -> None:
+            if bgrp is not None:
+                import torch.distributed as dist
+
+                dist.barrier(group=bgrp)
+
         kernel_items: list[tuple[VllmJitKernel[Any], dict[Any, None]]] = []
         for kernel, registrations in self._registrations.items():
             compile_keys: dict[Any, None] = {}
@@ -1073,6 +1145,7 @@ class JitWarmupRegistry:
                 kernel_items.append((kernel, compile_keys))
 
         if not kernel_items:
+            sync()
             return
 
         parallel_items: list[tuple[VllmJitKernel[Any], dict[Any, None]]] = []
@@ -1095,20 +1168,34 @@ class JitWarmupRegistry:
             unit="kernel",
         ) as progress:
 
-            def compile_kernels(
-                items: list[tuple[VllmJitKernel[Any], dict[Any, None]]],
-            ) -> None:
+            def compile_kernels(items: list[Any], tick: bool = True) -> None:
                 for kernel, compile_keys in items:
                     progress.set_postfix_str(
                         f"{kernel.__class__.__name__} ({len(compile_keys)} keys)",
                         refresh=False,
                     )
                     kernel.compile_many(compile_keys)
-                    progress.update()
+                    if tick:
+                        progress.update()
 
-            if parallel_items:
-                compile_triton_warmup(
-                    lambda: compile_kernels(parallel_items),
-                    sum(len(keys) for _, keys in parallel_items),
-                )
-            compile_kernels(serial_items)
+            def run_triton(par: list[Any], ser: list[Any], tick: bool = True) -> None:
+                if par:
+                    compile_triton_warmup(
+                        lambda: compile_kernels(par, tick), sum(len(k) for _, k in par)
+                    )
+                compile_kernels(ser, tick)
+
+            t_ser = [x for x in serial_items if isinstance(x[0], VllmTritonJitKernel)]
+            other = [x for x in serial_items if x not in t_ser]
+            if n > 1 and (parallel_items or t_ser):
+                with _node_shared_triton_cache():
+                    p1_p, p2_p, off = _shard_triton(parallel_items, slot, n, 0)
+                    p1_s, p2_s, _ = _shard_triton(t_ser, slot, n, off)
+                    run_triton(p1_p, p1_s, False)
+                    sync()
+                    run_triton(p2_p, p2_s, False)
+                    progress.update(len(parallel_items) + len(t_ser))
+            else:
+                run_triton(parallel_items, t_ser)
+                sync()
+            compile_kernels(other)
