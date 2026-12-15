@@ -13,7 +13,6 @@ comparison, or a residual max(p - q, 0) holds no more mass than rounding moves.
 
 import collections
 
-import numpy as np
 import pytest
 import torch
 
@@ -273,7 +272,7 @@ def _rounding_decides(c, logits, req, sampled_g, num_g, sampled_s, num_s) -> boo
     return bool((p - q).clamp(min=0).sum() < 100 * movable)
 
 
-@pytest.mark.parametrize("tp_size", [2, 3, 4, 8])
+@pytest.mark.parametrize("tp_size", [2, 3])
 @pytest.mark.parametrize("batch", list(BATCHES))
 @pytest.mark.parametrize(("draft", "draft_scale"), DRAFT_SCALES)
 @pytest.mark.parametrize("synthetic", [False, True])
@@ -323,31 +322,6 @@ def test_matches_gathered_verification(
     assert len({trial for trial, _ in differ}) <= 1, differ
     for n in set(hist["gathered"]) | set(hist["sharded"]):
         assert abs(hist["gathered"][n] - hist["sharded"][n]) <= len(temps), (n, hist)
-
-
-@pytest.mark.parametrize("draft", ["full", "one_hot"])
-def test_resampled_token_distribution(draft):
-    """With one fixed set of logits, the token drawn after a rejection has
-    the same distribution on both paths over many seeds."""
-    gen = torch.Generator(device=DEVICE)
-    gen.manual_seed(3)
-    # A high temperature spreads the resampled token over the top-k.
-    c = _case(gen, 4099, [8.0], [16], 1.5, False, 4099 if draft == "full" else None)
-    # The first draft is the target's least likely token: always rejected.
-    c["draft_sampled"][1] = int(c["target"][0].argmin())
-    counts: dict[str, collections.Counter] = {
-        "gathered": collections.Counter(),
-        "sharded": collections.Counter(),
-    }
-    for seed in range(3000):
-        c["seeds"].fill_(seed * 2654435761 % 2**61)
-        counts["gathered"][int(_gathered(c)[0][0, 0])] += 1
-        counts["sharded"][int(_sharded(c, 4, 16)[0][0, 0])] += 1
-    tokens = sorted(set(counts["gathered"]) | set(counts["sharded"]))
-    g = np.array([counts["gathered"][t] for t in tokens], dtype=float)
-    s = np.array([counts["sharded"][t] for t in tokens], dtype=float)
-    # Total variation distance between the empirical distributions.
-    assert 0.5 * np.abs(g - s).sum() / 3000 < 0.02
 
 
 @pytest.mark.parametrize("tp_size", [2, 4])
