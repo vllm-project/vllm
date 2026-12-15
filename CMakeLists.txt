@@ -289,13 +289,6 @@ if(VLLM_GPU_LANG STREQUAL "HIP")
   list(APPEND VLLM_GPU_FLAGS "--offload-compress")
 endif()
 
-# Enable the SM100 CUTLASS paths for SM107 targets (see the header).
-#
-if(VLLM_GPU_LANG STREQUAL "CUDA")
-  list(APPEND VLLM_GPU_FLAGS "-include"
-    "${CMAKE_CURRENT_SOURCE_DIR}/csrc/cutlass_extensions/sm107_compat.h")
-endif()
-
 #
 # Set CUDA include flags for CXX compiler.
 #
@@ -600,7 +593,7 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
     SET(CUTLASS_ENABLE_HEADERS_ONLY ON CACHE BOOL "Enable only the header library")
 
     # Set CUTLASS_REVISION. Used for FetchContent. Also fixes some bogus messages when building.
-    set(CUTLASS_REVISION "v4.7.1")
+    set(CUTLASS_REVISION "v4.8.1")
 
     # Use the specified CUTLASS source directory for compilation if VLLM_CUTLASS_SRC_DIR is provided
     if (DEFINED ENV{VLLM_CUTLASS_SRC_DIR})
@@ -639,7 +632,8 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
     # Arch sets shared by the kernels below, see cuda_archs_for_compiler.
     set(SM100_ARCHS
       12.8: 10.0a 10.1a 10.3a
-      13.0: 10.0f 10.7f 11.0f # 10.0f overrides 10.0a and 10.3a
+      13.0: 10.0f 11.0f # 10.0f overrides 10.0a and 10.3a
+      13.4: 10.7f
     )
     set(SM120_ARCHS
       12.8: 12.0a 12.1a
@@ -1457,12 +1451,13 @@ if(VLLM_GPU_LANG STREQUAL "HIP")
       "csrc/rocm/moe_w4a8_decode_rdna3.cu")
   endif()
 
-  # RDNA3.5 attention kernels (gfx1151 only).
+  # RDNA attention kernels (gfx1150, gfx1151, gfx1152, gfx1153; RDNA4: gfx1200,
+  # gfx1201).
   set(VLLM_ROCM_HAS_RDNA_ATTN OFF)
-  if("gfx1151" IN_LIST VLLM_GPU_ARCHES)
+  include(cmake/rocm_rdna_attn.cmake)
+  rdna_attn_targets(VLLM_RDNA_ATTN_TARGETS)
+  if(VLLM_RDNA_ATTN_TARGETS)
     set(VLLM_ROCM_HAS_RDNA_ATTN ON)
-    include(cmake/rocm_rdna_attn.cmake)
-    rdna_attn_target(_rocm_C_rdna_attn "gfx1151")
     list(APPEND VLLM_ROCM_EXT_SRC "csrc/rocm/rdna_registry.cu")
   endif()
 
@@ -1483,7 +1478,7 @@ if(VLLM_GPU_LANG STREQUAL "HIP")
     target_compile_definitions(_rocm_C PRIVATE VLLM_ROCM_GFX115X)
   endif()
   if(VLLM_ROCM_HAS_RDNA_ATTN)
-    target_link_libraries(_rocm_C PRIVATE _rocm_C_rdna_attn)
+    target_link_libraries(_rocm_C PRIVATE ${VLLM_RDNA_ATTN_TARGETS})
     target_compile_definitions(_rocm_C PRIVATE VLLM_ROCM_RDNA_ATTN)
   endif()
   if(VLLM_ROCM_HAS_GFX11)
