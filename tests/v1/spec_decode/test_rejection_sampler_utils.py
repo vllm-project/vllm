@@ -1466,8 +1466,6 @@ def test_greedy_drafts_are_verified_against_the_watermarked_sample(monkeypatch):
     expected = watermarked_samples()
     greedy = target_logits.view(num_reqs, K + 1, vocab_size).argmax(dim=-1)
     drafts[3, 1:] = greedy[3, :K]
-    # Request 0 accepts every draft, request 1 rejects the second, request 2 the
-    # first and request 3 is an ordinary greedy request that rejects the second.
     drafts[1, 2] = (expected[1, 1] + 1) % vocab_size
     drafts[2, 1] = (expected[2, 0] + 1) % vocab_size
     drafts[3, 2] = (greedy[3, 1] + 1) % vocab_size

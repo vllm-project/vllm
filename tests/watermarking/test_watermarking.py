@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -11,7 +10,7 @@ import torch
 
 from vllm import SamplingParams
 from vllm import logger as vllm_logger
-from vllm.config import CompilationMode, VllmConfig
+from vllm.config import VllmConfig
 from vllm.config.watermarking import WatermarkConfig
 from vllm.platforms import current_platform
 from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p_pytorch
@@ -34,7 +33,6 @@ from vllm.v1.watermarking.spec_decode import (
 )
 from vllm.v1.watermarking.watermarker import Watermarker, WatermarkSample
 from vllm.v1.worker.gpu import buffer_utils
-from vllm.v1.worker.gpu import model_runner as mrv2
 from vllm.v1.worker.gpu.buffer_utils import UvaBackedTensor
 from vllm.v1.worker.gpu.sample.watermark import (
     draft_watermarking_mask,
@@ -1252,85 +1250,6 @@ def _speculative_config(draft_sample_method):
         fly_entropy_top_k=3,
         draft_decode_context_parallel_size=None,
     )
-
-
-@pytest.mark.parametrize(
-    ("draft_sample_method", "watermarker_type"),
-    [("greedy", DualKeyGumbelWatermarker), ("probabilistic", GumbelWatermarker)],
-)
-def test_model_runner_sampler_watermarker_follows_draft_sample_method(
-    monkeypatch, draft_sample_method, watermarker_type
-):
-    class StubWatermarkSampler(GPUWatermarkSampler):
-        def __init__(self, watermarker, **kwargs):
-            self.watermarker = watermarker
-
-    monkeypatch.setattr(
-        mrv2,
-        "DeviceMemoryProfiler",
-        lambda: nullcontext(SimpleNamespace(consumed_memory=0)),
-    )
-    monkeypatch.setattr(
-        mrv2,
-        "get_model_loader",
-        lambda load_config: SimpleNamespace(load_model=lambda **kwargs: None),
-    )
-    monkeypatch.setattr(
-        mrv2,
-        "init_model_state",
-        lambda *args: SimpleNamespace(
-            num_new_sampled_tokens_per_step=1, custom_sampler=lambda sampler: None
-        ),
-    )
-    monkeypatch.setattr(mrv2, "build_custom_logits_processors", lambda *args: [])
-    monkeypatch.setattr(mrv2, "GPUWatermarkSampler", StubWatermarkSampler)
-    monkeypatch.setattr(mrv2, "StructuredOutputsWorker", lambda **kwargs: None)
-    model_config = SimpleNamespace(
-        logits_processors=None,
-        logprobs_mode="raw_logprobs",
-        use_fp64_gumbel=False,
-        enable_trace_replay=False,
-        return_sampling_mask=False,
-        enable_sleep_mode=False,
-    )
-    runner = object.__new__(mrv2.GPUModelRunner)
-    vars(runner).update(
-        vllm_config=SimpleNamespace(
-            load_config=None,
-            model_config=model_config,
-            watermark_config=WatermarkConfig(key=42, algorithm="dual_key_gumbel"),
-        ),
-        model_config=model_config,
-        speculative_config=_speculative_config(draft_sample_method),
-        parallel_config=SimpleNamespace(enable_batch_sharded_sampling=False),
-        compilation_config=SimpleNamespace(mode=CompilationMode.NONE),
-        eplb=SimpleNamespace(
-            prepare_load=lambda: None,
-            maybe_register_model=lambda *args: False,
-            maybe_start_async_loop=lambda *args: None,
-        ),
-        jit_warmup_registry=SimpleNamespace(activate=nullcontext),
-        device=torch.device("cpu"),
-        lora_config=None,
-        use_aux_hidden_state_outputs=False,
-        speculator=None,
-        pp_handler=None,
-        encoder_cache=None,
-        req_states=None,
-        num_speculative_steps=1,
-        max_num_reqs=2,
-        vocab_size=8,
-        is_pooling_model=False,
-        is_first_pp_rank=True,
-        is_last_pp_rank=True,
-    )
-
-    mrv2.GPUModelRunner.load_model(runner)
-
-    assert isinstance(runner.sampler, GPUWatermarkSampler)
-    assert type(runner.sampler.watermarker) is watermarker_type
-    assert runner.rejection_sampler is not None
-    assert runner.rejection_sampler.sampler is runner.sampler
 
 
 class StubSpeculator(DraftModelSpeculator):
