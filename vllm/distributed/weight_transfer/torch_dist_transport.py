@@ -76,13 +76,14 @@ def _reap_process_group(pending: list["ProcessGroup"]) -> threading.Thread:
     return thread
 
 
-class _TransferGroupHandle:
-    """Stand-in for `StatelessProcessGroup` on the `.group` attribute.
+class _DummyTransferGroup:
+    """Dummy `.group` attribute, like the one `PyNcclCommunicator` has.
 
-    Trainers reach into `communicator.group` to drop the rendezvous store and
-    the socket behind it when they are done (TRL's `close_communicator` does),
-    so the attribute has to exist and take assignment. A torch process group
-    holds no such objects once the group is up, so both fields are inert here.
+    On `PyNcclCommunicator`, `.group` owns a TCP store and a socket, and TRL
+    frees them by setting `communicator.group.store = None`. This transport has
+    no store, so both fields are just `None`; without the attribute that line
+    fails with `AttributeError: 'TorchDistTransport' object has no attribute
+    'group'`.
     """
 
     def __init__(self, process_group: "ProcessGroup") -> None:
@@ -122,7 +123,7 @@ class TorchDistTransport:
         self.rank = rank
         self.world_size = world_size
         self.backend = backend
-        self.group = _TransferGroupHandle(process_group)
+        self.group = _DummyTransferGroup(process_group)
         self._reaper: threading.Thread | None = None
         # This transport either transfers or raises; it never degrades to the
         # no-op state `PyNcclCommunicator` falls back to.
@@ -192,23 +193,11 @@ class TorchDistTransport:
         )
         with ctx:
             dist.broadcast(tensor, group_src=src, group=self.process_group)
-        self._rendezvous()
-
-    def _rendezvous(self) -> None:
-        """Re-couple the two ends of the transfer after one broadcast.
-
-        A collective with `async_op=False` only orders the calling stream
-        against the transport's; the host returns before the data has landed.
-        Nothing else throttles the sender, so it enqueues its whole stream of
-        tensors while the receiver is still loading the first one -- and some
-        backends (oneCCL, behind `xccl`) then deadlock: once the two ends have
-        drifted apart by more than a handful of collectives, none of them ever
-        completes and both ranks spin in the next device synchronization. One
-        barrier per broadcast bounds the drift at a single collective. A full
-        update round issues a few hundred of them, and their cost has not been
-        isolated from the transfer itself; if it proves material the bound can be
-        loosened to every Nth broadcast rather than dropped.
-        """
+        # `broadcast` returns before the peer has the data, so the sender can run
+        # ahead, and oneCCL deadlocks once the two ends are more than a few
+        # broadcasts apart. Waiting for the peer after each one keeps them in
+        # step. Cost on 2x B60: ~0.2% of a packed transfer (a few broadcasts),
+        # 3-14% unpacked (one per tensor, 1-8 GB of weights).
         dist.barrier(group=self.process_group)
 
     def destroy(self) -> None:
