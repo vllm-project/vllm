@@ -524,6 +524,7 @@ def test_shared_host_pool_tracks_successful_registrations(
     config = SimpleNamespace(
         instance_id="test",
         parallel_config=SimpleNamespace(data_parallel_index=0, local_world_size=1),
+        kv_transfer_config=None,
     )
     context = (
         pytest.raises(RuntimeError, match="cudaHostRegister failed")
