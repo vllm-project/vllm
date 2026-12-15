@@ -48,6 +48,9 @@ from tests.v1.engine.test_persistent_state_engine import (
     load_stub_models,
 )
 from vllm import LLM, SamplingParams
+from vllm.config import VllmConfig
+from vllm.config.ec_manager_config import EncoderCacheManagerConfig
+from vllm.engine.arg_utils import EngineArgs
 from vllm.exceptions import VLLMValidationError
 from vllm.inputs import TokensPrompt
 from vllm.lora.request import LoRARequest
@@ -377,3 +380,23 @@ class _ProcessClient:
     def abort_requests(self, request_ids: list[str]) -> None:
         for request_id in request_ids:
             self.running.pop(request_id, None)
+
+
+def test_input_driven_model_refuses_a_custom_encoder_cache_manager():
+    """A custom manager could keep entries that no request references."""
+    base = EngineArgs(**_engine_kwargs(INPUT_DRIVEN_ARCH)).create_engine_config()
+    manager_cls = "vllm.v1.core.encoder_cache_manager.EncoderCacheManager"
+
+    with pytest.raises(
+        ValueError,
+        match="ec_manager_config.encoder_cache_manager_cls is not supported "
+        "for this model",
+    ):
+        VllmConfig(
+            model_config=base.model_config,
+            cache_config=base.cache_config,
+            scheduler_config=base.scheduler_config,
+            ec_manager_config=EncoderCacheManagerConfig(
+                encoder_cache_manager_cls=manager_cls
+            ),
+        )

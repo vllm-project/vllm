@@ -405,7 +405,7 @@ LARGE = {"max_model_len": 1024, "max_num_batched_tokens": 2048}
 ENCODER_CACHE = 600
 """An encoder cache just above one llava image, below the input budget."""
 CACHED_IMAGE = "cached-image"
-"""An image that `image_scheduler` leaves in the encoder cache with
+"""An image that `hold_cached_image` has a request reference in a step, with
 `CACHED_EMBEDS` embeddings."""
 CACHED_EMBEDS = 350
 REUSED_EMBEDS = 200
@@ -426,34 +426,46 @@ def with_images(
     )
 
 
-def leave_in_encoder_cache(scheduler, identifier: str, num_embeds: int) -> None:
-    """Run a plain request whose image is `identifier` with `num_embeds`
-    embeddings, so that the encoder cache holds the image and no request
-    references it."""
-    owner = with_images(
-        f"{identifier}-owner",
-        num_embeds + 10,
-        (identifier, 5, num_embeds),
-        resumable=False,
+def hold_cached_image(scheduler, after: int = 0) -> None:
+    """Have a request reference `CACHED_IMAGE` with `CACHED_EMBEDS` embeddings
+    in a step, ahead of the inputs added after this call. The encoder cache of
+    an input-driven model keeps no entry that no request references, so a
+    reused identifier meets the entry only in the step that holds it.
+
+    Args:
+        scheduler: The scheduler of an input-driven llava model.
+        after: The number of steps before the one that holds the image. With
+            0 a plain request holds it in the next step; otherwise the stream
+            `holder`, opened now and closed after the image, runs a one-token
+            input in each of those steps, which keeps it ahead of the streams
+            opened after it in `running`.
+
+    """
+    image = (CACHED_IMAGE, 5, CACHED_EMBEDS)
+    if not after:
+        scheduler.add_request(
+            with_images("holder", CACHED_EMBEDS + 10, image, resumable=False)
+        )
+        return
+    open_input_driven(
+        scheduler,
+        "holder",
+        *([1] * after),
+        with_images("holder", CACHED_EMBEDS + 10, image, continuation=True),
     )
-    scheduler.add_request(owner)
-    rows_step(scheduler)
-    assert owner.is_finished()
+    scheduler.add_request(close("holder"))
 
 
 def image_scheduler(monkeypatch: pytest.MonkeyPatch, **kwargs):
-    """A scheduler of an input-driven llava model whose encoder cache of
-    `ENCODER_CACHE` embeddings holds `CACHED_IMAGE` (`leave_in_encoder_cache`);
-    `kwargs` go to `make_scheduler`."""
-    scheduler = make_scheduler(
+    """A scheduler of an input-driven llava model whose encoder cache holds
+    `ENCODER_CACHE` embeddings; `kwargs` go to `make_scheduler`."""
+    return make_scheduler(
         monkeypatch,
         facts=INPUT_DRIVEN_FACTS,
         model=LLAVA,
         encoder_cache_size=ENCODER_CACHE,
         **{**LARGE, **kwargs},
     )
-    leave_in_encoder_cache(scheduler, CACHED_IMAGE, CACHED_EMBEDS)
-    return scheduler
 
 
 def reusing_cached_image(req_id: str, **kwargs) -> Request:
