@@ -2,8 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Helpers for reading and editing PyTorch's allocator configuration.
 
-Torch's allocator config is parsed as a whole: `parseArgs` resets every
-option that is not explicitly present in the string it is handed. Writing a
+Torch's allocator config is parsed as a whole: `parseArgs` resets several
+options that are not explicitly present in the string it is handed. Writing a
 single field therefore silently drops the rest of the user's configuration,
 for the remainder of the process:
 
@@ -31,6 +31,7 @@ ALLOC_CONF_ENV_VARS = (
 )
 
 EXPANDABLE_SEGMENTS = "expandable_segments"
+LARGE_SEGMENT_SIZE = "large_segment_size_mb"
 
 
 def alloc_conf_from_env(
@@ -88,6 +89,21 @@ def with_conf_flag(conf: str, key: str, enabled: bool) -> str:
             return ",".join(fields)
     fields.append(want)
     return ",".join(fields)
+
+
+def can_override_large_segment_size(conf: str) -> bool:
+    # Both split limits must be at least as large as the segment size.
+    protected = (LARGE_SEGMENT_SIZE, "max_split_size_mb", "max_non_split_rounding_mb")
+    return not any(key in conf for key in protected)
+
+
+def restore_default_large_segment_size(conf: str) -> str:
+    # PyTorch retains the last segment size when omitted. Reset it explicitly
+    # before removing our override from the reported allocator configuration.
+    fields = [f for f in conf.split(",") if f.partition(":")[0] != LARGE_SEGMENT_SIZE]
+    restored = ",".join(fields)
+    set_alloc_conf(f"{restored},{LARGE_SEGMENT_SIZE}:20")
+    return restored
 
 
 def expandable_segments_enabled_from_env(

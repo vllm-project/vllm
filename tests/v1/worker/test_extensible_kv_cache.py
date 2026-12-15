@@ -10,7 +10,11 @@ import torch
 
 from tests.v1.core.utils import full_layer, new_kv_cache_group
 from vllm.config import ModelConfig, VllmConfig
-from vllm.device_allocator.alloc_conf import expandable_segments_enabled
+from vllm.device_allocator.alloc_conf import (
+    current_alloc_conf,
+    expandable_segments_enabled,
+    set_alloc_conf,
+)
 from vllm.platforms import current_platform
 from vllm.platforms.interface import Platform
 from vllm.utils.vmm_driver import vmm_unavailable_reason
@@ -539,6 +543,31 @@ def test_capped_torch_serves_a_tensor_whose_cached_block_was_split(vmm):
     finally:
         kv_cache.free()
     assert expandable_segments_enabled() == expandable
+
+
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm allocator policy")
+def test_large_segment_size_follows_kv_cache_cap(vmm, monkeypatch):
+    """Releasing the cap must allow the next worker's 21 MiB split limit."""
+    monkeypatch.setenv("VLLM_ROCM_LARGE_SEGMENT_SIZE_MB", "64")
+    config, _ = _make_config(KVCacheLayout.LBNHC)
+    cache = ExtensibleKVCache(config, DEVICE, KVCacheLayout.LBNHC)
+    original = current_alloc_conf()
+    try:
+        cache.commit(NUM_BLOCKS)
+        cache.set_torch_memory_limit(torch.accelerator.get_memory_info(DEVICE)[1])
+        assert "large_segment_size_mb:64" in current_alloc_conf()
+        cache.release_physical()
+        assert "large_segment_size_mb" not in current_alloc_conf()
+        cache.recommit()
+        assert "large_segment_size_mb:64" in current_alloc_conf()
+    finally:
+        cache.free()
+    # PyTorch can retain the size even after it disappears from the string.
+    try:
+        set_alloc_conf("max_split_size_mb:21")
+        assert "max_split_size_mb:21" in current_alloc_conf()
+    finally:
+        set_alloc_conf(original)
 
 
 def _make_mixed_config(num_blocks: int = NUM_BLOCKS):

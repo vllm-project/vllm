@@ -13,12 +13,16 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 
+from vllm import envs
 from vllm.config.kv_transfer import KVCacheAccess
 from vllm.device_allocator.alloc_conf import (
     EXPANDABLE_SEGMENTS,
+    LARGE_SEGMENT_SIZE,
     alloc_conf_from_env,
+    can_override_large_segment_size,
     current_alloc_conf,
     expandable_segments_enabled,
+    restore_default_large_segment_size,
     set_alloc_conf,
     with_conf_flag,
 )
@@ -97,6 +101,8 @@ class ExtensibleKVCache:
     block stride, possibly padded apart by `pad_kv_cache_segments`), one
     overall for block-outermost. Host-resident tensors live outside it.
     """
+
+    _overrode_segment_size = False
 
     def __init__(
         self,
@@ -404,8 +410,8 @@ class ExtensibleKVCache:
         rather than taking memory other allocations need.
 
         On ROCm, torch allocates from expandable segments while capped, whose
-        free memory it can release in 20 MiB chunks. Otherwise a small tensor
-        placed in a cached block keeps the rest of the block reserved, and a
+        free memory it can release in chunks (20 MiB by default). Otherwise a
+        small tensor in a cached block keeps the rest of the block reserved, and a
         larger request fails at the cap with that memory free. An
         `expandable_segments` setting in the environment is left alone.
         """
@@ -420,17 +426,35 @@ class ExtensibleKVCache:
         if current_platform.is_rocm():
             self._set_expandable_segments(num_bytes is not None)
 
-    @staticmethod
-    def _set_expandable_segments(enabled: bool) -> None:
-        if EXPANDABLE_SEGMENTS in alloc_conf_from_env():
-            return
-        if expandable_segments_enabled() is (not enabled):
-            if not enabled:
-                # Torch does not reuse cached expandable blocks once it is off.
-                torch.accelerator.empty_cache()
-            set_alloc_conf(
-                with_conf_flag(current_alloc_conf(), EXPANDABLE_SEGMENTS, enabled)
-            )
+    def _set_expandable_segments(self, enabled: bool) -> None:
+        restoring = not enabled and self._overrode_segment_size
+        if not restoring:
+            if EXPANDABLE_SEGMENTS in alloc_conf_from_env():
+                return
+            current = expandable_segments_enabled()
+            if current is None or current == enabled:
+                return
+
+        conf = with_conf_flag(current_alloc_conf(), EXPANDABLE_SEGMENTS, enabled)
+        if enabled:
+            size_mb = envs.VLLM_ROCM_LARGE_SEGMENT_SIZE_MB
+            if (
+                size_mb is not None
+                and torch.cuda.memory.get_allocator_backend() == "native"
+                and can_override_large_segment_size(conf)
+            ):
+                if size_mb <= 10:
+                    raise ValueError("VLLM_ROCM_LARGE_SEGMENT_SIZE_MB must exceed 10")
+                set_alloc_conf(f"{conf},{LARGE_SEGMENT_SIZE}:{size_mb}")
+                self._overrode_segment_size = True
+                return
+        else:
+            # Torch does not reuse cached expandable blocks once it is off.
+            torch.accelerator.empty_cache()
+            if restoring:
+                conf = restore_default_large_segment_size(conf)
+                self._overrode_segment_size = False
+        set_alloc_conf(conf)
 
     def free(self) -> None:
         # The process may start another engine, which must not inherit the cap.
