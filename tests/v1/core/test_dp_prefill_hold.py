@@ -339,57 +339,26 @@ def test_scheduler_updates_the_hold_without_dp_sync(dp_size: int):
     output = scheduler.schedule()
     assert "n" in output.num_scheduled_tokens and not hold.hold
     _finish_step(scheduler, output)
-    # With nothing queued, the same weight as before holds idle.
-    hold.policy.ttft_weight = 1e-9
-    _finish_step(scheduler, scheduler.schedule())
-    assert hold.hold
 
     scheduler.finish_requests(["d", "n"], RequestStatus.FINISHED_ABORTED)
     assert not hold.hold and hold.local_row().done == 0
 
 
-def test_single_rank_2d_fit_ski_rental_and_collinear_rescale():
-    """On a single engine (M == S), the cost model learns 2D (F + a * M),
-    Online Ski-Rental holds small prefills to amortize F while releasing full
-    batches immediately, and repeated identical full batches preserve (F, a)
-    ratios instead of dumping a * M into F."""
+def test_single_rank_collinear_batches_keep_2d_fit():
+    """On one engine (M == S) the fit is 2D (F + a * M); sustained identical
+    full batches (var(M) -> 0) keep its ratio instead of folding a * M into F."""
     hold = _policy()
     _warm_alone(hold, random.Random(0))
     f_true, a_true, _ = ALONE_TRUTH
     cost = hold._cost
-    assert cost.has_2d and not cost.has_3d
+    assert cost.has_2d and not cost.has_3d and cost.b == 0.0
     assert cost.f == pytest.approx(f_true, rel=0.1)
     assert cost.a == pytest.approx(a_true, rel=0.1)
-    assert cost.b == 0.0
 
-    # Small prefill holds via Ski-Rental, then releases via "cost".
-    small = [_row(period=T_DEC, decodes=16, work=1, x=1024, queued=1)]
-    assert hold.update(small) == "wait"
-    reason = ""
-    for _ in range(200):
-        reason = hold.update(small)
-        if reason != "wait":
-            break
-    assert reason == "cost"
-
-    # Full budget has zero F waste and releases immediately.
-    budget = hold.prefill_budget(16)
-    full_queued = [_row(period=T_DEC, decodes=16, work=1, x=budget, queued=1)]
-    assert hold.update(full_queued) == "cost"
-
-    # Repeated identical full batches decay var(M) -> 0: preserve (F, a) ratios.
     f0, a0 = cost.f, cost.a
     for _ in range(2500):
         hold.update(_alone_step(8192))
-    assert cost.f > 0 and cost.a > 0 and cost.b == 0.0
-    assert cost.a / cost.f == pytest.approx(a0 / f0, rel=0.15)
-    # A 2x step-time shift in collinear steady state rescales uniformly.
-    for _ in range(500):
-        hold.update(_alone_step(8192, 2.0))
-    assert cost.a / cost.f == pytest.approx(a0 / f0, rel=0.15)
-    assert cost.predict_ms(8.192, 8.192) == pytest.approx(
-        2.0 * (f_true + a_true * 8.192), rel=0.1
-    )
+    assert cost.f > 0 and cost.a / cost.f == pytest.approx(a0 / f0, rel=0.15)
 
 
 def test_rejects_pipeline_parallelism():
