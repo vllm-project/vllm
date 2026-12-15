@@ -784,7 +784,7 @@ fn resolve_dmm_family(
         return Ok(None);
     }
     Ok(Some(Family {
-        kwargs: (row.kwargs).unwrap_or_else(|| kwargs::engine_fields(Arc::clone(&processor))),
+        kwargs: kwargs::engine_fields(Arc::clone(&processor)),
         processor,
         placeholders: (row.placeholders)
             .map(|id| id.and_then(|id| tokenizer.id_to_token(id as u32))),

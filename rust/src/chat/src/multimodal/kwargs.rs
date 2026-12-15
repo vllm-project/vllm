@@ -40,8 +40,6 @@ pub(crate) type ItemKwargs = Arc<dyn Fn(&mut Batch, usize) -> Result<MmKwargsIte
 
 /// How this frontend serves a family dmm resolves.
 pub(super) struct DmmRow {
-    /// The family's own kwargs; `None` takes dmm's engine fields.
-    pub kwargs: Option<ItemKwargs>,
     /// The template placeholder token id of each modality it takes (image,
     /// video, audio).
     pub placeholders: [Option<i32>; 3],
@@ -94,9 +92,8 @@ pub(super) fn dmm_spec_patch(model_type: &str) -> Value {
 /// serve. `sampling_rate` is the checkpoint's audio feature extractor rate.
 pub(super) fn dmm_family(spec: &ProcessorSpec, sampling_rate: Option<u32>) -> Option<DmmRow> {
     let ids = spec.model_facts().ok()?.token_ids;
-    let image_only = [Some(ids.image), None, None];
     let mut video_frames = None;
-    let (kwargs, placeholders): (Option<ItemKwargs>, _) = match spec {
+    let placeholders = match spec {
         ProcessorSpec::QwenVl(spec) => {
             let video = spec.video.as_ref().map(|video| video.video_token_id);
             if video.is_some() {
@@ -105,7 +102,7 @@ pub(super) fn dmm_family(spec: &ProcessorSpec, sampling_rate: Option<u32>) -> Op
                     video::even_rounded(total, fps, requested.unwrap_or(QWEN3_VL_VIDEO_FPS))
                 }) as FrameSampler);
             }
-            (None, [Some(ids.image), video, None])
+            [Some(ids.image), video, None]
         }
         ProcessorSpec::Glm5NextImage(_) => {
             let rule = spec.frame_rule().ok().flatten();
@@ -118,7 +115,7 @@ pub(super) fn dmm_family(spec: &ProcessorSpec, sampling_rate: Option<u32>) -> Op
                     },
                 ) as FrameSampler);
             }
-            (None, [Some(ids.image), rule.and(ids.video), None])
+            [Some(ids.image), rule.and(ids.video), None]
         }
         ProcessorSpec::KimiK25(_)
         | ProcessorSpec::KimiK3(_)
@@ -128,10 +125,10 @@ pub(super) fn dmm_family(spec: &ProcessorSpec, sampling_rate: Option<u32>) -> Op
         | ProcessorSpec::LlavaNext(_)
         | ProcessorSpec::Phi3V(_)
         | ProcessorSpec::Step3Vl(_)
-        | ProcessorSpec::NemotronVl(_) => (None, image_only),
-        ProcessorSpec::Llama4(spec) => (None, [Some(spec.image_id), None, None]),
-        ProcessorSpec::MuseSpark(_) => (None, image_only),
-        ProcessorSpec::Inkling(_) => (None, image_only),
+        | ProcessorSpec::NemotronVl(_)
+        | ProcessorSpec::MuseSpark(_)
+        | ProcessorSpec::Inkling(_) => [Some(ids.image), None, None],
+        ProcessorSpec::Llama4(spec) => [Some(spec.image_id), None, None],
         ProcessorSpec::MuseSparkOmni(spec) => {
             if let Some(video) = spec.video.clone() {
                 video_frames = Some(Arc::new(move |total, fps, _, requested: &VideoOptions| {
@@ -143,19 +140,15 @@ pub(super) fn dmm_family(spec: &ProcessorSpec, sampling_rate: Option<u32>) -> Op
                     video.frame_indices(total, fps)
                 }) as FrameSampler);
             }
-            (
-                None,
-                [
-                    Some(ids.image),
-                    ids.video,
-                    spec.audio.as_ref().map(|audio| audio.audio_token_id),
-                ],
-            )
+            [
+                Some(ids.image),
+                ids.video,
+                spec.audio.as_ref().map(|audio| audio.audio_token_id),
+            ]
         }
         _ => return None,
     };
     Some(DmmRow {
-        kwargs,
         placeholders,
         tags_images: matches!(spec, ProcessorSpec::Phi3V(_)),
         audio_rate: matches!(spec, ProcessorSpec::MuseSparkOmni(_))
@@ -183,7 +176,10 @@ pub(super) fn engine_fields(processor: Arc<dyn MmFamilyProcessor>) -> ItemKwargs
         let mut kwargs = Kwargs::default();
         for mut field in processor.engine_fields(item)? {
             if field.layout == FieldLayout::List {
-                kwargs = kwargs.list(&field.name, field.keep_on_cpu, plain_ints(&field.value)?);
+                let batched = MmField::Batched(MmBatchedField {
+                    keep_on_cpu: field.keep_on_cpu,
+                });
+                kwargs = kwargs.insert(&field.name, plain_ints(&field.value)?, batched);
                 continue;
             }
             let value = match field.value.data {
@@ -263,12 +259,6 @@ impl Kwargs {
     pub fn batched(self, key: &str, keep_on_cpu: bool, tensor: WireTensor) -> Self {
         let field = MmField::Batched(MmBatchedField { keep_on_cpu });
         self.insert(key, MmKwargValue::Tensor(tensor), field)
-    }
-
-    /// One int or list of ints per item, which the engine gathers into a list
-    /// and never stacks.
-    pub fn list(self, key: &str, keep_on_cpu: bool, value: MmKwargValue) -> Self {
-        self.insert(key, value, MmField::Batched(MmBatchedField { keep_on_cpu }))
     }
 
     /// A tensor the engine concatenates with other items' along axis 0.

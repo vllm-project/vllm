@@ -14,7 +14,8 @@ use std::io::Cursor;
 
 use anyhow::Result;
 use base64::Engine as _;
-use image::{DynamicImage, ImageFormat, Rgb, RgbImage, Rgba, RgbaImage};
+use image::codecs::jpeg::JpegEncoder;
+use image::{DynamicImage, ImageEncoder as _, ImageFormat, Rgb, RgbImage, Rgba, RgbaImage};
 use serial_test::file_serial;
 use sha2::{Digest as _, Sha256};
 use vllm_chat::{
@@ -119,22 +120,20 @@ fn png_data_url(image: &DynamicImage) -> String {
     format!("data:image/png;base64,{data}")
 }
 
-/// `image` as a JPEG with an APP1 segment after SOI whose EXIF Orientation is 6.
+/// `image` as a JPEG whose EXIF Orientation is 6.
 fn exif_jpeg_data_url(image: &DynamicImage) -> String {
-    let mut jpeg = Cursor::new(Vec::new());
-    image.write_to(&mut jpeg, ImageFormat::Jpeg).expect("encode JPEG");
-    let jpeg = jpeg.into_inner();
-    let app1 = [
-        0xFF, 0xE1, 0x00, 0x22, // APP1, length 34
-        b'E', b'x', b'i', b'f', 0x00, 0x00, // Exif identifier
+    let mut jpeg = Vec::new();
+    let mut encoder = JpegEncoder::new(&mut jpeg);
+    let tiff = vec![
         b'M', b'M', 0x00, 0x2A, 0x00, 0x00, 0x00, 0x08, // big-endian TIFF, IFD0 at 8
         0x00, 0x01, // one entry
         0x01, 0x12, 0x00, 0x03, 0x00, 0x00, 0x00, 0x01, // Orientation, SHORT, count 1
         0x00, 0x06, 0x00, 0x00, // value 6
         0x00, 0x00, 0x00, 0x00, // no next IFD
     ];
-    let bytes = [&jpeg[..2], &app1[..], &jpeg[2..]].concat();
-    let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+    encoder.set_exif_metadata(tiff).expect("JPEG takes EXIF");
+    image.write_with_encoder(encoder).expect("encode JPEG");
+    let data = base64::engine::general_purpose::STANDARD.encode(jpeg);
     format!("data:image/jpeg;base64,{data}")
 }
 
