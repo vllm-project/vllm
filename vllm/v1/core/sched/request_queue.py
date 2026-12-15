@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import heapq
+import itertools
 from abc import ABC, abstractmethod
 from collections import deque
 from collections.abc import Iterable, Iterator
@@ -35,6 +36,13 @@ class RequestQueue(ABC):
     def peek_request(self) -> Request:
         """Peek at the request at the front of the queue without removing it."""
         pass
+
+    def peek_top_n(self, n: int) -> list[Request]:
+        """Return up to the next `n` requests in scheduling order without
+        removing them from the queue."""
+        if n <= 0:
+            return []
+        return list(itertools.islice(self, n))
 
     @abstractmethod
     def prepend_request(self, request: Request) -> None:
@@ -157,6 +165,30 @@ class PriorityRequestQueue(RequestQueue):
             raise IndexError("peek from empty heap")
         return self._heap[0]
 
+    def peek_top_n(self, n: int) -> list[Request]:
+        """Return up to the next `n` highest-priority requests in O(n log n)
+        without copying or mutating the full underlying heap."""
+        if n <= 0 or not self._heap:
+            return []
+        heap_len = len(self._heap)
+        if n == 1:
+            return [self._heap[0]]
+        if n >= heap_len:
+            return sorted(self._heap)
+
+        frontier: list[tuple[Request, int]] = [(self._heap[0], 0)]
+        result: list[Request] = []
+        while frontier and len(result) < n:
+            req, idx = heapq.heappop(frontier)
+            result.append(req)
+            left = 2 * idx + 1
+            if left < heap_len:
+                heapq.heappush(frontier, (self._heap[left], left))
+            right = left + 1
+            if right < heap_len:
+                heapq.heappush(frontier, (self._heap[right], right))
+        return result
+
     def prepend_request(self, request: Request) -> None:
         """Add a request to the queue according to priority policy.
 
@@ -216,6 +248,9 @@ class TalliedRequestQueue(RequestQueue):
 
     def peek_request(self) -> Request:
         return self._queue.peek_request()
+
+    def peek_top_n(self, n: int) -> list[Request]:
+        return self._queue.peek_top_n(n)
 
     def prepend_request(self, request: Request) -> None:
         self._queue.prepend_request(request)

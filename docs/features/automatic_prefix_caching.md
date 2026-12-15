@@ -12,6 +12,20 @@ Set `enable_prefix_caching=True` in vLLM engine to enable APC. Here is an exampl
 
 [examples/features/automatic_prefix_caching/automatic_prefix_caching_offline.py](../../examples/features/automatic_prefix_caching/automatic_prefix_caching_offline.py)
 
+## Waiting-queue eviction protection
+
+Under tight KV-cache memory pressure, actively decoding requests can evict free cached prefix blocks from the LRU head even when requests sitting in the waiting queue need those prefixes on admission.
+
+Set `--waiting-queue-eviction-protect-window <N>` (default `0`, disabled) to refresh free cached prefix blocks referenced by the next `N` waiting requests (in FCFS or priority order) to the MRU tail before running-request allocations trigger evictions:
+
+```bash
+vllm serve <model> \
+    --enable-prefix-caching \
+    --waiting-queue-eviction-protect-window 8
+```
+
+This option has no effect when prefix caching is disabled or the waiting queue is empty. Larger windows protect more queued prefixes at a small bounded CPU cost per scheduler step (`O(N log N)` heap peeking under priority scheduling, plus read-only prefix lookups for up to `N` requests); `4`–`16` is a reasonable starting range when shared prefixes are frequently evicted while requests wait for slots.
+
 ## Hybrid Mamba models
 
 With prefix caching enabled, Mamba state is stored only on the Mamba block grid, so a prefix-cache hit can resume only at a block boundary. `--enable-mamba-shared-prefix-checkpoint` also stores a checkpoint at the shared-prefix junction, the point where an earlier request with the same prefix stopped. Requests whose shared prefix ends inside a block can then reuse it.

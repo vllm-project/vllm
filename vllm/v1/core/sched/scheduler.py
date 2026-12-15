@@ -403,6 +403,11 @@ class Scheduler(SchedulerInterface):
                 self.cache_config.enable_mamba_shared_prefix_checkpoint
             ),
         )
+        self.waiting_eviction_protect_window = (
+            self.cache_config.waiting_queue_eviction_protect_window
+            if self.cache_config.enable_prefix_caching
+            else 0
+        )
         # Mamba managers already account for their speculative state blocks.
         num_spec_decode_tokens = (
             1 + self.num_spec_tokens + self.num_lookahead_tokens
@@ -854,6 +859,9 @@ class Scheduler(SchedulerInterface):
         scheduled_timestamp = time.monotonic()
 
         self.kv_cache_manager.new_step_starts()
+
+        if self.waiting_eviction_protect_window and self.waiting:
+            self._protect_waiting_prefixes()
 
         # DP prefill balancing: on a throttled (non-cadence-aligned) step, defer
         # all prefill compute unless saturated.
@@ -3444,6 +3452,21 @@ class Scheduler(SchedulerInterface):
 
     def has_request(self, request_id: str) -> bool:
         return request_id in self.requests
+
+    def _protect_waiting_prefixes(self) -> None:
+        """Refresh free cached prefix blocks needed by imminent waiting
+        requests to the MRU tail before running allocations trigger evictions."""
+        if not self.kv_cache_manager.block_pool.cached_block_hash_to_block:
+            return
+        head = self.waiting.peek_top_n(self.waiting_eviction_protect_window)
+        # Refresh in reverse waiting order so waiting[0] sits furthest from eviction.
+        for req in reversed(head):
+            if req.status in (
+                RequestStatus.WAITING,
+                RequestStatus.PREEMPTED,
+                RequestStatus.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR,
+            ):
+                self.kv_cache_manager.protect_waiting_prefix(req)
 
     def add_request(self, request: Request) -> None:
         self._idle_step = None
