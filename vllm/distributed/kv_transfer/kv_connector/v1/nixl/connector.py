@@ -175,6 +175,10 @@ class NixlBaseConnector(KVConnectorBase_V1, SupportsHMA):
     # Class Methods
     ############################################################
     @classmethod
+    def requires_layerwise_kv_hooks(cls, kv_transfer_config: KVTransferConfig) -> bool:
+        return False
+
+    @classmethod
     def supports_sleep_mode(cls, kv_transfer_config: KVTransferConfig) -> bool:
         # Push producers keep the decoder's KV cache registration across its sleep.
         return False
