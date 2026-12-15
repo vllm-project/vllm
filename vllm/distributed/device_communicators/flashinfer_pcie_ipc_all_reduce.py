@@ -60,8 +60,8 @@ class FlashInferPcieIpcAllReduce:
     """vLLM lifecycle wrapper for FlashInfer's PCIe IPC all-reduce.
 
     Enabled only where supported: every unmet condition declines and dispatch
-    falls through. Every check is rank-invariant or agreed across ranks, before
-    any IPC allocation.
+    falls through. Eligibility is agreed across the world group and P2P across
+    the TP group before any IPC allocation, so every rank takes the same branch.
     """
 
     max_size: int | None = None
@@ -82,16 +82,11 @@ class FlashInferPcieIpcAllReduce:
         self.hidden_dim = 0
         self.dtype: torch.dtype | None = None
 
-        if not _pcie_ipc_available:
-            self._decline(
-                "FlashInfer PCIe IPC all-reduce is unavailable: this FlashInfer "
-                "build does not provide PcieIpcAllReduceWorkspace; falling back "
-                "to another all-reduce backend."
-            )
-            return
-        if not current_platform.is_cuda():
-            self._decline("FlashInfer PCIe IPC all-reduce requires the CUDA platform.")
-            return
+        from vllm.distributed.parallel_state import (
+            _ENABLE_CUSTOM_ALL_REDUCE,
+            get_world_group,
+        )
+
         if self.world_size not in _SUPPORTED_WORLD_SIZES:
             self._decline(
                 "FlashInfer PCIe IPC all-reduce does not support world_size=%d; "
@@ -104,35 +99,47 @@ class FlashInferPcieIpcAllReduce:
         capability_str = capability.as_version_str() if capability else "unknown"
         limits = FLASHINFER_PCIE_IPC_ALL_REDUCE_MAX_SIZES.get(capability_str, {})
         self.max_size = limits.get(self.world_size)
-        if self.max_size is None:
+        # in_the_same_node_as is a TP-group collective; call it unconditionally
+        # (never inside the short-circuiting `and` below).
+        same_node = all(in_the_same_node_as(tune_group, source_rank=0))
+        # gpu_p2p_access_check barriers on the world group the first time it
+        # runs, so every world rank must agree to reach it or the eligible ranks
+        # hang there. These preconditions are rank-local and can differ across
+        # the world (heterogeneous GPUs or FlashInfer builds across PP stages, a
+        # TP group split across nodes in only some groups), so vote on them over
+        # the world group first. env=0 never builds this backend, so never votes.
+        eligible = (
+            _pcie_ipc_available
+            and current_platform.is_cuda()
+            and self.max_size is not None
+            and _ENABLE_CUSTOM_ALL_REDUCE
+            and same_node
+        )
+        if not _all_ranks_true(get_world_group().cpu_group, eligible):
             self._decline(
-                "FlashInfer PCIe IPC all-reduce is not enabled on compute "
-                "capability %s at world_size=%d.",
+                "FlashInfer PCIe IPC all-reduce is disabled: not all ranks meet "
+                "its preconditions (single-node PCIe, custom all-reduce, compute "
+                "capability %s at world_size=%d).",
                 capability_str,
                 self.world_size,
             )
             return
-        from vllm.distributed.parallel_state import _ENABLE_CUSTOM_ALL_REDUCE
 
-        if not _ENABLE_CUSTOM_ALL_REDUCE:
-            self._decline(
-                "FlashInfer PCIe IPC all-reduce is disabled because custom "
-                "all-reduce is disabled."
-            )
-            return
-        if not all(in_the_same_node_as(tune_group, source_rank=0)):
-            self._decline(
-                "FlashInfer PCIe IPC all-reduce requires every rank in the TP "
-                "group to be on one node."
-            )
-            return
         # The IPC workspace maps every peer's buffer, so all ranks need P2P.
-        # Agreed across ranks so every rank takes the same branch, rather than
-        # some ranks failing later inside the workspace with a CUDART error.
-        # The functional check runs even under VLLM_SKIP_P2P_CHECK: drivers can
-        # report P2P that drops peer writes.
+        # Probe the TP group's own local devices, not TP ranks: the P2P cache
+        # keys on logical local device indices, which differ from TP ranks when
+        # a node holds more than one TP group (e.g. PP>1). The functional check
+        # runs even under VLLM_SKIP_P2P_CHECK: drivers can report P2P that drops
+        # peer writes. Agreed across ranks so every rank takes the same branch.
+        devices = [0] * self.world_size
+        dist.all_gather_object(devices, self.device.index, group=tune_group)
+        logger.debug(
+            "FlashInfer PCIe IPC all-reduce (TP%d) probing P2P among devices %s.",
+            self.world_size,
+            devices,
+        )
         can_p2p = all(
-            gpu_p2p_access_check(self.rank, peer)
+            gpu_p2p_access_check(devices[self.rank], devices[peer])
             for peer in range(self.world_size)
             if peer != self.rank
         )

@@ -2187,9 +2187,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
         int(os.getenv("VLLM_ALLREDUCE_USE_FLASHINFER", "1"))
     ),
     # Whether to use FlashInfer's single-node PCIe CUDA-IPC all-reduce for small
-    # messages. On by default where auto-detected as supported (single-node
-    # PCIe P2P RTX PRO Blackwell); otherwise falls back to another backend.
-    # Set to 0 to disable.
+    # messages. On by default where auto-detected as supported (single-node PCIe
+    # P2P GPUs of compute capability 12.0); otherwise falls back to another
+    # backend. Set to 0 to disable.
     "VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC": lambda: bool(
         int(os.getenv("VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC", "1"))
     ),
