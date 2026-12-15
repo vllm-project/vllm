@@ -16,10 +16,9 @@ Row merge rules:
   ends the model prefix;
 * remaining slots up to ``width`` are filled with grammar-forced tokens.
 
-Short rows are padded to ``width`` with ``DRAFT_FLAG_EMPTY`` slots repeating
-the last token (or the request's latest committed token) so decode batches keep
-uniform query shapes for captured graphs. ``EMPTY`` slots are verified like
-normal drafts and masked out by the grammar bitmask if invalid.
+Short rows (lengths ``0..width``) are emitted unpadded so GPU verification and
+CPU grammar bitmask filling do not waste work on repeated filler tokens during
+free-text spans.
 """
 
 from __future__ import annotations
@@ -37,7 +36,6 @@ if TYPE_CHECKING:
     from vllm.v1.request import Request
     from vllm.v1.structured_output import StructuredOutputManager
 
-DRAFT_FLAG_EMPTY = 0
 DRAFT_FLAG_MODEL = 1
 DRAFT_FLAG_GRAMMAR = 2
 
@@ -115,20 +113,6 @@ def plan_draft_row(
         tokens.append(forced)
         flags.append(DRAFT_FLAG_GRAMMAR)
     return tokens, flags
-
-
-def pad_draft_row(tokens: list[int], flags: list[int], width: int, filler: int) -> None:
-    """Pad a planned row to ``width`` with ``DRAFT_FLAG_EMPTY`` filler slots.
-
-    Uses a real token ID (never ``-1``) so the scheduler bitmask and device
-    draft buffer agree on every slot.
-    """
-    if tokens:
-        filler = tokens[-1]
-    num_pad = width - len(tokens)
-    if num_pad > 0:
-        tokens.extend([filler] * num_pad)
-        flags.extend([DRAFT_FLAG_EMPTY] * num_pad)
 
 
 def _has_penalties(params: SamplingParams) -> bool:
@@ -303,17 +287,6 @@ class GrammarDrafter:
         finally:
             cursor.rollback()
 
-        if len(tokens) < width:
-            if tokens:
-                filler = tokens[-1]
-            elif request.all_token_ids:
-                filler = request.all_token_ids[-1]
-            else:
-                return False
-            if not _is_valid_token_id(filler, vocab_size):
-                return False
-            pad_draft_row(tokens, flags, width, int(filler))
-
         params = request.sampling_params
         stop_token_ids = (
             getattr(params, "all_stop_token_ids", None)
@@ -326,7 +299,8 @@ class GrammarDrafter:
 
         normalized_tokens = [int(t) for t in tokens]
         request.spec_token_ids = normalized_tokens
-        self._rows[request.request_id] = (normalized_tokens, flags)
+        if normalized_tokens:
+            self._rows[request.request_id] = (normalized_tokens, flags)
         return True
 
     def force_grammar_slots(

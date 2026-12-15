@@ -314,12 +314,34 @@ class XgrammarGrammar(StructuredOutputGrammar):
         self._is_terminated = False
 
     def supports_jump_forward(self) -> bool:
-        return hasattr(self.matcher, "find_jump_forward_string") and hasattr(
-            self.matcher, "fork"
+        return hasattr(self.matcher, "find_jump_forward_tokens") or (
+            hasattr(self.matcher, "find_jump_forward_string")
+            and hasattr(self.matcher, "fork")
         )
 
     def find_jump_forward_tokens(self, tokenizer: "TokenizerLike") -> list[int]:
         if self._is_terminated or self.matcher.is_terminated():
+            return []
+        native_jump = getattr(self.matcher, "find_jump_forward_tokens", None)
+        if callable(native_jump):
+            try:
+                tokens = list(native_jump())
+            except Exception:
+                return []
+            if not tokens:
+                return []
+            for token in tokens:
+                if (
+                    isinstance(token, bool)
+                    or not isinstance(token, int)
+                    or token < 0
+                    or token >= self.vocab_size
+                ):
+                    return []
+            return tokens
+        if not hasattr(self.matcher, "find_jump_forward_string") or not hasattr(
+            self.matcher, "fork"
+        ):
             return []
         jump = self.matcher.find_jump_forward_string()
         if not jump:

@@ -37,7 +37,7 @@ from vllm.v1.worker.gpu.spec_decode.autoregressive import cudagraph_utils as cg_
 from vllm.v1.worker.gpu.spec_decode.mtp.speculator import MTPSpeculator
 
 pytestmark = [pytest.mark.cpu_test, pytest.mark.skip_global_cleanup]
-E, M, G = gd.DRAFT_FLAG_EMPTY, gd.DRAFT_FLAG_MODEL, gd.DRAFT_FLAG_GRAMMAR
+M, G = gd.DRAFT_FLAG_MODEL, gd.DRAFT_FLAG_GRAMMAR
 CHAR_TOK: Any = NS(
     encode=lambda s, add_special_tokens=False: [ord(c) for c in s],
     decode=lambda ids, skip_special_tokens=False: "".join(chr(t) for t in ids),
@@ -86,7 +86,7 @@ class _StubGrammar(StructuredOutputGrammar):
 
 def _xgr_setup():
     xgr = pytest.importorskip("xgrammar")
-    vocab = [chr(i) for i in range(128)] + ['{"', "name", '":"', '","', "age", '":']
+    vocab = [chr(i) for i in range(128)]
     eos = len(vocab)
     vocab.append("<eos>")
     ti = xgr.TokenizerInfo(
@@ -104,13 +104,35 @@ def _xgr_setup():
     space_ctx = compiler.compile_regex(r" +a")
     dec = lambda ids, skip_special_tokens=False: "".join(vocab[t] for t in ids)
     tok: Any = NS(encode=lambda t, add_special_tokens=False: _ids(t), decode=dec)
-    return xgr, vocab, eos, ctx, space_ctx, tok, dec
+    bpe_vocab = [chr(i) for i in range(128)] + [
+        '{"',
+        "name",
+        '":"',
+        '","',
+        "age",
+        '":',
+        "<eos>",
+    ]
+    bpe_ti = xgr.TokenizerInfo(
+        bpe_vocab,
+        xgr.VocabType.RAW,
+        vocab_size=len(bpe_vocab),
+        stop_token_ids=[len(bpe_vocab) - 1],
+    )
+    bpe_ctx = xgr.GrammarCompiler(bpe_ti, cache_enabled=False).compile_json_schema(
+        schema, any_whitespace=False, separators=(",", ":")
+    )
+    bpe_dec = lambda ids, skip_special_tokens=False: "".join(bpe_vocab[t] for t in ids)
+    return xgr, vocab, eos, ctx, space_ctx, tok, dec, bpe_vocab, bpe_ctx, bpe_dec
 
 
 def _mgr(w: int = 4, vocab: int = 256, tok: Any = CHAR_TOK, masked: Any = None) -> Any:
     mc = NS(is_diffusion=False, get_vocab_size=lambda: vocab, masked_token_ids=masked)
     vc = NS(
-        num_speculative_tokens=w, model_config=mc, scheduler_config=NS(max_num_seqs=8)
+        num_speculative_tokens=w,
+        num_spec_tokens_for_verification=w,
+        model_config=mc,
+        scheduler_config=NS(max_num_seqs=8),
     )
     return _inst(
         StructuredOutputManager,
@@ -172,7 +194,7 @@ def _cpu_vc(spec: SpeculativeConfig, async_s: bool | None = False) -> VllmConfig
 
 
 def test_plan_pad_eligibility_and_pre_publish_validation():
-    xgr, vocab, eos, ctx, _, tok, _ = _xgr_setup()
+    xgr, vocab, eos, ctx, _, tok, _, _, _, _ = _xgr_setup()
     n_vocab = len(vocab)
 
     def _mk_g(prefix: str = "") -> XgrammarGrammar:
@@ -195,15 +217,13 @@ def test_plan_pad_eligibility_and_pre_publish_validation():
         c0.rollback()
     assert g0.num_processed_tokens == len('{"name":"B')
 
-    t, f = _ids("ab"), [G, M]
-    gd.pad_draft_row(t, f, 4, filler=ord("z"))
-    assert (t, f) == (_ids("abbb"), [G, M, E, E])
-    et: list[int] = []
-    ef: list[int] = []
-    gd.pad_draft_row(et, ef, 2, filler=ord("z"))
-    assert (et, ef) == (_ids("zz"), [E, E])
+    # Short free-text rows stay unpadded (no filler tokens up to width K).
+    r_free = _req(_mk_g('{"name":"'), spec="ab")
+    assert _plan(r_free, w=8) and r_free.spec_token_ids == _ids("ab")
+    r_empty = _req(_mk_g('{"name":"a","age":'), spec="x", all_token_ids=[])
+    assert _plan(r_empty, w=8) and r_empty.spec_token_ids == []
 
-    # max_tokens cap/None, lazy all_token_ids[-1], min_tokens, fast vs lossless.
+    # max_tokens cap/None, min_tokens, fast vs lossless.
     r_cap = _req(_mk_g(), max_tokens=4, num_output_tokens=1)
     assert _plan(r_cap, w=8) and r_cap.spec_token_ids == _ids('{"')
     ok_cases: tuple[dict[str, Any], ...] = ({"max_tokens": None}, {"all_token_ids": []})
@@ -212,7 +232,6 @@ def test_plan_pad_eligibility_and_pre_publish_validation():
         assert _plan(r_ok) and r_ok.spec_token_ids == _ids('{"na')
     r_term = _mk_g('{"name":"a","age":1}')
     assert r_term.accept_tokens("r", [eos]) and r_term.is_terminated()
-    assert not _plan(_req(_mk_g('{"name":"a","age":'), spec="x", all_token_ids=[]))
     assert not _plan(_req(_mk_g(), sp_kw={"min_tokens": 5}, num_output_tokens=2))
     assert _plan(_req(_mk_g(), sp_kw={"min_tokens": 5}, num_output_tokens=5))
     for fo in ({"logprobs": 1}, {"logprob_token_ids": [1]}, {"logit_bias": {123: 1.0}}):
@@ -350,22 +369,66 @@ def test_config_validation_and_cudagraph_sizes():
 
 
 def test_scheduler_xgrammar_edge_cases_multireq_bitmask_and_e2e():
-    xgr, vocab, eos, ctx, space_ctx, tok, _dec = _xgr_setup()
+    xgr, vocab, eos, ctx, space_ctx, tok, _dec, bpe_vocab, bpe_ctx, bpe_dec = (
+        _xgr_setup()
+    )
     n_vocab = len(vocab)
 
-    # 1. XgrammarGrammar prefix-space overconsumption, encode error, multi-char BPE.
-    g_edge = XgrammarGrammar(n_vocab, xgr.GrammarMatcher(ctx), ctx)
-    g_space = XgrammarGrammar(n_vocab, xgr.GrammarMatcher(space_ctx), space_ctx)
+    # 1. XgrammarGrammar string-fallback edge cases (works on both xgrammar
+    #    0.2.8 without native jump tokens and 0.2.9+ with native jump tokens).
+    def _fallback_matcher(m: Any) -> Any:
+        return NS(
+            is_terminated=m.is_terminated,
+            find_jump_forward_string=m.find_jump_forward_string,
+            fork=m.fork,
+        )
+
+    g_edge = XgrammarGrammar(
+        len(bpe_vocab), _fallback_matcher(xgr.GrammarMatcher(bpe_ctx)), bpe_ctx
+    )
+    g_space = XgrammarGrammar(
+        n_vocab, _fallback_matcher(xgr.GrammarMatcher(space_ctx)), space_ctx
+    )
     assert g_edge.supports_jump_forward()
     p_tok = NS(encode=lambda t, **k: [32] + _ids(t), decode=_dec)
     e_tok = NS(
-        encode=lambda *a, **k: (_ for _ in ()).throw(ValueError("bad")), decode=_dec
+        encode=lambda *a, **k: (_ for _ in ()).throw(ValueError("bad")), decode=bpe_dec
     )
     bpe = [128, 129, 130]
-    b_tok = NS(encode=lambda t, **k: bpe if t == '{"name":"' else _ids(t), decode=_dec)
+    b_tok = NS(
+        encode=lambda t, **k: bpe if t == '{"name":"' else _ids(t), decode=bpe_dec
+    )
     assert g_space.find_jump_forward_tokens(p_tok) == []
     assert g_edge.find_jump_forward_tokens(e_tok) == []
     assert g_edge.find_jump_forward_tokens(b_tok) == bpe
+
+    if hasattr(xgr.GrammarMatcher, "find_jump_forward_tokens"):
+        g_real_native = XgrammarGrammar(
+            len(bpe_vocab), xgr.GrammarMatcher(bpe_ctx), bpe_ctx
+        )
+        native_ids = g_real_native.find_jump_forward_tokens(e_tok)
+        assert native_ids and bpe_dec(native_ids) == '{"name":"'
+        assert len(native_ids) < len('{"name":"')
+
+    # Prefer native matcher.find_jump_forward_tokens() without calling
+    # find_jump_forward_string(), tokenizer.encode(), or matcher.fork().
+    def _boom(*_a: Any, **_k: Any) -> Any:
+        raise AssertionError("fallback path must not run when native tokens exist")
+
+    native_m: Any = NS(
+        is_terminated=lambda: False,
+        find_jump_forward_tokens=lambda: [10, 11],
+        find_jump_forward_string=_boom,
+        fork=_boom,
+    )
+    g_native = XgrammarGrammar(n_vocab, native_m, ctx)
+    assert g_native.supports_jump_forward()
+    assert g_native.find_jump_forward_tokens(e_tok) == [10, 11]
+    native_m.find_jump_forward_tokens = lambda: []
+    assert g_native.find_jump_forward_tokens(e_tok) == []
+    for bad_native in (lambda: [n_vocab], lambda: [True], lambda: _boom()):
+        native_m.find_jump_forward_tokens = bad_native
+        assert g_native.find_jump_forward_tokens(e_tok) == []
 
     # 2. Real Scheduler wiring + K_draft cap + async guard + multi-request bitmask.
     attn = AttentionSpec(
@@ -454,7 +517,7 @@ def test_scheduler_xgrammar_edge_cases_multireq_bitmask_and_e2e():
     # 3. Multi-step partial rejection E2E -> valid JSON + EOS; lossless parity.
     gen: list[int] = []
     for chunk, draft, expect in (
-        (_ids('{"n'), [-1, -1, -1], _ids('ame":"""')),
+        (_ids('{"n'), [-1, -1, -1], _ids('ame":"')),
         (_ids('ame":"Bob'), [ord('"'), ord(",")], _ids('","age":')),
     ):
         assert mgr.accept_tokens(reqs["s"], chunk)
@@ -474,7 +537,7 @@ def test_scheduler_xgrammar_edge_cases_multireq_bitmask_and_e2e():
     sched.grammar_drafter = gd.GrammarDrafter(8, False, mgr)
     sched.update_draft_token_ids(DraftTokenIds(["x"], [[ord("{")]]))
     planned = list(r_ll.spec_token_ids)
-    out_ll = sched.get_grammar_bitmask(_so({"x": 9}, {"x": planned}))
+    out_ll = sched.get_grammar_bitmask(_so({"x": 1 + len(planned)}, {"x": planned}))
     base = _mgr(8, n_vocab, tok).grammar_bitmask({"x": r_off}, ["x"], {"x": planned})
     assert out_ll is not None and out_ll.grammar_bitmask is not None
     assert base is not None and np.array_equal(out_ll.grammar_bitmask, base)
