@@ -1980,6 +1980,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         )
         if batch_req_state is not None:
             num_toks = batch_req_state.num_tokens
+            if not self.model_state.allow_full_decode_cudagraph(batch_req_state):
+                # Exclude decode graphs while retaining token-keyed stock graphs.
+                uniform_tok_count = None
+                max_query_len = None
             if not batch_req_state.decode_graph_eligible:
                 # A query-length bound alone would admit a short prefill.
                 max_query_len = None
@@ -2002,11 +2006,6 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # when encoder inputs are scheduled, because this step updates
             # cross-attention cache with dynamic encoder outputs.
             skip_compiled = True
-        if batch_req_state is not None and not self.model_state.allow_cudagraph(
-            batch_req_state
-        ):
-            skip_compiled = True
-
         batch_desc, dp_sync_state = dispatch_cg_and_sync_dp(
             self.cudagraph_manager,
             num_reqs,

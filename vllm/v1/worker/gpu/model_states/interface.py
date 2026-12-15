@@ -143,8 +143,8 @@ class ModelState(ABC):
     def apply_staged_writes(self) -> None:
         return None
 
-    def allow_cudagraph(self, batch: "BatchReqState") -> bool:
-        """Whether the scheduled batch can use this model's captured forward."""
+    def allow_full_decode_cudagraph(self, batch: "BatchReqState") -> bool:
+        """Whether the batch may use the uniform FULL decode graph."""
         return True
 
     def release_profiling_kv_cache(self) -> None:

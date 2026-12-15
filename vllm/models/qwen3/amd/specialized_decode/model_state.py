@@ -27,7 +27,7 @@ class Qwen3SpecializedDecodeModelState(DefaultModelState):
             finalizer: Any = self._decode_finalizer
             finalizer.atexit = False
 
-    def allow_cudagraph(self, batch: "BatchReqState") -> bool:
+    def allow_full_decode_cudagraph(self, batch: "BatchReqState") -> bool:
         config = self.language_model.specialized_decode_config
         if config is None or not config.full_decode_graph:
             return True

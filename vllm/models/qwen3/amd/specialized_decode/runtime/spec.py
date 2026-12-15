@@ -96,16 +96,26 @@ def specialized_decode_config(vllm_config: VllmConfig) -> DecodeConfig | None:
         compilation = getattr(vllm_config, "compilation_config", None)
         if getattr(model, "enable_prompt_embeds", False):
             reasons.append("graph replay does not support prompt embeddings")
+        decode_only = (
+            compilation is not None
+            and compilation.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY
+            and compilation.mode == CompilationMode.NONE
+            and scheduler.max_num_seqs == 1
+        )
+        full_and_piecewise = (
+            compilation is not None
+            and compilation.cudagraph_mode == CUDAGraphMode.FULL_AND_PIECEWISE
+            and compilation.mode == CompilationMode.VLLM_COMPILE
+        )
         if (
-            compilation is None
-            or compilation.cudagraph_mode != CUDAGraphMode.FULL_DECODE_ONLY
-            or compilation.mode != CompilationMode.NONE
+            not (decode_only or full_and_piecewise)
+            or compilation is None
             or compilation.decode_cudagraph_capture_request_sizes != [1]
-            or scheduler.max_num_seqs != 1
         ):
             reasons.append(
-                "requires eager execution or uncompiled FULL_DECODE_ONLY "
-                "with one sequence and decode graph request size 1"
+                "requires eager execution, uncompiled FULL_DECODE_ONLY with one "
+                "sequence, or compiled FULL_AND_PIECEWISE. Decode graph request "
+                "size must be 1"
             )
     if vllm_config.quant_config is not None:
         reasons.append("does not support quantized weights")

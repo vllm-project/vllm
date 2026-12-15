@@ -174,24 +174,38 @@ def test_specialized_decode_config_rejects_unqualified_graph_mode(monkeypatch):
     monkeypatch.setattr("vllm.platforms.current_platform.is_rocm", lambda: True)
     monkeypatch.setattr("vllm.platforms.rocm.on_gfx1151", lambda: True)
     cfg = _make_vllm_config(enforce_eager=False)
-    with pytest.raises(ValueError, match="requires eager execution or uncompiled"):
+    with pytest.raises(ValueError, match="requires eager execution, uncompiled"):
         specialized_decode_config(cfg)
 
 
-def test_specialized_decode_config_accepts_single_request_graph(monkeypatch):
+@pytest.mark.parametrize(
+    "mode, graph_mode, max_num_seqs, capture_sizes, accepted",
+    [
+        (0, "FULL_DECODE_ONLY", 1, [1], True),
+        (3, "FULL_AND_PIECEWISE", 2, [1], True),
+        (3, "FULL_AND_PIECEWISE", 2, [1, 2], False),
+    ],
+)
+def test_specialized_decode_config_requires_one_full_graph_row(
+    monkeypatch, mode, graph_mode, max_num_seqs, capture_sizes, accepted
+):
     from vllm.config.compilation import CompilationConfig
 
     monkeypatch.setattr("vllm.platforms.current_platform.is_rocm", lambda: True)
     monkeypatch.setattr("vllm.platforms.rocm.on_gfx1151", lambda: True)
-    cfg = _make_vllm_config(enforce_eager=False, max_num_seqs=1)
+    cfg = _make_vllm_config(enforce_eager=False, max_num_seqs=max_num_seqs)
     cfg.compilation_config = CompilationConfig(
-        mode=0,
-        cudagraph_mode="FULL_DECODE_ONLY",
-        decode_cudagraph_capture_request_sizes=[1],
+        mode=mode,
+        cudagraph_mode=graph_mode,
+        decode_cudagraph_capture_request_sizes=capture_sizes,
     )
-    decode_config = specialized_decode_config(cfg)
-    assert decode_config is not None
-    assert decode_config.full_decode_graph
+    if accepted:
+        decode_config = specialized_decode_config(cfg)
+        assert decode_config is not None
+        assert decode_config.full_decode_graph
+    else:
+        with pytest.raises(ValueError, match="size must be 1"):
+            specialized_decode_config(cfg)
 
 
 def test_specialized_decode_config_rejects_attention_bias(monkeypatch):
