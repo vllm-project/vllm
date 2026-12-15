@@ -59,6 +59,39 @@ _supported_activations: frozenset[MoEActivation] = frozenset((MoEActivation.SILU
 
 class FlashInferMoeEpExperts(mk.FusedMoEExpertsModular):
     @staticmethod
+    def prepare_mxfp4_weights(
+        layer: torch.nn.Module,
+        w13_weight: torch.Tensor,
+        w2_weight: torch.Tensor,
+        w13_weight_scale: torch.Tensor,
+        w2_weight_scale: torch.Tensor,
+        w13_bias: torch.Tensor | None,
+        w2_bias: torch.Tensor | None,
+        activation_key: QuantKey | None,
+    ) -> mk.Mxfp4MoEWeights:
+        from vllm.model_executor.layers.fused_moe.flashinfer_moe_ep import (
+            mxfp4_moe_ep_weights,
+        )
+
+        # DeepGEMM and the Hopper/SM107 CuTeDSL kernels consume MXFP4 as
+        # stored; CuTeDSL on SM100/SM103 gets bf16 and requantizes.
+        weights = mxfp4_moe_ep_weights(
+            layer.moe_config.moe_backend,
+            w13_weight,
+            w2_weight,
+            w13_weight_scale,
+            w2_weight_scale,
+        )
+        return (
+            weights.w13,
+            weights.w2,
+            weights.w13_scale,
+            weights.w2_scale,
+            w13_bias,
+            w2_bias,
+        )
+
+    @staticmethod
     def prepare_fp8_weights(
         layer: RoutedExperts,
         w13: torch.Tensor,
