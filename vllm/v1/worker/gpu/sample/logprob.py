@@ -5,6 +5,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
+import vllm.envs as envs
 from vllm.sampling_params import MAX_LOGPROB_TOKEN_IDS, SamplingParams
 from vllm.triton_utils import tl, triton
 from vllm.v1.outputs import LogprobsTensors
@@ -34,7 +35,7 @@ def _topk_log_softmax_kernel(
         block = i + tl.arange(0, BLOCK_SIZE)
         logits = tl.load(row_ptr + block, mask=block < vocab_size, other=float("-inf"))
         max_val = tl.max(tl.maximum(logits, max_val))
-    max_val = max_val.to(tl.float32)  # type: ignore
+    max_val = max_val.to(tl.float32)
 
     se = 0.0
     for i in range(0, vocab_size, BLOCK_SIZE):
@@ -89,6 +90,14 @@ def compute_token_logprobs(
     # [batch_size, vocab_size] logprobs tensor. The kernel computes
     # max + logsumexp per row and only emits logprobs at `token_ids`.
     batch_size, vocab_size = logits.shape
+    if envs.VLLM_BATCH_INVARIANT and (
+        logits.dtype != torch.float32 or logits.stride() != (vocab_size, 1)
+    ):
+        # The kernel's reduction order follows input dtype and row-stride
+        # divisibility, so always run on contiguous FP32 logits.
+        logits = torch.empty_like(
+            logits, dtype=torch.float32, memory_format=torch.contiguous_format
+        ).copy_(logits)
     token_ids = token_ids.to(torch.int64)
     num_logprobs = token_ids.shape[1]
     logprobs = logits.new_empty((batch_size, num_logprobs), dtype=torch.float32)
@@ -103,7 +112,7 @@ def compute_token_logprobs(
         token_ids.stride(0),
         num_logprobs,
         vocab_size,
-        BLOCK_SIZE=1024,  # type: ignore
+        BLOCK_SIZE=1024,
         TOPK_BLOCK_SIZE=topk_block_size,
     )
     return logprobs
@@ -178,7 +187,7 @@ def compute_topk_scores(
         logits.stride(0),
         sampled_token_ids,
         vocab_size,
-        BLOCK_SIZE=8192,  # type: ignore
+        BLOCK_SIZE=8192,
     )
     is_tensor = isinstance(cu_num_logits, torch.Tensor)
     return LogprobsTensors(

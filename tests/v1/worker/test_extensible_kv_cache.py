@@ -10,6 +10,8 @@ import torch
 
 from tests.v1.core.utils import full_layer, new_kv_cache_group
 from vllm.config import ModelConfig, VllmConfig
+from vllm.device_allocator.alloc_conf import expandable_segments_enabled
+from vllm.platforms import current_platform
 from vllm.platforms.interface import Platform
 from vllm.utils.vmm_driver import vmm_unavailable_reason
 from vllm.v1.core.kv_cache_planning import get_kv_cache_config_from_groups
@@ -28,14 +30,16 @@ from vllm.v1.worker.extensible_kv_cache import (
 )
 from vllm.v1.worker.utils import allocate_kv_cache
 
-requires_cuda = pytest.mark.skipif(
-    not torch.cuda.is_available(), reason="requires CUDA"
+DEVICE = torch.device(current_platform.device_type)
+requires_vmm_device = pytest.mark.skipif(
+    not (current_platform.is_cuda_alike() or current_platform.is_xpu()),
+    reason="requires CUDA or XPU",
 )
 
 
 @pytest.fixture
 def vmm():
-    # Probed lazily so collection does not initialize CUDA in the pytest parent.
+    # Probed lazily so collection does not initialize the device in the pytest parent.
     if (reason := vmm_unavailable_reason()) is not None:
         pytest.skip(f"VMM unavailable: {reason}")
 
@@ -60,7 +64,7 @@ def _make_config(layout: KVCacheLayout, num_blocks: int = NUM_BLOCKS):
     return config, spec
 
 
-@requires_cuda
+@requires_vmm_device
 @pytest.mark.parametrize(
     ("layout", "expected_segments"),
     [(KVCacheLayout.LBNHC, NUM_LAYERS), (KVCacheLayout.BLNHC, 1)],
@@ -69,7 +73,7 @@ def test_segments_follow_layout(vmm, layout, expected_segments):
     """Layer-outermost layouts commit one prefix per layer; block-outermost
     layouts commit a single prefix of the whole allocation."""
     config, spec = _make_config(layout)
-    kv_cache = ExtensibleKVCache(config, torch.device("cuda"), layout)
+    kv_cache = ExtensibleKVCache(config, DEVICE, layout)
     try:
         assert kv_cache.buffer.num_segments == expected_segments
         assert kv_cache.bytes_per_block == NUM_LAYERS * spec.page_size_bytes
@@ -78,14 +82,14 @@ def test_segments_follow_layout(vmm, layout, expected_segments):
         kv_cache.free()
 
 
-@requires_cuda
+@requires_vmm_device
 @pytest.mark.parametrize("layout", [KVCacheLayout.LBNHC, KVCacheLayout.BLNHC])
 def test_views_stay_valid_across_commits(vmm, layout):
     """Layer views built over the reservation address committed blocks at
     fixed offsets: data written before a commit survives it and newly
     committed blocks read as zero."""
     config, spec = _make_config(layout)
-    device = torch.device("cuda")
+    device = DEVICE
     kv_cache = ExtensibleKVCache(config, device, layout)
     try:
         kv_caches = allocate_kv_cache(
@@ -241,7 +245,7 @@ def test_measure_kv_cache_bytes():
     assert measure_kv_cache_bytes(requested_memory=2 * gib, **common) == 0
 
 
-@requires_cuda
+@requires_vmm_device
 def test_sizing_step_measures_torch_reserve_growth():
     """A step whose large transient no longer fits the segment freed by the
     previous one (split by a buffer the step keeps) grows torch's reservation
@@ -252,19 +256,48 @@ def test_sizing_step_measures_torch_reserve_growth():
     kv_cache = ExtensibleKVCache.__new__(ExtensibleKVCache)
     kv_cache.reserved_headroom_bytes = 0
     kv_cache.torch_reserve_growth_bytes = 0
-    kv_cache.buffer = SimpleNamespace(device=torch.device("cuda"))
-    runner = SimpleNamespace(extensible_kv_cache=kv_cache, device=torch.device("cuda"))
+    kv_cache.buffer = SimpleNamespace(device=DEVICE)
+    runner = SimpleNamespace(extensible_kv_cache=kv_cache, device=DEVICE)
     kept = []
-    with _measure_sizing_step(runner):  # type: ignore[arg-type]
-        workspace = torch.empty(512 * mib, dtype=torch.uint8, device="cuda")
+    with _measure_sizing_step(runner):
+        workspace = torch.empty(512 * mib, dtype=torch.uint8, device=DEVICE)
         del workspace
-        kept.append(torch.empty(100 * mib, dtype=torch.uint8, device="cuda"))
-        workspace = torch.empty(512 * mib, dtype=torch.uint8, device="cuda")
+        kept.append(torch.empty(100 * mib, dtype=torch.uint8, device=DEVICE))
+        workspace = torch.empty(512 * mib, dtype=torch.uint8, device=DEVICE)
         del workspace
 
     assert kv_cache.reserved_headroom_bytes == 512 * mib
     # Two 512 MiB segments, less the 100 MiB the step leaves allocated.
     assert kv_cache.torch_reserve_growth_bytes == 924 * mib
+
+
+@requires_vmm_device
+def test_transient_peak_excludes_compilation():
+    """A compile in the warmup window is not a serving transient, and the
+    peak reached before it must survive the allocator reset."""
+    from vllm.compilation.monitor import monitor_torch_compile
+    from vllm.config import CompilationMode
+    from vllm.utils.mem_utils import PeakTracker, active_peak_tracker
+
+    mib = 1 << 20
+    vllm_config = VllmConfig()
+    vllm_config.compilation_config.mode = CompilationMode.VLLM_COMPILE
+    kv_cache = ExtensibleKVCache.__new__(ExtensibleKVCache)
+    kv_cache.reserved_headroom_bytes = 0
+    kv_cache.buffer = SimpleNamespace(device=DEVICE)
+
+    token = active_peak_tracker.set(PeakTracker(DEVICE))
+    try:
+        warmup_step = torch.empty(512 * mib, dtype=torch.uint8, device=DEVICE)
+        del warmup_step
+        with monitor_torch_compile(vllm_config):
+            compile_spike = torch.empty(2048 * mib, dtype=torch.uint8, device=DEVICE)
+            del compile_spike
+        kv_cache.record_transient_peak()
+    finally:
+        active_peak_tracker.reset(token)
+
+    assert kv_cache.reserved_headroom_bytes == 512 * mib
 
 
 def test_measured_sizing_caps_torch_memory(monkeypatch):
@@ -309,8 +342,8 @@ def test_measured_sizing_caps_torch_memory(monkeypatch):
     )
 
     num_blocks = extensible_kv_cache.measure_kv_cache_blocks(
-        kv_cache,  # type: ignore[arg-type]
-        vllm_config,  # type: ignore[arg-type]
+        kv_cache,
+        vllm_config,
         torch.device("cpu"),
         init_free_memory=10 * gib,
         requested_memory=10 * gib,
@@ -371,8 +404,8 @@ def test_measured_sizing_warns_when_utilization_withholds_memory(
     )
 
     extensible_kv_cache.measure_kv_cache_blocks(
-        kv_cache,  # type: ignore[arg-type]
-        vllm_config,  # type: ignore[arg-type]
+        kv_cache,
+        vllm_config,
         torch.device("cpu"),
         init_free_memory=init_free_gib * gib,
         requested_memory=int(80 * gib * (utilization or 1.0)),
@@ -432,8 +465,8 @@ def test_measured_sizing_counts_reclaimable_memory_on_integrated_gpu(monkeypatch
     )
     measure = functools.partial(
         extensible_kv_cache.measure_kv_cache_blocks,
-        kv_cache,  # type: ignore[arg-type]
-        vllm_config,  # type: ignore[arg-type]
+        kv_cache,
+        vllm_config,
         torch.device("cuda", 0),
         init_free_memory=110 * gib,
         requested_memory=96 * gib,
@@ -452,24 +485,60 @@ def test_measured_sizing_counts_reclaimable_memory_on_integrated_gpu(monkeypatch
     assert measure() == 0
 
 
+@requires_vmm_device
 def test_freeing_the_cache_lifts_the_torch_memory_cap(monkeypatch):
     """The process may start another engine, which must not inherit the cap."""
     fractions: list[float] = []
     monkeypatch.setattr(
         torch.accelerator, "get_memory_info", lambda *args: (0, 100 << 30)
     )
+    device_module = torch.xpu if current_platform.is_xpu() else torch.cuda
     monkeypatch.setattr(
-        torch.cuda,
+        device_module,
         "set_per_process_memory_fraction",
         lambda fraction, device: fractions.append(fraction),
     )
     kv_cache = object.__new__(ExtensibleKVCache)
-    kv_cache.buffer = SimpleNamespace(device=torch.device("cpu"), free=lambda: None)
+    kv_cache.buffer = SimpleNamespace(device=DEVICE, free=lambda: None)
     kv_cache.num_committed_blocks = 2
     kv_cache.set_torch_memory_limit(25 << 30)
     kv_cache.free()
     assert fractions == [0.25, 1.0]
     assert kv_cache.torch_memory_limit is None
+
+
+@pytest.mark.skipif(
+    not current_platform.is_rocm(),
+    reason="Only ROCm allocates from expandable segments under the cap.",
+)
+def test_capped_torch_serves_a_tensor_whose_cached_block_was_split(vmm):
+    """Under the torch memory cap, a small tensor placed in the cached block
+    of a larger one (a model output in the block the logits freed) must not
+    keep the next step's logits and their soft-capped copy from fitting the
+    room measured for them."""
+    mib = 1 << 20
+    device = torch.device("cuda")
+    config, _ = _make_config(KVCacheLayout.LBNHC)
+    kv_cache = ExtensibleKVCache(config, device, KVCacheLayout.LBNHC)
+
+    def transient(num_mib: int) -> torch.Tensor:
+        return torch.empty(num_mib * mib, dtype=torch.uint8, device=device)
+
+    expandable = expandable_segments_enabled()
+    torch.accelerator.empty_cache()
+    try:
+        limit = torch.accelerator.memory_reserved(device) + 700 * mib
+        kv_cache.set_torch_memory_limit(limit)
+        logits = transient(300)
+        del logits
+        hidden_states = transient(20)
+        logits = transient(300)
+        soft_capped = transient(300)
+        assert torch.accelerator.memory_reserved(device) <= limit
+        del hidden_states, logits, soft_capped
+    finally:
+        kv_cache.free()
+    assert expandable_segments_enabled() == expandable
 
 
 def _make_mixed_config(num_blocks: int = NUM_BLOCKS):
@@ -542,7 +611,7 @@ def _layout_of_segments(worker):
     return kv_cache.segment_offsets, granule
 
 
-@requires_cuda
+@requires_vmm_device
 def test_engine_pads_segments_without_a_connector(
     vmm, vllm_runner, enable_pickle, monkeypatch
 ):
@@ -553,13 +622,14 @@ def test_engine_pads_segments_without_a_connector(
         "Qwen/Qwen3-0.6B",
         enforce_eager=True,
         max_model_len=256,
+        enable_extensible_kv_cache=True,
     ) as runner:
         ((offsets, granule),) = runner.llm.collective_rpc(_layout_of_segments)
     assert len(offsets) > 1
     assert all(offset % granule == 0 for offset in offsets)
 
 
-@requires_cuda
+@requires_vmm_device
 @pytest.mark.parametrize("num_layers", [28, 85])
 def test_block_outermost_views_have_mapped_memory_past_their_start(vmm, num_layers):
     """Only the null block's bytes would leave the last layer's view under 128 KiB
@@ -577,11 +647,9 @@ def test_block_outermost_views_have_mapped_memory_past_their_start(vmm, num_laye
         [new_kv_cache_group(layers, spec)],
         num_blocks=NUM_BLOCKS,
     )
-    kv_cache = ExtensibleKVCache(config, torch.device("cuda"), layout)
+    kv_cache = ExtensibleKVCache(config, DEVICE, layout)
     try:
-        views = allocate_kv_cache(
-            config, torch.device("cuda"), layout, allocate=kv_cache.allocate
-        )
+        views = allocate_kv_cache(config, DEVICE, layout, allocate=kv_cache.allocate)
         last_view_start = views[layers[-1]].data_ptr() - kv_cache.buffer.base_ptr
         granule = kv_cache.buffer.granularity
         assert kv_cache.physical_bytes - last_view_start >= granule // 2
@@ -589,12 +657,12 @@ def test_block_outermost_views_have_mapped_memory_past_their_start(vmm, num_laye
         kv_cache.free()
 
 
-@requires_cuda
+@requires_vmm_device
 def test_mixed_block_strides_commit_per_layer(vmm):
     """Layers with different page sizes get segments of their own stride; a
     commit backs the same block count in each and the views stay valid."""
     config, specs = _make_mixed_config()
-    device = torch.device("cuda")
+    device = DEVICE
     kv_cache = ExtensibleKVCache(config, device, KVCacheLayout.LBNHC)
     try:
         assert len(kv_cache.segment_strides) == NUM_LAYERS
@@ -624,12 +692,12 @@ def test_mixed_block_strides_commit_per_layer(vmm):
         kv_cache.free()
 
 
-@requires_cuda
+@requires_vmm_device
 def test_release_and_recommit_for_sleep(vmm):
     """Sleep drops the pages; wake maps fresh zeroed pages for the same block
     count under the same addresses, so existing views keep working."""
     config, _ = _make_config(KVCacheLayout.LBNHC)
-    device = torch.device("cuda")
+    device = DEVICE
     kv_cache = ExtensibleKVCache(config, device, KVCacheLayout.LBNHC)
     try:
         views = list(
@@ -652,7 +720,40 @@ def test_release_and_recommit_for_sleep(vmm):
         kv_cache.free()
 
 
-@requires_cuda
+@requires_vmm_device
+def test_release_and_recommit_allows_colocated_allocation_on_gpu(vmm):
+    """Releasing the physical pages lifts torch's allocator cap so colocated
+    code can allocate past it, even across repeated releases; recommitting
+    restores it."""
+    config, _ = _make_config(KVCacheLayout.LBNHC)
+    device = DEVICE
+    kv_cache = ExtensibleKVCache(config, device, KVCacheLayout.LBNHC)
+    cap_bytes, over_cap_bytes = 64 << 20, 256 << 20
+    try:
+        allocate_kv_cache(
+            config, device, KVCacheLayout.LBNHC, allocate=kv_cache.allocate
+        )
+        kv_cache.commit(NUM_BLOCKS)
+        kv_cache.set_torch_memory_limit(cap_bytes)
+        torch.accelerator.empty_cache()
+        with pytest.raises(torch.OutOfMemoryError):
+            torch.empty(over_cap_bytes, dtype=torch.uint8, device=device)
+
+        kv_cache.release_physical()
+        kv_cache.release_physical()
+        assert kv_cache.torch_memory_limit is None
+        torch.empty(over_cap_bytes, dtype=torch.uint8, device=device)
+        torch.accelerator.empty_cache()
+
+        kv_cache.recommit()
+        assert kv_cache.torch_memory_limit == cap_bytes
+        with pytest.raises(torch.OutOfMemoryError):
+            torch.empty(over_cap_bytes, dtype=torch.uint8, device=device)
+    finally:
+        kv_cache.free()
+
+
+@requires_vmm_device
 @pytest.mark.parametrize("layout", [KVCacheLayout.LBNHC, KVCacheLayout.BLNHC])
 def test_shrinking_commit_remaps_to_the_smaller_prefix(vmm, layout):
     """When fewer blocks fit than warmup committed, the final commit remaps
@@ -660,7 +761,7 @@ def test_shrinking_commit_remaps_to_the_smaller_prefix(vmm, layout):
     the views and the connector-facing placements all describe the same,
     smaller cache."""
     config, _ = _make_config(layout)
-    device = torch.device("cuda")
+    device = DEVICE
     kv_cache = ExtensibleKVCache(config, device, layout)
     try:
         capacity_views = allocate_kv_cache(
@@ -695,14 +796,14 @@ def test_shrinking_commit_remaps_to_the_smaller_prefix(vmm, layout):
         kv_cache.free()
 
 
-@requires_cuda
+@requires_vmm_device
 @pytest.mark.parametrize("layout", [KVCacheLayout.LBNHC, KVCacheLayout.BLNHC])
 def test_committed_views_cover_exactly_the_committed_bytes(vmm, layout):
     """After the final commit, per-layer views are rebuilt over storages that
     span only the committed blocks, at the same addresses as the capacity
     views, so connectors deriving extents from storage size see backed memory."""
     config, spec = _make_config(layout)
-    device = torch.device("cuda")
+    device = DEVICE
     kv_cache = ExtensibleKVCache(config, device, layout)
     try:
         capacity_views = allocate_kv_cache(
@@ -741,14 +842,14 @@ def _segments_backed_by_one_chunk(kv_cache: ExtensibleKVCache) -> list[bool]:
 
 
 def _granule(layout: KVCacheLayout) -> int:
-    probe = ExtensibleKVCache(_make_config(layout)[0], torch.device("cuda"), layout)
+    probe = ExtensibleKVCache(_make_config(layout)[0], DEVICE, layout)
     try:
         return probe.buffer.granularity
     finally:
         probe.free()
 
 
-@requires_cuda
+@requires_vmm_device
 @pytest.mark.parametrize("padded", [False, True])
 def test_defragmenting_commit_backs_each_segment_with_one_allocation(vmm, padded):
     """Incremental commits map one driver allocation each. Unpadded, segments
@@ -763,7 +864,7 @@ def test_defragmenting_commit_backs_each_segment_with_one_allocation(vmm, padded
     config, _ = _make_config(layout, num_blocks=capacity)
     if padded:
         config = pad_kv_cache_segments(config, layout, granule)
-    kv_cache = ExtensibleKVCache(config, torch.device("cuda"), layout)
+    kv_cache = ExtensibleKVCache(config, DEVICE, layout)
     try:
         kv_cache.commit(1)
         kv_cache.commit(blocks_per_granule + 1)
@@ -782,7 +883,7 @@ def test_defragmenting_commit_backs_each_segment_with_one_allocation(vmm, padded
         kv_cache.free()
 
 
-@requires_cuda
+@requires_vmm_device
 @pytest.mark.parametrize("case", ["LBNHC", "BLNHC", "mixed"])
 def test_padded_config_allocates_and_defragments(vmm, case):
     """A padded config yields a cache with views over its reservation; a
@@ -797,7 +898,7 @@ def test_padded_config_allocates_and_defragments(vmm, case):
     else:
         config, _ = _make_config(layout, num_blocks=capacity)
     config = pad_kv_cache_segments(config, layout, granule)
-    device = torch.device("cuda")
+    device = DEVICE
     kv_cache = ExtensibleKVCache(config, device, layout)
     try:
         assert all(offset % granule == 0 for offset in kv_cache.segment_offsets)
@@ -827,12 +928,12 @@ def test_padded_config_allocates_and_defragments(vmm, case):
         kv_cache.free()
 
 
-@requires_cuda
+@requires_vmm_device
 def test_blocks_within_accounts_for_granule_rounding(vmm):
     """The count that fits a byte budget is the most whose rounded-up
     per-segment footprint fits, not the budget over the nominal block size."""
     config, spec = _make_config(KVCacheLayout.LBNHC, num_blocks=4096)
-    kv_cache = ExtensibleKVCache(config, torch.device("cuda"), KVCacheLayout.LBNHC)
+    kv_cache = ExtensibleKVCache(config, DEVICE, KVCacheLayout.LBNHC)
     try:
         granule = kv_cache.buffer.granularity
         blocks_per_granule = granule // spec.page_size_bytes
@@ -850,13 +951,13 @@ def test_blocks_within_accounts_for_granule_rounding(vmm):
         kv_cache.free()
 
 
-@requires_cuda
+@requires_vmm_device
 @pytest.mark.parametrize("layout", [KVCacheLayout.LBNHC, KVCacheLayout.BLNHC])
 def test_committed_kv_cache_tensors_match_views(vmm, layout):
     """The connector-facing placements locate every block of every layer at
     the same bytes as the committed views, within storages of their size."""
     config, _ = _make_config(layout)
-    device = torch.device("cuda")
+    device = DEVICE
     kv_cache = ExtensibleKVCache(config, device, layout)
     try:
         allocate_kv_cache(config, device, layout, allocate=kv_cache.allocate)
@@ -887,7 +988,7 @@ def test_committed_kv_cache_tensors_match_views(vmm, layout):
         kv_cache.free()
 
 
-@requires_cuda
+@requires_vmm_device
 def test_capture_gets_the_memory_warmup_committed(vmm, vllm_runner, monkeypatch):
     """Warmup's KV blocks are released before CUDA graph capture, so large
     graphs (e.g. encoder graphs) fit; the cache regrows after capture."""
@@ -923,7 +1024,7 @@ def test_capture_gets_the_memory_warmup_committed(vmm, vllm_runner, monkeypatch)
     assert outputs[True] == outputs[False]
 
 
-@requires_cuda
+@requires_vmm_device
 def test_sizing_warmup_gets_the_memory_kernel_warmup_committed(
     vmm, vllm_runner, monkeypatch
 ):
@@ -964,7 +1065,7 @@ def test_sizing_warmup_gets_the_memory_kernel_warmup_committed(
     assert committed["sizing warmup"] == 1
 
 
-@requires_cuda
+@requires_vmm_device
 def test_adaptive_verification_profiles_against_the_final_cache(
     vmm, vllm_runner, monkeypatch
 ):
@@ -999,7 +1100,7 @@ def test_adaptive_verification_profiles_against_the_final_cache(
     assert committed_when_profiled == [1, num_blocks]
 
 
-@requires_cuda
+@requires_vmm_device
 def test_drafter_capture_writes_kv_only_to_the_null_block(
     vmm, vllm_runner, monkeypatch
 ):

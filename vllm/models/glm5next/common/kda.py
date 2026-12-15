@@ -24,6 +24,7 @@ from vllm.model_executor.layers.mamba.gdn.kimi_gdn_linear_attn import (
     _make_fused_conv1d_weight_loader,
 )
 from vllm.model_executor.layers.mamba.kda_checkpoint import (
+    FLASHINFER_KDA_PREFILL_KERNEL,
     FlashKDAPrefillCheckpointExporter,
     TritonKDACheckpointSpec,
     get_triton_kda_checkpoint_buffer,
@@ -628,6 +629,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             tuple[tuple[tuple[int, ...], torch.dtype], ...] | None
         ) = None
         self._triton_checkpoint_spec: TritonKDACheckpointSpec | None = None
+        self._flashinfer_checkpoint_spec: TritonKDACheckpointSpec | None = None
         self._checkpoint_exporter: FlashKDAPrefillCheckpointExporter | None = None
         if kda_prefill_checkpoint_alignment(self.kda_prefill_backend) is not None:
             self._checkpoint_exporter = FlashKDAPrefillCheckpointExporter(
@@ -639,6 +641,23 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
                 self.local_num_heads,
                 self.head_dim,
                 self.get_state_dtype()[1],
+            )
+        elif self.kda_prefill_backend == "flashinfer":
+            assert self.kda_lower_bound is not None
+            state_dtype = self.get_state_dtype()[1]
+            enable_prefix_caching = vllm_config.cache_config.enable_prefix_caching
+            if enable_prefix_caching:
+                self._flashinfer_checkpoint_spec = reserve_triton_kda_checkpoint_buffer(
+                    vllm_config,
+                    self.local_num_heads,
+                    self.head_dim,
+                    state_dtype,
+                )
+            FLASHINFER_KDA_PREFILL_KERNEL.register_warmup(
+                lower_bound=self.kda_lower_bound,
+                state_dtype=state_dtype,
+                has_state_indices=True,
+                enable_prefix_caching=enable_prefix_caching,
             )
         if self.kda_prefill_backend == "flashkda":
             import vllm._flashkda_C  # noqa: F401
@@ -988,6 +1007,9 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         cu_seqlens: torch.Tensor,
         metadata: GDNAttentionMetadata,
         out: torch.Tensor | None,
+        checkpoint: MambaPrefillCheckpointMetadata | None = None,
+        raw_qkv: torch.Tensor | None = None,
+        conv_state: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """FlashInfer's CuTe DSL chunked prefill from the raw gate and beta
         logits, reading and writing the recurrent states in place at
@@ -1004,6 +1026,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         # [N, 1 + num_spec] block table, which FlashInfer rejects.
         state_indices = state_indices.contiguous()
         if q.size(1) == 1:
+            assert checkpoint is None
             # FlashInfer's prefill needs two tokens; one is a decode step.
             fused_recurrent_kda(
                 q=q,
@@ -1024,6 +1047,15 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             )
             return out
         assert self.kda_lower_bound is not None
+        plan = metadata.flashinfer_checkpoint_plan if checkpoint is not None else None
+        state_checkpoints: torch.Tensor | None = None
+        if checkpoint is not None:
+            assert plan is not None and plan.slots is not None
+            assert self._flashinfer_checkpoint_spec is not None
+            (state_checkpoints,) = current_workspace_manager().get_simultaneous(
+                self._flashinfer_checkpoint_spec
+            )
+            state_checkpoints = state_checkpoints[: plan.num_checkpoints]
         flashinfer_recurrent_kda(
             q=q.contiguous(),
             k=k.contiguous(),
@@ -1042,8 +1074,24 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             ssm_state_indices=state_indices,
             output=out,
             beta_is_logit=True,
+            state_checkpoints=state_checkpoints,
+            checkpoint_cu_starts=plan.cu_starts if plan is not None else None,
+            checkpoint_every_n_tokens=plan.every_n_tokens if plan is not None else 0,
+            checkpoint_state_indices=plan.slots if plan is not None else None,
             backend="cute-dsl",
         )
+        if checkpoint is not None:
+            assert self._checkpoint_exporter is not None
+            assert raw_qkv is not None and conv_state is not None and plan is not None
+            self._checkpoint_exporter.export(
+                checkpoint,
+                raw_qkv=raw_qkv,
+                conv_state=conv_state,
+                recurrent_checkpoint=state_checkpoints,
+                recurrent_state=state,
+                cu_seqlens=cu_seqlens,
+                recurrent_rows=plan.rows,
+            )
         return out
 
     @eager_break_during_capture
@@ -1288,6 +1336,9 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
                     cu_seqlens=prefill_query_start_loc,
                     metadata=attn_metadata_narrowed,
                     out=ns_out,
+                    checkpoint=attn_metadata_narrowed.checkpoint,
+                    raw_qkv=raw_qkv_ns,
+                    conv_state=conv_state,
                 )
             else:
                 initial_state = gather_initial_states(

@@ -126,6 +126,9 @@ When a structural tag applies, each tool's declared parameter schema is enforced
 
 For parsers using schema-derived JSON constraints, required and named calls continue to enforce the declared parameter schemas.
 
+!!! note
+    Responses API custom tools' `format` schema is currently not enforced. Custom tools only receive broad syntax constraints even with strict level `parameter`.
+
 ### Strict Mode
 
 Structural-tag constraints have two layers. The tool-call *envelope* (markup and function name) is constrained whenever a structural tag applies: always for `tool_choice="required"` and named function calling, and for `tool_choice="auto"` once at least one tool sets `strict: true` or the server raises the floor. The *argument schema* of an individual tool is pinned only when that tool sets `strict: true` (or under `--tool-strict-level parameter`); a tool that omits `strict` keeps its arguments unconstrained, even when another tool in the same request is strict. The `strict` field is supported across all three API surfaces: Chat Completion, Responses, and Anthropic Messages.
@@ -156,7 +159,7 @@ Most OpenAI-compatible clients and agent frameworks never set `strict` on their 
 vllm serve ... --tool-strict-level function
 ```
 
-When the option is unset, the tool parser's default level applies: `function` for `glm47`, `auto` for the other parsers. Passing `--tool-strict-level auto` overrides a parser default.
+When the option is unset, the tool parser's default level applies: `function` for `ergo` and `glm47`, `auto` for the other parsers. Passing `--tool-strict-level auto` overrides a parser default.
 
 The floor never relaxes a constraint the request would already receive: tools the client marked `strict: true` keep their schemas at every level. With `tool_choice="auto"`, the grammar does not force a tool call; a plain text response stays valid. `VLLM_ENFORCE_STRICT_TOOL_CALLING=false` disables structural tags entirely and takes precedence over this option.
 
@@ -419,6 +422,31 @@ Supported models:
 
 Flags: `--tool-call-parser deepseek_v31 --chat-template {see_above}`
 
+### DeepSeek-V3.2 Models (`deepseek_v32`)
+
+Supported models:
+
+* `deepseek-ai/DeepSeek-V3.2`
+
+Flags: `--enable-auto-tool-choice --tool-call-parser deepseek_v32 --reasoning-parser deepseek_v3`
+
+### DeepSeek-V4 Models (`deepseek_v4`)
+
+Supported models:
+
+* `deepseek-ai/DeepSeek-V4-Flash`
+* `deepseek-ai/DeepSeek-V4-Pro`
+
+Flags: `--enable-auto-tool-choice --tool-call-parser deepseek_v4 --reasoning-parser deepseek_v4`
+
+### DeepSeek-V4.1 Models (`deepseek_v41`)
+
+Supported models:
+
+* `deepseek-ai/DeepSeek-V4.1-Flash`
+
+Flags: `--enable-auto-tool-choice --tool-call-parser deepseek_v41 --reasoning-parser deepseek_v41`
+
 ### OpenAI OSS Models (`openai`)
 
 Supported models:
@@ -435,6 +463,14 @@ Supported models:
 * `moonshotai/Kimi-K2-Instruct`
 
 Flags: `--tool-call-parser kimi_k2`
+
+### Kimi-K3 Models (`kimi_k3`)
+
+Supported models:
+
+* `moonshotai/Kimi-K3`
+
+Flags: `--enable-auto-tool-choice --tool-call-parser kimi_k3 --reasoning-parser kimi_k3`
 
 ### Kolibri 1 Models (`hf`)
 
@@ -489,14 +525,19 @@ Supported models:
 
 Flags: `--tool-call-parser glm45`
 
-### GLM-4.7 Models (`glm47`)
+### GLM-4.7 and GLM-5 Models (`glm47`)
 
 Supported models:
 
 * `zai-org/GLM-4.7`
 * `zai-org/GLM-4.7-Flash`
+* `zai-org/GLM-5`
+* `zai-org/GLM-5.1`
+* `zai-org/GLM-5.2`
+* `zai-org/GLM-5.3`
+* `zai-org/GLM-5.3-Flash`
 
-Flags: `--tool-call-parser glm47`
+Flags: `--enable-auto-tool-choice --tool-call-parser glm47 --reasoning-parser glm47`
 
 ### FunctionGemma Models (`functiongemma`)
 
@@ -530,6 +571,17 @@ Supported models:
 * `Qwen/Qwen3-Coder-30B-A3B-Instruct`
 
 Flags: `--tool-call-parser qwen3_xml`
+
+### Qwen4 Models (`qwen4`)
+
+Supported models:
+
+* `Qwen/Qwen4-35B-A3B`
+* `Qwen/Qwen4-35B-A3B-FP8`
+
+Qwen4 uses the Qwen3-Coder XML format. Pair it with `--reasoning-parser qwen4`.
+
+Flags: `--enable-auto-tool-choice --tool-call-parser qwen4 --reasoning-parser qwen4`
 
 ### MiMo-V2.6 Models (`mimo`)
 
@@ -634,6 +686,18 @@ Ripple emits Hermes-style JSON tool calls inside `<tool_call>` tags after an
 optional `<think>` block. Pair it with `--reasoning-parser ripple`.
 
 Flags: `--enable-auto-tool-choice --tool-call-parser ripple --reasoning-parser ripple`
+
+### Ergo Models (`ergo`)
+
+Supported models:
+
+* `Amazon-FMR/Ergo`
+* `Amazon-FMR/Ergo-mxfp8`
+* `Amazon-FMR/Ergo-bf16`
+
+The `ergo` parser defaults to `--tool-strict-level function` (see [Server-Side Strictness Floor](#server-side-strictness-floor)).
+
+Flags: `--enable-auto-tool-choice --tool-call-parser ergo --reasoning-parser ergo`
 
 ### Models with Pythonic Tool Calls (`pythonic`)
 
