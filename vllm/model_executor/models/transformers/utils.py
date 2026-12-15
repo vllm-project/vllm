@@ -47,6 +47,7 @@ from vllm.model_executor.layers.linear import (
     RowParallelLinear,
 )
 from vllm.model_executor.layers.vocab_parallel_embedding import VocabParallelEmbedding
+from vllm.model_executor.models.config import PACKED_ENCODER_TYPES
 from vllm.model_executor.models.utils import maybe_prefix
 from vllm.transformers_utils.config import iter_rope_parameters
 
@@ -515,17 +516,14 @@ def decoder_mutates_inputs_embeds(
 
 
 def has_bidirectional_attention(model: nn.Module) -> bool:
-    """Whether any attention layer in `model` is bidirectional."""
-    flags = [m.is_causal for m in model.modules() if hasattr(m, "is_causal")]
-    if flags:
-        return not all(flags)
-    # Disentangled encoders build their own bidirectional mask.
-    encoder = getattr(model, "encoder", None)
-    return hasattr(encoder, "get_rel_pos") and hasattr(encoder, "get_attention_mask")
+    """Whether any of the attention layers in `model` has `is_causal=False`."""
+    return any(not getattr(module, "is_causal", True) for module in model.modules())
 
 
 def get_default_seq_pooling_type(model_config: "ModelConfig") -> "SequencePoolingType":
     """`CLS` for encoders and `LAST` for decoders, like vLLM's own pooling models."""
+    if model_config.hf_text_config.model_type in PACKED_ENCODER_TYPES:
+        return "CLS"
     with torch.device("meta"):
         model = AutoModel.from_config(
             model_config.hf_config, trust_remote_code=model_config.trust_remote_code
