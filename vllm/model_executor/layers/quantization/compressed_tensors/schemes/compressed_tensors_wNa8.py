@@ -74,14 +74,16 @@ class CompressedTensorsWNA8Int(CompressedTensorsScheme):
         self.group_size = -1 if group_size is None else group_size
         self.symmetric = symmetric
         self.input_quant = input_quant
-        # On CUDA only Humming accepts int8 act_type; others run WNA16. Hopper
-        # prefills faster as WNA16 on Machete, so it keeps that unless strict.
+        # On CUDA only Humming accepts int8 act_type; others run WNA16. Unless
+        # strict, SM90 keeps WNA16 (faster prefill on Machete), and so does
+        # SM100-SM119, where Humming replaces int8 activations with FP8.
         self.int8_act = (
             input_quant is not None
             and current_platform.is_cuda()
             and (
                 envs.VLLM_STRICT_QUANT_SCHEME
-                or not current_platform.is_device_capability(90)
+                or not current_platform.has_device_capability(90)
+                or current_platform.has_device_capability(120)
             )
         )
         self.layer_name = layer_name
@@ -192,9 +194,11 @@ class CompressedTensorsWNA8Int(CompressedTensorsScheme):
                 "TritonW4A16LinearKernel does not quantize activations."
             )
         # Humming reads the declared input config itself and warns on its fallbacks.
+        # CPU kernels take a 16-bit act_type and may still run int8 activations.
         fell_back = (
             self.input_quant is not None
             and mp_config.act_type != torch.int8
+            and not current_platform.is_cpu()
             and not issubclass(kernel_type, HummingLinearKernel)
         )
         if fell_back and (

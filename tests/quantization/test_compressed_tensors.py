@@ -358,7 +358,7 @@ def _add_int8_activations(hf_config):
     not current_platform.is_cuda() or not has_humming(),
     reason="Requires CUDA and humming",
 )
-@pytest.mark.parametrize("backend", ["auto", "marlin"])
+@pytest.mark.parametrize("backend", ["auto", "marlin", "humming"])
 def test_compressed_tensors_wNa8_int(vllm_runner, backend):
     with vllm_runner(
         "nm-testing/tinyllama-oneshot-w4a16-group128-v2",
@@ -369,13 +369,14 @@ def test_compressed_tensors_wNa8_int(vllm_runner, backend):
 
         def check_model(model):
             kernel = model.model.layers[0].mlp.down_proj.scheme.kernel
-            # Marlin, and Hopper's default Machete, fall back to WNA16.
-            if backend == "marlin" or current_platform.is_device_capability(90):
-                assert kernel.config.act_type != torch.int8
+            sm = current_platform.get_device_capability().to_int()
+            # Only Humming runs int8 activations; SM90-SM119 default to WNA16.
+            if backend == "marlin" or (backend == "auto" and 90 <= sm < 120):
+                assert not isinstance(kernel, HummingLinearKernel)
                 return
             assert isinstance(kernel, HummingLinearKernel)
             # Humming falls back from int8 activations on SM100-SM119.
-            if not 100 <= current_platform.get_device_capability().to_int() < 120:
+            if not 100 <= sm < 120:
                 assert str(kernel.humming.layer_config.a_dtype) == "int8"
 
         llm.apply_model(check_model)
