@@ -1495,6 +1495,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # extend attention (`extend_forward`). Raising this (e.g. 262144 on
     # 288 GiB MI355X, ~112 MiB workspace) collapses multi-pass 32K KV-gather
     # + merge_attn_states loops on long prefix-cached extends into 1-2 passes.
+    # The workspace is allocated when the attention metadata builder is created,
+    # after KV cache sizing, so leave room for it in --gpu-memory-utilization.
     "VLLM_ROCM_AITER_FA_CP_TOKENS_PER_ITER": lambda: int(
         os.getenv("VLLM_ROCM_AITER_FA_CP_TOKENS_PER_ITER", str(32 * 1024))
     ),
