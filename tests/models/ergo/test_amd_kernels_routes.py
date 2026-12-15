@@ -4,7 +4,7 @@
 needed. Which routes a config turns on (a route is off with its prerequisite)
 and which step sizes the boundary routes take; both must agree on every TP
 rank. Last, on gfx950 with `amd_kernels`: the weights `shared_ffn` computes
-on."""
+on, and the packed `wo` the projection routes compute on."""
 
 import pytest
 import torch
@@ -221,3 +221,44 @@ def test_shared_ffn_follows_the_linears_quantization(default_vllm_config, target
         ref = (act.double() @ w2.t()).bfloat16().float()
         out = mlp(x).float()
         assert (out - ref).norm() <= 1e-3 * ref.norm(), rows
+
+
+def _wo_packed_ready() -> bool:
+    if not current_platform.is_rocm():
+        return False
+    from vllm.platforms.rocm import on_gfx950
+
+    try:
+        import aiter.tuned_gemm  # noqa: F401
+        import amd_kernels.gemm.bf16_skinny_common  # noqa: F401
+    except ImportError:
+        return False
+    return on_gfx950()
+
+
+@pytest.mark.skipif(not _wo_packed_ready(), reason="needs gfx950, aiter, amd_kernels")
+def test_wo_rows_above_the_skinny_kernel_read_the_packed_weight(default_vllm_config):
+    """Without dual weights `wo` is packed in place; rows above the skinny
+    kernel run AITER's preshuffled GEMM on that layout, and must equal the
+    row-major GEMM."""
+    from types import SimpleNamespace
+
+    gen = torch.Generator().manual_seed(0)
+    w = (torch.randn(8192, 1024, generator=gen) * 1024**-0.5).bfloat16().cuda()
+    wo = SimpleNamespace(
+        weight=torch.nn.Parameter(w.clone(), requires_grad=False),
+        reduce_results=False,
+        tp_size=1,
+    )
+    layer = SimpleNamespace(wo=wo)
+    akr = akr_attention.ErgoAttentionKernels(layer, is_local=False)
+    assert not akr.dual
+    akr.wo_packed = akr._pack(wo.weight, "attn_wo_skinny")
+    assert akr.wo_packed is not None and not torch.equal(wo.weight.data, w)
+    # non-vacuity: these rows take the preshuffled GEMM, not the unpack
+    assert getattr(akr.wo_packed, "is_shuffled", False)
+    for rows in (akr_attention.WO_PACKED_MAX_ROWS + 1, 2048):
+        x = torch.randn(rows, 1024, device="cuda", dtype=torch.bfloat16)
+        ref = (x.double() @ w.double().t()).float()
+        out = akr.wo_proj(layer, x).float()
+        assert (out - ref).norm() <= 4e-3 * ref.norm(), rows

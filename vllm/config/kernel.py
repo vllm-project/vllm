@@ -368,9 +368,10 @@ class AmdKernelsConfig:
     wqkv / wo weights next to the packed copies the `amd_kernels` kernels read
     (+38 MiB per layer, ~2.4 GiB per GPU at TP8), so the rows those routes do
     not serve run the stock GEMM directly. Off: the weights are packed in place
-    (no extra memory); rows above the kernels' range unpack the layer's weight
-    into a shared scratch before the stock GEMM; the `--monokernel` decode
-    kernel reads the packed layout."""
+    (no extra memory); wo rows above the skinny kernel's range run AITER's
+    preshuffled-weight GEMM on the packed weight, wqkv rows above 512 unpack
+    the layer's weight into a shared scratch before the stock GEMM; the
+    `--monokernel` decode kernel reads the packed layout."""
 
     ergo_ffn_packed_weights: bool = False
     """Ergo routes `shared_ffn` / `dense_ffn`: a copy of the shared-expert and

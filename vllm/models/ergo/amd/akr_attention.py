@@ -50,6 +50,9 @@ ROUTES = AmdKernelsRoutes(
 QKV_MAX_ROWS = 512
 # Largest row count the skinny wo table was measured at.
 WO_MAX_ROWS = 288
+# Without a row-major copy: the skinny wo kernel up to this many rows, AITER's
+# preshuffled-weight GEMM above (the faster of the two on the packed weight).
+WO_PACKED_MAX_ROWS = 768
 PREFILL_MAX_QUERY_LEN = 4096
 
 _scratch: dict[tuple, torch.Tensor] = {}
@@ -148,7 +151,12 @@ class ErgoAttentionKernels:
         if not self.dual:
             # `akr_packed`: other readers (the mono decode kernel) follow the layout
             param.akr_packed = True
-            return w.copy_(packed)
+            w.copy_(packed)
+            if not qkv and shape[0] % 64 == 0 and shape[1] % 64 == 0:
+                # AITER's `shuffle_weight(w, layout=(16, 16))` layout: its GEMM
+                # (N and K multiples of 64) reads the packed wo in place.
+                w.is_shuffled = True
+            return w
         old = self.wqkv_packed if qkv else self.wo_packed
         return packed if old is None else old.copy_(packed)
 
@@ -211,7 +219,7 @@ class ErgoAttentionKernels:
 
             skinny = m <= WO_MAX_ROWS and not prefers_stock(*wp.shape, m)
         else:
-            skinny = m <= QKV_MAX_ROWS
+            skinny = m <= WO_PACKED_MAX_ROWS
         if skinny:
             from amd_kernels.gemm.bf16_skinny_common import bf16_linear
 
@@ -219,6 +227,10 @@ class ErgoAttentionKernels:
         elif self.dual:
             out, _ = layer.wo(a)
             return out
+        elif getattr(wp, "is_shuffled", False):
+            from aiter.tuned_gemm import tgemm
+
+            out = tgemm.mm(a, wp)
         else:
             out = _stock_gemm(a, _unpacked(wp))
         if layer.wo.reduce_results and layer.wo.tp_size > 1:
