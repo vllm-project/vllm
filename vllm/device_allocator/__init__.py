@@ -108,6 +108,8 @@ def wake_up_allocations(
 
 
 class MemAllocator(Protocol):
+    pointer_to_data: dict[int, AllocationData]
+
     def use_memory_pool(self, tag: str | None = None) -> AbstractContextManager: ...
 
     def sleep(
