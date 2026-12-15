@@ -5604,8 +5604,8 @@ def test_explicit_kv_role_no_deprecation_warning(default_vllm_config, dist_init)
 def test_pp_push_rejects_receiving_roles(
     default_vllm_config, dist_init, connector_role, kv_role
 ):
-    """Push decode PP stays rejected: a push decoder counts one write completion
-    per producer TP rank."""
+    """NixlPushConnector rejects decode-side PP (kv_consumer, kv_both): a push
+    prefill would only know the decoder's first stage."""
     block_size = maybe_update_block_size(16)
     config = create_vllm_config(kv_role=kv_role, block_size=block_size)
     config.parallel_config.pipeline_parallel_size = 2

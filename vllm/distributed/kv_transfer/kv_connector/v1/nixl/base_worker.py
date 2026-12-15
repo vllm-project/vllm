@@ -72,7 +72,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.utils import (
     zmq_ctx,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.validation import (
-    check_remote_pp_supported,
+    check_pull_pp_supported,
     validate_csa_linear_tp_layout,
     validate_push_block_sizes,
     validate_remote_agent_handshake,
@@ -853,7 +853,8 @@ class NixlBaseConnectorWorker:
                 raise NotImplementedError(
                     "NixlConnector (pull) supports pipeline_parallel_size > 1 with "
                     "hybrid KV cache layouts (HMA) only without MLA or CSA-linear "
-                    "caches; use NixlPushConnector for those."
+                    "caches; NixlPushConnector supports them on a pipeline-parallel "
+                    "kv_producer."
                 )
             # A stage of SSM layers alone has no kernel blocks, so its block
             # geometry cannot match a decoder that also holds attention.
@@ -2096,8 +2097,12 @@ class NixlBaseConnectorWorker:
                     "Attention-HMA push does not support decode TP greater than "
                     "prefill TP yet"
                 )
-        if remote_pp_size > 1:
-            check_remote_pp_supported(self, nixl_agent_meta)
+        # A pull pairs stage by stage when either side is pipeline-parallel.
+        pull_pp = (
+            self._TRANSFER_MODE == "pull" and max(self.pp_size, remote_pp_size) > 1
+        )
+        if pull_pp:
+            check_pull_pp_supported(self, nixl_agent_meta)
         pairs, remote_groups = self._pair_regions(
             nixl_agent_meta, remote_pp_stage=remote_pp_size > 1
         )
@@ -2107,10 +2112,10 @@ class NixlBaseConnectorWorker:
         )
         for group, remote_group in remote_groups.items():
             remote_group_ids[group] = remote_group
-        if remote_pp_size > 1 and not self._groups_match(engine_id):
+        if pull_pp and not self._groups_match(engine_id):
             raise NotImplementedError(
-                "Pulling KV from a pipeline-parallel producer requires the same "
-                "KV cache groups on both sides."
+                "Pulling KV with pipeline parallelism on either side requires the "
+                "same KV cache groups on both sides."
             )
         # The push WRITE path is not validated with split remote blocks.
         if self._has_mamba and self.use_mla and self._TRANSFER_MODE == "pull":
@@ -2540,8 +2545,14 @@ class NixlBaseConnectorWorker:
             )
             if block_size_ratio > 1 or self.enable_permute_local_kv or hetero_ppl:
                 remote_group_ids = self.remote_group_ids[meta.remote.engine_id]
+                transfer_groups = self.kv_cache_config.transfer_groups
                 for g, local_group in enumerate(meta.local_physical_block_ids):
-                    if not local_group or _is_ssm_spec(self._group_spec_types[g]):
+                    # A PP stage may hold no layer of a group.
+                    if (
+                        not local_group
+                        or not transfer_groups[g].layer_names
+                        or _is_ssm_spec(self._group_spec_types[g])
+                    ):
                         continue
                     # Range of remote-sized sub-blocks the transfer covered;
                     # everything outside it was clipped and must be zeroed.

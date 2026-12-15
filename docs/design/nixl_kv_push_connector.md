@@ -196,9 +196,9 @@ others write nothing and finish the request at once.
 A peer's KV regions do not line up with the local ones by index under
 pipeline parallelism (PP) or a hybrid (HMA) KV layout:
 
-* a PP-sharded prefiller (**P**) holds only a slice of the model's
-  layers while the `PP=1` decoder (**D**) holds them all, so region
-  counts differ;
+* a PP stage holds only a slice of the model's layers while a `PP=1`
+  peer holds them all, and the stages of two PP instances may split the
+  layers differently, so region counts differ;
 * with HMA, layers of several cache groups can share one region, and
   which layers share a region can differ between P and D.
 
@@ -268,10 +268,10 @@ Invariants enforced when pairing:
   (`NixlAgentMetadata.layer_group_ids`), so this is caught even when the
   layer's region is shared by several groups.
 
-Push decode-side PP is unsupported because a push decoder counts one
-completion per producer TP rank, so `NixlPushConnector` requires
-`kv_role="kv_producer"` under PP. Every PP stage of a Mamba/SSM hybrid must
-hold an attention layer. DCP in push
+Push decode-side PP is unsupported: a push registration carries the
+decoder's TP size but not its PP size, so P would only know D's first stage.
+`NixlPushConnector` therefore requires `kv_role="kv_producer"` under PP.
+Every PP stage of a Mamba/SSM hybrid must hold an attention layer. DCP in push
 mode requires the same DCP size on P and D, so shards pair rank to rank.
 Packed PP push
 requires MLA caches and equal P/D block sizes. MLA pages are replicated

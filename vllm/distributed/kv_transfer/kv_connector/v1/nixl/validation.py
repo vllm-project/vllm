@@ -75,10 +75,10 @@ def validate_push_block_sizes(
         )
 
 
-def check_remote_pp_supported(
+def check_pull_pp_supported(
     worker: "NixlBaseConnectorWorker", nixl_agent_meta: NixlAgentMetadata
 ) -> None:
-    """Refuse layouts that per-stage pulls from a pipeline-parallel producer
+    """Refuse layouts that per-stage pulls, with either side pipeline-parallel,
     do not support. Under HMA a stage may hold no layer of a cache group (a
     draft's group on the stages before the last); it then has no pair of
     that group, so its reads skip the group."""
@@ -100,7 +100,7 @@ def check_remote_pp_supported(
         or worker._mixed_mem_types
     ):
         raise NotImplementedError(
-            "Pulling KV from a pipeline-parallel producer requires no DCP, "
+            "Pulling KV with pipeline parallelism on either side requires no DCP, "
             "mixed-memory KV caches, or MLA or CSA-linear caches under HMA."
         )
 

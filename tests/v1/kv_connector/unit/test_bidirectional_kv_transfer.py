@@ -61,16 +61,12 @@ pytestmark = pytest.mark.cpu_test
 BIDIR_KV_EXTRA_CONFIG = {"bidirectional_kv_xfer": True, "kv_recompute_threshold": 0}
 
 
-def test_pp_push_producer_rejects_bidirectional(default_vllm_config, dist_init):
-    """Push has no D->P transfer, so a PP push producer cannot receive KV on the
-    second turn: its scheduler refuses bidirectional transfer."""
+def test_push_rejects_bidirectional(default_vllm_config, dist_init):
+    """Push has no D->P transfer: its scheduler refuses bidirectional transfer."""
     block_size = maybe_update_block_size(16)
     config = create_vllm_config(
-        kv_role="kv_producer",
-        kv_connector_extra_config=BIDIR_KV_EXTRA_CONFIG,
-        block_size=block_size,
+        kv_connector_extra_config=BIDIR_KV_EXTRA_CONFIG, block_size=block_size
     )
-    config.parallel_config.pipeline_parallel_size = 2
 
     with pytest.raises(NotImplementedError, match="Bidirectional.*push connector"):
         NixlPushConnector(

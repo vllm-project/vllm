@@ -445,7 +445,8 @@ class NixlPushConnector(NixlBaseConnector):
         kv_cache_config: "KVCacheConfig",
     ):
         super().__init__(vllm_config, role, kv_cache_config)
-        # A decoder counts one write completion per producer TP rank.
+        # A push registration carries the decoder's TP size but not its PP
+        # size, so the prefill would only know the decoder's first stage.
         if (
             vllm_config.parallel_config.pipeline_parallel_size > 1
             and self.kv_transfer_config.kv_role != "kv_producer"

@@ -15,6 +15,7 @@ import bisect
 import contextlib
 import dataclasses
 import math
+import time
 from collections import defaultdict
 from dataclasses import dataclass, replace
 from threading import Event, Lock
@@ -3285,7 +3286,7 @@ def test_pull_into_pp_decode_stages_reads_each_layer_from_its_stage(pp_size):
 
 
 @pytest.mark.cpu_test
-def test_pull_into_pp_decode_releases_prefill_blocks_after_every_stage(monkeypatch):
+def test_pull_into_pp_decode_releases_prefill_blocks_after_every_stage():
     """A prefill worker completes a request only once every decode PP stage has
     read it: the notifications of all decode stages make up its consumer
     count."""
@@ -3295,11 +3296,9 @@ def test_pull_into_pp_decode_releases_prefill_blocks_after_every_stage(monkeypat
         kv_role="kv_producer",
         nixl_wrapper=_NotifyingNixl,
     )
-    now = 100.0
-    monkeypatch.setattr(bw.time, "perf_counter", lambda: now)
     metadata = NixlConnectorMetadata()
     metadata.reqs_in_batch = {"prefill-req"}
-    metadata.reqs_to_send = {"prefill-req": now + 30}
+    metadata.reqs_to_send = {"prefill-req": time.perf_counter() + 30}
     prefill.start_load_kv(metadata)
     finished_sending = []
     for decode in _pp_decode_stages(nixl_wrapper=_NotifyingNixl):
@@ -3313,6 +3312,54 @@ def test_pull_into_pp_decode_releases_prefill_blocks_after_every_stage(monkeypat
         decode.get_transfer_results()
         finished_sending.append(prefill.get_transfer_results().finished_sending)
     assert finished_sending == [set(), {"prefill-req"}]
+
+
+@pytest.mark.cpu_test
+def test_pull_into_pp_decode_stages_zero_only_their_own_pages():
+    """With 8-token decode blocks over 4-token prefill blocks, each decode PP
+    stage zeroes the padding past the last prefill page in its own layers'
+    pages, including the first stage, which holds no layer of the draft's
+    cache group."""
+    prefill = _make_pp_attn_worker("prefill", [*_PP_TARGET_LAYERS, _PP_DRAFT_LAYER])
+    for decode in _pp_decode_stages(block_size=8):
+        for cache in decode.device_kv_caches.values():
+            cache.fill_(0.125)
+        _pull_page_pairs(
+            decode, [prefill], ([5], [3]), ([2, 4, 6], [1, 7]), remote_num_tokens=9
+        )
+        group_of = decode.kv_cache_config.transfer_group_index_by_layer
+        for name, cache in decode.device_kv_caches.items():
+            cache[10 if group_of[name] == 0 else 6].fill_(0.75)  # The NIXL write.
+        assert decode.get_finished()[1] == {"req"}
+        for name, cache in decode.device_kv_caches.items():
+            block = 10 if group_of[name] == 0 else 6
+            expected = torch.full_like(cache, 0.125)
+            expected[block].fill_(0.75)
+            expected[block + 1].zero_()
+            assert torch.equal(cache, expected), name
+
+
+@pytest.mark.cpu_test
+def test_pull_into_pp_decode_refuses_a_packed_pp1_prefill():
+    """A decode PP stage pulls stage by stage from a PP=1 prefill too, so the
+    pull PP checks apply: a packed prefill is refused at the handshake."""
+    decode = _make_pp_attn_worker(
+        "decode",
+        _PP_TARGET_LAYERS[:2],
+        hma=False,
+        pp_stage=(0, 2),
+        kv_role="kv_consumer",
+    )
+    prefill = _make_pp_attn_worker(
+        "prefill", _PP_TARGET_LAYERS, hma=False, layout=KVCacheLayout.BLHNC
+    )
+    handles = set(decode.nixl_wrapper.dlists)
+
+    with pytest.raises(NotImplementedError, match="pull.*packed.*BLHNC"):
+        decode.add_remote_agent(_pp_stage_metadata(prefill, 0))
+
+    assert set(decode.nixl_wrapper.dlists) == handles
+    assert "prefill" not in decode._remote_stages
 
 
 @pytest.mark.cpu_test
