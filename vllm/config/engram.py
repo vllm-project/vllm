@@ -166,11 +166,13 @@ class EngramConfig:
         if self.disk_offload:
             from vllm.platforms import current_platform
 
-            if field != "ple_layer_ids" or not (
-                current_platform.is_cuda() or current_platform.is_xpu()
-            ):
+            if (
+                field != "ple_layer_ids"
+                and model_config.architecture != "DeepseekV41ForCausalLM"
+            ) or not (current_platform.is_cuda() or current_platform.is_xpu()):
                 raise ValueError(
-                    "disk_offload requires a Qwen4Exp model on CUDA or XPU"
+                    "disk_offload requires a Qwen4Exp or DeepSeek V4.1 model on "
+                    "CUDA or XPU"
                 )
         if self.peer_group_size and field not in _PEER_GROUP_FIELDS:
             raise ValueError(

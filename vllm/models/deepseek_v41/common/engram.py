@@ -21,10 +21,12 @@ import ctypes
 import mmap
 import os
 import platform
+import re
 import sys
 import tempfile
 import weakref
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from typing import BinaryIO
 
@@ -70,6 +72,124 @@ from vllm.utils.host_memory import (
 from vllm.utils.platform_utils import is_uva_available
 
 logger = init_logger(__name__)
+
+
+class _DiskEngramRows:
+    """Rows of one Engram table, read on demand from the checkpoint files.
+
+    The checkpoint stores each layer's table as two safetensors tensors,
+    `<base>.weight` ([rows, row_bytes]) and `<base>.scale` ([rows, scale_dim]),
+    both with one byte per element. They are mapped read-only and never copied
+    whole, so resident memory is page cache only, which the kernel can reclaim
+    (unlike the pinned host table).
+    """
+
+    _pool: "ThreadPoolExecutor | None" = None
+    _POOL_THREADS = 16
+    # Below this many rows a serial gather beats the thread hand-off.
+    _PARALLEL_MIN_ROWS = 256
+
+    def __init__(
+        self,
+        model_dir: str,
+        base: str,
+        min_rows: int,
+        row_bytes: int,
+        scale_dim: int,
+    ) -> None:
+        import json
+        import struct
+
+        index_path = os.path.join(model_dir, "model.safetensors.index.json")
+        try:
+            with open(index_path) as index_file:
+                weight_map = json.load(index_file)["weight_map"]
+        except OSError as exc:
+            raise ValueError(
+                f"Engram disk offload needs a local checkpoint directory with "
+                f"model.safetensors.index.json; cannot read {index_path}: {exc}"
+            ) from exc
+        self._maps: list[mmap.mmap] = []
+        views = []
+        for suffix, width, dtypes in (
+            (".weight", row_bytes, ("U8", "F8_E4M3")),
+            (".scale", scale_dim, ("F8_E8M0", "U8")),
+        ):
+            name = base + suffix
+            file_name = weight_map.get(name)
+            if file_name is None:
+                raise ValueError(f"Engram disk offload: {name} is not in the checkpoint")
+            path = os.path.join(model_dir, file_name)
+            with open(path, "rb") as shard:
+                (header_len,) = struct.unpack("<Q", shard.read(8))
+                header = json.loads(shard.read(header_len))
+            meta = header[name]
+            rows, cols = meta["shape"]
+            begin, end = meta["data_offsets"]
+            if (
+                meta["dtype"] not in dtypes
+                or cols != width
+                or rows < min_rows
+                or end - begin != rows * cols
+            ):
+                raise ValueError(
+                    f"Engram disk offload: {name} is {meta['dtype']}{meta['shape']}, "
+                    f"expected one of {dtypes} with {width} columns and at least "
+                    f"{min_rows} rows"
+                )
+            fd = os.open(path, os.O_RDONLY)
+            try:
+                mapping = mmap.mmap(fd, 0, access=mmap.ACCESS_READ)
+            finally:
+                os.close(fd)
+            # Rows are random: readahead would only evict useful pages.
+            mapping.madvise(mmap.MADV_RANDOM)
+            self._maps.append(mapping)
+            views.append(
+                np.frombuffer(
+                    mapping, dtype=np.uint8, count=rows * cols, offset=8 + header_len + begin
+                ).reshape(rows, cols)
+            )
+        self.weight, self.scale = views
+        self.num_rows = min(self.weight.shape[0], self.scale.shape[0])
+
+    def gather(self, rows: np.ndarray, out_weight: np.ndarray, out_scale: np.ndarray):
+        """Copy table rows `rows` (any order, validated by the caller) into the
+        first `len(rows)` rows of the outputs."""
+        count = rows.shape[0]
+        if count == 0:
+            return
+        if count < self._PARALLEL_MIN_ROWS:
+            self._copy(rows, out_weight[:count], out_scale[:count])
+            return
+        cls = type(self)
+        if cls._pool is None:
+            cls._pool = ThreadPoolExecutor(
+                max_workers=cls._POOL_THREADS, thread_name_prefix="engram-disk"
+            )
+        step = -(-count // cls._POOL_THREADS)
+        # The outputs are larger than `count`, so clamp every chunk to it.
+        futures = [
+            cls._pool.submit(
+                self._copy,
+                rows[lo : min(lo + step, count)],
+                out_weight[lo : min(lo + step, count)],
+                out_scale[lo : min(lo + step, count)],
+            )
+            for lo in range(0, count, step)
+        ]
+        for future in futures:
+            future.result()
+
+    def _copy(self, rows: np.ndarray, out_weight: np.ndarray, out_scale: np.ndarray):
+        # mode="clip" lets numpy write straight into `out`; ids are pre-validated.
+        # The page faults happen here with the GIL released.
+        np.take(self.weight, rows, axis=0, out=out_weight, mode="clip")
+        np.take(self.scale, rows, axis=0, out=out_scale, mode="clip")
+
+
+def _skip_disk_engram_weight(param: torch.nn.Parameter, loaded_weight: torch.Tensor):
+    """Disk-offloaded tables stay in the checkpoint files; nothing to load."""
 
 # Per-rank token slot from which the Engram DP exchange switches from peer
 # reads to all-to-all.
@@ -1042,6 +1162,7 @@ class ParallelEngramEmbedding(nn.Module):
         dp_shared_memory: bool = False,
         use_thp: bool = False,
         packed_fp4: bool = False,
+        disk_source: tuple[str, str] | None = None,
     ) -> None:
         super().__init__()
         assert head_sizes and all(size > 0 for size in head_sizes)
@@ -1052,6 +1173,16 @@ class ParallelEngramEmbedding(nn.Module):
         self.cpu_offload = cpu_offload
         self.dp_shared_memory = dp_shared_memory
         self.use_thp = use_thp
+        # (checkpoint directory, tensor name prefix): rows stay in the files.
+        self._disk_source = disk_source
+        self._disk: _DiskEngramRows | None = None
+        self._disk_buffers: dict | None = None
+        if disk_source is not None:
+            if not cpu_offload or dp_shared_memory or use_thp:
+                raise ValueError(
+                    'Engram disk_offload requires cpu_offload=True and is '
+                    'incompatible with dp_shared_memory and use_thp'
+                )
         self.dp_size = get_engram_dp_size()
         if dp_shared_memory:
             if not cpu_offload:
@@ -1088,7 +1219,7 @@ class ParallelEngramEmbedding(nn.Module):
                 peer = current_platform.is_fully_connected(physical_ids)
             if peer:
                 self._peer_group, self.dp_size = group, 1
-        if cpu_offload and not is_uva_available():
+        if cpu_offload and disk_source is None and not is_uva_available():
             raise RuntimeError("Engram CPU offload requires UVA support")
         self._views: tuple[torch.Tensor, torch.Tensor] | None = None
         self._view_src: tuple[int, int] | None = None
@@ -1132,7 +1263,24 @@ class ParallelEngramEmbedding(nn.Module):
                     "engram_vocab_start": row_start,
                 },
             )
-        if cpu_offload and not self.weight.is_meta:
+        if self._disk_source is not None:
+            if torch.get_default_device().type != 'meta':
+                self._disk_reader()  # fail at load time, not on the first request
+            # Sized now: the vLLM config context is not set during forward.
+            self._disk_capacity = max(
+                1,
+                get_current_vllm_config().scheduler_config.max_num_batched_tokens
+                * self.dp_size
+                * self.part_n_hash_cols,
+            )
+            logger.info(
+                'Engram table kept in checkpoint files (disk offload): %d rows x %d, '
+                '%.2f GiB per rank read on demand',
+                self.part_num_embeddings,
+                dim,
+                self.part_num_embeddings * (self.row_bytes + dim // block_size) / 1024**3,
+            )
+        elif cpu_offload and not self.weight.is_meta:
             # Constant dummy values avoid randomizing huge CPU lookup tables.
             set_weight_attrs(self.weight, {"dummy_weight_value": 1.0})
             # The ue8m0 encoding of scale 1.0 is exponent byte 127.
@@ -1163,6 +1311,13 @@ class ParallelEngramEmbedding(nn.Module):
     def _allocate_weights(self) -> tuple[torch.Tensor, torch.Tensor]:
         scale_dim = self.dim // self.block_size
         weight_dtype = torch.uint8 if self.packed_fp4 else torch.float8_e4m3fn
+        if self._disk_source is not None:
+            # No table is allocated; the checkpoint loader skips these tensors.
+            self._weight_loader = _skip_disk_engram_weight
+            return (
+                torch.empty(0, self.row_bytes, dtype=weight_dtype, device="cpu"),
+                torch.empty(0, scale_dim, dtype=torch.uint8, device="cpu"),
+            )
         if torch.get_default_device().type == "meta" or not (
             self.cpu_offload or self.peer_rows
         ):
@@ -1262,6 +1417,8 @@ class ParallelEngramEmbedding(nn.Module):
     @property
     def _uses_small_host_pages(self) -> bool:
         """Whether the GPU maps this host table with pages too small for its TLB."""
+        if self._disk_source is not None:
+            return False
         if self._shared_memory is not None:
             return not self._shared_memory.huge_pages
         return self.cpu_offload and self._packed is None
@@ -1283,6 +1440,93 @@ class ParallelEngramEmbedding(nn.Module):
         assert self._views is not None
         return self._views
 
+    def _disk_reader(self) -> "_DiskEngramRows":
+        if self._disk is None:
+            assert self._disk_source is not None
+            model_dir, base = self._disk_source
+            self._disk = _DiskEngramRows(
+                model_dir,
+                base,
+                self.vocab_end_idx,
+                self.row_bytes,
+                self.dim // self.block_size,
+            )
+        return self._disk
+
+    def _stage_disk_rows(
+        self, indices: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Read this step's distinct rows from the checkpoint files into a
+        compact device table and return (remapped indices, weight, scales).
+
+        Hash ids are only known on the device, so this synchronizes the current
+        stream. Only the local heads' ids are remapped: the kernel reads no
+        other column. The remapped id `vocab_start_idx + k` addresses row k of
+        the compact table, so the lookup kernel runs unchanged.
+        """
+        reader = self._disk_reader()
+        head_end = min(self.head_start + self.part_n_hash_cols, self.n_hash_cols)
+        span = self.vocab_end_idx - self.vocab_start_idx
+        local = (
+            indices[:, self.head_start : head_end].to("cpu", torch.int64)
+            - self.vocab_start_idx
+        )
+        valid = (local >= 0) & (local < span)
+        distinct, inverse = torch.unique(
+            local[valid], sorted=True, return_inverse=True
+        )
+        count = distinct.numel()
+        buffers = self._disk_buffers_for(count, indices.device)
+        # The previous step's host-to-device copies must finish reading the
+        # pinned buffers before they are refilled.
+        buffers["copied"].synchronize()
+        host_weight, host_scale = buffers["host_weight"], buffers["host_scale"]
+        # The checkpoint holds the whole table; this rank's rows start at vocab_start_idx.
+        reader.gather(
+            distinct.numpy() + self.vocab_start_idx,
+            host_weight.numpy(),
+            host_scale.numpy(),
+        )
+        device_weight, device_scale = buffers["weight"], buffers["scale"]
+        device_weight[:count].view(torch.uint8).copy_(
+            host_weight[:count], non_blocking=True
+        )
+        device_scale[:count].copy_(host_scale[:count], non_blocking=True)
+        buffers["copied"].record()
+        remapped = torch.full_like(indices, -1)
+        compact = torch.full(local.shape, -1, dtype=torch.int64)
+        compact[valid] = inverse + self.vocab_start_idx
+        remapped[:, self.head_start : head_end] = compact.to(
+            indices.device, indices.dtype
+        )
+        return remapped, device_weight, device_scale
+
+    def _disk_buffers_for(self, count: int, device: torch.device) -> dict:
+        """Pinned and device staging for up to `count` rows (grown on demand)."""
+        buffers = self._disk_buffers
+        if buffers is not None and buffers["capacity"] >= count:
+            return buffers
+        capacity = max(count, self._disk_capacity)
+        if buffers is not None:
+            torch.accelerator.synchronize()
+        scale_dim = self.dim // self.block_size
+        weight_dtype = torch.uint8 if self.packed_fp4 else torch.float8_e4m3fn
+        self._disk_buffers = {
+            "capacity": capacity,
+            "host_weight": torch.empty(
+                capacity, self.row_bytes, dtype=torch.uint8, pin_memory=True
+            ),
+            "host_scale": torch.empty(
+                capacity, scale_dim, dtype=torch.uint8, pin_memory=True
+            ),
+            "weight": torch.empty(
+                capacity, self.row_bytes, dtype=weight_dtype, device=device
+            ),
+            "scale": torch.empty(capacity, scale_dim, dtype=torch.uint8, device=device),
+            "copied": torch.cuda.Event(),
+        }
+        return self._disk_buffers
+
     def lookup(
         self, indices: torch.Tensor, out: torch.Tensor, background: bool = False
     ) -> None:
@@ -1295,7 +1539,10 @@ class ParallelEngramEmbedding(nn.Module):
         rows = indices.shape[0] * self.part_n_hash_cols
         if not rows:
             return
-        weight, scales = self._storage()
+        if self._disk_source is not None:
+            indices, weight, scales = self._stage_disk_rows(indices)
+        else:
+            weight, scales = self._storage()
         ids_stride_t, ids_stride_h = indices.stride()
         sort_min_rows, _ = _engram_lookup_thresholds(indices.device)
         sort = (
@@ -1740,6 +1987,7 @@ class Engram(nn.Module):
         # take turns instead of jointly starving decoder compute of SMs.
         self._prefetch_stream = prefetch_stream
         self.layer_hash_index = layer_hash_index
+        self._checkpoint_prefix = prefix
         self.dim = config.hidden_size
         self.hc_mult = config.hc_mult
         self.eps = config.rms_norm_eps
@@ -1787,6 +2035,17 @@ class Engram(nn.Module):
     ) -> ParallelEngramEmbedding:
         engram_config = get_current_vllm_config().engram_config
         assert engram_config is not None
+        disk_source = None
+        if engram_config.disk_offload:
+            model_config = get_current_vllm_config().model_config
+            model_dir = model_config.model_weights or model_config.model
+            match = re.search(r'layers\.(\d+)\.engram$', self._checkpoint_prefix)
+            if match is None or not os.path.isdir(model_dir):
+                raise ValueError(
+                    'Engram disk_offload needs a local checkpoint directory and an '
+                    f'engram layer prefix; got {model_dir!r}, {self._checkpoint_prefix!r}'
+                )
+            disk_source = (model_dir, f'layers.{match.group(1)}.engram.embed')
         return ParallelEngramEmbedding(
             layout.num_embeddings[layer_hash_index],
             layout.head_dim,
@@ -1795,6 +2054,7 @@ class Engram(nn.Module):
             dp_shared_memory=bool(engram_config.dp_shared_memory),
             use_thp=engram_config.use_thp,
             packed_fp4=layout.packed_fp4,
+            disk_source=disk_source,
         )
 
     def _init_staging(self, max_tokens: int, head_dim: int) -> None:
