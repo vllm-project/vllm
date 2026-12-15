@@ -20,7 +20,7 @@ fi
 
 SRC_REPO="$1"
 TAG="$2"
-shift 2  # remaining arguments: other tags of the same image (e.g. v<version> next to latest)
+shift 2  # remaining arguments: aliases for the same image (e.g. latest)
 NAME="${SRC_REPO#vllm/}"
 NAME="${NAME/-openai/}"
 HF_NAMESPACE="${HF_NAMESPACE:-vllm}"

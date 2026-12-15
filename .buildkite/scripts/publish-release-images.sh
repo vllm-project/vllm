@@ -21,10 +21,10 @@ target_enabled() {
   [ "${TARGET}" = "all" ] || [ "${TARGET}" = "$1" ]
 }
 
-# Mirror published DockerHub tags to the Hugging Face registry (cr.hf.co/vllm, '-openai' dropped
-# from the repo name).
+# Mirror the versioned tag first so a concurrent release can't change the source.
 mirror_to_hf() {
-  .buildkite/scripts/mirror-to-hf.sh "$@" || echo "WARNING: Hugging Face mirror failed for $1, continuing"
+  timeout -k 30s 20m .buildkite/scripts/mirror-to-hf.sh "$@" ||
+    echo "WARNING: Hugging Face mirror failed for $1:$2, continuing"
 }
 
 # Mirror a published DockerHub image to vllm/vllm, the short alias of every
@@ -67,7 +67,7 @@ publish_image_family() {
   docker manifest push "${latest}"
   docker manifest push "${versioned}"
   alias_vllm "${suffix}" "${latest}" "${versioned}"
-  mirror_to_hf vllm/vllm-openai "latest${suffix}" "v${RELEASE_VERSION}${suffix}"
+  mirror_to_hf vllm/vllm-openai "v${RELEASE_VERSION}${suffix}" "latest${suffix}"
 }
 
 # Publish an opt-in family all-or-nothing, like the CPU images below: skip when
@@ -158,6 +158,7 @@ publish_rocm_stack() {
     exit 1
   fi
   sfx=("-$v"); if [[ $1 == rocm ]]; then sfx+=(""); fi
+  local hf_tags=() hf_base_tags=()
   # One create per image tags every repo: copying the single-arch result again
   # (alias_vllm) would wrap it in a new manifest list with a different digest.
   for s in "${sfx[@]}"; do
@@ -166,9 +167,11 @@ publish_rocm_stack() {
       -t "vllm/vllm:latest${s:--rocm}" -t "vllm/vllm:v${RELEASE_VERSION}${s:--rocm}" "$img"
     docker buildx imagetools create -t "$hub:latest$s-base" -t "$hub:v${RELEASE_VERSION}$s-base" \
       -t "$short:latest$s-base" -t "$short:v${RELEASE_VERSION}$s-base" "$base"
-    mirror_to_hf "$hub" "latest$s" "v${RELEASE_VERSION}$s"
-    mirror_to_hf "$hub" "latest$s-base" "v${RELEASE_VERSION}$s-base"
+    hf_tags+=("v${RELEASE_VERSION}$s" "latest$s")
+    hf_base_tags+=("v${RELEASE_VERSION}$s-base" "latest$s-base")
   done
+  mirror_to_hf "$hub" "${hf_tags[@]}"
+  mirror_to_hf "$hub" "${hf_base_tags[@]}"
 }
 
 if target_enabled rocm; then
@@ -196,7 +199,7 @@ if target_enabled xpu; then
     docker manifest push "${repo}:v${RELEASE_VERSION}"
   done
   alias_vllm -xpu vllm/vllm-openai-xpu:latest "vllm/vllm-openai-xpu:v${RELEASE_VERSION}"
-  mirror_to_hf vllm/vllm-openai-xpu latest "v${RELEASE_VERSION}"
+  mirror_to_hf vllm/vllm-openai-xpu "v${RELEASE_VERSION}" latest
 fi
 
 # ---- CPU ----
@@ -235,7 +238,7 @@ if target_enabled cpu; then
     docker manifest push vllm/vllm-openai-cpu:latest
     docker manifest push "vllm/vllm-openai-cpu:v${RELEASE_VERSION}"
     alias_vllm -cpu vllm/vllm-openai-cpu:latest "vllm/vllm-openai-cpu:v${RELEASE_VERSION}"
-    mirror_to_hf vllm/vllm-openai-cpu latest "v${RELEASE_VERSION}"
+    mirror_to_hf vllm/vllm-openai-cpu "v${RELEASE_VERSION}" latest
   elif [ "$CPU_X86_AVAILABLE" = "false" ] && [ "$CPU_ARM_AVAILABLE" = "false" ]; then
     echo "WARNING: Neither CPU image found in ECR, skipping CPU publish (ensure block-cpu-release-image-build and block-arm64-cpu-release-image-build were unblocked and the builds finished pushing)"
   else
