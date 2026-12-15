@@ -1284,6 +1284,7 @@ class OpenAIServingChat(GenerateBaseServing):
                             should_return_as_token_id,
                             return_all=bool(logprob_token_ids),
                         ),
+                        grammar_log_z=step_token.grammar_log_z,
                     )
                 )
 

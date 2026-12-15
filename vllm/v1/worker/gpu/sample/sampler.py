@@ -134,6 +134,7 @@ class Sampler:
         self,
         logits: torch.Tensor,
         input_batch: InputBatch,
+        premask_stats=None,
     ) -> SamplerOutput:
         expanded_idx_mapping = input_batch.expanded_idx_mapping
         idx_mapping = input_batch.idx_mapping
@@ -182,6 +183,9 @@ class Sampler:
                 expanded_idx_mapping=input_batch.expanded_idx_mapping,
                 max_per_req_token_ids=max_per_req_token_ids,
                 logits_mode=self.logprobs_mode in ("raw_logits", "processed_logits"),
+                premask_stats=(
+                    premask_stats if self.logprobs_mode == "raw_logprobs" else None
+                ),
             )
         else:
             logprobs_tensors = None
@@ -234,6 +238,7 @@ class Sampler:
         expanded_local_pos: torch.Tensor,
         seq_lens_upper_bound_np: np.ndarray,
         skip_top_k_top_p: bool = False,
+        premask_stats=None,
     ) -> torch.Tensor:
         needs_processing = np.any(self.needs_logits_processing[idx_mapping_np])
         if not needs_processing and not (
@@ -268,7 +273,15 @@ class Sampler:
 
         # Forcing runs last so no stage can overwrite the forced end marker
         # or weaken it by scaling.
-        self.thinking_budget_state.apply(logits, ctx)
+        self.thinking_budget_state.apply(
+            logits,
+            ctx,
+            allowed_count=(
+                premask_stats.grammar_allowed_count
+                if premask_stats is not None
+                else None
+            ),
+        )
 
         # Apply temperature in place.
         self.sampling_states.apply_temperature(
@@ -297,6 +310,7 @@ class Sampler:
         expanded_local_pos: torch.Tensor,
         seq_lens_upper_bound_np: np.ndarray,
         return_logprobs: bool = False,
+        premask_stats=None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         processed_logits = self.apply_sampling_params(
             logits,
@@ -308,6 +322,7 @@ class Sampler:
             expanded_local_pos,
             seq_lens_upper_bound_np,
             skip_top_k_top_p=True,
+            premask_stats=premask_stats,
         )
         top_k, top_p = self.sampling_states.get_top_k_top_p(
             expanded_idx_mapping, idx_mapping_np

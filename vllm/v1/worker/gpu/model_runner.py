@@ -1839,14 +1839,23 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         # A diffusion prefill has no logit rows even when a bitmask row
         # arrived for it.
+        premask_stats = None
         if grammar_output is not None and logits.shape[0] > 0:
-            # Apply grammar bitmask to the logits in-place.
+            # Capture shifted premask raw logprob stats + grammar_log_z before
+            # masking logits in-place when raw_logprobs are requested.
             assert self.structured_outputs_worker is not None
-            self.structured_outputs_worker.apply_grammar_bitmask(
+            need_premask = (
+                self.sampler is not None
+                and self.sampler.logprobs_mode == "raw_logprobs"
+                and self.sampler.get_logprobs_dims(input_batch.idx_mapping_np)
+                is not None
+            )
+            premask_stats = self.structured_outputs_worker.apply_grammar_bitmask(
                 logits,
                 input_batch,
                 grammar_output.structured_output_request_ids,
                 grammar_output.grammar_bitmask,
+                compute_premask_stats=need_premask,
             )
 
         sampler_output: SamplerOutput | None
@@ -1856,7 +1865,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             sampler_output = None
         elif input_batch.num_draft_tokens == 0 or self.rejection_sampler is None:
             assert self.sampler is not None
-            sampler_output = self.sampler(logits, input_batch)
+            sampler_output = self.sampler(
+                logits, input_batch, premask_stats=premask_stats
+            )
         else:
             # Rejection sampling for spec decoding.
             assert self.rejection_sampler is not None
@@ -1866,6 +1877,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 input_batch,
                 # Draft logits are needed for probabilistic rejection sampling.
                 self.speculator.draft_logits,
+                premask_stats=premask_stats,
             )
 
         if shard_metadata is not None:

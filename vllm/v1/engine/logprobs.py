@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-
 import itertools
+import math
 from dataclasses import dataclass
 
 import numpy as np
@@ -71,7 +71,12 @@ class LogprobsProcessor:
             detokenize_sample_logprobs=sampling_params._detokenize_logprobs,
         )
 
-    def _update_sample_logprobs(self, logprobs_lists: LogprobsLists) -> None:
+    def _update_sample_logprobs(
+        self,
+        logprobs_lists: LogprobsLists,
+        grammar_log_z: np.ndarray | None = None,
+        grammar_allowed_count: np.ndarray | None = None,
+    ) -> None:
         """Update with sample logprobs from EngineCore.
 
         Outer lists are only of len > 1 if EngineCore made
@@ -79,6 +84,8 @@ class LogprobsProcessor:
 
         Args:
           logprobs_lists: the lists of logprob tokens, logprobs, and ranks.
+          grammar_log_z: optional per-token grammar retained log probability mass.
+          grammar_allowed_count: optional per-token count of grammar-allowed tokens.
 
         """
         assert self.num_logprobs is not None
@@ -96,6 +103,8 @@ class LogprobsProcessor:
             logprobs,
             ranks,
             self.detokenize_sample_logprobs,
+            grammar_log_z=grammar_log_z,
+            grammar_allowed_count=grammar_allowed_count,
         )
 
     def _update_prompt_logprobs(
@@ -131,6 +140,8 @@ class LogprobsProcessor:
         logprobs: np.ndarray,
         ranks: np.ndarray,
         detokenize: bool,
+        grammar_log_z: np.ndarray | None = None,
+        grammar_allowed_count: np.ndarray | None = None,
     ) -> None:
         """Appends `[n, S]` engine rows, cut to the requested width, with the
         `[n]` ranks of their sampled tokens."""
@@ -144,6 +155,10 @@ class LogprobsProcessor:
         if isinstance(container, FlatLogprobs):
             container.append_rows(token_ids, logprobs, ranks, decoded)
             return
+        gz_list = None if grammar_log_z is None else grammar_log_z.tolist()
+        ac_list = (
+            None if grammar_allowed_count is None else grammar_allowed_count.tolist()
+        )
         for i, (row_ids, row_logprobs, rank) in enumerate(
             zip(token_ids.tolist(), logprobs.tolist(), ranks.tolist())
         ):
@@ -154,6 +169,12 @@ class LogprobsProcessor:
                 NONES if decoded is None else decoded[i * width : (i + 1) * width],
                 rank,
                 num_logprobs,
+                grammar_log_z=None
+                if gz_list is None or math.isnan(gz_list[i])
+                else gz_list[i],
+                grammar_allowed_count=None
+                if ac_list is None or ac_list[i] < 0
+                else int(ac_list[i]),
             )
 
     def _decode_rows(
@@ -354,6 +375,8 @@ class LogprobsProcessor:
         output: EngineCoreOutput,
         packed_logprobs: LogprobsLists | None = None,
         output_idx: int = 0,
+        packed_grammar_log_z: np.ndarray | None = None,
+        packed_grammar_allowed_count: np.ndarray | None = None,
     ) -> None:
         if packed_logprobs is not None and self.num_logprobs is not None:
             sample_logprobs = packed_logprobs.slice_request(output_idx)
@@ -361,7 +384,23 @@ class LogprobsProcessor:
             if len(sample_logprobs.logprobs) > num_tokens:
                 # Drop the rows of tokens trimmed at a stop string.
                 sample_logprobs = sample_logprobs.slice_request(0, num_tokens)
-            self._update_sample_logprobs(sample_logprobs)
+            gz_slice = None
+            ac_slice = None
+            if (
+                packed_logprobs is not None
+                and packed_logprobs.cu_num_generated_tokens is not None
+            ):
+                cu = packed_logprobs.cu_num_generated_tokens
+                s, e = cu[output_idx], cu[output_idx + 1]
+                if packed_grammar_log_z is not None:
+                    gz_slice = packed_grammar_log_z[s:e]
+                if packed_grammar_allowed_count is not None:
+                    ac_slice = packed_grammar_allowed_count[s:e]
+            self._update_sample_logprobs(
+                sample_logprobs,
+                grammar_log_z=gz_slice,
+                grammar_allowed_count=ac_slice,
+            )
         if output.new_prompt_logprobs_tensors is not None:
             self._update_prompt_logprobs(output.new_prompt_logprobs_tensors)
         if output.prompt_token_id_logprobs is not None:

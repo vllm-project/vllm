@@ -202,6 +202,7 @@ class RejectionSampler:
         cu_num_logits_np: np.ndarray,
         expanded_idx_mapping: torch.Tensor,
         logprobs_dims: tuple[int, int] | None,
+        premask_stats=None,
     ) -> LogprobsTensors | None:
         if logprobs_dims is None:
             return None
@@ -239,6 +240,9 @@ class RejectionSampler:
             max_per_req_token_ids=max_token_ids,
             logits_mode=self.sampler.logprobs_mode
             in ("raw_logits", "processed_logits"),
+            premask_stats=(
+                premask_stats if self.sampler.logprobs_mode == "raw_logprobs" else None
+            ),
         )
 
     def _watermarking_kwargs(
@@ -329,6 +333,7 @@ class RejectionSampler:
         pos: torch.Tensor,
         max_chunk_logits: int,
         logprobs_dims: tuple[int, int] | None,
+        premask_stats=None,
     ) -> tuple[
         torch.Tensor,
         torch.Tensor,
@@ -387,6 +392,9 @@ class RejectionSampler:
                 chunk_cu_num_logits_np,
                 input_batch.expanded_idx_mapping[lo:hi],
                 logprobs_dims,
+                premask_stats=None
+                if premask_stats is None
+                else premask_stats.slice(lo, hi),
             )
             if chunk_logprobs is not None:
                 logprobs_chunks.append(chunk_logprobs)
@@ -440,6 +448,7 @@ class RejectionSampler:
         logits: torch.Tensor,
         input_batch: InputBatch,
         draft_logits: DraftLogitsCache | None = None,
+        premask_stats=None,
     ) -> SamplerOutput:
         # NOTE(woosuk): We intentionally compute num_nans before sampling to make clear
         # that num_nans is computed before applying penalties and temperature.
@@ -469,6 +478,7 @@ class RejectionSampler:
             pos,
             chunk_logit_limit,
             logprobs_dims,
+            premask_stats=premask_stats,
         )
 
         num_sampled, num_rejected = get_num_sampled_and_rejected(

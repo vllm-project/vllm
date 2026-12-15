@@ -132,6 +132,9 @@ class LogprobsTensors(NamedTuple):
     # boundaries only exist on device (adaptive verification); rides along on
     # the async D2H copy.
     cu_num_generated_tokens_tensor: torch.Tensor | None = None
+    # [num_reqs x num_generated_tokens] float32 per-token grammar retained log mass
+    grammar_log_z: torch.Tensor | None = None
+    grammar_allowed_count: torch.Tensor | None = None
 
     def tolists(self, cu_num_generated_tokens: list[int] | None = None):
         if cu_num_generated_tokens is None:
@@ -152,12 +155,20 @@ class LogprobsTensors(NamedTuple):
         cu_tensor = self.cu_num_generated_tokens_tensor
         if cu_tensor is not None:
             cu_tensor = cu_tensor.to("cpu", non_blocking=True)
+        gz_tensor = self.grammar_log_z
+        if gz_tensor is not None:
+            gz_tensor = gz_tensor.to("cpu", non_blocking=True)
+        ac_tensor = self.grammar_allowed_count
+        if ac_tensor is not None:
+            ac_tensor = ac_tensor.to("cpu", non_blocking=True)
         return LogprobsTensors(
             self.logprob_token_ids.to("cpu", non_blocking=True),
             self.logprobs.to("cpu", non_blocking=True),
             self.selected_token_ranks.to("cpu", non_blocking=True),
             self.cu_num_generated_tokens,
             cu_tensor,
+            gz_tensor,
+            ac_tensor,
         )
 
     def filter(self, mask: torch.Tensor) -> "LogprobsTensors":
@@ -172,6 +183,12 @@ class LogprobsTensors(NamedTuple):
             self.logprob_token_ids[mask],
             self.logprobs[mask],
             self.selected_token_ranks[mask],
+            grammar_log_z=None
+            if self.grammar_log_z is None
+            else self.grammar_log_z[mask],
+            grammar_allowed_count=None
+            if self.grammar_allowed_count is None
+            else self.grammar_allowed_count[mask],
         )
 
     @staticmethod
@@ -192,6 +209,35 @@ class LogprobsTensors(NamedTuple):
         # The multi-chunk path rebuilds boundaries from the CPU layout, which
         # the device-only boundaries of adaptive verification never use.
         assert all(tensor.cu_num_generated_tokens_tensor is None for tensor in tensors)
+        if any(tensor.grammar_log_z is not None for tensor in tensors):
+            gz_parts = [
+                tensor.grammar_log_z
+                if tensor.grammar_log_z is not None
+                else torch.zeros(
+                    tensor.selected_token_ranks.shape,
+                    dtype=torch.float32,
+                    device=tensor.selected_token_ranks.device,
+                )
+                for tensor in tensors
+            ]
+            grammar_log_z = torch.cat(gz_parts)
+        else:
+            grammar_log_z = None
+        if any(tensor.grammar_allowed_count is not None for tensor in tensors):
+            ac_parts = [
+                tensor.grammar_allowed_count
+                if tensor.grammar_allowed_count is not None
+                else torch.full(
+                    tensor.selected_token_ranks.shape,
+                    -1,
+                    dtype=torch.int32,
+                    device=tensor.selected_token_ranks.device,
+                )
+                for tensor in tensors
+            ]
+            grammar_allowed_count = torch.cat(ac_parts)
+        else:
+            grammar_allowed_count = None
         return LogprobsTensors(
             logprob_token_ids=torch.cat(
                 [tensor.logprob_token_ids for tensor in tensors]
@@ -201,6 +247,8 @@ class LogprobsTensors(NamedTuple):
                 [tensor.selected_token_ranks for tensor in tensors]
             ),
             cu_num_generated_tokens=cu_num_generated_tokens,
+            grammar_log_z=grammar_log_z,
+            grammar_allowed_count=grammar_allowed_count,
         )
 
     @staticmethod
@@ -319,6 +367,8 @@ class ModelRunnerOutput:
     # [num_reqs, max_num_logprobs + 1]
     # [num_reqs]
     logprobs: LogprobsLists | None = None
+    grammar_log_z: np.ndarray | None = None
+    grammar_allowed_count: np.ndarray | None = None
 
     # req_id -> (token_ids, logprobs, ranks)
     # [prompt_len, num_prompt_logprobs]

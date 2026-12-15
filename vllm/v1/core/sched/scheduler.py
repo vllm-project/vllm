@@ -8,6 +8,8 @@ from dataclasses import replace
 from math import lcm
 from typing import Any
 
+import numpy as np
+
 from vllm.compilation.cuda_graph import CUDAGraphStat
 from vllm.config import KVEventsConfig, VllmConfig
 from vllm.distributed.aux_output_connector.connector import (
@@ -3084,12 +3086,24 @@ class Scheduler(SchedulerInterface):
             client_index: EngineCoreOutputs(outputs=outs)
             for client_index, outs in outputs.items()
         }
+        mro_gz = model_runner_output.grammar_log_z
+        mro_ac = model_runner_output.grammar_allowed_count
         for client_index, rows in logprob_rows.items():
             assert logprobs is not None
             client_eco = engine_core_outputs[client_index]
             client_eco.packed_logprobs = logprobs.gather_requests(
                 rows, len(client_eco.outputs)
             )
+            if mro_gz is not None or mro_ac is not None:
+                idx = (
+                    np.concatenate([np.arange(s, e, dtype=np.intp) for _, s, e in rows])
+                    if rows
+                    else np.empty(0, dtype=np.intp)
+                )
+                if mro_gz is not None:
+                    client_eco.packed_grammar_log_z = mro_gz[idx]
+                if mro_ac is not None:
+                    client_eco.packed_grammar_allowed_count = mro_ac[idx]
 
         finished_req_ids = self.finished_req_ids_dict
         if finished_req_ids:

@@ -25,6 +25,8 @@ class Logprob:
     logprob: float
     rank: int | None = None
     decoded_token: str | None = None
+    grammar_log_z: float | None = None
+    grammar_allowed_count: int | None = None
 
 
 LogprobsOnePosition = dict[int, Logprob]
@@ -566,6 +568,8 @@ def append_logprobs_for_next_position(
     decoded_tokens: Iterable[str | None],
     rank: int,
     num_logprobs: int,
+    grammar_log_z: float | None = None,
+    grammar_allowed_count: int | None = None,
 ) -> None:
     """Appends logprobs for the next position."""
     if num_logprobs == -1:
@@ -579,15 +583,17 @@ def append_logprobs_for_next_position(
     if isinstance(request_logprobs, FlatLogprobs):
         request_logprobs.append_fast(token_ids, logprobs, ranks, decoded_tokens)
     else:
-        request_logprobs.append(
-            {
-                token_id: Logprob(
-                    logprob=logprob,
-                    rank=rank,
-                    decoded_token=token,
-                )
-                for token_id, logprob, rank, token in zip(
-                    token_ids, logprobs, ranks, decoded_tokens
-                )
-            }
-        )
+        pos_logprobs: dict[int, Logprob] = {}
+        for j, (token_id, logprob, rank, token) in enumerate(
+            zip(token_ids, logprobs, ranks, decoded_tokens)
+        ):
+            if j > 0 and token_id in pos_logprobs:
+                continue
+            pos_logprobs[token_id] = Logprob(
+                logprob=logprob,
+                rank=rank,
+                decoded_token=token,
+                grammar_log_z=grammar_log_z if j == 0 else None,
+                grammar_allowed_count=grammar_allowed_count if j == 0 else None,
+            )
+        request_logprobs.append(pos_logprobs)
