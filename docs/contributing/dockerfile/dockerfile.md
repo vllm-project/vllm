@@ -52,6 +52,11 @@ and sorts its files with `tools/ci/split_vllm_install.py`; the last comes from
 `test-deps`). A host that has the previous commit's image pulls only the layers
 whose files changed.
 
+The CUDA wheel and test stages exclude Git history from their source copies.
+The Python-only installation test uses `CI_STANDALONE_MERGE_BASE` when set,
+then the commit ID saved by `test-src` in `.ci-merge-base`. If the checkout
+lacks a merge base with `origin/main`, the image omits the file.
+
 The `hybrid-test-wheels` stage builds the `mamba-ssm` and `causal-conv1d`
 wheels that `test-deps` installs. It branches from `base`, so it rebuilds with
 `base` or when `tools/build_hybrid_test_wheels.sh` changes, in parallel with
