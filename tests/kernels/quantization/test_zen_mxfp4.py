@@ -8,6 +8,8 @@ as float8_e8m0fnu {G, N} scales. zentorch_dynamic_qlinear is mocked with that
 arithmetic when zentorch is not installed.
 """
 
+import functools
+
 import pytest
 import torch
 
@@ -130,14 +132,23 @@ def test_e8m0_group_scale_matches_mxfp4_dequant(experts):
     _check_e8m0_group_scale(group_scale, e8m0, codes)
 
 
-def test_zen_cpu_moe_convert_emits_kernel_scales():
+# gpt-oss loads through the legacy converter, other MXFP4 MoE models through
+# the generic one; both must reach ZentorchExpertsMxfp4.
+@pytest.mark.parametrize("gpt_oss", [False, True])
+def test_zen_cpu_moe_convert_emits_kernel_scales(gpt_oss):
     torch.manual_seed(0)
     E = 3
     codes = _random_codes(E, N)
     e8m0 = torch.randint(118, 136, (E, N, K // 32), dtype=torch.uint8)
-    _, _, w13_scale, _, _, _ = mxfp4_oracle.convert_weight_to_mxfp4_moe_kernel_format(
+    if gpt_oss:
+        convert = mxfp4_oracle.convert_gpt_oss_weight_to_mxfp4_moe_kernel_format
+    else:
+        convert = functools.partial(
+            mxfp4_oracle.convert_weight_to_mxfp4_moe_kernel_format,
+            experts_cls=ZentorchExpertsMxfp4,
+        )
+    _, _, w13_scale, _, _, _ = convert(
         mxfp4_backend=mxfp4_oracle.Mxfp4MoeBackend.ZEN_CPU,
-        experts_cls=ZentorchExpertsMxfp4,
         layer=torch.nn.Module(),
         w13_weight=codes,
         w2_weight=codes,
