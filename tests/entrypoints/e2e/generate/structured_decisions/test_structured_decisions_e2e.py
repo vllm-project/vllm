@@ -172,24 +172,6 @@ def test_single_read_answers(server, state, questions, expected):
     assert {qid: a["choice"] for qid, a in answers.items()} == expected
 
 
-@pytest.mark.skip_rust_frontend("LiquidStrategy is only available in Python")
-def test_liquid_score_limit_before_image_decode():
-    model = "LiquidAI/d1-3B"
-    args = ["--max-model-len", "2048", "--enforce-eager", "--max-num-seqs", "1"]
-    with RemoteOpenAIServer(model, args) as server:
-        response = post(
-            server,
-            {
-                "model": model,
-                "state": "Rate the request.",
-                "images": ["data:image/png;base64,"],
-                "questions": {"q": {"type": "score", "criteria": list(range(11))}},
-            },
-        )
-    assert response.status_code == 400, response.text
-    assert "at most 10" in response.json()["error"]["message"]
-
-
 def test_option_limit(server):
     body = {
         "model": MODEL_NAME,

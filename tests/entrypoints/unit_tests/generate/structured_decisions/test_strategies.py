@@ -1309,6 +1309,7 @@ def test_liquid_single_letter_choices(decision_server):
 @pytest.mark.parametrize("decision_model", [LIQUID])
 @pytest.mark.parametrize("count,image", [(10, False), (11, False), (11, True)])
 def test_liquid_score_limit_before_admission(decision_server, count, image):
+    """An invalid score must fail before image decoding or inference."""
     body = decision_body("systemone")
     body["questions"] = {"q": {"type": "score", "criteria": list(range(count))}}
     if image:
@@ -1317,6 +1318,7 @@ def test_liquid_score_limit_before_admission(decision_server, count, image):
     assert response.status_code == (200 if count == 10 else 400), response.text
     if count == 11:
         assert "at most 10" in response.json()["error"]["message"]
+        assert not decision_server.engine.generated
     assert decision_server.engine.admitted == ([1] if count == 10 else [])
 
 
