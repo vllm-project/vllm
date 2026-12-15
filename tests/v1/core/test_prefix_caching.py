@@ -44,6 +44,7 @@ from vllm.multimodal.inputs import (
 )
 from vllm.sampling_params import SamplingParams
 from vllm.utils.hashing import sha256, sha256_cbor
+from vllm.utils.math_utils import cdiv
 from vllm.v1.core.block_pool import BlockHashToBlockMap, BlockPool
 from vllm.v1.core.kv_cache_coordinator import HybridKVCacheCoordinator
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager, Request
@@ -630,6 +631,17 @@ def test_hisparse_indexer_offload_is_capped_by_missing_host_prefix():
 def test_connector_completes_partial_prefix_without_importing_missing_host_kv(
     nested, available_tokens, imported_tokens, host_blocks
 ):
+    from tests.v1.kv_connector.unit.utils import as_single_stage, create_vllm_config
+    from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
+    from vllm.v1.kv_offload.base import (
+        CompletedTransfer,
+        LookupResult,
+        ReqContext,
+        StepEndContext,
+        StoreTrigger,
+        make_offload_key,
+    )
+
     manager = make_hisparse_kv_cache_manager(32, 16, enable_caching=True)
     tokens = list(range(64))
     original = make_request("original", tokens, HISPARSE_BLOCK_SIZE, sha256)
@@ -641,38 +653,46 @@ def test_connector_completes_partial_prefix_without_importing_missing_host_kv(
     manager.free(original)
     manager.block_pool.evict_blocks({missing_indexer})
 
-    defer = True
-
-    def lookup(request, num_computed_tokens, max_num_new_tokens=None):
-        nonlocal defer
-        if defer:
-            defer = False
-            return None, False
-        available = available_tokens
-        if max_num_new_tokens is not None:
-            available = min(available, max_num_new_tokens)
-        return available, available > 0
-
-    connector = object.__new__(OffloadingConnector)
-    connector._kv_cache_config = manager.kv_cache_config
-    connector.connector_scheduler = SimpleNamespace(
-        get_num_new_matched_tokens=lookup, bind_core_block_ids=lambda _: None
+    options: dict[str, Any] = dict(
+        kv_connector="OffloadingConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={"cpu_bytes_to_use": 1 << 20},
     )
     if nested:
         for _ in range(2):
-            outer = object.__new__(MultiConnector)
-            outer._connectors = (connector,)
-            outer._requests_to_connector = {}
-            connector = outer
+            options = dict(
+                kv_connector="MultiConnector",
+                kv_role="kv_both",
+                kv_connector_extra_config={"connectors": [options]},
+            )
+    config = create_vllm_config(block_size=HISPARSE_BLOCK_SIZE, **options)
+    connector = KVConnectorFactory.create_connector(
+        config, KVConnectorRole.SCHEDULER, as_single_stage(manager.kv_cache_config)
+    )
     connector.bind_kv_cache_manager(manager)
     scheduler = SimpleNamespace(connector=connector, kv_cache_manager=manager)
     resumed = make_request("resumed", tokens, HISPARSE_BLOCK_SIZE, sha256)
+    connector.on_new_request(resumed)
+
+    # Include the local block too: the retry starts at zero after host eviction.
+    leaf = connector
+    while isinstance(leaf, MultiConnector):
+        (leaf,) = leaf.sub_connectors
+    assert isinstance(leaf, OffloadingConnector)
+    store = leaf.scheduler.manager
+    ctx = ReqContext(original.request_id)
+    end = 1 + max(1, available_tokens // HISPARSE_BLOCK_SIZE)
+    keys = [make_offload_key(h, 1) for h in original.block_hashes[:end]]
+    trigger = StoreTrigger.ON_COMPUTE
+    assert store.prepare_store(keys, ctx, trigger=trigger) is not None
 
     blocks, local, _, diverged = Scheduler._get_local_prefix_cache_hit(
         scheduler, resumed
     )
     assert local == 16 and not diverged
     assert connector.get_num_new_matched_tokens(resumed, local) == (None, False)
+    transfer = CompletedTransfer(keys, ctx, trigger, success=available_tokens > 0)
+    store.on_step_end(StepEndContext(transfers=[transfer]))
 
     blocks, local, _, diverged = Scheduler._get_local_prefix_cache_hit(
         scheduler, resumed
@@ -703,6 +723,9 @@ def test_connector_completes_partial_prefix_without_importing_missing_host_kv(
     # A surviving indexer offload must not make absent host KV look computed.
     _host_manager(manager).block_pool.evict_blocks({missing_host})
     retry = make_request("retry", tokens, HISPARSE_BLOCK_SIZE, sha256)
+    connector.on_new_request(retry)
+    if available_tokens:
+        assert store.lookup(keys[0], ReqContext(retry.request_id)) is LookupResult.HIT
     _, local, _, _ = Scheduler._get_local_prefix_cache_hit(scheduler, retry)
     assert local == 0
     assert connector.get_num_new_matched_tokens(retry, local) == (0, False)
@@ -725,13 +748,15 @@ def allocate_external_prefix(
 def test_nixl_hisparse_full_block_import_keeps_a_writable_tail(num_tokens):
     """Import every real token and restore the page used by last-token replay."""
     from tests.v1.kv_connector.unit.utils import create_vllm_config
-    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.pull_scheduler import (
-        NixlPullConnectorScheduler,
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.connector import (
+        NixlPullConnector,
     )
 
     manager = make_hisparse_kv_cache_manager(32, 16, enable_caching=True)
     config = create_vllm_config(block_size=HISPARSE_BLOCK_SIZE)
-    connector = NixlPullConnectorScheduler(config, "test", manager.kv_cache_config)
+    connector = NixlPullConnector(
+        config, KVConnectorRole.SCHEDULER, manager.kv_cache_config
+    )
     connector.bind_kv_cache_manager(manager)
     request = make_request(
         "import", list(range(num_tokens)), HISPARSE_BLOCK_SIZE, sha256
@@ -2499,6 +2524,31 @@ def test_prefix_cache_hit_uses_per_group_dcp_geometry(draft_sharded):
 
     manager.free(req0)
     manager.free(req1)
+
+
+@pytest.mark.parametrize("dcp", [1, 2, 4])
+def test_block_ids_for_computed_tokens_use_dcp_block_size(dcp):
+    """The block ids handed to a KV connector cover the computed tokens in
+    DCP-scaled blocks and leave out the lookahead block, which a receiver
+    allocated without lookahead does not have."""
+    block_size = 16 * dcp
+    manager = KVCacheManager(
+        make_kv_cache_config(16, 64),
+        max_model_len=8192,
+        enable_caching=True,
+        hash_block_size=block_size,
+        scheduler_block_size=block_size,
+        dcp_world_size=dcp,
+    )
+    # 3 lookahead tokens push the 62 prompt tokens into one more block.
+    req = make_request("0", list(range(62)), block_size, sha256)
+    assert manager.allocate_slots(req, 62, num_lookahead_tokens=3) is not None
+    (block_ids,) = manager.get_block_ids("0")
+    num_computed_blocks = cdiv(62, block_size)
+    assert len(block_ids) == num_computed_blocks + 1
+    assert manager.get_block_ids_for_computed_tokens("0", 62) == (
+        block_ids[:num_computed_blocks],
+    )
 
 
 @pytest.mark.parametrize("hash_fn", [sha256, sha256_cbor])
