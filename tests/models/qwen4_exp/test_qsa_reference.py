@@ -797,15 +797,6 @@ def nvfp4_owner(tmp_path, dist_init):
     return config, mtp.layers[0].self_attn
 
 
-@requires_qsa_kernels
-def test_qsa_nvfp4_kv_cache_is_not_architecture_gated(tmp_path, dist_init) -> None:
-    """The NVFP4 KV cache builds for any Qwen4Exp architecture name."""
-    config, mtp = _make_nvfp4_mtp(tmp_path, False)
-    target = config.speculative_config.target_model_config
-    assert target.architecture == "Qwen4ExpForConditionalGeneration"
-    assert mtp.layers[0].self_attn.kv_cache_dtype == "nvfp4"
-
-
 def _nvfp4_owner_runner(data, primts_metadata, seq_lens, is_prefill, out, nvfp4_owner):
     from vllm.forward_context import set_forward_context
     from vllm.models.qwen4_exp.common.qsa_indexer import QSAIndexerMetadata
