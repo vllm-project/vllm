@@ -616,6 +616,36 @@ def test_aiter_fa_rejected_head_size_falls_back_to_rocm_attn(
     assert backend_path == AttentionBackendEnum.ROCM_ATTN.get_path()
 
 
+@pytest.mark.parametrize(
+    "cdna_version, expected_backend",
+    [
+        (3, AttentionBackendEnum.ROCM_AITER_FA),
+        (4, AttentionBackendEnum.ROCM_AITER_FA),
+        # gfx1250 is unmeasured, so it keeps ROCM_ATTN first.
+        (5, AttentionBackendEnum.ROCM_ATTN),
+    ],
+)
+def test_aiter_fa_priority_by_cdna_version(
+    cdna_version,
+    expected_backend,
+    mock_vllm_config,
+    cleared_attention_selector_cache,
+    monkeypatch,
+):
+    import vllm.platforms.rocm as rocm
+    from vllm._aiter_ops import rocm_aiter_ops
+
+    monkeypatch.setattr(rocm, "get_cdna_version", lambda: cdna_version)
+    monkeypatch.setattr(rocm, "on_gfx1201", lambda: False)
+    monkeypatch.setattr(rocm, "on_gfx1100", lambda: False)
+    monkeypatch.setattr(rocm_aiter_ops, "_AITER_ENABLED", True)
+    monkeypatch.setattr(rocm_aiter_ops, "_MHA_ENABLED", True)
+    backend_path = rocm.RocmPlatform.get_attn_backend_cls(
+        selected_backend=None, attn_selector_config=AttentionSelectorConfig(**_AUTO_KV)
+    )
+    assert backend_path == expected_backend.get_path()
+
+
 @pytest.mark.parametrize("use_dcp", [False, True])
 @pytest.mark.parametrize(
     "env_vars, selected_backend, block_size, expected_backend_path, should_raise",
