@@ -82,19 +82,27 @@ def test_tuned_config_is_a_candidate_and_matches_the_default_output():
 
 
 @pytest.mark.parametrize(
-    ("default_speedup", "keeps_default"), [(1.01, True), (1.1, False)]
+    ("default_times", "keeps_default"),
+    [
+        ([9.0], True),  # The default wins the sweep; no retiming needed.
+        ([11.0, None, None], True),
+        ([10.1, 10.1, 10.1], True),
+        ([11.0, 11.0, 11.0], False),
+    ],
 )
 def test_winner_must_beat_the_default_by_a_margin(
-    monkeypatch, default_speedup, keeps_default
+    monkeypatch, default_times, keeps_default
 ):
     default = _get_default_ssm_launch_config(CASE.dstate, CASE.is_blackwell)
+    timings = iter(default_times)
     candidates = product(block_size_m_choices(CASE.headdim), NUM_WARPS_CHOICES)
     winner = next(c for c in candidates if c != default)
 
     def fake_benchmark(case, block_size_m, num_warps, **kwargs):
-        if (block_size_m, num_warps) == winner:
-            return 10.0
-        return 10.0 * default_speedup if (block_size_m, num_warps) == default else 99.0
+        config = (block_size_m, num_warps)
+        if config == default:
+            return next(timings)
+        return 10.0 if config == winner else 99.0
 
     monkeypatch.setattr(ssu_tuning, "benchmark_ssu_config", fake_benchmark)
     monkeypatch.setattr(ssu_tuning, "validate_ssu_config", lambda *a, **kw: True)

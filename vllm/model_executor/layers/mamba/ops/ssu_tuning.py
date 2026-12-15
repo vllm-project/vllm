@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from itertools import product
+from math import isfinite
 
 import torch
 
@@ -219,31 +220,38 @@ def tune_ssu_case(
     or the default unless that candidate beats it by `_MIN_SPEEDUP`."""
 
     def time_config(config: tuple[int, int]) -> float | None:
-        return benchmark_ssu_config(
+        elapsed = benchmark_ssu_config(
             case, *config, num_iters=num_iters, num_warmup=num_warmup
         )
+        return elapsed if elapsed and elapsed > 0 and isfinite(elapsed) else None
 
     timings = []
     for config in product(block_size_m_choices(case.headdim), NUM_WARPS_CHOICES):
         elapsed_us = time_config(config)
         if elapsed_us is not None:
             timings.append((elapsed_us, config))
-    winner = next(
-        (config for _, config in sorted(timings) if validate_ssu_config(case, *config)),
-        None,
-    )
-    if winner is None:
+    for elapsed_us, config in sorted(timings):
+        if validate_ssu_config(case, *config):
+            winner_us, winner = elapsed_us, config
+            break
+    else:
         return None
 
-    # Recheck against the default before accepting a close result.
     default = _get_default_ssm_launch_config(case.dstate, case.is_blackwell)
-    winner_us = default_us = float("inf")
-    for _ in range(_HEAD_TO_HEAD_ROUNDS):
-        default_us = min(default_us, time_config(default) or float("inf"))
-        if winner != default:
-            winner_us = min(winner_us, time_config(winner) or float("inf"))
-    if default_us < winner_us * _MIN_SPEEDUP:
-        winner, winner_us = default, default_us
+    default_us = winner_us
+    if winner != default:
+        pairs = []
+        for _ in range(_HEAD_TO_HEAD_ROUNDS):
+            baseline, candidate = time_config(default), time_config(winner)
+            if baseline is not None and candidate is not None:
+                pairs.append((baseline, candidate))
+        if not pairs:
+            logger.warning_once("SSU timing comparison failed; keeping the default.")
+            return {"BLOCK_SIZE_M": default[0], "num_warps": default[1]}
+        default_us = min(b for b, _ in pairs)
+        winner_us = min(c for _, c in pairs)
+        if default_us < winner_us * _MIN_SPEEDUP:
+            winner, winner_us = default, default_us
 
     logger.info(
         "Mamba SSU tuned effective_batch=%d to BLOCK_SIZE_M=%d num_warps=%d "
