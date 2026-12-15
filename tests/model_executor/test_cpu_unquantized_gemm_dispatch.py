@@ -5,6 +5,7 @@
 import pytest
 import torch
 
+from tests.kernels.zentorch_utils import flush_zentorch_weight_caches
 from vllm.model_executor.layers import utils
 from vllm.platforms import CpuArchEnum, current_platform
 from vllm.utils.torch_utils import set_default_torch_dtype
@@ -59,6 +60,11 @@ def test_dispatch_does_not_pack_3d_expert_weight(monkeypatch):
     )
     utils.dispatch_cpu_unquantized_gemm(layer, remove_weight=False)
     assert pack_calls == []
+
+
+@pytest.fixture(autouse=True)
+def _fresh_zentorch_weight_caches():
+    flush_zentorch_weight_caches()
 
 
 @pytest.fixture(scope="module")
