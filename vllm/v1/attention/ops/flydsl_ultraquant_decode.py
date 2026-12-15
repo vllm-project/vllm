@@ -588,7 +588,7 @@ def _reduce_partitions(
     HEAD_SIZE: tl.constexpr,
     BLOCK_D: tl.constexpr,
 ):
-    n = tl.program_id(0)
+    n = tl.program_id(0).to(tl.int64)
     hq = tl.program_id(1)
     kv_h = hq // QG
     qg = hq % QG
