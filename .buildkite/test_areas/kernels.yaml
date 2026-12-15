@@ -317,6 +317,9 @@ steps:
   commands:
     - pytest -v -s tests/kernels/mhc
   mirror:
+    b300:
+      label: ":nvidia: (B300) mHC Kernels"
+      gpu_memory_mib: 4096
     amd:
       automatic_shard: true
       label: ":amd: (MI355) mHC Kernels"
@@ -905,6 +908,9 @@ steps:
   commands:
     - pytest -v -s tests/kernels/attention/test_minimax_m3.py
   mirror:
+    b300:
+      label: ":nvidia: (B300) MiniMax-M3 Attention Kernels"
+      gpu_memory_mib: 8192
     amd:
       automatic_shard: true
       label: ":amd: (MI355 DPX) MiniMax-M3 Attention Kernels"
