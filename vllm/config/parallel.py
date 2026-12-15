@@ -3,7 +3,7 @@
 
 import os
 import socket
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from datetime import timedelta
 from functools import cache
 from typing import TYPE_CHECKING, Any, Literal, Self, overload
@@ -70,6 +70,12 @@ All2AllBackend = Literal[
     "passthrough",
     "auto",
 ]
+# Backends whose dispatch and combine kernels take `all2all_timeout_seconds`.
+ALL2ALL_TIMEOUT_BACKENDS: tuple[All2AllBackend, ...] = (
+    "nixl_ep",
+    "deepep_v2",
+    "flashinfer_nvlink_one_sided",
+)
 
 
 @cache
@@ -233,6 +239,19 @@ class EPLBConfig:
       on CUDA, falls back to "torch_gloo")
     """
 
+    initial_placement: str | None = None
+    """Expert placement the MoE layers start from: a `.npz` plan holding the
+    logical expert of every physical slot per layer (`phys2log`, `layer_ids`,
+    `world_size`). Its slot count sets `num_redundant_experts` (an explicit
+    value must match). A bare file name that is not an existing file finds the
+    plans vLLM ships. Only models that load their weights in a given placement
+    accept it. None: the default placement."""
+
+    rebalance: bool = True
+    """Rearrange experts from the recorded load every `step_interval` steps.
+    False keeps the initial placement for the whole run (a static placement):
+    no load is recorded and no expert moves."""
+
     enable_migration_batching: bool = False
     """Schedule expert migrations in batches where each rank communicates with
     at most one peer. This reduces per-rank network contention at the cost of
@@ -368,6 +387,24 @@ class ParallelConfig:
     _all2all_backend_auto_one_sided: bool = Field(default=False, repr=False)
     """Whether "auto" picked "flashinfer_nvlink_one_sided"; VllmConfig falls
     back to "allgather_reducescatter" for models it does not support."""
+    all2all_timeout_seconds: int | None = Field(default=None, gt=0, le=24 * 60 * 60)
+    """GPU kernel timeout (in seconds) for all2all dispatch and combine.
+
+    If a rank waits longer than this duration for a peer during dispatch or
+    combine:
+
+    - `nixl_ep` marks the peer as invalid and masks it out. Its built-in
+      timeout is 30 s.
+    - `deepep_v2` and `flashinfer_nvlink_one_sided` trap, which crashes the
+      process. Their built-in timeouts are 100 s and 300 s, respectively.
+
+    A value that is too short can treat a peer that is only slow, for example one
+    compiling kernels on its first step, as failed: the engine reports a fault
+    on `nixl_ep` and crashes on `deepep_v2` and `flashinfer_nvlink_one_sided`.
+
+    Defaults to each backend's built-in timeout if `None`. Setting it with any
+    other all2all backend is an error.
+    """
 
     mori_ep_v2: bool | None = None
     """Whether the "mori" all2all backend runs MoRI EPv2. Resolved from
@@ -557,7 +594,9 @@ class ParallelConfig:
     decode_context_parallel_size: int = Field(default=1, ge=1)
     """Number of ranks that shard the decode KV cache. DCP does not expand
     the process world size. Without PCP, DCP reuses TP ranks. With PCP, DCP
-    either spans the PCP axis or the full TP x PCP block."""
+    either spans the PCP axis or the full TP x PCP block. GQA models whose
+    attention kernels and KV cache layout support groups spanning whole KV
+    heads can declare `supports_multi_kv_head_dcp = True` on the model class."""
 
     dcp_kv_cache_interleave_size: int = 1
     """
@@ -749,6 +788,15 @@ class ParallelConfig:
                     f"PCP={self.prefill_context_parallel_size}, "
                     f"DP={self.data_parallel_size}."
                 )
+            if (
+                self.eplb_config.initial_placement is not None
+                and self.expert_placement_strategy != "linear"
+            ):
+                raise ValueError(
+                    "EPLB initial_placement sets the expert placement; it "
+                    "cannot be combined with expert_placement_strategy="
+                    f"{self.expert_placement_strategy!r}."
+                )
 
         if not self.enable_eplb:
             if self.eplb_config.num_redundant_experts not in (None, 0):
@@ -757,6 +805,11 @@ class ParallelConfig:
                     f"{self.eplb_config.num_redundant_experts} but EPLB is not "
                     "enabled. Either enable EPLB or unset "
                     "num_redundant_experts."
+                )
+            if self.eplb_config.initial_placement is not None:
+                raise ValueError(
+                    "EPLB initial_placement is set but EPLB is not enabled; "
+                    "enable EPLB (with rebalance=False for a static placement)."
                 )
             # Only EPLB needs the model's expert count to pick a default.
             self.eplb_config.num_redundant_experts = 0
@@ -782,23 +835,43 @@ class ParallelConfig:
         """Compute and set num_redundant_experts if not explicitly specified.
 
         This method should be called after ParallelConfig is initialized and
-        when the number of logical experts is known (from ModelConfig).
+        when the number of logical experts is known (from ModelConfig). With an
+        `initial_placement` plan, the plan is checked here and its slot count
+        sets (or must match) num_redundant_experts.
 
         Args:
             num_logical_experts: The number of logical experts from the model.
 
         """
+        # The EP group spans the TP x PCP x DP ranks.
+        ep_size = (
+            self.tensor_parallel_size
+            * self.prefill_context_parallel_size
+            * self.data_parallel_size
+        )
+        if self.enable_eplb and self.eplb_config.initial_placement is not None:
+            from vllm.distributed.eplb import initial_placement
+
+            plan = initial_placement.load(
+                initial_placement.resolve(self.eplb_config.initial_placement)
+            )
+            redundant = plan.num_redundant_experts(num_logical_experts, ep_size)
+            if self.eplb_config.num_redundant_experts is None:
+                self.eplb_config.num_redundant_experts = redundant
+            elif self.eplb_config.num_redundant_experts != redundant:
+                raise ValueError(
+                    f"EPLB initial_placement {plan.path} needs "
+                    f"num_redundant_experts={redundant}, got "
+                    f"{self.eplb_config.num_redundant_experts}; leave it unset or "
+                    f"set it to {redundant}."
+                )
+            return
+
         if self.eplb_config.num_redundant_experts is not None:
             # Already explicitly set, don't override
             return
 
         if self.enable_eplb:
-            # The EP group spans the TP x PCP x DP ranks.
-            ep_size = (
-                self.tensor_parallel_size
-                * self.prefill_context_parallel_size
-                * self.data_parallel_size
-            )
             # Ensure (num_logical_experts + num_redundant_experts) is
             # divisible by ep_size, supporting non-standard ep_size values
             min_redundant = get_min_num_redundant_experts(num_logical_experts, ep_size)
@@ -931,15 +1004,6 @@ class ParallelConfig:
     def stateless_init_dp_group(
         self, return_store: bool = False
     ) -> ProcessGroup | tuple[ProcessGroup, Store]:
-        # NOTE: In high-concurrency scenarios multiple processes
-        # can pick the same (currently free) port through a race
-        # condition when calling `get_open_port()`. When the first
-        # process binds the port the others will subsequently fail
-        # with `torch.distributed.DistNetworkError: EADDRINUSE`.
-        # To make the initialization more robust we retry a few times
-        # with a fresh port whenever this specific error is observed.
-        from torch.distributed import DistNetworkError
-
         from vllm.distributed.utils import (
             stateless_init_torch_distributed_process_group,
         )
@@ -948,33 +1012,21 @@ class ParallelConfig:
         # rank startup would trip it. The sentinel applies it after startup.
         timeout = self.effective_cpu_distributed_timeout
 
-        max_retries = 5
-        last_exc: Exception | None = None
-        for _ in range(max_retries):
-            try:
-                port, listen_socket = self._pick_stateless_dp_port()
-                # use gloo since the engine process might not have cuda device
-                return stateless_init_torch_distributed_process_group(
-                    self.data_parallel_master_ip,
-                    port,
-                    self.data_parallel_rank,
-                    self.data_parallel_size,
-                    backend="gloo",
-                    return_store=return_store,
-                    listen_socket=listen_socket,
-                    timeout=timeout,
-                )
-            except DistNetworkError as e:
-                # We only want to retry when the root cause is EADDRINUSE.
-                if "EADDRINUSE" in str(e):
-                    logger.warning("Address already in use. Retrying with a new port.")
-                    last_exc = e
-                    continue  # try again with a new port
-                raise e
-
-        # If we get here all retries have failed.
-        assert last_exc is not None
-        raise last_exc
+        # Without a coordination store every rank derives the same initial
+        # port. Rebinding on the leader would leave peers waiting on the stale
+        # port, so fail fast rather than allowing a leader-only retry.
+        port, listen_socket = self._pick_stateless_dp_port()
+        # use gloo since the engine process might not have cuda device
+        return stateless_init_torch_distributed_process_group(
+            self.data_parallel_master_ip,
+            port,
+            self.data_parallel_rank,
+            self.data_parallel_size,
+            backend="gloo",
+            return_store=return_store,
+            listen_socket=listen_socket,
+            timeout=timeout,
+        )
 
     # The all_reduce at the end of attention (during o_proj) means that
     # inputs are replicated across each rank of the tensor parallel group.
@@ -1092,31 +1144,56 @@ class ParallelConfig:
         return aggregated_has_unfinished
 
     def sync_dp_state(
-        self, dp_group: ProcessGroup, has_unfinished: bool, pending_pause: bool
-    ) -> tuple[bool, bool]:
+        self,
+        dp_group: ProcessGroup,
+        has_unfinished: bool,
+        pending_pause: bool,
+        scheduler_state: Sequence[float] | None = None,
+    ) -> tuple[bool, bool, list[list[float]] | None]:
         """Combined all-reduce for DP state synchronization.
 
         Uses a single SUM all-reduce on a 2-element tensor:
-          [0] = 1 if this rank has unfinished work, else 0.
-                SUM > 0 ≡ logical OR across ranks → any rank has work.
-          [1] = 1 if this rank has a pending pause request, else 0.
+          `[0]` = 1 if this rank has unfinished work, else 0.
+                SUM > 0 ≡ logical OR across ranks -> any rank has work.
+          `[1]` = 1 if this rank has a pending pause request, else 0.
                 SUM == dp_size ≡ all ranks reached pause consensus.
 
         has_unfinished_global is true if any rank has unfinished work,
         or if some ranks are waiting for a pause consensus.
 
+        `scheduler_state`, if given, is all-gathered in the same all-reduce:
+        each rank writes it into its own slot of a zeroed
+        `[dp_size, len(scheduler_state)]` block appended to the tensor. Every
+        rank must pass a sequence of the same length.
+
         Returns:
-            (has_unfinished_global, pause_consensus)
+            (has_unfinished_global, pause_consensus, scheduler_states), where
+            scheduler_states holds every rank's `scheduler_state` in rank
+            order, or is None when not given.
 
         """
-        tensor = torch.tensor(
-            [int(has_unfinished), int(pending_pause)], dtype=torch.int32, device="cpu"
-        )
-        cpu_all_reduce_(tensor, dp_group, timeout=self.cpu_distributed_timeout)
         dp_size = dp_group.size()
-        pause_count = tensor[1].item()
+        if scheduler_state is None:
+            tensor = torch.tensor(
+                [int(has_unfinished), int(pending_pause)],
+                dtype=torch.int32,
+                device="cpu",
+            )
+        else:
+            n = len(scheduler_state)
+            buf = [0.0] * (2 + dp_size * n)
+            buf[0] = float(has_unfinished)
+            buf[1] = float(pending_pause)
+            start = 2 + dp_group.rank() * n
+            buf[start : start + n] = scheduler_state
+            tensor = torch.tensor(buf, dtype=torch.float64, device="cpu")
+        cpu_all_reduce_(tensor, dp_group, timeout=self.cpu_distributed_timeout)
+        scheduler_states = (
+            None if scheduler_state is None else tensor[2:].view(dp_size, n).tolist()
+        )
+        pause_count = int(tensor[1].item())
         has_unfinished_global = tensor[0].item() > 0 or pause_count % dp_size != 0
-        return has_unfinished_global, pause_count == dp_size
+        return has_unfinished_global, pause_count == dp_size, scheduler_states
 
     @staticmethod
     def sync_kv_cache_memory_size(dp_group: ProcessGroup, kv_cache_memory: int) -> int:
@@ -1164,6 +1241,7 @@ class ParallelConfig:
             "max_parallel_loading_workers",
             "distributed_timeout_seconds",
             "cpu_distributed_timeout_seconds",
+            "all2all_timeout_seconds",
             "disable_custom_all_reduce",
             "enable_shm_tensor_arena",
             "ray_workers_use_nsight",
