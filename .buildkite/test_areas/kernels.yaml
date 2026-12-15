@@ -262,6 +262,9 @@ steps:
     # DeepSeek V4.1 sparse MQA logits (MXFP4 and FP8 indexer cache); SM100 only.
     - pytest -v -s tests/model_executor/layers/test_mla_short_prefill_indexer.py -k "sparse_mqa_logits or prefill_top_k_backend or bounds_nan_rows"
   mirror:
+    b300:
+      label: ":nvidia: (B300) DeepSeek V4 Kernels"
+      gpu_memory_mib: 4096
     amd:
       automatic_shard: true
       label: ":amd: (MI355) DeepSeek V4 MoE Integration"
@@ -466,6 +469,9 @@ steps:
     # BROKEN on main, pending kernel fixes (B200):
     #   test_shuffle_rows.py (1: test_shuffle_rows_edge_cases)
   mirror:
+    b300:
+      label: ":nvidia: (B300) Miscellaneous Kernels"
+      gpu_memory_mib: 16384
     amd:
       label: ":amd: (MI355) Miscellaneous Kernels"
       automatic_shard: true
@@ -1055,6 +1061,9 @@ steps:
     - pytest -v -s tests/kernels/moe/test_trtllm_nvfp4_moe.py
     - pytest -v -s tests/kernels/mamba/test_gdn_prefill_cutedsl.py
   mirror:
+    b300:
+      label: ":nvidia: (B300) Kernels"
+      gpu_memory_mib: 24576
     amd:
       automatic_shard: true
       label: ":amd: (MI355) NVFP4 Emulation"

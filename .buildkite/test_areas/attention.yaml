@@ -99,6 +99,9 @@ steps:
   commands:
     - pytest -v -s tests/v1/attention
   mirror:
+    b300:
+      label: ":nvidia: (B300) V1 Attention"
+      gpu_memory_mib: 12288
     amd:
       label: ":amd: (MI355 DPX) V1 Attention"
       dind: false
