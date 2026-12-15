@@ -5,7 +5,9 @@ from __future__ import annotations
 from collections import OrderedDict
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
+from enum import Enum
 from itertools import chain, islice
+from typing import Literal
 
 from vllm.utils.math_utils import cdiv, round_down
 from vllm.v1.core.kv_cache_utils import (
@@ -15,6 +17,31 @@ from vllm.v1.core.kv_cache_utils import (
     get_block_hash,
     get_group_id,
 )
+
+
+class CheckpointEvictionPolicy(Enum):
+    """Queue placement on insertion. Reuse always restores normal LRU order."""
+
+    LRU = ("lru", "none")  # Oldest first.
+    TAIL_FIRST = ("tail_first", "none")  # Leaves only, newly exposed tail first.
+    PREFER_LAST = ("lru", "superseded")  # Superseded decode first, then LRU.
+    PREFER_PROMPT = ("lru", "all")  # All decode first, then LRU.
+
+    def __init__(
+        self,
+        order: Literal["lru", "tail_first"],
+        decode_first: Literal["none", "superseded", "all"],
+    ) -> None:
+        self.tail_first = order == "tail_first"
+        self.evict_superseded_decode_first = decode_first in ("superseded", "all")
+        self.evict_latest_decode_first = decode_first == "all"
+
+    def should_queue(self, node: CheckpointNode) -> bool:
+        # Full context needs every ancestor. Other groups can release state
+        # between checkpoints, but keep branch points while children share them.
+        if self.tail_first:
+            return not node.children
+        return len(node.children) <= 1
 
 
 @dataclass(slots=True)
@@ -44,7 +71,7 @@ class CheckpointCache:
 
     def __init__(self, hash_block_size: int) -> None:
         self.hash_block_size = hash_block_size
-        self.evict_tail_first = False
+        self.eviction_policy = CheckpointEvictionPolicy.LRU
         self.nodes: dict[BlockHash, CheckpointNode] = {}
         self.block_sizes: dict[int, int] = {}
         self.max_tokens = 0
@@ -121,7 +148,7 @@ class CheckpointCache:
                     not node.children
                     and node.parent is not None
                     and node.parent not in self.eviction_order
-                    and not self.evict_tail_first
+                    and not self.eviction_policy.tail_first
                     and all(b.ref_cnt for b in chain.from_iterable(node.blocks))
                 ):
                     self.eviction_order[key] = None
@@ -143,19 +170,24 @@ class CheckpointCache:
             if not block.ref_cnt:
                 self.eviction_order.pop(block.block_id, None)
             block.cache_ref_cnt += 1
+
+        policy = self.eviction_policy
+        decode = node.num_tokens > num_prompt_tokens
         self.eviction_order[prefix_hash] = None
+        if decode and policy.evict_latest_decode_first:
+            self.eviction_order.move_to_end(prefix_hash, last=False)
         if node.parent is None:
             return
 
         parent = self.nodes[node.parent]
         parent.children.add(prefix_hash)
-        if self.evict_tail_first or len(parent.children) > 1:
+        if not policy.should_queue(parent):
             self.eviction_order.pop(node.parent, None)
-        elif node.num_tokens > num_prompt_tokens:
-            # Refresh the prompt, but evict superseded decode checkpoints first.
-            self.eviction_order.move_to_end(
-                node.parent, last=parent.num_tokens <= num_prompt_tokens
-            )
+        elif decode and parent.num_tokens <= num_prompt_tokens:
+            self.touch(node.parent)
+        elif decode and policy.evict_superseded_decode_first:
+            # Move the superseded checkpoint ahead of the new one.
+            self.eviction_order.move_to_end(node.parent, last=False)
 
     def move_tail(
         self,
@@ -214,7 +246,10 @@ class CheckpointCache:
             # In tail-first order its parent becomes the next victim.
             yield from chain.from_iterable(node.blocks)
             while node.parent is not None:
-                if not self.evict_tail_first and node.parent not in pending_parents:
+                if (
+                    not self.eviction_policy.tail_first
+                    and node.parent not in pending_parents
+                ):
                     # When this parent comes up, its child is already gone.
                     pending_parents.add(node.parent)
                     break
@@ -287,14 +322,13 @@ class CheckpointCache:
             parent = self.nodes[node.parent]
             parent.children.remove(prefix_hash)
             parent.children.update(node.children)
-            if len(parent.children) > 1:
+            if not self.eviction_policy.should_queue(parent):
                 self.eviction_order.pop(node.parent, None)
-            elif not self.evict_tail_first:
+            else:
                 self.eviction_order[node.parent] = None
-            elif not parent.children:
-                # Evict the newly exposed tail next.
-                self.eviction_order[node.parent] = None
-                self.eviction_order.move_to_end(node.parent, last=False)
+                if self.eviction_policy.tail_first:
+                    # Evict the newly exposed tail next.
+                    self.eviction_order.move_to_end(node.parent, last=False)
 
         # Transfer existing references to one child. Each other child
         # takes a new reference to the blocks it inherits.

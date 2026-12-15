@@ -96,7 +96,6 @@ def _prefill(manager, stub, request, *, external=0) -> list[int]:
                 num_new_computed_tokens=new_local,
                 new_computed_blocks=blocks if first else None,
                 num_external_computed_tokens=ext,
-                has_scheduled_reqs=False,
             )
             is not None
         )

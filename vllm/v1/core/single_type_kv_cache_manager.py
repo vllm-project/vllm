@@ -54,10 +54,8 @@ class SingleTypeKVCacheManager:
 
     supports_fine_grained_hash_lookup: ClassVar[bool] = False
 
-    # Sparse retention skips intermediate prefill blocks. Some groups also
-    # need a checkpoint at each completed decode block before it is retired.
+    # Sparse retention skips intermediate prefill blocks.
     supports_sparse_retention: ClassVar[bool] = False
-    requires_decode_checkpoints: ClassVar[bool] = False
 
     # Whether worker-side KV cache zeroing applies to this manager's blocks.
     zeroes_new_blocks: ClassVar[bool] = True
@@ -249,6 +247,8 @@ class SingleTypeKVCacheManager:
         # This is only used to track the RUNNING requests, we do not track the
         # data for preempted ones.
         self.num_cached_block: dict[str, int] = {}
+        # First block to revisit, including after sparse prefill or a draft tail.
+        self._num_retired_blocks: dict[str, int] = {}
 
         self.kv_cache_group_id = kv_cache_group_id
         self._null_block = block_pool.null_block
@@ -807,6 +807,7 @@ class SingleTypeKVCacheManager:
         # Default to [] in case a request is freed (aborted) before alloc.
         req_blocks = self.req_to_blocks.pop(request_id, [])
         self.num_cached_block.pop(request_id, None)
+        self._num_retired_blocks.pop(request_id, None)
         self._partial_hit_reqs.pop(request_id, None)
         return trim_null_head(req_blocks)
 
@@ -820,32 +821,11 @@ class SingleTypeKVCacheManager:
         # Free blocks in reverse order so that the tail blocks are freed first.
         self.block_pool.free_blocks(reversed(self.pop_blocks_for_free(request_id)))
 
-    def _remove_blocks_in_range(
-        self,
-        request_id: str,
-        first_block: int,
-        last_block: int,
-    ) -> None:
-        """Free blocks in `[first_block, last_block)` and replace with null_block.
-
-        Iterates backward so newly-evictable tail blocks are reached even after
-        earlier blocks in the range were nulled in a prior call.
-        """
-        if request_id not in self.req_to_blocks:
-            return
-        if first_block >= last_block:
-            return
-        blocks = self.req_to_blocks[request_id]
-        last_block = min(last_block, len(blocks))
-
-        freed: list[KVCacheBlock] = []
-        for i in range(last_block - 1, first_block - 1, -1):
-            if blocks[i] == self._null_block:
-                break
-            freed.append(blocks[i])
-            blocks[i] = self._null_block
-        if freed:
-            self.block_pool.free_blocks(freed)
+    def _get_skipped_block_range(
+        self, processed_computed_tokens: int, num_prompt_tokens: int | None
+    ) -> tuple[int, int]:
+        skipped = self.get_num_skipped_tokens(processed_computed_tokens)
+        return 0, skipped // self.block_size
 
     def remove_skipped_blocks(
         self,
@@ -869,23 +849,29 @@ class SingleTypeKVCacheManager:
                 by the default implementation.
 
         """
-        del num_prompt_tokens
-        # Remove the blocks that will be skipped during attention computation.
-        num_skipped_tokens = self.get_num_skipped_tokens(processed_computed_tokens)
-        if num_skipped_tokens <= 0:
-            # This indicates that ALL tokens are inside attention window.
-            # Thus we do not need to free any blocks outside attention window.
-            # A typical case is full attention that we never free any token
-            # before the request is finished.
+        first, end = self._get_skipped_block_range(
+            processed_computed_tokens, num_prompt_tokens
+        )
+        if first >= end:
             return
-        blocks = self.req_to_blocks[request_id]
-        num_skipped_blocks = num_skipped_tokens // self.block_size
-        # `num_skipped_tokens` may include tokens that haven't been allocated yet
-        # (e.g., when the attention window moves into the external computed tokens
-        # range), so we must cap to the number of blocks that currently exist for
-        # this request.
-        num_skipped_blocks = min(num_skipped_blocks, len(blocks))
-        self._remove_blocks_in_range(request_id, 0, num_skipped_blocks)
+        blocks = self.req_to_blocks.get(request_id)
+        if not blocks:
+            return
+        first = max(first, self._num_retired_blocks.get(request_id, 0))
+        # An external cache hit may extend past the blocks allocated so far.
+        end = min(end, len(blocks))
+        if first >= end:
+            return
+
+        # Sparse prefill and draft tails can leave gaps. Scan past null blocks.
+        freed = []
+        for i in range(end - 1, first - 1, -1):
+            if not blocks[i].is_null:
+                freed.append(blocks[i])
+                blocks[i] = self._null_block
+        self._num_retired_blocks[request_id] = end
+        if freed:
+            self.block_pool.free_blocks(freed)
 
     def get_num_skipped_tokens(self, num_computed_tokens: int) -> int:
         """Get the number of tokens that will be skipped for attention computation.
@@ -987,13 +973,10 @@ class RSWAManager(FullAttentionManager):
         assert isinstance(self.manager_config.params, RSWAManager.Params)
         self.rswa_window: int = self.manager_config.params.rswa_window
 
-    def remove_skipped_blocks(
-        self,
-        request_id: str,
-        processed_computed_tokens: int,
-        num_prompt_tokens: int | None = None,
-    ) -> None:
-        """Free gap blocks that are no longer needed for attention.
+    def _get_skipped_block_range(
+        self, processed_computed_tokens: int, num_prompt_tokens: int | None
+    ) -> tuple[int, int]:
+        """Return the gap between the prompt and the current decode window.
 
         Gap = blocks entirely within
             [ceil(prefix_len / block_size) * block_size,
@@ -1004,20 +987,9 @@ class RSWAManager(FullAttentionManager):
         rswa_mask_mod marks gap positions as non-visible so FA4 skips them).
         """
         if num_prompt_tokens is None:
-            super().remove_skipped_blocks(
-                request_id, processed_computed_tokens, num_prompt_tokens
-            )
-            return
-
-        bs = self.block_size
-        # First block fully after the prefill boundary.
-        first_gap_block = cdiv(num_prompt_tokens, bs)
-        # Decode window start position; blocks before this are evictable.
-        window_start = max(
-            num_prompt_tokens, processed_computed_tokens - self.rswa_window
-        )
-        last_gap_block = window_start // bs  # exclusive upper bound
-        self._remove_blocks_in_range(request_id, first_gap_block, last_gap_block)
+            return 0, 0
+        window_start = processed_computed_tokens - self.rswa_window
+        return cdiv(num_prompt_tokens, self.block_size), window_start // self.block_size
 
 
 class SlidingWindowManager(SingleTypeKVCacheManager):
@@ -1383,35 +1355,6 @@ class DFlashSlidingWindowManager(SlidingWindowManager):
         params = self.manager_config.params
         assert isinstance(params, DFlashSlidingWindowManager.Params)
         self.tail_tokens = params.tail_tokens
-        # req_id -> length of the block-table prefix known to be all null.
-        self._num_null_prefix_blocks: dict[str, int] = {}
-
-    def _remove_blocks_in_range(
-        self,
-        request_id: str,
-        first_block: int,
-        last_block: int,
-    ) -> None:
-        # Earlier chunks' tails sit above null runs, so unlike the base scan
-        # this one cannot stop at the first null block.
-        assert first_block == 0
-        blocks = self.req_to_blocks.get(request_id)
-        if blocks is None:
-            return
-        last_block = min(last_block, len(blocks))
-        start = self._num_null_prefix_blocks.get(request_id, 0)
-        freed: list[KVCacheBlock] = []
-        for i in range(last_block - 1, start - 1, -1):
-            if not blocks[i].is_null:
-                freed.append(blocks[i])
-                blocks[i] = self._null_block
-        if freed:
-            self.block_pool.free_blocks(freed)
-        self._num_null_prefix_blocks[request_id] = max(start, last_block)
-
-    def pop_blocks_for_free(self, request_id: str) -> list[KVCacheBlock]:
-        self._num_null_prefix_blocks.pop(request_id, None)
-        return super().pop_blocks_for_free(request_id)
 
     def _num_unbacked_leading_blocks(self, num_tokens_main_model: int) -> int:
         # Draft steps read only from the tail below the target tokens.
@@ -1421,7 +1364,7 @@ class DFlashSlidingWindowManager(SlidingWindowManager):
         # The request span bounds short prompts; in-flight tails bound long ones.
         assert self.max_admission_blocks_per_request is not None
         blocks = self.req_to_blocks.get(request_id, ())
-        start = self._num_null_prefix_blocks.get(request_id, 0)
+        start = self._num_retired_blocks.get(request_id, 0)
         num_held_blocks = sum(not blocks[i].is_null for i in range(start, len(blocks)))
         num_required_blocks = min(
             cdiv(num_tokens, self.block_size), self.max_admission_blocks_per_request
@@ -1669,7 +1612,6 @@ class MambaManager(SingleTypeKVCacheManager):
 
     supports_fine_grained_hash_lookup: ClassVar[bool] = True
     supports_sparse_retention: ClassVar[bool] = True
-    requires_decode_checkpoints: ClassVar[bool] = True
     zeroes_new_blocks: ClassVar[bool] = False
 
     @property
@@ -1739,11 +1681,9 @@ class MambaManager(SingleTypeKVCacheManager):
         params = config.params
         assert isinstance(params, MambaManager.Params)
         if params.enable_prefix_caching:
-            # Block table rows are position-indexed over the full sequence
-            # even though only 2 + num_speculative_blocks state blocks are
-            # resident at a time (earlier states are nulled out by
-            # remove_skipped_blocks), so the row length must cover max_len
-            # rather than max_allocated_blocks_per_request.
+            # remove_skipped_blocks replaces retired states with null blocks.
+            # The block table still needs a slot for each position up to max_len,
+            # even when only a few state blocks are resident.
             return cdiv(max_len, block_size) + params.num_speculative_blocks
         return cls.max_allocated_blocks_per_request(
             config, block_size, dcp_sharded, vllm_config
@@ -1766,7 +1706,6 @@ class MambaManager(SingleTypeKVCacheManager):
         )
         self._pending_prefill_checkpoints: dict[str, tuple[int, KVCacheBlock]] = {}
         if self.prefix_caching:
-            self._num_retired_blocks: dict[str, int] = {}
             # The set of the requests that have been allocated blocks
             self._allocated_block_reqs: set[str] = set()
             # Block indices left holding a mid-block input state when a prefill
@@ -1823,35 +1762,6 @@ class MambaManager(SingleTypeKVCacheManager):
                 mask[boundary_block - start_block] = True
 
         return mask
-
-    def remove_skipped_blocks(
-        self,
-        request_id: str,
-        processed_computed_tokens: int,
-        num_prompt_tokens: int | None = None,
-    ) -> None:
-        if not self.prefix_caching:
-            return super().remove_skipped_blocks(
-                request_id, processed_computed_tokens, num_prompt_tokens
-            )
-        blocks = self.req_to_blocks.get(request_id)
-        if not blocks:
-            return
-        first = self._num_retired_blocks.get(request_id, 0)
-        skipped = self.get_num_skipped_tokens(processed_computed_tokens)
-        end = min(skipped // self.block_size, len(blocks))
-        if first >= end:
-            return
-
-        # Prefill can leave gaps between states awaiting retirement.
-        freed = []
-        for i in range(end - 1, first - 1, -1):
-            if not blocks[i].is_null:
-                freed.append(blocks[i])
-                blocks[i] = self._null_block
-        if freed:
-            self.block_pool.free_blocks(freed)
-        self._num_retired_blocks[request_id] = end
 
     @staticmethod
     def _is_prefill_chunk(
@@ -2228,7 +2138,6 @@ class MambaManager(SingleTypeKVCacheManager):
     def pop_blocks_for_free(self, request_id: str) -> list[KVCacheBlock]:
         if self.prefix_caching:
             self._allocated_block_reqs.discard(request_id)
-            self._num_retired_blocks.pop(request_id, None)
             self._mid_block_states.pop(request_id, None)
             self._producer_partial_tail_reqs.pop(request_id, None)
             self._req_tip.pop(request_id, None)

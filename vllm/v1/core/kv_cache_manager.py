@@ -145,6 +145,7 @@ class KVCacheManager:
         metrics_collector: KVCacheMetricsCollector | None = None,
         watermark: float = 0.0,
         enable_mamba_shared_prefix_checkpoint: bool = False,
+        per_request_admission_headroom: bool = True,
     ) -> None:
         self.max_model_len = max_model_len
         # When unset, fall back to `max_model_len` so the recycling-aware cap
@@ -218,6 +219,16 @@ class KVCacheManager:
         # admitting waiting/preempted requests, to avoid frequent preemptions.
         assert watermark >= 0.0, "watermark must be non-negative"
         self.watermark_blocks = int(watermark * kv_cache_config.num_blocks)
+        self.headroom_blocks_per_request = 0
+        if (
+            per_request_admission_headroom
+            and self.coordinator.retention_interval == 0
+            and len(self.coordinator.checkpoint_cache.block_sizes) > 1
+        ):
+            self.headroom_blocks_per_request = sum(
+                len(group.group_ids)
+                for group in self.coordinator.limited_context_groups
+            )
         self.kv_cache_event_metadata = tuple(
             (
                 get_kv_cache_kind(
@@ -446,7 +457,7 @@ class KVCacheManager:
         num_encoder_tokens: int = 0,
         full_sequence_must_fit: bool = False,
         reserved_blocks: int = 0,
-        has_scheduled_reqs: bool = True,
+        num_running_reqs: int = 0,
         skip_zeroing_group_ids: tuple[int, ...] = (),
     ) -> KVCacheBlocks | None:
         """Add slots for a request with new tokens to append.
@@ -478,8 +489,8 @@ class KVCacheManager:
                 made if it fits within (free blocks - reserved_blocks). Used to gate
                 async KV-connector loads so their initial allocation cannot consume
                 blocks an already in-flight (prefilling) sequence is relying on.
-            has_scheduled_reqs: Whether any requests are already scheduled to run
-                this step, controls whether watermark is applied.
+            num_running_reqs: Number of running requests when admitting this
+                request. The first request can use the entire cache.
             skip_zeroing_group_ids: Groups whose external-token blocks will be
                 written by an async load and must not be zeroed concurrently.
 
@@ -579,11 +590,14 @@ class KVCacheManager:
         watermark_blocks = 0
         # The watermark is applied to waiting/preempted requests only, and only
         # when there's at least one request already scheduled.
-        if has_scheduled_reqs and request.status in (
+        if num_running_reqs and request.status in (
             RequestStatus.WAITING,
             RequestStatus.PREEMPTED,
         ):
-            watermark_blocks = self.watermark_blocks
+            watermark_blocks = (
+                self.watermark_blocks
+                + num_running_reqs * self.headroom_blocks_per_request
+            )
 
         # Matches the scheduler's own prefill boundary: `num_tokens - 1`
         # extends it to resumed requests replaying their output tokens.

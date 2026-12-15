@@ -4,7 +4,11 @@ from collections.abc import Sequence
 
 from vllm.utils.math_utils import round_down
 from vllm.v1.core.block_pool import BlockPool
-from vllm.v1.core.checkpoint_cache import CheckpointCache, CheckpointNode
+from vllm.v1.core.checkpoint_cache import (
+    CheckpointCache,
+    CheckpointEvictionPolicy,
+    CheckpointNode,
+)
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
@@ -132,6 +136,11 @@ class KVCacheCoordinator:
         _validate_prefix_cache_retention_interval(
             self.retention_interval, self.scheduler_block_size, kv_cache_config
         )
+        self.attention_groups = prefix_lookup_groups(kv_cache_config.kv_cache_groups)
+        if not any(
+            g.manager_cls.supports_sparse_retention for g in self.attention_groups
+        ):
+            self.retention_interval = None
 
         self.checkpoint_cache = CheckpointCache(hash_block_size)
         self.block_pool = BlockPool(
@@ -160,7 +169,6 @@ class KVCacheCoordinator:
             for i, kv_cache_group in enumerate(self.kv_cache_config.kv_cache_groups)
         )
         self.group_block_sizes = tuple(m.block_size for m in self.single_type_managers)
-        self.attention_groups = prefix_lookup_groups(kv_cache_config.kv_cache_groups)
         if dcp_world_size > 1:
             # Managers have already resolved the token span of each sharded block.
             self.attention_groups = [
@@ -172,17 +180,11 @@ class KVCacheCoordinator:
             self.attention_groups
         )
 
-        limited = self.limited_context_groups
-        self._supports_sparse_retention = any(
-            g.manager_cls.supports_sparse_retention for g in limited
-        )
-        self._requires_decode_checkpoints = any(
-            g.manager_cls.requires_decode_checkpoints for g in limited
-        )
-
         # External stores use block hashes directly.
         if not enable_checkpoint_cache:
             return
+
+        limited = self.limited_context_groups
         managers = self.single_type_managers
         if len(managers) == 1 and (
             self.full_context_groups or isinstance(managers[0], SlidingWindowManager)
@@ -205,7 +207,16 @@ class KVCacheCoordinator:
         ):
             return
 
-        self.checkpoint_cache.evict_tail_first = not limited
+        if not limited:
+            policy = CheckpointEvictionPolicy.TAIL_FIRST
+        elif self.retention_interval == 0 and all(
+            g.manager_cls.sliding_window_reach(g.manager_config) > scheduler_block_size
+            for g in limited
+        ):
+            policy = CheckpointEvictionPolicy.PREFER_PROMPT
+        else:
+            policy = CheckpointEvictionPolicy.PREFER_LAST
+        self.checkpoint_cache.eviction_policy = policy
         self.checkpoint_cache.block_sizes.update(
             (i, g.block_size)
             for g in (*limited, *self.full_context_groups)
@@ -473,7 +484,7 @@ class KVCacheCoordinator:
         if start > end:
             return
 
-        if interval is None or not self._supports_sparse_retention:
+        if interval is None:
             for pos in range(start, end + 1, step):
                 self._cache_checkpoint(request, pos)
             return
@@ -488,7 +499,7 @@ class KVCacheCoordinator:
                 if start <= pos <= end:
                     self._cache_checkpoint(request, pos)
 
-        if self._requires_decode_checkpoints and end > request.num_prompt_tokens:
+        if interval == 0 and end > request.num_prompt_tokens:
             # Save committed states before the request releases them.
             size = self.scheduler_block_size
             first = round_down(max(start - 1, request.num_prompt_tokens), size) + size
@@ -603,7 +614,7 @@ class KVCacheCoordinator:
         # Preemption frees the request before changing its status.
         if request.status == RequestStatus.RUNNING:
             self._rollback_cache_blocks(request)
-        if self.retention_interval is None or not self.limited_context_groups:
+        if self.retention_interval is None:
             return
 
         # Save the last complete decode window before releasing its blocks.

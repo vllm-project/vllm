@@ -5545,18 +5545,6 @@ def test_hybrid_local_kv_retention_interval_rejects_invalid(interval, expected_m
         )
 
 
-def test_zero_retention_is_ignored_for_full_attention():
-    kv_cache_config = make_kv_cache_config(block_size=16, num_blocks=10)
-    manager = make_kv_cache_manager(
-        kv_cache_config,
-        max_model_len=8192,
-        enable_caching=True,
-        hash_block_size=16,
-        retention_interval=0,
-    )
-    assert manager.coordinator.retention_interval == 0
-
-
 def test_positive_retention_rejects_full_attention():
     kv_cache_config = make_kv_cache_config(block_size=16, num_blocks=10)
     with pytest.raises(ValueError, match="no sliding-window"):
@@ -6717,7 +6705,9 @@ def test_mamba_sparse_retention_caches_completed_decode_states(lookahead, groups
     manager.free(req0)
 
 
-@pytest.mark.parametrize("interval,computed,expected_hit", [(0, 48, 32), (64, 49, 48)])
+@pytest.mark.parametrize(
+    "interval,computed,expected_hit", [(0, 48, 32), (0, 49, 48), (64, 49, 48)]
+)
 def test_swa_sparse_retention_on_deferred_free(interval, computed, expected_hit):
     """Only the committed part of the final window is reusable."""
     manager = make_kv_cache_manager(
@@ -6739,15 +6729,17 @@ def test_swa_sparse_retention_on_deferred_free(interval, computed, expected_hit)
     assert manager.get_blocks(req.request_id).blocks[1][0].is_null
     req.num_in_flight_tokens = 1
     req.status = RequestStatus.FINISHED_STOPPED
-    manager.take_events()
 
     blocks = manager.pop_blocks_for_free(req)
     manager.block_pool.free_blocks(reversed(blocks))
 
-    # The prompt cached [0, 16). Periodic retention also cached [32, 48).
-    # Either way the final window is missing only [16, 32).
-    stored = [e for e in manager.take_events() if isinstance(e, BlockStored)]
-    assert [e.token_ids for e in stored] == [list(range(16, 32))]
+    # A completed decode window can be stored during decode or on free.
+    stored = [
+        e
+        for e in manager.take_events()
+        if isinstance(e, BlockStored) and e.group_idx == 1
+    ]
+    assert sorted(t for e in stored for t in e.token_ids) == list(range(expected_hit))
     replay = make_request("1", list(range(49)), 16, sha256)
     assert manager.get_computed_blocks(replay)[1] == expected_hit
     if expected_hit < 48:
@@ -6758,6 +6750,35 @@ def test_swa_sparse_retention_on_deferred_free(interval, computed, expected_hit)
         _evict_one_prefix(pool)
         assert pool.get_cached_block(req.block_hashes[2], [0]) is None
         assert manager.get_computed_blocks(replay)[1] == expected_hit
+
+
+def test_sparse_decode_window_between_checkpoints():
+    """A short window must survive until the next common boundary, without
+    keeping the gap between the checkpoint and the running window."""
+    config = _make_hybrid_kv_cache_config(16, 64, ["full", "sliding_window"])
+    _replace_group(config, 0, block_size=128)
+    manager = make_kv_cache_manager(
+        config,
+        max_model_len=1024,
+        hash_block_size=16,
+        retention_interval=0,
+    )
+    req = make_request("0", list(range(17)), 16, sha256)
+    assert manager.allocate_slots(req, 17) is not None
+    req.num_computed_tokens = 17
+    for token in range(17, 369):
+        req.append_output_token_ids(token)
+        assert manager.allocate_slots(req, 1) is not None
+        req.num_computed_tokens += 1
+        manager.coordinator.cache_checkpoints(req)
+
+    window = manager.get_blocks(req.request_id).blocks[1]
+    # Only the cache can retain the window at 256. The request has moved on.
+    assert all(b.is_null for b in window[:21])
+    manager.free(req)
+    replay = make_request("1", list(range(370)), 16, sha256)
+    assert manager.get_computed_blocks(replay)[1] == 256
+    assert manager.block_pool.get_num_free_blocks() == config.num_blocks - 1
 
 
 @pytest.mark.parametrize("lookahead", [0, 1])
@@ -6832,6 +6853,43 @@ def test_mamba_decode_releases_retired_common_boundaries(fa_block_size, dcp, loo
         num_hash_lookahead_tokens=lookahead,
     )
     assert manager.get_computed_blocks(divergent)[1] == 48
+
+
+@pytest.mark.parametrize(
+    "watermark,headroom,running,available,admit",
+    [
+        (0.0, False, 2, 2, True),
+        (0.0, True, 0, 2, True),
+        (0.0, True, 1, 2, False),
+        (0.0, True, 1, 3, True),
+        (0.0, True, 2, 3, False),
+        (0.0625, False, 2, 5, False),
+        (0.0625, False, 2, 6, True),
+        (0.0625, True, 2, 7, False),
+        (0.0625, True, 2, 8, True),
+    ],
+)
+def test_sparse_checkpoint_admission(watermark, headroom, running, available, admit):
+    # Admission needs two blocks, plus four for a 6.25% watermark and
+    # one per running request when the respective options are enabled.
+    config = _make_hybrid_kv_cache_config(16, 64, ["full", "mamba"])
+    manager = make_kv_cache_manager(
+        config,
+        max_model_len=1024,
+        hash_block_size=16,
+        retention_interval=0,
+        watermark=watermark,
+        per_request_admission_headroom=headroom,
+    )
+    pool = manager.block_pool
+    held = pool.get_new_blocks(pool.get_num_free_blocks() - available)
+    req = make_request("waiting", [99] * 16, 16, sha256)
+    blocks = manager.allocate_slots(req, 16, num_running_reqs=running)
+    assert (blocks is not None) == admit
+    if admit:
+        manager.free(req)
+    pool.free_blocks(held)
+    assert pool.get_num_free_blocks() == config.num_blocks - 1
 
 
 def test_retired_decode_state_is_evictable():
@@ -7505,9 +7563,12 @@ def test_completed_turns_keep_prefill_in_lru_order():
     assert manager.block_pool.get_cached_block(older.block_hashes[0], [0]) is None
 
 
+@pytest.mark.parametrize("retention_interval", [None, 0])
 @pytest.mark.parametrize("reuse", [False, True])
-def test_reuse_after_decode_supersession_restores_recency(reuse):
-    manager = _make_hybrid_manager(["full", "sliding_window"])
+def test_reuse_after_decode_supersession_restores_recency(retention_interval, reuse):
+    manager = _make_hybrid_manager(
+        ["full", "sliding_window"], retention_interval=retention_interval
+    )
     older = make_request("older", [99] * 16, 16, sha256)
     _run_finished_request(manager, older, [16])
     request = make_request(
@@ -7532,10 +7593,15 @@ def test_reuse_after_decode_supersession_restores_recency(reuse):
         assert _run_finished_request(manager, hit, [65]) == 64
 
     _evict_one_prefix(manager.block_pool)
-    assert manager.get_computed_blocks(hit)[1] == (64 if reuse else 48)
-    for end in (48, 80):
-        probe = make_request("probe", list(range(end + 1)), 16, sha256)
-        assert manager.get_computed_blocks(probe)[1] == end
+    fallback = 64 if reuse else 48
+    assert manager.get_computed_blocks(hit)[1] == fallback
+    prompt = make_request("prompt", list(range(49)), 16, sha256)
+    assert manager.get_computed_blocks(prompt)[1] == 48
+    # Evicting 64 alone frees nothing because 80 inherits its blocks.
+    # Sparse windows evict 80 before the older prompt, dense windows after it.
+    tail = make_request("tail", list(range(81)), 16, sha256)
+    expected = fallback if retention_interval == 0 else 80
+    assert manager.get_computed_blocks(tail)[1] == expected
 
 
 @pytest.mark.parametrize("groups", [["full"], ["full", "mamba"]])
@@ -7640,9 +7706,10 @@ def test_evict_old_state_preserves_latest_checkpoint(groups):
 
 
 @pytest.mark.parametrize("groups", [["full"], ["full", "full"]])
-def test_evict_full_attention_from_tail_of_oldest_prefix(groups):
-    """Full attention reuses block hashes and evicts the oldest tail first."""
-    manager = _make_hybrid_manager(groups)
+@pytest.mark.parametrize("retention_interval", [None, 0])
+def test_evict_full_attention_from_tail_of_oldest_prefix(groups, retention_interval):
+    """Full attention keeps every boundary even when sparse retention is requested."""
+    manager = _make_hybrid_manager(groups, retention_interval=retention_interval)
     request = make_request("prompt", list(range(64)), 16, sha256)
     other = make_request("other", [99] * 64, 16, sha256)
     _run_finished_request(manager, request, [64])

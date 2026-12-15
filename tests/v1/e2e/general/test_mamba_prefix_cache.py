@@ -87,7 +87,7 @@ def get_fake_allocate_slots_fn(original_allocate_slots_fn: Callable):
         num_encoder_tokens: int = 0,
         full_sequence_must_fit: bool = False,
         reserved_blocks: int = 0,
-        has_scheduled_reqs: bool = True,
+        num_running_reqs: int = 0,
         skip_zeroing_group_ids: tuple[int, ...] = (),
     ):
         ret = original_allocate_slots_fn(
@@ -102,7 +102,7 @@ def get_fake_allocate_slots_fn(original_allocate_slots_fn: Callable):
             num_encoder_tokens,
             full_sequence_must_fit,
             reserved_blocks,
-            has_scheduled_reqs,
+            num_running_reqs,
             skip_zeroing_group_ids,
         )
         if cur_step_action is not None:
