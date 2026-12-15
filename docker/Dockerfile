@@ -1244,9 +1244,11 @@ COPY vllm/v1 /usr/local/lib/python${PYTHON_VERSION}/dist-packages/vllm/v1
 # Source code is used in the `python_only_compile.sh` test
 # We hide it inside `src/` so that this source code
 # will not be imported by other tests
+# A checkout without origin/main has no recorded merge base. Leave the Git
+# diagnostic in the log and remove any stale value copied from the context.
 RUN --mount=type=bind,source=.git,target=/git \
     mkdir src && mv vllm src/vllm \
-    && { git -c safe.directory='*' --git-dir=/git merge-base HEAD origin/main > .ci-merge-base 2>/dev/null || rm -f .ci-merge-base; }
+    && { git -c safe.directory='*' --git-dir=/git merge-base HEAD origin/main > .ci-merge-base || rm -f .ci-merge-base; }
 #################### TEST IMAGE ####################
 
 #################### OPENAI API SERVER ####################
