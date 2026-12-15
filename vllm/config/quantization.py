@@ -35,6 +35,10 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kLutBStatic,
     kMxfp4Dynamic,
     kMxfp4Static,
+    kMxfp6E2M3Dynamic,
+    kMxfp6E2M3Static,
+    kMxfp6E3M2Dynamic,
+    kMxfp6E3M2Static,
     kMxfp8Dynamic,
     kMxfp8Static,
     kNvfp4DynamicToken,
@@ -51,6 +55,8 @@ QUANT_KEY_NAMES: dict[str, QuantKey] = {
     "fp8_per_block_dynamic": kFp8Dynamic128Sym,
     "mxfp8": kMxfp8Dynamic,
     "mxfp4": kMxfp4Dynamic,
+    "mxfp6_e2m3": kMxfp6E2M3Dynamic,
+    "mxfp6_e3m2": kMxfp6E3M2Dynamic,
     "nvfp4_per_token": kNvfp4DynamicToken,
     "int8_per_channel_static": kInt8StaticChannelSym,
     "lut_b": kLutBStatic,
@@ -68,6 +74,8 @@ QUANT_KEY_NAMES: dict[str, QuantKey] = {
 _WEIGHT_QUANT_KEY_NAMES: dict[str, QuantKey] = {
     "mxfp8": kMxfp8Static,
     "mxfp4": kMxfp4Static,
+    "mxfp6_e2m3": kMxfp6E2M3Static,
+    "mxfp6_e3m2": kMxfp6E3M2Static,
     "int8_per_group_32": kInt8Static32Sym,
 }
 
