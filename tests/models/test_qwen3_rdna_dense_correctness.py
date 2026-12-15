@@ -159,11 +159,13 @@ def _prepare_runtime() -> None:
 
 def _build_llm(*, monokernel: bool):
     from vllm import LLM
+    from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
     return LLM(
         model=MODEL,
         dtype="bfloat16",
         monokernel=monokernel,
+        attention_backend=None if monokernel else AttentionBackendEnum.ROCM_ATTN,
         async_scheduling=False,
         kv_cache_dtype="bfloat16",
         max_model_len=MAX_MODEL_LEN,

@@ -1097,6 +1097,14 @@ class KimiK3ForConditionalGenerationConfig(VerifyAndUpdateConfig):
             configure_dense_draft(vllm_config.speculative_config, hf_text_config)
 
 
+class Inkling2Config(VerifyAndUpdateConfig):
+    @staticmethod
+    def verify_and_update_model_config(model_config: "ModelConfig") -> None:
+        from vllm.models.inkling2.quant_config import load_inkling2_quant_config
+
+        load_inkling2_quant_config(model_config)
+
+
 class HrmTextForCausalLMConfig(VerifyAndUpdateConfig):
     @staticmethod
     def verify_and_update_config(vllm_config: "VllmConfig") -> None:
@@ -1635,6 +1643,22 @@ class Qwen2ForRewardModelConfig(VerifyAndUpdateConfig):
 
         if pooler_config.use_activation is None:
             pooler_config.use_activation = False
+
+
+class Qwen3ForCausalLMConfig(VerifyAndUpdateConfig):
+    @staticmethod
+    def verify_and_update_config(vllm_config: "VllmConfig") -> None:
+        if not vllm_config.kernel_config.monokernel:
+            return
+
+        from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
+        attention = vllm_config.attention_config
+        backend = attention.backend_per_kind.get("full_attention", attention.backend)
+        if backend is None:
+            attention.backend = AttentionBackendEnum.ROCM_ATTN
+        elif backend != AttentionBackendEnum.ROCM_ATTN:
+            raise ValueError("Qwen3 RDNA dense specialized decode requires ROCM_ATTN")
 
 
 class Qwen3ForSequenceClassificationConfig(VerifyAndUpdateConfig):
@@ -2230,6 +2254,8 @@ MODELS_CONFIG_MAP: dict[str, type[VerifyAndUpdateConfig]] = {
     "GlmMoeDsaForCausalLM": GlmMoeDsaForCausalLM,
     "GptOssForCausalLM": GptOssForCausalLMConfig,
     "HrmTextForCausalLM": HrmTextForCausalLMConfig,
+    "Inkling2ForConditionalGeneration": Inkling2Config,
+    "Inkling2LoopForConditionalGeneration": Inkling2Config,
     "LongcatFlashNgramForCausalLM": LongcatFlashNgramForCausalLMConfig,
     "GteForSequenceClassification": GteNewModelConfig,
     "GteNewForSequenceClassification": GteNewModelConfig,
@@ -2271,6 +2297,7 @@ MODELS_CONFIG_MAP: dict[str, type[VerifyAndUpdateConfig]] = {
     "PixtralForConditionalGeneration": PixtralForConditionalGenerationConfig,
     "Qwen2ForProcessRewardModel": Qwen2ForProcessRewardModelConfig,
     "Qwen2ForRewardModel": Qwen2ForRewardModelConfig,
+    "Qwen3ForCausalLM": Qwen3ForCausalLMConfig,
     "Qwen3ForSequenceClassification": Qwen3ForSequenceClassificationConfig,
     "Qwen3VLForSequenceClassification": Qwen3VLForSequenceClassificationConfig,
     "Qwen3_5ForCausalLM": Qwen3_5ForCausalLMConfig,
