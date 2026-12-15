@@ -1294,7 +1294,9 @@ class ParallelConfig:
                     "Elastic EP supports a single API server/core client path "
                     "or data_parallel_external_lb, but not hybrid load balancing."
                 )
-            if self.eplb_config.use_async:
+            # NIXL is only required by the CUDA async-EPLB path; other
+            # platforms route elastic EP to their own communicators.
+            if self.eplb_config.use_async and not current_platform.is_out_of_tree():
                 from vllm.distributed.nixl_utils import is_nixl_available
 
                 if not is_nixl_available():
