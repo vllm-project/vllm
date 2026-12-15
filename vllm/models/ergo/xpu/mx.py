@@ -100,6 +100,11 @@ class ErgoXpuMxExperts(TritonExperts):
         )
 
     @staticmethod
+    def supports_lora() -> bool:
+        # `apply` adds no LoRA deltas.
+        return False
+
+    @staticmethod
     def _supports_current_device() -> bool:
         return current_platform.is_xpu()
 

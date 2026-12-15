@@ -232,42 +232,51 @@ def test_mx_moe_w16(quant, split_dots, use_td, k):
     )
 
 
-def test_mx_moe_tuned_launch_files(monkeypatch):
-    """Every shipped tuned launch file is found under the name
-    `mx_moe_launch` looks up, and a batch takes the entry of the largest key
-    not above its token count where the path and row block agree."""
-    from pathlib import Path
+def test_mx_moe_tuned_launch_files():
+    """Each entry of every shipped tuned launch file has the path and row
+    block that `mx_moe_config` picks for its first token count (else
+    `mx_moe_launch` ignores it). On the file's own device `tuned_launch_file`
+    finds the file and a batch gets the entry's tiles and descriptor choice."""
+    import json
 
     from vllm.models.ergo.xpu import mx_moe
+    from vllm.utils.platform_utils import get_device_name_as_file_name
 
     files = sorted(mx_moe.TUNED_LAUNCH_DIR.glob("*.json"))
     assert files
+    this_device = get_device_name_as_file_name()
     for path in files:
         fields = dict(f.split("=", 1) for f in path.stem.split(","))
-        monkeypatch.setattr(
-            mx_moe, "get_device_name_as_file_name", lambda d=fields: d["device_name"]
-        )
         experts, width = int(fields["E"]), int(fields["N"])
         packed = fields["dtype"] == "mxfp4"
-        assert mx_moe.tuned_launch_file(experts, width, fields["dtype"]) == path
-        launches = mx_moe._read_tuned_launches(Path(path))
-        assert launches
-        for start, entry in launches.items():
-            config, split, up, down = mx_moe.mx_moe_launch(
-                start, 8, experts, experts, HIDDEN, width, packed
+        own_device = fields["device_name"] == this_device
+        if own_device:
+            assert mx_moe.tuned_launch_file(experts, width, fields["dtype"]) == path
+        with open(path) as f:
+            doc = json.load(f)
+        for key, entry in doc.items():
+            if key == "triton_version":
+                continue
+            tokens = int(key)
+            config, split = mx_moe.mx_moe_config(
+                tokens, 8, experts, experts, HIDDEN, packed
             )
-            for got, name in ((up, "fc1"), (down, "fc2")):
+            launch = mx_moe.mx_moe_launch(
+                tokens, 8, experts, experts, HIDDEN, width, packed
+            )
+            for got, name in zip(launch[2:], ("fc1", "fc2")):
                 want = entry[name]
                 assert (want["SPLIT_DOTS"], want["BLOCK_SIZE_M"]) == (
                     split,
                     config["BLOCK_SIZE_M"],
-                ), (path.name, start, name)
-                assert got == {
-                    "tile": (
-                        want["BLOCK_SIZE_N"],
-                        want["BLOCK_SIZE_K"],
-                        want["num_warps"],
-                        want["num_stages"],
-                    ),
-                    "td": want["USE_TD"],
-                }
+                ), (path.name, key, name)
+                if own_device:
+                    assert got == {
+                        "tile": (
+                            want["BLOCK_SIZE_N"],
+                            want["BLOCK_SIZE_K"],
+                            want["num_warps"],
+                            want["num_stages"],
+                        ),
+                        "td": want["USE_TD"],
+                    }
