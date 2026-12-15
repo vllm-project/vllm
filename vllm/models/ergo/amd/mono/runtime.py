@@ -85,7 +85,10 @@ def config_refusals(vllm_config) -> list[str]:
     got = tuple(getattr(hf, n, None) for n in L.SHAPE_NAMES)
     if got != L.SHAPES:
         reasons.append(f"built for {dict(zip(L.SHAPE_NAMES, L.SHAPES))}")
-    if vllm_config.compilation_config.cudagraph_mode.decode_mode() != CUDAGraphMode.FULL:
+    if (
+        vllm_config.compilation_config.cudagraph_mode.decode_mode()
+        != CUDAGraphMode.FULL
+    ):
         reasons.append("needs FULL CUDA graphs for decode")
     return reasons
 
@@ -171,13 +174,20 @@ class ErgoMono:
     epoch), a scratch buffer a width and every MoE layer's tensors."""
 
     def __init__(self, model, vllm_config) -> None:
+        from vllm.models.ergo.nvidia.moe import ErgoMoE
+
+        from . import layout as L
         from .common import guard
         from .common.peer import PeerBuffer
-        from .layer import BLOCKS, LayerBuild, arm_peer_regions, build_layer
-        from .layer import peer_buffer_bytes
-        from .layer import scratch_bytes, scratch_layout
-        from . import layout as L
-        from vllm.models.ergo.nvidia.moe import ErgoMoE
+        from .layer import (
+            BLOCKS,
+            LayerBuild,
+            arm_peer_regions,
+            build_layer,
+            peer_buffer_bytes,
+            scratch_bytes,
+            scratch_layout,
+        )
 
         tp = get_tp_group()
         self.tp_size = tp.world_size
@@ -185,19 +195,26 @@ class ErgoMono:
         reasons = _weight_refusals(model, self.tp_size)
         if not tp_agree(not reasons):
             raise ValueError(
-                "Ergo --monokernel: " + ("; ".join(reasons) or "refused on another rank")
+                "Ergo --monokernel: "
+                + ("; ".join(reasons) or "refused on another rank")
             )
         self.rank = tp.rank_in_group
         device = model.layers[0].post_attention_norm.weight.device
         self.model = model
         self.dtype = model.dtype
         self.peer = PeerBuffer(
-            peer_buffer_bytes(self.tp_size), tp.cpu_group, self.rank, self.tp_size, device
+            peer_buffer_bytes(self.tp_size),
+            tp.cpu_group,
+            self.rank,
+            self.tp_size,
+            device,
         )
         arm_peer_regions(self.peer)
         torch.accelerator.synchronize()
         torch.distributed.barrier(group=tp.cpu_group)
-        self.epoch = torch.zeros(guard.GUARD_WORDS + BLOCKS, dtype=torch.int32, device=device)
+        self.epoch = torch.zeros(
+            guard.GUARD_WORDS + BLOCKS, dtype=torch.int32, device=device
+        )
         ticks = guard.deadline_ticks(DEADLINE_S)
         lo = ticks & 0xFFFFFFFF
         self.epoch[guard.GUARD_DEADLINE] = lo - (1 << 32) if lo >= 1 << 31 else lo
@@ -213,7 +230,9 @@ class ErgoMono:
         }
         self.scratch = {
             s: torch.zeros(
-                scratch_bytes(scratch_layout(s, self.tp_size)), dtype=torch.uint8, device=device
+                scratch_bytes(scratch_layout(s, self.tp_size)),
+                dtype=torch.uint8,
+                device=device,
             )
             for s in self.widths
         }
@@ -238,7 +257,8 @@ class ErgoMono:
                 model.layers[i + 1].attention.rotary_emb is not None,
             )
             for i in self.tensors
-            if i + 1 in self.tensors and os.environ.get("VLLM_ERGO_MONO_FRONT", "1") == "1"
+            if i + 1 in self.tensors
+            and os.environ.get("VLLM_ERGO_MONO_FRONT", "1") == "1"
         }
         for key in self.keys.values():
             build_layer(key)
@@ -290,7 +310,9 @@ class ErgoMono:
                 core = _attend_cached(layer.attention.attn, *qkv)
             else:
                 core = layer.attention.attn(*qkv)
-            out = torch.empty(s, residual.shape[1], dtype=self.dtype, device=residual.device)
+            out = torch.empty(
+                s, residual.shape[1], dtype=self.dtype, device=residual.device
+            )
             res_out = torch.empty_like(residual)
             front, rope = self.front.get(i, (None, False))
             if front is not None:

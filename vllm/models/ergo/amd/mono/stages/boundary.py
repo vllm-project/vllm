@@ -23,8 +23,8 @@ from flydsl.expr import math as fmath
 from flydsl.expr.typing import T
 
 from vllm.models.ergo.amd.mono import layout as L
-from vllm.models.ergo.amd.mono.common.stamps import stamp
 from vllm.models.ergo.amd.mono.base import WAVES, row_sum
+from vllm.models.ergo.amd.mono.common.stamps import stamp
 from vllm.models.ergo.amd.mono.ops import (
     CM_DEV,
     bf16_pair,
@@ -98,20 +98,29 @@ def fp8x2(a, b, code):
 
 # ---------------------------------------------------------------- wo
 def o_loads(c, rg):
-    """wo rows 16 rg .. (K = CORE): this wave's weights."""
+    """Wo rows 16 rg .. (K = CORE): this wave's weights."""
     return gemv.loads(c["lane"], c["wave"], c["args"]["w_o"], rg * L.ROWS, c["core"])
 
 
 @traced
 def stage_o(c, rg, ops):
-    """wo rows 16 rg .. on the core rows (LDS for s <= 16, L2 global above)
+    """Wo rows 16 rg .. on the core rows (LDS for s <= 16, L2 global above)
     -> bf16 partials -> every rank's AR1, this rank's slot."""
-    s, tid, lane, wave, red, core = c["S"], c["tid"], c["lane"], c["wave"], c["red"], c["core"]
+    s, tid, lane, wave, red, core = (
+        c["S"],
+        c["tid"],
+        c["lane"],
+        c["wave"],
+        c["red"],
+        c["core"],
+    )
     if fx.const_expr(s <= L.TILE_M):
         xrow = core + gemv.LDS_PAD
         accs = [gemv.mfmas(lane, wave, c["xl"], xrow, core, s, ops)]
     else:
-        accs = gemv.mfmas_global_tiles(lane, wave, c["args"]["core"], core, 0, core, s, ops)
+        accs = gemv.mfmas_global_tiles(
+            lane, wave, c["args"]["core"], core, 0, core, s, ops
+        )
     for tm in range_constexpr(len(accs)):
         fx.ptr_store(accs[tm], red + (wave * 64 + lane) * 4)
         gpu.barrier()
@@ -153,7 +162,13 @@ def run_oproj(c, issued):
     """This CTA's wo tasks on the core rows (`o_issue`'s loads); fused on one
     LDS read and dual `red` buffer at s <= 16."""
     s, tid, bid, lane, wave, red, core_k = (
-        c["S"], c["tid"], c["bid"], c["lane"], c["wave"], c["red"], c["core"]
+        c["S"],
+        c["tid"],
+        c["bid"],
+        c["lane"],
+        c["wave"],
+        c["red"],
+        c["core"],
     )
     core, oops = issued
     if const_expr(s <= L.TILE_M):
@@ -163,7 +178,8 @@ def run_oproj(c, issued):
             e = fx.min(tid + 512 * i, words - 1)
             if tid + 512 * i < words:
                 fx.ptr_store(
-                    core[i], c["xl"] + (e // (core_k // 8) * xrow + e % (core_k // 8) * 8) // 2
+                    core[i],
+                    c["xl"] + (e // (core_k // 8) * xrow + e % (core_k // 8) * 8) // 2,
                 )
         gpu.barrier()
         per, n = gemv.chunks(core_k)
@@ -231,9 +247,9 @@ def _put_stats(c, region, j, t, mine, vals):
 @traced
 def load_stats(c, region, nv):
     """Every boundary task's `nv` partial sums of each token -> their totals
-    in LDS `stats` [token][STAT_SLOTS], a lane a task, summed over the wave in
+    in LDS `stats` `[token][STAT_SLOTS]`, a lane a task, summed over the wave in
     one fixed order (the same on every task)."""
-    s, tid, lane, wave = c["S"], c["tid"], c["lane"], c["wave"]
+    s, lane, wave = c["S"], c["lane"], c["wave"]
     for p in range_constexpr(token_passes(s)):
         t = wave + WAVES * p
         if t < s:
@@ -295,7 +311,12 @@ def stage_attn_boundary(c, j):
         tt = tid // 64 + WAVES * p
         t = fx.min(tt, s - 1)
         r1 = _rsq(c, _stat(c, t, 0))
-        r2 = _rsq(c, r1 * r1 * _stat(c, t, 1) + fx.Float32(2.0) * r1 * _stat(c, t, 2) + _stat(c, t, 3))
+        r2 = _rsq(
+            c,
+            r1 * r1 * _stat(c, t, 1)
+            + fx.Float32(2.0) * r1 * _stat(c, t, 2)
+            + _stat(c, t, 3),
+        )
         b0, b1, x0, x1 = br[p]
         z0 = bc0 * (b0 * r1 * pw0) + rc0 * x0
         z1 = bc1 * (b1 * r1 * pw1) + rc1 * x1
@@ -317,7 +338,10 @@ def stage_attn_boundary(c, j):
                 t * H + col,
             )
             bo.buffer_store(
-                _pair(y0, y1), rsrc(c["xbuf"]), (t * H + col) // 2, cache_modifier=CM_DEV
+                _pair(y0, y1),
+                rsrc(c["xbuf"]),
+                (t * H + col) // 2,
+                cache_modifier=CM_DEV,
             )
             if lane % 2 == 0:
                 bo.buffer_store(
@@ -385,9 +409,20 @@ def stage_ffn_boundary(c, j):
         tt = tid // 64 + WAVES * p
         t = fx.min(tt, s - 1)
         r3 = _rsq(c, _stat(c, t, 0))
-        r4 = _rsq(c, _stat(c, t, 1) + fx.Float32(2.0) * r3 * _stat(c, t, 2) + r3 * r3 * _stat(c, t, 3))
+        r4 = _rsq(
+            c,
+            _stat(c, t, 1)
+            + fx.Float32(2.0) * r3 * _stat(c, t, 2)
+            + r3 * r3 * _stat(c, t, 3),
+        )
         zz = (
-            r4 * r4 * (_stat(c, t, 4) + fx.Float32(2.0) * r3 * _stat(c, t, 5) + r3 * r3 * _stat(c, t, 6))
+            r4
+            * r4
+            * (
+                _stat(c, t, 4)
+                + fx.Float32(2.0) * r3 * _stat(c, t, 5)
+                + r3 * r3 * _stat(c, t, 6)
+            )
             + fx.Float32(2.0) * r4 * (_stat(c, t, 7) + r3 * _stat(c, t, 8))
             + _stat(c, t, 9)
         )

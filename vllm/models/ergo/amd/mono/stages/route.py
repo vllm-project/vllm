@@ -53,13 +53,20 @@ def stage_router(c, task, ops):
             if tid < ROWS * t_cnt:
                 r, ti = tid % ROWS, tid // ROWS
                 t = tm * L.TILE_M + ti
-                c["put"](c["rpart"], ((i * R_PARTS + q) * s + t) * ROWS + r, row_sum(red, r, ti))
+                c["put"](
+                    c["rpart"],
+                    ((i * R_PARTS + q) * s + t) * ROWS + r,
+                    row_sum(red, r, ti),
+                )
         if q == 0:  # noqa: SIM102
             if tid < ROWS * t_cnt:
                 r, ti = tid % ROWS, tid // ROWS
                 t = tm * L.TILE_M + ti
                 got = c["poll"](
-                    [(c["rpart"], ((i * R_PARTS + qq) * s + t) * ROWS + r, 1) for qq in range(1, R_PARTS)]
+                    [
+                        (c["rpart"], ((i * R_PARTS + qq) * s + t) * ROWS + r, 1)
+                        for qq in range(1, R_PARTS)
+                    ]
                 )
                 v = row_sum(red, r, ti)
                 for qq in range_constexpr(R_PARTS - 1):
@@ -112,7 +119,9 @@ def local_route(c):
             w = mine_w / total * fx.Float32(L.ROUTED_SCALE)
             if lane < TOPK:
                 fx.ptr_store(mine_e, rt["route"] + (t * 2 * TOPK + lane))
-                fx.ptr_store(w.bitcast(fx.Int32), rt["route"] + (t * 2 * TOPK + TOPK + lane))
+                fx.ptr_store(
+                    w.bitcast(fx.Int32), rt["route"] + (t * 2 * TOPK + TOPK + lane)
+                )
     gpu.barrier()
 
 
@@ -122,7 +131,13 @@ def load_union(c):
     order: `expert[slot]` (local id), `kof[slot][t]` (token t's pick index of
     that expert, -1 if none). Returns |U|."""
     s, tid, lane, wave, rt, local, sp = (
-        c["S"], c["tid"], c["lane"], c["wave"], c["rt"], c["local"], c["s_pad"]
+        c["S"],
+        c["tid"],
+        c["lane"],
+        c["wave"],
+        c["rt"],
+        c["local"],
+        c["s_pad"],
     )
     off = c["rank"] * local
     for i in range_constexpr((local * sp + THREADS - 1) // THREADS):
@@ -159,4 +174,3 @@ def load_union(c):
 def pick_weight(c, t, k):
     """Route (t, k)'s weight from the LDS route."""
     return fx.ptr_load(c["rt"]["route"] + (t * 2 * TOPK + TOPK + k)).bitcast(fx.Float32)
-

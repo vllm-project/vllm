@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """The target the kernels build for, read once at import: its name, wave size and
 the resident grid (one CTA a compute unit).
 
-``VLLM_ERGO_MONO_ARCH`` / ``VLLM_ERGO_MONO_BLOCKS`` override what the device reports
+`VLLM_ERGO_MONO_ARCH` / `VLLM_ERGO_MONO_BLOCKS` override what the device reports
 (a compile-only build on a host without the GPU); otherwise the arch comes from
 FlyDSL's compile target or the current device, and the grid from the device's
 compute unit count. gfx950 keeps its fixed grid of 256.
@@ -20,7 +21,9 @@ def _device():
         import torch
 
         if torch.cuda.is_available() and torch.version.hip:
-            return torch.cuda.get_device_properties(torch.cuda.current_device())
+            return torch.cuda.get_device_properties(
+                torch.accelerator.current_device_index()
+            )
     except Exception:  # no torch, no device: the overrides decide
         pass
     return None
@@ -41,7 +44,8 @@ WAVE = 32 if GFX1250 else 64
 
 
 def _no_retry() -> bool:
-    """The GPU driver runs with retry (XNACK) off: a page fault is fatal, never replayed."""
+    """The GPU driver runs with retry (XNACK) off: a page fault is fatal, never
+    replayed."""
     try:
         with open("/sys/module/amdgpu/parameters/noretry") as f:
             return f.read().strip() == "1"
@@ -49,10 +53,11 @@ def _no_retry() -> bool:
         return False
 
 
-# VLLM_ERGO_MONO_NO_XCNT=1 (opt-in): build gfx1250 code without XNACK replay safety, i.e.
-# no ``s_wait_xcnt`` before each register reuse, when the driver runs with retry off and
-# HSA_XNACK is not set. FlyDSL's LLVM reads LLVM_GFX1250_ANY_XNACK_CODEGEN when it builds
-# the gfx1250 subtarget; the setting is process-wide (every FlyDSL kernel of the process).
+# VLLM_ERGO_MONO_NO_XCNT=1 (opt-in): build gfx1250 code without XNACK replay
+# safety, i.e. no ``s_wait_xcnt`` before each register reuse, when the driver
+# runs with retry off and HSA_XNACK is not set. FlyDSL's LLVM reads
+# LLVM_GFX1250_ANY_XNACK_CODEGEN when it builds the gfx1250 subtarget; the
+# setting is process-wide (every FlyDSL kernel of the process).
 NO_XCNT = (
     GFX1250
     and os.environ.get("VLLM_ERGO_MONO_NO_XCNT", "0") == "1"

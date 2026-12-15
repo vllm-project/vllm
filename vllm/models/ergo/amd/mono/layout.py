@@ -30,7 +30,7 @@ SHAPES = (HIDDEN, HEADS, KV_HEADS, HEAD_DIM, EXPERTS, TOPK, INTER, SHARED_INTER)
 
 
 def core(tp: int = TP) -> int:
-    """wo's K a rank holds (TP4: 2048, TP8: 1024)."""
+    """Wo's K a rank holds (TP4: 2048, TP8: 1024)."""
     return HEADS // tp * HEAD_DIM
 
 
@@ -93,13 +93,13 @@ def need(ok: bool, what: str) -> None:
 
 
 def fp4_group_bytes(k):
-    """Bytes of one 16-row group of an fp4 weight with K = ``k``."""
+    """Bytes of one 16-row group of an fp4 weight with K = `k`."""
     return ROWS * k // 2
 
 
 def fp4_tile_dword(rg, k, st, lane):
-    """Dword of lane ``lane``'s 16 B of 16-row group ``rg`` at K step ``st``
-    (one expert's weight, K = ``k``)."""
+    """Dword of lane `lane`'s 16 B of 16-row group `rg` at K step `st`
+    (one expert's weight, K = `k`)."""
     return (rg * fp4_group_bytes(k) + st * 1024 + lane * 16) // 4
 
 
@@ -118,14 +118,14 @@ def w2_expert_bytes():
 
 
 def scale_dword(e, n_rows, k, rg, st, lane):
-    """Dword of expert ``e``'s scale word for lane ``lane`` at 16-row group
-    ``rg``, K step ``st`` (an expert has ``n_rows`` rows, K = ``k``)."""
+    """Dword of expert `e`'s scale word for lane `lane` at 16-row group
+    `rg`, K step `st` (an expert has `n_rows` rows, K = `k`)."""
     k1 = k // 256
     return ((e * (n_rows // 32) + rg // 2) * k1 + st // 2) * 64 + lane
 
 
 def scale_byte(rg, st):
-    """The byte of ``scale_dword``'s word that holds (``rg``, ``st``)."""
+    """The byte of `scale_dword`'s word that holds (`rg`, `st`)."""
     return (st % 2) * 2 + rg % 2
 
 

@@ -31,21 +31,21 @@ CHECK_POLLS = 64  # a pending wait checks its deadline and the failure flags thi
 
 
 def _first_load(load_all, first):
-    """``first`` when the first load is in flight already, else ``load_all()`` (plain
+    """`first` when the first load is in flight already, else `load_all()` (plain
     Python: the choice is made at trace time)."""
     return load_all() if first is None else first
 
 
 @flyc.jit
 def _spin(load_all, pending, guarded=True, first=None):
-    """Re-issue ``load_all`` until ``pending`` clears (``first``: the first load's
+    """Re-issue `load_all` until `pending` clears (`first`: the first load's
     words, issued already).
 
-    Under a guard (``guard.scope``) the wait also stops once its deadline passes
+    Under a guard (`guard.scope`) the wait also stops once its deadline passes
     or once this GPU or a peer failed: a timeout sets the error word and the
-    peers' flags, a failure seen elsewhere sets the ``peer`` word, and then the
-    launch stops (``guard.stop_launch``): it never runs on with words that did not
-    come. ``guarded=False``: a wait the guard need not bound"""
+    peers' flags, a failure seen elsewhere sets the `peer` word, and then the
+    launch stops (`guard.stop_launch`): it never runs on with words that did not
+    come. `guarded=False`: a wait the guard need not bound"""
     g = guard.current()
     if const_expr(g is None or not guarded):
         v = _first_load(load_all, first)
@@ -53,8 +53,10 @@ def _spin(load_all, pending, guarded=True, first=None):
             rocdl.s_sleep(1)
             v = load_all()
         return v
+    assert g is not None
     site = g.next_site()
-    # bound before the traced loops: a local whose method a loop calls becomes loop state
+    # bound before the traced loops: a local whose method a loop calls becomes
+    # loop state
     deadline_of, stopped, fail, note_peer = g.deadline, g.stopped, g.fail, g.note_peer
     v = _first_load(load_all, first)
     if const_expr(g.stop and g.fault_site != site):
@@ -73,13 +75,14 @@ def _spin(load_all, pending, guarded=True, first=None):
                 if fx.Int32((now - t0) >> guard.TICK_SHIFT) > scalar_deadline():
                     fail(site)
                 # a failed wait on this GPU has stopped the launch already
-                if const_expr(has_peers):
+                if const_expr(has_peers):  # noqa: SIM102
                     if stopped():
                         note_peer()
         return v
     stop = fx.Int32(0)  # 1: this wait timed out; 2: a failure elsewhere
     if const_expr(g.fault_site == site):
-        # VLLM_ERGO_MONO_FAULT_INJECT: once armed, this rank stalls here until the deadline
+        # VLLM_ERGO_MONO_FAULT_INJECT: once armed, this rank stalls here until the
+        # deadline
         armed = g.armed()
         t0 = guard.clock()
         deadline = deadline_of()
@@ -110,14 +113,15 @@ def _spin(load_all, pending, guarded=True, first=None):
 
 @flyc.jit
 def _spin_masked(load, pending, gap, first=None):
-    """``_spin`` whose re-polls load only what is still pending: ``load(v)`` re-loads
-    the specs of ``v`` not yet current (``load(None)``: every spec; ``first``: its
-    words, issued already). The wait a guard bounds as ``_spin``'s stopping branch
+    """`_spin` whose re-polls load only what is still pending: `load(v)` re-loads
+    the specs of `v` not yet current (`load(None)`: every spec; `first`: its
+    words, issued already). The wait a guard bounds as `_spin`'s stopping branch
     does; a fault-injection site or an unguarded wait re-polls every spec as
-    ``_spin`` does."""
+    `_spin` does."""
     g = guard.current()
     if const_expr(g is None or not g.stop or g.fault_site == g._sites + 1):
         return _spin(lambda: load(None), pending, first=first)
+    assert g is not None
     site = g.next_site()
     scalar_deadline, has_peers = g.scalar_deadline, g.has_peers
     stopped, fail, note_peer = g.stopped, g.fail, g.note_peer
@@ -133,7 +137,7 @@ def _spin_masked(load, pending, gap, first=None):
             t0 = (polls == CHECK_POLLS).select(now, t0)
             if fx.Int32((now - t0) >> guard.TICK_SHIFT) > scalar_deadline():
                 fail(site)
-            if const_expr(has_peers):
+            if const_expr(has_peers):  # noqa: SIM102
                 if stopped():
                     note_peer()
     return v
@@ -153,17 +157,18 @@ class Addr(msgspec.Struct, frozen=True):
 
 
 def sreg(base, offset, region):
-    """Scratch region ``region`` at byte ``offset`` of ``base``."""
+    """Scratch region `region` at byte `offset` of `base`."""
     return Addr(region, Space.SCRATCH, base + fx.Int64(offset))
 
 
 def preg(base, offset, region):
-    """Return the address of peer-symmetric region ``region`` at byte ``offset`` of buffer ``base``."""
+    """Return the address of peer-symmetric region `region` at byte `offset` of
+    buffer `base`."""
     return Addr(region, Space.PEER, base + fx.Int64(offset))
 
 
 def shift(a, delta):
-    """``a`` moved by ``delta`` bytes (a traced or Python integer), same region."""
+    """`a` moved by `delta` bytes (a traced or Python integer), same region."""
     return Addr(a.region, a.space, a.value + delta)
 
 
@@ -172,7 +177,8 @@ _SCOPE_CM = {Space.SCRATCH: CM_DEV, Space.PEER: CM_SYS}
 
 
 class Mailbox:
-    """Tagged-pair hand-off between CTAs or GPUs: each value is stored next to the launch tag."""
+    """Tagged-pair hand-off between CTAs or GPUs: each value is stored next to the
+    launch tag."""
 
     def __init__(self, tag):
         self.tag = tag
@@ -211,7 +217,8 @@ class Mailbox:
         )
 
     def poll(self, specs, batch=POLL_MAX):
-        """Poll the pairs in ``specs`` (one space) until every tag is current; return the value words."""
+        """Poll the pairs in `specs` (one space) until every tag is current; return
+        the value words."""
         if const_expr(len(specs) == 0):
             return []
         if const_expr(len(specs) > batch):
@@ -220,10 +227,10 @@ class Mailbox:
         return unpack(_spin(load_all, pending))
 
     def poll_masked(self, specs, gap=1, limit=POLL_MAX):
-        """``poll(specs)`` (one batch) whose re-polls skip the specs already current:
+        """`poll(specs)` (one batch) whose re-polls skip the specs already current:
         their loads read past the buffer (no traffic), so a wait on many producers
         re-reads only the late ones' words instead of every word every round (a wide
-        wait's re-polls at full width flood the fabric). ``limit``: the specs a batch
+        wait's re-polls at full width flood the fabric). `limit`: the specs a batch
         may hold (its live registers)."""
         assert 0 < len(specs) <= limit, len(specs)
         spaces = {a.space for a, _, _ in specs}
@@ -272,14 +279,14 @@ class Mailbox:
         return unpack(_spin_masked(load, pending, gap))
 
     def poll_issue(self, specs):
-        """Issue the first loads of ``poll(specs)`` (at most ``POLL_MAX``) now, ahead of
+        """Issue the first loads of `poll(specs)` (at most `POLL_MAX`) now, ahead of
         loads that would otherwise hold their results back (loads return in issue
-        order); ``poll_wait`` checks them."""
+        order); `poll_wait` checks them."""
         assert 0 < len(specs) <= POLL_MAX, len(specs)
         return self._batch(specs)[0]()
 
     def poll_wait(self, specs, first):
-        """``poll(specs)`` from the words ``poll_issue(specs)`` returned."""
+        """`poll(specs)` from the words `poll_issue(specs)` returned."""
         load_all, pending, unpack = self._batch(specs)
         return unpack(_spin(load_all, pending, first=first))
 
@@ -325,7 +332,8 @@ class Mailbox:
 
 @flyc.jit
 def publish(put, a, i, v, who):
-    """Drain this CTA's plain stores, then store mailbox pair (``a``, i) := v from thread ``who``."""
+    """Drain this CTA's plain stores, then store mailbox pair (`a`, i) := v from
+    thread `who`."""
     wait_vmem()
     gpu.barrier()
     if who:
@@ -349,14 +357,14 @@ def sent_word(w):
 
 
 def put_sent(a, i, word):
-    """Word ``i`` of sentinel region ``a`` := ``word`` (from ``sent_word``)."""
+    """Word `i` of sentinel region `a` := `word` (from `sent_word`)."""
     bo.buffer_store(fx.Int32(word), rsrc(a.value), i, cache_modifier=_SCOPE_CM[a.space])
 
 
 def poll_sent(a, idxs, lives=None, rearm=True):
-    """Words ``idxs`` of this rank's sentinel region ``a`` once none is SENT,
-    re-armed unless ``rearm`` is off (the caller's ``rearm_sent`` then). A dead
-    index (``lives``) is neither waited for nor re-armed. A read consumes the
+    """Words `idxs` of this rank's sentinel region `a` once none is SENT,
+    re-armed unless `rearm` is off (the caller's `rearm_sent` then). A dead
+    index (`lives`) is neither waited for nor re-armed. A read consumes the
     word: one thread a word."""
     cm = _SCOPE_CM[a.space]
     base = a.value
@@ -383,7 +391,7 @@ def poll_sent(a, idxs, lives=None, rearm=True):
         for e in range_constexpr(len(idxs)):
             b = v[e] == fx.Int32(SENT)
             if const_expr(lives is not None):
-                b = b & lives[e]
+                b = b & lives[e]  # ty: ignore[not-subscriptable]
             bad = b if bad is None else bad | b
         return bad
 
@@ -394,7 +402,7 @@ def poll_sent(a, idxs, lives=None, rearm=True):
 
 
 def rearm_sent(a, idxs, lives=None):
-    """Words ``idxs`` of this rank's sentinel region ``a`` := SENT (a dead index
+    """Words `idxs` of this rank's sentinel region `a` := SENT (a dead index
     skipped), after this thread read them."""
     cm = _SCOPE_CM[a.space]
     for e in range_constexpr(len(idxs)):
@@ -403,7 +411,7 @@ def rearm_sent(a, idxs, lives=None):
                 fx.Int32(SENT), rsrc(a.value), fx.Int32(idxs[e]), cache_modifier=cm
             )
         else:
-            _rearm(a.value, idxs[e], lives[e], cm)
+            _rearm(a.value, idxs[e], lives[e], cm)  # ty: ignore[not-subscriptable]
 
 
 @flyc.jit
@@ -413,22 +421,23 @@ def _rearm(base, i, live, cm):
 
 
 def sent_ix(src, col, t, s, width):
-    """The word of (source rank, bf16 pair at ``col``, token t) in a [rank][token]
-    [width] sentinel all-reduce region, blocked [src][16 columns][token][8 pairs]
-    so ``sent_item``'s consecutive items read consecutive words."""
+    """The word of (source rank, bf16 pair at `col`, token t) in a
+    `[rank][token][width]` sentinel all-reduce region, blocked
+    `[src][16 columns][token][8 pairs]` so `sent_item`'s consecutive items read
+    consecutive words."""
     return ((src * (width // 16) + col // 16) * s + t) * 8 + (col % 16) // 2
 
 
 def sent_item(idx, s):
-    """Reduce item ``idx``'s (token, column pair) within a 128-column task."""
+    """Reduce item `idx`'s (token, column pair) within a 128-column task."""
     g = idx // (8 * s)
     r = idx % (8 * s)
     return r // 8, g * 8 + r % 8
 
 
 def sent_sum(own, col, t, s, width, tp, rearm=True):
-    """The ``tp`` ranks' words of (col pair, t) in sentinel region ``own``,
-    summed in fp32 in rank order (as ``ops.sum_partials``)."""
+    """The `tp` ranks' words of (col pair, t) in sentinel region `own`,
+    summed in fp32 in rank order (as `ops.sum_partials`)."""
     ws = poll_sent(
         own, [sent_ix(src, col, t, s, width) for src in range(tp)], rearm=rearm
     )

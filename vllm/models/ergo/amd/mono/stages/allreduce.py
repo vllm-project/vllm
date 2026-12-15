@@ -15,7 +15,7 @@ from flydsl.expr import range_constexpr
 
 from vllm.models.ergo.amd.mono import layout as L
 from vllm.models.ergo.amd.mono.common.sync import Addr, poll_sent, put_sent, sent_word
-from vllm.models.ergo.amd.mono.ops import bf16_pair, bf2_f32, traced
+from vllm.models.ergo.amd.mono.ops import bf2_f32, bf16_pair, traced
 
 H = L.HIDDEN
 

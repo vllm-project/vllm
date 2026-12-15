@@ -93,10 +93,7 @@ def _mfmas(lane, wave, x, k0, s, ops):
     per, n = gemv.chunks(PART_K)
     g = lane // ROWS
     r_x = rsrc(x)
-    accs = [
-        [fx.Vector.filled(4, 0.0, fx.Float32) for _ in ops]
-        for _ in range(nt)
-    ]
+    accs = [[fx.Vector.filled(4, 0.0, fx.Float32) for _ in ops] for _ in range(nt)]
     for i in range_constexpr(per):
         kk = fx.min(wave + WAVES * i, n - 1) * gemv.KCH + g * 8
         for q in range_constexpr(4):
@@ -123,7 +120,7 @@ def _mfmas(lane, wave, x, k0, s, ops):
 @traced
 def stage_gemv(c, task, ops):
     """GEMV task (g, q) on `out`'s K part q (device scope): fp32 partials of
-    its 32 rows -> FPART [token][row][part]; the head tasks add the parts."""
+    its 32 rows -> FPART `[token][row][part]`; the head tasks add the parts."""
     s, tid, lane, wave, red = c["S"], c["tid"], c["lane"], c["wave"], c["red"]
     qr = qkv_rows(c["tp"])
     g, q = _task(task)
@@ -179,7 +176,9 @@ def stage_head(c, h):
             for i in range_constexpr(1, PARTS):
                 x0, x1 = x0 + parts[i], x1 + parts[PARTS + i]
             x0, x1 = bf16_round(x0), bf16_round(x1)
-            r = hw_rsq(wave_sum(x0 * x0 + x1 * x1) * fx.Float32(1.0 / D) + fx.Float32(c["eps"]))
+            r = hw_rsq(
+                wave_sum(x0 * x0 + x1 * x1) * fx.Float32(1.0 / D) + fx.Float32(c["eps"])
+            )
             n0, n1 = bf16_round(x0 * r * w0), bf16_round(x1 * r * w1)
             pos = ld(a["positions"], 2 * t, fx.Int32)
             cs = ld(a["cos_sin"], pos * D + lane, fx.Float32)
@@ -196,12 +195,14 @@ def stage_head(c, h):
             if ~(is_q | is_k):
                 st(a["v_out"], ((t * kvh + kv_h) * D + 2 * lane) // 2, pair)
             if ~is_q:
-                _kv_insert(c, a, t, is_k, kv_h, lane, pair, bf16_round(y0), bf16_round(y1))
+                _kv_insert(
+                    c, a, t, is_k, kv_h, lane, pair, bf16_round(y0), bf16_round(y1)
+                )
 
 
 @traced
 def _kv_insert(c, a, t, is_k, kv_h, lane, pair, y0, y1):
-    """k or v of token t into the next layer's paged cache (`kv`: 0 none, 1
+    """K or v of token t into the next layer's paged cache (`kv`: 0 none, 1
     bf16, 2 fp8 per-tensor scale), as `reshape_and_cache_flash`: `[blocks,
     kvh, block_size, 2 D]`; padding slots are negative."""
     kv = fx.Int32(a["kv"])

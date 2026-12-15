@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """The launch epoch: every CTA marks it, and CTA 0 moves it on once all have.
 
-The epoch buffer starts with the guard block (``guard.py``): the epoch, the
+The epoch buffer starts with the guard block (`guard.py`): the epoch, the
 wait deadline and the error words, then a mark per CTA."""
 
 import flydsl.compiler as flyc
@@ -23,18 +23,18 @@ from vllm.models.ergo.amd.mono.common.sync import _spin
 
 
 def kernel_symbol(stem, **params):
-    """Kernel symbol that profilers demangle to ``aiter::<stem>_<params>``."""
+    """Kernel symbol that profilers demangle to `aiter::<stem>_<params>`."""
     name = f"{stem}_{kernel_signature(**params)}"
     return f"_ZN5aiter{len(name)}{name}E"
 
 
 def gstore(addr, value, words=4):
-    """Store ``words`` i32 (an Int32 or a Vector) at a 64-bit global address."""
+    """Store `words` i32 (an Int32 or a Vector) at a 64-bit global address."""
     fx.generic_store(global_ptr(addr, words), value)
 
 
 def spin_until(load, pending):
-    """Poll ``load()``, sleeping between, until ``pending`` clears; return the value."""
+    """Poll `load()`, sleeping between, until `pending` clears; return the value."""
     return _spin(load, pending)
 
 
@@ -43,7 +43,7 @@ EPOCH_MARKS = GUARD_WORDS  # word offset of the per-CTA marks, past the guard bl
 
 @flyc.jit
 def epoch_begin(c, epoch, ep):
-    """Mark that this CTA read epoch ``ep``."""
+    """Mark that this CTA read epoch `ep`."""
     if c["tid"] == 0:
         bo.buffer_store(
             ep + 1, rsrc(epoch), EPOCH_MARKS + c["bid"], cache_modifier=CM_DEV
@@ -52,7 +52,7 @@ def epoch_begin(c, epoch, ep):
 
 @flyc.jit
 def epoch_end(c, epoch, ep, reset=None):
-    """CTA 0: once every CTA marked the epoch, run ``reset()`` and move the epoch on."""
+    """CTA 0: once every CTA marked the epoch, run `reset()` and move the epoch on."""
     if c["bid"] == 0:
         tid = c["tid"]
         if tid < BLOCKS:
@@ -73,5 +73,5 @@ def epoch_end(c, epoch, ep, reset=None):
         gpu.barrier()
         if tid == 0:
             if const_expr(reset is not None):
-                reset()
+                reset()  # ty: ignore[not-callable]
             gstore(epoch, ep + 1, words=1)

@@ -12,7 +12,14 @@ from flydsl.expr.typing import T
 
 from vllm.models.ergo.amd.mono import layout as L
 from vllm.models.ergo.amd.mono.base import WAVES, row_sum
-from vllm.models.ergo.amd.mono.ops import CM_DEV, bf16_pair, bf16_round, mfma_bf16, rsrc, traced
+from vllm.models.ergo.amd.mono.ops import (
+    CM_DEV,
+    bf16_pair,
+    bf16_round,
+    mfma_bf16,
+    rsrc,
+    traced,
+)
 from vllm.models.ergo.amd.mono.stages import allreduce as AR
 from vllm.models.ergo.amd.mono.stages import gemv
 
@@ -45,10 +52,19 @@ def stage_up(c, cta_idx, ops):
     TP8 (64 groups on 128 CTAs): K split 2 via SPART.
     TP4 (128 groups on 128 CTAs): each CTA computes both K halves sequentially
     with half 1 prefetched before half 0's MFMAs and no SPART hand-off."""
-    s, tid, lane, wave, red, si = c["S"], c["tid"], c["lane"], c["wave"], c["red"], c["si"]
+    s, tid, lane, wave, red, si = (
+        c["S"],
+        c["tid"],
+        c["lane"],
+        c["wave"],
+        c["red"],
+        c["si"],
+    )
     if fx.const_expr(up_groups(c["tp"]) == UP_CTAS):
         rg = cta_idx
-        ops1 = gemv.loads(lane, wave, c["args"]["w_su"], rg * ROWS, UP_K, ldk=H, k0=UP_K)
+        ops1 = gemv.loads(
+            lane, wave, c["args"]["w_su"], rg * ROWS, UP_K, ldk=H, k0=UP_K
+        )
         accs0 = gemv.mfmas_global_tiles(lane, wave, c["xbuf"], H, 0, UP_K, s, ops)
         accs1 = gemv.mfmas_global_tiles(lane, wave, c["xbuf"], H, UP_K, UP_K, s, ops1)
         for tm in range_constexpr(len(accs0)):
@@ -92,11 +108,16 @@ def stage_up(c, cta_idx, ops):
                 rp, ti = tid % (ROWS // 2), tid // (ROWS // 2)
                 t = tm * L.TILE_M + ti
                 got = c["poll"](
-                    [(c["spart"], (rg * s + t) * ROWS + 2 * rp + d, 1) for d in range(2)]
+                    [
+                        (c["spart"], (rg * s + t) * ROWS + 2 * rp + d, 1)
+                        for d in range(2)
+                    ]
                 )
                 vs = []
                 for d in range_constexpr(2):
-                    v = bf16_round(row_sum(red, 2 * rp + d, ti) + got[d][0].bitcast(fx.Float32))
+                    v = bf16_round(
+                        row_sum(red, 2 * rp + d, ti) + got[d][0].bitcast(fx.Float32)
+                    )
                     v = fx.max(v, fx.Float32(0.0))
                     vs.append(v * v)
                 bo.buffer_store(
@@ -126,7 +147,14 @@ def wait_hs(c):
 def stage_down_pair(c, rg0, rg1, dops):
     """Both shared-down row groups (rg0, rg1) on ONE read of HS -> bf16
     partials -> every rank's AR2 (dual red buffer at s <= 16)."""
-    s, tid, lane, wave, red, si = c["S"], c["tid"], c["lane"], c["wave"], c["red"], c["si"]
+    s, tid, lane, wave, red, si = (
+        c["S"],
+        c["tid"],
+        c["lane"],
+        c["wave"],
+        c["red"],
+        c["si"],
+    )
     nt = L.ntiles(s)
     per, n = gemv.chunks(si)
     g = lane // ROWS
@@ -141,7 +169,11 @@ def stage_down_pair(c, rg0, rg1, dops):
                 t = fx.min(tm * L.TILE_M + lane % ROWS, s - 1)
                 xb = fx.Vector(
                     bo.buffer_load(
-                        r_x, (t * si + kk + 32 * q) // 2, vec_width=4, dtype=T.i32, cache_modifier=CM_DEV
+                        r_x,
+                        (t * si + kk + 32 * q) // 2,
+                        vec_width=4,
+                        dtype=T.i32,
+                        cache_modifier=CM_DEV,
                     )
                 )
                 if const_expr(gemv.const_live(per, n)):
@@ -185,7 +217,14 @@ def stage_down_pair(c, rg0, rg1, dops):
 @traced
 def stage_down(c, rgd, ops):
     """Down rows 16 rgd .. on HS -> bf16 partials -> every rank's AR2."""
-    s, tid, lane, wave, red, si = c["S"], c["tid"], c["lane"], c["wave"], c["red"], c["si"]
+    s, tid, lane, wave, red, si = (
+        c["S"],
+        c["tid"],
+        c["lane"],
+        c["wave"],
+        c["red"],
+        c["si"],
+    )
     accs = gemv.mfmas_global_tiles(lane, wave, c["hs"], si, 0, si, s, ops)
     for tm in range_constexpr(len(accs)):
         fx.ptr_store(accs[tm], red + (wave * 64 + lane) * 4)

@@ -23,7 +23,7 @@ import flydsl.compiler as flyc
 import flydsl.expr as fx
 import msgspec
 import torch
-from flydsl.expr import const_expr, range_constexpr
+from flydsl.expr import const_expr
 from flydsl.expr.typing import Int32, Int64
 
 from vllm.models.ergo.amd.mono import layout as L
@@ -248,7 +248,9 @@ def build_layer(key: LayerBuild):
 
     @fx.struct
     class OLds:
-        xl: fx.Array[fx.Int32, s * (core_k + gemv.LDS_PAD) // 2 if s <= L.TILE_M else 1, 16]
+        xl: fx.Array[
+            fx.Int32, s * (core_k + gemv.LDS_PAD) // 2 if s <= L.TILE_M else 1, 16
+        ]
 
     @fx.struct
     class XqLds:
@@ -278,7 +280,9 @@ def build_layer(key: LayerBuild):
         stats: fx.Array[fx.Float32, sp * B.STAT_SLOTS, 16]
 
     keyed = key_tuple(key, SOURCES)
-    name = f"ergo_mono_layer_tp{tp}_s{s}" + ("" if key.upto == "all" else f"_{key.upto}")
+    name = f"ergo_mono_layer_tp{tp}_s{s}" + (
+        "" if key.upto == "all" else f"_{key.upto}"
+    )
 
     @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])
     def klayer(
@@ -629,6 +633,4 @@ def run_layer(
     }
     missing = set(ABI) - set(vals)
     L.need(not missing, f"missing launch arguments {sorted(missing)}")
-    run_compiled(
-        build_layer(key), *[vals[n] for n in ABI], torch.cuda.current_stream()
-    )
+    run_compiled(build_layer(key), *[vals[n] for n in ABI], torch.cuda.current_stream())

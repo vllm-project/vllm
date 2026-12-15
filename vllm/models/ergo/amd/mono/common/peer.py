@@ -1,6 +1,10 @@
-"""Symmetric peer memory for in-kernel TP collectives, through this process's HIP runtime.
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-``create_shared_buffer`` supports only CUDA. Construction is collective, and all
+"""Symmetric peer memory for in-kernel TP collectives, through this process's HIP
+runtime.
+
+`create_shared_buffer` supports only CUDA. Construction is collective, and all
 ranks refuse together.
 
 Adapted from ROCm/ATOM (https://github.com/ROCm/ATOM) at 97359d6 (MIT License,
@@ -84,7 +88,7 @@ def _alloc_uncached(nbytes: int) -> int:
         "hipExtMallocWithFlags",
     )
     _check(hip_runtime().hipMemset(ptr, 0, size), "hipMemset")
-    return int(ptr.value)
+    return int(ptr.value)  # ty: ignore[invalid-argument-type]
 
 
 def _handle(ptr: int) -> bytes:
@@ -106,7 +110,7 @@ def _open(handle: bytes) -> int:
         ),
         "hipIpcOpenMemHandle",
     )
-    return int(out.value)
+    return int(out.value)  # ty: ignore[invalid-argument-type]
 
 
 class _DeviceBytes:
@@ -120,8 +124,8 @@ class _DeviceBytes:
 
 
 class PeerBuffer:
-    """One uncached buffer a rank and every peer's address (``addresses``, int64
-    on the device). ``group`` is a CPU (gloo) group of the ``npes`` ranks."""
+    """One uncached buffer a rank and every peer's address (`addresses`, int64
+    on the device). `group` is a CPU (gloo) group of the `npes` ranks."""
 
     def __init__(self, nbytes: int, group, rank: int, npes: int, device: torch.device):
         self.rank = rank
@@ -154,12 +158,13 @@ class PeerBuffer:
             if not ok.item():
                 self.close()
                 raise PeerMemoryError(
-                    f"peer memory handshake failed on {'this' if failure else 'another'} rank"
+                    "peer memory handshake failed on "
+                    f"{'this' if failure else 'another'} rank"
                 ) from failure
         self.addresses = torch.tensor(addresses, dtype=torch.int64, device=device)
 
     def close(self) -> None:
-        """Drop the buffer, keeping its memory and peer mappings in ``_RETIRED``
+        """Drop the buffer, keeping its memory and peer mappings in `_RETIRED`
         (idempotent)."""
         if self.local:
             _RETIRED.append((self.local, self._opened))

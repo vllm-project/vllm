@@ -11,16 +11,16 @@
 # Copyright (c) 2025 FlyDSL Project Contributors
 # (``global_load`` and ``ld_i32`` from ATOM at 454d0e3023, by way of
 # sgl-project/sglang#43984)
-"""Device primitives of the mono kernels: wave ops, hardware math, packing and buffer access."""
+"""Device primitives of the mono kernels: wave ops, hardware math, packing and
+buffer access."""
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from aiter.ops.flydsl.kernels import buffer_ops as bo
 from aiter.ops.flydsl.kernels.dpp_utils import update_dpp_i32
 from flydsl._mlir.dialects import llvm
-from flydsl.expr import const_expr, gpu
+from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr import math as fmath
-from flydsl.expr import range_constexpr, rocdl
 from flydsl.expr.typing import T, as_ir_value
 
 from vllm.models.ergo.amd.mono.common.arch import GFX1250, WAVE
@@ -32,7 +32,8 @@ if GFX1250:
     CM_SYS = 3 << 3
     CM_NT = 1
 else:
-    # gfx95x cache policy bits: SC1 = device scope, SC0 | SC1 = system scope (peers over XGMI)
+    # gfx95x cache policy bits: SC1 = device scope, SC0 | SC1 = system scope
+    # (peers over XGMI)
     CM_DEV = 16
     CM_SYS = 17
     # NT = 2: nontemporal, for weights a layer reads once
@@ -40,7 +41,7 @@ else:
 
 
 def wait_vmem():
-    """Wait for this wave's vector memory loads and stores (gfx950 ``vmcnt(0)``;
+    """Wait for this wave's vector memory loads and stores (gfx950 `vmcnt(0)`;
     gfx1250 counts loads and stores apart)."""
     if GFX1250:
         rocdl.s_wait_loadcnt(0)
@@ -50,7 +51,7 @@ def wait_vmem():
 
 
 def wait_stores():
-    """Wait for this wave's vector memory stores (gfx950: all of ``vmcnt``)."""
+    """Wait for this wave's vector memory stores (gfx950: all of `vmcnt`)."""
     if GFX1250:
         rocdl.s_wait_storecnt(0)
     else:
@@ -76,12 +77,13 @@ def permlane_swap(off, x, y):
 
 
 def lane_gather(v, src_lane):
-    """Lane ``src_lane``'s value of v, a source lane a lane (ds_bpermute)."""
+    """Lane `src_lane`'s value of v, a source lane a lane (ds_bpermute)."""
     return fx.Int32(rocdl.ds_bpermute(T.i32, fx.Int32(src_lane) * 4, fx.Int32(v)))
 
 
 def fresh(v):
-    """Pass ``v`` through an opaque move, so LLVM does not hoist lane math into long-lived registers."""
+    """Pass `v` through an opaque move, so LLVM does not hoist lane math into
+    long-lived registers."""
     return fx.Int32(
         llvm.inline_asm(
             T.i32,
@@ -94,7 +96,8 @@ def fresh(v):
 
 
 def sfresh64(v):
-    """Pass a wave-uniform i64 through an opaque scalar move: LLVM cannot merge it with another use or hoist it."""
+    """Pass a wave-uniform i64 through an opaque scalar move: LLVM cannot merge it
+    with another use or hoist it."""
     return fx.Int64(
         llvm.inline_asm(
             T.i64,
@@ -114,10 +117,12 @@ def uniform64(v):
 
 
 def sload64(addr):
-    """The wave-uniform i64 at device address ``addr``, which no thread writes during the launch (scalar load).
+    """The wave-uniform i64 at device address `addr`, which no thread writes
+    during the launch (scalar load).
 
-    ``addr`` goes through readfirstlane: inside a divergent branch FlyDSL's bundled LLVM otherwise takes it
-    as divergent and emits a vector load and a waterfall loop around the use.
+    `addr` goes through readfirstlane: inside a divergent branch FlyDSL's bundled
+    LLVM otherwise takes it as divergent and emits a vector load and a waterfall
+    loop around the use.
     """
     from flydsl._mlir import ir
 
@@ -128,10 +133,12 @@ def sload64(addr):
 class KernArgs:
     """Kernel arguments re-read from the kernarg segment where a stage needs them.
 
-    ``params``: (name, bytes) in signature order (natural alignment, as the kernarg ABI lays them out).
-    ``ka(*names)`` loads those arguments (scalar loads) at the call site and returns them by name. Every call
-    goes through its own opaque copy of the segment pointer, so the loads are neither merged across calls nor
-    hoisted to the kernel entry: an argument stays in SGPRs only while the stage that loaded it runs.
+    `params`: (name, bytes) in signature order (natural alignment, as the kernarg
+    ABI lays them out). `ka(*names)` loads those arguments (scalar loads) at the
+    call site and returns them by name. Every call goes through its own opaque
+    copy of the segment pointer, so the loads are neither merged across calls nor
+    hoisted to the kernel entry: an argument stays in SGPRs only while the stage
+    that loaded it runs.
     """
 
     def __init__(self, params):
@@ -176,13 +183,14 @@ def hw_exp2(x):
 
 
 def div_rn(x, d, r):
-    """Return ``x / d`` rounded to nearest, bit-identical to IEEE division, given ``r = 1.0 / d``."""
+    """Return `x / d` rounded to nearest, bit-identical to IEEE division, given
+    `r = 1.0 / d`."""
     q = x * r
     return fmath.fma(fmath.fma(-q, d, x), r, q)
 
 
 def xshfl(v, off):
-    """Return the value of lane ``lane ^ off`` (power-of-two offsets only)."""
+    """Return the value of lane `lane ^ off` (power-of-two offsets only)."""
     assert off in (1, 2, 4, 8, 16, 32) and off < WAVE, off
     if off >= 16:
         return v.shuffle_xor(off, WAVE)
@@ -218,7 +226,8 @@ def _add(a, b):
 
 
 def butterfly(v, offsets, op=_add):
-    """Butterfly reduction over the xor offsets in the given order (the order sets the result bits)."""
+    """Butterfly reduction over the xor offsets in the given order (the order sets
+    the result bits)."""
     for off in offsets:
         v = xred(v, off, op)
     return v
@@ -250,8 +259,8 @@ def wave_sum(v):
 
 
 def _xpartner(v, off, lane):
-    """Lane ``lane ^ off``'s v: DPP within a row, v_permlane*_swap across rows
-    (``xshfl`` takes ``shuffle_xor`` there)."""
+    """Lane `lane ^ off`'s v: DPP within a row, v_permlane*_swap across rows
+    (`xshfl` takes `shuffle_xor` there)."""
     if off < 16:
         return xshfl(v, off)
     a, b = permlane_swap(off, v, v)
@@ -270,7 +279,7 @@ def wave_incl_scan(v, lane):
 
 @flyc.jit
 def block_excl_scan(v, lane, wave, buf):
-    """(exclusive prefix of v over the CTA in thread order, CTA total); ``buf``
+    """(exclusive prefix of v over the CTA in thread order, CTA total); `buf`
     needs WAVES words."""
     incl = wave_incl_scan(v, lane)
     gpu.barrier()
@@ -287,14 +296,14 @@ def block_excl_scan(v, lane, wave, buf):
 
 
 def global_load(addr, words=1, nt=False):
-    """``words`` i32 (1, 2 or 4) at the 64-bit global address ``addr``: a pool past
-    4 GiB is reached only this way (a buffer load's offset is 32 bits). ``nt``:
+    """`words` i32 (1, 2 or 4) at the 64-bit global address `addr`: a pool past
+    4 GiB is reached only this way (a buffer load's offset is 32 bits). `nt`:
     nontemporal."""
     return fx.generic_load(global_ptr(addr, words), count=words, nontemporal=nt)
 
 
 def ld_i32(ptr, i, cm=0):
-    """Word ``i`` of a buffer, an Int32 load (cache policy ``cm``)."""
+    """Word `i` of a buffer, an Int32 load (cache policy `cm`)."""
     return fx.Int32(
         bo.buffer_load(rsrc(ptr), i, vec_width=1, dtype=T.i32, cache_modifier=cm)
     )
@@ -304,16 +313,16 @@ LOAD_BATCH = 4  # rounds of a strided loop whose loads go out together
 
 
 def first_rounds(tid, n, load, batch=LOAD_BATCH):
-    """``batched_rounds``' first batch of loads, issued ahead of a wait they do not
-    depend on (pass them as its ``first``)."""
+    """`batched_rounds`' first batch of loads, issued ahead of a wait they do not
+    depend on (pass them as its `first`)."""
     rounds = -(-n // THREADS)
     return [load(fx.min(tid + THREADS * i, n - 1)) for i in range(min(batch, rounds))]
 
 
 @flyc.jit
 def batched_rounds(tid, n, load, use, batch=LOAD_BATCH, first=None):
-    """Strided CTA loop over v < n: ``batch`` rounds of ``load(v)`` issued before each
-    ``use``. ``first``: the first batch's loads, already issued (``first_rounds``)."""
+    """Strided CTA loop over v < n: `batch` rounds of `load(v)` issued before each
+    `use`. `first`: the first batch's loads, already issued (`first_rounds`)."""
     rounds = -(-n // THREADS)
     assert first is None or len(first) == min(batch, rounds), (len(first), n)
     for b0 in range_constexpr(0, rounds, batch):
@@ -322,7 +331,7 @@ def batched_rounds(tid, n, load, use, batch=LOAD_BATCH, first=None):
             got = first
         else:
             got = [load(fx.min(tid + THREADS * i, n - 1)) for i in idx]
-        for i, g in zip(idx, got):
+        for i, g in zip(idx, got):  # ty: ignore[invalid-argument-type]
             v = tid + THREADS * i
             if v < n:
                 use(v, g)
@@ -333,7 +342,7 @@ def mfma_bf16(a, b, c):
 
 
 def wmma_bf16(a, b, c):
-    """gfx1250 ``v_wmma_f32_16x16x32_bf16``: a, b = 16 bf16 a lane (lane % 16 = M or N,
+    """gfx1250 `v_wmma_f32_16x16x32_bf16`: a, b = 16 bf16 a lane (lane % 16 = M or N,
     lanes 16-31 the other half of K), c = 8 fp32 a lane (element r of lane l is
     M = r + 8 (l / 16), N = l % 16). The K a (lane half, element) holds is the caller's
     choice as long as a and b agree: the sum runs over all 32."""
@@ -354,8 +363,8 @@ def row_sum(red, r, t, waves=None):
 
 def wmma_row_sum(red, r, t, waves=None):
     """Row r, token t of the waves' WMMA accumulators in LDS, summed in wave order:
-    wave w's tile at ``red + w * WAVE * 8``, lane l's 8 floats contiguous
-    (``fx.ptr_store(acc, red + (w * WAVE + l) * 8)``)."""
+    wave w's tile at `red + w * WAVE * 8`, lane l's 8 floats contiguous
+    (`fx.ptr_store(acc, red + (w * WAVE + l) * 8)`)."""
     tot = fx.Float32(0.0)
     for w in waves if waves is not None else range(WAVES):
         tot = tot + fx.ptr_load(red + ((w * WAVE + 16 * (r // 8) + t) * 8 + r % 8))
@@ -363,7 +372,7 @@ def wmma_row_sum(red, r, t, waves=None):
 
 
 def ballot(pred):
-    """The wave's lanes where ``pred`` holds, a bit a lane (wave32: the low 32 bits)."""
+    """The wave's lanes where `pred` holds, a bit a lane (wave32: the low 32 bits)."""
     if GFX1250:
         return fx.Int64(fx.Uint32(rocdl.ballot(T.i32, pred)))
     return fx.Int64(rocdl.ballot(T.i64, pred))
@@ -374,12 +383,12 @@ def popcount(x):
 
 
 def lanes_below(bal, lane):
-    """How many of the lanes in ballot ``bal`` are below ``lane``."""
+    """How many of the lanes in ballot `bal` are below `lane`."""
     return popcount(bal & ((fx.Int64(1) << fx.Int64(lane)) - 1))
 
 
 def load_ptr64(table, i):
-    """Load entry ``i`` of an i64 table, wave-uniform."""
+    """Load entry `i` of an i64 table, wave-uniform."""
     pw = fx.Vector(bo.buffer_load(rsrc(table), i * 2, vec_width=2, dtype=T.i32))
     return (fx.Int64(uniform(pw[1])) << 32) | fx.Int64(fx.Uint32(uniform(pw[0])))
 
@@ -420,18 +429,18 @@ def fp8_pack4(a, b, c, d):
 
 # ---------------------------------------------------------------- TP ranks
 def peer_bases(peers, tp):
-    """Load every rank's peer buffer base from the ``peers`` table once.
+    """Load every rank's peer buffer base from the `peers` table once.
 
     gfx1250: scalar loads. LLVM rematerializes the bases at each push rather than keep
-    them live; a scalar reload waits on ``kmcnt`` only, where a vector reload's
-    ``s_wait_loadcnt 0`` would also drain every weight load in flight."""
+    them live; a scalar reload waits on `kmcnt` only, where a vector reload's
+    `s_wait_loadcnt 0` would also drain every weight load in flight."""
     if GFX1250:
         return [sload64(fx.Int64(peers) + fx.Int64(8 * p)) for p in range(tp)]
     return [load_ptr64(peers, p) for p in range(tp)]
 
 
 def sum_partials(poll, own, pair_of, tp):
-    """Poll the ``tp`` ranks' bf16 pair partials and sum them in fp32 in rank order."""
+    """Poll the `tp` ranks' bf16 pair partials and sum them in fp32 in rank order."""
     ws = poll([(own, pair_of(src), 1) for src in range(tp)])
     acc0, acc1 = bf2_f32(ws[0][0])
     for src in range_constexpr(1, tp):
@@ -446,14 +455,12 @@ def uniform_f32(value):
 
 
 def read_lane_i32(value, lane):
-    """Lane ``lane``'s i32 ``value`` (v_readlane)."""
-
+    """Lane `lane`'s i32 `value` (v_readlane)."""
     return fx.Int32(rocdl.readlane(T.i32, fx.Int32(value), fx.Int32(lane)))
 
 
 def write_lane_i32(value, lane, vector):
-    """Write one i32 into ``lane`` of a wave-distributed value."""
-
+    """Write one i32 into `lane` of a wave-distributed value."""
     return fx.Int32(
         llvm.call_intrinsic(
             T.i32,
@@ -467,7 +474,6 @@ def write_lane_i32(value, lane, vector):
 
 def bpermute_i32(byte_offset, value):
     """Read an i32 VGPR value from the lane selected by a byte offset."""
-
     return fx.Int32(rocdl.ds_bpermute(T.i32, fx.Int32(byte_offset), fx.Int32(value)))
 
 
@@ -482,7 +488,6 @@ def clock():
 
 def fp8_roundtrip(lhs, rhs):
     """Round an f32 pair through E4M3FN and return the f32 pair."""
-
     word = rocdl.cvt_pk_fp8_f32(T.i32, lhs, rhs, fx.Int32(0), False)
     pair_type = fx.Vector.make_type(2, fx.Float32)
     pair = fx.Vector(rocdl.cvt_pk_f32_fp8(res=pair_type, src=word, word_sel=False))
@@ -491,14 +496,14 @@ def fp8_roundtrip(lhs, rhs):
 
 def f8_word(k):
     """Map an FP8 activation index to the packed LDS word order."""
-
     return (k // 64) * 16 + ((k % 32) // 8) * 4 + ((k % 64) // 32) * 2 + (k % 8) // 4
 
 
 def fp8_to_bf16x8(word0, word1):
     """Convert two dwords of eight FP8 values to a BF16 vector."""
     if GFX1250:
-        # no cvt_scalef32_pk_bf16_fp8 there: v_cvt_f32_fp8 a byte (exact), then bf16 (exact for E4M3)
+        # no cvt_scalef32_pk_bf16_fp8 there: v_cvt_f32_fp8 a byte (exact), then
+        # bf16 (exact for E4M3)
         return fp8_words_to_bf16([word0, word1])
 
     one = as_ir_value(fx.Float32(1.0))
@@ -515,8 +520,9 @@ def fp8_to_bf16x8(word0, word1):
 
 
 def fp8_words_to_bf16(words):
-    """The FP8 E4M3 bytes of ``words`` (i32, little-endian byte order) as one bf16 vector
-    (gfx1250: ``v_cvt_f32_fp8`` a byte, exact, then bf16, exact for three mantissa bits)."""
+    """The FP8 E4M3 bytes of `words` (i32, little-endian byte order) as one bf16 vector
+    (gfx1250: `v_cvt_f32_fp8` a byte, exact, then bf16, exact for three mantissa
+    bits)."""
     vals = []
     for w in words:
         for b in range_constexpr(4):
@@ -536,7 +542,6 @@ def fp8_words_to_bf16(words):
 
 def mxfp4_to_bf16x8(word, scale):
     """Convert one packed dword of eight scaled E2M1 values to BF16."""
-
     parts = []
     for select in range_constexpr(4):
         pair = fx.Vector(

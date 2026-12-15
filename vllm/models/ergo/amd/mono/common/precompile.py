@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Compile a FlyDSL launch ahead of its first call, without running it."""
 
 import inspect

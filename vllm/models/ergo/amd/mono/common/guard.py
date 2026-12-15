@@ -1,37 +1,37 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Deadlines, sticky error words and the stop of a failed launch (RFC #43949).
 
 Each wait on another workgroup or rank has a deadline below the server's watchdog:
-half of ``--watchdog-timeout``, at most 60 s, and vLLM refuses one under 5 s, so a
+half of `--watchdog-timeout`, at most 60 s, and vLLM refuses one under 5 s, so a
 normal delay on one rank is not a failure. On a timeout the wait sets a sticky error
 word, flags every peer, fences and stops the launch (a store to the null page), and
 with it the process; a wait that sees a failure (its GPU's words or a peer's flag)
 stops too. A launch never runs on after a failed wait, since its data-dependent
 addresses would come from words that never arrived, so a finished step's tokens are
 correct with nothing checked on the host. A pending wait checks the flags every
-``CHECK_POLLS`` polls and its deadline on the 100 MHz realtime clock (``ops.clock``) from the
-first check; the guard reads the deadline and the peers' addresses only on those
-checks and on a failure.
+`CHECK_POLLS` polls and its deadline on the 100 MHz realtime clock (`ops.clock`)
+from the first check; the guard reads the deadline and the peers' addresses only on
+those checks and on a failure.
 
 The guard block lives in the launch's epoch buffer (int32 words):
 
 ====  ======================================================================
 word  meaning
 ====  ======================================================================
-0     the epoch (``epoch.py``)
+0     the epoch (`epoch.py`)
 1-2   the deadline in clock ticks (int64), written by the host at build
-3     ``deadline``: 1 + the site of the first wait on this GPU that timed out
-4     ``peer``: set when a wait saw a failure elsewhere
-5     ``fault``: set by the test fault injection (``VLLM_ERGO_MONO_FAULT_INJECT``)
+3     `deadline`: 1 + the site of the first wait on this GPU that timed out
+4     `peer`: set when a wait saw a failure elsewhere
+5     `fault`: set by the test fault injection (`VLLM_ERGO_MONO_FAULT_INJECT`)
 ====  ======================================================================
 
-A rank's error flags are ``FLAG_WORDS`` words at ``flags_offset`` of each rank's
+A rank's error flags are `FLAG_WORDS` words at `flags_offset` of each rank's
 peer buffer: rank r writes word r of every rank's flags, its own too.
 """
 
 import contextlib
 import os
-from typing import Optional
 
 import flydsl.expr as fx
 from aiter.ops.flydsl.kernels import buffer_ops as bo
@@ -41,14 +41,12 @@ from flydsl.expr.typing import T
 from vllm.models.ergo.amd.mono.common.ops import (
     CM_DEV,
     CM_SYS,
-)
-from vllm.models.ergo.amd.mono.common.ops import clock as clock
-from vllm.models.ergo.amd.mono.common.ops import (
     global_ptr,
     load_ptr64,
     rsrc,
     wait_vmem,
 )
+from vllm.models.ergo.amd.mono.common.ops import clock as clock
 
 GUARD_DEADLINE = 1  # int64 at words 1-2
 ERR_DEADLINE = 3
@@ -77,11 +75,11 @@ def deadline_ticks(seconds: float) -> int:
     return ticks
 
 
-def fault_injection(rank: int) -> Optional[tuple[int, int]]:
-    """This rank's test fault injection from ``VLLM_ERGO_MONO_FAULT_INJECT``
-    (``rank:site[:after]``): (site, after), or None.
+def fault_injection(rank: int) -> tuple[int, int] | None:
+    """This rank's test fault injection from `VLLM_ERGO_MONO_FAULT_INJECT`
+    (`rank:site[:after]`): (site, after), or None.
 
-    Once ``after`` launches have run, the wait at ``site`` stalls until it times out."""
+    Once `after` launches have run, the wait at `site` stalls until it times out."""
     spec = os.environ.get("VLLM_ERGO_MONO_FAULT_INJECT", "")
     if not spec:
         return None
@@ -93,7 +91,7 @@ def stop_launch():
     """Stop the launch with a volatile store to the null page.
 
     The fault at address 0x0 tells a deliberate stop apart from a real one, and the
-    runtime tears the queue down. Unlike ``llvm.trap`` it asks nothing of the kernel's
+    runtime tears the queue down. Unlike `llvm.trap` it asks nothing of the kernel's
     ABI, so a launch that never fails pays nothing for it."""
     fx.generic_store(global_ptr(0), fx.Int32(1), volatile=True)
 
@@ -101,10 +99,10 @@ def stop_launch():
 class Guard:
     """One launch's deadline and error words, and optionally the peers' flags.
 
-    ``epoch``: the launch's epoch buffer address. ``own``: this rank's peer
-    buffer base and ``peers`` the table of every rank's (traced), with ``rank``,
-    ``npes`` and ``flags_offset``; without them a failure stays on this GPU (a
-    launch that never waits on peers). ``stop=False`` keeps a failed launch
+    `epoch`: the launch's epoch buffer address. `own`: this rank's peer
+    buffer base and `peers` the table of every rank's (traced), with `rank`,
+    `npes` and `flags_offset`; without them a failure stays on this GPU (a
+    launch that never waits on peers). `stop=False` keeps a failed launch
     running (the one-GPU test reads the words afterwards).
     """
 
@@ -136,7 +134,7 @@ class Guard:
         self._sites = 0
 
     def armed(self):
-        """The fault injection's stall is on: ``fault_after`` launches have run."""
+        """The fault injection's stall is on: `fault_after` launches have run."""
         ep = fx.Int32(
             bo.buffer_load(
                 rsrc(self.epoch), 0, vec_width=1, dtype=T.i32, cache_modifier=CM_DEV
@@ -160,7 +158,7 @@ class Guard:
         return (fx.Int64(hi) << 32) | (fx.Int64(lo) & fx.Int64(0xFFFFFFFF))
 
     def scalar_deadline(self):
-        """The deadline >> ``TICK_SHIFT`` in an SGPR, so a wait's check needs no VGPRs.
+        """The deadline >> `TICK_SHIFT` in an SGPR, so a wait's check needs no VGPRs.
 
         The host writes it before the launch, so the scalar cache may serve it; a GLC
         load slows the launch's other scalar loads."""
@@ -205,12 +203,13 @@ class Guard:
         return acc
 
     def stopped(self):
-        """Whether this GPU already failed or saw a peer fail: later waits return at once."""
+        """Whether this GPU already failed or saw a peer fail: later waits return
+        at once."""
         own = self._word(ERR_DEADLINE) | self._word(ERR_PEER) | self._word(ERR_FAULT)
         return (own | self.flags()) != 0
 
     def fail(self, site):
-        """This GPU's wait at ``site`` passed its deadline: set the error word, flag
+        """This GPU's wait at `site` passed its deadline: set the error word, flag
         every peer, fence, and stop the launch."""
         bo.buffer_store(
             fx.Int32(site + 1), rsrc(self.epoch), ERR_DEADLINE, cache_modifier=CM_DEV
@@ -229,7 +228,7 @@ class Guard:
 
     def note_peer(self):
         """A wait saw a failure elsewhere: stop the launch (the failed rank flagged
-        everyone), or without the stop keep a sticky ``peer`` word."""
+        everyone), or without the stop keep a sticky `peer` word."""
         if const_expr(self.stop):
             stop_launch()
         else:
@@ -242,12 +241,12 @@ class Guard:
             )
 
 
-_CURRENT: list[Guard] = []
+_CURRENT: list[Guard | None] = []
 
 
 @contextlib.contextmanager
-def scope(guard: Optional[Guard]):
-    """Make ``guard`` the one the waits traced inside this block take, so a kernel
+def scope(guard: Guard | None):
+    """Make `guard` the one the waits traced inside this block take, so a kernel
     builds its guard once at the top."""
     _CURRENT.append(guard)
     try:
@@ -256,5 +255,5 @@ def scope(guard: Optional[Guard]):
         _CURRENT.pop()
 
 
-def current() -> Optional[Guard]:
+def current() -> Guard | None:
     return _CURRENT[-1] if _CURRENT else None

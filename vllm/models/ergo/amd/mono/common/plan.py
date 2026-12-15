@@ -7,7 +7,8 @@
 # atom/mono/plan/arith.py
 # atom/mono/plan/shard.py
 # atom/mono/plan/build_key.py
-"""Plain-Python planning of the mono kernels: execution model, layouts, TP shards and build keys."""
+"""Plain-Python planning of the mono kernels: execution model, layouts, TP shards
+and build keys."""
 
 import ast
 import dataclasses
@@ -27,7 +28,7 @@ WAVES = THREADS // WAVE
 
 
 def first_task(bid, base):
-    """Return CTA ``bid``'s first task of a stage placed from CTA ``base``."""
+    """Return CTA `bid`'s first task of a stage placed from CTA `base`."""
     return (bid - base % BLOCKS + BLOCKS) % BLOCKS
 
 
@@ -36,7 +37,8 @@ PAIR_BYTES = 8  # a (value, tag) pair
 
 
 def pair_layout(items, align: int = PAIR_BYTES, start: int = 0) -> dict:
-    """Lay out ``items`` (name, pairs) in order: name -> (byte offset, bytes), ``align``-aligned."""
+    """Lay out `items` (name, pairs) in order: name -> (byte offset, bytes),
+    `align`-aligned."""
     out, off = {}, start
     for name, pairs in items:
         off = (off + align - 1) // align * align
@@ -47,7 +49,7 @@ def pair_layout(items, align: int = PAIR_BYTES, start: int = 0) -> dict:
 
 # ---------------------------------------------------------------- arithmetic
 def sel(pred, a, b):
-    """Return a if pred else b, as ``select`` on traced values."""
+    """Return a if pred else b, as `select` on traced values."""
     if isinstance(pred, bool):
         return a if pred else b
     out = pred.select(a, b)
@@ -60,7 +62,7 @@ def imin(a, b):
 
 
 def i32(x):
-    """``x``, asserted inside the device's Int32 range when it is a Python int."""
+    """`x`, asserted inside the device's Int32 range when it is a Python int."""
     if isinstance(x, int):
         assert -(2**31) <= x < 2**31, x
     return x
@@ -84,7 +86,7 @@ class Shard(msgspec.Struct, frozen=True):
             raise ShardError(f"TP {self.tp}")
 
     def split(self, full: int, what: str) -> int:
-        """``full`` / tp, refusing a remainder: a rank's share of ``what``."""
+        """`full` / tp, refusing a remainder: a rank's share of `what`."""
         if full % self.tp:
             raise ShardError(f"{what} {full} is not divisible by TP {self.tp}")
         return full // self.tp
@@ -102,20 +104,20 @@ _DOCUMENTED = (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)
 
 
 def _module_file(name: str):
-    """The source file of module ``name`` in a traced package, found on disk without
+    """The source file of module `name` in a traced package, found on disk without
     importing anything; None for an attribute, or for a package not imported."""
     root = next((p for p in _TRACED if name == p or name.startswith(f"{p}.")), None)
     init = getattr(sys.modules.get(root or ""), "__file__", None)
     if init is None:  # not traced, or no aiter (nothing compiles)
         return None
-    base = Path(init).parent.joinpath(*name.split(".")[root.count(".") + 1 :])
+    base = Path(init).parent.joinpath(*name.split(".")[root.count(".") + 1 :])  # ty: ignore[missing-union-attribute]
     files = (base / "__init__.py", base.with_suffix(".py"))
     return next((f for f in files if f.is_file()), None)
 
 
 def _imported(name: str, tree: ast.Module, package: bool):
-    """Every module name ``tree`` can import, at any depth; for ``from m import x``
-    both ``m`` and ``m.x``, as ``x`` may be a submodule."""
+    """Every module name `tree` can import, at any depth; for `from m import x`
+    both `m` and `m.x`, as `x` may be a submodule."""
     parent = name if package else name.rpartition(".")[0]
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
@@ -130,7 +132,7 @@ def _imported(name: str, tree: ast.Module, package: bool):
 
 
 def _code(tree: ast.Module) -> str:
-    """``tree`` without its docstrings; comments and layout are already gone."""
+    """`tree` without its docstrings; comments and layout are already gone."""
     for node in ast.walk(tree):
         if isinstance(node, _DOCUMENTED) and ast.get_docstring(node) is not None:
             node.body = node.body[1:] or [ast.Pass()]
@@ -139,8 +141,8 @@ def _code(tree: ast.Module) -> str:
 
 @functools.cache
 def _module_code(name: str):
-    """Module ``name``'s code and the module names it can import, or None when
-    ``name`` is not a module in a traced package."""
+    """Module `name`'s code and the module names it can import, or None when
+    `name` is not a module in a traced package."""
     f = _module_file(name)
     if f is None:
         return None
@@ -151,11 +153,11 @@ def _module_code(name: str):
 
 @functools.cache
 def kernel_sources(module: str) -> str:
-    """The digest of the code a kernel built in ``module`` traces.
+    """The digest of the code a kernel built in `module` traces.
 
-    ``module`` and every plugin and aiter FlyDSL module it imports, transitively,
+    `module` and every plugin and aiter FlyDSL module it imports, transitively,
     without comments or docstrings (FlyDSL hashes each jit and kernel function's own
-    source itself). Take it at import, as ``SOURCES = kernel_sources(__name__)``: a
+    source itself). Take it at import, as `SOURCES = kernel_sources(__name__)`: a
     digest read at build time would pair an edit made since import with the code
     already loaded."""
     codes, todo = {}, [module]
@@ -193,9 +195,10 @@ def _key_pairs(prefix: str, items):
 
 
 def key_tuple(key, sources: str) -> tuple:
-    """Every build parameter in ``key`` as a (name, value) pair, then ("sources", ``sources``).
+    """Every build parameter in `key` as a (name, value) pair, then
+    ("sources", `sources`).
 
-    ``key`` is a build Struct, or a builder's ``locals()`` before its first
+    `key` is a build Struct, or a builder's `locals()` before its first
     assignment; a nested Struct's or dataclass's fields are flattened, as FlyDSL
     leaves Structs, dataclasses and dicts a kernel closes over out of its key."""
     items = key.items() if isinstance(key, dict) else _fields(key)
