@@ -4182,6 +4182,14 @@ class Scheduler(SchedulerInterface):
                 self.kv_cache_manager.free(request)
 
             self.failed_recving_kv_req_ids.remove(request.request_id)
+            # A schedule-ahead step may already hold this request's queued
+            # output, computed over the KV whose load just failed closed.
+            # Arm the preemption path's stale-output machinery so those
+            # tokens are drained rather than emitted.
+            request.drop_stale_output = True
+            request.num_stale_output_tokens = request.num_in_flight_tokens
+            request.num_output_placeholders = 0
+            request.num_output_placeholder_steps = 0
         else:
             # Now that the blocks are ready, actually cache them.
             # This will cache the blocks iff caching is enabled.
@@ -4534,8 +4542,13 @@ class Scheduler(SchedulerInterface):
                 failed_block_ids
             )
         # The async schedule-ahead may have left placeholder accounting
-        # for in-flight steps whose outputs are now suppressed.
+        # for in-flight steps whose outputs are computed over the failed
+        # claim: arm the preemption path's stale-output machinery so they
+        # are drained rather than emitted.
+        request.drop_stale_output = True
+        request.num_stale_output_tokens = request.num_in_flight_tokens
         request.num_output_placeholders = 0
+        request.num_output_placeholder_steps = 0
         if mark_external_untrusted:
             # The transfer-evidence contract failed for this request:
             # the external source is untrusted for its remaining
