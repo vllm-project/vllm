@@ -28,8 +28,9 @@ from vllm.model_executor.models.muse_glimmer import MuseGlimmerDecoderLayer
 from vllm.platforms import current_platform
 
 pytestmark = pytest.mark.skipif(
-    not current_platform.is_rocm() or not rocm_aiter_ops.is_enabled(),
-    reason="Requires ROCm with AITER enabled",
+    not current_platform.is_cuda()
+    and not (current_platform.is_rocm() and rocm_aiter_ops.is_enabled()),
+    reason="Requires CUDA, or ROCm with AITER enabled",
 )
 
 
@@ -63,6 +64,8 @@ class _TwoMuseLayers(nn.Module):
 def test_muse_sandwich_norm_pass_follows_aiter_switch(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    if not current_platform.is_rocm():
+        pytest.skip("The AITER switch only exists on ROCm")
     from vllm.platforms.rocm import on_gfx950
 
     if not on_gfx950():
@@ -132,4 +135,10 @@ def test_muse_sandwich_norm_fusion_across_layers(rows: int) -> None:
     assert fusion_pass.matched_count == 3
     for actual_tensor, expected_tensor in zip(actual, expected, strict=True):
         torch.testing.assert_close(actual_tensor, expected_tensor, atol=0.05, rtol=0.05)
-    backend.check_after_ops([torch.ops.aiter.fused_rmsnorm_add_rmsnorm])
+    backend.check_after_ops(
+        [
+            torch.ops.vllm.fused_sandwich_norm
+            if current_platform.is_cuda()
+            else torch.ops.aiter.fused_rmsnorm_add_rmsnorm
+        ]
+    )
