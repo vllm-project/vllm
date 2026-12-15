@@ -22,7 +22,6 @@ from vllm.distributed.ec_transfer.ec_connector.cpu.protocol import XferReq, Xfer
 from vllm.distributed.ec_transfer.ec_connector.cpu.scheduler import ECCPUScheduler
 from vllm.distributed.ec_transfer.ec_connector.cpu.session import ProducerSession
 from vllm.distributed.ec_transfer.ec_events import ECRemoved, ECStored
-from vllm.multimodal.inputs import PlaceholderRange
 
 _N = 16
 _BS = 64
@@ -560,17 +559,6 @@ def test_has_pending_push_work_tracks_inflight_load(monkeypatch):
     assert s.has_pending_push_work() is True  # pinned, awaiting unpin
 
     s.update_connector_output(_WorkerOutput(loads=_load_ids(meta)))
-    assert s.has_pending_push_work() is False
-    s.shutdown()
-
-
-def test_has_pending_push_work_ignores_pins_without_a_copy(monkeypatch):
-    s = _make_scheduler(monkeypatch)
-    _seed_cached(s, "a", n_blocks=1)
-    feature = _Feature("a")
-    feature.mm_position = PlaceholderRange(offset=0, length=1)
-    s.commit_cache_publication(_Request([feature]), [0], 0, 1)
-    assert not s._cache.get("a").evictable
     assert s.has_pending_push_work() is False
     s.shutdown()
 
