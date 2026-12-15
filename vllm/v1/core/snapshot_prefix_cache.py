@@ -8,11 +8,12 @@ group, the blocks of `[skipped(p), p)`, where `skipped` is the group manager's
 needs all of `[0, p)`; a window group (sliding window, chunked local, Mamba
 state) needs only its window ending at `p`. The index keeps one node per
 snapshot, holding the prefix blocks it adds to its parent and its windows.
-It matches a request against its own snapshot ids (the deepest it holds)
-and evicts by snapshot: LRU over nodes, leaves first. Nodes hold no
-block references; idle snapshot blocks stay free at `ref_cnt == 0`, and a
-victim's blocks are uncached and moved to the head of the free queue right
-before the pool hands blocks out.
+A node is keyed by the request's block hash at its position, so a request
+matches the deepest node among its own block hashes. Eviction is by
+snapshot: LRU over nodes, leaves first. Nodes hold no block references;
+idle snapshot blocks stay free at `ref_cnt == 0`, and a victim's blocks are
+uncached and moved to the head of the free queue right before the pool hands
+blocks out.
 
 When hybrid Mamba models hit finer than a block (`--prefix-match-unit`, a
 hash block smaller than the Mamba block, or decode context parallelism),
@@ -30,6 +31,7 @@ import itertools
 from collections import Counter, OrderedDict
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from math import lcm
+from typing import Literal
 
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv, round_down
@@ -46,21 +48,44 @@ from vllm.v1.core.kv_cache_utils import (
     partial_hash_hits_enabled,
     resolve_block_hashes,
 )
-from vllm.v1.core.prefix_snapshot import (
-    SnapshotResume,
-    snapshot_group_kind,
-    snapshot_resume,
-)
 from vllm.v1.core.single_type_kv_cache_manager import (
+    ChunkedLocalAttentionManager,
     DFlashSlidingWindowManager,
     FullAttentionManager,
     MambaManager,
+    SingleTypeKVCacheManager,
+    SlidingWindowManager,
     supersede_tip,
 )
-from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup
 from vllm.v1.request import Request, RequestStatus
 
 logger = init_logger(__name__)
+
+SnapshotGroupKind = Literal["kv", "window", "tail"]
+
+# Exact classes: a subclass of a listed manager (e.g. `SparseSlidingWindowManager`
+# or `HiSparseHostManager`) is unsupported until it is listed.
+_SNAPSHOT_GROUP_KINDS: dict[type[SingleTypeKVCacheManager], SnapshotGroupKind] = {
+    FullAttentionManager: "kv",
+    DFlashSlidingWindowManager: "tail",
+    SlidingWindowManager: "window",
+    ChunkedLocalAttentionManager: "window",
+    MambaManager: "window",
+}
+
+
+def snapshot_group_kind(group: KVCacheGroup) -> SnapshotGroupKind | None:
+    """How a snapshot keeps a prefix-cacheable group, or None if snapshot mode
+    does not support its manager.
+
+    - `kv`: the KV of the whole prefix (full attention).
+    - `window`: the window ending at the snapshot, whatever its size (sliding
+      window, chunked local attention, Mamba state).
+    - `tail`: nothing. A DFlash or DSpark drafter reads its window only
+      before the request's end, so a hit checks those blocks in the pool.
+    """
+    return _SNAPSHOT_GROUP_KINDS.get(group.manager_cls)
 
 
 class SnapshotNode:
@@ -149,7 +174,6 @@ class SnapshotIndex:
         kv_group_ids: Sequence[int],
         state_group_ids: Sequence[int],
         granularity: int,
-        resume: SnapshotResume,
         skipped: Mapping[int, Callable[[int], int]] | None = None,
         pending_group_ids: Sequence[int] | None = None,
         tail_reach: Mapping[int, int] | None = None,
@@ -160,9 +184,8 @@ class SnapshotIndex:
         # Window groups, in the order of `SnapshotNode.state`.
         self.state_group_ids = tuple(state_group_ids)
         self.cacheable_group_ids = tuple(sorted((*kv_group_ids, *state_group_ids)))
-        # `state`: resumable only where every window group has its window.
-        self.hybrid = resume == "state"
-        assert self.hybrid == bool(state_group_ids)
+        # Resumable only where every window group has its window.
+        self.hybrid = bool(state_group_ids)
         # Per window group, the tokens before its window at a position (the
         # manager's `get_num_skipped_tokens`); a state group by default.
         self.skipped: dict[int, Callable[[int], int]] = {
@@ -1358,15 +1381,12 @@ class SnapshotKVCacheCoordinator(KVCacheCoordinator):
             )
         if unsupported is not None:
             self._unsupported(unsupported)
-        index_group_ids = sorted((*kv_group_ids, *state_group_ids))
         self.index = SnapshotIndex(
             self.block_pool,
             self.group_block_sizes,
             kv_group_ids,
             state_group_ids,
             granularity=alignment,
-            # A tail group alone resumes at every snapshot, as full attention.
-            resume=snapshot_resume([groups[gid] for gid in index_group_ids]),
             skipped=skipped,
             pending_group_ids=pending_group_ids,
             tail_reach=tail_reach,

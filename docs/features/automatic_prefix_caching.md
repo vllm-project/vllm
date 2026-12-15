@@ -125,12 +125,12 @@ With `--prefix-match-unit`, a request can resume inside a Mamba block, so Replay
 
 Snapshots sit where block mode already keeps resumable state: at every scheduler block for full attention, and at every saved Mamba state for hybrid models. Snapshot mode changes only how the cache is matched and evicted:
 
-- **Match**: the deepest snapshot on the request's own path, the same hit block mode finds in the same cache. For sliding-window layouts without Mamba layers, a window whose blocks different snapshots hold also counts, as in block mode; it becomes a snapshot of its own.
-- **Eviction**: least recently used snapshot first. Full attention evicts only snapshots without children, so a cached prefix never has a hole. For hybrid models, evicting a snapshot that has children drops only its state; evicting one without children frees its KV, then each ancestor left with neither a state nor children. With Mamba layers, superseded states go first, as in block mode (see above).
+- **Match**: the deepest snapshot on the request's own path, the same hit block mode finds in the same cache. For sliding-window layouts without Mamba layers, a window whose blocks different snapshots hold also counts, as in block mode.
+- **Eviction**: least recently used snapshot first. Full attention evicts only snapshots without children, so a cached prefix never has a hole. For hybrid models, evicting a snapshot that has children drops only its state; evicting one without children frees its KV, then each ancestor left with neither a state nor children. With Mamba layers, superseded states go first, as in block mode (see [Superseded Mamba state eviction](#superseded-mamba-state-eviction)).
 - **Recency**: snapshots are refreshed as block mode refreshes the blocks behind them.
-    - Full attention: when a request finishes, its deepest snapshot and every ancestor of it become the most recently used, the deepest newest, as block mode refreshes every block a finished request held. A shared prefix (e.g. a system prompt) is therefore refreshed by every request that passes through it. A snapshot that cannot be evicted yet (it has children, or a running request holds it) keeps the time of its last use and is ordered by it when it becomes evictable.
+    - Full attention: when a request finishes, its deepest snapshot and every ancestor of it become the most recently used, the deepest newest, as block mode refreshes every block a finished request held. A shared prefix (e.g. a system prompt) is therefore refreshed by every request that passes through it.
     - Hybrid models: a state becomes the most recently used when a request that resumed from it or saved it lets go of it (it commits a deeper snapshot, or finishes), as block mode refreshes only the state blocks a request held. A state that later requests only pass through is not refreshed, so an earlier turn's state ages while the conversation goes on.
-- **No unresumable KV**: when a request finishes, the blocks no snapshot can resume from are freed at once (for hybrid models, the KV past the last saved state; for both, duplicate copies of the same prefix). Block mode keeps them until LRU eviction reaches them. So is a block a running request lets go of (one that left its sliding window) that no snapshot holds. One exception: when the Mamba block is larger than the full-attention block, the full-attention blocks past a finished request's last state (less than one Mamba block) stay cached, evicted before that state, because block mode finds the shared-prefix junction there.
+- **No unresumable KV**: blocks no snapshot can resume from are freed at once, where block mode keeps them until LRU eviction reaches them. These are, when a request finishes, the KV past its last saved state (hybrid models) and duplicate copies of a cached prefix, and, while a request runs, blocks that left its sliding window and no snapshot holds. One exception: when the Mamba block is larger than the full-attention block, the full-attention blocks past a finished request's last state (less than one Mamba block) stay cached until that state is evicted, so a request that continues the same conversation can still save and hit a state there, as in block mode.
 
 Idle snapshot blocks count as free, as in block mode, so the free-block count, admission and `vllm:kv_cache_usage_perc` keep their meaning. With `--kv-cache-metrics`, a block counts as evicted when snapshot mode uncaches it, which for the unresumable KV above is when its request finishes, not when the block is reused.
 
@@ -153,20 +153,21 @@ Compare `vllm:prefix_cache_hits` / `vllm:prefix_cache_queries`, `vllm:num_preemp
 | Speculative decoding | yes |
 | Tensor, pipeline and data parallelism | yes |
 | No KV connector; `MooncakeStoreConnector` as `kv_both` or `kv_producer` | yes |
-| Disaggregated prefill, prefill instance: `NixlConnector` as `kv_producer`, or a `MultiConnector` of it and `MooncakeStoreConnector` | yes |
+| Disaggregated prefill, prefill instance: `NixlConnector` as `kv_producer` in pull transfer mode (the default), or a `MultiConnector` of it and `MooncakeStoreConnector` | yes |
+| `NixlConnector` in push transfer mode (`"transfer_mode": "push"`, which uses `NixlPushConnector`) | no |
 | Disaggregated prefill, decode instance: `NixlConnector` as `kv_consumer` or `kv_both`, `MooncakeStoreConnector` as `kv_consumer` | no |
 | Other KV connectors (LMCache, offloading, P2P NCCL, ...) | no |
 | Sliding-window and chunked local attention, alone or with Mamba (e.g. gpt-oss, Llama 4, MiMo) | yes (a snapshot holds each such group's window at its position) |
 | DFlash and DSpark drafters (a sliding window read only before the end of the request) | yes (a hit checks the drafter blocks the request reads, as block mode does) |
 | Models without a full-attention group (e.g. Mamba-only) | no |
-| Other KV cache group types (e.g. sparse sliding window) | no |
+| Other KV cache group types (e.g. sparse sliding window, HiSparse, `StaticSinkAttention`, R-SWA) | no |
 | Hits finer than a block: `--prefix-match-unit`, or a hash block smaller than the Mamba block (so also `--enable-mamba-shared-prefix-checkpoint`) | yes |
 | Decode context parallelism | yes, except with sliding-window or chunked local attention, including DFlash and DSpark drafters |
 | Prefill context parallelism | no |
 
-Unsupported setups fail at startup with a `ValueError` that names the setting. Models without a KV cache (attention-free) run without prefix caching in either mode.
+Unsupported setups fail at startup with a `ValueError` that names the setting. When prefix caching is disabled, by `--no-enable-prefix-caching` or by vLLM for a model that does not support it, `--prefix-caching-mode` has no effect.
 
-On a prefill instance, the blocks being sent to the decode instance stay referenced until the transfer finishes, so eviction cannot take them; afterwards they are cached like those of any finished request. KV that a connector loads asynchronously into the prefix cache, as `MooncakeStoreConnector` does colocated or on a prefill instance, is indexed when the load lands; the request keeps its local hit while it waits, and a failed load keeps that hit as block mode does. A decode instance receives the prompt's KV from the prefill instance (`do_remote_prefill`, which a `NixlConnector` with `kv_both` can also receive), and for hybrid models `NixlConnector` takes its local hit by its own rule (the full-attention hit, with the Mamba state always transferred). Snapshot mode has not been validated with that receive path yet, so run decode instances in block mode.
+For disaggregated prefill, run the prefill instance in snapshot mode with `NixlConnector` as `kv_producer`, alone or in a `MultiConnector` with `MooncakeStoreConnector`, and run decode instances in block mode (the default): snapshot mode does not support receiving KV from a prefill instance yet, so a decode instance started with it fails at startup. On the prefill instance, blocks are not evicted while they are being sent. KV that `MooncakeStoreConnector` loads asynchronously, colocated or on a prefill instance, becomes a prefix-cache hit once the load finishes, and a failed load is handled as in block mode.
 
 ## Example workloads
 
