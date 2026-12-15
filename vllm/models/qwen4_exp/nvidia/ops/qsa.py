@@ -606,29 +606,10 @@ def _select_sm120_config(
     return 32, 4, 1
 
 
-def _select_sm121_config(
-    base_programs: int, use_prefill_config: bool, is_fp8: bool
-) -> tuple[int, int, int]:
+def _select_sm121_config(base_programs: int) -> tuple[int, int, int]:
     """(block_n, target_splits, num_warps) tuned on sm_121 (DGX Spark GB10, 48 SMs).
-
-    Logical-index fp8 batches take qsa_fp8; the fp8 entries here cover resolved
-    physical-index batches (e.g. HiSparse), sizing splits to ~2 waves (96 CTAs)
-    on 48 SMs before switching to single-pass above 48 programs.
+    Logical-index fp8 batches take qsa_fp8.
     """
-    del use_prefill_config
-    if is_fp8:
-        if base_programs <= 2:
-            return 64, 64, 8
-        if base_programs <= 4:
-            return 32, 24, 4
-        if base_programs <= 8:
-            return 32, 12, 8
-        if base_programs <= 24:
-            return 32, 4, 8
-        if base_programs <= 48:
-            return 32, 2, 8
-        return 32, 1, 1
-    # bf16 K/V cache.
     if base_programs <= 1:
         return 64, 64, 8
     if base_programs <= 2:
@@ -719,9 +700,7 @@ def _select_config(
             base_programs, use_prefill_config, is_fp8
         )
     elif _is_sm121():
-        BLOCK_N, target_splits, num_warps = _select_sm121_config(
-            base_programs, use_prefill_config, is_fp8
-        )
+        BLOCK_N, target_splits, num_warps = _select_sm121_config(base_programs)
     elif _is_sm90():
         BLOCK_N, target_splits, num_warps = _select_sm90_config(
             base_programs, use_prefill_config, is_fp8
