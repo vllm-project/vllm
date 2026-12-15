@@ -277,13 +277,6 @@ presets:
       | Output tok/s per user, p50 | 292 | 320 | 323 | 360 |
       | Accepted tokens per draft | 1.67 | 1.68 | 1.91 | 1.91 |
 
-      With random prompts (`vllm bench serve`, default sampling) the preset
-      gives +31% / +46% total tok/s at 1k input / 1k output and concurrency
-      16 / 64, and +4% at 8k / 1k: prefill steps above 8192 tokens run
-      without a graph. Probabilistic drafts change nothing at temperature 0.
-      The graphs take 0.6 GiB, and GSM8K 5-shot is unchanged (0.797
-      baseline, 0.802 preset).
-
 hardware_overrides:
   hopper:
     extra_args:
