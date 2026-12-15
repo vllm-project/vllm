@@ -87,7 +87,8 @@ def _map(path: str, size: int, create: bool) -> mmap.mmap | None:
         fd = os.open(path, os.O_RDWR | (os.O_CREAT | os.O_EXCL if create else 0), 0o600)
         try:
             if create:
-                os.ftruncate(fd, size)
+                # Unlike ftruncate, fails here rather than SIGBUS later if shm is full.
+                os.posix_fallocate(fd, 0, size)
             return mmap.mmap(fd, size)
         finally:
             os.close(fd)
