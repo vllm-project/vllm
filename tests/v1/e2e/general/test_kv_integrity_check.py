@@ -4,9 +4,11 @@
 chunked prefill, decode), and fails requests that read KV bytes changed outside
 the forward, evicting that KV from the prefix cache."""
 
+import pytest
 import torch
 
 from vllm import LLM, SamplingParams
+from vllm.config import KVTransferConfig
 
 PREFIX = "Repeat after me: " + " ".join(f"word{i}" for i in range(150))
 PROMPTS = [PREFIX + f" and then story number {i}." for i in range(6)]
@@ -22,7 +24,20 @@ def _corrupt_kv_cache(worker) -> None:
         cache[1:].view(torch.uint8).add_(1)
 
 
-def test_fails_only_requests_reading_corrupted_kv(monkeypatch):
+@pytest.mark.parametrize(
+    "kv_transfer_config",
+    [
+        None,
+        # Loads KV asynchronously, which is recorded rather than verified.
+        KVTransferConfig(
+            kv_connector="OffloadingConnector",
+            kv_role="kv_both",
+            kv_connector_extra_config={"cpu_bytes_to_use": 1 << 30},
+        ),
+    ],
+    ids=["no_connector", "offloading"],
+)
+def test_fails_only_requests_reading_corrupted_kv(monkeypatch, kv_transfer_config):
     monkeypatch.setenv("VLLM_KV_INTEGRITY_CHECK_SAMPLES", "4")
     monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
     llm = LLM(
@@ -32,6 +47,7 @@ def test_fails_only_requests_reading_corrupted_kv(monkeypatch):
         max_num_batched_tokens=64,
         max_model_len=512,
         gpu_memory_utilization=0.3,
+        kv_transfer_config=kv_transfer_config,
     )
     params = SamplingParams(temperature=0, max_tokens=32)
     llm.generate(PROMPTS[:1], params)
@@ -47,7 +63,7 @@ def test_fails_only_requests_reading_corrupted_kv(monkeypatch):
     (num_mismatches,) = llm.llm_engine.collective_rpc(_num_mismatches)
     assert num_mismatches > 0
 
-    # The corrupted blocks were evicted, so the prefix is computed again.
+    # The corrupted blocks were evicted, so the prefix is computed or loaded again.
     (output,) = llm.generate(PROMPTS[5:], params)
     assert output.outputs[0].finish_reason == "length"
     assert llm.llm_engine.collective_rpc(_num_mismatches) == [num_mismatches]

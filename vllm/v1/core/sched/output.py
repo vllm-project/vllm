@@ -350,6 +350,10 @@ class SchedulerOutput:
     # KV blocks the workers checksum this step, when KV checksums are enabled.
     kv_checksum_scheduled: KVChecksumScheduled | None = None
 
+    # Per KV cache group, the blocks whose KV a connector loaded since the last
+    # forward or loads in this one (VLLM_KV_INTEGRITY_CHECK_SAMPLES).
+    loaded_kv_block_ids: list[list[int]] | None = None
+
     # Execution-auxiliary output control metadata consumed by the worker connector.
     aux_output_connector_metadata: AuxOutputConnectorMetadata | None = None
 

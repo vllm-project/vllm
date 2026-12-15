@@ -3,10 +3,59 @@
 from collections import defaultdict
 from collections.abc import Collection
 
+import vllm.envs as envs
 from vllm.logger import init_logger
+from vllm.utils.math_utils import cdiv
 from vllm.v1.core.kv_cache_manager import KVCacheManager
 
 logger = init_logger(__name__)
+
+
+class LoadedKVTracker:
+    """Tracks the blocks a KV connector loads KV into, for the workers to record
+    that KV before any request's reads of it are verified."""
+
+    def __init__(self, kv_cache_manager: KVCacheManager):
+        self._kv_cache_manager = kv_cache_manager
+        # Async loads in progress: request -> block IDs per KV cache group.
+        self._loading: dict[str, list[list[int]]] = {}
+        # Loads for the next forward to record.
+        self._loaded: list[list[list[int]]] = []
+
+    @classmethod
+    def create(cls, kv_cache_manager: KVCacheManager) -> "LoadedKVTracker | None":
+        if envs.VLLM_KV_INTEGRITY_CHECK_SAMPLES <= 0:
+            return None
+        return cls(kv_cache_manager)
+
+    def add_load(
+        self, request_id: str, start_token: int, end_token: int, is_async: bool
+    ) -> None:
+        """Track the load of a request's tokens `[start_token, end_token)`, into
+        blocks already allocated to it."""
+        block_ids = self._kv_cache_manager.get_block_ids(request_id)
+        groups = self._kv_cache_manager.kv_cache_config.kv_cache_groups
+        load = [
+            ids[start_token // group.block_size : cdiv(end_token, group.block_size)]
+            for group, ids in zip(groups, block_ids, strict=True)
+        ]
+        if is_async:
+            self._loading[request_id] = load
+        else:
+            # Loaded before the end of this step's forward.
+            self._loaded.append(load)
+
+    def load_finished(self, request_id: str) -> None:
+        if (load := self._loading.pop(request_id, None)) is not None:
+            self._loaded.append(load)
+
+    def take_loaded(self) -> list[list[int]] | None:
+        """The block IDs, per KV cache group, to record in the step being
+        scheduled, which must run a forward."""
+        if not self._loaded:
+            return None
+        loads, self._loaded = self._loaded, []
+        return [sum(group_ids, []) for group_ids in zip(*loads)]
 
 
 def discard_corrupted_kv(

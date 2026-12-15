@@ -18,9 +18,9 @@ the block's slots rotate over the group's layers, so a block with
 
 Covers append-only attention groups (full, sink and sliding-window attention).
 Groups whose state is updated in place (Mamba, ring buffers), HiSparse groups
-and drafter layers are not checked. With a KV connector, a new request's
-pre-computed tokens may have been loaded externally, so they are recorded on
-its first step instead of verified.
+and drafter layers are not checked. KV loaded by a KV connector is recorded in
+the first step after its load, before any request's reads of it are verified.
+Whether it was loaded intact is for KV checksums to verify (`enable_kv_checksum`).
 """
 
 from collections import deque
@@ -86,14 +86,12 @@ class KVIntegrityChecker:
         base: torch.Tensor,
         groups: list[_GroupMirror],
         num_samples: int,
-        adopt_new_requests: bool,
         max_num_reqs: int,
         report_failures: bool,
     ):
         self.base = base
         self.groups = groups
         self.num_samples = num_samples
-        self.adopt_new_requests = adopt_new_requests
         self.report_failures = report_failures
         tp_group = get_tp_group()
         self.tp_group = tp_group.device_group if tp_group.world_size > 1 else None
@@ -127,8 +125,7 @@ class KVIntegrityChecker:
         i32 = torch.zeros(2, dtype=torch.int32, device=self.base.device)
         slots = torch.zeros(1, dtype=torch.int64, device=self.base.device)
         for g in self.groups:
-            for has_adopt in {False, self.adopt_new_requests}:
-                self._verify(g, i32.view(1, 2), i32, i32, i32 if has_adopt else None, 1)
+            self._verify(g, i32.view(1, 2), i32, i32, 1)
             self._record(g, slots, 0)
         if self.report_failures and self.tp_group is not None:
             # Set up the communicator outside serving.
@@ -149,6 +146,16 @@ class KVIntegrityChecker:
         assert block_tables is not None and slot_mappings is not None
         self._poll(block=False)
 
+        if (loaded := scheduler_output.loaded_kv_block_ids) is not None:
+            for g in self.groups:
+                if block_ids := loaded[g.group_id]:
+                    blocks = async_tensor_h2d(
+                        np.array(block_ids, dtype=np.int64), device=self.base.device
+                    )
+                    tokens = torch.arange(g.block_size, device=self.base.device)
+                    slots = (blocks[:, None] * g.block_size + tokens).flatten()
+                    self._record(g, slots, len(slots))
+
         if copies := scheduler_output.kv_cache_block_copies:
             src, dst = async_tensor_h2d(
                 np.ascontiguousarray(np.array(copies, dtype=np.int64).T),
@@ -158,15 +165,6 @@ class KVIntegrityChecker:
                 g.mirror.index_copy_(0, dst, g.mirror.index_select(0, src))
 
         num_reqs = input_batch.num_reqs
-        adopt = None
-        if self.adopt_new_requests and scheduler_output.scheduled_new_reqs:
-            row_of = {req_id: i for i, req_id in enumerate(input_batch.req_ids)}
-            adopt_np = np.zeros(num_reqs, dtype=np.int32)
-            for new_req in scheduler_output.scheduled_new_reqs:
-                if (row := row_of.get(new_req.req_id)) is not None:
-                    adopt_np[row] = 1
-            adopt = async_tensor_h2d(adopt_np, device=self.base.device)
-
         self.step_count.zero_()
         self.first_bad_pos[:num_reqs].fill_(_NO_MISMATCH)
         num_tokens = input_batch.num_tokens_after_padding
@@ -179,7 +177,6 @@ class KVIntegrityChecker:
                 block_tables[g.group_id],
                 input_batch.seq_lens,
                 input_batch.query_start_loc,
-                adopt,
                 num_reqs,
             )
 
@@ -234,7 +231,6 @@ class KVIntegrityChecker:
         block_table: torch.Tensor,
         seq_lens: torch.Tensor,
         query_start_loc: torch.Tensor,
-        adopt: torch.Tensor | None,
         num_reqs: int,
     ) -> None:
         _verify_kernel[(num_reqs, 16)](
@@ -242,7 +238,6 @@ class KVIntegrityChecker:
             block_table.stride(0),
             seq_lens,
             query_start_loc,
-            adopt if adopt is not None else self.counts,
             self.base,
             g.mirror,
             g.off,
@@ -255,7 +250,6 @@ class KVIntegrityChecker:
             self.records,
             self.first_bad_pos,
             MAX_RECORDS=_MAX_RECORDS,
-            HAS_ADOPT=adopt is not None,
             K=self.num_samples,
             ALIGNED=g.aligned,
             BLOCK=256,
@@ -432,7 +426,6 @@ def maybe_create_kv_integrity_checker(
         base,
         groups,
         num_samples,
-        adopt_new_requests=vllm_config.kv_transfer_config is not None,
         max_num_reqs=model_runner.max_num_reqs,
         report_failures=report_failures,
     )
@@ -494,7 +487,6 @@ def _verify_kernel(
     block_table_stride,
     seq_lens_ptr,  # [num_reqs]
     query_start_loc_ptr,  # [num_reqs + 1]
-    adopt_ptr,  # [num_reqs]; record instead of verify where set
     base_ptr,
     mirror_ptr,  # [num_blocks, block_size * K]
     off_ptr,
@@ -507,7 +499,6 @@ def _verify_kernel(
     records_ptr,  # [MAX_RECORDS, 7]
     first_bad_pos_ptr,  # [num_reqs], int32
     MAX_RECORDS: tl.constexpr,
-    HAS_ADOPT: tl.constexpr,
     K: tl.constexpr,
     ALIGNED: tl.constexpr,
     BLOCK: tl.constexpr,
@@ -520,9 +511,6 @@ def _verify_kernel(
     )
     # Tokens computed before this step: what the step's attention read.
     context_len = tl.load(seq_lens_ptr + row) - query_len
-    adopt = 0
-    if HAS_ADOPT:
-        adopt = tl.load(adopt_ptr + row)
     row_ptr = block_table_ptr + row * block_table_stride
     for start in range(split * BLOCK, context_len, num_splits * BLOCK):
         pos = start + tl.arange(0, BLOCK)
@@ -537,24 +525,20 @@ def _verify_kernel(
             actual = _sample(
                 base_ptr, slot, idx, off_ptr, sb_ptr, sn_ptr, n_ptr, mask, ALIGNED
             )
-            mirror = mirror_ptr + slot * K + k
-            if adopt != 0:
-                tl.store(mirror, actual, mask=mask)
-            else:
-                expected = tl.load(mirror, mask=mask, other=0)
-                bad = mask & (actual != expected)
-                num_bad = tl.sum(bad.to(tl.int64))
-                if num_bad > 0:
-                    tl.atomic_add(counts_ptr + 1, num_bad)
-                    first_bad = tl.min(tl.where(bad, pos, 2**31 - 1))
-                    tl.atomic_min(first_bad_pos_ptr + row, first_bad)
-                    rec = tl.atomic_add(counts_ptr + 0 * pos, 1, mask=bad)
-                    rec_mask = bad & (rec < MAX_RECORDS)
-                    rec_ptr = records_ptr + rec * 7
-                    tl.store(rec_ptr, row + 0 * pos, mask=rec_mask)
-                    tl.store(rec_ptr + 1, group_id + 0 * pos, mask=rec_mask)
-                    tl.store(rec_ptr + 2, block, mask=rec_mask)
-                    tl.store(rec_ptr + 3, token, mask=rec_mask)
-                    tl.store(rec_ptr + 4, k + 0 * pos, mask=rec_mask)
-                    tl.store(rec_ptr + 5, expected, mask=rec_mask)
-                    tl.store(rec_ptr + 6, actual, mask=rec_mask)
+            expected = tl.load(mirror_ptr + slot * K + k, mask=mask, other=0)
+            bad = mask & (actual != expected)
+            num_bad = tl.sum(bad.to(tl.int64))
+            if num_bad > 0:
+                tl.atomic_add(counts_ptr + 1, num_bad)
+                first_bad = tl.min(tl.where(bad, pos, 2**31 - 1))
+                tl.atomic_min(first_bad_pos_ptr + row, first_bad)
+                rec = tl.atomic_add(counts_ptr + 0 * pos, 1, mask=bad)
+                rec_mask = bad & (rec < MAX_RECORDS)
+                rec_ptr = records_ptr + rec * 7
+                tl.store(rec_ptr, row + 0 * pos, mask=rec_mask)
+                tl.store(rec_ptr + 1, group_id + 0 * pos, mask=rec_mask)
+                tl.store(rec_ptr + 2, block, mask=rec_mask)
+                tl.store(rec_ptr + 3, token, mask=rec_mask)
+                tl.store(rec_ptr + 4, k + 0 * pos, mask=rec_mask)
+                tl.store(rec_ptr + 5, expected, mask=rec_mask)
+                tl.store(rec_ptr + 6, actual, mask=rec_mask)

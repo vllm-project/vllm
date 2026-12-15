@@ -11486,3 +11486,35 @@ def test_corrupted_kv_fails_requests_holding_it_and_evicts_it():
     blocks = scheduler.kv_cache_manager.block_pool.blocks
     assert blocks[block_ids[0]].block_hash is not None
     assert all(blocks[i].block_hash is None for i in block_ids[1:])
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+def test_loaded_kv_blocks_are_sent_to_workers(monkeypatch, is_async: bool):
+    """With the KV integrity check, workers are told which blocks a connector
+    loaded, with the first forward after (or during) the load. They verify the KV
+    of all others, so blocks of a local prefix hit must not be included."""
+    from tests.v1.kv_connector.unit.utils import create_model_runner_output
+
+    monkeypatch.setenv("VLLM_KV_INTEGRITY_CHECK_SAMPLES", "1")
+    scheduler = create_scheduler(
+        enable_prefix_caching=True,
+        use_kv_connector=mock_kv(matched_tokens=16, is_async=is_async),
+        block_size=16,
+    )
+    # The first request caches four blocks. The second hits them and loads the next.
+    for req_id, num_tokens, num_local_blocks in (("0", 64, 0), ("1", 96, 4)):
+        (request,) = create_requests(
+            num_requests=1, num_tokens=num_tokens, same_prompt=True, req_ids=[req_id]
+        )
+        scheduler.add_request(request)
+        output = scheduler.schedule()
+        if is_async:
+            assert output.loaded_kv_block_ids is None
+            scheduler.update_from_output(
+                output, create_model_runner_output([], finished_recving={req_id})
+            )
+            output = scheduler.schedule()
+        (block_ids,) = scheduler.kv_cache_manager.get_block_ids(req_id)
+        assert output.loaded_kv_block_ids == [[block_ids[num_local_blocks]]]
+        scheduler.update_from_output(output, create_model_runner_output([request]))
+        assert scheduler.schedule().loaded_kv_block_ids is None
