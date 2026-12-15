@@ -47,6 +47,7 @@ from vllm.model_executor.layers.linear import (
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.quantization.modelopt import ModelOptMxFp8Config
 from vllm.model_executor.layers.quantization.mxfp4 import Mxfp4Config
+from vllm.model_executor.model_loader.reload.types import WeightReloadValidator
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.utils import sequence_parallel_chunk
 from vllm.model_executor.utils import set_weight_attrs
@@ -245,7 +246,7 @@ class ErgoAiterMxfp4Experts(AiterMxfp4Experts):
         )
 
 
-class ErgoMoE(nn.Module):
+class ErgoMoE(nn.Module, WeightReloadValidator):
     """Sigmoid-routed ReLU² experts plus a tensor-parallel shared expert.
     Each expert's output is RMS-normalized with its own scale before the
     weighted sum."""
@@ -405,6 +406,14 @@ class ErgoMoE(nn.Module):
             getattr(param, "weight_loader", default_weight_loader)(param, weight)
             loaded.add(name)
         return loaded
+
+    def validate_weight_reload(self) -> None:
+        # The routes' weight copies are made once, and captured graphs hold them.
+        if self.akr_experts is not None or self.akr_shared is not None:
+            raise RuntimeError(
+                "Weight reload is unsupported with the Ergo amd_kernels MoE routes; "
+                'disable them with {"amd_kernels": {"enabled": false}}'
+            )
 
     def process_weights_after_loading(self) -> None:
         quant_method = self.experts.routed_experts.quant_method
