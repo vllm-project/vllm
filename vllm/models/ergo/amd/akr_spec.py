@@ -531,6 +531,10 @@ def _make_model_state_cls():
             return sampler, _make_rejection_sampler_cls()(rejection, verify)
 
         def compute_sample_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
+            markov = getattr(_SPECULATOR, "akr_sharded_markov", None)
+            if hasattr(markov, "poll_health"):
+                # FP32 sharded Markov chain: fail-stop on a peer timeout
+                markov.poll_health()
             verify, batch, self._step_batch = self.akr_verify, self._step_batch, None
             if verify is not None and verify.serve(hidden_states, batch):
                 # the sampler returns the served tokens; nothing reads these
@@ -865,7 +869,9 @@ def _bind_fp32_markov(spec, model, sharded: bool) -> None:
     from vllm.models.ergo.amd.akr_markov_fp32 import Fp32ShardedMarkov
 
     try:
-        spec.akr_sharded_markov = Fp32ShardedMarkov(spec, model, VOCAB_SHARD)
+        handle = Fp32ShardedMarkov(spec, model, VOCAB_SHARD)
+        handle.warm_up()
+        spec.akr_sharded_markov = handle
     except Exception as e:
         logger.exception("amd_kernels ergo_draft_markov_sharded failed")
         ROUTES.fail("ergo_draft_markov_sharded", f"{type(e).__name__}: {e}")

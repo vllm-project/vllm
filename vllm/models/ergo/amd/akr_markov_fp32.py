@@ -13,6 +13,9 @@ amd-kernels `Rank8Comm` block, mapped on every peer) and polls its own mailbox
 for the other ranks' words; the maximum word is the step's token on every rank.
 After the last step the shards are all-gathered once into the replicated
 draft-logits cache, so every verify sampler reads it unchanged.
+
+A combine that waits too long for a peer rank sets a health word; the model
+state checks it every step (asynchronous copy) and raises (fail-stop).
 """
 
 import torch
@@ -25,6 +28,8 @@ from vllm.v1.worker.gpu.spec_decode.draft_logits import draft_logits_row
 
 BLOCK = 1024
 # A mailbox word holds the token id in 18 bits: vocabularies up to 2**18.
+# Mailbox polls before a combine gives up on a peer rank and sets the health word.
+POLL_LIMIT = tl.constexpr(1 << 26)
 TAG_MOD = tl.constexpr((1 << 14) - 1)
 
 
@@ -98,6 +103,7 @@ def _combine_kernel(
     num_blocks,
     epoch_ptr,
     peers_ptr,
+    health_ptr,
     rank,
     max_rows,
     out_ptr,
@@ -141,8 +147,15 @@ def _combine_kernel(
     mb = tl.load(peers_ptr + rank).to(tl.pointer_type(tl.int64)) + slot + jj
     zero = tl.zeros([WORLD], dtype=tl.int64)
     got = tl.atomic_add(mb, zero, sem="relaxed", scope="sys")
-    while tl.sum((((got >> 18) & 0x3FFF) == tag).to(tl.int32), axis=0) < WORLD:
+    n = 0
+    while (tl.sum((((got >> 18) & 0x3FFF) == tag).to(tl.int32), axis=0) < WORLD) & (
+        n < POLL_LIMIT
+    ):
         got = tl.atomic_add(mb, zero, sem="relaxed", scope="sys")
+        n += 1
+    if n >= POLL_LIMIT:
+        # fail-stop: the host raises on the next step's health check
+        tl.atomic_xchg(health_ptr, step + 1, sem="relaxed")
     win = tl.max(got, axis=0)
     tok = (0x3FFFF - (win & 0x3FFFF)).to(tl.int64)
     tl.store(out_ptr + r * out_stride + step, tok)
@@ -228,6 +241,43 @@ class Fp32ShardedMarkov:
             1,
         )
         self.peers = torch.tensor(self.comm.bases, dtype=torch.int64, device=device)
+        self.health = torch.zeros(1, dtype=torch.int32, device=device)
+        self._health_host = torch.zeros(1, dtype=torch.int32).pin_memory()
+        self._health_event = torch.cuda.Event()
+        self._health_pending = False
+
+    def warm_up(self) -> None:
+        """Compile every kernel variant on every rank, then wait for all ranks,
+        so that no combine waits on a peer's compilation (a collective)."""
+        spec = self.spec
+        n = self.nspec
+        dev = self.health.device
+        base = torch.empty(1, n, self.vocab_local, dtype=torch.float32, device=dev)
+        bias = torch.empty(1, self.vocab_local, dtype=torch.float32, device=dev)
+        idx_map = spec.sample_idx_mapping[:n].view(1, n)
+        sample_pos = spec.sample_pos[:n].view(1, n)
+        self._steps(1, base, lambda i: bias, idx_map, sample_pos, warm=True)
+        torch.distributed.barrier(group=get_tp_group().cpu_group)
+
+    def poll_health(self) -> None:
+        """Raise if a combine timed out waiting for a peer rank: checks the
+        last asynchronous copy of the health word that has landed, then starts
+        the next one (no host sync)."""
+        if torch.cuda.is_current_stream_capturing():
+            return
+        if self._health_pending and self._health_event.query():
+            self._health_pending = False
+            step = int(self._health_host[0])
+            if step:
+                raise RuntimeError(
+                    "amd_kernels ergo_draft_markov_sharded: rank "
+                    f"{self.rank} timed out waiting for a peer rank at draft "
+                    f"step {step - 1}"
+                )
+        if not self._health_pending:
+            self._health_host.copy_(self.health, non_blocking=True)
+            self._health_event.record()
+            self._health_pending = True
 
     def __call__(self, num_reqs: int, head_hidden: torch.Tensor) -> bool:
         spec, model = self.spec, self.model
@@ -238,16 +288,37 @@ class Fp32ShardedMarkov:
         base = base.view(num_reqs, n_spec, -1)
         idx_map = spec.sample_idx_mapping[:num_sample].view(num_reqs, n_spec)
         sample_pos = spec.sample_pos[:num_sample].view(num_reqs, n_spec)
-        out = spec.draft_tokens
         prev = spec.input_buffers.input_ids[spec._anchor_idx[:num_reqs]]
         embed = self.embed[:num_reqs]
         torch.index_select(self.w1, 0, prev, out=embed)
+
+        def bias(i: int) -> torch.Tensor:
+            # as the stock loop's bias (`LogitsProcessor`, FP32 head)
+            return torch.mm(embed, self.w2_shard.t(), out_dtype=torch.float32)
+
+        self._steps(num_reqs, base, bias, idx_map, sample_pos, warm=False)
+        return True
+
+    def _steps(self, num_reqs, base, bias_fn, idx_map, sample_pos, warm) -> None:
+        """Launch (or with `warm`, only compile) the chain's kernels."""
+
+        def launch(kernel, grid, *args, **kwargs):
+            if warm:
+                kernel.warmup(*args, grid=grid, **kwargs)
+            else:
+                kernel[grid](*args, **kwargs)
+
+        spec = self.spec
+        n_spec = self.nspec
+        num_sample = num_reqs * n_spec
+        out = spec.draft_tokens
         cache = self.cache_local
         for i in range(n_spec):
-            # as the stock loop's bias (`LogitsProcessor`, FP32 head)
-            bias = torch.mm(embed, self.w2_shard.t(), out_dtype=torch.float32)
+            bias = bias_fn(i)
             base_i = base[:, i]
-            _round_kernel[(num_reqs, self.num_blocks)](
+            launch(
+                _round_kernel,
+                (num_reqs, self.num_blocks),
                 base_i,
                 base_i.stride(0),
                 bias,
@@ -271,13 +342,16 @@ class Fp32ShardedMarkov:
                 USE_FP64=False,
                 BUMP_EPOCH=i == 0,
             )
-            _combine_kernel[(num_reqs,)](
+            launch(
+                _combine_kernel,
+                (num_reqs,),
                 self.pv,
                 self.pi,
                 self.pv.stride(0),
                 self.num_blocks,
                 self.epoch,
                 self.peers,
+                self.health,
                 self.rank,
                 self.max_rows,
                 out,
@@ -295,10 +369,15 @@ class Fp32ShardedMarkov:
         # The draft distribution the verify sampler reads: every rank's biased
         # logits, in the replicated cache.
         local = cache[:num_reqs].view(num_sample, self.vocab_local)
-        full = tensor_model_parallel_all_gather(local, dim=-1)
+        if warm:
+            full = local.new_empty(num_sample, self.vocab)
+        else:
+            full = tensor_model_parallel_all_gather(local, dim=-1)
         dl = spec.draft_logits
         vals = dl.values
-        _cache_copy_kernel[(num_sample, triton.cdiv(self.vocab, 8192))](
+        launch(
+            _cache_copy_kernel,
+            (num_sample, triton.cdiv(self.vocab, 8192)),
             full,
             full.stride(0),
             vals,
@@ -311,4 +390,3 @@ class Fp32ShardedMarkov:
             NSPEC=n_spec,
             BLOCK_SIZE=8192,
         )
-        return True
