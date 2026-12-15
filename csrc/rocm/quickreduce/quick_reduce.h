@@ -49,23 +49,16 @@ allreduce_prototype_twoshot(T const* A, T* B, uint32_t N, uint32_t num_blocks,
   }
 }
 
-#define TWOSHOT_LAUNCH(__kernel, __codec, __world_size)                     \
+#define TWOSHOT_LAUNCH_CODEC(__codec, __range_safe_codec, __world_size)     \
   {                                                                         \
-    using LineCodec = __codec<T, __world_size>;                             \
-    using AllReduceKernel = __kernel<T, LineCodec>;                         \
+    using LineCodec =                                                       \
+        std::conditional_t<range_safe, __range_safe_codec<T, __world_size>, \
+                           __codec<T, __world_size>>;                       \
+    using AllReduceKernel = AllReduceTwoshot<T, LineCodec>;                 \
     hipLaunchKernelGGL((allreduce_prototype_twoshot<AllReduceKernel, T>),   \
                        dim3(grid), dim3(kBlockTwoShot), 0, stream, A, B, N, \
                        num_blocks, rank, dbuffer_list, data_offset,         \
                        d_flag_counters, this->kMaxProblemSize);             \
-  }
-
-// BF16 inputs with range_safe use the range-safe codec.
-#define TWOSHOT_LAUNCH_CODEC(__codec, __range_safe_codec, __world_size) \
-  if constexpr (range_safe) {                                           \
-    TWOSHOT_LAUNCH(AllReduceTwoshotRangeSafe, __range_safe_codec,       \
-                   __world_size)                                        \
-  } else {                                                              \
-    TWOSHOT_LAUNCH(AllReduceTwoshot, __codec, __world_size)             \
   }
 
 #define TWOSHOT_DISPATCH(__codec, __range_safe_codec)    \

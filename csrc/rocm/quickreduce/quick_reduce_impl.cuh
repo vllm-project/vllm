@@ -6,7 +6,24 @@
 
 namespace quickreduce {
 
+// The codec chooses the register representation for one eight-value atom.
+// Input and output tiles stay packed regardless of the accumulator precision.
+template <typename T>
+struct PackedAccumulator {
+  using Atom = int32x4_t;
+  static constexpr bool kPacked = true;
+
+  template <int N>
+  static __quickreduce_device_inline__ void add(Atom (&sum)[N], Atom* values) {
+    for (int i = 0; i < N; i++) {
+      packed_assign_add<T>(&sum[i], &values[i]);
+    }
+  }
+};
+
 struct CodecBase {
+  static constexpr int kRanksPerStep = 1;
+
   const int thread;
   const int rank;
   const int group_leader;
@@ -21,6 +38,7 @@ struct CodecBase {
 // Default full precision codec.
 template <typename T, int world_size>
 struct CodecFP : public CodecBase {
+  using Accumulator = PackedAccumulator<T>;
   static constexpr int kWorldSize = world_size;
   static constexpr int kRankAtoms = kAtoms / kWorldSize;
 
@@ -60,7 +78,11 @@ struct CodecFP : public CodecBase {
 // kThreadGroupSize.
 template <typename T, int world_size>
 struct CodecQ4 : public CodecBase {
+  using Accumulator = PackedAccumulator<T>;
   static constexpr int kWorldSize = world_size;
+  // Unrolling both TP2 FP16 receives saves a payload wait per rank on gfx942.
+  static constexpr int kRanksPerStep =
+      std::is_same_v<T, half> && kWorldSize == 2 ? 2 : CodecBase::kRanksPerStep;
 
   // Codec tile size process by this workgroup.
   // Each threads processes a fragment of fp16x8_t (16B),
@@ -213,6 +235,7 @@ struct CodecQ4 : public CodecBase {
 // matching the structure of CodecQ4. Signed range is [-4, +3].
 template <typename T, int world_size>
 struct CodecQ3 : public CodecBase {
+  using Accumulator = PackedAccumulator<T>;
   static constexpr int kWorldSize = world_size;
 
   // Layout per quantization block (32 values = 8 threads * 4 fp16x2 lanes):
@@ -374,6 +397,7 @@ struct CodecQ3 : public CodecBase {
 // kThreadGroupSize.
 template <typename T, int world_size>
 struct CodecQ6 : public CodecBase {
+  using Accumulator = PackedAccumulator<T>;
   static constexpr int kWorldSize = world_size;
 
   // Codec tile size process by this workgroup.
@@ -550,6 +574,7 @@ struct CodecQ6 : public CodecBase {
 // kThreadGroupSize.
 template <typename T, int world_size>
 struct CodecQ8 : public CodecBase {
+  using Accumulator = PackedAccumulator<T>;
   static constexpr int kWorldSize = world_size;
 
   // Codec tile size process by this workgroup.
@@ -706,7 +731,12 @@ template <typename T, class Codec>
 struct AllReduceTwoshot {
   static_assert(sizeof(T) == 2);
 
+  using Accumulator = typename Codec::Accumulator;
+  using Atom = typename Accumulator::Atom;
   static constexpr int kWorldSize = Codec::kWorldSize;
+  static constexpr int kRankAtoms = Codec::kRankAtoms;
+  static constexpr int kRanksPerStep = Codec::kRanksPerStep;
+  static_assert(kRanksPerStep > 0 && kWorldSize % kRanksPerStep == 0);
 
   __device__ static void run(
       T const* __restrict__ input, T* __restrict__ output,
@@ -747,7 +777,15 @@ struct AllReduceTwoshot {
       int32x4_t* send_buffer =
           reinterpret_cast<int32x4_t*>(buffer_list[r] + comm_data0_offset +
                                        rank * Codec::kRankTransmittedTileSize);
-      codec.send(send_buffer, &tA[r * Codec::kRankAtoms]);
+      if constexpr (Accumulator::kPacked) {
+        codec.send(send_buffer, &tA[r * kRankAtoms]);
+      } else {
+        Atom values[kRankAtoms];
+        for (int k = 0; k < kRankAtoms; k++) {
+          Accumulator::load(values[k], tA[r * kRankAtoms + k]);
+        }
+        codec.send(send_buffer, values);
+      }
     }
 
     __syncthreads();
@@ -759,7 +797,7 @@ struct AllReduceTwoshot {
     }
     // --------------------------------------------------------
     // Phase-1B: Reduce the segment data from the communication buffers.
-    int32x4_t tR[Codec::kRankAtoms] = {};
+    Atom tR[kRankAtoms] = {};
     {
       // Read the data from the communication buffer.
       int32x4_t* recv_buffer =
@@ -767,18 +805,25 @@ struct AllReduceTwoshot {
       uint32_t* flag_ptr =
           reinterpret_cast<uint32_t*>(rank_buffer + comm_flags0_offset);
 
-      for (int r = 0; r < kWorldSize; r++) {
-        // Wait for the flags to be set.
-        if (thread == 0) {
-          wait_sync_flag(&flag_ptr[r], flag_color);
-        }
-        __syncthreads();
+      for (int r = 0; r < kWorldSize; r += kRanksPerStep) {
+#pragma unroll
+        for (int i = 0; i < kRanksPerStep; i++) {
+          if (thread == 0) {
+            wait_sync_flag(&flag_ptr[r + i], flag_color);
+          }
+          __syncthreads();
 
-        // note: we reuse tA as temp buffer here
-        codec.recv(&recv_buffer, tA);
-
-        for (int i = 0; i < Codec::kRankAtoms; i++) {
-          packed_assign_add<T>(&tR[i], &tA[i]);
+          if constexpr (Accumulator::kPacked) {
+            // The packed input tile is dead; reuse it for each decoded rank.
+            codec.recv(&recv_buffer, tA);
+            Accumulator::add(tR, tA);
+          } else {
+            Atom values[kRankAtoms];
+            codec.recv(&recv_buffer, values);
+            for (int k = 0; k < kRankAtoms; k++) {
+              Accumulator::add(tR[k], values[k]);
+            }
+          }
         }
       }
     }
@@ -815,7 +860,15 @@ struct AllReduceTwoshot {
         __syncthreads();
 
         // Gather all reduced and final rank segments into tA.
-        codec.recv(&recv_buffer, &tA[r * Codec::kRankAtoms]);
+        if constexpr (Accumulator::kPacked) {
+          codec.recv(&recv_buffer, &tA[r * kRankAtoms]);
+        } else {
+          Atom values[kRankAtoms];
+          codec.recv(&recv_buffer, values);
+          for (int k = 0; k < kRankAtoms; k++) {
+            tA[r * kRankAtoms + k] = Accumulator::store(values[k]);
+          }
+        }
       }
     }
 
@@ -864,6 +917,23 @@ __quickreduce_device_inline__ int32x4_t f32_to_bf16x8(float const* v) {
   return a;
 }
 
+struct RangeSafeAccumulator {
+  using Atom = float[8];
+  static constexpr bool kPacked = false;
+
+  static __quickreduce_device_inline__ void load(Atom& dst, int32x4_t src) {
+    bf16x8_to_f32(src, dst);
+  }
+
+  static __quickreduce_device_inline__ void add(Atom& sum, const Atom& value) {
+    for (int j = 0; j < 8; j++) sum[j] += value[j];
+  }
+
+  static __quickreduce_device_inline__ int32x4_t store(const Atom& value) {
+    return f32_to_bf16x8(value);
+  }
+};
+
 // Orders floats by magnitude as unsigned ints and keeps the sign in bit 0, so
 // one integer max finds the signed value of largest magnitude.
 __quickreduce_device_inline__ uint32_t magnitude_key(float f) {
@@ -879,6 +949,7 @@ __quickreduce_device_inline__ float key_value(uint32_t k) {
 template <typename T, int world_size>
 struct CodecRangeSafeFP : public CodecFP<T, world_size> {
   static_assert(std::is_same<T, nv_bfloat16>::value);
+  using Accumulator = RangeSafeAccumulator;
   using Base = CodecFP<T, world_size>;
   using Base::kRankAtoms;
   using Base::thread;
@@ -909,6 +980,7 @@ struct CodecRangeSafeFP : public CodecFP<T, world_size> {
 template <typename T, int world_size, int kBits, class Layout>
 struct CodecRangeSafeQ : public CodecBase {
   static_assert(std::is_same<T, nv_bfloat16>::value);
+  using Accumulator = RangeSafeAccumulator;
   static_assert(kBits == 8 || kBits == 6 || kBits == 4 || kBits == 3);
   static constexpr int kWorldSize = world_size;
   static constexpr int kRankAtoms = Layout::kRankAtoms;
@@ -1081,144 +1153,5 @@ template <typename T, int ws>
 using CodecRangeSafeQ4 = CodecRangeSafeQ<T, ws, 4, CodecQ4<T, ws>>;
 template <typename T, int ws>
 using CodecRangeSafeQ3 = CodecRangeSafeQ<T, ws, 3, CodecQ3<T, ws>>;
-
-// Twoshot All Reduce with a range-safe codec: the same protocol as
-// AllReduceTwoshot, with codec values and partial sums in FP32.
-template <typename T, class Codec>
-struct AllReduceTwoshotRangeSafe {
-  static_assert(std::is_same<T, nv_bfloat16>::value);
-
-  static constexpr int kWorldSize = Codec::kWorldSize;
-  static constexpr int kRankAtoms = Codec::kRankAtoms;
-
-  __device__ static void run(
-      T const* __restrict__ input, T* __restrict__ output,
-      uint32_t const N,                    // number of elements
-      int const block,                     // block index
-      int const rank,                      // rank index
-      uint8_t** __restrict__ buffer_list,  // communication buffers
-      uint32_t const data_offset,          // offset to start of the data buffer
-      uint32_t flag_color, int64_t data_size_per_phase) {
-    // Topology
-    int thread = threadIdx.x + threadIdx.y * kWavefront;
-    uint8_t* rank_buffer = buffer_list[rank];
-    Codec codec(thread, rank);
-    int block_id = blockIdx.x;
-    // --------------------------------------------------------
-    // Read input into registers
-    int32x4_t tA[kAtoms];
-
-    BufferResource src_buffer(const_cast<T*>(input), N * sizeof(T));
-    uint32_t src_offset = block * kTileSize + thread * sizeof(int32x4_t);
-
-    for (int i = 0; i < kAtoms; i++) {
-      tA[i] = buffer_load_dwordx4(src_buffer.descriptor, src_offset, 0, 0);
-      src_offset += kAtomStride * sizeof(int32x4_t);
-    }
-
-    // --------------------------------------------------------
-    // Phase-1A: Write segment data into the communication buffer of the target
-    // rank responsible for this segment.
-    uint32_t comm_data0_offset =
-        data_offset + block_id * Codec::kTransmittedTileSize;
-    uint32_t comm_data1_offset = data_size_per_phase + comm_data0_offset;
-
-    uint32_t comm_flags0_offset = block_id * (kWorldSize * sizeof(uint32_t));
-    uint32_t comm_flags1_offset = (data_offset / 2) + comm_flags0_offset;
-
-    for (int r = 0; r < kWorldSize; r++) {
-      int32x4_t* send_buffer =
-          reinterpret_cast<int32x4_t*>(buffer_list[r] + comm_data0_offset +
-                                       rank * Codec::kRankTransmittedTileSize);
-      float v[kRankAtoms][8];
-      for (int k = 0; k < kRankAtoms; k++) {
-        bf16x8_to_f32(tA[r * kRankAtoms + k], v[k]);
-      }
-      codec.send(send_buffer, v);
-    }
-
-    __syncthreads();
-    if (thread < kWorldSize) {
-      int r = thread;
-      uint32_t* flag_ptr = reinterpret_cast<uint32_t*>(
-          buffer_list[r] + comm_flags0_offset + rank * sizeof(uint32_t));
-      set_sync_flag(flag_ptr, flag_color);
-    }
-    // --------------------------------------------------------
-    // Phase-1B: Reduce the segment data from the communication buffers.
-    float tR[kRankAtoms][8] = {};
-    {
-      // Read the data from the communication buffer.
-      int32x4_t* recv_buffer =
-          reinterpret_cast<int32x4_t*>(rank_buffer + comm_data0_offset);
-      uint32_t* flag_ptr =
-          reinterpret_cast<uint32_t*>(rank_buffer + comm_flags0_offset);
-
-      for (int r = 0; r < kWorldSize; r++) {
-        // Wait for the flags to be set.
-        if (thread == 0) {
-          wait_sync_flag(&flag_ptr[r], flag_color);
-        }
-        __syncthreads();
-
-        float v[kRankAtoms][8];
-        codec.recv(&recv_buffer, v);
-        for (int k = 0; k < kRankAtoms; k++) {
-          for (int j = 0; j < 8; j++) tR[k][j] += v[k][j];
-        }
-      }
-    }
-
-    // Phase-2: Write the reduced segment to every other rank
-    for (int r = 0; r < kWorldSize; r++) {
-      int32x4_t* send_buffer =
-          reinterpret_cast<int32x4_t*>(buffer_list[r] + comm_data1_offset +
-                                       rank * Codec::kRankTransmittedTileSize);
-      codec.send(send_buffer, tR);
-    }
-
-    __syncthreads();
-    if (thread < kWorldSize) {
-      int r = thread;
-      uint32_t* flag_ptr = reinterpret_cast<uint32_t*>(
-          buffer_list[r] + comm_flags1_offset + rank * sizeof(uint32_t));
-      set_sync_flag(flag_ptr, flag_color);
-    }
-
-    // Phase-2: Read the gather segments from the rank's communication buffer.
-    {
-      // Read the data from the communication buffer.
-      int32x4_t* recv_buffer =
-          reinterpret_cast<int32x4_t*>(rank_buffer + comm_data1_offset);
-      uint32_t* flag_ptr =
-          reinterpret_cast<uint32_t*>(rank_buffer + comm_flags1_offset);
-
-      for (int r = 0; r < kWorldSize; r++) {
-        // Wait for the flags to be set.
-        if (thread == 0) {
-          wait_sync_flag(&flag_ptr[r], flag_color);
-        }
-        __syncthreads();
-
-        // Gather all reduced and final rank segments into tA.
-        float v[kRankAtoms][8];
-        codec.recv(&recv_buffer, v);
-        for (int k = 0; k < kRankAtoms; k++) {
-          tA[r * kRankAtoms + k] = f32_to_bf16x8(v[k]);
-        }
-      }
-    }
-
-    // --------------------------------------------------------
-    // Write the result to output.
-    BufferResource dst_buffer(output, N * sizeof(T));
-    uint32_t dst_offset = block * kTileSize + thread * sizeof(int32x4_t);
-
-    for (int i = 0; i < kAtoms; i++) {
-      buffer_store_dwordx4(tA[i], dst_buffer.descriptor, dst_offset, 0, 0);
-      dst_offset += kAtomStride * sizeof(int32x4_t);
-    }
-  }
-};
 
 }  // namespace quickreduce

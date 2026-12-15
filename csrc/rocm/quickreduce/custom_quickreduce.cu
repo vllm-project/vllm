@@ -111,42 +111,37 @@ int64_t qr_max_size() {
   return static_cast<int64_t>(std::numeric_limits<int32_t>::max()) + 1;
 }
 
-  #define INSTANTIATE_FOR_WORLDSIZE(Kernel, T, Codec)    \
-    template struct quickreduce::Kernel<T, Codec<T, 2>>; \
-    template struct quickreduce::Kernel<T, Codec<T, 4>>; \
-    template struct quickreduce::Kernel<T, Codec<T, 8>>;
+  #define INSTANTIATE_FOR_WORLDSIZE(T, Codec)                      \
+    template struct quickreduce::AllReduceTwoshot<T, Codec<T, 2>>; \
+    template struct quickreduce::AllReduceTwoshot<T, Codec<T, 4>>; \
+    template struct quickreduce::AllReduceTwoshot<T, Codec<T, 8>>;
 
   // INT3 (CodecQ3) is restricted to TP2 only, so we only instantiate the
   // world_size == 2 kernel for it.
-  #define INSTANTIATE_FOR_WORLDSIZE_TP2_ONLY(Kernel, T, Codec) \
-    template struct quickreduce::Kernel<T, Codec<T, 2>>;
+  #define INSTANTIATE_FOR_WORLDSIZE_TP2_ONLY(T, Codec) \
+    template struct quickreduce::AllReduceTwoshot<T, Codec<T, 2>>;
 
-INSTANTIATE_FOR_WORLDSIZE(AllReduceTwoshot, quickreduce::nv_bfloat16,
-                          quickreduce::CodecFP)
-INSTANTIATE_FOR_WORLDSIZE(AllReduceTwoshot, quickreduce::nv_bfloat16,
-                          quickreduce::CodecQ4)
-INSTANTIATE_FOR_WORLDSIZE(AllReduceTwoshot, quickreduce::nv_bfloat16,
-                          quickreduce::CodecQ6)
-INSTANTIATE_FOR_WORLDSIZE(AllReduceTwoshot, quickreduce::nv_bfloat16,
-                          quickreduce::CodecQ8)
-INSTANTIATE_FOR_WORLDSIZE_TP2_ONLY(AllReduceTwoshot, quickreduce::nv_bfloat16,
+INSTANTIATE_FOR_WORLDSIZE(quickreduce::nv_bfloat16, quickreduce::CodecFP)
+INSTANTIATE_FOR_WORLDSIZE(quickreduce::nv_bfloat16, quickreduce::CodecQ4)
+INSTANTIATE_FOR_WORLDSIZE(quickreduce::nv_bfloat16, quickreduce::CodecQ6)
+INSTANTIATE_FOR_WORLDSIZE(quickreduce::nv_bfloat16, quickreduce::CodecQ8)
+INSTANTIATE_FOR_WORLDSIZE_TP2_ONLY(quickreduce::nv_bfloat16,
                                    quickreduce::CodecQ3)
-INSTANTIATE_FOR_WORLDSIZE(AllReduceTwoshotRangeSafe, quickreduce::nv_bfloat16,
+INSTANTIATE_FOR_WORLDSIZE(quickreduce::nv_bfloat16,
                           quickreduce::CodecRangeSafeFP)
-INSTANTIATE_FOR_WORLDSIZE(AllReduceTwoshotRangeSafe, quickreduce::nv_bfloat16,
+INSTANTIATE_FOR_WORLDSIZE(quickreduce::nv_bfloat16,
                           quickreduce::CodecRangeSafeQ4)
-INSTANTIATE_FOR_WORLDSIZE(AllReduceTwoshotRangeSafe, quickreduce::nv_bfloat16,
+INSTANTIATE_FOR_WORLDSIZE(quickreduce::nv_bfloat16,
                           quickreduce::CodecRangeSafeQ6)
-INSTANTIATE_FOR_WORLDSIZE(AllReduceTwoshotRangeSafe, quickreduce::nv_bfloat16,
+INSTANTIATE_FOR_WORLDSIZE(quickreduce::nv_bfloat16,
                           quickreduce::CodecRangeSafeQ8)
-INSTANTIATE_FOR_WORLDSIZE_TP2_ONLY(AllReduceTwoshotRangeSafe,
-                                   quickreduce::nv_bfloat16,
+INSTANTIATE_FOR_WORLDSIZE_TP2_ONLY(quickreduce::nv_bfloat16,
                                    quickreduce::CodecRangeSafeQ3)
 
-INSTANTIATE_FOR_WORLDSIZE(AllReduceTwoshot, half, quickreduce::CodecFP)
-INSTANTIATE_FOR_WORLDSIZE(AllReduceTwoshot, half, quickreduce::CodecQ4)
-INSTANTIATE_FOR_WORLDSIZE(AllReduceTwoshot, half, quickreduce::CodecQ6)
-INSTANTIATE_FOR_WORLDSIZE(AllReduceTwoshot, half, quickreduce::CodecQ8)
-INSTANTIATE_FOR_WORLDSIZE_TP2_ONLY(AllReduceTwoshot, half, quickreduce::CodecQ3)
+INSTANTIATE_FOR_WORLDSIZE(half, quickreduce::CodecFP)
+INSTANTIATE_FOR_WORLDSIZE(half, quickreduce::CodecQ4)
+INSTANTIATE_FOR_WORLDSIZE(half, quickreduce::CodecQ6)
+INSTANTIATE_FOR_WORLDSIZE(half, quickreduce::CodecQ8)
+INSTANTIATE_FOR_WORLDSIZE_TP2_ONLY(half, quickreduce::CodecQ3)
 
 #endif  // USE_ROCM
