@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::num::NonZeroU32;
+use std::num::{NonZeroU32, NonZeroUsize};
 use std::str::FromStr;
 use std::time::Duration;
 
@@ -277,6 +277,8 @@ pub struct TlsConfig {
     /// OpenSSL cipher string for TLS 1.2 and below, mirroring Python's
     /// `ssl.set_ciphers`. `None` keeps the forward-secret AEAD default.
     pub ciphers: Option<String>,
+    /// Reload the TLS certificate/key/CA when the files change.
+    pub enable_ssl_refresh: bool,
 }
 
 impl TlsConfig {
@@ -425,6 +427,8 @@ pub struct ServerConfig {
     pub mm_processor_kwargs: HashMap<String, Value>,
     /// Which media sources a request may name besides inline data.
     pub media_access: MediaAccess,
+    /// How many requests may prepare media at once.
+    pub media_concurrency: NonZeroUsize,
     /// How to serialize `message.content` for chat-template rendering.
     pub chat_template_content_format: ChatTemplateContentFormatOption,
     /// Optional maximum number of top log probabilities accepted by the

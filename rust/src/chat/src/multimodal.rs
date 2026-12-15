@@ -70,6 +70,9 @@ use self::video::FrameSampler;
 /// SHM sender with the layout facts owned by each cached media entry.
 pub type MmProcessorCache = MmProcessorShmCache<MmCacheItem>;
 
+/// One request's pins on the [`MmProcessorCache`] items its media uses.
+pub type MmCachePins = vllm_mm_cache::MmCachePins<MmCacheItem>;
+
 /// One prepared media item as the SHM processor cache takes and returns it.
 ///
 /// The item goes to SHM, and the engine receives an address item in its
@@ -728,7 +731,7 @@ pub(crate) async fn finalize_rendered_prompt(
     rendered: RenderedPrompt,
     info: Option<&MultimodalModelInfo>,
     model_dtype: ModelDtype,
-    mm_cache: Option<&MmProcessorCache>,
+    mm_cache: Option<&MmCachePins>,
 ) -> Result<(Prompt, Option<MmFeatures>)> {
     let media_parts = extract_media_parts(request, rendered.media_order.as_deref())?;
     if media_parts.is_empty() {
@@ -958,7 +961,7 @@ impl MultimodalModelInfo {
         media_parts: Vec<MediaContentPart>,
         prompt_token_ids: &mut Vec<u32>,
         model_dtype: ModelDtype,
-        mm_cache: Option<&MmProcessorCache>,
+        mm_cache: Option<&MmCachePins>,
     ) -> Result<()> {
         let start = features
             .iter()
@@ -1008,7 +1011,7 @@ impl MultimodalModelInfo {
         media_parts: Vec<MediaContentPart>,
         prompt_token_ids: &mut Vec<u32>,
         model_dtype: ModelDtype,
-        mm_cache: Option<&MmProcessorCache>,
+        mm_cache: Option<&MmCachePins>,
     ) -> Result<MmFeatures> {
         if media_parts.is_empty() {
             return Ok(Vec::new());
@@ -1030,7 +1033,7 @@ impl MultimodalModelInfo {
         media_parts: Vec<MediaContentPart>,
         prompt_token_ids: &mut Vec<u32>,
         model_dtype: ModelDtype,
-        mm_cache: Option<&MmProcessorCache>,
+        mm_cache: Option<&MmCachePins>,
     ) -> Result<MmFeatures> {
         self.validate_mm_limits(&media_parts)?;
         for modality in media_parts.iter().filter_map(media_part_limit_modality) {

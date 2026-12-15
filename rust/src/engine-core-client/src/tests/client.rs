@@ -4082,6 +4082,7 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
         lines.next().expect("missing SimpleCPUOffload stats fixture line");
     let kv_offload_stats_hex = lines.next().expect("missing kv offload stats fixture line");
     let hisparse_stats_hex = lines.next().expect("missing HiSparse stats fixture line");
+    let hf3fs_stats_hex = lines.next().expect("missing HF3FS stats fixture line");
     let inline_packed_logprobs_frames =
         lines.next().expect("missing inline packed logprobs fixture line");
     let multipart_packed_logprobs_frames =
@@ -4246,11 +4247,11 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
                         ),
                         aux_objects: Some(
                             [
-                                (
-                                    "job/@none/ab",
-                                    0,
-                                    16,
-                                ),
+                                AuxObject {
+                                    key: "job/@none/ab",
+                                    start: 0,
+                                    end: 16,
+                                },
                             ],
                         ),
                     },
@@ -4367,6 +4368,13 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
         KvConnectorStats::HiSparse(stats) if stats.host_to_device_bytes == [8192, 4096]
     ));
 
+    let hf3fs_stats: KvConnectorStats =
+        rmp_serde::from_slice(&hex::decode(hf3fs_stats_hex).unwrap()).unwrap();
+    assert!(matches!(
+        hf3fs_stats,
+        KvConnectorStats::Hf3fs(stats) if stats.num_failed_load == 2
+    ));
+
     let multi_connector_stats: KvConnectorStats =
         rmp_serde::from_slice(&hex::decode(multi_connector_stats_hex).unwrap()).unwrap();
     let KvConnectorStats::Multi(multi_connector_stats) = multi_connector_stats else {
@@ -4379,6 +4387,7 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
     assert!(multi_connector_stats.simple_cpu_offload.is_some());
     assert!(multi_connector_stats.offloading.is_some());
     assert!(multi_connector_stats.hisparse.is_some());
+    assert!(multi_connector_stats.hf3fs.is_some());
     assert!(multi_connector_stats.other.contains_key("UnsupportedConnector"));
     let nixl_stats = multi_connector_stats.nixl.as_ref().expect("NIXL stats decode");
     assert_eq!(nixl_stats.num_failed_handshakes, [1]);
@@ -4451,6 +4460,13 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
         "vllm:hisparse_host_block_reuse_gap_seconds_count{model_name=\"test-model\",\
          engine=\"0\"} 2"
     ));
+    assert!(rendered_metrics.contains(
+        "vllm:hf3fs_save_duration_seconds_count{model_name=\"test-model\",engine=\"0\"} 2"
+    ));
+    assert!(
+        rendered_metrics
+            .contains("vllm:hf3fs_num_failed_load_total{model_name=\"test-model\",engine=\"0\"} 2")
+    );
 
     let simple_cpu_offload_stats: KvConnectorStats =
         rmp_serde::from_slice(&hex::decode(simple_cpu_offload_stats_hex).unwrap()).unwrap();
@@ -4560,6 +4576,7 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
     legacy_ready.as_object_mut().unwrap().remove("supports_prompt_logprobs");
     legacy_ready.as_object_mut().unwrap().remove("allow_missing_mm_embeddings");
     legacy_ready.as_object_mut().unwrap().remove("is_kv_consumer");
+    legacy_ready.as_object_mut().unwrap().remove("writes_aux_objects");
     legacy_ready.as_object_mut().unwrap().remove("max_mm_embeds_per_request");
     legacy_ready.as_object_mut().unwrap().remove("device_type");
     legacy_ready.as_object_mut().unwrap().remove("kv_connectors");
@@ -4570,6 +4587,7 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
     assert!(legacy_ready.supports_prompt_logprobs);
     assert!(!legacy_ready.allow_missing_mm_embeddings);
     assert!(!legacy_ready.is_kv_consumer);
+    assert!(!legacy_ready.writes_aux_objects);
     assert!(legacy_ready.max_mm_embeds_per_request.is_none());
     assert!(legacy_ready.device_type.is_none());
     assert!(legacy_ready.kv_connectors.is_empty());
@@ -4589,6 +4607,7 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
     assert!(!ready_response.supports_prompt_logprobs);
     assert!(ready_response.allow_missing_mm_embeddings);
     assert!(ready_response.is_kv_consumer);
+    assert!(ready_response.writes_aux_objects);
     assert_eq!(ready_response.max_mm_embeds_per_request, Some(16384));
     assert_eq!(ready_response.device_type.as_deref(), Some("cpu"));
     assert_eq!(

@@ -12,6 +12,10 @@ use thiserror_ext::AsReport as _;
 use vllm_tokenizer::test_utils::TestTokenizer;
 
 use super::*;
+use crate::ChatRequestProcessor;
+use crate::backend::{ChatBackend, NewChatOutputProcessorOptions};
+use crate::output::DynChatOutputProcessor;
+use crate::renderer::{ChatRenderer, DynChatRenderer};
 use crate::request::ChatMessage;
 
 pub(super) const QWEN3_IMAGE_PAD_ID: u32 = 151655;
@@ -156,7 +160,7 @@ fn test_png() -> MediaContentPart {
     png_part(format!("data:image/png;base64,{TEST_PNG_BASE64}"), None)
 }
 
-fn test_shm_cache(max_object_size: usize) -> MmProcessorCache {
+fn test_shm_cache(max_object_size: usize) -> Arc<MmProcessorCache> {
     let cache = MmProcessorCache::create(vllm_mm_cache::MmCacheConfig {
         shm_name: vllm_mm_cache::MmCacheConfig::unique_shm_name(),
         data_buffer_size: 16 * 1024 * 1024,
@@ -164,7 +168,7 @@ fn test_shm_cache(max_object_size: usize) -> MmProcessorCache {
     })
     .unwrap();
     cache.set_n_readers(1);
-    cache
+    Arc::new(cache)
 }
 
 fn is_address_item(item: &MmKwargsItem) -> bool {
@@ -175,12 +179,13 @@ fn is_address_item(item: &MmKwargsItem) -> bool {
 async fn prepare(
     info: &MultimodalModelInfo,
     parts: Vec<MediaContentPart>,
-    cache: Option<&MmProcessorCache>,
+    cache: Option<&Arc<MmProcessorCache>>,
 ) -> Result<(Vec<u32>, MmFeatures)> {
     let mut tokens = vec![1];
     tokens.extend(parts.iter().flat_map(|_| [QWEN3_IMAGE_PAD_ID, 2]));
+    let pins = cache.map(|cache| cache.pins());
     let features =
-        (info.prepare_multimodal(parts, &mut tokens, ModelDtype::Float32, cache)).await?;
+        (info.prepare_multimodal(parts, &mut tokens, ModelDtype::Float32, pins.as_ref())).await?;
     Ok((tokens, features))
 }
 
@@ -1288,4 +1293,120 @@ fn limit_map_round_trips_without_emitting_a_null_count() {
     let encoded = serde_json::to_string(&parse_limits(source)).expect("map should serialize");
 
     assert_eq!(encoded, source);
+}
+
+/// Renderer producing one `<|image_pad|>` placeholder for the request's
+/// single image part.
+struct PadRenderer;
+
+impl ChatRenderer for PadRenderer {
+    fn render(&self, _request: &ChatRequest) -> Result<RenderedPrompt> {
+        Ok(RenderedPrompt {
+            prompt: Prompt::Text("a<|image_pad|>b".to_string()),
+            media_order: None,
+            effective_template_kwargs: HashMap::new(),
+        })
+    }
+}
+
+struct MmTestBackend {
+    info: MultimodalModelInfo,
+}
+
+impl ChatBackend for MmTestBackend {
+    fn chat_renderer(&self) -> DynChatRenderer {
+        Arc::new(PadRenderer)
+    }
+
+    fn multimodal_model_info(&self) -> Option<&MultimodalModelInfo> {
+        Some(&self.info)
+    }
+
+    fn new_chat_output_processor(
+        &self,
+        _request: &mut ChatRequest,
+        _options: NewChatOutputProcessorOptions,
+    ) -> Result<DynChatOutputProcessor> {
+        Err(Error::ChatTemplate(
+            "test backend has no output processor".to_string(),
+        ))
+    }
+}
+
+fn image_request() -> ChatRequest {
+    ChatRequest {
+        messages: vec![ChatMessage::user(vec![
+            ChatContentPart::text("describe"),
+            ChatContentPart::ImageUrl {
+                image_url: format!("data:image/png;base64,{TEST_PNG_BASE64}"),
+                detail: None,
+                uuid: None,
+            },
+        ])],
+        ..ChatRequest::for_test()
+    }
+}
+
+#[tokio::test]
+async fn prepare_for_tokenization_bypasses_mm_processor_cache() {
+    let cache = test_shm_cache(4 * 1024 * 1024);
+    let processor = ChatRequestProcessor {
+        mm_processor_cache: Some(Arc::clone(&cache)),
+        ..ChatRequestProcessor::new(
+            Arc::new(MmTestBackend {
+                info: qwen3_vl_info(),
+            }),
+            Some(ModelDtype::Float32),
+        )
+    };
+
+    let text_request = processor
+        .prepare_for_tokenization(image_request())
+        .await
+        .expect("tokenize preparation should succeed");
+    let Prompt::TokenIds(token_ids) = &text_request.prompt else {
+        panic!("multimodal prompts are tokenized in chat");
+    };
+    assert_eq!(token_ids[0], u32::from(b'a'));
+    assert!(
+        token_ids.len() > 3,
+        "the image placeholder should be expanded"
+    );
+    let features = text_request.mm_features.as_ref().expect("mm features");
+    assert_eq!(features.len(), 1);
+    assert!(
+        !is_address_item(features[0].data.as_ref().expect("feature data")),
+        "tokenize must send inline feature data"
+    );
+    assert_eq!(
+        cache.cached_len(),
+        0,
+        "tokenize must not put into the shm cache"
+    );
+}
+
+/// Media preparation waits for a free media permit, so a burst of media
+/// requests holds at most that many requests' media at once.
+#[tokio::test]
+async fn media_preparation_waits_for_a_media_permit() {
+    let processor = ChatRequestProcessor::new(
+        Arc::new(MmTestBackend {
+            info: qwen3_vl_info(),
+        }),
+        Some(ModelDtype::Float32),
+    )
+    .with_media_concurrency(std::num::NonZeroUsize::MIN);
+
+    let held = processor.media_permits.acquire().await.unwrap();
+    let mut prepare = std::pin::pin!(processor.prepare_for_tokenization(image_request()));
+    // No completion signal exists while waiting, so a bounded wait stands
+    // in: preparing this 64x64 image takes milliseconds once it may start.
+    let wait = tokio::time::timeout(std::time::Duration::from_millis(200), &mut prepare);
+    assert!(wait.await.is_err(), "media prepared without a permit");
+    drop(held);
+    let text_request = prepare.await.expect("media preparation should succeed");
+    assert_eq!(
+        text_request.mm_features.map(|features| features.len()),
+        Some(1)
+    );
 }

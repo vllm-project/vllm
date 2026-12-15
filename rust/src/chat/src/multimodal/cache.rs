@@ -4,19 +4,18 @@
 //! Prepare multimodal items using the SHM processor cache.
 
 use std::collections::{HashMap, hash_map::Entry};
-use std::num::NonZeroUsize;
 
 use itertools::izip;
 
 use super::media::MediaItem;
-use super::{MmCacheItem, MmProcessorCache};
+use super::{MmCacheItem, MmCachePins};
 use crate::error::Result;
 
 /// Resolve each item of one modality from the cache, in request order,
 /// computing only the misses.
 pub(super) async fn prepare_media(
     items: Vec<MediaItem>,
-    mm_cache: Option<&MmProcessorCache>,
+    mm_cache: Option<&MmCachePins>,
     compute: impl AsyncFnOnce(Vec<MediaItem>) -> Result<Vec<MmCacheItem>>,
 ) -> Result<Vec<MmCacheItem>> {
     let Some(cache) = mm_cache else {
@@ -53,8 +52,7 @@ pub(super) async fn prepare_media(
         let keys = pending.iter().map(|item| item.key.clone()).collect::<Vec<_>>();
         let computed = compute(pending).await?;
         for ((first, duplicates), key, entry) in izip!(positions, keys, computed) {
-            let occurrences = NonZeroUsize::MIN.saturating_add(duplicates.len());
-            let entry = cache.put_or_inline(&key, entry, occurrences);
+            let entry = cache.put_or_inline(&key, entry);
             for index in duplicates {
                 slots[index] = Some(entry.clone());
             }
