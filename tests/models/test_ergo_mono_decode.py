@@ -257,12 +257,14 @@ def _config(**over):
             shapes[k] = over.pop(k)
     mode = over.pop("cudagraph_mode", CUDAGraphMode.FULL_AND_PIECEWISE)
     timeout = over.pop("watchdog_timeout", 600.0)
+    transfer = over.pop("weight_transfer_config", None)
     assert not over, over
     return SimpleNamespace(
         parallel_config=SimpleNamespace(**par),
         model_config=SimpleNamespace(hf_config=SimpleNamespace(**shapes)),
         compilation_config=SimpleNamespace(cudagraph_mode=mode),
         watchdog_config=SimpleNamespace(timeout=timeout),
+        weight_transfer_config=transfer,
     )
 
 
@@ -295,7 +297,9 @@ def test_the_recipe_is_served(refusals, over):
         # a PIECEWISE decode graph is replayed for mixed batches
         ({"cudagraph_mode": CUDAGraphMode.PIECEWISE}, "needs FULL CUDA graphs"),
         # one routine for every batch: no decode graphs of their own
-        ({"cudagraph_mode": CUDAGraphMode.FULL}, "decode CUDA graphs of their own"),
+        ({"cudagraph_mode": CUDAGraphMode.FULL}, "single graph routine"),
+        # RL weight updates would leave the launch's derived weights stale
+        ({"weight_transfer_config": object()}, "no weight transfer"),
     ],
 )
 def test_unservable_deployments_are_refused(refusals, over, reason):

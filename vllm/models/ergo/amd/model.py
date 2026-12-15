@@ -281,7 +281,8 @@ class ErgoForCausalLM(nn.Module, SupportsEagle3, MixtureOfExperts):
                 "Ergo --monokernel keeps copies of weights it derives once "
                 "after loading (the MXFP8 shared expert, TP-sharded experts); "
                 "reloading or updating weights (e.g. for RL) is not supported. "
-                "Restart without --monokernel to update weights."
+                "--monokernel refuses a weight-transfer config at startup; "
+                "restart the engine (without --monokernel to update weights)."
             )
         return AutoWeightsLoader(self).load_weights(
             self._transpose_in_out(weights), mapper=self.hf_to_vllm_mapper

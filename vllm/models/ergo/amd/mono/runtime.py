@@ -133,10 +133,16 @@ def config_refusals(vllm_config) -> list[str]:
     if cg_mode.decode_mode() != CUDAGraphMode.FULL:
         reasons.append("needs FULL CUDA graphs for decode")
     elif not cg_mode.separate_routine():
-        # the launch is built for the decode graphs' widths (`launch_widths`)
+        # the launch is built for the decode graphs' widths (`launch_widths`);
+        # one graph routine for every batch is not tested
         reasons.append(
-            "needs decode CUDA graphs of their own (not cudagraph_mode=FULL)"
+            "is not tested with a single graph routine (cudagraph_mode=FULL); "
+            "use FULL_AND_PIECEWISE or FULL_DECODE_ONLY"
         )
+    if getattr(vllm_config, "weight_transfer_config", None):
+        # the launch keeps weights it derives once after loading (the MXFP8
+        # shared expert, TP-sharded experts); an update would leave them stale
+        reasons.append("no weight transfer (weights are not updatable)")
     return reasons
 
 
