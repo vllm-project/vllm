@@ -422,7 +422,10 @@ class Scheduler(SchedulerInterface):
         if self.connector is not None:
             self.connector.bind_kv_cache_manager(self.kv_cache_manager)
         self.kv_checksum = KVChecksumScheduler.create(
-            self.vllm_config, self.kv_cache_manager, self.connector
+            self.vllm_config,
+            self.kv_cache_manager,
+            self.connector,
+            self.hidden_state_handoff,
         )
 
         self.use_pp = self.parallel_config.pipeline_parallel_size > 1

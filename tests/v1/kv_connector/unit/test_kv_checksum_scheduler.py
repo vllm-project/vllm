@@ -34,6 +34,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
 )
 from vllm.platforms import current_platform
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
+from vllm.v1.core.hidden_state_record import resolve_record_layers
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
 from vllm.v1.core.sched.output import SchedulerOutput
@@ -133,17 +134,23 @@ class _Engine:
         mamba: bool | str = False,
         block_size: int = BLOCK_SIZE,
         checksum: bool = True,
+        hidden_state_handoff: bool = False,
     ):
         """`extra_group`: None, or whether the workers can checksum a second
         group ("covered"), skip it for lack of a cache ("skipped"), or leave
         it out as it holds a drafter layer ("draft").
         `mamba`: add a Mamba group, as hybrid models have, of `MAMBA_SPEC` or
-        of the named one of `MAMBA_LAYERS`."""
+        of the named one of `MAMBA_LAYERS`.
+        `hidden_state_handoff`: P/D requests carry a hidden-state record in
+        the slots past their prompts."""
         vllm_config = create_vllm_config(
             kv_connector=connector,
             kv_role=kv_role,
             block_size=block_size,
             kv_load_failure_policy=policy,
+            kv_connector_extra_config={"hidden_state_handoff": hidden_state_handoff},
+            # The handoff does not support NIXL host buffers.
+            kv_buffer_device="cuda" if hidden_state_handoff else None,
         )
         kv_transfer_config = vllm_config.kv_transfer_config
         assert kv_transfer_config is not None
@@ -165,6 +172,10 @@ class _Engine:
             HEADS, stages[0], has_extra, mamba_spec, block_size
         )
         self.mamba_group = len(scheduler_config.kv_cache_groups) - 1 if mamba else None
+        if hidden_state_handoff:
+            scheduler_config.hidden_state_record_layers = resolve_record_layers(
+                vllm_config, scheduler_config.kv_cache_groups, (), None
+            )
         self.scheduler = create_scheduler(vllm_config, kv_cache_config=scheduler_config)
         self.block_size = block_size
         # Per layer, [blocks, heads, tokens, cell] bytes; ranks view their heads.
@@ -432,6 +443,12 @@ def _load(
         consumer.kv[LAYERS[1]][block_ids[-1]].copy_(stale_block)
     if corrupt == "kv":
         consumer.kv[LAYERS[1]][block_ids[-1], 0, 0, 0] ^= 1
+    elif corrupt == "record":
+        # The first slot past the prompt, holding a P/D hidden-state record.
+        position = request.num_prompt_tokens
+        row = consumer.scheduler.kv_cache_manager.get_blocks(request.request_id)
+        block_id = row.blocks[0][position // consumer.block_size].block_id
+        consumer.kv[LAYERS[1]][block_id, 0, position % consumer.block_size, 0] ^= 1
     elif corrupt == "mamba":
         assert state_block is not None
         consumer.states[0][state_block, 0] ^= 1
@@ -743,6 +760,32 @@ def test_bad_load_follows_failure_policy(connector, fault, policy, caplog_vllm):
         assert not _error_ids(engine_outputs)
         output = consumer.schedule()
         assert output.num_scheduled_tokens[request.request_id] == NUM_TOKENS
+
+
+@_NEEDS_TRITON
+@pytest.mark.parametrize("corrupt", [False, True])
+@pytest.mark.parametrize(
+    "num_tokens", [31, 32], ids=["in-last-prompt-block", "in-next-block"]
+)
+def test_hidden_state_record_is_verified(num_tokens, corrupt, caplog_vllm):
+    """With the P/D hidden-state handoff the decoder samples the first token
+    from the record in the slots past the prompt, so the checksums cover them:
+    a corrupted record is a KV load failure, wherever the record starts."""
+    producer = _Engine("kv_producer", hidden_state_handoff=True)
+    consumer = _Engine("kv_consumer", hidden_state_handoff=True)
+    transfer = _prefill(producer, create_request(1, num_tokens, do_remote_decode=True))
+    request = create_request(1, num_tokens, do_remote_prefill=True)
+    assert request.hidden_state_record_tokens == 0
+    engine_outputs = _load(
+        producer, consumer, request, transfer, "record" if corrupt else None
+    )
+    assert request.hidden_state_record_tokens > 0
+    if corrupt:
+        assert "KV checksum mismatch" in caplog_vllm.text
+        assert _error_ids(engine_outputs) == {request.request_id}
+    else:
+        assert not _error_ids(engine_outputs)
+        assert request.status != RequestStatus.FINISHED_ERROR
 
 
 @_NEEDS_TRITON

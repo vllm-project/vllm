@@ -433,6 +433,18 @@ class HiddenStateHandoff:
             return input_batch, hidden_states
         rows = self._load_sample_only_rows(input_batch)
         batch = self._sampling_batch(input_batch, rows, has_structured_output_reqs)
+        runner = self.runner
+        if runner.lora_config:
+            # The forward mapped only its own rows' logits to their adapters
+            # (an lm_head LoRA); map those of the batch sampled.
+            runner._set_active_loras(
+                *runner.lora_state.make_lora_inputs(
+                    batch.req_ids,
+                    batch.idx_mapping_np,
+                    batch.num_scheduled_tokens,
+                    np.diff(batch.cu_num_logits_np),
+                )
+            )
         records = rows.records[:, 0]
         if input_batch is None:
             return batch, records
@@ -835,11 +847,13 @@ class HiddenStateHandoff:
             [fwd.cu_num_logits_np[: na + 1] if fwd is not None else zero, steps]
         )
         cu_num_logits_np[na + 1 :] += cu_num_logits_np[na]
-        num_draft_tokens_per_req = None
+        num_draft_tokens_per_req = num_admitted_draft_tokens = None
         if fwd is not None and fwd.num_draft_tokens_per_req is not None:
             num_draft_tokens_per_req = _cat_rows(
                 fwd, "num_draft_tokens_per_req", np.zeros(nb, dtype=np.int32)
             )
+        if fwd is not None and fwd.num_admitted_draft_tokens is not None:
+            num_admitted_draft_tokens = fwd.num_admitted_draft_tokens.append(nb)
         max_query_len = None
         if fwd is not None and fwd.max_query_len is not None:
             max_query_len = max(fwd.max_query_len, 1)
@@ -858,6 +872,7 @@ class HiddenStateHandoff:
             num_tokens_after_padding=num_tokens,
             num_draft_tokens=fwd.num_draft_tokens if fwd is not None else 0,
             num_draft_tokens_per_req=num_draft_tokens_per_req,
+            num_admitted_draft_tokens=num_admitted_draft_tokens,
             query_start_loc=query_start_loc,
             query_start_loc_np=query_start_loc_np,
             seq_lens=seq_lens,

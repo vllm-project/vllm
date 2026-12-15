@@ -17,6 +17,9 @@ from vllm.v1.worker.gpu.hidden_state_handoff import (
     _SampleOnlyRows,
 )
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
+from vllm.v1.worker.gpu.spec_decode.adaptive_verification import (
+    AdmittedDraftCounts,
+)
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 
@@ -295,3 +298,41 @@ def test_sample_only_rows_appended(with_forward):
         want = rows.records[r, 1].expand(3, -1)
         assert torch.equal(hidden[start : start + 3], want)
     assert not hidden[nt + 6 :].any()
+
+
+def test_sampling_batch_keeps_admitted_draft_counts():
+    """Under adaptive verification the forward batch's host logits counts are
+    the scheduled upper bounds, and batch-sharded sampling corrects them by the
+    admitted draft counts. The sampling batch keeps those counts, the
+    sample-only rows admitting none, so the host counts match its logits."""
+    handoff = _decoder_handoff(RecordLayout(hidden_size=16), decode_query_len=3)
+    # Two decode rows scheduling 2 drafts each, of which 1 and 2 are admitted.
+    fwd = InputBatch.make_dummy(2, 5, handoff.input_buffers)
+    fwd.logits_indices = torch.arange(5, device=DEVICE)
+    fwd.cu_num_logits = torch.tensor([0, 2, 5], dtype=torch.int32, device=DEVICE)
+    fwd.expanded_idx_mapping = torch.tensor(
+        [0, 0, 1, 1, 1], dtype=torch.int32, device=DEVICE
+    )
+    fwd.expanded_local_pos = torch.tensor(
+        [0, 1, 0, 1, 2], dtype=torch.int32, device=DEVICE
+    )
+    fwd.cu_num_logits_np = np.array([0, 3, 6], dtype=np.int32)
+    fwd.num_draft_tokens_per_req = np.array([2, 2], dtype=np.int32)
+    admitted_ready = torch.Event(device=DEVICE)
+    admitted_ready.record()
+    fwd.num_admitted_draft_tokens = AdmittedDraftCounts(
+        torch.tensor([1, 2], dtype=torch.int32), admitted_ready
+    )
+    rows = _rows(handoff, [3, 5], [10, 7], None)
+
+    batch = handoff._sampling_batch(fwd, rows, False)
+    assert batch.num_draft_tokens_per_req is not None
+    assert batch.num_admitted_draft_tokens is not None
+    num_logits = (
+        np.diff(batch.cu_num_logits_np)
+        - batch.num_draft_tokens_per_req
+        + batch.num_admitted_draft_tokens.wait()
+    )
+    assert num_logits.tolist() == [2, 3, 1, 1]
+    assert num_logits.tolist() == batch.cu_num_logits.diff().tolist()
+    assert num_logits.sum() == batch.logits_indices.shape[0]
