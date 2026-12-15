@@ -120,7 +120,9 @@ def _planning_stats(
     return PhasedEplbStats(window, *topology, prefill)
 
 
-def _initial_physical_to_logical_map(model: MixtureOfExperts) -> torch.Tensor | None:
+def get_initial_physical_to_logical_map(
+    model: MixtureOfExperts,
+) -> torch.Tensor | None:
     """The placement the model loaded its weights in, if it is not the default.
 
     A model that loads its experts in a given placement (`initial_placement`)
@@ -565,7 +567,7 @@ class EplbState:
         """Build the initial EPLB state."""
         eplb_config = self.parallel_config.eplb_config
         self.is_async = eplb_config.use_async and eplb_config.rebalance
-        initial_map = _initial_physical_to_logical_map(model)
+        initial_map = get_initial_physical_to_logical_map(model)
         if initial_map is None and eplb_config.initial_placement is not None:
             raise ValueError(
                 f"EPLB initial_placement is set, but {type(model).__name__} does "

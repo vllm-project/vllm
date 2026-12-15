@@ -40,3 +40,31 @@ def test_preserve_global_activation_scales_for_nonlocal_experts():
             scales, torch.tensor(float(expert_id)), "input_scale", expert_id, True
         )
     assert torch.equal(scales, torch.arange(8, dtype=scales.dtype))
+
+
+def test_reload_translates_ids_of_an_explicit_initial_placement():
+    """Checkpoint IDs are slots of the initial placement, not logical experts.
+
+    With an explicit placement, slot `p` holds the logical expert the placement
+    put there, so recovered slots must get that expert's weights, dispatched
+    once from its first slot (later slots are replicas).
+    """
+    initial = [2, 3, 0, 1, 2, 0]
+    weights = torch.full((2,), -1.0)
+    pending = []
+
+    def buffer(param, loaded_weight, expert_id, return_success=False):
+        pending.append((param, loaded_weight, expert_id))
+        return True if return_success else None
+
+    load = _placement_weight_loader(
+        buffer, {3: [4], 1: [5]}, 4, 6, initial_physical_to_logical=initial
+    )
+    loaded = [
+        load(weights, torch.tensor(10.0 * logical), physical, True)
+        for physical, logical in enumerate(initial)
+    ]
+    assert loaded == [False, True, False, True, False, False]
+    for param, value, physical_id in pending:
+        param[physical_id - 4].copy_(value)
+    assert torch.equal(weights, torch.tensor([30.0, 10.0]))
