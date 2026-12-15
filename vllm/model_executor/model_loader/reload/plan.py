@@ -41,12 +41,8 @@ from vllm.model_executor.utils import storage_view
 
 from .bake import Copy, Targets, Traced, trace_loads
 from .direct import (
-    _LOADER_ATTRS,
-    _check_params_kept,
-    _checkpoint_views,
-    _owned,
+    check_checkpoint_layout_kept,
     direct_reload_active,
-    loadable_tensors,
     mark_loaded,
     reloads_directly,
 )
@@ -258,7 +254,6 @@ class SparsePlan:
     `index_copy_`."""
 
     def __init__(self, plan: LoadPlan):
-        self.plan = plan
         self._flat: dict[tuple[int, torch.dtype], torch.Tensor] = {}
         # None: fallback; []: not needed on this rank; non-empty: (geometry, offset)
         self._writes: dict[str, list[tuple[tuple, int]] | None] = {}
@@ -311,22 +306,14 @@ class SparsePlan:
         for geometry, writes in groups.items():
             chunk: list = []
             size = 0
+            n = _SCATTER_CHUNK
             for offset, indices, values in writes:
-                n = _SCATTER_CHUNK
-                parts = (
-                    [(offset, indices, values)]
-                    if len(indices) <= n
-                    else [
-                        (offset, indices[lo : lo + n], values[lo : lo + n])
-                        for lo in range(0, len(indices), n)
-                    ]
-                )
-                for part in parts:
-                    if chunk and size + len(part[1]) > n:
+                for part in zip(indices.split(n), values.split(n)):
+                    if chunk and size + len(part[0]) > n:
                         self._scatter(geometry, chunk)
                         chunk, size = [], 0
-                    chunk.append(part)
-                    size += len(part[1])
+                    chunk.append((offset, *part))
+                    size += len(part[0])
             self._scatter(geometry, chunk)
         groups.clear()
         if fallbacks:
@@ -433,8 +420,8 @@ def check_plannable(model: torch.nn.Module) -> None:
 def check_sparse_plannable(model: torch.nn.Module) -> None:
     """Refuse a model whose live tensors are not its checkpoint bytes, beyond
     `check_plannable`: post-load processing changed a layout or loader
-    attribute, quantized, or repacked MoE weights (FlashInfer, AITER, MoonEP,
-    CPU, XPU and out-of-tree backends), so sparse writes would land wrong.
+    attribute, quantized, or repacked MoE weights, so sparse writes would land
+    wrong.
 
     Raises:
         RuntimeError: the model cannot take sparse in-place writes.
@@ -453,19 +440,7 @@ def check_sparse_plannable(model: torch.nn.Module) -> None:
     )
 
     check_plannable(model)
-    _check_params_kept(model)
-    if views := _checkpoint_views(model):
-        raise RuntimeError(
-            f"sparse load plan: post-load processing changed the layout of "
-            f"{len(views)} checkpoint tensors (e.g. their shape or strides)"
-        )
-    for name, t in loadable_tensors(model):
-        attrs = {k: t.__dict__[k] for k in _LOADER_ATTRS if k in t.__dict__}
-        if _owned(model, t) and attrs != t._ckpt[2]:
-            raise RuntimeError(
-                f"sparse load plan: post-load processing changed the loader "
-                f"attributes of {name!r}"
-            )
+    check_checkpoint_layout_kept(model)
     # These repack, reorder or pad expert weights after loading.
     repacked = {
         UnquantizedMoeBackend.FLASHINFER_TRTLLM,

@@ -279,15 +279,8 @@ class _TargetGuard(TorchDispatchMode):
             # copy_(target, x) and friends write the target but read only x
             read = args[1:] if packet in _CONSTANT_WRITES else args
             self._check_reads(packet, pytree.arg_tree_leaves(*read, **kwargs))
-            # Never write data into a checkpoint tensor: an in_place plan
-            # traces the live, serving tensors, where a loader's
-            # `param.copy_(fn(param))` would reapply `fn` and a `zero_()`
-            # would wipe the weight. Skipping is safe for every plan: a
-            # loader that reads its target is a fallback above, and the
-            # update rewrites that name in full; constant fills are never
-            # replayed by a plan anyway: padding a kernel reads is zeroed at
-            # `begin` through `fill_on_reload`, and other padding keeps its
-            # bytes, so the first update behaves like every later one.
+            # Skip writes into checkpoint tensors: an in_place plan traces
+            # live weights, and no plan replays a loader's constant writes.
             written = _written(func, args, kwargs)
             if torch.Tag.inplace_view not in func.tags and any(
                 isinstance(t, torch.Tensor)
@@ -317,9 +310,7 @@ class _TargetGuard(TorchDispatchMode):
 
 
 def _bake(
-    model: torch.nn.Module,
-    metas: dict[str, "ParamMeta"],
-    targets: Targets,
+    model: torch.nn.Module, metas: dict[str, "ParamMeta"], targets: Targets
 ) -> _PlanSink:
     """Trace `load_weights` over every name, in one pass. A name that stops
     the loader (a value read, an op that fails on meta) unwinds the model's
@@ -369,9 +360,7 @@ class Traced:
 
 
 def trace_loads(
-    model: torch.nn.Module,
-    metas: dict[str, "ParamMeta"],
-    targets: Targets,
+    model: torch.nn.Module, metas: dict[str, "ParamMeta"], targets: Targets
 ) -> Traced:
     """Bake all names (see `_bake`). A name that stopped the loader falls
     back; what it recorded before stopping is dropped."""

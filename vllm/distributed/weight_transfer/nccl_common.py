@@ -12,7 +12,7 @@ import socket
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 import pybase64 as base64
 import torch
@@ -163,6 +163,14 @@ def metadata_payload(
     metadata: Iterable[ParamMeta],
 ) -> list[tuple[str, str, list[int]]]:
     return [(m.name, dtype_name(m.dtype), list(m.shape)) for m in metadata]
+
+
+def parse_metadata(payload: Iterable[Sequence[Any]]) -> list[ParamMeta]:
+    """Inverse of `metadata_payload`."""
+    return [
+        ParamMeta(name, getattr(torch, dtype), tuple(shape))
+        for name, dtype, shape in payload
+    ]
 
 
 def worker_init_payload(init_info: NCCLWeightTransferInitInfo) -> dict:

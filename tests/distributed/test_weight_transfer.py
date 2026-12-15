@@ -58,6 +58,8 @@ from vllm.distributed.weight_transfer.ipc_engine import (
     IPCWeightTransferUpdateInfo,
 )
 from vllm.distributed.weight_transfer.nccl_common import (
+    build_manifest,
+    check_manifest,
     run_trainer_rendezvous,
     uid_init_process_group,
 )
@@ -436,9 +438,7 @@ class TestNCCLEngineParsing:
         engine = self._make_engine()
         engine.model_update_group = MagicMock()
         engine._plan = MagicMock()
-        engine._plan_manifest = nccl_engine_mod._manifest(
-            [ParamMeta("w", torch.float32, (4,))]
-        )
+        engine._plan_manifest = build_manifest([ParamMeta("w", torch.float32, (4,))])
         consumed = []
         monkeypatch.setattr(
             nccl_engine_mod,
@@ -496,15 +496,10 @@ def test_use_load_plan_refused_after_the_group_forms(monkeypatch, backend):
 
 
 def test_nccl_update_must_match_the_load_plan_manifest():
-    from vllm.distributed.weight_transfer.nccl_engine import (
-        _check_manifest,
-        _manifest,
-    )
-
-    manifest = _manifest(
+    manifest = build_manifest(
         [ParamMeta("w", torch.float32, (4,)), ParamMeta("v", torch.float32, (4,))]
     )
-    _check_manifest(manifest, [("w", torch.float32, [4])])  # a subset
+    check_manifest(manifest, [("w", torch.float32, [4])])  # a subset
     for sent in (
         ("x", torch.float32, [4]),
         ("w", torch.bfloat16, [4]),
@@ -512,7 +507,7 @@ def test_nccl_update_must_match_the_load_plan_manifest():
     ):
         problem = "not declared" if sent[0] == "x" else "declared at init as"
         with pytest.raises(ValueError, match=f"{sent[0]!r}.*{problem}.*re-init"):
-            _check_manifest(manifest, [sent])
+            check_manifest(manifest, [sent])
 
 
 @pytest.mark.parametrize("rank", [0, 1])
@@ -1392,7 +1387,6 @@ def _replay_sparse_patches(monkeypatch, patches, batch_bytes, use_load_plan=Fals
     receiver.model_update_group.device = torch.device("cpu")
     receiver.model_update_group.broadcast.side_effect = receive_broadcast
     if use_load_plan:
-        from vllm.distributed.weight_transfer.nccl_common import build_manifest
         from vllm.model_executor.model_loader.reload import SparsePlan, plan_loads
         from vllm.model_executor.model_loader.reload.direct import (
             record_checkpoint_layout,

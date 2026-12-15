@@ -28,18 +28,13 @@ from vllm.distributed.weight_transfer.base import (
 from vllm.distributed.weight_transfer.nccl_common import (
     Manifest,
     NCCLWeightTransferInitInfo,
+    build_manifest,
     build_worker_init_payload,
+    check_manifest,
+    metadata_payload,
+    parse_metadata,
     run_trainer_rendezvous,
     worker_init_process_group,
-)
-from vllm.distributed.weight_transfer.nccl_common import (
-    build_manifest as _manifest,
-)
-from vllm.distributed.weight_transfer.nccl_common import (
-    check_manifest as _check_manifest,
-)
-from vllm.distributed.weight_transfer.nccl_common import (
-    metadata_payload as _metadata_payload,
 )
 from vllm.distributed.weight_transfer.nccl_common import (
     trainer_init as open_trainer_endpoint,
@@ -215,15 +210,12 @@ class NCCLWeightTransferEngine(
                         "metadata in the init info"
                     )
                 check_plannable(self._default_model)
-                self._plan_metadata = [
-                    ParamMeta(name, getattr(torch, dtype_name), tuple(shape))
-                    for name, dtype_name, shape in init_info.metadata
-                ]
+                self._plan_metadata = parse_metadata(init_info.metadata)
             except Exception:
                 self._plan_metadata = None
                 self.shutdown()
                 raise
-            self._plan_manifest = _manifest(self._plan_metadata)
+            self._plan_manifest = build_manifest(self._plan_metadata)
 
     def start_weight_update(self) -> None:
         """Begin reloading the incoming checkpoint weights; with
@@ -270,7 +262,7 @@ class NCCLWeightTransferEngine(
         encoded.
 
         With a load plan, a target update checks the update against the
-        metadata sent at init (`_check_manifest`) and writes through
+        metadata sent at init (`check_manifest`) and writes through
         `load_planned`; draft updates use `load_weights`.
 
         Args:
@@ -300,7 +292,7 @@ class NCCLWeightTransferEngine(
         plan = self._plan if self.model is self._default_model else None
         if plan is not None:
             assert self._plan_manifest is not None
-            _check_manifest(
+            check_manifest(
                 self._plan_manifest,
                 (
                     (name, getattr(torch, dtype_name), shape)
@@ -404,7 +396,7 @@ class NCCLTrainerWeightTransferEngine(TrainerWeightTransferEngine[NCCLTrainerIni
             packed_buffer_size_bytes=init_info.packed_buffer_size_bytes,
             packed_num_buffers=init_info.packed_num_buffers,
             use_load_plan=init_info.use_load_plan,
-            metadata=None if metadata is None else _metadata_payload(metadata),
+            metadata=None if metadata is None else metadata_payload(metadata),
         )
 
     def _open_trainer_endpoint(self, init_info: NCCLTrainerInitInfo) -> None:
@@ -482,7 +474,7 @@ class NCCLTrainerWeightTransferEngine(TrainerWeightTransferEngine[NCCLTrainerIni
         )
         plan_meta = source.metadata if init_info.use_load_plan else None
         if plan_meta is not None:
-            engine._plan_manifest = _manifest(plan_meta)
+            engine._plan_manifest = build_manifest(plan_meta)
         if engine.rank not in group_ranks:
             # Ranks that broadcast nothing stay out of the transfer group; they
             # only join the trainer-side gathers in send_weights.
@@ -519,7 +511,7 @@ class NCCLTrainerWeightTransferEngine(TrainerWeightTransferEngine[NCCLTrainerIni
         if self._plan_manifest is not None:
             # Before any RPC or broadcast, on every rank alike: a worker that
             # refused mid-broadcast would leave the trainer waiting.
-            _check_manifest(
+            check_manifest(
                 self._plan_manifest, ((m.name, m.dtype, m.shape) for m in meta)
             )
         group_ranks, slices = self._broadcast_plan(meta)

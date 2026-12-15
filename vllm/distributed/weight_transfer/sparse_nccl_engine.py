@@ -39,6 +39,7 @@ from vllm.distributed.weight_transfer.nccl_common import (
     build_worker_init_payload,
     check_manifest,
     metadata_payload,
+    parse_metadata,
     run_trainer_rendezvous,
     worker_init_process_group,
 )
@@ -87,11 +88,8 @@ class SparseNCCLTrainerInitInfo(TrainerInitInfo):
     master_port: int
     world_size: int
     use_load_plan: bool = False
-    """Have the workers scatter received sparse patches straight into live
-    target-model storage through a load plan instead of full NaN staging and
-    `load_weights` (off by default). Requires `metadata` describing every
-    checkpoint tensor that may be patched, direct reload without EPLB, and
-    runtime weights kept in checkpoint layout."""
+    """Scatter patches straight into live weights through a load plan instead of
+    NaN staging through `load_weights`; requires `metadata`."""
     metadata: Sequence[ParamMeta] | None = None
     """Checkpoint parameter metadata `(name, dtype, shape)` sent to the workers
     at init when `use_load_plan` is enabled."""
@@ -200,10 +198,7 @@ class SparseNCCLWeightTransferEngine(
                         "trainer's metadata in the init info"
                     )
                 check_sparse_plannable(self._default_model)
-                self._plan_metadata = [
-                    ParamMeta(name, getattr(torch, dtype_name), tuple(shape))
-                    for name, dtype_name, shape in init_info.metadata
-                ]
+                self._plan_metadata = parse_metadata(init_info.metadata)
             except Exception:
                 self.shutdown()
                 raise
@@ -378,20 +373,14 @@ class SparseNCCLTrainerWeightTransferEngine(
         self._plan_manifest: Manifest | None = None
 
     @classmethod
-    def _build_worker_init_payload(
-        cls,
-        init_info: SparseNCCLTrainerInitInfo,
-        *,
-        metadata: Sequence[ParamMeta] | None = None,
-    ) -> dict:
-        """`metadata`: what the workers plan from; passed only with
-        `use_load_plan`, so overrides without it keep working otherwise."""
+    def _build_worker_init_payload(cls, init_info: SparseNCCLTrainerInitInfo) -> dict:
         if not init_info.use_load_plan:
             return build_worker_init_payload(init_info)
+        assert init_info.metadata is not None
         return build_worker_init_payload(
             init_info,
             use_load_plan=True,
-            metadata=None if metadata is None else metadata_payload(metadata),
+            metadata=metadata_payload(init_info.metadata),
         )
 
     @staticmethod
@@ -412,21 +401,13 @@ class SparseNCCLTrainerWeightTransferEngine(
                 "on SparseNCCLTrainerInitInfo"
             )
         engine = cls(client=client, source=source, is_sender=init_info.is_sender)
-        plan_meta = (
-            list(init_info.metadata)
-            if init_info.use_load_plan and init_info.metadata
-            else None
-        )
-        if plan_meta is not None:
-            engine._plan_manifest = build_manifest(plan_meta)
+        if init_info.use_load_plan:
+            assert init_info.metadata is not None
+            engine._plan_manifest = build_manifest(init_info.metadata)
         if not engine.is_sender:
             return engine
 
-        # Without the plan, keep calling overrides that take no `metadata`.
-        if plan_meta is None:
-            payload = cls._build_worker_init_payload(init_info)
-        else:
-            payload = cls._build_worker_init_payload(init_info, metadata=plan_meta)
+        payload = cls._build_worker_init_payload(init_info)
         try:
             run_trainer_rendezvous(
                 init_worker=lambda: engine.client.init_weight_transfer_engine(payload),
