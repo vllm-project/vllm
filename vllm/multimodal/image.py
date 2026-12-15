@@ -125,7 +125,7 @@ def _reduce_16_bit_gray(image: Image.Image) -> Image.Image:
     transparency = image.info.get("transparency")
     if not isinstance(transparency, int):
         return Image.fromarray(gray)
-    alpha = np.where(samples == transparency, 0, 255).astype(np.uint8)
+    alpha = np.where(samples == transparency, np.uint8(0), np.uint8(255))
     return Image.fromarray(np.stack([gray, alpha], axis=-1))
 
 
