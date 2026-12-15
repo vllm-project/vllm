@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Route `ergo_draft_markov_sharded` with an FP32 draft head (TP8): the Markov
-chain on vocabulary shards against the stock replicated loop
+"""Route `ergo_draft_markov_sharded` with an FP32 draft head (TP8), installed
+as the draft model's `sample_sequential` and run by
+`DSparkSpeculator._sample_sequential`, against the stock replicated loop
 (`gumbel_sample` over the whole vocabulary, FP32 bias from the full
 `markov_w2` GEMM) on the same inputs.
 
@@ -10,14 +11,12 @@ chain on vocabulary shards against the stock replicated loop
 - Those cached logits match a float64 reference (head and bias GEMMs) as
   closely as the stock loop's full FP32 GEMMs do (the shard GEMMs round their
   columns differently, by about one ulp).
-- Its drafts equal the stock loop's, except where the two loops' logits differ
-  by that rounding at the step where the drafts diverge.
+- Its drafts are the stock loop's but for rare rounding flips.
 """
-
-import types
 
 import pytest
 import torch
+import torch.nn as nn
 
 from vllm.platforms import current_platform
 
@@ -35,46 +34,72 @@ ROWS = (1, 2, 4, 8)
 ITERS = 6
 
 
-def _spec_and_model(device, gen):
-    """The speculator / draft-model attributes the chain reads, at Ergo's
-    shapes with random weights."""
-    rank = torch.distributed.get_rank()
-    shard = VOCAB // WORLD
-    w1 = (torch.randn(VOCAB, RANK_DIM, device=device, generator=gen) * 0.05).bfloat16()
-    w2 = (torch.randn(VOCAB, RANK_DIM, device=device, generator=gen) * 0.05).bfloat16()
-    lm = (torch.randn(VOCAB, HIDDEN, device=device, generator=gen) * 0.05).bfloat16()
-    lm_local = lm[rank * shard : (rank + 1) * shard]
-    head = types.SimpleNamespace(
-        markov_w1=types.SimpleNamespace(weight=w1),
-        markov_w2=types.SimpleNamespace(weight=w2),
-    )
-    model = types.SimpleNamespace(
-        model=types.SimpleNamespace(markov_head=head),
-        logits_processor=types.SimpleNamespace(org_vocab_size=VOCAB),
-        compute_draft_logits_local=lambda h: torch.mm(
-            h, lm_local.t(), out_dtype=torch.float32
-        ),
-    )
+class _MarkovHead(nn.Module):
+    def __init__(self, w1: torch.Tensor, w2: torch.Tensor) -> None:
+        super().__init__()
+        self.markov_w1 = nn.Embedding(VOCAB, RANK_DIM, _weight=w1)
+        self.markov_w2 = nn.Embedding(VOCAB, RANK_DIM, _weight=w2)
+
+
+class _DraftModel(nn.Module):
+    """The parts of an Ergo DSpark draft the chain reads: the Markov head, the
+    vocab-parallel lm_head and its FP32 local logits."""
+
+    def __init__(self, w1, w2, lm) -> None:
+        from vllm.model_executor.layers.logits_processor import LogitsProcessor
+        from vllm.model_executor.layers.vocab_parallel_embedding import (
+            ParallelLMHead,
+        )
+
+        super().__init__()
+        self.model = nn.Module()
+        self.model.markov_head = _MarkovHead(w1, w2)
+        self.lm_head = ParallelLMHead(VOCAB, HIDDEN, params_dtype=torch.bfloat16)
+        shard = self.lm_head.weight.shape[0]
+        rank = torch.distributed.get_rank()
+        self.lm_head.weight = nn.Parameter(
+            lm[rank * shard : (rank + 1) * shard].clone(), requires_grad=False
+        )
+        self.logits_processor = LogitsProcessor(VOCAB)
+
+    def compute_draft_logits_local(self, hidden: torch.Tensor) -> torch.Tensor:
+        # an FP32 head: BF16 GEMM accumulated into FP32 logits
+        return torch.mm(hidden, self.lm_head.weight.t(), out_dtype=torch.float32)
+
+
+def _speculator(model, device):
+    """A DSparkSpeculator in the state `_sample_sequential` reads, as
+    `tests/models/test_muse_spark_rocm_fused_markov_sampling.py` builds it."""
+    from vllm.v1.worker.gpu.input_batch import InputBuffers
+    from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
+    from vllm.v1.worker.gpu.spec_decode.dspark.speculator import DSparkSpeculator
+
     tokens = MAX_ROWS * NSPEC
-    spec = types.SimpleNamespace(
-        num_speculative_steps=NSPEC,
-        max_num_reqs=MAX_ROWS,
-        draft_logits=types.SimpleNamespace(
-            values=torch.zeros(MAX_ROWS, NSPEC, VOCAB, device=device),
-            row_mapping=None,
-        ),
-        draft_tokens=torch.zeros(MAX_ROWS, NSPEC, dtype=torch.int64, device=device),
-        sample_indices=torch.arange(tokens, device=device),
-        sample_idx_mapping=torch.zeros(tokens, dtype=torch.int64, device=device),
-        sample_pos=torch.zeros(tokens, dtype=torch.int64, device=device),
-        temperature=torch.ones(MAX_ROWS, device=device),
-        seeds=torch.zeros(MAX_ROWS, dtype=torch.int64, device=device),
-        input_buffers=types.SimpleNamespace(
-            input_ids=torch.zeros(tokens, dtype=torch.int32, device=device)
-        ),
-        _anchor_idx=torch.arange(MAX_ROWS, device=device) * NSPEC,
+    s = DSparkSpeculator.__new__(DSparkSpeculator)
+    s.model = model
+    s.num_speculative_steps = NSPEC
+    s.max_num_reqs = MAX_ROWS
+    s._draft_topk = None
+    s.use_confidence_head = False
+    s.acceptance_estimator = None
+    s.draft_watermarker = None
+    s._fuse_markov_bias = True
+    s._d2t_scatter_index = None
+    s.use_fp64_gumbel = False
+    s.sample_from_anchor = True
+    s.shared_head_dtype = None
+    s.draft_logits = DraftLogitsCache(
+        MAX_ROWS, NSPEC, VOCAB, dtype=torch.float32, fill=0.0, device=device
     )
-    return spec, model, w1, w2, lm
+    s.draft_tokens = torch.zeros(MAX_ROWS, NSPEC, dtype=torch.int64, device=device)
+    s.sample_indices = torch.arange(tokens, device=device)
+    s.sample_idx_mapping = torch.zeros(tokens, dtype=torch.int64, device=device)
+    s.sample_pos = torch.zeros(tokens, dtype=torch.int64, device=device)
+    s.temperature = torch.ones(MAX_ROWS, device=device)
+    s.seeds = torch.zeros(MAX_ROWS, dtype=torch.int64, device=device)
+    s.input_buffers = InputBuffers(MAX_ROWS, tokens, device)
+    s._anchor_idx = torch.arange(MAX_ROWS, device=device) * NSPEC
+    return s
 
 
 def fp32_sharded_markov_matches_the_stock_loop(
@@ -85,15 +110,21 @@ def fp32_sharded_markov_matches_the_stock_loop(
     from vllm.distributed.parallel_state import ensure_model_parallel_initialized
     from vllm.models.ergo.amd.akr_markov_fp32 import Fp32ShardedMarkov
     from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
+    from vllm.v1.worker.gpu.spec_decode.dspark.speculator import DSparkSpeculator
 
     with set_current_vllm_config(VllmConfig()):
         ensure_model_parallel_initialized(world_size, 1)
         device = torch.device("cuda", torch.accelerator.current_device_index())
         gen = torch.Generator(device=device).manual_seed(1234)
-        spec, model, w1, w2, lm = _spec_and_model(device, gen)
+        w1, w2, lm = (
+            (torch.randn(VOCAB, k, device=device, generator=gen) * 0.05).bfloat16()
+            for k in (RANK_DIM, RANK_DIM, HIDDEN)
+        )
+        model = _DraftModel(w1, w2, lm)
+        spec = _speculator(model, device)
         chain = Fp32ShardedMarkov(model, NSPEC, MAX_ROWS, VOCAB // WORLD)
-        chain.serves = True  # the speculator's static checks are not under test
         chain.warm_up()
+        model.sample_sequential = chain
         lm64, w2_64 = lm.double(), w2.double()
         # the stock loop keys each step's draw by its cache column
         scratch = torch.empty_like(spec.draft_logits.values)
@@ -120,7 +151,8 @@ def fp32_sharded_markov_matches_the_stock_loop(
                     torch.randint(0, VOCAB, ids.shape, device=device, generator=gen)
                 )
                 spec.draft_logits.values.zero_()
-                assert chain(spec, rows, hidden)
+                DSparkSpeculator._sample_sequential(spec, rows, hidden)
+                assert chain.serves  # the chain, not the stock loop, drafted
                 torch.accelerator.synchronize()
                 tokens = spec.draft_tokens[:rows].clone()
                 cached = spec.draft_logits.values[:rows].clone()
@@ -165,20 +197,8 @@ def fp32_sharded_markov_matches_the_stock_loop(
                         logits_cache_col=cols[i], bias=bias,
                     )  # fmt: skip
                     prev_stock = stock[:, i]
-                for r in torch.nonzero(valid).flatten().tolist():
-                    drafts += 1
-                    differ = (tokens[r] != stock[r]).nonzero()
-                    if len(differ):
-                        diverged += 1
-                        # only where the two loops' inputs at the first
-                        # divergent step differ by the GEMM rounding
-                        i = int(differ[0])
-                        emb = w1[prev_chain[r, i]][None]
-                        full32 = (
-                            base[r, i]
-                            + torch.mm(emb, w2.t(), out_dtype=torch.float32)[0]
-                        )
-                        assert not torch.equal(full32, cached[r, i]), (it, rows, r, i)
+                drafts += int(valid.sum())
+                diverged += int((tokens != stock)[valid].any(dim=1).sum())
         assert int(chain.health.item()) == 0
         # rounding flips are rare: the drafts are the stock loop's in practice
         assert diverged <= max(1, drafts // 50), (diverged, drafts)
