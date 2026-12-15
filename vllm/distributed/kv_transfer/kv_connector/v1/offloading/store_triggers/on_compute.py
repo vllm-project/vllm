@@ -20,25 +20,27 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.base
     StoreJobSink,
     StoreTriggerHandler,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.boundary import (  # noqa: E501
+    build_aligned_boundary_store_jobs,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.candidates import (  # noqa: E501
     StoreCandidates,
+    add_store_job,
     final_swa_tail_start_chunk,
     select_store_candidates,
 )
 from vllm.logger import init_logger
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_offload.base import (
-    GPULoadStoreSpec,
-    OffloadKey,
     OffloadPolicy,
     StoreTrigger,
 )
 
 logger = init_logger(__name__)
 
-# A drain that stores nothing for this many consecutive passes is abandoned:
-# the tier cannot make room, and the request state would otherwise be retained
-# indefinitely. Only passes that call prepare_store and get nothing count.
+# A drain declined after this many completed transfers is abandoned: the tier
+# cannot make room for it. Idle steps waiting on an in-flight transfer do not
+# count; with no completions, the drain ends when its source blocks are reused.
 _MAX_DRAIN_DECLINES = 64
 
 
@@ -55,7 +57,7 @@ class _OfferResult(NamedTuple):
 
 
 class OnComputeStoreHandler(StoreTriggerHandler):
-    """Offers each chunk when its KV data is computed (StoreTrigger.ON_COMPUTE)."""
+    """Stores computed chunks and retained recurrent states at request finish."""
 
     trigger = StoreTrigger.ON_COMPUTE
 
@@ -188,7 +190,7 @@ class OnComputeStoreHandler(StoreTriggerHandler):
                 continue
             if result.progressed:
                 self._drain_declines.pop(req_id, None)
-            else:
+            elif sink.transfers_completed:
                 declines = self._drain_declines.get(req_id, 0) + 1
                 if declines >= _MAX_DRAIN_DECLINES:
                     logger.warning(
@@ -212,6 +214,25 @@ class OnComputeStoreHandler(StoreTriggerHandler):
             if req_status is not None:
                 self._offer(req_status, scheduler_output, sink, drain=False)
 
+        # Recurrent groups are not in the chunk drain. The finish callback
+        # snapshotted the last retained decode block before Core freed it.
+        finished_boundary_state_offloads = {}
+        for req_id in finished:
+            req_status = req_states.get(req_id)
+            if req_status is not None and req_status.finished_boundary_state_offloads:
+                finished_boundary_state_offloads[req_id] = (
+                    req_status.finished_boundary_state_offloads
+                )
+        if finished_boundary_state_offloads:
+            build_aligned_boundary_store_jobs(
+                self._config,
+                self._events_tracker,
+                finished_boundary_state_offloads,
+                req_states,
+                sink,
+                finished_source=True,
+            )
+
     @override
     def draining_req_ids(self) -> Collection[ReqId]:
         return self._draining
@@ -232,9 +253,7 @@ class OnComputeStoreHandler(StoreTriggerHandler):
             was made.
 
         """
-        blocks_per_chunk = self._config.blocks_per_chunk
         req_id = req_status.req.request_id
-        req = req_status.req
         next_idxs = self._next_idxs(req_status)
         candidates = select_store_candidates(
             self._config,
@@ -295,74 +314,18 @@ class OnComputeStoreHandler(StoreTriggerHandler):
                 )
             return _OfferResult(not store_output.keys_to_retry, dropped)
 
-        ordered_keys_to_store = tuple(dict.fromkeys(store_output.keys_to_store))
-        keys_to_store = set(ordered_keys_to_store)
-
-        store_chunks: list[list[tuple[int, OffloadKey]]] = [
-            [] for _ in group_store_ranges
-        ]
-        for key, (group_idx, chunk_idx) in zip(
-            new_offload_keys, candidates.key_chunks, strict=True
-        ):
-            if key in keys_to_store:
-                store_chunks[group_idx].append((chunk_idx, key))
-
-        group_sizes: list[int] = []
-        block_indices: list[int] = []
-        src_block_ids: list[int] = []
-        fenced_block_ids: list[int] = []
-        deferred_fence_block_ids: list[int] = []
-        for group_config, group_state, chunks in zip(
-            self._config.kv_group_configs,
-            req_status.group_states,
-            store_chunks,
-        ):
-            is_sliding_window = group_config.sliding_window_size_in_chunks is not None
-            block_ids = group_state.block_ids
-            num_group_blocks = 0
-            start_gpu_block_idx: int | None = None
-            for chunk_idx, offload_key in chunks:
-                self._events_tracker.record_store(
-                    req, group_config, chunk_idx, offload_key
-                )
-
-                gpu_block_idx = chunk_idx * blocks_per_chunk
-                if start_gpu_block_idx is None:
-                    start_gpu_block_idx = gpu_block_idx
-                for i in range(blocks_per_chunk):
-                    block_id = block_ids[gpu_block_idx + i]
-                    # Keep null pages inside the chunk as placeholders so
-                    # later blocks retain their logical offsets in the CPU
-                    # chunk. The null GPU block is zeroed and can be copied
-                    # safely; it must not be fenced as a live allocation.
-                    src_block_ids.append(block_id)
-                    num_group_blocks += 1
-                    if block_id == 0:
-                        continue
-                    if is_sliding_window:
-                        fenced_block_ids.append(block_id)
-                    else:
-                        deferred_fence_block_ids.append(block_id)
-
-            group_sizes.append(num_group_blocks)
-            block_indices.append(start_gpu_block_idx or 0)
-
         for config_group_idx, (_, num_chunks) in enumerate(group_store_ranges):
             next_idxs[config_group_idx] = max(next_idxs[config_group_idx], num_chunks)
 
-        # the non-sliding window blocks will be watched only
-        # when the request finishes
-        sink.add_job(
-            req_id,
-            ordered_keys_to_store,
-            GPULoadStoreSpec(
-                src_block_ids,
-                group_sizes=group_sizes,
-                block_indices=block_indices,
-            ),
-            store_output.store_spec,
-            fenced_block_ids=fenced_block_ids or None,
-            deferred_fence_block_ids=deferred_fence_block_ids,
+        # Non-sliding-window blocks are watched only once the request finishes.
+        add_store_job(
+            self._config,
+            self._events_tracker,
+            req_status,
+            new_offload_keys,
+            candidates.key_chunks,
+            store_output,
+            sink,
         )
         return _OfferResult(not store_output.keys_to_retry, dropped, True)
 

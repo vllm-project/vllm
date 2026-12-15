@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import copy
 from typing import TYPE_CHECKING, Any
 
 from vllm.config.speculative import (
@@ -19,8 +20,6 @@ if TYPE_CHECKING:
 
 def dspark_draft_supports_eplb(draft_model_config: "ModelConfig") -> bool:
     """Return whether a DSpark draft should register with EPLB here."""
-    if current_platform.is_rocm():
-        return False
     return getattr(draft_model_config.hf_config, "model_type", None) in (
         "deepseek_v4",
         "deepseek_v41",
@@ -103,6 +102,20 @@ class DSparkSpeculatorConfig(DFlashSpeculatorConfig):
         ):
             spec.quantization = target.quantization
         return target.model
+
+    @classmethod
+    def draft_quantization_config(cls, spec: "SpeculativeConfig") -> Any:
+        # DeepSeek-V4(.1) DSpark experts ship in the target checkpoint: with the
+        # target's quantization they also take its --quantization-config overrides.
+        target = spec.target_model_config
+        if (
+            target is None
+            or target.hf_config.model_type not in ("deepseek_v4", "deepseek_v41")
+            or spec.model != target.model
+            or spec.quantization != target.quantization
+        ):
+            return super().draft_quantization_config(spec)
+        return copy.deepcopy(target.quantization_config)
 
     @classmethod
     def adapt_draft_model_config(cls, spec: "SpeculativeConfig") -> None:
