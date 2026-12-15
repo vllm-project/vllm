@@ -371,3 +371,435 @@ void rotary_embedding_out(
             });
       });
 }
+
+namespace vllm {
+
+__device__ __forceinline__ int mrope_plane_for_offset(int rot_offset,
+                                                      int mrope_section_t,
+                                                      int mrope_section_h,
+                                                      int mrope_section_w,
+                                                      bool is_interleaved) {
+  if (is_interleaved) {
+    const int mod3 = rot_offset % 3;
+    if (mod3 == 1 && rot_offset < 3 * mrope_section_h) {
+      return 1;
+    }
+    if (mod3 == 2 && rot_offset < 3 * mrope_section_w) {
+      return 2;
+    }
+    return 0;
+  }
+  if (rot_offset < mrope_section_t) {
+    return 0;
+  }
+  if (rot_offset < mrope_section_t + mrope_section_h) {
+    return 1;
+  }
+  return 2;
+}
+
+template <typename scalar_t, bool IS_NEOX>
+__device__ __forceinline__ void apply_mrope_pair(scalar_t* __restrict__ arr,
+                                                 int rot_offset, int embed_dim,
+                                                 float cos_f, float sin_f) {
+  if constexpr (IS_NEOX) {
+    const int x_idx = rot_offset;
+    const int y_idx = embed_dim + rot_offset;
+    const float x_f = static_cast<float>(arr[x_idx]);
+    const float y_f = static_cast<float>(arr[y_idx]);
+    arr[x_idx] = static_cast<scalar_t>(x_f * cos_f - y_f * sin_f);
+    arr[y_idx] = static_cast<scalar_t>(y_f * cos_f + x_f * sin_f);
+  } else {
+    struct alignas(2 * sizeof(scalar_t)) Pair {
+      scalar_t x;
+      scalar_t y;
+    };
+    if ((reinterpret_cast<uintptr_t>(arr) & (alignof(Pair) - 1)) == 0) {
+      Pair* pair_arr = reinterpret_cast<Pair*>(arr);
+      Pair p = pair_arr[rot_offset];
+      const float x_f = static_cast<float>(p.x);
+      const float y_f = static_cast<float>(p.y);
+      p.x = static_cast<scalar_t>(x_f * cos_f - y_f * sin_f);
+      p.y = static_cast<scalar_t>(y_f * cos_f + x_f * sin_f);
+      pair_arr[rot_offset] = p;
+    } else {
+      const int x_idx = 2 * rot_offset;
+      const int y_idx = x_idx + 1;
+      const float x_f = static_cast<float>(arr[x_idx]);
+      const float y_f = static_cast<float>(arr[y_idx]);
+      arr[x_idx] = static_cast<scalar_t>(x_f * cos_f - y_f * sin_f);
+      arr[y_idx] = static_cast<scalar_t>(y_f * cos_f + x_f * sin_f);
+    }
+  }
+}
+
+// Vectorized direct-index 2D M-RoPE fast path: each thread processes VEC
+// consecutive rotary pairs (4 for FP16/BF16, 2 for FP32 -> 64-bit loads/stores
+// for NeoX, 128-bit loads/stores for GPT-J) and keeps cos/sin in registers
+// across all assigned Q and K heads.
+template <typename scalar_t, typename cache_t, bool IS_NEOX>
+__global__ void __launch_bounds__(128) multimodal_rotary_embedding_vec_kernel(
+    const int64_t* __restrict__ positions,      // [3, num_tokens]
+    scalar_t* __restrict__ query,               // [num_tokens, ...]
+    scalar_t* __restrict__ key,                 // nullptr or [num_tokens, ...]
+    const cache_t* __restrict__ cos_sin_cache,  // [max_position, rot_dim]
+    const int64_t pos_plane_stride, const int64_t pos_tok_stride,
+    const int64_t query_stride, const int64_t key_stride,
+    const int64_t query_head_stride, const int64_t key_head_stride,
+    const int num_heads, const int num_kv_heads, const int rot_dim,
+    const int mrope_section_t, const int mrope_section_h,
+    const int mrope_section_w, const bool is_interleaved,
+    const int heads_per_step, const int heads_per_cta) {
+  constexpr int VEC = (sizeof(scalar_t) == 2) ? 4 : 2;
+  struct alignas(VEC * sizeof(scalar_t)) VecT {
+    scalar_t v[VEC];
+  };
+  struct alignas(2 * VEC * sizeof(scalar_t)) PairVecT {
+    scalar_t v[2 * VEC];
+  };
+
+  const int64_t token_idx = blockIdx.x;
+  const int embed_dim = rot_dim >> 1;
+  const int vecs_per_head = embed_dim / VEC;
+  const int total_heads = num_heads + num_kv_heads;
+  const int head_begin = static_cast<int>(blockIdx.y) * heads_per_cta;
+  if (head_begin >= total_heads) {
+    return;
+  }
+  const int head_end = min(head_begin + heads_per_cta, total_heads);
+
+  const int head_in_step = threadIdx.x / vecs_per_head;
+  if (head_in_step >= heads_per_step) {
+    return;
+  }
+  const int vec_idx = threadIdx.x - head_in_step * vecs_per_head;
+  const int base_off = vec_idx * VEC;
+
+  const int64_t pos_t =
+      VLLM_LDG(positions + 0 * pos_plane_stride + token_idx * pos_tok_stride);
+  const int64_t pos_h =
+      VLLM_LDG(positions + 1 * pos_plane_stride + token_idx * pos_tok_stride);
+  const int64_t pos_w =
+      VLLM_LDG(positions + 2 * pos_plane_stride + token_idx * pos_tok_stride);
+
+  float cos_f[VEC];
+  float sin_f[VEC];
+#pragma unroll
+  for (int i = 0; i < VEC; ++i) {
+    const int off = base_off + i;
+    const int plane = mrope_plane_for_offset(
+        off, mrope_section_t, mrope_section_h, mrope_section_w, is_interleaved);
+    const int64_t pos = (plane == 0) ? pos_t : ((plane == 1) ? pos_h : pos_w);
+    const cache_t* cache_ptr = cos_sin_cache + pos * rot_dim;
+    cos_f[i] = static_cast<float>(VLLM_LDG(cache_ptr + off));
+    sin_f[i] = static_cast<float>(VLLM_LDG(cache_ptr + embed_dim + off));
+  }
+
+  for (int h = head_begin + head_in_step; h < head_end; h += heads_per_step) {
+    scalar_t* arr =
+        (h < num_heads)
+            ? (query + token_idx * query_stride +
+               static_cast<int64_t>(h) * query_head_stride)
+            : (key + token_idx * key_stride +
+               static_cast<int64_t>(h - num_heads) * key_head_stride);
+    if constexpr (IS_NEOX) {
+      const VecT vx = *reinterpret_cast<const VecT*>(arr + base_off);
+      const VecT vy =
+          *reinterpret_cast<const VecT*>(arr + embed_dim + base_off);
+      VecT ox;
+      VecT oy;
+#pragma unroll
+      for (int i = 0; i < VEC; ++i) {
+        const float xf = static_cast<float>(vx.v[i]);
+        const float yf = static_cast<float>(vy.v[i]);
+        ox.v[i] = static_cast<scalar_t>(xf * cos_f[i] - yf * sin_f[i]);
+        oy.v[i] = static_cast<scalar_t>(yf * cos_f[i] + xf * sin_f[i]);
+      }
+      *reinterpret_cast<VecT*>(arr + base_off) = ox;
+      *reinterpret_cast<VecT*>(arr + embed_dim + base_off) = oy;
+    } else {
+      PairVecT pv = *reinterpret_cast<const PairVecT*>(arr + 2 * base_off);
+#pragma unroll
+      for (int i = 0; i < VEC; ++i) {
+        const float xf = static_cast<float>(pv.v[2 * i]);
+        const float yf = static_cast<float>(pv.v[2 * i + 1]);
+        pv.v[2 * i] = static_cast<scalar_t>(xf * cos_f[i] - yf * sin_f[i]);
+        pv.v[2 * i + 1] = static_cast<scalar_t>(yf * cos_f[i] + xf * sin_f[i]);
+      }
+      *reinterpret_cast<PairVecT*>(arr + 2 * base_off) = pv;
+    }
+  }
+}
+
+// General fallback direct-index 2D M-RoPE kernel for unaligned pointers,
+// non-vector-multiple rotary dims (e.g. rot_dim=78), or embed_dim > 512.
+template <typename scalar_t, typename cache_t, bool IS_NEOX>
+__global__ void __launch_bounds__(256) multimodal_rotary_embedding_kernel(
+    const int64_t* __restrict__ positions,      // [3, num_tokens]
+    scalar_t* __restrict__ query,               // [num_tokens, ...]
+    scalar_t* __restrict__ key,                 // nullptr or [num_tokens, ...]
+    const cache_t* __restrict__ cos_sin_cache,  // [max_position, rot_dim]
+    const int64_t pos_plane_stride, const int64_t pos_tok_stride,
+    const int64_t query_stride, const int64_t key_stride,
+    const int64_t query_head_stride, const int64_t key_head_stride,
+    const int num_heads, const int num_kv_heads, const int rot_dim,
+    const int mrope_section_t, const int mrope_section_h,
+    const int mrope_section_w, const bool is_interleaved,
+    const int heads_per_step, const int heads_per_cta) {
+  const int64_t token_idx = blockIdx.x;
+  const int embed_dim = rot_dim >> 1;
+  const int total_heads = num_heads + num_kv_heads;
+  const int head_begin = static_cast<int>(blockIdx.y) * heads_per_cta;
+  if (head_begin >= total_heads) {
+    return;
+  }
+  const int head_end = min(head_begin + heads_per_cta, total_heads);
+
+  if (heads_per_step > 0) {
+    // Each thread pins one rot_offset and reuses cos_f/sin_f in registers
+    // across all assigned Q and K heads.
+    const int head_in_step = threadIdx.x / embed_dim;
+    if (head_in_step >= heads_per_step) {
+      return;
+    }
+    const int rot_offset = threadIdx.x - head_in_step * embed_dim;
+    const int plane =
+        mrope_plane_for_offset(rot_offset, mrope_section_t, mrope_section_h,
+                               mrope_section_w, is_interleaved);
+    const int64_t pos = VLLM_LDG(positions + plane * pos_plane_stride +
+                                 token_idx * pos_tok_stride);
+    const cache_t* cache_ptr = cos_sin_cache + pos * rot_dim;
+    const float cos_f = static_cast<float>(VLLM_LDG(cache_ptr + rot_offset));
+    const float sin_f =
+        static_cast<float>(VLLM_LDG(cache_ptr + embed_dim + rot_offset));
+
+    for (int h = head_begin + head_in_step; h < head_end; h += heads_per_step) {
+      scalar_t* arr =
+          (h < num_heads)
+              ? (query + token_idx * query_stride +
+                 static_cast<int64_t>(h) * query_head_stride)
+              : (key + token_idx * key_stride +
+                 static_cast<int64_t>(h - num_heads) * key_head_stride);
+      apply_mrope_pair<scalar_t, IS_NEOX>(arr, rot_offset, embed_dim, cos_f,
+                                          sin_f);
+    }
+  } else {
+    // General fallback for embed_dim > 256.
+    const int64_t pos_t =
+        VLLM_LDG(positions + 0 * pos_plane_stride + token_idx * pos_tok_stride);
+    const int64_t pos_h =
+        VLLM_LDG(positions + 1 * pos_plane_stride + token_idx * pos_tok_stride);
+    const int64_t pos_w =
+        VLLM_LDG(positions + 2 * pos_plane_stride + token_idx * pos_tok_stride);
+    const int num_cta_heads = head_end - head_begin;
+    const int total_pairs = num_cta_heads * embed_dim;
+    for (int idx = threadIdx.x; idx < total_pairs; idx += blockDim.x) {
+      const int local_h = idx / embed_dim;
+      const int rot_offset = idx - local_h * embed_dim;
+      const int h = head_begin + local_h;
+      const int plane =
+          mrope_plane_for_offset(rot_offset, mrope_section_t, mrope_section_h,
+                                 mrope_section_w, is_interleaved);
+      const int64_t pos = (plane == 0) ? pos_t : ((plane == 1) ? pos_h : pos_w);
+      const cache_t* cache_ptr = cos_sin_cache + pos * rot_dim;
+      const float cos_f = static_cast<float>(VLLM_LDG(cache_ptr + rot_offset));
+      const float sin_f =
+          static_cast<float>(VLLM_LDG(cache_ptr + embed_dim + rot_offset));
+      scalar_t* arr =
+          (h < num_heads)
+              ? (query + token_idx * query_stride +
+                 static_cast<int64_t>(h) * query_head_stride)
+              : (key + token_idx * key_stride +
+                 static_cast<int64_t>(h - num_heads) * key_head_stride);
+      apply_mrope_pair<scalar_t, IS_NEOX>(arr, rot_offset, embed_dim, cos_f,
+                                          sin_f);
+    }
+  }
+}
+
+}  // namespace vllm
+
+void multimodal_rotary_embedding(
+    torch::stable::Tensor& positions,  // [3, num_tokens]
+    torch::stable::Tensor& query,      // [num_tokens, num_heads * head_size] or
+                                       // [num_tokens, num_heads, head_size]
+    std::optional<torch::stable::Tensor> key, int64_t head_size,
+    torch::stable::Tensor& cos_sin_cache,  // [max_position, rot_dim]
+    int64_t mrope_section_t, int64_t mrope_section_h, int64_t mrope_section_w,
+    bool mrope_interleaved, bool is_neox) {
+  STD_TORCH_CHECK(positions.dim() == 2 && positions.size(0) == 3,
+                  "positions must have shape [3, num_tokens]");
+  STD_TORCH_CHECK(
+      positions.scalar_type() == torch::headeronly::ScalarType::Long,
+      "positions must be int64");
+  STD_TORCH_CHECK(
+      cos_sin_cache.dim() == 2 && cos_sin_cache.is_contiguous(),
+      "cos_sin_cache must be contiguous 2D [max_position, rot_dim]");
+  STD_TORCH_CHECK(query.dim() == 2 || query.dim() == 3,
+                  "query must be [num_tokens, hidden] or "
+                  "[num_tokens, num_heads, head_size]");
+  STD_TORCH_CHECK(query.stride(-1) == 1,
+                  "query last dimension must be contiguous");
+
+  const int64_t num_tokens = positions.size(1);
+  STD_TORCH_CHECK(query.size(0) == num_tokens,
+                  "query and positions must have the same number of tokens");
+
+  const int rot_dim = static_cast<int>(cos_sin_cache.size(1));
+  STD_TORCH_CHECK(rot_dim > 0 && (rot_dim % 2 == 0) && rot_dim <= head_size,
+                  "rot_dim must be positive, even, and <= head_size");
+  STD_TORCH_CHECK(
+      mrope_section_t >= 0 && mrope_section_h >= 0 && mrope_section_w >= 0 &&
+          (mrope_section_t + mrope_section_h + mrope_section_w == rot_dim / 2),
+      "sum(mrope_section) must equal rot_dim // 2");
+
+  int num_heads;
+  int64_t query_head_stride;
+  if (query.dim() == 3) {
+    STD_TORCH_CHECK(
+        query.size(2) == head_size,
+        "3D query must have shape [num_tokens, num_heads, head_size]");
+    num_heads = static_cast<int>(query.size(1));
+    query_head_stride = query.stride(1);
+  } else {
+    STD_TORCH_CHECK(query.size(1) % head_size == 0,
+                    "query hidden size must be a multiple of head_size");
+    num_heads = static_cast<int>(query.size(1) / head_size);
+    query_head_stride = head_size;
+  }
+
+  int num_kv_heads = 0;
+  int64_t key_stride = 0;
+  int64_t key_head_stride = 0;
+  if (key.has_value()) {
+    STD_TORCH_CHECK(key->scalar_type() == query.scalar_type(),
+                    "key and query must have the same dtype");
+    STD_TORCH_CHECK(key->dim() == 2 || key->dim() == 3,
+                    "key must be [num_tokens, hidden] or "
+                    "[num_tokens, num_kv_heads, head_size]");
+    STD_TORCH_CHECK(key->size(0) == num_tokens,
+                    "key and positions must have the same number of tokens");
+    STD_TORCH_CHECK(key->stride(-1) == 1,
+                    "key last dimension must be contiguous");
+    key_stride = key->stride(0);
+    if (key->dim() == 3) {
+      STD_TORCH_CHECK(
+          key->size(2) == head_size,
+          "3D key must have shape [num_tokens, num_kv_heads, head_size]");
+      num_kv_heads = static_cast<int>(key->size(1));
+      key_head_stride = key->stride(1);
+    } else {
+      STD_TORCH_CHECK(key->size(1) % head_size == 0,
+                      "key hidden size must be a multiple of head_size");
+      num_kv_heads = static_cast<int>(key->size(1) / head_size);
+      key_head_stride = head_size;
+    }
+  }
+
+  const int total_heads = num_heads + num_kv_heads;
+  if (num_tokens == 0 || total_heads == 0) {
+    return;
+  }
+
+  const int embed_dim = rot_dim / 2;
+  const int64_t query_stride = query.stride(0);
+  constexpr int64_t kTargetCtas = 256;
+
+  const torch::stable::accelerator::DeviceGuard device_guard(
+      query.get_device_index());
+  const cudaStream_t stream = get_current_cuda_stream();
+
+  VLLM_STABLE_DISPATCH_FLOATING_TYPES(
+      query.scalar_type(), "multimodal_rotary_embedding", [&] {
+        using query_t = scalar_t;
+        VLLM_STABLE_DISPATCH_FLOATING_TYPES(
+            cos_sin_cache.scalar_type(), "multimodal_rotary_embedding_cache",
+            [&] {
+              using cache_t = scalar_t;
+              query_t* query_ptr = query.mutable_data_ptr<query_t>();
+              query_t* key_ptr =
+                  key.has_value() ? key->mutable_data_ptr<query_t>() : nullptr;
+
+              constexpr int VEC = (sizeof(query_t) == 2) ? 4 : 2;
+              const int align_elems = is_neox ? VEC : (2 * VEC);
+              const size_t align_bytes =
+                  static_cast<size_t>(align_elems) * sizeof(query_t);
+              const int vecs_per_head = embed_dim / VEC;
+              const bool can_vec = ((embed_dim % VEC) == 0) &&
+                                   (vecs_per_head <= 128) &&
+                                   ((query_head_stride % align_elems) == 0) &&
+                                   ((query_stride % align_elems) == 0) &&
+                                   ((reinterpret_cast<uintptr_t>(query_ptr) &
+                                     (align_bytes - 1)) == 0) &&
+                                   (key_ptr == nullptr ||
+                                    (((key_head_stride % align_elems) == 0) &&
+                                     ((key_stride % align_elems) == 0) &&
+                                     ((reinterpret_cast<uintptr_t>(key_ptr) &
+                                       (align_bytes - 1)) == 0)));
+
+              if (can_vec) {
+                const int heads_per_step =
+                    std::min(total_heads, 128 / vecs_per_head);
+                const int block_threads =
+                    ((heads_per_step * vecs_per_head + 31) / 32) * 32;
+                const int max_head_blocks =
+                    (total_heads + heads_per_step - 1) / heads_per_step;
+                const int64_t desired_y =
+                    (kTargetCtas + num_tokens - 1) / num_tokens;
+                const int grid_y = static_cast<int>(std::min<int64_t>(
+                    desired_y, static_cast<int64_t>(max_head_blocks)));
+                const int heads_per_cta = (total_heads + grid_y - 1) / grid_y;
+                const dim3 grid(static_cast<unsigned int>(num_tokens),
+                                static_cast<unsigned int>(grid_y));
+                const dim3 block(static_cast<unsigned int>(block_threads));
+                auto kernel =
+                    is_neox ? vllm::multimodal_rotary_embedding_vec_kernel<
+                                  query_t, cache_t, true>
+                            : vllm::multimodal_rotary_embedding_vec_kernel<
+                                  query_t, cache_t, false>;
+                kernel<<<grid, block, 0, stream>>>(
+                    positions.const_data_ptr<int64_t>(), query_ptr, key_ptr,
+                    cos_sin_cache.const_data_ptr<cache_t>(),
+                    positions.stride(0), positions.stride(1), query_stride,
+                    key_stride, query_head_stride, key_head_stride, num_heads,
+                    num_kv_heads, rot_dim, static_cast<int>(mrope_section_t),
+                    static_cast<int>(mrope_section_h),
+                    static_cast<int>(mrope_section_w), mrope_interleaved,
+                    heads_per_step, heads_per_cta);
+              } else {
+                int heads_per_step = 0;
+                int block_threads = 256;
+                int grid_y = 1;
+                int heads_per_cta = total_heads;
+                if (embed_dim <= 256) {
+                  heads_per_step = std::min(total_heads, 256 / embed_dim);
+                  block_threads = ((heads_per_step * embed_dim + 31) / 32) * 32;
+                  const int max_head_blocks =
+                      (total_heads + heads_per_step - 1) / heads_per_step;
+                  const int64_t desired_y =
+                      (kTargetCtas + num_tokens - 1) / num_tokens;
+                  grid_y = static_cast<int>(std::min<int64_t>(
+                      desired_y, static_cast<int64_t>(max_head_blocks)));
+                  heads_per_cta = (total_heads + grid_y - 1) / grid_y;
+                }
+                const dim3 grid(static_cast<unsigned int>(num_tokens),
+                                static_cast<unsigned int>(grid_y));
+                const dim3 block(static_cast<unsigned int>(block_threads));
+                auto kernel = is_neox
+                                  ? vllm::multimodal_rotary_embedding_kernel<
+                                        query_t, cache_t, true>
+                                  : vllm::multimodal_rotary_embedding_kernel<
+                                        query_t, cache_t, false>;
+                kernel<<<grid, block, 0, stream>>>(
+                    positions.const_data_ptr<int64_t>(), query_ptr, key_ptr,
+                    cos_sin_cache.const_data_ptr<cache_t>(),
+                    positions.stride(0), positions.stride(1), query_stride,
+                    key_stride, query_head_stride, key_head_stride, num_heads,
+                    num_kv_heads, rot_dim, static_cast<int>(mrope_section_t),
+                    static_cast<int>(mrope_section_h),
+                    static_cast<int>(mrope_section_w), mrope_interleaved,
+                    heads_per_step, heads_per_cta);
+              }
+            });
+      });
+}

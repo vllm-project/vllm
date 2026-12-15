@@ -209,6 +209,32 @@ def rotary_embedding_out(
     )
 
 
+def multimodal_rotary_embedding(
+    positions: torch.Tensor,
+    query: torch.Tensor,
+    key: torch.Tensor | None,
+    head_size: int,
+    cos_sin_cache: torch.Tensor,
+    mrope_section_t: int,
+    mrope_section_h: int,
+    mrope_section_w: int,
+    mrope_interleaved: bool,
+    is_neox: bool,
+) -> None:
+    torch.ops._C.multimodal_rotary_embedding(
+        positions,
+        query,
+        key,
+        head_size,
+        cos_sin_cache,
+        mrope_section_t,
+        mrope_section_h,
+        mrope_section_w,
+        mrope_interleaved,
+        is_neox,
+    )
+
+
 # layer norm ops
 def rms_norm(
     out: torch.Tensor,

@@ -257,6 +257,13 @@ void rotary_embedding_out(torch::stable::Tensor& positions,
                           int64_t head_size,
                           torch::stable::Tensor& cos_sin_cache, bool is_neox);
 
+void multimodal_rotary_embedding(
+    torch::stable::Tensor& positions, torch::stable::Tensor& query,
+    std::optional<torch::stable::Tensor> key, int64_t head_size,
+    torch::stable::Tensor& cos_sin_cache, int64_t mrope_section_t,
+    int64_t mrope_section_h, int64_t mrope_section_w, bool mrope_interleaved,
+    bool is_neox);
+
 void fused_qk_norm_rope(
     torch::stable::Tensor& qkv, int64_t num_heads_q, int64_t num_heads_k,
     int64_t num_heads_v, int64_t head_dim, double eps,

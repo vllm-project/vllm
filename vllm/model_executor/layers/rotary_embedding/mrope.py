@@ -258,23 +258,22 @@ def _mrope_apply(
     mrope_interleaved: bool,
     is_neox_style: bool,
 ) -> None:
-    cos_sin = cos_sin_cache[positions]
-    cos, sin = cos_sin.chunk(2, dim=-1)
-    query_out, key_out = triton_mrope(
+    from vllm import _custom_ops as ops
+
+    if positions.dtype != torch.long:
+        positions = positions.to(torch.long)
+    ops.multimodal_rotary_embedding(
+        positions,
         query,
         key,
-        cos,
-        sin,
-        [mrope_section_t, mrope_section_h, mrope_section_w],
         head_size,
-        rotary_dim,
+        cos_sin_cache,
+        mrope_section_t,
+        mrope_section_h,
+        mrope_section_w,
         mrope_interleaved,
         is_neox_style,
     )
-    if query_out.data_ptr() != query.data_ptr():
-        query.copy_(query_out.view_as(query))
-    if key_out.data_ptr() != key.data_ptr():
-        key.copy_(key_out.view_as(key))
 
 
 def _mrope_apply_fake(
@@ -481,25 +480,26 @@ class MRotaryEmbedding(RotaryEmbeddingBase):
 
         if positions.ndim == 2:
             assert self.mrope_section
+            from vllm import _custom_ops as ops
+
             cos_sin_cache = self._match_cos_sin_cache_dtype(query)
-            cos_sin = cos_sin_cache[positions]
-            cos, sin = cos_sin.chunk(2, dim=-1)
+            if positions.dtype != torch.long:
+                positions = positions.to(torch.long)
             query_shape = query.shape
             key_shape = key.shape
-
-            q, k = triton_mrope(
+            ops.multimodal_rotary_embedding(
+                positions,
                 query,
                 key,
-                cos,
-                sin,
-                self.mrope_section,
                 self.head_size,
-                self.rotary_dim,
+                cos_sin_cache,
+                self.mrope_section[0],
+                self.mrope_section[1],
+                self.mrope_section[2],
                 self.mrope_interleaved,
                 self.is_neox_style,
             )
-
-            return q.reshape(query_shape), k.reshape(key_shape)
+            return query.reshape(query_shape), key.reshape(key_shape)
 
         return self._forward_text_rope(positions, query, key)
 

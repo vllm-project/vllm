@@ -425,6 +425,16 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_C, ops) {
       "                     Tensor! query_out, Tensor!? key_out, int head_size,"
       "                     Tensor cos_sin_cache, bool is_neox) -> ()");
 
+  // Direct-index 2D multimodal rotary embedding (M-RoPE).
+  ops.def(
+      "multimodal_rotary_embedding(Tensor positions, Tensor! query,"
+      "                            Tensor!? key, int head_size,"
+      "                            Tensor cos_sin_cache,"
+      "                            int mrope_section_t, int mrope_section_h,"
+      "                            int mrope_section_w,"
+      "                            bool mrope_interleaved, bool is_neox) -> "
+      "()");
+
   // Function for fused QK Norm and RoPE
   ops.def(
       "fused_qk_norm_rope(Tensor! qkv, int num_heads_q, "
@@ -910,6 +920,8 @@ STABLE_TORCH_LIBRARY_IMPL(_C, CUDA, ops) {
   // Positional encoding kernels (shared CUDA/ROCm)
   ops.impl("rotary_embedding", TORCH_BOX(&rotary_embedding));
   ops.impl("rotary_embedding_out", TORCH_BOX(&rotary_embedding_out));
+  ops.impl("multimodal_rotary_embedding",
+           TORCH_BOX(&multimodal_rotary_embedding));
   ops.impl("fused_qk_norm_rope", TORCH_BOX(&fused_qk_norm_rope));
   ops.impl("fused_deepseek_v4_kv_rope_insert",
            TORCH_BOX(&fused_deepseek_v4_kv_rope_insert));

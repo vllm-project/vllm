@@ -355,3 +355,116 @@ def test_mrope_torch_compile_tracing(
 
     except Exception as e:
         pytest.fail(f"forward_cuda failed to trace with torch.compile inductor: {e}")
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(), reason="Skipping CUDA/ROCm only tests."
+)
+@pytest.mark.parametrize("is_neox_style", [True, False])
+@pytest.mark.parametrize("mrope_interleaved", [True, False])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+def test_multimodal_rotary_embedding_edge_cases(
+    default_vllm_config,
+    is_neox_style: bool,
+    mrope_interleaved: bool,
+    dtype: torch.dtype,
+):
+    """Verify direct-index CUDA/HIP M-RoPE across edge cases: empty batches,
+    3D [T, H, D] views, key=None, non-contiguous positions, non-vector-multiple
+    rotary_dim (scalar fallback), and mixed FP32 cos_sin_cache."""
+    from vllm import _custom_ops as ops
+    from vllm.model_executor.layers.rotary_embedding.mrope import MRotaryEmbedding
+
+    set_random_seed(123)
+    atol, rtol = (
+        (1e-2, 1.6e-2)
+        if dtype == torch.bfloat16
+        else ((2e-3, 2e-3) if dtype == torch.float16 else (1e-5, 1e-5))
+    )
+
+    # 1. Standard vectorized path (rot_dim=64, head_size=128) + empty batch
+    rope = MRotaryEmbedding(
+        head_size=128,
+        rotary_dim=64,
+        max_position_embeddings=2048,
+        base=1000000.0,
+        is_neox_style=is_neox_style,
+        dtype=dtype,
+        mrope_section=[12, 10, 10],
+        mrope_interleaved=mrope_interleaved,
+    ).to(device=device)
+
+    empty_pos = torch.empty((3, 0), dtype=torch.long, device=device)
+    empty_q = torch.empty((0, 4 * 128), dtype=dtype, device=device)
+    empty_k = torch.empty((0, 2 * 128), dtype=dtype, device=device)
+    rope.forward_cuda(empty_pos, empty_q, empty_k)
+    torch.accelerator.synchronize()
+
+    # Non-contiguous positions slice + 3D views + key=None + FP32 cache
+    num_tokens, num_heads, num_kv_heads = 19, 6, 2
+    pos_buf = torch.randint(0, 1024, (3, num_tokens * 2), device=device)
+    positions = pos_buf[:, ::2]
+    assert not positions.is_contiguous()
+    query = torch.randn(num_tokens, num_heads * 128, dtype=dtype, device=device)
+    key = torch.randn(num_tokens, num_kv_heads * 128, dtype=dtype, device=device)
+
+    q_ref, k_ref = rope.forward_native(positions, query.clone(), key.clone())
+    q_2d, k_2d = rope.forward_cuda(positions, query.clone(), key.clone())
+    torch.testing.assert_close(q_2d, q_ref, atol=atol, rtol=rtol)
+    torch.testing.assert_close(k_2d, k_ref, atol=atol, rtol=rtol)
+
+    # 3D [T, H, D] layout and key=None
+    q_3d = query.view(num_tokens, num_heads, 128).clone()
+    k_3d = key.view(num_tokens, num_kv_heads, 128).clone()
+    cache = rope._match_cos_sin_cache_dtype(query)
+    ops.multimodal_rotary_embedding(
+        positions,
+        q_3d,
+        k_3d,
+        128,
+        cache,
+        12,
+        10,
+        10,
+        mrope_interleaved,
+        is_neox_style,
+    )
+    torch.testing.assert_close(q_3d.view_as(q_2d), q_2d, atol=0, rtol=0)
+    torch.testing.assert_close(k_3d.view_as(k_2d), k_2d, atol=0, rtol=0)
+
+    q_only = query.clone()
+    ops.multimodal_rotary_embedding(
+        positions,
+        q_only,
+        None,
+        128,
+        cache.float(),
+        12,
+        10,
+        10,
+        mrope_interleaved,
+        is_neox_style,
+    )
+    torch.testing.assert_close(q_only, q_ref, atol=atol, rtol=rtol)
+
+    # 2. Non-vector-multiple rotary_dim=78 (embed_dim=39 -> scalar fallback)
+    rope_odd = MRotaryEmbedding(
+        head_size=80,
+        rotary_dim=78,
+        max_position_embeddings=2048,
+        base=10000.0,
+        is_neox_style=is_neox_style,
+        dtype=dtype,
+        mrope_section=[13, 13, 13],
+        mrope_interleaved=mrope_interleaved,
+    ).to(device=device)
+    q_odd = torch.randn(num_tokens, 4 * 80, dtype=dtype, device=device)
+    k_odd = torch.randn(num_tokens, 2 * 80, dtype=dtype, device=device)
+    q_odd_ref, k_odd_ref = rope_odd.forward_native(
+        positions, q_odd.clone(), k_odd.clone()
+    )
+    q_odd_out, k_odd_out = rope_odd.forward_cuda(
+        positions, q_odd.clone(), k_odd.clone()
+    )
+    torch.testing.assert_close(q_odd_out, q_odd_ref, atol=atol, rtol=rtol)
+    torch.testing.assert_close(k_odd_out, k_odd_ref, atol=atol, rtol=rtol)
