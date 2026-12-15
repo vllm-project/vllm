@@ -13,8 +13,7 @@
 # and a `####` banner opens each stage, so searching for `STAGE: <name>` or
 # `PHASE <n>` jumps to it. Stages appear in the order listed here.
 #
-# PHASE 1, build environment (FROM the manylinux image; nothing from phases 1-2
-# ships in a final image, only the wheels they build):
+# PHASE 1, build environment (manylinux):
 #   toolchain            compilers, sccache, uv venv           (no Python packages)
 #   ├─ requirement-pins  PyTorch/FlashInfer/Rubin pins plus [tool.uv]
 #   │                    cut out of pyproject.toml (each cached by content)
@@ -36,20 +35,20 @@
 #
 # PHASE 4, CI test image (`--target test`):
 #   test-deps  [vllm-runtime-base]  + every test requirement, DeepEP  (changes with requirements/)
-#   ├─ test-wheel     helper: installs the vLLM wheel, sorts its files by how often they change
-#   ├─ test-src [toolchain]  helper: lays out the source tree
-#   └─ test           CI image: test-deps + one layer per tree from the two helpers
+#   test-wheel [test-deps]         installs the wheel and groups its files by how often they change
+#   test-src   [toolchain]         lays out the source tree
+#   test       [test-deps]         adds the files from test-wheel and test-src in separate layers
 #
 # PHASE 5, release image (`--target vllm-openai`):
 #   vllm-base  [vllm-runtime-base]  + DeepEP, vLLM wheel
-#   └─ vllm-openai-base  + optional KV connectors, labels
+#   └─ vllm-openai-base  + optional KV connectors and EFA, Rubin overrides, labels
 #      ├─ vllm-sagemaker
 #      └─ vllm-openai          release image (default `docker-bake.hcl` target)
 #         └─ vllm-openai-nonroot  opt-in non-root variant (last stage in file)
 #
-# To follow one image, read phase 3 and then only its own phase: 4 for the CI
-# test image, 5 for the release image. Both install the wheel that `build`
-# packages from csrc-build and rust-build in phase 2.
+# Start with phase 3, then follow phase 4 for CI or phase 5 for release.
+# Both paths use pins and PyTorch versions from phase 1 and install vLLM
+# and DeepEP wheels from phase 2. CI also uses the hybrid test wheels.
 #
 # Ordering rule: within a stage, steps that change rarely come first. A step
 # reruns when its own inputs change or when any step above it reran, so keep
@@ -638,7 +637,6 @@ RUN --mount=type=cache,target=/opt/uv/cache \
 # The checksum invalidates installs when the mounted wheels change.
 RUN sha256sum /tmp/ep_kernels_workspace/dist/*.whl \
     > /tmp/ep_kernels_workspace/dist/wheels.sha256
-
 
 #################### STAGE: dev ####################
 # Development image: base plus all runtime and dev requirements. On the path

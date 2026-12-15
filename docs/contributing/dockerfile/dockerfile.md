@@ -17,9 +17,9 @@ The edges of the build graph represent:
 
 - `RUN --mount=(.\*)from=...` dependencies (with a dotted line and an empty diamond arrow head)
 
-The stages are cut by how often their inputs change, so that a build reruns,
-and a host pulls, only what a commit changed. The stage map at the top of the
-Dockerfile lists every stage with what makes it rerun.
+The stage map at the top of the Dockerfile shows how the build, test and
+release stages fit together. Grouping files that change together lets workers
+reuse layers when only part of the source tree changes.
 
 The `requirement-pins` stage cuts the PyTorch and FlashInfer pins out of
 `requirements/cuda.txt` into one small file each. `base` installs only the
