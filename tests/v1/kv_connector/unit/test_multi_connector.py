@@ -1350,6 +1350,47 @@ def test_default_first_hit_and_async_saves():
     )
 
 
+@pytest.mark.parametrize(
+    "known, expected",
+    [
+        ((0, 32), 32),
+        ((16, 32), 16),  # the first hit wins, as at admission
+        ((0, 0), 0),
+        ((None, 32), None),  # unknown until every connector knows
+    ],
+)
+def test_lookahead_matched_tokens_forwarded_to_every_connector(
+    mc: MultiConnector, known, expected
+):
+    request = MagicMock(request_id="request")
+    for connector, value in zip(mc._connectors, known):
+        connector.lookahead_num_new_matched_tokens.return_value = value
+
+    assert mc.lookahead_num_new_matched_tokens(request, 16) == expected
+    for connector in mc._connectors:
+        connector.lookahead_num_new_matched_tokens.assert_called_once_with(request, 16)
+
+
+@pytest.mark.parametrize(
+    "policy, known, expected",
+    [
+        (None, (16, 32), 16),  # the first hit wins, as at admission
+        # Admission loads at least the longest hit, possibly a longer prefix
+        # assembled from ranges of several connectors.
+        ("range_aware", (16, 32), 32),
+        ("range_aware", (None, 32), None),
+    ],
+)
+def test_lookahead_follows_the_load_policy(policy, known, expected):
+    connector = _range_connector([{"endpoint": 0}, {"endpoint": 0}], policy)
+    for child, value in zip(connector._connectors, known):
+        child.lookahead_num_new_matched_tokens = (
+            lambda request, num_computed_tokens, value=value: value
+        )
+    request = MagicMock(request_id="request")
+    assert connector.lookahead_num_new_matched_tokens(request, 0) == expected
+
+
 # Helper function to compare directories recursively
 def _compare_directories(dir1: Path, dir2: Path) -> bool:
     """Compares two directories recursively for identical content."""
