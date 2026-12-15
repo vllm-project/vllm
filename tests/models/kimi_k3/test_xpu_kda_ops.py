@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """The XPU KDA wrappers must match the recurrence of the Triton functions
-they replace, and fall back to Triton for inputs the SYCL ops do not cover.
+they replace, and fall back to Triton for inputs the SYCL ops do not cover
+(except a bounded-gate prefill, which raises). Routing without the SYCL ops is
+covered by test_xpu_kda_dispatch.py.
 The reference transcribes the Triton kernels' per-token math in PyTorch,
 because the Triton bounded-gate chunk kernel does not run on XPU."""
 
@@ -37,8 +39,34 @@ def _xpu_kda():
 def no_fallback(monkeypatch):
     """Fail if a wrapper falls back to Triton."""
     xpu_kda = _xpu_kda()
-    monkeypatch.setattr(xpu_kda, "triton_kda", SimpleNamespace())
+
+    def fail():
+        raise AssertionError("fell back to Triton")
+
+    monkeypatch.setattr(xpu_kda, "_triton_kda", fail)
     return xpu_kda
+
+
+@pytest.fixture
+def triton_calls(monkeypatch):
+    """Record Triton fallbacks instead of running them."""
+    xpu_kda = _xpu_kda()
+    calls: list[str] = []
+
+    def entry(name):
+        def run(*args, **kwargs):
+            calls.append(name)
+
+        return run
+
+    names = (
+        "chunk_kda_with_fused_gate",
+        "fused_recurrent_kda",
+        "fused_recurrent_kda_packed_decode",
+    )
+    module = SimpleNamespace(**{name: entry(name) for name in names})
+    monkeypatch.setattr(xpu_kda, "_triton_kda", lambda: module)
+    return xpu_kda, calls
 
 
 def _gate_params() -> tuple[torch.Tensor, torch.Tensor]:
@@ -330,8 +358,8 @@ def test_unsupported_inputs_fall_back_to_triton(monkeypatch) -> None:
 
     monkeypatch.setattr(
         xpu_kda,
-        "triton_kda",
-        SimpleNamespace(
+        "_triton_kda",
+        lambda: SimpleNamespace(
             chunk_kda_with_fused_gate=counted(triton_kda.chunk_kda_with_fused_gate),
             fused_recurrent_kda=counted(triton_kda.fused_recurrent_kda),
         ),
@@ -359,14 +387,58 @@ def test_unsupported_inputs_fall_back_to_triton(monkeypatch) -> None:
     assert calls == ["chunk_kda_with_fused_gate", "fused_recurrent_kda"]
 
 
-def test_bounded_gate_prefill_requires_sycl_op(monkeypatch) -> None:
-    if not current_platform.is_xpu():
-        pytest.skip("Requires XPU")
-    from vllm.models.kimi_k3.xpu.ops import kda as xpu_kda
+def _non_square_prefill_args(V: int) -> tuple[tuple, dict]:
+    num_tokens = 4
+    qkv = torch.randn(1, num_tokens, H * (2 * D + V), device=DEVICE, dtype=DTYPE)
+    q, k, v = (
+        x.unflatten(-1, (H, -1)) for x in qkv.split([H * D, H * D, H * V], dim=-1)
+    )
+    raw_g = torch.randn(1, num_tokens, H, D, device=DEVICE, dtype=DTYPE)
+    A_log, dt_bias = _gate_params()
+    args = (q, k, v, raw_g, _beta(num_tokens, strided=False), A_log, dt_bias)
+    return args, dict(cu_seqlens=_cu_seqlens([num_tokens]))
 
-    monkeypatch.setattr(xpu_kda, "xpu_kda_prefill_available", lambda: False)
-    with pytest.raises(RuntimeError, match="gate_lower_bound"):
-        xpu_kda.check_bounded_gate_prefill_supported()
+
+@torch.inference_mode()
+def test_bounded_gate_prefill_never_runs_triton(triton_calls) -> None:
+    """With the SYCL op present, a bounded-gate prefill it does not cover
+    (K=128, V=64) raises instead of running the Triton bounded-gate chunk
+    prefill, which does not run on XPU."""
+    xpu_kda, calls = triton_calls
+    args, kwargs = _non_square_prefill_args(V=D // 2)
+    with pytest.raises(RuntimeError, match="non-square heads") as e:
+        xpu_kda.chunk_kda_with_fused_gate(*args, lower_bound=-5.0, **kwargs)
+    assert "lower_bound=-5.0" in str(e.value)
+    assert "v=[1, 4, 4, 64] torch.bfloat16" in str(e.value)
+    assert not calls
+
+
+@torch.inference_mode()
+def test_sycl_backend_does_not_fall_back(triton_calls) -> None:
+    xpu_kda, calls = triton_calls
+    ops = xpu_kda.get_kda_ops("sycl")
+    args, kwargs = _non_square_prefill_args(V=D // 2)
+    with pytest.raises(RuntimeError, match="VLLM_XPU_KDA_BACKEND=sycl"):
+        ops.chunk_kda_with_fused_gate(*args, **kwargs)
+    assert not calls
+
+
+@torch.inference_mode()
+def test_rejected_inputs_reach_triton_untouched(triton_calls) -> None:
+    """Extra keyword arguments and a state pool with non-dense rows go to
+    Triton without the SYCL op touching the state."""
+    xpu_kda, calls = triton_calls
+    args, kwargs = _non_square_prefill_args(V=D)
+    xpu_kda.chunk_kda_with_fused_gate(*args, **kwargs, chunk_indices=None)
+    q, k, v, raw_g, raw_beta, A_log, dt_bias = args
+    pool = torch.zeros(4, H, D, D + 8, device=DEVICE)[..., :D]
+    xpu_kda.fused_recurrent_kda(
+        q, k, v, raw_g, raw_beta, A_log, dt_bias, None, pool,
+        _cu_seqlens([1] * 4),
+        torch.arange(4, device=DEVICE, dtype=torch.int32),
+    )  # fmt: skip
+    assert calls == ["chunk_kda_with_fused_gate", "fused_recurrent_kda"]
+    assert not pool.any()
 
 
 @torch.inference_mode()
