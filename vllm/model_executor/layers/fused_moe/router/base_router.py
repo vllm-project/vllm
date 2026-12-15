@@ -22,6 +22,7 @@ if current_platform.is_cuda_alike() or current_platform.is_xpu():
     def _eplb_map_and_record_i32_kernel(
         topk_ids_ptr,
         logical_replica_count_ptr,
+        logical_local_replica_count_ptr,
         logical_to_physical_ptr,
         out_ids_ptr,
         out_ptr,
@@ -57,6 +58,7 @@ if current_platform.is_cuda_alike() or current_platform.is_xpu():
             mask,
             logical_to_physical_ptr,
             logical_replica_count_ptr,
+            logical_local_replica_count_ptr,
             num_logical_experts,
             map_slots,
             out_ptr,
@@ -73,6 +75,7 @@ if current_platform.is_cuda_alike() or current_platform.is_xpu():
         expert_load_view: torch.Tensor,
         record_enabled: torch.Tensor,
         num_unpadded_tokens: torch.Tensor | None,
+        logical_local_replica_count: torch.Tensor | None = None,
     ) -> torch.Tensor:
         topk_ids_in = topk_ids.contiguous().to(dtype=torch.int32)
         numel = topk_ids_in.numel()
@@ -85,6 +88,9 @@ if current_platform.is_cuda_alike() or current_platform.is_xpu():
         _eplb_map_and_record_i32_kernel[grid](
             topk_ids_in,
             logical_replica_count.contiguous(),
+            None
+            if logical_local_replica_count is None
+            else logical_local_replica_count.contiguous(),
             logical_to_physical_map.contiguous(),
             out_flat,
             expert_load_view,
@@ -106,6 +112,7 @@ if current_platform.is_cuda_alike() or current_platform.is_xpu():
         logical_replica_count: torch.Tensor,
         record_enabled: torch.Tensor,
         num_unpadded_tokens: torch.Tensor | None = None,
+        logical_local_replica_count: torch.Tensor | None = None,
     ) -> torch.Tensor:
         # Fused triton implementation: mapping + optional recording in one kernel.
         return _eplb_map_and_record_triton(
@@ -115,6 +122,7 @@ if current_platform.is_cuda_alike() or current_platform.is_xpu():
             expert_load_view=expert_load_view,
             record_enabled=record_enabled,
             num_unpadded_tokens=num_unpadded_tokens,
+            logical_local_replica_count=logical_local_replica_count,
         )
 else:
 
@@ -125,6 +133,7 @@ else:
         logical_replica_count: torch.Tensor,
         record_enabled: torch.Tensor,
         num_unpadded_tokens: torch.Tensor | None = None,
+        logical_local_replica_count: torch.Tensor | None = None,
     ) -> torch.Tensor:
         return topk_ids
 
@@ -206,6 +215,7 @@ class BaseRouter(FusedMoERouter):
                 num_unpadded_tokens=eplb_state.num_unpadded_tokens_tensors[
                     dbo_current_ubatch_id()
                 ],
+                logical_local_replica_count=eplb_state.logical_local_replica_count,
             )
         return topk_ids
 

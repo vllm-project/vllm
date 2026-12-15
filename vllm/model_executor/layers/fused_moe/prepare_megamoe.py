@@ -133,6 +133,8 @@ def _store_topk(
             topk_mask,
             logical_to_physical,
             replica_count,
+            # TODO: plumb replica locality through the MegaMoE kernels.
+            None,
             num_logical,
             map_stride,
             expert_load,
