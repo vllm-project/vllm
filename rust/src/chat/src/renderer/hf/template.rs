@@ -55,7 +55,7 @@ pub(super) fn request_template_fuel(value: Option<&OsStr>) -> Result<Option<u64>
 }
 
 /// Render the `chat` template of `env` with `ctx`.
-fn render(env: &Environment<'_>, ctx: TemplateContext<'_>) -> Result<String> {
+fn render(env: &Environment<'_>, ctx: impl Serialize) -> Result<String> {
     let tmpl = env.get_template("chat")?;
     tmpl.render(ctx).map_err(|error| match error.kind() {
         ErrorKind::OutOfFuel => TemplateError::OutOfFuel(error),
@@ -276,7 +276,7 @@ impl CompiledChatTemplate {
 
     /// Apply the compiled template to the given context and return the rendered
     /// prompt.
-    pub fn apply(&self, ctx: TemplateContext<'_>) -> Result<String> {
+    pub fn apply(&self, ctx: impl Serialize) -> Result<String> {
         render(&self.env, ctx)
     }
 

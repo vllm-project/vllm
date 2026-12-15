@@ -94,6 +94,7 @@ impl HfChatBackend {
                 &files,
                 options,
                 multimodal_render_info,
+                tokenizer.clone(),
             )?),
             Some((_, creator)) => creator.as_ref()(RendererContext {
                 model_type,

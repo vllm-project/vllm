@@ -12,7 +12,9 @@ use vllm_text::Prompt;
 use vllm_text::backend::hf::{
     HfChatTemplate, HfSpecialTokens, HfTokenizerConfig, ResolvedModelFiles, load_tokenizer_config,
 };
+use vllm_text::tokenizer::DynTokenizer;
 
+use self::control_tokens::ControlTokenSanitizer;
 use self::format::{
     ChatTemplateContentFormat, ChatTemplateContentFormatOption as ContentFormatOption, ProbeContext,
 };
@@ -88,6 +90,8 @@ pub struct HfChatRenderer {
     trust_request_chat_template: bool,
     /// Fuel budget for request-supplied templates; `None` disables it.
     request_template_fuel: Option<u64>,
+    /// Set when the checkpoint turns on `sanitize_control_tokens`.
+    sanitizer: Option<ControlTokenSanitizer>,
 }
 
 impl HfChatRenderer {
@@ -114,6 +118,7 @@ impl HfChatRenderer {
                 std::env::var_os("VLLM_CHAT_TEMPLATE_FUEL").as_deref(),
             )
             .map_err(|error| Error::ChatTemplate(error.to_report_string()))?,
+            sanitizer: None,
         };
         renderer.default_template =
             template.map(|template| renderer.compile_template(template, None)).transpose()?;
@@ -160,10 +165,13 @@ impl HfChatRenderer {
         files: &ResolvedModelFiles,
         options: LoadModelBackendsOptions,
         multimodal: Option<MultimodalRenderInfo>,
+        tokenizer: DynTokenizer,
     ) -> Result<Self> {
         let HfTokenizerConfig {
             special_tokens,
             chat_template,
+            chat_control_tokens,
+            sanitize_control_tokens,
             ..
         } = load_tokenizer_config(files.tokenizer_config_path.as_deref())?;
         let mut template = chat_template
@@ -206,12 +214,29 @@ impl HfChatRenderer {
             }
         }
 
-        Ok(Self::new(
-            template,
-            options.default_chat_template_kwargs,
-            special_tokens,
-            options.chat_template_content_format,
-        )?
+        // The control tokens of the model's templates; Transformers selects
+        // them from the template a request renders with.
+        let sanitizer = if sanitize_control_tokens {
+            let templates = [&template, &tool_use_template].into_iter().flatten();
+            let tokens = select_control_tokens(
+                tokenizer.as_ref(),
+                chat_control_tokens.as_deref(),
+                templates.map(String::as_str),
+            )?;
+            ControlTokenSanitizer::new(tokenizer, tokens)
+        } else {
+            None
+        };
+
+        Ok(Self {
+            sanitizer,
+            ..Self::new(
+                template,
+                options.default_chat_template_kwargs,
+                special_tokens,
+                options.chat_template_content_format,
+            )?
+        }
         .with_tool_use_template(tool_use_template)?
         .with_multimodal(multimodal)
         .with_trust_request_chat_template(options.trust_request_chat_template))
@@ -259,12 +284,16 @@ impl HfChatRenderer {
     ) -> Result<RenderedPrompt> {
         let lowered = effective_template.developer_role().lower(&request.messages);
         let content_format = effective_template.content_format_for(&lowered);
+        // TODO: render media with `sanitize_control_tokens`, which needs the
+        // placeholders written into message text to stay unmarked, and the
+        // rendered markers rewritten as for text prompts.
+        let multimodal = self.multimodal.as_ref().filter(|_| self.sanitizer.is_none());
         let mut messages = to_template_messages(
             &lowered,
             &request.tool_context,
             content_format,
             effective_template.renders_tool_references(content_format),
-            self.multimodal.as_ref(),
+            multimodal,
         )?;
 
         // Handling of `continue_final_message`:
@@ -290,24 +319,31 @@ impl HfChatRenderer {
 
         let effective_template_kwargs =
             effective_template_kwargs(&self.default_template_kwargs, request);
-        let prompt = effective_template
-            .apply(TemplateContext {
-                messages: &messages,
-                add_generation_prompt: request.chat_options.add_generation_prompt(),
-                continue_final_message: request.chat_options.continue_final_message(),
-                tools: tools.as_deref(),
-                documents: request.documents.as_deref(),
-                template_kwargs: Some(&effective_template_kwargs),
-                special_tokens: self.special_tokens.as_ref(),
-            })
-            .map_err(|error| Error::ChatTemplateRender {
-                message: (error.thrown_message().map(str::to_owned))
-                    .unwrap_or_else(|| error.to_report_string()),
-            })?;
+        let ctx = TemplateContext {
+            messages: &messages,
+            add_generation_prompt: request.chat_options.add_generation_prompt(),
+            continue_final_message: request.chat_options.continue_final_message(),
+            tools: tools.as_deref(),
+            documents: request.documents.as_deref(),
+            template_kwargs: Some(&effective_template_kwargs),
+            special_tokens: self.special_tokens.as_ref(),
+        };
+        let prompt = match &self.sanitizer {
+            Some(sanitizer) => effective_template.apply(sanitizer.mark_context(ctx)?),
+            None => effective_template.apply(ctx),
+        }
+        .map_err(|error| Error::ChatTemplateRender {
+            message: (error.thrown_message().map(str::to_owned))
+                .unwrap_or_else(|| error.to_report_string()),
+        })?;
 
         let prompt = match &final_message_text {
             Some(final_message_text) => {
-                truncate_prompt_at_continue_final_message_tag(prompt, final_message_text)?
+                let final_message_text = match &self.sanitizer {
+                    Some(sanitizer) => sanitizer.mark(final_message_text),
+                    None => final_message_text.into(),
+                };
+                truncate_prompt_at_continue_final_message_tag(prompt, &final_message_text)?
             }
             None => prompt,
         };
@@ -317,8 +353,12 @@ impl HfChatRenderer {
             prompt, "rendered chat template prompt"
         );
 
+        let prompt = match &self.sanitizer {
+            Some(sanitizer) => Prompt::TokenIds(sanitizer.encode(&prompt)?),
+            None => Prompt::Text(prompt),
+        };
         Ok(RenderedPrompt {
-            prompt: Prompt::Text(prompt),
+            prompt,
             media_order: None,
             effective_template_kwargs,
         })
