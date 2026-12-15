@@ -359,7 +359,7 @@ class ElasticEPScalingExecutor:
         if existing is None:
             existing = list(range(old_dp_size))
         self._mapping_source_rank = existing[0]
-        dp_rank = standby_dp_group.rank_in_group
+        dp_rank = self.worker.vllm_config.parallel_config.data_parallel_rank
         if dp_rank == self._mapping_source_rank:
             standby_dp_group.tcp_store_group.store.set(
                 _EXISTING_DP_RANKS_KEY, msgspec.msgpack.encode(existing)
@@ -368,7 +368,7 @@ class ElasticEPScalingExecutor:
         ranks_to_send = [rank for rank, source in senders.items() if source == dp_rank]
 
         model = self.worker.model_runner.get_model()
-        for new_worker_rank in ranks_to_send:
+        for new_worker_rank in sorted(ranks_to_send):
             self._transfer_non_expert_weights(
                 model=model,
                 is_sender=True,

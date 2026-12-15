@@ -1637,10 +1637,9 @@ class DPAsyncMPClient(AsyncMPClient):
             return
 
         assert self.stats_update_address is not None
-        assert self.engine_ranks_managed
-        socket = make_zmq_socket(
-            self.ctx, self.stats_update_address, zmq.XSUB, linger=0
-        )
+        stats_addr: str = self.stats_update_address
+        assert len(self.engine_ranks_managed) > 0
+        socket = make_zmq_socket(self.ctx, stats_addr, zmq.XSUB, linger=0)
         assert isinstance(socket, zmq.asyncio.Socket)
         resources.stats_update_socket = socket
         # Queue the subscription before callers can send scale notifications.
