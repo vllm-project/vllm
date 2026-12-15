@@ -172,6 +172,10 @@ pub(super) fn engine_fields(processor: Arc<dyn MmFamilyProcessor>) -> ItemKwargs
         };
         let mut kwargs = Kwargs::default();
         for mut field in processor.engine_fields(item)? {
+            if field.layout == FieldLayout::List {
+                kwargs = kwargs.list(&field.name, field.keep_on_cpu, plain_ints(&field.value)?);
+                continue;
+            }
             let value = match field.value.data {
                 TensorData::I64(_) => int(&field.value)?,
                 _ => float(&mut field.value, batch.dtype)?,
@@ -294,6 +298,12 @@ impl Kwargs {
         self.insert(key, MmKwargValue::Tensor(tensor), field)
     }
 
+    /// One int or list of ints per item, which the engine gathers into a list
+    /// and never stacks.
+    pub fn list(self, key: &str, keep_on_cpu: bool, value: MmKwargValue) -> Self {
+        self.insert(key, value, MmField::Batched(MmBatchedField { keep_on_cpu }))
+    }
+
     /// A tensor the engine concatenates with other items' along axis 0.
     pub fn flat(self, key: &str, keep_on_cpu: bool, tensor: WireTensor) -> Self {
         let field = MmField::Flat(MmFlatField {
@@ -351,6 +361,17 @@ pub(crate) fn int(tensor: &Tensor) -> Result<WireTensor> {
     WireTensor::from_i64(tensor.shape.clone(), values.clone()).map_err(Error::Multimodal)
 }
 
+/// An int tensor as plain ints: a scalar is an int, a vector a list of ints.
+fn plain_ints(tensor: &Tensor) -> Result<MmKwargValue> {
+    match (&tensor.shape[..], &tensor.data) {
+        ([], TensorData::I64(values)) if values.len() == 1 => Ok(MmKwargValue::Int(values[0])),
+        ([_], TensorData::I64(values)) => Ok(MmKwargValue::List(
+            values.iter().copied().map(MmKwargValue::Int).collect(),
+        )),
+        _ => Err(multimodal!("a list field is an int64 scalar or vector")),
+    }
+}
+
 pub(crate) fn ints(values: Vec<i64>) -> Result<WireTensor> {
     WireTensor::from_i64(vec![values.len()], values).map_err(Error::Multimodal)
 }
@@ -403,11 +424,13 @@ mod tests {
                     MmField::Flat(field) => ("flat", field.keep_on_cpu),
                     MmField::Shared(field) => ("shared", field.keep_on_cpu),
                 };
-                let Some(MmKwargValue::Tensor(tensor)) = &elem.data else {
-                    unreachable!()
+                let value = match elem.data.as_ref().unwrap() {
+                    MmKwargValue::Tensor(tensor) => {
+                        format!("{} {:?}", tensor.dtype.as_str(), tensor.shape)
+                    }
+                    value => format!("{value:?}"),
                 };
-                let (dtype, shape) = (tensor.dtype.as_str(), &tensor.shape);
-                format!("{key}: {field} keep_on_cpu={keep_on_cpu} {dtype} {shape:?}")
+                format!("{key}: {field} keep_on_cpu={keep_on_cpu} {value}")
             })
             .collect()
     }
@@ -431,6 +454,51 @@ mod tests {
             ]
         "#]]
         .assert_debug_eq(&layouts(Arc::new(hy_v4_vl), item));
+    }
+
+    #[test]
+    fn list_fields_ship_plain_ints() {
+        use dynamo_multimodal::models::nemotron_vl::{NemotronVlProcessor, NemotronVlSpec};
+
+        let spec: NemotronVlSpec = serde_json::from_value(json!({
+            "image_token_id": 18,
+            "image_start_token_id": 19,
+            "image_end_token_id": 20,
+            "patch_size": 16,
+            "downsample_factor": 2,
+            "min_num_patches": 1024,
+            "max_num_patches": 13312,
+            "max_model_len": 16384,
+            "image_mean": [0.5, 0.5, 0.5],
+            "image_std": [0.5, 0.5, 0.5],
+            "request_budget": "strict",
+        }))
+        .unwrap();
+        let processor = Arc::new(NemotronVlProcessor::new(spec).unwrap());
+        let item = ProcessedItem {
+            modality: Modality::Image,
+            feature_token_count: 256,
+            feature: Tensor {
+                shape: vec![4, 768],
+                data: TensorData::F32(vec![0.0; 4 * 768]),
+            },
+            aux: vec![(
+                "imgs_sizes".to_owned(),
+                Tensor {
+                    shape: vec![2],
+                    data: TensorData::I64(vec![480, 640]),
+                },
+            )],
+            geometry: None,
+        };
+        expect_test::expect![[r#"
+            [
+                "imgs_sizes: batched keep_on_cpu=true List([Int(480), Int(640)])",
+                "num_tokens_per_image: batched keep_on_cpu=true Int(256)",
+                "pixel_values_flat: flat keep_on_cpu=false float32 [4, 768]",
+            ]
+        "#]]
+        .assert_debug_eq(&layouts(engine_fields(processor), item));
     }
 
     #[test]
