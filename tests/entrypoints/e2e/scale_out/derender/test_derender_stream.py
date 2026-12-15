@@ -814,7 +814,9 @@ async def test_streaming_derender_logprob_override(
 )
 async def test_streaming_derender_token_limits(client, tokenizer, endpoint, field):
     token_id = tokenizer.convert_tokens_to_ids("▁true")
-    chunk = _make_stream_chunk([], finish_reason="length").model_dump(mode="json")
+    chunk = _make_stream_chunk([token_id], finish_reason="length").model_dump(
+        mode="json"
+    )
     payload = {"stream": True, "generate_chunk": chunk}
     target = chunk if field == "prompt_token_ids" else chunk["choices"][0]
     target[field] = [token_id] * 8
@@ -844,7 +846,9 @@ async def test_streaming_derender_logprobs_match_delta(client, tokenizer, endpoi
     records.append(records[0])
     response = await client.post(path, json=payload)
     assert response.status_code == 400, response.text
-    assert "logprobs.content length" in response.json()["error"]["message"]
+    message = response.json()["error"]["message"]
+    assert "logprobs.content length" in message
+    assert "choice 0" in message
 
 
 @pytest.mark.asyncio
@@ -921,4 +925,6 @@ async def test_streaming_derender_full_vocabulary_logprobs(client):
     candidates.append(candidates[0])
     response = await client.post(path, json=payload)
     assert response.status_code == 400, response.text
-    assert "top_logprobs" in response.json()["error"]["message"]
+    message = response.json()["error"]["message"]
+    assert "top_logprobs" in message
+    assert "choice 0" in message
