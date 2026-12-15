@@ -134,6 +134,7 @@ def make_mono(vc, model, widths):
 
 _SHARDED = (
     "embed_tokens",
+    "lm_head",
     ".wqkv.",
     ".wo.",
     "shared_up_proj",

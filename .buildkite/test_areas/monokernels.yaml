@@ -285,6 +285,7 @@ steps:
   - tests/models/ergo/amd/test_mono_launch.py
   - tests/models/ergo/amd/test_mono_numerics.py
   - tests/models/ergo/amd/test_mono_layers.py
+  - tests/models/ergo/amd/test_mono_model.py
   commands:
   # one layer launch against a float64 reference of the layer
   - pytest -v -s tests/models/ergo/amd/test_mono_launch.py
@@ -292,6 +293,8 @@ steps:
   - pytest -v -s tests/models/ergo/amd/test_mono_numerics.py
   # a whole step of ErgoModel.forward with the launch against the stock layers
   - pytest -v -s tests/models/ergo/amd/test_mono_layers.py
+  # the engine: greedy decodes with --monokernel on and off
+  - pytest -v -s tests/models/ergo/amd/test_mono_model.py
 
 - label: ":amd: (MI355) MiniMax M3 MonoKernel"
   key: minimax-m3-monokernel-mi355
