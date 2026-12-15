@@ -470,3 +470,63 @@ def test_aggregate_invalid_block_ids_union_across_ranks_unchanged():
     aggregated = aggregator.aggregate([output1, output2])
 
     assert aggregated.kv_connector_output.invalid_block_ids == {1, 2, 3}
+
+
+def test_connector_output_positional_fields_unchanged():
+    """KVConnectorOutput.appended load_failure_reports keeps external
+    positional constructors binding the pre-existing fields."""
+    import dataclasses
+
+    names = [f.name for f in dataclasses.fields(KVConnectorOutput)]
+    assert names[-1] == "load_failure_reports"
+    # A positional call through every pre-existing field (including
+    # upstream's failed_sync_recving and kv_checksums) still binds those
+    # fields, not the new one.
+    output = KVConnectorOutput(
+        None, None, None, None, None, set(), set(), None, set(), 2, None
+    )
+    assert output.expected_finished_count == 2
+    assert output.failed_sync_recving == set()
+    assert output.load_failure_reports is None
+
+
+def test_model_runner_output_transport_roundtrip_with_report():
+    """A real ModelRunnerOutput carrying load-failure reports survives
+    the worker->engine transports: the multiproc MessageQueue pickle
+    path and the MsgpackEncoder wire encoding (structure accepted, no
+    report loss)."""
+    import pickle
+
+    from vllm.v1.serial_utils import MsgpackEncoder
+
+    report = make_load_failure_report("req-transport")
+    output = ModelRunnerOutput(req_ids=["req-transport"], sampled_token_ids=[[5]])
+    output.kv_connector_output = KVConnectorOutput(load_failure_reports=[report])
+
+    back = pickle.loads(pickle.dumps(output, protocol=pickle.HIGHEST_PROTOCOL))
+    (r,) = back.kv_connector_output.load_failure_reports
+    assert r.request_id == "req-transport"
+    assert r.failed_block_ids == report.failed_block_ids
+    assert r.token_span == report.token_span
+    assert r.rollback_boundary == report.rollback_boundary
+    assert r.observed_failed_layers == report.observed_failed_layers
+    assert r.healthy_above_span == report.healthy_above_span
+    assert r.restored_extent == report.restored_extent
+    assert r.source_rank == report.source_rank
+
+    blob = b"".join(bytes(b) for b in MsgpackEncoder().encode(output))
+    assert len(blob) > 0
+
+
+def test_model_runner_output_transport_roundtrip_without_report():
+    """The same transports stay healthy without reports: the channel is
+    inert for connectors that produce none."""
+    import pickle
+
+    from vllm.v1.serial_utils import MsgpackEncoder
+
+    output = ModelRunnerOutput(req_ids=["req-clean"], sampled_token_ids=[[7]])
+    back = pickle.loads(pickle.dumps(output, protocol=pickle.HIGHEST_PROTOCOL))
+    assert back.kv_connector_output is None
+    blob = b"".join(bytes(b) for b in MsgpackEncoder().encode(output))
+    assert len(blob) > 0

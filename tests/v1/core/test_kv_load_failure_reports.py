@@ -222,11 +222,13 @@ def test_shared_consumers_same_step_outputs_suppressed():
         admit_sync_external_hit(scheduler, r1, 3072)
         scheduler.schedule()
         (bids1,) = scheduler.kv_cache_manager.get_block_ids(r1.request_id)
-        corrupt = bids1[96]
         # Three consumers match the published prefix (incl. the block).
-        scheduler.connector.get_num_new_matched_tokens.side_effect = lambda req, _: (
-            (0, False) if req is not r1 else (3072, False)
-        )
+        reporter = r1
+
+        def answer(req, _reporter=reporter):
+            return (0, False) if req is not _reporter else (3072, False)
+
+        scheduler.connector.get_num_new_matched_tokens.side_effect = answer
         consumers = []
         for i in (2, 3, 4):
             c = create_request(request_id=1, num_tokens=3328)
@@ -249,7 +251,12 @@ def test_shared_consumers_same_step_outputs_suppressed():
         # this step are suppressed (the failed-KV set covers every
         # affected request, not only the reporting one).
         for c in consumers:
-            c_outputs = [o for ec in results.values() for o in ec.outputs if o.request_id == c.request_id]
+            c_outputs = [
+                o
+                for ec in results.values()
+                for o in ec.outputs
+                if o.request_id == c.request_id
+            ]
             assert not c_outputs or all(
                 not o.new_token_ids for o in c_outputs
             ), f"{c.request_id} emitted over failed KV"
@@ -351,7 +358,12 @@ def test_queued_output_after_report_rewind_is_stale():
     assert r1.drop_stale_output is True
     assert r1.num_stale_output_tokens >= r1.num_in_flight_tokens
     # Step 1's own tokens are suppressed this step.
-    emitted1 = [o for ec in results1.values() for o in ec.outputs if o.request_id == r1.request_id]
+    emitted1 = [
+        o
+        for ec in results1.values()
+        for o in ec.outputs
+        if o.request_id == r1.request_id
+    ]
     assert not emitted1 or all(not o.new_token_ids for o in emitted1)
     assert r1.num_output_tokens == 0
     # Step 2's output arrives with NO report: the old result is now
@@ -360,7 +372,12 @@ def test_queued_output_after_report_rewind_is_stale():
         (0, False)
     )
     _, results2 = deliver(scheduler, out2, [r1])
-    emitted2 = [o for ec in results2.values() for o in ec.outputs if o.request_id == r1.request_id]
+    emitted2 = [
+        o
+        for ec in results2.values()
+        for o in ec.outputs
+        if o.request_id == r1.request_id
+    ]
     assert not emitted2 or all(not o.new_token_ids for o in emitted2), (
         "queued pre-rewind output published after the report"
     )
@@ -378,7 +395,7 @@ def test_queued_output_healthy_control_without_reports():
     out1 = scheduler.schedule()
     out2 = scheduler.schedule()
     _, results1 = deliver(scheduler, out1, [r1])
-    assert r1.num_output_tokens == 0 or True  # prefill may carry no token
+    # A healthy prefill step carries no sampled token.
     assert not r1.drop_stale_output
     _, results2 = deliver(scheduler, out2, [r1])
     # A healthy queued step still makes ordinary progress.
@@ -472,7 +489,7 @@ def test_multi_group_rejection_with_matched_consumer():
     )
     r1 = create_request(num_tokens=3072)
     scheduler.add_request(r1)
-    out1 = scheduler.schedule()
+    scheduler.schedule()
     # A second request is scheduled beside the reporter (the real
     # connector offers it no external hits: local compute only).
     r2 = create_request(request_id=1, num_tokens=512)
@@ -552,4 +569,54 @@ def test_repeated_report_delivery_is_idempotent():
     deliver(scheduler, out2, [r1], reports=[report])
     assert r1.num_computed_tokens == 0
     assert not r1.is_finished()
+    assert scheduler.schedule() is not None
+
+
+def test_report_travels_connector_worker_aggregator_to_scheduler():
+    """End-to-end CPU fixture: a connector (worker side) producing a
+    report, the KVOutputAggregator gathering two TP ranks, the UniProc
+    TP=1 source-rank stamp, and the scheduler consuming the result --
+    the report reaches the handler and the request is rewound."""
+    from vllm.distributed.kv_transfer.kv_connector.utils import (
+        KVOutputAggregator,
+    )
+    from vllm.v1.executor.uniproc_executor import _stamp_tp1_source_rank
+    from vllm.v1.outputs import ModelRunnerOutput
+
+    scheduler = make_scheduler(kv_load_failure_policy="recompute")
+    r1 = create_request(num_tokens=3328)
+    scheduler.add_request(r1)
+    admit_sync_external_hit(scheduler, r1, 3072)
+    out1 = scheduler.schedule()
+
+    # Worker side: the connector hands its reports to the output.
+
+    def worker_output(rank: int) -> ModelRunnerOutput:
+        output = create_model_runner_output(reqs=[r1], use_eos=False)
+        # Rank 1's copy carries the impersonation value the stamp must
+        # overwrite; rank 0 reports the fault as every rank does.
+        report = _structured_report(scheduler, r1, source_rank=rank)
+        output.kv_connector_output = KVConnectorOutput(
+            load_failure_reports=[report],
+        )
+        return output
+
+    # Executor side: the TP output aggregator merges both ranks.
+    aggregator = KVOutputAggregator(expected_finished_count=2)
+    aggregated = aggregator.aggregate(
+        [worker_output(0), worker_output(1)]
+    )
+    assert aggregated is not None
+    reports = aggregated.kv_connector_output.load_failure_reports
+    assert len(reports) == 2
+
+    # UniProcExecutor's TP=1 stamp (the authoritative rank attribution).
+    stamped = _stamp_tp1_source_rank(aggregated)
+    for report in stamped.kv_connector_output.load_failure_reports:
+        assert report.source_rank == 0
+
+    # Scheduler side: the report is consumed and the request rewound.
+    scheduler.update_from_output(out1, stamped)
+    assert r1.num_computed_tokens == 0
+    assert r1.request_id in scheduler._untrusted_external_reqs
     assert scheduler.schedule() is not None
