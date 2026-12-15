@@ -1,11 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Which rows the PP sampled-token broadcast must carry."""
+"""Which rows the PP sampled-token broadcast must carry, and when non-last
+ranks post its receive."""
 
+from collections import deque
 from unittest.mock import Mock
 
 import numpy as np
+import pytest
+import torch
 
+from vllm.distributed import parallel_state
+from vllm.distributed.pp_transport import NcclBroadcast, PPBroadcast
 from vllm.v1.worker.gpu import pp_utils
 
 
@@ -166,3 +172,136 @@ def test_finishing_prefill_row_does_not_drop_a_sibling_row():
 
     assert mask is not None
     assert mask.tolist() == [False, True]
+
+
+def _decode_batch(num_reqs):
+    batch = _batch(
+        num_computed=[100] * num_reqs,
+        prefill_len=[50] * num_reqs,
+        num_scheduled=[1] * num_reqs,
+    )
+    batch.idx_mapping_np = np.arange(num_reqs, dtype=np.int32)
+    return batch
+
+
+def _handler(posted, pp_size=2):
+    """A non-last rank's PPHandler whose `_post_recv` records the posts, on a
+    broadcast whose receives may be deferred."""
+    handler = Mock(
+        is_last_rank=False,
+        broadcasts={
+            "sampled": Mock(spec=PPBroadcast, **{"can_defer_recv.return_value": True})
+        },
+        queue=deque([None] * pp_size),
+        req_idx_gen_np=np.zeros(16, dtype=np.int32),
+    )
+    handler._sample_len.return_value = 1
+
+    def post(recv):
+        posted.append(recv.num_reqs)
+        return pp_utils.PendingRecv(
+            Mock(),
+            Mock(),
+            Mock(),
+            Mock(),
+            recv.idx_mapping,
+            recv.idx_mapping_np,
+            recv.need_sampled_mask,
+            recv.gen_at_receive_np,
+        )
+
+    handler._post_recv.side_effect = post
+    handler._post_recvs.side_effect = lambda n: pp_utils.PPHandler._post_recvs(
+        handler, n
+    )
+    return handler
+
+
+def _step(handler, batch):
+    outputs = pp_utils.PPHandler.get_prev_sampled_outputs(handler)
+    pp_utils.PPHandler.receive(handler, batch, recv_drafts=False)
+    return outputs
+
+
+def test_receive_the_broadcast_cannot_defer_is_posted_immediately():
+    """A receive the broadcast cannot defer is posted at once, after the
+    deferred ones."""
+    posted: list[int] = []
+    handler = _handler(posted)
+
+    _step(handler, _decode_batch(3))
+    assert posted == []
+
+    handler.broadcasts["sampled"].can_defer_recv.return_value = False
+    _step(handler, _decode_batch(4))
+    assert posted == [3, 4]
+    assert isinstance(handler.queue[-1], pp_utils.PendingRecv)
+
+
+def test_nccl_receive_is_deferred_only_after_one_on_the_device_group(monkeypatch):
+    """The first receive on a PP broadcast device group, also on one a platform
+    re-creates (e.g. after sleep), initializes its communicator."""
+    group = Mock(world_size=2)
+    monkeypatch.setattr(parallel_state, "get_pp_broadcast_group", lambda: group)
+    broadcast = NcclBroadcast({"tokens": (torch.int64, 4)}, torch.device("meta"))
+
+    assert not broadcast.can_defer_recv()
+    broadcast.recv({"tokens": (4,)})
+    assert broadcast.can_defer_recv()
+
+    group.device_group = Mock()
+    assert not broadcast.can_defer_recv()
+
+
+@pytest.mark.parametrize("pp_size", [2, 4])
+def test_receive_is_posted_at_end_of_step_before_consume(pp_size):
+    """Step T's receive is posted at the end of step T+pp_size-1, before step
+    T+pp_size receives its activations."""
+    posted: list[int] = []
+    handler = _handler(posted, pp_size=pp_size)
+
+    _step(handler, _decode_batch(3))
+    assert isinstance(handler.queue[-1], pp_utils.DeferredRecv)
+    for num_reqs in range(4, 4 + pp_size - 2):
+        _step(handler, _decode_batch(num_reqs))
+        assert posted == []
+
+    _step(handler, _decode_batch(9))
+    assert posted == [3]
+
+    outputs = pp_utils.PPHandler.get_prev_sampled_outputs(handler)
+    assert posted == [3]
+    assert outputs is not None
+    handler.main_stream.wait_event.assert_called_once()
+
+
+def test_receives_are_posted_in_step_order():
+    """Receives are posted in step order, also by steps that receive no sampled
+    tokens or run no forward, so the collectives match the last rank's."""
+    posted: list[int] = []
+    handler = _handler(posted)
+    all_prefill = _batch(
+        num_computed=[0, 512],
+        prefill_len=[4096, 4096],
+        num_scheduled=[448, 448],
+    )
+
+    for batch in (_decode_batch(5), _decode_batch(3), all_prefill, _decode_batch(4)):
+        _step(handler, batch)
+    pp_utils.PPHandler.get_prev_sampled_outputs(handler, has_forward=False)
+
+    assert posted == [5, 3, 4]
+
+
+def test_receive_of_freed_requests_is_still_posted():
+    """A step whose requests all finished still posts its receive."""
+    posted: list[int] = []
+    handler = _handler(posted)
+
+    _step(handler, _decode_batch(2))
+    handler.req_idx_gen_np[:2] += 1
+    pp_utils.PPHandler.get_prev_sampled_outputs(handler, has_forward=False)
+    outputs = pp_utils.PPHandler.get_prev_sampled_outputs(handler)
+
+    assert posted == [2]
+    assert outputs is None
