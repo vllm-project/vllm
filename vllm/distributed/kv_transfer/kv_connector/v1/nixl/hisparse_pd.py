@@ -9,13 +9,17 @@ import msgspec
 import numpy as np
 import torch
 
-from vllm.distributed.kv_transfer.kv_connector.utils import EngineTransferInfo
+from vllm.distributed.kv_transfer.kv_connector.utils import (
+    EngineTransferInfo,
+    byte_view,
+    contiguous_byte_ranges,
+    deserialize_layer_meta_tensors,
+    pair_shards,
+    serialize_layer_meta_tensors,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
     NixlAgentMetadata,
     NixlHandshakePayload,
-)
-from vllm.distributed.kv_transfer.kv_connector.v1.ssm_conv_transfer_utils import (
-    derive_mamba_conv_split,
 )
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
@@ -173,6 +177,12 @@ def swizzle_nvfp4_v_scales(
     scales.index_copy_(0, ids, swizzled)
 
 
+def _state_views(spec: MambaSpec, cache: torch.Tensor) -> dict[str, torch.Tensor]:
+    page = spec.page_size_bytes
+    block = byte_view(cache).as_strided((1, 1, 1, page), (page, page, page, 1))
+    return spec.slice_for_tp_transfer(block)
+
+
 def describe_regions(
     config: KVCacheConfig,
     caches: dict[str, torch.Tensor],
@@ -207,15 +217,15 @@ def describe_regions(
                 or view_pages != 1
             ):
                 raise ValueError("hisparse_pd requires one running sharded GDP state")
-            split = derive_mamba_conv_split(spec)
-            if len(split.local_conv_offsets) != 3:
-                raise ValueError("hisparse_pd requires three GDP conv projections")
+            views = _state_views(spec, cache)
+            if any(not view[0].is_contiguous() for view in views.values()):
+                raise ValueError(
+                    "hisparse_pd requires contiguous state component views"
+                )
             parts = [
-                (f"{name}#conv{i}", offset, size)
-                for i, (offset, size) in enumerate(split.local_conv_offsets)
+                (f"{name}#{component}", view.storage_offset(), view[0].numel())
+                for component, view in views.items()
             ]
-            conv, ssm = split.ssm_sizes
-            parts.append((f"{name}#ssm", conv, ssm))
             ratio = 1
             page_stride = manager_stride
             gdp += 1
@@ -538,6 +548,11 @@ class HiSparsePD:
             ],
             region_members=[[r.layer] for r in regions],
             layer_group_ids=worker.kv_cache_config.transfer_group_index_by_layer,
+            layer_meta_tensors={
+                name: serialize_layer_meta_tensors(_state_views(spec, caches[name]))
+                for name, spec in worker._layer_specs.items()
+                if isinstance(spec, MambaSpec)
+            },
             hisparse_pd=True,
             hisparse_host=any(r.memory == "DRAM" for r in regions),
             region_block_sizes=[r.block_size for r in regions],
@@ -705,6 +720,31 @@ class HiSparsePD:
             for values in fields
         ):
             raise ValueError("hisparse_pd peer region metadata is incomplete")
+        require_admission(
+            "layer_meta_tensors",
+            local.layer_meta_tensors,
+            metadata.layer_meta_tensors,
+            metadata.layer_meta_tensors == local.layer_meta_tensors,
+            local.layer_meta_tensors,
+        )
+        state_ranges = {}
+        for name, serialized in local.layer_meta_tensors.items():
+            views = deserialize_layer_meta_tensors(serialized)
+            remote_views = deserialize_layer_meta_tensors(
+                metadata.layer_meta_tensors[name]
+            )
+            for component, view in views.items():
+                paired = pair_shards(
+                    {component: view},
+                    worker.world_size,
+                    worker.tp_rank,
+                    {component: remote_views[component]},
+                    tp_size,
+                    receiving=True,
+                )
+                state_ranges[f"{name}#{component}"] = contiguous_byte_ranges(
+                    paired.get(rank, [])
+                )
 
         def require(i, field, valid, expected):
             if not valid:
@@ -734,7 +774,20 @@ class HiSparsePD:
             host_core = not state and not isinstance(spec, MLAAttentionSpec)
             packed = name.endswith("#packed")
 
-            require(i, "block_lens", length == local.block_lens[i], local.block_lens[i])
+            if state:
+                layer, component = name.split("#", 1)
+                offset = local.layer_meta_tensors[layer][component][0]
+                require(
+                    i,
+                    "block_lens",
+                    state_ranges[name] == [(offset, offset, length)]
+                    and length == local.block_lens[i],
+                    "a whole paired state component view",
+                )
+            else:
+                require(
+                    i, "block_lens", length == local.block_lens[i], local.block_lens[i]
+                )
             require(
                 i,
                 "region_block_sizes",

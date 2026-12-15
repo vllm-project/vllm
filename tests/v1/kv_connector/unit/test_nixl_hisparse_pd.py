@@ -38,7 +38,7 @@ from vllm.v1.kv_cache_interface import (
 )
 
 from .test_nixl_desc_geometry import _RecordingNixl
-from .utils import create_request, create_vllm_config
+from .utils import as_single_stage, create_request, create_vllm_config
 
 
 @pytest.fixture
@@ -57,31 +57,31 @@ def bridge_config(monkeypatch):
     return config
 
 
-def gdp_spec(block_size):
-    import importlib.util
-    import sys
-    from pathlib import Path
+def gdp_spec(
+    block_size,
+    tp_size=2,
+    num_heads=4,
+    head_v_dim=8,
+    head_k_dim=16,
+    num_householder=3,
+):
+    from vllm.models.nemotron_shortcut.nvidia import gdp
 
-    if "gdp" not in sys.modules:
-        path = (
-            Path(__file__).resolve().parents[4]
-            / "vllm/models/nemotron_shortcut/nvidia/gdp.py"
-        )
-        module_spec = importlib.util.spec_from_file_location("gdp", path)
-        assert module_spec is not None and module_spec.loader is not None
-        module = importlib.util.module_from_spec(module_spec)
-        sys.modules["gdp"] = module
-        module_spec.loader.exec_module(module)
-    gdp = sys.modules["gdp"]
     spec = MambaSpec(
         block_size=block_size,
-        shapes=gdp.gdp_state_shape(2, 4, 4, 16, 8, 4, 3),
+        shapes=gdp.gdp_state_shape(
+            tp_size, num_heads, num_heads, head_k_dim, head_v_dim, 4, num_householder
+        ),
         dtypes=(torch.bfloat16, torch.float32),
         mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
     )
-    named = gdp.gdp_kv_cache_spec(spec, 3, 16, 32)
+    named = gdp.gdp_kv_cache_spec(
+        spec,
+        num_householder,
+        num_heads * head_v_dim // tp_size,
+        num_heads * head_k_dim // tp_size,
+    )
     assert named.page_size_bytes == spec.page_size_bytes
-    assert named.component_specs[0][1].parts == (("v", 48), ("k", 96), ("q", 32))
     return named
 
 
@@ -91,6 +91,7 @@ def geometry_caches(
     block_size=640,
     index_block=1280,
     nvfp4=False,
+    state=None,
 ):
     device_blocks, host_blocks, index_width = 3, 5, 72
     core = AttentionSpec(
@@ -112,7 +113,7 @@ def geometry_caches(
         dtype=torch.uint8,
         cache_role=SparseCacheRole.INDEXER,
     )
-    state = gdp_spec(block_size)
+    state = state or gdp_spec(block_size)
     full = FullAttentionManager.config()
     groups = [
         KVCacheGroup({"core": core}, full, block_size, host_resident=host),
@@ -155,9 +156,54 @@ def geometry_caches(
             (device_blocks * index_block // 128, 1, 128, index_width),
             (192 * index_width, 128 * index_width, index_width, 1),
         )
-    return KVCacheConfig(
-        3, [], groups, hisparse_host_num_blocks=5 if host else None
+    return as_single_stage(
+        KVCacheConfig(3, [], groups, hisparse_host_num_blocks=5 if host else None)
     ), caches
+
+
+@pytest.mark.parametrize("tp_size", [1, 4])
+def test_gdp_regions_cover_legacy_projection_bytes(tp_size, monkeypatch, request):
+    """The transfer regions cover the original GDP projection bytes."""
+    from vllm.distributed.kv_transfer.kv_connector.v1.ssm_conv_transfer_utils import (
+        derive_mamba_conv_split,
+    )
+    from vllm.model_executor.layers.mamba.mamba_utils import (
+        create_conv_temporal_state_spec,
+        get_conv_state_layout,
+    )
+
+    monkeypatch.setenv("VLLM_SSM_CONV_STATE_LAYOUT", "DS")
+    get_conv_state_layout.cache_clear()
+    request.addfinalizer(get_conv_state_layout.cache_clear)
+    heads, value, key, steps = 40, 64, 128, 3
+    spec = gdp_spec(640, tp_size, heads, value, key, steps)
+    config, caches = geometry_caches(torch.bfloat16, False, state=spec)
+    legacy = create_conv_temporal_state_spec(
+        replace(spec, component_specs=()),
+        {
+            "v": steps * heads * value // tp_size,
+            "k": steps * heads * key // tp_size,
+            "q": heads * key // tp_size,
+        },
+    )
+    split = derive_mamba_conv_split(legacy)
+    conv, temporal = split.ssm_sizes
+    expected = [*split.local_conv_offsets, (conv, temporal)]
+    regions = [r for r in describe_regions(config, caches, 1024) if r.layer == "gdp"]
+    assert [r.name for r in regions] == [
+        *(f"gdp#conv/v{i}" for i in range(steps)),
+        *(f"gdp#conv/k{i}" for i in range(steps)),
+        "gdp#conv/q",
+        "gdp#temporal",
+    ]
+    offset = 0
+    for (start, length), count in zip(expected, [steps, steps, 1, 1]):
+        parts = regions[offset : offset + count]
+        assert parts[0].base == caches["gdp"].data_ptr() + start
+        assert sum(r.length for r in parts) == length
+        assert all(a.base + a.length == b.base for a, b in zip(parts, parts[1:]))
+        assert all(r.block_stride == caches["gdp"].stride(0) for r in parts)
+        offset += count
 
 
 def bridge_worker(
@@ -473,6 +519,8 @@ def test_prefill_export_decode_import_roundtrip(
 )
 def test_peer_geometry_rejected_before_registration(peers, field, value):
     host, device, _, _ = peers()
+    if isinstance(value, list) and value:
+        value = value[:1] * len(host.hisparse_pd.local.region_names)
     before = len(device.nixl_wrapper.dlists)
     with pytest.raises(ValueError, match="hisparse_pd"):
         device.add_remote_agent(
@@ -483,6 +531,25 @@ def test_peer_geometry_rejected_before_registration(peers, field, value):
     metadata = host.hisparse_pd.local
     assert device.add_remote_agent(metadata, remote_tp_size=2) == "remote-agent"
     assert len(device.nixl_wrapper.dlists) == before
+
+
+@pytest.mark.parametrize("change", ["missing", "offset"])
+def test_peer_state_views_rejected_before_registration(peers, change):
+    host, device, _, _ = peers()
+    metadata = deepcopy(host.hisparse_pd.local)
+    metadata.engine_id = "invalid"
+    views = metadata.layer_meta_tensors["gdp"]
+    component = next(iter(views))
+    offset, shape, stride = views[component]
+    if change == "missing":
+        metadata.layer_meta_tensors.clear()
+    else:
+        views[component] = (offset + 2, shape, stride)
+    before = len(device.nixl_wrapper.dlists)
+    with pytest.raises(ValueError, match="layer_meta_tensors"):
+        device.add_remote_agent(metadata, remote_tp_size=2)
+    assert len(device.nixl_wrapper.dlists) == before
+    assert "invalid" not in device.hisparse_pd.remote
 
 
 @pytest.mark.parametrize(

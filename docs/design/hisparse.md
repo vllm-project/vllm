@@ -469,7 +469,7 @@ prefill NIXL connector and `kv_consumer` for the decode NIXL connector.
 
 This path requires a BF16 model dtype and BF16, FP8 E4M3, or NVFP4 KV caches.
 The cache must have K256/V256 attention rows, matching numbers of core and
-indexer layers, and sharded GDP state with three convolution parts.
+indexer layers, and sharded GDP state. Set `VLLM_SSM_CONV_STATE_LAYOUT=DS`.
 Cache registration checks these layer and state specifications.
 Use equal TP2 or TP4 sizes, the `mp` executor, and PP1/PCP1/DCP1.
 Disable speculative decoding, native KV offloading, bidirectional transfer,

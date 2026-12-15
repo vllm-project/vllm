@@ -241,7 +241,7 @@ def compute_nixl_compatibility_hash(
         from vllm.config.kv_transfer import hisparse_pd_enabled
 
         if hisparse_pd_enabled(vllm_config.kv_transfer_config):
-            factors["hisparse_pd"] = 3
+            factors["hisparse_pd"] = 4
     # Push mode registers the decoder's blocks at the cut it mirrors before the
     # prefiller computes, so both must agree on the Mamba checkpoint backoff
     # (pull mode follows the prefiller's count). Off, the hash is unchanged.

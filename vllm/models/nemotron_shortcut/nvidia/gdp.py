@@ -138,8 +138,8 @@ def gdp_kv_cache_spec(
     return create_conv_temporal_state_spec(
         spec,
         {
-            "v": num_householder * value_dim,
-            "k": num_householder * key_dim,
+            **{f"v{i}": value_dim for i in range(num_householder)},
+            **{f"k{i}": key_dim for i in range(num_householder)},
             "q": key_dim,
         },
     )
