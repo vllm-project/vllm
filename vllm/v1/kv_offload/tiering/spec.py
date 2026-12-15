@@ -52,6 +52,8 @@ Example out-of-tree tier configuration:
 }
 """
 
+import threading
+from collections.abc import Mapping
 from typing import Any
 
 from typing_extensions import override
@@ -64,13 +66,20 @@ from vllm.v1.kv_offload.base import (
     OffloadingHistogramMetadata,
     OffloadingManager,
     OffloadingMetricMetadata,
+    StoreTrigger,
 )
 from vllm.v1.kv_offload.config import OffloadingConfig
-from vllm.v1.kv_offload.cpu.gpu_worker import CPUOffloadingWorker
-from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
+from vllm.v1.kv_offload.cpu.endpoints.local import LocalCPUEndpoint
+from vllm.v1.kv_offload.cpu.platforms.factory import get_device_runtime
+from vllm.v1.kv_offload.cpu.shared_offload_region import (
+    REGION_SEGMENTS,
+    SharedOffloadRegion,
+)
 from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec
+from vllm.v1.kv_offload.cpu.worker import CPUOffloadingWorker
 from vllm.v1.kv_offload.tiering.base import (
     TIER_LABEL,
+    ParentContext,
     SecondaryTierManager,
     TieringOffloadingMetrics,
 )
@@ -97,6 +106,15 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
     """
 
     BLOCK_SIZE_ALIGNMENT = SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT
+    SHARED_REGION_PER_RANK = False
+    # create_worker certifies every layer for canonical offload.
+    supports_canonical_layout = True
+    STORE_TRIGGERS_ALLOWED = (StoreTrigger.ON_COMPUTE,)
+    extra_config_keys = CPUOffloadingSpec.extra_config_keys | {
+        "backpressure",
+        "secondary_tiers",
+        "tier_poll_interval_s",
+    }
 
     @classmethod
     @override
@@ -108,7 +126,10 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
             OffloadingHistogramMetadata(
                 documentation=(
                     "Histogram of blocking time spent in a per-chunk tier lookup "
-                    "that resolved as a hit or miss, labeled by tier, in seconds."
+                    "that resolved as a hit or miss, labeled by tier, in seconds. "
+                    "DEPRECATED in v0.36.0, hidden in v0.37.0 and removed in "
+                    "v0.38.0. Use vllm:kv_offload_tiering_lookup_sync_time_seconds "
+                    "and vllm:kv_offload_tiering_lookup_keys_queried instead."
                 ),
                 labelnames=(TIER_LABEL,),
                 buckets=(
@@ -124,6 +145,23 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
                     0.5,
                     1,
                 ),
+            )
+        )
+        metrics[TieringOffloadingMetrics.LOOKUP_SYNC_TIME] = OffloadingCounterMetadata(
+            documentation=(
+                "Total blocking time spent in tier lookup calls, whatever their "
+                "result, in seconds, labeled by tier."
+            ),
+            labelnames=(TIER_LABEL,),
+        )
+        metrics[TieringOffloadingMetrics.LOOKUP_KEYS_QUERIED] = (
+            OffloadingCounterMetadata(
+                documentation=(
+                    "Number of keys covered by the lookup calls timed in "
+                    "vllm:kv_offload_tiering_lookup_sync_time_seconds, labeled "
+                    "by tier."
+                ),
+                labelnames=(TIER_LABEL,),
             )
         )
         metrics[TieringOffloadingMetrics.LOOKUP_ASYNC_DELAY] = (
@@ -338,6 +376,17 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
         if not isinstance(self.secondary_tier_configs, list):
             raise ValueError("secondary_tiers must be a list of tier configurations")
 
+        if self.async_init:
+            for _, tier_cls in self._get_secondary_tiers(self.extra_config):
+                if not tier_cls.allows_deferred_primary:
+                    logger.warning(
+                        "%s requires synchronous primary memory setup; "
+                        "disabling async_init",
+                        tier_cls.__name__,
+                    )
+                    self.async_init = False
+                    break
+
         # Pause between tier-poll rounds for tiers that need servicing
         # between engine steps. Zero or negative disables the thread, which
         # restores per-step servicing.
@@ -404,7 +453,7 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
 
             scheduler_mmap: SharedOffloadRegion | None = None
             primary_tier: CPUPrimaryTierOffloadingManager | None = None
-            secondary_tiers = []
+            secondary_tiers: list[SecondaryTierManager] = []
             try:
                 # Create scheduler-side SharedOffloadRegion (rank=None) so the
                 # primary tier can eagerly create a memoryview over _base.
@@ -414,24 +463,27 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
                     rank=None,
                     kv_bytes_per_chunk=self.kv_bytes_per_chunk,
                     cpu_page_size=self.cpu_page_size_per_worker,
+                    num_segments=REGION_SEGMENTS,
+                    populate=False,
                 )
                 self._scheduler_mmap = scheduler_mmap
 
                 # Create primary tier (CPU-based)
                 primary_tier = CPUPrimaryTierOffloadingManager(
                     num_chunks=self.num_chunks,
-                    cache_policy=self.eviction_policy,
-                    cache_policy_module_path=self.cache_policy_module_path,
-                    enable_events=self.kv_events_config.enable_kv_cache_events,
                     mmap_region=scheduler_mmap,
-                    info=self.cpu_info,
+                    **self._cpu_manager_kwargs(),
                 )
 
-                # Create secondary tiers
-                primary_kv_view = primary_tier.get_kv_memoryview()
+                # Create secondary tiers. The lock is shared by the tiers and
+                # the tiering manager composed below.
+                parent_ctx = ParentContext(
+                    lock=threading.Lock(),
+                    kv_view=primary_tier.get_kv_memoryview(),
+                )
                 for i, tier_config in enumerate(self.secondary_tier_configs):
                     tier = SecondaryTierFactory.create_secondary_tier(
-                        tier_config, primary_kv_view, self
+                        tier_config, parent_ctx, self
                     )
                     secondary_tiers.append(tier)
                     logger.info(
@@ -444,6 +496,7 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
                 # get_worker(). Secondary tier transfers are handled by the
                 # secondary tier managers and need no additional workers here.
                 tiering_manager = TieringOffloadingManager(
+                    lock=parent_ctx.lock,
                     primary_tier=primary_tier,
                     secondary_tiers=secondary_tiers,
                     tier_poll_interval_s=self.tier_poll_interval_s,
@@ -484,6 +537,19 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
                 self.num_chunks,
                 len(secondary_tiers),
             )
+            if self.secondary_tier_configs and not (
+                self.config.replicated_layout
+                or (
+                    self.config.canonical_layout
+                    and self.config.parallel.is_parallelism_agnostic
+                )
+            ):
+                logger.warning(
+                    "Secondary-tier KV is only valid for engines with the same "
+                    "parallel configuration; sharing it across TP sizes needs "
+                    "canonical_layout=true in kv_connector_extra_config, "
+                    "parallelism-agnostic KV cache layers, and no PP, DCP or PCP."
+                )
 
         return self._manager
 
@@ -505,7 +571,7 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
 
     @classmethod
     def _get_secondary_tiers(
-        cls, extra_config: dict[str, Any]
+        cls, extra_config: Mapping[str, Any]
     ) -> list[tuple[dict[str, Any], type[SecondaryTierManager]]]:
         """Resolve every configured secondary tier to its manager class.
 
@@ -535,31 +601,53 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
     def _uses_shared_region(self) -> bool:
         # Tiering always allocates on the shared region (every platform), so the
         # replicated-layout gate must not be narrowed by the CPU spec's
-        # CUDA-alike check.
+        # capabilities check.
         return True
 
     @override
+    def _num_kv_copies(self) -> int:
+        return super()._num_kv_copies() // self.config.canonical_kv_replicas
+
+    @override
     def create_worker(self, kv_caches: CanonicalKVCaches) -> CPUOffloadingWorker:
-        rank = 0 if self.replicated_layout else self.config.parallel.rank
+        if self.secondary_tier_configs and self.config.parallel.world_size > 1:
+            _reject_workers_across_nodes()
+        runtime = get_device_runtime()
+        worker_index = self.config.parallel.rank
+        rank = (
+            0
+            if self.replicated_layout
+            else worker_index // self.config.canonical_kv_replicas
+        )
+        prefault_shard = self._replicated_prefault_shard
+        if self.config.canonical_layout:
+            self._validate_canonical_refs(kv_caches)
         worker_mmap = SharedOffloadRegion(
             engine_id=self._engine_id,
             num_chunks=self.num_chunks,
             rank=rank,
             kv_bytes_per_chunk=self.kv_bytes_per_chunk,
             cpu_page_size=self.cpu_page_size_per_worker,
+            num_segments=REGION_SEGMENTS,
+            populate_shard=None if self.async_init else prefault_shard,
+            populate=not self.async_init,
+            registrar=runtime,
+        )
+        endpoint = LocalCPUEndpoint(
+            kv_caches=kv_caches,
+            blocks_per_chunk=self.blocks_per_chunk,
+            num_cpu_chunks=self.num_chunks,
+            mmap_region=worker_mmap,
+            canonical_layout=self.config.canonical_layout,
+            defer_host_setup=self.async_init,
+            prefault_shard=prefault_shard,
+            pin_pace=self.async_init_pin_pace,
+            runtime=runtime,
         )
         try:
-            if self.config.canonical_layout:
-                self._validate_canonical_refs(kv_caches)
-            return CPUOffloadingWorker(
-                kv_caches=kv_caches,
-                blocks_per_chunk=self.blocks_per_chunk,
-                num_cpu_chunks=self.num_chunks,
-                mmap_region=worker_mmap,
-                canonical_layout=self.config.canonical_layout,
-            )
+            return CPUOffloadingWorker(endpoint=endpoint)
         except Exception:
-            worker_mmap.cleanup()
+            endpoint.cleanup()
             raise
 
     def _validate_canonical_refs(self, kv_caches: CanonicalKVCaches) -> None:
@@ -598,4 +686,32 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
         logger.info(
             "Canonical KV layout enabled (all_layers_portable=%s)",
             self.all_layers_portable,
+        )
+
+
+def _reject_workers_across_nodes() -> None:
+    """Reject secondary tiers on an engine whose workers span nodes.
+
+    Secondary tiers run in the engine core and read only its node's CPU
+    region, which lacks the slots of workers on other nodes (#54415). An
+    engine's workers form a grid of TP, PP and PCP groups, so they share one
+    node if every such group does. Collective over each group.
+    """
+    from vllm.distributed.parallel_state import (
+        get_pcp_group,
+        get_pp_group,
+        get_tp_group,
+        in_the_same_node_as,
+    )
+
+    # Every rank must join every collective before any of them raises.
+    spans = [
+        group.world_size > 1
+        and not all(in_the_same_node_as(group.cpu_group, source_rank=0))
+        for group in (get_tp_group(), get_pp_group(), get_pcp_group())
+    ]
+    if any(spans):
+        raise NotImplementedError(
+            "TieringOffloadingSpec secondary tiers are not supported on "
+            "engines whose workers span several nodes."
         )

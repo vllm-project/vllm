@@ -1,6 +1,6 @@
 # Disaggregated Prefill V1
 
-This example contains scripts that demonstrate disaggregated prefill in the offline setting of vLLM.
+These scripts use `ExampleConnector` to demonstrate disaggregated prefill with offline vLLM. Use this connector only for testing and debugging in a trusted environment.
 
 ## Files
 
