@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from functools import cached_property
 from typing import Any
 
@@ -235,6 +235,14 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
     ) -> KVConnectorMetadata:
         assert self.connector_scheduler is not None
         return self.connector_scheduler.build_connector_meta(scheduler_output)
+
+    def prepare_prefix_cache_reset(self) -> None:
+        assert self.connector_scheduler is not None
+        self.connector_scheduler.prepare_prefix_cache_reset()
+
+    def set_wakeup_callback(self, callback: Callable[[], None]) -> None:
+        assert self.connector_scheduler is not None
+        self.connector_scheduler.set_wakeup_callback(callback)
 
     def has_pending_push_work(self) -> bool:
         assert self.connector_scheduler is not None

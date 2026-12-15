@@ -23,13 +23,8 @@ from vllm.v1.kv_offload.base import (
     get_offload_group_idx,
     make_offload_key,
 )
-from vllm.v1.kv_offload.tiering.region_primary import KeyPublication, RegionPrimary
+from vllm.v1.kv_offload.tiering.region_primary import RegionPrimary
 from vllm.v1.request import Request
-
-
-@dataclass(slots=True)
-class HostPublication(KeyPublication):
-    blocks: list[KVCacheBlock]
 
 
 @dataclass(slots=True)
@@ -45,7 +40,7 @@ class HiSparseHostPrimary(RegionPrimary):
     The pool's `BlockPool` stays the only allocator and eviction policy of
     these bytes: a key is present exactly when the pool caches its block, and
     a restored block becomes a prefix hit by being cached there, with the
-    pool's KV events. Rows are host block ids offset by `first_row`.
+    pool's KV events. A key's row is its host block id.
 
     The scheduler's KV cache manager uses the pool without the tiering
     manager's lock, so only the scheduler thread may change it.
@@ -56,44 +51,43 @@ class HiSparseHostPrimary(RegionPrimary):
         block_pool: BlockPool,
         group_id: int,
         block_size: int,
-        first_row: int,
         request_of: Callable[[str], Request | None],
-        publication_pending: Callable[[str], bool],
     ) -> None:
         self.block_pool = block_pool
         self.group_id = group_id
         self.block_size = block_size
-        self._first_row = first_row
         self._request_of = request_of
-        self._publication_pending = publication_pending
         self._thread_id = threading.get_ident()
         # Blocks pinned by each key's reads, oldest first.
         self._reading: defaultdict[OffloadKey, list[KVCacheBlock]] = defaultdict(list)
         # Read pins released off the scheduler thread, freed at step end.
         self._released: list[KVCacheBlock] = []
+        # Whether a lookup off the scheduler thread found a key it could not pin.
+        self._deferred_lookup = False
         self._restoring: dict[OffloadKey, _Restore] = {}
         self._num_unallocated = 0
         # Finished restores: key, success, and the event a failed write's
         # block waits on before it can be reused.
         self._landed: list[tuple[OffloadKey, bool, threading.Event | None]] = []
         self._failed_writes: list[tuple[KVCacheBlock, threading.Event]] = []
-        # Restored blocks published last step, held for one more schedule.
-        self._held: list[KVCacheBlock] = []
-        self._publications: list[KeyPublication] = []
-        self._num_queued: dict[str, int] = {}
-
-    @property
-    def first_row(self) -> int:
-        return self._first_row
+        # Published restores, held until their request has computed them.
+        self._held: dict[str, list[_Restore]] = {}
+        # Published blocks of each request already handed to the tiers.
+        self._num_stored: dict[str, int] = {}
 
     def owns(self, key: OffloadKey) -> bool:
         return get_offload_group_idx(key) == self.group_id
 
-    def key_of(self, request: Request, block_idx: int) -> OffloadKey:
+    def keys_of(
+        self, request: Request, start_block: int, end_block: int
+    ) -> list[OffloadKey]:
         hashes = resolve_block_hashes(
             request.block_hashes, self.block_pool.hash_block_size, self.block_size
         )
-        return make_offload_key(hashes[block_idx], self.group_id)
+        return [
+            make_offload_key(hashes[block_idx], self.group_id)
+            for block_idx in range(start_block, end_block)
+        ]
 
     def _on_scheduler_thread(self) -> bool:
         return threading.get_ident() == self._thread_id
@@ -111,6 +105,7 @@ class HiSparseHostPrimary(RegionPrimary):
             return LookupResult.MISS
         if self._on_scheduler_thread():
             return LookupResult.HIT
+        self._deferred_lookup = True
         return LookupResult.HIT_PENDING
 
     def can_restore_for(self, req_id: str) -> bool:
@@ -188,90 +183,72 @@ class HiSparseHostPrimary(RegionPrimary):
         may still be written to, so its block is reused only once it is."""
         self._landed.extend((key, success, release) for key in keys)
 
-    def on_published(
+    def take_new_published(
         self, request: Request, blocks: Sequence[KVCacheBlock], first_new: int
-    ) -> None:
-        """Pin the request's newly published host blocks for the tiers.
+    ) -> tuple[list[OffloadKey], int]:
+        """Keys of the request's published `blocks` not handed to the tiers
+        yet, and how many of them were cached before this publication.
 
-        `blocks` is the request's published prefix; those before `first_new`
-        were already cached.
+        Blocks before `first_new` were already cached.
         """
         req_id = request.request_id
-        start = self._num_queued.get(req_id, 0)
-        if len(blocks) <= start:
-            return
-        new_blocks = list(blocks[start:])
-        self.block_pool.touch(new_blocks)
+        start = self._num_stored.get(req_id, 0)
+        self._num_stored[req_id] = max(start, len(blocks))
         keys = []
-        for block in new_blocks:
+        for block in blocks[start:]:
             assert block.block_hash is not None
             keys.append(OffloadKey(block.block_hash))
-        self._publications.append(
-            HostPublication(req_id, start, first_new, keys, new_blocks)
-        )
-        self._num_queued[req_id] = len(blocks)
+        return keys, max(first_new - start, 0)
 
-    def take_publications(self) -> list[KeyPublication]:
-        publications, self._publications = self._publications, []
-        return publications
-
-    def release_publication(self, publication: KeyPublication) -> None:
-        assert isinstance(publication, HostPublication)
-        self.block_pool.free_blocks(publication.blocks)
-
-    def publication_pending(self, req_id: str) -> bool:
-        """Whether the request's host blocks may still be published."""
-        return self._publication_pending(req_id) or any(
-            publication.req_id == req_id for publication in self._publications
-        )
-
-    def forget(self, req_id: str) -> None:
-        self._num_queued.pop(req_id, None)
+    def on_request_removed(self, req_id: str) -> None:
+        self._num_stored.pop(req_id, None)
+        held = self._held.pop(req_id, None)
+        if held:
+            self._free(restore.block for restore in held)
 
     def on_schedule_end(self) -> dict[str, list[OffloadKey]]:
         assert self._on_scheduler_thread()
+        self._deferred_lookup = False
         if self._released:
             self.block_pool.free_blocks(self._released)
             self._released = []
-        if self._held:
-            self.block_pool.free_blocks(self._held)
-            self._held = []
-        still_written = []
-        for block, event in self._failed_writes:
-            if event.is_set():
-                self.block_pool.free_blocks([block])
-            else:
-                still_written.append((block, event))
-        self._failed_writes = still_written
+        for req_id, held in list(self._held.items()):
+            computed = held[0].request.num_computed_tokens
+            if computed >= held[-1].end_token:
+                del self._held[req_id]
+                self._free(restore.block for restore in held)
+        self._free_released_writes()
 
         failed: dict[str, list[OffloadKey]] = {}
-        restored: dict[str, tuple[Request, dict[int, KVCacheBlock]]] = {}
+        restored: dict[str, list[_Restore]] = {}
         for key, success, release in self._landed:
             restore = self._restoring.pop(key)
-            block = restore.block
-            assert block is not None
+            request_id = restore.request.request_id
             if success:
-                request = restore.request
-                _, blocks = restored.setdefault(request.request_id, (request, {}))
-                blocks[restore.end_token // self.block_size - 1] = block
+                restored.setdefault(request_id, []).append(restore)
                 continue
-            failed.setdefault(restore.request.request_id, []).append(key)
-            if release is None or release.is_set():
-                self.block_pool.free_blocks([block])
-            else:
-                self._failed_writes.append((block, release))
+            failed.setdefault(request_id, []).append(key)
+            self._free_written(restore, release)
         self._landed = []
-        for request, blocks in restored.values():
-            self._publish(request, blocks)
+        for request_id, restores in restored.items():
+            self._publish(restores)
+            held = self._held.setdefault(request_id, [])
+            held.extend(restores)
+            held.sort(key=lambda restore: restore.end_token)
         return failed
 
-    def _publish(self, request: Request, restored: dict[int, KVCacheBlock]) -> None:
+    def _publish(self, restores: list[_Restore]) -> None:
         """Cache restored blocks, so the request's next prefix lookup finds
-        them, and keep them until the end of the next schedule."""
-        indices = sorted(restored)
+        them."""
+        request = restores[0].request
+        by_index: dict[int, KVCacheBlock] = {}
+        for restore in restores:
+            assert restore.block is not None
+            by_index[restore.end_token // self.block_size - 1] = restore.block
+        indices = sorted(by_index)
         blocks = [self.block_pool.null_block] * (indices[-1] + 1)
         for index in indices:
-            blocks[index] = restored[index]
+            blocks[index] = by_index[index]
         run_start = indices[0]
         for i, index in enumerate(indices):
             if i + 1 < len(indices) and indices[i + 1] == index + 1:
@@ -287,38 +264,58 @@ class HiSparseHostPrimary(RegionPrimary):
             )
             if i + 1 < len(indices):
                 run_start = indices[i + 1]
-        self._held.extend(restored[index] for index in reversed(indices))
+
+    def _free_written(self, restore: _Restore, release: threading.Event | None):
+        assert restore.block is not None
+        if release is None or release.is_set():
+            self.block_pool.free_blocks([restore.block])
+        else:
+            self._failed_writes.append((restore.block, release))
+
+    def _free_released_writes(self) -> None:
+        still_written = []
+        for block, event in self._failed_writes:
+            if event.is_set():
+                self.block_pool.free_blocks([block])
+            else:
+                still_written.append((block, event))
+        self._failed_writes = still_written
+
+    def _free(self, blocks) -> None:
+        self.block_pool.free_blocks(
+            [block for block in blocks if block is not None][::-1]
+        )
 
     def has_pending_work(self) -> bool:
-        return bool(
-            self._released
-            or self._landed
-            or self._held
-            or self._failed_writes
-            or self._publications
+        return (
+            bool(self._released or self._landed or self._failed_writes)
+            or self._deferred_lookup
         )
 
     def reset(self) -> None:
-        assert not self._failed_writes
         for blocks in self._reading.values():
             self._released.extend(blocks)
         self._reading.clear()
-        for restore in self._restoring.values():
-            if restore.block is not None:
-                self.block_pool.free_blocks([restore.block])
+        for key, success, release in self._landed:
+            restore = self._restoring.pop(key)
+            if success:
+                self._free([restore.block])
+            else:
+                self._free_written(restore, release)
+        self._landed = []
+        self._free(restore.block for restore in self._restoring.values())
         self._restoring.clear()
         self._num_unallocated = 0
-        self._landed = []
-        for publication in self.take_publications():
-            self.release_publication(publication)
-        self._num_queued.clear()
-        self.block_pool.free_blocks(self._released + self._held)
+        self._free_released_writes()
+        for held in self._held.values():
+            self._free(restore.block for restore in held)
+        self._held.clear()
+        self._num_stored.clear()
+        self.block_pool.free_blocks(self._released)
         self._released = []
-        self._held = []
+        self._deferred_lookup = False
 
     def _rows(self, blocks: Sequence[KVCacheBlock]) -> np.ndarray:
         return np.fromiter(
-            (self._first_row + block.block_id for block in blocks),
-            dtype=np.int64,
-            count=len(blocks),
+            (block.block_id for block in blocks), dtype=np.int64, count=len(blocks)
         )

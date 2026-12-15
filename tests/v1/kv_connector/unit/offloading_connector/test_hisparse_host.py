@@ -11,7 +11,11 @@ import numpy as np
 import pytest
 import torch
 
-from tests.v1.core.test_prefix_caching import make_request
+from tests.v1.core.test_prefix_caching import (
+    make_hisparse_kv_cache_manager,
+    make_request,
+)
+from tests.v1.core.utils import create_scheduler
 from vllm.distributed.kv_events import BlockStored
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.hisparse_host import (
     HiSparseHostPrimary,
@@ -19,6 +23,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.hisparse_host impor
 from vllm.utils.hashing import sha256
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_utils import init_none_hash, maybe_convert_block_hash
+from vllm.v1.hisparse.coordinator import get_hisparse_coordinator
 from vllm.v1.kv_offload.base import (
     LookupResult,
     OffloadKey,
@@ -105,7 +110,12 @@ class ScriptedTier(SecondaryTierManager):
 
 
 class Setup:
-    def __init__(self, request_level: bool = False, poll: bool = False) -> None:
+    def __init__(
+        self,
+        request_level: bool = False,
+        poll: bool = False,
+        pool: BlockPool | None = None,
+    ) -> None:
         region = MagicMock()
         primary_view = memoryview(
             torch.zeros(
@@ -141,7 +151,7 @@ class Setup:
             secondary_tiers=[self.tier],
             tier_poll_interval_s=0.001 if poll else 0,
         )
-        self.pool = BlockPool(
+        self.pool = pool or BlockPool(
             NUM_HOST_BLOCKS,
             enable_caching=True,
             hash_block_size=BLOCK_SIZE,
@@ -149,14 +159,8 @@ class Setup:
             medium="CPU",
         )
         self.requests = {}
-        self.pending_publications: set[str] = set()
         self.host = HiSparseHostPrimary(
-            self.pool,
-            SOURCE_GROUP,
-            BLOCK_SIZE,
-            first_row=self.tier.kv_rows.first_row[1],
-            request_of=self.requests.get,
-            publication_pending=self.pending_publications.__contains__,
+            self.pool, SOURCE_GROUP, BLOCK_SIZE, request_of=self.requests.get
         )
         self.manager.attach_region_primary(self.host)
 
@@ -171,7 +175,7 @@ class Setup:
         return ReqContext(req_id=req_id, _offload_key_positions=self.positions)
 
     def source_key(self, block_idx: int) -> OffloadKey:
-        key = self.host.key_of(self.request, block_idx)
+        (key,) = self.host.keys_of(self.request, block_idx, block_idx + 1)
         self.positions[key] = (block_idx + 1) * BLOCK_SIZE
         return key
 
@@ -193,8 +197,17 @@ class Setup:
         self.pool.cache_full_blocks(
             self.request, blocks, 0, num_blocks, BLOCK_SIZE, SOURCE_GROUP
         )
-        self.host.on_published(self.request, blocks, first_new)
+        self.store_published(blocks, first_new)
         return blocks
+
+    def store_published(self, blocks, first_new: int) -> None:
+        keys, num_present = self.host.take_new_published(
+            self.request, blocks, first_new
+        )
+        if keys:
+            self.manager.complete_region_store(
+                keys, self.req_context(), num_present=num_present
+            )
 
 
 def test_commit_restores_host_keys_and_publishes_them_between_steps():
@@ -233,6 +246,27 @@ def test_commit_restores_host_keys_and_publishes_them_between_steps():
 
     s.manager.commit_hits((), s.req_context())
     s.end_step()
+    assert s.pool.get_num_free_blocks() == num_free - 2, "held until computed"
+
+    s.request.num_computed_tokens = 2 * BLOCK_SIZE
+    s.end_step()
+    assert s.pool.get_num_free_blocks() == num_free
+    assert s.cached(1) is not None
+
+
+def test_restored_blocks_are_released_when_their_request_is_removed():
+    s = Setup()
+    key = s.source_key(0)
+    s.tier.keys.add(key)
+    num_free = s.pool.get_num_free_blocks()
+    s.manager.commit_hits([key], s.req_context())
+    s.end_step()
+    s.tier.finish(s.tier.loads[0])
+    s.end_step()
+    s.end_step()
+    assert s.pool.get_num_free_blocks() == num_free - 1
+
+    s.host.on_request_removed(s.request.request_id)
     assert s.pool.get_num_free_blocks() == num_free
 
 
@@ -300,9 +334,7 @@ def test_published_host_blocks_cascade_pinned_until_stored():
     s = Setup()
     blocks = s.publish(3, first_new=1)
     s.pool.free_blocks(blocks)
-    assert [b.ref_cnt for b in blocks] == [1, 1, 1]
 
-    s.end_step()
     (job,) = s.tier.stores
     assert list(job.keys) == [OffloadKey(b.block_hash) for b in blocks[1:]]
     assert job.chunk_ids.tolist() == [
@@ -321,9 +353,9 @@ def test_request_level_tiers_also_get_published_prefix_hits():
     blocks = s.pool.get_new_blocks(3)
     s.pool.cache_full_blocks(s.request, blocks, 0, 3, BLOCK_SIZE, SOURCE_GROUP)
 
-    s.host.on_published(s.request, blocks[:2], first_new=2)
+    s.store_published(blocks[:2], first_new=2)
     s.end_step()
-    s.host.on_published(s.request, blocks, first_new=2)
+    s.store_published(blocks, first_new=2)
     s.end_step()
 
     assert [list(job.keys) for job in s.tier.stores] == [
@@ -350,25 +382,6 @@ def test_claim_mixing_host_and_primary_keys_keeps_key_order():
     host_row, primary_row = job.chunk_ids.tolist()
     assert host_row == NUM_PRIMARY_CHUNKS + host_block.block_id
     assert primary_row < NUM_PRIMARY_CHUNKS
-
-
-def test_finished_request_waits_for_its_host_publication():
-    """A P/D producer's tiers keep the request until its last host pages are
-    published and stored."""
-    s = Setup()
-    s.tier.on_request_finished = MagicMock()
-    s.pending_publications.add(s.request.request_id)
-
-    s.manager.on_request_finished(s.req_context())
-    s.end_step()
-    s.tier.on_request_finished.assert_not_called()
-    assert s.manager.has_pending_work()
-
-    s.pending_publications.clear()
-    s.publish(1)
-    s.end_step()
-    assert len(s.tier.stores) == 1
-    s.tier.on_request_finished.assert_called_once()
 
 
 def test_off_thread_calls_never_touch_the_host_pool():
@@ -439,19 +452,9 @@ def test_restored_blocks_with_a_gap_publish_separately_chained_events():
     assert s.cached(1) is None
 
 
-def test_host_pool_keeps_an_idle_engine_stepping_for_peers():
-    """Peers are served host pages only on the scheduler thread, so a polled
-    tier must keep the engine stepping or an idle source never serves them."""
-    s = Setup(poll=True)
-    try:
-        assert s.manager._tier_poll_thread is not None
-        assert s.manager.has_pending_work()
-    finally:
-        s.manager.shutdown()
-
-
 @pytest.mark.parametrize("success", [True, False])
-def test_restores_and_promotions_of_a_request_share_one_job(success):
+@pytest.mark.parametrize("deferred", [False, True])
+def test_restores_and_promotions_of_a_request_share_one_job(success, deferred):
     """A peer serves a request's loads as one round (a P/D prefiller has only
     one), so host restores and primary promotions from a tier are one job."""
     s = Setup()
@@ -466,9 +469,109 @@ def test_restores_and_promotions_of_a_request_share_one_job(success):
     (job,) = s.tier.loads
     rows = dict(zip(job.keys, job.chunk_ids.tolist()))
     assert rows[indexer_key] < NUM_PRIMARY_CHUNKS <= rows[host_key]
-    s.tier.finish(job, success=success)
+    num_free = s.pool.get_num_free_blocks()
+    release = threading.Event() if deferred else None
+    s.tier.finish(job, success=success, deferred_release=release)
     s.end_step()
+    if release is not None:
+        release.set()
+        s.end_step()
+    assert s.pool.get_num_free_blocks() == num_free + (not success)
     hit = LookupResult.HIT if success else LookupResult.MISS
     assert s.manager.lookup(host_key, s.req_context()) is hit
     assert s.manager.lookup(indexer_key, s.req_context()) is hit
     assert (s.cached(0) is not None) is success
+
+
+@pytest.mark.parametrize("released", [False, True])
+def test_reset_frees_a_failed_restore_only_once_its_writes_stop(released):
+    s = Setup()
+    key = s.source_key(0)
+    s.tier.keys.add(key)
+    num_free = s.pool.get_num_free_blocks()
+    s.manager.commit_hits([key], s.req_context())
+    s.end_step()
+    release = threading.Event()
+    s.tier.finish(s.tier.loads[0], success=False, deferred_release=release)
+    s.manager.poll_tiers()
+    if released:
+        release.set()
+
+    s.host.reset()
+    assert s.pool.get_num_free_blocks() == num_free - (not released)
+    release.set()
+    s.end_step()
+    assert s.pool.get_num_free_blocks() == num_free
+
+
+def test_prefix_cache_reset_drains_and_releases_host_blocks():
+    """The host pool belongs to the scheduler's KV cache manager, so its
+    connector-held blocks are released before the prefix cache resets."""
+    kv_cache_manager = make_hisparse_kv_cache_manager(
+        16, NUM_HOST_BLOCKS, enable_caching=True
+    )
+    s = Setup(pool=get_hisparse_coordinator(kv_cache_manager).get_host_block_pool())
+    blocks = s.publish(2)
+    s.pool.free_blocks(blocks)
+    (store,) = s.tier.stores
+    key = s.source_key(2)
+    s.tier.keys.add(key)
+    s.manager.commit_hits([key], s.req_context())
+    s.end_step()
+    s.tier.finish(s.tier.loads[0])
+    s.end_step()
+    s.manager.commit_hits((), s.req_context())
+    s.end_step()
+    assert s.cached(2).ref_cnt == 1
+    in_flight = [store]
+
+    def drain_jobs():
+        while in_flight:
+            s.tier.finish(in_flight.pop())
+
+    s.tier.drain_jobs = drain_jobs
+
+    def reset_cache():
+        s.manager.reset_cache()
+        return True
+
+    scheduler = create_scheduler(enable_prefix_caching=True)
+    scheduler.kv_cache_manager = kv_cache_manager
+    scheduler.collect_stats = False
+    scheduler.connector = SimpleNamespace(
+        prepare_prefix_cache_reset=s.manager.release_scheduler_blocks,
+        reset_cache=reset_cache,
+    )
+
+    assert scheduler.reset_prefix_cache(
+        reset_running_requests=True, reset_connector=True
+    )
+    assert s.pool.get_num_free_blocks() == NUM_HOST_BLOCKS - 1
+
+
+def test_off_thread_lookup_of_a_cached_key_asks_for_a_step():
+    s = Setup(poll=True)
+    try:
+        (block,) = s.publish(1)
+        s.pool.free_blocks([block])
+        s.end_step()
+        s.tier.finish(s.tier.stores[0])
+        s.end_step()
+        assert not s.manager.has_pending_work()
+        woken = threading.Event()
+        s.manager.set_wakeup_callback(woken.set)
+        parent = s.manager._tier_parents[s.tier]
+        peer = s.req_context("peer")
+        parent.on_new_request(peer)
+
+        thread = threading.Thread(
+            target=lambda: parent.lookup(OffloadKey(block.block_hash), peer)
+        )
+        thread.start()
+        thread.join()
+        assert woken.wait(5)
+        assert s.manager.has_pending_work()
+        s.end_step()
+        assert not s.manager.has_pending_work()
+    finally:
+        s.manager.shutdown()

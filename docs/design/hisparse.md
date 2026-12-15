@@ -310,11 +310,15 @@ labelled piece of its own pool.
 - **Restore.** Past the host prefix, the connector looks the sparse-attention
   pages up in the tiers and restores them together with the matching indexer
   blocks into newly allocated host blocks. The request waits for them, then
-  hits them as an ordinary host prefix. The restore is admitted only when the
-  host pool can hold every page; a failed restore publishes nothing and the
-  request recomputes.
+  hits them as an ordinary host prefix; the restored blocks stay pinned until
+  the request has computed past them or is freed. The restore is admitted only
+  when the host pool can hold every page; a failed restore publishes nothing
+  and the request recomputes.
 - **Peers.** A peer (`p2p` tier, `remote_kv_source`) is served published host
   pages like any other primary-tier key, at the scheduler's step boundaries.
+  An idle engine is woken for the step that serves them.
+- **Reset.** A prefix-cache reset that also resets the connector first drains
+  the tiers' transfers and releases every host block the tiers hold.
 
 ## Write-back transaction
 
