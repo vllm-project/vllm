@@ -32,7 +32,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kNvfp4DynamicToken,
 )
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
-from vllm.model_executor.utils import set_weight_attrs
+from vllm.model_executor.utils import copy_weight_, set_weight_attrs
 
 from .ops import nvfp4_bmm, triton_bmm
 from .ops.activation import swiglu_quantize
@@ -225,10 +225,8 @@ class Inkling2Experts(nn.Module):
     def _load_expert_shard(self, param: nn.Parameter, loaded: torch.Tensor) -> None:
         start = self.ep_rank * self.num_experts
         loaded = loaded[start : start + self.num_experts]
-        assert loaded.shape == param.shape and loaded.dtype == param.dtype, (
-            f"{loaded.shape} {loaded.dtype} != {param.shape} {param.dtype}"
-        )
-        param.data.copy_(loaded)
+        assert loaded.shape == param.shape, f"{loaded.shape} != {param.shape}"
+        copy_weight_(param.data, loaded)
 
     def plan(self, tokens: int) -> triton_bmm.ExpertPlan:
         return triton_bmm.expert_plan(tokens, self.topk, self.num_experts)
