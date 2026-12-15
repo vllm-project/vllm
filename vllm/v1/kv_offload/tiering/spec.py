@@ -629,11 +629,7 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
             blocks_per_chunk=self.blocks_per_chunk,
             num_cpu_chunks=self.num_chunks,
             mmap_region=worker_mmap,
-            canonical_slot_sizes=(
-                self.config.canonical_slot_sizes
-                if self.config.canonical_layout
-                else None
-            ),
+            canonical_slot_sizes=self.config.canonical_slot_sizes,
             defer_host_setup=self.async_init,
             prefault_shard=prefault_shard,
             pin_pace=self.async_init_pin_pace,
@@ -646,20 +642,14 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
             raise
 
     def _validate_canonical_refs(self, kv_caches: CanonicalKVCaches) -> None:
-        """Require on every ref a mapping that fits its slot of the row, and
-        record layer portability.
+        """Require a mapping on every ref and record layer portability.
 
         Fails loudly rather than persist direct-layout bytes under a
         canonical format identity."""
         all_refs = [
             ref for group_refs in kv_caches.group_data_refs for ref in group_refs
         ]
-        slot_sizes = self.config.canonical_slot_sizes
-        if any(
-            ref.mapping is None
-            or ref.mapping.canonical_page_size_bytes > slot_sizes[ref.mapping.slot]
-            for ref in all_refs
-        ):
+        if any(ref.mapping is None for ref in all_refs):
             raise RuntimeError(
                 "canonical_layout was requested but the KV cache layout "
                 "could not be certified for canonical offload (offload "

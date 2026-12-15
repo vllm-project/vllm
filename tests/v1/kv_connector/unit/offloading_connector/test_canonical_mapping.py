@@ -20,6 +20,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.canonical_mapping i
 from vllm.v1.attention.backends.triton_attn import TritonAttentionBackend
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
+    KVCacheConfig,
     KVCacheSpec,
     KVQuantMode,
     MLAAttentionSpec,
@@ -545,12 +546,14 @@ def test_fail_closed_cases():
 
 
 def test_opaque_fallback_places_page_whole():
-    mapping = _opaque_fallback_mapping(1024, 4, 2)
+    mapping = _opaque_fallback_mapping(1024, _ctx(2, tp=4))
     assert mapping.canonical_page_size_bytes == 4096
     assert not mapping.parallelism_agnostic
     assert _triples(mapping.runs) == [(0, 2048, 1024)]
     assert mapping.num_writers == 1
-    _verify_tiling("opaque", [_opaque_fallback_mapping(1024, 4, r) for r in range(4)])
+    _verify_tiling(
+        "opaque", [_opaque_fallback_mapping(1024, _ctx(r, tp=4)) for r in range(4)]
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -571,19 +574,15 @@ def _vllm_config(tp=1, dcp=1, pcp=1, pp=1, interleave=1, total_kv_heads=2):
     return config
 
 
-def _kv_cache_config(groups):
-    config = MagicMock()
-    config.kv_cache_groups = groups
-    config.num_blocks = NUM_BLOCKS
-    return config
-
-
 def _derive(vllm_config, groups, kv_caches, global_groups=None):
     """Mappings of a worker holding `groups`, a stage of `global_groups`."""
-    row = canonical_row(vllm_config, global_groups or groups)
-    return derive_canonical_mappings(
-        vllm_config, _kv_cache_config(groups), kv_caches, row
+    kv_cache_config = KVCacheConfig(
+        num_blocks=NUM_BLOCKS,
+        kv_cache_tensors=[],
+        kv_cache_groups=groups,
+        global_kv_cache_groups=tuple(global_groups or groups),
     )
+    return derive_canonical_mappings(vllm_config, kv_cache_config, kv_caches)
 
 
 def test_derive_mixed_model_with_dcp():
@@ -622,21 +621,34 @@ def test_derive_refuses_foreign_worker_groups():
     assert _derive(config, groups, {"attn": _split_nhd_cache(attn_spec)}) == {}
 
 
-def test_unrecognized_layout_of_replicated_heads_outgrows_its_slot():
-    """An unrecognized page layout falls back to one opaque page per rank,
-    larger than the slot sized for the certified page when TP replicates
-    heads; the canonical layout then refuses to start."""
-    spec = _full_spec(num_kv_heads=1)
+@pytest.mark.parametrize(
+    "tp,dcp,total_heads,kept",
+    [(4, 1, 8, True), (4, 1, 2, False), (4, 2, 1, False)],
+    ids=["sharded", "replicated", "dcp"],
+)
+def test_unrecognized_layout_needs_its_slot_size(tp, dcp, total_heads, kept):
+    """A certified layer whose page layout is not recognized falls back to one
+    opaque page per rank. Its slot is sized for the certified page, so the
+    layer keeps a mapping only when the opaque page has that size; otherwise
+    it has none and the canonical layout refuses to start."""
+    spec = _full_spec(num_kv_heads=max(1, total_heads // tp))
     groups = [make_kv_cache_group(["attn"], spec)]
-    config = _vllm_config(tp=4, total_kv_heads=2)
+    config = _vllm_config(tp=tp, dcp=dcp, total_kv_heads=total_heads)
     cache = torch.zeros(
-        2 * NUM_BLOCKS, 2, spec.block_size // 2, 1, spec.head_size, dtype=torch.int8
+        2 * NUM_BLOCKS,
+        2,
+        spec.block_size // 2,
+        spec.num_kv_heads,
+        spec.head_size,
+        dtype=torch.int8,
     )
-    mapping = _derive(config, groups, {"attn": cache})["attn"]
-    assert not mapping.parallelism_agnostic
-    slot_size = canonical_row(config, groups).slot_sizes[mapping.slot]
-    assert slot_size == 2 * spec.real_page_size_bytes
-    assert mapping.canonical_page_size_bytes == 4 * spec.real_page_size_bytes
+    mappings = _derive(config, groups, {"attn": cache})
+    assert ("attn" in mappings) is kept
+    if kept:
+        assert not mappings["attn"].parallelism_agnostic
+        assert (mappings["attn"].canonical_page_size_bytes,) == canonical_row(
+            config, groups
+        )
 
 
 def _layer_page(form, layer: int, tokens, heads, head_size) -> bytes:
@@ -648,44 +660,39 @@ def _layer_page(form, layer: int, tokens, heads, head_size) -> bytes:
 @pytest.mark.parametrize("total_heads", [1, 2], ids=["replicated", "sharded"])
 @pytest.mark.parametrize("form", sorted(CACHE_BUILDERS))
 def test_pipeline_stages_fill_one_canonical_row(form, total_heads):
-    """Every PP x TP topology stores a chunk's row as the same bytes: slot i
-    holds the canonical page of each group's i-th layer, and each stage fills
-    only the slots of its own layers."""
-    tokens = range(4)
-    # Each chunk holds one group; the second group's smaller pages share the
-    # first group's slots.
+    """Under every PP x TP topology, a layer's canonical page lies in the slot
+    of its position in its group, and the ranks of its stage store and load it
+    as the same bytes. A chunk holds one group, so the second group's smaller
+    pages share the first group's slots."""
     group_layers = (("a0", "a1", "a2"), ("b0", "b1"))
     head_sizes = (64, 32)
     stage_layers = ({"a0", "b0", "a1"}, {"a2", "b1"})
-    layer_ids = {name: i for i, name in enumerate(sum(group_layers, ()))}
-
-    def local_heads(tp: int) -> int:
-        return max(1, total_heads // tp)
+    layers = sum(group_layers, ())
 
     def model_groups(tp: int):
+        heads = max(1, total_heads // tp)
         return [
-            make_kv_cache_group(list(names), _full_spec(local_heads(tp), size))
+            make_kv_cache_group(list(names), _full_spec(heads, size))
             for names, size in zip(group_layers, head_sizes)
         ]
 
-    row = canonical_row(_vllm_config(total_kv_heads=total_heads), model_groups(1))
-    offsets = [sum(row.slot_sizes[:slot]) for slot in range(len(row.slot_sizes))]
-    expected = {}
-    for names, size in zip(group_layers, head_sizes):
-        chunk = bytearray(sum(row.slot_sizes))
-        for slot, name in enumerate(names):
-            page = _layer_page(form, layer_ids[name], tokens, range(total_heads), size)
-            chunk[offsets[slot] : offsets[slot] + len(page)] = page
-        expected[names] = bytes(chunk)
+    def page(name: str, heads) -> bytes:
+        size = head_sizes[0 if name in group_layers[0] else 1]
+        return _layer_page(form, layers.index(name), range(4), heads, size)
+
+    single_rank = _vllm_config(total_kv_heads=total_heads)
+    largest_page = len(page("a0", range(total_heads)))
+    assert canonical_row(single_rank, model_groups(1)) == (largest_page,) * 3
 
     for pp, tp in ((1, 1), (1, 2), (2, 1), (2, 2)):
         global_groups = model_groups(tp)
-        stored = {names: bytearray(sum(row.slot_sizes)) for names in group_layers}
+        local_heads = max(1, total_heads // tp)
+        stored: dict[str, list] = {name: [] for name in layers}
         for rank in range(pp * tp):
             config = _vllm_config(tp=tp, pp=pp, total_kv_heads=total_heads)
             config.parallel_config.rank = rank
-            layers = set(layer_ids) if pp == 1 else stage_layers[rank // tp]
-            groups = [group.for_layers(layers) for group in global_groups]
+            stage = stage_layers[rank // tp] if pp > 1 else layers
+            groups = [group.for_layers(stage) for group in global_groups]
             caches = {
                 name: CACHE_BUILDERS[form](spec)
                 for group in groups
@@ -694,20 +701,16 @@ def test_pipeline_stages_fill_one_canonical_row(form, total_heads):
             mappings = _derive(config, groups, caches, global_groups)
             assert mappings.keys() == caches.keys()
             shard = rank % tp // max(1, tp // total_heads)
-            heads = range(shard * local_heads(tp), (shard + 1) * local_heads(tp))
-            for names, size, group in zip(group_layers, head_sizes, groups):
-                for name in group.layer_names:
-                    mapping = mappings[name]
-                    page = _layer_page(form, layer_ids[name], tokens, heads, size)
-                    start = offsets[mapping.slot]
-                    slot_bytes = expected[names][start:]
-                    assert _load_one(mapping, slot_bytes) == page, (pp, tp, name)
-                    if not mapping.is_writer(0):
-                        continue
-                    for local, canonical, n in _triples(mapping.runs):
-                        stored[names][start + canonical : start + canonical + n] = page[
-                            local : local + n
-                        ]
-        assert {names: bytes(chunk) for names, chunk in stored.items()} == expected, (
-            f"PP{pp} x TP{tp}"
-        )
+            heads = range(shard * local_heads, (shard + 1) * local_heads)
+            for name, mapping in mappings.items():
+                local = page(name, heads)
+                assert _load_one(mapping, page(name, range(total_heads))) == local
+                stored[name].append((mapping, local))
+        for names in group_layers:
+            for slot, name in enumerate(names):
+                mappings, pages = zip(*stored[name])
+                canonical = page(name, range(total_heads))
+                assert {mapping.slot for mapping in mappings} == {slot}
+                assert _store_all(mappings, pages, len(canonical)) == canonical, (
+                    f"PP{pp} x TP{tp}: {name}"
+                )

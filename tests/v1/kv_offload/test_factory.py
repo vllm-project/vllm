@@ -13,10 +13,7 @@ import torch
 
 from tests.v1.kv_offload.conftest import make_offloading_config
 from vllm.v1.kv_offload.base import (
-    CanonicalKVCacheRef,
     CanonicalKVCaches,
-    CanonicalPageMapping,
-    CopyRun,
     OffloadingGaugeMetadata,
     OffloadingHistogramMetadata,
     OffloadingManager,
@@ -536,23 +533,6 @@ def test_tiering_spec_create_worker_uses_correct_population_slot(
     assert args["rank"] == rank
     assert (args["rank"] + 1) * args["cpu_page_size"] <= args["kv_bytes_per_chunk"]
     assert region_calls[0]["populate_shard"] is None
-
-
-def test_tiering_spec_rejects_canonical_pages_beyond_their_slot():
-    """A canonical page larger than its slot would spill into the next slot of
-    the row, so the worker refuses to start."""
-    config = make_offloading_config(
-        spec_name="TieringOffloadingSpec",
-        canonical_layout=True,
-        canonical_slot_sizes=(1024,),
-    )
-    run = CopyRun(0, 0, 512, 1, 512, 512)
-    mapping = CanonicalPageMapping(2048, 512, (run,), 1, 0, False)
-    kv_caches = CanonicalKVCaches(
-        tensors=[], group_data_refs=[[CanonicalKVCacheRef(0, 512, mapping)]]
-    )
-    with pytest.raises(RuntimeError, match="could not be certified"):
-        TieringOffloadingSpec(config).create_worker(kv_caches)
 
 
 @pytest.mark.parametrize(

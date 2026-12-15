@@ -13,7 +13,7 @@ stage fills only its own layers' slots.
 
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, NamedTuple
+from typing import TYPE_CHECKING
 
 import torch
 
@@ -352,17 +352,12 @@ def _layer_mapping(
     )
 
 
-def _opaque_fallback_mapping(
-    page_size_bytes: int, num_ranks: int, rank: int
-) -> CanonicalPageMapping:
+def _opaque_fallback_mapping(page: int, ctx: _RankContext) -> CanonicalPageMapping:
     """Fallback: place the worker's page whole at a worker-exclusive offset."""
-    run = CopyRun(
-        0, rank * page_size_bytes, page_size_bytes, 1, page_size_bytes, page_size_bytes
-    )
     return CanonicalPageMapping(
-        canonical_page_size_bytes=num_ranks * page_size_bytes,
-        local_page_size_bytes=page_size_bytes,
-        runs=(run,),
+        canonical_page_size_bytes=ctx.tp_size * ctx.pcp_size * page,
+        local_page_size_bytes=page,
+        runs=(CopyRun(0, ctx.rank * page, page, 1, page, page),),
         num_writers=1,
         writer_index=0,
         parallelism_agnostic=False,
@@ -433,44 +428,45 @@ def _rank_context(vllm_config: "VllmConfig", rank: int) -> _RankContext:
     )
 
 
-class CanonicalRow(NamedTuple):
-    """Where each layer's canonical page lies in a CPU chunk row."""
+def _canonical_page_size(spec: KVCacheSpec, ctx: _RankContext) -> int | None:
+    """Canonical page size of a layer, from its spec alone: the certified page,
+    else the opaque fallback page; None for a layer without pages."""
+    size = _certified_page_size(spec, ctx)
+    page = _unpadded_page_size(spec)
+    if size is None and page is not None:
+        size = _opaque_fallback_mapping(page, ctx).canonical_page_size_bytes
+    return size
 
-    # Canonical bytes per block of each slot, in row order
-    slot_sizes: tuple[int, ...]
-    # Slot holding each layer's canonical page
-    layer_slots: dict[str, int]
+
+def spec_certifies(vllm_config: "VllmConfig", spec: KVCacheSpec) -> bool:
+    """Whether a layer's spec alone certifies its canonical page."""
+    return _certified_page_size(spec, _rank_context(vllm_config, rank=0)) is not None
 
 
 def canonical_row(
     vllm_config: "VllmConfig", kv_cache_groups: Sequence[KVCacheGroup]
-) -> CanonicalRow:
-    """The row of the whole model's offloaded KV cache groups: slot i holds the
-    i-th layer of every group, as a chunk holds blocks of one group. A slot is
-    as large as the certified canonical page, or else the opaque page, of its
-    largest layer. Specs alone decide it, so the scheduler and the workers of
-    every pipeline stage derive the same row."""
+) -> tuple[int, ...]:
+    """Canonical bytes per block of each slot of the CPU chunk row of the whole
+    model's offloaded KV cache groups. Slot i holds the i-th layer of every
+    group, as a chunk holds blocks of one group, and is as large as the
+    canonical page of its largest layer. Specs alone decide it, so the
+    scheduler and the workers of every pipeline stage derive the same row."""
     ctx = _rank_context(vllm_config, rank=0)
     slot_sizes = [0] * max((len(g.kv_cache_specs) for g in kv_cache_groups), default=0)
-    layer_slots: dict[str, int] = {}
     for group in kv_cache_groups:
-        for slot, (layer_name, spec) in enumerate(group.kv_cache_specs.items()):
-            size = _certified_page_size(spec, ctx)
-            if size is None:
-                page = _unpadded_page_size(spec) or 0
-                size = ctx.tp_size * ctx.pcp_size * page
+        for slot, spec in enumerate(group.kv_cache_specs.values()):
+            size = _canonical_page_size(spec, ctx) or 0
             slot_sizes[slot] = max(slot_sizes[slot], size)
-            layer_slots[layer_name] = slot
-    return CanonicalRow(tuple(slot_sizes), layer_slots)
+    return tuple(slot_sizes)
 
 
 def derive_canonical_mappings(
     vllm_config: "VllmConfig",
     kv_cache_config: KVCacheConfig,
     kv_caches: dict[str, torch.Tensor | list[torch.Tensor]],
-    row: CanonicalRow,
 ) -> dict[str, CanonicalPageMapping]:
-    """Per-layer canonical page mappings for this worker's layers in `row`.
+    """Per-layer canonical page mappings for this worker, each in the slot of
+    the layer's position in its group across the whole model.
 
     Empty when the workers are not exactly the PP x PCP x TP grid; layers
     absent from the result have no canonical representation.
@@ -491,11 +487,13 @@ def derive_canonical_mappings(
     num_blocks = kv_cache_config.num_blocks
 
     mappings: dict[str, CanonicalPageMapping] = {}
-    for kv_cache_group in kv_cache_config.kv_cache_groups:
+    for kv_cache_group, global_group in zip(
+        kv_cache_config.kv_cache_groups,
+        kv_cache_config.global_kv_cache_groups,
+        strict=True,
+    ):
+        slots = {name: slot for slot, name in enumerate(global_group.layer_names)}
         for layer_name, spec in kv_cache_group.kv_cache_specs.items():
-            slot = row.layer_slots.get(layer_name)
-            if slot is None:
-                continue
             per_rank: list[CanonicalPageMapping] = []
             for ctx in contexts:
                 mapping = _layer_mapping(
@@ -508,10 +506,13 @@ def derive_canonical_mappings(
                 page = _unpadded_page_size(spec)
                 if page is None:
                     continue
-                per_rank = [
-                    _opaque_fallback_mapping(page, group_size, rank)
-                    for rank in range(group_size)
-                ]
+                per_rank = [_opaque_fallback_mapping(page, ctx) for ctx in contexts]
+                # The row sizes the slot by the spec, so a certified layer of
+                # unrecognized layout fits only if its opaque page is that size.
+                if per_rank[0].canonical_page_size_bytes != _canonical_page_size(
+                    spec, contexts[0]
+                ):
+                    continue
             _verify_tiling(layer_name, per_rank)
-            mappings[layer_name] = replace(per_rank[my_rank], slot=slot)
+            mappings[layer_name] = replace(per_rank[my_rank], slot=slots[layer_name])
     return mappings

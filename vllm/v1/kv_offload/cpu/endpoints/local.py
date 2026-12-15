@@ -132,19 +132,19 @@ class LocalCPUEndpoint(CPUEndpoint):
         blocks_per_chunk: int,
         num_cpu_chunks: int,
         mmap_region: SharedOffloadRegion | None = None,
-        canonical_slot_sizes: tuple[int, ...] | None = None,
+        canonical_slot_sizes: tuple[int, ...] = (),
         defer_host_setup: bool = False,
         prefault_shard: tuple[int, int] | None = None,
         pin_pace: float = 2.0,
         runtime: DeviceRuntime | None = None,
     ):
-        """canonical_slot_sizes, the canonical bytes per block of each slot of
-        a row, selects the canonical layout: rows of mmap_region are sliced per
-        slot instead of per device tensor. defer_host_setup leaves pre-faulting
-        and pinning mmap_region to start(); prefault_shard is then the share
-        this worker pre-faults first, and pin_pace paces its pinning (see
-        pin_mmap_region)."""
-        canonical_layout = canonical_slot_sizes is not None
+        """Non-empty canonical_slot_sizes, the canonical bytes per block of
+        each slot of a row, selects the canonical layout: rows of mmap_region
+        are sliced per slot instead of per device tensor. defer_host_setup
+        leaves pre-faulting and pinning mmap_region to start(); prefault_shard
+        is then the share this worker pre-faults first, and pin_pace paces its
+        pinning (see pin_mmap_region)."""
+        canonical_layout = bool(canonical_slot_sizes)
         self._mmap_region = mmap_region
         self._blocks_per_chunk = blocks_per_chunk
         self._layer_refs = kv_caches.group_data_refs
@@ -176,15 +176,8 @@ class LocalCPUEndpoint(CPUEndpoint):
             self._host_memory_is_pinned = self._pin_memory and (
                 mmap_region is None or mmap_region.is_pinned or self._defer_host_setup
             )
-            if canonical_slot_sizes is not None:
+            if canonical_layout:
                 assert mmap_region is not None
-                assert all(
-                    ref.mapping is not None
-                    and ref.mapping.canonical_page_size_bytes
-                    <= canonical_slot_sizes[ref.mapping.slot]
-                    for refs in kv_caches.group_data_refs
-                    for ref in refs
-                )
                 self._cpu_tensors = [
                     mmap_region.create_next_canonical_view(size * blocks_per_chunk)
                     for size in canonical_slot_sizes

@@ -222,7 +222,7 @@ class CPUOffloadingSpec(OffloadingSpec):
             if self.replicated_layout:
                 region_copies = world_size // config.parallel.local_world_size
             region_budget = int(cpu_bytes_to_use) // region_copies
-            num_copies = self._num_kv_copies()
+            num_copies = 1 if self.replicated_layout else world_size
             # A canonical row holds every layer's canonical page once.
             kv_bytes_per_block = (
                 sum(config.canonical_slot_sizes)
@@ -309,9 +309,6 @@ class CPUOffloadingSpec(OffloadingSpec):
                 num_chunks=self.num_chunks, **self._cpu_manager_kwargs()
             )
         return self._manager
-
-    def _num_kv_copies(self) -> int:
-        return 1 if self.replicated_layout else self.config.parallel.world_size
 
     def _uses_shared_region(self) -> bool:
         """Whether the worker CPU buffer is the shared mmap region (vs a private
