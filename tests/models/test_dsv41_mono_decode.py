@@ -352,10 +352,13 @@ def test_index_consumer_has_one_chain(select):
 @pytest.mark.parametrize("rows", [6, 24, 48])
 def test_index_qx_bytes_sit_last_in_the_scratch(tp, tuned, rows):
     """K1's QX8B region (an index source's E8M0 qr scale bytes) sits after
-    every other region."""
-    from vllm.models.deepseek_v41.amd.mono.layer import scratch_layout
+    every other region. gfx942's K1 emits no MXFP8 qr, so has no QX8B."""
+    from vllm.models.deepseek_v41.amd.mono.layer import GFX942, scratch_layout
 
     layout = scratch_layout(rows, tp, tuned=tuned, front=tuned)
+    if GFX942:
+        assert "qx8b" not in layout
+        return
     off, nbytes = layout["qx8b"]
     assert nbytes == rows * 1280 // 32
     others = [(o, o + n) for k, (o, n) in layout.items() if k != "qx8b"]
