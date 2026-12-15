@@ -3490,9 +3490,16 @@ class Scheduler(SchedulerInterface):
                     request.spec_token_ids = []
                 continue
 
-            if grammar_drafter is not None and request.use_structured_output:
-                request.spec_token_ids = spec_token_ids
-                if grammar_drafter.plan(request):
+            if grammar_drafter is not None:
+                if request.use_structured_output:
+                    request.spec_token_ids = spec_token_ids
+                    if grammar_drafter.plan(request):
+                        continue
+                else:
+                    # Plain requests keep their drafts on-device; preserve only
+                    # -1 slot markers so MRV2 does not overwrite their device
+                    # draft buffer (and num_drafted counts) in mixed batches.
+                    request.spec_token_ids = [-1] * len(spec_token_ids)
                     continue
 
             # Add newly generated spec token ids to the request.

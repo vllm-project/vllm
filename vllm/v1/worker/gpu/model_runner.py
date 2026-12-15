@@ -2686,13 +2686,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         idx_mapping_np: np.ndarray,
         scheduled_spec_decode_tokens: dict[str, list[int]],
     ) -> None:
-        """Copy scheduler-materialized draft rows into ``req_states.draft_tokens``.
+        """Copy scheduler-materialized draft rows into `req_states.draft_tokens`.
 
         Model Runner V2 builds verification inputs from device-resident
-        ``req_states.draft_tokens``. With GaaD, the scheduler plans full-width
-        token IDs for eligible structured requests, which must overwrite those
-        rows before ``combine_sampled_and_draft_tokens``. Rows consisting solely
-        of ``-1`` placeholders (emitted by ``DraftTokensHandler`` for
+        `req_states.draft_tokens`. With GaaD, the scheduler plans concrete
+        token IDs (up to `num_speculative_steps`) for eligible structured
+        requests, which must overwrite those rows before
+        `combine_sampled_and_draft_tokens`. Rows consisting solely
+        of `-1` placeholders (emitted by `DraftTokensHandler` for
         unstructured requests whose drafts remain on-device) are skipped.
         """
         draft_buffer = self.req_states.draft_tokens

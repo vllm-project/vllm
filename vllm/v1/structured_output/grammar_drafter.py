@@ -4,22 +4,21 @@
 
 Where a structured-output request's grammar admits exactly one continuation
 string, the canonical tokens of that continuation are placed into the request's
-draft row with flag ``DRAFT_FLAG_GRAMMAR``; grammar-valid model drafts at free
-positions keep flag ``DRAFT_FLAG_MODEL``. Planning runs in ``EngineCore`` when
-draft proposals reach ``Scheduler.update_draft_token_ids`` under synchronous
+draft row with flag `DRAFT_FLAG_GRAMMAR`; grammar-valid model drafts at free
+positions keep flag `DRAFT_FLAG_MODEL`. Planning runs in `EngineCore` when
+draft proposals reach `Scheduler.update_draft_token_ids` under synchronous
 scheduling, starting from the grammar state committed by the previous step.
 
 Row merge rules:
-* a model draft matching the grammar-forced token is flagged ``GRAMMAR``;
-* a model draft at a free position accepted by the grammar is flagged ``MODEL``;
+* a model draft matching the grammar-forced token is flagged `GRAMMAR`;
+* a model draft at a free position accepted by the grammar is flagged `MODEL`;
 * a model draft disagreeing with the forced token, or rejected by the grammar,
   ends the model prefix;
-* remaining slots up to ``width`` are filled with grammar-forced tokens.
+* remaining slots up to `width` are filled with grammar-forced tokens.
 
-Short rows are padded to ``width`` with ``DRAFT_FLAG_EMPTY`` slots repeating
-the last token (or the request's latest committed token) so decode batches keep
-uniform query shapes for captured graphs. ``EMPTY`` slots are verified like
-normal drafts and masked out by the grammar bitmask if invalid.
+Short rows (lengths `0..width`) are emitted unpadded so GPU verification and
+CPU grammar bitmask filling do not waste work on repeated filler tokens during
+free-text spans.
 """
 
 from __future__ import annotations
@@ -37,14 +36,13 @@ if TYPE_CHECKING:
     from vllm.v1.request import Request
     from vllm.v1.structured_output import StructuredOutputManager
 
-DRAFT_FLAG_EMPTY = 0
 DRAFT_FLAG_MODEL = 1
 DRAFT_FLAG_GRAMMAR = 2
 
 
 class GrammarCursor:
-    """Walks a ``StructuredOutputGrammar`` along a draft row;
-    ``rollback`` restores it.
+    """Walks a `StructuredOutputGrammar` along a draft row;
+    `rollback` restores it.
     """
 
     def __init__(
@@ -70,7 +68,7 @@ class GrammarCursor:
         return self._run[0] if self._run else None
 
     def advance(self, token: int) -> bool:
-        """Advance past ``token`` if the grammar is active and accepts it."""
+        """Advance past `token` if the grammar is active and accepts it."""
         if self._grammar.is_terminated():
             return False
         if not self._grammar.accept_tokens(self._request_id, [token]):
@@ -94,7 +92,7 @@ class GrammarCursor:
 def plan_draft_row(
     model_draft: Sequence[int], cursor: GrammarCursor, width: int
 ) -> tuple[list[int], list[int]]:
-    """Merge model draft proposals with grammar-forced tokens up to ``width`` slots."""
+    """Merge model draft proposals with grammar-forced tokens up to `width` slots."""
     tokens: list[int] = []
     flags: list[int] = []
     for token in model_draft[:width]:
@@ -115,20 +113,6 @@ def plan_draft_row(
         tokens.append(forced)
         flags.append(DRAFT_FLAG_GRAMMAR)
     return tokens, flags
-
-
-def pad_draft_row(tokens: list[int], flags: list[int], width: int, filler: int) -> None:
-    """Pad a planned row to ``width`` with ``DRAFT_FLAG_EMPTY`` filler slots.
-
-    Uses a real token ID (never ``-1``) so the scheduler bitmask and device
-    draft buffer agree on every slot.
-    """
-    if tokens:
-        filler = tokens[-1]
-    num_pad = width - len(tokens)
-    if num_pad > 0:
-        tokens.extend([filler] * num_pad)
-        flags.extend([DRAFT_FLAG_EMPTY] * num_pad)
 
 
 def _has_penalties(params: SamplingParams) -> bool:
@@ -230,7 +214,7 @@ class GrammarDrafter:
         return None
 
     def _cursor(self, request: Request) -> tuple[GrammarCursor, int, int | None] | None:
-        """Build a cursor at ``request``'s committed grammar state and row width,
+        """Build a cursor at `request`'s committed grammar state and row width,
         or return None when GaaD should skip the request."""
         if request.is_prefill_chunk or request.num_output_placeholders:
             return None
@@ -288,10 +272,10 @@ class GrammarDrafter:
         return True
 
     def plan(self, request: Request) -> bool:
-        """Plan and publish ``request.spec_token_ids`` when eligible.
+        """Plan and publish `request.spec_token_ids` when eligible.
 
         Returns True if the request was planned by GaaD. When False is
-        returned, ``request.spec_token_ids`` is left untouched so the caller
+        returned, `request.spec_token_ids` is left untouched so the caller
         can fall back to standard grammar trimming.
         """
         start = self._cursor(request)
@@ -302,17 +286,6 @@ class GrammarDrafter:
             tokens, flags = plan_draft_row(request.spec_token_ids, cursor, width)
         finally:
             cursor.rollback()
-
-        if len(tokens) < width:
-            if tokens:
-                filler = tokens[-1]
-            elif request.all_token_ids:
-                filler = request.all_token_ids[-1]
-            else:
-                return False
-            if not _is_valid_token_id(filler, vocab_size):
-                return False
-            pad_draft_row(tokens, flags, width, int(filler))
 
         params = request.sampling_params
         stop_token_ids = (
@@ -326,7 +299,8 @@ class GrammarDrafter:
 
         normalized_tokens = [int(t) for t in tokens]
         request.spec_token_ids = normalized_tokens
-        self._rows[request.request_id] = (normalized_tokens, flags)
+        if normalized_tokens:
+            self._rows[request.request_id] = (normalized_tokens, flags)
         return True
 
     def force_grammar_slots(
@@ -335,12 +309,12 @@ class GrammarDrafter:
         structured_output_request_ids: Sequence[str],
         scheduled_spec_decode_tokens: dict[str, list[int]],
     ) -> int:
-        """Fast mode: restrict each scheduled ``GRAMMAR`` slot's bitmask row to
+        """Fast mode: restrict each scheduled `GRAMMAR` slot's bitmask row to
         its drafted token so target verification accepts it unconditionally.
 
-        ``StructuredOutputManager.grammar_bitmask`` assigns each request a
-        block of ``num_speculative_tokens + 1`` rows; row ``base + i`` masks
-        draft slot ``i`` and row ``base + len(scheduled)`` masks the bonus
+        `StructuredOutputManager.grammar_bitmask` assigns each request a
+        block of `num_speculative_tokens + 1` rows; row `base + i` masks
+        draft slot `i` and row `base + len(scheduled)` masks the bonus
         token (left untouched). Returns the number of forced slots.
         """
         if not self.fast or not self._rows or grammar_bitmask is None:
