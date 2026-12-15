@@ -146,10 +146,12 @@ class StoreTrigger(Enum):
     """Why the connector asks the manager to store the keys."""
 
     # The chunks are complete. The eager store.
-    ON_COMPUTE = auto()
+    ON_COMPUTE = "on_compute"
     # The KV cache manager hands off a state block that is about to be reused.
     # The source is short-lived, so the store cannot be postponed.
-    ON_HANDOFF = auto()
+    ON_HANDOFF = "on_handoff"
+    # The request is preempted and its GPU blocks are about to be freed.
+    ON_PREEMPTION = "on_preemption"
 
 
 class OffloadPolicy(Enum):
@@ -225,6 +227,8 @@ class CompletedTransfer:
     trigger: StoreTrigger | None
     # False if a worker reported the job as failed.
     success: bool = True
+    # The failure was fatal: the job's memory must not be released or reused.
+    fatal: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -390,16 +394,17 @@ class OffloadingManager(ABC):
 
         The caller looks keys up first, then commits to the set it will read.
         Keys may still be HIT_PENDING; the caller loads them only once all
-        are readable.
+        are readable. A manager that must bring a present key into readable
+        memory starts that here, all or nothing: if it cannot do so for every
+        such key, it commits none of the set.
 
         Timing: this runs while the request is being considered for
         scheduling, after `on_new_request` and before its device blocks are
-        allocated. A manager that pins (the tiering manager does; the CPU
-        manager does not yet) reserves the offloaded side only: an
+        allocated. A manager that pins reserves the offloaded side only: an
         unscheduled request's pins are released at the end of the step, and
-        its plan at finish or cache reset. An empty `keys` releases the plan, so it must
-        be handled as a release, not a no-op. A repeat call re-pins recorded
-        keys that are readable now.
+        its plan at finish or cache reset. An empty `keys` releases the plan,
+        so it must be handled as a release, not a no-op. A repeat call re-pins
+        recorded keys that are readable now.
 
         Args:
             keys: Every key the load will read.
@@ -758,6 +763,8 @@ class TransferResult:
     success: bool
     transfer_size: int | None = None
     transfer_time: float | None = None
+    # The mechanism gave up on this job; its memory may still be touched.
+    fatal: bool = False
 
 
 class OffloadingWorker(ABC):
@@ -791,6 +798,10 @@ class OffloadingWorker(ABC):
     @abstractmethod
     def wait(self, job_ids: set[int]) -> None: ...
 
+    @abstractmethod
+    def make_compute_wait(self, job_ids: set[int]) -> None:
+        """Order the compute work submitted next after these transfers end."""
+
     def start_deferred_setup(self) -> None:
         """Start setup deferred by async_init.
 
@@ -810,6 +821,22 @@ class OffloadingSpec(ABC):
     """Spec for an offloading connector"""
 
     supports_canonical_layout: ClassVar[bool] = False
+    STORE_TRIGGERS_ALLOWED: ClassVar[tuple[StoreTrigger, ...]] = (
+        StoreTrigger.ON_COMPUTE,
+    )
+    extra_config_keys: ClassVar[frozenset[str]] = frozenset(
+        {
+            "access_mode",
+            "offload_prompt_only",
+            "self_describing_kv_events",
+            "store_trigger",
+        }
+    )
+
+    @classmethod
+    def get_extra_config_keys(cls, extra_config: Mapping[str, Any]) -> frozenset[str]:
+        """Return the keys accepted by this spec and its selected backend."""
+        return cls.extra_config_keys
 
     @classmethod
     def build_metric_definitions(
@@ -850,12 +877,38 @@ class OffloadingSpec(ABC):
             ),
         )
 
+        # When to initiate KV offload stores (e.g. "on_compute", "on_preemption").
+        raw_trigger = self.extra_config.get(
+            "store_trigger", StoreTrigger.ON_COMPUTE.value
+        )
+        try:
+            store_trigger = StoreTrigger(raw_trigger)
+        except ValueError:
+            store_trigger = None
+        if store_trigger is None or store_trigger not in self.STORE_TRIGGERS_ALLOWED:
+            valid = ", ".join(repr(t.value) for t in self.STORE_TRIGGERS_ALLOWED)
+            raise ValueError(
+                f"Invalid store_trigger {raw_trigger!r} for {type(self).__name__}; "
+                f"expected one of {valid}"
+            )
+        self.store_triggers: tuple[StoreTrigger, ...] = (store_trigger,)
+        if (
+            StoreTrigger.ON_PREEMPTION in self.store_triggers
+            and "offload_prompt_only" in self.extra_config
+        ):
+            raise ValueError(
+                "offload_prompt_only cannot be set when store_trigger='on_preemption'"
+            )
+
         # When True, only prompt (prefill) blocks are offloaded; decode-phase
         # blocks (KV generated after the prompt) are skipped. Useful when prior
         # turns' generated tokens are dropped before the next turn (e.g.
-        # reasoning models that strip thinking).
-        self.offload_prompt_only: bool = bool(
-            self.extra_config.get("offload_prompt_only", True)
+        # reasoning models that strip thinking). Does not apply to
+        # on_preemption, which always spills both prompt and decode KV.
+        self.offload_prompt_only: bool = (
+            False
+            if StoreTrigger.ON_PREEMPTION in self.store_triggers
+            else bool(self.extra_config.get("offload_prompt_only", True))
         )
 
         # Direction(s) in which this connector's managers may transfer data.
