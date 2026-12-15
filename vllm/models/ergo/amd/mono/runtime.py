@@ -49,8 +49,8 @@ def _kv_target(attn, kvh: int, block_size: int):
     insert the next layer's k / v itself: an attention layer whose backend
     takes a model-written cache (`kv_cache_update_bypass`, set in
     `ErgoAttention`) over a `[blocks, kvh, block_size, 2 D]` contiguous cache
-    (bf16: 1, fp8: 2); (0, ...) otherwise, and the attention updates its
-    cache."""
+    of the formats the launch writes (bf16: 1, fp8 e4m3: 2); (0, ...)
+    otherwise, and the attention updates its cache."""
     from vllm.model_executor.layers.attention.attention import get_attention_context
 
     if not attn.kv_cache_update_bypass:
@@ -66,8 +66,13 @@ def _kv_target(attn, kvh: int, block_size: int):
         or not cache.is_contiguous()
     ):
         return (0,)
-    return (1 if cache.element_size() == 2 else 2, cache, slots, layer._k_scale,
-            layer._v_scale)  # fmt: skip
+    if layer.kv_cache_dtype in ("auto", "bfloat16") and cache.dtype == torch.bfloat16:
+        mode = 1
+    elif layer.kv_cache_dtype in ("fp8", "fp8_e4m3") and cache.element_size() == 1:
+        mode = 2
+    else:  # e.g. fp8_e5m2, float16
+        return (0,)
+    return (mode, cache, slots, layer._k_scale, layer._v_scale)
 
 
 def deadline_s(vllm_config) -> float:
@@ -474,6 +479,8 @@ class ErgoMono:
         }
         for key in self.keys.values():
             build_layer(key)
+        # the KV mode of each layer a launch's front writes (`_kv_target`)
+        self.kv_modes: dict[int, int] = {}
         # each MoE layer hands a step the launch serves to it (`__call__`)
         self.first = min(self.tensors, default=None)
         self.stash = None
@@ -550,6 +557,16 @@ class ErgoMono:
                 self.keys[s].kv_block_size,
             )
             kv = kvt[0]
+            self.kv_modes[i + 1] = kv
+            if len(self.kv_modes) == len(self.front):
+                logger.info_once(
+                    "Ergo monokernel: in-launch KV insert on %d of %d layers "
+                    "(bf16 %d, fp8 %d); the attention inserts on the rest",
+                    sum(m != 0 for m in self.kv_modes.values()),
+                    len(self.kv_modes),
+                    sum(m == 1 for m in self.kv_modes.values()),
+                    sum(m == 2 for m in self.kv_modes.values()),
+                )
             ft |= dict(zip(("kv_cache", "slot_mapping", "k_scale", "v_scale"),
                            kvt[1:] if kv else (out,) * 4))  # fmt: skip
             self.stash = (i + 1, qkv, kv != 0)

@@ -197,6 +197,7 @@ def test_a_launch_hands_the_next_layers_qkv_over(monkeypatch):
     mono.serves = lambda rows: True
     mono.model = SimpleNamespace(layers=layers)
     mono.first, mono.stash, mono.kvh, mono.dtype = 1, None, 1, torch.float32
+    mono.kv_modes = {}
     mono.epoch = torch.zeros(1, dtype=torch.int32)
     mono.front = {1: ({}, True), 2: ({}, False)}  # layer 3: the last
     mono.tensors = mono.tpx_tensors = {1: {}, 2: {}, 3: {}}
@@ -332,11 +333,17 @@ SLOTS = torch.zeros(4, dtype=torch.int64)
 def kv_target(monkeypatch):
     """`_kv_target` of an attention layer whose cache and slot mapping are
     `cache` / `slots`, for a launch built for KV blocks of 64; `bypass`: its
-    backend takes a model-written cache (`kv_cache_update_bypass`)."""
+    backend takes a model-written cache (`kv_cache_update_bypass`);
+    `kv_dtype`: the layer's `kv_cache_dtype` (by default the recipe's for a
+    cache of that element type)."""
     from vllm.model_executor.layers.attention import attention
 
-    def target(cache, kvh=1, slots=SLOTS, bypass=True):
-        layer = SimpleNamespace(head_size=L.HEAD_DIM, _k_scale="k", _v_scale="v")
+    def target(cache, kvh=1, slots=SLOTS, bypass=True, kv_dtype=None):
+        if kv_dtype is None:
+            kv_dtype = "auto" if cache.dtype == torch.bfloat16 else "fp8"
+        layer = SimpleNamespace(
+            head_size=L.HEAD_DIM, _k_scale="k", _v_scale="v", kv_cache_dtype=kv_dtype
+        )
         monkeypatch.setattr(
             attention, "get_attention_context", lambda name: (None, layer, cache, slots)
         )
@@ -351,12 +358,18 @@ def _cache(blocks=4, kvh=1, block=64, d=2 * L.HEAD_DIM, dtype=torch.bfloat16):
 
 
 def test_kv_insert_follows_the_cache_dtype(kv_target):
-    """bf16 caches (the sliding-window layers) take mode 1, fp8 ones mode 2
-    with the layer's scales."""
+    """bf16 caches (the sliding-window layers) take mode 1, fp8 e4m3 ones
+    mode 2 with the layer's scales; the formats the launch does not write
+    (fp8 e5m2, float16) are left to the attention's own insert."""
     cache = _cache()
     assert kv_target(cache)[:2] == (1, cache)
-    got = kv_target(_cache(dtype=torch.uint8))
-    assert got[0] == 2 and got[3:] == ("k", "v")
+    assert kv_target(cache, kv_dtype="bfloat16")[0] == 1
+    for kv_dtype in ("fp8", "fp8_e4m3"):
+        got = kv_target(_cache(dtype=torch.uint8), kv_dtype=kv_dtype)
+        assert got[0] == 2 and got[3:] == ("k", "v")
+    assert kv_target(_cache(dtype=torch.uint8), kv_dtype="fp8_e5m2") == (0,)
+    assert kv_target(_cache(dtype=torch.float16), kv_dtype="auto") == (0,)
+    assert kv_target(_cache(dtype=torch.float16), kv_dtype="float16") == (0,)
 
 
 def test_one_kv_head_takes_any_block_size(kv_target):
