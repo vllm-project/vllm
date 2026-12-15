@@ -377,8 +377,8 @@ def test_draft_stop_params_price_one_draft_position(monkeypatch):
         ),
     )
 
-    manager.get_num_tokens({"low": 3, "high": 3}, {"low": [1, 2], "high": [3, 4]})
-    manager.reallocate_drafts(["low", "high"], torch.arange(2))
+    manager.get_num_tokens(np.array([3, 3]), np.array([2, 2]), np.arange(2))
+    manager.reallocate_drafts(torch.arange(2))
 
     # One draft (survival 0.9) is verified: 2.9 tokens in 0.6 + 1.0 ms.
     tokens_per_ms = 2.9 / 1.6
@@ -393,15 +393,15 @@ def test_budget_estimates_positions_a_stopped_drafter_skipped():
     manager = make_manager(
         np.array([[0.9, 0.0], [0.9, 0.0]], dtype=np.float32), np.ones(8)
     )
-    num_tokens, drafts = {"low": 3, "high": 3}, {"low": [1, 2], "high": [3, 4]}
-    manager.get_num_tokens(num_tokens, drafts)
+    scheduled, drafts, slots = np.array([3, 3]), np.array([2, 2]), np.arange(2)
+    manager.get_num_tokens(scheduled, drafts, slots)
     assert manager._batch_budget is not None
     assert manager._batch_budget[2] == 2
 
     manager._undrafted = UndraftedConfidence(max_num_reqs=2, num_steps=2)
     num_drafted = SimpleNamespace(np=np.array([1, 1], dtype=np.int32))
     manager._stale_num_drafted = [num_drafted]  # type: ignore[list-item]
-    manager.get_num_tokens(num_tokens, drafts)
+    manager.get_num_tokens(scheduled, drafts, slots)
     assert manager._batch_budget is not None
     assert manager._batch_budget[2] == 4
 
