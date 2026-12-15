@@ -73,7 +73,7 @@ from vllm.v1.core.sched.diffusion_scheduler import (
     diffusion_canvas_width,
 )
 from vllm.v1.core.sched.interface import PauseState
-from vllm.v1.core.sched.output import CachedRequestData, SchedulerOutput
+from vllm.v1.core.sched.output import CachedRequestData, NewRequestData, SchedulerOutput
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.core.single_type_kv_cache_manager import (
     CrossAttentionManager,
@@ -7763,6 +7763,35 @@ def test_abort_request_finished_recving():
     # verify request is deleted
     assert request.request_id not in scheduler.requests
     assert not scheduler.finished_recving_kv_req_ids
+
+
+def test_pending_output_keeps_scheduler_active_until_dispatched():
+    scheduler = create_scheduler(
+        use_kv_connector="ExampleHiddenStatesConnector",
+        kv_role="kv_producer",
+        speculative_config=SpeculativeConfig(
+            method="extract_hidden_states",
+            num_speculative_tokens=1,
+            target_model_config=ModelConfig(model="facebook/opt-125m"),
+            target_parallel_config=ParallelConfig(),
+            draft_model_config={"hf_config": {"eagle_aux_hidden_state_layer_ids": [1]}},
+        ),
+    )
+    connector = scheduler.get_kv_connector()
+    assert connector is not None
+
+    # Queue a save without a tracked request masking the pending output.
+    (request,) = create_requests(1)
+    output = SchedulerOutput.make_empty()
+    output.scheduled_new_reqs.append(
+        NewRequestData.from_request(request, ([1],), list(request.all_token_ids))
+    )
+    connector.build_connector_meta(output)
+    connector.request_finished(request, [1])
+
+    assert scheduler.has_requests()
+    scheduler.schedule()
+    assert not scheduler.has_requests()
 
 
 @pytest.mark.parametrize("reported_by", ["worker", "scheduler"])

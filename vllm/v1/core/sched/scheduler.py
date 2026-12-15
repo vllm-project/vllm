@@ -3809,17 +3809,21 @@ class Scheduler(SchedulerInterface):
         return self._idle_step is None and self.has_requests()
 
     def has_requests(self) -> bool:
-        # Override the interface default to also keep the engine alive while a
-        # connector still has pending push work (e.g. push-mode WRITE transfers
-        # in flight after all "live" requests have finished). Without this hook
-        # the engine would quiesce before the connector can drain completions.
+        # After the last request, a connector may still need a step to
+        # dispatch outputs or drain push completions.
         # TODO: replace with a more general mechanism for connectors to keep
         # the scheduler alive.
         return (
             self.has_unfinished_requests()
             or self.has_finished_requests()
             or bool(self.dropped_streaming_updates)
-            or (self.connector is not None and self.connector.has_pending_push_work())
+            or (
+                self.connector is not None
+                and (
+                    self.connector.has_pending_push_work()
+                    or self.connector.has_pending_output_work()
+                )
+            )
             or (
                 self.ec_connector is not None
                 and self.ec_connector.has_pending_push_work()
