@@ -310,7 +310,7 @@ def _down_slots(c, nu, w0):
 
 
 @traced
-def run_down(c, nu, w0, fin=None):
+def run_down(c, nu, w0, fin):
     """This CTA's slots u = sg, sg + TP, ... (sg = its slot group) on its two
     row groups; each pick's partial sum of squares -> every rank's SSQE at
     (rank, row pair). Returns `fin()`'s loads, issued last."""
@@ -332,7 +332,7 @@ def run_down(c, nu, w0, fin=None):
                 v = fx.ptr_load(c["ssq_lds"] + (jl * sp + tt))
                 for p in range_constexpr(tp):
                     c["put"](tssqe[p], (tt * TOPK + k) * BLOCKS + part, v)
-    return fin() if fin is not None else None
+    return fin()
 
 
 @traced

@@ -65,7 +65,6 @@ FLAGS_OFF = 0  # the guard's peer flags, the peer buffer's first bytes
 R0 = NRED  # the router's CTAs: 64 .. 127
 U0 = R0 + 64  # the shared up's CTAs: 128 .. 255
 LDS_BYTES = 160 * 1024  # a CTA's LDS
-STAGES = ("x", "route", "ug", "down", "experts", "all")
 
 _STREAM = fx.Stream(None)
 
@@ -75,8 +74,6 @@ class LayerBuild(msgspec.Struct, frozen=True):
     tp: int = L.TP
     kv_block_size: int = 16
     eps: float = 1e-12
-    # tests: the last stage the launch runs (`STAGES`)
-    upto: str = "all"
     # the wait this rank stalls at (0: none), once fault_after steps have run
     fault_site: int = 0
     fault_after: int = 0
@@ -275,11 +272,9 @@ def build_layer(key: LayerBuild):
     s, tp = key.tokens, key.tp
     L.need(tp in L.SUPPORTED_TPS, f"tp {tp} not in {L.SUPPORTED_TPS}")
     L.need(1 <= s <= S_MAX, f"{s} rows: the launch takes 1 .. {S_MAX}")
-    L.need(key.upto in STAGES, f"upto {key.upto!r} not in {STAGES}")
     core_k, local, si = L.core(tp), L.local(tp), L.si(tp)
     sp = L.s_pad(s)
     scr = scratch_layout(s, tp)
-    upto = STAGES.index(key.upto)
 
     @fx.struct
     class OLds:
@@ -291,8 +286,6 @@ def build_layer(key: LayerBuild):
     class XqLds:
         xq: fx.Array[fx.Int32, E.xq_lds_words(s), 16]
 
-    # INTER is re-armed at the launch's end (`E.stage_inter_rearm`)
-    L.need(key.upto in ("route", "all"), "builds run to 'route' or 'all'")
     hg = F.head_groups(s, tp)
     L.need(F.N0 + F.heads(tp) * hg < BLOCKS, "no CTA past the heads")
     tpx = key.tpx
@@ -341,7 +334,6 @@ def build_layer(key: LayerBuild):
     name += "_mxsd" if key.shared_down_mxfp8 else ""
     name += "_pko" if key.wo_packed else ""
     name += "_pkq" if key.wqkv_packed else ""
-    name += "" if key.upto == "all" else f"_{key.upto}"
 
     @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])
     def klayer(
@@ -545,72 +537,65 @@ def build_layer(key: LayerBuild):
             if bid < NRED:
                 B.stage_attn_boundary(c, bid)
                 stamp(c, 4)
-            if const_expr(upto >= STAGES.index("route")):
-                # ---- the route and routed experts start immediately without
-                # waiting for shared_up (CTAs 0..127 overlap ug with 128..255's
-                # shared_up); shared_down runs after run_down / stage_enorm so
-                # wait_hs is free, rstd hand-off is hidden, and AR2 overlaps combine.
-                B.wait_x(c)
-                stamp(c, 7)
-                R.local_route(c)
-                nu = R.load_union(c, tpx)
-                stamp(c, 8)
-                X = TX if tpx else E
-                if const_expr(upto >= STAGES.index("ug")):
-                    w0 = X.run_ug(c, nu)
-                    stamp(c, 11)
-                if const_expr(upto >= STAGES.index("down")):
-                    # the shared down's weights (EP: in flight under the last
-                    # slot; TPX: after the SSQE pushes)
-                    dops = X.run_down(
-                        c,
-                        nu,
-                        w0,
-                        (lambda: [SH.down_loads(c, bid + BLOCKS * j) for j in range(2)])
-                        if upto >= STAGES.index("experts")
-                        else None,
-                    )
-                    stamp(c, 13)
-                if const_expr(upto >= STAGES.index("experts")):
-                    # TPX: the enorm on the CTAs that finish down first, after
-                    # their shared down
-                    if const_expr(not tpx):
-                        X.stage_enorm(c)
-                        stamp(c, 14)
-                    SH.wait_hs(c)
-                    SH.stage_down_pair(c, bid, bid + BLOCKS, dops)
-                    stamp(c, 9)
-                    if const_expr(tpx):
-                        X.stage_enorm(c)
-                        stamp(c, 14)
-                    X.stage_combine(c)
-                    stamp(c, 15)
-            if const_expr(upto >= STAGES.index("all")):
-                if bid < NRED:
-                    B.stage_ffn_boundary(c, bid)
-                    stamp(c, 16)
-                    # OUTF: for the next layer's front and the INTER re-arm
-                    CP.publish(c, "outf", bid)
-                # ---- the next layer's attention front (`front` != 0)
-                if front != 0:
-                    if (bid >= F.F0) & (bid < F.N0):
-                        fops = F.loads(c, bid - F.F0)
-                        F.wait_out(c)
-                        if const_expr(F.tasks(tp) > F.GEMV_CTAS):
-                            fops2 = F.loads(c, bid - F.F0 + F.GEMV_CTAS)
-                            F.stage_gemv(c, bid - F.F0, fops)
-                            F.stage_gemv(c, bid - F.F0 + F.GEMV_CTAS, fops2)
-                        else:
-                            F.stage_gemv(c, bid - F.F0, fops)
-                        stamp(c, 20)
-                    if (bid >= F.N0) & (bid < F.N0 + F.heads(tp) * hg):
-                        h = bid - F.N0
-                        F.stage_head(c, h % F.heads(tp), h // F.heads(tp), hg)
-                        stamp(c, 21)
-                # the CTAs past the heads re-arm INTER (`E.inter_ready`)
-                ra0 = F.N0 + F.heads(tp) * hg
-                if bid >= ra0:
-                    E.stage_inter_rearm(c, bid - ra0, BLOCKS - ra0)
+            # ---- the route and routed experts start immediately without
+            # waiting for shared_up (CTAs 0..127 overlap ug with 128..255's
+            # shared_up); shared_down runs after run_down / stage_enorm so
+            # wait_hs is free, rstd hand-off is hidden, and AR2 overlaps combine.
+            B.wait_x(c)
+            stamp(c, 7)
+            R.local_route(c)
+            nu = R.load_union(c, tpx)
+            stamp(c, 8)
+            X = TX if tpx else E
+            w0 = X.run_ug(c, nu)
+            stamp(c, 11)
+            # the shared down's weights (EP: in flight under the last
+            # slot; TPX: after the SSQE pushes)
+            dops = X.run_down(
+                c,
+                nu,
+                w0,
+                lambda: [SH.down_loads(c, bid + BLOCKS * j) for j in range(2)],
+            )
+            stamp(c, 13)
+            # TPX: the enorm on the CTAs that finish down first, after
+            # their shared down
+            if const_expr(not tpx):
+                X.stage_enorm(c)
+                stamp(c, 14)
+            SH.wait_hs(c)
+            SH.stage_down_pair(c, bid, bid + BLOCKS, dops)
+            stamp(c, 9)
+            if const_expr(tpx):
+                X.stage_enorm(c)
+                stamp(c, 14)
+            X.stage_combine(c)
+            stamp(c, 15)
+            if bid < NRED:
+                B.stage_ffn_boundary(c, bid)
+                stamp(c, 16)
+                # OUTF: for the next layer's front and the INTER re-arm
+                CP.publish(c, "outf", bid)
+            # ---- the next layer's attention front (`front` != 0)
+            if front != 0:
+                if (bid >= F.F0) & (bid < F.N0):
+                    fops = F.loads(c, bid - F.F0)
+                    F.wait_out(c)
+                    if const_expr(F.tasks(tp) > F.GEMV_CTAS):
+                        fops2 = F.loads(c, bid - F.F0 + F.GEMV_CTAS)
+                        F.stage_gemv(c, bid - F.F0, fops)
+                        F.stage_gemv(c, bid - F.F0 + F.GEMV_CTAS, fops2)
+                    else:
+                        F.stage_gemv(c, bid - F.F0, fops)
+                    stamp(c, 20)
+                if (bid >= F.N0) & (bid < F.N0 + F.heads(tp) * hg):
+                    h = bid - F.N0
+                    F.stage_head(c, h % F.heads(tp), h // F.heads(tp), hg)
+                    stamp(c, 21)
+            # the CTAs past the heads re-arm INTER (`E.inter_ready`)
+            ra0 = F.N0 + F.heads(tp) * hg
+            if bid >= ra0:
+                E.stage_inter_rearm(c, bid - ra0, BLOCKS - ra0)
 
     @flyc.jit
     def launch(

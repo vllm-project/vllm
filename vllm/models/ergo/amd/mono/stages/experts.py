@@ -591,7 +591,7 @@ def _down_slots(c, nu, w0, fin):
         down_slot(c, u, ops)
         ops = nxt
         u = u + 1
-    late = fin() if fin is not None else None
+    late = fin()
     if nu > 0:
         ops = inter_ready(c, u, ops)
         down_slot(c, u, ops)
@@ -599,7 +599,7 @@ def _down_slots(c, nu, w0, fin):
 
 
 @traced
-def run_down(c, nu, w0, fin=None):
+def run_down(c, nu, w0, fin):
     """Both row groups of this CTA over every slot u = 0 .. nu - 1 (fused per
     slot so INTER is read once and next slot's w2 is in flight under 8 MFMAs;
     slot 0's w2 is `w0`, from `run_ug`); waits per slot on its INTER
