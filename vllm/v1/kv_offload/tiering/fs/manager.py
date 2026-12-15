@@ -16,6 +16,7 @@ File naming:  <base_path>_r<rank>/<hhh>/<hh>_g<group_idx>/<hash_hex>.bin
 
 import json
 import os
+import time
 from collections.abc import Iterable
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, ClassVar
@@ -153,6 +154,11 @@ class FileSystemTierManager(SecondaryTierManager):
         # count their keys; stores count the blocks actually written (set by
         # the pool worker, same ordering as _load_progress).
         self._job_block_counts: dict[JobId, int] = {}
+        # Per load job: seconds spent in batch_load_block, reported as its
+        # transfer_time. The lock wait and materialization before the read run
+        # in the same pool task; they count toward the promotion latency, not
+        # the read time. Same ordering as _load_progress.
+        self._load_read_times: dict[JobId, float] = {}
 
         self._block_size: int = self.block_size_bytes
 
@@ -244,6 +250,7 @@ class FileSystemTierManager(SecondaryTierManager):
                 # Setup state for safe job reaping.
                 self._job_block_counts[job_id] = 0
                 self._load_job_keys[job_id] = []
+                self._load_read_times[job_id] = 0.0
                 return
 
             keys = list(job_metadata.keys)
@@ -255,6 +262,7 @@ class FileSystemTierManager(SecondaryTierManager):
             offsets = [int(cid) * self._block_size for cid in job_metadata.chunk_ids]
             assert len(paths) == len(offsets)
 
+            read_start = time.monotonic()
             try:
                 batch_load_block(
                     paths,
@@ -280,6 +288,8 @@ class FileSystemTierManager(SecondaryTierManager):
                     exc,
                 )
                 raise
+            finally:
+                self._load_read_times[job_id] = time.monotonic() - read_start
 
         self._pool.enqueue_load(job_id, 1, [load_task])
 
@@ -293,6 +303,11 @@ class FileSystemTierManager(SecondaryTierManager):
         results = []
         for finished in self._pool.get_finished():
             block_count = self._job_block_counts.pop(finished.job_id, None)
+            # Loads report their read time; stores the pool's task time, which
+            # is batch_store_block alone.
+            transfer_time = self._load_read_times.pop(
+                finished.job_id, finished.transfer_time
+            )
             transfer_bytes = (
                 block_count * self._block_size if block_count is not None else None
             )
@@ -330,7 +345,7 @@ class FileSystemTierManager(SecondaryTierManager):
                         job_id=finished.job_id,
                         success=False,
                         successful_keys=tuple(successful) if successful else None,
-                        transfer_time=finished.transfer_time,
+                        transfer_time=transfer_time,
                         transfer_bytes=transfer_bytes,
                         finished_at=finished.finished_at,
                     )
@@ -340,7 +355,7 @@ class FileSystemTierManager(SecondaryTierManager):
                 JobResult(
                     job_id=finished.job_id,
                     success=finished.success,
-                    transfer_time=finished.transfer_time,
+                    transfer_time=transfer_time,
                     transfer_bytes=transfer_bytes,
                     finished_at=finished.finished_at,
                 )
