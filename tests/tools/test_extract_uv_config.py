@@ -2,17 +2,20 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import tomllib
-from pathlib import Path
 
 import pytest
 
 from tools.ci.extract_uv_config import extract_uv_config
 
-PROJECT = Path(__file__).resolve().parents[2] / "pyproject.toml"
 
-
-def test_project_uv_settings():
-    text = PROJECT.read_text()
+def test_multiple_uv_settings():
+    text = """
+[tool.uv]
+no-build-isolation-package = ["torch"]
+exclude-dependencies = [
+    "openai-harmony",
+]
+"""
     assert tomllib.loads(extract_uv_config(text)) == {
         "tool": {"uv": tomllib.loads(text)["tool"]["uv"]}
     }
