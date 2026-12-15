@@ -40,7 +40,6 @@ You can compute pairwise similarity scores to build a similarity matrix using th
 | `BertModel` | BERT-based | `BAAI/bge-base-en-v1.5`, `Snowflake/snowflake-arctic-embed-xs`, etc. | ✅︎ | |
 | `BertSpladeSparseEmbeddingModel` | SPLADE | `naver/splade-v3` | | |
 | `BgeM3EmbeddingModel` | BGE-M3 | `BAAI/bge-m3` | | |
-| `DebertaModel`, `DebertaV2Model` | DeBERTa-based | `microsoft/deberta-base`, `microsoft/deberta-v3-xsmall`, etc. | | |
 | `Gemma2Model`<sup>C</sup> | Gemma 2-based | `BAAI/bge-multilingual-gemma2`, etc. | ✅︎ | ✅︎ |
 | `Gemma3TextModel`<sup>C</sup> | Gemma 3-based | `google/embeddinggemma-300m`, etc. | ✅︎ | |
 | `GteNewModel` | mGTE-TRM remote code (see note) | `Alibaba-NLP/new-impl`-based models | ✅︎ | |
@@ -61,6 +60,7 @@ Some models are supported only via the [Transformers modeling backend](../suppor
 
 | Architecture | Models | Example HF Models | [LoRA](../../features/lora.md) | [PP](../../serving/parallelism_scaling.md) |
 | ------------ | ------ | ----------------- | ------------------------------ | ------------------------------------------ |
+| `DebertaModel`, `DebertaV2Model` | DeBERTa-based | `microsoft/deberta-base`, `microsoft/deberta-v3-xsmall`, etc. | | |
 | `GteModel` | mGTE-TRM, Arctic-Embed-2.0-M | `Alibaba-NLP/gte-multilingual-base`, `Snowflake/snowflake-arctic-embed-m-v2.0`, etc. | ✅︎ | |
 | `JinaEmbeddingsV3Model` | Jina Embeddings v3 (see note) | `jinaai/jina-embeddings-v3-hf` | | |
 

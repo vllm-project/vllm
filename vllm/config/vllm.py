@@ -3297,17 +3297,10 @@ class VllmConfig:
         from vllm.model_executor.models import ModelRegistry
         from vllm.model_executor.models.config import (
             MODELS_CONFIG_MAP,
-            TRANSFORMERS_CONFIG_MAP,
             HybridAttentionMambaModelConfig,
         )
 
         cls = MODELS_CONFIG_MAP.get(architecture, None)
-        if (
-            cls is None
-            and self.model_config.model_impl == "transformers"
-            and self.model_config.architectures
-        ):
-            cls = TRANSFORMERS_CONFIG_MAP.get(self.model_config.architectures[0])
         if cls is None:
             # `architecture` may be an HF base-model name (e.g. "Mamba2Model"
             # when `architectures` is omitted); normalize to the resolved arch
@@ -3316,6 +3309,8 @@ class VllmConfig:
                 architecture, self.model_config
             )
             cls = MODELS_CONFIG_MAP.get(architecture, None)
+        if cls is None and self.model_config.using_transformers_backend():
+            cls = MODELS_CONFIG_MAP.get(self.model_config._model_info.architecture)
         if cls is not None:
             cls.verify_and_update_config(self)
 

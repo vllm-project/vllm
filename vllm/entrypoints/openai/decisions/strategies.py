@@ -3392,8 +3392,9 @@ class GLiNER2DecideStrategy(ReadStrategy):
         words: list[str] = []
         label_words: set[int] = set()
         # Bound repeated schema text before materializing or tokenizing it.
-        remaining = self.max_chars - len(state)
-        remaining -= len(questions) * len(instructions or "")
+        remaining = (
+            self.max_chars - len(state) - len(questions) * len(instructions or "")
+        )
         for q in questions:
             remaining -= len(q.id) + len(q.instructions)
             for option in q.options:
@@ -3445,14 +3446,13 @@ class GLiNER2DecideStrategy(ReadStrategy):
     ) -> list[QuestionRead]:
         if media or chat_template_kwargs or cache_salt is not None:
             raise StructuredDecisionError(
-                "GLiNER2.5 Decide accepts text only, without chat options "
-                "or cache salts"
+                "GLiNER2.5 accepts text only, without chat options or cache salts"
             )
         ids, label_rows = self._encode_questions(state, questions, instructions)
         outputs = self.context.engine_client.encode(
             tokens_input(ids),
             PoolingParams(
-                task="token_classify", step_tag_id=self.label_id, use_activation=False
+                task=self.task, step_tag_id=self.label_id, use_activation=False
             ),
             request_id,
             lora_request=lora_request,
@@ -3517,31 +3517,29 @@ def select_read_strategy(
 ) -> type[ReadStrategy]:
     """Raise ValueError when the model cannot serve structured decisions."""
     strategy: type[ReadStrategy] | None
-    architecture = model_config.architecture
     if has_knowline_marker(model_config):
         # The checkpoint shares its architecture with the stock model.
-        if architecture not in KNOWLINE_ARCHITECTURES:
+        if model_config.architecture not in KNOWLINE_ARCHITECTURES:
             raise ValueError(
                 "knowline_config is set, but the KnowLine format serves only "
-                f"{sorted(KNOWLINE_ARCHITECTURES)}, not {architecture}"
+                f"{sorted(KNOWLINE_ARCHITECTURES)}, not {model_config.architecture}"
             )
         strategy = KnowLineStrategy
     else:
-        if (
-            architecture == "TransformersForTokenClassification"
-            and model_config.architectures
-        ):
-            architecture = model_config.architectures[0]
-        strategy = READ_STRATEGIES.get(architecture)
+        arch = model_config.architecture
+        if arch == "TransformersForTokenClassification" and model_config.architectures:
+            arch = model_config.architectures[0]
+        strategy = READ_STRATEGIES.get(arch)
     if strategy is None:
         raise ValueError(
             "The structured decisions API does not support "
-            f"{architecture}. Supported architectures: "
+            f"{model_config.architecture}. Supported architectures: "
             f"{sorted(READ_STRATEGIES)}"
         )
     if strategy.task not in supported_tasks:
         raise ValueError(
-            f"Structured decisions on {architecture} need the {strategy.task} task"
+            f"Structured decisions on {model_config.architecture} need the "
+            f"{strategy.task} task"
         )
     if strategy.task == "generate" and model_config.logprobs_mode not in LOGPROBS_MODES:
         raise ValueError(

@@ -6,15 +6,14 @@ from collections.abc import Callable
 from contextvars import ContextVar
 from functools import partial
 
-import regex as re
 import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
 
 from vllm.config.utils import getattr_iter
 from vllm.forward_context import get_forward_context, is_forward_context_available
+from vllm.model_executor.models.config import PACKED_ENCODER_TYPES
 from vllm.model_executor.models.transformers.base import Base
-from vllm.model_executor.models.utils import WeightsMapper
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 
@@ -168,26 +167,18 @@ class PackedEncoderMixin(Base):
     """Run one HF forward per packed batch with sequence-local attention."""
 
     def _patch_config(self) -> None:
-        self._packed_encoder = self.model_config._use_packed_encoder
+        self._packed_encoder = self.text_config.model_type in PACKED_ENCODER_TYPES
         if not self._packed_encoder:
             return super()._patch_config()
         if self.model_config.is_submodel_config:
             raise ValueError("Packed encoder adapters cannot be used as submodels")
-        self.config = self.text_config
         self.config.dtype = torch.get_default_dtype()
         # Construct the HF layers before installing their packed adapters.
         self.config._attn_implementation = "eager"
 
     def _create_hf_to_vllm_mapper(self) -> None:
         super()._create_hf_to_vllm_mapper()
-        if not self._packed_encoder:
-            return
-        if self.model_config.hf_config is not self.text_config:
-            # Map the outer prefix before the encoder's own encoder.* keys.
-            outer = WeightsMapper(
-                orig_to_new_regex={re.compile(r"^encoder\."): "model."}
-            )
-            self.hf_to_vllm_mapper = outer | self.hf_to_vllm_mapper
+        if not self._packed_encoder or self.config is not self.text_config:
             return
         # Exclude sibling .bin files such as a tokenizer or pretraining generator.
         pt = ["pytorch_model.bin", "pytorch_model-[0-9]*.bin", "*.pt"]

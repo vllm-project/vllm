@@ -8,6 +8,7 @@ from pydantic import Field
 from vllm import envs
 from vllm.config import utils as config_utils
 from vllm.config.diffusion import DiffusionConfig, DiffusionModelOptions
+from vllm.config.pooler import TOK_POOLING_TYPES
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import round_up
@@ -1135,33 +1136,40 @@ class HrmTextForCausalLMConfig(VerifyAndUpdateConfig):
             vllm_config.cache_config.enable_prefix_caching = False
 
 
-class PackedEncoderConfig(VerifyAndUpdateConfig):
+PACKED_ENCODER_TYPES = {"deberta", "deberta-v2"}
+
+
+class TransformersPoolingConfig(VerifyAndUpdateConfig):
     @staticmethod
     def verify_and_update_config(vllm_config: "VllmConfig") -> None:
         from vllm.config.compilation import CompilationMode, CUDAGraphMode
 
+        text_config = vllm_config.model_config.hf_text_config
+        if text_config.model_type not in PACKED_ENCODER_TYPES:
+            return
         parallel = vllm_config.parallel_config
         if parallel.tensor_parallel_size != 1 or parallel.pipeline_parallel_size != 1:
             raise NotImplementedError(
-                "Packed DeBERTa encoders require tensor_parallel_size=1 and "
+                "Packed encoders require tensor_parallel_size=1 and "
                 "pipeline_parallel_size=1."
             )
-        vllm_config.model_config._use_packed_encoder = True
         # Grouping depends on full prompt boundaries, not just the token count.
         vllm_config.compilation_config.mode = CompilationMode.NONE
         vllm_config.compilation_config.cudagraph_mode = CUDAGraphMode.NONE
         vllm_config.cache_config.enable_prefix_caching = False
         vllm_config.scheduler_config.enable_chunked_prefill = False
 
-
-class Gliner2DecideConfig(PackedEncoderConfig):
     @staticmethod
     def verify_and_update_model_config(model_config: "ModelConfig") -> None:
-        config = model_config.hf_config
-        if config.architecture != "span":
-            raise ValueError("Only the GLiNER2.5 Decide span checkpoint is supported")
-        if config.token_pooling not in ("first", "mean"):
-            raise ValueError("GLiNER2 Decide requires first or mean subtoken pooling")
+        sources = model_config._pooler_config_sources
+        pooling = getattr(model_config.hf_config, "default_tok_pooling_type", None)
+        if (
+            sources.get("tok_pooling_type") == "model_default"
+            and pooling in TOK_POOLING_TYPES
+        ):
+            assert model_config.pooler_config is not None
+            model_config.pooler_config.tok_pooling_type = pooling
+            sources["tok_pooling_type"] = "hf_config"
 
 
 class GptOssForCausalLMConfig(VerifyAndUpdateConfig):
@@ -2331,15 +2339,7 @@ class ZayaForCausalLMConfig(VerifyAndUpdateConfig):
             kernel.linear_backend = "flashinfer_cutedsl"
 
 
-# Checkpoint hooks that also apply when --model-impl transformers is forced.
-TRANSFORMERS_CONFIG_MAP: dict[str, type[VerifyAndUpdateConfig]] = {
-    "DebertaModel": PackedEncoderConfig,
-    "DebertaV2Model": PackedEncoderConfig,
-    "Gliner2ForSchemaExtraction": Gliner2DecideConfig,
-}
-
 MODELS_CONFIG_MAP: dict[str, type[VerifyAndUpdateConfig]] = {
-    **TRANSFORMERS_CONFIG_MAP,
     "AliceAIForCausalLM": AliceAIForCausalLMConfig,
     "ClefFlashForJointSchema": Qwen3_5ForConditionalGenerationConfig,
     "ColBERTJinaRobertaModel": JinaRobertaModelConfig,
@@ -2424,6 +2424,8 @@ MODELS_CONFIG_MAP: dict[str, type[VerifyAndUpdateConfig]] = {
     "Qwen4MoeForConditionalGeneration": Qwen4ExpForConditionalGenerationConfig,
     "Qwen4ExpMTP": Qwen4ExpForConditionalGenerationConfig,
     "ShieldGemma2ForImageClassification": (ShieldGemma2ForImageClassificationConfig),
+    "TransformersEmbeddingModel": TransformersPoolingConfig,
+    "TransformersForTokenClassification": TransformersPoolingConfig,
     "UnlimitedOCRForCausalLM": UnlimitedOCRForCausalLMConfig,
     "VoyageQwen3BidirectionalEmbedModel": VoyageQwen3BidirectionalEmbedModelConfig,
     "XLMRobertaModel": JinaRobertaModelConfig,
