@@ -42,16 +42,77 @@ STARTED_CONTAINERS=()
 NETWORK_CREATED=0
 RUN_DIR=$(mktemp -d)
 NETWORK_NAME="docker-net-${RUN_DIR##*/}"
+OWNER_PID="$$"
+OWNER_LABEL="vllm.multi_node.owner_pid"
 
-start_network() {
-    if docker network inspect docker-net > /dev/null 2>&1; then
-        if [ "$(docker network inspect --format '{{len .Containers}}' docker-net)" != 0 ]; then
-            echo "docker-net still has attached containers; refusing to reuse it." >&2
+owner_is_alive() {
+    local pid=$1
+    if [[ ! "$pid" =~ ^[0-9]+$ ]]; then
+        return 1
+    fi
+    if [ -d /proc ]; then
+        if [ ! -d "/proc/$pid" ]; then
             return 1
         fi
-        docker network rm docker-net
+        if [ ! -r "/proc/$pid/cmdline" ]; then
+            # Fail closed if we cannot verify the live process is unrelated.
+            return 0
+        fi
+        tr '\0' ' ' < "/proc/$pid/cmdline" | grep -q "run-multi-node-test.sh"
+        return $?
     fi
-    docker network create --subnet=192.168.10.0/24 "$NETWORK_NAME"
+    # Non-Linux fallback (e.g. local macOS unit tests).
+    kill -0 "$pid" 2>/dev/null
+}
+
+cleanup_stale_network() {
+    local net=$1
+    local container_count
+    container_count=$(docker network inspect --format '{{len .Containers}}' "$net") || return 1
+    if [[ ! "$container_count" =~ ^[0-9]+$ ]]; then
+        echo "Unexpected container count '$container_count' for network $net; refusing to remove it." >&2
+        return 1
+    fi
+
+    if [ "$container_count" != 0 ]; then
+        local owner_pid
+        owner_pid=$(docker network inspect --format "{{with .Labels}}{{index . \"$OWNER_LABEL\"}}{{end}}" "$net") || return 1
+        if [ -z "$owner_pid" ] || [ "$owner_pid" = "<no value>" ]; then
+            echo "$net still has attached containers and no owner label; refusing to remove it." >&2
+            return 1
+        fi
+        if owner_is_alive "$owner_pid"; then
+            echo "$net still has attached containers from active run pid $owner_pid; refusing to remove it." >&2
+            return 1
+        fi
+
+        local container_ids
+        container_ids=$(docker network inspect --format '{{range $id, $_ := .Containers}}{{println $id}}{{end}}' "$net") || return 1
+        local cid
+        while IFS= read -r cid; do
+            [ -n "$cid" ] || continue
+            docker rm -f "$cid" || return 1
+        done <<< "$container_ids"
+    fi
+
+    docker network rm "$net"
+}
+
+start_network() {
+    local existing_networks
+    existing_networks=$(docker network ls --format '{{.Name}}') || return 1
+    local net
+    while IFS= read -r net; do
+        case "$net" in
+            docker-net|docker-net-tmp.*)
+                cleanup_stale_network "$net" || return 1
+                ;;
+        esac
+    done <<< "$existing_networks"
+
+    docker network create --subnet=192.168.10.0/24 \
+        --label "${OWNER_LABEL}=${OWNER_PID}" \
+        "$NETWORK_NAME"
     NETWORK_CREATED=1
 }
 
@@ -132,9 +193,7 @@ cleanup() {
     local status=$?
     local cleanup_status=0
     if [ "${#STARTED_CONTAINERS[@]}" -gt 0 ]; then
-        for container_id in "${STARTED_CONTAINERS[@]}"; do
-            docker stop "$container_id" || cleanup_status=$?
-        done
+        docker rm -f "${STARTED_CONTAINERS[@]}" || cleanup_status=$?
     fi
     if [ "$NETWORK_CREATED" -eq 1 ]; then
         docker network rm "$NETWORK_NAME" || cleanup_status=$?

@@ -984,7 +984,7 @@ steps:
 
 - label: ":nvidia: (L4) [Nightly] Distributed 2-Node"
   key: 2-node-test-4-gpus
-  timeout_in_minutes: 30
+  timeout_in_minutes: 45
   working_dir: "/vllm-workspace/"
   num_devices: 2
   num_nodes: 2
