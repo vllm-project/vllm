@@ -595,6 +595,27 @@ def test_rdna_prefers_triton_attn(
     assert backend_path == expected_backend.get_path()
 
 
+def test_aiter_fa_rejected_head_size_falls_back_to_rocm_attn(
+    mock_vllm_config,
+    mock_get_cdna_version,
+    cleared_attention_selector_cache,
+    monkeypatch,
+):
+    """With AITER MHA on, a head size AITER FA rejects still gets ROCM_ATTN."""
+    import vllm.platforms.rocm as rocm
+    from vllm._aiter_ops import rocm_aiter_ops
+
+    monkeypatch.setattr(rocm, "on_gfx1201", lambda: False)
+    monkeypatch.setattr(rocm, "on_gfx1100", lambda: False)
+    monkeypatch.setattr(rocm_aiter_ops, "_AITER_ENABLED", True)
+    monkeypatch.setattr(rocm_aiter_ops, "_MHA_ENABLED", True)
+    config = AttentionSelectorConfig(**{**_AUTO_KV, "head_size": 96})
+    backend_path = rocm.RocmPlatform.get_attn_backend_cls(
+        selected_backend=None, attn_selector_config=config
+    )
+    assert backend_path == AttentionBackendEnum.ROCM_ATTN.get_path()
+
+
 @pytest.mark.parametrize("use_dcp", [False, True])
 @pytest.mark.parametrize(
     "env_vars, selected_backend, block_size, expected_backend_path, should_raise",
