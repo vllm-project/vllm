@@ -645,31 +645,22 @@ class Glm5NextProcessingInfo(Glm4vProcessingInfo):
         pixels_per_token = self._pixels_per_token(proc)
         return int(min_tokens) * pixels_per_token, int(max_tokens) * pixels_per_token
 
-    def _get_modality_mm_kwargs(self, scope: str) -> dict[str, Any]:
-        merged: dict[str, Any] = (
-            self.ctx.model_config.get_multimodal_config().merge_mm_processor_kwargs({})
-        )
-        scoped = merged.get(scope, {})
-        if not isinstance(scoped, Mapping):
-            raise ValueError(f"mm_processor_kwargs.{scope} must be a mapping")
-        flat = {
-            key: value
-            for key, value in merged.items()
-            if key
-            not in {"images_kwargs", "videos_kwargs", "audio_kwargs", "text_kwargs"}
-        }
-        return flat | dict(scoped)
-
     def _get_image_max_pixels(self) -> int:
         processor = self.get_hf_processor()
-        mm_kwargs = self._get_modality_mm_kwargs("images_kwargs")
+        mm_kwargs: dict[str, Any] = (
+            self.ctx.model_config.get_multimodal_config().mm_processor_kwargs or {}
+        )
+        mm_kwargs = mm_kwargs | mm_kwargs.get("images_kwargs", {})
         if (override := mm_kwargs.get("max_pixels")) is not None:
             return int(override)
         return self._processor_pixel_budget(processor.image_processor, mm_kwargs)[1]
 
     def _get_video_max_pixels(self) -> int:
         processor = self.get_hf_processor()
-        mm_kwargs = self._get_modality_mm_kwargs("videos_kwargs")
+        mm_kwargs: dict[str, Any] = (
+            self.ctx.model_config.get_multimodal_config().mm_processor_kwargs or {}
+        )
+        mm_kwargs = mm_kwargs | mm_kwargs.get("videos_kwargs", {})
         if (override := mm_kwargs.get("max_pixels")) is not None:
             return int(override)
         return self._processor_pixel_budget(processor.video_processor, mm_kwargs)[1]
