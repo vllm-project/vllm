@@ -9188,8 +9188,11 @@ def _make_real_dcp_offload_scheduler(cache_hit_alignment=4, hash_size=4):
         kv_connector_extra_config={"cpu_bytes_to_use": 1 << 20},
     )
     config.cache_config.prefix_match_unit = hash_size
+    # Simulate two ranks without launching workers or probing the local GPU count.
     config.parallel_config = ParallelConfig(
-        tensor_parallel_size=2, decode_context_parallel_size=2
+        tensor_parallel_size=2,
+        decode_context_parallel_size=2,
+        distributed_executor_backend="mp",
     )
     kv_config = _make_mamba_hybrid_kv_cache_config()
     kv_config.cache_hit_alignment_tokens = cache_hit_alignment
