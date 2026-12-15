@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import mmap
 import threading
 from contextlib import nullcontext
 from dataclasses import dataclass, field
@@ -69,14 +70,9 @@ def test_background_store_publishes_without_blocking_caller():
     underlying.close.assert_called_once_with()
 
 
-def _kv_cache_manager(
-    cached: dict, hashes_per_block: int = 1, num_blocks: int = 0
-) -> SimpleNamespace:
-    block_size = hashes_per_block * _BLOCK_SIZE
+def _kv_cache_manager(cached: dict, num_blocks: int = 0) -> SimpleNamespace:
     return SimpleNamespace(
-        group_block_sizes=(block_size,),
-        hash_block_size=_BLOCK_SIZE,
-        enable_partial_hash_hits=False,
+        group_block_sizes=(_BLOCK_SIZE,),
         has_cached_block=lambda block_hash, _: bool(cached.get(block_hash)),
         kv_cache_config=SimpleNamespace(num_blocks=num_blocks, kv_cache_groups=()),
     )
@@ -2027,9 +2023,9 @@ def _kv_cache_metadata(connector: InlineAuxOutputSchedulerConnector):
 
 
 def _finished_request_with_cached_blocks(num_blocks: int = 1):
-    cached = {_HASHES[1]: [Mock()], _HASHES[3]: [Mock()]}
+    cached = dict.fromkeys(_HASHES, True)
     connector = InlineAuxOutputSchedulerConnector(
-        _kv_cache_manager(cached, 2, num_blocks), 2 * num_blocks
+        _kv_cache_manager(cached, num_blocks), 2 * num_blocks
     )
     request = _SchedulerRequest(
         "request", list(_HASHES), 17, num_output_tokens=0, num_computed_tokens=16
@@ -2047,11 +2043,11 @@ def _finish_empty_request(connector: InlineAuxOutputSchedulerConnector):
 @pytest.mark.parametrize(
     "max_bytes,kv_transfer_config,expected",
     [
-        (None, None, 6),
+        (None, None, 3),
         (
             None,
             KVTransferConfig(kv_connector="ExampleConnector", kv_role="kv_both"),
-            12,
+            6,
         ),
         (400, object(), 5),
         (1, None, 1),
@@ -2062,16 +2058,13 @@ def test_retained_objects_follow_max_bytes(
     monkeypatch, max_bytes, kv_transfer_config, expected
 ):
     monkeypatch.setattr(
-        connector_module, "resolve_kv_cache_block_sizes", lambda *_: (16, 8)
-    )
-    monkeypatch.setattr(
         connector_module, "get_routed_experts_bytes_per_token", lambda _: 10
     )
     vllm_config = SimpleNamespace(
         aux_output_config=SimpleNamespace(max_bytes=max_bytes),
         kv_transfer_config=kv_transfer_config,
     )
-    kv_cache_config = SimpleNamespace(num_blocks=3)
+    kv_cache_config = SimpleNamespace(num_blocks=3, block_size=8)
     assert retained_objects(vllm_config, kv_cache_config) == (expected, 8)
 
 
@@ -2079,7 +2072,7 @@ def _offload_test_configs(
     kv_transfer_config: KVTransferConfig,
     *,
     num_gpu_blocks: int = 4,
-    bytes_per_block: int = 4096,
+    bytes_per_block: int = mmap.PAGESIZE,
     block_size: int = 16,
     world_size: int = 1,
     enable_prefix_caching: bool = True,
@@ -2096,7 +2089,7 @@ def _offload_test_configs(
     spec = AttentionSpec(
         block_size=block_size,
         num_kv_heads=1,
-        head_size=64,
+        head_size=bytes_per_block // (4 * block_size),
         dtype=torch.bfloat16,
     )
     group = KVCacheGroup(
@@ -2110,6 +2103,7 @@ def _offload_test_configs(
     total_gpu_bytes = num_gpu_blocks * bytes_per_block
     kv_cache_config = KVCacheConfig(
         num_blocks=num_gpu_blocks,
+        block_size=block_size,
         kv_cache_tensors=[
             KVCacheTensor(
                 size=total_gpu_bytes,
@@ -2127,7 +2121,6 @@ def _offload_test_configs(
             enable_prefix_caching=enable_prefix_caching,
             block_size=block_size,
             prefix_cache_retention_interval=None,
-            prefix_match_unit=None,
             cache_dtype="auto",
             kv_cache_layout="NHD",
         ),
@@ -2160,14 +2153,14 @@ def _offload_test_configs(
     "extra_config,expected_objects",
     [
         # 4 GPU blocks * 2 = 8, plus 10 CPU chunks * 1 block = 18 blocks.
-        ({"cpu_bytes_to_use": 10 * 4096}, 18),
+        ({"cpu_bytes_to_use": 10 * mmap.PAGESIZE}, 18),
         # 10 blocks fit into 5 chunks of 2 blocks each -> 8 + 10 = 18.
-        ({"cpu_bytes_to_use": 10 * 4096, "blocks_per_chunk": 2}, 18),
+        ({"cpu_bytes_to_use": 10 * mmap.PAGESIZE, "blocks_per_chunk": 2}, 18),
         # TieringOffloadingSpec counts its primary CPU tier (secondary ignored).
         (
             {
                 "spec_name": "TieringOffloadingSpec",
-                "cpu_bytes_to_use": 10 * 4096,
+                "cpu_bytes_to_use": 10 * mmap.PAGESIZE,
                 "secondary_tiers": [{"type": "fs", "root_dir": "/nonexistent"}],
             },
             18,
@@ -2195,28 +2188,28 @@ def test_retained_objects_size_for_offloading_connector_specs(
 @pytest.mark.parametrize(
     "extra_config,world_size,enable_prefix_caching,expected_objects",
     [
-        # 4 GPU * 2 = 8, plus (24 * 4096 // 2) / 4096 = 12 CPU blocks -> 20.
-        ({"cpu_bytes_to_use": 24 * 4096}, 2, True, 20),
+        # 4 GPU * 2 = 8, plus 24 CPU pages split across two ranks -> 20.
+        ({"cpu_bytes_to_use": 24 * mmap.PAGESIZE}, 2, True, 20),
         # Per-rank override wins over server-wide budget: 8 + 6 = 14.
         (
             {
-                "cpu_bytes_to_use": 24 * 4096,
-                "cpu_bytes_to_use_per_rank": 6 * 4096,
+                "cpu_bytes_to_use": 24 * mmap.PAGESIZE,
+                "cpu_bytes_to_use_per_rank": 6 * mmap.PAGESIZE,
             },
             2,
             True,
             14,
         ),
         # Explicit num_cpu_blocks override: 8 + 7 = 15.
-        ({"cpu_bytes_to_use": 24 * 4096, "num_cpu_blocks": 7}, 2, True, 15),
+        ({"cpu_bytes_to_use": 24 * mmap.PAGESIZE, "num_cpu_blocks": 7}, 2, True, 15),
         # Prefix caching disabled -> CPU offload inactive -> 8.
-        ({"cpu_bytes_to_use": 24 * 4096}, 1, False, 8),
+        ({"cpu_bytes_to_use": 24 * mmap.PAGESIZE}, 1, False, 8),
         # Disk backend must not size host RAM from disk capacity -> 8.
         (
             {
                 "kv_offload_backend": "disk",
                 "disk_path": "/nonexistent",
-                "disk_capacity_bytes": 1000 * 4096,
+                "disk_capacity_bytes": 1000 * mmap.PAGESIZE,
             },
             1,
             True,
@@ -2257,7 +2250,9 @@ def test_retained_objects_size_for_multi_connector():
                 {
                     "kv_connector": "OffloadingConnector",
                     "kv_role": "kv_both",
-                    "kv_connector_extra_config": {"cpu_bytes_to_use": 10 * 4096},
+                    "kv_connector_extra_config": {
+                        "cpu_bytes_to_use": 10 * mmap.PAGESIZE
+                    },
                 },
                 {
                     "kv_connector": "SimpleCPUOffloadConnector",
@@ -2287,11 +2282,11 @@ def test_connector_hit_needs_rows_from_emit_start(num_output_tokens, prompt_star
 
 def test_connector_forgets_loaded_blocks_once_evicted():
     cached: dict = {}
-    connector = InlineAuxOutputSchedulerConnector(_kv_cache_manager(cached, 2, 1), 2)
+    connector = InlineAuxOutputSchedulerConnector(_kv_cache_manager(cached, 1), 2)
     decode = _SchedulerRequest("decode", list(_HASHES), 17, num_output_tokens=0)
     decode.sampling_params.routed_experts_prompt_start = 16
     request = _SchedulerRequest("request", list(_HASHES), 17, num_output_tokens=0)
-    blocks = {_HASHES[1]: [Mock()], _HASHES[3]: [Mock()]}
+    blocks = dict.fromkeys(_HASHES, True)
 
     assert connector.cap_external_hit(decode, 0, 16) == 16
     connector.request_loading(decode, 16)
@@ -2360,11 +2355,11 @@ def test_connector_releases_oldest_uncached_blocks_past_capacity():
     assert _finish_empty_request(connector) == ([], [])
     assert connector.max_cache_hit(request) == 16
 
-    del cached[_HASHES[3]]
+    del cached[_HASHES[2]], cached[_HASHES[3]]
     assert _finish_empty_request(connector) == ([], _HASHES[2:])
     assert connector.max_cache_hit(request) == 8
 
-    del cached[_HASHES[1]]
+    del cached[_HASHES[0]], cached[_HASHES[1]]
     assert _finish_empty_request(connector) == ([], [])
     assert connector.max_cache_hit(request) == 8
 

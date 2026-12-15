@@ -4,29 +4,30 @@
 
 import math
 from collections import defaultdict
-from collections.abc import Sequence
 from copy import copy
 from dataclasses import replace
+from fractions import Fraction
 from functools import reduce
-from typing import TYPE_CHECKING, Any
+from itertools import chain
+from typing import TYPE_CHECKING
 
 from vllm.config import VllmConfig
 from vllm.logger import init_logger
 from vllm.utils.collection_utils import chunk_list
 from vllm.utils.math_utils import cdiv, round_up
 from vllm.utils.mem_utils import format_gib
-from vllm.utils.torch_utils import get_dtype_size
 from vllm.v1.core.kv_cache_config_builder import (
     KVCacheConfigBuilder,
     get_kv_cache_config_builder,
 )
 from vllm.v1.core.kv_cache_utils import (
     _kv_cache_device_name,
+    is_mamba_group,
+    is_mamba_prefix_caching_group,
     update_kv_cache_capacity,
 )
 from vllm.v1.core.single_type_kv_cache_manager import (
     ChunkedLocalAttentionManager,
-    CircularBufferManager,
     FullAttentionManager,
     MambaManager,
     SlidingWindowManager,
@@ -38,7 +39,6 @@ from vllm.v1.hisparse.layout import (
 )
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
-    HiddenStateCacheSpec,
     KVCacheConfig,
     KVCacheGroup,
     KVCacheLayerConfig,
@@ -47,7 +47,6 @@ from vllm.v1.kv_cache_interface import (
     KVCacheStage,
     KVCacheTensor,
     MambaSpec,
-    MLAAttentionSpec,
     compute_layout_strides,
 )
 
@@ -152,25 +151,10 @@ def can_share_block_table(layer_configs: dict[str, KVCacheLayerConfig]) -> bool:
     )
 
 
-def _bucket_layers(
-    layer_configs: dict[str, KVCacheLayerConfig],
-) -> list[dict[str, KVCacheLayerConfig]]:
-    """Greedily bucket layers that can share a block table, in layer order."""
-    buckets: list[dict[str, KVCacheLayerConfig]] = []
-    for name, layer_config in layer_configs.items():
-        for bucket in buckets:
-            if can_share_block_table({**bucket, name: layer_config}):
-                bucket[name] = layer_config
-                break
-        else:
-            buckets.append({name: layer_config})
-    return buckets
-
-
 def _pool_bytes_per_block(
     vllm_config: VllmConfig, kv_cache_groups: list[KVCacheGroup]
 ) -> int:
-    """Bytes consumed by one block in the worker's shared device KV cache pool."""
+    """Bytes consumed by one slab in the worker's shared device KV cache pool."""
     return _get_kv_cache_bytes_per_block(
         [group for group in kv_cache_groups if not group.host_resident],
         vllm_config.cache_config.get_resolved_kv_cache_layout(),
@@ -182,15 +166,15 @@ def _pool_bytes_per_block_from_builder(
     vllm_config: VllmConfig,
     kv_cache_groups: list[KVCacheGroup],
 ) -> int:
-    """Bytes consumed by one block in the worker's device KV cache pool.
+    """Bytes consumed by one slab in the worker's device KV cache pool.
 
-    Core places one block with the builder and reads the size of its single
+    Core places one slab with the builder and reads the size of its single
     device backing. A placement with several device allocations declares the
     value through `KVCacheConfigBuilder._get_pool_bytes_per_block`. HiSparse
     keeps the pure computation, since probing its placement would check the host
     pool against `max_model_len` before auto-fit shortens it.
     """
-    if not kv_cache_groups:
+    if not any(g.kv_cache_specs for g in kv_cache_groups):
         return 0
     if vllm_config.attention_config.hisparse_config is not None:
         return _pool_bytes_per_block(vllm_config, kv_cache_groups)
@@ -213,246 +197,191 @@ def _pool_bytes_per_block_from_builder(
     return backing_sizes.pop()
 
 
-def unify_kv_cache_spec_page_size(
-    layer_configs: dict[str, KVCacheLayerConfig],
-) -> dict[str, KVCacheLayerConfig]:
-    """Unify the page size of the given KVCacheSpec. If the page size of all layers
-    are the same, return the original KVCacheSpec. If not same, unify the page
-    size by increasing the block size of layers with smaller page size. Two
-    cases cannot be unified by block size alone and pad their physical page to
-    the maximum instead: Mamba layers, whose page size comes from state shapes
-    and is independent of block size; and non-MLA attention layers whose page
-    does not evenly divide the maximum (the padded page is read through a
-    strided view). MLA is excluded because sparse MLA indexes the cache in
-    whole token rows (see `flat_kv_row_view`), so its block stride can only
-    be padded by its own row-aligned `alignment`, not to an arbitrary page
-    size. Raise NotImplementedError if failed to unify the page size;
-    `get_kv_cache_groups` catches it to try the full-allocation fallback
-    (e.g. MLA next to an incompatible sliding-window draft).
-
-    Args:
-        layer_configs: The KV cache config of each attention layer in the model
-
-    Returns:
-        The updated KVCacheSpec with the same page_size_bytes.
-
-    """
-    page_sizes = {layer.spec.page_size_bytes for layer in layer_configs.values()}
-    if len(page_sizes) <= 1:
-        # All layers have the same page size, no need to unify.
-        return layer_configs
-
-    max_page_size = max(page_sizes)
-    new_layer_configs = {}
-    for layer_name, layer_config in layer_configs.items():
-        layer_spec = layer_config.spec
-        if layer_spec.page_size_bytes == max_page_size:
-            new_layer_configs[layer_name] = layer_config
-            continue
-        if isinstance(layer_spec, MambaSpec):
-            # MambaSpec's page size is determined by its state shapes and does
-            # not scale with block_size, so pad the page instead. This is the
-            # same padding mechanism the platform uses to align Mamba pages
-            # with the main model's attention page size; it is needed here
-            # when another layer (e.g. from a draft model) has a larger page
-            # than the already-aligned Mamba page.
-            new_spec: KVCacheSpec = replace(layer_spec, page_size_padded=max_page_size)
-        elif isinstance(layer_spec, AttentionSpec) and not isinstance(
-            layer_spec, MLAAttentionSpec
-        ):
-            # Re-evaluate from the unpadded page first so prior page_size_padded
-            # alignment neither blocks integer scaling nor amplifies waste.
-            unpadded_page_size = layer_spec.unpadded_page_size_bytes
-            if max_page_size % unpadded_page_size == 0:
-                ratio = max_page_size // unpadded_page_size
-                new_spec = replace(
-                    layer_spec,
-                    block_size=layer_spec.block_size * ratio,
-                    page_size_padded=None,
-                )
-            elif max_page_size % layer_spec.page_size_bytes == 0:
-                ratio = max_page_size // layer_spec.page_size_bytes
-                new_spec = replace(
-                    layer_spec,
-                    block_size=layer_spec.block_size * ratio,
-                    page_size_padded=max_page_size,
-                )
-            else:
-                new_spec = replace(layer_spec, page_size_padded=max_page_size)
-        else:
-            layer_page_size = layer_spec.page_size_bytes
-            if max_page_size % layer_page_size == 0:
-                ratio = max_page_size // layer_page_size
-                new_spec = replace(layer_spec, block_size=layer_spec.block_size * ratio)
-            else:
-                raise NotImplementedError(
-                    f"Layer {layer_name}: page size is not divisible by the "
-                    "maximum page size and cannot be padded. Padding is only "
-                    "supported for non-MLA attention layers."
-                )
-        assert new_spec.page_size_bytes == max_page_size
-        new_layer_configs[layer_name] = replace(layer_config, spec=new_spec)
-    return new_layer_configs
-
-
-def _get_kv_cache_groups_uniform_page_size(
-    layer_configs: dict[str, KVCacheLayerConfig],
-) -> list[KVCacheGroup]:
-    """Generates the KV cache groups for hybrid models with multiple
-    attention types but still with a uniform page size (physical memory per
-    block per layer) for all layers.
-
-    Detailed explanation about kv cache management of hybrid models:
-    The layers in the models are repeated with some patterns, e.g., a model
-    with 10 full attention layers and 20 sliding window attention layers can be
-    regarded as repeating the pattern (1 * full, 2 * sw) 10 times.
-    The KVCacheManager allocates different block tables for each of the 3 layers
-    in the pattern, and repeats each of them 10 times to generate the
-    block_table for the 30 layers in the model.
-    Therefore, we can group the layers in the model into 3 kv_cache_groups, each
-    of which contains 10 layers in the model.
-    The KVCacheManager allocates the block_table for each group based on its
-    kv_cache spec, and the model runner applies the block table to each layer
-    in the group.
-    For example:
-    1. A model only uses full attention. The pattern is
-    (num_hidden_layers * full), so there is only one group and the block table
-    is shared by all layers.
-    2. A model with 10 full attention layers and 20 sliding window
-    attention layers. There are 3 layers in the pattern (1 * full, 2 * sw), so
-    there are 3 kv_cache_groups, each of which represents 10 layers.
-
-    To simplify the implementation, we make the following assumptions:
-    1. Physical memory per block: Must be the same across all KV cache groups.
-    Breaking this assumption is non-trivial due to memory fragmentation concerns
-    when allocating blocks of different sizes.
-    2. Tokens per block (block_size): Currently, we directly use
-    `CacheConfig.block_size` for all layers. It can be extended to vary by KV
-    cache group, but within each KV cache group, all layers must share the same
-    block size.
-    3. Physical memory per token per layer: This property is decided by model
-    config. Currently we only support models that have the same physical memory
-    per token per layer for all layers. Can be relaxed with a simple extension,
-    but still need to keep physical memory per block the same for all groups.
-    4. Number of layers per group: Currently assumed the same for all layers.
-    Can be relaxed with a simple extension, but still need to keep physical
-    memory per block the same for all groups.
-    5. Attention type within groups: All layers in a group must share the same
-    attention type. One exception is that, when
-    `--disable-hybrid-kv-cache-manager` is true, the single group for full
-    attention layers may also include attention layers using sliding window or
-    LLaMA 4 local attention. See `unify_hybrid_kv_cache_specs` for more details.
-    6. Support for multiple attention types: The design for most components is
-    general to an arbitrary number of attention types. But
-    `find_longest_cache_hit` only supports one attention type or two
-    types of full-attention plus exactly one another type. The general
-    implementation of this function is feasible but we don't know how to
-    implement it cleanly yet.
-
-    As we assume tokens per block, physical memory per token per layer, and
-    number of layers per group are the same now, we can ensure that physical
-    memory per block is the same for all groups.
-
-    Args:
-        layer_configs: The KV cache config of each attention layer in the model
-    Returns:
-        The generated KVCacheGroups
-
-    """
-    # Group all layers that can share a block table.
-    # E.g., 2 full attention layers and 3 sliding window attention layers,
-    # -> (full.0, full.1), (sw.0, sw.1, sw.2).
-    layer_buckets = [list(bucket) for bucket in _bucket_layers(layer_configs)]
-
-    # Split each group into smaller groups, to make the number of layers in each
-    # group identical. Add padding to the last group of each type if necessary.
-    # E.g., (full.0, full.1), (sw.0, sw.1, sw.2)
-    # split to 3 groups with 2 layers each:
-    # (full.0, full.1), (sw.0, sw.2), (sw.1, padding).
-    # FIXME(Chen): At the moment of writing this code (2025-06-02), all
-    # open-source hybrid model follows a n:1 pattern between different attention
-    # types (e.g., Gemma3 5:1 between sw and full, LLaMA4 3:1 between local and
-    # full), so we can use the "1" in the n:1 pattern as the group size, which
-    # is the minimum number of layers among all attention types. Need a better
-    # strategy if we want to support more complex patterns (e.g., 20 full + 30
-    # sw, where the group size should be 10).
-    # Size groups without draft-only sliding-window buckets (e.g. a tail-only
-    # DFlash/DSpark drafter): a small one would shrink the group size and pad
-    # the target's full-attention layers, costing KV memory on every token,
-    # while padding it costs only its window. Other draft-only buckets (e.g.
-    # MQA drafters) are unbounded, so they still count.
-    def _is_windowed_draft_bucket(layers: list[str]) -> bool:
-        return all(layer_configs[n].is_draft for n in layers) and issubclass(
-            layer_configs[layers[0]].manager_cls, SlidingWindowManager
-        )
-
-    sizing_buckets = [
-        layers for layers in layer_buckets if not _is_windowed_draft_bucket(layers)
-    ] or layer_buckets
-    min_num_layers = min(len(layers) for layers in sizing_buckets)
-    group_size = min_num_layers
-    max_num_layers = max(len(layers) for layers in sizing_buckets)
-    if max_num_layers < min_num_layers * 1.5:
-        # If the number of layers is not much larger than the minimum number of
-        # layers, use the maximum number of layers as the group size to avoid
-        # too many padding layers. A typical example is gpt-oss-20b + eagle,
-        # with 12 sw + 13 full. We pad it to (13 sw, 13 full) instead of
-        # (12 sw, 24 full). 1.5 is a heuristic to avoid too many padding
-        # layers while accommodating speculative decoding drafters that add
-        # extra layers to one attention type.
-        group_size = max_num_layers
-    grouped_layers = []
-    for layers in layer_buckets:
-        num_padding_layers = group_size - len(layers) % group_size
-        if num_padding_layers != group_size:
-            logger.warning(
-                "Add %d padding layers, may waste at most %.2f%% KV cache memory",  # noqa
-                num_padding_layers,
-                num_padding_layers / len(layers) * 100,
-            )
-        num_groups = cdiv(len(layers), group_size)
-        # In PP case, say if we have
-        # - stage 0: full.0, sw.0, sw.1
-        # - stage 1: full.1, sw.2, sw.3
-        # We should have 3 groups: (full.0, full.1), (sw.0, sw.2), (sw.1, sw.3)
-        # It can't be (full.0, full.1), (sw.0, sw.1), (sw.2, sw.3) because
-        # the 3 groups in stage 0 will be (full.0), (sw.0, sw.1), (empty group)
-        # and it will be padded to (full.0, padding), (sw.0, sw.1),
-        # (padding, padding) to ensure the number of layers in each group is
-        # the same and will cause memory waste.
-        # To avoid this, we assign layers[i::num_groups] to the i-th group
-        # instead of layers[i * group_size: (i + 1) * group_size]
-        for i in range(num_groups):
-            grouped_layers.append(layers[i::num_groups])
-    return [
-        KVCacheGroup.from_layers({name: layer_configs[name] for name in names})
-        for names in grouped_layers
-    ]
-
-
 def _get_layer_block_stride(spec: KVCacheSpec) -> int:
-    """A layer-outer block stride: the page padded to its alignment."""
+    """A layer-outer block stride: the block's bytes padded to its alignment."""
     return round_up(spec.page_size_bytes, spec.get_block_stride_alignment())
+
+
+def _get_region_widths(
+    kv_cache_groups: list[KVCacheGroup], layout: KVCacheLayout
+) -> list[int]:
+    """Return the padded bytes per slab for each region. Their sum is the slab size."""
+    spans = []
+    for group in kv_cache_groups:
+        if not group.kv_cache_specs:
+            continue
+        if layout.is_block_outermost:
+            specs = group.kv_cache_specs.values()
+            alignment = math.lcm(*(spec.get_block_stride_alignment() for spec in specs))
+            runs = [(1, group.page_size_bytes, alignment)]
+        else:
+            # Layers of the same spec use the same padded width.
+            runs = [
+                (
+                    len(layer_names),
+                    _get_layer_block_stride(spec),
+                    spec.get_block_stride_alignment(),
+                )
+                for spec, layer_names in _group_layers_by_spec(group).items()
+            ]
+
+        start = 0
+        k = group.blocks_per_slab
+        for num_regions, block_bytes, alignment in runs:
+            end = start + num_regions
+            # Preserve the block's alignment up to the 16 bytes needed by TMA loads.
+            slab_alignment = k * math.lcm(alignment, math.gcd(block_bytes, 16))
+            spans.append((start, end, k * block_bytes, slab_alignment))
+            start = end
+
+    widths: list[int] = []
+    end, width, alignment = 0, 0, 1
+    for start, span_end, span_width, span_alignment in sorted(spans):
+        if start >= end:
+            widths += [round_up(width, alignment)] * (end - len(widths))
+            width, alignment = 0, 1
+        end = max(end, span_end)
+        width = max(width, span_width)
+        alignment = math.lcm(alignment, span_alignment)
+    return widths + [round_up(width, alignment)] * (end - len(widths))
+
+
+_MAX_SLAB_BLOCKS = 4
+_MAX_PACKED_SLAB_BLOCKS = 64
+
+
+def _assign_slabs(
+    config: VllmConfig,
+    groups: list[KVCacheGroup],
+    stages: list[frozenset[str]],
+    memory: list[int],
+) -> None:
+    """Choose one packing across PP, scoring actual aligned stage widths."""
+    if len(groups) < 2 or any(g.host_resident for g in groups):
+        return
+    layout = config.cache_config.get_resolved_kv_cache_layout()
+    if not layout.is_block_compact and not layout.is_block_outermost:
+        # Head-outer layouts cannot pad a physical block.
+        return
+    projections = [[g.for_layers(names) for g in groups] for names in stages]
+    units = [
+        max(stage[i].page_size_bytes for stage in projections)
+        for i in range(len(groups))
+    ]
+    largest = max(units)
+    limit = largest * _MAX_SLAB_BLOCKS
+    caps = [
+        min(limit // u, _MAX_PACKED_SLAB_BLOCKS)
+        if g.manager_cls.packs_slabs
+        else limit // u
+        for g, u in zip(groups, units)
+    ]
+    demand = [g.max_allocated_blocks_per_request(config) for g in groups]
+    override = config.cache_config.num_gpu_blocks_override
+    payloads = [
+        sum(d * g.page_size_bytes for d, g in zip(demand, stage))
+        for stage in projections
+    ]
+    best = None
+    packing = None
+    # Search the widest group first. Assign identical geometry together:
+    # the larger of two slot counts always dominates the smaller one.
+    equivalent = defaultdict(list)
+    for i, cap in enumerate(caps):
+        key = tuple(tuple(stage[i].kv_cache_specs.values()) for stage in projections)
+        equivalent[cap, key].append(i)
+    order = sorted(equivalent.values(), key=lambda ids: caps[ids[0]])
+    slots = [1] * len(groups)
+    remaining = [set(chain.from_iterable(order[d:])) for d in range(len(order))]
+
+    def search(depth: int) -> None:
+        nonlocal best, packing, limit
+        # Unassigned groups have k=1. Raising k can only increase the
+        # per-region maximum and add factors to its alignment.
+        sizes = [_get_kv_cache_bytes_per_block(stage, layout) for stage in projections]
+        width = max(sizes)
+        if width > limit:
+            return
+        if depth < len(order):
+            if best is not None and best[0] == 0:
+                # Even perfect packing of the remaining groups cannot recover
+                # padding already forced by the assigned strides.
+                target = best[2] if best[1] else Fraction(1, 50)
+                for stage, size, payload in zip(projections, sizes, payloads):
+                    lower_bound = sum(
+                        d * (g.page_size_bytes if j in remaining[depth] else size // k)
+                        for j, (g, d, k) in enumerate(zip(stage, demand, slots))
+                        if g.kv_cache_specs
+                    )
+                    if lower_bound * (1 - target) > payload:
+                        return
+            ids = order[depth]
+            i = ids[0]
+            cap = min(caps[i], limit // units[i])
+            # Try filling the current width before exploring alignment conflicts.
+            start = min(cap, max(largest, width) // units[i])
+            for k in chain(range(start, 0, -1), range(start + 1, cap + 1)):
+                if k * units[i] > limit:
+                    break
+                for j in ids:
+                    slots[j] = k
+                    for stage in projections:
+                        stage[j].blocks_per_slab = k
+                search(depth + 1)
+            for j in ids:
+                slots[j] = 1
+                for stage in projections:
+                    stage[j].blocks_per_slab = 1
+            return
+
+        required = 1 + sum(cdiv(d, k) for d, k in zip(demand, slots))
+        capacity = (
+            override
+            if override is not None
+            else min(budget // size for budget, size in zip(memory, sizes) if size)
+        )
+        if required > capacity and best is not None and best[0] == 0:
+            return
+        worst = Fraction()
+        for stage, size, payload in zip(projections, sizes, payloads):
+            if not payload:
+                continue
+            used = sum(
+                Fraction(d * size, k)
+                for g, d, k in zip(stage, demand, slots)
+                if g.kv_cache_specs
+            )
+            worst = max(worst, 1 - payload / used)
+        over = worst > Fraction(1, 50)
+        # Keep an over-capacity candidate only for auto-fit and OOM diagnostics.
+        score = (
+            max(0, Fraction(required, max(1, capacity)) - 1),
+            over,
+            worst if over else width,
+            width if over else worst,
+        )
+        if best is None or score < best:
+            best, packing = score, slots.copy()
+            if required <= capacity and not over:
+                limit = width
+
+    search(0)
+    if best is None or packing is None:
+        raise ValueError("No aligned KV cache slab fits within four group blocks")
+    if best[1]:
+        logger.warning(
+            "No fitting KV slab has at most 2%% padding. Using minimum padding %.2f%%.",
+            100 * float(best[2]),
+        )
+    for group, k in zip(groups, packing):
+        group.blocks_per_slab = k
 
 
 def _get_kv_cache_bytes_per_block(
     kv_cache_groups: list[KVCacheGroup], layout: KVCacheLayout
 ) -> int:
-    """Return the largest cache group's bytes per block."""
-    if not layout.is_block_outermost:
-        # Each layer's block stride is its own padded page.
-        return max(
-            sum(_get_layer_block_stride(spec) for spec in group.kv_cache_specs.values())
-            for group in kv_cache_groups
-        )
-    bytes_per_block = max(group.page_size_bytes for group in kv_cache_groups)
-    assert bytes_per_block > 0
-    alignments = [
-        spec.get_block_stride_alignment()
-        for group in kv_cache_groups
-        for spec in group.kv_cache_specs.values()
-    ]
-    return round_up(bytes_per_block, math.lcm(*alignments))
+    """Return the bytes of one slab, the unit every group allocates in."""
+    return sum(_get_region_widths(kv_cache_groups, layout))
 
 
 def _group_layers_by_spec(group: KVCacheGroup) -> dict[KVCacheSpec, list[str]]:
@@ -484,15 +413,22 @@ def validate_kv_cache_layout(
         for group in kv_cache_groups
         for spec in group.kv_cache_specs.values()
     }
+    if not layout.is_block_outermost:
+        counts = {len(g.kv_cache_specs) for g in kv_cache_groups if g.kv_cache_specs}
+        if len(counts) > 1:
+            raise ValueError(
+                f"KV cache layout {layout.name} wastes slab space for groups with "
+                f"unequal layer counts ({sorted(counts)}). Use a block-outermost "
+                "layout such as BLHNC."
+            )
     if len(page_sizes) == 1:
-        # A rectangular layer dim exists; every layout can express it.
         return
 
-    # Mixed page sizes pack pages side by side within a block, which needs each page
-    # to be one contiguous chunk inside its block (a block-compact layout) and, with
-    # multiple KV cache groups, the layer dim inside the block dim.
+    # Mixed page sizes need each page to be one contiguous chunk inside its block
+    # (a block-compact layout).
     if not layout.is_block_compact or (
-        len(kv_cache_groups) > 1 and layout.is_layer_compact
+        not layout.is_block_outermost
+        and sum(bool(g.kv_cache_specs) for g in kv_cache_groups) > 1
     ):
         raise ValueError(
             f"KV cache layout {layout.name} cannot express this model's "
@@ -507,8 +443,7 @@ def get_kv_cache_config_from_groups(
     kv_cache_groups: list[KVCacheGroup],
     num_blocks: int,
 ) -> KVCacheConfig:
-    """Materialize KV cache tensors for `kv_cache_groups` and exactly
-    `num_blocks` blocks."""
+    """Materialize KV cache tensors for a device pool of `num_blocks` slabs."""
     if len(kv_cache_groups) == 0:
         # Attention free models do not have KV cache.
         # Return num_blocks=1 as BlockPool always needs a null_block.
@@ -529,9 +464,8 @@ def get_kv_cache_config_from_groups(
 
     layout = vllm_config.cache_config.get_resolved_kv_cache_layout()
     validate_kv_cache_layout(layout, kv_cache_groups)
-    bytes_per_block = _get_kv_cache_bytes_per_block(kv_cache_groups, layout)
-    interleaved_block_stride = bytes_per_block if layout.is_block_outermost else None
-    size = bytes_per_block * num_blocks
+    widths = _get_region_widths(kv_cache_groups, layout)
+    size = sum(widths) * num_blocks
 
     # Groups alias from byte 0. Spec regions are laid out differently:
     #
@@ -540,22 +474,30 @@ def get_kv_cache_config_from_groups(
     # group 1: | blk 0 [  C  |    D   ] | blk 1 [  C  |    D   ] | ...
     #          |<--- bytes_per_block -->|
     #
-    # layer-outer (only supported for uniform page sizes or single-group models):
+    # layer-outer (overlaid regions have one width):
     # group 0: | A [ blk 0 | blk 1 | ... ] | B [ blk 0 | blk 1 | ... ] |
     # group 1: | C [ blk 0 | blk 1 | ... ] | D [ blk 0 | blk 1 | ... ] |
+    #
+    # A slab is `blocks_per_slab` blocks of a group side by side in a region:
+    # the whole slab when block-outer, and when layer-outer the slab's part of
+    # each layer's region.
 
     kv_cache_tensors = []
-    for group in kv_cache_groups:
-        byte_offset = 0
+    for group_id, group in enumerate(kv_cache_groups):
+        byte_offset = region = 0
         for spec, layer_names in _group_layers_by_spec(group).items():
-            block_stride = interleaved_block_stride
-            padded_page = _get_layer_block_stride(spec)
-            if block_stride is None and padded_page != spec.page_size_bytes:
-                assert layout.is_block_compact, f"{layout.name} cannot pad pages"
-                block_stride = padded_page
+            block_stride: int | None = widths[region] // group.blocks_per_slab
+            if not layout.is_block_outermost:
+                region += len(layer_names)
+                if not layout.is_block_compact:
+                    # Head groups sit between a layer and its blocks.
+                    assert block_stride == spec.page_size_bytes, (
+                        f"{layout.name} cannot pad blocks"
+                    )
+                    block_stride = None
             layer_stride, block_stride, _, _, _ = compute_layout_strides(
                 spec,
-                num_blocks,
+                num_blocks * group.blocks_per_slab,
                 len(layer_names),
                 layout,
                 fixed_strides=(None, block_stride, None, None, None),
@@ -567,6 +509,8 @@ def get_kv_cache_config_from_groups(
                     layer_stride=layer_stride,
                     block_stride=block_stride,
                     offset=byte_offset,
+                    group_id=group_id,
+                    blocks_per_slab=group.blocks_per_slab,
                 )
             )
             # Block-outer layers share each block; layer-outer ones own regions.
@@ -653,45 +597,6 @@ def _promote_local_kv_cache_specs(
     return promoted_specs
 
 
-def _try_get_full_allocation_fallback_groups(
-    layer_configs: dict[str, KVCacheLayerConfig],
-) -> list[KVCacheGroup] | None:
-    """Try a supported full-allocation fallback for local-attention layers.
-
-    Full attention is never worse here: without a common page size, a separate
-    sliding-window group still pays for every layer's page on each block ID, so
-    freeing out-of-window blocks saves no memory.
-    """
-    if any(isinstance(lc.spec, HiddenStateCacheSpec) for lc in layer_configs.values()):
-        return None
-    if any(
-        issubclass(lc.manager_cls, ChunkedLocalAttentionManager)
-        for lc in layer_configs.values()
-    ):
-        return None
-
-    has_mla = any(
-        isinstance(lc.spec, MLAAttentionSpec) for lc in layer_configs.values()
-    )
-    has_swa = any(
-        issubclass(lc.manager_cls, SlidingWindowManager)
-        for lc in layer_configs.values()
-    )
-    if not (has_mla and has_swa):
-        return None
-
-    try:
-        promoted_specs = _promote_local_kv_cache_specs(layer_configs)
-    except ValueError:
-        return None
-    logger.warning(
-        "KV cache page sizes cannot be unified; treating sliding-window "
-        "layers as full attention for cache allocation. Sliding-window "
-        "attention compute is unchanged."
-    )
-    return [KVCacheGroup.from_layers(promoted_specs)]
-
-
 def unify_hybrid_kv_cache_specs(layer_configs: dict[str, KVCacheLayerConfig]):
     """This function tries to convert the KV cache specs to one type if the model
     is a hybrid model with multiple type of KV cache. It will convert all
@@ -719,208 +624,6 @@ def unify_hybrid_kv_cache_specs(layer_configs: dict[str, KVCacheLayerConfig]):
         layer_configs.update(promoted_specs)
 
 
-def _approximate_gcd(values: Sequence[int], *, lower_bound: int | None = None) -> int:
-    """Pick a chunk size that minimizes total upward padding.
-
-    Each x is rounded up to a multiple of d:
-
-      x -> ceil(x / d) * d
-
-    Total padding is:
-
-      pad(d) = sum_i (ceil(x_i / d) * d - x_i)
-
-    We brute-force d in [lower_bound, max(values)] (fine for small lists / small
-    maxima) and return the d with minimum padding. Ties prefer larger d.
-    """
-    if not values:
-        raise ValueError("values must be non-empty")
-    if any(x <= 0 for x in values):
-        raise ValueError(f"values must be positive, got: {list(values)!r}")
-
-    min_d = max(1, lower_bound if lower_bound is not None else 1)
-    max_d = max(values)
-    if min_d > max_d:
-        return min_d
-
-    best_d = min_d
-    best_pad: int | None = None
-    for d in range(min_d, max_d + 1):
-        pad = sum((d - (x % d)) % d for x in values)
-        if best_pad is None or pad < best_pad or (pad == best_pad and d > best_d):
-            best_pad = pad
-            best_d = d
-
-    return best_d
-
-
-def _get_packed_kv_cache_groups(
-    vllm_config: VllmConfig,
-    layer_configs: dict[str, KVCacheLayerConfig],
-) -> list[KVCacheGroup] | None:
-    """Group mixed-page-size layers for contiguous block-outermost packing.
-
-    Greedily buckets layers that can share a block table. Buckets with equal layer
-    counts per page size are treated as a repeating layer pattern (one layer
-    per page size) and split into groups covering the same number of pattern
-    repeats (picked by `_approximate_gcd` to minimize padding), so all
-    groups pack into the same per-block layout. Mamba buckets are additionally
-    split to fit the block the attention buckets already need.
-    Returns None when the layout is not block-outermost or all layers already
-    share one page size.
-    """
-    layout = vllm_config.cache_config.get_resolved_kv_cache_layout()
-    page_sizes = {lc.spec.page_size_bytes for lc in layer_configs.values()}
-    if not layout.is_block_outermost or len(page_sizes) <= 1:
-        return None
-
-    bucketed = []
-    for bucket in _bucket_layers(layer_configs):
-        bucket_group = KVCacheGroup.from_layers(bucket)
-        page_size_layers: dict[int, list[str]] = defaultdict(list)
-        for layer_name, layer_config in bucket.items():
-            page_size_layers[layer_config.spec.page_size_bytes].append(layer_name)
-        # Only 1:1 patterns (one layer of each page size per repeat) are
-        # supported; counts sharing a gcd > 1 (e.g. 2:1) could in principle
-        # repeat too, but such buckets are emitted whole instead.
-        balanced = len(set(map(len, page_size_layers.values()))) == 1
-        bucketed.append((bucket_group, page_size_layers, balanced))
-
-    def repeats_in(page_size_layers: dict[int, list[str]]) -> int:
-        """Repeats of the layer pattern, for a balanced bucket."""
-        return len(next(iter(page_size_layers.values())))
-
-    # Balanced buckets that mix page sizes must stay whole, so the largest one
-    # sets a floor on the repeats per group; larger single-size buckets are
-    # split down toward it. No such bucket means nothing needs packing.
-    min_repeats_per_group = max(
-        (
-            repeats_in(page_size_layers)
-            for _, page_size_layers, balanced in bucketed
-            if balanced and len(page_size_layers) > 1
-        ),
-        default=0,
-    )
-    repeats_per_group = (
-        _approximate_gcd(
-            [
-                repeats_in(page_size_layers)
-                for _, page_size_layers, balanced in bucketed
-                if balanced
-            ],
-            lower_bound=min_repeats_per_group,
-        )
-        if min_repeats_per_group
-        else None
-    )
-
-    def num_groups_for(page_size_layers: dict[int, list[str]], balanced: bool) -> int:
-        if balanced and repeats_per_group is not None:
-            return cdiv(repeats_in(page_size_layers), repeats_per_group)
-        return 1
-
-    def widest_group_bytes(page_size_layers: dict[int, list[str]], n: int) -> int:
-        """Page bytes of the largest of the n groups a bucket splits into."""
-        return sum(
-            cdiv(len(names), n) * page for page, names in page_size_layers.items()
-        )
-
-    # Bytes a block must hold however the state buckets end up split: mamba,
-    # circular-buffer and unsplit sliding-window buckets can go down to one
-    # state per group, every other bucket's split is fixed by the repeat pattern.
-    def is_state_bucket(spec: KVCacheGroup) -> bool:
-        if issubclass(spec.manager_cls, (MambaManager, CircularBufferManager)):
-            return True
-        return repeats_per_group is None and issubclass(
-            spec.manager_cls, SlidingWindowManager
-        )
-
-    anchor_bytes = max(
-        (
-            widest_group_bytes(
-                page_size_layers,
-                len(spec.kv_cache_specs)
-                if is_state_bucket(spec)
-                else num_groups_for(page_size_layers, balanced),
-            )
-            for spec, page_size_layers, balanced in bucketed
-        ),
-        default=0,
-    )
-
-    groups = []
-    for spec, page_size_layers, balanced in bucketed:
-        num_groups = num_groups_for(page_size_layers, balanced)
-        # Cap a state group at the states a block already fits rather than let
-        # it widen the block.
-        if anchor_bytes and is_state_bucket(spec):
-            state_page = next(iter(spec.kv_cache_specs.values())).page_size_bytes
-            states_per_block = max(anchor_bytes // state_page, 1)
-            num_groups = max(
-                num_groups, cdiv(len(spec.kv_cache_specs), states_per_block)
-            )
-        if num_groups == 1:
-            groups.append(spec)
-            continue
-
-        pattern_repeats = list(zip(*page_size_layers.values()))
-        for i in range(num_groups):
-            group_layer_names = [
-                name for repeat in pattern_repeats[i::num_groups] for name in repeat
-            ]
-            groups.append(
-                KVCacheGroup.from_layers(
-                    {name: layer_configs[name] for name in group_layer_names}
-                )
-            )
-
-    return groups
-
-
-def _largest_divisor_at_most(value: int, limit: int) -> int:
-    for candidate in range(min(value, limit), 0, -1):
-        if value % candidate == 0:
-            return candidate
-    return 1
-
-
-def _ensure_min_page_size(
-    groups: list[KVCacheGroup],
-    common_page: int,
-    hidden_specs: dict[str, HiddenStateCacheSpec],
-) -> tuple[list[KVCacheGroup], int]:
-    """Scale up group block sizes so the common page is at least as large as
-    the biggest hidden-state per-token cost.
-
-    This protects the hidden state extraction feature, where we store hidden states in
-    the KV cache, and return them to clients using a custom hidden state connector.
-
-    Returns the (possibly scaled) groups and updated common page size.
-    """
-    max_per_token = max(
-        spec.num_kv_heads * spec.head_size * get_dtype_size(spec.dtype)
-        for spec in hidden_specs.values()
-    )
-    if max_per_token <= common_page:
-        return groups, common_page
-
-    scale = cdiv(max_per_token, common_page)
-    common_page *= scale
-    scaled: list[KVCacheGroup] = []
-    for g in groups:
-        specs: dict[str, KVCacheSpec] = {}
-        for name, s in g.kv_cache_specs.items():
-            kw: dict[str, Any] = {"block_size": s.block_size * scale}
-            if (
-                isinstance(s, (AttentionSpec, MambaSpec))
-                and s.page_size_padded is not None
-            ):
-                kw["page_size_padded"] = s.page_size_padded * scale
-            specs[name] = replace(s, **kw)
-        scaled.append(replace(g, kv_cache_specs=specs, block_size=g.block_size * scale))
-    return scaled, common_page
-
-
 def get_kv_cache_groups(
     vllm_config: VllmConfig,
     layer_configs: dict[str, KVCacheLayerConfig],
@@ -942,75 +645,12 @@ def get_kv_cache_groups(
         # Attention-free models have no KV cache groups.
         return []
 
-    if hisparse_groups := get_hisparse_kv_cache_groups(vllm_config, layer_configs):
-        return hisparse_groups
-
-    if can_share_block_table(layer_configs):
-        # All layers need the same number of token slots (e.g., all layers are
-        # full attention, or all layers are sliding window attention with the
-        # same window size). Put all layers into one group.
-        return [KVCacheGroup.from_layers(layer_configs)]
-    # Hidden-state layers use their own block table and must not be absorbed
-    # into a compatible attention bucket.
-    hidden_specs = {
-        k: v.spec
-        for k, v in layer_configs.items()
-        if isinstance(v.spec, HiddenStateCacheSpec)
-    }
-    filtered_spec = {
-        k: v
-        for k, v in layer_configs.items()
-        if not isinstance(v.spec, HiddenStateCacheSpec)
-    }
-
-    if packed_groups := _get_packed_kv_cache_groups(vllm_config, filtered_spec):
-        # Block-outermost blocks are strided by the widest group, so hidden
-        # groups need no page alignment.
-        packed_groups += [
-            KVCacheGroup.from_layers({name: layer_configs[name]})
-            for name in hidden_specs
-        ]
-        return packed_groups
-
-    # Prefer preserving each layer's cache semantics. If physical pages cannot
-    # be unified, try a supported allocation-only fallback before failing.
-    try:
-        filtered_spec = unify_kv_cache_spec_page_size(filtered_spec)
-    except NotImplementedError:
-        fallback_groups = _try_get_full_allocation_fallback_groups(layer_configs)
-        if fallback_groups is None:
-            raise
-        return fallback_groups
-    groups = _get_kv_cache_groups_uniform_page_size(filtered_spec)
-
-    # Add hidden-state layers back with page aligned to the common page.
-    if hidden_specs:
-        page_sizes = {
-            spec.page_size_bytes for g in groups for spec in g.kv_cache_specs.values()
-        }
-        assert len(page_sizes) == 1
-        common_page = page_sizes.pop()
-        # TP may shrink the common page below hidden-state per-token cost.
-        groups, common_page = _ensure_min_page_size(groups, common_page, hidden_specs)
-        group_block_size = math.gcd(*(g.block_size for g in groups))
-        for name, spec in hidden_specs.items():
-            per_token = spec.num_kv_heads * spec.head_size * get_dtype_size(spec.dtype)
-            max_block_size = max(common_page // per_token, 1)
-            new_bs = _largest_divisor_at_most(group_block_size, max_block_size)
-            wasted_bytes = common_page - new_bs * per_token
-            logger.info(
-                "Using block size %d for hidden-state cache layer %s; "
-                "page alignment wastes %d bytes (%.2f%%) per block",
-                new_bs,
-                name,
-                wasted_bytes,
-                wasted_bytes / common_page * 100,
-            )
-            aligned = replace(spec, block_size=new_bs, page_size_padded=common_page)
-            hidden = replace(layer_configs[name], spec=aligned)
-            groups.append(KVCacheGroup.from_layers({name: hidden}))
-
-    return groups
+    if groups := get_hisparse_kv_cache_groups(vllm_config, layer_configs):
+        return groups
+    buckets: dict[tuple, dict[str, KVCacheLayerConfig]] = defaultdict(dict)
+    for name, layer in layer_configs.items():
+        buckets[layer.group_key][name] = layer
+    return [KVCacheGroup.from_layers(bucket) for bucket in buckets.values()]
 
 
 def get_kv_cache_groups_from_builder(
@@ -1070,25 +710,21 @@ def _max_memory_usage_bytes_from_groups(
 ) -> int:
     """Calculate maximum memory usage in bytes from KV cache groups.
 
-    This correctly accounts for padding in hybrid models. For example, if a
-    model has 8 full attention layers and 9 sliding window layers, they will
-    be padded to 9 full + 9 sliding window for uniform group sizes.
-
-    Each group independently claims blocks from the shared pool, so a request consumes
-    the sum of the per-group block counts, i.e. `bytes_per_block * total_blocks`.
+    Round each group's block demand up to whole slabs before summing its bytes.
     """
     kv_cache_groups = [group for group in kv_cache_groups if not group.host_resident]
-    if not kv_cache_groups:
+    if not any(g.kv_cache_specs for g in kv_cache_groups):
         return 0
 
-    bytes_per_block = _pool_bytes_per_block_from_builder(
+    bytes_per_slab = _pool_bytes_per_block_from_builder(
         builder, vllm_config, kv_cache_groups
     )
-    total_blocks = sum(
-        group.max_allocated_blocks_per_request(vllm_config) for group in kv_cache_groups
+    total_slabs = sum(
+        cdiv(group.max_allocated_blocks_per_request(vllm_config), group.blocks_per_slab)
+        for group in kv_cache_groups
     )
 
-    return bytes_per_block * total_blocks
+    return bytes_per_slab * total_slabs
 
 
 def _estimate_max_model_len_from_groups(
@@ -1341,6 +977,10 @@ def plan_kv_cache(
     parallel_config = vllm_config.parallel_config
     workers_per_stage = len(layer_configs) // parallel_config.pipeline_parallel_size
     stage_layers = [frozenset(layers) for layers in layer_configs[::workers_per_stage]]
+    stage_memory = [
+        min(chunk) for chunk in chunk_list(available_memory, workers_per_stage)
+    ]
+    _assign_slabs(vllm_config, global_kv_cache_groups, stage_layers, stage_memory)
     groups_per_stage = [
         [group.for_layers(layers) for group in global_kv_cache_groups]
         for layers in stage_layers
@@ -1349,10 +989,6 @@ def plan_kv_cache(
         _pool_bytes_per_block_from_builder(builder, vllm_config, groups)
         for groups in groups_per_stage
     ]
-    stage_memory = [
-        min(chunk) for chunk in chunk_list(available_memory, workers_per_stage)
-    ]
-
     # If `num_gpu_blocks_override` is set, the cache size that will actually
     # be allocated is decoupled from the profiled `available_memory`. Reflect
     # that in `stage_memory` here so auto-fit, the admission check, and the
@@ -1362,7 +998,7 @@ def plan_kv_cache(
         for block_bytes, memory in zip(bytes_per_block, stage_memory):
             logger.info(
                 "Overriding num_gpu_blocks=%d with num_gpu_blocks_override=%d",
-                memory // block_bytes,
+                memory // block_bytes if block_bytes else 0,
                 override,
             )
         stage_memory = [override * block_bytes for block_bytes in bytes_per_block]
@@ -1373,14 +1009,21 @@ def plan_kv_cache(
     check_memory = [
         memory - block_bytes
         for block_bytes, memory in zip(bytes_per_block, stage_memory)
+        if block_bytes
     ]
 
-    _fit_and_check_kv_cache_memory(builder, vllm_config, groups_per_stage, check_memory)
+    _fit_and_check_kv_cache_memory(
+        builder,
+        vllm_config,
+        [g for g, w in zip(groups_per_stage, bytes_per_block) if w],
+        check_memory,
+    )
 
     num_blocks = (
         min(
             memory // block_bytes
             for block_bytes, memory in zip(bytes_per_block, stage_memory)
+            if block_bytes
         )
         if global_kv_cache_groups
         else 1
@@ -1420,7 +1063,18 @@ def plan_kv_cache(
         stage.has_mamba_layers or stage.has_mixed_precision_kv_cache
         for stage in stage_configs
     )
+    span = next(
+        (
+            g.block_size
+            * (parallel_config.decode_context_parallel_size if g.dcp_sharded else 1)
+            for g in global_groups
+            if g.prefix_cacheable
+            and (not is_mamba_group(g) or is_mamba_prefix_caching_group(g))
+        ),
+        cache_config.block_size,
+    )
     for config in (scheduler_config, *stage_configs):
+        config.block_size = span
         config.prefix_cache_retention_interval = (
             cache_config.prefix_cache_retention_interval
         )
@@ -1436,34 +1090,116 @@ def plan_kv_cache(
     return scheduler_config, worker_configs
 
 
-def resolve_mamba_block_size(
-    vllm_config: VllmConfig,
-    layer_configs: list[dict[str, KVCacheLayerConfig]],
-) -> int | None:
-    """Mamba block size for every worker's prefix-caching Mamba specs, or None if
-    the workers already agree.
-
-    Each worker sizes its Mamba blocks from the attention layers it holds, which
-    a pipeline stage may lack, but the scheduler aligns every Mamba group to one
-    size. The result is the largest size that every attention block size of the
-    model is a multiple of.
-    """
-    if not vllm_config.cache_config.enable_prefix_caching:
-        return None
-    configs = [lc for worker in layer_configs for lc in worker.values()]
-    mamba_sizes = {
-        lc.spec.block_size for lc in configs if isinstance(lc.spec, MambaSpec)
+def _normalize_prefix_grid(
+    config: VllmConfig,
+    workers: list[dict[str, KVCacheLayerConfig]],
+    layers: dict[str, KVCacheLayerConfig],
+) -> None:
+    """Resolve logical prefix tokens once, intersecting every rank's constraints."""
+    cache = config.cache_config
+    dcp = config.parallel_config.decode_context_parallel_size
+    participants = {
+        name: lc
+        for name, lc in layers.items()
+        if lc.manager_cls.prefix_cacheable(lc.manager_config)
+        and (
+            not isinstance(lc.manager_config.params, MambaManager.Params)
+            or lc.manager_config.params.enable_prefix_caching
+        )
     }
-    if len(mamba_sizes) <= 1:
-        return None
-    return math.gcd(
-        *(
-            lc.spec.block_size
-            for lc in configs
-            if not isinstance(lc.spec, MambaSpec)
-            and lc.manager_cls.prefix_cacheable(lc.manager_config)
+    if not participants:
+        return
+    sharded = any(lc.spec.dcp_sharded for lc in participants.values())
+    requested = cache.block_size * (dcp if sharded else 1)
+    hybrid = len({lc.group_key for lc in participants.values()}) > 1
+    explicit = cache.user_specified_block_size
+    minimum = (
+        max(64, requested)
+        if hybrid
+        else next(
+            lc.spec.block_size * (dcp if lc.spec.dcp_sharded else 1)
+            for lc in participants.values()
         )
     )
+    if explicit:
+        minimum = requested
+    # Feasible spans are the union of exact native sizes and multiples.
+    bases = set() if explicit else {1}
+    exact = {requested} if explicit else set()
+
+    def constrain(divisors: set[int], native: set[int]) -> None:
+        nonlocal bases, exact
+        exact = {
+            n for n in exact if n in native or any(n % d == 0 for d in divisors)
+        } | {n for n in native if any(n % b == 0 for b in bases)}
+        combined = {math.lcm(b, d) for b in bases for d in divisors}
+        bases = {
+            b for b in combined if not any(b != c and b % c == 0 for c in combined)
+        }
+
+    constraints = defaultdict(set)
+    for worker in workers:
+        for name, lc in worker.items():
+            if lc.kernel_block_sizes:
+                constraints[name].add(lc.kernel_block_sizes)
+    for name, lc in participants.items():
+        spec = lc.spec
+        scale = dcp if spec.dcp_sharded else 1
+        alignment = max(1, spec.tokens_per_state.numerator)
+        params = lc.manager_config.params
+        if isinstance(params, MambaManager.Params):
+            alignment = math.lcm(
+                params.prefill_chunk_alignment, params.prefill_checkpoint_alignment or 1
+            )
+        constrain({scale * alignment}, set())
+        page_owned = isinstance(spec, AttentionSpec) and (
+            spec.kv_quant_mode.is_per_token_head
+            or spec.kv_quant_mode.is_nvfp4
+            or spec.kv_quant_mode.is_turboquant
+            or spec.kv_quant_mode.is_ultraquant
+            or spec.kv_quant_mode.is_octave
+        )
+        for choices in constraints[name]:
+            divisors = set()
+            native = set()
+            for k in choices:
+                if isinstance(k, int):
+                    (native if page_owned else divisors).add(k * scale)
+                else:
+                    divisors.add(k.base * scale)
+            constrain(divisors, native)
+    candidates = {round_up(minimum, b) for b in bases} | {
+        n for n in exact if n >= minimum
+    }
+    if not candidates:
+        raise ValueError(
+            f"No common prefix block size for {list(participants)} "
+            f"with requested span {requested} and alignments {bases}"
+        )
+    span = min(candidates)
+    for name, lc in participants.items():
+        spec = lc.spec
+        local = span // dcp if spec.dcp_sharded else span
+        if isinstance(spec, MambaSpec):
+            cache.mamba_block_size = span
+        if spec.block_size != local:
+            spec = replace(spec, block_size=local, page_size_padded=None)
+        existing = spec.get_block_stride_alignment()
+        alignment = existing
+        for choices in constraints[name]:
+            kernel = max(
+                k if isinstance(k, int) else local
+                for k in choices
+                if local % (k if isinstance(k, int) else k.base) == 0
+            )
+            if kernel < local:
+                alignment = math.lcm(
+                    alignment, spec.copy_with_new_block_size(kernel).page_size_bytes
+                )
+        if alignment != existing:
+            spec = replace(spec, block_stride_alignment=alignment)
+        layers[name] = replace(lc, spec=spec)
+    cache.block_size = span // dcp if sharded else span
 
 
 def get_global_kv_cache_groups(
@@ -1486,6 +1222,8 @@ def get_global_kv_cache_groups(
                     "The KV cache configs for the same layer are different "
                     "across workers. This is not supported yet."
                 )
+
+    _normalize_prefix_grid(vllm_config, layer_configs, merged_layer_configs)
 
     # When speculating with more than 1 speculative module (e.g. multi-layered MTP)
     # tag every sliding window with how many extra tokens to retain in the window.
@@ -1575,7 +1313,7 @@ def finalize_extensible_kv_cache(
     num_blocks = min(block_counts, default=kv_cache_config.num_blocks)
     num_blocks = min(num_blocks, kv_cache_config.num_blocks)
     builder = get_kv_cache_config_builder(vllm_config)
-    stages = kv_cache_config.pipeline_stages
+    stages = [s for s in kv_cache_config.pipeline_stages if s.bytes_per_block]
     groups_per_stage = [kv_cache_config.stage_groups(stage.layers) for stage in stages]
     # The null block is held back by the BlockPool, as in the capacity check of
     # `plan_kv_cache`.

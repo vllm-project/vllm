@@ -14,26 +14,15 @@ Set `enable_prefix_caching=True` in vLLM engine to enable APC. Here is an exampl
 
 ## Hybrid Mamba models
 
-With prefix caching enabled, Mamba state is stored only on the Mamba block grid, so a prefix-cache hit can resume only at a block boundary. `--enable-mamba-shared-prefix-checkpoint` also stores a checkpoint at the shared-prefix junction, the point where an earlier request with the same prefix stopped. Requests whose shared prefix ends inside a block can then reuse it.
-
-This helps when many requests share a long system prompt and then diverge. It is off by default, and takes effect only when all of the following hold:
-
-- prefix caching enabled
-- `--prefix-match-unit` smaller than the Mamba block size
-
-```bash
-vllm serve <hybrid-model> \
-    --prefix-match-unit 64 \
-    --enable-mamba-shared-prefix-checkpoint
-```
-
-`--prefix-match-unit` is required. It sets the granularity at which prefix-cache keys are computed. When unset it defaults to the greatest common divisor of the prefix-cacheable KV cache group block sizes. For hybrid Mamba models that is the block size itself, so no sub-block boundary exists and the flag has no effect.
-
-Choose a value that divides the block size of every prefix-cacheable KV cache group, matches the block size of any group that requires block-aligned lookups (such as sliding-window attention), and is a multiple of the per-state compression ratio for models that use one, such as sparse MLA. vLLM validates these at startup and fails if an explicit value would disable partial cache hits. Read the served block size from the startup log. 64 is a reasonable starting point.
+The unified slab allocator stores each KV cache group in pages of its native size.
+The cache planner chooses a common token span for prefix caching.
+A request can resume at a block boundary when the attention blocks and the corresponding Mamba state are available.
+If two prompts diverge inside a block, vLLM recomputes the shared tokens after the last reusable boundary.
 
 ### Decode checkpoint alignment
 
-Under sparse retention, a finished request retains its latest decode checkpoint on the common block grid of all KV cache groups. With DCP, attention blocks are larger than Mamba blocks, so a follow-up turn resumes from that boundary and reprocesses at most one common block of old tokens.
+Under sparse retention, a finished request retains its latest completed decode checkpoint on the common block grid.
+With decode context parallelism (DCP), the planner accounts for the attention tokens across ranks and the replicated Mamba state.
 
 ### Superseded Mamba state eviction
 
@@ -115,9 +104,7 @@ vllm serve nvidia/Qwen3.5-122B-A10B-NVFP4 \
 
 `--enable-mamba-cache-stochastic-rounding`, a `--replayssm-buffer-len` above 32, and more than 7 speculative tokens are not supported. With speculative decoding, each step verifies the whole draft window from the checkpoint and the cached rows instead of storing a state per draft token, and the rings hold `B + 1 + T` rows for `T` draft tokens. ReplaySSM pays off at serving batch sizes. On one GB300, Qwen3.5-122B-A10B-NVFP4 decodes 1.1–1.3x faster at 64–512 concurrent requests, and Qwen3.8-Flash-Next-NVFP4 1.1–1.2x faster at 256–512; with a single request both are 3–7% slower.
 
-The replay rings keep the cached inputs in the SSM state dtype, so the rebuilt state has the precision of `--mamba-ssm-cache-dtype`. With the default 16-token buffer they add 16–19% to each request's SSM state. Where the existing padding of the Mamba page cannot hold them, the attention block grows and the KV cache holds fewer tokens: up to 13% with an FP32 state and up to 7% with a 16-bit state.
-
-With `--prefix-match-unit`, a request can resume inside a Mamba block, so ReplaySSM also flushes its exact state at every prefix match unit. A unit that is a multiple of the buffer length adds no flushes.
+The replay rings keep the cached inputs in the SSM state dtype, so the rebuilt state has the precision of `--mamba-ssm-cache-dtype`. With the default 16-token buffer they add 16–19% to each request's SSM state. The rings increase the size of each Mamba page and can reduce the number of tokens that fit in the cache.
 
 ## Example workloads
 

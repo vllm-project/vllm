@@ -604,7 +604,7 @@ class KVChecksumWorker:
                 views = _build_layer_views(
                     group,
                     kv_caches,
-                    kv_cache_config.num_blocks,
+                    kv_cache_config.group_num_blocks(group_id),
                     uniform_kv_heads,
                     tp_rank=tp_rank,
                     tp_size=tp_size,

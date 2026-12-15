@@ -100,7 +100,6 @@ from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
     maybe_convert_block_hash,
-    resolve_kv_cache_block_sizes,
 )
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
@@ -263,7 +262,7 @@ def _resolve_attention_store_chunk(
     tp_size: int,
     replication_factor: int,
     requested_store_tp_size: int,
-    hash_block_size: int,
+    prefix_tokens: int,
     normalize_hybrid_chunks: bool,
     requested_store_chunk_size: int | None = None,
 ) -> tuple[tuple[AttentionSpec, ...], int, int, int] | None:
@@ -284,12 +283,12 @@ def _resolve_attention_store_chunk(
         requested_store_chunk_size=(
             requested_store_chunk_size
             if requested_store_chunk_size is not None
-            else hash_block_size
+            else prefix_tokens
             if normalize_hybrid_chunks
             else None
         ),
     )
-    if store_chunk_size is None or store_chunk_size % hash_block_size:
+    if store_chunk_size is None or store_chunk_size % prefix_tokens:
         return None
     return attention_specs, logical_tp_size, store_shard_count, store_chunk_size
 
@@ -797,7 +796,7 @@ class KVCacheStoreSendingThread(KVTransferThread):
         Attention pages may contain several chunks. Mamba entries retain the
         exact handed-off state block under its checkpoint hash.
         """
-        hash_block_size = self.coord.hash_block_size
+        prefix_tokens = self.coord.block_size
         puts: list[tuple[str, list[int], list[int], KeyMetadata]] = []
         for group_id, block_id, num_tokens in req_meta.boundary_puts or []:
             if (
@@ -806,11 +805,11 @@ class KVCacheStoreSendingThread(KVTransferThread):
                 or block_id == NULL_BLOCK_ID
             ):
                 continue
-            assert num_tokens % hash_block_size == 0, (
+            assert num_tokens % prefix_tokens == 0, (
                 f"Boundary put at {num_tokens} tokens is not a multiple of the "
-                f"hash block size {hash_block_size}"
+                f"hash block size {prefix_tokens}"
             )
-            hash_idx = num_tokens // hash_block_size - 1
+            hash_idx = num_tokens // prefix_tokens - 1
             if hash_idx >= len(req_meta.block_hashes):
                 continue
             db = self.token_databases[group_id]
@@ -824,7 +823,7 @@ class KVCacheStoreSendingThread(KVTransferThread):
                 if start // db.chunk_size % put_step != put_step_rank:
                     continue
                 end = min(start + db.chunk_size, num_tokens)
-                key_hash = req_meta.block_hashes[end // hash_block_size - 1]
+                key_hash = req_meta.block_hashes[end // prefix_tokens - 1]
                 addrs, sizes, _ = db.store_layout.prepare_values(
                     [(start - block_start, end - block_start)] * len(shard_ids),
                     [block_id],
@@ -880,9 +879,7 @@ class KVCacheStoreSendingThread(KVTransferThread):
     def _maybe_offload_boundary_states(self, req_meta: ReqMeta) -> bool:
         """Persist this job's boundary puts, deduped against the store.
 
-        These are every mamba key the connector writes (`store_mask` excludes
-        mamba groups from the positional normal save) plus the other groups'
-        partial-tail blocks in the normal save's lcm gap.
+        The positional save excludes Mamba groups.
 
         Returns:
             True when no put is needed or every put succeeds, False otherwise.
@@ -982,9 +979,9 @@ class KVCacheStoreSendingThread(KVTransferThread):
         event_token_ids = req_meta.token_ids
         token_ids_start = req_meta.token_ids_start
         try:
-            lcm_block_size = self.coord.lcm_block_size
+            block_size = self.coord.block_size
             available_token_len = req_meta.token_len_chunk
-            checkpoint_len = available_token_len // lcm_block_size * lcm_block_size
+            checkpoint_len = available_token_len // block_size * block_size
             block_ids_per_group = req_meta.block_ids
             current_event = req_meta.current_event
 
@@ -1283,7 +1280,7 @@ class KVCacheStoreSendingThread(KVTransferThread):
                             # blocks, so derive the predecessor from the request.
                             parent_block_hash=(
                                 maybe_convert_block_hash(
-                                    req_meta.block_hashes[s // db.hash_block_size - 1]
+                                    req_meta.block_hashes[s // db.prefix_tokens - 1]
                                 )
                                 if s > 0
                                 else None
@@ -1347,7 +1344,7 @@ class KVCacheStoreRecvingThread(KVTransferThread):
         )
         # _invalid_block_ids can be access by both the Worker and RecvingThread
         self._invalid_block_ids_lock = threading.Lock()
-        self._invalid_block_ids: set[int] = set()
+        self._invalid_block_ids: set[tuple[int, int]] = set()
         # With HMA the scheduler tracks a single merged group while block IDs
         # are only unique within a group, so failures are reported per request.
         self._is_hma_required = is_hma_required
@@ -1365,7 +1362,7 @@ class KVCacheStoreRecvingThread(KVTransferThread):
 
     def _add_load_error_block_ids(self, block_ids: list[int]) -> None:
         with self._invalid_block_ids_lock:
-            self._invalid_block_ids.update(block_ids)
+            self._invalid_block_ids.update((0, b) for b in block_ids)
 
     def set_failed_request(self, req_id: str):
         with self.done_task_lock:
@@ -1384,7 +1381,7 @@ class KVCacheStoreRecvingThread(KVTransferThread):
         if not self._is_hma_required:
             self._add_load_error_block_ids(block_ids)
 
-    def get_and_clear_block_ids_with_load_errors(self) -> set[int]:
+    def get_and_clear_block_ids_with_load_errors(self) -> set[tuple[int, int]]:
         with self._invalid_block_ids_lock:
             invalid_block_ids = self._invalid_block_ids.copy()
             self._invalid_block_ids.clear()
@@ -1450,7 +1447,7 @@ class KVCacheStoreRecvingThread(KVTransferThread):
                 )
                 if boundary_tokens is not None:
                     block_hash = req_meta.block_hashes[
-                        boundary_tokens // db.hash_block_size - 1
+                        boundary_tokens // db.prefix_tokens - 1
                     ]
                 for store_shard_id in db.store_layout.local_shard_ids:
                     key_list.append(db.store_layout.key_for(store_shard_id, block_hash))
@@ -1713,9 +1710,7 @@ class MooncakeStoreWorker:
         )
         self.cache_config = vllm_config.cache_config
         self._is_hma_required = len(kv_cache_config.kv_cache_groups) > 1
-        self.block_size, self.hash_block_size = resolve_kv_cache_block_sizes(
-            kv_cache_config, vllm_config
-        )
+        self.block_size = kv_cache_config.block_size
         self.num_layers = model_config.get_num_layers(parallel_config)
 
         self.num_kv_head = model_config.get_total_num_kv_heads()
@@ -1850,7 +1845,7 @@ class MooncakeStoreWorker:
         ):
             kv_cache_config.prefix_cache_retention_interval = None
         self.coord = MooncakeStoreCoordinator.from_kv_cache_config(
-            kv_cache_config, vllm_config, self.block_size, self.hash_block_size
+            kv_cache_config, vllm_config
         )
         self._kv_cache_groups = self.coord.kv_cache_groups
         self._group_tp_replication_factors = (
@@ -1918,13 +1913,8 @@ class MooncakeStoreWorker:
         requested_store_tp_size = resolve_store_tp_size(extra_config)
         store_chunk_requested = extra_config.get("store_chunk_size") is not None
         hybrid_store_requested = len(self._kv_cache_groups) > 1
-        prefix_match_unit = self.cache_config.prefix_match_unit
-        if (
-            hybrid_store_requested
-            and prefix_match_unit is not None
-            and not store_chunk_requested
-        ):
-            self.requested_store_chunk_size = prefix_match_unit
+        if hybrid_store_requested and not store_chunk_requested:
+            self.requested_store_chunk_size = self.block_size
 
         cache_layout = self.cache_config.get_resolved_kv_cache_layout()
         store_layout_cls = ATTENTION_STORE_LAYOUTS.get(cache_layout)
@@ -1932,16 +1922,14 @@ class MooncakeStoreWorker:
         fallback_reason: str | None = None
         if requested_store_tp_size is None:
             fallback_reason = "invalid Store TP configuration"
-        elif hybrid_store_requested and prefix_match_unit is None:
-            fallback_reason = "Hybrid Store TP sharing requires prefix_match_unit"
         elif store_chunk_requested and self.requested_store_chunk_size is None:
             fallback_reason = "invalid Store chunk size"
         elif (
             hybrid_store_requested
             and self.requested_store_chunk_size is not None
-            and self.requested_store_chunk_size % self.hash_block_size
+            and self.requested_store_chunk_size % self.block_size
         ):
-            fallback_reason = "Store chunk size is not aligned to prefix_match_unit"
+            fallback_reason = "Store chunk size is not aligned to the prefix grid"
         elif store_layout_cls is None:
             fallback_reason = f"unsupported KV cache layout {cache_layout}"
         elif self.pcp_size != 1 or self.dcp_size != 1:
@@ -2103,8 +2091,8 @@ class MooncakeStoreWorker:
         """Construct token databases and their Store layouts."""
         token_dbs: list[ChunkedTokenDatabase] = []
         for group_idx, group in enumerate(self._kv_cache_groups):
-            hash_block_size = (
-                self.hash_block_size if group.prefix_cacheable else group.block_size
+            prefix_tokens = (
+                self.block_size if group.prefix_cacheable else group.block_size
             )
             plan = plans[group_idx] if plans is not None else None
             if plan is None:
@@ -2126,7 +2114,7 @@ class MooncakeStoreWorker:
                         group_metadata,
                         group.block_size,
                         store_layout=RankLocalStoreLayout(
-                            group.block_size, hash_block_size, range_objects
+                            group.block_size, prefix_tokens, range_objects
                         ),
                     )
                 )
@@ -2156,7 +2144,7 @@ class MooncakeStoreWorker:
                 store_layout: StoreLayout = attention_layout_cls(
                     group_metadata,
                     plan.local_block_size,
-                    hash_block_size,
+                    prefix_tokens,
                     local_tp_size=plan.logical_tp_size,
                     store_tp_size=plan.store_shard_count,
                     tp_rank=plan.tp_rank,
@@ -2178,7 +2166,7 @@ class MooncakeStoreWorker:
                 store_layout = MambaStoreLayout(
                     group_metadata,
                     plan.local_block_size,
-                    hash_block_size,
+                    prefix_tokens,
                     local_tp_size=plan.logical_tp_size,
                     store_tp_size=plan.store_shard_count,
                     tp_rank=plan.tp_rank,
@@ -2213,7 +2201,7 @@ class MooncakeStoreWorker:
                 self.tp_size,
                 replication_factor,
                 requested_store_tp_size,
-                self.hash_block_size,
+                self.block_size,
                 len(self._kv_cache_groups) > 1,
                 self.requested_store_chunk_size,
             )
@@ -2359,7 +2347,10 @@ class MooncakeStoreWorker:
                     )
                 if not group.host_resident:
                     self._device_regions[addr] = length
-            num_blocks = self._kv_cache_config.pool_num_blocks(int(group.host_resident))
+            num_blocks = (
+                self._kv_cache_config.pool_num_blocks(int(group.host_resident))
+                * group.blocks_per_slab
+            )
             db.store_layout.register_kv_caches(
                 group_tensors, num_blocks, layer_names=layer_names
             )
@@ -2509,8 +2500,8 @@ class MooncakeStoreWorker:
             )
         return done_sending, done_recving
 
-    def get_block_ids_with_load_errors(self) -> set[int]:
-        block_ids: set[int] = set()
+    def get_block_ids_with_load_errors(self) -> set[tuple[int, int]]:
+        block_ids: set[tuple[int, int]] = set()
         for recv_thread in self.kv_recv_threads:
             block_ids |= recv_thread.get_and_clear_block_ids_with_load_errors()
         return block_ids
@@ -2620,18 +2611,15 @@ class MooncakeStoreWorker:
         # candidate_meta stores (group, hash_bytes, end_token) for each key slice.
         candidate_keys: list[str] = []
         candidate_meta: list[tuple[int, bytes, int]] = []
-        fine_grained = self.coord.enable_partial_hash_hits
-        lookup_masks = None if fine_grained else self.coord.lookup_mask(token_len)
+        lookup_masks = self.coord.lookup_mask(token_len)
         for g_idx, db in enumerate(self.token_dbs):
             if not self._kv_cache_groups[g_idx].prefix_cacheable:
                 continue
             spec_block_size = self._kv_cache_groups[g_idx].block_size
             key_prefixes = self._lookup_key_prefixes[g_idx]
             lookup_mask = None if lookup_masks is None else lookup_masks[g_idx]
-            unit_size = self.hash_block_size if fine_grained else db.chunk_size
-            max_units = (
-                min(token_len, len(block_hashes) * self.hash_block_size) // unit_size
-            )
+            unit_size = db.chunk_size
+            max_units = min(token_len, len(block_hashes) * self.block_size) // unit_size
             for unit_id in range(max_units):
                 block_id = unit_id * unit_size // spec_block_size
                 if lookup_mask is not None and (
@@ -2639,7 +2627,7 @@ class MooncakeStoreWorker:
                 ):
                     continue
                 end_token = (unit_id + 1) * unit_size
-                h = block_hashes[end_token // self.hash_block_size - 1]
+                h = block_hashes[end_token // self.block_size - 1]
                 hash_hex = h.hex()
                 for key_prefix in key_prefixes:
                     candidate_keys.append(
@@ -2729,7 +2717,7 @@ class MooncakeStoreWorker:
     ) -> tuple[MooncakeLookupResult, tuple[list[bool], ...]]:
         """Longest prefix hit and its load masks over the stored group/hash pairs."""
         cached_block_pool = ExternalCachedBlockPool(
-            self.hash_block_size,
+            self.block_size,
             exists_set,
         )
         load_masks, hit_length = self.coord.find_longest_cache_hit(
@@ -2766,43 +2754,18 @@ class MooncakeStoreWorker:
         cached_block_pool: ExternalCachedBlockPool,
         load_masks: tuple[list[bool], ...],
     ) -> tuple[TailKeyBoundary, ...]:
-        """Return the hash boundary used to store each group's tail block.
-
-        With fine-grained prefix matching, `hit_length` may fall within a
-        physical cache block and may not align with the hash boundary used to
-        store that block. For each KV-cache group, return the token boundary
-        whose hash was used as the store key.
-        """
+        """Return the store boundary for each group loading the final block."""
         if hit_length <= 0:
             return ()
 
         boundaries = []
-        hit_boundary_hash_idx = hit_length // self.hash_block_size - 1
-        for group_id, db in enumerate(self.token_dbs):
-            if not load_masks[group_id] or not load_masks[group_id][-1]:
-                continue
-            chunk_id = cdiv(hit_length, db.chunk_size) - 1
-            boundary_tokens = hit_length
-            contains_hit_boundary = cached_block_pool.contains(
-                group_id, block_hashes[hit_boundary_hash_idx]
-            )
-            if not self.coord.enable_partial_hash_hits:
-                assert contains_hit_boundary
-            if not contains_hit_boundary:
-                next_chunk_hash_idx = min(
-                    (chunk_id + 1) * db.chunk_size // self.hash_block_size,
-                    len(block_hashes),
+        hit_boundary_hash_idx = hit_length // self.block_size - 1
+        for group_id, mask in enumerate(load_masks):
+            if mask and mask[-1]:
+                assert cached_block_pool.contains(
+                    group_id, block_hashes[hit_boundary_hash_idx]
                 )
-                for hash_idx in range(hit_boundary_hash_idx + 1, next_chunk_hash_idx):
-                    if cached_block_pool.contains(group_id, block_hashes[hash_idx]):
-                        boundary_tokens = (hash_idx + 1) * self.hash_block_size
-                        break
-                else:
-                    raise AssertionError(
-                        f"No tail key found for cache group {group_id} at "
-                        f"hit length {hit_length}"
-                    )
-            boundaries.append(TailKeyBoundary(group_id, boundary_tokens))
+                boundaries.append(TailKeyBoundary(group_id, hit_length))
         return tuple(boundaries)
 
     def get_kv_events(self) -> list[BlockStored]:

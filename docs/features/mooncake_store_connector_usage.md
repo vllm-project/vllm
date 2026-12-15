@@ -203,30 +203,16 @@ four head-major layouts to one Store value order and the two token-major
 layouts to another. Physical layouts with the same value order can share
 entries.
 
-In hybrid models, local Attention block sizes can vary with TP size. Shared
-Store chunks have the same size on every endpoint; a local block can contain
-several chunks. Hybrid sharing requires the same explicit `--prefix-match-unit`
-on every endpoint, which also sets the default Attention Store chunk size.
-A larger `store_chunk_size` can reduce Store object and metadata overhead:
-
-```json
-{
-    "kv_connector_extra_config": {
-        "store_tp_size": 8,
-        "store_chunk_size": 512
-    }
-}
-```
-
-The configured size applies to Attention Store objects. It must be a multiple
-of `prefix_match_unit`, divide every local Attention page, and align with each
-layer's stored states. Sharing endpoints must use the same Store chunk size.
+For hybrid models, the default Attention Store chunk spans one prefix-cache
+block. Each KV cache group uses its native page size. Sharing endpoints must
+agree on the Store chunk size. An explicit `store_chunk_size` must be a
+multiple of the prefix-cache block size, divide every local Attention block
+and cover a whole number of stored states in each layer.
 
 Mamba and GDN entries contain complete state snapshots. Both `DS` and `SD`
 convolution state layouts are supported; sharing endpoints use the same layout.
 Incremental offloads save intervals aligned across all participating cache
-groups. Partial-tail checkpoints use the core's state-block handoff and matching
-Attention KV. Store jobs hold their source blocks until all workers finish.
+groups. The connector pairs each checkpoint with matching Attention KV. Store jobs hold their source blocks until all workers finish.
 
 Lookup reports a reusable prefix only when every required cache group is
 present. For each Attention page, this includes every Store chunk covering its

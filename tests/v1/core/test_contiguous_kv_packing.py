@@ -25,13 +25,10 @@ from vllm.v1.core.kv_cache_coordinator import HybridKVCacheCoordinator
 from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.core.kv_cache_planning import (
     _get_kv_cache_bytes_per_block,
-    _get_packed_kv_cache_groups,
     _pool_bytes_per_block,
+    get_global_kv_cache_groups,
     get_kv_cache_config_from_groups,
     get_kv_cache_groups,
-)
-from vllm.v1.core.kv_cache_utils import (
-    resolve_kv_cache_block_sizes,
 )
 from vllm.v1.core.single_type_kv_cache_manager import (
     CircularBufferManager,
@@ -175,7 +172,7 @@ def test_replayssm_low_head_packed_alignment(layout):
         ),
         block_stride_alignment=16,
     )
-    # Hybrid models pad the Mamba page to a multiple of the attention page.
+    # Include trailing padding in the backend page stride.
     padded_page_size = round_up(spec.state_content_size_bytes, 16) + 16
     spec = replace(spec, page_size_padded=padded_page_size)
     assert spec.page_size_bytes == padded_page_size
@@ -188,7 +185,9 @@ def test_replayssm_low_head_packed_alignment(layout):
     other = MambaSpec(block_size=16, shapes=((other_bytes,),), dtypes=(torch.int8,))
     groups = [
         new_kv_cache_group(["a0", "a1"], spec),
-        new_kv_cache_group(["other"], other),
+        new_kv_cache_group(
+            ["other"] if layout.is_block_outermost else ["b0", "b1"], other
+        ),
     ]
     vllm_config = _mock_vllm_config(layout.name)
     config = get_kv_cache_config_from_groups(vllm_config, groups, num_blocks=4)
@@ -329,7 +328,8 @@ def _shared_layout_config():
     config.parallel_config.decode_context_parallel_size = 1
     config.cache_config.block_size = 16
     config.cache_config.enable_prefix_caching = False
-    config.cache_config.prefix_match_unit = None
+    config.model_config.supports_kv_cache_grouping = False
+    config.num_reprefillable_tokens = 0
     return config
 
 
@@ -348,32 +348,24 @@ class TestCSALinearGrouping:
                 out.append((group, spec))
         return out
 
-    def test_replicated_state_gets_its_own_group(self):
-        """The PLE state is TP-replicated and a different size, so it must not
-        share a manager group with the sharded GDN states (the NIXL worker
-        requires exactly one single-layer replicated group)."""
-        groups = get_kv_cache_groups(_shared_layout_config(), _make_csa_linear_specs())
-
-        mamba_groups = self._mamba_groups(groups)
-        replicated = [g for g, spec in mamba_groups if spec.tp_replicated]
-        assert len(replicated) == 1
-        assert replicated[0].layer_names == ["model.layers.0.ple"]
-        sharded = [g for g, spec in mamba_groups if not spec.tp_replicated]
-        assert sharded, "GDN states must keep their own groups"
-        assert sorted(n for g in sharded for n in g.layer_names) == sorted(
-            f"model.layers.{i}.linear_attn" for i in range(7)
-        )
+    def test_replicated_state_shares_a_table_with_sharded_state(self):
+        specs = _make_csa_linear_specs()
+        groups = get_kv_cache_groups(_shared_layout_config(), specs)
+        [(state, _)] = self._mamba_groups(groups)
+        assert len(state.layer_names) == 8
+        assert state.kv_cache_specs["model.layers.0.ple"].tp_replicated
+        assert not state.kv_cache_specs["model.layers.0.linear_attn"].tp_replicated
+        assert state.page_size_bytes == 7 * 64 + 48
 
     def test_roles_land_in_separate_groups(self):
         groups = get_kv_cache_groups(_shared_layout_config(), _make_csa_linear_specs())
 
         owner = next(g for g in groups if _main_kv_name(0) in g.layer_names)
-        assert sorted(owner.layer_names) == sorted(
-            [
-                *(_main_kv_name(i) for i in range(NUM_CACHE_TUPLES)),
-                *(_compressed_name(i) for i in range(NUM_CACHE_TUPLES)),
-            ]
-        )
+        assert owner.layer_names == [_main_kv_name(i) for i in range(NUM_CACHE_TUPLES)]
+        compressed = next(g for g in groups if _compressed_name(0) in g.layer_names)
+        assert compressed.layer_names == [
+            _compressed_name(i) for i in range(NUM_CACHE_TUPLES)
+        ]
         assert owner.prefix_cacheable
 
         scratch = next(g for g in groups if _compressor_state_name(0) in g.layer_names)
@@ -414,7 +406,6 @@ class TestCSALinearGrouping:
             kv_cache_config,
             max_model_len=8192,
             enable_caching=True,
-            hash_block_size=16,
             scheduler_block_size=16,
         )
         blocks = manager.create_kv_cache_blocks(
@@ -431,34 +422,23 @@ class TestCSALinearGrouping:
         )
         assert truncated.blocks[scratch_index] == []
 
-    def test_prefix_hits_respect_compression_alignment(self):
+    def test_prefix_hits_respect_local_compression_alignment(self):
         config = _shared_layout_config()
-        config.cache_config.enable_prefix_caching = True
-        config.cache_config.prefix_match_unit = 16
-        config.cache_config.enable_prefix_caching = True
+        config.parallel_config.decode_context_parallel_size = 2
+        config.cache_config.user_specified_block_size = True
+        config.cache_config.block_size = 2
         specs = _make_csa_linear_specs(num_tuples=1, enable_prefix_caching=True)
-        groups = get_kv_cache_groups(config, specs)
-        kv_cache_config = get_kv_cache_config_from_groups(config, groups, num_blocks=8)
-        assert resolve_kv_cache_block_sizes(kv_cache_config, config) == (16, 16)
+        with pytest.raises(ValueError, match="common prefix"):
+            get_global_kv_cache_groups(config, [specs])
 
-        # 2 tokens is not a multiple of the compression ratio 4: a prefix hit
-        # could land inside a partially filled compressed state.
-        config.cache_config.prefix_match_unit = 2
-        with pytest.raises(ValueError, match="per-state compression"):
-            resolve_kv_cache_block_sizes(kv_cache_config, config)
-
-    def test_scratch_ring_does_not_drag_hash_granularity(self):
+    def test_scratch_ring_keeps_its_own_span(self):
         config = _shared_layout_config()
-        config.cache_config.enable_prefix_caching = True
-        config.cache_config.enable_prefix_caching = True
         specs = _make_csa_linear_specs(num_tuples=1, enable_prefix_caching=True)
-        groups = get_kv_cache_groups(config, specs)
-        kv_cache_config = get_kv_cache_config_from_groups(config, groups, num_blocks=8)
-        # The hash granularity is the GCD over prefix-cacheable groups only;
-        # the 4-token scratch ring is excluded (it would drag it to 4).
-        assert resolve_kv_cache_block_sizes(kv_cache_config, config) == (16, 16)
+        groups = get_global_kv_cache_groups(config, [specs])
+        assert {g.block_size for g in groups if g.prefix_cacheable} == {64}
+        assert {g.block_size for g in groups if not g.prefix_cacheable} == {4}
 
-    def test_compressed_attention_hashes_can_be_finer_than_cache_hits(self):
+    def test_compressed_attention_sets_one_prefix_span(self):
         config = _shared_layout_config()
         config.cache_config.enable_prefix_caching = True
         specs = {
@@ -491,22 +471,12 @@ class TestCSALinearGrouping:
                 sliding_window=8,
             ),
         }
-        groups = get_kv_cache_groups(config, specs)
-        kv_cache_config = get_kv_cache_config_from_groups(config, groups, num_blocks=8)
-
-        # Hashes are computed every 4 tokens, but without an align-mode Mamba
-        # group cache hits remain on the 256-token scheduler boundary.
-        assert resolve_kv_cache_block_sizes(kv_cache_config, config) == (256, 4)
+        groups = get_global_kv_cache_groups(config, [specs])
+        assert {g.block_size for g in groups} == {128}
 
     @pytest.mark.parametrize("wide", ["unbalanced_attention", "unsplittable_state"])
-    def test_mamba_split_measures_the_block_the_other_groups_already_force(self, wide):
-        """Whatever fixes the block stride -- a bucket with unequal layer counts
-        per page size, which is emitted whole, or a single-layer state that
-        cannot be split at all -- the mamba layers must be sized against it.
-        Sizing them against a narrower bucket splits them past what the block
-        already fits, spending a pool block per extra group for no saving."""
-        config = _mock_vllm_config("BLNHC")
-        config.speculative_config = None
+    def test_mamba_group_is_independent_of_other_page_sizes(self, wide):
+        config = _shared_layout_config()
         specs = {}
         if wide == "unbalanced_attention":
             for i in range(3):
@@ -538,27 +508,14 @@ class TestCSALinearGrouping:
                 MambaSpec(block_size=16, shapes=((512,),), dtypes=(torch.bfloat16,))
             )
 
-        groups = _get_packed_kv_cache_groups(config, specs)
+        groups = get_kv_cache_groups(config, specs)
         assert groups is not None
-        gdn = [g for g in groups if g.layer_names[0].startswith("gdn.")]
-
-        assert _get_kv_cache_bytes_per_block(groups, KVCacheLayout.BLHNC) == sum(
-            specs[name].spec.page_size_bytes
-            for name in specs
-            if name.startswith("wide.")
-        )
-        # That block holds every GDN state at once, so the repeat pattern alone
-        # decides the split; the cap must not add groups on top of it.
-        assert len(gdn) == 10
+        (state,) = [g for g in groups if g.manager_cls is MambaManager]
+        assert len(state.layer_names) == 100 + (wide == "unsplittable_state")
 
 
-class TestSlidingWindowBucketCap:
-    def test_sliding_window_bucket_is_capped_at_the_main_page(self):
-        """DeepSeek-V4.1 shape: 43 sliding-window MLA caches beside an
-        unbalanced 8-layer paged MLA bucket. Left whole, the SWA bucket would
-        set the block width and the MLA group would fill under a third of
-        every block; capped, it splits into groups no wider than the MLA
-        page."""
+class TestSlidingWindowGrouping:
+    def test_sliding_window_layers_share_one_table(self):
         config = _shared_layout_config()
         specs: dict[str, KVCacheLayerConfig] = {}
         for layer, ratio in ((2, 2), (8, 2), (14, 2), (20, 1)):
@@ -594,17 +551,11 @@ class TestSlidingWindowBucketCap:
                 sliding_window=128,
             )
         groups = get_kv_cache_groups(config, specs)
-        pages = _pages(groups)
-        main = next(g for g in groups if "layers.2.attn" in g.layer_names)
-        main_bytes = sum(pages[n] for n in main.layer_names)
-        assert _get_kv_cache_bytes_per_block(groups, KVCacheLayout.BLHNC) == main_bytes
-        swa_groups = [g for g in groups if g.layer_names[0].endswith(".swa")]
-        per_group = main_bytes // pages["layers.0.swa"]
-        assert len(swa_groups) == -(-43 // per_group)
-        for g in swa_groups:
-            assert sum(pages[n] for n in g.layer_names) <= main_bytes
-        assert sorted(n for g in swa_groups for n in g.layer_names) == sorted(
-            f"layers.{i}.swa" for i in range(43)
+        (swa,) = [g for g in groups if g.layer_names[0].endswith(".swa")]
+        assert len(swa.layer_names) == 43
+        assert (
+            _get_kv_cache_bytes_per_block(groups, KVCacheLayout.BLHNC)
+            == swa.page_size_bytes
         )
 
 
@@ -743,7 +694,7 @@ class TestDensePacking:
         # The layout has a single writer (backend-selection resolution); a layer-
         # compact layout reaching an overlay model's allocation is an error, not a
         # silent flip.
-        groups, _, _ = _mixed_page_groups()
+        groups, _, _ = _mixed_page_groups(n_swa=6)
         with pytest.raises(
             ValueError, match="cannot express this model's mixed page sizes"
         ):
@@ -757,7 +708,7 @@ class TestDensePacking:
             get_kv_cache_config_from_groups(_mock_vllm_config(None), groups, NUM_BLOCKS)
 
     def test_head_outer_layout_rejected_for_mixed_pages(self):
-        groups, _, _ = _mixed_page_groups()
+        groups, _, _ = _mixed_page_groups(n_swa=6)
         with pytest.raises(
             ValueError, match="cannot express this model's mixed page sizes"
         ):
@@ -829,12 +780,11 @@ class TestCompressorRingGroup:
         assert len(ring_groups) == 1
         assert not ring_groups[0].prefix_cacheable
         kv_cache_config = get_kv_cache_config_from_groups(config, groups, num_blocks=64)
-        assert resolve_kv_cache_block_sizes(kv_cache_config, config) == (128, 64)
+        assert ring_groups[0].block_size == 8
         manager = KVCacheManager(
             kv_cache_config,
             max_model_len=8192,
             enable_caching=True,
-            hash_block_size=64,
             scheduler_block_size=128,
         )
         assert len(manager.coordinator.single_type_managers) == len(groups)
@@ -877,13 +827,12 @@ class TestSWABoundedReplayGrouping:
         # arm the window clamp; the wrapper must forward it like cacheability.
         assert sorted((g.prefix_cacheable, g.prefix_replay_tokens) for g in groups) == [
             (False, 128)
-        ] * 4 + [(True, 0)]
+        ] + [(True, 0)]
         kv_cache_config = get_kv_cache_config_from_groups(config, groups, num_blocks=64)
         manager = KVCacheManager(
             kv_cache_config,
             max_model_len=8192,
             enable_caching=True,
-            hash_block_size=128,
             scheduler_block_size=128,
         )
         coordinator = manager.coordinator

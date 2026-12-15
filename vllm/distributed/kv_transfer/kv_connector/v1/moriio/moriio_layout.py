@@ -16,7 +16,6 @@ from vllm.v1.kv_cache_interface import (
     KVCacheSpec,
     MambaSpec,
     MLAAttentionSpec,
-    group_kernel_blocks,
 )
 
 
@@ -122,42 +121,6 @@ def is_mla_cache_layer(
     return isinstance(spec, MLAAttentionSpec)
 
 
-def _spec_dim_matches(value: int, expected: int | None) -> bool:
-    return expected is None or value == expected
-
-
-def _kernel_layout_matches(
-    spec: KVCacheSpec, kernel_block_size: int, num_kv_heads: int, head_dim: int
-) -> bool:
-    if kernel_block_size <= 0 or spec.block_size % kernel_block_size != 0:
-        return False
-    return _spec_dim_matches(
-        num_kv_heads, getattr(spec, "num_kv_heads", None)
-    ) and _spec_dim_matches(head_dim, getattr(spec, "head_size", None))
-
-
-def _select_kernel_block_layout(
-    layer_name: str, shape: torch.Size, spec: KVCacheSpec
-) -> tuple[int, int, int]:
-    axis2_matches = _kernel_layout_matches(spec, shape[2], shape[3], shape[4])
-    axis3_matches = _kernel_layout_matches(spec, shape[3], shape[2], shape[4])
-
-    if axis2_matches and axis3_matches and shape[2] != shape[3]:
-        raise ValueError(
-            f"Ambiguous MoRIIO kernel-block K/V cache shape for layer "
-            f"{layer_name}: {tuple(shape)}"
-        )
-    if axis2_matches:
-        return shape[2], shape[3], shape[4]
-    if axis3_matches:
-        return shape[3], shape[2], shape[4]
-
-    raise ValueError(
-        f"Unsupported MoRIIO K/V cache shape for layer {layer_name}: "
-        f"{tuple(shape)} does not contain block size {spec.block_size}"
-    )
-
-
 def get_layer_transfer_geometry(
     layer_name: str,
     kv_cache: torch.Tensor,
@@ -170,27 +133,13 @@ def get_layer_transfer_geometry(
     element_size = kv_cache.element_size()
     is_mla_cache = is_mla_cache_layer(layer_to_spec, layer_name)
 
-    if not is_mla_cache and len(shape) == 5 and shape[0] == 2:
+    is_kv_cache = not is_mla_cache and spec.block_size in shape[2:4]
+    if is_kv_cache and len(shape) == 5 and shape[0] == 2:
         _, num_blocks = shape[:2]
-        kernel_blocks_per_block = 1
         if shape[2] == spec.block_size:
             block_size, num_kv_heads, head_dim = shape[2:]
-        elif shape[3] == spec.block_size:
-            num_kv_heads, block_size, head_dim = shape[2:]
         else:
-            kernel_num_blocks = num_blocks
-            kernel_block_size, num_kv_heads, head_dim = _select_kernel_block_layout(
-                layer_name, shape, spec
-            )
-            kernel_blocks_per_block = spec.block_size // kernel_block_size
-            if kernel_num_blocks % kernel_blocks_per_block != 0:
-                raise ValueError(
-                    f"Unsupported MoRIIO K/V cache shape for layer {layer_name}: "
-                    f"{tuple(shape)} has {kernel_num_blocks} kernel blocks, "
-                    f"not divisible by {kernel_blocks_per_block}"
-                )
-            num_blocks = kernel_num_blocks // kernel_blocks_per_block
-            block_size = spec.block_size
+            num_kv_heads, block_size, head_dim = shape[2:]
         slot_size_bytes = num_kv_heads * head_dim * element_size
         block_len = block_size * slot_size_bytes
         return LayerTransferGeometry(
@@ -198,17 +147,15 @@ def get_layer_transfer_geometry(
             block_size=block_size,
             block_len=block_len,
             slot_size_bytes=slot_size_bytes,
-            block_stride=stride[1] * kernel_blocks_per_block,
+            block_stride=stride[1],
             local_kv_stride=stride[0],
-            remote_kv_stride=(
-                stride[1] * kernel_blocks_per_block * (remote_num_blocks or num_blocks)
-            ),
+            remote_kv_stride=stride[1] * (remote_num_blocks or num_blocks),
             transfers_per_block=2,
             regions_per_block=1,
             split_kv_regions=True,
         )
 
-    if not is_mla_cache and len(shape) == 5 and shape[1] == 2:
+    if is_kv_cache and len(shape) == 5 and shape[1] == 2:
         num_blocks = shape[0]
         if shape[2] == spec.block_size:
             block_size, num_kv_heads, head_dim = shape[2:]
@@ -226,37 +173,8 @@ def get_layer_transfer_geometry(
                 regions_per_block=2,
                 split_kv_regions=False,
             )
-        elif shape[3] == spec.block_size:
-            num_kv_heads, block_size, head_dim = shape[2:]
         else:
-            kernel_num_blocks = num_blocks
-            kernel_block_size, _, _ = _select_kernel_block_layout(
-                layer_name, shape, spec
-            )
-            kernel_blocks_per_block = spec.block_size // kernel_block_size
-            if kernel_num_blocks % kernel_blocks_per_block != 0:
-                raise ValueError(
-                    f"Unsupported MoRIIO K/V cache shape for layer {layer_name}: "
-                    f"{tuple(shape)} has {kernel_num_blocks} kernel blocks, "
-                    f"not divisible by {kernel_blocks_per_block}"
-                )
-            num_blocks = kernel_num_blocks // kernel_blocks_per_block
-            block_size = spec.block_size
-            block_stride = stride[0] * kernel_blocks_per_block
-            block_len = block_stride * element_size
-            slot_size_bytes = block_len // block_size
-            return LayerTransferGeometry(
-                num_blocks=num_blocks,
-                block_size=block_size,
-                block_len=block_len,
-                slot_size_bytes=slot_size_bytes,
-                block_stride=block_stride,
-                local_kv_stride=None,
-                remote_kv_stride=None,
-                transfers_per_block=1,
-                regions_per_block=1,
-                split_kv_regions=False,
-            )
+            num_kv_heads, block_size, head_dim = shape[2:]
         slot_size_bytes = num_kv_heads * head_dim * element_size
         block_len = block_size * slot_size_bytes
         return LayerTransferGeometry(
@@ -277,19 +195,11 @@ def get_layer_transfer_geometry(
         and len(shape) == 4
         and shape[0] > 0
         and shape[1] == spec.num_heads
-        and 0 < shape[2] <= spec.num_states
-        and spec.num_states % shape[2] == 0
+        and shape[2] == spec.num_states
         and shape[3] * element_size == spec.state_content_size_bytes
     ):
         # Standardized per-layer [B, H, N, C] view (MLA is just H == 1).
-        kernel_blocks_per_block = spec.num_states // shape[2]
-        if shape[0] % kernel_blocks_per_block:
-            raise ValueError(
-                f"Unsupported MoRIIO cache shape for layer {layer_name}: "
-                f"{tuple(shape)} does not form complete groups of "
-                f"{kernel_blocks_per_block} kernel blocks"
-            )
-        num_blocks = shape[0] // kernel_blocks_per_block
+        num_blocks = shape[0]
         if spec.num_head_slots == 2 and stride[1] >= stride[0]:
             # LHBNC stores all K blocks before all V blocks. Each plane's
             # base depends on its own pool size, so transfer them separately.
@@ -301,10 +211,9 @@ def get_layer_transfer_geometry(
                 1,
             )
             block_len = plane_block_size * element_size
-            if kernel_blocks_per_block != 1 or stride != expected_stride:
+            if stride != expected_stride:
                 raise ValueError(
-                    f"MoRIIO K/V planes for layer {layer_name} must be dense "
-                    "with unsplit blocks"
+                    f"MoRIIO K/V planes for layer {layer_name} must be dense"
                 )
             return LayerTransferGeometry(
                 num_blocks=num_blocks,
@@ -318,36 +227,16 @@ def get_layer_transfer_geometry(
                 regions_per_block=2,
                 split_kv_regions=False,
             )
-        grouped = group_kernel_blocks(kv_cache, num_blocks)
-        block_stride = grouped.stride(0)
         slot_size_bytes = shape[1] * shape[3] * element_size
-        # Include padding between kernel pages, but not after the last page.
-        block_len = 1 + sum(
-            (s - 1) * st for s, st in zip(grouped.shape[1:], grouped.stride()[1:])
-        )
+        # Up to the last byte of the block, excluding trailing padding.
+        block_len = 1 + sum((s - 1) * st for s, st in zip(shape[1:], stride[1:]))
         block_len *= element_size
-        if kernel_blocks_per_block > 1:
-            stride_bytes = block_stride * element_size
-            last_block_end = (num_blocks - 1) * stride_bytes + block_len
-            available_bytes = (
-                kv_cache.untyped_storage().nbytes()
-                - kv_cache.storage_offset() * element_size
-            )
-            if (
-                stride_bytes != spec.page_size_bytes
-                or block_len > stride_bytes
-                or last_block_end > available_bytes
-            ):
-                raise ValueError(
-                    f"MoRIIO kernel blocks for layer {layer_name} must form "
-                    "non-overlapping manager pages within the registered storage"
-                )
         return LayerTransferGeometry(
             num_blocks=num_blocks,
             block_size=spec.block_size,
             block_len=block_len,
             slot_size_bytes=slot_size_bytes,
-            block_stride=block_stride,
+            block_stride=stride[0],
             local_kv_stride=None,
             remote_kv_stride=None,
             transfers_per_block=1,

@@ -64,6 +64,8 @@ class OffloadingGroupConfig:
     # Chunks of this group the tier keeps for one request, or None when
     # attention reaches back without a bound (a full layer).
     sliding_window_size_in_chunks: int | None = None
+    # Per-worker bytes of this group's GPU block, used to size CPU slots.
+    worker_kv_bytes_per_block: int = 0
 
 
 @dataclass(frozen=True, slots=True)

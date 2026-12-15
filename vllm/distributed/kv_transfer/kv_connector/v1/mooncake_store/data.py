@@ -7,7 +7,7 @@
 
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
-from typing import NamedTuple, cast
+from typing import NamedTuple
 
 import torch
 
@@ -23,7 +23,6 @@ from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
-    BlockHashListWithBlockSize,
 )
 
 logger = init_logger(__name__)
@@ -53,44 +52,19 @@ class BlobBlockHashes(Sequence[BlockHash]):
         return BlockHash(self._blob[off : off + self._hash_len])
 
 
-class _CompactChunkHashList(BlockHashListWithBlockSize):
-    """Key each chunk by its final chained hash, which identifies its full prefix.
-
-    This keeps Store keys one digest long regardless of the chunk/hash size ratio.
-    """
-
-    def __init__(
-        self,
-        block_hashes: Sequence[BlockHash],
-        hash_block_size: int,
-        target_block_size: int,
-    ):
-        # The base class only needs sequence indexing and length.
-        assert target_block_size % hash_block_size == 0
-        self.block_hashes = block_hashes  # type: ignore[assignment]
-        self.scale_factor = target_block_size // hash_block_size
-
-    def _get_value_at(self, idx: int) -> BlockHash:
-        return self.block_hashes[idx * self.scale_factor + self.scale_factor - 1]
-
-
 def chunk_hashes_for_block_size(
     block_hashes: Sequence[BlockHash],
-    hash_block_size: int,
+    prefix_tokens: int,
     block_size: int,
 ) -> Sequence[BlockHash]:
-    """Map `hash_block_size`-granular block hashes to one compact hash per
+    """Map `prefix_tokens`-granular block hashes to one compact hash per
     `block_size` chunk (the chunk's last sub-hash). Returns `block_hashes`
     unchanged when the two sizes are equal.
     """
-    if block_size == hash_block_size:
+    if block_size == prefix_tokens:
         return block_hashes
-    # Structurally a Sequence[BlockHash] (indexable + sized); the base class
-    # just isn't declared as one.
-    return cast(
-        "Sequence[BlockHash]",
-        _CompactChunkHashList(block_hashes, hash_block_size, block_size),
-    )
+    step = block_size // prefix_tokens
+    return block_hashes[step - 1 :: step]
 
 
 class ChunkedTokenDatabase:
@@ -104,11 +78,11 @@ class ChunkedTokenDatabase:
     ):
         self.metadata = metadata
         self.chunk_size = chunk_size
-        self.hash_block_size = store_layout.hash_block_size
-        if self.chunk_size % self.hash_block_size != 0:
+        self.prefix_tokens = store_layout.prefix_tokens
+        if self.chunk_size % self.prefix_tokens != 0:
             raise ValueError(
                 f"chunk_size ({self.chunk_size}) must be a multiple of "
-                f"hash_block_size ({self.hash_block_size})"
+                f"prefix_tokens ({self.prefix_tokens})"
             )
         self.store_layout = store_layout
 
@@ -133,7 +107,7 @@ class ChunkedTokenDatabase:
         Args:
             token_len: Total number of tokens. Must be hash-block aligned and
                 covered by `block_hashes` when hashes are present.
-            block_hashes: Block hashes computed at `hash_block_size` granularity.
+            block_hashes: Block hashes computed at `prefix_tokens` granularity.
                 A chunk spanning multiple hashes is keyed by its last hash.
             mask_num: Number of tokens to skip from the beginning.
             chunk_mask: Optional mask over chunks after `mask_num`.
@@ -146,8 +120,8 @@ class ChunkedTokenDatabase:
         assert put_step > 0
         if not block_hashes:
             return
-        assert token_len % self.hash_block_size == 0
-        assert token_len // self.hash_block_size <= len(block_hashes)
+        assert token_len % self.prefix_tokens == 0
+        assert token_len // self.prefix_tokens <= len(block_hashes)
         start_chunk = max(0, cdiv(mask_num, self.chunk_size))
         max_chunks = cdiv(token_len, self.chunk_size)
         if chunk_mask is not None:
@@ -164,7 +138,7 @@ class ChunkedTokenDatabase:
                 if end_idx == token_len and tail_key_boundary is not None
                 else end_idx
             )
-            h = block_hashes[key_end // self.hash_block_size - 1]
+            h = block_hashes[key_end // self.prefix_tokens - 1]
             yield start_idx, end_idx, h
 
 
@@ -176,7 +150,7 @@ class TailKeyBoundary:
         group_id: KV-cache group containing the tail block.
         num_tokens: Token boundary whose prefix hash identifies the matched
             stored block. The loader uses
-            `block_hashes[num_tokens // hash_block_size - 1]` instead of the
+            `block_hashes[num_tokens // prefix_tokens - 1]` instead of the
             hash implied by `MooncakeLookupResult.hit_length`. This changes
             only the load key, not the reusable prefix.
 
@@ -228,7 +202,6 @@ class RequestTracker:
     # For a fresh request this is len(prompt). For a resumed-from-preemption
     # request it includes previously-generated tokens, which are re-prefilled.
     prefill_end_tokens: int = 0
-    partial_tail_sent: bool = False
     max_offload_tokens: int | None = None
 
     def update(
@@ -281,34 +254,23 @@ class ReqMeta:
     # serve that purpose: it is reused once a preempted request resumes, so it
     # would release the wrong job's blocks.
     store_job_id: int | None = None
-    # Blocks stored under an explicit prefix hash rather than by position:
-    # core-provided mamba states (a block-aligned entry is a committed
-    # snapshot, a non-aligned one the sub-block CoW prompt tail) and the
-    # scheduler-resolved non-Mamba blocks of the prompt's partial tail. The
-    # store-job reference keeps each block alive until every worker rank
-    # finishes the job.
+    # Mamba snapshots carry explicit prefix hashes. The job pins their blocks
+    # until all worker ranks finish the store.
     boundary_puts: list[BoundaryPut] | None = None
     # Total computed prefix length at the end of this step.
     completed_token_len: int | None = None
     max_offload_tokens: int | None = None
-    # Set on the save that first covers the whole prompt, so the scheduler
-    # publishes the prompt's partial tail once rather than on every save.
-    publish_partial_tail: bool = False
 
     @staticmethod
     def from_request_tracker(
         tracker: RequestTracker,
         block_size: int,
-        hash_block_size: int,
         load_spec: LoadSpec | None = None,
         skip_save: bool | None = False,
         block_hashes: list[BlockHash] | None = None,
-        save_partial_tail: bool = False,
         num_prompt_tokens: int | None = None,
     ) -> "ReqMeta | None":
         """Create ReqMeta from a RequestTracker."""
-        if save_partial_tail:
-            assert num_prompt_tokens is not None
         if block_hashes is None:
             block_hashes = []
         input_token_len = tracker.token_len
@@ -321,19 +283,10 @@ class ReqMeta:
         num_tokens_to_save = save_token_len // block_size * block_size
         num_tokens_to_save = min(
             num_tokens_to_save,
-            len(block_hashes) * hash_block_size // block_size * block_size,
+            len(block_hashes) * block_size,
         )
 
-        publish_tail = (
-            save_partial_tail
-            and not tracker.partial_tail_sent
-            and num_prompt_tokens is not None
-            and 0 < num_prompt_tokens <= input_token_len
-            and tracker.max_offload_tokens != 0
-        )
-        skip_save = skip_save or (
-            num_tokens_to_save < chunk_boundary and not publish_tail
-        )
+        skip_save = skip_save or num_tokens_to_save < chunk_boundary
         # A ReqMeta must never carry both a save AND a load.
         # The save would also be wasted work — the bytes are being looked up
         # in the store right now. Later cached_reqs steps save new tokens
@@ -345,7 +298,6 @@ class ReqMeta:
 
         if not skip_save:
             tracker.num_saved_tokens = num_tokens_to_save
-            tracker.partial_tail_sent |= publish_tail
 
         token_ids = None
         if tracker.token_ids and not skip_save:
@@ -380,7 +332,6 @@ class ReqMeta:
             num_prompt_tokens=num_prompt_tokens,
             prefill_end_tokens=tracker.prefill_end_tokens,
             completed_token_len=input_token_len,
-            publish_partial_tail=publish_tail and not skip_save,
             max_offload_tokens=tracker.max_offload_tokens,
         )
 

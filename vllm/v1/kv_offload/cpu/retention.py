@@ -3,7 +3,7 @@
 import heapq
 import time
 from collections import Counter
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, Sequence, Set
 from dataclasses import dataclass
 from typing import NamedTuple
 
@@ -241,6 +241,9 @@ class RetentionLeases:
         sees the resident retained set shrink.
         """
         self._retained_resident.discard(key)
+
+    def retained_keys(self) -> Set[OffloadKey]:
+        return self._retained_resident
 
     @property
     def resident_retained(self) -> int:

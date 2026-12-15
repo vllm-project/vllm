@@ -101,7 +101,6 @@ def create_scheduler(max_model_len: int = 1024) -> Scheduler:
         collect_stats=True,
         structured_output_manager=StructuredOutputManager(vllm_config),
         block_size=16,
-        hash_block_size=16,
     )
 
 
@@ -425,18 +424,18 @@ class TestStreamingScheduler(unittest.TestCase):
         block_hashes (#49377)."""
         init_none_hash(sha256)
         scheduler = create_scheduler()
-        hash_block_size = scheduler.hash_block_size
+        block_size = scheduler.block_size
 
-        # hash_block_size - 1 prompt tokens, so the discarded sampled token
+        # block_size - 1 prompt tokens, so the discarded sampled token
         # completes hash block 0.
-        prompt = list(range(1, hash_block_size))
+        prompt = list(range(1, block_size))
         discarded_token = 999
         session = Request(
             request_id="session",
             prompt_token_ids=list(prompt),
             sampling_params=SamplingParams(max_tokens=16),
             pooling_params=None,
-            block_hasher=get_request_block_hasher(hash_block_size, sha256),
+            block_hasher=get_request_block_hasher(block_size, sha256),
             resumable=True,
         )
         session.append_output_token_ids(discarded_token)

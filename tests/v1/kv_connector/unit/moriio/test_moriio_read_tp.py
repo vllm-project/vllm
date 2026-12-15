@@ -101,7 +101,7 @@ def _metadata(rank: Rank) -> MoRIIOAgentMetadata:
         engine_id="prefill",
         agent_metadata=b"",
         kv_caches_base_addr=[],
-        num_blocks=NUM_BLOCKS,
+        num_blocks=dict.fromkeys(worker.attention_block_sizes, NUM_BLOCKS),
         block_len=0,
         attn_backend_name="test",
         kv_head_layouts={
@@ -176,6 +176,7 @@ def _make_reader(
     worker._num_attn_transfer_groups = (
         len(set(worker.layer_to_group.values())) - worker._num_mamba_transfer_groups
     )
+    worker._read_group_ids = list(range(len(set(worker.layer_to_group.values()))))
     # _groups() puts attention groups before mamba, as the READ payload does.
     worker._hybrid_payload_index_by_layer = dict(worker.layer_to_group)
     worker.moriio_config = SimpleNamespace(
@@ -583,7 +584,9 @@ def test_failed_read_releases_every_holder(monkeypatch):
     # A failed read is a load error, not a completion.
     assert consumer.worker._pop_done_transfers() == set()
     assert sorted(p for p, _, _ in released) == [0, 1]
-    assert consumer.worker._invalid_block_ids == set(DECODE_BLOCKS["full"])
+    assert consumer.worker._invalid_block_ids == {
+        (0, bid) for bid in DECODE_BLOCKS["full"]
+    }
 
 
 def _fail_handshakes_to(worker, bad_host: str, monkeypatch) -> None:
@@ -621,6 +624,7 @@ def test_failed_handshake_fails_only_its_requests(monkeypatch):
     worker._ready_requests = queue.Queue()
     worker.load_ready_flag = {}
     metadata = MoRIIOConnectorMetadata()
+    worker._read_group_ids = [2]
     metadata.reqs_to_recv["req-bad"] = dataclasses.replace(
         _meta(["full"], 2),
         transfer_id="t-bad",
@@ -632,7 +636,7 @@ def test_failed_handshake_fails_only_its_requests(monkeypatch):
     worker.start_load_kv(metadata)
     worker._handshake_initiation_executor.shutdown()
 
-    assert worker._invalid_block_ids == {90, 91}
+    assert worker._invalid_block_ids == {(2, 90), (2, 91)}
     assert sorted(s for s in sent if s[0] == "t-bad") == [
         ("t-bad", "bad", 0),
         ("t-bad", "bad", 1),
@@ -684,13 +688,15 @@ def test_tp_vote_fails_an_engine_another_rank_could_not_reach(monkeypatch):
         return meta
 
     meta = step("req-0", vote=0)
-    assert worker._invalid_block_ids == set(meta.local_block_ids[0])
+    assert worker._invalid_block_ids == {(0, bid) for bid in meta.local_block_ids[0]}
     assert worker._pop_done_transfers() == set()
     assert worker._eager_handshaked_engines == set()
 
     for i in range(MoRIIOConstants.HANDSHAKE_FAILURE_COOLDOWN):
         meta = step(f"req-cooldown-{i}", vote=2)
-        assert worker._invalid_block_ids == set(meta.local_block_ids[0])
+        assert worker._invalid_block_ids == {
+            (0, bid) for bid in meta.local_block_ids[0]
+        }
     assert len(handshakes) == 1
 
     released.clear()

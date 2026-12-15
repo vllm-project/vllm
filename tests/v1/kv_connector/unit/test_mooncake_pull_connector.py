@@ -650,7 +650,7 @@ async def test_pull_reads_and_reuses_a_validated_layout(pair):
     pair.ready("xfer-3", "p-req-3", [[5]])
     pair.read({"d-req-3": ("xfer-3", [[13]])})
     assert await wait_for(lambda: finished_recved(decoder)) == {"d-req-3"}
-    assert decoder.get_block_ids_with_load_errors() == {13}
+    assert decoder.get_block_ids_with_load_errors() == {(0, 13)}
     assert worker_addr not in decoder._peer_layouts
 
     pair.ready("xfer-4", "p-req-4", [[6]])
@@ -834,7 +834,7 @@ async def test_cancelled_read_reports_only_after_the_engine_returns(
         gate.set()
 
         assert await wait_for(lambda: finished_recved(decoder)) == {"d-req-cancel"}
-        assert decoder.get_block_ids_with_load_errors() == {10}
+        assert decoder.get_block_ids_with_load_errors() == {(0, 10)}
         assert await wait_for(lambda: finished_sent(producer)) == {"p-req-cancel"}
 
 
@@ -887,7 +887,7 @@ async def test_abort_before_pull_fails_at_once_without_a_placeholder(pair):
     assert await wait_for(lambda: finished_recved(pair.decoder), timeout=3.0) == {
         "d-req-gone"
     }
-    assert pair.decoder.get_block_ids_with_load_errors() == {10}
+    assert pair.decoder.get_block_ids_with_load_errors() == {(0, 10)}
     assert "xfer-gone" not in producer.reqs_need_send
 
 
@@ -930,7 +930,7 @@ async def test_decoder_rejects_an_unaddressable_layout(
         pair.read({"d-req-size": ("xfer-size", [[10]])})
 
         assert await wait_for(lambda: finished_recved(decoder)) == {"d-req-size"}
-        assert decoder.get_block_ids_with_load_errors() == {10}
+        assert decoder.get_block_ids_with_load_errors() == {(0, 10)}
         assert pair.engine.reads == []
         assert not decoder._peer_layouts
         if hands_out_blocks:
@@ -1006,7 +1006,7 @@ async def test_concurrent_layout_eviction_does_not_fail_inflight_waves(pair):
         "d-req-b",
         "d-req-c",
     }
-    assert decoder.get_block_ids_with_load_errors() == {12}
+    assert decoder.get_block_ids_with_load_errors() == {(0, 12)}
     assert decoder._peer_layouts[worker_addr] is new_layout
     assert pair.decoder_kv[10].tolist() == [3] * pair.decoder_block_bytes
     assert pair.decoder_kv[11].tolist() == [4] * pair.decoder_block_bytes
@@ -1065,7 +1065,7 @@ async def test_wave_error_drains_remaining_waves_and_preserves_completed_wave(pa
         "d-req-b",
         "d-req-c",
     }
-    assert decoder.get_block_ids_with_load_errors() == {11}
+    assert decoder.get_block_ids_with_load_errors() == {(0, 11)}
     assert pair.decoder_kv[10].tolist() == [3] * pair.decoder_block_bytes
     assert pair.decoder_kv[12].tolist() == [5] * pair.decoder_block_bytes
     assert await wait_for(
@@ -1101,7 +1101,7 @@ async def test_finish_without_resolving_a_request_fails_it(pair):
     pair.read({"d-req-missing": ("xfer-missing", [[10]])})
 
     assert await wait_for(lambda: finished_recved(decoder)) == {"d-req-missing"}
-    assert decoder.get_block_ids_with_load_errors() == {10}
+    assert decoder.get_block_ids_with_load_errors() == {(0, 10)}
 
 
 def test_read_leases_rejects_expired_renew_and_report():
@@ -1155,7 +1155,7 @@ async def test_expired_read_lease_fails_instead_of_accepting_overwritten_kv(pair
     gate.set()
 
     assert await wait_for(lambda: finished_recved(decoder)) == {"d-req-stale"}
-    assert decoder.get_block_ids_with_load_errors() == {10}
+    assert decoder.get_block_ids_with_load_errors() == {(0, 10)}
 
 
 @pytest.mark.asyncio
@@ -1176,4 +1176,4 @@ async def test_missing_done_ack_fails_unconfirmed_request_within_timeout(pair):
     assert await wait_for(lambda: finished_recved(decoder), timeout=3.0) == {
         "d-req-no-ack"
     }
-    assert decoder.get_block_ids_with_load_errors() == {10}
+    assert decoder.get_block_ids_with_load_errors() == {(0, 10)}

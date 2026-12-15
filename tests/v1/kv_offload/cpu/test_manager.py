@@ -28,6 +28,7 @@ from vllm.v1.kv_offload.cpu.policies.arc import ARCCachePolicy
 from vllm.v1.kv_offload.cpu.policies.base import CachePolicy, ChunkStatus
 from vllm.v1.kv_offload.cpu.policies.factory import CachePolicyFactory
 from vllm.v1.kv_offload.cpu.policies.lru import LRUCachePolicy
+from vllm.v1.kv_offload.cpu.slab_allocator import CPUSlabAllocator
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 
 
@@ -843,6 +844,28 @@ def test_cpu_manager():
         expected_stores=({3, 4, 5}, {6, 7, 8}),
         expected_evictions=({4, 5, 3}, {8}, {9}),
     )
+
+
+def test_load_preserves_slots_in_disjoint_slabs():
+    manager = CPUOffloadingManager(
+        num_chunks=2, slab_allocator=CPUSlabAllocator(2, {0: 2, 1: 1})
+    )
+    keys = [
+        make_offload_key(b"a", 0),
+        make_offload_key(b"b", 1),
+        make_offload_key(b"c", 0),
+    ]
+    trigger = StoreTrigger.ON_COMPUTE
+    store = manager.prepare_store(keys, _EMPTY_REQ_CTX, trigger=trigger)
+    assert store is not None and store.keys_to_store == keys
+    assert isinstance(store.store_spec, CPULoadStoreSpec)
+    a, b, c = store.store_spec.chunk_ids
+    assert a != c and a // 2 == c // 2 != b
+    manager.complete_store(keys, _EMPTY_REQ_CTX, trigger=trigger)
+    load = manager.prepare_load(keys[::-1], _EMPTY_REQ_CTX)
+    assert isinstance(load, CPULoadStoreSpec)
+    assert list(load.chunk_ids) == [c, b, a]
+    manager.complete_load(keys, _EMPTY_REQ_CTX)
 
 
 def test_prepare_load_preserves_key_order():

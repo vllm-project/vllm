@@ -463,7 +463,6 @@ def dense_kv_cache_views(
     num_blocks: int,
     num_layers: int,
     layout: KVCacheLayout,
-    kernel_block_size: int | None = None,
 ) -> list[torch.Tensor]:
     """`create_kv_cache_views` for a dense allocation of `num_layers` layers."""
     tensor = dense_kv_cache_tensor(raw, spec, num_blocks, num_layers, layout)
@@ -473,5 +472,4 @@ def dense_kv_cache_views(
         num_blocks,
         layout,
         tensor,
-        kernel_block_size=kernel_block_size,
     )

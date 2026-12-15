@@ -32,7 +32,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.metrics import (
 )
 from vllm.logger import init_logger
 from vllm.v1.attention.backend import AttentionMetadata
-from vllm.v1.core.kv_cache_utils import resolve_kv_cache_block_sizes
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.single_type_kv_cache_manager import (
     FullAttentionManager,
@@ -246,9 +245,7 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         self._range_load = load_policy == "range_aware"
         self._scheduler_block_size = None
         if self._range_load:
-            self._scheduler_block_size, _ = resolve_kv_cache_block_sizes(
-                kv_cache_config, vllm_config
-            )
+            self._scheduler_block_size = kv_cache_config.block_size
         self._all_support_hma = MultiConnector.all_children_support_hma(
             vllm_config.kv_transfer_config
         )
@@ -577,8 +574,8 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
             del self._async_load_progress[req_id]
         return results
 
-    def get_block_ids_with_load_errors(self) -> set[int]:
-        agg_block_ids: set[int] = set()
+    def get_block_ids_with_load_errors(self) -> set[tuple[int, int]]:
+        agg_block_ids: set[tuple[int, int]] = set()
         for c in self._connectors:
             agg_block_ids |= c.get_block_ids_with_load_errors()
         return agg_block_ids
@@ -1077,18 +1074,6 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
             request,
             lambda c: c.request_finished(request, blocks),
         )
-
-    def register_finished_partial_tail(
-        self,
-        request: "Request",
-        block_ids: tuple[list[int], ...],
-        partial_tail_offloads: list[tuple[int, int, int]],
-    ) -> bool:
-        accepted = [
-            c.register_finished_partial_tail(request, block_ids, partial_tail_offloads)
-            for c in self._connectors
-        ]
-        return any(accepted)
 
     def request_finished_all_groups(
         self,

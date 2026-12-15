@@ -122,7 +122,7 @@ def _kv_cache_config(
         num_blocks=NUM_BLOCKS,
         kv_cache_tensors=[],
         kv_cache_groups=groups,
-        hash_block_size=block_size * dcp_size,
+        block_size=block_size * dcp_size,
     )
 
 
@@ -925,7 +925,7 @@ def test_loads_reported_failed_are_not_verified():
         sched._recvs[req_id] = _Pending(
             KVChecksumBlocks(num_tokens=2 * BLOCK_SIZE, groups={0: (0, block_ids)})
         )
-    output = KVConnectorOutput(invalid_block_ids={2}, failed_recving={"failed"})
+    output = KVConnectorOutput(invalid_block_ids={(0, 2)}, failed_recving={"failed"})
     sched.update_from_output(output)
     assert output.failed_recving == {"failed"}
     output = KVConnectorOutput(finished_recving={"invalid", "unverified", "failed"})

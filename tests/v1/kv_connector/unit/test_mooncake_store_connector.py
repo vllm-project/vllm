@@ -4,7 +4,6 @@
 import threading
 import time
 from types import SimpleNamespace
-from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -16,6 +15,7 @@ from tests.v1.kv_connector.unit.offloading_connector.utils import (
     make_kv_cache_group,
     mamba_layer,
 )
+from tests.v1.kv_connector.unit.test_mooncake_store_scheduler import _pool_kv_manager
 from tests.v1.kv_connector.unit.test_multi_connector import _lookahead_connector_config
 from vllm import SamplingParams
 from vllm.config import KVEventsConfig, set_current_vllm_config
@@ -373,7 +373,7 @@ def test_worker_methods_delegate_to_store_worker():
 
     worker = mock_worker_cls.return_value
     worker.get_finished.return_value = ({"req-1"}, {"req-2"})
-    worker.get_block_ids_with_load_errors.return_value = {3, 4}
+    worker.get_block_ids_with_load_errors.return_value = {(0, 3), (0, 4)}
     connector.bind_connector_metadata(metadata)
 
     connector.register_kv_caches(kv_caches)
@@ -388,7 +388,7 @@ def test_worker_methods_delegate_to_store_worker():
     worker.get_finished.assert_called_once_with(finished_req_ids, metadata)
     assert result == ({"req-1"}, {"req-2"})
     worker.get_block_ids_with_load_errors.assert_called_once_with()
-    assert invalid_block_ids == {3, 4}
+    assert invalid_block_ids == {(0, 3), (0, 4)}
 
 
 def test_get_transfer_results_delegates_to_store_worker():
@@ -1475,12 +1475,8 @@ def test_finish_during_prefill_saves_only_completed_kv(
         connector = mooncake_store_connector.MooncakeStoreConnector(
             config, KVConnectorRole.SCHEDULER, _make_kv_cache_config()
         )
-    pool = BlockPool(num_gpu_blocks=16, enable_caching=True, hash_block_size=16)
-    kv_mgr: Any = SimpleNamespace(
-        touch_block_ids=lambda ids: pool.touch([pool.blocks[bid] for bid in ids]),
-        free_block_ids=lambda ids: pool.free_blocks(pool.blocks[bid] for bid in ids),
-    )
-    connector.bind_kv_cache_manager(kv_mgr)
+    pool = BlockPool(num_gpu_blocks=16, enable_caching=True, block_size=16)
+    connector.bind_kv_cache_manager(_pool_kv_manager(pool))
     owned = pool.get_new_blocks(2)
     block_ids = ([b.block_id for b in owned],)
     init_none_hash(sha256)
@@ -1555,20 +1551,18 @@ def test_finish_during_prefill_saves_only_completed_kv(
 
 
 @pytest.mark.cpu_test
-@pytest.mark.parametrize("tail_first", [False, True])
-@pytest.mark.parametrize("tail_completes_first", [False, True])
+@pytest.mark.parametrize("checkpoint_completes_first", [False, True])
 @pytest.mark.parametrize("stale_in_flight_tokens", [0, 2])
 def test_finish_preserves_both_store_jobs_and_releases_their_own_blocks(
-    tail_first, tail_completes_first, stale_in_flight_tokens
+    checkpoint_completes_first, stale_in_flight_tokens
 ):
     """One request can finish with both a checkpoint and newly hashed KV."""
     config = _make_vllm_config()
-    config.cache_config.prefix_match_unit = 4
     set_mtp_config(config)
     kv_config = KVCacheConfig(
         num_blocks=32,
+        block_size=16,
         kv_cache_tensors=[],
-        cache_hit_alignment_tokens=4,
         kv_cache_groups=[
             make_kv_cache_group(
                 ["attn"],
@@ -1596,13 +1590,11 @@ def test_finish_preserves_both_store_jobs_and_releases_their_own_blocks(
             KVConnectorRole.SCHEDULER,
             kv_config,
         )
-    pool = BlockPool(num_gpu_blocks=32, enable_caching=True, hash_block_size=4)
-    kv_mgr: Any = SimpleNamespace(
-        touch_block_ids=lambda ids: pool.touch([pool.blocks[bid] for bid in ids]),
-        free_block_ids=lambda ids: pool.free_blocks(pool.blocks[bid] for bid in ids),
+    pool = BlockPool(
+        num_gpu_blocks=32, enable_caching=True, block_size=16, blocks_per_slab=(1, 1)
     )
-    connector.bind_kv_cache_manager(kv_mgr)
-    owned = pool.get_new_blocks(3)
+    connector.bind_kv_cache_manager(_pool_kv_manager(pool))
+    owned = pool.get_new_blocks(2) + pool.get_new_blocks(1, 1)
     block_ids = ([b.block_id for b in owned[:2]], [owned[2].block_id])
     init_none_hash(sha256)
     request = Request(
@@ -1610,7 +1602,7 @@ def test_finish_preserves_both_store_jobs_and_releases_their_own_blocks(
         list(range(32)),
         SamplingParams(max_tokens=1),
         None,
-        block_hasher=get_request_block_hasher(4, sha256, 1),
+        block_hasher=get_request_block_hasher(16, sha256, 1),
         resumable=bool(stale_in_flight_tokens),
     )
     connector.update_state_after_alloc(
@@ -1644,36 +1636,35 @@ def test_finish_preserves_both_store_jobs_and_releases_their_own_blocks(
     )
     request.num_computed_tokens = 32
     request.append_output_token_ids(32)
-    assert len(request.block_hashes) == 8
+    assert len(request.block_hashes) == 2
     # A streaming turn has already rolled back its stale in-flight work.
     request.num_in_flight_tokens = stale_in_flight_tokens
     request.num_stale_output_tokens = stale_in_flight_tokens
 
-    def finish_tail():
-        connector.register_finished_partial_tail(
-            request,
-            block_ids,
-            [(1, owned[2].block_id, 28)],
-        )
-
-    if tail_first:
-        finish_tail()
+    checkpoint = SchedulerOutput.make_empty()
+    checkpoint.kv_connector_block_state = KVConnectorBlockState(
+        {request.request_id},
+        lambda _: block_ids,
+        {request.request_id: [(1, owned[2].block_id, 32)]},
+    )
+    checkpoint_meta = connector.build_connector_meta(checkpoint)
+    assert isinstance(checkpoint_meta, MooncakeStoreConnectorMetadata)
+    [checkpoint_job] = checkpoint_meta.requests
     connector.request_finished_all_groups(request, block_ids)
-    if not tail_first:
-        finish_tail()
     pool.free_blocks(owned)
-    assert [b.ref_cnt for b in owned] == [1, 2, 1]
+    assert [b.ref_cnt for b in owned] == [1, 1, 1]
 
     out = SchedulerOutput.make_empty()
     out.finished_req_ids = {request.request_id}
     final = connector.build_connector_meta(out)
     assert isinstance(final, MooncakeStoreConnectorMetadata)
-    assert sorted(m.token_len_chunk for m in final.requests) == [0, 32]
-    assert len({m.store_job_id for m in final.requests}) == 2
-    tail_job = next(m for m in final.requests if m.token_len_chunk == 0)
-    full_job = next(m for m in final.requests if m.token_len_chunk == 32)
+    [full_job] = final.requests
+    assert full_job.token_len_chunk == 32
+    assert checkpoint_job.store_job_id != full_job.store_job_id
     first_job, second_job = (
-        (tail_job, full_job) if tail_completes_first else (full_job, tail_job)
+        (checkpoint_job, full_job)
+        if checkpoint_completes_first
+        else (full_job, checkpoint_job)
     )
     assert first_job.store_job_id is not None
     assert second_job.store_job_id is not None
@@ -1685,7 +1676,7 @@ def test_finish_preserves_both_store_jobs_and_releases_their_own_blocks(
         )
     )
     assert [b.ref_cnt for b in owned] == (
-        [1, 1, 0] if tail_completes_first else [0, 1, 1]
+        [1, 1, 0] if checkpoint_completes_first else [0, 0, 1]
     )
     connector.update_connector_output(
         KVConnectorOutput(

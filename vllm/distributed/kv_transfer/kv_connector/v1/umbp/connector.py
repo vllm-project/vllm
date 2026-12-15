@@ -367,17 +367,6 @@ class UMBPStoreConnector(KVConnectorBase_V1, SupportsHMA):
         assert self.connector_scheduler is not None
         return self.connector_scheduler.request_finished(request, block_ids)
 
-    def register_finished_partial_tail(
-        self,
-        request: Request,
-        block_ids: tuple[list[int], ...],
-        partial_tail_offloads: list[tuple[int, int, int]],
-    ) -> bool:
-        assert self.connector_scheduler is not None
-        return self.connector_scheduler.register_finished_partial_tail(
-            request, block_ids, partial_tail_offloads
-        )
-
     def update_connector_output(self, connector_output: Any) -> None:
         assert self.connector_scheduler is not None
         events = connector_output.kv_cache_events
@@ -483,7 +472,7 @@ class UMBPStoreConnector(KVConnectorBase_V1, SupportsHMA):
             failed_recving=self.connector_worker.get_failed_recving(),
         )
 
-    def get_block_ids_with_load_errors(self) -> set[int]:
+    def get_block_ids_with_load_errors(self) -> set[tuple[int, int]]:
         assert self.connector_worker is not None
         return self.connector_worker.get_block_ids_with_load_errors()
 

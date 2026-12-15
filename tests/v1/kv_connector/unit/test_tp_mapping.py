@@ -119,7 +119,6 @@ def _worker(
     ]
     worker.block_stride_per_layer = list(worker.block_len_per_layer)
     worker.region_num_blocks = [8] * len(layers)
-    worker._physical_blocks_per_group = [1] * len(layers)
     worker._group_spec_types = tuple(
         type(spec) for spec in worker._layer_specs.values()
     )
@@ -157,13 +156,12 @@ def _remote_meta(
         agent_metadata=b"",
         kv_caches_base_addr=[0x10_000 * (i + 1) for i in range(len(block_lens))],
         device_id=0,
-        num_blocks=8,
+        region_num_blocks=[8] * len(block_lens),
         block_lens=block_lens,
         block_strides=block_lens,
         kv_cache_layout="LBHNC",
         block_size=block_size,
         attn_backend_name="",
-        physical_blocks_per_group=[1] * len(block_lens),
         region_members=worker.region_members,
     )
 
@@ -317,7 +315,7 @@ def test_pull_reads_each_block_once_from_a_rank_holding_it(
     for tp_rank in range(tp_size):
         worker = _worker(tp_rank, tp_size, _MLA, dcp_size=dcp_size)
         worker.dcp_size, worker.dcp_rank = dcp_size, tp_rank % dcp_size
-        worker._remote_physical_blocks_per_group = {_ENGINE: [1]}
+        worker._remote_group_splits = {_ENGINE: [1]}
         worker.transfer_topo.register_remote_engine(  # type: ignore[union-attr]
             _ENGINE,
             EngineTransferInfo(
@@ -336,7 +334,6 @@ def test_pull_reads_each_block_once_from_a_rank_holding_it(
             local, remote, _ = worker._pair_blocks(
                 _ENGINE,
                 remote_rank,
-                0,
                 list(local_ids),
                 0,
                 list(range(100, 100 + num_remote_ids)),

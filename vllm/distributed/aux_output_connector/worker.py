@@ -329,8 +329,8 @@ class InlineAuxOutputWorkerConnector(AuxOutputWorkerConnector):
         vllm_config = self._vllm_config
         shape_per_token = self._capturer.shape_per_token
         dtype: np.dtype[Any] = np.dtype(self._capturer.output_dtype_name)
-        num_objects, hash_block_size = retained_objects(vllm_config, kv_cache_config)
-        block_nbytes = hash_block_size * int(np.prod(shape_per_token)) * dtype.itemsize
+        num_objects, block_size = retained_objects(vllm_config, kv_cache_config)
+        block_nbytes = block_size * int(np.prod(shape_per_token)) * dtype.itemsize
         max_bytes = num_objects * block_nbytes
         self._store = BackgroundBlockObjectStore(
             BlockObjectStore(max_bytes=max_bytes, object_nbytes=block_nbytes),
@@ -339,7 +339,7 @@ class InlineAuxOutputWorkerConnector(AuxOutputWorkerConnector):
         self._buffer = RoutedExpertsBuffer(
             dtype,
             shape_per_token,
-            hash_block_size,
+            block_size,
             vllm_config.scheduler_config.max_num_seqs,
             vllm_config.scheduler_config.max_num_batched_tokens,
             vllm_config.max_concurrent_batches,

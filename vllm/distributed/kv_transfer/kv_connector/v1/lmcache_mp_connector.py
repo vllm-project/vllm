@@ -870,7 +870,7 @@ class LMCacheMPConnectorUpstream(KVConnectorBase_V1, SupportsHMA):
 
             # Boundary-state blocks pinned for each request's unfull-chunk
             # stores, released once the request's stores finish.
-            self._pinned_boundary_state_blocks: dict[str, list[int]] = {}
+            self._pinned_boundary_state_blocks: dict[str, list[tuple[int, int]]] = {}
         elif self.role == KVConnectorRole.WORKER:
             # Node routing: a worker connects only to its local LMCache server.
             # Global ranks are assigned to nodes in contiguous blocks:
@@ -953,11 +953,8 @@ class LMCacheMPConnectorUpstream(KVConnectorBase_V1, SupportsHMA):
                     "lmcache.mp.save_unfull_chunk with align-mode Mamba needs a "
                     "vLLM that hands boundary states to connectors"
                 )
-            from vllm.v1.core.kv_cache_utils import resolve_kv_cache_block_sizes
 
-            _, self._unfull_chunk_grid = resolve_kv_cache_block_sizes(
-                kv_cache_config, vllm_config
-            )
+            self._unfull_chunk_grid = kv_cache_config.block_size
         if self.role == KVConnectorRole.SCHEDULER:
             # Chunk boundaries must land on every group's paged-chunk
             # boundary so per-group block-id slicing stays aligned.
@@ -1310,7 +1307,7 @@ class LMCacheMPConnectorUpstream(KVConnectorBase_V1, SupportsHMA):
             )
         return None
 
-    def get_block_ids_with_load_errors(self) -> set[int]:
+    def get_block_ids_with_load_errors(self) -> set[tuple[int, int]]:
         """Get failed block IDs for single-group or legacy vLLM recovery.
 
         Returns:
@@ -1330,7 +1327,9 @@ class LMCacheMPConnectorUpstream(KVConnectorBase_V1, SupportsHMA):
         """
         if self._report_request_errors:
             return set()
-        return self.worker_adapter.get_block_ids_with_load_errors()
+        return self._group_load_errors(
+            self.worker_adapter.get_block_ids_with_load_errors()
+        )
 
     def shutdown(self) -> None:
         """Shutdown the connector. This is called when the owning process
@@ -2282,10 +2281,16 @@ class LMCacheMPConnectorUpstream(KVConnectorBase_V1, SupportsHMA):
             self._boundary_state_groups,
         ):
             if kv_cache_manager is not None and boundary_state_block_ids:
-                kv_cache_manager.touch_block_ids(boundary_state_block_ids)
+                keys = [
+                    (group, bid)
+                    for by_group in boundary_state_blocks.values()
+                    for group, bid in by_group.items()
+                    if bid in boundary_state_block_ids
+                ]
+                kv_cache_manager.touch_block_ids(keys)
                 self._pinned_boundary_state_blocks.setdefault(
                     tracker.request_id, []
-                ).extend(boundary_state_block_ids)
+                ).extend(keys)
             metadata.add_request_metadata(r_meta)
             tracker.store_scheduled = True
 

@@ -675,7 +675,7 @@ def test_replayssm_precopy_moves_packed_state_and_trackers(
         ),
         block_stride_alignment=16,
     )
-    # Hybrid models pad the Mamba page to the attention page, a multiple of 16.
+    # Exercise a 16-byte-aligned stride with trailing padding.
     spec = replace(spec, page_size_padded=round_up(spec.page_size_bytes, 16) + 128)
     config = SimpleNamespace(
         cache_config=CacheConfig(),
@@ -793,9 +793,10 @@ def test_mamba_groups_support_different_state_specs():
         dtypes=(torch.float16, torch.float32),
         mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
     )
+    conv_shape = (8, 12) if is_conv_state_dim_first() else (12, 8)
     short_conv_spec = MambaSpec(
         block_size=16,
-        shapes=((12, 8),),
+        shapes=(conv_shape,),
         dtypes=(torch.float16,),
         mamba_type=MambaAttentionBackendEnum.SHORT_CONV,
     )
@@ -840,7 +841,7 @@ def test_mamba_groups_support_different_state_specs():
         )
         forward_context[layer_name] = attention
     ple_attention = MagicMock(use_flashinfer_replayssm=False)
-    ple_attention.kv_cache = (torch.empty(8, 12, 8, dtype=torch.float16),)
+    ple_attention.kv_cache = (torch.empty(8, *conv_shape, dtype=torch.float16),)
     forward_context["ple.0"] = ple_attention
     assert gdn_spec_layer_names == kv_cache_config.kv_cache_groups[0].layer_names
 
@@ -868,9 +869,10 @@ def test_mamba_groups_support_mixed_specs_in_uniform_group():
         dtypes=(torch.float16, torch.float32),
         mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
     )
+    conv_shape = (8, 12) if is_conv_state_dim_first() else (12, 8)
     short_conv_spec = MambaSpec(
         block_size=16,
-        shapes=((12, 8),),
+        shapes=(conv_shape,),
         dtypes=(torch.float16,),
         mamba_type=MambaAttentionBackendEnum.SHORT_CONV,
     )
@@ -926,7 +928,7 @@ def test_mamba_groups_support_mixed_specs_in_uniform_group():
         ),
         "ple.0": MagicMock(
             use_flashinfer_replayssm=False,
-            kv_cache=(torch.empty(8, 12, 8, dtype=torch.float16),),
+            kv_cache=(torch.empty(8, *conv_shape, dtype=torch.float16),),
         ),
     }
     ctx = _make_gpu_ctx(cfg, kv_cache_config, torch.device("cpu"), forward_context)

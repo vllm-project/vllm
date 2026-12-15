@@ -144,7 +144,7 @@ def test_hisparse_host_residency_reported_as_hisparse_metrics():
         make_hisparse_kv_cache_config(2, 2),
         max_model_len=128,
         enable_caching=True,
-        hash_block_size=16,
+        scheduler_block_size=16,
         metrics_collector=collector,
     )
     coordinator = get_hisparse_coordinator(manager)
@@ -161,9 +161,9 @@ def test_hisparse_host_residency_reported_as_hisparse_metrics():
             pool.cache_full_blocks(request, [block], 0, 1, 16, 0)
     with patch("time.monotonic_ns", return_value=4_000_000_000):
         host.free_blocks([host.blocks[1]])
-        host.evict_blocks({1})
+        host.evict_blocks({(0, 1)})
     with patch("time.monotonic_ns", return_value=6_000_000_000):
-        device.evict_blocks({1})
+        device.evict_blocks({(0, 1)})
 
     assert collector.drain_events() == [KVCacheEvictionEvent(5.0, 5.0, ())]
     stats = scheduler.get_kv_connector_stats()

@@ -14,7 +14,6 @@ from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.kv_cache_utils import (
     is_mamba_prefix_caching_group,
-    resolve_kv_cache_block_sizes,
 )
 from vllm.v1.core.single_type_kv_cache_manager import (
     SingleTypeKVCacheManager,
@@ -115,7 +114,6 @@ class SchedulerOffloadConfig(NamedTuple):
     tokens_per_hash: int
     num_workers: int
     offload_prompt_only: bool
-    supports_partial_tail: bool
     scheduler_block_size: int
     alignment_tokens: int | None = None
     retention_interval: int | None = None
@@ -126,20 +124,12 @@ class SchedulerOffloadConfig(NamedTuple):
 
     # Lookahead block hashes already cover positions past the computed tokens.
     num_hash_lookahead_tokens: int = 0
-    cache_hit_alignment_tokens: int | None = None
     store_triggers: tuple[StoreTrigger, ...] = (StoreTrigger.ON_COMPUTE,)
 
     @property
     def supports_handoff(self) -> bool:
         """Whether the KV cache manager can hand off state blocks."""
         return any(cfg.requires_cow_source for cfg in self.kv_group_configs)
-
-    @property
-    def partial_tail_block_size(self) -> int:
-        if not self.supports_partial_tail:
-            return 0
-        assert self.alignment_tokens is not None
-        return self.alignment_tokens
 
     @classmethod
     def from_spec(
@@ -177,9 +167,7 @@ class SchedulerOffloadConfig(NamedTuple):
 
         retention_interval = vllm_config.cache_config.prefix_cache_retention_interval
         # Same common grid Core rounds the retained decode state to.
-        scheduler_block_size, _ = resolve_kv_cache_block_sizes(
-            kv_cache_config, vllm_config
-        )
+        scheduler_block_size = kv_cache_config.block_size
 
         kv_group_configs_list: list[GroupOffloadConfig] = []
         for group in spec.config.groups:
@@ -203,36 +191,16 @@ class SchedulerOffloadConfig(NamedTuple):
                 )
             )
         kv_group_configs = tuple(kv_group_configs_list)
-        has_partial_recurrent_group = any(
+        has_recurrent_group = any(
             config.requires_cow_source for config in kv_group_configs
         )
         store_triggers = spec.store_triggers
-        if StoreTrigger.ON_PREEMPTION in store_triggers and has_partial_recurrent_group:
+        if StoreTrigger.ON_PREEMPTION in store_triggers and has_recurrent_group:
             raise ValueError(
                 "store_trigger='on_preemption' is not supported for models with "
                 "Mamba prefix-caching KV cache groups."
             )
-        # Store sub-block tails only when core can reuse them. Recurrent blocks
-        # stay unsharded under DCP and must divide the full-attention chunk.
         dcp_world_size = vllm_config.parallel_config.decode_context_parallel_size
-        cache_hit_alignment = kv_cache_config.cache_hit_alignment_tokens
-        supports_partial_tail = (
-            spec.blocks_per_chunk == 1
-            and alignment_tokens is not None
-            and cache_hit_alignment is not None
-            and cache_hit_alignment < alignment_tokens
-            and has_partial_recurrent_group
-            and all(
-                config.sliding_window_size_in_chunks is None
-                or (
-                    config.requires_cow_source
-                    and alignment_tokens % config.tokens_per_block == 0
-                    and config.tokens_per_block % spec.tokens_per_hash == 0
-                )
-                for config in kv_group_configs
-            )
-            and spec.tokens_per_hash % dcp_world_size == 0
-        )
 
         if retention_interval is not None and retention_interval != 0:
             if kv_cache_config.has_mamba_layers:
@@ -258,7 +226,7 @@ class SchedulerOffloadConfig(NamedTuple):
 
         # Per-step KV bytes (per worker) loaded within the step (0 disables).
         sync_load_budget_bytes = int(spec.extra_config.get("sync_load_budget_bytes", 0))
-        if sync_load_budget_bytes and has_partial_recurrent_group:
+        if sync_load_budget_bytes and has_recurrent_group:
             # Sync loads are not yet ordered before the Mamba state pre-copy (#70632).
             logger.warning_once(
                 "sync_load_budget_bytes=%d is not supported for models with "
@@ -273,7 +241,6 @@ class SchedulerOffloadConfig(NamedTuple):
             blocks_per_chunk=spec.blocks_per_chunk,
             tokens_per_hash=spec.tokens_per_hash,
             offload_prompt_only=spec.offload_prompt_only,
-            supports_partial_tail=supports_partial_tail,
             alignment_tokens=alignment_tokens,
             retention_interval=retention_interval,
             dcp_world_size=dcp_world_size,
@@ -290,7 +257,6 @@ class SchedulerOffloadConfig(NamedTuple):
                 )
             ),
             num_hash_lookahead_tokens=vllm_config.num_hash_lookahead_tokens,
-            cache_hit_alignment_tokens=cache_hit_alignment,
             scheduler_block_size=scheduler_block_size,
             store_triggers=store_triggers,
         )
@@ -517,9 +483,6 @@ class RequestOffloadState:
     # time.monotonic() of this request's first deferred offload lookup;
     # None once consumed (observed) or while no lookup is pending.
     deferred_lookup_start_time: float | None = None
-    # Fine-grained token boundary selected beyond the last complete offload
-    # chunk. It is consumed when the corresponding load is scheduled.
-    partial_tail_boundary: int | None = None
     # The last walk's full-attention hit boundary, so a refused commit can
     # still pin the junction for the recompute.
     junction_boundary: int | None = None

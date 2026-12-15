@@ -3,7 +3,7 @@
 """KV blocks of a benchmark case: initialization and the blocks a step writes.
 
 Only the case's blocks are touched, group by group: groups can alias one
-allocation with different layouts, and the batch builder keeps their block IDs
+allocation with different layouts, and the batch builder keeps their slabs
 disjoint. Zero KV times within a few percent of random KV, even for sparse
 attention (DeepSeek-V4.1, ~100K context), so zeros are the only init for now.
 """
@@ -29,23 +29,11 @@ def _tensors(kv_cache) -> Iterator[torch.Tensor]:
             yield from _tensors(item)
 
 
-def _block_dim(tensor: torch.Tensor, num_blocks: int) -> tuple[int, int]:
-    """Return (block dim, kernel blocks per allocator block)."""
-    for dim in range(min(2, tensor.dim())):
-        if tensor.shape[dim] >= num_blocks and tensor.shape[dim] % num_blocks == 0:
-            return dim, tensor.shape[dim] // num_blocks
-    raise ValueError(f"No block dim of size {num_blocks} in {tuple(tensor.shape)}")
-
-
 def _group_tensors(
-    kv_caches: dict[str, Any], group: "AttentionGroup", num_blocks: int
+    kv_caches: dict[str, Any], group: "AttentionGroup"
 ) -> Iterator[torch.Tensor]:
     for name in group.layer_names:
-        cache = kv_caches.get(name)
-        if group.kernel_block_stride:
-            assert isinstance(cache, torch.Tensor)
-            cache = group.map_kv_cache_to_manager_blocks(cache, num_blocks)
-        yield from _tensors(cache)
+        yield from _tensors(kv_caches.get(name))
 
 
 @torch.inference_mode()
@@ -53,21 +41,18 @@ def zero_kv_blocks(
     kv_caches: dict[str, Any],
     attn_groups: list["AttentionGroup"],
     batch: BenchBatch,
-    num_blocks: int,
 ) -> None:
     for group in attn_groups:
         ranges = batch.group_block_ranges[group.kv_cache_group_id]
-        for tensor in _group_tensors(kv_caches, group, num_blocks):
-            dim, factor = _block_dim(tensor, num_blocks)
+        for tensor in _group_tensors(kv_caches, group):
             for begin, end in ranges:
-                tensor.narrow(dim, begin * factor, (end - begin) * factor).zero_()
+                tensor[begin:end].zero_()
 
 
 def touched_kv_views(
     kv_caches: dict[str, Any],
     attn_groups: list["AttentionGroup"],
     batch: BenchBatch,
-    num_blocks: int,
     dcp_size: int,
     lookahead: int = 0,
 ) -> list[torch.Tensor]:
@@ -79,13 +64,12 @@ def touched_kv_views(
     for group in attn_groups:
         ranges = batch.group_block_ranges[group.kv_cache_group_id]
         block_size = kv_block_size(group.kv_cache_spec, dcp_size)
-        for tensor in _group_tensors(kv_caches, group, num_blocks):
-            dim, factor = _block_dim(tensor, num_blocks)
+        for tensor in _group_tensors(kv_caches, group):
             for (begin, end), tokens in zip(ranges, scheduled_tokens):
                 first = (
                     begin
                     if isinstance(group.kv_cache_spec, MambaSpec)
                     else max(begin, end - (-(-tokens // block_size) + 2))
                 )
-                views.append(tensor.narrow(dim, first * factor, (end - first) * factor))
+                views.append(tensor[first:end])
     return views

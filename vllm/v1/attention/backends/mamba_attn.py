@@ -12,9 +12,6 @@ from vllm.model_executor.layers.mamba.abstract import (
     get_kv_cache_checkpoint_alignment,
     get_mamba_num_speculative_blocks,
 )
-from vllm.model_executor.layers.mamba.ops.ssu_dispatch import (
-    get_replayssm_align_block_size,
-)
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.attention.backend import (
@@ -576,9 +573,7 @@ class BaseMambaAttentionMetadataBuilder(AttentionMetadataBuilder[M], abc.ABC):
             if cache_config.enable_prefix_caching:
                 # All rows, so a padded full-CUDA-graph batch can reuse it.
                 replayssm_seq_lens_d = common_attn_metadata.seq_lens[:num_reqs]
-                replayssm_align_block_size = get_replayssm_align_block_size(
-                    cache_config, self.kv_cache_spec.block_size
-                )
+                replayssm_align_block_size = self.kv_cache_spec.block_size
 
         if self.use_flashinfer_replayssm and num_decodes > 0:
             assert self.decode_replayssm_scratch is not None

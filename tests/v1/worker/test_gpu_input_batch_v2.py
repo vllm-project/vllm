@@ -30,19 +30,25 @@ def test_dummy_profile_context_preserves_padded_rows():
     device = torch.device(DEVICE)
     buffers = InputBuffers(8, 8, device)
     batch = InputBatch.make_dummy(8, 8, buffers, uniform_token_count=3)
-    blocks = BlockTables([16], 8, 8, [4], device)
+    if current_platform.is_cpu():
+        from vllm.v1.worker.cpu.block_table import CPUBlockTables
+
+        blocks = CPUBlockTables([16], 8, 8, [4], device)
+    else:
+        blocks = BlockTables([16], 8, 8, [4], device)
     tables = blocks.get_dummy_block_tables(batch.num_reqs_after_padding)
     set_dummy_context(
         batch,
         blocks,
         context_len=16,
-        num_kv_blocks_per_group=[64],
+        block_ranges=[range(1, 64)],
         max_model_len=64,
         input_block_tables=tables,
     )
     assert batch.seq_lens.tolist() == [19, 19, 0, 0, 0, 0, 0, 0]
     assert batch.seq_lens_cpu_upper_bound.tolist() == [19, 19, 0, 0, 0, 0, 0, 0]
     assert batch.positions.tolist() == [16, 17, 18, 16, 17, 18, 0, 0]
+    assert tables[0][: batch.num_reqs, :2].tolist() == [[1, 2], [3, 4]]
     assert tables[0][batch.num_reqs :].eq(0).all()
 
 

@@ -299,7 +299,6 @@ def test_qwen3_5_mtp_prefix_cache_reuses_last_safe_block(
         limit_mm_per_prompt={"image": 0, "video": 0},
     ) as runner:
         llm = runner.get_llm()
-        assert llm.llm_engine.vllm_config.cache_config.prefix_match_unit is None
         block_size = (
             llm.llm_engine.vllm_config.cache_config.effective_attention_block_size
         )

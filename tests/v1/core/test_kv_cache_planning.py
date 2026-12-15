@@ -8,7 +8,6 @@ import pytest
 import torch
 
 import vllm.v1.core.kv_cache_planning as kv_cache_planning
-import vllm.v1.core.kv_cache_utils as kv_cache_utils
 from tests.v1.core.utils import (
     chunked_local_layer,
     full_layer,
@@ -64,6 +63,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheGroup,
     KVCacheLayerConfig,
     KVCacheTensor,
+    KVQuantMode,
     MambaSpec,
     MLAAttentionSpec,
     SparseCacheRole,
@@ -170,19 +170,9 @@ def test_hisparse_hma_uses_resolved_gpu_block_size(
         for group in auxiliary_groups
         for spec in group.kv_cache_specs.values()
     )
-    scheduler_block_size, hash_block_size = kv_cache_utils.resolve_kv_cache_block_sizes(
-        cache_config,
-        SimpleNamespace(
-            cache_config=SimpleNamespace(
-                block_size=16,
-                enable_prefix_caching=True,
-                prefix_match_unit=None,
-            ),
-            parallel_config=SimpleNamespace(decode_context_parallel_size=1),
-            kv_transfer_config=object(),
-        ),
-    )
-    assert scheduler_block_size == hash_block_size == gpu_block_size
+    assert {g.block_size for g in cache_config.prefix_cacheable_groups} == {
+        gpu_block_size
+    }
 
 
 def test_hisparse_sparse_full_attention_owns_rank_local_complete_kv(monkeypatch):
@@ -534,6 +524,8 @@ def test_get_kv_cache_configs_multiple_workers():
         expected_3,
     ]
 
+    vllm_config.cache_config.user_specified_block_size = True
+    vllm_config.cache_config.block_size = 16
     # Different workers have different types of layers. This is the case for
     # hybrid models + PP.
     different_type_layer_specs = [
@@ -576,6 +568,7 @@ def test_get_kv_cache_configs_multiple_workers():
                 KVCacheTensor(
                     size=ref_kv_cache_spec.page_size_bytes * 10 * 2,
                     layers=["layer3", "layer4"],
+                    group_id=1,
                     layer_stride=ref_kv_cache_spec.page_size_bytes * 10,
                     block_stride=ref_kv_cache_spec.page_size_bytes,
                 ),
@@ -583,87 +576,6 @@ def test_get_kv_cache_configs_multiple_workers():
             kv_cache_groups=[
                 new_kv_cache_group([], ref_kv_cache_spec),
                 new_kv_cache_group(["layer3", "layer4"], new_sliding_window_layer()),
-            ],
-        ),
-    ]
-
-    # When divided into multiple KVCacheGroups, need to ensure the number of
-    # layers per group is similar.
-    different_type_layer_specs = [
-        {
-            "layer1": new_kv_cache_layer(),
-            "layer2": new_sliding_window_layer(),
-            "layer3": new_sliding_window_layer(),
-        },
-        {
-            "layer4": new_kv_cache_layer(),
-            "layer5": new_sliding_window_layer(),
-            "layer6": new_sliding_window_layer(),
-        },
-    ]
-    kv_cache_configs = get_kv_cache_configs(
-        vllm_config,
-        different_type_layer_specs,
-        [
-            ref_kv_cache_spec.page_size_bytes * 10,
-            ref_kv_cache_spec.page_size_bytes * 10,
-        ],
-    )
-    assert kv_cache_configs == [
-        KVCacheConfig(
-            num_blocks=10,
-            kv_cache_tensors=[
-                KVCacheTensor(
-                    size=ref_kv_cache_spec.page_size_bytes * 10,
-                    layers=["layer1"],
-                    layer_stride=ref_kv_cache_spec.page_size_bytes * 10,
-                    block_stride=ref_kv_cache_spec.page_size_bytes,
-                ),
-                KVCacheTensor(
-                    size=ref_kv_cache_spec.page_size_bytes * 10,
-                    layers=["layer2"],
-                    layer_stride=ref_kv_cache_spec.page_size_bytes * 10,
-                    block_stride=ref_kv_cache_spec.page_size_bytes,
-                ),
-                KVCacheTensor(
-                    size=ref_kv_cache_spec.page_size_bytes * 10,
-                    layers=["layer3"],
-                    layer_stride=ref_kv_cache_spec.page_size_bytes * 10,
-                    block_stride=ref_kv_cache_spec.page_size_bytes,
-                ),
-            ],
-            kv_cache_groups=[
-                new_kv_cache_group(["layer1"], ref_kv_cache_spec),
-                new_kv_cache_group(["layer2"], new_sliding_window_layer()),
-                new_kv_cache_group(["layer3"], new_sliding_window_layer()),
-            ],
-        ),
-        KVCacheConfig(
-            num_blocks=10,
-            kv_cache_tensors=[
-                KVCacheTensor(
-                    size=ref_kv_cache_spec.page_size_bytes * 10,
-                    layers=["layer4"],
-                    layer_stride=ref_kv_cache_spec.page_size_bytes * 10,
-                    block_stride=ref_kv_cache_spec.page_size_bytes,
-                ),
-                KVCacheTensor(
-                    size=ref_kv_cache_spec.page_size_bytes * 10,
-                    layers=["layer5"],
-                    layer_stride=ref_kv_cache_spec.page_size_bytes * 10,
-                    block_stride=ref_kv_cache_spec.page_size_bytes,
-                ),
-                KVCacheTensor(
-                    size=ref_kv_cache_spec.page_size_bytes * 10,
-                    layers=["layer6"],
-                    layer_stride=ref_kv_cache_spec.page_size_bytes * 10,
-                    block_stride=ref_kv_cache_spec.page_size_bytes,
-                ),
-            ],
-            kv_cache_groups=[
-                new_kv_cache_group(["layer4"], ref_kv_cache_spec),
-                new_kv_cache_group(["layer5"], new_sliding_window_layer()),
-                new_kv_cache_group(["layer6"], new_sliding_window_layer()),
             ],
         ),
     ]
@@ -913,9 +825,7 @@ def test_sparse_mla_preserves_physical_row_addressing(with_draft, indexer_alignm
     cache_config = kv_cache_planning.get_kv_cache_config_from_groups(
         config, groups, num_blocks=16
     )
-    caches = allocate_kv_cache(
-        cache_config, torch.device("cpu"), KVCacheLayout.BLHNC, [64] * len(groups)
-    )
+    caches = allocate_kv_cache(cache_config, torch.device("cpu"), KVCacheLayout.BLHNC)
     cache = caches["target"].squeeze(1)
     if indexer_alignment is not None:
         assert caches["indexer"].stride(0) % indexer_alignment == 0
@@ -979,16 +889,15 @@ def test_layers_group_by_manager_policy_not_layout():
     assert groups[0].page_size_bytes == spec.page_size_bytes + wide_spec.page_size_bytes
 
 
-def test_mamba_can_share_block_table_requires_one_page_size():
-    spec = new_mamba_spec()
-    assert MambaManager.can_share_block_table([spec, new_mamba_spec()])
-    larger = new_mamba_spec(shapes=((2, 1024), (3, 32, 32)))
-    assert larger.page_size_bytes != spec.page_size_bytes
-    assert not MambaManager.can_share_block_table([spec, larger])
-    assert not can_share_block_table({"a": mamba_layer(spec), "b": mamba_layer(larger)})
-    # Padding to a common page makes them shareable again.
-    padded = replace(spec, page_size_padded=larger.page_size_bytes)
-    assert MambaManager.can_share_block_table([padded, larger])
+def test_mamba_shares_block_table_across_layouts():
+    state = new_mamba_spec()
+    replicated = replace(
+        new_mamba_spec(shapes=((2, 1024), (3, 32, 32))), tp_replicated=True
+    )
+    layers = {"a": mamba_layer(state), "b": mamba_layer(replicated)}
+    assert can_share_block_table(layers)
+    (group,) = get_kv_cache_groups(_grouping_config(), layers)
+    assert group.kv_cache_specs == {"a": state, "b": replicated}
 
 
 @pytest.mark.parametrize(
@@ -1043,6 +952,8 @@ def test_get_kv_cache_config_one_worker():
     vllm_config.cache_config.prefix_cache_retention_interval = None
 
     mem_per_block_per_layer = 16 * 2 * 64 * 4 * 2
+    vllm_config.cache_config.block_size = 16
+    vllm_config.cache_config.user_specified_block_size = True
     # all layers are full attention -> single group
     kv_cache_specs_full = {
         "layer_1": new_kv_cache_layer(),
@@ -1135,6 +1046,7 @@ def test_get_kv_cache_config_one_worker():
             KVCacheTensor(
                 size=mem_per_block_per_layer * 64,
                 layers=["layer_2"],
+                group_id=1,
                 layer_stride=mem_per_block_per_layer * 64,
                 block_stride=mem_per_block_per_layer,
             ),
@@ -1142,156 +1054,6 @@ def test_get_kv_cache_config_one_worker():
         kv_cache_groups=[
             new_kv_cache_group(["layer_1"], new_kv_cache_layer()),
             new_kv_cache_group(["layer_2"], new_sliding_window_layer()),
-        ],
-    )
-
-    # 2 full + 4 sliding, 2 layers per group
-    kv_cache_specs_hybrid = {
-        "layer_1": new_kv_cache_layer(),
-        "layer_2": new_kv_cache_layer(),
-        "layer_3": new_sliding_window_layer(),
-        "layer_4": new_sliding_window_layer(),
-        "layer_5": new_sliding_window_layer(),
-        "layer_6": new_sliding_window_layer(),
-    }
-    kv_cache_config_hybrid = get_kv_cache_configs(
-        vllm_config, [kv_cache_specs_hybrid], [mem_per_block_per_layer * 2 * 32]
-    )[0]
-    assert kv_cache_config_hybrid == KVCacheConfig(
-        num_blocks=32,
-        kv_cache_tensors=[
-            KVCacheTensor(
-                size=mem_per_block_per_layer * 32 * 2,
-                layers=["layer_1", "layer_2"],
-                layer_stride=mem_per_block_per_layer * 32,
-                block_stride=mem_per_block_per_layer,
-            ),
-            KVCacheTensor(
-                size=mem_per_block_per_layer * 32 * 2,
-                layers=["layer_3", "layer_5"],
-                layer_stride=mem_per_block_per_layer * 32,
-                block_stride=mem_per_block_per_layer,
-            ),
-            KVCacheTensor(
-                size=mem_per_block_per_layer * 32 * 2,
-                layers=["layer_4", "layer_6"],
-                layer_stride=mem_per_block_per_layer * 32,
-                block_stride=mem_per_block_per_layer,
-            ),
-        ],
-        kv_cache_groups=[
-            new_kv_cache_group(["layer_1", "layer_2"], new_kv_cache_layer()),
-            new_kv_cache_group(["layer_3", "layer_5"], new_sliding_window_layer()),
-            new_kv_cache_group(["layer_4", "layer_6"], new_sliding_window_layer()),
-        ],
-    )
-
-    # 3 full + 7 sliding, pad to 3 full + 9 sliding
-    kv_cache_specs_hybrid = {
-        "layer_1": new_kv_cache_layer(),
-        "layer_2": new_kv_cache_layer(),
-        "layer_3": new_kv_cache_layer(),
-        "layer_4": new_sliding_window_layer(),
-        "layer_5": new_sliding_window_layer(),
-        "layer_6": new_sliding_window_layer(),
-        "layer_7": new_sliding_window_layer(),
-        "layer_8": new_sliding_window_layer(),
-        "layer_9": new_sliding_window_layer(),
-        "layer_10": new_sliding_window_layer(),
-    }
-    kv_cache_config_hybrid = get_kv_cache_configs(
-        vllm_config, [kv_cache_specs_hybrid], [mem_per_block_per_layer * 3 * 32]
-    )[0]
-    assert kv_cache_config_hybrid == KVCacheConfig(
-        num_blocks=32,
-        kv_cache_tensors=[
-            KVCacheTensor(
-                size=mem_per_block_per_layer * 32 * 3,
-                layers=["layer_1", "layer_2", "layer_3"],
-                layer_stride=mem_per_block_per_layer * 32,
-                block_stride=mem_per_block_per_layer,
-            ),
-            KVCacheTensor(
-                size=mem_per_block_per_layer * 32 * 3,
-                layers=["layer_4", "layer_7", "layer_10"],
-                layer_stride=mem_per_block_per_layer * 32,
-                block_stride=mem_per_block_per_layer,
-            ),
-            KVCacheTensor(
-                size=mem_per_block_per_layer * 32 * 3,
-                layers=["layer_5", "layer_8"],
-                layer_stride=mem_per_block_per_layer * 32,
-                block_stride=mem_per_block_per_layer,
-            ),
-            KVCacheTensor(
-                size=mem_per_block_per_layer * 32 * 3,
-                layers=["layer_6", "layer_9"],
-                layer_stride=mem_per_block_per_layer * 32,
-                block_stride=mem_per_block_per_layer,
-            ),
-        ],
-        kv_cache_groups=[
-            new_kv_cache_group(["layer_1", "layer_2", "layer_3"], new_kv_cache_layer()),
-            new_kv_cache_group(
-                ["layer_4", "layer_7", "layer_10"], new_sliding_window_layer()
-            ),
-            new_kv_cache_group(["layer_5", "layer_8"], new_sliding_window_layer()),
-            new_kv_cache_group(["layer_6", "layer_9"], new_sliding_window_layer()),
-        ],
-    )
-
-    # 6 full + 5 sliding, pad to 6 full + 6 sliding. This is a typical case for gpt-oss
-    # eagle where there is only one more full attention layer than sliding window layers
-    kv_cache_specs_hybrid = {
-        "layer_1": new_kv_cache_layer(),
-        "layer_2": new_kv_cache_layer(),
-        "layer_3": new_kv_cache_layer(),
-        "layer_4": new_kv_cache_layer(),
-        "layer_5": new_kv_cache_layer(),
-        "layer_6": new_kv_cache_layer(),
-        "layer_7": new_sliding_window_layer(),
-        "layer_8": new_sliding_window_layer(),
-        "layer_9": new_sliding_window_layer(),
-        "layer_10": new_sliding_window_layer(),
-        "layer_11": new_sliding_window_layer(),
-    }
-
-    kv_cache_config_hybrid = get_kv_cache_configs(
-        vllm_config, [kv_cache_specs_hybrid], [mem_per_block_per_layer * 6 * 32]
-    )[0]
-    print(kv_cache_config_hybrid)
-    assert kv_cache_config_hybrid == KVCacheConfig(
-        num_blocks=32,
-        kv_cache_tensors=[
-            KVCacheTensor(
-                size=mem_per_block_per_layer * 32 * 6,
-                layers=[
-                    "layer_1",
-                    "layer_2",
-                    "layer_3",
-                    "layer_4",
-                    "layer_5",
-                    "layer_6",
-                ],
-                layer_stride=mem_per_block_per_layer * 32,
-                block_stride=mem_per_block_per_layer,
-            ),
-            KVCacheTensor(
-                size=mem_per_block_per_layer * 32 * 6,
-                layers=["layer_7", "layer_8", "layer_9", "layer_10", "layer_11"],
-                layer_stride=mem_per_block_per_layer * 32,
-                block_stride=mem_per_block_per_layer,
-            ),
-        ],
-        kv_cache_groups=[
-            new_kv_cache_group(
-                ["layer_1", "layer_2", "layer_3", "layer_4", "layer_5", "layer_6"],
-                new_kv_cache_layer(),
-            ),
-            new_kv_cache_group(
-                ["layer_7", "layer_8", "layer_9", "layer_10", "layer_11"],
-                new_sliding_window_layer(),
-            ),
         ],
     )
 
@@ -1323,81 +1085,6 @@ def test_get_kv_cache_config_one_worker():
             ),
         ],
         kv_cache_groups=[KVCacheGroup.from_layers(kv_cache_specs_hybrid)],
-    )
-
-    # Different hidden size and different type, align by different block size
-    kv_cache_specs_hybrid = {
-        "layer_1": new_kv_cache_layer(head_size=64),
-        "layer_2": new_sliding_window_layer(head_size=32),
-    }
-    kv_cache_config_hybrid = get_kv_cache_configs(
-        vllm_config, [kv_cache_specs_hybrid], [mem_per_block_per_layer * 32]
-    )[0]
-    assert kv_cache_config_hybrid == KVCacheConfig(
-        num_blocks=32,
-        kv_cache_tensors=[
-            KVCacheTensor(
-                size=mem_per_block_per_layer * 32,
-                layers=["layer_1"],
-                layer_stride=mem_per_block_per_layer * 32,
-                block_stride=mem_per_block_per_layer,
-            ),
-            KVCacheTensor(
-                size=mem_per_block_per_layer * 32,
-                layers=["layer_2"],
-                layer_stride=mem_per_block_per_layer * 32,
-                block_stride=mem_per_block_per_layer,
-            ),
-        ],
-        kv_cache_groups=[
-            new_kv_cache_group(["layer_1"], new_kv_cache_layer(head_size=64)),
-            new_kv_cache_group(
-                ["layer_2"], new_sliding_window_layer(head_size=32, block_size=32)
-            ),
-        ],
-    )
-
-    # different hidden size that cannot be aligned by using different block size,
-    # but can be aligned by padding the smaller physical page.
-    swa_spec = new_sliding_window_layer(head_size=96)
-    kv_cache_specs_hybrid = {
-        "layer_1": new_kv_cache_layer(head_size=64),
-        "layer_2": swa_spec,
-    }
-
-    kv_cache_config_hybrid = get_kv_cache_configs(
-        vllm_config, [kv_cache_specs_hybrid], [mem_per_block_per_layer * 2 * 32]
-    )[0]
-    padded_page_size = swa_spec.spec.page_size_bytes
-    assert kv_cache_config_hybrid == KVCacheConfig(
-        num_blocks=42,
-        kv_cache_tensors=[
-            KVCacheTensor(
-                size=padded_page_size * 42,
-                layers=["layer_1"],
-                layer_stride=padded_page_size * 42,
-                block_stride=padded_page_size,
-            ),
-            KVCacheTensor(
-                size=padded_page_size * 42,
-                layers=["layer_2"],
-                layer_stride=padded_page_size * 42,
-                block_stride=padded_page_size,
-            ),
-        ],
-        kv_cache_groups=[
-            new_kv_cache_group(
-                ["layer_1"],
-                new_kv_cache_layer(
-                    head_size=64,
-                    page_size_padded=padded_page_size,
-                ),
-            ),
-            new_kv_cache_group(
-                ["layer_2"],
-                new_sliding_window_layer(head_size=96),
-            ),
-        ],
     )
 
     # Test num_gpu_blocks_override
@@ -1485,8 +1172,7 @@ def test_packed_groups_glm5_like_hybrid():
     mamba = [g for g in groups if g.manager_cls is MambaManager]
     assert len(attn) == 1 and len(attn[0].layer_names) == 22
     assert len(rings) == 1 and len(rings[0].layer_names) == 11
-    # 11 * (1.18 MB MLA + 34 KB indexer) per block fits 12 fp32-SSM KDA states.
-    assert len(mamba) == 3
+    assert len(mamba) == 1
     assert sum(len(g.layer_names) for g in mamba) == 34
 
     kv_cache_config = kv_cache_planning.get_kv_cache_config_from_groups(
@@ -1542,9 +1228,8 @@ def test_mixed_page_size_groups_use_spec_compatibility():
     config.cache_config.kv_cache_layout = "BLNHC"
     groups = get_kv_cache_groups(config, specs)
 
-    assert len(groups) == 3
     assert {name for group in groups for name in group.layer_names} == set(specs)
-    assert sorted(len(group.layer_names) for group in groups) == [2, 3, 6]
+    assert sorted(len(group.layer_names) for group in groups) == [5, 6]
 
 
 def _grouping_config():
@@ -1594,25 +1279,8 @@ def test_hidden_state_group_preserves_hybrid_prefix_cache_granularity():
         for group in groups
         if isinstance(uniform_spec(group), HiddenStateCacheSpec)
     )
-    assert hidden_group.block_size == 136
-
-    kv_cache_config = KVCacheConfig(
-        num_blocks=1,
-        kv_cache_tensors=[],
-        kv_cache_groups=groups,
-    )
-    vllm_config = SimpleNamespace(
-        cache_config=SimpleNamespace(
-            block_size=16,
-            enable_prefix_caching=True,
-            prefix_match_unit=None,
-        ),
-        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
-        kv_transfer_config=object(),
-    )
-    assert kv_cache_utils.resolve_kv_cache_block_sizes(
-        kv_cache_config, vllm_config
-    ) == (544, 136)
+    assert hidden_group.block_size == block_size
+    assert hidden_group.kv_cache_specs["cache_only_layers.0"] == hidden_spec
 
 
 def test_multi_run_layer_compact_strides_place_hoisted_heads():
@@ -1670,11 +1338,7 @@ def test_mla_draft_prefers_standard_layout_when_pages_can_be_unified():
     }
 
 
-def test_draft_only_bucket_does_not_set_the_group_size():
-    """Muse Spark shape: 46 sliding-window + 16 full-attention target layers and a
-    5-layer DSpark drafter whose tail-only manager gets its own bucket. Groups are
-    sized from the target's buckets (16), so the full-attention layers fill one
-    unpadded group; sizing from the draft bucket (5) would pad them to 20."""
+def test_draft_tail_manager_has_its_own_group():
     spec = new_kv_cache_spec()
     specs = {}
     for i in range(62):
@@ -1698,15 +1362,13 @@ def test_draft_only_bucket_does_not_set_the_group_size():
     full_groups = [g for g in groups if g.manager_cls is FullAttentionManager]
     assert [len(g.layer_names) for g in full_groups] == [16]
     sw_groups = [g for g in groups if g.manager_cls is SlidingWindowManager]
-    assert sorted(len(g.layer_names) for g in sw_groups) == [15, 15, 16]
+    assert sorted(len(g.layer_names) for g in sw_groups) == [46]
     draft_groups = [g for g in groups if g.manager_cls is DFlashSlidingWindowManager]
     assert [len(g.layer_names) for g in draft_groups] == [5]
-    assert len(groups) == 5
+    assert len(groups) == 3
 
 
-def test_full_attention_draft_only_bucket_still_sets_the_group_size():
-    """A draft-only full-attention bucket (here split off by its DCP layout) is
-    unbounded, so it still sizes the groups instead of being padded per token."""
+def test_draft_group_preserves_dcp_sharding():
     spec = new_kv_cache_spec()
     specs = {
         f"target.{i}.attn": (
@@ -1720,8 +1382,7 @@ def test_full_attention_draft_only_bucket_still_sets_the_group_size():
 
     groups = get_kv_cache_groups(_grouping_config(), specs)
 
-    assert {len(g.layer_names) for g in groups} == {1}
-    assert len(groups) == 63
+    assert sorted(len(g.layer_names) for g in groups) == [1, 16, 46]
 
 
 @pytest.mark.parametrize("draft_dcp_sharded", [True, False])
@@ -1767,10 +1428,7 @@ def test_windowed_dspark_draft_keeps_its_dcp_layout(draft_dcp_sharded):
     ],
     ids=["swa", "swa_mla"],
 )
-def test_mla_with_incompatible_swa_uses_one_full_allocation_group(caplog_vllm, draft):
-    # Sparse MLA pages cannot be padded safely. Keeping the draft's attention
-    # compute sliding-window while promoting only its allocation semantics lets
-    # every layer share the target's block table and remain contiguous.
+def test_mla_keeps_draft_window_manager(draft):
     specs = {
         "target.0.attn": new_mla_layer(block_size=64),
         "target.0.indexer": new_indexer_mla_layer(block_size=64),
@@ -1778,25 +1436,13 @@ def test_mla_with_incompatible_swa_uses_one_full_allocation_group(caplog_vllm, d
     }
 
     groups = get_kv_cache_groups(_grouping_config(), specs)
-    assert len(groups) == 1
-    assert set(groups[0].layer_names) == set(specs)
+    assert len(groups) == 2
     assert groups[0].manager_cls is FullAttentionManager
-    assert groups[0].block_size == 64
-    promoted_draft = groups[0].kv_cache_specs["draft.0"]
-    assert isinstance(promoted_draft, AttentionSpec)
-    assert promoted_draft == replace(
-        draft.spec,
-        block_size=64,
-        page_size_padded=promoted_draft.page_size_padded,
-    )
-    assert specs["draft.0"] is draft
-    assert "attention compute is unchanged" in caplog_vllm.text
+    assert groups[1].manager_config == draft.manager_config
+    assert groups[1].kv_cache_specs == {"draft.0": draft.spec}
 
 
-def test_hidden_states_with_tp_scales_page_size():
-    """When TP shrinks KV pages below the hidden-state per-token cost,
-    get_kv_cache_groups must scale up target block sizes so that the
-    common page accommodates the unsharded hidden states."""
+def test_hidden_states_keep_target_block_size():
     # Simulate TP=4 sharding a model with 8 KV heads → 2 per rank.
     # KV page = block_size(16) * num_kv_heads(2) * head_size(64) * dtype(2)
     #         = 16 * 2 * 64 * 2 = 4096 bytes.
@@ -1826,10 +1472,7 @@ def test_hidden_states_with_tp_scales_page_size():
     all_layers = {name for g in groups for name in g.layer_names}
     assert "cache_only_layers.48" in all_layers
 
-    # The target group block sizes must have been scaled up.
-    for g in groups:
-        if "cache_only_layers.48" not in g.layer_names:
-            assert g.block_size > kv_spec.spec.block_size
+    assert {g.block_size for g in groups} == {kv_spec.spec.block_size}
 
 
 def test_auto_fit_max_model_len():
@@ -1969,44 +1612,6 @@ def test_check_enough_kv_cache_memory_respects_num_gpu_blocks_override():
         get_kv_cache_configs(vllm_config, [kv_cache_specs], [large_available_memory])
 
 
-def test_unify_kv_cache_page_size_uses_padding_for_non_divisible_sizes():
-    """DFlash drafters can have a smaller head size than the target model.
-
-    For example, MiMo uses 192-dim target KV heads while its DFlash draft uses
-    128-dim KV heads. The resulting page sizes are 3:2 rather than an integer
-    block-size multiple, so the smaller page must be padded instead.
-    """
-    # Attention layers read padded pages through a strided view, so padding is
-    # allowed.
-    target_spec = new_kv_cache_spec(
-        block_size=16,
-        num_kv_heads=1,
-        head_size=192,
-        dtype=torch.bfloat16,
-    )
-    draft_spec = new_kv_cache_spec(
-        block_size=16,
-        num_kv_heads=1,
-        head_size=128,
-        dtype=torch.bfloat16,
-    )
-
-    unified_specs = kv_cache_planning.unify_kv_cache_spec_page_size(
-        {
-            "target_attn": full_layer(target_spec),
-            "draft_attn": sliding_window_layer(draft_spec, 1024),
-        }
-    )
-
-    assert unified_specs["target_attn"].spec == target_spec
-    unified_draft_spec = unified_specs["draft_attn"].spec
-    assert isinstance(unified_draft_spec, AttentionSpec)
-    assert unified_draft_spec.block_size == draft_spec.block_size
-    assert unified_draft_spec.real_page_size_bytes == draft_spec.real_page_size_bytes
-    assert unified_draft_spec.page_size_padded == target_spec.page_size_bytes
-    assert unified_draft_spec.page_size_bytes == target_spec.page_size_bytes
-
-
 def test_unify_hybrid_kv_cache_specs():
     # 1. has_full_attention and has_sliding_window
     before_spec_1 = new_kv_cache_layer(block_size=64)
@@ -2129,181 +1734,6 @@ def test_unify_hybrid_rejects_same_step_hits_false():
     assert groups[0].manager_cls is SlidingWindowManager
     assert isinstance(groups[0].manager_config.params, SlidingWindowManager.Params)
     assert groups[0].manager_config.params.same_step_hits is False
-
-
-def test_unify_kv_cache_spec_page_size_mamba():
-    """Regression test for https://github.com/vllm-project/vllm/issues/43626.
-
-    MambaSpec's page_size_bytes is determined by its state shapes and does not
-    change with block_size, so unify_kv_cache_spec_page_size must pad the Mamba
-    page instead of scaling its block_size. This situation arises when a layer
-    with a page larger than the (already platform-aligned) Mamba page joins the
-    specs, e.g. a dense draft model with more KV heads than the hybrid main
-    model.
-    """
-    # 1. Hybrid main model (Mamba + full attention, pages already aligned at
-    # 16KB) plus a dense draft model layer with a 2x larger page (32KB).
-    # Reproduces the bare AssertionError from #43626: 32768 % 16384 == 0, so
-    # the old code scaled the Mamba block_size, which left page_size_bytes
-    # unchanged at 16384.
-    mamba_spec = new_mamba_spec()  # page_size_bytes = 16384
-    main_attn_spec = new_kv_cache_spec()  # page_size_bytes = 16384
-    draft_attn_spec = new_kv_cache_spec(num_kv_heads=4)  # page_size_bytes = 32768
-    assert mamba_spec.page_size_bytes == main_attn_spec.page_size_bytes == 16384
-    assert draft_attn_spec.page_size_bytes == 32768
-
-    unified = kv_cache_planning.unify_kv_cache_spec_page_size(
-        {
-            "mamba_layer": mamba_layer(mamba_spec),
-            "main_attn_layer": full_layer(main_attn_spec),
-            "draft_attn_layer": full_layer(draft_attn_spec),
-        }
-    )
-    # Mamba page is padded; block_size (caching granularity) is unchanged.
-    unified_mamba = unified["mamba_layer"].spec
-    assert isinstance(unified_mamba, MambaSpec)
-    assert unified_mamba.page_size_bytes == 32768
-    assert unified_mamba.page_size_padded == 32768
-    assert unified_mamba.block_size == mamba_spec.block_size
-    # Attention layer with smaller page still unifies by scaling block_size.
-    unified_main = unified["main_attn_layer"].spec
-    assert isinstance(unified_main, AttentionSpec)
-    assert unified_main.page_size_bytes == 32768
-    assert unified_main.block_size == 2 * main_attn_spec.block_size
-    assert unified_main.page_size_padded is None
-    # Layer already at max page size is unchanged.
-    assert unified["draft_attn_layer"].spec == draft_attn_spec
-
-    # 2. Mamba page already padded by the platform (state smaller than the
-    # padded page); the padding is re-applied at the new maximum.
-    padded_mamba_spec = new_mamba_spec(
-        shapes=((2, 256), (3, 32, 32)), page_size_padded=16384
-    )
-    assert padded_mamba_spec.page_size_bytes == 16384
-    unified = kv_cache_planning.unify_kv_cache_spec_page_size(
-        {
-            "mamba_layer": mamba_layer(padded_mamba_spec),
-            "draft_attn_layer": full_layer(draft_attn_spec),
-        }
-    )
-    unified_mamba = unified["mamba_layer"].spec
-    assert isinstance(unified_mamba, MambaSpec)
-    assert unified_mamba.page_size_bytes == 32768
-    assert unified_mamba.page_size_padded == 32768
-
-    # 3. Mamba page that does not evenly divide the maximum page size is
-    # padded as well (the divisibility constraint only applies to block_size
-    # scaling).
-    odd_mamba_spec = new_mamba_spec(shapes=((6144,),))
-    assert odd_mamba_spec.page_size_bytes == 24576
-    assert 32768 % odd_mamba_spec.page_size_bytes != 0
-    unified = kv_cache_planning.unify_kv_cache_spec_page_size(
-        {
-            "mamba_layer": mamba_layer(odd_mamba_spec),
-            "draft_attn_layer": full_layer(draft_attn_spec),
-        }
-    )
-    assert unified["mamba_layer"].spec.page_size_bytes == 32768
-
-    # 4. Attention layers with non-divisible page sizes are padded too: every
-    # backend reads a padded page through the view's block stride, so there is
-    # no longer a case that must raise.
-    unified = kv_cache_planning.unify_kv_cache_spec_page_size(
-        {
-            "attn_layer": new_kv_cache_layer(block_size=24),  # 24576
-            "draft_attn_layer": full_layer(draft_attn_spec),  # 32768
-        }
-    )
-    unified_attn = unified["attn_layer"].spec
-    assert isinstance(unified_attn, AttentionSpec)
-    assert unified_attn.page_size_padded == 32768
-    assert unified_attn.page_size_bytes == 32768
-    assert unified_attn.block_size == 24
-
-    # 5. Uniform page sizes are returned unchanged.
-    specs = {
-        "mamba_layer": new_mamba_layer(),
-        "attn_layer": new_kv_cache_layer(),
-    }
-    assert kv_cache_planning.unify_kv_cache_spec_page_size(specs) == specs
-
-
-@pytest.mark.parametrize(
-    "draft_page,expected_block,expected_padded",
-    [
-        # Unpadded (16 KiB) divides 256 KiB: scale block_size and drop padding.
-        (262144, 256, None),
-        # Only padded (18 KiB) divides 36 KiB: scale block_size and padding.
-        (36864, 32, 36864),
-        # Neither divides 50 KiB: keep block_size and pad directly.
-        (51200, 16, 51200),
-    ],
-)
-def test_unify_kv_cache_spec_page_size_padded_attention(
-    draft_page, expected_block, expected_padded
-):
-    """Unifying a padded non-MLA AttentionSpec (16 KiB unpadded, 18 KiB padded)
-    against a larger page prefers unpadded integer scaling, then padded integer
-    scaling, then direct padding."""
-    target_swa = sliding_window_layer(
-        AttentionSpec(
-            block_size=16,
-            num_kv_heads=2,
-            head_size=128,
-            dtype=torch.bfloat16,
-            page_size_padded=18432,
-        ),
-        sliding_window=2048,
-    )
-    draft_swa = sliding_window_layer(
-        AttentionSpec(
-            block_size=16,
-            num_kv_heads=2,
-            head_size=128,
-            dtype=torch.bfloat16,
-            page_size_padded=draft_page,
-        ),
-        sliding_window=2048,
-    )
-    unified = kv_cache_planning.unify_kv_cache_spec_page_size(
-        {"target.sw": target_swa, "draft.sw": draft_swa}
-    )
-    sw_spec = unified["target.sw"].spec
-    assert isinstance(sw_spec, AttentionSpec)
-    assert sw_spec.block_size == expected_block
-    assert sw_spec.page_size_padded == expected_padded
-    assert sw_spec.page_size_bytes == draft_page
-
-
-def test_unify_kv_cache_spec_page_size_aligned_mla_not_padded():
-    """An alignment-padded MLAAttentionSpec is never padded to an arbitrary
-    max_page_size."""
-    mla_aligned = full_layer(
-        MLAAttentionSpec(
-            block_size=64,
-            num_kv_heads=1,
-            head_size=656,
-            dtype=torch.uint8,
-            alignment=4096,
-        )
-    )
-    assert isinstance(mla_aligned.spec, MLAAttentionSpec)
-    assert mla_aligned.spec.page_size_padded == 45056
-
-    larger_swa = sliding_window_layer(
-        AttentionSpec(
-            block_size=16,
-            num_kv_heads=2,
-            head_size=128,
-            dtype=torch.bfloat16,
-            page_size_padded=51200,
-        ),
-        sliding_window=2048,
-    )
-    with pytest.raises(NotImplementedError):
-        kv_cache_planning.unify_kv_cache_spec_page_size(
-            {"mla": mla_aligned, "draft.sw": larger_swa}
-        )
 
 
 @pytest.mark.parametrize("use_override", [True, False])
@@ -2491,8 +1921,8 @@ def test_kv_tp_replicas(monkeypatch, specs, expected):
     vllm_config = VllmConfig(
         model_config=ModelConfig(max_model_len=16), parallel_config=parallel_config
     )
-    vllm_config.cache_config.kv_cache_layout = "LBNHC"
-    mem = sum(lc.spec.page_size_bytes for lc in specs.values()) * 10
+    vllm_config.cache_config.kv_cache_layout = "BLHNC"
+    mem = sum(lc.spec.page_size_bytes for lc in specs.values()) * 64
     kv_cache_config, worker_configs = plan_kv_cache(vllm_config, [specs], [mem])
     assert kv_cache_config.kv_tp_replicas == expected
     [worker_config] = worker_configs
@@ -2631,6 +2061,7 @@ def test_finalize_extensible_kv_cache_auto_max_model_len_warns_when_short(
     model_config = ModelConfig(max_model_len=spec.block_size * 16)
     model_config.original_max_model_len = -1
     vllm_config = VllmConfig(model_config=model_config)
+    vllm_config.cache_config.gpu_memory_utilization = 0.9
     vllm_config.cache_config.kv_cache_layout = "LBNHC"
     groups = [new_kv_cache_group(["layer.0", "layer.1"], spec)]
     config = _single_stage_config(vllm_config, groups, 32)
@@ -2668,3 +2099,73 @@ def test_finalize_extensible_kv_cache_auto_max_model_len_no_room():
     measured = [CompilationTimes(0.0, 0.0, num_kv_blocks=1)]
     with pytest.raises(ValueError, match="gpu_memory_utilization"):
         kv_cache_planning.finalize_extensible_kv_cache(vllm_config, config, measured)
+
+
+@pytest.mark.parametrize(("capacity", "slots"), [(7, (1, 4)), (6, (2, 8))])
+def test_aligned_slab_uses_override_and_tracks_capacity(capacity, slots):
+    config = VllmConfig(
+        model_config=ModelConfig(max_model_len=64),
+        cache_config=CacheConfig(block_size=16),
+    )
+    config.cache_config.kv_cache_layout = "BLHNC"
+    config.cache_config.num_gpu_blocks_override = capacity
+    large = AttentionSpec(
+        block_size=16, num_kv_heads=1, head_size=63, head_size_v=0, dtype=torch.uint8
+    )
+    small = replace(large, head_size=16)
+    layers = {"large": full_layer(large), "small": sliding_window_layer(small, 64)}
+    plan, (worker,) = plan_kv_cache(config, [layers], [1])
+    # SWA reserves one extra block for its unaligned window start.
+    assert plan.num_slabs == capacity
+    assert tuple(g.blocks_per_slab for g in plan.kv_cache_groups) == slots
+    assert [t.block_stride for t in worker.kv_cache_tensors] == [1024, 256]
+    assert plan.group_num_blocks(1) == capacity * slots[1]
+    plan.num_blocks = 5
+    assert plan.group_num_blocks(1) == 5 * slots[1]
+
+
+def test_pp_uses_global_slots_and_stage_local_strides():
+    config = VllmConfig(model_config=ModelConfig(max_model_len=64))
+    config.cache_config.kv_cache_layout = "BLHNC"
+    config.parallel_config.pipeline_parallel_size = 2
+    large = new_kv_cache_spec(block_size=64)
+    small = replace(large, head_size=16, head_size_v=16)
+    stages = [
+        {"a": full_layer(large), "b": sliding_window_layer(small, 64)},
+        {"c": full_layer(large), "d": full_layer(large)},
+    ]
+    plan, workers = plan_kv_cache(config, stages, [2**25] * 2)
+    for worker in workers:
+        assert [g.blocks_per_slab for g in worker.kv_cache_groups] == [1, 4]
+    assert not workers[1].kv_cache_groups[1].layer_names
+    assert [s.bytes_per_block for s in plan.pipeline_stages] == [
+        large.page_size_bytes,
+        2 * large.page_size_bytes,
+    ]
+
+
+def test_layer_outer_rejects_unequal_layer_counts():
+    spec = new_kv_cache_spec()
+    groups = [
+        new_kv_cache_group(["full"], spec),
+        new_kv_cache_group(["a", "b"], sliding_window_layer(spec, 64)),
+    ]
+    with pytest.raises(ValueError, match="unequal layer counts"):
+        kv_cache_planning.validate_kv_cache_layout(KVCacheLayout.LBNHC, groups)
+    kv_cache_planning.validate_kv_cache_layout(KVCacheLayout.BLHNC, groups)
+
+
+def test_grid_intersects_rank_kernel_constraints():
+    config = VllmConfig(model_config=ModelConfig(max_model_len=256))
+    layer = new_kv_cache_layer()
+    layer = replace(layer, spec=replace(layer.spec, block_stride_alignment=5))
+    ranks = [{"a": replace(layer, kernel_block_sizes=(k,))} for k in (32, 48)]
+    (group,) = kv_cache_planning.get_global_kv_cache_groups(config, ranks)
+    assert group.block_size == 96
+    # 32- and 48-token pages tile a 96-token stride. Keep the coprime byte constraint.
+    spec = uniform_spec(group)
+    assert spec.get_block_stride_alignment() == 5 * spec.page_size_bytes
+    quantized = replace(layer.spec, kv_quant_mode=KVQuantMode.INT8_PER_TOKEN_HEAD)
+    ranks = [{"a": replace(rank["a"], spec=quantized)} for rank in ranks]
+    with pytest.raises(ValueError, match="common prefix"):
+        kv_cache_planning.get_global_kv_cache_groups(config, ranks)

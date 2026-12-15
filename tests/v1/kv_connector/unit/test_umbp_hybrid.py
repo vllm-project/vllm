@@ -32,10 +32,8 @@ from vllm.distributed.kv_transfer.kv_connector.v1.umbp.data import (
     LoadSpec,
     RankTopology,
     RequestTracker,
-    StoreEventResult,
     TransferJobState,
     UMBPConnectorMetadata,
-    UMBPConnectorWorkerMetadata,
     UMBPNamespace,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.umbp.runtime import (
@@ -636,47 +634,6 @@ def test_sparse_attention_indexer_forces_async_load(indexer):
         scheduler.close()
 
 
-@pytest.mark.parametrize("boundary", [0, 3, 8, 11, 12, 16])
-def test_scheduler_accepts_only_computed_hash_aligned_tail(boundary, monkeypatch):
-    # Core hashes requests in 4-token units.
-    monkeypatch.setattr(
-        umbp_scheduler, "resolve_kv_cache_block_sizes", lambda *args: (16, 4)
-    )
-    scheduler = UMBPStoreConnectorScheduler(
-        _vllm_config({"mode": "embedded", "load_async": False}),
-        _kv_cache_config(),
-        _SchedulerHandle([]),
-        BlockIdentityCodec(UMBPNamespace("partial")),
-    )
-    request = make_request(
-        "partial",
-        num_tokens=12,
-        block_hashes=[b"a", b"b", b"c"],
-        block_ids=([7],),
-        num_computed_tokens=12,
-    )
-    scheduler.update_state_after_alloc(
-        request,
-        SimpleNamespace(get_block_ids=lambda group_ids: ([7],)),
-        0,
-    )
-
-    pool = BlockPool(8, True, 4)
-    scheduler.bind_gpu_block_pool(pool)
-    assert not scheduler.register_finished_partial_tail(
-        request, ([7],), [(0, 7, boundary)]
-    )
-    metadata = scheduler.build_connector_meta(make_scheduler_output())
-    assert isinstance(metadata, UMBPConnectorMetadata)
-    assert scheduler.codec is not None
-
-    assert len(metadata.store_plans) == (1 if boundary == 12 else 0)
-    if metadata.store_plans:
-        tail = metadata.store_plans[0]
-        assert tail.block_id == 7
-        assert tail.key == scheduler.codec.key(b"c", tail.group_id)
-
-
 def test_scheduler_stores_exact_hybrid_boundary_state():
     scheduler = UMBPStoreConnectorScheduler(
         _vllm_config({"mode": "embedded", "load_async": False}),
@@ -716,167 +673,12 @@ def test_scheduler_stores_exact_hybrid_boundary_state():
     assert plan.key == scheduler.codec.key(b"a", 1)
 
 
-@pytest.mark.parametrize("local_tokens", [0, 16])
-def test_scheduler_partial_prefix_loads_full_page_at_absolute_index(
-    local_tokens, monkeypatch
-):
-    # Core hashes requests in 4-token units.
-    monkeypatch.setattr(
-        umbp_scheduler, "resolve_kv_cache_block_sizes", lambda *args: (16, 4)
-    )
-    config = _kv_cache_config()
-    scheduler = UMBPStoreConnectorScheduler(
-        _vllm_config(
-            {
-                "mode": "embedded",
-                "load_async": False,
-                "enable_partial_hash_hits": True,
-            }
-        ),
-        config,
-        _SchedulerHandle(
-            [False, False, True] + [False] * (4 if local_tokens == 0 else 0)
-        ),
-        BlockIdentityCodec(UMBPNamespace("partial-prefix")),
-    )
-    request = make_request(
-        "partial-prefix",
-        num_tokens=32,
-        block_hashes=[b"a", b"b", b"c", b"d", b"e", b"f", b"g", b"h"],
-    )
-
-    assert scheduler.get_num_new_matched_tokens(request, local_tokens) == (12, False)
-    scheduler.update_state_after_alloc(
-        request,
-        SimpleNamespace(
-            get_block_ids=lambda group_ids: ([6, 7] if local_tokens else [7],)
-        ),
-        12,
-    )
-    plans = scheduler._pending_loads["partial-prefix"]
-
-    assert len(plans) == 1
-    assert plans[0].block_id == 7
-
-
-def test_hybrid_fine_hash_lookup_is_not_limited_by_gpu_page_count():
-    scheduler = UMBPStoreConnectorScheduler(
-        _vllm_config(
-            {"load_async": False, "enable_partial_hash_hits": True},
-            prefix_match_unit=4,
-        ),
-        _hybrid_kv_cache_config(),
-        _SchedulerHandle([True] * 62),
-        BlockIdentityCodec(UMBPNamespace("many-hashes")),
-    )
-    try:
-        request = make_request(
-            "many-hashes",
-            num_tokens=128,
-            block_hashes=[bytes([index]) for index in range(32)],
-        )
-        for _ in range(2):
-            # Mamba-style groups always load asynchronously.
-            assert scheduler.get_num_new_matched_tokens(request, 0) == (124, True)
-    finally:
-        scheduler.close()
-
-
-@pytest.mark.parametrize(
-    ("hybrid", "prefix_match_unit", "configured", "expected"),
-    [
-        (True, 4, None, True),
-        (True, 4, False, False),
-        (True, None, None, False),
-        (False, None, None, False),
-    ],
-)
-def test_partial_hash_hits_default_on_for_mamba_hybrids(
-    hybrid, prefix_match_unit, configured, expected
-):
-    extra = {"mode": "embedded"}
-    if configured is not None:
-        extra["enable_partial_hash_hits"] = configured
-    scheduler = UMBPStoreConnectorScheduler(
-        _vllm_config(extra, prefix_match_unit=prefix_match_unit),
-        _hybrid_kv_cache_config() if hybrid else _kv_cache_config(),
-        _SchedulerHandle([]),
-        BlockIdentityCodec(UMBPNamespace("partial-default")),
-    )
-    try:
-        assert scheduler.enable_partial_hash_hits is expected
-    finally:
-        scheduler.close()
-
-
-def test_finished_hybrid_tail_pins_full_pages_until_all_workers_finish():
-    scheduler = UMBPStoreConnectorScheduler(
-        _vllm_config(
-            {"mode": "embedded", "load_async": False},
-            prefix_match_unit=4,
-            world_size=2,
-        ),
-        _hybrid_kv_cache_config(),
-        _SchedulerHandle([]),
-        BlockIdentityCodec(UMBPNamespace("multi-partial")),
-    )
-    request = make_request(
-        "multi-partial",
-        block_hashes=[b"a", b"b", b"c"],
-        block_ids=([7], [9]),
-        num_computed_tokens=12,
-    )
-    scheduler.update_state_after_alloc(
-        request,
-        SimpleNamespace(get_block_ids=lambda group_ids: ([7], [9])),
-        0,
-    )
-
-    pool = BlockPool(16, True, 4)
-    scheduler.bind_gpu_block_pool(pool)
-    blocks = [pool.blocks[7], pool.blocks[9]]
-    pool.touch(blocks)
-    assert not scheduler.register_finished_partial_tail(
-        request,
-        ([7], [9]),
-        [(1, 9, 12)],
-    )
-    assert [block.ref_cnt for block in blocks] == [2, 2]
-    assert scheduler.request_finished(request, ([7], [9])) == (False, None)
-    pool.free_blocks(blocks)
-    assert [block.ref_cnt for block in blocks] == [1, 1]
-    assert scheduler.has_pending_push_work()
-    metadata = scheduler.build_connector_meta(
-        make_scheduler_output(finished={request.request_id})
-    )
-
-    assert isinstance(metadata, UMBPConnectorMetadata)
-    assert len(metadata.store_plans) == 2
-    assert {(plan.group_id, plan.block_id) for plan in metadata.store_plans} == {
-        (0, 7),
-        (1, 9),
-    }
-    assert [block.ref_cnt for block in blocks] == [1, 1]
-    for rank in range(2):
-        scheduler.update_connector_output(
-            SimpleNamespace(
-                kv_connector_worker_meta=UMBPConnectorWorkerMetadata(
-                    store_events={metadata.store_event: StoreEventResult(1)}
-                )
-            )
-        )
-        assert [block.ref_cnt for block in blocks] == ([1, 1] if rank == 0 else [0, 0])
-    assert not scheduler.has_pending_push_work()
-
-
 @pytest.mark.parametrize("lazy_offload", [False, True])
 def test_boundary_page_comes_from_the_current_block_table(lazy_offload):
     """Lazy stores never grow the request tracker, so a boundary's attention
     page must come from core's table, which chunked prefill may have grown."""
     scheduler = UMBPStoreConnectorScheduler(
-        _vllm_config(
-            {"mode": "embedded", "lazy_offload": lazy_offload}, prefix_match_unit=4
-        ),
+        _vllm_config({"mode": "embedded", "lazy_offload": lazy_offload}),
         _hybrid_kv_cache_config(),
         _SchedulerHandle([]),
         BlockIdentityCodec(UMBPNamespace("boundary-table")),
@@ -884,7 +686,7 @@ def test_boundary_page_comes_from_the_current_block_table(lazy_offload):
     request = make_request(
         "grow",
         num_tokens=33,
-        block_hashes=[bytes([index]) for index in range(8)],
+        block_hashes=[bytes([index]) for index in range(2)],
         block_ids=([1], [5]),
     )
     scheduler.update_state_after_alloc(
@@ -906,17 +708,19 @@ def test_boundary_page_comes_from_the_current_block_table(lazy_offload):
             cached_reqs=SimpleNamespace(
                 req_ids=["grow"], num_computed_tokens=[16], new_block_ids=[([2], [6])]
             ),
-            scheduled_tokens={"grow": 4},
+            scheduled_tokens={"grow": 16},
             block_state=KVConnectorBlockState(
                 req_ids={"grow"},
                 resolve_block_ids=lambda req_id: table,
-                boundary_state_offloads={"grow": [(1, 6, 20)]},
+                boundary_state_offloads={"grow": [(1, 6, 32)]},
             ),
         )
     )
 
     stored = {(plan.group_id, plan.block_id) for plan in metadata.store_plans}
-    assert {(1, 6), (0, 2)} <= stored
+    assert (1, 6) in stored
+    if not lazy_offload:
+        assert (0, 2) in stored
 
 
 @pytest.mark.parametrize(
@@ -931,12 +735,8 @@ def test_boundary_page_comes_from_the_current_block_table(lazy_offload):
         ),
     ],
 )
-@pytest.mark.parametrize("request_state", ["running", "finished"])
-def test_hybrid_boundary_restores_every_byte(socket_dir, device, request_state):
-    """A boundary inside an attention block restores byte for byte.
-
-    Core hands it off while the request runs, or keeps it as the finished tail.
-    """
+def test_hybrid_boundary_restores_every_byte(socket_dir, device):
+    """Restore the complete attention block and its recurrent checkpoint."""
     if device == "cpu":
         runtime = MemoryRuntime()
     else:
@@ -951,12 +751,13 @@ def test_hybrid_boundary_restores_every_byte(socket_dir, device, request_state):
         config,
         kv_cache_tensors=[
             KVCacheTensor(
+                group_id=group_id,
                 size=8 * group.page_size_bytes,
                 layers=group.layer_names,
                 layer_stride=8 * group.page_size_bytes,
                 block_stride=group.page_size_bytes,
             )
-            for group in groups
+            for group_id, group in enumerate(groups)
         ],
     )
     topology = RankTopology()
@@ -964,8 +765,7 @@ def test_hybrid_boundary_restores_every_byte(socket_dir, device, request_state):
     descriptor = layout.describe(topology)
     scheduler = UMBPStoreConnectorScheduler(
         _vllm_config(
-            {"enable_partial_hash_hits": True, "load_async": True},
-            prefix_match_unit=4,
+            {"load_async": True},
         ),
         config,
         runtime.create_scheduler_handle("tail", topology, descriptor),
@@ -974,7 +774,9 @@ def test_hybrid_boundary_restores_every_byte(socket_dir, device, request_state):
     worker = UMBPStoreConnectorWorker(
         runtime.create_worker_handle("tail", topology, descriptor), layout
     )
-    pool = BlockPool(8, True, 4)
+    pool = BlockPool(8, True, 16, blocks_per_slab=(1, 1))
+    sources = pool.get_new_blocks(1) + pool.get_new_blocks(1, 1)
+    pool.free_blocks(sources)
     scheduler.bind_gpu_block_pool(pool)
     caches = {
         group.layer_names[0]: torch.zeros(
@@ -997,37 +799,25 @@ def test_hybrid_boundary_restores_every_byte(socket_dir, device, request_state):
     worker.register_kv_caches(caches)
     request = make_request(
         "tail",
-        num_tokens=13,
-        num_computed_tokens=12,
-        block_hashes=[b"a", b"b", b"c"],
+        num_tokens=17,
+        num_computed_tokens=16,
+        block_hashes=[b"a"],
     )
     source_ids = ([1], [2])
     scheduler.update_state_after_alloc(
         request, SimpleNamespace(get_block_ids=lambda group_ids: source_ids), 0
     )
-    sources = [pool.blocks[1], pool.blocks[2]]
-    if request_state == "finished":
-        pool.touch(sources)
-        assert not scheduler.register_finished_partial_tail(
-            request, source_ids, [(1, 2, 12)]
-        )
-        assert scheduler.request_finished(request, source_ids) == (False, None)
-        pool.free_blocks(sources)
-        output = make_scheduler_output(finished={"tail"})
-    else:
-        output = make_scheduler_output(
-            new_reqs=[
-                SimpleNamespace(
-                    req_id="tail", num_computed_tokens=0, block_ids=source_ids
-                )
-            ],
-            scheduled_tokens={"tail": 12},
-            block_state=KVConnectorBlockState(
-                req_ids={"tail"},
-                resolve_block_ids=lambda req_id: source_ids,
-                boundary_state_offloads={"tail": [(1, 2, 12)]},
-            ),
-        )
+    output = make_scheduler_output(
+        new_reqs=[
+            SimpleNamespace(req_id="tail", num_computed_tokens=0, block_ids=source_ids)
+        ],
+        scheduled_tokens={"tail": 16},
+        block_state=KVConnectorBlockState(
+            req_ids={"tail"},
+            resolve_block_ids=lambda req_id: source_ids,
+            boundary_state_offloads={"tail": [(1, 2, 16)]},
+        ),
+    )
     try:
         metadata = scheduler.build_connector_meta(output)
         assert isinstance(metadata, UMBPConnectorMetadata)
@@ -1049,12 +839,13 @@ def test_hybrid_boundary_restores_every_byte(socket_dir, device, request_state):
             cache.zero_()
         # Core leaves no write to an asynchronous load's blocks queued on the
         # caller stream, which the transfer is not ordered behind.
-        torch.accelerator.synchronize()
+        if device != "cpu":
+            torch.accelerator.synchronize()
 
         request.request_id = "replay"
-        assert scheduler.get_num_new_matched_tokens(request, 0) == (12, True)
+        assert scheduler.get_num_new_matched_tokens(request, 0) == (16, True)
         scheduler.update_state_after_alloc(
-            request, SimpleNamespace(get_block_ids=lambda group_ids: ([3], [4])), 12
+            request, SimpleNamespace(get_block_ids=lambda group_ids: ([3], [4])), 16
         )
         worker.start_load_kv(
             None, scheduler.build_connector_meta(make_scheduler_output())
@@ -1205,4 +996,6 @@ def test_several_cache_groups_report_failed_loads_per_request(several_groups):
 
     assert worker.get_finished(set()) == (None, {"req"})
     assert worker.get_failed_recving() == ({"req"} if several_groups else set())
-    assert worker.get_block_ids_with_load_errors() == (set() if several_groups else {3})
+    assert worker.get_block_ids_with_load_errors() == (
+        set() if several_groups else {(0, 3)}
+    )

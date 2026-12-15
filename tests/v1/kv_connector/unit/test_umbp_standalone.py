@@ -1132,7 +1132,7 @@ def test_lost_objects_after_a_hit_mark_blocks_for_recompute(
             assert time.monotonic() < deadline
             time.sleep(0.01)
 
-    assert consumer_worker.get_block_ids_with_load_errors() == {5, 6}
+    assert consumer_worker.get_block_ids_with_load_errors() == {(0, 5), (0, 6)}
 
 
 @pytest.mark.parametrize("failure", ["server-down", "client-raises", "puts-rejected"])

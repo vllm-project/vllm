@@ -205,7 +205,7 @@ async def test_layerwise_missing_layers_only_fail_the_affected_request(num_peers
         assert not pulls["pending"].failed
         assert all(pull.pull_tasks_count == 0 for pull in pulls.values())
         assert worker.finished_recving_reqs == set(pulls)
-        assert worker.get_block_ids_with_load_errors() == {3}
+        assert worker.get_block_ids_with_load_errors() == {(0, 3)}
 
 
 @pytest.mark.asyncio

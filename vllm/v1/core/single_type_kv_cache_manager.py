@@ -15,12 +15,9 @@ from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
     BlockHashList,
-    BlockHashListWithBlockSize,
-    BlockHashWithGroupId,
     KVCacheBlock,
     get_block_hash,
-    resolve_block_hashes,
-    trim_null_head,
+    null_head_len,
 )
 from vllm.v1.hisparse.block_pool import SharedEventQueueBlockPool
 from vllm.v1.kv_cache_interface import (
@@ -28,7 +25,6 @@ from vllm.v1.kv_cache_interface import (
     KVCacheLayerConfig,
     KVCacheSpec,
     KVCacheSpecKind,
-    MambaSpec,
     ManagerConfig,
     MLAAttentionSpec,
     get_reusable_prefix_length,
@@ -62,7 +58,7 @@ class SingleTypeKVCacheManager(ABC):
 
     block_table_token_alignment: ClassVar[int | None] = 128
 
-    supports_fine_grained_hash_lookup: ClassVar[bool] = False
+    packs_slabs: ClassVar[bool] = False
 
     # Whether worker-side KV cache zeroing applies to this manager's blocks.
     zeroes_new_blocks: ClassVar[bool] = True
@@ -195,8 +191,7 @@ class SingleTypeKVCacheManager(ABC):
             block_pool: The block pool.
             enable_caching: Whether prefix caching is enabled.
             kv_cache_group_id: The id of the kv cache group of this manager.
-            scheduler_block_size: The scheduling granularity (LCM of all group
-                block sizes); a multiple of this manager's `block_size`.
+            scheduler_block_size: Logical tokens per prefix block.
             dcp_world_size: Decode context parallel world size.
             needs_kv_cache_zeroing: Whether worker-side KV cache zeroing needs
                 newly allocated block IDs from this manager.
@@ -212,9 +207,6 @@ class SingleTypeKVCacheManager(ABC):
         """
         self.manager_config = kv_cache_group.manager_config
         self.scheduler_block_size = scheduler_block_size
-        # Hybrid fine-grained lookup may lower this after all participating
-        # managers have been validated by the coordinator.
-        self.cache_hit_alignment_tokens = scheduler_block_size
         # The block size for this manager; used for actual block allocation.
         self.dcp_world_size = dcp_world_size if kv_cache_group.dcp_sharded else 1
         # The group's block size before DCP scaling.
@@ -246,12 +238,8 @@ class SingleTypeKVCacheManager(ABC):
 
         self.kv_cache_group_id = kv_cache_group_id
         self._null_block = block_pool.null_block
-        # ``CacheConfig.enable_mamba_shared_prefix_checkpoint``, narrowed and set
-        # by ``KVCacheManager``; only a prefix-caching Mamba group ever gets it.
-        self.shared_prefix_checkpoint = False
-        # Partial-hit copy-on-write bookkeeping. Populated only by fine-grained
-        # managers (full attention, mamba); harmlessly empty elsewhere.
-        self._partial_hit_reqs: dict[str, tuple[int, KVCacheBlock]] = {}
+        # A shared page adopted mid-write needs a private copy before forward.
+        self._cow_sources: dict[str, tuple[int, KVCacheBlock]] = {}
         self._pending_cow_copies: list[tuple[KVCacheBlock, KVCacheBlock]] = []
         # Boundary-state offload hand-off for external KV connectors. A mamba
         # block table is not append-only (interior states are
@@ -264,19 +252,26 @@ class SingleTypeKVCacheManager(ABC):
             tuple[str, int, KVCacheBlock, int]
         ] = []
 
-    @classmethod
-    def _get_num_evictable_blocks(cls, blocks: Sequence[KVCacheBlock]):
-        return sum(blk.ref_cnt == 0 and not blk.is_null for blk in blocks)
+    def keep_hits(
+        self, request_id: str, hits: Sequence[KVCacheBlock], num_computed_tokens: int
+    ) -> Sequence[KVCacheBlock]:
+        """Null out positions the request will never read before counting slots."""
+        if request_id in self.num_cached_block or not num_computed_tokens:
+            return hits
+        skipped = (
+            max(0, self.get_num_skipped_tokens(num_computed_tokens)) // self.block_size
+        )
+        return [self._null_block] * skipped + list(hits[skipped:]) if skipped else hits
 
-    def _has_partial_local_hit(
+    def _needs_cow(
         self,
         new_computed_blocks: Sequence[KVCacheBlock],
         num_local_computed_tokens: int,
     ) -> bool:
-        # The local prefix-cache hit ends inside one of this manager's
-        # blocks: the shared tail block needs CoW.
+        # A non-aligned import cannot write into a shared source.
         return (
             len(new_computed_blocks) > 0
+            and not new_computed_blocks[-1].is_null
             and num_local_computed_tokens % self.block_size != 0
         )
 
@@ -290,7 +285,7 @@ class SingleTypeKVCacheManager(ABC):
         # Full-block attention hits can share blocks written later in the same
         # step (reshape_and_cache runs before attention), but partial hits
         # trigger pre-forward CoW and require an already-materialized source.
-        return self._has_partial_local_hit(
+        return self._needs_cow(
             new_computed_blocks, num_local_computed_tokens
         ) and self.block_pool.is_block_unmaterialized(new_computed_blocks[-1])
 
@@ -320,9 +315,8 @@ class SingleTypeKVCacheManager(ABC):
             num_tokens_main_model: The number of tokens for the main model (aka target
                 model in spec decode). w/o spec decode, it is num_tokens;
                 with spec decode, it is num_tokens - num_lookahead_tokens.
-            apply_admission_cap: If True, clamp by `num_required_blocks` by
-                `max_admission_blocks_per_request`for recycling-aware specs
-                (SWA, chunked-local).
+            apply_admission_cap: Cap physical demand for recycling managers
+                when reserving a full sequence.
             prefill_end: The token index the request's prefill ends at, the
                 same value the scheduler splits chunks against. Mamba uses it
                 to exclude decode/spec-verify steps from prefill checkpoint
@@ -334,19 +328,14 @@ class SingleTypeKVCacheManager(ABC):
 
         """
         num_required_blocks = cdiv(num_tokens, self.block_size)
-        if apply_admission_cap and self.max_admission_blocks_per_request is not None:
-            # Recycling-aware specs (SWA, chunked-local) cap the per-request
-            # reservation here so admission matches the startup pool sizer
-            # (`max_admission_blocks`). `remove_skipped_blocks` runs from
-            # `allocate_slots` before each chunk's `get_num_blocks_to_allocate`,
-            # so per-request peak real-held blocks <= this cap, which keeps
-            # `sum(reservations) <= pool` <=> `sum(peak_real_held) <= pool`.
-            # Drift between the two would re-introduce the deadlock from
-            # issue #39734 or, worse, mid-prefill OOM.
-            num_required_blocks = min(
-                num_required_blocks, self.max_admission_blocks_per_request
-            )
-        num_req_blocks = len(self.req_to_blocks.get(request_id, ()))
+        existing = self.req_to_blocks.get(request_id, ())
+        cap = self.max_admission_blocks_per_request
+        if apply_admission_cap and cap is not None and num_required_blocks > cap:
+            # The cap bounds physical blocks. The table also includes skipped
+            # positions, which cannot pay for future window growth.
+            skipped = null_head_len(existing or new_computed_blocks)
+            num_required_blocks = min(num_required_blocks, skipped + cap)
+        num_req_blocks = len(existing)
         num_unbacked_blocks = self._num_unbacked_leading_blocks(num_tokens_main_model)
 
         if request_id in self.num_cached_block:
@@ -359,36 +348,15 @@ class SingleTypeKVCacheManager(ABC):
                 num_required_blocks - max(num_req_blocks, num_unbacked_blocks), 0
             )
 
-        num_skipped_tokens = self.get_num_skipped_tokens(total_computed_tokens)
-        num_local_computed_blocks = len(new_computed_blocks) + num_req_blocks
-        # Number of whole blocks that are skipped by the attention window.
-        # If nothing is skipped, this is 0.
-        num_skipped_blocks = num_skipped_tokens // self.block_size
-        # We need blocks for the non-skipped suffix. If there are still
-        # local-computed blocks inside the window, they contribute to the
-        # required capacity; otherwise, skipped blocks dominate.
         num_new_blocks = max(
-            num_required_blocks
-            - max(num_skipped_blocks, num_local_computed_blocks, num_unbacked_blocks),
             0,
+            num_required_blocks
+            - max(num_req_blocks + len(new_computed_blocks), num_unbacked_blocks),
         )
-
-        # Among the `new_computed_blocks`, the first `num_skipped_blocks` worth
-        # of blocks are skipped; `num_req_blocks` of those may already be in
-        # `req_to_blocks`, so only skip the remainder from `new_computed_blocks`.
-        num_skipped_new_computed_blocks = max(0, num_skipped_blocks - num_req_blocks)
-
-        # If a computed block is an eviction candidate (in the free queue and
-        # ref_cnt == 0), it will be removed from the free queue when touched by
-        # the allocated request, so we must count it in the free-capacity check.
-        num_evictable_blocks = self._get_num_evictable_blocks(
-            new_computed_blocks[num_skipped_new_computed_blocks:]
-        )
-        if self._has_partial_local_hit(new_computed_blocks, num_local_computed_tokens):
-            # Reserve the extra block that allocate_new_blocks pulls for the
-            # partial-hit CoW redirect.
+        if self._needs_cow(new_computed_blocks, num_local_computed_tokens):
+            # Include the private destination in the allocation budget.
             num_new_blocks += 1
-        return num_new_blocks + num_evictable_blocks
+        return num_new_blocks
 
     def add_local_computed_blocks(
         self,
@@ -415,38 +383,23 @@ class SingleTypeKVCacheManager(ABC):
         # requests are short-circuited there), so the request has no blocks yet.
         req_blocks = self.req_to_blocks[request_id]
         assert len(req_blocks) == 0
-        num_total_computed_tokens = (
-            num_local_computed_tokens + num_external_computed_tokens
-        )
-        num_skipped_tokens = self.get_num_skipped_tokens(num_total_computed_tokens)
-        num_skipped_blocks = num_skipped_tokens // self.block_size
-        if num_skipped_blocks > 0:
-            # It is possible that all new computed blocks are skipped when
-            # num_skipped_blocks > len(new_computed_blocks).
-            new_computed_blocks = new_computed_blocks[num_skipped_blocks:]
-
         # Touch the computed blocks to make sure they won't be evicted.
         if self.enable_caching:
             self.block_pool.touch(new_computed_blocks)
         else:
-            assert not any(new_computed_blocks), (
-                "Computed blocks should be empty when prefix caching is disabled"
-            )
-
-        # Skip blocks are padded with null blocks.
-        req_blocks.extend([self._null_block] * num_skipped_blocks)
+            assert all(b.is_null for b in new_computed_blocks)
         # Add the remaining computed blocks.
         req_blocks.extend(new_computed_blocks)
         # All cached hits (including skipped nulls) are already cached; mark
         # them so cache_blocks() will not try to re-cache blocks that already
         # have a block_hash set.
         self.num_cached_block[request_id] = len(req_blocks)
-        if self._has_partial_local_hit(new_computed_blocks, num_local_computed_tokens):
+        if self._needs_cow(new_computed_blocks, num_local_computed_tokens):
             # Record the partial tail for the CoW redirect in
             # allocate_new_blocks; cap the cached count at the full blocks so
             # cache_blocks() re-caches the private copy once full.
             block_idx = num_local_computed_tokens // self.block_size
-            self._partial_hit_reqs[request_id] = (block_idx, new_computed_blocks[-1])
+            self._cow_sources[request_id] = (block_idx, new_computed_blocks[-1])
             self.num_cached_block[request_id] = block_idx
 
     def allocate_external_computed_blocks(
@@ -476,16 +429,6 @@ class SingleTypeKVCacheManager(ABC):
         num_total_computed_tokens = (
             num_local_computed_tokens + num_external_computed_tokens
         )
-        num_skipped_tokens = self.get_num_skipped_tokens(num_total_computed_tokens)
-        if num_skipped_tokens > 0:
-            # Some external computed tokens may be skipped too.
-            num_external_computed_tokens = min(
-                num_total_computed_tokens - num_skipped_tokens,
-                num_external_computed_tokens,
-            )
-        if num_external_computed_tokens <= 0:
-            return
-
         req_blocks = self.req_to_blocks[request_id]
         num_computed_blocks = cdiv(num_total_computed_tokens, self.block_size)
         # Connectors skip the nulls and load only the backed blocks.
@@ -495,7 +438,9 @@ class SingleTypeKVCacheManager(ABC):
         ) - len(req_blocks)
         req_blocks.extend([self._null_block] * max(num_null_blocks, 0))
         num_new_blocks = max(0, num_computed_blocks - len(req_blocks))
-        allocated_blocks = self.block_pool.get_new_blocks(num_new_blocks)
+        allocated_blocks = self.block_pool.get_new_blocks(
+            num_new_blocks, self.kv_cache_group_id
+        )
         req_blocks.extend(allocated_blocks)
         if self._record_new_block_ids and record_for_zeroing:
             self.new_block_ids.extend(b.block_id for b in allocated_blocks)
@@ -519,13 +464,13 @@ class SingleTypeKVCacheManager(ABC):
 
         """
         cow_blocks: list[KVCacheBlock] = []
-        if request_id in self._partial_hit_reqs:
+        if request_id in self._cow_sources:
             # Partial hit: redirect the shared tail to a private CoW block.
             # Replacing in place keeps the length-based allocation below
             # correct; the extra block was reserved by
             # get_num_blocks_to_allocate.
-            block_idx, source_block = self._partial_hit_reqs.pop(request_id)
-            cow_block = self.block_pool.get_new_blocks(1)[0]
+            block_idx, source_block = self._cow_sources.pop(request_id)
+            cow_block = self.block_pool.get_new_blocks(1, self.kv_cache_group_id)[0]
             self._apply_cow(request_id, block_idx, source_block, cow_block)
             self.new_block_ids.append(cow_block.block_id)
             cow_blocks.append(cow_block)
@@ -542,7 +487,9 @@ class SingleTypeKVCacheManager(ABC):
         if num_new_blocks <= 0:
             return null_blocks + cow_blocks
         else:
-            new_blocks = self.block_pool.get_new_blocks(num_new_blocks)
+            new_blocks = self.block_pool.get_new_blocks(
+                num_new_blocks, self.kv_cache_group_id
+            )
             req_blocks.extend(new_blocks)
             if self._record_new_block_ids:
                 self.new_block_ids.extend(b.block_id for b in new_blocks)
@@ -593,15 +540,6 @@ class SingleTypeKVCacheManager(ABC):
         pending = self._pending_boundary_state_offloads
         self._pending_boundary_state_offloads = []
         return pending
-
-    def finalize_partial_tail_offload(
-        self,
-        request_id: str,
-        num_computed_tokens: int,
-        num_in_flight_tokens: int,
-    ) -> tuple[int, KVCacheBlock, int] | None:
-        """Finalize a producer partial tail when its request finishes."""
-        return None
 
     def _apply_cow(
         self,
@@ -654,7 +592,7 @@ class SingleTypeKVCacheManager(ABC):
         if not self.prefix_cacheable(self.manager_config):
             return
         num_cached_blocks = self.num_cached_block.get(request.request_id, 0)
-        num_hashed_tokens = len(request.block_hashes) * self.block_pool.hash_block_size
+        num_hashed_tokens = len(request.block_hashes) * self.block_pool.block_size
         num_full_blocks = min(num_tokens, num_hashed_tokens) // self.block_size
 
         if num_cached_blocks >= num_full_blocks:
@@ -670,7 +608,7 @@ class SingleTypeKVCacheManager(ABC):
         block_mask = self.reachable_block_mask(
             start_block=num_cached_blocks,
             end_block=num_full_blocks,
-            alignment_tokens=self.cache_hit_alignment_tokens,
+            alignment_tokens=self.scheduler_block_size,
             block_size=self.group_block_size,
             manager_config=self.manager_config,
             retention_interval=retention_interval,
@@ -717,24 +655,12 @@ class SingleTypeKVCacheManager(ABC):
         return None
 
     def pop_blocks_for_free(self, request_id: str) -> list[KVCacheBlock]:
-        """Pop the request's bookkeeping and return its blocks without yet
-        returning them to the block pool. The caller is responsible for
-        eventually passing the returned blocks to `block_pool.free_blocks`,
-        freeing them in reverse order (so that tail blocks are evicted first).
-
-        Args:
-            request_id: The request ID.
-
-        Returns:
-            The request's blocks in allocation order, without the leading
-            null blocks (e.g. a sliding-window table's skipped prefix).
-
-        """
+        """Detach the table, preserving null positions for cross-group ordering."""
         # Default to [] in case a request is freed (aborted) before alloc.
         req_blocks = self.req_to_blocks.pop(request_id, [])
         self.num_cached_block.pop(request_id, None)
-        self._partial_hit_reqs.pop(request_id, None)
-        return trim_null_head(req_blocks)
+        self._cow_sources.pop(request_id, None)
+        return req_blocks
 
     def free(self, request_id: str) -> None:
         """Free the blocks for the request.
@@ -889,8 +815,6 @@ class SingleTypeKVCacheManager(ABC):
 
 
 class FullAttentionManager(SingleTypeKVCacheManager):
-    supports_fine_grained_hash_lookup: ClassVar[bool] = True
-
     @classmethod
     def find_longest_cache_hit(
         cls,
@@ -908,126 +832,18 @@ class FullAttentionManager(SingleTypeKVCacheManager):
             # DCP shards each block's KV across ranks; hashes must be viewed at
             # the sharded block size.
             block_size *= dcp_world_size
-        block_hashes = resolve_block_hashes(
-            block_hashes,
-            block_pool.hash_block_size,
-            block_size,
-            supports_fine_grained_hash_lookup=cls.supports_fine_grained_hash_lookup,
-            alignment_tokens=alignment_tokens,
-        )
-
-        # Fine-grained mode (alignment_tokens == hash_block_size <
-        # block_size): resolve_block_hashes kept the raw hash-granularity
-        # list so interior boundaries can be probed.
-        fine_grained = (
-            alignment_tokens < block_size and block_size % alignment_tokens == 0
-        )
-        if fine_grained:
-            # list or lazy BlobBlockHashes view
-            assert isinstance(block_hashes, Sequence)
-            full_block_hashes: BlockHashList = BlockHashListWithBlockSize(
-                block_hashes, alignment_tokens, block_size
-            )
-        else:
-            full_block_hashes = block_hashes
-
         computed_blocks: tuple[list[KVCacheBlock], ...] = tuple(
             [] for _ in range(len(kv_cache_group_ids))
         )
-        # Phase 1: longest run of cached full blocks from the start. A missing
-        # block implies every later block misses too (chained hashes).
-        for block_hash in itertools.islice(full_block_hashes, max_length // block_size):
+        # Reuse the contiguous prefix even if later hashes survived eviction.
+        for block_hash in itertools.islice(block_hashes, max_length // block_size):
             cached_block = block_pool.get_cached_block(block_hash, kv_cache_group_ids)
             if not cached_block:
                 break
             for computed, cached in zip(computed_blocks, cached_block):
                 computed.append(cached)
         hit_length = len(computed_blocks[0]) * block_size
-
-        # Phase 2 (fine-grained only): extend into the first non-full block by
-        # probing its interior hash boundaries high-to-low (longest hit first).
-        if fine_grained:
-            # list or lazy BlobBlockHashes view
-            assert isinstance(block_hashes, Sequence)
-            scale_factor = block_size // alignment_tokens
-            first_partial_idx = len(computed_blocks[0]) * scale_factor
-            max_partial_idx = min(
-                first_partial_idx + scale_factor - 1,
-                max_length // alignment_tokens,
-                len(block_hashes),
-            )
-            for fine_idx in range(max_partial_idx - 1, first_partial_idx - 1, -1):
-                cached_tail = block_pool.get_cached_block(
-                    block_hashes[fine_idx], kv_cache_group_ids
-                )
-                if not cached_tail:
-                    continue
-                for computed, cached in zip(computed_blocks, cached_tail):
-                    computed.append(cached)
-                hit_length = (fine_idx + 1) * alignment_tokens
-                break
-
-        hit_length -= hit_length % alignment_tokens
-        num_blocks = cdiv(hit_length, block_size)
-        for computed in computed_blocks:
-            del computed[num_blocks:]
         return computed_blocks, hit_length
-
-    def cache_blocks(
-        self,
-        request: Request,
-        num_tokens: int,
-        retention_interval: int | None = None,
-        *,
-        replay_boundaries: Sequence[int],
-    ) -> None:
-        super().cache_blocks(
-            request,
-            num_tokens,
-            retention_interval=retention_interval,
-            replay_boundaries=replay_boundaries,
-        )
-        hash_block_size = self.block_pool.hash_block_size
-        if self.block_size == hash_block_size:
-            return
-        self._cache_partial_tail_block(request, num_tokens)
-
-    def _cache_partial_tail_block(
-        self,
-        request: Request,
-        num_tokens: int,
-    ) -> None:
-        """Cache the prompt tail when it ends inside a cache block.
-
-        Only the final prompt hash boundary is registered as a partial
-        prefix-cache entry; intermediate hash boundaries inside the same cache
-        block are intentionally skipped.
-        """
-        hash_block_size = self.block_pool.hash_block_size
-        boundary_tokens = min(
-            get_reusable_prefix_length(
-                request.num_prompt_tokens,
-                num_hash_lookahead_tokens=self.block_pool.num_hash_lookahead_tokens,
-                alignment_tokens=hash_block_size,
-            ),
-            len(request.block_hashes) * hash_block_size,
-        )
-        if boundary_tokens <= 0 or boundary_tokens > num_tokens:
-            return
-        if boundary_tokens % self.block_size == 0:
-            return
-
-        blocks = self.req_to_blocks[request.request_id]
-        block_idx = boundary_tokens // self.block_size
-        if block_idx >= len(blocks):
-            return
-        self.block_pool.cache_partial_block(
-            request=request,
-            block=blocks[block_idx],
-            num_tokens=boundary_tokens,
-            kv_cache_group_id=self.kv_cache_group_id,
-            block_size=self.block_size,
-        )
 
 
 class RSWAManager(FullAttentionManager):
@@ -1210,32 +1026,6 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
                 return True
         return False
 
-    def get_num_blocks_to_allocate(
-        self,
-        request_id: str,
-        num_tokens: int,
-        new_computed_blocks: Sequence[KVCacheBlock],
-        total_computed_tokens: int,
-        num_local_computed_tokens: int,
-        num_tokens_main_model: int,
-        apply_admission_cap: bool = False,
-        prefill_end: int = 0,
-    ) -> int:
-        if self.defers_hit(new_computed_blocks):
-            # Backstop for direct allocate_slots callers that bypass the
-            # scheduler's defers_hit check.
-            return self.block_pool.num_gpu_blocks + 1
-        return super().get_num_blocks_to_allocate(
-            request_id,
-            num_tokens,
-            new_computed_blocks,
-            total_computed_tokens,
-            num_local_computed_tokens,
-            num_tokens_main_model,
-            apply_admission_cap=apply_admission_cap,
-            prefill_end=prefill_end,
-        )
-
     def new_step_starts(self) -> None:
         self.cached_block_ids_this_step.clear()
 
@@ -1256,16 +1046,6 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
             "SlidingWindowManager can only be used for sliding window groups"
         )
         assert dcp_world_size == 1, "DCP not support sliding window attn now."
-        # Sliding-window cache hits must stay at the group's physical block
-        # granularity. resolve_block_hashes() converts finer-grained hashes to
-        # that view when the hybrid-cache alignment is smaller than block_size.
-        block_hashes = resolve_block_hashes(
-            block_hashes,
-            block_pool.hash_block_size,
-            block_size,
-            supports_fine_grained_hash_lookup=cls.supports_fine_grained_hash_lookup,
-            alignment_tokens=alignment_tokens,
-        )
 
         # The number of contiguous blocks needed for a prefix cache hit.
         sliding_window_contiguous_blocks = cdiv(
@@ -1289,14 +1069,6 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
             if cached_block := block_pool.get_cached_block(
                 block_hashes[i], kv_cache_group_ids
             ):
-                # Skip prefix matching check if the block is not aligned with
-                # `alignment_tokens`.
-                if (
-                    num_contiguous_blocks == 0
-                    and block_size != alignment_tokens
-                    and ((i + 1) * block_size) % alignment_tokens != 0
-                ):
-                    continue
                 # Add the cached block to the computed blocks.
                 for computed, cached in zip(computed_blocks, cached_block):
                     computed[i] = cached
@@ -1316,12 +1088,6 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
             # `num_contiguous_blocks < sliding_window_contiguous_blocks`.
             for computed in computed_blocks:
                 del computed[num_contiguous_blocks:]
-            while (
-                block_size != alignment_tokens  # Faster for common case.
-                and len(computed_blocks[0]) * block_size % alignment_tokens != 0
-            ):
-                for computed in computed_blocks:
-                    computed.pop()
         hit_length = len(computed_blocks[0]) * block_size
         return computed_blocks, hit_length
 
@@ -1590,7 +1356,7 @@ class SparseSlidingWindowManager(_TailBackedSlidingWindowManager):
         mask = self.reachable_block_mask(
             start,
             end,
-            self.cache_hit_alignment_tokens,
+            self.scheduler_block_size,
             self.group_block_size,
             self.manager_config,
             retention_interval=0,
@@ -1645,7 +1411,6 @@ class SparseSlidingWindowManager(_TailBackedSlidingWindowManager):
         *,
         reachable_boundaries: Sequence[int] = (),
     ) -> list[KVCacheBlock]:
-        assert request_id not in self._partial_hit_reqs
         blocks = self.req_to_blocks[request_id]
         mask = self._allocation_mask(
             len(blocks),
@@ -1653,7 +1418,7 @@ class SparseSlidingWindowManager(_TailBackedSlidingWindowManager):
             num_tokens_main_model,
             reachable_boundaries,
         )
-        allocated = self.block_pool.get_new_blocks(sum(mask))
+        allocated = self.block_pool.get_new_blocks(sum(mask), self.kv_cache_group_id)
         new_blocks = iter(allocated)
         entries = [next(new_blocks) if backed else self._null_block for backed in mask]
         blocks.extend(entries)
@@ -1696,13 +1461,6 @@ class DFlashSlidingWindowManager(_TailBackedSlidingWindowManager):
         assert isinstance(manager_config.params, DFlashSlidingWindowManager.Params)
         assert dcp_world_size == 1
         assert alignment_tokens % block_size == 0
-        block_hashes = resolve_block_hashes(
-            block_hashes,
-            block_pool.hash_block_size,
-            block_size,
-            supports_fine_grained_hash_lookup=cls.supports_fine_grained_hash_lookup,
-            alignment_tokens=alignment_tokens,
-        )
         if num_request_tokens is None:
             num_request_tokens = max_length
         max_num_blocks = max_length // block_size
@@ -1774,7 +1532,7 @@ class CircularBufferManager(SingleTypeKVCacheManager):
     """
 
     zeroes_new_blocks: ClassVar[bool] = False
-
+    packs_slabs: ClassVar[bool] = True
     uses_slot_mapping: ClassVar[bool] = False
     block_table_token_alignment: ClassVar[int | None] = None
 
@@ -1810,7 +1568,7 @@ class CircularBufferManager(SingleTypeKVCacheManager):
         req_blocks = self.req_to_blocks[request_id]
         if req_blocks:
             return []
-        new_blocks = self.block_pool.get_new_blocks(1)
+        new_blocks = self.block_pool.get_new_blocks(1, self.kv_cache_group_id)
         req_blocks.extend(new_blocks)
         if self._record_new_block_ids and record_for_zeroing:
             self.new_block_ids.extend(block.block_id for block in new_blocks)
@@ -1976,13 +1734,6 @@ class ChunkedLocalAttentionManager(SingleTypeKVCacheManager):
             "KV cache groups with different block sizes are not compatible with "
             "chunked local attention now"
         )
-        block_hashes = resolve_block_hashes(
-            block_hashes,
-            block_pool.hash_block_size,
-            block_size,
-            supports_fine_grained_hash_lookup=cls.supports_fine_grained_hash_lookup,
-            alignment_tokens=alignment_tokens,
-        )
         max_num_blocks = max_length // block_size
         if max_length > 0:
             local_attention_start_idx = (
@@ -2067,7 +1818,6 @@ class MambaManager(SingleTypeKVCacheManager):
         `req_to_blocks` so `req_to_blocks[i]` never aliases another block's state.
     """
 
-    supports_fine_grained_hash_lookup: ClassVar[bool] = True
     zeroes_new_blocks: ClassVar[bool] = False
 
     @property
@@ -2087,16 +1837,6 @@ class MambaManager(SingleTypeKVCacheManager):
     block_table_token_alignment: ClassVar[int | None] = None
 
     @classmethod
-    def can_share_block_table(cls, specs: Sequence[KVCacheSpec]) -> bool:
-        mamba_specs = [spec for spec in specs if isinstance(spec, MambaSpec)]
-        assert len(mamba_specs) == len(specs)
-        # Each state block holds one state, so every layer's page must match.
-        return (
-            len({spec.page_size_bytes for spec in mamba_specs}) == 1
-            and len({spec.tp_replicated for spec in mamba_specs}) == 1
-        )
-
-    @classmethod
     def max_allocated_blocks_per_request(
         cls,
         config: ManagerConfig,
@@ -2107,26 +1847,8 @@ class MambaManager(SingleTypeKVCacheManager):
         params = config.params
         assert isinstance(params, MambaManager.Params)
         if params.enable_prefix_caching:
-            # Sparse retention holds the decode state at the last boundary of the
-            # common block grid (LCM of all groups' block sizes) so a follow-up
-            # turn can resume from it. When that grid is coarser than the Mamba
-            # block, the held state lags behind the running state and needs a
-            # third block next to the usual two (previous state copied from, and
-            # current state). Mamba and attention blocks normally have the same
-            # token size, so in practice this happens only with DCP > 1, where
-            # attention blocks are DCP times larger, or when the Mamba block was
-            # lowered below the attention block.
-            dcp_size = vllm_config.parallel_config.decode_context_parallel_size
-            attn_block_size = vllm_config.cache_config.block_size or block_size
-            decode_hold = int(
-                vllm_config.cache_config.prefix_cache_retention_interval == 0
-                and attn_block_size * dcp_size > block_size
-            )
             return (
-                2
-                + decode_hold
-                + params.num_speculative_blocks
-                + params.num_prefill_checkpoint_blocks
+                2 + params.num_speculative_blocks + params.num_prefill_checkpoint_blocks
             )
         return 1 + params.num_speculative_blocks
 
@@ -2185,11 +1907,6 @@ class MambaManager(SingleTypeKVCacheManager):
             # Block indices left holding a mid-block input state when a prefill
             # chunk started inside that block and crossed its boundary.
             self._mid_block_states: dict[str, set[int]] = {}
-            # Requests that registered their own last-prompt-boundary partial
-            # tail (producers). A later CoW hands its private copy to the
-            # connector; a request that finishes first hands off this table
-            # source directly.
-            self._producer_partial_tail_reqs: dict[str, tuple[KVCacheBlock, int]] = {}
             # Tracks Mamba tip chains (None = root tip, BlockHash = t-1
             # fallback, _FALLBACK_TIP = already extended once). Shared
             # junctions and fork points are popped to stay in normal LRU.
@@ -2233,58 +1950,17 @@ class MambaManager(SingleTypeKVCacheManager):
         num_request_tokens: int | None = None,
     ) -> tuple[tuple[list[KVCacheBlock], ...], int]:
         assert dcp_world_size == 1, "DCP not support mamba now."
-        block_hashes = resolve_block_hashes(
-            block_hashes,
-            block_pool.hash_block_size,
-            block_size,
-            supports_fine_grained_hash_lookup=cls.supports_fine_grained_hash_lookup,
-            alignment_tokens=alignment_tokens,
-        )
         computed_blocks: tuple[list[KVCacheBlock], ...] = tuple(
             [] for _ in range(len(kv_cache_group_ids))
         )
         hit_length = 0
-        if alignment_tokens < block_size and block_size % alignment_tokens == 0:
-            # list or lazy BlobBlockHashes view
-            assert isinstance(block_hashes, Sequence)
-            hash_block_size = alignment_tokens
-            scale_factor = block_size // hash_block_size
-            max_num_partial_units = min(
-                max_length // hash_block_size, len(block_hashes)
-            )
-            for fine_idx in range(max_num_partial_units - 1, -1, -1):
-                num_tokens = (fine_idx + 1) * hash_block_size
-                block_hash = block_hashes[fine_idx]
-                if cached_block := block_pool.get_cached_block(
-                    block_hash, kv_cache_group_ids
-                ):
-                    block_idx = fine_idx // scale_factor
-                    for computed, cached in zip(computed_blocks, cached_block):
-                        computed.extend([block_pool.null_block] * block_idx)
-                        computed.append(cached)
-                    hit_length = num_tokens
-                    break
-            return computed_blocks, hit_length
-
-        max_num_blocks = max_length // block_size
+        max_num_blocks = min(len(block_hashes), max_length // block_size)
         # Search from right to left and early stop when a match is found.
         for i in range(max_num_blocks - 1, -1, -1):
             if cached_block := block_pool.get_cached_block(
                 block_hashes[i], kv_cache_group_ids
             ):
-                # When enable Mamba prefix caching, `block_size` will be aligned
-                # across full attention layers and Mamba layers to ensure the
-                # prefix hit length aligned at block
-                if (
-                    block_size != alignment_tokens  # Faster for common case.
-                    and (i + 1) * block_size % alignment_tokens != 0
-                ):
-                    continue
                 for computed, cached in zip(computed_blocks, cached_block):
-                    # the hit length logic later assumes:
-                    #  hit_length = len(hit_blocks_other_attn[0])
-                    #               * self.other_block_size
-                    # so we insert dummy blocks at the beginning:
                     computed.extend([block_pool.null_block] * i)
                     computed.append(cached)
                 hit_length = (i + 1) * block_size
@@ -2442,7 +2118,7 @@ class MambaManager(SingleTypeKVCacheManager):
             get_reusable_prefix_length(
                 num_prompt_tokens if num_prompt_tokens is not None else query_end,
                 lookahead,
-                self.cache_hit_alignment_tokens,
+                self.scheduler_block_size,
             )
         ]
         if retention_interval is None:
@@ -2457,7 +2133,7 @@ class MambaManager(SingleTypeKVCacheManager):
                     query_start,
                     query_end,
                     pos,
-                    self.block_pool.hash_block_size,
+                    self.block_pool.block_size,
                     self.prefill_checkpoint_alignment,
                 )
             ),
@@ -2518,19 +2194,14 @@ class MambaManager(SingleTypeKVCacheManager):
                 cdiv(num_tokens, self.block_size) + self.num_speculative_blocks
             )
             blocks_allocated = request_id in self._allocated_block_reqs
-            req_blocks = self.req_to_blocks[request_id]
+            req_blocks = self.req_to_blocks.get(request_id, ())
             num_hit_blocks = len(new_computed_blocks) + len(req_blocks)
             num_external_blocks = 0
             if total_computed_tokens > num_local_computed_tokens and not req_blocks:
                 # Adopting an external hit: blocks before its last state are
                 # nulled, and the block holding that state is taken on top of
                 # the chunk's own blocks, so it stays outside the per-step cap.
-                num_skipped_blocks = (
-                    self.get_num_skipped_tokens(total_computed_tokens)
-                    // self.block_size
-                )
-                new_computed_blocks = new_computed_blocks[num_skipped_blocks:]
-                num_local_blocks = num_skipped_blocks + len(new_computed_blocks)
+                num_local_blocks = len(new_computed_blocks)
                 num_hit_blocks = max(
                     num_local_blocks, cdiv(total_computed_tokens, self.block_size)
                 )
@@ -2540,11 +2211,9 @@ class MambaManager(SingleTypeKVCacheManager):
                 table_cap = 1 if blocks_allocated else 1 + self.num_speculative_blocks
                 num_table_new_blocks = min(num_table_new_blocks, table_cap)
 
-            has_partial_hit = (
-                self._has_partial_local_hit(
-                    new_computed_blocks, num_local_computed_tokens
-                )
-                or request_id in self._partial_hit_reqs
+            needs_cow = (
+                self._needs_cow(new_computed_blocks, num_local_computed_tokens)
+                or request_id in self._cow_sources
             )
             checkpoint_position = self._select_prefill_checkpoint(
                 total_computed_tokens,
@@ -2554,14 +2223,9 @@ class MambaManager(SingleTypeKVCacheManager):
                 retention_interval,
             )
             num_new_blocks = (
-                num_table_new_blocks
-                + int(has_partial_hit)
-                + int(checkpoint_position > 0)
+                num_table_new_blocks + int(needs_cow) + int(checkpoint_position > 0)
             )
-            num_evictable_computed_blocks = self._get_num_evictable_blocks(
-                new_computed_blocks
-            )
-            return num_new_blocks + num_external_blocks + num_evictable_computed_blocks
+            return num_new_blocks + num_external_blocks
 
     def allocate_new_blocks(
         self, request_id: str, num_tokens: int, num_tokens_main_model: int
@@ -2587,8 +2251,8 @@ class MambaManager(SingleTypeKVCacheManager):
             num_required_blocks = (
                 cdiv(num_tokens, self.block_size) + self.num_speculative_blocks
             )
-            partial_hit = self._partial_hit_reqs.get(request_id)
-            has_partial_hit = partial_hit is not None
+            cow_source = self._cow_sources.get(request_id)
+            needs_cow = cow_source is not None
             prev_block_len = len(req_blocks)
             blocks_allocated = request_id in self._allocated_block_reqs
 
@@ -2629,7 +2293,7 @@ class MambaManager(SingleTypeKVCacheManager):
             else:
                 num_table_new_blocks = 0
 
-            num_new_blocks = num_table_new_blocks + int(has_partial_hit)
+            num_new_blocks = num_table_new_blocks + int(needs_cow)
             # `num_required_blocks` might be less than `len(req_blocks)` if blocks are
             # over-allocated at last round.
             if num_new_blocks == 0:
@@ -2640,10 +2304,12 @@ class MambaManager(SingleTypeKVCacheManager):
                 1 if blocks_allocated else 1 + self.num_speculative_blocks
             )
             assert num_table_new_blocks <= max_table_new_blocks
-            new_blocks = self.block_pool.get_new_blocks(num_new_blocks)
+            new_blocks = self.block_pool.get_new_blocks(
+                num_new_blocks, self.kv_cache_group_id
+            )
             returned_blocks = req_blocks[prev_block_len:]
-            if partial_hit is not None:
-                block_idx, source_block = partial_hit
+            if cow_source is not None:
+                block_idx, source_block = cow_source
                 cow_block = new_blocks[0]
                 new_blocks = new_blocks[1:]
                 if blocks_allocated:
@@ -2656,29 +2322,12 @@ class MambaManager(SingleTypeKVCacheManager):
                     self.block_pool.move_block_hashes(source_block, cow_block)
                     self._pending_cow_copies.append((source_block, cow_block))
                     source_block.ref_cnt += 1
-                    producer_tail = self._producer_partial_tail_reqs.pop(
-                        request_id, None
-                    )
-                    if producer_tail is not None:
-                        marker_block, boundary_tokens = producer_tail
-                        assert marker_block is source_block
-                        # This CoW preserved a producer's own boundary
-                        # state in cow_block; hand it to the connector for
-                        # partial-tail offload once the copy has run.
-                        self._pending_boundary_state_offloads.append(
-                            (
-                                request_id,
-                                self.kv_cache_group_id,
-                                cow_block,
-                                boundary_tokens,
-                            )
-                        )
                 else:
                     self._apply_cow(request_id, block_idx, source_block, cow_block)
                     returned_blocks = [cow_block] + returned_blocks
             req_blocks.extend(new_blocks)
             self._allocated_block_reqs.add(request_id)
-            self._partial_hit_reqs.pop(request_id, None)
+            self._cow_sources.pop(request_id, None)
             returned_blocks.extend(new_blocks)
             return returned_blocks
 
@@ -2723,11 +2372,11 @@ class MambaManager(SingleTypeKVCacheManager):
         )
         if ckpt_pos == 0:
             return None
-        block = self.block_pool.get_new_blocks(1)[0]
+        block = self.block_pool.get_new_blocks(1, self.kv_cache_group_id)[0]
         offset = ckpt_pos - total_computed_tokens
         if request is not None:
             if (
-                self.block_pool.cache_partial_block(
+                self.block_pool.cache_checkpoint(
                     request=request,
                     block=block,
                     num_tokens=ckpt_pos,
@@ -2770,22 +2419,6 @@ class MambaManager(SingleTypeKVCacheManager):
         req_blocks.append(block)
         req_blocks[block_idx] = self._null_block
 
-    def finalize_partial_tail_offload(
-        self,
-        request_id: str,
-        num_computed_tokens: int,
-        num_in_flight_tokens: int,
-    ) -> tuple[int, KVCacheBlock, int] | None:
-        if not self.prefix_caching:
-            return None
-        producer_tail = self._producer_partial_tail_reqs.pop(request_id, None)
-        if producer_tail is None:
-            return None
-        source_block, boundary_tokens = producer_tail
-        if num_in_flight_tokens != 0 or num_computed_tokens != boundary_tokens:
-            return None
-        return self.kv_cache_group_id, source_block, boundary_tokens
-
     def pop_blocks_for_free(self, request_id: str) -> list[KVCacheBlock]:
         if self.prefix_caching:
             self._allocated_block_reqs.discard(request_id)
@@ -2793,7 +2426,6 @@ class MambaManager(SingleTypeKVCacheManager):
             self._num_retired_blocks.pop(request_id, None)
             self._decode_resume_blocks.pop(request_id, None)
             self._mid_block_states.pop(request_id, None)
-            self._producer_partial_tail_reqs.pop(request_id, None)
             self._req_hit.pop(request_id, None)
             self._req_tip.pop(request_id, None)
             # An offer is only guaranteed to hold committed bytes until the end
@@ -2845,19 +2477,17 @@ class MambaManager(SingleTypeKVCacheManager):
             replay_boundaries=replay_boundaries,
         )
         num_cached_blocks_after = self.num_cached_block.get(request.request_id, 0)
-        if self.prefix_caching:
-            self._cache_partial_tail_block(request, num_tokens)
-            if num_cached_blocks_after > num_cached_blocks_before:
-                blocks = self.req_to_blocks[request.request_id]
-                for idx in range(num_cached_blocks_before, num_cached_blocks_after):
-                    block = blocks[idx]
-                    # Skip null blocks (skipped mamba states) and blocks that
-                    # were not cached this step — with sparse retention
-                    # (reachable_block_mask) the intermediate state snapshots
-                    # carry no hash.
-                    if block.is_null or block.block_hash is None:
-                        continue
-                    self._record_cached_boundary(request.request_id, block)
+        if self.prefix_caching and num_cached_blocks_after > num_cached_blocks_before:
+            blocks = self.req_to_blocks[request.request_id]
+            for idx in range(num_cached_blocks_before, num_cached_blocks_after):
+                block = blocks[idx]
+                # Skip null blocks (skipped mamba states) and blocks that
+                # were not cached this step — with sparse retention
+                # (reachable_block_mask) the intermediate state snapshots
+                # carry no hash.
+                if block.is_null or block.block_hash is None:
+                    continue
+                self._record_cached_boundary(request.request_id, block)
 
     def _decode_resume_block_idx(
         self, request_id: str, processed_tokens: int, num_prompt_tokens: int
@@ -2885,9 +2515,7 @@ class MambaManager(SingleTypeKVCacheManager):
                 max(0, request.num_computed_tokens - request.num_in_flight_tokens),
                 request.num_prompt_tokens,
             )
-            num_hashed_tokens = (
-                len(request.block_hashes) * self.block_pool.hash_block_size
-            )
+            num_hashed_tokens = len(request.block_hashes) * self.block_pool.block_size
             if (
                 idx is not None
                 and idx < len(blocks)
@@ -2932,10 +2560,7 @@ class MambaManager(SingleTypeKVCacheManager):
         gids = [self.kv_cache_group_id]
         tips = self._tips
 
-        align = self.cache_hit_alignment_tokens
-        j_idx = (
-            request.shared_prefix_boundary // align * align // pool.hash_block_size - 1
-        )
+        j_idx = request.shared_prefix_boundary // pool.block_size - 1
         junction_hash = (
             request.block_hashes[j_idx]
             if 0 <= j_idx < len(request.block_hashes)
@@ -2964,7 +2589,8 @@ class MambaManager(SingleTypeKVCacheManager):
             ):
                 pool.deprioritize_blocks(stale)
 
-        if len(tips) > pool.num_gpu_blocks:
+        capacity = pool.num_gpu_blocks * pool.blocks_per_slab[self.kv_cache_group_id]
+        if len(tips) > capacity:
             self._tips = {
                 h: v
                 for h, v in tips.items()
@@ -2984,65 +2610,6 @@ class MambaManager(SingleTypeKVCacheManager):
                 [blk for _, blk in self._pending_prefill_checkpoints.values()]
             )
             self._pending_prefill_checkpoints.clear()
-
-    def _cache_partial_tail_block(
-        self,
-        request: Request,
-        num_tokens: int,
-    ) -> BlockHashWithGroupId | None:
-        hash_block_size = self.block_pool.hash_block_size
-        if num_tokens <= 0 or num_tokens % hash_block_size != 0:
-            return None
-        latest_prompt_hash_boundary = get_reusable_prefix_length(
-            request.num_prompt_tokens,
-            num_hash_lookahead_tokens=self.block_pool.num_hash_lookahead_tokens,
-            alignment_tokens=hash_block_size,
-        )
-        # The junction is the other position a sibling resumes at: where one was
-        # observed to stop, and where the scheduler already ends a chunk. Bounded
-        # to the prompt chunk being computed -- during decode the target is the
-        # running state block, mutated in place, which equals what its key
-        # promises only after that step's forward.
-        if num_tokens != latest_prompt_hash_boundary and not (
-            self.shared_prefix_checkpoint
-            and num_tokens == request.shared_prefix_boundary
-            and request.num_computed_tokens < num_tokens <= request.num_prompt_tokens
-        ):
-            return None
-
-        block_idx = cdiv(num_tokens, self.block_size) - 1
-        blocks = self.req_to_blocks[request.request_id]
-        if block_idx >= len(blocks):
-            return None
-        source_block = blocks[block_idx]
-        if source_block.is_null:
-            return None
-        # Already keyed here by a hit or an earlier step; re-caching would
-        # mark it cached this step and defer every sibling that hits it.
-        if source_block.block_hash_num_tokens == num_tokens:
-            return None
-
-        partial_hash = self.block_pool.cache_partial_block(
-            request=request,
-            block=source_block,
-            num_tokens=num_tokens,
-            kv_cache_group_id=self.kv_cache_group_id,
-            block_size=self.block_size,
-        )
-        if partial_hash is not None:
-            self._record_tip(request.request_id, source_block)
-        if partial_hash is not None and num_tokens % self.block_size:
-            self._partial_hit_reqs[request.request_id] = (block_idx, source_block)
-            self.num_cached_block[request.request_id] = block_idx
-            # Producer of this partial tail: the boundary state currently lives
-            # in ``source_block`` but the next step's forward overwrites it. The
-            # upcoming CoW copies it into a durable cow_block; record the req so
-            # allocate_new_blocks hands that block to the connector for offload.
-            self._producer_partial_tail_reqs[request.request_id] = (
-                source_block,
-                num_tokens,
-            )
-        return partial_hash
 
 
 class CrossAttentionManager(SingleTypeKVCacheManager):
@@ -3135,8 +2702,6 @@ class HiSparseHostManager(FullAttentionManager):
     back it, so each device page can be written back and later released.
     """
 
-    supports_fine_grained_hash_lookup: ClassVar[bool] = False
-
     coordinator: "HiSparseCoordinator | None" = None
     # The host tier keeps prefixes the device groups have already lost.
     retains_longer_hit = True
@@ -3156,7 +2721,7 @@ class HiSparseHostManager(FullAttentionManager):
             num_gpu_blocks=num_blocks,
             enable_caching=self.enable_caching
             and self.prefix_cacheable(self.manager_config),
-            hash_block_size=device_pool.hash_block_size,
+            block_size=device_pool.block_size,
             num_hash_lookahead_tokens=device_pool.num_hash_lookahead_tokens,
             enable_kv_cache_events=device_pool.enable_kv_cache_events,
             metrics_collector=(
@@ -3165,6 +2730,7 @@ class HiSparseHostManager(FullAttentionManager):
                 else None
             ),
             medium=MEDIUM_CPU,
+            blocks_per_slab=(1,) * len(device_pool.blocks_per_slab),
             event_owner=device_pool,
         )
         self._null_block = self.block_pool.null_block
@@ -3206,6 +2772,7 @@ class HiSparseHostManager(FullAttentionManager):
         )
         # Host blocks come from a private pool, so they never count against
         # the GPU pool. Use the same admission sentinel as Mamba instead.
+        required += sum(not b.ref_cnt and not b.is_null for b in new_computed_blocks)
         if required > available:
             assert self.coordinator.gpu_pool is not None
             return self.coordinator.gpu_pool.num_gpu_blocks + 1
@@ -3440,7 +3007,9 @@ class HiSparseHotManager(_HiSparseAuxiliaryManager):
         num_new_blocks = self.blocks_per_request - len(req_blocks)
         if num_new_blocks <= 0:
             return []
-        new_blocks = self.block_pool.get_new_blocks(num_new_blocks)
+        new_blocks = self.block_pool.get_new_blocks(
+            num_new_blocks, self.kv_cache_group_id
+        )
         req_blocks.extend(new_blocks)
         return new_blocks
 
@@ -3514,7 +3083,9 @@ class HiSparseDeviceManager(_HiSparseAuxiliaryManager):
         if len(blocks) <= tail_page:
             blocks.extend([self._null_block] * (tail_page + 1 - len(blocks)))
         if self.get_device_page(request_id, tail_page) is None:
-            blocks[tail_page] = self.block_pool.get_new_blocks(1)[0]
+            blocks[tail_page] = self.block_pool.get_new_blocks(
+                1, self.kv_cache_group_id
+            )[0]
 
     def add_local_computed_blocks(
         self,
@@ -3540,7 +3111,9 @@ class HiSparseDeviceManager(_HiSparseAuxiliaryManager):
         num_new_blocks = cdiv(num_tokens, self.block_size) - len(req_blocks)
         if num_new_blocks <= 0:
             return []
-        new_blocks = self.block_pool.get_new_blocks(num_new_blocks)
+        new_blocks = self.block_pool.get_new_blocks(
+            num_new_blocks, self.kv_cache_group_id
+        )
         req_blocks.extend(new_blocks)
         return new_blocks
 
@@ -3550,7 +3123,7 @@ class HiSparseDeviceManager(_HiSparseAuxiliaryManager):
         blocks = self.get_residency_row(request_id)
         self.residency_changes.pop(request_id, None)
         super().pop_blocks_for_free(request_id)
-        return trim_null_head(blocks)
+        return blocks
 
     def revive_device_pages(
         self,

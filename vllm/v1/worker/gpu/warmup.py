@@ -5,7 +5,7 @@ import gc
 import sys
 from collections.abc import Callable, Generator, Sequence
 from contextlib import AbstractContextManager, contextmanager, nullcontext
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import torch
@@ -33,6 +33,9 @@ from vllm.v1.worker.extensible_kv_cache import (
     num_committable_kv_blocks,
 )
 from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+
+if TYPE_CHECKING:
+    from vllm.v1.worker.extensible_kv_cache import WarmupModelRunner
 
 logger = init_logger(__name__)
 
@@ -146,57 +149,65 @@ def _run_step(
 
 
 class _WarmupBlockIds:
-    """Hands out block IDs within each KV block pool, from 1: block 0 is the
-    null block. IDs wrap within the blocks warmup may address, so a request
-    too large for a pool shares blocks rather than leaving it."""
+    """Reserve disjoint slab ranges for a warmup batch in each pool."""
 
-    def __init__(self, model_runner: GPUModelRunner) -> None:
-        kv_cache_config = model_runner.kv_cache_config
-        self._pool_ids = kv_cache_config.block_pool_ids
-        num_pools = max(self._pool_ids, default=0) + 1
-        self._model_runner = model_runner
-        self._capacities = [num_committable_kv_blocks(model_runner)] + [
-            kv_cache_config.pool_num_blocks(pool_id) for pool_id in range(1, num_pools)
-        ]
-        self._num_allocated = [0] * num_pools
-
-    def _blocks_per_pool(self, block_counts: Sequence[int]) -> list[int]:
-        per_pool = [0] * len(self._capacities)
-        for pool_id, num_blocks in zip(self._pool_ids, block_counts):
-            per_pool[pool_id] += num_blocks
-        return per_pool
+    def __init__(self, model_runner: "WarmupModelRunner") -> None:
+        self._runner = model_runner
+        config = model_runner.kv_cache_config
+        self._groups = config.kv_cache_groups
+        self._capacity = (
+            num_committable_kv_blocks(model_runner),
+            config.hisparse_host_num_blocks or 1,
+        )
+        self._next = [0] * len(self._groups)
+        self._end = [0] * len(self._groups)
 
     def num_reqs_fitting(self, block_counts: Sequence[int]) -> int:
-        """Requests holding `block_counts` blocks that every pool can hold."""
-        return min(
+        """Find the largest batch whose rounded group demands fit both pools."""
+        low = 0
+        high = min(
             (
-                (capacity - 1) // num_blocks
-                for capacity, num_blocks in zip(
-                    self._capacities, self._blocks_per_pool(block_counts)
-                )
-                if num_blocks
+                (self._capacity[group.host_resident] - 1)
+                * group.blocks_per_slab
+                // count
+                for group, count in zip(self._groups, block_counts)
+                if count
             ),
             default=sys.maxsize,
         )
+        while low < high:
+            n = (low + high + 1) // 2
+            used = [1, 1]
+            for group, count in zip(self._groups, block_counts):
+                used[group.host_resident] += cdiv(n * count, group.blocks_per_slab)
+            if all(a <= b for a, b in zip(used, self._capacity)):
+                low = n
+            else:
+                high = n - 1
+        return low
 
     def ensure(self, num_reqs: int, block_counts: Sequence[int]) -> None:
-        """Commit the extensible KV cache blocks `num_reqs` requests address."""
-        num_blocks = 1 + num_reqs * self._blocks_per_pool(block_counts)[0]
-        ensure_kv_cache_blocks(self._model_runner, min(num_blocks, self._capacities[0]))
+        used = [1, 1]
+        for i, (group, count) in enumerate(zip(self._groups, block_counts)):
+            pool = group.host_resident
+            k = group.blocks_per_slab
+            self._next[i] = used[pool] * k
+            used[pool] += cdiv(num_reqs * count, k)
+            self._end[i] = used[pool] * k
+        ensure_kv_cache_blocks(self._runner, used[0])
 
     def alloc(self, block_counts: Sequence[int]) -> tuple[list[int], ...]:
-        block_ids = []
-        for pool_id, num_blocks in zip(self._pool_ids, block_counts):
-            num_usable = self._capacities[pool_id] - 1
-            start = self._num_allocated[pool_id]
-            self._num_allocated[pool_id] += num_blocks
-            block_ids.append(
-                [
-                    1 + i % num_usable if num_usable else 0
-                    for i in range(start, start + num_blocks)
-                ]
-            )
-        return tuple(block_ids)
+        ids = []
+        for i, count in enumerate(block_counts):
+            start = self._next[i]
+            if not self._end[i]:
+                # Profiling explicitly redirects all writes to the null slab.
+                ids.append([0] * count)
+                continue
+            self._next[i] += count
+            assert self._next[i] <= self._end[i]
+            ids.append(list(range(start, self._next[i])))
+        return tuple(ids)
 
 
 @contextmanager
@@ -722,7 +733,9 @@ def _warmup_kernels(
     )
     if any(decode_block_counts) and not null_blocks:
         # Encoder-only models allocate no KV blocks, so this cap doesn't apply.
-        num_reqs = min(num_reqs, max(1, blocks.num_reqs_fitting(decode_block_counts)))
+        num_reqs = min(num_reqs, blocks.num_reqs_fitting(decode_block_counts))
+        if not num_reqs:
+            return
         blocks.ensure(num_reqs, decode_block_counts)
 
     req_ids = [f"_warmup_{i}_" for i in range(num_reqs)]
@@ -876,5 +889,5 @@ def _warmup_kernels(
         model_runner.speculator.reset_state()
     model_runner.kv_connector.set_disabled(False)
     if model_runner.kv_block_zeroer is not None:
-        model_runner.kv_block_zeroer.zero_block_ids([0])
+        model_runner.kv_block_zeroer.clear_null_slab(model_runner.kv_cache_config)
     torch.accelerator.synchronize()

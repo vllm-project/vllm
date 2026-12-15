@@ -127,7 +127,7 @@ def test_lookahead_finish_saves_only_computed_kv(scheduled_compute, preempted):
     set_mtp_config(config)
     config.kv_events_config = KVEventsConfig(enable_kv_cache_events=True)
     kv_config = _kv_cache_config()
-    kv_config.hash_block_size = 16
+    kv_config.block_size = 16
     scheduler = UMBPStoreConnectorScheduler(
         config,
         kv_config,
@@ -181,7 +181,7 @@ def test_external_hit_uses_the_same_lookahead_policy_as_core():
     config = create_vllm_config(kv_connector="UMBPStoreConnector", kv_role="kv_both")
     set_mtp_config(config)
     kv_config = _kv_cache_config()
-    kv_config.hash_block_size = 16
+    kv_config.block_size = 16
     # Force the hybrid coordinator path with a second group.
     group = kv_config.kv_cache_groups[0]
     kv_config.kv_cache_groups.append(
@@ -1006,8 +1006,8 @@ def test_materialization_preserves_plan_metadata_after_reregistration():
 
 def test_transfer_job_isolates_failed_keys():
     plans = (
-        BlockTransferPlan("key-a", 7),
-        BlockTransferPlan("key-b", 8),
+        BlockTransferPlan("key-a", 7, group_id=0),
+        BlockTransferPlan("key-b", 8, group_id=0),
     )
     job = TransferJobState(plans)
     job.start()
@@ -1015,7 +1015,7 @@ def test_transfer_job_isolates_failed_keys():
     job.fail(["key-b"], "timeout")
 
     assert job.status is TransferJobStatus.FAILED
-    assert job.failed_block_ids == {8}
+    assert job.failed_block_ids == {(0, 8)}
     assert job.completed_keys == {"key-a"}
 
 
@@ -1668,7 +1668,7 @@ def test_scheduler_readmission_after_failed_load_uses_new_blocks():
 def test_worker_polls_async_load_without_forward_execution(fail_load):
     handle = _DelayedLoadWorkerHandle()
     worker = UMBPStoreConnectorWorker(handle)
-    plan = BlockTransferPlan("async-load", 1, request_id="req")
+    plan = BlockTransferPlan("async-load", 1, request_id="req", group_id=0)
     worker.start_load_kv(
         None,
         UMBPConnectorMetadata(
@@ -1685,7 +1685,7 @@ def test_worker_polls_async_load_without_forward_execution(fail_load):
         handle.load_job.complete()
 
     assert worker.get_finished(set()) == (None, {"req"})
-    assert worker.get_block_ids_with_load_errors() == ({1} if fail_load else set())
+    assert worker.get_block_ids_with_load_errors() == ({(0, 1)} if fail_load else set())
 
 
 @pytest.mark.parametrize("bulk", [False, True])
@@ -1713,7 +1713,7 @@ def test_sync_load_finishes_before_forward_without_layer_hooks(
 
     assert handle.waited == [handle.load_job]
     assert worker.get_finished(set()) == (None, None)
-    assert worker.get_block_ids_with_load_errors() == ({7} if fail_load else set())
+    assert worker.get_block_ids_with_load_errors() == ({(0, 7)} if fail_load else set())
     connector_stats = worker.get_kv_connector_stats()
     assert connector_stats is not None
     stats = connector_stats.reduce()
@@ -2268,7 +2268,7 @@ def test_batched_load_localizes_rank_without_changing_request_or_destination(
         (codec.key(b"b", 1), 9, 1, "request"),
     ]
     job = worker._load_jobs["request"][None]
-    assert job.failed_block_ids == {9}
+    assert job.failed_block_ids == {(1, 9)}
     assert batch.keys == [scheduler_codec.key(b"a", 0), scheduler_codec.key(b"b", 1)]
 
 
