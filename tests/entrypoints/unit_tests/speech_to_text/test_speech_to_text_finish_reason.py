@@ -43,6 +43,7 @@ CHUNK_IDS = [f"{REQUEST_ID}-0", f"{REQUEST_ID}-1"]
 
 class _StubTranscriptionModel:
     no_space_languages: set[str] = set()
+    supports_temperature_fallback = False
 
     @classmethod
     def post_process_output(cls, text: str, model_config) -> str:
@@ -77,7 +78,7 @@ def _output(text: str, finish_reason: str | None, num_tokens: int = 1) -> Reques
             CompletionOutput(
                 index=0,
                 text=text,
-                token_ids=(1,) * num_tokens,
+                token_ids=(1,) * num_tokens if text else (),
                 cumulative_logprob=None,
                 logprobs=None,
                 finish_reason=finish_reason,
@@ -114,7 +115,9 @@ def _server(
     )
     server.task_type = "transcribe"  # type: ignore[misc]  # Final, set in __init__
     server.models = SimpleNamespace(model_name=lambda: "audio")
-    server.model_config = SimpleNamespace(max_model_len=1024)
+    server.model_config = SimpleNamespace(
+        max_model_len=1024, get_vocab_size=lambda: 51866
+    )
     server.model_cls = _StubTranscriptionModel
     server.streaming_post_processor_cls = StreamingTranscriptionPostProcessor
     server.enable_force_include_usage = False
@@ -175,31 +178,56 @@ def _post(server: OpenAIServingTranscription, **form: str):
         )
 
 
+@pytest.mark.parametrize("supports_temperature_fallback", [False, True])
 @pytest.mark.parametrize(
-    ("finish_reason", "client_limit", "status", "body"),
+    ("text", "finish_reason", "client_limit", "status", "body"),
     [
-        ("stop", None, HTTPStatus.OK, "hello"),
-        ("stop", 5, HTTPStatus.OK, "hello"),
+        ("hello", "stop", None, HTTPStatus.OK, "hello"),
+        ("hello", "stop", 5, HTTPStatus.OK, "hello"),
         # The client's own cap stopped the chunk: truncation was requested.
-        ("length", 2, HTTPStatus.OK, "hello"),
+        ("hello", "length", 2, HTTPStatus.OK, "hello"),
         # A server cap stopped the chunk before any client cap.
-        ("length", None, HTTPStatus.UNPROCESSABLE_ENTITY, "UnprocessableEntityError"),
-        ("length", 5, HTTPStatus.UNPROCESSABLE_ENTITY, "UnprocessableEntityError"),
-        ("error", None, HTTPStatus.INTERNAL_SERVER_ERROR, "InternalServerError"),
-        ("abort", None, HTTPStatus.SERVICE_UNAVAILABLE, "ServiceUnavailableError"),
+        (
+            "hello",
+            "length",
+            None,
+            HTTPStatus.UNPROCESSABLE_ENTITY,
+            "UnprocessableEntityError",
+        ),
+        (
+            "hello",
+            "length",
+            5,
+            HTTPStatus.UNPROCESSABLE_ENTITY,
+            "UnprocessableEntityError",
+        ),
+        ("", "error", None, HTTPStatus.INTERNAL_SERVER_ERROR, "InternalServerError"),
+        ("", "abort", None, HTTPStatus.SERVICE_UNAVAILABLE, "ServiceUnavailableError"),
     ],
 )
 def test_http_non_streaming_status_follows_finish_reason(
-    finish_reason, client_limit, status, body, monkeypatch
+    text,
+    finish_reason,
+    client_limit,
+    status,
+    body,
+    supports_temperature_fallback,
+    monkeypatch,
 ):
-    server, _, _ = _server(
+    server, started, _ = _server(
         monkeypatch,
-        {REQUEST_ID: lambda: _yields(_output("hello", finish_reason, num_tokens=2))},
+        {REQUEST_ID: lambda: _yields(_output(text, finish_reason, num_tokens=2))},
+    )
+    monkeypatch.setattr(
+        _StubTranscriptionModel,
+        "supports_temperature_fallback",
+        supports_temperature_fallback,
     )
     form = {} if client_limit is None else {"max_completion_tokens": str(client_limit)}
 
     response = _post(server, **form)
 
+    assert started == [REQUEST_ID]
     assert response.status_code == status
     if status == HTTPStatus.OK:
         assert response.json()["text"] == body
