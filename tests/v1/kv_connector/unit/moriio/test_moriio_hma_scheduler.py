@@ -2339,3 +2339,27 @@ def test_mamba_write_skips_the_local_prefix_hit_but_not_the_state():
     sched.kv_cache_config.transfer_groups = (_attn_group(), _mamba_group())
     blocks = KVCacheBlocks((_hit_blocks([10, 11, 12, 13], 4), _hit_blocks([30], 1)))
     assert sched._local_hit_skip_blocks(blocks, [[10, 11, 12, 13], [30]]) == [3, 0]
+
+
+@pytest.mark.parametrize(
+    "attrs,transferred,expected",
+    [
+        ({}, True, True),
+        ({"is_producer": True}, True, False),
+        # A prefix-cached group that P does not write would stay empty.
+        ({}, False, False),
+    ],
+)
+def test_write_completes_divergent_hits(attrs, transferred, expected):
+    sched = _FakeScheduler(
+        **{"mode": MoRIIOMode.WRITE, "_has_mamba": False, "_is_hma_required": True}
+        | attrs
+    )
+    sched.kv_cache_config.kv_cache_groups = [
+        _attn_group(),
+        SimpleNamespace(prefix_cacheable=True, enable_kv_transfer=transferred),
+    ]
+    connector = _FakeConnector(sched)
+    connector.mode = sched.mode
+    connector._transfers_mamba_state = False
+    assert connector.supports_divergent_local_hybrid_hits is expected

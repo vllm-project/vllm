@@ -335,7 +335,10 @@ class MoRIIOConnector(KVConnectorBase_V1, SupportsHMA):
         # READ transfers the recurrent-state slot whenever external tokens
         # remain. A full local hit transfers nothing, because the scheduler then
         # reconciles to the boundary every group agrees on.
-        return self.mode == MoRIIOMode.READ and self._transfers_mamba_state
+        if self.mode == MoRIIOMode.READ:
+            return self._transfers_mamba_state
+        sched = self.connector_scheduler
+        return sched is not None and sched.write_completes_divergent_hits
 
     @property
     def supports_transfer_polling(self) -> bool:
@@ -863,6 +866,22 @@ class MoRIIOConnectorScheduler:
         # finished (e.g. aborted). A finished one keeps its transfer_id mapping
         # so the late write_done can still release its delayed-free blocks.
         self._write_recvs_in_flight: dict[ReqId, bool] = {}
+
+    @property
+    def write_completes_divergent_hits(self) -> bool:
+        """Whether D may keep a local hit that only full-attention groups
+        reach: P then writes every other group, so each prefix-cacheable group
+        must be transferred."""
+        return (
+            self.mode == MoRIIOMode.WRITE
+            and not self.is_producer
+            and (self._has_mamba or self._is_hma_required)
+            and all(
+                group.enable_kv_transfer
+                for group in self.kv_cache_config.kv_cache_groups
+                if group.prefix_cacheable
+            )
+        )
 
     def get_exchange_clipped_blocks(
         self,
