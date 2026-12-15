@@ -17,6 +17,7 @@ import torch
 from vllm.logger import init_logger
 from vllm.triton_utils import tl, triton
 from vllm.utils.platform_utils import num_compute_units
+from vllm.v1.attention.ops.flydsl_kernels import is_flydsl_available
 
 logger = init_logger(__name__)
 
@@ -65,11 +66,7 @@ def supports_layer(
 
     if not on_gfx950():
         return False
-    try:
-        import flydsl  # noqa: F401
-    except ImportError:
-        return False
-    return True
+    return is_flydsl_available()
 
 
 def _build_launcher(
@@ -178,12 +175,14 @@ def _build_launcher(
         v: fx.Tensor,
         table: fx.Tensor,
         seqlens: fx.Tensor,
+        cu_q: fx.Tensor,
         part: fx.Tensor,
         maxi: fx.Tensor,
         den: fx.Tensor,
         wgmap: fx.Tensor,
         t_stride: fx.Int32,
         q_s0: fx.Int32,
+        max_q_row: fx.Int32,
     ):
         work = fx.block_idx.x
         tid = fx.thread_idx.x
@@ -210,8 +209,15 @@ def _build_launcher(
         d_v = buffer_view(den, fx.Float32)
 
         kvlen = _sload(buffer_view(seqlens, fx.Int32), seq)
+        cu_q_v = buffer_view(cu_q, fx.Int32)
+        q_start = _sload(cu_q_v, seq)
+        q_end = _sload(cu_q_v, seq + 1)
+        row_ql = q_end - q_start
+        row_ql = (row_ql > 0).select(row_ql, fx.Int32(0))
+        row_ql = (row_ql < ql).select(row_ql, fx.Int32(ql))
+        max_t = (row_ql > 1).select(row_ql - 1, fx.Int32(0))
         c_scale = _f32(exp_scale)
-        ctx = kvlen - ql
+        ctx = kvlen - row_ql
         last_page = (kvlen - 1) // page
         last_page = (last_page > 0).select(last_page, fx.Int32(0))
         nchunks = (kvlen + CHUNK - 1) // CHUNK
@@ -222,7 +228,7 @@ def _build_launcher(
         begin = (begin < end).select(begin, end)
 
         if fx.const_expr(sw > 0):
-            left_safe_tok = ctx + (ql - 1) - sw + 1
+            left_safe_tok = ctx + max_t - sw + 1
             left_safe_tok = (left_safe_tok > 0).select(left_safe_tok, fx.Int32(0))
             left_end = (left_safe_tok + CHUNK - 1) // CHUNK
         else:
@@ -240,13 +246,15 @@ def _build_launcher(
 
         def col_tok(n):
             t = n // GQA
-            t = (t < ql - 1).select(t, fx.Int32(ql - 1))
+            t = (t < max_t).select(t, max_t)
             return t
 
         qf = []
         for nt in range_constexpr(NT):
             n = li + 16 * nt
-            qrow = seq * ql + col_tok(n)
+            qrow = q_start + col_tok(n)
+            qrow = (qrow < max_q_row).select(qrow, max_q_row)
+            qrow = (qrow > 0).select(qrow, fx.Int32(0))
             qhead = h * GQA + (n % GQA)
             for ks in range_constexpr(4):
                 qf.append(
@@ -550,12 +558,14 @@ def _build_launcher(
         v: fx.Tensor,
         table: fx.Tensor,
         seqlens: fx.Tensor,
+        cu_q: fx.Tensor,
         part: fx.Tensor,
         maxi: fx.Tensor,
         den: fx.Tensor,
         wgmap: fx.Tensor,
         t_stride: fx.Int32,
         q_s0: fx.Int32,
+        max_q_row: fx.Int32,
         grid: fx.Int32,
         stream: fx.Stream,
     ):
@@ -565,12 +575,14 @@ def _build_launcher(
             v,
             table,
             seqlens,
+            cu_q,
             part,
             maxi,
             den,
             wgmap,
             t_stride,
             q_s0,
+            max_q_row,
         ).launch(grid=(fx.Int64(grid), 1, 1), block=(kvh * 64, 1, 1), stream=stream)
 
     return launch
@@ -582,6 +594,7 @@ _launcher = functools.lru_cache(maxsize=64)(_build_launcher)
 @triton.jit
 def _balance_map_sw(
     SEQLENS,
+    CU_Q,
     WGMAP,
     WGSTART,
     n,
@@ -589,31 +602,41 @@ def _balance_map_sw(
     sw,
     G: tl.constexpr,
     NS: tl.constexpr,
+    MAX_SPLITS: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_G: tl.constexpr,
+    HAS_CU_Q: tl.constexpr,
 ):
     r = tl.arange(0, BLOCK_N)
     rm = r < n
     seqlen = tl.load(SEQLENS + r, mask=rm, other=0)
-    win_start = tl.where(sw > 0, tl.maximum(0, seqlen - ql - sw + 1), 0)
+    if HAS_CU_Q:
+        q_start = tl.load(CU_Q + r, mask=rm, other=0)
+        q_end = tl.load(CU_Q + r + 1, mask=rm, other=0)
+        row_ql = tl.minimum(tl.maximum(q_end - q_start, 0), ql)
+        seqlen = tl.where(row_ql > 0, seqlen, 0)
+    else:
+        row_ql = ql
+    win_start = tl.where(sw > 0, tl.maximum(0, seqlen - row_ql - sw + 1), 0)
     first_c = win_start // 16
     end_c = (seqlen + 15) // 16
     chunks = tl.maximum(end_c - first_c, 0)
     units = (chunks + (NS - 1)) // NS
-    total = tl.sum(units, axis=0)
-    lo = tl.maximum((total + (G - 1)) // G, 1)
-    hi = tl.maximum(
-        tl.minimum((total + (G - n - 1)) // (G - n), tl.max(units, axis=0)), lo
-    )
+    lo = tl.full((), 1, tl.int32)
+    hi = tl.maximum(tl.max(units, axis=0), 1)
     uf = units.to(tl.float32)
     while lo < hi:
         mid = (lo + hi) // 2
-        cnt = tl.sum(tl.math.ceil(uf / mid.to(tl.float32)).to(tl.int32), axis=0)
+        cnt = tl.sum(
+            tl.minimum(tl.math.ceil(uf / mid.to(tl.float32)).to(tl.int32), MAX_SPLITS),
+            axis=0,
+        )
         ok = cnt <= G
         hi = tl.where(ok, mid, hi)
         lo = tl.where(ok, lo, mid + 1)
-    w = (units + hi - 1) // hi
-    per = ((units + w - 1) // tl.maximum(w, 1)) * NS
+    w = tl.minimum((units + hi - 1) // hi, MAX_SPLITS)
+    per = (units // tl.maximum(w, 1)) * NS
+    remainder = units % tl.maximum(w, 1)
     end_incl = tl.cumsum(w, axis=0)
     start = end_incl - w
     pid = tl.program_id(0)
@@ -628,8 +651,10 @@ def _balance_map_sw(
     pr = tl.sum(tl.where(own, per[None, :], 0), axis=1)
     fc = tl.sum(tl.where(own, first_c[None, :], 0), axis=1)
     ec = tl.sum(tl.where(own, end_c[None, :], 0), axis=1)
-    b = fc + (p - st) * pr
-    e = tl.minimum(b + pr, ec)
+    rem = tl.sum(tl.where(own, remainder[None, :], 0), axis=1)
+    idx = p - st
+    b = fc + idx * pr + tl.minimum(idx, rem) * NS
+    e = tl.minimum(b + pr + tl.where(idx < rem, NS, 0), ec)
     e = tl.maximum(e, b)
     tl.store(WGMAP + p * 4, seq, mask=pm)
     tl.store(WGMAP + p * 4 + 1, b, mask=pm)
@@ -643,6 +668,8 @@ def _reduce_hd128_bf16(
     DENOM,
     OUT,
     WGSTART,
+    CU_Q,
+    num_seqs,
     HEADS: tl.constexpr,
     BLOCK_S: tl.constexpr,
     o_stride_0,
@@ -650,8 +677,21 @@ def _reduce_hd128_bf16(
     QLEN: tl.constexpr,
 ):
     token, head = tl.program_id(0), tl.program_id(1)
-    seq = token // QLEN
-    t = token % QLEN
+    total_toks = tl.load(CU_Q + num_seqs)
+    if token >= total_toks:
+        return
+    lo = 0
+    hi = num_seqs
+    while lo + 1 < hi:
+        mid = (lo + hi) >> 1
+        if tl.load(CU_Q + mid) <= token:
+            lo = mid
+        else:
+            hi = mid
+    seq = lo
+    t = token - tl.load(CU_Q + seq)
+    if t >= QLEN:
+        return
     s0 = tl.load(WGSTART + seq)
     s1 = tl.load(WGSTART + seq + 1)
     d = tl.arange(0, 128)
@@ -687,7 +727,11 @@ _MAX_SPLITS_PER_SEQ = 128
 
 
 def compute_balance_map(
-    seq_lens: torch.Tensor, kvh: int, query_len: int, sliding_window: int
+    seq_lens: torch.Tensor,
+    kvh: int,
+    query_len: int,
+    sliding_window: int,
+    cu_seqlens_q: torch.Tensor | None = None,
 ) -> tuple[int, int, torch.Tensor, torch.Tensor] | None:
     n = seq_lens.numel()
     if n < 2:
@@ -700,8 +744,10 @@ def compute_balance_map(
         return None
     wgmap = torch.empty((groups, 4), dtype=torch.int32, device=seq_lens.device)
     wgstart = torch.empty(n + 1, dtype=torch.int32, device=seq_lens.device)
+    has_cu_q = cu_seqlens_q is not None
     _balance_map_sw[(triton.cdiv(groups, 16),)](
         seq_lens,
+        cu_seqlens_q if has_cu_q else seq_lens,
         wgmap,
         wgstart,
         n,
@@ -709,8 +755,10 @@ def compute_balance_map(
         int(sliding_window),
         groups,
         NS,
+        _MAX_SPLITS_PER_SEQ,
         max(16, triton.next_power_of_2(n)),
         16,
+        HAS_CU_Q=has_cu_q,
         num_warps=4,
     )
     return groups, wg_per_cu, wgmap, wgstart
@@ -727,11 +775,22 @@ def layout_supported(
     out: torch.Tensor,
     seq_lens: torch.Tensor,
     block_table: torch.Tensor,
+    cu_seqlens_q: torch.Tensor | None = None,
 ) -> bool:
+    if not (
+        q.dim() == 3
+        and out.dim() == 3
+        and k.dim() == 4
+        and v.dim() == 4
+        and seq_lens.dim() == 1
+        and block_table.dim() == 2
+    ):
+        return False
     ks = k.stride()
     return (
         k.dtype == torch.bfloat16
         and v.dtype == torch.bfloat16
+        and k.shape == v.shape
         and k.shape[1] in PAGE_SIZES
         and k.shape[3] == HD
         and ks == v.stride()
@@ -741,13 +800,28 @@ def layout_supported(
         and ks[2] % 8 == 0
         and q.dtype == torch.bfloat16
         and out.dtype == torch.bfloat16
+        and q.shape == out.shape
+        and q.shape[0] > 0
+        and q.shape[2] == HD
+        and q.shape[1] == GQA * k.shape[2]
         and q.stride(2) == 1
         and q.stride(1) == HD
         and out.stride(2) == 1
+        and out.stride(1) >= HD
         and seq_lens.dtype == torch.int32
         and seq_lens.is_contiguous()
         and block_table.dtype == torch.int32
+        and block_table.shape[0] == seq_lens.shape[0]
         and block_table.stride(1) == 1
+        and (
+            cu_seqlens_q is None
+            or (
+                cu_seqlens_q.dim() == 1
+                and cu_seqlens_q.dtype == torch.int32
+                and cu_seqlens_q.is_contiguous()
+                and cu_seqlens_q.shape[0] == seq_lens.shape[0] + 1
+            )
+        )
     )
 
 
@@ -763,6 +837,7 @@ def fast_dspark_hd128(
     sliding_window: int,
     causal: bool = False,
     cached_map: tuple[int, int, torch.Tensor, torch.Tensor] | None = None,
+    cu_seqlens_q: torch.Tensor | None = None,
 ) -> tuple[int, int, torch.Tensor, torch.Tensor] | None:
     """Run FlyDSL HD=128 BF16-KV causal or non-causal sliding-window attention."""
     from vllm.v1.attention.ops.flydsl_kernels import _run_compiled
@@ -770,13 +845,21 @@ def fast_dspark_hd128(
     n = seq_lens.numel()
     if not (
         1 <= query_len <= QL_MAX
-        and q.shape[0] == n * query_len
-        and layout_supported(q, k, v, out, seq_lens, block_table)
+        and (cu_seqlens_q is not None or q.shape[0] == n * query_len)
+        and layout_supported(
+            q, k, v, out, seq_lens, block_table, cu_seqlens_q=cu_seqlens_q
+        )
     ):
         return None
+    if cu_seqlens_q is None:
+        cu_seqlens_q = torch.arange(
+            0, (n + 1) * query_len, query_len, dtype=torch.int32, device=q.device
+        )
     heads, kvh = q.shape[1], k.shape[2]
     if cached_map is None:
-        cached_map = compute_balance_map(seq_lens, kvh, query_len, sliding_window)
+        cached_map = compute_balance_map(
+            seq_lens, kvh, query_len, sliding_window, cu_seqlens_q=cu_seqlens_q
+        )
         if cached_map is None:
             return None
     groups, wg_per_cu, wgmap, wgstart = cached_map
@@ -805,12 +888,14 @@ def fast_dspark_hd128(
         v,
         block_table,
         seq_lens,
+        cu_seqlens_q,
         part,
         maxi,
         den,
         wgmap,
         int(block_table.stride(0)),
         int(q.stride(0)),
+        int(q.shape[0] - 1),
         int(groups),
         torch.cuda.current_stream(),
     )
@@ -820,6 +905,8 @@ def fast_dspark_hd128(
         den,
         out,
         wgstart,
+        cu_seqlens_q,
+        n,
         heads,
         16,
         out.stride(0),

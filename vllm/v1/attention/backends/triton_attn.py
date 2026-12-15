@@ -90,10 +90,13 @@ class TritonAttentionMetadata:
     mm_prefix_range_tensor: torch.Tensor | None = None
     rswa_prefix_lens: torch.Tensor | None = None
     rswa_window: int | None = None
-    # Cached per-step length-balanced workgroup map for FlyDSL gqa_dspark_hd128:
-    # (is_capturing, map), shared across all non-causal SW draft layers.
-    dspark_hd128_map: (
-        tuple[bool, tuple[int, int, torch.Tensor, torch.Tensor]] | None
+    # Cached per-step length-balanced workgroup maps for FlyDSL
+    # gqa_dspark_hd128, keyed by (is_capturing, sliding_window, max_seqlen_q,
+    # num_kv_heads) so layers sharing metadata with different windows never
+    # alias maps.
+    dspark_hd128_maps: (
+        dict[tuple[bool, int, int, int], tuple[int, int, torch.Tensor, torch.Tensor]]
+        | None
     ) = None
 
 
@@ -311,7 +314,7 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
         return attn_metadata
 
     def update_draft_decode_metadata(self, _metadata: TritonAttentionMetadata) -> None:
-        _metadata.dspark_hd128_map = None
+        _metadata.dspark_hd128_maps = None
 
 
 class TritonAttentionBackend(AttentionBackend):
@@ -586,10 +589,6 @@ class TritonAttentionImpl(AttentionImpl):
                     chunk_lookback=self.chunk_lookback,
                 )
             )
-            if self._use_gqa_dspark_hd128:
-                logger.info_once(
-                    "Using FlyDSL length-balanced gqa_dspark_hd128 for SW BF16-KV"
-                )
         else:
             self._use_gqa_dspark_hd128 = False
 
@@ -748,23 +747,29 @@ class TritonAttentionImpl(AttentionImpl):
 
         if (
             self._use_gqa_dspark_hd128
+            and not envs.VLLM_BATCH_INVARIANT
             and isinstance(attn_metadata.causal, bool)
             and output_scale is None
             and mm_prefix_range_tensor is None
             and attn_metadata.rswa_prefix_lens is None
             and self._kv_quant_mode == KVQuantMode.NONE
             and 1 <= max_seqlen_q <= 9
-            and num_actual_tokens == seqused_k.shape[0] * max_seqlen_q
+            and num_actual_tokens > 0
         ):
             from vllm.v1.attention.ops.flydsl_kernels.gqa_dspark_hd128 import (
                 fast_dspark_hd128,
             )
 
             capturing = torch.cuda.is_current_stream_capturing()
-            cached = attn_metadata.dspark_hd128_map
-            cached_map = (
-                cached[1] if cached is not None and cached[0] == capturing else None
+            window = 1 + self.sliding_window[0]
+            map_key = (
+                capturing,
+                int(window),
+                int(max_seqlen_q),
+                int(key_cache.shape[2]),
             )
+            maps = attn_metadata.dspark_hd128_maps
+            cached_map = maps.get(map_key) if maps is not None else None
             res = fast_dspark_hd128(
                 q=query[:num_actual_tokens],
                 k=key_cache,
@@ -774,13 +779,19 @@ class TritonAttentionImpl(AttentionImpl):
                 block_table=block_table,
                 scale=self.scale,
                 query_len=max_seqlen_q,
-                sliding_window=1 + self.sliding_window[0],
+                sliding_window=window,
                 causal=attn_metadata.causal,
                 cached_map=cached_map,
+                cu_seqlens_q=cu_seqlens_q,
             )
             if res is not None:
+                logger.info_once(
+                    "Using FlyDSL length-balanced gqa_dspark_hd128 for SW BF16-KV"
+                )
                 if cached_map is None:
-                    attn_metadata.dspark_hd128_map = (capturing, res)
+                    if attn_metadata.dspark_hd128_maps is None:
+                        attn_metadata.dspark_hd128_maps = {}
+                    attn_metadata.dspark_hd128_maps[map_key] = res
                 return output
 
         unified_attention(
