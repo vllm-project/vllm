@@ -16,6 +16,13 @@ following `quantization.quant_algo` values:
 - `FP8`: per-tensor weight scale (+ optional static activation scale).
 - `FP8_PER_CHANNEL_PER_TOKEN`: per-channel weight scale and dynamic per-token activation quantization.
 - `FP8_PB_WO` (ModelOpt may emit `fp8_pb_wo`): block-scaled FP8 weight-only (typically 128×128 blocks).
+- `W8A16_FP8`: per-tensor FP8 weight-only linear layers with 16-bit
+  activations. vLLM selects a W8A16 kernel for these layers, also on GPUs with
+  FP8 tensor cores: Humming where it is installed, otherwise FP8 Marlin.
+  To select another kernel for these layers only, use
+  `--kernel-config '{"linear_backend_per_quant":{"w8a16_fp8":"marlin"}}'`;
+  `--linear-backend` sets the default backend for all linear layer types.
+  MoE experts are not supported.
 - `NVFP4`: ModelOpt NVFP4 checkpoints (use `quantization="modelopt_fp4"`).
 - `W4A16_NVFP4`: weight-only ModelOpt NVFP4 checkpoints with 16-bit
   activations (use `quantization="modelopt_fp4"`).
