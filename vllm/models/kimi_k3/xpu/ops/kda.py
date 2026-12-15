@@ -47,9 +47,11 @@ def _sycl_interface() -> ModuleType | None:
         return None
 
 
+@functools.cache
 def _sycl(stage: str) -> tuple[ModuleType | None, str | None]:
     """The interface if the `stage` ("prefill" or "recurrent") op is usable,
-    else None and the reason."""
+    else None and the reason. Cached, like the probes it reads: neither
+    changes once the kernels' extension is loaded."""
     interface = _sycl_interface()
     if interface is None:
         return None, _NO_INTERFACE
@@ -107,6 +109,10 @@ def _fall_back(op: str, reason: str | None) -> ModuleType:
     return _triton_kda()
 
 
+# The calls below pass every argument positionally, in the shared order of
+# the Triton and kernels' signatures: these run once per layer and step.
+
+
 def _chunk_kda(
     backend: str,
     q: torch.Tensor,
@@ -128,18 +134,11 @@ def _chunk_kda(
     **kwargs,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     op = "chunk_kda_with_fused_gate"
-    args = (q, k, v, raw_g, raw_beta, A_log, g_bias)
-    kwargs.update(
-        scale=scale,
-        initial_state=initial_state,
-        output_final_state=output_final_state,
-        lower_bound=lower_bound,
-        use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
-        cu_seqlens=cu_seqlens,
-        out=out,
-        checkpoint_state=checkpoint_state,
-        checkpoint_offsets=checkpoint_offsets,
-    )
+    args = (
+        q, k, v, raw_g, raw_beta, A_log, g_bias, scale, initial_state,
+        output_final_state, lower_bound, use_qk_l2norm_in_kernel, cu_seqlens,
+        out, checkpoint_state, checkpoint_offsets,
+    )  # fmt: skip
     reason: str | None = None
     if backend != "triton":
         interface, reason = _sycl("prefill")
@@ -178,28 +177,25 @@ def _fused_recurrent_kda(
     out: torch.Tensor | None = None,
     fuse_gate: bool | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    op = "fused_recurrent_kda"
     args = (
         q, k, v, raw_g, raw_beta, A_log, dt_bias, lower_bound, initial_state,
-        cu_seqlens, ssm_state_indices,
+        cu_seqlens, ssm_state_indices, num_accepted_tokens, out, fuse_gate,
     )  # fmt: skip
-    kwargs: dict[str, Any] = dict(
-        num_accepted_tokens=num_accepted_tokens, out=out, fuse_gate=fuse_gate
-    )
     reason: str | None = None
     if backend != "triton":
         interface, reason = _sycl("recurrent")
         if interface is not None:
             try:
-                return interface.fused_recurrent_kda(*args, **kwargs)
+                return interface.fused_recurrent_kda(*args)
             except interface.KDAUnsupportedError as e:
                 reason = e.reason
         if backend == "sycl":
             raise _cannot_run(
-                op, reason, "VLLM_XPU_KDA_BACKEND=sycl does not fall back",
+                "fused_recurrent_kda", reason,
+                "VLLM_XPU_KDA_BACKEND=sycl does not fall back",
                 q=q, v=v, state=initial_state,
             )  # fmt: skip
-    return _fall_back(op, reason).fused_recurrent_kda(*args, **kwargs)
+    return _fall_back("fused_recurrent_kda", reason).fused_recurrent_kda(*args)
 
 
 def _fused_recurrent_kda_packed_decode(
@@ -218,15 +214,14 @@ def _fused_recurrent_kda_packed_decode(
     op = "fused_recurrent_kda_packed_decode"
     args = (
         mixed_qkv, raw_g, raw_beta, A_log, dt_bias, lower_bound, initial_state,
-        state_indices,
+        state_indices, scale, out,
     )  # fmt: skip
-    kwargs: dict[str, Any] = dict(scale=scale, out=out)
     reason: str | None = None
     if backend != "triton":
         interface, reason = _sycl("recurrent")
         if interface is not None:
             try:
-                return interface.fused_recurrent_kda_packed_decode(*args, **kwargs)
+                return interface.fused_recurrent_kda_packed_decode(*args)
             except interface.KDAUnsupportedError as e:
                 reason = e.reason
         if backend == "sycl":
@@ -234,7 +229,7 @@ def _fused_recurrent_kda_packed_decode(
                 op, reason, "VLLM_XPU_KDA_BACKEND=sycl does not fall back",
                 mixed_qkv=mixed_qkv, state=initial_state,
             )  # fmt: skip
-    return _fall_back(op, reason).fused_recurrent_kda_packed_decode(*args, **kwargs)
+    return _fall_back(op, reason).fused_recurrent_kda_packed_decode(*args)
 
 
 def chunk_kda_with_fused_gate(
@@ -258,25 +253,10 @@ def chunk_kda_with_fused_gate(
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Run chunk KDA from raw gate and beta projections ("auto" backend)."""
     return _chunk_kda(
-        "auto",
-        q,
-        k,
-        v,
-        raw_g,
-        raw_beta,
-        A_log,
-        g_bias,
-        scale=scale,
-        initial_state=initial_state,
-        output_final_state=output_final_state,
-        lower_bound=lower_bound,
-        use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
-        cu_seqlens=cu_seqlens,
-        out=out,
-        checkpoint_state=checkpoint_state,
-        checkpoint_offsets=checkpoint_offsets,
-        **kwargs,
-    )
+        "auto", q, k, v, raw_g, raw_beta, A_log, g_bias, scale, initial_state,
+        output_final_state, lower_bound, use_qk_l2norm_in_kernel, cu_seqlens,
+        out, checkpoint_state, checkpoint_offsets, **kwargs,
+    )  # fmt: skip
 
 
 def fused_recurrent_kda(
@@ -298,22 +278,10 @@ def fused_recurrent_kda(
     """Run recurrent KDA from raw gate and beta inputs, updating the state
     pool in place ("auto" backend)."""
     return _fused_recurrent_kda(
-        "auto",
-        q,
-        k,
-        v,
-        raw_g,
-        raw_beta,
-        A_log,
-        dt_bias,
-        lower_bound,
-        initial_state,
-        cu_seqlens,
-        ssm_state_indices,
-        num_accepted_tokens=num_accepted_tokens,
-        out=out,
-        fuse_gate=fuse_gate,
-    )
+        "auto", q, k, v, raw_g, raw_beta, A_log, dt_bias, lower_bound,
+        initial_state, cu_seqlens, ssm_state_indices, num_accepted_tokens, out,
+        fuse_gate,
+    )  # fmt: skip
 
 
 def fused_recurrent_kda_packed_decode(
@@ -331,18 +299,9 @@ def fused_recurrent_kda_packed_decode(
     """Run one-token KDA decode directly from packed post-conv QKV ("auto"
     backend)."""
     return _fused_recurrent_kda_packed_decode(
-        "auto",
-        mixed_qkv,
-        raw_g,
-        raw_beta,
-        A_log,
-        dt_bias,
-        lower_bound,
-        initial_state,
-        state_indices,
-        scale=scale,
-        out=out,
-    )
+        "auto", mixed_qkv, raw_g, raw_beta, A_log, dt_bias, lower_bound,
+        initial_state, state_indices, scale, out,
+    )  # fmt: skip
 
 
 class KDAOps(NamedTuple):
