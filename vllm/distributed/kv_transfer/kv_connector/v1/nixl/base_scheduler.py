@@ -44,6 +44,7 @@ from vllm.v1.core.single_type_kv_cache_manager import (
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
+    from vllm.distributed.kv_transfer.kv_connector.v1.metrics import KVConnectorStats
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
     from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.outputs import KVConnectorOutput
@@ -697,6 +698,9 @@ class NixlBaseConnectorScheduler:
 
     def has_pending_push_work(self) -> bool:
         return False
+
+    def get_kv_connector_stats(self) -> "KVConnectorStats | None":
+        return None
 
     ############################################################
     # Abstract methods that subclasses must implement
