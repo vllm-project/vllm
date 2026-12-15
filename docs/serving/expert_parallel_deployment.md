@@ -277,6 +277,9 @@ is enabled and `draft_tensor_parallel_size` is `1`, prefill context parallelism
 or data parallelism must also be greater than `1`.
 Draft EPLB for DSpark is not supported with Elastic EP; set
 `speculative_config.draft_enable_eplb=false` to disable EPLB for the draft.
+On ROCm, DeepSeek-V4.1 DSpark draft EPLB runs on the AITER MegaMoE experts
+(`--moe-backend aiter_mega_moe`); a draft moved to another MoE backend with
+`speculative_config.moe_backend` needs `draft_enable_eplb=false`.
 
 ### EPLB Parameters
 
@@ -603,3 +606,8 @@ they resume after successful recovery.
 Scale-down restores service with fewer ranks; it does not restart the removed
 engines or restore their capacity. The previous `/fault_tolerance/apply`
 endpoint is no longer registered.
+
+With EPLB enabled, an async EPLB worker error is also a fault. `retry` resumes
+rebalancing unless an earlier `scale_down` disabled it. A failed EPLB policy
+process is not restarted: the fault returns at each rearrangement until the
+deployment restarts.

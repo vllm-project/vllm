@@ -165,8 +165,17 @@ the request lists them, a `noul` labels its options `yes` and `no`, and a
 | limit | value |
 | --- | --- |
 | questions per request | 64 |
-| options per `choice` | 26 |
-| levels per `score` | 10 |
+| options per `choice` | 26 by default (model limits below) |
+| levels per `score` | 10 by default |
+
+| model | maximum choices on `/v1/systemone` |
+| --- | --- |
+| [Liquid d1-3B](#liquid-d1) | 100 |
+| [Decision 3.0](#decision-30), [Mammoth-1 and Elephant-1](#mammoth-1-and-elephant-1), [Bison-1 and Groundhog-1](#bison-1-and-groundhog-1) | 255 |
+| [NemotronForDecision](#nemotronfordecision) | 256 |
+| [Kanana-2-v-decide](#kanana-2-v-decide) | 1024 by default, configurable via `decision_max_options` |
+
+`/v1/decisions` also enforces its schema limit of 255 choices.
 
 #### Joint reads
 
@@ -385,7 +394,8 @@ vllm serve vllm-sr/d3
 ### Kanana-2-v-decide
 
 [`kakaocorp/kanana-2-v-decide-3b-2611`](https://huggingface.co/kakaocorp/kanana-2-v-decide-3b-2611)
-is a Qwen3-VL embedding model with a gated vision attention. It answers a
+is a multimodal decision model built on Kanana-2-v-3b, which pairs the
+Kanana-2-3b language model with the Kanana vision encoder. It answers a
 question by comparing an embedding of the state and the question with an
 embedding of each option. vLLM serves it as an embedding model, with
 `--trust-remote-code` for the checkpoint's config class.
@@ -451,10 +461,52 @@ vllm serve LiquidAI/d1-3B
   or the question alone, as the prompt.
 - `images` are placed before the state and shrunk to at most 1024 x 1024
   pixels, as the reference does.
-- A `choice` whose option names are all single letters is labeled with those
-  letters.
+- On d1-3B, a `choice` takes up to 100 options. On `/v1/systemone`, if all
+  option names are single letters, those letters are their own codes.
+  Otherwise, d1-3B uses `A`–`Z` for up to 26 options and `00`–`99` for
+  27–100 options.
 - When each request carries one question over a state that changes from
   request to request, `--disable-prefix-caching` lowers latency.
+
+### KnowLine
+
+KnowLine checkpoints share the Qwen3.5 architecture and opt in to the trained
+decision prompt with a `knowline_config` object in the model config. To serve a
+checkpoint that omits the marker, pass it on the command line.
+
+```bash
+vllm serve PelaAI/KnowLine-35B-A3B-Gen1.5 \
+    --hf-overrides '{"knowline_config": {}}'
+```
+
+The model reads chat states as turns and other JSON states as indented text.
+Each question supplies its own instructions. Missing or null instructions use
+the checkpoint's default question. Explicit empty values (`""`, `[]`, or
+`{}`) leave the question heading empty. The model accepts text inputs only and
+rejects top-level instructions and requests that enable thinking.
+
+At startup the server finds 255 labels that each add one token after
+`Answer:`. A tokenizer with fewer valid labels disables the decisions
+endpoints and the server logs the reason.
+
+Gen1.5 reads the state and question twice when the single-pass request fits
+`twice_max_tokens` (default 3000), including a request exactly at the bound.
+The cutoff counts the shared state once. Usage counts both copies in each
+doubled prompt. To use one pass for every request, set
+`--hf-overrides '{"knowline_config": {"twice_max_tokens": 0}}'`. Include any
+other checkpoint marker fields you need because the override replaces the
+whole object.
+
+The reference server uses FP8 weights with an FP32 LM head. To match those
+settings, pass `--quantization fp8_per_tensor` and include
+`"head_dtype": "float32"` alongside the marker in `--hf-overrides`.
+Lower precision can tie closely scored options.
+
+- `/v1/systemone` supports up to 255 choices or score levels. A `noul`
+  returns the probability of true. Choices and scores report one minus the
+  normalized entropy as confidence. A score echoes the criteria in its legend.
+- `/v1/decisions` keeps the OpenAI-style response shapes and confidence,
+  with up to 26 choices, 10 score levels, and a probability for predicates.
 
 ### Mammoth-1 and Elephant-1
 

@@ -468,12 +468,20 @@ def test_tiering_spec_create_worker_uses_single_slot_for_replicated_layout(monke
         region_calls.append(kwargs)
         return region
 
+    endpoint = MagicMock()
+    endpoint_calls: list[dict[str, Any]] = []
+
     def fake_worker_ctor(**kwargs):
         worker_calls.append(kwargs)
         return MagicMock()
 
+    def fake_endpoint_ctor(**kwargs):
+        endpoint_calls.append(kwargs)
+        return endpoint
+
     monkeypatch.setattr(tiering_spec_module, "SharedOffloadRegion", fake_region_ctor)
     monkeypatch.setattr(tiering_spec_module, "CPUOffloadingWorker", fake_worker_ctor)
+    monkeypatch.setattr(tiering_spec_module, "LocalCPUEndpoint", fake_endpoint_ctor)
     monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 5)
 
     kv_caches = MagicMock()
@@ -483,8 +491,8 @@ def test_tiering_spec_create_worker_uses_single_slot_for_replicated_layout(monke
     # Workers share the slot, so each pre-faults only its share of the region.
     assert region_calls[0]["populate_shard"] == (1, 2)
     assert region_calls[0]["kv_bytes_per_chunk"] == worker_kv_bytes_per_block
-    assert worker_calls[0]["kv_caches"] is kv_caches
-    assert worker_calls[0]["mmap_region"] is region
+    assert endpoint_calls[0]["mmap_region"] is region
+    assert worker_calls[0]["endpoint"] is endpoint
 
 
 @pytest.mark.parametrize(
@@ -517,6 +525,7 @@ def test_tiering_spec_create_worker_uses_correct_population_slot(
 
     monkeypatch.setattr(tiering_spec_module, "SharedOffloadRegion", fake_region_ctor)
     monkeypatch.setattr(tiering_spec_module, "CPUOffloadingWorker", MagicMock())
+    monkeypatch.setattr(tiering_spec_module, "LocalCPUEndpoint", MagicMock())
     monkeypatch.setattr(
         torch.accelerator,
         "current_device_index",
@@ -690,12 +699,20 @@ def test_cpu_spec_create_worker_uses_mmap_on_cuda(monkeypatch):
         region_calls.append(kwargs)
         return region
 
+    endpoint = MagicMock()
+    endpoint_calls: list[dict[str, Any]] = []
+
     def fake_worker_ctor(**kwargs):
         worker_calls.append(kwargs)
         return MagicMock()
 
+    def fake_endpoint_ctor(**kwargs):
+        endpoint_calls.append(kwargs)
+        return endpoint
+
     monkeypatch.setattr(cpu_spec_module, "SharedOffloadRegion", fake_region_ctor)
     monkeypatch.setattr(cpu_spec_module, "CPUOffloadingWorker", fake_worker_ctor)
+    monkeypatch.setattr(cpu_spec_module, "LocalCPUEndpoint", fake_endpoint_ctor)
     monkeypatch.setattr(cpu_spec_module, "check_shm_free_space", MagicMock())
     monkeypatch.setattr(cpu_spec_module, "_all_workers_barrier", MagicMock())
     monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 5)
@@ -707,8 +724,8 @@ def test_cpu_spec_create_worker_uses_mmap_on_cuda(monkeypatch):
     assert region_calls[0]["engine_id"] == "test-engine_0"
     assert region_calls[0]["rank"] == 0
     assert region_calls[0]["kv_bytes_per_chunk"] == worker_kv_bytes_per_block
-    assert worker_calls[0]["kv_caches"] is kv_caches
-    assert worker_calls[0]["mmap_region"] is region
+    assert endpoint_calls[0]["mmap_region"] is region
+    assert worker_calls[0]["endpoint"] is endpoint
 
 
 def test_cpu_spec_create_worker_uses_tensor_path_without_shared_region(monkeypatch):
@@ -725,18 +742,27 @@ def test_cpu_spec_create_worker_uses_tensor_path_without_shared_region(monkeypat
         region_calls.append(kwargs)
         return MagicMock()
 
+    endpoint = MagicMock()
+    endpoint_calls: list[dict[str, Any]] = []
+
     def fake_worker_ctor(**kwargs):
         worker_calls.append(kwargs)
         return MagicMock()
 
+    def fake_endpoint_ctor(**kwargs):
+        endpoint_calls.append(kwargs)
+        return endpoint
+
     monkeypatch.setattr(cpu_spec_module, "SharedOffloadRegion", fake_region_ctor)
     monkeypatch.setattr(cpu_spec_module, "CPUOffloadingWorker", fake_worker_ctor)
+    monkeypatch.setattr(cpu_spec_module, "LocalCPUEndpoint", fake_endpoint_ctor)
 
     spec.create_worker(MagicMock())
 
     # ROCm and non-CUDA-alike platforms use the per-rank pinned-tensor path.
     assert region_calls == []
-    assert worker_calls[0]["mmap_region"] is None
+    assert endpoint_calls[0]["mmap_region"] is None
+    assert worker_calls[0]["endpoint"] is endpoint
 
 
 def test_cpu_spec_create_worker_skips_mmap_for_empty_cache(monkeypatch):
@@ -752,6 +778,13 @@ def test_cpu_spec_create_worker_skips_mmap_for_empty_cache(monkeypatch):
     region_calls: list[dict[str, Any]] = []
     worker_calls: list[dict[str, Any]] = []
 
+    endpoint = MagicMock()
+    endpoint_calls: list[dict[str, Any]] = []
+
+    def fake_endpoint_ctor(**kwargs):
+        endpoint_calls.append(kwargs)
+        return endpoint
+
     monkeypatch.setattr(
         cpu_spec_module,
         "SharedOffloadRegion",
@@ -762,11 +795,13 @@ def test_cpu_spec_create_worker_skips_mmap_for_empty_cache(monkeypatch):
         "CPUOffloadingWorker",
         lambda **kwargs: worker_calls.append(kwargs),
     )
+    monkeypatch.setattr(cpu_spec_module, "LocalCPUEndpoint", fake_endpoint_ctor)
 
     spec.create_worker(MagicMock())
 
     assert region_calls == []
-    assert worker_calls[0]["mmap_region"] is None
+    assert endpoint_calls[0]["mmap_region"] is None
+    assert worker_calls[0]["endpoint"] is endpoint
 
 
 @pytest.mark.parametrize(
@@ -825,6 +860,7 @@ def test_cpu_spec_create_worker_region_assignment(
 
     monkeypatch.setattr(cpu_spec_module, "SharedOffloadRegion", fake_region_ctor)
     monkeypatch.setattr(cpu_spec_module, "CPUOffloadingWorker", MagicMock())
+    monkeypatch.setattr(cpu_spec_module, "LocalCPUEndpoint", MagicMock())
     monkeypatch.setattr(cpu_spec_module, "check_shm_free_space", memory_check)
     monkeypatch.setattr(cpu_spec_module, "_all_workers_barrier", barrier)
     monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: device_index)
@@ -916,6 +952,28 @@ def test_unregistered_spec_without_module_path_raises():
 def test_cpu_spec_missing_cpu_bytes_to_use_raises():
     with pytest.raises(Exception, match="cpu_bytes_to_use must be specified"):
         _create_spec(cpu_bytes_to_use=None)
+
+
+@pytest.mark.parametrize("blocks_per_chunk", [1, 4])
+def test_cpu_spec_default_num_blocks_sizes_without_cpu_bytes(blocks_per_chunk):
+    spec = _create_spec(
+        cpu_bytes_to_use=None,
+        default_num_blocks=37,
+        blocks_per_chunk=blocks_per_chunk,
+        world_size=4,
+    )
+
+    assert isinstance(spec, CPUOffloadingSpec)
+    assert spec.num_chunks == -(-37 // blocks_per_chunk)
+
+
+def test_cpu_spec_cpu_bytes_to_use_overrides_default_num_blocks():
+    spec = _create_spec(cpu_bytes_to_use=65536, default_num_blocks=1)
+    baseline = _create_spec(cpu_bytes_to_use=65536)
+
+    assert isinstance(spec, CPUOffloadingSpec)
+    assert isinstance(baseline, CPUOffloadingSpec)
+    assert spec.num_chunks == baseline.num_chunks
 
 
 def test_duplicate_registration_raises():
@@ -1025,8 +1083,10 @@ def test_tiering_spec_rejects_secondary_tiers_across_nodes(
     monkeypatch.setattr(parallel_state, "in_the_same_node_as", same_node_as)
     region_ctor = MagicMock()
     worker_ctor = MagicMock()
+    endpoint_ctor = MagicMock()
     monkeypatch.setattr(tiering_spec_module, "SharedOffloadRegion", region_ctor)
     monkeypatch.setattr(tiering_spec_module, "CPUOffloadingWorker", worker_ctor)
+    monkeypatch.setattr(tiering_spec_module, "LocalCPUEndpoint", endpoint_ctor)
 
     if rejected:
         with pytest.raises(NotImplementedError, match="span several nodes"):
@@ -1034,10 +1094,12 @@ def test_tiering_spec_rejects_secondary_tiers_across_nodes(
         # Rejected before any CPU memory is allocated.
         region_ctor.assert_not_called()
         worker_ctor.assert_not_called()
+        endpoint_ctor.assert_not_called()
     else:
         spec.create_worker(MagicMock())
         region_ctor.assert_called_once()
         worker_ctor.assert_called_once()
+        endpoint_ctor.assert_called_once()
     # Without secondary tiers each node's region serves its own workers. With
     # them every group is queried, even after one spans nodes, since each
     # query is a collective that the group's other ranks also join.

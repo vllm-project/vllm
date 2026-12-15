@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use crate::buckets::BucketConfig;
 use crate::{EngineLabels, SchedulerSeriesConfig};
 
+mod hf3fs;
 mod hisparse;
 mod mooncake;
 mod mooncake_store;
@@ -25,6 +26,8 @@ mod offloading;
 mod simple_cpu_offload;
 mod umbp;
 
+use hf3fs::Hf3fsMetrics;
+pub use hf3fs::Hf3fsStats;
 use hisparse::HiSparseMetrics;
 pub use hisparse::HiSparseStats;
 use mooncake::MooncakeTransferMetrics;
@@ -62,6 +65,8 @@ pub struct MultiConnectorStats {
     pub offloading: Option<OffloadingStats>,
     #[serde(rename = "HiSparseConnector")]
     pub hisparse: Option<HiSparseStats>,
+    #[serde(rename = "HF3FSKVConnector")]
+    pub hf3fs: Option<Hf3fsStats>,
     /// Child connector payloads without a Rust telemetry implementation.
     #[serde(flatten)]
     pub other: BTreeMap<String, OpaqueValue>,
@@ -87,6 +92,7 @@ pub enum KvConnectorStats {
     /// After `SimpleCpuOffload`, whose payloads share its envelope.
     Offloading(OffloadingStats),
     HiSparse(HiSparseStats),
+    Hf3fs(Hf3fsStats),
     Multi(Box<MultiConnectorStats>),
     Other(BTreeMap<String, OpaqueValue>),
 }
@@ -102,6 +108,7 @@ pub(super) struct KvConnectorMetrics {
     simple_cpu_offload: SimpleCpuOffloadMetrics,
     offloading: OffloadingMetrics,
     hisparse: HiSparseMetrics,
+    hf3fs: Hf3fsMetrics,
 }
 
 /// One engine's KV connector recording. The families stay unresolved, since
@@ -127,6 +134,7 @@ impl KvConnectorMetrics {
             simple_cpu_offload: SimpleCpuOffloadMetrics::register(registry),
             offloading: OffloadingMetrics::register(registry),
             hisparse: HiSparseMetrics::register(registry, buckets),
+            hf3fs: Hf3fsMetrics::register(registry),
         }
     }
 
@@ -143,6 +151,7 @@ impl KvConnectorMetrics {
                     self.mooncake_transfer.record(labels, &MooncakeTransferStats::default())
                 }
                 "OffloadingConnector" => self.offloading.create_series(labels),
+                "HF3FSKVConnector" => self.hf3fs.record(labels, &Hf3fsStats::default()),
                 _ => {}
             }
         }
@@ -164,6 +173,7 @@ impl KvConnectorMetrics {
             }
             KvConnectorStats::Offloading(stats) => self.offloading.record(labels, stats),
             KvConnectorStats::HiSparse(stats) => self.hisparse.record(labels, stats),
+            KvConnectorStats::Hf3fs(stats) => self.hf3fs.record(labels, stats),
             KvConnectorStats::Multi(stats) => self.record_multi(labels, stats),
             KvConnectorStats::Other(_) => {}
         }
@@ -190,6 +200,9 @@ impl KvConnectorMetrics {
         }
         if let Some(hisparse) = &stats.hisparse {
             self.hisparse.record(labels, hisparse);
+        }
+        if let Some(hf3fs) = &stats.hf3fs {
+            self.hf3fs.record(labels, hf3fs);
         }
     }
 }
