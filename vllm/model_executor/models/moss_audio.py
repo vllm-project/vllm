@@ -61,6 +61,7 @@ from vllm.sequence import IntermediateTensors
 from vllm.transformers_utils.repo_utils import get_hf_file_to_dict
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.tensor_schema import TensorSchema, TensorShape
+from vllm.v1.worker.ubatching import dbo_current_ubatch_token_offset, dbo_enabled
 
 from .interfaces import (
     MultiModalEmbeddings,
@@ -1842,6 +1843,8 @@ class MossAudioModel(nn.Module, SupportsMultiModal, SupportsPP, SupportsLoRA):
             scattered[is_multimodal] = layer_embeds
             data[f"deepstack_input_embeds_{layer_idx}"] = scattered
         self.deepstack_input_embeds = IntermediateTensors(data)
+        self._deepstack_num_tokens = inputs_embeds.shape[0]
+        self._deepstack_remaining_tokens = inputs_embeds.shape[0]
 
     def embed_input_ids(
         self,
@@ -1857,6 +1860,8 @@ class MossAudioModel(nn.Module, SupportsMultiModal, SupportsPP, SupportsLoRA):
         )
 
         self.deepstack_input_embeds = None
+        self._deepstack_num_tokens = 0
+        self._deepstack_remaining_tokens = 0
         if multimodal_embeddings is None or len(multimodal_embeddings) == 0:
             return inputs_embeds
         is_multimodal = _require_is_multimodal(is_multimodal)
@@ -1885,13 +1890,25 @@ class MossAudioModel(nn.Module, SupportsMultiModal, SupportsPP, SupportsLoRA):
         inputs_embeds: torch.Tensor | None = None,
         **kwargs: object,
     ) -> torch.Tensor | IntermediateTensors:
-        if intermediate_tensors is None:
-            deepstack_input_embeds = self.deepstack_input_embeds
-        else:
+        deepstack_input_embeds = self.deepstack_input_embeds
+        consumed = None
+        if intermediate_tensors is not None:
             # Non-first PP ranks consume hidden states from intermediate_tensors.
             # The executor may still pass dummy inputs_embeds during profiling.
             inputs_embeds = None
             deepstack_input_embeds = intermediate_tensors
+        elif deepstack_input_embeds is not None and dbo_enabled():
+            offset = dbo_current_ubatch_token_offset()
+            num_tokens = (
+                inputs_embeds.size(0)
+                if inputs_embeds is not None
+                else positions.shape[-1]
+            )
+            end = min(offset + num_tokens, self._deepstack_num_tokens)
+            consumed = max(end - offset, 0)
+            deepstack_input_embeds = IntermediateTensors(
+                {k: v[offset:end] for k, v in deepstack_input_embeds.tensors.items()}
+            )
         hidden_states = self.language_model(
             input_ids,
             positions,
@@ -1899,7 +1916,12 @@ class MossAudioModel(nn.Module, SupportsMultiModal, SupportsPP, SupportsLoRA):
             inputs_embeds=inputs_embeds,
             deepstack_input_embeds=deepstack_input_embeds,
         )
-        self.deepstack_input_embeds = None
+        if consumed is not None:
+            self._deepstack_remaining_tokens -= consumed
+        if consumed is None or self._deepstack_remaining_tokens <= 0:
+            self.deepstack_input_embeds = None
+            self._deepstack_num_tokens = 0
+            self._deepstack_remaining_tokens = 0
         return hidden_states
 
     def compute_logits(

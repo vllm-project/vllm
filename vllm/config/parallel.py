@@ -1480,12 +1480,16 @@ class ParallelConfig:
 
         # With one DP rank, expert parallelism shards the experts over the TP
         # group without all-to-all kernels: the MoE output is a TP all-reduce.
-        pure_tp = self.tensor_parallel_size > 1 and self.data_parallel_size == 1
+        single_dp_rank_tp = (
+            self.tensor_parallel_size > 1 and self.data_parallel_size == 1
+        )
         if self.dbo_schedule is None:
             self.dbo_schedule = (
-                "all-reduce-overlap" if pure_tp else "dispatch-combine-overlap"
+                "all-reduce-overlap"
+                if single_dp_rank_tp
+                else "dispatch-combine-overlap"
             )
-        elif self.dbo_schedule == "all-reduce-overlap" and not pure_tp:
+        elif self.dbo_schedule == "all-reduce-overlap" and not single_dp_rank_tp:
             raise ValueError(
                 "dbo_schedule=all-reduce-overlap needs tensor parallelism on one "
                 "DP rank."

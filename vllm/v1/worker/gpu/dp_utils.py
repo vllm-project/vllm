@@ -316,8 +316,10 @@ def dispatch_cg_and_sync_dp(
 
     if dp_size == 1:
         # all-reduce-overlap: the split is a local decision; a split step runs eager.
+        # Keep a matched FULL CUDA graph rather than replacing it with an eager split.
         if (
             allow_ubatching
+            and batch_desc.cg_mode != CUDAGraphMode.FULL
             and parallel_config is not None
             and parallel_config.dbo_schedule == "all-reduce-overlap"
             and check_ubatch_thresholds(

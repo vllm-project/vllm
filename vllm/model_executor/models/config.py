@@ -250,6 +250,25 @@ class Gemma3TextModelConfig(VerifyAndUpdateConfig):
             hf_config.sliding_window += 1
 
 
+class MossAudioModelConfig(VerifyAndUpdateConfig):
+    @staticmethod
+    def verify_and_update_config(vllm_config: "VllmConfig") -> None:
+        from vllm.config.compilation import CUDAGraphMode
+
+        compilation = vllm_config.compilation_config
+        if (
+            vllm_config.parallel_config.use_ubatching
+            and compilation.cudagraph_mode == CUDAGraphMode.FULL
+        ):
+            # Dummy capture has no audio. The per-batch DeepStack tensors
+            # created by embed_input_ids would be absent from prefill replay.
+            logger.warning_once(
+                "MOSS-Audio with DBO requires eager prefill for DeepStack. "
+                "Using FULL_DECODE_ONLY CUDA graphs."
+            )
+            compilation.cudagraph_mode = CUDAGraphMode.FULL_DECODE_ONLY
+
+
 class MuseGlimmerAttentionConfig(VerifyAndUpdateConfig):
     @staticmethod
     def verify_and_update_config(vllm_config: "VllmConfig") -> None:
@@ -2251,6 +2270,7 @@ MODELS_CONFIG_MAP: dict[str, type[VerifyAndUpdateConfig]] = {
         MiniMaxM3SparseForConditionalGenerationConfig
     ),
     "MistralLarge4ForCausalLM": MistralLarge4ForCausalLM,
+    "MossAudioModel": MossAudioModelConfig,
     "MuseGlimmerForCausalLM": MuseGlimmerAttentionConfig,
     "MuseGlimmerForConditionalGeneration": MuseGlimmerAttentionConfig,
     "Nemotron4ForConditionalGeneration": NemotronShortcutConfig,

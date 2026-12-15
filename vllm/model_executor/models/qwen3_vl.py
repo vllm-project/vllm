@@ -131,6 +131,7 @@ from vllm.utils.cache import LRUCache
 from vllm.utils.collection_utils import is_list_of
 from vllm.utils.math_utils import cdiv, round_up
 from vllm.utils.torch_utils import PIN_MEMORY
+from vllm.v1.worker.ubatching import dbo_current_ubatch_token_offset
 
 from ...utils.gpu_sync_debug import gpu_sync_allowed
 from ...utils.torch_utils import async_tensor_h2d
@@ -2105,14 +2106,16 @@ class Qwen3VLForConditionalGeneration(
     ) -> IntermediateTensors | None:
         if not getattr(self, "deepstack_input_embeds", None):
             return None  # If vision tower is skipped
-        if num_tokens > self.deepstack_input_embeds[0].size(0):
-            self._resize_deepstack_input_embeds(num_tokens)
+        offset = dbo_current_ubatch_token_offset()
+        end = offset + num_tokens
+        if end > self.deepstack_input_embeds[0].size(0):
+            self._resize_deepstack_input_embeds(end)
 
-        # get deepstack_input_embeds from buffer, and clear the buffer
+        # Slice the active microbatch's token range from the staged buffer.
         return IntermediateTensors(
             {
                 f"deepstack_input_embeds_{idx}": self.deepstack_input_embeds[idx][
-                    :num_tokens
+                    offset:end
                 ]
                 for idx in range(self.deepstack_num_level)
             }
@@ -2135,25 +2138,41 @@ class Qwen3VLForConditionalGeneration(
 
         # set deepstack_input_embeds to buffer
         num_tokens = deepstack_input_embeds.size(1)
+        prev_tokens = getattr(self, "deepstack_input_embeds_num_tokens", 0)
         if num_tokens > self.deepstack_input_embeds[0].size(0):
             self._resize_deepstack_input_embeds(num_tokens)
+        elif prev_tokens > num_tokens:
+            for idx in range(self.deepstack_num_level):
+                self.deepstack_input_embeds[idx][num_tokens:prev_tokens].zero_()
         for idx in range(self.deepstack_num_level):
             self.deepstack_input_embeds[idx][:num_tokens].copy_(
                 deepstack_input_embeds[idx]
             )
         self.deepstack_input_embeds_num_tokens = num_tokens
+        self._deepstack_remaining_tokens = num_tokens
 
     def _clear_deepstack_input_embeds(self, num_tokens: int) -> None:
         if not getattr(self, "deepstack_input_embeds", None):
             return
-        if getattr(self, "deepstack_input_embeds_num_tokens", 0) == 0:
+        staged = getattr(self, "deepstack_input_embeds_num_tokens", 0)
+        if staged == 0 or num_tokens <= 0:
             return
 
-        # clear deepstack_input_embeds in buffer
-        if num_tokens > 0:
+        # Clear only this microbatch's disjoint [offset, end) slice so sibling
+        # DBO threads keep their views intact until they finish.
+        offset = dbo_current_ubatch_token_offset()
+        clear_end = min(offset + num_tokens, staged)
+        if offset < clear_end:
             for idx in range(self.deepstack_num_level):
-                self.deepstack_input_embeds[idx][:num_tokens].zero_()
-            self.deepstack_input_embeds_num_tokens = 0
+                self.deepstack_input_embeds[idx][offset:clear_end].zero_()
+            remaining = getattr(self, "_deepstack_remaining_tokens", staged) - (
+                clear_end - offset
+            )
+            if remaining <= 0:
+                self.deepstack_input_embeds_num_tokens = 0
+                self._deepstack_remaining_tokens = 0
+            else:
+                self._deepstack_remaining_tokens = remaining
 
     # -- SupportsEncoderCudaGraph protocol methods --
 
@@ -2924,6 +2943,11 @@ class Qwen3VLForConditionalGeneration(
         )
 
         if multimodal_embeddings is None or len(multimodal_embeddings) == 0:
+            # FULL replay bypasses Python forward cleanup. Retire the previous
+            # batch before a text-only step, even when the next graph is smaller.
+            staged = getattr(self, "deepstack_input_embeds_num_tokens", 0)
+            if staged:
+                self._clear_deepstack_input_embeds(staged)
             return inputs_embeds
 
         is_multimodal = _require_is_multimodal(is_multimodal)

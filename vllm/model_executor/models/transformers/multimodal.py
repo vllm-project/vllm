@@ -63,6 +63,7 @@ from vllm.multimodal.utils import get_load_audio_from_video
 from vllm.renderers.hf import resolve_chat_template
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.torch_utils import async_tensor_h2d, token_ids_to_tensor
+from vllm.v1.worker.ubatching import dbo_current_ubatch_token_offset
 
 from .base import Base
 from .utils import infer_dynamic_arg_dims
@@ -1267,7 +1268,13 @@ class MultiModalMixin(SupportsMultiModal, SupportsMRoPE, Base):
 
         def add_deepstack(level: int):
             def hook(module, args, output: torch.Tensor) -> torch.Tensor:
-                return output + self.deepstack_input_embeds[level, :, : output.shape[1]]
+                offset = dbo_current_ubatch_token_offset()
+                return (
+                    output
+                    + self.deepstack_input_embeds[
+                        level, :, offset : offset + output.shape[1]
+                    ]
+                )
 
             return hook
 
@@ -1324,8 +1331,11 @@ class MultiModalMixin(SupportsMultiModal, SupportsMRoPE, Base):
 
         def add_per_layer_inputs(module, args, kwargs):
             if (inputs_embeds := kwargs.get("inputs_embeds")) is not None:
+                offset = dbo_current_ubatch_token_offset()
                 num_tokens = inputs_embeds.shape[1]
-                kwargs["per_layer_inputs"] = self.per_layer_inputs[:, :num_tokens]
+                kwargs["per_layer_inputs"] = self.per_layer_inputs[
+                    :, offset : offset + num_tokens
+                ]
             return args, kwargs
 
         self.model.register_forward_pre_hook(add_per_layer_inputs, with_kwargs=True)
