@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from concurrent.futures import Executor
 from threading import Event
-from typing import cast
+from typing import TypeAlias, cast
 
 from vllm import PoolingParams, PoolingRequestOutput
 from vllm.config import VllmConfig
@@ -45,6 +45,10 @@ from ..types import (
 
 logger = init_logger(__name__)
 
+PreparedRequests: TypeAlias = (
+    Sequence[AnyRenderParam] | Callable[[], Awaitable[Sequence[AnyRenderParam]]]
+)
+
 
 class PoolingIOProcessor:
     """Processor for handling preprocessing & postprocessing ops for pooling requests.
@@ -77,6 +81,10 @@ class PoolingIOProcessor:
 
     def create_pooling_params(self, request):
         return request.to_pooling_params()
+
+    def prepare_requests(self, ctx: PoolingServeContext) -> PreparedRequests:
+        """Return render inputs or defer async media resolution to the event loop."""
+        return self.get_request_factory_online(ctx)
 
     def get_request_factory_online(
         self, ctx: PoolingServeContext

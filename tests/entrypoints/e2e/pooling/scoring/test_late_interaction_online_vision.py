@@ -1,8 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import pybase64
 import pytest
 import requests
+from aiohttp import ClientSession, web
+from aiohttp.test_utils import TestServer
 
 from tests.entrypoints.unit_tests.pooling.scoring.util import (
     make_base64_image,
@@ -18,6 +21,39 @@ MODEL_NAME = "vidore/colpali-v1.3-hf"
 def server():
     with RemoteOpenAIServer(MODEL_NAME, []) as remote_server:
         yield remote_server
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["score", "rerank"])
+async def test_health_during_scoring_image_fetch(
+    server: RemoteOpenAIServer, route: str
+):
+    image = pybase64.b64decode(make_base64_image().split(",", 1)[1])
+    health_status = None
+
+    async def serve_image(request: web.Request) -> web.Response:
+        nonlocal health_status
+        # Return the image only after the scoring server answers another request.
+        async with client.get(server.url_for("health")) as health:
+            health_status = health.status
+        return web.Response(body=image, content_type="image/png")
+
+    app = web.Application()
+    app.router.add_get("/image.png", serve_image)
+    async with ClientSession() as client, TestServer(app) as media:
+        item = make_image_mm_param(str(media.make_url("/image.png")))
+        inputs = (
+            {"queries": item, "documents": ["red"]}
+            if route == "score"
+            else {"query": "red", "documents": [item]}
+        )
+        async with client.post(
+            server.url_for(route), json={"model": MODEL_NAME, **inputs}
+        ) as response:
+            response.raise_for_status()
+            body = await response.json()
+    assert health_status == 200
+    assert len(body["data" if route == "score" else "results"]) == 1
 
 
 @pytest.mark.asyncio

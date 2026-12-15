@@ -4,6 +4,7 @@
 
 import asyncio
 import json
+from collections.abc import Sequence
 from dataclasses import dataclass
 from threading import Event
 from types import SimpleNamespace
@@ -47,6 +48,7 @@ from vllm.entrypoints.pooling.scoring.types import (
 from vllm.entrypoints.pooling.scoring.utils import (
     compress_token_type_ids,
     score_data_to_prompts,
+    score_data_to_prompts_async,
 )
 from vllm.entrypoints.pooling.types import (
     EncodeCMPLRenderParams,
@@ -691,7 +693,8 @@ def test_string_scoring_templates_keep_model_placeholders(
 
 
 @pytest.mark.parametrize("multimodal_reranker_processor", ["qwen3_vl"], indirect=True)
-def test_scoring_reuses_renderer_mm_processor(
+@pytest.mark.asyncio
+async def test_scoring_reuses_renderer_mm_processor(
     multimodal_reranker_processor, monkeypatch
 ):
     """Only the renderer builds a processor; scoring requests must not build more."""
@@ -721,7 +724,7 @@ def test_scoring_reuses_renderer_mm_processor(
         )
     )
     request = ScoreDataRequest(data_1={"content": [image]}, data_2={"content": [image]})
-    bi_encoder.get_request_factory_online(
+    resolve = bi_encoder.prepare_requests(
         PoolingServeContext(
             request=request,
             model_name="model",
@@ -732,6 +735,8 @@ def test_scoring_reuses_renderer_mm_processor(
             prompt_extras=None,
         )
     )
+    assert not isinstance(resolve, Sequence)
+    assert len(await resolve()) == 2
     cross_encoder.get_score_prompt("a", [image], {}, chat_template=_BLOCK_TEMPLATE)
 
     # Without a usable chat template, the pair is parsed a second time
@@ -981,6 +986,28 @@ def _call_score_data_to_prompts(
 @pytest.mark.parametrize("multimodal_reranker_processor", ["qwen3_vl"], indirect=True)
 class TestScoreDataMediaIoKwargs:
     """Request media options override model defaults before image loading."""
+
+    @pytest.mark.asyncio
+    async def test_online_mixed_prompts_match_offline(
+        self, multimodal_reranker_processor
+    ):
+        data = _make_rgba_score_data()
+        data[0]["uuid"] = "document-image"
+        media_kwargs = {"image": {"image_mode": None}}
+        expected = _call_score_data_to_prompts(
+            multimodal_reranker_processor, data, "document", media_kwargs
+        )
+        budgets = MediaRequestBudgets()
+        with use_media_request_budgets(budgets):
+            prompts = await score_data_to_prompts_async(
+                ["a", data],
+                "document",
+                multimodal_reranker_processor.model_config,
+                media_kwargs,
+            )
+
+        assert prompts == ["a", *expected]
+        assert budgets.decoded.used == 2 * 2 * 4
 
     def test_default_image_mode_converts_rgba_to_rgb(
         self, multimodal_reranker_processor
