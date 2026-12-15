@@ -14,10 +14,10 @@
   (`attention.fp8kv_prefill`) of steps with at most 4096 new tokens per
   sequence.
 
-Decode steps of at most `MONO_MAX_ROWS` rows belong to the mono decode kernel
-(none by default): the decode routes start above. The two projection routes
-share one weight layout (`pack_weight`); see
-`AmdKernelsConfig.ergo_attn_proj_dual_weights`.
+The routes serve every step size their entries accept, including the parts
+of a `--monokernel` step that run in vLLM (the attention, the first layer's
+projections). The two projection routes share one weight layout
+(`pack_weight`); see `AmdKernelsConfig.ergo_attn_proj_dual_weights`.
 """
 
 import inspect
@@ -30,8 +30,6 @@ from vllm.distributed import tensor_model_parallel_all_reduce
 from vllm.logger import init_logger
 from vllm.model_executor.amd_kernels_routes import AmdKernelsRoutes, covered
 from vllm.model_executor.layers.attention.attention import get_attention_context
-
-from .akr_glue import MONO_ROWS
 
 if TYPE_CHECKING:
     from .attention import ErgoAttention
@@ -49,9 +47,6 @@ ROUTES = AmdKernelsRoutes(
     ),
 )
 
-# Decode steps of at most this many rows are left to the mono decode kernel
-# (`akr_glue.MONO_ROWS`, default 0: these routes serve every decode size).
-MONO_MAX_ROWS = MONO_ROWS
 QKV_MAX_ROWS = 512
 # Largest row count the skinny wo table was measured at.
 WO_MAX_ROWS = 288
@@ -166,11 +161,7 @@ class ErgoAttentionKernels:
         already wrote K/V to the cache."""
         m = x.shape[0]
         wp = self.wqkv_packed
-        if (
-            wp is not None
-            and m <= QKV_MAX_ROWS
-            and (m > MONO_MAX_ROWS or not self.dual)
-        ):
+        if wp is not None and m <= QKV_MAX_ROWS:
             from amd_kernels.attention import (
                 bf16_qkv_norm_rope_insert,
                 bf16_qkv_norm_rope_insert_blocker,
@@ -218,9 +209,7 @@ class ErgoAttentionKernels:
         if self.dual:
             from amd_kernels.gemm.bf16_skinny_common import prefers_stock
 
-            skinny = MONO_MAX_ROWS < m <= WO_MAX_ROWS and not prefers_stock(
-                *wp.shape, m
-            )
+            skinny = m <= WO_MAX_ROWS and not prefers_stock(*wp.shape, m)
         else:
             skinny = m <= QKV_MAX_ROWS
         if skinny:
@@ -243,7 +232,7 @@ class ErgoAttentionKernels:
         rows = attn_metadata.num_decode_tokens
         n = attn_metadata.num_decodes
         ql = attn_metadata.decode_metadata.max_query_len
-        if rows <= MONO_MAX_ROWS or not attn_metadata.causal:
+        if not attn_metadata.causal:
             return False
         q, out = query[:rows], output[:rows]
         block_table = attn_metadata.block_table[:n]

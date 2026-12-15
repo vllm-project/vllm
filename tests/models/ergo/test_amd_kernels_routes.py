@@ -67,10 +67,9 @@ def test_failed_route_takes_its_dependents_out(resolve):
     assert akr_spec.ROUTES.on("ergo_draft_markov")
 
 
-def test_boundary_rows_without_mono():
-    """Without VLLM_ERGO_AKR_MONO_ROWS the boundary routes take decode steps of
-    every size up to their measured tables."""
-    assert akr_glue.MIN_ROWS == 0
+def test_boundary_rows():
+    """The boundary routes take steps of every size up to their measured tables
+    (with `--monokernel` too: the mono takes its steps before any route)."""
     assert all(akr_glue.step_rows(m) for m in (1, 16, 17, 288, 16384))
     assert not akr_glue.step_rows(16385)
     # without a shared-expert term only where the fused call measured faster
@@ -85,18 +84,6 @@ def test_boundary_rows_without_mono():
         True,
         False,
     ]
-
-
-def test_mono_rows_refused_with_monokernel(monkeypatch):
-    """`VLLM_ERGO_AKR_MONO_ROWS` with `--monokernel` is refused at model build:
-    the mono runs its steps' attention through the routes."""
-    from vllm.models.ergo.amd import model as ergo_model
-
-    monkeypatch.setattr(ergo_model, "MIN_ROWS", 16)
-    monkeypatch.setattr(ergo_model, "check_package", lambda: None)
-    cfg = VllmConfig(kernel_config=KernelConfig(monokernel=True))
-    with pytest.raises(ValueError, match="VLLM_ERGO_AKR_MONO_ROWS"):
-        ergo_model.ErgoModel(vllm_config=cfg)
 
 
 def test_adjacent_rows_is_a_view_only_for_consecutive_rows():

@@ -20,9 +20,8 @@ so one all-reduce yields whole rows for the per-expert norm; and the
 - `shared_overlap`: under `moe_experts`, the shared expert's GEMMs on the aux
   stream beside the routing and the experts.
 
-Every route serves steps of at least `MIN_ROWS` rows (smaller decode steps are
-the mono decode kernel's) and the rows its entry accepts; anything else runs
-the stock path. `amd_kernels` imports are lazy.
+Every route serves the rows its entry accepts; anything else runs the stock
+path. `amd_kernels` imports are lazy.
 """
 
 from typing import Any
@@ -32,7 +31,7 @@ import torch
 from vllm.model_executor.amd_kernels_routes import AmdKernelsRoutes, covered
 from vllm.triton_utils import tl, triton
 
-from ..akr_glue import MONO_ROWS, prepared
+from ..akr_glue import prepared
 
 ROUTES = AmdKernelsRoutes(
     "ergo_moe",
@@ -40,9 +39,8 @@ ROUTES = AmdKernelsRoutes(
     needs={"moe_router": ("moe_experts",), "shared_overlap": ("moe_experts",)},
 )
 
-# Decode steps of fewer than this many rows are left to the mono decode kernel
-# (`akr_glue.MONO_ROWS`, default 0: these routes serve every decode size).
-MIN_ROWS = MONO_ROWS + 1
+# Smallest step the MoE routes serve.
+MIN_ROWS = 1
 # Largest step of `moe_router`: above it the experts re-sort the routing launch's
 # rows, and at 2048 rows the stock gate + router are faster.
 ROUTER_MAX_ROWS = 288
@@ -397,7 +395,7 @@ class AkrExperts:
             meta = dict(device="meta")
             k = self.top_k
             reason = (
-                f"{n} rows: the mono decode kernel's"
+                f"{n} rows"
                 if n < MIN_ROWS
                 else relu2_norm_experts_blocker(
                     x.to(**meta),
