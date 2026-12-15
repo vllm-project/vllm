@@ -13,7 +13,10 @@ from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEQuantConfig,
     int4_w4afp8_moe_quant_config,
 )
-from vllm.model_executor.layers.fused_moe.oracle.base import make_moe_kernel
+from vllm.model_executor.layers.fused_moe.oracle.base import (
+    make_moe_kernel,
+    resolve_moe_activation_key,
+)
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
     kFp8DynamicTokenSym,
@@ -61,6 +64,12 @@ def select_w4a8_moe_backend(
     weight_key: QuantKey | None = kInt4Static,
     activation_key: QuantKey | None = kFp8DynamicTokenSym,
 ) -> tuple[W4A8MoeBackend, type[mk.FusedMoEExperts]]:
+    """Select the W4A8 MoE backend.
+
+    `activation_key` is the activation quantization the layer asks for; the
+    oracle applies `quantization_config.moe.activation` on top of it.
+    """
+    activation_key = resolve_moe_activation_key(activation_key)
     backends = [W4A8MoeBackend.CUTLASS, W4A8MoeBackend.HUMMING]
     if config.moe_backend != "auto":
         backend_map = {

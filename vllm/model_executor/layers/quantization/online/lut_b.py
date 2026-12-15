@@ -30,6 +30,7 @@ from vllm.model_executor.layers.quantization.utils.lut_b_utils import (
     quantize_lut_b,
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    QuantKey,
     kLutBStatic,
     kMxfp8Dynamic,
 )
@@ -46,8 +47,21 @@ class LutBOnlineMoEMethod(OnlineMoEMethodBase):
     core kernel; other GPUs emulate the same numerics.
     """
 
-    def __init__(self, *, moe: FusedMoEConfig):
-        super().__init__(moe)
+    # The only activation the LUT-B kernels run.
+    activation_quant_key: QuantKey | None = kMxfp8Dynamic
+
+    def __init__(
+        self,
+        *,
+        moe: FusedMoEConfig,
+        activation_quant_key: QuantKey | None = kMxfp8Dynamic,
+    ):
+        super().__init__(moe, activation_quant_key)
+        if self.activation_quant_key != kMxfp8Dynamic:
+            raise ValueError(
+                "LUT-B online MoE quantization only runs MXFP8 activations, got "
+                f"activation={self.activation_quant_key}."
+            )
         if moe.has_bias:
             raise ValueError("LUT-B online MoE quantization does not support bias.")
 

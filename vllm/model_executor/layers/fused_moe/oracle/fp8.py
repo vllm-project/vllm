@@ -20,6 +20,7 @@ from vllm.model_executor.layers.fused_moe.config import (
 from vllm.model_executor.layers.fused_moe.oracle.base import (
     MoEKernelOracle,
     make_moe_kernel,
+    resolve_moe_activation_key,
 )
 from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
 from vllm.model_executor.layers.quantization.utils.humming import prioritize_humming
@@ -453,6 +454,10 @@ def select_fp8_moe_backend(
     allow_vllm_cutlass: bool = False,
 ) -> tuple[Fp8MoeBackend, type[mk.FusedMoEExperts] | None]:
     """Select the primary FP8 MoE backend
+
+    `activation_key` is the activation quantization the layer asks for; the
+    oracle applies `quantization_config.moe.activation` on top of it.
+
     Note: Shape-specific fallbacks may still occur at runtime.
     Returns `NONE` and a placeholder experts class for requantization sources.
     """
@@ -460,6 +465,8 @@ def select_fp8_moe_backend(
     source = Fp8MoEKernelOracle.maybe_skip_for_requantization_source()
     if source is not None:
         return source
+
+    activation_key = resolve_moe_activation_key(activation_key)
 
     # NOTE: the kernels are selected in the following order.
     AVAILABLE_BACKENDS = _get_priority_backends(config, weight_key, activation_key)
@@ -469,6 +476,7 @@ def select_fp8_moe_backend(
     # if not ideal. Once we unify TP + DP/EP, we can select P/F first.
     activation_format = config.activation_format
     oracle = Fp8MoEKernelOracle(config, weight_key, activation_key)
+    AVAILABLE_BACKENDS = oracle.filter_by_activation(AVAILABLE_BACKENDS, activation_key)
 
     oot_selection = oracle.select_oot_backend()
     if oot_selection is not None:
@@ -539,18 +547,16 @@ def select_fp8_moe_backend(
         AVAILABLE_BACKENDS.remove(Fp8MoeBackend.VLLM_CUTLASS)
         AVAILABLE_BACKENDS.remove(Fp8MoeBackend.BATCHED_VLLM_CUTLASS)
 
-    # Select kernels in order of backend.
-    for backend in AVAILABLE_BACKENDS:
-        kernel_cls, _ = oracle.try_backend(backend)
-        if kernel_cls is not None:
-            logger.debug_once(oracle.make_log_backend(backend, AVAILABLE_BACKENDS))
-            return backend, kernel_cls
+    selected, unsupported = oracle.select_first(AVAILABLE_BACKENDS)
+    if selected is not None:
+        return selected
 
     # Out-of-tree platforms without a supported backend (see
     # `Platform.get_moe_backends`) still get `NONE`.
     if current_platform.is_cuda() or current_platform.is_rocm():
         raise NotImplementedError(
-            "No FP8 MoE backend supports the deployment configuration."
+            "No FP8 MoE backend supports the deployment configuration. "
+            f"Unsupported reasons: {unsupported}"
         )
 
     return Fp8MoeBackend.NONE, None

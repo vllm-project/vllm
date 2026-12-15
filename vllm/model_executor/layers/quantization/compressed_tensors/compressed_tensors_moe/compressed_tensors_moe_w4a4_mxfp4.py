@@ -3,9 +3,9 @@
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from vllm import envs
+from vllm.model_executor.layers.fused_moe.oracle.base import moe_activation_override
 from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
     Mxfp4MoeBackend,
-    _user_moe_activation_override_is_set,
     select_mxfp4_moe_backend,
 )
 from vllm.model_executor.layers.quantization.mxfp4 import PackedMxfp4MoEMethod
@@ -25,7 +25,7 @@ class CompressedTensorsW4A4Mxfp4MoEMethod(PackedMxfp4MoEMethod):
             self.moe.moe_backend == "deep_gemm"
             and self.activation_key == kMxfp4Dynamic
             and not envs.VLLM_STRICT_QUANT_SCHEME
-            and not _user_moe_activation_override_is_set()
+            and not moe_activation_override()[1]
         ):
             # An explicit DeepGEMM choice used its native block FP8 on main.
             return select_mxfp4_moe_backend(self.moe, activation_key=kFp8Dynamic128Sym)
