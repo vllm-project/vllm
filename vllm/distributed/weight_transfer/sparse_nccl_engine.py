@@ -162,9 +162,6 @@ class SparseNCCLWeightTransferEngine(
     def _init_process_group(self, init_info: NCCLWeightTransferInitInfo) -> Any:
         return worker_init_process_group(init_info, self.parallel_config)
 
-    def _current_stream(self, device: torch.device) -> Any:
-        return torch.cuda.current_stream(device=device)
-
     def init_transfer_engine(self, init_info: NCCLWeightTransferInitInfo) -> None:
         """Initialize the NCCL process group with the trainer."""
         self.shutdown()
@@ -200,7 +197,7 @@ class SparseNCCLWeightTransferEngine(
         # ambient current device in the RPC thread.
         device = self.model_update_group.device
         with torch.accelerator.device_index(device.index):
-            stream = self._current_stream(device)
+            stream = torch.accelerator.current_stream(device)
             for batch in update_info.batches():
                 dtypes = [
                     getattr(torch, name) for name in update_info.dtype_names[batch]
@@ -302,9 +299,6 @@ class SparseNCCLTrainerWeightTransferEngine(
     def _open_trainer_endpoint(init_info: SparseNCCLTrainerInitInfo) -> Any:
         return open_trainer_endpoint(init_info)
 
-    def _current_stream(self) -> Any:
-        return torch.cuda.current_stream()
-
     @classmethod
     def trainer_init(
         cls,
@@ -395,7 +389,7 @@ class SparseNCCLTrainerWeightTransferEngine(
                 # than broadcasting to a peer that will never receive.
                 if future.done():
                     future.result()
-                stream = self._current_stream()
+                stream = torch.accelerator.current_stream()
                 for batch in update_info.batches():
                     self.model_update_group.broadcast(
                         torch.cat([patch.indices for patch in patches[batch]]),
