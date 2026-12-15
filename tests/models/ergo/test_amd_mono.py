@@ -180,10 +180,13 @@ CASES = {
     "tp4-ep": (4, False, (False, False), (1, 16, 32)),
     "tp4-tpx": (4, True, (False, False), (7, 15)),
     "tp8-ep-kv-past-4gib": (8, False, (False, False), (7,)),
+    "tp8-ep-packed-proj": (8, False, (False, False), (1, 16, 32)),
 }
 # cases whose KV cache passes 4 GiB, a buffer store's 32-bit offset, with the
 # launch's slots in the blocks past it
 KV_PAST_4GIB = {"tp8-ep-kv-past-4gib"}
+# cases with wo / wqkv in amd_kernels' packed layout (`gemv.pack_weight`)
+PACKED_PROJ = {"tp8-ep-packed-proj"}
 STEPS = 2
 KV_BLOCKS, KV_BLOCK = 64, 16
 K_SCALE, V_SCALE = 0.5, 2.0
@@ -361,8 +364,9 @@ def _cos(a: torch.Tensor, b: torch.Tensor) -> float:
 
 
 def _check_layer(
-    tp: int, rank: int, device, tpx: bool, mxfp8, widths, kv_past_4gib: bool = False
-) -> None:
+    tp: int, rank: int, device, tpx: bool, mxfp8, widths, kv_past_4gib: bool = False,
+    packed: bool = False,
+) -> None:  # fmt: skip
     from vllm.distributed import get_tp_group
     from vllm.models.ergo.amd.mono import layer as K
     from vllm.models.ergo.amd.mono.common import guard
@@ -385,6 +389,10 @@ def _check_layer(
     ep = me.weights(mxfp8)
     # TP-sharded: this rank's slices of every expert, from every rank's own
     tensors = ep | (_tpx_tensors(ep, tp) if tpx else {})
+    if packed:
+        from vllm.models.ergo.amd.mono.stages.gemv import pack_weight
+
+        tensors |= {n: pack_weight(ep[n]).contiguous() for n in ("w_o", "w_qkv")}
     failures = []
     try:
         for s in widths:
@@ -395,6 +403,8 @@ def _check_layer(
                 tpx=tpx,
                 shared_up_mxfp8=mxfp8[0],
                 shared_down_mxfp8=mxfp8[1],
+                wo_packed=packed,
+                wqkv_packed=packed,
             )
             # every rank compiles before the first launch's waits start
             compile_only(K.build_layer(key))
@@ -501,7 +511,10 @@ def _worker(monkeypatch, tp_size, pp_size, rank, port, case) -> None:
         init_test_distributed_environment(tp_size, pp_size, rank, port)
         ensure_model_parallel_initialized(tp_size, pp_size)
         _, tpx, mxfp8, widths = CASES[case]
-        _check_layer(tp_size, rank, device, tpx, mxfp8, widths, case in KV_PAST_4GIB)
+        _check_layer(
+            tp_size, rank, device, tpx, mxfp8, widths, case in KV_PAST_4GIB,
+            case in PACKED_PROJ,
+        )  # fmt: skip
 
 
 def _remote(case: str):
