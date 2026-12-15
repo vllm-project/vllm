@@ -636,12 +636,12 @@ A `submit_load()` implementation receives its `TransferJob` un-materialized: pro
 
 The [tiering benchmark](https://github.com/vllm-project/vllm/blob/main/benchmarks/kv_offload/benchmark_tiering.py) accepts `--sync-load-budget-bytes` in `cpu` and `fs` modes. Omitting it preserves the connector default. The benchmark uses GuideLLM and `openai/gpt-oss-120b` with tensor parallel size 2.
 
-To compare asynchronous loads with a 2 GiB budget per GPU per scheduler step, run the same scenario twice from the repository root.
+To compare asynchronous loads with a 2 GiB budget per GPU per scheduler step, run the same mixed prefill and decode scenario twice from the repository root. It requests 256 output tokens per turn so you can measure both time to first token (TTFT) and inter-token latency (ITL).
 
 ```bash
 bench=benchmarks/kv_offload/benchmark_tiering.py
-python "$bench" --mode cpu --sync-load-budget-bytes 0 bench-scenario --scenario tight-c32
-python "$bench" --mode cpu --sync-load-budget-bytes 2147483648 bench-scenario --scenario tight-c32
+python "$bench" --mode cpu --sync-load-budget-bytes 0 bench-scenario --scenario overflow-c64-mixed
+python "$bench" --mode cpu --sync-load-budget-bytes 2147483648 bench-scenario --scenario overflow-c64-mixed
 ```
 
 Replace the example directories with the session directories printed by the two runs, in order.
@@ -650,7 +650,11 @@ Replace the example directories with the session directories printed by the two 
 python "$bench" compare benchmark_session_20261201_090000 benchmark_session_20261201_091000
 ```
 
-Check that both runs completed successfully and recorded positive KV load bytes before comparing `ttft_p95` and throughput. The byte count sums `vllm:kv_offload_load_bytes_total` deltas across both load paths. A positive budget allows eligible hits to load in the same step. Hits that exceed the remaining budget still load asynchronously.
+Check that both runs completed successfully and recorded positive KV load bytes. The byte count sums `vllm:kv_offload_load_bytes_total` deltas across both load paths. Hits that exceed the remaining budget still load asynchronously.
+
+Compare `ttft_p95` and `itl_p95` (both in milliseconds) alongside throughput. A same-step load can reduce the time to the first token for one request while delaying the next token for others in the batch.
+
+The benchmark reports GuideLLM's mean, p50, p95 and p99 ITL for successful requests. GuideLLM averages the time between tokens within each request, excluding the first token. One-token prefill runs have no intervals to measure. Missing ITL values leave CSV cells blank and comparisons show no percentage change when either value is missing.
 
 ## Per-Request Selective Offload
 

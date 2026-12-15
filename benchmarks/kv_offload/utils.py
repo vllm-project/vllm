@@ -39,6 +39,10 @@ METRICS = [
     "ttft_p50",
     "ttft_p95",
     "ttft_p99",
+    "itl_mean",
+    "itl_p50",
+    "itl_p95",
+    "itl_p99",
 ]
 
 
@@ -601,10 +605,10 @@ class GuideLLM(BenchDriver):
             raise RuntimeError(f"Invalid GuideLLM request totals in {json_path}")
 
         def successful(field: str) -> dict:
-            return metrics.get(field, {}).get("successful") or {}
+            return (metrics.get(field) or {}).get("successful") or {}
 
         def percentile(field: str, p: str) -> float | None:
-            return successful(field).get("percentiles", {}).get(p)
+            return (successful(field).get("percentiles") or {}).get(p)
 
         result = {
             "request_totals": request_totals,
@@ -620,6 +624,12 @@ class GuideLLM(BenchDriver):
             "ttft_p95": percentile("time_to_first_token_ms", "p95"),
             "ttft_p99": percentile("time_to_first_token_ms", "p99"),
         }
+        # GuideLLM reports zero-valued statistics for empty ITL distributions.
+        itl = successful("inter_token_latency_ms")
+        if itl and itl.get("count") != 0:
+            result["itl_mean"] = itl.get("mean")
+            for p in ("p50", "p95", "p99"):
+                result[f"itl_{p}"] = percentile("inter_token_latency_ms", p)
         benchmark.pop("requests", None)
         json_path.write_text(json.dumps(report, indent=2))
         return {k: v for k, v in result.items() if v is not None}
@@ -685,6 +695,8 @@ def compare(
         print(f"{'source':<8}  {'A':>14}  {'B':>14}  {'change':>9}  metric")
         for metric in METRICS:
             va, vb = a[name].get(metric), b[name].get(metric)
+            if metric.startswith("itl_") and va is None and vb is None:
+                continue
             baseline = float(va) if va is not None else None
             candidate = float(vb) if vb is not None else None
             change = "n/a"
