@@ -229,7 +229,7 @@ mod tests {
     use serde_json::json;
     use vllm_text::Prompt;
     use vllm_text::backend::hf::{ResolvedModelFiles, TokenizerSource};
-    use vllm_text::tokenizer::{DynTokenizer, Tokenizer as _};
+    use vllm_text::tokenizer::DynTokenizer;
     use vllm_tokenizer::HuggingFaceTokenizer;
 
     use super::super::{HfChatRenderer, MultimodalRenderInfo};
