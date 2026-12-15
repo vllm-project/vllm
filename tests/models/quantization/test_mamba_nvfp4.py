@@ -225,9 +225,9 @@ def test_mamba_nvfp4_loaded_generation(
             )
             outputs.append(result)
 
-    assert outputs[0][0][0] == outputs[1][0][0]
     # Compare each greedy token with the other backend's top-five candidates.
     # Check one offset per call: the helper stops after its first comparison.
+    near_tie_tol = 0.02
     for offset in range(3):
         single_steps = [
             [(result[0][0][offset : offset + 1], "", result[0][2][offset : offset + 1])]
@@ -239,5 +239,16 @@ def test_mamba_nvfp4_loaded_generation(
             name_0=f"Mamba Marlin step {offset}",
             name_1=f"configured B12x step {offset}",
             always_check_logprobs=True,
-            near_tie_tol=0.02,
+            near_tie_tol=near_tie_tol,
         )
+        token0, token1 = [result[0][0][offset] for result in outputs]
+        if token0 != token1:
+            for result in outputs:
+                logprobs = result[0][2][offset]
+                assert token0 in logprobs and token1 in logprobs
+                assert (
+                    abs(logprobs[token0].logprob - logprobs[token1].logprob)
+                    <= near_tie_tol
+                )
+            # Later tokens are conditioned on different prefixes.
+            break

@@ -512,7 +512,8 @@ def test_marlin_gemm(
 def test_marlin_nvfp4_projection_profiles(size_m, size_k, size_n, layout):
     """Projection profiles preserve outputs and writes at boundaries and tails."""
     capability = current_platform.get_device_capability()
-    has_profiles = capability is not None and capability.to_int() in (120, 121)
+    if capability is None or capability.to_int() not in (120, 121):
+        pytest.skip("requires SM120 or SM121 projection profiles")
     torch.manual_seed(0)
     dtype = torch.bfloat16
     padded_input = rand_data((size_m, size_k + 8), dtype)
@@ -577,7 +578,7 @@ def test_marlin_nvfp4_projection_profiles(size_m, size_k, size_n, layout):
         reference += bias
     # A row stride other than K fails the profile gate, so this runs stock Marlin
     # on the same values. Only the FP32 summation order can differ.
-    stock = run(strided_input) if has_profiles else None
+    stock = run(strided_input)
     guarded_output = torch.full(
         (size_m + 128, size_n), 2048, dtype=dtype, device="cuda"
     )
@@ -586,10 +587,9 @@ def test_marlin_nvfp4_projection_profiles(size_m, size_k, size_n, layout):
         output_view.fill_(float("nan"))
         output = run(inputs, output_view)
         assert compute_max_diff(output, reference) < 0.04
-        if stock is not None:
-            torch.testing.assert_close(
-                output, stock, rtol=1e-2, atol=1e-2 * stock.abs().mean().item()
-            )
+        torch.testing.assert_close(
+            output, stock, rtol=1e-2, atol=1e-2 * stock.abs().mean().item()
+        )
         assert torch.isfinite(output).all()
         assert (guarded_output[:64] == 2048).all()
         assert (guarded_output[64 + size_m :] == 2048).all()
@@ -602,7 +602,7 @@ def test_marlin_nvfp4_projection_profiles(size_m, size_k, size_n, layout):
         (96, 8192, 4096): ",128,2,8,4,false,4,1,false,8,true,false>",
         (127, 8192, 4096): ",256,4,16,4,false,4,1,false,1,true,true>",
     }.get((size_m, size_k, size_n))
-    if expected_kernel is not None and layout == "contiguous" and has_profiles:
+    if expected_kernel is not None and layout == "contiguous":
         from torch.profiler import ProfilerActivity, profile
 
         torch.accelerator.synchronize()

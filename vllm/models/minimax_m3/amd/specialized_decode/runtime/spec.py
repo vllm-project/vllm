@@ -7,6 +7,7 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 
 from vllm.config import CompilationMode, VllmConfig
+from vllm.models.minimax_m3.common.sparse_attention import SPARSE_LAYER_TYPES
 
 
 @dataclass(frozen=True, slots=True)
@@ -87,7 +88,7 @@ class DecodeConfig:
         sparse_layers = [
             i
             for i, layer_type in enumerate(text_config.layer_types[:layers])
-            if layer_type == "minimax_m3_sparse"
+            if layer_type in SPARSE_LAYER_TYPES
         ]
         if (
             self.last_layer != layers - 1
