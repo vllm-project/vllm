@@ -985,6 +985,7 @@ class AiterMxfp4Experts(AiterExperts):
     @staticmethod
     def _supports_expert_bias() -> bool:
         return True
+
     @staticmethod
     def _supports_no_act_and_mul() -> bool:
         return True

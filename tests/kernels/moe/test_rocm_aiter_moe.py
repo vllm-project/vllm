@@ -1436,63 +1436,11 @@ def test_aiter_mxfp4_relu2_selects_bf16_activations(monkeypatch):
 @pytest.mark.parametrize(
     "activation,ref_activation",
     [("SWIGLUOAI", "swigluoai"), ("RELU2_NO_MUL", "relu2")],
-
 )
 def test_aiter_fused_moe_mi350_mxfp4_w4a16_accuracy(activation, ref_activation):
     """The gfx950 AITER MXFP4 W4A16 MoE path, on weights in the layout its
     weight preparation produces, should match the dequantized MXFP4
     reference."""
-    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
-    from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
-        AiterQuantType,
-        mxfp4_w4a16_extra_kwargs,
-        rocm_aiter_fused_experts,
-    )
-
-    _assert_aiter_supported()
-    case = _make_aiter_mxfp4_moe_case(
-        num_tokens=32,
-        hidden_dim=512,
-        intermediate_dim=1024,
-        num_experts=4,
-        topk=2,
-        seed=11,
-        activation=activation,
-    )
-    ref_out = ref_moe_forward(
-        case.hidden_states,
-        case.w1_ref,
-        case.w2_ref,
-        case.topk_weights,
-        case.topk_ids,
-        activation=ref_activation,
-    )
-    out = rocm_aiter_fused_experts(
-        hidden_states=case.hidden_states,
-        w1=case.w1_kernel,
-        w2=case.w2_kernel,
-        topk_weights=case.topk_weights,
-        topk_ids=case.topk_ids,
-        activation=MoEActivation[activation],
-        quant_config=case.quant_config,
-        moe_config=case.moe_config,
-        quant_type=AiterQuantType.BLOCK_1X32,
-        expert_mask=None,
-        **mxfp4_w4a16_extra_kwargs(case.quant_config, case.moe_config),
-    )
-
-    assert out.shape == case.hidden_states.shape
-    _assert_close_budget(
-        out.float(),
-        ref_out.float(),
-        label="mi350_mxfp4_w4a16_accuracy",
-        atol=0.1,
-        rtol=0.1,
-        pass_rate=0.99,
-        max_violation_factor=2.0,
-    )
-
-
     from vllm.model_executor.layers.fused_moe.activation import MoEActivation
     from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
         AiterQuantType,
