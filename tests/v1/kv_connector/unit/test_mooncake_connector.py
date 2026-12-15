@@ -67,10 +67,12 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_utils import
     RegisterWorkerPayload,
 )
 from vllm.utils.network_utils import make_zmq_socket
+from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
     KVCacheLayout,
+    MambaSpec,
     MLAAttentionSpec,
 )
 from vllm.v1.request import RequestStatus
@@ -81,6 +83,7 @@ from .utils import (
     create_scheduler,
     create_vllm_config,
     maybe_update_block_size,
+    set_mtp_config,
 )
 
 
@@ -592,6 +595,83 @@ async def test_send_kv_to_decode_aligns_consumer_regions_by_layer_metadata(
 
         prefill_worker.sender_loop = origin_sender_loop
         prefill_worker.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    (
+        "state_type",
+        "prefill_depth",
+        "decode_depth",
+        "decode_tp",
+        "decode_pp",
+        "blocks",
+        "reject",
+    ),
+    [
+        (MambaAttentionBackendEnum.GDN_ATTN, 0, 4, 1, 1, [[1]], True),
+        (MambaAttentionBackendEnum.GDN_ATTN, 4, 0, 1, 1, [[1]], True),
+        (MambaAttentionBackendEnum.GDN_ATTN, 4, 0, 1, 1, [[]], False),
+        (MambaAttentionBackendEnum.GDN_ATTN, 4, None, 1, 1, [[1]], False),
+        (MambaAttentionBackendEnum.GDN_ATTN, 4, 4, 1, 1, [[1]], False),
+        (MambaAttentionBackendEnum.GDN_ATTN, 0, 4, 2, 1, [[1]], False),
+        (MambaAttentionBackendEnum.GDN_ATTN, 0, 4, 1, 2, [[1]], False),
+        (None, 0, 4, 1, 1, [[1]], False),
+        (MambaAttentionBackendEnum.SHORT_CONV, 0, 4, 1, 1, [[1]], False),
+    ],
+)
+async def test_send_kv_to_decode_checks_reported_gdn_speculative_depth(
+    state_type, prefill_depth, decode_depth, decode_tp, decode_pp, blocks, reject
+):
+    vllm_config = _make_worker_vllm_config("kv_producer")
+    if prefill_depth:
+        set_mtp_config(vllm_config, num_lookahead=prefill_depth)
+    cache = _make_test_kv_cache_config()
+    if state_type is not None:
+        cache.kv_cache_groups.append(
+            make_kv_cache_group(
+                ["model.layers.2.self_attn"],
+                MambaSpec(
+                    block_size=maybe_update_block_size(16),
+                    shapes=((8, 3 + prefill_depth),),
+                    dtypes=(torch.float16,),
+                    mamba_type=state_type,
+                ),
+            )
+        )
+    fields = msgspec.to_builtins(
+        _xfer_meta(
+            [],
+            {"d-req": ("transfer", blocks)},
+            layout_id=1,
+            remote_tp_size=decode_tp,
+            remote_pp_size=decode_pp,
+        )
+    )
+    assert "num_speculative_tokens" not in fields
+    if decode_depth is not None:
+        fields["num_speculative_tokens"] = decode_depth
+    payload = msgspec.msgpack.encode(fields)
+
+    with mooncake_register_worker(
+        cache, kv_role="kv_producer", vllm_config=vllm_config
+    ) as (worker, _):
+        try:
+            socket = AsyncMock(spec=zmq.asyncio.Socket)
+            socket.send_multipart = AsyncMock()
+            meta = msgspec.msgpack.decode(payload, type=MooncakeXferMetadata)
+            await worker.send_kv_to_decode(b"d", socket, meta)
+            identity, payload = socket.send_multipart.call_args[0][0]
+            assert identity == b"d"
+            response = worker._xfer_resp_decoder.decode(payload)
+        finally:
+            worker.shutdown()
+    if reject:
+        assert response.status == MooncakeXferResponseStatus.ERROR
+        assert "GDN state shapes depend on the speculative depth" in response.err_msg
+        assert f"prefill={prefill_depth}, decode={decode_depth}" in response.err_msg
+    else:
+        assert response.status == MooncakeXferResponseStatus.LAYOUT_MISS
 
 
 def test_basic_interface():
@@ -2074,12 +2154,15 @@ async def test_expired_peer_finish_settles_pending_receive(first_peer_succeeds):
 
 
 @pytest.mark.asyncio
-async def test_kv_consumuer(monkeypatch):
+@pytest.mark.parametrize("decode_depth", [0, 4])
+async def test_kv_consumuer(monkeypatch, decode_depth):
     """Simulates a Consumer Worker (Decoder) initiating a pull from a Producer.
 
     Verifies that MooncakeXferMetadata is correctly serialized and sent via ZMQ.
     """
     vllm_config = _make_worker_vllm_config("kv_consumer")
+    if decode_depth:
+        set_mtp_config(vllm_config, num_lookahead=decode_depth)
 
     with set_current_vllm_config(vllm_config), patch_worker_dependencies() as mocks:
         decode_connector = MooncakeConnector(
@@ -2138,6 +2221,7 @@ async def test_kv_consumuer(monkeypatch):
 
         assert sent_meta.remote_hostname == "127.0.0.1"
         assert sent_meta.remote_port == 54321
+        assert sent_meta.num_speculative_tokens == decode_depth
         assert sent_meta.req_blocks["d-req-1"] == ("xfer-req-1", [[100, 101]])
         assert sent_meta.kv_caches_base_addr == [0x1000]
         assert sent_meta.block_lens == [4096]
@@ -3685,6 +3769,8 @@ async def test_pull_resends_layout_when_prefill_forgot_it():
     )
     assert len(sent) == 2
     assert len(sent[1]) > len(sent[0])
+    for payload in sent:
+        assert msgspec.msgpack.decode(payload)["num_speculative_tokens"] == 0
     assert addr in worker._acked_layout_peers
 
 

@@ -54,6 +54,12 @@ Now you can send requests to the proxy server through port 8000.
 
 `MooncakeConnector` uses `"transfer_mode": "request"` by default: P finishes prefill before transferring KV. Existing configurations keep this behavior.
 
+For models such as Qwen3.5 that transfer Gated DeltaNet (GDN) state, the
+convolution state shape depends on the speculative token count. In `request`
+mode with matching tensor parallel sizes and no pipeline parallelism, disable
+speculative decoding on both roles or configure the same
+`num_speculative_tokens` on both.
+
 To transfer KV as layers and prefill chunks become ready, set `"transfer_mode": "layerwise"` in `kv_connector_extra_config` on both P and D:
 
 ```bash

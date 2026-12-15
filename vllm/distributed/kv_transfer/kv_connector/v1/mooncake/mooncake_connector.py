@@ -90,6 +90,7 @@ from vllm.utils.network_utils import get_ip, make_zmq_path, make_zmq_socket
 from vllm.utils.torch_utils import is_non_overlapping_and_dense
 from vllm.utils.vmm_driver import CudaVmmDriver, get_vmm_driver
 from vllm.v1.attention.backend import AttentionMetadata
+from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.single_type_kv_cache_manager import (
@@ -1025,6 +1026,8 @@ class MooncakeXferMetadata(
     # Per-request token counts assigned to this connector by D's scheduler.
     # Independent of layout caching; zero means a release-only notification.
     req_num_external_tokens: dict[ReqId, int] = msgspec.field(default_factory=dict)
+    # None means the decoder did not report its speculative depth.
+    num_speculative_tokens: int | None = None
 
     @property
     def worker_key(self) -> WorkerKey:
@@ -2420,6 +2423,15 @@ class MooncakeConnectorWorker:
 
         self.vllm_config = vllm_config
         spec = vllm_config.speculative_config
+        self.num_speculative_tokens = (
+            spec.num_speculative_tokens if spec is not None else 0
+        )
+        self._transfers_gdn_state = any(
+            isinstance(cache_spec, MambaSpec)
+            and cache_spec.mamba_type == MambaAttentionBackendEnum.GDN_ATTN
+            for group in kv_cache_config.transfer_groups
+            for cache_spec in group.kv_cache_specs.values()
+        )
         self.projects_draft_context_kv = (
             spec is not None and spec.speculator_config.projects_context_kv
         )
@@ -2999,6 +3011,26 @@ class MooncakeConnectorWorker:
             await self._layerwise_request_handler.receive_decode_ready(
                 identity, sock, meta
             )
+            return
+        if (
+            meta.num_speculative_tokens is not None
+            and self._transfers_gdn_state
+            and self.tp_size == meta.remote_tp_size
+            and self.pp_size == meta.remote_pp_size == 1
+            and meta.num_speculative_tokens != self.num_speculative_tokens
+            and any(any(blocks) for _, blocks in meta.req_blocks.values())
+        ):
+            msg = (
+                "Mooncake GDN state shapes depend on the speculative depth; "
+                f"prefill={self.num_speculative_tokens}, "
+                f"decode={meta.num_speculative_tokens}. "
+                "Use the same num_speculative_tokens on both peers."
+            )
+            logger.error(msg)
+            response = MooncakeXferResponse(
+                status=MooncakeXferResponseStatus.ERROR, err_msg=msg
+            )
+            await sock.send_multipart((identity, self._encoder.encode(response)))
             return
         pending_reqs: dict[ReqId, SendBlockMeta] = {}
         remote_tp_ranks = self.transfer_topo.handshake_target_ranks(meta.remote_tp_size)
@@ -4705,6 +4737,8 @@ class MooncakeConnectorWorker:
             meta.kernel_block_size = self.block_size
             if include_layout:
                 meta.cache_specs = self._cache_specs
+        else:
+            meta.num_speculative_tokens = self.num_speculative_tokens
         return meta
 
     def _build_xfer_metadata(
