@@ -266,7 +266,7 @@ class ErgoMoE(nn.Module):
         self.eps = config.rms_norm_eps
         parallel_config = vllm_config.parallel_config
         self.is_sequence_parallel = parallel_config.use_sequence_parallel_moe
-        enable_eplb = parallel_config.enable_eplb
+        enable_eplb = self.enable_eplb = parallel_config.enable_eplb
         if parallel_config.enable_elastic_ep:
             # A reconfigured experts kernel would drop the per-expert norm hook.
             raise NotImplementedError("Ergo does not support elastic EP yet.")
@@ -448,7 +448,9 @@ class ErgoMoE(nn.Module):
         elif moe_parallel.use_all2all_kernels:
             # the route takes the rank's own tokens only: no dispatch / combine
             reason = "data or context parallel experts (all-to-all dispatch)"
-        elif self.n_redundant_experts:
+        elif self.enable_eplb:
+            # EPLB can run without redundant experts (expert count divisible by
+            # EP); the route's fixed slot map would miss its rebalancing either way.
             reason = "EPLB"
         else:
             reason = None
