@@ -78,12 +78,12 @@ from .ops.qsa_indexer import _TOPK_WORKSPACE_BYTES
 from .ops.qsa_nvfp4 import (
     QSAPrimTSMetadata,
     build_qsa_nvfp4_primts_metadata,
+    qsa_nvfp4_flashinfer_writer_supported,
     qsa_nvfp4_max_workspace_size,
     qsa_nvfp4_paged_attention,
     qsa_nvfp4_primts_attention,
-    qsa_nvfp4_uses_flashinfer_writer,
+    qsa_store_nvfp4_4over6_cache,
     qsa_store_nvfp4_cache,
-    qsa_store_nvfp4_cache_flashinfer,
 )
 from .ops.qsa_nvfp4_triton import qsa_nvfp4_triton
 from .qsa_hisparse import (
@@ -458,14 +458,15 @@ class Qwen4ExpQSAImpl(
         self.num_kv_heads = num_kv_heads
         self.kv_cache_dtype = kv_cache_dtype
         self.is_nvfp4 = kv_cache_dtype in QSA_NVFP4_KV_CACHE_DTYPES
-        self.flashinfer_writer = self.is_nvfp4 and qsa_nvfp4_uses_flashinfer_writer()
-        # 4over6 changes only the scale choice on write, which the FlashInfer
-        # writer implements. The Triton writer always uses `amax / 6`.
+        # 4over6 changes only the scale choice on write, which only FlashInfer's
+        # CUDA writer implements, so that dtype opts in to it. `nvfp4` keeps the
+        # Triton writer, whose scale is always `amax / 6`.
         self.nvfp4_4over6 = kv_cache_dtype == "nvfp4_4over6"
-        if self.nvfp4_4over6 and not self.flashinfer_writer:
+        self.flashinfer_writer = self.nvfp4_4over6
+        if self.nvfp4_4over6 and not qsa_nvfp4_flashinfer_writer_supported():
             raise NotImplementedError(
-                "QSA nvfp4_4over6 requires SM80-SM90, where FlashInfer writes "
-                "the NVFP4 cache"
+                "QSA nvfp4_4over6 requires SM80-SM90, where FlashInfer's NVFP4 "
+                "writer is available"
             )
         if self.is_nvfp4:
             if head_size != 256:
@@ -498,14 +499,13 @@ class Qwen4ExpQSAImpl(
         cache_head_size = self.cache_head_size
         key_cache, value_cache = kv_cache.transpose(1, 2).split(cache_head_size, dim=-1)
         if self.flashinfer_writer:
-            qsa_store_nvfp4_cache_flashinfer(
+            qsa_store_nvfp4_4over6_cache(
                 key_cache,
                 value_cache,
                 slot_mapping,
                 key,
                 value,
                 layer._nvfp4_unit_scale,
-                self.nvfp4_4over6,
             )
             return
         if self.is_nvfp4:
@@ -902,7 +902,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         self.kv_sharing_target_layer_name = None
         self.kv_cache = torch.tensor([])
         set_default_quant_scales(self, register_buffer=True)
-        if self.kv_cache_dtype in QSA_NVFP4_KV_CACHE_DTYPES:
+        if self.kv_cache_dtype == "nvfp4_4over6":
             # The FlashInfer cache write and read both use unit global scales.
             # The write gets its own buffer: `_k_scale`/`_v_scale` are loadable
             # from a checkpoint's serialized cache scales (see
@@ -964,8 +964,8 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         # One launch does the indexer prepare, the main QK-norm/RoPE/gate and
         # the main K/V cache write (see QSAIndexer.forward); otherwise all of
         # them take the separate kernels. FP8 caches need Triton fp8 support.
-        # Where FlashInfer writes an NVFP4 cache, the fused launch stages BF16
-        # K|V rows that FlashInfer's CUDA writer quantizes (see _run_qsa).
+        # For `nvfp4_4over6`, FlashInfer's CUDA writer fills the cache, so the
+        # fused launch stages BF16 K|V rows for it to quantize (see _run_qsa).
         self.use_fused_qsa_prepare = (
             self.use_fused_qk_norm_rope_gate
             and self.indexer.use_fused_pre_indexer

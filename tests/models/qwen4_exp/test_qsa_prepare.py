@@ -15,8 +15,8 @@ from vllm.models.qwen4_exp.nvidia.ops.qsa import (
     qsa_store_cache_rows,
 )
 from vllm.models.qwen4_exp.nvidia.ops.qsa_nvfp4 import (
+    qsa_store_nvfp4_4over6_cache,
     qsa_store_nvfp4_cache,
-    qsa_store_nvfp4_cache_flashinfer,
 )
 from vllm.models.qwen4_exp.nvidia.ops.qsa_prepare import qsa_prepare
 from vllm.models.qwen4_exp.nvidia.qsa_indexer import apply_qsa_rope
@@ -133,7 +133,7 @@ def _check_staged_rows(main, kv_cache, q_out, gate_out, q, k, v, gate) -> None:
     def write(key, value):
         cache = torch.zeros_like(kv_cache)
         unit_scale = torch.ones((), dtype=torch.float32, device=stage.device)
-        qsa_store_nvfp4_cache_flashinfer(
+        qsa_store_nvfp4_4over6_cache(
             *cache.split(MAIN_D // 2 + MAIN_D // 16, dim=-1),
             slots,
             key,

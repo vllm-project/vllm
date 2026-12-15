@@ -500,9 +500,9 @@ def test_qsa_nvfp4_paged_cache_matches_reference() -> None:
 
 
 @pytest.mark.parametrize("cap", [(8, 0), (8, 9), (9, 0), (10, 0), (12, 0)])
-def test_qsa_nvfp4_flashinfer_writer_scope(monkeypatch, cap) -> None:
-    """FlashInfer writes the cache, and so serves `nvfp4_4over6`, on SM80-90,
-    where its default kernel reads it."""
+def test_qsa_nvfp4_4over6_selects_flashinfer_writer(monkeypatch, cap) -> None:
+    """`nvfp4_4over6` opts in to FlashInfer's writer, which covers SM80-90, where
+    its default kernel reads the cache. `nvfp4` keeps the Triton writer."""
     from vllm.models.qwen4_exp.nvidia.qsa import Qwen4ExpQSAImpl
 
     monkeypatch.setattr(
@@ -510,10 +510,11 @@ def test_qsa_nvfp4_flashinfer_writer_scope(monkeypatch, cap) -> None:
         "get_device_capability",
         lambda device_id=0: DeviceCapability(*cap),
     )
-    flashinfer_writer = cap[0] in (8, 9)
-    assert qsa_nvfp4_ops.qsa_nvfp4_uses_flashinfer_writer() is flashinfer_writer
-    if flashinfer_writer:
-        assert Qwen4ExpQSAImpl(4, 256, 256**-0.5, 2, "nvfp4_4over6").nvfp4_4over6
+    supported = cap[0] in (8, 9)
+    assert qsa_nvfp4_ops.qsa_nvfp4_flashinfer_writer_supported() is supported
+    assert not Qwen4ExpQSAImpl(4, 256, 256**-0.5, 2, "nvfp4").flashinfer_writer
+    if supported:
+        assert Qwen4ExpQSAImpl(4, 256, 256**-0.5, 2, "nvfp4_4over6").flashinfer_writer
     else:
         with pytest.raises(NotImplementedError, match="nvfp4_4over6"):
             Qwen4ExpQSAImpl(4, 256, 256**-0.5, 2, "nvfp4_4over6")
@@ -541,13 +542,12 @@ def _dequantize_nvfp4(cache):
 @requires_qsa_kernels
 @requires_flashinfer_nvfp4_writer
 def test_qsa_nvfp4_impl_write(monkeypatch) -> None:
-    """The cache update writes through FlashInfer, not Triton, and ignores the
-    checkpoint's cache scales, as the reader does. 4over6 keeps the NVFP4 layout
-    and, per 16-value block, either the `nvfp4` bytes or a 1.5x larger scale
-    with strictly lower squared error."""
+    """`nvfp4` writes through Triton and `nvfp4_4over6` through FlashInfer. Neither
+    uses the checkpoint's cache scales, as the reader does. 4over6 keeps the NVFP4
+    layout and, per 16-value block, either the `nvfp4` bytes or a 1.5x larger
+    scale with strictly lower squared error."""
     from vllm.models.qwen4_exp.nvidia.qsa import Qwen4ExpQSAImpl
 
-    monkeypatch.setattr(qsa_nvfp4_ops, "_store_nvfp4_kernel", None)
     gen = torch.Generator(device="cuda").manual_seed(29)
     slots = torch.tensor([3, 20, 9, 31], device="cuda")
     src = torch.randn(2, 4, 2, 256, device="cuda", dtype=torch.bfloat16, generator=gen)
@@ -557,11 +557,16 @@ def test_qsa_nvfp4_impl_write(monkeypatch) -> None:
         impl = Qwen4ExpQSAImpl(4, 256, 256**-0.5, 2, kv_cache_dtype)
         kv_cache = torch.full((2, 2, 16, 288), 0xFF, dtype=torch.uint8, device="cuda")
         layer = _nvfp4_layer(checkpoint_scale)
-        impl.do_kv_cache_update(layer, key, value, kv_cache, slots)
+        with monkeypatch.context() as patch:
+            if impl.flashinfer_writer:
+                # The Triton writer must not run.
+                patch.setattr(qsa_nvfp4_ops, "_store_nvfp4_kernel", None)
+            impl.do_kv_cache_update(layer, key, value, kv_cache, slots)
         return kv_cache.transpose(1, 2).reshape(32, 2, 288)
 
     base, rows = write("nvfp4"), write("nvfp4_4over6")
     assert torch.equal(write("nvfp4", checkpoint_scale=2.0), base)
+    assert torch.equal(write("nvfp4_4over6", checkpoint_scale=2.0), rows)
     written = torch.zeros(32, dtype=torch.bool, device="cuda")
     written[slots] = True
     assert (base[~written] == 0xFF).all() and (rows[~written] == 0xFF).all()
@@ -602,13 +607,8 @@ def nvfp4_reader_inputs():
         torch.randn(96, 2, 256, device="cuda", dtype=torch.bfloat16, generator=gen)
         for _ in range(2)
     )
-    # Fill the cache with the writer the backend pairs with the reader here.
-    if qsa_nvfp4_ops.qsa_nvfp4_uses_flashinfer_writer():
-        unit = torch.ones((), device="cuda")
-        qsa_nvfp4_ops.qsa_store_nvfp4_cache_flashinfer(k, v, slots, key, value, unit)
-    else:
-        for cache, rows in ((k, key), (v, value)):
-            qsa_nvfp4_ops.qsa_store_nvfp4_cache(cache, slots, rows)
+    for cache, rows in ((k, key), (v, value)):
+        qsa_nvfp4_ops.qsa_store_nvfp4_cache(cache, slots, rows)
 
     positions = torch.tensor([2, 3, 4, 5, 6, 31, 32, 33], device="cuda")
     # The indexer fills min(visible blocks, top-k) distinct IDs before padding.
@@ -3186,15 +3186,12 @@ def test_qsa_nvfp4_paged_attention_correctness(nvfp4_reader_inputs) -> None:
 
 @requires_qsa_kernels
 @requires_flashinfer_nvfp4_writer
-@pytest.mark.parametrize("kv_cache_dtype", ["nvfp4", "nvfp4_4over6"])
-def test_qsa_nvfp4_impl_write_replays_in_cuda_graph(
-    nvfp4_reader_inputs, kv_cache_dtype
-) -> None:
+def test_qsa_nvfp4_4over6_write_replays_in_cuda_graph(nvfp4_reader_inputs) -> None:
     """The real cache update, captured once, replays new K/V and slots exactly."""
     from vllm.models.qwen4_exp.nvidia.qsa import Qwen4ExpQSAImpl
 
     data = nvfp4_reader_inputs
-    impl = Qwen4ExpQSAImpl(4, 256, 256**-0.5, 2, kv_cache_dtype)
+    impl = Qwen4ExpQSAImpl(4, 256, 256**-0.5, 2, "nvfp4_4over6")
     key, value = data["key"].clone(), data["value"].clone()
     slots = data["slots"].clone()
     cache = torch.full_like(data["cache"], 0xFF)
@@ -3204,8 +3201,6 @@ def test_qsa_nvfp4_impl_write_replays_in_cuda_graph(
         impl.do_kv_cache_update(layer, key, value, target, slots)
 
     update(cache)  # eager: loads the kernel before capture
-    if kv_cache_dtype == "nvfp4":
-        assert torch.equal(cache, data["cache"])
     # Each block decodes to its source within one E2M1 step of the 6 scale.
     for x, rows in zip((key, value), cache.transpose(1, 2).split(144, dim=-1)):
         x = x.float().unflatten(-1, (-1, 16))
@@ -3236,9 +3231,9 @@ def test_qsa_nvfp4_impl_write_replays_in_cuda_graph(
 
 @requires_qsa_kernels
 @requires_flashinfer_nvfp4_writer
-def test_qsa_nvfp4_reader_attends_over_special_value_cache(nvfp4_reader_inputs) -> None:
-    """NaN, Inf, tiny and zero blocks decode finite and change only their own block;
-    the default reader matches the decoded cache."""
+def test_qsa_nvfp4_4over6_special_value_cache(nvfp4_reader_inputs) -> None:
+    """NaN, Inf, tiny and zero blocks decode finite and change only their own block
+    of the 4over6 write; the default reader matches the decoded cache."""
     data = dict(nvfp4_reader_inputs)
     key, value = data["key"].clone(), data["value"].clone()
     residue = torch.arange(key.shape[0], device="cuda") % 4
@@ -3249,14 +3244,20 @@ def test_qsa_nvfp4_reader_attends_over_special_value_cache(nvfp4_reader_inputs) 
     key[residue == 3, 1, 64:80] = 2**-12
     value[residue == 3, 1, 80:96] = 0
     unit = torch.ones((), device="cuda")
-    qsa_nvfp4_ops.qsa_store_nvfp4_cache_flashinfer(
-        data["k"], data["v"], data["slots"], key, value, unit
-    )
+
+    def write(k_rows, v_rows):
+        qsa_nvfp4_ops.qsa_store_nvfp4_4over6_cache(
+            data["k"], data["v"], data["slots"], k_rows, v_rows, unit
+        )
+
+    write(data["key"], data["value"])
+    clean_decoded = {name: _dequantize_nvfp4(data[name]) for name in ("k", "v")}
+    write(key, value)
     for name, src, clean in (("k", key, data["key"]), ("v", value, data["value"])):
         decoded = _dequantize_nvfp4(data[name])
         assert decoded.isfinite().all()
         kept = (src == clean).unflatten(-1, (-1, 16)).all(-1).repeat_interleave(16, -1)
-        old = data[f"decoded_{name}"].reshape(96, 2, 256)
+        old = clean_decoded[name].reshape(96, 2, 256)
         assert torch.equal(decoded.reshape(96, 2, 256)[kept], old[kept])
         data[f"decoded_{name}"] = decoded
     tiny = data["decoded_k"].reshape(96, 2, 256)[residue == 3, 1, 64:80]
