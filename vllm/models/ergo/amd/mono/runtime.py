@@ -24,7 +24,9 @@ from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 
 logger = init_logger(__name__)
 
-DEADLINE_S = 20.0
+# a wait's deadline: half of the watchdog's timeout, at most this (`common.guard`)
+MAX_DEADLINE_S = 60.0
+MIN_DEADLINE_S = 5.0
 # the widest step the launch takes by default (`KernelConfig.mono.max_rows`)
 MAX_ROWS = 16
 FRONT_ABI = ("w_qkv", "q_norm_w", "k_norm_w", "cos_sin", "positions", "q_out", "k_out",
@@ -64,6 +66,12 @@ def _attend_cached(attn, q, k, v):
         return attn(q, k, v)
     finally:
         attn.kv_sharing_target_layer_name = saved
+
+
+def deadline_s(vllm_config) -> float:
+    """The launch's wait deadline: half of `--watchdog-config` `timeout`, at
+    most `MAX_DEADLINE_S`, so one rank's normal delay is not a failure."""
+    return min(MAX_DEADLINE_S, vllm_config.watchdog_config.timeout / 2)
 
 
 def _device_refusals() -> list[str]:
@@ -111,6 +119,11 @@ def config_refusals(vllm_config) -> list[str]:
         reasons.append("no EPLB or sequence-parallel MoE")
     if pc.use_ubatching:
         reasons.append("no micro-batching (DBO)")
+    if deadline_s(vllm_config) < MIN_DEADLINE_S:
+        reasons.append(
+            f"a watchdog timeout of at least {2 * MIN_DEADLINE_S:g} s "
+            "(the launch's waits get half of it)"
+        )
     got = tuple(getattr(hf, n, None) for n in L.SHAPE_NAMES)
     if got != L.SHAPES:
         reasons.append(f"built for {dict(zip(L.SHAPE_NAMES, L.SHAPES))}")
@@ -346,7 +359,7 @@ class ErgoMono:
         self.epoch = torch.zeros(
             guard.GUARD_WORDS + BLOCKS, dtype=torch.int32, device=device
         )
-        ticks = guard.deadline_ticks(DEADLINE_S)
+        ticks = guard.deadline_ticks(deadline_s(vllm_config))
         lo = ticks & 0xFFFFFFFF
         self.epoch[guard.GUARD_DEADLINE] = lo - (1 << 32) if lo >= 1 << 31 else lo
         self.epoch[guard.GUARD_DEADLINE + 1] = ticks >> 32

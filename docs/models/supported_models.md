@@ -870,7 +870,9 @@ Some models are supported only via the [Transformers modeling backend](#transfor
     (unpartitioned) GPU, TP4 or TP8 with `--enable-expert-parallel`, the AITER
     MXFP4 experts (`VLLM_ROCM_USE_AITER=1 --moe-backend aiter`) and FULL CUDA
     graphs for decode, without pipeline or data parallelism, EPLB or DBO; other
-    deployments are refused at startup with every reason listed. Wider steps, prefill and steps
+    deployments are refused at startup with every reason listed. A wait inside
+    the launch that exceeds half of the watchdog timeout (`--watchdog-config`,
+    at most 60 s) stops the server. Wider steps, prefill and steps
     outside a FULL CUDA graph run the regular layers. Options, in
     `--kernel-config '{"mono": {...}}'`:
 

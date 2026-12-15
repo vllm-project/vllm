@@ -153,6 +153,20 @@ def test_config_refuses_dbo(checkpoint) -> None:
     assert _refusals(config) == ["no micro-batching (DBO)"]
 
 
+def test_wait_deadline_follows_the_watchdog(checkpoint) -> None:
+    from vllm.models.ergo.amd.mono.runtime import deadline_s
+
+    config = _config(checkpoint)
+    assert deadline_s(config) == 60.0  # default watchdog timeout 300 s
+    config.watchdog_config.timeout = 30
+    assert deadline_s(config) == 15.0
+    assert _refusals(config) == []
+    config.watchdog_config.timeout = 8
+    assert _refusals(config) == [
+        "a watchdog timeout of at least 10 s (the launch's waits get half of it)"
+    ]
+
+
 # ----------------------------------------------- the layer launch (gfx950 GPUs)
 
 # (tp, TP-sharded experts, MXFP8 shared up / down, widths): 1, 2, 3, the edges

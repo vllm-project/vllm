@@ -3,16 +3,16 @@
 """Deadlines, sticky error words and the stop of a failed launch (RFC #43949).
 
 Each wait on another workgroup or rank has a deadline below the server's watchdog:
-half of `--watchdog-timeout`, at most 60 s, and vLLM refuses one under 5 s, so a
-normal delay on one rank is not a failure. On a timeout the wait sets a sticky error
-word, flags every peer, fences and stops the launch (a store to the null page), and
-with it the process; a wait that sees a failure (its GPU's words or a peer's flag)
-stops too. A launch never runs on after a failed wait, since its data-dependent
-addresses would come from words that never arrived, so a finished step's tokens are
-correct with nothing checked on the host. A pending wait checks the flags every
-`CHECK_POLLS` polls and its deadline on the 100 MHz realtime clock (`ops.clock`)
-from the first check; the guard reads the deadline and the peers' addresses only on
-those checks and on a failure.
+half of `--watchdog-config` `timeout`, at most 60 s, and the model refuses one under
+5 s, so a normal delay on one rank is not a failure. On a timeout the wait sets a
+sticky error word, flags every peer, fences and stops the launch (a store to the
+null page), and with it the process; a wait that sees a failure (its GPU's words or
+a peer's flag) stops too. A launch never runs on after a failed wait, since its
+data-dependent addresses would come from words that never arrived, so a finished
+step's tokens are correct with nothing checked on the host. A pending wait checks
+the flags every `CHECK_POLLS` polls and its deadline on the 100 MHz realtime clock
+(`ops.clock`) from the first check; the guard reads the deadline and the peers'
+addresses only on those checks and on a failure.
 
 The guard block lives in the launch's epoch buffer (int32 words):
 
