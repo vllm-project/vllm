@@ -13,7 +13,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use itertools::{Either, izip};
@@ -65,6 +65,9 @@ use self::tracker::{AsyncMultiModalTracker, RawMediaInput, TrackedRawMedia};
 
 /// SHM sender with the prompt replacement owned by each cached media entry.
 pub type MmProcessorCache = MmProcessorShmCache<MmCacheItem>;
+
+/// One request's pins on the [`MmProcessorCache`] items its media uses.
+pub type MmCachePins = vllm_mm_cache::MmCachePins<MmCacheItem>;
 
 /// One prepared media item as the SHM processor cache takes and returns it.
 ///
@@ -118,6 +121,17 @@ impl From<(MmKwargsItem, MmCacheLocal)> for MmCacheItem {
             replacement: local.replacement,
         }
     }
+}
+
+/// Which media sources a request may name besides inline data.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
+pub struct MediaAccess {
+    /// Hosts media URLs may name, every redirect hop included, private or
+    /// loopback ones too; `None` is any public host.
+    pub allowed_domains: Option<Vec<String>>,
+    /// Directory whose files `file:` URLs may name; `None` refuses every
+    /// `file:` URL.
+    pub allowed_local_media_path: Option<PathBuf>,
 }
 
 /// Resolved multimodal support for one loaded model.
@@ -558,6 +572,7 @@ impl MultimodalModelInfo {
         tokenizer: DynTokenizer,
         limit_mm_per_prompt: MmLimitPerPrompt,
         mm_processor_kwargs: &HashMap<String, serde_json::Value>,
+        media_access: &MediaAccess,
         registry: &MultimodalRegistry,
     ) -> Result<Option<Self>> {
         let config = match files.config {
@@ -633,6 +648,7 @@ impl MultimodalModelInfo {
                 "audio_kwargs",
             )?,
             limit_mm_per_prompt,
+            media_access,
             registry,
         )
     }
@@ -646,6 +662,7 @@ impl MultimodalModelInfo {
         video_preprocessor_config: PreProcessorConfig,
         audio_preprocessor_config: PreProcessorConfig,
         limit_mm_per_prompt: MmLimitPerPrompt,
+        media_access: &MediaAccess,
         registry: &MultimodalRegistry,
     ) -> Result<Option<Self>> {
         let (image, video) = Self::resolve_vision_lanes(
@@ -702,7 +719,23 @@ impl MultimodalModelInfo {
             return Ok(None);
         }
 
-        let media_connector = Arc::new(new_media_connector(MediaConnectorConfig::default())?);
+        if let Some(path) = &media_access.allowed_local_media_path
+            && !path.is_dir()
+        {
+            bail_multimodal!(
+                "--allowed-local-media-path {} is not an existing directory",
+                path.display()
+            );
+        }
+        // Hosts the operator listed may be private or loopback, as in Python.
+        let allowed_domains =
+            llm_multimodal::effective_allowed_domains(media_access.allowed_domains.as_deref());
+        let media_connector = Arc::new(new_media_connector(MediaConnectorConfig {
+            allow_private_hosts: allowed_domains.is_some(),
+            allowed_domains,
+            allowed_local_media_path: media_access.allowed_local_media_path.clone(),
+            ..MediaConnectorConfig::default()
+        })?);
 
         let placeholder_token_ids = [
             image.as_ref().map(|support| support.placeholder.marker_token_ids.as_slice()),
@@ -956,7 +989,7 @@ pub(crate) async fn finalize_rendered_prompt(
     info: Option<&MultimodalModelInfo>,
     model_dtype: ModelDtype,
     max_model_len: Option<usize>,
-    mm_cache: Option<&MmProcessorCache>,
+    mm_cache: Option<&MmCachePins>,
 ) -> Result<(Prompt, Option<MmFeatures>)> {
     let media_parts = extract_media_parts(request, rendered.media_order.as_deref())?;
     if media_parts.is_empty() {
@@ -1210,7 +1243,7 @@ impl MultimodalModelInfo {
         prompt_token_ids: &mut Vec<u32>,
         model_dtype: ModelDtype,
         max_model_len: Option<usize>,
-        mm_cache: Option<&MmProcessorCache>,
+        mm_cache: Option<&MmCachePins>,
     ) -> Result<()> {
         let start = features
             .iter()
@@ -1278,7 +1311,7 @@ impl MultimodalModelInfo {
         prompt_token_ids: &mut Vec<u32>,
         model_dtype: ModelDtype,
         max_model_len: Option<usize>,
-        mm_cache: Option<&MmProcessorCache>,
+        mm_cache: Option<&MmCachePins>,
     ) -> Result<MmFeatures> {
         if media_parts.is_empty() {
             return Ok(Vec::new());
@@ -1307,7 +1340,7 @@ impl MultimodalModelInfo {
         prompt_token_ids: &mut Vec<u32>,
         model_dtype: ModelDtype,
         max_model_len: Option<usize>,
-        mm_cache: Option<&MmProcessorCache>,
+        mm_cache: Option<&MmCachePins>,
     ) -> Result<MmFeatures> {
         let media_parts_len = media_parts.len();
         self.validate_mm_limits(&media_parts)?;
@@ -1397,7 +1430,7 @@ impl MultimodalModelInfo {
     async fn fetch_raw_media(
         &self,
         mut media_parts: Vec<MediaContentPart>,
-        mm_cache: Option<&MmProcessorCache>,
+        mm_cache: Option<&MmCachePins>,
     ) -> Result<TrackedRawMedia> {
         // Python's image loader composites transparent pixels over white
         // (`rgba_background_color`), except for a processor that handles the
@@ -1557,6 +1590,7 @@ mod tests {
             video_preprocessor_config,
             audio_preprocessor_config,
             limit_mm_per_prompt,
+            &MediaAccess::default(),
             &registry,
         )
     }
@@ -2096,7 +2130,7 @@ mod tests {
         /// placeholder length and patch count.
         async fn prepare(
             info: &MultimodalModelInfo,
-            cache: &MmProcessorCache,
+            cache: &Arc<MmProcessorCache>,
             max_model_len: Option<usize>,
         ) -> (usize, usize) {
             let mut tokens = vec![11; 100];
@@ -2107,7 +2141,7 @@ mod tests {
                     &mut tokens,
                     ModelDtype::Float32,
                     max_model_len,
-                    Some(cache),
+                    Some(&cache.pins()),
                 )
                 .await
                 .unwrap();
@@ -2506,6 +2540,7 @@ mod tests {
             Arc::new(muse_spark_tokenizer()),
             HashMap::new(),
             &std::collections::HashMap::new(),
+            &MediaAccess::default(),
             &models::test_helpers::builtin(),
         )
         .unwrap()
@@ -2678,6 +2713,7 @@ mod tests {
             Arc::new(qwen3_vl_tokenizer()),
             limit_mm_per_prompt,
             &HashMap::new(),
+            &MediaAccess::default(),
             &models::test_helpers::builtin(),
         )
     }
