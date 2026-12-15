@@ -678,11 +678,6 @@ steps:
   - vllm/models/qwen4_exp/nvidia/cutedsl_mega_moe/
   - vllm/model_executor/layers/fused_moe/oracle/nvfp4.py
   - vllm/model_executor/layers/fused_moe/self_dispatching.py
-  # The automatic selection, the pass-through all2all and the MTP draft config.
-  - vllm/model_executor/models/config.py
-  - vllm/config/kernel.py
-  - vllm/config/speculative.py
-  - vllm/distributed/device_communicators/all2all.py
   - tests/models/qwen4_exp/nvidia/
   working_dir: "/vllm-workspace/"
   commands:
