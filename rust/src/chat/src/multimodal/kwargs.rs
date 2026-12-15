@@ -9,8 +9,10 @@ use std::sync::Arc;
 
 use dynamo_multimodal::engine_fields::{FieldLayout, FieldNames, rename};
 use dynamo_multimodal::models::muse_spark::MuseSparkAudioSpec;
-use dynamo_multimodal::processor::{MmFamilyProcessor, ProcessedItem, Tensor, TensorData};
-use dynamo_multimodal::registry::ProcessorSpec;
+use dynamo_multimodal::processor::{
+    MmFamilyProcessor, Modality, ProcessedItem, Tensor, TensorData,
+};
+use dynamo_multimodal::registry::{Marker, ProcessorSpec};
 use dynamo_multimodal::video::VideoOptions;
 use dynamo_multimodal::video::sample::{RequestFps, plan_frames};
 use half::{bf16, f16};
@@ -102,6 +104,12 @@ pub(super) fn dmm_field_names(model_type: &str) -> FieldNames {
 /// serve. `sampling_rate` is the checkpoint's audio feature extractor rate.
 pub(super) fn dmm_family(spec: &ProcessorSpec, sampling_rate: Option<u32>) -> Option<DmmRow> {
     let ids = spec.model_facts().ok()?.token_ids;
+    // The id the chat template writes per item, which can differ from the
+    // feature id `ids.image`.
+    let marker = |modality| match spec.entry(modality).ok()?.marker {
+        Marker::Id(id) | Marker::Ordinal(id) => Some(id),
+        _ => None,
+    };
     let mut video_frames = None;
     let placeholders = match spec {
         ProcessorSpec::QwenVl(spec) => {
@@ -138,8 +146,8 @@ pub(super) fn dmm_family(spec: &ProcessorSpec, sampling_rate: Option<u32>) -> Op
         | ProcessorSpec::NemotronVl(_)
         | ProcessorSpec::MuseSpark(_)
         | ProcessorSpec::Inkling(_)
-        | ProcessorSpec::Inkling2(_) => [Some(ids.image), None, None],
-        ProcessorSpec::Llama4(spec) => [Some(spec.image_id), None, None],
+        | ProcessorSpec::Inkling2(_)
+        | ProcessorSpec::Llama4(_) => [marker(Modality::Image), None, None],
         ProcessorSpec::MuseSparkOmni(spec) => {
             if let Some(video) = spec.video.clone() {
                 video_frames = Some(Arc::new(move |total, fps, _, requested: &VideoOptions| {
@@ -324,7 +332,6 @@ mod tests {
     #[test]
     fn list_fields_ship_plain_ints() {
         use dynamo_multimodal::models::nemotron_vl::{NemotronVlProcessor, NemotronVlSpec};
-        use dynamo_multimodal::processor::Modality;
 
         let spec: NemotronVlSpec = serde_json::from_value(json!({
             "image_token_id": 18,
