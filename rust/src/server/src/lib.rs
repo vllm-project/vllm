@@ -240,7 +240,8 @@ async fn build_state(
                 .collect(),
         )
         .with_exclude_tools_when_tool_choice_none(config.exclude_tools_when_tool_choice_none)
-        .with_mm_processor_cache(mm_processor_cache);
+        .with_mm_processor_cache(mm_processor_cache)
+        .with_media_concurrency(config.media_concurrency);
 
     let decisions = match config.decisions_read_strategy {
         Some(DecisionsReadStrategy::NextToken) => (NextTokenReads::probe(&chat))
