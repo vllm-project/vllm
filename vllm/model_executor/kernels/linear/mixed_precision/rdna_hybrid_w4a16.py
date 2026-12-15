@@ -754,6 +754,8 @@ def _dequant_skinny_kernel(
     pid_n = tl.program_id(0)
     offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
     mask_n = offs_n < N
+    # int64 rows: offs_n * K and offs_n * stride_bn pass 2**31 for large N * K
+    rows = offs_n.to(tl.int64)[:, None]
     # ExLlama unshuffle shifts: [0, 16, 4, 20, 8, 24, 12, 28] per int32.
     exllama_shifts_row = (tl.arange(0, 8) // 2) * 4 + (tl.arange(0, 8) % 2) * 16
     shifts_1d = tl.reshape(
@@ -764,7 +766,7 @@ def _dequant_skinny_kernel(
         k_tile = tl.program_id(1) * K_TILES + t
         offs_k8 = k_tile * (BLOCK_K // 8) + tl.arange(0, BLOCK_K // 8)
         b_packed = tl.load(
-            b_ptr + offs_n[:, None] * stride_bn + offs_k8[None, :],
+            b_ptr + rows * stride_bn + offs_k8[None, :],
             mask=mask_n[:, None],
             other=0,
         )
@@ -795,7 +797,7 @@ def _dequant_skinny_kernel(
 
         offs_k = k_tile * BLOCK_K + tl.arange(0, BLOCK_K)
         tl.store(
-            out_ptr + offs_n[:, None] * K + offs_k[None, :],
+            out_ptr + rows * K + offs_k[None, :],
             tl.reshape(w, (BLOCK_N, BLOCK_K)),
             mask=mask_n[:, None],
         )
