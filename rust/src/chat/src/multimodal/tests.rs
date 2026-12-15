@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+use std::fmt::Write as _;
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -223,6 +224,66 @@ async fn image_placeholders_expand_into_features_keyed_by_content() {
         feature.mm_hash.as_deref().unwrap().split_once(':').unwrap().0,
         keys,
     ));
+}
+
+/// A placeholder run without the template ids that vLLM matches around it
+/// is refused; a full placeholder expands, and its span takes the ids in.
+#[tokio::test]
+#[serial_test::file_serial(hf_hy_v4_vl, hf_inkling2)]
+async fn a_placeholder_without_its_template_ids_is_refused() {
+    let cases: [(&str, &[&[u32]]); 2] = [
+        (
+            "tencent/Hy4",
+            &[
+                &[1, 120118, 120120, 120119, 2],
+                &[1, 120118, 120120, 2],
+                &[1, 120120, 120119, 2],
+                &[1, 120120, 2],
+            ],
+        ),
+        (
+            "thinkingmachines/Inkling-2-Mini",
+            &[&[1, 200005, 2], &[1, 200005, 200054, 2], &[1, 200054, 2]],
+        ),
+    ];
+    let mut out = String::new();
+    for (model_id, prompts) in cases {
+        let backends = crate::load_model_backends(
+            model_id,
+            crate::LoadModelBackendsOptions::default(),
+            &crate::registry::builtin(),
+        )
+        .await
+        .unwrap();
+        let info = backends.chat_backend.multimodal_model_info().unwrap();
+        for prompt in prompts {
+            let mut tokens = prompt.to_vec();
+            let prepared =
+                (info.prepare_multimodal(vec![test_png()], &mut tokens, ModelDtype::Float32, None))
+                    .await;
+            match prepared {
+                Ok(features) => {
+                    let PlaceholderRange { offset, length, .. } = features[0].mm_position;
+                    let (first, last) = (tokens[offset], tokens[offset + length - 1]);
+                    writeln!(
+                        out,
+                        "{prompt:?} -> {offset}+{length} from {first} to {last}"
+                    )
+                }
+                Err(error) => writeln!(out, "{prompt:?} -> {:?}: {error}", error.kind()),
+            }
+            .unwrap();
+        }
+    }
+    expect![[r#"
+        [1, 120118, 120120, 120119, 2] -> 1+8 from 120118 to 120119
+        [1, 120118, 120120, 2] -> InvalidRequest { param: None }: the tokenized prompt has no placeholder for 1 `image` item(s)
+        [1, 120120, 120119, 2] -> InvalidRequest { param: None }: the tokenized prompt has no placeholder for 1 `image` item(s)
+        [1, 120120, 2] -> InvalidRequest { param: None }: the tokenized prompt has no placeholder for 1 `image` item(s)
+        [1, 200005, 2] -> 1+5 from 200005 to 200054
+        [1, 200005, 200054, 2] -> 1+5 from 200005 to 200054
+        [1, 200054, 2] -> InvalidRequest { param: None }: the tokenized prompt has no placeholder for 1 `image` item(s)
+    "#]].assert_eq(&out);
 }
 
 /// Qwen3-VL serves video at a request's `fps` in the loader's range, and one

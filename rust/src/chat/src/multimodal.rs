@@ -1219,11 +1219,15 @@ impl MultimodalModelInfo {
             // again, so the span takes them in, unembedded.
             let [before, after] =
                 (self.entries.get(&modality)).map_or([None; 2], |entry| entry.around);
-            let holds = |at: Option<u32>, id: Option<i32>| {
-                id.is_some() && at.and_then(|at| expanded.input_ids.get(at as usize).copied()) == id
+            let widen = |at: Option<u32>, id: Option<i32>| match id {
+                None => Ok(0),
+                Some(id) if at.and_then(|at| expanded.input_ids.get(at as usize)) == Some(&id) => {
+                    Ok(1)
+                }
+                Some(_) => Err(missing_items(modality, 1)),
             };
-            let start = start - u32::from(holds(start.checked_sub(1), before));
-            let end = end + u32::from(holds(Some(end + 1), after));
+            let start = start - widen(start.checked_sub(1), before)?;
+            let end = end + widen(Some(end + 1), after)?;
             let (offset, length) = (start as usize, (end - start) as usize + 1);
             let mut mask = vec![false; length];
             for range in feature_ranges {
