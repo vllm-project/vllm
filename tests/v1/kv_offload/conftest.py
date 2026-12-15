@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Shared helpers for the KV offloading tests."""
 
+import time
+from types import SimpleNamespace
 from typing import Any
 
 from vllm.v1.kv_offload.config import (
@@ -11,6 +13,16 @@ from vllm.v1.kv_offload.config import (
     OffloadingModelConfig,
     OffloadingParallelConfig,
 )
+
+
+def elapse_p2p_retention_window(monkeypatch):
+    from vllm.v1.kv_offload.tiering.p2p import manager
+
+    offset = manager._REAPED_ID_RETENTION_S + 1
+    clock = SimpleNamespace(
+        monotonic=lambda: time.monotonic() + offset, sleep=time.sleep
+    )
+    monkeypatch.setattr(manager, "time", clock)
 
 
 def make_offloading_config(
@@ -37,6 +49,7 @@ def make_offloading_config(
     replicated_layout: bool = False,
     canonical_layout: bool = False,
     extra_config: dict[str, Any] | None = None,
+    default_num_blocks: int | None = None,
 ) -> OffloadingConfig:
     normalized_extra_config = dict(extra_config or {})
     if spec_name is not None:
@@ -77,4 +90,5 @@ def make_offloading_config(
         ),
         replicated_layout=replicated_layout,
         canonical_layout=canonical_layout,
+        default_num_blocks=default_num_blocks,
     )
