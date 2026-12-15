@@ -190,6 +190,8 @@ def test_key_evicted_before_the_load_shortens_the_hit():
     request = create_request(num_tokens=80, block_size=16)
 
     assert planner.get_num_new_matched_tokens(request, 0) == (48, True)
+    keys, _ = _load_keys(planner, request, _blocks([1, 2, 3, 4, 5]), num_tokens=48)
+    assert keys == [(0, 0, 16), (0, 16, 32), (0, 32, 48)]
 
 
 def test_keys_gone_at_every_reservation_make_the_request_recompute():

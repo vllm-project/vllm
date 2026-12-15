@@ -1460,25 +1460,19 @@ class _LeaseTrackingStore(_DictStore):
     """Dict store that tells lease-free probes from leasing existence checks.
 
     `batch_probe_key` grants no lease; `batch_is_exist` leases every key it
-    finds. Each leasing call is recorded separately, and `evictions` holds
-    keys to drop just before each successive leasing call, as evictions between
-    probe and lease would.
+    finds. Each leasing call is recorded separately.
     """
 
     def __init__(self):
         super().__init__()
         self.probed: list[str] = []
         self.lease_calls: list[list[str]] = []
-        self.evictions: list[set[str]] = []
 
     def batch_probe_key(self, keys):
         self.probed.extend(keys)
         return [1 if k in self._data else 0 for k in keys]
 
     def batch_is_exist(self, keys):
-        if self.evictions:
-            for key in self.evictions.pop(0):
-                self._data.pop(key, None)
         self.lease_calls.append(list(keys))
         return super().batch_is_exist(keys)
 
@@ -1580,39 +1574,6 @@ def test_selective_lease_leases_only_loaded_keys(monkeypatch):
     stats = worker.get_kv_connector_stats().reduce()
     assert stats["lookup_lease_count"] == 1
     assert stats["lookup_lease_error_count"] == 0
-
-
-def test_selective_lease_leases_shorter_hit_after_eviction(monkeypatch):
-    """A tail state evicted between probe and lease shortens the hit, and the
-    shorter hit is leased in a second call."""
-    monkeypatch.setenv("VLLM_MOONCAKE_STORE_SELECTIVE_LEASE", "1")
-    store = _LeaseTrackingStore()
-    worker, load = _full_plus_mamba_worker(store)
-    hs = _store_full_history(worker, store)
-    store.evictions = [set(_store_keys(worker, 1, hs[3]))]
-
-    assert load(hs, 65)[0] == 48
-
-    assert len(store.lease_calls) == 2
-    assert sorted(store.lease_calls[1]) == sorted(
-        [k for h in hs[:3] for k in _store_keys(worker, 0, h)]
-        + _store_keys(worker, 1, hs[2])
-    )
-
-
-def test_selective_lease_returns_no_hit_while_evictions_continue(monkeypatch):
-    """When every lease round finds an eviction, the lookup reports no hit
-    rather than a hit whose tail was never leased."""
-    monkeypatch.setenv("VLLM_MOONCAKE_STORE_SELECTIVE_LEASE", "1")
-    store = _LeaseTrackingStore()
-    worker, load = _full_plus_mamba_worker(store)
-    hs = _store_full_history(worker, store)
-    store.evictions = [
-        set(_store_keys(worker, 1, hs[3])),
-        set(_store_keys(worker, 1, hs[2])),
-    ]
-
-    assert load(hs, 65)[0] == 0
 
 
 def test_selective_lease_treats_error_results_as_failed_lease(monkeypatch):

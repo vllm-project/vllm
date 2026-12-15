@@ -865,13 +865,21 @@ def test_lookup_key_client_reset_uses_typed_protocol():
     assert client.reset() is False
 
 
+def _lookup_non_block(client, req_id, keys=None):
+    """One non-blocking lookup of `keys`, by default those of `_keys()`."""
+    keys = _keys() if keys is None else keys
+    return client.lookup(req_id, keys, _HASHES, protocol.LOOKUP_MODE, non_block=True)
+
+
+def _prefetch(client, req_id, keys=_keys) -> bool:
+    return client.prefetch(req_id, keys, _HASHES, protocol.LOOKUP_MODE)
+
+
 def _poll_lookup(client, req_id, timeout=5.0):
     """Drive non-blocking lookup until the executor completes it."""
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        result = client.lookup(
-            req_id, _keys(), _HASHES, protocol.LOOKUP_MODE, non_block=True
-        )
+        result = _lookup_non_block(client, req_id)
         if result is not None:
             return result
         time.sleep(0.005)
@@ -959,23 +967,9 @@ def test_finished_request_cancels_queued_lookup_before_next_step(all_groups):
     sock.recv.side_effect = _gated_recv(gate)
     request = SimpleNamespace(request_id="dead")
     try:
-        assert (
-            client.lookup(
-                "busy", _keys(), _HASHES, protocol.LOOKUP_MODE, non_block=True
-            )
-            is None
-        )
+        assert _lookup_non_block(client, "busy") is None
         assert started.wait(5)
-        assert (
-            client.lookup(
-                request.request_id,
-                _keys(),
-                _HASHES,
-                protocol.LOOKUP_MODE,
-                non_block=True,
-            )
-            is None
-        )
+        assert _lookup_non_block(client, request.request_id) is None
 
         if all_groups:
             finished = connector.request_finished_all_groups(request, ([],))
@@ -1083,27 +1077,17 @@ def test_lookup_prefetch_cap_bounds_in_flight_prefetches(limit):
     gate = threading.Event()
     sock.recv.side_effect = _gated_recv(gate)
     try:
-        assert client.prefetch("first", _keys, _HASHES, protocol.LOOKUP_MODE) == bool(
-            limit
-        )
-        assert (
-            client.prefetch("second", _unbuilt_keys, _HASHES, protocol.LOOKUP_MODE)
-            is False
-        )
+        assert _prefetch(client, "first") == bool(limit)
+        assert _prefetch(client, "second", _unbuilt_keys) is False
         assert "second" not in client._lookups
         # Scheduler probes bypass the cap.
-        assert (
-            client.lookup(
-                "next", _keys(), _HASHES, protocol.LOOKUP_MODE, non_block=True
-            )
-            is None
-        )
+        assert _lookup_non_block(client, "next") is None
         assert "next" in client._lookups
         if limit:
             gate.set()
             client._lookups["first"].future.result(timeout=5)
             deadline = time.monotonic() + 5.0
-            while not client.prefetch("later", _keys, _HASHES, protocol.LOOKUP_MODE):
+            while not _prefetch(client, "later"):
                 assert time.monotonic() < deadline
                 time.sleep(0.005)
             client._lookups["later"].future.result(timeout=5)
@@ -1130,7 +1114,7 @@ def test_lookup_client_refreshes_changed_or_expired_query(monkeypatch, change):
     monkeypatch.setattr(worker.time, "monotonic", lambda: clock[0])
     keys = _keys()
     try:
-        assert client.prefetch("req", lambda: keys, _HASHES, protocol.LOOKUP_MODE)
+        assert _prefetch(client, "req", lambda: keys)
         state = client._lookups["req"]
         first = state.future
         _wait_completed(state)
@@ -1139,12 +1123,7 @@ def test_lookup_client_refreshes_changed_or_expired_query(monkeypatch, change):
             # Prefetched long before the scheduler's first probe.
             clock[0] = 3.0
         else:
-            assert (
-                client.lookup(
-                    "req", keys, _HASHES, protocol.LOOKUP_MODE, non_block=True
-                )
-                is not None
-            )
+            assert _lookup_non_block(client, "req", keys) is not None
             if change == "tokens":
                 keys = _keys(64)
             elif change == "hash":
@@ -1152,13 +1131,11 @@ def test_lookup_client_refreshes_changed_or_expired_query(monkeypatch, change):
             else:
                 clock[0] = 3.0
 
-        client.lookup("req", keys, _HASHES, protocol.LOOKUP_MODE, non_block=True)
+        _lookup_non_block(client, "req", keys)
         refreshed = client._lookups["req"].future
         assert refreshed is not first
         assert refreshed.result(timeout=5) == [True] * len(keys)
-        assert client.lookup(
-            "req", keys, _HASHES, protocol.LOOKUP_MODE, non_block=True
-        ) == [True] * len(keys)
+        assert _lookup_non_block(client, "req", keys) == [True] * len(keys)
         assert sock.send_multipart.call_count == 2
     finally:
         client.close()
@@ -1178,27 +1155,16 @@ def test_pending_lookup_is_not_restarted_by_ttl(monkeypatch, prefetched):
     monkeypatch.setattr(worker.time, "monotonic", lambda: clock[0])
     try:
         if prefetched:
-            assert client.prefetch("req", _keys, _HASHES, protocol.LOOKUP_MODE)
+            assert _prefetch(client, "req")
         else:
-            assert (
-                client.lookup(
-                    "req", _keys(), _HASHES, protocol.LOOKUP_MODE, non_block=True
-                )
-                is None
-            )
+            assert _lookup_non_block(client, "req") is None
         first = client._lookups["req"].future
         clock[0] = 3.0
-        assert (
-            client.lookup("req", _keys(), _HASHES, protocol.LOOKUP_MODE, non_block=True)
-            is None
-        )
+        assert _lookup_non_block(client, "req") is None
         assert client._lookups["req"].future is first
         gate.set()
         assert first.result(timeout=5) == _FOUND
-        assert (
-            client.lookup("req", _keys(), _HASHES, protocol.LOOKUP_MODE, non_block=True)
-            == _FOUND
-        )
+        assert _lookup_non_block(client, "req") == _FOUND
         assert sock.send_multipart.call_count == 1
     finally:
         gate.set()
@@ -1208,7 +1174,7 @@ def test_pending_lookup_is_not_restarted_by_ttl(monkeypatch, prefetched):
 def test_prefetch_after_close_starts_nothing():
     client, _ = _make_lookup_client({"lookup_prefetch_limit": 1})
     client.close()
-    assert client.prefetch("req", _keys, _HASHES, protocol.LOOKUP_MODE) is False
+    assert _prefetch(client, "req") is False
     assert client._lookups == {}
     assert client._prefetch_slots.acquire(blocking=False)
 
@@ -1217,7 +1183,7 @@ def test_reset_clears_cached_async_results():
     client, sock = _make_lookup_client()
     sock.recv.return_value = _PRESENT
     try:
-        client.lookup("req", _keys(), _HASHES, protocol.LOOKUP_MODE, non_block=True)
+        _lookup_non_block(client, "req")
         assert client._lookups["req"].future.result(timeout=5) == _FOUND
         sock.recv.return_value = protocol.RESP_OK
         assert client.reset() is True
@@ -1243,10 +1209,7 @@ def test_lookup_key_client_non_block_lookup_async():
     fake_socket.recv.side_effect = _gated_recv(gate)
 
     # First query submits the lookup and returns None while it is in flight.
-    assert (
-        client.lookup("req1", _keys(), _HASHES, protocol.LOOKUP_MODE, non_block=True)
-        is None
-    )
+    assert _lookup_non_block(client, "req1") is None
     # Release the executor; a later poll returns the answer.
     gate.set()
     assert _poll_lookup(client, "req1") == _FOUND
@@ -1272,10 +1235,7 @@ def test_lookup_key_client_discard_clears_state():
 
     # Submit while gated so the call returns None and the Future stays in
     # the client once it resolves.
-    assert (
-        client.lookup("req2", _keys(), _HASHES, protocol.LOOKUP_MODE, non_block=True)
-        is None
-    )
+    assert _lookup_non_block(client, "req2") is None
     gate.set()
     deadline = time.monotonic() + 5.0
     while time.monotonic() < deadline:
@@ -1288,10 +1248,7 @@ def test_lookup_key_client_discard_clears_state():
     # A fresh query re-submits rather than returning a stale value: hold the
     # gate so the resubmitted lookup stays in flight.
     gate.clear()
-    assert (
-        client.lookup("req2", _keys(), _HASHES, protocol.LOOKUP_MODE, non_block=True)
-        is None
-    )
+    assert _lookup_non_block(client, "req2") is None
     gate.set()  # release the executor so the worker thread can drain
 
 
