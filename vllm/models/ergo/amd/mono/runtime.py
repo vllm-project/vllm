@@ -5,6 +5,9 @@
 attention with vLLM's modules up to wo's input and the rest of the layer as
 one `ergo_layer` launch, from `ErgoDecoderLayer.forward` (the stock
 `ErgoModel.forward` runs the step). Every other step runs the stock layers.
+The launch runs the routed experts on MXFP8 activations (an unset
+`quantization_config.moe.activation`, or `mxfp8`); the stock layers run them
+on BF16 ones.
 
 Built after the weights load (`ErgoMonoModelState`), collectively over the TP
 group: every rank agrees on the verdict before anything collective runs, and
@@ -110,6 +113,8 @@ def _device_refusals() -> list[str]:
 def config_refusals(vllm_config) -> list[str]:
     """Why this deployment cannot run the launch (every reason). `amd/` is
     imported on ROCm only (`vllm/models/ergo/__init__.py`)."""
+    from vllm.config.quantization import user_activation_override
+
     from . import layout as L
 
     pc = vllm_config.parallel_config
@@ -153,6 +158,12 @@ def config_refusals(vllm_config) -> list[str]:
         reasons.append(
             "monokernel_tp_experts needs TP8: at a smaller TP size the sliced "
             "copy of the routed experts does not fit next to the weights"
+        )
+    key, is_set = user_activation_override("moe", vllm_config)
+    if is_set and key is None:
+        reasons.append(
+            "the monokernel's routed experts run MXFP8 activations; "
+            "quantization_config.moe.activation=null (BF16) is not supported"
         )
     if vllm_config.model_config.enable_sleep_mode:
         # the peer buffer, scratch and the derived weight copies are not

@@ -145,6 +145,25 @@ def test_config_takes_tp_experts_at_tep8_only(checkpoint) -> None:
     assert len(got) == 1 and got[0].startswith("monokernel_tp_experts needs TP8"), got
 
 
+@pytest.mark.parametrize(
+    "activation, refused",
+    [(None, False), ({"activation": "mxfp8"}, False), ({"activation": None}, True)],
+)
+def test_config_takes_the_routed_activation_the_launch_runs(
+    activation, refused
+) -> None:
+    """The launch runs the routed experts on MXFP8 activations: by default and
+    for an explicit mxfp8, not for an explicit null (BF16)."""
+    from tests.models.ergo.amd import mono_reference as M
+
+    quant = None if activation is None else {"moe": activation}
+    got = _refusals(M._engine_config(8, quant))
+    if refused:
+        assert len(got) == 1 and "activation=null (BF16)" in got[0], got
+    else:
+        assert got == [], got
+
+
 def test_config_refuses_sleep_mode_and_returned_routed_experts(checkpoint) -> None:
     config = _config(checkpoint)
     config.model_config.enable_sleep_mode = True

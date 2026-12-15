@@ -98,7 +98,9 @@ def _config(**over):
     return SimpleNamespace(
         parallel_config=SimpleNamespace(**par),
         model_config=SimpleNamespace(
-            hf_config=SimpleNamespace(**shapes), enable_sleep_mode=False
+            hf_config=SimpleNamespace(**shapes),
+            enable_sleep_mode=False,
+            quantization_config=None,
         ),
         aux_output_config=SimpleNamespace(enable_return_routed_experts=False),
         compilation_config=SimpleNamespace(cudagraph_mode=mode),

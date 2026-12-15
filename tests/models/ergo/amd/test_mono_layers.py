@@ -33,13 +33,13 @@ TP = 8
 ROWS = (1, 7, 14, 16)
 
 
-def _step(tp: int, rank: int, device, tpx: bool) -> None:
+def _step(tp: int, rank: int, device, tpx: bool, quant: dict | None) -> None:
     from vllm.config import set_current_vllm_config
     from vllm.forward_context import set_forward_context
     from vllm.models.ergo.amd.mono import layer as mono_layer
     from vllm.models.ergo.amd.mono import runtime
 
-    vc, model, _ = M.build_model(tp, rank, device)
+    vc, model, _ = M.build_model(tp, rank, device, quant)
     # the recipe's experts pass the check made before the weights load
     assert runtime.expert_refusals(model) == []
     norm_scales = [
@@ -207,20 +207,51 @@ def _step(tp: int, rank: int, device, tpx: bool) -> None:
     mono.close()
 
 
-def _remote(tpx: bool):
+def _remote(tpx: bool, quant: dict | None = None):
     @ray.remote(num_gpus=1, max_calls=1)
     def worker(monkeypatch, tp_size, pp_size, rank, distributed_init_port):
         with monkeypatch.context() as m:
             device = M.init_worker(m, tp_size, pp_size, rank, distributed_init_port)
-            _step(tp_size, rank, device, tpx)
+            _step(tp_size, rank, device, tpx, quant)
 
     return worker
 
 
+MXFP8 = {"moe": {"activation": "mxfp8"}}
+
+
 @pytest.mark.skipif(not M.on_gfx950(), reason="the launch targets gfx950")
-@pytest.mark.parametrize("tpx", [False, True], ids=["ep", "tp_experts"])
-def test_mono_step_matches_the_model(monkeypatch: pytest.MonkeyPatch, tpx: bool):
+@pytest.mark.parametrize(
+    "tpx, quant",
+    [(False, None), (True, None), (False, MXFP8)],
+    ids=["ep", "tp_experts", "ep_moe_activation_mxfp8"],
+)
+def test_mono_step_matches_the_model(
+    monkeypatch: pytest.MonkeyPatch, tpx: bool, quant: dict | None
+):
+    """With `quantization_config.moe.activation=mxfp8` the stock layers keep
+    BF16 activations (the higher-precision fallback) and the launch MXFP8."""
     if torch.accelerator.device_count() < TP:
         pytest.skip(f"needs {TP} GPUs")
     pytest.importorskip("flydsl")
-    multi_process_parallel(monkeypatch, TP, 1, _remote(tpx))
+    multi_process_parallel(monkeypatch, TP, 1, _remote(tpx, quant))
+
+
+@ray.remote(num_gpus=1, max_calls=1)
+def _strict_worker(monkeypatch, tp_size, pp_size, rank, distributed_init_port):
+    with monkeypatch.context() as m:
+        device = M.init_worker(m, tp_size, pp_size, rank, distributed_init_port)
+        m.setenv("VLLM_STRICT_QUANT_SCHEME", "1")
+        with pytest.raises(ValueError, match="activation"):
+            M.build_model(tp_size, rank, device, MXFP8)
+
+
+@pytest.mark.skipif(not M.on_gfx950(), reason="the launch targets gfx950")
+def test_strict_quant_scheme_refuses_the_bf16_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Under VLLM_STRICT_QUANT_SCHEME an explicit mxfp8 the stock experts
+    cannot run is refused instead of falling back to BF16."""
+    if torch.accelerator.device_count() < TP:
+        pytest.skip(f"needs {TP} GPUs")
+    multi_process_parallel(monkeypatch, TP, 1, _strict_worker)

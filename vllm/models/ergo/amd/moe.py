@@ -44,6 +44,7 @@ from vllm.model_executor.layers.linear import (
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.quantization.modelopt import ModelOptMxFp8Config
 from vllm.model_executor.layers.quantization.mxfp4 import Mxfp4Config
+from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dynamic
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.utils import sequence_parallel_chunk
 from vllm.model_executor.utils import set_weight_attrs
@@ -252,10 +253,15 @@ class ErgoMoE(nn.Module):
         self.n_physical_experts = num_experts + self.n_redundant_experts
         self.top_k = config.num_experts_per_tok
         self.routed_scaling_factor = config.moe_routed_scaling_factor or 1.0
-        if user_activation_override("moe", vllm_config)[0] is not None:
+        # MXFP8 runs in the monokernel; the experts here run on BF16
+        # activations, its higher-precision fallback (`oracle.mxfp4`)
+        if user_activation_override("moe", vllm_config)[0] not in (
+            None,
+            kMxfp8Dynamic,
+        ):
             raise NotImplementedError(
-                "Ergo's ROCm experts always run on BF16 activations; "
-                "quantization_config.moe.activation must be null."
+                "Ergo's ROCm experts run on BF16 or MXFP8 activations; "
+                "quantization_config.moe.activation must be null or mxfp8."
             )
         is_prequant_experts = isinstance(
             vllm_config.quant_config, (Mxfp4Config, ModelOptMxFp8Config)
