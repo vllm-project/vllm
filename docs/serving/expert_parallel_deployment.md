@@ -382,7 +382,8 @@ Any model with FusedMoE layers takes a plan the same way: each layer loads the
 experts its row places on the rank (with `enable_ep_weight_filter`, each rank
 reads only those from disk). A model that maps every layer's experts at once in
 its own `load_weights` (`make_expert_params_mapping`) needs a plan that places
-every layer alike.
+every layer alike; models that map their experts to slots themselves (Ergo,
+Muse Spark) refuse a plan.
 
 ```bash
 vllm serve Qwen/Qwen3-30B-A3B \

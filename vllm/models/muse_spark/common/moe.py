@@ -176,6 +176,10 @@ class MuseSparkConsolidatedRoutedExperts(RoutedExperts):
     def _physical_slots(self) -> list[list[int]]:
         """Each logical expert's initial physical slots; [[0], [1], ...] without
         redundant experts."""
+        if self.initial_placement is not None:
+            raise NotImplementedError(
+                f"{type(self).__name__} does not take an EPLB initial_placement."
+            )
         num_logical = self.moe_config.num_logical_experts
         placement = EplbState.build_initial_global_physical_to_logical_map(
             num_logical, self.moe_config.num_experts - num_logical

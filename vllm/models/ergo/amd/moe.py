@@ -360,6 +360,8 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
             routed_experts.moe_config.skip_final_all_reduce = True
         self._tp_shared: torch.Tensor | None = None
         self.n_local_physical_experts = routed_experts.local_num_experts
+        if routed_experts.initial_placement is not None:
+            raise NotImplementedError("Ergo does not take an EPLB initial_placement.")
         # Logical expert of each local slot in the initial EPLB arrangement.
         physical_to_logical = EplbState.build_initial_global_physical_to_logical_map(
             num_experts, self.n_redundant_experts
