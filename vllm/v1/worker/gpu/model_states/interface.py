@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from abc import ABC, abstractmethod
+from contextlib import AbstractContextManager, nullcontext
 from typing import Any, ClassVar, cast
 
 import torch
@@ -241,6 +242,24 @@ class ModelState(ABC):
         self, input_batch: InputBatch, req_states: RequestState
     ) -> dict[str, Any]:
         raise NotImplementedError
+
+    def slice_ubatch_inputs(
+        self,
+        model_inputs: dict[str, Any],
+        request_slice: slice,
+        query_start_loc: torch.Tensor,
+    ) -> dict[str, Any]:
+        """Return overrides for model inputs indexed by request."""
+        return {}
+
+    def prepare_ubatches(
+        self,
+        input_batch: InputBatch,
+        ubatch_slices: Any,
+        attn_groups: list[list[AttentionGroup]],
+    ) -> AbstractContextManager[None]:
+        """Prepare per-step state shared across microbatch `prepare_attn` calls."""
+        return nullcontext()
 
     @abstractmethod
     def prepare_dummy_inputs(self, num_reqs: int, num_tokens: int) -> dict[str, Any]:

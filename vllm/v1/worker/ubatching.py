@@ -1,12 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import threading
+from collections.abc import Callable
+from typing import Any, TypeVar
 
 import torch
 
 from vllm import forward_context
 from vllm.forward_context import ForwardContext
 from vllm.utils.torch_utils import current_stream
+
+_T = TypeVar("_T")
 
 _THREAD_ID_TO_CONTEXT: dict = {}
 # Here we hardcode the number of microbatches to 2 for default.
@@ -173,6 +177,32 @@ def dbo_current_ubatch_token_offset() -> int:
     return ctx.token_offset
 
 
+def _record_stream_tree(value: Any, stream: torch.cuda.Stream) -> None:
+    if isinstance(value, torch.Tensor):
+        value.record_stream(stream)
+    elif isinstance(value, (tuple, list)):
+        for item in value:
+            _record_stream_tree(item, stream)
+
+
+def dbo_tp_ep_comm(collective: Callable[..., _T], *args, **kwargs) -> _T:
+    """Enqueue a TP or EP collective on the DBO comm stream before handing off."""
+    if not dbo_enabled("tp-ep-overlap") or torch.cuda.is_current_stream_capturing():
+        return collective(*args, **kwargs)
+    ctx = _CURRENT_CONTEXTS[_THREAD_ID_TO_CONTEXT[threading.get_ident()]]
+    assert ctx is not None
+    ctx.switch_to_comm_sync()
+    try:
+        _record_stream_tree((args, tuple(kwargs.values())), ctx.comm_stream)
+        output = collective(*args, **kwargs)
+        ctx.yield_and_switch_from_comm_to_compute()
+    except BaseException:
+        ctx.switch_to_compute_sync()
+        raise
+    _record_stream_tree(output, ctx.compute_stream)
+    return output
+
+
 def _register_ubatch_function(func):
     def wrapper(*args, **kwargs):
         if len(_THREAD_ID_TO_CONTEXT) > 0:
@@ -261,8 +291,8 @@ def make_ubatch_contexts(
 
 
 def dbo_comm_stream_priority() -> int:
-    """High on ROCm: at the default priority comm and compute can share one
-    hardware queue and serialize."""
+    """High priority on CUDA/ROCm so collectives on the comm stream can acquire
+    SMs alongside long-running compute kernels instead of queueing behind them."""
     from vllm.platforms import current_platform
 
-    return -1 if current_platform.is_rocm() else 0
+    return -1 if current_platform.is_cuda_alike() else 0

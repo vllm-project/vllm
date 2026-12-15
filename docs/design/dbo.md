@@ -43,7 +43,7 @@ Note that there must be at least two GPUs visible in `CUDA_VISIBLE_DEVICES`
 
 ## Limitations
 
-DBO cannot be combined with LoRA, pipeline parallelism, prefill context parallelism, multimodal, encoder-decoder or hybrid models, or encoder-only models. Multimodal models are supported under `all-reduce-overlap`. CUDA graphs must be Full or disabled: the runner rejects `PIECEWISE`.
+DBO cannot be combined with LoRA, pipeline parallelism, prefill context parallelism, encoder-decoder models, or encoder-only models. Multimodal models are supported under `all-reduce-overlap` and `tp-ep-overlap`, and hybrid models are supported under `tp-ep-overlap`. CUDA graphs must be Full or disabled: the runner rejects `PIECEWISE`.
 
 ## DBO Components
 
@@ -59,7 +59,7 @@ For a step with `num_ubatches > 1`, the runner calls `UBatchRunner.prepare` to s
 
 ### UBatchRunner
 
-`UBatchRunner`, in `vllm/v1/worker/gpu/ubatch_utils.py`, is built by `maybe_build_ubatch_runner` when DBO is enabled and there is more than one DP rank, or the [schedule](#schedules) is `all-reduce-overlap`.
+`UBatchRunner`, in `vllm/v1/worker/gpu/ubatch_utils.py`, is built by `maybe_build_ubatch_runner` when DBO is enabled and there is more than one DP rank, or the [schedule](#schedules) is `all-reduce-overlap` or `tp-ep-overlap`.
 
 The batch is sliced before its attention metadata is built. `prepare` splits the batch at the midpoint of the DP-padded token count. A uniform batch of multi-token queries (speculative decoding verification) is split on a request boundary instead, so that each microbatch stays a uniform decode. `prepare` then builds the attention metadata for each microbatch and stores it in that microbatch's own `ForwardContext`. A microbatch that falls entirely inside the padding has no query tokens, and runs like a dummy batch.
 
@@ -87,9 +87,19 @@ The `dbo_yield` method puts the current thread to sleep and wakes up the other U
 
 ## Schedules
 
-`--dbo-schedule` selects what the two microbatches overlap. Left unset, it is `all-reduce-overlap` with tensor parallelism on one DP rank and no expert parallelism, and `dispatch-combine-overlap` otherwise. Both run on the same runtime (`UBatchContext`, the token thresholds); they differ in where the microbatches hand off.
+`--dbo-schedule` selects what the two microbatches overlap. Left unset, it is `all-reduce-overlap` with tensor parallelism on one DP rank and no expert parallelism, and `dispatch-combine-overlap` otherwise. The schedules reuse `UBatchContext` and differ in where the microbatches hand off.
 
 * `dispatch-combine-overlap` is the schedule above: the hand-offs are the all-to-all yield points inside the `FusedMoEModularKernel`, and one microbatch's dispatch / combine overlaps the other's compute.
 * `all-reduce-overlap` makes each TP all-reduce a hand-off, in `GroupCoordinator._all_reduce_out_place`: the all-reduce runs on the comm stream while the other microbatch computes. It needs tensor parallelism on one DP rank without expert parallelism.
+* `tp-ep-overlap` overlaps TP collectives (`all_reduce`, `all_gather`, `reduce_scatter`) and EP `allgather_reducescatter` dispatch/combine with the other microbatch's compute on one DP rank (`TP > 1`, `--enable-expert-parallel`). It splits prefill batches above `--dbo-prefill-token-threshold` (hybrid models split on whole-request boundaries) and leaves decode single-batch.
 
 Under `all-reduce-overlap` there is no DP handshake: the runner decides per step by the thresholds alone, and a split step runs eagerly. No all-to-all backend is needed, and multimodal models are supported, since the vision encoder runs outside the split.
+
+Under `tp-ep-overlap`, `--all2all-backend` resolves to `allgather_reducescatter` automatically, split prefill steps run eagerly, and decode stays single-batch. Pass `--dbo-schedule tp-ep-overlap` without `--enable-dbo` to benchmark the same sequence-parallel TP+EP baseline.
+
+```bash
+vllm serve Qwen/Qwen3-30B-A3B \
+    --tensor-parallel-size 4 --enable-expert-parallel \
+    --dbo-schedule tp-ep-overlap --enable-dbo \
+    --max-num-batched-tokens 16384
+```
