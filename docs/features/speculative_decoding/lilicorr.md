@@ -47,7 +47,7 @@ For nonzero temperatures, benchmark both modes with your checkpoint
 and workload: compare acceptance length and end-to-end throughput or latency.
 Neither mode is universally faster.
 
-The default rejection method is `"rejection_sample_method":"standard"`.
+The default rejection method is `"rejection_sample_method":"block"`.
 The shared Model Runner V2 rejection sampler also exposes `"block"`, but
 LiLiCorr-specific GPU correctness and performance validation for that combination
 is still pending. Do not assume that changing the rejection method improves
