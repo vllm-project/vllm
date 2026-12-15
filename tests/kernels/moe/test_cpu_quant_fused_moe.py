@@ -291,6 +291,61 @@ def test_w8a16_block_fp8_cpu_fused_moe_gelu_tanh(M, N, K, E, topk):
     torch.testing.assert_close(ref_out.bfloat16(), out, atol=1e-2, rtol=1e-2)
 
 
+@pytest.mark.parametrize("M", [1, 64, 121])
+# (1856, 2688, 128, 6) is NemotronH: an intermediate size that is not a
+# multiple of the 128 scale block.
+@pytest.mark.parametrize("N,K,E,topk", [(256, 512, 8, 2), (1856, 2688, 128, 6)])
+def test_w8a16_tensor_fp8_cpu_fused_moe_relu2(M, N, K, E, topk):
+    """Non-gated relu2 experts with per-tensor FP8 scales (e.g. ModelOpt FP8
+    checkpoints), converted by `CPUExpertsFp8.prepare_fp8_weights`."""
+    from vllm.model_executor.layers.fused_moe.experts.cpu_moe import CPUExpertsFp8
+
+    set_random_seed(0)
+    a = torch.randn(M, K, dtype=torch.bfloat16) / math.sqrt(K)
+    w1 = (torch.randn(E, N, K) * FP8_SCALE / 4).clamp(-FP8_SCALE, FP8_SCALE)
+    w2 = (torch.randn(E, K, N) * FP8_SCALE / 4).clamp(-FP8_SCALE, FP8_SCALE)
+    w1, w2 = w1.to(torch.float8_e4m3fn), w2.to(torch.float8_e4m3fn)
+    w1_s = torch.rand(E) * FACTOR_FOR_SCALE + FACTOR_FOR_SCALE
+    w2_s = torch.rand(E) * FACTOR_FOR_SCALE + FACTOR_FOR_SCALE
+
+    score = torch.softmax(torch.randn(M, E), dim=-1)
+    topk_weight, topk_ids = torch.topk(score, topk)
+    topk_ids = topk_ids.to(torch.int32)
+
+    w1_dq = w1.float() * w1_s.view(E, 1, 1)
+    w2_dq = w2.float() * w2_s.view(E, 1, 1)
+    ref_out = torch.zeros(M, K)
+    for t in range(M):
+        for j in range(topk):
+            e = topk_ids[t, j]
+            h = F.relu(a[t].float() @ w1_dq[e].T) ** 2
+            ref_out[t] += topk_weight[t, j] * (h.bfloat16().float() @ w2_dq[e].T)
+
+    pw1, pw2, pw1_s, pw2_s = CPUExpertsFp8.prepare_fp8_weights(
+        None, w1, w2, w1_s, w2_s, None, None
+    )
+    out = torch.empty_like(a)
+    ops.fused_experts_cpu(
+        out,
+        a.clone(),
+        pw1,
+        pw2,
+        topk_weight,
+        topk_ids,
+        ops.CPUQuantMethod.FP8_W8A16,
+        pw1_s,
+        pw2_s,
+        None,
+        None,
+        BLOCK_SIZE,
+        is_vnni=True,
+        act_method=ops.CPUActMethod.RELU2_NO_MUL,
+    )
+    # bf16 output rounding on the largest outputs dominates the error.
+    atol = 2e-2 * ref_out.abs().max().item()
+    torch.testing.assert_close(out.float(), ref_out, atol=atol, rtol=2e-2)
+
+
 def test_w8a16_block_fp8_cpu_fused_moe_small_expert_blocks():
     """Test FP8 BRGEMM at exact and multi-block expert boundaries."""
     set_random_seed(0)
