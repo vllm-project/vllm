@@ -142,7 +142,8 @@ class ECCPUScheduler:
         # then their blocks are freed.
         self._orphaned_xfers: list[Any] = []
         self._in_flight: set[str] = set()
-        self._tombstones: set[str] = set()
+        self._in_flight_readers: dict[str, set[str]] = {}
+        self._tombstones: dict[str, set[str]] = {}
         self._step_completed: set[str] = set()
         self._enable_admission_reservations = enable_admission_reservations
         self._admission_claims: dict[Request, set[str]] = {}
@@ -510,7 +511,9 @@ class ECCPUScheduler:
                     clocks = self._deferred_since.get(mm_hash)
                     since = clocks.get(request.request_id) if clocks else None
                     if since is not None:
-                        self._check_remote_failure(mm_hash, since, now)
+                        self._check_remote_failure(
+                            request.request_id, mm_hash, since, now
+                        )
                 if entry is not None:
                     required[mm_hash] = len(entry.block_ids)
                 else:
@@ -778,8 +781,11 @@ class ECCPUScheduler:
         since = self._deferred_since.setdefault(mm_hash, {}).setdefault(
             request.request_id, now
         )
-        self._check_remote_failure(mm_hash, since, now)
-        if mm_hash in self._in_flight or mm_hash in self._step_completed:
+        self._check_remote_failure(request.request_id, mm_hash, since, now)
+        if mm_hash in self._in_flight:
+            self._in_flight_readers.setdefault(mm_hash, set()).add(request.request_id)
+            return False
+        if mm_hash in self._step_completed:
             return False
 
         if entry is not None:
@@ -799,6 +805,7 @@ class ECCPUScheduler:
             raise _RemoteUnavailable("the read could not be started") from error
         if started:
             self._in_flight.add(mm_hash)
+            self._in_flight_readers.setdefault(mm_hash, set()).add(request.request_id)
         return False
 
     def _clear_remote_wait(self, request_id: str, mm_hash: str) -> None:
@@ -808,15 +815,21 @@ class ECCPUScheduler:
             if not clocks:
                 del self._deferred_since[mm_hash]
 
-    def _check_remote_failure(self, mm_hash: str, since: float, now: float) -> None:
+    def _check_remote_failure(
+        self, request_id: str, mm_hash: str, since: float, now: float
+    ) -> None:
         if now - since > _ADMIT_DEFER_TIMEOUT_S:
             raise _RemoteUnavailable(f"the remote wait exceeded {now - since:.0f}s")
+        owners = self._tombstones.get(mm_hash)
         if (
-            mm_hash in self._tombstones
+            owners is not None
+            and request_id in owners
             and mm_hash not in self._in_flight
             and mm_hash not in self._step_completed
         ):
-            self._tombstones.discard(mm_hash)
+            owners.discard(request_id)
+            if not owners:
+                del self._tombstones[mm_hash]
             raise _RemoteUnavailable("the remote read failed")
 
     def _read_layout(
@@ -971,6 +984,8 @@ class ECCPUScheduler:
         r = session.take_results()
         for mm_hash in r.completed:
             self._in_flight.discard(mm_hash)
+            self._in_flight_readers.pop(mm_hash, None)
+            self._tombstones.pop(mm_hash, None)
             self._cache.mark_ready(mm_hash)
             entry = self._cache.get(mm_hash)
             if entry is not None and entry.ready:
@@ -980,13 +995,15 @@ class ECCPUScheduler:
         for mm_hash in r.tombstoned:
             self._in_flight.discard(mm_hash)
             self._cache.discard(mm_hash)
-            self._tombstones.add(mm_hash)
+            if readers := self._in_flight_readers.pop(mm_hash, None):
+                self._tombstones.setdefault(mm_hash, set()).update(readers)
             logger.debug("EC consumer: NIXL xfer failed mm_hash=%s", mm_hash)
         for mm_hash in r.quarantined:
             # DMA still running: keep the blocks reserved (entry stays
             # not-ready, hence non-evictable) until the xfer settles.
             self._in_flight.discard(mm_hash)
-            self._tombstones.add(mm_hash)
+            if readers := self._in_flight_readers.pop(mm_hash, None):
+                self._tombstones.setdefault(mm_hash, set()).update(readers)
             logger.debug(
                 "EC consumer: NIXL xfer mm_hash=%s quarantined; DMA still running",
                 mm_hash,
@@ -994,6 +1011,7 @@ class ECCPUScheduler:
         for mm_hash in r.retryable:
             # Release this attempt's blocks, retaining the request wait budget.
             self._in_flight.discard(mm_hash)
+            self._in_flight_readers.pop(mm_hash, None)
             self._cache.discard(mm_hash)
             logger.debug(
                 "EC consumer: NIXL xfer mm_hash=%s retryable; will re-request",
@@ -1221,12 +1239,23 @@ class ECCPUScheduler:
         self._capacity_fallbacks.pop(request, None)
         self._waiting_kv_lookup_blocked.discard(request.request_id)
         for feature in request.mm_features:
-            self._clear_remote_wait(request.request_id, feature.identifier)
-            claim = self._publication_rows.get(feature.identifier)
+            mm_hash = feature.identifier
+            self._clear_remote_wait(request.request_id, mm_hash)
+            readers = self._in_flight_readers.get(mm_hash)
+            if readers is not None:
+                readers.discard(request.request_id)
+                if not readers:
+                    del self._in_flight_readers[mm_hash]
+            owners = self._tombstones.get(mm_hash)
+            if owners is not None:
+                owners.discard(request.request_id)
+                if not owners:
+                    del self._tombstones[mm_hash]
+            claim = self._publication_rows.get(mm_hash)
             if claim is not None:
                 claim[1].discard(request.request_id)
                 if not claim[1]:
-                    del self._publication_rows[feature.identifier]
+                    del self._publication_rows[mm_hash]
         if not (self._nixl_enabled and self._is_producer):
             return False, None
         if not request.mm_features:
