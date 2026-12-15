@@ -20,7 +20,7 @@ import pytest
 import torch
 
 import vllm.envs as envs
-from tests.models.utils import check_logprobs_close
+from tests.models.utils import TokensTextLogprobs, check_logprobs_close
 from tests.utils import (
     RemoteOpenAIServer,
     create_new_process_for_each_test,
@@ -546,6 +546,29 @@ def test_flash_attention_diffkv_dcp(vllm_runner, tmp_path):
     )
 
 
+def _qwen35_completion(output, params: SamplingParams) -> TokensTextLogprobs:
+    completion = output.outputs[0]
+    assert len(completion.token_ids) == params.max_tokens
+    assert completion.logprobs is not None
+    return list(completion.token_ids), completion.text, completion.logprobs
+
+
+def _qwen35_chunked_outputs(llm, low: int, high: int) -> list[TokensTextLogprobs]:
+    rng = np.random.default_rng(42)
+    params = SamplingParams(temperature=0, max_tokens=8, ignore_eos=True, logprobs=5)
+    outputs = []
+    for lengths in ((1,), (7, 181, 93)):
+        prompts = [
+            TokensPrompt(prompt_token_ids=rng.integers(low, high, length).tolist())
+            for length in lengths
+        ]
+        outputs.extend(
+            _qwen35_completion(output, params)
+            for output in llm.generate(prompts, params, use_tqdm=False)
+        )
+    return outputs
+
+
 def _qwen35_gdn_shard(model: torch.nn.Module) -> tuple[int, int, int, int]:
     from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
         QwenGatedDeltaNetAttention,
@@ -566,15 +589,6 @@ def _qwen35_gdn_shard(model: torch.nn.Module) -> tuple[int, int, int, int]:
 def test_qwen35_hybrid_pcp_chunked_prefill(vllm_runner):
     """Check rank-local GDN shards and generation across PCP chunks."""
     model = HF_EXAMPLE_MODELS.get_hf_info("Qwen3_5ForConditionalGeneration").default
-    rng = np.random.default_rng(42)
-    batches = [
-        [
-            TokensPrompt(prompt_token_ids=rng.integers(100, 25000, length).tolist())
-            for length in lengths
-        ]
-        for lengths in ((1,), (7, 181, 93))
-    ]
-    params = SamplingParams(temperature=0, max_tokens=8, ignore_eos=True, logprobs=5)
     results = []
     layouts = []
     for pcp_size in (1, 2):
@@ -594,20 +608,7 @@ def test_qwen35_hybrid_pcp_chunked_prefill(vllm_runner):
             enforce_eager=True,
         ) as runner:
             layouts.append(runner.llm.apply_model(_qwen35_gdn_shard))
-            completions = []
-            for prompts in batches:
-                for output in runner.llm.generate(prompts, params, use_tqdm=False):
-                    completion = output.outputs[0]
-                    assert len(completion.token_ids) == params.max_tokens
-                    assert completion.logprobs is not None
-                    completions.append(
-                        (
-                            list(completion.token_ids),
-                            completion.text,
-                            completion.logprobs,
-                        )
-                    )
-            results.append(completions)
+            results.append(_qwen35_chunked_outputs(runner.llm, 100, 25000))
 
     [(rank, conv_channels, value_heads, state_heads)] = layouts[0]
     assert rank == 0
@@ -661,14 +662,7 @@ def test_qwen35_hybrid_pcp_prefix_cache(vllm_runner):
             warm = llm.generate([probe], params, use_tqdm=False)[0]
             assert warm.num_cached_tokens == len(prefix)
 
-            completions = []
-            for output in (cold, warm):
-                completion = output.outputs[0]
-                assert len(completion.token_ids) == params.max_tokens
-                assert completion.logprobs is not None
-                completions.append(
-                    (list(completion.token_ids), completion.text, completion.logprobs)
-                )
+            completions = [_qwen35_completion(o, params) for o in (cold, warm)]
             check_logprobs_close(
                 outputs_0_lst=completions[:1],
                 outputs_1_lst=completions[1:],
@@ -725,15 +719,6 @@ def test_qwen35_moe_pcp_expert_parallel(vllm_runner, tmp_path):
         torch.manual_seed(42)
         Qwen3_5MoeForCausalLM(config).to(torch.bfloat16).save_pretrained(tmp_path)
 
-    rng = np.random.default_rng(42)
-    batches = [
-        [
-            TokensPrompt(prompt_token_ids=rng.integers(3, 256, length).tolist())
-            for length in lengths
-        ]
-        for lengths in ((1,), (7, 181, 93))
-    ]
-    params = SamplingParams(temperature=0, max_tokens=8, ignore_eos=True, logprobs=5)
     results = []
     for pcp_size, use_ep in ((1, False), (2, False), (2, True)):
         with vllm_runner(
@@ -758,15 +743,7 @@ def test_qwen35_moe_pcp_expert_parallel(vllm_runner, tmp_path):
                     (0, 2, 4),
                     (1, 2, 4),
                 ]
-            outputs = [
-                request.outputs[0]
-                for prompts in batches
-                for request in runner.llm.generate(prompts, params, use_tqdm=False)
-            ]
-            assert all(len(output.token_ids) == params.max_tokens for output in outputs)
-            results.append(
-                [(output.token_ids, output.text, output.logprobs) for output in outputs]
-            )
+            results.append(_qwen35_chunked_outputs(runner.llm, 3, 256))
 
     for name, actual in zip(("PCP2", "PCP2+EP"), results[1:], strict=True):
         check_logprobs_close(

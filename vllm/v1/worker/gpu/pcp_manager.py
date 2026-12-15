@@ -13,7 +13,6 @@ from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.attention.backend import AttentionMetadata
-from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID, get_dcp_local_seq_lens
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.input_batch import (
@@ -26,19 +25,6 @@ if TYPE_CHECKING:
     from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
 
 logger = init_logger(__name__)
-
-
-def uses_qwen35_hybrid_pcp(vllm_config: VllmConfig) -> bool:
-    return (
-        vllm_config.parallel_config.prefill_context_parallel_size > 1
-        and vllm_config.model_config.architecture
-        in (
-            "Qwen3_5ForCausalLM",
-            "Qwen3_5ForConditionalGeneration",
-            "Qwen3_5MoeForCausalLM",
-            "Qwen3_5MoeForConditionalGeneration",
-        )
-    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -100,7 +86,6 @@ class PCPManager:
         dcp_rank: int = 0,
         cp_interleave: int = 1,
         moe_gathers_tokens: bool = False,
-        use_global_recurrent_batch: bool = False,
     ) -> None:
         self.pcp_world_size = pcp_world_size
         self.pcp_rank = pcp_rank
@@ -109,7 +94,6 @@ class PCPManager:
         self.dcp_rank = dcp_rank
         self.cp_interleave = cp_interleave
         self.shard_decode_requests = shard_decode_requests
-        self.use_global_recurrent_batch = use_global_recurrent_batch
 
         self._global_batch: InputBatch | None = None
         self._local_batch: InputBatch | None = None
@@ -194,34 +178,8 @@ class PCPManager:
         if pcp_size <= 1:
             return
 
-        if vllm_config.lora_config is not None:
-            raise NotImplementedError("MRV2 PCP does not support LoRA yet.")
-
         if not model_config.use_mla:
-            if not uses_qwen35_hybrid_pcp(vllm_config):
-                raise NotImplementedError(
-                    "MRV2 PCP currently supports MLA models only."
-                )
-            if (
-                not current_platform.is_cuda()
-                or supports_mm_inputs
-                or model_config.enable_prompt_embeds
-                or not model_config.enforce_eager
-                or model_config.quantization is not None
-                or parallel_config.tensor_parallel_size != 1
-                or parallel_config.decode_context_parallel_size != 1
-                or vllm_config.speculative_config is not None
-                or vllm_config.kv_transfer_config is not None
-                or vllm_config.attention_config.backend
-                not in (None, AttentionBackendEnum.FLASH_ATTN)
-            ):
-                raise NotImplementedError(
-                    "Qwen3.5 hybrid PCP requires text-only NVIDIA eager execution "
-                    "with FlashAttention, unquantized weights, TP=DCP=1, "
-                    "and no speculative decoding, prompt embeds, or KV transfer."
-                )
-            return
-
+            raise NotImplementedError("MRV2 PCP currently supports MLA models only.")
         if model_config.is_encoder_decoder:
             raise NotImplementedError(
                 "MRV2 PCP does not support encoder-decoder models yet."
@@ -243,6 +201,8 @@ class PCPManager:
                 "MRV2 PCP supports MM inputs on CUDA for DeepSeek-V4.1, "
                 "Kimi-VL, and Kimi-K2.5/K2.6."
             )
+        if vllm_config.lora_config is not None:
+            raise NotImplementedError("MRV2 PCP does not support LoRA yet.")
         speculative_config = vllm_config.speculative_config
         if speculative_config is not None and (
             reason := speculative_config.speculator_config.pcp_unsupported_reason(
@@ -827,28 +787,6 @@ class PCPManager:
             out_ptrs=self._local_block_table_ptrs,
         )
         slot_mappings = self.prepare_slot_mappings()
-        if self.use_global_recurrent_batch:
-            batch = self._global_batch
-            assert batch is not None and input_batch.pcp is not None
-            assert (
-                self._hidden_restore_idx is not None
-                and self._local_gather_idx is not None
-            )
-            assert self._global_batch_slot_mappings is not None
-            input_batch.pcp = replace(
-                input_batch.pcp,
-                recurrent_batch=PCPRecurrentBatch(
-                    batch=batch,
-                    restore_indices=self._hidden_restore_idx,
-                    local_indices=self._local_gather_idx,
-                    block_tables=self._block_tables.gather_block_tables(
-                        batch.idx_mapping, batch.num_reqs_after_padding
-                    ),
-                    slot_mappings=self._global_batch_slot_mappings[
-                        :, : batch.num_tokens
-                    ],
-                ),
-            )
         return block_tables, slot_mappings
 
     def prepare_slot_mappings(self) -> torch.Tensor:
@@ -990,6 +928,21 @@ def maybe_build_pcp_manager(
     if pcp_size <= 1:
         return None
 
+    if (
+        cls is PCPManager
+        and current_platform.is_cuda()
+        and vllm_config.model_config.architecture
+        in (
+            "Qwen3_5ForCausalLM",
+            "Qwen3_5ForConditionalGeneration",
+            "Qwen3_5MoeForCausalLM",
+            "Qwen3_5MoeForConditionalGeneration",
+        )
+    ):
+        from vllm.models.qwen3_5.nvidia.pcp import Qwen35PCPManager
+
+        cls = Qwen35PCPManager
+
     cls.validate_config(vllm_config, supports_mm_inputs)
 
     pcp_rank = get_pcp_group().rank_in_group
@@ -1009,5 +962,4 @@ def maybe_build_pcp_manager(
         cp_interleave=parallel_config.cp_kv_cache_interleave_size,
         # Without EP all2all kernels, MoERunner all-gathers PCP tokens to route.
         moe_gathers_tokens=not parallel_config.enable_expert_parallel,
-        use_global_recurrent_batch=uses_qwen35_hybrid_pcp(vllm_config),
     )

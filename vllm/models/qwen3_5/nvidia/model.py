@@ -130,18 +130,17 @@ from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.tokenizers.registry import cached_tokenizer_from_config
 from vllm.utils.flashinfer import has_flashinfer
-from vllm.v1.worker.gpu.pcp_manager import uses_qwen35_hybrid_pcp
 
 from ..common.fused_gdn_gated_norm import fused_gdn_gated_rms_norm
 from .ops.fused_allreduce_norm_quant import fused_allreduce_gemma_rms_norm_quant
-
-if TYPE_CHECKING:
-    from vllm.v1.worker.gpu.model_states.interface import ModelState
 from .ops.fused_norm_quant import (
     FP8_DTYPE,
     gemma_add_rms_norm,
     gemma_add_rms_norm_quant,
 )
+
+if TYPE_CHECKING:
+    from vllm.v1.worker.gpu.model_states.interface import ModelState
 
 
 def _norm_quant_key(linear: nn.Module) -> QuantKey | None:
@@ -329,8 +328,7 @@ class Qwen3_5DecoderLayer(Qwen3NextDecoderLayer):
 
         gdn_cls = QwenGatedDeltaNetAttention
         attn_backend = None
-        use_hybrid_pcp = uses_qwen35_hybrid_pcp(vllm_config)
-        if use_hybrid_pcp:
+        if parallel_config.prefill_context_parallel_size > 1:
             from .pcp import (
                 Qwen35PCPFlashAttentionBackend,
                 Qwen35PCPGatedDeltaNetAttention,
@@ -680,7 +678,7 @@ class Qwen3_5ForCausalLMBase(
     SupportsReplaySSM,
 ):
     def get_model_state_cls(self) -> type["ModelState"]:
-        if uses_qwen35_hybrid_pcp(self.vllm_config):
+        if self.vllm_config.parallel_config.prefill_context_parallel_size > 1:
             from .pcp import Qwen35PCPModelState
 
             return Qwen35PCPModelState
@@ -786,7 +784,7 @@ class Qwen3_5ForCausalLMBase(
         num_key_heads = hf_config.linear_num_key_heads
         num_value_heads = hf_config.linear_num_value_heads
         tp_size = parallel_config.tensor_parallel_size
-        if uses_qwen35_hybrid_pcp(vllm_config):
+        if parallel_config.prefill_context_parallel_size > 1:
             tp_size = parallel_config.prefill_context_parallel_size
             if num_key_heads % tp_size or num_value_heads % tp_size:
                 raise ValueError(
