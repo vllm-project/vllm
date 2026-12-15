@@ -6455,20 +6455,9 @@ def test_sparse_mla_common_impl_resolves_buffer_lazily():
     )
 
 
-@pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm model implementation")
-@pytest.mark.parametrize("kv_cache_dtype", ["auto", "fp8"])
-def test_rocm_fused_v32_dense_prefill_matches_mqa(
-    tmp_path, vllm_runner, kv_cache_dtype
-):
-    """Fused normalization, RoPE and mixed dispatch preserve generation/logprobs.
-
-    Chunking unequal prompts exercises prefill alongside decode. The two long
-    prompts straddle the dense-prefill threshold. No pretrained weights or
-    tokenizer download is needed.
-    """
+def _write_tiny_deepseek_v32(tmp_path) -> str:
+    """A 2-layer DeepSeek-V3.2 config for dummy-weight runs without a download."""
     import json
-
-    from vllm import SamplingParams
 
     config = {
         "architectures": ["DeepseekV32ForCausalLM"],
@@ -6525,6 +6514,23 @@ def test_rocm_fused_v32_dense_prefill_matches_mqa(
         "vocab_size": 4096,
     }
     (tmp_path / "config.json").write_text(json.dumps(config))
+    return str(tmp_path)
+
+
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm model implementation")
+@pytest.mark.parametrize("kv_cache_dtype", ["auto", "fp8"])
+def test_rocm_fused_v32_dense_prefill_matches_mqa(
+    tmp_path, vllm_runner, kv_cache_dtype
+):
+    """Fused normalization, RoPE and mixed dispatch preserve generation/logprobs.
+
+    Chunking unequal prompts exercises prefill alongside decode. The two long
+    prompts straddle the dense-prefill threshold. No pretrained weights or
+    tokenizer download is needed.
+    """
+    from vllm import SamplingParams
+
+    model = _write_tiny_deepseek_v32(tmp_path)
     prompts = [
         {"prompt_token_ids": [2 + (i * 17 + j * 13) % 4000 for i in range(n)]}
         for j, n in enumerate([64, 128, 2048, 2049])
@@ -6533,7 +6539,7 @@ def test_rocm_fused_v32_dense_prefill_matches_mqa(
     results = []
     for force_mqa in [True, False]:
         with vllm_runner(
-            str(tmp_path),
+            model,
             load_format="dummy",
             skip_tokenizer_init=True,
             dtype="bfloat16",
@@ -6568,6 +6574,58 @@ def test_rocm_fused_v32_dense_prefill_matches_mqa(
                 rtol=0.01,
                 atol=0.01,
             )
+
+
+def _layer_kv_cache_dtypes(model) -> dict[int, str]:
+    from vllm.model_executor.models.utils import extract_layer_index
+
+    return {
+        extract_layer_index(name): module.kv_cache_dtype
+        for name, module in model.named_modules()
+        if isinstance(module, mla_attention.MLAAttention)
+    }
+
+
+@pytest.mark.skipif(
+    not current_platform.is_device_capability_family(100), reason="nvfp4 needs SM100"
+)
+@pytest.mark.parametrize("backend", [None, "FLASHMLA_SPARSE"])
+def test_mixed_per_layer_kv_cache_dtypes_generate(
+    tmp_path, vllm_runner, enable_pickle, backend
+):
+    """A model with fp8 and nvfp4 DS-MLA layers serves chunked prefill and decode,
+    with an automatically selected or an explicit backend."""
+    from vllm import SamplingParams
+
+    prompts = [
+        {"prompt_token_ids": [2 + (i * 17 + j * 13) % 4000 for i in range(n)]}
+        for j, n in enumerate([64, 300, 2049])
+    ]
+    with vllm_runner(
+        _write_tiny_deepseek_v32(tmp_path),
+        load_format="dummy",
+        skip_tokenizer_init=True,
+        dtype="bfloat16",
+        kv_cache_dtype="nvfp4_ds_mla",
+        kv_cache_dtype_per_layer={"fp8_ds_mla": "0"},
+        max_model_len=4096,
+        max_num_seqs=4,
+        max_num_batched_tokens=256,
+        enable_chunked_prefill=True,
+        enforce_eager=True,
+        gpu_memory_utilization=0.25,
+        attention_config={"backend": backend},
+    ) as runner:
+        assert runner.llm.apply_model(_layer_kv_cache_dtypes)[0] == {
+            0: "fp8_ds_mla",
+            1: "nvfp4_ds_mla",
+        }
+        outputs = runner.llm.generate(
+            prompts,
+            SamplingParams(temperature=0, max_tokens=16, ignore_eos=True),
+            use_tqdm=False,
+        )
+    assert [len(o.outputs[0].token_ids) for o in outputs] == [16] * len(prompts)
 
 
 def test_resolve_decode_rows_keeps_real_decode_tokens():
