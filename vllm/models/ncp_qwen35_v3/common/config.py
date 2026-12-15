@@ -94,7 +94,22 @@ class NCPQwen35V3Config(PretrainedConfig):
         rope_scaling = kwargs.pop("rope_scaling", None)
         if rope_parameters is None and rope_scaling is not None:
             rope_parameters = rope_scaling
+        if rope_parameters is not None:
+            rope_parameters = dict(rope_parameters)
+        if (
+            original_max_position_embeddings is None
+            and isinstance(rope_parameters, dict)
+            and rope_parameters.get("original_max_position_embeddings")
+            is not None
+        ):
+            original_max_position_embeddings = int(
+                rope_parameters["original_max_position_embeddings"]
+            )
         self.max_position_embeddings = int(max_position_embeddings)
+        if original_max_position_embeddings is not None:
+            self.original_max_position_embeddings = int(
+                original_max_position_embeddings
+            )
         self.rope_parameters = rope_parameters
         super().__init__(**kwargs)
 
@@ -129,8 +144,7 @@ class NCPQwen35V3Config(PretrainedConfig):
         self.rotary_percent = float(rotary_percent)
         self.mla_rotary_percent = float(mla_rotary_percent)
         self.hidden_act = str(hidden_act)
-        self.original_max_position_embeddings = original_max_position_embeddings
-        self.mla_rope_parameters = dict(rope_parameters or {})
+        self.mla_rope_parameters = dict(self.rope_parameters or {})
         self.mla_rope_parameters.setdefault("rope_theta", self.rotary_base)
         self.mla_rope_parameters["partial_rotary_factor"] = float(
             mla_rotary_percent

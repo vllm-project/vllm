@@ -18,11 +18,13 @@ than runtime exceptions:
   ``mix_norm_scale_add``, ``norm_add_norm``, and ``concept_fusion`` accuracy.
 - Concept-clock GDN and ``NCPConceptStore`` prefill checkpoint alignment and
   ``"align"``-mode metadata invariants.
-- ``NCPQwen35V3VLConfig`` validation, Route 1 image/video preprocessing,
-  placeholder expansion, and multimodal weight routing.
+- ``NCPQwen35V3VLConfig`` validation, YaRN RoPE parameter standardization,
+  Route 1 image/video preprocessing, placeholder expansion, and multimodal
+  weight routing.
 """
 
 import json
+import math
 import tempfile
 from pathlib import Path
 from types import SimpleNamespace
@@ -44,6 +46,7 @@ from vllm.model_executor.layers.fusion.mm_input_norm import FusedMMInputNorm
 from vllm.model_executor.layers.mamba.abstract import (
     get_mamba_prefill_checkpoint_alignment,
 )
+from vllm.model_executor.layers.rotary_embedding import get_rope
 from vllm.models.ncp_qwen35_v3.common.clock import (
     closes,
     concept_index,
@@ -89,6 +92,7 @@ from vllm.models.ncp_qwen35_v3.nvidia.ops.route_kernels import (
     self_mix_norm_scale_add,
     source_scales,
 )
+from vllm.transformers_utils.config import patch_rope_parameters
 from vllm.sampling_params import SamplingParams
 from vllm.utils.hashing import sha256
 from vllm.v1.kv_cache_interface import MambaSpec
@@ -1608,3 +1612,53 @@ def test_vl_placeholder_replacement_and_weight_routing():
         "visual.patch_embed.proj.weight",
         "visual.merger.linear_fc1.weight",
     }
+
+
+def test_yarn_rope_parameter_standardization():
+    yarn = {
+        "rope_type": "yarn",
+        "rope_theta": 10_000_000.0,
+        "original_max_position_embeddings": 8192,
+        "factor": 4.0,
+        "beta_fast": 32.0,
+        "beta_slow": 1.0,
+        "truncate": True,
+        "mscale": 1.0,
+        "mscale_all_dim": 0.0,
+        "partial_rotary_factor": 0.25,
+        "attention_factor": 1.0 + 0.1 * math.log(4.0),
+    }
+    vl_cfg = NCPQwen35V3VLConfig(
+        text_config={
+            "shift_tokens": 3,
+            "max_position_embeddings": 32768,
+            "rope_parameters": dict(yarn),
+            "rope_scaling": dict(yarn),
+        },
+        vision_config={"out_hidden_size": 4096, "deepstack_visual_indexes": []},
+    )
+    text_cfg = vl_cfg.get_text_config()
+    patch_rope_parameters(text_cfg)
+
+    assert text_cfg.original_max_position_embeddings == 8192
+    assert text_cfg.rope_parameters["original_max_position_embeddings"] == 8192
+    assert text_cfg.mla_rope_parameters["original_max_position_embeddings"] == 8192
+    assert text_cfg.mla_rope_parameters["partial_rotary_factor"] == 1.0
+    assert math.isclose(
+        text_cfg.mla_rope_parameters["attention_factor"],
+        1.0 + 0.1 * math.log(4.0),
+        rel_tol=1e-12,
+    )
+
+    with set_current_vllm_config(VllmConfig()):
+        rotary = get_rope(
+            head_size=text_cfg.qk_pos_emb_head_dim,
+            max_position=text_cfg.max_position_embeddings,
+            is_neox_style=False,
+            rope_parameters=text_cfg.mla_rope_parameters,
+        )
+    assert math.isclose(rotary.mscale, 1.0 + 0.1 * math.log(4.0), rel_tol=1e-12)
+
+    plain_cfg = NCPQwen35V3Config(shift_tokens=3, max_position_embeddings=8192)
+    assert not hasattr(plain_cfg, "original_max_position_embeddings")
+    patch_rope_parameters(plain_cfg)
