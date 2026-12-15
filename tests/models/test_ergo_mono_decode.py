@@ -403,11 +403,19 @@ def test_the_launch_writes_kv_of_moe_layers_after_a_moe_layer():
 def test_weight_reload_is_refused():
     """The launch keeps weights derived once after loading (the MXFP8 shared
     expert, TP-sharded experts), which a reload would leave stale."""
-    from vllm.models.ergo.amd.model import ErgoForCausalLM
+    from vllm.model_executor.model_loader.reload.inplace import reload_weights
+    from vllm.models.ergo.amd.model import ErgoForCausalLM, ErgoModel
 
-    model = SimpleNamespace(model=SimpleNamespace(mono=object()))
+    backbone = ErgoModel.__new__(ErgoModel)
+    torch.nn.Module.__init__(backbone)
+    backbone.mono = None
+    backbone.validate_weight_reload()  # before the launches are built
+    backbone.mono = object()
     with pytest.raises(NotImplementedError, match="reloading or updating"):
-        ErgoForCausalLM.load_weights(model, iter([]))
+        # refused before the reload resets any layer
+        reload_weights(None, backbone, iter(()), None, True)
+    with pytest.raises(NotImplementedError, match="reloading or updating"):
+        ErgoForCausalLM.load_weights(SimpleNamespace(model=backbone), iter([]))
 
 
 # ---------------------------------------------------------------- weights

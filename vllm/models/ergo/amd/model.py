@@ -18,6 +18,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
 )
+from vllm.model_executor.model_loader.reload.types import WeightReloadValidator
 from vllm.model_executor.models.interfaces import (
     EagleModelMixin,
     MixtureOfExperts,
@@ -120,7 +121,7 @@ class ErgoDecoderLayer(nn.Module):
         )
 
 
-class ErgoModel(nn.Module, EagleModelMixin):
+class ErgoModel(nn.Module, EagleModelMixin, WeightReloadValidator):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__()
         config: ErgoConfig = vllm_config.model_config.hf_config
@@ -150,6 +151,19 @@ class ErgoModel(nn.Module, EagleModelMixin):
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)
+
+    def validate_weight_reload(self) -> None:
+        """Refuses a reload before any weight is written (`reload_weights`
+        resets the layers before it calls `load_weights`)."""
+        if self.mono is not None:
+            # built after the first load (`ErgoMonoModelState`)
+            raise NotImplementedError(
+                "Ergo --monokernel keeps copies of weights it derives once "
+                "after loading (the MXFP8 shared expert, TP-sharded experts); "
+                "reloading or updating weights (e.g. for RL) is not supported. "
+                "--monokernel refuses a weight-transfer config at startup; "
+                "restart the engine (without --monokernel to update weights)."
+            )
 
     def forward(
         self,
@@ -275,15 +289,7 @@ class ErgoForCausalLM(nn.Module, SupportsEagle3, MixtureOfExperts):
             yield name, weight
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
-        if self.model.mono is not None:
-            # built after the first load (`ErgoMonoModelState`)
-            raise NotImplementedError(
-                "Ergo --monokernel keeps copies of weights it derives once "
-                "after loading (the MXFP8 shared expert, TP-sharded experts); "
-                "reloading or updating weights (e.g. for RL) is not supported. "
-                "--monokernel refuses a weight-transfer config at startup; "
-                "restart the engine (without --monokernel to update weights)."
-            )
+        self.model.validate_weight_reload()
         return AutoWeightsLoader(self).load_weights(
             self._transpose_in_out(weights), mapper=self.hf_to_vllm_mapper
         )
