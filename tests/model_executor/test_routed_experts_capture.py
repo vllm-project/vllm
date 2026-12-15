@@ -7,7 +7,13 @@ from unittest.mock import Mock, patch
 import pytest
 import torch
 
-from vllm.config import CUDAGraphMode, DeviceConfig, ModelConfig, VllmConfig
+from vllm.config import (
+    AuxOutputConfig,
+    CUDAGraphMode,
+    DeviceConfig,
+    ModelConfig,
+    VllmConfig,
+)
 from vllm.config.compilation import CompilationMode
 from vllm.distributed.eplb.eplb_state import EplbLayerState
 from vllm.forward_context import (
@@ -291,6 +297,30 @@ def test_shared_restorer_uses_current_context_for_each_layer(tmp_path, monkeypat
 
     assert model[0].restore_calls == 4
     assert model[1].restore_calls == 0
+
+
+def test_compact_layers_give_each_bound_layer_a_row(tmp_path, monkeypatch):
+    """Compact rows follow the bound layer ids in order; unbound layers get none."""
+    capturer = _cpu_capturer(tmp_path, monkeypatch)
+    model = torch.nn.ModuleList([_CaptureSource(3), _CaptureSource(1)])
+    capturer.set_capture_layers(bind_routed_experts_capturer(model, capturer))
+
+    with override_forward_context(_forward_context()):
+        model[0](torch.tensor([[1, 2]], dtype=torch.int32))
+        model[1](torch.tensor([[3, 4]], dtype=torch.int32))
+
+    assert capturer.shape_per_token == (2, 2)
+    assert capturer.snapshot_routing_data(1).tolist() == [[[3, 4], [1, 2]]]
+
+
+def test_compact_layers_reject_a_repeated_layer_id(tmp_path, monkeypatch):
+    """Two captures of one layer id would overwrite each other's compact row."""
+    capturer = _cpu_capturer(tmp_path, monkeypatch)
+    model = torch.nn.ModuleList([_CaptureSource(1), _CaptureSource(1)])
+    layer_ids = bind_routed_experts_capturer(model, capturer)
+
+    with pytest.raises(ValueError, match="one routed-experts capture per layer"):
+        capturer.set_capture_layers(layer_ids)
 
 
 _SINK_CONFIG = SimpleNamespace(
@@ -787,7 +817,7 @@ def test_aux_output_worker_connector_binds_capture_on_non_output_rank(monkeypatc
     )
 
     config = SimpleNamespace(
-        aux_output_config=SimpleNamespace(enable_return_routed_experts=True),
+        aux_output_config=AuxOutputConfig(enable_return_routed_experts=True),
         kv_transfer_config=None,
         max_concurrent_batches=2,
         scheduler_config=SimpleNamespace(max_num_batched_tokens=32),
@@ -835,7 +865,7 @@ def test_aux_output_worker_connector_default_capacity(monkeypatch):
     monkeypatch.setattr(aux_output_worker, "RoutedExpertsBuffer", buffer_constructor)
 
     config = SimpleNamespace(
-        aux_output_config=SimpleNamespace(max_bytes=None),
+        aux_output_config=AuxOutputConfig(),
         kv_transfer_config=None,
         cache_config=SimpleNamespace(enable_prefix_caching=True),
         scheduler_config=SimpleNamespace(max_num_seqs=8, max_num_batched_tokens=32),
