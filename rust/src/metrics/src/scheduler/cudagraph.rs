@@ -60,7 +60,7 @@ impl CudagraphMetrics {
         let padding_tokens = Family::default();
         registry.register(
             "vllm:cudagraph_padding_tokens",
-            "Number of padding tokens added to fit engine steps to CUDA graph sizes, by runtime mode and batch kind (decode or prefill).",
+            "Number of padding tokens added to engine steps, to fit CUDA graph sizes or align DP ranks, by runtime mode and batch kind.",
             padding_tokens.clone(),
         );
 

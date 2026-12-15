@@ -239,7 +239,7 @@ Any change to capture sizes moves graph memory and startup time, so compare the 
 The server also exports the same steps on `/metrics`, without `--cudagraph-metrics`, labeled by `runtime_mode` and `batch` as in the summary:
 
 * `vllm:cudagraph_step_tokens` (histogram): unpadded tokens per step. `_count` counts steps and `_sum` their tokens; the buckets show how many steps exceeded a capture limit.
-* `vllm:cudagraph_padding_tokens_total` (counter): padding tokens added to fit steps to the captured sizes.
+* `vllm:cudagraph_padding_tokens_total` (counter): padding tokens added to fit steps to the captured sizes, or to the largest data-parallel rank's step.
 
 Being cumulative, they map onto benchmark phases after the fact: scrape them before and after each run, or query the time range of each run. For example, the share of eager steps, and the eager steps with more than 2048 tokens:
 

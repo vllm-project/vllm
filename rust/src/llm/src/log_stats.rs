@@ -629,7 +629,6 @@ mod tests {
         let raw_log_stats = SchedulerLogStatsInterval {
             spec_draft_tokens_per_pos: vec![4, 4, 2],
             spec_accepted_tokens_per_pos: vec![4, 2, 1],
-            ..Default::default()
         };
         let prev = CounterSnapshot {
             spec_decode_num_drafts: 10,

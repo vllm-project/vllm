@@ -43,7 +43,7 @@ pub use kv_connector::{
     MooncakeTransferStats, MultiConnectorStats, NixlStats, OffloadingSample, OffloadingStats,
     SimpleCpuOffloadData, SimpleCpuOffloadStats, UmbpOperationCounts, UmbpStats,
 };
-pub use log_stats::{CudagraphLogKey, SchedulerLogStatsAccumulator, SchedulerLogStatsInterval};
+pub use log_stats::{SchedulerLogStatsAccumulator, SchedulerLogStatsInterval};
 pub use perf::{DebugPerfStats, PerfHandles, PerfMetrics, PerfStats};
 pub use prefix_cache::{
     BaseCacheStats, CacheHitSourceLabels, CachedTokensBySource, PrefixCacheHandles,
