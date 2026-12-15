@@ -325,6 +325,7 @@ def test_swa_offload_window_covers_unaligned_hit(
                 )
                 for i, group in enumerate(groups)
             ),
+            host_pool=None,
         ),
         tokens_per_block=(256, 64, 8),
         tokens_per_hash=8,
@@ -6354,7 +6355,7 @@ def test_hisparse_host_block_id_does_not_flush_gpu_store(async_scheduling):
     scheduler = create_scheduler(
         config, kv_cache_config=kv_cache_config, hash_block_size=4
     )
-    get_hisparse_coordinator(scheduler.kv_cache_manager)
+    get_hisparse_coordinator(scheduler.kv_cache_manager, config)
     connector = scheduler.connector
     assert isinstance(connector, OffloadingConnector)
     offloading = connector.scheduler
@@ -9539,6 +9540,52 @@ def test_lookahead_partial_store_uses_checkpoint_hash(lookahead):
         make_offload_key(request.block_hashes[boundary // 4 - 1], g) in offered
         for g in [0, 1]
     )
+
+
+def test_manager_step_request_wakes_an_idle_engine_for_one_step(request_runner):
+    """An idle engine steps once when the manager asks for it from another
+    thread, then idles again."""
+    runner = request_runner(block_size=4, num_gpu_blocks=32, async_scheduling=False)
+    scheduler = runner.scheduler
+    wakeups = []
+    scheduler.connector.set_wakeup_callback(lambda: wakeups.append(1))
+    manager = _as_mock(runner.connector_scheduler.manager)
+    (request_step,) = manager.set_wakeup_callback.call_args.args
+    scheduler.schedule()
+    assert not scheduler.has_requests()
+
+    request_step()
+    request_step()
+    assert wakeups == [1]
+    assert scheduler.has_requests()
+
+    scheduler.schedule()
+    assert not scheduler.has_requests()
+    request_step()
+    assert wakeups == [1, 1]
+
+
+def test_finished_request_waits_for_its_host_publication():
+    """A P/D producer's last host pages are published after it finishes, so
+    the manager hears of the finish only once none is pending."""
+    scheduler = _make_dense_drain_scheduler()
+    _finish_drain_request(scheduler, num_chunks=1)
+    pending = {"req"}
+    scheduler._host_publication_pending = pending.__contains__
+    on_request_finished = _as_mock(scheduler.manager.on_request_finished)
+
+    finish = SchedulerOutput.make_empty()
+    finish.finished_req_ids = {"req"}
+    _drain_step(scheduler, finish)
+    _drain_step(scheduler, SchedulerOutput.make_empty())
+    on_request_finished.assert_not_called()
+    assert "req" in scheduler._req_status
+    assert scheduler.has_pending_push_work()
+
+    pending.clear()
+    _drain_step(scheduler, SchedulerOutput.make_empty())
+    on_request_finished.assert_called_once()
+    assert "req" not in scheduler._req_status
 
 
 def _make_sparse_mamba_offload_engine(

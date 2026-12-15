@@ -26,6 +26,7 @@ def _make_region(
     populate_shard: tuple[int, int] | None = None,
     populate: bool = True,
     mmap_path: str | None = None,
+    keep_path: bool = False,
 ) -> SharedOffloadRegion:
     assert cpu_page_size % PAGE_SIZE == 0
     return SharedOffloadRegion(
@@ -38,6 +39,7 @@ def _make_region(
         populate_shard=populate_shard,
         populate=populate,
         mmap_path=mmap_path,
+        keep_path=keep_path,
     )
 
 

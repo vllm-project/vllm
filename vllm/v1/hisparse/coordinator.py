@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import itertools
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
@@ -32,6 +32,7 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.request import Request
 
 if TYPE_CHECKING:
+    from vllm.config import VllmConfig
     from vllm.v1.core.kv_cache_manager import KVCacheManager
 
 
@@ -71,6 +72,11 @@ class _HiSparseRequestState:
     # synced_pages, except the stale pages changed since it was sent.
     synced_pages: int = 0
     stale_pages: set[int] = field(default_factory=set)
+
+
+# Called with a request, its published host blocks (a prefix of its host block
+# table) and the index of the first one this publication added.
+HostPublishListener = Callable[[Request, Sequence[KVCacheBlock], int], None]
 
 
 @dataclass(slots=True)
@@ -193,6 +199,26 @@ class HiSparseCoordinator:
         # Released GPU block id -> (request, page) pairs still reading it.
         self._gpu_copy_readers: dict[int, tuple[tuple[str, int], ...]] = {}
         self._eviction_watcher = self._on_block_evicted
+        self._publish_listeners: list[HostPublishListener] = []
+        # Freed requests whose host prefix publishes once its copies finish.
+        self._detached_publications: set[str] = set()
+
+    def add_publish_listener(self, listener: HostPublishListener) -> None:
+        """Call `listener` whenever a request's host blocks are published."""
+        self._publish_listeners.append(listener)
+
+    def has_pending_publication(self, request_id: str) -> bool:
+        """Whether the request's host blocks may still be published."""
+        state = self.request_states.get(request_id)
+        return request_id in self._detached_publications or (
+            state is not None and state.pending_publication is not None
+        )
+
+    def _notify_published(
+        self, request: Request, blocks: Sequence[KVCacheBlock], first_new: int
+    ) -> None:
+        for listener in self._publish_listeners:
+            listener(request, blocks, first_new)
 
     @property
     def gpu_pool(self) -> BlockPool:
@@ -645,17 +671,26 @@ class HiSparseCoordinator:
         publication = state.pending_publication
         if publication is None:
             return
-        assert self.host_manager is not None
+        manager = self.host_manager
+        assert manager is not None
         num_tokens = min(
             publication.num_computed_tokens,
-            state.num_host_synced_prefix_pages * self.host_manager.block_size,
+            state.num_host_synced_prefix_pages * manager.block_size,
         )
-        self.host_manager.publish_blocks(
+        first_new = manager.num_cached_block.get(request_id, 0)
+        manager.publish_blocks(
             publication.request,
             num_tokens,
             retention_interval=publication.retention_interval,
             replay_boundaries=publication.replay_boundaries,
         )
+        num_published = manager.num_cached_block.get(request_id, 0)
+        if self._publish_listeners and num_published:
+            self._notify_published(
+                publication.request,
+                manager.req_to_blocks[request_id][:num_published],
+                first_new,
+            )
         self._record_gpu_copies(request_id, num_tokens)
         if state.num_host_synced_prefix_pages >= publication.num_pages:
             state.pending_publication = None
@@ -1078,17 +1113,23 @@ class HiSparseCoordinator:
             state.num_host_synced_prefix_pages += 1
         # The host group uses full-attention retention. Only sealed pages with
         # completed copies can outlive the request, including on cancellation.
+        num_full_blocks = min(state.num_host_synced_prefix_pages, publication.num_pages)
         self.host_manager.block_pool.cache_full_blocks(
             request=publication.request,
             blocks=blocks,
             num_cached_blocks=publication.num_cached_blocks,
-            num_full_blocks=min(
-                state.num_host_synced_prefix_pages, publication.num_pages
-            ),
+            num_full_blocks=num_full_blocks,
             block_size=self.host_manager.block_size,
             kv_cache_group_id=self.host_manager.kv_cache_group_id,
         )
+        if num_full_blocks:
+            self._notify_published(
+                publication.request,
+                blocks[:num_full_blocks],
+                publication.num_cached_blocks,
+            )
         self.host_manager.block_pool.free_blocks(reversed(blocks))
+        self._detached_publications.discard(publication.request.request_id)
         state.pending_publication = None
 
     def free(self, request_id: str) -> None:
@@ -1116,6 +1157,7 @@ class HiSparseCoordinator:
             # Completed pages need leases too: another allocation may evict
             # them before the remaining copies finish and the prefix publishes.
             self.host_manager.block_pool.touch(publication.deferred_free_host_blocks)
+            self._detached_publications.add(request_id)
         else:
             # Preemption can cancel a scheduled forward after its write-backs were
             # planned, so its copies do not prove that the KV was computed.
@@ -1158,33 +1200,34 @@ class HiSparseCoordinator:
 
 
 def get_hisparse_coordinator(
-    kv_cache_manager: "KVCacheManager",
-    *,
-    import_step_tokens: int | None = None,
-    num_reprefillable_tokens: int | None = None,
+    kv_cache_manager: "KVCacheManager", vllm_config: "VllmConfig | None" = None
 ) -> HiSparseCoordinator:
     """Return the coordinator shared by a KV cache manager's HiSparse groups.
 
-    Built on first call and memoised on the HiSparse managers it binds itself
-    to. Must run before the first request is admitted.
+    The first call builds it from `vllm_config`, so every caller binding the
+    manager gets the same coordinator whatever the order. Memoised on the
+    HiSparse managers it binds itself to; must be built before the first
+    request is admitted.
     """
     managers = tuple(kv_cache_manager.coordinator.single_type_managers)
     for manager in managers:
         coordinator = getattr(manager, "coordinator", None)
         if coordinator is not None:
             assert isinstance(coordinator, HiSparseCoordinator)
-            assert import_step_tokens in (None, coordinator.import_step_tokens)
-            assert num_reprefillable_tokens in (
-                None,
-                coordinator.num_reprefillable_tokens,
-            )
             return coordinator
+    if vllm_config is None:
+        raise ValueError("Building the HiSparse coordinator needs the vLLM config.")
+    num_speculative_tokens = vllm_config.num_speculative_tokens
     coordinator = HiSparseCoordinator(
         kv_cache_manager.kv_cache_config,
         managers,
         kv_cache_manager.max_model_len,
-        num_reprefillable_tokens=num_reprefillable_tokens or 0,
-        import_step_tokens=import_step_tokens or 0,
+        num_reprefillable_tokens=vllm_config.num_reprefillable_tokens,
+        import_step_tokens=(
+            1 + num_speculative_tokens + vllm_config.num_lookahead_tokens
+            if num_speculative_tokens
+            else 0
+        ),
     )
     if coordinator.host_manager is None:
         raise ValueError("No HiSparse cache group is configured.")

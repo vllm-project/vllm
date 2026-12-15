@@ -161,6 +161,9 @@ class SharedOffloadRegion:
 
     Regions opened at the same `mmap_path` share its files.  The caller owns
     files at a custom path: pass no barrier to keep them for later openers.
+    `keep_path=True` keeps them past the barrier too, for a process that
+    maps the region after the workers do (the scheduler maps the HiSparse
+    host pool) and then calls `unlink()`.
 
     `populate_shard=(index, count)` pre-faults only this worker's contiguous
     share, for layouts where every worker maps the same bytes. The barrier
@@ -191,6 +194,7 @@ class SharedOffloadRegion:
         populate: bool = True,
         mmap_path: str | None = None,
         registrar: HostRegistrar | None = None,
+        keep_path: bool = False,
     ) -> None:
         assert not private or (barrier is None and populate_shard is None)
         self.page_size = mmap.PAGESIZE
@@ -290,13 +294,13 @@ class SharedOffloadRegion:
                 self._map_segments()
             exclude_from_core_dump(self.mmap_obj)
             if private and self._creator:
-                self._unlink()
+                self.unlink()
                 self._creator = False
             if barrier is not None:
                 barriers_remaining -= 1
                 barrier()
-                if self._creator:
-                    self._unlink()
+                if self._creator and not keep_path:
+                    self.unlink()
                     self._creator = False
                     logger.info("Unlinked mmap file %s", self.mmap_path)
             if populate_shard is not None:
@@ -312,7 +316,7 @@ class SharedOffloadRegion:
                     barrier()
         except Exception:
             if self._creator:
-                self._unlink()
+                self.unlink()
                 self._creator = False
             if hasattr(self, "mmap_obj") and self.mmap_obj is not None:
                 # The prefault traceback may retain an exported buffer.
@@ -382,7 +386,8 @@ class SharedOffloadRegion:
             if address != base + offset:
                 raise OSError(ctypes.get_errno(), f"Failed to map {path}")
 
-    def _unlink(self) -> None:
+    def unlink(self) -> None:
+        """Remove the region's files; existing mappings stay valid."""
         for path, _, _ in self._segments:
             with contextlib.suppress(FileNotFoundError):
                 os.unlink(path)
@@ -582,7 +587,7 @@ class SharedOffloadRegion:
             self.fd = None
         if self._creator and getattr(self, "mmap_path", None):
             try:
-                self._unlink()
+                self.unlink()
                 logger.info("Removed mmap file %s", self.mmap_path)
             except Exception:
                 logger.warning(
