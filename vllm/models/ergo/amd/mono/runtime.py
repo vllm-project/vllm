@@ -3,7 +3,8 @@
 """`--monokernel` for Ergo on ROCm: a decode or verify step of at most
 `MAX_ROWS` rows, captured in a FULL CUDA graph, runs each MoE layer's
 attention with vLLM's modules up to wo's input and the rest of the layer as
-one `ergo_layer` launch. Every other step runs the stock (compiled) model.
+one `ergo_layer` launch, from `ErgoDecoderLayer.forward` (the stock
+`ErgoModel.forward` runs the step). Every other step runs the stock layers.
 
 Built after the weights load (`ErgoMonoModelState`), collectively over the TP
 group: every rank agrees on the verdict before anything collective runs, and
@@ -464,6 +465,11 @@ class ErgoMono:
         }
         for key in self.keys.values():
             build_layer(key)
+        # each MoE layer hands a step the launch serves to it (`__call__`)
+        self.first = min(self.tensors, default=None)
+        self.stash = None
+        for i in self.tensors:
+            model.layers[i].mono = self
         logger.info_once(
             "Ergo monokernel: %d MoE layers, widths %s, packed wo / wqkv %s / %s",
             len(self.tensors),
@@ -480,73 +486,76 @@ class ErgoMono:
             and get_forward_context().cudagraph_runtime_mode == CUDAGraphMode.FULL
         )
 
-    def forward(self, input_ids, positions, inputs_embeds=None):
-        with torch.compiler.set_stance("force_eager"):
-            return self._forward_eager(input_ids, positions, inputs_embeds)
+    def __call__(self, layer, positions, residual, attention_input):
+        """`ErgoDecoderLayer.forward` of MoE layer `layer` on a step the launch
+        serves (`serves`): the new residual and the next layer's normed input,
+        as the stock layer returns them; None on every other step.
 
-    def _forward_eager(self, input_ids, positions, inputs_embeds=None):
+        The launch of layer i also computes layer i + 1's q / k / v when that
+        layer is a launch too, and may write its k / v to the cache
+        (`_kv_target`). Layer i + 1 then runs attention on them instead of
+        its own front (`attention_input` is unused there)."""
+        if not self.serves(positions.shape[0]):
+            return None
+        with torch.compiler.set_stance("force_eager"):
+            return self._layer(layer, positions, residual, attention_input)
+
+    def _layer(self, layer, positions, residual, attention_input):
         from .layer import run_layer
 
-        model = self.model
+        i = layer.layer_id
         s = positions.shape[0]
-        logger.info_once("Ergo monokernel: capturing %d rows", s)
-        self.epoch[:1].add_(1)
-        if inputs_embeds is None:
-            inputs_embeds = model.embed_input_ids(input_ids)
-        residual = inputs_embeds.float()
-        hidden = model.layers[0].attention_norm(residual).to(self.dtype)
-        aux = []
-        n = len(model.layers)
-        qkv = None  # this layer's q, k, v from the previous launch
-        kv_done = False  # ... and its k / v already in its cache
-        for i, layer in enumerate(model.layers):
-            if i in model.aux_hidden_state_layers:
-                aux.append(residual.to(self.dtype))
-            if i not in self.tensors:
-                nxt = model.layers[i + 1].attention_norm if i + 1 < n else model.norm
-                residual, hidden = layer(positions, residual, hidden, nxt)
-                continue
-            if qkv is None:
-                core = layer.attention.core(positions, hidden)
-            elif kv_done:
+        if i == self.first:  # a new step
+            logger.info_once("Ergo monokernel: capturing %d rows", s)
+            self.epoch[:1].add_(1)
+            self.stash = None
+        # this layer's q, k, v from the previous launch, and whether its k / v
+        # are in its cache already
+        stash, self.stash = self.stash, None
+        if stash is None:
+            core = layer.attention.core(positions, attention_input)
+        else:
+            to, qkv, kv_done = stash
+            assert to == i, (to, i)
+            if kv_done:
                 # k / v are in the cache already (`kv_cache_update_bypass`)
                 core = layer.attention.attn(qkv[0], None, None)
             else:
                 core = layer.attention.attn(*qkv)
-            out = torch.empty(
-                s, residual.shape[1], dtype=self.dtype, device=residual.device
+        out = torch.empty(
+            s, residual.shape[1], dtype=self.dtype, device=residual.device
+        )
+        res_out = torch.empty_like(residual)
+        front, rope = self.front.get(i, (None, False))
+        if front is not None:
+            kv_w = self.kvh * layer.attention.head_dim
+            qkv = tuple(
+                torch.empty(s, w, dtype=self.dtype, device=residual.device)
+                for w in (layer.attention.q_size, kv_w, kv_w)
             )
-            res_out = torch.empty_like(residual)
-            front, rope = self.front.get(i, (None, False))
-            if front is not None:
-                kv_w = self.kvh * layer.attention.head_dim
-                qkv = tuple(
-                    torch.empty(s, w, dtype=self.dtype, device=residual.device)
-                    for w in (layer.attention.q_size, kv_w, kv_w)
-                )
-                ft = {**front, "positions": positions, "q_out": qkv[0], "k_out": qkv[1],
-                      "v_out": qkv[2]}  # fmt: skip
-                kvt = _kv_target(
-                    model.layers[i + 1].attention.attn,
-                    self.kvh,
-                    self.keys[s].kv_block_size,
-                )
-                kv = kvt[0]
-                ft |= dict(zip(("kv_cache", "slot_mapping", "k_scale", "v_scale"),
-                               kvt[1:] if kv else (out,) * 4))  # fmt: skip
-            else:
-                qkv, kv = None, 0
-                ft = {n_: out for n_ in FRONT_ABI}  # unread
-            run_layer(
-                self.keys[s],
-                {**self.tensors[i], **(self.tpx_tensors[i] if self.keys[s].tpx else {}),
-                 **ft, "core": core, "residual": residual, "out": out,
-                 "res_out": res_out},
-                scratch=self.scratch[s], peers=self.peer.addresses, rank=self.rank,
-                epoch=self.epoch, layer=i, front=front is not None, rope=rope, kv=kv,
-            )  # fmt: skip
-            residual, hidden, kv_done = res_out, out, kv != 0
-        return (hidden, aux) if aux else hidden
+            ft = {**front, "positions": positions, "q_out": qkv[0], "k_out": qkv[1],
+                  "v_out": qkv[2]}  # fmt: skip
+            kvt = _kv_target(
+                self.model.layers[i + 1].attention.attn,
+                self.kvh,
+                self.keys[s].kv_block_size,
+            )
+            kv = kvt[0]
+            ft |= dict(zip(("kv_cache", "slot_mapping", "k_scale", "v_scale"),
+                           kvt[1:] if kv else (out,) * 4))  # fmt: skip
+            self.stash = (i + 1, qkv, kv != 0)
+        else:
+            kv = 0
+            ft = {n_: out for n_ in FRONT_ABI}  # unread
+        run_layer(
+            self.keys[s],
+            {**self.tensors[i], **(self.tpx_tensors[i] if self.keys[s].tpx else {}),
+             **ft, "core": core, "residual": residual, "out": out,
+             "res_out": res_out},
+            scratch=self.scratch[s], peers=self.peer.addresses, rank=self.rank,
+            epoch=self.epoch, layer=i, front=front is not None, rope=rope, kv=kv,
+        )  # fmt: skip
+        return res_out, out
 
     def close(self) -> None:
         self.peer.close()

@@ -74,6 +74,10 @@ class ErgoDecoderLayer(nn.Module):
             )
         self.post_ffn_norm = RMSNorm(hidden_size, eps, dtype=torch.float32)
         self.post_ffn_residual = ErgoResidual(hidden_size)
+        self.layer_id = layer_id
+        # `--monokernel`: the launch that runs this MoE layer on the steps it
+        # serves, set after loading (`mono.runtime.ErgoMono`)
+        self.mono = None
 
     def forward(
         self,
@@ -84,6 +88,10 @@ class ErgoDecoderLayer(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Takes the normed attention input, returns the new residual and the
         input of `next_norm`'s projection (the next block or the head)."""
+        if self.mono is not None:
+            out = self.mono(self, positions, residual, attention_input)
+            if out is not None:
+                return out
         residual, ffn_input = residual_norm(
             self.attention(positions, attention_input),
             residual,
@@ -238,9 +246,6 @@ class ErgoForCausalLM(nn.Module, SupportsEagle3, MixtureOfExperts):
         intermediate_tensors: IntermediateTensors | None = None,
         inputs_embeds: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
-        mono = self.model.mono
-        if mono is not None and mono.serves(positions.shape[0]):
-            return mono.forward(input_ids, positions, inputs_embeds)
         return self.model(input_ids, positions, inputs_embeds)
 
     def get_model_state_cls(self):

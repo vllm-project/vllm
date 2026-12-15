@@ -114,41 +114,117 @@ def test_launches_are_built_for_the_captured_decode_widths(config, q, widths):
     assert runtime.launch_widths(config, q) == widths
 
 
-class _Backbone:
-    def __init__(self, mono):
-        self.mono = mono
-        self.calls = []
-
-    def __call__(self, *args):
-        self.calls.append(args)
-        return "stock"
+class _Stock(Exception):
+    """The stock layer ran."""
 
 
-class _Mono:
-    def __init__(self, serves: bool):
-        self._serves = serves
-        self.calls = []
-
-    def serves(self, rows):
-        return self._serves
-
-    def forward(self, *args):
-        self.calls.append(args)
-        return "mono"
+def _stock_attention(*args):
+    raise _Stock
 
 
-@pytest.mark.parametrize("mono", [None, _Mono(False), _Mono(True)])
-def test_forward_takes_mono_only_on_the_steps_it_serves(mono):
-    from vllm.models.ergo.amd.model import ErgoForCausalLM
+@pytest.mark.parametrize("served", [False, True])
+def test_decoder_layer_hands_served_steps_to_the_launch(served):
+    """`ErgoDecoderLayer.forward` returns the launch's (residual, next input)
+    on the steps it serves and runs the stock layer on every other step."""
+    from vllm.models.ergo.amd.model import ErgoDecoderLayer
 
-    model = SimpleNamespace(model=_Backbone(mono))
-    ids, pos = torch.zeros(7, dtype=torch.long), torch.arange(7)
-    out = ErgoForCausalLM.forward(model, ids, pos)
-    served = mono is not None and mono._serves
-    assert out == ("mono" if served else "stock")
-    assert len(model.model.calls) == (not served)
+    calls = []
+
+    def mono(layer, *args):
+        calls.append((layer, *args))
+        return ("residual", "hidden") if served else None
+
+    layer = SimpleNamespace(mono=mono, attention=_stock_attention)
+    args = (torch.arange(7), "res", "x")
     if served:
-        assert mono.calls == [(ids, pos, None)]
+        assert ErgoDecoderLayer.forward(layer, *args, None) == ("residual", "hidden")
+    else:
+        with pytest.raises(_Stock):
+            ErgoDecoderLayer.forward(layer, *args, None)
+    assert calls == [(layer, *args)]
+    layer.mono = None  # no `--monokernel`
+    with pytest.raises(_Stock):
+        ErgoDecoderLayer.forward(layer, *args, None)
+
+
+def test_the_launch_skips_steps_it_does_not_serve():
+    mono = SimpleNamespace(serves=lambda rows: False)
+    assert runtime.ErgoMono.__call__(mono, None, torch.arange(7), None, None) is None
+
+
+class _Attn:
+    """An attention layer: records its calls; `bypass`: the launch before
+    writes its k / v (`_kv_target` mode 1)."""
+
+    def __init__(self, bypass):
+        self.bypass = bypass
+        self.calls = []
+
+    def __call__(self, q, k, v):
+        self.calls.append((q, k, v))
+        return q
+
+
+def _moe_layer(i, bypass):
+    q_size, head_dim = 8, 4
+    attn = _Attn(bypass)
+    core = lambda positions, x: ("core", i)  # noqa: E731
+    attention = SimpleNamespace(core=core, attn=attn, q_size=q_size, head_dim=head_dim)
+    return SimpleNamespace(layer_id=i, attention=attention)
+
+
+def test_a_launch_hands_the_next_layers_qkv_over(monkeypatch):
+    """Over a served step, MoE layer i's launch computes layer i + 1's q / k /
+    v: layer i + 1 runs attention on them, with key=None where the launch
+    wrote its k / v; the first MoE layer runs its own front, and moves the
+    epoch on once a step."""
+    layer_mod = pytest.importorskip("vllm.models.ergo.amd.mono.layer")
+    launches = []
+    monkeypatch.setattr(
+        layer_mod,
+        "run_layer",
+        lambda key, t, **kw: launches.append((kw["layer"], kw["front"], kw["kv"], t)),
+    )
+    monkeypatch.setattr(
+        runtime,
+        "_kv_target",
+        lambda attn, kvh, bs: (1, "cache", "slots", "k", "v") if attn.bypass else (0,),
+    )
+    s, hidden = 7, 16
+    # layer 0 dense; 1 .. 3 MoE, the launch writes layer 2's KV, not layer 3's
+    layers = [None, _moe_layer(1, False), _moe_layer(2, True), _moe_layer(3, False)]
+    mono = runtime.ErgoMono.__new__(runtime.ErgoMono)
+    mono.serves = lambda rows: True
+    mono.model = SimpleNamespace(layers=layers)
+    mono.first, mono.stash, mono.kvh, mono.dtype = 1, None, 1, torch.float32
+    mono.epoch = torch.zeros(1, dtype=torch.int32)
+    mono.front = {1: ({}, True), 2: ({}, False)}  # layer 3: the last
+    mono.tensors = mono.tpx_tensors = {1: {}, 2: {}, 3: {}}
+    mono.keys = {s: SimpleNamespace(kv_block_size=64, tpx=False)}
+    mono.scratch, mono.peer, mono.rank = {s: None}, SimpleNamespace(addresses=0), 0
+    positions = torch.arange(s)
+    for step in (1, 2):
+        launches.clear()
+        residual = torch.zeros(s, hidden)
+        for layer in layers[1:]:
+            residual, x = mono(layer, positions, residual, "x")
+        assert int(mono.epoch[0]) == step and mono.stash is None
+        assert [(i, f, kv) for i, f, kv, _ in launches] == [
+            (1, True, 1),
+            (2, True, 0),
+            (3, False, 0),
+        ]
+        cores = [t["core"] for *_, t in launches]
+        assert cores[0] == ("core", 1)
+        # layer 2: k / v in the cache; layer 3: q, k, v from layer 2's launch
+        q2, k2, v2 = layers[2].attention.attn.calls[-1]
+        q3, k3, v3 = layers[3].attention.attn.calls[-1]
+        assert (k2, v2) == (None, None) and cores[1] is q2
+        assert q2 is launches[0][3]["q_out"]
+        assert (q3, k3, v3) == tuple(
+            launches[1][3][n] for n in ("q_out", "k_out", "v_out")
+        )
+        assert cores[2] is q3
 
 
 def test_monokernel_picks_the_mono_model_state():
