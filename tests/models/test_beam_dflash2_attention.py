@@ -85,6 +85,30 @@ def test_default_dflash_backend_is_selected_for_beam_configuration():
     assert backend is BeamDFlash2AttentionBackend
 
 
+def test_dflash_metadata_builder_can_be_constructed():
+    from vllm.config import VllmConfig
+    from vllm.models.beam.amd.dflash2_attention import (
+        BeamDFlash2AttentionBackend,
+    )
+    from vllm.v1.kv_cache_interface import AttentionSpec
+
+    spec = AttentionSpec(
+        block_size=64,
+        num_kv_heads=1,
+        head_size=128,
+        dtype=torch.bfloat16,
+    )
+    config = VllmConfig()
+    builder_cls = BeamDFlash2AttentionBackend.get_builder_cls()
+
+    builder = builder_cls(
+        spec, ["model.layers.0.self_attn"], config, torch.device("cuda")
+    )
+
+    assert builder.kv_cache_spec is spec
+    assert builder.vllm_config is config
+
+
 def _reference(q, kv, query_start_loc, seq_lens, block_table, scale, window, causal):
     num_heads, head_size = q.shape[1], q.shape[2]
     page_size, num_kv_heads = kv.shape[2], kv.shape[1]
