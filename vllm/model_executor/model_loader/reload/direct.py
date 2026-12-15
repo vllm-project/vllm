@@ -15,11 +15,13 @@ the record and is not checked itself), except tensors owned by another model
 and those preserved by level 2 sleep (`--sleep-preserve-parameter-names`).
 `finish` checks it before rerunning PWAL, which would otherwise reprocess the
 kept runtime bytes of a parameter the update left out.
-A parameter flagged `fill_on_reload` must also be delivered whole: `begin`
-zero-fills each such tensor this model owns whole, as its checkpoint-layout
-view (padding the loaders skip or fill, and a load plan skips loader fills);
-a tensor shared with another model (draft and target) is zeroed only by its
-owner's `begin`.
+A parameter declaring `padding_specs` has only its padding slices refilled at
+`begin` (leaving valid checkpoint regions untouched so omitted weights remain
+detectable by weight checkers). Legacy parameters flagged `fill_on_reload`
+must also be delivered whole: `begin` zero-fills each such tensor this model
+owns whole, as its checkpoint-layout view (padding the loaders skip or fill,
+and a load plan skips loader fills); a tensor shared with another model (draft
+and target) is filled only by its owner's `begin`.
 """
 
 import weakref
@@ -36,6 +38,8 @@ from vllm.model_executor.utils import (
     is_weights_pre_processed,
     storage_view,
 )
+
+from .padding import fill_padding_regions, get_padding_specs
 
 logger = init_logger(__name__)
 
@@ -362,16 +366,20 @@ def begin_direct_reload(model: torch.nn.Module) -> None:
     track_loaded_params(model)
     for t, view in views:
         t.data = view  # no zeroing: the full sync rewrites the checkpoint region
+    padded_tensors: list[torch.Tensor] = []
     for _, t in loadable_tensors(model):
         if not _owned(model, t):
             continue
         for k in _LOADER_ATTRS:
             t.__dict__.pop(k, None)
         t.__dict__.update(t._ckpt[2])
-        if getattr(t, "fill_on_reload", False):
-            # Reset padding: loaders skip it or fill it, and a load plan skips
-            # loader fills. Erases the checkpoint region too.
+        if get_padding_specs(t):
+            padded_tensors.append(t)
+        elif getattr(t, "fill_on_reload", False):
+            # Legacy fallback: reset whole tensor for params without PaddingSpec.
             t.data.zero_()
+    if padded_tensors:
+        fill_padding_regions(padded_tensors)
     logger.info(
         "direct reload: %d tensors viewed back to checkpoint layout", len(views)
     )

@@ -381,6 +381,38 @@ class VocabParallelEmbedding(PluggableLayer):
             weight_loader=self.weight_loader,
         )
         self.update_param_tp_status()
+        for param in self.parameters(recurse=False):
+            self._register_vocab_padding_specs(param)
+
+    def _register_vocab_padding_specs(self, param: torch.Tensor) -> None:
+        if (
+            self.shard_indices.num_org_vocab_padding == 0
+            and self.shard_indices.num_added_vocab_padding == 0
+        ):
+            return
+        output_dim = getattr(param, "output_dim", None)
+        if output_dim is None or output_dim >= param.ndim:
+            return
+        expected_dim = self.num_embeddings_per_partition
+        valid_rows = self.num_org_embeddings_per_partition
+        packed_dim = getattr(param, "packed_dim", None)
+        if packed_dim is not None and packed_dim == output_dim:
+            packed_factor = (
+                param.packed_factor
+                if isinstance(param, BasevLLMParameter)
+                else param.pack_factor
+            )
+            expected_dim //= packed_factor
+            valid_rows //= packed_factor
+        if param.shape[output_dim] != expected_dim or valid_rows >= expected_dim:
+            return
+        from vllm.model_executor.model_loader.reload.padding import (
+            PaddingSpec,
+            set_padding_specs,
+        )
+
+        slices = (slice(None),) * output_dim + (slice(valid_rows, None),)
+        set_padding_specs(param, (PaddingSpec(slices=slices, fill_value=0),))
 
     def _finalize_cpu_embedding(self) -> None:
         if current_platform.is_cpu() and isinstance(
@@ -655,6 +687,7 @@ class ParallelLMHead(VocabParallelEmbedding):
         self.bias = Parameter(data, requires_grad=False)
         weight_attrs = dict(output_dim=0, weight_loader=self.weight_loader)
         set_weight_attrs(weight=self.bias, weight_attrs=weight_attrs)
+        self._register_vocab_padding_specs(self.bias)
 
     def tie_weights(self, embed_tokens: VocabParallelEmbedding):
         """Tie the weights with word embeddings."""

@@ -23,9 +23,13 @@ __all__ = [
     "finalize_layerwise_reload",
     "finish_reload",
     "LoadPlan",
+    "PaddingSpec",
     "check_plannable",
+    "fill_padding_regions",
+    "get_padding_specs",
     "load_planned",
     "plan_loads",
+    "set_padding_specs",
     "start_reload",
     "weight_update_active",
 ]
@@ -37,4 +41,10 @@ from .layerwise import (
     record_metadata_for_reloading,
 )
 from .lifecycle import finish_reload, start_reload, weight_update_active
+from .padding import (
+    PaddingSpec,
+    fill_padding_regions,
+    get_padding_specs,
+    set_padding_specs,
+)
 from .plan import LoadPlan, check_plannable, load_planned, plan_loads
