@@ -736,18 +736,22 @@ def _get_mamba_gpu_state_copy_funcs(
     state_copy_funcs = copy_funcs[spec.mamba_type]
     scale_pages = _mamba2_ssm_scale_pages(spec)
     if isinstance(layer, MambaBase) and layer.use_replayssm_trackers:
+        request_slots = layer.request_replay_buffers is not None
+        if request_slots and spec.mamba_type != MambaAttentionBackendEnum.GDN_ATTN:
+            raise ValueError("Only GDN supports request-slot ReplaySSM")
+        extra_states = 0 if request_slots else 4 + scale_pages
         if (
-            len(spec.shapes) != 6 + scale_pages
+            len(spec.shapes) != 2 + extra_states
             or len(spec.dtypes) != len(spec.shapes)
             or state_copy_funcs != (get_conv_copy_spec, get_temporal_copy_spec)
         ):
             raise ValueError(
-                "ReplaySSM trackers require two canonical states, an optional "
-                "SSM scale page, three ring states and the ring trackers"
+                "ReplaySSM trackers require two canonical states and "
+                f"{extra_states} additional page states"
             )
         # The scale page, the rings and their trackers move with the state
         # between block columns.
-        return state_copy_funcs + (get_temporal_copy_spec,) * (4 + scale_pages)
+        return state_copy_funcs + (get_temporal_copy_spec,) * extra_states
     return state_copy_funcs + (get_temporal_copy_spec,) * scale_pages
 
 

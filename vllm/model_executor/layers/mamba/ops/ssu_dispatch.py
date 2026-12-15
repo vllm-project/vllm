@@ -38,6 +38,7 @@ logger = init_logger(__name__)
 def _plan_replayssm_decode_kernel(
     ring_pos,
     state_batch_indices,
+    ring_indices,
     seq_lens,
     write_pos,
     is_flush,
@@ -57,7 +58,10 @@ def _plan_replayssm_decode_kernel(
         mask=mask,
         other=pad_slot_id,
     )
-    valid = mask & (slots != pad_slot_id) & (slots >= 0) & (slots < num_states)
+    valid = mask & (slots != pad_slot_id) & (slots >= 0)
+    if ring_indices is not None:
+        slots = tl.load(ring_indices + rows, mask=mask, other=-1)
+    valid = valid & (slots >= 0) & (slots < num_states)
     # In-page trackers have page-sized strides: index in 64 bits.
     ring_pos_rows = ring_pos + slots.to(tl.int64) * ring_pos_stride
     pos = tl.load(ring_pos_rows, mask=valid, other=0)
@@ -86,6 +90,7 @@ def plan_replayssm_decode(
     seq_lens: torch.Tensor | None = None,
     align_block_size: int = 0,
     pad_slot_id: int = NULL_BLOCK_ID,
+    ring_indices: torch.Tensor | None = None,
 ) -> None:
     """Plan one Triton ReplaySSM standard-decode step on the GPU.
 
@@ -106,6 +111,10 @@ def plan_replayssm_decode(
     n_rows = state_batch_indices.numel()
     if n_rows == 0:
         return
+    if ring_indices is not None:
+        assert ring_indices.shape == (n_rows,) and ring_indices.is_contiguous()
+        assert ring_indices.dtype in (torch.int32, torch.int64)
+        assert ring_indices.device == ring_pos.device
     assert write_pos.numel() >= n_rows and is_flush.numel() >= n_rows
     if align_block_size > 0:
         assert seq_lens is not None and seq_lens.numel() >= n_rows
@@ -113,6 +122,7 @@ def plan_replayssm_decode(
     _plan_replayssm_decode_kernel[(triton.cdiv(n_rows, block),)](
         ring_pos,
         state_batch_indices,
+        ring_indices,
         seq_lens if align_block_size > 0 else state_batch_indices,
         write_pos,
         is_flush,

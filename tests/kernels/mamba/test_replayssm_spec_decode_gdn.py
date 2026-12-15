@@ -235,3 +235,74 @@ def test_gdn_replayssm_spec_decode_matches_recurrence(
     assert out_err < out_tol, f"outputs: {out_err:.2e}"
     assert state_err < state_tol, f"checkpoint and ring rows: {state_err:.2e}"
     assert materialize_err < state_tol, f"materialized states: {materialize_err:.2e}"
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA is required")
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_gdn_request_slots_match_paged_verify(dtype):
+    """Keep accepted history across page migration, row reorder and ring wrap."""
+    set_random_seed(42)
+    device = current_platform.device_type
+    pages = torch.tensor([6, 3, 0], dtype=torch.int32, device=device)
+    requests = torch.tensor([0, 2, -1], device=device)
+    order = [6, 0, 3]
+    state = torch.randn(7, 1, 32, 32, device=device, dtype=dtype)
+    detached = state.clone()
+    rings = [
+        torch.randn(7, 1, 20, 32, device=device, dtype=dtype),
+        torch.randn(7, 1, 20, 32, device=device, dtype=dtype),
+        torch.randn(7, 1, 20, device=device),
+    ]
+    trackers = torch.zeros(7, 2, device=device, dtype=torch.int32)
+    # A reused request slot can contain arbitrary data past the committed rows.
+    for ring, stale in zip(rings, (torch.nan, torch.inf, -torch.inf), strict=True):
+        ring[6].fill_(stale)
+    local = [t[order] for t in rings]
+    bias = torch.zeros(1, device=device)
+    cu = torch.tensor([0, 4, 6, 7], dtype=torch.int32, device=device)
+    for step in range(24):
+        if step == 3:
+            # With pending history, only the checkpoint moves for request 0.
+            for tensor in (state, detached, *rings, trackers):
+                tensor[4].copy_(tensor[6])
+            pages = torch.where(pages == 6, 4, pages)
+            order[0] = 4
+        if step % 2:
+            pages[:2], requests[:2] = pages[:2].flip(0), requests[:2].flip(0)
+        qkv = torch.randn(7, 96, device=device, dtype=torch.bfloat16)
+        gate = torch.randn(7, 1, device=device, dtype=torch.bfloat16)
+        outputs = []
+        for pool, cache, counters, indices in (
+            (state, rings, trackers, None),
+            (detached, local, trackers[order], requests),
+        ):
+            out = qkv.new_empty(7, 1, 32)
+            gdn_replayssm.gdn_replayssm_verify(
+                qkv,
+                gate,
+                gate,
+                bias,
+                bias,
+                pool,
+                *cache,
+                counters[:, 0],
+                counters[:, 1],
+                pages if indices is None else torch.where(indices < 0, 1, pages),
+                cu,
+                out,
+                max_query_len=4,
+                logical_window=16,
+                scale=32**-0.5,
+                ring_indices=indices,
+            )
+            outputs.append(out)
+        assert outputs[0].equal(outputs[1]) and outputs[1].isfinite().all()
+        assert detached.equal(state)
+        for a, b in zip(rings, local, strict=True):
+            assert a[order].view(torch.uint8).equal(b.view(torch.uint8))
+        for page, length in zip(pages[:2].tolist(), (4, 2), strict=True):
+            start, count = trackers[page].tolist()
+            if count + length > WINDOW:
+                trackers[page, 0] = (start + count) % 20
+                count = 0
+            trackers[page, 1] = count + 1 + step % length

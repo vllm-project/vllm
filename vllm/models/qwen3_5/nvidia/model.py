@@ -776,7 +776,7 @@ class Qwen3_5ForCausalLMBase(
             vllm_config.model_config.dtype,
             vllm_config.cache_config.mamba_cache_dtype,
             vllm_config.cache_config.mamba_ssm_cache_dtype,
-            vllm_config.cache_config.use_replayssm,
+            vllm_config.use_paged_gdn_replayssm,
         )
 
     @classmethod
@@ -800,7 +800,9 @@ class Qwen3_5ForCausalLMBase(
             hf_config.linear_value_head_dim,
             hf_config.linear_conv_kernel_dim,
             num_spec,
-            cache_config.replayssm_buffer_len if cache_config.use_replayssm else None,
+            cache_config.replayssm_buffer_len
+            if vllm_config.use_paged_gdn_replayssm
+            else None,
         )
 
     @classmethod
@@ -983,7 +985,7 @@ class Qwen3_5ForConditionalGeneration(
             vllm_config.model_config.dtype,
             vllm_config.cache_config.mamba_cache_dtype,
             vllm_config.cache_config.mamba_ssm_cache_dtype,
-            vllm_config.cache_config.use_replayssm,
+            vllm_config.use_paged_gdn_replayssm,
         )
 
     @classmethod
@@ -1007,7 +1009,9 @@ class Qwen3_5ForConditionalGeneration(
             hf_config.linear_value_head_dim,
             hf_config.linear_conv_kernel_dim,
             num_spec,
-            cache_config.replayssm_buffer_len if cache_config.use_replayssm else None,
+            cache_config.replayssm_buffer_len
+            if vllm_config.use_paged_gdn_replayssm
+            else None,
         )
 
     @classmethod

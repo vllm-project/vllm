@@ -153,8 +153,11 @@ class MambaStateDtypeCalculator:
         )
         if not use_replayssm:
             return base_dtypes
-        ring_dtype = base_dtypes[1]
-        return (*base_dtypes, ring_dtype, ring_dtype, torch.float32, torch.int32)
+        return (*base_dtypes, *cls.gdn_replay_dtypes(base_dtypes[1]))
+
+    @staticmethod
+    def gdn_replay_dtypes(ssm_dtype: torch.dtype) -> tuple[torch.dtype, ...]:
+        return ssm_dtype, ssm_dtype, torch.float32, torch.int32
 
     @classmethod
     def kda_state_dtype(
@@ -316,14 +319,31 @@ class MambaStateShapeCalculator:
         temporal_state_shape = (local_v_heads, head_v_dim, head_k_dim)
         if replayssm_buffer_len is None:
             return conv_state_shape, temporal_state_shape
+        return (
+            conv_state_shape,
+            temporal_state_shape,
+            *cls.gdn_replay_shapes(
+                divide(num_k_heads, tp_world_size),
+                temporal_state_shape,
+                replayssm_buffer_len,
+                num_spec,
+            ),
+        )
+
+    @staticmethod
+    def gdn_replay_shapes(
+        local_k_heads: int,
+        temporal_state_shape: tuple[int, ...],
+        replayssm_buffer_len: int,
+        num_spec: int,
+    ) -> tuple[tuple[int, ...], ...]:
+        local_v_heads, head_v_dim, head_k_dim = temporal_state_shape
         if num_spec > 0:
             # The tracker contract keeps the live and current verify windows.
             replayssm_buffer_len += 1 + num_spec
         return (
-            conv_state_shape,
-            temporal_state_shape,
             (local_v_heads, replayssm_buffer_len, head_v_dim),
-            (divide(num_k_heads, tp_world_size), replayssm_buffer_len, head_k_dim),
+            (local_k_heads, replayssm_buffer_len, head_k_dim),
             (local_v_heads, replayssm_buffer_len),
             (2,),
         )
