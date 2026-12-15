@@ -35,13 +35,13 @@ class ExternalCachedBlockPool:
 
     def __init__(
         self,
-        hash_block_size: int,
+        block_size: int,
         exists: set[tuple[int, bytes]] | None = None,
     ) -> None:
         # ``exists=None`` is used on the recv side where hit_length is already
         # determined and we just want each spec's manager to apply its own mask.
         self._exists = exists
-        self.hash_block_size = hash_block_size
+        self.block_size = block_size
         self.null_block = KVCacheBlock(block_id=0)
         # Dummy ID 1 for present block for duck-typing.
         self._present_block = KVCacheBlock(block_id=1)
@@ -74,27 +74,10 @@ class MooncakeStoreCoordinator:
     def __init__(
         self,
         kv_cache_groups: list[KVCacheGroup],
-        scheduler_block_size: int,
-        hash_block_size: int,
+        block_size: int,
         retention_interval: int | None = None,
-        enable_partial_hash_hits: bool = False,
         num_hash_lookahead_tokens: int = 0,
     ) -> None:
-        # Match core's alignment requirements for prefix-cacheable groups.
-        assert all(
-            g.block_size % hash_block_size == 0
-            for g in kv_cache_groups
-            if g.prefix_cacheable
-        ), "block_size must be divisible by hash_block_size"
-        assert scheduler_block_size % hash_block_size == 0, (
-            f"scheduler_block_size ({scheduler_block_size}) must be a multiple of "
-            f"hash_block_size ({hash_block_size})"
-        )
-        assert all(
-            scheduler_block_size % g.block_size == 0
-            for g in kv_cache_groups
-            if g.prefix_cacheable
-        ), "scheduler_block_size must be a multiple of each group's block_size"
         self.kv_cache_groups = kv_cache_groups
         self.mamba_group_ids = {
             group_id
@@ -102,10 +85,7 @@ class MooncakeStoreCoordinator:
             if is_mamba_group(group)
         }
         self.num_hash_lookahead_tokens = num_hash_lookahead_tokens
-        self.hash_block_size = hash_block_size
-        self.lcm_block_size = scheduler_block_size
-        # Core's decision: whether hits land on the hash unit, below the block.
-        self.enable_partial_hash_hits = enable_partial_hash_hits
+        self.block_size = block_size
         # Mirror vLLM core's KVCacheCoordinator.retention_interval.
         self.retention_interval = retention_interval
         self._verify_and_split_kv_cache_groups()
@@ -115,19 +95,9 @@ class MooncakeStoreCoordinator:
         cls,
         kv_cache_config: KVCacheConfig,
         vllm_config: "VllmConfig",
-        scheduler_block_size: int,
-        hash_block_size: int,
     ) -> "MooncakeStoreCoordinator":
-        """Build the coordinator the connector's scheduler and workers share.
-
-        Block sizes are DCP-resolved, so a block spans the tokens of one block-table
-        entry. Partial hits follow core's hit alignment, which checks every KV
-        cache group and its manager, not only the groups the store transfers;
-        unset (a config the engine core did not resolve) keeps hits on the
-        block.
-        """
+        """Resolve local group spans to logical tokens."""
         dcp_world_size = vllm_config.parallel_config.decode_context_parallel_size
-        alignment = kv_cache_config.cache_hit_alignment_tokens
         return cls(
             [
                 replace(
@@ -135,21 +105,13 @@ class MooncakeStoreCoordinator:
                 )
                 for group in kv_cache_config.prefix_cacheable_groups
             ],
-            scheduler_block_size,
-            hash_block_size,
+            kv_cache_config.block_size,
             num_hash_lookahead_tokens=vllm_config.num_hash_lookahead_tokens,
             retention_interval=kv_cache_config.prefix_cache_retention_interval,
-            enable_partial_hash_hits=(
-                alignment is not None and alignment < scheduler_block_size
-            ),
         )
 
     def align_lookup_length(self, length: int) -> int:
-        alignment = (
-            self.hash_block_size
-            if self.enable_partial_hash_hits
-            else self.lcm_block_size
-        )
+        alignment = self.block_size
         return length // alignment * alignment
 
     def _verify_and_split_kv_cache_groups(self) -> None:
@@ -195,7 +157,7 @@ class MooncakeStoreCoordinator:
         masks, _ = self.find_longest_cache_hit(
             block_hashes,
             token_len,
-            ExternalCachedBlockPool(self.hash_block_size),
+            ExternalCachedBlockPool(self.block_size),
         )
         return masks
 
@@ -251,11 +213,7 @@ class MooncakeStoreCoordinator:
         num_prompt_tokens: int | None,
         exclude_mamba: bool = False,
     ) -> tuple[list[bool] | None, ...]:
-        mask_alignment = (
-            self.hash_block_size
-            if self.enable_partial_hash_hits
-            else self.lcm_block_size
-        )
+        mask_alignment = self.block_size
         assert aligned_token_len % mask_alignment == 0, (
             f"aligned_token_len ({aligned_token_len}) must be a multiple of "
             f"{mask_alignment}"
@@ -278,7 +236,7 @@ class MooncakeStoreCoordinator:
             mask = g.manager_cls.reachable_block_mask(
                 start_block=start_block,
                 end_block=end_block,
-                alignment_tokens=self.lcm_block_size,
+                alignment_tokens=self.block_size,
                 block_size=g.block_size,
                 manager_config=_coverage_config(g.manager_config),
                 retention_interval=retention_interval,
@@ -298,11 +256,7 @@ class MooncakeStoreCoordinator:
         cached_block_pool: ExternalCachedBlockPool,
     ) -> tuple[tuple[list[KVCacheBlock], ...], int]:
         """Converge registered managers' hits as in HybridKVCacheCoordinator."""
-        alignment_tokens = (
-            self.hash_block_size
-            if self.enable_partial_hash_hits
-            else self.lcm_block_size
-        )
+        alignment_tokens = self.block_size
         if len(self.attention_groups) == 1:
             manager_config, block_size, group_ids = self.attention_groups[0]
             manager_cls = manager_config.manager_cls

@@ -158,7 +158,7 @@ def test_async_load_failure(
 
     # Simulate a failure in loading some of request2 blocks.
     (req2_block_ids,) = scheduler.kv_cache_manager.get_block_ids(request2.request_id)
-    invalid_block_ids = {req2_block_ids[i] for i in invalid_block_idxs}
+    invalid_block_ids = {(0, req2_block_ids[i]) for i in invalid_block_idxs}
     model_runner_output = create_model_runner_output(
         reqs=[],
         finished_recving={request1.request_id, request3.request_id},
@@ -242,7 +242,7 @@ def test_sync_load_failure(
 
     # Simulate a failure in loading some of request2 blocks.
     req2_block_ids = scheduler_output.scheduled_new_reqs[1].block_ids[0]
-    invalid_block_ids = {req2_block_ids[i] for i in invalid_block_idxs}
+    invalid_block_ids = {(0, req2_block_ids[i]) for i in invalid_block_idxs}
     model_runner_output = create_model_runner_output(
         [request1, request2, request3],
         invalid_block_ids=invalid_block_ids,
@@ -337,7 +337,7 @@ def test_sync_load_failure_with_shared_blocks(
 
     # Simulate a failure in loading some of the shared blocks.
     req1_block_ids = scheduler_output.scheduled_new_reqs[0].block_ids[0]
-    invalid_block_ids = {req1_block_ids[i] for i in invalid_block_idxs}
+    invalid_block_ids = {(0, req1_block_ids[i]) for i in invalid_block_idxs}
     model_runner_output = create_model_runner_output(
         [request1, request2], invalid_block_ids=invalid_block_ids, use_eos=True
     )
@@ -421,7 +421,7 @@ def test_async_progressive_load_failure(
     # Simulate failures when progressively loading request blocks.
     for invalid_block_idx in invalid_block_idxs:
         (req_block_ids,) = scheduler.kv_cache_manager.get_block_ids(request.request_id)
-        invalid_block_ids = {req_block_ids[invalid_block_idx]}
+        invalid_block_ids = {(0, req_block_ids[invalid_block_idx])}
         model_runner_output = create_model_runner_output(
             reqs=[],
             finished_recving=set(),
@@ -446,21 +446,30 @@ def test_async_progressive_load_failure(
 
 
 @pytest.mark.cpu_test
-def test_block_level_load_failure_fails_closed_with_multiple_groups():
-    """Block-level invalid-block reporting is rejected on multi-group layouts.
-
-    Block IDs are only unique within a group, so the scheduler cannot map
-    them back to requests; connectors must report failed_recving instead.
-    """
-    vllm_config = create_vllm_config()
+@pytest.mark.parametrize("group_id", [0, 1])
+def test_block_load_failure_in_hybrid_cache(group_id):
+    config = create_vllm_config(kv_load_failure_policy="recompute")
     scheduler = create_scheduler(
-        vllm_config,
+        config,
         kv_cache_config=make_kv_cache_config(block_size=16, swa_enabled=True),
     )
-    assert len(scheduler.kv_cache_config.kv_cache_groups) == 2
-
-    with pytest.raises(RuntimeError, match="failed_recving"):
-        scheduler._handle_invalid_blocks({1})
+    request = create_request(num_tokens=48)
+    scheduler.add_request(request)
+    scheduler.connector = create_mock_connector()
+    scheduler.connector.get_loaded_kv_cache_group_ids.return_value = (0, 1)
+    scheduler.connector.get_num_new_matched_tokens.return_value = (32, True)
+    scheduler.connector.take_events.return_value = ()
+    output = scheduler.schedule()
+    assert request.num_computed_tokens == 32
+    ids = scheduler.kv_cache_manager.get_block_ids(request.request_id)
+    failed = (group_id, ids[group_id][1])
+    scheduler.update_from_output(
+        output,
+        create_model_runner_output(
+            [], finished_recving=set(), invalid_block_ids={failed}
+        ),
+    )
+    assert request.num_computed_tokens == 16
 
 
 def test_sync_load_failure_drops_in_flight_steps():
@@ -491,7 +500,8 @@ def test_sync_load_failure_drops_in_flight_steps():
     output = scheduler.schedule()
     assert output.scheduled_new_reqs[0].num_computed_tokens == 48
     scheduler.update_from_output(
-        first, create_model_runner_output([loader], invalid_block_ids={invalid_block})
+        first,
+        create_model_runner_output([loader], invalid_block_ids={(0, invalid_block)}),
     )
     assert len(scheduler.running) == 0
     assert list(scheduler.waiting) == [loader, reader]

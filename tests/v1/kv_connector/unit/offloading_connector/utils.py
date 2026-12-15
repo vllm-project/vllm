@@ -35,7 +35,6 @@ from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_utils import (
     get_request_block_hasher,
     init_none_hash,
-    resolve_kv_cache_block_sizes,
 )
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.scheduler import Scheduler
@@ -403,15 +402,17 @@ class RequestRunner:
         kv_cache_tensors = [
             KVCacheTensor(
                 size=block_stride * num_gpu_blocks,
+                group_id=group_id,
                 layers=list(group.layer_names),
                 layer_stride=uniform_spec(group).page_size_bytes * num_gpu_blocks,
                 block_stride=uniform_spec(group).page_size_bytes,
             )
-            for group in kv_cache_groups
+            for group_id, group in enumerate(kv_cache_groups)
         ]
 
         kv_cache_config = as_single_stage(
             KVCacheConfig(
+                block_size=block_size,
                 num_blocks=num_gpu_blocks,
                 kv_cache_tensors=kv_cache_tensors,
                 kv_cache_groups=kv_cache_groups,
@@ -421,18 +422,13 @@ class RequestRunner:
         vllm_config.cache_config.num_gpu_blocks = num_gpu_blocks
         self.num_kv_groups = len(kv_cache_config.kv_cache_groups)
 
-        scheduler_block_size, hash_block_size = resolve_kv_cache_block_sizes(
-            kv_cache_config, vllm_config
-        )
-
         scheduler_cls = AsyncScheduler if async_scheduling else Scheduler
         self.scheduler = scheduler_cls(
             vllm_config=vllm_config,
             kv_cache_config=kv_cache_config,
             collect_stats=True,
             structured_output_manager=StructuredOutputManager(vllm_config),
-            block_size=scheduler_block_size,
-            hash_block_size=hash_block_size,
+            block_size=block_size,
         )
 
         self.worker_connector = OffloadingConnector(
@@ -498,8 +494,8 @@ class RequestRunner:
         self.flushed_gpu_blocks: set[GPUBlock] = set()
         self.kv_connector_stats: list[Any] = []
 
-        # block_id -> GPUBlock
-        self.gpu_blocks: dict[int, GPUBlock] = {}
+        self.gpu_blocks: dict[tuple[int, int], GPUBlock] = {}
+        self.transfer_blocks: dict[int, list[GPUBlock]] = {}
 
         init_none_hash(sha256)
         # Mirror EngineCore's choice of hash protocol.
@@ -552,15 +548,8 @@ class RequestRunner:
 
     def _parse_transfers(self):
         for src_spec, dst_spec in self.offloading_spec.get_flushed_transfers():
-            if isinstance(src_spec, GPULoadStoreSpec):
-                # store flush
-                for block_id in src_spec.block_ids:
-                    self.flushed_gpu_blocks.add(self.gpu_blocks[block_id.item()])
-            else:
-                # load flush
-                assert isinstance(dst_spec, GPULoadStoreSpec)
-                for block_id in dst_spec.block_ids:
-                    self.flushed_gpu_blocks.add(self.gpu_blocks[block_id.item()])
+            gpu_spec = src_spec if isinstance(src_spec, GPULoadStoreSpec) else dst_spec
+            self.flushed_gpu_blocks.update(self.transfer_blocks[id(gpu_spec)])
 
         blocks_per_chunk = self.blocks_per_chunk
 
@@ -579,9 +568,7 @@ class RequestRunner:
             assert isinstance(gpu_spec, GPULoadStoreSpec)
             assert len(gpu_spec.group_sizes) == self.num_kv_groups
 
-            gpu_blocks: list[GPUBlock] = []
-            for block_id in gpu_spec.block_ids:
-                gpu_blocks.append(self.gpu_blocks[block_id.item()])
+            gpu_blocks = self.transfer_blocks[id(gpu_spec)]
 
             # list of (offload_key, sub_block_offset)
             offload_addresses: list[Any] = []
@@ -631,7 +618,9 @@ class RequestRunner:
         ):
             for blocks in manager.req_to_blocks.values():
                 for block_idx, block in enumerate(blocks):
-                    self.gpu_blocks[block.block_id] = GPUBlock(group_idx, block_idx)
+                    self.gpu_blocks[group_idx, block.block_id] = GPUBlock(
+                        group_idx, block_idx
+                    )
 
     def _run(
         self,
@@ -675,6 +664,23 @@ class RequestRunner:
             assert kv_connector_metadata is not None
             assert isinstance(kv_connector_metadata, OffloadingConnectorMetadata)
 
+            # A slab may have a new owner by the time the worker reports a flush.
+            for job in (
+                *kv_connector_metadata.load_jobs.values(),
+                *kv_connector_metadata.store_jobs.values(),
+            ):
+                spec = (
+                    job.src_spec
+                    if isinstance(job.src_spec, GPULoadStoreSpec)
+                    else job.dst_spec
+                )
+                assert isinstance(spec, GPULoadStoreSpec)
+                ids = iter(spec.block_ids)
+                self.transfer_blocks[id(spec)] = [
+                    self.gpu_blocks[g, next(ids).item()]
+                    for g, n in enumerate(spec.group_sizes)
+                    for _ in range(n)
+                ]
             self.worker_connector.handle_preemptions(kv_connector_metadata)
 
             self.worker_connector.bind_connector_metadata(kv_connector_metadata)

@@ -4,7 +4,6 @@
 
 import asyncio
 import json
-from math import lcm
 from uuid import uuid4
 
 import httpx
@@ -37,25 +36,14 @@ def _user_turns(conversation: int) -> list[str]:
 
 
 async def _scheduler_block_size(client: httpx.AsyncClient) -> int:
-    """Return the coarsest boundary an expected cache hit can land on.
-
-    Mirrors `scheduler_block_size` in `resolve_kv_cache_block_sizes`, which
-    the engine keeps internal: the LCM of the resolved group block sizes. A
-    finer `prefix_match_unit` only adds hits, so this stays conservative.
-    """
+    """Read the resolved token span for this single-rank model."""
     response = await client.get("/metrics")
     response.raise_for_status()
     for family in text_string_to_metric_families(response.text):
         for sample in family.samples:
             if sample.name != "vllm:cache_config_info":
                 continue
-            sizes = [
-                int(value)
-                for name in ("block_size", "mamba_block_size")
-                if (value := sample.labels.get(name, "None")) != "None"
-            ]
-            assert sizes, f"no block size in {sample.labels}"
-            return lcm(*sizes)
+            return int(sample.labels["block_size"])
     raise AssertionError("missing vllm:cache_config_info metric")
 
 

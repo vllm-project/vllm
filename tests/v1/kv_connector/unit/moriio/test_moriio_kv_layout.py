@@ -180,72 +180,6 @@ def _write_task(layer_name: str, transfer_id: str = "xfer") -> Any:
             id="shuffled-interleaved",
         ),
         pytest.param(
-            (2, 16, 2, 2, 3),
-            _full_spec(),
-            16,
-            {
-                "num_blocks": 8,
-                "block_size": 4,
-                "block_stride": 24,
-                "local_kv_stride": 192,
-                "remote_kv_stride": 384,
-                "split_kv_regions": True,
-            },
-            ([48, 144, 432, 528], [192, 240, 960, 1008], [48, 48, 48, 48]),
-            id="separated-kernel-blocks",
-        ),
-        pytest.param(
-            (16, 2, 2, 2, 3),
-            _full_spec(),
-            16,
-            {
-                "num_blocks": 8,
-                "block_size": 4,
-                "block_stride": 48,
-                "local_kv_stride": None,
-                "remote_kv_stride": None,
-                "transfers_per_block": 1,
-            },
-            ([96, 288], [384, 480], [96, 96]),
-            id="interleaved-kernel-blocks",
-        ),
-        pytest.param(
-            (2, 32, 8, 2, 3),
-            _full_spec(block_size=16, num_kv_heads=8),
-            8,
-            {
-                "num_blocks": 4,
-                "block_size": 16,
-                "block_len": 768,
-                "block_stride": 384,
-                "local_kv_stride": 1536,
-                "remote_kv_stride": 3072,
-                "split_kv_regions": True,
-            },
-            (
-                [768, 2304, 3840, 5376],
-                [3072, 3840, 9216, 9984],
-                [768, 768, 768, 768],
-            ),
-            id="separated-kernel-axis-from-spec",
-        ),
-        pytest.param(
-            (32, 2, 8, 2, 3),
-            _full_spec(block_size=16, num_kv_heads=8),
-            8,
-            {
-                "num_blocks": 4,
-                "block_size": 16,
-                "block_len": 1536,
-                "block_stride": 768,
-                "local_kv_stride": None,
-                "remote_kv_stride": None,
-                "transfers_per_block": 1,
-            },
-            ([1536, 4608], [6144, 7680], [1536, 1536]),
-            id="interleaved-kernel-axis-from-spec",
-        ),
-        pytest.param(
             (8, 1, 4, 3),
             _mla_spec(),
             16,
@@ -285,14 +219,13 @@ def test_supported_layouts_compute_expected_geometry_and_offsets(
     )
 
 
-@pytest.mark.parametrize("kernel_block_size", [16, 32, 64])
 @pytest.mark.parametrize("layout", [KVCacheLayout.LBHNC, KVCacheLayout.LBNHC])
 @pytest.mark.parametrize("padding", [0, 128])
 @pytest.mark.parametrize("shuffle_layout", ["0", "1"])
-def test_packed_kernel_blocks_transfer_complete_manager_blocks(
-    kernel_block_size, layout, padding, shuffle_layout, monkeypatch
+def test_packed_blocks_transfer_complete_last_block(
+    layout, padding, shuffle_layout, monkeypatch
 ):
-    """Transfer the last manager block without losing a kernel page or overrunning."""
+    """Transfer the last block without losing a byte or overrunning."""
     from vllm._aiter_ops import rocm_aiter_ops
     from vllm.v1.attention.backends.rocm_aiter_fa import AiterFlashAttentionBackend
 
@@ -311,10 +244,9 @@ def test_packed_kernel_blocks_transfer_complete_manager_blocks(
     finally:
         rocm_aiter_ops.refresh_env_variables()
     spec = replace(spec, page_size_padded=spec.page_size_bytes + padding)
-    ratio = spec.block_size // kernel_block_size
     offset = 64
-    # The final kernel page's trailing padding is outside the allocation.
-    size = offset + 3 * spec.page_size_bytes - padding // ratio
+    # The final page's trailing padding is outside the allocation.
+    size = offset + 3 * spec.page_size_bytes - padding
     placement = KVCacheTensor(
         size=size,
         layers=["layer"],
@@ -325,8 +257,7 @@ def test_packed_kernel_blocks_transfer_complete_manager_blocks(
     src = torch.arange(size, dtype=torch.int32).remainder(251).to(torch.uint8)
     dst = torch.full_like(src, 255)
     source, target = [
-        create_kv_cache_views(raw, spec, 3, layout, placement, kernel_block_size)[0]
-        for raw in (src, dst)
+        create_kv_cache_views(raw, spec, 3, layout, placement)[0] for raw in (src, dst)
     ]
     specs = {"layer": spec}
     geometry = moriio_layout.get_layer_transfer_geometry("layer", source, specs)
@@ -343,10 +274,7 @@ def test_packed_kernel_blocks_transfer_complete_manager_blocks(
         dst[offset + end : offset + end + length].copy_(
             src[offset + start : offset + start + length]
         )
-    assert torch.equal(
-        target[ratio : 2 * ratio].view(torch.uint8),
-        source[2 * ratio : 3 * ratio].view(torch.uint8),
-    )
+    assert torch.equal(target[1].view(torch.uint8), source[2].view(torch.uint8))
     assert torch.all(dst[: offset + spec.page_size_bytes] == 255)
     assert torch.all(dst[offset + 2 * spec.page_size_bytes :] == 255)
     with pytest.raises(ValueError, match="local block id 3"):
@@ -420,45 +348,6 @@ def test_shuffled_planes_transfer_last_block_between_different_pool_sizes(
     assert torch.equal(target[-1].view(torch.uint8), source[-1].view(torch.uint8))
     assert torch.all(target[:-1].view(torch.uint8) == 255)
     assert torch.all(dst[:offset] == 255)
-
-
-@pytest.mark.parametrize(
-    "shape",
-    [
-        (5, 2, 32, 8),
-        (6, 2, 24, 8),
-        (6, 3, 32, 8),
-        (6, 2, 32, 7),
-        (6, 2, 0, 8),
-        (0, 2, 32, 8),
-        (6, 2, 128, 8),
-    ],
-)
-def test_packed_kernel_blocks_reject_incomplete_or_mismatched_pages(shape):
-    cache = torch.empty(shape, dtype=torch.bfloat16)
-    spec = _full_spec(block_size=64, num_kv_heads=2, head_size=4)
-    with pytest.raises(ValueError):
-        moriio_layout.get_layer_transfer_geometry("layer", cache, {"layer": spec})
-
-
-def test_packed_kernel_blocks_reject_overlapping_manager_spans():
-    cache = torch.empty((2, 6, 32, 8), dtype=torch.bfloat16).permute(1, 0, 2, 3)
-    spec = _full_spec(block_size=64, num_kv_heads=2, head_size=4)
-    with pytest.raises(ValueError):
-        moriio_layout.get_layer_transfer_geometry("layer", cache, {"layer": spec})
-
-
-def test_kernel_block_layout_without_spec_dimensions_rejects_ambiguous_axes():
-    cache = torch.empty((2, 32, 8, 2, 3), dtype=torch.bfloat16)
-    worker = _worker(
-        {"layer": cache},
-        {"layer": SimpleNamespace(block_size=16)},
-    )
-
-    with pytest.raises(ValueError, match="Ambiguous MoRIIO kernel-block"):
-        moriio_layout.get_layer_transfer_geometry(
-            "layer", cache, worker.layer_to_spec, remote_num_blocks=8
-        )
 
 
 def test_mixed_layers_compute_distinct_offsets_per_layer():

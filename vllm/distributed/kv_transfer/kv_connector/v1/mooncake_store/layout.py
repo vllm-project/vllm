@@ -113,9 +113,9 @@ class StoreLayout:
 
     store_format = "rank_local"
 
-    def __init__(self, block_size: int, hash_block_size: int) -> None:
+    def __init__(self, block_size: int, prefix_tokens: int) -> None:
         self.block_size = block_size
-        self.hash_block_size = hash_block_size
+        self.prefix_tokens = prefix_tokens
 
     @property
     def local_shard_ids(self) -> tuple[StoreShardId, ...]:
@@ -228,10 +228,10 @@ class RankLocalStoreLayout(StoreLayout):
     def __init__(
         self,
         block_size: int,
-        hash_block_size: int,
+        prefix_tokens: int,
         range_objects: LayerRangeObjects,
     ) -> None:
-        super().__init__(block_size, hash_block_size)
+        super().__init__(block_size, prefix_tokens)
         self.range_objects = range_objects
         self._key_prefixes = [PoolKey.build_prefix(m) for m in range_objects.metadata]
         self._shard_ids = tuple(range(len(self._key_prefixes)))
@@ -310,7 +310,7 @@ class RankLocalStoreLayout(StoreLayout):
         n = len(chunks)
         starts = np.fromiter((c[0] for c in chunks), dtype=np.int64, count=n)
         spans = np.fromiter((c[1] for c in chunks), dtype=np.int64, count=n) - starts
-        assert np.all(spans % self.hash_block_size == 0)
+        assert np.all(spans % self.prefix_tokens == 0)
         assert np.all(spans <= self.block_size)
         bids = np.fromiter(
             (block_ids[i] for i in (starts // self.block_size).tolist()),
@@ -340,14 +340,14 @@ class TPShardedStoreLayout(StoreLayout):
         self,
         metadata: KeyMetadata,
         block_size: int,
-        hash_block_size: int,
+        prefix_tokens: int,
         local_tp_size: int,
         store_tp_size: int,
         tp_rank: int,
         store_chunk_size: int | None = None,
         range_objects: LayerRangeObjects | None = None,
     ) -> None:
-        super().__init__(block_size, hash_block_size)
+        super().__init__(block_size, prefix_tokens)
         self.store_chunk_size = store_chunk_size or block_size
         if block_size % self.store_chunk_size:
             raise ValueError("Store chunk size must divide the local block size")
@@ -519,7 +519,7 @@ class AttentionStoreLayout(TPShardedStoreLayout):
         self,
         metadata: KeyMetadata,
         block_size: int,
-        hash_block_size: int,
+        prefix_tokens: int,
         local_tp_size: int,
         store_tp_size: int,
         tp_rank: int,
@@ -530,7 +530,7 @@ class AttentionStoreLayout(TPShardedStoreLayout):
         super().__init__(
             metadata,
             block_size,
-            hash_block_size,
+            prefix_tokens,
             local_tp_size,
             store_tp_size,
             tp_rank,
@@ -794,7 +794,7 @@ class MambaStoreLayout(TPShardedStoreLayout):
         self,
         metadata: KeyMetadata,
         block_size: int,
-        hash_block_size: int,
+        prefix_tokens: int,
         local_tp_size: int,
         store_tp_size: int,
         tp_rank: int,
@@ -803,7 +803,7 @@ class MambaStoreLayout(TPShardedStoreLayout):
         super().__init__(
             metadata,
             block_size,
-            hash_block_size,
+            prefix_tokens,
             local_tp_size,
             store_tp_size,
             tp_rank,

@@ -8,6 +8,9 @@ never addressed by the logical view.
 """
 
 import importlib
+import math
+from dataclasses import dataclass, replace
+from fractions import Fraction
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock
@@ -18,11 +21,7 @@ import torch
 
 import vllm.v1.hisparse.binding as attn_utils_module
 import vllm.v1.hisparse.runtime as hisparse_runtime_module
-from tests.v1.attention.utils import (
-    BatchSpec,
-    create_common_attn_metadata,
-    dense_kv_cache_views,
-)
+from tests.v1.attention.utils import dense_kv_cache_views
 from tests.v1.core.utils import (
     full_layer,
     mamba_layer,
@@ -32,8 +31,8 @@ from tests.v1.core.utils import (
 from vllm.config import ModelConfig, VllmConfig
 from vllm.config.attention import HiSparseConfig
 from vllm.config.compilation import CompilationConfig, CUDAGraphMode
-from vllm.models.kimi_k3.common.dsa_cache import SelfAddressedMLASpec
 from vllm.utils import host_memory
+from vllm.utils.math_utils import round_up
 from vllm.v1.attention.backend import AttentionBackend, AttentionCGSupport, MultipleOf
 from vllm.v1.core.kv_cache_planning import get_kv_cache_groups
 from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
@@ -70,14 +69,13 @@ from vllm.v1.worker.gpu.attn_utils import (
     get_query_lens_mismatch_unsupported_backend,
 )
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
-from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
 from vllm.v1.worker.utils import (
     AttentionGroup,
     allocate_kv_cache,
+    bind_kv_cache_to_layers,
     copy_kv_cache_blocks_inplace,
+    copy_kv_cache_group_blocks,
     customize_attention_spec,
-    map_kv_caches_to_kernel_blocks,
-    prepare_kernel_block_sizes,
 )
 
 
@@ -89,7 +87,7 @@ from vllm.v1.worker.utils import (
         (True, 64, [MultipleOf(16)], [32], 32, 32),
         (True, 64, [64], [32], None, None),
         (False, 256, [64], [64], 256, 256),
-        (True, 384, [MultipleOf(32)], [128, 256], 128, 256),
+        (True, 384, [MultipleOf(32)], [128, 256], 128, 128),
     ],
 )
 def test_get_kv_cache_layer_configs_resolves_hisparse_block_size(
@@ -133,15 +131,6 @@ def test_get_kv_cache_layer_configs_resolves_hisparse_block_size(
     monkeypatch.setattr(
         attn_utils_module, "get_hisparse_page_layer_configs", lambda *_: {}
     )
-    mamba_fit_inputs: list[dict[str, KVCacheLayerConfig]] = []
-
-    def fit_mamba_blocks(_, layer_configs, __):
-        mamba_fit_inputs.append(layer_configs)
-        return layer_configs
-
-    monkeypatch.setattr(
-        attn_utils_module, "fit_mamba_blocks_to_attention", fit_mamba_blocks
-    )
     config = SimpleNamespace(
         attention_config=SimpleNamespace(hisparse_config=object() if enabled else None)
     )
@@ -153,13 +142,7 @@ def test_get_kv_cache_layer_configs_resolves_hisparse_block_size(
     resolved = attn_utils.get_kv_cache_layer_configs(config)
     assert resolved["main"].spec.block_size == expected
     assert resolved["indexer"].spec.block_size == indexer
-    assert [lcs["indexer"].spec.block_size for lcs in mamba_fit_inputs] == (
-        [indexer] if enabled else []
-    )
-    dense_backend = layers["dense"].get_attn_backend()
-    assert resolved["dense"] == full_layer(
-        customize_attention_spec(dense_backend, specs["dense"], "dense")
-    )
+    assert resolved["dense"].spec == specs["dense"]
     assert all(spec.block_size == block_size for spec in specs.values())
 
 
@@ -350,9 +333,8 @@ def test_attention_checks_preserve_global_and_target_scoped_support():
 
 
 def test_no_attn_metadata_layers_keep_their_layout_without_builders(monkeypatch):
-    """A context-K/V-only drafter's layers keep their kernel blocks, so the cache
-    layout is unchanged, but get no builders: no workspace, no CUDA graph limit
-    and no metadata."""
+    """A context-K/V-only drafter's layers keep their KV cache group but get no
+    builders: no workspace, no CUDA graph limit and no metadata."""
     workspaces: list[str] = []
 
     def backend(name, kernel_block_sizes, cg_support, owns_workspace):
@@ -396,7 +378,7 @@ def test_no_attn_metadata_layers_keep_their_layout_without_builders(monkeypatch)
     )
     monkeypatch.setattr(attn_utils, "get_shared_kv_cache_layers", lambda _: {})
     spec = new_kv_cache_spec(
-        block_size=256, num_kv_heads=1, head_size=64, dtype=torch.bfloat16
+        block_size=64, num_kv_heads=1, head_size=64, dtype=torch.bfloat16
     )
     kv_cache_config = KVCacheConfig(
         num_blocks=4,
@@ -415,27 +397,25 @@ def test_no_attn_metadata_layers_keep_their_layout_without_builders(monkeypatch)
     def init(**kwargs):
         workspaces.clear()
         return attn_utils.init_attn_backend(
-            kv_cache_config, vllm_config, torch.device("cpu"), **kwargs
+            kv_cache_config,
+            vllm_config,
+            torch.device("cpu"),
+            block_table_widths=[16],
+            **kwargs,
         )
 
-    _, cg_support, _ = init()
+    _, cg_support = init()
     assert workspaces == ["Draft"]
     assert cg_support.min_cg_support == AttentionCGSupport.UNIFORM_BATCH
 
-    attn_groups, cg_support, kernel_block_sizes = init(
-        no_attn_metadata_layer_names={"draft"}
-    )
+    attn_groups, cg_support = init(no_attn_metadata_layer_names={"draft"})
     assert workspaces == []
     assert cg_support.min_cg_support == AttentionCGSupport.ALWAYS
     assert (
         attn_utils.get_varlen_cudagraph_unsupported_backend(attn_groups, vllm_config, 4)
         is None
     )
-    # The draft backend still limits the kernel block size.
-    assert kernel_block_sizes == [64]
-    draft_group = attn_groups[0][1]
-    assert draft_group.kernel_block_size == 64
-    assert not draft_group.metadata_builders
+    assert not attn_groups[0][1].metadata_builders
 
     query_start_loc = torch.tensor([0, 4], dtype=torch.int32)
     attn_metadata = attn_utils.build_attn_metadata(
@@ -811,7 +791,6 @@ def test_init_hisparse_rolls_back_host_pool(monkeypatch, failure_phase, shared):
         attn_utils_module.init_hisparse_kv_cache(
             SimpleNamespace(),
             torch.device("cpu"),
-            [],
             vllm_config,
             {},
             SimpleNamespace(),
@@ -823,8 +802,7 @@ def test_init_hisparse_rolls_back_host_pool(monkeypatch, failure_phase, shared):
 
 
 @pytest.mark.parametrize("layout", [KVCacheLayout.LBHNC, KVCacheLayout.LBNHC])
-@pytest.mark.parametrize("ratio", [1, 2, 4])
-def test_split_padded_pages_preserves_manager_block_boundaries(layout, ratio):
+def test_padded_pages_preserve_block_boundaries(layout):
     # TP8 hybrid attention: 512 tokens occupy 512 KiB in a 1280 KiB page.
     spec = AttentionSpec(
         block_size=512,
@@ -835,57 +813,23 @@ def test_split_padded_pages_preserves_manager_block_boundaries(layout, ratio):
     )
     num_blocks, num_layers = 3, 2
     raw = torch.zeros(num_blocks * num_layers * spec.page_size_bytes, dtype=torch.int8)
-    caches = dense_kv_cache_views(
-        raw,
-        spec,
-        num_blocks,
-        num_layers,
-        layout,
-        kernel_block_size=spec.block_size // ratio,
-    )
-    page_bytes = spec.page_size_bytes // ratio
-    content_bytes = spec.real_page_size_bytes // ratio
+    caches = dense_kv_cache_views(raw, spec, num_blocks, num_layers, layout)
     for layer, cache in enumerate(caches):
-        assert cache.shape == (num_blocks * ratio, 1, 512 // ratio, 512)
-        assert cache.stride(0) * cache.element_size() == page_bytes
-        for block in range(num_blocks * ratio):
-            cache[block].fill_(1 + layer * num_blocks * ratio + block)
-    pages = raw.view(-1, page_bytes)
-    assert torch.count_nonzero(pages[:, content_bytes:]) == 0
+        assert cache.shape == (num_blocks, 1, 512, 512)
+        assert cache.stride(0) * cache.element_size() == spec.page_size_bytes
+        for block in range(num_blocks):
+            cache[block].fill_(1 + layer * num_blocks + block)
+    pages = raw.view(-1, spec.page_size_bytes)
+    assert torch.count_nonzero(pages[:, spec.real_page_size_bytes :]) == 0
     for layer, cache in enumerate(caches):
-        for block in range(num_blocks * ratio):
-            assert torch.all(cache[block] == 1 + layer * num_blocks * ratio + block)
-    expected = [cache[:ratio].clone() for cache in caches]
+        for block in range(num_blocks):
+            assert torch.all(cache[block] == 1 + layer * num_blocks + block)
+    expected = [cache[0].clone() for cache in caches]
     copy_kv_cache_blocks_inplace(
         caches, num_blocks, [KVCacheBlockCopy(src_block_id=0, dst_block_id=2)]
     )
     for cache, want in zip(caches, expected):
-        torch.testing.assert_close(cache[2 * ratio : 3 * ratio], want)
-
-
-def test_split_padded_pages_rejects_nonuniform_kernel_pages():
-    spec = AttentionSpec(
-        block_size=48,
-        num_kv_heads=1,
-        head_size=2,
-        dtype=torch.float32,
-        page_size_padded=1024,
-    )
-    with pytest.raises(AssertionError, match="equal kernel pages"):
-        compute_layout_strides(spec, 3, 1, KVCacheLayout.LBHNC, kernel_block_size=16)
-
-
-def test_split_padded_pages_rejects_interleaved_layers():
-    spec = AttentionSpec(
-        block_size=16,
-        num_kv_heads=2,
-        head_size=2,
-        dtype=torch.float32,
-        page_size_padded=768,
-    )
-    raw = torch.zeros(3 * 2 * spec.page_size_bytes, dtype=torch.int8)
-    with pytest.raises(ValueError, match="contiguous pages"):
-        dense_kv_cache_views(raw, spec, 3, 2, KVCacheLayout.BLHNC, kernel_block_size=8)
+        torch.testing.assert_close(cache[2], want)
 
 
 def test_reshape_padded_kv_cache_strides_by_padded_page():
@@ -913,23 +857,7 @@ def test_reshape_padded_kv_cache_strides_by_padded_page():
     assert kv_cache[0].is_contiguous()
 
 
-@pytest.mark.parametrize(
-    (
-        "kernel_block_sizes",
-        "expected_num_blocks",
-        "expected_num_states",
-    ),
-    [
-        (None, 4, 64),
-        ([256], 4, 64),
-        ([64], 16, 16),
-    ],
-)
-def test_allocate_compressed_mla_cache(
-    kernel_block_sizes: list[int] | None,
-    expected_num_blocks: int,
-    expected_num_states: int,
-):
+def test_allocate_compressed_mla_cache():
     spec = MLAAttentionSpec(
         block_size=256,
         num_kv_heads=1,
@@ -951,11 +879,9 @@ def test_allocate_compressed_mla_cache(
         kv_cache_groups=[new_kv_cache_group(["layer.0"], spec)],
     )
 
-    caches = allocate_kv_cache(
-        config, torch.device("cpu"), KVCacheLayout.LBHNC, kernel_block_sizes
-    )
+    caches = allocate_kv_cache(config, torch.device("cpu"), KVCacheLayout.LBHNC)
 
-    assert caches["layer.0"].shape == (expected_num_blocks, 1, expected_num_states, 128)
+    assert caches["layer.0"].shape == (num_pages, 1, 64, 128)
 
 
 _DEVICES = [
@@ -1061,58 +987,6 @@ def test_copy_kv_cache_blocks_separate_head_groups(device: str):
         torch.testing.assert_close(cache[1], expected[layer_idx][1])
 
 
-@pytest.mark.parametrize("device", _DEVICES)
-@pytest.mark.parametrize(
-    "layout,num_layers",
-    [
-        (KVCacheLayout.LBHNC, 2),
-        # Splitting needs a manager block to be one dense page, which a
-        # block-outermost layout only gives when the block holds one layer.
-        (KVCacheLayout.BLHNC, 1),
-    ],
-)
-def test_copy_kv_cache_blocks_with_virtual_block_splitting(
-    layout: KVCacheLayout, num_layers: int, device: str
-):
-    num_blocks = 4
-    physical_per_logical = 2
-    spec = AttentionSpec(
-        block_size=4,
-        num_kv_heads=1,
-        head_size=2,
-        dtype=torch.float32,
-    )
-    raw = torch.zeros(
-        num_blocks * num_layers * spec.page_size_bytes, dtype=torch.int8, device=device
-    )
-    caches = dense_kv_cache_views(
-        raw,
-        spec,
-        num_blocks,
-        num_layers,
-        layout,
-        kernel_block_size=spec.block_size // physical_per_logical,
-    )
-
-    for layer_idx, cache in enumerate(caches):
-        for block_idx in range(cache.shape[0]):
-            cache[block_idx].fill_(100 * layer_idx + block_idx)
-    expected = [[cache[i].clone() for i in range(cache.shape[0])] for cache in caches]
-
-    copy_kv_cache_blocks_inplace(
-        caches,
-        num_blocks,
-        [KVCacheBlockCopy(src_block_id=0, dst_block_id=2)],
-    )
-
-    dst_start = 2 * physical_per_logical
-    for layer_idx, cache in enumerate(caches):
-        for physical_idx in range(physical_per_logical):
-            torch.testing.assert_close(
-                cache[dst_start + physical_idx], expected[layer_idx][physical_idx]
-            )
-
-
 def test_allocate_hisparse_kv_caches_host_pool_and_view_less_specs():
     """Host tensors get their own backing; view-less specs keep the raw one."""
     spec = AttentionSpec(block_size=2, num_kv_heads=1, head_size=4, dtype=torch.float32)
@@ -1135,12 +1009,14 @@ def test_allocate_hisparse_kv_caches_host_pool_and_view_less_specs():
             KVCacheTensor(
                 size=device_size,
                 layers=["indexer"],
+                group_id=1,
                 layer_stride=device_size,
                 block_stride=page,
             ),
             KVCacheTensor(
                 size=device_size,
                 layers=["device"],
+                group_id=2,
                 layer_stride=device_size,
                 block_stride=page,
             ),
@@ -1163,7 +1039,6 @@ def test_allocate_hisparse_kv_caches_host_pool_and_view_less_specs():
         config,
         torch.device("cpu"),
         KVCacheLayout.LBHNC,
-        [2, 2, 2],
         SimpleNamespace(allocate=host_allocator),
     )
     assert len(config.kv_cache_tensors) == 3
@@ -1211,8 +1086,9 @@ def test_bind_hisparse_full_kv_preserves_token_head_and_kv_rows():
                 layer_stride=32,
                 block_stride=32,
                 host_resident=host,
+                group_id=group_id,
             )
-            for name, _, _, host in pages
+            for group_id, (name, _, _, host) in enumerate(pages)
         ],
         kv_cache_groups=[
             new_kv_cache_group([name], page_spec, manager, host_resident=host)
@@ -1226,7 +1102,7 @@ def test_bind_hisparse_full_kv_preserves_token_head_and_kv_rows():
         shared_region=None,
     )
     caches = allocate_hisparse_kv_caches(
-        config, torch.device("cpu"), KVCacheLayout.BLNHC, [2, 2, 2], host_pool
+        config, torch.device("cpu"), KVCacheLayout.BLNHC, host_pool
     )
     # Exercise the real bind methods on CPU without starting GPU streams.
     runtime = object.__new__(HiSparseRuntime)
@@ -1263,298 +1139,230 @@ def test_bind_hisparse_full_kv_preserves_token_head_and_kv_rows():
     torch.testing.assert_close(runtime.host_cache.float(), tagged_rows.view(6, 8))
 
 
-class _TableBuilder:
-    requires_block_table_width = False
-    supports_update_block_table = False
-
-    def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
-        self.kv_cache_spec = kv_cache_spec
-
-    def build(self, common_prefix_len, common_attn_metadata, fast_build=False):
-        return common_attn_metadata.block_table_tensor
-
-
-_VLLM_CONFIG = SimpleNamespace(
-    model_config=SimpleNamespace(max_model_len=8192),
-    scheduler_config=SimpleNamespace(max_num_seqs=4, max_num_batched_tokens=16),
-    parallel_config=SimpleNamespace(decode_context_parallel_size=1),
-)
-
-
-def _packed_group(
-    tokens_per_state, row_bytes, supported_sizes, spec_cls=MLAAttentionSpec
-):
-    spec = spec_cls(
-        block_size=1024,
-        num_kv_heads=1,
-        head_size=128,
-        dtype=torch.uint8,
-        state_content_bytes=row_bytes,
-        tokens_per_state=tokens_per_state,
+def _attention_group(supported_sizes, block_size=1024, strided=False, **spec_fields):
+    spec = AttentionSpec(
+        **dict(block_size=block_size, num_kv_heads=1, head_size=1)
+        | dict(dtype=torch.bfloat16)
+        | spec_fields
     )
     backend = SimpleNamespace(
-        get_builder_cls=lambda: _TableBuilder,
-        get_supported_kernel_block_sizes=lambda _=None: supported_sizes,
+        get_supported_kernel_block_sizes=lambda *_: supported_sizes,
         get_supported_kernel_block_sizes_for_layers=lambda *_: supported_sizes,
+        supports_strided_kernel_blocks=lambda: strided,
         get_name=lambda: "FAKE",
+        bind_kv_cache_geometry=lambda *_: None,
         customize_spec=lambda spec: spec,
     )
     return AttentionGroup(backend, ["layer.0"], spec, 0)
 
 
-def _kv_cache_group(group):
-    return new_kv_cache_group(group.layer_names, group.kv_cache_spec)
+@pytest.mark.parametrize(
+    "cache",
+    [
+        # One head: a block is contiguous token rows.
+        torch.arange(4 * 8 * 2).view(4, 1, 8, 2),
+        # Head-major: a block is a run of token rows per head.
+        torch.arange(4 * 2 * 8 * 2).view(4, 2, 8, 2),
+        # Block-major: a block holds two layers' token rows.
+        torch.arange(4 * 2 * 8 * 2).view(4, 2, 8, 2)[:, :1],
+    ],
+    ids=["one_head", "head_major", "two_layers"],
+)
+@pytest.mark.parametrize("strided", [True, False], ids=["strided", "pages"])
+def test_kernel_blocks_address_blocks_by_table_and_slot(cache, strided):
+    group = _attention_group([2, 4], block_size=8, strided=strided)
+    specs = []
 
+    class Builder:
+        requires_block_table_width = False
 
-def test_packed_compressed_group_gets_kernel_block_table():
-    """A packed indexer cache whose kernel needs 64-state pages gets a table and
-    a bound view in kernel blocks that address the same packed-block rows."""
-    row, stride_rows = 132, 5 * 64
-    group = _packed_group(4, row, [128, 256])
-    group.create_metadata_builders(
-        _VLLM_CONFIG,
-        "cpu",
-        kernel_block_size=1024,
-        kv_cache_group=_kv_cache_group(group),
+        def __init__(self, spec, *_, **__):
+            specs.append(spec)
+
+        def build(self, common_prefix_len, common_attn_metadata):
+            return common_attn_metadata
+
+    group.backend.get_builder_cls = lambda: Builder
+    config = SimpleNamespace(
+        scheduler_config=SimpleNamespace(max_num_seqs=2),
+        model_config=SimpleNamespace(max_model_len=8),
     )
-    assert group.get_metadata_builder().kv_cache_spec.block_size == 256
-
-    backing = torch.arange(3 * stride_rows).repeat_interleave(row)
-    manager = backing.view(3, 1, stride_rows, row)[:, :, :256]
-    pages = map_kv_caches_to_kernel_blocks({"layer.0": manager}, [group])["layer.0"]
-    metadata = create_common_attn_metadata(BatchSpec([2048], [1]), 1024, "cpu")
-    metadata.block_table_tensor = torch.tensor([[0, 2]], dtype=torch.int32)
-    table = group.build_metadata(metadata)
-    assert table.tolist() == [[0, 1, 2, 3, 10, 11, 12, 13]]
-    assert torch.equal(pages[table[0, 4:], 0].flatten(0, 1), manager[2, 0])
-
-
-def test_split_group_maps_manager_block_table():
-    """Groups split in a dense layout keep manager block tables; builders get
-    b * blocks_per_kv_block + j against the view allocated in kernel blocks."""
-    group = _packed_group(4, 132, [128, 256])
-    group.create_metadata_builders(
-        _VLLM_CONFIG,
-        "cpu",
-        kernel_block_size=256,
-        kv_cache_group=_kv_cache_group(group),
-    )
-    kernel_view = torch.zeros(12, 1, 64, 132)
-    bound = map_kv_caches_to_kernel_blocks({"layer.0": kernel_view}, [group])
-    assert bound["layer.0"] is kernel_view
-
-    metadata = create_common_attn_metadata(BatchSpec([2048], [1]), 1024, "cpu")
-    metadata.block_table_tensor = torch.tensor([[0, 2]], dtype=torch.int32)
-    table = group.build_metadata(metadata)
-    assert table.tolist() == [[0, 1, 2, 3, 8, 9, 10, 11]]
-
-
-class _DraftAwareBackend:
-    """Takes 512-token kernel pages, except on the draft layer."""
-
-    @staticmethod
-    def get_supported_kernel_block_sizes_for_layers(kv_cache_spec, layer_names):
-        return [64] if "draft" in layer_names else [64, 512]
-
-    get_builder_cls = staticmethod(lambda: _TableBuilder)
-    get_name = staticmethod(lambda: "DRAFT_AWARE")
-
-
-def test_kernel_block_sizes_follow_each_groups_layers():
-    """A target and a draft attention group share one KV cache group. Kernel
-    block selection asks the backend about each group's own layers."""
-    spec = AttentionSpec(
-        block_size=512, num_kv_heads=1, head_size=128, dtype=torch.bfloat16
-    )
-    target = AttentionGroup(_DraftAwareBackend, ["target"], spec, 0)
-    draft = AttentionGroup(_DraftAwareBackend, ["draft"], spec, 0)
-    kv_cache_config = SimpleNamespace(
-        kv_cache_groups=[
-            SimpleNamespace(
-                kv_cache_specs={"target": spec, "draft": spec},
-                block_size=512,
-                layer_names=[],
-            )
-        ],
-        kv_cache_tensors=[],
-    )
-    assert prepare_kernel_block_sizes(kv_cache_config, [[target]]) == [512]
-    assert prepare_kernel_block_sizes(kv_cache_config, [[target, draft]]) == [64]
-
+    # The encoder can require a wider table than the decoder's model limit.
+    group = replace(group, block_table_width=2)
+    group.create_metadata_builders(config, "cpu")
+    assert group.kernel_block_size == 4
+    assert [spec.block_size for spec in specs] == [4]
+    draft = AttentionGroup(group.backend, ["layer.0"], group.kv_cache_spec, 0)
     draft.create_metadata_builders(
-        _VLLM_CONFIG,
-        "cpu",
-        kernel_block_size=512,
-        kv_cache_group=_kv_cache_group(draft),
+        config, "cpu", kv_cache_group=SimpleNamespace(block_table_width=lambda *_: 3)
     )
-    assert draft.kernel_block_size == 64
+
+    class Layer:
+        def bind_kv_cache(self, view):
+            self.kv_cache = view
+
+    layer = Layer()
+    caches = {"layer.0": cache}
+    bind_kv_cache_to_layers(caches, {"layer.0": layer}, [[group, draft]])
+    kernel_view = layer.kv_cache
+    assert caches["layer.0"] is cache
+    assert kernel_view.data_ptr() == cache.data_ptr()
+
+    @dataclass
+    class Metadata:
+        block_table_tensor: torch.Tensor
+
+    block_table = torch.tensor([[2, 0], [1, 3]], dtype=torch.int32)
+    kernel_table = group.build_metadata(Metadata(block_table)).block_table_tensor
+    captured = draft.build_metadata(Metadata(block_table)).block_table_tensor
+    torch.testing.assert_close(captured, kernel_table)
+    # Graph replay reuses the captured tensor without rebuilding metadata.
+    draft.map_to_kernel_block_table(block_table.flip(0))
+    torch.testing.assert_close(captured, kernel_table.flip(0))
+    # The cache holds its offsets. Strided kernel blocks read a block's bytes in
+    # place; dense pages tile them. Slot `block * rows_per_block + i` is token i
+    # of the block's kernel blocks.
+    for block, kernel_blocks in zip(block_table.flatten(), kernel_table.reshape(-1, 2)):
+        pages = kernel_view[kernel_blocks]
+        if strided:
+            torch.testing.assert_close(
+                pages.transpose(0, 1).flatten(1, 2), cache[block]
+            )
+        else:
+            start = cache[block].min()
+            torch.testing.assert_close(
+                pages.flatten(), torch.arange(start, start + cache[block].numel())
+            )
+        for i in range(8):
+            slot = block * group.rows_per_block + i
+            torch.testing.assert_close(
+                kernel_view[slot // 4, :, slot % 4], pages[i // 4, :, i % 4]
+            )
 
 
 @pytest.mark.parametrize(
-    ("block_size", "page_states"), [(1024, 64), (384, 32), (256, 0)]
+    "cache, strided",
+    [
+        # Two layers with 2- and 3-element rows packed per block: a block of
+        # the second spans no whole number of its rows.
+        (torch.zeros(4 * 40).as_strided((4, 1, 8, 3), (40, 40, 3, 1), 16), True),
+        # Heads outside the blocks leave no room for dense pages.
+        (torch.zeros(2, 4, 8, 2).transpose(0, 1), False),
+    ],
+    ids=["mixed_rows", "heads_outside_blocks"],
 )
-def test_split_blocks_align_to_kernel_blocks(block_size, page_states):
-    """Backends taking only fixed kernel blocks align packed blocks to the kernel
-    block the final block size is split into, and not at all when unsplit."""
-    group = _packed_group(4, 132, [128, 256])
-    spec = customize_attention_spec(group.backend, group.kv_cache_spec, "layer.0")
-    spec = spec.copy_with_new_block_size(block_size)
-    assert spec.get_block_stride_alignment() == max(page_states * 132, 1)
+def test_kernel_blocks_need_addressable_blocks(cache, strided):
+    group = _attention_group([4], block_size=8, strided=strided)
+    group.kernel_block_size = 4
+    with pytest.raises(ValueError, match="cannot address"):
+        group.map_kv_cache_to_kernel_blocks(cache)
 
 
-def test_packed_token_cache_without_slot_mapping_is_split():
-    """A packed token cache that takes no slot mapping is split like a compressed
-    one: its kernel blocks address the manager blocks' rows."""
-    row, stride_rows = 132, 20 * 64
-    group = _packed_group(1, row, [64], spec_cls=SelfAddressedMLASpec)
-    group.create_metadata_builders(
-        _VLLM_CONFIG,
-        "cpu",
-        kernel_block_size=1024,
-        kv_cache_group=_kv_cache_group(group),
-    )
-    # Each row holds its own row index.
-    backing = torch.arange(3 * stride_rows).repeat_interleave(row)
-    manager = backing.view(3, 1, stride_rows, row)[:, :, :1024]
-    pages = map_kv_caches_to_kernel_blocks({"layer.0": manager}, [group])["layer.0"]
-    metadata = create_common_attn_metadata(BatchSpec([2048], [1]), 1024, "cpu")
-    metadata.block_table_tensor = torch.tensor([[0, 2]], dtype=torch.int32)
+def test_packed_blocks_are_strided_by_whole_kernel_blocks():
+    """Packed layers of 4- and 12-byte token rows leave a block that spans no
+    whole number of the wider layer's rows, until the block stride is padded to
+    the kernel block alignment of every spec that is split."""
+    groups = [_attention_group([4], block_size=8, head_size=h) for h in (1, 3)]
+    specs = [
+        customize_attention_spec(group.backend, group.kv_cache_spec, "layer.0")
+        for group in groups
+    ]
+    assert [spec.block_stride_alignment for spec in specs] == [MultipleOf(4)] * 2
+    page_bytes = sum(spec.page_size_bytes for spec in specs)
+    alignment = math.lcm(*(spec.get_block_stride_alignment() for spec in specs))
+    for stride, addressable in (
+        (page_bytes, [True, False]),
+        (round_up(page_bytes, alignment), [True, True]),
+    ):
+        storage = torch.zeros(4 * stride, dtype=torch.uint8)
+        offset = 0
+        for group, spec, ok in zip(groups, specs, addressable):
+            group = replace(group, kernel_block_size=4)
+            row = spec.page_size_bytes // 8
+            cache = storage.as_strided(
+                (4, 1, 8, row), (stride, 8 * row, row, 1), offset
+            )
+            offset += spec.page_size_bytes
+            if not ok:
+                with pytest.raises(ValueError, match="cannot address"):
+                    group.map_kv_cache_to_kernel_blocks(cache)
+                continue
+            view = group.map_kv_cache_to_kernel_blocks(cache)
+            # Kernel block 0 of block 1.
+            assert group.rows_per_block is not None
+            assert view[group.rows_per_block // 4].data_ptr() == cache[1].data_ptr()
 
-    table = group.build_metadata(metadata)
 
-    assert group.get_metadata_builder().kv_cache_spec.block_size == 64
-    second_block = pages[table[0, 16:], 0].flatten(0, 1)
-    assert torch.equal(second_block, manager[2, 0])
+@pytest.mark.parametrize(
+    "tokens_per_state", [2, Fraction(1, 2)], ids=["compressed", "pooled"]
+)
+def test_kernel_blocks_of_state_caches(tokens_per_state):
+    """Kernel blocks of a cache with a state per several tokens, or several per
+    token, hold their tokens' states; block tables and slots stay in tokens."""
+    group = _attention_group([4], block_size=8, tokens_per_state=tokens_per_state)
+    group.kernel_block_size = 4
+    states = 8 // tokens_per_state
+    # The second of two layers packed per block.
+    cache = torch.arange(4 * 2 * states).view(4, 2, states, 1)[:, 1:]
+    view = group.map_kv_cache_to_kernel_blocks(cache)
+    page = view.shape[2]
+    assert group.rows_per_block == 16
+    for block in range(4):
+        kernel_blocks = block * group.rows_per_block // 4 + torch.arange(2)
+        torch.testing.assert_close(
+            view[kernel_blocks].flatten(), cache[block].flatten()
+        )
+        # A pooled layer writes the states of token i at slot * 2 + q.
+        for i in range(8) if tokens_per_state < 1 else ():
+            for q in range(2):
+                row = (block * group.rows_per_block + i) * 2 + q
+                assert view[row // page, 0, row % page] == cache[block, 0, 2 * i + q]
+    # A compressed cache computes its own slots, so only the layers writing
+    # through the KV cache group's slots must agree on its rows per block.
+    native = _attention_group([8], block_size=8)
+    if tokens_per_state > 1:
+        assert attn_utils._rows_per_block([native, group], 8) == 8
+    else:
+        with pytest.raises(ValueError, match="different token rows"):
+            attn_utils._rows_per_block([native, group], 8)
 
 
-def test_packed_token_cache_cannot_be_split():
-    group = _packed_group(1, 1152, [64])
-    group.create_metadata_builders(
-        _VLLM_CONFIG,
-        "cpu",
-        kernel_block_size=1024,
-        kv_cache_group=_kv_cache_group(group),
-    )
-    packed = torch.zeros(3, 1, 2048, 1152, dtype=torch.uint8)[:, :, :1024]
-    with pytest.raises(ValueError, match="cannot be split"):
-        map_kv_caches_to_kernel_blocks({"layer.0": packed}, [group])
+def test_kernel_pages_that_move_heads_refuse_kv_transfer():
+    group = _attention_group([4], block_size=8)
+    group.kernel_block_size = 4
+    cache = torch.zeros(4, 2, 8, 2)
+    group.map_kv_cache_to_kernel_blocks(cache)
+    with pytest.raises(ValueError, match="KV connectors"):
+        group.map_kv_cache_to_kernel_blocks(cache, kv_transfer=True)
 
 
 @pytest.mark.parametrize("device", _DEVICES)
-def test_copy_kv_cache_blocks_overlaid_views_copy_whole_block(device: str):
-    """Hybrid overlays: a Mamba state view and an attention view of one tensor
-    share a base address but span different bytes per block, and several such
-    tensors live in one allocation (so the whole-storage fast path is off).
-    The copy must cover the attention span even though the narrow Mamba view
-    is encountered first; otherwise the pages past the Mamba state size in
-    the destination block keep whatever they held before."""
-    num_blocks = 4
-    num_tensors = 2
-    block_stride = 64  # bytes per scheduler block in every tensor
-    state_bytes = 24  # Mamba state occupies only the leading bytes of a block
-    tensor_bytes = num_blocks * block_stride
-    raw = torch.arange(num_tensors * tensor_bytes, dtype=torch.int32).to(
-        device=device, dtype=torch.uint8
+def test_copy_kv_cache_blocks_preserves_other_group_and_adjacent_slots(device: str):
+    """The same numeric ID addresses different slabs in the two groups."""
+    wide = AttentionSpec(block_size=8, num_kv_heads=2, head_size=1, dtype=torch.float16)
+    narrow = AttentionSpec(
+        block_size=8, num_kv_heads=1, head_size=1, dtype=torch.float16
     )
-    storage = raw.untyped_storage()
-
-    caches: list[torch.Tensor] = []
-    for tensor_idx in range(num_tensors):
-        base = tensor_idx * tensor_bytes
-        mamba = torch.empty(0, dtype=torch.int8, device=device)
-        mamba.set_(storage)
-        mamba = mamba.as_strided(
-            (num_blocks, 1, 1, state_bytes), (block_stride, 1, 1, 1), base
-        )
-        # 2 kernel pages of 8 int16 per scheduler block cover the whole block.
-        attn = torch.empty(0, dtype=torch.int16, device=device)
-        attn.set_(storage)
-        attn = attn.as_strided((num_blocks * 2, 1, 8, 2), (16, 16, 2, 1), base // 2)
-        assert mamba.data_ptr() == attn.data_ptr()
-        caches += [mamba, attn]
-
-    expected = raw.view(num_tensors, num_blocks, block_stride).clone()
-    expected[:, 2] = expected[:, 0]
-
-    copy_kv_cache_blocks_inplace(
-        caches,
-        num_blocks,
-        [KVCacheBlockCopy(src_block_id=0, dst_block_id=2)],
-    )
-
-    torch.testing.assert_close(
-        raw.view(num_tensors, num_blocks, block_stride), expected
-    )
-
-
-def test_pp_stage_without_group_layers_keeps_manager_block_size():
-    """Under PP a stage may hold none of a group's layers; the group then has no
-    specs to dispatch on and keeps its manager block size."""
-    group = new_kv_cache_group([], new_kv_cache_spec(block_size=64))
-    config = KVCacheConfig(num_blocks=1, kv_cache_tensors=[], kv_cache_groups=[group])
-    assert prepare_kernel_block_sizes(config, [[]]) == [64]
-
-
-def test_drafter_uses_the_kernel_block_size_the_cache_was_allocated_with(
-    monkeypatch,
-):
-    """Draft layers sharing a KV cache group with the target read its cache in
-    the kernel blocks the target's backend needs, even when the draft's backend
-    alone accepts the larger manager block size."""
-    layers = {}
-    for name, sizes in [("target", [128]), ("draft", [128, 512])]:
-        backend = SimpleNamespace(
-            full_cls_name=lambda name=name: (__name__, name),
-            get_supported_kernel_block_sizes=lambda _=None, sizes=sizes: sizes,
-            get_supported_kernel_block_sizes_for_layers=lambda *_, sizes=sizes: sizes,
-        )
-        layers[name] = SimpleNamespace(
-            get_attn_backend=lambda backend=backend: backend,
-            kv_sharing_target_layer_name=None,
-        )
-    monkeypatch.setattr(
-        attn_utils,
-        "get_layers_from_vllm_config",
-        lambda _config, _type, names=None: {n: layers[n] for n in names or layers},
-    )
-    monkeypatch.setattr(attn_utils, "get_attn_cg_support", lambda *_: None)
-    built: dict[str, int | None] = {}
-    monkeypatch.setattr(
-        AttentionGroup,
-        "create_metadata_builders",
-        lambda self, kernel_block_size=None, **_: built.update(
-            dict.fromkeys(self.layer_names, kernel_block_size)
-        ),
-    )
-    vllm_config = SimpleNamespace(
-        cache_config=SimpleNamespace(kv_sharing_fast_prefill=False),
-        parallel_config=SimpleNamespace(use_ubatching=False),
-    )
-    spec = new_kv_cache_spec(block_size=512)
-    kv_cache_config = KVCacheConfig(
-        num_blocks=1,
+    config = KVCacheConfig(
+        num_blocks=6,
+        block_size=8,
         kv_cache_tensors=[],
-        kv_cache_groups=[new_kv_cache_group(["target", "draft"], spec)],
+        kv_cache_groups=[
+            new_kv_cache_group(["wide"], wide),
+            new_kv_cache_group(["narrow"], narrow, blocks_per_slab=2),
+        ],
     )
-    target_groups, _, kernel_block_sizes = attn_utils.init_attn_backend(
-        kv_cache_config, vllm_config, "cpu"
+    raw = torch.arange(6 * wide.page_size_bytes, device=device).to(torch.uint8)
+    expected = raw.clone()
+    # Group 1 copies the second slot of slab 1 to the second slot of slab 2.
+    expected[160:192] = raw[96:128]
+    copy_kv_cache_group_blocks(
+        config,
+        {"wide": raw.view(6, -1), "narrow": raw.view(12, -1)},
+        raw.device,
+        [KVCacheBlockCopy(src_block_id=3, dst_block_id=5, kv_cache_group_id=1)],
     )
-    assert kernel_block_sizes == [128]
-    draft_group = next(g for g in target_groups[0] if g.layer_names == ["draft"])
-    assert prepare_kernel_block_sizes(kv_cache_config, [[draft_group]]) == [512]
-
-    built.clear()
-    drafter = SimpleNamespace(
-        attn_vllm_config=vllm_config,
-        device="cpu",
-        draft_attn_layer_names={"draft"},
-        speculative_config=SimpleNamespace(prefill_context_kv_only=False),
-        _configure_decode_metadata_update=lambda: None,
-    )
-    DraftModelSpeculator.set_attn(
-        drafter, None, kv_cache_config, None, None, target_groups, kernel_block_sizes
-    )
-    assert built == {"draft": 128}
+    torch.testing.assert_close(raw, expected)
 
 
 @pytest.mark.parametrize(

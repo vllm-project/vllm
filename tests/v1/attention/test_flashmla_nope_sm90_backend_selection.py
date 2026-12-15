@@ -35,9 +35,7 @@ from vllm.v1.kv_cache_interface import (
     MLAAttentionSpec,
 )
 from vllm.v1.worker.utils import (
-    AttentionGroup,
     allocate_kv_cache,
-    prepare_kernel_block_sizes,
     select_common_block_size,
 )
 
@@ -122,17 +120,9 @@ def test_flashmla_bf16_nope_accepts_packed_manager_blocks():
         ],
         kv_cache_groups=[new_kv_cache_group(layers, spec)],
     )
-    groups = [[AttentionGroup(FlashMLASparseBackend, layers, spec, 0)]]
+    caches = allocate_kv_cache(config, torch.device("cpu"), KVCacheLayout.BLHNC)
 
-    kernel_block_sizes = prepare_kernel_block_sizes(config, groups)
-    caches = allocate_kv_cache(
-        config,
-        torch.device("cpu"),
-        KVCacheLayout.BLHNC,
-        kernel_block_sizes,
-    )
-
-    assert kernel_block_sizes == [1152]
+    assert select_common_block_size(1152, [FlashMLASparseBackend], [spec]) == 1152
     assert caches["layer.0"].shape == (num_blocks, 1, 1152, 512)
 
 

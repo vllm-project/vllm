@@ -62,6 +62,7 @@ from vllm.v1.request import Request
 from vllm.v1.simple_kv_offload.manager import (
     SimpleCPUOffloadScheduler,
     StoreRequestState,
+    TransferMeta,
 )
 
 
@@ -184,15 +185,17 @@ def make_events_scheduler(
         kv_cache_config=as_single_stage(kv_cache_config),
         cpu_capacity_bytes=cpu_capacity_bytes,
         scheduler_block_size=virtual_block_size,
-        hash_block_size=virtual_block_size,
         lazy_offload=lazy,
         disk_capacity_bytes=disk_capacity_bytes,
     )
 
     gpu_block_pool = BlockPool(
+        block_size=virtual_block_size,
+        blocks_per_slab=tuple(
+            g.blocks_per_slab for g in kv_cache_config.kv_cache_groups
+        ),
         num_gpu_blocks=num_gpu_blocks,
         enable_caching=True,
-        hash_block_size=virtual_block_size,
         num_hash_lookahead_tokens=num_lookahead,
     )
     sched.bind_gpu_block_pool(gpu_block_pool)
@@ -343,7 +346,7 @@ def test_eager_store_lora_metadata() -> None:
 def test_disk_mode_medium_storage_on_block_stored() -> None:
     """disk_capacity_bytes>0 sets kv_event_medium=STORAGE on BlockStored."""
     fix = make_events_scheduler(
-        disk_capacity_bytes=_BYTES_PER_BLOCK * 8,
+        disk_capacity_bytes=max(4096, _BYTES_PER_BLOCK) * 8,
         enable_events=True,
     )
     sched = fix.scheduler
@@ -359,7 +362,7 @@ def test_disk_mode_medium_storage_on_block_stored() -> None:
 def test_finished_eager_store_emits_all_storage_events() -> None:
     """Finished stores preserve and announce every registered hash."""
     fix = make_events_scheduler(
-        disk_capacity_bytes=_BYTES_PER_BLOCK * 8,
+        disk_capacity_bytes=max(4096, _BYTES_PER_BLOCK) * 8,
         enable_events=True,
     )
     sched = fix.scheduler
@@ -422,7 +425,7 @@ def test_finished_eager_store_emits_all_storage_events() -> None:
     assert secondary_event.token_ids == []
     assert secondary_event.parent_block_hash is None
 
-    sched.cpu_block_pool.evict_blocks({primary_cpu_block.block_id})
+    sched.cpu_block_pool.evict_blocks({primary_cpu_block.key})
     removed = [
         event for event in sched.take_events() if isinstance(event, BlockRemoved)
     ]
@@ -436,11 +439,11 @@ def test_finished_eager_store_emits_all_storage_events() -> None:
 def test_secondary_hash_block_stored_metadata() -> None:
     """Secondary hashes carry their own token range and block size."""
     fix = make_events_scheduler(
-        disk_capacity_bytes=_BYTES_PER_BLOCK * 8,
+        disk_capacity_bytes=max(4096, _BYTES_PER_BLOCK) * 8,
         enable_events=True,
     )
     sched = fix.scheduler
-    sched.hash_block_size = BLOCK_SIZE // 2
+    sched.block_size = BLOCK_SIZE // 2
     req = Request(
         request_id="req-secondary-hash",
         prompt_token_ids=list(range(BLOCK_SIZE + 1)),
@@ -465,21 +468,17 @@ def test_secondary_hash_block_stored_metadata() -> None:
         num_stored_blocks=[0],
     )
 
-    gpu_block_ids, advanced_per_group, block_meta = sched._select_eager_blocks_to_store(
+    transfer, advanced_per_group = sched._select_eager_blocks_to_store(
         state,
         ([gpu_block.block_id],),
     )
-    assert gpu_block_ids == [gpu_block.block_id]
+    block_meta = transfer.block_meta
+    assert transfer.gpu_block_ids == [gpu_block.block_id]
     assert advanced_per_group == [1]
     assert block_meta is not None
     assert set(block_meta[0]) == {primary_hash, secondary_hash}
 
-    cpu_block = sched.cpu_block_pool.get_new_blocks(1)[0]
-    sched._process_store_completion(
-        gpu_block_ids,
-        [cpu_block.block_id],
-        block_meta,
-    )
+    sched._process_store_completion(transfer)
 
     primary_event_hash = maybe_convert_block_hash(get_block_hash(primary_hash))
     secondary_event_hash = maybe_convert_block_hash(get_block_hash(secondary_hash))
@@ -625,9 +624,9 @@ def test_cp_world_size_scales_block_size() -> None:
 def test_mamba_block_size_not_scaled() -> None:
     """Mamba group: block_size = spec.block_size (no cp scaling).
 
-    With cp_world_size=2, scheduler_block_size=hash_block_size=32. The
+    With cp_world_size=2, scheduler_block_size=block_size=32. The
     coordinator constraints force Mamba spec.block_size=32 (must divide
-    scheduler_block_size and be a multiple of hash_block_size). The event
+    scheduler_block_size and be a multiple of block_size). The event
     block_size for Mamba must be 32 (spec.block_size * 1), NOT 64
     (spec.block_size * cp_world_size) -- that is the bug this guards.
     """
@@ -646,16 +645,15 @@ def test_mamba_block_size_not_scaled() -> None:
     cpu_pool = sched.cpu_block_pool
     gpu_pool = fix.gpu_block_pool
 
-    cpu_blk = cpu_pool.get_new_blocks(1)[0]
-    gpu_blk = gpu_pool.get_new_blocks(1)[0]
+    cpu_blk = cpu_pool.get_new_blocks(1, 1)[0]
+    gpu_blk = gpu_pool.get_new_blocks(1, 1)[0]
 
     raw_hash = make_request(num_blocks=1).block_hashes[0]
     mamba_hash = make_block_hash_with_group_id(raw_hash, group_id=1)
     gpu_blk.block_hash = mamba_hash
 
     sched._process_store_completion(
-        gpu_block_ids=[gpu_blk.block_id],
-        cpu_block_ids=[cpu_blk.block_id],
+        TransferMeta([gpu_blk.block_id], [cpu_blk.block_id], [1])
     )
 
     events = list(sched.take_events())
@@ -693,12 +691,11 @@ def test_multi_group_fa_block_stored_group_idx() -> None:
 
     # Store one block for each group via direct _process_store_completion.
     for gidx in (0, 1):
-        cpu_blk = cpu_pool.get_new_blocks(1)[0]
-        gpu_blk = gpu_pool.get_new_blocks(1)[0]
+        cpu_blk = cpu_pool.get_new_blocks(1, gidx)[0]
+        gpu_blk = gpu_pool.get_new_blocks(1, gidx)[0]
         gpu_blk.block_hash = make_block_hash_with_group_id(raw_hash, group_id=gidx)
         sched._process_store_completion(
-            gpu_block_ids=[gpu_blk.block_id],
-            cpu_block_ids=[cpu_blk.block_id],
+            TransferMeta([gpu_blk.block_id], [cpu_blk.block_id], [gidx])
         )
 
     events = list(sched.take_events())
@@ -719,7 +716,7 @@ def test_disk_mode_block_removed_relabeled_storage() -> None:
     fix = make_events_scheduler(
         num_cpu_blocks=5,
         num_gpu_blocks=16,
-        disk_capacity_bytes=_BYTES_PER_BLOCK * 5,
+        disk_capacity_bytes=max(4096, _BYTES_PER_BLOCK) * 5,
     )
     sched = fix.scheduler
     assert sched.kv_event_medium == MEDIUM_STORAGE

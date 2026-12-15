@@ -826,6 +826,7 @@ def test_extensible_init_defers_the_connector(monkeypatch: pytest.MonkeyPatch):
         raise AssertionError("connector created at init")
 
     monkeypatch.setattr(gpu_worker, "ensure_kv_transfer_initialized", fail)
+    monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 0)
     monkeypatch.setattr(gpu_worker, "granule_size", lambda device: 2 << 20)
     log: list[str] = []
     runner = SimpleNamespace(
@@ -838,8 +839,7 @@ def test_extensible_init_defers_the_connector(monkeypatch: pytest.MonkeyPatch):
         num_blocks=8,
         kv_cache_layout=None,
         needs_kv_cache_zeroing=False,
-        hash_block_size=16,
-        cache_hit_alignment_tokens=16,
+        block_size=16,
     )
     worker = SimpleNamespace(
         cache_config=SimpleNamespace(
@@ -1003,7 +1003,7 @@ def test_extensible_extend_keeps_layers_sharing_host_resident_kv_bound(
             num_committed_blocks=8,
             physical_bytes=0,
             commit=lambda num_blocks, defragment, shrink: None,
-            committed_views=lambda config, layout, sizes: {"device": new_device},
+            committed_views=lambda config, layout: {"device": new_device},
         ),
         kv_cache_config=SimpleNamespace(
             num_blocks=4,
@@ -1011,6 +1011,7 @@ def test_extensible_extend_keeps_layers_sharing_host_resident_kv_bound(
                 SimpleNamespace(host_resident=True, layers=["host"]),
                 SimpleNamespace(host_resident=False, layers=["device"]),
             ],
+            kv_cache_groups=[],
         ),
         cache_config=SimpleNamespace(get_resolved_kv_cache_layout=lambda: None),
         vllm_config=SimpleNamespace(
@@ -1021,8 +1022,7 @@ def test_extensible_extend_keeps_layers_sharing_host_resident_kv_bound(
         compilation_config=SimpleNamespace(
             static_forward_context={name: layer(name) for name in names}
         ),
-        kernel_block_sizes=None,
-        attn_groups=[],
+        kv_cache_attn_groups=[],
         speculator=None,
         device=torch.device("cpu"),
         output_copy_stream=None,

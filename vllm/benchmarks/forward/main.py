@@ -176,10 +176,7 @@ def run_case(
     from vllm.benchmarks.forward.pipeline import PipelineBench
     from vllm.benchmarks.forward.routing import install_routing
 
-    context = runner.vllm_config.compilation_config.static_forward_context
-    kv_caches = {
-        name: getattr(layer, "kv_cache", None) for name, layer in context.items()
-    }
+    kv_caches = runner.kv_caches_by_layer
     attn_groups = [group for groups in runner.attn_groups for group in groups]
     kv_config = runner.kv_cache_config
     dcp_size = runner.parallel_config.decode_context_parallel_size
@@ -204,7 +201,7 @@ def run_case(
         lookahead,
         sampling_params,
     )
-    zero_kv_blocks(kv_caches, attn_groups, batch, kv_config.num_blocks)
+    zero_kv_blocks(kv_caches, attn_groups, batch)
     profile_prefix = None
     if args.profile_dir:
         from vllm.distributed.parallel_state import get_world_group
@@ -226,7 +223,6 @@ def run_case(
             kv_caches,
             attn_groups,
             batch,
-            kv_config.num_blocks,
             dcp_size,
             lookahead,
         ),

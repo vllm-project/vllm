@@ -225,9 +225,10 @@ class TestFlexKVConnectorDelegation:
 
     def test_get_block_ids_with_load_errors(self, connector_and_impl):
         connector, impl = connector_and_impl
+        connector._kv_cache_config.prefix_cacheable_group_ids = (0,)
         impl.get_block_ids_with_load_errors.return_value = {7, 8}
         result = connector.get_block_ids_with_load_errors()
-        assert result == {7, 8}
+        assert result == {(0, 7), (0, 8)}
 
     def test_wait_for_layer_load(self, connector_and_impl):
         connector, impl = connector_and_impl

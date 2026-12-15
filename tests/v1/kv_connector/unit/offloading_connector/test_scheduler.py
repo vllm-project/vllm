@@ -20,7 +20,6 @@ from tests.v1.kv_connector.unit.offloading_connector.test_config import (
 )
 from tests.v1.kv_connector.unit.offloading_connector.utils import (
     GPUBlock,
-    MockLoadStoreSpec,
     MockOffloadingSpec,
     generate_store_output,
     make_kv_cache_group,
@@ -44,7 +43,6 @@ from vllm import SamplingParams
 from vllm.config import (
     KVEventsConfig,
     KVTransferConfig,
-    ParallelConfig,
     SpeculativeConfig,
 )
 from vllm.distributed.kv_events import MEDIUM_CPU, BlockRemoved, BlockStored
@@ -97,7 +95,6 @@ from vllm.v1.core.kv_cache_utils import (
     get_request_block_hasher,
     init_none_hash,
     make_block_hash_with_group_id,
-    maybe_convert_block_hash,
 )
 from vllm.v1.core.sched.output import (
     CachedRequestData,
@@ -175,7 +172,7 @@ def test_admission_builds_only_requested_offload_keys():
         def __iter__(self):
             raise AssertionError("Admission scanned the request hashes")
 
-    scheduler = _make_partial_tail_scheduler()
+    scheduler = _make_hybrid_scheduler()
     request = create_request(num_tokens=128, block_size=4)
     request.prefix_cache_hit_limit = 0
     hashes = request.block_hashes
@@ -206,7 +203,7 @@ def test_admission_builds_only_requested_offload_keys():
 
 
 def test_unregistered_request_finishes_without_prefix_keys():
-    scheduler = _make_partial_tail_scheduler()
+    scheduler = _make_hybrid_scheduler()
     request = create_request(num_tokens=128, block_size=4)
     assert request.block_hashes
     request.num_computed_tokens = request.num_prompt_tokens
@@ -216,8 +213,8 @@ def test_unregistered_request_finishes_without_prefix_keys():
 
 
 def test_prefix_refresh_builds_each_offload_key_once():
-    scheduler = _make_partial_tail_scheduler()
-    request = _make_real_partial_tail_request(scheduler, "refresh", 48)
+    scheduler = _make_hybrid_scheduler()
+    request = _make_real_hybrid_request(scheduler, "refresh", 48)
     state = scheduler._req_status[request.request_id]
     expected = {
         make_offload_key(h, group.group_idx): chunk * group.tokens_per_chunk
@@ -244,10 +241,12 @@ def test_prefix_refresh_builds_each_offload_key_once():
 
 @pytest.mark.parametrize("lookahead", [0, 1])
 def test_streaming_resume_refreshes_recomputed_offload_keys(monkeypatch, lookahead):
-    scheduler = _make_partial_tail_scheduler()
-    scheduler.num_hash_lookahead_tokens = lookahead
-    scheduler.config = scheduler.config._replace(num_hash_lookahead_tokens=lookahead)
-    request = _make_real_partial_tail_request(scheduler, "stream", 160, resumable=True)
+    scheduler = _make_hybrid_scheduler(
+        change_config=lambda config: config._replace(
+            num_hash_lookahead_tokens=lookahead
+        )
+    )
+    request = _make_real_hybrid_request(scheduler, "stream", 160, resumable=True)
     state = scheduler._req_status[request.request_id]
     ctx = state.make_req_context()
     configs = scheduler.config.kv_group_configs
@@ -346,7 +345,6 @@ def test_swa_offload_window_covers_unaligned_hit(
         cache_config=SimpleNamespace(
             enable_prefix_caching=True,
             prefix_cache_retention_interval=None,
-            prefix_match_unit=None,
         ),
         parallel_config=SimpleNamespace(world_size=1, decode_context_parallel_size=1),
     )
@@ -397,7 +395,12 @@ def test_swa_offload_window_covers_unaligned_hit(
         assert not load_async
         return
     assert external == boundary and load_async
-    pool = BlockPool(256, enable_caching=True, hash_block_size=8)
+    pool = BlockPool(
+        640,
+        enable_caching=True,
+        block_size=8,
+        blocks_per_slab=tuple(g.blocks_per_slab for g in groups),
+    )
     managers = []
     for i, group in enumerate(groups):
         m = group.manager_cls(
@@ -407,7 +410,12 @@ def test_swa_offload_window_covers_unaligned_hit(
             kv_cache_group_id=i,
             scheduler_block_size=256,
         )
-        m.add_local_computed_blocks(request.request_id, [], 0, external)
+        m.add_local_computed_blocks(
+            request.request_id,
+            m.keep_hits(request.request_id, [], external),
+            0,
+            external,
+        )
         managers.append(m)
     for m in managers:
         m.allocate_external_computed_blocks(request.request_id, 0, external)
@@ -420,22 +428,19 @@ def test_swa_offload_window_covers_unaligned_hit(
     manager.complete_load(job.keys, state.make_req_context())
 
 
-def _make_partial_tail_scheduler(
+def _make_hybrid_scheduler(
     recurrent_only: bool = False,
     manager: OffloadingManager | None = None,
     change_config: Callable[[SchedulerOffloadConfig], SchedulerOffloadConfig]
     | None = None,
 ) -> OffloadingConnectorScheduler:
     vllm_config = _make_vllm_config(extra_config={"self_describing_kv_events": True})
-    vllm_config.cache_config.prefix_match_unit = None if recurrent_only else 4
     vllm_config.speculative_config = None
     vllm_config.num_hash_lookahead_tokens = 0
     vllm_config.kv_events_config = KVEventsConfig(
         enable_kv_cache_events=True, publisher="null"
     )
     kv_cache_config = _make_mamba_hybrid_kv_cache_config()
-    # Core resolves fine-grained hits for this layout at prefix_match_unit.
-    kv_cache_config.cache_hit_alignment_tokens = 4
     if recurrent_only:
         kv_cache_config.kv_cache_groups = kv_cache_config.kv_cache_groups[1:]
     kv_cache_config = as_single_stage(kv_cache_config)
@@ -454,7 +459,7 @@ def _make_partial_tail_scheduler(
         return OffloadingConnectorScheduler(spec, vllm_config, kv_cache_config)
 
 
-def _make_partial_tail_request(
+def _make_hybrid_request(
     scheduler: OffloadingConnectorScheduler,
     kv_transfer_params: dict[str, Any] | None = None,
     request_id: str = "req",
@@ -475,7 +480,7 @@ def _make_partial_tail_request(
     return request
 
 
-def _make_real_partial_tail_request(
+def _make_real_hybrid_request(
     scheduler: OffloadingConnectorScheduler,
     request_id: str,
     num_tokens: int = 30,
@@ -489,7 +494,7 @@ def _make_real_partial_tail_request(
         sampling_params=SamplingParams(max_tokens=1),
         pooling_params=None,
         block_hasher=get_request_block_hasher(
-            4, sha256, scheduler.num_hash_lookahead_tokens
+            4, sha256, scheduler.config.num_hash_lookahead_tokens
         ),
         resumable=resumable,
     )
@@ -521,6 +526,8 @@ def _make_final_swa_tail_scheduler(
     )
     kv_cache_config = KVCacheConfig(
         num_blocks=0,
+        block_size=FINAL_SWA_TAIL_SWA_BLOCK
+        * vllm_config.parallel_config.decode_context_parallel_size,
         kv_cache_tensors=[],
         kv_cache_groups=[
             make_kv_cache_group(
@@ -600,7 +607,7 @@ def _final_swa_tail_store_block_ids(
     prompt_tokens = 1200
     scheduler = _make_final_swa_tail_scheduler(blocks_per_chunk, **parallel_kwargs)
     full_config, swa_config = scheduler.config.kv_group_configs
-    request = _make_real_partial_tail_request(scheduler, "req", prompt_tokens)
+    request = _make_real_hybrid_request(scheduler, "req", prompt_tokens)
     num_tokens = max(prompt_tokens, num_computed_tokens + 1)
     full_block_ids = list(range(1, cdiv(num_tokens, full_config.tokens_per_block) + 1))
     swa_block_ids = list(
@@ -614,7 +621,7 @@ def _final_swa_tail_store_block_ids(
     def give_away(output: SchedulerOutput, block_ids: list[int]) -> None:
         if not reuse:
             return
-        other = _make_real_partial_tail_request(
+        other = _make_real_hybrid_request(
             scheduler, "other", swa_config.tokens_per_block * len(block_ids)
         )
         _schedule_new_request(
@@ -729,7 +736,7 @@ def _on_handoff(scheduler: OffloadingConnectorScheduler) -> OnHandoffStoreHandle
     return handler
 
 
-def _partial_tail_store_jobs(
+def _handoff_store_jobs(
     scheduler: OffloadingConnectorScheduler, scheduler_output: Any
 ) -> dict[int, TransferJob]:
     handler = _on_handoff(scheduler)
@@ -760,77 +767,9 @@ def _reduce_kv_connector_stats(runner):
     return reduced
 
 
-def test_partial_tail_store_uses_attention_and_recurrent_cow_sources():
-    scheduler = _make_partial_tail_scheduler()
-    request = _make_partial_tail_request(scheduler)
-    req_status = scheduler._req_status["req"]
-    req_status.group_states[0].block_ids[:] = [11, 12]
-    req_status.group_states[1].block_ids[:] = [0, 21]
-    _as_mock(scheduler.manager.prepare_store).side_effect = (
-        lambda keys, req_context, trigger, **_: generate_store_output(keys)
-    )
-
-    output = SimpleNamespace(
-        kv_connector_block_state=KVConnectorBlockState(
-            req_ids=set(),
-            resolve_block_ids={}.__getitem__,
-            boundary_state_offloads={"req": [(1, 99, 28)]},
-        )
-    )
-    jobs = _partial_tail_store_jobs(scheduler, output)
-
-    assert len(jobs) == 1
-    offered_keys = _as_mock(scheduler.manager.prepare_store).call_args.args[0]
-    req_context = scheduler._req_status["req"].make_req_context()
-    assert all(req_context.get_offload_key_position(key) == 28 for key in offered_keys)
-    [job_id] = jobs
-    src_spec = jobs[job_id].src_spec
-    assert isinstance(src_spec, GPULoadStoreSpec)
-    assert src_spec.block_ids.tolist() == [12, 99]
-    assert src_spec.group_sizes == [1, 1]
-    assert src_spec.block_indices == [1, 1]
-    assert scheduler._block_id_to_pending_jobs == {
-        12: {job_id},
-        99: {job_id},
-    }
-    assert scheduler.config.supports_partial_tail
-
-    events = list(
-        scheduler._events_tracker.take_events(
-            [
-                OffloadingEvent(
-                    keys=list(scheduler._job_statuses[job_id].keys),
-                    medium=Medium.CPU,
-                    removed=False,
-                )
-            ]
-        )
-    )
-    assert len(events) == 2
-    assert all(isinstance(event, BlockStored) for event in events)
-    assert {event.group_idx for event in events} == {0, 1}
-    events_by_group = {event.group_idx: event for event in events}
-    full_attention_event = events_by_group[0]
-    assert full_attention_event.block_size == 4
-    assert full_attention_event.token_ids == list(range(16, 28))
-    assert len(full_attention_event.block_hashes) == 3
-    assert full_attention_event.parent_block_hash is not None
-
-    recurrent_event = events_by_group[1]
-    assert recurrent_event.block_size == 4
-    assert recurrent_event.token_ids == []
-    assert recurrent_event.kv_cache_spec_kind == "mamba"
-    assert recurrent_event.block_hashes == [
-        maybe_convert_block_hash(request.block_hashes[6])
-    ]
-    assert recurrent_event.parent_block_hash == maybe_convert_block_hash(
-        request.block_hashes[5]
-    )
-
-
 def test_aligned_boundary_store_uses_exact_source_with_partial_tail():
-    scheduler = _make_partial_tail_scheduler()
-    _make_partial_tail_request(scheduler)
+    scheduler = _make_hybrid_scheduler()
+    _make_hybrid_request(scheduler)
     req_status = scheduler._req_status["req"]
     req_status.group_states[0].block_ids[:] = [11, 12]
     req_status.group_states[1].block_ids[:] = [0, 21]
@@ -845,9 +784,9 @@ def test_aligned_boundary_store_uses_exact_source_with_partial_tail():
             boundary_state_offloads={"req": [(1, 98, 16), (1, 99, 28)]},
         )
     )
-    jobs = _partial_tail_store_jobs(scheduler, output)
+    jobs = _handoff_store_jobs(scheduler, output)
 
-    assert len(jobs) == 2
+    assert len(jobs) == 1
     src_specs = [
         job.src_spec
         for job in jobs.values()
@@ -861,20 +800,26 @@ def test_aligned_boundary_store_uses_exact_source_with_partial_tail():
 
 
 def test_aligned_boundary_store_maps_sparse_group_id_to_dense_transfer_slot():
-    scheduler = _make_partial_tail_scheduler(
+    scheduler = _make_hybrid_scheduler(
         change_config=lambda config: config._replace(
             kv_group_configs=(config.kv_group_configs[1],)
         )
     )
-    _make_partial_tail_request(scheduler)
+    _make_hybrid_request(scheduler)
     _as_mock(scheduler.manager.prepare_store).side_effect = (
         lambda keys, req_context, trigger, **_: generate_store_output(keys)
     )
 
     handler = _on_handoff(scheduler)
     sink = scheduler_module._StoreJobSink(scheduler, StoreTrigger.ON_HANDOFF)
-    handler._build_aligned_boundary_store_jobs(
-        {"req": [(1, 98, 16)]}, scheduler._req_status, sink
+    handler.build_store_jobs(
+        SimpleNamespace(
+            kv_connector_block_state=SimpleNamespace(
+                boundary_state_offloads={"req": [(1, 98, 16)]}
+            )
+        ),
+        scheduler._req_status,
+        sink,
     )
     [job_id] = sink.jobs
     job = sink.jobs[job_id]
@@ -885,12 +830,12 @@ def test_aligned_boundary_store_maps_sparse_group_id_to_dense_transfer_slot():
 
 
 def test_handoff_handler_runs_before_the_selected_trigger():
-    scheduler = _make_partial_tail_scheduler()
+    scheduler = _make_hybrid_scheduler()
     assert list(scheduler._store_handlers) == [
         StoreTrigger.ON_HANDOFF,
         StoreTrigger.ON_COMPUTE,
     ]
-    _make_partial_tail_request(scheduler)
+    _make_hybrid_request(scheduler)
     req_status = scheduler._req_status["req"]
     assert _on_handoff(scheduler).first_live_chunk_idx(req_status, 1) is None
 
@@ -902,8 +847,8 @@ def test_handoff_handler_is_absent_without_handoffs(request_runner):
 
 @pytest.mark.parametrize("reuse_kind", ["block_table", "cow", "prefill_checkpoint"])
 def test_aligned_boundary_store_flushes_before_block_reuse(reuse_kind):
-    scheduler = _make_partial_tail_scheduler()
-    _make_partial_tail_request(scheduler)
+    scheduler = _make_hybrid_scheduler()
+    _make_hybrid_request(scheduler)
     _as_mock(scheduler.manager.prepare_store).side_effect = (
         lambda keys, req_context, trigger, **_: generate_store_output(keys)
     )
@@ -930,119 +875,6 @@ def test_aligned_boundary_store_flushes_before_block_reuse(reuse_kind):
     assert isinstance(meta, OffloadingConnectorMetadata)
 
     assert meta.jobs_to_flush == {job_id}
-
-
-def _make_dcp_shaped_hybrid_scheduler(
-    *,
-    decode_context_parallel_size: int = 2,
-    prefix_match_unit: int = 4,
-    recurrent_block_size: int | None = None,
-) -> OffloadingConnectorScheduler:
-    """Full-attention offload block = dcp x attention block (16 x 2 = 32) next to
-    the unsharded 16-token Mamba block, the shape a hybrid model takes under DCP.
-    """
-    vllm_config = _make_vllm_config(
-        extra_config={"self_describing_kv_events": True},
-        tensor_parallel_size=decode_context_parallel_size,
-        decode_context_parallel_size=decode_context_parallel_size,
-    )
-    vllm_config.cache_config.prefix_match_unit = prefix_match_unit
-    vllm_config.speculative_config = None
-    vllm_config.num_hash_lookahead_tokens = 0
-    vllm_config.kv_events_config = KVEventsConfig(
-        enable_kv_cache_events=True, publisher="null"
-    )
-    kv_cache_config = _make_mamba_hybrid_kv_cache_config()
-    kv_cache_config.cache_hit_alignment_tokens = prefix_match_unit
-    if recurrent_block_size is not None:
-        group = kv_cache_config.kv_cache_groups[1]
-        kv_cache_config.kv_cache_groups[1] = replace(
-            group,
-            kv_cache_specs={
-                "mamba_layer": replace(
-                    group.kv_cache_specs["mamba_layer"], block_size=recurrent_block_size
-                )
-            },
-            block_size=recurrent_block_size,
-        )
-    kv_cache_config = as_single_stage(kv_cache_config)
-    spec = MockOffloadingSpec(build_offloading_config(vllm_config, kv_cache_config))
-    return OffloadingConnectorScheduler(spec, vllm_config, kv_cache_config)
-
-
-def _make_dcp_shaped_request(
-    scheduler: OffloadingConnectorScheduler, num_tokens: int = 60
-) -> MagicMock:
-    request = MagicMock()
-    request.request_id = "req"
-    request.kv_transfer_params = None
-    request.num_prompt_tokens = num_tokens
-    request.num_tokens = num_tokens
-    request.block_hashes = [BlockHash(f"h{i}".encode()) for i in range(num_tokens // 4)]
-    request.all_token_ids = list(range(num_tokens))
-    request.lora_request = None
-    request.skip_reading_external_kv = False
-    request.is_finished.return_value = False
-    scheduler.on_new_request(request)
-    return request
-
-
-@pytest.mark.cpu_test
-def test_partial_tail_supported_with_mixed_block_sizes_under_dcp():
-    scheduler = _make_dcp_shaped_hybrid_scheduler()
-    assert scheduler.config.supports_partial_tail
-    # the window a tail can lie in is the DCP-scaled full-attention block
-    assert scheduler.config.partial_tail_block_size == 32
-    # at dcp == 1 nothing is scaled and the window is the shared block size
-    dcp1 = _make_dcp_shaped_hybrid_scheduler(decode_context_parallel_size=1)
-    assert dcp1.config.supports_partial_tail
-    assert dcp1.config.partial_tail_block_size == 16
-    # hash boundaries must split evenly across DCP ranks
-    assert not _make_dcp_shaped_hybrid_scheduler(
-        decode_context_parallel_size=3
-    ).config.supports_partial_tail
-    # a hash unit that does not divide every block is rejected upstream
-    with pytest.raises(ValueError, match="prefix_match_unit"):
-        _make_dcp_shaped_hybrid_scheduler(prefix_match_unit=6)
-    # recurrent block must divide the full-attention block
-    assert not _make_dcp_shaped_hybrid_scheduler(
-        recurrent_block_size=24
-    ).config.supports_partial_tail
-
-
-@pytest.mark.cpu_test
-@pytest.mark.parametrize("with_swa_group", [False, True])
-def test_handoff_partial_tail_excludes_sliding_window_groups(with_swa_group: bool):
-    """The hand-off handler reports no live chunk: its partial tail reads the
-    request's block ids only for groups that are not CoW sources, and the
-    scheduler zeroes only sliding-window groups. A sliding-window group that is
-    not a CoW source must therefore turn the partial tail off, even when core
-    otherwise reports fine-grained hits.
-    """
-    vllm_config = _make_vllm_config()
-    vllm_config.cache_config.prefix_match_unit = 16 if with_swa_group else 4
-    vllm_config.speculative_config = None
-    kv_cache_config = _make_mamba_hybrid_kv_cache_config()
-    kv_cache_config.cache_hit_alignment_tokens = 4
-    if with_swa_group:
-        kv_cache_config.kv_cache_groups.append(
-            make_kv_cache_group(
-                ["swa_layer"],
-                sliding_window_layer(
-                    block_size=16,
-                    num_kv_heads=4,
-                    head_size=8,
-                    dtype=torch.float16,
-                    sliding_window=32,
-                ),
-            )
-        )
-    kv_cache_config = as_single_stage(kv_cache_config)
-    spec = MockOffloadingSpec(build_offloading_config(vllm_config, kv_cache_config))
-    scheduler = OffloadingConnectorScheduler(spec, vllm_config, kv_cache_config)
-
-    assert scheduler.config.supports_handoff
-    assert scheduler.config.supports_partial_tail == (not with_swa_group)
 
 
 @pytest.mark.cpu_test
@@ -1118,200 +950,9 @@ def test_final_swa_tail_store_skips_reused_blocks(
     assert not set(reused) & set(stores)
 
 
-@pytest.mark.cpu_test
-def test_partial_tail_store_addresses_each_group_block_size_under_dcp():
-    scheduler = _make_dcp_shaped_hybrid_scheduler()
-    _make_dcp_shaped_request(scheduler, num_tokens=46)
-    req_status = scheduler._req_status["req"]
-    # full-attention (32-token) blocks: [0,32) [32,64); recurrent (16) blocks
-    req_status.group_states[0].block_ids[:] = [11, 12]
-    req_status.group_states[1].block_ids[:] = [0, 0, 0, 24]
-    _as_mock(scheduler.manager.prepare_store).side_effect = (
-        lambda keys, req_context, trigger, **_: generate_store_output(keys)
-    )
-
-    # boundary 44 = last hash boundary of a 46-token prompt: inside the second
-    # full-attention block (idx 1) and the third recurrent block (idx 2)
-    output = SimpleNamespace(
-        kv_connector_block_state=KVConnectorBlockState(
-            req_ids=set(),
-            resolve_block_ids={}.__getitem__,
-            boundary_state_offloads={"req": [(1, 99, 44)]},
-        )
-    )
-    jobs = _partial_tail_store_jobs(scheduler, output)
-
-    assert len(jobs) == 1
-    [job_id] = jobs
-    src_spec = jobs[job_id].src_spec
-    assert isinstance(src_spec, GPULoadStoreSpec)
-    assert src_spec.block_ids.tolist() == [12, 99]
-    assert src_spec.group_sizes == [1, 1]
-    assert src_spec.block_indices == [1, 2]
-    assert scheduler._block_id_to_pending_jobs == {12: {job_id}, 99: {job_id}}
-    keys = scheduler._job_statuses[job_id].keys
-    assert {get_offload_group_idx(k) for k in keys} == {0, 1}
-    assert {get_offload_block_hash(k) for k in keys} == {b"h10"}
-
-    events = list(
-        scheduler._events_tracker.take_events(
-            [OffloadingEvent(keys=list(keys), medium=Medium.CPU, removed=False)]
-        )
-    )
-    events_by_group = {event.group_idx: event for event in events}
-    full_attention_event = events_by_group[0]
-    assert full_attention_event.block_size == 4
-    assert full_attention_event.token_ids == list(range(32, 44))
-    assert len(full_attention_event.block_hashes) == 3
-
-
-@pytest.mark.cpu_test
-def test_partial_tail_store_skips_aligned_boundary_under_dcp():
-    scheduler = _make_dcp_shaped_hybrid_scheduler()
-    _make_dcp_shaped_request(scheduler, num_tokens=70)
-    req_status = scheduler._req_status["req"]
-    req_status.group_states[0].block_ids[:] = [11, 12, 13]
-    req_status.group_states[1].block_ids[:] = [0, 0, 0, 0, 25]
-    _as_mock(scheduler.manager.prepare_store).side_effect = (
-        lambda keys, req_context, trigger, **_: generate_store_output(keys)
-    )
-    # 64 is a full-attention chunk boundary: handled by the aligned path only
-    output = SimpleNamespace(
-        kv_connector_block_state=KVConnectorBlockState(
-            req_ids=set(),
-            resolve_block_ids={}.__getitem__,
-            boundary_state_offloads={"req": [(1, 99, 64)]},
-        )
-    )
-    jobs = _partial_tail_store_jobs(scheduler, output)
-    assert len(jobs) == 1
-    [job] = jobs.values()
-    src_spec = job.src_spec
-    assert isinstance(src_spec, GPULoadStoreSpec)
-    assert src_spec.block_ids.tolist() == [99]
-    assert src_spec.group_sizes == [0, 1]
-
-
-def _dcp_partial_tail_store(
-    scheduler,
-    handoff: list[tuple[int, int, int]],
-    *,
-    recurrent_blocks: list[int],
-    num_tokens: int = 60,
-):
-    _make_dcp_shaped_request(scheduler, num_tokens=num_tokens)
-    req_status = scheduler._req_status["req"]
-    req_status.group_states[0].block_ids[:] = [11, 12]
-    req_status.group_states[1].block_ids[:] = recurrent_blocks
-    _as_mock(scheduler.manager.prepare_store).side_effect = (
-        lambda keys, req_context, trigger, **_: generate_store_output(keys)
-    )
-    return _partial_tail_store_jobs(
-        scheduler,
-        SimpleNamespace(
-            kv_connector_block_state=KVConnectorBlockState(
-                req_ids=set(),
-                resolve_block_ids={}.__getitem__,
-                boundary_state_offloads={"req": handoff},
-            )
-        ),
-    )
-
-
-@pytest.mark.cpu_test
-def test_partial_tail_store_uses_prompt_checkpoint_under_dcp():
-    # The request-end hand-off includes an aligned recurrent state at 48
-    # and the prompt checkpoint at 56. Only the latter pairs attention/state.
-    scheduler = _make_dcp_shaped_hybrid_scheduler()
-    jobs = _dcp_partial_tail_store(
-        scheduler, [(1, 24, 48), (1, 25, 56)], recurrent_blocks=[0, 0, 24, 25]
-    )
-
-    # 48 is also a recurrent chunk boundary, so the aligned path stores that
-    # row on its own; the partial path contributes exactly one pair, at 56.
-    [aligned, pair] = jobs.values()
-    assert aligned.src_spec.block_ids.tolist() == [24]
-    assert aligned.src_spec.group_sizes == [0, 1]
-    assert pair.src_spec.block_ids.tolist() == [12, 25]
-    assert pair.src_spec.block_indices == [1, 3]
-    assert {
-        get_offload_block_hash(k) for k in scheduler._job_statuses[max(jobs)].keys
-    } == {b"h13"}
-
-
-@pytest.mark.parametrize(
-    "boundary,expected_blocks,expected_indices",
-    [
-        # inside the first full-attention block and the second recurrent block
-        (28, [11, 99], [0, 1]),
-        # inside the second full-attention block and the third recurrent block
-        (44, [12, 99], [1, 2]),
-        # 48 ends recurrent block 2 ([32,48)) exactly; block 3 holds no state
-        # at that boundary, so the block that *ends* there must be addressed
-        (48, [12, 99], [1, 2]),
-    ],
-)
-@pytest.mark.cpu_test
-def test_partial_tail_store_indexes_the_block_ending_at_the_boundary(
-    boundary, expected_blocks, expected_indices
-):
-    scheduler = _make_dcp_shaped_hybrid_scheduler()
-    jobs = _dcp_partial_tail_store(
-        scheduler,
-        [(1, 99, boundary)],
-        recurrent_blocks=[0, 0, 24, 25],
-        num_tokens=boundary + 2,
-    )
-
-    [pair] = [job for job in jobs.values() if len(job.src_spec.block_ids) == 2]
-    assert pair.src_spec.block_ids.tolist() == expected_blocks
-    assert pair.src_spec.block_indices == expected_indices
-
-
-@pytest.mark.cpu_test
-def test_partial_lookup_and_load_address_each_group_block_size_under_dcp():
-    # Everything resident: complete hit at 32, tail at 44. The load must lay
-    # the tail out per group: the full-attention chunk plus its partial block
-    # at indices 0-1, the recurrent state at its own index 2 past the nulls.
-    scheduler = _make_dcp_shaped_hybrid_scheduler()
-    request = _make_dcp_shaped_request(scheduler, num_tokens=46)
-    req_status = scheduler._req_status["req"]
-    _as_mock(scheduler.manager.lookup).return_value = LookupResult.HIT
-    assert scheduler._lookup(req_status, probe=scheduler_module._LookupProbe()) == 44
-    assert req_status.partial_tail_boundary == 44
-
-    scheduler.update_state_after_alloc(
-        request,
-        KVCacheBlocks(
-            (
-                [KVCacheBlock(31), KVCacheBlock(32)],
-                [
-                    KVCacheBlock(0, is_null=True),
-                    KVCacheBlock(0, is_null=True),
-                    KVCacheBlock(41),
-                ],
-            )
-        ),
-        num_external_tokens=44,
-    )
-    [load_job] = scheduler._current_batch_load_jobs.values()
-    src_spec = load_job.src_spec
-    assert isinstance(src_spec, MockLoadStoreSpec)
-    assert [
-        (get_offload_group_idx(key), get_offload_block_hash(key))
-        for key in src_spec.offload_keys
-    ] == [(0, b"h7"), (0, b"h10"), (1, b"h10")]
-    dst_spec = load_job.dst_spec
-    assert isinstance(dst_spec, GPULoadStoreSpec)
-    assert dst_spec.block_ids.tolist() == [31, 32, 41]
-    assert dst_spec.group_sizes == [2, 1]
-    assert dst_spec.block_indices == [0, 2]
-    assert req_status.partial_tail_boundary is None
-
-
 def test_normal_store_excludes_prefix_caching_mamba_sources():
-    scheduler = _make_partial_tail_scheduler()
-    request = _make_partial_tail_request(scheduler)
+    scheduler = _make_hybrid_scheduler()
+    request = _make_hybrid_request(scheduler)
     request.num_computed_tokens = 0
     request.status = RequestStatus.RUNNING
     req_status = scheduler._req_status["req"]
@@ -1344,123 +985,6 @@ def test_normal_store_excludes_prefix_caching_mamba_sources():
     assert src_spec.group_sizes == [1, 0]
 
 
-def test_partial_lookup_returns_exact_boundary_and_group_load_keys():
-    scheduler = _make_partial_tail_scheduler()
-    request = _make_partial_tail_request(scheduler)
-    req_status = scheduler._req_status["req"]
-    req_status.num_locally_computed_tokens = 0
-
-    _as_mock(scheduler.manager.lookup).return_value = LookupResult.HIT
-    assert scheduler._lookup(req_status, probe=scheduler_module._LookupProbe()) == 28
-
-    assert req_status.partial_tail_boundary == 28
-
-    scheduler.update_state_after_alloc(
-        request,
-        KVCacheBlocks(
-            (
-                [KVCacheBlock(31), KVCacheBlock(32)],
-                [KVCacheBlock(0, is_null=True), KVCacheBlock(41)],
-            )
-        ),
-        num_external_tokens=28,
-    )
-    [load_job] = scheduler._current_batch_load_jobs.values()
-    dst_spec = load_job.dst_spec
-    assert isinstance(dst_spec, GPULoadStoreSpec)
-    assert dst_spec.block_ids.tolist() == [31, 32, 41]
-    assert dst_spec.group_sizes == [2, 1]
-    assert dst_spec.block_indices == [0, 1]
-    assert req_status.partial_tail_boundary is None
-
-
-def test_partial_tail_hit_still_stores_the_containing_chunk():
-    """Only a tail checkpoint of the hit chunk is in the CPU tier, so the rest
-    of that chunk must still be stored once it is computed."""
-    scheduler = _make_partial_tail_scheduler()
-    request = _make_partial_tail_request(scheduler, num_tokens=32)
-    req_status = scheduler._req_status["req"]
-    req_status.num_locally_computed_tokens = 0
-    _as_mock(scheduler.manager.lookup).return_value = LookupResult.HIT
-    _as_mock(scheduler.manager.prepare_store).side_effect = (
-        lambda keys, req_context, trigger, **_: generate_store_output(keys)
-    )
-    assert scheduler._lookup(req_status, probe=scheduler_module._LookupProbe()) == 28
-
-    scheduler.update_state_after_alloc(
-        request,
-        KVCacheBlocks(
-            (
-                [KVCacheBlock(31), KVCacheBlock(32)],
-                [KVCacheBlock(0, is_null=True), KVCacheBlock(41)],
-            )
-        ),
-        num_external_tokens=28,
-    )
-    meta = scheduler.build_connector_meta(SchedulerOutput.make_empty())
-    assert isinstance(meta, OffloadingConnectorMetadata)
-    [load_job_id] = meta.load_jobs
-    scheduler.update_connector_output(
-        KVConnectorOutput(
-            kv_connector_worker_meta=OffloadingWorkerMetadata(
-                completed_jobs={load_job_id: 1}
-            )
-        )
-    )
-
-    # Compute the rest of the hit chunk (tokens 28-31).
-    request.num_computed_tokens = 28
-    output = SchedulerOutput.make_empty()
-    _schedule_new_request(output, request, ([31, 32], [0, 41]), 4)
-    meta = scheduler.build_connector_meta(output)
-    assert isinstance(meta, OffloadingConnectorMetadata)
-    [(store_job_id, store_job)] = meta.store_jobs.items()
-    assert scheduler._job_statuses[store_job_id].keys == (make_offload_key(b"h7", 0),)
-    assert isinstance(store_job.src_spec, GPULoadStoreSpec)
-    assert store_job.src_spec.block_ids.tolist() == [32]
-
-
-def test_partial_tail_lookup_delays_duplicate_inflight_load():
-    """A second request must wait for an in-flight partial-tail load."""
-    manager = CPUOffloadingManager(num_chunks=8)
-    scheduler = _make_partial_tail_scheduler(manager=manager)
-
-    first = _make_real_partial_tail_request(scheduler, "first")
-    second = _make_real_partial_tail_request(scheduler, "second")
-
-    first_state = scheduler._req_status[first.request_id]
-    first_state.num_locally_computed_tokens = 16
-    boundary_keys = [
-        first_state.register_boundary_key(group_config.group_idx, 28)
-        for group_config in scheduler.config.kv_group_configs
-    ]
-    stored = manager.prepare_store(
-        boundary_keys, first_state.make_req_context(), trigger=StoreTrigger.ON_COMPUTE
-    )
-    assert stored is not None
-    manager.complete_store(
-        stored.keys_to_store,
-        first_state.make_req_context(),
-        trigger=StoreTrigger.ON_COMPUTE,
-    )
-
-    assert scheduler.get_num_new_matched_tokens(first, 16) == (12, True)
-    scheduler.update_state_after_alloc(
-        first,
-        KVCacheBlocks(
-            (
-                [KVCacheBlock(11), KVCacheBlock(12)],
-                [KVCacheBlock(0, is_null=True), KVCacheBlock(21)],
-            )
-        ),
-        num_external_tokens=12,
-    )
-    assert len(scheduler._job_statuses) == 1
-
-    assert scheduler.get_num_new_matched_tokens(second, 16) == (None, False)
-    assert len(scheduler._job_statuses) == 1
-
-
 class _LockedCPUOffloadingManager(CPUOffloadingManager):
     """A CPU manager guarded by a real, non-reentrant lock."""
 
@@ -1477,13 +1001,13 @@ def test_deferred_load_does_not_leave_manager_locked():
     """A deferred async load is issued from update_from_output(), outside
     schedule(); it must hold the manager only for the call."""
     manager = _LockedCPUOffloadingManager(num_chunks=8)
-    scheduler = _make_partial_tail_scheduler(manager=manager)
-    request = _make_real_partial_tail_request(scheduler, "req")
+    scheduler = _make_hybrid_scheduler(manager=manager)
+    request = _make_real_hybrid_request(scheduler, "req", 33)
 
     req_status = scheduler._req_status[request.request_id]
     req_status.num_locally_computed_tokens = 16
     boundary_keys = [
-        req_status.register_boundary_key(group_config.group_idx, 28)
+        req_status.register_boundary_key(group_config.group_idx, 32)
         for group_config in scheduler.config.kv_group_configs
     ]
     with manager.lock:
@@ -1501,7 +1025,7 @@ def test_deferred_load_does_not_leave_manager_locked():
 
     # schedule(): the lookup opens the step region, and build_connector_meta()
     # closes it at the end of the step. The core defers the load.
-    assert scheduler.get_num_new_matched_tokens(request, 16) == (12, True)
+    assert scheduler.get_num_new_matched_tokens(request, 16) == (16, True)
     scheduler.build_connector_meta(SchedulerOutput.make_empty())
     assert not manager.lock.locked()
 
@@ -1514,66 +1038,32 @@ def test_deferred_load_does_not_leave_manager_locked():
                 [KVCacheBlock(0, is_null=True), KVCacheBlock(21)],
             )
         ),
-        num_external_tokens=12,
+        num_external_tokens=16,
     )
 
     assert len(scheduler._current_batch_load_jobs) == 1
     assert not manager.lock.locked()
 
 
-def test_sync_partial_tail_load_targets_hashed_blocks():
-    """A sync load's blocks are hashed at allocation; the partial-tail load
-    must still target them, matching the async case."""
-    scheduler = _make_partial_tail_scheduler()
-    scheduler.config = scheduler.config._replace(sync_load_budget_bytes=1 << 40)
-    request = _make_partial_tail_request(scheduler)
-    req_status = scheduler._req_status["req"]
-    _as_mock(scheduler.manager.lookup).return_value = LookupResult.HIT
-
-    assert scheduler.get_num_new_matched_tokens(request, 0) == (28, False)
-    assert "req" in scheduler._current_batch_sync_loads
-    assert req_status.partial_tail_boundary == 28
-
-    full_blocks = [KVCacheBlock(31), KVCacheBlock(32)]
-    mamba_blocks = [KVCacheBlock(0, is_null=True), KVCacheBlock(41)]
-    for i, block in enumerate(full_blocks + mamba_blocks[1:]):
-        block.set_block_hash(make_block_hash_with_group_id(BlockHash(bytes([i])), 0))
-
-    scheduler.update_state_after_alloc(
-        request,
-        KVCacheBlocks((full_blocks, mamba_blocks)),
-        num_external_tokens=28,
-    )
-    [load_job] = scheduler._current_batch_load_jobs.values()
-    assert load_job.sync
-    dst_spec = load_job.dst_spec
-    assert isinstance(dst_spec, GPULoadStoreSpec)
-    assert dst_spec.block_ids.tolist() == [31, 32, 41]
-    assert dst_spec.group_sizes == [2, 1]
-    assert dst_spec.block_indices == [0, 1]
-    # Sync-load keys are not held back for other requests.
-    assert not scheduler._chunks_being_loaded
-
-
 def test_sync_load_budget_is_shared_per_step():
     """Sync loads share one per-step byte budget: a hit that does not fit
     stays async."""
-    scheduler = _make_partial_tail_scheduler()
+    scheduler = _make_hybrid_scheduler()
     hit_bytes = 28 * scheduler.config.kv_bytes_per_token
     assert hit_bytes > 0
     scheduler.config = scheduler.config._replace(sync_load_budget_bytes=hit_bytes)
-    first = _make_partial_tail_request(scheduler, request_id="a")
-    second = _make_partial_tail_request(scheduler, request_id="b")
+    first = _make_hybrid_request(scheduler, request_id="a")
+    second = _make_hybrid_request(scheduler, request_id="b")
     _as_mock(scheduler.manager.lookup).return_value = LookupResult.HIT
 
-    assert scheduler.get_num_new_matched_tokens(first, 0) == (28, False)
-    assert scheduler.get_num_new_matched_tokens(second, 0) == (28, True)
+    assert scheduler.get_num_new_matched_tokens(first, 0) == (16, False)
+    assert scheduler.get_num_new_matched_tokens(second, 0) == (16, True)
     assert scheduler._current_batch_sync_loads == {"a"}
 
 
 def test_lookup_cap_stops_at_authoritative_prefix_boundary():
-    scheduler = _make_partial_tail_scheduler()
-    request = _make_partial_tail_request(scheduler)
+    scheduler = _make_hybrid_scheduler()
+    request = _make_hybrid_request(scheduler)
     request.skip_reading_external_kv = False
     _as_mock(scheduler.manager.lookup).return_value = LookupResult.HIT
 
@@ -1581,15 +1071,12 @@ def test_lookup_cap_stops_at_authoritative_prefix_boundary():
         request, 0, max_num_new_tokens=20
     )
 
-    assert (tokens, load_async) == (20, True)
-    assert scheduler._req_status["req"].partial_tail_boundary == 20
+    assert (tokens, load_async) == (16, True)
 
 
 def test_max_load_tokens_zero_skips_partial_tail_lookup():
-    scheduler = _make_partial_tail_scheduler()
-    request = _make_partial_tail_request(
-        scheduler, kv_transfer_params={"max_load_tokens": 0}
-    )
+    scheduler = _make_hybrid_scheduler()
+    request = _make_hybrid_request(scheduler, kv_transfer_params={"max_load_tokens": 0})
     _as_mock(scheduler.manager.lookup).return_value = LookupResult.HIT
 
     assert scheduler.get_num_new_matched_tokens(request, 16) == (0, False)
@@ -1600,14 +1087,11 @@ def test_max_load_tokens_zero_skips_partial_tail_lookup():
 
 
 def test_max_load_tokens_caps_tokens_beyond_gpu_prefix():
-    scheduler = _make_partial_tail_scheduler()
-    request = _make_partial_tail_request(
-        scheduler, kv_transfer_params={"max_load_tokens": 8}
-    )
+    scheduler = _make_hybrid_scheduler()
+    request = _make_hybrid_request(scheduler, kv_transfer_params={"max_load_tokens": 8})
     _as_mock(scheduler.manager.lookup).return_value = LookupResult.HIT
 
-    assert scheduler.get_num_new_matched_tokens(request, 16) == (8, True)
-    assert scheduler._req_status["req"].partial_tail_boundary == 24
+    assert scheduler.get_num_new_matched_tokens(request, 16) == (0, False)
 
 
 def _hybrid_lookup(stored: set[OffloadKey]):
@@ -1625,7 +1109,7 @@ def _hybrid_lookup(stored: set[OffloadKey]):
 def _make_sparse_retention_scheduler() -> OffloadingConnectorScheduler:
     # prefix_cache_retention_interval=0, the engine default: one Mamba state
     # per replay boundary.
-    scheduler = _make_partial_tail_scheduler()
+    scheduler = _make_hybrid_scheduler()
     scheduler.config = scheduler.config._replace(retention_interval=0)
     return scheduler
 
@@ -1640,7 +1124,7 @@ def test_sparse_group_miss_registers_shared_prefix_junction():
     revisit then hits the shared prefix.
     """
     scheduler = _make_sparse_retention_scheduler()
-    request = _make_partial_tail_request(scheduler)
+    request = _make_hybrid_request(scheduler)
     request.shared_prefix_boundary = 0
     stored: set[OffloadKey] = set()
     _as_mock(scheduler.manager.lookup).side_effect = _hybrid_lookup(stored)
@@ -1653,8 +1137,14 @@ def test_sparse_group_miss_registers_shared_prefix_junction():
         lambda keys, req_context, trigger, **_: generate_store_output(keys)
     )
     sink = scheduler_module._StoreJobSink(scheduler, StoreTrigger.ON_HANDOFF)
-    _on_handoff(scheduler)._build_aligned_boundary_store_jobs(
-        {"req": [(1, 77, 16)]}, scheduler._req_status, sink
+    _on_handoff(scheduler).build_store_jobs(
+        SimpleNamespace(
+            kv_connector_block_state=SimpleNamespace(
+                boundary_state_offloads={"req": [(1, 77, 16)]}
+            )
+        ),
+        scheduler._req_status,
+        sink,
     )
     [job_id] = sink.jobs
     stored.update(scheduler._job_statuses[job_id].keys)
@@ -1666,7 +1156,7 @@ def test_sparse_group_miss_registers_shared_prefix_junction():
 
 def test_shared_prefix_junction_is_not_lowered():
     scheduler = _make_sparse_retention_scheduler()
-    request = _make_partial_tail_request(scheduler)
+    request = _make_hybrid_request(scheduler)
     # e.g. a longer junction from the local prefix cache
     request.shared_prefix_boundary = 24
     _as_mock(scheduler.manager.lookup).side_effect = _hybrid_lookup(set())
@@ -1788,7 +1278,7 @@ def test_refused_commit_registers_shared_prefix_junction():
     """A refused commit recomputes the hit, so it pins the junction a load
     would have made unnecessary."""
     scheduler = _make_sparse_retention_scheduler()
-    request = _make_partial_tail_request(scheduler)
+    request = _make_hybrid_request(scheduler)
     request.shared_prefix_boundary = 0
     _as_mock(scheduler.manager.lookup).return_value = LookupResult.HIT
     _as_mock(scheduler.manager.commit_hits).return_value = None
@@ -1801,20 +1291,18 @@ def test_refused_commit_registers_shared_prefix_junction():
 
 def test_no_shared_prefix_junction_when_sparse_group_hits():
     scheduler = _make_sparse_retention_scheduler()
-    request = _make_partial_tail_request(scheduler)
+    request = _make_hybrid_request(scheduler)
     request.shared_prefix_boundary = 0
     _as_mock(scheduler.manager.lookup).return_value = LookupResult.HIT
 
     tokens, _ = scheduler.get_num_new_matched_tokens(request, 0)
-    assert tokens == 28
+    assert tokens == 16
     assert request.shared_prefix_boundary == 0
 
 
 def test_max_load_tokens_rounds_down_without_partial_tail():
-    scheduler = _make_partial_tail_scheduler(
-        change_config=lambda config: config._replace(supports_partial_tail=False)
-    )
-    request = _make_partial_tail_request(
+    scheduler = _make_hybrid_scheduler()
+    request = _make_hybrid_request(
         scheduler, kv_transfer_params={"max_load_tokens": 20}
     )
     _as_mock(scheduler.manager.lookup).return_value = LookupResult.HIT
@@ -1875,13 +1363,13 @@ def test_max_load_tokens_preserves_aligned_sliding_window_chunk(
 
 @pytest.mark.parametrize("value", ["8", 8.5, -1, True])
 def test_invalid_max_load_tokens_is_ignored(value):
-    scheduler = _make_partial_tail_scheduler()
-    request = _make_partial_tail_request(
+    scheduler = _make_hybrid_scheduler()
+    request = _make_hybrid_request(
         scheduler, kv_transfer_params={"max_load_tokens": value}
     )
     _as_mock(scheduler.manager.lookup).return_value = LookupResult.HIT
 
-    assert scheduler.get_num_new_matched_tokens(request, 0) == (28, True)
+    assert scheduler.get_num_new_matched_tokens(request, 0) == (16, True)
 
 
 def test_recurrent_group_unhashed_block_does_not_truncate_load_boundary():
@@ -1901,7 +1389,7 @@ def test_recurrent_group_unhashed_block_does_not_truncate_load_boundary():
     fresh region must start at index 1. The Mamba group's block 0 is non-null and
     unhashed and must be ignored rather than taken as the boundary.
     """
-    scheduler = _make_partial_tail_scheduler()
+    scheduler = _make_hybrid_scheduler()
 
     request = MagicMock()
     request.request_id = "req"
@@ -1945,28 +1433,28 @@ def test_recurrent_group_unhashed_block_does_not_truncate_load_boundary():
 @pytest.mark.parametrize(
     ("recurrent_source", "expected"),
     [
-        ("host", {CacheHitSource.P2P: 16, CacheHitSource.HOST: 12}),
-        ("p2p", {CacheHitSource.P2P: 28}),
-        (None, {CacheHitSource.P2P: 16, CacheHitSource.HOST: 12}),
+        ("host", {CacheHitSource.P2P: 16, CacheHitSource.HOST: 16}),
+        ("p2p", {CacheHitSource.P2P: 32}),
+        (None, {CacheHitSource.P2P: 16, CacheHitSource.HOST: 16}),
     ],
 )
-def test_external_cache_hit_sources_preserve_partial_tail_origin(
+def test_external_cache_hit_sources_preserve_checkpoint_origin(
     recurrent_source, expected
 ):
     """Recurrent state covers the whole prefix; the outermost tier wins."""
-    scheduler = _make_partial_tail_scheduler()
-    request = _make_partial_tail_request(scheduler)
+    scheduler = _make_hybrid_scheduler()
+    request = _make_hybrid_request(scheduler, num_tokens=33)
     req_status = scheduler._req_status["req"]
 
     _as_mock(scheduler.manager.lookup).return_value = LookupResult.HIT
-    assert scheduler._lookup(req_status, probe=scheduler_module._LookupProbe()) == 28
+    assert scheduler._lookup(req_status, probe=scheduler_module._LookupProbe()) == 32
 
     def source_for(key, req_context):
         if get_offload_group_idx(key) == 1:
             assert recurrent_source is not None
             return recurrent_source
         block_hash = get_offload_block_hash(key)
-        return "p2p" if block_hash == b"h3" else "host"
+        return "p2p" if block_hash == b"h0" else "host"
 
     recurrent_block = KVCacheBlock(41)
     if recurrent_source is None:
@@ -1981,14 +1469,13 @@ def test_external_cache_hit_sources_preserve_partial_tail_origin(
                 [KVCacheBlock(0, is_null=True), recurrent_block],
             )
         ),
-        num_external_tokens=28,
+        num_external_tokens=32,
     )
     req_status.load_sources = {
         key: source_for(key, req_status.make_req_context())
         for _, _, key in req_status.load_key_ranges
     }
-    assert req_status.partial_tail_boundary is None
-    assert scheduler.get_external_cache_hit_sources(request, 28) == expected
+    assert scheduler.get_external_cache_hit_sources(request, 32) == expected
 
 
 @pytest.mark.parametrize(
@@ -2086,8 +1573,8 @@ def test_external_cache_hit_sources_reconcile_different_group_chunk_sizes(
     ],
 )
 def test_external_cache_hit_sources_range_boundaries(ranges, expected):
-    scheduler = _make_partial_tail_scheduler()
-    request = _make_partial_tail_request(scheduler)
+    scheduler = _make_hybrid_scheduler()
+    request = _make_hybrid_request(scheduler)
     state = scheduler._req_status[request.request_id]
     state.num_locally_computed_tokens = 4
     for idx, (lo, hi, _) in enumerate(ranges):
@@ -2105,8 +1592,8 @@ def test_external_cache_hit_sources_range_boundaries(ranges, expected):
 
 @pytest.mark.parametrize("source", ["host", "disk", "p2p", "external_unspecified"])
 def test_external_cache_hit_sources_recurrent_only_state(source):
-    scheduler = _make_partial_tail_scheduler(recurrent_only=True)
-    request = _make_partial_tail_request(scheduler)
+    scheduler = _make_hybrid_scheduler(recurrent_only=True)
+    request = _make_hybrid_request(scheduler)
     request.num_prompt_tokens = request.num_tokens = 64
     request.block_hashes[:] = [BlockHash(f"h{i}".encode()) for i in range(4)]
     request.all_token_ids = list(range(64))
@@ -2239,27 +1726,6 @@ def test_external_cache_hit_sources_use_loaded_attention_ranges(
     assert scheduler.get_external_cache_hit_sources(request, 0) == {}
 
 
-@pytest.mark.parametrize("missing_group", [0, 1])
-def test_partial_lookup_requires_every_cache_group(missing_group):
-    """The tail at 28 (h6) needs both the attention and the Mamba key."""
-    scheduler = _make_partial_tail_scheduler()
-    _make_partial_tail_request(scheduler)
-    req_status = scheduler._req_status["req"]
-
-    def lookup(key, req_context):
-        group_idx = get_offload_group_idx(key)
-        block_hash = get_offload_block_hash(key)
-        if group_idx == missing_group and block_hash == b"h6":
-            return LookupResult.MISS
-        if group_idx == 1 and block_hash not in (b"h3", b"h6"):
-            return LookupResult.MISS
-        return LookupResult.HIT
-
-    _as_mock(scheduler.manager.lookup).side_effect = lookup
-    assert scheduler._lookup(req_status, probe=scheduler_module._LookupProbe()) == 16
-    assert req_status.partial_tail_boundary is None
-
-
 def _resident_lookup(hits: dict[int, set[bytes]]):
     """Lookup side effect: HIT iff the key's hash is resident for its group."""
 
@@ -2276,9 +1742,9 @@ def _resident_lookup(hits: dict[int, set[bytes]]):
 
 @pytest.mark.cpu_test
 def test_commit_refusal_prefills_without_preparing_a_load():
-    scheduler = _make_partial_tail_scheduler()
-    request, req_status = _make_anchored_partial_tail_request(
-        scheduler, {0: {b"h3", b"h4", b"h6"}, 1: {b"h4", b"h6"}}
+    scheduler = _make_hybrid_scheduler()
+    request, req_status = _make_resident_hybrid_request(
+        scheduler, {0: {b"h0"}, 1: {b"h0"}}
     )
     manager = scheduler.manager
     _as_mock(manager.commit_hits).return_value = None
@@ -2291,10 +1757,8 @@ def test_commit_refusal_prefills_without_preparing_a_load():
 def test_committed_set_must_be_readable_before_the_hit_is_reported():
     """A committed key the walk saw pending defers the request without any
     extra lookup; the next walk that sees the set readable loads it."""
-    scheduler = _make_partial_tail_scheduler()
-    request, _ = _make_anchored_partial_tail_request(
-        scheduler, {0: {b"h3", b"h4", b"h6"}, 1: {b"h4", b"h6"}}
-    )
+    scheduler = _make_hybrid_scheduler()
+    request, _ = _make_resident_hybrid_request(scheduler, {0: {b"h0"}, 1: {b"h0"}})
     manager = scheduler.manager
     readable = False
 
@@ -2363,7 +1827,6 @@ def test_zero_hit_after_deferred_commit_releases_pins(tmp_path):
     vllm_config.num_hash_lookahead_tokens = 0
     vllm_config.kv_events_config = None
     kv_config = _make_kv_cache_config()
-    kv_config.cache_hit_alignment_tokens = None
 
     page = mmap.PAGESIZE
     region = SharedOffloadRegion(
@@ -2410,7 +1873,6 @@ def test_zero_hit_after_deferred_commit_releases_pins(tmp_path):
         manager.complete_store(keys[:1], producer, trigger=trigger, success=False)
         assert scheduler.get_num_new_matched_tokens(request, 0) == (0, False)
         assert req_status.load_sources == {}
-        assert req_status.partial_tail_boundary is None
         assert primary.is_evictable(keys[1])
         scheduler._release_step()
 
@@ -2431,9 +1893,9 @@ def test_zero_hit_after_deferred_commit_releases_pins(tmp_path):
 
 @pytest.mark.cpu_test
 def test_skip_reading_after_deferred_commit_releases_commit():
-    scheduler = _make_partial_tail_scheduler()
-    request, req_status = _make_anchored_partial_tail_request(
-        scheduler, {0: {b"h3", b"h4", b"h6"}, 1: {b"h4", b"h6"}}
+    scheduler = _make_hybrid_scheduler()
+    request, req_status = _make_resident_hybrid_request(
+        scheduler, {0: {b"h0"}, 1: {b"h0"}}
     )
     manager = scheduler.manager
     scheduler._lookup = lambda rs, max_new=None, *, probe: 10  # type: ignore[method-assign]
@@ -2445,21 +1907,19 @@ def test_skip_reading_after_deferred_commit_releases_commit():
     assert req_status.load_sources
 
     request.skip_reading_external_kv = True
-    req_status.partial_tail_boundary = 10
     _as_mock(manager.commit_hits).reset_mock()
     assert scheduler.get_num_new_matched_tokens(request, 0) == (0, False)
     _as_mock(manager.commit_hits).assert_called_once_with(
         (), req_status.make_req_context()
     )
     assert req_status.load_sources == {}
-    assert req_status.partial_tail_boundary is None
 
 
 @pytest.mark.cpu_test
 def test_empty_commit_keys_after_deferred_commit_releases_commit():
-    scheduler = _make_partial_tail_scheduler()
-    request, req_status = _make_anchored_partial_tail_request(
-        scheduler, {0: {b"h3", b"h4", b"h6"}, 1: {b"h4", b"h6"}}
+    scheduler = _make_hybrid_scheduler()
+    request, req_status = _make_resident_hybrid_request(
+        scheduler, {0: {b"h0"}, 1: {b"h0"}}
     )
     manager = scheduler.manager
     commit_key = make_offload_key(b"h3", 0)
@@ -2476,14 +1936,13 @@ def test_empty_commit_keys_after_deferred_commit_releases_commit():
         (), req_status.make_req_context()
     )
     assert req_status.load_sources == {}
-    assert req_status.partial_tail_boundary is None
 
 
 @pytest.mark.cpu_test
 def test_cold_zero_hit_and_deferred_none_preserve_commit_contract():
-    scheduler = _make_partial_tail_scheduler()
-    request, req_status = _make_anchored_partial_tail_request(
-        scheduler, {0: {b"h3", b"h4", b"h6"}, 1: {b"h4", b"h6"}}
+    scheduler = _make_hybrid_scheduler()
+    request, req_status = _make_resident_hybrid_request(
+        scheduler, {0: {b"h0"}, 1: {b"h0"}}
     )
     manager = scheduler.manager
 
@@ -2519,101 +1978,25 @@ def _stub_prefix_hits(num_hits: int | None):
     return lookup
 
 
-def _make_anchored_partial_tail_request(scheduler, hits, num_tokens=30):
+def _make_resident_hybrid_request(scheduler, hits, num_tokens=30):
     """16-token chunks, hash 4: FA chunk [0,16) is h3, [16,32) is h7; a
     30-token prompt's tail at 28 is h6. `hits` holds what each group has
     resident; a recurrent group typically has its state only at the producer's
     tail, never at a chunk boundary.
     """
-    request = _make_partial_tail_request(scheduler, num_tokens=num_tokens)
+    request = _make_hybrid_request(scheduler, num_tokens=num_tokens)
     req_status = scheduler._req_status["req"]
     _as_mock(scheduler.manager.lookup).side_effect = _resident_lookup(hits)
     return request, req_status
 
 
 @pytest.mark.cpu_test
-def test_partial_lookup_anchors_on_full_attention_prefix():
-    # No recurrent state at the chunk boundary 16, the common case: the search
-    # must still find the tail at 28 from the full-attention prefix alone.
-    scheduler = _make_partial_tail_scheduler()
-    _, req_status = _make_anchored_partial_tail_request(
-        scheduler, {0: {b"h3", b"h6"}, 1: {b"h6"}}
-    )
-    assert scheduler._lookup(req_status, probe=scheduler_module._LookupProbe()) == 28
-    assert req_status.partial_tail_boundary == 28
-
-
-@pytest.mark.cpu_test
-def test_partial_lookup_anchor_loads_only_verified_chunks():
-    scheduler = _make_partial_tail_scheduler()
-    request, req_status = _make_anchored_partial_tail_request(
-        scheduler, {0: {b"h3", b"h6"}, 1: {b"h6"}}
-    )
-    assert scheduler._lookup(req_status, probe=scheduler_module._LookupProbe()) == 28
-    scheduler.update_state_after_alloc(
-        request,
-        KVCacheBlocks(
-            (
-                [KVCacheBlock(31), KVCacheBlock(32)],
-                [KVCacheBlock(0, is_null=True), KVCacheBlock(41)],
-            )
-        ),
-        num_external_tokens=28,
-    )
-    [load_job] = scheduler._current_batch_load_jobs.values()
-    src_spec = load_job.src_spec
-    assert isinstance(src_spec, MockLoadStoreSpec)
-    assert [
-        (get_offload_group_idx(key), get_offload_block_hash(key))
-        for key in src_spec.offload_keys
-    ] == [(0, b"h3"), (0, b"h6"), (1, b"h6")]
-    assert isinstance(load_job.dst_spec, GPULoadStoreSpec)
-    assert load_job.dst_spec.block_ids.tolist() == [31, 32, 41]
-    assert load_job.dst_spec.group_sizes == [2, 1]
-    assert load_job.dst_spec.block_indices == [0, 1]
-
-
-@pytest.mark.cpu_test
-def test_partial_lookup_returns_zero_without_stored_tail():
-    scheduler = _make_partial_tail_scheduler()
-    _, req_status = _make_anchored_partial_tail_request(
-        scheduler, {0: {b"h3"}, 1: set()}
-    )
-    assert scheduler._lookup(req_status, probe=scheduler_module._LookupProbe()) == 0
-    assert req_status.partial_tail_boundary is None
-
-
-@pytest.mark.cpu_test
-@pytest.mark.parametrize(
-    "pending_result", [LookupResult.RETRY, LookupResult.HIT_PENDING]
-)
-@pytest.mark.parametrize(
-    "required_result,expected", [(LookupResult.HIT, None), (LookupResult.MISS, 0)]
-)
-def test_partial_lookup_defers_only_for_viable_pending_boundary(
-    pending_result, required_result, expected
-):
-    scheduler = _make_partial_tail_scheduler()
-    request, _ = _make_anchored_partial_tail_request(scheduler, {0: set(), 1: set()})
-
-    def lookup(key, req_context):
-        if req_context.get_offload_key_position(key) == 12:
-            return (
-                pending_result if get_offload_group_idx(key) == 0 else required_result
-            )
-        return LookupResult.MISS
-
-    _as_mock(scheduler.manager.lookup).side_effect = lookup
-    assert scheduler.get_num_new_matched_tokens(request, 0) == (expected, False)
-
-
-@pytest.mark.cpu_test
 def test_deferred_load_keeps_its_plan_live():
     """An accepted async load whose callback the core defers keeps its plan
     live, so the end-of-step hook does not release the pins it will rely on."""
-    scheduler = _make_partial_tail_scheduler()
-    request, req_status = _make_anchored_partial_tail_request(
-        scheduler, {0: {b"h3", b"h4", b"h6"}, 1: {b"h4", b"h6"}}
+    scheduler = _make_hybrid_scheduler()
+    request, req_status = _make_resident_hybrid_request(
+        scheduler, {0: {b"h0"}, 1: {b"h0"}}
     )
     _as_mock(scheduler.manager.commit_hits).return_value = {
         make_offload_key(b"h3", 0): CacheHitSource.HOST
@@ -2635,9 +2018,9 @@ def test_deferred_load_keeps_its_plan_live():
 @pytest.mark.cpu_test
 def test_commit_map_becomes_the_load_sources():
     """The hit-source metrics read the provenance the commit returned."""
-    scheduler = _make_partial_tail_scheduler()
-    request, req_status = _make_anchored_partial_tail_request(
-        scheduler, {0: {b"h3", b"h4", b"h6"}, 1: {b"h4", b"h6"}}
+    scheduler = _make_hybrid_scheduler()
+    request, req_status = _make_resident_hybrid_request(
+        scheduler, {0: {b"h0"}, 1: {b"h0"}}
     )
     sources = {make_offload_key(b"h3", 0): CacheHitSource.DISK}
     _as_mock(scheduler.manager.commit_hits).return_value = sources
@@ -2649,9 +2032,9 @@ def test_commit_map_becomes_the_load_sources():
 @pytest.mark.cpu_test
 def test_zero_external_tokens_releases_plan_without_prepare_load():
     """No hits means no load: release the commit, never prepare a load."""
-    scheduler = _make_partial_tail_scheduler()
-    request, req_status = _make_anchored_partial_tail_request(
-        scheduler, {0: {b"h3", b"h4", b"h6"}, 1: {b"h4", b"h6"}}
+    scheduler = _make_hybrid_scheduler()
+    request, req_status = _make_resident_hybrid_request(
+        scheduler, {0: {b"h0"}, 1: {b"h0"}}
     )
     prepare_load = MagicMock(wraps=scheduler.manager.prepare_load)
     _as_mock(scheduler.manager).prepare_load = prepare_load
@@ -2667,282 +2050,6 @@ def test_zero_external_tokens_releases_plan_without_prepare_load():
     commit_hits.assert_called_once_with((), req_status.make_req_context())
     prepare_load.assert_not_called()
     assert req_status.load_sources == {}
-    assert req_status.partial_tail_boundary is None
-
-
-@pytest.mark.cpu_test
-def test_partial_lookup_requires_resident_full_attention_prefix():
-    # Tail keys resident but the chunk [0,16) was evicted: reporting the tail
-    # would make the load request a missing chunk.
-    scheduler = _make_partial_tail_scheduler()
-    _, req_status = _make_anchored_partial_tail_request(
-        scheduler, {0: {b"h6"}, 1: {b"h6"}}
-    )
-    assert scheduler._lookup(req_status, probe=scheduler_module._LookupProbe()) == 0
-    assert req_status.partial_tail_boundary is None
-
-
-@pytest.mark.cpu_test
-def test_partial_lookup_prefers_tail_over_aligned_recurrent_state():
-    scheduler = _make_partial_tail_scheduler()
-    _, req_status = _make_anchored_partial_tail_request(
-        scheduler, {0: {b"h3", b"h6"}, 1: {b"h3", b"h6"}}
-    )
-    assert scheduler._lookup(req_status, probe=scheduler_module._LookupProbe()) == 28
-
-
-@pytest.mark.cpu_test
-def test_partial_lookup_defers_while_anchor_chunk_is_loading():
-    scheduler = _make_partial_tail_scheduler()
-    _, req_status = _make_anchored_partial_tail_request(
-        scheduler, {0: {b"h3", b"h6"}, 1: {b"h6"}}
-    )
-    assert scheduler._chunks_being_loaded is not None
-    scheduler._chunks_being_loaded.add(req_status.group_states[0].offload_keys[0])
-    assert scheduler._lookup(req_status, probe=scheduler_module._LookupProbe()) is None
-    assert req_status.partial_tail_boundary is None
-
-
-@pytest.mark.cpu_test
-def test_partial_lookup_finds_a_tail_above_a_pending_anchor_chunk():
-    # The full-attention anchor chunk is present but not readable yet. The tail
-    # beyond it is still found and counted in the hit.
-    scheduler = _make_partial_tail_scheduler()
-    _, req_status = _make_anchored_partial_tail_request(
-        scheduler, {0: {b"h6"}, 1: {b"h6"}}
-    )
-    resident = _as_mock(scheduler.manager.lookup).side_effect
-
-    def lookup(key, req_context):
-        if get_offload_group_idx(key) == 0 and get_offload_block_hash(key) == b"h3":
-            return LookupResult.HIT_PENDING
-        return resident(key, req_context)
-
-    _as_mock(scheduler.manager.lookup).side_effect = lookup
-    assert scheduler._lookup(req_status, probe=scheduler_module._LookupProbe()) == 28
-    assert req_status.partial_tail_boundary == 28
-
-
-@pytest.mark.cpu_test
-def test_partial_lookup_anchor_spans_multiple_complete_chunks():
-    # 46-token prompt: chunks [0,16) and [16,32) resident, tail at 44, no
-    # recurrent state at 16 or 32. The bug as seen in production: the tail
-    # lies beyond the first chunk and the complete-chunk anchor is 0.
-    scheduler = _make_partial_tail_scheduler()
-    _, req_status = _make_anchored_partial_tail_request(
-        scheduler, {0: {b"h3", b"h7", b"h10"}, 1: {b"h10"}}, num_tokens=46
-    )
-    assert scheduler._lookup(req_status, probe=scheduler_module._LookupProbe()) == 44
-    assert req_status.partial_tail_boundary == 44
-
-
-@pytest.mark.cpu_test
-def test_partial_lookup_anchor_honours_max_num_new_tokens():
-    scheduler = _make_partial_tail_scheduler()
-    request, _ = _make_anchored_partial_tail_request(
-        scheduler, {0: {b"h3", b"h4", b"h6"}, 1: {b"h4", b"h6"}}
-    )
-    # tails at 20 and 28 are both resident; the cap admits only 20
-    assert scheduler.get_num_new_matched_tokens(request, 0, max_num_new_tokens=20) == (
-        20,
-        True,
-    )
-    assert scheduler._req_status["req"].partial_tail_boundary == 20
-
-
-@pytest.mark.cpu_test
-def test_partial_lookup_anchor_after_gpu_prefix_hit():
-    # The first chunk is already on the GPU; the anchor starts there and the
-    # tail is found without any recurrent state at the chunk boundary.
-    scheduler = _make_partial_tail_scheduler()
-    request, _ = _make_anchored_partial_tail_request(
-        scheduler, {0: {b"h6"}, 1: {b"h6"}}
-    )
-    assert scheduler.get_num_new_matched_tokens(request, 16) == (12, True)
-    assert scheduler._req_status["req"].partial_tail_boundary == 28
-
-
-@pytest.mark.parametrize(
-    "num_tokens,max_new_tokens,pending_anchor,expected_hit",
-    [
-        (46, None, False, 28),
-        (32, None, False, 28),
-        (46, 28, False, 28),
-        (46, None, True, 28),
-        (30, None, True, 12),
-    ],
-)
-@pytest.mark.cpu_test
-def test_partial_lookup_keeps_tail_below_longer_attention_prefix(
-    num_tokens, max_new_tokens, pending_anchor, expected_hit
-):
-    """A sibling's longer attention prefix must not hide a reusable tail."""
-    config = create_vllm_config(
-        kv_connector="OffloadingConnector",
-        kv_role="kv_both",
-        kv_connector_extra_config={"cpu_bytes_to_use": 1 << 20},
-    )
-    config.cache_config.prefix_match_unit = 4
-    kv_config = _make_mamba_hybrid_kv_cache_config()
-    kv_config.cache_hit_alignment_tokens = 4
-    kv_config = as_single_stage(kv_config)
-    spec = CPUOffloadingSpec(build_offloading_config(config, kv_config))
-    scheduler = OffloadingConnectorScheduler(spec, config, kv_config)
-    request = create_request(num_tokens=num_tokens, block_size=4)
-    scheduler.on_new_request(request)
-    context = scheduler._req_status[request.request_id].make_req_context()
-    positions = [(0, 16), (0, 32), (0, 28), (1, 16), (1, 28)]
-    if expected_hit < 16:
-        positions = [(0, expected_hit), (1, expected_hit)]
-    keys = [
-        make_offload_key(request.block_hashes[boundary // 4 - 1], group)
-        for group, boundary in positions
-    ]
-    pending_boundary = 16 if expected_hit < 16 else 32
-    pending_key = make_offload_key(request.block_hashes[pending_boundary // 4 - 1], 0)
-    ready_keys = [key for key in keys if not pending_anchor or key != pending_key]
-    assert isinstance(scheduler.manager, CPUOffloadingManager)
-    store = scheduler.manager.prepare_store(
-        ready_keys, context, trigger=StoreTrigger.ON_COMPUTE
-    )
-    assert store is not None
-    scheduler.manager.complete_store(
-        store.keys_to_store, context, trigger=StoreTrigger.ON_COMPUTE
-    )
-    if pending_anchor:
-        assert (
-            scheduler.manager.prepare_store(
-                [pending_key], context, trigger=StoreTrigger.ON_COMPUTE
-            )
-            is not None
-        )
-
-    assert scheduler.get_num_new_matched_tokens(
-        request, 0, max_num_new_tokens=max_new_tokens
-    ) == (expected_hit, True)
-
-
-def test_partial_lookup_after_recurrent_group_tightens_hit():
-    """A recurrent miss tightens the complete hit before partial-tail lookup."""
-    scheduler = _make_partial_tail_scheduler()
-    request = _make_partial_tail_request(scheduler)
-    request.num_prompt_tokens = request.num_tokens = 62
-    request.block_hashes[:] = [BlockHash(f"h{i}".encode()) for i in range(15)]
-    request.all_token_ids = list(range(62))
-    req_status = scheduler._req_status["req"]
-    req_status.num_locally_computed_tokens = 0
-    lookups = []
-
-    def lookup(key, req_context):
-        group_idx = get_offload_group_idx(key)
-        block_hash = get_offload_block_hash(key)
-        lookups.append(f"{group_idx}{block_hash.decode()}")
-        ready = group_idx == 0 or block_hash in (b"h3", b"h6")
-        return LookupResult.HIT if ready else LookupResult.MISS
-
-    _as_mock(scheduler.manager.lookup).side_effect = lookup
-    assert scheduler._lookup(req_status, probe=scheduler_module._LookupProbe()) == 28
-    assert req_status.partial_tail_boundary == 28
-    assert lookups.count("0h7") == 1
-
-    scheduler.update_state_after_alloc(
-        request,
-        KVCacheBlocks(
-            (
-                [KVCacheBlock(31), KVCacheBlock(32)],
-                [
-                    KVCacheBlock(0, is_null=True),
-                    KVCacheBlock(41),
-                ],
-            )
-        ),
-        num_external_tokens=28,
-    )
-    [load_job_id] = scheduler._current_batch_load_jobs
-    assert {
-        (get_offload_group_idx(key), get_offload_block_hash(key))
-        for key in scheduler._job_statuses[load_job_id].keys
-    } == {(0, b"h3"), (0, b"h6"), (1, b"h6")}
-
-
-@pytest.mark.parametrize("cow_on_completion_step", [False, True])
-def test_partial_tail_round_trip_serves_mamba_checkpoint(cow_on_completion_step):
-    """Store, finish and reload a hash-ready Mamba partial checkpoint."""
-    scheduler = _make_partial_tail_scheduler()
-    stored: set = set()
-    _as_mock(scheduler.manager.lookup).side_effect = lambda key, req_context: (
-        LookupResult.HIT if key in stored else LookupResult.MISS
-    )
-    _as_mock(scheduler.manager.prepare_store).side_effect = (
-        lambda keys, req_context, trigger, **_: generate_store_output(keys)
-    )
-
-    def run_step(num_scheduled_tokens, handoffs=None, finished=()):
-        output = SchedulerOutput.make_empty()
-        output.num_scheduled_tokens = num_scheduled_tokens
-        output.finished_req_ids = set(finished)
-        if handoffs is not None:
-            output.kv_connector_block_state = KVConnectorBlockState(
-                req_ids=set(),
-                resolve_block_ids={}.__getitem__,
-                boundary_state_offloads=handoffs,
-            )
-        meta = scheduler.build_connector_meta(output)
-        assert isinstance(meta, OffloadingConnectorMetadata)
-        for job_id in meta.store_jobs:
-            stored.update(scheduler._job_statuses[job_id].keys)
-        scheduler.update_connector_output(
-            KVConnectorOutput(
-                kv_connector_worker_meta=OffloadingWorkerMetadata(
-                    completed_jobs={job_id: 1 for job_id in meta.store_jobs}
-                )
-            )
-        )
-
-    producer = _make_partial_tail_request(scheduler)
-    producer.num_computed_tokens = 0
-    producer.status = RequestStatus.RUNNING
-    assert scheduler.get_num_new_matched_tokens(producer, 0) == (0, False)
-    producer_status = scheduler._req_status["req"]
-    producer_status.group_states[0].block_ids[:] = [11, 12]
-    producer_status.group_states[1].block_ids[:] = [0, 21]
-    if cow_on_completion_step:
-        run_step({"req": 28})
-        producer.num_computed_tokens = 28
-        run_step({"req": 2}, handoffs={"req": [(1, 99, 28)]})
-        producer.num_computed_tokens = 30
-    else:
-        run_step({"req": 30})
-        producer.num_computed_tokens = 30
-        run_step({"req": 1}, handoffs={"req": [(1, 99, 28)]})
-    producer.is_finished.return_value = True
-    scheduler.request_finished(producer, ([],))
-    run_step({}, finished={"req"})
-
-    stored_positions = {
-        (get_offload_group_idx(key), get_offload_block_hash(key)) for key in stored
-    }
-    assert stored_positions == {(0, b"h3"), (0, b"h6"), (1, b"h6")}
-
-    consumer = _make_partial_tail_request(scheduler, request_id="resend")
-    # The prompt tail extends a locally available complete prefix.
-    scheduler._req_status["resend"].num_locally_computed_tokens = 16
-    assert scheduler.get_num_new_matched_tokens(consumer, 16) == (12, True)
-    scheduler.update_state_after_alloc(
-        consumer,
-        KVCacheBlocks(
-            (
-                [KVCacheBlock(31), KVCacheBlock(32)],
-                [KVCacheBlock(0, is_null=True), KVCacheBlock(41)],
-            )
-        ),
-        num_external_tokens=12,
-    )
-    [load_job_id] = scheduler._current_batch_load_jobs
-    assert scheduler._job_statuses[load_job_id].keys == (
-        make_offload_key(b"h6", 0),
-        make_offload_key(b"h6", 1),
-    )
 
 
 def _make_tiering_engine_scheduler(secondary_tiers: list[dict[str, Any]]):
@@ -3285,7 +2392,6 @@ def _make_dense_drain_scheduler(
     4-token blocks."""
     vllm_config = _make_vllm_config(extra_config={"blocks_per_chunk": blocks_per_chunk})
     vllm_config.cache_config.block_size = 4
-    vllm_config.cache_config.prefix_match_unit = 4
     vllm_config.cache_config.prefix_cache_retention_interval = retention_interval
     vllm_config.speculative_config = None
     vllm_config.num_hash_lookahead_tokens = 0
@@ -3325,7 +2431,7 @@ def _finish_drain_request(
     first_block_id: int = 11,
 ):
     num_tokens = num_chunks * blocks_per_chunk * 4
-    request = _make_partial_tail_request(
+    request = _make_hybrid_request(
         scheduler, request_id=request_id, num_tokens=num_tokens
     )
     request.num_computed_tokens = num_tokens
@@ -3371,7 +2477,7 @@ def test_drain_drops_a_chunk_whose_middle_block_was_reused():
     # this step. The chunk must be dropped even though its last block is not.
     finish = SchedulerOutput.make_empty()
     finish.finished_req_ids = {"req"}
-    finish.new_block_ids_to_zero = [15]
+    finish.new_block_ids_to_zero = ([15],)
     assert _drain_step(scheduler, finish) == ([StoreTrigger.ON_COMPUTE], [[11, 12, 13]])
 
     assert _drain_step(scheduler, SchedulerOutput.make_empty()) == (
@@ -3399,7 +2505,7 @@ def _declining_drains(scheduler, num_steps: int, drain_capacity=lambda: 0):
 
     Returns a step function: it runs one step, finishing `finished` on it, and
     returns the step's store jobs."""
-    other = _make_partial_tail_request(
+    other = _make_hybrid_request(
         scheduler, request_id="other", num_tokens=4 * num_steps
     )
     scheduler._req_status["other"].group_states[0].block_ids[:] = list(
@@ -3496,7 +2602,7 @@ def test_drain_outlasts_idle_steps_waiting_on_a_store():
     store, and stores its tail once the store completes."""
     scheduler = _make_dense_drain_scheduler()
     _finish_drain_request(scheduler, num_chunks=2)
-    other = _make_partial_tail_request(scheduler, request_id="other", num_tokens=8)
+    other = _make_hybrid_request(scheduler, request_id="other", num_tokens=8)
     other.num_computed_tokens = 0
     scheduler._req_status["other"].group_states[0].block_ids[:] = [21, 22]
 
@@ -3540,49 +2646,13 @@ def test_drain_outlasts_idle_steps_waiting_on_a_store():
     )
 
 
-def test_handoff_partial_tail_skips_a_zeroed_source():
-    """A finish-step reuse can zero a partial-tail source block. The hand-off
-    store must skip it rather than assert."""
-    scheduler = _make_partial_tail_scheduler()
-    request = _make_partial_tail_request(scheduler)
-    request.num_computed_tokens = 30
-    request.status = RequestStatus.FINISHED_STOPPED
-    request.is_finished.return_value = True
-    req_status = scheduler._req_status["req"]
-    req_status.group_states[0].block_ids[:] = [11, 12]
-    req_status.group_states[1].block_ids[:] = [0, 21]
-    _as_mock(scheduler.manager.prepare_store).side_effect = (
-        lambda keys, req_context, trigger, **_: generate_store_output(keys)
-    )
-    scheduler.request_finished(request, ([],))
-
-    output = SchedulerOutput.make_empty()
-    output.finished_req_ids = {"req"}
-    # Block 12 is the full-attention source of the boundary at token 28, and
-    # core hands it to another request this step.
-    output.new_block_ids_to_zero = [12]
-    output.kv_connector_block_state = KVConnectorBlockState(
-        req_ids=set(),
-        resolve_block_ids={}.__getitem__,
-        boundary_state_offloads={"req": [(1, 99, 28)]},
-    )
-    meta = scheduler.build_connector_meta(output)
-    assert isinstance(meta, OffloadingConnectorMetadata)
-    stored = [
-        job.src_spec.block_ids.tolist()
-        for job in meta.store_jobs.values()
-        if isinstance(job.src_spec, GPULoadStoreSpec)
-    ]
-    assert stored == [[11]]
-
-
 def test_store_completion_retries_a_stalled_drain():
     """A completion can free tier room, so it wakes a drain that just
     declined rather than letting the engine quiesce."""
     scheduler = _make_dense_drain_scheduler()
     _finish_drain_request(scheduler, num_chunks=2)
     # A running request whose store job completes after the drain declines.
-    other = _make_partial_tail_request(scheduler, request_id="other", num_tokens=8)
+    other = _make_hybrid_request(scheduler, request_id="other", num_tokens=8)
     other.num_computed_tokens = 0
     other_status = scheduler._req_status["other"]
     other_status.group_states[0].block_ids[:] = [21, 22]
@@ -3746,27 +2816,18 @@ def test_drain_stores_what_fits_beside_the_requests_own_chunks(async_scheduling)
         scheduler.shutdown()
 
 
-def test_partially_stored_handoff_is_reported():
-    """A hand-off is offered once, so keys the manager leaves are a loss."""
-    scheduler = _make_partial_tail_scheduler()
-    _make_partial_tail_request(scheduler)
-    req_status = scheduler._req_status["req"]
-    req_status.group_states[0].block_ids[:] = [11, 12]
-    req_status.group_states[1].block_ids[:] = [0, 21]
-    _as_mock(scheduler.manager.prepare_store).side_effect = _consume_at_most([1])
-
+def test_handoff_reports_allocation_failure():
+    scheduler = _make_hybrid_scheduler()
+    _make_hybrid_request(scheduler)
+    _as_mock(scheduler.manager.prepare_store).return_value = None
     output = SimpleNamespace(
         kv_connector_block_state=KVConnectorBlockState(
             req_ids=set(),
             resolve_block_ids={}.__getitem__,
-            boundary_state_offloads={"req": [(1, 99, 28)]},
+            boundary_state_offloads={"req": [(1, 99, 16)]},
         )
     )
-    jobs = _partial_tail_store_jobs(scheduler, output)
-
-    [job] = jobs.values()
-    assert isinstance(job.src_spec, GPULoadStoreSpec)
-    assert job.src_spec.block_ids.tolist() == [12]
+    assert not _handoff_store_jobs(scheduler, output)
     reduced = scheduler._connector_stats.reduce()
     assert reduced[_ConnectorMetricName.ALLOCATION_FAILURE] == 1
 
@@ -4618,8 +3679,7 @@ def test_request_preemption(request_runner, async_scheduling: bool, cpu_hit: boo
         blocks_per_chunk=blocks_per_chunk,
     )
 
-    free_block_queue = runner.scheduler.kv_cache_manager.block_pool.free_block_queue
-    num_free_blocks_empty = free_block_queue.num_free_blocks
+    pool = runner.scheduler.kv_cache_manager.block_pool
 
     # 2 blocks, store all, without flushing
     # blocks = [0, 1, 2], [3, 4, 5]
@@ -4642,7 +3702,7 @@ def test_request_preemption(request_runner, async_scheduling: bool, cpu_hit: boo
     )
 
     # simulate KV cache running out of space
-    free_block_queue.num_free_blocks = 0
+    reserved = pool.get_new_blocks(pool.get_num_free_blocks())
 
     # request should be preempted now
     runner.run(
@@ -4653,7 +3713,7 @@ def test_request_preemption(request_runner, async_scheduling: bool, cpu_hit: boo
     )
 
     # restore KV cache space and reset GPU prefix cache
-    free_block_queue.num_free_blocks = num_free_blocks_empty
+    pool.free_blocks(reserved)
     runner.scheduler.reset_prefix_cache()
 
     runner.manager.prepare_store.side_effect = lambda keys, req_context, trigger, **_: (
@@ -6352,7 +5412,7 @@ def test_hisparse_host_block_id_does_not_flush_gpu_store(async_scheduling):
         hisparse_host_num_blocks=2,
     )
     scheduler = create_scheduler(
-        config, kv_cache_config=kv_cache_config, hash_block_size=4
+        config, kv_cache_config=kv_cache_config, scheduler_block_size=4
     )
     get_hisparse_coordinator(scheduler.kv_cache_manager)
     connector = scheduler.connector
@@ -6382,7 +5442,7 @@ def test_hisparse_host_block_id_does_not_flush_gpu_store(async_scheduling):
     scheduler.finish_requests(request_a.request_id, RequestStatus.FINISHED_STOPPED)
     output = scheduler.schedule()
     scheduler.update_from_output(output, create_model_runner_output(scheduler.running))
-    assert jobs <= offloading._block_id_to_pending_jobs[gpu_block_id]
+    assert jobs <= offloading._block_id_to_pending_jobs[0, gpu_block_id]
 
     request_b = create_request(
         request_id=2, num_tokens=4, common_prefix_len=0, block_size=4
@@ -6426,7 +5486,7 @@ def test_full_attention_pending_store_with_bounded_replay(prefix_tokens):
         kv_cache_tensors=[],
         kv_cache_groups=groups,
     )
-    scheduler = create_scheduler(config, kv_cache_config=cache, hash_block_size=4)
+    scheduler = create_scheduler(config, kv_cache_config=cache, scheduler_block_size=4)
     connector = scheduler.connector
     assert isinstance(connector, OffloadingConnector)
     request_a = create_request(
@@ -6503,7 +5563,6 @@ def test_async_load_fences_block_writes(
     config.scheduler_config.async_scheduling = async_scheduling
     spec = AttentionSpec(block_size=4, num_kv_heads=1, head_size=1, dtype=torch.float32)
     if layout == "gdn-mtp":
-        config.cache_config.prefix_match_unit = 4
         config.cache_config.prefix_cache_retention_interval = None
         set_mtp_config(config)
         spec = replace(spec, dtype=torch.bfloat16)
@@ -6539,9 +5598,8 @@ def test_async_load_fences_block_writes(
         kv_cache_groups=[make_kv_cache_group(["full"], spec), other_group],
     )
     if layout == "gdn-mtp":
-        cache.cache_hit_alignment_tokens = 4
         cache.prefix_cache_retention_interval = None
-    scheduler = create_scheduler(config, kv_cache_config=cache, hash_block_size=4)
+    scheduler = create_scheduler(config, kv_cache_config=cache, scheduler_block_size=4)
     request.addfinalizer(scheduler.shutdown)
     if sync_load:
         # Config turns sync loads off for Mamba models (#70632); force them on
@@ -6610,17 +5668,16 @@ def test_async_load_fences_block_writes(
     assert isinstance(metadata, OffloadingConnectorMetadata)
     ((load_id, load),) = metadata.load_jobs.items()
     assert isinstance(load.dst_spec, GPULoadStoreSpec)
-    _, reserved_group_blocks = scheduler.kv_cache_manager.get_block_ids(
-        consumer.request_id
-    )
+    block_ids = scheduler.kv_cache_manager.get_block_ids(consumer.request_id)
     load_destinations = set(load.dst_spec.block_ids.tolist())
-    reserved_blocks = set(reserved_group_blocks) - load_destinations - {0}
-    overlapping_stores = {
-        store_id
-        for store_id, sources in sources_by_job.items()
-        if sources & reserved_blocks
-    }
-    assert overlapping_stores
+    reserved_blocks = set(block_ids[1]) - load_destinations - {0}
+
+    def overlapping_stores(groups):
+        # The forward can reuse pending sources in either group.
+        writes = set().union(*groups) - load_destinations - {0}
+        return {job for job, sources in sources_by_job.items() if sources & writes}
+
+    assert overlapping_stores([reserved_blocks])
     assert all(
         sources.isdisjoint(load_destinations) for sources in sources_by_job.values()
     )
@@ -6628,14 +5685,16 @@ def test_async_load_fences_block_writes(
         assert layout == "gdn-mtp"
         assert load.sync
         assert consumer.request_id in output.num_scheduled_tokens
-        assert metadata.jobs_to_flush == overlapping_stores
+        assert metadata.jobs_to_flush == overlapping_stores(block_ids)
         return
     assert not load.sync
     assert not output.num_scheduled_tokens
     assert not output.kv_cache_block_copies
     if layout == "mixed-swa":
-        assert reserved_blocks <= set(output.new_block_ids_to_zero or ())
-        assert metadata.jobs_to_flush == overlapping_stores
+        assert reserved_blocks <= {
+            bid for ids in output.new_block_ids_to_zero or () for bid in ids
+        }
+        assert metadata.jobs_to_flush == overlapping_stores(block_ids)
     else:
         assert not output.new_block_ids_to_zero
         assert not metadata.jobs_to_flush
@@ -6662,7 +5721,7 @@ def test_async_load_fences_block_writes(
         assert new_req.replay_start == 4
         assert reserved_blocks.issubset(new_req.block_ids[1])
     assert metadata.jobs_to_flush == (
-        set() if store_finishes_during_load else overlapping_stores
+        set() if store_finishes_during_load else overlapping_stores(new_req.block_ids)
     )
 
 
@@ -7550,8 +6609,7 @@ def test_async_preempt_readmit_before_transfer_output_is_deferred(request_runner
         async_scheduling=True,
         blocks_per_chunk=blocks_per_chunk,
     )
-    free_block_queue = runner.scheduler.kv_cache_manager.block_pool.free_block_queue
-    num_free_blocks_empty = free_block_queue.num_free_blocks
+    pool = runner.scheduler.kv_cache_manager.block_pool
 
     req_id = "0"
     runner.new_request(token_ids=[0] * tokens_per_chunk * 2)
@@ -7573,7 +6631,7 @@ def test_async_preempt_readmit_before_transfer_output_is_deferred(request_runner
         for jid in pending_store_jobs
     )
 
-    free_block_queue.num_free_blocks = 0
+    reserved = pool.get_new_blocks(pool.get_num_free_blocks())
     preempt_output = runner.scheduler.schedule()
     assert preempt_output.preempted_req_ids == {req_id}
     assert preempt_output.kv_connector_metadata is not None
@@ -7582,7 +6640,7 @@ def test_async_preempt_readmit_before_transfer_output_is_deferred(request_runner
 
     # Simulate the async batch-queue window: schedule again before the
     # preemption batch's ModelRunnerOutput is consumed by update_from_output().
-    free_block_queue.num_free_blocks = num_free_blocks_empty
+    pool.free_blocks(reserved)
     assert runner.scheduler.reset_prefix_cache()
     runner.connector_scheduler._maximal_prefix_lookup = _stub_prefix_hits(None)
 
@@ -8061,8 +7119,8 @@ def test_stale_sliding_window_block_after_cache_reset(
     # window and is reused for position 3.
     runner.run(
         decoded_tokens=[0] * block_size,
-        expected_stored=(1, 2, 3),
-        expected_flushed=(1, 2, 3),
+        expected_stored=(0, 1, 2),
+        expected_flushed=(0, 1, 2),
     )
 
     # The GPU prefix cache is busy, but the connector cache is still reset.
@@ -8868,7 +7926,7 @@ def test_request_finished_mixed_full_attn_and_sliding_window(
     runner.run(
         decoded_tokens=[EOS_TOKEN_ID],
         expected_stored=((0, 0), (1, 0)),
-        expected_flushed=((1, 0),),
+        expected_flushed=((0, 0), (1, 0)),
     )
 
     # Verify fence is empty after full lifecycle (cleanup happened).
@@ -9010,26 +8068,29 @@ def test_retention_interval_sparsifies_swa_stores(
     runner.manager.prepare_store.side_effect = lambda keys, req_context, trigger, **_: (
         generate_store_output(keys)
     )
+    # Group 0 (full attn, block_size=16): 4 blocks stored
+    # Group 1 (SWA, block_size=4): 16 blocks total, retention_interval=32
+    #   Dense segment tails (per_segment=32/4=8, need=2):
+    #     blocks 6, 7 and 14, 15
+    #   Replay boundary (num_prompt_tokens-1=63, aligned to 48):
+    #     end=48/4=12, tail blocks 10, 11
+    stored = (
+        (0, 0),
+        (0, 1),
+        (0, 2),
+        (0, 3),
+        (1, 6),
+        (1, 7),
+        (1, 10),
+        (1, 11),
+        (1, 14),
+        (1, 15),
+    )
+    # A decode allocation that reuses a freed SWA slab fences the store.
     runner.run(
         decoded_tokens=[EOS_TOKEN_ID],
-        # Group 0 (full attn, block_size=16): 4 blocks stored
-        # Group 1 (SWA, block_size=4): 16 blocks total, retention_interval=32
-        #   Dense segment tails (per_segment=32/4=8, need=2):
-        #     blocks 6, 7 and 14, 15
-        #   Replay boundary (num_prompt_tokens-1=63, aligned to 48):
-        #     end=48/4=12, tail blocks 10, 11
-        expected_stored=(
-            (0, 0),
-            (0, 1),
-            (0, 2),
-            (0, 3),
-            (1, 6),
-            (1, 7),
-            (1, 10),
-            (1, 11),
-            (1, 14),
-            (1, 15),
-        ),
+        expected_stored=stored,
+        expected_flushed=stored,
     )
 
 
@@ -9098,23 +8159,26 @@ def test_retention_interval_zero_stores_only_replay_boundaries(
     runner.manager.prepare_store.side_effect = lambda keys, req_context, trigger, **_: (
         generate_store_output(keys)
     )
+    # Group 0 (full attn): all 4 blocks stored
+    # Group 1 (SWA): retention_interval=0 -> only replay boundary
+    #   replay boundary = num_prompt_tokens - 1 = 63
+    #   aligned to alignment_tokens=16 -> 48, end=48/4=12
+    #   tail = ceil(8/4) = 2 blocks -> blocks 10, 11
+    # An extension resumes at the prompt end, floored to 64: blocks 14, 15.
+    # With lookahead, the blocks ending at 64 never get a hash (full-attn
+    # block 3 and SWA block 15), so only SWA block 14 is stored.
+    stored = (
+        *[(0, i) for i in range(3 if num_lookahead else 4)],
+        (1, 10),
+        (1, 11),
+        (1, 14),
+        *(() if num_lookahead else ((1, 15),)),
+    )
+    # A decode allocation that reuses a freed SWA slab fences the store.
     runner.run(
         decoded_tokens=[EOS_TOKEN_ID],
-        # Group 0 (full attn): all 4 blocks stored
-        # Group 1 (SWA): retention_interval=0 -> only replay boundary
-        #   replay boundary = num_prompt_tokens - 1 = 63
-        #   aligned to alignment_tokens=16 -> 48, end=48/4=12
-        #   tail = ceil(8/4) = 2 blocks -> blocks 10, 11
-        # An extension resumes at the prompt end, floored to 64: blocks 14, 15.
-        # With lookahead, the blocks ending at 64 never get a hash (full-attn
-        # block 3 and SWA block 15), so only SWA block 14 is stored.
-        expected_stored=(
-            *[(0, i) for i in range(3 if num_lookahead else 4)],
-            (1, 10),
-            (1, 11),
-            (1, 14),
-            *(() if num_lookahead else ((1, 15),)),
-        ),
+        expected_stored=stored,
+        expected_flushed=() if num_lookahead else stored,
     )
 
 
@@ -9125,7 +8189,7 @@ def test_sparse_swa_stores_and_loads_only_reachable_tails(
 ):
     spec_kwargs: dict[str, Any] = dict(num_kv_heads=1, head_size=1, dtype=torch.float32)
     runner = request_runner(
-        block_size=4,
+        block_size=16,
         num_gpu_blocks=200,
         async_scheduling=async_scheduling,
         enable_prefix_caching=enable_prefix_caching,
@@ -9134,7 +8198,7 @@ def test_sparse_swa_stores_and_loads_only_reachable_tails(
             make_kv_cache_group(
                 ["conv"],
                 SparseSlidingWindowManager.layer_config(
-                    AttentionSpec(block_size=4, **spec_kwargs),
+                    AttentionSpec(block_size=16, **spec_kwargs),
                     sliding_window=4,
                     max_in_flight_steps=2,
                 ),
@@ -9162,7 +8226,7 @@ def test_sparse_swa_stores_and_loads_only_reachable_tails(
     runner.new_request(token_ids=prompt)
     runner.run(
         decoded_tokens=[EOS_TOKEN_ID],
-        expected_stored=(*((0, i) for i in range(6)), (1, 23)),
+        expected_stored=(*((0, i) for i in range(6)), (1, 5)),
         post_step_fn=record_conv_block_ids,
     )
     assert 0 in conv_block_ids
@@ -9171,8 +8235,8 @@ def test_sparse_swa_stores_and_loads_only_reachable_tails(
     runner.new_request(token_ids=prompt + list(range(1000, 1040)))
     runner.run(
         decoded_tokens=[EOS_TOKEN_ID],
-        expected_loaded=(*((0, i) for i in range(6)), (1, 23)),
-        expected_stored=((0, 6), (0, 7), (1, 31)),
+        expected_loaded=(*((0, i) for i in range(6)), (1, 5)),
+        expected_stored=((0, 6), (0, 7), (1, 7)),
     )
 
 
@@ -9258,7 +8322,6 @@ class TestMambaHybridOffloadServing:
             extra_config={"self_describing_kv_events": True}
         )
         vllm_config.cache_config.block_size = self.BLOCK
-        vllm_config.cache_config.prefix_match_unit = self.BLOCK
         vllm_config.kv_events_config = KVEventsConfig(
             enable_kv_cache_events=True, publisher="null"
         )
@@ -9352,7 +8415,7 @@ class TestMambaHybridOffloadServing:
                 boundary_state_offloads={"A": [(1, 101, self.MAMBA_BLOCK)]},
             ),
         )
-        _partial_tail_store_jobs(scheduler, out)
+        _handoff_store_jobs(scheduler, out)
         _store_jobs(scheduler, out)
         complete_all_jobs()
 
@@ -9374,78 +8437,6 @@ class TestMambaHybridOffloadServing:
         assert self._roundtrip_served_tokens(self._make_scheduler()) == 16
 
 
-def _make_real_dcp_offload_scheduler(cache_hit_alignment=4, hash_size=4):
-    config = create_vllm_config(
-        kv_connector="OffloadingConnector",
-        kv_role="kv_both",
-        kv_connector_extra_config={"cpu_bytes_to_use": 1 << 20},
-    )
-    config.cache_config.prefix_match_unit = hash_size
-    config.parallel_config = ParallelConfig(
-        tensor_parallel_size=2, decode_context_parallel_size=2
-    )
-    kv_config = _make_mamba_hybrid_kv_cache_config()
-    kv_config.cache_hit_alignment_tokens = cache_hit_alignment
-    kv_config = as_single_stage(kv_config)
-    spec = CPUOffloadingSpec(build_offloading_config(config, kv_config))
-    return OffloadingConnectorScheduler(spec, config, kv_config)
-
-
-@pytest.mark.parametrize("alignment,enabled", [(4, True), (32, False), (None, False)])
-@pytest.mark.cpu_test
-def test_dcp_partial_tail_follows_core_hit_alignment(alignment, enabled):
-    """CPU tails must use boundaries core's prefix-cache managers can resume."""
-    scheduler = _make_real_dcp_offload_scheduler(alignment)
-    assert scheduler.config.supports_partial_tail is enabled
-
-
-@pytest.mark.cpu_test
-def test_dcp_partial_tail_supports_hash_sized_recurrent_blocks():
-    """DCP still needs tails when hashing equals the unsharded Mamba block."""
-    scheduler = _make_real_dcp_offload_scheduler(16, hash_size=16)
-    assert scheduler.config.supports_partial_tail
-    assert scheduler.config.partial_tail_block_size == 32
-
-
-@pytest.mark.parametrize("split_handoffs", [False, True])
-@pytest.mark.cpu_test
-def test_dcp_partial_tail_store_is_independent_of_handoff_batching(split_handoffs):
-    """Only the prompt checkpoint pairs attention with its recurrent state."""
-    scheduler = _make_real_dcp_offload_scheduler()
-    request = create_request(num_tokens=60, block_size=4)
-    scheduler.on_new_request(request)
-    request.status = RequestStatus.RUNNING
-    handoffs = [(1, 24, 48), (1, 25, 56)]
-    batches = [[entry] for entry in handoffs] if split_handoffs else [handoffs]
-    pairs = []
-    for index, batch in enumerate(batches):
-        output = SchedulerOutput.make_empty()
-        if index == 0:
-            output.scheduled_new_reqs = [
-                NewRequestData.from_request(
-                    request, ([11, 12], [0, 0, 24, 25]), request.prefill_token_ids
-                )
-            ]
-            output.num_scheduled_tokens = {request.request_id: 60}
-            output.total_num_scheduled_tokens = 60
-        output.kv_connector_block_state = KVConnectorBlockState(
-            req_ids=set(),
-            resolve_block_ids={}.__getitem__,
-            boundary_state_offloads={request.request_id: batch},
-        )
-        metadata = scheduler.build_connector_meta(output)
-        for job in metadata.store_jobs.values():
-            source = job.src_spec
-            assert isinstance(source, GPULoadStoreSpec)
-            if list(source.group_sizes) == [1, 1]:
-                pairs.append((source.block_ids.tolist(), source.block_indices))
-
-    assert pairs == [([12, 25], [1, 3])]
-    context = scheduler._req_status[request.request_id].make_req_context()
-    earlier_attention_key = make_offload_key(request.block_hashes[11], 0)
-    assert scheduler.manager.lookup(earlier_attention_key, context) is LookupResult.MISS
-
-
 def _make_lookahead_hybrid_engine(lookahead=1):
     from tests.v1.kv_connector.unit.utils import make_kv_cache_config
 
@@ -9459,7 +8450,6 @@ def _make_lookahead_hybrid_engine(lookahead=1):
         },
     )
     config.scheduler_config.async_scheduling = False
-    config.cache_config.prefix_match_unit = 4
     config.cache_config.prefix_cache_retention_interval = None
     config.cache_config.enable_prefix_caching = True
     set_mtp_config(config, lookahead)
@@ -9469,19 +8459,18 @@ def _make_lookahead_hybrid_engine(lookahead=1):
         enable_prefix_caching=True,
         num_blocks=32,
     )
-    caches.cache_hit_alignment_tokens = 4
     caches.prefix_cache_retention_interval = None
     group = caches.kv_cache_groups[1]
     group.manager_config = group.manager_config.replace_params(
         num_speculative_blocks=1, num_prefill_checkpoint_blocks=1
     )
     init_none_hash(sha256)
-    return create_scheduler(config, kv_cache_config=caches, hash_block_size=4)
+    return create_scheduler(config, kv_cache_config=caches, scheduler_block_size=16)
 
 
 @pytest.mark.parametrize("lookahead", [1, 5])
 @pytest.mark.cpu_test
-def test_lookahead_partial_lookup_uses_available_hashes(lookahead):
+def test_lookahead_lookup_uses_available_hashes(lookahead):
     engine = _make_lookahead_hybrid_engine(lookahead)
     connector = engine.connector
     assert isinstance(connector, OffloadingConnector)
@@ -9490,19 +8479,19 @@ def test_lookahead_partial_lookup_uses_available_hashes(lookahead):
         list(range(44)),
         SamplingParams(max_tokens=1),
         None,
-        block_hasher=get_request_block_hasher(4, sha256, lookahead),
+        block_hasher=get_request_block_hasher(16, sha256, lookahead),
     )
     engine.add_request(request)
     _as_mock(connector.scheduler.manager.lookup).return_value = LookupResult.HIT
     assert connector.get_num_new_matched_tokens(request, 0) == (
-        min(40, len(request.block_hashes) * 4),
+        32,
         True,
     )
 
 
 @pytest.mark.parametrize("lookahead", [1, 5])
 @pytest.mark.cpu_test
-def test_lookahead_partial_store_uses_checkpoint_hash(lookahead):
+def test_lookahead_store_uses_checkpoint_hash(lookahead):
     engine = _make_lookahead_hybrid_engine(lookahead)
     connector = engine.connector
     assert isinstance(connector, OffloadingConnector)
@@ -9512,7 +8501,7 @@ def test_lookahead_partial_store_uses_checkpoint_hash(lookahead):
         list(range(43)),
         SamplingParams(max_tokens=1),
         None,
-        block_hasher=get_request_block_hasher(4, sha256, lookahead),
+        block_hasher=get_request_block_hasher(16, sha256, lookahead),
     )
     engine.add_request(request)
     _as_mock(scheduler.manager.prepare_store).side_effect = lambda keys, ctx, trigger: (
@@ -9533,10 +8522,10 @@ def test_lookahead_partial_store_uses_checkpoint_hash(lookahead):
                 sampled_token_ids=[[99] if final else []],
             ),
         )
-    boundary = 40 if lookahead == 1 else 36
+    boundary = 32
     assert request.is_finished()
     assert all(
-        make_offload_key(request.block_hashes[boundary // 4 - 1], g) in offered
+        make_offload_key(request.block_hashes[boundary // 16 - 1], g) in offered
         for g in [0, 1]
     )
 
@@ -9564,11 +8553,8 @@ def _make_sparse_mamba_offload_engine(
         enable_prefix_caching=True,
     )
     caches.prefix_cache_retention_interval = 0
-    caches.cache_hit_alignment_tokens = 16
     init_none_hash(sha256)
-    return create_scheduler(
-        config, num_blocks=num_blocks, kv_cache_config=caches, hash_block_size=16
-    )
+    return create_scheduler(config, num_blocks=num_blocks, kv_cache_config=caches)
 
 
 def _sparse_mamba_runner_output(request, completed_stores=()):

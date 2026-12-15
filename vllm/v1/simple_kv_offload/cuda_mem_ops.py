@@ -177,10 +177,12 @@ def _copy_flags_for_hip_version(version: int) -> int:
 
 
 class BatchMemcpyParams(NamedTuple):
-    src_bases: np.ndarray  # [num_layers] uint64 — data_ptr per layer
-    dst_bases: np.ndarray  # [num_layers] uint64
-    bpb: np.ndarray  # [num_layers] uint64 — bytes per block
-    num_layers: int
+    src_bases: np.ndarray  # [num_regions] uint64 — data_ptr per region
+    dst_bases: np.ndarray  # [num_regions] uint64
+    src_strides: np.ndarray  # [num_regions] uint64 — bytes between blocks
+    dst_strides: np.ndarray  # [num_regions] uint64
+    sizes: np.ndarray  # [num_regions] uint64 — bytes copied per block
+    group_ids: np.ndarray  # [num_regions] — KV cache group of the region
     # One attributes entry carrying srcAccessOrder. Ignored when num_attrs is
     # 0, which is what ROCm runtimes older than 7.13 require (see
     # _num_attrs_for_hip_version).
@@ -196,9 +198,13 @@ class BatchMemcpyParams(NamedTuple):
 def build_params(
     src_caches: dict[str, torch.Tensor],
     dst_caches: dict[str, torch.Tensor],
+    group_ids: list[int],
     stream: torch.cuda.Stream,
     src_access_order: int = CU_MEMCPY_SRC_ACCESS_ORDER_ANY,
 ) -> BatchMemcpyParams:
+    """Params copying blocks between the same-named `[num_blocks, block]`
+    regions of `src_caches` and `dst_caches`, region `i` holding the blocks of
+    KV cache group `group_ids[i]`."""
     global _batch_memcpy
     if _batch_memcpy is None:
         _batch_memcpy = _resolve_batch_memcpy()
@@ -208,13 +214,14 @@ def build_params(
     src_tensors = list(src_caches.values())
     dst_tensors = list(dst_caches.values())
 
-    src_bases, dst_bases, bpb = [], [], []
+    src_bases, dst_bases, src_strides, dst_strides, sizes = [], [], [], [], []
     for s, d in zip(src_tensors, dst_tensors):
-        s_bpb = s.stride(0) * s.element_size()
-        assert s_bpb == d.stride(0) * d.element_size()
+        assert s[0].nbytes == d[0].nbytes
         src_bases.append(s.data_ptr())
         dst_bases.append(d.data_ptr())
-        bpb.append(s_bpb)
+        src_strides.append(s.stride(0) * s.element_size())
+        dst_strides.append(d.stride(0) * d.element_size())
+        sizes.append(s[0].nbytes)
 
     attrs = _CUmemcpyAttributes(
         srcAccessOrder=src_access_order, flags=_batch_copy_flags
@@ -223,8 +230,10 @@ def build_params(
     return BatchMemcpyParams(
         src_bases=np.array(src_bases, dtype=np.uint64),
         dst_bases=np.array(dst_bases, dtype=np.uint64),
-        bpb=np.array(bpb, dtype=np.uint64),
-        num_layers=len(src_tensors),
+        src_strides=np.array(src_strides, dtype=np.uint64),
+        dst_strides=np.array(dst_strides, dtype=np.uint64),
+        sizes=np.array(sizes, dtype=np.uint64),
+        group_ids=np.array(group_ids),
         attrs=attrs,
         attrs_idx=ctypes.c_size_t(0),
         num_attrs=num_attrs,
@@ -236,27 +245,25 @@ def build_params(
 def copy_blocks(
     src_block_ids: list[int],
     dst_block_ids: list[int],
+    group_ids: list[int],
     params: BatchMemcpyParams,
 ) -> None:
-    """Copy blocks via cuMemcpyBatchAsync / hipMemcpyBatchAsync."""
-    n = len(src_block_ids)
-    if n == 0:
+    """Copy blocks via cuMemcpyBatchAsync / hipMemcpyBatchAsync, each through
+    the regions of its KV cache group in `group_ids`."""
+    src_ids = np.array(src_block_ids, dtype=np.uint64)
+    dst_ids = np.array(dst_block_ids, dtype=np.uint64)
+    # [num_regions, num_blocks]: whether a block is copied through a region.
+    copied = params.group_ids[:, None] == np.array(group_ids)[None, :]
+    src_all = params.src_bases[:, None] + src_ids * params.src_strides[:, None]
+    dst_all = params.dst_bases[:, None] + dst_ids * params.dst_strides[:, None]
+    sz_all = np.broadcast_to(params.sizes[:, None], copied.shape)
+    src_all, dst_all, sz_all = src_all[copied], dst_all[copied], sz_all[copied]
+    total = len(sz_all)
+    if total == 0:
         return
 
     assert _batch_memcpy is not None, "build_params() must run before copy_blocks()"
     fn, _ = _batch_memcpy
-
-    src_ids = np.array(src_block_ids, dtype=np.uint64)
-    dst_ids = np.array(dst_block_ids, dtype=np.uint64)
-
-    src_all = (
-        params.src_bases[:, None] + src_ids[None, :] * params.bpb[:, None]
-    ).ravel()
-    dst_all = (
-        params.dst_bases[:, None] + dst_ids[None, :] * params.bpb[:, None]
-    ).ravel()
-    sz_all = np.repeat(params.bpb, n)
-    total = n * params.num_layers
 
     # Chunk on ROCm: hipMemcpyBatchAsync faults above 8192 descriptors/call.
     # CUDA is uncapped (max_desc == 0) and issues a single call.

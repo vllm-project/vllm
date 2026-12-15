@@ -18,7 +18,6 @@ from tests.v1.core.test_prefix_caching import make_kv_cache_manager
 from tests.v1.core.utils import create_requests, new_kv_cache_group
 from vllm.config.speculative import SpeculativeConfig
 from vllm.config.vllm import VllmConfig
-from vllm.platforms import current_platform
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.single_type_kv_cache_manager import (
@@ -43,11 +42,10 @@ BLOCK_SIZE = 16
 MAX_MODEL_LEN = 1024
 NUM_SPEC_STEPS = 3
 
-# `warmup_kernels` ends on `torch.accelerator.synchronize()`.
-pytestmark = pytest.mark.skipif(
-    not current_platform.is_cuda_alike(),
-    reason="warmup synchronizes on the accelerator",
-)
+
+@pytest.fixture(autouse=True)
+def _mock_accelerator(monkeypatch):
+    monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
 
 
 def _attention_group() -> KVCacheGroup:
@@ -455,7 +453,6 @@ def test_reserved_block_count_matches_real_kv_cache_manager():
     manager = make_kv_cache_manager(
         kv_cache_config,
         max_model_len=MAX_MODEL_LEN,
-        hash_block_size=BLOCK_SIZE,
         enable_caching=False,
     )
     (request,) = create_requests(
@@ -515,7 +512,6 @@ def test_reserved_block_count_scales_dcp_sharded_blocks():
     manager = make_kv_cache_manager(
         kv_cache_config,
         max_model_len=MAX_MODEL_LEN,
-        hash_block_size=BLOCK_SIZE,
         enable_caching=False,
         dcp_world_size=dcp_world_size,
         scheduler_block_size=BLOCK_SIZE * dcp_world_size,
@@ -878,11 +874,9 @@ def test_warmup_block_ids_stay_in_their_pool(
     assert min(pool0_ids) > 0 and max(pool0_ids) < 1024
 
 
-def test_kernel_warmup_wraps_block_ids_in_pools_too_small_for_a_request(
+def test_kernel_warmup_skips_pools_too_small_for_a_request(
     monkeypatch,
 ):
-    """Kernel warmup runs one request even when no pool can hold it; its IDs
-    must wrap within each pool, and it must commit only the committable blocks."""
     device_group = new_kv_cache_group(
         ["layer"],
         AttentionSpec(block_size=1, num_kv_heads=1, head_size=1, dtype=torch.float32),
@@ -898,8 +892,18 @@ def test_kernel_warmup_wraps_block_ids_in_pools_too_small_for_a_request(
 
     warmup._warmup_kernels(runner, outputs.append, lambda grammar_output: None)
 
-    assert {len(o.scheduled_new_reqs) for o in outputs if o.scheduled_new_reqs} == {1}
-    device_ids, host_ids = _block_ids_per_group(outputs, num_groups=2)
-    assert len(device_ids) > 3 and set(device_ids) == {1, 2, 3}
-    assert len(host_ids) > 2 and set(host_ids) == {1, 2}
-    assert cache.commits == [4]
+    assert not outputs
+    assert not cache.commits
+
+
+def test_warmup_groups_own_disjoint_non_null_slabs():
+    groups = [_attention_group(), _attention_group()]
+    groups[0].blocks_per_slab = 3
+    runner = _make_runner(groups, num_lookahead_tokens=0)
+    outputs = []
+    warmup._warmup_kernels(runner, outputs.append, lambda grammar_output: None)
+    first, second = _block_ids_per_group(outputs, num_groups=2)
+    first_slabs = {block // 3 for block in first}
+    assert first_slabs and second
+    assert 0 not in first_slabs and 0 not in second
+    assert first_slabs.isdisjoint(second)

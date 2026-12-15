@@ -33,7 +33,7 @@ def test_cpu_worker_drives_jit_warmup_registry(monkeypatch):
     monkeypatch.setattr(cpu_worker, "set_random_seed", lambda seed, dp_index: None)
     worker = SimpleNamespace(
         model_runner=SimpleNamespace(
-            kv_caches=[object()],
+            kv_caches_by_layer={"layer": object()},
             jit_warmup_registry=SimpleNamespace(
                 warmup=lambda: calls.append("registry")
             ),

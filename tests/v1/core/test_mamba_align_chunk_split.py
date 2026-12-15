@@ -49,7 +49,6 @@ pytestmark = pytest.mark.cpu_test
 
 # Mirrors the deployment where the poisoning was observed (Qwen3.6-27B): mamba
 # block 1600, MTP with 3 draft tokens, prompts shorter than 2 mamba blocks.
-ATTN_BLOCK_SIZE = 16
 MAMBA_BLOCK_SIZE = 1600
 NUM_SPEC = 3
 PROMPT_LEN = 2002
@@ -61,7 +60,7 @@ MAMBA_GROUP_ID = 1
         "query_start",
         "query_end",
         "checkpoint_position",
-        "hash_size",
+        "block_size",
         "alignment",
         "expected",
     ),
@@ -82,7 +81,7 @@ def test_mamba_prefill_checkpoint_valid(
     query_start: int,
     query_end: int,
     checkpoint_position: int,
-    hash_size: int,
+    block_size: int,
     alignment: int | None,
     expected: bool,
 ) -> None:
@@ -91,7 +90,7 @@ def test_mamba_prefill_checkpoint_valid(
             query_start=query_start,
             query_end=query_end,
             checkpoint_position=checkpoint_position,
-            hash_block_size=hash_size,
+            block_size=block_size,
             checkpoint_alignment=alignment,
         )
         is expected
@@ -109,7 +108,7 @@ def _make_hybrid_kv_cache_manager(
             new_kv_cache_group(
                 ["full_layer"],
                 AttentionSpec(
-                    block_size=ATTN_BLOCK_SIZE,
+                    block_size=MAMBA_BLOCK_SIZE,
                     num_kv_heads=1,
                     head_size=1,
                     dtype=torch.float32,
@@ -137,7 +136,6 @@ def _make_hybrid_kv_cache_manager(
         config,
         max_model_len=262144,
         scheduler_block_size=MAMBA_BLOCK_SIZE,
-        hash_block_size=ATTN_BLOCK_SIZE,
         enable_caching=True,
         num_hash_lookahead_tokens=num_hash_lookahead_tokens,
     )
@@ -146,7 +144,6 @@ def _make_hybrid_kv_cache_manager(
 def _split(
     request: Request,
     num_new_tokens: int,
-    partial_hit: bool = False,
     num_prefill_checkpoint_blocks: int = 0,
     max_num_scheduled_tokens: int = 16384,
     num_hash_lookahead_tokens: int = 0,
@@ -158,10 +155,6 @@ def _split(
         num_hash_lookahead_tokens=num_hash_lookahead_tokens,
         max_num_scheduled_tokens=max_num_scheduled_tokens,
         scheduler_config=SimpleNamespace(long_prefill_token_threshold=0),
-        # `prefix_match_unit` finer than the block size (#46384).
-        mamba_partial_cache_hit=partial_hit,
-        mamba_shared_prefix_checkpoint=False,
-        hash_block_size=ATTN_BLOCK_SIZE,
         mamba_has_prefill_checkpoint_blocks=(num_prefill_checkpoint_blocks > 0),
         mamba_prefill_checkpoint_alignment=(
             16 if num_prefill_checkpoint_blocks > 0 else None
@@ -183,7 +176,7 @@ def _split(
 def test_internal_checkpoint_split(
     prompt_len: int, num_new_tokens: int, lookahead: int, expected: int
 ) -> None:
-    (request,) = create_requests(1, num_tokens=prompt_len, block_size=ATTN_BLOCK_SIZE)
+    (request,) = create_requests(1, num_tokens=prompt_len, block_size=MAMBA_BLOCK_SIZE)
     assert (
         _split(
             request,
@@ -195,38 +188,25 @@ def test_internal_checkpoint_split(
     )
 
 
-def test_partial_checkpoint_resume_stops_at_mamba_block_boundary() -> None:
+def test_external_resume_stops_at_mamba_block_boundary() -> None:
     prompt_len = 3602
     resume_at = 1984
-    (request,) = create_requests(1, num_tokens=prompt_len, block_size=ATTN_BLOCK_SIZE)
+    (request,) = create_requests(1, num_tokens=prompt_len, block_size=MAMBA_BLOCK_SIZE)
     request.num_computed_tokens = resume_at
 
-    # Without an internal checkpoint export, the forward must stop at the
-    # physical Mamba boundary so it does not publish a stale running state.
-    assert (
-        _split(
-            request,
-            prompt_len - resume_at,
-            partial_hit=True,
+    for checkpoints in (0, 1):
+        assert (
+            _split(
+                request,
+                prompt_len - resume_at,
+                num_prefill_checkpoint_blocks=checkpoints,
+            )
+            == MAMBA_BLOCK_SIZE - resume_at % MAMBA_BLOCK_SIZE
         )
-        == MAMBA_BLOCK_SIZE - resume_at % MAMBA_BLOCK_SIZE
-    )
-
-    # With checkpoint export, the checkpoint goes into a detached block, so the
-    # rest of the prompt runs at once without aliasing the resumed column.
-    assert (
-        _split(
-            request,
-            prompt_len - resume_at,
-            partial_hit=True,
-            num_prefill_checkpoint_blocks=1,
-        )
-        == prompt_len - resume_at
-    )
 
 
 def test_lookahead_keeps_the_trailing_cache_boundary() -> None:
-    (request,) = create_requests(1, num_tokens=3602, block_size=ATTN_BLOCK_SIZE)
+    (request,) = create_requests(1, num_tokens=3602, block_size=MAMBA_BLOCK_SIZE)
     assert (
         _split(request, request.num_tokens, num_hash_lookahead_tokens=1)
         == 2 * MAMBA_BLOCK_SIZE
@@ -274,9 +254,6 @@ def _count_cached_boundary_states(
 ) -> int:
     """Assert every hash-cached mamba slot holds the state its hash claims.
 
-    Covers both full-block snapshots (`(p + 1) * block_size`) and the
-    partial-tail entries align mode registers at an exact token count.
-
     Returns the number of cached slots checked.
     """
     mamba_manager = manager.coordinator.single_type_managers[MAMBA_GROUP_ID]
@@ -295,7 +272,7 @@ def _count_cached_boundary_states(
 
 def _prefill(prompt_len: int, budgets: list[int]) -> int:
     manager = _make_hybrid_kv_cache_manager()
-    (request,) = create_requests(1, num_tokens=prompt_len, block_size=ATTN_BLOCK_SIZE)
+    (request,) = create_requests(1, num_tokens=prompt_len, block_size=MAMBA_BLOCK_SIZE)
     state_at = _run_chunked_prefill(manager, request, budgets)
     assert request.num_computed_tokens == prompt_len, "prefill did not complete"
     return _count_cached_boundary_states(manager, request, state_at)
@@ -309,19 +286,18 @@ def test_fragmented_tail_chunk_does_not_poison_mamba_prefix_cache() -> None:
 
 
 @pytest.mark.parametrize("lookahead", [1, 2])
-def test_lookahead_split_caches_partial_tail_boundary(lookahead: int) -> None:
-    """Chunks stop where lookahead hashes put the prompt's partial tail, so the
-    manager caches that boundary and a resend hits it."""
+def test_lookahead_split_caches_last_boundary(lookahead: int) -> None:
+    """A resend hits the last boundary with enough lookahead tokens."""
     init_none_hash(sha256)
     prompt_len = 3601
-    boundary = (prompt_len - lookahead) // ATTN_BLOCK_SIZE * ATTN_BLOCK_SIZE
+    boundary = (prompt_len - lookahead) // MAMBA_BLOCK_SIZE * MAMBA_BLOCK_SIZE
     manager = _make_hybrid_kv_cache_manager(num_hash_lookahead_tokens=lookahead)
 
     def make(request_id: str) -> Request:
         return make_request(
             request_id,
             list(range(prompt_len)),
-            ATTN_BLOCK_SIZE,
+            MAMBA_BLOCK_SIZE,
             sha256,
             num_hash_lookahead_tokens=lookahead,
         )
@@ -331,7 +307,6 @@ def test_lookahead_split_caches_partial_tail_boundary(lookahead: int) -> None:
         manager,
         producer,
         budgets=[],
-        partial_hit=True,
         num_hash_lookahead_tokens=lookahead,
     )
     assert producer.num_computed_tokens == prompt_len
@@ -372,29 +347,22 @@ def test_poisoning_is_block_size_independent(
     assert _prefill(prompt_len, budgets=budgets) > 0
 
 
-@pytest.mark.parametrize("partial_hit", [False, True])
 @pytest.mark.parametrize("resume_at", [331, 1599, 1601, 2531, 3011])
 @pytest.mark.parametrize(
     ("num_prefill_checkpoint_blocks", "lookahead"),
     [(0, 1), (1, 0)],
 )
 def test_unaligned_resume_never_runs_past_its_block(
-    partial_hit: bool,
     resume_at: int,
     num_prefill_checkpoint_blocks: int,
     lookahead: int,
 ) -> None:
     """A prefill resuming mid-block must re-align before crossing a boundary.
 
-    Reachable with a finer `prefix_match_unit` (its partial-tail stop ends a
-    chunk off-grid by design) and with unaligned external tokens from a KV
-    connector.
+    A KV connector can supply an unaligned external hit.
     """
     prompt_len = 3602
-    (request,) = create_requests(1, num_tokens=prompt_len, block_size=ATTN_BLOCK_SIZE)
-    # The trailing hash boundary has finalized lookahead in this prompt.
-    tail_stop = prompt_len // ATTN_BLOCK_SIZE * ATTN_BLOCK_SIZE
-
+    (request,) = create_requests(1, num_tokens=prompt_len, block_size=MAMBA_BLOCK_SIZE)
     pos, ends = resume_at, []
     while pos < prompt_len:
         request.num_computed_tokens = pos
@@ -402,7 +370,6 @@ def test_unaligned_resume_never_runs_past_its_block(
             request,
             prompt_len - pos,
             num_hash_lookahead_tokens=lookahead,
-            partial_hit=partial_hit,
             num_prefill_checkpoint_blocks=num_prefill_checkpoint_blocks,
         )
         assert num_new > 0, f"no progress at {pos}"
@@ -417,20 +384,16 @@ def test_unaligned_resume_never_runs_past_its_block(
         ends.append(pos)
 
     for end in ends[:-1]:
-        aligned = end % MAMBA_BLOCK_SIZE == 0
-        assert aligned or (partial_hit and end == tail_stop), (
-            f"intermediate chunk end {end} is neither block-aligned nor the "
-            f"partial-tail stop ({tail_stop})"
-        )
+        assert end % MAMBA_BLOCK_SIZE == 0
 
 
 @pytest.mark.parametrize("resume_at", [400, 1200, 1216])
-def test_junction_stop_is_floored_to_the_block_grid(resume_at: int) -> None:
+def test_junction_stop_on_the_block_grid(resume_at: int) -> None:
     """A mid-block resume whose chunk an internal checkpoint lets cross the
     boundary must still stop at the block holding the junction's state."""
     prompt_len = 3602
-    junction = MAMBA_BLOCK_SIZE + 1200
-    (request,) = create_requests(1, num_tokens=prompt_len, block_size=ATTN_BLOCK_SIZE)
+    junction = MAMBA_BLOCK_SIZE
+    (request,) = create_requests(1, num_tokens=prompt_len, block_size=MAMBA_BLOCK_SIZE)
     request.num_computed_tokens = resume_at
     request.shared_prefix_boundary = junction
     num_new = _split(
@@ -439,7 +402,7 @@ def test_junction_stop_is_floored_to_the_block_grid(resume_at: int) -> None:
         num_hash_lookahead_tokens=1,
         num_prefill_checkpoint_blocks=1,
     )
-    assert resume_at + num_new == junction // MAMBA_BLOCK_SIZE * MAMBA_BLOCK_SIZE
+    assert resume_at + num_new == junction
 
 
 @dataclass(frozen=True)
@@ -455,7 +418,6 @@ class PrefillSplitSpec:
 
     id: str
     block_size: int = 64
-    hash_block_size: int = 16
     checkpoint_blocks: int = 1
     checkpoint_alignment: int | None = 16
     num_spec_blocks: int = 0
@@ -463,7 +425,6 @@ class PrefillSplitSpec:
     max_batched_tokens: int = 1024
     long_prefill_threshold: int = 0
     lookahead: int = 0
-    shared_prefix_checkpoint: bool = False
     prompt_len: int = 100
     resumed_output_len: int = 0
     # Synchronous external KV hit (may be non-hash-aligned, e.g. 33 / 331).
@@ -481,79 +442,46 @@ class PrefillSplitSpec:
 
 
 PREFILL_SPLIT_SPECS: tuple[PrefillSplitSpec, ...] = (
-    # --- 1. Unconstrained budget: single-pass with checkpoint vs tail split ---
     PrefillSplitSpec(
-        id="prompt_equals_hash",
-        prompt_len=16,
-        expected_steps=((0, 16, None),),
-        expected_mamba_cached=(),
-    ),
-    PrefillSplitSpec(
-        id="first_block_with_ckpt",
+        id="short_prompt",
         prompt_len=50,
-        expected_steps=((0, 50, 48),),
-        expected_mamba_cached=(48,),
-    ),
-    PrefillSplitSpec(
-        id="first_block_no_ckpt",
-        checkpoint_blocks=0,
-        checkpoint_alignment=None,
-        prompt_len=50,
-        expected_steps=((0, 48, None), (48, 50, None)),
-        expected_mamba_cached=(48,),
-    ),
-    PrefillSplitSpec(
-        id="multi_block_with_ckpt",
-        prompt_len=210,
-        expected_steps=((0, 210, 208),),
-        expected_mamba_cached=(208,),
-    ),
-    PrefillSplitSpec(
-        id="multi_block_no_ckpt",
-        checkpoint_blocks=0,
-        checkpoint_alignment=None,
-        prompt_len=210,
-        expected_steps=((0, 192, None), (192, 208, None), (208, 210, None)),
-        expected_mamba_cached=(192, 208),
+        expected_steps=((0, 50, None),),
     ),
     PrefillSplitSpec(
         id="exact_block_boundary_with_ckpt",
         prompt_len=192,
-        expected_steps=((0, 192, 176),),
-        expected_mamba_cached=(176, 192),
+        expected_steps=((0, 192, 128),),
+        expected_mamba_cached=(128, 192),
     ),
     PrefillSplitSpec(
-        id="coarse_hash_with_ckpt",
-        hash_block_size=64,
+        id="with_ckpt",
         prompt_len=210,
         expected_steps=((0, 210, 192),),
         expected_mamba_cached=(192,),
     ),
     PrefillSplitSpec(
-        id="coarse_hash_no_ckpt",
-        hash_block_size=64,
+        id="no_ckpt",
         checkpoint_blocks=0,
         checkpoint_alignment=None,
         prompt_len=210,
         expected_steps=((0, 192, None), (192, 210, None)),
         expected_mamba_cached=(192,),
     ),
-    # --- 2. Chunked prefill, budget deferral & retention policy ---
     PrefillSplitSpec(
         id="chunked_dense_retention",
         prompt_len=250,
         max_batched_tokens=150,
         retention_interval=None,
-        expected_steps=((0, 128, 64), (128, 250, 240)),
-        expected_mamba_cached=(64, 128, 240),
+        expected_steps=((0, 128, 64), (128, 250, 192)),
+        expected_mamba_cached=(64, 128, 192),
     ),
     PrefillSplitSpec(
         id="chunked_sparse_retention",
         prompt_len=250,
         max_batched_tokens=150,
         retention_interval=0,
-        expected_steps=((0, 128, None), (128, 250, 240)),
-        expected_mamba_cached=(240,),
+        expected_steps=((0, 128, None), (128, 250, 192)),
+        expected_mamba_cached=(192,),
     ),
     PrefillSplitSpec(
         id="chunk_smaller_than_block_sparse",
@@ -561,8 +489,8 @@ PREFILL_SPLIT_SPECS: tuple[PrefillSplitSpec, ...] = (
         prompt_len=200,
         max_batched_tokens=80,
         retention_interval=0,
-        expected_steps=((0, 80, None), (80, 128, None), (128, 200, 192)),
-        expected_mamba_cached=(128, 192),
+        expected_steps=((0, 80, None), (80, 128, None), (128, 200, None)),
+        expected_mamba_cached=(128,),
     ),
     PrefillSplitSpec(
         id="long_prefill_threshold_smaller_than_block",
@@ -572,8 +500,8 @@ PREFILL_SPLIT_SPECS: tuple[PrefillSplitSpec, ...] = (
         long_prefill_threshold=80,
         blocker=(16, 10),
         retention_interval=0,
-        expected_steps=((0, 80, None), (80, 128, None), (128, 200, 192)),
-        expected_mamba_cached=(128, 192),
+        expected_steps=((0, 80, None), (80, 128, None), (128, 200, None)),
+        expected_mamba_cached=(128,),
     ),
     PrefillSplitSpec(
         id="remaining_budget_below_block_defers",
@@ -596,7 +524,6 @@ PREFILL_SPLIT_SPECS: tuple[PrefillSplitSpec, ...] = (
     PrefillSplitSpec(
         id="kimi_k3_large_block_12288_with_spec_3",
         block_size=12288,
-        hash_block_size=128,
         num_spec_blocks=3,
         prompt_len=30000,
         max_batched_tokens=16384,
@@ -604,66 +531,17 @@ PREFILL_SPLIT_SPECS: tuple[PrefillSplitSpec, ...] = (
         expected_steps=(
             (0, 12288, None),
             (12288, 24576, None),
-            (24576, 30000, 29952),
+            (24576, 30000, None),
         ),
-        expected_mamba_cached=(24576, 29952),
+        expected_mamba_cached=(24576,),
     ),
-    # --- 3. Prefix cache hits (block-aligned vs mid-block partial) ---
     PrefillSplitSpec(
         id="aligned_hit_single_pass",
         seed_prompts=((128, 128),),
         prompt_len=200,
         retention_interval=0,
         expected_steps=((128, 200, 192),),
-        expected_mamba_cached=(112, 128, 192),
-    ),
-    PrefillSplitSpec(
-        id="same_block_hit_short_extension",
-        seed_prompts=((40, 40),),
-        prompt_len=45,
-        retention_interval=0,
-        expected_steps=((32, 45, None),),
-        expected_mamba_cached=(32,),
-    ),
-    PrefillSplitSpec(
-        id="same_block_hit_exports_later_ckpt",
-        seed_prompts=((40, 40),),
-        prompt_len=50,
-        retention_interval=0,
-        expected_steps=((32, 50, 48),),
-        expected_mamba_cached=(32, 48),
-    ),
-    PrefillSplitSpec(
-        id="mid_block_hit_with_ckpt",
-        seed_prompts=((100, 100),),
-        prompt_len=230,
-        retention_interval=None,
-        expected_steps=((96, 230, 224),),
-        expected_mamba_cached=(96, 224),
-    ),
-    PrefillSplitSpec(
-        id="mid_block_hit_chunked_with_ckpt",
-        seed_prompts=((100, 100),),
-        prompt_len=300,
-        max_batched_tokens=128,
-        retention_interval=0,
-        expected_steps=((96, 128, None), (128, 256, None), (256, 300, 288)),
-        expected_mamba_cached=(96, 256, 288),
-    ),
-    PrefillSplitSpec(
-        id="mid_block_hit_no_ckpt",
-        checkpoint_blocks=0,
-        checkpoint_alignment=None,
-        seed_prompts=((100, 100),),
-        prompt_len=230,
-        retention_interval=None,
-        expected_steps=(
-            (96, 128, None),
-            (128, 192, None),
-            (192, 224, None),
-            (224, 230, None),
-        ),
-        expected_mamba_cached=(64, 96, 128, 192, 224),
+        expected_mamba_cached=(64, 128, 192),
     ),
     PrefillSplitSpec(
         id="external_unaligned_resume_realigns_first",
@@ -676,34 +554,17 @@ PREFILL_SPLIT_SPECS: tuple[PrefillSplitSpec, ...] = (
     PrefillSplitSpec(
         id="external_unaligned_resume_331_with_spec_3",
         block_size=1600,
-        hash_block_size=16,
         num_spec_blocks=3,
         external_computed_tokens=331,
         prompt_len=3602,
         max_batched_tokens=4096,
         retention_interval=0,
-        expected_steps=((331, 1600, None), (1600, 3602, 3600)),
-        expected_mamba_cached=(3600,),
+        expected_steps=((331, 1600, None), (1600, 3602, 3200)),
+        expected_mamba_cached=(3200,),
     ),
-    # --- 4. Backend checkpoint_alignment stricter than hash_block_size ---
-    PrefillSplitSpec(
-        id="alignment_64_forces_tail_split",
-        checkpoint_alignment=64,
-        prompt_len=100,
-        expected_steps=((0, 64, None), (64, 96, None), (96, 100, None)),
-        expected_mamba_cached=(64, 96),
-    ),
-    PrefillSplitSpec(
-        id="alignment_64_mid_block_hit_aligned_offset",
-        checkpoint_alignment=64,
-        seed_prompts=((40, 40),),
-        prompt_len=100,
-        expected_steps=((32, 100, 96),),
-        expected_mamba_cached=(32, 96),
-    ),
-    # --- 5. Preemption-resumed prefill (prompt + output replay) ---
     PrefillSplitSpec(
         id="resumed_preemption_sparse_70066",
+        block_size=16,
         prompt_len=50,
         resumed_output_len=45,
         retention_interval=0,
@@ -712,14 +573,16 @@ PREFILL_SPLIT_SPECS: tuple[PrefillSplitSpec, ...] = (
     ),
     PrefillSplitSpec(
         id="resumed_preemption_dense",
+        block_size=16,
         prompt_len=50,
         resumed_output_len=45,
         retention_interval=None,
-        expected_steps=((0, 95, 64),),
-        expected_mamba_cached=(64,),
+        expected_steps=((0, 95, 80),),
+        expected_mamba_cached=(80,),
     ),
     PrefillSplitSpec(
         id="resumed_preemption_hit_prompt_ckpt_sparse",
+        block_size=16,
         seed_prompts=((50, 50),),
         prompt_len=50,
         resumed_output_len=45,
@@ -729,25 +592,25 @@ PREFILL_SPLIT_SPECS: tuple[PrefillSplitSpec, ...] = (
     ),
     PrefillSplitSpec(
         id="resumed_preemption_hit_prompt_ckpt_dense",
+        block_size=16,
         seed_prompts=((50, 50),),
         prompt_len=50,
         resumed_output_len=45,
         retention_interval=None,
-        expected_steps=((48, 95, 64),),
-        expected_mamba_cached=(48, 64),
+        expected_steps=((48, 95, 80),),
+        expected_mamba_cached=(48, 80),
     ),
     PrefillSplitSpec(
         id="resumed_preemption_550_to_600_sparse",
-        hash_block_size=64,
         prompt_len=550,
         resumed_output_len=50,
         retention_interval=0,
         expected_steps=((0, 600, 512),),
         expected_mamba_cached=(512,),
     ),
-    # --- 6. Spec-decode hash lookahead ---
     PrefillSplitSpec(
         id="lookahead_4_keeps_96",
+        block_size=16,
         prompt_len=100,
         lookahead=4,
         expected_steps=((0, 100, 96),),
@@ -755,39 +618,19 @@ PREFILL_SPLIT_SPECS: tuple[PrefillSplitSpec, ...] = (
     ),
     PrefillSplitSpec(
         id="lookahead_5_backs_off_to_80",
+        block_size=16,
         prompt_len=100,
         lookahead=5,
         expected_steps=((0, 100, 80),),
         expected_mamba_cached=(80,),
     ),
-    # --- 7. Shared-prefix junction (Marconi sibling divergence) ---
     PrefillSplitSpec(
-        id="junction_block_floored",
+        id="shared_prefix_junction",
         seed_prompts=((160, 200),),
         prompt_len=220,
         retention_interval=0,
-        shared_prefix_checkpoint=False,
-        expected_steps=((0, 128, None), (128, 220, 208)),
-        expected_mamba_cached=(128, 208),
-    ),
-    PrefillSplitSpec(
-        id="junction_exact_sub_block",
-        seed_prompts=((160, 200),),
-        prompt_len=220,
-        retention_interval=0,
-        shared_prefix_checkpoint=True,
-        expected_steps=((0, 160, None), (160, 220, 208)),
-        expected_mamba_cached=(160, 208),
-    ),
-    PrefillSplitSpec(
-        id="junction_past_prompt_falls_back_to_block_floor",
-        seed_prompts=((160, 200),),
-        prompt_len=100,
-        resumed_output_len=100,
-        retention_interval=0,
-        shared_prefix_checkpoint=True,
-        expected_steps=((0, 128, 96), (128, 200, None)),
-        expected_mamba_cached=(96, 128),
+        expected_steps=((0, 128, None), (128, 220, 192)),
+        expected_mamba_cached=(128, 192),
     ),
 )
 
@@ -830,7 +673,7 @@ def test_mamba_prefill_split_declarative_matrix(
     """Declarative end-to-end matrix of real Scheduler prefill chunking,
     detached checkpoint export, and resulting Mamba prefix-cache positions."""
     max_model_len = max(2048, spec.prompt_len + spec.resumed_output_len + 64)
-    num_blocks = max(256, cdiv(max_model_len, spec.hash_block_size) + 64)
+    num_blocks = max(256, cdiv(max_model_len, spec.block_size) + 64)
     scheduler_config = SchedulerConfig(
         max_num_seqs=4,
         max_num_batched_tokens=spec.max_batched_tokens,
@@ -846,8 +689,6 @@ def test_mamba_prefill_split_declarative_matrix(
         gpu_memory_utilization=0.9,
         cache_dtype="auto",
         enable_prefix_caching=True,
-        prefix_match_unit=spec.hash_block_size,
-        enable_mamba_shared_prefix_checkpoint=spec.shared_prefix_checkpoint,
     )
     cache_config.num_gpu_blocks = num_blocks
     kv_transfer_config = (
@@ -877,7 +718,7 @@ def test_mamba_prefill_split_declarative_matrix(
             new_kv_cache_group(
                 ["attn"],
                 AttentionSpec(
-                    block_size=spec.hash_block_size,
+                    block_size=spec.block_size,
                     num_kv_heads=1,
                     head_size=1,
                     dtype=torch.float32,
@@ -904,12 +745,11 @@ def test_mamba_prefill_split_declarative_matrix(
         vllm_config=vllm_config,
         kv_cache_config=kv_cache_config,
         block_size=spec.block_size,
-        hash_block_size=spec.hash_block_size,
         structured_output_manager=StructuredOutputManager(vllm_config),
     )
 
     init_none_hash(sha256)
-    hasher = get_request_block_hasher(spec.hash_block_size, sha256, spec.lookahead)
+    hasher = get_request_block_hasher(spec.block_size, sha256, spec.lookahead)
     base_tokens = [100 + i for i in range(spec.prompt_len + spec.resumed_output_len)]
 
     def _new_req(req_id: str, prompt_tokens: list[int], max_tokens: int = 1) -> Request:
@@ -990,7 +830,7 @@ def test_mamba_prefill_split_declarative_matrix(
     # Verify the exact Mamba prefix-cache positions available along target.
     pool = scheduler.kv_cache_manager.block_pool
     mamba_cached = [
-        (idx + 1) * spec.hash_block_size
+        (idx + 1) * spec.block_size
         for idx, block_hash in enumerate(target.block_hashes)
         if pool.get_cached_block(block_hash, [MAMBA_GROUP_ID]) is not None
     ]

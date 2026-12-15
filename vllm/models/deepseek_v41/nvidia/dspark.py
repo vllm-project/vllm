@@ -322,12 +322,6 @@ def _insert_context_kv(
     slot_mapping: torch.Tensor,
 ) -> None:
     """Insert normalized context KV without constructing an unused query."""
-    # The bound cache already is [num_blocks, block_size, bytes_per_token], so
-    # the record width needs no per-layer attribute -- one whose name the
-    # attention layer is free to change (kv_bytes_per_token has to become
-    # swa_bytes_per_token once the sliding-window and compressed records can
-    # differ). block_size stays the layer's, so the op's size(1) check still
-    # cross-checks the two rather than restating the tensor.
     cache = attn.swa_cache_layer.kv_cache
     torch.ops._C.fused_deepseek_v4_kv_rope_insert(
         kv,

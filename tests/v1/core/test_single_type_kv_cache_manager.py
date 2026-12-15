@@ -47,7 +47,7 @@ def test_external_computed_blocks_do_not_corrupt_free_pool():
     block_pool = BlockPool(
         num_gpu_blocks=10,
         enable_caching=False,
-        hash_block_size=block_size,
+        block_size=block_size,
     )
     manager = FullAttentionManager(
         new_kv_cache_group(["layer"], spec),
@@ -83,7 +83,7 @@ def test_mamba_speculative_block_relocation_requires_exclusive_ownership():
         enable_prefix_caching=True,
         num_speculative_blocks=1,
     )
-    block_pool = BlockPool(num_gpu_blocks=4, enable_caching=True, hash_block_size=4)
+    block_pool = BlockPool(num_gpu_blocks=4, enable_caching=True, block_size=4)
     manager = MambaManager(
         new_kv_cache_group(["layer"], spec),
         block_pool=block_pool,
@@ -110,7 +110,7 @@ def test_mamba_retirement_crosses_null_gaps():
         MambaSpec(block_size=4, shapes=((1, 1),), dtypes=(torch.float32,)),
         enable_prefix_caching=True,
     )
-    pool = BlockPool(num_gpu_blocks=8, enable_caching=True, hash_block_size=4)
+    pool = BlockPool(num_gpu_blocks=8, enable_caching=True, block_size=4)
     manager = MambaManager(
         new_kv_cache_group(["layer"], spec),
         block_pool=pool,
@@ -149,7 +149,7 @@ def test_mamba_retirement_bounds_prefill_states(block_size, in_flight_chunks):
         enable_prefix_caching=True,
         num_speculative_blocks=5,
     )
-    pool = BlockPool(num_gpu_blocks=1000, enable_caching=True, hash_block_size=256)
+    pool = BlockPool(num_gpu_blocks=1000, enable_caching=True, block_size=256)
     manager = MambaManager(
         new_kv_cache_group(["layer"], spec),
         block_pool=pool,
@@ -194,7 +194,7 @@ def test_mamba_checkpoint_admission_matches_allocation(
     pool = BlockPool(
         num_gpu_blocks=2048,
         enable_caching=True,
-        hash_block_size=128,
+        block_size=128,
     )
     manager = MambaManager(
         new_kv_cache_group(["layer"], spec),
@@ -254,7 +254,7 @@ def test_mamba_checkpoint_hash_maps_only_to_checkpoint_block(
         num_prefill_checkpoint_blocks=1,
         prefill_checkpoint_alignment=16,
     )
-    pool = BlockPool(num_gpu_blocks=64, enable_caching=True, hash_block_size=128)
+    pool = BlockPool(num_gpu_blocks=64, enable_caching=True, block_size=128)
     manager = MambaManager(
         new_kv_cache_group(["layer"], spec),
         block_pool=pool,
@@ -336,7 +336,7 @@ def new_dflash_window_manager(layer, num_gpu_blocks, max_admission_blocks=10**9)
     return layer.manager_cls(
         new_kv_cache_group(["layer"], layer),
         block_pool=BlockPool(
-            num_gpu_blocks=num_gpu_blocks, enable_caching=False, hash_block_size=4
+            num_gpu_blocks=num_gpu_blocks, enable_caching=False, block_size=4
         ),
         enable_caching=False,
         kv_cache_group_id=0,
@@ -446,7 +446,7 @@ def test_sparse_swa_capped_admission_defers_same_step_hit():
         same_step_hits=False,
         max_in_flight_steps=2,
     )
-    pool = BlockPool(num_gpu_blocks=64, enable_caching=True, hash_block_size=4)
+    pool = BlockPool(num_gpu_blocks=64, enable_caching=True, block_size=4)
     manager = SparseSlidingWindowManager(
         new_kv_cache_group(["layer"], layer),
         block_pool=pool,
@@ -554,9 +554,10 @@ def test_dflash_window_hit_needs_only_the_window_before_request_end(
 ):
     block_size = 4
     block_pool = BlockPool(
-        num_gpu_blocks=32, enable_caching=True, hash_block_size=block_size
+        num_gpu_blocks=32, enable_caching=True, block_size=block_size
     )
     block_hashes = [BlockHash(str(i).encode()) for i in range(10)]
+    block_pool.get_new_blocks(20)
     for i in cached:
         block_pool.cached_block_hash_to_block.insert(
             make_block_hash_with_group_id(block_hashes[i], 0), block_pool.blocks[i + 10]
@@ -589,7 +590,7 @@ def test_dflash_window_sparse_retention_caches_only_what_a_replay_reads(
 ):
     """Sparse retention caches only the blocks a replay of the prompt reads,
     not every chunk's tail, and the replay still hits."""
-    block_pool = BlockPool(num_gpu_blocks=32, enable_caching=True, hash_block_size=4)
+    block_pool = BlockPool(num_gpu_blocks=32, enable_caching=True, block_size=4)
     layer = new_dflash_window_layer()
     manager = get_sliding_window_manager(layer, block_pool)
     init_none_hash(sha256)
@@ -633,7 +634,9 @@ def test_dflash_window_load_holds_only_the_window(num_external_tokens):
 
     def held_after_load(layer) -> list[int]:
         manager = new_dflash_window_manager(layer, num_gpu_blocks=32)
-        manager.add_local_computed_blocks("r", [], 0, num_external_tokens)
+        manager.add_local_computed_blocks(
+            "r", manager.keep_hits("r", [], num_external_tokens), 0, num_external_tokens
+        )
         manager.allocate_external_computed_blocks("r", 0, num_external_tokens)
         manager.allocate_new_blocks("r", num_external_tokens, num_external_tokens)
         blocks = manager.req_to_blocks["r"]
@@ -660,17 +663,18 @@ def test_dflash_window_chunk_after_load_backs_only_its_tail(
 ):
     """A chunk past a KV-connector load leaves the loaded blocks below its tail
     null, and reserves exactly the blocks it backs."""
-    block_pool = BlockPool(num_gpu_blocks=32, enable_caching=False, hash_block_size=4)
+    block_pool = BlockPool(num_gpu_blocks=32, enable_caching=False, block_size=4)
     manager = get_sliding_window_manager(
         new_dflash_window_layer(), block_pool, enable_caching=False
     )
     num_free_blocks = block_pool.get_num_free_blocks()
 
     num_external_tokens = 40
+    kept = manager.keep_hits("r", [], num_external_tokens)
     num_blocks = manager.get_num_blocks_to_allocate(
-        "r", num_target_tokens, [], num_external_tokens, 0, num_target_tokens
+        "r", num_target_tokens, kept, num_external_tokens, 0, num_target_tokens
     )
-    manager.add_local_computed_blocks("r", [], 0, num_external_tokens)
+    manager.add_local_computed_blocks("r", kept, 0, num_external_tokens)
     manager.allocate_external_computed_blocks(
         "r", 0, num_external_tokens, num_tokens_main_model=num_target_tokens
     )
@@ -706,7 +710,7 @@ def test_circular_buffer_allocates_one_block_for_the_request_lifetime():
         )
     )
     block_pool = BlockPool(
-        num_gpu_blocks=10, enable_caching=True, hash_block_size=block_size
+        num_gpu_blocks=10, enable_caching=True, block_size=block_size
     )
     manager = CircularBufferManager(
         new_kv_cache_group(["layer"], spec),
@@ -766,7 +770,7 @@ def test_external_kpool_tail_zeroing(record_for_zeroing):
     )
     manager = CircularBufferManager(
         new_kv_cache_group(["layer"], spec),
-        block_pool=BlockPool(10, enable_caching=True, hash_block_size=4),
+        block_pool=BlockPool(10, enable_caching=True, block_size=4),
         enable_caching=True,
         kv_cache_group_id=0,
         scheduler_block_size=4,
@@ -792,7 +796,7 @@ def test_sliding_window_records_new_blocks_for_zeroing():
         sliding_window=4,
     )
     block_pool = BlockPool(
-        num_gpu_blocks=10, enable_caching=False, hash_block_size=block_size
+        num_gpu_blocks=10, enable_caching=False, block_size=block_size
     )
     manager = get_sliding_window_manager(
         spec,
@@ -819,7 +823,7 @@ def test_chunked_local_attention_records_new_blocks_for_zeroing():
         attention_chunk_size=4,
     )
     block_pool = BlockPool(
-        num_gpu_blocks=10, enable_caching=False, hash_block_size=block_size
+        num_gpu_blocks=10, enable_caching=False, block_size=block_size
     )
     manager = get_chunked_local_attention_manager(
         spec,
@@ -847,18 +851,20 @@ def test_chunked_local_attention_possible_cached_prefix():
     )
 
     block_pool = BlockPool(
-        num_gpu_blocks=100, enable_caching=True, hash_block_size=block_size
+        num_gpu_blocks=100, enable_caching=True, block_size=block_size
     )
     manager = get_chunked_local_attention_manager(
         chunked_local_attention_spec, block_pool
     )
+
+    block_pool.get_new_blocks(32)
 
     def run_one_case(block_is_cached, tail_token, expect_length):
         block_hash_list = [
             BlockHash(str(i).encode()) for i in range(len(block_is_cached))
         ]
 
-        block_pool.cached_block_hash_to_block._cache.clear()
+        block_pool.cached_block_hash_to_block.clear()
 
         # Mock the block pool with the cached blocks
         for i, (block_hash, is_cached) in enumerate(
@@ -919,16 +925,18 @@ def test_sliding_window_possible_cached_prefix():
     )
 
     block_pool = BlockPool(
-        num_gpu_blocks=100, enable_caching=True, hash_block_size=block_size
+        num_gpu_blocks=100, enable_caching=True, block_size=block_size
     )
     manager = get_sliding_window_manager(sliding_window_spec, block_pool)
+
+    block_pool.get_new_blocks(32)
 
     def run_one_case(block_is_cached, expect_length):
         block_hash_list = [
             BlockHash(str(i).encode()) for i in range(len(block_is_cached))
         ]
 
-        block_pool.cached_block_hash_to_block._cache.clear()
+        block_pool.cached_block_hash_to_block.clear()
 
         # Mock the block pool with the cached blocks
         for i, (block_hash, is_cached) in enumerate(
@@ -979,53 +987,13 @@ def test_sliding_window_possible_cached_prefix():
     )
 
 
-def test_sliding_window_cache_hit_with_finer_hash_alignment():
-    """Sliding-window lookup uses full blocks with finer hybrid-cache hashes."""
-    hash_block_size = 2
-    block_size = 4
-    sliding_window_spec = SlidingWindowManager.layer_config(
-        AttentionSpec(
-            block_size=block_size, num_kv_heads=1, head_size=1, dtype=torch.float32
-        ),
-        sliding_window=8,
-    )
-    block_pool = BlockPool(
-        num_gpu_blocks=100,
-        enable_caching=True,
-        hash_block_size=hash_block_size,
-    )
-    manager = get_sliding_window_manager(sliding_window_spec, block_pool)
-    block_hashes = [BlockHash(str(i).encode()) for i in range(4)]
-
-    # Each physical block uses the last chained hash in its block-size view.
-    for block_hash, block in zip(
-        (block_hashes[1], block_hashes[3]), block_pool.blocks[10:12]
-    ):
-        block_pool.cached_block_hash_to_block.insert(
-            make_block_hash_with_group_id(block_hash, 0), block
-        )
-
-    computed_blocks, hit_length = manager.find_longest_cache_hit(
-        block_hashes=block_hashes,
-        max_length=8,
-        kv_cache_group_ids=[0],
-        block_pool=block_pool,
-        block_size=sliding_window_spec.spec.block_size,
-        manager_config=sliding_window_spec.manager_config,
-        alignment_tokens=hash_block_size,
-    )
-
-    assert hit_length == 8
-    assert computed_blocks[0] == block_pool.blocks[10:12]
-
-
 def test_chunked_local_attention_remove_skipped_blocks():
     attention_spec = ChunkedLocalAttentionManager.layer_config(
         AttentionSpec(block_size=2, num_kv_heads=1, head_size=1, dtype=torch.float32),
         attention_chunk_size=4,
     )
 
-    block_pool = BlockPool(num_gpu_blocks=2000, enable_caching=True, hash_block_size=2)
+    block_pool = BlockPool(num_gpu_blocks=2000, enable_caching=True, block_size=2)
 
     manager = get_chunked_local_attention_manager(attention_spec, block_pool)
 
@@ -1083,7 +1051,7 @@ def test_sliding_window_remove_skipped_blocks():
         sliding_window=4,
     )
 
-    block_pool = BlockPool(num_gpu_blocks=2000, enable_caching=True, hash_block_size=2)
+    block_pool = BlockPool(num_gpu_blocks=2000, enable_caching=True, block_size=2)
 
     manager = get_sliding_window_manager(sliding_window_spec, block_pool)
 
@@ -1158,7 +1126,7 @@ def test_rswa_remove_skipped_blocks_gap_range():
         ),
         rswa_window=8,
     )
-    block_pool = BlockPool(num_gpu_blocks=2000, enable_caching=True, hash_block_size=4)
+    block_pool = BlockPool(num_gpu_blocks=2000, enable_caching=True, block_size=4)
     manager = RSWAManager(
         new_kv_cache_group(["layer"], rswa_spec),
         block_pool=block_pool,
@@ -1204,7 +1172,7 @@ def test_get_num_blocks_to_allocate():
     )
 
     block_pool = BlockPool(
-        num_gpu_blocks=100, enable_caching=True, hash_block_size=block_size
+        num_gpu_blocks=100, enable_caching=True, block_size=block_size
     )
     manager = get_sliding_window_manager(sliding_window_spec, block_pool)
     cached_blocks_1 = [KVCacheBlock(i + 1) for i in range(10)]
@@ -1216,13 +1184,13 @@ def test_get_num_blocks_to_allocate():
         manager.get_num_blocks_to_allocate(
             "1", 20 * block_size, cached_blocks_1, 0, 0, 20 * block_size
         )
-        == 20
+        == 10
     )
     assert (
         manager.get_num_blocks_to_allocate(
             "2", 20 * block_size, cached_blocks_2, 0, 0, 20 * block_size
         )
-        == 15
+        == 10
     )
 
 
@@ -1237,12 +1205,13 @@ def test_evictable_cached_blocks_not_double_allocated():
     )
 
     block_pool = BlockPool(
-        num_gpu_blocks=100, enable_caching=True, hash_block_size=block_size
+        num_gpu_blocks=100, enable_caching=True, block_size=block_size
     )
     manager = get_sliding_window_manager(sliding_window_spec, block_pool)
 
     request_id = "req"
-    evictable_block = block_pool.blocks[1]  # ref_cnt == 0, eviction candidate
+    (evictable_block,) = block_pool.get_new_blocks(1)
+    block_pool.free_blocks([evictable_block])
 
     num_blocks_to_allocate = manager.get_num_blocks_to_allocate(
         request_id=request_id,
@@ -1252,9 +1221,8 @@ def test_evictable_cached_blocks_not_double_allocated():
         num_local_computed_tokens=block_size,
         num_tokens_main_model=2 * block_size,
     )
-    # Free capacity check should count evictable cached blocks, but allocation
-    # should only allocate the truly new block.
-    assert num_blocks_to_allocate == 2
+    assert num_blocks_to_allocate == 1
+    assert block_pool.get_hit_capacity(0, [evictable_block]) == (1, 0)
 
     manager.add_local_computed_blocks(
         request_id,
@@ -1279,7 +1247,7 @@ def test_chunked_local_attention_get_num_blocks_to_allocate():
     )
 
     block_pool = BlockPool(
-        num_gpu_blocks=100, enable_caching=True, hash_block_size=block_size
+        num_gpu_blocks=100, enable_caching=True, block_size=block_size
     )
     manager = get_chunked_local_attention_manager(attention_spec, block_pool)
     cached_blocks_1 = [KVCacheBlock(i + 1) for i in range(10)]
@@ -1291,13 +1259,13 @@ def test_chunked_local_attention_get_num_blocks_to_allocate():
         manager.get_num_blocks_to_allocate(
             "1", 20 * block_size, cached_blocks_1, 0, 0, 20 * block_size
         )
-        == 20
+        == 10
     )
     assert (
         manager.get_num_blocks_to_allocate(
             "2", 20 * block_size, cached_blocks_2, 0, 0, 20 * block_size
         )
-        == 15
+        == 10
     )
 
 
@@ -1317,7 +1285,7 @@ def test_predictor_matches_allocator_blocks_calculation_with_admission_cap():
         sliding_window=sliding_window,
     )
     block_pool = BlockPool(
-        num_gpu_blocks=100, enable_caching=True, hash_block_size=block_size
+        num_gpu_blocks=100, enable_caching=True, block_size=block_size
     )
     manager = SlidingWindowManager(
         new_kv_cache_group(["layer"], spec),
@@ -1351,7 +1319,7 @@ def test_predictor_matches_allocator_blocks_calculation_with_admission_cap():
         total_computed = num_tokens
 
 
-def test_pop_blocks_for_free_trims_null_head():
+def test_pop_blocks_for_free_preserves_null_head():
     block_size = 2
     spec = AttentionSpec(
         block_size=block_size,
@@ -1360,7 +1328,7 @@ def test_pop_blocks_for_free_trims_null_head():
         dtype=torch.float32,
     )
     block_pool = BlockPool(
-        num_gpu_blocks=10, enable_caching=True, hash_block_size=block_size
+        num_gpu_blocks=10, enable_caching=True, block_size=block_size
     )
     manager = get_sliding_window_manager(
         SlidingWindowManager.layer_config(spec, sliding_window=4), block_pool
@@ -1370,7 +1338,7 @@ def test_pop_blocks_for_free_trims_null_head():
     manager.req_to_blocks["swa"] = [null] * 3 + real
     manager.req_to_blocks["dense"] = dense = block_pool.get_new_blocks(2)
 
-    assert manager.pop_blocks_for_free("swa") == real
+    assert manager.pop_blocks_for_free("swa") == [null] * 3 + real
     assert manager.pop_blocks_for_free("dense") is dense  # no null head, no copy
     assert "swa" not in manager.req_to_blocks
     assert all(b.ref_cnt == 1 for b in real + dense)

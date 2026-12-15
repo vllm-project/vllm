@@ -58,15 +58,15 @@ The unit of operation is a **chunk** — a fixed-size piece of KV data covering 
 
 ## Hybrid attention and recurrent models
 
-With prefix caching enabled, the CPU tier can
-restore retained prompt-tail checkpoints between full-attention block
-boundaries, including with decode context parallelism (DCP). Use
-`blocks_per_chunk: 1` and a `prefix_match_unit` supported by the model's KV
-cache groups. Under DCP, each recurrent block must divide the full-attention
-block, and the hash unit must be divisible by the DCP size.
+Each KV cache group uses its native page size. The CPU tier can store
+attention blocks and complete Mamba or GDN state checkpoints in the same
+slab pool. A hit requires the attention data and recurrent state at the same
+block boundary. With decode context parallelism (DCP), this boundary accounts
+for the attention tokens across ranks.
 
-Partial-tail reuse follows the hit alignment and the EAGLE/MTP hash lookahead
-resolved by the core prefix cache.
+Use `blocks_per_chunk: 1` for block-level reuse. With sparse retention, the
+connector can also store the last completed decode checkpoint when a request
+finishes. Tokens still in flight do not count toward that checkpoint.
 
 ## Single-Tier Setup (CPU Only)
 
@@ -187,7 +187,7 @@ Files are named by block content hash, so blocks written by an earlier run or by
 | `store_trigger` | no | `on_compute` | single-tier | When to store KV blocks: `on_compute` (eager, default) or `on_preemption` (spill all committed KV blocks only when a request is preempted; matching prefixes remain reusable by any subsequent request). `on_preemption` ignores `offload_prompt_only` (which cannot be set explicitly with `on_preemption`), is supported by `CPUOffloadingSpec` only, and is not supported for models with Mamba prefix-caching KV cache groups. |
 | `access_mode` | no | `readwrite` | all | Direction(s) in which this connector's managers may transfer data: `read` serves loads but never accepts stores, `write` accepts stores but never serves loads, `readwrite` does both. Applies to every built-in spec, including `FSOffloadingSpec`. Secondary tiers take their own `access_mode` field. |
 | `sync_load_budget_bytes` | no | `0` | both | Per-step budget of KV bytes (per GPU) loaded within the same step, so those requests run immediately instead of waiting a step for an async load. Hits that don't fit the remaining budget, or would leave nothing to compute, stay async. `0` disables. Treated as `0` for models with Mamba layers (e.g. Qwen3.5). |
-| `self_describing_kv_events` | no | `false` | both | Opt-in. When `true` *and* KV cache events are enabled (`--kv-events-config` with `enable_kv_cache_events`), the connector emits self-describing block-granular `BlockStored`/`BlockRemoved` payloads (constituent block hashes, whole-chunk `token_ids`, per-block `block_size`, parent hash, LoRA + group/cache-spec metadata) instead of the placeholder fallback, so external KV-event consumers can index offloaded blocks. Inert unless events are enabled. With `TieringOffloadingSpec`, a CPU promotion is self-describing when a local request observes its primary-tier `HIT` before event translation; otherwise its stored event may retain the placeholder, while a later `HIT` can backfill metadata for removal. Pending-removal/re-promotion races and externally initiated promotions may also produce placeholders, and consumers must ignore removals for unknown hashes. Recurrent (Mamba / linear-attention) state groups announce state checkpoints, with `kv_cache_spec_kind` `mamba`: an offloaded chunk or partial tail holds one recurrent state, valid at its last hash, so its `BlockStored` carries that single hash, its parent hash and an empty `token_ids`. Consumers align it by hash with the attention group's blocks; a hybrid prefix is reusable only up to a boundary where every group has a residency. Sliding-window and chunked-local attention chunks keep the placeholder fallback. In chunk mode (`block_size` > GPU block size, or `blocks_per_chunk` > 1), overlapping chunks re-announce shared per-block hashes, so consumers must reference-count (deduplicate) repeated store/remove announcements. |
+| `self_describing_kv_events` | no | `false` | both | Opt-in. When `true` *and* KV cache events are enabled (`--kv-events-config` with `enable_kv_cache_events`), the connector emits self-describing block-granular `BlockStored`/`BlockRemoved` payloads (constituent block hashes, whole-chunk `token_ids`, per-block `block_size`, parent hash, LoRA + group/cache-spec metadata) instead of the placeholder fallback, so external KV-event consumers can index offloaded blocks. Inert unless events are enabled. With `TieringOffloadingSpec`, a CPU promotion is self-describing when a local request observes its primary-tier `HIT` before event translation; otherwise its stored event may retain the placeholder, while a later `HIT` can backfill metadata for removal. Pending-removal/re-promotion races and externally initiated promotions may also produce placeholders, and consumers must ignore removals for unknown hashes. Recurrent (Mamba / linear-attention) state groups announce state checkpoints, with `kv_cache_spec_kind` `mamba`: an offloaded chunk holds one recurrent state, valid at its last hash, so its `BlockStored` carries that single hash, its parent hash and an empty `token_ids`. Consumers align it by hash with the attention group's blocks; a hybrid prefix is reusable only up to a boundary where every group has a residency. Sliding-window and chunked-local attention chunks keep the placeholder fallback. In chunk mode (`block_size` > GPU block size, or `blocks_per_chunk` > 1), overlapping chunks re-announce shared per-block hashes, so consumers must reference-count (deduplicate) repeated store/remove announcements. |
 | `spec_module_path` | no | — | both | Python import path for a custom `OffloadingSpec` not in the built-in registry. Required only when `spec_name` is not built-in (advanced). |
 | `canonical_layout` | no | `false` | multi-tier | Store each offloaded block in a common canonical representation instead of each worker's local GPU page (enables sharing across TP sizes and single-copy storage of replicated KV). Specs that don't support it fail at startup; among the built-in specs, only `TieringOffloadingSpec` does. See [Canonical Layout](#canonical-layout). |
 
@@ -756,12 +756,10 @@ end at an attention-chunk boundary for every chunked-local cache group. Otherwis
 the connector keeps the GPU prefix and recomputes the remaining tokens. Requests
 with no GPU-local prefix, or with a chunk-aligned prefix, can still reuse CPU KV.
 
-## Fine-grained CPU hits with lazy `SimpleCPUOffloadConnector`
+## CPU hits with lazy `SimpleCPUOffloadConnector`
 
-With prefix caching and a `prefix_match_unit` finer than the Mamba block, lazy
-offload, like eager offload, can serve a CPU hit up to the prompt's last
-`prefix_match_unit` boundary, even when that boundary is not a multiple of the
-scheduler block size.
+Lazy and eager offload use the same prefix-cache block boundaries.
+A request recomputes any tokens after the last reusable block.
 
 ## Core dumps
 

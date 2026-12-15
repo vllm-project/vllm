@@ -326,7 +326,7 @@ def _remote_meta(*, advertise_index: bool = True) -> MoRIIOAgentMetadata:
         engine_id="decode",
         agent_metadata=b"",
         kv_caches_base_addr=[MR_BASE + 4096 + i * LAYER_BYTES for i in range(4)],
-        num_blocks=8,
+        num_blocks=dict.fromkeys(LAYERS, 8),
         block_len=64,
         attn_backend_name="test",
         layer_base_addr_index=(
@@ -391,7 +391,7 @@ def test_peer_with_an_extra_draft_layer_is_addressed_by_name():
         engine_id="decode",
         agent_metadata=b"",
         kv_caches_base_addr=[MR_BASE + i * LAYER_BYTES for i in range(5)],
-        num_blocks=8,
+        num_blocks=dict.fromkeys(decode_layers, 8),
         block_len=64,
         attn_backend_name="test",
         layer_base_addr_index={name: i for i, name in enumerate(decode_layers)},

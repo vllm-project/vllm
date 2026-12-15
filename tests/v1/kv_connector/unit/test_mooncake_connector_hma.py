@@ -558,10 +558,10 @@ def test_worker_failed_recv_reports_block_ids_without_hma():
     worker = _make_kv_consumer_worker(swa_enabled=False)
     assert not worker._is_hma_required
 
-    pull_meta = _make_pull_meta("d-req-1", [[1, 2], [3, 4]])
+    pull_meta = _make_pull_meta("d-req-1", [[1, 2, 3, 4]])
     worker._handle_failed_recv({"p-req-1": pull_meta}, ["p-req-1"], "boom")
 
-    assert worker.get_block_ids_with_load_errors() == {1, 2, 3, 4}
+    assert worker.get_block_ids_with_load_errors() == {(0, 1), (0, 2), (0, 3), (0, 4)}
     results = worker.get_transfer_results()
     assert results.failed_recving == set()
     assert results.finished_recving == {"d-req-1"}
@@ -572,7 +572,8 @@ def test_worker_failed_recv_reports_block_ids_without_hma():
 def test_failed_receive_waits_for_every_peer(swa_enabled, outcomes):
     """A failed request keeps its destinations until the last peer completes."""
     worker = _make_kv_consumer_worker(swa_enabled=swa_enabled)
-    meta = _make_pull_meta("d-req-1", [[1, 2], [3, 4]])
+    block_ids = [[1, 2], [3, 4]] if swa_enabled else [[1, 2, 3, 4]]
+    meta = _make_pull_meta("d-req-1", block_ids)
     meta.pull_tasks_count = 2
     error_reports = 0
     try:
@@ -593,7 +594,7 @@ def test_failed_receive_waits_for_every_peer(swa_enabled, outcomes):
             if result.failed_recving:
                 assert result.failed_recving == {"d-req-1"}
             if invalid:
-                assert invalid == {1, 2, 3, 4}
+                assert invalid == {(0, 1), (0, 2), (0, 3), (0, 4)}
         assert error_reports == 1
         assert worker.get_transfer_results().finished_recving == set()
     finally:

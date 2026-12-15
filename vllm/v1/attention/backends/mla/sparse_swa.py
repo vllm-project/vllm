@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, ClassVar
 
@@ -109,6 +110,7 @@ class DeepseekV4SWACache(torch.nn.Module, AttentionLayerBase):
         # Any multiple of 32; the sparse decode kernels take the page size at
         # runtime.
         self.block_size = block_size
+        self.register_page_warmup: Callable[[], None] | None = None
         # uint8: fp8_ds_mla UE8M0 paged layout. bfloat16 / float8_e4m3fn:
         # contiguous full-cache layout.
         assert self.dtype in (torch.uint8, torch.bfloat16, torch.float8_e4m3fn)
@@ -116,6 +118,9 @@ class DeepseekV4SWACache(torch.nn.Module, AttentionLayerBase):
     def bind_kv_cache(self, kv_cache: torch.Tensor) -> None:
         # [B, H=1, N, C] -> [B, N, C]
         self.kv_cache = kv_cache.squeeze(1)
+        self.block_size = self.kv_cache.size(1)
+        if self.register_page_warmup is not None:
+            self.register_page_warmup()
 
     def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig:
         # fp8_ds_mla's UE8M0 paged layout rounds its page up to the decode

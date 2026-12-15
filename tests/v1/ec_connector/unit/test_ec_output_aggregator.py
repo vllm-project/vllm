@@ -125,7 +125,7 @@ def test_chaining_with_kv_aggregator_preserves_both_outputs():
         _worker_output(ECConnectorOutput(finished_sending={"mm0"})),
         _worker_output(None),
     ]
-    outputs[1].kv_connector_output = KVConnectorOutput(invalid_block_ids={7})
+    outputs[1].kv_connector_output = KVConnectorOutput(invalid_block_ids={(0, 7)})
 
     result = None
     for aggregator in (
@@ -136,6 +136,6 @@ def test_chaining_with_kv_aggregator_preserves_both_outputs():
 
     assert result is outputs[1]
     assert result.kv_connector_output is not None
-    assert result.kv_connector_output.invalid_block_ids == {7}
+    assert result.kv_connector_output.invalid_block_ids == {(0, 7)}
     assert result.ec_connector_output is not None
     assert result.ec_connector_output.finished_sending == {"mm0"}

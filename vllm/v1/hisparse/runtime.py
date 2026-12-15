@@ -91,22 +91,25 @@ class PagedCacheView:
         block_size: int,
     ) -> PagedCacheView:
         itemsize = dtype.itemsize
-        assert byte_offset % itemsize == 0 and block_stride % itemsize == 0
+        row_bytes = row_width * itemsize
+        rows, rem = divmod(block_stride, row_bytes)
+        if byte_offset % itemsize or rem or rows < block_size:
+            raise ValueError("HiSparse blocks require non-overlapping whole rows.")
         cache = torch.as_strided(
             raw_tensor.view(dtype),
             size=(num_blocks, block_size, row_width),
             stride=(block_stride // itemsize, row_width, 1),
             storage_offset=byte_offset // itemsize,
         )
-        row_bytes = row_width * itemsize
-        if block_stride % (block_size * row_bytes):
-            # Blocks whole rows apart: kernels read the strided cache as flat rows.
-            assert block_stride % row_bytes == 0
-            return cls(cache, cache, block_size, block_stride // row_bytes)
-        attention_cache = (
-            raw_tensor[byte_offset:].view(dtype).view(-1, block_size, row_width)
+        pitch, rem = divmod(rows, block_size)
+        if rem:
+            # Kernels read the strided cache as flat rows.
+            return cls(cache, cache, block_size, rows)
+        attention_cache = cache.as_strided(
+            ((num_blocks - 1) * pitch + 1, block_size, row_width),
+            (block_size * row_width, row_width, 1),
         )
-        return cls(cache, attention_cache, block_size, block_stride // row_bytes)
+        return cls(cache, attention_cache, block_size, rows)
 
 
 @dataclass(frozen=True, slots=True)

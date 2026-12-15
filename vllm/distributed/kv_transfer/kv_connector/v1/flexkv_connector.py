@@ -401,9 +401,11 @@ class FlexKVConnectorV1(KVConnectorBase_V1, SupportsHMA):
             vllm_config, metric_types, labelnames, per_engine_labelvalues
         )
 
-    def get_block_ids_with_load_errors(self) -> set[int]:
+    def get_block_ids_with_load_errors(self) -> set[tuple[int, int]]:
         """Get the block ids that have failed to load."""
-        return self._flexkv_connector.get_block_ids_with_load_errors()
+        return self._group_load_errors(
+            self._flexkv_connector.get_block_ids_with_load_errors()
+        )
 
     def reset_cache(self) -> bool | None:
         """Drop every tier of the FlexKV cache.

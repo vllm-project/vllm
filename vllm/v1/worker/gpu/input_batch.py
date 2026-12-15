@@ -254,7 +254,7 @@ def set_dummy_context(
     input_batch: InputBatch,
     block_tables: "BlockTables",
     context_len: int,
-    num_kv_blocks_per_group: Sequence[int],
+    block_ranges: Sequence[range],
     max_model_len: int,
     input_block_tables: Sequence[torch.Tensor] | None = None,
 ) -> None:
@@ -285,9 +285,11 @@ def set_dummy_context(
     )
 
     seq_len = context_len + query_len
-    for block_table, block_size, num_kv_blocks in zip(
-        input_block_tables, block_tables.block_sizes, num_kv_blocks_per_group
+    for block_table, block_size, ids in zip(
+        input_block_tables, block_tables.block_sizes, block_ranges, strict=True
     ):
+        if not ids:
+            continue
         num_blocks = min(cdiv(seq_len, block_size), block_table.shape[1])
         # Spans are disjoint until the pool runs out, then they wrap and share
         # blocks: profiling only needs the reads to be realistic, not distinct.
@@ -297,7 +299,8 @@ def set_dummy_context(
                 dtype=block_table.dtype,
                 device=block_table.device,
             )
-            % num_kv_blocks
+            % len(ids)
+            + ids.start
         )
         block_table[:num_reqs, :num_blocks] = block_ids.view(num_reqs, num_blocks)
 

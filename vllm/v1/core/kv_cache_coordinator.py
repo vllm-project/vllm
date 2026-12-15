@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from abc import ABC, abstractmethod
-from collections.abc import Sequence
+from collections import Counter
+from collections.abc import Mapping, Sequence
+from itertools import groupby
 
 from vllm.utils.math_utils import cdiv, round_down
 from vllm.v1.core.block_pool import BlockPool
@@ -9,7 +11,7 @@ from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
     KVCacheBlock,
-    partial_hash_hits_enabled,
+    trim_null_head,
 )
 from vllm.v1.core.single_type_kv_cache_manager import (
     CrossAttentionManager,
@@ -93,8 +95,6 @@ def replay_boundaries(
 class KVCacheCoordinator(ABC):
     """Coordinate the KV cache of different KV cache groups."""
 
-    enable_partial_hash_hits = False
-
     def __init__(
         self,
         kv_cache_config: KVCacheConfig,
@@ -104,17 +104,11 @@ class KVCacheCoordinator(ABC):
         enable_kv_cache_events: bool,
         dcp_world_size: int,
         scheduler_block_size: int,
-        hash_block_size: int,
         metrics_collector: KVCacheMetricsCollector | None = None,
         num_hash_lookahead_tokens: int = 0,
     ):
         self.kv_cache_config = kv_cache_config
-        # The scheduling granularity (LCM of all group block sizes), must be a multiple
-        # of the hash_block_size and the block size of each group.
-        assert scheduler_block_size % hash_block_size == 0 and all(
-            scheduler_block_size % g.block_size == 0
-            for g in kv_cache_config.kv_cache_groups
-        )
+        self.max_model_len = max_model_len
         self.scheduler_block_size = scheduler_block_size
 
         # 0 = keep only semantic boundaries (replay / shared-prefix); None = dense.
@@ -128,7 +122,10 @@ class KVCacheCoordinator(ABC):
         self.block_pool = BlockPool(
             num_gpu_blocks=kv_cache_config.num_blocks,
             enable_caching=enable_caching,
-            hash_block_size=hash_block_size,
+            block_size=scheduler_block_size,
+            blocks_per_slab=tuple(
+                g.blocks_per_slab for g in kv_cache_config.kv_cache_groups
+            ),
             enable_kv_cache_events=enable_kv_cache_events,
             metrics_collector=metrics_collector,
             num_hash_lookahead_tokens=num_hash_lookahead_tokens,
@@ -153,95 +150,123 @@ class KVCacheCoordinator(ABC):
             manager.block_size for manager in self.single_type_managers
         )
 
-    def get_num_blocks_to_allocate(
+    def keep_hits(
+        self, request_id: str, hits: tuple[Sequence[KVCacheBlock], ...], total: int
+    ) -> tuple[Sequence[KVCacheBlock], ...]:
+        return tuple(
+            m.keep_hits(request_id, blocks, total)
+            for m, blocks in zip(self.single_type_managers, hits)
+        )
+
+    def count_blocks(
         self,
-        request_id: str,
-        num_tokens: int,
-        new_computed_blocks: tuple[Sequence[KVCacheBlock], ...],
-        num_encoder_tokens: int,
-        total_computed_tokens: int,
-        num_local_computed_tokens: int,
-        num_tokens_main_model: int,
-        apply_admission_cap: bool = False,
-        prefill_end: int = 0,
-        num_prompt_tokens: int | None = None,
+        request: Request,
+        hits: tuple[Sequence[KVCacheBlock], ...],
+        total: int,
+        local: int,
+        end: int,
+        main_end: int,
+        encoder: int = 0,
+        *,
+        full: bool = False,
         reachable_boundaries: Sequence[int] = (),
-    ) -> int:
-        """Get the number of device blocks needed to be allocated for the request.
-
-        Args:
-            request_id: The request ID.
-            num_tokens: The total number of tokens that need a slot (including
-                tokens that are already allocated).
-            new_computed_blocks: The new computed blocks just hitting the
-                prefix caching.
-            num_encoder_tokens: The number of encoder tokens for allocating
-                blocks for cross-attention.
-            total_computed_tokens: Include both local and external tokens.
-            num_local_computed_tokens: The number of local prefix-cache computed
-                tokens.
-            num_tokens_main_model: The number of tokens for the main model (aka target
-                model in spec decode). w/o spec decode, it is num_tokens;
-                with spec decode, it is num_tokens - num_lookahead_tokens.
-            apply_admission_cap: If True, apply the recycling-aware
-                per-request admission cap (SWA / chunked-local). Set only by
-                the full-sequence admission gate; per-step allocation must
-                leave it False so the predictor matches `allocate_new_blocks`.
-            prefill_end: The token index the request's prefill ends at, the
-                same value the scheduler splits chunks against.
-            num_prompt_tokens: Prompt token count of the request, used by Mamba
-                to select reusable prefill checkpoints.
-            reachable_boundaries: Token positions a sparse sliding-window
-                manager's cached prefix can be hit at.
-
-        Returns:
-            The number of blocks to allocate.
-
-        """
-        num_blocks_to_allocate = 0
-        for i, manager in enumerate(self.single_type_managers):
-            if isinstance(manager, CrossAttentionManager):
-                # For cross-attention, we issue a single static allocation
-                # of blocks based on the number of encoder input tokens.
-                num_blocks_to_allocate += manager.get_num_blocks_to_allocate(
-                    request_id,
-                    num_encoder_tokens,
-                    [],
-                    0,
-                    0,
-                    num_encoder_tokens,
-                    apply_admission_cap=apply_admission_cap,
+    ) -> Counter[int]:
+        """Count writable blocks separately from hits. Only cap whole sequences."""
+        counts: Counter[int] = Counter()
+        rid = request.request_id
+        prefill_end = max(request.num_prompt_tokens, request.num_tokens - 1)
+        for i, m in enumerate(self.single_type_managers):
+            if isinstance(m, CrossAttentionManager):
+                counts[i] = m.get_num_blocks_to_allocate(
+                    rid, encoder, (), 0, 0, encoder
                 )
-            elif isinstance(manager, MambaManager):
-                num_blocks_to_allocate += manager.get_num_blocks_to_allocate(
-                    request_id,
-                    num_tokens,
-                    new_computed_blocks[i],
-                    total_computed_tokens,
-                    num_local_computed_tokens,
-                    num_tokens_main_model,
-                    apply_admission_cap=apply_admission_cap,
-                    prefill_end=prefill_end,
-                    num_prompt_tokens=num_prompt_tokens,
-                    retention_interval=self.retention_interval,
+            elif isinstance(m, MambaManager):
+                counts[i] = m.get_num_blocks_to_allocate(
+                    rid,
+                    end,
+                    hits[i],
+                    total,
+                    local,
+                    main_end,
+                    full,
+                    prefill_end,
+                    request.num_prompt_tokens,
+                    self.retention_interval,
                 )
             else:
-                num_blocks_to_allocate += manager.get_num_blocks_to_allocate(
-                    request_id,
-                    num_tokens,
-                    new_computed_blocks[i],
-                    total_computed_tokens,
-                    num_local_computed_tokens,
-                    num_tokens_main_model,
-                    apply_admission_cap=apply_admission_cap,
-                    prefill_end=prefill_end,
+                counts[i] = m.get_num_blocks_to_allocate(
+                    rid,
+                    end,
+                    hits[i],
+                    total,
+                    local,
+                    main_end,
+                    full,
+                    prefill_end,
                     **(
                         {"reachable_boundaries": reachable_boundaries}
-                        if isinstance(manager, SparseSlidingWindowManager)
+                        if isinstance(m, SparseSlidingWindowManager)
                         else {}
                     ),
                 )
-        return num_blocks_to_allocate
+        return counts
+
+    def reserved_slabs(self, blocks: Mapping[int, int] | None) -> int:
+        if not blocks:
+            return 0
+        return sum(
+            cdiv(n, self.block_pool.blocks_per_slab[i]) for i, n in blocks.items()
+        )
+
+    def headroom(self, request_id: str, tokens: int) -> int:
+        return sum(
+            cdiv(
+                (len(m.req_to_blocks) - (request_id in m.req_to_blocks)) * tokens,
+                self.scheduler_block_size * self.block_pool.blocks_per_slab[i],
+            )
+            for i, m in enumerate(self.single_type_managers)
+            if isinstance(m, MambaManager) and m.prefix_caching
+        )
+
+    def fits_alone(
+        self,
+        request: Request,
+        kept: tuple[Sequence[KVCacheBlock], ...],
+        num_hit_tokens: int,
+        num_lookahead_tokens: int,
+    ) -> bool:
+        """Check a scattered hit without borrowing slots held by other requests."""
+        new = self.count_blocks(
+            request,
+            kept,
+            num_hit_tokens,
+            num_hit_tokens,
+            min(request.num_tokens + num_lookahead_tokens, self.max_model_len),
+            request.num_tokens,
+            full=True,
+        )
+        required = 0
+        for i, k in enumerate(self.block_pool.blocks_per_slab):
+            if self.kv_cache_config.kv_cache_groups[i].host_resident:
+                continue
+            ids = {b.block_id for b in kept[i] if not b.is_null}
+            required += max(len({bid // k for bid in ids}), cdiv(len(ids) + new[i], k))
+        return required < self.kv_cache_config.num_slabs
+
+    def find_cache_hit(
+        self, request: Request, limit: int, num_lookahead_tokens: int
+    ) -> tuple[tuple[Sequence[KVCacheBlock], ...], int, int]:
+        """Sliding and recurrent hits can change slabs at every boundary."""
+        while True:
+            hits, length, uncached = self.find_longest_cache_hit(
+                request.block_hashes, limit, request.num_tokens
+            )
+            if not length:
+                return hits, length, uncached
+            kept = self.keep_hits(request.request_id, hits, length)
+            if self.fits_alone(request, kept, length, num_lookahead_tokens):
+                return kept, length, uncached
+            limit = length - self.scheduler_block_size
 
     def allocate_new_computed_blocks(
         self,
@@ -369,59 +394,69 @@ class KVCacheCoordinator(ABC):
             )
 
     def emit_cached_block_events(
-        self, request: Request, computed_blocks: tuple[list[KVCacheBlock], ...]
+        self, request: Request, computed_blocks: tuple[Sequence[KVCacheBlock], ...]
     ) -> None:
-        for group_idx, group_blocks in enumerate(computed_blocks):
-            if group_blocks:
-                manager = self.single_type_managers[group_idx]
-                manager.block_pool.emit_cached_block_events(
-                    request,
-                    len(group_blocks),
-                    manager.block_size,
-                    group_idx,
-                )
+        for group_idx, blocks in enumerate(computed_blocks):
+            if not self.kv_cache_config.kv_cache_groups[group_idx].prefix_cacheable:
+                continue
+            manager = self.single_type_managers[group_idx]
+            # Each event describes a contiguous token range with one parent hash.
+            start = 0
+            for is_null, run in groupby(blocks, key=lambda block: block.is_null):
+                count = sum(1 for _ in run)
+                if not is_null:
+                    manager.block_pool.emit_cached_block_events(
+                        request, count, manager.block_size, group_idx, start
+                    )
+                start += count
 
     def reset_prefix_cache(self) -> bool:
         """Reset each manager's pool once."""
         pools = dict.fromkeys(
             manager.block_pool for manager in self.single_type_managers
         )
-        if not all([pool.reset_prefix_cache() for pool in pools]):
+        if not all(pool.can_reset_prefix_cache() for pool in pools):
             return False
+        for pool in pools:
+            pool.reset_prefix_cache()
         for manager in self.single_type_managers:
             manager.reset_prefix_cache()
         return True
 
     def free(self, request: Request) -> None:
-        """Free the blocks for the request.
+        self.block_pool.free_blocks(self.pop_blocks_for_free(request))
 
-        Args:
-            request: The request.
-
-        """
-        for manager in self.single_type_managers:
-            manager.cache_blocks_on_free(request)
-            manager.free(request.request_id)
+    def drop_unreachable_tail(self, request: Request) -> None:
+        # A future request may extend through every existing hash, including
+        # the last one. Supply enough proof tokens for logits and lookahead.
+        hashes = request.block_hashes
+        limit = len(hashes) * self.scheduler_block_size
+        margin = max(1, self.block_pool.num_hash_lookahead_tokens)
+        _, hit, _ = self.find_longest_cache_hit(hashes, limit, limit + margin)
+        tables = self.get_blocks(request.request_id)
+        for i in range(len(hashes) - 1, hit // self.scheduler_block_size - 1, -1):
+            for table in tables:
+                if i < len(table) and table[i].block_hash is not None:
+                    self.block_pool.evict_private_leaf(table[i], hashes[i])
 
     def pop_blocks_for_free(self, request: Request) -> list[KVCacheBlock]:
-        """Pop the request's bookkeeping from all single-type managers and
-        return its blocks without returning them to the block pool. The
-        caller must eventually pass the returned blocks to
-        `block_pool.free_blocks`, freeing them in reverse order (so that
-        tail blocks are evicted first).
-
-        Args:
-            request: The request.
-
-        Returns:
-            The request's blocks in allocation order.
-
-        """
-        blocks: list[KVCacheBlock] = []
+        """Publish all checkpoints before detaching any group's table."""
         for manager in self.single_type_managers:
             manager.cache_blocks_on_free(request)
-            blocks.extend(manager.pop_blocks_for_free(request.request_id))
-        return blocks
+        if self.block_pool.prefix_index is not None:
+            self.drop_unreachable_tail(request)
+        tables = [
+            manager.pop_blocks_for_free(request.request_id)
+            for manager in self.single_type_managers
+        ]
+        if len(tables) == 1:
+            return trim_null_head(tables[0])[::-1]
+        return [
+            table[i]
+            for i in reversed(range(max(map(len, tables), default=0)))
+            for table in tables
+            if i < len(table) and not table[i].is_null
+        ]
 
     def remove_skipped_blocks(
         self,
@@ -516,7 +551,6 @@ class KVCacheCoordinatorNoPrefixCache(KVCacheCoordinator):
         enable_kv_cache_events: bool,
         dcp_world_size: int,
         scheduler_block_size: int,
-        hash_block_size: int,
         metrics_collector: KVCacheMetricsCollector | None = None,
         num_hash_lookahead_tokens: int = 0,
     ):
@@ -528,7 +562,6 @@ class KVCacheCoordinatorNoPrefixCache(KVCacheCoordinator):
             enable_kv_cache_events,
             dcp_world_size=dcp_world_size,
             scheduler_block_size=scheduler_block_size,
-            hash_block_size=hash_block_size,
             metrics_collector=metrics_collector,
             num_hash_lookahead_tokens=num_hash_lookahead_tokens,
         )
@@ -561,7 +594,6 @@ class UnitaryKVCacheCoordinator(KVCacheCoordinator):
         enable_kv_cache_events: bool,
         dcp_world_size: int,
         scheduler_block_size: int,
-        hash_block_size: int,
         metrics_collector: KVCacheMetricsCollector | None = None,
         num_hash_lookahead_tokens: int = 0,
     ):
@@ -573,7 +605,6 @@ class UnitaryKVCacheCoordinator(KVCacheCoordinator):
             enable_kv_cache_events,
             dcp_world_size=dcp_world_size,
             scheduler_block_size=scheduler_block_size,
-            hash_block_size=hash_block_size,
             metrics_collector=metrics_collector,
             num_hash_lookahead_tokens=num_hash_lookahead_tokens,
         )
@@ -581,11 +612,6 @@ class UnitaryKVCacheCoordinator(KVCacheCoordinator):
         self.manager_config = self.kv_cache_config.kv_cache_groups[0].manager_config
         self.dcp_world_size = self.single_type_managers[0].dcp_world_size
         self.block_size = self.single_type_managers[0].block_size
-        # For models using only Mamba, block_size is set to max_model_len when
-        # prefix caching is disabled, and hash_block_size validation is skipped.
-        assert not enable_caching or (hash_block_size == self.block_size), (
-            "UnitaryKVCacheCoordinator assumes hash_block_size == block_size"
-        )
         assert len(self.kv_cache_config.kv_cache_groups) == 1, (
             "UnitaryKVCacheCoordinator assumes only one kv cache group"
         )
@@ -625,10 +651,8 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
         enable_kv_cache_events: bool,
         dcp_world_size: int,
         scheduler_block_size: int,
-        hash_block_size: int,
         metrics_collector: KVCacheMetricsCollector | None = None,
         num_hash_lookahead_tokens: int = 0,
-        allow_partial_hash_hits: bool = True,
     ):
         super().__init__(
             kv_cache_config,
@@ -638,32 +662,8 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
             enable_kv_cache_events,
             dcp_world_size=dcp_world_size,
             scheduler_block_size=scheduler_block_size,
-            hash_block_size=hash_block_size,
             metrics_collector=metrics_collector,
             num_hash_lookahead_tokens=num_hash_lookahead_tokens,
-        )
-        # hash_block_size: the block size used to compute block hashes.
-        # The actual block size usually equals hash_block_size, but in cases where
-        # different KV cache groups have different block sizes, the actual block size
-        # can be a multiple of hash_block_size.
-        self.hash_block_size = hash_block_size
-        self.dcp_world_size = dcp_world_size
-        # Only groups that participate in prefix caching must satisfy the
-        # divisibility constraint; groups that opt out (e.g. circular buffers
-        # such as the GLM-5.3-Flash indexer tail) are scratch and excluded.
-        cacheable_block_sizes = [
-            manager.block_size
-            for manager, group in zip(
-                self.single_type_managers, kv_cache_config.kv_cache_groups
-            )
-            if group.prefix_cacheable
-        ]
-        assert all(
-            block_size % hash_block_size == 0 for block_size in cacheable_block_sizes
-        ), (
-            "Each KV cache group's real block_size must be divisible by "
-            f"hash_block_size. block_sizes={cacheable_block_sizes}, "
-            f"hash_block_size={hash_block_size}"
         )
         if dcp_world_size > 1:
             for g in kv_cache_config.kv_cache_groups:
@@ -674,33 +674,7 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
                     "full-attention, Mamba, and replicated draft groups, got: "
                     f"{g.manager_cls.__name__}."
                 )
-        # Fine-grained hash hits require compatible cache managers in every
-        # group. TP needs hashing finer than the Mamba block;
-        # DCP accepts equality because it scales the effective full-attention
-        # block instead.
-        self.enable_partial_hash_hits = (
-            allow_partial_hash_hits
-            and partial_hash_hits_enabled(
-                kv_cache_config.kv_cache_groups,
-                hash_block_size,
-                dcp_world_size,
-                [type(manager) for manager in self.single_type_managers],
-            )
-        )
-        cache_hit_alignment_tokens = self._cache_hit_alignment_tokens
-        for manager in self.single_type_managers:
-            manager.cache_hit_alignment_tokens = cache_hit_alignment_tokens
         self.verify_and_split_kv_cache_groups()
-
-    @property
-    def _cache_hit_alignment_tokens(self) -> int:
-        # Fine-grained partial hits may return hash-block-aligned lengths;
-        # otherwise it must stay scheduler-block-aligned.
-        return (
-            self.hash_block_size
-            if self.enable_partial_hash_hits
-            else self.scheduler_block_size
-        )
 
     def verify_and_split_kv_cache_groups(self) -> None:
         """Groups KV cache groups by their manager policy for efficient batch processing
@@ -735,10 +709,6 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
 
     def get_num_cacheable_tokens(self, num_computed_tokens: int) -> int:
         """Largest finalized prefix a future cache hit could match."""
-        # Hits are scheduler-block aligned, except partial hits: their sub-block
-        # Mamba tails publish only at the exact chunk end, so keep it unrounded.
-        if self.enable_partial_hash_hits:
-            return num_computed_tokens
         return round_down(num_computed_tokens, self.scheduler_block_size)
 
     def find_longest_cache_hit(
@@ -803,7 +773,7 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
                     block_pool=self.single_type_managers[first_group_id].block_pool,
                     block_size=block_size,
                     manager_config=manager_config,
-                    alignment_tokens=self._cache_hit_alignment_tokens,
+                    alignment_tokens=self.scheduler_block_size,
                     dcp_world_size=self.single_type_managers[
                         first_group_id
                     ].dcp_world_size,
@@ -831,28 +801,9 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
                 continue
             group_block_size = manager.block_size
             num_blocks = cdiv(hit_length, group_block_size)
-            partial_hash = (
-                block_hashes[hit_length // self.hash_block_size - 1]
-                if hit_length % group_block_size != 0
-                else None
-            )
-            block_pool = manager.block_pool
             for group_id in group.group_ids:
                 if (blks := hit_blocks_by_group[group_id]) is not None:
                     del blks[num_blocks:]
-                    if (
-                        partial_hash is not None
-                        and blks
-                        and block_pool.is_block_unmaterialized(blks[-1])
-                    ):
-                        # Full attention is downward-closed only for
-                        # materialized blocks: an unmaterialized block from
-                        # this step cannot back a pre-forward CoW. Fall back to
-                        # an already-materialized partial block at `hit_length`
-                        # if one is cached.
-                        cached = block_pool.get_cached_block(partial_hash, [group_id])
-                        if cached and not block_pool.is_block_unmaterialized(cached[0]):
-                            blks[-1] = cached[0]
 
         # Uncached shared prefix detection: if any attn. group cached a longer
         # prefix than the reconciled hit, it is an uncached common prefix across
@@ -880,6 +831,9 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
         num_groups = len(self.kv_cache_config.kv_cache_groups)
         hit_blocks: list[list[KVCacheBlock]] = [[] for _ in range(num_groups)]
         hit_lengths: list[int] = [0] * num_groups
+        max_cache_hit_length = min(
+            max_cache_hit_length, len(block_hashes) * self.scheduler_block_size
+        )
 
         for manager_config, block_size, group_ids in self.attention_groups:
             manager_cls = manager_config.manager_cls
@@ -891,7 +845,7 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
                 block_pool=manager.block_pool,
                 block_size=block_size,
                 manager_config=manager_config,
-                alignment_tokens=self._cache_hit_alignment_tokens,
+                alignment_tokens=self.scheduler_block_size,
                 dcp_world_size=manager.dcp_world_size,
                 num_request_tokens=num_request_tokens,
             )
@@ -910,10 +864,8 @@ def get_kv_cache_coordinator(
     enable_kv_cache_events: bool,
     dcp_world_size: int,
     scheduler_block_size: int,
-    hash_block_size: int,
     metrics_collector: KVCacheMetricsCollector | None = None,
     num_hash_lookahead_tokens: int = 0,
-    allow_partial_hash_hits: bool = True,
 ) -> KVCacheCoordinator:
     if not enable_caching:
         return KVCacheCoordinatorNoPrefixCache(
@@ -923,7 +875,6 @@ def get_kv_cache_coordinator(
             enable_kv_cache_events,
             dcp_world_size=dcp_world_size,
             scheduler_block_size=scheduler_block_size,
-            hash_block_size=hash_block_size,
             metrics_collector=metrics_collector,
             num_hash_lookahead_tokens=num_hash_lookahead_tokens,
         )
@@ -936,7 +887,6 @@ def get_kv_cache_coordinator(
             enable_kv_cache_events,
             dcp_world_size=dcp_world_size,
             scheduler_block_size=scheduler_block_size,
-            hash_block_size=hash_block_size,
             metrics_collector=metrics_collector,
             num_hash_lookahead_tokens=num_hash_lookahead_tokens,
         )
@@ -948,8 +898,6 @@ def get_kv_cache_coordinator(
         enable_kv_cache_events,
         dcp_world_size=dcp_world_size,
         scheduler_block_size=scheduler_block_size,
-        hash_block_size=hash_block_size,
         metrics_collector=metrics_collector,
         num_hash_lookahead_tokens=num_hash_lookahead_tokens,
-        allow_partial_hash_hits=allow_partial_hash_hits,
     )

@@ -494,14 +494,14 @@ def test_dummy_context_updates_pcp_local_block_tables():
         input_batch,
         block_tables,
         context_len=3,
-        num_kv_blocks_per_group=[16] * len(local_block_tables),
+        block_ranges=[range(1, 16)] * len(local_block_tables),
         max_model_len=16,
         input_block_tables=local_block_tables,
     )
 
     torch.testing.assert_close(
         local_block_tables[0][:2, :2],
-        torch.tensor([[0, 1], [2, 3]], dtype=torch.int32),
+        torch.tensor([[1, 2], [3, 4]], dtype=torch.int32),
     )
     assert torch.all(global_block_table == -1)
 

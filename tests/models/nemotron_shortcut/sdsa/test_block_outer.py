@@ -3,7 +3,6 @@
 """The block-outer (BLHNC) KV cache of Nemotron Shortcut, on CPU: the
 deployment the model refuses, and its block size and KV cache groups."""
 
-import math
 from types import SimpleNamespace
 
 import pytest
@@ -12,10 +11,7 @@ import torch
 from tests.v1.core.utils import full_layer, mamba_layer
 from vllm.config import CacheConfig
 from vllm.models.nemotron_shortcut.nvidia.gdp import gdp_state_dtype, gdp_state_shape
-from vllm.models.nemotron_shortcut.nvidia.model import (
-    NemotronShortcutForCausalLM,
-    check_supported,
-)
+from vllm.models.nemotron_shortcut.nvidia.model import check_supported
 from vllm.models.nemotron_shortcut.nvidia.sdsa import backend
 from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE
 from vllm.v1.core.kv_cache_planning import get_kv_cache_groups
@@ -30,16 +26,10 @@ from vllm.v1.worker.utils import customize_attention_spec
 
 from ..utils import make_config
 
-# A small hybrid model (not a real configuration): NUM_SDSA SDSA layers, one
-# more with the MTP head, and NUM_GDP GDP layers, whose states a block row
-# holds STATES_PER_ROW at a time; fp8 core K/V (one 256-dim head: 512 B per
-# token) and BF16 indexer keys (256 B per token). The GDP state is sized so
-# that counting the MTP core at 512 B per token, not 288, makes the block too
-# small for STATES_PER_ROW states.
+# Three SDSA layers, six GDP layers and an extra SDSA layer in the MTP head.
 NUM_SDSA, NUM_GDP = 3, 6
 MODEL_LAYERS = ["linear_attention", "shortcut_moe_gdp", "shortcut_moe_attn"] * NUM_SDSA
 MODEL_LAYERS += ["mlp"]
-STATES_PER_ROW = math.ceil(NUM_GDP / math.ceil(NUM_GDP / (NUM_SDSA + 1)))
 MODEL_GDP = dict(
     gdp_num_heads=8,
     gdp_num_groups=8,
@@ -186,27 +176,15 @@ def layer_configs(block_size: int) -> dict:
 
 
 def test_block_outer_row():
-    """The planner packs the block the model sizes: each SDSA indexer cache in
-    its core's group, and each GDP group STATES_PER_ROW states. An NVFP4 MTP head
-    next to an fp8 target holds its core in 288 B per token, not 512, and the
-    block is sized for that row."""
+    """Core, indexer and GDP use separate groups with native page sizes."""
     config = vllm_config(draft_cache_dtype="nvfp4")
-    state_bytes = sum(
-        math.prod(shape) * dtype.itemsize
-        for shape, dtype in zip(GDP_SHAPES, GDP_DTYPES, strict=True)
-    )
-    hook = NemotronShortcutForCausalLM.get_packed_hybrid_block_size
-    block_size = hook(config, CORE_BYTES, state_bytes, 64)
-    configs = layer_configs(block_size)
-    groups = get_kv_cache_groups(config, configs)
-    sdsa = [g for g in groups if any(n.endswith(".core") for n in g.layer_names)]
-    assert len(sdsa) == 1
-    cores = [name for name in sdsa[0].layer_names if name.endswith(".core")]
-    assert len(cores) == NUM_SDSA + 1
-    assert sorted(sdsa[0].layer_names) == sorted(
-        cores + [name.removesuffix(".core") + ".indexer.cache" for name in cores]
-    )
-    gdp_groups = [g for g in groups if g is not sdsa[0]]
-    num_groups = NUM_GDP // STATES_PER_ROW
-    sizes = [len(group.layer_names) for group in gdp_groups]
-    assert sizes == [STATES_PER_ROW] * num_groups
+    block_size = config.cache_config.block_size
+    groups = get_kv_cache_groups(config, layer_configs(block_size))
+    gdp, core, indexer = groups
+    assert len(gdp.layer_names) == NUM_GDP
+    assert len(core.layer_names) == NUM_SDSA + 1
+    assert indexer.layer_names == [
+        name.removesuffix(".core") + ".indexer.cache" for name in core.layer_names
+    ]
+    assert core.page_size_bytes == block_size * (NUM_SDSA * CORE_BYTES + 288)
+    assert indexer.page_size_bytes == block_size * (NUM_SDSA + 1) * INDEXER_BYTES

@@ -532,7 +532,7 @@ vllm serve baselabs/mammoth-1
   two-letter labels in the prompt. Media inputs return 400.
 - Only the `TRITON_ATTN` attention backend is supported, and it is selected
   automatically. KV transfer connectors, `--kv-offloading-size`, speculative
-  decoding, context parallelism, micro-batching, `--prefix-match-unit` and
+  decoding, context parallelism, micro-batching and
   `--scheduler-cls` are refused.
 - `instructions` returns 400, as does any `chat_template_kwargs` other than
   `{"enable_thinking": false}`. On these models, `/v1/decisions` accepts score

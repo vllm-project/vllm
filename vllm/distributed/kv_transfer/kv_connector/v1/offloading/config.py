@@ -9,7 +9,6 @@ from vllm.v1.core.kv_cache_planning import kv_cache_groups_tp_replicas
 from vllm.v1.core.kv_cache_utils import (
     is_mamba_group,
     resolve_dcp_kv_block_size,
-    resolve_kv_cache_block_sizes,
 )
 from vllm.v1.core.single_type_kv_cache_manager import (
     ChunkedLocalAttentionManager,
@@ -136,7 +135,7 @@ def build_offloading_config(
         resolve_dcp_kv_block_size(group, parallel_config.decode_context_parallel_size)
         for _, group in selected_groups
     )
-    _, tokens_per_hash = resolve_kv_cache_block_sizes(kv_cache_config, vllm_config)
+    tokens_per_hash = kv_cache_config.block_size
     for tokens_per_block in group_tokens_per_block:
         assert tokens_per_block % tokens_per_hash == 0, (
             f"tokens_per_block={tokens_per_block} not divisible by "
@@ -189,6 +188,7 @@ def build_offloading_config(
             group_id=group_id,
             tokens_per_block=tokens_per_block,
             layer_names=tuple(group.layer_names),
+            worker_kv_bytes_per_block=group.page_size_bytes,
             sliding_window_size_in_chunks=get_sliding_window_size_in_chunks(
                 group, tokens_per_block * blocks_per_chunk
             ),

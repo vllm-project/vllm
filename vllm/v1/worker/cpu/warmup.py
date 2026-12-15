@@ -23,6 +23,7 @@ from vllm.v1.core.single_type_kv_cache_manager import (
 )
 from vllm.v1.kv_cache_interface import KVCacheGroup
 from vllm.v1.request import Request
+from vllm.v1.worker.gpu.warmup import _WarmupBlockIds
 
 if TYPE_CHECKING:
     from vllm.v1.worker.cpu.standalone_model_runner import StandaloneCPUModelRunner
@@ -101,7 +102,7 @@ def warmup_kernels(
     block_count = _warmup_block_counter(model_runner)
     prefill_block_counts = [block_count(prompt_len, g) for g in kv_cache_groups]
     decode_block_counts = [block_count(decode_len, g) for g in kv_cache_groups]
-    max_blocks_per_req = sum(decode_block_counts)
+    blocks = _WarmupBlockIds(model_runner)
 
     num_reqs = min(
         model_runner.scheduler_config.max_num_seqs,
@@ -109,11 +110,11 @@ def warmup_kernels(
         // max(prompt_len, decode_query_len),
     )
     null_blocks = model_runner.block_tables.redirect_writes_to_null_block
-    if max_blocks_per_req > 0 and not null_blocks:
-        num_reqs = min(
-            num_reqs,
-            max(1, (model_runner.kv_cache_config.num_blocks - 1) // max_blocks_per_req),
-        )
+    if any(decode_block_counts) and not null_blocks:
+        num_reqs = min(num_reqs, blocks.num_reqs_fitting(decode_block_counts))
+        if not num_reqs:
+            return
+        blocks.ensure(num_reqs, decode_block_counts)
 
     req_ids = [f"_warmup_{i}_" for i in range(num_reqs)]
     if model_runner.is_pooling_model:
@@ -127,12 +128,6 @@ def warmup_kernels(
         sampling_params = SamplingParams.for_sampler_warmup()
         pooling_params = None
 
-    next_block_id = 1
-
-    def _alloc_blocks(num_blocks: int) -> list[int]:
-        nonlocal next_block_id
-        return list(range(next_block_id, next_block_id := next_block_id + num_blocks))
-
     if model_runner.kv_block_zeroer is not None:
         model_runner.kv_block_zeroer.warmup(model_runner.kv_cache_config.num_blocks)
 
@@ -145,7 +140,7 @@ def warmup_kernels(
                 pooling_params,
                 mm_features=warmup_mm_features,
             ),
-            block_ids=tuple(_alloc_blocks(n) for n in prefill_block_counts),
+            block_ids=blocks.alloc(prefill_block_counts),
             prefill_token_ids=prompt_token_ids,
         )
         for i in range(num_reqs)
@@ -193,7 +188,7 @@ def warmup_kernels(
                         for group, held in zip(kv_cache_groups, req_blocks[i])
                     ]
                     cached_req_data.new_block_ids.append(
-                        tuple(_alloc_blocks(n) for n in deltas) if any(deltas) else None
+                        blocks.alloc(deltas) if any(deltas) else None
                     )
                     req_blocks[i] = [
                         held + delta for held, delta in zip(req_blocks[i], deltas)
@@ -222,4 +217,4 @@ def warmup_kernels(
         model_runner.kv_connector.set_disabled(False)
 
     if model_runner.kv_block_zeroer is not None:
-        model_runner.kv_block_zeroer.zero_block_ids([0])
+        model_runner.kv_block_zeroer.clear_null_slab(model_runner.kv_cache_config)

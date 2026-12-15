@@ -81,9 +81,7 @@ def lazy_scheduler(clock):
             topology,
         )
         made.append(scheduler)
-        pool = BlockPool(
-            num_gpu_blocks, enable_caching=True, hash_block_size=_BLOCK_SIZE
-        )
+        pool = BlockPool(num_gpu_blocks, enable_caching=True, block_size=_BLOCK_SIZE)
         scheduler.bind_gpu_block_pool(pool)
         return scheduler, pool
 
@@ -134,7 +132,7 @@ def _recycle(pool: BlockPool, request: Request) -> KVCacheBlock:
 
 def _alias(pool: BlockPool, block: KVCacheBlock, request: Request) -> None:
     """Make `block` also reachable from `request`'s first block hash."""
-    pool.cache_partial_block(request, block, _BLOCK_SIZE, 0, _BLOCK_SIZE)
+    pool.cache_checkpoint(request, block, _BLOCK_SIZE, 0, _BLOCK_SIZE)
 
 
 def _build(scheduler, output=None):
@@ -150,16 +148,12 @@ def _key(scheduler, request: Request, index: int = 0) -> str:
 
 
 def _free_queue(pool: BlockPool) -> list[int]:
-    return [block.block_id for block in pool.free_block_queue.iter_blocks_after(None)]
+    return [block.block_id for block in pool.iter_free_blocks()]
 
 
 def _take_empty_blocks(pool: BlockPool) -> None:
     """Allocate every uncached free block, as a busy engine would."""
-    empty = [
-        block
-        for block in pool.free_block_queue.iter_blocks_after(None)
-        if block.block_hash is None
-    ]
+    empty = [block for block in pool.iter_free_blocks() if block.block_hash is None]
     pool.get_new_blocks(len(empty))
 
 
@@ -650,7 +644,7 @@ def test_lazy_prefix_chain_skips_blocks_without_lookahead_hash(lazy_scheduler):
     )
     set_mtp_config(config)
     kv_config = _kv_cache_config()
-    kv_config.hash_block_size = _BLOCK_SIZE
+    kv_config.block_size = _BLOCK_SIZE
     scheduler, _ = lazy_scheduler(vllm_config=config, kv_cache_config=kv_config)
     assert scheduler.lazy_offload
     init_none_hash(sha256)
@@ -665,4 +659,4 @@ def test_lazy_prefix_chain_skips_blocks_without_lookahead_hash(lazy_scheduler):
     request.num_computed_tokens = 2 * _BLOCK_SIZE
     assert len(request.block_hashes) == 1
     scheduler.request_finished(request, ([3, 4],))
-    assert set(scheduler._lazy_prefix_chains_by_block) == {3}
+    assert set(scheduler._lazy_prefix_chains_by_block) == {(0, 3)}
