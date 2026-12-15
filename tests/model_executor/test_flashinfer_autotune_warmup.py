@@ -806,6 +806,28 @@ def test_autotune_cache_key_normalizes_kv_init_fields(tmp_path, model_family):
     assert _autotune_cache_hash(mutated) != _autotune_cache_hash(fresh)
 
 
+@pytest.mark.parametrize("model_family", ["minimax", "qwen3.5"])
+def test_autotune_cache_key_keeps_sliding_window_cache_dtype(tmp_path, model_family):
+    """KV-init layout resolution must not drop the recipe's FP8 SWA dtype."""
+    from vllm.config import CacheConfig, VllmConfig
+
+    model_config = _autotune_model_config(tmp_path / "model", model_family)
+    fresh = VllmConfig(
+        model_config=model_config,
+        cache_config=CacheConfig(cache_dtype="nvfp4_swa_fp8"),
+    )
+    resolved = deepcopy(fresh)
+    resolved.cache_config.kv_cache_layout = "HND"
+    assert resolved.cache_config.sliding_window_cache_dtype == "fp8"
+    assert _autotune_cache_hash(resolved) == _autotune_cache_hash(fresh)
+
+    plain = VllmConfig(
+        model_config=model_config,
+        cache_config=CacheConfig(cache_dtype="nvfp4"),
+    )
+    assert _autotune_cache_hash(fresh) != _autotune_cache_hash(plain)
+
+
 def test_autotune_cache_key_separates_moe_routed_tuning_under_dp(monkeypatch):
     """DP runs with MoE padding skip tune the precomputed-routing TRT-LLM MoE
     ops instead of the logits ops; a cache tuned without them must not hit and
@@ -924,6 +946,13 @@ def _autotune_model_config(model_dir: Path, model_family: str, **model_kwargs):
     )
 
 
+def _autotune_identity(monkeypatch, identity):
+    autotuner = ModuleType("flashinfer.autotuner.autotuner")
+    monkeypatch.setattr(autotuner, "_collect_metadata", lambda: identity, raising=False)
+    monkeypatch.setitem(sys.modules, "flashinfer.autotuner.autotuner", autotuner)
+    return autotuner
+
+
 def _autotune_cache_hash(config) -> str:
     from vllm.model_executor.warmup.flashinfer_autotune_cache import (
         flashinfer_autotune_cache_hash,
@@ -946,7 +975,7 @@ def test_autotune_cache_reuses_table_across_non_kernel_launch_settings(
     from vllm.platforms import current_platform
 
     monkeypatch.setenv("VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR", str(tmp_path))
-    monkeypatch.setattr(cache, "_flashinfer_identity", lambda: ("0.7.6", (10, 0)))
+    _autotune_identity(monkeypatch, ("0.7.6", (10, 0)))
     config = VllmConfig(
         model_config=_autotune_model_config(tmp_path / "model", model_family)
     )
@@ -1004,7 +1033,7 @@ def test_text_only_table_misses_multimodal_encoder_tuning(
     from vllm.model_executor.warmup import flashinfer_autotune_cache as cache
 
     monkeypatch.setenv("VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR", str(tmp_path))
-    monkeypatch.setattr(cache, "_flashinfer_identity", lambda: ("0.7.6", (10, 0)))
+    _autotune_identity(monkeypatch, ("0.7.6", (10, 0)))
     kernel_config = KernelConfig(enable_flashinfer_mm_encoder_autotune=True)
     text_only = VllmConfig(
         model_config=_autotune_model_config(
@@ -1037,10 +1066,9 @@ def test_autotune_cache_key_separates_kernel_choice_inputs(
 ):
     """Library, device, parallel, precision and tuning-shape changes miss."""
     from vllm.config import VllmConfig
-    from vllm.model_executor.warmup import flashinfer_autotune_cache as cache
 
     identity = ("0.7.6", (10, 0))
-    monkeypatch.setattr(cache, "_flashinfer_identity", lambda: identity)
+    autotuner = _autotune_identity(monkeypatch, identity)
     config = VllmConfig(
         model_config=_autotune_model_config(tmp_path / model_family, model_family)
     )
@@ -1065,13 +1093,14 @@ def test_autotune_cache_key_separates_kernel_choice_inputs(
 
     for changed_identity in (("0.7.7", (10, 0)), ("0.7.6", (10, 3))):
         monkeypatch.setattr(
-            cache,
-            "_flashinfer_identity",
+            autotuner,
+            "_collect_metadata",
             lambda value=changed_identity: value,
+            raising=False,
         )
         assert _autotune_cache_hash(config) != base
 
-    monkeypatch.setattr(cache, "_flashinfer_identity", lambda: identity)
+    monkeypatch.setattr(autotuner, "_collect_metadata", lambda: identity, raising=False)
     monkeypatch.setenv("VLLM_FLASHINFER_AUTOTUNE_SKIP_OPS", "fp4_gemm")
     assert _autotune_cache_hash(config) != base
 
@@ -1080,9 +1109,7 @@ def test_flashinfer_identity_collects_metadata(monkeypatch):
     from vllm.model_executor.warmup import flashinfer_autotune_cache as cache
 
     metadata = {"gpu": "B200", "capability": (10, 0), "cuda_version": "13.0"}
-    autotuner = ModuleType("flashinfer.autotuner.autotuner")
-    monkeypatch.setattr(autotuner, "_collect_metadata", lambda: metadata, raising=False)
-    monkeypatch.setitem(sys.modules, "flashinfer.autotuner.autotuner", autotuner)
+    _autotune_identity(monkeypatch, metadata)
 
     assert cache._flashinfer_identity() == metadata
 
@@ -1090,22 +1117,27 @@ def test_flashinfer_identity_collects_metadata(monkeypatch):
 def test_autotune_cache_key_separates_metadata_environment(tmp_path, monkeypatch):
     """The same capability on another named GPU or software stack misses."""
     from vllm.config import VllmConfig
-    from vllm.model_executor.warmup import flashinfer_autotune_cache as cache
 
     config = VllmConfig(
         model_config=_autotune_model_config(tmp_path / "model", "minimax")
     )
     identity = {"gpu": "B200", "capability": (10, 0), "cuda_version": "13.0"}
-    monkeypatch.setattr(cache, "_flashinfer_identity", lambda: identity)
+    autotuner = _autotune_identity(monkeypatch, identity)
     base = _autotune_cache_hash(config)
 
     monkeypatch.setattr(
-        cache, "_flashinfer_identity", lambda: {**identity, "gpu": "GB200"}
+        autotuner,
+        "_collect_metadata",
+        lambda: {**identity, "gpu": "GB200"},
+        raising=False,
     )
     assert _autotune_cache_hash(config) != base
 
     monkeypatch.setattr(
-        cache, "_flashinfer_identity", lambda: {**identity, "cuda_version": "12.9"}
+        autotuner,
+        "_collect_metadata",
+        lambda: {**identity, "cuda_version": "12.9"},
+        raising=False,
     )
     assert _autotune_cache_hash(config) != base
 
