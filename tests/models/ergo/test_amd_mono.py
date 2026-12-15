@@ -141,10 +141,16 @@ def test_config_takes_tp_experts_at_tep8_only(checkpoint) -> None:
     assert len(got) == 1 and got[0].startswith("monokernel_tp_experts needs TP8"), got
 
 
-def test_config_refuses_dbo(checkpoint) -> None:
+def test_config_refuses_dbo_only_on_served_decode_widths(checkpoint) -> None:
+    """DBO micro-batches decode steps of at least its decode threshold: above
+    the widest served step the launch never sees one."""
     config = _config(checkpoint)
     config.parallel_config.enable_dbo = True
-    assert _refusals(config) == ["no micro-batching (DBO)"]
+    config.parallel_config.dbo_decode_token_threshold = 65536
+    assert _refusals(config) == []
+    config.parallel_config.dbo_decode_token_threshold = 16
+    got = _refusals(config)
+    assert len(got) == 1 and got[0].startswith("no micro-batched decode"), got
 
 
 def test_wait_deadline_follows_the_watchdog(checkpoint) -> None:

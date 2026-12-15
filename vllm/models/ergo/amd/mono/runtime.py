@@ -121,8 +121,14 @@ def config_refusals(vllm_config) -> list[str]:
         reasons.append("no pipeline or data parallelism")
     if pc.enable_eplb or pc.use_sequence_parallel_moe:
         reasons.append("no EPLB or sequence-parallel MoE")
-    if pc.use_ubatching:
-        reasons.append("no micro-batching (DBO)")
+    if pc.use_ubatching and pc.dbo_decode_token_threshold <= MAX_ROWS:
+        # a micro-batched step would run two launches of one width at once on
+        # the same scratch and epoch; decode steps of fewer tokens than the
+        # threshold are not micro-batched
+        reasons.append(
+            f"no micro-batched decode steps of at most {MAX_ROWS} tokens "
+            f"(dbo_decode_token_threshold > {MAX_ROWS})"
+        )
     if deadline_s(vllm_config) < MIN_DEADLINE_S:
         reasons.append(
             f"a watchdog timeout of at least {2 * MIN_DEADLINE_S:g} s "
