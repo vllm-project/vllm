@@ -3,6 +3,7 @@
 """Tests for EngineCoreProc handling inputs while waiting for a step's output."""
 
 import queue
+import threading
 from collections import deque
 from collections.abc import Callable
 from concurrent.futures import Future
@@ -175,3 +176,30 @@ def test_stop_on_add_returns_at_first_add():
     assert not engine._handle_inputs_while_waiting(
         PollableFuture(ready_after=3), stop_on_add=True
     )
+
+
+def test_wake_busy_loop_unblocks_an_idle_engine():
+    """A connector thread that leaves work for the scheduler wakes an engine
+    blocked waiting for input."""
+    engine = object.__new__(EngineCoreProc)
+    engine.input_queue = queue.Queue()
+    engine.aborts_queue = queue.Queue()
+    engine._deferred_inputs = deque()
+    engine.process_input_queue_block = True
+    engine._reported_idle = False
+    engine._report_idle = lambda idle: None
+    engine._notify_idle_state_callbacks = lambda: None
+    engine.is_running = lambda: True
+    engine._handle_client_request = lambda request_type, request: None
+    work = threading.Event()
+    engine.has_work = work.is_set
+
+    loop = threading.Thread(target=engine._process_input_queue, daemon=True)
+    loop.start()
+    loop.join(0.05)
+    assert loop.is_alive()
+
+    work.set()
+    engine._wake_busy_loop()
+    loop.join(5)
+    assert not loop.is_alive()
