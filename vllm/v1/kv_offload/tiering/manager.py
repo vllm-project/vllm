@@ -530,7 +530,7 @@ class TieringOffloadingManager(OffloadingManager):
             tier_types=[tier.tier_type for tier in self.secondary_tiers],
             num_primary_chunks=self.primary_tier._num_chunks,
             primary_chunk_size=primary_view.strides[0],
-            region_row_size=host_block_bytes,
+            host_block_bytes=host_block_bytes,
         )
 
         # Pending promotion requests accumulated during lookup() calls; flushed
@@ -1079,7 +1079,7 @@ class TieringOffloadingManager(OffloadingManager):
         state = self._record_req_context(req_context)
 
         start_time = time.monotonic()
-        in_region = self._is_host_key(key)
+        is_host_key = self._is_host_key(key)
         primary_hit = self._primary_lookup(key, req_context)
         lookup_duration = time.monotonic() - start_time
         self._metrics.on_lookup(
@@ -1090,13 +1090,13 @@ class TieringOffloadingManager(OffloadingManager):
             lookup_duration,
         )
         if primary_hit is LookupResult.HIT:
-            if not in_region and self.primary_tier.is_evictable(key):
+            if not is_host_key and self.primary_tier.is_evictable(key):
                 assert state is not None
                 state.on_evictable_primary_hit(key)
             return LookupResult.HIT
         if primary_hit is LookupResult.HIT_PENDING:
             return LookupResult.HIT_PENDING
-        if in_region:
+        if is_host_key:
             assert self.host_pool is not None
             if not self.host_pool.can_restore_for(req_context.req_id):
                 return LookupResult.MISS
@@ -1134,7 +1134,7 @@ class TieringOffloadingManager(OffloadingManager):
                 # walk shrinks to a set the commit will accept. Restores into
                 # the host pool are admitted against its room at commit.
                 state = self._req_state[req_context.req_id]
-                if not in_region and not state.on_promotion_candidate(
+                if not is_host_key and not state.on_promotion_candidate(
                     self.primary_tier, key
                 ):
                     return LookupResult.MISS
@@ -1763,7 +1763,7 @@ class TieringOffloadingManager(OffloadingManager):
             if claim.job is not None:
                 tier.submit_store(claim.job)
 
-    def complete_region_store(
+    def complete_host_store(
         self,
         keys: Sequence[OffloadKey],
         req_context: ReqContext,

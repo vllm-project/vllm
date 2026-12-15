@@ -496,7 +496,7 @@ class OffloadingConnectorScheduler:
         if not keys:
             return
         with nullcontext() if self._step_region is not None else manager.lock:
-            manager.complete_region_store(
+            manager.complete_host_store(
                 keys, req_status.make_req_context(), num_present=num_present
             )
 

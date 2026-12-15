@@ -192,7 +192,7 @@ class Setup:
             self.request, blocks, first_new
         )
         if keys:
-            self.manager.complete_region_store(
+            self.manager.complete_host_store(
                 keys, self.req_context(), num_present=num_present
             )
 

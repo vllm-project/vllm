@@ -57,13 +57,13 @@ class TieringMetricsTracker:
         tier_types: list[str],
         num_primary_chunks: int,
         primary_chunk_size: int,
-        region_row_size: int = 0,
+        host_block_bytes: int = 0,
     ) -> None:
         self._tier_types = tier_types
         self._num_primary_chunks = num_primary_chunks
         self._primary_chunk_size = primary_chunk_size
-        # Bytes of a region-primary row; those rows follow the primary's.
-        self._region_row_size = region_row_size
+        # Bytes of a host pool block; host rows follow the primary's.
+        self._host_block_bytes = host_block_bytes
         self._request_states: dict[str, _RequestMetricsState] = {}
         self._tier_states = [_TierState() for _ in tier_types]
         self._stats = OffloadingConnectorStats()
@@ -131,7 +131,7 @@ class TieringMetricsTracker:
             observed.setdefault(key, time.monotonic() - lookup_duration)
 
     def _num_primary_rows(self, chunk_ids: np.ndarray) -> int:
-        if not self._region_row_size:
+        if not self._host_block_bytes:
             return len(chunk_ids)
         return int(np.count_nonzero(chunk_ids < self._num_primary_chunks))
 
@@ -140,7 +140,7 @@ class TieringMetricsTracker:
         transfer_job: TieringTransferJob,
         completed_keys: set[OffloadKey] | None,
     ) -> int:
-        if not self._region_row_size:
+        if not self._host_block_bytes:
             num_keys = len(
                 transfer_job.keys if completed_keys is None else completed_keys
             )
@@ -148,7 +148,7 @@ class TieringMetricsTracker:
         return sum(
             self._primary_chunk_size
             if row < self._num_primary_chunks
-            else self._region_row_size
+            else self._host_block_bytes
             for key, row in zip(transfer_job.keys, transfer_job.chunk_ids.tolist())
             if completed_keys is None or key in completed_keys
         )
