@@ -15,7 +15,7 @@ from vllm.distributed.elastic_ep import elastic_execute
 
 def test_nixl_ep_reconnects_failed_rank_slots_before_commit(monkeypatch):
     buffer = MagicMock()
-    state = _NixlEPBufferState(buffer, 4, 4, 4)
+    state = _NixlEPBufferState(buffer, 4, set(range(4)), 4)
     monkeypatch.setattr(NixlEPAll2AllManager, "_buffer", state)
     monkeypatch.setattr(NixlEPAll2AllManager, "_last_mask", torch.tensor([0, 1, 0, 0]))
     monkeypatch.setattr(NixlEPAll2AllManager, "_mask", torch.zeros(4))
@@ -36,7 +36,8 @@ def test_nixl_ep_reconnects_failed_rank_slots_before_commit(monkeypatch):
 
     manager.commit_ep_size()
     buffer.update_mask_buffer.assert_called_once_with(1, mask=False)
-    assert not state.ft_disconnected_ranks and not state.pending_activation_ranks
+    assert state.connected_ranks == set(range(4))
+    assert not state.pending_activation_ranks
     buffer.query_mask_buffer.side_effect = lambda mask: mask.zero_()
     assert not manager.query_fault().item()
 

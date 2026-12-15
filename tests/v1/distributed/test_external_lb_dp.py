@@ -50,12 +50,12 @@ class DictStore:
 @pytest.mark.parametrize("existing_ranks", [[0, 1], [1, 2]])
 def test_external_elastic_ep_visible_epoch(monkeypatch, existing_ranks):
     client = SimpleNamespace(
+        recovered_topology=(existing_ranks, ("127.0.0.1", 12345)),
         vllm_config=SimpleNamespace(
             parallel_config=SimpleNamespace(
                 data_parallel_master_ip="127.0.0.1",
-                _data_parallel_master_rank=existing_ranks[0],
             )
-        )
+        ),
     )
     coordinator = ExternalElasticEPScaleCoordinator(cast("DPAsyncMPClient", client))
     control_store, reconfig_store = DictStore({}), DictStore({})
@@ -80,7 +80,8 @@ def test_external_elastic_ep_visible_epoch(monkeypatch, existing_ranks):
         assert store.get(coordinator.key(epoch, "phase")) == b"preparing"
         assert store.get(coordinator.key("current_epoch")) == epoch.encode()
         monkeypatch.setattr(
-            coordinator, "_get_reconfig_store", lambda store=store: store
+            "vllm.distributed.utils.get_cached_tcp_store_client",
+            lambda *_, store=store: store,
         )
         assert coordinator.get_status()["requested_data_parallel_size"] == 3
 
@@ -111,16 +112,19 @@ def test_external_elastic_ep_expert_capacity(old_size, new_size, expected):
 async def test_validate_expert_capacity_on_every_rank(dp_rank, monkeypatch):
     """Validate expert capacity on every rank before waiting for an epoch."""
     client = SimpleNamespace(
+        live_dp_ranks=list(range(4)),
+        recovered_topology=None,
         vllm_config=SimpleNamespace(
             model_config=SimpleNamespace(get_num_experts=lambda: 128),
             parallel_config=SimpleNamespace(
                 data_parallel_rank=dp_rank,
+                data_parallel_size=4,
                 elastic_ep_max_dp_size=4,
                 data_parallel_master_ip="127.0.0.1",
                 _coord_store_port=12345,
                 eplb_config=SimpleNamespace(num_redundant_experts=0),
             ),
-        )
+        ),
     )
     coordinator = ExternalElasticEPScaleCoordinator(cast("DPAsyncMPClient", client))
     store = DictStore({})
@@ -129,9 +133,7 @@ async def test_validate_expert_capacity_on_every_rank(dp_rank, monkeypatch):
     )
 
     with pytest.raises(ValueError, match="cannot retain all model experts"):
-        await asyncio.wait_for(
-            coordinator.prepare(2, existing_dp_ranks=list(range(4))), timeout=1
-        )
+        await asyncio.wait_for(coordinator.prepare(2), timeout=1)
 
     assert not store.values
     assert coordinator.prepared_scale is None
