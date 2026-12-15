@@ -2929,7 +2929,6 @@ def _make_pp_attn_worker(
     kernel_block_size=4,
     nixl_wrapper=_RecordingNixl,
     layout=KVCacheLayout.LBHNC,
-    kv_role=None,
 ):
     """Pull worker holding `layer_names` of a model with full-attention
     `_PP_TARGET_LAYERS` and a draft's `_PP_DRAFT_LAYER`.
@@ -2938,8 +2937,7 @@ def _make_pp_attn_worker(
     that a PP stage keeps without layers. Each group's layers get their own
     allocation, unless `shared` overlays the groups on one, as one block pool
     does: the draft layer then aliases the first target layer the worker holds.
-    `pp_stage=(pp_rank, pp_size)` makes the worker that PP stage, a prefill one
-    (`kv_producer`) unless `kv_role` says otherwise.
+    `pp_stage=(pp_rank, pp_size)` makes the worker that PP stage.
     """
     kwargs = dict(
         block_size=block_size, num_kv_heads=1, head_size=8, dtype=torch.float16
@@ -2991,8 +2989,7 @@ def _make_pp_attn_worker(
         caches.update(zip(group.layer_names, views))
 
     config = create_vllm_config(
-        block_size=block_size,
-        kv_role=kv_role or ("kv_producer" if pp_stage else "kv_consumer"),
+        block_size=block_size, kv_role="kv_producer" if pp_stage else "kv_consumer"
     )
     config.cache_config.kv_cache_layout = layout.name
     config.scheduler_config.disable_hybrid_kv_cache_manager = not hma
@@ -3060,22 +3057,33 @@ def test_pull_pp_rejects_packed_layout_before_registering(layout, hma):
 
 @pytest.mark.cpu_test
 @pytest.mark.parametrize("layout", [KVCacheLayout.BLHNC, KVCacheLayout.BHLNC])
-@pytest.mark.parametrize("packed_endpoint", ["local", "remote", "both"])
-def test_pull_pp_rejects_packed_peer_before_pairing(layout, packed_endpoint):
-    """A packed PP peer fails capability checks before descriptor setup.
+@pytest.mark.parametrize(
+    "packed_endpoint,pp_side",
+    # A packed decode PP stage is rejected at initialization.
+    [
+        ("local", "prefill"),
+        ("remote", "prefill"),
+        ("both", "prefill"),
+        ("remote", "decode"),
+    ],
+)
+def test_pull_pp_rejects_packed_peer_before_pairing(layout, packed_endpoint, pp_side):
+    """A packed endpoint fails capability checks before descriptor setup,
+    whether the prefill or the decode is the PP stage.
 
     PP1 construction supplies real packed rows for a peer running older code;
     the advertised PP topology is a separate handshake argument.
     """
     decode = _make_pp_attn_worker(
         "decode",
-        _PP_TARGET_LAYERS,
+        _PP_TARGET_LAYERS[:2] if pp_side == "decode" else _PP_TARGET_LAYERS,
         hma=False,
+        pp_stage=(0, 2) if pp_side == "decode" else None,
         layout=layout if packed_endpoint in ("local", "both") else KVCacheLayout.LBHNC,
     )
     peer = _make_pp_attn_worker(
         "prefill",
-        _PP_TARGET_LAYERS[:2],
+        _PP_TARGET_LAYERS[:2] if pp_side == "prefill" else _PP_TARGET_LAYERS,
         hma=False,
         layout=layout if packed_endpoint in ("remote", "both") else KVCacheLayout.LBHNC,
     )
@@ -3084,7 +3092,9 @@ def test_pull_pp_rejects_packed_peer_before_pairing(layout, packed_endpoint):
     handles = set(wrapper.dlists)
 
     with pytest.raises(NotImplementedError, match="pull.*packed.*" + layout.name):
-        decode.add_remote_agent(_pp_stage_metadata(peer, 0), remote_pp_size=2)
+        decode.add_remote_agent(
+            _pp_stage_metadata(peer, 0), remote_pp_size=2 if pp_side == "prefill" else 1
+        )
 
     assert wrapper.registered == registrations
     assert set(wrapper.dlists) == handles
@@ -3205,21 +3215,39 @@ def test_pull_from_pp_stages_reads_each_layer_from_its_stage():
     )
 
 
+# Two decode PP stages, splitting the layers unlike the two prefill stages: the
+# first holds no layer of the second prefill stage, nor of the draft's group.
+_PP_DECODE_STAGE_LAYERS = [
+    _PP_TARGET_LAYERS[:1],
+    [*_PP_TARGET_LAYERS[1:], _PP_DRAFT_LAYER],
+]
+
+
+def _decoders(pp_size, **kwargs):
+    """A PP=1 decoder holding every layer, or the two decode PP stages."""
+    if pp_size == 1:
+        layers = [*_PP_TARGET_LAYERS, _PP_DRAFT_LAYER]
+        return [_make_pp_attn_worker("decode", layers, **kwargs)]
+    return [
+        _make_pp_attn_worker("decode", layers, pp_stage=(pp_rank, 2), **kwargs)
+        for pp_rank, layers in enumerate(_PP_DECODE_STAGE_LAYERS)
+    ]
+
+
 @pytest.mark.cpu_test
+@pytest.mark.parametrize("decode_pp", [1, 2])
 @pytest.mark.parametrize("pp_size", [1, 2])
 @pytest.mark.parametrize("shared", ["none", "decode", "prefill", "both"])
-def test_pull_from_hma_pp_stages_reads_each_group_from_its_stage(shared, pp_size):
-    """With HMA on both sides, a PP=1 decoder reads each layer from the prefill
-    stage holding it, at that layer's cache-group blocks, into the local pages
-    holding the layer. The draft's sliding-window group lives on the last
-    stage only, so the first stage reads none of its blocks. Overlaying the
-    groups, as one block pool does, makes the draft share a region with a
-    different target layer on each side."""
-    decode = _make_pp_attn_worker(
-        "decode",
-        [*_PP_TARGET_LAYERS, _PP_DRAFT_LAYER],
-        shared=shared in ("decode", "both"),
-    )
+def test_pull_from_hma_pp_stages_reads_each_group_from_its_stage(
+    shared, pp_size, decode_pp
+):
+    """With HMA on both sides, a decoder (PP=1, or each of two PP stages) reads
+    each of its layers from the prefill stage holding it, at that layer's
+    cache-group blocks, into the local pages holding the layer. The draft's
+    sliding-window group lives on the last stage only, so the first stage reads
+    none of its blocks; a decode stage only notifies a prefill stage it shares
+    no layer with. Overlaying the groups, as one block pool does, makes the
+    draft share a region with a different target layer on each side."""
     stage_layers = (
         [[*_PP_TARGET_LAYERS, _PP_DRAFT_LAYER]]
         if pp_size == 1
@@ -3237,48 +3265,7 @@ def test_pull_from_hma_pp_stages_reads_each_group_from_its_stage(shared, pp_size
     # Requests carry the draft group's blocks on a stage without its layers.
     assert all(stage._is_hma_required for stage in stages)
     local_block_ids, remote_block_ids = ([1, 2], [3, 4]), ([6, 5], [7, 3])
-    pairs = _pull_page_pairs(decode, stages, local_block_ids, remote_block_ids)
-    assert pairs == _expected_page_pairs(
-        decode, stages, local_block_ids, remote_block_ids
-    )
-
-
-# Two decode PP stages, splitting the layers unlike the two prefill stages: the
-# first holds no layer of the second prefill stage.
-_PP_DECODE_STAGE_LAYERS = [
-    _PP_TARGET_LAYERS[:1],
-    [*_PP_TARGET_LAYERS[1:], _PP_DRAFT_LAYER],
-]
-
-
-def _pp_decode_stages(**kwargs):
-    return [
-        _make_pp_attn_worker(
-            "decode", layers, pp_stage=(pp_rank, 2), kv_role="kv_consumer", **kwargs
-        )
-        for pp_rank, layers in enumerate(_PP_DECODE_STAGE_LAYERS)
-    ]
-
-
-@pytest.mark.cpu_test
-@pytest.mark.parametrize("pp_size", [1, 2])
-def test_pull_into_pp_decode_stages_reads_each_layer_from_its_stage(pp_size):
-    """Each decode PP stage reads its own layers from the prefill stage holding
-    them, from a PP=1 prefill or from prefill stages split differently, one of
-    which holds none of the decode stage's layers."""
-    stage_layers = (
-        [[*_PP_TARGET_LAYERS, _PP_DRAFT_LAYER]]
-        if pp_size == 1
-        else [_PP_TARGET_LAYERS[:2], [*_PP_TARGET_LAYERS[2:], _PP_DRAFT_LAYER]]
-    )
-    stages = [
-        _make_pp_attn_worker(
-            "prefill", layers, pp_stage=(pp_rank, pp_size) if pp_size > 1 else None
-        )
-        for pp_rank, layers in enumerate(stage_layers)
-    ]
-    local_block_ids, remote_block_ids = ([1, 2], [3, 4]), ([6, 5], [7, 3])
-    for decode in _pp_decode_stages():
+    for decode in _decoders(decode_pp, shared=shared in ("decode", "both")):
         pairs = _pull_page_pairs(decode, stages, local_block_ids, remote_block_ids)
         assert pairs == _expected_page_pairs(
             decode, stages, local_block_ids, remote_block_ids
@@ -3291,17 +3278,14 @@ def test_pull_into_pp_decode_releases_prefill_blocks_after_every_stage():
     read it: the notifications of all decode stages make up its consumer
     count."""
     prefill = _make_pp_attn_worker(
-        "prefill",
-        [*_PP_TARGET_LAYERS, _PP_DRAFT_LAYER],
-        kv_role="kv_producer",
-        nixl_wrapper=_NotifyingNixl,
+        "prefill", [*_PP_TARGET_LAYERS, _PP_DRAFT_LAYER], nixl_wrapper=_NotifyingNixl
     )
     metadata = NixlConnectorMetadata()
     metadata.reqs_in_batch = {"prefill-req"}
     metadata.reqs_to_send = {"prefill-req": time.perf_counter() + 30}
     prefill.start_load_kv(metadata)
     finished_sending = []
-    for decode in _pp_decode_stages(nixl_wrapper=_NotifyingNixl):
+    for decode in _decoders(2, nixl_wrapper=_NotifyingNixl):
         nixl = decode.nixl_wrapper
         nixl.default_state = "DONE"
         nixl.peers["prefill-pp0"] = prefill.nixl_wrapper
@@ -3312,54 +3296,6 @@ def test_pull_into_pp_decode_releases_prefill_blocks_after_every_stage():
         decode.get_transfer_results()
         finished_sending.append(prefill.get_transfer_results().finished_sending)
     assert finished_sending == [set(), {"prefill-req"}]
-
-
-@pytest.mark.cpu_test
-def test_pull_into_pp_decode_stages_zero_only_their_own_pages():
-    """With 8-token decode blocks over 4-token prefill blocks, each decode PP
-    stage zeroes the padding past the last prefill page in its own layers'
-    pages, including the first stage, which holds no layer of the draft's
-    cache group."""
-    prefill = _make_pp_attn_worker("prefill", [*_PP_TARGET_LAYERS, _PP_DRAFT_LAYER])
-    for decode in _pp_decode_stages(block_size=8):
-        for cache in decode.device_kv_caches.values():
-            cache.fill_(0.125)
-        _pull_page_pairs(
-            decode, [prefill], ([5], [3]), ([2, 4, 6], [1, 7]), remote_num_tokens=9
-        )
-        group_of = decode.kv_cache_config.transfer_group_index_by_layer
-        for name, cache in decode.device_kv_caches.items():
-            cache[10 if group_of[name] == 0 else 6].fill_(0.75)  # The NIXL write.
-        assert decode.get_finished()[1] == {"req"}
-        for name, cache in decode.device_kv_caches.items():
-            block = 10 if group_of[name] == 0 else 6
-            expected = torch.full_like(cache, 0.125)
-            expected[block].fill_(0.75)
-            expected[block + 1].zero_()
-            assert torch.equal(cache, expected), name
-
-
-@pytest.mark.cpu_test
-def test_pull_into_pp_decode_refuses_a_packed_pp1_prefill():
-    """A decode PP stage pulls stage by stage from a PP=1 prefill too, so the
-    pull PP checks apply: a packed prefill is refused at the handshake."""
-    decode = _make_pp_attn_worker(
-        "decode",
-        _PP_TARGET_LAYERS[:2],
-        hma=False,
-        pp_stage=(0, 2),
-        kv_role="kv_consumer",
-    )
-    prefill = _make_pp_attn_worker(
-        "prefill", _PP_TARGET_LAYERS, hma=False, layout=KVCacheLayout.BLHNC
-    )
-    handles = set(decode.nixl_wrapper.dlists)
-
-    with pytest.raises(NotImplementedError, match="pull.*packed.*BLHNC"):
-        decode.add_remote_agent(_pp_stage_metadata(prefill, 0))
-
-    assert set(decode.nixl_wrapper.dlists) == handles
-    assert "prefill" not in decode._remote_stages
 
 
 @pytest.mark.cpu_test
@@ -3622,48 +3558,51 @@ def test_pull_from_hma_pp_stages_only_notifies_a_stage_without_blocks_to_read(
 
 
 @pytest.mark.cpu_test
-def test_pull_from_hma_pp_stages_pairs_unequal_blocks_after_prefix_hit():
+@pytest.mark.parametrize("decode_pp", [1, 2])
+def test_pull_from_hma_pp_stages_pairs_unequal_blocks_after_prefix_hit(decode_pp):
     """PP stages pair the uncached token suffix and leave no stale padding.
 
     D's 8-token manager blocks split into two 4-token kernel pages; P's
     manager blocks are 4 tokens. With 9 tokens and an 8-token D prefix hit,
     only the last P page belongs in the first half of D's uncached block.
-    Its second half is allocation padding and must be zeroed on completion.
+    Its second half is allocation padding and must be zeroed on completion,
+    by each decode PP stage in its own pages; the first holds no layer of the
+    draft's group.
     """
-    decode = _make_pp_attn_worker(
-        "decode", [*_PP_TARGET_LAYERS, _PP_DRAFT_LAYER], block_size=8
-    )
     stages = [
         _make_pp_attn_worker("prefill", _PP_TARGET_LAYERS[:2], pp_stage=(0, 2)),
         _make_pp_attn_worker(
             "prefill", [*_PP_TARGET_LAYERS[2:], _PP_DRAFT_LAYER], pp_stage=(1, 2)
         ),
     ]
-    for cache in decode.device_kv_caches.values():
-        cache.fill_(0.125)
+    for decode in _decoders(decode_pp, block_size=8):
+        group_of = decode.kv_cache_config.transfer_group_index_by_layer
+        for cache in decode.device_kv_caches.values():
+            cache.fill_(0.125)
 
-    pairs = _pull_page_pairs(
-        decode,
-        stages,
-        ([5], [3]),
-        ([2, 4, 6], [1, 7]),
-        remote_num_tokens=9,
-    )
-    assert pairs == _expected_page_pairs(decode, stages, ([10], [6]), ([6], [7]))
-    assert decode._recving_metadata["req"].covered_sub_blocks == [range(1), range(1)]
+        pairs = _pull_page_pairs(
+            decode,
+            stages,
+            ([5], [3]),
+            ([2, 4, 6], [1, 7]),
+            remote_num_tokens=9,
+        )
+        assert pairs == _expected_page_pairs(decode, stages, ([10], [6]), ([6], [7]))
+        assert decode._recving_metadata["req"].covered_sub_blocks == [
+            range(1) if group in group_of.values() else range(0) for group in (0, 1)
+        ]
 
-    group_of = decode.kv_cache_config.transfer_group_index_by_layer
-    for name, cache in decode.device_kv_caches.items():
-        block = 10 if group_of[name] == 0 else 6
-        cache[block].fill_(0.75)  # Simulate the recorded NIXL write.
-    _, recved = decode.get_finished()
-    assert recved == {"req"}
-    for name, cache in decode.device_kv_caches.items():
-        block = 10 if group_of[name] == 0 else 6
-        expected = torch.full_like(cache, 0.125)
-        expected[block].fill_(0.75)
-        expected[block + 1].zero_()
-        assert torch.equal(cache, expected), name
+        for name, cache in decode.device_kv_caches.items():
+            block = 10 if group_of[name] == 0 else 6
+            cache[block].fill_(0.75)  # Simulate the recorded NIXL write.
+        _, recved = decode.get_finished()
+        assert recved == {"req"}
+        for name, cache in decode.device_kv_caches.items():
+            block = 10 if group_of[name] == 0 else 6
+            expected = torch.full_like(cache, 0.125)
+            expected[block].fill_(0.75)
+            expected[block + 1].zero_()
+            assert torch.equal(cache, expected), name
 
 
 @pytest.mark.cpu_test

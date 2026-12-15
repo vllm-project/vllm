@@ -131,7 +131,7 @@ Current pull PP limitations:
 
 - DCP and mixed-memory KV caches are not supported.
 - Hybrid cache groups of attention layers, alone or with SSM/Mamba layers, are supported. MLA and CSA-linear combinations that require HMA are currently rejected; other MLA/CSA combinations have not been validated for pull PP. The HMA setting alone does not determine the physical cache layout or whether hybrid allocation is required.
-- Block-outermost packed layouts (`BLHNC` / `BHLNC`) on either endpoint are unsupported, whether HMA is enabled or disabled. A packed PP stage is rejected at initialization; a packed peer of a PP stage, or a packed PP peer, is rejected at the handshake, once its metadata is known. Use a non-packed layout supported by the attention backend, or check the separate push restrictions below. Sharing an allocation between HMA cache groups does not by itself make a layout packed.
+- Block-outermost packed layouts (`BLHNC` / `BHLNC`) on either endpoint are unsupported, whether HMA is enabled or disabled. A packed PP stage is rejected at initialization; any other packed endpoint is rejected at the handshake, once its metadata is known. Use a non-packed layout supported by the attention backend, or check the separate push restrictions below. Sharing an allocation between HMA cache groups does not by itself make a layout packed.
 - P and D must put each layer in the same KV cache group.
 
 Current push PP + HMA limitations:

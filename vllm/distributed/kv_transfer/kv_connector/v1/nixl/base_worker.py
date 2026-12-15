@@ -429,8 +429,7 @@ class NixlBaseConnectorWorker:
         blocks, one desc per block, from the start fixed at handshake: one
         broadcast add per group.
         """
-        # A stage that holds none of the local layers has no descs.
-        starts = stage.desc_starts.get(remote_rank, {})
+        starts = stage.desc_starts[remote_rank]
         local_ids: list[np.ndarray] = []
         remote_ids: list[np.ndarray] = []
         for group, local_blocks in enumerate(local_block_ids):
@@ -1873,7 +1872,9 @@ class NixlBaseConnectorWorker:
             for _, _, n, ours, theirs in coalesce_byte_ranges(ranges)
         ]
         if not xfers:
-            # e.g. a replica of KV that other ranks push: nothing to prepare.
+            # e.g. a replica of KV that other ranks push, or a stage holding
+            # none of the local layers: nothing moves.
+            stage.desc_starts[remote_tp_rank] = {}
             return
 
         local_ranges = tuple(local_range for _, _, local_range, _ in xfers)
@@ -2363,6 +2364,8 @@ class NixlBaseConnectorWorker:
                 self.device_kv_caches[name]
                 for name in self.kv_cache_config.transfer_groups[group].layer_names
             ]
+            if not attn_caches:
+                continue  # A PP stage may hold no layer of the group.
             # Older call sites pass a covered count; `_pair_blocks`
             # records a range of remote-sized sub-blocks.
             if isinstance(covered_sub_blocks, int):
@@ -2545,14 +2548,8 @@ class NixlBaseConnectorWorker:
             )
             if block_size_ratio > 1 or self.enable_permute_local_kv or hetero_ppl:
                 remote_group_ids = self.remote_group_ids[meta.remote.engine_id]
-                transfer_groups = self.kv_cache_config.transfer_groups
                 for g, local_group in enumerate(meta.local_physical_block_ids):
-                    # A PP stage may hold no layer of a group.
-                    if (
-                        not local_group
-                        or not transfer_groups[g].layer_names
-                        or _is_ssm_spec(self._group_spec_types[g])
-                    ):
+                    if not local_group or _is_ssm_spec(self._group_spec_types[g]):
                         continue
                     # Range of remote-sized sub-blocks the transfer covered;
                     # everything outside it was clipped and must be zeroed.

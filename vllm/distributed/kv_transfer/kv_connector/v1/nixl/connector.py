@@ -449,7 +449,7 @@ class NixlPushConnector(NixlBaseConnector):
         # size, so the prefill would only know the decoder's first stage.
         if (
             vllm_config.parallel_config.pipeline_parallel_size > 1
-            and self.kv_transfer_config.kv_role != "kv_producer"
+            and self.kv_transfer_config.is_kv_consumer
         ):
             raise NotImplementedError(
                 "NixlPushConnector supports pipeline_parallel_size > 1 only for "

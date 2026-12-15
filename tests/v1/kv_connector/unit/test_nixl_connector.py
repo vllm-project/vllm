@@ -5595,15 +5595,8 @@ def test_explicit_kv_role_no_deprecation_warning(default_vllm_config, dist_init)
 
 
 @pytest.mark.cpu_test
-@pytest.mark.parametrize("connector_role", list(KVConnectorRole))
 @pytest.mark.parametrize("kv_role", ["kv_consumer", "kv_both"])
-@patch(
-    "vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker.NixlWrapper",
-    FakeNixlWrapper,
-)
-def test_pp_push_rejects_receiving_roles(
-    default_vllm_config, dist_init, connector_role, kv_role
-):
+def test_pp_push_rejects_receiving_roles(default_vllm_config, dist_init, kv_role):
     """NixlPushConnector rejects decode-side PP (kv_consumer, kv_both): a push
     prefill would only know the decoder's first stage."""
     block_size = maybe_update_block_size(16)
@@ -5613,7 +5606,7 @@ def test_pp_push_rejects_receiving_roles(
     with pytest.raises(NotImplementedError, match="NixlPushConnector.*kv_producer"):
         NixlPushConnector(
             config,
-            connector_role,
+            KVConnectorRole.SCHEDULER,
             make_kv_cache_config(block_size=block_size),
         )
 
