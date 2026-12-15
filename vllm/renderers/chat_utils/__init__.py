@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from ..types import ChatTemplateConfig
 from .chat_message import (
     has_non_text_content,
     parse_chat_message_content,
@@ -9,7 +10,6 @@ from .chat_message import (
     parse_chat_messages_async,
 )
 from .chat_template import (
-    ChatTemplateConfig,
     load_chat_template,
     validate_chat_template,
 )

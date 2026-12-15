@@ -9,6 +9,7 @@ MoE/MLA/SSM and the sampler) run mixed, so they are unaffected.
 """
 
 from dataclasses import dataclass
+from pathlib import Path
 
 import pytest
 
@@ -18,33 +19,48 @@ from vllm.inputs import TokensPrompt
 from ..models.utils import dummy_hf_overrides
 from ..utils import create_new_process_for_each_test
 
-# Warmup coverage is still incomplete for these backends, so the monitor fires
-# during inference. Tracked in https://github.com/vllm-project/vllm/issues/49349;
-# drop this once the warmup contract migrations land.
-pytestmark = pytest.mark.skip(reason="Kernel warmup coverage is still incomplete")
+# Warmup coverage is still incomplete for MoE/MLA/Mamba/spec-decode backends,
+# so the monitor fires during inference. Tracked in
+# https://github.com/vllm-project/vllm/issues/49349; drop per-model skips as
+# warmup contract migrations land.
+_INCOMPLETE_WARMUP = pytest.mark.skip(
+    reason="Kernel warmup coverage is still incomplete (#49349)"
+)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class JitModel:
     model: str
     draft: str | None = None
-    trust_remote_code: bool = False
 
 
 JIT_MONITOR_MODELS = [
     JitModel("Qwen/Qwen3-0.6B"),
-    JitModel("deepseek-ai/DeepSeek-V2-Lite-Chat", trust_remote_code=True),
-    JitModel("deepseek-ai/DeepSeek-V3", trust_remote_code=True),
-    JitModel("ibm-granite/granite-4.0-tiny-preview"),
-    JitModel(
-        "vllm-project/deepseek_mtp_main_random",
-        draft="vllm-project/deepseek_mtp_draft_random",
-        trust_remote_code=True,
+    pytest.param(
+        JitModel("deepseek-ai/DeepSeek-V2-Lite-Chat"),
+        marks=_INCOMPLETE_WARMUP,
     ),
-    JitModel(
-        "vllm-project/deepseek-v3-random",
-        draft="vllm-project/eagle-deepseek-v3-random",
-        trust_remote_code=True,
+    pytest.param(
+        JitModel("deepseek-ai/DeepSeek-V3"),
+        marks=_INCOMPLETE_WARMUP,
+    ),
+    pytest.param(
+        JitModel("ibm-granite/granite-4.0-tiny-preview"),
+        marks=_INCOMPLETE_WARMUP,
+    ),
+    pytest.param(
+        JitModel(
+            "vllm/deepseek_mtp_main_random",
+            draft="vllm/deepseek_mtp_draft_random",
+        ),
+        marks=_INCOMPLETE_WARMUP,
+    ),
+    pytest.param(
+        JitModel(
+            "vllm/deepseek-v3-random",
+            draft="vllm/eagle-deepseek-v3-random",
+        ),
+        marks=_INCOMPLETE_WARMUP,
     ),
 ]
 
@@ -102,7 +118,6 @@ def can_run_without_jit(spec: JitModel):
     """
     llm = LLM(
         spec.model,
-        trust_remote_code=spec.trust_remote_code,
         max_model_len=2048,
         max_num_seqs=8,
         gpu_memory_utilization=0.80,
@@ -130,12 +145,22 @@ def can_run_without_jit(spec: JitModel):
                 f"key is missing for a shape in the battery.\n{e}"
             )
         raise
+    finally:
+        llm.llm_engine.engine_core.shutdown(timeout=30)
 
 
 @pytest.mark.parametrize("spec", JIT_MONITOR_MODELS, ids=lambda s: s.model)
-def test_no_runtime_jit(spec: JitModel, monkeypatch: pytest.MonkeyPatch):
+def test_no_runtime_jit(
+    spec: JitModel,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+):
     """Assert JIT-heavy backends do not JIT-compile during inference."""
     # Set here rather than in the child so the spawned process inherits it:
     # the engine core must not be forked once the test process has CUDA up.
+    # Isolate compiler caches so prior runs cannot hide a missing warmup key.
     monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
+    monkeypatch.setenv("TRITON_CACHE_DIR", str(tmp_path / "triton"))
+    monkeypatch.setenv("VLLM_CACHE_ROOT", str(tmp_path / "vllm"))
+    monkeypatch.setenv("TORCHINDUCTOR_CACHE_DIR", str(tmp_path / "inductor"))
     can_run_without_jit(spec)

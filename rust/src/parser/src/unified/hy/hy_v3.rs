@@ -7,7 +7,9 @@ use super::detect_hy_token_suffix;
 use crate::output_grammar::{self, BuiltOutputGrammar, OutputGrammarContext};
 use crate::reasoning::HyReasoningParser;
 use crate::tool::{HyDialect, HyToolMarkers, HyToolParser, Tool};
-use crate::unified::{CombinedParser, Result, UnifiedParser, UnifiedParserOutput, token_id};
+use crate::unified::{
+    CombinedParser, Result, UnifiedParser, UnifiedParserContext, UnifiedParserOutput, token_id,
+};
 
 /// Unified reasoning and tool parser for HY3 output.
 pub struct HyV3UnifiedParser {
@@ -29,16 +31,13 @@ impl HyV3UnifiedParser {
             inner: CombinedParser::new(Some(Box::new(reasoning)), Some(Box::new(tool))),
         })
     }
+
+    pub fn create(ctx: UnifiedParserContext<'_>) -> Result<Box<dyn UnifiedParser>> {
+        Ok(Box::new(Self::new(ctx.tools, ctx.tokenizer)?))
+    }
 }
 
 impl UnifiedParser for HyV3UnifiedParser {
-    fn create(tools: &[Tool], tokenizer: DynTokenizer) -> Result<Box<dyn UnifiedParser>>
-    where
-        Self: Sized + 'static,
-    {
-        Self::new(tools, tokenizer).map(|parser| Box::new(parser) as Box<dyn UnifiedParser>)
-    }
-
     fn initialize(&mut self, prompt_token_ids: &[u32]) -> Result<()> {
         self.inner.initialize(prompt_token_ids)
     }
@@ -149,7 +148,7 @@ mod tests {
                 UnifiedParserEvent::ToolCall(crate::tool::ToolCallDelta {
                     tool_index: 0,
                     name: Some("get_weather".to_string()),
-                    arguments: r#"{"city":"Beijing"}"#.to_string(),
+                    arguments: r#"{"city": "Beijing"}"#.to_string(),
                 }),
             ]
         );
@@ -186,10 +185,10 @@ mod tests {
         let tools = tools();
         let tokenizer = Arc::new(tokenizer());
         let mut parser = HyV3UnifiedParser::new(&tools, tokenizer.clone()).unwrap();
-        for (prompt, inside) in [
-            ("<think:opensource>", true),
-            ("</think:opensource>", false),
-            ("", false),
+        for (prompt, state) in [
+            ("<think:opensource>", "inside"),
+            ("</think:opensource>", "closed"),
+            ("", "outside"),
         ] {
             parser.initialize(&tokenizer.encode(prompt, false).unwrap()).unwrap();
             let grammar = parser
@@ -204,12 +203,26 @@ mod tests {
                 .unwrap();
             let value = serde_json::to_value(grammar.format).unwrap();
             let root = &value["elements"][0];
-            if inside {
-                assert_eq!(root["begin"], "");
-                assert_eq!(root["end"], "</think:opensource>");
-            } else {
-                assert_eq!(root["type"], "optional");
-                assert_eq!(root["content"]["begin"], "<think:opensource>");
+            match state {
+                "inside" => {
+                    assert_eq!(
+                        root["elements"][0]["exclude_tokens"],
+                        serde_json::json!(["</think:opensource>"])
+                    );
+                    assert_eq!(
+                        root["elements"][1],
+                        serde_json::json!({"type": "token", "token": "</think:opensource>"})
+                    );
+                }
+                // A prompt that closed reasoning starts with the tool calls.
+                "closed" => assert_eq!(root["value"], "<tool_calls:opensource>\n"),
+                _ => {
+                    assert_eq!(root["type"], "optional");
+                    assert_eq!(
+                        root["content"]["elements"][0],
+                        serde_json::json!({"type": "token", "token": "<think:opensource>"})
+                    );
+                }
             }
         }
     }

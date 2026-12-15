@@ -40,32 +40,32 @@ def _enable_breakable_cudagraph(monkeypatch: pytest.MonkeyPatch):
     envs.disable_envs_cache()
 
 
-def test_piecewise_capture_builds_fresh_metadata_for_both_passes():
-    from vllm.config import CUDAGraphMode
+@pytest.mark.parametrize("use_breakable", [False, True])
+def test_piecewise_capture_rebuilds_metadata_only_for_breakable_graphs(use_breakable):
+    from vllm.config import CompilationConfig, CompilationMode, CUDAGraphMode
     from vllm.v1.worker.gpu.cudagraph_utils import (
         BatchExecutionDescriptor,
         CudaGraphManager,
     )
 
     manager = CudaGraphManager.__new__(CudaGraphManager)
+    manager.compilation_config = CompilationConfig(mode=CompilationMode.NONE)
+    manager.max_num_reqs = 8
     desc = BatchExecutionDescriptor(CUDAGraphMode.PIECEWISE, 8, None)
     manager.device = torch.device("cpu")
     manager._capture_descs = {CUDAGraphMode.PIECEWISE: [desc]}
     manager._graphs_captured = False
-    manager.use_breakable_cg = True
+    manager.use_breakable_cg = use_breakable
     manager.ubatch_runner = None
 
-    create_calls = []
     forward_calls = []
 
-    def create_forward_fn(desc_arg, warmup):
+    def create_forward_fn(desc_arg):
         assert desc_arg == desc
-        metadata = {"layer": object()}
-        create_calls.append((warmup, metadata))
+        metadata = object()
 
         def forward_fn(cg_mode):
-            assert metadata
-            forward_calls.append((warmup, cg_mode, metadata))
+            forward_calls.append((cg_mode, metadata))
 
         return forward_fn
 
@@ -83,12 +83,11 @@ def test_piecewise_capture_builds_fresh_metadata_for_both_passes():
         manager.capture(create_forward_fn)
 
     assert manager.capture_stream is capture_stream
-    assert [warmup for warmup, _ in create_calls] == [True, False]
-    assert [mode for _, mode, _ in forward_calls] == [
+    assert [mode for mode, _ in forward_calls] == [
         CUDAGraphMode.NONE,
         CUDAGraphMode.PIECEWISE,
     ]
-    assert create_calls[0][1] is not create_calls[1][1]
+    assert (forward_calls[0][1] is not forward_calls[1][1]) == use_breakable
 
 
 @pytest.fixture(autouse=True)
@@ -195,6 +194,54 @@ def test_decorator_breaks_when_enabled_after_decoration(
     BreakableCUDAGraphCapture._tls.active = capture
     assert op(1) == 2
     assert len(capture.eager) == 1
+
+
+def test_mla_pcp_gather_replays_with_step_split(monkeypatch, cuda_capture_stream):
+    """The PCP cache-input gather depends on each step's decode/prefill split,
+    so it replays eagerly with that step's metadata, filling fixed-size buffers
+    padded with PAD_SLOT_ID so the cache write after it stays in the graph."""
+    from types import SimpleNamespace
+
+    from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphCapture
+    from vllm.model_executor.layers.attention import mla_attention
+    from vllm.v1.attention.backends.utils import PAD_SLOT_ID
+    from vllm.v1.attention.ops import pcp as attention_pcp
+
+    layer = object.__new__(mla_attention.MLAAttention)
+    layer.layer_name = "layer"
+    layer.use_pcp = True
+    layer.pcp_shard_decode_requests = False
+    step = {"metadata": SimpleNamespace(num_decode_tokens=2)}
+    monkeypatch.setattr(
+        mla_attention,
+        "get_attention_context",
+        lambda _: (step["metadata"], None, None, None),
+    )
+    # Rank 1's rows are rank 0's plus 10; its copy of the decode is not written.
+    pcp_group = SimpleNamespace(
+        world_size=2, all_gather=lambda t, dim: torch.cat((t, t + 10), dim=dim)
+    )
+    monkeypatch.setattr(mla_attention, "get_pcp_group", lambda: pcp_group)
+    monkeypatch.setattr(attention_pcp, "get_pcp_group", lambda: pcp_group)
+
+    kv_c = torch.zeros(2, 1, device=DEVICE_TYPE)
+    k_pe = torch.zeros(2, 1, 1, device=DEVICE_TYPE)
+    slots = torch.tensor([100, 101, PAD_SLOT_ID, 103], device=DEVICE_TYPE)
+    cache = torch.zeros(201, 1, device=DEVICE_TYPE)
+
+    cap = BreakableCUDAGraphCapture()
+    with cap:  # Captured on a decode-only step.
+        out_kv_c, _, out_slots = layer._gather_pcp_cache_inputs(kv_c, k_pe, slots)
+        rows = torch.where(out_slots >= 0, out_slots, cache.shape[0] - 1)
+        cache.index_copy_(0, rows, out_kv_c)
+    assert cap.num_eager_breaks == 1
+
+    step["metadata"] = SimpleNamespace(num_decode_tokens=1)
+    kv_c.copy_(torch.tensor([[5.0], [6.0]]))
+    cache.zero_()
+    cap.replay()
+    torch.accelerator.synchronize()
+    assert cache[[100, 101, 103], 0].tolist() == [5.0, 6.0, 16.0]
 
 
 def test_attention_op_breaks_when_imported_before_enable(tmp_path):
@@ -314,6 +361,35 @@ def test_capture_with_no_eager_break_records_one_graph(cuda_capture_stream):
     assert len(cap.segments) == 1
     assert cap.num_graphs == 1
     assert cap.num_eager_breaks == 0
+
+
+def test_shutdown_allows_recapture_with_live_outputs(cuda_capture_stream):
+    """A previous engine's graph outputs can outlive its graphs and shutdown."""
+    from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphCapture
+    from vllm.config import VllmConfig
+    from vllm.v1.worker.gpu.shutdown import free_before_shutdown
+
+    vllm_config = VllmConfig()
+    free_before_shutdown(vllm_config)
+    x = torch.ones(4, device=DEVICE_TYPE)
+    first = BreakableCUDAGraphCapture(pool=current_platform.get_global_graph_pool())
+    with first:
+        old_output = x + 1
+    first.replay()
+    torch.accelerator.synchronize()
+    del first
+
+    free_before_shutdown(vllm_config)
+    torch.accelerator.empty_cache()
+
+    second = BreakableCUDAGraphCapture(pool=current_platform.get_global_graph_pool())
+    with second:
+        new_output = x + 2
+    x.fill_(3)
+    second.replay()
+    torch.accelerator.synchronize()
+    assert torch.equal(old_output, torch.full_like(x, 2))
+    assert torch.equal(new_output, torch.full_like(x, 5))
 
 
 def test_add_eager_creates_alternating_graph_eager_graph(cuda_capture_stream):

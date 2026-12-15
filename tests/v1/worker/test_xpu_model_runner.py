@@ -7,17 +7,17 @@ import pytest
 import torch
 from torch._dynamo.variables.torch import TorchInGraphFunctionVariable
 
+from tests.utils import fork_new_process_for_each_test
+from vllm.platforms import current_platform
 from vllm.v1.worker.xpu_model_runner import _torch_cuda_wrapper
 
-# XPU-only: needs distinct torch.cuda vs torch.xpu current_stream symbols.
 pytestmark = pytest.mark.skipif(
-    not hasattr(torch, "xpu") or not hasattr(torch.xpu, "current_stream"),
-    reason="torch.xpu.current_stream is required",
+    not current_platform.is_xpu(), reason="skip for non xpu platform"
 )
 
 
 # Child process: patched torch.cuda must not leak to other tests in the session.
-@pytest.mark.forked
+@fork_new_process_for_each_test
 def test_torch_cuda_wrapper_allows_dynamo_handler_registration() -> None:
     """Guard against XPU CUDA shim breaking Torch Dynamo during AOT compile.
 
@@ -44,3 +44,21 @@ def test_torch_cuda_wrapper_allows_dynamo_handler_registration() -> None:
     # if they are the same object (pre-fix alias), raises Handler already registered.
     TorchInGraphFunctionVariable._get_handlers.cache_clear()
     TorchInGraphFunctionVariable._get_handlers()
+
+
+@fork_new_process_for_each_test
+def test_torch_cuda_wrapper_event_is_a_class() -> None:
+    """`torch.cuda.Event | None` annotations must evaluate under the shim."""
+    with _torch_cuda_wrapper():
+
+        class Prefetcher:  # same annotation as engram.py's `_prefetch_done`
+            _prefetch_done: torch.cuda.Event | None = None
+
+        assert isinstance(torch.cuda.Event, type)
+        assert Prefetcher.__annotations__["_prefetch_done"] == torch.cuda.Event | None
+
+        event = torch.cuda.Event(blocking=True, external=False)
+        assert isinstance(event, torch.xpu.Event)
+        event.record()
+        event.synchronize()
+        assert event.query()
