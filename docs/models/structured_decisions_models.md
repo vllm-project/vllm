@@ -650,8 +650,9 @@ layout the checkpoint's `config.json` names under the same key, which
 
 #### Block-causal reads
 
-A checkpoint fine-tuned with block-causal attention names its blocks in
-`config.json` (or `--hf-overrides`) under `decision_block_causal`:
+Any NemotronForDecision checkpoint can be served with block-causal reads. The
+blocks are set under `decision_block_causal`, with `--hf-overrides` or in
+`config.json`; no other weights are needed:
 
 ```json
 {"decision_block_causal": {"min_block_len": 4096, "max_block_len": 8192, "max_blocks": 64}}
@@ -665,6 +666,9 @@ before it; the rest of the prompt attends to the whole prompt.
 `final_block_marker` and `delimiter_token_ids` (lists of token ids) replace the
 question key and the delimiters taken from the tokenizer.
 
+- A block-causal read is not equivalent to the default bidirectional read of
+  the same checkpoint: a closed block does not attend to the tokens after it,
+  so answers can differ.
 - Reads run over the KV cache, so prefix caching and chunked prefill stay on.
   Prompts that start with the same closed blocks share their KV, and a cache
   hit gives the answer of a fresh read. A prefill chunk ends on a block end,

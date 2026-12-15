@@ -870,8 +870,8 @@ def test_block_causal_spec_is_checked_at_startup(tmp_path, spec, server, refusal
         )
 
 
-def trained_mask(prompt_len: int, ends: list[int]) -> np.ndarray:
-    """The block-causal mask of training: a closed block sees itself and the
+def block_causal_mask(prompt_len: int, ends: list[int]) -> np.ndarray:
+    """The block-causal mask: a closed block sees itself and the
     blocks before it, the final block sees the whole prompt."""
     mask = np.zeros((prompt_len, prompt_len), dtype=bool)
     starts = [0, *ends]
@@ -892,9 +892,9 @@ def segment_mask(layout: BlockLayout, total: int, steps: list[tuple[int, int]]):
     return mask
 
 
-def test_block_causal_segments_give_the_trained_mask_in_one_step_or_chunked():
+def test_block_causal_segments_give_the_block_causal_mask_in_one_step_or_chunked():
     """The attention sequences of a prompt read in one step, or in the chunks
-    the scheduler cuts, give the trained mask; tokens after the prompt attend
+    the scheduler cuts, give the block-causal mask; tokens after the prompt attend
     causally."""
     spec = BlockCausalSpec.from_config(
         Ministral3Config(**{BLOCK_CAUSAL: BLOCK_CAUSAL_SPEC})
@@ -908,7 +908,7 @@ def test_block_causal_segments_give_the_trained_mask_in_one_step_or_chunked():
         # Cuts after 27 and at 8 tokens, at most 3, before the last 29, 28.
         limit = final_block_start(prompt[:-1], [29, 28])
         assert all(e <= limit for e in layout.ends) and len(layout.ends) <= 3
-        want = trained_mask(n, layout.ends)
+        want = block_causal_mask(n, layout.ends)
         assert (segment_mask(layout, n, [(0, n)]) == want).all()
         budget = layout.largest_block() + int(rng.integers(0, 6))
         steps, start = [], 0

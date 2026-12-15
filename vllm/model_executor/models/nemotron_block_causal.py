@@ -2,13 +2,15 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Layout of a NemotronForDecision block-causal read.
 
-A block-causal checkpoint was fine-tuned with a content-defined split of its
-prompt into blocks. A *closed block* ends after a delimiter token once it holds
-`min_block_len` tokens, or at `max_block_len` tokens, for at most `max_blocks`
-blocks; closed blocks only form before the last occurrence of
-`final_block_marker` in the prompt (no closed block without one). A closed
-block attends to itself and to every earlier block; the final block, the rest
-of the prompt, attends to the whole prompt.
+A block-causal read serves a NemotronForDecision checkpoint with a
+content-defined split of its prompt into blocks, set through
+`decision_block_causal` (for example with `--hf-overrides`). A *closed block*
+ends after a delimiter token once it holds `min_block_len` tokens, or at
+`max_block_len` tokens, for at most `max_blocks` blocks; closed blocks only
+form before the last occurrence of `final_block_marker` in the prompt (no
+closed block without one). A closed block attends to itself and to every
+earlier block; the final block, the rest of the prompt, attends to the whole
+prompt.
 
 A block end depends only on the tokens before it, so the KV of a closed block
 is the same in every prompt that starts with the same blocks: the KV cache and
