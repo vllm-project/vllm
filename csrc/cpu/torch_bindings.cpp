@@ -94,6 +94,12 @@ at::Tensor fp8_scaled_mm_cpu(at::Tensor& mat1, at::Tensor& mat2,
                              const std::optional<at::Tensor>& bias,
                              at::ScalarType out_dtype, bool is_vnni);
 
+// Adapted from sglang: MXFP4 W4A16 kernel
+at::Tensor mxfp4_scaled_mm_cpu(at::Tensor& mat1, at::Tensor& mat2,
+                               at::Tensor& scales2,
+                               const std::optional<at::Tensor>& bias,
+                               bool is_vnni);
+
 // Adapted from sglang: FP8 W8A8 kernels
 std::tuple<at::Tensor, at::Tensor> float8_linear_prepack_impl(
     const at::Tensor& weight, const at::Tensor& scales);
@@ -435,6 +441,12 @@ void cpu_topk_topp_sampling(torch::Tensor& logits, const torch::Tensor& k,
                             const torch::Tensor& p);
 #endif
 
+#if defined(__AVX512F__) || defined(__AVX2__)
+void cpu_topk_topp_exact(torch::Tensor& logits,
+                         const std::optional<torch::Tensor>& k,
+                         const std::optional<torch::Tensor>& p);
+#endif
+
 namespace cpu_utils {
 // Kernels used only by standalone CPU MRV2.
 #ifdef VLLM_STANDALONE_CPU_MRV2
@@ -760,6 +772,12 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
       "scales2, SymInt[] block_size, Tensor? bias, ScalarType out_dtype, "
       "bool is_vnni) -> Tensor");
   ops.impl("fp8_scaled_mm_cpu", torch::kCPU, &fp8_scaled_mm_cpu);
+
+  // Adapted from sglang: MXFP4 W4A16 kernel
+  ops.def(
+      "mxfp4_scaled_mm_cpu(Tensor mat1, Tensor mat2, Tensor scales2, "
+      "Tensor? bias, bool is_vnni) -> Tensor");
+  ops.impl("mxfp4_scaled_mm_cpu", torch::kCPU, &mxfp4_scaled_mm_cpu);
 
   // Adapted from sglang: FP8 W8A8 kernels
   ops.def(
@@ -1157,7 +1175,7 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
       "Tensor restore_when_all_masked, Tensor stop_token_ids, "
       "bool check_all_masked_rows) -> ()",
       &apply_logit_bias_cpu);
-// x86 uses the Triton or PyTorch sampling path.
+// x86 uses cpu_topk_topp_exact below.
 #if !defined(__x86_64__) && !defined(_M_X64)
   ops.def("cpu_topp_sampling(Tensor! logits, Tensor p) -> ()");
   ops.impl("cpu_topp_sampling", torch::kCPU, &cpu_topp_sampling);
@@ -1167,6 +1185,11 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
 
   ops.def("cpu_topk_topp_sampling(Tensor! logits, Tensor k, Tensor p) -> ()");
   ops.impl("cpu_topk_topp_sampling", torch::kCPU, &cpu_topk_topp_sampling);
+#endif
+
+#if defined(__AVX512F__) || defined(__AVX2__)
+  ops.def("cpu_topk_topp_exact(Tensor! logits, Tensor? k, Tensor? p) -> ()");
+  ops.impl("cpu_topk_topp_exact", torch::kCPU, &cpu_topk_topp_exact);
 #endif
 
   // Speculative decoding kernels
