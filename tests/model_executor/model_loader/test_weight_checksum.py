@@ -128,7 +128,9 @@ def test_dense_dp_replicas_get_distinct_key_prefixes(monkeypatch):
         b = compute_worker_weight_checksums(
             "both", pc, spec, lambda: model, lambda: draft
         )
-        assert t["status"] == d["status"] == b["status"] == "ok"
+        assert t["status"] == "ok"
+        assert d["status"] == "ok"
+        assert b["status"] == "ok"
         assert b["checksums"] == {**t["checksums"], **d["checksums"]}
         keys.extend(t["checksums"])
     assert keys == ["dp0:pp0:pcp0:tp0:weight", "dp1:pp0:pcp0:tp0:weight"]
@@ -154,7 +156,8 @@ def test_weight_checker_conflict_guards_preserve_weights(monkeypatch):
         r = reset_worker_weights(
             "target", pc, None, lambda: target, lambda: None, lambda: False, **kw
         )
-        assert c["status"] == r["status"] == "conflict"
+        assert c["status"] == "conflict"
+        assert r["status"] == "conflict"
         assert (
             "active or incomplete weight update" in c["error"]
             and "active or incomplete weight update" in r["error"]
@@ -167,7 +170,8 @@ def test_weight_checker_conflict_guards_preserve_weights(monkeypatch):
         r = reset_worker_weights(
             sel, pc, kv_only, lambda: target, lambda: draft, lambda: True
         )
-        assert c["status"] == r["status"] == "conflict"
+        assert c["status"] == "conflict"
+        assert r["status"] == "conflict"
         assert "resident speculative draft model" in c["error"]
 
     c = compute_worker_weight_checksums(

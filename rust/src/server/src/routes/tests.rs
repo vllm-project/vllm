@@ -14359,6 +14359,8 @@ async fn weight_checker_route_rejects_invalid_requests_before_engine_calls() {
         json!({"action": "compare", "baseline": {"k": 1}}),
         json!({"action": "checksum", "model": "model"}),
         json!({"action": "reset", "model": null}),
+        json!({"action": "reset", "model": {"target": null}}),
+        json!({"action": {"reset": null}, "model": "both"}),
     ] {
         let (status, _) = post_json(&mut app, "/weight_checker", body.clone()).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");

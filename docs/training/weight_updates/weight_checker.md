@@ -47,6 +47,8 @@ HTTP 409.
 ## RL weight-update check
 
 ```bash
+set -euo pipefail
+
 URL=http://localhost:8000
 MODEL=target  # Use "draft" or "both" for a resident drafter with PP=1.
 
@@ -63,11 +65,15 @@ curl --fail-with-body -X POST "$URL/weight_checker" -H 'Content-Type: applicatio
 #    /start_draft_weight_update -> /update_weights -> /finish_weight_update).
 #    For "both", finish the target transfer before starting the draft transfer.
 
-# 4. Confirm the digests match before resuming.
-jq --arg model "$MODEL" '{action:"compare", model:$model, baseline:.checksums}' \
+# 4. Resume only after a successful comparison.
+if jq --arg model "$MODEL" '{action:"compare", model:$model, baseline:.checksums}' \
   baseline.json | curl --fail-with-body -X POST "$URL/weight_checker" \
-  -H 'Content-Type: application/json' -d @- | jq -e '.match == true'
-curl --fail-with-body -X POST "$URL/resume"
+  -H 'Content-Type: application/json' -d @- | jq -e '.match == true'; then
+  curl --fail-with-body -X POST "$URL/resume"
+else
+  echo "Weight verification failed. Keep inference paused and restore the weights." >&2
+  exit 1
+fi
 ```
 
 For a target-only update, you can also pass the saved target baseline directly

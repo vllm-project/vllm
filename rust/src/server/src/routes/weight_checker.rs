@@ -13,8 +13,9 @@ use crate::utils::Json;
 use crate::utils::utility_call_error;
 use vllm_engine_core_client::EngineCoreClient;
 
+// Require strings: externally tagged enums also accept objects like {"reset": null}.
 #[derive(Debug, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(variant_identifier, rename_all = "snake_case")]
 enum WeightCheckerAction {
     Checksum,
     Reset,
@@ -22,7 +23,7 @@ enum WeightCheckerAction {
 }
 
 #[derive(Debug, Default, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(variant_identifier, rename_all = "snake_case")]
 pub(crate) enum WeightCheckerModel {
     #[default]
     Target,

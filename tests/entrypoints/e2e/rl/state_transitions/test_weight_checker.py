@@ -92,6 +92,8 @@ class TestSingleGPU:
             {"action": "compare"},
             {"action": "checksum", "model": "model"},
             {"action": "reset", "model": None},
+            {"action": "reset", "model": {"target": None}},
+            {"action": {"reset": None}, "model": "both"},
             [],
             None,
         ],
