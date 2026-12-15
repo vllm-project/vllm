@@ -47,6 +47,38 @@ def test_audio_media_io_load_bytes(dummy_audio_bytes):
     assert out[1] == 16000
 
 
+def _pcm_wav(num_channels: int, *, seconds: float = 0.1) -> bytes:
+    sample_rate = 16000
+    frames = int(sample_rate * seconds)
+    data = np.full((frames, num_channels), 0.1, dtype=np.float32)
+    buffer = BytesIO()
+    sf.write(buffer, data, sample_rate, format="WAV", subtype="FLOAT")
+    return buffer.getvalue()
+
+
+@pytest.mark.parametrize("num_channels", [2, 8])
+def test_decoded_budget_counts_the_multichannel_decode(num_channels):
+    """The request budget must cover the PCM the decoder allocated, not the
+    mono waveform the caller receives."""
+    budget = MediaDecodedBudget()
+    audio, _ = AudioMediaIO(decoded_budget=budget).load_bytes(_pcm_wav(num_channels))
+
+    assert audio.ndim == 1
+    assert budget.used == audio.nbytes * num_channels
+
+
+def test_decoded_budget_aggregates_each_item_peak():
+    budget = MediaDecodedBudget()
+    audio_io = AudioMediaIO(decoded_budget=budget)
+
+    first, _ = audio_io.load_bytes(_pcm_wav(2))
+    after_first = budget.used
+    second, _ = audio_io.load_bytes(_pcm_wav(2))
+
+    assert after_first == first.nbytes * 2
+    assert budget.used == first.nbytes * 2 + second.nbytes * 2
+
+
 def test_audio_media_io_load_base64(dummy_audio_bytes):
     audio_io = AudioMediaIO()
     encoded = base64.b64encode(dummy_audio_bytes).decode("utf-8")
