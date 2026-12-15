@@ -165,8 +165,17 @@ the request lists them, a `noul` labels its options `yes` and `no`, and a
 | limit | value |
 | --- | --- |
 | questions per request | 64 |
-| options per `choice` | 26 |
-| levels per `score` | 10 |
+| options per `choice` | 26 by default (model limits below) |
+| levels per `score` | 10 by default |
+
+| model | maximum choices on `/v1/systemone` |
+| --- | --- |
+| [Liquid d1-3B](#liquid-d1) | 100 |
+| [Decision 3.0](#decision-30), [Mammoth-1 and Elephant-1](#mammoth-1-and-elephant-1), [Bison-1 and Groundhog-1](#bison-1-and-groundhog-1) | 255 |
+| [NemotronForDecision](#nemotronfordecision) | 256 |
+| [Kanana-2-v-decide](#kanana-2-v-decide) | 1024 by default, configurable via `decision_max_options` |
+
+`/v1/decisions` also enforces its schema limit of 255 choices.
 
 #### Joint reads
 
@@ -452,8 +461,10 @@ vllm serve LiquidAI/d1-3B
   or the question alone, as the prompt.
 - `images` are placed before the state and shrunk to at most 1024 x 1024
   pixels, as the reference does.
-- A `choice` whose option names are all single letters is labeled with those
-  letters.
+- On d1-3B, a `choice` takes up to 100 options. On `/v1/systemone`, if all
+  option names are single letters, those letters are their own codes.
+  Otherwise, d1-3B uses `A`–`Z` for up to 26 options and `00`–`99` for
+  27–100 options.
 - When each request carries one question over a state that changes from
   request to request, `--disable-prefix-caching` lowers latency.
 
