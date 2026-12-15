@@ -16,6 +16,7 @@ from openai.types.responses import (
     ResponseContentPartDoneEvent,
     ResponseCustomToolCallInputDeltaEvent,
     ResponseCustomToolCallInputDoneEvent,
+    ResponseErrorEvent,
     ResponseFunctionToolCall,
     ResponseInputItemParam,
     ResponseMcpCallArgumentsDeltaEvent,
@@ -76,6 +77,11 @@ from vllm.entrypoints.generate.base.protocol import (
     TopLogprobsParam,
     resolve_return_mm_kwargs_alias,
     validate_cache_salt,
+)
+from vllm.entrypoints.openai.responses.compaction import (
+    COMPACTION_PROMPT,
+    MAX_SUMMARY_BYTES,
+    decode_compaction,
 )
 from vllm.entrypoints.openai.utils import validate_integer_input
 from vllm.entrypoints.serve.engine.protocol import OpenAIBaseModel
@@ -772,6 +778,8 @@ class ResponsesRequest(OpenAIBaseModel):
             max_output_tokens_param="max_output_tokens",
         )
 
+    _is_compaction: bool = PrivateAttr(default=False)
+
     _grammar_from_parser: bool = PrivateAttr(default=False)
     """CAUTION: Should only be set by the parser's adjust_request."""
 
@@ -899,7 +907,9 @@ class ResponsesRequest(OpenAIBaseModel):
             seed=self.seed,
             ignore_eos=self.ignore_eos,
             output_kind=(
-                RequestOutputKind.DELTA if self.stream else RequestOutputKind.FINAL_ONLY
+                RequestOutputKind.DELTA
+                if self.stream and not self._is_compaction
+                else RequestOutputKind.FINAL_ONLY
             ),
             structured_outputs=self.extract_structured_outputs(),
             logit_bias=self.logit_bias,
@@ -1002,7 +1012,8 @@ class ResponsesRequest(OpenAIBaseModel):
             and item["call_id"]
         }
         pending_search_calls: list[str] = []
-        for item in input_data:
+        remaining_summary_bytes = MAX_SUMMARY_BYTES
+        for index, item in enumerate(input_data):
             normalized_item = cls._normalize_openresponses_input_item(item)
 
             if not isinstance(normalized_item, dict):
@@ -1011,7 +1022,30 @@ class ResponsesRequest(OpenAIBaseModel):
 
             item_type = normalized_item.get("type")
 
-            if item_type in ("tool_search_call", "tool_search_output"):
+            if item_type == "compaction_trigger":
+                if index != len(input_data) - 1:
+                    raise VLLMValidationError(
+                        "compaction_trigger must be the last input item.",
+                        parameter="input",
+                    )
+                processed_input.append(normalized_item)
+
+            elif item_type == "compaction":
+                content = normalized_item.get("encrypted_content")
+                if not isinstance(content, str):
+                    raise VLLMValidationError(
+                        "Expected encrypted_content for compaction.", parameter="input"
+                    )
+                summary = decode_compaction(content, remaining_summary_bytes)
+                remaining_summary_bytes -= len(summary.encode())
+                processed_input.append(
+                    {
+                        "role": "assistant",
+                        "content": "Compacted conversation context:\n\n" + summary,
+                    }
+                )
+
+            elif item_type in ("tool_search_call", "tool_search_output"):
                 processed_input.append(
                     cls._parse_tool_search_item(
                         normalized_item, answered_search_calls, pending_search_calls
@@ -1064,6 +1098,31 @@ class ResponsesRequest(OpenAIBaseModel):
 
         data["input"] = processed_input
         return data
+
+    @model_validator(mode="after")
+    def prepare_inline_compaction(self):
+        if not isinstance(self.input, list) or not self.input:
+            return self
+        last = self.input[-1]
+        if not isinstance(last, dict) or last.get("type") != "compaction_trigger":
+            return self
+        if self.background:
+            raise VLLMValidationError(
+                "Inline compaction does not support background mode.",
+                parameter="background",
+            )
+        if len(self.input) == 1 and not self.previous_response_id:
+            raise VLLMValidationError(
+                "Compaction requires conversation history.", parameter="input"
+            )
+        self._is_compaction = True
+        self.input[-1] = {"role": "user", "content": COMPACTION_PROMPT}
+        self.tools = []
+        self.tool_choice = "none"
+        self.text = None
+        self.enable_response_messages = False
+        self.store = False
+        return self
 
     @staticmethod
     def _agent_message_to_user_message(item: dict[str, Any]) -> dict[str, Any]:
@@ -1503,6 +1562,7 @@ class ResponseInProgressEvent(OpenAIResponseInProgressEvent):
 
 StreamingResponsesResponse: TypeAlias = (
     ResponseCreatedEvent
+    | ResponseErrorEvent
     | ResponseInProgressEvent
     | ResponseCompletedEvent
     | ResponseIncompleteEvent

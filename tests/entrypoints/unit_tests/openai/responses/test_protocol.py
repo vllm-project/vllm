@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import zlib
+
 import jsonschema
+import pybase64 as base64
 import pytest
 from openai.types.responses.response_output_message import ResponseOutputMessage
 from openai_harmony import (
@@ -132,6 +135,49 @@ def test_input_item_parsing_typeless_assistant_message() -> None:
     assert isinstance(parsed, ResponseOutputMessage)
     assert parsed.role == "assistant"
     assert parsed.content[0].text == "hi"
+
+
+@pytest.mark.parametrize(
+    "following", [{"type": "compaction_trigger"}, {"role": "user", "content": "more"}]
+)
+def test_compaction_trigger_must_be_last(following) -> None:
+    with pytest.raises(
+        VLLMValidationError, match="compaction_trigger must be the last"
+    ):
+        ResponsesRequest.model_validate(
+            {"input": [{"type": "compaction_trigger"}, following]}
+        )
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        "foreign",
+        "vllm-compaction-v1:***",
+        "vllm-compaction-v1:"
+        + base64.urlsafe_b64encode(zlib.compress(b"x" * (1024 * 1024 + 1))).decode(),
+    ],
+    ids=["foreign", "malformed", "oversized"],
+)
+def test_invalid_compaction_is_not_treated_as_message_text(payload: str) -> None:
+    with pytest.raises(VLLMValidationError, match="compaction"):
+        ResponsesRequest.model_validate(
+            {"input": [{"type": "compaction", "encrypted_content": payload}]}
+        )
+
+
+def test_compaction_limit_is_shared_across_input_items() -> None:
+    raw = "é".encode() * (256 * 1024)
+    payload = base64.urlsafe_b64encode(zlib.compress(raw)).decode()
+    item = {"type": "compaction", "encrypted_content": "vllm-compaction-v1:" + payload}
+    ResponsesRequest.model_validate({"input": [item, item]})
+    with pytest.raises(VLLMValidationError, match="compaction"):
+        ResponsesRequest.model_validate({"input": [item, item, item]})
+
+
+def test_compaction_trigger_requires_history() -> None:
+    with pytest.raises(VLLMValidationError, match="requires conversation history"):
+        ResponsesRequest.model_validate({"input": [{"type": "compaction_trigger"}]})
 
 
 def test_input_item_parsing_leaves_non_assistant_items_alone() -> None:
