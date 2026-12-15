@@ -22,6 +22,7 @@ from vllm.model_executor.layers.mamba.checkpoint import (
 from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
 from vllm.models.nemotron_shortcut.nvidia import gdp_prefill_fast, gdp_recur, gdp_series
 from vllm.models.nemotron_shortcut.nvidia.gdp import (
+    GdpCheckpointSplit,
     NemotronShortcutGDPMixer,
     gdp_prefill,
     gdp_state_dtype,
@@ -659,7 +660,8 @@ def test_split_prefill_matches_two_passes(lengths, offsets, phase_ordered):
 
     split = plan_gdp_checkpoint_split(list(offsets), list(lengths), device)
     on_cadence = all(o % gdp_series.CADENCE_TOKENS == 0 for o in offsets)
-    assert split is not None and (split.series_rows is not None) == on_cadence
+    assert isinstance(split, GdpCheckpointSplit)
+    assert (split.series_rows is not None) == on_cadence
     # The whole-row series call takes the split only where cuDNN chains it.
     series = on_cadence and gdp_series.chains(rows, tokens, heads, n, device)
     if phase_ordered:
@@ -719,7 +721,7 @@ def test_hopper_fp16_cake_state(monkeypatch):
     monkeypatch.setattr(cfg.mamba_config, "enable_stochastic_rounding", True)
     monkeypatch.setattr(cfg.mamba_config, "stochastic_rounding_philox_rounds", 5)
     mixer = _mixer(10, num_householder=3).to(torch.bfloat16)
-    assert mixer.get_cache_checkpoint_alignment() is None
+    assert mixer.get_cache_checkpoint_alignment() == 1
     device = mixer.A_log.device
     conv_dtype, state_dtype = gdp_state_dtype(torch.bfloat16, "bfloat16", "float16")
     assert (conv_dtype, state_dtype) == (torch.bfloat16, torch.float16)
@@ -822,3 +824,115 @@ def test_hopper_fp16_cake_state(monkeypatch):
     spec.num_accepted_tokens = torch.tensor([4, 1], device=device, dtype=torch.int32)
     compare("verify after full acceptance and rejection", spec, inputs(6), spec=True)
     torch.testing.assert_close(state16[7:], unallocated, atol=0, rtol=0)
+
+
+@pytest.mark.skipif(
+    not current_platform.is_device_capability(90), reason="requires Hopper CAKE"
+)
+@pytest.mark.parametrize("offsets", [(64, 0, 80), (0, 0, 80)])
+@pytest.mark.parametrize("stochastic_rounding", [False, True])
+def test_hopper_pooled_checkpoints_match_two_steps(
+    offsets, stochastic_rounding, monkeypatch
+):
+    """Match scheduler-split prefill outputs, conv windows and FP16 states."""
+    cfg = get_current_vllm_config()
+    monkeypatch.setattr(cfg.cache_config, "enable_prefix_caching", True)
+    monkeypatch.setattr(cfg.cache_config, "mamba_ssm_cache_dtype", "float16")
+    monkeypatch.setattr(
+        cfg.mamba_config, "enable_stochastic_rounding", stochastic_rounding
+    )
+    monkeypatch.setattr(cfg.mamba_config, "stochastic_rounding_philox_rounds", 5)
+    mixer = _mixer(10, num_householder=3).to(torch.bfloat16)
+    device = mixer.A_log.device
+    lengths = [96, 33, 112]
+    slots = torch.tensor([1, 2, 3], dtype=torch.int32, device=device)
+    checkpoints = torch.tensor(
+        [i + 4 if offset else 0 for i, offset in enumerate(offsets)],
+        dtype=torch.int32,
+        device=device,
+    )
+    # A cold head keys stochastic rounding by its checkpoint write slot.
+    warm = torch.tensor([False, True, False], device=device)
+    pool = torch.randn(8, 10, VALUE, KEY, device=device).mul_(0.1).half()
+    conv = torch.randn(
+        8, 3, mixer.conv_dim, dtype=torch.bfloat16, device=device
+    ).transpose(1, 2)
+    weights = mixer.conv1d.weight.view(mixer.conv_dim, -1)
+    x = [
+        torch.randn(sum(lengths), width, dtype=torch.bfloat16, device=device)
+        for width in (mixer.conv_dim, 30, 10)
+    ]
+
+    def run(parts, lens, state_slots, initialized, conv_state, ssm_state, ckpt=None):
+        starts = torch.tensor([0, *lens], dtype=torch.int32).cumsum(0).int()
+        nums, batch_ptr, offsets_ptr = compute_causal_conv1d_metadata(
+            starts, device=device
+        )
+        meta = GDNAttentionMetadata(
+            len(lens),
+            sum(lens),
+            0,
+            0,
+            0,
+            0,
+            sum(lens),
+            checkpoint=ckpt,
+            non_spec_query_start_loc=starts.to(device),
+            non_spec_query_start_loc_cpu=starts,
+            non_spec_state_indices_tensor=state_slots,
+            has_initial_state=initialized,
+            nums_dict=nums,
+            batch_ptr=batch_ptr,
+            token_chunk_offset_ptr=offsets_ptr,
+        )
+        return mixer._non_spec_branch(meta, *parts, weights, conv_state, ssm_state)
+
+    # Reference: stop the first step at each checkpoint and resume in the next.
+    heads, tails = [], []
+    head_lens, tail_lens, tail_rows = [], [], []
+    start = 0
+    for row, (length, offset) in enumerate(zip(lengths, offsets)):
+        head = offset or length
+        head_lens.append(head)
+        heads.extend(range(start, start + head))
+        if offset:
+            tail_rows.append(row)
+            tail_lens.append(length - head)
+            tails.extend(range(start + head, start + length))
+        start += length
+    ref_pool, ref_conv = pool.clone(), conv.clone()
+    first_slots = torch.where(checkpoints != 0, checkpoints, slots)
+    ref_pool[first_slots.long()] = pool[slots.long()]
+    ref_conv[first_slots.long()] = conv[slots.long()]
+    ref_out = torch.empty(sum(lengths), 10, VALUE, dtype=torch.bfloat16, device=device)
+    torch.manual_seed(1234)
+    ref_out[heads] = run(
+        [t[heads] for t in x], head_lens, first_slots, warm, ref_conv, ref_pool
+    )
+    # Resume from the same read slots so the Philox counters match the split.
+    resume_slots = checkpoints[tail_rows]
+    saved_pool, saved_conv = ref_pool[resume_slots], ref_conv[resume_slots]
+    ref_out[tails] = run(
+        [t[tails] for t in x],
+        tail_lens,
+        resume_slots,
+        torch.ones(len(tail_rows), dtype=torch.bool, device=device),
+        ref_conv,
+        ref_pool,
+    )
+    ref_pool[slots[tail_rows]] = ref_pool[resume_slots]
+    ref_conv[slots[tail_rows]] = ref_conv[resume_slots]
+    ref_pool[resume_slots] = saved_pool
+    ref_conv[resume_slots] = saved_conv
+
+    ckpt = MambaPrefillCheckpointMetadata(
+        torch.tensor(offsets, dtype=torch.int32, device=device),
+        checkpoints,
+        offsets=list(offsets),
+        query_lens=lengths,
+    )
+    torch.manual_seed(1234)
+    actual = run(x, lengths, slots, warm, conv, pool, ckpt)
+    assert torch.equal(actual, ref_out)
+    assert torch.equal(pool, ref_pool)
+    assert torch.equal(conv, ref_conv)
