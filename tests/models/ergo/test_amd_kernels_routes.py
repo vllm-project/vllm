@@ -58,21 +58,14 @@ def test_route_switches(resolve):
         "moe_router",
         "shared_overlap",
     }
-    assert resolve(disabled_routes=["ergo_verify_sampler"]) == every - {
-        "ergo_verify_sampler",
-        "ergo_draft_markov_sharded",
-    }
 
 
 def test_failed_route_takes_its_dependents_out(resolve):
     resolve()
     ops_moe.ROUTES.fail("moe_experts", "test")
-    akr_spec.ROUTES.fail("ergo_verify_sampler", "test")
     assert not ops_moe.ROUTES.on("moe_router")
     assert not ops_moe.ROUTES.on("shared_overlap")
     assert ops_moe.ROUTES.on("shared_ffn")
-    assert not akr_spec.ROUTES.on("ergo_draft_markov_sharded")
-    assert akr_spec.ROUTES.on("ergo_draft_markov")
 
 
 def test_boundary_rows():

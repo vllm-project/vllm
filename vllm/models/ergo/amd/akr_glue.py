@@ -88,8 +88,6 @@ _ATT, _SKINNY, _MLP = (
     "gemm.bf16_skinny_common",
     "decoder.bf16_relu2_mlp_h8192",
 )
-_REJ = "sampling.rejection_synthetic_sharded_v262144_ranks8"
-_MARKOV = "sampling.markov_gumbel_sharded_v262144_r256_ranks8"
 _DRAFT = "attention.swa_draft_block_bf16kv_gqa8_d128_w32k"
 _EMBED = "embedding.vocab_embed_rmsnorm_f32_h8192"
 _ENTRIES: dict[str, tuple[tuple[str, tuple[str, ...]], ...]] = {
@@ -136,18 +134,11 @@ _ENTRIES: dict[str, tuple[tuple[str, tuple[str, ...]], ...]] = {
         ("gemm", ("bf16_gemm", "bf16_gemm_blocker", "bf16_gemm_weight_blocker")),
         ("gemm.bf16_n32768_k8192.host", ("unshuffle_weight",)),
     ),
-    "ergo_verify_sampler": (
-        (_REJ, ("make_comm", "warmup_rejection_sample_sharded")),
-        (_REJ, ("rejection_sample_sharded",)),
-    ),
     "ergo_draft_markov": (
         ("sampling", ("markov_chain_shapes", "warmup_markov_chain")),
         ("sampling", ("markov_chain", "markov_chain_blocker")),
     ),
-    "ergo_draft_markov_sharded": (
-        (_MARKOV, ("make_comm", "markov_gumbel_sharded")),
-        ("common.rank8_comm", ("Rank8Comm",)),
-    ),
+    "ergo_draft_markov_sharded": (("common.rank8_comm", ("Rank8Comm",)),),
     "ergo_draft_attention": (
         (_DRAFT, ("warmup_swa_draft_block_bf16kv", "swa_draft_block_bf16kv")),
     ),

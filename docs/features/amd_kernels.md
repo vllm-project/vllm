@@ -117,15 +117,10 @@ Every route checks its amd-kernels entry's blocker and runs the stock path
 | `ergo_vocab_embed` | vocab-parallel embedding + all-reduce + layer-0 input norm | all | `ergo_replicated_vocab_table` |
 | `ergo_aux_staging` | concatenation of DSpark aux hidden states and DBO micro-batch outputs | all | |
 | `ergo_lm_head` | TP8 `lm_head` shard GEMM (weight permuted in place at load, so every caller uses it) | all | |
-| `ergo_verify_sampler` | logits all-gather + synthetic rejection sampling, per vocab shard | <= 64 requests | |
 | `ergo_draft_markov` | the k sequential DSpark Markov steps in one launch | all | |
-| `ergo_draft_markov_sharded` | draft `lm_head` + Markov chain over the vocab shards (FP32 draft head: a Triton chain writing the replicated cache) | all draft steps | `ergo_verify_sampler` |
+| `ergo_draft_markov_sharded` | FP32 draft head: draft `lm_head` + Markov chain over the vocab shards (Triton), writing the replicated cache | all draft steps | |
 | `ergo_draft_attention` | drafter sliding-window draft-block attention (TRITON_ATTN) | all | |
 | `ergo_draft_context_store` | drafter context K norm, RoPE and the K/V inserts of all draft layers | any | |
-
-`ergo_verify_sampler` only serves steps whose sampling parameters vLLM would
-not process (temperature 0 or 1, no top-k/top-p/min-p, penalties, bias,
-logprobs or structured output); the rest run the stock sampler.
 
 ```bash
 # Ergo with every route except the sharded draft Markov chain
