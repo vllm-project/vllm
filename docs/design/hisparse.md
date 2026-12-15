@@ -470,7 +470,16 @@ This path requires a BF16 model dtype and BF16, FP8 E4M3, or NVFP4 KV caches.
 The cache must have K256/V256 attention rows, matching numbers of core and
 indexer layers, and sharded GDP state. Set `VLLM_SSM_CONV_STATE_LAYOUT=DS`.
 Cache registration checks these layer and state specifications.
-Use equal TP2 or TP4 sizes, the `mp` executor, and PP1/PCP1/DCP1.
+Use TP1, TP2, TP4 or TP8 on each endpoint, the `mp` executor, and PP1/PCP1/DCP1.
+One TP size must divide the other. Each data parallel rank is a separate engine,
+so these rules apply to the attention TP size within each engine.
+
+Each core KV page and indexer page is copied once from the first overlapping
+prefill rank. GDP state is split or combined using the cache specification's
+transfer views. These views keep each repeated update separate and place its
+bytes at the matching global heads. The producer keeps its export until every
+reader has finished.
+
 Disable native KV offloading, bidirectional transfer, and memory sleep or
 release. A plain decode engine needs enough GPU memory for
 its full context. The router must forward the exact `remote_num_tokens`,
@@ -481,6 +490,10 @@ settings and the same KV dtype for target and draft layers. Draft attention and
 indexer layers transfer with their target cache groups. GDP transfers only the
 running state; speculative scratch blocks stay local. Size the HiSparse device
 buffer for `index_topk * (1 + num_speculative_tokens)` tokens.
+
+Local prefix-cache hits are supported with equal or different TP sizes.
+Partial hits read only missing pages and the GDP state at the exported token
+count; full hits notify every contacted producer rank.
 
 NVFP4 transfers packed 64-token pages into the decode cache. Repacking places
 each 288-byte token row into the native data and scale planes. After the read,

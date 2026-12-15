@@ -2,7 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Transfer HiSparse host pages and device state over NIXL."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from hashlib import blake2b
 from typing import TYPE_CHECKING, Any
 
 import msgspec
@@ -31,6 +32,7 @@ from vllm.v1.kv_cache_interface import (
     MLAAttentionSpec,
     SparseCacheRole,
 )
+from vllm.v1.kv_cache_layout import _LAYER_DIM_H
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -64,7 +66,7 @@ def validate_config(config: "VllmConfig") -> None:
         config.model_config.dtype != torch.bfloat16
         or config.cache_config.cache_dtype
         not in ("auto", "bfloat16", "fp8", "fp8_e4m3", "nvfp4")
-        or parallel.tensor_parallel_size not in (2, 4)
+        or parallel.tensor_parallel_size not in (1, 2, 4, 8)
         or parallel.pipeline_parallel_size != 1
         or parallel.prefill_context_parallel_size != 1
         or parallel.decode_context_parallel_size != 1
@@ -77,7 +79,8 @@ def validate_config(config: "VllmConfig") -> None:
     ):
         raise ValueError(
             "hisparse_pd requires BF16 model dtype with BF16, E4M3 or NVFP4 KV, "
-            "equal TP2 or TP4/PP1/PCP1/DCP1, mp, direct CUDA pull buffers, "
+            "divisible TP1, TP2, TP4 or TP8/PP1/PCP1/DCP1, mp, "
+            "direct CUDA pull buffers, "
             "HiSparse on exactly one endpoint and native offload off"
         )
 
@@ -378,10 +381,12 @@ class HiSparsePD:
             raise ValueError("hisparse_pd requires pull mode")
         self.worker = worker
         self.local: NixlAgentMetadata
-        self.remote: dict[str, NixlAgentMetadata] = {}
+        self.remote: dict[str, dict[int, NixlAgentMetadata]] = {}
         self.remote_descriptors: dict[
             str, dict[int, tuple[int | None, RegionLookup, RegionLookup]]
         ] = {}
+        self._local_desc_keys = {}
+        self._shared_local_descs = {}
         worker.block_size = PAGE
         worker.num_blocks = worker.kv_cache_config.num_blocks
         worker._logical_num_blocks = worker.num_blocks
@@ -417,6 +422,52 @@ class HiSparsePD:
             handle.release()
         else:
             self.worker.nixl_wrapper.release_dlist_handle(handle)
+
+    def _acquire_local_descs(self, rows, is_dram, positions):
+        key = tuple(
+            (
+                memory,
+                data.shape,
+                data.dtype.str,
+                blake2b(data, digest_size=16).digest(),
+            )
+            for memory, data in sorted(rows.items())
+        )
+        if key in self._shared_local_descs:
+            descs, refs = self._shared_local_descs[key]
+            self._shared_local_descs[key] = descs, refs + 1
+            return key, descs
+
+        handles = {}
+        try:
+            for memory, data in rows.items():
+                handles[memory] = self.prepare_dlist("NIXL_INIT_AGENT", data, memory)
+        except Exception:
+            for handle in handles.values():
+                self.release_dlist(handle)
+            raise
+
+        from .base_worker import _LocalDescs
+
+        descs = _LocalDescs(
+            handles[self.worker.nixl_memory_type],
+            {},
+            handles.get("DRAM"),
+            is_dram,
+            positions,
+        )
+        self._shared_local_descs[key] = descs, 1
+        return key, descs
+
+    def _release_local_descs(self, key):
+        descs, refs = self._shared_local_descs[key]
+        if refs > 1:
+            self._shared_local_descs[key] = descs, refs - 1
+            return
+        self._shared_local_descs.pop(key)
+        for handle in (descs.handle, descs.dram_handle):
+            if handle is not None:
+                self.release_dlist(handle)
 
     def prepped_reads(self, local_handle, local_ids, remote_handle, remote_ids):
         def parts(handle, ids):
@@ -572,25 +623,14 @@ class HiSparsePD:
             ],
             region_kernel_strides=[r.kernel_stride or r.block_stride for r in regions],
         )
-        all_rows, is_dram, positions, split = self.descriptors(metadata)
-        handles = {}
-        for memory, data in split.items():
+        all_rows, is_dram, _, split = self.descriptors(metadata)
+        for memory in split:
             registration = [
                 value for (*_, kind), value in registrations.items() if kind == memory
             ]
             descs = worker.nixl_wrapper.get_reg_descs(registration, memory)
             worker.nixl_wrapper.register_memory(descs, backends=worker.nixl_backends)
             worker._registered_descs.append(descs)
-            handles[memory] = self.prepare_dlist("NIXL_INIT_AGENT", data, memory)
-        from .base_worker import _LocalDescs
-
-        worker._local_desc_lists[("hisparse_pd",)] = _LocalDescs(
-            handles[worker.nixl_memory_type],
-            {},
-            handles.get("DRAM"),
-            is_dram,
-            positions,
-        )
         worker._mixed_mem_types = bool(is_dram.any())
         from vllm.v1.hisparse.runtime import get_hisparse_host_leader_rank
 
@@ -672,11 +712,16 @@ class HiSparsePD:
             "tp_size",
             worker.world_size,
             tp_size,
-            tp_size == worker.world_size,
+            tp_size > 0
+            and (tp_size % worker.world_size == 0 or worker.world_size % tp_size == 0),
             worker.world_size,
         )
         require_admission(
-            "rank", worker.tp_rank, rank, rank == worker.tp_rank, worker.tp_rank
+            "rank",
+            worker.tp_rank,
+            rank,
+            rank in worker.transfer_topo.handshake_target_ranks(tp_size),
+            "overlapping rank",
         )
         require_admission("dcp_size", 1, dcp_size, dcp_size == 1, 1)
         require_admission(
@@ -728,12 +773,27 @@ class HiSparsePD:
             for values in fields
         ):
             raise ValueError("hisparse_pd peer region metadata is incomplete")
+
+        def global_views(serialized, size):
+            result = {}
+            for layer, components in serialized.items():
+                views = deserialize_layer_meta_tensors(components)
+                result[layer] = {}
+                for component, view in views.items():
+                    if not view.is_contiguous():
+                        raise ValueError("hisparse_pd requires contiguous state views")
+                    shape = list(view.shape)
+                    shape[_LAYER_DIM_H] *= size
+                    result[layer][component] = (view.storage_offset() * size, shape)
+            return result
+
         require_admission(
             "layer_meta_tensors",
             local.layer_meta_tensors,
             metadata.layer_meta_tensors,
-            metadata.layer_meta_tensors == local.layer_meta_tensors,
-            local.layer_meta_tensors,
+            global_views(local.layer_meta_tensors, worker.world_size)
+            == global_views(metadata.layer_meta_tensors, tp_size),
+            "matching global state views",
         )
         state_ranges = {}
         for name, serialized in local.layer_meta_tensors.items():
@@ -784,13 +844,14 @@ class HiSparsePD:
 
             if state:
                 layer, component = name.split("#", 1)
-                offset = local.layer_meta_tensors[layer][component][0]
+                remote_view = deserialize_layer_meta_tensors(
+                    metadata.layer_meta_tensors[layer]
+                )[component]
                 require(
                     i,
                     "block_lens",
-                    state_ranges[name] == [(offset, offset, length)]
-                    and length == local.block_lens[i],
-                    "a whole paired state component view",
+                    length == remote_view.numel() and len(state_ranges[name]) == 1,
+                    "one contiguous paired state component range",
                 )
             else:
                 require(
@@ -868,26 +929,56 @@ class HiSparsePD:
                 metadata.region_members[i] == local.region_members[i],
                 local.region_members[i],
             )
+        paired = []
+        for endpoint, side in ((local, 0), (metadata, 1)):
+            bases = list(endpoint.kv_caches_base_addr)
+            lengths = list(endpoint.block_lens)
+            for i, name in enumerate(local.region_names):
+                if name not in state_ranges:
+                    continue
+                offset, length = state_ranges[name][0][side], state_ranges[name][0][2]
+                layer, component = name.split("#", 1)
+                base_offset = endpoint.layer_meta_tensors[layer][component][0]
+                bases[i] += offset - base_offset
+                lengths[i] = length
+            paired.append(
+                replace(endpoint, kv_caches_base_addr=bases, block_lens=lengths)
+            )
+        paired_local, paired_remote = paired
         if (0, rank) in worker._remote_agents.get(metadata.engine_id, {}):
-            if self.remote[metadata.engine_id] != metadata:
+            if self.remote[metadata.engine_id][rank] != metadata:
                 raise ValueError("hisparse_pd peer changed a live registration")
             return worker._remote_agents[metadata.engine_id][0, rank]
+        for peer in self.remote.get(metadata.engine_id, {}).values():
+            if metadata.region_group_ids != peer.region_group_ids:
+                raise ValueError("hisparse_pd peer ranks disagree on cache groups")
         pairs = [(i, i, group) for i, group in enumerate(local.region_group_ids)]
         remote_groups = list(range(len(worker._group_spec_types)))
         for i, group in enumerate(local.region_group_ids):
             remote_groups[group] = metadata.region_group_ids[i]
-        worker.remote_group_ids[metadata.engine_id] = remote_groups
-        agent = worker.nixl_wrapper.add_remote_agent(metadata.agent_metadata)
-        _, is_dram, positions, rows = self.descriptors(metadata)
+        _, is_dram, positions, rows = self.descriptors(paired_remote)
+        _, local_dram, local_positions, local_rows = self.descriptors(paired_local)
         handles = {}
+        agent = worker.nixl_wrapper.add_remote_agent(metadata.agent_metadata)
+        local_key = None
         try:
             for memory, data in rows.items():
                 handles[memory] = self.prepare_dlist(agent, data, memory)
+            local_key, local_descs = self._acquire_local_descs(
+                local_rows, local_dram, local_positions
+            )
         except Exception:
             for handle in handles.values():
                 self.release_dlist(handle)
+            if local_key is not None:
+                self._release_local_descs(local_key)
             worker.nixl_wrapper.remove_remote_agent(agent)
             raise
+
+        worker._local_desc_lists[("hisparse_pd", metadata.engine_id, rank)] = (
+            local_descs
+        )
+        self._local_desc_keys[(metadata.engine_id, rank)] = local_key
         stage = worker._add_remote_stage(metadata, pairs, 0, 1)
         stage.xfer_side_handles[rank] = handles[worker.nixl_memory_type]
         self.remote_descriptors.setdefault(metadata.engine_id, {})[rank] = (
@@ -906,26 +997,69 @@ class HiSparsePD:
             ),
         )
         worker.dst_num_blocks[metadata.engine_id] = metadata.num_blocks
-        self.remote[metadata.engine_id] = metadata
+        worker.remote_group_ids[metadata.engine_id] = remote_groups
+        self.remote.setdefault(metadata.engine_id, {})[rank] = metadata
+        with worker._handshake_lock:
+            future = worker._handshake_futures.get(metadata.engine_id)
+        if future is not None:
+
+            def rollback(future):
+                if future.exception() is None:
+                    return
+                engine = metadata.engine_id
+                descs = worker._local_desc_lists.pop(
+                    ("hisparse_pd", engine, rank), None
+                )
+                if descs is not None:
+                    self._release_local_descs(self._local_desc_keys.pop((engine, rank)))
+                for handle in handles.values():
+                    self.release_dlist(handle)
+                worker.nixl_wrapper.remove_remote_agent(agent)
+                stage.xfer_side_handles.pop(rank, None)
+                self.remote_descriptors[engine].pop(rank)
+                self.remote[engine].pop(rank)
+                if not self.remote[engine]:
+                    self.remote.pop(engine)
+                    self.remote_descriptors.pop(engine)
+                    worker._remote_stages.pop(engine, None)
+                    worker.remote_group_ids.pop(engine, None)
+                    worker.dst_num_blocks.pop(engine, None)
+                    worker.transfer_topo.unregister_remote_engine(engine)
+
+            future.add_done_callback(rollback)
         return agent
 
     def remove_remote(self, engine):
         for handle, _, _ in self.remote_descriptors.pop(engine, {}).values():
             if handle is not None:
                 self.release_dlist(handle)
-        self.remote.pop(engine, None)
+        for rank in self.remote.pop(engine, {}):
+            descs = self.worker._local_desc_lists.pop(
+                ("hisparse_pd", engine, rank), None
+            )
+            if descs is not None:
+                self._release_local_descs(self._local_desc_keys.pop((engine, rank)))
 
     def read(self, request_id, meta):
+        worker = self.worker
+        ranks = worker.transfer_topo.handshake_target_ranks(meta.tp_size)
+        readers = worker.transfer_topo.dcp_consumer_count(meta.tp_size, 1)
+        for rank in ranks:
+            self.read_rank(request_id, meta, rank, ranks[0], readers)
+            if request_id in worker._recv_failures:
+                break
+
+    def read_rank(self, request_id, meta, rank, replica_rank, readers):
         worker, local, remote_req = self.worker, self.local, meta.remote
+        engine = remote_req.engine_id
+        remote = self.remote[engine][rank]
         assert local.region_names is not None
         assert local.region_group_ids is not None
         assert local.region_num_blocks is not None
-        remote = self.remote[remote_req.engine_id]
         assert remote.region_group_ids is not None
         assert remote.region_num_blocks is not None
-        engine, rank = remote_req.engine_id, worker.tp_rank
         agent = worker._remote_agents[engine][0, rank]
-        notification = f"{remote_req.request_id}:1".encode()
+        notification = f"{remote_req.request_id}:{readers}".encode()
         if not any(meta.local_block_ids):
             stage = worker._single_remote_stage(engine)
             worker._read_blocks(
@@ -935,7 +1069,7 @@ class HiSparsePD:
                 engine,
                 request_id,
                 remote_req.request_id,
-                1,
+                readers,
                 meta.awaiting_kvs,
                 stage,
             )
@@ -948,6 +1082,13 @@ class HiSparsePD:
             remote_ids: list[int] = []
             local_offset = remote_offset = 0
             for i, name in enumerate(local.region_names):
+                state = isinstance(
+                    worker._layer_specs[name.split("#", 1)[0]], MambaSpec
+                )
+                if not state and rank != replica_rank:
+                    local_offset += local.region_num_blocks[i]
+                    remote_offset += remote.region_num_blocks[i]
+                    continue
                 local_group, remote_group = (
                     local.region_group_ids[i],
                     remote.region_group_ids[i],
@@ -966,7 +1107,7 @@ class HiSparsePD:
                     for block in remote_req.block_ids[remote_group]
                     for page in range(rr)
                 ]
-                if isinstance(worker._layer_specs[name.split("#", 1)[0]], MambaSpec):
+                if state:
                     if len(dst) != 1 or len(src) != 1:
                         raise ValueError("hisparse_pd requires one running GDP state")
                 else:
@@ -992,7 +1133,7 @@ class HiSparsePD:
             dram_handle, is_dram, positions = self.remote_descriptors[engine][rank]
             worker._read_blocks_mixed(
                 request_id=request_id,
-                local_descs=worker._local_desc_lists[("hisparse_pd",)],
+                local_descs=worker._local_desc_lists[("hisparse_pd", engine, rank)],
                 remote_xfer_side_handle=worker._single_remote_stage(
                     engine
                 ).xfer_side_handles[rank],

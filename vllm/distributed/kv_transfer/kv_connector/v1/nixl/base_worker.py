@@ -3350,10 +3350,12 @@ class NixlBaseConnectorWorker:
             self.shutdown()
 
     def _release_local_xfer_handles(self) -> None:
+        released = set()
         try:
             for descs in self._local_desc_lists.values():
                 for handle in (descs.handle, descs.dram_handle):
-                    if handle is not None:
+                    if handle is not None and id(handle) not in released:
+                        released.add(id(handle))
                         if (
                             hisparse_pd := getattr(self, "hisparse_pd", None)
                         ) is not None:

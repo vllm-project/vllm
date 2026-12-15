@@ -14,7 +14,9 @@ import torch
 
 from vllm.config import HiSparseConfig, KVTransferConfig, ParallelConfig
 from vllm.config.kv_transfer import hisparse_pd_enabled
+from vllm.distributed.kv_transfer.kv_connector.utils import serialize_layer_meta_tensors
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.hisparse_pd import (
+    _state_views,
     describe_regions,
     validate_config,
 )
@@ -247,6 +249,7 @@ def bridge_worker(
     nixl_cls=_RecordingNixl,
     engine_id="decoder",
     layout="BLHNC",
+    tp_rank=0,
 ):
     from unittest.mock import MagicMock, patch
 
@@ -277,8 +280,12 @@ def bridge_worker(
     monkeypatch.setenv("VLLM_SSM_CONV_STATE_LAYOUT", "DS")
     with (
         patch.object(bw, "NixlWrapper", nixl_cls),
-        patch.object(bw, "get_tensor_model_parallel_rank", return_value=0),
-        patch.object(bw, "get_tensor_model_parallel_world_size", return_value=2),
+        patch.object(bw, "get_tensor_model_parallel_rank", return_value=tp_rank),
+        patch.object(
+            bw,
+            "get_tensor_model_parallel_world_size",
+            return_value=config.parallel_config.tensor_parallel_size,
+        ),
         patch.object(bw, "get_current_attn_backends", return_value=[backend]),
         patch.object(bw, "current_platform", platform),
         set_current_vllm_config(config),
@@ -307,7 +314,7 @@ class HostLayer:
     hisparse_cache: HiSparseCacheHandle
 
 
-def handshake_producer(worker, metadata, monkeypatch):
+def handshake_producer(worker, metadata, monkeypatch, tp_size=None):
     import contextlib
     import time
     from threading import Event
@@ -319,16 +326,21 @@ def handshake_producer(worker, metadata, monkeypatch):
     )
 
     socket = MagicMock()
-    payload = NixlHandshakePayload(worker.compat_hash, msgspec.msgpack.encode(metadata))
-    socket.recv_multipart.return_value = [
-        msgspec.msgpack.encode(payload),
-        msgspec.msgpack.encode(time.perf_counter()),
+    ranks = metadata if isinstance(metadata, list) else [metadata]
+    socket.recv_multipart.side_effect = [
+        [
+            msgspec.msgpack.encode(
+                NixlHandshakePayload(worker.compat_hash, msgspec.msgpack.encode(peer))
+            ),
+            msgspec.msgpack.encode(time.perf_counter()),
+        ]
+        for peer in ranks
     ]
     monkeypatch.setattr(bw, "zmq_ctx", lambda *_: contextlib.nullcontext(socket))
     monkeypatch.setattr(bw.current_platform, "set_device", lambda *_: None)
     done = Event()
     future = worker._ensure_handshake(
-        metadata.engine_id, "localhost", 1234, worker.world_size
+        ranks[0].engine_id, "localhost", 1234, tp_size or worker.world_size
     )
     assert future is not None
     future.add_done_callback(lambda _: done.set())
@@ -558,7 +570,7 @@ def test_hisparse_pd_opt_in_and_composition(name, bridge_config):
     child["kv_connector_extra_config"]["hisparse_pd"] = "true"
     with pytest.raises(ValueError, match="boolean"):
         hisparse_pd_enabled(config)
-    bridge_config.parallel_config.tensor_parallel_size = 1
+    bridge_config.parallel_config.tensor_parallel_size = 3
     with pytest.raises(ValueError, match="hisparse_pd"):
         validate_config(bridge_config)
 
@@ -832,3 +844,225 @@ def test_hisparse_geometry_rejects_invalid_backing_view(monkeypatch):
     caches["core"] = caches["core"][:, :, :, ::2]
     with pytest.raises(ValueError, match="contiguous"):
         describe_regions(config, caches, 512)
+
+
+def mixed_endpoint(tp, host):
+    config, caches = geometry_caches(
+        torch.uint8,
+        host,
+        128,
+        256,
+        state=gdp_spec(128, tp_size=tp, num_heads=8),
+    )
+    regions = describe_regions(config, caches, 512)
+    metadata = dict(
+        engine_id="producer",
+        agent_metadata=b"rank0",
+        device_id=0,
+        num_blocks=config.num_blocks,
+        block_size=64,
+        kv_cache_layout="BLHNC",
+        physical_blocks_per_group=[1, 4, 1],
+        attn_backend_name="NEMOTRON_SHORTCUT_SDSA",
+        kv_caches_base_addr=[r.base for r in regions],
+        block_lens=[r.length for r in regions],
+        block_strides=[r.block_stride for r in regions],
+        region_names=[r.name for r in regions],
+        region_num_blocks=[r.count for r in regions],
+        region_group_ids=[r.group for r in regions],
+        region_members=[[r.layer] for r in regions],
+        region_mem_types=[r.memory for r in regions],
+        region_block_sizes=[r.block_size for r in regions],
+        region_pages_per_block=[r.pages_per_block for r in regions],
+        region_page_strides=[r.page_stride for r in regions],
+        region_token_sizes=[r.token_size for r in regions],
+        region_kernel_elements=[
+            r.kernel_elements or r.pages_per_block for r in regions
+        ],
+        region_kernel_strides=[r.kernel_stride or r.block_stride for r in regions],
+        hisparse_pd=True,
+        hisparse_host=host,
+        layer_meta_tensors={
+            "gdp": serialize_layer_meta_tensors(
+                _state_views(
+                    config.kv_cache_groups[2].kv_cache_specs["gdp"], caches["gdp"]
+                )
+            )
+        },
+    )
+    return (
+        config,
+        caches,
+        msgspec.msgpack.decode(
+            msgspec.msgpack.encode(metadata), type=NixlAgentMetadata
+        ),
+    )
+
+
+def head_coded_state(tp, rank):
+    heads = 8 // tp
+    parts = []
+    for part, steps, width in [
+        (0, 3, 8 * 3 * 2),
+        (1, 3, 16 * 3 * 2),
+        (2, 1, 16 * 3 * 2),
+        (3, 1, 8 * 16 * 4),
+    ]:
+        for step in range(steps):
+            for head in range(rank * heads, (rank + 1) * heads):
+                parts.append(
+                    (torch.arange(width) + part * 53 + step * 17 + head * 7).to(
+                        torch.uint8
+                    )
+                )
+    return torch.cat(parts)
+
+
+class MixedTransport(_RecordingNixl):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.states = {}
+        self.notifications = []
+
+    def add_remote_agent(self, metadata):
+        return metadata.decode()
+
+    def make_prepped_xfer(self, *args, **kwargs):
+        handle = super().make_prepped_xfer(*args, **kwargs)
+        self.states[handle] = "PROC"
+        return handle
+
+    def check_xfer_state(self, handle):
+        return self.states[handle]
+
+    def send_notif(self, agent, notif_msg=None):
+        self.notifications.append((agent, notif_msg))
+
+
+def mixed_worker(bridge_config, monkeypatch, producer, decoder, tp_rank=0):
+    bridge_config.parallel_config.tensor_parallel_size = decoder
+    bridge_config.cache_config.cache_dtype = "fp8"
+    config, caches, _ = mixed_endpoint(decoder, False)
+    worker = bridge_worker(
+        bridge_config,
+        config,
+        caches,
+        monkeypatch,
+        nixl_cls=MixedTransport,
+        tp_rank=tp_rank,
+    )
+    sources = [mixed_endpoint(producer, True) for _ in range(producer)]
+    for rank, (_, _, metadata) in enumerate(sources):
+        metadata.agent_metadata = f"rank{rank}".encode()
+    ranks = worker.transfer_topo.handshake_target_ranks(producer)
+    handshake_producer(
+        worker, [sources[rank][2] for rank in ranks], monkeypatch, producer
+    )
+    return worker, caches, sources
+
+
+def mixed_request(producer, empty=False):
+    metadata = incoming(124, local=([], [], []) if empty else ([1], [1], [1]))
+    metadata.reqs_to_recv["request"].tp_size = producer
+    return metadata
+
+
+@pytest.mark.parametrize(
+    "producer,decoder,tp_rank",
+    [(2, 4, rank) for rank in range(4)] + [(4, 2, rank) for rank in range(2)],
+)
+def test_mixed_tp_descriptors_copy_global_heads_and_pages_once(
+    bridge_config, monkeypatch, producer, decoder, tp_rank
+):
+    worker, caches, sources = mixed_worker(
+        bridge_config, monkeypatch, producer, decoder, tp_rank=tp_rank
+    )
+    try:
+        for rank, (_, views, _) in enumerate(sources):
+            views["core"].fill_(31 + rank)
+            views["core"][1].fill_(11 + rank)
+            views["index"].fill_(61 + rank)
+            views["gdp"][2].copy_(head_coded_state(producer, rank))
+        caches["core"][2].fill_(77)
+        metadata = incoming(252, remote=([1, 2], [2], [2]), computed=(1, 0, 0))
+        metadata.reqs_to_recv["request"].tp_size = producer
+        worker.start_load_kv(metadata)
+        transport = worker.nixl_wrapper
+        agents = {transport.dlist_sides[rh][0] for _, _, _, rh, _ in transport.xfers}
+        ranks = worker.transfer_topo.handshake_target_ranks(producer)
+        assert agents == {f"rank{r}" for r in ranks}
+        for _, lh, lids, rh, rids in transport.xfers:
+            for dst, src in zip(
+                transport.dlists[lh][lids], transport.dlists[rh][rids], strict=True
+            ):
+                assert dst[1] == src[1]
+                ctypes.memmove(int(dst[0]), int(src[0]), int(dst[1]))
+        assert (caches["core"][1] == 31 + ranks[0]).all()
+        assert (caches["core"][0] == 0).all()
+        assert (caches["core"][2] == 77).all()
+        end = 8
+        assert (caches["index"][4:end] == 61 + ranks[0]).all()
+        assert (caches["index"][:4] == 0).all()
+        assert (caches["index"][end:] == 0).all()
+        assert torch.equal(
+            caches["gdp"][1].view(torch.uint8).reshape(-1),
+            head_coded_state(decoder, tp_rank),
+        )
+        assert (caches["gdp"][[0, 2]] == 0).all()
+        core_bytes = sum(
+            int(d[1])
+            for _, lh, lids, _, _ in transport.xfers
+            for d in transport.dlists[lh][lids]
+            if caches["core"][1].data_ptr() <= d[0] < caches["core"][2].data_ptr()
+        )
+        assert core_bytes == 2 * 64 * 512
+        index_bytes = sum(
+            int(d[1])
+            for _, lh, lids, _, _ in transport.xfers
+            for d in transport.dlists[lh][lids]
+            if caches["index"].data_ptr()
+            <= d[0]
+            < caches["index"].data_ptr() + caches["index"].nbytes
+        )
+        assert index_bytes == 4 * 64 * 72
+    finally:
+        worker.shutdown()
+
+
+@pytest.mark.parametrize("producer,decoder,tp_rank", [(2, 4, 1), (4, 2, 1)])
+def test_mixed_tp_all_sources_complete_before_notification(
+    bridge_config, monkeypatch, producer, decoder, tp_rank
+):
+    worker, _, _ = mixed_worker(
+        bridge_config, monkeypatch, producer, decoder, tp_rank=tp_rank
+    )
+    try:
+        transport = worker.nixl_wrapper
+        ranks = worker.transfer_topo.handshake_target_ranks(producer)
+        worker.start_load_kv(mixed_request(producer))
+        if producer > decoder:
+            for handle, (_, _, _, remote, _) in zip(
+                transport.states, transport.xfers, strict=True
+            ):
+                if transport.dlist_sides[remote][0] == f"rank{ranks[0]}":
+                    transport.states[handle] = "DONE"
+        else:
+            transport.states[next(iter(transport.states))] = "DONE"
+        assert not worker.get_transfer_results().finished_recving
+        assert not transport.notifications
+        transport.states = dict.fromkeys(transport.states, "DONE")
+        assert worker.get_transfer_results().finished_recving == {"request"}
+        expected = [
+            (f"rank{r}", f"export:{max(decoder // producer, 1)}".encode())
+            for r in ranks
+        ]
+        assert transport.notifications == expected
+        transport.notifications.clear()
+        worker.start_load_kv(mixed_request(producer, empty=True))
+        assert worker.get_transfer_results().finished_recving == {"request"}
+        assert transport.notifications == expected
+    finally:
+        worker.shutdown()
+        assert sorted(worker.nixl_wrapper.released_dlists) == sorted(
+            worker.nixl_wrapper.dlists
+        )
