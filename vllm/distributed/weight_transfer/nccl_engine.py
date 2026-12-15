@@ -12,14 +12,10 @@ import torch
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
-    from vllm.distributed.device_communicators.pynccl import PyNcclCommunicator
-    from vllm.distributed.weight_transfer.torch_dist_transport import (
-        TorchDistTransport,
+    from vllm.distributed.weight_transfer.nccl_common import (
+        WeightTransferCommunicator,
     )
     from vllm.model_executor.model_loader.reload import LoadPlan
-
-    # PyNccl for the `nccl` backend, `torch.distributed` for `torch_dist`.
-    WeightTransferCommunicator = PyNcclCommunicator | TorchDistTransport
 
 from vllm.config.weight_transfer import WeightTransferConfig
 from vllm.distributed.weight_transfer.base import (
