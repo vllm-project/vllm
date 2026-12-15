@@ -45,7 +45,8 @@ class PrefillQueryRouting(CompositeAttentionRouting):
 
     @staticmethod
     def variant_uses_mm_prefix(variant: int) -> bool:
-        return False
+        # Routing is by query length, so either child can see image masks.
+        return True
 
 
 class _FA2Backend(FlashAttentionBackend):

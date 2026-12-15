@@ -72,5 +72,7 @@ def test_fails_closed(kwargs, supported):
     assert ok == supported
 
 
-def test_sliding_window_unsupported():
+def test_unsupported_features():
     assert not TritonFA2Backend.supports_sliding_window()
+    # Either child can receive image-mask batches, and FA2 cannot build them.
+    assert not TritonFA2Backend.supports_mm_prefix()
