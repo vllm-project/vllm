@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 mod cli;
+mod dry_run;
 
 use std::env;
 use std::ffi::OsStr;
@@ -20,7 +21,7 @@ use vllm_remote_llm::GrpcLlm;
 use vllm_server::{LlmSource, Server};
 use vllm_tracing::LogLevel;
 
-use crate::cli::{BenchCommand, Cli, Command, frontend_ipc_handshake_address};
+use crate::cli::{ArgsJsonError, BenchCommand, Cli, Command, frontend_ipc_handshake_address};
 
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
@@ -63,24 +64,17 @@ enum ShutdownReason {
 
 /// Cancellation token tripped by Ctrl-C or SIGTERM.
 fn shutdown_signal() -> CancellationToken {
+    use tokio::signal::unix::{SignalKind, signal};
+
     let token = CancellationToken::new();
     let shutdown = token.clone();
+    let mut sigint = signal(SignalKind::interrupt()).expect("failed to install SIGINT handler");
+    let mut sigterm = signal(SignalKind::terminate()).expect("failed to install SIGTERM handler");
 
     tokio::spawn(async move {
-        let ctrl_c = async {
-            tokio::signal::ctrl_c().await.expect("failed to install Ctrl-C signal handler");
-        };
-
-        let sigterm = async {
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-                .expect("failed to install SIGTERM signal handler")
-                .recv()
-                .await;
-        };
-
         tokio::select! {
-            _ = ctrl_c => info!("received shutdown signal (Ctrl-C), shutting down..."),
-            _ = sigterm => info!("received shutdown signal (SIGTERM), shutting down..."),
+            _ = sigint.recv() => info!("received shutdown signal (Ctrl-C), shutting down..."),
+            _ = sigterm.recv() => info!("received shutdown signal (SIGTERM), shutting down..."),
         }
 
         shutdown.cancel();
@@ -172,8 +166,22 @@ fn model_registry() -> ModelRegistry {
 
 async fn async_main(cli: Cli) -> Result<()> {
     match cli.command {
+        Command::Frontend(args) if args.dry_run => {
+            let outcome = match args.into_config() {
+                Ok(config) => config
+                    .into_server(model_registry())
+                    .dry_run()
+                    .await
+                    .map_err(|error| error.as_report().to_string()),
+                Err(ArgsJsonError::Rejected(reason)) => Err(reason),
+                // The launcher and this frontend disagree on the contract, so
+                // the check itself broke.
+                Err(error @ ArgsJsonError::Malformed(_)) => return Err(error.into()),
+            };
+            dry_run::report(outcome)
+        }
         Command::Frontend(args) => {
-            args.into_config().into_server(model_registry()).serve(shutdown_signal()).await
+            args.into_config()?.into_server(model_registry()).serve(shutdown_signal()).await
         }
         Command::Bench(BenchCommand::Serve(bench_args)) => {
             vllm_bench::prepare_process();
@@ -240,11 +248,10 @@ async fn async_main(cli: Cli) -> Result<()> {
             let handshake_address =
                 client_handshake_address.unwrap_or_else(|| engine_config.handshake_address());
 
+            let shutdown = shutdown_signal();
             let engine = ManagedEngineHandle::spawn(engine_config)
                 .await
                 .context("failed to start managed Python headless engine")?;
-
-            let shutdown = shutdown_signal();
 
             let mut serve_task = if args.headless {
                 info!("running managed Python headless engine without Rust frontend");
@@ -280,6 +287,7 @@ async fn async_main(cli: Cli) -> Result<()> {
 
                 // Engine process exited unexpectedly.
                 status = engine.wait_for_exit() => {
+                    let status = status?;
                     warn!(%status, "managed Python headless engine exited, shutting down...");
                     ShutdownReason::EngineExited(status)
                 }
@@ -325,6 +333,48 @@ async fn async_main(cli: Cli) -> Result<()> {
         }
         Command::Render(args) => {
             vllm_server::serve_render(args.into_config(), model_registry(), shutdown_signal()).await
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    const SIGNAL_CHILD_ENV: &str = "VLLM_TEST_SHUTDOWN_SIGNAL_CHILD";
+
+    #[test]
+    fn shutdown_signal_installs_handlers_before_returning() {
+        if let Some(signum) = env::var_os(SIGNAL_CHILD_ENV) {
+            let signum = signum.to_str().unwrap().parse::<i32>().unwrap();
+            let runtime =
+                tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            let token = runtime.block_on(async { shutdown_signal() });
+            assert_eq!(unsafe { libc::kill(libc::getpid(), signum) }, 0);
+            runtime.block_on(async {
+                tokio::time::timeout(Duration::from_secs(5), token.cancelled())
+                    .await
+                    .expect("shutdown signal did not cancel the token");
+            });
+            return;
+        }
+
+        for signum in [libc::SIGINT, libc::SIGTERM] {
+            let status = std::process::Command::new(env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "tests::shutdown_signal_installs_handlers_before_returning",
+                    "--nocapture",
+                ])
+                .env(SIGNAL_CHILD_ENV, signum.to_string())
+                .status()
+                .unwrap();
+            assert!(
+                status.success(),
+                "signal {signum} was not handled: {status}"
+            );
         }
     }
 }
