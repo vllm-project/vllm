@@ -4,14 +4,18 @@
 cache group a handoff carries, and when a handoff connector loads and offers
 a request's KV."""
 
+from collections.abc import Sequence
+
 import pytest
 
 from vllm.distributed.kv_transfer.kv_connector.handoff.interface import (
     GPUBlocks,
     GroupBlocks,
     IncomingTransfer,
+    KVEvent,
     KVHandoffConnector,
     OutgoingTransfer,
+    RequestFinished,
     RequestInfo,
 )
 from vllm.distributed.kv_transfer.kv_connector.handoff.planner import HandoffPlanner
@@ -33,18 +37,25 @@ class _Connector(KVHandoffConnector):
         self.offer = offer
         self.loads: list[tuple[str, int, GPUBlocks]] = []
         self.outgoing_calls: list[tuple[str, int, GPUBlocks]] = []
+        # Loads, offers and events, in order.
+        self.calls: list[tuple[str, str] | KVEvent] = []
 
     def incoming(self, request: RequestInfo) -> IncomingTransfer | None:
         return self.offer
 
     def load(self, request: RequestInfo, num_tokens: int, blocks: GPUBlocks) -> None:
         self.loads.append((request.request_id, num_tokens, blocks))
+        self.calls.append(("load", request.request_id))
 
     def outgoing(
         self, request: RequestInfo, num_tokens: int, blocks: GPUBlocks
     ) -> OutgoingTransfer | None:
         self.outgoing_calls.append((request.request_id, num_tokens, blocks))
+        self.calls.append(("outgoing", request.request_id))
         return OutgoingTransfer({"remote_num_tokens": num_tokens})
+
+    def on_events(self, events: Sequence[KVEvent]) -> None:
+        self.calls.extend(events)
 
 
 def _planner(
@@ -186,6 +197,34 @@ def test_a_request_finished_before_its_load_releases_the_peer():
     assert planner.request_finished(request, ([],)) == (False, None)
     assert connector.loads == [(request.request_id, 0, ())]
     assert connector.outgoing_calls == []
+
+
+@pytest.mark.parametrize(
+    "role,status,last_call",
+    [
+        ("decode", RequestStatus.FINISHED_ABORTED, "load"),
+        ("prefill", RequestStatus.FINISHED_STOPPED, "outgoing"),
+        ("prefill", RequestStatus.FINISHED_ABORTED, None),
+    ],
+)
+def test_a_finished_request_ends_with_request_finished(role, status, last_call):
+    """The connector learns that each request it saw finished, after the
+    request's last load or offer, so it can drop what it tracks for it."""
+    decode = role == "decode"
+    connector = _Connector(IncomingTransfer() if decode else None)
+    planner = _planner(connector)
+    request = create_request(
+        num_tokens=32, do_remote_prefill=decode, do_remote_decode=not decode
+    )
+    planner.on_new_request(request)
+    request.status = status
+
+    planner.request_finished(request, ([1, 2],))
+
+    finished = RequestFinished(request.request_id)
+    assert connector.calls == (
+        [(last_call, request.request_id), finished] if last_call else [finished]
+    )
 
 
 @pytest.mark.parametrize(

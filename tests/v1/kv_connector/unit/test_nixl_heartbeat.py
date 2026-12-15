@@ -162,9 +162,10 @@ def test_update_connector_output_stops_heartbeat():
 def test_request_finished_stops_heartbeat():
     s = _sched()
     r = _req(1)
-    HandoffCore(s).on_new_request(r)
+    core = HandoffCore(s)
+    core.on_new_request(r)
 
-    s.request_finished(r, block_ids=())
+    core.request_finished(r, ())
 
     assert len(s._heartbeat_by_engine) == 0
     assert len(s._heartbeat_req_engine) == 0

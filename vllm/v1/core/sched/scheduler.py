@@ -3996,8 +3996,7 @@ class Scheduler(SchedulerInterface):
                 finished_partial_tails,
             )
 
-        # Before the connector, which learns from `outgoing` whether a peer
-        # reads the request's blocks.
+        # Before the connector, which reports the sends that `outgoing` starts.
         handoff_delay, handoff_params = (
             self.handoff.request_finished(request, block_ids)
             if self.handoff is not None

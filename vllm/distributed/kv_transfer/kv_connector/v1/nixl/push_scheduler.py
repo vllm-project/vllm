@@ -25,11 +25,13 @@ been registered but not fulfilled within a configurable timeout.
 from __future__ import annotations
 
 import time
+from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
 
 from vllm.distributed.kv_transfer.kv_connector.handoff.interface import (
     GPUBlocks,
     IncomingTransfer,
+    KVEvent,
     OutgoingTransfer,
     RequestInfo,
 )
@@ -53,7 +55,6 @@ if TYPE_CHECKING:
     from vllm.v1.core.sched.output import SchedulerOutput
     from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.outputs import KVConnectorOutput
-    from vllm.v1.request import Request
 
 logger = init_logger(__name__)
 
@@ -163,15 +164,12 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
             time.perf_counter() + self._push_registration_timeout
         )
 
-    def request_finished(
-        self,
-        request: Request,
-        block_ids: BlockIds,
-    ) -> tuple[bool, dict[str, Any] | None]:
-        # Drop any pending registration deadline; the request either
-        # completed or was cancelled.
-        self._push_registration_deadlines.pop(request.request_id, None)
-        return super().request_finished(request, block_ids)
+    def on_events(self, events: Sequence[KVEvent]) -> None:
+        for event in events:
+            # Drop any pending registration deadline; the request either
+            # completed or was cancelled.
+            self._push_registration_deadlines.pop(event.request_id, None)
+        super().on_events(events)
 
     def outgoing(
         self, request: RequestInfo, num_tokens: int, blocks: GPUBlocks

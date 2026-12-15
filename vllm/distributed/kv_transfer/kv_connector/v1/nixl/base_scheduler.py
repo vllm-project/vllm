@@ -5,6 +5,7 @@
 import ipaddress
 import threading
 import time
+from collections.abc import Sequence
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
@@ -15,6 +16,7 @@ import zmq
 from vllm import envs
 from vllm.distributed.kv_transfer.kv_connector.handoff.interface import (
     GPUBlocks,
+    KVEvent,
     KVHandoffConnector,
     RequestInfo,
 )
@@ -474,20 +476,23 @@ class NixlBaseConnectorScheduler(KVHandoffConnector):
                 # prefilled blocks need to be saved to host memory before transfer.
                 self._reqs_need_save[request.request_id] = request
 
+    def on_events(self, events: Sequence[KVEvent]) -> None:
+        for event in events:
+            req_id = event.request_id
+            # Stop heartbeating for aborted requests that never reached
+            # finished_recving: normal path cleans up in update_connector_output.
+            self._stop_heartbeat(req_id)
+            if req_id not in self._reqs_need_send:
+                # No peer reads its blocks, e.g. an aborted prefill: workers
+                # stop tracking it.
+                self._reqs_not_processed.add(req_id)
+                self._reqs_need_save.pop(req_id, None)
+
     def request_finished(
         self,
         request: "Request",
         block_ids: BlockIds,
     ) -> tuple[bool, dict[str, Any] | None]:
         """Whether the workers report the request's blocks sent: if
-        `outgoing`, which core calls first, offered them to a peer. Otherwise
-        the workers stop tracking the request."""
-        # Stop heartbeating for aborted requests that never reached finished_recving:
-        # normal path cleans up in update_connector_output.
-        self._stop_heartbeat(request.request_id)
-        sending = request.request_id in self._reqs_need_send
-        if request.kv_transfer_params and not sending:
-            # No peer reads its blocks, e.g. an aborted prefill.
-            self._reqs_not_processed.add(request.request_id)
-            self._reqs_need_save.pop(request.request_id, None)
-        return sending, None
+        `outgoing`, which core calls first, offered them to a peer."""
+        return request.request_id in self._reqs_need_send, None

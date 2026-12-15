@@ -4,12 +4,14 @@
 
 A handoff connector moves a request's prompt KV between this engine and a
 peer engine: in, for a request a peer prefilled (`incoming`, then `load`), and
-out, for a request this engine prefilled for a peer (`outgoing`). Which prompt
-tokens are handed off and which blocks of each KV cache group carry them are
-decided by core (`HandoffPlanner`), never by the connector.
+out, for a request this engine prefilled for a peer (`outgoing`). Core reports
+when those requests finish (`on_events`). Which prompt tokens are handed off
+and which blocks of each KV cache group carry them are decided by core
+(`HandoffPlanner`), never by the connector.
 """
 
 from abc import ABC, abstractmethod
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -53,6 +55,18 @@ class OutgoingTransfer:
     """Returned to the client, which passes them to the peer."""
 
 
+@dataclass(frozen=True, slots=True)
+class RequestFinished:
+    """No new transfer starts for the request; one already started may still
+    complete."""
+
+    request_id: str
+
+
+KVEvent = RequestFinished
+"""What core reports through `on_events`."""
+
+
 class KVHandoffConnector(ABC):
     """Scheduler side of a P/D handoff connector.
 
@@ -83,3 +97,9 @@ class KVHandoffConnector(ABC):
         Called when the request finishes with its KV complete. Core keeps
         `blocks`, if any, until the connector reports them sent.
         """
+
+    @abstractmethod
+    def on_events(self, events: Sequence[KVEvent]) -> None:
+        """What happened since the last call. Every request passed to
+        `incoming` ends with a `RequestFinished`, after any `load` or
+        `outgoing` for it."""

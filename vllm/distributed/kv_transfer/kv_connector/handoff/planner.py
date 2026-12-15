@@ -11,6 +11,7 @@ from vllm.distributed.kv_transfer.kv_connector.handoff.interface import (
     GroupBlocks,
     IncomingTransfer,
     KVHandoffConnector,
+    RequestFinished,
     RequestInfo,
 )
 from vllm.distributed.kv_transfer.kv_connector.utils import (
@@ -185,7 +186,17 @@ class HandoffPlanner:
         if not params:
             return False, None
         self._loading.discard(request.request_id)
-        info = RequestInfo(request.request_id, params)
+        result = self._offer(
+            request, RequestInfo(request.request_id, params), block_ids
+        )
+        self._connector.on_events((RequestFinished(request.request_id),))
+        return result
+
+    def _offer(
+        self, request: "Request", info: RequestInfo, block_ids: BlockIds
+    ) -> tuple[bool, dict | None]:
+        """Release a finished request's pending offer, or offer its KV to a
+        peer if it is complete."""
         if self._incoming.pop(request.request_id, None) is not None:
             # Finished before its load was planned, e.g. aborted while waiting.
             self._connector.load(info, 0, ())
