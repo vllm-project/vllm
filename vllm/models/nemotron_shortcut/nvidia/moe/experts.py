@@ -701,9 +701,7 @@ class NemotronShortcutRoutedExperts(RoutedExperts):
                 "every EP rank sees every token"
             )
         if nvfp4:
-            return NemotronShortcutModelOptNvFp4MoEMethod(
-                cast(ModelOptNvFp4Config, quant_config), moe_config
-            )
+            return NemotronShortcutModelOptNvFp4MoEMethod(quant_config, moe_config)
         if mxfp8:
             return NemotronShortcutModelOptMxfp8MoEMethod(moe_config)
         return NemotronShortcutMoEMethod(moe_config)
