@@ -39,6 +39,7 @@ from .internvl import (
     BaseInternVLDummyInputsBuilder,
     BaseInternVLMultiModalProcessor,
     BaseInternVLProcessingInfo,
+    build_internvl_input_norm,
 )
 from .utils import (
     AutoWeightsLoader,
@@ -128,6 +129,8 @@ class SkyworkR1VProcessingInfo(BaseInternVLProcessingInfo):
     dummy_inputs=BaseInternVLDummyInputsBuilder,
 )
 class SkyworkR1VChatModel(nn.Module, SupportsMultiModal, SupportsPP):
+    supports_mm_device_do_normalize = True
+
     hf_to_vllm_mapper = WeightsMapper(
         orig_to_new_prefix=dict.fromkeys(
             [
@@ -175,6 +178,9 @@ class SkyworkR1VChatModel(nn.Module, SupportsMultiModal, SupportsPP):
         self.ps_version = config.ps_version
 
         with self._mark_tower_model(vllm_config, "image"):
+            self.input_norm = build_internvl_input_norm(
+                multimodal_config.mm_device_do_normalize
+            )
             self.vision_model = self._init_vision_model(
                 config,
                 quant_config=quant_config,
@@ -281,6 +287,8 @@ class SkyworkR1VChatModel(nn.Module, SupportsMultiModal, SupportsPP):
         return x
 
     def extract_feature(self, pixel_values: torch.Tensor) -> torch.Tensor:
+        dtype = self.vision_model.embeddings.patch_embedding.weight.dtype
+        pixel_values = self.input_norm(pixel_values, dtype)
         vit_embeds = self.vision_model(pixel_values=pixel_values)
         vit_embeds = vit_embeds[:, 1:, :]
 
