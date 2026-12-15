@@ -20,6 +20,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use dynamo_multimodal::MmError;
+use dynamo_multimodal::engine_fields::FieldNames;
 use dynamo_multimodal::image::decode::{DecodeLimits, decode_rgb_on_white};
 use dynamo_multimodal::processor::{
     DecodedMedia, Geometry, MmFamilyProcessor, Modality, ProcessedItem, Tensor, TensorData,
@@ -474,7 +475,8 @@ impl MultimodalModelInfo {
             ] {
                 modality.spec_patch = patch.as_object().cloned().unwrap_or_default();
             }
-            match resolve_dmm_family(dir, &tokenizer, sampling_rate, &settings) {
+            let names = kwargs::dmm_field_names(&model_type);
+            match resolve_dmm_family(dir, &tokenizer, sampling_rate, &settings, names) {
                 Ok(found) => family = found,
                 Err(error) => refusal = Some(error),
             }
@@ -746,13 +748,14 @@ fn dmm_media_settings(
 }
 
 /// The dynamo-multimodal family of a checkpoint directory under `settings`,
-/// `None` when this frontend does not serve the family it resolves, or
-/// dynamo-multimodal's refusal.
+/// with its engine fields under `names`; `None` when this frontend does not
+/// serve the family it resolves, or dynamo-multimodal's refusal.
 fn resolve_dmm_family(
     dir: &Path,
     tokenizer: &DynTokenizer,
     sampling_rate: Option<u32>,
     settings: &MediaSettings,
+    names: FieldNames,
 ) -> dynamo_multimodal::Result<Option<Family>> {
     let specs = settings.specs(dir);
     let defaults = MediaSettings::default().specs(dir);
@@ -778,16 +781,22 @@ fn resolve_dmm_family(
     let Some(row) = kwargs::dmm_family(&spec, sampling_rate) else {
         return Ok(None);
     };
+    let placeholders = std::array::from_fn(|at| {
+        let modality = dmm_modality(MODALITIES[at]);
+        let [before, after] = spec.entry(modality).map_or([None; 2], |entry| entry.around);
+        (before.into_iter().chain([row.placeholders[at]?]).chain(after))
+            .map(|id| tokenizer.id_to_token(id as u32))
+            .collect()
+    });
     let processor: Arc<dyn MmFamilyProcessor> =
         Arc::from(dynamo_multimodal::registry::build_processor(spec)?);
     if !processor.capabilities().tensors() {
         return Ok(None);
     }
     Ok(Some(Family {
-        kwargs: kwargs::engine_fields(Arc::clone(&processor)),
+        kwargs: kwargs::engine_fields(Arc::clone(&processor), names),
         processor,
-        placeholders: (row.placeholders)
-            .map(|id| id.and_then(|id| tokenizer.id_to_token(id as u32))),
+        placeholders,
         image_tag: row.placeholders[0].filter(|_| row.tags_images),
         audio_rate: row.audio_rate,
         keeps_alpha: row.keeps_alpha,

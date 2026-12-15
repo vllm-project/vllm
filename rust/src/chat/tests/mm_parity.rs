@@ -331,7 +331,7 @@ mm_parity_tests! {
     gemma4 => "google/gemma-4-E4B-it" [Images, Alpha, Exif, Audio],
     glm53_flash => "zai-org/GLM-5.3-Flash" [Images, Alpha, Exif, Video],
     inkling => "thinkingmachines/Inkling-Small" [Images, Exif, Audio],
-    inkling2 => "thinkingmachines/Inkling-2-Mini" [Images, Exif],
+    inkling2 => "thinkingmachines/Inkling-2-Mini" [Images, Alpha, Exif],
     kimi_k25 => "moonshotai/Kimi-K2.5" [Images, Alpha, Exif],
     kimi_k3 => "moonshotai/Kimi-K3" [Images, Alpha, Exif],
     #[ignore = "gated on the Hub: needs HF_TOKEN"]

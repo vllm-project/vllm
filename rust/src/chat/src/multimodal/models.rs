@@ -21,7 +21,6 @@ use super::{MmModality, MultimodalRegistry};
 use crate::error::Result;
 
 mod hy_v4_vl;
-mod inkling2;
 
 /// The checkpoint files a local family resolves its processor from, with
 /// `--mm-processor-kwargs` merged into the processor configs.
@@ -61,26 +60,8 @@ pub(crate) struct LocalProcessor {
     pub video_frames: Option<FrameSampler>,
 }
 
-impl LocalProcessor {
-    /// A family that takes images only, each written as `placeholder`.
-    fn image(processor: impl MmFamilyProcessor + 'static, placeholder: &str) -> Self {
-        Self {
-            processor: Arc::new(processor),
-            placeholders: [Some(placeholder.to_owned()), None, None],
-            video_frames: None,
-        }
-    }
-}
-
 /// Register the local families and default item limits.
 pub(crate) fn register_builtin(registry: &mut MultimodalRegistry) {
-    registry.register_local(LocalFamily {
-        build: |ckpt| {
-            let processor = inkling2::Inkling2Processor::from_checkpoint(ckpt)?;
-            Ok(processor.map(|processor| LocalProcessor::image(processor, "<|content_image|>")))
-        },
-        kwargs: kwargs::inkling2,
-    });
     registry.register_local(LocalFamily {
         build: |ckpt| {
             let Some(processor) = hy_v4_vl::HyV4VLProcessor::from_checkpoint(ckpt)? else {

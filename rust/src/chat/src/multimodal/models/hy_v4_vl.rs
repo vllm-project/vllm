@@ -36,10 +36,6 @@ use super::Checkpoint;
 mod processor;
 mod sampling;
 
-// The tensor views the model test modules share.
-#[cfg(test)]
-pub(super) use self::processor::tests::f32s;
-
 // `HYV4VLConfig` defaults (transformers_utils/configs/hy_v4.py), used when
 // the model config does not carry the field.
 const IMAGE_START_TOKEN_ID: i32 = 120118;

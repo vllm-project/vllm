@@ -7,7 +7,7 @@
 
 use std::sync::Arc;
 
-use dynamo_multimodal::engine_fields::FieldLayout;
+use dynamo_multimodal::engine_fields::{FieldLayout, FieldNames, rename};
 use dynamo_multimodal::models::muse_spark::MuseSparkAudioSpec;
 use dynamo_multimodal::processor::{
     MmFamilyProcessor, Modality, ProcessedItem, Tensor, TensorData,
@@ -40,8 +40,9 @@ pub(crate) type ItemKwargs = Arc<dyn Fn(&mut Batch, usize) -> Result<MmKwargsIte
 
 /// How this frontend serves a family dmm resolves.
 pub(super) struct DmmRow {
-    /// The template placeholder token id of each modality it takes (image,
-    /// video, audio).
+    /// The placeholder token id of each modality it takes (image, video,
+    /// audio). The chat template writes it between the ids of the modality's
+    /// registry entry `around`.
     pub placeholders: [Option<i32>; 3],
     /// The layout reads image `k` as the id `-k`, where vLLM writes the image
     /// placeholder id.
@@ -88,6 +89,17 @@ pub(super) fn dmm_spec_patch(model_type: &str) -> Value {
     }
 }
 
+/// The engine fields vLLM reads for a checkpoint of `model_type`, when it
+/// reads fewer than dmm makes; an empty map keeps every field.
+pub(super) fn dmm_field_names(model_type: &str) -> FieldNames {
+    let kept: &[&str] = match model_type {
+        // vLLM's Inkling 2 reads no `vision_original_thw` (vllm/models/inkling2/processing.py).
+        "inkling2" | "inkling2_loop" => &["vision_grid_thw", "vision_pixels"],
+        _ => &[],
+    };
+    (kept.iter()).map(|name| (name.to_string(), vec![name.to_string()])).collect()
+}
+
 /// The row of a family dmm serves; `None` for a family this frontend does not
 /// serve. `sampling_rate` is the checkpoint's audio feature extractor rate.
 pub(super) fn dmm_family(spec: &ProcessorSpec, sampling_rate: Option<u32>) -> Option<DmmRow> {
@@ -127,7 +139,8 @@ pub(super) fn dmm_family(spec: &ProcessorSpec, sampling_rate: Option<u32>) -> Op
         | ProcessorSpec::Step3Vl(_)
         | ProcessorSpec::NemotronVl(_)
         | ProcessorSpec::MuseSpark(_)
-        | ProcessorSpec::Inkling(_) => [Some(ids.image), None, None],
+        | ProcessorSpec::Inkling(_)
+        | ProcessorSpec::Inkling2(_) => [Some(ids.image), None, None],
         ProcessorSpec::Llama4(spec) => [Some(spec.image_id), None, None],
         ProcessorSpec::MuseSparkOmni(spec) => {
             if let Some(video) = spec.video.clone() {
@@ -153,13 +166,16 @@ pub(super) fn dmm_family(spec: &ProcessorSpec, sampling_rate: Option<u32>) -> Op
         tags_images: matches!(spec, ProcessorSpec::Phi3V(_)),
         audio_rate: matches!(spec, ProcessorSpec::MuseSparkOmni(_))
             .then(|| sampling_rate.unwrap_or(MuseSparkAudioSpec::SAMPLE_RATE)),
-        keeps_alpha: matches!(spec, ProcessorSpec::KimiK3(_)),
+        keeps_alpha: matches!(spec, ProcessorSpec::KimiK3(_) | ProcessorSpec::Inkling2(_)),
         video_frames,
     })
 }
 
-/// The kwargs of dmm's engine fields of `batch.items[index]`.
-pub(super) fn engine_fields(processor: Arc<dyn MmFamilyProcessor>) -> ItemKwargs {
+/// The kwargs of dmm's engine fields of `batch.items[index]`, under `names`.
+pub(super) fn engine_fields(
+    processor: Arc<dyn MmFamilyProcessor>,
+    names: FieldNames,
+) -> ItemKwargs {
     Arc::new(move |batch, index| {
         let item = &mut batch.items[index];
         let feature = Tensor {
@@ -174,7 +190,7 @@ pub(super) fn engine_fields(processor: Arc<dyn MmFamilyProcessor>) -> ItemKwargs
             geometry: item.geometry.take(),
         };
         let mut kwargs = Kwargs::default();
-        for mut field in processor.engine_fields(item)? {
+        for mut field in rename(processor.engine_fields(item)?, &names)? {
             if field.layout == FieldLayout::List {
                 let batched = MmField::Batched(MmBatchedField {
                     keep_on_cpu: field.keep_on_cpu,
@@ -227,19 +243,6 @@ pub(super) fn hy_v4_vl(batch: &mut Batch, index: usize) -> Result<MmKwargsItem> 
             ),
     };
     Ok(kwargs.0)
-}
-
-/// Inkling-2 images: flat 40-pixel patches and their grid.
-pub(super) fn inkling2(batch: &mut Batch, index: usize) -> Result<MmKwargsItem> {
-    let item = &mut batch.items[index];
-    Ok(Kwargs::default()
-        .batched("vision_grid_thw", true, int(aux(item, "vision_grid_thw")?)?)
-        .flat(
-            "vision_pixels",
-            false,
-            float(&mut item.feature, batch.dtype)?,
-        )
-        .0)
 }
 
 #[derive(Default)]
@@ -451,7 +454,7 @@ mod tests {
                 "pixel_values_flat: flat keep_on_cpu=false float32 [4, 768]",
             ]
         "#]]
-        .assert_debug_eq(&layouts(engine_fields(processor), item));
+        .assert_debug_eq(&layouts(engine_fields(processor, FieldNames::new()), item));
     }
 
     #[test]
