@@ -102,6 +102,7 @@ def _make_bare_scheduler(
     scheduler._gpu_block_pool = BlockPool(
         num_gpu_blocks=64, enable_caching=True, hash_block_size=hash_block_size
     )
+    scheduler.bind_kv_cache_manager(_pool_kv_manager(scheduler._gpu_block_pool))
     scheduler._num_workers = 1
     scheduler._next_store_job_id = 0
     scheduler._pinned_saves = {}
