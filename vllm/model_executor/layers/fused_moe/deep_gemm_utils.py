@@ -360,7 +360,8 @@ def ep_scatter(
         assert m_indices.shape == (num_experts,)
     else:
         assert m_indices.shape[0] % align_m == 0
-    assert expert_start_loc.shape[0] == num_experts
+    assert expert_start_loc.shape == (num_experts,)
+    assert expert_start_loc.is_contiguous()
 
     # pack_ue8m0: scatter packs 4 UE8M0 bytes per int32; else copies scales as-is.
     scale_hidden_size = hidden_size // BLOCK_D

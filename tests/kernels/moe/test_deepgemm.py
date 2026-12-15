@@ -209,6 +209,29 @@ def test_deepgemm_moe_permute_expert_ends_out(workspace_init):
     assert expert_ends.tolist() == [1, align + 1]
 
 
+@pytest.mark.skipif(not is_deep_gemm_supported(), reason="Requires deep_gemm kernels")
+def test_deepgemm_moe_permute_rejects_noncontiguous_expert_ends_out(workspace_init):
+    hidden_states = torch.randn(2, 128, device="cuda", dtype=torch.bfloat16)
+    activations, scales = per_token_group_quant_fp8(
+        hidden_states,
+        group_size=128,
+        use_ue8m0=True,
+    )
+    topk_ids = torch.tensor([[0], [1]], device="cuda", dtype=torch.int64)
+    expert_ends = torch.full((4,), -7, device="cuda", dtype=torch.int32)[::2]
+
+    with pytest.raises(AssertionError):
+        deepgemm_moe_permute(
+            aq=activations,
+            aq_scale=scales,
+            topk_ids=topk_ids,
+            local_num_experts=2,
+            expert_map=None,
+            expert_tokens_meta=None,
+            expert_ends_out=expert_ends,
+        )
+
+
 def make_block_quant_fp8_weights(
     e: int,
     n: int,
