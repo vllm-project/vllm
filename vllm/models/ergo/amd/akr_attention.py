@@ -129,21 +129,26 @@ class ErgoAttentionKernels:
                 impl.akr_prefill = self.prefill_attention
 
     def _pack(self, param: torch.nn.Parameter, route: str) -> torch.Tensor | None:
-        from amd_kernels.attention import (
-            bf16_qkv_norm_rope_insert_shapes,
-            pack_bf16_qkv_weight,
-        )
-        from amd_kernels.gemm.bf16_skinny_common import pack_weight, supports
-
         w = param.data
         qkv = route == "attn_qkv_fused"
         shape = tuple(w.shape)
-        if w.dtype != torch.bfloat16 or not (
-            shape in bf16_qkv_norm_rope_insert_shapes() if qkv else supports(*shape)
-        ):
+        # each route imports only its own entries (`akr_glue.check_package`)
+        if qkv:
+            from amd_kernels.attention import (
+                bf16_qkv_norm_rope_insert_shapes as shapes,
+            )
+            from amd_kernels.attention import pack_bf16_qkv_weight as pack
+
+            ok = shape in shapes()
+        else:
+            from amd_kernels.gemm.bf16_skinny_common import pack_weight as pack
+            from amd_kernels.gemm.bf16_skinny_common import supports
+
+            ok = supports(*shape)
+        if w.dtype != torch.bfloat16 or not ok:
             ROUTES.fail(route, f"weight {shape} {w.dtype} has no kernel")
             return None
-        packed = (pack_bf16_qkv_weight if qkv else pack_weight)(w.contiguous())
+        packed = pack(w.contiguous())
         # In place, so that captured graphs survive a weight reload.
         if not self.dual:
             # `akr_packed`: other readers (the mono decode kernel) follow the layout

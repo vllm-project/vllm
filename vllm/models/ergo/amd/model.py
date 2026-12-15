@@ -38,6 +38,7 @@ from ..configs import ErgoConfig
 from .akr_glue import (
     MIN_ROWS,
     ROUTES,
+    check_package,
     prepared,
     replicated_vocab_table_enabled,
 )
@@ -160,6 +161,7 @@ class ErgoDecoderLayer(nn.Module):
 class ErgoModel(nn.Module, EagleModelMixin):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__()
+        check_package()
         config: ErgoConfig = vllm_config.model_config.hf_config
         self.config = config
         self.dtype = vllm_config.model_config.dtype

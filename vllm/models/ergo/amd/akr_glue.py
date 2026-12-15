@@ -25,6 +25,7 @@ row-parallel projections return their partials and the stock fallback
 all-reduces them itself.
 """
 
+import importlib
 import os
 from typing import Any
 
@@ -83,3 +84,113 @@ def replicated_vocab_table_enabled() -> bool:
     cfg = get_current_vllm_config_or_none()
     akr = None if cfg is None else cfg.kernel_config.amd_kernels
     return bool(getattr(akr, "ergo_replicated_vocab_table", False))
+
+
+# The `amd_kernels` entries each Ergo route calls, to tell an `amd_kernels` that
+# predates a route (e.g. the release `docker/Dockerfile.rocm` pins) from one with it.
+_ATT, _SKINNY, _MLP = (
+    "attention",
+    "gemm.bf16_skinny_common",
+    "decoder.bf16_relu2_mlp_h8192",
+)
+_REJ = "sampling.rejection_synthetic_sharded_v262144_ranks8"
+_MARKOV = "sampling.markov_gumbel_sharded_v262144_r256_ranks8"
+_DRAFT = "attention.swa_draft_block_bf16kv_gqa8_d128_w32k"
+_EMBED = "embedding.vocab_embed_rmsnorm_f32_h8192"
+_ENTRIES: dict[str, tuple[tuple[str, tuple[str, ...]], ...]] = {
+    "attn_qkv_fused": (
+        (_ATT, ("bf16_qkv_norm_rope_insert_shapes", "pack_bf16_qkv_weight")),
+        (_ATT, ("bf16_qkv_norm_rope_insert", "bf16_qkv_norm_rope_insert_blocker")),
+        (_SKINNY, ("unpack_weight",)),
+    ),
+    "attn_wo_skinny": (
+        (_SKINNY, ("pack_weight", "supports", "prefers_stock", "bf16_linear")),
+        (_SKINNY, ("unpack_weight",)),
+    ),
+    "attn_verify_fp8kv": ((_ATT, ("verify_fp8kv", "verify_fp8kv_blocker")),),
+    "attn_swa_verify": (
+        (_ATT, ("swa_decode_bf16kv", "swa_decode_bf16kv_blocker")),
+        (_ATT, ("swa_decode_bf16kv_layer_blocker",)),
+    ),
+    "attn_prefill_fp8kv": (
+        (_ATT, ("fp8kv_prefill", "fp8kv_prefill_blocker", "fp8kv_prefill_warm_up")),
+    ),
+    "moe_experts": (
+        ("moe", ("prepare_relu2_norm_expert_weights", "relu2_norm_experts")),
+        ("moe", ("relu2_norm_experts_blocker",)),
+    ),
+    "moe_router": (("moe", ("prepare_expert_routing",)),),
+    "shared_ffn": (
+        (_MLP, ("Relu2MlpWorkspace", "pack_mxfp8_weight", "pack_weight")),
+        (_MLP, ("quantize_mxfp8", "relu2_mlp")),
+    ),
+    "ergo_boundary_attn": (
+        ("norm", ("prepare_ergo_boundary_comm", "allreduce_residual_norm_blocker")),
+    ),
+    "ergo_vocab_embed": (
+        (_EMBED, ("VocabTable", "warmup_vocab_embed_rmsnorm", "vocab_embed_rmsnorm")),
+    ),
+    "ergo_aux_staging": (
+        ("decoder.aux_hidden_store_bf16_h8192", ("aux_hidden_store",)),
+    ),
+    "ergo_lm_head": (
+        (
+            "gemm",
+            ("bf16_gemm_shuffle_weight_", "prepare_bf16_gemm", "warmup_bf16_gemm"),
+        ),
+        ("gemm", ("bf16_gemm", "bf16_gemm_blocker", "bf16_gemm_weight_blocker")),
+        ("gemm.bf16_n32768_k8192.host", ("unshuffle_weight",)),
+    ),
+    "ergo_verify_sampler": (
+        (_REJ, ("make_comm", "warmup_rejection_sample_sharded")),
+        (_REJ, ("rejection_sample_sharded",)),
+    ),
+    "ergo_draft_markov": (
+        ("sampling", ("markov_chain_shapes", "warmup_markov_chain")),
+        ("sampling", ("markov_chain", "markov_chain_blocker")),
+    ),
+    "ergo_draft_markov_sharded": (
+        (_MARKOV, ("make_comm", "markov_gumbel_sharded")),
+        ("common.rank8_comm", ("Rank8Comm",)),
+    ),
+    "ergo_draft_attention": (
+        (_DRAFT, ("warmup_swa_draft_block_bf16kv", "swa_draft_block_bf16kv")),
+    ),
+    "ergo_draft_context_store": (
+        (_ATT, ("kv_norm_rope_insert_multilayer",)),
+        (_ATT, ("kv_norm_rope_insert_multilayer_blocker",)),
+    ),
+}
+_ENTRIES["dense_ffn"] = _ENTRIES["shared_ffn"]
+_ENTRIES["ergo_boundary_ffn"] = _ENTRIES["ergo_boundary_attn"]
+
+
+def check_package() -> None:
+    """Take out (with the reason) every Ergo route whose entry the installed
+    `amd_kernels` lacks, before any layer binds one: the stock path runs there
+    instead of an ImportError at load."""
+    from . import akr_attention, akr_spec
+    from .ops import moe
+
+    for routes in (ROUTES, akr_attention.ROUTES, moe.ROUTES, akr_spec.ROUTES):
+        for route in routes.names:
+            if not routes.on(route):
+                continue
+            if missing := _missing(_ENTRIES.get(route, ())):
+                version = getattr(
+                    importlib.import_module("amd_kernels"), "__version__", "?"
+                )
+                routes.fail(route, f"amd_kernels {version} has no {missing}")
+
+
+def _missing(entries) -> str | None:
+    """The first `module.name` of `entries` the installed amd_kernels lacks."""
+    for module, names in entries:
+        try:
+            mod = importlib.import_module(f"amd_kernels.{module}")
+        except ImportError:
+            return f"amd_kernels.{module}"
+        for name in names:
+            if not hasattr(mod, name):
+                return f"{module}.{name}"
+    return None
