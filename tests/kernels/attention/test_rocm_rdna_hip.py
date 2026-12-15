@@ -22,6 +22,7 @@ HQ, HKV, HEAD_DIM = 32, 16, 256
 # Relative error bound per dtype.
 TOL = {torch.float16: 1e-3, torch.bfloat16: 8e-3}
 DTYPES = list(TOL)
+HND = hip.KVLayout.HND
 
 
 def _on_gfx115x_or_rdna4() -> bool:
@@ -222,7 +223,7 @@ def test_decode_configs_are_well_formed():
         for m, dtype, batch in itertools.product(
             range(1, hip.MAX_M + 1), DTYPES, (False, True)
         ):
-            v = hip.variant_for(hq, hkv, d, m, bs, 1, window, dtype, batch)
+            v = hip.variant_for(hq, hkv, d, m, bs, HND, window, dtype, batch)
             assert v is not None, (hq, hkv, d, window, bs, m, dtype, batch)
             assert not (batch and v.dot_product), v.name
 
@@ -486,6 +487,37 @@ def test_rdna_prefers_built_page_size():
     assert any(v.page_size == 16 for v in hip.variants())
 
 
+@requires_gfx115x_or_rdna4
+def test_window_covering_max_model_len_runs_kernels(vllm_runner, monkeypatch):
+    """Phi-4-mini sets sliding_window 262144, past its max_model_len; such a
+    window is full attention, so no call falls back to Triton."""
+    from vllm.model_executor.layers.attention import Attention
+    from vllm.v1.attention.backends.rocm_rdna_attn import RocmRdnaAttentionImpl
+
+    # For apply_model.
+    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+
+    def calls(model):
+        impls = [
+            m.impl
+            for m in model.modules()
+            if isinstance(m, Attention) and isinstance(m.impl, RocmRdnaAttentionImpl)
+        ]
+        return sum(i.kernel_calls for i in impls), sum(i.fallback_calls for i in impls)
+
+    with vllm_runner(
+        "microsoft/Phi-4-mini-instruct",
+        load_format="dummy",
+        attention_backend="ROCM_RDNA_ATTN",
+        enforce_eager=True,
+    ) as llm:
+        # A prefill (more than MAX_M query tokens), then decodes.
+        llm.generate_greedy(["Hello my name is " * 8], max_tokens=4)
+        [(kernel, fallback)] = llm.apply_model(calls)
+    assert kernel > 0
+    assert fallback == 0
+
+
 # ---------------------------------------------------------------- prefill
 
 
@@ -618,9 +650,11 @@ def test_prefill_configs_are_well_formed():
         assert starts == sorted(set(starts))
         for v in steps:
             for m in (v.min_query_len, v.min_query_len + 1):
-                assert hip.prefill_variant_for(hq, hkv, d, 16, 1, window, dtype, m) == v
+                assert (
+                    hip.prefill_variant_for(hq, hkv, d, 16, HND, window, dtype, m) == v
+                )
     v = steps[0]
-    args = (v.num_q_heads, v.num_kv_heads, v.head_size, 16, 1, v.window, v.dtype)
+    args = (v.num_q_heads, v.num_kv_heads, v.head_size, 16, HND, v.window, v.dtype)
     assert hip.prefill_variant_for(*args, hip.PREFILL_MIN_M - 1) is None
     assert hip.prefill_variant_for(*args, hip.PREFILL_MIN_M) == steps[0]
     assert hip.prefill_variant_for(*args, 1 << 20) == steps[-1]
@@ -758,7 +792,7 @@ def test_prefill_plan_covers_every_tile_once(batch, window):
     """The work list covers every tile once, heaviest first, within the
     scratch's bounds."""
     target = 160
-    v = hip.prefill_variant_for(32, 8, 128, 16, 1, 0, torch.float16, 128)
+    v = hip.prefill_variant_for(32, 8, 128, 16, HND, 0, torch.float16, 128)
     # The most counters and partials the bounds allow.
     lens = (
         [(1, 32768)] * 19 + [(16, 16)] if batch == "at the bound" else _BATCHES[batch]
@@ -1122,7 +1156,7 @@ def test_prefill_batch_needs_this_steps_host_copy():
 def test_prefill_mm_prefix_matches_reference(shape, m, prefix, mm_ranges):
     """Tokens of a multimodal range see the whole range (Gemma4's shapes)."""
     hq, hkv, d, window, dtype = shape
-    v = hip.prefill_variant_for(hq, hkv, d, 16, 1, window, dtype, m)
+    v = hip.prefill_variant_for(hq, hkv, d, 16, HND, window, dtype, m)
     assert v is not None, shape
     module = hip.load_prefill(v)
     assert module is not None, v
@@ -1155,7 +1189,7 @@ def test_prefill_mm_prefix_matches_reference(shape, m, prefix, mm_ranges):
 def test_prefill_refuses_malformed_mm_ranges(bad):
     """Only one sequence's (ranges, 2) on the device reaches the kernel: the
     batch's (sequences, ranges, 2) would unmask other sequences' keys."""
-    v = hip.prefill_variant_for(32, 16, 256, 16, 1, 1024, torch.float16, 64)
+    v = hip.prefill_variant_for(32, 16, 256, 16, HND, 1024, torch.float16, 64)
     module = hip.load_prefill(v)
     scratch = hip.make_prefill_scratch([v], torch.device("cuda"))
     q, kv, block_table = _prefill_inputs(v, 64, 64)
