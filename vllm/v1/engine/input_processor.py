@@ -408,6 +408,10 @@ class InputProcessor:
         session_id: str | None = None,
         kv_hints: KvHintsEnvelope | None = None,
     ) -> EngineCoreRequest:
+        if resumable and self.vllm_config.use_gdn_replayssm_request_slots:
+            raise VLLMValidationError(
+                "GDN request-slot ReplaySSM does not support streaming input"
+            )
         watermarking = self._validate_params(params, supported_tasks)
         self._validate_lora(lora_request)
 

@@ -328,6 +328,113 @@ def test_add_request_seeds_state_idx_in_mamba_blocks() -> None:
     assert state._mamba_state_idx_gpu[1] == 121
 
 
+@pytest.mark.parametrize("num_spec", [0, 3])
+def test_gdn_request_replay_layout_and_slot_reuse(dist_init, num_spec):
+    from vllm.config import set_current_vllm_config
+    from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
+        QwenGatedDeltaNetAttention,
+    )
+    from vllm.model_executor.models.qwen3_5 import Qwen3_5ForCausalLM
+    from vllm.v1.core.sched.output import NewRequestData
+    from vllm.v1.worker.replayssm_utils import assign_replayssm_decode_planners
+
+    config = create_vllm_config("Qwen/Qwen3.5-0.8B", max_num_seqs=2)
+    config.cache_config.enable_prefix_caching = False
+    config.cache_config.mamba_block_size = 64
+    config.mamba_config.backend = MambaBackendEnum.TRITON
+    hf = config.model_config.hf_text_config
+    hf.rope_parameters = {}
+    if num_spec:
+        config.speculative_config = SpeculativeConfig(
+            method="mtp",
+            num_speculative_tokens=num_spec,
+            target_model_config=config.model_config,
+            target_parallel_config=config.parallel_config,
+        )
+    config.cache_config.use_replayssm = True
+    shapes = Qwen3_5ForCausalLM.get_mamba_state_shape_from_config(config)
+    dtypes = Qwen3_5ForCausalLM.get_mamba_state_dtype_from_config(config)
+    config.additional_config = {"gdn_replayssm_request_slots": True}
+    with set_current_vllm_config(config):
+        layer, other, peer = [
+            QwenGatedDeltaNetAttention(hf, config, f"layers.{i}.linear_attn")
+            for i in range(3)
+        ]
+        state = MambaHybridModelState(config, layer, None, DEVICE)
+    spec = layer.get_kv_cache_spec(config)
+    assert spec.shapes == Qwen3_5ForCausalLM.get_mamba_state_shape_from_config(config)
+    assert spec.dtypes == Qwen3_5ForCausalLM.get_mamba_state_dtype_from_config(config)
+    assert spec.shapes == shapes[:2] and spec.dtypes == dtypes[:2]
+    assert tuple(spec.components) == ("conv", "temporal")
+    layer_config = layer.get_kv_cache_config(config)
+    assert layer_config.manager_config.params.num_speculative_blocks == 0
+    layers = config.compilation_config.static_forward_context
+    cache = KVCacheConfig(
+        num_blocks=5,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            KVCacheGroup.from_layers({m.prefix: layer_config for m in group})
+            for group in ([peer, layer], [other])
+        ],
+    )
+    assign_replayssm_decode_planners(cache, layers, state._request_replay_trackers)
+    buffers = layer.request_replay_buffers
+    assert buffers is not None
+    trackers = buffers[-1]
+    other_trackers = other.replayssm_buffers[-1]
+    assert peer.replayssm_buffers[-1] is trackers
+    assert other_trackers.data_ptr() != trackers.data_ptr()
+    for own, peer_ring in zip(buffers[:3], peer.replayssm_buffers[:3], strict=True):
+        assert own.data_ptr() != peer_ring.data_ptr()
+    assert buffers[0].size(2) == (20 if num_spec else 16)
+    assert tuple(t.shape for t in buffers) == tuple((2, *s) for s in shapes[2:])
+    assert tuple(t.dtype for t in buffers) == dtypes[2:]
+    for pages in (3, 5):
+        for mixer in (layer, other, peer):
+            mixer.bind_kv_cache(
+                torch.empty(pages, 1, 1, spec.page_size_bytes, dtype=torch.int8)
+            )
+        assert len(layer.kv_cache) == 2 and layer.replayssm_buffers is buffers
+
+    if num_spec:
+        table = torch.tensor([[4], [3]], dtype=torch.int32)
+        funcs = {layer.mamba_type: Qwen3_5ForCausalLM.get_mamba_state_copy_func()}
+        copy = MambaSpecDecodeGPUContext.create(2, cache, funcs, layers, DEVICE)
+        copy.initialize_from_forward_context(
+            cache, layers, funcs, [table, table.flip(0)]
+        )
+        assert copy.num_states == 6
+        ctx = copy.replayssm
+        assert ctx is not None
+        assert ctx.request_slots and ctx.ring_buffer_len == 20
+        assert ctx.tracker_ptrs.tolist() == [
+            trackers.data_ptr(),
+            other_trackers.data_ptr(),
+        ]
+        assert ctx.tracker_slot_strides.tolist() == [trackers.stride(0)] * 2
+        with pytest.raises(ValueError, match="materialize prefixes"):
+            ReplaySSMModelContext.create([([layer], spec, table)], 2, True)
+
+    idx = 1
+    trackers.fill_(7)
+    other_trackers.fill_(8)
+    for name in ("old", "new", "old"):
+        data = NewRequestData(name, [1], [], None, None, ([1],), 0, None, [1])
+        state.add_request(idx, data)
+        assert trackers.tolist() == [[7, 7], [0, 0]]
+        assert other_trackers.tolist() == [[8, 8], [0, 0]]
+        assert state.num_accepted_tokens_gpu[idx].item() == 1
+        trackers[idx].fill_(9)
+        other_trackers[idx].fill_(9)
+        state.num_accepted_tokens_gpu[idx].fill_(4)
+        state.remove_request(name)
+
+    data.num_computed_tokens = 1
+    with pytest.raises(ValueError, match="fresh prefill"):
+        state.add_request(idx, data)
+    assert trackers[idx].tolist() == [9, 9]
+
+
 def test_padded_prompt_tail_builds_as_spec_decode(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
