@@ -20,6 +20,32 @@ import torch
 H_DTYPE = torch.bfloat16
 
 
+def fp6_serving_refusal(layers) -> str | None:
+    """Why the glue and the monokernels cannot serve these decoder layers, or
+    None. They read AITER MXFP4 expert weights and MXFP8 projection weights
+    for MXFP8 activations; the FlyDSL MXFP6 MoE and the MXFP6-activation linear
+    kernels keep their own weight layouts and activation formats."""
+    from vllm.model_executor.kernels.linear.mxfp6.aiter_flydsl import (
+        FlyDSLMxLinearMixin,
+    )
+    from vllm.model_executor.layers.fused_moe.experts.rocm_mxfp6_moe import (
+        RocmMxfp6Experts,
+    )
+
+    for layer in layers:
+        if getattr(layer, "is_moe_layer", False):
+            moe = layer.block_sparse_moe
+            routed = getattr(moe.experts, "routed_experts", moe.experts)
+            qm = getattr(routed, "quant_method", None)
+            if getattr(qm, "experts_cls", None) is RocmMxfp6Experts:
+                return "routed experts run the FlyDSL MXFP6 MoE, not AITER MXFP4"
+        for module in layer.modules():
+            kernel = getattr(getattr(module, "scheme", None), "ocp_mx_linear", None)
+            if isinstance(kernel, FlyDSLMxLinearMixin):
+                return "a linear layer runs the FlyDSL MXFP6 GEMM, not MXFP8"
+    return None
+
+
 def _func(stage) -> Any:
     return getattr(stage, "func", stage)
 

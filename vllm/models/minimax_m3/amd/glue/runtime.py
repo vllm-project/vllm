@@ -78,6 +78,8 @@ class M3Glue:
             return ["requires ROCm"]
         from vllm.platforms.rocm import on_gfx950
 
+        from .aiter_moe import fp6_serving_refusal
+
         if not on_gfx950():
             reasons.append("requires gfx950")
         if pc.tensor_parallel_size != 4:
@@ -111,6 +113,8 @@ class M3Glue:
             layer.block_sparse_moe.shared_experts is None for layer in layers
         ):
             reasons.append("no MoE layers or fused shared experts")
+        if why := fp6_serving_refusal(model.layers):
+            reasons.append(why)
         return reasons
 
     def __init__(self, model, vllm_config) -> None:

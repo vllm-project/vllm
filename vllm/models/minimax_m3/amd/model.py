@@ -1868,6 +1868,10 @@ class MiniMaxM3Model(nn.Module, EagleModelMixin):
     def _init_mono_decode(self, vllm_config: VllmConfig) -> str | None:
         """Set up the whole-layer mono decode if the deployment fits it, else the
         FFN-only specialized decode. Returns why neither fits, or None."""
+        from vllm.models.minimax_m3.amd.glue.aiter_moe import fp6_serving_refusal
+
+        if experts_why := fp6_serving_refusal(self.layers):
+            return f"MiniMax-M3 decode kernels unsupported: {experts_why}"
         why: str | None
         try:
             from vllm.models.minimax_m3.amd.mono.dispatch import (
