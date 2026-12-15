@@ -706,6 +706,35 @@ def test_prompt_less_than_block_size(transfer_mode):
     assert len(scheduler_output.scheduled_new_reqs) == 0
 
 
+def test_lookahead_reports_the_admission_count():
+    """The lookahead answers from kv_transfer_params, without a lookup: the
+    count get_num_new_matched_tokens reports at admission."""
+    vllm_config = create_vllm_config(
+        kv_connector="MooncakeConnector", kv_role="kv_consumer"
+    )
+    scheduler = create_scheduler(vllm_config)
+    connector = scheduler.connector
+    assert connector is not None
+    BLOCK_SIZE = vllm_config.cache_config.block_size
+    NUM_TOKENS = int(BLOCK_SIZE * 2.5)
+    remote = create_request(
+        request_id=1,
+        block_size=BLOCK_SIZE,
+        num_tokens=NUM_TOKENS,
+        do_remote_prefill=True,
+    )
+    local = create_request(request_id=2, block_size=BLOCK_SIZE, num_tokens=NUM_TOKENS)
+
+    for request, num_computed_tokens in ((remote, 0), (remote, BLOCK_SIZE), (local, 0)):
+        expected, _ = connector.get_num_new_matched_tokens(request, num_computed_tokens)
+        assert (
+            connector.lookahead_num_new_matched_tokens(request, num_computed_tokens)
+            == expected
+        )
+    assert connector.lookahead_num_new_matched_tokens(remote, 0) > 0
+    assert connector.lookahead_num_new_matched_tokens(local, 0) == 0
+
+
 @pytest.fixture
 def bootstrap_server():
     """Fixture to launch and cleanup a Mooncake Bootstrap HTTP Server."""
