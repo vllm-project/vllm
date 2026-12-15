@@ -257,6 +257,7 @@ class ErgoMono:
             BLOCKS,
             LayerBuild,
             arm_peer_regions,
+            arm_scratch,
             build_layer,
             peer_buffer_bytes,
             scratch_bytes,
@@ -323,6 +324,8 @@ class ErgoMono:
             )
             for s in self.widths
         }
+        for s, scratch in self.scratch.items():
+            arm_scratch(scratch, s, self.tp_size)
         n = len(model.layers)
         self.tensors = {
             i: _layer_tensors(

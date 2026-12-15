@@ -44,7 +44,6 @@ from vllm.models.ergo.amd.mono.common.stamps import TL_POINTS, stamp, timeline_r
 from vllm.models.ergo.amd.mono.common.sync import (
     Mailbox,
     preg,
-    publish,
     shift,
     sreg,
 )
@@ -151,7 +150,6 @@ def scratch_layout(s: int, tp: int = L.TP) -> dict:
     (e8m0 [S, H / 32]), HS (bf16 [S, SI]), INTER (e4m3 [S TOPK, I]) and
     INTERS (an e8m0 a word, [S TOPK, I / 32])."""
     picks = s * L.TOPK
-    local = L.local(tp)
     si = L.si(tp)
     up_groups = SH.up_groups(tp)
     qr = F.qkv_rows(tp)
@@ -162,7 +160,6 @@ def scratch_layout(s: int, tp: int = L.TP) -> dict:
             "rpart": R.R_TASKS * s * L.ROWS,
             "rlog": s * L.EXPERTS,
             "spart": up_groups * s * L.ROWS,
-            "ugf": local * E.UG_GROUPS,
             "ssqe": picks * BLOCKS,
             "rstd": picks,
             "fpart": s * qr * F.PARTS,
@@ -187,7 +184,7 @@ def scratch_layout(s: int, tp: int = L.TP) -> dict:
 
 
 MAILBOXES = (
-    "stat1", "stat2", "rpart", "rlog", "spart", "ugf", "ssqe", "rstd", "fpart",
+    "stat1", "stat2", "rpart", "rlog", "spart", "ssqe", "rstd", "fpart",
 )  # fmt: skip
 BUFFERS = ("res1", "xbuf", "xq", "xqs", "hs", "inter", "inters")
 
@@ -227,6 +224,15 @@ def _half_bytes(tp: int = L.TP):
 def peer_buffer_bytes(tp: int = L.TP) -> int:
     """A rank's peer buffer: the guard flags, then both parities' regions."""
     return guard.FLAG_BYTES + 2 * _half_bytes(tp)
+
+
+def arm_scratch(scratch, s: int, tp: int = L.TP) -> None:
+    """A width's scratch INTER / INTERS := the sentinel (`E.inter_ready`), once
+    at allocation; every launch re-arms them at its end."""
+    lay = scratch_layout(s, tp)
+    for name in ("inter", "inters"):
+        off, n = lay[name]
+        scratch[off : off + n].fill_(255)
 
 
 def arm_peer_regions(peer) -> None:
@@ -280,11 +286,12 @@ def build_layer(key: LayerBuild):
     class XqLds:
         xq: fx.Array[fx.Int32, E.xq_lds_words(s), 16]
 
+    # INTER is re-armed at the launch's end (`E.stage_inter_rearm`)
+    L.need(key.upto in ("route", "all"), "builds run to 'route' or 'all'")
+    L.need(F.N0 + F.heads(tp) < BLOCKS, "no CTA past the heads")
     tpx = key.tpx
     if tpx:
         L.need(s <= L.TILE_M, f"TPX takes <= {L.TILE_M} rows")
-        L.need(key.upto in ("route", "all"), "TPX builds run to 'route' or 'all'")
-        L.need(F.N0 + F.heads(tp) < BLOCKS, "TPX: no CTA past the heads")
     nexp = L.EXPERTS if tpx else local  # route flag entries
     nslot = TX.slots_max(s) if tpx else local  # union slots
     ylocal = TX.slots_cta(s, tp) if tpx else local  # a CTA's down slots
@@ -407,7 +414,6 @@ def build_layer(key: LayerBuild):
                 "put_words": mb.put_words,
                 "poll": mb.poll,
                 "poll_masked": mb.poll_masked,
-                "publish": lambda a, i, v, who: publish(mb.put, a, i, v, who),
                 "red": lds.red.ptr,
                 "rs": lds.rs.ptr,
                 "xl": st_lds.o.peek().xl.ptr,
@@ -530,9 +536,6 @@ def build_layer(key: LayerBuild):
                 if const_expr(upto >= STAGES.index("ug")):
                     w0 = X.run_ug(c, nu)
                     stamp(c, 11)
-                    if const_expr(upto == STAGES.index("ug")):
-                        E.wait_ug(c, nu)
-                        stamp(c, 12)
                 if const_expr(upto >= STAGES.index("down")):
                     # the shared down's weights (EP: in flight under the last
                     # slot; TPX: after the SSQE pushes)
@@ -563,14 +566,10 @@ def build_layer(key: LayerBuild):
                 if bid < NRED:
                     B.stage_ffn_boundary(c, bid)
                     stamp(c, 16)
-                if const_expr(tpx):  # noqa: SIM102
-                    # OUTF also releases the INTER re-arm below
-                    if (front == 0) & (bid < NRED):
-                        CP.publish(c, "outf", bid)
+                    # OUTF: for the next layer's front and the INTER re-arm
+                    CP.publish(c, "outf", bid)
                 # ---- the next layer's attention front (`front` != 0)
                 if front != 0:
-                    if bid < NRED:
-                        CP.publish(c, "outf", bid)
                     if (bid >= F.F0) & (bid < F.N0):
                         fops = F.loads(c, bid - F.F0)
                         F.wait_out(c)
@@ -584,11 +583,10 @@ def build_layer(key: LayerBuild):
                     if (bid >= F.N0) & (bid < F.N0 + F.heads(tp)):
                         F.stage_head(c, bid - F.N0)
                         stamp(c, 21)
-                if const_expr(tpx):
-                    # the CTAs past the heads re-arm INTER (`TX.inter_ready`)
-                    ra0 = F.N0 + F.heads(tp)
-                    if bid >= ra0:
-                        TX.stage_inter_rearm(c, bid - ra0, BLOCKS - ra0)
+                # the CTAs past the heads re-arm INTER (`E.inter_ready`)
+                ra0 = F.N0 + F.heads(tp)
+                if bid >= ra0:
+                    E.stage_inter_rearm(c, bid - ra0, BLOCKS - ra0)
 
     @flyc.jit
     def launch(

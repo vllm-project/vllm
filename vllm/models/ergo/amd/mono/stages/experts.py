@@ -7,7 +7,7 @@ per-expert output RMSNorm, as amd-kernels' single-rank experts compute them:
     ug      (|U| x 128 tasks, every CTA): 32 intermediate columns of a slot's
             expert, K 8192 split over 4 wave pairs, against every token's
             MXFP8 x in LDS; relu2 in fp32, MXFP8 (a 32-column block) -> the
-            pick's INTER row and e8m0 word (INTERS), then UGF
+            pick's INTER row and e8m0 word (INTERS; INTER is its own ready tag)
     down    (512 x 16 hidden rows, two a CTA): every slot's w2 rows, K 4096
             split over the 8 waves, against its picks' INTER -> bf16 y in LDS;
             the CTA's partial sum of squares a pick -> SSQE
@@ -24,6 +24,7 @@ from flydsl.expr.typing import T
 
 from vllm.models.ergo.amd.mono import layout as L
 from vllm.models.ergo.amd.mono.base import BLOCKS, THREADS, WAVES, row_sum
+from vllm.models.ergo.amd.mono.common.sync import _spin
 from vllm.models.ergo.amd.mono.ops import (
     CM_DEV,
     CM_NT,
@@ -39,6 +40,7 @@ from vllm.models.ergo.amd.mono.ops import (
     xshfl,
 )
 from vllm.models.ergo.amd.mono.stages import allreduce as AR
+from vllm.models.ergo.amd.mono.stages import front as F
 from vllm.models.ergo.amd.mono.stages.boundary import e8m0, fp8x2
 from vllm.models.ergo.amd.mono.stages.route import pick_weight
 
@@ -161,7 +163,7 @@ def ug_loads(c, task, live=None):
 @traced
 def ug_task(c, task, ops):
     """Task (slot u, column group g): the gate rows x every token's x ->
-    relu2 -> MXFP8 -> INTER / INTERS of each pick of u's expert, then UGF."""
+    relu2 -> MXFP8 -> INTER / INTERS of each pick of u's expert."""
     s, tid, lane, wave, red, rt, sp = (
         c["S"],
         c["tid"],
@@ -231,7 +233,8 @@ def ug_task(c, task, ops):
             amax = xred(amax, 1 << off, fx.max)
         code = e8m0(amax)
         pair = fp8x2(v, xshfl(v, 1), code)
-        word = pair | (xshfl(pair, 2) << 16)
+        # sign bits clear even for a NaN (`inter_ready`)
+        word = (pair | (xshfl(pair, 2) << 16)) & 0x7F7F7F7F
         tg = tm * TILE_M + ti
         k = fx.ptr_load(
             rt["kof"] + (fx.min(u, c["local"] - 1) * sp + fx.min(tg, s - 1))
@@ -252,9 +255,9 @@ def ug_task(c, task, ops):
                     pick * INTERS_WORDS + g,
                     cache_modifier=CM_DEV,
                 )
-        if const_expr(nt > 1):
-            gpu.barrier()
-    c["publish"](c["ugf"], task, 1, tid == 0)
+        # no ready flag: INTER is its own (`inter_ready`); the barrier keeps
+        # the next tile's or task's `red` stores behind these reads
+        gpu.barrier()
 
 
 def _red_at(red, w, r, t):
@@ -286,26 +289,6 @@ def run_ug(c, nu):
 
 
 # ---------------------------------------------------------------- down
-@traced
-def wait_ug(c, nu):
-    """Every ug task's UGF."""
-    total = nu * UG_GROUPS
-    for i in range_constexpr(c["local"] * UG_GROUPS // THREADS):
-        j = c["tid"] + THREADS * i
-        if j < total:
-            c["poll"]([(c["ugf"], j, 1)])
-    gpu.barrier()
-
-
-@traced
-def wait_ug_slot(c, u):
-    """Slot u's 128 ug tasks' UGF (lets CTAs that finished ug early start down
-    for ready slots instead of stalling on the global ug tail)."""
-    if c["tid"] < UG_GROUPS:
-        c["poll"]([(c["ugf"], u * UG_GROUPS + c["tid"], 1)])
-    gpu.barrier()
-
-
 def _load_inter_tile(c, u, tm, live_u=None):
     """Load `DN_STEPS` of INTER/INTERS for token tile `tm` of slot `u` (none
     read unless `live_u`)."""
@@ -333,6 +316,85 @@ def _load_inter_tile(c, u, tm, live_u=None):
     return xs
 
 
+# INTER is its own ready tag: ReLU² output is non-negative (`ug_task` clears the
+# sign bit a NaN could carry), and a re-armed word has every bit set
+TAG_DATA = -0x7F7F7F80  # 0x80808080: every e4m3 byte's sign bit
+TAG_SENT = -1  # a re-armed INTER / INTERS word
+
+
+def _inter_flat(xs):
+    w = []
+    for lo, hi, sb in xs:
+        w += [lo[d] for d in range(4)] + [hi[d] for d in range(4)] + [sb]
+    return fx.Vector.from_elements(w, fx.Int32)
+
+
+def _inter_unflat(v, n):
+    return [
+        (
+            fx.Vector.from_elements([v[9 * i + d] for d in range(4)], fx.Int32),
+            fx.Vector.from_elements([v[9 * i + 4 + d] for d in range(4)], fx.Int32),
+            v[9 * i + 8],
+        )
+        for i in range(n)
+    ]
+
+
+@traced
+def _inter_tile_ready(c, u, tm, xs=None):
+    """Slot u's INTER operands of token tile `tm` (`_load_inter_tile`; `xs`:
+    loaded already) re-loaded until no byte carries the sentinel's sign bit
+    and no scale word has bits above its e8m0 code: a wave waits only on the
+    ug tasks that wrote its K eighth."""
+    n = DN_STEPS
+
+    def load_all():
+        return _inter_flat(_load_inter_tile(c, u, tm))
+
+    def pending(v):
+        d = v[0]
+        sbs = v[8]
+        for i in range_constexpr(n):
+            for e in range_constexpr(8):
+                if const_expr(i or e):
+                    d = d | v[9 * i + e]
+            if const_expr(i):
+                sbs = sbs | v[9 * i + 8]
+        return ((d & fx.Int32(TAG_DATA)) != 0) | ((sbs & fx.Int32(-256)) != 0)
+
+    v = _spin(load_all, pending, first=None if xs is None else _inter_flat(xs))
+    return _inter_unflat(v, n)
+
+
+def inter_ready(c, u, ops):
+    """`down_loads`' `ops` of slot u with its INTER tile ready (at s > 16
+    `down_slot` waits on each tile itself)."""
+    if const_expr(c["S"] > TILE_M):
+        return ops
+    return (*ops[:-1], _inter_tile_ready(c, u, 0, ops[-1]))
+
+
+@traced
+def stage_inter_rearm(c, k, n):
+    """This rank's INTER / INTERS of the launch's picks := the sentinel, on CTA
+    k of n, once `out` is complete on this rank (every down on this rank has
+    read its INTER by then); the next writer runs in a later launch (TPX: a
+    peer's, after this rank's next AR1 push)."""
+    s, tid = c["S"], c["tid"]
+    F.wait_out(c)
+    sent = fx.Vector.filled(4, TAG_SENT, fx.Int32)
+    for base, nbytes in (
+        (c["inter"], s * TOPK * I),
+        (c["inters"], s * TOPK * INTERS_WORDS * 4),
+    ):
+        n16 = nbytes // 16
+        r = rsrc(base, nbytes)
+        for q in range_constexpr(-(-n16 // (n * THREADS))):
+            e = (q * n + k) * THREADS + tid
+            if e < n16:
+                bo.buffer_store(sent, r, e * 4, cache_modifier=c["inter_cm"])
+
+
 def down_loads(c, u, live=None):
     """Slot u's operands for both row groups of this CTA (bid, bid + BLOCKS)
     in this wave's K eighth: w2 tiles + scale words, and for s <= 16 its picks'
@@ -343,7 +405,7 @@ def down_loads(c, u, live=None):
 
 
 def down_wloads(c, u, live=None):
-    """`down_loads`' w2 tiles and scale words (they do not wait on UGF)."""
+    """`down_loads`' w2 tiles and scale words (they do not wait on INTER)."""
     bid, lane, wave, a, rt, local = (
         c["bid"],
         c["lane"],
@@ -399,7 +461,7 @@ def down_slot(c, u, ops, rgs=None, j=None):
     u = u if j is None else j
     red_stride = WAVES * 64 * 4
     for tm in range_constexpr(nt):
-        xs = xs0 if const_expr(s <= TILE_M) else _load_inter_tile(c, xs_u, tm)
+        xs = xs0 if const_expr(s <= TILE_M) else _inter_tile_ready(c, xs_u, tm)
         acc0 = fx.Vector.filled(4, 0.0, fx.Float32)
         acc1 = fx.Vector.filled(4, 0.0, fx.Float32)
         for i in range_constexpr(DN_STEPS):
@@ -483,19 +545,20 @@ def _down_slots(c, nu, w0, fin):
     """`run_down`'s slots: slot 0's w2 from `w0`, each next slot's operands in
     flight under this one's MFMAs, and under the last slot's `fin()`'s loads
     (the next stage's weights; returned) instead of a dead prefetch."""
-    if nu > 0:
-        wait_ug_slot(c, fx.Int32(0))
     u = fx.Int32(0)
     live = nu > 0
     ops = (*w0, _load_inter_tile(c, fx.Int32(0), 0, live) if c["S"] <= TILE_M else ())
     while u + 1 < nu:
-        wait_ug_slot(c, u + 1)
+        # slot u's INTER checked before the next slot's loads issue, so a
+        # re-poll queues behind nothing newer than slot u's loads
+        ops = inter_ready(c, u, ops)
         nxt = down_loads(c, u + 1)
         down_slot(c, u, ops)
         ops = nxt
         u = u + 1
     late = fin() if fin is not None else None
     if nu > 0:
+        ops = inter_ready(c, u, ops)
         down_slot(c, u, ops)
     return late
 
@@ -504,10 +567,10 @@ def _down_slots(c, nu, w0, fin):
 def run_down(c, nu, w0, fin=None):
     """Both row groups of this CTA over every slot u = 0 .. nu - 1 (fused per
     slot so INTER is read once and next slot's w2 is in flight under 8 MFMAs;
-    slot 0's w2 is `w0`, from `run_ug`); waits per slot on `ugf` so early CTAs
-    overlap with the ug tail; each pick's partial sum of squares over the
-    CTA's 32 rows -> `SSQE[pick][CTA]`. Returns `fin()`'s loads, issued under
-    the last slot."""
+    slot 0's w2 is `w0`, from `run_ug`); waits per slot on its INTER
+    (`inter_ready`) so early CTAs overlap with the ug tail; each pick's
+    partial sum of squares over the CTA's 32 rows -> `SSQE[pick][CTA]`.
+    Returns `fin()`'s loads, issued under the last slot."""
     s, tid, bid, rt, local, sp = (
         c["S"],
         c["tid"],

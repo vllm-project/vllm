@@ -27,7 +27,7 @@ from flydsl.expr.typing import T
 from vllm.models.ergo.amd.mono import layout as L
 from vllm.models.ergo.amd.mono.base import BLOCKS, THREADS, WAVES
 from vllm.models.ergo.amd.mono.common.ops import sfresh64, sload64
-from vllm.models.ergo.amd.mono.common.sync import Addr, _spin
+from vllm.models.ergo.amd.mono.common.sync import Addr
 from vllm.models.ergo.amd.mono.ops import (
     CM_NT,
     CM_SYS,
@@ -43,7 +43,6 @@ from vllm.models.ergo.amd.mono.ops import (
 )
 from vllm.models.ergo.amd.mono.stages import allreduce as AR
 from vllm.models.ergo.amd.mono.stages import experts as X
-from vllm.models.ergo.amd.mono.stages import front as F
 from vllm.models.ergo.amd.mono.stages.boundary import e8m0, fp8x2
 from vllm.models.ergo.amd.mono.stages.route import pick_weight
 
@@ -208,79 +207,9 @@ def ug_task(c, task, ops, half, close):
                     pick * INTERS_WORDS + gi,
                     cache_modifier=CM_SYS,
                 )
-    # no ready flag: INTER is its own (`inter_ready`)
+    # no ready flag: INTER is its own (`experts.inter_ready`)
     if const_expr(close):
         gpu.barrier()
-
-
-TAG_DATA = -0x7F7F7F80  # 0x80808080: every e4m3 byte's sign bit (clear in INTER)
-TAG_SENT = -1  # a re-armed INTER / INTERS word
-
-
-def _inter_flat(xs):
-    w = []
-    for lo, hi, sb in xs:
-        w += [lo[d] for d in range(4)] + [hi[d] for d in range(4)] + [sb]
-    return fx.Vector.from_elements(w, fx.Int32)
-
-
-def _inter_unflat(v, n):
-    return [
-        (
-            fx.Vector.from_elements([v[9 * i + d] for d in range(4)], fx.Int32),
-            fx.Vector.from_elements([v[9 * i + 4 + d] for d in range(4)], fx.Int32),
-            v[9 * i + 8],
-        )
-        for i in range(n)
-    ]
-
-
-@traced
-def inter_ready(c, u, ops):
-    """Slot u's INTER operands of `ops` (`down_loads`) re-loaded until no byte
-    carries the sentinel's sign bit and no scale word has bits above its e8m0
-    code: this wave's K eighth is one rank's ug output, so the wave waits on
-    that rank's tasks only."""
-    xs = ops[-1]
-    n = len(xs)
-
-    def load_all():
-        return _inter_flat(X._load_inter_tile(c, u, 0))
-
-    def pending(v):
-        d = v[0]
-        sbs = v[8]
-        for i in range_constexpr(n):
-            for e in range_constexpr(8):
-                if const_expr(i or e):
-                    d = d | v[9 * i + e]
-            if const_expr(i):
-                sbs = sbs | v[9 * i + 8]
-        return ((d & fx.Int32(TAG_DATA)) != 0) | ((sbs & fx.Int32(-256)) != 0)
-
-    v = _spin(load_all, pending, first=_inter_flat(xs))
-    return (*ops[:-1], _inter_unflat(v, n))
-
-
-@traced
-def stage_inter_rearm(c, k, n):
-    """This rank's INTER / INTERS of the launch's picks := the sentinel, on CTA
-    k of n, once `out` is complete on this rank (every down on this rank has read
-    its INTER by then). A peer writes them again only in a later launch, after
-    this rank's next AR1 push."""
-    s, tid = c["S"], c["tid"]
-    F.wait_out(c)
-    sent = fx.Vector.filled(4, TAG_SENT, fx.Int32)
-    for base, nbytes in (
-        (c["inter"], s * TOPK * I),
-        (c["inters"], s * TOPK * INTERS_WORDS * 4),
-    ):
-        n16 = nbytes // 16
-        r = rsrc(base, nbytes)
-        for q in range_constexpr(-(-n16 // (n * THREADS))):
-            e = (q * n + k) * THREADS + tid
-            if e < n16:
-                bo.buffer_store(sent, r, e * 4, cache_modifier=CM_SYS)
 
 
 @traced
@@ -369,14 +298,14 @@ def _down_slots(c, nu, w0):
     while u + tp < nu:
         # slot u's INTER checked before the next slot's loads issue, so a
         # re-poll queues behind nothing newer than slot u's loads
-        ops = inter_ready(c, u, ops)
+        ops = X.inter_ready(c, u, ops)
         nxt = down_loads(c, u + tp)
         X.down_slot(c, u, ops, rgs=rgs, j=j)
         ops = nxt
         u = u + tp
         j = j + 1
     if sg < nu:
-        ops = inter_ready(c, u, ops)
+        ops = X.inter_ready(c, u, ops)
         X.down_slot(c, u, ops, rgs=rgs, j=j)
 
 
