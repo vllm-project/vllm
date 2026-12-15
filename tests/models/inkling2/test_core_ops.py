@@ -397,6 +397,28 @@ def _conv_cache_and_table(heads, block, row, blocks_per_req=8):
     return cache, perm.view(4, blocks_per_req).int()
 
 
+def test_short_conv_skips_null_blocks():
+    """Discarded prefill rows must not touch block zero or change the next step."""
+    block = 8
+    cache, table = _conv_cache_and_table(2, block, 1024, blocks_per_req=34)
+    cache[0].fill_(-1)
+    sparse_cache = cache.clone()
+    sparse_table = table.clone()
+    sparse_table[0, :32] = 0
+    weight = torch.randn(256, 4, device=DEVICE).bfloat16()
+    steps = [[264], [1]]
+    dense = _chunked_steps(steps, table, block)
+    sparse = _chunked_steps(steps, sparse_table, block)
+    for (_, rows, _, meta), (_, _, _, sparse_meta) in zip(dense, sparse):
+        x = torch.randn(len(rows[0]), 256, device=DEVICE).bfloat16()
+        expected = sconv_ops.short_conv(x, weight, cache, *meta, 128, 128)
+        actual = sconv_ops.short_conv(x, weight, sparse_cache, *sparse_meta, 128, 128)
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+    assert torch.all(sparse_cache[0] == -1)
+    tail = table[0, 32:]
+    torch.testing.assert_close(sparse_cache[tail], cache[tail], atol=0, rtol=0)
+
+
 @pytest.mark.parametrize("fused_residual", [False, True])
 @pytest.mark.parametrize("steps", [STEPS, LONG_STEPS, PADDED_STEPS])
 def test_short_conv_chunked_matches_full_sequence(fused_residual, steps):

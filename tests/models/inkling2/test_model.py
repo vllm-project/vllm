@@ -700,6 +700,55 @@ def test_released_checkpoint_quant_config(tmp_path, quant_algo):
     ]
 
 
+@pytest.mark.parametrize(
+    "tail_only,retention,expect_tail",
+    [(True, 0, True), (True, 64, False), (False, 0, False)],
+)
+def test_sm12x_sconv_tail_selection(
+    tmp_path, dist_init, tail_only, retention, expect_tail
+):
+    """Sparse allocation requires null-safe stores and replay-boundary retention."""
+    from vllm.config import (
+        CacheConfig,
+        ModelConfig,
+        VllmConfig,
+        set_current_vllm_config,
+    )
+    from vllm.models.inkling.nvidia.sconv_swa_attn import (
+        InklingConvState,
+        InklingSconvTailManager,
+    )
+    from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
+
+    config = VllmConfig(
+        model_config=ModelConfig(
+            model=_write_model(tmp_path, TINY_CONFIG),
+            dtype="bfloat16",
+            skip_tokenizer_init=True,
+            tokenizer_mode="hf",
+        ),
+        cache_config=CacheConfig(
+            enable_prefix_caching=True, prefix_cache_retention_interval=retention
+        ),
+    )
+    with set_current_vllm_config(config):
+        state = InklingConvState(
+            num_kv_heads=2,
+            head_dim=128,
+            hidden_size=512,
+            kernel_size=4,
+            prefix="conv_state",
+            replicate_hidden=True,
+            tail_only=tail_only,
+        )
+        layer = state.get_kv_cache_config(config)
+    expected = InklingSconvTailManager if expect_tail else SlidingWindowManager
+    assert layer.manager_cls is expected
+    params = layer.manager_config.params
+    assert isinstance(params, SlidingWindowManager.Params)
+    assert not params.same_step_hits
+
+
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="the low-M head is CUDA's")
 @pytest.mark.parametrize("tokens", [1, 8, 17])
 @requires_hopper_or_blackwell
