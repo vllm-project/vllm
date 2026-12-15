@@ -63,8 +63,9 @@ Note: Online FP8 = [Online Quantization](https://docs.vllm.ai/en/latest/features
 Note: RecursiveSI/flint runs with the BF16 checkpoint and a BF16 KV cache on the
 FLASH_ATTN backend only (no quantization, FP8 KV cache or `VLLM_BATCH_INVARIANT=1`).
 The full checkpoint needs `--tensor-parallel-size 4` or more on 32 GB cards.
-Pipeline parallelism on XPU needs `--enforce-eager`; decode context parallelism is
-not supported because Flint uses sliding-window attention.
+Pipeline parallelism on XPU needs `--enforce-eager` (with XPU graphs the engine hangs at
+start-up, [#74632](https://github.com/vllm-project/vllm/issues/74632)); decode context
+parallelism is not supported because Flint uses sliding-window attention.
 
 ### Multimodal Language Models
 
