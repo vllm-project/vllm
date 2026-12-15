@@ -47,30 +47,23 @@ def test_muse_spark_token_shard(num_tokens: int) -> None:
     distributed_run(token_shard_round_trip, 2, num_tokens)
 
 
-def draft_combine_on_rows(env: dict[str, str], world_size: int, num_tokens: int):
+def draft_combine_on_rows(
+    env: dict[str, str], world_size: int, num_tokens: int, checkpoints: str
+):
     set_env_vars_and_device(env)
+    from pathlib import Path
+
+    from ..models.test_muse_spark_rocm_draft_fp8 import _load_draft
+
     with set_current_vllm_config(VllmConfig()):
         ensure_model_parallel_initialized(world_size, 1)
-    from torch import nn
-
-    from vllm.model_executor.layers.linear import ReplicatedLinear
-    from vllm.models.muse_spark.amd.dspark import MuseSparkDSparkForCausalLM
     from vllm.models.muse_spark.amd.model import TokenShard
 
+    # The draft as the loader builds it: the real fc, bound on output columns.
+    draft = _load_draft(Path(checkpoints), tp=world_size)
+    weight = draft.model.fc.weight
     g = torch.Generator(device="cuda").manual_seed(0)
-    weight = torch.randn(128, 512, generator=g, device="cuda").bfloat16()
-    aux = torch.randn(num_tokens, 512, generator=g, device="cuda")
-    draft = MuseSparkDSparkForCausalLM.__new__(MuseSparkDSparkForCausalLM)
-    nn.Module.__init__(draft)
-    draft.model = nn.Module()
-    draft.model.use_aux_hidden_state = True
-    with torch.device("cuda"):
-        draft.model.fc = ReplicatedLinear(
-            512, 128, bias=False, params_dtype=torch.bfloat16, return_bias=False
-        )
-    draft.model.fc.weight.data.copy_(weight)
-    draft._bind_fc_columns()
-    assert draft._fc_columns is not None  # the per-rank output columns are bound
+    aux = torch.randn(num_tokens, weight.shape[1], generator=g, device="cuda")
     ref = aux.bfloat16().float() @ weight.float().t()
     # Replicated rows (decode / verify steps): each rank's output columns.
     replicated = draft.combine_hidden_states(aux)
@@ -85,8 +78,11 @@ def draft_combine_on_rows(env: dict[str, str], world_size: int, num_tokens: int)
 
 @multi_gpu_test(num_gpus=2)
 @pytest.mark.parametrize("num_tokens", [5, 1027])
-def test_muse_spark_draft_combine_on_rows(num_tokens: int) -> None:
+def test_muse_spark_draft_combine_on_rows(num_tokens: int, tmp_path) -> None:
     """The DSpark draft's fc on replicated rows (per-rank output columns and an
     all-gather, up to 1024 rows) and on each rank's rows of a token-sharded step
     (then gathered) both equal the replicated fc."""
-    distributed_run(draft_combine_on_rows, 2, num_tokens)
+    from ..models.test_muse_spark_rocm_draft_fp8 import write_checkpoints
+
+    write_checkpoints(tmp_path)
+    distributed_run(draft_combine_on_rows, 2, num_tokens, str(tmp_path))

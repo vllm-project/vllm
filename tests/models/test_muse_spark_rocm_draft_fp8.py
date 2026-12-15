@@ -141,11 +141,10 @@ def _checkpoint_tensors() -> dict[str, torch.Tensor]:
     return tensors
 
 
-@pytest.fixture(scope="module")
-def checkpoints(tmp_path_factory):
+def write_checkpoints(root):
+    """The tiny target and draft checkpoints under `root`."""
     from safetensors.torch import save_file
 
-    root = tmp_path_factory.mktemp("muse_spark_draft")
     (root / "target").mkdir()
     (root / "target" / "config.json").write_text(
         json.dumps(_checkpoint_config(TINY_TEXT))
@@ -156,7 +155,12 @@ def checkpoints(tmp_path_factory):
     return root
 
 
-def _vllm_config(checkpoints, **spec) -> VllmConfig:
+@pytest.fixture(scope="module")
+def checkpoints(tmp_path_factory):
+    return write_checkpoints(tmp_path_factory.mktemp("muse_spark_draft"))
+
+
+def _vllm_config(checkpoints, tp: int = 1, **spec) -> VllmConfig:
     model_config = ModelConfig(
         model=str(checkpoints / "target"),
         tokenizer_mode="skip",
@@ -165,7 +169,9 @@ def _vllm_config(checkpoints, **spec) -> VllmConfig:
         language_model_only=True,
         enforce_eager=True,
     )
-    parallel_config = ParallelConfig(distributed_executor_backend="mp")
+    parallel_config = ParallelConfig(
+        tensor_parallel_size=tp, distributed_executor_backend="mp"
+    )
     return VllmConfig(
         model_config=model_config,
         parallel_config=parallel_config,
@@ -183,12 +189,12 @@ def _vllm_config(checkpoints, **spec) -> VllmConfig:
     )
 
 
-def _load_draft(checkpoints, **spec):
+def _load_draft(checkpoints, tp: int = 1, **spec):
     """The draft as `load_dspark_model` builds and loads it."""
     from vllm.model_executor.model_loader import get_model
     from vllm.model_executor.models.utils import get_draft_quant_config
 
-    vllm_config = _vllm_config(checkpoints, **spec)
+    vllm_config = _vllm_config(checkpoints, tp, **spec)
     vllm_config.quant_config = get_draft_quant_config(vllm_config)
     assert vllm_config.speculative_config is not None
     draft_model_config = vllm_config.speculative_config.draft_model_config
