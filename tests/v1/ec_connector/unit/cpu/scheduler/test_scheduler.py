@@ -608,7 +608,7 @@ def test_request_shutdown_keeps_inflight_read_grant_pending(monkeypatch):
     assert s.has_pending_push_work() is True
 
     data.get_new_notifs.return_value = {"agent": [b"sess:h1"]}
-    s._producer_session._drain_notifs()
+    s.build_connector_meta(scheduler_output=None)
     assert s.has_pending_push_work() is False
 
     s._nixl_enabled = False
