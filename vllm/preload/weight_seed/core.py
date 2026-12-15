@@ -88,7 +88,7 @@ class WeightMover(ABC):
         seed: Mapping[str, Any],
         buffers: list[torch.Tensor],
     ) -> None:
-        """Copy source storage bytes into `buffers`."""
+        """Copy each source storage's logical bytes into its local byte buffer."""
 
     def slice_seed(
         self, seed: Mapping[str, Any], indices: Sequence[int]
@@ -103,46 +103,43 @@ class WeightMover(ABC):
         device: torch.device,
     ) -> tuple[dict[str, torch.Tensor], Callable[[], None]]:
         """Copy storages, overlapping large GPU weight transfers when supported."""
+        sync_idx, async_idx = (
+            partition_storages(manifest, device) if self.supports_async else ([], [])
+        )
+        if not async_idx:
+            return self.fill(manifest, seed, device), lambda: None
+
         started = time.perf_counter()
         storages = manifest["storages"]
         buffers = [allocate_storage(storage, device) for storage in storages]
-        sync_idx, async_idx = partition_storages(manifest, device)
-        executor: ThreadPoolExecutor | None = None
-        future = None
-        if not self.supports_async or not async_idx:
-            self.copy_into(storages, seed, buffers)
-            tensors = rebuild_tensors(manifest, buffers)
-        else:
-            if sync_idx:
-                self.copy_into(
-                    [storages[i] for i in sync_idx],
-                    self.slice_seed(seed, sync_idx),
-                    [buffers[i] for i in sync_idx],
-                )
-            tensors = rebuild_tensors(manifest, buffers)
-            for i in async_idx:
-                buffers[i].zero_()
-            torch.accelerator.synchronize()
-            async_seed = self.slice_seed(seed, async_idx)
-            executor = ThreadPoolExecutor(
-                max_workers=1,
-                thread_name_prefix=f"vllm-{self.name}-async-load",
+        if sync_idx:
+            self.copy_into(
+                [storages[i] for i in sync_idx],
+                self.slice_seed(seed, sync_idx),
+                [buffers[i] for i in sync_idx],
             )
-            future = executor.submit(
-                self.copy_into,
-                [storages[i] for i in async_idx],
-                async_seed,
-                [buffers[i] for i in async_idx],
-            )
+        tensors = rebuild_tensors(manifest, buffers)
+        for i in async_idx:
+            buffers[i].zero_()
+        torch.accelerator.synchronize()
+        async_seed = self.slice_seed(seed, async_idx)
+        executor = ThreadPoolExecutor(
+            max_workers=1,
+            thread_name_prefix=f"vllm-{self.name}-async-load",
+        )
+        future = executor.submit(
+            self.copy_into,
+            [storages[i] for i in async_idx],
+            async_seed,
+            [buffers[i] for i in async_idx],
+        )
 
         def _wait() -> None:
-            if future is not None:
-                assert executor is not None
-                try:
-                    future.result()
-                finally:
-                    executor.shutdown(wait=True)
-                torch.accelerator.synchronize()
+            try:
+                future.result()
+            finally:
+                executor.shutdown(wait=True)
+            torch.accelerator.synchronize()
             elapsed = time.perf_counter() - started
             total_gib = manifest_nbytes(manifest) / 1024**3
             logger.info(
@@ -163,8 +160,21 @@ class WeightMover(ABC):
         device: torch.device,
     ) -> dict[str, torch.Tensor]:
         """Copy the source's storages and rebuild its tensors on them."""
-        tensors, wait = self.start_fill(manifest, seed, device)
-        wait()
+        started = time.perf_counter()
+        storages = manifest["storages"]
+        buffers = [allocate_storage(storage, device) for storage in storages]
+        self.copy_into(storages, seed, buffers)
+        tensors = rebuild_tensors(manifest, buffers)
+        total_gib = manifest_nbytes(manifest) / 1024**3
+        elapsed = time.perf_counter() - started
+        logger.info(
+            "Mirrored %.2f GiB in %d storage(s) over %s in %.2fs (%.1f GiB/s)",
+            total_gib,
+            len(buffers),
+            self.name,
+            elapsed,
+            total_gib / max(elapsed, 1e-9),
+        )
         return tensors
 
     def release(self) -> None:
