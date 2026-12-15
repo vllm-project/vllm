@@ -15,6 +15,9 @@ from vllm.model_executor.kernels.linear import (
     init_mxfp6_linear_kernel,
     init_mxfp8_linear_kernel,
 )
+from vllm.model_executor.kernels.linear.mxfp6.aiter_flydsl import (
+    flydsl_mx_linear_formats,
+)
 from vllm.model_executor.layers.fusion.quant_activation import (
     expose_input_quant_key,
 )
@@ -101,8 +104,10 @@ class QuarkOCP_MX(QuarkScheme, InputHadamardFusable):
                 "layers computed in high precision."
             )
 
-        if current_platform.supports_mx() and (
-            self.input_dtype != "mxfp4" or self.weight_dtype != "mxfp4"
+        if (
+            current_platform.supports_mx()
+            and (self.input_dtype != "mxfp4" or self.weight_dtype != "mxfp4")
+            and flydsl_mx_linear_formats(weight_quant_key, activation_quant_key) is None
         ):
             logger.warning_once(
                 "The current platform supports native MXFP4/MXFP6 "
