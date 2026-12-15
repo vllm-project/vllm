@@ -471,7 +471,7 @@ th {
 | `Step1ForCausalLM` | Step-Audio | `stepfun-ai/Step-Audio-EditX`, etc. | ✅︎ | ✅︎ |
 | `Step3p5ForCausalLM` | Step-3.5-flash | `stepfun-ai/Step-3.5-Flash`, etc. | | ✅︎ |
 | `Zamba2ForCausalLM` | Zamba2 | `Zyphra/Zamba2-7B-instruct`, `Zyphra/Zamba2-2.7B-instruct`, `Zyphra/Zamba2-1.2B-instruct`, etc. | | |
-| `ZayaForCausalLM` | ZAYA1 | `Zyphra/ZAYA1-8B`, `Zyphra/ZAYA1-74B-preview`, etc. | | |
+| `ZayaForCausalLM` | ZAYA1, ZAYA1.5 Diffusion ([single- and double-forward drafting](../features/speculative_decoding/single_forward.md)) | `Zyphra/ZAYA1-8B`, `Zyphra/ZAYA1-74B-preview`, `Zyphra/ZAYA1.5-8B-Diffusion`, etc. | | |
 
 Some models are supported only via the [Transformers modeling backend](#transformers). The purpose of the table below is to acknowledge models which we officially support in this way. The logs will say that the Transformers modeling backend is being used, and you will see no warning that this is fallback behaviour. This means that, if you have issues with any of the models listed below, please [make an issue](https://github.com/vllm-project/vllm/issues/new/choose) and we'll do our best to fix it!
 
@@ -630,6 +630,7 @@ These models primarily accept the [`LLM.generate`](./generative_models.md#llmgen
 | `Mistral3ForConditionalGeneration` | Mistral3 (HF Transformers) | T + I<sup>+</sup> | `mistralai/Mistral-Small-3.1-24B-Instruct-2503`, etc. | ✅︎ | ✅︎ |
 | `MolmoForCausalLM` | Molmo | T + I<sup>+</sup> | `allenai/Molmo-7B-D-0924`, `allenai/Molmo-7B-O-0924`, etc. | ✅︎ | ✅︎ |
 | `Molmo2ForConditionalGeneration` | Molmo2 | T + I<sup>+</sup> / V | `allenai/Molmo2-4B`, `allenai/Molmo2-8B`, `allenai/Molmo2-O-7B`, `allenai/MolmoWeb-4B`<sup>^</sup>, `allenai/MolmoWeb-8B`<sup>^</sup> | ✅︎ | ✅︎ |
+| `Molmo3ForConditionalGeneration` | Molmo3 | T + I<sup>+</sup> / V | `allenai/Molmo3-4B` | ✅︎ | ✅︎ |
 | `MossAudioModel` | MOSS-Audio | T + A<sup>+</sup> | `OpenMOSS-Team/MOSS-Audio-4B-Instruct`, `OpenMOSS-Team/MOSS-Audio-4B-Thinking`, `OpenMOSS-Team/MOSS-Audio-8B-Instruct`, `OpenMOSS-Team/MOSS-Audio-8B-Thinking` | ✅︎ | ✅︎ |
 | `MossTranscribeDiarizeForConditionalGeneration` | MOSS-Transcribe-Diarize | T + A | `OpenMOSS-Team/MOSS-Transcribe-Diarize` | | ✅︎ |
 | `Moondream3ForCausalLM` | Moondream3 | T + I | `moondream/moondream3-preview` | | ✅︎ |
@@ -794,14 +795,20 @@ Some models are supported only via the [Transformers modeling backend](#transfor
     [examples/generate/multimodal/granite_docling_density_router_online.py](../../examples/generate/multimodal/granite_docling_density_router_online.py).
 
 !!! note
-    On ROCm, `Inkling2ForConditionalGeneration` requires CDNA3 (MI300 series) or CDNA4
-    (MI350 series) and a checkpoint whose routed experts are all MXFP8, such as
-    `thinkingmachines/Inkling-2-Small-MXFP8`: the NVFP4 experts of
-    `thinkingmachines/Inkling-2-Small` run on CUDA only. It is validated at
+    On ROCm, `Inkling2ForConditionalGeneration` and Inkling 2 Mini
+    (`Inkling2LoopForConditionalGeneration`) run on CDNA3 (MI300 series), CDNA4
+    (MI350 series) and RDNA4 (gfx1200/gfx1201, e.g. AMD Radeon AI PRO R9700), with
+    NVFP4 or MXFP8 routed experts. Inkling 2 Small is validated at
     `--tensor-parallel-size 4` on MI355X and `--tensor-parallel-size 8` on MI300X, with
     DSpark speculative decoding enabled by the same `--speculative-config` as on CUDA.
-    LoRA, `--enable-return-routed-experts` and Inkling 2 Mini
-    (`Inkling2LoopForConditionalGeneration`) are not supported on ROCm.
+    LoRA and `--enable-return-routed-experts` are not supported on ROCm.
+    MXFP8 experts quantize their activations on CDNA3 and CDNA4 (W8A8); NVFP4 experts,
+    and every expert on RDNA4, use bf16 activations (W4A16/W8A16). Override this with
+    `--quantization-config.moe.activation` (`null` for bf16, `mxfp8` for MXFP8 experts,
+    `nvfp4_per_token` for NVFP4 experts), or per layer with `quantization_config.targets`
+    on mixed NVFP4/MXFP8 checkpoints (for example,
+    `--quantization-config '{"targets": {"re:.*layers\\.([0-9]|1[0-9])\\.mlp\\.experts": {"activation": "nvfp4_per_token"}}}'`
+    for NVFP4 layers 0–19).
 
 !!! note
     For `InternVLChatModel`, only InternVL2.5 with Qwen2.5 text backbone (`OpenGVLab/InternVL2.5-1B` etc.), InternVL3 and InternVL3.5 have video inputs support currently.
@@ -851,8 +858,10 @@ Some models are supported only via the [Transformers modeling backend](#transfor
     (FP8 `o_proj` is not validated, and the Ulysses prefill requires BF16). The DSpark
     draft (it does not take `--quantization-config`), the router and `lm_head`
     stay BF16. It lowers decode step time and frees BF16 weight memory for the KV
-    cache. It cannot be combined with LoRA,
-    `--monokernel` or `VLLM_ROCM_QUICK_REDUCE_QUANTIZATION=INT4`/`INT3`.
+    cache. With `--monokernel`, the launches for 1-4 requests read the FP8
+    weights and their row scales in place (W8A16); 5+ requests run the FP8
+    layers. It cannot be combined with LoRA or
+    `VLLM_ROCM_QUICK_REDUCE_QUANTIZATION=INT4`/`INT3`.
 
 !!! note
     Both Nemotron Nano architecture names and `NemotronH_Omni_Reasoning_V3` map to

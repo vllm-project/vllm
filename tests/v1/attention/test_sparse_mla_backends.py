@@ -113,6 +113,7 @@ from vllm.v1.attention.backends.mla.flashmla_sparse import (
     FlashMLASparseMetadataBuilder,
     _localize_prefill_chunks,
     triton_convert_req_index_to_global_index,
+    use_fp8_mixed_batch,
 )
 from vllm.v1.attention.backends.mla.index_group import (
     HiSparseMLAIndexGroup,
@@ -1246,7 +1247,10 @@ def test_sparse_backend_decode_correctness(
     vllm_config.compilation_config.static_forward_context["placeholder"] = (
         SimpleNamespace(
             prefill_backend=prefill_backend,
-            impl=SimpleNamespace(masked_mha_available=True),
+            impl=SimpleNamespace(
+                masked_mha_available=True,
+                fp8_use_mixed_batch=use_fp8_mixed_batch(num_heads, False, False),
+            ),
             get_attn_backend=lambda: backend_cls,
         )
     )
@@ -1634,7 +1638,10 @@ def test_index_group_convert_during_piecewise_capture():
         num_requests * blocks_per_req, dtype=torch.int32, device=device
     ).view(num_requests, blocks_per_req)
     attn_metadata = SimpleNamespace(
-        req_id_per_token=req_id, block_table=block_table, block_size=block_size
+        req_id_per_token=req_id,
+        block_table=block_table,
+        block_size=block_size,
+        topk_start=0,
     )
     expected = triton_convert_req_index_to_global_index(
         req_id,
@@ -2404,7 +2411,10 @@ def test_sparse_backend_prefill_correctness(
     vllm_config.compilation_config.static_forward_context["placeholder"] = (
         SimpleNamespace(
             prefill_backend=prefill_backend,
-            impl=SimpleNamespace(masked_mha_available=True),
+            impl=SimpleNamespace(
+                masked_mha_available=True,
+                fp8_use_mixed_batch=use_fp8_mixed_batch(num_heads, False, False),
+            ),
             get_attn_backend=lambda: backend_cls,
         )
     )
@@ -2734,6 +2744,7 @@ def test_sparse_mla_index_group_converts_decode_indices_once(monkeypatch):
         req_id_per_token=torch.tensor([0, 1], dtype=torch.int32, device=device),
         num_decode_tokens=2,
         num_actual_tokens=2,
+        topk_start=0,
     )
     calls = []
     convert = index_group_module.triton_convert_req_index_to_global_index
@@ -2786,6 +2797,7 @@ def test_sparse_mla_index_group_falls_back_for_prefill_sized_batch(monkeypatch):
         ),
         block_size=4,
         req_id_per_token=torch.arange(4, dtype=torch.int32, device=device),
+        topk_start=0,
     )
     calls = 0
     convert = index_group_module.triton_convert_req_index_to_global_index
@@ -2835,6 +2847,140 @@ def test_sparse_mla_index_groups_own_distinct_physical_buffers():
     assert first.physical_topk_indices.data_ptr() != (
         second.physical_topk_indices.data_ptr()
     )
+
+
+@pytest.mark.parametrize("hisparse", [False, True])
+@pytest.mark.parametrize("mixed", [True, False])
+@pytest.mark.parametrize("return_valid_counts", [False, True])
+@pytest.mark.parametrize("shard_fits", [True, False])
+def test_sparse_mla_index_group_shares_shardq_rows_after_decode_rows(
+    monkeypatch, hisparse, mixed, return_valid_counts, shard_fits
+):
+    """A ShardQ step converts its token shard after any decode tokens; every
+    layer of the group must reuse both conversions, and get the shard's rows
+    from its own conversion when they don't fit after the decode rows."""
+    device = torch.device(DEVICE_TYPE)
+    block_size, stride, num_layers = 4, 8, 3
+    decode_rows = [[0, 2, 5], [1, 6]] if mixed else []
+    shard_rows = [[0, 1], [3, 7], [2]]
+    logical = torch.full((5, 128), -1, dtype=torch.int32, device=device)
+    for row, positions in enumerate(decode_rows + shard_rows):
+        logical[row, : len(positions)] = torch.tensor(positions, dtype=torch.int32)
+    num_decode_tokens = len(decode_rows)
+    decode = slice(0, num_decode_tokens)
+    shard = slice(num_decode_tokens, num_decode_tokens + len(shard_rows))
+    # Requests 0 and 1 decode; this rank's shard holds tokens of requests 2, 3.
+    decode_req_ids = torch.tensor([0, 1, 2, 2, 2, 3, 3, 3], dtype=torch.int32)
+    shard_req_ids = torch.tensor([2, 3, 3], dtype=torch.int32)
+    block_table = torch.tensor(
+        [[10, 11], [20, 21], [30, 31], [40, 41]], dtype=torch.int32, device=device
+    )
+    slots = torch.tensor([2, 0, 3, 1] if hisparse else [0, 1, 2, 3])
+    # The shard alone fits 3 rows, but not after 2 decode rows.
+    buffer_rows = 5 if shard_fits else 3
+
+    if hisparse:
+        caches = [
+            _StubHiSparseCacheHandle(
+                all_context_pages_on_device=True,
+                num_decode_tokens=num_decode_tokens,
+                num_actual_tokens=8,
+                runtime=SimpleNamespace(
+                    max_swap_rows=8, request_state_indices=slots.int().to(device)
+                ),
+                view=SimpleNamespace(
+                    block_size=block_size, attention_block_stride=stride
+                ),
+                block_table=block_table,
+            )
+            for _ in range(num_layers)
+        ]
+        group = HiSparseMLAIndexGroup(
+            logical_topk_indices=logical,
+            physical_topk_indices=logical.new_empty(buffer_rows, 128),
+            valid_topk_counts=logical.new_empty(buffer_rows),
+            side_stream=torch.Stream(device=device),
+            logical_topk_ready=torch.Event(),
+            physical_topk_ready=torch.Event(),
+            has_indexer=True,
+            num_layers=num_layers,
+            caches=caches,
+        )
+    else:
+        builder = SparseMLAIndexGroupBuilder(logical, max_decode_rows=buffer_rows - 1)
+        group, _ = builder.register_layer(True)
+        for _ in range(num_layers - 1):
+            assert builder.register_layer(False)[0] is group
+
+    def metadata(req_ids, topk_start):
+        return SimpleNamespace(
+            req_id_per_token=req_ids.to(device),
+            block_table=block_table,
+            block_size=block_size,
+            topk_start=topk_start,
+        )
+
+    steps = [(shard, metadata(shard_req_ids, num_decode_tokens))]
+    if mixed:
+        steps.insert(0, (decode, metadata(decode_req_ids, 0)))
+
+    calls = 0
+    convert = index_group_module.triton_convert_req_index_to_global_index
+
+    def convert_spy(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return convert(*args, **kwargs)
+
+    monkeypatch.setattr(
+        index_group_module,
+        "triton_convert_req_index_to_global_index",
+        convert_spy,
+    )
+
+    def convert_step(layer_index, rows, step_metadata):
+        result = group.convert_logical_to_physical_topk(
+            layer_index,
+            logical[rows],
+            step_metadata,
+            block_stride_rows=stride,
+            return_valid_counts=return_valid_counts,
+        )
+        # Copy at return: a later call may rewrite the group's buffers.
+        if return_valid_counts:
+            return tuple(tensor.clone() for tensor in result)
+        return result.clone()
+
+    group.set_logical_topk_ready(0)
+    results = [
+        [convert_step(layer_index, *step) for step in steps]
+        for layer_index in range(num_layers)
+    ]
+    torch.accelerator.synchronize()
+
+    # An overflowing shard converts in every layer instead of once per group.
+    assert calls == len(steps) + (num_layers - 1) * (mixed and not shard_fits)
+    for (rows, step_metadata), leader, *followers in zip(steps, *results):
+        for follower in followers:
+            torch.testing.assert_close(follower, leader, rtol=0, atol=0)
+        positions = logical[rows].long().cpu()
+        req_ids = step_metadata.req_id_per_token[: positions.shape[0]]
+        req_slots = slots[req_ids.long().cpu()]
+        expected = (
+            block_table.cpu()[req_slots[:, None], positions.clamp(min=0) // block_size]
+            * stride
+            + positions.clamp(min=0) % block_size
+        )
+        expected = torch.where(positions >= 0, expected, -1).int()
+        if not return_valid_counts:
+            torch.testing.assert_close(leader.cpu(), expected, rtol=0, atol=0)
+            continue
+        indices, counts = (t.cpu() for t in leader)
+        assert counts.tolist() == (expected >= 0).sum(1).tolist()
+        for row, count in enumerate(counts.tolist()):
+            assert sorted(indices[row, :count].tolist()) == sorted(
+                expected[row][expected[row] >= 0].tolist()
+            )
 
 
 @pytest.mark.parametrize(
@@ -4340,7 +4486,10 @@ def test_hisparse_mixed_batch_bf16_row_split(
     vllm_config.compilation_config.static_forward_context["placeholder"] = (
         SimpleNamespace(
             prefill_backend=prefill_backend,
-            impl=SimpleNamespace(masked_mha_available=True),
+            impl=SimpleNamespace(
+                masked_mha_available=True,
+                fp8_use_mixed_batch=use_fp8_mixed_batch(num_heads, False, False),
+            ),
             get_attn_backend=lambda: FlashMLASparseBackend,
         )
     )
@@ -5170,6 +5319,7 @@ def test_hisparse_device_prefill_reads_residency_by_state_row(
         max_query_len=1 if num_decode_tokens == 3 else 2,
         num_reqs=3,
         req_id_per_token=torch.tensor([0, 1, 2], dtype=torch.int32, device=DEVICE_TYPE),
+        topk_start=0,
     )
 
     # Repeat after compilation so its host delay cannot hide a stream race, and
@@ -5783,6 +5933,7 @@ def _build_sparse_dcp_vllm_config(
     dcp_world_size: int,
     comm_backend: str = "ag_rs",
     cache_dtype: str = "fp8_ds_mla",
+    fp8_use_mixed_batch: bool | None = None,
 ):
     """Minimal sparse-MLA VllmConfig for the FlashMLASparse DCP builder tests.
     TP is simulated by mocking `get_num_attention_heads` to return the
@@ -5841,7 +5992,13 @@ def _build_sparse_dcp_vllm_config(
     # static_forward_context; the guard tests never run prefill.
     vllm_config.compilation_config.static_forward_context["placeholder"] = (
         SimpleNamespace(
-            prefill_backend=None, get_attn_backend=lambda: FlashMLASparseBackend
+            prefill_backend=None,
+            impl=SimpleNamespace(
+                fp8_use_mixed_batch=use_fp8_mixed_batch(local_heads, False, False)
+                if fp8_use_mixed_batch is None
+                else fp8_use_mixed_batch
+            ),
+            get_attn_backend=lambda: FlashMLASparseBackend,
         )
     )
     return vllm_config
@@ -5880,6 +6037,26 @@ def test_fp8_dcp_gathered_head_limit(
     else:
         builder = builder_cls(kv_cache_spec, ["placeholder"], vllm_config, device)
         assert builder.fp8_use_mixed_batch
+
+
+@pytest.mark.skipif(
+    current_platform.is_cuda() and torch.cuda.get_device_capability() < (9, 0),
+    reason="FlashMLASparseBackend requires CUDA 9.0 or higher",
+)
+def test_builder_takes_fp8_route_from_impl(monkeypatch):
+    """The impl reserves its workspace for one fp8 route; the builder must
+    pick the same one, including when a model overrides the impl's choice.
+    At 16 heads the base rule alone would pick the mixed-batch route."""
+    vllm_config = _build_sparse_dcp_vllm_config(
+        monkeypatch, 16, 1, fp8_use_mixed_batch=False
+    )
+    builder = FlashMLASparseBackend.get_builder_cls()(
+        create_standard_kv_cache_spec(vllm_config),
+        ["placeholder"],
+        vllm_config,
+        torch.device(DEVICE_TYPE),
+    )
+    assert builder.fp8_use_mixed_batch is False
 
 
 @pytest.mark.skipif(
@@ -6247,7 +6424,7 @@ def test_hisparse_prefill_staging_plan_without_dense_prefill_backend(
     vllm_config.compilation_config.static_forward_context["placeholder"] = (
         SimpleNamespace(
             prefill_backend=None,
-            impl=SimpleNamespace(masked_mha_available=False),
+            impl=SimpleNamespace(masked_mha_available=False, fp8_use_mixed_batch=False),
             get_attn_backend=lambda: FlashMLASparseBackend,
         )
     )

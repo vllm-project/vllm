@@ -36,6 +36,7 @@ from vllm.distributed.ec_transfer.ec_connector.cpu.common import (
 )
 from vllm.distributed.ec_transfer.ec_connector.cpu.connector import ECCPUConnector
 from vllm.distributed.ec_transfer.ec_connector.example_connector import (
+    ECExampleConnector,
     ECExampleConnectorMetadata,
 )
 from vllm.distributed.ec_transfer.ec_connector.metrics import ECConnectorStats
@@ -7179,6 +7180,16 @@ def test_ec_connector_allocate_encoder_tokens_with_external_load(use_kv_connecto
     )
 
 
+def _save_example_encoder_caches(config: ECTransferConfig, *identifiers: str) -> None:
+    producer_config = dataclasses.replace(config, ec_role="ec_both")
+    producer = ECExampleConnector(
+        VllmConfig(ec_transfer_config=producer_config),
+        ECConnectorRole.WORKER,
+    )
+    for identifier in identifiers:
+        producer.save_caches({identifier: torch.zeros(1)}, identifier)
+
+
 @pytest.mark.parametrize("case", ["waiting-kv", "running-kv", "full-prefill"])
 def test_deferred_external_hit_preserves_encoder_cache(tmp_path, case):
     running = case == "running-kv"
@@ -7223,10 +7234,7 @@ def test_deferred_external_hit_preserves_encoder_cache(tmp_path, case):
         manager.free(warm)
         manager.take_events()
 
-        # A file is enough for the real connector's scheduler-side hit check.
-        external_dir = tmp_path / "external"
-        external_dir.mkdir()
-        (external_dir / "encoder_cache.safetensors").touch()
+        _save_example_encoder_caches(ec_config, "external")
         scheduler.add_request(cold)
         scheduler.add_request(external)
         if running:
@@ -7278,10 +7286,7 @@ def test_same_step_preemption_preserves_needed_encoder_loads(tmp_path, case):
         manager.allocate(warm, 0)
         manager.free(warm)
         manager.take_events()
-        for identifier in ("external", "later"):
-            folder = tmp_path / identifier
-            folder.mkdir()
-            (folder / "encoder_cache.safetensors").touch()
+        _save_example_encoder_caches(ec_config, "external", "later")
 
         scheduler.add_request(cold)
         scheduler.add_request(victim)
@@ -8632,6 +8637,66 @@ def test_waiting_encoder_stall_kv_holder_keeps_drain_priority():
     assert stalled in scheduler.kv_holding_waiting
 
 
+@pytest.mark.parametrize(
+    "kv_exhausted", [False, True], ids=["lookahead", "kv-exhausted"]
+)
+def test_running_skip_releases_only_new_encoder_cache_hits(kv_exhausted):
+    """Skipping a running request preserves the prior chunk's encoder reference."""
+    scheduler = create_scheduler(
+        model="llava-hf/llava-1.5-7b-hf",
+        max_num_batched_tokens=600,
+        long_prefill_token_threshold=1,
+        max_model_len=2048,
+        encoder_cache_size=576,
+        block_size=1 if kv_exhausted else 16,
+        num_blocks=2 if kv_exhausted else 10000,
+    )
+    scheduler.num_prefill_lookahead = 1 if kv_exhausted else 3
+    if kv_exhausted:
+        scheduler.scheduler_reserve_full_isl = False
+        scheduler.defer_block_free = True
+    manager = scheduler.encoder_cache_manager
+    owner, successor = create_requests(
+        2,
+        num_tokens=578,
+        mm_hashes_list=[["owner_image", "next_image"], ["successor_image"]],
+        mm_positions=[
+            [PlaceholderRange(0, 574), PlaceholderRange(574, 1)],
+            [PlaceholderRange(0, 574)],
+        ],
+        req_ids=["owner", "successor"],
+    )
+    manager.allocate(owner, 0)
+
+    running = create_requests(
+        1,
+        num_tokens=4,
+        mm_hashes_list=[["prior_image", "next_image"]],
+        mm_positions=[[PlaceholderRange(0, 2), PlaceholderRange(2, 1)]],
+        req_ids=["running"],
+    )[0]
+    scheduler.add_request(running)
+    scheduler.add_request(successor)
+    assert scheduler.schedule().num_scheduled_tokens == {"running": 1}
+    assert manager.get_cached_input_ids(running) == {0}
+
+    # Make the second image a hit before the running request's next step.
+    manager.free(owner)
+    assert manager.can_allocate(owner, 1, 576, 0)
+    manager.allocate(owner, 1)
+    manager.free(owner)
+    output = scheduler.schedule()
+
+    assert running.status == RequestStatus.RUNNING
+    assert manager.get_cached_input_ids(running) == {0}
+    if kv_exhausted:
+        assert not output.num_scheduled_tokens
+        assert "next_image" in manager.freeable
+    else:
+        assert output.num_scheduled_tokens == {"successor": 1}
+        assert "next_image" in output.free_encoder_mm_hashes
+
+
 def test_waiting_skip_releases_encoder_cache_hits_on_lookahead_zero():
     """Skipping a waiting request after an encoder hit must release its pin.
 
@@ -9423,20 +9488,23 @@ def test_failed_load_reservation_keeps_new_async_loads_out():
         output, create_model_runner_output([], finished_recving=ids, failed_recving=ids)
     )
 
-    # The retry waits on a deferred lookup, so the promoted load holds no blocks.
-    lookups = {"failed": (None, False), "new": (96, True)}
+    # Failed loads ignore external hits. Keep the promoted request waiting
+    # for in-flight output while the scheduler considers the new async load.
     assert scheduler.connector is not None
-    scheduler.connector.get_num_new_matched_tokens = (  # type: ignore[method-assign]
-        lambda r, _: lookups[r.request_id]
-    )
+    failed.num_stale_output_tokens = 1
     scheduler.schedule()
     assert failed.status == RequestStatus.WAITING
+    assert failed.skip_reading_external_kv
+    assert (
+        scheduler._parked_reserved_blocks == failed.num_tokens // scheduler.block_size
+    )
     scheduler.add_request(new)
     scheduler.schedule()
     assert new.status == RequestStatus.WAITING
 
-    lookups["failed"] = (0, False)
-    scheduler.schedule()
+    failed.num_stale_output_tokens = 0
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens[failed.request_id] == failed.num_tokens
     assert failed.status == RequestStatus.RUNNING
 
 
@@ -11074,8 +11142,8 @@ def test_cpu_encoder_input_updates_resume_and_abort(async_scheduling):
 
 
 @pytest.mark.parametrize("prefix_hit", [False, True])
-def test_cpu_encoder_input_updates_restore_after_kv_load_failure(prefix_hit):
-    """A connector failure rewinds a running request and requires its pixels again."""
+def test_cpu_encoder_input_updates_resend_after_kv_load_failure(prefix_hit):
+    """A sync KV load failure preempts the request and resends its pixels."""
     scheduler = create_scheduler(
         model="llava-hf/llava-1.5-7b-hf",
         enable_prefix_caching=prefix_hit,
@@ -11128,16 +11196,17 @@ def test_cpu_encoder_input_updates_restore_after_kv_load_failure(prefix_hit):
     )
     assert request.num_computed_tokens == 0
     replay = scheduler.schedule()
-    assert replay.scheduled_new_reqs == []
+    # The preempted request is reinstalled, pixels included.
+    [resent] = replay.scheduled_new_reqs
+    assert resent.mm_features[0].data is not None
     assert replay.scheduled_encoder_inputs == {request.request_id: [0]}
-    assert replay.encoder_input_updates == {
-        request.request_id: {0: request.mm_features[0].data},
-    }
+    assert replay.encoder_input_updates == {}
     scheduler.update_from_output(replay, model_output)
     assert scheduler.schedule().encoder_input_updates == {request.request_id: {0: None}}
 
 
-def test_cpu_encoder_input_updates_preserve_shm_handles():
+@pytest.mark.parametrize("reuse_shm", [False, True])
+def test_cpu_encoder_input_updates_preserve_shm_handles(reuse_shm):
     """Only tensor payloads participate; SHM ACK descriptors are untouched."""
     scheduler = create_scheduler(model="llava-hf/llava-1.5-7b-hf")
     (request,) = create_requests(
@@ -11161,6 +11230,8 @@ def test_cpu_encoder_input_updates_preserve_shm_handles():
         }
     )
     request.mm_features[0].data = handle
+    if reuse_shm:
+        request.mm_features[1].shm_encoder_input_source = 0
     scheduler.add_request(request)
     first = scheduler.schedule()
     scheduler.update_from_output(
@@ -11173,7 +11244,8 @@ def test_cpu_encoder_input_updates_preserve_shm_handles():
             pooler_output=[],
         ),
     )
-    assert scheduler.schedule().encoder_input_updates == {request.request_id: {1: None}}
+    expected = {} if reuse_shm else {request.request_id: {1: None}}
+    assert scheduler.schedule().encoder_input_updates == expected
     assert request.mm_features[0].data is handle
 
 

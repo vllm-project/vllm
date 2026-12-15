@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from dataclasses import dataclass, field, replace
 from itertools import islice
-from typing import TYPE_CHECKING, Any, Literal, TypeVar, cast, overload
+from typing import TYPE_CHECKING, Any, Literal, TypeVar, cast, get_args, overload
 
 import vllm.envs as envs
 from vllm.exceptions import VLLMValidationError
@@ -33,6 +33,7 @@ ReasoningEffort = Literal["none", "minimal", "low", "medium", "high", "xhigh", "
 # here is truncated by `TokenizeParams.apply_post_tokenization`.
 _PARALLEL_TO_PROMPT_TOKENS = (
     "prompt_token_offsets",
+    "prompt_added_token_mask",
     "prompt_is_token_ids",
     "prompt_echo_mask",
     "prompt_special_tokens_mask",
@@ -45,13 +46,24 @@ def merge_kwargs(
     /,
     *,
     unset_values: tuple[object, ...] = (None, "auto"),
+    keep_unset_without_default: bool = False,
 ) -> dict[str, Any]:
+    """Merge overrides, optionally keeping unset values for keys without defaults."""
     if defaults is None:
         defaults = {}
     if overrides is None:
         overrides = {}
 
-    return defaults | {k: v for k, v in overrides.items() if v not in unset_values}
+    return defaults | {
+        key: value
+        for key, value in overrides.items()
+        if (keep_unset_without_default and key not in defaults)
+        or not any(
+            value is unset
+            or (isinstance(value, str) and isinstance(unset, str) and value == unset)
+            for unset in unset_values
+        )
+    }
 
 
 def map_reasoning_effort(
@@ -63,6 +75,26 @@ def map_reasoning_effort(
         return effort
 
     return effort_map.get(effort, effort)
+
+
+def validate_reasoning_effort_map(effort_map: Any) -> None:
+    if effort_map is None:
+        return
+
+    efforts = get_args(ReasoningEffort)
+    if not isinstance(effort_map, dict) or not all(
+        isinstance(key, str) and isinstance(value, str)
+        for key, value in effort_map.items()
+    ):
+        raise ValueError(
+            "Error: --reasoning-effort-map must be a JSON object mapping "
+            "reasoning efforts to strings."
+        )
+    if unknown := sorted(set(effort_map) - set(efforts)):
+        raise ValueError(
+            f"Error: --reasoning-effort-map has unknown efforts {unknown}; "
+            f"keys must be one of {list(efforts)}."
+        )
 
 
 def recursively_merge_kwargs(
@@ -154,10 +186,13 @@ class ChatParams:
 
     def get_apply_chat_template_kwargs(self) -> dict[str, Any]:
         """The arguments to pass to `tokenizer.apply_chat_template`."""
-        return merge_kwargs(
+        kwargs = merge_kwargs(
             self.chat_template_kwargs,
-            dict(chat_template=self.chat_template, return_dict=False),
+            {"chat_template": self.chat_template},
+            unset_values=(None,),
         )
+        kwargs["return_dict"] = False
+        return kwargs
 
 
 @dataclass(frozen=True, slots=True)
@@ -231,6 +266,9 @@ class TokenizeParams:
 
     truncate_prompt_tokens_param: str = "truncate_prompt_tokens"
     """Override this to edit the message for validation errors."""
+
+    retain_token_offsets: bool = field(default=False, kw_only=True)
+    """Retain source offsets internally for completion echoes."""
 
     @property
     def max_input_tokens(self) -> int | None:
@@ -309,7 +347,7 @@ class TokenizeParams:
             )
 
     def with_kwargs(self, **tokenization_kwargs: Any):
-        has_max_length = "max_length" in tokenization_kwargs
+        has_max_length = tokenization_kwargs.get("max_length") is not None
         max_length = tokenization_kwargs.pop("max_length", self.max_input_tokens)
         pad_prompt_tokens = tokenization_kwargs.pop(
             "pad_prompt_tokens", self.pad_prompt_tokens
@@ -340,7 +378,7 @@ class TokenizeParams:
 
         if truncation := tokenization_kwargs.pop("truncation", None):
             if truncation in (True, "longest_first"):
-                truncate_prompt_tokens = max_length
+                truncate_prompt_tokens = max_length if has_max_length else -1
             elif truncation in (False, "do_not_truncate"):
                 truncate_prompt_tokens = None
             else:
