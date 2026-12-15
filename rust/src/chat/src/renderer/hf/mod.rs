@@ -1057,6 +1057,36 @@ mod tests {
         ]);
     }
 
+    /// Its tools are listed up front, so the message itself writes no turn.
+    #[test]
+    fn developer_messages_with_only_tools_render_no_turn() {
+        let tool = ChatTool {
+            name: "lookup".to_string(),
+            description: None,
+            parameters: json!({"type": "object"}),
+            strict: None,
+            defer_loading: None,
+        };
+        let history = [
+            ChatMessage::user("question"),
+            ChatMessage::assistant_text("answer"),
+            ChatMessage::tool_response("result", "call-1"),
+        ];
+        let mut up_front = sample_request(history.to_vec());
+        up_front.tool_context =
+            ResolvedToolContext::new(&up_front.messages, vec![tool.clone()], None, true).unwrap();
+        let mut messages = history.to_vec();
+        messages.push(ChatMessage::developer("", Some(vec![tool])));
+        let added = sample_request(messages);
+
+        for template in [QWEN3_0_6B_TEMPLATE, QWEN3_5_0_8B_TEMPLATE] {
+            assert_eq!(
+                render(Some(template), &added).unwrap(),
+                render(Some(template), &up_front).unwrap()
+            );
+        }
+    }
+
     #[test]
     fn developer_messages_choose_content_format_by_lowered_role() {
         // A leading developer message renders as the system message it is
