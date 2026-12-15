@@ -3,7 +3,7 @@
 """Prepare and execute Humming linear layers."""
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
 import torch
@@ -237,6 +237,7 @@ class HummingLinearForward:
     bias: torch.Tensor | None
     zero_bias: torch.Tensor | None
     hadamard_block_size: int | None
+    output_size: int
 
     @classmethod
     def from_layer(
@@ -245,6 +246,12 @@ class HummingLinearForward:
         layer_config: "LayerConfig",
         hadamard_block_size: int | None,
     ) -> "HummingLinearForward":
+        # Humming stores outputs in vectors of 8 columns: also compute its zero
+        # padded output channels up to a multiple of 8. `__call__` drops them.
+        output_size = layer_config.shape_n - layer_config.pad_shape_n
+        if layer_config.pad_shape_n % 8:
+            pad_shape_n = layer_config.pad_shape_n // 8 * 8
+            layer_config = replace(layer_config, pad_shape_n=pad_shape_n)
         mode = layer_config.input_quant_mode
         tensors = {
             name: get_live_param(layer, name)
@@ -270,6 +277,7 @@ class HummingLinearForward:
             bias=get_live_param(layer, "bias"),
             zero_bias=get_live_param(layer, "zero_bias"),
             hadamard_block_size=hadamard_block_size,
+            output_size=output_size,
         )
 
     def __call__(self, x: torch.Tensor, skip_bias_add: bool) -> torch.Tensor:
@@ -282,4 +290,6 @@ class HummingLinearForward:
             compute_config=self.compute_config,
             **self.tensors,
         )
-        return output.view(*x.shape[:-1], output.size(-1))
+        if output.size(-1) != self.output_size:
+            output = output[:, : self.output_size].contiguous()
+        return output.view(*x.shape[:-1], self.output_size)
