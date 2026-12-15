@@ -78,21 +78,6 @@ _GFX1100_2D_DECODE_CONFIGS = {
     256: (16, 4, 1),
     512: (32, 8, 1),
 }
-# Split-KV (3D) decode: the segment count per request follows requests x KV heads
-# instead of vLLM's fixed 16.
-# gfx1201: padded head sizes whose segment count follows the batch.
-_GFX1201_3D_HEADS = (64, 128, 256)
-# gfx1100: padded head size -> (T, (TILE_SIZE, num_warps, num_stages)), with
-# next_pow2(T / (requests x KV heads)) segments.
-_GFX1100_3D_CONFIGS = {
-    64: (512, (16, 2, 1)),
-    128: (128, (16, 4, 1)),
-    256: (128, (16, 4, 1)),
-    512: (64, (32, 8, 1)),
-}
-# gfx1100 sliding-window decode: padded head size -> requests x KV heads from which
-# a split-KV batch runs as 2D.
-_GFX1100_SW_2D_MIN_FILL = {64: 32, 512: 8}
 
 
 def _prefill_band_config(configs, head_size_padded, max_seqlen_q):
@@ -112,44 +97,6 @@ def _decode_2d_config(configs, head_size_padded, min_tile):
         return None
     tile, warps, stages = config
     return max(tile, min_tile), warps, stages
-
-
-def _gfx1201_split_kv_segments(
-    head_size_padded, grid_fill, sliding_window, fp8_query, segments
-):
-    """gfx1201: segments so that requests x KV heads x segments is about 128 (more
-    for small batches; fewer, down to 4, for larger ones with a 16-bit query).
-    Sliding windows < 2048 keep `segments`."""
-    if 0 < sliding_window < 2048:
-        return segments
-    programs = 64 if fp8_query and head_size_padded == 256 else 128
-    while segments < 128 and segments * 2 * grid_fill <= programs:
-        segments *= 2
-    while not fp8_query and segments > 4 and segments * grid_fill > 128:
-        segments //= 2
-    return segments
-
-
-def _gfx1201_split_kv_launch(head_size_padded, sliding_window, fp8_query, segments):
-    """gfx1201 split-KV launch: (TILE_SIZE, num_warps, num_stages) or None. An fp8
-    query needs TILE_SIZE >= 32 (fp8 P @ V dot)."""
-    if fp8_query:
-        if head_size_padded == 64:
-            return 32, 1, 1
-        return (32, 4, 2) if segments > 16 else None
-    if sliding_window == 0 or sliding_window >= 2048:
-        return 16, 2, 1
-    return {64: (32, 1, 1), 128: (16, 1, 1)}.get(head_size_padded)
-
-
-def _gfx1100_split_kv_segments(head_size_padded, grid_fill, sliding_window):
-    """gfx1100: next_pow2(T / (requests x KV heads)) segments, x8 for sliding
-    windows >= 512, at most 128."""
-    target, _ = _GFX1100_3D_CONFIGS[head_size_padded]
-    segments = triton.next_power_of_2(triton.cdiv(target, grid_fill))
-    if sliding_window >= 512:
-        segments *= 8
-    return min(segments, 128)
 
 
 @triton.jit
@@ -1056,6 +1003,9 @@ def unified_attention(
     # WINDOW_SEGMENTS). Takes effect only for plain causal sliding windows;
     # False forces the whole-sequence split (for testing and A/B runs).
     window_aware_segments: bool = True,
+    # RDNA (gfx1201, gfx1100): split-KV launch (TILE_SIZE, num_warps, num_stages)
+    # chosen by the caller for the segment count it passes; None keeps the default.
+    split_kv_launch: tuple[int, int, int] | None = None,
 ):
     # Resolve causal: bool or per-seq tensor.
     use_per_seq_causal = isinstance(causal, torch.Tensor)
@@ -1276,18 +1226,6 @@ def unified_attention(
             f"(out.stride(1) = {out.stride(1)} != head_size = {head_size})."
         )
 
-    # gfx1201 decode: switch to the 2D kernel at half the threshold
-    # (64 // num_kv_heads sequences instead of 128 // num_kv_heads). Multi-token
-    # queries and fp8 KV caches keep the full threshold.
-    if (
-        is_gfx1201
-        and max_seqlen_q == 1
-        and k.element_size() == 2
-        and seq_threshold_3D is not None
-        and not is_batch_invariant
-    ):
-        seq_threshold_3D = max(1, seq_threshold_3D // 2)
-
     # Launch the 2D kernel if
     # 1. No split-K threshold or scratch buffers, or the scratch has fewer
     #    rows than query tokens, or
@@ -1319,79 +1257,13 @@ def unified_attention(
         logger.debug_once("Split-K scratch rows < query tokens; using 2D.")
         use_3d = False
 
-    # RDNA launch tuning, after vLLM's 2D/3D choice (it keeps vLLM's split-KV
-    # threshold). Only launch parameters change; sliding window, sinks, softcap and
-    # ALiBi are applied per element inside each tile. Batch-invariant mode keeps the
-    # default launch (vLLM then always runs 2D).
+    # RDNA launch tuning, after vLLM's 2D/3D choice. Only launch parameters change;
+    # sliding window, sinks, softcap and ALiBi are applied per element inside each
+    # tile. Batch-invariant mode keeps the default launch (vLLM then always runs 2D).
     if (is_gfx1201 or is_gfx1100) and not is_batch_invariant:
-        grid_fill = num_seqs * num_kv_heads
-        # gfx1100 sliding-window decode: a split-KV batch runs as 2D from this
-        # requests x KV heads, and then gets the 2D tuning below.
-        sw_2d_fill = _GFX1100_SW_2D_MIN_FILL.get(head_size_padded)
-        if (
-            use_3d
-            and is_gfx1100
-            and q.element_size() == 2
-            and not use_td
-            and sliding_window_val > 0
-            and max_seqlen_q == 1
-            and sw_2d_fill is not None
-            and grid_fill >= sw_2d_fill
-        ):
-            use_3d = False
         if use_3d:
-            # Split-KV segment count and launch. The count depends only on the batch
-            # size and the model shape, so it is fixed per CUDA graph.
-            if is_gfx1201 and head_size_padded in _GFX1201_3D_HEADS:
-                fp8_query = q.element_size() == 1
-                segments = _gfx1201_split_kv_segments(
-                    head_size_padded,
-                    grid_fill,
-                    sliding_window_val,
-                    fp8_query,
-                    num_par_softmax_segments,
-                )
-                rows = softmax_segm_max.shape[0] * num_par_softmax_segments // segments
-                if segments != num_par_softmax_segments and rows >= q.shape[0]:
-                    num_par_softmax_segments = segments
-                    softmax_segm_output = softmax_segm_output.view(-1)[
-                        : rows * num_query_heads * segments * head_size_padded
-                    ].view(rows, num_query_heads, segments, head_size_padded)
-                    softmax_segm_max = softmax_segm_max.view(-1)[
-                        : rows * num_query_heads * segments
-                    ].view(rows, num_query_heads, segments)
-                    softmax_segm_expsum = softmax_segm_expsum.view(-1)[
-                        : rows * num_query_heads * segments
-                    ].view(rows, num_query_heads, segments)
-                launch = _gfx1201_split_kv_launch(
-                    head_size_padded,
-                    sliding_window_val,
-                    fp8_query,
-                    num_par_softmax_segments,
-                )
-                if launch is not None:
-                    TILE_SIZE_DECODE, launch_num_warps, launch_num_stages = launch
-            elif (
-                is_gfx1100
-                and head_size_padded in _GFX1100_3D_CONFIGS
-                and q.element_size() == 2
-                and not use_td
-                and (sliding_window_val == 0 or sliding_window_val >= 512)
-            ):
-                segments = _gfx1100_split_kv_segments(
-                    head_size_padded, grid_fill, sliding_window_val
-                )
-                # The scratch holds query tokens x segments rows per Q head.
-                max_rows = softmax_segm_max.numel() // num_query_heads
-                while segments > num_par_softmax_segments and q.shape[0] * segments > (
-                    max_rows
-                ):
-                    segments //= 2
-                if segments > num_par_softmax_segments:
-                    num_par_softmax_segments = segments
-                    TILE_SIZE_DECODE, launch_num_warps, launch_num_stages = (
-                        _GFX1100_3D_CONFIGS[head_size_padded][1]
-                    )
+            if split_kv_launch is not None:
+                TILE_SIZE_DECODE, launch_num_warps, launch_num_stages = split_kv_launch
         else:
             if (
                 is_gfx1100
