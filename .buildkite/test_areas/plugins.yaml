@@ -40,12 +40,6 @@ steps:
       depends_on:
       - image-build-amd
       source_file_dependencies:
-      - vllm/plugins/
-      - tests/plugins/
-      - tests/plugins_tests/test_endpoint_plugins.py
-      - vllm/entrypoints/launchers/launcher.py
-      - vllm/entrypoints/launchers/utils/server_utils.py
-      - tests/utils.py
       - vllm/platforms/rocm.py
 
 # The platform and stat logger plugins act on every vLLM process while
@@ -81,15 +75,7 @@ steps:
       depends_on:
       - image-build-amd
       source_file_dependencies:
-      - vllm/plugins/
-      - tests/plugins/
       - vllm/platforms/rocm.py
-      - vllm/__init__.py
-      - vllm/env_override.py
-      - vllm/platforms/__init__.py
-      - vllm/utils/torch_utils.py
-      - vllm/utils/torch_version.py
-      - tests/plugins_tests/test_platform_plugins.py
 
 # Disabled until the GGUF plugin installation is locked.
 # - label: ":nvidia: (H200 MIG 18GB) [Nightly] GGUF Plugin"

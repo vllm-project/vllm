@@ -207,9 +207,6 @@ steps:
       depends_on:
       - image-build-amd
       source_file_dependencies:
-      - vllm/multimodal/
-      - vllm/inputs/
-      - vllm/v1/core/
       - vllm/platforms/rocm.py
       - vllm/model_executor/model_loader/
 
@@ -222,21 +219,6 @@ steps:
   optional: true
   env:
     VLLM_WORKER_MULTIPROC_METHOD: spawn
-  source_file_dependencies:
-  - vllm/config/kernel.py
-  - vllm/config/multimodal.py
-  - vllm/model_executor/warmup/
-  - vllm/model_executor/kernels/linear/nvfp4/
-  - vllm/model_executor/kernels/linear/mxfp8/
-  - vllm/model_executor/layers/quantization/online/
-  - vllm/multimodal/encoder_budget.py
-  - vllm/model_executor/models/pixtral.py
-  - vllm/model_executor/models/qwen2_5_vl.py
-  - vllm/model_executor/models/vision.py
-  - vllm/utils/flashinfer.py
-  - vllm/v1/core/encoder_cache_manager.py
-  - vllm/v1/worker/gpu/
-  - tests/model_executor/test_flashinfer_encoder_autotune.py
   working_dir: "/vllm-workspace/"
   commands:
     - pytest -v -s tests/model_executor/test_flashinfer_encoder_autotune.py
@@ -250,14 +232,6 @@ steps:
     # Engines in a shard can start after other tests touched CUDA in the
     # pytest process, so never fork them.
     VLLM_WORKER_MULTIPROC_METHOD: spawn
-  source_file_dependencies:
-  - vllm/
-  - "!vllm/distributed/kv_transfer/"
-  - tests/models/multimodal/generation
-  - tests/models/multimodal/test_cohere_asr.py
-  - tests/models/multimodal/test_conformer_encoder.py
-  - tests/models/multimodal/test_mapping.py
-  - tests/models/multimodal/test_nano_nemotron_vl.py
   working_dir: "/vllm-workspace/"
   commands:
     - >-
@@ -287,10 +261,6 @@ steps:
   key: multi-modal-models-extended-ppl
   automatic_shard: true
   optional: true
-  source_file_dependencies:
-  - vllm/
-  - "!vllm/distributed/kv_transfer/"
-  - tests/models/multimodal/generation_ppl_test/
   working_dir: "/vllm-workspace/"
   commands:
     - pytest -v -s tests/models/multimodal/generation_ppl_test/
@@ -309,10 +279,6 @@ steps:
   key: multi-modal-models-extended-generation-2
   automatic_shard: true
   optional: true
-  source_file_dependencies:
-  - vllm/
-  - "!vllm/distributed/kv_transfer/"
-  - tests/models/multimodal/generation
   working_dir: "/vllm-workspace/"
   commands:
     - pytest -v -s tests/models/multimodal/generation/test_common.py -m 'split(group=0) and not core_model'
@@ -331,10 +297,6 @@ steps:
   key: multi-modal-models-extended-generation-3
   automatic_shard: true
   optional: true
-  source_file_dependencies:
-  - vllm/
-  - "!vllm/distributed/kv_transfer/"
-  - tests/models/multimodal/generation
   working_dir: "/vllm-workspace/"
   commands:
     - pytest -v -s tests/models/multimodal/generation/test_common.py -m 'split(group=1) and not core_model'
@@ -353,10 +315,6 @@ steps:
   automatic_shard: true
   optional: true
   device: h200_35gb
-  source_file_dependencies:
-  - vllm/
-  - "!vllm/distributed/kv_transfer/"
-  - tests/models/multimodal/pooling
   working_dir: "/vllm-workspace/"
   commands:
     - pytest -v -s tests/models/multimodal/pooling -m 'not core_model'
@@ -369,7 +327,3 @@ steps:
       timeout_in_minutes: 75
       depends_on:
       - image-build-amd
-      source_file_dependencies:
-      - vllm/
-      - "!vllm/distributed/kv_transfer/"
-      - tests/models/multimodal/pooling

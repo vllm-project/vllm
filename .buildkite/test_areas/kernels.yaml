@@ -28,9 +28,6 @@ steps:
       source_file_dependencies:
       - tests/ir/
       - tests/kernels/ir/
-      - vllm/ir
-      - vllm/kernels
-      - vllm/logging_utils/torch_tensor.py
       - vllm/_aiter_ops.py
       - vllm/platforms/rocm.py
 
@@ -67,22 +64,15 @@ steps:
       depends_on:
       - image-build-amd
       source_file_dependencies:
-      - csrc/
-      - tests/kernels/core
-      - vllm/kernels/triton/
       - tests/kernels/test_top_k_per_row.py
       - vllm/model_executor/layers/indexer_topk.py
       - vllm/v1/attention/ops/rocm_aiter_mla_sparse.py
-      - tests/kernels/test_concat_mla_q.py
       - tests/kernels/test_rocm_fp32_router_gemm.py
       - vllm/model_executor/layers/fused_moe/router/gate_linear.py
       - vllm/model_executor/layers/fused_moe/router/rocm_fp32_router_gemm.py
       - vllm/model_executor/layers/rotary_embedding/
       - vllm/_aiter_ops.py
       - vllm/platforms/rocm.py
-      - tests/kernels/test_fused_qk_norm_rope_gate.py
-      - vllm/model_executor/layers/fused_qk_norm_rope.py
-      - tests/kernels/test_hierarchical_lm_head.py
       commands:
       - >-
         pytest -v -s
@@ -121,13 +111,11 @@ steps:
       depends_on:
       - image-build-amd
       source_file_dependencies:
-      - vllm/model_executor/layers/minimax_rms_norm/
       - vllm/model_executor/layers/fused_allreduce_gemma_rms_norm.py
       - vllm/distributed/
       - vllm/_aiter_ops.py
       - vllm/envs.py
       - vllm/platforms/rocm.py
-      - tests/kernels/core/test_minimax_reduce_rms.py
       - tests/kernels/core/test_fused_allreduce_gemma_rms_norm.py
       - tests/utils.py
       commands:
@@ -174,9 +162,6 @@ steps:
       depends_on:
       - image-build-amd
       source_file_dependencies:
-      - csrc/fused_deepseek_v4_qnorm_rope_kv_insert_kernel.cu
-      - vllm/models/deepseek_v4/common/ops/
-      - tests/kernels/test_fused_deepseek_v4_qnorm_rope_kv_insert.py
       - csrc/attention/dsa/topk/topk.cu
       - csrc/attention/dsa/topk/persistent_topk.cuh
       - csrc/attention/dsa/topk/sampled_topk.cuh
@@ -184,7 +169,6 @@ steps:
       - csrc/attention/dsa/topk/topk_histogram_4096_overflow.cuh
       - vllm/model_executor/layers/indexer_topk.py
       - vllm/v1/attention/ops/rocm_aiter_mla_sparse.py
-      - tests/kernels/test_top_k_per_row.py
       - vllm/platforms/rocm.py
       commands:
       - pytest -v -s tests/kernels/test_fused_deepseek_v4_qnorm_rope_kv_insert.py
@@ -327,9 +311,6 @@ steps:
       depends_on:
       - image-build-amd
       source_file_dependencies:
-      - csrc/
-      - vllm/
-      - tests/kernels/
       - vllm/platforms/rocm.py
 
 - label: ":nvidia: (B200) FLA Ops Kernels"
@@ -356,9 +337,6 @@ steps:
       depends_on:
       - image-build-amd
       source_file_dependencies:
-      - csrc/
-      - vllm/
-      - tests/kernels/
       - vllm/platforms/rocm.py
 
 - label: ":nvidia: (B200) MiniMax M3 MegaMoE"
@@ -415,10 +393,8 @@ steps:
       depends_on:
       - image-build-amd
       source_file_dependencies:
-      - vllm/models/minimax_m3/
       - vllm/transformers_utils/configs/minimax_m3.py
       - vllm/model_executor/models/config.py
-      - tests/models/minimax_m3/
       - vllm/platforms/rocm.py
 
 # Catch-all for test files at the tests/kernels root. This job collects
@@ -473,10 +449,6 @@ steps:
       depends_on:
       - image-build-amd
       source_file_dependencies:
-      - csrc/
-      - vllm/
-      - tests/kernels/
-      - tests/single_rank_group.py
       - vllm/platforms/rocm.py
       # Keep the ROCm exclusions from #50519: incompatible FlyDSL TurboQuant
       # and a CUDA source check whose files are absent from the AMD test image.
@@ -539,12 +511,7 @@ steps:
       depends_on:
       - image-build-amd
       source_file_dependencies:
-      - csrc/attention/
-      - csrc/core/vec_dtypes/
       - csrc/fused_minimax_m3_qknorm_rope_kv_insert_kernel.cu
-      - vllm/v1/attention
-      - vllm/model_executor/layers/attention
-      - tests/kernels/attention
       - tests/kernels/test_fused_minimax_m3_qknorm_rope_kv_insert.py
       - vllm/models/minimax_m3/common/indexer.py
       - vllm/models/minimax_m3/amd/ops/sparse_pa.py
@@ -588,10 +555,7 @@ steps:
       depends_on:
       - image-build-amd
       source_file_dependencies:
-      - vllm/v1/attention/ops/triton_unified_attention_diffkv.py
-      - vllm/v1/attention/backends/triton_attn_diffkv.py
       - tests/kernels/attention/test_triton_unified_attention.py
-      - tests/kernels/attention/test_triton_unified_attention_diffkv.py
       - vllm/platforms/rocm.py
       commands:
       - pytest -v -s tests/kernels/attention/test_triton_unified_attention_diffkv.py
@@ -699,10 +663,7 @@ steps:
       device: mi300_dpx
       timeout_in_minutes: 120
       source_file_dependencies:
-      - csrc/quantization/
-      - vllm/model_executor/layers/quantization
       - vllm/config/
-      - tests/kernels/quantization
       - tests/kernels/quantization/test_rocm_skinny_gemms.py
       - vllm/_aiter_ops.py
       - vllm/kernels/aiter_ops.py
@@ -753,16 +714,6 @@ steps:
       device: mi300_dpx
       timeout_in_minutes: 55
       source_file_dependencies:
-      - csrc/quantization/w8a8/cutlass/moe/
-      - csrc/moe/
-      - tests/kernels/moe
-      - tests/single_rank_group.py
-      - vllm/model_executor/layers/fused_moe/
-      - vllm/models/muse_spark/common/
-      - vllm/models/muse_spark/nvidia/
-      - vllm/distributed/device_communicators/
-      - vllm/envs.py
-      - vllm/config
       - vllm/_aiter_ops.py
       - vllm/platforms/rocm.py
       - csrc/rocm/
@@ -873,7 +824,6 @@ steps:
       - tests/kernels/moe/test_block_fp8.py
       - tests/kernels/quant_utils.py
       - tests/kernels/quantization/test_rocm_aiter_grouped_quant.py
-      - tests/kernels/quantization/test_block_fp8.py
       - tests/kernels/attention/test_rocm_triton_attn_dsv4.py
       - tests/kernels/quantization/test_w4a16_kernel_selection.py
       - tests/kernels/quantization/test_triton_w4a16.py
@@ -1061,11 +1011,9 @@ steps:
       - image-build-amd
       source_file_dependencies:
       - tests/kernels/quantization/test_nvfp4_emulation.py
-      - tests/kernels/quantization/nvfp4_utils.py
       - tests/conftest.py
       - vllm/model_executor/kernels/linear/
       - vllm/model_executor/layers/fused_moe/experts/nvfp4_emulation_moe.py
-      - vllm/model_executor/layers/fused_moe/oracle/nvfp4.py
       - vllm/model_executor/layers/fused_moe/utils.py
       - vllm/model_executor/layers/quantization/modelopt.py
       - vllm/model_executor/layers/quantization/utils/nvfp4_emulation_utils.py
@@ -1093,27 +1041,6 @@ steps:
   num_devices: 1
   depends_on:
   - arm64-image-build
-  source_file_dependencies:
-  - csrc/quantization/fp4/
-  - vllm/model_executor/layers/fused_moe/experts/cutlass_moe.py
-  - vllm/model_executor/layers/fused_moe/experts/flashinfer_cutlass_moe.py
-  - vllm/model_executor/layers/fused_moe/oracle/nvfp4.py
-  - vllm/model_executor/layers/quantization/utils/flashinfer_utils.py
-  - vllm/model_executor/layers/quantization/utils/nvfp4_emulation_utils.py
-  - vllm/model_executor/kernels/linear/
-  - vllm/utils/flashinfer.py
-  - vllm/platforms/cuda.py
-  - vllm/_custom_ops.py
-  - csrc/ops.h
-  - csrc/torch_bindings.cpp
-  - tests/kernels/utils.py
-  - tests/kernels/moe/utils.py
-  - tests/kernels/quantization/nvfp4_utils.py
-  - tests/kernels/quantization/test_silu_mul_nvfp4_quant.py
-  - tests/kernels/quantization/test_nvfp4_scaled_mm.py
-  - tests/kernels/quantization/test_flashinfer_nvfp4_scaled_mm.py
-  - tests/kernels/moe/test_nvfp4_moe.py
-  - tests/kernels/moe/test_flashinfer_moe.py
   commands:
     # Only cases that run sm_12x-specific FP4 kernels; B200 runs these files in full.
     - nvidia-smi
@@ -1155,7 +1082,6 @@ steps:
       depends_on:
       - image-build-amd
       source_file_dependencies:
-      - vllm/model_executor/layers/fused_moe/router/gate_linear.py
       - vllm/model_executor/layers/fused_moe/router/rocm_fp32_router_gemm.py
       - vllm/model_executor/layers/fused_moe/router/bf16x3_router_gemm_rocm.py
       - vllm/platforms/rocm.py
@@ -1241,9 +1167,6 @@ steps:
   num_devices: 1
   depends_on:
   - arm64-image-build
-  source_file_dependencies:
-  - vllm/model_executor/layers/fused_moe/fused_moe.py
-  - tests/kernels/moe/test_moe.py
   working_dir: "/vllm-workspace/"
   commands:
   - pytest -v -s tests/kernels/moe/test_moe.py
@@ -1302,14 +1225,6 @@ steps:
       working_dir: "/vllm-workspace/"
       depends_on:
       - image-build-amd
-      source_file_dependencies:
-      - csrc/moe/
-      - csrc/quantization/w8a8/cutlass/moe/
-      - vllm/model_executor/layers/fused_moe/
-      - tests/kernels/moe/test_deepep_moe.py
-      - vllm/_aiter_ops.py
-      - vllm/platforms/rocm.py
-      - vllm/envs.py
       commands:
       - pytest -v -s tests/kernels/moe/test_deepep_moe.py
 
@@ -1388,11 +1303,7 @@ steps:
       depends_on:
       - image-build-amd
       source_file_dependencies:
-      - csrc/moe/
       - csrc/rocm/
-      - tests/kernels/moe
-      - vllm/model_executor/layers/fused_moe/
-      - vllm/model_executor/layers/quantization/
       - vllm/distributed/
       - vllm/config/
       - vllm/forward_context.py
@@ -1434,11 +1345,7 @@ steps:
       amd_run_all_exclude_patterns:
       - csrc/
       source_file_dependencies:
-      - csrc/moe/
       - csrc/rocm/
-      - tests/kernels/moe
-      - vllm/model_executor/layers/fused_moe/
-      - vllm/model_executor/layers/quantization/
       - vllm/distributed/
       - vllm/config/
       - vllm/forward_context.py
@@ -1510,8 +1417,6 @@ steps:
       - tests/utils.py
       - tests/conftest.py
       - vllm/utils/torch_utils.py
-      - vllm/model_executor/layers/fused_moe/
-      - vllm/model_executor/layers/quantization/
       - vllm/models/deepseek_v41/quant_config.py
       - vllm/distributed/
       - vllm/config/

@@ -28,8 +28,6 @@ steps:
       - image-build-amd
       source_file_dependencies:
       - .buildkite/scripts/check-ray-compatibility.sh
-      - requirements/
-      - setup.py
       - vllm/platforms/rocm.py
       commands:
       - bash /vllm-workspace/.buildkite/scripts/check-ray-compatibility.sh

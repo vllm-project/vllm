@@ -53,14 +53,10 @@ steps:
       depends_on:
       - image-build-amd
       source_file_dependencies:
-      - vllm/model_executor/models/
       - vllm/model_executor/model_loader/
       - vllm/model_executor/layers/
       - vllm/v1/attention/backends/
       - vllm/v1/attention/selector.py
-      - tests/models/language/pooling/test_embedding.py
-      - tests/models/language/generation/test_common.py
-      - tests/models/language/pooling/test_classification.py
       - vllm/_aiter_ops.py
       - vllm/platforms/rocm.py
 - label: ":nvidia: (H200 MIG 35GB) Language Models (Hybrid)"
@@ -125,10 +121,6 @@ steps:
       working_dir: "/vllm-workspace/"
       depends_on:
       - image-build-amd
-      source_file_dependencies:
-      - vllm/
-      - "!vllm/distributed/kv_transfer/"
-      - tests/models/language/generation
       commands:
       - pytest -v -s tests/models/language/generation -m hybrid_model -k 'granite-4.0-tiny-preview'
 
@@ -138,13 +130,6 @@ steps:
   automatic_shard: true
   timeout_in_minutes: 80
   optional: true
-  source_file_dependencies:
-  - vllm/
-  - "!vllm/distributed/kv_transfer/"
-  - tests/models/language/generation
-  - .buildkite/scripts/check-hybrid-test-deps.py
-  - tools/build_hybrid_test_wheels.sh
-  - requirements/build/hybrid-test-deps.txt
   working_dir: "/vllm-workspace/"
   commands:
     # docker/Dockerfile prebuilds these exact CUDA extensions in the test image.
@@ -179,10 +164,6 @@ steps:
   timeout_in_minutes: 30
   device: h200_18gb
   optional: true
-  source_file_dependencies:
-  - vllm/
-  - "!vllm/distributed/kv_transfer/"
-  - tests/models/language/generation_ppl_test
   working_dir: "/vllm-workspace/"
   commands:
     - pytest -v -s tests/models/language/generation_ppl_test
@@ -195,23 +176,6 @@ steps:
       timeout_in_minutes: 65
       depends_on:
       - image-build-amd
-      source_file_dependencies:
-      - vllm/models/qwen3_5/
-      - vllm/model_executor/models/qwen3_5.py
-      - vllm/model_executor/models/qwen3_5_mtp.py
-      - vllm/model_executor/models/qwen3.py
-      - vllm/model_executor/models/qwen3_next.py
-      - vllm/model_executor/models/qwen3_next_mtp.py
-      - vllm/third_party/flash_linear_attention/ops/
-      - vllm/_aiter_ops.py
-      - vllm/v1/attention/backends/triton_attn.py
-      - vllm/v1/attention/backends/rocm_attn.py
-      - vllm/v1/attention/backends/rocm_aiter_unified_attn.py
-      - vllm/v1/attention/backends/rocm_aiter_fa.py
-      - vllm/v1/attention/backends/flex_attention.py
-      - vllm/v1/attention/ops/
-      - vllm/platforms/rocm.py
-      - tests/models/language/generation_ppl_test
 
 - label: ":nvidia: (H200 MIG 35GB) [Nightly] Language Models (Extended Pooling)"
   device: h200_35gb
@@ -219,10 +183,6 @@ steps:
   automatic_shard: true
   timeout_in_minutes: 120
   optional: true
-  source_file_dependencies:
-  - vllm/
-  - "!vllm/distributed/kv_transfer/"
-  - tests/models/language/pooling
   working_dir: "/vllm-workspace/"
   commands:
     # Per-test timeout: a hung test fails with a stack dump instead of holding
@@ -247,10 +207,6 @@ steps:
   timeout_in_minutes: 68
   device: h200_35gb
   optional: true
-  source_file_dependencies:
-  - vllm/
-  - "!vllm/distributed/kv_transfer/"
-  - tests/models/language/pooling_mteb_test
   working_dir: "/vllm-workspace/"
   commands:
     - pytest -v -s tests/models/language/pooling_mteb_test

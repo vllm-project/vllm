@@ -25,9 +25,6 @@ steps:
       depends_on:
       - image-build-amd
       source_file_dependencies:
-      - vllm/distributed/ec_transfer/
-      - vllm/entrypoints/scale_out/
-      - tests/entrypoints/e2e/scale_out/ec_integration/
       - vllm/platforms/rocm.py
       env:
         VLLM_WORKER_MULTIPROC_METHOD: "spawn"

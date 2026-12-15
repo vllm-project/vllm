@@ -35,8 +35,6 @@ steps:
       working_dir: "/vllm-workspace/"
       timeout_in_minutes: 85
       source_file_dependencies:
-      - vllm/lora
-      - tests/lora
       - vllm/platforms/rocm.py
       depends_on:
       - image-build-amd
@@ -85,11 +83,7 @@ steps:
       depends_on:
       - image-build-amd
       source_file_dependencies:
-      - vllm/lora
-      - vllm/model_executor/layers/fused_moe/
-      - vllm/model_executor/models/transformers/moe.py
       - vllm/platforms/rocm.py
-      - tests/lora
       commands:
       - export VLLM_WORKER_MULTIPROC_METHOD=spawn
       # expandable_segments breaks custom all-reduce IPC on ROCm.

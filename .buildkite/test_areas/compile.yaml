@@ -27,9 +27,6 @@ steps:
       depends_on:
       - image-build-amd
       source_file_dependencies:
-      - vllm/compilation/
-      - vllm/model_executor/layers
-      - tests/compile/passes/distributed/
       - vllm/_aiter_ops.py
       - vllm/platforms/rocm.py
       commands:
@@ -78,7 +75,6 @@ steps:
       depends_on:
       - image-build-amd
       source_file_dependencies:
-      - vllm/compilation/
       - vllm/model_executor/layers/
       - vllm/v1/attention/
       - vllm/distributed/
@@ -128,11 +124,6 @@ steps:
       depends_on:
       - image-build-amd
       source_file_dependencies:
-      - csrc/quantization/
-      - vllm/model_executor/
-      - vllm/v1/attention/
-      - vllm/compilation/
-      - tests/compile/fusions_e2e/
       - vllm/_aiter_ops.py
       - vllm/platforms/rocm.py
       commands:
@@ -169,11 +160,6 @@ steps:
       depends_on:
       - image-build-amd
       source_file_dependencies:
-      - csrc/quantization/
-      - vllm/model_executor/
-      - vllm/v1/attention/
-      - vllm/compilation/
-      - tests/compile/fusions_e2e/
       - vllm/_aiter_ops.py
       - vllm/platforms/rocm.py
       commands:
@@ -214,13 +200,6 @@ steps:
       depends_on:
       - image-build-amd
       source_file_dependencies:
-      - csrc/quantization/
-      - vllm/compilation/
-      - vllm/model_executor/layers/layernorm.py
-      - vllm/model_executor/layers/activation.py
-      - vllm/model_executor/layers/attention/attention.py
-      - vllm/model_executor/layers/quantization/input_quant_fp8.py
-      - tests/compile/fusions_e2e/
       - vllm/_aiter_ops.py
       - vllm/platforms/rocm.py
       commands:
@@ -251,15 +230,6 @@ steps:
       working_dir: "/vllm-workspace/"
       depends_on:
       - image-build-amd
-      source_file_dependencies:
-      - .buildkite/test_areas/compile.yaml
-      - csrc/quantization/
-      - vllm/compilation/
-      - vllm/model_executor/
-      - vllm/v1/attention/
-      - vllm/_aiter_ops.py
-      - vllm/platforms/rocm.py
-      - tests/compile/fusions_e2e/
       commands:
       - amd-smi
       - pytest -v -s tests/compile/fusions_e2e/test_tp1_quant.py -k "test_tp1_fp8_fusions and inductor_partition and not +rms_norm and not True and ((Llama-3 and TRITON_ATTN) or (Qwen3-30B and +quant_fp8 and TRITON_ATTN) or (DeepSeek-Coder and +quant_fp8 and TRITON_MLA))"
@@ -294,12 +264,7 @@ steps:
       amd_run_all_exclude_patterns:
       - csrc/
       source_file_dependencies:
-      - csrc/quantization/
-      - vllm/compilation/
       - vllm/distributed/
-      - vllm/model_executor/
-      - vllm/v1/attention/
-      - tests/compile/fusions_e2e/
       - vllm/_aiter_ops.py
       - vllm/platforms/rocm.py
       - csrc/core/
@@ -391,16 +356,13 @@ steps:
       amd_run_all_exclude_patterns:
       - csrc/
       source_file_dependencies:
-      - vllm/compilation/
       - vllm/model_executor/
       - vllm/distributed/
       - vllm/v1/attention/
       - vllm/_aiter_ops.py
       - vllm/platforms/rocm.py
-      - tests/compile/fusions_e2e/
       - tests/utils.py
       - tests/conftest.py
-      - csrc/quantization/
       - csrc/core/
       - csrc/cache_kernels.cu
       - csrc/concat_mla_q.cuh
@@ -450,16 +412,11 @@ steps:
       depends_on:
       - image-build-amd
       source_file_dependencies:
-      - vllm/compilation/
-      - vllm/model_executor/
       - vllm/distributed/
-      - vllm/v1/attention/
       - vllm/_aiter_ops.py
       - vllm/platforms/rocm.py
-      - tests/compile/fusions_e2e/
       - tests/utils.py
       - tests/conftest.py
-      - csrc/quantization/
       commands:
       # Dummy-weight rewrite coverage; trained FP8 AR/RMS equivalence is unresolved.
       # TODO: FP4 output-quant and trained MXFP4 AR/RMS fusion remain unsupported.
@@ -477,14 +434,6 @@ steps:
   working_dir: /vllm-workspace/
   depends_on:
   - image-build-amd
-  source_file_dependencies:
-  - vllm/compilation/
-  - vllm/model_executor/layers
-  - tests/compile/fusions_e2e/
-  - vllm/_aiter_ops.py
-  - vllm/platforms/rocm.py
-  - csrc/quantization/
-  - vllm/v1/attention/
   commands:
   - export VLLM_TEST_CLEAN_GPU_MEMORY=1
   - pytest -v -s tests/compile/fusions_e2e/test_tp2_ar_rms.py::test_tp2_ar_rms_fusions -k "inductor_partition"
@@ -500,14 +449,6 @@ steps:
   working_dir: /vllm-workspace/
   depends_on:
   - image-build-amd
-  source_file_dependencies:
-  - vllm/compilation/
-  - vllm/model_executor/layers
-  - tests/compile/fusions_e2e/
-  - vllm/_aiter_ops.py
-  - vllm/platforms/rocm.py
-  - csrc/quantization/
-  - vllm/v1/attention/
   commands:
   - export VLLM_TEST_CLEAN_GPU_MEMORY=1
   - pytest -v -s tests/compile/fusions_e2e/test_tp2_ar_rms.py::test_tp2_ar_rms_fusions -k "dynamo_partition"

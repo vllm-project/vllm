@@ -25,10 +25,6 @@ steps:
       no_gpu: true
       working_dir: /vllm-workspace/
       source_file_dependencies:
-      - .buildkite/check-torch-abi.py
-      - csrc/
-      - cmake/
-      - setup.py
       - vllm/platforms/rocm.py
       commands:
       - python3 /vllm-workspace/.buildkite/check-torch-abi.py
