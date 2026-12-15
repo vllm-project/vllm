@@ -97,19 +97,20 @@ kept record names it as parent, and for 64 event-carrying batches after the
 block was last resident, because an offload store can land after the GPU copy
 is gone.
 
-A snapshot replays the records as events:
+The snapshot stores parents before their children. For each cache spec that
+supplied the block's tokens, the first store includes the tokens and counts
+as one reference in a live scope of that group. If the group has no live
+scope, the snapshot emits a temporary store in the group's GPU scope so
+consumers can resolve the block's descendants.
 
-1. Store every block it can rebuild, parents first, with its tokens: a live
-   block in one of its live scopes, a dead block in its group's GPU scope.
-2. Remove the dead blocks.
-3. Store each live block again by hash, without tokens, until every scope has
-   its exact count.
-4. Remove the first store of each live block.
+After storing the descendants, the snapshot adds any remaining references
+by hash, without tokens, then removes only the temporary copies. Consumers
+that track a set of resident blocks and consumers that count references
+both recover the live blocks in each scope.
 
-A consumer that counts references per scope and hash ends with the exact live
-state, also when it forgets a hash once nothing holds it. `AllBlocksCleared`
-from the GPU block pool clears GPU residency; offloaded blocks and their
-metadata stay. Consumers must treat the live stream the same way.
+`AllBlocksCleared` from the GPU block pool clears GPU residency. Offloaded
+blocks and their metadata stay. Consumers must treat the live stream the
+same way.
 
 KV cache groups with the same block size share one record per hash. Groups
 that skip null or masked blocks, such as sliding-window or Mamba groups, list

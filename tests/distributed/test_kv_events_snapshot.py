@@ -455,6 +455,17 @@ class RouterModel:
         return frozenset((h, self.keys.get(h)) for _, h in +self.refs)
 
 
+def apply_to_set(events, blocks):
+    """Track residency by scope and hash without counting references."""
+    for e in events:
+        if isinstance(e, BlockStored):
+            blocks.update((RouterModel.scope(e), h) for h in e.block_hashes)
+        elif isinstance(e, BlockRemoved):
+            blocks.difference_update((RouterModel.scope(e), h) for h in e.block_hashes)
+        else:
+            blocks.difference_update({key for key in blocks if key[0][0] == "gpu"})
+
+
 def test_dead_alias_does_not_remove_live_block():
     """Hashes whose inputs differ only where the consumer does not look
     share a consumer key; removing the dead one must not evict the live one."""
@@ -577,9 +588,10 @@ def test_window_group_naming_a_block_does_not_conflict(window_first):
 
 
 def test_residency_stores_name_their_group_kind():
-    """Groups of one cache spec teach a block once. The other groups only get
-    token-less residency stores, which carry the group's kind so a joining
-    consumer that learns kinds from stores can classify them."""
+    """Groups of one cache spec teach a block once, and that store counts as
+    its residency there. The other groups only get token-less residency
+    stores, which carry the group's kind so a joining consumer that learns
+    kinds from stores can classify them."""
     history = []
     for group in (0, 1):
         event = stored([1, 2], group=group)
@@ -594,11 +606,8 @@ def test_residency_stores_name_their_group_kind():
         for e in exported
         if isinstance(e, BlockStored)
     }
-    assert kinds == {
-        (0, True, "full_attention"),
-        (0, False, "full_attention"),
-        (1, False, "full_attention"),
-    }
+    assert kinds == {(0, True, "full_attention"), (1, False, "full_attention")}
+    assert not any(isinstance(e, BlockRemoved) for e in exported)
 
 
 def cache_history(
@@ -781,16 +790,21 @@ def test_snapshot_then_live_follows_the_full_stream(variant, seed):
         exact, router = RouterModel(forget=False), RouterModel(strict=False)
         exact.apply(exported)
         router.apply(exported)
-        state, resolved, _ = states[cut]
+        blocks = set()
+        apply_to_set(exported, blocks)
+        state, resolved, refs = states[cut]
         assert (exact.state(), exact.resolved()) == (state, resolved)
         assert router.state() == state
+        assert blocks == set(refs)
         end = carrying[min(n + follow, len(carrying) - 1)]
         for events in history[cut + 1 : end + 1]:
             exact.apply(events)
             router.apply(events)
+            apply_to_set(events, blocks)
         state, resolved, refs = states[end]
         assert (exact.state(), exact.resolved()) == (state, resolved)
         assert router.entries <= state[0] and router.refs <= refs
+        assert blocks == set(refs)
 
 
 @pytest.mark.parametrize("seed", range(3))

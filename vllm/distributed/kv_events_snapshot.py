@@ -380,18 +380,13 @@ class KVCacheSnapshot:
     def export(
         self, max_blocks_per_event: int = 1024
     ) -> Iterator[BlockStored | BlockRemoved]:
-        """Teach every retained block, clear the dead, then set live residency.
+        """Rebuild live residency with ordinary stores and removals.
 
-        Each rebuildable block is stored with its tokens, parents first, once
-        per cache spec that stated them, in a group of that spec: a live scope
-        of the group if there is one, else the group's GPU scope. Dead blocks
-        are removed again. Token-less stores then bring every live scope to its
-        exact count, and a last removal drops the teaching store of each live
-        block. The consumer counts references per scope and hash, so that
-        removal never evicts, a live block keeps its engine hash resolvable
-        throughout, and a dead block the consumer keys like a live one is
-        removed before the live residency is set. Blocks that cannot be
-        rebuilt, and their descendants, are left out.
+        Store parents before children, once per cache spec that supplied
+        tokens. Count each store toward residency in a live scope of that
+        group. If the group has no live scope, keep a temporary GPU copy
+        until all descendants and remaining references have been stored.
+        Skip blocks that cannot be rebuilt and their descendants.
         """
         # Most blocks have one child, so only branch points allocate a list.
         first_child: dict[ExternalBlockHash, ExternalBlockHash] = {}
@@ -408,12 +403,12 @@ class KVCacheSnapshot:
         # a consumer can ignore the stores of a group's kind (sliding window,
         # Mamba).
         live_scope: dict[tuple[ExternalBlockHash, int | None], _Scope] = {}
-        for live_key in self._live:
-            h, group = live_key[1], live_key[0][1]
+        live_by_hash: dict[ExternalBlockHash, list[tuple[_Scope, int]]] = {}
+        for (scope, h), count in self._live.items():
+            live_by_hash.setdefault(h, []).append((scope, count))
             record = self._records[h]
-            if group == record.group or group in record.spec_groups:
-                live_scope.setdefault((h, group), live_key[0])
-        live = {h for _, h in self._live}
+            if scope[1] == record.group or scope[1] in record.spec_groups:
+                live_scope.setdefault((h, scope[1]), scope)
 
         def buildable(h: ExternalBlockHash) -> bool:
             record = self._records[h]
@@ -425,6 +420,9 @@ class KVCacheSnapshot:
                 live_scope.get((h, group)) or (MEDIUM_GPU, group, None, None)
                 for group in (record.group, *record.spec_groups)
             )
+
+        def has_transient_copy(h: ExternalBlockHash) -> bool:
+            return any((scope, h) not in self._live for scope in scopes(h))
 
         def attrs(h: ExternalBlockHash) -> tuple:
             record = self._records[h]
@@ -467,80 +465,92 @@ class KVCacheSnapshot:
                     lookahead_token_ids=lookahead,
                 )
 
-        def removals(hashes: Iterator[ExternalBlockHash]) -> Iterator[BlockRemoved]:
-            scoped: dict[_Scope, list[ExternalBlockHash]] = {}
-            for h in hashes:
-                for scope in scopes(h):
-                    scoped.setdefault(scope, []).append(h)
-            for (medium, group, locality, ownership), blocks in scoped.items():
-                for start in range(0, len(blocks), max_blocks_per_event):
+        def residency(
+            refs: dict[_Scope, list[tuple[ExternalBlockHash, int]]],
+        ) -> Iterator[BlockStored]:
+            """Emit one token-less store per outstanding reference, in rounds."""
+            for (medium, group, locality, ownership), pending in refs.items():
+                kind, window = self._groups.get(group, (None, None))
+                round_ = 0
+                while pending:
+                    hashes = [h for h, _ in pending]
+                    for start in range(0, len(hashes), max_blocks_per_event):
+                        yield BlockStored(
+                            block_hashes=hashes[start : start + max_blocks_per_event],
+                            parent_block_hash=None,
+                            token_ids=[],
+                            block_size=0,
+                            lora_id=None,
+                            medium=medium,
+                            lora_name=None,
+                            group_idx=group,
+                            kv_cache_spec_kind=kind,
+                            kv_cache_spec_sliding_window=window,
+                            locality=locality,
+                            ownership=ownership,
+                        )
+                    round_ += 1
+                    pending = [(h, count) for h, count in pending if count > round_]
+
+        def finish(
+            blocks: list[ExternalBlockHash],
+        ) -> Iterator[BlockStored | BlockRemoved]:
+            """Restore remaining references before removing temporary copies."""
+            refs: dict[_Scope, list[tuple[ExternalBlockHash, int]]] = {}
+            removed: dict[_Scope, list[ExternalBlockHash]] = {}
+            for h in blocks:
+                taught = scopes(h)
+                for scope, count in live_by_hash.get(h, ()):
+                    remaining = count - (scope in taught)
+                    if remaining:
+                        refs.setdefault(scope, []).append((h, remaining))
+                for scope in taught:
+                    if (scope, h) not in self._live:
+                        removed.setdefault(scope, []).append(h)
+            yield from residency(refs)
+            for (medium, group, locality, ownership), hashes in removed.items():
+                for start in range(0, len(hashes), max_blocks_per_event):
                     yield BlockRemoved(
-                        block_hashes=blocks[start : start + max_blocks_per_event],
+                        block_hashes=hashes[start : start + max_blocks_per_event],
                         medium=medium,
                         group_idx=group,
                         locality=locality,
                         ownership=ownership,
                     )
 
-        included: set[ExternalBlockHash] = set()
-        stack = [h for h in reversed(roots) if buildable(h)]
+        def ordered(hashes: list[ExternalBlockHash]) -> list[ExternalBlockHash]:
+            # Pop temporary copies first. A router may map a dead sibling
+            # and a live one to the same key, so remove the dead one first.
+            return sorted(filter(buildable, hashes), key=has_transient_copy)
+
+        stack: list[tuple[bool, list[ExternalBlockHash]]] = [
+            (False, [h]) for h in ordered(roots)
+        ]
         while stack:
-            h = stack.pop()
-            blocks = [h]
+            done, blocks = stack.pop()
+            if done:
+                yield from finish(blocks)
+                continue
+            h = blocks[0]
             key = attrs(h)
+            children: list[ExternalBlockHash] = []
             while True:
-                included.add(h)
                 child = first_child.get(h)
                 if child is None:
                     break
                 if h in more_children:
-                    stack.extend(
-                        c for c in reversed([child, *more_children[h]]) if buildable(c)
-                    )
+                    children = [child, *more_children[h]]
                     break
                 if not buildable(child):
                     break
                 if attrs(child) != key or len(blocks) == max_blocks_per_event:
-                    stack.append(child)
+                    children = [child]
                     break
                 blocks.append(child)
                 h = child
             yield from segments(blocks)
-
-        yield from removals(h for h in included if h not in live)
-
-        # Every live scope reaches its exact count, one reference per round.
-        refs: dict[_Scope, list[tuple[ExternalBlockHash, int]]] = {}
-        for (live_scope_key, h), count in self._live.items():
-            if h in included:
-                refs.setdefault(live_scope_key, []).append((h, count))
-        for (medium, group, locality, ownership), owed in refs.items():
-            kind, window = self._groups.get(group, (None, None))
-            round_ = 0
-            while owed:
-                hashes = [h for h, _ in owed]
-                for start in range(0, len(hashes), max_blocks_per_event):
-                    # The shape of an offloading placeholder store: the
-                    # consumer resolves each hash. The group's kind lets a
-                    # consumer that has not seen the group classify it.
-                    yield BlockStored(
-                        block_hashes=hashes[start : start + max_blocks_per_event],
-                        parent_block_hash=None,
-                        token_ids=[],
-                        block_size=0,
-                        lora_id=None,
-                        medium=medium,
-                        lora_name=None,
-                        group_idx=group,
-                        kv_cache_spec_kind=kind,
-                        kv_cache_spec_sliding_window=window,
-                        locality=locality,
-                        ownership=ownership,
-                    )
-                round_ += 1
-                owed = [(h, count) for h, count in owed if count > round_]
-
-        yield from removals(h for h in live if h in included)
+            stack.append((True, blocks))
+            stack.extend((False, [c]) for c in ordered(children))
 
 
 class KVEventSnapshotRecorder:
