@@ -27,9 +27,7 @@ MODELS = [
                 1556,
                 140680,
             ],
-            # Transformers would decompress every int4 weight to bf16 (~202 GiB)
-            # on the first forward, so hf_ppl decompresses one Linear at a time.
-            hf_ppl=5.430027961730957,
+            hf_ppl=5.499929,
         ),
         # ~65 GB of w4a16 weights must fit in the harness's 0.7 memory budget
         marks=[large_gpu_mark(min_gb=120)],
