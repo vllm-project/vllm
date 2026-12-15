@@ -256,6 +256,7 @@ class Mxfp4OnlineMoEMethod(OnlineMoEMethodBase):
         w13, w2, w13_scale, w2_scale, w13_bias, w2_bias = (
             convert_weight_to_mxfp4_moe_kernel_format(
                 mxfp4_backend=self.mxfp4_backend,
+                experts_cls=self.experts_cls,
                 layer=layer,
                 w13_weight=w13,
                 w2_weight=w2,
@@ -263,8 +264,6 @@ class Mxfp4OnlineMoEMethod(OnlineMoEMethodBase):
                 w2_weight_scale=w2_scale,
                 w13_bias=w13_bias,
                 w2_bias=w2_bias,
-                activation=self.moe.activation,
-                use_separated_a4w4=self.moe.use_mxfp4_w4a4_dsv4,
                 activation_quant_key=self.moe_activation_override,
                 requested_activation_key=self.activation_quant_key,
             )
