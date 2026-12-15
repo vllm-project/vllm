@@ -1496,6 +1496,10 @@ class TestHasPendingWork:
             connector_scheduler.manager = manager
             connector_scheduler._job_statuses = {}
             connector_scheduler._reset_fence = {}
+            connector_scheduler._block_pool = None
+            connector_scheduler._pending_prefetch_hints = []
+            connector_scheduler._prefetch_jobs = {}
+            connector_scheduler._prefetch_seq = 0
             connector_scheduler._manager_results = _ManagerResults(
                 pending=manager.on_schedule_end(
                     ScheduleEndContext(
@@ -1564,6 +1568,10 @@ class TestHasPendingWork:
             connector_scheduler.manager = manager
             connector_scheduler._job_statuses = {}
             connector_scheduler._reset_fence = {}
+            connector_scheduler._block_pool = None
+            connector_scheduler._pending_prefetch_hints = []
+            connector_scheduler._prefetch_jobs = {}
+            connector_scheduler._prefetch_seq = 0
             connector_scheduler._manager_results = _ManagerResults(
                 pending=manager.on_schedule_end(
                     ScheduleEndContext(
