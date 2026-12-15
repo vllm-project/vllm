@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """XPU DeepSeek-V4.1 text model.
 
-Follows the SM120 execution path of ``nvidia/model.py`` (delayed / shifted
+Follows the SM120 execution path of `nvidia/model.py` (delayed / shifted
 mHC without the SM100 overlap stream, dense indexer, Engram) with the V4.0
 XPU MoE. Text only: vision-tower weights are dropped.
 """
@@ -172,7 +172,7 @@ class DeepseekV41XPUDecoderLayer(nn.Module):
         pre_mix: torch.Tensor | None = None,
         x: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """``mhc_pre_delayed_tilelang`` (SM120 pre) with the fused RMSNorm."""
+        """`mhc_pre_delayed_tilelang` (SM120 pre) with the fused RMSNorm."""
         if _DEEPKLOX_AVAILABLE:
             assert x is None
             return xpu_ops.mhc_pre_delayed(
@@ -222,7 +222,7 @@ class DeepseekV41XPUDecoderLayer(nn.Module):
         pre_mix: torch.Tensor | None,
         capture_aux: bool = False,
     ) -> tuple[torch.Tensor, ...]:
-        """``mhc_shifted_post_pre`` on SM120: post, then the delayed pre."""
+        """`mhc_shifted_post_pre` on SM120: post, then the delayed pre."""
         if _DEEPKLOX_AVAILABLE:
             residual, post_mix, res_mix, layer_input, next_pre = (
                 xpu_ops.mhc_fused_post_pre_delayed(
@@ -362,7 +362,7 @@ class DeepseekV41XPUDecoderLayer(nn.Module):
         res_mix: torch.Tensor,
         residual: torch.Tensor,
     ) -> None:
-        """Write the KV ``forward`` would for the replay layers' inputs, skipping
+        """Write the KV `forward` would for the replay layers' inputs, skipping
         the rest of the layer; the replay batch then reruns its rows."""
         # The replay batch rules out Engram here.
         assert self.engram is None
@@ -392,7 +392,6 @@ class DeepseekV41XPUModel(nn.Module, EagleModelMixin):
         self.quant_config = vllm_config.quant_config
         self.vocab_size = config.vocab_size
         self.hc_mult = config.hc_mult
-        self.hc_dim = self.hc_mult * config.hidden_size
         self.rms_norm_eps = config.rms_norm_eps
 
         # Three aux streams shared by every layer, matching the CUDA model.
@@ -514,7 +513,7 @@ class DeepseekV41XPUModel(nn.Module, EagleModelMixin):
             )
 
     def _decoder_replay_supported(self, vllm_config: VllmConfig, cut: int) -> bool:
-        """Whether this rank may replay from layer ``cut`` on; warns when not."""
+        """Whether this rank may replay from layer `cut` on; warns when not."""
         parallel_config = vllm_config.parallel_config
         spec_config = vllm_config.speculative_config
         draft_config = spec_config.draft_model_config if spec_config else None
@@ -572,7 +571,7 @@ class DeepseekV41XPUModel(nn.Module, EagleModelMixin):
     def _uses_engram_dp(self) -> bool:
         """True when a local Engram table is sharded on the Engram DP group.
 
-        The embedding decides (today: ``cpu_offload`` and ``dp_size > 1``).
+        The embedding decides (today: `cpu_offload` and `dp_size > 1`).
         Hash gather and dummy participation follow that one flag.
         """
         for layer in self.layers:
@@ -789,7 +788,7 @@ class DeepseekV41XPUModel(nn.Module, EagleModelMixin):
         res_mix: torch.Tensor,
         residual: torch.Tensor,
     ) -> tuple[torch.Tensor, ...]:
-        """Layers ``decoder_replay_start``.. on the given rows; returns their output,
+        """Layers `decoder_replay_start`.. on the given rows; returns their output,
         the last FFN's pre-mix and the aux hidden states they capture."""
         aux_hidden_by_layer: dict[int, torch.Tensor] = {}
         hidden_states, residual, post_mix, res_mix, pre_mix = self._run_layers(
@@ -954,8 +953,8 @@ class DeepseekV41XPUModel(nn.Module, EagleModelMixin):
 
 
 def _linear_scale_param_name(vllm_config: VllmConfig, expert_dtype: str) -> str:
-    """Native MXFP8 ([32, 32] + FP4 experts) linears register ``weight_scale``;
-    block-FP8 linears register ``weight_scale_inv``."""
+    """Native MXFP8 ([32, 32] + FP4 experts) linears register `weight_scale`;
+    block-FP8 linears register `weight_scale_inv`."""
     use_mxfp8 = (
         getattr(vllm_config.quant_config, "weight_block_size", None) == [32, 32]
         and expert_dtype == "fp4"
@@ -1000,7 +999,9 @@ def _make_deepseek_v41_weights_mapper(
     )
 
 
-class DeepseekV41ForCausalLM(nn.Module, SupportsPP, SupportsEagle3):
+class DeepseekV41ForCausalLM(  # unref: ignore[unused-class]
+    nn.Module, SupportsPP, SupportsEagle3
+):
     """Text-only DeepSeek-V4.1 on XPU."""
 
     packed_modules_mapping = {
@@ -1052,7 +1053,7 @@ class DeepseekV41ForCausalLM(nn.Module, SupportsPP, SupportsEagle3):
     @property
     def token_lookback_depth(self) -> int:
         """Tokens before a chunk start the engram hash needs; the model runner
-        passes them as ``lookback_token_ids``."""
+        passes them as `lookback_token_ids`."""
         engram_hash = self.model.engram_hash
         return engram_hash.lookback_depth if engram_hash is not None else 0
 

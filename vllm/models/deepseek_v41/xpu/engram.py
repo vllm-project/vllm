@@ -3,19 +3,19 @@
 """XPU Engram with NV's CPU-offloaded table.
 
 The table lives in pinned host memory and is read through a UVA view, as on
-NVIDIA (``engram_config.cpu_offload``, default on). When that flag is on and
+NVIDIA (`engram_config.cpu_offload`, default on). When that flag is on and
 the node-local Engram DP group is larger than one, each rank pins only its
 hash heads and the forward exchanges ids and rows. Device-resident tables
-(``cpu_offload=False``) remain replicated across DP ranks. CPU-offloaded
+(`cpu_offload=False`) remain replicated across DP ranks. CPU-offloaded
 lookups run on a side stream joined before the layer consumes the rows,
 matching NVIDIA. NVIDIA's cudaHostRegister (THP / DP-shared) paths are not
-available on XPU. ``nvidia/engram.py`` itself cannot be imported in XPU workers
+available on XPU. `nvidia/engram.py` itself cannot be imported in XPU workers
 (CUDA-typed class annotations).
 """
 
 import contextlib
 import types
-from collections.abc import Iterator
+from collections.abc import Generator
 
 import torch
 
@@ -30,7 +30,7 @@ from vllm.utils.torch_utils import get_accelerator_view_from_cpu_tensor
 
 
 @contextlib.contextmanager
-def _xpu_device_properties() -> Iterator[None]:
+def _xpu_device_properties() -> Generator[None, None, None]:
     # The embedding sizes its lookup grid from CUDA's SM count.
     orig = torch.cuda.get_device_properties
 
@@ -48,7 +48,7 @@ def _xpu_device_properties() -> Iterator[None]:
 
 class ParallelEngramEmbedding(BaseParallelEngramEmbedding):
     """TP-sharded table, optionally in pinned host memory read through UVA
-    (the CPU-offload subset of ``nvidia/engram.py``)."""
+    (the CPU-offload subset of `nvidia/engram.py`)."""
 
     def __init__(
         self,
