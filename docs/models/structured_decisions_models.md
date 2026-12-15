@@ -647,3 +647,53 @@ layout the checkpoint's `config.json` names under the same key, which
   tokens. Lengths that are not two or more positive integers return 400, as
   does any `segment_lengths` on a server that does not run packed reads.
   Lengths that do not sum to the prompt length are read as a plain prompt.
+
+#### Sparse reads
+
+A sparse read is a faster, approximate read of a long prompt with the same
+checkpoint and no other weights. It is off unless the checkpoint's
+`config.json`, or `--hf-overrides` for a server, sets `decision_sparse_read`:
+
+```bash
+vllm serve <model> --max-num-batched-tokens <tokens> \
+  --hf-overrides '{"decision_sparse_read": {"enabled": true}}'
+```
+
+The layers up to `layer` read every token of the prompt. The later layers
+read only these tokens, at their positions in the prompt: the prompt through
+the state key and the first `window` state tokens, the last `window` state
+tokens and everything after the state, and the remaining state tokens on which
+the question puts the most attention in layer `layer`, `keep` state tokens in
+all.
+
+`keep` is 2048 by default and can be changed with the other keys, for example
+to read 4096 state tokens:
+
+```bash
+vllm serve <model> --max-num-batched-tokens <tokens> \
+  --hf-overrides '{"decision_sparse_read": {"enabled": true, "keep": 4096}}'
+```
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `enabled` | `false` | Read long prompts sparsely. |
+| `layer` | `15` | The last layer that reads every token. Its attention ranks the state tokens. |
+| `keep` | `2048` | The state tokens that the later layers read. |
+| `window` | `256` | The state tokens always read at each end of the state. |
+| `state_marker`, `question_marker` | from the tokenizer | The token ids of `{"state":` and of `"question":`. |
+
+- A sparse read is not the same read as the dense one, so its answers can
+  differ on prompts whose state has more than `keep` tokens. A prompt whose
+  state has at most `keep` tokens is read dense, with the same answer as a
+  server without the key.
+- The state of a plain read runs from the first `{"state":` to the last
+  `"question":`; a prompt without both is read dense. In a
+  [packed read](#attention-layout) the state is the shared tokens, which every
+  question's tokens rank, and each question keeps all its tokens.
+- A prompt that asks for prompt logprobs before the last `window` state
+  tokens, and a step that replays a full CUDA graph, are read dense.
+- A server with the key runs the encoder-only layers on FLASH_ATTN. It does
+  not start with `decision_block_causal`, LoRA, tensor or pipeline
+  parallelism, another attention backend for the encoder-only layers, a
+  `--dtype` other than float16 and bfloat16, a `sliding_window`, or without
+  FlashAttention.
