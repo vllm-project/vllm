@@ -22,10 +22,10 @@ from vllm.model_executor.layers.mamba.ops.mamba_ssm import (
 )
 from vllm.model_executor.layers.mamba.ops.ssu_tuning import (
     NUM_WARPS_CHOICES,
+    SSUShape,
     SSUTuningCase,
     block_size_m_choices,
     tune_ssu_case,
-    valid_request_batches,
     validate_ssu_config,
 )
 from vllm.model_executor.warmup import mamba_ssu_autotune
@@ -38,7 +38,7 @@ from vllm.v1.worker.gpu.shutdown import free_before_shutdown
 
 pytestmark = pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="GPU")
 
-SHAPE = mamba_ssu_autotune.SSUShape(
+SHAPE = SSUShape(
     headdim=64,
     dstate=16,
     nheads=8,
@@ -47,20 +47,14 @@ SHAPE = mamba_ssu_autotune.SSUShape(
     state_dtype=torch.float32,
 )
 
-CASE = SSUTuningCase(
-    batch=4,
-    nheads=8,
-    headdim=64,
-    dstate=16,
-    ngroups=1,
-    dtype=torch.bfloat16,
-    state_dtype=torch.float32,
-    device=torch.device(current_platform.device_type),
-)
+CASE = SSUTuningCase(SHAPE, batch=4, device=torch.device(current_platform.device_type))
 
 
 def test_request_batches_are_clipped_and_include_the_max():
-    assert valid_request_batches(20) == [1, 8, 16, 20]
+    assert SHAPE.request_batches(20) == [1, 8, 16, 20]
+    assert SHAPE.request_batches(16) == [1, 8, 16]
+    assert replace(SHAPE, nheads=256).request_batches(2048)[-1] == 1024
+    assert replace(SHAPE, ngroups=3).request_batches(20) == []
 
 
 def test_ssu_inputs_match_indexed_mamba2_decode():
@@ -76,7 +70,7 @@ def test_ssu_inputs_match_indexed_mamba2_decode():
 def test_tuned_config_is_a_candidate_and_matches_the_default_output():
     config = tune_ssu_case(CASE, num_iters=3, num_warmup=1)
     assert config is not None
-    assert config["BLOCK_SIZE_M"] in block_size_m_choices(CASE.headdim)
+    assert config["BLOCK_SIZE_M"] in block_size_m_choices(SHAPE.headdim)
     assert config["num_warps"] in NUM_WARPS_CHOICES
     assert validate_ssu_config(CASE, config["BLOCK_SIZE_M"], config["num_warps"])
 
@@ -93,9 +87,9 @@ def test_tuned_config_is_a_candidate_and_matches_the_default_output():
 def test_winner_must_beat_the_default_by_a_margin(
     monkeypatch, default_times, keeps_default
 ):
-    default = _get_default_ssm_launch_config(CASE.dstate, CASE.is_blackwell)
+    default = _get_default_ssm_launch_config(SHAPE.dstate, CASE.is_blackwell)
     timings = iter(default_times)
-    candidates = product(block_size_m_choices(CASE.headdim), NUM_WARPS_CHOICES)
+    candidates = product(block_size_m_choices(SHAPE.headdim), NUM_WARPS_CHOICES)
     winner = next(c for c in candidates if c != default)
 
     def fake_benchmark(case, block_size_m, num_warps, **kwargs):

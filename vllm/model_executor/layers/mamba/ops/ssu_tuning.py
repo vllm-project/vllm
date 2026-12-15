@@ -12,6 +12,7 @@ import torch
 
 from vllm.logger import init_logger
 from vllm.triton_utils import triton
+from vllm.utils.math_utils import next_power_of_2
 
 from .mamba_ssm import _get_default_ssm_launch_config, override_ssm_config
 from .mamba_ssm import selective_state_update as triton_selective_state_update
@@ -21,62 +22,68 @@ logger = init_logger(__name__)
 _BSM_CHOICES_ALL = [4, 8, 16, 32, 64, 128, 256]
 NUM_WARPS_CHOICES = [1, 2, 4, 8]
 
-# Alternating timings of the sweep winner and the default before keeping the
-# winner.
+# Recheck the sweep winner against the default to filter out timing noise.
 _HEAD_TO_HEAD_ROUNDS = 2
-
-# Speedup over the default a winner needs in the side-by-side timing, so timing
-# noise does not replace the default with a config that is no faster.
 _MIN_SPEEDUP = 1.02
 
 _CUDA_MAX_GRID_DIM = 65535
 _MAX_EFFECTIVE_BATCH = 262144
 
-# Mirrors the standalone SSU benchmark's default deployment batch grid. Warmup
-# clips this to the actual server request limit and adds the exact max so the
-# generated cache can replace the manual benchmark for common serving shapes.
+# Same request grid as the standalone SSU benchmark.
 DEFAULT_REQUEST_BATCH_BUCKETS = (1, 8, 16, 32, 64, 128, 256, 512, 1024, 1536, 2048)
 
 
 @dataclass(frozen=True)
-class SSUTuningCase:
-    batch: int
-    nheads: int
+class SSUShape:
     headdim: int
     dstate: int
+    nheads: int
     ngroups: int
     dtype: torch.dtype
     state_dtype: torch.dtype
+
+    @property
+    def cache_key(self) -> tuple[int, int, str]:
+        return self.headdim, self.dstate, str(self.state_dtype).removeprefix("torch.")
+
+    def request_batches(self, max_num_seqs: int) -> list[int]:
+        """Clip the grid to the server limit and include the exact max if safe."""
+        if not 0 < self.nheads <= _CUDA_MAX_GRID_DIM:
+            return []
+        if self.ngroups <= 0 or self.nheads % self.ngroups:
+            return []
+        limit = min(_CUDA_MAX_GRID_DIM, _MAX_EFFECTIVE_BATCH // self.nheads)
+        batches = [
+            b for b in DEFAULT_REQUEST_BATCH_BUCKETS if b < max_num_seqs and b <= limit
+        ]
+        if 0 < max_num_seqs <= limit:
+            batches.append(max_num_seqs)
+        return batches
+
+
+@dataclass(frozen=True)
+class SSUTuningCase:
+    shape: SSUShape
+    batch: int
     device: torch.device
     is_blackwell: bool = False
 
     @property
     def effective_batch(self) -> int:
-        return self.batch * self.nheads
+        return self.batch * self.shape.nheads
 
 
 def block_size_m_choices(headdim: int) -> list[int]:
     """Return candidate BLOCK_SIZE_M values worth sweeping for headdim."""
-    ceiling = 1
-    while ceiling < headdim:
-        ceiling <<= 1
+    ceiling = next_power_of_2(headdim)
     return [b for b in _BSM_CHOICES_ALL if b <= ceiling]
-
-
-def valid_request_batches(max_num_reqs: int) -> list[int]:
-    """Benchmark-style request-batch buckets clipped to the server limit."""
-    if max_num_reqs <= 0:
-        return []
-
-    buckets = [b for b in DEFAULT_REQUEST_BATCH_BUCKETS if b <= max_num_reqs]
-    buckets.append(max_num_reqs)
-    return sorted(set(buckets))
 
 
 def ssu_scratch_bytes(case: SSUTuningCase) -> int:
     """Validation holds two state copies, each including the null block."""
-    state_numel = (case.batch + 1) * case.nheads * case.headdim * case.dstate
-    return 2 * state_numel * case.state_dtype.itemsize
+    shape = case.shape
+    state_numel = (case.batch + 1) * shape.nheads * shape.headdim * shape.dstate
+    return 2 * state_numel * shape.state_dtype.itemsize
 
 
 def validate_ssu_config(
@@ -90,7 +97,7 @@ def validate_ssu_config(
     """Check a candidate against the default launch config on identical inputs."""
     state, out, kwargs = make_ssu_inputs(case)
     ref_state, ref_out = state.clone(), torch.empty_like(out)
-    default = _get_default_ssm_launch_config(case.dstate, case.is_blackwell)
+    default = _get_default_ssm_launch_config(case.shape.dstate, case.is_blackwell)
     with override_ssm_config(default):
         triton_selective_state_update(ref_state, out=ref_out, **kwargs)
     with override_ssm_config((block_size_m, num_warps)):
@@ -100,36 +107,16 @@ def validate_ssu_config(
     )
 
 
-def make_active_cases(
-    batch_sizes: list[int],
-    nheads: int,
-    ngroups: int,
-) -> list[tuple[int, int, int]]:
-    """Return sorted, deduped `(effective_batch, batch, nheads)` cases."""
-    seen: dict[int, int] = {}
-    for batch in batch_sizes:
-        if batch <= 0 or nheads <= 0:
-            continue
-        if batch > _CUDA_MAX_GRID_DIM or nheads > _CUDA_MAX_GRID_DIM:
-            continue
-        if ngroups <= 0 or nheads % ngroups != 0:
-            continue
-        effective_batch = batch * nheads
-        if effective_batch > _MAX_EFFECTIVE_BATCH:
-            continue
-        seen.setdefault(effective_batch, batch)
-    return sorted((eb, batch, nheads) for eb, batch in seen.items())
-
-
 def make_ssu_inputs(case: SSUTuningCase):
     """Match MambaMixer2 decode's indexed state and tied head dimensions."""
-    batch, heads, dim = case.batch, case.nheads, case.headdim
-    device, dtype = case.device, case.dtype
+    shape = case.shape
+    batch, heads, dim = case.batch, shape.nheads, shape.headdim
+    device, dtype = case.device, shape.dtype
     # Block zero is padding. The indexed kernel uses 64-bit state offsets.
     state = torch.randn(
-        batch + 1, heads, dim, case.dstate, dtype=case.state_dtype, device=device
+        batch + 1, heads, dim, shape.dstate, dtype=shape.state_dtype, device=device
     )
-    group_dim = case.ngroups * case.dstate
+    group_dim = shape.ngroups * shape.dstate
     xbc = torch.randn(batch, heads * dim + 2 * group_dim, dtype=dtype, device=device)
     x, B, C = xbc.split((heads * dim, group_dim, group_dim), dim=-1)
     x = x.view(batch, heads, dim)
@@ -139,9 +126,9 @@ def make_ssu_inputs(case: SSUTuningCase):
     kwargs = dict(
         x=x,
         dt=dt.expand_as(x),
-        A=A.expand(-1, dim, case.dstate),
-        B=B.view(batch, case.ngroups, case.dstate),
-        C=C.view(batch, case.ngroups, case.dstate),
+        A=A.expand(-1, dim, shape.dstate),
+        B=B.view(batch, shape.ngroups, shape.dstate),
+        C=C.view(batch, shape.ngroups, shape.dstate),
         D=D.expand(-1, dim),
         dt_bias=torch.randn_like(D).expand(-1, dim),
         dt_softplus=True,
@@ -226,7 +213,7 @@ def tune_ssu_case(
         return elapsed if elapsed and elapsed > 0 and isfinite(elapsed) else None
 
     timings = []
-    for config in product(block_size_m_choices(case.headdim), NUM_WARPS_CHOICES):
+    for config in product(block_size_m_choices(case.shape.headdim), NUM_WARPS_CHOICES):
         elapsed_us = time_config(config)
         if elapsed_us is not None:
             timings.append((elapsed_us, config))
@@ -237,7 +224,7 @@ def tune_ssu_case(
     else:
         return None
 
-    default = _get_default_ssm_launch_config(case.dstate, case.is_blackwell)
+    default = _get_default_ssm_launch_config(case.shape.dstate, case.is_blackwell)
     default_us = winner_us
     if winner != default:
         pairs = []

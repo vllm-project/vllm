@@ -5,7 +5,6 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import torch
@@ -20,11 +19,10 @@ from vllm.model_executor.layers.mamba.ops.mamba_ssm import (
     save_ssm_configs,
 )
 from vllm.model_executor.layers.mamba.ops.ssu_tuning import (
+    SSUShape,
     SSUTuningCase,
-    make_active_cases,
     ssu_scratch_bytes,
     tune_ssu_case,
-    valid_request_batches,
 )
 from vllm.model_executor.warmup.triton_autotune import (
     Config,
@@ -37,20 +35,6 @@ if TYPE_CHECKING:
     from vllm.v1.worker.gpu_worker import Worker
 
 logger = init_logger(__name__)
-
-
-@dataclass(frozen=True)
-class SSUShape:
-    headdim: int
-    dstate: int
-    nheads: int
-    ngroups: int
-    dtype: torch.dtype
-    state_dtype: torch.dtype
-
-    @property
-    def cache_dtype(self) -> str:
-        return str(self.state_dtype).removeprefix("torch.")
 
 
 def discover_ssu_shapes(worker: Worker) -> set[SSUShape]:
@@ -74,21 +58,16 @@ class MambaSSUConfigTable(TunableConfigTable):
             return []
         if worker.vllm_config.mamba_config.backend != MambaBackendEnum.TRITON:
             return []
-        request_batches = valid_request_batches(worker.scheduler_config.max_num_seqs)
+        max_num_seqs = worker.scheduler_config.max_num_seqs
         force = envs.VLLM_TRITON_AUTOTUNE_FORCE
         items = []
         for shape in discover_ssu_shapes(worker):
-            key = (shape.headdim, shape.dstate, shape.cache_dtype)
-            # A user-supplied or bundled table covers the whole shape. A tuned
-            # table only covers the effective batches it has, which change with
-            # max_num_seqs and with the per-rank nheads.
-            if not force and has_static_ssm_configs(*key):
+            # Static tables cover the shape; tuned tables may need more buckets.
+            if not force and has_static_ssm_configs(*shape.cache_key):
                 continue
-            tuned = {} if force else load_ssm_autotune_configs(*key)
-            for effective_batch, batch, _ in make_active_cases(
-                request_batches, shape.nheads, shape.ngroups
-            ):
-                if effective_batch not in tuned:
+            tuned = {} if force else load_ssm_autotune_configs(*shape.cache_key)
+            for batch in shape.request_batches(max_num_seqs):
+                if batch * shape.nheads not in tuned:
                     items.append(TuningItem(self.name, shape, batch))
         return items
 
@@ -96,13 +75,8 @@ class MambaSSUConfigTable(TunableConfigTable):
         shape = item.shape
         assert isinstance(shape, SSUShape)
         case = SSUTuningCase(
+            shape=shape,
             batch=item.bucket,
-            nheads=shape.nheads,
-            headdim=shape.headdim,
-            dstate=shape.dstate,
-            ngroups=shape.ngroups,
-            dtype=shape.dtype,
-            state_dtype=shape.state_dtype,
             device=torch.device(current_platform.device_type),
             is_blackwell=current_platform.is_device_capability_family(100),
         )
@@ -117,12 +91,8 @@ class MambaSSUConfigTable(TunableConfigTable):
         for item, config in results.items():
             shape = item.shape
             assert isinstance(shape, SSUShape)
-            key = (shape.headdim, shape.dstate, shape.cache_dtype)
-            by_file[key][item.bucket * shape.nheads] = config
-        for (headdim, dstate, cache_dtype), configs in by_file.items():
-            merged = {
-                **load_ssm_autotune_configs(headdim, dstate, cache_dtype),
-                **configs,
-            }
-            path = save_ssm_configs(headdim, dstate, cache_dtype, merged)
+            by_file[shape.cache_key][item.bucket * shape.nheads] = config
+        for key, configs in by_file.items():
+            merged = load_ssm_autotune_configs(*key) | configs
+            path = save_ssm_configs(*key, merged)
             logger.info("Saved %d Mamba SSU configs to %s.", len(configs), path)
