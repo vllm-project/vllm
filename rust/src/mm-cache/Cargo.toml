@@ -6,6 +6,7 @@ license.workspace = true
 
 [features]
 openssl-auth = ["vllm-shm-object-storage/openssl-auth"]
+test-util = ["vllm-shm-object-storage/test-util"]
 
 [dependencies]
 base64.workspace = true
