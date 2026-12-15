@@ -75,8 +75,11 @@ class KVStoreConnector(ABC):
         """Whether the store holds each of `keys`.
 
         Should not block: a key whose answer is not known yet is PENDING, and
-        core asks again with the same keys. A store that waits for the answer
-        instead stalls scheduling for as long, so it should bound the wait.
+        core asks again with the same keys. Core keeps no deadline of its
+        own, so a PENDING key must become HIT or MISS within a bounded time;
+        a request whose hit needs it waits until then. A store that waits for
+        the answer instead stalls scheduling for as long, so it should bound
+        the wait.
         """
 
     def prefetch(  # noqa: B027
@@ -108,5 +111,5 @@ class KVStoreConnector(ABC):
 
     def discard_lookup(self, request_id: str) -> None:  # noqa: B027
         """Drop the request's lookup state: its load is planned, or it
-        finished or was preempted. Keys that `prepare_load` kept stay kept.
-        Repeated calls are safe."""
+        finished. Keys that `prepare_load` kept stay kept. Repeated calls are
+        safe."""

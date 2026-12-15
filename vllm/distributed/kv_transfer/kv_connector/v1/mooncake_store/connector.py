@@ -302,9 +302,6 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
         assert self.connector_scheduler is not None
         meta = self.connector_scheduler.build_connector_meta(scheduler_output)
         if self.load_planner is not None:
-            self.load_planner.requests_preempted(
-                scheduler_output.preempted_req_ids or ()
-            )
             meta.loads = self.load_planner.take_load_jobs()
         return meta
 

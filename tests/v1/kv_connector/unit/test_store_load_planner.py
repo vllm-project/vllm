@@ -3,13 +3,17 @@
 """Core planning of store loads: the hit rules run over the GPU prefix cache
 and the store's answers, and the planned keys reach the load job."""
 
+from unittest.mock import MagicMock
+
 import pytest
 import torch
 
+from vllm.distributed.kv_transfer.kv_connector.store import loads
 from vllm.distributed.kv_transfer.kv_connector.store.loads import StoreLoadPlanner
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
 from vllm.v1.core.single_type_kv_cache_manager import (
+    DFlashSlidingWindowManager,
     HiSparseHostManager,
     MambaManager,
     SlidingWindowManager,
@@ -186,12 +190,11 @@ def test_load_waits_only_for_the_keys_being_secured():
     the planned keys: the planner asks for those keys again, not for a new
     lookup that would start the wait over."""
     store = HeldKeysStore({(0, 16), (0, 32)})
-    store.securing = True
+    store.evictions = [None]
     planner = _planner(store, make_kv_cache_config(16))
     request = create_request(num_tokens=48, block_size=16)
     assert planner.get_num_new_matched_tokens(request, 0) == (None, False)
 
-    store.securing = False
     store.pending = True
     assert planner.get_num_new_matched_tokens(request, 0) == (32, True)
 
@@ -215,6 +218,41 @@ def test_keys_gone_at_every_reservation_make_the_request_recompute():
     request = create_request(num_tokens=80, block_size=16)
 
     assert planner.get_num_new_matched_tokens(request, 0) == (0, False)
+
+
+def test_second_lost_reservation_recomputes_without_another_lookup():
+    """Once a request's reservations have lost keys twice it recomputes; a
+    lookup then would only cost the store an RPC, and the request a step if
+    the store has to answer it again."""
+    store = HeldKeysStore({(0, end) for end in (16, 32, 48, 64)})
+    # The second reservation is still securing its keys when the call returns.
+    store.evictions = [{(0, 64)}, None, {(0, 48)}]
+    planner = _planner(store, make_kv_cache_config(16))
+    request = create_request(num_tokens=80, block_size=16)
+    assert planner.get_num_new_matched_tokens(request, 0) == (None, False)
+
+    store.asked = []
+    assert planner.get_num_new_matched_tokens(request, 0) == (0, False)
+    assert store.asked == []
+
+
+def test_waiting_request_searches_again_only_when_its_inputs_change(monkeypatch):
+    """A request may wait many steps for its blocks, and a hit search walks
+    all of its keys: the search runs again only when the store's answers, the
+    local hit or the keys found gone change."""
+    search = MagicMock(wraps=loads.find_prefix_cache_hit)
+    monkeypatch.setattr(loads, "find_prefix_cache_hit", search)
+    store = HeldKeysStore({(0, 16), (0, 32), (0, 48)})
+    planner = _planner(store, make_kv_cache_config(16))
+    request = create_request(num_tokens=64, block_size=16)
+
+    assert planner.get_num_new_matched_tokens(request, 0) == (48, True)
+    assert planner.get_num_new_matched_tokens(request, 0) == (48, True)
+    assert search.call_count == 1
+    assert planner.get_num_new_matched_tokens(request, 16) == (32, True)
+    store.held.discard((0, 48))
+    assert planner.get_num_new_matched_tokens(request, 16) == (16, True)
+    assert search.call_count == 3
 
 
 def test_request_whose_load_failed_asks_the_store_nothing():
@@ -305,6 +343,28 @@ def test_lookup_asks_only_for_blocks_a_hit_can_end_on():
     assert [key for key in store.asked if key[0] == 1] == [(1, 24, 32), (1, 56, 64)]
 
 
+def test_drafter_lookup_asks_only_for_blocks_a_hit_reads():
+    """A DFlash drafter's hit reads only the window before the request's last
+    token, so its earlier blocks are not asked for (or leased)."""
+    drafter = DFlashSlidingWindowManager.layer_config(
+        _attention(16), sliding_window=16, num_speculative_tokens=1
+    )
+    kv_cache_config = KVCacheConfig(
+        num_blocks=100,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            make_kv_cache_group(["layer0"], _attention(16)),
+            make_kv_cache_group(["layer1"], drafter),
+        ],
+    )
+    store = HeldKeysStore({(g, end) for g in (0, 1) for end in range(16, 97, 16)})
+    planner = _planner(store, kv_cache_config)
+    request = create_request(num_tokens=97, block_size=16)
+
+    assert planner.get_num_new_matched_tokens(request, 0) == (96, True)
+    assert [key for key in store.asked if key[0] == 1] == [(1, 80, 96)]
+
+
 @pytest.mark.parametrize(
     ("sliding_window", "window_keys"),
     [(16, [(1, 32, 48)]), (32, [(1, 16, 32), (1, 32, 48)])],
@@ -370,19 +430,3 @@ def test_store_discards_a_lookup_once_its_load_is_planned():
     _load_keys(planner, request, _blocks([1, 2, 3]), num_tokens=32)
 
     assert store.discarded == [request.request_id]
-
-
-def test_request_readmitted_with_its_preemption_keeps_its_new_load():
-    store = HeldKeysStore({(0, 16), (0, 32)})
-    planner = _planner(store, make_kv_cache_config(16))
-    request = create_request(num_tokens=48, block_size=16)
-    assert planner.get_num_new_matched_tokens(request, 0) == (32, True)
-    _load_keys(planner, request, _blocks([1, 2, 3]), num_tokens=32)
-
-    # Re-admitted in the step that reports the preemption.
-    assert planner.get_num_new_matched_tokens(request, 0) == (32, True)
-    planner.update_state_after_alloc(request, _blocks([4, 5, 6]), 32)
-    planner.requests_preempted([request.request_id])
-
-    (job,) = planner.take_load_jobs()
-    assert job.block_ids == [4, 5]

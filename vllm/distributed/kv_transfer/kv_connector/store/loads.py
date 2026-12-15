@@ -3,11 +3,11 @@
 """Core-side planning of loads from a KV store.
 
 Core decides what a request can load with its own prefix-cache rules, run over
-the GPU prefix cache and the store together; the store only answers which keys
-it holds (`KVStoreConnector`).
+the scheduler's local hit and the store's keys after it; the store only answers
+which keys it holds (`KVStoreConnector`).
 """
 
-from collections.abc import Iterable, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
@@ -58,6 +58,11 @@ class _Lookup:
     reserving: tuple[int, int, list[KVKey]] | None = None
     # The reserved load: (external tokens, keys).
     plan: tuple[int, list[KVKey]] | None = None
+    # The last hit search (hit tokens, keys it loads, whether one of them is
+    # pending) and its inputs (local tokens, number of gone keys, store
+    # answers): a request may wait steps for its blocks with the same inputs.
+    search: tuple[int, list[KVKey], bool] | None = None
+    searched_from: tuple[int, int, tuple[LookupResult, ...]] | None = None
 
 
 _NULL_BLOCK = KVCacheBlock(block_id=NULL_BLOCK_ID, is_null=True)
@@ -171,31 +176,28 @@ class StoreLoadPlanner:
         lookup = self._lookup(request)
         lookup.plan = None
         reserving, lookup.reserving = lookup.reserving, None
-        if (
-            lookup.max_hit <= num_computed_tokens
-            or lookup.failed_reservations >= _MAX_RESERVATIONS
-        ):
-            return 0, False
         if reserving is not None and reserving[0] == num_computed_tokens:
             # Wait for the reservation alone: a new lookup would also wait
             # for a fresh lookup answer.
             matched = self._reserve(request, lookup, *reserving)
             if matched is not None:
                 return matched
+        if (
+            lookup.max_hit <= num_computed_tokens
+            or lookup.failed_reservations >= _MAX_RESERVATIONS
+        ):
+            return 0, False
         results = self.store.lookup(request_id, lookup.keys, request.block_hashes)
         if all(result is LookupResult.PENDING for result in results):
             return None, False
         # A reservation that finds keys gone plans again from the same answers.
         while lookup.failed_reservations < _MAX_RESERVATIONS:
-            available, pending = self._available(lookup, results, num_computed_tokens)
-            if not available:
-                return 0, False
-            num_hit_tokens, keys = self._plan(
-                request, lookup, num_computed_tokens, available
+            num_hit_tokens, keys, pending = self._plan(
+                request, lookup, num_computed_tokens, results
             )
             if not keys:
                 return 0, False
-            if not pending.isdisjoint(keys):
+            if pending:
                 return None, False
             matched = self._reserve(
                 request, lookup, num_computed_tokens, num_hit_tokens, keys
@@ -308,17 +310,9 @@ class StoreLoadPlanner:
         return jobs
 
     def request_finished(self, request_id: str) -> None:
-        """Forget a finished request; its queued lookups are cancelled."""
-        self._forget(request_id)
-        if self._jobs:
-            self._jobs = [job for job in self._jobs if job.request_id != request_id]
-
-    def requests_preempted(self, request_ids: Iterable[str]) -> None:
-        """Forget preempted requests."""
-        for request_id in request_ids:
-            self._forget(request_id)
-
-    def _forget(self, request_id: str) -> None:
+        """Forget a finished request; its queued lookups are cancelled. A load
+        already queued is still sent: the scheduler holds its blocks until
+        the load reports."""
         self._lookups.pop(request_id, None)
         self.store.discard_lookup(request_id)
 
@@ -362,8 +356,12 @@ class StoreLoadPlanner:
                 if partial_hits and manager_cls.supports_fine_grained_hash_lookup
                 else block_size
             )
-            # Skip blocks the group's hits never end on (e.g. outside the
-            # sliding window of any aligned prefix).
+            # Skip blocks no hit of the request reads (e.g. a drafter's blocks
+            # before its window) or ends on (e.g. outside the sliding window
+            # of any aligned prefix).
+            first_block = manager_cls.num_null_hit_blocks(
+                group.manager_config, block_size, request.num_tokens
+            )
             mask = manager_cls.reachable_block_mask(
                 start_block=0,
                 end_block=max_tokens // block_size,
@@ -376,7 +374,7 @@ class StoreLoadPlanner:
                 # A longer key of the block the hit ends in holds the hit too.
                 key_end = min(round_up(max_tokens, block_size), num_hashed_tokens)
             spans: list[tuple[int, int, BlockHash]] = []
-            for end in range(unit, key_end + 1, unit):
+            for end in range(first_block * block_size + unit, key_end + 1, unit):
                 block_idx = (end - 1) // block_size
                 if mask is None or (block_idx < len(mask) and mask[block_idx]):
                     spans.append(
@@ -398,10 +396,31 @@ class StoreLoadPlanner:
         request: "Request",
         lookup: _Lookup,
         num_local_tokens: int,
+        results: Sequence[LookupResult],
+    ) -> tuple[int, list[KVKey], bool]:
+        """The longest hit over the local hit of `num_local_tokens` and the
+        store after it, the store keys it loads, and whether the answer for
+        one of them is pending; searched again only when an input changed."""
+        inputs = (num_local_tokens, len(lookup.gone), tuple(results))
+        if lookup.search is None or lookup.searched_from != inputs:
+            available, pending = self._available(lookup, results, num_local_tokens)
+            num_hit_tokens, keys = self._find_hit(
+                request, lookup, num_local_tokens, available
+            )
+            lookup.search = num_hit_tokens, keys, not pending.isdisjoint(keys)
+            lookup.searched_from = inputs
+        return lookup.search
+
+    def _find_hit(
+        self,
+        request: "Request",
+        lookup: _Lookup,
+        num_local_tokens: int,
         available: dict[tuple[int, BlockHash], KVKey],
     ) -> tuple[int, list[KVKey]]:
-        """The longest hit over the local hit of `num_local_tokens` and the
-        store after it, and the store keys it loads."""
+        """`_plan`'s hit and keys from the store keys in `available`."""
+        if not available:
+            return num_local_tokens, []
         block_hashes = request.block_hashes
         view = _StoreView(
             self._hash_block_size, lookup.ends, num_local_tokens, available

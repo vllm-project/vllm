@@ -2631,18 +2631,24 @@ class MooncakeStoreWorker:
             )
             logger.error("Remote connection failed in lookup: %s", e)
             return None
-        failed_keys = sum(value < 0 for value in res)
+        num_errors = sum(value < 0 for value in res)
+        num_failed = num_errors
         status = "ok"
-        if failed_keys:
-            status = "error" if failed_keys == len(names) else "partial_failure"
+        if num_errors:
+            status = "error" if num_errors == len(names) else "partial_failure"
+        elif mode == LEASE_MODE:
+            # A lease asks for objects its probe found: any not held now were
+            # evicted in between.
+            num_failed = sum(value != 1 for value in res)
+            status = "partial_failure" if num_failed else "ok"
         self._record_kv_connector_operation(
             operation,
             time.perf_counter() - start_time,
             len(names),
             status=status,
-            num_failed_keys=failed_keys,
+            num_failed_keys=num_failed,
         )
-        if failed_keys:
+        if num_errors:
             return None
 
         held = [value == 1 for value in res]

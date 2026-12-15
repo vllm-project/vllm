@@ -52,6 +52,7 @@ from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
+    KVCacheBlock,
     get_request_block_hasher,
     init_none_hash,
 )
@@ -989,6 +990,55 @@ def test_finished_request_cancels_queued_lookup_before_next_step(all_groups):
         assert request.request_id not in client._lookups
     finally:
         gate.set()
+        connector.shutdown()
+
+
+@pytest.mark.parametrize("event", ["finished", "preempted"])
+def test_deferred_load_reaches_the_workers(event):
+    """With HiSparse, an async load is registered only once the in-flight step
+    is processed (`defer_async_loads`). Before its load is sent, the request
+    may finish, its blocks held until the load reports, or the step that
+    re-admitted it may report its earlier preemption. The load must still
+    reach the workers: nothing else ends the request's wait for it."""
+    vllm_config = _make_vllm_config()
+    with (
+        set_current_vllm_config(vllm_config),
+        patch.object(worker, "make_zmq_socket") as make_socket,
+    ):
+        connector = mooncake_store_connector.MooncakeStoreConnector(
+            vllm_config, KVConnectorRole.SCHEDULER, _make_kv_cache_config()
+        )
+    _answer_every_key(make_socket.return_value)
+    init_none_hash(sha256)
+    request = Request(
+        "req1",
+        list(range(48)),
+        SamplingParams(max_tokens=1),
+        None,
+        block_hasher=get_request_block_hasher(16, sha256),
+    )
+
+    def loads(out: SchedulerOutput) -> list[tuple[str, list[int]]]:
+        meta = connector.build_connector_meta(out)
+        assert isinstance(meta, MooncakeStoreConnectorMetadata)
+        return [(job.request_id, job.block_ids) for job in meta.loads]
+
+    try:
+        assert connector.get_num_new_matched_tokens(request, 0) == (32, True)
+        out = SchedulerOutput.make_empty()
+        if event == "preempted":
+            out.preempted_req_ids = {request.request_id}
+        assert loads(out) == []
+
+        connector.update_state_after_alloc(
+            request, KVCacheBlocks(([KVCacheBlock(1), KVCacheBlock(2)],)), 32
+        )
+        out = SchedulerOutput.make_empty()
+        if event == "finished":
+            connector.request_finished(request, [1, 2])
+            out.finished_req_ids = {request.request_id}
+        assert loads(out) == [(request.request_id, [1, 2])]
+    finally:
         connector.shutdown()
 
 

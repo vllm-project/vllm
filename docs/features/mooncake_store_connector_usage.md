@@ -426,6 +426,12 @@ while queued behind others do not. After 3 consecutive failures, lookups are
 skipped for 30 seconds. After the cooldown, a single probe lookup either closes
 the breaker or reopens it.
 
+With `VLLM_MOONCAKE_STORE_SELECTIVE_LEASE=1`, a lookup only probes the store and
+the keys a load reads are leased in a second call. Without `lookup_async`, the
+probe and the lease wait at most `lookup_timeout_s` together. Failed leases open
+their own breaker with the same threshold and cooldown; a load needs its lease,
+so while that breaker is open, lookups and arrival-time lookups are skipped too.
+
 This bounds the scheduler's wait for prefix lookup. It does not cancel a master
 RPC already running inside the worker or apply to KV loads and saves. Store
 reset waits at most 60 seconds.

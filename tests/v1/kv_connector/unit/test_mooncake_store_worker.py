@@ -74,6 +74,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.metrics import 
     MooncakeStoreConnectorStats,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.protocol import (  # noqa: E501
+    LEASE_MODE,
     LOOKUP_MODE,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.scheduler import (  # noqa: E501
@@ -6271,6 +6272,21 @@ def test_presence_records_results_and_failure_status(results):
         assert result == [True, True]
         assert stats.data["lookup_exists"][0]["status"] == "ok"
     assert stats.data["lookup_exists"][0]["num_keys"] == 2
+
+
+def test_lease_reports_objects_evicted_since_its_probe():
+    """A lease asks only for objects its probe found, so those it no longer
+    finds were evicted in between; its telemetry reports them."""
+    worker = _make_bare_worker()
+    worker.store.batch_is_exist.return_value = [1, 0]
+    result = worker.key_presence(
+        [(0, 0, 16), (0, 16, 32)], _hashes(b"a0", b"a1"), LEASE_MODE
+    )
+    assert result == [True, False]
+    stats = worker.get_kv_connector_stats()
+    assert isinstance(stats, MooncakeStoreConnectorStats)
+    (lease,) = stats.data["lookup_lease"]
+    assert (lease["status"], lease["num_failed_keys"]) == ("partial_failure", 1)
 
 
 def test_store_worker_close_releases_store():
