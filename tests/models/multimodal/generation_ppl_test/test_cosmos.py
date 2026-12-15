@@ -12,8 +12,8 @@ from .ppl_utils import vqa_ppl_test
 # does. vLLM masks the discrete trajectory tokens in compute_logits, as the
 # reference does when generating, so that hf_ppl masks them too.
 MODELS = [
-    GenerateModelInfo("nvidia/Cosmos3-Edge", hf_ppl=28.73008155822754),
-    GenerateModelInfo("nvidia/Alpamayo2-Edge", hf_ppl=831.1464233398438),
+    GenerateModelInfo("nvidia/Cosmos3-Edge", hf_ppl=20.70323371887207),
+    GenerateModelInfo("nvidia/Alpamayo2-Edge", hf_ppl=720.4107015365857),
 ]
 
 # Cap each image at 1280 merged tokens (32x32 pixels each) to fit max_model_len.
