@@ -1149,27 +1149,6 @@ def unified_attention(
     launch_num_stages: int | None = None
     tuned_prefill_tile: int | None = None
 
-    # On gfx950, multi-token short decode/draft blocks (e.g. DSpark K=8 non-causal
-    # Q=8, 8 Q heads per KV head) with default BLOCK_M=16 (BLOCK_Q=2) launch 4 Q
-    # blocks per sequence, re-reading the entire 32K KV window 4x and tripping
-    # seq_threshold_3D at B >= 33. BLOCK_M=64 (BLOCK_Q=8) reads KV once per seq
-    # and keeps B <= 128 on the 3D split-K path (1.5x-3.25x faster at B=8..64).
-    if (
-        current_platform.is_rocm()
-        and not is_batch_invariant
-        and 1 < max_seqlen_q <= MAX_3D_QUERY_LEN
-        and num_queries_per_kv <= 8
-        and head_size <= 128
-        and q.element_size() == 2
-    ):
-        from vllm.platforms.rocm import on_gfx950
-
-        if on_gfx950():
-            BLOCK_M = 64
-            BLOCK_Q = BLOCK_M // num_queries_per_kv
-            launch_num_warps = 4
-            launch_num_stages = 2
-
     # Prefill-shaped head_size 256 batches (diffusion-gemma canvas, gemma-4
     # sliding layers) are under-tiled by the decode defaults. BLOCK_M=32 is
     # ~2x faster on B200 (128 KV tile, 8 warps) and ~1.6x on B70 (4 warps:
