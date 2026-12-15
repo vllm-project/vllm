@@ -238,9 +238,11 @@ Audio must be sent as base64-encoded PCM16 audio at 16kHz sample rate, mono chan
 5. Client sends `input_audio_buffer.append` events with base64 PCM16 chunks
 6. Server sends `transcription.delta` events with incremental text
 7. Server sends `transcription.done` with final text + usage
-8. Repeat from step 5 for next utterance
+8. Repeat from step 4 for next utterance
 9. Optionally, client sends input_audio_buffer.commit with final=True
     to signal audio input is finished. Useful when streaming audio files
+
+After a commit with `final=True`, the client can start the next utterance without waiting for `transcription.done`. Utterances are transcribed one at a time, in order.
 
 After the server receives SIGINT or SIGTERM, it accepts each new connection and closes it at once with WebSocket close code 1001 (Going Away) and reason `Server shutting down`, without sending `session.created`. Sessions opened before the signal stay connected, but the engine aborts requests that reach it after its shutdown begins.
 
