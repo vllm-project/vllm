@@ -5,13 +5,13 @@
 
 use std::sync::Arc;
 
-use llm_multimodal::{AudioClip, AudioSource, Modality, PreprocessedEncoderInputs};
+use llm_multimodal::{AudioClip, AudioSource, Modality, PromptReplacement};
 use vllm_engine_core_client::protocol::dtype::ModelDtype;
 
 use super::timing::MM_STAGE_TARGET;
 use super::{
-    AudioModalitySupport, MmCachePins, MmModality, MultimodalModelInfo, PreparedMedia,
-    RawMediaInput,
+    AudioModalitySupport, MmCachePins, MmModality, MultimodalModelInfo, PreparedItem,
+    PreparedMedia, RawMediaInput,
 };
 use crate::error::{Result, multimodal};
 
@@ -19,8 +19,12 @@ use crate::error::{Result, multimodal};
 pub(super) const AUDIO_PRIMARY_KEY: &str = "input_audio_features";
 
 impl MultimodalModelInfo {
-    /// Decode and preprocess fetched audio inputs as one batch, skipping
-    /// decode and preprocessing on SHM cache hits.
+    /// Decode and preprocess fetched audio inputs, skipping decode and
+    /// preprocessing on SHM cache hits.
+    ///
+    /// Each clip runs through the preprocessor independently (a batch of one)
+    /// so clips do not pad to each other and stay batch-independent in the SHM
+    /// cache.
     #[tracing::instrument(
         name = "mm_stage",
         target = MM_STAGE_TARGET,
@@ -57,26 +61,35 @@ impl MultimodalModelInfo {
                     },
                 ))
                 .await?;
-                let preprocessed = self.preprocess_audios(support, &clips).await?;
-                support
-                    .spec
-                    .build_batch(&self.context, preprocessed, hashes, ModelDtype::Float32)
+                let mut computed = Vec::with_capacity(clips.len());
+                for (clip, mm_hash) in clips.into_iter().zip(hashes) {
+                    computed.push(self.preprocess_audio_item(support, clip, mm_hash).await?);
+                }
+                Ok(computed.into_iter().unzip())
             },
         )
         .await
     }
 
-    /// Run CPU-heavy audio preprocessing in a blocking task.
-    pub(super) async fn preprocess_audios(
+    /// Preprocess one audio clip and build its prompt replacement and engine
+    /// kwargs.
+    pub(super) async fn preprocess_audio_item(
         &self,
         support: &AudioModalitySupport,
-        clips: &[Arc<AudioClip>],
-    ) -> Result<PreprocessedEncoderInputs> {
+        clip: Arc<AudioClip>,
+        mm_hash: String,
+    ) -> Result<(PromptReplacement, PreparedItem)> {
         let processor = Arc::clone(&support.processor);
-        let clips = clips.to_vec();
-        tokio::task::spawn_blocking(move || Ok(processor.preprocess(&clips)?))
+        let preprocessed = tokio::task::spawn_blocking(move || processor.preprocess(&[clip]))
             .await
-            .map_err(|error| multimodal!("audio preprocessing task failed: {error}"))?
+            .map_err(|error| multimodal!("audio preprocessing task failed: {error}"))??;
+        let (mut replacements, mut items) = support.spec.build_batch(
+            &self.context,
+            preprocessed,
+            vec![mm_hash],
+            ModelDtype::Float32,
+        )?;
+        Ok((replacements.pop().unwrap(), items.pop().unwrap()))
     }
 }
 
@@ -85,7 +98,9 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::Arc;
 
-    use llm_multimodal::{MediaContentPart, ModelSpecificValue, PreProcessorConfig};
+    use llm_multimodal::{
+        MediaContentPart, ModelSpecificValue, PreProcessorConfig, PreprocessedEncoderInputs,
+    };
     use ndarray::ArrayD;
     use vllm_engine_core_client::protocol::multimodal::{MmField, MmKwargValue};
     use vllm_tokenizer::test_utils::TestTokenizer;
@@ -509,6 +524,190 @@ mod tests {
         assert_eq!(
             audio,
             (user_start + image_pads + 4, marker_then_pads(audio_pads))
+        );
+    }
+
+    fn nemotron_transcribe_info() -> MultimodalModelInfo {
+        let context = MultimodalModelContext {
+            model_id: "nvidia/nemotron-3.5-transcribe-test".to_string(),
+            model_type: Some("nemotron3_5_transcribe".to_string()),
+            config: serde_json::json!({
+                "model_type": "nemotron3_5_transcribe",
+                "audio_config": {
+                    "preprocessor": {
+                        "sample_rate": 16_000,
+                        "hop_length": 160,
+                        "n_fft": 512
+                    },
+                    "asr_encoder": {
+                        "subsampling_factor": 8
+                    }
+                }
+            }),
+            tokenizer: TokenizerResolver(Arc::new(
+                TestTokenizer::new().with_regular_token("<|audio|>", 131_072),
+            )),
+        };
+
+        from_context(
+            context,
+            PreProcessorConfig::default(),
+            PreProcessorConfig::default(),
+            PreProcessorConfig::default(),
+            HashMap::new(),
+        )
+        .unwrap()
+        .expect("Nemotron-Transcribe multimodal support")
+    }
+
+    fn tensor_shape<'a>(item: &'a super::super::PreparedItem, key: &str) -> &'a [usize] {
+        match item.data[key].data.as_ref() {
+            Some(MmKwargValue::Tensor(tensor)) => &tensor.shape,
+            other => panic!("expected tensor for `{key}`, got {other:?}"),
+        }
+    }
+
+    fn audio_part(samples: &[i16], uuid: &str) -> MediaContentPart {
+        MediaContentPart::AudioData {
+            data: wav_i16_mono(16_000, samples),
+            mime_type: Some("audio/wav".to_string()),
+            uuid: Some(uuid.to_string()),
+        }
+    }
+
+    async fn prepare_clips(
+        info: &MultimodalModelInfo,
+        parts: Vec<MediaContentPart>,
+    ) -> PreparedMedia {
+        let fetched = info.fetch_raw_media(parts, None).await.unwrap();
+        info.prepare_audios(fetched.audios, None).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn qwen3_audio_prepares_each_clip_without_cross_clip_padding() {
+        let info = qwen3_asr_info();
+        let long_samples = vec![1_000_i16; 16_000]; // 1.0 s -> 100 mel frames
+        let short_samples: Vec<i16> = (0..1_600).map(|i| ((i % 32) as i16 - 16) * 200).collect(); // 0.1 s -> 10 mel frames
+
+        let solo = prepare_clips(&info, vec![audio_part(&short_samples, "short")]).await;
+        let mixed = prepare_clips(
+            &info,
+            vec![
+                audio_part(&long_samples, "long"),
+                audio_part(&short_samples, "short"),
+            ],
+        )
+        .await;
+
+        assert_eq!(
+            tensor_shape(&mixed.items[0], AUDIO_PRIMARY_KEY),
+            &[128, 100]
+        );
+        assert_eq!(
+            tensor_shape(&mixed.items[0], "feature_attention_mask"),
+            &[100]
+        );
+        assert_eq!(tensor_shape(&mixed.items[1], AUDIO_PRIMARY_KEY), &[128, 10]);
+        assert_eq!(
+            tensor_shape(&mixed.items[1], "feature_attention_mask"),
+            &[10]
+        );
+        assert_eq!(mixed.items[1].data, solo.items[0].data);
+        assert_eq!(mixed.replacements[1].tokens, solo.replacements[0].tokens);
+
+        // Many distinct short clips beside a long clip scale with sum(clip_len),
+        // not item_count * longest_clip.
+        let mut parts = vec![audio_part(&long_samples, "batch-long")];
+        parts.extend((0..16).map(|i| {
+            let distinct: Vec<i16> = short_samples.iter().map(|&s| s.wrapping_add(i)).collect();
+            audio_part(&distinct, &format!("batch-short-{i}"))
+        }));
+        let batch = prepare_clips(&info, parts).await;
+        let total_elems: usize = batch
+            .items
+            .iter()
+            .map(|item| tensor_shape(item, AUDIO_PRIMARY_KEY).iter().product::<usize>())
+            .sum();
+        assert_eq!(total_elems, 128 * (100 + 16 * 10));
+
+        // Short clips stay small enough to cache in SHM beside an oversized clip.
+        let shm = Arc::new(
+            super::super::MmProcessorCache::create(vllm_mm_cache::MmCacheConfig {
+                shm_name: vllm_mm_cache::MmCacheConfig::unique_shm_name(),
+                data_buffer_size: 256 * 1024,
+                max_object_size: 16 * 1024,
+            })
+            .unwrap(),
+        );
+        shm.set_n_readers(1);
+        let pins = shm.pins();
+        let mut tokens = vec![1, AUDIO_PAD_ID, 2, AUDIO_PAD_ID, 3];
+        let features = info
+            .prepare_multimodal(
+                vec![
+                    audio_part(&long_samples, "shm-long"),
+                    audio_part(&short_samples, "shm-short"),
+                ],
+                &mut tokens,
+                ModelDtype::Float32,
+                None,
+                Some(&pins),
+            )
+            .await
+            .unwrap();
+        assert!(!super::super::cache::is_address_item(
+            features[0].data.as_ref().unwrap()
+        ));
+        assert!(super::super::cache::is_address_item(
+            features[1].data.as_ref().unwrap()
+        ));
+    }
+
+    #[tokio::test]
+    async fn nemotron_transcribe_audio_prepares_each_clip_without_cross_clip_padding() {
+        let info = nemotron_transcribe_info();
+        let long_samples = vec![500_i16; 16_000];
+        let short_samples = vec![-250_i16; 1_600];
+
+        let solo = prepare_clips(&info, vec![audio_part(&short_samples, "short")]).await;
+        let mixed = prepare_clips(
+            &info,
+            vec![
+                audio_part(&long_samples, "long"),
+                audio_part(&short_samples, "short"),
+            ],
+        )
+        .await;
+
+        assert_eq!(tensor_shape(&mixed.items[0], "audio_signal"), &[16_000]);
+        assert_eq!(tensor_shape(&mixed.items[1], "audio_signal"), &[1_600]);
+        assert_eq!(mixed.items[1].data, solo.items[0].data);
+        assert_eq!(mixed.replacements[1].tokens, solo.replacements[0].tokens);
+    }
+
+    #[tokio::test]
+    async fn inkling_multi_clip_audio_matches_standalone_items() {
+        let info = inkling_info(serde_json::json!(1024));
+        let first = vec![200_i16; 3_200];
+        let second = vec![-300_i16; 1_600];
+
+        let solo_a = prepare_clips(&info, vec![audio_part(&first, "a")]).await;
+        let solo_b = prepare_clips(&info, vec![audio_part(&second, "b")]).await;
+        let combined = prepare_clips(
+            &info,
+            vec![audio_part(&first, "a"), audio_part(&second, "b")],
+        )
+        .await;
+
+        assert_eq!(combined.items[0].data, solo_a.items[0].data);
+        assert_eq!(combined.items[1].data, solo_b.items[0].data);
+        assert_eq!(
+            combined.replacements[0].tokens,
+            solo_a.replacements[0].tokens
+        );
+        assert_eq!(
+            combined.replacements[1].tokens,
+            solo_b.replacements[0].tokens
         );
     }
 }
