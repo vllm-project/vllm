@@ -2029,22 +2029,28 @@ def test_sharded_draft_logits_cache_writes(num_shards: int):
 
 
 @pytest.mark.parametrize("use_block_verification", [False, True])
-@pytest.mark.parametrize("nan_mode", ["all", "from_step1"])
+@pytest.mark.parametrize("nan_mode", ["all", "tail_tile", "from_step1"])
 def test_nan_draft_logits_rejected_and_resampled_from_target(
     use_block_verification: bool, nan_mode: str
 ):
-    """NaN draft logits are rejected and resampled from the target distribution
-    rather than accepted or collapsed to token 0."""
+    """NaN draft logits (including an all-NaN padded tail tile across multiple
+    8192-wide stats blocks) are rejected and resampled uniformly from the
+    target distribution without mixing unnormalized logits and log-probs."""
     device = DEVICE
     num_steps = 5
-    num_trials = 16
-    vocab_size = 64
+    num_trials = 64
+    # Exceed VOCAB_BLOCK_SIZE (8192) so tile 1 has valid tokens + -inf padding.
+    vocab_size = 10000
+    tok_tile0, tok_tile1 = 7, 9000
 
-    # Target strongly prefers token 7; token 0 has negligible probability.
+    # Non-degenerate 50/50 target across tile 0 and tile 1 with a large +50
+    # shift to catch any scale mismatch between target_logits and log-probs.
     target_logits_1d = torch.full((vocab_size,), -30.0, device=device)
-    target_logits_1d[7] = 0.0
+    target_logits_1d[tok_tile0] = 50.0
+    target_logits_1d[tok_tile1] = 50.0
     valid_draft_logits_1d = torch.full((vocab_size,), -30.0, device=device)
-    valid_draft_logits_1d[7] = 0.0
+    valid_draft_logits_1d[tok_tile0] = 0.0
+    valid_draft_logits_1d[tok_tile1] = 0.0
 
     inputs = _build_rejection_sample_inputs(
         target_logits_1d=target_logits_1d,
@@ -2058,13 +2064,19 @@ def test_nan_draft_logits_rejected_and_resampled_from_target(
         inputs["draft_logits"].fill_(float("nan"))
         draft_tokens[:, 1:] = 0
         expected_count = 1
-        expected_tokens = [7]
+    elif nan_mode == "tail_tile":
+        # Tile 0 (0..8191) stays finite; all valid tokens in tile 1 are NaN.
+        inputs["draft_logits"][:, :, 8192:].fill_(float("nan"))
+        draft_tokens[:, 1:] = tok_tile0
+        expected_count = 1
     else:
-        inputs["draft_logits"][:, 1:, :].fill_(float("nan"))
-        draft_tokens[:, 1] = 7
+        # Step 0 has p(tok_tile0) > q(tok_tile0) so acceptance is deterministic;
+        # steps 1..K-1 have tail-tile NaNs.
+        inputs["draft_logits"][:, 0, tok_tile0] = -1.0
+        inputs["draft_logits"][:, 1:, 8192:].fill_(float("nan"))
+        draft_tokens[:, 1] = tok_tile0
         draft_tokens[:, 2:] = 0
         expected_count = 2
-        expected_tokens = [7, 7]
 
     sampled, num_sampled = _rejection_sample(
         **inputs,
@@ -2072,5 +2084,7 @@ def test_nan_draft_logits_rejected_and_resampled_from_target(
         use_block_verification=use_block_verification,
     )
     assert num_sampled.tolist() == [expected_count] * num_trials
-    for row in range(num_trials):
-        assert sampled[row, :expected_count].tolist() == expected_tokens
+    resampled = sampled[:, expected_count - 1].tolist()
+    assert set(resampled) == {tok_tile0, tok_tile1}
+    if nan_mode == "from_step1":
+        assert sampled[:, 0].tolist() == [tok_tile0] * num_trials
