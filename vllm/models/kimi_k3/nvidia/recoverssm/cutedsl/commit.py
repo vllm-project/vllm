@@ -82,14 +82,18 @@ class KdaCommit:
     """Args: state / correction / key-gate base addresses [L], their slot / row
     strides [L] (elements), a_log [L, H], dt_bias [L, H, K], source slots [B],
     commit lengths [B], destination slots [B], boundary slots [B] and lengths [B]
-    (read with `align`), lower bound, null slot, stream. Per slot the state is
-    [H, V, K] BF16; request b's records are row b of the corrections
+    (read with `align`), record rows [B], lower bound, null slot, stream. Per slot
+    the state is [H, V, K] BF16; request b's records are row `record_rows[b]` of
+    the corrections
     [rows, H, Q, V] FP32 and key / gate records [rows, H, Q, 2K] BF16, all
     contiguous."""
 
-    def __init__(self, heads: int, window: int, align: bool = False):
+    def __init__(
+        self, heads: int, window: int, align: bool = False, indexed: bool = False
+    ):
         assert 1 <= window <= 8
         self.heads, self.window, self.align = heads, window, align
+        self.indexed = indexed
         self.heads_per_cta = math.gcd(heads, MAX_HEADS_PER_CTA)
 
     @cute.jit
@@ -102,7 +106,7 @@ class KdaCommit:
         state_addrs, corr_addrs, kg_addrs = args[:3]
         state_strides, corr_strides, kg_strides, a_log, dt_bias = args[3:8]
         sources, commit_lens, destinations, boundaries, boundary_lens = args[8:13]
-        lower_bound, null_slot = args[13:15]
+        record_rows, lower_bound, null_slot = args[13:16]
         Q: cutlass.Constexpr = self.window
         ALIGN: cutlass.Constexpr = self.align
         HEADS_PER_CTA: cutlass.Constexpr = self.heads_per_cta
@@ -156,8 +160,11 @@ class KdaCommit:
                 cute.AddressSpace.gmem,
                 assumed_align=16,
             )
-            corr_slot = corr_ptr + Int64(request) * Int64(corr_strides[layer])
-            kg_slot = kg_ptr + Int64(request) * Int64(kg_strides[layer])
+            record = Int64(request)
+            if cutlass.const_expr(self.indexed):
+                record = Int64(record_rows[request])
+            corr_slot = corr_ptr + record * Int64(corr_strides[layer])
+            kg_slot = kg_ptr + record * Int64(kg_strides[layer])
 
             if tid == 0:
                 cute.arch.mbarrier_arrive_and_expect_tx(bars.iterator, PAGE_BYTES)

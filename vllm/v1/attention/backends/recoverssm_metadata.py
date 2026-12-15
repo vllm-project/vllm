@@ -21,6 +21,9 @@ class RecoverSSMPostprocessMetadata:
 class RecoverSSMMetadata(abc.ABC):
     @abc.abstractmethod
     def commit_recoverssm_state(
-        self, num_accepted_tokens: torch.Tensor
+        self,
+        num_accepted_tokens: torch.Tensor,
+        *,
+        idx_mapping: torch.Tensor | None = None,
     ) -> RecoverSSMPostprocessMetadata | None:
         raise NotImplementedError

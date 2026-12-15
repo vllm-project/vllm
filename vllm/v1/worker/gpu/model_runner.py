@@ -1851,6 +1851,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         query_start_loc: torch.Tensor | None = None,
         # Drafts received from the last PP rank (non-last ranks only).
         draft_tokens: torch.Tensor | None = None,
+        deferred_state: Any = None,
     ) -> None:
         # Update the number of computed tokens.
         output_bin_counts = None
@@ -1873,7 +1874,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         )
 
         self.model_state.postprocess_state(
-            idx_mapping, num_sampled, self.req_states.num_computed_tokens.gpu
+            idx_mapping,
+            num_sampled,
+            self.req_states.num_computed_tokens.gpu,
+            deferred_state=deferred_state,
         )
 
     def _merge_ec_connector_no_forward(
@@ -2135,6 +2139,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 # indices from the previous real batch.
                 for_capture=dummy_run and batch_desc.cg_mode == CUDAGraphMode.FULL,
             )
+            if dummy_run:
+                self.model_state.take_deferred_postprocess_state()
 
         input_ids = input_batch.input_ids
         inputs_embeds = None
@@ -2345,7 +2351,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 input_batch = self.pcp_manager.global_batch
             assert self.pp_handler is not None
             all_decode_next = self.pp_handler.receive(
-                input_batch, recv_drafts=num_spec_tokens > 0
+                input_batch,
+                recv_drafts=num_spec_tokens > 0,
+                deferred_state=self.model_state.take_deferred_postprocess_state(),
             )
             # Optimistically update num_computed_tokens for entire batch here.
             # Will be adjusted for rejections if necessary in update_requests.

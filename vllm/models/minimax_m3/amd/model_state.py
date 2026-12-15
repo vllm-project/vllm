@@ -30,7 +30,9 @@ class MiniMaxM3ModelState(DefaultModelState):
         if decode is not None:
             decode.bind_caches()
 
-    def postprocess_state(self, idx_mapping, num_sampled, num_computed_tokens=None):
+    def postprocess_state(
+        self, idx_mapping, num_sampled, num_computed_tokens=None, deferred_state=None
+    ):
         super().postprocess_state(idx_mapping, num_sampled, num_computed_tokens)
         decode = self.backbone.specialized_decode
         if decode is not None:

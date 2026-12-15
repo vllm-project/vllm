@@ -193,7 +193,7 @@ class KdaTcVerify2:
     @cute.kernel
     def kernel(self, args, tma_atom: cute.CopyAtom, tma_tensor: cute.Tensor):
         qkv, raw_g, raw_beta, a_log, dt_bias, state, corr, kg, out = args[:9]
-        query_start, slots, conv_state, conv_w, accepted = args[9:14]
+        query_start, slots, record_rows, conv_state, conv_w, accepted = args[9:15]
         counter, lower_bound, null_slot = args[-3], args[-2], args[-1]
         Q: cutlass.Constexpr = self.window
         H: cutlass.Constexpr = self.heads
@@ -218,7 +218,7 @@ class KdaTcVerify2:
         w_s = alloc(smem, w_dtype, (3, K, CONV_W), align=128)
         bias_s = alloc(smem, Float32, (K,), align=128)
         # Item records (double buffered): item, slot, bos, qlen, first, loaded,
-        # valid; and A, raw beta[Q].
+        # record, valid; and A, raw beta[Q].
         meta = alloc(smem, Int32, (2, 8))
         meta_f = alloc(smem, Float32, (2, 8))
         # Reduced values: coupling c_it (i < t), d_it (i <= t), then |k_t|^2, |q_t|^2.
@@ -281,6 +281,7 @@ class KdaTcVerify2:
             item = cta
             request = item // H
             c_slot = Int64(slots[request])
+            c_record = Int32(record_rows[request])
             c_bos = query_start[request]
             c_end = query_start[request + 1]
             c_first = accepted[request] - 1
@@ -360,7 +361,8 @@ class KdaTcVerify2:
                     meta[mi, 3] = qlen
                     meta[mi, 4] = c_first
                     meta[mi, 5] = Int32(loaded)
-                    meta[mi, 6] = Int32(slot > Int64(null_slot))
+                    meta[mi, 6] = c_record
+                    meta[mi, 7] = Int32(slot > Int64(null_slot))
                     meta_f[mi, 0] = cute.math.exp(c_a)
                 cute.arch.sync_warp()
                 if lane == 0:
@@ -400,6 +402,7 @@ class KdaTcVerify2:
                 if nxt < items:
                     n_request, n_head = nxt // H, nxt % H
                     c_slot = Int64(slots[n_request])
+                    c_record = Int32(record_rows[n_request])
                     c_bos = query_start[n_request]
                     c_end = query_start[n_request + 1]
                     c_first = accepted[n_request] - 1
@@ -460,7 +463,8 @@ class KdaTcVerify2:
                 bos = meta[mi, 2]
                 qlen = meta[mi, 3]
                 loaded = meta[mi, 5] != 0
-                valid = meta[mi, 6]
+                record = meta[mi, 6]
+                valid = meta[mi, 7]
                 request, head = cur // H, cur % H
                 live = loaded & (qlen > 0)
                 qv = cute.make_rmem_tensor((Q,), Float32)
@@ -529,8 +533,8 @@ class KdaTcVerify2:
                         vv[t] = raw[2, t].to(Float32)
                         qv[t], kv[t] = Float32(0), Float32(0)
                         if t < qlen:
-                            kg[request, head, t, c] = raw[1, t]
-                            kg[request, head, t, K + c] = g_raw[t]
+                            kg[record, head, t, c] = raw[1, t]
+                            kg[record, head, t, K + c] = g_raw[t]
                             qv[t], kv[t] = raw[0, t].to(Float32), raw[1, t].to(Float32)
                             gate = sigmoid(a * (g_raw[t].to(Float32) + bias), True)
                             cum = cum + lower_bound * gate
@@ -682,7 +686,7 @@ class KdaTcVerify2:
                             o = fma(coef[Q * Q + t * Q + i], u[i], o)
                         if t < qlen:
                             out[bos + t, head * K + r] = o.to(out.element_type)
-                            corr[request, head, t, r] = u[t]
+                            corr[record, head, t, r] = u[t]
                 if loaded:
                     mma_phase = mma_phase ^ 1
                 if valid == 0:
