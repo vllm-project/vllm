@@ -13,6 +13,23 @@ from vllm.platforms import current_platform
 from ..utils import create_new_process_for_each_test
 
 
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA not available")
+def test_get_device_attribute_cache_is_keyed() -> None:
+    from vllm import _custom_ops as ops
+
+    # cudaDevAttrIntegrated and cudaDevAttrMultiProcessorCount.
+    for device_id in range(torch.accelerator.device_count()):
+        props = torch.cuda.get_device_properties(device_id)
+        expected = {
+            18: int(props.is_integrated),
+            16: props.multi_processor_count,
+        }
+        for attribute, value in expected.items():
+            assert ops.get_device_attribute(attribute, device_id) == value
+        for attribute, value in reversed(list(expected.items())):
+            assert ops.get_device_attribute(attribute, device_id) == value
+
+
 def check_cuda_context():
     """Check CUDA driver context status."""
     try:
