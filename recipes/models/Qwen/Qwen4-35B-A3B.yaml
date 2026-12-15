@@ -99,10 +99,15 @@ features:
 
   hisparse:
     label: "HiSparse"
-    description: "Keep the sparse-attention KV cache in host memory (128 GiB per GPU of each data-parallel replica)."
-    kv_connector: { kv_connector: HiSparseConnector, kv_role: kv_both, kv_connector_extra_config: {} }
-    replica_scaled: { kv_connector_extra_config.host_pool_gib: 128 }
-    hardware: { default: unsupported, arch:sm90: supported, arch:sm100: supported, arch:sm103: supported }
+    description: "Keep the sparse-attention KV cache in host memory, with a host pool sized to serve the full 1,048,576-token context on each GPU."
+    args:
+      - "--max-model-len"
+      - "1048576"
+    kv_connector: { kv_connector: HiSparseConnector, kv_role: kv_both }
+    hardware: { default: unsupported, h200: supported, b200: supported }
+    hardware_overrides:
+      h200: { kv_connector: { kv_connector_extra_config: { host_pool_gib: 574 } } }
+      b200: { kv_connector: { kv_connector_extra_config: { host_pool_gib: 918 } } }
 
 opt_in_features:
   - text_only
