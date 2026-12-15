@@ -2268,6 +2268,8 @@ def test_multi_connector_children_use_configured_lookahead_hashes(
         ([], True),
         (["NixlConnector"], False),
         (["NixlConnector", "NixlPushConnector"], False),
+        (["SimpleCPUOffloadConnector", "OffloadingConnector"], False),
+        (["NixlConnector", "OffloadingConnector"], False),
         (["NixlConnector", "ExampleConnector"], True),
     ],
 )

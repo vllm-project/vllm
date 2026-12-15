@@ -227,8 +227,8 @@ def test_kv_connectors_opt_in_to_process_checkpoints(
     ("connector", "expected"),
     [
         ("ExampleConnector", True),
-        ("OffloadingConnector", True),
-        ("SimpleCPUOffloadConnector", True),
+        ("OffloadingConnector", False),
+        ("SimpleCPUOffloadConnector", False),
         ("NixlConnector", False),
         ("NixlPushConnector", False),
     ],
@@ -239,7 +239,10 @@ def test_kv_connector_layerwise_hook_requirement(connector, expected):
     assert connector_cls.requires_layerwise_kv_hooks(config) is expected
 
 
-@pytest.mark.parametrize("connector", [None, "NixlConnector"])
+@pytest.mark.parametrize(
+    "connector",
+    [None, "SimpleCPUOffloadConnector", "OffloadingConnector", "NixlConnector"],
+)
 def test_fused_decode_accepts_step_level_connectors(connector):
     config = _build_config(kv_connector=connector)
     assert unsupported_kv_connector_for_fused_decode(config) is None
@@ -251,6 +254,18 @@ def test_fused_decode_rejects_layerwise_connector_with_reason():
         "KV connector ExampleConnector requires wait_for_layer_load and "
         "save_kv_layer, which fused decode paths do not call"
     )
+
+
+@pytest.mark.parametrize(
+    ("use_simple", "connector"),
+    [("0", "OffloadingConnector"), ("1", "SimpleCPUOffloadConnector")],
+)
+def test_fused_decode_accepts_native_kv_offloading(monkeypatch, use_simple, connector):
+    monkeypatch.setenv("VLLM_USE_SIMPLE_KV_OFFLOAD", use_simple)
+    config = VllmConfig(cache_config=CacheConfig(kv_offloading_size=4.0))
+    assert config.kv_transfer_config is not None
+    assert config.kv_transfer_config.kv_connector == connector
+    assert unsupported_kv_connector_for_fused_decode(config) is None
 
 
 def test_mooncake_store_supports_sleep_with_explicit_rdma(monkeypatch, tmp_path):

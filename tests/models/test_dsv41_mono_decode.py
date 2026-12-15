@@ -913,7 +913,15 @@ def test_off_without_the_flag(monkeypatch):
     )
 
 
-@pytest.mark.parametrize("connector", ["NixlConnector", "NixlPushConnector"])
+@pytest.mark.parametrize(
+    "connector",
+    [
+        "NixlConnector",
+        "NixlPushConnector",
+        "OffloadingConnector",
+        "SimpleCPUOffloadConnector",
+    ],
+)
 def test_opt_in_takes_step_level_kv_connectors(monkeypatch, connector):
     """A connector that transfers KV between steps keeps working: the whole-layer
     kernels skip only attention's per-layer KV hooks."""
@@ -921,16 +929,13 @@ def test_opt_in_takes_step_level_kv_connectors(monkeypatch, connector):
     assert md.MonoDecodeLayer.create(_decoder_layer(), _config(kv_connector=connector))
 
 
-@pytest.mark.parametrize(
-    "connector",
-    ["ExampleConnector", "OffloadingConnector", "SimpleCPUOffloadConnector"],
-)
-def test_opt_in_with_a_layerwise_kv_connector_raises(monkeypatch, connector):
+def test_opt_in_with_a_layerwise_kv_connector_raises(monkeypatch):
     """The whole-layer kernels never call wait_for_layer_load or save_kv_layer, so
     a connector that needs them is an error, not lost or stale KV."""
     _deployment(monkeypatch)
-    with pytest.raises(ValueError, match=f"KV connector {connector} requires"):
-        md.MonoDecodeLayer.create(_decoder_layer(), _config(kv_connector=connector))
+    config = _config(kv_connector="ExampleConnector")
+    with pytest.raises(ValueError, match="KV connector ExampleConnector requires"):
+        md.MonoDecodeLayer.create(_decoder_layer(), config)
 
 
 @pytest.mark.parametrize("on", [True, False])
