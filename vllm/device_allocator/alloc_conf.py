@@ -111,54 +111,71 @@ def _large_segment_size(conf: str) -> int | None:
     return size
 
 
-def _write_segment_settings(conf: str, *, enabled: bool, reset_size: bool) -> None:
+def _write_segment_settings(
+    conf: str, *, enabled: bool, size_if_missing: int | None
+) -> None:
     # PyTorch retains both settings when omitted. Restore their live values
     # before restoring the original settings string.
     explicit = conf
     if EXPANDABLE_SEGMENTS not in conf:
         explicit = with_conf_flag(conf, EXPANDABLE_SEGMENTS, enabled)
-    if reset_size:
-        explicit = f"{explicit},{LARGE_SEGMENT_SIZE}:20"
+    if size_if_missing is not None and LARGE_SEGMENT_SIZE not in conf:
+        explicit = f"{explicit},{LARGE_SEGMENT_SIZE}:{size_if_missing}"
     if explicit != conf:
         set_alloc_conf(explicit)
     set_alloc_conf(conf)
 
 
-@contextmanager
-def rocm_segment_settings(
-    enabled: bool, overridden: bool
-) -> Generator[bool, None, None]:
-    """Apply segment settings with the memory cap and roll back on failure."""
-    restoring = not enabled and overridden
+def set_rocm_memory_fraction(
+    device: torch.device, fraction: float, *, capped: bool, owned_size_mb: int | None
+) -> int | None:
+    """Apply the cap and return the segment size still owned by this cache."""
+    restoring = not capped and owned_size_mb is not None
+    previous = expandable_segments_enabled()
     if not restoring and (
-        EXPANDABLE_SEGMENTS in alloc_conf_from_env()
-        or expandable_segments_enabled() in (None, enabled)
+        EXPANDABLE_SEGMENTS in alloc_conf_from_env() or previous in (None, capped)
     ):
-        yield overridden
-        return
+        torch.cuda.set_per_process_memory_fraction(fraction, device)
+        return owned_size_mb
 
     original = current_alloc_conf()
-    conf = with_conf_flag(original, EXPANDABLE_SEGMENTS, enabled)
-    size = _large_segment_size(conf) if enabled else None
+    conf = with_conf_flag(original, EXPANDABLE_SEGMENTS, capped)
+    size = _large_segment_size(conf) if capped else None
     if size is not None:
         conf = f"{conf},{LARGE_SEGMENT_SIZE}:{size}"
-    if not enabled:
+    if not capped:
         # Torch does not reuse cached expandable blocks once it is off.
         torch.accelerator.empty_cache()
     if restoring:
+        # Another component may have replaced our process-wide setting.
+        owned = f"{LARGE_SEGMENT_SIZE}:{owned_size_mb}"
         conf = ",".join(
-            field
-            for field in conf.split(",")
-            if field.partition(":")[0].strip() != LARGE_SEGMENT_SIZE
+            field for field in conf.split(",") if field.replace(" ", "") != owned
         )
+    previous_fraction = (
+        torch.cuda.memory.get_per_process_memory_fraction(device.index)
+        if restoring or size is not None
+        else None
+    )
     try:
-        _write_segment_settings(conf, enabled=enabled, reset_size=restoring)
-        yield size is not None
-    except Exception:
         _write_segment_settings(
-            original, enabled=not enabled, reset_size=size is not None
+            conf, enabled=capped, size_if_missing=20 if restoring else None
         )
+        torch.cuda.set_per_process_memory_fraction(fraction, device)
+    except BaseException:
+        _write_segment_settings(
+            original,
+            enabled=previous if previous is not None else not capped,
+            size_if_missing=20 if size is not None else owned_size_mb,
+        )
+        if (
+            previous_fraction is not None
+            and torch.cuda.memory.get_per_process_memory_fraction(device.index)
+            != previous_fraction
+        ):
+            torch.cuda.set_per_process_memory_fraction(previous_fraction, device)
         raise
+    return size
 
 
 def expandable_segments_enabled_from_env(

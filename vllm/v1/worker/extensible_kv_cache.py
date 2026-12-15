@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Any
 import torch
 
 from vllm.config.kv_transfer import KVCacheAccess
-from vllm.device_allocator.alloc_conf import rocm_segment_settings
+from vllm.device_allocator.alloc_conf import set_rocm_memory_fraction
 from vllm.distributed.kv_transfer import (
     ensure_kv_transfer_initialized,
     get_kv_transfer_group,
@@ -91,7 +91,7 @@ class ExtensibleKVCache:
     overall for block-outermost. Host-resident tensors live outside it.
     """
 
-    _overrode_segment_size = False
+    _owned_segment_size_mb: int | None = None
 
     def __init__(
         self,
@@ -410,11 +410,12 @@ class ExtensibleKVCache:
         if current_platform.is_xpu():
             torch.xpu.set_per_process_memory_fraction(fraction, self.buffer.device)
         elif current_platform.is_rocm():
-            with rocm_segment_settings(
-                num_bytes is not None, self._overrode_segment_size
-            ) as overridden:
-                torch.cuda.set_per_process_memory_fraction(fraction, self.buffer.device)
-            self._overrode_segment_size = overridden
+            self._owned_segment_size_mb = set_rocm_memory_fraction(
+                self.buffer.device,
+                fraction,
+                capped=num_bytes is not None,
+                owned_size_mb=self._owned_segment_size_mb,
+            )
         else:
             torch.cuda.set_per_process_memory_fraction(fraction, self.buffer.device)
         self.torch_memory_limit = num_bytes
