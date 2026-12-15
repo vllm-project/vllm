@@ -309,17 +309,19 @@ def _hold_scheduler(max_wait: float = T, **kwargs):
         data_parallel_size=2,
         **kwargs,
     )
+    scheduler.enable_dp_state_sync()
     hold = scheduler.prefill_hold
     assert hold is not None
     return scheduler, hold
 
 
-def test_scheduler_updates_the_hold_without_dp():
-    """Without DP no state sync feeds the hold, so the scheduler updates it
-    from its own row before each step and applies the decision in that step.
-    Once every request has left the hold resets, so the idle gap is not timed
-    as a step."""
-    scheduler = create_scheduler(enable_prefill_hold=True)
+@pytest.mark.parametrize("dp_size", [1, 2])
+def test_scheduler_updates_the_hold_without_dp_sync(dp_size: int):
+    """Where no DP engine core syncs the hold (no DP, or DP in process), the
+    scheduler updates it from its own row before each step and applies the
+    decision in that step. Once every request has left the hold resets, so the
+    idle gap is not timed as a step."""
+    scheduler = create_scheduler(enable_prefill_hold=True, data_parallel_size=dp_size)
     hold = scheduler.prefill_hold
     assert hold is not None and scheduler.collect_dp_state() is None
     _warm_alone(hold.policy, random.Random(0))

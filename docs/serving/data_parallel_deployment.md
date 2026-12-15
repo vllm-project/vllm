@@ -168,7 +168,7 @@ Tuning:
 
 - **Tune the weight first.** Holds usually end on `cost` before `T`, so the weight alone trades TTFT against ITL.
 - **Lowering `T` far enough makes it the control instead**: once most releases are `deadline`, the weight has little effect, and TTFT falls at the cost of ITL and, at high load, throughput.
-- **Check whether `T` is binding** in the summary DP rank 0 logs every 30 s (`Prefill hold: cost=... deadline=... wait=... | ...`): it is when `deadline` is a sizeable share of `cost + deadline`.
+- **Check whether `T` is binding** in the summary logged every 30 s (`Prefill hold: cost=... deadline=... wait=... | ...`): it is when `deadline` is a sizeable share of `cost + deadline`.
 
 Notes and limitations:
 

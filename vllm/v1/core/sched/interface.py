@@ -271,6 +271,10 @@ class SchedulerInterface(ABC):
         """Shutdown the scheduler."""
         raise NotImplementedError
 
+    def enable_dp_state_sync(self) -> None:  # noqa: B027
+        """Called once by an engine core that syncs `collect_dp_state` across
+        DP ranks and applies the result with `update_dp_state`."""
+
     def collect_dp_state(self) -> Sequence[float] | None:
         """Collect optional per-rank scheduler state to all-gather across DP
         ranks this step. Called once per step before the DP state sync and may

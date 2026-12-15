@@ -488,8 +488,8 @@ class PrefillHold:
 
     Reports what this rank's scheduler would prefill next as its `_RankRow`,
     and takes the decision on every rank's rows. Where DP ranks step together
-    the DP engine core drives both each step through the DP state sync; where
-    an engine steps alone (`local`), its scheduler does before each step.
+    the DP engine core drives both each step through the DP state sync;
+    otherwise (`local`) the scheduler does before each step.
 
     Args:
         scheduler: The scheduler whose queues and configuration the hold reads.
@@ -512,9 +512,9 @@ class PrefillHold:
             log_stats=scheduler.parallel_config.data_parallel_rank == 0,
         )
         self.hold = False
-        # Only the DP ranks of a MoE model sync their rows; a dense model's
-        # ranks run independently, each with a DP size of 1.
-        self.local = scheduler.parallel_config.data_parallel_size == 1
+        # Cleared by the DP engine core of a MoE model, which syncs every
+        # rank's row; anywhere else the engine steps alone.
+        self.local = True
 
         self._last_sync: float | None = None
         # `(output, prefill_tokens)` of scheduled steps awaiting their output,
