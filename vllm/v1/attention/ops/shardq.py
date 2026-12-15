@@ -7,8 +7,8 @@ sparse-MLA kernel pads its few local heads. ShardQ gives each TP rank a slice of
 the query tokens instead: the indexer scores only the rank's tokens, an
 all-to-all moves Q from [T, H / tp, D] to [T_rank, H, D], attention runs with
 all heads over the replicated KV cache, and a second all-to-all restores
-[T, H / tp, D_v]. Tokens split zigzag: each request cuts into ``2 * tp``
-chunks and rank ``r`` owns chunks ``r`` and ``2 * tp - 1 - r``, which balances
+[T, H / tp, D_v]. Tokens split zigzag: each request cuts into `2 * tp`
+chunks and rank `r` owns chunks `r` and `2 * tp - 1 - r`, which balances
 the causal work.
 
 Both exchanges push tokens straight into peers' symmetric-memory buffers with
@@ -27,6 +27,7 @@ from vllm.distributed.parallel_state import get_tp_group
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
+from vllm.v1.attention.backend import max_decode_query_len
 from vllm.v1.attention.backends.utils import split_decodes_and_prefills
 from vllm.v1.attention.ops.cp_common import DirectCPWorkspace, direct_cp_enabled
 from vllm.v1.worker.ubatching import dbo_current_ubatch_id
@@ -34,17 +35,18 @@ from vllm.v1.worker.ubatching import dbo_current_ubatch_id
 logger = init_logger(__name__)
 
 if TYPE_CHECKING:
-    from vllm.config import VllmConfig
+    from vllm.config import CompilationConfig, VllmConfig
     from vllm.model_executor.layers.attention.sparse_mla_attention import (
         SparseMLACommonMetadata,
     )
     from vllm.v1.attention.backend import CommonAttentionMetadata
+    from vllm.v1.attention.ops.dcp_shardq.context import DcpShardQContext
 
 
-@dataclass
+@dataclass(slots=True)
 class ShardQMetadata:
     """This step's ShardQ: which TP rank attends which of the tokens after
-    ``num_decode_tokens`` head-sharded decode tokens (ids relative to the first
+    `num_decode_tokens` head-sharded decode tokens (ids relative to the first
     of them), and the forward_mqa metadata of this rank's tokens.
     """
 
@@ -53,8 +55,14 @@ class ShardQMetadata:
     # Every rank's tokens, grouped by rank, and where each group starts.
     token_ids: torch.Tensor
     rank_offsets: torch.Tensor
+    # CPU view for backends that plan using host sequence-length bounds.
+    local_token_ids_cpu: np.ndarray | None = None
+    sequence_parallel: bool = False
     # forward_mqa metadata of this rank's tokens, which run with all heads.
     attn_metadata: "SparseMLACommonMetadata" = field(init=False)
+    # Under DCP, the gathered context this rank's tokens attend instead of the
+    # DCP-local caches (vllm.v1.attention.ops.dcp_shardq).
+    gathered_context: "DcpShardQContext | None" = None
 
     @property
     def local_token_ids(self) -> torch.Tensor:
@@ -68,8 +76,8 @@ def zigzag_split(query_lens: np.ndarray, world: int) -> tuple[np.ndarray, np.nda
     """Token ids grouped by owning rank (ascending within a rank), and each
     rank's token count.
 
-    world=4 splits each request into eight chunks, chunk ``i`` spanning
-    ``[floor(i * len / 8), floor((i + 1) * len / 8))``, and each rank gets an
+    world=4 splits each request into eight chunks, chunk `i` spanning
+    `[floor(i * len / 8), floor((i + 1) * len / 8))`, and each rank gets an
     early and a late chunk:
 
         full:  | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 |
@@ -89,13 +97,14 @@ def zigzag_split(query_lens: np.ndarray, world: int) -> tuple[np.ndarray, np.nda
 
 
 class ShardQSplit(NamedTuple):
-    """Which TP rank attends which of the tokens after ``num_decode_tokens``
+    """Which TP rank attends which of the tokens after `num_decode_tokens`
     head-sharded decode tokens (ids relative to the first of them)."""
 
     num_decode_tokens: int
     # Token ids grouped by rank.
     token_ids: np.ndarray
     num_tokens_per_rank: np.ndarray
+    sequence_parallel: bool = False
 
     @property
     def local_token_ids(self) -> np.ndarray:
@@ -105,19 +114,69 @@ class ShardQSplit(NamedTuple):
         return self.token_ids[start : start + self.num_tokens_per_rank[rank]]
 
 
-def build_shardq_split(
-    common_attn_metadata: "CommonAttentionMetadata", vllm_config: "VllmConfig"
-) -> ShardQSplit | None:
-    """This step's ``zigzag_split`` over the TP group of the tokens after the
-    decodes (requests of at most 1 + num_speculative_tokens tokens). None when
-    too few tokens follow the decodes, none of their requests is longer than
-    the top-k, or a rank would own no tokens.
-    """
-    spec_config = vllm_config.speculative_config
-    num_spec = spec_config.num_speculative_tokens if spec_config else 0
-    num_decodes, num_prefills, num_decode_tokens, num_prefill_tokens = (
-        split_decodes_and_prefills(common_attn_metadata, decode_threshold=1 + num_spec)
+def sequence_parallel_split(num_tokens: int, world: int) -> ShardQSplit:
+    """Match the contiguous, equally padded shards produced by `sp_shard`."""
+    chunk = -(-num_tokens // world)
+    counts = np.clip(num_tokens - np.arange(world) * chunk, 0, chunk)
+    return ShardQSplit(0, np.arange(num_tokens), counts, True)
+
+
+def can_use_sequence_parallel_shardq(
+    sequence_parallel: bool,
+    common_attn_metadata: "CommonAttentionMetadata",
+    compilation_config: "CompilationConfig",
+    tp_size: int,
+) -> bool:
+    """Whether local SP projections match this step's attention layout."""
+    if not sequence_parallel:
+        return False
+    num_tokens = common_attn_metadata.num_actual_tokens
+    capture_limit = (
+        compilation_config.max_prefill_cudagraph_capture_tokens
+        or compilation_config.max_cudagraph_capture_size
+        or 0
     )
+    if (
+        compilation_config.cudagraph_mode
+        and compilation_config.cudagraph_mode.mixed_mode()
+        and num_tokens <= capture_limit
+    ):
+        # Captured projections use the full-token layout selected during warmup.
+        return False
+    # Slot mappings retain model-input padding, including eager DBO's DP
+    # padding. sp_shard and attention must agree on the per-rank chunk size.
+    input_tokens = common_attn_metadata.slot_mapping.numel()
+    return -(-input_tokens // tp_size) == -(-num_tokens // tp_size)
+
+
+def build_shardq_split(
+    common_attn_metadata: "CommonAttentionMetadata",
+    vllm_config: "VllmConfig",
+    sequence_parallel: bool = False,
+) -> ShardQSplit | None:
+    """This step's `zigzag_split` over the TP group of the tokens after the
+    decodes (requests of at most `max_decode_query_len` tokens). None when
+    too few tokens follow the decodes, none of their requests is longer than
+    the top-k, a rank would own no tokens, or the decode boundary does not
+    match the sparse-MLA metadata's.
+    """
+    decode_threshold = max_decode_query_len(vllm_config)
+    num_decodes, num_prefills, num_decode_tokens, num_prefill_tokens = (
+        split_decodes_and_prefills(
+            common_attn_metadata, decode_threshold=decode_threshold
+        )
+    )
+    if vllm_config.attention_config.hisparse_config is not None:
+        hs_num_decodes, _, hs_num_decode_tokens, _ = split_decodes_and_prefills(
+            common_attn_metadata,
+            decode_threshold=decode_threshold,
+            require_uniform=True,
+        )
+        if (hs_num_decodes, hs_num_decode_tokens) != (
+            num_decodes,
+            num_decode_tokens,
+        ):
+            return None
     min_tokens = vllm_config.attention_config.sparse_mla_shard_q_min_tokens
     if num_prefills == 0 or num_prefill_tokens < min_tokens:
         return None
@@ -131,6 +190,22 @@ def build_shardq_split(
     prefill_lens = query_lens[num_decodes:num_reqs].numpy()
     if prefill_lens.sum() != num_prefill_tokens:
         return None
+    sequence_parallel = can_use_sequence_parallel_shardq(
+        sequence_parallel,
+        common_attn_metadata,
+        vllm_config.compilation_config,
+        get_tp_group().world_size,
+    )
+    if sequence_parallel:
+        # Match sp_shard's contiguous, equally padded input shards. Include
+        # decode rows so the local projections never need remote hidden states.
+        num_tokens = int(query_lens.sum())
+        if num_tokens != common_attn_metadata.num_actual_tokens:
+            return None
+        split = sequence_parallel_split(num_tokens, get_tp_group().world_size)
+        if split.num_tokens_per_rank.min() == 0:
+            return None
+        return split
     token_ids, num_tokens_per_rank = zigzag_split(
         prefill_lens, get_tp_group().world_size
     )
@@ -155,8 +230,8 @@ def _shard_q_kernel(
     width,
     BLOCK: tl.constexpr,
 ):
-    """Push the q of token ``token_ids[rank_offsets[peer] + i]`` to token
-    ``i`` of rank ``peer``, at column ``dst_col``."""
+    """Push the q of token `token_ids[rank_offsets[peer] + i]` to token
+    `i` of rank `peer`, at column `dst_col`."""
     i = tl.program_id(0).to(tl.int64)
     peer = tl.program_id(1)
     start = tl.load(rank_offsets + peer)
@@ -180,8 +255,8 @@ def _unshard_out_kernel(
     width,
     BLOCK: tl.constexpr,
 ):
-    """Push head block ``j`` of local token ``p`` to rank ``j``, at the
-    token's index after the ``num_decode_tokens`` decode tokens."""
+    """Push head block `j` of local token `p` to rank `j`, at the
+    token's index after the `num_decode_tokens` decode tokens."""
     pid = tl.program_id(0)
     p = (pid // world).to(tl.int64)
     j = pid % world
@@ -219,6 +294,14 @@ class ShardQWorkspace(DirectCPWorkspace):
 _workspace: ShardQWorkspace | None = None
 
 
+def shardq_rank_tokens(vllm_config: "VllmConfig", num_tokens: int) -> int:
+    """Most of `num_tokens` a TP rank owns under ShardQ: at most two chunks of
+    ceil(n / (2 * tp)) per request."""
+    tp_size = vllm_config.parallel_config.tensor_parallel_size
+    max_reqs = vllm_config.scheduler_config.max_num_seqs
+    return min(num_tokens, -(-num_tokens // tp_size) + 2 * max_reqs)
+
+
 def allocate_shardq_buffers(
     vllm_config: "VllmConfig",
     num_heads: int,
@@ -228,7 +311,7 @@ def allocate_shardq_buffers(
     output_dtype: torch.dtype,
 ) -> None:
     """Allocate the worst-case exchange buffers, if the TP group has symmetric
-    memory. ``num_heads`` are a TP rank's."""
+    memory. `num_heads` are a TP rank's."""
     logger.info_once(
         "Sharding sparse MLA prefill steps of >= %d tokens across TP ranks by "
         "token (sparse_mla_shard_q).",
@@ -239,11 +322,7 @@ def allocate_shardq_buffers(
     if _workspace is not None or not direct_cp_enabled(group, torch.bfloat16, None):
         return
     max_num_tokens = vllm_config.scheduler_config.max_num_batched_tokens
-    # A rank owns at most two chunks of ceil(n / (2 * world)) per request.
-    max_local_tokens = (
-        -(-max_num_tokens // group.world_size)
-        + 2 * vllm_config.scheduler_config.max_num_seqs
-    )
+    max_local_tokens = shardq_rank_tokens(vllm_config, max_num_tokens)
     num_ubatches = max(vllm_config.parallel_config.num_ubatches, 1)
     device = torch.device(
         current_platform.device_type, torch.accelerator.current_device_index()
@@ -326,7 +405,7 @@ def unshard_out(
     out: torch.Tensor, metadata: ShardQMetadata, decode_out: torch.Tensor | None
 ) -> torch.Tensor:
     """This rank's token shard of the attention output [T_rank, world * H, D]
-    -> [T, H, D] head shards, after the head-sharded ``decode_out``."""
+    -> [T, H, D] head shards, after the head-sharded `decode_out`."""
     assert out[0].is_contiguous()
     world = get_tp_group().world_size
     num_local, heads, dim = out.shape[0], out.shape[1] // world, out.shape[2]

@@ -7,22 +7,24 @@
 //! Message lowering mirrors the Python frontend's `construct_input_messages`
 //! and `_construct_message_from_response_item` in
 //! `vllm/entrypoints/openai/responses/utils.py`: reasoning, message, and
-//! function-call items belonging to one assistant turn are merged into a
-//! single assistant chat message, and function-call output items become
-//! tool-response messages.
+//! function-call (or tool-search-call) items belonging to one assistant turn
+//! are merged into a single assistant chat message, and function-call (or
+//! tool-search) output items become tool-response messages.
+
+use std::collections::{HashSet, VecDeque};
 
 use itertools::Itertools as _;
-use thiserror_ext::AsReport as _;
+use serde_json::Value;
 use tracing::warn;
+use uuid::Uuid;
 use vllm_chat::{
     AssistantContentBlock, AssistantToolCall, ChatContent, ChatContentPart, ChatMessage,
-    ChatOptions, ChatRequest, ChatToolChoice, Error as ChatError, GenerationPromptMode,
-    ResolvedToolContext,
+    ChatOptions, ChatRequest, ChatTool, ChatToolChoice, GenerationPromptMode, ResolvedToolContext,
 };
 use vllm_text::output::TextDecodeOptions;
 use vllm_text::{EffectiveSampling, SamplingParams};
 
-use super::tools::{ResponsesToolNames, ToolIdentity};
+use super::tools::{ResponsesToolNames, TOOL_SEARCH_NAME, ToolIdentity, hoist_additional_tools};
 use super::types::{
     InputTokensDetails, OutputTokensDetails, ResponseEchoFields, ResponseInputContentPart,
     ResponseInputItem, ResponseInputReasoning, ResponseInputRole, ResponseItemStatus,
@@ -32,16 +34,18 @@ use super::types::{
     ServiceTier,
 };
 use super::validate;
-use crate::error::{ApiError, bail_invalid_request};
+use crate::error::{ApiError, bail_invalid_request, chat_request_error};
 use crate::lora::LoraModelResolution;
 use crate::routes::openai::utils::resolve_generation_prompt_truncation;
 use crate::routes::openai::utils::structured_outputs::{
     JsonSchemaFormat, ResponseFormat, convert_from_response_format,
 };
-use crate::routes::openai::utils::types::{FunctionChoice, ToolChoiceValue, ToolReference};
+use crate::routes::openai::utils::types::{
+    FunctionChoice, ToolChoiceValue, ToolReference, VllmXargs,
+};
 use crate::utils::{
     ResolvedRequestContext, convert_logit_bias, merge_ec_transfer_params, merge_kv_transfer_params,
-    resolve_session_id,
+    resolve_session_id, strip_system_billing_headers,
 };
 
 /// Response payload metadata echoed back on the final response object and
@@ -83,16 +87,16 @@ pub(crate) fn prepare_responses_request(
     lora_resolution: &LoraModelResolution,
     ctx: ResolvedRequestContext,
 ) -> Result<PreparedResponsesRequest, ApiError> {
-    validate::validate_request_compat(&request)?;
     lora_resolution.model_names.check(request.model.as_deref())?;
+    validate::validate_request(&request)?;
 
-    let request_id = format!("resp_{}", ctx.request_id);
+    let request_id = ctx.request_id.clone();
 
     let ResponsesRequest {
         model: _,
-        input,
+        mut input,
         instructions,
-        tools,
+        mut tools,
         tool_choice,
         parallel_tool_calls,
         max_output_tokens,
@@ -126,6 +130,7 @@ pub(crate) fn prepare_responses_request(
         min_tokens,
         logit_bias,
         stop_token_ids,
+        thinking_token_budget,
         request_id: _,
         session_id,
         priority,
@@ -142,34 +147,32 @@ pub(crate) fn prepare_responses_request(
 
     let response_model = lora_resolution.response_model();
 
-    let (messages, continue_final) = convert_input(&instructions, input)?;
+    hoist_additional_tools(&mut input, &mut tools);
+    let (converted_tools, mut tool_names) = ResponsesToolNames::convert(&tools);
+    let ConvertedInput {
+        messages,
+        continue_final,
+        loaded_tools,
+    } = convert_input(&instructions, input, &mut tool_names, &converted_tools)?;
     let generation_prompt_mode = if continue_final {
         GenerationPromptMode::ContinueFinalAssistant
     } else {
         GenerationPromptMode::StartNewAssistant
     };
 
-    let (converted_tools, tool_names) = ResponsesToolNames::convert(&tools);
-    let requested_tool_choice =
-        normalize_tool_choice(tool_choice, &tools, &tool_names, converted_tools.is_empty())?;
+    let requested_tool_choice = normalize_tool_choice(
+        tool_choice,
+        tools.iter().chain(&loaded_tools),
+        &tool_names,
+        converted_tools.is_empty() && loaded_tools.is_empty(),
+    )?;
     let tool_context = ResolvedToolContext::new(
         &messages,
         converted_tools,
         requested_tool_choice,
         parallel_tool_calls.unwrap_or(true),
     )
-    .map_err(|error| {
-        let param = match &error {
-            ChatError::ToolChoiceRequiresTools | ChatError::ToolChoiceFunctionNotFound { .. } => {
-                "tool_choice"
-            }
-            _ => "tools",
-        };
-        ApiError::invalid_request(
-            format!("failed to resolve request tools: {}", error.as_report()),
-            Some(param),
-        )
-    })?;
+    .map_err(|error| chat_request_error("failed to resolve request tools", error))?;
 
     let tool_choice_echo = echo_tool_choice(&tool_context);
 
@@ -214,7 +217,11 @@ pub(crate) fn prepare_responses_request(
             )
         })?;
 
-    let session_id = resolve_session_id(&ctx, session_id.as_deref(), vllm_xargs.as_ref());
+    let session_id = resolve_session_id(
+        &ctx,
+        session_id.as_deref(),
+        vllm_xargs.as_ref().map(VllmXargs::as_map),
+    );
     let truncation = truncation.unwrap_or_default();
     let prompt_truncation = response_prompt_truncation(truncation)?;
 
@@ -229,7 +236,7 @@ pub(crate) fn prepare_responses_request(
             seed,
             max_tokens: max_output_tokens,
             min_tokens,
-            thinking_token_budget: None,
+            thinking_token_budget,
             logprobs: None,
             prompt_logprobs: None,
             prompt_logprob_token_ids: None,
@@ -248,7 +255,10 @@ pub(crate) fn prepare_responses_request(
             structured_outputs,
             skip_reading_prefix_cache: None,
             vllm_xargs: merge_kv_transfer_params(
-                merge_ec_transfer_params(vllm_xargs, ec_transfer_params.as_ref()),
+                merge_ec_transfer_params(
+                    vllm_xargs.map(VllmXargs::into_inner),
+                    ec_transfer_params.as_ref(),
+                ),
                 kv_transfer_params.as_ref(),
             ),
             ..SamplingParams::default()
@@ -329,9 +339,9 @@ fn response_prompt_truncation(
 /// `none` and named function choices are errors; with tools, named choices
 /// must exist and resolve to the name the model sees (see
 /// [`ResponsesToolNames::resolve_choice`]).
-fn normalize_tool_choice(
+fn normalize_tool_choice<'a>(
     tool_choice: Option<ResponseToolChoice>,
-    tools: &[ResponsesTool],
+    tools: impl IntoIterator<Item = &'a ResponsesTool> + Clone,
     tool_names: &ResponsesToolNames,
     tools_empty: bool,
 ) -> Result<Option<ChatToolChoice>, ApiError> {
@@ -340,7 +350,6 @@ fn normalize_tool_choice(
     };
     Ok(Some(match tool_choice {
         ResponseToolChoice::Value(ToolChoiceValue::None) => ChatToolChoice::None,
-        ResponseToolChoice::Value(ToolChoiceValue::Auto) if tools_empty => ChatToolChoice::None,
         ResponseToolChoice::Value(ToolChoiceValue::Auto) => ChatToolChoice::Auto,
         ResponseToolChoice::Value(ToolChoiceValue::Required) => ChatToolChoice::Required,
         ResponseToolChoice::Object(ResponseToolChoiceObject::Function(FunctionChoice { name })) => {
@@ -354,13 +363,25 @@ fn normalize_tool_choice(
                 name: tool_names.resolve_choice(name, tools)?,
             }
         }
-        ResponseToolChoice::Object(ResponseToolChoiceObject::AllowedTools { tools, .. }) => {
-            bail_invalid_request!(
-                param = "tool_choice",
-                "allowed_tools tool_choice is not supported yet: {}.",
-                tools.iter().map(ToolReference::identifier).join(", ")
-            );
-        }
+        ResponseToolChoice::Object(ResponseToolChoiceObject::AllowedTools {
+            mode,
+            tools: allowed,
+        }) => ChatToolChoice::AllowedTools {
+            mode,
+            names: allowed
+                .into_iter()
+                .map(|tool| match tool {
+                    ToolReference::Function { name } => {
+                        tool_names.resolve_choice(name, tools.clone())
+                    }
+                    tool => bail_invalid_request!(
+                        param = "tool_choice",
+                        "allowed_tools tool `{}` is not supported; only function tools are.",
+                        tool.identifier()
+                    ),
+                })
+                .collect::<Result<_, _>>()?,
+        },
     }))
 }
 
@@ -376,29 +397,57 @@ fn echo_tool_choice(tool_context: &ResolvedToolContext) -> ResponseToolChoice {
                 name: name.clone(),
             }))
         }
+        ChatToolChoice::AllowedTools { mode, names } => {
+            ResponseToolChoice::Object(ResponseToolChoiceObject::AllowedTools {
+                mode: *mode,
+                tools: names
+                    .iter()
+                    .map(|name| ToolReference::Function { name: name.clone() })
+                    .collect(),
+            })
+        }
     }
+}
+
+/// The request input converted into chat messages.
+struct ConvertedInput {
+    messages: Vec<ChatMessage>,
+    /// Whether generation should continue the final assistant message
+    /// (Anthropic-style partial completion), mirroring
+    /// `should_continue_final_message` in the Python frontend.
+    continue_final: bool,
+    /// The tools `tool_search_output` items loaded, in input order.
+    loaded_tools: Vec<ResponsesTool>,
 }
 
 /// Convert the request input into chat messages.
 ///
-/// Returns the messages and whether generation should continue the final
-/// assistant message (Anthropic-style partial completion), mirroring
-/// `should_continue_final_message` in the Python frontend.
+/// The names of the tools that `tool_search_output` items load are recorded
+/// in `tool_names`; `declared` are the request's tools as the model sees
+/// them.
 fn convert_input(
     instructions: &Option<String>,
     input: ResponsesInput,
-) -> Result<(Vec<ChatMessage>, bool), ApiError> {
+    tool_names: &mut ResponsesToolNames,
+    declared: &[ChatTool],
+) -> Result<ConvertedInput, ApiError> {
     let mut messages = Vec::new();
     if let Some(instructions) = instructions
         && !instructions.is_empty()
     {
-        messages.push(ChatMessage::system(instructions.clone()));
+        let mut instructions = ChatContent::Text(instructions.clone());
+        strip_system_billing_headers(&mut instructions);
+        messages.push(ChatMessage::system(instructions));
     }
 
     let items = match input {
         ResponsesInput::Text(text) => {
             messages.push(ChatMessage::user(text));
-            return Ok((messages, false));
+            return Ok(ConvertedInput {
+                messages,
+                continue_final: false,
+                loaded_tools: Vec::new(),
+            });
         }
         ResponsesInput::Items(items) => items,
     };
@@ -406,6 +455,8 @@ fn convert_input(
     let continue_final = should_continue_final_message(&items);
 
     let mut assistant = AssistantTurn::default();
+    let mut tool_search_call_ids = ToolSearchCallIds::new(&items);
+    let mut loaded_tools = Vec::new();
     for item in items {
         match item {
             ResponseInputItem::Message(message) => match message.role {
@@ -413,22 +464,18 @@ fn convert_input(
                 | ResponseInputRole::Developer
                 | ResponseInputRole::User) => {
                     assistant.flush(&mut messages);
-                    let content = convert_content_parts(message.content, true)?;
+                    let mut content = convert_content_parts(message.content)?;
                     messages.push(match role {
-                        ResponseInputRole::System => ChatMessage::system(content),
+                        ResponseInputRole::System => {
+                            strip_system_billing_headers(&mut content);
+                            ChatMessage::system(content)
+                        }
                         ResponseInputRole::Developer => ChatMessage::developer(content, None),
                         _ => ChatMessage::user(content),
                     });
                 }
                 ResponseInputRole::Assistant => {
-                    let content = convert_content_parts(message.content, false)?;
-                    let text = content.try_flatten_to_text().map_err(|_| {
-                        ApiError::invalid_request(
-                            "assistant input items only support text content".to_string(),
-                            Some("input"),
-                        )
-                    })?;
-                    assistant.push_text(&mut messages, text);
+                    assistant.push_text(&mut messages, assistant_text_blocks(message.content)?);
                 }
             },
             ResponseInputItem::FunctionCall(call) => {
@@ -450,9 +497,36 @@ fn convert_input(
             ResponseInputItem::FunctionCallOutput(output) => {
                 assistant.flush(&mut messages);
                 messages.push(ChatMessage::tool_response(
-                    output.output.flatten_text()?,
+                    output.output.into_text_content()?,
                     output.call_id,
                 ));
+            }
+            ResponseInputItem::ToolSearchCall(call) => {
+                let arguments = match call.arguments {
+                    Value::String(arguments) => arguments,
+                    arguments => arguments.to_string(),
+                };
+                assistant.push_block(AssistantContentBlock::ToolCall(AssistantToolCall {
+                    id: tool_search_call_ids.call(call.call_id, call.id),
+                    name: TOOL_SEARCH_NAME.to_string(),
+                    arguments,
+                }));
+            }
+            ResponseInputItem::ToolSearchOutput(output) => {
+                assistant.flush(&mut messages);
+                // The result shows the model a reference to each loaded tool;
+                // the renderer decides how to write them.
+                let tools = tool_names.load(&output.tools, declared)?;
+                let references = tools
+                    .iter()
+                    .map(|tool| ChatContentPart::tool_reference(&tool.name))
+                    .collect_vec();
+                messages.push(ChatMessage::ToolResponse {
+                    content: ChatContent::Parts(references),
+                    tool_call_id: tool_search_call_ids.output(output.call_id, output.id),
+                    tools: Some(tools),
+                });
+                loaded_tools.extend(output.tools);
             }
             ResponseInputItem::Reasoning(reasoning) => {
                 if reasoning.encrypted_content.is_some() {
@@ -465,6 +539,9 @@ fn convert_input(
                 if !text.is_empty() {
                     assistant.push_reasoning(&mut messages, text);
                 }
+            }
+            ResponseInputItem::AdditionalTools(_) => {
+                unreachable!("additional_tools items are hoisted into the tools before conversion")
             }
             ResponseInputItem::ItemReference {} => {
                 bail_invalid_request!(
@@ -486,14 +563,15 @@ fn convert_input(
         );
     }
 
-    Ok((messages, continue_final))
+    Ok(ConvertedInput {
+        messages,
+        continue_final,
+        loaded_tools,
+    })
 }
 
 /// Convert message content into internal chat content.
-fn convert_content_parts(
-    content: ResponseMessageContent,
-    allow_multimodal: bool,
-) -> Result<ChatContent, ApiError> {
+fn convert_content_parts(content: ResponseMessageContent) -> Result<ChatContent, ApiError> {
     match content {
         ResponseMessageContent::Text(text) => Ok(ChatContent::Text(text)),
         ResponseMessageContent::Parts(parts) => {
@@ -514,12 +592,6 @@ fn convert_content_parts(
                         detail,
                         file_id,
                     } => {
-                        if !allow_multimodal {
-                            bail_invalid_request!(
-                                param = "input",
-                                "input_image parts are not supported in assistant messages."
-                            );
-                        }
                         if file_id.is_some() {
                             bail_invalid_request!(
                                 param = "input",
@@ -535,26 +607,14 @@ fn convert_content_parts(
                         };
                         converted.push(ChatContentPart::ImageUrl {
                             image_url,
-                            detail,
+                            detail: detail.map(Into::into),
                             uuid: None,
                         });
                     }
                     ResponseInputContentPart::InputAudio { input_audio } => {
-                        if !allow_multimodal {
-                            bail_invalid_request!(
-                                param = "input",
-                                "input_audio parts are not supported in assistant messages."
-                            );
-                        }
-                        let Some(format) = input_audio.format else {
-                            bail_invalid_request!(
-                                param = "input",
-                                "input_audio parts require 'input_audio.format'."
-                            );
-                        };
                         converted.push(ChatContentPart::InputAudio {
                             data: input_audio.data,
-                            format: Some(format),
+                            format: Some(input_audio.format),
                             uuid: None,
                         });
                     }
@@ -571,6 +631,51 @@ fn convert_content_parts(
     }
 }
 
+/// Fills in the `call_id`s that `tool_search_call` and `tool_search_output`
+/// items may omit, as Python does, so replayed calls and their results pair
+/// up: a call without one uses its `id`, or a new ID, and an output without
+/// one answers the oldest call that no output names and no earlier output
+/// answered.
+struct ToolSearchCallIds {
+    /// The `call_id`s that outputs name.
+    answered: HashSet<String>,
+    /// Calls no output answered yet, oldest first.
+    pending: VecDeque<String>,
+}
+
+impl ToolSearchCallIds {
+    fn new(items: &[ResponseInputItem]) -> Self {
+        let answered = items
+            .iter()
+            .filter_map(|item| match item {
+                ResponseInputItem::ToolSearchOutput(output) => output.call_id.clone(),
+                _ => None,
+            })
+            .collect();
+        Self {
+            answered,
+            pending: VecDeque::new(),
+        }
+    }
+
+    /// The `call_id` of a `tool_search_call` item.
+    fn call(&mut self, call_id: Option<String>, id: Option<String>) -> String {
+        let call_id = call_id.or(id).unwrap_or_else(|| format!("tsc_{}", Uuid::new_v4().simple()));
+        if !self.answered.contains(&call_id) {
+            self.pending.push_back(call_id.clone());
+        }
+        call_id
+    }
+
+    /// The `call_id` of a `tool_search_output` item.
+    fn output(&mut self, call_id: Option<String>, id: Option<String>) -> String {
+        call_id
+            .or_else(|| self.pending.pop_front())
+            .or(id)
+            .unwrap_or_else(|| format!("tso_{}", Uuid::new_v4().simple()))
+    }
+}
+
 /// Accumulates content blocks across consecutive input items belonging to one
 /// assistant turn, flushing at turn boundaries.
 ///
@@ -584,7 +689,8 @@ struct AssistantTurn {
 }
 
 impl AssistantTurn {
-    fn push_text(&mut self, messages: &mut Vec<ChatMessage>, text: String) {
+    /// Push the text blocks of one assistant message item.
+    fn push_text(&mut self, messages: &mut Vec<ChatMessage>, blocks: Vec<AssistantContentBlock>) {
         if self
             .blocks
             .iter()
@@ -592,7 +698,7 @@ impl AssistantTurn {
         {
             self.flush(messages);
         }
-        self.push_block(AssistantContentBlock::Text { text });
+        self.blocks.extend(blocks);
     }
 
     fn push_reasoning(&mut self, messages: &mut Vec<ChatMessage>, text: String) {
@@ -642,32 +748,65 @@ fn reasoning_content_string(reasoning: &ResponseInputReasoning) -> String {
     String::new()
 }
 
+/// Lower the content of an assistant message item into one text block per
+/// part, as chat completions does, so the renderer joins them. Python's
+/// converter keeps only the first part.
+fn assistant_text_blocks(
+    content: ResponseMessageContent,
+) -> Result<Vec<AssistantContentBlock>, ApiError> {
+    let texts = match content {
+        ResponseMessageContent::Text(text) => vec![text],
+        ResponseMessageContent::Parts(parts) => parts
+            .into_iter()
+            .map(|part| -> Result<String, ApiError> {
+                match part {
+                    ResponseInputContentPart::InputText { text }
+                    | ResponseInputContentPart::OutputText { text, .. }
+                    // Refusals are answer text; keep them so templates still see the turn.
+                    | ResponseInputContentPart::Refusal { refusal: text } => Ok(text),
+                    other => bail_invalid_request!(
+                        param = "input",
+                        "assistant input items only support text content; got part type '{}'",
+                        part_type_name(&other)
+                    ),
+                }
+            })
+            .try_collect()?,
+    };
+    // An item with no parts still makes an assistant turn, as before.
+    if texts.is_empty() {
+        return Ok(vec![AssistantContentBlock::Text {
+            text: String::new(),
+        }]);
+    }
+    Ok(texts.into_iter().map(|text| AssistantContentBlock::Text { text }).collect())
+}
+
 impl ResponseMessageContent {
-    /// Flatten content into one plain string without separators, rejecting
-    /// non-text parts (tool outputs support text only in this frontend).
-    fn flatten_text(&self) -> Result<String, ApiError> {
+    /// Lower `function_call_output` content, keeping its text parts so the
+    /// renderer joins them as for a chat tool message; non-text parts are
+    /// rejected (tool outputs support text only in this frontend).
+    fn into_text_content(self) -> Result<ChatContent, ApiError> {
         match self {
-            Self::Text(text) => Ok(text.clone()),
-            Self::Parts(parts) => {
-                let mut flattened = String::new();
-                for part in parts {
+            Self::Text(text) => Ok(ChatContent::Text(text)),
+            Self::Parts(parts) => parts
+                .into_iter()
+                .map(|part| -> Result<ChatContentPart, ApiError> {
                     match part {
                         ResponseInputContentPart::InputText { text }
                         | ResponseInputContentPart::OutputText { text, .. } => {
-                            flattened.push_str(text)
+                            Ok(ChatContentPart::text(text))
                         }
-                        other => {
-                            bail_invalid_request!(
-                                param = "input",
-                                "function_call_output only supports text content parts; got \
-                                 part type '{}'",
-                                part_type_name(other)
-                            );
-                        }
+                        other => bail_invalid_request!(
+                            param = "input",
+                            "function_call_output only supports text content parts; got part type \
+                         '{}'",
+                            part_type_name(&other)
+                        ),
                     }
-                }
-                Ok(flattened)
-            }
+                })
+                .try_collect()
+                .map(ChatContent::Parts),
         }
     }
 }
@@ -782,23 +921,15 @@ fn should_continue_final_message(items: &[ResponseInputItem]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use expect_test::expect;
     use serde_json::{Value, json};
-    use vllm_chat::{ChatTokenUsage, ChatTool};
+    use vllm_chat::{
+        AllowedToolsMode, AssistantMessageExt as _, ChatTokenUsage, ChatTool, InputAudioFormat,
+    };
     use vllm_llm::TokenUsage;
 
     use super::*;
     use crate::model_names::ServedModelNames;
-
-    #[test]
-    fn auto_tool_choice_without_tools_normalizes_to_none() {
-        let tool_choice = serde_json::from_value(json!("auto")).unwrap();
-
-        assert_eq!(
-            normalize_tool_choice(Some(tool_choice), &[], &ResponsesToolNames::default(), true)
-                .unwrap(),
-            Some(ChatToolChoice::None)
-        );
-    }
 
     #[test]
     fn responses_function_tool_defaults_parameters_to_null() {
@@ -844,7 +975,7 @@ mod tests {
             .expect("prepare request");
 
         let tool_context = &prepared.chat_request.tool_context;
-        let names = tool_context.initial_tools.iter().map(|tool| tool.name.as_str());
+        let names = tool_context.initial_tools().iter().map(|tool| tool.name.as_str());
         assert_eq!(names.collect::<Vec<_>>(), ["crm__get_contact"]);
         let flat_choice = ChatToolChoice::Function {
             name: "crm__get_contact".to_string(),
@@ -865,6 +996,137 @@ mod tests {
                 [AssistantContentBlock::ToolCall(call)] if call.name == "crm__get_contact"
             ),
             "{content:?}"
+        );
+    }
+
+    /// Allowed function names resolve like a named choice, the tools all stay
+    /// in the prompt, and the resolved choice is echoed.
+    #[test]
+    fn allowed_tools_choice_resolves_names_and_keeps_every_tool() {
+        let request: ResponsesRequest = serde_json::from_value(json!({
+            "input": "Who is Ada?",
+            "tools": [
+                {"type": "function", "name": "get_weather"},
+                {
+                    "type": "namespace",
+                    "name": "crm",
+                    "description": "CRM tools.",
+                    "tools": [{"type": "function", "name": "get_contact"}]
+                }
+            ],
+            "tool_choice": {
+                "type": "allowed_tools",
+                "mode": "required",
+                "tools": [{"type": "function", "name": "get_contact"}]
+            }
+        }))
+        .expect("deserialize request");
+        let served = LoraModelResolution {
+            model_names: ServedModelNames::new(vec!["test-model".to_string()]),
+            lora_request: None,
+        };
+
+        let prepared = prepare_responses_request(request, &served, Default::default())
+            .expect("prepare request");
+
+        let tool_context = &prepared.chat_request.tool_context;
+        let names = tool_context.initial_tools().iter().map(|tool| tool.name.as_str());
+        assert_eq!(
+            names.collect::<Vec<_>>(),
+            ["get_weather", "crm__get_contact"]
+        );
+        assert_eq!(
+            tool_context.tool_choice,
+            ChatToolChoice::AllowedTools {
+                mode: AllowedToolsMode::Required,
+                names: vec!["crm__get_contact".to_string()],
+            }
+        );
+        expect![[r#"{"type":"allowed_tools","mode":"required","tools":[{"type":"function","name":"crm__get_contact"}]}"#]].assert_eq(&serde_json::to_string(&prepared.meta.tool_choice).unwrap());
+    }
+
+    #[test]
+    fn allowed_tools_choice_rejects_unsupported_tool_types() {
+        let request: ResponsesRequest = serde_json::from_value(json!({
+            "input": "hi",
+            "tools": [{"type": "function", "name": "get_weather"}],
+            "tool_choice": {
+                "type": "allowed_tools",
+                "mode": "auto",
+                "tools": [{"type": "mcp", "server_label": "deepwiki"}]
+            }
+        }))
+        .expect("deserialize request");
+        let served = LoraModelResolution {
+            model_names: ServedModelNames::new(vec!["test-model".to_string()]),
+            lora_request: None,
+        };
+
+        let Err(error) = prepare_responses_request(request, &served, Default::default()) else {
+            panic!("mcp tools are not supported");
+        };
+        expect![[r#"
+            InvalidRequest {
+                message: "allowed_tools tool `mcp:deepwiki` is not supported; only function tools are.",
+                param: Some(
+                    "tool_choice",
+                ),
+            }
+        "#]].assert_debug_eq(&error);
+    }
+
+    #[test]
+    fn additional_tools_items_reach_the_model_like_tools() {
+        let served = LoraModelResolution {
+            model_names: ServedModelNames::new(vec!["test-model".to_string()]),
+            lora_request: None,
+        };
+        let prepare = |tool_choice: Option<Value>| {
+            let mut request = json!({
+                "input": [
+                    {
+                        "type": "additional_tools",
+                        "role": "developer",
+                        "tools": [{
+                            "type": "namespace",
+                            "name": "clock",
+                            "description": "",
+                            "tools": [{"type": "function", "name": "sleep"}]
+                        }]
+                    },
+                    {"role": "user", "content": "hi"}
+                ],
+            });
+            if let Some(tool_choice) = tool_choice {
+                request["tool_choice"] = tool_choice;
+            }
+            let request = serde_json::from_value(request).expect("deserialize request");
+            prepare_responses_request(request, &served, Default::default())
+                .expect("prepare request")
+        };
+
+        let prepared = prepare(None);
+        assert_eq!(prepared.chat_request.messages, [ChatMessage::user("hi")]);
+        let tool_context = &prepared.chat_request.tool_context;
+        let names = tool_context.initial_tools().iter().map(|tool| tool.name.as_str());
+        assert_eq!(names.collect::<Vec<_>>(), ["clock__sleep"]);
+        // Tool choice is resolved against the hoisted tools, or it would
+        // become `none` for a request without top-level `tools`.
+        assert_eq!(tool_context.tool_choice, ChatToolChoice::Auto);
+        assert!(
+            matches!(&prepared.meta.tools[..], [ResponsesTool::Namespace(namespace)] if namespace.name == "clock"),
+            "{:?}",
+            prepared.meta.tools
+        );
+
+        let resolved =
+            |tool_choice| prepare(Some(tool_choice)).chat_request.tool_context.tool_choice;
+        assert_eq!(resolved(json!("required")), ChatToolChoice::Required);
+        assert_eq!(
+            resolved(json!({"type": "function", "name": "sleep"})),
+            ChatToolChoice::Function {
+                name: "clock__sleep".to_string()
+            }
         );
     }
 
@@ -901,6 +1163,349 @@ mod tests {
     }
 
     #[test]
+    fn text_parts_reach_the_renderer_as_parts() {
+        let input = serde_json::from_value(json!([
+            {"role": "user", "content": "What is the weather?"},
+            {
+                "type": "message",
+                "role": "assistant",
+                "content": [
+                    {"type": "output_text", "text": "Let me check."},
+                    {"type": "output_text", "text": "One moment."}
+                ]
+            },
+            {
+                "type": "function_call",
+                "call_id": "call_1",
+                "name": "get_weather",
+                "arguments": "{}"
+            },
+            {
+                "type": "function_call_output",
+                "call_id": "call_1",
+                "output": [
+                    {"type": "input_text", "text": "Sunny"},
+                    {"type": "input_text", "text": "25C"}
+                ]
+            }
+        ]))
+        .expect("deserialize Responses input");
+
+        let messages = convert_input(&None, input, &mut ResponsesToolNames::default(), &[])
+            .expect("convert Responses input")
+            .messages;
+        assert_eq!(
+            messages[1..],
+            [
+                ChatMessage::assistant_blocks(vec![
+                    AssistantContentBlock::Text {
+                        text: "Let me check.".to_string()
+                    },
+                    AssistantContentBlock::Text {
+                        text: "One moment.".to_string()
+                    },
+                    AssistantContentBlock::ToolCall(AssistantToolCall {
+                        id: "call_1".to_string(),
+                        name: "get_weather".to_string(),
+                        arguments: "{}".to_string(),
+                    }),
+                ]),
+                ChatMessage::tool_response(
+                    ChatContent::Parts(vec![
+                        ChatContentPart::text("Sunny"),
+                        ChatContentPart::text("25C"),
+                    ]),
+                    "call_1",
+                ),
+            ]
+        );
+    }
+
+    fn prepare_json(request: Value) -> Result<PreparedResponsesRequest, ApiError> {
+        let served = LoraModelResolution {
+            model_names: ServedModelNames::new(vec!["test-model".to_string()]),
+            lora_request: None,
+        };
+        let request = serde_json::from_value(request).expect("deserialize request");
+        prepare_responses_request(request, &served, Default::default())
+    }
+
+    fn tool_search_tool() -> Value {
+        json!({"type": "tool_search", "execution": "client"})
+    }
+
+    fn jira_search() -> Value {
+        json!({
+            "type": "function",
+            "name": "jira_search",
+            "description": "Search Jira",
+            "defer_loading": true,
+            "parameters": {"type": "object", "properties": {}},
+        })
+    }
+
+    fn github(functions: &[&str]) -> Value {
+        json!({
+            "type": "namespace",
+            "name": "github",
+            "description": "GitHub",
+            "tools": functions
+                .iter()
+                .map(|name| json!({"type": "function", "name": name, "parameters": {"type": "object"}}))
+                .collect::<Vec<_>>(),
+        })
+    }
+
+    /// A user turn, a search call, and a search result loading `loaded`.
+    fn tool_search_turn(loaded: Value) -> Value {
+        json!([
+            {"role": "user", "content": "Find my open bugs"},
+            {
+                "type": "tool_search_call",
+                "id": "tsc_1",
+                "call_id": "call_1",
+                "execution": "client",
+                "status": "completed",
+                "arguments": {"query": "jira"},
+            },
+            {
+                "type": "tool_search_output",
+                "id": "tso_1",
+                "call_id": "call_1",
+                "execution": "client",
+                "status": "completed",
+                "tools": loaded,
+            },
+        ])
+    }
+
+    /// The search call becomes an assistant call of `tool_search`, and the
+    /// result a tool response that references each loaded function, namespace
+    /// functions by their flat names, and carries their definitions.
+    #[test]
+    fn tool_search_history_replays_as_a_tool_call_and_its_result() {
+        let prepared = prepare_json(json!({
+            "input": tool_search_turn(json!([jira_search(), github(&["open_pr"])])),
+            "tools": [tool_search_tool()],
+        }))
+        .unwrap();
+
+        expect![[r#"
+            [
+                Assistant {
+                    content: [
+                        ToolCall(
+                            AssistantToolCall {
+                                id: "call_1",
+                                name: "tool_search",
+                                arguments: "{\"query\":\"jira\"}",
+                            },
+                        ),
+                    ],
+                },
+                ToolResponse {
+                    content: Parts(
+                        [
+                            ToolReference {
+                                name: "jira_search",
+                            },
+                            ToolReference {
+                                name: "github__open_pr",
+                            },
+                        ],
+                    ),
+                    tool_call_id: "call_1",
+                    tools: Some(
+                        [
+                            Tool {
+                                name: "jira_search",
+                                description: Some(
+                                    "Search Jira",
+                                ),
+                                parameters: Object {
+                                    "type": String("object"),
+                                    "properties": Object {},
+                                },
+                                strict: None,
+                                defer_loading: Some(
+                                    true,
+                                ),
+                            },
+                            Tool {
+                                name: "github__open_pr",
+                                description: None,
+                                parameters: Object {
+                                    "type": String("object"),
+                                },
+                                strict: None,
+                                defer_loading: None,
+                            },
+                        ],
+                    ),
+                },
+            ]
+        "#]]
+        .assert_debug_eq(&&prepared.chat_request.messages[1..]);
+    }
+
+    /// A tool search output without `call_id` answers the oldest call no
+    /// output names and no earlier output answered; a call without one uses
+    /// its `id`.
+    #[test]
+    fn tool_search_outputs_without_call_id_answer_calls_in_order() {
+        let call = |query: &str| json!({"type": "tool_search_call", "arguments": {"query": query}});
+        let output = |name: &str| json!({"type": "tool_search_output", "tools": [{"type": "function", "name": name}]});
+        let prepared = prepare_json(json!({
+            "input": [
+                {"role": "user", "content": "hi"},
+                {"type": "tool_search_call", "call_id": "call_a", "arguments": {"query": "a"}},
+                {"type": "tool_search_call", "id": "tsc_b", "arguments": {"query": "b"}},
+                call("c"),
+                output("b"),
+                {"type": "tool_search_output", "call_id": "call_a", "tools": []},
+                output("c"),
+            ],
+            "tools": [tool_search_tool()],
+        }))
+        .unwrap();
+
+        let messages = &prepared.chat_request.messages;
+        let ChatMessage::Assistant { content } = &messages[1] else {
+            panic!("assistant turn: {messages:?}");
+        };
+        let calls = content.tool_calls().map(|call| call.id.as_str()).collect_vec();
+        let [a, b, c] = calls[..] else {
+            panic!("three calls: {calls:?}");
+        };
+        assert_eq!((a, b), ("call_a", "tsc_b"));
+        assert!(c.starts_with("tsc_"), "{c}");
+        let answered = messages[2..]
+            .iter()
+            .map(|message| match message {
+                ChatMessage::ToolResponse { tool_call_id, .. } => tool_call_id.as_str(),
+                message => panic!("tool response: {message:?}"),
+            })
+            .collect_vec();
+        assert_eq!(answered, [b, a, c]);
+    }
+
+    /// Tools a search loads are callable but leave the listed tools, and so
+    /// the prompt's tool list, as without the search: a declared tool,
+    /// including one an `additional_tools` item declares, keeps its
+    /// declaration. The response echoes the declared tools.
+    #[test]
+    fn tools_loaded_by_tool_search_stay_out_of_the_listed_tools() {
+        let mut jira_undeferred = jira_search();
+        jira_undeferred["defer_loading"] = Value::Null;
+        let mut declared_by_item = tool_search_turn(json!([jira_search()]));
+        declared_by_item.as_array_mut().unwrap().insert(
+            0,
+            json!({"type": "additional_tools", "role": "developer", "tools": [jira_search()]}),
+        );
+        let cases = [
+            (
+                "declared",
+                tool_search_turn(json!([jira_undeferred])),
+                json!([tool_search_tool(), jira_search()]),
+            ),
+            (
+                "undeclared",
+                tool_search_turn(json!([jira_search(), github(&["close_pr"])])),
+                json!([tool_search_tool(), github(&["open_pr"])]),
+            ),
+            (
+                "additional_tools",
+                declared_by_item,
+                json!([tool_search_tool()]),
+            ),
+            (
+                "named tool_search",
+                tool_search_turn(json!([{"type": "function", "name": "tool_search"}])),
+                json!([tool_search_tool()]),
+            ),
+        ];
+
+        let names = |tools: &[ChatTool]| {
+            tools
+                .iter()
+                .map(|tool| match tool.defer_loading {
+                    Some(true) => format!("{} (deferred)", tool.name),
+                    _ => tool.name.clone(),
+                })
+                .join(", ")
+        };
+        let lines = cases
+            .into_iter()
+            .map(|(name, input, tools)| {
+                let prepared = prepare_json(json!({"input": input, "tools": tools})).unwrap();
+                let request = &prepared.chat_request;
+                let echoed = serde_json::to_value(&prepared.meta.tools).unwrap();
+                format!(
+                    "{name}: listed [{}], loaded [{}], echoed {echoed}",
+                    names(request.listed_tools()),
+                    names(request.loaded_tools()),
+                )
+            })
+            .join("\n");
+        expect![[r#"
+            declared: listed [tool_search, jira_search (deferred)], loaded [], echoed [{"type":"tool_search","execution":"client"},{"type":"function","name":"jira_search","description":"Search Jira","parameters":{"type":"object","properties":{}},"defer_loading":true}]
+            undeclared: listed [tool_search, github__open_pr], loaded [jira_search (deferred), github__close_pr], echoed [{"type":"tool_search","execution":"client"},{"type":"namespace","name":"github","description":"GitHub","tools":[{"type":"function","name":"open_pr","parameters":{"type":"object"}}]}]
+            additional_tools: listed [tool_search, jira_search (deferred)], loaded [], echoed [{"type":"tool_search","execution":"client"},{"type":"function","name":"jira_search","description":"Search Jira","parameters":{"type":"object","properties":{}},"defer_loading":true}]
+            named tool_search: listed [tool_search], loaded [], echoed [{"type":"tool_search","execution":"client"}]"#]].assert_eq(&lines);
+    }
+
+    /// A request shows the model one `tool_search` function, so a second
+    /// `tool_search` tool or a function of that name is a duplicate, and a
+    /// search cannot load a `tool_search` tool.
+    #[test]
+    fn tool_search_tool_conflicts_are_rejected() {
+        let named_tool_search = json!({"type": "function", "name": "tool_search"});
+        for (tools, input, param) in [
+            (
+                json!([tool_search_tool(), tool_search_tool()]),
+                json!("hi"),
+                "tools",
+            ),
+            (
+                json!([tool_search_tool(), named_tool_search]),
+                json!("hi"),
+                "tools",
+            ),
+            (
+                json!([tool_search_tool()]),
+                tool_search_turn(json!([tool_search_tool()])),
+                "input",
+            ),
+        ] {
+            let error = prepare_json(json!({"input": input, "tools": tools}))
+                .expect_err("conflicting tool search tools");
+            let ApiError::InvalidRequest {
+                param: error_param,
+                message,
+            } = error
+            else {
+                panic!("unexpected error: {error:?}");
+            };
+            assert_eq!(error_param, Some(param), "{message}");
+        }
+    }
+
+    #[test]
+    fn input_audio_requires_an_openai_format_name() {
+        for input_audio in [
+            json!({"data": "dGVzdA=="}),
+            json!({"data": "dGVzdA==", "format": "WAV"}),
+            json!({"data": "dGVzdA==", "format": "flac"}),
+        ] {
+            let content = json!([{"type": "input_audio", "input_audio": input_audio}]);
+            assert!(
+                serde_json::from_value::<Vec<ResponseInputContentPart>>(content).is_err(),
+                "{input_audio} must be rejected"
+            );
+        }
+    }
+
+    #[test]
     fn input_audio_uses_the_nested_responses_wire_shape() {
         let content = serde_json::from_value(json!([
             {
@@ -913,15 +1518,39 @@ mod tests {
         ]))
         .expect("deserialize Responses audio content");
 
-        let converted =
-            convert_content_parts(content, true).expect("convert Responses audio content");
+        let converted = convert_content_parts(content).expect("convert Responses audio content");
         assert_eq!(
             converted,
             ChatContent::Parts(vec![ChatContentPart::InputAudio {
                 data: "dGVzdA==".to_string(),
-                format: Some("wav".to_string()),
+                format: Some(InputAudioFormat::Wav),
                 uuid: None,
             }])
+        );
+    }
+
+    #[test]
+    fn input_image_detail_reads_null_as_omitted_and_original_as_high() {
+        let content = serde_json::from_value(json!([
+            {"type": "input_image", "image_url": "u"},
+            {"type": "input_image", "image_url": "u", "detail": null},
+            {"type": "input_image", "image_url": "u", "detail": "original"}
+        ]))
+        .expect("deserialize Responses image content");
+
+        let converted = convert_content_parts(content).expect("convert Responses image content");
+        let image = |detail| ChatContentPart::ImageUrl {
+            image_url: "u".to_string(),
+            detail,
+            uuid: None,
+        };
+        assert_eq!(
+            converted,
+            ChatContent::Parts(vec![
+                image(None),
+                image(None),
+                image(Some(llm_multimodal::ImageDetail::High))
+            ])
         );
     }
 }

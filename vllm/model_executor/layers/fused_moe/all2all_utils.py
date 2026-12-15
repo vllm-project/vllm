@@ -21,6 +21,7 @@ from vllm.model_executor.layers.fused_moe.modular_kernel import (
     FusedMoEPrepareAndFinalize,
 )
 from vllm.model_executor.layers.fused_moe.prepare_finalize import (
+    AllToAllBatchedPrepareAndFinalize,
     BatchedPrepareAndFinalize,
     make_moe_prepare_and_finalize_naive_dp_ep,
     make_moe_prepare_and_finalize_no_dp_ep,
@@ -34,10 +35,12 @@ from vllm.model_executor.layers.fused_moe.prepare_finalize.flashinfer_nvlink_two
 from vllm.model_executor.layers.fused_moe.prepare_finalize.passthrough import (
     PassThroughPrepareAndFinalize,
 )
+from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dynamic
 from vllm.platforms import current_platform
 from vllm.utils.import_utils import (
     has_deep_ep,
     has_deep_ep_v2,
+    has_mooncake_ep,
     has_moonep,
     has_mori,
     has_nixl_ep,
@@ -47,7 +50,7 @@ if TYPE_CHECKING:
     from flashinfer.fused_moe import QuantFormat
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class FlashInferOneSidedDispatchLayout:
     dispatch_format: "QuantFormat"
     extra_payload_bytes_per_token: int = 0
@@ -120,6 +123,11 @@ if current_platform.is_cuda_alike():
     if has_mori():
         from .prepare_finalize.mori import MoriPrepareAndFinalize
         from .prepare_finalize.mori_epv2 import MoriEPv2PrepareAndFinalize
+    if has_mooncake_ep():
+        from .prepare_finalize.mooncake_ep import (
+            MOONCAKE_EP_QUANT_BLOCK_SHAPE,
+            MooncakeEPPrepareAndFinalize,
+        )
     if has_nixl_ep():
         from .prepare_finalize.nixl_ep import (
             NIXL_EP_QUANT_BLOCK_SHAPE,
@@ -188,6 +196,10 @@ def maybe_roundup_layer_hidden_size(
     return hidden_size
 
 
+# Elements per E8M0 exponent in AITER's per_1x32 MXFP8 activation quant.
+MXFP8_GROUP_SIZE = 32
+
+
 def maybe_make_prepare_finalize(
     moe: FusedMoEConfig,
     quant_config: FusedMoEQuantConfig | None,
@@ -196,6 +208,7 @@ def maybe_make_prepare_finalize(
     use_monolithic: bool = False,
     all2all_manager: Any | None = None,
     input_dtype: torch.dtype | None = None,
+    expert_input_alignment: int = 1,
 ) -> FusedMoEPrepareAndFinalize | None:
     if moe.moe_parallel_config.use_passthrough_all2all:
         # The experts dispatch and combine themselves, in every EP topology.
@@ -298,9 +311,7 @@ def maybe_make_prepare_finalize(
             use_fp8_dispatch=use_fp8_dispatch,
         )
         handle = all2all_manager.get_handle(all_to_all_args)
-        vllm_config = get_current_vllm_config()
-        use_cudagraph = not vllm_config.model_config.enforce_eager
-
+        kernel_config = get_current_vllm_config().kernel_config
         prepare_finalize = DeepEPV2PrepareAndFinalize(
             buffer=handle,
             num_dispatchers=all2all_manager.world_size,
@@ -309,8 +320,10 @@ def maybe_make_prepare_finalize(
             num_experts=moe.num_experts,
             num_topk=moe.experts_per_token,
             use_fp8_dispatch=use_fp8_dispatch,
-            use_cudagraph=use_cudagraph,
             sp_size=moe.moe_parallel_config.sp_size,
+            do_expand=kernel_config.deepep_v2_do_expand,
+            do_cpu_sync=kernel_config.deepep_v2_do_cpu_sync,
+            expert_alignment=expert_input_alignment,
         )
 
     elif moe.use_moonep_kernels:
@@ -365,14 +378,28 @@ def maybe_make_prepare_finalize(
         # MXFP4 activations are dispatched as packed FP4 with their e8m0
         # block scales, which the experts consume without re-quantizing.
         use_fp4_dispatch = quant_config.use_mxfp4_w4a4
+        # Experts that quantize their BF16 input to group-32 MXFP8 themselves
+        # say so in the quant config. Doing that in prepare() instead means a
+        # token is quantized once by the rank that owns it rather than once
+        # per rank it was replicated to, and halves the dispatch payload.
+        use_mxfp8_dispatch = (
+            not use_fp4_dispatch
+            and quant_config.deferred_activation_key == kMxfp8Dynamic
+        )
         # Note: We may want to use FP8 dispatch just to reduce
         # data movement.
-        use_fp8_dispatch = not use_fp4_dispatch and (
+        use_fp8_dispatch = not (use_fp4_dispatch or use_mxfp8_dispatch) and (
             quant_config.is_per_act_token
             or quant_config.is_block_quantized
             or quant_config.is_per_tensor
         )
-        if use_fp4_dispatch:
+        if use_mxfp8_dispatch:
+            # One e8m0 scale per 32-element block, one byte each, not the fp32
+            # the per-token/per-tensor FP8 paths below assume.
+            quant_dtype = current_platform.fp8_dtype()
+            scale_dim = moe.hidden_dim // MXFP8_GROUP_SIZE
+            scale_type_size = torch.float8_e8m0fnu.itemsize
+        elif use_fp4_dispatch:
             # One e8m0 scale per 32-element block. token_hidden_size stays
             # the unpacked hidden size: mori sizes its token buffers by the
             # BF16 input type, which also covers the BF16 combine.
@@ -416,6 +443,7 @@ def maybe_make_prepare_finalize(
             num_dispatchers=all2all_manager.world_size,
             use_fp8_dispatch=use_fp8_dispatch,
             use_fp4_dispatch=use_fp4_dispatch,
+            use_mxfp8_dispatch=use_mxfp8_dispatch,
         )
 
     elif moe.use_fi_nvl_two_sided_kernels:
@@ -448,11 +476,60 @@ def maybe_make_prepare_finalize(
             extra_payload_bytes_per_token=dispatch_layout.extra_payload_bytes_per_token,
         )
 
+    elif moe.use_alltoall_batched_kernels and allow_new_interface:
+        if current_platform.is_xpu() and not use_monolithic:
+            prepare_finalize = AllToAllBatchedPrepareAndFinalize(
+                max_num_tokens=moe.max_num_tokens,
+                num_local_experts=moe.num_local_experts,
+                num_dispatchers=all2all_manager.world_size,
+                rank=moe.moe_parallel_config.ep_rank,
+                is_sequence_parallel=moe.moe_parallel_config.is_sequence_parallel,
+            )
+            logger.info_once("XPU MoE EP: using AllToAllBatchedPrepareAndFinalize.")
+        else:
+            prepare_finalize = make_moe_prepare_and_finalize_naive_dp_ep(
+                use_monolithic=use_monolithic,
+                is_sequence_parallel=moe.moe_parallel_config.is_sequence_parallel,
+                num_dispatchers=all2all_manager.world_size,
+            )
+
     elif moe.use_ag_rs_all2all_kernels and allow_new_interface:
         prepare_finalize = make_moe_prepare_and_finalize_naive_dp_ep(
             use_monolithic=use_monolithic,
             is_sequence_parallel=moe.moe_parallel_config.is_sequence_parallel,
             num_dispatchers=all2all_manager.world_size,
+        )
+
+    elif moe.use_mooncake_ep_kernels:
+        assert quant_config is not None
+        global_to_physical = physical_to_global = local_expert_global_ids = None
+        if routing_tables is not None:
+            (
+                global_to_physical,
+                physical_to_global,
+                local_expert_global_ids,
+            ) = routing_tables
+        all_to_all_args = dict(
+            max_num_tokens_per_dp_rank=moe.max_num_tokens,
+            token_hidden_size=moe.hidden_dim,
+            num_local_experts=moe.num_local_experts,
+        )
+        handle = all2all_manager.get_handle(all_to_all_args)
+
+        # Note: We may want to use FP8 dispatch just to reduce
+        # data movement.
+        use_fp8_dispatch = (
+            quant_config.quant_dtype == current_platform.fp8_dtype()
+            and quant_config.block_shape == MOONCAKE_EP_QUANT_BLOCK_SHAPE
+        )
+
+        prepare_finalize = MooncakeEPPrepareAndFinalize(
+            handle,
+            max_tokens_per_rank=moe.max_num_tokens,
+            num_dispatchers=all2all_manager.max_num_ep_ranks,
+            expert_capacity=moe.num_local_experts * all2all_manager.max_num_ep_ranks,
+            use_fp8_dispatch=use_fp8_dispatch,
+            global_to_physical=global_to_physical,
         )
 
     elif moe.use_nixl_ep_kernels:

@@ -15,7 +15,7 @@ from vllm.utils.torch_utils import set_random_seed
 if not current_platform.is_cpu():
     pytest.skip("skipping CPU-only tests", allow_module_level=True)
 
-import vllm._custom_ops as ops  # noqa: E402
+import vllm._cpu_ops as ops  # noqa: E402
 
 if not hasattr(torch.ops._C, "fused_experts_cpu"):
     pytest.skip("fused_experts_cpu op not available", allow_module_level=True)
@@ -32,7 +32,7 @@ def _gelu_tanh_and_mul(x: torch.Tensor) -> torch.Tensor:
 
 
 def _prepack_experts(w: torch.Tensor) -> torch.Tensor:
-    """VNNI-prepack expert weights via ``convert_weight_packed``."""
+    """VNNI-prepack expert weights via `convert_weight_packed`."""
     return torch.ops._C.convert_weight_packed(w)
 
 
@@ -289,6 +289,61 @@ def test_w8a16_block_fp8_cpu_fused_moe_gelu_tanh(M, N, K, E, topk):
         act_method=ops.CPUActMethod.GELU_TANH_AND_MUL,
     )
     torch.testing.assert_close(ref_out.bfloat16(), out, atol=1e-2, rtol=1e-2)
+
+
+@pytest.mark.parametrize("M", [1, 64, 121])
+# (1856, 2688, 128, 6) is NemotronH: an intermediate size that is not a
+# multiple of the 128 scale block.
+@pytest.mark.parametrize("N,K,E,topk", [(256, 512, 8, 2), (1856, 2688, 128, 6)])
+def test_w8a16_tensor_fp8_cpu_fused_moe_relu2(M, N, K, E, topk):
+    """Non-gated relu2 experts with per-tensor FP8 scales (e.g. ModelOpt FP8
+    checkpoints), converted by `CPUExpertsFp8.prepare_fp8_weights`."""
+    from vllm.model_executor.layers.fused_moe.experts.cpu_moe import CPUExpertsFp8
+
+    set_random_seed(0)
+    a = torch.randn(M, K, dtype=torch.bfloat16) / math.sqrt(K)
+    w1 = (torch.randn(E, N, K) * FP8_SCALE / 4).clamp(-FP8_SCALE, FP8_SCALE)
+    w2 = (torch.randn(E, K, N) * FP8_SCALE / 4).clamp(-FP8_SCALE, FP8_SCALE)
+    w1, w2 = w1.to(torch.float8_e4m3fn), w2.to(torch.float8_e4m3fn)
+    w1_s = torch.rand(E) * FACTOR_FOR_SCALE + FACTOR_FOR_SCALE
+    w2_s = torch.rand(E) * FACTOR_FOR_SCALE + FACTOR_FOR_SCALE
+
+    score = torch.softmax(torch.randn(M, E), dim=-1)
+    topk_weight, topk_ids = torch.topk(score, topk)
+    topk_ids = topk_ids.to(torch.int32)
+
+    w1_dq = w1.float() * w1_s.view(E, 1, 1)
+    w2_dq = w2.float() * w2_s.view(E, 1, 1)
+    ref_out = torch.zeros(M, K)
+    for t in range(M):
+        for j in range(topk):
+            e = topk_ids[t, j]
+            h = F.relu(a[t].float() @ w1_dq[e].T) ** 2
+            ref_out[t] += topk_weight[t, j] * (h.bfloat16().float() @ w2_dq[e].T)
+
+    pw1, pw2, pw1_s, pw2_s = CPUExpertsFp8.prepare_fp8_weights(
+        None, w1, w2, w1_s, w2_s, None, None
+    )
+    out = torch.empty_like(a)
+    ops.fused_experts_cpu(
+        out,
+        a.clone(),
+        pw1,
+        pw2,
+        topk_weight,
+        topk_ids,
+        ops.CPUQuantMethod.FP8_W8A16,
+        pw1_s,
+        pw2_s,
+        None,
+        None,
+        BLOCK_SIZE,
+        is_vnni=True,
+        act_method=ops.CPUActMethod.RELU2_NO_MUL,
+    )
+    # bf16 output rounding on the largest outputs dominates the error.
+    atol = 2e-2 * ref_out.abs().max().item()
+    torch.testing.assert_close(out.float(), ref_out, atol=atol, rtol=2e-2)
 
 
 def test_w8a16_block_fp8_cpu_fused_moe_small_expert_blocks():
@@ -660,7 +715,7 @@ def test_mxfp4_cpu_zero_codes_stay_zero(zero_byte, e8m0):
     produces a small finite number instead of zero. Both are special-cased, and
     this is the invariant that special case exists for.
 
-    Worth pinning separately from ``test_mxfp4_cpu_fused_moe``: there the zero
+    Worth pinning separately from `test_mxfp4_cpu_fused_moe`: there the zero
     codes are a small fraction of random weights and a broken special case
     would stay inside the 1e-2 tolerance for the low exponents. Here every
     weight is a zero, so the output is exactly zero or it is not.
@@ -1258,7 +1313,7 @@ INT8_MOE_CONFIGS = [
 def test_int8_w8a8_cpu_fused_moe(M, N, K, E, topk, seed, is_vnni, inplace):
     """Test fused_experts_cpu INT8 W8A8 against torch reference.
 
-    ``inplace`` exercises writing into a fresh output buffer vs. aliasing
+    `inplace` exercises writing into a fresh output buffer vs. aliasing
     the input tensor as the output buffer.
     """
     set_random_seed(seed)

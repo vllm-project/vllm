@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """DSpark's sequential Markov sampling with one launch a draft step.
 
-vLLM's ``DSparkSpeculator._sample_sequential`` runs about 9 kernels for each
+vLLM's `DSparkSpeculator._sample_sequential` runs about 9 kernels for each
 of the 5 draft steps: the Markov embedding of the previous token, the bias
 GEMV over the whole vocabulary (66 MB of markov_w2 at 129280 x 256 bf16),
 the add to the base logits, the Gumbel sample (its kernel, the argmax over
@@ -12,7 +12,7 @@ that is about 220 us a decode step.
 Here each step is one launch over the vocabulary in blocks of BLOCK tokens.
 For each row, a program computes its block's bias from markov_w2, adds the
 base logits, stores the step's logits into the draft logits cache and takes
-the Gumbel-max of its block with vLLM's own ``gumbel_noised_argmax``. The
+the Gumbel-max of its block with vLLM's own `gumbel_noised_argmax`. The
 next step's programs first take the argmax over the previous step's block
 maxima themselves, which gives the previous token, and the last step's
 tokens get one small launch. The noise depends only on the request's seed,
@@ -25,9 +25,9 @@ bias value can differ in its last bf16 bit. That changes only which tokens
 the draft proposes, not the target's output, because the rejection sampler
 verifies every draft token against the target's own distribution.
 
-It runs on gfx942 and gfx950 with --monokernel (``ops.monokernel_cdna3_or_4()``).
-The speculator asks the draft model's ``sample_sequential`` (dspark.py)
-before its loop, and that calls ``sample_sequential`` here.
+It runs on gfx942 and gfx950 with --monokernel (`ops.monokernel_cdna3_or_4()`).
+The speculator asks the draft model's `sample_sequential` (dspark.py)
+before its loop, and that calls `sample_sequential` here.
 tests/kernels/models/amd/test_dsv41_gfx942_fused_markov.py compares it with vLLM's loop.
 """
 
@@ -237,9 +237,15 @@ def _why_not(spec, num_reqs: int) -> str | None:
     return None
 
 
-def sample_sequential(spec, num_reqs: int, head_hidden: torch.Tensor) -> bool:
+def sample_sequential(
+    spec,
+    num_reqs: int,
+    head_hidden: torch.Tensor,
+    sample_hidden: torch.Tensor | None = None,
+) -> bool:
     """DSparkSpeculator._sample_sequential with the fused launches. Returns
-    False, having done nothing, when this step takes vLLM's loop."""
+    False, having done nothing, when this step takes vLLM's loop.
+    `sample_hidden`: optional precomputed `head_hidden[spec.sample_indices]`."""
     if not monokernel_cdna3_or_4():
         return False
     why = _why_not(spec, num_reqs)
@@ -248,7 +254,8 @@ def sample_sequential(spec, num_reqs: int, head_hidden: torch.Tensor) -> bool:
         return False
     n_spec = spec.num_speculative_steps
     num_sample = num_reqs * n_spec
-    sample_hidden = head_hidden[spec.sample_indices[:num_sample]]
+    if sample_hidden is None:
+        sample_hidden = head_hidden[spec.sample_indices[:num_sample]]
     base_logits = spec.model.compute_draft_logits(sample_hidden)
     if base_logits.dtype != torch.bfloat16 or base_logits.stride(-1) != 1:
         # The base logits come from the lm_head, which may differ from the

@@ -3,11 +3,12 @@
 """One decode step of 1..MAX_TOKENS tokens on the mono kernels.
 
 Every sparse MoE layer is one launch of the fused layer kernel; it takes
-``(ar, res)`` -- the pair vLLM's input norm would receive (reduced MoE output,
-residual) -- and leaves ``(ar, h_mid)`` for the next layer, alternating between
+`(ar, res)` -- the pair vLLM's input norm would receive (reduced MoE output,
+residual) -- and leaves `(ar, h_mid)` for the next layer, alternating between
 two buffers by layer parity. The embedding, the leading dense-FFN layers and the
 final norm run the original modules. The K/V cache is read in vLLM's interleaved
-page-16 layout under the fixed unit fp8 scale; the step's tables come from the
+page-16 layout under the fixed unit fp8 scale, or as NVFP4 pages under the
+layer's global scales (`--kv-cache-dtype nvfp4`); the step's tables come from the
 forward context.
 """
 
@@ -66,7 +67,7 @@ def token_rows(
     block_table: torch.Tensor, seq_lens: torch.Tensor, q: int, n: int
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """One (block table row, seq_len) per token of the step: a request of q query
-    tokens becomes q rows, token j seeing ``seq_len - (q - 1 - j)`` keys."""
+    tokens becomes q rows, token j seeing `seq_len - (q - 1 - j)` keys."""
     if q == 1:
         return block_table, seq_lens
     reqs = n // q
@@ -83,7 +84,8 @@ def dense_prefix(layers) -> int:
     while n < len(layers) and not layers[n].is_moe_layer:
         n += 1
     if n == len(layers) or not all(
-        lyr.is_moe_layer and hasattr(lyr.self_attn, "indexer") for lyr in layers[n:]
+        lyr.is_moe_layer and getattr(lyr.self_attn, "indexer", None) is not None
+        for lyr in layers[n:]
     ):
         raise MonoUnsupported("layer mix: dense layers must precede the MoE layers")
     return n
@@ -115,11 +117,15 @@ class MonoDecodeRunner:
         heads = IndexHeads(count=TP, own=self.rank)
         tp_group = get_tp_group().device_group
         self.n_dense = n_dense = dense_prefix(layers)
-        self.sparse = [
-            build_sparse_layer(layers[i], i, heads, rank=self.rank, tp_group=tp_group)
-            for i in range(n_dense, len(layers))
-        ]
         attn0 = layers[n_dense].self_attn
+        self.nvfp4 = bool(getattr(attn0, "use_nvfp4_kv", False))
+        self.sparse = [
+            build_sparse_layer(
+                layers[i], i, heads, rank=self.rank, tp_group=tp_group,
+                nvfp4=self.nvfp4,
+            )
+            for i in range(n_dense, len(layers))
+        ]  # fmt: skip
         moe0 = layers[n_dense].block_sparse_moe
         self.shared_fp8 = self.sparse[0].shared_fp8
         if any(lw.shared_fp8 != self.shared_fp8 for lw in self.sparse):
@@ -138,11 +144,16 @@ class MonoDecodeRunner:
         # the caches this build viewed: vLLM re-binds them after its cudagraph
         # memory-profiling capture, which must rebuild the runner
         self._cache_ptrs = self.cache_ptrs(model, n_dense)
-        # the K/V page views (V offset to its side of the block) and how many page
-        # ids a block spans; the kernels are compiled for that geometry
-        self.kv_views = [lyr.self_attn.get_aiter_sparse_pa_kv_cache() for lyr in layers]
-        stride = attn0._aiter_sparse_pa_block_page_stride
-        mono_config.configure(kv_page_stride=stride, static_kv_scale=True)
+        if self.nvfp4:
+            self._configure_nvfp4(layers[n_dense:])
+        else:
+            # the K/V page views (V offset to its side of the block) and how many
+            # page ids a block spans; the kernels are compiled for that geometry
+            self.kv_views = [
+                lyr.self_attn.get_aiter_sparse_pa_kv_cache() for lyr in layers
+            ]
+            stride = attn0._aiter_sparse_pa_block_page_stride
+            mono_config.configure(kv_page_stride=stride, static_kv_scale=True)
         self._build(
             npes, heads, float(config.rms_norm_eps), float(moe0.routed_scaling_factor),
             shared_weight,
@@ -150,10 +161,68 @@ class MonoDecodeRunner:
             sel.init_blocks, sel.local_blocks,
         )  # fmt: skip
         dev = self.h.device
-        n16 = self.kv_views[0][0].shape[0]
-        # the host's unit fp8 scale for every page-16 slot (K1 writes 1.0 back)
-        self.kv_scale = torch.ones(n16, 1, PAGE16, dtype=torch.float32, device=dev)
+        if not self.nvfp4:
+            n16 = self.kv_views[0][0].shape[0]
+            # the host's unit fp8 scale for every page-16 slot (K1 writes 1.0 back)
+            self.kv_scale = torch.ones(n16, 1, PAGE16, dtype=torch.float32, device=dev)
+            self.kv_args = {
+                lw.layer_id: tuple(
+                    _ptr(t) for t in (*self.kv_views[lw.layer_id], *[self.kv_scale] * 2)
+                )
+                for lw in self.sparse
+            }
         self.res0 = torch.zeros(MAX_TOKENS, HIDDEN, dtype=torch.bfloat16, device=dev)
+
+    def _configure_nvfp4(self, layers) -> None:
+        """The NVFP4 pages' geometry, the same for every sparse layer: one page a
+        block, K/V `[K | V]` sides of `nvfp4.SIDE_BYTES` each, the index page
+        `nvfp4.SIDE_BYTES`; the caches' block strides compile into the kernels."""
+        from vllm.models.minimax_m3.amd.mono.kernels import nvfp4
+
+        kv_bytes, index_bytes = set(), set()
+        self.kv_args = {}
+        for lyr in layers:
+            attn = lyr.self_attn
+            kv = attn.kv_cache
+            ic = attn.indexer.index_cache.kv_cache
+            if (
+                kv.dtype != torch.uint8
+                or tuple(kv.shape[1:]) != (2, 128, 72)
+                or kv.stride(1) != nvfp4.SIDE_BYTES
+                or kv.stride(2) != 72
+                or kv.stride(3) != 1
+            ):
+                raise MonoUnsupported(
+                    f"NVFP4 K/V cache {tuple(kv.shape)} {kv.stride()}"
+                )
+            if (
+                ic.dtype != torch.uint8
+                or tuple(ic.shape[1:]) != (128, 72)
+                or ic.stride(1) != 72
+                or ic.stride(2) != 1
+            ):
+                raise MonoUnsupported(
+                    f"NVFP4 index cache {tuple(ic.shape)} {ic.stride()}"
+                )
+            # the writers address a page by a 32-bit offset from the cache's base
+            for t in (kv, ic):
+                if t.shape[0] * t.stride(0) >= 1 << 32:
+                    raise MonoUnsupported("a cache past 4 GiB")
+            kv_bytes.add(kv.stride(0))
+            index_bytes.add(ic.stride(0))
+            ptr = kv.data_ptr()
+            self.kv_args[lyr.layer_id] = (
+                ptr, ptr, _ptr(attn._k_scale), _ptr(attn._v_scale)
+            )  # fmt: skip
+        if len(kv_bytes) != 1 or len(index_bytes) != 1:
+            raise MonoUnsupported("NVFP4 caches of different strides")
+        mono_config.configure(
+            kv_page_stride=mono_config.SPARSE_BLOCK // PAGE16,
+            static_kv_scale=True,
+            nvfp4=True,
+            nvfp4_kv_block_bytes=kv_bytes.pop(),
+            nvfp4_index_block_bytes=index_bytes.pop(),
+        )
 
     @staticmethod
     def cache_ptrs(model, n_dense: int) -> tuple[int, int]:
@@ -166,7 +235,7 @@ class MonoDecodeRunner:
         return self.cache_ptrs(self.model, self.n_dense) != self._cache_ptrs
 
     def step_tables(self, n: int) -> StepTables:
-        """The current step's tables for ``n`` tokens, from the forward context."""
+        """The current step's tables for `n` tokens, from the forward context."""
         fwd = get_forward_context()
         decode = cast(Any, fwd.attn_metadata[self.layer_name]).decode
         q = decode.decode_query_len
@@ -181,7 +250,7 @@ class MonoDecodeRunner:
         aux_hidden_states: list[torch.Tensor] | None = None,
     ) -> torch.Tensor:
         """Embedding and the dense layers on the original modules; leaves the first
-        MoE layer's (ar, res) in ``ars[0][:n]`` and the returned residual (zeros
+        MoE layer's (ar, res) in `ars[0][:n]` and the returned residual (zeros
         when layer 0 is already an MoE layer: (embeddings, 0))."""
         n = positions.numel()
         hidden = (
@@ -239,10 +308,10 @@ class MonoDecodeRunner:
         returned residual)."""
         n = res.shape[0]
         block_table, seq_lens, slots, q_len = tables
-        k16, v16 = self.kv_views[lw.layer_id]
+        k, v, ks, vs = self.kv_args[lw.layer_id]
         self.k4[n](
             _ptr(self.h), _ptr(self.q), _ptr(block_table), _ptr(seq_lens),
-            _ptr(k16), _ptr(v16), _ptr(self.kv_scale), _ptr(self.kv_scale),
+            k, v, ks, vs,
             _ptr(lw.w_o), _ptr(lw.s_o), _ptr(lw.g_post),
             _ptr(lw.gate), _ptr(lw.bias), _ptr(lw.w13), _ptr(lw.s13),
             _ptr(lw.w2), _ptr(lw.s2),
@@ -262,7 +331,7 @@ class MonoDecodeRunner:
         init_blocks, local_blocks,
     ) -> None:  # fmt: skip
         """Compile the layer kernels and allocate scratch, peer buffers and the
-        per-step activation buffers; ``self.sparse`` and ``self.sm_scale`` are set."""
+        per-step activation buffers; `self.sparse` and `self.sm_scale` are set."""
         device_index = torch.accelerator.current_device_index()
         dev = torch.device("cuda", device_index)
         cus = current_platform.get_device_properties(device_index).multi_processor_count
