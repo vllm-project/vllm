@@ -22,20 +22,19 @@ MAX_SKINNY_TOKENS = 16
 
 @cache
 def _max_skinny_tokens(n: int, k: int, sm121: bool) -> int:
-    # Against autotuned bmm_fp8 on SM120: above 48 MiB of weight bmm_fp8 is
-    # at DRAM bandwidth from 4 tokens on when N >= K (e.g. 28672x4096) and
-    # from about 16 when K > N (e.g. 4096x14336); 6144x4096 is level at 10.
+    # Against autotuned bmm_fp8. On SM121 (GB10) the skinny kernel stays ahead
+    # up to 16 tokens at every size measured, except K = 14336, which crosses
+    # between 4 and 8 tokens.
+    if sm121:
+        return 4 if k > 8192 else MAX_SKINNY_TOKENS
+    # On SM120 above 48 MiB of weight bmm_fp8 is at DRAM bandwidth from 4
+    # tokens on when N >= K (e.g. 28672x4096) and from about 16 when K > N
+    # (e.g. 4096x14336); 6144x4096 is level at 10.
     if n * k > 48 * 2**20:
-        tokens = 12 if k > n else 2
-    elif k >= 4096 and n * k > 16 * 2**20:
-        tokens = 8
-    else:
-        tokens = MAX_SKINNY_TOKENS
-    # On SM121 (GB10) FlashInfer catches up sooner when K is large: with
-    # K = 14336 it is level at 8 tokens and ~5% faster at 12 to 16.
-    if k > 8192 and sm121:
-        tokens = min(tokens, 8)
-    return tokens
+        return 12 if k > n else 2
+    if k >= 4096 and n * k > 16 * 2**20:
+        return 8
+    return MAX_SKINNY_TOKENS
 
 
 class SkinnyFp8LinearKernel(FlashInferFp8LinearKernel):
