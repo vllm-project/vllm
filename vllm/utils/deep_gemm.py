@@ -60,26 +60,13 @@ def should_auto_disable_deep_gemm(model_type: str | None) -> bool:
     )
 
 
-def is_deep_gemm_fp8_linear_requested(
-    kernel_config: "KernelConfig", *, any_layer: bool = False
-) -> bool:
+def is_deep_gemm_fp8_linear_requested(kernel_config: "KernelConfig") -> bool:
     """Check if the user selected DeepGemm for block-scaled FP8 linear layers.
 
     An explicit `--linear-backend deep_gemm`, or `deep_gemm` for
     `fp8_block_w8a8` in `kernel_config.linear_backend_per_quant`, overrides
-    the model auto-disable above. A `linear_backend_targets` backend decides
-    for the layer in scope. With `any_layer`, a `deep_gemm` target for any
-    layer counts (the model-level decision).
+    the model auto-disable above.
     """
-    from vllm.model_executor.layers.linear_backend_targets import (
-        current_layer_linear_backend,
-    )
-
-    targets = kernel_config.linear_backend_targets or {}
-    if any_layer and "deep_gemm" in targets.values():
-        return True
-    if (layer_backend := current_layer_linear_backend()) is not None:
-        return layer_backend == "deep_gemm"
     overrides = kernel_config.linear_backend_per_quant or {}
     backend = overrides.get("fp8_block_w8a8") or kernel_config.linear_backend
     return backend == "deep_gemm"

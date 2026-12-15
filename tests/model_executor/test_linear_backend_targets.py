@@ -273,7 +273,7 @@ def _quantized_layer(monkeypatch, prefix: str, seen: list) -> ReplicatedLinear:
         "resolve_quant_method",
         lambda quant_config, layer, prefix: _RecordingMethod(seen),
     )
-    quant_config = SimpleNamespace(packed_modules_mapping={})
+    quant_config = SimpleNamespace()
     return ReplicatedLinear(
         4, 4, bias=False, quant_config=quant_config, prefix=prefix, disable_tp=True
     )
@@ -336,19 +336,6 @@ def test_unquantized_layer_dispatches_with_its_pattern(use_config, monkeypatch):
 
 
 # --- consumers of the global value ------------------------------------------
-
-
-def test_deep_gemm_request_follows_the_layer():
-    from vllm.utils.deep_gemm import is_deep_gemm_fp8_linear_requested
-
-    config = KernelConfig(linear_backend_targets={"*.mlp.*": "deep_gemm"})
-    # The model-level decision keeps DeepGEMM available for the patterned layers.
-    assert is_deep_gemm_fp8_linear_requested(config, any_layer=True)
-    assert not is_deep_gemm_fp8_linear_requested(config)
-    layer = torch.nn.Module()
-    layer.linear_backend_override = "deep_gemm"
-    with layer_linear_backend_scope(layer):
-        assert is_deep_gemm_fp8_linear_requested(config)
 
 
 def test_weight_cache_key_tracks_targets(tmp_path):

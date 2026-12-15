@@ -72,9 +72,9 @@ bits the layer requests. NVFP4 weight-only layers (`nvfp4_w4a16`) use only the
 kernels that run 16-bit activations, so a backend listed for NVFP4 can have no
 kernel for that key.
 
-`--linear-backend` also takes a dict of layer-name patterns, matched like
-`quantization_config.targets` (an exact name, a `re:` regex, or an fnmatch
-pattern). A matching layer uses its backend ahead of
+`--linear-backend` also takes a dict of layer-name patterns: an exact name, a
+`re:` regex, or an fnmatch pattern, as in `quantization_config.targets`. A
+fused layer matches by its own name only. A matching layer uses its backend ahead of
 `linear_backend_per_quant`. The optional `"*"` entry sets `--linear-backend`,
 the fallback for layers that match no pattern and no
 `linear_backend_per_quant` key:

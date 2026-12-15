@@ -1959,9 +1959,7 @@ class VllmConfig:
 
             model_type = getattr(self.model_config.hf_text_config, "model_type", None)
             if should_auto_disable_deep_gemm(model_type):
-                if is_deep_gemm_fp8_linear_requested(
-                    self.kernel_config, any_layer=True
-                ):
+                if is_deep_gemm_fp8_linear_requested(self.kernel_config):
                     logger.warning_once(
                         "DeepGemm is auto-disabled for model_type=%s on this "
                         "GPU, but --linear-backend deep_gemm requests it. "

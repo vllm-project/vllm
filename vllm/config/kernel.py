@@ -624,10 +624,11 @@ class KernelConfig:
     linear_backend_targets: dict[str, LinearBackend] | None = Field(
         default=None, min_length=1
     )
-    """Backend overrides keyed by layer name, matched like
-    `quantization_config.targets`: an exact name, a `re:` regex, or an fnmatch
-    pattern. A matching layer uses its backend ahead of
-    `linear_backend_per_quant` and `linear_backend`; others are unaffected.
+    """Backend overrides keyed by layer name: an exact name, a `re:` regex, or
+    an fnmatch pattern, as in `quantization_config.targets`. A fused layer
+    matches by its own name only, not by its shards. A matching layer uses its
+    backend ahead of `linear_backend_per_quant` and `linear_backend`; others
+    are unaffected.
     Draft model layers are matched under a `draft_model.` prefix; for example,
     `{"draft_model.*": "auto", "model.layers.*.mlp.*": "b12x"}`. A layer may
     match at most one pattern. `--linear-backend` also takes this dict, with an

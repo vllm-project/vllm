@@ -2010,6 +2010,12 @@ class EngineArgs:
         # checks a single value against the choices.
         linear_backend_kwargs.pop("choices", None)
         linear_backend_kwargs["metavar"] = "{" + ",".join(get_args(LinearBackend)) + "}"
+        linear_backend_kwargs["help"] += (
+            "\n\nAlso accepts a JSON dict of layer-name patterns to backends, "
+            'with an optional "*" entry for this value, e.g. '
+            '\'{"*": "b12x", "draft_model.*": "auto"}\'. See '
+            "`KernelConfig.linear_backend_targets`."
+        )
         kernel_group.add_argument("--linear-backend", **linear_backend_kwargs)
         sparse_indexer_topk_kwargs = kernel_kwargs["sparse_indexer_topk_backend"]
         sparse_indexer_topk_kwargs["type"] = lambda s: s.lower().replace("-", "_")
