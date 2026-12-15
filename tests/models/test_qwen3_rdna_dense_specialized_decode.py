@@ -170,12 +170,28 @@ def test_specialized_decode_config_rejects_quantized_weights(monkeypatch):
         specialized_decode_config(cfg)
 
 
-def test_specialized_decode_config_rejects_non_eager_mode(monkeypatch):
+def test_specialized_decode_config_rejects_unqualified_graph_mode(monkeypatch):
     monkeypatch.setattr("vllm.platforms.current_platform.is_rocm", lambda: True)
     monkeypatch.setattr("vllm.platforms.rocm.on_gfx1151", lambda: True)
     cfg = _make_vllm_config(enforce_eager=False)
-    with pytest.raises(ValueError, match="currently supports eager-only execution"):
+    with pytest.raises(ValueError, match="requires eager execution or uncompiled"):
         specialized_decode_config(cfg)
+
+
+def test_specialized_decode_config_accepts_single_request_graph(monkeypatch):
+    from vllm.config.compilation import CompilationConfig
+
+    monkeypatch.setattr("vllm.platforms.current_platform.is_rocm", lambda: True)
+    monkeypatch.setattr("vllm.platforms.rocm.on_gfx1151", lambda: True)
+    cfg = _make_vllm_config(enforce_eager=False, max_num_seqs=1)
+    cfg.compilation_config = CompilationConfig(
+        mode=0,
+        cudagraph_mode="FULL_DECODE_ONLY",
+        decode_cudagraph_capture_request_sizes=[1],
+    )
+    decode_config = specialized_decode_config(cfg)
+    assert decode_config is not None
+    assert decode_config.full_decode_graph
 
 
 def test_specialized_decode_config_rejects_attention_bias(monkeypatch):
@@ -814,7 +830,7 @@ def test_maybe_forward_raises_before_kv_cache_bind(monkeypatch):
     executor = _executor_stub("kv_cache_unallocated")
     monkeypatch.setattr(
         "vllm.models.qwen3.amd.specialized_decode.runtime.decode.get_forward_context",
-        lambda: SimpleNamespace(attn_metadata=object()),
+        lambda: SimpleNamespace(attn_metadata=object(), slot_mapping={}),
     )
     monkeypatch.setattr(
         "vllm.models.qwen3.amd.specialized_decode.runtime.decode.decide_step",
@@ -843,7 +859,7 @@ def test_maybe_forward_raises_on_native_setup_failure(monkeypatch):
     executor._out = torch.zeros((8, 2048), dtype=torch.bfloat16)
     monkeypatch.setattr(
         "vllm.models.qwen3.amd.specialized_decode.runtime.decode.get_forward_context",
-        lambda: SimpleNamespace(attn_metadata=object()),
+        lambda: SimpleNamespace(attn_metadata=object(), slot_mapping={}),
     )
     monkeypatch.setattr(
         "vllm.models.qwen3.amd.specialized_decode.runtime.decode.decide_step",
@@ -870,7 +886,7 @@ def test_maybe_forward_keeps_stock_decode_request_on_stock(monkeypatch):
     metadata = SimpleNamespace(num_prefills=0, num_decodes=1)
     monkeypatch.setattr(
         "vllm.models.qwen3.amd.specialized_decode.runtime.decode.get_forward_context",
-        lambda: SimpleNamespace(attn_metadata=metadata),
+        lambda: SimpleNamespace(attn_metadata=metadata, slot_mapping={}),
     )
     decisions = iter(
         (
@@ -935,7 +951,8 @@ def test_maybe_forward_launches_per_row(monkeypatch):
     monkeypatch.setattr(
         "vllm.models.qwen3.amd.specialized_decode.runtime.decode.get_forward_context",
         lambda: SimpleNamespace(
-            attn_metadata=SimpleNamespace(num_prefills=0, num_decodes=2)
+            attn_metadata=SimpleNamespace(num_prefills=0, num_decodes=2),
+            slot_mapping={},
         ),
     )
     monkeypatch.setattr(

@@ -115,6 +115,7 @@ struct Args {
   const long long* slot_mapping;  // vLLM's slot_mapping[0]
   const int* seq_lens;       // vLLM's seq_lens[0]
   uint16_t* out_hidden;      // BF16 [hidden]: the final RMSNorm of x
+  const bool* is_padding;
   float* x;
   float* q;
   float* k;
@@ -759,6 +760,11 @@ __device__ __forceinline__ bool load_step_metadata(const Args& a, int& pos, int&
 }
 
 __global__ void __launch_bounds__(kBlock) decode(Args a) {
+  if (a.is_padding && a.is_padding[0]) {
+    if (blockIdx.x == 0)
+      for (int i = threadIdx.x; i < kHidden; i += kBlock) a.out_hidden[i] = 0;
+    return;
+  }
   __shared__ Smem sm;
   int pos = 0;
   int context_len = 0;
@@ -767,6 +773,10 @@ __global__ void __launch_bounds__(kBlock) decode(Args a) {
   unsigned my_gen = 0;
   decode_step(a, sm, pos, context_len, current_slot, a.input_ids[0], my_gen, a.stamps, a.trace);
   mk_status(a.status, a.bar_count);
+}
+
+__global__ void check_decode_health(const unsigned* error) {
+  if (__hip_atomic_load(error, __ATOMIC_RELAXED, AGENT)) __builtin_trap();
 }
 
 static int barriers_per_step(int n_layers) { return 5 * n_layers + 1; }
@@ -948,7 +958,7 @@ int mk_vllm_dense_bind(mk_vllm_dense* mk, void* const* k_cache, void* const* v_c
 // to out_hidden.
 int mk_vllm_dense_launch(mk_vllm_dense* mk, const int* input_ids, const long long* positions, const int* block_table,
                          int block_table_cols, const long long* slot_mapping, const int* seq_lens, void* out_hidden,
-                         hipStream_t stream) {
+                         hipStream_t stream, const bool* is_padding = nullptr) {
   if (mk->status && *mk->status) return 1;
   if (hipMemsetAsync(mk->bar_count, 0, sizeof(*mk->bar_count), stream) != hipSuccess) return 1;
   Args a = mk->a;
@@ -959,7 +969,13 @@ int mk_vllm_dense_launch(mk_vllm_dense* mk, const int* input_ids, const long lon
   a.slot_mapping = slot_mapping;
   a.seq_lens = seq_lens;
   a.out_hidden = (uint16_t*)out_hidden;
-  return mk_launch(decode, mk->grid, kBlock, stream, a) == hipSuccess ? 0 : 1;
+  a.is_padding = is_padding;
+  if (mk_launch(decode, mk->grid, kBlock, stream, a) != hipSuccess) return 1;
+  if (is_padding) {
+    hipLaunchKernelGGL(check_decode_health, 1, 1, 0, stream, mk->bar_count + 1);
+    return hipGetLastError() == hipSuccess ? 0 : 1;
+  }
+  return 0;
 }
 
 // The sticky native failure flag (nonzero: a step failed and its output is garbage).

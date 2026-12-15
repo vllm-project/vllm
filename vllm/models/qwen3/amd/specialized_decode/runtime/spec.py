@@ -9,6 +9,7 @@ from dataclasses import dataclass, replace
 import torch
 
 from vllm.config import VllmConfig
+from vllm.config.compilation import CompilationMode, CUDAGraphMode
 from vllm.platforms import current_platform
 
 AUTO, SPECIALIZED = "auto", "latency_specialized"
@@ -28,6 +29,7 @@ class DecodeConfig:
     max_rows: int = 1
     widths: tuple[int, ...] = (1,)
     max_num_seqs: int = 8
+    full_decode_graph: bool = False
 
 
 DECODE_CONFIG = DecodeConfig()
@@ -89,8 +91,22 @@ def specialized_decode_config(vllm_config: VllmConfig) -> DecodeConfig | None:
 
     if model.dtype != torch.bfloat16:
         reasons.append("requires BF16 weights and activations")
-    if not getattr(model, "enforce_eager", False):
-        reasons.append("currently supports eager-only execution")
+    full_decode_graph = not getattr(model, "enforce_eager", False)
+    if full_decode_graph:
+        compilation = getattr(vllm_config, "compilation_config", None)
+        if getattr(model, "enable_prompt_embeds", False):
+            reasons.append("graph replay does not support prompt embeddings")
+        if (
+            compilation is None
+            or compilation.cudagraph_mode != CUDAGraphMode.FULL_DECODE_ONLY
+            or compilation.mode != CompilationMode.NONE
+            or compilation.decode_cudagraph_capture_request_sizes != [1]
+            or scheduler.max_num_seqs != 1
+        ):
+            reasons.append(
+                "requires eager execution or uncompiled FULL_DECODE_ONLY "
+                "with one sequence and decode graph request size 1"
+            )
     if vllm_config.quant_config is not None:
         reasons.append("does not support quantized weights")
     if cache.cache_dtype not in ("auto", "bfloat16"):
@@ -142,4 +158,5 @@ def specialized_decode_config(vllm_config: VllmConfig) -> DecodeConfig | None:
         max_rows=rows,
         widths=tuple(range(1, rows + 1)),
         max_num_seqs=scheduler.max_num_seqs,
+        full_decode_graph=full_decode_graph,
     )

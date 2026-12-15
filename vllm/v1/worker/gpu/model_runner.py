@@ -1566,7 +1566,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         num_tokens_after_padding = max(num_tokens, batch_desc.num_tokens)
         assert num_tokens > 0
         is_padding = self.input_buffers.is_padding[:num_tokens_after_padding]
-        if envs.VLLM_MOE_SKIP_PADDING:
+        if envs.VLLM_MOE_SKIP_PADDING or self.model_state.requires_padding_mask:
             is_padding[:num_tokens].fill_(False)
             is_padding[num_tokens:].fill_(True)
 
@@ -2001,6 +2001,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # Encoder-decoder models such as Whisper should run eager/non-compiled
             # when encoder inputs are scheduled, because this step updates
             # cross-attention cache with dynamic encoder outputs.
+            skip_compiled = True
+        if batch_req_state is not None and not self.model_state.allow_cudagraph(
+            batch_req_state
+        ):
             skip_compiled = True
 
         batch_desc, dp_sync_state = dispatch_cg_and_sync_dp(

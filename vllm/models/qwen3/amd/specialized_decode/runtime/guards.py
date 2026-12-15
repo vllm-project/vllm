@@ -39,6 +39,7 @@ def decide_step(
     inputs_embeds: torch.Tensor | None,
     metadata: object,
     layer_name: str | None,
+    slot_mapping: torch.Tensor | None = None,
 ) -> StepDecision:
     layer_metadata = layer_attn_metadata(metadata, layer_name)
     num_decodes = getattr(layer_metadata, "num_decodes", None)
@@ -73,7 +74,8 @@ def decide_step(
             f"num_actual_tokens={getattr(layer_metadata, 'num_actual_tokens', None)}",
         )
     block_table = getattr(layer_metadata, "block_table", None)
-    slot_mapping = getattr(layer_metadata, "slot_mapping", None)
+    if slot_mapping is None:
+        slot_mapping = getattr(layer_metadata, "slot_mapping", None)
     seq_lens = getattr(layer_metadata, "seq_lens", None)
     if (
         block_table is None

@@ -8,6 +8,7 @@ import contextlib
 
 import torch
 
+from vllm.config.compilation import CUDAGraphMode
 from vllm.forward_context import get_forward_context
 from vllm.platforms import current_platform
 
@@ -120,6 +121,10 @@ class SpecializedDecode:
         self._kv_signature = self._binding_signature(bindings)
         return True
 
+    def release_cache_binding(self) -> None:
+        self._kv_binding = None
+        self._kv_signature = None
+
     def bind_caches(self) -> None:
         kv0 = self.owner.model.layers[0].self_attn.attn.kv_cache
         if not isinstance(kv0, torch.Tensor) or kv0.numel() == 0:
@@ -163,9 +168,29 @@ class SpecializedDecode:
         inputs_embeds=None,
         **kwargs,
     ):
-        metadata = get_forward_context().attn_metadata
+        context = get_forward_context()
+        metadata = context.attn_metadata
         layer_name = self.owner.model.layers[0].self_attn.attn.layer_name
         layer_metadata = layer_attn_metadata(metadata, layer_name)
+        slot_mapping = layer_attn_metadata(context.slot_mapping, layer_name)
+        if self.config.full_decode_graph:
+            if context.cudagraph_runtime_mode != CUDAGraphMode.FULL:
+                return None
+            assert self._kv_signature is not None and self._handle is not None
+            assert self._out is not None and layer_metadata is not None
+            assert context.is_padding is not None and slot_mapping is not None
+            if backend.launch(
+                self._handle,
+                input_ids,
+                positions,
+                layer_metadata.block_table,
+                slot_mapping,
+                layer_metadata.seq_lens,
+                self._out,
+                is_padding=context.is_padding,
+            ):
+                raise RuntimeError("Qwen3 RDNA dense graph capture launch failed")
+            return self._out
         num_prefills = getattr(layer_metadata, "num_prefills", 0)
         num_decodes = getattr(layer_metadata, "num_decodes", 0)
         if num_prefills:
@@ -180,6 +205,7 @@ class SpecializedDecode:
             inputs_embeds=inputs_embeds,
             metadata=metadata,
             layer_name=layer_name,
+            slot_mapping=slot_mapping,
         )
         if not decision.use_specialized:
             if num_decodes == 1 and num_prefills == 0:
@@ -226,8 +252,7 @@ class SpecializedDecode:
         if self._handle is not None:
             backend.free(self._handle)
             self._handle = None
-        self._kv_binding = None
-        self._kv_signature = None
+        self.release_cache_binding()
 
     def __del__(self):
         with contextlib.suppress(Exception):

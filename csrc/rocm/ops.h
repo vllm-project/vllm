@@ -86,7 +86,8 @@ int64_t qwen3_dense_launch(int64_t handle, const torch::Tensor& input_ids,
                            const torch::Tensor& block_table,
                            const torch::Tensor& slot_mapping,
                            const torch::Tensor& seq_lens,
-                           torch::Tensor& out_hidden);
+                           torch::Tensor& out_hidden,
+                           const std::optional<torch::Tensor>& is_padding);
 
 int64_t qwen3_dense_status(int64_t handle);
 int64_t qwen3_dense_max_ctx();

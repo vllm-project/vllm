@@ -151,6 +151,7 @@ def launch(
     slot_mapping: torch.Tensor,
     seq_lens: torch.Tensor,
     out_hidden: torch.Tensor,
+    is_padding: torch.Tensor | None = None,
 ) -> int:
     ops = _require_ops()
     return int(
@@ -162,6 +163,7 @@ def launch(
             slot_mapping,
             seq_lens,
             out_hidden,
+            is_padding,
         )
     )
 

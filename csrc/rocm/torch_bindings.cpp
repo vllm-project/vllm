@@ -113,7 +113,7 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, rocm_ops) {
   rocm_ops.def(
       "qwen3_dense_launch(int handle, Tensor input_ids, Tensor positions, "
       "Tensor block_table, Tensor slot_mapping, Tensor seq_lens, "
-      "Tensor! out_hidden) -> int",
+      "Tensor! out_hidden, Tensor? is_padding=None) -> int",
       &qwen3_dense_launch);
 
   rocm_ops.def("qwen3_dense_status(int handle) -> int", &qwen3_dense_status);

@@ -213,7 +213,8 @@ int64_t qwen3_dense_launch(int64_t handle, const torch::Tensor& input_ids,
                            const torch::Tensor& block_table,
                            const torch::Tensor& slot_mapping,
                            const torch::Tensor& seq_lens,
-                           torch::Tensor& out_hidden) {
+                           torch::Tensor& out_hidden,
+                           const std::optional<torch::Tensor>& is_padding) {
   DenseState state = lookup_qwen3_dense(handle);
   TORCH_CHECK(out_hidden.is_cuda(), "out_hidden must be a CUDA/ROCm tensor");
   TORCH_CHECK(out_hidden.get_device() == state->device,
@@ -255,6 +256,12 @@ int64_t qwen3_dense_launch(int64_t handle, const torch::Tensor& input_ids,
   check_same_device(block_table, device, "block_table");
   check_same_device(slot_mapping, device, "slot_mapping");
   check_same_device(seq_lens, device, "seq_lens");
+  if (is_padding) {
+    check_same_device(*is_padding, device, "is_padding");
+    TORCH_CHECK(
+        is_padding->scalar_type() == torch::kBool && is_padding->numel() == 1,
+        "is_padding must contain one bool");
+  }
 
   const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
   return mk_vllm_dense_launch(
@@ -262,7 +269,8 @@ int64_t qwen3_dense_launch(int64_t handle, const torch::Tensor& input_ids,
       reinterpret_cast<const long long*>(positions.data_ptr<int64_t>()),
       block_table.data_ptr<int32_t>(), static_cast<int>(block_table.size(1)),
       reinterpret_cast<const long long*>(slot_mapping.data_ptr<int64_t>()),
-      seq_lens.data_ptr<int32_t>(), out_hidden.data_ptr(), stream);
+      seq_lens.data_ptr<int32_t>(), out_hidden.data_ptr(), stream,
+      is_padding ? is_padding->data_ptr<bool>() : nullptr);
 }
 
 int64_t qwen3_dense_status(int64_t handle) {
