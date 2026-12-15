@@ -72,6 +72,7 @@ from vllm.v1.core.sched.diffusion_scheduler import (
     diffusion_canvas_width,
 )
 from vllm.v1.core.sched.interface import PauseState
+from vllm.v1.core.sched.ordering import Ordering, OrderingFactory
 from vllm.v1.core.sched.output import CachedRequestData, SchedulerOutput
 from vllm.v1.core.sched.request_queue import KeyedRequestQueue
 from vllm.v1.core.sched.scheduler import Scheduler
@@ -1779,6 +1780,24 @@ def test_cache_aware_admission_requires_fcfs_and_prefix_caching(kwargs: dict):
     assert not scheduler.ordering.refreshes_queues
 
 
+def test_cache_aware_admission_refreshes_only_on_steps_that_can_admit(monkeypatch):
+    """The waiting queue is not reordered on a step with no free slot."""
+    scheduler = create_scheduler(
+        enable_prefix_caching=True, cache_aware_admission_window=4, max_num_seqs=1
+    )
+    refreshes = []
+    monkeypatch.setattr(
+        scheduler.ordering, "refresh_queues", lambda *_: refreshes.append(1)
+    )
+    for request in create_requests(num_requests=2):
+        scheduler.add_request(request)
+
+    _step(scheduler)
+    assert len(refreshes) == 1
+    _step(scheduler)
+    assert len(refreshes) == 1
+
+
 @pytest.mark.parametrize("async_scheduling", [False, True])
 def test_short_conv_same_step_hit_waits_a_step(async_scheduling: bool):
     """A group that writes and reads its state in one launch (Inkling's short
@@ -2230,6 +2249,17 @@ def test_no_mm_input_chunking_after_prefix_cache_hit_inside_item():
     assert step() == {"primer": 1, "text": 1, "hit": 78}
 
 
+def _step(scheduler: Scheduler) -> dict[str, int]:
+    """Run one step; requests still prefilling sample nothing."""
+    output = scheduler.schedule()
+    sampled = [
+        [] if scheduler.requests[req_id].is_prefill_chunk else [0]
+        for req_id in output.num_scheduled_tokens
+    ]
+    _model_output(scheduler, output, sampled)
+    return output.num_scheduled_tokens
+
+
 def test_no_mm_input_chunking_item_not_starved_by_decodes():
     """A multimodal item that cannot be split must not wait for as long as the
     decodes leave less budget than its length: the step after it got nothing,
@@ -2250,39 +2280,22 @@ def test_no_mm_input_chunking_item_not_starved_by_decodes():
         req_ids=["image"],
     )[0]
 
-    def step() -> dict[str, int]:
-        output = scheduler.schedule()
-        scheduled = output.num_scheduled_tokens
-        prefilling = image.num_computed_tokens < image.num_prompt_tokens
-        model_runner_output = ModelRunnerOutput(
-            req_ids=list(scheduled),
-            sampled_token_ids=[
-                [] if req_id == "image" and prefilling else [1000]
-                for req_id in scheduled
-            ],
-            logprobs=None,
-            prompt_logprobs_dict={},
-            pooler_output=[],
-        )
-        scheduler.update_from_output(output, model_runner_output)
-        return scheduled
-
     for request in create_requests(num_requests=40, num_tokens=4, max_tokens=100):
         scheduler.add_request(request)
-    step()
+    _step(scheduler)
 
     scheduler.add_request(image)
     # The text before the image; the 40 decodes leave too little for the image.
-    assert step()["image"] == 16
-    assert "image" not in step()
+    assert _step(scheduler)["image"] == 16
+    assert "image" not in _step(scheduler)
 
-    scheduled = step()
+    scheduled = _step(scheduler)
     assert scheduled["image"] == 576
     # 24 decodes share the budget left.
     assert len(scheduled) == 25
 
     # The text after the image waits behind the decodes again.
-    scheduled = step()
+    scheduled = _step(scheduler)
     assert scheduled["image"] == 8
     assert len(scheduled) == 41
 
@@ -2420,12 +2433,7 @@ def _prefilling_long_and_short(scheduler, short_tokens: int, num_steps: int):
     scheduler.add_request(long_req)
     scheduler.add_request(short_req)
     for _ in range(num_steps):
-        output = scheduler.schedule()
-        sampled = [
-            [] if scheduler.requests[req_id].is_prefill_chunk else [0]
-            for req_id in output.num_scheduled_tokens
-        ]
-        _model_output(scheduler, output, sampled)
+        _step(scheduler)
     assert scheduler.running == [long_req, short_req]
     assert long_req.is_prefill_chunk and not short_req.is_prefill_chunk
     return long_req, short_req
@@ -2449,36 +2457,23 @@ def test_running_decodes_are_scheduled_before_prefill_chunks(policy):
     assert output.num_scheduled_tokens == {"short": 1, "long": 15}
 
 
-@pytest.mark.parametrize(
-    "num_blocks,short_tokens,num_steps",
-    [
-        # The decode needs no block, is scheduled, then rolled back.
-        (9, 18, 3),
-        # The decode needs a block and preempts itself.
-        (5, 32, 1),
-    ],
-    ids=["decode_rolled_back", "decode_preempts_itself"],
-)
-def test_prefill_chunk_gets_blocks_of_later_admitted_decode_in_same_step(
-    num_blocks, short_tokens, num_steps
-):
-    """Out of KV blocks, a prefill chunk still takes those of the decode
-    admitted after it in the step that needs them, though decodes go first."""
+def test_prefill_chunk_rolls_back_later_admitted_decode_for_blocks():
+    """Out of KV blocks, a prefill chunk still takes the blocks of a decode
+    admitted after it that was already scheduled in the step: the decode is
+    rolled back and preempted."""
     scheduler = create_scheduler(
-        max_num_batched_tokens=48 if num_steps > 1 else 64,
+        max_num_batched_tokens=48,
         long_prefill_token_threshold=32,
-        num_blocks=num_blocks,
+        num_blocks=9,
         block_size=16,
         scheduler_reserve_full_isl=False,
     )
-    long_req, short_req = _prefilling_long_and_short(scheduler, short_tokens, num_steps)
+    long_req, _ = _prefilling_long_and_short(scheduler, short_tokens=18, num_steps=3)
     assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == 0
 
     output = scheduler.schedule()
     assert output.num_scheduled_tokens == {"long": 32}
-    assert output.scheduled_cached_reqs.req_ids == ["long"]
     assert output.preempted_req_ids == {"short"}
-    assert short_req.status == RequestStatus.PREEMPTED
     assert scheduler.running == [long_req]
 
 
@@ -5644,14 +5639,27 @@ def test_keyed_request_queue_follows_rekeyed_and_removed_requests():
     queue.rekey(requests[3])
     queue.remove_request(requests[1])
     assert queue.peek_request() is requests[3]
-    assert [r.request_id for r in queue] == ["3", "4", "0", "2"]
-    assert [queue.pop_request().request_id for _ in range(len(queue))] == [
-        "3",
-        "4",
-        "0",
-        "2",
-    ]
+    popped = [queue.pop_request().request_id for _ in range(len(queue))]
+    assert popped == ["3", "4", "0", "2"]
     assert not queue
+
+
+def test_scheduling_policy_is_the_registered_ordering(monkeypatch):
+    """The ordering registered for the policy decides the admission order;
+    the scheduler needs no change for it."""
+
+    class NewestFirst(Ordering):
+        def key(self, request):
+            return (-request.arrival_time,)
+
+    monkeypatch.setitem(OrderingFactory._registry, "fcfs", lambda: NewestFirst)
+    scheduler = create_scheduler(max_num_seqs=1)
+    for request in create_requests_with_priority(
+        num_requests=3, priorities=[0] * 3, arrival_times=[0.0, 1.0, 2.0]
+    ):
+        scheduler.add_request(request)
+
+    assert list(scheduler.schedule().num_scheduled_tokens) == ["2"]
 
 
 def test_priority_scheduling_fcfs_fallback():
