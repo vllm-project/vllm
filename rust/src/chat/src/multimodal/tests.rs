@@ -607,7 +607,7 @@ fn images_over_the_decoded_byte_cap_are_refused_before_decoding() {
             InvalidRequest {
                 param: None,
             },
-            "image 10000x10000: Memory limit exceeded",
+            "image decode failed: Memory limit exceeded",
         )
     "#]]
     .assert_debug_eq(&(error.kind(), error.to_report_string()));

@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use dynamo_multimodal::MmError;
-use dynamo_multimodal::image::decode::DecodeLimits;
+use dynamo_multimodal::image::decode::{DecodeLimits, decode_rgb_on_white};
 use dynamo_multimodal::processor::{
     DecodedMedia, Geometry, MmFamilyProcessor, Modality, ProcessedItem, Tensor, TensorData,
     TextEncoder,
@@ -1327,10 +1327,6 @@ fn missing_items(modality: MmModality, remaining: usize) -> Error {
 /// `VLLM_MAX_IMAGE_PIXELS`.
 const MAX_IMAGE_PIXELS: usize = 178_956_970;
 
-/// The most bytes an image's decoded pixels may take: the image crate's
-/// default allocation limit.
-const MAX_DECODED_IMAGE_BYTES: u64 = 512 << 20;
-
 const IMAGE_DECODE_LIMITS: DecodeLimits = DecodeLimits {
     max_width: None,
     max_height: None,
@@ -1348,40 +1344,11 @@ fn decode(
     keeps_alpha: bool,
 ) -> Result<DecodedMedia> {
     match modality {
-        MmModality::Image => {
-            let Some(mut decoder) = (!keeps_alpha).then(|| alpha_decoder(bytes)).flatten() else {
-                return Ok(processor.decode_image(bytes, &IMAGE_DECODE_LIMITS)?);
-            };
-            let (width, height) = image::ImageDecoder::dimensions(&decoder);
-            if width as usize * height as usize > MAX_IMAGE_PIXELS {
-                return Err(MmError::limit_exceeded(format!(
-                    "image {width}x{height} exceeds decode limits {IMAGE_DECODE_LIMITS:?}"
-                ))
-                .into());
-            }
-            // Unlike `ImageReader::decode`, `from_decoder` allocates the decoded
-            // buffer without reserving it against the allocation limit.
-            let mut limits = image::Limits::default();
-            limits.max_alloc = Some(MAX_DECODED_IMAGE_BYTES);
-            (limits.reserve(image::ImageDecoder::total_bytes(&decoder)))
-                .and_then(|()| image::ImageDecoder::set_limits(&mut decoder, limits))
-                .map_err(|error| {
-                    MmError::limit_exceeded(format!("image {width}x{height}: {error}"))
-                })?;
-            let rgba = (image::DynamicImage::from_decoder(decoder))
-                .map_err(|error| MmError::invalid_input_with_source("cannot decode image", error))?
-                .into_rgba8();
-            let (width, height) = (rgba.width() as usize, rgba.height() as usize);
-            let rgb = (rgba.as_raw().chunks_exact(4))
-                .flat_map(|pixel| {
-                    let alpha = u32::from(pixel[3]);
-                    let white = 255 * (255 - alpha) + 127;
-                    [0, 1, 2]
-                        .map(|channel| ((u32::from(pixel[channel]) * alpha + white) / 255) as u8)
-                })
-                .collect();
+        MmModality::Image if !keeps_alpha && has_alpha(bytes) => {
+            let (rgb, height, width) = decode_rgb_on_white(bytes, &IMAGE_DECODE_LIMITS)?;
             Ok(DecodedMedia::Image { rgb, height, width })
         }
+        MmModality::Image => Ok(processor.decode_image(bytes, &IMAGE_DECODE_LIMITS)?),
         MmModality::Audio => {
             let limits = dynamo_multimodal::audio::decode::DecodeLimits::default();
             let decoded = dynamo_multimodal::audio::decode::decode(bytes, &limits)?;
@@ -1411,9 +1378,9 @@ fn decode(
     }
 }
 
-/// The decoder of encoded image bytes whose header carries an alpha channel.
-fn alpha_decoder(bytes: &[u8]) -> Option<impl image::ImageDecoder + '_> {
+/// Whether the header of encoded image bytes declares an alpha channel.
+fn has_alpha(bytes: &[u8]) -> bool {
     (image::ImageReader::new(Cursor::new(bytes)).with_guessed_format().ok())
         .and_then(|reader| reader.into_decoder().ok())
-        .filter(|decoder| image::ImageDecoder::color_type(decoder).has_alpha())
+        .is_some_and(|decoder| image::ImageDecoder::color_type(&decoder).has_alpha())
 }
