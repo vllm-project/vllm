@@ -110,6 +110,7 @@ GPU-side fusion is controlled by `multimodal_config.mm_device_do_normalize`:
 | `llava-next-video`         | `LlavaNextVideoForConditionalGeneration`      | `llava-hf/LLaVA-NeXT-Video-7B-hf`, etc.               |
 | `llava-onevision`          | `LlavaOnevisionForConditionalGeneration`      | `llava-hf/llava-onevision-qwen2-0.5b-ov-hf`, etc.     |
 | `mistral3`                 | `Mistral3ForConditionalGeneration`            | `mistralai/Mistral-Small-3.2-24B-Instruct-2506`, etc. |
+| `mistral_contrastive`      | `MistralContrastiveModel`                     | `mistralai/Mistral-Multimodal-Embed-1B`               |
 | `nano-nemotron-vl`         | `NemotronH_Nano_VL_V2`                        | `nvidia/NVIDIA-Nemotron-Nano-12B-v2-VL-BF16`          |
 | `nano-nemotron-omni`       | `NemotronH_Nano_Omni_Reasoning_V3`            | `nvidia/Nemotron-3-Nano-Omni-30B-A3B-Reasoning-NVFP4` |
 | `nemotron-omni`            | `NemotronH_Omni_Reasoning_V3`                 | `nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4` |
@@ -125,6 +126,7 @@ GPU-side fusion is controlled by `multimodal_config.mm_device_do_normalize`:
 | `qwen3.5-moe`              | `Qwen3_5MoeForConditionalGeneration`          | `Qwen/Qwen3.5-35B-A3B`, etc.                          |
 | `qwen4-exp`                | `Qwen4ExpForConditionalGeneration`            | `Qwen/Qwen3.8-Flash-Next`                             |
 | `siglip`                   | `SiglipModel`                                 | `google/siglip-base-patch16-224`, etc.                |
+| `skyworkr1v`               | `SkyworkR1VChatModel`                         | `Skywork/Skywork-R1V-38B`                             |
 | `smolvlm`                  | `SmolVLMForConditionalGeneration`             | `HuggingFaceTB/SmolVLM2-2.2B-Instruct`, etc.          |
 | `unlimited-ocr`            | `UnlimitedOCRForCausalLM`                     | `baidu/Unlimited-OCR`, etc.                           |
 
