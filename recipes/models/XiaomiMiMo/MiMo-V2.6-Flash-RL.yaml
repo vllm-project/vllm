@@ -4,7 +4,7 @@ meta:
   provider: "MiMo (Xiaomi)"
   description: "Xiaomi's efficiency-balanced omnimodal MoE (309B total / 15B active) with hybrid attention, FP8-compute/mxfp4-stored weights, 1M context, and a DFlash speculative decoder — the default MOPD checkpoint fixes the RL release's tool-call repetition"
   date_added: 2026-09-22
-  date_updated: 2026-11-11
+  date_updated: 2026-12-15
   tasks:
     - text
     - multimodal
@@ -131,6 +131,10 @@ variants:
           - "ROCM_AITER_UNIFIED_ATTN"
           - "--block-size"
           - "16"
+
+kv_offload_support:
+  offloading_cpu: verified
+  offloading_fs: verified
 
 compatible_strategies:
   - single_node_tp
@@ -338,6 +342,49 @@ guide: |
 
   Recommended sampling: `temperature=1.0`, `top_p=0.95`.
   Set `"enable_thinking": false` (or omit the kwargs) to disable thinking mode.
+
+  ## KV cache offloading
+
+  KV offloading requires vLLM 0.31.0+, the first release containing
+  [vllm-project/vllm#57145](https://github.com/vllm-project/vllm/pull/57145)
+  (validation used v0.34.0). Both tiers were validated with the default
+  MOPD checkpoint (`XiaomiMiMo/MiMo-V2.6-Flash-MOPD`) on 4×H100 (TP4),
+  the Python frontend, `--generation-config vllm`,
+  `--limit-mm-per-prompt '{"image":0,"video":0}'` (text-only scope),
+  `--enforce-eager`, `--max-model-len 16384` (overriding the base
+  `auto`), `--max-num-seqs 16` and `--max-num-batched-tokens 8192`,
+  driven through `/v1/chat/completions`. A ~5.6K-token prompt was evicted
+  from the GPU prefix cache by ~6.6M tokens of distinct traffic and
+  re-sent. The effective prefix-cache capacity of the DiffKV hybrid
+  layout is `num_gpu_blocks` × 128 ≈ 6.1M tokens (48,076 blocks across
+  two KV-cache groups of 64- and 128-token blocks) — roughly 11× the
+  startup log's "GPU KV cache size" figure — and stores flow at
+  ~24.8 KB/token, so the CPU tier must hold well over 6.6M tokens of
+  stores for a reload to be possible.
+
+  **CPU tier:** `TieringOffloadingSpec` with a 192 GiB total CPU tier,
+  `blocks_per_chunk: 1`, LRU eviction. The re-sent request was served
+  entirely from the CPU tier — `vllm:external_prefix_cache_hits_total` =
+  5,504 tokens (the full prompt minus its partial tail), ≈152 MB promoted
+  in `vllm:kv_offload_total_bytes{CPU_to_GPU}`. Reloaded responses
+  matched the cold output at temperature 0.
+
+  **Filesystem tier:** `TieringOffloadingSpec` with an 8 GiB CPU staging
+  tier and a filesystem secondary tier (`secondary_tiers` of type `fs`
+  with a persistent `root_dir` and eight read/write threads),
+  `PYTHONHASHSEED=0`. Under the same eviction pressure the staging tier
+  churns (~164 GB of stores through 8 GiB) and the re-sent prompt was
+  served by promotion from the filesystem tier with the full-prompt hit
+  and matching outputs; after restarting the server (empty GPU and CPU
+  tiers) three further re-sends again reloaded the full prompt from the
+  filesystem, with outputs matching the pre-restart cold output at
+  temperature 0.
+
+  The five-shot GSM8K diagnostic (3,072-token completion budget) scored
+  30/32; this is a small sample, not the full benchmark.
+  These results cover the MOPD checkpoint in this text-only configuration,
+  not the builder's larger tier/chunk defaults or the RL (original)
+  variant.
 
   ## References
 
