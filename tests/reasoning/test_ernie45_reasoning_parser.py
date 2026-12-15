@@ -140,9 +140,18 @@ TOOL_CALL = (
             "\nLet me check.",
             [("get_weather", '{"city": "Oslo"}')],
         ),
+        (
+            "\n\n\n" + TOOL_CALL.replace("Oslo", "</response>"),
+            "\nLet me check.",
+            [("get_weather", '{"city": "</response>"}')],
+        ),
         ("\n\n\n", "\nLet me check.\n", []),
     ],
-    ids=["tool_call_after_response", "whitespace_after_response"],
+    ids=[
+        "tool_call_after_response",
+        "end_tag_inside_tool_arguments",
+        "whitespace_after_response",
+    ],
 )
 def test_parse_keeps_tool_call_after_response(ernie45_tokenizer, tail, content, calls):
     # The chat template renders text plus a tool call as
@@ -165,6 +174,6 @@ def test_parse_keeps_tool_call_after_response(ernie45_tokenizer, tail, content, 
         request,
         enable_auto_tools=True,
     )
+    assert [(c.name, c.arguments) for c in tool_calls or []] == calls
     assert reasoning == "abc\n"
     assert parsed_content == content
-    assert [(c.name, c.arguments) for c in tool_calls or []] == calls
