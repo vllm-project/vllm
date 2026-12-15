@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from typing import TYPE_CHECKING
+
 import torch
 from torch.distributed import ProcessGroup
 
@@ -19,10 +21,14 @@ from vllm.distributed.device_communicators.pynccl_allocator import (
 )
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
+from vllm.utils.nccl import nccl_pins_liftable, unpinned_nccl_env
 
 from ..utils import StatelessProcessGroup
 from .aiter_custom_all_reduce import AiterCustomAllreduce
 from .base_device_communicator import DeviceCommunicatorBase
+
+if TYPE_CHECKING:
+    from .pynccl import PyNcclCommunicator
 
 logger = init_logger(__name__)
 
@@ -32,6 +38,8 @@ NCCL_DIRECT_SYMM_RS_OUTPUT_MIN_VERSION = 22902
 
 
 class CudaCommunicator(DeviceCommunicatorBase):
+    gather_comm: "PyNcclCommunicator | None" = None
+
     def __init__(
         self,
         cpu_group: ProcessGroup,
@@ -110,6 +118,10 @@ class CudaCommunicator(DeviceCommunicatorBase):
             )
             if is_symmetric_memory_enabled():
                 register_nccl_symmetric_ops(self.pynccl_comm)
+        self.gather_comm = self._create_gather_comm(
+            unique_name,
+            self.cpu_group if tcp_store_group is None else tcp_store_group,
+        )
 
         self.ca_comm: CustomAllreduce | None = None
         self.qr_comm: QuickAllReduce | None = None
@@ -315,6 +327,43 @@ class CudaCommunicator(DeviceCommunicatorBase):
         config = get_current_vllm_config_or_none()
         return config is not None and bool(config.parallel_config.mori_ep_v2)
 
+    def _create_gather_comm(
+        self, unique_name: str, group: ProcessGroup | StatelessProcessGroup
+    ) -> "PyNcclCommunicator | None":
+        """Batch invariance pins NCCL to one channel to fix the order of its
+        reductions, which makes the TP all-gathers (the logits gather on every
+        decode step) ~10x slower. A gather only copies, so its bits do not
+        depend on the NCCL settings: the TP group gathers on a second
+        communicator created without the pins, and every reduction stays on
+        pynccl_comm."""
+        from vllm.distributed.device_communicators.pynccl import PyNcclCommunicator
+
+        if not (
+            envs.VLLM_BATCH_INVARIANT
+            and current_platform.is_cuda()
+            and unique_name.split(":")[0] == "tp"
+            and self.pynccl_comm is not None
+            and not self.pynccl_comm.disabled
+        ):
+            return None
+        if not nccl_pins_liftable():
+            logger.warning_once(
+                "Batch invariance: TP all-gathers stay on the single-channel NCCL "
+                "communicator, about 10x slower, since a separate unpinned "
+                "communicator needs NCCL >= 2.29.7."
+            )
+            return None
+        # NVLS does not speed these gathers up and costs ~50 MiB per GPU.
+        with unpinned_nccl_env({"NCCL_NVLS_ENABLE": "0"}):
+            return PyNcclCommunicator(group=group, device=self.device)
+
+    @property
+    def copy_comm(self) -> "PyNcclCommunicator | None":
+        """The communicator for collectives that only move data: gather_comm if
+        there is one, else pynccl_comm. Its NCCL settings may differ from
+        pynccl_comm's, so never reduce on it."""
+        return self.gather_comm if self.gather_comm is not None else self.pynccl_comm
+
     def _log_all_reduce_backend_selection(self) -> None:
         """Log the all-reduce backends that are active for this group.
 
@@ -503,7 +552,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
         if dim == 0 and should_nccl_symm_mem_ag_rs():
             return self._all_gather_symm_mem(input_.contiguous())
 
-        pynccl_comm = self.pynccl_comm
+        pynccl_comm = self.copy_comm
         if pynccl_comm is None or pynccl_comm.disabled:
             return super().all_gather(input_, dim)
 
@@ -881,6 +930,9 @@ class CudaCommunicator(DeviceCommunicatorBase):
         if self.pynccl_comm is not None:
             self.pynccl_comm.destroy()
             self.pynccl_comm = None
+        if self.gather_comm is not None:
+            self.gather_comm.destroy()
+            self.gather_comm = None
         if self.ca_comm is not None:
             self.ca_comm = None
         if self.aiter_ar_comm is not None:
@@ -931,12 +983,16 @@ class CudaCommunicator(DeviceCommunicatorBase):
         checkpoint_prepare_fi_ar_workspaces(self.cpu_group, skip_unsupported=True)
         if self.pynccl_comm is not None:
             self.pynccl_comm.suspend()
+        if self.gather_comm is not None:
+            self.gather_comm.suspend()
 
     def resume(self) -> None:
         from .flashinfer_all_reduce import checkpoint_restore_fi_ar_workspaces
 
         if self.pynccl_comm is not None:
             self.pynccl_comm.resume()
+        if self.gather_comm is not None:
+            self.gather_comm.resume()
         checkpoint_restore_fi_ar_workspaces(self.cpu_group, skip_unsupported=True)
 
     def checkpoint_prepare(self) -> None:
@@ -993,6 +1049,9 @@ class CudaCommunicator(DeviceCommunicatorBase):
             if isinstance(input_, torch.Tensor):
                 return self._all_gather_symm_mem(input_)
             return self._all_gather_batched_symm_mem(input_)
+
+        pynccl_comm = self.copy_comm
+        assert pynccl_comm is not None
 
         def _all_gather_single(input_: torch.Tensor, sizes: list[int] | None = None):
             input_size = input_.size()

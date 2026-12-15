@@ -157,16 +157,30 @@ def pin_nccl_env(pins: dict[str, str]) -> None:
         os.environ["NCCL_NO_CACHE"] = ",".join(filter(None, [no_cache, *pins]))
 
 
+def nccl_pins_liftable() -> bool:
+    """Whether `unpinned_nccl_env` creates communicators without the pins:
+    something was pinned and NCCL re-reads it per communicator."""
+    return bool(_unpinned_env)
+
+
 @contextlib.contextmanager
-def unpinned_nccl_env() -> Generator[None]:
-    """Create communicators shared with other processes without the pins."""
+def unpinned_nccl_env(
+    overrides: Mapping[str, str | None] | None = None,
+) -> Generator[None]:
+    """Create communicators without the pins, such as those shared with other
+    processes.
+
+    `overrides` sets (None: unsets) pinned variables to other values for these
+    communicators. Only the pinned variables are re-read per communicator; NCCL
+    keeps the first value it read of any other.
+    """
     if _unpinned_env == {}:
         logger.warning_once(
             "NCCL_NO_CACHE needs CUDA NCCL >= 2.29.7, so the NCCL settings vLLM "
             "pinned also apply here; a process sharing this communicator must "
             "set the same NCCL_* variables or it will hang."
         )
-    pinned = _swap_env(_unpinned_env or {})
+    pinned = _swap_env({**(_unpinned_env or {}), **(overrides or {})})
     try:
         yield
     finally:
