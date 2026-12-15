@@ -10,7 +10,6 @@
 use std::collections::HashMap;
 use std::error::Error as _;
 use std::ffi::OsStr;
-use std::fmt::Write as _;
 use std::fs;
 use std::iter;
 use std::path::Path;
@@ -76,10 +75,15 @@ fn build_environment(template: String) -> Result<Environment<'static>> {
     env.add_filter("count", length);
     env.add_function("__hf_generation", render_generation);
     env.add_function("strftime_now", |format: String| {
+        // Like Python on glibc, keep unknown directives and a trailing '%' literal.
+        let items = chrono::format::StrftimeItems::new_lenient(&format);
         let mut output = String::new();
-        write!(&mut output, "{}", chrono::Local::now().format(&format)).map_err(|_| {
-            MinijinjaError::new(ErrorKind::InvalidOperation, "invalid strftime format")
-        })?;
+        chrono::Local::now()
+            .format_with_items(items)
+            .write_to(&mut output)
+            .map_err(|_| {
+                MinijinjaError::new(ErrorKind::InvalidOperation, "invalid strftime format")
+            })?;
         Ok::<_, MinijinjaError>(output)
     });
     env.add_function("raise_exception", raise_exception);
@@ -358,20 +362,14 @@ mod tests {
     }
 
     #[test]
-    fn test_strftime_now_rejects_invalid_format() {
-        for format in ["%Q", "%"] {
-            let template = compile(
-                format!("{{{{ strftime_now('{format}') }}}}"),
-                ChatTemplateContentFormatOption::Auto,
-            )
-            .unwrap();
-            let error = template.apply(TemplateContext::default()).unwrap_err();
-            let TemplateError::Jinja(error) = error else {
-                panic!("expected a Jinja error");
-            };
-            assert_eq!(error.kind(), ErrorKind::InvalidOperation);
-            assert!(error.to_string().contains("invalid strftime format"));
-        }
+    fn test_strftime_now_preserves_unknown_directives_and_trailing_percent() {
+        let template = compile(
+            "{{ strftime_now('literal %Q %% %') }}".to_string(),
+            ChatTemplateContentFormatOption::Auto,
+        )
+        .unwrap();
+        let result = template.apply(TemplateContext::default()).unwrap();
+        assert_eq!(result, "literal %Q % %");
     }
 
     #[test]

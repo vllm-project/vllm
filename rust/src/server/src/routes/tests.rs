@@ -2977,7 +2977,7 @@ async fn render_glm_tools_for_none_follow_server_exclusion_setting() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
-async fn render_chat_rejects_invalid_strftime_format() {
+async fn render_chat_handles_strftime_formats() {
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join("config.json"), r#"{"model_type":"llama"}"#).unwrap();
     fs::write(dir.path().join("tokenizer.json"), "{}").unwrap();
@@ -3008,35 +3008,22 @@ async fn render_chat_rejects_invalid_strftime_format() {
         lora_modules: Vec::new(),
     }));
 
-    for format in ["%Q", "%"] {
-        let (status, body) = post_json(
-            &mut app,
-            "/v1/chat/completions/render",
-            json!({
-                "model": "format-test",
-                "messages": [{"role": "user", "content": "hello"}],
-                "chat_template": format!("{{{{ strftime_now('{format}') }}}}"),
-            }),
-        )
-        .await;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-        assert!(
-            body.to_string().contains("invalid strftime format"),
-            "{body}"
-        );
-    }
-
-    let (status, body) = post_json(
-        &mut app,
-        "/v1/chat/completions/render",
+    let request = |format: &str| {
         json!({
             "model": "format-test",
             "messages": [{"role": "user", "content": "hello"}],
-            "chat_template": "{{ messages[0].content }}",
-        }),
-    )
-    .await;
+            "chat_template": format!("{{{{ strftime_now('{format}') }}}}"),
+        })
+    };
+    let uri = "/v1/chat/completions/render";
+    // Chrono accepts %#z for parsing only.
+    let (status, body) = post_json(&mut app, uri, request("%#z")).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body["error"]["message"].as_str().unwrap().contains("invalid strftime format"));
+
+    let (status, body) = post_json(&mut app, uri, request("%Q %% %")).await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["token_ids"], json!(token_ids("%Q % %")));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
