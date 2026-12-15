@@ -116,10 +116,6 @@ __device__ __forceinline__ float silu(float x) {
   return __fdividef(x, (1.f + expf(-x)));
 }
 
-__device__ __forceinline__ float2 silu2(float2 x) {
-  return make_float2(silu(x.x), silu(x.y));
-}
-
 __device__ __forceinline__ __nv_bfloat162 silu2_v2(float2 x) {
 #ifndef USE_ROCM
   return make_bfloat162(__float2bfloat16_rn(silu(x.x)),
