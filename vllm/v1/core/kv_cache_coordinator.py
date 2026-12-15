@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
+from typing import NamedTuple
 
 from vllm.utils.math_utils import cdiv, round_down
 from vllm.v1.core.block_pool import BlockPool
@@ -89,6 +90,11 @@ def replay_boundaries(
     return resend, num_prompt_tokens
 
 
+class BlockRequirements(NamedTuple):
+    device_blocks: int
+    host_blocks: int
+
+
 class KVCacheCoordinator(ABC):
     """Coordinate the KV cache of different KV cache groups."""
 
@@ -165,7 +171,35 @@ class KVCacheCoordinator(ABC):
         prefill_end: int = 0,
         num_prompt_tokens: int | None = None,
     ) -> int:
-        """Get the number of device blocks needed to be allocated for the request.
+        """Return device demand only. Shared host availability is checked separately."""
+        requirements = self.get_block_requirements(
+            request_id,
+            num_tokens,
+            new_computed_blocks,
+            num_encoder_tokens,
+            total_computed_tokens,
+            num_local_computed_tokens,
+            num_tokens_main_model,
+            apply_admission_cap=apply_admission_cap,
+            prefill_end=prefill_end,
+            num_prompt_tokens=num_prompt_tokens,
+        )
+        return requirements.device_blocks
+
+    def get_block_requirements(
+        self,
+        request_id: str,
+        num_tokens: int,
+        new_computed_blocks: tuple[Sequence[KVCacheBlock], ...],
+        num_encoder_tokens: int,
+        total_computed_tokens: int,
+        num_local_computed_tokens: int,
+        num_tokens_main_model: int,
+        apply_admission_cap: bool = False,
+        prefill_end: int = 0,
+        num_prompt_tokens: int | None = None,
+    ) -> BlockRequirements:
+        """Calculate demand without reserving any leases.
 
         Args:
             request_id: The request ID.
@@ -191,15 +225,17 @@ class KVCacheCoordinator(ABC):
                 to select reusable prefill checkpoints.
 
         Returns:
-            The number of blocks to allocate.
+            Device demand and the required free host capacity, including import
+            reservations. The shared pool deducts local free blocks later.
 
         """
-        num_blocks_to_allocate = 0
+        device_blocks = 0
+        host_blocks = 0
         for i, manager in enumerate(self.single_type_managers):
             if isinstance(manager, CrossAttentionManager):
                 # For cross-attention, we issue a single static allocation
                 # of blocks based on the number of encoder input tokens.
-                num_blocks_to_allocate += manager.get_num_blocks_to_allocate(
+                device_blocks += manager.get_num_blocks_to_allocate(
                     request_id,
                     num_encoder_tokens,
                     [],
@@ -209,7 +245,7 @@ class KVCacheCoordinator(ABC):
                     apply_admission_cap=apply_admission_cap,
                 )
             elif isinstance(manager, MambaManager):
-                num_blocks_to_allocate += manager.get_num_blocks_to_allocate(
+                device_blocks += manager.get_num_blocks_to_allocate(
                     request_id,
                     num_tokens,
                     new_computed_blocks[i],
@@ -227,9 +263,9 @@ class KVCacheCoordinator(ABC):
                         request_id, num_tokens
                     )
                     if reservation is not None:
-                        num_blocks_to_allocate += reservation
+                        device_blocks += reservation
                         continue
-                num_blocks_to_allocate += manager.get_num_blocks_to_allocate(
+                required = manager.get_num_blocks_to_allocate(
                     request_id,
                     num_tokens,
                     new_computed_blocks[i],
@@ -239,7 +275,11 @@ class KVCacheCoordinator(ABC):
                     apply_admission_cap=apply_admission_cap,
                     prefill_end=prefill_end,
                 )
-        return num_blocks_to_allocate
+                if manager.uses_shared_host_allocator:
+                    host_blocks += required
+                else:
+                    device_blocks += required
+        return BlockRequirements(device_blocks, host_blocks)
 
     def allocate_new_computed_blocks(
         self,

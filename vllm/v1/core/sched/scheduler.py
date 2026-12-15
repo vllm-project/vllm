@@ -48,7 +48,11 @@ from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
 from vllm.v1.core.sched.dp_prefill_hold import PrefillHold
-from vllm.v1.core.sched.interface import PauseState, SchedulerInterface
+from vllm.v1.core.sched.interface import (
+    HostBlockReclaimer,
+    PauseState,
+    SchedulerInterface,
+)
 from vllm.v1.core.sched.output import (
     CachedRequestData,
     GrammarOutput,
@@ -73,6 +77,7 @@ from vllm.v1.engine import (
     FinishReason,
 )
 from vllm.v1.kv_cache_interface import (
+    HostAllocationStatus,
     KVCacheConfig,
     get_reusable_prefix_length,
     is_mamba_prefill_checkpoint_valid,
@@ -420,6 +425,16 @@ class Scheduler(SchedulerInterface):
         self.kv_checksum = KVChecksumScheduler.create(
             self.vllm_config, self.kv_cache_manager, self.connector
         )
+
+        if kv_cache_config.hisparse_host_pool_session is not None:
+            host = self.kv_cache_manager.host_block_manager
+            if not isinstance(host, HostBlockReclaimer):
+                raise ValueError("Shared host pool requires a bound host reclaimer")
+            host.should_replace_host_demand_owner = (
+                self._should_replace_host_demand_owner
+            )
+            self._host_reclaimer = host
+            self.host_block_fence = host.host_block_fence
 
         self.use_pp = self.parallel_config.pipeline_parallel_size > 1
         # PP, not with DP, whose busy loop runs a dummy batch on idle steps.
@@ -983,14 +998,16 @@ class Scheduler(SchedulerInterface):
             # Schedule newly needed KV blocks for the request.
             with record_function_or_nullcontext("schedule: allocate_slots"):
                 while True:
-                    new_blocks = self.kv_cache_manager.allocate_slots(
+                    allocation = self.kv_cache_manager.allocate_slots(
                         request,
                         num_new_tokens,
                         num_lookahead_tokens=self.num_lookahead_tokens,
                     )
 
-                    if new_blocks is not None:
-                        # The request can be scheduled.
+                    if (
+                        isinstance(allocation, KVCacheBlocks)
+                        or allocation is HostAllocationStatus.DEFERRED
+                    ):
                         break
 
                     if (
@@ -1073,7 +1090,10 @@ class Scheduler(SchedulerInterface):
                         # No more request to preempt. Cannot schedule this request.
                         break
 
-            if new_blocks is None:
+            if allocation is HostAllocationStatus.DEFERRED:
+                req_index += 1
+                continue
+            if not isinstance(allocation, KVCacheBlocks):
                 if (
                     self.policy == SchedulingPolicy.PRIORITY
                     and request.status == RequestStatus.PREEMPTED
@@ -1091,7 +1111,7 @@ class Scheduler(SchedulerInterface):
             scheduled_running_reqs.append(request)
             prefill_scheduled |= request.is_prefill_chunk
             request_id = request.request_id
-            req_to_new_blocks[request_id] = new_blocks
+            req_to_new_blocks[request_id] = allocation
             num_scheduled_tokens[request_id] = num_new_tokens
             token_budget -= num_new_tokens
             input_budget -= num_new_tokens + draft_slots
@@ -1640,7 +1660,7 @@ class Scheduler(SchedulerInterface):
                 # Replayed tokens are already counted in the adopted hit; a
                 # chunk that ends inside the replayed range needs no new slots.
                 num_tokens_past_hit = max(num_new_tokens - num_replay_tokens, 0)
-                new_blocks = self.kv_cache_manager.allocate_slots(
+                allocation = self.kv_cache_manager.allocate_slots(
                     request,
                     num_tokens_past_hit,
                     num_new_computed_tokens=num_new_local_computed_tokens,
@@ -1661,13 +1681,10 @@ class Scheduler(SchedulerInterface):
                     has_scheduled_reqs=bool(self.running),
                 )
 
-                if new_blocks is None:
-                    # The request cannot be scheduled.
-
-                    # NOTE: we need to untouch the request from the encode cache
-                    # manager. Encoder-decoder models allocate only after scheduling.
-                    if request.has_encoder_inputs and not self.is_encoder_decoder:
-                        self.encoder_cache_manager.free(request)
+                if not isinstance(allocation, KVCacheBlocks):
+                    self._handle_waiting_allocation_failure(
+                        request, request_queue, allocation, scheduled_timestamp
+                    )
                     stopped_on_kv = True
                     break
 
@@ -2045,21 +2062,66 @@ class Scheduler(SchedulerInterface):
             return None
         return new_block_ids_to_zero or None
 
+    def _should_replace_host_demand_owner(
+        self, request: Request, owner: Request
+    ) -> bool:
+        """Choose the one request that can ask other DP ranks for host pages."""
+        running = request.status == RequestStatus.RUNNING
+        if running != (owner.status == RequestStatus.RUNNING):
+            return running
+        if not running:
+            # schedule() drains kv_holding_waiting before new requests.
+            holds_kv = self._holds_kv_blocks(request)
+            if holds_kv != self._holds_kv_blocks(owner):
+                return holds_kv
+        # FCFS keeps the current owner. Request.__lt__ breaks priority ties
+        # by arrival time and request ID.
+        return self.policy == SchedulingPolicy.PRIORITY and request < owner
+
+    def _handle_waiting_allocation_failure(
+        self,
+        request: Request,
+        request_queue: RequestQueue,
+        failure: HostAllocationStatus | None,
+        timestamp: float,
+    ) -> None:
+        if failure is not None:
+            # Count capacity pressure without removing the request from its queue.
+            self.deferred_waiting.discard(request)
+        if (
+            failure is HostAllocationStatus.INSUFFICIENT
+            and self._can_preempt_resumed_session(request)
+        ):
+            request_queue.pop_request()
+            self._preempt_request(request, timestamp, drop_stale_output=True)
+        elif request.has_encoder_inputs and not self.is_encoder_decoder:
+            self.encoder_cache_manager.free(request)
+
+    def _can_preempt_resumed_session(self, request: Request) -> bool:
+        # Resumed sessions can pin each other's last page. Once peer recall
+        # stalls, replay a session from its token history to release its KV.
+        return (
+            request.status == RequestStatus.WAITING
+            and request.resumable
+            and request.num_computed_tokens > 0
+            and self._request_blocks_can_be_freed(request)
+        )
+
     def _preempt_request(
         self, request: Request, timestamp: float, drop_stale_output: bool = False
     ) -> None:
         """Preempt a request and put it back to the waiting queue.
 
-        NOTE: The request should be popped from the running queue outside of this
-        method.
+        The caller must pop the request from its current queue first.
 
         drop_stale_output: drop (rather than deliver) any in-flight output; used
         by reset_prefix_cache, whose same-step resume would otherwise deliver
         tokens out of order, and for connectors with a pending KV hand-off,
         which the preemption's block free would leave without valid KV.
         """
-        assert request.status == RequestStatus.RUNNING, (
-            "Only running requests can be preempted"
+        assert (
+            request.status == RequestStatus.RUNNING
+            or self._can_preempt_resumed_session(request)
         )
         if self.aux_output_connector is not None:
             self.aux_output_connector.request_finished(request)
@@ -2624,6 +2686,34 @@ class Scheduler(SchedulerInterface):
         )
         return GrammarOutput(structured_output_request_ids, bitmask)
 
+    def prepare_host_block_reclamation(self) -> bool:
+        return self._host_reclaimer.prepare_host_block_reclamation(
+            idle=not self.has_requests()
+        )
+
+    def finish_host_block_reclamation(self) -> None:
+        self._publish_kv_events()
+        self._host_reclaimer.finish_host_block_reclamation()
+
+    def _publish_kv_events(self) -> None:
+        """Publish both step events and evictions from idle host recalls."""
+        # collect KV cache events from KV cache manager
+        events = self.kv_cache_manager.take_events()
+
+        # collect KV cache events from connector
+        if self.connector is not None:
+            connector_events = list(self.connector.take_events())
+            if connector_events:
+                if events is None:
+                    events = connector_events
+                else:
+                    events.extend(connector_events)
+
+        # publish collected KV cache events
+        if events:
+            batch = KVEventBatch(ts=time.time(), events=events)
+            self.kv_event_publisher.publish(batch)
+
     def update_from_output(
         self,
         scheduler_output: SchedulerOutput,
@@ -3053,22 +3143,7 @@ class Scheduler(SchedulerInterface):
                     else scheduler_ec_connector_stats
                 )
 
-        # collect KV cache events from KV cache manager
-        events = self.kv_cache_manager.take_events()
-
-        # collect KV cache events from connector
-        if self.connector is not None:
-            connector_events = list(self.connector.take_events())
-            if connector_events:
-                if events is None:
-                    events = connector_events
-                else:
-                    events.extend(connector_events)
-
-        # publish collected KV cache events
-        if events:
-            batch = KVEventBatch(ts=time.time(), events=events)
-            self.kv_event_publisher.publish(batch)
+        self._publish_kv_events()
 
         # Updates dropped at turn end follow the turn's final output.
         self._emit_dropped_streaming_updates(outputs)

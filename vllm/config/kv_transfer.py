@@ -2,8 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import enum
+import math
 import uuid
-from dataclasses import field
+from dataclasses import dataclass, field
 from typing import Any, Literal, get_args
 
 from vllm.config.utils import CompileFactors, config
@@ -13,22 +14,17 @@ KVConsumer = Literal["kv_consumer", "kv_both"]
 KVRole = Literal[KVProducer, KVConsumer]
 
 
-def hisparse_host_pool_gib(
+def _hisparse_extra_config(
     kv_transfer_config: "KVTransferConfig | None",
-) -> float | None:
+) -> dict[str, Any] | None:
     if kv_transfer_config is None:
         return None
-    if kv_transfer_config.kv_connector == "MultiConnector":
-        connectors = kv_transfer_config.kv_connector_extra_config.get("connectors", [])
-    else:
-        connectors = [
-            {
-                "kv_connector": kv_transfer_config.kv_connector,
-                "kv_connector_extra_config": (
-                    kv_transfer_config.kv_connector_extra_config
-                ),
-            }
-        ]
+    if kv_transfer_config.kv_connector == "HiSparseConnector":
+        return kv_transfer_config.kv_connector_extra_config
+    if kv_transfer_config.kv_connector != "MultiConnector":
+        return None
+
+    connectors = kv_transfer_config.kv_connector_extra_config.get("connectors", [])
     entries = [
         connector.get("kv_connector_extra_config", {})
         for connector in connectors
@@ -36,15 +32,43 @@ def hisparse_host_pool_gib(
     ]
     if len(entries) > 1:
         raise ValueError("Only one HiSparseConnector may be configured")
-    if not entries:
+    return entries[0] if entries else None
+
+
+def hisparse_host_pool_gib(
+    kv_transfer_config: "KVTransferConfig | None",
+) -> float | None:
+    """Return the host KV budget in GiB for one replica or the DP group."""
+    extra = _hisparse_extra_config(kv_transfer_config)
+    if extra is None:
         return None
-    host_pool_gib = entries[0].get("host_pool_gib")
-    if host_pool_gib is None:
-        raise ValueError("HiSparseConnector requires host_pool_gib")
-    host_pool_gib = float(host_pool_gib)
-    if host_pool_gib <= 0:
-        raise ValueError("HiSparseConnector host_pool_gib must be positive")
-    return host_pool_gib
+
+    key = "host_pool_gib"
+    if "dp_shared_host_pool_gib" in extra:
+        if key in extra:
+            raise ValueError(
+                "Set only one of host_pool_gib and dp_shared_host_pool_gib"
+            )
+        assert kv_transfer_config is not None
+        if not kv_transfer_config.uses_dp_shared_host_pool():
+            raise ValueError(
+                "dp_shared_host_pool_gib requires a standalone HiSparseConnector"
+            )
+        key = "dp_shared_host_pool_gib"
+    if key not in extra:
+        raise ValueError(
+            "HiSparseConnector requires host_pool_gib or dp_shared_host_pool_gib"
+        )
+    value = extra[key]
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        raise ValueError(f"HiSparseConnector {key} must be a number")
+    try:
+        size = float(value)
+    except (ValueError, OverflowError) as exc:
+        raise ValueError(f"HiSparseConnector {key} must be a finite number") from exc
+    if not math.isfinite(size) or size <= 0:
+        raise ValueError(f"HiSparseConnector {key} must be finite and positive")
+    return size
 
 
 class KVCacheAccess(enum.IntFlag):
@@ -79,6 +103,23 @@ def kv_buffer_device_default_factory() -> str:
     from vllm.platforms import current_platform
 
     return current_platform.device_type
+
+
+@dataclass(frozen=True, slots=True)
+class HiSparseHostPoolSession:
+    """Original node-local DP coordinates, before independent ranks become DP=1."""
+
+    directory: str
+    dp_rank: int
+    dp_size: int
+
+    def __post_init__(self) -> None:
+        if (
+            not self.directory
+            or self.dp_size < 2
+            or not 0 <= self.dp_rank < self.dp_size
+        ):
+            raise ValueError("Invalid HiSparse DP host pool session")
 
 
 @config
@@ -123,6 +164,11 @@ class KVTransferConfig:
     """Checksum transferred KV blocks on the producer and verify them on the
     consumer once loaded. Must be set on both sides; applies to requests with
     do_remote_decode (producer) or do_remote_prefill (consumer) set."""
+
+    _hisparse_host_pool_session: HiSparseHostPoolSession | None = field(
+        default=None, init=False, repr=False
+    )
+    """Set only inside a local EngineCore process, before KV cache planning."""
 
     def compile_factors(self) -> CompileFactors:
         """This config does not affect the compiled graph.
@@ -186,6 +232,21 @@ class KVTransferConfig:
                 for child in self.kv_connector_extra_config.get("connectors", [])
             ]
         return any(config.get("custom_mem_pool") for config in configs)
+
+    def set_hisparse_host_pool_session(
+        self, directory: str, dp_rank: int, dp_size: int
+    ) -> None:
+        """Save the original DP coordinates before independent ranks become DP=1."""
+        self._hisparse_host_pool_session = HiSparseHostPoolSession(
+            directory, dp_rank, dp_size
+        )
+
+    def uses_dp_shared_host_pool(self) -> bool:
+        """Whether the standalone HiSparse connector shares capacity across DP."""
+        return (
+            self.kv_connector == "HiSparseConnector"
+            and "dp_shared_host_pool_gib" in self.kv_connector_extra_config
+        )
 
     def _connector_children(self) -> list[dict[str, Any]]:
         if self.kv_connector == "MultiConnector":

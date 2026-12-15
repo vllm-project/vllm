@@ -22,7 +22,7 @@ from vllm.v1.core.kv_cache_utils import (
     resolve_block_hashes,
     trim_null_head,
 )
-from vllm.v1.hisparse.block_pool import SharedEventQueueBlockPool
+from vllm.v1.hisparse.block_pool import SharedEventQueueBlockPool, SharedHostBlockPool
 from vllm.v1.kv_cache_interface import (
     KVCacheGroup,
     KVCacheLayerConfig,
@@ -38,6 +38,7 @@ from vllm.v1.request import Request, RequestStatus
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
+    from vllm.config.kv_transfer import HiSparseHostPoolSession
     from vllm.v1.hisparse.coordinator import HiSparseCoordinator
 
 # Sentinel value in `MambaManager._tips` marking a cached tip that has already
@@ -59,6 +60,9 @@ class SingleTypeKVCacheManager(ABC):
     # Whether the worker computes a per-token slot mapping for the group. Groups
     # that address their pages themselves (raw storage, ring buffers) take none.
     uses_slot_mapping: ClassVar[bool] = True
+
+    # Shared host demand is accounted separately from the device block budget.
+    uses_shared_host_allocator: bool = False
 
     block_table_token_alignment: ClassVar[int | None] = 128
 
@@ -3008,7 +3012,7 @@ class SinkFullAttentionManager(FullAttentionManager):
 
 
 class HiSparseHostManager(FullAttentionManager):
-    """Host-tier manager with a private pool; publishes hashes once host-synced.
+    """Host-tier manager with local APC; publishes hashes once host-synced.
 
     Every page gets a host block: allocation fails when the host pool cannot
     back it, so each device page can be written back and later released.
@@ -3028,11 +3032,14 @@ class HiSparseHostManager(FullAttentionManager):
         self.new_block_ids = []
         return []
 
-    def bind_host_pool(self, num_blocks: int) -> None:
-        """Replace the device pool this group was built with by a host one."""
+    def bind_host_pool(
+        self,
+        num_blocks: int,
+        host_pool_session: "HiSparseHostPoolSession | None" = None,
+    ) -> SharedHostBlockPool | None:
+        """Bind the host pool and return its shared allocation interface, if any."""
         device_pool = self.block_pool
-        self.block_pool = SharedEventQueueBlockPool(
-            num_gpu_blocks=num_blocks,
+        pool_kwargs = dict(
             enable_caching=self.enable_caching
             and self.prefix_cacheable(self.manager_config),
             hash_block_size=device_pool.hash_block_size,
@@ -3044,9 +3051,24 @@ class HiSparseHostManager(FullAttentionManager):
                 else None
             ),
             medium=MEDIUM_CPU,
-            event_owner=device_pool,
         )
-        self._null_block = self.block_pool.null_block
+        shared_pool = None
+        if host_pool_session is None:
+            host_pool = SharedEventQueueBlockPool(
+                num_gpu_blocks=num_blocks, event_owner=device_pool, **pool_kwargs
+            )
+        else:
+            shared_pool = SharedHostBlockPool(
+                num_host_blocks=num_blocks,
+                host_pool_session=host_pool_session,
+                event_owner=device_pool,
+                **pool_kwargs,
+            )
+            host_pool = shared_pool
+        self.block_pool = host_pool
+        self._null_block = host_pool.null_block
+        self.uses_shared_host_allocator = shared_pool is not None
+        return shared_pool
 
     def take_pending_cow_copies(self) -> list[tuple[KVCacheBlock, KVCacheBlock]]:
         """Host copies never reach the worker's generic block-copy path."""
@@ -3070,10 +3092,10 @@ class HiSparseHostManager(FullAttentionManager):
         prefill_end: int = 0,
     ) -> int:
         assert self.coordinator is not None
-        available = self.block_pool.get_num_free_blocks()
+        import_reservation = 0
         if apply_admission_cap and total_computed_tokens > num_local_computed_tokens:
             num_tokens += self.coordinator.import_step_tokens
-            available -= self.coordinator.reserved_import_pages
+            import_reservation = self.coordinator.reserved_import_pages
             self.coordinator.size_import(request_id, cdiv(num_tokens, self.block_size))
         required = super().get_num_blocks_to_allocate(
             request_id,
@@ -3083,9 +3105,13 @@ class HiSparseHostManager(FullAttentionManager):
             num_local_computed_tokens,
             num_tokens_main_model,
         )
+        required += import_reservation
+        if self.uses_shared_host_allocator:
+            # The coordinator counts this demand separately from device blocks.
+            return required
         # Host blocks come from a private pool, so they never count against
         # the GPU pool. Use the same admission sentinel as Mamba instead.
-        if required > available:
+        if required > self.block_pool.get_num_free_blocks():
             assert self.coordinator.gpu_pool is not None
             return self.coordinator.gpu_pool.num_gpu_blocks + 1
         return 0
@@ -3160,6 +3186,11 @@ class HiSparseHostManager(FullAttentionManager):
             retention_interval=retention_interval,
             replay_boundaries=replay_boundaries,
         )
+
+    def new_step_starts(self) -> None:
+        if self.uses_shared_host_allocator:
+            assert self.coordinator is not None
+            self.coordinator.new_step_starts()
 
     def pop_blocks_for_free(self, request_id: str) -> list[KVCacheBlock]:
         assert self.coordinator is not None

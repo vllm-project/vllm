@@ -4,7 +4,10 @@
 from dataclasses import dataclass, replace
 
 from vllm.config import VllmConfig
-from vllm.config.kv_transfer import hisparse_host_pool_gib
+from vllm.config.kv_transfer import (
+    HiSparseHostPoolSession,
+    hisparse_host_pool_gib,
+)
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv, round_up
 from vllm.utils.mem_constants import GiB_bytes
@@ -54,6 +57,7 @@ class HiSparseLayout:
     host_num_blocks: int
     host_block_stride: int
     shared_host_pool: bool
+    host_pool_session: HiSparseHostPoolSession | None
 
 
 def _is_sparse_spec(spec: KVCacheSpec) -> bool:
@@ -153,7 +157,9 @@ def _lay_out_hisparse_groups(
 def get_hisparse_host_pool_bytes(vllm_config: VllmConfig) -> int:
     host_pool_gib = hisparse_host_pool_gib(vllm_config.kv_transfer_config)
     if host_pool_gib is None:
-        raise ValueError("HiSparse requires HiSparseConnector with host_pool_gib")
+        raise ValueError(
+            "Set host_pool_gib or dp_shared_host_pool_gib on HiSparseConnector"
+        )
     return int(host_pool_gib * 2**30)
 
 
@@ -348,7 +354,26 @@ def create_hisparse_layout(
         for spec in host_group.kv_cache_specs.values()
         if not isinstance(spec, MLAAttentionSpec)
     ]
-    shared_host_pool = not gqa_host_specs and use_shared_hisparse_host_pool(vllm_config)
+    transfer = getattr(vllm_config, "kv_transfer_config", None)
+    host_pool_session = (
+        transfer._hisparse_host_pool_session if transfer is not None else None
+    )
+    if transfer is not None and transfer.uses_dp_shared_host_pool():
+        if host_pool_session is None:
+            raise ValueError(
+                "dp_shared_host_pool_gib requires one local multiprocess DP launch"
+            )
+        if gqa_host_specs:
+            raise ValueError(
+                "dp_shared_host_pool_gib requires replicated MLA source pages"
+            )
+    elif host_pool_session is not None:
+        raise ValueError("Unexpected HiSparse shared host pool session")
+
+    dp_shared = host_pool_session is not None
+    shared_host_pool = dp_shared or (
+        not gqa_host_specs and use_shared_hisparse_host_pool(vllm_config)
+    )
     host_block_stride = get_hisparse_host_block_stride(
         host_group.page_size_bytes,
         use_shared_host_pool=shared_host_pool,
@@ -419,19 +444,24 @@ def create_hisparse_layout(
     # must fit alongside the pool's null block and a copy-on-write tail.
     min_host_blocks = cdiv(vllm_config.model_config.max_model_len, gpu_block_size) + 2
     if host_num_blocks < min_host_blocks:
+        budget_key = "dp_shared_host_pool_gib" if dp_shared else "host_pool_gib"
         raise ValueError(
             f"HiSparse host pool holds {host_num_blocks * gpu_block_size} tokens "
             f"but max_model_len needs {min_host_blocks * gpu_block_size}; "
-            f"increase host_pool_gib to at least "
+            f"increase {budget_key} to at least "
             f"{cdiv(min_host_blocks * logical_block_bytes * 100, GiB_bytes) / 100:.2f}."
         )
     logger.info_once(
-        "HiSparse host pool: %.2f GiB per replica holds %d tokens; pinning "
-        "%.2f GiB %s%s.",
+        "HiSparse host pool: %.2f GiB %s holds %d tokens; pinning %.2f GiB %s%s.",
         host_budget / GiB_bytes,
+        "across DP replicas" if dp_shared else "per replica",
         host_num_blocks * gpu_block_size,
         host_num_blocks * host_block_stride / GiB_bytes,
-        "per replica, shared by its TP ranks" if shared_host_pool else "per rank",
+        "across DP replicas"
+        if dp_shared
+        else (
+            "per replica, shared by its TP ranks" if shared_host_pool else "per rank"
+        ),
         f" and {indexer_offload_bytes / GiB_bytes:.2f} GiB for the indexer offload tier"
         if indexer_offload_bytes
         else "",
@@ -443,6 +473,7 @@ def create_hisparse_layout(
         host_num_blocks=host_num_blocks,
         host_block_stride=host_block_stride,
         shared_host_pool=shared_host_pool,
+        host_pool_session=host_pool_session,
     )
 
 
@@ -519,8 +550,16 @@ def get_hisparse_kv_cache_config(
     host_layout = KVCacheLayout.LBNHC
     validate_kv_cache_layout(host_layout, host_groups)
     host_bytes_per_block = _get_kv_cache_bytes_per_block(host_groups, host_layout)
+    if (
+        hisparse_layout.host_pool_session is not None
+        and host_bytes_per_block > hisparse_layout.host_block_stride
+    ):
+        raise ValueError(
+            f"HiSparse host tensors require {host_bytes_per_block} bytes per block "
+            f"but the shared host stride is {hisparse_layout.host_block_stride}."
+        )
     host_size = host_bytes_per_block * hisparse_layout.host_num_blocks
-    kv_cache_tensors[:0] = _build_hisparse_kv_cache_tensors(
+    host_tensors = _build_hisparse_kv_cache_tensors(
         host_groups,
         hisparse_layout.host_num_blocks,
         host_size,
@@ -528,6 +567,20 @@ def get_hisparse_kv_cache_config(
         host_bytes_per_block,
         host_resident=True,
     )
+    if hisparse_layout.host_pool_session is not None:
+        # Host DMA addresses flat rows. Padding the mapping does not change
+        # the distance between two consecutive blocks of a layer.
+        for tensor in host_tensors:
+            for name in tensor.layers:
+                spec = hisparse_layout.host_group.kv_cache_specs[name]
+                alignment = spec.get_block_stride_alignment()
+                if tensor.block_stride % alignment:
+                    raise ValueError(
+                        f"HiSparse host layer {name} has block stride "
+                        f"{tensor.block_stride} bytes, which must be a multiple "
+                        f"of {alignment} bytes."
+                    )
+    kv_cache_tensors[:0] = host_tensors
     logger.info_once(
         "HiSparse HMA: %.1f GiB host pool (%d blocks), %.1f GiB shared "
         "GPU indexer/device/hot pool (%d blocks).",
@@ -543,6 +596,7 @@ def get_hisparse_kv_cache_config(
         hisparse_host_num_blocks=hisparse_layout.host_num_blocks,
         hisparse_host_block_stride=hisparse_layout.host_block_stride,
         hisparse_shared_host_pool=hisparse_layout.shared_host_pool,
+        hisparse_host_pool_session=hisparse_layout.host_pool_session,
         prefix_cache_retention_interval=(
             vllm_config.cache_config.prefix_cache_retention_interval
         ),

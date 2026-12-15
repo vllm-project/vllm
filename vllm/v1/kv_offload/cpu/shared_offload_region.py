@@ -387,6 +387,10 @@ class SharedOffloadRegion:
             with contextlib.suppress(FileNotFoundError):
                 os.unlink(path)
 
+    def detach_backing_files(self) -> None:
+        """Keep paths linked until the launcher cleans up after all workers exit."""
+        self._creator = False
+
     def prefault_ranges(
         self, shard: tuple[int, int] | None = None
     ) -> list[tuple[int, int]]:

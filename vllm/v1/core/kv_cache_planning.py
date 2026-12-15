@@ -1404,6 +1404,7 @@ def plan_kv_cache(
         hisparse_host_num_blocks=host_pool.hisparse_host_num_blocks,
         hisparse_host_block_stride=host_pool.hisparse_host_block_stride,
         hisparse_shared_host_pool=host_pool.hisparse_shared_host_pool,
+        hisparse_host_pool_session=host_pool.hisparse_host_pool_session,
     )
     kv_tp_replicas = kv_cache_groups_tp_replicas(
         global_kv_cache_groups,

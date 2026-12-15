@@ -74,9 +74,10 @@ pytestmark = pytest.mark.cpu_test
 
 
 @pytest.mark.parametrize("gpu_block_size", [32, 64])
-@pytest.mark.parametrize("shared_host_pool", [False, True])
+@pytest.mark.parametrize("tp_size,dp_size", [(1, 1), (2, 1), (1, 2), (1, 4)])
+@pytest.mark.parametrize("head_size", [576, 568])
 def test_hisparse_hma_uses_resolved_gpu_block_size(
-    monkeypatch, gpu_block_size, shared_host_pool
+    monkeypatch, tmp_path, gpu_block_size, tp_size, dp_size, head_size
 ):
     monkeypatch.setattr(
         current_platform,
@@ -88,7 +89,7 @@ def test_hisparse_hma_uses_resolved_gpu_block_size(
             MLAAttentionSpec(
                 block_size=gpu_block_size,
                 num_kv_heads=1,
-                head_size=576,
+                head_size=head_size,
                 dtype=torch.bfloat16,
                 cache_role=SparseCacheRole.SPARSE,
                 is_index_group_leader=True,
@@ -104,18 +105,26 @@ def test_hisparse_hma_uses_resolved_gpu_block_size(
             )
         ),
     }
+    shared_host_pool = tp_size > 1 or dp_size > 1
+    key = "dp_shared_host_pool_gib" if dp_size > 1 else "host_pool_gib"
+    transfer = KVTransferConfig(
+        kv_connector="HiSparseConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={key: 1},
+    )
     config = SimpleNamespace(
+        kv_transfer_config=transfer,
         attention_config=SimpleNamespace(hisparse_config=HiSparseConfig()),
         model_config=SimpleNamespace(
             hf_text_config=SimpleNamespace(index_topk=128),
             max_model_len=gpu_block_size,
         ),
         parallel_config=SimpleNamespace(
-            tensor_parallel_size=2 if shared_host_pool else 1,
+            tensor_parallel_size=tp_size,
             pipeline_parallel_size=1,
             prefill_context_parallel_size=1,
             decode_context_parallel_size=1,
-            world_size=2 if shared_host_pool else 1,
+            world_size=tp_size,
             distributed_executor_backend="mp",
         ),
         cache_config=SimpleNamespace(
@@ -124,11 +133,16 @@ def test_hisparse_hma_uses_resolved_gpu_block_size(
             get_resolved_kv_cache_layout=lambda: KVCacheLayout.BLHNC,
         ),
     )
-    monkeypatch.setattr(
-        kv_cache_planning, "get_hisparse_host_pool_bytes", lambda _: 2**30
-    )
+    groups = get_hisparse_kv_cache_groups(config, specs)
+    assert groups is not None
+    if dp_size > 1:
+        with pytest.raises(ValueError, match="one local multiprocess DP launch"):
+            kv_cache_planning.get_kv_cache_config_from_groups(
+                config, groups, num_blocks=7
+            )
+        transfer.set_hisparse_host_pool_session(str(tmp_path), dp_size - 1, dp_size)
     cache_config = kv_cache_planning.get_kv_cache_config_from_groups(
-        config, get_hisparse_kv_cache_groups(config, specs), num_blocks=7
+        config, groups, num_blocks=7
     )
     assert cache_config.num_blocks == 7
     assert cache_config.hisparse_host_num_blocks is not None
@@ -154,6 +168,41 @@ def test_hisparse_hma_uses_resolved_gpu_block_size(
     assert host_tensor.layer_stride == (
         host_spec.page_size_bytes * cache_config.hisparse_host_num_blocks
     )
+    assert host_tensor.offset == 0
+    assert (
+        host_tensor.size
+        <= expected_host_stride * cache_config.hisparse_host_num_blocks
+        <= 2**30
+    )
+    session = cache_config.hisparse_host_pool_session
+    if dp_size > 1:
+        assert session is not None
+        assert (session.dp_rank, session.dp_size) == (dp_size - 1, dp_size)
+        # Mapping padding can cover the budget while a layer still has an
+        # invalid stride. The first layer is aligned, only the second is not.
+        if head_size == 568:
+            second = replace(host_spec, block_stride_alignment=2048)
+            first = replace(host_spec, head_size=576)
+            mixed = replace(
+                host_group, kv_cache_specs={"first": first, "second": second}
+            )
+            with pytest.raises(ValueError, match="host layer second has block stride"):
+                kv_cache_planning.get_kv_cache_config_from_groups(
+                    config,
+                    [mixed, indexer_group, *auxiliary_groups],
+                    num_blocks=7,
+                )
+        # A backend may require more padding than the shared mapping provides.
+        oversized = replace(host_spec, block_stride_alignment=2 * expected_host_stride)
+        padded = replace(host_group, kv_cache_specs={host_tensor.layers[0]: oversized})
+        with pytest.raises(ValueError, match="shared host stride"):
+            kv_cache_planning.get_kv_cache_config_from_groups(
+                config,
+                [padded, indexer_group, *auxiliary_groups],
+                num_blocks=7,
+            )
+    else:
+        assert session is None
     assert host_group.block_size == gpu_block_size
     assert indexer_group.block_size == gpu_block_size
     host_specs = host_group.kv_cache_specs
@@ -299,8 +348,9 @@ def test_hisparse_sparse_full_attention_owns_rank_local_complete_kv(monkeypatch)
         (-1, 657, True),
     ],
 )
+@pytest.mark.parametrize("shared", [False, True])
 def test_hisparse_pool_must_fit_max_model_len(
-    monkeypatch, max_model_len, num_gpu_blocks, ok
+    monkeypatch, tmp_path, max_model_len, num_gpu_blocks, ok, shared
 ):
     """Each device group takes its own blocks from HiSparse's shared GPU pool,
     so a pool that fits only the indexer pages must be rejected at startup.
@@ -338,6 +388,13 @@ def test_hisparse_pool_must_fit_max_model_len(
             )
         )
     config = VllmConfig(model_config=ModelConfig(max_model_len=max_model_len))
+    if shared:
+        config.kv_transfer_config = KVTransferConfig(
+            kv_connector="HiSparseConnector",
+            kv_role="kv_both",
+            kv_connector_extra_config={"dp_shared_host_pool_gib": 1},
+        )
+        config.kv_transfer_config.set_hisparse_host_pool_session(str(tmp_path), 1, 2)
     config.scheduler_config.max_num_batched_tokens = 2048
     # Async scheduling doubles the in-flight window, and with it the bound.
     config.scheduler_config.async_scheduling = False
@@ -354,7 +411,10 @@ def test_hisparse_pool_must_fit_max_model_len(
     }
 
     if ok:
-        get_kv_cache_configs(config, [specs], [2**34])
+        scheduler, (worker,) = plan_kv_cache(config, [specs], [2**34])
+        session = worker.hisparse_host_pool_session
+        assert (session is not None) == shared
+        assert scheduler.hisparse_host_pool_session == session
     else:
         with pytest.raises(ValueError, match="max seq len"):
             get_kv_cache_configs(config, [specs], [2**34])

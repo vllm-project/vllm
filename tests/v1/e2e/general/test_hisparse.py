@@ -12,6 +12,7 @@ from tests.utils import create_new_process_for_each_test
 from vllm.config import AttentionConfig, HiSparseConfig, KVTransferConfig
 from vllm.distributed.kv_transfer.kv_connector.v1.hisparse.connector import (
     HiSparseConnector,
+    fence_hisparse_host_blocks,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.hisparse.worker import (
     HiSparseConnectorWorker,
@@ -257,9 +258,36 @@ def test_hisparse_write_back_and_prefix_restore(
             finally:
                 full_replay_pending = False
 
+        fenced_draft = False
+
         def finish_previous_step():
-            nonlocal draft_check_pending
-            original_finish_previous_step()
+            nonlocal draft_check_pending, fenced_draft
+            if draft_check_pending and not with_offloading and not fenced_draft:
+                # The standalone RPC can run before start_step. Observe both
+                # paths on the same draft rows and check there is just one DMA.
+                device = engine_core.model_executor.driver_worker.worker
+                enqueue = worker._enqueue_row_dma
+                synchronize = device.synchronize_device
+                order = []
+
+                def record_dma(layers, *args, **kwargs):
+                    enqueue(layers, *args, **kwargs)
+                    order.append("draft")
+
+                def record_sync():
+                    synchronize()
+                    order.append("fence")
+
+                assert worker._draft_mirror_pending
+                with monkeypatch.context() as observer, gpu_sync_allowed():
+                    observer.setattr(worker, "_enqueue_row_dma", record_dma)
+                    observer.setattr(device, "synchronize_device", record_sync)
+                    fence_hisparse_host_blocks(device)
+                    original_finish_previous_step()
+                assert order == ["draft", "fence"]
+                fenced_draft = True
+            else:
+                original_finish_previous_step()
             if draft_check_pending:
                 draft_check_pending = False
                 check_host_rows(draft_layers, "draft")
@@ -272,6 +300,7 @@ def test_hisparse_write_back_and_prefix_restore(
         assert full_graph_calls > 0
         assert verified_rows["target"] > 0
         assert verified_rows["draft"] > 0
+        assert fenced_draft == (not with_offloading)
         assert copied_nonzero_kv
 
         runner.generate_greedy(pressure, max_tokens=8)

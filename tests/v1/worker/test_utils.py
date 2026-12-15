@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import mmap
+import multiprocessing
 from collections import deque
 from contextlib import nullcontext
 from types import SimpleNamespace
@@ -14,7 +15,14 @@ import torch
 import vllm.v1.attention.backends.mla.index_group as index_group_module
 import vllm.v1.hisparse.runtime as hisparse_runtime_module
 from tests.v1.core.utils import new_kv_cache_group
-from vllm.config import CacheConfig, CUDAGraphMode
+from vllm.config import (
+    CacheConfig,
+    CUDAGraphMode,
+    DeviceConfig,
+    ParallelConfig,
+    VllmConfig,
+)
+from vllm.config.kv_transfer import HiSparseHostPoolSession
 from vllm.config.mamba import MambaBackendEnum, MambaConfig
 from vllm.distributed.kv_transfer.kv_connector.v1.hisparse import (
     worker as hisparse_worker_module,
@@ -41,7 +49,9 @@ from vllm.v1.hisparse.types import HiSparsePageTransfer, HiSparseRowMirror
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     KVCacheLayout,
+    KVCacheTensor,
     MambaSpec,
+    MLAAttentionSpec,
 )
 from vllm.v1.worker.replayssm_utils import (
     assign_replayssm_decode_planners,
@@ -516,6 +526,7 @@ def test_shared_host_pool_registers_layer_spans_in_one_backing(monkeypatch):
     )
     config = SimpleNamespace(
         hisparse_shared_host_pool=True,
+        hisparse_host_pool_session=None,
         hisparse_host_num_blocks=4,
         hisparse_host_block_stride=16,
         kv_cache_tensors=[
@@ -538,6 +549,178 @@ def test_shared_host_pool_registers_layer_spans_in_one_backing(monkeypatch):
     assert backing.numel() == 44
     assert backing.data_ptr() == region.base_tensor.data_ptr()
     assert pool.registered is region.base_tensor
+
+
+def _write_dp_host_region(config, rank, barrier):
+    pool = hisparse_runtime_module.HiSparseHostPool(
+        VllmConfig(device_config=DeviceConfig(device="cpu")), config
+    )
+    barrier.wait(timeout=60)
+    region = pool._open_shared_host_region()
+    try:
+        region.base_tensor[rank] = 17 + rank
+    finally:
+        region.cleanup()
+
+
+@pytest.mark.skip_global_cleanup
+def test_hisparse_unregistration_failure_keeps_mapping_until_retry(
+    tmp_path, monkeypatch
+):
+    page = mmap.PAGESIZE
+    region = hisparse_runtime_module.SharedOffloadRegion(
+        engine_id="",
+        mmap_path=str(tmp_path / "kv"),
+        num_chunks=1,
+        rank=None,
+        kv_bytes_per_chunk=page,
+        cpu_page_size=page,
+    )
+    pins = [region.base_tensor]
+    device = MagicMock(spec=HiSparseBackend)
+    device.unpin_tensor.side_effect = [RuntimeError("busy"), None]
+    monkeypatch.setattr(hisparse_runtime_module, "get_hisparse_backend", lambda: device)
+    monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
+    hisparse_runtime_module.release_pinned_state(pins, region)
+    assert pins == [region.base_tensor]
+    hisparse_runtime_module.release_pinned_state(pins, region)
+    assert pins == []
+    with pytest.raises(RuntimeError, match="released"):
+        _ = region.base_tensor
+
+
+def _dp_host_cache_config(tmp_path):
+    spec = MLAAttentionSpec(
+        block_size=1, num_kv_heads=1, head_size=1024, dtype=torch.uint8
+    )
+    layers = ["first", "second"]
+    return KVCacheConfig(
+        num_blocks=2,
+        kv_cache_tensors=[
+            KVCacheTensor(
+                size=4096,
+                layers=layers,
+                layer_stride=2048,
+                block_stride=1024,
+                host_resident=True,
+            ),
+        ],
+        kv_cache_groups=[new_kv_cache_group(layers, spec, host_resident=True)],
+        hisparse_host_num_blocks=2,
+        hisparse_host_block_stride=mmap.PAGESIZE,
+        hisparse_host_pool_session=HiSparseHostPoolSession(str(tmp_path), 0, 2),
+        hisparse_shared_host_pool=True,
+    )
+
+
+@pytest.mark.skip_global_cleanup
+def test_dp_host_region_requires_backend_support_before_mmap(tmp_path, monkeypatch):
+    backend = HiSparseBackend()
+    monkeypatch.setattr(
+        hisparse_runtime_module, "get_hisparse_backend", lambda: backend
+    )
+    worker = VllmConfig(
+        device_config=DeviceConfig(device="cpu"),
+        parallel_config=ParallelConfig(
+            tensor_parallel_size=2, distributed_executor_backend="mp"
+        ),
+    )
+    pool = hisparse_runtime_module.HiSparseHostPool(
+        worker, _dp_host_cache_config(tmp_path)
+    )
+    with pytest.raises(ValueError, match="does not support.*TP=2"):
+        pool.allocate(4096)
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.skip_global_cleanup
+@pytest.mark.parametrize("orphan", ["host-kv.layout", "host-kv.mmap"])
+def test_dp_host_region_rejects_incomplete_backing(tmp_path, orphan):
+    pool = hisparse_runtime_module.HiSparseHostPool(
+        VllmConfig(device_config=DeviceConfig(device="cpu")),
+        _dp_host_cache_config(tmp_path),
+    )
+    path = tmp_path / orphan
+    path.write_text("incomplete")
+    with pytest.raises(RuntimeError, match="backing is incomplete"):
+        pool._open_shared_host_region()
+    assert path.read_text() == "incomplete"
+
+
+@pytest.mark.skip_global_cleanup
+@pytest.mark.parametrize("fails", [False, True])
+def test_dp_host_region_whole_mapping_registration(tmp_path, monkeypatch, fails):
+    device = MagicMock(spec=HiSparseBackend)
+    device.supports_node_host_pool.return_value = True
+    device.pin_shared_host_region.return_value = True
+    monkeypatch.setattr(hisparse_runtime_module, "get_hisparse_backend", lambda: device)
+    monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
+    host = hisparse_runtime_module.HiSparseHostPool(
+        VllmConfig(device_config=DeviceConfig(device="cpu")),
+        _dp_host_cache_config(tmp_path),
+    )
+    region = host._open_shared_host_region()
+    cleanup = MagicMock(wraps=region.cleanup)
+    monkeypatch.setattr(region, "cleanup", cleanup)
+    monkeypatch.setattr(host, "_open_shared_host_region", lambda: region)
+    if fails:
+        device.pin_shared_host_region.side_effect = RuntimeError("registration failed")
+        with pytest.raises(RuntimeError, match="registration failed"):
+            host.allocate(4096)
+        assert host.backing is host.shared_region is None
+        device.unpin_tensor.assert_not_called()
+    else:
+        host.allocate(4096)
+        assert len(host.pinned) == 1 and host.pinned[0] is host.registered
+        hisparse_runtime_module.release_pinned_state(host.pinned, host.shared_region)
+        device.unpin_tensor.assert_called_once_with(host.registered)
+    device.pin_tensor.assert_not_called()
+    cleanup.assert_called_once_with()
+
+
+@pytest.mark.skip_global_cleanup
+def test_dp_host_region_survives_creating_worker_and_rejects_layout_mismatch(
+    tmp_path, monkeypatch
+):
+    """Workers racing to open the region share bytes, including late joiners."""
+    config = _dp_host_cache_config(tmp_path)
+    ctx = multiprocessing.get_context("spawn")
+    start = ctx.Barrier(2)
+    workers = [
+        ctx.Process(target=_write_dp_host_region, args=(config, rank, start))
+        for rank in range(2)
+    ]
+    try:
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join(timeout=90)
+            assert worker.exitcode == 0
+    finally:
+        for worker in workers:
+            if worker.is_alive():
+                worker.kill()
+                worker.join()
+    device = MagicMock(spec=HiSparseBackend)
+    device.supports_node_host_pool.return_value = True
+    device.pin_shared_host_region.return_value = False
+    monkeypatch.setattr(hisparse_runtime_module, "get_hisparse_backend", lambda: device)
+    monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
+    host = hisparse_runtime_module.HiSparseHostPool(
+        VllmConfig(device_config=DeviceConfig(device="cpu")), config
+    )
+    try:
+        assert host.allocate(4096)[:2].tolist() == [17, 18]
+        assert host.allocate(4096).data_ptr() == host.registered.data_ptr()
+        assert [
+            call.args[0].data_ptr() for call in device.pin_tensor.call_args_list
+        ] == [tensor.data_ptr() for tensor in host.pinned]
+        assert sum(tensor.nbytes for tensor in host.pinned) == host.registered.nbytes
+    finally:
+        hisparse_runtime_module.release_pinned_state(host.pinned, host.shared_region)
+    config.kv_cache_tensors[0].layers.reverse()
+    with pytest.raises(ValueError, match="different KV layouts"):
+        host._open_shared_host_region()
 
 
 @pytest.mark.parametrize(
@@ -650,12 +833,13 @@ def test_copy_kv_cache_blocks_inplace_cuda_unaligned_blocks():
     torch.testing.assert_close(cache, expected)
 
 
-@pytest.mark.parametrize("shared,rank", [(False, 0), (True, 0), (True, 1)])
+@pytest.mark.parametrize("world_size,rank", [(0, 0), (1, 0), (2, 0), (2, 1)])
 @pytest.mark.parametrize("has_copies", [False, True])
 def test_hisparse_host_copy_waits_for_writes_on_writer_only(
-    monkeypatch, shared, rank, has_copies
+    monkeypatch, world_size, rank, has_copies
 ):
     """Host CoW must read completed writes; shared non-writers only barrier."""
+    shared = world_size > 0
     worker = _make_hisparse_worker()
     cache = torch.zeros((2, 1, 1))
     worker.host_caches = [cache]
@@ -666,7 +850,9 @@ def test_hisparse_host_copy_waits_for_writes_on_writer_only(
     event.synchronize.side_effect = lambda: cache[0].fill_(7)
     barrier = MagicMock()
     monkeypatch.setattr(
-        hisparse_worker_module, "get_tp_group", lambda: SimpleNamespace(barrier=barrier)
+        hisparse_worker_module,
+        "get_tp_group",
+        lambda: SimpleNamespace(world_size=world_size, barrier=barrier),
     )
     copies = [KVCacheBlockCopy(0, 1)] if has_copies else []
 
@@ -675,7 +861,7 @@ def test_hisparse_host_copy_waits_for_writes_on_writer_only(
     writes = has_copies and (not shared or rank == 0)
     assert cache[1].item() == (7 if writes else 0)
     assert event.synchronize.call_count == int(writes)
-    assert barrier.call_count == int(shared and has_copies)
+    assert barrier.call_count == int(world_size > 1 and has_copies)
     assert worker._completed_host_copy_dst_ids == ([1] if has_copies else [])
 
 
@@ -1300,7 +1486,7 @@ def test_hisparse_shared_host_block_copy_has_one_writer(
     previous_event = MagicMock()
     copies = (KVCacheBlockCopy(0, 1),)
     copy_blocks = MagicMock()
-    tp_group = MagicMock()
+    tp_group = MagicMock(world_size=2)
     monkeypatch.setattr(hisparse_worker_module, "get_tp_group", lambda: tp_group)
     monkeypatch.setattr(
         hisparse_worker_module, "copy_kv_cache_blocks_inplace", copy_blocks

@@ -6,7 +6,7 @@ from __future__ import annotations
 import math
 from collections.abc import Container, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from enum import IntEnum, StrEnum, unique
+from enum import Enum, IntEnum, StrEnum, auto, unique
 from fractions import Fraction
 from functools import cached_property
 from math import prod
@@ -28,6 +28,7 @@ from vllm.v1.kv_cache_layout import (
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
+    from vllm.config.kv_transfer import HiSparseHostPoolSession
     from vllm.v1.attention.backend import MultipleOf
     from vllm.v1.core.single_type_kv_cache_manager import SingleTypeKVCacheManager
 
@@ -766,6 +767,13 @@ class KVCacheTensor:
     host_resident: bool = False
 
 
+class HostAllocationStatus(Enum):
+    """Shared host allocation outcomes when no blocks were granted."""
+
+    DEFERRED = auto()  # A pending demand or return may still make progress.
+    INSUFFICIENT = auto()  # The current demand cannot be met.
+
+
 class KVCacheGroupRole(StrEnum):
     DEFAULT = "default"
     HISPARSE_INDEXER = "hisparse_indexer"
@@ -982,7 +990,10 @@ class KVCacheConfig:
     """Physical bytes between consecutive HiSparse host blocks."""
 
     hisparse_shared_host_pool: bool = False
-    """Whether local TP ranks share one physical HiSparse host pool."""
+    """Whether to map shared host storage, including DP pools with TP=1."""
+
+    hisparse_host_pool_session: HiSparseHostPoolSession | None = None
+    """Shared host storage and allocator coordinates for this DP replica."""
 
     kv_tp_replicas: int = 1
     """Consecutive TP ranks holding identical KV for every layer (1: none)."""

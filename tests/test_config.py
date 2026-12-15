@@ -1021,6 +1021,85 @@ def test_hisparse_rejects_full_cudagraph_mode(monkeypatch):
         )
 
 
+@pytest.mark.parametrize(
+    "extra, expected",
+    [
+        ({"host_pool_gib": 2}, (False, 2)),
+        ({"dp_shared_host_pool_gib": 3.5}, (True, 3.5)),
+        ({}, None),
+        ({"dp_shared_host_pool_gib": 1, "host_pool_gib": 1}, None),
+        ({"dp_shared_host_pool_gib": 0}, None),
+        ({"dp_shared_host_pool_gib": -1}, None),
+        ({"dp_shared_host_pool_gib": True}, None),
+        ({"dp_shared_host_pool_gib": "invalid"}, None),
+        ({"dp_shared_host_pool_gib": float("nan")}, None),
+        ({"dp_shared_host_pool_gib": float("inf")}, None),
+    ],
+)
+def test_hisparse_host_pool_budget(extra, expected):
+    from vllm.config.kv_transfer import hisparse_host_pool_gib
+
+    transfer = KVTransferConfig(
+        kv_connector="HiSparseConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config=extra,
+    )
+    if expected is None:
+        with pytest.raises(ValueError):
+            hisparse_host_pool_gib(transfer)
+    else:
+        assert (
+            transfer.uses_dp_shared_host_pool(),
+            hisparse_host_pool_gib(transfer),
+        ) == expected
+
+
+def test_hisparse_shared_host_pool_requires_local_dp(monkeypatch):
+    monkeypatch.setattr(
+        current_platform,
+        "get_hisparse_backend_cls",
+        lambda: "vllm.v1.hisparse.backend.CUDAHiSparseBackend",
+    )
+    transfer = KVTransferConfig(
+        kv_connector="HiSparseConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={"dp_shared_host_pool_gib": 1},
+    )
+    with pytest.raises(ValueError, match="at least two local MP DP ranks"):
+        VllmConfig(kv_transfer_config=transfer)
+
+
+def test_hisparse_multi_connector_only_supports_per_replica_pools():
+    from vllm.config.kv_transfer import hisparse_host_pool_gib
+
+    transfer = KVTransferConfig(
+        kv_connector="MultiConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={
+            "connectors": [
+                {
+                    "kv_connector": "HiSparseConnector",
+                    "kv_connector_extra_config": {"host_pool_gib": 1},
+                }
+            ]
+        },
+    )
+    assert not transfer.uses_dp_shared_host_pool()
+    assert hisparse_host_pool_gib(transfer) == 1
+    child = transfer.kv_connector_extra_config["connectors"][0]
+    child["kv_connector_extra_config"] = {"dp_shared_host_pool_gib": 1}
+    with pytest.raises(ValueError, match="standalone HiSparseConnector"):
+        hisparse_host_pool_gib(transfer)
+
+
+@pytest.mark.parametrize("rank, world_size", [(-1, 2), (2, 2), (0, 1)])
+def test_hisparse_host_pool_session_invalid_rank(tmp_path, rank, world_size):
+    from vllm.config.kv_transfer import HiSparseHostPoolSession
+
+    with pytest.raises(ValueError, match="DP host pool"):
+        HiSparseHostPoolSession(str(tmp_path), rank, world_size)
+
+
 def test_hisparse_rejects_disabled_hybrid_kv_cache_manager(monkeypatch):
     monkeypatch.setattr(
         current_platform,
@@ -1261,6 +1340,7 @@ def test_hisparse_auto_total_host_mem_gib_composes_with_pd_connector(
         "OffloadingConnector",
     ]
     assert built[0]["kv_role"] == "kv_consumer"
+    assert "_hisparse_host_pool_session" not in built[0]
     assert built[0]["kv_connector_extra_config"] == {"backends": ["UCX"]}
 
 

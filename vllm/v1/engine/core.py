@@ -75,7 +75,11 @@ from vllm.v1.core.kv_cache_utils import (
     resolve_kv_cache_block_sizes,
     update_kv_cache_capacity,
 )
-from vllm.v1.core.sched.interface import PauseState, SchedulerInterface
+from vllm.v1.core.sched.interface import (
+    PauseState,
+    SchedulerInterface,
+    SupportsHostBlockReclamation,
+)
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.single_type_kv_cache_manager import (
     FullAttentionManager,
@@ -128,6 +132,9 @@ from vllm.version import __version__ as VLLM_VERSION
 
 logger = init_logger(__name__)
 
+# Bound idle response latency. Preemption depends only on allocator replies.
+_HOST_POOL_POLL_INTERVAL_S = 0.1
+
 
 HANDSHAKE_TIMEOUT_MINS = 5
 
@@ -136,6 +143,8 @@ _R = TypeVar("_R")  # Return type for collective_rpc
 
 class EngineCore:
     """Inner loop of vLLM's Engine."""
+
+    _idle_input_timeout: float | None = None
 
     def __init__(
         self,
@@ -270,9 +279,7 @@ class EngineCore:
                 num_lookahead_tokens=vllm_config.num_hash_lookahead_tokens,
             )
 
-        self.step_fn = (
-            self.step if self.batch_queue is None else self.step_with_batch_queue
-        )
+        self._configure_step_fn(kv_cache_config)
         scheduler_config = vllm_config.scheduler_config
         self.async_scheduling = scheduler_config.async_scheduling
         self.prefill_schedule_interval = scheduler_config.prefill_schedule_interval
@@ -291,6 +298,17 @@ class EngineCore:
         # Enable environment variable cache (e.g. assume no more
         # environment variable overrides after this point)
         enable_envs_cache()
+
+    def _configure_step_fn(self, kv_cache_config: KVCacheConfig) -> None:
+        self.step_fn = (
+            self.step if self.batch_queue is None else self.step_with_batch_queue
+        )
+        if kv_cache_config.hisparse_host_pool_session is not None:
+            if not isinstance(self.scheduler, SupportsHostBlockReclamation):
+                raise TypeError("Scheduler must support shared host block reclamation")
+            self._host_reclaimer = self.scheduler
+            self._idle_input_timeout = _HOST_POOL_POLL_INTERVAL_S
+            self.step_fn = self._step_with_host_reclamation
 
     @instrument(span_name="Prepare model")
     def _initialize_kv_caches(self, vllm_config: VllmConfig) -> KVCacheConfig:
@@ -758,10 +776,37 @@ class EngineCore:
             if draft_token_ids is not None:
                 self.scheduler.update_draft_token_ids(draft_token_ids)
 
-    def step_with_batch_queue(
+    def _has_pending_batches(self) -> bool:
+        return bool(self.batch_queue) or self.deferred_step is not None
+
+    def _finish_host_block_reclamation(self) -> None:
+        assert not self._has_pending_batches()
+        self.model_executor.collective_rpc(self._host_reclaimer.host_block_fence)
+        self._host_reclaimer.finish_host_block_reclamation()
+
+    def _step_with_host_reclamation(
         self,
     ) -> tuple[dict[int, EngineCoreOutputs] | None, bool]:
+        needs_fence = self._host_reclaimer.prepare_host_block_reclamation()
+        if needs_fence and not self._has_pending_batches():
+            self._finish_host_block_reclamation()
+            needs_fence = False
+        if self.batch_queue is None:
+            return self.step()
+        # Returning model_executed=False still drives the matching MoE dummy pass.
+        result = self.step_with_batch_queue(allow_scheduling=not needs_fence)
+        if needs_fence and not self._has_pending_batches():
+            # Finish the recall before idle callbacks can reset the prefix cache.
+            self._finish_host_block_reclamation()
+        return result
+
+    def step_with_batch_queue(
+        self, *, allow_scheduling: bool = True
+    ) -> tuple[dict[int, EngineCoreOutputs] | None, bool]:
         """Schedule and execute batches with the batch queue.
+
+        With allow_scheduling=False, consume one queued result and submit any
+        deferred sampling it unblocks. No new batch is scheduled.
         Note that if nothing to output in this step, None is returned.
 
         The execution flow is as follows:
@@ -784,7 +829,11 @@ class EngineCore:
 
         model_executed = False
         # Workers need a deferred step's sample_tokens() before the next step.
-        if self.deferred_step is None and self.scheduler.should_schedule():
+        if (
+            allow_scheduling
+            and self.deferred_step is None
+            and self.scheduler.should_schedule()
+        ):
             scheduler_output = self.scheduler.schedule(self._should_throttle_prefills())
             with self.log_error_detail(scheduler_output):
                 exec_future = self.model_executor.execute_model(
@@ -1686,7 +1735,13 @@ class EngineCoreProc(EngineCore):
         return init_message.addresses
 
     @staticmethod
-    def run_engine_core(*args, dp_rank: int = 0, local_dp_rank: int = 0, **kwargs):
+    def run_engine_core(
+        *args,
+        dp_rank: int = 0,
+        local_dp_rank: int = 0,
+        hisparse_pool_dir: str | None = None,
+        **kwargs,
+    ):
         """Launch EngineCore busy loop in background process."""
         vllm_config: VllmConfig = kwargs["vllm_config"]
         if logging_config := getattr(vllm_config, "logging_config", None):
@@ -1770,6 +1825,12 @@ class EngineCoreProc(EngineCore):
             signal.signal(signal.SIGINT, signal_handler)
 
             parallel_config.data_parallel_index = dp_rank
+            if hisparse_pool_dir is not None:
+                transfer = vllm_config.kv_transfer_config
+                assert transfer is not None
+                transfer.set_hisparse_host_pool_session(
+                    hisparse_pool_dir, dp_rank, parallel_config.data_parallel_size
+                )
             if data_parallel and vllm_config.model_config.is_moe:
                 # Set data parallel rank for this engine process.
                 parallel_config.data_parallel_rank = dp_rank
@@ -1905,12 +1966,21 @@ class EngineCoreProc(EngineCore):
                     logger.debug("EngineCore waiting for work.")
                     waited = True
             block = self.process_input_queue_block
+            # Control messages can keep the queue from ever timing out.
+            # Check for recalls before each idle wait, including after a wakeup.
+            poll_host = block and self._idle_input_timeout is not None
+            if poll_host and self._host_reclaimer.prepare_host_block_reclamation():
+                self._finish_host_block_reclamation()
             try:
                 with get_watch_dog().disable():
-                    req = self.input_queue.get(block=block)
-                self._handle_client_request(*req)
+                    req = self.input_queue.get(
+                        block=block, timeout=self._idle_input_timeout
+                    )
             except queue.Empty:
+                if poll_host:
+                    continue
                 break
+            self._handle_client_request(*req)
             if not block:
                 break
 
