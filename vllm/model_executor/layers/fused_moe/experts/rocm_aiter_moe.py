@@ -852,16 +852,6 @@ class AiterFp8ChannelExperts(AiterExperts):
         _write_moe_output(output, result)
 
 
-@lru_cache(maxsize=1)
-def _aiter_has_a8w4_gfx942() -> bool:
-    """Whether this AITER build has the gfx942 a8w4 (MXFP8 x MXFP4) MoE."""
-    try:
-        from aiter.ops.shuffle import shuffle_weight_a8w4_gfx942  # noqa: F401
-    except ImportError:
-        return False
-    return True
-
-
 class AiterMxfp4Experts(AiterExperts):
     """MXFP4 weights with AITER's default activation policy, or separated
     MXFP4 activations. gfx950 (not gfx1250), and gfx942 for SiTU a16w4/a8w4."""
@@ -1065,13 +1055,10 @@ class AiterMxfp4Experts(AiterExperts):
         from vllm.platforms.rocm import on_gfx942
 
         if on_gfx942():
-            situv2 = rocm_aiter_ops.get_fused_moe_situv2_activation()
             if moe_config.activation != MoEActivation.SITU:
                 return False, "gfx942 AITER MXFP4 MoE supports only SiTU"
-            if situv2 == "a4w4":
+            if rocm_aiter_ops.get_fused_moe_situv2_activation() == "a4w4":
                 return False, "gfx942 has no AITER a4w4 SiTUv2 kernels"
-            if situv2 == "a8w4" and not _aiter_has_a8w4_gfx942():
-                return False, "gfx942 a8w4 needs AITER with ROCm/aiter#6247"
         executed_key = cls.executed_activation_key(weight_key, activation_key)
         # This class also implements the distinct MXFP4-activation backend.
         if executed_key != kMxfp4Dynamic:
