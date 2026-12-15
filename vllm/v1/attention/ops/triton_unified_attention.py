@@ -37,12 +37,12 @@ float8_info = torch.finfo(current_platform.fp8_dtype())
 # Longest per-request query (e.g. 1 + num_speculative_tokens) run by split-K.
 MAX_3D_QUERY_LEN = 8
 
-# RDNA launch tuning: TRITON_ATTN's launch configs for gfx1201 (RDNA4) and gfx1100
-# (RDNA3).
-is_gfx1201 = is_gfx1100 = False
+# ROCm launch tuning for gfx950 (CDNA4), gfx1201 (RDNA4), and gfx1100 (RDNA3).
+is_gfx1201 = is_gfx1100 = is_gfx950 = False
 if current_platform.is_rocm():
-    from vllm.platforms.rocm import on_gfx1100, on_gfx1201
+    from vllm.platforms.rocm import on_gfx950, on_gfx1100, on_gfx1201
 
+    is_gfx950 = on_gfx950()
     is_gfx1201 = on_gfx1201()
     is_gfx1100 = on_gfx1100()
 
@@ -1149,43 +1149,6 @@ def unified_attention(
     launch_num_stages: int | None = None
     tuned_prefill_tile: int | None = None
 
-    # On gfx950, causal multi-token short queries on the 3D split-K path whose
-    # query-head rows exceed the default BLOCK_M=16 tile (e.g. spec-decode
-    # verify Q=4..8, GQA=8 -> 32..64 rows) launch 2-4 Q blocks per sequence
-    # under BLOCK_M=16 (BLOCK_Q=2), re-reading KV per Q block and tripping
-    # seq_threshold_3D early (e.g. B >= 33 at Q=8, threshold=128). Promoting to
-    # BLOCK_M=64 (BLOCK_Q=8) folds each sequence into one Q block and keeps
-    # larger batches on the 3D split-K path (~1.7-1.8x faster on MI350X at
-    # B=36..64, Q=8, GQA=8). Keep 2D launches (where fewer Q blocks reduce CU
-    # occupancy) and shapes that already fit in BLOCK_M=16 on the default tile.
-    if (
-        current_platform.is_rocm()
-        and not is_batch_invariant
-        and 1 < max_seqlen_q <= MAX_3D_QUERY_LEN
-        and num_queries_per_kv <= 8
-        and max_seqlen_q * num_queries_per_kv > BLOCK_M
-        and head_size <= 128
-        and q.element_size() == 2
-        and use_causal
-        and not use_per_seq_causal
-        and not use_mm_prefix
-        and seq_threshold_3D is not None
-        and num_par_softmax_segments is not None
-        and softmax_segm_output is not None
-        and softmax_segm_max is not None
-        and softmax_segm_expsum is not None
-        and softmax_segm_max.shape[0] >= q.shape[0]
-        and num_seqs * triton.cdiv(max_seqlen_q, 64 // num_queries_per_kv)
-        <= seq_threshold_3D
-    ):
-        from vllm.platforms.rocm import on_gfx950
-
-        if on_gfx950():
-            BLOCK_M = 64
-            BLOCK_Q = BLOCK_M // num_queries_per_kv
-            launch_num_warps = 4
-            launch_num_stages = 2
-
     # Prefill-shaped head_size 256 batches (diffusion-gemma canvas, gemma-4
     # sliding layers) are under-tiled by the decode defaults. BLOCK_M=32 is
     # ~2x faster on B200 (128 KV tile, 8 warps) and ~1.6x on B70 (4 warps:
@@ -1352,7 +1315,15 @@ def unified_attention(
         or num_seqs * triton.cdiv(max_seqlen_q, BLOCK_Q) > seq_threshold_3D
         or is_batch_invariant
     )
-    if use_3d and softmax_segm_max.shape[0] < q.shape[0]:
+    if (
+        use_3d
+        and min(
+            softmax_segm_output.shape[0],
+            softmax_segm_max.shape[0],
+            softmax_segm_expsum.shape[0],
+        )
+        < q.shape[0]
+    ):
         logger.debug_once("Split-K scratch rows < query tokens; using 2D.")
         use_3d = False
 
@@ -1468,6 +1439,48 @@ def unified_attention(
                 )
                 if config is not None:
                     TILE_SIZE_PREFILL, launch_num_warps, launch_num_stages = config
+
+    # CDNA4 (gfx950) launch tuning for multi-token short queries (e.g.
+    # spec-decode verify / draft blocks), after vLLM's 2D/3D choice so we never
+    # force short-context 2D batches onto split-K.
+    # - On 3D (grid_fill >= 64 -> >= 1024 WGs across 256 CUs at 16 segments)
+    #   with avg query-head rows > 16 and full or >= 2K window, BLOCK_M=64
+    #   folds 2-4 Q blocks per sequence into one (1.14x-1.47x at 2K-8K KV).
+    # - On 2D with fewer than 256 sequence/KV-head pairs, only fold the
+    #   grid when the average query spans more than three default Q blocks.
+    #   Otherwise Q=5/6 at GQA=8 loses too much parallelism on short contexts.
+    if (
+        is_gfx950
+        # The QQ-bias load masks columns only. Avoid adding padded query rows.
+        and not use_qq_bias
+        and not is_batch_invariant
+        and not use_td
+        and 1 < max_seqlen_q <= MAX_3D_QUERY_LEN
+        and num_queries_per_kv <= 8
+        and head_size <= 128
+        and q.element_size() == 2
+        and (sliding_window_val == 0 or sliding_window_val >= 2048)
+    ):
+        grid_fill = num_seqs * num_kv_heads
+        total_q_rows = q.shape[0] * num_queries_per_kv
+        if use_3d and grid_fill >= 64 and total_q_rows > num_seqs * 16:
+            BLOCK_M = 64
+            BLOCK_Q = BLOCK_M // num_queries_per_kv
+            total_num_q_blocks = q.shape[0] // BLOCK_Q + num_seqs
+        elif (
+            not use_3d
+            and grid_fill >= 128
+            and total_q_rows > num_seqs * 32
+            and (grid_fill >= 256 or q.shape[0] > 3 * BLOCK_Q * num_seqs)
+            # The block-table load reads a full tile, even on the last iteration.
+            and (block_table.shape[1] * block_size) % 64 == 0
+        ):
+            BLOCK_M = 64
+            BLOCK_Q = BLOCK_M // num_queries_per_kv
+            total_num_q_blocks = q.shape[0] // BLOCK_Q + num_seqs
+            TILE_SIZE_PREFILL = 64
+            launch_num_warps = 4
+            launch_num_stages = 2
 
     # With a sliding window, splitting the whole sequence into segments leaves
     # most of them outside the window once seq_len exceeds it. For a plain

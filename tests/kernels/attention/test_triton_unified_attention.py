@@ -67,6 +67,9 @@ def _launch_kwargs(
     window_aware_segments=True,
     num_query_heads=8,
     head_size=128,
+    block_size=128,
+    table_cols=1,
+    with_qq_bias=False,
 ):
     """Run the launcher with both kernels mocked. Returns the launch kwargs of
     kernel_unified_attention and of reduce_segments (None if not launched)."""
@@ -75,7 +78,9 @@ def _launch_kwargs(
         dtype=torch.bfloat16,
         device="cpu",
     )
-    cache = torch.empty((1, 128, 1, head_size), dtype=torch.bfloat16, device="cpu")
+    cache = torch.empty(
+        (1, block_size, 1, head_size), dtype=torch.bfloat16, device="cpu"
+    )
     kernel = MagicMock()
     reduce = MagicMock()
     monkeypatch.setattr(attention, "kernel_unified_attention", kernel)
@@ -87,12 +92,14 @@ def _launch_kwargs(
         torch.empty_like(query),
         torch.arange(num_seqs + 1, dtype=torch.int32, device="cpu") * query_len,
         query_len,
-        torch.full((num_seqs,), 128, dtype=torch.int32, device="cpu"),
-        128,
-        128**-0.5,
+        torch.full(
+            (num_seqs,), table_cols * block_size, dtype=torch.int32, device="cpu"
+        ),
+        table_cols * block_size,
+        head_size**-0.5,
         causal,
         window_size,
-        torch.zeros((num_seqs, 1), dtype=torch.int32, device="cpu"),
+        torch.zeros((num_seqs, table_cols), dtype=torch.int32, device="cpu"),
         0.0,
         None,
         None,
@@ -103,6 +110,9 @@ def _launch_kwargs(
         softmax_segm_max=scratch[1],
         softmax_segm_expsum=scratch[2],
         mm_prefix_range=mm_prefix,
+        qq_bias=torch.zeros((query_len, query_len), device="cpu")
+        if with_qq_bias
+        else None,
         chunk_lookback=chunk_lookback,
         rswa_prefix_lens=(
             torch.zeros(num_seqs, dtype=torch.int32, device="cpu")
@@ -171,12 +181,6 @@ def test_splitk_admission_preserves_decode_and_bounds_verification(
         options["mm_prefix"] = torch.zeros(
             (num_seqs, 1, 2), dtype=torch.int32, device="cpu"
         )
-    if current_platform.is_rocm():
-        from vllm.platforms import rocm as rocm_platform
-
-        # Keep the baseline admission table exercising default BLOCK_M=16
-        # (BLOCK_Q=2); gfx950's BLOCK_M=64 admission is tested separately below.
-        monkeypatch.setattr(rocm_platform, "on_gfx950", lambda: False)
     scratch = _scratch(options.pop("scratch_rows", num_seqs * query_len))
     assert _uses_splitk(monkeypatch, query_len, scratch, **options) is expected
 
@@ -1692,44 +1696,137 @@ def test_triton_unified_attn_window_aware_segments(
 @pytest.mark.parametrize(
     "is_gfx950,query_len,options,expect_bm64,expect_3d",
     [
-        # Qualifying causal 3D multi-token queries with q * nq > 16 on gfx950
-        # select BLOCK_M=64 (BLOCK_Q=8 for GQA=8), keeping B=8, Q=8 on 3D.
-        (True, 5, {"num_seqs": 4}, True, True),
-        (True, 8, {"num_seqs": 8}, True, True),
-        # Non-power-of-2 GQA ratio <= 8 and head_size <= 128 qualify (8*5=40 > 16).
-        (True, 8, {"num_seqs": 4, "num_query_heads": 5, "head_size": 96}, True, True),
-        # Shapes already fitting in BLOCK_M=16 (q * nq <= 16) stay on BLOCK_M=16.
-        (True, 2, {"num_seqs": 4}, False, True),
-        (True, 2, {"num_seqs": 4, "num_query_heads": 1}, False, True),
-        # 2D launches (exceeding seq_threshold_3D=8 or non-causal) keep BLOCK_M=16
-        # to avoid reducing CU occupancy on the 2D grid.
-        (True, 8, {"num_seqs": 9}, False, False),
-        (True, 8, {"num_seqs": 4, "causal": False}, False, False),
-        # Other non-qualifying cases keep default BLOCK_M=16.
-        (False, 8, {"num_seqs": 4}, False, False),
-        (True, 1, {"num_seqs": 4}, False, True),
-        (True, MAX_3D_QUERY_LEN + 1, {"num_seqs": 2}, False, False),
-        (True, 8, {"num_seqs": 2, "num_query_heads": 16}, False, False),
-        (True, 8, {"num_seqs": 2, "head_size": 256}, False, True),
-        (True, 8, {"num_seqs": 2, "batch_invariant": True}, False, False),
+        # 3D path (vLLM's unchanged threshold): grid_fill >= 64 and avg_q_rows > 16*B.
+        (True, 4, {"num_seqs": 64, "threshold": 128}, True, True),
+        (
+            True,
+            4,
+            {"num_seqs": 64, "threshold": 128, "window_size": (2047, 0)},
+            True,
+            True,
+        ),
+        (
+            True,
+            5,
+            {"num_seqs": 64, "threshold": 256, "num_query_heads": 5, "head_size": 96},
+            True,
+            True,
+        ),
+        # 2D path: grid_fill >= 128 and avg_q_rows > 32*B (causal & non-causal).
+        (True, 8, {"num_seqs": 128, "threshold": 128}, True, False),
+        (True, 8, {"num_seqs": 128, "threshold": 128, "causal": False}, True, False),
+        (
+            True,
+            8,
+            {"num_seqs": 128, "threshold": 128, "window_size": (4095, 0)},
+            True,
+            False,
+        ),
+        # With fewer than 256 pairs, keep at least four default Q blocks.
+        (True, 5, {"num_seqs": 128, "threshold": 128}, False, False),
+        (True, 6, {"num_seqs": 128, "threshold": 128}, False, False),
+        (True, 7, {"num_seqs": 128, "threshold": 128}, True, False),
+        (True, 5, {"num_seqs": 256, "threshold": 128}, True, False),
+        # Avoid padding a short block-table row or reading extra bias rows.
+        (
+            True,
+            8,
+            {"num_seqs": 128, "threshold": 128, "block_size": 16, "table_cols": 6},
+            False,
+            False,
+        ),
+        (
+            True,
+            8,
+            {"num_seqs": 128, "threshold": 128, "block_size": 16, "table_cols": 8},
+            True,
+            False,
+        ),
+        (
+            True,
+            4,
+            {"num_seqs": 64, "threshold": 128, "with_qq_bias": True},
+            False,
+            True,
+        ),
+        (
+            True,
+            6,
+            {"num_seqs": 256, "threshold": 128, "with_qq_bias": True},
+            False,
+            False,
+        ),
+        # Low-occupancy 3D (< 64) and mid-batch 2D (< 128) stay on BLOCK_M=16.
+        (True, 8, {"num_seqs": 1, "threshold": 128}, False, True),
+        (True, 8, {"num_seqs": 32, "threshold": 128}, False, True),
+        (True, 8, {"num_seqs": 64, "threshold": 128}, False, False),
+        # Small sliding window (< 2048) stays BM16 on both 3D and 2D.
+        (
+            True,
+            4,
+            {"num_seqs": 64, "threshold": 128, "window_size": (511, 0)},
+            False,
+            True,
+        ),
+        (
+            True,
+            8,
+            {"num_seqs": 128, "threshold": 128, "window_size": (511, 0)},
+            False,
+            False,
+        ),
+        # Insufficient avg query rows (<= 16*B on 3D, <= 32*B on 2D) stay BM16.
+        (True, 2, {"num_seqs": 64, "threshold": 128}, False, True),
+        (True, 4, {"num_seqs": 128, "threshold": 128}, False, False),
+        # Non-qualifying arch / decode / prefill / GQA / head_size / batch-invariant.
+        (False, 4, {"num_seqs": 64, "threshold": 128}, False, True),
+        (False, 8, {"num_seqs": 128, "threshold": 128}, False, False),
+        (True, 1, {"num_seqs": 64, "threshold": 128}, False, True),
+        (True, MAX_3D_QUERY_LEN + 1, {"num_seqs": 128, "threshold": 128}, False, False),
+        (
+            True,
+            8,
+            {"num_seqs": 128, "threshold": 128, "num_query_heads": 16},
+            False,
+            False,
+        ),
+        (
+            True,
+            4,
+            {"num_seqs": 64, "threshold": 128, "head_size": 256},
+            False,
+            True,
+        ),
+        (
+            True,
+            8,
+            {"num_seqs": 128, "threshold": 128, "batch_invariant": True},
+            False,
+            False,
+        ),
     ],
 )
 def test_gfx950_block_m64_launch_selection(
     monkeypatch, is_gfx950, query_len, options, expect_bm64, expect_3d
 ) -> None:
-    """Verify gfx950 BLOCK_M=64 selection, launch params, and 3D admission."""
-    from vllm.platforms import rocm as rocm_platform
-
+    """Verify gfx950 post-2D/3D BLOCK_M=64 selection and launch parameters
+    without importing ROCm platform modules on CUDA workers."""
     options = options.copy()
     batch_invariant = options.pop("batch_invariant", False)
     monkeypatch.setattr(attention, "is_batch_invariant", batch_invariant)
+    monkeypatch.setattr(attention, "is_gfx950", is_gfx950)
     monkeypatch.setattr(attention, "is_gfx1100", False)
     monkeypatch.setattr(attention, "is_gfx1201", False)
     platform = type(current_platform)
+    # Prevent the host's SM100 head-size-256 tuning from affecting this test.
+    monkeypatch.setattr(
+        platform,
+        "get_device_capability",
+        classmethod(lambda cls, device_id=0: DeviceCapability(9, 5)),
+    )
     monkeypatch.setattr(platform, "is_rocm", lambda self: True)
     monkeypatch.setattr(platform, "is_cuda", lambda self: False)
     monkeypatch.setattr(platform, "is_xpu", lambda self: False)
-    monkeypatch.setattr(rocm_platform, "on_gfx950", lambda: is_gfx950)
 
     num_seqs = options["num_seqs"]
     num_query_heads = options.get("num_query_heads", 8)
@@ -1747,7 +1844,8 @@ def test_gfx950_block_m64_launch_selection(
     kernel, _ = _launch_kwargs(monkeypatch, query_len, scratch, **options)
     assert kernel["BLOCK_M"] == (64 if expect_bm64 else 16)
     assert kernel["IS_3D"] is expect_3d
-    if expect_bm64:
+    if expect_bm64 and not expect_3d:
+        assert kernel["TILE_SIZE"] == 64
         assert kernel.get("num_warps") == 4
         assert kernel.get("num_stages") == 2
     else:
@@ -1755,27 +1853,45 @@ def test_gfx950_block_m64_launch_selection(
         assert "num_stages" not in kernel
 
 
-@pytest.mark.parametrize("num_heads", [(8, 1), (5, 1), (7, 1), (1, 1)])
+@pytest.mark.parametrize("short_index", [0, 1, 2])
+@pytest.mark.parametrize("is_gfx950", [False, True])
+def test_short_scratch_falls_back_all_buffers(
+    monkeypatch, short_index, is_gfx950
+) -> None:
+    """Every split-K scratch buffer (output, max, expsum) must have at least
+    q.shape[0] rows, otherwise unified_attention falls back safely to 2D."""
+    monkeypatch.setattr(attention, "is_batch_invariant", False)
+    monkeypatch.setattr(attention, "is_gfx950", is_gfx950)
+    monkeypatch.setattr(attention, "is_gfx1100", False)
+    monkeypatch.setattr(attention, "is_gfx1201", False)
+    num_seqs, query_len = 64, 4
+    scratch = _scratch(num_seqs * query_len)
+    scratch[short_index] = scratch[short_index][:-1]
+    kernel, reduce = _launch_kwargs(
+        monkeypatch, query_len, scratch, num_seqs=num_seqs, threshold=128
+    )
+    assert kernel["BLOCK_M"] == 16
+    assert not kernel["IS_3D"]
+    assert reduce is None
+
+
+@pytest.mark.parametrize("num_heads", [(8, 1), (5, 1), (7, 1)])
 @pytest.mark.parametrize("head_size", [64, 96, 128])
-@pytest.mark.parametrize("causal", [True, False])
-@pytest.mark.parametrize("sliding_window", [None, 256])
+@pytest.mark.parametrize("mode", ["3d_causal", "2d_causal", "2d_noncausal"])
+@pytest.mark.parametrize("sliding_window", [None, 2048])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 @torch.inference_mode()
 def test_gfx950_block_m64_correctness(
     num_heads: tuple[int, int],
     head_size: int,
-    causal: bool,
+    mode: str,
     sliding_window: int | None,
     dtype: torch.dtype,
 ) -> None:
-    """Correctness of gfx950 BLOCK_M=64 path across causal 3D split-K (including
-    B=36 > 32), non-causal 2D draft blocks, non-divisor GQA ratios, non-pow2
-    head sizes, ragged query lengths, and sliding windows."""
-    if not current_platform.is_rocm():
-        pytest.skip("ROCm gfx950 test")
-    from vllm.platforms.rocm import on_gfx950
-
-    if not on_gfx950():
+    """Correctness of gfx950 BLOCK_M=64 across both the 3D path (B=64, Q=4)
+    and 2D path (B=128/256, Q=8, causal & non-causal), including non-divisor GQA
+    ratios, non-pow2 head sizes, ragged query lengths, and sliding windows."""
+    if not attention.is_gfx950:
         pytest.skip("gfx950-only test")
 
     torch.set_default_device(DEVICE_TYPE)
@@ -1783,18 +1899,27 @@ def test_gfx950_block_m64_correctness(
     num_query_heads, num_kv_heads = num_heads
     block_size = 16
     scale = head_size**-0.5
+    causal = mode != "2d_noncausal"
 
-    # 36 sequences with ragged query lengths in [2, 8]: with default BLOCK_M=16
-    # (BLOCK_Q=2 at GQA=8) 36 * ceil(8/2) = 144 > 128 would fall back to 2D;
-    # with BLOCK_M=64 (BLOCK_Q=8) 36 * 1 <= 128 stays on the 3D split-K path
-    # when causal=True, and uses 2D when causal=False.
-    num_seqs = 36
-    q_lens = [8 if i % 3 == 0 else (2 + (i % 7)) for i in range(num_seqs)]
-    kv_lens = [max(q_lens[i], 32 + (i * 47) % 640) for i in range(num_seqs)]
+    if mode == "3d_causal":
+        # B=64 with ragged q_lens in [3, 4] (avg_q_rows > 16*B) stays on 3D
+        # under seq_threshold_3D=128 (64 * ceil(4/2) == 128) and takes BM=64.
+        num_seqs = 64
+        q_lens = [4 if i % 4 != 0 else 3 for i in range(num_seqs)]
+    else:
+        # GQA=5 needs 256 pairs to exercise the larger 2D tile.
+        num_seqs = 256 if num_query_heads == 5 else 128
+        q_lens = [8 if i % 4 != 0 else 7 for i in range(num_seqs)]
+
+    kv_lens = [max(q_lens[i], 32 + (i * 53) % 512) for i in range(num_seqs)]
+    if sliding_window:
+        # Make at least one row exercise the window's left edge.
+        kv_lens[-1] = sliding_window + 73
     total_q = sum(q_lens)
     max_q = max(q_lens)
     max_kv = max(kv_lens)
-    max_blocks_per_seq = (max_kv + block_size - 1) // block_size
+    # Match the worker's block-table alignment in tokens.
+    max_blocks_per_seq = ((max_kv + 127) // 128) * (128 // block_size)
     num_blocks = num_seqs * max_blocks_per_seq
 
     query = torch.randn(total_q, num_query_heads, head_size, dtype=dtype) * 0.5
