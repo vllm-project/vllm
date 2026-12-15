@@ -86,6 +86,7 @@ from vllm.model_executor.model_loader.weight_utils import (
 from vllm.model_executor.warmup.kernel_warmup import kernel_warmup
 from vllm.multimodal.gpu_ipc_memory import reserve_mm_ipc_gpu_memory
 from vllm.platforms import current_platform
+from vllm.preload.model_share import ModelShareEngine
 from vllm.preload.utils import ExternalWeightCharges
 from vllm.profiler.wrapper import (
     create_graph_capture_profiler,
@@ -266,6 +267,7 @@ class Worker(WorkerBase):
 
         # Set on the worker that times engine iterations.
         self.iteration_timer = make_iteration_timer(vllm_config, rank)
+        self.model_share_engine: ModelShareEngine | None = None
 
     def _validate_triton(self) -> None:
         """Validate Triton availability for the runner used by this worker."""
@@ -322,7 +324,8 @@ class Worker(WorkerBase):
         if draft_names and not any(fnmatch_filter(draft_names, p) for p in patterns):
             logger.warning_once(
                 "Level 2 sleep discards draft model weights; reload_weights "
-                "restores only the target. Unless the draft is updated "
+                "restores only a draft stored in the target's checkpoint "
+                "(e.g. MTP). Unless the draft is updated "
                 "separately, set --sleep-preserve-parameter-names 'draft.*' "
                 "to keep them."
             )
@@ -632,13 +635,23 @@ class Worker(WorkerBase):
     # FIXME(youkaichao & ywang96): Use TorchDispatchMode instead of memory pool
     # to hijack tensor allocation.
     def load_model(self, *, load_dummy_weights: bool = False) -> None:
-        with (
-            self._maybe_get_memory_pool_context(tag="weights"),
-            set_current_vllm_config(self.vllm_config),
-            self._scoped_allocator_max_split(max_split_size_mb=_MAX_SPLIT_SIZE_MB),
-            self._external_weight_charges.track(),
-        ):
-            self.model_runner.load_model(load_dummy_weights=load_dummy_weights)
+        @contextmanager
+        def weights_allocation_context():
+            with (
+                self._maybe_get_memory_pool_context(tag="weights"),
+                self._scoped_allocator_max_split(max_split_size_mb=_MAX_SPLIT_SIZE_MB),
+                self._external_weight_charges.track(),
+            ):
+                yield
+
+        with set_current_vllm_config(self.vllm_config):
+            self.model_runner.load_model(
+                load_dummy_weights=load_dummy_weights,
+                weights_allocation_context=weights_allocation_context(),
+                runtime_allocation_context=self._maybe_get_memory_pool_context(
+                    tag="runtime"
+                ),
+            )
 
         if (
             self.vllm_config.load_config.release_weight_page_cache
@@ -677,6 +690,16 @@ class Worker(WorkerBase):
                 self.device,
                 self.model_runner.get_model(),
             )
+
+        if (
+            not load_dummy_weights
+            and self.vllm_config.model_share_config is not None
+            and self.vllm_config.model_share_config.export
+        ):
+            self.model_share_engine = ModelShareEngine.from_config(
+                self.vllm_config, export=True
+            )
+            self.model_share_engine.share(self.model_runner.get_model())
 
         # Preserve parallel weight loading, then use serving's thread count
         # for profiling and compilation so Dynamo's global-state guards remain
@@ -1915,6 +1938,10 @@ class Worker(WorkerBase):
         if weight_transfer_engine := getattr(self, "weight_transfer_engine", None):
             weight_transfer_engine.shutdown()
 
+        if model_share_engine := getattr(self, "model_share_engine", None):
+            model_share_engine.shutdown()
+            self.model_share_engine = None
+
         self.elastic_ep_executor.shutdown()
 
         # Release GPU resources held by the model runner so that memory
@@ -1922,6 +1949,11 @@ class Worker(WorkerBase):
         if model_runner := getattr(self, "model_runner", None):
             unbind_model_loader(getattr(model_runner, "model", None))
             model_runner.shutdown()
+
+        # Finish communicator retirement before distributed shutdown. Release
+        # model-runner graphs first because live graphs can block NCCL abort.
+        if (worker_sentinel := getattr(self, "worker_sentinel", None)) is not None:
+            worker_sentinel.shutdown()
 
         # Release kept-alive cumem pools while the pluggable allocator wrappers
         # and callbacks are still alive, so MemPool teardown is not deferred to
