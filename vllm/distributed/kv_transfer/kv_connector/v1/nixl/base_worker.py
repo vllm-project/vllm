@@ -1468,7 +1468,7 @@ class NixlBaseConnectorWorker:
         memory = kv_caches.memory
         self._physical_blocks_per_group = [
             config.kv_cache_groups[group_id].block_size
-            // memory.kernel_block_sizes[group_id]
+            // kv_caches.kernel_block_sizes[group_id]
             for group_id in config.transfer_group_ids
         ]
         self.transfer_topo = TransferTopology(

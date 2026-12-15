@@ -607,7 +607,8 @@ def extend_kv_cache(
         runner.kv_caches = [
             cache for cache in views.values() if cache.device == runner.device
         ]
-    runner.kv_caches_by_layer = KVCaches(views, memory)
+    kernel_block_sizes = runner.kv_caches_by_layer.kernel_block_sizes
+    runner.kv_caches_by_layer = KVCaches(views, memory, kernel_block_sizes)
     runner.kv_connector = get_kv_connector(
         runner.vllm_config,
         runner.kv_cache_config,

@@ -1225,10 +1225,6 @@ class KVMemory:
     layout puts its heads apart (LHBNC, BHLNC). A padded page is one run,
     padding included. Layers sharing another layer's KV cache are absent."""
 
-    kernel_block_sizes: tuple[int, ...]
-    """Tokens per kernel block of each cache group: a page of the group splits
-    into `block_size // kernel_block_size` equal kernel pages."""
-
     def address(self, region: KVCacheRegion) -> int:
         """The address of block 0's bytes of `region`."""
         return self.allocations[region.pool].data_ptr() + region.offset
@@ -1248,13 +1244,22 @@ class KVMemory:
 
 
 class KVCaches(dict[str, torch.Tensor]):
-    """A worker's per-layer `[B, H, N, C]` KV cache views by layer name, and the
-    memory they view. Core builds and changes it; connectors only read it.
-    `dict(kv_caches)`, `copy()` and `|` return plain dicts without `memory`."""
+    """A worker's per-layer `[B, H, N, C]` KV cache views by layer name, the
+    memory they view, and the kernel block sizes they are viewed with. Core
+    builds and changes it; connectors only read it. `dict(kv_caches)`, `copy()`
+    and `|` return plain dicts without `memory` and `kernel_block_sizes`."""
 
-    def __init__(self, views: Mapping[str, torch.Tensor], memory: KVMemory):
+    def __init__(
+        self,
+        views: Mapping[str, torch.Tensor],
+        memory: KVMemory,
+        kernel_block_sizes: tuple[int, ...],
+    ):
         super().__init__(views)
         self.memory = memory
+        self.kernel_block_sizes = kernel_block_sizes
+        """Tokens per kernel block of each cache group: a page of the group
+        splits into `block_size // kernel_block_size` equal kernel pages."""
 
     def clear(self) -> None:
         """Drop this mapping's references to the views and to the memory's

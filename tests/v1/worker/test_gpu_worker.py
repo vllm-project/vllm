@@ -1035,7 +1035,8 @@ def test_extensible_extend_keeps_layers_sharing_host_resident_kv_bound(
                 "device": old_device,
                 "device_reader": old_device,
             },
-            KVMemory((), (), (), {}, ()),
+            KVMemory((), (), (), {}),
+            (),
         ),
     )
 

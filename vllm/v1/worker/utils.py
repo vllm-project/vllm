@@ -616,8 +616,8 @@ def allocate_kv_cache(
         for group_id, group in enumerate(kv_cache_config.kv_cache_groups)
     )
     if not kv_cache_config.kv_cache_tensors:
-        memory = KVMemory((), (), segments, layer_regions, group_kernel_block_sizes)
-        return KVCaches({}, memory)
+        memory = KVMemory((), (), segments, layer_regions)
+        return KVCaches({}, memory, group_kernel_block_sizes)
 
     sizes = {tensor.size for tensor in kv_cache_config.kv_cache_tensors}
     assert len(sizes) == 1, "KV cache tensors must share one backing allocation."
@@ -646,10 +646,8 @@ def allocate_kv_cache(
             kernel_block_size=group_kernel_block_sizes[group_id],
         )
         kv_caches.update(zip(tensor.layers, views))
-    memory = KVMemory(
-        (buf,), ((buf,),), segments, layer_regions, group_kernel_block_sizes
-    )
-    return KVCaches(kv_caches, memory)
+    memory = KVMemory((buf,), ((buf,),), segments, layer_regions)
+    return KVCaches(kv_caches, memory, group_kernel_block_sizes)
 
 
 def layer_kernel_block_size(

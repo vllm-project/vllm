@@ -98,7 +98,7 @@ class OffloadingConnectorWorker:
         for group_id in selected_group_ids:
             kv_cache_group = kv_cache_config.kv_cache_groups[group_id]
             assert not kv_cache_group.host_resident
-            split = memory.kernel_block_sizes[group_id] != kv_cache_group.block_size
+            split = kv_caches.kernel_block_sizes[group_id] != kv_cache_group.block_size
             for layer_name, spec in kv_cache_group.kv_cache_specs.items():
                 if not isinstance(spec, (AttentionSpec, MambaSpec)):
                     raise NotImplementedError
