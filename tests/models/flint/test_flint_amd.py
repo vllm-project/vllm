@@ -96,16 +96,23 @@ def test_flint_amd_attention_uses_fp32_rope_and_kv_bypass(tmp_path, dist_init):
     assert full_attn.rotary_emb is None
 
     for attn in (sliding_attn, full_attn):
-        expected_bypass = (
-            not attn.attn.attn_backend.forward_includes_kv_cache_update
-            and attn.attn.attn_backend.supports_kv_cache_update_bypass
-            and attn.attn.impl.dcp_world_size == 1
-            and attn.attn.kv_sharing_target_layer_name is None
-            and attn.attn.kv_cache_dtype
-            in ("auto", "bfloat16", "fp8", "fp8_e4m3", "fp8_e5m2")
-        )
-        assert attn.fuse_kv_insert == expected_bypass
-        assert attn.attn.kv_cache_update_bypass == expected_bypass
+        assert attn.fuse_kv_insert is True
+        assert attn.attn.kv_cache_update_bypass is True
+
+
+def test_flint_amd_fp8_e5m2_disables_kv_bypass(tmp_path, dist_init):
+    from vllm.config import CacheConfig
+
+    vllm_config = _tiny_vllm_config(
+        tmp_path,
+        cache_config=CacheConfig(cache_dtype="fp8_e5m2"),
+    )
+    model = get_model_loader(vllm_config.load_config).load_model(
+        vllm_config, vllm_config.model_config
+    )
+    for layer in model.model.layers:
+        assert not layer.self_attn.fuse_kv_insert
+        assert not layer.self_attn.attn.kv_cache_update_bypass
 
 
 def test_flint_amd_triton_attention_disables_kv_bypass(tmp_path, dist_init):

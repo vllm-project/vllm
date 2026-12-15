@@ -243,8 +243,7 @@ class FlintAttention(nn.Module):
             and backend.supports_kv_cache_update_bypass
             and self.attn.impl.dcp_world_size == 1
             and self.attn.kv_sharing_target_layer_name is None
-            and self.attn.kv_cache_dtype
-            in ("auto", "bfloat16", "fp8", "fp8_e4m3", "fp8_e5m2")
+            and self.attn.kv_cache_dtype in ("auto", "bfloat16", "fp8", "fp8_e4m3")
         )
         self.attn.kv_cache_update_bypass = self.fuse_kv_insert
 
@@ -264,15 +263,10 @@ class FlintAttention(nn.Module):
         if kv_cache.numel() == 0:
             return None, None, None
         kv_dtype = self.attn.kv_cache_dtype
-        if kv_dtype in ("fp8", "fp8_e4m3", "fp8_e5m2"):
-            fp8_dtype = (
-                torch.float8_e5m2
-                if kv_dtype == "fp8_e5m2"
-                else current_platform.fp8_dtype()
-            )
+        if kv_dtype in ("fp8", "fp8_e4m3"):
             if kv_cache.element_size() != 1:
                 return None, None, None
-            kv_cache = kv_cache.view(fp8_dtype)
+            kv_cache = kv_cache.view(current_platform.fp8_dtype())
         elif kv_cache.dtype != torch.bfloat16:
             return None, None, None
         slots = get_forward_context().slot_mapping

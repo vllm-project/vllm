@@ -371,7 +371,7 @@ steps:
   - tests/models/flint/
   - vllm/platforms/rocm.py
   commands:
-  - pytest -v -s tests/models/flint/test_flint_amd.py tests/models/flint/test_qk_norm_rope.py
+  - VLLM_ROCM_USE_AITER=1 pytest -v -s tests/models/flint/test_flint_amd.py tests/models/flint/test_qk_norm_rope.py
 
 - label: ":nvidia: (B200) Kimi K3"
   key: kimi-k3-unit-tests-b200
