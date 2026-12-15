@@ -24,6 +24,7 @@ from tests.v1.kv_offload.tiering.test_tiering_offloading import (
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.lazy_pipeline import (
     LazyPipeline,
     LazyPipelineConfig,
+    LockedWorker,
 )
 from vllm.platforms import current_platform
 from vllm.v1.kv_offload.base import (
@@ -124,11 +125,12 @@ def staging():
     )
     worker = _InstantCopyWorker()
     pipeline = LazyPipeline(
-        worker,
+        LockedWorker(worker),
         _kv_caches(),
-        threading.RLock(),
         manager.lazy,
-        LazyPipelineConfig(load_max_slots=2, load_copy_batch=2, load_retries=1),
+        LazyPipelineConfig(
+            lazy_load_max_slots=2, lazy_load_copy_batch=2, lazy_load_retries=1
+        ),
     )
     try:
         yield manager, tier, worker, pipeline
