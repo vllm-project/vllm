@@ -241,7 +241,9 @@ class SparseDecodeLauncher:
 
 def _rows_share_slots(read: torch.Tensor, scatter: torch.Tensor) -> bool:
     """Whether two rows of a CAKE MTP call read or write the same state slot,
-    as CUDA graph warm-up batches do (every row on slot 0)."""
+    as CUDA graph warm-up batches do (every row on slot 0). Rows that only
+    read a shared slot are flagged too, though FlashInfer allows that; it
+    only defers the check to a later call."""
     rows = torch.arange(read.shape[0], device=read.device)
     slots = torch.cat((read, scatter.flatten())).long()
     owners = torch.cat((rows, rows.repeat_interleave(scatter.shape[1])))
@@ -274,9 +276,10 @@ class CakeMtpLauncher:
     with no state writes into a copy of the output, then the wrapper's call
     (the one that counts), and raises unless both outputs are bit-identical.
     A key first seen inside a capture is captured through the wrapper, since
-    building the launch loads the kernel's module. So is a first call whose
-    rows share a state slot, where FlashInfer's output is undefined: a later
-    call of the key is checked. Calls outside the rules
+    building the launch loads the kernel's module. A first call whose rows
+    share a state slot also runs the wrapper, eagerly, and builds no launch:
+    FlashInfer's output is undefined there, so a later call of the key is
+    checked. Calls outside the rules
     below go through the wrapper. The loader helpers are read when the
     launcher is built, so a FlashInfer release that moves them fails there.
     """
