@@ -516,11 +516,9 @@ __device__ void norm_and_quant(
 
     q8x4_t<scalar_out_t> out;
 
-    // Group quant must divide by the exact per-group scale: the scale is a
-    // plain fp32 value here (never a power-of-two UE8M0 scale), so
-    // multiplying by its reciprocal costs an extra rounding that can move
-    // values that land exactly on an 8-bit boundary. Per-token fp8 keeps
-    // exact division for FBGemm parity as well.
+    // FP8 group quant divides by its plain fp32 scale to avoid the extra
+    // rounding from reciprocal multiplication. The int8 group path still uses
+    // its existing inverted-scale multiply.
     float scale_val;
 
     if constexpr (group_size > 0) {

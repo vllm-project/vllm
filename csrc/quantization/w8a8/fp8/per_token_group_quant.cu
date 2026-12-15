@@ -86,7 +86,10 @@ __device__ __forceinline__ void QuantizeGroup(
   // on an 8-bit boundary, so divide per element instead. The
   // register-resident kernel does the same, keeping both schedules
   // bit-identical.
-  const float inv_y = 1.0f / y_s;
+  float inv_y = 0.0f;
+  if constexpr (USE_RECIP) {
+    inv_y = 1.0f / y_s;
+  }
 
   // quantize shared -> global 8-bit
   auto scalar_op_quant = [&] __device__(DST_DTYPE& dst, const T& src) {
@@ -289,7 +292,10 @@ __global__ void per_token_group_quant_8bit_register_kernel(
     // scales; otherwise the extra rounding can move values that land exactly
     // on an 8-bit boundary, so divide per element instead. The smem path
     // (QuantizeGroup) does the same, keeping both schedules bit-identical.
-    const float inv_y = 1.0f / y_s;
+    float inv_y = 0.0f;
+    if constexpr (SCALE_UE8M0) {
+      inv_y = 1.0f / y_s;
+    }
     uint32_t packed[VEC_SIZE / 4] = {};
 #pragma unroll
     for (int i = 0; i < VEC_SIZE; ++i) {
