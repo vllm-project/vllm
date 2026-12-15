@@ -262,7 +262,7 @@ class ElasticEPScalingState:
             assert self.old_dp_group.rank() > 0
             self._commit_scale_down(removing=True)
             if self.vllm_config.parallel_config.data_parallel_external_lb:
-                self._record_external_completion("shutdown_complete")
+                self._record_external_completion()
             else:
                 self.engine_core._eep_send_engine_core_notification(
                     EEPNotificationType.SHUTDOWN_COMPLETE
@@ -398,7 +398,7 @@ class ElasticEPScalingState:
         if new_dp_group.rank() == 0:
             logger.info("[Elastic EP] Switched to new setup")
 
-    def _record_external_completion(self, event: str) -> None:
+    def _record_external_completion(self) -> None:
         request = self.reconfig_request
         assert request is not None and request.operation_id
         store = get_cached_tcp_store_client(
@@ -406,18 +406,17 @@ class ElasticEPScalingState:
         )
         key = ExternalElasticEPScaleCoordinator.key(
             request.operation_id,
-            event,
+            "finished",
             self.vllm_config.parallel_config.data_parallel_rank,
         )
         store.set(key, b"1")
-        if event == "shutdown_complete":
-            # Confirm the store received the marker before this EngineCore exits.
-            store.wait([key])
+        # Retiring engines may exit as soon as this method returns.
+        store.wait([key])
 
     def _send_reconfigure_finished(self) -> None:
         assert self.new_dp_group is not None
         if self.vllm_config.parallel_config.data_parallel_external_lb:
-            self._record_external_completion("old_rank_finished")
+            self._record_external_completion()
         elif self.new_dp_group.rank() == 0:
             self.engine_core._eep_send_engine_core_notification(
                 EEPNotificationType.RECONFIGURE_FINISHED
@@ -463,9 +462,6 @@ class ElasticEPScalingState:
             reconfig_request.new_data_parallel_master_port_list
         )
         parallel_config._coord_store_port = reconfig_request.coord_store_port
-        parallel_config._data_parallel_master_rank = (
-            reconfig_request.data_parallel_master_rank
-        )
 
         ft_sentinel = getattr(self.engine_core, "ft_sentinel", None)
         if ft_sentinel is not None:
