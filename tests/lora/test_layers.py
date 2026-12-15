@@ -777,6 +777,63 @@ def test_lm_head_logits_processor_invalid_vocab_size(
 
 
 @torch.inference_mode()
+@pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="GPU LoRA routing")
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("num_tokens", [1, 7])
+def test_gate_lora_preserves_fp32_routing(
+    default_vllm_config, dist_init, dtype, num_tokens
+):
+    """MiniMax M2's FP32 gate must retain its forward path under LoRA."""
+    from vllm.model_executor.layers.fused_moe.router.fused_topk_router import (
+        fused_topk,
+    )
+    from vllm.model_executor.layers.fused_moe.router.gate_linear import GateLinear
+
+    with torch.device("cuda"):
+        hidden, experts, rank = 3072, 256, 8
+        config = LoRAConfig(max_loras=2, max_lora_rank=rank, lora_dtype=dtype)
+        base = GateLinear(
+            hidden, experts, params_dtype=torch.float32, out_dtype=torch.float32
+        )
+        base.weight.zero_()
+        base.weight[:, 0] = torch.arange(experts, dtype=torch.float32) / 256 + 1 / 65536
+        x = torch.zeros(num_tokens, hidden, dtype=dtype)
+        x[:, 0] = 1
+        baseline, _ = base(x)
+        layer = from_layer(base, 2, config, [])
+        assert isinstance(layer, ReplicatedLinearWithLoRA)
+        punica = get_punica_wrapper(7, 7, x.device, lora_config=config)
+        layer.set_mapping(punica)
+        for adapter_id in (0, 1):
+            punica.update_metadata(
+                LoRAMapping([adapter_id] * num_tokens, [adapter_id], is_prefill=True),
+                [1, 2],
+                3,
+                128,
+            )
+            actual, _ = layer(x)
+            assert actual.dtype == torch.float32
+            torch.testing.assert_close(actual, baseline, rtol=0, atol=0)
+
+        a = torch.zeros(rank, hidden, dtype=dtype)
+        a[0, 0] = 1
+        b = torch.zeros(experts, rank, dtype=dtype)
+        b[:, 0] = torch.arange(experts).flip(0) / 64
+        layer.set_lora(0, a, b)
+        expected = baseline + F.linear(F.linear(x, a), b).float()
+        actual, _ = layer(x)
+        assert actual.dtype == base.weight.dtype == torch.float32
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        weights, ids, _ = fused_topk(x, actual, 8, True, scoring_func="sigmoid")
+        ref_weights, ref_ids, _ = fused_topk(
+            x, expected, 8, True, scoring_func="sigmoid"
+        )
+        assert torch.equal(ids, ref_ids)
+        assert not torch.equal(ids, torch.topk(baseline, 8).indices.int())
+        torch.testing.assert_close(weights, ref_weights, rtol=0, atol=0)
+
+
+@torch.inference_mode()
 @pytest.mark.parametrize("num_loras", [1, 2, 4])
 @pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("stage", STAGES)
