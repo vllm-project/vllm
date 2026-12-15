@@ -64,6 +64,7 @@ def _expert_mm(
     BK: tl.constexpr,
     MX_BLOCK_SIZE: tl.constexpr,
     MXFP8: tl.constexpr,
+    BROADCAST: tl.constexpr,
 ):
     # Smaller M tiles make Triton emulate dot_scaled with BF16 on SM100.
     BM: tl.constexpr = 128 if MXFP8 else 16
@@ -85,11 +86,16 @@ def _expert_mm(
     row = assignment // TOP if FIRST else assignment
     for block in range(tl.cdiv(IN, BK)):
         k = block * BK + reduction
-        a = tl.load(
-            x + row * IN + k[None, :],
-            (rows[:, None] == 0) & (k[None, :] < IN),
-            other=0,
-        )
+        if BROADCAST:
+            # One warp shares a single route's input across the MMA rows.
+            v = tl.load(x + row * IN + k, k < IN, other=0)
+            a = tl.broadcast_to(v[None, :], (BM, BK))
+        else:
+            a = tl.load(
+                x + row * IN + k[None, :],
+                (rows[:, None] == 0) & (k[None, :] < IN),
+                other=0,
+            )
         b = tl.load(
             weight + (local * OUT + cols[None, :]) * IN + k[:, None],
             (cols[None, :] < OUT) & (k[:, None] < IN),
@@ -223,25 +229,42 @@ def routed_experts(
     output = torch.empty_like(x, dtype=torch.float32)
     if tokens == 0:
         return output
-    grouped = (
-        tokens >= 8
-        and x.dtype == up.dtype == down.dtype == torch.bfloat16
+    aligned_bf16 = (
+        x.dtype == up.dtype == down.dtype == torch.bfloat16
         and up_scale is None
         and down_scale is None
         and width % 128 == intermediate % 128 == 0
         # The alignment kernel requires fewer than 1024 experts after padding.
         and 0 < up.shape[0] <= 992
         and current_platform.is_cuda()
+    )
+    hopper = aligned_bf16 and current_platform.is_device_capability(90)
+    # On Hopper a single warp per route beats grouping for short decode passes.
+    broadcast = hopper and tokens <= 4
+    grouped = (
+        not broadcast
+        if hopper
+        else aligned_bf16
+        and tokens >= 8
         and current_platform.is_device_capability_family(100)
     )
     if grouped:
         bm = 16
-        # Smaller K tiles improve occupancy during large prefills.
-        bk, warps = (64, 2) if tokens >= 1536 else (128, 4)
+        if hopper:
+            bn, bk, warps = 64, 64, 4
+        else:
+            bn = 128
+            # Smaller K tiles improve occupancy during large prefills.
+            bk, warps = (64, 2) if tokens >= 1536 else (128, 4)
         # The alignment kernel drops IDs outside the local expert interval.
         assignments, experts, padded = moe_align_block_size(
             ids - begin if begin else ids, bm, up.shape[0], pad_sorted_ids=True
         )
+    elif broadcast:
+        bn, bk, warps = 16, 128, 1
+    else:
+        bn, bk, warps = 64, 32, 4
+    stages = {"num_stages": 4} if hopper else {}
     hidden = x.new_empty((tokens * top, intermediate))
     parts = x.new_empty((tokens * top, width))
     for first, inp, matrix, out, scale in (
@@ -250,7 +273,7 @@ def routed_experts(
     ):
         inner, outer = (width, intermediate) if first else (intermediate, width)
         if grouped:
-            _grouped_expert_mm[(experts.numel() * (outer // 128),)](
+            _grouped_expert_mm[(experts.numel() * (outer // bn),)](
                 inp,
                 matrix,
                 weights,
@@ -265,15 +288,16 @@ def routed_experts(
                 first,
                 clamp,
                 bm,
-                128,
+                bn,
                 bk,
                 num_warps=warps,
                 enable_fp_fusion=False,
+                **stages,
             )
             continue
         # Routed assignments can exceed CUDA's 65535-block grid Y limit, so
         # they go on the X axis.
-        _expert_mm[(tokens * top, triton.cdiv(outer, 64))](
+        _expert_mm[(tokens * top, triton.cdiv(outer, bn))](
             inp,
             matrix,
             scale,
@@ -287,11 +311,14 @@ def routed_experts(
             begin,
             begin + up.shape[0],
             clamp,
-            64,
-            128 if scale is not None else 32,
+            bn,
+            128 if scale is not None else bk,
             MXFP8_BLOCK_SIZE,
             scale is not None,
+            broadcast,
+            num_warps=warps,
             enable_fp_fusion=False,
+            **stages,
         )
     _expert_sum[(tokens, triton.cdiv(width, 256))](
         parts,
