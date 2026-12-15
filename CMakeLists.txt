@@ -888,6 +888,13 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
     COMPILE_OPTIONS --fmad=false
   )
 
+  # Ergo's all-reduce fused with its sublayer boundary uses NVLink multicast.
+  optional_cuda_sources(ergo
+    ARCHS 9.0a 10.0af 10.3af
+    SRCS "csrc/ergo/allreduce_norm.cu"
+    DEFINES VLLM_ENABLE_ERGO_KERNELS=1
+  )
+
   # Inkling2's fused all-reduce uses NVLink multicast and thread-block
   # clusters. The mixes and norms of its kernels must not contract into FMAs.
   optional_cuda_sources(inkling2
@@ -1234,8 +1241,9 @@ if(VLLM_GPU_LANG STREQUAL "HIP")
     "csrc/rocm/skinny_gemms_wvsplitkq.cu")
 
   # The int4 and int8 skinny GEMMs are instantiated one unit per N_in (a
-  # template over N_in, see skinny_gemms_int{4,8}.h): with the whole op in one
-  # unit the 9-arch build spends its entire length compiling that single file.
+  # template over N_in, see skinny_gemms_int{4,8}.h), with the int4 dense and MoE
+  # kernels in separate units so they compile in parallel: with the whole op in
+  # one unit the 9-arch build spends its entire length compiling that single file.
   # skinny_gemms_int{4,8}_api.cu keep the public entry points and dispatch on
   # N_in, with extern template keeping the device code in the per-N_in units.
   set(VLLM_SKINNY_INT4_SRC
@@ -1247,7 +1255,10 @@ if(VLLM_GPU_LANG STREQUAL "HIP")
     "csrc/rocm/skinny_gemms_int4_n5.cu"
     "csrc/rocm/skinny_gemms_int4_n6.cu"
     "csrc/rocm/skinny_gemms_int4_n7.cu"
-    "csrc/rocm/skinny_gemms_int4_n8.cu")
+    "csrc/rocm/skinny_gemms_int4_n8.cu"
+    "csrc/rocm/skinny_gemms_int4_moe_n1.cu"
+    "csrc/rocm/skinny_gemms_int4_moe_n2.cu"
+    "csrc/rocm/skinny_gemms_int4_moe_n4.cu")
   set(VLLM_SKINNY_INT8_SRC
     "csrc/rocm/skinny_gemms_int8_api.cu"
     "csrc/rocm/skinny_gemms_int8_n1.cu"
