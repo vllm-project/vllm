@@ -105,6 +105,7 @@ class FileSystemTierManager(SecondaryTierManager):
         locality: str | None = None,
         backpressure_detector: BackpressureDetector | None = None,
         access_mode: OffloadAccessMode | str = OffloadAccessMode.READWRITE,
+        lookup_timeout_s: float | None = None,
     ):
         """Args:
         offloading_spec: Contains normalized offloading configuration and
@@ -123,6 +124,8 @@ class FileSystemTierManager(SecondaryTierManager):
         access_mode: `read` serves loads but never writes blocks, `write`
             writes blocks but never serves loads, and `readwrite` (default)
             does both.
+        lookup_timeout_s: Seconds a file-existence probe may take before its
+            keys count as misses. None (default) waits indefinitely.
 
         """
         super().__init__(
@@ -187,13 +190,17 @@ class FileSystemTierManager(SecondaryTierManager):
                 tier_type,
             )
 
+        # Before the pool, so an invalid timeout leaves no threads behind.
+        self._lookup_manager = FsAsyncLookupManager(
+            self.file_mapper, self.tier_type, lookup_timeout_s=lookup_timeout_s
+        )
+
         self._pool = DualQueueThreadPool(
             n_read_threads,
             n_write_threads,
             thread_name_prefix="vllm_kv_py_fs",
         )
 
-        self._lookup_manager = FsAsyncLookupManager(self.file_mapper, self.tier_type)
         # Set while drain_jobs() / shutdown waits on the pool
         self._draining = False
 

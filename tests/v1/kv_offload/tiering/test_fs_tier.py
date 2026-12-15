@@ -21,6 +21,7 @@ import numpy as np
 import pytest
 import torch
 
+from tests.v1.kv_offload.conftest import elapse_lookup_deadline
 from tests.v1.kv_offload.tiering.conftest import (
     make_gqa_offloading_spec,
     run_eviction_and_cross_tp_restart_promotion,
@@ -487,6 +488,46 @@ def test_factory_forwards_access_mode_to_fs_tier(tmp_path):
         assert tier.access_mode.can_read
         assert not tier.access_mode.can_write
     finally:
+        tier.shutdown()
+
+
+def test_hung_lookup_resolves_as_miss_after_lookup_timeout(tmp_path, monkeypatch):
+    """A file check that never returns (a hung network mount) must not leave
+    the request in RETRY: past the deadline the block is a miss."""
+    lookup_timeout_s = 0.25
+    tensor = _page_aligned_zero_tensor(4, _BLOCK_ELEMENTS)
+    tier = SecondaryTierFactory.create_secondary_tier(
+        {
+            "type": "fs",
+            "root_dir": str(tmp_path),
+            "n_read_threads": 1,
+            "n_write_threads": 1,
+            "lookup_timeout_s": lookup_timeout_s,
+        },
+        _parent_ctx(memoryview(tensor.numpy())),
+        _MOCK_OFFLOADING_SPEC,
+    )
+    assert isinstance(tier, FileSystemTierManager)
+    started, release = threading.Event(), threading.Event()
+
+    def hung_batch_lookup(keys, req_context):
+        started.set()
+        release.wait(timeout=10)
+        return [True] * len(keys)
+
+    monkeypatch.setattr(tier._lookup_manager, "batch_lookup", hung_batch_lookup)
+    schedule_end = ScheduleEndContext(
+        new_req_ids=[], preempted_req_ids=(), live_plan_req_ids=()
+    )
+    try:
+        assert tier.lookup(key(1), _CTX) is LookupResult.RETRY
+        tier.on_schedule_end(schedule_end)
+        assert started.wait(timeout=5)
+        elapse_lookup_deadline(monkeypatch, lookup_timeout_s)
+        tier.on_schedule_end(schedule_end)
+        assert tier.lookup(key(1), _CTX) is LookupResult.MISS
+    finally:
+        release.set()
         tier.shutdown()
 
 

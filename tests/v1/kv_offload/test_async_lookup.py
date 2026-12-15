@@ -4,10 +4,12 @@
 
 import queue
 import threading
+import time
 from collections.abc import Iterable
 
 import pytest
 
+from tests.v1.kv_offload.conftest import elapse_lookup_deadline
 from vllm.v1.kv_offload.async_lookup import AsyncLookupManager, LookupPhase
 from vllm.v1.kv_offload.base import OffloadKey, ReqContext, make_offload_key
 
@@ -33,8 +35,12 @@ class _SignalingQueue(queue.SimpleQueue):
 class InMemoryLookupManager(AsyncLookupManager):
     """Test subclass backed by an in-memory set."""
 
-    def __init__(self, existing_keys: set[OffloadKey] | None = None):
-        super().__init__(tier_type="test")
+    def __init__(
+        self,
+        existing_keys: set[OffloadKey] | None = None,
+        lookup_timeout_s: float | None = None,
+    ):
+        super().__init__(tier_type="test", lookup_timeout_s=lookup_timeout_s)
         self._existing = existing_keys or set()
         self._results_ready = threading.Event()
         self._pending_results = _SignalingQueue()
@@ -617,3 +623,135 @@ class TestAsyncLookupManager:
         # Only the two flushed probes ran: the pending batch was dropped, the
         # in-flight result was ignored, and unknown_key was never probed.
         assert calls == 2
+
+
+_LOOKUP_TIMEOUT_S = 0.25
+
+
+class _BlockingProbe:
+    """Blocks the worker inside batch_lookup until released, like a probe on
+    a hung mount."""
+
+    def __init__(self, mgr: InMemoryLookupManager, monkeypatch: pytest.MonkeyPatch):
+        self.started = threading.Event()
+        self.release = threading.Event()
+        self._monkeypatch = monkeypatch
+        self._batch_lookup = mgr.batch_lookup
+        monkeypatch.setattr(mgr, "batch_lookup", self)
+
+    def __call__(self, keys, req_context):
+        self.started.set()
+        if not self.release.wait(timeout=10):
+            raise TimeoutError("Test did not release the blocked probe")
+        return self._batch_lookup(keys, req_context)
+
+    def block_past_deadline(self) -> None:
+        assert self.started.wait(timeout=5)
+        elapse_lookup_deadline(self._monkeypatch, _LOOKUP_TIMEOUT_S)
+
+
+class TestLookupDeadline:
+    @pytest.mark.parametrize("lookup_timeout_s", [0, -1.0, float("nan")])
+    def test_invalid_timeout_raises(self, lookup_timeout_s: float):
+        with pytest.raises(ValueError, match="must be a positive number"):
+            InMemoryLookupManager(lookup_timeout_s=lookup_timeout_s)
+
+    def test_in_flight_lookup_past_deadline_resolves_as_miss(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        key = _key(1)
+        mgr = InMemoryLookupManager({key}, lookup_timeout_s=_LOOKUP_TIMEOUT_S)
+        probe = _BlockingProbe(mgr, monkeypatch)
+        try:
+            assert mgr.lookup(key, _ctx()) is None
+            mgr.flush()
+            assert probe.started.wait(timeout=5)
+            assert mgr.lookup(key, _ctx()) is None
+
+            probe.block_past_deadline()
+            mgr.flush()
+            assert mgr.lookup(key, _ctx()) is False
+            assert mgr._lookup_state[key].phase is LookupPhase.RESOLVED
+
+            # The probe's late hit is discarded instead of tripping the
+            # one-result-per-generation assert.
+            probe.release.set()
+            assert mgr._results_ready.wait(timeout=5)
+            mgr.flush()
+            assert mgr.lookup(key, _ctx()) is False
+        finally:
+            probe.release.set()
+            mgr.shutdown()
+
+    def test_orphaned_lookup_past_deadline_is_dropped(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        key = _key(1)
+        mgr = InMemoryLookupManager({key}, lookup_timeout_s=_LOOKUP_TIMEOUT_S)
+        probe = _BlockingProbe(mgr, monkeypatch)
+        try:
+            assert mgr.lookup(key, _ctx("finished")) is None
+            mgr.flush()
+            mgr.cleanup("finished")
+            assert mgr._lookup_state[key].phase is LookupPhase.IN_FLIGHT
+
+            probe.block_past_deadline()
+            mgr.flush()
+            assert key not in mgr._lookup_state
+        finally:
+            probe.release.set()
+            mgr.shutdown()
+
+    def test_stalled_worker_misses_new_lookups_until_it_returns(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        blocked_key, new_key, later_key = _key(1), _key(2), _key(3)
+        mgr = InMemoryLookupManager(
+            {blocked_key, new_key, later_key}, lookup_timeout_s=_LOOKUP_TIMEOUT_S
+        )
+        probe = _BlockingProbe(mgr, monkeypatch)
+        try:
+            assert mgr.lookup(blocked_key, _ctx("a")) is None
+            mgr.flush()
+            probe.block_past_deadline()
+
+            # Resolved at flush rather than queued behind the blocked probe.
+            assert mgr.lookup(new_key, _ctx("b")) is None
+            mgr.flush()
+            assert mgr._lookup_queue.empty()
+            assert mgr.lookup(new_key, _ctx("b")) is False
+
+            probe.release.set()
+            assert mgr._results_ready.wait(timeout=5)
+            mgr._results_ready.clear()
+
+            assert mgr.lookup(later_key, _ctx("c")) is None
+            mgr.flush()
+            assert mgr._results_ready.wait(timeout=5)
+            assert mgr.lookup(later_key, _ctx("c")) is True
+        finally:
+            probe.release.set()
+            mgr.shutdown()
+
+        # new_key was never probed.
+        assert mgr.batch_lookup_calls == 2
+
+    def test_shutdown_does_not_wait_for_blocked_probe(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        key = _key(1)
+        mgr = InMemoryLookupManager({key}, lookup_timeout_s=_LOOKUP_TIMEOUT_S)
+        probe = _BlockingProbe(mgr, monkeypatch)
+        try:
+            assert mgr.lookup(key, _ctx()) is None
+            mgr.flush()
+            assert probe.started.wait(timeout=5)
+
+            start = time.monotonic()
+            mgr.shutdown()
+            assert time.monotonic() - start < 5
+            assert mgr._thread.is_alive()
+            assert mgr.lookup(key, _ctx()) is False
+        finally:
+            probe.release.set()
+            mgr._thread.join(timeout=5)

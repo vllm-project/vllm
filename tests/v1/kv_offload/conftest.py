@@ -25,6 +25,14 @@ def elapse_p2p_retention_window(monkeypatch):
     monkeypatch.setattr(manager, "time", clock)
 
 
+def elapse_lookup_deadline(monkeypatch, lookup_timeout_s: float) -> None:
+    from vllm.v1.kv_offload import async_lookup
+
+    offset = lookup_timeout_s + 1
+    clock = SimpleNamespace(monotonic=lambda: time.monotonic() + offset)
+    monkeypatch.setattr(async_lookup, "time", clock)
+
+
 def make_offloading_config(
     *,
     spec_name: str | None = "CPUOffloadingSpec",
