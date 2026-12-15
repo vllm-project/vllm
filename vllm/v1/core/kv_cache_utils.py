@@ -4,6 +4,7 @@
 
 import hashlib
 import math
+import operator
 import os
 import weakref
 from collections.abc import Callable, Iterable, Iterator, Sequence
@@ -13,6 +14,7 @@ from typing import (
     Any,
     NamedTuple,
     NewType,
+    SupportsIndex,
     TypeAlias,
     TypeVar,
     cast,
@@ -1248,27 +1250,36 @@ class BlockHashListWithBlockSize:
         target_block_size: int,
     ):
         self.block_hashes = block_hashes
-        assert target_block_size % hash_block_size == 0
+        assert (
+            hash_block_size > 0
+            and target_block_size > 0
+            and target_block_size % hash_block_size == 0
+        )
         self.scale_factor = target_block_size // hash_block_size
 
     def __len__(self) -> int:
         return len(self.block_hashes) // self.scale_factor
 
     @overload
-    def __getitem__(self, idx: int) -> BlockHash: ...
+    def __getitem__(self, idx: SupportsIndex) -> BlockHash: ...
 
     @overload
     def __getitem__(self, idx: slice) -> list[BlockHash]: ...
 
     def __getitem__(self, idx):
-        if isinstance(idx, int):
-            return self._get_value_at(idx)
-
-        if isinstance(idx, slice):
-            start, stop, step = idx.indices(len(self))
-            return [self._get_value_at(i) for i in range(start, stop, step)]
-
-        raise TypeError(f"Invalid index type: {type(idx)!r}")
+        if type(idx) is not int:
+            if isinstance(idx, slice):
+                start, stop, step = idx.indices(len(self))
+                return [self._get_value_at(i) for i in range(start, stop, step)]
+            try:
+                idx = operator.index(idx)
+            except TypeError:
+                raise TypeError(f"Invalid index type: {type(idx)!r}") from None
+        if idx < 0:
+            idx += len(self)
+            if idx < 0:
+                raise IndexError("list index out of range")
+        return self._get_value_at(idx)
 
     def __iter__(self) -> Iterator[BlockHash]:
         for i in range(len(self)):
@@ -1297,11 +1308,15 @@ def resolve_block_hashes(
     hashes directly; otherwise view them at `block_size` granularity.
     Fine-grained lookup keeps the original hashes for partial cache hits.
     """
-    if block_size == hash_block_size:
-        return block_hashes
+    assert hash_block_size > 0 and block_size > 0
     if isinstance(block_hashes, BlockHashListWithBlockSize):
         # Already a block-size view
-        assert block_hashes.scale_factor == block_size // hash_block_size
+        assert (
+            block_size % hash_block_size == 0
+            and block_hashes.scale_factor == block_size // hash_block_size
+        )
+        return block_hashes
+    if block_size == hash_block_size:
         return block_hashes
     # Fine-grained partial hits keep the raw hashes. The caller passes
     # alignment_tokens = hash_block_size to enable them, else >= block_size.
@@ -1312,5 +1327,4 @@ def resolve_block_hashes(
         and block_size % alignment_tokens == 0
     ):
         return block_hashes
-    assert block_size % hash_block_size == 0
     return BlockHashListWithBlockSize(block_hashes, hash_block_size, block_size)

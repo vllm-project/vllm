@@ -2603,6 +2603,113 @@ def test_resolve_block_hashes_rejects_mismatched_view():
     with pytest.raises(AssertionError):
         resolve_block_hashes(mismatched, 2, 4)
 
+    # A coarse view must also fail when block_size == hash_block_size (scale 1),
+    # when block_size is not a multiple of hash_block_size, or for non-positive
+    # block sizes (which also fail on raw lists).
+    for bad_hash_bs, bad_bs in [(2, 2), (2, 5), (-2, -4), (2, 0), (0, 4)]:
+        with pytest.raises(AssertionError):
+            resolve_block_hashes(view, bad_hash_bs, bad_bs)
+    for bad_hash_bs, bad_bs in [(0, 4), (0, 0), (-2, -2)]:
+        with pytest.raises(AssertionError):
+            resolve_block_hashes(raw, bad_hash_bs, bad_bs)
+
+    # A scale-1 view is still accepted when block_size == hash_block_size.
+    unit_view = BlockHashListWithBlockSize(raw, 2, 2)
+    assert resolve_block_hashes(unit_view, 2, 2) is unit_view
+
+
+@pytest.mark.parametrize("scale_factor", [1, 2, 3, 4])
+def test_block_hash_list_with_block_size_indexing(scale_factor: int):
+    BlockHashListWithBlockSize = kv_cache_utils.BlockHashListWithBlockSize
+    for raw_len in dict.fromkeys(
+        (0, scale_factor - 1, scale_factor, 2 * scale_factor, 2 * scale_factor + 1)
+    ):
+        raw = [BlockHash(bytes([i])) for i in range(raw_len)]
+        view = BlockHashListWithBlockSize(raw, 4, 4 * scale_factor)
+        expected = raw[scale_factor - 1 :: scale_factor]
+
+        for idx in range(-(raw_len + 1), raw_len + 1):
+            if -len(expected) <= idx < len(expected):
+                assert view[idx] == expected[idx]
+            else:
+                with pytest.raises(IndexError):
+                    _ = view[idx]
+
+
+def test_block_hash_list_with_block_size_tracks_mutations():
+    BlockHashListWithBlockSize = kv_cache_utils.BlockHashListWithBlockSize
+    raw = [BlockHash(b"h0")]
+    view = BlockHashListWithBlockSize(raw, 4, 8)
+    with pytest.raises(IndexError):
+        _ = view[-1]
+
+    raw.extend([BlockHash(b"h1"), BlockHash(b"h2")])
+    assert view[-1] == BlockHash(b"h1")
+    with pytest.raises(IndexError):
+        _ = view[-2]
+
+    del raw[1:]
+    with pytest.raises(IndexError):
+        _ = view[-1]
+
+
+def test_block_hash_list_with_block_size_rejects_invalid_sizes():
+    BlockHashListWithBlockSize = kv_cache_utils.BlockHashListWithBlockSize
+    raw = [BlockHash(b"h0")]
+    for bad_hash, bad_target in [(-4, 8), (-4, -8), (4, 0), (4, -8), (0, 8), (4, 6)]:
+        with pytest.raises(AssertionError):
+            BlockHashListWithBlockSize(raw, bad_hash, bad_target)
+
+
+def test_compact_chunk_hash_list_negative_and_oob_indexing():
+    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.data import (
+        BlobBlockHashes,
+        chunk_hashes_for_block_size,
+    )
+
+    raw = [BlockHash(bytes([i, i + 1])) for i in range(5)]
+    buf = BlobBlockHashes(memoryview(b"".join(raw)), 2)
+
+    for seq in (raw, buf):
+        view = chunk_hashes_for_block_size(seq, 16, 32)
+        assert (view[-2], view[-1]) == (raw[1], raw[3])
+        with pytest.raises(IndexError):
+            _ = view[-3]
+        with pytest.raises(IndexError):
+            _ = view[2]
+
+    with pytest.raises(IndexError):
+        _ = chunk_hashes_for_block_size(raw[:1], 16, 32)[-1]
+
+
+def test_block_hash_list_with_block_size_index_types():
+    class _ClampedInt(int):
+        def __iadd__(self, other: int) -> int:
+            return max(0, int(self) + other)
+
+    class _IndexObj:
+        def __init__(self, value: int) -> None:
+            self.value = value
+
+        def __index__(self) -> int:
+            return self.value
+
+    BlockHashListWithBlockSize = kv_cache_utils.BlockHashListWithBlockSize
+    raw = [BlockHash(bytes([i])) for i in range(4)]
+    view = BlockHashListWithBlockSize(raw, 4, 8)
+
+    assert view[_ClampedInt(-1)] == raw[3]
+    with pytest.raises(IndexError):
+        _ = view[_ClampedInt(-3)]
+
+    assert view[_IndexObj(-1)] == raw[3]
+    with pytest.raises(IndexError):
+        _ = view[_IndexObj(-3)]
+
+    for bad_idx in ("0", 1.5, None):
+        with pytest.raises(TypeError, match="Invalid index type"):
+            _ = view[bad_idx]  # type: ignore[call-overload]
+
 
 def test_mamba_group_requires_block_zeroing():
     mamba = MambaSpec(
