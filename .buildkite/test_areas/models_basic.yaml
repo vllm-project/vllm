@@ -211,6 +211,7 @@ steps:
       - vllm/models/ergo/
       - tests/models/ergo/test_amd_moe.py
       - tests/models/ergo/test_mega_moe.py
+      - tests/models/ergo/test_amd_moe_ops.py
       commands:
       - >-
         pytest -v -s
@@ -255,6 +256,7 @@ steps:
       - pytest -v -s tests/models/hy_v4/test_flash_dp_config.py
       - pytest -v -s tests/models/test_dsv4_mono_decode.py
       - pytest -v -s tests/models/ergo/test_amd_moe.py -m 'not distributed'
+      - pytest -v -s tests/models/ergo/test_amd_moe_ops.py
 
 - label: ":nvidia: (B200) Inkling"
   key: inkling-unit-tests-b200
