@@ -156,7 +156,11 @@ def local_route(c):
         cands = []
         for i in range_constexpr(per):
             g = sigmoid(got[p * per + i][0].bitcast(fx.Float32))
-            cands.append((g + bias[i], fx.Int32(lane + 64 * i), g))
+            sc = g + bias[i]
+            # a NaN score ranks below every real one, so the picks are valid
+            # experts in the tie order and every expert hand-off completes
+            sc = (sc == sc).select(sc, fx.Float32(NEG))
+            cands.append((sc, fx.Int32(lane + 64 * i), g))
         css.append(_sorted4(cands))
     mine_e = [fx.Int32(0) for _ in range(np_)]
     mine_w = [fx.Float32(0.0) for _ in range(np_)]
