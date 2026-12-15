@@ -80,7 +80,7 @@ features:
     kv_connector: { kv_connector: HiSparseConnector, kv_role: kv_both, kv_connector_extra_config: {} }
     replica_scaled: { kv_connector_extra_config.host_pool_gib: 128 }
     pd_roles: [decode]
-    hardware: { default: unsupported, arch:sm90: supported, arch:sm100: supported, arch:sm103: supported, arch:gfx950: supported }
+    hardware: { default: unsupported, arch:sm90: supported, arch:sm100: supported, arch:sm103: supported }
     strategies: [single_node_tp, single_node_tep, multi_node_tp, multi_node_tep, multi_node_dep, pd_cluster]
 
 opt_in_features:
