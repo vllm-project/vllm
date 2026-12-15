@@ -737,11 +737,15 @@ class AiterFlashAttentionMetadataBuilder(
         # eligible layers' extends still take the FP8 call.
         self.fp8_extend_query = bool(fp8_query) and all(fp8_query)
         self.cp_tokens_per_iter = _cp_tokens_per_iter_rocm()
+        # A chunk reads at least one context token per extend.
+        workspace_tokens = max(
+            self.cp_tokens_per_iter, vllm_config.scheduler_config.max_num_seqs
+        )
         self.extend_workspace = (
             None
             if self.fp8_extend_query
             else torch.empty(
-                [2, self.cp_tokens_per_iter, self.num_heads_kv, self.headdim],
+                [2, workspace_tokens, self.num_heads_kv, self.headdim],
                 dtype=self.model_config.dtype,
                 device=device,
             )
