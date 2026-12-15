@@ -7,6 +7,9 @@ mod attribution;
 mod bytes;
 mod generic;
 
+#[cfg(test)]
+mod tests;
+
 pub use attribution::{DecodedText, TokenAnchor, TokenAttribution};
 pub(crate) use bytes::ByteDecodeStream;
 pub(crate) use generic::DecodeStream;
