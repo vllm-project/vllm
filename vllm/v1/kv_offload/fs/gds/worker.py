@@ -15,6 +15,8 @@ from vllm.v1.kv_offload.base import CanonicalKVCaches
 from vllm.v1.kv_offload.file_mapper import FileMapper
 from vllm.v1.kv_offload.fs.gds.cufile_bindings import (
     CUfileBoolConfigParameter,
+    cuFileBufDeregister,
+    cuFileBufRegister,
     cuFileDriverClose,
     cuFileDriverOpen,
     cuFileHandleDeregister,
@@ -31,6 +33,10 @@ logger = init_logger(__name__)
 
 class GDSOffloadingWorker(ThreadPoolFSWorker):
     """GPU<->NVMe transfers via NVIDIA cuFile synchronous API.
+
+    NVIDIA GPUs use GPUDirect Storage. Intel XPUs need a libcufile that
+    implements the cuFile API for XPU device memory; on XPU the worker
+    registers the KV cache with cuFileBufRegister.
 
     Each file's I/O is submitted to a thread pool so multiple operations
     overlap on the NVMe device (higher queue depth = higher throughput).
@@ -57,8 +63,10 @@ class GDSOffloadingWorker(ThreadPoolFSWorker):
         root_dir: str,
         extra_config: dict[str, Any],
     ):
-        if not current_platform.is_cuda():
-            raise RuntimeError("GDS offloading requires an NVIDIA CUDA GPU.")
+        if not (current_platform.is_cuda() or current_platform.is_xpu()):
+            raise RuntimeError(
+                "GDS offloading requires an NVIDIA CUDA GPU or an Intel XPU."
+            )
         io_threads = int(extra_config.get("gds_max_io_threads", 32))
         super().__init__(
             file_mapper=file_mapper,
@@ -67,6 +75,7 @@ class GDSOffloadingWorker(ThreadPoolFSWorker):
             max_io_threads=io_threads,
         )
         self._driver_open = False
+        self._registered_bufs: list[int] = []
         try:
             self._validate_gds(device, kv_caches, root_dir, io_threads)
         except Exception:
@@ -98,6 +107,18 @@ class GDSOffloadingWorker(ThreadPoolFSWorker):
         )
         cuFileDriverOpen()
         self._driver_open = True
+
+        if current_platform.is_xpu():
+            # An XPU libcufile may move unregistered device memory only
+            # through a host bounce buffer, which needs compat mode.
+            # Register each KV storage once so all I/O takes the direct path.
+            storages = {
+                s.data_ptr(): s.nbytes()
+                for s in (t.tensor.untyped_storage() for t in kv_caches.tensors)
+            }
+            for ptr, nbytes in storages.items():
+                cuFileBufRegister(ptr, nbytes)
+                self._registered_bufs.append(ptr)
 
         # A uint8 view of block 0 of the first KV tensor.
         kv = kv_caches.tensors[0]
@@ -207,6 +228,11 @@ class GDSOffloadingWorker(ThreadPoolFSWorker):
             os.close(fd)
 
     def shutdown_backend(self) -> None:
+        while self._registered_bufs:
+            try:
+                cuFileBufDeregister(self._registered_bufs.pop())
+            except RuntimeError as e:
+                logger.warning("cuFileBufDeregister failed: %s", e)
         if self._driver_open:
             self._driver_open = False
             try:

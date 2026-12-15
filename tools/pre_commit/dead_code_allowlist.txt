@@ -432,8 +432,6 @@ vllm/v1/kv_offload/fs/gds/cufile_bindings.py:unused-attribute:CUfileBoolConfigPa
 vllm/v1/kv_offload/fs/gds/cufile_bindings.py:unused-attribute:CUfileBoolConfigParameter.CUFILE_PARAM_SKIP_TOPOLOGY_DETECTION
 vllm/v1/kv_offload/fs/gds/cufile_bindings.py:unused-attribute:CUfileBoolConfigParameter.CUFILE_PARAM_STREAM_MEMOPS_BYPASS
 vllm/v1/kv_offload/fs/gds/cufile_bindings.py:unused-attribute:CUfileBoolConfigParameter.CUFILE_PARAM_USE_PCIP2PDMA
-vllm/v1/kv_offload/fs/gds/cufile_bindings.py:unused-function:cuFileBufDeregister
-vllm/v1/kv_offload/fs/gds/cufile_bindings.py:unused-function:cuFileBufRegister
 vllm/v1/kv_offload/fs/worker.py:unused-class:StreamCompletion
 vllm/v1/kv_offload/tiering/base.py:unused-attribute:SecondaryTierManager._offloading_spec
 vllm/v1/kv_offload/tiering/example/manager.py:unused-attribute:ExampleSecondaryTierManager._chunk_size

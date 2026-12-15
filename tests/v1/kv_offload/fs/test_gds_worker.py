@@ -9,6 +9,7 @@ temp-file publishing, cleanup) without GDS hardware.
 
 import os
 from collections.abc import Iterator
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -25,7 +26,8 @@ from vllm.v1.kv_offload.fs.gds.worker import GDSOffloadingWorker
 from vllm.v1.kv_offload.fs.worker import FileOp
 
 pytestmark = pytest.mark.skipif(
-    not current_platform.is_cuda(), reason="GDS offloading requires CUDA"
+    not (current_platform.is_cuda() or current_platform.is_xpu()),
+    reason="GDS offloading requires CUDA or XPU",
 )
 
 _PAGE_SIZE = 4096
@@ -49,6 +51,8 @@ class FakeCuFile:
             "cuFileSetParameterBool",
             "cuFileDriverOpen",
             "cuFileDriverClose",
+            "cuFileBufRegister",
+            "cuFileBufDeregister",
             "cuFileHandleRegister",
             "cuFileHandleDeregister",
             "cuFileWrite",
@@ -78,6 +82,12 @@ class FakeCuFile:
     def cuFileDriverClose(self) -> None:
         self.calls.append(("cuFileDriverClose",))
 
+    def cuFileBufRegister(self, dev_ptr: int, size: int) -> None:
+        self.calls.append(("cuFileBufRegister", dev_ptr, size))
+
+    def cuFileBufDeregister(self, dev_ptr: int) -> None:
+        self.calls.append(("cuFileBufDeregister", dev_ptr))
+
     def cuFileHandleRegister(self, fd: int) -> int:
         return fd
 
@@ -106,7 +116,9 @@ def cufile(monkeypatch) -> FakeCuFile:
 
 @pytest.fixture
 def kv_caches() -> CanonicalKVCaches:
-    tensor = torch.zeros(4, _PAGE_SIZE, dtype=torch.int8, device="cuda")
+    tensor = torch.zeros(
+        4, _PAGE_SIZE, dtype=torch.int8, device=current_platform.device_type
+    )
     return CanonicalKVCaches(
         tensors=[CanonicalKVCacheTensor(tensor=tensor, page_size_bytes=_PAGE_SIZE)],
         group_data_refs=[],
@@ -148,6 +160,11 @@ def worker(cufile, mapper, kv_caches, tmp_path) -> Iterator[GDSOffloadingWorker]
     w.shutdown()
 
 
+def _kv_storage(kv_caches) -> tuple[int, int]:
+    storage = kv_caches.tensors[0].tensor.untyped_storage()
+    return storage.data_ptr(), storage.nbytes()
+
+
 def _files_under(root) -> list[str]:
     return sorted(
         os.path.relpath(os.path.join(d, f), root)
@@ -166,7 +183,7 @@ def test_init_disables_compat_mode_then_probes_one_kv_block(
     w = _make_worker(mapper, kv_caches, tmp_path)
 
     probe = (block.data_ptr(), _PAGE_SIZE, 0)
-    assert cufile.calls == [
+    expected: list[tuple] = [
         (
             "cuFileSetParameterBool",
             CUfileBoolConfigParameter.CUFILE_PARAM_PROPERTIES_ALLOW_COMPAT_MODE,
@@ -176,6 +193,10 @@ def test_init_disables_compat_mode_then_probes_one_kv_block(
         ("cuFileWrite", *probe),
         ("cuFileRead", *probe),
     ]
+    if current_platform.is_xpu():
+        # XPU registers the KV storage after the driver opens, before the probe.
+        expected.insert(2, ("cuFileBufRegister", *_kv_storage(kv_caches)))
+    assert cufile.calls == expected
     assert _files_under(tmp_path) == []
 
     w.shutdown()
@@ -219,6 +240,35 @@ def test_driver_setup_failure_does_not_close_unopened_driver(
         _make_worker(mapper, kv_caches, tmp_path)
 
     assert not {"cuFileWrite", "cuFileDriverClose"} & set(cufile.op_names())
+
+
+@pytest.mark.parametrize("platform", ["cuda", "xpu"])
+def test_kv_cache_registered_only_on_xpu(
+    monkeypatch, cufile, mapper, kv_caches, tmp_path, platform
+):
+    """On XPU the KV storage is registered after the driver opens and before
+    the probe, and deregistered before the driver closes. CUDA registers
+    nothing."""
+    monkeypatch.setattr(
+        gds_worker,
+        "current_platform",
+        SimpleNamespace(
+            is_cuda=lambda: platform == "cuda", is_xpu=lambda: platform == "xpu"
+        ),
+    )
+    _make_worker(mapper, kv_caches, tmp_path).shutdown()
+
+    ops = cufile.calls
+    ptr, nbytes = _kv_storage(kv_caches)
+    if platform == "xpu":
+        assert ops[1:3] == [
+            ("cuFileDriverOpen",),
+            ("cuFileBufRegister", ptr, nbytes),
+        ]
+        assert ops[3][0] == "cuFileWrite"
+        assert ops[-2:] == [("cuFileBufDeregister", ptr), ("cuFileDriverClose",)]
+    else:
+        assert not {"cuFileBufRegister", "cuFileBufDeregister"} & set(cufile.op_names())
 
 
 def test_write_block_publishes_ops_at_their_offsets(worker, cufile, tmp_path):
