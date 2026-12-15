@@ -519,8 +519,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn unified_stream_parses_formatted_tool_call_without_latch() {
+    fn hermes_parser() -> vllm_parser::unified::CombinedParser {
         use vllm_parser::tool::{HermesToolParser, ToolParserContext};
 
         let hermes = HermesToolParser::create(ToolParserContext {
@@ -528,7 +527,55 @@ mod tests {
             tokenizer: Arc::new(TestTokenizer::new()),
         })
         .unwrap();
-        let parser = vllm_parser::unified::CombinedParser::new(None, Some(Box::new(hermes)));
+        vllm_parser::unified::CombinedParser::new(None, Some(Box::new(hermes)))
+    }
+
+    #[tokio::test]
+    async fn streamed_name_survives_a_missing_or_invalid_arguments_header() {
+        use crate::event::{AssistantMessageExt as _, ChatEvent};
+        use crate::output::structured::structured_chat_event_stream;
+
+        let prefix = r#"<tool_call>{"name":"weather""#;
+        for suffix in ["", r#","wrong":{}}"#] {
+            for chunks in [
+                vec![decoded_delta(prefix), finished_delta(suffix)],
+                vec![finished_delta(&format!("{prefix}{suffix}"))],
+            ] {
+                let stream = stream::iter(chunks.into_iter().map(Ok));
+                let parsed = unified_event_stream(stream, Box::new(hermes_parser()));
+                let events = structured_chat_event_stream(parsed, None)
+                    .collect::<Vec<_>>()
+                    .await
+                    .into_iter()
+                    .collect::<crate::Result<Vec<_>>>()
+                    .unwrap();
+                let Some(ChatEvent::ToolCallStart { id, name, .. }) = events.first() else {
+                    panic!("missing tool name: {events:?}");
+                };
+                assert_eq!(name, "weather");
+                let Some(ChatEvent::Done {
+                    message,
+                    finish_reason,
+                    ..
+                }) = events.last()
+                else {
+                    panic!("missing final message: {events:?}");
+                };
+                assert_eq!(finish_reason, &crate::FinishReason::Stop(None));
+                let mut calls = message.tool_calls();
+                let call = calls.next().unwrap();
+                assert_eq!(&call.id, id);
+                assert_eq!(&call.name, name);
+                assert!(call.arguments.is_empty());
+                assert!(calls.next().is_none());
+                assert_eq!(message.text(), suffix);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn unified_stream_parses_formatted_tool_call_without_latch() {
+        let parser = hermes_parser();
 
         // Regression guard: a formatted call (space before the outer `}`) must not
         // trip the parse-error latch that turns it and every later call into text.

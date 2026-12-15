@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import tempfile
 from collections import defaultdict
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass, replace
 from itertools import count
 from pathlib import Path
@@ -69,6 +69,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheGroup,
     KVCacheLayerConfig,
     KVCacheSpec,
+    KVCacheStage,
     MambaSpec,
     ManagerConfig,
     MultiComponentSpec,
@@ -279,6 +280,55 @@ def KVCacheGroupSpec(layer_names, spec, **kwargs):
     return make_kv_cache_group(list(layer_names), spec, **kwargs)
 
 
+def as_single_stage(kv_cache_config: KVCacheConfig) -> KVCacheConfig:
+    """`kv_cache_config` as the only pipeline stage of its model, unless it has
+    stages. A block takes the bytes its device tensors place per block, or
+    its groups' pages when it places none."""
+    if kv_cache_config.pipeline_stages:
+        return kv_cache_config
+    groups = kv_cache_config.kv_cache_groups
+    tensors = [t for t in kv_cache_config.kv_cache_tensors if not t.host_resident]
+    kv_cache_config.global_kv_cache_groups = tuple(groups)
+    kv_cache_config.pipeline_stages = (
+        KVCacheStage(
+            bytes_per_block=tensors[0].size // kv_cache_config.num_blocks
+            if tensors and kv_cache_config.num_blocks
+            else sum(group.page_size_bytes for group in groups),
+            layers=frozenset(name for g in groups for name in g.layer_names),
+        ),
+    )
+    return kv_cache_config
+
+
+def as_pipeline_stage(
+    kv_cache_config: KVCacheConfig,
+    global_groups: Sequence[KVCacheGroup],
+    stage_layers: Sequence[Collection[str]],
+) -> KVCacheConfig:
+    """`kv_cache_config`, the config of a pipeline stage's workers, as a stage
+    of the model whose groups are `global_groups` and whose stages hold
+    `stage_layers`. A block takes the bytes of its groups' pages."""
+    kv_cache_config.global_kv_cache_groups = tuple(global_groups)
+    kv_cache_config.pipeline_stages = tuple(
+        KVCacheStage(
+            bytes_per_block=sum(
+                group.page_size_bytes for group in kv_cache_config.stage_groups(layers)
+            ),
+            layers=frozenset(layers),
+        )
+        for layers in stage_layers
+    )
+    return kv_cache_config
+
+
+def make_stage_configs(config: KVCacheConfig) -> list[KVCacheConfig]:
+    """Project a tensor-free scheduler fixture onto each pipeline stage."""
+    return [
+        replace(config, kv_cache_groups=config.stage_groups(stage.layers))
+        for stage in config.pipeline_stages
+    ]
+
+
 def create_scheduler(
     vllm_config: VllmConfig,
     num_blocks: int = 10000,
@@ -315,7 +365,7 @@ def create_scheduler(
     )
     return scheduler_cls(
         vllm_config=vllm_config,
-        kv_cache_config=kv_cache_config,
+        kv_cache_config=as_single_stage(kv_cache_config),
         collect_stats=True,
         structured_output_manager=StructuredOutputManager(vllm_config),
         block_size=scheduler_block_size or block_size,
@@ -746,8 +796,10 @@ def make_kv_cache_config(
                 MambaManager.config(enable_prefix_caching=enable_prefix_caching),
             )
         )
-    return KVCacheConfig(
-        num_blocks=num_blocks, kv_cache_tensors=[], kv_cache_groups=kv_cache_groups
+    return as_single_stage(
+        KVCacheConfig(
+            num_blocks=num_blocks, kv_cache_tensors=[], kv_cache_groups=kv_cache_groups
+        )
     )
 
 
@@ -894,6 +946,40 @@ def make_nixl_push_scheduler(
     sched.blocks_per_sw = []
 
     return sched
+
+
+def make_nixl_pcp_producer(
+    connector_cls: type[KVConnectorBase_V1],
+    pcp_rank: int,
+    pcp_size: int = 2,
+    dcp_size: int = 1,
+) -> Any:
+    """Build a worker-role NIXL connector for one PCP rank of a kv_producer.
+
+    The caller patches `base_worker.NixlWrapper`.
+    """
+    from unittest.mock import patch
+
+    from vllm.v1.attention.backends.flash_attn import FlashAttentionBackend
+
+    block_size = maybe_update_block_size(16)
+    vllm_config = create_vllm_config(kv_role="kv_producer", block_size=block_size)
+    vllm_config.parallel_config.prefill_context_parallel_size = pcp_size
+    vllm_config.parallel_config.decode_context_parallel_size = dcp_size
+    base_worker = "vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker"
+    with (
+        patch(
+            f"{base_worker}.get_current_attn_backends",
+            return_value=[FlashAttentionBackend],
+        ),
+        patch(f"{base_worker}.get_pcp_group") as mock_get_pcp_group,
+    ):
+        mock_get_pcp_group.return_value.rank_in_group = pcp_rank
+        return connector_cls(
+            vllm_config,
+            KVConnectorRole.WORKER,
+            make_kv_cache_config(block_size=block_size),
+        )
 
 
 def make_moriio_writer(fake_worker: Any) -> Any:
