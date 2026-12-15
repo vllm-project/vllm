@@ -21,18 +21,11 @@ import numpy as np
 import pytest
 import torch
 
-from tests.v1.kv_connector.unit.offloading_connector.test_config import (
-    _make_vllm_config,
+from tests.v1.kv_offload.tiering.conftest import (
+    make_gqa_offloading_spec,
+    run_eviction_and_cross_tp_restart_promotion,
 )
-from tests.v1.kv_connector.unit.offloading_connector.utils import make_kv_cache_group
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading import canonical_mapping
-from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
-    build_offloading_config,
-)
-from vllm.v1.kv_cache_interface import (
-    AttentionSpec,
-    KVCacheConfig,
-)
 from vllm.v1.kv_offload.base import (
     Locality,
     LookupResult,
@@ -1361,26 +1354,9 @@ def test_cascade_store_emits_fs_event_through_tiering_manager(tmp_path, manager_
         tier.shutdown()
 
 
-def _canonical_gqa_spec(tp_size: int, layout: str = "LBNHC"):
-    config = _make_vllm_config(
-        tensor_parallel_size=tp_size,
-        extra_config={"canonical_layout": True, "cpu_bytes_to_use": 1 << 20},
-    )
-    get_kv_heads = config.model_config.get_total_num_kv_heads
-    assert isinstance(get_kv_heads, MagicMock)
-    get_kv_heads.return_value = 1
-    config.cache_config.kv_cache_layout = layout
-    config.parallel_config.distributed_executor_backend = "mp"
+def _canonical_gqa_spec(tp_size: int, layout: str = "LBNHC") -> TieringOffloadingSpec:
     # Larger than the platform alignment, so padding cannot hide duplicate heads.
-    cache_spec = AttentionSpec(
-        block_size=64, num_kv_heads=1, head_size=128, dtype=torch.float16
-    )
-    kv_config = KVCacheConfig(
-        num_blocks=4,
-        kv_cache_tensors=[],
-        kv_cache_groups=[make_kv_cache_group(["layer"], cache_spec)],
-    )
-    return TieringOffloadingSpec(build_offloading_config(config, kv_config))
+    return make_gqa_offloading_spec(tp_size, canonical=True, layout=layout)
 
 
 @pytest.mark.parametrize(
@@ -1500,6 +1476,171 @@ def test_canonical_fs_upgrade_isolates_legacy_files(
     finally:
         for tier in tiers:
             tier.shutdown()
+
+
+def test_direct_head_sharded_fs_misses_across_tp_sizes(tmp_path):
+    """Direct head-sharded blocks hit at the same TP size and miss at another,
+    and never collide with canonical-layout namespaces."""
+    tp1_spec = make_gqa_offloading_spec(1, canonical=False, total_kv_heads=4)
+    tp2_spec = make_gqa_offloading_spec(2, canonical=False, total_kv_heads=4)
+    canonical_spec = make_gqa_offloading_spec(1, canonical=True, total_kv_heads=4)
+    # Same total chunk size across TP=1 and TP=2, so only namespace isolation
+    # prevents cross-TP reads from silently returning wrong head offsets.
+    chunk_bytes = tp1_spec.kv_bytes_per_chunk
+    assert tp2_spec.kv_bytes_per_chunk == chunk_bytes
+
+    expected = torch.arange(2 * chunk_bytes, dtype=torch.int64).reshape(2, -1)
+    expected = ((expected % 251) + 1).to(torch.uint8)
+    keys = [key(10), key(11)]
+
+    writer_tensor = _page_aligned_zero_tensor(4, chunk_bytes, torch.uint8)
+    writer_tensor[:2] = expected
+    writer = FileSystemTierManager(
+        offloading_spec=tp1_spec,
+        parent_ctx=_parent_ctx(memoryview(writer_tensor.numpy())),
+        tier_type="fs",
+        root_dir=str(tmp_path),
+    )
+    try:
+        writer.submit_store(make_job(1, keys, [0, 1]))
+        results = drain(writer)
+        assert len(results) == 1 and results[0].success
+        writer_base = writer.file_mapper.base_path
+    finally:
+        writer.shutdown()
+
+    # Same-input control: a fresh direct TP=1 reader hits and restores bytes.
+    control_tensor = _page_aligned_zero_tensor(4, chunk_bytes, torch.uint8)
+    control = FileSystemTierManager(
+        offloading_spec=tp1_spec,
+        parent_ctx=_parent_ctx(memoryview(control_tensor.numpy())),
+        tier_type="fs",
+        root_dir=str(tmp_path),
+    )
+    tp2_tensor = _page_aligned_zero_tensor(4, chunk_bytes, torch.uint8)
+    tp2_reader = FileSystemTierManager(
+        offloading_spec=tp2_spec,
+        parent_ctx=_parent_ctx(memoryview(tp2_tensor.numpy())),
+        tier_type="fs",
+        root_dir=str(tmp_path),
+    )
+    canon_tensor = _page_aligned_zero_tensor(4, chunk_bytes, torch.uint8)
+    canon_reader = FileSystemTierManager(
+        offloading_spec=canonical_spec,
+        parent_ctx=_parent_ctx(memoryview(canon_tensor.numpy())),
+        tier_type="fs",
+        root_dir=str(tmp_path),
+    )
+    try:
+        assert control.file_mapper.base_path == writer_base
+        assert lookup_and_wait(control, keys) == [LookupResult.HIT] * 2
+        control.submit_load(make_job(2, keys, [2, 3], is_promotion=True))
+        results = drain(control)
+        assert len(results) == 1 and results[0].success
+        assert torch.equal(control_tensor[[2, 3]], expected)
+
+        assert tp2_reader.file_mapper.base_path != writer_base
+        assert tp2_reader.file_mapper.get_run_config()["tp_size"] == 2
+        assert lookup_and_wait(tp2_reader, keys) == [LookupResult.MISS] * 2
+
+        assert canon_reader.file_mapper.base_path != writer_base
+        assert lookup_and_wait(canon_reader, keys) == [LookupResult.MISS] * 2
+    finally:
+        control.shutdown()
+        tp2_reader.shutdown()
+        canon_reader.shutdown()
+
+
+def test_canonical_fs_isolates_incompatible_kv_layouts(tmp_path):
+    """Canonical FS hits across TP for the same layout family and misses when
+    the KV cache layout family differs (NHD vs HND)."""
+    writer_spec = make_gqa_offloading_spec(
+        1, canonical=True, layout="LBNHC", total_kv_heads=4
+    )
+    same_layout_spec = make_gqa_offloading_spec(
+        2, canonical=True, layout="LBNHC", total_kv_heads=4
+    )
+    other_layout_spec = make_gqa_offloading_spec(
+        2, canonical=True, layout="LBHNC", total_kv_heads=4
+    )
+    chunk_bytes = writer_spec.kv_bytes_per_chunk
+    expected = torch.arange(2 * chunk_bytes, dtype=torch.int64).reshape(2, -1)
+    expected = ((expected % 239) + 3).to(torch.uint8)
+    keys = [key(20), key(21)]
+
+    writer_tensor = _page_aligned_zero_tensor(4, chunk_bytes, torch.uint8)
+    writer_tensor[:2] = expected
+    writer = FileSystemTierManager(
+        offloading_spec=writer_spec,
+        parent_ctx=_parent_ctx(memoryview(writer_tensor.numpy())),
+        tier_type="fs",
+        root_dir=str(tmp_path),
+    )
+    try:
+        writer.submit_store(make_job(1, keys, [0, 1]))
+        results = drain(writer)
+        assert len(results) == 1 and results[0].success
+    finally:
+        writer.shutdown()
+
+    same_tensor = _page_aligned_zero_tensor(4, chunk_bytes, torch.uint8)
+    same_reader = FileSystemTierManager(
+        offloading_spec=same_layout_spec,
+        parent_ctx=_parent_ctx(memoryview(same_tensor.numpy())),
+        tier_type="fs",
+        root_dir=str(tmp_path),
+    )
+    other_tensor = _page_aligned_zero_tensor(4, chunk_bytes, torch.uint8)
+    other_reader = FileSystemTierManager(
+        offloading_spec=other_layout_spec,
+        parent_ctx=_parent_ctx(memoryview(other_tensor.numpy())),
+        tier_type="fs",
+        root_dir=str(tmp_path),
+    )
+    try:
+        assert lookup_and_wait(same_reader, keys) == [LookupResult.HIT] * 2
+        same_reader.submit_load(make_job(2, keys, [1, 0], is_promotion=True))
+        results = drain(same_reader)
+        assert len(results) == 1 and results[0].success
+        assert torch.equal(same_tensor[[1, 0]], expected)
+
+        assert other_reader.file_mapper.base_path != same_reader.file_mapper.base_path
+        assert (
+            other_reader.file_mapper.fields["canonical_format"]
+            != same_reader.file_mapper.fields["canonical_format"]
+        )
+        assert lookup_and_wait(other_reader, keys) == [LookupResult.MISS] * 2
+    finally:
+        same_reader.shutdown()
+        other_reader.shutdown()
+
+
+def test_canonical_fs_eviction_and_cross_tp_restart_promotion(tmp_path, manager_lock):
+    """Canonical blocks cascaded to FS survive CPU eviction (promoted back on
+    the same engine) and a restart under a different TP size."""
+    tp1_spec = make_gqa_offloading_spec(1, canonical=True, total_kv_heads=4)
+    tp2_spec = make_gqa_offloading_spec(2, canonical=True, total_kv_heads=4)
+    chunk_bytes = tp1_spec.kv_bytes_per_chunk
+    expected = torch.arange(2 * chunk_bytes, dtype=torch.int64).reshape(2, -1)
+    expected = ((expected % 241) + 5).to(torch.uint8)
+
+    run_eviction_and_cross_tp_restart_promotion(
+        make_tier_fn=lambda spec, view, lock: FileSystemTierManager(
+            offloading_spec=spec,
+            parent_ctx=_parent_ctx(view, lock),
+            tier_type="fs",
+            root_dir=str(tmp_path),
+            n_read_threads=2,
+            n_write_threads=2,
+        ),
+        alloc_tensor_fn=lambda n, size: _page_aligned_zero_tensor(n, size, torch.uint8),
+        tp1_spec=tp1_spec,
+        tp2_spec=tp2_spec,
+        manager_lock=manager_lock,
+        target_keys=[key(30), key(31)],
+        evict_keys=[key(32), key(33)],
+        expected=expected,
+    )
 
 
 class TestFSPromotion:
