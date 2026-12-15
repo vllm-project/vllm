@@ -124,9 +124,6 @@ class KVTransferConfig:
     consumer once loaded. Must be set on both sides; applies to requests with
     do_remote_decode (producer) or do_remote_prefill (consumer) set."""
 
-    mrope_position_limit: int | None = field(default=None, init=False)
-    """Smallest M-RoPE table length measured on decode workers at startup."""
-
     def compile_factors(self) -> CompileFactors:
         """This config does not affect the compiled graph.
 
@@ -137,6 +134,9 @@ class KVTransferConfig:
         return {}
 
     def __post_init__(self) -> None:
+        # Measured after worker startup, outside the serialized connector config.
+        self.mrope_position_limit: int | None = None
+
         if self.engine_id is None:
             self.engine_id = str(uuid.uuid4())
 
