@@ -442,8 +442,12 @@ class ErgoMoE(nn.Module):
             )
         if not ROUTES.on("moe_experts"):
             return
+        moe_parallel = self.experts.routed_experts.moe_config.moe_parallel_config
         if not isinstance(experts, ErgoAiterMxfp4Experts):
             reason = f"{type(experts).__name__} experts, not AITER MXFP4"
+        elif moe_parallel.use_all2all_kernels:
+            # the route takes the rank's own tokens only: no dispatch / combine
+            reason = "data or context parallel experts (all-to-all dispatch)"
         elif self.n_redundant_experts:
             reason = "EPLB"
         else:
