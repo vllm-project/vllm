@@ -240,6 +240,7 @@ def benchmark_multimodal_processor(
             n=1,
             temperature=0.0,
             max_tokens=output_len,
+            ignore_eos=args.ignore_eos,
             detokenize=True,
             watermarking=False,
         )
@@ -263,7 +264,11 @@ def benchmark_multimodal_processor(
         warmup_prompts = [req.prompt for req in warmup_requests]
         warmup_output_lens = [req.expected_output_len for req in warmup_requests]
         warmup_sampling_params = [
-            SamplingParams(max_tokens=output_len, watermarking=False)
+            SamplingParams(
+                max_tokens=output_len,
+                ignore_eos=args.ignore_eos,
+                watermarking=False,
+            )
             for output_len in warmup_output_lens
         ]
         llm.chat(
@@ -299,12 +304,15 @@ def benchmark_multimodal_processor(
         mm_stats_by_stage, selected_percentiles
     )
 
-    completed = len([o for o in outputs if o.finished])
-    failed = len(outputs) - completed
-
+    completed = 0
+    total_output_tokens = 0
     e2el_times = []
     for output in outputs:
-        if not output.finished or output.metrics is None:
+        if not output.finished:
+            continue
+        completed += 1
+        total_output_tokens += sum(len(o.token_ids) for o in output.outputs)
+        if output.metrics is None:
             continue
         metrics = output.metrics
         # Calculate E2E latency as: TTFT + (last_token_ts - first_token_ts)
@@ -353,7 +361,8 @@ def benchmark_multimodal_processor(
 
     benchmark_result = {
         "completed": completed,
-        "failed": failed,
+        "failed": len(outputs) - completed,
+        "total_output_tokens": total_output_tokens,
         "mean_e2el_ms": mean_e2el_ms,
         "median_e2el_ms": median_e2el_ms,
         "std_e2el_ms": std_e2el_ms,
@@ -391,6 +400,11 @@ def add_cli_args(parser: FlexibleArgumentParser) -> None:
         type=int,
         default=1,
         help="Number of warmup prompts to process.",
+    )
+    parser.add_argument(
+        "--ignore-eos",
+        action="store_true",
+        help="Ignore end-of-sequence tokens in warmup and measured requests.",
     )
 
     from vllm.benchmarks.datasets import (
@@ -456,6 +470,7 @@ def main(args: argparse.Namespace) -> None:
     print("\n" + "=" * 80)
     print("Multimodal Processor Benchmark Results")
     print("=" * 80)
+    print(f"Total output tokens: {result['total_output_tokens']}")
 
     if "mm_processor_stats" in result:
         print("\nMM Processor Metrics:")
@@ -518,6 +533,7 @@ def main(args: argparse.Namespace) -> None:
             "num_prompts": args.num_prompts,
             "input_len": getattr(args, "random_input_len", None),
             "output_len": getattr(args, "random_output_len", None),
+            "ignore_eos": args.ignore_eos,
         }
         result["timestamp"] = datetime.now().isoformat()
 

@@ -92,6 +92,10 @@ pub struct MmProcessorArgs {
     #[arg(long, default_value_t = 128)]
     pub random_output_len: usize,
 
+    /// Ignore end-of-sequence tokens in warmup and measured requests.
+    #[arg(long)]
+    pub ignore_eos: bool,
+
     /// Prefix token length per prompt.
     #[arg(long, default_value_t = 0)]
     pub random_prefix_len: usize,
@@ -349,7 +353,7 @@ async fn run_mm_processor_with_engine(
             warmup_share,
         )?;
         eprintln!("Processing {} warmup requests...", warmup.len());
-        run_batch(&chat, &warmup, &semaphore).await;
+        run_batch(&chat, &warmup, &semaphore, args.ignore_eos).await;
         let _ = timing.stat();
     }
 
@@ -365,18 +369,12 @@ async fn run_mm_processor_with_engine(
     )?;
     eprintln!("Processing {} requests...", samples.len());
     let start_time = Instant::now();
-    let outcomes = run_batch(&chat, &samples, &semaphore).await;
+    let outcomes = run_batch(&chat, &samples, &semaphore, args.ignore_eos).await;
     let total_time = start_time.elapsed();
-
-    let completed = outcomes.iter().filter(|outcome| outcome.is_ok()).count();
-    let failed = outcomes.len() - completed;
-    let e2el_times: Vec<f64> = outcomes
-        .iter()
-        .filter_map(|outcome| outcome.as_ref().ok().map(|elapsed| elapsed.as_secs_f64()))
-        .collect();
 
     let per_request = timing.stat();
     let stats = aggregate_stats(per_request, &percentiles);
+    let result = aggregate_outcomes(outcomes, &percentiles, stats);
 
     eprintln!(
         "Processed {} requests (+{} warmup) for model `{}`",
@@ -384,11 +382,13 @@ async fn run_mm_processor_with_engine(
         args.num_warmups,
         args.model
     );
-    print_report(&stats, &percentiles);
-    print_e2el_summary(completed, failed, total_time, &e2el_times, &percentiles);
+    print_report(&result.mm_processor_stats, &percentiles);
+    print_e2el_summary(&result, total_time);
 
     if let Some(path) = &args.output_json {
-        write_result_json(path, completed, failed, &e2el_times, &percentiles, stats)?;
+        let json = serde_json::to_string_pretty(&result).context("failed to serialize result")?;
+        std::fs::write(path, format!("{json}\n"))
+            .with_context(|| format!("failed to write {path}"))?;
         eprintln!("Wrote stats JSON to {path}");
     }
 
@@ -397,26 +397,28 @@ async fn run_mm_processor_with_engine(
 }
 
 /// Submit every sample through the chat pipeline and drive each stream to
-/// completion, returning per-request wall-clock latencies.
+/// completion, returning per-request wall-clock latencies and token counts.
 async fn run_batch(
     chat: &ChatLlm,
     samples: &[SampleRequest],
     semaphore: &Arc<Semaphore>,
-) -> Vec<Result<Duration>> {
+    ignore_eos: bool,
+) -> Vec<Result<(Duration, usize)>> {
     let submissions = samples.iter().map(|sample| {
-        let request = build_chat_request(sample);
+        let request = build_chat_request(sample, ignore_eos);
         let semaphore = semaphore.clone();
         async move {
             let _permit = semaphore.acquire().await.context("semaphore closed")?;
             let request = request?;
             let start = Instant::now();
-            chat.chat(request)
+            let message = chat
+                .chat(request)
                 .await
                 .context("failed to submit request")?
                 .collect_message()
                 .await
                 .context("request failed")?;
-            Ok(start.elapsed())
+            Ok((start.elapsed(), message.usage.output_token_count))
         }
     });
     join_all(submissions).await
@@ -453,11 +455,12 @@ fn generate_dataset(
 }
 
 /// Build a chat request from a sample (text prompt + `image_url` parts).
-fn build_chat_request(sample: &SampleRequest) -> Result<ChatRequest> {
+fn build_chat_request(sample: &SampleRequest, ignore_eos: bool) -> Result<ChatRequest> {
     let mut request = ChatRequest::for_test();
     request.request_id = sample.request_id.clone().unwrap_or_else(|| "mm-proc".to_string());
     request.sampling_params.temperature = Some(0.0);
     request.sampling_params.max_tokens = Some(u32::try_from(sample.expected_output_len)?);
+    request.sampling_params.ignore_eos = ignore_eos;
 
     let mut parts = vec![ChatContentPart::text(sample.prompt.as_ref())];
     if let Some(mm_items) = &sample.multi_modal_content {
@@ -603,47 +606,38 @@ fn print_report(stats: &BTreeMap<String, BTreeMap<String, f64>>, percentiles: &[
 }
 
 /// Print the end-to-end latency summary (mirrors the Python report layout).
-fn print_e2el_summary(
-    completed: usize,
-    failed: usize,
-    total_time: Duration,
-    e2el_times_secs: &[f64],
-    percentiles: &[f64],
-) {
-    println!("Completed: {completed}, Failed: {failed}");
-    if e2el_times_secs.is_empty() {
+fn print_e2el_summary(result: &BenchmarkResult, total_time: Duration) {
+    println!("Completed: {}, Failed: {}", result.completed, result.failed);
+    println!("Total output tokens: {}", result.total_output_tokens);
+    if result.completed == 0 {
         println!("End-to-End Latency (ms): no completed requests");
         return;
     }
 
-    let e2el_ms: Vec<f64> = e2el_times_secs.iter().map(|secs| secs * SEC_TO_MS).collect();
-    let sorted = sort_clone(&e2el_ms);
     let mut rows = vec![
         vec!["Metric".to_string(), "Value (ms)".to_string()],
-        vec!["Mean".to_string(), format!("{:.2}", mean(&e2el_ms))],
+        vec!["Mean".to_string(), format!("{:.2}", result.mean_e2el_ms)],
         vec![
             "Median".to_string(),
-            format!("{:.2}", median_sorted(&sorted)),
+            format!("{:.2}", result.median_e2el_ms),
         ],
-        vec!["Std".to_string(), format!("{:.2}", std_dev(&e2el_ms))],
+        vec!["Std".to_string(), format!("{:.2}", result.std_e2el_ms)],
     ];
-    for p in percentiles {
-        rows.push(vec![
-            format!("P{p:?}"),
-            format!("{:.2}", percentile_sorted(&sorted, *p)),
-        ]);
+    for (p, value) in &result.percentiles_e2el_ms {
+        rows.push(vec![format!("P{p:?}"), format!("{value:.2}")]);
     }
     println!("End-to-End Latency (ms):");
     print_table(&rows);
-    let throughput = completed as f64 / total_time.as_secs_f64();
+    let throughput = result.completed as f64 / total_time.as_secs_f64();
     println!("Request throughput: {throughput:.3} req/s");
 }
 
 /// JSON result schema mirroring `vllm bench mm-processor`.
 #[derive(Serialize)]
-struct BenchmarkResultJson {
+struct BenchmarkResult {
     completed: usize,
     failed: usize,
+    total_output_tokens: usize,
     mean_e2el_ms: f64,
     median_e2el_ms: f64,
     std_e2el_ms: f64,
@@ -652,19 +646,23 @@ struct BenchmarkResultJson {
     mm_processor_stats: BTreeMap<String, BTreeMap<String, f64>>,
 }
 
-fn write_result_json(
-    path: &str,
-    completed: usize,
-    failed: usize,
-    e2el_times_secs: &[f64],
+fn aggregate_outcomes(
+    outcomes: Vec<Result<(Duration, usize)>>,
     percentiles: &[f64],
     mm_processor_stats: BTreeMap<String, BTreeMap<String, f64>>,
-) -> Result<()> {
-    let e2el_ms: Vec<f64> = e2el_times_secs.iter().map(|secs| secs * SEC_TO_MS).collect();
+) -> BenchmarkResult {
+    let num_requests = outcomes.len();
+    let mut e2el_ms = Vec::with_capacity(num_requests);
+    let mut total_output_tokens = 0;
+    for (elapsed, tokens) in outcomes.into_iter().flatten() {
+        e2el_ms.push(elapsed.as_secs_f64() * SEC_TO_MS);
+        total_output_tokens += tokens;
+    }
     let sorted = sort_clone(&e2el_ms);
-    let result = BenchmarkResultJson {
-        completed,
-        failed,
+    BenchmarkResult {
+        completed: e2el_ms.len(),
+        failed: num_requests - e2el_ms.len(),
+        total_output_tokens,
         mean_e2el_ms: mean(&e2el_ms),
         median_e2el_ms: median_sorted(&sorted),
         std_e2el_ms: std_dev(&e2el_ms),
@@ -673,15 +671,50 @@ fn write_result_json(
             .map(|p| (*p, percentile_sorted(&sorted, *p)))
             .collect(),
         mm_processor_stats,
-    };
-    let json = serde_json::to_string_pretty(&result).context("failed to serialize result")?;
-    std::fs::write(path, format!("{json}\n")).with_context(|| format!("failed to write {path}"))?;
-    Ok(())
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use clap::Parser;
+
     use super::*;
+
+    #[test]
+    fn ignore_eos_is_opt_in_and_preserves_the_sample_limit() {
+        #[derive(Parser)]
+        struct TestCli {
+            #[command(flatten)]
+            args: MmProcessorArgs,
+        }
+
+        let sample = SampleRequest {
+            expected_output_len: 16,
+            ..Default::default()
+        };
+        for flag in [None, Some("--ignore-eos")] {
+            let argv = ["mm-processor", "--model", "test-model"].into_iter().chain(flag);
+            let args = TestCli::try_parse_from(argv).unwrap().args;
+            let request = build_chat_request(&sample, args.ignore_eos).unwrap();
+            assert_eq!(request.sampling_params.ignore_eos, flag.is_some());
+            assert_eq!(request.sampling_params.max_tokens, Some(16));
+        }
+    }
+
+    #[test]
+    fn aggregate_outcomes_counts_only_successful_requests() {
+        let outcomes = vec![
+            Ok((Duration::from_secs(1), 3)),
+            Err(anyhow::anyhow!("request failed")),
+            Ok((Duration::from_secs(2), 16)),
+        ];
+        let result = aggregate_outcomes(outcomes, &[50.0], BTreeMap::new());
+        let json = serde_json::to_value(result).unwrap();
+        assert_eq!(json["completed"], 2);
+        assert_eq!(json["failed"], 1);
+        assert_eq!(json["total_output_tokens"], 19);
+        assert_eq!(json["mean_e2el_ms"], 1500.0);
+    }
 
     #[test]
     fn build_chat_request_preserves_image_uuid() {
@@ -691,11 +724,11 @@ mod tests {
             multi_modal_content: Some(frags.iter().map(|s| Arc::from(*s)).collect()),
             ..Default::default()
         };
-        let req = build_chat_request(&mk(&[
+        let sample = mk(&[
             r#"{"type":"image_url","image_url":{"url":"data:image/jpeg;base64,AAA"},"uuid":"b0"}"#,
             r#"{"type":"image_url","image_url":{"url":"data:image/jpeg;base64,BBB"}}"#,
-        ]))
-        .unwrap();
+        ]);
+        let req = build_chat_request(&sample, false).unwrap();
         let ChatMessage::User {
             content: ChatContent::Parts(parts),
         } = &req.messages[0]
@@ -709,9 +742,9 @@ mod tests {
                 ChatContentPart::ImageUrl { image_url: u2, detail: None, uuid: None },
             ] if u1.ends_with("AAA") && id == "b0" && u2.ends_with("BBB")
         ));
-        assert!(build_chat_request(&mk(&[
+        let invalid = mk(&[
             r#"{"type":"image_url","image_url":{"url":"data:image/jpeg;base64,AAA"},"uuid":123}"#,
-        ]))
-        .is_err());
+        ]);
+        assert!(build_chat_request(&invalid, false).is_err());
     }
 }
