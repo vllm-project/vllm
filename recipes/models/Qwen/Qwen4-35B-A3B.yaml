@@ -275,15 +275,22 @@ presets:
       more of them are accepted when the request samples.
 
       **Performance.** Measured on the pinned image with the Python frontend,
-      one MI355X per server and real MTP acceptance; not an InferenceX run.
-      `vllm bench serve`, random 1900 input / 420 output tokens, the
-      checkpoint's default sampling, concurrency 16, 12 runs per arm:
+      one MI355X per server and real MTP acceptance; not an InferenceX
+      submission. Replay of the InferenceX AgentX trace at concurrency 16, 4
+      one-hour runs per arm:
 
       | | Baseline | Preset |
       | --- | ---: | ---: |
-      | Total tok/s | 12,888 | 18,622 |
-      | TTFT mean / median (ms) | 184 / 127 | 105 / 73 |
-      | TPOT mean / median (ms) | 6.17 / 5.40 | 4.31 / 4.02 |
+      | TTFT mean / median (ms) | 327 / 199 | 278 / 143 |
+      | TPOT mean / median (ms) | 3.135 / 2.685 | 2.600 / 2.275 |
+      | Output tok/s per user, P50 / P90 | 292 / 152 | 360 / 199 |
+      | Total tok/s | 118,929 | 120,998 |
+      | Accepted tokens per draft | 1.67 | 1.91 |
+
+      `vllm bench serve` with random 1900 input / 420 output tokens and the
+      checkpoint's default sampling at concurrency 16, 12 runs per arm: 12,888
+      to 18,622 total tok/s, TTFT median 127 to 73 ms, TPOT median 5.40 to
+      4.02 ms.
 
       Single-stream TTFT for 600 / 1500 / 3000 / 5000 new tokens: 80 / 89 / 86 /
       93 ms on the baseline, 21 / 31 / 53 / 77 ms with the preset; from 7000
