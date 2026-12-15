@@ -166,7 +166,7 @@ fn lora_to_proto(adapter: &LoadedLora) -> pb::LoraAdapter {
 fn load_lora_status(error: LoadLoraError) -> Status {
     let code = match &error {
         LoadLoraError::Disabled(_) => Code::FailedPrecondition,
-        LoadLoraError::InvalidAdapter { .. } => Code::InvalidArgument,
+        LoadLoraError::InvalidAdapter { .. } | LoadLoraError::DpConfig(_) => Code::InvalidArgument,
         LoadLoraError::PathAccess(LoraPathAccessError::NotFound { .. }) => Code::NotFound,
         LoadLoraError::PathAccess(LoraPathAccessError::InvalidPath { .. }) => Code::InvalidArgument,
         LoadLoraError::PathAccess(LoraPathAccessError::InvalidConfiguration { .. }) => {
@@ -183,6 +183,7 @@ fn load_lora_status(error: LoadLoraError) -> Status {
 fn unload_lora_status(error: UnloadLoraError) -> Status {
     let code = match &error {
         UnloadLoraError::Disabled(_) => Code::FailedPrecondition,
+        UnloadLoraError::StaticDataParallel | UnloadLoraError::DpConfig(_) => Code::InvalidArgument,
         UnloadLoraError::NotFound { .. } => Code::NotFound,
         UnloadLoraError::IntIdMismatch { .. } | UnloadLoraError::Engine { .. } => Code::Internal,
     };

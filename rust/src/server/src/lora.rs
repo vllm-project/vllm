@@ -13,6 +13,7 @@ use thiserror_ext::Macro;
 use tokio::sync::{Mutex, RwLock};
 use tracing::info;
 use vllm_engine_core_client::EngineCoreClient;
+use vllm_engine_core_client::protocol::handshake::EngineCoreReadyResponse;
 use vllm_engine_core_client::protocol::lora::LoraRequest;
 use vllm_engine_core_client::protocol::multimodal::MmModality;
 
@@ -148,8 +149,8 @@ pub(crate) struct LoraManager {
     adapters: RwLock<IndexMap<String, LoadedLora>>,
     /// Monotonic adapter id allocator. LoRA ids are one-indexed.
     id_counter: AtomicU64,
-    /// Serialize dynamic LoRA registry updates around engine utility calls.
-    update_lock: Mutex<()>,
+    /// Serialize updates and remember potentially inconsistent DP adapter slots.
+    update_lock: Mutex<bool>,
     /// Modalities whose `--default-mm-loras` adapter, registered under the
     /// modality's name, serves chat requests that name no adapter.
     default_mm_modalities: Vec<MmModality>,
@@ -159,10 +160,19 @@ pub(crate) struct LoraManager {
 #[error("engine was not started with LoRA enabled")]
 pub(crate) struct LoraDisabledError;
 
+#[derive(Debug, Error)]
+#[error(
+    "Data-parallel LoRA requires VLLM_ALLOW_RUNTIME_LORA_UPDATING=0. \
+     DP LoRA with runtime updating is not supported."
+)]
+pub(crate) struct DpLoraConfigError;
+
 #[derive(Debug, Error, Macro)]
 pub(crate) enum LoadLoraError {
     #[error(transparent)]
     Disabled(#[from] LoraDisabledError),
+    #[error(transparent)]
+    DpConfig(#[from] DpLoraConfigError),
     #[error("{message}")]
     InvalidAdapter { message: String },
     #[error(transparent)]
@@ -185,6 +195,12 @@ pub(crate) enum LoadLoraError {
 pub(crate) enum UnloadLoraError {
     #[error(transparent)]
     Disabled(#[from] LoraDisabledError),
+    #[error(transparent)]
+    DpConfig(#[from] DpLoraConfigError),
+    #[error(
+        "Data-parallel LoRA adapters cannot be unloaded. Restart the engine to release adapter slots."
+    )]
+    StaticDataParallel,
     #[error("LoRA adapter `{lora_name}` is not loaded")]
     NotFound { lora_name: String },
     #[error(
@@ -201,6 +217,25 @@ pub(crate) enum UnloadLoraError {
         #[source]
         source: vllm_engine_core_client::Error,
     },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DpLoraMode {
+    Static,
+}
+
+fn resolve_dp_lora_mode(
+    ready: &EngineCoreReadyResponse,
+) -> Result<Option<DpLoraMode>, DpLoraConfigError> {
+    if !ready.supports_lora || ready.effective_data_parallel_size <= 1 {
+        return Ok(None);
+    }
+    if std::env::var("VLLM_ALLOW_RUNTIME_LORA_UPDATING")
+        .is_ok_and(|value| matches!(value.trim().to_lowercase().as_str(), "1" | "true"))
+    {
+        return Err(DpLoraConfigError);
+    }
+    Ok(Some(DpLoraMode::Static))
 }
 
 /// Check an adapter's name and path, and that its name does not shadow a
@@ -232,6 +267,7 @@ pub(crate) async fn load_static_loras(
     lora_modules: &[LoraModulePath],
     default_mm_loras: &DefaultMmLoras,
 ) -> anyhow::Result<()> {
+    resolve_dp_lora_mode(state.engine_core_client().ready_response())?;
     load_lora_modules(state, lora_modules, "--lora-modules").await?;
     let default_mm_loras = (default_mm_loras.iter())
         .map(|(modality, path)| LoraModulePath {
@@ -271,7 +307,7 @@ impl LoraManager {
         Self {
             adapters: RwLock::new(IndexMap::new()),
             id_counter: AtomicU64::new(0),
-            update_lock: Mutex::new(()),
+            update_lock: Mutex::new(false),
             default_mm_modalities: Vec::new(),
         }
     }
@@ -369,13 +405,31 @@ impl LoraManager {
             base_model_name,
             is_3d_lora_weight,
         } = module;
-        let _guard = self.update_lock.lock().await;
+        let mut load_failed = self.update_lock.lock().await;
         let adapters = self.adapters.read().await;
         let existing_lora_int_id = adapters.get(&lora_name).map(|adapter| adapter.lora_int_id);
         if !load_inplace && existing_lora_int_id.is_some() {
             return Err(LoadLoraError::AlreadyLoaded { lora_name });
         }
-
+        let ready = engine_core_client.ready_response();
+        let static_dp = resolve_dp_lora_mode(ready)? == Some(DpLoraMode::Static);
+        if static_dp {
+            if load_inplace {
+                bail_invalid_adapter!("Data-parallel LoRA does not support load_inplace.");
+            }
+            if *load_failed {
+                bail_invalid_adapter!(
+                    "A previous LoRA load may have left DP ranks out of sync. \
+                     Restart the engine before loading another adapter."
+                );
+            }
+            if adapters.len() >= ready.max_loras as usize {
+                bail_invalid_adapter!(
+                    "Data-parallel LoRA GPU slots are full (max_loras={}).",
+                    ready.max_loras
+                );
+            }
+        }
         let lora_int_id = existing_lora_int_id
             .unwrap_or_else(|| self.id_counter.fetch_add(1, Ordering::Relaxed) + 1);
         let adapter = LoadedLora {
@@ -391,16 +445,28 @@ impl LoraManager {
             load_inplace,
             ..adapter.to_request()
         };
-        let loaded = engine_core_client.add_lora(&lora_request).await.map_err(|source| {
-            LoadLoraError::Engine {
-                lora_name: lora_name.clone(),
-                source,
-            }
+        // A cancelled load also leaves further DP updates blocked.
+        *load_failed = static_dp;
+        let loaded = engine_core_client.add_lora(&lora_request).await;
+        if static_dp && !matches!(&loaded, Ok(true)) {
+            let ranks = engine_core_client
+                .call_utility::<Vec<u64>, _>("list_loras", ())
+                .await
+                .map_err(|source| LoadLoraError::Engine {
+                    lora_name: lora_name.clone(),
+                    source,
+                })?;
+            *load_failed = ranks.iter().any(|ids| ids.contains(&lora_int_id));
+        }
+        let loaded = loaded.map_err(|source| LoadLoraError::Engine {
+            lora_name: lora_name.clone(),
+            source,
         })?;
         if !loaded {
             return Err(LoadLoraError::NotLoaded { lora_name });
         }
         self.adapters.write().await.insert(lora_name, adapter.clone());
+        *load_failed = false;
         Ok(adapter)
     }
 
@@ -412,6 +478,9 @@ impl LoraManager {
         lora_name: &str,
         requested_lora_int_id: Option<u64>,
     ) -> Result<LoadedLora, UnloadLoraError> {
+        if resolve_dp_lora_mode(engine_core_client.ready_response())? == Some(DpLoraMode::Static) {
+            return Err(UnloadLoraError::StaticDataParallel);
+        }
         let _guard = self.update_lock.lock().await;
         let adapter = self.adapters.read().await.get(lora_name).cloned().ok_or_else(|| {
             UnloadLoraError::NotFound {
@@ -453,6 +522,46 @@ mod tests {
 
     use super::{LoadedLora, LoraManager, LoraPathAccessError, validate_lora_path_access};
     use crate::model_names::ServedModelNames;
+
+    #[test]
+    fn dp_lora_mode_matches_python_env() {
+        const CHILD: &str = "VLLM_TEST_DP_LORA_EXPECT_ERROR";
+        const ENV: &str = "VLLM_ALLOW_RUNTIME_LORA_UPDATING";
+        if let Ok(expected) = std::env::var(CHILD) {
+            let mut ready = vllm_engine_core_client::mock_engine::default_ready_response();
+            ready.supports_lora = true;
+            ready.effective_data_parallel_size = 2;
+            ready.max_loras = 1;
+            assert!(matches!(
+                (expected.as_str(), super::resolve_dp_lora_mode(&ready)),
+                ("1", Err(_)) | ("0", Ok(Some(super::DpLoraMode::Static)))
+            ));
+            return;
+        }
+        // Isolate environment changes from parallel tests and Tokio threads.
+        for (value, rejected) in [
+            ("0", "0"),
+            ("false", "0"),
+            (" FALSE ", "0"),
+            ("", "0"),
+            ("2", "0"),
+            ("1", "1"),
+            (" TRUE ", "1"),
+        ] {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "lora::tests::dp_lora_mode_matches_python_env"])
+                .env(ENV, value)
+                .env(CHILD, rejected)
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{ENV}={value:?}\n{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
 
     fn temp_lora_dir(test_name: &str) -> PathBuf {
         let suffix = SystemTime::now()

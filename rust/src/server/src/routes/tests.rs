@@ -2734,6 +2734,110 @@ async fn static_lora_module_rejects_empty_name_or_path() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn static_dp_lora_rejects_eviction_and_replacement_over_http() {
+    let mut ready = default_ready_response();
+    ready.supports_lora = true;
+    ready.effective_data_parallel_size = 2;
+    ready.max_loras = 1;
+    let (mut app, engine_task) =
+        test_admin_app_with_ready_and_engine_script(ready, add_lora_script(true, |_| {})).await;
+    let (status, body) = post_json(
+        &mut app,
+        "/v1/load_lora_adapter",
+        json!({"lora_name": "alice", "lora_path": "org/alice"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    for (uri, body, message) in [
+        (
+            "/v1/load_lora_adapter",
+            json!({"lora_name": "alice", "lora_path": "org/replacement", "load_inplace": true}),
+            "load_inplace",
+        ),
+        (
+            "/v1/load_lora_adapter",
+            json!({"lora_name": "bob", "lora_path": "org/bob"}),
+            "slots are full",
+        ),
+        (
+            "/v1/unload_lora_adapter",
+            json!({"lora_name": "alice"}),
+            "cannot be unloaded",
+        ),
+        (
+            "/v1/load_lora_adapter",
+            json!({"lora_name": "alice", "lora_path": "org/alice"}),
+            "already been loaded",
+        ),
+    ] {
+        let (status, json) =
+            tokio::time::timeout(Duration::from_secs(5), post_json(&mut app, uri, body))
+                .await
+                .expect("static DP rejection must not reach the engine");
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+        assert!(
+            json["error"]["message"].as_str().unwrap().contains(message),
+            "{json}"
+        );
+    }
+    engine_task.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn static_dp_lora_load_failure_recovers_only_when_no_rank_kept_the_adapter() {
+    for (partial, retry_status) in [(false, StatusCode::OK), (true, StatusCode::BAD_REQUEST)] {
+        let mut ready = default_ready_response();
+        ready.supports_lora = true;
+        ready.effective_data_parallel_size = 2;
+        ready.max_loras = 1;
+        let (mut app, engine_task) =
+            test_admin_app_with_ready_and_engine_script(ready, move |dealer, push| {
+                boxed_test_future(async move {
+                    let results = [
+                        ("add_lora", utility_result_value(false)),
+                        (
+                            "list_loras",
+                            utility_result_value(if partial { vec![1] } else { vec![] }),
+                        ),
+                        ("add_lora", utility_result_value(true)),
+                    ];
+                    for (method, result) in results.into_iter().take(if partial { 2 } else { 3 }) {
+                        let frames = recv_engine_message(dealer).await;
+                        let value = decode_value(&frames[1]).unwrap();
+                        let call = value.as_array().unwrap();
+                        assert_eq!(call[2], Value::from(method));
+                        send_outputs(push, utility_outputs(call[1].as_u64().unwrap(), result))
+                            .await;
+                    }
+                })
+            })
+            .await;
+        for (name, expected) in [
+            ("alice", StatusCode::INTERNAL_SERVER_ERROR),
+            ("bob", retry_status),
+        ] {
+            let (status, body) = tokio::time::timeout(
+                Duration::from_secs(5),
+                post_json(
+                    &mut app,
+                    "/v1/load_lora_adapter",
+                    json!({"lora_name": name, "lora_path": format!("org/{name}")}),
+                ),
+            )
+            .await
+            .expect("DP load reconciliation must complete");
+            assert_eq!(status, expected, "{body}");
+            if partial && name == "bob" {
+                assert!(body["error"]["message"].as_str().unwrap().contains("Restart"));
+            }
+        }
+        engine_task.finish().await;
+    }
+}
+
 async fn test_app_with_engine_handle() -> (axum::Router, MockEngineTask) {
     test_app_with_stream_output_specs(default_stream_output_specs()).await
 }
