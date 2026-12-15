@@ -33,6 +33,14 @@ torch::stable::Tensor wvSplitK_int8(
     const torch::stable::Tensor& in_scale,
     const std::optional<torch::stable::Tensor>& in_bias, const int64_t CuCount);
 
+void fused_moe_wvSplitK_int4_gemm(
+    const torch::stable::Tensor& a, const torch::stable::Tensor& w,
+    const torch::stable::Tensor& scales, torch::stable::Tensor& c,
+    const torch::stable::Tensor& expert_ids,
+    const std::optional<torch::stable::Tensor>& sorted_token_ids,
+    const int64_t block_size_m, const int64_t top_k, const int64_t CuCount,
+    const int64_t group_size);
+
 torch::stable::Tensor wvSplitKrc(
     const torch::stable::Tensor& in_a, const torch::stable::Tensor& in_b,
     const std::optional<torch::stable::Tensor>& in_bias, const int64_t CuCount);
