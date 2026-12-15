@@ -16,6 +16,8 @@ steps:
   - vllm/entrypoints/launchers/launcher.py
   - vllm/entrypoints/launchers/utils/server_utils.py
   - tests/utils.py
+  - tests/plugins_tests/
+  - vllm/model_executor/models/registry.py
   commands:
   # These plugins act only when a test names them (io_processor and endpoint)
   # or add new model names (dummy_model), so they can all be installed at once.
@@ -47,6 +49,8 @@ steps:
       - vllm/entrypoints/launchers/launcher.py
       - vllm/entrypoints/launchers/utils/server_utils.py
       - tests/utils.py
+      - tests/plugins_tests/
+      - vllm/model_executor/models/registry.py
       - vllm/platforms/rocm.py
 
 # The platform and stat logger plugins act on every vLLM process while

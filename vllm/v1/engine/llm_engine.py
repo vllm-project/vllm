@@ -25,7 +25,7 @@ from vllm.logger import configure_logging_if_needed, init_logger
 from vllm.lora.dp_manager import resolve_dp_lora_mode
 from vllm.lora.request import LoRARequest
 from vllm.multimodal import MULTIMODAL_REGISTRY, MultiModalRegistry
-from vllm.outputs import PoolingRequestOutput, RequestOutput
+from vllm.outputs import PoolingRequestOutput, RequestError, RequestOutput
 from vllm.pooling_params import PoolingParams
 from vllm.renderers import renderer_from_config
 from vllm.renderers.inputs.preprocess import extract_prompt_components
@@ -34,7 +34,7 @@ from vllm.tasks import SupportedTask
 from vllm.tokenizers import TokenizerLike
 from vllm.tracing import init_tracer
 from vllm.usage.usage_lib import UsageContext
-from vllm.v1.engine import EngineCoreRequest, PauseMode
+from vllm.v1.engine import EngineCoreOutput, EngineCoreRequest, PauseMode
 from vllm.v1.engine.core_client import EngineCoreClient
 from vllm.v1.engine.input_processor import InputProcessor
 from vllm.v1.engine.output_processor import OutputProcessor
@@ -54,6 +54,9 @@ _R = TypeVar("_R", default=Any)
 
 class LLMEngine:
     """Legacy LLMEngine for backwards compatibility."""
+
+    # The model's `persistent_state_stream_mode`; set from the model config.
+    persistent_state_stream_mode: str = "turn"
 
     def __init__(
         self,
@@ -82,6 +85,9 @@ class LLMEngine:
         configure_logging_if_needed(vllm_config.logging_config)
         self.vllm_config = vllm_config
         self.model_config = vllm_config.model_config
+        self.persistent_state_stream_mode = (
+            self.model_config.persistent_state_stream_mode
+        )
         self.observability_config = vllm_config.observability_config
 
         tracing_endpoint = self.observability_config.otlp_traces_endpoint
@@ -328,7 +334,7 @@ class LLMEngine:
             # Make a new RequestState and queue.
             self.output_processor.add_request(request, prompt_text, None, 0)
             # Add the request to EngineCore.
-            self.engine_core.add_request(request)
+            self._add_to_engine_core(request, req_id)
             return req_id
 
         # Fan out child requests (for n>1).
@@ -344,9 +350,21 @@ class LLMEngine:
                 child_request, prompt_text, parent_req, idx
             )
             # Add the request to EngineCore.
-            self.engine_core.add_request(child_request)
+            self._add_to_engine_core(child_request, req_id)
 
         return req_id
+
+    def _add_to_engine_core(self, request: EngineCoreRequest, req_id: str) -> None:
+        """Add `request` to the engine core. If that raises for an input-driven
+        model, abort `req_id`, the id of `request` or of its parent; re-raise."""
+        try:
+            self.engine_core.add_request(request)
+        except BaseException:
+            # The in-process engine core raises a plain request of an input-driven model
+            # that it refuses at its ADD; drop what was registered for it.
+            if self.persistent_state_stream_mode == "input_driven":
+                self.abort_request([req_id], internal=True)
+            raise
 
     def step(self) -> list[RequestOutput | PoolingRequestOutput]:
         if self.should_execute_dummy_batch:
@@ -366,6 +384,8 @@ class LLMEngine:
 
         # 2) Process EngineCoreOutputs.
         with record_function_or_nullcontext("llm_engine step: process_outputs"):
+            # Before processing, which drops a request that core refused.
+            refusal = self._held_request_refusal(outputs.outputs)
             iteration_stats = (
                 IterationStats() if self.collect_stats and outputs.outputs else None
             )
@@ -402,7 +422,31 @@ class LLMEngine:
                 if outputs.outputs:
                     self.do_log_stats_with_interval()
 
+        # 5) Raise core's refusal of a plain request at its ADD or in a step.
+        if refusal is not None:
+            raise refusal.to_exception()
+
         return processed_outputs.request_outputs
+
+    def _held_request_refusal(
+        self, outputs: list[EngineCoreOutput]
+    ) -> RequestError | None:
+        """Core's refusal, at its ADD or in a step, of a plain request of an
+        input-driven model that the output processor holds, or None. A refusal
+        of a request that an earlier call dropped is not this call's and is
+        ignored."""
+        if self.persistent_state_stream_mode != "input_driven":
+            return None
+        held = self.output_processor.request_states
+        for output in outputs:
+            error = output.error
+            if (
+                error is not None
+                and error.code == "validation_error"
+                and output.request_id in held
+            ):
+                return error
+        return None
 
     def start_profile(
         self,

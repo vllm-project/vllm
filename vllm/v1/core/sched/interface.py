@@ -14,7 +14,7 @@ if TYPE_CHECKING:
     from vllm.distributed.kv_transfer.kv_connector.v1 import KVConnectorBase_V1
     from vllm.outputs import RequestError
     from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
-    from vllm.v1.engine import EngineCoreOutputs
+    from vllm.v1.engine import EngineCoreOutputs, EngineCoreRequest
     from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.metrics.stats import SchedulerStats
     from vllm.v1.outputs import DraftTokenIds, ModelRunnerOutput
@@ -41,6 +41,7 @@ class SchedulerInterface(ABC):
     # engine core calls none of the state-stream members below.
     has_unrecomputable_state: bool = False
     ended_state_streams: "list[tuple[Request, RequestError | None]]"
+    refused_requests: "list[tuple[Request, RequestError]]"
 
     @abstractmethod
     def __init__(
@@ -163,8 +164,11 @@ class SchedulerInterface(ABC):
         parked, or return the refusal reason having changed nothing."""
         raise NotImplementedError
 
-    def stream_admission_refusal(self) -> str | None:
-        """Why a new persistent-state stream cannot be admitted now, or None."""
+    def stream_admission_refusal(
+        self, *, request: "Request | EngineCoreRequest | None" = None
+    ) -> str | None:
+        """Why a new persistent-state stream `request` cannot be admitted now,
+        or None."""
         raise NotImplementedError
 
     def open_stream(self, request: "Request") -> str | None:
@@ -176,6 +180,18 @@ class SchedulerInterface(ABC):
     def changes_structured_outputs(self, request: "Request") -> bool:
         """Whether a continuation of a held persistent-state stream carries
         other structured outputs than the stream opened with."""
+        raise NotImplementedError
+
+    def queue_stream_end(
+        self,
+        request_id: str,
+        status: "RequestStatus",
+        error: "RequestError | None" = None,
+        mm_cache_miss_hashes: list[str] | None = None,
+    ) -> None:
+        """End a held input-driven stream with an input that the engine core
+        rejected: behind its accepted inputs, or at once into
+        `ended_state_streams`."""
         raise NotImplementedError
 
     def holds_stream(self, request_id: str) -> bool:

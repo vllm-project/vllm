@@ -844,6 +844,42 @@ async fn responses_non_streaming_length_finish_is_incomplete() {
     assert_eq!(message["status"], "incomplete");
 }
 
+/// A plain request of an input-driven model finishes with `InputComplete`,
+/// which completes the response as a stop does, and keeps the last token, an
+/// ordinary one, in the text.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn responses_input_complete_finish_is_completed() {
+    for stream in [false, true] {
+        let (app, engine_task) = test_app_with_stream_output_specs(vec![
+            (vec![b'h' as u32], None),
+            (
+                vec![b'i' as u32],
+                Some(EngineCoreFinishReason::InputComplete),
+            ),
+        ])
+        .await;
+        let body = json!({"model": "Qwen/Qwen1.5-0.5B-Chat", "input": "hello"});
+        let json = if stream {
+            responses_stream_terminal(&app, body).await
+        } else {
+            let response = responses_call(&app, body).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
+            serde_json::from_slice(&body).expect("decode json")
+        };
+        engine_task.await.expect("mock engine task");
+
+        let message = &json["output"][0];
+        assert_eq!(json["status"], "completed", "stream={stream}: {json}");
+        assert_eq!(message["status"], "completed", "stream={stream}: {json}");
+        assert_eq!(
+            message["content"][0]["text"], "hi",
+            "stream={stream}: {json}"
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn responses_length_finish_only_marks_the_last_tool_incomplete() {

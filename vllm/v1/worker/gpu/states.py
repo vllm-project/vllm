@@ -111,6 +111,42 @@ class RequestState:
         self.index_to_req_id[req_idx] = req_id
 
         self.max_seq_len[req_idx] = prompt_len + max_tokens
+        self._stage_tokens(
+            req_idx, prompt_len, all_token_ids, num_computed_tokens, position_offset
+        )
+
+        if self.num_speculative_steps > 0:
+            self.draft_tokens[req_idx].zero_()
+
+    def replace_prompt(
+        self,
+        req_id: str,
+        all_token_ids: list[int],
+        num_computed_tokens: int,
+        position_offset: int = 0,
+    ) -> None:
+        """Rewrite the row of `req_id` as a request whose prompt is
+        `all_token_ids`, of which the first `num_computed_tokens` are computed.
+
+        The row keeps its index, and the writes are staged as `add_request`
+        stages them, so a step already issued reads the row it was given.
+        """
+        self._stage_tokens(
+            self.req_id_to_index[req_id],
+            len(all_token_ids),
+            all_token_ids,
+            num_computed_tokens,
+            position_offset,
+        )
+
+    def _stage_tokens(
+        self,
+        req_idx: int,
+        prompt_len: int,
+        all_token_ids: list[int],
+        num_computed_tokens: int,
+        position_offset: int,
+    ) -> None:
         self.prompt_len.np[req_idx] = prompt_len
         prefill_len = len(all_token_ids)
         assert prefill_len >= prompt_len, (
@@ -124,9 +160,6 @@ class RequestState:
         self.num_computed_tokens.stage_write_elem(req_idx, num_computed_tokens)
         if self.position_offset is not None:
             self.position_offset.stage_write_elem(req_idx, position_offset)
-
-        if self.num_speculative_steps > 0:
-            self.draft_tokens[req_idx].zero_()
 
     def apply_staged_writes(self) -> None:
         self.prompt_len.copy_to_uva()

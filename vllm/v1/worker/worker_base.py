@@ -445,6 +445,10 @@ class WorkerWrapperBase:
             req_data.mm_features = mm_cache.get_and_update_features(
                 req_data.mm_features
             )
+        # The features delivered to kept rows.
+        new_mm_features = scheduler_output.scheduled_cached_reqs.new_mm_features
+        for req_id, mm_features in new_mm_features.items():
+            new_mm_features[req_id] = mm_cache.get_and_update_features(mm_features)
 
     def execute_model(
         self, scheduler_output: SchedulerOutput

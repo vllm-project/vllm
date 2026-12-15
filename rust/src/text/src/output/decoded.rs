@@ -1344,6 +1344,39 @@ mod tests {
         assert_eq!(output.weight_versions, None);
     }
 
+    /// An input-driven model's row ends in an ordinary token. `InputComplete`
+    /// is not a stop, so the decoder keeps that token, which a `Stop` finish
+    /// would drop as the stop token.
+    #[tokio::test]
+    async fn input_complete_decodes_every_token_of_the_row() {
+        let mut outputs = Vec::new();
+        for finish_reason in [FinishReason::InputComplete, FinishReason::Stop(None)] {
+            let prompt: Arc<[u32]> = Arc::from([]);
+            let raw_stream = stream::iter([Ok(GenerateOutput::for_test(
+                Some(prompt),
+                ascii_tokens("row"),
+                Some(finish_reason),
+            ))]);
+            let tokenizer: DynTokenizer = Arc::new(TestTokenizer::new());
+            let output = decoded_text_event_stream(
+                "test".into(),
+                tokenizer,
+                raw_stream,
+                TextDecodeOptions::default(),
+                false,
+            )
+            .collect_output()
+            .await
+            .unwrap();
+            outputs.push((output.finish_reason.is_stop(), output.text));
+        }
+
+        assert_eq!(
+            outputs,
+            [(false, "row".to_string()), (true, "ro".to_string())]
+        );
+    }
+
     #[tokio::test]
     async fn stream_stop_string_at_end() {
         let output = run_to_completion(ascii_tokens("abcxyz"), opts(&["xyz"], 0)).await;

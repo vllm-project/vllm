@@ -77,6 +77,7 @@ from vllm.v1.engine.exceptions import (
     EngineUnhealthyError,
     StreamAdmissionError,
 )
+from vllm.v1.engine.input_driven import changed_fixed_parameter, refused_parameter
 from vllm.v1.engine.input_processor import InputProcessor
 from vllm.v1.engine.output_processor import (
     OutputProcessor,
@@ -155,6 +156,8 @@ class AsyncLLM(EngineClient):
 
     # The model declares `SupportsPersistentState`; set from the model config.
     persistent_state: bool = False
+    # Its `persistent_state_stream_mode`; set from the model config.
+    persistent_state_stream_mode: str = "turn"
 
     def __init__(
         self,
@@ -207,6 +210,9 @@ class AsyncLLM(EngineClient):
         self._elastic_ep_lock = asyncio.Lock()
         self.model_config = vllm_config.model_config
         self.persistent_state = self.model_config.has_persistent_state
+        self.persistent_state_stream_mode = (
+            self.model_config.persistent_state_stream_mode
+        )
         self.scheduler_config = vllm_config.scheduler_config
         self.observability_config = vllm_config.observability_config
 
@@ -250,6 +256,7 @@ class AsyncLLM(EngineClient):
             tracing_enabled=tracing_endpoint is not None,
             admission_stats=self.admission_stats,
             persistent_state=self.persistent_state,
+            persistent_state_stream_mode=self.persistent_state_stream_mode,
         )
 
         # EngineCore (starts the engine in background process).
@@ -713,6 +720,9 @@ class AsyncLLM(EngineClient):
     ) -> RequestOutputCollector:
         self._validate_resumable_request()
         state_stream = self.persistent_state
+        input_driven = (
+            state_stream and self.persistent_state_stream_mode == "input_driven"
+        )
         if state_stream:
             if self._has_custom_logits_processors:
                 raise VLLMValidationError(
@@ -720,6 +730,12 @@ class AsyncLLM(EngineClient):
                     parameter="logits_processors",
                 )
             self._validate_state_stream_input(sampling_params)
+        if (
+            input_driven
+            and (refusal := refused_parameter(sampling_params, lora_request))
+            is not None
+        ):
+            raise refusal.to_exception()
         self._validate_streaming_input_sampling_params(sampling_params)
 
         inputs = dict(
@@ -773,7 +789,9 @@ class AsyncLLM(EngineClient):
         internal_req_id = final_req.request_id
 
         queue = StreamingInputOutputCollector(
-            sampling_params.output_kind, internal_req_id
+            sampling_params.output_kind,
+            internal_req_id,
+            persistent_state_stream_mode=self.persistent_state_stream_mode,
         )
         if state_stream:
             await self._admit_state_stream(final_req, queue)
@@ -807,6 +825,10 @@ class AsyncLLM(EngineClient):
                     if sp:
                         if state_stream:
                             self._validate_state_stream_input(sp)
+                            if input_driven and (
+                                (refusal := refused_parameter(sp)) is not None
+                            ):
+                                raise refusal.to_exception()
                             if isinstance(sp, SamplingParams) and not any(
                                 same_structured_outputs(sp.structured_outputs, so)
                                 for so in opener_constraints
@@ -828,6 +850,15 @@ class AsyncLLM(EngineClient):
                     )
                     req.external_req_id = request_id
                     req.continuation = state_stream
+                    if input_driven and input_chunk.sampling_params:
+                        assert req.sampling_params is not None
+                        assert final_req.sampling_params is not None
+                        if (
+                            changed := changed_fixed_parameter(
+                                req.sampling_params, final_req.sampling_params
+                            )
+                        ) is not None:
+                            raise changed.to_exception()
                     if req.prompt_embeds is not None:
                         raise VLLMValidationError(
                             "prompt_embeds not supported for streaming inputs"
@@ -842,13 +873,20 @@ class AsyncLLM(EngineClient):
             except Exception as error:
                 # Wrap in InputStreamError so generate() can propagate it
                 # without wrapping in EngineGenerateError.
-                queue.put(InputStreamError(error))
+                if input_driven:
+                    # The read that failed sends no ADD, so no report returns its
+                    # credit; the close follows the inputs sent.
+                    assert queue.credits is not None
+                    queue.credits.release()
+                    queue.fail_at_close(InputStreamError(error))
+                else:
+                    queue.put(InputStreamError(error))
                 errored = True
             finally:
                 queue._input_stream_task = None
-                if state_stream and (cancelled or errored):
-                    # The output processor drops the
-                    # stream here, so it ignores the core's terminal output.
+                if state_stream and (cancelled or (errored and not input_driven)):
+                    # The output processor drops the stream here, so it ignores the
+                    # core's terminal output.
                     if self.output_processor.abort_requests(
                         [internal_req_id], internal=True
                     ):
@@ -890,6 +928,15 @@ class AsyncLLM(EngineClient):
             raise
         if reason is not None:
             self.output_processor.abort_requests([request_id], internal=True)
+            if (
+                reason == "validation_error"
+                and self.persistent_state_stream_mode == "input_driven"
+            ):
+                # The checks before admission cover every cause core has; the refusal
+                # names no parameter.
+                raise VLLMValidationError(
+                    "The stream's parameters are not supported for this model"
+                )
             raise StreamAdmissionError(reason)
         if self.log_requests:
             logger.info("Admitted stream %s.", request_id)
