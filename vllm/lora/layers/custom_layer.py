@@ -298,31 +298,29 @@ class Inkling2QKVRWithLoRA(MergedColumnParallelLinearVariableSliceWithLoRA):
         x_q = input_
         x_k = x_q if x_k is None else x_k
         x_v = x_q if x_v is None else x_v
-        outputs = self.base_layer(x_q, x_k, x_v)
-        # TODO optimize this logic
-        if x_k is x_q and x_v is x_q:
-            self._add_lora(x_q, outputs, range(6))
-        else:
-            self._add_lora(x_q, outputs[:4], range(4))
-            self._add_lora(x_k, outputs[4:5], range(4, 5))
-            self._add_lora(x_v, outputs[5:6], range(5, 6))
-        return outputs
-
-    def _add_lora(
-        self, x: torch.Tensor, outputs: list[torch.Tensor], slices: range
-    ) -> None:
-        sizes = tuple(self.output_slices[i] for i in slices)
-        delta = x.new_zeros(x.shape[0], sum(sizes))
+        base = self.base_layer
+        projected = base.project(x_q, x_k, x_v)
+        shared = x_k is x_q and x_v is x_q
+        n = 6 if shared else 4
         self.punica_wrapper.add_lora_linear(
-            delta,
-            x,
-            tuple(self.lora_a_stacked[i] for i in slices),
-            tuple(self.lora_b_stacked[i] for i in slices),
+            projected[0] if isinstance(projected, tuple) else projected,
+            x_q,
+            self.lora_a_stacked[:n],
+            self.lora_b_stacked[:n],
             1.0,
-            sizes,
+            self.output_slices[:n],
         )
-        for output, update in zip(outputs, delta.split(sizes, dim=-1)):
-            output.add_(update)
+        outputs = base.split_projections(projected)
+        if not shared:
+            # Grouped LoRA can write directly to strided K/V views of the BMM.
+            for i, x in ((4, x_k), (5, x_v)):
+                self.punica_wrapper.add_lora_grouped_linear(
+                    outputs[i].unsqueeze(1),
+                    x.unsqueeze(1),
+                    self.lora_a_stacked[i],
+                    self.lora_b_stacked[i],
+                )
+        return outputs
 
     @classmethod
     def can_replace_layer(

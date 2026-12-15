@@ -784,7 +784,8 @@ def test_inkling2_projection_lora_matches_slice_reference(
         punica = get_punica_wrapper(tokens, tokens, "cuda", lora_config=config)
         layer.set_mapping(punica)
         ids = [(i + 1) % 3 for i in range(tokens)]
-        punica.update_metadata(LoRAMapping(ids, ids, is_prefill=True), [1, 2], 3, 128)
+        mapping = LoRAMapping(ids, ids, is_prefill=True)
+        punica.update_metadata(mapping, [1, 2], 3, 128)
         adapters = []
         for slot in range(2):
             a = [values(8, 128) for _ in sizes[:6]]
@@ -824,8 +825,19 @@ def test_inkling2_projection_lora_matches_slice_reference(
             actual = layer(xq, xk, xv)
         xq.copy_(values(tokens, 128))
         graph.replay()
-        for got, expected in zip(actual, reference()):
-            torch.testing.assert_close(got, expected, atol=0, rtol=0)
+        expected = reference()
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+        # Switch from separate GEMMs to packed BMM on SM12x with the same weights.
+        if tokens == 33 and not shared_input:
+            short = LoRAMapping(ids[:7], ids[:7], is_prefill=True)
+            punica.update_metadata(short, [1, 2], 3, 128)
+            actual = layer(xq[:7], xk[:7], xv[:7])
+            torch.testing.assert_close(
+                actual, [y[:7] for y in expected], atol=0, rtol=0
+            )
+            punica.update_metadata(mapping, [1, 2], 3, 128)
+
         layer.reset_lora(0)
         layer.reset_lora(1)
         actual = layer(xq, xk, xv)

@@ -68,6 +68,14 @@ from .sconv import K_STREAM, V_STREAM, Inkling2ShortConv, conv_metadata
 class Inkling2QKVR(MergedColumnParallelLinear):
     """Packed Q/R/gate/sink/K/V projections with separate Q/K/V inputs."""
 
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        sizes = self.output_partition_sizes
+        self.q_side = sum(sizes[:4])
+        self.k_end = self.q_side + sizes[4]
+        # Extra K rows keep the query-side GEMM aligned and are discarded.
+        self.q_splits = [*sizes[:4], -self.q_side % 8]
+
     def forward(
         self,
         input_: torch.Tensor,
@@ -77,23 +85,27 @@ class Inkling2QKVR(MergedColumnParallelLinear):
         x_q = input_
         x_k = x_q if x_k is None else x_k
         x_v = x_q if x_v is None else x_v
-        split_sizes = [size // self.tp_size for size in self.output_sizes]
+        return self.split_projections(self.project(x_q, x_k, x_v))
+
+    def project(
+        self, x_q: torch.Tensor, x_k: torch.Tensor, x_v: torch.Tensor
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         if x_k is x_q and x_v is x_q:
-            projected = linear(x_q, self.weight)
-            return list(projected.split(split_sizes, dim=-1)[:6])
-
-        q_side = sum(split_sizes[:4])
-        k_end = q_side + split_sizes[4]
+            return linear(x_q, self.weight)
+        q_side, k_end = self.q_side, self.k_end
         if use_qkv_bmm(x_q, x_k, x_v, self.weight):
-            projected = qkv_bmm(x_q, x_k, x_v, self.weight, q_side, k_end)
-            return list(projected.split(split_sizes, dim=-1)[:6])
+            return qkv_bmm(x_q, x_k, x_v, self.weight, q_side, k_end)
 
-        # Extra K rows keep the query-side GEMM aligned and are discarded.
-        q_splits = [*split_sizes[:4], -q_side % 8]
-        projected = linear(x_q, self.weight[: sum(q_splits)])
+        q = linear(x_q, self.weight[: sum(self.q_splits)])
         k = linear(x_k, self.weight[q_side:k_end])
-        v = linear(x_v, self.weight[k_end : k_end + split_sizes[5]])
-        return [*projected.split(q_splits, dim=-1)[:4], k, v]
+        v = linear(x_v, self.weight[k_end : k_end + self.output_partition_sizes[5]])
+        return q, k, v
+
+    def split_projections(self, projected) -> list[torch.Tensor]:
+        if isinstance(projected, tuple):
+            q, k, v = projected
+            return [*q.split(self.q_splits, dim=-1)[:4], k, v]
+        return list(projected.split(self.output_partition_sizes, dim=-1)[:6])
 
 
 def _project_output(
@@ -105,8 +117,7 @@ def _project_output(
     if isinstance(wo_ud, BaseLinearLayerWithLoRA):
         if wo_ud.lora_config.fully_sharded_loras:
             raise NotImplementedError("Inkling2 does not support fully sharded LoRA")
-        delta = wo_ud._apply_lora_to_output(x, torch.zeros_like(out))
-        out.add_(delta)
+        return wo_ud._apply_lora_to_output(x, out)
     return out
 
 
