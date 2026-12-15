@@ -348,6 +348,47 @@ def test_rocm_batch_invariant_linear_falls_back(monkeypatch):
     assert isinstance(quant_method, AutoAWQLinearMethod)
 
 
+def test_awq_linear_custom_op_dispatches_per_call(monkeypatch):
+    """awq_linear custom op evaluates the M>=256 heuristic on each call."""
+    import vllm.model_executor.layers.quantization.auto_awq as auto_awq_mod
+
+    calls: list[str] = []
+
+    def fake_dequant(qweight, scales, qzeros, split_k_iters, thx, thy):
+        calls.append("dequant")
+        return torch.ones(
+            (qweight.shape[0], qweight.shape[1] * 8),
+            dtype=scales.dtype,
+            device=qweight.device,
+        )
+
+    def fake_gemm(x, qweight, scales, qzeros, pack_factor):
+        calls.append("gemm")
+        return torch.zeros(
+            (x.shape[0], qweight.shape[1] * pack_factor),
+            dtype=x.dtype,
+            device=x.device,
+        )
+
+    monkeypatch.setattr(auto_awq_mod.ops, "awq_dequantize", fake_dequant)
+    monkeypatch.setattr(auto_awq_mod.ops, "awq_gemm", fake_gemm)
+
+    qw = torch.zeros((16, 4), dtype=torch.int32)
+    sc = torch.ones((1, 32), dtype=torch.float16)
+    qz = torch.zeros((1, 4), dtype=torch.int32)
+
+    out_small = torch.ops.vllm.awq_linear(
+        torch.ones((16, 16), dtype=torch.float16), qw, sc, qz, 8
+    )
+    out_large = torch.ops.vllm.awq_linear(
+        torch.ones((256, 16), dtype=torch.float16), qw, sc, qz, 8
+    )
+
+    assert calls == ["gemm", "dequant"]
+    assert out_small.shape == (16, 32)
+    assert out_large.shape == (256, 32)
+
+
 def test_channelwise_row_parallel_misalignment_raises():
     """group_size=-1 sharded along K must fail loudly, not allocate 0 groups."""
     from vllm.model_executor.layers.quantization.auto_awq import (
