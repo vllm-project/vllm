@@ -20,6 +20,7 @@ import pytest
 import zmq
 import zmq.asyncio
 
+from vllm.config import ModelConfig, ParallelConfig, VllmConfig
 from vllm.utils.network_utils import make_zmq_socket
 from vllm.v1.engine import EngineCoreOutputs, EngineCoreRequestType, UtilityOutput
 from vllm.v1.engine.core import EngineCoreProc
@@ -243,6 +244,12 @@ async def test_real_engine_core_proc_zmq_detach_sigusr2_and_reattach(
     identity_bytes = (0).to_bytes(2, "little")
 
     engine = object.__new__(EngineCoreProc)
+    mc = object.__new__(ModelConfig)
+    mc.enable_prompt_embeds = False
+    engine.vllm_config = VllmConfig(
+        parallel_config=ParallelConfig(distributed_executor_backend="uni")
+    )
+    engine.vllm_config.model_config = mc
     engine.engine_index = 0
     engine.addresses = EngineZmqAddresses(inputs=[in_addr], outputs=[out_addr])
     engine.input_queue = queue.Queue()
