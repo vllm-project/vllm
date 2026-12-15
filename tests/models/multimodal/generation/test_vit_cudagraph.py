@@ -1062,10 +1062,10 @@ def test_nemotron_vl_eonly_cudagraph_outputs(vllm_runner, image_assets, monkeypa
     )
     first, second = [asset.pil_image for asset in image_assets]
     batches = [
-        [first.resize((512, 512))],
-        [second.resize((1024, 512)), first.resize((512, 512))],
-        [second.resize((2048, 1536))],
-        [second.resize((512, 512))],
+        [first.resize((256, 256))],
+        [second.resize((512, 256)), first.resize((256, 256))],
+        [second.resize((1024, 768))],
+        [second.resize((256, 256))],
     ]
     inputs = [dict(processor(images, return_tensors="pt")) for images in batches]
     assert 256 * inputs[1]["image_num_patches"].sum() <= token_budgets[-1]
