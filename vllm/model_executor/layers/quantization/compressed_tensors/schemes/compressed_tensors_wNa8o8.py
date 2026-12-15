@@ -31,7 +31,11 @@ from vllm.model_executor.parameter import (
     ModelWeightParameter,
     PackedvLLMParameter,
 )
-from vllm.model_executor.utils import move_parameter, replace_parameter
+from vllm.model_executor.utils import (
+    move_parameter,
+    refill_derived,
+    replace_parameter,
+)
 from vllm.scalar_type import scalar_types
 
 __all__ = ["CompressedTensorsWNA8O8Int", "fake_quant_static_int8"]
@@ -196,8 +200,10 @@ class CompressedTensorsWNA8O8Int(CompressedTensorsScheme):
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         # Lift the static activation scales off the layer (applied externally) so
         # the kernel only sees weight tensors. Drop uncalibrated (zero) scales.
-        self._input_scale = self._take_act_scale(layer, "input_scale")
-        self._output_scale = self._take_act_scale(layer, "output_scale")
+        refill_derived(self, "_input_scale", self._take_act_scale(layer, "input_scale"))
+        refill_derived(
+            self, "_output_scale", self._take_act_scale(layer, "output_scale")
+        )
         self.has_input_act = self._input_scale is not None
         self.has_output_act = self._output_scale is not None
 
@@ -231,10 +237,9 @@ class CompressedTensorsWNA8O8Int(CompressedTensorsScheme):
     @staticmethod
     def _take_act_scale(layer, name: str) -> torch.Tensor | None:
         param = getattr(layer, name, None)
-        if param is None:
+        if param is None or float(param.data.reshape(-1)[0]) == 0.0:
             return None
-        scale = param.data.clone()
-        return None if float(scale.reshape(-1)[0]) == 0.0 else scale
+        return param.data.clone()
 
     def apply_weights(
         self, layer: torch.nn.Module, x: torch.Tensor, bias: torch.Tensor | None

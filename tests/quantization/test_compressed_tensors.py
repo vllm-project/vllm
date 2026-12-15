@@ -1509,3 +1509,95 @@ def test_mxfp4_moe_with_mxfp4_inputs_keeps_w4a4_method(
     )
 
     assert isinstance(layer.quant_method, CompressedTensorsW4A4Mxfp4MoEMethod)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available(),
+    reason="CUDA Graph capture test requires CUDA",
+)
+def test_wna8o8_reload_preserves_act_scale_pointers():
+    import gc
+    from types import SimpleNamespace
+
+    from vllm.model_executor.layers.quantization.compressed_tensors.schemes.compressed_tensors_wNa8o8 import (  # noqa: E501
+        fake_quant_static_int8,
+    )
+
+    dev = torch.device("cuda:0")
+    scheme = CompressedTensorsWNA8O8Int(
+        num_bits=8,
+        strategy="channel",
+        has_input_act=True,
+        has_output_act=True,
+        quant_format="pack-quantized",
+    )
+    scheme.kernel = SimpleNamespace(
+        process_weights_after_loading=lambda layer: None,
+        apply_weights=lambda layer, x, bias: x,
+    )
+
+    layer = torch.nn.Module()
+    for name, val in (("input_scale", 0.05), ("output_scale", 0.10)):
+        layer.register_parameter(
+            name,
+            torch.nn.Parameter(
+                torch.tensor([val], dtype=torch.float32, device=dev),
+                requires_grad=False,
+            ),
+        )
+
+    scheme.process_weights_after_loading(layer)
+    assert scheme._input_scale is not None and scheme._output_scale is not None
+    old_ptrs = (scheme._input_scale.data_ptr(), scheme._output_scale.data_ptr())
+
+    torch.manual_seed(0)
+    x = torch.randn((4, 64), dtype=torch.float32, device=dev)
+    out = torch.empty_like(x)
+    out.copy_(scheme.apply_weights(layer, x, None))
+    torch.accelerator.synchronize()
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out.copy_(scheme.apply_weights(layer, x, None))
+    torch.accelerator.synchronize()
+
+    # Direct reload (in-place update) and layerwise reload (fresh Parameters)
+    for replace_param, in_val, out_val in (
+        (False, 0.80, 0.40),
+        (True, 0.25, 0.50),
+    ):
+        for name, val in (("input_scale", in_val), ("output_scale", out_val)):
+            if replace_param:
+                layer.register_parameter(
+                    name,
+                    torch.nn.Parameter(
+                        torch.tensor([val], dtype=torch.float32, device=dev),
+                        requires_grad=False,
+                    ),
+                )
+            else:
+                getattr(layer, name).data.fill_(val)
+
+        scheme.process_weights_after_loading(layer)
+        gc.collect()
+        torch.accelerator.synchronize()
+
+        assert (
+            scheme._input_scale.data_ptr(),
+            scheme._output_scale.data_ptr(),
+        ) == old_ptrs
+        # Reclaim any freed 4-byte blocks with zeros to catch stale graph ptrs
+        probes = [torch.zeros((1,), dtype=torch.float32, device=dev) for _ in range(16)]
+        graph.replay()
+        torch.accelerator.synchronize()
+        del probes
+        expected = fake_quant_static_int8(
+            fake_quant_static_int8(x, layer.input_scale), layer.output_scale
+        )
+        torch.testing.assert_close(out, expected, rtol=0, atol=0)
+
+    # Uncalibrated (zero) scale still disables activation fake-quant
+    layer.input_scale.data.zero_()
+    scheme.process_weights_after_loading(layer)
+    assert not scheme.has_input_act
+    assert scheme._input_scale is None
