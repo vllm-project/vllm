@@ -27,7 +27,6 @@ namespace {
 
 constexpr int kGroupSize = 32;
 constexpr int kUE8M0Bias = 127;
-constexpr float kDefaultConstantC = 0.156f;
 
 // Midpoints between consecutive sorted FP4 levels, ascending. A value's sorted
 // index is the count of midpoints below it; index 7 is zero, and the offset
@@ -35,11 +34,6 @@ constexpr float kDefaultConstantC = 0.156f;
 constexpr float kMidpoints[14] = {-5.0f,  -3.5f,  -2.5f, -1.75f, -1.25f,
                                   -0.75f, -0.25f, 0.25f, 0.75f,  1.25f,
                                   1.75f,  2.5f,   3.5f,  5.0f};
-
-// FP4 E2M1 decode, indexed by the 4-bit code.
-constexpr float kFp4Value[16] = {0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,
-                                 4.0f,  6.0f,  -0.0f, -0.5f, -1.0f, -1.5f,
-                                 -2.0f, -3.0f, -4.0f, -6.0f};
 
 // Byte offsets inside one slot; format.py's k_scales_offset, v_codes_offset
 // and v_scales_offset, so every op here reads the layout from one place.
@@ -53,10 +47,6 @@ struct SlotLayout {
   int64_t v_scales() const { return 2 * codes_bytes + num_groups; }
   int64_t size() const { return 2 * (codes_bytes + num_groups); }
 };
-
-inline float ue8m0_scale(uint8_t byte) {
-  return byte == 0 ? 0.0f : std::exp2(static_cast<float>(byte - kUE8M0Bias));
-}
 
 // Element that decoded lane `i` of a group carries. See nibble_indices.
 inline int64_t perm_elem(int64_t i) {

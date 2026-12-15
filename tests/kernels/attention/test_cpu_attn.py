@@ -1704,20 +1704,33 @@ def test_cpu_attn_kv_cache_dtype_validation(
 
 
 @pytest.mark.parametrize(
-    "override, reason",
+    "override, bf16_host, reason",
     [
-        ({}, None),
-        ({"dtype": torch.float16}, "dtype not supported"),
-        ({"dtype": torch.float32}, "dtype not supported"),
-        ({"head_size": 96}, "head_size not supported"),
-        ({"has_sliding_window": True}, "sliding window not supported"),
+        ({}, True, None),
+        ({"dtype": torch.float16}, True, "dtype not supported"),
+        ({"dtype": torch.float32}, True, "dtype not supported"),
+        ({"head_size": 96}, True, "head_size not supported"),
+        ({"has_sliding_window": True}, True, "sliding window not supported"),
+        ({"use_non_causal": True}, True, "non-causal attention not supported"),
+        ({}, False, "AVX-512-BF16"),
     ],
-    ids=["supported", "fp16", "fp32", "head_size_96", "sliding_window"],
+    ids=[
+        "supported",
+        "fp16",
+        "fp32",
+        "head_size_96",
+        "sliding_window",
+        "non_causal",
+        "no_avx512_bf16",
+    ],
 )
 def test_cpu_ultraquant_selector_validates_configuration(
-    monkeypatch: pytest.MonkeyPatch, override: dict, reason: str | None
+    monkeypatch: pytest.MonkeyPatch,
+    override: dict,
+    bf16_host: bool,
+    reason: str | None,
 ) -> None:
-    monkeypatch.setattr("torch.cpu._is_avx512_bf16_supported", lambda: True)
+    monkeypatch.setattr("torch.cpu._is_avx512_bf16_supported", lambda: bf16_host)
     config = AttentionSelectorConfig(
         **{
             "head_size": 128,

@@ -18,6 +18,8 @@ steps:
   - tests/kernels/ultraquant/test_cpu_decode_vs_reference.py
   - tests/kernels/ultraquant/test_cpu_backend_forward.py
   - vllm/v1/attention/backends/cpu_ultraquant_attn.py
+  - vllm/v1/attention/backends/cpu_attn.py
+  - vllm/v1/attention/ops/ultraquant/
   - tests/v1/attention/test_group_head_counts.py
   - tests/kernels/attention/test_amx_mla.py
   - vllm/v1/attention/backends/mla/amx_mla.py

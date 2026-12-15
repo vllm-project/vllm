@@ -30,7 +30,6 @@ from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import set_default_torch_dtype, set_random_seed
 from vllm.v1.attention.backends.cpu_ultraquant_attn import (
     _CONTINUATION_DECODE_RATIO,
-    CPUUltraQuantAttentionBackend,
     CPUUltraQuantAttentionImpl,
     CPUUltraQuantAttentionMetadata,
     CPUUltraQuantAttentionMetadataBuilder,
@@ -473,12 +472,6 @@ def _make_impl(
         )
 
 
-def test_rejects_non_causal() -> None:
-    """Inherited as True from CPU_ATTN, which would take a bidirectional
-    request and answer it causally, every route here being causal."""
-    assert CPUUltraQuantAttentionBackend.supports_non_causal() is False
-
-
 # Both are applied by _attend and dropped by the decode kernel, so a model that
 # used either would have its prompt scored differently from its continuation.
 def test_rejects_alibi() -> None:
@@ -509,21 +502,3 @@ def test_staging_page_preallocated_only_under_chunked_prefill() -> None:
         builder,
     ):
         assert builder._scratch is None
-
-
-# The kernels exist only in the AVX-512-BF16 build, so a lesser host has to be
-# turned away here; the shared builder would otherwise blame FP8 for it.
-def test_rejects_host_without_avx512_bf16(monkeypatch: pytest.MonkeyPatch) -> None:
-    from vllm.platforms.cpu import CpuPlatform
-    from vllm.v1.attention.backends.registry import AttentionBackendEnum
-    from vllm.v1.attention.selector import AttentionSelectorConfig
-
-    monkeypatch.setattr(torch.cpu, "_is_avx512_bf16_supported", lambda: False)
-    config = AttentionSelectorConfig(
-        head_size=128,
-        dtype=torch.bfloat16,
-        kv_cache_dtype="ultraquant_4bit",
-        block_size=BLOCK_SIZE,
-    )
-    with pytest.raises(ValueError, match="AVX-512-BF16"):
-        CpuPlatform.get_attn_backend_cls(AttentionBackendEnum.CPU_ULTRAQUANT, config)

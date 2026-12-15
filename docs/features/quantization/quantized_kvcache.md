@@ -106,9 +106,9 @@ vllm serve <model> --kv-cache-dtype ultraquant_4bit
 
 No calibration is required, and no scales are read from the checkpoint.
 
-This dtype trades accuracy for capacity and is never selected automatically. On GSM8K 5-shot with Phi-4-mini-instruct-w4a16 it scores about 2 points below fp8. Choose it for workloads bounded by how many requests fit in the KV cache rather than by per-request quality. To limit the loss, the first and last two attention layers are kept at the model's native dtype; because those layers are the larger ones per token, the capacity actually gained is below the ratio of the slot sizes.
+This dtype trades accuracy for capacity and is never selected automatically. On GSM8K 5-shot with Phi-4-mini-instruct-w4a16 it scores about 2 points below fp8. Choose it for workloads bounded by how many requests fit in the KV cache rather than by per-request quality. To limit the loss on dense (non-hybrid) models, the first and last two attention layers are kept at the model's native dtype; because those layers are the larger ones per token, the capacity actually gained is below the ratio of the slot sizes.
 
-Both the CUDA and CPU backends require a bfloat16 model and causal, decoder-only attention, and neither supports sliding-window attention. On a model that interleaves sliding-window layers, keep those layers at the native dtype with `--kv-cache-dtype-skip-layers sliding_window` (see [Skipping Specific Layers from KV-Cache Quantization](#skipping-specific-layers-from-kv-cache-quantization)). When every layer declares a window, that leaves nothing to quantize; `--disable-sliding-window` serves such a model with full attention instead, but caps `max_model_len` at the window size.
+Both the ROCm and CPU backends require a bfloat16 model and causal, decoder-only attention, and neither supports sliding-window attention. On a model that interleaves sliding-window layers, keep those layers at the native dtype with `--kv-cache-dtype-skip-layers sliding_window` (see [Skipping Specific Layers from KV-Cache Quantization](#skipping-specific-layers-from-kv-cache-quantization)). When every layer declares a window, that leaves nothing to quantize; `--disable-sliding-window` serves such a model with full attention instead, but caps `max_model_len` at the window size.
 
 ### Running UltraQuant on CPU
 
