@@ -79,8 +79,11 @@ class ErgoAttentionKernels:
 
     def __init__(self, layer: "ErgoAttention", is_local: bool) -> None:
         cfg = get_current_vllm_config_or_none()
-        akr = None if cfg is None else cfg.kernel_config.amd_kernels
-        self.dual = akr is not None and akr.ergo_attn_proj_dual_weights
+        # The mono decode kernel reads the row-major weights: keep packed copies.
+        self.dual = cfg is not None and (
+            cfg.kernel_config.amd_kernels.ergo_attn_proj_dual_weights
+            or cfg.kernel_config.monokernel
+        )
         self.is_local = is_local
         self.qkv = ROUTES.on("attn_qkv_fused")
         self.wo = ROUTES.on("attn_wo_skinny")
