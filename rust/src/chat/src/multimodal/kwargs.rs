@@ -130,7 +130,7 @@ pub(super) fn dmm_family(spec: &ProcessorSpec, sampling_rate: Option<u32>) -> Op
         | ProcessorSpec::Step3Vl(_)
         | ProcessorSpec::NemotronVl(_) => (None, image_only),
         ProcessorSpec::Llama4(spec) => (None, [Some(spec.image_id), None, None]),
-        ProcessorSpec::MuseSpark(_) => (Some(Arc::new(muse_spark)), image_only),
+        ProcessorSpec::MuseSpark(_) => (None, image_only),
         ProcessorSpec::Inkling(_) => (None, image_only),
         ProcessorSpec::MuseSparkOmni(spec) => {
             if let Some(video) = spec.video.clone() {
@@ -144,7 +144,7 @@ pub(super) fn dmm_family(spec: &ProcessorSpec, sampling_rate: Option<u32>) -> Op
                 }) as FrameSampler);
             }
             (
-                Some(Arc::new(muse_spark)),
+                None,
                 [
                     Some(ids.image),
                     ids.video,
@@ -198,49 +198,6 @@ pub(super) fn engine_fields(processor: Arc<dyn MmFamilyProcessor>) -> ItemKwargs
         }
         Ok(kwargs.0)
     })
-}
-
-/// Muse Spark: each item's pixels or samples flattened, with their counts.
-fn muse_spark(batch: &mut Batch, index: usize) -> Result<MmKwargsItem> {
-    let item = &mut batch.items[index];
-    let numel = item.feature.shape.iter().product::<usize>();
-    let mut flat = float(&mut item.feature, batch.dtype)?;
-    flat.shape = vec![numel];
-    let kwargs = match item.modality {
-        Modality::Audio => Kwargs::default()
-            .batched("audio_sample_counts", true, scalar(numel))
-            .batched("audio_token_counts", true, scalar(item.feature_token_count))
-            .flat("input_features", false, flat),
-        Modality::Video => {
-            let [frames, _, height, width] = item.feature.shape[..] else {
-                return Err(multimodal!("muse_spark video is not TCHW"));
-            };
-            Kwargs::default()
-                .batched("video_frame_counts", true, scalar(frames))
-                .batched("video_patch_counts", true, scalar(item.feature_token_count))
-                .batched(
-                    "video_target_hw",
-                    true,
-                    ints(vec![height as i64, width as i64])?,
-                )
-                .flat("videos", false, flat)
-        }
-        _ => {
-            let [_, height, width] = item.feature.shape[..] else {
-                return Err(multimodal!("muse_spark image is not CHW"));
-            };
-            Kwargs::default()
-                .batched("image_patch_counts", true, scalar(item.feature_token_count))
-                .batched("image_pixel_counts", true, scalar(numel))
-                .batched(
-                    "image_target_hw",
-                    true,
-                    ints(vec![height as i64, width as i64])?,
-                )
-                .flat("images", false, flat)
-        }
-    };
-    Ok(kwargs.0)
 }
 
 /// HY4-VL images and video: flat patches, their grid and row count, and a
@@ -380,10 +337,6 @@ fn plain_ints(tensor: &Tensor) -> Result<MmKwargValue> {
         )),
         _ => Err(multimodal!("a list field is an int64 scalar or vector")),
     }
-}
-
-pub(crate) fn ints(values: Vec<i64>) -> Result<WireTensor> {
-    WireTensor::from_i64(vec![values.len()], values).map_err(Error::Multimodal)
 }
 
 pub(crate) fn scalar(value: usize) -> WireTensor {
