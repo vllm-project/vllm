@@ -11,6 +11,7 @@
 import torch
 
 from vllm import envs
+from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 
 from .index import prepare_chunk_indices, prepare_chunk_offsets
@@ -27,6 +28,15 @@ if torch.version.hip:
     _CHUNK_DELTA_H_NUM_STAGES = [1] if on_gfx1250() else [2, 3]
 else:
     _CHUNK_DELTA_H_NUM_STAGES = [2, 3, 4]
+
+_CHUNK_DELTA_H_NUM_WARPS = [2, 4]
+if current_platform.is_rocm():
+    from vllm.platforms.rocm import on_rdna
+
+    if on_rdna():
+        # With 2-4 warps the BV x 128 state tile needs more than 256 VGPRs on
+        # RDNA and spills; with 8 warps it fits.
+        _CHUNK_DELTA_H_NUM_WARPS.append(8)
 
 
 def _prune_configs(configs, named_args, **kwargs):
@@ -52,7 +62,7 @@ def _prune_configs(configs, named_args, **kwargs):
 @triton.autotune(
     configs=[
         triton.Config({"BV": BV}, num_warps=num_warps, num_stages=num_stages)
-        for num_warps in [2, 4]
+        for num_warps in _CHUNK_DELTA_H_NUM_WARPS
         for num_stages in _CHUNK_DELTA_H_NUM_STAGES
         for BV in [32, 64]
     ],
