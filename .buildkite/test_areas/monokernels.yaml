@@ -262,7 +262,7 @@ steps:
   dind: false
   device: mi355_8
   num_devices: 8
-  timeout_in_minutes: 45
+  timeout_in_minutes: 60
   working_dir: /vllm-workspace/
   depends_on:
   - image-build-amd
@@ -271,16 +271,25 @@ steps:
   - vllm/models/ergo/amd/
   - vllm/models/ergo/configs.py
   - vllm/model_executor/layers/quantization/utils/mxfp8_utils.py
+  - vllm/model_executor/layers/fused_moe/experts/rocm_aiter_moe.py
+  - vllm/model_executor/layers/fused_moe/post_expert_norm.py
   - vllm/model_executor/layers/attention/attention.py
   - vllm/config/kernel.py
   - tests/models/common/specialized_decode/reference.py
   - tests/models/ergo/test_amd_mono.py
+  - tests/models/ergo/mono_reference.py
   - tests/models/test_ergo_mono_decode.py
+  - tests/models/test_ergo_mono_numerics.py
+  - tests/models/test_ergo_mono_layers.py
   commands:
   - pytest -v -s tests/models/ergo/test_amd_mono.py
   # when the launch serves a step, the dispatch, the remaining refusals and
   # compile-only builds (host side)
   - pytest -v -s tests/models/test_ergo_mono_decode.py
+  # one launch, stage by stage, against vLLM's own ops; graph replay
+  - pytest -v -s tests/models/test_ergo_mono_numerics.py
+  # a whole step of ErgoModel.forward with the launch against the stock layers
+  - pytest -v -s tests/models/test_ergo_mono_layers.py
 
 - label: ":amd: (MI355) MiniMax M3 MonoKernel"
   key: minimax-m3-monokernel-mi355

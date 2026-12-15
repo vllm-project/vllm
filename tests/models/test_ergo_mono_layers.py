@@ -1,0 +1,168 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""The Ergo mono decode path through the model at TP8 on CDNA4: a four-layer
+Ergo (the dense layer 0, MoE layers 1-3) on random real-shape weights, one
+decode or verify step of `ErgoModel.forward` with the launch serving it -- the
+embedding and the dense layer on vLLM's modules, every MoE layer's attention
+up to wo's input and its launch (from `ErgoDecoderLayer.forward`), each
+launch's front feeding the next layer's attention and KV cache -- against the
+same `ErgoModel.forward` on the stock layers, on the same weights.
+
+The attention op returns its query (`mono_reference.stand_in_attention`), so
+the step needs no KV metadata; the fronts' KV inserts go to caches of the
+recipe's dtypes (`_kv_target` is pointed at them) and are checked byte for
+byte against vLLM's insert of the k / v the launch computed, and, with the
+routed experts off, against the stock path's k / v.
+
+`test_ergo_mono_numerics.py` checks each stage of one launch against its
+reference; this checks the glue: the weights `ErgoMono` takes off the layers,
+the per-layer dispatch, the front / KV hand-off between layers and the step.
+"""
+
+import pytest
+import ray
+import torch
+
+from tests.models.ergo import mono_reference as M
+
+from ..utils import multi_process_parallel
+
+TP = 8
+ROWS = (1, 7, 14, 16)
+
+
+def _step(tp: int, rank: int, device) -> None:
+    from vllm.config import set_current_vllm_config
+    from vllm.forward_context import set_forward_context
+    from vllm.models.ergo.amd.mono import layer as mono_layer
+    from vllm.models.ergo.amd.mono import runtime
+
+    vc, model, _ = M.build_model(tp, rank, device)
+    norm_scales = [
+        model.layers[i].feed_forward.experts.routed_experts.expert_output_norm_scale
+        for i in M.MOE_LAYERS
+    ]
+    saved = [t.data.clone() for t in norm_scales]
+    with set_current_vllm_config(vc):
+        mono = M.make_mono(vc, model, ROWS)
+    assert all(model.layers[i].mono is mono for i in M.MOE_LAYERS)
+    serving = False
+    mono.serves = lambda rows: serving and rows in mono.keys
+    caches = {}
+    stock_kv = {}
+    names = {i: model.layers[i].attention.attn.layer_name for i in (2, 3)}
+
+    def kv_target(attn, kvh, block_size):
+        return caches[attn.layer_name]
+
+    def record(q, k, v, layer_name):
+        assert (k is None) == (v is None)
+        if k is not None:
+            stock_kv[layer_name] = (k.clone(), v.clone())
+        return q.contiguous().clone()
+
+    for layer in model.layers:
+        attn = layer.attention.attn
+        attn.forward = lambda q, k, v, *a, _n=attn.layer_name, **kw: record(q, k, v, _n)
+
+    # the k / v each launch's front computed for the next layer
+    mono_kv = {}
+    run_layer = mono_layer.run_layer
+
+    def record_launch(key, t, **kw):
+        run_layer(key, t, **kw)
+        if kw["front"]:
+            mono_kv[names[kw["layer"] + 1]] = (t["k_out"], t["v_out"])
+
+    for routed in (False, True):
+        # The routed experts off (their output norm scales 0: both paths' routed
+        # outputs exactly 0), then on. Off, the paths differ only where they
+        # round to bf16 in another order -- the all-reduces and GEMV sums, about
+        # 2^-9 a boundary, 8 boundaries; on, the launch runs the experts on
+        # MXFP8 activations (W4A8) where vLLM's AITER experts take bf16 ones
+        # (W4A16), several % of each layer's routed output, and a pick near a
+        # tie may route another way.
+        for t, v in zip(norm_scales, saved):
+            t.data.copy_(v if routed else torch.zeros_like(v))
+        for s in ROWS:
+            tag = f"rows {s}, routed {routed}"
+            inp = M.step_inputs(s, tp, rank, device, seed=s)
+            for i, name in names.items():
+                fp8 = not M.is_local(i)
+                scales = [
+                    torch.tensor([x], device=device) for x in (M.K_SCALE, M.V_SCALE)
+                ]
+                cache = M.kv_cache(tp, 16, fp8, device)
+                caches[name] = (2 if fp8 else 1, cache, inp["slots"], *scales)
+            with set_current_vllm_config(vc), set_forward_context(None, vc):
+                stock_kv.clear()
+                serving = False
+                want = model(inp["input_ids"], inp["positions"])
+                ref_kv = dict(stock_kv)
+                stock_kv.clear()
+                mono_kv.clear()
+                orig = runtime._kv_target, mono_layer.run_layer
+                runtime._kv_target, mono_layer.run_layer = kv_target, record_launch
+                serving = True
+                try:
+                    got = model(inp["input_ids"], inp["positions"])
+                finally:
+                    runtime._kv_target, mono_layer.run_layer = orig
+                    serving = False
+                # the launch wrote every k / v: the attention took none
+                assert not stock_kv, (tag, sorted(stock_kv))
+            assert M.same_on_every_rank(got), tag
+            if routed:
+                assert M.cos(got, want) > 0.995 and M.rel(got, want) < 0.1, tag
+            else:
+                assert M.cos(got, want) > 0.9999 and M.rel(got, want) < 1.5e-2, tag
+            # the fronts' inserts: the launch's k / v as vLLM inserts them,
+            # byte for byte, and nothing else of the cache written (padding
+            # rows included)
+            assert set(mono_kv) == set(caches), (tag, sorted(mono_kv))
+            for name, (mode, cache, slots, ks, vs) in caches.items():
+                own = torch.zeros_like(cache)
+                M.insert_kv(own, *mono_kv[name], slots, mode == 2, ks, vs)
+                assert torch.equal(cache.view(torch.uint8), own.view(torch.uint8)), (
+                    tag,
+                    name,
+                )
+                k, v = mono_kv[name]
+                written = M.kv_cache(tp, 16, False, device)
+                one = torch.ones(1, device=device)
+                M.insert_kv(
+                    written, torch.ones_like(k), torch.ones_like(v), slots, False, one,
+                    one,
+                )  # fmt: skip
+                assert (
+                    not cache.view(torch.uint8)
+                    .view(*written.shape, -1)[written == 0]
+                    .any()
+                ), (tag, name)
+                if routed:
+                    # layer 1's W4A8 experts (vs the stock W4A16) move the next
+                    # layers' k / v by about as much as this bound
+                    continue
+                ref = torch.zeros_like(cache)
+                M.insert_kv(ref, *ref_kv[name], slots, mode == 2, ks, vs)
+                a, b = (
+                    c.view(torch.float8_e4m3fn).float() if mode == 2 else c.float()
+                    for c in (cache, ref)
+                )
+                assert M.rel(a, b) < (5e-2 if mode == 2 else 2e-2), (tag, name)
+    mono.close()
+
+
+@ray.remote(num_gpus=1, max_calls=1)
+def _worker(monkeypatch, tp_size, pp_size, rank, distributed_init_port):
+    with monkeypatch.context() as m:
+        device = M.init_worker(m, tp_size, pp_size, rank, distributed_init_port)
+        _step(tp_size, rank, device)
+
+
+@pytest.mark.skipif(not M.on_gfx950(), reason="the launch targets gfx950")
+def test_mono_step_matches_the_model(monkeypatch: pytest.MonkeyPatch):
+    if torch.accelerator.device_count() < TP:
+        pytest.skip(f"needs {TP} GPUs")
+    pytest.importorskip("flydsl")
+    multi_process_parallel(monkeypatch, TP, 1, _worker)
