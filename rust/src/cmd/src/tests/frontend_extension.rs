@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+use std::cell::OnceCell;
+
 use super::super::*;
 
 #[test]
@@ -20,18 +22,26 @@ fn serving_extension_receives_resolved_logging_config_and_shutdown() {
         r#"{"model_tag":"unused","http_max_request_body_size":4096}"#,
     ])
     .unwrap();
+    let observed_shutdown = OnceCell::new();
     let result = run_cli("RustFrontend", cli, |log_level| {
         assert_eq!(log_level, LogLevel::Error);
-        |server: Server, shutdown: CancellationToken| {
+        let observed_shutdown = &observed_shutdown;
+        move |server: Server, shutdown: CancellationToken| {
             assert_eq!(
                 server.config().api_server_options.request_body_limit_bytes,
                 Some(4096)
             );
             assert!(!shutdown.is_cancelled());
+            observed_shutdown.set(shutdown).unwrap();
             bail!("extension refused startup")
         }
     });
     assert_eq!(result, ExitCode::FAILURE);
+    let shutdown = observed_shutdown.get().expect("server callback did not run");
+    assert!(
+        shutdown.is_cancelled(),
+        "failed frontend startup must cancel extension tasks"
+    );
 }
 
 #[test]

@@ -209,6 +209,7 @@ async fn async_main(
         Command::Frontend(args) => {
             let mut server = args.into_config()?.into_server(model_registry());
             let shutdown = shutdown_signal();
+            let _cancel_on_exit = shutdown.clone().drop_guard();
             if let Some(configure) = configure {
                 server = configure(server, shutdown.clone())?;
             }
