@@ -385,7 +385,10 @@ guide: |
     (`draft_lm_head_quantization`). `--monokernel` runs decode steps of up to
     16 rows (4 requests with MTP) as persistent kernel launches, -22% per
     decode step at concurrency 1; larger steps and prefill take the standard
-    path, so it stays on for every workload.
+    path, so it stays on for every workload. On MI355X the command also
+    captures prefill CUDA graphs up to 8192 tokens instead of 512
+    (`max_prefill_cudagraph_capture_tokens`), -65% time to first token for a
+    1,500-token prompt at concurrency 1, for 0.6 GiB of graph memory.
   - **Zhenwu:** M890 (TP1) serves BF16 and FP8 on the Zhenwu PPU image.
     810E (TP2 with expert parallelism) offers BF16 only.
   - **Hygon:** BW1100 (TP1) serves W8A8 on the HCU/DTK image.
