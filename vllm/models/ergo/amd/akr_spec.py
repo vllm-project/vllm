@@ -33,17 +33,15 @@ and the DSpark drafter (`kernel_config.amd_kernels`).
 - `ergo_draft_context_store`: K norm + RoPE + the 5 layers' context K/V cache
   inserts in one launch (`attention.kv_norm_rope_insert_multilayer`).
 
-Decode-time routes serve steps of more than `MIN_ROWS` target rows (smaller
-steps belong to the mono decode kernel); prefill context stores serve any
-size. Each call checks its entry's blocker and logs once when it runs stock.
+The mono decode kernel replaces only the target forward, so these routes serve
+steps of every size, also those the mono serves. Each call checks its entry's
+blocker and logs once when it runs stock.
 """
 
 from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
-import os
-
 import torch
 
 from vllm.logger import init_logger
@@ -71,9 +69,6 @@ ROUTES = AmdKernelsRoutes(
     },
 )
 
-# Decode steps of at most this many rows are left to the mono decode kernel (VLLM_ERGO_AKR_MONO_ROWS, default 0:
-# mono is not on main yet, so these routes serve every decode size).
-MIN_ROWS = int(os.environ.get("VLLM_ERGO_AKR_MONO_ROWS", "0"))
 VOCAB = 262144
 TP = 8
 VOCAB_SHARD = VOCAB // TP
@@ -81,10 +76,6 @@ VOCAB_SHARD = VOCAB // TP
 VERIFY_MAX_REQS = 64
 # markov_gumbel_sharded serves up to this many requests per launch.
 SHARDED_MARKOV_CHUNK = 32
-
-
-def decode_rows_ok(rows: int) -> bool:
-    return rows > MIN_ROWS
 
 
 def is_ergo(vllm_config) -> bool:
@@ -299,8 +290,6 @@ class ErgoVerifySampler:
             return "no batch"
         if batch.num_reqs == 0 or batch.num_draft_tokens == 0:
             return "no draft tokens"
-        if not decode_rows_ok(rows):
-            return f"{rows} rows (<= {MIN_ROWS}: mono decode)"
         if batch.num_reqs > VERIFY_MAX_REQS:
             return f"{batch.num_reqs} requests (> {VERIFY_MAX_REQS})"
         if self.masked:
@@ -643,7 +632,7 @@ class ReplicatedMarkov:
         from amd_kernels.sampling import markov_chain, markov_chain_blocker
 
         n, steps, vocab = base_logits.shape
-        if prev_indices is None or not decode_rows_ok(n * (steps + 1)):
+        if prev_indices is None:
             return False
         if base_logits.dtype != torch.bfloat16 or not base_logits.is_contiguous():
             return covered("ergo_draft_markov", "the base logits are not bf16 rows")
@@ -742,8 +731,8 @@ class ShardedMarkov:
         )
 
     def __call__(self, num_reqs: int, head_hidden: torch.Tensor) -> bool:
-        # Serves every draft step, also of at most MIN_ROWS rows: the stock
-        # loop cannot write the vocab-sharded cache.
+        # Serves every draft step: the stock loop cannot write the
+        # vocab-sharded cache.
         spec = self.spec
         k = spec.num_speculative_steps
         num_sample = num_reqs * k
@@ -1050,8 +1039,6 @@ def _draft_attention_call_reason(handle, query, md, kv_cache) -> str | None:
         return f"{query.shape[0]} query rows for {n} requests x {handle.ql}"
     if n > handle.max_reqs or n > 256:
         return f"{n} requests"
-    if not decode_rows_ok(n * (handle.ql + 1)):
-        return f"{n} requests (<= {MIN_ROWS} target rows: mono decode)"
     if (
         kv_cache.dtype != torch.bfloat16
         or kv_cache.dim() != 4
