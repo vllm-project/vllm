@@ -369,8 +369,11 @@ def mamba_chunk_scan_fwd_cpu(
     D: torch.Tensor | None,
     z: torch.Tensor | None,
     cu_seqlens: torch.Tensor,
+    chunk_states: torch.Tensor | None = None,
+    cu_chunk_seqlens: torch.Tensor | None = None,
 ) -> None:
-    """Prefill SSM scan kernel. out and final_states are written in-place."""
+    """Prefill SSM scan kernel. out, final_states and the optional
+    chunk_states (state at each chunk end) are written in-place."""
     torch.ops._C.mamba_chunk_scan_fwd_cpu(
         out,
         final_states,
@@ -382,6 +385,52 @@ def mamba_chunk_scan_fwd_cpu(
         D,
         z,
         cu_seqlens,
+        chunk_states,
+        cu_chunk_seqlens,
+    )
+
+
+def mamba_chunk_scan_fwd_ssd_cpu(
+    out: torch.Tensor,
+    x: torch.Tensor,
+    dt: torch.Tensor,
+    A: torch.Tensor,
+    B: torch.Tensor,
+    C: torch.Tensor,
+    D: torch.Tensor | None,
+    dt_bias: torch.Tensor | None,
+    initial_states: torch.Tensor | None,
+    cu_seqlens: torch.Tensor,
+    cu_chunk_seqlens: torch.Tensor,
+    chunk_size: int,
+    chunk_states: torch.Tensor | None,
+    final_states: torch.Tensor,
+    final_state_indices: torch.Tensor,
+    dt_softplus: bool,
+    dt_min: float,
+    dt_max: float,
+) -> None:
+    """Chunked SSD prefill on AMX. out, chunk_states (the state after each
+    chunk) and final_states[final_state_indices] are written in-place."""
+    torch.ops._C.mamba_chunk_scan_fwd_ssd_cpu(
+        out,
+        x,
+        dt,
+        A,
+        B,
+        C,
+        D,
+        dt_bias,
+        initial_states,
+        cu_seqlens,
+        cu_chunk_seqlens,
+        chunk_size,
+        chunk_states,
+        final_states,
+        final_state_indices,
+        dt_softplus,
+        dt_min,
+        dt_max,
     )
 
 
@@ -403,6 +452,7 @@ class CPUActMethod(IntEnum):
     SWIGLU = 1
     GELU_AND_MUL = 2
     GELU_TANH_AND_MUL = 3
+    RELU2_NO_MUL = 4
 
 
 class CPUQuantMethod(IntEnum):
@@ -786,6 +836,7 @@ def causal_conv1d_fwd_cpu(
     has_initial_state: torch.Tensor | None,
     silu_activation: bool,
     is_weight_packed: bool,
+    pad_slot_id: int = -1,
 ) -> torch.Tensor:
     return torch.ops._C.causal_conv1d_fwd_cpu(
         x,
@@ -796,7 +847,7 @@ def causal_conv1d_fwd_cpu(
         cache_indices,
         has_initial_state,
         silu_activation,
-        -1,
+        pad_slot_id,
         is_weight_packed,
     )
 
@@ -810,6 +861,7 @@ def causal_conv1d_update_cpu(
     conv_state_indices: torch.Tensor | None,
     is_weight_packed: bool,
     num_accepted_tokens: torch.Tensor | None = None,
+    pad_slot_id: int = -1,
 ) -> torch.Tensor:
     return torch.ops._C.causal_conv1d_update_cpu(
         x,
@@ -819,7 +871,7 @@ def causal_conv1d_update_cpu(
         silu_activation,
         num_accepted_tokens,
         conv_state_indices,
-        -1,
+        pad_slot_id,
         is_weight_packed,
     )
 
@@ -970,12 +1022,14 @@ def cpu_attn_get_scheduler_metadata(
     enable_kv_split: bool,
     dynamic_causal: torch.Tensor | None = None,
     kv_cache_dtype: str = "auto",
+    head_dim_v: int | None = None,
 ) -> torch.Tensor:
     scheduler_metadata = torch.ops._C.get_scheduler_metadata(
         num_reqs,
         num_heads,
         num_kv_heads,
         head_dim,
+        head_dim_v or head_dim,
         seq_lens,
         dtype,
         query_start_loc,

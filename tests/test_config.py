@@ -4569,17 +4569,18 @@ def test_get_and_verify_max_len_without_length_key(max_model_len, expected_max_l
         # sarvam-105b: declares factor 40 but only serves 131072 of it
         ("deepseek_yarn", 40.0, 32768),
         ("deepseek_llama_scaling", 40.0, 32768),
-        # Non-YaRN scaling still multiplies
+        # Gemma 4 conversions with `factor` declare the extended window
+        ("proportional", 8.0, 32768),
+        # Other scaling still multiplies
         ("linear", 4.0, 131072),
     ],
 )
-def test_get_and_verify_max_len_yarn_is_already_scaled(
-    rope_type, factor, expected_max_len
-):
-    """YaRN variants must not re-apply `factor` to max_position_embeddings.
+def test_get_and_verify_max_len_already_scaled(rope_type, factor, expected_max_len):
+    """YaRN variants and proportional RoPE must not re-apply `factor` to
+    max_position_embeddings.
 
     Transformers treats max_position_embeddings as the final context length
-    for every YaRN variant, so scaling it again overstates the limit and lets
+    for these types, so scaling it again overstates the limit and lets
     requests past the end of the cos/sin cache.
     """
     from transformers import PreTrainedConfig
@@ -5941,17 +5942,40 @@ def test_dual_key_gumbel_alpha_warning_is_not_emitted(
     assert "is not used" not in caplog_vllm.text
 
 
-def test_dual_key_gumbel_requires_probabilistic_drafting():
+@pytest.mark.parametrize("algorithm", ["gumbel", "dual_key_gumbel"])
+def test_watermarking_allows_greedy_drafting(caplog_vllm, disable_log_dedup, algorithm):
     config = _watermarked_vllm_config()
-    config.watermark_config = WatermarkConfig(algorithm="dual_key_gumbel", key=42)
+    config.watermark_config = WatermarkConfig(algorithm=algorithm, key=42)
     config.speculative_config = fake_speculative_config(
         method="mtp",
         draft_sample_method="greedy",
         rejection_sample_method="standard",
     )
 
-    with pytest.raises(ValueError, match="draft_sample_method='probabilistic'"):
+    with caplog_vllm.at_level(logging.WARNING):
         config._check_supports_watermarking()
+
+    assert "Target-only watermarking" not in caplog_vllm.text
+
+
+def test_dual_key_gumbel_alpha_applies_with_greedy_drafts(
+    caplog_vllm, disable_log_dedup
+):
+    config = _watermarked_vllm_config()
+    config.watermark_config = WatermarkConfig(
+        algorithm="dual_key_gumbel", key=42, alpha=0.25
+    )
+    config.speculative_config = fake_speculative_config(
+        method="mtp",
+        draft_sample_method="greedy",
+        rejection_sample_method="standard",
+        parallel_drafting=False,
+    )
+
+    with caplog_vllm.at_level(logging.WARNING):
+        config._check_supports_watermarking()
+
+    assert "is not used" not in caplog_vllm.text
 
 
 @pytest.mark.parametrize("method", ["eagle", "eagle3", "mtp", "dspark", "dflash"])
@@ -6046,7 +6070,7 @@ def test_unwatermarked_beam_does_not_bypass_engine_incompatibilities():
         num_speculative_tokens=1,
     )
 
-    with pytest.raises(ValueError, match="Speculative decoding with watermarking"):
+    with pytest.raises(ValueError, match="Watermarking supports only"):
         config._check_supports_watermarking(
             BeamSearchParams(beam_width=2, max_tokens=1, watermarking=False)
         )
