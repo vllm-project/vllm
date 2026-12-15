@@ -133,9 +133,6 @@ class FlyDSLMxLinearMixin:
             w_fmt=self.w_fmt,
             a_fmt=self.a_fmt,
         )
-        if self.w_fmt == "e4m3":
-            # MXFP8 weights stay: MiniMax-M3's fused paths read them directly.
-            return
         # The prepared weight owns the data now: keep shape-only views on
         # 1-element storage (the layer reads its sizes from them).
         for name in ("weight", "weight_scale"):
