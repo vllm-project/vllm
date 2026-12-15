@@ -12,11 +12,9 @@ from __future__ import annotations
 
 import json
 import os
-import tempfile
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Hashable
-from contextlib import suppress
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar
 
@@ -24,6 +22,7 @@ import torch
 
 import vllm.envs as envs
 from vllm.logger import init_logger
+from vllm.utils.file_utils import atomic_writer
 
 if TYPE_CHECKING:
     from vllm.distributed.parallel_state import GroupCoordinator
@@ -77,21 +76,10 @@ _FILE_MODE = 0o666 & ~_umask()
 
 def atomic_write_json(path: str, payload: dict[str, Any]) -> None:
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    fd, tmp_path = tempfile.mkstemp(
-        dir=os.path.dirname(path),
-        prefix=f".{os.path.basename(path)}.",
-        suffix=".tmp",
-    )
-    try:
-        os.fchmod(fd, _FILE_MODE)
-        with os.fdopen(fd, "w") as f:
-            json.dump(payload, f, indent=4)
-            f.write("\n")
-        os.replace(tmp_path, path)
-    except BaseException:
-        with suppress(OSError):
-            os.unlink(tmp_path)
-        raise
+    with atomic_writer(path, encoding="utf-8") as f:
+        os.fchmod(f.fileno(), _FILE_MODE)
+        json.dump(payload, f, indent=4)
+        f.write("\n")
 
 
 def read_config_json(path: str) -> dict[str, Any] | None:
