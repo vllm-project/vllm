@@ -147,8 +147,14 @@ class OMPProcessManager:
                 cpu_list, reserve_list = self._get_autobind_cpu_ids(
                     lambda cpus: cpus[-1:]
                 )
-            elif cpu_arch in (CpuArchEnum.ARM, CpuArchEnum.RISCV):
-                # For AArch64 / RISC-V, no SMT, use all logical CPUs
+            elif cpu_arch == CpuArchEnum.ARM:
+                # Some ARM systems support SMT, so use one logical CPU per
+                # physical core to keep reserved cores out of worker lists.
+                cpu_list, reserve_list = self._get_autobind_cpu_ids(
+                    lambda cpus: cpus[-1:]
+                )
+            elif cpu_arch == CpuArchEnum.RISCV:
+                # RISC-V systems currently do not expose SMT.
                 cpu_list, reserve_list = self._get_autobind_cpu_ids(lambda cpus: cpus)
             else:
                 cpu_list, reserve_list = [], []
