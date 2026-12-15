@@ -29,9 +29,6 @@ MAX_DEADLINE_S = 60.0
 MIN_DEADLINE_S = 5.0
 # the widest step the launch takes (the launch builds up to `layout.MAX_TOKENS`)
 MAX_ROWS = 16
-# the widths whose routed experts run TP-sharded (`stages.tpx`): none yet; they
-# cost a second, sliced copy of the routed experts on every rank
-TPX_WIDTHS: frozenset[int] = frozenset()
 FRONT_ABI = ("w_qkv", "q_norm_w", "k_norm_w", "cos_sin", "positions", "q_out", "k_out",
              "v_out", "kv_cache", "slot_mapping", "k_scale", "v_scale")  # fmt: skip
 
@@ -401,7 +398,13 @@ class ErgoMono:
             )
         eps = model.layers[0].post_attention_norm.variance_epsilon
         kv_bs = vllm_config.cache_config.block_size
-        tpx = TPX_WIDTHS & set(self.widths)
+        # TP-sharded routed experts (`KernelConfig.monokernel_tp_experts`) at
+        # every width they are built for
+        tpx = (
+            {s for s in self.widths if s <= L.TPX_MAX_TOKENS}
+            if vllm_config.kernel_config.monokernel_tp_experts
+            else set()
+        )
         self.keys = {
             s: LayerBuild(
                 tokens=s,

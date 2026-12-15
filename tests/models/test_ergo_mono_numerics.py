@@ -13,7 +13,9 @@ stage:
   W4A8 reference of the routed experts (`mono_reference.routed_reference`),
   vLLM's shared expert and `residual_norm`;
 - the next layer's front (wqkv, QK norm, RoPE) against `ErgoAttention.core`,
-  and its KV insert byte for byte against vLLM's `reshape_and_cache_flash`.
+  and its KV insert byte for byte against vLLM's `reshape_and_cache_flash`;
+- all of the above again with the routed experts TP-sharded
+  (`monokernel_tp_experts`).
 
 Then: the outputs are bit for bit alike on every rank and run to run, the
 amd_kernels packed wo / wqkv build bit for bit the row-major one, and two step
@@ -35,6 +37,7 @@ from ..utils import multi_process_parallel
 
 TP = 8
 ROWS = (1, 7, 14, 16)  # decode; verify of 1 and 2 sequences (k = 6); 2 x 7 + 2
+TPX_ROWS = (1, 7, 14)  # the TP-sharded experts take at most 15 rows
 REPLAYS = 100
 MAX_SKEW_CYCLES = 200_000  # torch.cuda._sleep cycles
 
@@ -101,15 +104,19 @@ def _layer_checks(mono, model, experts, inp, i, s, kv, tag):
     # ---- the next layer's front on the launch's `out`: `ErgoAttention.core`
     # (vLLM's fused QK norm and RoPE) on the wqkv product rounded once to bf16
     # from float64. The launch sums each dot in fp32 and rounds once: within
-    # a bf16 ulp of that product. vLLM's own GEMM is not, at every width: at
-    # 14 rows about half of v is more than an ulp off the float64 product (up
-    # to 3 ulps), which would make it the looser side of the check. q / k / v
-    # then differ by that ulp, carried through the norm and RoPE.
+    # a bf16 ulp of that product, plus the fp32 sum's own error where the dot
+    # cancels to far below its terms (bounded by 2^-20 of the sum of the
+    # terms' magnitudes). vLLM's own GEMM is not, at every width: at 14 rows
+    # about half of v is more than an ulp off the float64 product (up to 3
+    # ulps), which would make it the looser side of the check. q / k / v then
+    # differ by that ulp, carried through the norm and RoPE.
     wqkv = nxt.attention.wqkv
     exact = (out["out"].double() @ wqkv.weight.double().t()).to(out["out"].dtype)
-    v_ulp = 2.0 ** (torch.frexp(exact[:, -out["v"].shape[1] :].float())[1] - 8)
-    assert ((out["v"].float() - exact[:, -out["v"].shape[1] :].float()).abs()
-            <= v_ulp).all(), tag  # fmt: skip
+    nv = out["v"].shape[1]
+    v_ulp = 2.0 ** (torch.frexp(exact[:, -nv:].float())[1] - 8)
+    terms = out["out"].double().abs() @ wqkv.weight[-nv:].double().abs().t()
+    bound = v_ulp + 2.0**-20 * terms.float()
+    assert ((out["v"].float() - exact[:, -nv:].float()).abs() <= bound).all(), tag
     captured = {}
 
     def capture(q, k, v, *args, **kwargs):
@@ -173,6 +180,19 @@ def _check(tp: int, rank: int, device) -> None:
         base = {(s, i): run(ep, s, i) for s in ROWS for i in (1, 2)}
         _replay(ep, rank, tp, device)
         ep.close()
+
+        # the routed experts TP-sharded (`monokernel_tp_experts`): the same
+        # checks, the routed output against the same reference
+        vc.kernel_config.monokernel_tp_experts = True
+        try:
+            tpx = M.make_mono(vc, model, TPX_ROWS)
+        finally:
+            vc.kernel_config.monokernel_tp_experts = False
+        assert all(k.tpx for k in tpx.keys.values())
+        for s in TPX_ROWS:
+            for i in (1, 2):
+                run(tpx, s, i)
+        tpx.close()
 
         # amd_kernels' packed wo / wqkv (packed in place at load by its routes):
         # the launch reads the same operands in another order of loads, so its
