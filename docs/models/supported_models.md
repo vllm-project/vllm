@@ -866,18 +866,24 @@ Some models are supported only via the [Transformers modeling backend](#transfor
 !!! note
     On ROCm gfx950 (MI350X, MI355X), `ErgoForCausalLM` with `--monokernel` runs
     each MoE decoder layer of a decode or DSpark verify step of up to 16 tokens as
-    one persistent FlyDSL launch. It is off by default. It needs FlyDSL, TP4 or TP8
-    with `--enable-expert-parallel`, the AITER MXFP4 experts and FULL CUDA graphs
-    for decode, without pipeline or data parallelism or EPLB; other deployments are
-    refused at startup. `--kernel-config '{"mono": {"max_rows": N}}'` (default 16,
-    at most 32) sets the widest step it runs; wider steps, prefill and steps outside
-    a FULL CUDA graph run the regular layers. `"tp_experts": [7, 14]` runs the routed
-    experts tensor-parallel inside the launch at those step widths, which evens out
-    the ranks' expert work at a second, sliced copy of the routed experts on every
-    rank (taken from the KV cache). An online MXFP8 shared expert
-    (`--quantization-config '{"targets": {"*shared_up_proj": "mxfp8",
-    "*shared_down_proj": "mxfp8"}}'`) runs in the launch with MXFP8 weights and
-    BF16 activations.
+    one persistent FlyDSL launch. It is off by default. It needs FlyDSL, a whole
+    (unpartitioned) GPU, TP4 or TP8 with `--enable-expert-parallel`, the AITER
+    MXFP4 experts (`VLLM_ROCM_USE_AITER=1 --moe-backend aiter`) and FULL CUDA
+    graphs for decode, without pipeline or data parallelism, EPLB or DBO; other
+    deployments are refused at startup with every reason listed. Wider steps, prefill and steps
+    outside a FULL CUDA graph run the regular layers. Options, in
+    `--kernel-config '{"mono": {...}}'`:
+
+    - `max_rows` (default 16, at most 32): the widest step the launch runs.
+    - `tp_experts` (default `[]`, widths 1 to 15): the step widths whose routed
+      experts run tensor-parallel inside the launch, which evens out the ranks'
+      expert work. Any width keeps a second, sliced copy of the routed experts on
+      every rank, taken from the KV cache. For example `[7, 14]` covers one and
+      two requests with 6 DSpark draft tokens.
+
+    An online MXFP8 shared expert (`--quantization-config '{"targets":
+    {"*shared_up_proj": "mxfp8", "*shared_down_proj": "mxfp8"}}'`) runs in the
+    launch with MXFP8 weights and BF16 activations.
 
 !!! note
     Both Nemotron Nano architecture names and `NemotronH_Omni_Reasoning_V3` map to
