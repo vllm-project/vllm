@@ -5,7 +5,7 @@ meta:
   provider: "Thinking Machines Lab"
   description: "Multimodal (text and image in, text out) MoE from Thinking Machines Lab with 594B total and 17B active parameters, up to 1M context, attention residuals, relative-bias attention, short convolutions, and a bundled DSpark speculator."
   date_added: 2026-11-12
-  date_updated: 2026-11-20
+  date_updated: 2026-12-15
   difficulty: intermediate
   tasks:
     - multimodal
@@ -64,6 +64,10 @@ variants:
       - arch:sm100
       - arch:sm103
     description: "Routed experts in NVFP4 (layers 0-39) and MXFP8 (layers 40-47); attention, routers, attention-residual queries and the LM head in BF16/FP32. ~393 GB on disk including the 3.2 GB DSpark draft. Blackwell quantizes expert activations to the same format; Hopper keeps them in BF16 (W4A16/W8A16)."
+
+kv_offload_support:
+  offloading_cpu: verified
+  offloading_fs: verified
 
 compatible_strategies:
   - single_node_tp
@@ -206,6 +210,50 @@ guide: |
     --dataset-name speed_bench --speed-bench-dataset-subset throughput_1k \
     --speed-bench-output-len 1024 --max-concurrency 16 --num-prompts 64
   ```
+
+  ## KV cache offloading
+
+  KV offloading requires vLLM 0.35.0+ (the Inkling2 architecture is not in
+  v0.34.0; 0.35.0 also contains
+  [vllm-project/vllm#57145](https://github.com/vllm-project/vllm/pull/57145)).
+  Both tiers were validated with the default NVFP4/MXFP8 checkpoint on
+  4×H200 (TP4; Hopper runs the experts as W4A16/W8A16), the Python
+  frontend, `--limit-mm-per-prompt '{"image":0}'` (text-only scope),
+  `--enforce-eager`, `--max-model-len 16384`, `--max-num-seqs 16` and
+  `--max-num-batched-tokens 8192`, driven through `/v1/chat/completions`.
+  A ~5.6K-token prompt was evicted from the GPU prefix cache by ~4.2M
+  tokens of distinct traffic and re-sent. The effective prefix-cache
+  capacity is ~2.9M tokens at ~50 KB/token: the startup log's
+  "GPU KV cache size: 27,201 tokens" figure measures only the small
+  attention-residual pool (4-token short-convolution blocks and
+  128-token attention blocks share the ~144 GB KV budget) and
+  under-reports the prefix capacity by roughly 100×. Stores flow at
+  ~50-70 KB/token, so the CPU tier must hold well over 4M tokens of
+  stores for a reload to be possible.
+
+  **CPU tier:** `TieringOffloadingSpec` with a 256 GiB total CPU tier,
+  `blocks_per_chunk: 1`, LRU eviction. The re-sent request was served
+  entirely from the CPU tier — `vllm:external_prefix_cache_hits_total` =
+  5,504 tokens (the full prompt minus its partial tail), ≈373 MB promoted
+  in `vllm:kv_offload_total_bytes{CPU_to_GPU}`. Reloaded responses
+  matched the cold output at temperature 0.
+
+  **Filesystem tier:** `TieringOffloadingSpec` with an 8 GiB CPU staging
+  tier and a filesystem secondary tier (`secondary_tiers` of type `fs`
+  with a persistent `root_dir` and eight read/write threads),
+  `PYTHONHASHSEED=0`. Under the same eviction pressure the staging tier
+  churns (~171 GB of stores through 8 GiB) and the re-sent prompt was
+  served by promotion from the filesystem tier with the full-prompt hit
+  and matching outputs; after restarting the server (empty GPU and CPU
+  tiers) three further re-sends again reloaded the full prompt from the
+  filesystem, with outputs matching the pre-restart cold output at
+  temperature 0.
+
+  The five-shot GSM8K diagnostic (3,072-token completion budget) scored
+  32/32; this is a small sample, not the full benchmark.
+  These results cover the default checkpoint in this text-only
+  configuration, not the builder's larger tier/chunk defaults or the
+  MXFP8 sibling recipe.
 
   ## References
 
