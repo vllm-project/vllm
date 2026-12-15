@@ -116,6 +116,7 @@ def test_a_prefilled_request_loads_past_its_local_hit_once():
         num_tokens=4 * BLOCK_SIZE, block_size=BLOCK_SIZE, do_remote_prefill=True
     )
     planner.on_new_request(request)
+    assert planner.has_offer(request)
 
     # One block is a local prefix hit.
     assert planner.get_num_new_matched_tokens(request, BLOCK_SIZE) == (
@@ -125,26 +126,39 @@ def test_a_prefilled_request_loads_past_its_local_hit_once():
     blocks = KVCacheBlocks(
         ([KVCacheBlock(0, block_hash=object())] + [KVCacheBlock(i) for i in (1, 2, 3)],)
     )
-    planner.update_state_after_alloc(request, blocks, 3 * BLOCK_SIZE)
+    assert planner.update_state_after_alloc(request, blocks, 3 * BLOCK_SIZE)
 
     assert connector.loads == [
         (request.request_id, 3 * BLOCK_SIZE, (GroupBlocks(0, 1, [1, 2, 3]),))
     ]
-    assert request.kv_transfer_params is not None
-    assert request.kv_transfer_params["do_remote_prefill"] is False
+    assert not planner.has_offer(request)
     assert planner.get_num_new_matched_tokens(request, 0) == (0, False)
 
 
 def test_a_declined_offer_prefills_locally():
     """A request whose offer the connector declines (e.g. the peer's address
-    is missing) prefills locally, so it no longer waits on a remote load."""
+    is missing) prefills locally: nothing makes it wait on a remote load."""
     planner = _planner(_Connector(None))
     request = create_request(do_remote_prefill=True)
     planner.on_new_request(request)
 
-    assert request.kv_transfer_params is not None
-    assert request.kv_transfer_params["do_remote_prefill"] is False
+    assert not planner.has_offer(request)
     assert planner.get_num_new_matched_tokens(request, 0) == (0, False)
+
+
+def test_tokens_another_source_loads_release_the_peer():
+    """When the peer's offer does not pay off and the V1 connector loads the
+    request's tokens instead, the handoff loads nothing, so the peer can
+    release its KV."""
+    connector = _Connector(IncomingTransfer(num_tokens=40, min_tokens=32))
+    planner = _planner(connector)
+    request = create_request(num_tokens=64, do_remote_decode=True)
+    planner.on_new_request(request)
+    assert planner.get_num_new_matched_tokens(request, 16) == (0, False)
+
+    blocks = KVCacheBlocks(([KVCacheBlock(i) for i in range(4)],))
+    assert not planner.update_state_after_alloc(request, blocks, 48)
+    assert connector.loads == [(request.request_id, 0, ())]
 
 
 def test_a_load_needs_min_tokens_past_the_local_hit():

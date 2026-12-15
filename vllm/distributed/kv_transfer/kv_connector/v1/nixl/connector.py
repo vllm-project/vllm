@@ -59,7 +59,6 @@ from vllm.forward_context import ForwardContext
 from vllm.logger import init_logger
 from vllm.v1.attention.backend import AttentionMetadata
 from vllm.v1.core.sched.output import SchedulerOutput
-from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from vllm.v1.outputs import KVConnectorOutput
 
 if TYPE_CHECKING:
@@ -69,7 +68,7 @@ if TYPE_CHECKING:
     from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker import (
         NixlBaseConnectorWorker,
     )
-    from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
+    from vllm.v1.core.kv_cache_manager import KVCacheBlocks
     from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.request import Request
 
@@ -78,8 +77,6 @@ logger = init_logger(__name__)
 
 class NixlBaseConnector(KVConnectorBase_V1, SupportsHMA):
     """Base connector with common logic shared by pull and push modes."""
-
-    _cache_hit_source = CacheHitSource.P2P
 
     @classmethod
     def kv_cache_access(cls, kv_transfer_config: KVTransferConfig) -> KVCacheAccess:
@@ -212,19 +209,21 @@ class NixlBaseConnector(KVConnectorBase_V1, SupportsHMA):
             )
         )
 
+    @property
+    def handoff_connector(self) -> "NixlBaseConnectorScheduler | None":
+        return self.connector_scheduler
+
     def get_finished_count(self) -> int | None:
         return None
-
-    def get_loaded_kv_cache_group_ids(self, request: "Request") -> tuple[int, ...]:
-        return self._kv_cache_config.transfer_group_ids
 
     def get_num_new_matched_tokens(
         self, request: "Request", num_computed_tokens: int
     ) -> tuple[int | None, bool]:
-        assert self.connector_scheduler is not None
-        return self.connector_scheduler.get_num_new_matched_tokens(
-            request, num_computed_tokens
-        )
+        # Core loads through the handoff side.
+        return 0, False
+
+    def may_load_async(self, request: "Request") -> bool:
+        return False
 
     def update_state_after_alloc(
         self, request: "Request", blocks: "KVCacheBlocks", num_external_tokens: int
@@ -240,15 +239,6 @@ class NixlBaseConnector(KVConnectorBase_V1, SupportsHMA):
     ) -> KVConnectorMetadata:
         assert self.connector_scheduler is not None
         return self.connector_scheduler.build_connector_meta(scheduler_output)
-
-    def bind_kv_cache_manager(self, kv_cache_manager: "KVCacheManager") -> None:
-        super().bind_kv_cache_manager(kv_cache_manager)
-        if self.connector_scheduler is not None:
-            self.connector_scheduler.bind_kv_cache_manager(kv_cache_manager)
-
-    def on_new_request(self, request: "Request") -> None:
-        assert self.connector_scheduler is not None
-        self.connector_scheduler.on_new_request(request)
 
     def update_connector_output(self, connector_output: KVConnectorOutput):
         assert self.connector_scheduler is not None

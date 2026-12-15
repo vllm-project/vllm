@@ -31,6 +31,7 @@ from vllm.forward_context import ForwardContext
 
 from .test_nixl_connector import FakeNixlConnectorWorker, FakeNixlWrapper
 from .utils import (
+    HandoffCore,
     create_model_runner_output,
     create_request,
     create_scheduler,
@@ -482,8 +483,8 @@ def test_decode_scheduler_ships_the_lease_with_heartbeats():
     assert bare.kv_transfer_params is not None
     bare.kv_transfer_params.pop("remote_blocks_expiry_time", None)
     bare.kv_transfer_params.pop("remote_lease_extension", None)
-    scheduler.on_new_request(req)
-    scheduler.on_new_request(bare)
+    HandoffCore(scheduler).on_new_request(req)
+    HandoffCore(scheduler).on_new_request(bare)
     engine_id = req.kv_transfer_params["remote_engine_id"]
     info = scheduler._heartbeat_by_engine[engine_id]
     assert info.req_ids == {"prefill-1", "prefill-2"}

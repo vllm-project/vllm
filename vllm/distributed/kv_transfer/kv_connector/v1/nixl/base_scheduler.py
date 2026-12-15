@@ -18,7 +18,7 @@ from vllm.distributed.kv_transfer.kv_connector.handoff.interface import (
     KVHandoffConnector,
     RequestInfo,
 )
-from vllm.distributed.kv_transfer.kv_connector.handoff.planner import HandoffPlanner
+from vllm.distributed.kv_transfer.kv_connector.handoff.planner import HandoffBlocks
 from vllm.distributed.kv_transfer.kv_connector.utils import (
     BlockIds,
     EngineId,
@@ -43,7 +43,7 @@ from vllm.v1.core.sched.output import SchedulerOutput
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
-    from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
+    from vllm.v1.core.kv_cache_manager import KVCacheBlocks
     from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.outputs import KVConnectorOutput
     from vllm.v1.request import Request
@@ -96,7 +96,8 @@ class NixlBaseConnectorScheduler(KVHandoffConnector):
             self.use_host_buffer = (
                 vllm_config.kv_transfer_config.kv_buffer_device == "cpu"
             )
-        self._handoff = HandoffPlanner(vllm_config, kv_cache_config, self)
+        # The blocks a host-buffer save copies, as a handoff would carry them.
+        self._transfer_blocks = HandoffBlocks(vllm_config, kv_cache_config)
 
         logger.info("Initializing NIXL Scheduler %s", engine_id)
         if vllm_config.scheduler_config.disable_hybrid_kv_cache_manager:
@@ -208,9 +209,6 @@ class NixlBaseConnectorScheduler(KVHandoffConnector):
                     )
                 self.side_channel_host = routable[0]
         self._stop_event.clear()
-
-    def on_new_request(self, request: "Request") -> None:
-        self._handoff.on_new_request(request)
 
     def _track_heartbeat(self, request: RequestInfo) -> None:
         """Renew the prefill's lease on the blocks this decoder will read.
@@ -363,9 +361,6 @@ class NixlBaseConnectorScheduler(KVHandoffConnector):
                     (identity, b"", encoded_data[(target_pp_rank, target_tp_rank)], ts)
                 )
 
-    def bind_kv_cache_manager(self, kv_cache_manager: "KVCacheManager") -> None:
-        self._handoff.bind_kv_cache_manager(kv_cache_manager)
-
     def _build_save_meta(
         self,
         meta: NixlConnectorMetadata,
@@ -382,9 +377,7 @@ class NixlBaseConnectorScheduler(KVHandoffConnector):
             req = req_to_save
 
             assert req.kv_transfer_params is not None
-            groups = self._handoff.transfer_blocks(
-                new_block_id_groups, clip_state=False
-            )
+            groups = self._transfer_blocks(new_block_id_groups, clip_state=False)
             meta.add_new_req_to_save(
                 request_id=req_id,
                 local_block_ids=tuple(group.block_ids for group in groups),
@@ -465,11 +458,6 @@ class NixlBaseConnectorScheduler(KVHandoffConnector):
     def has_pending_push_work(self) -> bool:
         return False
 
-    def get_num_new_matched_tokens(
-        self, request: "Request", num_computed_tokens: int
-    ) -> tuple[int, bool]:
-        return self._handoff.get_num_new_matched_tokens(request, num_computed_tokens)
-
     def update_state_after_alloc(
         self, request: "Request", blocks: "KVCacheBlocks", num_external_tokens: int
     ):
@@ -485,23 +473,21 @@ class NixlBaseConnectorScheduler(KVHandoffConnector):
                 # NOTE: when accelerator is not directly supported by Nixl,
                 # prefilled blocks need to be saved to host memory before transfer.
                 self._reqs_need_save[request.request_id] = request
-        self._handoff.update_state_after_alloc(request, blocks, num_external_tokens)
 
     def request_finished(
         self,
         request: "Request",
         block_ids: BlockIds,
     ) -> tuple[bool, dict[str, Any] | None]:
-        """Once a request is finished, determine whether request blocks
-        should be freed now or will be sent asynchronously and freed later.
-        """
+        """Whether the workers report the request's blocks sent: if
+        `outgoing`, which core calls first, offered them to a peer. Otherwise
+        the workers stop tracking the request."""
         # Stop heartbeating for aborted requests that never reached finished_recving:
         # normal path cleans up in update_connector_output.
         self._stop_heartbeat(request.request_id)
-        delay_free_blocks, params = self._handoff.request_finished(request, block_ids)
-        if request.kv_transfer_params and not delay_free_blocks:
-            # No peer reads its blocks, e.g. an aborted prefill: workers stop
-            # tracking it.
+        sending = request.request_id in self._reqs_need_send
+        if request.kv_transfer_params and not sending:
+            # No peer reads its blocks, e.g. an aborted prefill.
             self._reqs_not_processed.add(request.request_id)
             self._reqs_need_save.pop(request.request_id, None)
-        return delay_free_blocks, params
+        return sending, None

@@ -40,6 +40,7 @@ from vllm.v1.kv_cache_interface import (
 )
 
 from .utils import (
+    HandoffCore,
     as_single_stage,
     create_request,
     create_vllm_config,
@@ -423,14 +424,16 @@ def test_dcp_pull_pairs_sliding_window_blocks_by_request_position(
     request = create_request(num_tokens=num_tokens, do_remote_decode=True)
     request.num_computed_tokens = num_tokens
     request.status = RequestStatus.FINISHED_LENGTH_CAPPED
-    _, params = prefill.request_finished(
+    _, params = HandoffCore(prefill).request_finished(
         request, (list(range(10, 18)), list(range(70, 85)))
     )
 
     decode = make_nixl_scheduler(swa_enabled=True, is_hma_required=True)
+    core = HandoffCore(decode)
     request = create_request(num_tokens=num_tokens, do_remote_prefill=True)
     request.kv_transfer_params = params
-    decode.on_new_request(request)
+    core.on_new_request(request)
+    assert core.get_num_new_matched_tokens(request, 0) == (num_tokens, True)
     blocks = KVCacheBlocks(
         (
             [KVCacheBlock(i) for i in range(30, 38)],
@@ -438,7 +441,7 @@ def test_dcp_pull_pairs_sliding_window_blocks_by_request_position(
             + [KVCacheBlock(i) for i in range(50, 59)],
         )
     )
-    decode.update_state_after_alloc(request, blocks, num_external_tokens=num_tokens)
+    core.update_state_after_alloc(request, blocks, num_external_tokens=num_tokens)
     meta = decode.build_connector_meta(SchedulerOutput.make_empty())
 
     worker = region_pull_worker
@@ -533,8 +536,10 @@ def test_update_state_after_alloc_tracks_cached_blocks_per_group():
     )
 
     request = create_request(do_remote_prefill=True)
-    scheduler.on_new_request(request)
-    scheduler.update_state_after_alloc(request, blocks, num_external_tokens=2)
+    core = HandoffCore(scheduler)
+    core.on_new_request(request)
+    core.get_num_new_matched_tokens(request, 0)
+    core.update_state_after_alloc(request, blocks, num_external_tokens=2)
 
     meta = scheduler.build_connector_meta(SchedulerOutput.make_empty())
     recv = meta.reqs_to_recv[request.request_id]
@@ -560,9 +565,11 @@ def test_full_local_hit_is_not_awaited_by_the_scheduler():
     scheduler = make_nixl_scheduler()
     blocks = KVCacheBlocks(blocks=([KVCacheBlock(block_id=0, block_hash=object())],))
     request = create_request(do_remote_prefill=True)
-    scheduler.on_new_request(request)
+    core = HandoffCore(scheduler)
+    core.on_new_request(request)
+    assert core.get_num_new_matched_tokens(request, request.num_tokens) == (0, False)
 
-    scheduler.update_state_after_alloc(request, blocks, num_external_tokens=0)
+    core.update_state_after_alloc(request, blocks, num_external_tokens=0)
 
     meta = scheduler.build_connector_meta(SchedulerOutput.make_empty())
     recv = meta.reqs_to_recv[request.request_id]
@@ -1411,10 +1418,12 @@ def test_failed_load_rezeroes_unwritten_skipped_blocks():
 )
 def test_mamba_n1_d_side(has_mamba, is_hma_required, bounded_replay, expected_count):
     """D-side: Mamba and SWA bounded replay get N-1 matched tokens, others N."""
-    sched = make_nixl_scheduler(
-        has_mamba=has_mamba,
-        is_hma_required=is_hma_required,
-        bounded_replay=bounded_replay,
+    sched = HandoffCore(
+        make_nixl_scheduler(
+            has_mamba=has_mamba,
+            is_hma_required=is_hma_required,
+            bounded_replay=bounded_replay,
+        )
     )
     req = create_request(num_tokens=10, do_remote_prefill=True)
     sched.on_new_request(req)
@@ -1427,7 +1436,7 @@ def test_mamba_n1_d_side(has_mamba, is_hma_required, bounded_replay, expected_co
 @pytest.mark.cpu_test
 def test_mamba_n1_d_side_builds_decode_metadata():
     req = create_request(num_tokens=10, do_remote_prefill=True)
-    sched = make_nixl_scheduler(has_mamba=True, is_hma_required=True)
+    sched = HandoffCore(make_nixl_scheduler(has_mamba=True, is_hma_required=True))
     sched.on_new_request(req)
 
     num_computed_tokens, is_async = sched.get_num_new_matched_tokens(
@@ -1457,7 +1466,7 @@ def test_mamba_n1_p_side_truncation():
     needed for preemption safety via the _p_side_truncated guard,
     and that non-Mamba models skip truncation entirely.
     """
-    sched = make_nixl_scheduler(has_mamba=True, is_hma_required=True)
+    sched = HandoffCore(make_nixl_scheduler(has_mamba=True, is_hma_required=True))
     req = create_request(num_tokens=10, do_remote_decode=True)
     req.max_tokens = 128
     assert req.prompt_token_ids is not None
@@ -1481,7 +1490,7 @@ def test_mamba_n1_p_side_truncation():
     assert len(req.prompt_token_ids) == original_len - 1
 
     # Non-Mamba: truncation is skipped
-    fa_sched = make_nixl_scheduler(has_mamba=False, is_hma_required=False)
+    fa_sched = HandoffCore(make_nixl_scheduler(has_mamba=False, is_hma_required=False))
     fa_req = create_request(num_tokens=10, do_remote_decode=True)
     assert fa_req.prompt_token_ids is not None
     fa_original = len(fa_req.prompt_token_ids)
@@ -1491,7 +1500,9 @@ def test_mamba_n1_p_side_truncation():
 
     # SWA bounded replay: the window is not replayed after the load, so the
     # prefiller stops short of the last token too.
-    swa_sched = make_nixl_scheduler(is_hma_required=True, bounded_replay=True)
+    swa_sched = HandoffCore(
+        make_nixl_scheduler(is_hma_required=True, bounded_replay=True)
+    )
     swa_req = create_request(num_tokens=10, do_remote_decode=True)
     swa_sched.on_new_request(swa_req)
     assert len(swa_req.prompt_token_ids) == 9
@@ -1504,16 +1515,18 @@ def test_mamba_n1_p_side_truncation():
     assert len(logprobs_req.prompt_token_ids) == 10
 
 
-def _bind_mamba_checkpoints(sched, backoff: bool = True) -> None:
-    """Stand in for a bound KVCacheManager with a 16-token Mamba prefix
-    caching group, with `mamba_checkpoint_backoff` set to `backoff`."""
-    sched._handoff._checkpoint_backoff = backoff
-    sched.bind_kv_cache_manager(
+def _with_mamba_checkpoints(sched, backoff: bool = True) -> HandoffCore:
+    """Core over `sched` with `mamba_checkpoint_backoff` set to `backoff`, and
+    a stand-in KVCacheManager with a 16-token Mamba prefix caching group."""
+    extra_config = sched.vllm_config.kv_transfer_config.kv_connector_extra_config
+    extra_config["mamba_checkpoint_backoff"] = backoff
+    return HandoffCore(
+        sched,
         SimpleNamespace(
             get_state_checkpoint_tokens=lambda num_tokens: get_reusable_prefix_length(
                 num_tokens, 0, alignment_tokens=16
             )
-        )
+        ),
     )
 
 
@@ -1538,9 +1551,8 @@ def test_mamba_checkpoint_cut(
     so D's steps stay decode-only."""
     expected = expected_backoff if backoff else expected_default
     make = make_nixl_push_scheduler if push else make_nixl_scheduler
-    p_sched, d_sched = make(has_mamba=True), make(has_mamba=True)
-    _bind_mamba_checkpoints(p_sched, backoff)
-    _bind_mamba_checkpoints(d_sched, backoff)
+    p_sched = _with_mamba_checkpoints(make(has_mamba=True), backoff)
+    d_sched = _with_mamba_checkpoints(make(has_mamba=True), backoff)
 
     p_req = create_request(num_tokens=num_tokens, do_remote_decode=True)
     p_sched.on_new_request(p_req)
@@ -1563,8 +1575,7 @@ def test_mamba_checkpoint_cut_d_follows_prefiller(remote_num_tokens, expected):
     """D loads exactly what P computed when the two cuts disagree (e.g. a P
     that predates the cut stops at N-1), and recomputes locally when P's
     recurrent state is past D's backoff."""
-    sched = make_nixl_scheduler(has_mamba=True)
-    _bind_mamba_checkpoints(sched)
+    sched = _with_mamba_checkpoints(make_nixl_scheduler(has_mamba=True))
     req = create_request(num_tokens=50, do_remote_prefill=True)
     assert req.kv_transfer_params is not None
     req.kv_transfer_params["remote_num_tokens"] = remote_num_tokens

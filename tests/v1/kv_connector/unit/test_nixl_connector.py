@@ -101,6 +101,7 @@ from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import RequestStatus
 
 from .utils import (
+    HandoffCore,
     as_single_stage,
     create_model_runner_output,
     create_request,
@@ -389,8 +390,9 @@ def test_abort_immediately_remote_prefill_enqueues_empty_recv():
     assert not req_meta.local_block_ids  # nothing to pull, only a notification
     assert req_meta.remote is not None
     assert req_meta.remote.request_id == f"prefill-{42}"
-    # do_remote_prefill is consumed by request_finished to prevent re-issuing.
-    assert request.kv_transfer_params["do_remote_prefill"] is False
+    # The offer is consumed by request_finished to prevent re-issuing.
+    assert scheduler.handoff is not None
+    assert not scheduler.handoff.has_offer(request)
     # The scheduler is not waiting on this recv -- the request is already gone
     # from self.requests, so reporting it would trip `assert req_id in
     # self.requests` in _update_from_kv_xfer_finished.
@@ -536,7 +538,8 @@ def test_kv_transfer_handshake(dist_init):
             do_remote_decode=True,
         )
         request.status = RequestStatus.FINISHED_LENGTH_CAPPED
-        delay, kv_connector_metadata = scheduler_connector.request_finished_all_groups(
+        assert scheduler.handoff is not None
+        delay, kv_connector_metadata = scheduler.handoff.request_finished(
             request, ([0, 1, 2],)
         )
         assert delay
@@ -3385,7 +3388,7 @@ def test_checkpoint_restore_moves_the_side_channel_to_the_new_pod(
         scheduler.checkpoint_restore()
     request = create_request(request_id=0, num_tokens=40, do_remote_decode=True)
     request.status = RequestStatus.FINISHED_LENGTH_CAPPED
-    params = scheduler.request_finished(request, ([0, 1, 2],))[1]
+    params = HandoffCore(scheduler).request_finished(request, ([0, 1, 2],))[1]
     assert params is not None
     assert params["remote_host"] == expected
     assert params["remote_engine_id"] == "restored"
@@ -3441,7 +3444,7 @@ def test_registration_generation_bumps_on_changed_payload(
         scheduler.set_xfer_handshake_metadata({(0, 0): payload})
         request = create_request(request_id=i, num_tokens=40, do_remote_decode=True)
         request.status = RequestStatus.FINISHED_LENGTH_CAPPED
-        params = scheduler.request_finished(request, ([0, 1, 2],))[1]
+        params = HandoffCore(scheduler).request_finished(request, ([0, 1, 2],))[1]
         assert params is not None
         generations.append(params["remote_registration_generation"])
     assert generations[0] == generations[1] < generations[2]
@@ -5090,7 +5093,7 @@ def test_scheduler_advertises_transfer_topology(
     request.kv_transfer_params["transfer_id"] = "xfer-1"
     request.status = RequestStatus.FINISHED_LENGTH_CAPPED
     try:
-        delay, params = scheduler.request_finished(request, ([0, 1],))
+        delay, params = HandoffCore(scheduler).request_finished(request, ([0, 1],))
         assert params is not None
         assert delay
         assert params["transfer_mode"] == mode

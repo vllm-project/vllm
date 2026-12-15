@@ -90,6 +90,7 @@ class MockConnector(KVConnectorBase_V1):
             cls._supports_divergent_local_hybrid_hits
         )
         mock.supports_transfer_polling = False
+        mock.handoff_connector = None
         # Override just build_kv_connector_stats
         mock.build_kv_connector_stats = cls.build_kv_connector_stats
         mock.get_kv_connector_stats.return_value = None

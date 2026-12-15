@@ -228,8 +228,8 @@ def test_async_kv_load_limits_do_not_block_local_requests(max_inflight, max_per_
     assert scheduler.running == [local]
 
 
-def test_inflight_kv_loads_follow_connector_may_load_async(monkeypatch):
-    """Only requests the connector's may_load_async flags start early loads."""
+def test_inflight_kv_loads_follow_may_load_async(monkeypatch):
+    """Only requests that may load async start early loads."""
     scheduler, block_size = _remote_scheduler(
         max_num_seqs=1, max_num_inflight_kv_loads=2
     )
@@ -239,9 +239,7 @@ def test_inflight_kv_loads_follow_connector_may_load_async(monkeypatch):
         )
         for _ in range(2)
     )
-    monkeypatch.setattr(
-        scheduler.connector, "may_load_async", lambda request: request is early
-    )
+    monkeypatch.setattr(scheduler, "_may_load_async", lambda request: request is early)
     local = create_request(block_size=block_size, num_tokens=block_size)
     scheduler.add_request(local)
     scheduler_output = scheduler.schedule()

@@ -63,6 +63,7 @@ from vllm.v1.kv_cache_interface import AttentionSpec
 from vllm.v1.outputs import KVConnectorOutput
 
 from .utils import (
+    HandoffCore,
     create_model_runner_output,
     create_request,
     expand_strided_descs,
@@ -105,6 +106,8 @@ def _make_request(
     req = MagicMock()
     req.request_id = request_id
     req.num_computed_tokens = 64
+    req.prompt_token_ids = list(range(64))
+    req.skip_reading_external_kv = False
 
     if is_d_side:
         # D-side request: do_remote_prefill=True -> prefill on a remote P.
@@ -145,32 +148,34 @@ def _unhashed_blocks(block_ids: tuple[list[int], ...]) -> KVCacheBlocks:
 class TestPushScheduler:
     def test_p_side_mamba_truncates_before_cache_lookup(self):
         """Push mode normalizes P-side Mamba requests before cache lookup."""
-        sched = make_nixl_push_scheduler(has_mamba=True)
+        core = HandoffCore(make_nixl_push_scheduler(has_mamba=True))
         request = create_request(num_tokens=10, do_remote_decode=True)
         original_len = len(request.prompt_token_ids)
 
-        sched.on_new_request(request)
+        core.on_new_request(request)
 
         assert len(request.prompt_token_ids) == original_len - 1
         assert request.kv_transfer_params is not None
         assert request.kv_transfer_params["_p_side_truncated"] is True
 
         with patch.object(
-            sched._handoff,
+            core.planner,
             "_truncate",
             side_effect=AssertionError("must not truncate after cache lookup"),
         ):
-            assert sched.get_num_new_matched_tokens(request, 0) == (0, False)
+            assert core.get_num_new_matched_tokens(request, 0) == (0, False)
 
     def test_d_side_update_state_after_alloc_stages_registration(self):
         """D scheduler stashes registration data + arms watchdog deadline."""
         sched = make_nixl_push_scheduler()
+        core = HandoffCore(sched)
 
         request = _make_request(request_id="req-d-1")
-        sched.on_new_request(request)
+        core.on_new_request(request)
+        core.get_num_new_matched_tokens(request, 0)
         blocks = _unhashed_blocks(([10, 11, 12],))
 
-        sched.update_state_after_alloc(request, blocks, num_external_tokens=48)
+        core.update_state_after_alloc(request, blocks, num_external_tokens=48)
 
         assert request.request_id in sched._push_pending_registrations
         reg = sched._push_pending_registrations[request.request_id]
@@ -185,23 +190,23 @@ class TestPushScheduler:
         # Watchdog deadline set in the future.
         deadline = sched._push_registration_deadlines[request.request_id]
         assert deadline > time.perf_counter()
-        # do_remote_prefill flipped off so the request isn't reprocessed.
-        assert request.kv_transfer_params["do_remote_prefill"] is False
+        # Loaded once: a rescheduled request does not register again.
+        assert core.get_num_new_matched_tokens(request, 0) == (0, False)
         # Tracked as awaiting a recv.
         assert request.request_id in sched._reqs_need_recv
 
     def test_d_side_without_transfer_id_prefills_locally(self):
         # Given
         sched = make_nixl_push_scheduler()
+        core = HandoffCore(sched)
         request = _make_request(request_id="req-d-1", transfer_id=None)
-        request.prompt_token_ids = list(range(64))
-        sched.on_new_request(request)
+        core.on_new_request(request)
 
         # When
-        matched = sched.get_num_new_matched_tokens(request, 0)
+        matched = core.get_num_new_matched_tokens(request, 0)
         heartbeats = dict(sched._heartbeat_req_engine)
-        sched.update_state_after_alloc(request, _unhashed_blocks(([1],)), 0)
-        sched.request_finished(request, ([1],))
+        core.update_state_after_alloc(request, _unhashed_blocks(([1],)), 0)
+        core.request_finished(request, ([1],))
 
         # Then
         assert matched == (0, False)
@@ -215,7 +220,7 @@ class TestPushScheduler:
         request = _make_request(request_id="req-p-1", is_d_side=False, transfer_id=None)
 
         # When
-        result = sched.request_finished(request, ([4, 5],))
+        result = HandoffCore(sched).request_finished(request, ([4, 5],))
 
         # Then
         assert result == (False, None)
@@ -230,7 +235,7 @@ class TestPushScheduler:
         request = _make_request(request_id="req-p-1", is_d_side=False)
         block_ids = ([20, 21, 22, 23],)
 
-        delay, ret_params = sched.request_finished(request, block_ids)
+        delay, ret_params = HandoffCore(sched).request_finished(request, block_ids)
 
         assert delay is True
         assert ret_params is not None
@@ -246,15 +251,17 @@ class TestPushScheduler:
         sched = make_nixl_push_scheduler()
 
         # Stage one D registration and one P finished entry.
+        core = HandoffCore(sched)
         d_req = _make_request(request_id="req-d-9", transfer_id="xfer-9")
-        sched.on_new_request(d_req)
-        sched.update_state_after_alloc(
+        core.on_new_request(d_req)
+        core.get_num_new_matched_tokens(d_req, 0)
+        core.update_state_after_alloc(
             d_req, _unhashed_blocks(([1, 2, 3],)), num_external_tokens=48
         )
         p_req = _make_request(
             request_id="req-p-9", is_d_side=False, transfer_id="xfer-9"
         )
-        sched.request_finished(p_req, ([4, 5, 6],))
+        core.request_finished(p_req, ([4, 5, 6],))
 
         scheduler_output = MagicMock()
         scheduler_output.scheduled_new_reqs = []
@@ -289,7 +296,7 @@ class TestPushScheduler:
 
         # P finished blocks waiting for WRITE completion.
         p_req = _make_request(request_id="req-p-7", is_d_side=False)
-        sched.request_finished(p_req, ([0, 1],))
+        HandoffCore(sched).request_finished(p_req, ([0, 1],))
         assert sched.has_pending_push_work() is True
 
         # Drain via build_connector_meta - lease still pending until WRITE.
@@ -320,13 +327,15 @@ class TestPushScheduler:
     def test_update_connector_output_clears_lease_and_watchdog(self):
         sched = make_nixl_push_scheduler()
 
+        core = HandoffCore(sched)
         d_req = _make_request(request_id="req-d-x")
-        sched.on_new_request(d_req)
-        sched.update_state_after_alloc(
+        core.on_new_request(d_req)
+        core.get_num_new_matched_tokens(d_req, 0)
+        core.update_state_after_alloc(
             d_req, _unhashed_blocks(([1, 2],)), num_external_tokens=32
         )
         p_req = _make_request(request_id="req-p-x", is_d_side=False)
-        sched.request_finished(p_req, ([3, 4],))
+        core.request_finished(p_req, ([3, 4],))
 
         sched.update_connector_output(
             KVConnectorOutput(
@@ -343,7 +352,7 @@ class TestPushScheduler:
         same metadata as their finished blocks."""
         sched = make_nixl_push_scheduler()
         request = _make_request(request_id="req-p-1", is_d_side=False)
-        sched.request_finished(request, ([4, 5, 6],))
+        HandoffCore(sched).request_finished(request, ([4, 5, 6],))
 
         with patch.object(
             sched.__class__.__mro__[1],
@@ -368,9 +377,11 @@ class TestPushScheduler:
         )
         sched = make_nixl_push_scheduler()
 
+        core = HandoffCore(sched)
         d_req = _make_request(request_id="req-d-stale")
-        sched.on_new_request(d_req)
-        sched.update_state_after_alloc(
+        core.on_new_request(d_req)
+        core.get_num_new_matched_tokens(d_req, 0)
+        core.update_state_after_alloc(
             d_req, _unhashed_blocks(([7, 8],)), num_external_tokens=32
         )
         # Force the deadline into the past.
@@ -1458,9 +1469,11 @@ class TestPushSchedulerNegative:
         """num_external_tokens=0 should not stage a D registration."""
         sched = make_nixl_push_scheduler()
 
+        core = HandoffCore(sched)
         request = _make_request(request_id="req-zero-ext")
-        sched.on_new_request(request)
-        sched.update_state_after_alloc(
+        core.on_new_request(request)
+        core.get_num_new_matched_tokens(request, 0)
+        core.update_state_after_alloc(
             request, _unhashed_blocks(([1, 2, 3],)), num_external_tokens=0
         )
 
@@ -1476,7 +1489,7 @@ class TestPushSchedulerNegative:
             request_id="req-running", is_d_side=False, finished=False
         )
 
-        delay, ret = sched.request_finished(request, ([1, 2, 3],))
+        delay, ret = HandoffCore(sched).request_finished(request, ([1, 2, 3],))
 
         assert delay is False
         assert ret is None
@@ -1489,7 +1502,7 @@ class TestPushSchedulerNegative:
         sched = make_nixl_push_scheduler()
 
         request = _make_request(request_id="req-empty", is_d_side=False)
-        delay, ret = sched.request_finished(request, ((),))
+        delay, ret = HandoffCore(sched).request_finished(request, ((),))
 
         assert delay is False
         assert ret is not None
@@ -1504,7 +1517,7 @@ class TestPushSchedulerNegative:
 
         # Stage one real request to ensure it's NOT touched.
         live = _make_request(request_id="req-live", is_d_side=False)
-        sched.request_finished(live, ([1],))
+        HandoffCore(sched).request_finished(live, ([1],))
 
         sched.update_connector_output(
             KVConnectorOutput(

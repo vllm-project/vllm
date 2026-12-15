@@ -824,9 +824,6 @@ def make_nixl_scheduler(
     """
     from types import SimpleNamespace
 
-    from vllm.distributed.kv_transfer.kv_connector.handoff.planner import (
-        HandoffPlanner,
-    )
     from vllm.distributed.kv_transfer.kv_connector.v1.nixl.scheduler import (
         NixlConnectorScheduler,
     )
@@ -854,7 +851,6 @@ def make_nixl_scheduler(
             kv_connector="NixlConnector", kv_role="kv_both"
         ),
     )
-    sched._handoff = HandoffPlanner(sched.vllm_config, sched.kv_cache_config, sched)
 
     sched._heartbeat_by_engine = {}
     sched._heartbeat_req_engine = {}
@@ -894,9 +890,6 @@ def make_nixl_push_scheduler(
     """
     from unittest.mock import MagicMock
 
-    from vllm.distributed.kv_transfer.kv_connector.handoff.planner import (
-        HandoffPlanner,
-    )
     from vllm.distributed.kv_transfer.kv_connector.v1.nixl.push_scheduler import (
         NixlPushConnectorScheduler,
     )
@@ -937,7 +930,6 @@ def make_nixl_push_scheduler(
         kv_connector="NixlConnector", kv_role="kv_both"
     )
     sched.vllm_config = vllm_config
-    sched._handoff = HandoffPlanner(vllm_config, sched.kv_cache_config, sched)
 
     # Push-specific state.
     sched._push_pending_registrations = {}
@@ -958,6 +950,43 @@ def make_nixl_push_scheduler(
     sched._new_heartbeat_reqs = set()
 
     return sched
+
+
+class HandoffCore:
+    """Core's handoff calls around a NIXL scheduler from the factories above,
+    in `Scheduler`'s order: its handoff planner, then the connector."""
+
+    def __init__(self, sched, kv_cache_manager=None):
+        from vllm.distributed.kv_transfer.kv_connector.handoff.planner import (
+            HandoffPlanner,
+        )
+
+        self.connector = sched
+        self.planner = HandoffPlanner(
+            sched.vllm_config, sched.kv_cache_config, sched, kv_cache_manager
+        )
+
+    def on_new_request(self, request: Request) -> None:
+        self.planner.on_new_request(request)
+
+    def get_num_new_matched_tokens(
+        self, request: Request, num_computed_tokens: int
+    ) -> tuple[int, bool]:
+        return self.planner.get_num_new_matched_tokens(request, num_computed_tokens)
+
+    def update_state_after_alloc(
+        self, request: Request, blocks: KVCacheBlocks, num_external_tokens: int
+    ) -> None:
+        if self.planner.update_state_after_alloc(request, blocks, num_external_tokens):
+            num_external_tokens = 0
+        self.connector.update_state_after_alloc(request, blocks, num_external_tokens)
+
+    def request_finished(
+        self, request: Request, block_ids: tuple[list[int], ...]
+    ) -> tuple[bool, dict | None]:
+        held, params = self.planner.request_finished(request, block_ids)
+        sending, _ = self.connector.request_finished(request, block_ids)
+        return held or sending, params
 
 
 def make_nixl_pcp_producer(

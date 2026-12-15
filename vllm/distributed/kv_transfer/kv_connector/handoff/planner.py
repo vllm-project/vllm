@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Core's side of a P/D handoff, called from a V1 connector's scheduler hooks."""
+"""Core's side of a P/D handoff. The scheduler holds a `HandoffPlanner` over
+its connector's handoff side and calls it next to the connector."""
 
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
@@ -19,6 +20,7 @@ from vllm.distributed.kv_transfer.kv_connector.utils import (
 )
 from vllm.logger import init_logger
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
+from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from vllm.v1.request import RequestStatus
 
 if TYPE_CHECKING:
@@ -30,36 +32,14 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 
-class HandoffPlanner:
-    """Decides which prompt tokens a request hands off and which blocks carry
-    them, for a handoff connector that keeps only its transfer protocol.
+class HandoffBlocks:
+    """The blocks of each transfer group that a handoff carries. A
+    sliding-window group keeps the blocks its window reaches (the KV cache
+    manager frees the others only when the request finishes), a Mamba group
+    its running-state slot, any other group every block."""
 
-    A prefill handed off to a peer (`do_remote_decode`) stops short of its
-    prompt's end by the tokens its decoder recomputes. A request a peer
-    prefilled (`do_remote_prefill`) loads the peer's tokens past its local
-    prefix hit, once.
-    """
-
-    def __init__(
-        self,
-        vllm_config: "VllmConfig",
-        kv_cache_config: "KVCacheConfig",
-        connector: KVHandoffConnector,
-    ):
-        assert vllm_config.kv_transfer_config is not None
-        self._vllm_config = vllm_config
+    def __init__(self, vllm_config: "VllmConfig", kv_cache_config: "KVCacheConfig"):
         self._kv_cache_config = kv_cache_config
-        self._connector = connector
-        self._has_mamba = kv_cache_config.has_mamba_layers
-        self._bounded_replay = any(
-            g.prefix_replay_tokens > 0 for g in kv_cache_config.kv_cache_groups
-        )
-        # Opt-in, see `_num_backoff_tokens`. P and D must agree on it.
-        self._checkpoint_backoff = bool(
-            vllm_config.kv_transfer_config.get_from_extra_config(
-                "mamba_checkpoint_backoff", False
-            )
-        )
         # Without the hybrid manager every group is laid out as full attention.
         groups = kv_cache_config.transfer_groups
         hybrid = not vllm_config.scheduler_config.disable_hybrid_kv_cache_manager
@@ -72,27 +52,16 @@ class HandoffPlanner:
             else None
             for g in groups
         ]
-        self._kv_cache_manager: KVCacheManager | None = None
-        # Offers of requests whose load is not planned yet.
-        self._incoming: dict[str, IncomingTransfer] = {}
 
-    def bind_kv_cache_manager(self, kv_cache_manager: "KVCacheManager") -> None:
-        self._kv_cache_manager = kv_cache_manager
-
-    def transfer_blocks(
+    def __call__(
         self,
         block_ids: BlockIds,
         first_blocks: Sequence[int] | None = None,
         clip_state: bool = True,
     ) -> GPUBlocks:
-        """The blocks of each transfer group that a handoff carries.
-
-        `block_ids[g]` are a request's blocks in KV cache group `g` from
-        position `first_blocks[g]` (default 0). A sliding-window group keeps
-        the blocks its window reaches (the KV cache manager frees the others
-        only when the request finishes), a Mamba group its running-state slot
-        (with `clip_state`), any other group every block.
-        """
+        """`block_ids[g]` are a request's blocks in KV cache group `g` from
+        position `first_blocks[g]` (default 0). Without `clip_state` a Mamba
+        group keeps every block, for per-step lists of new blocks."""
         if len(block_ids) == 0:
             return ()
         config = self._kv_cache_config
@@ -111,6 +80,56 @@ class HandoffPlanner:
             groups.append(GroupBlocks(group_id, first, ids))
         return tuple(groups)
 
+
+class HandoffPlanner:
+    """Plans a handoff connector's transfers: which prompt tokens a request
+    hands off and which blocks carry them.
+
+    A prefill handed off to a peer (`do_remote_decode`) stops short of its
+    prompt's end by the tokens its decoder recomputes. A request a peer offers
+    KV for loads the peer's tokens past its local prefix hit, once; while the
+    offer is pending, the handoff loads the request if it can, and the V1
+    connector only otherwise. A request that finishes with its KV complete is
+    offered to a peer.
+    """
+
+    def __init__(
+        self,
+        vllm_config: "VllmConfig",
+        kv_cache_config: "KVCacheConfig",
+        connector: KVHandoffConnector,
+        kv_cache_manager: "KVCacheManager | None" = None,
+    ):
+        assert vllm_config.kv_transfer_config is not None
+        self._vllm_config = vllm_config
+        self._kv_cache_config = kv_cache_config
+        self._connector = connector
+        self._kv_cache_manager = kv_cache_manager
+        self._has_mamba = kv_cache_config.has_mamba_layers
+        self._bounded_replay = any(
+            g.prefix_replay_tokens > 0 for g in kv_cache_config.kv_cache_groups
+        )
+        # Opt-in, see `_num_backoff_tokens`. P and D must agree on it.
+        self._checkpoint_backoff = bool(
+            vllm_config.kv_transfer_config.get_from_extra_config(
+                "mamba_checkpoint_backoff", False
+            )
+        )
+        self.transfer_blocks = HandoffBlocks(vllm_config, kv_cache_config)
+        # Offers of requests whose load is not planned yet.
+        self._incoming: dict[str, IncomingTransfer] = {}
+        # Requests whose last match loads from the peer.
+        self._loading: set[str] = set()
+
+    def has_offer(self, request: "Request") -> bool:
+        """Whether a peer offers KV that the request has not loaded yet."""
+        return request.request_id in self._incoming
+
+    def loads(self, request: "Request") -> bool:
+        """Whether the request's external tokens, as last matched, come from
+        the peer."""
+        return request.request_id in self._loading
+
     def on_new_request(self, request: "Request") -> None:
         params = request.kv_transfer_params
         if not params:
@@ -118,41 +137,44 @@ class HandoffPlanner:
         if params.get("do_remote_decode"):
             self._truncate(request, params)
         transfer = self._connector.incoming(RequestInfo(request.request_id, params))
-        if transfer is None:
-            # Nothing to load: the request prefills locally.
-            params["do_remote_prefill"] = False
-            return
-        self._incoming[request.request_id] = transfer
+        if transfer is not None:
+            self._incoming[request.request_id] = transfer
 
     def get_num_new_matched_tokens(
         self, request: "Request", num_computed_tokens: int
     ) -> tuple[int, bool]:
+        self._loading.discard(request.request_id)
         transfer = self._incoming.get(request.request_id)
         if transfer is None:
             return 0, False
         count = self._num_incoming_tokens(request, transfer) - num_computed_tokens
         if count < max(transfer.min_tokens, 1):
             return 0, False
+        self._loading.add(request.request_id)
         return count, True
 
     def update_state_after_alloc(
         self, request: "Request", blocks: "KVCacheBlocks", num_external_tokens: int
-    ) -> None:
+    ) -> bool:
+        """Plan the load of a request with a pending offer, once: its
+        `num_external_tokens` if they come from the peer, else nothing, which
+        lets the peer release its KV. Returns whether they come from the
+        peer."""
         if self._incoming.pop(request.request_id, None) is None:
-            return
+            return False
         params = request.kv_transfer_params
         assert params is not None
-        params["do_remote_prefill"] = False
+        loads = self.loads(request)
+        num_tokens = num_external_tokens if loads else 0
         dst: GPUBlocks = ()
-        if num_external_tokens > 0:
+        if num_tokens > 0:
             unhashed = blocks.get_unhashed_block_ids_all_groups()
             dst = self.transfer_blocks(
                 unhashed,
                 [len(group) - len(ids) for group, ids in zip(blocks.blocks, unhashed)],
             )
-        self._connector.load(
-            RequestInfo(request.request_id, params), num_external_tokens, dst
-        )
+        self._connector.load(RequestInfo(request.request_id, params), num_tokens, dst)
+        return loads
 
     def request_finished(
         self, request: "Request", block_ids: BlockIds
@@ -162,10 +184,10 @@ class HandoffPlanner:
         params = request.kv_transfer_params
         if not params:
             return False, None
+        self._loading.discard(request.request_id)
         info = RequestInfo(request.request_id, params)
         if self._incoming.pop(request.request_id, None) is not None:
             # Finished before its load was planned, e.g. aborted while waiting.
-            params["do_remote_prefill"] = False
             self._connector.load(info, 0, ())
             return False, None
         if request.status not in (
@@ -181,6 +203,17 @@ class HandoffPlanner:
         if transfer is None:
             return False, None
         return held, transfer.kv_transfer_params
+
+    def get_loaded_kv_cache_group_ids_for_prefix(
+        self, request: "Request", end_token: int
+    ) -> tuple[int, ...]:
+        """The groups a load from the peer restores: every transfer group."""
+        return self._kv_cache_config.transfer_group_ids
+
+    def get_external_cache_hit_sources(
+        self, request: "Request", num_external_tokens: int
+    ) -> dict[CacheHitSource, int]:
+        return {CacheHitSource.P2P: num_external_tokens} if num_external_tokens else {}
 
     def _min_backoff(self) -> int:
         """Trailing prompt tokens a handed-off prefill never computes.
