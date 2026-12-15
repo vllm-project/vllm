@@ -56,14 +56,9 @@ requires_flydsl = pytest.mark.skipif(
 @pytest.mark.parametrize("a", list(A_DTYPES))
 def test_scheme_parsing(w, a):
     scheme = OCP_MX_Scheme.from_quant_dtype(a, w)
-    has_fp6 = w != "mxfp4" or a != "mxfp8_e4m3"
-    if w == "mxfp4" and a == "mxfp8_e4m3":
-        assert scheme is None  # W4A8 with MXFP8 activations: no scheme, no fp6
-    else:
-        assert scheme is not None
-        assert has_fp6
-        assert scheme in OCP_MX_FP6_MOE_SCHEMES
-        assert scheme == f"{'w_' + w}_a_{a.replace('mxfp8_e4m3', 'mxfp8')}"
+    assert scheme is not None
+    assert scheme in OCP_MX_FP6_MOE_SCHEMES
+    assert scheme == f"{'w_' + w}_a_{a.replace('mxfp8_e4m3', 'mxfp8')}"
 
 
 @pytest.mark.cpu_test
@@ -91,9 +86,7 @@ def test_quant_scheme_truth_table():
     supported = RocmMxfp6Experts._supports_quant_scheme
     for w in weights:
         for a in acts:
-            expect = a in (kMxfp6E2M3Dynamic, kMxfp6E3M2Dynamic, kMxfp8Dynamic) and (
-                w != kMxfp4Static or a != kMxfp8Dynamic
-            )
+            expect = a in (kMxfp6E2M3Dynamic, kMxfp6E3M2Dynamic, kMxfp8Dynamic)
             assert supported(w, a) == expect, (w, a)
 
 
@@ -164,8 +157,6 @@ def _reference_moe(x, w13, w13s, w2, w2s, topk_w, topk_ids, w_fmt, a_fmt, alpha,
 @pytest.mark.parametrize("a_dtype", list(A_DTYPES))
 @pytest.mark.parametrize("num_tokens", [1, 7, 64])
 def test_flydsl_mxfp6_moe_matches_reference(w_dtype, a_dtype, num_tokens):
-    if w_dtype == "mxfp4" and a_dtype == "mxfp8_e4m3":
-        pytest.skip("no MXFP6 operand: not a FlyDSL MXFP6 scheme")
     torch.manual_seed(0)
     dev = "cuda"
     E, topk, H, inter = 16, 4, 512, 256

@@ -47,7 +47,6 @@ _WEIGHT_FMT = {"mxfp4": "e2m1", "mxfp6_e2m3": "e2m3", "mxfp6_e3m2": "e3m2"}
 _ACTIVATION_FMT = {"mxfp6_e2m3": "e2m3", "mxfp6_e3m2": "e3m2", "mxfp8_e4m3": "e4m3"}
 
 _WEIGHT_KEYS = (kMxfp4Static, kMxfp6E2M3Static, kMxfp6E3M2Static)
-_FP6_KEYS = (kMxfp6E2M3Static, kMxfp6E3M2Static, kMxfp6E2M3Dynamic, kMxfp6E3M2Dynamic)
 _ACTIVATION_KEYS = (kMxfp6E2M3Dynamic, kMxfp6E3M2Dynamic, kMxfp8Dynamic)
 
 
@@ -97,11 +96,7 @@ class RocmMxfp6Experts(TritonExperts):
         weight_key: QuantKey | None,
         activation_key: QuantKey | None,
     ) -> bool:
-        return (
-            weight_key in _WEIGHT_KEYS
-            and activation_key in _ACTIVATION_KEYS
-            and (weight_key in _FP6_KEYS or activation_key in _FP6_KEYS)
-        )
+        return weight_key in _WEIGHT_KEYS and activation_key in _ACTIVATION_KEYS
 
     @staticmethod
     def _supports_activation(activation: MoEActivation) -> bool:
