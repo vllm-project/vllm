@@ -770,8 +770,9 @@ class BlockPool:
         self.free_block_queue.append_n(released)
 
     def deprioritize_blocks(self, blocks: Iterable[KVCacheBlock]) -> None:
-        """Deprioritize free blocks so they are evicted after uncached blocks
-        but before normal LRU-cached blocks, in FIFO order.
+        """Deprioritize free blocks belonging to this pool so they are evicted
+        after uncached blocks but before normal LRU-cached blocks, in FIFO
+        order.
 
         Blocks still referenced (`ref_cnt > 0`) or not in the free queue are
         left unchanged.

@@ -1209,7 +1209,9 @@ class SimpleCPUOffloadScheduler:
         gpu_blocks = [self._gpu_block_pool.blocks[bid] for bid in gpu_block_ids]
         self._gpu_block_pool.free_blocks(gpu_blocks)
         if self._lazy_mode:
-            self._gpu_block_pool.deprioritize_blocks(gpu_blocks)
+            self._gpu_block_pool.deprioritize_blocks(
+                b for b in gpu_blocks if b.block_hash is not None
+            )
 
     def _release_transfer_refs(self, transfer: TransferMeta) -> None:
         """Release transfer refs without making copied data cacheable."""
