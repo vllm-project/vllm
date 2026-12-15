@@ -678,7 +678,7 @@ fn render_developer_message(
     dialect: DsDialect,
     media_order: &mut Vec<MediaPartSource>,
 ) -> Result<()> {
-    if content.is_empty() {
+    if content.is_empty() && tools.is_empty() {
         bail_invalid_messages!("invalid DeepSeek developer message: empty content");
     }
 
