@@ -4382,7 +4382,7 @@ class Scheduler(SchedulerInterface):
                 if kv_transfer_config is not None
                 else None
             )
-            self._reject_uninterpretable_reports(
+            consumers = self._reject_uninterpretable_reports(
                 request,
                 reports_by_req[req_id],
                 "structured transfer evidence under "
@@ -4391,6 +4391,11 @@ class Scheduler(SchedulerInterface):
                 "closed to the policy's conservative fallback)",
                 mark_external_untrusted=True,
             )
+            # The consumers were rewound below the failed blocks; their
+            # in-flight outputs of this step must be suppressed too, or
+            # a same-step token computed from the unconfirmed KV would
+            # still be emitted.
+            failed.update(consumers)
             # An async attempt whose evidence failed closed must leave
             # WAITING_FOR_REMOTE_KS through the promotion's FAILURE arm
             # (the flat channels' treatment): that arm frees the claim's
@@ -4403,7 +4408,7 @@ class Scheduler(SchedulerInterface):
 
     def _invalidate_failed_blocks_for_consumers(
         self, failed_block_ids: set[int]
-    ) -> None:
+    ) -> set[str]:
         """A-4: rewind every OTHER request that attached a failed external
         block. When a claim was already published (or its blocks shared)
         before the attempt's failure report was judged, the refusal's
@@ -4414,40 +4419,53 @@ class Scheduler(SchedulerInterface):
         scans (async waiting + running requests), rewinding each affected
         consumer below the first failed block and evicting the failed
         and downstream blocks so no future request matches them.
-        Unpublished-unshared shapes find no consumers -- a no-op."""
+        Unpublished-unshared shapes find no consumers -- a no-op.
+
+        Returns the affected consumer request IDs so the caller can
+        suppress their same-step outputs."""
         if not failed_block_ids:
-            return
-        async_load_reqs = [
+            return set()
+        # Unlike the sync invalid-block walk, a late external failure has
+        # no first consumer that recompute would repair for the rest: every
+        # request that attached a failed block must be rewound below it,
+        # shared or not. The sync helper's marked-invalid skip would leave
+        # later sharers computed over the failed region.
+        affected: list[str] = []
+        blocks_to_evict: set[int] = set()
+        candidates = [
             req
             for req in self.kv_holding_waiting
             if req.status == RequestStatus.WAITING_FOR_REMOTE_KVS
-        ]
-        self._update_requests_with_invalid_blocks(
-            async_load_reqs,
-            failed_block_ids,
-            {},
-            evict_blocks=False,
-        )
-        # All running requests are scanned (the walk is idempotent for
-        # the reporting request: its computed tokens were already
-        # rewound to the rollback boundary above, and re-walking the
-        # same failed block lands on the same boundary).
-        sync_reqs = list(self.running)
-        sync_failed, _, sync_evict = self._update_requests_with_invalid_blocks(
-            sync_reqs,
-            failed_block_ids,
-            {},
-            evict_blocks=True,
-        )
-        if sync_evict:
-            self.kv_cache_manager.evict_blocks(sync_evict)
-        if sync_failed:
+        ] + list(self.running)
+        for req in candidates:
+            req_block_ids_groups = self.kv_cache_manager.get_block_ids(
+                req.request_id
+            )
+            # Hybrid layouts cannot be walked per-group here; their hash
+            # entries were already cleared by the caller's eviction.
+            if len(req_block_ids_groups) != 1:
+                continue
+            (req_block_ids,) = req_block_ids_groups
+            num_computed_blocks = (
+                req.num_computed_tokens + self.block_size - 1
+            ) // self.block_size
+            for idx in range(num_computed_blocks):
+                if req_block_ids[idx] in failed_block_ids:
+                    req.num_computed_tokens = idx * self.block_size
+                    blocks_to_evict.update(req_block_ids[idx:])
+                    affected.append(req.request_id)
+                    self._refresh_queued_workload(req)
+                    break
+        if blocks_to_evict:
+            self.kv_cache_manager.evict_blocks(blocks_to_evict)
+        if affected:
             logger.warning(
                 "Rewound %d consumer request(s) over failed external "
                 "blocks %s (late failure evidence after publication)",
-                len(sync_failed),
+                len(affected),
                 sorted(failed_block_ids),
             )
+        return set(affected)
 
     def _reject_uninterpretable_reports(
         self,
@@ -4455,7 +4473,7 @@ class Scheduler(SchedulerInterface):
         reports: list[KVLoadFailureReport],
         reason: str,
         mark_external_untrusted: bool = False,
-    ) -> None:
+    ) -> set[str]:
         """Request-scoped fail-closed fallback for uninterpretable report
         evidence (malformed, divergent across ranks, or arriving under a
         policy that cannot consume it).
@@ -4470,10 +4488,14 @@ class Scheduler(SchedulerInterface):
         the request from here. The engine stays alive: broken evidence
         invalidates the request's external claim, never the request
         itself and never the engine.
+
+        Returns the OTHER requests rewound as consumers of the failed
+        blocks (empty when the single-group walk does not apply).
         """
         # Flatten across KV cache groups: hybrid layouts reach this path
         # too (the battery refuses them per request, but the refusal
         # itself must not crash on the single-group unpack).
+        consumers: set[str] = set()
         req_block_ids_groups = self.kv_cache_manager.get_block_ids(request.request_id)
         req_block_ids = [
             block_id for group in req_block_ids_groups for block_id in group
@@ -4488,9 +4510,8 @@ class Scheduler(SchedulerInterface):
         # attended-over. Rewind every consumer below the failed blocks
         # and evict them -- including the blocks a MALFORMED report
         # names (bounded to the reporting request's own table, so a
-        # fabricated id cannot rewind an unrelated request). The walk
-        # rides the single-group upstream helper, so hybrid layouts skip
-        # it (the flat channel refuses them outright); their hash entries
+        # fabricated id cannot rewind an unrelated request). The walk is
+        # single-group, so hybrid layouts skip it; their hash entries
         # were already cleared by the direct eviction above.
         if len(req_block_ids_groups) != 1:
             logger.warning(
@@ -4509,7 +4530,9 @@ class Scheduler(SchedulerInterface):
                 for block_id in report.failed_block_ids
                 if block_id in table
             }
-            self._invalidate_failed_blocks_for_consumers(failed_block_ids)
+            consumers = self._invalidate_failed_blocks_for_consumers(
+                failed_block_ids
+            )
         # The async schedule-ahead may have left placeholder accounting
         # for in-flight steps whose outputs are now suppressed.
         request.num_output_placeholders = 0
@@ -4539,6 +4562,7 @@ class Scheduler(SchedulerInterface):
                 for r in reports
             ],
         )
+        return consumers
 
     def _handle_failed_recving(self, failed_req_ids: set[str]) -> set[str]:
         """Fail closed for layouts whose block IDs are not globally unique."""

@@ -96,8 +96,8 @@ def deliver(scheduler, out, reqs, reports=(), finished_recving=None):
         finished_recving=finished_recving,
         load_failure_reports=list(reports) or None,
     )
-    scheduler.update_from_output(out, output)
-    return output
+    results = scheduler.update_from_output(out, output)
+    return output, results
 
 
 def test_reports_under_recompute_policy_fail_request_closed():
@@ -191,6 +191,57 @@ def test_consumer_of_reported_claim_rewound():
     # Pre-fix shape: r2 kept computed=3328 over the corrupt region.
     assert r2.num_computed_tokens <= 1536
     assert scheduler.kv_cache_manager.block_pool.blocks[corrupt].block_hash is None
+
+
+def test_shared_consumers_same_step_outputs_suppressed():
+    """Two and three consumers matched a published prefix whose block
+    the reporting request now fails: none of them may emit a same-step
+    token computed from the unconfirmed KV. The consumers are rewound
+    and their in-flight outputs suppressed, under both existing
+    policies."""
+    for policy in ("fail", "recompute"):
+        scheduler = make_scheduler(
+            kv_load_failure_policy=policy, enable_prefix_caching=True
+        )
+        r1 = create_request(request_id=1, num_tokens=3328)
+        scheduler.add_request(r1)
+        admit_sync_external_hit(scheduler, r1, 3072)
+        scheduler.schedule()
+        (bids1,) = scheduler.kv_cache_manager.get_block_ids(r1.request_id)
+        corrupt = bids1[96]
+        # Three consumers match the published prefix (incl. the block).
+        scheduler.connector.get_num_new_matched_tokens.side_effect = lambda req, _: (
+            (0, False) if req is not r1 else (3072, False)
+        )
+        consumers = []
+        for i in (2, 3, 4):
+            c = create_request(request_id=1, num_tokens=3328)
+            c.request_id = f"id-{i}"
+            scheduler.add_request(c)
+            consumers.append(c)
+        out = scheduler.schedule()
+        for c in consumers:
+            assert c.num_computed_tokens == 3328
+        # The late failure report arrives with the consumers' step.
+        report = _structured_report(scheduler, r1)
+        _, results = deliver(scheduler, out, consumers, reports=[report])
+        # No consumer keeps computed tokens over the corrupt region...
+        for c in consumers:
+            assert c.num_computed_tokens <= 1536, (
+                f"consumer {c.request_id} kept computed={c.num_computed_tokens} "
+                f"under {policy}"
+            )
+        # ...and none emits a token computed from it: their outputs of
+        # this step are suppressed (the failed-KV set covers every
+        # affected request, not only the reporting one).
+        for c in consumers:
+            c_outputs = [o for ec in results.values() for o in ec.outputs if o.request_id == c.request_id]
+            assert not c_outputs or all(
+                not o.new_token_ids for o in c_outputs
+            ), f"{c.request_id} emitted over failed KV"
+            assert c.num_output_tokens == 0, (
+                f"{c.request_id} appended a token over failed KV"
+            )
 
 
 def test_refused_request_external_source_not_reconsulted():
