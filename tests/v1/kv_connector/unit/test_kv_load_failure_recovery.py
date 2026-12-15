@@ -251,13 +251,29 @@ def test_sync_load_failure(
 
     scheduler.update_from_output(scheduler_output, model_runner_output)
 
-    assert len(scheduler.running) == 1
-    assert scheduler.running[0].request_id == request2.request_id
-    assert scheduler.running[0].num_computed_tokens == (
-        min(invalid_block_idxs) * scheduler.block_size
-    )
+    min_invalid_block_idx = min(invalid_block_idxs)
+    assert len(scheduler.running) == 0
+    assert request2.status == RequestStatus.PREEMPTED
+    assert request2.num_computed_tokens == 0
+    assert list(scheduler.waiting) == [request2]
+    block_pool = scheduler.kv_cache_manager.block_pool
+    for idx in range(min_invalid_block_idx):
+        assert block_pool.blocks[req2_block_ids[idx]].block_hash is not None
+    for idx in range(min_invalid_block_idx, len(req2_block_ids)):
+        assert block_pool.blocks[req2_block_ids[idx]].block_hash is None
     assert scheduler.connector.get_num_new_matched_tokens.call_count == 3
     assert scheduler.connector.request_finished.call_count == 2
+
+    req_num_new_matched_tokens.clear()
+    resumed_output = scheduler.schedule()
+    assert [req.req_id for req in resumed_output.scheduled_new_reqs] == [
+        request2.request_id
+    ]
+    assert (
+        resumed_output.scheduled_new_reqs[0].num_computed_tokens
+        == min_invalid_block_idx * scheduler.block_size
+    )
+    assert scheduler.running == [request2]
 
 
 @pytest.mark.parametrize(
@@ -328,19 +344,33 @@ def test_sync_load_failure_with_shared_blocks(
 
     scheduler.update_from_output(scheduler_output, model_runner_output)
 
-    # req_id -> num_computed_tokens
-    # all the common prefix blocks will be computed by request1
-    expected_computed_tokens = {
-        request1.request_id: min(invalid_block_idxs) * scheduler.block_size,
-        request2.request_id: common_prefix_len,
-    }
-
-    assert len(scheduler.running) == 2
-    for request in scheduler.running:
-        assert (
-            request.num_computed_tokens == expected_computed_tokens[request.request_id]
-        )
+    min_invalid_block_idx = min(invalid_block_idxs)
+    assert len(scheduler.running) == 0
+    assert list(scheduler.waiting) == [request1, request2]
+    for request in (request1, request2):
+        assert request.status == RequestStatus.PREEMPTED
+        assert request.num_computed_tokens == 0
+    block_pool = scheduler.kv_cache_manager.block_pool
+    for idx in range(min_invalid_block_idx):
+        assert block_pool.blocks[req1_block_ids[idx]].block_hash is not None
+    for idx in range(min_invalid_block_idx, len(req1_block_ids)):
+        assert block_pool.blocks[req1_block_ids[idx]].block_hash is None
     assert scheduler.connector.get_num_new_matched_tokens.call_count == 2
+
+    req_num_new_matched_tokens.clear()
+    resumed_output = scheduler.schedule()
+    # max_num_batched_tokens=64 is consumed by request1's chunked recompute,
+    # leaving request2 queued in waiting until token budget frees up.
+    assert [req.req_id for req in resumed_output.scheduled_new_reqs] == [
+        request1.request_id,
+    ]
+    assert (
+        resumed_output.scheduled_new_reqs[0].num_computed_tokens
+        == min_invalid_block_idx * scheduler.block_size
+    )
+    assert scheduler.running == [request1]
+    assert list(scheduler.waiting) == [request2]
+    assert request2.num_computed_tokens == 0
 
 
 @pytest.mark.parametrize(
@@ -430,4 +460,63 @@ def test_block_level_load_failure_fails_closed_with_multiple_groups():
     assert len(scheduler.kv_cache_config.kv_cache_groups) == 2
 
     with pytest.raises(RuntimeError, match="failed_recving"):
-        scheduler._handle_invalid_blocks({1}, {})
+        scheduler._handle_invalid_blocks({1})
+
+
+def test_sync_load_failure_drops_in_flight_steps():
+    """With async scheduling, the step after a sync load is in flight when the
+    load fails: it runs the loader's next token and a request that hits the
+    loaded blocks as its prefix. Its tokens are dropped, and both requests
+    recompute what they computed from the failed block."""
+    vllm_config = create_vllm_config(kv_load_failure_policy="recompute")
+    vllm_config.scheduler_config.async_scheduling = True
+    scheduler = create_scheduler(vllm_config)
+    loader = create_request(num_tokens=64, common_prefix_len=48, max_tokens=2)
+    reader = create_request(num_tokens=80, common_prefix_len=48, max_tokens=2)
+    scheduler.connector = create_mock_connector()
+    req_matches = {loader.request_id: 48}
+
+    def get_matches(request: Request, _: int) -> tuple[int, bool]:
+        return req_matches.pop(request.request_id, 0), False
+
+    scheduler.connector.get_num_new_matched_tokens.side_effect = get_matches
+    scheduler.connector.request_finished.return_value = (False, None)
+    scheduler.connector.take_events.return_value = ()
+
+    scheduler.add_request(loader)
+    first = scheduler.schedule()
+    loader_blocks = first.scheduled_new_reqs[0].block_ids[0]
+    invalid_block = loader_blocks[1]
+    scheduler.add_request(reader)
+    output = scheduler.schedule()
+    assert output.scheduled_new_reqs[0].num_computed_tokens == 48
+    scheduler.update_from_output(
+        first, create_model_runner_output([loader], invalid_block_ids={invalid_block})
+    )
+    assert len(scheduler.running) == 0
+    assert list(scheduler.waiting) == [loader, reader]
+    assert loader.status == RequestStatus.PREEMPTED
+    assert reader.status == RequestStatus.PREEMPTED
+    assert loader.num_computed_tokens == 0
+    assert reader.num_computed_tokens == 0
+    block_pool = scheduler.kv_cache_manager.block_pool
+    assert block_pool.blocks[loader_blocks[0]].block_hash is not None
+    assert block_pool.blocks[invalid_block].block_hash is None
+    assert block_pool.blocks[loader_blocks[2]].block_hash is None
+
+    for token_id in range(100, 110):
+        reqs = [scheduler.requests[r] for r in output.num_scheduled_tokens]
+        scheduler.update_from_output(
+            output, create_model_runner_output(reqs, token_id=token_id)
+        )
+        output = scheduler.schedule()
+        if token_id == 100:
+            # loader resumes from the valid prefix before invalid_block (16) and
+            # caches fresh blocks for [16..47] when scheduled, which reader hits (48).
+            assert [r.num_computed_tokens for r in output.scheduled_new_reqs] == [
+                16,
+                48,
+            ]
+    # The tokens of the step that read the failed block are dropped.
+    for request in (loader, reader):
+        assert request.is_finished() and 100 not in request.output_token_ids
