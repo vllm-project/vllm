@@ -97,8 +97,11 @@ def test_registered_before_emulation_on_rocm():
 
 
 @pytest.mark.cpu_test
-def test_unsupported_without_aiter_module():
-    aiter_flydsl._flydsl_mx_linear.cache_clear()
+def test_unsupported_without_aiter_module(monkeypatch):
+    # An installed aiter that has the module must not change the outcome.
+    monkeypatch.setattr(
+        aiter_flydsl, "_flydsl_mx_linear", lambda: "the aiter module is missing"
+    )
     ok, reason = AiterFlyDSLMxfp6LinearKernel.is_supported()
     assert not ok and reason
     assert flydsl_mx_linear_formats(kMxfp6E2M3Static, kMxfp6E2M3Dynamic) is None
