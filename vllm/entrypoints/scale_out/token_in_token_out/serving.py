@@ -52,7 +52,6 @@ from vllm.entrypoints.serve.utils.request_logger import RequestLogger
 from vllm.exceptions import (
     GenerationError,
     PromptUpdateMismatchError,
-    RetryableRequestError,
     VLLMClientError,
     VLLMValidationError,
 )
@@ -60,6 +59,7 @@ from vllm.inputs import EngineInput, MultiModalInput, TokensPrompt, mm_input
 from vllm.logger import init_logger
 from vllm.logprobs import FlatLogprobs, Logprob
 from vllm.multimodal.azure_transport import AzureBlobMMReader
+from vllm.multimodal.cache.shm import ShmObjectStoreSenderCache
 from vllm.multimodal.inputs import (
     MultiModalKwargsItem,
     MultiModalKwargsItems,
@@ -774,29 +774,51 @@ class ServingTokens(GenerateBaseServing):
                         reservation,
                         tensor_refs.read_executor,
                     )
-                except (
-                    MMTensorTransportError,
-                    RetryableRequestError,
-                    ValueError,
-                ) as e:
-                    raise e
+                except ValueError as exc:
+                    raise VLLMValidationError(str(exc), parameter="features") from exc
             else:
-                mm_kwargs = mm_kwargs_from_features(features)
+                try:
+                    mm_kwargs = mm_kwargs_from_features(features)
+                except ValueError as exc:
+                    raise VLLMValidationError(str(exc), parameter="features") from exc
 
-            kwargs_data = features.kwargs_data or {}
-            kwargs_refs = features.kwargs_refs or {}
+            self._validate_mm_cache_handles(mm_kwargs, features.mm_hashes)
+            renderer = self.online_renderer.renderer
+            processor = renderer.mm_processor
+            if processor is None and any(mm_kwargs.values()):
+                raise VLLMValidationError(
+                    "This server does not accept preprocessed multimodal features",
+                    parameter="features",
+                )
+            allow_shm_handles = isinstance(
+                renderer.mm_processor_cache, ShmObjectStoreSenderCache
+            )
             for modality, items in mm_kwargs.items():
-                full_tensor_items = kwargs_data.get(modality, [None] * len(items))
-                tensor_references = kwargs_refs.get(modality, [None] * len(items))
-                for item, full_tensor_data, tensor_reference in zip(
-                    items, full_tensor_items, tensor_references, strict=True
+                metadata_only_indices = metadata_only.get(modality, ())
+                for i, (item, placeholder) in enumerate(
+                    zip(items, mm_placeholders[modality], strict=True)
                 ):
-                    if full_tensor_data is None and tensor_reference is None:
+                    if item is None:
                         continue
-                    if item is not None:
+                    is_metadata_only = i in metadata_only_indices
+                    if not is_metadata_only:
                         for elem in item.values():
                             elem.skip_mm_cache = True
-            self._validate_mm_cache_handles(mm_kwargs, features.mm_hashes)
+                    if processor is not None and not (
+                        allow_shm_handles and "address" in item
+                    ):
+                        try:
+                            processor.validate_preprocessed_item(
+                                modality,
+                                item,
+                                placeholder_length=placeholder.length,
+                                metadata_only=is_metadata_only,
+                                allow_metadata_only=is_metadata_only,
+                            )
+                        except ValueError as exc:
+                            raise VLLMValidationError(
+                                str(exc), parameter="features"
+                            ) from exc
 
             token_ids = request.token_ids
             mm_hashes = {m: list(h) for m, h in features.mm_hashes.items()}
