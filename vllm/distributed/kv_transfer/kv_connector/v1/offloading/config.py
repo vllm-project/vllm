@@ -104,7 +104,8 @@ def build_hisparse_host_pool_config(
         if tier_config.get("type") != "p2p":
             raise ValueError(
                 f"Secondary tier {tier_config.get('type')!r} cannot move the "
-                "layer-split blocks of the HiSparse host pool."
+                "layer-split blocks of the HiSparse host pool; only 'p2p' "
+                "tiers can be configured with it."
             )
     if blocks_per_chunk != 1:
         raise ValueError(

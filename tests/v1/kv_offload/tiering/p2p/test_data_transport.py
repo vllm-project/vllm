@@ -1390,9 +1390,9 @@ class TestHostLayers:
             peer.block_len,
         )
         agent.add_remote_agent.assert_called_once_with(b"native")
-        remote = agent.get_xfer_descs.call_args_list[-1].args[0]
-        assert remote[6:8] == [(0x9000, self.PAGE, 0), (0xA000, self.PAGE, 0)]
-        assert remote[10:12] == [(0x9020, self.PAGE, 0), (0xA020, self.PAGE, 0)]
+        remote = agent.get_xfer_descs.call_args_list[-1].args[0].tolist()
+        assert remote[6:8] == [[0x9000, self.PAGE, 0], [0xA000, self.PAGE, 0]]
+        assert remote[10:12] == [[0x9020, self.PAGE, 0], [0xA020, self.PAGE, 0]]
 
         # Host block 1 to 2 and CPU block 1 to 0, in one transfer.
         assert local.write_blocks("peer", [5, 1], [8, 0]) is not None

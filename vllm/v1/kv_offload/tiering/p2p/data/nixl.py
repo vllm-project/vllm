@@ -139,15 +139,17 @@ _HOST_METADATA = b"vllm-host-v1\0"
 
 def _descriptors(
     base: int, count: int, size: int, layers: Sequence[HostLayer]
-) -> list[tuple[int, int, int]]:
-    blocks = [(base + i * size, size, 0) for i in range(count)]
+) -> np.ndarray:
+    """(address, nbytes, device) per CPU block, then per host page, block-major."""
+    addrs = [base + np.arange(count, dtype=np.uint64) * size]
+    sizes = [np.full(count, size, dtype=np.uint64)]
     if layers:
-        blocks.extend(
-            (layer.address + i * layer.stride, layer.page_bytes, 0)
-            for i in range(layers[0].num_blocks)
-            for layer in layers
-        )
-    return blocks
+        address, stride, page_bytes, _ = np.array(layers, dtype=np.uint64).T
+        blocks = np.arange(layers[0].num_blocks, dtype=np.uint64)[:, None]
+        addrs.append((address + blocks * stride).ravel())
+        sizes.append(np.tile(page_bytes, len(blocks)))
+    addr = np.concatenate(addrs)
+    return np.stack((addr, np.concatenate(sizes), np.zeros_like(addr)), axis=1)
 
 
 def _expand(rows: np.ndarray, host: np.ndarray, cpu: int, width: int) -> np.ndarray:
@@ -389,10 +391,10 @@ class NixlTransport(DataTransport):
         )
         self._reg = self._agent.register_memory(reg_descs, mem_type="DRAM")
 
-        block_tuples = _descriptors(
+        block_descs = _descriptors(
             self._base_addr, self._num_blocks, self._block_len, self._host_layers
         )
-        xfer_dlist = self._agent.get_xfer_descs(block_tuples, mem_type="DRAM")
+        xfer_dlist = self._agent.get_xfer_descs(block_descs, mem_type="DRAM")
         self._local_dlist = self._agent.prep_xfer_dlist("NIXL_INIT_AGENT", xfer_dlist)
         logger.info(
             "NixlTransport %s: registered %d blocks in %d regions",
