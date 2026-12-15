@@ -181,6 +181,35 @@ class TestBaseThinkingReasoningParserMethods:
             is False
         )
 
+    def test_is_reasoning_end_exaone_turn_boundaries(self):
+        """EXAONE-style [|...|] turn boundaries scope is_reasoning_end to the turn."""
+
+        class _ExaoneStubTokenizer:
+            def __init__(self):
+                self._vocab = {
+                    "<test:think>": 10,
+                    "</test:think>": 11,
+                    "[|user|]": 20,
+                    "[|assistant|]": 21,
+                    "[|endofturn|]": 22,
+                }
+
+            def get_vocab(self):
+                return self._vocab
+
+        parser = TestThinkingReasoningParser(_ExaoneStubTokenizer())
+        assert parser._turn_boundary_token_ids == frozenset({20, 21, 22})
+
+        # Current turn closes reasoning (e.g. EXAONE thinking-off template
+        # renders <think>\n\n</think>\n\n after [|assistant|]).
+        assert parser.is_reasoning_end([20, 1, 22, 21, 10, 2, 11, 2]) is True
+
+        # Earlier turn closed reasoning; current turn is open.
+        assert (
+            parser.is_reasoning_end([20, 1, 22, 21, 10, 2, 11, 3, 22, 20, 4, 22, 21])
+            is False
+        )
+
     def test_is_reasoning_end_streaming(self, test_tokenizer):
         """Test the is_reasoning_end_streaming method."""
         parser = TestThinkingReasoningParser(test_tokenizer)

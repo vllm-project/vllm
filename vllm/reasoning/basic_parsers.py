@@ -44,6 +44,15 @@ class BaseThinkingReasoningParser(ReasoningParser):
         "<|start_header_id|>",
         "<|end_header_id|>",
         "<|eot_id|>",
+        # EXAONE (EXAONE 4.0, etc.)
+        "[|system|]",
+        "[|user|]",
+        "[|assistant|]",
+        "[|tool|]",
+        "[|endofturn|]",
+        # Seed-OSS
+        "<seed:bos>",
+        "<seed:eos>",
         # GLM / Gemma / generic role & end-of-turn markers
         "<|system|>",
         "<|user|>",
@@ -103,15 +112,16 @@ class BaseThinkingReasoningParser(ReasoningParser):
             )
         self.start_token_id: int = start_token_id
         self.end_token_id: int = end_token_id
+        self._turn_boundary_token_ids: frozenset[int] = frozenset(
+            token_id
+            for token in self._turn_boundary_tokens
+            if (token_id := self.vocab.get(token)) is not None
+        )
         self._reasoning_boundary_token_ids: frozenset[int] = frozenset(
             {
                 start_token_id,
                 end_token_id,
-                *(
-                    token_id
-                    for token in self._turn_boundary_tokens
-                    if (token_id := self.vocab.get(token)) is not None
-                ),
+                *self._turn_boundary_token_ids,
             }
         )
 
