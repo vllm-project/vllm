@@ -67,14 +67,14 @@ const QWEN3_VL_VIDEO_FPS: f64 = 2.0;
 pub(super) fn dmm_spec_patch(model_type: &str) -> Value {
     match model_type {
         // vLLM applies the EXIF orientation of every image (vllm/multimodal/media/image.py).
-        "deepseek_v4" | "deepseek_v41" | "kimi_k25" | "qwen2_vl" | "qwen2_5_vl" | "qwen3_vl"
-        | "qwen3_vl_moe" | "qwen3_5" | "qwen3_5_moe" | "qwen3_omni_moe" | "qwen4_exp"
-        | "qwen4_moe" => json!({"exif_transpose": true}),
+        "deepseek_v4" | "deepseek_v41" | "kimi_k25" | "kimi_k3" | "kimi_k31" | "muse_spark"
+        | "qwen2_vl" | "qwen2_5_vl" | "qwen3_vl" | "qwen3_vl_moe" | "qwen3_5" | "qwen3_5_moe"
+        | "qwen3_omni_moe" | "qwen4_exp" | "qwen4_moe" => json!({"exif_transpose": true}),
         // vLLM's GLM video reference is the transformers processor.
         "glm5_next" => json!({"video": {"fit": "pad", "budget": "per_video"}}),
         // The image placeholder vLLM's Inkling renderer writes; the checkpoint config
         // leaves `image_token_id` unset.
-        "inkling_mm_model" => json!({"image_token_id": 200_054}),
+        "inkling_mm_model" => json!({"image_token_id": 200_054, "exif_transpose": true}),
         // vLLM's Step3-VL window rule: `long < 728` (the remote code has `long <= 728`).
         "step3_vl" | "step3p7" | "step5_vl" | "step_robotics" => json!({"sizing": "vllm"}),
         // vLLM runs the Nano Omni processor for Super VL: strict request budget, vLLM video rules.
