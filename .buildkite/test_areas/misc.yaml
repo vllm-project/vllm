@@ -93,6 +93,7 @@ steps:
     - vllm/transformers_utils/
     - vllm/utils/
     - vllm/v1/
+    - examples/disaggregated/kv_load_failure_recovery_offline/
     - tests/v1/core
     - tests/v1/executor
     - tests/v1/kv_offload
@@ -713,6 +714,8 @@ steps:
   commands:
   - pytest -v -s tests/detokenizer
   - pytest -v -s -m 'not cpu_test' tests/multimodal
+  # test_video.py marks every test cpu_test, including its CUDA decoder tests.
+  - pytest -v -s tests/multimodal/test_video.py -k pynvvideocodec
   - pytest -v -s tests/utils_
   mirror:
     amd:
