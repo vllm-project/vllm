@@ -48,10 +48,7 @@ from vllm.distributed.kv_transfer.kv_connector.utils import (
     get_current_attn_backend,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1 import nixl
-from vllm.distributed.kv_transfer.kv_connector.v1.base import (
-    KVConnectorRole,
-    KVConnectorTransferResults,
-)
+from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
 from vllm.distributed.kv_transfer.kv_connector.v1.metrics import KVConnectorStats
 from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import (
     MultiKVConnectorStats,
@@ -104,12 +101,14 @@ from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import RequestStatus
 
 from .utils import (
+    as_single_stage,
     create_model_runner_output,
     create_request,
     create_scheduler,
     create_vllm_config,
     expand_strided_descs,
     make_kv_cache_config,
+    make_nixl_pcp_producer,
     maybe_update_block_size,
     region_pairs_by_index,
     remote_stage,
@@ -488,7 +487,7 @@ def test_kv_transfer_handshake(dist_init):
             num_blocks=2, kv_cache_tensors=[], kv_cache_groups=kv_cache_groups
         )
         prefill_connector = NixlConnector(
-            vllm_config, KVConnectorRole.WORKER, kv_cache_config
+            vllm_config, KVConnectorRole.WORKER, as_single_stage(kv_cache_config)
         )
         kv_cache_spec = cast(
             AttentionSpec, uniform_spec(kv_cache_config.kv_cache_groups[0])
@@ -548,7 +547,7 @@ def test_kv_transfer_handshake(dist_init):
 
         # Decode connector will be able to create handshake with the prefill connector.
         decode_connector = NixlConnector(
-            vllm_config, KVConnectorRole.WORKER, kv_cache_config
+            vllm_config, KVConnectorRole.WORKER, as_single_stage(kv_cache_config)
         )
         decode_connector.register_kv_caches(kv_caches)
 
@@ -594,7 +593,7 @@ class FakeNixlConnectorWorker(NixlConnectorWorker):
             kv_cache_config = make_kv_cache_config(
                 block_size=vllm_config.cache_config.block_size
             )
-        super().__init__(vllm_config, engine_id, kv_cache_config)
+        super().__init__(vllm_config, engine_id, as_single_stage(kv_cache_config))
         self._hand_shake_latency = hand_shake_latency
         self.kv_cache_layout = kv_cache_layout
         # Mock register_kv_caches attributes needed for tests that do not call it.
@@ -836,29 +835,7 @@ class TestNixlHandshake:
         monkeypatch: pytest.MonkeyPatch,
     ):
         """Replicated PCP is canonicalized; PCP-DCP publishes every shard."""
-        from vllm.v1.attention.backends.flash_attn import FlashAttentionBackend
-
-        block_size = maybe_update_block_size(16)
-        vllm_config = create_vllm_config(kv_role="kv_producer", block_size=block_size)
-        vllm_config.parallel_config.prefill_context_parallel_size = pcp_size
-        vllm_config.parallel_config.decode_context_parallel_size = dcp_size
-        with (
-            patch(
-                "vllm.distributed.kv_transfer.kv_connector.v1.nixl."
-                "base_worker.get_current_attn_backends",
-                return_value=[FlashAttentionBackend],
-            ),
-            patch(
-                "vllm.distributed.kv_transfer.kv_connector.v1.nixl."
-                "base_worker.get_pcp_group"
-            ) as mock_get_pcp_group,
-        ):
-            mock_get_pcp_group.return_value.rank_in_group = pcp_rank
-            connector = NixlConnector(
-                vllm_config,
-                KVConnectorRole.WORKER,
-                make_kv_cache_config(block_size=block_size),
-            )
+        connector = make_nixl_pcp_producer(NixlConnector, pcp_rank, pcp_size, dcp_size)
 
         worker = connector.connector_worker
         assert worker is not None
@@ -893,15 +870,40 @@ class TestNixlHandshake:
         if not expected_tracked:
             assert connector.get_finished(set()) == (set(), set())
 
+    @patch(
+        "vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker.NixlWrapper",
+        FakeNixlWrapper,
+    )
+    def test_replicated_pcp_producer_send_aggregation_completes(
+        self, default_vllm_config, dist_init, monkeypatch: pytest.MonkeyPatch
+    ):
+        """PCP=2 replicated producer: D notifies only rank 0 and rank 1 reports
+        a synthetic completion, so the world_size=2 aggregation frees the
+        request on P."""
+        req_id = "req"
+        connectors = [make_nixl_pcp_producer(NixlConnector, r) for r in (0, 1)]
+        for connector in connectors:
+            connector.connector_worker.transfer_topo = MagicMock()
+            metadata = NixlConnectorMetadata()
+            metadata.reqs_in_batch.add(req_id)
+            metadata.reqs_to_send[req_id] = time.perf_counter() + 30
+            connector.connector_worker.start_load_kv(metadata)
+        # D reads from rank 0 only, and its one reader notifies rank 0.
         monkeypatch.setattr(
-            worker,
-            "get_transfer_results",
-            MagicMock(
-                return_value=KVConnectorTransferResults(finished_sending={"sent"})
-            ),
+            connectors[0].connector_worker.nixl_wrapper,
+            "get_new_notifs",
+            lambda: {"agent": [f"{req_id}:1".encode()]},
         )
-        results = connector.get_transfer_results(set())
-        assert results.finished_sending == ({"sent"} if expected_tracked else set())
+
+        aggregator = KVOutputAggregator.from_connector(connectors[0], world_size=2)
+        outputs = [
+            create_model_runner_output(
+                [], finished_sending=c.get_transfer_results(set()).finished_sending
+            )
+            for c in connectors
+        ]
+        aggregated = aggregator.aggregate(outputs)
+        assert aggregated.kv_connector_output.finished_sending == {req_id}
 
     @patch(
         "vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker.NixlWrapper",
@@ -2850,7 +2852,9 @@ def test_register_kv_caches(
             ],
         )
         # Create connector
-        connector = NixlConnector(vllm_config, KVConnectorRole.WORKER, kv_cache_config)
+        connector = NixlConnector(
+            vllm_config, KVConnectorRole.WORKER, as_single_stage(kv_cache_config)
+        )
         connector.connector_worker = FakeNixlConnectorWorker(
             vllm_config,
             connector.engine_id,
@@ -3026,7 +3030,9 @@ def test_register_block_outermost_dsv4_mla_cache_one_region_per_layer(
         vllm_config = create_vllm_config(attention_backend="TRITON_ATTN")
         vllm_config.cache_config.block_size = 256
         vllm_config.cache_config.kv_cache_layout = "BLHNC"
-        connector = NixlConnector(vllm_config, KVConnectorRole.WORKER, kv_cache_config)
+        connector = NixlConnector(
+            vllm_config, KVConnectorRole.WORKER, as_single_stage(kv_cache_config)
+        )
         connector.connector_worker = FakeNixlConnectorWorker(
             vllm_config,
             connector.engine_id,
@@ -3240,7 +3246,9 @@ def test_sleep_unregisters_and_restores_kv_caches(dist_init):
         raw, spec, 2, num_layers=1, layout=KVCacheLayout.BLHNC
     )
     with set_current_vllm_config(vllm_config):
-        connector = NixlConnector(vllm_config, KVConnectorRole.WORKER, kv_cache_config)
+        connector = NixlConnector(
+            vllm_config, KVConnectorRole.WORKER, as_single_stage(kv_cache_config)
+        )
         connector.register_kv_caches({"layer0": cache})
     worker = connector.connector_worker
     assert worker is not None
@@ -3293,7 +3301,9 @@ def test_checkpoint_restore_creates_the_agent_under_a_new_engine_id(
         raw, spec, 2, num_layers=1, layout=KVCacheLayout.BLHNC
     )
     with set_current_vllm_config(vllm_config):
-        connector = NixlConnector(vllm_config, KVConnectorRole.WORKER, kv_cache_config)
+        connector = NixlConnector(
+            vllm_config, KVConnectorRole.WORKER, as_single_stage(kv_cache_config)
+        )
         connector.register_kv_caches({"layer0": cache})
     worker = connector.connector_worker
     assert worker is not None
@@ -5024,6 +5034,23 @@ def test_transfer_mode_changes_compatibility_hash():
 
 
 @pytest.mark.skip_global_cleanup
+def test_kv_cache_dtype_recipe_changes_compatibility_hash():
+    # `nvfp4_swa_fp8` and `nvfp4` share `cache_dtype="nvfp4"` but store
+    # sliding-window layers in different dtypes.
+    recipe_config = create_vllm_config(cache_dtype="nvfp4_swa_fp8")
+    nvfp4_config = create_vllm_config(cache_dtype="nvfp4")
+    assert recipe_config.cache_config.cache_dtype == "nvfp4"
+
+    recipe_hash = compute_nixl_compatibility_hash(recipe_config, "FLASHINFER")
+    nvfp4_hash = compute_nixl_compatibility_hash(nvfp4_config, "FLASHINFER")
+
+    assert recipe_hash != nvfp4_hash
+    assert recipe_hash == compute_nixl_compatibility_hash(
+        create_vllm_config(cache_dtype="nvfp4_swa_fp8"), "FLASHINFER"
+    )
+
+
+@pytest.mark.skip_global_cleanup
 @pytest.mark.parametrize("mode", ["pull", "push"])
 def test_mamba_checkpoint_backoff_compatibility_hash(mode):
     # Push mode registers D's blocks at the cut D mirrors before P computes, so
@@ -5385,7 +5412,9 @@ def test_mla_broadcast_notif_uses_remote_request_id(
     with contextlib.ExitStack() as cleanup:
         if current_platform.is_cpu() and sys.platform == "linux":
             cleanup.callback(os.sched_setaffinity, 0, os.sched_getaffinity(0))
-        worker = NixlConnectorWorker(vllm_config, "decode_engine", kv_cache_config)
+        worker = NixlConnectorWorker(
+            vllm_config, "decode_engine", as_single_stage(kv_cache_config)
+        )
         cleanup.callback(worker.shutdown)
         shape = compute_layer_kv_cache_shape_bytes(spec, kv_cache_config.num_blocks)
         cache = torch.zeros(
@@ -5602,41 +5631,30 @@ def _mamba_group(block_size: int):
 
 
 @pytest.mark.cpu_test
-@pytest.mark.parametrize(
-    "connector_cls, ssm_only, match",
-    [
-        (NixlConnector, False, "NixlConnector.*Mamba/SSM"),
-        (NixlPushConnector, True, "NixlPushConnector.*attention layer"),
-        (NixlPushConnector, False, None),
-    ],
-)
+@pytest.mark.parametrize("connector_cls", [NixlConnector, NixlPushConnector])
 @patch(
     "vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker.NixlWrapper",
     FakeNixlWrapper,
 )
-def test_pp_mamba_is_push_only_and_needs_attention(
-    default_vllm_config, dist_init, connector_cls, ssm_only, match, monkeypatch
+def test_pp_rejects_ssm_only_stage(
+    default_vllm_config, dist_init, connector_cls, monkeypatch
 ):
-    """Under PP, Mamba/SSM hybrids are push-only, and a push stage must hold an
-    attention layer besides its SSM layers."""
+    """Under PP, both connectors reject a Mamba/SSM hybrid stage that holds SSM
+    layers alone."""
     monkeypatch.setenv("VLLM_SSM_CONV_STATE_LAYOUT", "DS")
     block_size = maybe_update_block_size(16)
     config = create_vllm_config(kv_role="kv_producer", block_size=block_size)
     config.parallel_config.pipeline_parallel_size = 2
     cache = make_kv_cache_config(block_size=block_size)
-    cache = KVCacheConfig(
-        num_blocks=cache.num_blocks,
-        kv_cache_tensors=cache.kv_cache_tensors,
-        kv_cache_groups=[
-            *([] if ssm_only else cache.kv_cache_groups),
-            _mamba_group(block_size),
-        ],
+    cache = as_single_stage(
+        KVCacheConfig(
+            num_blocks=cache.num_blocks,
+            kv_cache_tensors=cache.kv_cache_tensors,
+            kv_cache_groups=[_mamba_group(block_size)],
+        )
     )
 
-    if match is None:
-        connector_cls(config, KVConnectorRole.WORKER, cache)
-        return
-    with pytest.raises(NotImplementedError, match=match):
+    with pytest.raises(NotImplementedError, match="NIXL connectors.*attention layer"):
         connector_cls(config, KVConnectorRole.WORKER, cache)
 
 
