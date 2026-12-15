@@ -177,8 +177,13 @@ class DeepseekV4AiterMegaMoEExperts(nn.Module):
     _runtime_cache: dict[tuple, Any] = {}
     # DeepSeek-V4.1 amd_kernels route `fused_ep8` (akr_experts), set at load
     akr: Any = None
-    # Distinct large-input protocol slot per layer sharing this instance.
-    _num_layer_slots: int = 0
+    # Distinct large-input protocol slot per layer sharing one runtime. Layers
+    # with the same runtime shape (num_experts, top_k, hidden, inter, swiglu)
+    # share a `MegaMoEV2`, so slots are counted per shape, not globally: an
+    # MTP/DSpark drafter has its own runtime shape and must not inflate the
+    # target's `large_m_state_slots` (which would push the large-input route
+    # arena over budget and silently drop the route). Maps shape -> count.
+    _layer_slot_counts: dict[tuple, int] = {}
 
     def __init__(
         self,
@@ -227,8 +232,12 @@ class DeepseekV4AiterMegaMoEExperts(nn.Module):
         )
         self.prefix = prefix
         self.eplb_state = EplbLayerState()
-        self.layer_slot = DeepseekV4AiterMegaMoEExperts._num_layer_slots
-        DeepseekV4AiterMegaMoEExperts._num_layer_slots += 1
+        # This layer's slot within the group of layers that share its runtime
+        # shape; the group's running count is also its `large_m_state_slots`.
+        key = self._slot_group_key()
+        counts = DeepseekV4AiterMegaMoEExperts._layer_slot_counts
+        self.layer_slot = counts.get(key, 0)
+        counts[key] = self.layer_slot + 1
         self.phys2log = phys2log
         # Keyed on the slots AITER sees, the fused shared expert's included.
         if self.num_local_experts != self.num_logical_experts // self.ep_size:
@@ -351,6 +360,19 @@ class DeepseekV4AiterMegaMoEExperts(nn.Module):
             world_size=self.ep_size,
         ).fixed_slot_dispatch
 
+    def _slot_group_key(self) -> tuple:
+        """The runtime shape that layers sharing one `MegaMoEV2` have in common
+        (matches the shape part of `get_runtime`'s cache key). Used to count
+        slots per runtime, so a drafter's distinct shape does not inflate the
+        target's `large_m_state_slots`."""
+        return (
+            self.num_experts,
+            self.top_k,
+            self.hidden_size,
+            self.intermediate_size,
+            self.swiglu_limit,
+        )
+
     def get_runtime(self, max_tok_per_rank: int) -> Any:
         key = (
             id(get_ep_group().cpu_group),
@@ -381,9 +403,13 @@ class DeepseekV4AiterMegaMoEExperts(nn.Module):
                 max_tok_per_rank=max_tok_per_rank,
                 swiglu_limit=self.swiglu_limit,
                 # Builds the fused routes; see _ensure_runtimes for why
-                # large_m_state_slots is read here, not per layer.
+                # large_m_state_slots is read here, not per layer. Counted only
+                # over layers that share this runtime shape (not a global count),
+                # so a drafter's layers don't inflate it and drop the route.
                 routed=True,
-                large_m_state_slots=max(self._num_layer_slots, 1),
+                large_m_state_slots=max(
+                    self._layer_slot_counts.get(self._slot_group_key(), 1), 1
+                ),
             )
             self._runtime_cache[key] = runtime
         return runtime

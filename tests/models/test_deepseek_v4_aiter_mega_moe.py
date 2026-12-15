@@ -297,7 +297,7 @@ def _finalize_on_cpu(monkeypatch, experts):
         DeepseekV4AiterMegaMoEExperts, "_uses_fixed_slot", lambda self, cap: False
     )
     cfg = ModuleType("aiter.ops.flydsl.kernels.mega_moe.mega_moe_config")
-    cfg.FIXED_SLOT_MAX_MTPR = 255  # type: ignore[attr-defined]
+    cfg.FIXED_SLOT_MAX_MTPR = 255  # ty: ignore[missing-attribute]
     for name in (
         "aiter",
         "aiter.ops",
@@ -319,19 +319,23 @@ def test_runtime_built_lazily_accounts_for_later_layers(monkeypatch):
     but before any forward(). finalize_weights() must therefore not build the
     shared runtime eagerly (which would freeze large_m_state_slots at the
     target-only slot count); it is built lazily on first use instead."""
+    monkeypatch.setattr(DeepseekV4AiterMegaMoEExperts, "_layer_slot_counts", {})
     target = _make_experts(monkeypatch)
+    key = target._slot_group_key()
     _finalize_on_cpu(monkeypatch, target)
     # finalize_weights() only records capacities; it must not build a runtime,
     # or the drafter's slot (claimed below) would be missed.
     assert target._capacities == [target.max_num_tokens]
     assert target._runtimes == []
-    slots_at_finalize = DeepseekV4AiterMegaMoEExperts._num_layer_slots
+    slots_at_finalize = DeepseekV4AiterMegaMoEExperts._layer_slot_counts[key]
 
-    # A drafter's MoE layer is constructed, and claims a layer slot, after the
-    # target's weights are finalized but before the shared runtime is used.
+    # Another layer of the same runtime shape is constructed, and claims a slot,
+    # after the target's weights are finalized but before the runtime is used.
     drafter = _make_experts(monkeypatch)
     assert drafter.layer_slot == target.layer_slot + 1
-    assert DeepseekV4AiterMegaMoEExperts._num_layer_slots == slots_at_finalize + 1
+    assert (
+        DeepseekV4AiterMegaMoEExperts._layer_slot_counts[key] == slots_at_finalize + 1
+    )
 
     recorded_slot_counts = []
     monkeypatch.setattr(
@@ -339,14 +343,14 @@ def test_runtime_built_lazily_accounts_for_later_layers(monkeypatch):
         "get_runtime",
         lambda self, max_tok_per_rank: (
             recorded_slot_counts.append(
-                (max_tok_per_rank, DeepseekV4AiterMegaMoEExperts._num_layer_slots)
+                (max_tok_per_rank, self._layer_slot_counts[self._slot_group_key()])
             )
             or "runtime"
         ),
     )
     target._ensure_runtimes()
-    # Built lazily, the runtime sees the drafter's slot too -- not the frozen
-    # count from finalize time.
+    # Built lazily, the runtime sees the later layer's slot too -- not the
+    # frozen count from finalize time.
     assert recorded_slot_counts == [(target.max_num_tokens, slots_at_finalize + 1)]
     assert target._runtimes == [(target.max_num_tokens, "runtime")]
 
@@ -367,7 +371,7 @@ def test_get_runtime_passes_routed_and_slots(monkeypatch):
             calls.append(kwargs)
 
     fake_mod = ModuleType("aiter.ops.flydsl.kernels.mega_moe")
-    fake_mod.MegaMoEV2 = FakeMegaMoEV2  # type: ignore[attr-defined]
+    fake_mod.MegaMoEV2 = FakeMegaMoEV2  # ty: ignore[missing-attribute]
     monkeypatch.setattr(DeepseekV4AiterMegaMoEExperts, "_runtime_cache", {})
     for name in (
         "aiter",
@@ -381,18 +385,20 @@ def test_get_runtime_passes_routed_and_slots(monkeypatch):
         torch.accelerator, "current_device_index", lambda: 0, raising=False
     )
 
-    # Two layers share the runtime, so large_m_state_slots must be 2.
+    monkeypatch.setattr(DeepseekV4AiterMegaMoEExperts, "_layer_slot_counts", {})
+    # Two layers share the runtime shape, so large_m_state_slots must be 2.
     a = _make_experts(monkeypatch, max_num_batched_tokens=128)
     b = _make_experts(monkeypatch, max_num_batched_tokens=128)
     assert b.layer_slot == a.layer_slot + 1
+    # A drafter with a different runtime shape must NOT inflate the target's
+    # slot count (else its arena goes over budget and the route is dropped).
+    drafter = _make_experts(monkeypatch, num_experts=4, max_num_batched_tokens=128)
+    assert drafter.layer_slot == 0
     b.get_runtime(128)
 
     assert len(calls) == 1
     assert calls[0]["routed"] is True
-    assert (
-        calls[0]["large_m_state_slots"]
-        == DeepseekV4AiterMegaMoEExperts._num_layer_slots
-    )
+    assert calls[0]["large_m_state_slots"] == 2
     assert "small_m_mtprs" not in calls[0]
 
 
