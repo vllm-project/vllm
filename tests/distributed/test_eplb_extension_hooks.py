@@ -517,7 +517,7 @@ def test_shutdown_stops_the_worker_and_reaps_the_policy_process(cpu_group, in_fl
     assert runner._executor.thread.daemon
     if in_flight:
         state.rearrange(use_last_expert_load=True)
-        _wait_for(runner._job.done)
+        _wait_for(runner._state.job.done)
     state.stop_async_loop(timeout=5)
     state.stop_async_loop(timeout=5)
     assert not runner._executor.thread.is_alive()
@@ -584,7 +584,7 @@ def _complete_rearrangement(state, model_state):
     weights = model_state.model.weight.detach().clone()
     placement = model_state.physical_to_logical_map.clone()
     state.step()
-    _wait_for(state.async_runner._job.done)
+    _wait_for(state.async_runner._state.job.done)
     state.step()
     torch.testing.assert_close(model_state.physical_to_logical_map, placement.flip(-1))
     assert torch.equal(model_state.model.weight, weights.flip(0))
@@ -598,7 +598,7 @@ def test_fault_tolerance_recovers_async_eplb_after_worker_failure(ft_async_eplb)
     state, model_state = ft_async_eplb
     failure = _fail_next_transfer(model_state)
     state.step()
-    _wait_for(state.async_runner._job.done)
+    _wait_for(state.async_runner._state.job.done)
     with pytest.raises(RuntimeError) as exc_info:
         state.step()
     assert exc_info.value.__cause__ is failure
@@ -647,10 +647,10 @@ def test_fault_tolerance_reset_keeps_a_failed_policy_process_failing(
     """
     state, _ = ft_async_eplb
     state.step()
-    _wait_for(state.async_runner._job.done)
+    _wait_for(state.async_runner._state.job.done)
     reset_eplb_async_state(state)
     state.step()
-    _wait_for(state.async_runner._job.done)
+    _wait_for(state.async_runner._state.job.done)
     with pytest.raises(RuntimeError) as exc_info:
         state.step()
     assert isinstance(exc_info.value.__cause__, EplbPolicyProcessError)
@@ -673,7 +673,7 @@ def test_fault_tolerance_retry_fails_after_a_failed_apply(ft_async_eplb, monkeyp
 
     model_state.fail_commit = True
     state.step()
-    _wait_for(state.async_runner._job.done)
+    _wait_for(state.async_runner._state.job.done)
     state.step()
     with pytest.raises(RuntimeError):
         state.step()

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from collections import deque
 from concurrent.futures import Future
 from datetime import timedelta
 from types import SimpleNamespace
@@ -15,11 +16,11 @@ import torch.multiprocessing as mp
 import vllm.config.parallel as parallel_config_module
 import vllm.distributed.eplb.eplb_state as eplb_state_module
 from tests.v1.spec_decode.utils import fake_speculative_config
-from vllm.config import ParallelConfig
+from vllm.config import ParallelConfig, VllmConfig, set_current_vllm_config
 from vllm.config.parallel import EPLBConfig
 from vllm.config.utils import hash_config_cached
 from vllm.distributed.eplb import async_worker
-from vllm.distributed.eplb.async_worker import AsyncEplbRunner
+from vllm.distributed.eplb.async_worker import AsyncEplbRunner, Running
 from vllm.distributed.eplb.eplb_state import (
     EplbLayerState,
     EplbModelState,
@@ -473,10 +474,10 @@ def _overrun_warning_worker(rank: int, world_size: int, port: int):
     with patch.object(async_worker, "get_ep_group", return_value=ep_group):
         runner = AsyncEplbRunner(0, MagicMock(), False)
     # Rank 0 has finished the transfer of layer 1; rank 1 is still in it.
-    runner._layers_left.append((model_state, 1, None))
-    runner._job = Future()
+    runner._state = Running(deque([(model_state, 1, None)]))
+    runner._state.job = Future()
     if rank == 0:
-        runner._job.set_result(MagicMock())
+        runner._state.job.set_result(MagicMock())
     state.async_runner = runner
 
     with (
@@ -807,13 +808,16 @@ def test_initial_placement_prefers_the_given_file(tmp_path, monkeypatch):
 
 
 @pytest.fixture
-def async_eplb(dist_init, monkeypatch):
-    monkeypatch.setattr(async_worker, "get_eplb_group", async_worker.get_ep_group)
-    run = make_async_eplb_state(
-        monkeypatch, torch.device(current_platform.device_type), num_models=2
-    )
-    yield run
-    run.state.stop_async_loop()
+def async_eplb(request, monkeypatch):
+    vllm_config = VllmConfig()
+    vllm_config.parallel_config.enable_eplb = True
+    with set_current_vllm_config(vllm_config):
+        request.getfixturevalue("dist_init")  # creates the EPLB group too
+        run = make_async_eplb_state(
+            monkeypatch, torch.device(current_platform.device_type), num_models=2
+        )
+        yield run
+        run.state.stop_async_loop()
 
 
 def test_async_rearrangement_interval_starts_after_last_layer_commit(async_eplb):
@@ -860,7 +864,7 @@ def test_reset_drops_the_running_and_the_queued_job(async_eplb, monkeypatch):
     cycle = [(m, layer) for m in range(2) for layer in range(2)]
     assert run.applied == cycle
     assert run.transfers == [(0, 0)] + cycle
-    assert run.policy.calls == 3
+    assert run.num_plans == 3
     # Before each transfer and after each apply.
     assert all_reduce.call_count == 2 * len(cycle)
     assert_placements_match_applied(run)
