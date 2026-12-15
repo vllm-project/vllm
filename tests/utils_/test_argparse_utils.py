@@ -471,6 +471,20 @@ def test_load_config_file_false_store_true_dropped(tmp_path):
     assert "--no-enable-feature" in processed_args
 
 
+def test_config_false_ignores_other_subcommands_flags(tmp_path):
+    """A `false` key only turns off flags of the subcommand being run."""
+    config_file = tmp_path / "config.yaml"
+    config_file.write_text("feature: false\n")
+    parser = FlexibleArgumentParser()
+    subparsers = parser.add_subparsers(dest="subcommand")
+    subparsers.add_parser("a").add_argument("--feature", action=BooleanOptionalAction)
+    subparsers.add_parser("b")
+
+    args = parser.parse_args(["b", "--config", str(config_file)])
+
+    assert args.subcommand == "b"
+
+
 def test_load_config_file_nested(tmp_path):
     """Test that nested dicts in YAML config are converted to JSON strings."""
     config_data = {
