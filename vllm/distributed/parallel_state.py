@@ -43,7 +43,6 @@ import torch.distributed._functional_collectives as funcol
 import torch.distributed._symmetric_memory
 from torch.distributed import Backend, ProcessGroup, Store
 from torch.distributed.constants import default_pg_timeout
-from torch.distributed.distributed_c10d import _get_default_timeout
 
 import vllm.envs as envs
 from vllm.distributed.device_communicators.base_device_communicator import (
@@ -1950,7 +1949,6 @@ def init_distributed_environment(
     config = get_current_vllm_config_or_none()
     enable_elastic_ep = config is not None and config.parallel_config.enable_elastic_ep
     world_pg_store: Store | None = None
-    multinode_store_address: tuple[str, int] | None = None
     if (
         config is not None
         and config.parallel_config.distributed_executor_backend != "external_launcher"
@@ -1971,7 +1969,6 @@ def init_distributed_environment(
         if parallel_config.nnodes > 1:
             ip = parallel_config.master_addr
             port = parallel_config.master_port
-            multinode_store_address = (ip, port)
             distributed_init_method = get_distributed_init_method(ip, port)
         else:
             ip = parallel_config.data_parallel_master_ip
@@ -2044,21 +2041,13 @@ def init_distributed_environment(
                 "Fallback Gloo backend is not available."
             )
             backend = "gloo"
-        if multinode_store_address is not None and rank != 0:
-            store_timeout = timeout
-            if store_timeout is None:
-                # split_group initializes a composite backend (or gloo on CPU).
-                store_timeout = (
-                    default_pg_timeout
-                    if envs.VLLM_DISTRIBUTED_USE_SPLIT_GROUP
-                    else _get_default_timeout(backend)
-                )
-            wait_for_tcp_store(*multinode_store_address, timeout=store_timeout)
         store = world_pg_store
         if store is None and distributed_init_method.startswith("file://"):
             store = torch.distributed.FileStore(
                 distributed_init_method.removeprefix("file://"), world_size
             )
+        if store is None and rank > 0 and distributed_init_method.startswith("tcp://"):
+            wait_for_tcp_store(distributed_init_method, backend, timeout)
         if envs.VLLM_DISTRIBUTED_USE_SPLIT_GROUP:
             # split_group needs local_rank early to compute device_id for
             # the eager init. local_rank is not available in torch

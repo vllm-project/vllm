@@ -19,6 +19,7 @@ from collections import deque
 from collections.abc import Sequence
 from datetime import timedelta
 from typing import Any
+from urllib.parse import urlparse
 
 import torch
 from torch.distributed import ProcessGroup, ReduceOp, Store, TCPStore
@@ -266,8 +267,20 @@ def get_pp_indices(
     return (start_layer, end_layer)
 
 
-def wait_for_tcp_store(host: str, port: int, timeout: timedelta) -> None:
-    """Wait for the listener before entering TCPStore's exponential backoff."""
+def wait_for_tcp_store(uri: str, backend: str, timeout: timedelta | None) -> None:
+    """Wait for DNS and the listener before entering TCPStore's exponential backoff."""
+    endpoint = urlparse(uri)
+    host, port = endpoint.hostname, endpoint.port
+    if host is None or port is None:
+        return  # Let c10d report incomplete rendezvous URLs.
+
+    if timeout is None:
+        # split_group initializes a composite backend (or gloo on CPU).
+        timeout = (
+            torch.distributed.default_pg_timeout
+            if envs.VLLM_DISTRIBUTED_USE_SPLIT_GROUP
+            else _get_default_timeout(backend)
+        )
     deadline = time.monotonic() + timeout.total_seconds()
     # Desynchronize retries even when workers share the same model seed.
     rng = random.SystemRandom()
@@ -276,7 +289,14 @@ def wait_for_tcp_store(host: str, port: int, timeout: timedelta) -> None:
         try:
             with socket.create_connection((host, port), timeout=min(1.0, remaining)):
                 return
-        except (ConnectionRefusedError, ConnectionResetError, TimeoutError) as error:
+        except (
+            socket.gaierror,
+            ConnectionRefusedError,
+            ConnectionResetError,
+            TimeoutError,
+        ) as error:
+            if last_error is None:
+                logger.info("Waiting for TCPStore at %s: %s", uri, error)
             last_error = error
             delay = rng.uniform(0.4, 0.6)
             time.sleep(max(0.0, min(delay, deadline - time.monotonic())))
@@ -284,7 +304,7 @@ def wait_for_tcp_store(host: str, port: int, timeout: timedelta) -> None:
             # Leave other errors to c10d's normal connection handling.
             return
     raise torch.distributed.DistNetworkError(
-        f"Timed out after {timeout} waiting for TCPStore at {get_tcp_uri(host, port)}"
+        f"Timed out after {timeout} waiting for TCPStore at {uri}"
     ) from last_error
 
 

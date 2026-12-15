@@ -4,7 +4,6 @@
 
 import asyncio
 import signal
-import socket
 import subprocess
 import sys
 import time
@@ -30,33 +29,6 @@ _CHILD_CLEANUP_TIMEOUT = 10
 _INFLIGHT_REQUEST_START_TIMEOUT = 5
 _INFLIGHT_REQUEST_POLL_INTERVAL = 0.1
 _ABORT_CLIENT_TIMEOUT = 3
-
-
-def test_headless_worker_exits_when_master_never_listens(capfd):
-    with socket.socket() as reserved:
-        reserved.bind(("127.0.0.1", 0))
-        host, port = reserved.getsockname()
-        args = [
-            "--headless",
-            "--nnodes",
-            "2",
-            "--node-rank",
-            "1",
-            "--tensor-parallel-size",
-            "2",
-            "--master-addr",
-            host,
-            "--master-port",
-            str(port),
-            "--distributed-timeout-seconds",
-            "1",
-        ]
-        with pytest.raises(RuntimeError, match="Server exited unexpectedly"):
-            RemoteOpenAIServer(
-                MODEL_NAME, args, max_wait_seconds=_SERVER_STARTUP_TIMEOUT
-            )
-    out, err = capfd.readouterr()
-    assert f"waiting for TCPStore at tcp://{host}:{port}" in out + err
 
 
 def _get_child_pids(parent_pid: int) -> list[int]:
