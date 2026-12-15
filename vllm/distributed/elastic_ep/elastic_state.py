@@ -413,7 +413,7 @@ class ElasticEPScalingState:
         # Retiring engines may exit as soon as this method returns.
         store.wait([key])
 
-    def _send_reconfigure_finished(self) -> None:
+    def _send_reconfigure_finished(self):
         assert self.new_dp_group is not None
         if self.vllm_config.parallel_config.data_parallel_external_lb:
             self._record_external_completion()

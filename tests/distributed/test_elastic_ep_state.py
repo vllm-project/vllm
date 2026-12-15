@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-import asyncio
 from queue import Queue
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -12,29 +11,7 @@ from vllm.distributed.elastic_ep.elastic_state import (
     ElasticEPScalingState,
     ScaleUpExistingEngineState,
 )
-from vllm.distributed.elastic_ep.external_elastic_ep import (
-    ExternalElasticEPScaleCoordinator,
-)
 from vllm.v1.engine import ReconfigureDistributedRequest
-
-
-def _scale_coordinator(**parallel_kwargs):
-    config = VllmConfig(parallel_config=ParallelConfig(**parallel_kwargs))
-    return ExternalElasticEPScaleCoordinator(
-        MagicMock(client_index=0, vllm_config=config)
-    )
-
-
-@pytest.mark.parametrize(
-    ("target", "reason"), [(1, "sparse"), (3, "Restore at least 4")]
-)
-def test_incomplete_topology_rejected_before_bootstrap(target, reason):
-    coordinator = _scale_coordinator(data_parallel_size=4, data_parallel_rank=1)
-    coordinator.client.live_dp_ranks = [1, 3]
-    with pytest.raises(ValueError, match=reason):
-        asyncio.run(coordinator.prepare(target))
-    assert coordinator.active_epoch is None
-    coordinator.client.call_utility_async.assert_not_called()
 
 
 def _commit_state_after_fault():
@@ -43,6 +20,7 @@ def _commit_state_after_fault():
     parallel_config = ParallelConfig(data_parallel_rank=3, data_parallel_size=4)
     engine = SimpleNamespace(
         engine_index=3,
+        ignore_start_dp_wave=False,
         vllm_config=VllmConfig(parallel_config=parallel_config),
         output_queue=Queue(),
         dp_store=MagicMock(),

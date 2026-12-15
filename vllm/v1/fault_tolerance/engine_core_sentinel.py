@@ -76,7 +76,10 @@ class EngineCoreSentinel:
 
     @property
     def coordinator_disabled(self) -> bool:
-        """Whether to bypass coordinator-driven idle waiting after fault recovery."""
+        """True once any scale_down has committed dead ranks. The DP wave
+        wake-up path depends on the DP coordinator, which has no failover;
+        after a scale_down the engine never idle-pauses and keeps stepping
+        dummy batches instead."""
         return bool(self._dead_dp_ranks)
 
     def activate_cpu_group_timeouts(self) -> None:

@@ -86,8 +86,7 @@ def test_external_elastic_ep_visible_epoch(monkeypatch, existing_ranks):
         assert coordinator.get_status()["requested_data_parallel_size"] == 3
 
 
-@pytest.mark.parametrize("old_size,new_size,expected", [(2, 3, 64), (4, 3, None)])
-def test_external_elastic_ep_expert_capacity(old_size, new_size, expected):
+def test_external_elastic_ep_calculates_target_expert_redundancy():
     client = SimpleNamespace(
         vllm_config=SimpleNamespace(
             model_config=SimpleNamespace(get_num_experts=lambda: 128),
@@ -98,21 +97,29 @@ def test_external_elastic_ep_expert_capacity(old_size, new_size, expected):
     )
     coordinator = ExternalElasticEPScaleCoordinator(cast("DPAsyncMPClient", client))
 
-    if expected is None:
-        with pytest.raises(ValueError, match="cannot retain all model experts"):
-            coordinator._calculate_num_redundant_experts(old_size, new_size)
-    else:
-        assert (
-            coordinator._calculate_num_redundant_experts(old_size, new_size) == expected
-        )
+    assert coordinator._calculate_num_redundant_experts(2, 3) == 64
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("dp_rank", range(4))
-async def test_validate_expert_capacity_on_every_rank(dp_rank, monkeypatch):
-    """Validate expert capacity on every rank before waiting for an epoch."""
+@pytest.mark.parametrize(
+    ("dp_rank", "live_ranks", "target", "reason"),
+    [
+        *(
+            (rank, [0, 1, 2, 3], 2, "cannot retain all model experts")
+            for rank in range(4)
+        ),
+        (0, [0, 1, 2, 3], 3, "cannot retain all model experts"),
+        (0, [0, 1, 2], 2, "Planned scale-down after fault recovery"),
+        (1, [1, 3], 1, "Planned scale-down after fault recovery"),
+        (1, [1, 3], 3, "Restore at least 4"),
+    ],
+)
+async def test_reject_invalid_topology_before_bootstrap(
+    dp_rank, live_ranks, target, reason, monkeypatch
+):
+    """Reject invalid scaling before creating a reconfiguration epoch."""
     client = SimpleNamespace(
-        live_dp_ranks=list(range(4)),
+        live_dp_ranks=live_ranks,
         recovered_topology=None,
         vllm_config=SimpleNamespace(
             model_config=SimpleNamespace(get_num_experts=lambda: 128),
@@ -122,7 +129,9 @@ async def test_validate_expert_capacity_on_every_rank(dp_rank, monkeypatch):
                 elastic_ep_max_dp_size=4,
                 data_parallel_master_ip="127.0.0.1",
                 _coord_store_port=12345,
-                eplb_config=SimpleNamespace(num_redundant_experts=0),
+                eplb_config=SimpleNamespace(
+                    num_redundant_experts=128 if len(live_ranks) < 4 else 0
+                ),
             ),
         ),
     )
@@ -132,10 +141,11 @@ async def test_validate_expert_capacity_on_every_rank(dp_rank, monkeypatch):
         "vllm.distributed.utils.get_cached_tcp_store_client", lambda *args: store
     )
 
-    with pytest.raises(ValueError, match="cannot retain all model experts"):
-        await asyncio.wait_for(coordinator.prepare(2), timeout=1)
+    with pytest.raises(ValueError, match=reason):
+        await asyncio.wait_for(coordinator.prepare(target), timeout=1)
 
     assert not store.values
+    assert coordinator.active_epoch is None
     assert coordinator.prepared_scale is None
 
 
