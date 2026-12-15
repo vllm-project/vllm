@@ -1,15 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Whole-backend tests for CPU UltraQuant attention.
-
-The kernel tests next to this one hold the store and decode ops to the
-reference in isolation. What is left to cover is the backend around them: the
-builder's split of a batch into the impl's three routes, the staging page it
-sizes for the whole KV cache group, and the placement of each route's result
-in the shared output tensor. So these drive a real `Attention` layer through
-`do_kv_cache_update` and `forward` the way the model runner does, over batches
-that mix prefills, decodes and continuation chunks.
-"""
+"""Whole-backend tests for CPU UltraQuant attention: routing, the staging page
+and output placement, driven through a real `Attention` layer as the model
+runner drives it, over batches mixing prefills, decodes and continuations."""
 
 from __future__ import annotations
 
@@ -54,20 +47,15 @@ pytestmark = pytest.mark.skipif(
 )
 
 BLOCK_SIZE = 32
-# The quantization cancels against the reference below, so a row that reads
-# nothing back out of the cache carries only bf16 staging and the softmax's
-# vectorised exp; one that does also carries the store's bf16 K rotation.
+# The reference applies the same quantization, so what is left is bf16
+# staging, the vectorised exp and, when the cache is read, the bf16 rotation.
 _TOL_EXACT = 5e-3
 _TOL_QUANTIZED = 8e-2
 
 
 class _Route(NamedTuple):
-    """How the impl is expected to serve one row of the batch.
-
-    `num_quantized` is how many of the row's context tokens it reads back out
-    of the 4-bit cache rather than from the K/V it was handed, and `fp8_query`
-    whether it goes through the decode kernel, which rounds Q to FP8 E4M3.
-    """
+    """How the impl should serve one row: `num_quantized` context tokens read
+    back from the 4-bit cache, and `fp8_query` if the decode kernel serves it."""
 
     kind: str
     num_quantized: int
@@ -79,12 +67,7 @@ class _Route(NamedTuple):
 
 
 def _expected_route(query_len: int, context_len: int, max_query_len: int) -> _Route:
-    """The contract the impl's routing is held to, restated independently.
-
-    A first prefill chunk has nothing cached to read, so it attends its raw
-    K/V. A continuation reads its prefix back, and reads its own chunk back
-    too unless the chunk is long enough to earn the prefix's dequantization.
-    """
+    """The impl's routing, restated independently of it."""
     if max_query_len == 1:
         # A pure-decode batch skips the split, so even a one-token prompt in it
         # is served from the cache its store just wrote.
@@ -110,12 +93,8 @@ def _reference_row(
     sinks: torch.Tensor | None,
     shift: int = 0,
 ) -> torch.Tensor:
-    """One request's causal attention, in the Hadamard basis, in fp32.
-
-    Scores are taken in the rotated basis because that is the only place the
-    FP8 query rounding and the cache's rotated K meet; the rotation being
-    orthonormal, it leaves the rows that skip both unchanged.
-    """
+    """One request's causal attention in fp32, in the Hadamard basis where the
+    FP8 query and the rotated K meet; orthonormal, so other rows are unchanged."""
     ctx, num_kv_heads, head_dim = key.shape
     q_len, num_heads, _ = query.shape
     group = num_heads // num_kv_heads
@@ -158,13 +137,8 @@ def _check_staging_page(
     seq_lens: list[int],
     query_lens: list[int],
 ) -> None:
-    """The page is sized once for the whole group, so it has to cover whichever
-    of the two staging routes wants the most blocks.
-
-    Asserted directly rather than left to the output comparison, because a page
-    one block short is an out-of-bounds write whose damage is not reliably
-    visible in the result.
-    """
+    """Asserted directly: a page one block short is an out-of-bounds write
+    that the output comparison does not reliably see."""
     prefill = sum(
         cdiv(q, BLOCK_SIZE) for q, r in zip(query_lens, routes) if r.kind == "prefill"
     )
@@ -207,11 +181,8 @@ def _ultraquant_layers(
     enable_chunked_prefill: bool = True,
     max_num_batched_tokens: int = 8192,
 ) -> Generator[tuple[list[Attention], CPUUltraQuantAttentionMetadataBuilder]]:
-    """Real `Attention` layers on the UltraQuant backend, plus their builder.
-
-    Real layers rather than stand-ins because the builder writes the chosen ISA
-    onto them and reads the group's sliding window back off them.
-    """
+    """Real `Attention` layers and their builder; stand-ins would not do, as the
+    builder writes the ISA onto the layers and reads their sliding window."""
     vllm_config = create_vllm_config(
         dtype=torch.bfloat16,
         block_size=BLOCK_SIZE,
@@ -289,9 +260,8 @@ def _run_batch(
             torch.device("cpu"),
             arange_block_indices=True,
         )
-        # arange_block_indices gives each request a contiguous run of blocks but
-        # a slot mapping that ignores the context already in them, so the new
-        # tokens' slots are recomputed here.
+        # arange_block_indices' slot mapping ignores the context already in the
+        # blocks, so the new tokens' slots are recomputed.
         blocks_per_req = common.block_table_tensor.size(1)
         prefix_slots, new_slots = [], []
         for req, (ctx, q_len) in enumerate(zip(seq_lens, query_lens)):
@@ -379,9 +349,8 @@ def _run_batch(
                     f"{layer.layer_name} req {req} ({route.kind}, "
                     f"q={query_lens[req]} ctx={seq_lens[req]}): rel err {err:.4f}"
                 )
-                # The quantized tolerance would swallow a causal off-by-one, so
-                # a row must fit its own boundary better than one a token short.
-                # Widening is degenerate: the last row has no later token.
+                # The tolerance would swallow a causal off-by-one, so a row must
+                # fit its own boundary better than one a token short.
                 if route.kind in ("decode", "cont_decode") and (
                     seq_lens[req] - query_lens[req] >= 1
                 ):
@@ -419,9 +388,8 @@ def _run_batch(
         BatchSpec(
             seq_lens=[200, 97, 1, 320], query_lens=[1, 97, 1, 40], name="mixed_ragged"
         ),
-        # Several decodes behind one prefill: the decodes are gathered out of
-        # the batch and scattered back, so their rows have to stay paired with
-        # their tokens.
+        # Decodes are gathered out of the batch and scattered back, so their
+        # rows must stay paired with their tokens.
         BatchSpec(
             seq_lens=[64, 100, 33, 257], query_lens=[64, 1, 1, 1], name="many_decodes"
         ),
@@ -524,10 +492,8 @@ def test_rejects_logits_soft_cap() -> None:
 
 
 def test_staging_page_preallocated_only_under_chunked_prefill() -> None:
-    """Growing the page re-zeroes the whole buffer, which lands on the hot path
-    once per chunk of a long prompt. Chunked prefill bounds both staging routes
-    at RATIO * max_num_batched_tokens, so there the page is sized once.
-    """
+    """Growing re-zeroes the whole page on the hot path, so where chunked prefill
+    bounds the staging it is sized once up front."""
     common = dict(num_heads=8, num_kv_heads=2, head_size=128)
     budget = 256
     with _ultraquant_layers(["l0"], max_num_batched_tokens=budget, **common) as (

@@ -1,11 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""UltraQuant 4-bit KV-cache attention on CPU.
-
-The slot layout is the one in `v1/attention/ops/ultraquant/format.py`, so a
-cache written here is byte-identical to the GPU backend's; only the kernels
-and the prefill staging differ.
-"""
+"""UltraQuant 4-bit KV-cache attention on CPU, in the slot layout of
+`v1/attention/ops/ultraquant/format.py`, byte-identical to the GPU backend's."""
 
 from dataclasses import dataclass, field, fields, replace
 from typing import ClassVar, NamedTuple
@@ -31,26 +27,19 @@ from vllm.v1.attention.ops.ultraquant.format import DEFAULT_CONSTANT_C, slot_siz
 from vllm.v1.attention.ops.ultraquant.reference import hadamard_matrix
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheLayout
 
-# Reading the cache in place re-reads it once per query row, so it beats
-# dequantizing the prefix only while the chunk is a small fraction of the
-# context. The two cross at an eighth on Turin, hence a ratio and not the
-# flat token count the GPU backend uses.
+# Reading the cache in place re-reads it per query row, so on Turin it beats a
+# prefix dequant only while the chunk is under an eighth of the context.
 _CONTINUATION_DECODE_RATIO = 8
 
 
 class _PrefillPlan(NamedTuple):
-    """How the prefill group is laid out in the staging page.
-
-    None of it depends on the layer, so the builder computes it once per step.
-    """
+    """The prefill group's staging layout; layer-independent, so built once a step."""
 
     lens: torch.Tensor
     qsl: torch.Tensor
     block_table: torch.Tensor
     slot_mapping: torch.Tensor
     num_blocks: int
-    # Filled only for the contiguous group the builder plans; a scattered group
-    # is staged a request at a time, so each row's is built where it is used.
     scheduler_metadata: torch.Tensor | None = None
 
 
@@ -82,11 +71,8 @@ def _prefill_layout(lens: list[int], block_size: int) -> _PrefillPlan:
 
 
 class CPUUltraQuantAttentionBackend(CPUAttentionBackend):
-    """CPU backend for the `ultraquant_4bit` KV-cache dtype."""
-
     supported_kv_cache_dtypes: ClassVar[list[CacheDType]] = ["ultraquant_4bit"]
-    # The decode kernel takes a bf16 query and the staging page is bf16, so the
-    # fp16 and fp32 the parent allows cannot be served.
+    # The staging page is bf16, so the parent's fp16 and fp32 cannot be served.
     supported_dtypes: ClassVar[list[torch.dtype]] = [torch.bfloat16]
 
     @staticmethod
@@ -95,8 +81,8 @@ class CPUUltraQuantAttentionBackend(CPUAttentionBackend):
 
     @classmethod
     def supports_non_causal(cls) -> bool:
-        # Every route here attends causally, so inheriting the parent's True
-        # would take a bidirectional request and quietly answer a causal one.
+        # Every route is causal; the parent's True would answer a
+        # bidirectional request causally without an error.
         return False
 
     @classmethod
@@ -108,14 +94,13 @@ class CPUUltraQuantAttentionBackend(CPUAttentionBackend):
 
     @classmethod
     def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:
-        # Head-major, as the kernels index them: the boundary layers kept at
-        # the native dtype share one cache layout with the quantized ones.
+        # Head-major, as the kernels index it, and shared with the boundary
+        # layers kept at the native dtype.
         return (KVCacheLayout.LBHNC,)
 
     @classmethod
     def get_supported_head_sizes(cls) -> list[int]:
-        # Powers of two for the Hadamard rotation, and a multiple of the
-        # group size of 32 so a head is a whole number of scale groups.
+        # Powers of two for the Hadamard, in whole groups of 32.
         return [32, 64, 128, 256]
 
     @classmethod
@@ -145,30 +130,20 @@ class CPUUltraQuantAttentionBackend(CPUAttentionBackend):
 
 @dataclass
 class CPUUltraQuantAttentionMetadata(CPUAttentionMetadata):
-    """CPU attention's metadata, plus the batch split and the staging page.
+    """CPU attention metadata plus each row's route, resolved once a step
+    rather than once per layer."""
 
-    Which route a request takes follows from the batch alone, so it is
-    resolved once here instead of once per layer.
-    """
-
-    # Row indices into the batch, by route. Empty on a pure-decode step, which
-    # the impl recognizes from max_query_len and serves without them.
+    # Row indices by route, left empty on a pure-decode step.
     prefill_rows: list[int] = field(default_factory=list)
-    # Continuations read in place, as rows of a decode batch.
     cont_decode_rows: list[int] = field(default_factory=list)
-    # Continuations long enough to earn dequantizing their prefix; the only
-    # ones the staging page is sized for.
     cont_dequant_rows: list[int] = field(default_factory=list)
     decode_rows: list[int] = field(default_factory=list)
-    # The two metadata tensors the impl indexes by row, as host lists.
     query_start_loc_list: list[int] = field(default_factory=list)
     seq_lens_list: list[int] = field(default_factory=list)
-    # Staged K/V for the prefill and continuation routes; None when neither
-    # runs. Shared by every layer in the group, which is safe because CPU
-    # layers run one at a time and each stages what it reads before reading it.
+    # Shared by every layer in the group: CPU layers run one at a time, and
+    # each stages what it reads before reading it.
     scratch: torch.Tensor | None = None
-    # None when the prefill group is not one contiguous token range, which the
-    # impl then stages a request at a time.
+    # None when the prefill rows are not one contiguous token range.
     prefill_plan: _PrefillPlan | None = None
 
 
@@ -176,9 +151,8 @@ class CPUUltraQuantAttentionMetadataBuilder(CPUAttentionMetadataBuilder):
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         self._scratch: torch.Tensor | None = None
-        # Chunked prefill bounds both staging routes, so the page is sized
-        # once here. Without it the bound is max_model_len, worth growing
-        # into on demand rather than reserving up front.
+        # Chunked prefill bounds what stages, so size the page once; without it
+        # the bound is max_model_len, better grown into than reserved.
         sched = self.vllm_config.scheduler_config
         if sched.enable_chunked_prefill:
             tokens = min(
@@ -188,9 +162,8 @@ class CPUUltraQuantAttentionMetadataBuilder(CPUAttentionMetadataBuilder):
             self._scratch = self._alloc(cdiv(tokens, self.block_size))
 
     def _alloc(self, blocks: int) -> torch.Tensor:
-        """Zero-filled: the kernel reads a prompt's last block past its end and
-        masks it only in the scores, so an uninitialized NaN would survive.
-        """
+        # Zeroed: the kernel reads a last block past its end and masks only the
+        # scores, so an uninitialized NaN would survive.
         return torch.zeros(
             (blocks, self.num_kv_heads, self.block_size, 2 * self.head_dim),
             dtype=torch.bfloat16,
@@ -297,9 +270,8 @@ class CPUUltraQuantAttentionImpl(CPUAttentionBackendImpl):
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
-        # The decode kernel applies neither, so accepting them would bias a
-        # prompt against its own continuation: _attend honours both on the
-        # prefill and dequant routes while decode silently drops them.
+        # _attend applies both and the decode kernel neither, so a prompt
+        # would be scored differently from its own continuation.
         if self.alibi_slopes is not None:
             raise NotImplementedError("CPU_ULTRAQUANT does not support ALiBi.")
         if self.logits_soft_cap:
@@ -344,8 +316,7 @@ class CPUUltraQuantAttentionImpl(CPUAttentionBackendImpl):
 
         num_tokens = attn_metadata.num_actual_tokens
         if attn_metadata.max_query_len == 1:
-            # Pure-decode batch: every row is its own request, so the metadata
-            # tensors already line up with the kernel's arguments.
+            # One row per request, so the metadata lines up with the kernel.
             self._decode(
                 query[:num_tokens],
                 kv_cache,
@@ -378,8 +349,7 @@ class CPUUltraQuantAttentionImpl(CPUAttentionBackendImpl):
                         scratch,
                     )
                 else:
-                    # The scratch page is addressed by a dense token range, so
-                    # a scattered group has to go one request at a time.
+                    # The page is addressed by a dense token range.
                     for r in prefill_rows:
                         s, e = qsl[r], qsl[r + 1]
                         self._prefill(
@@ -406,8 +376,7 @@ class CPUUltraQuantAttentionImpl(CPUAttentionBackendImpl):
                     scratch,
                 )
 
-        # The store ran first, so a short chunk is just its own rows of a
-        # decode batch, each seeing the context up to itself.
+        # The store ran first, so a short chunk is its own rows of a decode batch.
         for r in attn_metadata.cont_decode_rows:
             s, e = qsl[r], qsl[r + 1]
             self._decode(
@@ -458,11 +427,8 @@ class CPUUltraQuantAttentionImpl(CPUAttentionBackendImpl):
         plan: _PrefillPlan,
         scratch: torch.Tensor,
     ) -> None:
-        """Attend the unquantized K/V of prompts that have no prior context.
-
-        Staging into a bf16 page buys vLLM's own CPU attention kernel, which
-        beats per-request SDPA.
-        """
+        """Attend prompts with no prior context over their unquantized K/V,
+        staged so vLLM's CPU attention kernel runs instead of per-request SDPA."""
         kc, vc = self._split_scratch(scratch[: plan.num_blocks])
         ops.cpu_attn_reshape_and_cache(key, value, kc, vc, plan.slot_mapping, layer.isa)  # type: ignore
         self._attend(
@@ -535,8 +501,8 @@ class CPUUltraQuantAttentionImpl(CPUAttentionBackendImpl):
     ) -> None:
         """Attend a long chunk against its dequantized prefix."""
         q_len = query.size(0)
-        # Rotating the query and this chunk's K costs less than un-rotating the
-        # prefix, and leaves the scores unchanged: the Hadamard is orthonormal.
+        # Rotating Q and the chunk's K is cheaper than un-rotating the prefix,
+        # and the Hadamard is orthonormal, so the scores are unchanged.
         block_size = kv_cache.size(2)
         prefix_len = ctx_len - q_len
         pre_blocks = (prefix_len + block_size - 1) // block_size

@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 //
-// UltraQuant KV cache store for CPU. Slot layout matches
-// vllm/v1/attention/ops/ultraquant/format.py byte for byte, so a cache written
-// here is interchangeable with the GPU backend's.
+// UltraQuant KV cache kernels for CPU, byte-compatible with the GPU backend's
+// slot layout in vllm/v1/attention/ops/ultraquant/format.py.
 
 #include <algorithm>
 #include <cmath>
@@ -16,9 +15,8 @@
 #include "cpu_arch_macros.h"
 #include "cpu_types.hpp"
 
-// Everything here is AVX-512-BF16 only. A lesser build compiles none of it and
-// gets the throwing stubs at the bottom instead, which the platform's host
-// check keeps unreachable.
+// AVX-512-BF16 only; a lesser build gets the throwing stubs at the bottom,
+// which the platform's host check keeps unreachable.
 #if !(defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512BF16__))
   #define VLLM_ULTRAQUANT_NO_KERNEL 1
 #endif
@@ -108,15 +106,14 @@ inline void decode_group(const uint8_t* __restrict__ codes, uint8_t byte,
       _mm512_cvtepu16_epi32(_mm512_extracti64x4_epi64(v, 1)), 16));
 }
 
-// Codes come out of the permute already in bf16 and every FP4 level times a
-// power-of-two scale is exact there, so the QK dot uses them directly. The
-// format casts Q through FP8 E4M3, whose 3 mantissa bits also survive bf16.
 // Lane order back to element order: element e is in lane e/2 when even and in
 // lane 16 + e/2 when odd. See nibble_indices.
 alignas(64) constexpr uint16_t kLaneToElem[32] = {
     0, 16, 1, 17, 2,  18, 3,  19, 4,  20, 5,  21, 6,  22, 7,  23,
     8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31};
 
+// Codes come out of the permute already in bf16, and every FP4 level times a
+// power-of-two scale is exact there, so the QK dot uses them directly.
 inline __m512i decode_group_bf16(const uint8_t* __restrict__ codes,
                                  uint8_t byte) {
   if (byte == 0) return _mm512_setzero_si512();
@@ -155,14 +152,12 @@ inline uint16_t e4m3_as_bf16(float x) {
   return static_cast<uint16_t>(bits >> 16);
 }
 
-// The lane count is a template parameter throughout: with a runtime trip count
-// the compiler spills the accumulator arrays to the stack, which costs more
-// than the arithmetic they hold.
+// The lane count is a template parameter throughout: a runtime trip count
+// spills the accumulator arrays to the stack.
 constexpr int kMaxLanes = 8;
 
-// HD is the head dim when it is known at compile time and 0 otherwise. Taking
-// the group count from a runtime value costs more than twice what the loops
-// below cost, so the common head dims are specialized, as in cpu_attn_impl.
+// HD is the head dim when known at compile time, else 0. A runtime group count
+// costs over twice the loops below, so common head dims are specialized.
 constexpr int kSpecializedHeadDim = 128;
 
 // Dequantized values are consumed straight out of registers; staging them in a
@@ -346,9 +341,7 @@ inline uint8_t ue8m0_byte(float s_raw, float& s_recip) {
   return static_cast<uint8_t>(exp + kUE8M0Bias);
 }
 
-// Sorted position of each lane in the FP4 grid as the count of midpoints below
-// it, re-expressed as the sign-magnitude E2M1 code. One compare per 16 lanes
-// replaces the 14 the scalar path spends per element.
+// The kMidpoints rule, applied to 16 lanes per compare.
 inline __m512i snap_fp4(__m512 xn) {
   const __m512i one = _mm512_set1_epi32(1);
   __m512i idx = _mm512_setzero_si512();

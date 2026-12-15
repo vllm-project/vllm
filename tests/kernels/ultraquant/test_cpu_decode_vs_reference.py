@@ -1,14 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Tests for the AVX-512 UltraQuant decode kernel on CPU.
-
-The kernel is checked against `reference_ultraquant_attention` over a cache
-the CPU store wrote, so store and decode are held to one shared definition of
-the format. K/V are fp32 here, which is the store's bit-exact path, and the
-kernel rotates Q in fp32 as the reference does, so what is left is the
-vectorised `fast_exp` the online softmax shares with `cpu_attn.cpp`. A
-separate case covers the bf16 K rotation the backend's store runs.
-"""
+"""The AVX-512 UltraQuant decode kernel against `reference_ultraquant_attention`,
+over a cache the CPU store wrote. With fp32 K/V the only gap left is the
+vectorised `fast_exp`; one case covers the store's bf16 K rotation."""
 
 from __future__ import annotations
 
@@ -87,14 +81,8 @@ def _check_against_reference(
     with_sinks: bool = False,
     tol: float = _FAST_EXP_TOL,
 ) -> None:
-    """Decode a batch of sequence lengths `lens` and hold every row to the
-    reference.
-
-    Comparing row by row rather than over the whole batch is what lets a
-    ragged batch share this path: each row is checked against a reference run
-    on its own length, so a sequence that stops mid-block cannot pass by
-    picking up the block's unwritten tail.
-    """
+    """Decode a batch of `lens` and check each row against a reference run on
+    its own length, so a row ending mid-block cannot read the unwritten tail."""
     batch = len(lens)
     num_q_heads = num_kv_heads * query_group_size
     scale = head_dim**-0.5

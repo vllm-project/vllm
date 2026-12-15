@@ -1,12 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Tests for the AVX-512 UltraQuant store and dequant kernels on CPU.
-
-Same contract as the Triton kernel in `test_store_vs_reference.py` -- codes
-and scale bytes match `reference.ultraquant_encode` bit for bit -- except
-that the kernel's bf16 fast path rotates K in bf16, so there K is held to a
-one-level bound instead. The CPU cache is head-major inside a block.
-"""
+"""The AVX-512 UltraQuant store and dequant kernels, bit-exact against
+`reference.py` as the Triton store is, except K on the bf16 fast path, which is
+rotated in bf16. The CPU cache is head-major inside a block."""
 
 from __future__ import annotations
 
@@ -125,12 +121,8 @@ def test_store_matches_reference(head_dim, num_kv_heads, num_tokens):
 
 @pytest.mark.parametrize("head_dim", [64, 128, 256])
 def test_store_bf16_rotation_costs_little_accuracy(head_dim):
-    """The bf16 fast path rotates K in bf16 to keep the GEMM on the bf16 units.
-
-    V is never rotated, so it stays bit-exact. K picks up rotation error that
-    can move a value to the next FP4 level, or a group's absmax across a
-    power-of-two edge, so it is held to the reconstruction it is there for.
-    """
+    """V stays bit-exact; K's bf16 rotation can move a value to the next FP4
+    level, so K is held to its reconstruction error instead."""
     set_random_seed(0xF8)
     num_kv_heads, num_tokens, block_size = 4, 64, 32
     num_blocks = (num_tokens + block_size - 1) // block_size + 1
