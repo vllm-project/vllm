@@ -240,30 +240,80 @@ async def weight_info(raw_request: Request):
 @router.post("/weight_checker")
 async def weight_checker(
     raw_request: Request,
-    action: Annotated[Literal["checksum", "reset", "compare"], Body(embed=True)],
+    action: Annotated[
+        Literal["checksum", "reset", "compare", "snapshot", "compare_snapshot"],
+        Body(embed=True),
+    ],
     baseline: Annotated[dict[str, str] | None, Body(embed=True)] = None,
+    canonical: Annotated[bool, Body(embed=True)] = False,
+    allow_quant_error: Annotated[bool, Body(embed=True)] = False,
 ) -> JSONResponse:
-    """Checksum, reset, or compare model weights against a baseline."""
-    client = engine_client(raw_request)
-    if action == "reset":
-        await client.collective_rpc("reset_weights")
-        return JSONResponse(content={"status": "reset"})
+    """Checksum, reset, snapshot, or compare model weights."""
+    if canonical and action not in ("checksum", "compare"):
+        raise HTTPException(
+            status_code=HTTPStatus.BAD_REQUEST.value,
+            detail="canonical=true is only supported for 'checksum' and 'compare'",
+        )
+    if allow_quant_error and action != "compare_snapshot":
+        raise HTTPException(
+            status_code=HTTPStatus.BAD_REQUEST.value,
+            detail="allow_quant_error=true requires action='compare_snapshot'",
+        )
+    if baseline is not None and action != "compare":
+        raise HTTPException(
+            status_code=HTTPStatus.BAD_REQUEST.value,
+            detail="baseline is only supported for action='compare'",
+        )
     if action == "compare" and baseline is None:
         raise HTTPException(
             status_code=HTTPStatus.BAD_REQUEST.value,
             detail="action='compare' requires a 'baseline' object",
         )
 
-    checksums = await _weight_checksums(client)
+    client = engine_client(raw_request)
+    if action == "reset":
+        await client.collective_rpc("reset_weights")
+        return JSONResponse(content={"status": "reset"})
+    if action == "snapshot":
+        await client.snapshot_weights()
+        return JSONResponse(content={"status": "snapshot"})
+    if action == "compare_snapshot":
+        details = await _compare_weight_snapshot(
+            client, allow_quant_error=allow_quant_error
+        )
+        return JSONResponse(
+            content={
+                "match": not details,
+                "mismatches": sorted(details),
+                "details": details,
+                "comparison_mode": "snapshot",
+                "allow_quant_error": allow_quant_error,
+            }
+        )
+
+    checksums = await _weight_checksums(client, canonical=canonical)
     if action == "checksum":
-        return JSONResponse(content={"checksums": checksums})
+        content: dict[str, Any] = {"checksums": checksums}
+        if canonical:
+            content["canonical"] = True
+        return JSONResponse(content=content)
     assert baseline is not None
-    return JSONResponse(content=_compare(checksums, baseline))
+    result = _compare(checksums, baseline)
+    if canonical:
+        result["canonical"] = True
+    return JSONResponse(content=result)
 
 
-async def _weight_checksums(client: EngineClient) -> dict[str, str]:
+async def _weight_checksums(
+    client: EngineClient, *, canonical: bool = False
+) -> dict[str, str]:
+    workers = (
+        await client.compute_weight_checksums(canonical=True)
+        if canonical
+        else await client.compute_weight_checksums()
+    )
     checksums: dict[str, str] = {}
-    for worker_checksums in await client.compute_weight_checksums():
+    for worker_checksums in workers:
         if duplicates := checksums.keys() & worker_checksums.keys():
             raise HTTPException(
                 status_code=HTTPStatus.INTERNAL_SERVER_ERROR.value,
@@ -271,6 +321,21 @@ async def _weight_checksums(client: EngineClient) -> dict[str, str]:
             )
         checksums.update(worker_checksums)
     return checksums
+
+
+async def _compare_weight_snapshot(
+    client: EngineClient, *, allow_quant_error: bool = False
+) -> dict[str, dict[str, float | int | None]]:
+    workers = await client.compare_weight_snapshot(allow_quant_error=allow_quant_error)
+    details: dict[str, dict[str, float | int | None]] = {}
+    for worker_details in workers:
+        if duplicates := details.keys() & worker_details.keys():
+            raise HTTPException(
+                status_code=HTTPStatus.INTERNAL_SERVER_ERROR.value,
+                detail=f"Duplicate weight snapshot keys: {sorted(duplicates)}",
+            )
+        details.update(worker_details)
+    return details
 
 
 def _compare(checksums: dict[str, str], baseline: dict[str, str]) -> dict[str, Any]:

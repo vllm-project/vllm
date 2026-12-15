@@ -13,13 +13,41 @@ Enable it with `VLLM_SERVER_DEV_MODE=1`. All operations use
 | Request | Response |
 | --- | --- |
 | `{"action": "checksum"}` | `{"checksums": {key: sha256_hex}}` |
+| `{"action": "checksum", "canonical": true}` | `{"checksums": {key: sha256_hex}, "canonical": true}` |
 | `{"action": "reset"}` | `{"status": "reset"}` |
 | `{"action": "compare", "baseline": {key: sha256_hex}}` | `{"match": bool, "mismatches": [key]}` |
+| `{"action": "compare", "baseline": {key: sha256_hex}, "canonical": true}` | `{"match": bool, "mismatches": [key], "canonical": true}` |
+| `{"action": "snapshot"}` | `{"status": "snapshot"}` |
+| `{"action": "compare_snapshot", "allow_quant_error": bool}` | `{"match": bool, "mismatches": [key], "details": {...}, "comparison_mode": "snapshot", "allow_quant_error": bool}` |
 
 Keys have the form `dp{dp}:pp{pp}:pcp{pcp}:tp{tp}:{tensor_name}`, so each
 shard is checked separately. All actions cover the target model's parameters,
-which is what weight loading writes; `reset` zeroes them. The endpoint keeps no
-state, so the caller holds the baseline. Invalid requests return HTTP 400.
+which is what weight loading writes; `reset` zeroes them. Default `checksum`
+and `compare` keep no server state, so the caller holds the baseline. Invalid
+requests return HTTP 400.
+
+## Low-precision weight checks
+
+For quantized models (currently block-scaled FP8 linear and MoE layers with
+FP32, E8M0, or DeepGEMM packed `int32` UE8M0 scales), two opt-in modes handle
+representation and requantization differences:
+
+- **Canonical dequantized checksums (`"canonical": true`)**: Keeps the
+  stateless checksum map contract while streaming block-FP8 `(weight,
+  weight_scale_inv)` pairs through their canonical BF16 dequantized values.
+  Equivalent scale encodings (for example FP32 vs. E8M0 vs. packed `int32`
+  UE8M0) produce identical digests; scale parameters are folded into their
+  parent weight key.
+- **Snapshot ULP comparison (`action="snapshot"` + `action="compare_snapshot"`)**:
+  Captures a host `mmap`-backed reference snapshot on each worker (released
+  automatically once `compare_snapshot` passes) and compares chunks in
+  dequantized space. With `"allow_quant_error": true`, block-FP8 elements
+  within the combined two-sided FP8 ULP bound pass while NaNs, corruption, and
+  any difference on unquantized parameters still fail.
+
+Unsupported packed quantization methods (such as NVFP4, MXFP4, Marlin-repacked
+FP8, or TP-split block-FP8 MoE scales) raise `NotImplementedError` in canonical
+and snapshot modes rather than silently comparing raw bytes.
 
 ## RL weight-update check
 

@@ -313,8 +313,20 @@ class EngineClient(ABC):
         """Perform a collective RPC call to the given path."""
         raise NotImplementedError
 
-    async def compute_weight_checksums(self) -> list[dict[str, str]]:
+    async def compute_weight_checksums(
+        self, *, canonical: bool = False
+    ) -> list[dict[str, str]]:
         """Return rank-qualified weight digests from every worker of every engine."""
+        raise NotImplementedError
+
+    async def snapshot_weights(self) -> None:
+        """Capture a host weight snapshot on every worker of every engine."""
+        raise NotImplementedError
+
+    async def compare_weight_snapshot(
+        self, *, allow_quant_error: bool = False
+    ) -> list[dict[str, dict[str, float | int | None]]]:
+        """Compare current weights against the captured snapshot on every worker."""
         raise NotImplementedError
 
     async def handle_fault(

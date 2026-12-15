@@ -244,6 +244,49 @@ def test_dplb_weight_checksums_gather_every_engine():
     ]
 
 
+def test_dplb_canonical_checksum_and_snapshot_gather_every_engine():
+    client = _make_dplb_client(num_engines=2)
+    seen: list[tuple[str, tuple, int]] = []
+
+    async def call_utility(method, *args, engine):
+        seen.append((method, args, engine[0]))
+        if method == "compute_weight_checksums":
+            return [{f"dp{engine[0]}:tp0:w": "canon"}]
+        if method == "snapshot_weights":
+            return [None]
+        if method == "compare_weight_snapshot":
+            return [
+                {
+                    f"dp{engine[0]}:tp0:w": {
+                        "max_abs_err": 0.1,
+                        "mean_abs_err": 0.01,
+                        "num_exceed": 1,
+                    }
+                }
+            ]
+        raise AssertionError(f"unexpected {method}")
+
+    client._call_utility_async = call_utility  # type: ignore[method-assign]
+    canon = asyncio.run(client.compute_weight_checksums_async(canonical=True))
+    assert [key for worker in canon for key in worker] == ["dp0:tp0:w", "dp1:tp0:w"]
+    asyncio.run(client.snapshot_weights_async())
+    mismatches = asyncio.run(
+        client.compare_weight_snapshot_async(allow_quant_error=True)
+    )
+    assert [key for worker in mismatches for key in worker] == [
+        "dp0:tp0:w",
+        "dp1:tp0:w",
+    ]
+    assert seen == [
+        ("compute_weight_checksums", (True,), 0),
+        ("compute_weight_checksums", (True,), 1),
+        ("snapshot_weights", (), 0),
+        ("snapshot_weights", (), 1),
+        ("compare_weight_snapshot", (True,), 0),
+        ("compare_weight_snapshot", (True,), 1),
+    ]
+
+
 def test_dplb_late_interaction_sticky_routing():
     client = _make_dplb_client()
 

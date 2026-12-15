@@ -1378,8 +1378,22 @@ class AsyncLLM(EngineClient):
     async def is_sleeping(self) -> bool:
         return await self.engine_core.is_sleeping_async()
 
-    async def compute_weight_checksums(self) -> list[dict[str, str]]:
-        return await self.engine_core.compute_weight_checksums_async()
+    async def compute_weight_checksums(
+        self, *, canonical: bool = False
+    ) -> list[dict[str, str]]:
+        return await self.engine_core.compute_weight_checksums_async(
+            canonical=canonical
+        )
+
+    async def snapshot_weights(self) -> None:
+        await self.engine_core.snapshot_weights_async()
+
+    async def compare_weight_snapshot(
+        self, *, allow_quant_error: bool = False
+    ) -> list[dict[str, dict[str, float | int | None]]]:
+        return await self.engine_core.compare_weight_snapshot_async(
+            allow_quant_error=allow_quant_error
+        )
 
     async def add_lora(self, lora_request: LoRARequest) -> bool:
         """Load a new LoRA adapter into the engine for future requests."""

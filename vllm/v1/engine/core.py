@@ -1242,8 +1242,23 @@ class EngineCore:
     def execute_dummy_batch(self):
         self.model_executor.execute_dummy_batch()
 
-    def compute_weight_checksums(self) -> list[dict[str, str]]:
-        return self.collective_rpc("compute_weight_checksums")
+    def compute_weight_checksums(self, canonical: bool = False) -> list[dict[str, str]]:
+        if not canonical:
+            return self.collective_rpc("compute_weight_checksums")
+        return self.collective_rpc(
+            "compute_weight_checksums", kwargs={"canonical": True}
+        )
+
+    def snapshot_weights(self) -> list[None]:
+        return self.collective_rpc("snapshot_weights")
+
+    def compare_weight_snapshot(
+        self, allow_quant_error: bool = False
+    ) -> list[dict[str, dict[str, float | int | None]]]:
+        return self.collective_rpc(
+            "compare_weight_snapshot",
+            kwargs={"allow_quant_error": allow_quant_error},
+        )
 
     def add_lora(self, lora_request: LoRARequest) -> bool:
         return self.model_executor.add_lora(lora_request)

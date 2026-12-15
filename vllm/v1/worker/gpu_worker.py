@@ -77,6 +77,7 @@ from vllm.model_executor.model_loader.base_loader import (
     unbind_model_loader,
 )
 from vllm.model_executor.model_loader.weight_checksum import (
+    WeightSnapshot,
     compute_tensor_digests,
     zero_weights,
 )
@@ -420,10 +421,31 @@ class Worker(WorkerBase):
         tp = get_tp_group().rank_in_group
         return f"dp{dp}:pp{pp}:pcp{pcp}:tp{tp}:"
 
-    def compute_weight_checksums(self) -> dict[str, str]:
+    def compute_weight_checksums(self, canonical: bool = False) -> dict[str, str]:
         prefix = self._weight_checksum_prefix()
-        digests = compute_tensor_digests(self.model_runner.get_model())
+        digests = compute_tensor_digests(
+            self.model_runner.get_model(), canonical=canonical
+        )
         return {prefix + name: digest for name, digest in digests.items()}
+
+    def snapshot_weights(self) -> None:
+        snapshot = getattr(self, "_weight_snapshot", None)
+        if snapshot is None:
+            snapshot = WeightSnapshot()
+            self._weight_snapshot = snapshot
+        snapshot.capture(self.model_runner.get_model())
+
+    def compare_weight_snapshot(
+        self, allow_quant_error: bool = False
+    ) -> dict[str, dict[str, float | int | None]]:
+        snapshot = getattr(self, "_weight_snapshot", None)
+        if snapshot is None or not snapshot.active:
+            raise RuntimeError("No weight snapshot captured; call action='snapshot'")
+        prefix = self._weight_checksum_prefix()
+        mismatches = snapshot.compare(
+            self.model_runner.get_model(), allow_quant_error=allow_quant_error
+        )
+        return {prefix + name: detail for name, detail in mismatches.items()}
 
     def reset_weights(self) -> None:
         zero_weights(self.model_runner.get_model())

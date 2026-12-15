@@ -1526,8 +1526,26 @@ class AsyncMPClient(MPClient):
             "collective_rpc", method, timeout, args, kwargs
         )
 
-    async def compute_weight_checksums_async(self) -> list[dict[str, str]]:
-        per_engine = await self.call_utility_all_async("compute_weight_checksums")
+    async def compute_weight_checksums_async(
+        self, *, canonical: bool = False
+    ) -> list[dict[str, str]]:
+        if not canonical:
+            per_engine = await self.call_utility_all_async("compute_weight_checksums")
+        else:
+            per_engine = await self.call_utility_all_async(
+                "compute_weight_checksums", True
+            )
+        return [worker for workers in per_engine for worker in workers]
+
+    async def snapshot_weights_async(self) -> None:
+        await self.call_utility_all_async("snapshot_weights")
+
+    async def compare_weight_snapshot_async(
+        self, *, allow_quant_error: bool = False
+    ) -> list[dict[str, dict[str, float | int | None]]]:
+        per_engine = await self.call_utility_all_async(
+            "compare_weight_snapshot", allow_quant_error
+        )
         return [worker for workers in per_engine for worker in workers]
 
     async def handle_fault(

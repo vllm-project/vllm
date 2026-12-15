@@ -12,6 +12,7 @@ from vllm.config import ParallelConfig
 from vllm.model_executor import parameter
 from vllm.model_executor.model_loader import weight_checksum
 from vllm.model_executor.model_loader.weight_checksum import (
+    WeightSnapshot,
     compute_tensor_digests,
     zero_weights,
 )
@@ -209,3 +210,102 @@ def test_digests_multi_device_and_non_default_device(monkeypatch):
     assert synced >= {dev0, dev1}
     assert dev1 in bound
     assert got == _serial_digests(model)
+
+
+def _make_fp8_block_model(
+    q: torch.Tensor, scale: torch.Tensor, bias: torch.Tensor | None = None
+) -> nn.Module:
+    from vllm.model_executor.layers.quantization.fp8 import Fp8LinearMethod
+
+    method = Fp8LinearMethod.__new__(Fp8LinearMethod)
+    method.block_quant = True
+    method.use_marlin = False
+    method.weight_block_size = [128, 128]
+
+    model = nn.Module()
+    model.proj = nn.Module()
+    model.proj.quant_method = method
+    model.proj.register_parameter(
+        "weight", nn.Parameter(q.clone(), requires_grad=False)
+    )
+    model.proj.register_parameter(
+        "weight_scale_inv", nn.Parameter(scale.clone(), requires_grad=False)
+    )
+    if bias is not None:
+        model.proj.register_parameter(
+            "bias", nn.Parameter(bias.clone(), requires_grad=False)
+        )
+    return model
+
+
+def test_canonical_digests_match_across_fp8_scale_encodings():
+    torch.manual_seed(0)
+    w_q = torch.randn(128, 128).to(torch.float8_e4m3fn)
+    biased = torch.tensor([[127]], dtype=torch.uint8)
+    s_fp32 = (biased.to(torch.int32) << 23).view(torch.float32)
+    s_e8m0 = biased.view(torch.float8_e8m0fnu)
+    s_packed = torch.cat([biased, torch.zeros(1, 3, dtype=torch.uint8)], dim=-1).view(
+        torch.int32
+    )
+    bias = torch.ones(128, dtype=torch.bfloat16)
+
+    m_fp32 = _make_fp8_block_model(w_q, s_fp32, bias)
+    m_e8m0 = _make_fp8_block_model(w_q, s_e8m0, bias)
+    m_packed = _make_fp8_block_model(w_q, s_packed, bias)
+
+    d_fp32 = compute_tensor_digests(m_fp32, canonical=True)
+    d_e8m0 = compute_tensor_digests(m_e8m0, canonical=True)
+    d_packed = compute_tensor_digests(m_packed, canonical=True)
+
+    assert set(d_fp32) == {"proj.weight", "proj.bias"}
+    assert d_fp32 == d_e8m0 == d_packed
+    # Raw digests still see distinct scale encodings.
+    assert compute_tensor_digests(m_fp32) != compute_tensor_digests(m_packed)
+
+
+def test_weight_snapshot_ulp_tolerance_and_auto_release():
+    torch.manual_seed(0)
+    ref_w = torch.randn(128, 128) * 0.02
+    s1 = (ref_w.abs().amax() / 448.0).reshape(1, 1)
+    s2 = s1 * 1.001
+    q1 = (ref_w / s1).to(torch.float8_e4m3fn)
+    q2 = (ref_w / s2).to(torch.float8_e4m3fn)
+    bias = torch.ones(128, dtype=torch.bfloat16)
+
+    model = _make_fp8_block_model(q1, s1, bias)
+    snap = WeightSnapshot()
+    with pytest.raises(RuntimeError, match="No weight snapshot captured"):
+        snap.compare(model)
+
+    snap.capture(model)
+    assert snap.active
+
+    # Re-quantized weight differs bitwise, so strict compare fails and keeps snapshot.
+    model.proj.weight.data.copy_(q2)
+    model.proj.weight_scale_inv.data.copy_(s2)
+    strict_diff = snap.compare(model, allow_quant_error=False)
+    assert set(strict_diff) == {"proj.weight"}
+    assert strict_diff["proj.weight"]["num_exceed"] == 0
+    assert snap.active
+
+    # With allow_quant_error=True, ULP-bounded diff passes and releases snapshot.
+    assert snap.compare(model, allow_quant_error=True) == {}
+    assert not snap.active
+
+    # Unquantized tensors are never relaxed even when allow_quant_error=True.
+    snap.capture(model)
+    model.proj.bias.data.add_(1.0)
+    bias_diff = snap.compare(model, allow_quant_error=True)
+    assert set(bias_diff) == {"proj.bias"}
+    assert bias_diff["proj.bias"]["num_exceed"] == 128
+
+    # FP8 NaN corruption exceeds tolerance and stays JSON-safe (None for non-finite).
+    model.proj.bias.data.copy_(bias)
+    bad_q = q2.clone().view(torch.uint8)
+    bad_q[0, 0] = 0x7F  # float8_e4m3fn NaN
+    model.proj.weight.data.copy_(bad_q.view(torch.float8_e4m3fn))
+    nan_diff = snap.compare(model, allow_quant_error=True)
+    assert set(nan_diff) == {"proj.weight"}
+    assert nan_diff["proj.weight"]["num_exceed"] >= 1
+    assert nan_diff["proj.weight"]["max_abs_err"] is None
+    snap.clear()

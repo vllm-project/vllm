@@ -14309,10 +14309,108 @@ async fn weight_checker_route_rejects_invalid_requests_before_engine_calls() {
         json!({"action": "frobnicate"}),
         json!({"action": "compare"}),
         json!({"action": "compare", "baseline": {"k": 1}}),
+        json!({"action": "compare", "baseline": {"k": "1"}, "allow_quant_error": true}),
+        json!({"action": "reset", "canonical": true}),
+        json!({"action": "snapshot", "baseline": {"k": "1"}}),
+        json!({"action": "compare_snapshot", "canonical": true}),
     ] {
         let (status, _) = post_json(&mut app, "/weight_checker", body.clone()).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     }
+    engine_task.abort_and_join().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn weight_checker_route_supports_canonical_and_snapshot_comparison() {
+    let (mut app, engine_task) = test_admin_app_with_engine_script(|dealer, push| {
+        boxed_test_future(async move {
+            let workers = Value::Array(vec![Value::Map(vec![(
+                Value::from("tp0:proj.weight"),
+                Value::from("abc"),
+            )])]);
+            let snapshot_diff = Value::Array(vec![Value::Map(vec![(
+                Value::from("tp0:proj.weight"),
+                Value::Map(vec![
+                    (Value::from("max_abs_err"), Value::from(0.25_f64)),
+                    (Value::from("mean_abs_err"), Value::from(0.05_f64)),
+                    (Value::from("num_exceed"), Value::from(3_i64)),
+                ]),
+            )])]);
+            for (method, expected_kwarg, result) in [
+                (
+                    "compute_weight_checksums",
+                    Some(("canonical", Value::from(true))),
+                    workers,
+                ),
+                ("snapshot_weights", None, Value::Array(vec![Value::Nil])),
+                (
+                    "compare_weight_snapshot",
+                    Some(("allow_quant_error", Value::from(true))),
+                    snapshot_diff,
+                ),
+            ] {
+                let utility = recv_engine_message(dealer).await;
+                let payload = decode_value(&utility[1]).expect("decode utility payload");
+                let array = payload.as_array().expect("utility payload array");
+                assert_eq!(array[2], Value::from("collective_rpc"));
+                let rpc_args = array[3].as_array().expect("rpc args");
+                assert_eq!(rpc_args[0], Value::from(method));
+                if let Some((k, v)) = expected_kwarg {
+                    let kwargs = rpc_args[3].as_map().expect("rpc kwargs map");
+                    assert!(
+                        kwargs.iter().any(|(key, val)| key == &Value::from(k) && val == &v),
+                        "missing kwarg {k}={v:?} in {kwargs:?}"
+                    );
+                }
+                let call_id = array[1].as_u64().expect("call id");
+                let envelope = UtilityResultEnvelope::without_type_info(result);
+                send_outputs(push, utility_outputs(call_id, envelope)).await;
+            }
+        })
+    })
+    .await;
+
+    let (status, body) = post_json(
+        &mut app,
+        "/weight_checker",
+        json!({"action": "checksum", "canonical": true}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        body,
+        json!({"checksums": {"tp0:proj.weight": "abc"}, "canonical": true})
+    );
+
+    let (status, body) =
+        post_json(&mut app, "/weight_checker", json!({"action": "snapshot"})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, json!({"status": "snapshot"}));
+
+    let (status, body) = post_json(
+        &mut app,
+        "/weight_checker",
+        json!({"action": "compare_snapshot", "allow_quant_error": true}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        body,
+        json!({
+            "match": false,
+            "mismatches": ["tp0:proj.weight"],
+            "details": {
+                "tp0:proj.weight": {
+                    "max_abs_err": 0.25,
+                    "mean_abs_err": 0.05,
+                    "num_exceed": 3
+                }
+            },
+            "comparison_mode": "snapshot",
+            "allow_quant_error": true
+        })
+    );
     engine_task.abort_and_join().await;
 }
 
