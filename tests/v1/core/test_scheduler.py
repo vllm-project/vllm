@@ -7181,7 +7181,7 @@ def test_ec_connector_allocate_encoder_tokens_with_external_load(use_kv_connecto
 
 
 def _save_example_encoder_caches(config: ECTransferConfig, *identifiers: str) -> None:
-    producer_config = dataclasses.replace(config, ec_role="ec_producer")
+    producer_config = dataclasses.replace(config, ec_role="ec_both")
     producer = ECExampleConnector(
         VllmConfig(ec_transfer_config=producer_config),
         ECConnectorRole.WORKER,
