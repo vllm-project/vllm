@@ -5,7 +5,7 @@ meta:
   provider: "DeepSeek"
   description: "DeepSeek V4.1 Flash vision-language MoE (552B backbone; 8B active per prompt token, 16B per output token) combining sliding-window plus compressed sparse attention with a two-level indexer, engram n-gram memory, hyper-connections, and a DSpark multi-token draft head."
   date_added: 2026-09-09
-  date_updated: 2026-12-10
+  date_updated: 2026-12-14
   tasks:
     - text
     - multimodal
@@ -189,6 +189,24 @@ variants:
           - "6144"
           - "--compilation-config"
           - '{"cudagraph_capture_sizes":[1,2,4,6,8,12,16,18,24,32,40,48,64,96,128]}'
+  fp8_1214:
+    # 2026-12-14 weight refresh, opt-in for now: the vllm-ascend overlay pins its
+    # 950DT serve flags (--served-model-name ...-1017) and default preset on
+    # `default`, so rolling `default` forward would break 950DT until it moves.
+    # config.json and the tokenizer files are byte-identical to the launch and
+    # 1017 repos, and the index holds the same 96,085 tensors (510.3 GB), so it
+    # shares their per-GPU memory layout. The repo adds a chat_template.jinja
+    # that DeepSeek marks reference-only; the deepseek_v41 tokenizer mode in
+    # base_args encodes prompts in Python, so it is not used. Its
+    # encoding/encoding.py renders the same prompt text as 1017 and only
+    # changes tokenization: special-token spellings in user text and tool
+    # results encode as ordinary text.
+    model_id: "deepseek-ai/DeepSeek-V4.1-Flash-1214"
+    label: "FP8 (1214)"
+    precision: fp8
+    vram_minimum_gb: 614
+    description: "DeepSeek-V4.1-Flash-1214 (2026-12-14): same mixed MXFP4/MXFP8 format with updated weights — stronger agentic and coding results, and parallel tool calls that cut tool round trips and end-to-end task time."
+    hardware_overrides: *v41_flash_hw_overrides
   fp8:
     # The 2026-09-09 launch checkpoint. No model_id override: it serves the
     # recipe's own repo. Labeled with its date so the pill doesn't read as
@@ -413,8 +431,8 @@ presets:
     label: "AgentX TP"
     hardware: b200
     strategy: single_node_tp
-    # The lane served the 0909 launch checkpoint; 1017 shares its format and memory layout.
-    variants: [fp8, default]
+    # The lane served the 0909 launch checkpoint; 1017 and 1214 share its format and memory layout.
+    variants: [fp8, default, fp8_1214]
     workload: "Agentic (InferenceX AgentX)"
     description: "TP4 for concurrency 4 to 24 with capped decode batches (max-num-active-seqs), prefill admitted on an interval, FlashInfer sparse MLA (FlashMLA at 16) and THP-backed Engram host tables."
     source: { label: "InferenceX #4786", href: "https://github.com/SemiAnalysisAI/InferenceX/pull/4786", key: "dsv41flash-fp4-b200-vllm-agentic-dspark", revision: becc63b53 }
@@ -522,8 +540,8 @@ presets:
     label: "AgentX DEP"
     hardware: b200
     strategy: single_node_dep
-    # The lane served the 0909 launch checkpoint; 1017 shares its format and memory layout.
-    variants: [fp8, default]
+    # The lane served the 0909 launch checkpoint; 1017 and 1214 share its format and memory layout.
+    variants: [fp8, default, fp8_1214]
     workload: "Agentic (InferenceX AgentX)"
     description: "DEP4 at concurrency 66 and DEP8 at 224 to 576: DeepGEMM MegaMoE, FlashMLA MegaAttention, GPU-resident Engram tables shared across DP ranks, and per-point prefill budgets and KV pools, behind a consistent-hash vLLM Router."
     source: { label: "InferenceX #4786", href: "https://github.com/SemiAnalysisAI/InferenceX/pull/4786", key: "dsv41flash-fp4-b200-vllm-agentic-dspark", revision: becc63b53 }
@@ -667,8 +685,8 @@ presets:
     label: "AgentX TP"
     hardware: gb200
     strategy: single_node_tp
-    # The lane served the 0909 launch checkpoint; 1017 shares its format and memory layout.
-    variants: [fp8, default]
+    # The lane served the 0909 launch checkpoint; 1017 and 1214 share its format and memory layout.
+    variants: [fp8, default, fp8_1214]
     workload: "Agentic (InferenceX AgentX)"
     description: "TP4 for concurrency 4 to 16 with capped decode batches (max-num-active-seqs), prefill admitted on an interval, FlashInfer sparse MLA and THP-backed Engram host tables."
     source: { label: "InferenceX #4783", href: "https://github.com/SemiAnalysisAI/InferenceX/pull/4783", key: "dsv41flash-fp4-gb200-vllm-agentic-dspark", revision: 2610b3f }
@@ -753,8 +771,8 @@ presets:
     label: "AgentX DEP"
     hardware: gb200
     strategy: single_node_dep
-    # The lane served the 0909 launch checkpoint; 1017 shares its format and memory layout.
-    variants: [fp8, default]
+    # The lane served the 0909 launch checkpoint; 1017 and 1214 share its format and memory layout.
+    variants: [fp8, default, fp8_1214]
     workload: "Agentic (InferenceX AgentX)"
     description: "DEP4 (TP1 x DP4 + EP4) for concurrency 64 to 256: DeepGEMM MegaMoE, FlashMLA MegaAttention, deep_select indexer top-k, Engram host tables shared across DP ranks, and per-point prefill budgets and KV pools, behind a consistent-hash vLLM Router."
     source: { label: "InferenceX #4783", href: "https://github.com/SemiAnalysisAI/InferenceX/pull/4783", key: "dsv41flash-fp4-gb200-vllm-agentic-dspark", revision: 2610b3f }
@@ -873,8 +891,8 @@ presets:
     label: "AgentX TP4"
     hardware: b300
     strategy: single_node_tp
-    # The lane served the 0909 launch checkpoint; 1017 shares its format and memory layout.
-    variants: [fp8, default]
+    # The lane served the 0909 launch checkpoint; 1017 and 1214 share its format and memory layout.
+    variants: [fp8, default, fp8_1214]
     workload: "Agentic (InferenceX AgentX)"
     description: "TP4 for concurrency 1 to 16 on the specialized decode image: latency-specialized decode steps, THP-backed Engram tables and FlashInfer autotuning."
     source: { label: "InferenceX #4332", href: "https://github.com/SemiAnalysisAI/InferenceX/pull/4332", key: "dsv41flash-fp4-b300-vllm-agentic-dspark", revision: 649dd5a }
@@ -953,8 +971,8 @@ presets:
     label: "AgentX DEP2"
     hardware: b300
     strategy: single_node_dep
-    # The lane served the 0909 launch checkpoint; 1017 shares its format and memory layout.
-    variants: [fp8, default]
+    # The lane served the 0909 launch checkpoint; 1017 and 1214 share its format and memory layout.
+    variants: [fp8, default, fp8_1214]
     workload: "Agentic (InferenceX AgentX)"
     description: "DEP2 for concurrency 8 to 64 with FlashInfer sparse MLA, and with MegaAttention and lazy host-KV offload at 128 and 192, behind a consistent-hash vLLM Router."
     source: { label: "InferenceX #4332", href: "https://github.com/SemiAnalysisAI/InferenceX/pull/4332", key: "dsv41flash-fp4-b300-vllm-agentic-dspark", revision: 649dd5a }
@@ -1289,7 +1307,7 @@ presets:
       the generic Bench action is not an AgentX trace replay. Concurrency labels
       identify the measured workload, while the generated sequence cap controls
       admission and may queue additional sessions. No independent accuracy
-      evaluation was performed at every concurrency or on the 1017 checkpoint.
+      evaluation was performed at every concurrency or on the 1017 or 1214 checkpoints.
 
   mi300x_agentx:
     label: "AgentX TP8 / TP4"
@@ -1436,7 +1454,7 @@ presets:
       the generic Bench action is not an AgentX trace replay. Concurrency labels
       identify the measured workload, while the generated sequence cap controls
       admission and may queue additional sessions. No independent accuracy
-      evaluation was performed at every concurrency or on the 1017 checkpoint.
+      evaluation was performed at every concurrency or on the 1017 or 1214 checkpoints.
 
   # MI355X: the single-node vLLM AgentX lanes of SemiAnalysisAI/InferenceX#5195,
   # one point per benchmark concurrency, on one image. AgentX TP serves the TP
@@ -1449,8 +1467,8 @@ presets:
     label: "AgentX TP"
     hardware: mi355x
     strategy: single_node_tp
-    # The lane served the 0909 launch checkpoint; 1017 shares its format and memory layout.
-    variants: [fp8, default]
+    # The lane served the 0909 launch checkpoint; 1017 and 1214 share its format and memory layout.
+    variants: [fp8, default, fp8_1214]
     workload: "Agentic (InferenceX AgentX)"
     description: "TP8 at concurrency 1 and TP4 at 1 and 2 with resident Engram tables, and TP2 at 1 to 64 with host Engram tables; mono decode on every point, with per-point sequence caps, prefill budgets and graph sizes tuned for AgentX interactivity."
     source: { label: "InferenceX #5195", href: "https://github.com/SemiAnalysisAI/InferenceX/pull/5195", key: "dsv41flash-fp4-mi355x-vllm-agentic-dspark", revision: 66f2a2d57073b65ef20e60d13c5ae5df687fd788 }
@@ -1574,8 +1592,8 @@ presets:
     hardware: mi355x
     strategy: single_node_dep
     # Same checkpoint note as mi355x_agentx: the lane served the 0909 launch
-    # checkpoint, and 1017 shares its format and memory layout.
-    variants: [fp8, default]
+    # checkpoint, and 1017 and 1214 share its format and memory layout.
+    variants: [fp8, default, fp8_1214]
     workload: "Agentic (InferenceX AgentX)"
     description: "Attention DP2 with the MoE tensor-parallel across both ranks and host Engram tables at concurrency 128 to 384, with UMBP KV offload at 256 and 384; DEP8 with MoRI all-to-all, AITER MegaMoE, the amd_kernels routes and the prefill delayer at 256 to 1024. Per-tensor fp8 KV cache, behind a consistent-hash vLLM Router."
     source: { label: "InferenceX #5195", href: "https://github.com/SemiAnalysisAI/InferenceX/pull/5195", key: "dsv41flash-fp4-mi355x-vllm-agentic-dspark-dep8", revision: 66f2a2d57073b65ef20e60d13c5ae5df687fd788 }
@@ -1700,8 +1718,8 @@ presets:
     hardware: mi355x
     strategy: pd_cluster
     # Same checkpoint note as mi355x_agentx: the lane serves the 0909 launch
-    # checkpoint, and 1017 shares its format and memory layout.
-    variants: [fp8, default]
+    # checkpoint, and 1017 and 1214 share its format and memory layout.
+    variants: [fp8, default, fp8_1214]
     workload: "Agentic (InferenceX AgentX)"
     description: "Two or three DEP2 (two DEP4 at 2048) prefill workers, each DP rank its own server with a host-DRAM KV tier, feed one DEP8 decode server with MoRI all-to-all, AITER MegaMoE and the amd_kernels routes, over Mooncake RDMA with a per-tensor FP8 KV cache, behind the ATOMesh router. Worker counts and the router are in the runbook."
     source: { label: "InferenceX #5383", href: "https://github.com/SemiAnalysisAI/InferenceX/pull/5383", key: "dsv41flash-fp4-mi355x-vllm-agentic-dspark-disagg", revision: 22009943e2401e7c5f52797a7ba4941be88fab2c }
@@ -2274,6 +2292,7 @@ guide: |
   | Variant | Checkpoint | Notes |
   |---|---|---|
   | **FP8 (1017)** (default) | [deepseek-ai/DeepSeek-V4.1-Flash-1017](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017) | 2026-10-17 weight update — recommended |
+  | **FP8 (1214)** | [deepseek-ai/DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) | 2026-12-14 weight update |
   | **FP8 (0909)** | [deepseek-ai/DeepSeek-V4.1-Flash](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash) | Launch release (2026-09-09) |
 
   **1017 is the default here.** It is a minor update with the same architecture,
@@ -2285,9 +2304,20 @@ guide: |
   `--tokenizer-mode deepseek_v41` flag already covers. Pick **FP8 (0909)** to reproduce
   earlier results.
 
+  **FP8 (1214)** is the next weight update, with the same architecture, `config.json`
+  and tokenizer. DeepSeek reports agentic and coding gains over 1017 (e.g. Terminal-Bench
+  4.1 39.2 → 61.1, OSWorld V2.1 74.9 → 83.3), and the model now makes parallel tool
+  calls, which cut tool round trips and end-to-end task time at a comparable output
+  length. Its model card recommends `top_p=1.0`. The repo adds a Jinja chat template
+  that DeepSeek marks reference-only; the `--tokenizer-mode deepseek_v41` flag encodes
+  prompts without it. Its reference `encoding.py` renders the same prompt text as 1017
+  and only changes tokenization: special-token spellings in user text and tool results
+  encode as ordinary text. When serving it, use
+  `deepseek-ai/DeepSeek-V4.1-Flash-1214` as the model name in the client examples below.
+
   The verified hardware badges and the measured numbers in the sections below
   (benchmarks, KV offloading validation) were taken on the 0909 launch checkpoint; the
-  1017 weights share its config and footprint but have not been separately re-run.
+  1017 and 1214 weights share its config and footprint but have not been separately re-run.
 
   ## Context length
 
@@ -2728,7 +2758,7 @@ guide: |
   The B300 deployment in [InferenceX #4231](https://github.com/SemiAnalysisAI/InferenceX/pull/4231)
   validated this integration with the original
   [DeepSeek-V4.1-Flash checkpoint](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash).
-  The builder defaults to DeepSeek-V4.1-Flash-1017; that checkpoint was not
+  The builder defaults to DeepSeek-V4.1-Flash-1017; neither it nor 1214 was
   covered by this deployment's validation.
 
   ### Connect the engine and sidecar
@@ -2828,6 +2858,7 @@ guide: |
 
   - [Model card](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash)
   - [DeepSeek-V4.1-Flash-1017 model card](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017)
+  - [DeepSeek-V4.1-Flash-1214 model card](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214)
   - [Technical report](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash/blob/main/DeepSeek_V41_Tech_Report.pdf)
   - [DeepSeek-V4-Flash recipe](/deepseek-ai/DeepSeek-V4-Flash) — the V4 sibling this diverges from
   - [DeepSeek-V3.2-Exp recipe](/deepseek-ai/DeepSeek-V3.2-Exp) — where the indexer first appeared

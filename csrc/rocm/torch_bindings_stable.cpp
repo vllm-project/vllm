@@ -36,6 +36,13 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_rocm_C, rocm_ops) {
       "wvSplitK_int8(Tensor in_a, Tensor in_b, Tensor in_scale, "
       "Tensor? in_bias, int CuCount) -> Tensor");
 
+  // Fused MoE variant of wvSplitK_int4_g for decode: one launch over all
+  // expert blocks, symmetric weights only
+  rocm_ops.def(
+      "fused_moe_wvSplitK_int4_gemm(Tensor a, Tensor w, Tensor scales, "
+      "Tensor! c, Tensor expert_ids, Tensor? sorted_token_ids, "
+      "int block_size_m, int top_k, int CuCount, int group_size) -> ()");
+
   // Custom gemm op for skinny matrix-matrix multiplication
   rocm_ops.def(
       "wvSplitKrc(Tensor in_a, Tensor in_b, Tensor? in_bias, int CuCount) -> "
@@ -59,6 +66,8 @@ STABLE_TORCH_LIBRARY_IMPL(_rocm_C, CUDA, rocm_ops) {
   rocm_ops.impl("wvSplitK", TORCH_BOX(&wvSplitK));
   rocm_ops.impl("wvSplitK_int4_g", TORCH_BOX(&wvSplitK_int4_g));
   rocm_ops.impl("wvSplitK_int8", TORCH_BOX(&wvSplitK_int8));
+  rocm_ops.impl("fused_moe_wvSplitK_int4_gemm",
+                TORCH_BOX(&fused_moe_wvSplitK_int4_gemm));
   rocm_ops.impl("wvSplitKrc", TORCH_BOX(&wvSplitKrc));
   rocm_ops.impl("wvSplitKQ", TORCH_BOX(&wvSplitKQ));
   rocm_ops.impl("swmmacGEMM", TORCH_BOX(&swmmacGEMM));
