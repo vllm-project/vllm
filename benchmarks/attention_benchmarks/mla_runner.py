@@ -13,7 +13,7 @@ from pathlib import Path
 
 import numpy as np
 import torch
-from batch_spec import parse_batch_spec
+from batch_spec import BatchRequest, parse_batch_spec
 from common import (
     BenchmarkResult,
     MockHfConfig,
@@ -35,6 +35,7 @@ from vllm.config import (
 )
 from vllm.logger import init_logger
 from vllm.model_executor.layers.linear import ColumnParallelLinear
+from vllm.v1.attention.backend import CommonAttentionMetadata
 from vllm.v1.attention.backends.mla.prefill.registry import MLAPrefillBackendEnum
 from vllm.v1.attention.backends.mla.sparse_utils import SparseMLAPrefillRoute
 
@@ -374,24 +375,15 @@ def _get_backend_config(backend: str) -> dict:
 # ============================================================================
 
 
-def _build_attention_metadata(
-    requests: list,
+def _build_common_attention_metadata(
+    requests: list[BatchRequest],
     block_size: int,
     device: torch.device,
-    builder_instance,
-) -> tuple:
-    """Build attention metadata from batch requests.
-
-    Args:
-        requests: List of BatchRequest objects
-        block_size: KV cache block size
-        device: Target device
-        builder_instance: Metadata builder instance
-
-    Returns:
-        Tuple of (metadata, kv_cache_num_blocks)
-
-    """
+) -> tuple[CommonAttentionMetadata, int]:
+    """Build shared MLA metadata and return the KV cache block count."""
+    # The benchmark has no draft-token state. As in the GPU runner for such
+    # batches, put short queries first before building any per-request tensors.
+    requests = sorted(requests, key=lambda request: request.q_len)
     q_lens = [r.q_len for r in requests]
     kv_lens = [r.kv_len for r in requests]
     total_q = sum(q_lens)
@@ -436,8 +428,6 @@ def _build_attention_metadata(
     slot_mapping = torch.tensor(slot_mapping_list, dtype=torch.int64, device=device)
 
     # Create CommonAttentionMetadata
-    from vllm.v1.attention.backends.utils import CommonAttentionMetadata
-
     common_attn_metadata = CommonAttentionMetadata(
         num_reqs=len(requests),
         max_query_len=max(q_lens),
@@ -452,14 +442,7 @@ def _build_attention_metadata(
         dcp_local_seq_lens=None,
     )
 
-    # Use the production build() method
-    metadata = builder_instance.build(
-        common_prefix_len=0,
-        common_attn_metadata=common_attn_metadata,
-        fast_build=False,
-    )
-
-    return metadata, current_block
+    return common_attn_metadata, current_block
 
 
 def _create_input_tensors(
@@ -787,20 +770,18 @@ def _run_single_benchmark(
         BenchmarkResult with timing statistics
 
     """
-    # Parse batch spec
     requests = parse_batch_spec(config.batch_spec)
-    q_lens = [r.q_len for r in requests]
-    kv_lens = [r.kv_len for r in requests]
-    total_q = sum(q_lens)
-    max_kv_len = max(kv_lens)
-
-    # Determine block size
     block_size = backend_cfg["block_size"] or config.block_size
-
-    # Build metadata
-    metadata, num_blocks = _build_attention_metadata(
-        requests, block_size, device, builder_instance
+    common_metadata, num_blocks = _build_common_attention_metadata(
+        requests, block_size, device
     )
+    metadata = builder_instance.build(
+        common_prefix_len=0,
+        common_attn_metadata=common_metadata,
+        fast_build=False,
+    )
+    total_q = common_metadata.num_actual_tokens
+    max_kv_len = common_metadata.max_seq_len
 
     # Create KV cache
     if kv_cache_dtype is None:
