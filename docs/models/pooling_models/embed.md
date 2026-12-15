@@ -117,6 +117,7 @@ Some models are supported only via the [Transformers modeling backend](../suppor
 | `KananaVDecideModel` | [Kanana-2-v-decide](../structured_decisions_models.md#kanana-2-v-decide) | T + I | `kakaocorp/kanana-2-v-decide-3b-2611` | | |
 | `LlamaNemotronVLModel` | Llama Nemotron Embedding + SigLIP | T + I | `nvidia/llama-nemotron-embed-vl-1b-v2` | | |
 | `LlavaNextForConditionalGeneration`<sup>C</sup> | LLaVA-NeXT-based | T / I | `royokong/e5-v` | | ✅︎ |
+| `MistralContrastiveModel` | Mistral Multimodal Embed (Clipstral) | T / I / V | `mistralai/Mistral-Multimodal-Embed-1B` | | |
 | `Phi3VForCausalLM`<sup>C</sup> | Phi-3-Vision-based | T + I | `TIGER-Lab/VLM2Vec-Full` | | ✅︎ |
 | `Qwen3VLForConditionalGeneration`<sup>C</sup> (see note) | Qwen3-VL | T + I + V | `Qwen/Qwen3-VL-Embedding-2B`, etc. | ✅︎ | ✅︎ |
 | `SiglipModel` | SigLIP, SigLIP2 | T / I | `google/siglip-base-patch16-224`, `google/siglip2-base-patch16-224` | | |
