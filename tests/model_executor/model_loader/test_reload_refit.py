@@ -589,8 +589,6 @@ REFIT_CASES = [
         # the cut downloads 24 GB before the engines start
         marks=(*NIGHTLY, CUT_TIMEOUT),
         reduce=(4, 32),
-        # the GDN conv1d loader's `view` is not traced as one
-        fallbacks={r".*\.linear_attn\.conv1d\.weight": "applies view.default to it"},
     ),
     # two GPUs
     RefitCase("deepseek-v3", "fp8", DEEPSEEK_V3_FP8, TP2),
