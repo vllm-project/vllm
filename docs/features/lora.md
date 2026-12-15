@@ -492,7 +492,7 @@ vllm serve ibm-granite/granite-speech-3.3-2b \
     --max-lora-rank 64
 ```
 
-Note: Default multimodal LoRAs are currently only available for `.generate` and chat completions.
+Note: Default multimodal LoRAs are currently only available for `.generate` and chat completions. With `--enable-scale-out`, `/v1/chat/completions/render` returns the adapter's name as `model`, so `/inference/v1/generate` applies it too.
 
 ## Sequence-Classification LoRA Adapters
 

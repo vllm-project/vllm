@@ -98,6 +98,8 @@ def _build_serving_render(monkeypatch: pytest.MonkeyPatch) -> ServingRender:
         renderer
     )
     serving.online_renderer.parser = None
+    serving.models = MagicMock(lora_requests={})
+    serving.models.is_base_model.return_value = True
     monkeypatch.setattr(serving, "_check_model", AsyncMock(return_value=None))
     return serving
 
