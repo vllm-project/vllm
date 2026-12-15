@@ -24,6 +24,7 @@ from vllm.entrypoints.rl.offline import RLOfflineMixin
 from vllm.lora.layers import BaseLayerWithLoRA
 from vllm.model_executor.model_loader.reload import start_reload
 from vllm.model_executor.model_loader.reload.inplace import get_parameter_for_reload
+from vllm.v1.engine.async_llm import AsyncLLM
 from vllm.v1.engine.core import EngineCore
 from vllm.v1.serial_utils import run_method
 from vllm.v1.worker import gpu_worker
@@ -490,6 +491,26 @@ def test_checker_snapshot_validates_worker_membership_and_checksums(monkeypatch)
 
     workers[1] = workers[0]
     assert core.get_weight_checker_snapshot(True) is None
+
+
+@pytest.mark.asyncio
+async def test_async_llm_checker_snapshot_rejects_missing_engine_result():
+    class SnapshotClient:
+        def get_engine_ranks(self):
+            return [0, 1]
+
+        async def call_utility_all_async(self, method, include_checksums):
+            assert method == "get_weight_checker_snapshot"
+            assert include_checksums is False
+            return [{"dp_rank": 0, "snapshot_id": "snapshot-0", "checksums": {}}]
+
+        def shutdown(self, **kwargs):
+            pass
+
+    llm = object.__new__(AsyncLLM)
+    llm.engine_core = SnapshotClient()
+
+    assert await AsyncLLM.get_weight_checker_snapshot(llm, False) is None
 
 
 def test_failed_target_post_hook_keeps_identity_unavailable():

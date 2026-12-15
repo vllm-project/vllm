@@ -1401,6 +1401,8 @@ class AsyncLLM(EngineClient):
         snapshots = await self.engine_core.call_utility_all_async(
             "get_weight_checker_snapshot", include_checksums
         )
+        if len(snapshots) != len(ranks):
+            return None
         if self.engine_core.get_engine_ranks() != ranks or any(
             snapshot is None or snapshot["dp_rank"] != rank
             for rank, snapshot in zip(ranks, snapshots, strict=True)
