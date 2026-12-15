@@ -59,6 +59,9 @@ from vllm.config.cache import CacheDType
 from vllm.distributed import get_pcp_group, get_tensor_model_parallel_world_size
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
+from vllm.model_executor.layers.attention.kv_transfer_utils import (
+    maybe_transfer_kv_layer,
+)
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.quantization import QuantizationConfig
@@ -1132,6 +1135,23 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
 
         # MLA attention writes into the pre-allocated `out` buffer
         # ([num_tokens, padded_heads, head_dim]).
+        if current_platform.is_cuda():
+            # SWA identifies every layer, including compressed-KV consumers.
+            self._forward_mqa_with_kv_transfer(
+                q, kv, positions, out, self.swa_cache_layer.prefix
+            )
+        else:
+            self.forward_mqa(q, kv, positions, out)
+
+    @maybe_transfer_kv_layer
+    def _forward_mqa_with_kv_transfer(
+        self,
+        q: torch.Tensor,
+        kv: torch.Tensor,
+        positions: torch.Tensor,
+        out: torch.Tensor,
+        layer_name: str,
+    ) -> None:
         self.forward_mqa(q, kv, positions, out)
 
     def _fused_qnorm_rope_kv_insert(

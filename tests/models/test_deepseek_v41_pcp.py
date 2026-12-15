@@ -341,6 +341,37 @@ def test_pcp_nixl_pull_config(default_vllm_config, overrides, pp_size, error):
             model_module._validate_pcp_kv_transfer(config)
 
 
+@pytest.mark.parametrize(
+    "extra,overrides,is_cuda,accepted",
+    [
+        ({}, {}, True, True),
+        ({"transfer_mode": "layerwise"}, {}, True, True),
+        ({}, {}, False, False),
+        ({}, {"kv_buffer_device": "cpu"}, True, False),
+        ({}, {"kv_connector_module_path": "custom_connector"}, True, False),
+    ],
+    ids=["default", "layerwise", "non-cuda", "cpu-buffer", "custom-connector"],
+)
+def test_pcp_mooncake_config(
+    default_vllm_config, monkeypatch, extra, overrides, is_cuda, accepted
+):
+    config = default_vllm_config
+    config.parallel_config.prefill_context_parallel_size = 2
+    config.kv_transfer_config = KVTransferConfig(
+        kv_connector="MooncakeConnector",
+        kv_role="kv_producer",
+        kv_connector_extra_config=extra,
+        **({"kv_buffer_device": "cuda"} | overrides),
+    )
+    monkeypatch.setattr(current_platform, "is_cuda", lambda: is_cuda)
+
+    if accepted:
+        model_module._validate_pcp_kv_transfer(config)
+    else:
+        with pytest.raises(NotImplementedError, match="MooncakeConnector on CUDA"):
+            model_module._validate_pcp_kv_transfer(config)
+
+
 def _rocm_pcp_config():
     return SimpleNamespace(
         model_config=SimpleNamespace(hf_config=SimpleNamespace()),

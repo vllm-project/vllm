@@ -5244,6 +5244,13 @@ class MooncakeConnectorWorker:
     def _physical_blocks_for_group(self, group: "KVCacheGroup") -> int:
         if issubclass(group.manager_cls, (MambaManager, CircularBufferManager)):
             return 1
+        # Block-outer cache views keep the manager's pages intact, even when
+        # another group has a different block size.
+        if (
+            current_platform.is_cuda()
+            and self.cache_config.get_resolved_kv_cache_layout().is_block_outermost
+        ):
+            return 1
         if group.block_size % self.block_size:
             raise ValueError("Group block size must divide into kernel blocks")
         return group.block_size // self.block_size

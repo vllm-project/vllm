@@ -232,17 +232,24 @@ def _validate_pcp_kv_transfer(vllm_config: VllmConfig) -> None:
     from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
     from vllm.distributed.kv_transfer.kv_connector.v1.nixl import NixlPullConnector
 
+    is_cuda_mooncake = (
+        kv_transfer_config.kv_connector == "MooncakeConnector"
+        and current_platform.is_cuda()
+    )
     if (
         kv_transfer_config.kv_connector_module_path is not None
         or kv_transfer_config.kv_buffer_device != "cuda"
-        or KVConnectorFactory.get_connector_class(kv_transfer_config)
-        is not NixlPullConnector
+        or (
+            not is_cuda_mooncake
+            and KVConnectorFactory.get_connector_class(kv_transfer_config)
+            is not NixlPullConnector
+        )
     ):
         raise NotImplementedError(
             "DeepSeek-V4.1 PCP KV transfer requires the built-in NIXL pull "
-            "connector with kv_buffer_device='cuda'."
+            "connector or MooncakeConnector on CUDA with kv_buffer_device='cuda'."
         )
-    if parallel_config.pipeline_parallel_size != 1:
+    if not is_cuda_mooncake and parallel_config.pipeline_parallel_size != 1:
         raise NotImplementedError("DeepSeek-V4.1 PCP with NIXL pull requires PP=1.")
 
 
