@@ -2,12 +2,21 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import copy
+import gc
+import os
+import subprocess
+import sys
+import weakref
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from enum import Enum
+from pathlib import Path
+from typing import Any, cast
 
 import pytest
 from pydantic import TypeAdapter, ValidationError
 
+import vllm.config.utils as config_utils
 from vllm.config import (
     CacheConfig,
     CompilationConfig,
@@ -27,6 +36,7 @@ from vllm.config.utils import (
     get_compile_factors,
     get_field,
     hash_config,
+    hash_config_cached,
     hash_factors,
     is_runtime_default,
     normalize_value,
@@ -619,3 +629,176 @@ def test_assert_runtime_defaults_resolved_skips_foreign_dataclasses():
     read."""
     with pytest.raises(ValueError, match=r"\['size'\]"):
         assert_runtime_defaults_resolved(HFConfigHolder())
+
+
+@dataclass
+class _CountingConfig:
+    tag: int
+    calls: int = 0
+    self_ref: "_CountingConfig | None" = None
+
+    def compile_factors(self) -> dict[str, object]:
+        self.calls += 1
+        return {"tag": self.tag}
+
+
+def test_hash_config_cached_reuses_hash_for_unhashable_and_identity_only_configs():
+    # Mutable @dataclass configs are unhashable (cannot use WeakKeyDictionary)
+    # and must still receive O(1) identity cache hits.
+    cfg = _CountingConfig(1)
+    with pytest.raises(TypeError, match="unhashable"):
+        hash(cfg)
+    expected = hash_config(cfg)
+    assert cfg.calls == 1
+    assert hash_config_cached(cfg) == expected
+    assert cfg.calls == 2
+    assert hash_config_cached(cfg) == expected
+    assert cfg.calls == 2
+
+    c1 = CacheConfig(block_size=16)
+    c2 = CacheConfig(block_size=32)
+    with pytest.raises(TypeError, match="unhashable"):
+        hash(c1)
+    assert hash_config_cached(c1) == hash_config(c1)
+    assert hash_config_cached(c2) == hash_config(c2)
+    assert hash_config_cached(c1) != hash_config_cached(c2)
+
+    # Verify a real CacheConfig actually hits the cache (preserving its snapshot).
+    c1_hash = hash_config_cached(c1)
+    c1.block_size = 64
+    assert hash_config(c1) != c1_hash
+    assert hash_config_cached(c1) == c1_hash
+
+    # Pure identity lookup must never invoke __eq__ or __hash__.
+    class _PoisonEqConfig(_CountingConfig):
+        def __eq__(self, other: object) -> bool:
+            raise AssertionError("__eq__ must not be called")
+
+        def __hash__(self) -> int:
+            raise AssertionError("__hash__ must not be called")
+
+    poison = _PoisonEqConfig(99)
+    poison_hash = hash_config_cached(poison)
+    assert poison_hash == hash_config(poison)
+    assert hash_config_cached(poison) == poison_hash
+    assert poison.calls == 2
+
+    class _FailingConfig:
+        def compile_factors(self) -> dict[str, object]:
+            raise RuntimeError("boom")
+
+    failing = _FailingConfig()
+    with pytest.raises(RuntimeError, match="boom"):
+        hash_config_cached(failing)
+    assert id(failing) not in config_utils._config_hash_cache
+
+
+def test_hash_config_cached_evicts_on_gc_and_skips_non_weakrefable():
+    # Non-cyclic GC eviction.
+    cfg = _CountingConfig(101)
+    key = id(cfg)
+    assert hash_config_cached(cfg) == hash_config(cfg)
+    assert key in config_utils._config_hash_cache
+    del cfg
+    gc.collect()
+    assert key not in config_utils._config_hash_cache
+
+    # Cyclic GC eviction (weakref must not form a strong cycle keeping cfg alive).
+    cyclic = _CountingConfig(202)
+    cyclic_key = id(cyclic)
+    cyclic.self_ref = cyclic
+    assert hash_config_cached(cyclic) == hash_config(cyclic)
+    assert cyclic_key in config_utils._config_hash_cache
+    del cyclic
+    gc.collect()
+    assert cyclic_key not in config_utils._config_hash_cache
+
+    # Non-weakrefable slots=True configs bypass caching without raising or leaking.
+    slotted = NestedConfig(graph_field=7)
+    slotted_key = id(slotted)
+    assert hash_config_cached(slotted) == hash_config(slotted)
+    assert slotted_key not in config_utils._config_hash_cache
+
+
+def test_hash_config_cached_handles_dead_ref_and_delayed_aba_eviction():
+    ephemeral = _CountingConfig(1)
+    dead_ref = weakref.ref(ephemeral)
+    del ephemeral
+    gc.collect()
+    assert dead_ref() is None
+
+    cfg = _CountingConfig(2)
+    key = id(cfg)
+    config_utils._config_hash_cache[key] = (dead_ref, "stale-hash")
+    try:
+        expected = hash_config(cfg)
+        assert hash_config_cached(cfg) == expected
+        live_ref = config_utils._config_hash_cache[key][0]
+        assert live_ref() is cfg
+        assert live_ref.__callback__ is not None
+
+        # Simulate an old weakref's delayed finalizer firing after `cfg` already
+        # reused `key`: it must NOT evict `cfg`'s live entry.
+        evict_cb = cast(
+            Callable[[weakref.ReferenceType[Any]], None], live_ref.__callback__
+        )
+        evict_cb(dead_ref)
+        assert key in config_utils._config_hash_cache
+        calls_before = cfg.calls
+        assert hash_config_cached(cfg) == expected
+        assert cfg.calls == calls_before
+
+        del cfg
+        gc.collect()
+        assert key not in config_utils._config_hash_cache
+    finally:
+        config_utils._config_hash_cache.pop(key, None)
+
+
+def test_hash_config_cached_weakref_eviction_safe_at_interpreter_shutdown():
+    repo_root = str(Path(config_utils.__file__).resolve().parents[2])
+    code = f"""
+import gc
+import sys
+sys.path.insert(0, {repo_root!r})
+import vllm.config.utils as config_utils
+
+class LiveAtExit:
+    def compile_factors(self):
+        return {{"live": True}}
+
+LIVE = LiveAtExit()
+if len(config_utils.hash_config_cached(LIVE)) != 64:
+    raise SystemExit("unexpected live digest")
+
+teardown_obj = LiveAtExit()
+cache_dict = config_utils._config_hash_cache
+teardown_key = id(teardown_obj)
+if len(config_utils.hash_config_cached(teardown_obj)) != 64:
+    raise SystemExit("unexpected teardown digest")
+for name in ("_config_hash_cache", "_evict_config_hash"):
+    if hasattr(config_utils, name):
+        setattr(config_utils, name, None)
+del teardown_obj
+gc.collect()
+if teardown_key in cache_dict:
+    raise SystemExit("entry was not evicted during module teardown")
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        env={**os.environ, "VLLM_LOGGING_LEVEL": "ERROR"},
+        timeout=120,
+    )
+    assert proc.returncode == 0, proc.stderr
+    for stanza in proc.stderr.split("Exception ignored")[1:]:
+        assert not any(
+            marker in stanza
+            for marker in (
+                "_evict_config_hash",
+                "hash_config_cached",
+                "vllm/config/utils.py",
+                "vllm\\config\\utils.py",
+            )
+        ), proc.stderr
