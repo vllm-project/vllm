@@ -298,7 +298,6 @@ if TYPE_CHECKING:
     VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT: int = 480
     VLLM_MOONCAKE_CONNECTOR_TIMEOUT: float = 30.0
     VLLM_ENABLE_CUDAGRAPH_GC: bool = False
-    VLLM_LOOPBACK_IP: str = ""
     VLLM_ALLOW_CHUNKED_LOCAL_ATTN_WITH_HYBRID_KV_CACHE: bool = True
     VLLM_ENABLE_RESPONSES_API_STORE: bool = False
     VLLM_ENABLE_COHERE_API: bool = False
@@ -1311,7 +1310,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # List of quantization kernels that should be disabled, used for testing
     # and performance comparisons. Currently only affects MPLinearKernel
     # selection
-    # (kernels: MacheteLinearKernel, MarlinLinearKernel, ExllamaLinearKernel)
+    # (kernels: MacheteLinearKernel, MarlinLinearKernel, HummingLinearKernel)
     "VLLM_DISABLED_KERNELS": lambda: (
         []
         if "VLLM_DISABLED_KERNELS" not in os.environ
@@ -2150,8 +2149,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_ENABLE_CUDAGRAPH_GC": lambda: bool(
         int(os.getenv("VLLM_ENABLE_CUDAGRAPH_GC", "0"))
     ),
-    # Used to force set up loopback IP
-    "VLLM_LOOPBACK_IP": lambda: os.getenv("VLLM_LOOPBACK_IP", ""),
     # Used to set the process name prefix for vLLM processes.
     # This is useful for debugging and monitoring purposes.
     # The default value is "VLLM".
@@ -2369,7 +2366,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # cache those extra passes are HBM round trips. 0 (the default)
     # derives the cap from that cache size once at first use (256 MiB on
     # MI355X, 128 MiB on MI300X-class parts), with a 256 MiB fallback
-    # where the size cannot be read — see the guard for how it's read.
+    # where the size cannot be read. Hardware without a memory-side cache
+    # has no automatic cap — see the guard for how it's read.
     # The portable device-properties API cannot be used: it exposes only
     # the far smaller L2 (4 MiB on gfx950), which would disable the
     # fastpath on every real lm_head shard. Set a value explicitly to

@@ -6,7 +6,7 @@ meta:
   provider: "Amazon FMR"
   description: "1.1T-parameter MoE (55B active): 256 non-gated ReLU² experts (top-8) + one shared expert with per-expert output RMSNorm, GQA attention with sliding window on 3 of every 4 layers, and a separately released DSpark draft."
   date_added: 2026-12-01
-  date_updated: 2026-12-03
+  date_updated: 2026-12-11
   tasks:
     - text
   performance_headline: "~200 output tok/s/GPU at 100 tok/s/user (1K in / 1K out) with DSpark on two 4-GPU GB300 trays (DP2 x TP4)"
@@ -65,7 +65,7 @@ features:
       mi350x: &rocm_dspark
         args:
           - "--speculative-config"
-          - '{"method":"dspark","model":"Amazon-FMR/Ergo-dspark","num_speculative_tokens":6,"attention_backend":"TRITON_ATTN","draft_sample_method":"probabilistic","rejection_sample_method":"block"}'
+          - '{"method":"dspark","model":"Amazon-FMR/Ergo-dspark","num_speculative_tokens":8,"attention_backend":"ROCM_AITER_FA","draft_sample_method":"probabilistic","rejection_sample_method":"block"}'
       mi355x: *rocm_dspark
 
 opt_in_features: []
@@ -376,7 +376,7 @@ presets:
     variants: [default]
     workload: "Chat / agentic"
     default: true
-    description: "One engine on one 8 x H200 node: attention TP4 and DP2, routed experts EP8 on Marlin (MXFP4 weights), all-gather / reduce-scatter dispatch, one API server per DP rank behind vllm-router, DSpark draft with 8 tokens."
+    description: "One engine on one 8 x H200 node: attention TP4 and DP2, routed experts EP8 on Humming (MXFP4 weights, block-FP8 activations), all-gather / reduce-scatter dispatch, one API server per DP rank behind vllm-router, DSpark draft with 8 tokens."
     select:
       frontend: rust
       features: { tool_calling: true, reasoning: true, spec_decoding: true }
@@ -389,9 +389,6 @@ presets:
       - "2"
       # One API server per DP rank (:8100 and :8101) for vllm-router.
       - "--data-parallel-multi-port-external-lb"
-      # The MegaMoE per-expert norm runs only in the SM100 kernel.
-      - "--moe-backend"
-      - "marlin"
       - "--all2all-backend"
       - "allgather_reducescatter"
       - "--attention-backend"
@@ -416,7 +413,7 @@ presets:
         --worker-startup-timeout-secs 1800
       ```
 
-      One aggregated engine on one 8 x H200 node: attention runs TP4 and DP2, and the routed experts run EP8 on Marlin with the MXFP4 expert weights. Expert dispatch and combine are an all-gather and a reduce-scatter over the 8 GPUs. The KV cache is BF16; FlashInfer decodes on XQA.
+      One aggregated engine on one 8 x H200 node: attention runs TP4 and DP2, and the routed experts run EP8 on Humming with the MXFP4 expert weights and block-FP8 activations, the Hopper stand-in for the MXFP8 activations the experts were trained against. Expert dispatch and combine are an all-gather and a reduce-scatter over the 8 GPUs. The KV cache is BF16; FlashInfer decodes on XQA.
 
       Load balance: `--data-parallel-multi-port-external-lb` starts one API server per DP rank, on :8100 and :8101, and vllm-router >= 0.1.17 `--policy sticky_least_loaded` on :8000 fronts both: a session's first request (keyed by `X-Session-ID`) goes to the DP rank with the fewest active sessions and its later turns stay there, so they reuse that rank's prefix cache. Send a session key on every request, as in `gb300_dep2_tp4`.
 
@@ -431,7 +428,7 @@ notes:
       hardware: [mi350x, mi355x]
       features: [spec_decoding]
     body: |
-      The ROCm configuration uses six draft tokens and Triton attention for the draft. The NVIDIA draft KV pool option is unavailable in this image.
+      The ROCm configuration uses eight draft tokens and AITER FlashAttention for the draft. The NVIDIA draft KV pool option is unavailable in this image.
 
 guide: |
   ## Runtime
