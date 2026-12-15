@@ -102,6 +102,12 @@ class DeepSeekV3ToolParser(ToolParser):
                     model_output,
                     timeout=envs.VLLM_TOOL_PARSE_REGEX_TIMEOUT_SECONDS,
                 )
+                if not function_call_tuples:
+                    return ExtractedToolCallInformation(
+                        tools_called=False,
+                        tool_calls=[],
+                        content=model_output,
+                    )
 
                 tool_calls = []
                 for match in function_call_tuples:

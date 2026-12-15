@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""``adjust_request``: folding tools and JSON schemas into Cohere structural tags."""
+"""`adjust_request`: folding tools and JSON schemas into Cohere structural tags."""
 
 from __future__ import annotations
 
@@ -149,7 +149,7 @@ def parser(tokenizer: MockCohereTokenizer) -> CohereCommandParser:
 
 @pytest.fixture(scope="module")
 def parser_no_model_config(tokenizer: MockCohereTokenizer) -> CohereCommandParser:
-    """Parser with no ``model_config`` (cannot resolve architecture)."""
+    """Parser with no `model_config` (cannot resolve architecture)."""
     parser = make_parser(tokenizer, "cohere_command4")
     assert isinstance(parser, CohereCommandParser)
     return parser
@@ -311,7 +311,7 @@ class TestAdjustRequestFoldFromStructuredOutputs:
         )
 
     def test_responses_request_default_empty_tools(self, parser) -> None:
-        """``ResponsesRequest.tools`` defaults to ``[]``, not ``None``."""
+        """`ResponsesRequest.tools` defaults to `[]`, not `None`."""
         r = ResponsesRequest.model_validate(
             {
                 "input": "hi",
@@ -368,7 +368,7 @@ class TestAdjustRequestFoldFromStructuredOutputs:
         ],
     )
     def test_json_wrong_type_raises(self, construct) -> None:
-        """Non-str / non-dict ``json`` fails at Pydantic validation."""
+        """Non-str / non-dict `json` fails at Pydantic validation."""
         with pytest.raises(ValidationError):
             construct()
 
@@ -480,3 +480,16 @@ class TestCollectToolSchemaDefs:
             [CohereNormalizedTool(name="get_weather", parameters=params)]
         )
         assert params == NESTED_DEFS_PARAMETERS
+
+
+@pytest.mark.parametrize("property_schema", [1, "string", None])
+def test_malformed_tool_property_is_a_validation_error(property_schema):
+    """Invalid client schemas must not escape as server-side RuntimeErrors."""
+    parameters = {"type": "object", "properties": {"city": property_schema}}
+    with pytest.raises(VLLMValidationError, match="tool.*schema") as exc:
+        collect_tool_schema(
+            [CohereNormalizedTool(name="get_weather", parameters=parameters)]
+        )
+    assert exc.value.parameter == "tools"
+    assert isinstance(exc.value.__cause__, RuntimeError)
+    assert parameters == {"type": "object", "properties": {"city": property_schema}}

@@ -17,7 +17,6 @@ from vllm.v1.attention.backends.mla.sparse_utils import (
     triton_convert_req_index_to_global_index,
 )
 from vllm.v1.hisparse.runtime import (
-    FP8_DS_MLA_ROW_BYTES,
     HiSparseCacheHandle,
     HiSparsePrefillStagingPlan,
     create_hisparse_cache_handle,
@@ -44,7 +43,7 @@ class SparseMLAIndexGroup:
         self,
         vllm_config: VllmConfig | None = None,
         *,
-        head_size: int | None = None,
+        row_width: int | None = None,
         kv_cache_dtype: str | None = None,
     ) -> int:
         layer_index = self.num_layers
@@ -116,6 +115,7 @@ class SparseMLAIndexGroup:
         *,
         block_stride_rows: int | None,
         return_valid_counts: bool,
+        idx_mapping: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         num_tokens = logical_topk_indices.shape[0]
         if num_tokens > self.physical_topk_indices.shape[0]:
@@ -127,6 +127,7 @@ class SparseMLAIndexGroup:
                 BLOCK_STRIDE_ROWS=block_stride_rows,
                 NUM_TOPK_TOKENS=logical_topk_indices.shape[1],
                 return_valid_counts=return_valid_counts,
+                idx_mapping=idx_mapping,
             )
 
         physical_topk_indices = self.physical_topk_indices[:num_tokens]
@@ -150,6 +151,7 @@ class SparseMLAIndexGroup:
                     valid_counts_out=(
                         valid_topk_counts if return_valid_counts else None
                     ),
+                    idx_mapping=idx_mapping,
                 )
                 self.physical_topk_ready.record(self.side_stream)
         compute_stream.wait_event(self.physical_topk_ready)
@@ -175,22 +177,20 @@ class HiSparseMLAIndexGroup(SparseMLAIndexGroup):
         self,
         vllm_config: VllmConfig | None = None,
         *,
-        head_size: int | None = None,
+        row_width: int | None = None,
         kv_cache_dtype: str | None = None,
     ) -> int:
         assert vllm_config is not None
-        assert head_size is not None
+        assert row_width is not None
         assert kv_cache_dtype is not None
         layer_index = super().register_layer()
         if self.prefill_stream is None:
             self.prefill_stream = torch.Stream(device=self.logical_topk_indices.device)
         if kv_cache_dtype == "fp8_ds_mla":
-            row_width = FP8_DS_MLA_ROW_BYTES
             kv_dtype = torch.uint8
         else:
             from vllm.utils.torch_utils import kv_cache_dtype_str_to_dtype
 
-            row_width = head_size
             kv_dtype = kv_cache_dtype_str_to_dtype(
                 kv_cache_dtype, vllm_config.model_config
             )
@@ -232,28 +232,29 @@ class HiSparseMLAIndexGroup(SparseMLAIndexGroup):
         num_tokens = logical_topk_indices.shape[0]
         req_id_per_token = attn_metadata.req_id_per_token[:num_tokens]
         if num_tokens > cache.runtime.max_swap_rows or (
-            cache.all_context_pages_resident
+            cache.all_context_pages_on_device
             and cache.num_decode_tokens < cache.num_actual_tokens
         ):
             # Prefill-sized batches do not fit the decode residency workspace.
-            # Non-resident prefills are staged before reaching this path.
-            assert cache.all_context_pages_resident
+            # Prefills that read from host are staged before reaching this path.
+            assert cache.all_context_pages_on_device
             leader = self.cache(0)
             assert leader.view is not None and leader.block_table is not None
             return self._convert_once(
                 layer_index,
                 logical_topk_indices,
                 req_id_per_token,
-                leader.batch_block_table(),
+                leader.block_table,
                 leader.view.block_size,
                 block_stride_rows=leader.view.attention_block_stride,
                 return_valid_counts=return_valid_counts,
+                idx_mapping=leader.runtime.request_state_indices,
             )
-        source_block_table = cache.source_block_table
-        assert source_block_table is not None
-        return cache.swap_in(
+        host_block_table = cache.host_block_table
+        assert host_block_table is not None
+        return cache.resolve_residency(
             req_id_per_token,
-            block_table=source_block_table,
+            block_table=host_block_table,
             logical_topk_indices=logical_topk_indices,
             block_size=attn_metadata.block_size,
             return_valid_counts=return_valid_counts,
@@ -267,24 +268,10 @@ class HiSparseMLAIndexGroup(SparseMLAIndexGroup):
         prefill = attn_metadata.prefill
         staging_plan = prefill.host_staging_plan if prefill is not None else None
         assert staging_plan is not None
-        resident_cache = None
-        if cache.view is not None and cache.block_table is not None:
-            state_indices = cache.runtime.request_state_indices
-            assert state_indices is not None
-            staging_plan.ensure_gpu_sources(
-                cache.block_table,
-                state_indices[attn_metadata.num_decodes :],
-                cache.view.block_size,
-            )
-            resident_cache = cache.view.cache
-        staged_cache = cache.runtime.gather_prefill_cache(
-            kv_cache,
-            staging_plan,
-            resident_cache=resident_cache,
-        )
+        staged_cache = cache.stage_prefill_rows(kv_cache, staging_plan)
         req_ids = attn_metadata.req_id_per_token[attn_metadata.num_decode_tokens :]
-        if attn_metadata.num_decodes > 0:
-            req_ids = req_ids - attn_metadata.num_decodes
+        if staging_plan.first_request > 0:
+            req_ids = req_ids - staging_plan.first_request
         return staged_cache, staging_plan.block_table, req_ids
 
     def _prefill_gather_plan(
@@ -294,14 +281,7 @@ class HiSparseMLAIndexGroup(SparseMLAIndexGroup):
         prefill = attn_metadata.prefill
         plan = prefill.host_staging_plan if prefill is not None else None
         assert plan is not None
-        assert cache.view is not None and cache.block_table is not None
-        state_indices = cache.runtime.request_state_indices
-        assert state_indices is not None
-        plan.ensure_gpu_sources(
-            cache.block_table,
-            state_indices[attn_metadata.num_decodes :],
-            cache.view.block_size,
-        )
+        cache.ensure_prefill_gpu_sources(plan)
         assert plan.gpu_row_ids is not None
         return plan
 
@@ -359,7 +339,7 @@ class SparseMLAIndexGroupBuilder:
         is_index_producing_layer: bool,
         vllm_config: VllmConfig | None = None,
         *,
-        head_size: int | None = None,
+        row_width: int | None = None,
         kv_cache_dtype: str | None = None,
     ) -> tuple[SparseMLAIndexGroup, int]:
         if is_index_producing_layer or self.current_group is None:
@@ -391,7 +371,7 @@ class SparseMLAIndexGroupBuilder:
         group = self.current_group
         group_index = group.register_layer(
             vllm_config,
-            head_size=head_size,
+            row_width=row_width,
             kv_cache_dtype=kv_cache_dtype,
         )
         return group, group_index

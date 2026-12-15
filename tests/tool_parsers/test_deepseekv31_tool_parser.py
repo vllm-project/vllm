@@ -193,7 +193,7 @@ def test_streaming_regex_timeout_is_not_retried_on_later_delta():
     current_text = f"{_TOOL_CALLS_BEGIN}{_TOOL_CALL_BEGIN}foo{_TOOL_SEP}" + '{"x":1}'
     token_ids = [1, 3]
     later_text = current_text + "0"
-    later_token_ids = [1, 3, 3]
+    text_token_ids = [5]
 
     with patch.object(parser, "stream_tool_call_portion_regex", mock_regex):
         first = parser.extract_tool_calls_streaming(
@@ -206,12 +206,12 @@ def test_streaming_regex_timeout_is_not_retried_on_later_delta():
             _timeout_request(),
         )
         second = parser.extract_tool_calls_streaming(
-            later_text,
+            current_text,
             later_text,
             "0",
             token_ids,
-            later_token_ids,
-            [3],
+            token_ids + text_token_ids,
+            text_token_ids,
             _timeout_request(),
         )
 
