@@ -3891,19 +3891,6 @@ class VllmConfig:
             or model_config.is_encoder_decoder
         ):
             unsupported.append("dual batch overlap with multimodal models")
-        if (
-            model_config is not None
-            and getattr(model_config, "runner_type", None) == "pooling"
-        ):
-            unsupported.append("dual batch overlap with pooling models")
-        if (
-            self.speculative_config is not None
-            and getattr(self.speculative_config, "enable_adaptive_verification", False)
-            and parallel_config.enable_expert_parallel
-        ):
-            unsupported.append(
-                "dual batch overlap with adaptive verification and expert parallelism"
-            )
         if model_config is not None and model_config.is_hybrid:
             unsupported.append("dual batch overlap with hybrid models")
         if self.compilation_config.cudagraph_mode == CUDAGraphMode.PIECEWISE:

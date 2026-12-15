@@ -66,7 +66,7 @@ def _parallel_config(tp=4, dp=1, ep=False, dbo=True, schedule=None):
     [
         (4, 1, False, "all-reduce-overlap"),
         (4, 2, False, "dispatch-combine-overlap"),
-        (4, 1, True, "all-reduce-overlap"),
+        (4, 1, True, "dispatch-combine-overlap"),
         (4, 2, True, "dispatch-combine-overlap"),
         (1, 1, False, "dispatch-combine-overlap"),
     ],
@@ -81,9 +81,16 @@ def test_all_reduce_overlap_rejected_outside_single_dp_rank_tp(kwargs):
         _parallel_config(schedule="all-reduce-overlap", **kwargs)
 
 
-def test_explicit_dbo_schedule_is_kept():
-    config = _parallel_config(schedule="dispatch-combine-overlap")
-    assert config.dbo_schedule == "dispatch-combine-overlap"
+@pytest.mark.parametrize(
+    ("ep", "schedule"),
+    [
+        (False, "dispatch-combine-overlap"),
+        (True, "all-reduce-overlap"),
+    ],
+)
+def test_explicit_dbo_schedule_is_kept(ep, schedule):
+    config = _parallel_config(ep=ep, schedule=schedule)
+    assert config.dbo_schedule == schedule
 
 
 def _config(
@@ -93,27 +100,20 @@ def _config(
     spec=False,
     mm=False,
     enc_dec=False,
-    runner_type="generate",
-    adaptive_verification=False,
+    schedule=None,
 ):
-    spec_cfg = (
-        SimpleNamespace(enable_adaptive_verification=adaptive_verification)
-        if (spec or adaptive_verification)
-        else None
-    )
     return SimpleNamespace(
         model_config=SimpleNamespace(
             is_multimodal_model=mm,
             is_encoder_decoder=enc_dec,
             is_hybrid=False,
-            runner_type=runner_type,
             architecture="ErgoForCausalLM",
             hf_text_config=SimpleNamespace(enable_ihc=False),
         ),
         kernel_config=SimpleNamespace(moe_backend="auto"),
-        parallel_config=_parallel_config(tp, dp, ep),
+        parallel_config=_parallel_config(tp, dp, ep, schedule=schedule),
         lora_config=None,
-        speculative_config=spec_cfg,
+        speculative_config=object() if spec else None,
         compilation_config=SimpleNamespace(cudagraph_mode=CUDAGraphMode.FULL),
         is_mm_encoder_only=False,
     )
@@ -125,19 +125,17 @@ def _config(
         # non-EP TP on one DP rank: the vision encoder runs outside the split
         (dict(mm=True), None),
         (dict(spec=True, mm=True), None),
-        # text-only TP+EP on one DP rank (with or without standard spec decode)
-        (dict(ep=True), None),
-        (dict(ep=True, spec=True), None),
+        # text-only TP+EP on one DP rank opting into all-reduce-overlap
+        (dict(ep=True, schedule="all-reduce-overlap"), None),
+        (dict(ep=True, spec=True, schedule="all-reduce-overlap"), None),
         # multimodal + EP, DP>1, or TP=1 stay rejected
         (dict(mm=True, dp=2), "multimodal"),
         (dict(mm=True, ep=True), "multimodal"),
+        (dict(mm=True, ep=True, schedule="all-reduce-overlap"), "multimodal"),
         (dict(mm=True, dp=2, ep=True), "multimodal"),
         (dict(mm=True, tp=1), "multimodal"),
-        # encoder-decoder, pooling/embedding, and adaptive verification + EP stay out
+        # encoder-decoder models stay out under pure TP too
         (dict(enc_dec=True), "multimodal"),
-        (dict(runner_type="pooling"), "pooling"),
-        (dict(ep=True, runner_type="pooling"), "pooling"),
-        (dict(ep=True, adaptive_verification=True), "adaptive verification"),
     ],
 )
 def test_dbo_unsupported_features(kwargs, rejected):
@@ -150,7 +148,7 @@ def test_dbo_unsupported_features(kwargs, rejected):
 
 @pytest.mark.parametrize("backend", ["flashinfer_moe_ep_cutedsl", "deep_gemm_mega_moe"])
 def test_tp_ep_dbo_rejects_backend_owned_communication(backend):
-    cfg = _config(ep=True)
+    cfg = _config(ep=True, schedule="all-reduce-overlap")
     cfg.kernel_config.moe_backend = backend
     cfg.parallel_config.all2all_backend = "allgather_reducescatter"
     bind_passthrough_all2all_backend(backend, cfg.parallel_config)
@@ -159,7 +157,7 @@ def test_tp_ep_dbo_rejects_backend_owned_communication(backend):
 
 
 def test_tp_ep_dbo_ihc_sequence_parallel():
-    cfg = _config(ep=True)
+    cfg = _config(ep=True, schedule="all-reduce-overlap")
     cfg.model_config.architecture = "HYV4ForCausalLM"
     assert not VllmConfig._get_dbo_unsupported_features(cfg)
     cfg.model_config.hf_text_config.enable_ihc = True
@@ -171,7 +169,7 @@ def test_tp_ep_dbo_cuda_residual_sequence_parallel(monkeypatch):
     from vllm import envs
     from vllm.platforms import current_platform
 
-    cfg = _config(ep=True)
+    cfg = _config(ep=True, schedule="all-reduce-overlap")
     cfg.model_config.architecture = "DeepseekV32ForCausalLM"
     monkeypatch.setattr(type(current_platform), "is_cuda", lambda self: True)
     monkeypatch.setattr(envs, "VLLM_RESIDUAL_SP_MIN_TOKENS", 1024)
