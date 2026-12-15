@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Literal, cast
 
 import torch
@@ -12,7 +12,7 @@ from openai.types.chat import (
 
 from vllm import PoolingParams
 from vllm.exceptions import VLLMValidationError
-from vllm.inputs import tokens_input
+from vllm.inputs import TextPrompt, TokensPrompt, tokens_input
 from vllm.logger import init_logger
 from vllm.outputs import PoolingOutput, PoolingRequestOutput
 from vllm.renderers.chat_utils import (
@@ -21,7 +21,6 @@ from vllm.renderers.chat_utils import (
     CustomChatCompletionMessageParam,
     ImageURL,
 )
-from vllm.renderers.params import TokenizeParams
 from vllm.tokenizers.hf import encode_with_special_tokens_mask
 from vllm.utils.collection_utils import chunk_list
 
@@ -37,6 +36,7 @@ from ..types import (
     AnyRenderParam,
     ChunkedEmbeddingMetadata,
     EncodeChatRenderParams,
+    EncodeCMPLRenderParams,
     LateChunkingSlot,
     OfflineEncodeInputsContext,
     OfflineOutputsContext,
@@ -536,13 +536,20 @@ class EmbedIOProcessor(PoolingIOProcessor):
                     truncate_prompt_tokens,
                     truncation_side,
                 )
+            elif truncation_side == "left":
+                return self._get_request_factory_cohere_text_completion(
+                    ctx,
+                    texts,
+                    truncate_prompt_tokens,
+                    truncation_side,
+                    task_prefix=task_prefix,
+                )
             else:
                 return self._get_request_factory_cohere_text_completion(
                     ctx,
                     self._apply_task_instruction(texts, input_type),
                     truncate_prompt_tokens,
                     truncation_side,
-                    task_prefix=task_prefix,
                 )
 
         task_prefix = self._get_task_instruction_prefix(input_type)
@@ -574,18 +581,12 @@ class EmbedIOProcessor(PoolingIOProcessor):
             truncate_prompt_tokens=truncate_prompt_tokens,
             truncation_side=truncation_side,
         )
-        if task_prefix and truncation_side == "left":
-            tok_params = proxy.build_tok_params(
-                self.model_config, self.renderer.default_cmpl_tok_params
-            )
-            token_ids = self._truncate_start_keeping_prefix(
-                texts, task_prefix, tok_params
-            )
-            if token_ids is not None:
-                proxy.input = token_ids
         ctx.request = proxy
         requests = super().get_request_factory_online(ctx)
         ctx.request = request
+        if task_prefix is not None:
+            for render_params in requests:
+                render_params["task_prefix"] = task_prefix
         return requests
 
     def _batch_render_chat(
@@ -645,50 +646,58 @@ class EmbedIOProcessor(PoolingIOProcessor):
             return None
         return self.task_instructions.get(input_type) or None
 
-    def _truncate_start_keeping_prefix(
-        self,
-        texts: list[str],
-        task_prefix: str,
-        tok_params: TokenizeParams,
-    ) -> list[list[int]] | None:
-        """Tokenize `texts`, which start with `task_prefix`, and drop tokens
-        from the start of the user text only, so `truncate="START"` keeps the
-        task instruction and the tokenizer's special tokens.
+    def render(self, render_params: AnyRenderParam) -> PoolingEngineInput:
+        if "task_prefix" not in render_params:
+            return super().render(render_params)
+        return self._render_keeping_task_prefix(
+            cast(EncodeCMPLRenderParams, render_params)
+        )
 
-        Returns `None` to fall back to plain left truncation when the tokenizer
-        gives no special-tokens mask or the prefix alone does not fit.
+    def _render_keeping_task_prefix(
+        self, render_params: EncodeCMPLRenderParams
+    ) -> PoolingEngineInput:
+        """Render a Cohere `truncate="START"` text with its `input_type` prompt,
+        truncating only the text so the prompt and special tokens are kept.
+
+        Both parts go through the renderer's text normalization. Falls back to
+        truncating `prompt + text` when the tokenizer gives no special-tokens
+        mask or the prompt alone does not fit.
         """
+        render_params = render_params.copy()
+        task_prefix = render_params.pop("task_prefix")
+        prompt = cast(TextPrompt, render_params["prompts"])
+        tok_params = render_params["tok_params"]
+        tokenizer = self.renderer.get_tokenizer()
+
+        prefix = tok_params.apply_pre_tokenization(
+            tokenizer, TextPrompt(prompt=task_prefix)
+        )["prompt"]
+        framed = encode_with_special_tokens_mask(
+            tokenizer, prefix, add_special_tokens=tok_params.add_special_tokens
+        )
+        framed_ids = list(framed["input_ids"])
+        mask = framed.get("special_tokens_mask")
         max_length = tok_params.truncate_prompt_tokens
         if max_length is not None and max_length < 0:
             max_length = tok_params.max_truncation_tokens
-        if max_length is None:
-            return None
+        room = -1 if max_length is None else max_length - len(framed_ids)
+        if mask is None or len(mask) != len(framed_ids) or room < 0:
+            render_params["prompts"] = TextPrompt(
+                prompt=task_prefix + prompt["prompt"]
+            ) | {k: v for k, v in prompt.items() if k != "prompt"}
+            return super().render(render_params)
 
-        tokenizer = self.renderer.get_tokenizer()
-        num_prefix = len(tokenizer.encode(task_prefix, add_special_tokens=False))
-        all_token_ids: list[list[int]] = []
-        for text in texts:
-            encoding = encode_with_special_tokens_mask(
-                tokenizer, text, add_special_tokens=tok_params.add_special_tokens
-            )
-            token_ids = list(encoding["input_ids"])
-            mask = encoding.get("special_tokens_mask")
-            if mask is None or len(mask) != len(token_ids):
-                return None
-            if len(token_ids) > max_length:
-                num_lead = next((i for i, m in enumerate(mask) if not m), len(mask))
-                num_tail = next(
-                    (i for i, m in enumerate(reversed(mask)) if not m), len(mask)
-                )
-                head = token_ids[: num_lead + num_prefix]
-                tail = token_ids[len(token_ids) - num_tail :]
-                room = max_length - len(head) - len(tail)
-                if room < 0:
-                    return None
-                body = token_ids[len(head) : len(token_ids) - num_tail]
-                token_ids = head + body[len(body) - room :] + tail
-            all_token_ids.append(token_ids)
-        return all_token_ids
+        text_params = replace(
+            tok_params, truncate_prompt_tokens=room, add_special_tokens=False
+        )
+        text_input = super().render(render_params | {"tok_params": text_params})
+        text_ids = cast(TokensPrompt, text_input["prompts"])["prompt_token_ids"]
+        num_tail = next((i for i, m in enumerate(reversed(mask)) if not m), 0)
+        split = len(framed_ids) - num_tail
+        render_params["prompts"] = TokensPrompt(
+            prompt_token_ids=framed_ids[:split] + text_ids + framed_ids[split:]
+        ) | {k: v for k, v in prompt.items() if k != "prompt"}
+        return super().render(render_params)
 
     def _enforce_cohere_max_tokens(self, ctx: PoolingServeContext) -> None:
         if isinstance(ctx.request, CohereEmbedRequest):

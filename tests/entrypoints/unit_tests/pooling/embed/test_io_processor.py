@@ -2,14 +2,17 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Unit tests for EmbedIOProcessor."""
 
+import json
 from typing import cast, get_args
 
 import pytest
 import torch
 from PIL import Image
 from pydantic import TypeAdapter, ValidationError
+from transformers import BertConfig, BertTokenizerFast
 
 from vllm import PoolingParams
+from vllm.config import DeviceConfig, ModelConfig, VllmConfig
 from vllm.entrypoints.pooling.embed.io_processor import EmbedIOProcessor
 from vllm.entrypoints.pooling.embed.protocol import (
     CohereEmbedRequest,
@@ -29,6 +32,9 @@ from vllm.inputs import mm_input, tokens_input
 from vllm.multimodal.inputs import MultiModalKwargsItems, PlaceholderRange
 from vllm.multimodal.utils import encode_image_url
 from vllm.outputs import PoolingOutput, PoolingRequestOutput
+from vllm.renderers.chat_utils import ChatTemplateConfig
+from vllm.renderers.hf import HfRenderer
+from vllm.tokenizers.hf import get_cached_tokenizer
 
 
 class TestEmbeddingRequestParsing:
@@ -691,3 +697,65 @@ class TestChatMediaIOOptions:
         assert request.build_prompt_extras()["media_io_kwargs"] == {
             "image": {"image_mode": None}
         }
+
+
+def test_cohere_truncate_start_keeps_prompt_and_normalizes_text(tmp_path):
+    """`truncate="START"` drops the start of the text, not the `input_type`
+    prompt, and both still get the model's `do_lower_case` normalization."""
+    BertConfig(
+        architectures=["BertModel"],
+        hidden_size=4,
+        num_attention_heads=1,
+        num_hidden_layers=1,
+        intermediate_size=8,
+    ).save_pretrained(tmp_path)
+    (tmp_path / "sentence_bert_config.json").write_text(
+        json.dumps({"max_seq_length": 32, "do_lower_case": True})
+    )
+    (tmp_path / "config_sentence_transformers.json").write_text(
+        json.dumps({"prompts": {"query": "Query: "}})
+    )
+    words = ["[PAD]", "[UNK]", "[CLS]", "[SEP]", "query", ":", "alpha", "beta", "gamma"]
+    tokenizer = get_cached_tokenizer(
+        BertTokenizerFast(
+            vocab={w: i for i, w in enumerate(words)}, do_lower_case=False
+        )
+    )
+    config = VllmConfig(
+        model_config=ModelConfig(
+            model=str(tmp_path), runner="pooling", dtype="float32", max_model_len=32
+        ),
+        device_config=DeviceConfig(device="cpu"),
+    )
+    renderer = HfRenderer(config, tokenizer=tokenizer)
+    try:
+        processor = EmbedIOProcessor(config, renderer, ChatTemplateConfig())
+        request = CohereEmbedRequest(
+            model="test",
+            texts=["Alpha Beta Gamma"],
+            input_type="query",
+            truncate="START",
+            max_tokens=5,
+        )
+        ctx = PoolingServeContext(
+            request=request,
+            model_name="test",
+            request_id="cohere",
+            pooling_params=processor.create_pooling_params(request),
+            lora_request=None,
+            priorities=0,
+            prompt_extras=None,
+        )
+        (render_params,) = processor.get_request_factory_online(ctx)
+        prompt = processor.render(render_params)["prompts"]
+    finally:
+        renderer.shutdown()
+
+    token_ids = cast(list[int], prompt["prompt_token_ids"])
+    assert tokenizer.convert_ids_to_tokens(token_ids) == [
+        "[CLS]",
+        "query",
+        ":",
+        "gamma",
+        "[SEP]",
+    ]
