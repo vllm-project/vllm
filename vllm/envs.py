@@ -167,6 +167,7 @@ if TYPE_CHECKING:
     VLLM_ROCM_USE_AITER_TRITON_SPARSE_MLA: bool = False
     VLLM_ROCM_USE_AITER_FLYDSL_SPARSE_MLA: bool = False
     VLLM_ROCM_AITER_FLYDSL_SPARSE_MLA_MIN_TOKENS: int = 160
+    VLLM_ROCM_AITER_FA_CP_TOKENS_PER_ITER: int = 32 * 1024
     VLLM_ROCM_USE_AITER_TRITON_ROPE: bool = False
     VLLM_ROCM_USE_AITER_FP8BMM: bool = False
     VLLM_ROCM_USE_AITER_FP4BMM: bool = False
@@ -1489,6 +1490,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # there. 160 is the measured gfx950 crossover for 2048-key rows, H 8..16.
     "VLLM_ROCM_AITER_FLYDSL_SPARSE_MLA_MIN_TOKENS": lambda: int(
         os.getenv("VLLM_ROCM_AITER_FLYDSL_SPARSE_MLA_MIN_TOKENS", "160")
+    ),
+    # Context-token workspace budget per iteration in ROCM_AITER_FA chunked
+    # extend attention (`extend_forward`). Raising this (e.g. 262144 on
+    # 288 GiB MI355X, ~112 MiB workspace) collapses multi-pass 32K KV-gather
+    # + merge_attn_states loops on long prefix-cached extends into 1-2 passes.
+    "VLLM_ROCM_AITER_FA_CP_TOKENS_PER_ITER": lambda: int(
+        os.getenv("VLLM_ROCM_AITER_FA_CP_TOKENS_PER_ITER", str(32 * 1024))
     ),
     # Whether to use aiter rope.
     # By default is disabled.

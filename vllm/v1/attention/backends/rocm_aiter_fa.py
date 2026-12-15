@@ -9,6 +9,7 @@ from typing import ClassVar
 import torch
 
 from vllm import _custom_ops as ops
+from vllm import envs
 from vllm._aiter_ops import rocm_aiter_ops
 from vllm.config import (
     VllmConfig,
@@ -52,7 +53,15 @@ from vllm.v1.kv_cache_interface import (
 logger = init_logger(__name__)
 
 _PARTITION_SIZE_ROCM = 256
-_CP_TOKENS_PER_ITER_ROCM = 32 * 1024
+
+
+def _cp_tokens_per_iter_rocm() -> int:
+    val = envs.VLLM_ROCM_AITER_FA_CP_TOKENS_PER_ITER
+    if val <= 0:
+        raise ValueError(
+            f"VLLM_ROCM_AITER_FA_CP_TOKENS_PER_ITER must be > 0, got {val}"
+        )
+    return val
 
 
 def _uses_fast_verify(vllm_config: VllmConfig | None, kv_cache_dtype: str) -> bool:
@@ -728,7 +737,7 @@ class AiterFlashAttentionMetadataBuilder(
             None
             if self.fp8_extend_query
             else torch.empty(
-                [2, _CP_TOKENS_PER_ITER_ROCM, self.num_heads_kv, self.headdim],
+                [2, _cp_tokens_per_iter_rocm(), self.num_heads_kv, self.headdim],
                 dtype=self.model_config.dtype,
                 device=device,
             )
@@ -986,7 +995,9 @@ class AiterFlashAttentionMetadataBuilder(
 
             # Split the workspace only among extends that have context to read.
             num_extends_with_context = max(int((computed_kv_lens > 0).sum()), 1)
-            max_context_chunk = _CP_TOKENS_PER_ITER_ROCM // num_extends_with_context
+            max_context_chunk = max(
+                _cp_tokens_per_iter_rocm() // num_extends_with_context, 1
+            )
             num_chunks = (
                 0
                 if self.fp8_extend_query or self.all_layers_sliding_window
