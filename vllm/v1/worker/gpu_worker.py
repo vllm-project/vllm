@@ -329,7 +329,8 @@ class Worker(WorkerBase):
         if draft_names and not any(fnmatch_filter(draft_names, p) for p in patterns):
             logger.warning_once(
                 "Level 2 sleep discards draft model weights; reload_weights "
-                "restores only the target. Unless the draft is updated "
+                "restores only a draft stored in the target's checkpoint "
+                "(e.g. MTP). Unless the draft is updated "
                 "separately, set --sleep-preserve-parameter-names 'draft.*' "
                 "to keep them."
             )
@@ -1965,6 +1966,11 @@ class Worker(WorkerBase):
         if model_runner := getattr(self, "model_runner", None):
             unbind_model_loader(getattr(model_runner, "model", None))
             model_runner.shutdown()
+
+        # Finish communicator retirement before distributed shutdown. Release
+        # model-runner graphs first because live graphs can block NCCL abort.
+        if (worker_sentinel := getattr(self, "worker_sentinel", None)) is not None:
+            worker_sentinel.shutdown()
 
         # Release kept-alive cumem pools while the pluggable allocator wrappers
         # and callbacks are still alive, so MemPool teardown is not deferred to
