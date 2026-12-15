@@ -513,6 +513,88 @@ def test_composed_override_is_picklable():
     assert out.num_hidden_layers == 1
 
 
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("target_hf_overrides", [None, {}, {"num_hidden_layers": 1}])
+def test_draft_without_arch_rewrite_gets_no_target_only_overrides(
+    target_hf_overrides,
+):
+    """With the arch rewrite off and no override that reaches the draft, the
+    draft `ModelConfig` gets the default `{}`."""
+    composed = SpeculativeConfig.compose_draft_hf_overrides(
+        target_hf_overrides, rewrite_architecture=False
+    )
+    assert composed == {}
+
+
+@pytest.mark.cpu_test
+def test_draft_without_arch_rewrite_gets_rope_overrides_only():
+    """A draft that keeps its architecture still takes the target's rope keys."""
+    composed = SpeculativeConfig.compose_draft_hf_overrides(
+        {"num_hidden_layers": 1, "rope_parameters": _YARN_ROPE_PARAMETERS},
+        rewrite_architecture=False,
+    )
+    hf_config = composed(_make_hf_config(model_type="deepseek_v3"))
+    assert hf_config.architectures == ["LlamaForCausalLM"]
+    assert hf_config.model_type == "deepseek_v3"
+    assert getattr(hf_config, "num_hidden_layers", None) != 1
+    assert hf_config.rope_parameters["rope_type"] == "yarn"
+
+
+@pytest.mark.cpu_test
+def test_draft_without_arch_rewrite_gets_callable_override_only():
+    """The target's callable transform reaches the draft as is: after the arch
+    rewrite when there is one, and on its own when there is not."""
+    composed = SpeculativeConfig.compose_draft_hf_overrides(
+        _module_level_shrink, rewrite_architecture=False
+    )
+    assert isinstance(composed, functools.partial)
+    out = composed(_make_hf_config(model_type="deepseek_v3"))
+    assert out.num_hidden_layers == 1
+    assert out.architectures == ["LlamaForCausalLM"]
+    assert out.model_type == "deepseek_v3"
+
+
+# A full Qwen3.5 checkpoint, which ships with the target's own MTP layer.
+QWEN3_5 = "Qwen/Qwen3.5-0.8B"
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    ("method", "resolved_method", "speculator", "architecture"),
+    [
+        # Without a method, what the checkpoint is rewritten to is how the
+        # MTP head is detected.
+        (None, "mtp", "MTPSpeculatorConfig", "Qwen3_5MTP"),
+        ("mtp", "mtp", "MTPSpeculatorConfig", "Qwen3_5MTP"),
+        (
+            "draft_model",
+            "draft_model",
+            "StandaloneARSpeculatorConfig",
+            "Qwen3_5ForConditionalGeneration",
+        ),
+    ],
+    ids=["detected-mtp", "mtp", "draft_model"],
+)
+def test_draft_model_keeps_the_checkpoint_architecture(
+    method, resolved_method, speculator, architecture
+):
+    """A draft model is a model in its own right: asking for it by method must
+    keep the checkpoint's architecture instead of rewriting it into the
+    target's MTP head, which is then loaded by the standalone speculator and
+    fails on the target's hidden size (#74403)."""
+    target = ModelConfig(QWEN3_5)
+    spec = SpeculativeConfig(
+        target_model_config=target,
+        target_parallel_config=ParallelConfig(),
+        model=QWEN3_5,
+        method=method,
+        num_speculative_tokens=1,
+    )
+    assert spec.method == resolved_method
+    assert type(spec.speculator_config).__name__ == speculator
+    assert spec.draft_model_config.architectures == [architecture]
+
+
 def _make_mtp_speculative_config(
     override: bool | None,
     checkpoint_value: bool,

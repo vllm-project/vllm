@@ -11,16 +11,14 @@ they're used in every process. Custom speculators are registered with
 `register_speculative_method`.
 """
 
-from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, ClassVar, final, get_args
 
 from vllm.utils.import_utils import resolve_obj_by_qualname
 
 # vllm.config imports this module, so it imports vllm.config lazily.
 if TYPE_CHECKING:
-    from transformers import PreTrainedConfig
-
     from vllm.config import ModelConfig, ParallelConfig, SpeculativeConfig
+    from vllm.config.model import HfOverrides
 
 _PKG = "vllm.v1.worker.gpu.spec_decode"
 
@@ -311,10 +309,9 @@ class DraftModelSpeculatorConfig(SpeculatorConfig):
         )
 
     @classmethod
-    def draft_hf_overrides(
-        cls, spec: "SpeculativeConfig"
-    ) -> Callable[["PreTrainedConfig"], "PreTrainedConfig"]:
-        """Build the picklable transform applied before draft architecture parsing."""
+    def draft_hf_overrides(cls, spec: "SpeculativeConfig") -> "HfOverrides":
+        """The `hf_overrides` of the draft `ModelConfig`: the target's overrides,
+        composed with the rewrite into the draft architecture."""
         from vllm.config import SpeculativeConfig
 
         return SpeculativeConfig.compose_draft_hf_overrides(
