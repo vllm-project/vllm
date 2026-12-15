@@ -1033,6 +1033,14 @@ class AiterMxfp4Experts(AiterExperts):
             or moe_config.has_bias
         ):
             return False, "kernel supports ReLU² only with bf16 activations, no bias"
+        if is_relu2 and moe_config.moe_parallel_config.use_ep:
+            return False, (
+                "kernel does not support relu2 with expert-parallelism: "
+                "combining a non-None expert_mask with the relu2 CK-Tile "
+                "stage2 GEMM causes a GPU memory fault (reproduced on "
+                "gfx950); use a non-EP deployment or AITER_MXFP4_BF16 "
+                "without EP instead"
+            )
         if is_relu2 and activation_key == kMxfp4Dynamic:
             return False, (
                 "kernel does not support fp4-activation relu2 (no AITER "
