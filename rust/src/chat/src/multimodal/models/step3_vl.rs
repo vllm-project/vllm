@@ -279,7 +279,7 @@ mod tests {
                 tokenizer: &tokenizer,
                 config: &config,
             };
-            let spec = super::super::lookup_spec(&metadata).expect("step3_vl spec");
+            let spec = super::super::test_helpers::lookup_spec(&metadata).expect("step3_vl spec");
             assert_eq!(spec.name(), "step3_vl");
         }
     }

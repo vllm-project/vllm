@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-
 import torch
 from torch.distributed import ProcessGroup
 
@@ -555,7 +554,12 @@ class CudaCommunicator(DeviceCommunicatorBase):
             if row * input_.element_size() % 16 != 0:
                 return None
             input_ = input_.view(-1, row)
-        output = aiter_comm.all_gather_unreg(input_, dim=0 if dim == 0 else -1)
+        # While a graph is captured this reads the input in place, so the graph
+        # records no copy into the registered buffer; otherwise it is the
+        # copy-in all-gather.
+        output = aiter_comm.custom_all_gather(input_, dim=0 if dim == 0 else -1)
+        if output is None:
+            return None
         return output.view(
             input_size[:dim]
             + (self.world_size * input_size[dim],)
@@ -582,14 +586,18 @@ class CudaCommunicator(DeviceCommunicatorBase):
 
         if (
             envs.VLLM_BATCH_INVARIANT
-            and current_platform.is_rocm()
+            and current_platform.is_cuda_alike()
             and input_.is_floating_point()
         ):
             from vllm.model_executor.determinism.batch_invariant import (
                 reduce_scatter_batch_invariant,
             )
 
-            output = reduce_scatter_batch_invariant(input_tensor, self.device_group)
+            output = reduce_scatter_batch_invariant(
+                input_tensor,
+                self.device_group,
+                pynccl_comm=pynccl_comm if current_platform.is_cuda() else None,
+            )
         elif should_nccl_symm_mem_ag_rs():
             output = self._reduce_scatter_symm_mem(input_tensor)
         else:
