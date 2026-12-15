@@ -13,7 +13,9 @@ from functools import partial
 import pytest
 import torch
 
+from vllm.models.muse_spark.amd.ops.fused_draft_head import _exchange
 from vllm.platforms import current_platform
+from vllm.triton_utils import tl, triton
 
 from ..models.test_muse_spark_rocm_fused_markov_sampling import (
     MAX_REQS,
@@ -36,6 +38,57 @@ HIDDEN = 512
 # the last rank's shard is partly padding.
 WIDTH = 576
 TEMPS = [0.0, 0.7, 1.0]
+
+
+@triton.jit
+def _exchange_launch(
+    keys_ptr, tokens_ptr, slot_ptr, count_ptr, epoch_ptr, mbox_ptr, peers_ptr,
+    health_ptr, vocab, NSPEC: tl.constexpr, R: tl.constexpr,
+):  # fmt: skip
+    """The fused head's step exchanges on one rank of one program."""
+    epoch = tl.load(epoch_ptr, volatile=True)
+    rr = tl.arange(0, 2)
+    for i in tl.static_range(NSPEC):
+        keys = tl.load(keys_ptr + i * 2 + rr)
+        t = _exchange(
+            keys, rr, rr < R, i, epoch, slot_ptr, count_ptr, epoch_ptr, mbox_ptr,
+            peers_ptr, health_ptr, 0, vocab, 1, NSPEC, R, 1,
+        )  # fmt: skip
+        tl.store(tokens_ptr + rr * NSPEC + i, t, mask=rr < R)
+
+
+# From a fresh epoch, where epoch * N_SPEC crosses 2^14, and across the epoch wrap.
+@pytest.mark.parametrize("first_epoch", [0, (1 << 14) // N_SPEC - 1, 0x3FFF - 3])
+def test_mailbox_words_change_every_launch(first_epoch):
+    """Each launch, at 1 or 2 requests, rewrites every mailbox word it can poll
+    with a non-zero tag that the word did not hold before: a poll never takes a
+    word nobody wrote or one left from an earlier launch. Each request's tokens
+    are the winners of its keys."""
+    dev = "cuda"
+    mbox = torch.zeros(N_SPEC * 2, dtype=torch.uint64, device=dev)
+    peers = torch.tensor([mbox.data_ptr()], dtype=torch.int64, device=dev)
+    slot = torch.zeros(N_SPEC * 2 * 16, dtype=torch.uint64, device=dev)
+    count = torch.zeros(N_SPEC * 32, dtype=torch.int32, device=dev)
+    epoch = torch.full((4,), first_epoch, dtype=torch.int32, device=dev)
+    health = torch.zeros(8, dtype=torch.int32, device=dev)
+    tokens = torch.empty(2, N_SPEC, dtype=torch.int64, device=dev)
+    g = torch.Generator(device=dev).manual_seed(0)
+    tags = torch.zeros_like(mbox, dtype=torch.int64)
+    for num_reqs in (1, 2, 1, 1, 2, 2, 1):
+        want = torch.randint(0, VOCAB, (N_SPEC, 2), generator=g, device=dev)
+        # (score, complement of the token id) as the head packs them
+        keys = (
+            torch.randint(1, 1 << 30, want.shape, generator=g, device=dev) << 32
+        ) | (0xFFFFFFFF - want)
+        _exchange_launch[(1,)](
+            keys.view(torch.uint64), tokens, slot, count, epoch, mbox, peers, health,
+            VOCAB, NSPEC=N_SPEC, R=num_reqs,
+        )  # fmt: skip
+        assert torch.equal(tokens[:num_reqs], want.t()[:num_reqs])
+        new_tags = (mbox.view(torch.int64) >> 18) & 0x3FFF
+        assert (new_tags != 0).all() and (new_tags != tags).all(), (tags, new_tags)
+        tags = new_tags
+    assert not health.any()
 
 
 def _exact(shape, scale: float, generator: torch.Generator) -> torch.Tensor:

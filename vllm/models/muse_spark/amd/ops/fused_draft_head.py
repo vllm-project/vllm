@@ -120,7 +120,8 @@ def _exchange(keys, rr, rmask, i, epoch, slot_ptr, count_ptr, epoch_ptr, mbox_pt
               health_ptr, rank, vocab_full, G, NSPEC: tl.constexpr, R: tl.constexpr,
               W: tl.constexpr):  # fmt: skip
     """The step's token of each row: the maximum key over every program of every rank."""
-    tag14 = ((epoch.to(tl.uint64) * NSPEC + i + 1) & 0x3FFF).to(tl.uint64)
+    # Never 0 (a word nobody wrote), never the previous launch's tag of the slot.
+    tag14 = (1 + (epoch * NSPEC + i) % 0x3FFF).to(tl.uint64)
     sl = slot_ptr + (i * 2 + rr) * 16
     old = tl.atomic_max(sl, keys, mask=rmask, sem="relaxed")
     inc = ((tl.min(tl.where(rmask, old, 0), axis=0) != 1) & (epoch >= 0)).to(tl.int32)
@@ -131,13 +132,16 @@ def _exchange(keys, rr, rmask, i, epoch, slot_ptr, count_ptr, epoch_ptr, mbox_pt
         tl.atomic_xchg(count_ptr + i * 32, 0, sem="relaxed")
         tid = 0xFFFFFFFF - (win & 0xFFFFFFFF)
         word = ((win >> 32) << 32) | (tag14 << 18) | (0x3FFFF - tid)
+        # Both rows' slots every launch (a row past R: the tag only), so no slot
+        # keeps a word from an earlier launch.
+        word = tl.where(rmask, word, tag14 << 18)
         pj = tl.load(peers_ptr + jj).to(tl.pointer_type(tl.uint64))
-        dst = pj[None, :] + ((i * R + rr[:, None]) * W + rank)
+        dst = pj[None, :] + ((i * 2 + rr[:, None]) * W + rank)
         wv = word[:, None] + tl.zeros([2, W], dtype=tl.uint64)
-        tl.atomic_xchg(dst, wv, mask=rmask[:, None], sem="relaxed", scope="sys")
+        tl.atomic_xchg(dst, wv, sem="relaxed", scope="sys")
         if i == NSPEC - 1:
-            tl.atomic_add(epoch_ptr, 1, sem="relaxed")
-    mb = mbox_ptr + (i * R + rr[:, None]) * W + jj[None, :]
+            tl.store(epoch_ptr, (epoch + 1) % 0x3FFF)
+    mb = mbox_ptr + (i * 2 + rr[:, None]) * W + jj[None, :]
     mm = rmask[:, None] & (jj[None, :] >= 0)
     zw = tl.zeros([2, W], dtype=tl.uint64)
     got = tl.atomic_add(mb, zw, mask=mm, sem="relaxed", scope="sys")
@@ -305,6 +309,10 @@ class MuseSparkFusedDraftHead:
             return "a scaled, capped or fp32 lm_head"
         if world_size != WORLD:
             return f"tensor parallel {world_size}"
+        # The mailbox word holds an 18-bit token id.
+        vocab = model.model.markov_head.markov_w2.org_vocab_size
+        if vocab > 1 << 18:
+            return f"vocabulary of {vocab} tokens (more than 2^18)"
         hidden = model.config.hidden_size
         rank_dim = model.model.markov_head.markov_w1.weight.shape[1]
         if hidden % HKCH != 0 or rank_dim < 16:
