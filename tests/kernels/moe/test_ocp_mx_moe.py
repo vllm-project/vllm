@@ -770,14 +770,17 @@ def test_trtllm_mxfp4_deferred_finalize(
         )
     )
     backend = Mxfp4MoeBackend.FLASHINFER_TRTLLM_MXFP4_MXFP8
+    experts_cls = (
+        TrtLlmMxfp4ExpertsMonolithic if monolithic else TrtLlmMxfp4ExpertsModular
+    )
     w13, w2, w13_scale, w2_scale, _, _ = convert_weight_to_mxfp4_moe_kernel_format(
         backend,
+        experts_cls,
         torch.nn.Module(),
         w13,
         w2,
         w13_scale,
         w2_scale,
-        _cache_permute_indices={},
     )
     # One rank of a TP group, which deferral needs.
     moe_config = FusedMoEConfig(
@@ -798,7 +801,7 @@ def test_trtllm_mxfp4_deferred_finalize(
     kernel = make_mxfp4_moe_kernel(
         make_mxfp4_moe_quant_config(backend, w1_scale=w13_scale, w2_scale=w2_scale),
         moe_config,
-        TrtLlmMxfp4ExpertsMonolithic if monolithic else TrtLlmMxfp4ExpertsModular,
+        experts_cls,
         backend,
     )
 
@@ -923,6 +926,7 @@ def test_trtllm_mxfp4_modular_padding_robust(
     w2_q_ref, w2_scale_ref = w2_q.clone(), w2_scale.clone()
     w13, w2, w13_scale, w2_scale, _, _ = convert_weight_to_mxfp4_moe_kernel_format(
         backend,
+        experts_cls,
         torch.nn.Module(),
         w13_q,
         w2_q,
@@ -930,7 +934,6 @@ def test_trtllm_mxfp4_modular_padding_robust(
         w2_scale,
         None,
         None,
-        _cache_permute_indices={},
     )
     quant_config = make_mxfp4_moe_quant_config(
         backend, w1_scale=w13_scale, w2_scale=w2_scale
@@ -1406,6 +1409,9 @@ def test_flashinfer_cutlass_mxfp4_mxfp8_fused_moe(
 def test_convert_standard_mxfp4_weights_for_flashinfer_cutlass(
     monkeypatch, backend_name, interleaves_weights
 ):
+    from vllm.model_executor.layers.fused_moe.experts.flashinfer_cutlass_moe import (
+        FlashInferExperts,
+    )
     from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
         Mxfp4MoeBackend,
         convert_weight_to_mxfp4_moe_kernel_format,
@@ -1440,6 +1446,7 @@ def test_convert_standard_mxfp4_weights_for_flashinfer_cutlass(
     )
     converted = convert_weight_to_mxfp4_moe_kernel_format(
         getattr(Mxfp4MoeBackend, backend_name),
+        FlashInferExperts,
         types.SimpleNamespace(),
         w13,
         w2,
@@ -2272,26 +2279,6 @@ def _minimax_aiter_triton_mxfp4_bf16_layer(
     act = swiglu(gate_up, alpha=alpha, beta=beta, limit=limit)
     ref = torch.einsum("bshn,bsn,bs->bh", w2_dq[ids], act, topk_weights.float())
 
-    w13_conv, w2_conv, w13_scale, w2_scale, _, _ = (
-        convert_weight_to_mxfp4_moe_kernel_format(
-            mxfp4_backend=backend,
-            layer=types.SimpleNamespace(activation=activation),
-            w13_weight=w13_q,
-            w2_weight=w2_q,
-            w13_weight_scale=w13_s,
-            w2_weight_scale=w2_s,
-            activation=activation,
-        )
-    )
-    quant_config = make_mxfp4_moe_quant_config(
-        mxfp4_backend=backend,
-        w1_scale=w13_scale,
-        w2_scale=w2_scale,
-        gemm1_alpha=quant_swiglu[0],
-        gemm1_beta=quant_swiglu[1],
-        swiglu_limit=quant_swiglu[2],
-    )
-    assert quant_config is not None
     moe_config = FusedMoEConfig(
         num_experts=num_experts,
         experts_per_token=topk,
@@ -2309,6 +2296,28 @@ def _minimax_aiter_triton_mxfp4_bf16_layer(
         swiglu_beta=model_swiglu[1],
         swiglu_limit=model_swiglu[2],
     )
+    layer = torch.nn.Module()
+    layer.moe_config = moe_config
+    w13_conv, w2_conv, w13_scale, w2_scale, _, _ = (
+        convert_weight_to_mxfp4_moe_kernel_format(
+            mxfp4_backend=backend,
+            experts_cls=AiterW4A16ExpertsMonolithic,
+            layer=layer,
+            w13_weight=w13_q,
+            w2_weight=w2_q,
+            w13_weight_scale=w13_s,
+            w2_weight_scale=w2_s,
+        )
+    )
+    quant_config = make_mxfp4_moe_quant_config(
+        mxfp4_backend=backend,
+        w1_scale=w13_scale,
+        w2_scale=w2_scale,
+        gemm1_alpha=quant_swiglu[0],
+        gemm1_beta=quant_swiglu[1],
+        swiglu_limit=quant_swiglu[2],
+    )
+    assert quant_config is not None
     with set_current_vllm_config(VllmConfig()):
         kernel = make_mxfp4_moe_kernel(
             moe_quant_config=quant_config,
@@ -2938,12 +2947,12 @@ def test_aiter_flydsl_clamped_mxfp4_oracle_and_graph(
     reference2 = mxfp4_dequantize(packed2, scale2).to(hidden.dtype).float()
     packed1, packed2, scale1, scale2, _, _ = convert_weight_to_mxfp4_moe_kernel_format(
         backend,
+        expert_cls,
         torch.nn.Module(),
         packed1,
         packed2,
         scale1,
         scale2,
-        activation=MoEActivation.SILU,
     )
     quant_config = make_mxfp4_moe_quant_config(
         backend, scale1, scale2, swiglu_limit=10.0
@@ -3917,6 +3926,7 @@ def test_convert_weight_to_mxfp4_cutlass_swizzles_scales_per_expert():
     while leaving the packed weights in their checkpoint form.
     """
     from vllm.model_executor.layers.fused_moe.experts.cutlass_moe import (
+        CutlassExpertsMxfp4,
         swizzle_mxfp4_scales,
     )
     from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
@@ -3939,6 +3949,7 @@ def test_convert_weight_to_mxfp4_cutlass_swizzles_scales_per_expert():
     out_w13, out_w2, out_w13_scale, out_w2_scale, w13_bias, w2_bias = (
         convert_weight_to_mxfp4_moe_kernel_format(
             mxfp4_backend=Mxfp4MoeBackend.CUTLASS_MXFP4_MXFP4,
+            experts_cls=CutlassExpertsMxfp4,
             layer=torch.nn.Module(),
             w13_weight=w13,
             w2_weight=w2,
@@ -4153,6 +4164,7 @@ def test_packed_mxfp4_auto_honors_activation_override(
     assert layer.quant_method.mxfp4_backend.name == expected
 
 
+@pytest.mark.skipif(not TRTLLM_GEN_MXFP4_AVAILABLE, reason="Requires SM100")
 def test_mxfp4_cutlass_rejects_expert_bias(default_vllm_config):
     """The common CUTLASS mapping must reject GPT-OSS's unsupported bias."""
     from vllm.model_executor.layers.quantization.mxfp4 import GptOssMxfp4MoEMethod
@@ -4384,6 +4396,92 @@ def test_packed_mxfp4_w4a8_executes_block_fp8(
         intermediate = (torch.nn.functional.silu(gate) * up).to(x.dtype)
         expected[rows] = quant_dequant(intermediate) @ w2[expert].T
     actual = layer.forward_modular(x, weights, ids)
+    torch.testing.assert_close(actual, expected, atol=0.02, rtol=0.02)
+
+
+def _dequant_ct_mxfp6(packed: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
+    """mxfp6-pack-quantized: four E2M3 codes LSB-first in three bytes."""
+    b = packed.view(*packed.shape[:-1], -1, 3).int()
+    word = b[..., 0] | b[..., 1] << 8 | b[..., 2] << 16
+    code = torch.stack([word >> (6 * i) & 63 for i in range(4)], -1).flatten(-2)
+    exp, man = code >> 3 & 3, (code & 7).float()
+    mag = torch.where(exp == 0, man / 8, (1 + man / 8) * torch.exp2(exp - 1.0))
+    value = torch.where(code >> 5 == 1, -mag, mag)
+    value = value.view(*scale.shape, 32) * torch.exp2(scale.float() - 127)[..., None]
+    return value.flatten(-2).to(torch.bfloat16)
+
+
+@pytest.mark.skipif(
+    not current_platform.is_device_capability_family(100) or not has_humming(),
+    reason="Requires SM100 and Humming",
+)
+@pytest.mark.parametrize("mxfp8_activations", [False, True])
+def test_compressed_tensors_mxfp6_moe_executes(
+    default_vllm_config, dist_init, workspace_init, mxfp8_activations
+):
+    """CT MXFP6 experts run W6A8 (or W6A16 for weight-only) on Humming."""
+    from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (  # noqa: E501
+        CompressedTensorsConfig,
+    )
+    from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w6a8_mxfp6 import (  # noqa: E501
+        CompressedTensorsW6A8Mxfp6MoEMethod,
+    )
+    from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
+        mxfp8_e4m3_quant_dequant,
+    )
+
+    weights = {
+        "num_bits": 6,
+        "type": "float",
+        "strategy": "group",
+        "group_size": 32,
+        "symmetric": True,
+        "dynamic": False,
+        "scale_dtype": "torch.uint8",
+    }
+    activations = weights | {"num_bits": 8, "dynamic": True}
+    quant_config = CompressedTensorsConfig.from_config(
+        {
+            "format": "mxfp6-pack-quantized",
+            "config_groups": {
+                "group_0": {
+                    "targets": ["Linear"],
+                    "weights": weights,
+                    "input_activations": activations if mxfp8_activations else None,
+                }
+            },
+        }
+    )
+    act = mxfp8_e4m3_quant_dequant if mxfp8_activations else (lambda t: t)
+
+    gen = torch.Generator("cuda").manual_seed(0)
+    with torch.device("cuda"):
+        layer = _make_packed_mxfp4_layer(quant_config, "auto")
+    method = layer.quant_method
+    assert isinstance(method, CompressedTensorsW6A8Mxfp6MoEMethod)
+    for param in (layer.w13_weight_packed, layer.w2_weight_packed):
+        param.data.random_(0, 256, generator=gen)
+    layer.w13_weight_scale.data.random_(122, 126, generator=gen)
+    layer.w2_weight_scale.data.random_(122, 126, generator=gen)
+    w13 = _dequant_ct_mxfp6(layer.w13_weight_packed, layer.w13_weight_scale)
+    w2 = _dequant_ct_mxfp6(layer.w2_weight_packed, layer.w2_weight_scale)
+    method.process_weights_after_loading(layer)
+    assert method.moe_quant_config is not None
+    assert method.moe_quant_config.quant_dtype == (
+        "float8e4m3" if mxfp8_activations else None
+    )
+
+    x = torch.randn(4, 256, dtype=torch.bfloat16, device="cuda", generator=gen) / 10
+    ids = torch.tensor([[0], [1], [0], [1]], dtype=torch.int32, device="cuda")
+    weights = torch.ones(4, 1, dtype=torch.float32, device="cuda")
+    expected = torch.empty_like(x)
+    for expert in range(2):
+        rows = ids[:, 0] == expert
+        gate, up = (act(x[rows]) @ w13[expert].T).float().chunk(2, dim=-1)
+        intermediate = act(torch.nn.functional.silu(gate) * up).to(x.dtype)
+        expected[rows] = intermediate @ w2[expert].T
+    with set_forward_context(None, get_current_vllm_config()):
+        actual = layer.forward_modular(x, weights, ids)
     torch.testing.assert_close(actual, expected, atol=0.02, rtol=0.02)
 
 
