@@ -1030,6 +1030,12 @@ class TestNixlAgentConfigSelection:
     def _make_view(self) -> memoryview:
         return memoryview(np.zeros((4, 512), dtype=np.uint8))
 
+    @pytest.fixture(autouse=True)
+    def _clear_nixl_mode_env(self, monkeypatch):
+        # NIXL can override the mode from the environment; keep that out of
+        # the configured-value assertions below.
+        monkeypatch.delenv("NIXL_PLUGIN_UCX_ERROR_HANDLING_MODE", raising=False)
+
     def test_non_ucx_backends_passes_backends_kwarg(self):
         """When any non-UCX backend is requested, pass backends + telemetry."""
         agent_cls = MagicMock()
@@ -1116,7 +1122,7 @@ class TestNixlAgentConfigSelection:
         agent_cls.return_value.create_backend.assert_called_once_with(
             "UCX",
             {
-                "engine_config": "TLS=^rc_gda",
+                "engine_config": "TLS=^rc_gda,REG_NONBLOCK_MEM_TYPES=",
                 "num_threads": "4",
                 "ucx_error_handling_mode": "none",
                 "some_ucx_flag": "true",
@@ -1143,7 +1149,11 @@ class TestNixlAgentConfigSelection:
             transport.connect_compat_fields[UCX_ERROR_HANDLING_MODE_KEY].value == "peer"
         )
         agent_cls.return_value.create_backend.assert_called_once_with(
-            "UCX", {"engine_config": "TLS=^rc_gda", "num_threads": "4"}
+            "UCX",
+            {
+                "engine_config": "TLS=^rc_gda,REG_NONBLOCK_MEM_TYPES=",
+                "num_threads": "4",
+            },
         )
 
     def test_null_ucx_backend_param_values_mean_unset(self):
@@ -1167,7 +1177,11 @@ class TestNixlAgentConfigSelection:
             )
 
         agent_cls.return_value.create_backend.assert_called_once_with(
-            "UCX", {"engine_config": "TLS=^rc_gda", "num_threads": "4"}
+            "UCX",
+            {
+                "engine_config": "TLS=^rc_gda,REG_NONBLOCK_MEM_TYPES=",
+                "num_threads": "4",
+            },
         )
         assert (
             transport.connect_compat_fields[UCX_ERROR_HANDLING_MODE_KEY].value == "peer"
@@ -1186,14 +1200,102 @@ class TestNixlAgentConfigSelection:
                 "test:1", self._make_view(), ucx_backend_params={key: "override"}
             )
 
-    def test_unknown_ucx_error_handling_mode_rejected(self):
-        """A typo'd mode fails at config time, not at first UCX wireup."""
-        with pytest.raises(ValueError, match="ucx_error_handling_mode"):
-            NixlTransport(
+    def test_ucx_error_handling_mode_passed_through_unvalidated(self):
+        """NIXL owns the mode's value set; vLLM forwards it unchanged.
+
+        NIXL 1.24+ also accepts "failover" when built with failover support,
+        so a vLLM-side allowlist would reject valid values.
+        """
+        agent_cls = MagicMock()
+        config_fn = MagicMock(return_value=MagicMock(name="cfg"))
+        with (
+            patch("vllm.v1.kv_offload.tiering.p2p.data.nixl._NixlAgent", agent_cls),
+            patch(
+                "vllm.v1.kv_offload.tiering.p2p.data.nixl._NixlAgentConfig", config_fn
+            ),
+        ):
+            transport = NixlTransport(
                 "test:1",
                 self._make_view(),
-                ucx_backend_params={"ucx_error_handling_mode": "fried"},
+                ucx_backend_params={"ucx_error_handling_mode": "failover"},
             )
+
+        agent_cls.return_value.create_backend.assert_called_once_with(
+            "UCX",
+            {
+                "engine_config": "TLS=^rc_gda,REG_NONBLOCK_MEM_TYPES=",
+                "num_threads": "4",
+                "ucx_error_handling_mode": "failover",
+            },
+        )
+        assert (
+            transport.connect_compat_fields[UCX_ERROR_HANDLING_MODE_KEY].value
+            == "failover"
+        )
+
+    def test_effective_mode_honors_nixl_env_override(self, monkeypatch):
+        """Advertise the mode NIXL runs, not just the configured param."""
+        monkeypatch.setenv("NIXL_PLUGIN_UCX_ERROR_HANDLING_MODE", "none")
+        agent_cls = MagicMock()
+        config_fn = MagicMock(return_value=MagicMock(name="cfg"))
+        with (
+            patch("vllm.v1.kv_offload.tiering.p2p.data.nixl._NixlAgent", agent_cls),
+            patch(
+                "vllm.v1.kv_offload.tiering.p2p.data.nixl._NixlAgentConfig", config_fn
+            ),
+        ):
+            transport = NixlTransport(
+                "test:1",
+                self._make_view(),
+                ucx_backend_params={"ucx_error_handling_mode": "peer"},
+            )
+
+        assert (
+            transport.connect_compat_fields[UCX_ERROR_HANDLING_MODE_KEY].value == "none"
+        )
+        # The override is NIXL's to apply; it is not forwarded as a param.
+        agent_cls.return_value.create_backend.assert_called_once_with(
+            "UCX",
+            {
+                "engine_config": "TLS=^rc_gda,REG_NONBLOCK_MEM_TYPES=",
+                "num_threads": "4",
+                "ucx_error_handling_mode": "peer",
+            },
+        )
+
+    @pytest.mark.parametrize(
+        ("env_mode", "configured_mode", "warns"),
+        [("none", None, True), ("peer", "none", False)],
+    )
+    def test_none_warning_follows_effective_mode(
+        self, monkeypatch, caplog, env_mode, configured_mode, warns
+    ):
+        """The fault-detection warning tracks the mode NIXL runs."""
+        import logging
+
+        monkeypatch.setenv("NIXL_PLUGIN_UCX_ERROR_HANDLING_MODE", env_mode)
+        params = (
+            {"ucx_error_handling_mode": configured_mode}
+            if configured_mode is not None
+            else None
+        )
+        agent_cls = MagicMock()
+        config_fn = MagicMock(return_value=MagicMock(name="cfg"))
+        with (
+            patch("vllm.v1.kv_offload.tiering.p2p.data.nixl._NixlAgent", agent_cls),
+            patch(
+                "vllm.v1.kv_offload.tiering.p2p.data.nixl._NixlAgentConfig", config_fn
+            ),
+            caplog.at_level(
+                logging.WARNING, logger="vllm.v1.kv_offload.tiering.p2p.data.nixl"
+            ),
+        ):
+            NixlTransport("test:1", self._make_view(), ucx_backend_params=params)
+
+        assert (
+            any("NIXL_ERR_REMOTE_DISCONNECT" in rec.message for rec in caplog.records)
+            is warns
+        )
 
     def test_non_dict_ucx_backend_params_rejected(self):
         with pytest.raises(ValueError, match="ucx_backend_params"):
