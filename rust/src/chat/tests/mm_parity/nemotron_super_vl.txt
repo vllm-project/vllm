@@ -1,2 +1,38 @@
 model: nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16
-launch error: the Rust frontend cannot serve multimodal input for model `nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16` (model_type `nemotron_h_omni`); pass --language-model-only to serve it as a text-only model, or set VLLM_USE_RUST_FRONTEND=0 to use the Python frontend
+dtype: float32
+
+## images
+prompt (601 tokens): 10 25708 1010 11 1010 10 3263 1010 1060 5497 1032 1049 1062 19 18*300 20 1060 5497 1032 1050 1062 19 18*266 20 5847 13089 1278 7165 1046 11 1010 10 1503 19464 1010 12 1010
+feature 0: image at 13+302 (300 embeds: 0 1*300 0)
+  imgs_sizes: batched cpu=true List([Int(480), Int(640)])
+  num_tokens_per_image: batched cpu=true Int(300)
+  pixel_values_flat: flat dim=0 slices=[Slice(SliceSpec { start: Some(0), stop: Some(1200), step: None })] cpu=false F32 [1200, 768] sha256:77941122b46a6d4b3cbbeed6
+feature 1: image at 320+268 (266 embeds: 0 1*266 0)
+  imgs_sizes: batched cpu=true List([Int(448), Int(608)])
+  num_tokens_per_image: batched cpu=true Int(266)
+  pixel_values_flat: flat dim=0 slices=[Slice(SliceSpec { start: Some(0), stop: Some(1064), step: None })] cpu=false F32 [1064, 768] sha256:c8c8e94a16af880bc9555cd5
+
+## alpha
+prompt (279 tokens): 10 25708 1010 11 1010 10 3263 1010 19 18*256 20 5847 13089 1278 7165 1046 11 1010 10 1503 19464 1010 12 1010
+feature 0: image at 8+258 (256 embeds: 0 1*256 0)
+  imgs_sizes: batched cpu=true List([Int(512), Int(512)])
+  num_tokens_per_image: batched cpu=true Int(256)
+  pixel_values_flat: flat dim=0 slices=[Slice(SliceSpec { start: Some(0), stop: Some(1024), step: None })] cpu=false F32 [1024, 768] sha256:96cd914373e767eb1f381adf
+
+## wide
+prompt (1635 tokens): 10 25708 1010 11 1010 10 3263 1010 1060 5497 1032 1049 1062 19 18*800 20 1060 5497 1032 1050 1062 19 18*800 20 5847 13089 1278 7165 1046 11 1010 10 1503 19464 1010 12 1010
+feature 0: image at 13+802 (800 embeds: 0 1*800 0)
+  imgs_sizes: batched cpu=true List([Int(512), Int(1600)])
+  num_tokens_per_image: batched cpu=true Int(800)
+  pixel_values_flat: flat dim=0 slices=[Slice(SliceSpec { start: Some(0), stop: Some(3200), step: None })] cpu=false F32 [3200, 768] sha256:430a21c76d00cce89bd9d867
+feature 1: image at 820+802 (800 embeds: 0 1*800 0)
+  imgs_sizes: batched cpu=true List([Int(1600), Int(512)])
+  num_tokens_per_image: batched cpu=true Int(800)
+  pixel_values_flat: flat dim=0 slices=[Slice(SliceSpec { start: Some(0), stop: Some(3200), step: None })] cpu=false F32 [3200, 768] sha256:f7c86dcfdaa73b6858c9c24f
+
+## exif
+prompt (296 tokens): 10 25708 1010 11 1010 10 3263 1010 19 18*273 20 5847 13089 1278 7165 1046 11 1010 10 1503 19464 1010 12 1010
+feature 0: image at 8+275 (273 embeds: 0 1*273 0)
+  imgs_sizes: batched cpu=true List([Int(672), Int(416)])
+  num_tokens_per_image: batched cpu=true Int(273)
+  pixel_values_flat: flat dim=0 slices=[Slice(SliceSpec { start: Some(0), stop: Some(1092), step: None })] cpu=false F32 [1092, 768] sha256:e1392eb6fa65798b7afdf69b

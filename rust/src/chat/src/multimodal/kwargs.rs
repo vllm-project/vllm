@@ -77,6 +77,15 @@ pub(super) fn dmm_spec_patch(model_type: &str) -> Value {
         "inkling_mm_model" => json!({"image_token_id": 200_054}),
         // vLLM's Step3-VL window rule: `long < 728` (the remote code has `long <= 728`).
         "step3_vl" | "step3p7" | "step5_vl" | "step_robotics" => json!({"sizing": "vllm"}),
+        // vLLM runs the Nano Omni processor for Super VL: strict request budget, vLLM video rules.
+        "nemotron_h_omni" => json!({
+            "request_budget": "strict",
+            "video": {
+                "pruned_tokens": "first_group",
+                "missing_fps": "refuse",
+                "prompt": "inline_replacement",
+            },
+        }),
         _ => Value::Null,
     }
 }

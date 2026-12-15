@@ -343,7 +343,7 @@ mm_parity_tests! {
     #[ignore = "gated on the Hub: needs HF_TOKEN"]
     muse_spark => "meta-models/Muse-Spark-Open-816B-A42B-NVFP4" [Images, Exif, Audio, Video],
     nemotron_nano_omni => "nvidia/Nemotron-3-Nano-Omni-30B-A3B-Reasoning-BF16" [Images, Alpha, Wide, Exif],
-    nemotron_super_vl => "nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16" [Images],
+    nemotron_super_vl => "nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16" [Images, Alpha, Wide, Exif],
     phi3_v => "microsoft/Phi-3.5-vision-instruct" [Images, Alpha, Exif],
     step3_vl => "stepfun-ai/Step3-VL-10B" [Images, Exif, Wide],
     step3p7 => "stepfun-ai/Step-3.7-Flash" [Images, Exif, Wide],
