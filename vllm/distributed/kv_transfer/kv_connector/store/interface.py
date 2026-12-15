@@ -59,10 +59,10 @@ class LookupResult(enum.Enum):
 class KVStoreConnector(ABC):
     """Scheduler side of a KV store.
 
-    Core calls these methods on the engine thread; they must return promptly.
-    `block_hashes` are the request's chained hashes, one per `hash_block_size`
-    tokens: a store that keeps a key's KV in several objects names them by
-    these.
+    Core calls these methods on the engine thread, so scheduling waits while
+    one runs. `block_hashes` are the request's chained hashes, one per
+    `hash_block_size` tokens: a store that keeps a key's KV in several objects
+    names them by these.
     """
 
     @abstractmethod
@@ -74,8 +74,9 @@ class KVStoreConnector(ABC):
     ) -> Sequence[LookupResult]:
         """Whether the store holds each of `keys`.
 
-        Nonblocking: a key whose answer is not known yet is PENDING, and core
-        asks again with the same keys.
+        Should not block: a key whose answer is not known yet is PENDING, and
+        core asks again with the same keys. A store that waits for the answer
+        instead stalls scheduling for as long, so it should bound the wait.
         """
 
     def prefetch(  # noqa: B027
