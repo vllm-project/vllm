@@ -31,6 +31,7 @@ from tests.v1.kv_connector.unit.offloading_connector.utils import (
 )
 from tests.v1.kv_connector.unit.utils import (
     EOS_TOKEN_ID,
+    as_single_stage,
     create_model_runner_output,
     create_request,
     create_scheduler,
@@ -327,6 +328,7 @@ def test_swa_offload_window_covers_unaligned_hit(
         tokens_per_hash=8,
         blocks_per_chunk=4,
         offload_prompt_only=True,
+        store_triggers=(StoreTrigger.ON_COMPUTE,),
         async_init=False,
         extra_config={},
         access_mode=OffloadAccessMode.READWRITE,
@@ -346,7 +348,9 @@ def test_swa_offload_window_covers_unaligned_hit(
     sched = OffloadingConnectorScheduler(
         spec,
         config,
-        KVCacheConfig(num_blocks=256, kv_cache_tensors=[], kv_cache_groups=groups),
+        as_single_stage(
+            KVCacheConfig(num_blocks=256, kv_cache_tensors=[], kv_cache_groups=groups)
+        ),
     )
     request = MagicMock()
     request.request_id = "unaligned"
@@ -429,6 +433,7 @@ def _make_partial_tail_scheduler(
     kv_cache_config.cache_hit_alignment_tokens = 4
     if recurrent_only:
         kv_cache_config.kv_cache_groups = kv_cache_config.kv_cache_groups[1:]
+    kv_cache_config = as_single_stage(kv_cache_config)
     spec = MockOffloadingSpec(build_offloading_config(vllm_config, kv_cache_config))
     if manager is not None:
         spec.manager = manager
@@ -534,6 +539,7 @@ def _make_final_swa_tail_scheduler(
             ),
         ],
     )
+    kv_cache_config = as_single_stage(kv_cache_config)
     spec = MockOffloadingSpec(build_offloading_config(vllm_config, kv_cache_config))
     scheduler = OffloadingConnectorScheduler(spec, vllm_config, kv_cache_config)
     _as_mock(scheduler.manager.prepare_store).side_effect = (
@@ -949,11 +955,12 @@ def _make_dcp_shaped_hybrid_scheduler(
             group,
             kv_cache_specs={
                 "mamba_layer": replace(
-                    group.distinct_specs[0], block_size=recurrent_block_size
+                    group.kv_cache_specs["mamba_layer"], block_size=recurrent_block_size
                 )
             },
             block_size=recurrent_block_size,
         )
+    kv_cache_config = as_single_stage(kv_cache_config)
     spec = MockOffloadingSpec(build_offloading_config(vllm_config, kv_cache_config))
     return OffloadingConnectorScheduler(spec, vllm_config, kv_cache_config)
 
@@ -1025,6 +1032,7 @@ def test_handoff_partial_tail_excludes_sliding_window_groups(with_swa_group: boo
                 ),
             )
         )
+    kv_cache_config = as_single_stage(kv_cache_config)
     spec = MockOffloadingSpec(build_offloading_config(vllm_config, kv_cache_config))
     scheduler = OffloadingConnectorScheduler(spec, vllm_config, kv_cache_config)
 
@@ -1685,6 +1693,7 @@ def _make_pending_attention_scheduler():
             ),
         ],
     )
+    kv_config = as_single_stage(kv_config)
     spec = CPUOffloadingSpec(build_offloading_config(config, kv_config))
     scheduler = OffloadingConnectorScheduler(spec, config, kv_config)
     request = create_request(num_tokens=49, block_size=16)
@@ -1745,6 +1754,7 @@ def test_unconfirmed_attention_does_not_register_junction():
     kv_config = _make_mamba_hybrid_kv_cache_config()
     full = kv_config.kv_cache_groups[0].kv_cache_specs["full_layer"]
     kv_config.kv_cache_groups.insert(1, make_kv_cache_group(["other_full"], full))
+    kv_config = as_single_stage(kv_config)
     spec = CPUOffloadingSpec(build_offloading_config(config, kv_config))
     scheduler = OffloadingConnectorScheduler(spec, config, kv_config)
     request = create_request(num_tokens=49, block_size=16)
@@ -2157,6 +2167,7 @@ def test_external_cache_hit_sources_use_loaded_attention_ranges(
         kv_cache_tensors=[],
         kv_cache_groups=groups,
     )
+    kv_cache_config = as_single_stage(kv_cache_config)
     spec = MockOffloadingSpec(build_offloading_config(vllm_config, kv_cache_config))
     scheduler = OffloadingConnectorScheduler(spec, vllm_config, kv_cache_config)
     request = MagicMock(request_id="sparse")
@@ -2314,10 +2325,12 @@ def test_pending_chunk_inside_the_hit_defers_until_stored():
         kv_connector_extra_config={"cpu_bytes_to_use": 1 << 24},
     )
     attention = dict(block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32)
-    kv_config = KVCacheConfig(
-        num_blocks=20,
-        kv_cache_tensors=[],
-        kv_cache_groups=[make_kv_cache_group(["full"], AttentionSpec(**attention))],
+    kv_config = as_single_stage(
+        KVCacheConfig(
+            num_blocks=20,
+            kv_cache_tensors=[],
+            kv_cache_groups=[make_kv_cache_group(["full"], AttentionSpec(**attention))],
+        )
     )
     spec = CPUOffloadingSpec(build_offloading_config(config, kv_config))
     scheduler = OffloadingConnectorScheduler(spec, config, kv_config)
@@ -2767,6 +2780,7 @@ def test_partial_lookup_keeps_tail_below_longer_attention_prefix(
     config.cache_config.prefix_match_unit = 4
     kv_config = _make_mamba_hybrid_kv_cache_config()
     kv_config.cache_hit_alignment_tokens = 4
+    kv_config = as_single_stage(kv_config)
     spec = CPUOffloadingSpec(build_offloading_config(config, kv_config))
     scheduler = OffloadingConnectorScheduler(spec, config, kv_config)
     request = create_request(num_tokens=num_tokens, block_size=4)
@@ -3273,20 +3287,22 @@ def _make_dense_drain_scheduler(
     vllm_config.kv_events_config = KVEventsConfig(
         enable_kv_cache_events=True, publisher="null"
     )
-    kv_cache_config = KVCacheConfig(
-        num_blocks=0,
-        kv_cache_tensors=[],
-        kv_cache_groups=[
-            make_kv_cache_group(
-                ["layer"],
-                AttentionSpec(
-                    block_size=4,
-                    num_kv_heads=1,
-                    head_size=1,
-                    dtype=torch.float32,
-                ),
-            )
-        ],
+    kv_cache_config = as_single_stage(
+        KVCacheConfig(
+            num_blocks=0,
+            kv_cache_tensors=[],
+            kv_cache_groups=[
+                make_kv_cache_group(
+                    ["layer"],
+                    AttentionSpec(
+                        block_size=4,
+                        num_kv_heads=1,
+                        head_size=1,
+                        dtype=torch.float32,
+                    ),
+                )
+            ],
+        )
     )
     spec = MockOffloadingSpec(build_offloading_config(vllm_config, kv_cache_config))
     scheduler = OffloadingConnectorScheduler(spec, vllm_config, kv_cache_config)
@@ -3296,15 +3312,23 @@ def _make_dense_drain_scheduler(
     return scheduler
 
 
-def _finish_drain_request(scheduler, num_chunks: int, blocks_per_chunk: int = 1):
+def _finish_drain_request(
+    scheduler,
+    num_chunks: int,
+    blocks_per_chunk: int = 1,
+    request_id: str = "req",
+    first_block_id: int = 11,
+):
     num_tokens = num_chunks * blocks_per_chunk * 4
-    request = _make_partial_tail_request(scheduler, num_tokens=num_tokens)
+    request = _make_partial_tail_request(
+        scheduler, request_id=request_id, num_tokens=num_tokens
+    )
     request.num_computed_tokens = num_tokens
     request.status = RequestStatus.FINISHED_STOPPED
     request.is_finished.return_value = True
-    req_status = scheduler._req_status["req"]
+    req_status = scheduler._req_status[request_id]
     req_status.group_states[0].block_ids[:] = list(
-        range(11, 11 + num_chunks * blocks_per_chunk)
+        range(first_block_id, first_block_id + num_chunks * blocks_per_chunk)
     )
     scheduler.request_finished(request)
 
@@ -3363,30 +3387,152 @@ def test_drain_drops_a_chunk_whose_middle_block_was_reused():
     assert not reduced.get(_ConnectorMetricName.ALLOCATION_FAILURE)
 
 
-def test_drain_abandoned_after_repeated_declines():
-    """A drain that never gets a store is abandoned, so the request is
-    finalized instead of being retained forever."""
-    scheduler = _make_dense_drain_scheduler()
-    _finish_drain_request(scheduler, num_chunks=2)
+def _declining_drains(scheduler, num_steps: int, drain_capacity=lambda: 0):
+    """Add a running request that stores one chunk per step, from block 100,
+    so a transfer completes before every drain pass but the first. A drain
+    offer stores at most `drain_capacity()` of its keys.
+
+    Returns a step function: it runs one step, finishing `finished` on it, and
+    returns the step's store jobs."""
+    other = _make_partial_tail_request(
+        scheduler, request_id="other", num_tokens=4 * num_steps
+    )
+    scheduler._req_status["other"].group_states[0].block_ids[:] = list(
+        range(100, 100 + num_steps)
+    )
 
     def prepare_store(keys, req_context, trigger, **_):
-        output = generate_store_output([])
-        output.keys_to_retry = list(keys)
+        capacity = len(keys) if req_context.req_id == "other" else drain_capacity()
+        output = generate_store_output(keys[:capacity])
+        output.keys_to_retry = list(keys[capacity:])
         return output
 
     _as_mock(scheduler.manager.prepare_store).side_effect = prepare_store
 
-    finish = SchedulerOutput.make_empty()
-    finish.finished_req_ids = {"req"}
-    assert _drain_step(scheduler, finish) == ([], [])
-    for _ in range(_MAX_DRAIN_DECLINES - 1):
-        assert _drain_step(scheduler, SchedulerOutput.make_empty()) == ([], [])
+    def step(index: int, finished: set[str] | None = None):
+        output = SchedulerOutput.make_empty()
+        output.finished_req_ids = finished or set()
+        other.num_computed_tokens = 4 * index
+        output.num_scheduled_tokens = {"other": 4}
+        return _drain_step(scheduler, output)
+
+    return step
+
+
+def test_drain_abandoned_after_repeated_declines():
+    """A drain declined after every completed transfer is abandoned, so the
+    request is finalized instead of being retained forever."""
+    scheduler = _make_dense_drain_scheduler()
+    _finish_drain_request(scheduler, num_chunks=2)
+    num_steps = _MAX_DRAIN_DECLINES + 1
+    step = _declining_drains(scheduler, num_steps)
+
+    for index in range(num_steps):
+        assert "req" in scheduler._req_status
+        finished = {"req"} if index == 0 else None
+        assert step(index, finished) == ([StoreTrigger.ON_COMPUTE], [[100 + index]])
 
     assert "req" not in scheduler._req_status
     _as_mock(scheduler.manager.on_request_finished).assert_called_once()
     reduced = scheduler._connector_stats.reduce()
     assert reduced[_ConnectorMetricName.ALLOCATION_FAILURE] == 1
     assert not reduced.get(_ConnectorMetricName.DROPPED_CHUNKS)
+
+
+def test_concurrent_drains_each_count_every_completed_transfer():
+    """Two drains declined after the same completed transfers are both
+    abandoned on the same pass: one drain's pass does not use up the
+    completion for the other."""
+    scheduler = _make_dense_drain_scheduler()
+    _finish_drain_request(scheduler, num_chunks=2)
+    _finish_drain_request(scheduler, num_chunks=2, request_id="b", first_block_id=21)
+    num_steps = _MAX_DRAIN_DECLINES + 1
+    step = _declining_drains(scheduler, num_steps)
+
+    for index in range(num_steps):
+        assert {"req", "b"} <= scheduler._req_status.keys()
+        step(index, {"req", "b"} if index == 0 else None)
+
+    assert not {"req", "b"} & scheduler._req_status.keys()
+    assert _as_mock(scheduler.manager.on_request_finished).call_count == 2
+    reduced = scheduler._connector_stats.reduce()
+    assert reduced[_ConnectorMetricName.ALLOCATION_FAILURE] == 2
+
+
+def test_drain_store_restarts_the_decline_count():
+    """A drain pass that stores a chunk restarts the count, so a drain that
+    still advances is abandoned only after a full run of declines."""
+    scheduler = _make_dense_drain_scheduler()
+    _finish_drain_request(scheduler, num_chunks=3)
+    # Declined on the first _MAX_DRAIN_DECLINES passes (the finish pass does
+    # not count), one chunk stored on the next, then declined again.
+    store_at = _MAX_DRAIN_DECLINES
+    num_steps = store_at + _MAX_DRAIN_DECLINES + 1
+    index = 0
+    step = _declining_drains(
+        scheduler, num_steps, drain_capacity=lambda: int(index == store_at)
+    )
+
+    for index in range(num_steps):
+        assert "req" in scheduler._req_status
+        _, blocks = step(index, {"req"} if index == 0 else None)
+        assert sorted(blocks) == (
+            [[11], [100 + index]] if index == store_at else [[100 + index]]
+        )
+
+    assert "req" not in scheduler._req_status
+    reduced = scheduler._connector_stats.reduce()
+    assert reduced[_ConnectorMetricName.ALLOCATION_FAILURE] == 1
+
+
+def test_drain_outlasts_idle_steps_waiting_on_a_store():
+    """A drain declined while another request's store holds the tier's room
+    is not abandoned by the idle steps the engine takes to wait for that
+    store, and stores its tail once the store completes."""
+    scheduler = _make_dense_drain_scheduler()
+    _finish_drain_request(scheduler, num_chunks=2)
+    other = _make_partial_tail_request(scheduler, request_id="other", num_tokens=8)
+    other.num_computed_tokens = 0
+    scheduler._req_status["other"].group_states[0].block_ids[:] = [21, 22]
+
+    def prepare_store(keys, req_context, trigger, **_):
+        if req_context.req_id == "req":
+            return None
+        return generate_store_output(keys)
+
+    _as_mock(scheduler.manager.prepare_store).side_effect = prepare_store
+
+    output = SchedulerOutput.make_empty()
+    output.finished_req_ids = {"req"}
+    output.num_scheduled_tokens = {"other": 8}
+    meta = scheduler.build_connector_meta(output)
+    assert isinstance(meta, OffloadingConnectorMetadata)
+    [job_id] = meta.store_jobs
+
+    for _ in range(2 * _MAX_DRAIN_DECLINES):
+        # The in-flight store keeps the engine stepping with nothing scheduled.
+        assert scheduler.has_pending_push_work()
+        assert _drain_step(scheduler, SchedulerOutput.make_empty()) == ([], [])
+
+    scheduler.update_connector_output(
+        KVConnectorOutput(
+            kv_connector_worker_meta=OffloadingWorkerMetadata(
+                completed_jobs={job_id: 1}
+            )
+        )
+    )
+    _as_mock(scheduler.manager.prepare_store).side_effect = (
+        lambda keys, req_context, trigger, **_: generate_store_output(keys)
+    )
+    assert _drain_step(scheduler, SchedulerOutput.make_empty()) == (
+        [StoreTrigger.ON_COMPUTE],
+        [[11, 12]],
+    )
+    assert "req" not in scheduler._req_status
+    _as_mock(scheduler.manager.on_request_finished).assert_called_once()
+    assert not scheduler._connector_stats.reduce().get(
+        _ConnectorMetricName.ALLOCATION_FAILURE
+    )
 
 
 def test_handoff_partial_tail_skips_a_zeroed_source():
@@ -6383,12 +6529,13 @@ def test_async_load_fences_block_writes(
     cache = KVCacheConfig(
         num_blocks=8,
         kv_cache_tensors=[],
+        # Mamba layers and mixed-precision caches make planning require zeroing.
+        needs_kv_cache_zeroing=layout != "swa",
         kv_cache_groups=[make_kv_cache_group(["full"], spec), other_group],
     )
     if layout == "gdn-mtp":
         cache.cache_hit_alignment_tokens = 4
         cache.prefix_cache_retention_interval = None
-    assert cache.needs_kv_cache_zeroing == (layout != "swa")
     scheduler = create_scheduler(config, kv_cache_config=cache, hash_block_size=4)
     request.addfinalizer(scheduler.shutdown)
     if sync_load:
@@ -6684,6 +6831,44 @@ def test_failed_store_is_not_published_as_cache(request_runner, async_scheduling
     )
     assert runner.manager.complete_store.call_count == 1
     assert runner.manager.complete_store.call_args.kwargs["success"] is False
+
+
+@pytest.mark.parametrize("async_scheduling", [True, False])
+def test_fatal_store_is_quarantined(request_runner, async_scheduling: bool):
+    """A fatal store completes its scheduler job but keeps its chunks held."""
+    tokens_per_block = 4
+    blocks_per_chunk = 3
+    runner = request_runner(
+        blocks_per_chunk=blocks_per_chunk,
+        block_size=tokens_per_block,
+        num_gpu_blocks=100,
+        async_scheduling=async_scheduling,
+        worker_count=3,
+    )
+    runner.new_request(token_ids=[0] * (tokens_per_block * blocks_per_chunk))
+    runner.manager.prepare_store.side_effect = lambda keys, req_context, trigger, **_: (
+        generate_store_output(keys)
+    )
+    runner.run(decoded_tokens=[0, 0], complete_transfers=False)
+    job_id = next(iter(runner.connector_scheduler._job_statuses))
+
+    runner.connector_scheduler.update_connector_output(
+        KVConnectorOutput(
+            kv_connector_worker_meta=OffloadingWorkerMetadata(
+                completed_jobs={job_id: 3},
+                failed_jobs={job_id},
+                fatal_jobs={job_id},
+            )
+        )
+    )
+
+    assert job_id not in runner.connector_scheduler._job_statuses
+    completed = [
+        transfer
+        for call in runner.manager.on_step_end.call_args_list
+        for transfer in call.args[0].transfers
+    ]
+    assert any(t.fatal and t.trigger is not None for t in completed)
 
 
 @pytest.mark.parametrize("async_scheduling", [True, False])
@@ -8136,7 +8321,9 @@ class TestEagle:
                 )
             ],
         )
-        connector = OffloadingConnector(config, KVConnectorRole.SCHEDULER, caches)
+        connector = OffloadingConnector(
+            config, KVConnectorRole.SCHEDULER, as_single_stage(caches)
+        )
         assert (
             connector.scheduler._events_tracker.num_hash_lookahead_tokens
             == num_lookahead
@@ -9036,6 +9223,7 @@ class TestMambaHybridOffloadServing:
                 ),
             ],
         )
+        kv_cache_config = as_single_stage(kv_cache_config)
         spec = MockOffloadingSpec(build_offloading_config(vllm_config, kv_cache_config))
         return OffloadingConnectorScheduler(spec, vllm_config, kv_cache_config)
 
@@ -9135,6 +9323,7 @@ def _make_real_dcp_offload_scheduler(cache_hit_alignment=4, hash_size=4):
     )
     kv_config = _make_mamba_hybrid_kv_cache_config()
     kv_config.cache_hit_alignment_tokens = cache_hit_alignment
+    kv_config = as_single_stage(kv_config)
     spec = CPUOffloadingSpec(build_offloading_config(config, kv_config))
     return OffloadingConnectorScheduler(spec, config, kv_config)
 

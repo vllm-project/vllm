@@ -11,7 +11,10 @@ use super::DeepSeekV32ChatRenderer;
 use crate::EffortValue;
 use crate::error::{Error, ErrorKind};
 use crate::event::{AssistantContentBlock, AssistantToolCall};
-use crate::renderer::test_utils::{FixtureRequestOptions, fixture_chat_request};
+use crate::renderer::test_utils::{
+    FixtureRequestOptions, assert_tool_search_keeps_prompt_prefix, fixture_chat_request,
+    tool_search_request,
+};
 use crate::request::{
     ChatContentPart, ChatMessage, ChatRequest, ChatTool, ChatToolChoice, GenerationPromptMode,
     ResolvedToolContext,
@@ -181,6 +184,23 @@ fn developer_turn_is_treated_as_last_user_like_turn() {
 
     assert!(rendered.contains("# The user's message is: Follow policy."));
     assert!(rendered.ends_with("<｜Assistant｜><think>"));
+}
+
+#[test]
+fn developer_turn_may_carry_only_tools() {
+    let tool = ChatTool {
+        name: "lookup".to_string(),
+        description: None,
+        parameters: json!({"type": "object"}),
+        strict: None,
+        defer_loading: None,
+    };
+    let request = thinking_request(vec![ChatMessage::developer("", Some(vec![tool]))]);
+
+    let rendered = render_request(&request);
+
+    assert!(rendered.contains("<｜User｜>\n\n## Tools"));
+    assert!(rendered.contains("\"name\": \"lookup\""));
 }
 
 #[test]
@@ -522,4 +542,31 @@ fn render_rejects_multimodal_input() {
         error,
         Error::UnsupportedMultimodalContent("image_url")
     ));
+}
+
+/// V3.2 has no form of a tool reference: a tool search result is written as
+/// the referenced tools' schema lines.
+#[test]
+fn tool_references_render_as_schema_lines() {
+    let prompt = render_request(&tool_search_request(&["get_weather", "get_time"]));
+    let results = prompt.rsplit_once("<function_results>").unwrap().1;
+    let results = results.split_once("</function_results>").unwrap().0;
+    expect![[r#"
+
+        <result>{"name": "get_weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}, "type": "function", "description": "Weather"}
+        {"name": "get_time", "parameters": {"type": "object"}, "type": "function", "description": "Time"}</result>
+    "#]].assert_eq(results);
+}
+
+/// A tool that a search loaded is not listed up front, so the prompt before
+/// the search stays its prefix, and the result is the tool's schema line.
+#[test]
+fn tools_loaded_by_tool_search_render_as_schema_lines() {
+    let prompt = assert_tool_search_keeps_prompt_prefix(render_request);
+    let results = prompt.rsplit_once("<function_results>").unwrap().1;
+    let results = results.split_once("</function_results>").unwrap().0;
+    expect![[r#"
+
+        <result>{"name": "get_weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}, "type": "function", "description": "Weather"}</result>
+    "#]].assert_eq(results);
 }
