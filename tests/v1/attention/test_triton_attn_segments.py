@@ -26,13 +26,16 @@ def _build(
     num_speculative_tokens=None,
     parallel_drafting=False,
     kv_quant_mode=KVQuantMode.NONE,
+    num_compute_units=188,
 ):
     monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
     monkeypatch.setattr(current_platform, "is_rocm", lambda: False)
     monkeypatch.setattr(
         current_platform, "is_device_capability", lambda cap: cap == capability
     )
-    monkeypatch.setattr(current_platform, "num_compute_units", lambda: 188)
+    monkeypatch.setattr(
+        current_platform, "num_compute_units", lambda: num_compute_units
+    )
     config = SimpleNamespace(
         model_config=SimpleNamespace(
             get_num_attention_heads=lambda _: 8,
@@ -117,7 +120,8 @@ def test_split_k_segment_rows_cover_verify_queries(
 
 # On SM89 (L40S, 142 SMs), 64 segments are used while the 16-segment grid has
 # fewer than ~2 programs per SM (num_seqs * num_kv_heads * 16 < 2 * 142) and
-# the 64-segment scratch holds every query token.
+# the 64-segment scratch holds every query token. Two-token queries come from
+# one speculative token, which sizes the scratch for them.
 @pytest.mark.parametrize("builder_cls", BUILDERS)
 @pytest.mark.parametrize(
     "num_kv_heads,num_seqs,query_len,segments",
@@ -140,6 +144,8 @@ def test_split_k_segments_follow_sm_occupancy_sm89(
         (8, 9),
         num_kv_heads,
         [query_len] * num_seqs,
+        num_speculative_tokens=query_len - 1 or None,
+        num_compute_units=142,
     )
     assert metadata.num_par_softmax_segments == segments
     assert builder.softmax_segm_max.shape[2] == 64
