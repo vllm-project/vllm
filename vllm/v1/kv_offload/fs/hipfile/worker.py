@@ -22,6 +22,10 @@ from vllm.v1.kv_offload.fs.hipfile.hipfile_bindings import (
 )
 from vllm.v1.kv_offload.fs.worker import DirectIOFSWorker, FileOp
 
+# The direct path needs the device pointer, size, and file offset of every
+# transfer to be multiples of this.
+_ALIGNMENT = 4096
+
 
 class HipFileOffloadingWorker(DirectIOFSWorker):
     """GPU<->NVMe transfers via AMD hipFile synchronous API.
@@ -30,15 +34,14 @@ class HipFileOffloadingWorker(DirectIOFSWorker):
     overlap on the NVMe device (higher queue depth = higher throughput).
 
     Compat mode is disabled, so hipFile cannot silently fall back to POSIX
-    I/O through bounce buffers.  Its direct path needs the device pointer,
-    size, and file offset of every transfer to be multiples of 4096 bytes.
+    I/O through bounce buffers.
     """
 
     extra_config_keys = frozenset({"hipfile_max_io_threads"})
     api_name = "hipFile"
     probe_hint = (
         "Run `ais-check` as root to check that hipFile is supported for this "
-        "filesystem and GPU; the KV block size must be a multiple of 4096 bytes."
+        "filesystem and GPU."
     )
 
     def __init__(
@@ -52,6 +55,14 @@ class HipFileOffloadingWorker(DirectIOFSWorker):
     ):
         if not current_platform.is_rocm():
             raise RuntimeError("hipFile offloading requires an AMD ROCm GPU.")
+        page_sizes = [t.page_size_bytes for t in kv_caches.tensors] + [
+            ref.page_size_bytes for refs in kv_caches.group_data_refs for ref in refs
+        ]
+        if any(size % _ALIGNMENT for size in page_sizes):
+            raise ValueError(
+                f"hipFile offloading requires every KV page size to be a multiple "
+                f"of {_ALIGNMENT} bytes, got {sorted(set(page_sizes))}."
+            )
         super().__init__(
             file_mapper=file_mapper,
             blocks_per_file=blocks_per_file,

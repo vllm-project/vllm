@@ -7,7 +7,7 @@ import os
 import time
 import uuid
 from abc import abstractmethod
-from collections.abc import Iterator, Mapping
+from collections.abc import Generator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any, ClassVar
@@ -390,7 +390,7 @@ class DirectIOFSWorker(ThreadPoolFSWorker):
         """Read the file into device memory. Returns bytes read."""
 
     @contextlib.contextmanager
-    def _open(self, path: str, flags: int) -> Iterator[Any]:
+    def _open(self, path: str, flags: int) -> Generator[Any]:
         fd = open_direct(path, flags)
         try:
             handle = self.register_handle(fd)

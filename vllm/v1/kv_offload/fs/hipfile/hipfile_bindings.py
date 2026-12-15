@@ -4,6 +4,7 @@
 
 import ctypes
 import ctypes.util
+import functools
 import os
 from ctypes import (
     POINTER,
@@ -66,7 +67,8 @@ def _get_lib() -> ctypes.CDLL:
     )
 
 
-def _get_function(name: str, restype, argtypes: list):
+@functools.cache
+def _get_function(name: str, restype, argtypes: tuple):
     try:
         fn = getattr(_get_lib(), name)
     except AttributeError as e:
@@ -78,7 +80,7 @@ def _get_function(name: str, restype, argtypes: list):
 
 
 def _error_string(err: int) -> str:
-    fn = _get_function("hipFileGetOpErrorString", c_char_p, [c_int])
+    fn = _get_function("hipFileGetOpErrorString", c_char_p, (c_int,))
     return (fn(err) or b"unknown error").decode()
 
 
@@ -103,12 +105,12 @@ def disable_compat_mode() -> None:
 
 
 def hipFileDriverOpen() -> None:
-    fn = _get_function("hipFileDriverOpen", hipFileError_t, [])
+    fn = _get_function("hipFileDriverOpen", hipFileError_t, ())
     _check_error(fn(), "hipFileDriverOpen")
 
 
 def hipFileDriverClose() -> None:
-    fn = _get_function("hipFileDriverClose", hipFileError_t, [])
+    fn = _get_function("hipFileDriverClose", hipFileError_t, ())
     _check_error(fn(), "hipFileDriverClose")
 
 
@@ -117,7 +119,7 @@ def hipFileHandleRegister(fd: int) -> hipFileHandle_t:
     fn = _get_function(
         "hipFileHandleRegister",
         hipFileError_t,
-        [POINTER(hipFileHandle_t), POINTER(hipFileDescr_t)],
+        (POINTER(hipFileHandle_t), POINTER(hipFileDescr_t)),
     )
     descr = hipFileDescr_t()
     descr.type = HIPFILE_HANDLE_TYPE_OPAQUE_FD
@@ -130,12 +132,12 @@ def hipFileHandleRegister(fd: int) -> hipFileHandle_t:
 
 
 def hipFileHandleDeregister(handle: hipFileHandle_t) -> None:
-    _get_function("hipFileHandleDeregister", None, [hipFileHandle_t])(handle)
+    _get_function("hipFileHandleDeregister", None, (hipFileHandle_t,))(handle)
 
 
 def _io(name: str, handle: hipFileHandle_t, dev_ptr: int, size: int, off: int) -> int:
     fn = _get_function(
-        name, c_ssize_t, [hipFileHandle_t, c_void_p, c_size_t, c_ssize_t, c_ssize_t]
+        name, c_ssize_t, (hipFileHandle_t, c_void_p, c_size_t, c_ssize_t, c_ssize_t)
     )
     ctypes.set_errno(0)
     ret = fn(handle, dev_ptr, size, off, 0)

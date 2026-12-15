@@ -17,6 +17,7 @@ import torch
 
 from vllm.platforms import current_platform
 from vllm.v1.kv_offload.base import (
+    CanonicalKVCacheRef,
     CanonicalKVCaches,
     CanonicalKVCacheTensor,
 )
@@ -244,6 +245,29 @@ def test_hipfile_compat_mode_is_disabled_over_the_environment(monkeypatch):
 
     assert os.environ["HIPFILE_ALLOW_COMPAT_MODE"] == "false"
     assert os.environ["HIPFILE_FORCE_COMPAT_MODE"] == "false"
+
+
+@pytest.mark.parametrize("backend", _BACKENDS[1:], indirect=True)
+@pytest.mark.parametrize(
+    "tensor_page, ref_page",
+    [(_PAGE_SIZE + 512, _PAGE_SIZE + 512), (_PAGE_SIZE, _PAGE_SIZE - 512)],
+)
+def test_hipfile_rejects_unaligned_page_sizes_before_opening_the_driver(
+    fake, mapper, tmp_path, tensor_page, ref_page
+):
+    """Transfers on hipFile's direct path must be aligned to 4096 bytes, and
+    the probe covers one block of one tensor, so a padded or un-padded page
+    size that is not is rejected up front."""
+    tensor = torch.zeros(4, tensor_page, dtype=torch.int8, device="cuda")
+    kv_caches = CanonicalKVCaches(
+        tensors=[CanonicalKVCacheTensor(tensor=tensor, page_size_bytes=tensor_page)],
+        group_data_refs=[[CanonicalKVCacheRef(tensor_idx=0, page_size_bytes=ref_page)]],
+    )
+
+    with pytest.raises(ValueError, match="multiple of 4096"):
+        _make_worker(fake.backend, mapper, kv_caches, tmp_path)
+
+    assert fake.calls == []
 
 
 @pytest.mark.parametrize(
