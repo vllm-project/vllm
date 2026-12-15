@@ -198,7 +198,12 @@ def test_namespace_isolates_processing_and_kernel_config(tmp_path, model_namespa
     assert (
         base
         == model_namespace(
-            config_options={"parallel_config": ParallelConfig(tensor_parallel_size=2)}
+            config_options={
+                "parallel_config": ParallelConfig(
+                    tensor_parallel_size=2,
+                    distributed_executor_backend="mp",
+                )
+            }
         ).digest()
     )
 
