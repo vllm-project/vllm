@@ -216,9 +216,12 @@ class RealtimeConnection:
         This method:
         1. Creates sampling parameters from session config
         2. Passes the streaming input generator to engine.generate()
-        3. Streams transcription.delta events as text is generated
-        4. Sends final transcription.done event with usage stats
-        5. Feeds generated token IDs back to input_stream for next iteration
+        3. Streams transcription.delta events as text is generated, skipping
+           an unfinished output that carries no token ids
+        4. Sends final transcription.done event with usage stats, or one
+           error event if the engine raises
+        5. Feeds generated token IDs back to input_stream for next iteration,
+           unless the model sets `realtime_feeds_output_tokens` to false
         6. Cleans up the audio queue
         """
         request_id = f"rt-{self.connection_id}-{uuid4()}"
@@ -229,12 +232,17 @@ class RealtimeConnection:
         completion_tokens_len: int = 0
 
         try:
+            model_cls = self.serving.model_cls
+            feeds_output_tokens = getattr(
+                model_cls, "realtime_feeds_output_tokens", True
+            )
+
             # Create sampling params
             from vllm.sampling_params import RequestOutputKind, SamplingParams
 
             sampling_params = SamplingParams.from_optional(
                 temperature=0.0,
-                max_tokens=self.serving.model_cls.realtime_max_tokens,
+                max_tokens=model_cls.realtime_max_tokens,
                 output_kind=RequestOutputKind.DELTA,
                 skip_clone=True,
             )
@@ -258,8 +266,10 @@ class RealtimeConnection:
                     full_text += delta
 
                     # append output to input
-                    input_stream.put_nowait(list(output.outputs[0].token_ids))
-                    await self.send(TranscriptionDelta(delta=delta))
+                    if feeds_output_tokens:
+                        input_stream.put_nowait(list(output.outputs[0].token_ids))
+                    if len(output.outputs[0].token_ids) > 0 or output.finished:
+                        await self.send(TranscriptionDelta(delta=delta))
 
                     completion_tokens_len += len(output.outputs[0].token_ids)
 
