@@ -331,7 +331,7 @@ vllm serve <target-moe-model> \
 
 ### Decode and prefill aware incremental policy
 
-`"policy": "lpt_2d"` balances, per MoE layer, the expert load of decode steps and that of steps that schedule prefill tokens as two objectives: the two kinds of steps route tokens to different experts, and each step waits for its busiest rank. A layer far from balance (as at startup) is placed from scratch; afterwards each rearrangement moves at most a few replicas per layer, and a new placement is kept only if the summed-load imbalance drops by at least 1%. Use it with redundant experts and a short `step_interval`, since every rearrangement moves little:
+`"policy": "lpt_2d"` balances, per MoE layer, the expert load of decode steps and that of steps that schedule prefill tokens as two objectives: the two kinds of steps route tokens to different experts, and each step waits for its busiest rank. A layer far from balance (as at startup) is placed from scratch; afterwards each rearrangement moves at most a few replicas per layer, and a new placement is kept only if the imbalance of the decode and the prefill load, counted apart, drops by at least 1%. Use it with redundant experts and a short `step_interval`, since every rearrangement moves little:
 
 ```bash
 vllm serve <moe-model> \

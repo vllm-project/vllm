@@ -7,13 +7,13 @@ Per layer, the expert load of decode steps and that of prefill-carrying steps
 is the larger of its two loads. A layer whose largest cost exceeds
 `full_replan_imbalance` times the balanced load `1 / num_gpus` (the mean of
 the costs underrates it when the two objectives peak on different GPUs) is
-planned from scratch (replicas to the
-largest peak per-replica shares, then vector LPT), its GPU blocks matched to
-the old ones; any other layer moves at most `max_moved_replicas_per_layer`
-replicas by greedy swaps and replica retargets that lower a smooth max of the
-GPU costs. The result is kept only if the summed-load imbalance over all
-layers drops by `min_improvement`. All GPUs form one pool (no group / node
-hierarchy).
+planned from scratch (replicas to the largest peak per-replica shares, then
+vector LPT), its GPU blocks matched to the old ones; any other layer moves at
+most `max_moved_replicas_per_layer` replicas by greedy swaps and replica
+retargets that lower a smooth max of the GPU costs. The result is kept only if
+the imbalance of the decode and the prefill load, each step kind counted as
+its own set of layers, drops by `min_improvement`. All GPUs form one pool (no
+group / node hierarchy).
 """
 
 import numpy as np
@@ -206,7 +206,8 @@ class Lpt2dEplbPolicy(AbstractEplbPolicy):
     max_moved_replicas_per_layer: int = 8
     """Replicas an incremental re-placement may move per layer."""
     min_improvement: float = 0.01
-    """Relative drop of the summed-load imbalance a new placement must reach."""
+    """Relative drop of the decode-and-prefill imbalance a new placement must
+    reach."""
 
     def rebalance_experts(
         self,
@@ -256,8 +257,10 @@ class Lpt2dEplbPolicy(AbstractEplbPolicy):
         new_map = np.stack(rows)
         if old is not None:
             new_map = DefaultEplbPolicy.preserve_intragpu_slots(new_map, num_gpus, old)
-            before = _summed_imbalance(total, old, num_gpus)
-            after = _summed_imbalance(total, new_map, num_gpus)
+            # Decode and prefill steps each wait for their own busiest rank.
+            phases = np.concatenate([decode, prefill])
+            before = _summed_imbalance(phases, np.vstack([old, old]), num_gpus)
+            after = _summed_imbalance(phases, np.vstack([new_map, new_map]), num_gpus)
             if before <= 0 or (before - after) / before < self.min_improvement:
                 new_map = old
         return torch.from_numpy(new_map)
