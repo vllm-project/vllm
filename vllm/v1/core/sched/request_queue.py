@@ -56,6 +56,11 @@ class RequestQueue(ABC):
         queues that do not sort by key, and for requests not in the queue."""
         return
 
+    def refresh(self) -> None:
+        """Re-sort the requests whose ordering key may have changed with no
+        `rekey`. A no-op for queues that track none."""
+        return
+
     @abstractmethod
     def __bool__(self) -> bool:
         """Check if queue has any requests."""
@@ -263,6 +268,9 @@ class TalliedRequestQueue(RequestQueue):
 
     def rekey(self, request: Request) -> None:
         self._queue.rekey(request)
+
+    def refresh(self) -> None:
+        self._queue.refresh()
 
     def __bool__(self) -> bool:
         return bool(self._queue)

@@ -1,0 +1,117 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import heapq
+import time
+from collections.abc import Callable
+from typing import Any
+
+from vllm.v1.core.sched.ordering.base import Ordering, OrderingContext
+from vllm.v1.core.sched.request_queue import KeyedRequestQueue, RequestQueue
+from vllm.v1.request import Request, RequestStatus
+
+# Requests at the head of each queue re-sorted per step for a changed prefix hit.
+REFRESH_TOP_K = 64
+
+
+class _Queue(KeyedRequestQueue):
+    """A keyed queue whose `refresh` re-sorts the requests whose key moved
+    with no `rekey`: those that have now waited `max_wait` seconds, and any of
+    the first `REFRESH_TOP_K` whose key differs from the one they hold."""
+
+    def __init__(self, key: Callable[[Request], Any], max_wait: float) -> None:
+        super().__init__(key)
+        self._max_wait = max_wait
+        # Heap of (arrival time, seq, request) of the requests arrived after
+        # `_refreshed_to`, live while the request's entry has that seq.
+        self._by_arrival: list[tuple[float, int, Request]] = []
+        self._refreshed_to = float("-inf")
+
+    def add_request(self, request: Request) -> None:
+        super().add_request(request)
+        if not self._max_wait:
+            return
+        entries = self._entries
+        if len(self._by_arrival) > 2 * len(entries) + 16:
+            # Drop the requests no longer queued; a sorted list is a heap.
+            self._by_arrival = sorted(
+                (r.arrival_time, seq, r)
+                for _, seq, r in entries.values()
+                if r.arrival_time > self._refreshed_to
+            )
+        elif request.arrival_time > self._refreshed_to:
+            heapq.heappush(
+                self._by_arrival, (request.arrival_time, entries[request][1], request)
+            )
+
+    def refresh(self) -> None:
+        stale = []
+        entries = self._entries
+        if self._max_wait:
+            self._refreshed_to = time.time() - self._max_wait
+            by_arrival = self._by_arrival
+            while by_arrival and by_arrival[0][0] <= self._refreshed_to:
+                _, seq, request = heapq.heappop(by_arrival)
+                entry = entries.get(request)
+                if entry is not None and entry[1] == seq:
+                    stale.append(request)
+        heap = self._heap
+        k = REFRESH_TOP_K
+        # Walk the heap from its root, smallest entry first.
+        frontier = [(heap[0], 0)] if heap else []
+        while frontier and k > 0:
+            entry, i = heapq.heappop(frontier)
+            for child in range(2 * i + 1, min(2 * i + 3, len(heap))):
+                heapq.heappush(frontier, (heap[child], child))
+            request = entry[2]
+            if entries.get(request) is entry:
+                k -= 1
+                if self._key(request) != entry[0]:
+                    stale.append(request)
+        for request in stale:
+            self.rekey(request)
+
+
+class ShortestPrefillFirstOrdering(Ordering):  # unref: ignore[unused-class]
+    """Fewest prompt tokens left to prefill first, earlier arrival breaking
+    ties: among waiting requests, and among running prefill chunks.
+
+    What is left is the scheduler's estimate for a waiting request: its tokens
+    not yet computed, or else not in the local prefix cache. A KV connector
+    may hit more, which only a lookup tells: the hit of the request's last
+    lookup counts, and requests not looked up yet go after the others, in
+    arrival order, rather than be ranked by their local hit alone.
+
+    Preempted requests, and those that arrived more than
+    `--shortest-prefill-first-max-wait` seconds ago, go ahead of all others,
+    in arrival order. Preempts the last running request, as FCFS does.
+    """
+
+    refreshes_queues = True
+    reorder_running_prefills = True
+
+    def __init__(self, context: OrderingContext) -> None:
+        super().__init__(context)
+        self.max_wait = context.scheduler_config.shortest_prefill_first_max_wait
+        self._estimator = context.prefill_estimator
+
+    def key(self, request: Request) -> Any:
+        arrival_time = request.arrival_time
+        if request.status == RequestStatus.PREEMPTED or (
+            self.max_wait and time.time() - arrival_time >= self.max_wait
+        ):
+            return (0, arrival_time)
+        if self._estimator.awaits_lookup(request):
+            return (2, arrival_time)
+        return (1, self._estimator.num_prefill_tokens(request), arrival_time)
+
+    def create_queue(self) -> RequestQueue:
+        return _Queue(self.key, self.max_wait)
+
+    def refresh_queues(
+        self,
+        waiting: RequestQueue,
+        async_kv_waiting: RequestQueue,
+        kv_holding_waiting: RequestQueue,
+    ) -> None:
+        for queue in (waiting, async_kv_waiting, kv_holding_waiting):
+            queue.refresh()

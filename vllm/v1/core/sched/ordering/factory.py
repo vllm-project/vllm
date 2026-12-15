@@ -36,3 +36,8 @@ OrderingFactory.register_ordering(
 OrderingFactory.register_ordering(
     "priority", "vllm.v1.core.sched.ordering.priority", "PriorityOrdering"
 )
+OrderingFactory.register_ordering(
+    "shortest_prefill_first",
+    "vllm.v1.core.sched.ordering.shortest_prefill_first",
+    "ShortestPrefillFirstOrdering",
+)

@@ -575,11 +575,16 @@ class PrefillHold:
 
     def _prefill_queue(self, chunks: Iterable["Request"]) -> Iterator[int]:
         """Yield queued requests' tokens left to prefill in admission order."""
-        for req in sorted(chunks, key=lambda r: r.arrival_time):
+        sched = self._scheduler
+        ordering = sched.ordering
+        if ordering.reorder_running_prefills:
+            chunks = sorted(chunks, key=ordering.key)
+        else:
+            chunks = sorted(chunks, key=lambda r: r.arrival_time)
+        for req in chunks:
             remaining = req.num_tokens - req.num_computed_tokens
             if remaining > 0:
                 yield remaining
-        sched = self._scheduler
         num_prefill_tokens = sched.prefill_estimator.num_prefill_tokens
         # Free KV blocks if the last release stopped for lack of them.
         free = (
