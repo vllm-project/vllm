@@ -86,6 +86,41 @@ media rather than mixing raw and metadata-only inputs.
 This does not add `/v1/audio/transcriptions` or realtime routes to the example
 proxy.
 
+### Token-level HTTP handoff
+
+Enable `--enable-scale-out` on every worker. Call the proxy's
+`/inference/v1/generate` with unexpanded media markers in `token_ids` and
+`content_parts` in marker order. A media part has a `type` such as `image_url`,
+a `url`, and an optional `uuid`. For inline audio, use `type: "input_audio"`
+with `input_audio: {"data": "...", "format": "wav"}`. Workers that handle raw
+media accept `mm_processor_kwargs` (including supported `use_audio_in_video`)
+and `media_io_kwargs` when started with `--trust-request-mm-kwargs`.
+
+With `return_prompt_features`, E returns the expanded tokens and layout-only
+`features`. The proxy forwards them with EC parameters to P/PD and sends
+P's KV parameters with the same layout to a KV-only D. With Mooncake EC
+and separate P/D, advertise P's control address via dynamic registration.
+
+Transferred KV must cover all media embedding positions. D recomputes at least
+the last prompt token. Use E+PD for prompt logprobs or requests that skip
+prefix-cache reads.
+
+Opt a modality into fan-out with `--image-fanout-token-id`,
+`--audio-fanout-token-id`, or `--video-fanout-token-id`. Use matching models
+and settings on all E instances and verify that the modality expands
+identically in isolation and in the full prompt. Examples are Qwen3-VL image
+`151655` and Qwen2.5-Omni audio `151646` or video `151656`. The proxy batches
+images per E, sends each audio clip or video intact, and reassembles results
+in input order. Mixed media and per-item option lists use a single E.
+
+The proxy falls back to raw media at P/PD when no E publishes a usable NIXL
+encoding. It attempts to cancel known Mooncake reservations for discarded fragments.
+
+`--decode-retries` can rerun the worker stages after a decode HTTP 500 before
+streaming starts, using fresh transfer handles. It applies to requests without
+externally prepared features or handles. `--no-rewrite` forwards raw media to
+P/PD for debugging.
+
 ---
 
 ## 3  Test Script
