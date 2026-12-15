@@ -406,6 +406,7 @@ class Scheduler(SchedulerInterface):
             enable_mamba_shared_prefix_checkpoint=(
                 self.cache_config.enable_mamba_shared_prefix_checkpoint
             ),
+            prefix_caching_mode=self.cache_config.prefix_caching_mode,
         )
         # Slots the first decode step adds past a request's full sequence.
         self._decode_step_tokens = (

@@ -157,6 +157,15 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
             )
         return True
 
+    @classmethod
+    def supports_snapshot_prefix_cache(
+        cls, kv_transfer_config: KVTransferConfig
+    ) -> bool:
+        # The KV it loads is indexed when the load lands. As a consumer of a
+        # prefill instance it receives KV the way P/D decode does, which is
+        # not supported yet.
+        return kv_transfer_config.kv_role in ("kv_producer", "kv_both")
+
     @staticmethod
     def _validate_kv_cache_config(
         vllm_config: VllmConfig, kv_cache_config: KVCacheConfig
