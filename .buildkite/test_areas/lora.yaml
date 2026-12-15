@@ -54,6 +54,7 @@ steps:
   - vllm/lora
   - vllm/model_executor/layers/fused_moe/
   - vllm/model_executor/models/transformers/moe.py
+  - vllm/v1/worker/gpu/lora_utils.py
   - tests/lora
   working_dir: "/vllm-workspace/"
   commands:
@@ -88,6 +89,7 @@ steps:
       - vllm/lora
       - vllm/model_executor/layers/fused_moe/
       - vllm/model_executor/models/transformers/moe.py
+      - vllm/v1/worker/gpu/lora_utils.py
       - vllm/platforms/rocm.py
       - tests/lora
       commands:

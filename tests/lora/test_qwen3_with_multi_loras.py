@@ -5,6 +5,9 @@
 2. test multi loras request
 """
 
+import shutil
+from pathlib import Path
+
 import pytest
 
 from tests.utils import create_new_process_for_each_test, multi_gpu_only
@@ -247,6 +250,59 @@ def test_load_inplace_offline_reload(
         second_output = outputs[0].outputs[0].text.strip()
         assert "Woof Woof Woof" in second_output, (
             f"Expected woofing output, got: {second_output}"
+        )
+
+
+def test_load_inplace_request_keeps_its_adapter(
+    vllm_runner,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    qwen3_meowing_lora_files: str,
+    qwen3_woofing_lora_files: str,
+) -> None:
+    """A load_inplace request loads its adapter once, on its first step, so
+    weights saved to its path mid-request do not change its output.
+    """
+    # Run the engine in this process so the test can step it.
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    lora_path = tmp_path / "adapter"
+    shutil.copytree(qwen3_meowing_lora_files, lora_path, copy_function=shutil.copyfile)
+    with vllm_runner(
+        MODEL_PATH,
+        enable_lora=True,
+        max_loras=2,
+        max_lora_rank=LORA_RANK,
+        max_model_len=512,
+        gpu_memory_utilization=0.5,
+        enable_chunked_prefill=None,
+    ) as runner:
+        engine = runner.llm.llm_engine
+        messages = format_chatml_messages(
+            "Make your favorite animal noise.",
+            system_prompt="Follow the instructions to make animal noises",
+        )
+        prompt = runner.llm.get_tokenizer().apply_chat_template(
+            messages, tokenize=False, add_generation_prompt=True
+        )
+        sampling_params = SamplingParams(temperature=0, max_tokens=10)
+        lora_request = LoRARequest("test-adapter", 1, str(lora_path), load_inplace=True)
+
+        engine.add_request("meow", prompt, sampling_params, lora_request=lora_request)
+        outputs = []
+        while not outputs:
+            outputs = engine.step()
+        # Save new weights to the adapter's path mid-request.
+        shutil.copytree(
+            qwen3_woofing_lora_files,
+            lora_path,
+            dirs_exist_ok=True,
+            copy_function=shutil.copyfile,
+        )
+        while engine.has_unfinished_requests():
+            outputs = engine.step() or outputs
+        first_output = outputs[0].outputs[0].text.strip()
+        assert "Meow Meow Meow" in first_output and "Woof" not in first_output, (
+            f"Expected meowing output, got: {first_output}"
         )
 
 

@@ -5,6 +5,7 @@
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
+import msgspec
 import numpy as np
 
 from vllm.lora.request import LoRARequest
@@ -113,12 +114,23 @@ class LoraState:
         prompt_lora_mapping = tuple(lora_ids.repeat(num_logits))
         token_lora_mapping = tuple(lora_ids.repeat(num_scheduled_tokens))
         active_lora_requests: set[LoRARequest] = self.get_activate_loras(req_ids)
+        # load_inplace reloads the adapter: on a request's first step only.
+        for req_id in req_ids:
+            lora_request = self.lora_requests.get(req_id)
+            if lora_request is not None and lora_request.load_inplace:
+                self.lora_requests[req_id] = msgspec.structs.replace(
+                    lora_request, load_inplace=False
+                )
         return prompt_lora_mapping, token_lora_mapping, active_lora_requests
 
     def get_activate_loras(self, req_ids: list[str]) -> set[LoRARequest]:
-        active_lora_requests: set[LoRARequest] = set()
+        # One request per adapter id; a request that reloads it wins.
+        active_lora_requests: dict[int, LoRARequest] = {}
         for req_id in req_ids:
             lora_request = self.lora_requests.get(req_id)
-            if lora_request is not None:
-                active_lora_requests.add(lora_request)
-        return active_lora_requests
+            if lora_request is not None and (
+                lora_request.load_inplace
+                or lora_request.lora_int_id not in active_lora_requests
+            ):
+                active_lora_requests[lora_request.lora_int_id] = lora_request
+        return set(active_lora_requests.values())

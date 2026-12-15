@@ -80,3 +80,45 @@ def test_num_active_loras_counts_base_requests_with_adapters():
     assert count(["req-a"]) == 1
     assert count(["req-a", "req-b"]) == 2
     assert count(["req-b", "req-c"]) == 0
+
+
+def _run_step(state: LoraState, req_indices: dict[str, int]) -> set[LoRARequest]:
+    """One step in model runner order; returns the adapters it activates."""
+    req_ids = list(req_indices)
+    # The runner counts active adapters before make_lora_inputs; keep that order.
+    get_num_active_loras_for_dispatch(LoRAConfig(max_loras=2), state, req_ids, False)
+    ones = np.ones(len(req_ids), dtype=np.int32)
+    idx_mapping = np.array(list(req_indices.values()), dtype=np.int32)
+    return state.make_lora_inputs(req_ids, idx_mapping, ones, ones)[2]
+
+
+def test_load_inplace_reloads_only_on_first_step():
+    """load_inplace re-reads the adapter from disk, so only a request's first
+    step may pass it on, not every decode step."""
+    state = LoraState(max_num_reqs=1)
+    lora = LoRARequest("adapter", 1, "/tmp/adapter", load_inplace=True)
+    state.add_request("req-a", 0, lora)
+
+    assert [r.load_inplace for r in _run_step(state, {"req-a": 0})] == [True]
+    assert [r.load_inplace for r in _run_step(state, {"req-a": 0})] == [False]
+    # The caller may pass the same request again to reload.
+    assert lora.load_inplace
+
+
+@pytest.mark.parametrize("new_name", ["adapter", "adapter-v2"])
+def test_load_inplace_reloads_beside_running_request_of_same_adapter(
+    new_name: str,
+):
+    """A new load_inplace request reloads even when a running request of the
+    same adapter id, already past its reload, shares its first step."""
+    state = LoraState(max_num_reqs=2)
+    running = LoRARequest("adapter", 1, "/tmp/adapter", load_inplace=True)
+    state.add_request("running", 0, running)
+    _run_step(state, {"running": 0})
+    new = LoRARequest(new_name, 1, "/tmp/adapter", load_inplace=True)
+    state.add_request("new", 1, new)
+    batch = {"running": 0, "new": 1}
+
+    first = _run_step(state, batch)
+    assert {r.load_inplace for r in first} == {True}
+    assert [r.load_inplace for r in _run_step(state, batch)] == [False]
