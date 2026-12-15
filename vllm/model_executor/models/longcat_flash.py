@@ -44,7 +44,6 @@ from transformers import LongcatFlashConfig
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import CacheConfig, VllmConfig
 from vllm.distributed import get_pp_group
-from vllm.logger import init_logger
 from vllm.model_executor.layers.activation import SiluAndMul
 from vllm.model_executor.layers.fused_moe import (
     FusedMoEFactory,
@@ -64,8 +63,8 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
 )
 from vllm.model_executor.model_loader.weight_utils import (
     LoaderFunction,
-    composed_weight_loader,
     default_weight_loader,
+    transformed_weight_loader,
 )
 from vllm.model_executor.models.deepseek_v2 import DeepseekV2MLAAttention
 from vllm.model_executor.utils import set_weight_attrs
@@ -81,11 +80,9 @@ from .utils import (
     maybe_prefix,
 )
 
-logger = init_logger(__name__)
-
 
 def _scaled_weight_loader(scale: float) -> LoaderFunction:
-    return composed_weight_loader(default_weight_loader, lambda x: x * scale)
+    return transformed_weight_loader(default_weight_loader, lambda x: x * scale)
 
 
 def scale_mla_lora_norms_on_load(self_attn: nn.Module, config) -> None:

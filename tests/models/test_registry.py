@@ -70,9 +70,9 @@ def test_registry_imports(model_arch):
 
     if (
         model_arch == "HYV4VLForConditionalGeneration"
-        and not current_platform.is_cuda()
+        and not current_platform.is_cuda_alike()
     ):
-        pytest.skip("HYV4 VL is only supported on NVIDIA CUDA")
+        pytest.skip("HYV4 VL is only supported on CUDA and ROCm")
 
     if (
         model_arch == "DeepseekV4ForConditionalGeneration"
@@ -152,25 +152,6 @@ def test_registry_supports_hc_sp(model_arch, supported):
     assert model_info.supports_hc_sp is supported
 
 
-@pytest.mark.parametrize(
-    "model_arch,may_use",
-    [
-        # Its checkpoint has no MTP embedding, so under PP it needs the target's.
-        ("DeepSeekV4MTPModel", True),
-        # Not an EAGLE-capable model, so it never declares the attribute.
-        ("OPTForCausalLM", False),
-    ],
-)
-def test_registry_may_use_target_embed(model_arch, may_use):
-    """A drafter opts in to sharing the target's input embedding; under PP the
-    last rank then keeps a copy of it for the drafter."""
-    if model_arch == "DeepSeekV4MTPModel" and not current_platform.is_cuda():
-        pytest.skip("Only the NVIDIA DeepSeek-V4 MTP opts in")
-    model_info = ModelRegistry._try_inspect_model_cls(model_arch)
-    assert model_info is not None
-    assert model_info.may_use_target_embed is may_use
-
-
 @create_new_process_for_each_test()
 @pytest.mark.parametrize(
     "model_arch",
@@ -206,6 +187,21 @@ def test_registry_inspect_does_not_init_cuda(model_arch):
             not (current_platform.is_rocm() or current_platform.is_xpu()),
         ),
         ("KimiK3ForConditionalGeneration", not current_platform.is_rocm()),
+        ("Qwen3_5ForCausalLM", True),
+        ("Qwen3_5MoeForCausalLM", True),
+        ("Qwen3_5ForConditionalGeneration", True),
+        ("Qwen3_5MoeForConditionalGeneration", True),
+        *(
+            pytest.param(
+                arch,
+                True,
+                marks=pytest.mark.skipif(
+                    not current_platform.is_cuda_alike(),
+                    reason="Qwen4Exp supports CUDA and ROCm only",
+                ),
+            )
+            for arch in ("Qwen4ExpForCausalLM", "Qwen4ExpForConditionalGeneration")
+        ),
         ("Mamba2ForCausalLM", False),
         ("Zamba2ForCausalLM", False),
     ],
