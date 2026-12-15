@@ -98,21 +98,31 @@ def _layer_checks(mono, model, experts, inp, i, s, kv, tag):
     assert M.rel(got_res, res_ref[sure]) < 3e-3, tag
     assert M.cos(got_out, out_ref[sure]) > 0.99998, tag
     assert M.rel(got_out, out_ref[sure]) < 6e-3, tag
-    # ---- the next layer's front on the launch's `out`: vLLM's GEMM rounds
-    # the same fp32 dots to bf16 in another order (1 ulp), the norm and RoPE
-    # then round once more
+    # ---- the next layer's front on the launch's `out`: `ErgoAttention.core`
+    # (vLLM's fused QK norm and RoPE) on the wqkv product rounded once to bf16
+    # from float64. The launch sums each dot in fp32 and rounds once: within
+    # a bf16 ulp of that product. vLLM's own GEMM is not, at every width: at
+    # 14 rows about half of v is more than an ulp off the float64 product (up
+    # to 3 ulps), which would make it the looser side of the check. q / k / v
+    # then differ by that ulp, carried through the norm and RoPE.
+    wqkv = nxt.attention.wqkv
+    exact = (out["out"].double() @ wqkv.weight.double().t()).to(out["out"].dtype)
+    v_ulp = 2.0 ** (torch.frexp(exact[:, -out["v"].shape[1] :].float())[1] - 8)
+    assert ((out["v"].float() - exact[:, -out["v"].shape[1] :].float()).abs()
+            <= v_ulp).all(), tag  # fmt: skip
     captured = {}
 
     def capture(q, k, v, *args, **kwargs):
         captured.update(q=q, k=k, v=v)
         return q
 
-    saved = nxt.attention.attn.forward
+    saved = nxt.attention.attn.forward, wqkv.forward
     nxt.attention.attn.forward = capture
+    wqkv.forward = lambda x: (exact.clone(), None)
     try:
         nxt.attention.core(inp["positions"], out["out"])
     finally:
-        nxt.attention.attn.forward = saved
+        nxt.attention.attn.forward, wqkv.forward = saved
     for n in ("q", "k", "v"):
         torch.testing.assert_close(
             out[n], captured[n], rtol=2**-6, atol=2**-6, msg=lambda m, n=n: f"{n}: {m}"

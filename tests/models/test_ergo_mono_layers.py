@@ -73,6 +73,21 @@ def _step(tp: int, rank: int, device) -> None:
         run_layer(key, t, **kw)
         if kw["front"]:
             mono_kv[names[kw["layer"] + 1]] = (t["k_out"], t["v_out"])
+        i = kw["layer"]
+        x = M.scratch_views(mono, key.tokens)["x"]
+        mono_picks[i] = M.route(x, model.layers[i].feed_forward)[0].sort(-1)[0]
+
+    # each MoE layer's top-8 per row, from its MoE input (the stock layer's,
+    # the launch's own `x`)
+    stock_picks, mono_picks = {}, {}
+    routed_rows = [0, 0]  # routed alike in every layer, all rows
+
+    def record_route(moe, args, i):
+        stock_picks[i] = M.route(args[0], moe)[0].sort(-1)[0]
+
+    for i in M.MOE_LAYERS:
+        moe = model.layers[i].feed_forward
+        moe.register_forward_pre_hook(lambda m, a, _i=i: record_route(m, a, _i))
 
     for routed in (False, True):
         # The routed experts off (their output norm scales 0: both paths' routed
@@ -109,11 +124,35 @@ def _step(tp: int, rank: int, device) -> None:
                 finally:
                     runtime._kv_target, mono_layer.run_layer = orig
                     serving = False
-                # the launch wrote every k / v: the attention took none
-                assert not stock_kv, (tag, sorted(stock_kv))
+                # the fronts wrote layers 2 and 3's k / v: their attention took
+                # none; the dense layer 0 and the first MoE layer (no launch
+                # before it) still pass theirs, as the stock path does
+                fronted = set(names.values())
+                assert set(stock_kv) == set(ref_kv) - fronted, (tag, sorted(stock_kv))
+                assert fronted <= set(ref_kv), (tag, sorted(ref_kv))
             assert M.same_on_every_rank(got), tag
             if routed:
-                assert M.cos(got, want) > 0.995 and M.rel(got, want) < 0.1, tag
+                # The launch's W4A8 experts move each MoE layer's output by a
+                # few % (rel ~3e-2 a row after three layers); the next layers'
+                # routers see that, and a row whose 8th and 9th scores are
+                # closer than it picks another expert, which moves the row by
+                # ~20-30 %. Rows routed alike in every layer are held to the
+                # W4A8 bound, the others to a sanity bound. (The launch's own
+                # route is checked on its own input in the numerics test.)
+                alike = torch.stack(
+                    [(stock_picks[i] == mono_picks[i]).all(-1) for i in M.MOE_LAYERS]
+                ).all(0)
+                routed_rows[0] += int(alike.sum())
+                routed_rows[1] += got.shape[0]
+                for j in range(got.shape[0]):
+                    c, r = M.cos(got[j], want[j]), M.rel(got[j], want[j])
+                    if alike[j]:
+                        assert c > 0.999 and r < 5e-2, (tag, j, c, r)
+                    else:
+                        # other experts in up to three layers (and vLLM's MoE
+                        # sums its picks in a run-dependent order, so which
+                        # rows flip varies): finite and the same direction
+                        assert got[j].isfinite().all() and c > 0.8, (tag, j, c, r)
             else:
                 assert M.cos(got, want) > 0.9999 and M.rel(got, want) < 1.5e-2, tag
             # the fronts' inserts: the launch's k / v as vLLM inserts them,
@@ -150,6 +189,9 @@ def _step(tp: int, rank: int, device) -> None:
                     for c in (cache, ref)
                 )
                 assert M.rel(a, b) < (5e-2 if mode == 2 else 2e-2), (tag, name)
+    # the inputs' seeds route 23 of the 38 rows alike; the bound has to hold
+    # on most of the routed rows
+    assert 2 * routed_rows[0] >= routed_rows[1], routed_rows
     mono.close()
 
 
