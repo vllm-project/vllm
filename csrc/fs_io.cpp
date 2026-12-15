@@ -41,6 +41,54 @@ constexpr int kAlreadyPresent = -1;
 // not an errno: a short write sets none, so there is no real one to report.
 constexpr int kShortWrite = -2;
 
+// Upper bound on retries for transient interrupted read(2)/write(2) syscalls
+// per block. Keep in sync with _MAX_IO_RETRIES in fs/io.py.
+constexpr int kMaxIoRetries = 10;
+
+// Delete on failed load by default (e.g. EIO from checksum-validating
+// filesystems or premature EOF); escape errnos that indicate transient host,
+// network, access, alignment/config, or path errors rather than corrupt
+// on-disk block data. Keep in sync with should_delete() in fs/io.py.
+inline bool should_delete(int err) {
+  switch (err) {
+    case EACCES:
+    case EAGAIN:
+#if defined(EWOULDBLOCK) && EWOULDBLOCK != EAGAIN
+    case EWOULDBLOCK:
+#endif
+    case EBADF:
+    case EBUSY:
+    case ECONNRESET:
+    case EFAULT:
+    case EHOSTUNREACH:
+    case EINTR:
+    case EINVAL:
+    case EISDIR:
+    case ELOOP:
+    case EMFILE:
+    case ENAMETOOLONG:
+    case ENETUNREACH:
+    case ENFILE:
+    case ENOENT:
+    case ENOMEM:
+    case ENOTCONN:
+    case ENOTDIR:
+    case EPERM:
+    case EROFS:
+    case ESTALE:
+    case ETIMEDOUT:
+      return false;
+    default:
+      return true;
+  }
+}
+
+// Retry transient interrupted read(2)/write(2) syscalls up to kMaxIoRetries
+// times. Keep in sync with should_retry() in fs/io.py.
+inline bool should_retry(int err, int retries) {
+  return retries < kMaxIoRetries && err == EINTR;
+}
+
 // Core single-block store: src/size are raw pointer + byte count. Returns 0
 // on success, kAlreadyPresent if dest_path exists, kShortWrite on a short
 // write, or the errno of the failing step on failure -- captured before any
@@ -64,14 +112,16 @@ inline int _store_block(const char* tmp_path, const char* dest_path,
   }
 
   size_t total_written = 0;
+  int retries = 0;
   while (total_written < size) {
     const ssize_t written =
         write(fd, src + total_written, size - total_written);
     if (written < 0) {
-      if (errno == EINTR) {
+      const int err = errno;
+      if (should_retry(err, retries)) {
+        retries++;
         continue;
       }
-      const int err = errno;
       close(fd);  // Best-effort cleanup; the real error is already captured.
       unlink(tmp_path);
       return err;
@@ -105,30 +155,37 @@ inline int _store_block(const char* tmp_path, const char* dest_path,
 }
 
 // Core single-block load: dst/size are raw pointer + byte count. Returns 0
-// on success, or the errno of the failing step on failure. Removes the source
-// file ONLY on premature EOF (read(2) returned 0 before size bytes were read):
-// stores are atomic, so a truncated file is genuine corruption. Open failures
-// and read errors (bytes_read < 0) are transient/ambiguous and leave the file
-// untouched; a close failure after a full read is harmless and does not fail
-// the load.
+// on success, or the errno of the failing step on failure. Deletes the source
+// file on failed load by default (e.g. premature EOF or EIO from
+// checksum-validating filesystems), escaping errnos for which should_delete()
+// returns false. A close failure after a full read is harmless and does not
+// fail the load.
 inline int _load_block(const char* source_path, char* dst, size_t size,
                        bool use_o_direct) {
   const int o_direct_flag = use_o_direct ? kODirectFlag : 0;
   const int fd = open(source_path, O_RDONLY | o_direct_flag, 0);
   if (fd < 0) {
-    return errno;
+    const int err = errno;
+    if (should_delete(err)) {
+      unlink(source_path);
+    }
+    return err;
   }
 
   size_t total_read = 0;
+  int retries = 0;
   while (total_read < size) {
     const ssize_t bytes_read = read(fd, dst + total_read, size - total_read);
     if (bytes_read < 0) {
-      if (errno == EINTR) {
+      const int err = errno;
+      if (should_retry(err, retries)) {
+        retries++;
         continue;
       }
-      // Transient read error: leave the file untouched.
-      const int err = errno;
       close(fd);
+      if (should_delete(err)) {
+        unlink(source_path);
+      }
       return err;
     }
     if (bytes_read == 0) {

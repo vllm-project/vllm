@@ -856,6 +856,195 @@ def test_load_truncated_file_unlinks_on_eof(tmp_path, monkeypatch, use_c_ext):
     assert not src.exists()
 
 
+def test_should_delete_defaults_true_and_escapes_transient_errnos():
+    """should_delete defaults to True (e.g. EIO, unknown errnos, None) and
+    escapes transient/resource/access/path errnos."""
+    import vllm.v1.kv_offload.tiering.fs.io as io_mod
+
+    assert io_mod.should_delete(errno.EIO) is True
+    assert io_mod.should_delete(None) is True
+    assert io_mod.should_delete(9999) is True
+
+    for escaped in (
+        errno.EACCES,
+        errno.EAGAIN,
+        errno.EBADF,
+        errno.EBUSY,
+        errno.ECONNRESET,
+        errno.EFAULT,
+        errno.EHOSTUNREACH,
+        errno.EINTR,
+        errno.EINVAL,
+        errno.EISDIR,
+        errno.ELOOP,
+        errno.EMFILE,
+        errno.ENAMETOOLONG,
+        errno.ENETUNREACH,
+        errno.ENFILE,
+        errno.ENOENT,
+        errno.ENOMEM,
+        errno.ENOTCONN,
+        errno.ENOTDIR,
+        errno.EPERM,
+        errno.EROFS,
+        errno.ESTALE,
+        errno.ETIMEDOUT,
+    ):
+        assert io_mod.should_delete(escaped) is False
+
+
+def test_should_retry_bounds_eintr():
+    """should_retry allows EINTR only up to _MAX_IO_RETRIES and rejects other
+    errnos."""
+    import vllm.v1.kv_offload.tiering.fs.io as io_mod
+
+    assert io_mod.should_retry(errno.EINTR, 0) is True
+    assert io_mod.should_retry(errno.EINTR, io_mod._MAX_IO_RETRIES - 1) is True
+    assert io_mod.should_retry(errno.EINTR, io_mod._MAX_IO_RETRIES) is False
+    for err in (errno.EIO, errno.EAGAIN, errno.ENOSPC, None):
+        assert io_mod.should_retry(err, 0) is False
+
+
+def test_load_eio_deletes_corrupt_file(tmp_path, monkeypatch):
+    """A read failing with EIO (e.g. checksum mismatch) deletes the file."""
+    import vllm.v1.kv_offload.tiering.fs.io as io_mod
+
+    monkeypatch.setattr(io_mod, "_HAS_FSIO_C", False)
+
+    def fail_eio(fd, buffers):
+        raise OSError(errno.EIO, os.strerror(errno.EIO))
+
+    monkeypatch.setattr(os, "readv", fail_eio)
+
+    block = 4096
+    src = tmp_path / "corrupt_checksum.bin"
+    src.write_bytes(b"a" * block)
+    out = bytearray(block)
+    with pytest.raises(OSError) as exc_info:
+        io_mod.batch_load_block(
+            [str(src)], memoryview(out), [0], block, use_o_direct=False
+        )
+    assert exc_info.value.errno == errno.EIO
+    assert not src.exists()
+
+
+@pytest.mark.parametrize(
+    "err",
+    [errno.EMFILE, errno.EINVAL, errno.ESTALE, errno.EACCES],
+)
+def test_load_escaped_errno_preserves_file(tmp_path, monkeypatch, err):
+    """Escaped non-corruption errnos fail the load without deleting the file."""
+    import vllm.v1.kv_offload.tiering.fs.io as io_mod
+
+    monkeypatch.setattr(io_mod, "_HAS_FSIO_C", False)
+
+    def fail_err(fd, buffers):
+        raise OSError(err, os.strerror(err))
+
+    monkeypatch.setattr(os, "readv", fail_err)
+
+    block = 4096
+    payload = b"z" * block
+    src = tmp_path / f"healthy_{err}.bin"
+    src.write_bytes(payload)
+    out = bytearray(block)
+    with pytest.raises(OSError) as exc_info:
+        io_mod.batch_load_block(
+            [str(src)], memoryview(out), [0], block, use_o_direct=False
+        )
+    assert exc_info.value.errno == err
+    assert src.exists()
+    assert src.read_bytes() == payload
+
+
+def test_store_and_load_retry_bounded_eintr(tmp_path, monkeypatch):
+    """EINTR retries succeed up to _MAX_IO_RETRIES and stop once exhausted."""
+    import vllm.v1.kv_offload.tiering.fs.io as io_mod
+
+    monkeypatch.setattr(io_mod, "_HAS_FSIO_C", False)
+
+    real_write = os.write
+    real_readv = os.readv
+    max_retries = io_mod._MAX_IO_RETRIES
+    block = 4096
+    payload = bytearray(os.urandom(block))
+    dest = tmp_path / "eintr_ok.bin"
+
+    # Exactly _MAX_IO_RETRIES EINTRs before succeeding should pass.
+    write_eintrs = 0
+
+    def flaky_write_ok(fd, data):
+        nonlocal write_eintrs
+        if write_eintrs < max_retries:
+            write_eintrs += 1
+            raise OSError(errno.EINTR, os.strerror(errno.EINTR))
+        return real_write(fd, data)
+
+    read_eintrs = 0
+
+    def flaky_readv_ok(fd, buffers):
+        nonlocal read_eintrs
+        if read_eintrs < max_retries:
+            read_eintrs += 1
+            raise OSError(errno.EINTR, os.strerror(errno.EINTR))
+        return real_readv(fd, buffers)
+
+    monkeypatch.setattr(os, "write", flaky_write_ok)
+    monkeypatch.setattr(os, "readv", flaky_readv_ok)
+
+    assert (
+        io_mod.batch_store_block(
+            [str(dest)], memoryview(payload), [0], block, use_o_direct=False
+        )
+        == 1
+    )
+    assert write_eintrs == max_retries
+    out = bytearray(block)
+    io_mod.batch_load_block(
+        [str(dest)], memoryview(out), [0], block, use_o_direct=False
+    )
+    assert read_eintrs == max_retries
+    assert out == payload
+    assert dest.exists()
+
+    # Persistent EINTR must stop after max_retries + 1 attempts.
+    write_attempts = 0
+
+    def always_eintr_write(fd, data):
+        nonlocal write_attempts
+        write_attempts += 1
+        raise OSError(errno.EINTR, os.strerror(errno.EINTR))
+
+    read_attempts = 0
+
+    def always_eintr_readv(fd, buffers):
+        nonlocal read_attempts
+        read_attempts += 1
+        raise OSError(errno.EINTR, os.strerror(errno.EINTR))
+
+    monkeypatch.setattr(os, "write", always_eintr_write)
+    monkeypatch.setattr(os, "readv", always_eintr_readv)
+
+    dest_fail = tmp_path / "eintr_fail.bin"
+    with pytest.raises(OSError) as write_exc:
+        io_mod.batch_store_block(
+            [str(dest_fail)], memoryview(payload), [0], block, use_o_direct=False
+        )
+    assert write_exc.value.errno == errno.EINTR
+    assert write_attempts == max_retries + 1
+    assert not dest_fail.exists()
+    assert [p.name for p in tmp_path.iterdir()] == ["eintr_ok.bin"]
+
+    with pytest.raises(OSError) as read_exc:
+        io_mod.batch_load_block(
+            [str(dest)], memoryview(out), [0], block, use_o_direct=False
+        )
+    assert read_exc.value.errno == errno.EINTR
+    assert read_attempts == max_retries + 1
+    # EINTR is escaped by should_delete, so the healthy block file survives.
+    assert dest.exists()
+
+
 def test_wait_idle_blocks_until_tasks_complete(monkeypatch):
     """wait_idle must not return while a task is still in flight."""
     pool = DualQueueThreadPool(n_read_threads=1, n_write_threads=1)
