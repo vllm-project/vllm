@@ -52,6 +52,7 @@ typedef struct {
 _Static_assert(sizeof(niql__kwaitv) == 24, "futex_waitv ABI");
 #elif defined(__APPLE__)
   #include <fcntl.h>
+  #include <limits.h>
   #include <sys/event.h>
   #include <os/clock.h>
   #include <os/os_sync_wait_on_address.h>
@@ -228,6 +229,12 @@ static _Thread_local int g_drain_eintr;
 
 NIQL_API void niql_test_set_drain_eintr(int times) { g_drain_eintr = times; }
 
+/* rc8.26.3: a signal that lands as a wait's deadline passes: this thread's next
+ * `times` polls with a finite deadline wait it out, then fail with EINTR. */
+static _Thread_local int g_poll_eintr;
+
+NIQL_API void niql_test_set_poll_eintr(int times) { g_poll_eintr = times; }
+
 static ssize_t mirror_read(int fd, uint64_t* v) {
   if (g_drain_eintr > 0) {
     g_drain_eintr--;
@@ -255,6 +262,16 @@ void niql__mirror_drain(int rfd) {
 
 int niql__poll(struct pollfd* fds, unsigned n, uint64_t deadline_ns) {
   struct timespec ts, *bound = NULL;
+  #if NIQL_TEST_HOOKS
+  if (g_poll_eintr > 0 && deadline_ns != NIQL_FOREVER) {
+    g_poll_eintr--;
+    for (uint64_t now; (now = niql__monotonic_ns()) < deadline_ns;) {
+      to_timespec(deadline_ns - now, &ts);
+      nanosleep(&ts, NULL);
+    }
+    return -EINTR;
+  }
+  #endif
   if (deadline_ns != NIQL_FOREVER) {
     uint64_t now = niql__monotonic_ns();
     to_timespec(deadline_ns > now ? deadline_ns - now : 0, &ts);
@@ -284,7 +301,17 @@ int niql__timer_set(niql__timers* t, unsigned slot, uint64_t abs_ns) {
   memset(&v, 0, sizeof v);
   to_timespec(abs_ns, &v.it_value);
   SYS_COUNT(timer_set);
-  return timerfd_settime(t->fd[slot], TFD_TIMER_ABSTIME, &v, NULL) ? errno : 0;
+  if (timerfd_settime(t->fd[slot], TFD_TIMER_ABSTIME, &v, NULL)) {
+    const int e = errno;
+    /* rc8.31 (#21362 2): EBADF or EINVAL, the number is no longer the timerfd
+     * NIQL opened (the process closed it, or it names another file): drop it,
+     * never close it, so the next arm opens a new one. */
+    if (e == EBADF || e == EINVAL) {
+      t->fd[slot] = -1;
+    }
+    return e;
+  }
+  return 0;
 }
 
 int niql__timers_clear(niql__timers* t, unsigned n, unsigned* fired) {
@@ -301,6 +328,10 @@ int niql__timers_clear(niql__timers* t, unsigned n, unsigned* fired) {
       if (!err) {
         err = errno;
       }
+      /* rc8.31 (#21362 2): a zeroed settime on NIQL's own timerfd cannot fail,
+       * so the number is no longer that timer (closed, or another file's now),
+       * whose timer went with its last descriptor: drop it, never close it. */
+      t->fd[i] = -1;
       continue;
     }
     /* A one-shot's remaining time is 0 once it has expired. */
@@ -395,16 +426,34 @@ void niql__mirror_drain(int rfd) {
   }
 }
 
+  #if NIQL_TEST_HOOKS
+static int g_poll_cap_ms = INT_MAX; /* niql_test_set_poll_cap_ms */
+    #define POLL_CAP_MS g_poll_cap_ms
+  #else
+    #define POLL_CAP_MS INT_MAX
+  #endif
+
+/* poll() takes an int of milliseconds: a deadline further away than INT_MAX ms
+ * (about 24.8 days) is waited in rounds of at most that, until the deadline, so
+ * a long finite wait never wraps to an infinite one. */
 int niql__poll(struct pollfd* fds, unsigned n, uint64_t deadline_ns) {
-  int ms = -1;
-  if (deadline_ns != NIQL_FOREVER) {
-    uint64_t now = niql__monotonic_ns();
-    uint64_t left = deadline_ns > now ? deadline_ns - now : 0;
-    ms = (int)((left + 999999ull) / 1000000ull);
+  for (;;) {
+    int ms = -1;
+    if (deadline_ns != NIQL_FOREVER) {
+      uint64_t now = niql__monotonic_ns();
+      uint64_t left = deadline_ns > now ? deadline_ns - now : 0;
+      uint64_t left_ms = (left + 999999ull) / 1000000ull;
+      ms = left_ms > (uint64_t)POLL_CAP_MS ? POLL_CAP_MS : (int)left_ms;
+    }
+    SYS_COUNT(poll);
+    int r = poll(fds, (nfds_t)n, ms);
+    if (r < 0) {
+      return -errno;
+    }
+    if (r > 0 || ms < POLL_CAP_MS) {
+      return r; /* an event, or this round ended at the deadline */
+    }
   }
-  SYS_COUNT(poll);
-  int r = poll(fds, (nfds_t)n, ms);
-  return r < 0 ? -errno : r;
 }
 
 /* Test backend only: one kqueue per thread in fd[0], one-shot EVFILT_TIMER
@@ -500,15 +549,36 @@ uint64_t niql__slice_clock(void) {
   g_slice_clock_reads++;
   return g_slice_clock ? g_slice_clock() : niql__monotonic_ns();
 }
+
+static _Thread_local int
+    g_alloc_fail; /* the marked allocations left until the failing one */
+
+NIQL_API void niql_test_set_alloc_fail(int nth) {
+  g_alloc_fail = nth > 0 ? nth : 0;
+}
+
+int niql__test_alloc_ok(void) {
+  return !(g_alloc_fail > 0 && --g_alloc_fail == 0);
+}
   #if defined(__linux__)
 NIQL_API void niql_test_set_waitv_disabled(int disabled) {
   atomic_store_explicit(&g_waitv_state, disabled ? 2 : 1, memory_order_relaxed);
 }
+
+NIQL_API void niql_test_set_poll_cap_ms(int ms) {
+  (void)ms; /* ppoll takes a timespec: nothing to cap */
+}
   #else
 NIQL_API void niql_test_set_waitv_disabled(int disabled) { (void)disabled; }
 
+NIQL_API void niql_test_set_poll_cap_ms(int ms) {
+  g_poll_cap_ms = ms > 0 ? ms : INT_MAX;
+}
+
 /* The pipe backend's drain keeps its loop: it has no EINTR hook. */
 NIQL_API void niql_test_set_drain_eintr(int times) { (void)times; }
+
+NIQL_API void niql_test_set_poll_eintr(int times) { (void)times; }
   #endif
 #endif
 
