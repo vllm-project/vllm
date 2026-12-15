@@ -114,7 +114,8 @@ impl KvTransferConfig {
 /// Limitations: a `MultiConnector` nested inside another cannot be targeted,
 /// and a `MultiConnector` subclass or a connector loaded through
 /// `kv_connector_module_path` is not recognized by the `connector` name check,
-/// which rejects a target with 400.
+/// which rejects a target with 400. Children that share a `kv_connector` name
+/// are ambiguous and reachable only together through `?connector=*`.
 ///
 /// Experimental: this endpoint and the `KVConnectorBase_V1.on_rpc` hook are
 /// experimental. Their path, parameters, status codes, and semantics may

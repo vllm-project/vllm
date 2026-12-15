@@ -76,7 +76,9 @@ async def kv_connector_rpc(
     Limitations: a `MultiConnector` nested inside another cannot be targeted,
     and a `MultiConnector` subclass or a connector loaded through
     `kv_connector_module_path` is not recognized by the API-side `connector`
-    name check, which rejects a target with 400.
+    name check, which rejects a target with 400. Children that share a
+    `kv_connector` name are ambiguous and reachable only together through
+    `?connector=*`.
 
     !!! warning "Experimental"
         This endpoint and the `KVConnectorBase_V1.on_rpc` hook are
