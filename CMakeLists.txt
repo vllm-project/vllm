@@ -912,7 +912,7 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
   # Inkling2's fused all-reduce uses NVLink multicast and thread-block
   # clusters. The mixes and norms of its kernels must not contract into FMAs.
   optional_cuda_sources(inkling2
-    ARCHS 9.0a 10.0af 10.3af
+    ARCHS 9.0a 10.0af 10.3af 11.0af
     SRCS
       "csrc/inkling2/allreduce_conv_mix.cu"
       "csrc/inkling2/conv_mix.cu"
