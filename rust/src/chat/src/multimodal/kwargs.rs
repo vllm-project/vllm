@@ -95,6 +95,15 @@ pub(super) fn dmm_field_names(model_type: &str) -> FieldNames {
     let kept: &[&str] = match model_type {
         // vLLM's Inkling 2 reads no `vision_original_thw` (vllm/models/inkling2/processing.py).
         "inkling2" | "inkling2_loop" => &["vision_grid_thw", "vision_pixels"],
+        // vLLM's HY4-VL reads no patch or timestamp counts
+        // (vllm/models/hy_v4/common/mm_preprocess.py).
+        "hy_v4_vl" | "hy_v4_flash_vl" | "hy_v4_flash" => &[
+            "image_grid_thw",
+            "pixel_values",
+            "pixel_values_videos",
+            "video_grid_thw",
+            "video_timestamps",
+        ],
         _ => &[],
     };
     (kept.iter()).map(|name| (name.to_string(), vec![name.to_string()])).collect()
