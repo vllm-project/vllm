@@ -6,7 +6,6 @@ from collections import deque
 from concurrent.futures import Future
 from unittest.mock import MagicMock
 
-from vllm.config import ParallelConfig
 from vllm.distributed.kv_transfer.kv_connector.channel import (
     KVConnectorChannelReceiver,
     KVConnectorChannelSender,
@@ -69,21 +68,23 @@ def test_drain_batch_queue_applies_the_reports_its_outputs_name():
     """Workers send transfer results through the connector channel and a step
     output only names them; the drain must apply them like a step does."""
     engine_id = b"engine-core"
-    sender = KVConnectorChannelSender(ParallelConfig(), 0, engine_id)
+    sender = KVConnectorChannelSender(0, engine_id, local_only=True)
     kv_channel = KVConnectorChannelReceiver(
         [sender.address], engine_id, KVOutputAggregator(expected_finished_count=1)
     )
-    sender.send(KVConnectorOutput(finished_sending={"req1"}), step_bound=True)
-    kv_output = KVConnectorOutput(kv_report_fence=sender.fence)
-    batch_queue = deque([(_done_future(_model_output(kv_output)), None, None)])
-    sentinel, scheduler = _make_sentinel(batch_queue, kv_channel)
+    try:
+        sender.send(KVConnectorOutput(finished_sending={"req1"}), step_bound=True)
+        kv_output = KVConnectorOutput(kv_report_fence=sender.fence)
+        batch_queue = deque([(_done_future(_model_output(kv_output)), None, None)])
+        sentinel, scheduler = _make_sentinel(batch_queue, kv_channel)
 
-    sentinel._drain_batch_queue()
+        sentinel._drain_batch_queue()
 
-    _, model_output = scheduler.update_from_output.call_args[0]
-    assert model_output.kv_connector_output.finished_sending == {"req1"}
-    kv_channel.close()
-    sender.close()
+        _, model_output = scheduler.update_from_output.call_args[0]
+        assert model_output.kv_connector_output.finished_sending == {"req1"}
+    finally:
+        kv_channel.close()
+        sender.close()
 
 
 def test_drain_batch_queue_drops_failures_and_empty_outputs():

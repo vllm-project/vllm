@@ -4,6 +4,7 @@
 import socket
 import threading
 import time
+from collections.abc import Callable
 from contextlib import nullcontext
 from copy import copy
 from dataclasses import dataclass
@@ -25,6 +26,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorTransferResults,
     KVConnectorWorkerMetadata,
 )
+from vllm.utils.network_utils import make_zmq_socket
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.outputs import (
     EMPTY_MODEL_RUNNER_OUTPUT,
@@ -178,6 +180,15 @@ class _WorkerMeta(KVConnectorWorkerMetadata):
 
 
 _ENGINE_ID = b"engine-core"
+# Closes the channel ends the current test opened.
+_close_at_teardown: list[Callable[[], None]] = []
+
+
+@pytest.fixture(autouse=True)
+def _close_channel_ends():
+    yield
+    while _close_at_teardown:
+        _close_at_teardown.pop()()
 
 
 def _backend(connector: ActiveKVConnector) -> Mock:
@@ -190,29 +201,30 @@ def _worker_end(
     monkeypatch: pytest.MonkeyPatch,
     *results: KVConnectorTransferResults,
     polls: bool = True,
-    parallel_config: ParallelConfig | None = None,
+    local_only: bool = True,
     checksum_worker: object | None = None,
 ) -> tuple[ActiveKVConnector, str]:
     """A connector whose transfer checks return `results`, then nothing, with
     its end of the channel open."""
     # A report that goes missing fails the test instead of stalling it.
     monkeypatch.setenv("VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS", "10")
-    connector = _make_connector(
-        monkeypatch, [], polls, parallel_config, checksum_worker
-    )
+    connector = _make_connector(monkeypatch, [], polls, None, checksum_worker)
     _backend(connector).get_transfer_results.side_effect = [
         *results,
         *(KVConnectorTransferResults() for _ in range(8)),
     ]
-    address = connector.init_channel(rank=0, engine_id=_ENGINE_ID)
+    address = connector.init_channel(0, _ENGINE_ID, local_only)
     assert address is not None
+    _close_at_teardown.append(connector.close)
     return connector, address
 
 
 def _engine_end(address: str) -> KVConnectorChannelReceiver:
-    return KVConnectorChannelReceiver(
+    channel = KVConnectorChannelReceiver(
         [address], _ENGINE_ID, KVOutputAggregator(expected_finished_count=1)
     )
+    _close_at_teardown.append(channel.close)
+    return channel
 
 
 def _connector_with_channel(
@@ -476,9 +488,7 @@ def test_reports_reach_the_engine_core_over_ipv6(monkeypatch: pytest.MonkeyPatch
     connector, address = _worker_end(
         monkeypatch,
         KVConnectorTransferResults(finished_recving={"a"}),
-        parallel_config=ParallelConfig(
-            nnodes=2, tensor_parallel_size=2, distributed_executor_backend="mp"
-        ),
+        local_only=False,
     )
     assert address.startswith("tcp://[::1]:")
     channel = _engine_end(address)
@@ -501,6 +511,35 @@ def test_close_ends_the_receiver_thread(monkeypatch: pytest.MonkeyPatch):
     connector.close()
     receiver_thread.join(timeout=10)
     assert not receiver_thread.is_alive()
+
+
+def _fail_to_load() -> None:
+    raise ValueError("not loadable in the engine core")
+
+
+class _WorkerMetaNotLoadable(KVConnectorWorkerMetadata):
+    def aggregate(self, other: KVConnectorWorkerMetadata) -> "_WorkerMetaNotLoadable":
+        raise NotImplementedError
+
+    def __reduce__(self):
+        return _fail_to_load, ()
+
+
+def test_report_failing_to_load_fails_the_engine_core(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """A report the receiver thread cannot load (connector-defined worker
+    metadata) fails the engine core with its error at once, not after the
+    report timeout."""
+    connector, channel = _connector_with_channel(monkeypatch, polls=False)
+    meta = _WorkerMetaNotLoadable()
+    _backend(connector).build_connector_worker_meta.return_value = meta
+    connector.pre_forward(_scheduler_output(False))
+    kv_output = connector.post_forward(set())
+
+    with pytest.raises(RuntimeError, match="stopped receiving") as error:
+        channel.take(kv_output.kv_report_fence)
+    assert "not loadable in the engine core" in str(error.value.__cause__)
 
 
 def test_worker_meta_stays_with_transfer_results(monkeypatch: pytest.MonkeyPatch):
@@ -530,20 +569,6 @@ def test_worker_meta_stays_with_transfer_results(monkeypatch: pytest.MonkeyPatch
     assert poll_report.kv_connector_worker_meta == _WorkerMeta("poll")
 
 
-class _RecordingSender:
-    """Records whether each report the worker sends is step-bound."""
-
-    address = "inproc://recording"
-
-    def __init__(self) -> None:
-        self.step_bound: list[bool] = []
-        self.fence: dict[int, int] | None = None
-
-    def send(self, report: KVConnectorOutput, step_bound: bool = False) -> None:
-        self.step_bound.append(step_bound)
-        self.fence = {0: len(self.step_bound)}
-
-
 @pytest.mark.parametrize("polls", [True, False], ids=["polling", "no-polling"])
 @pytest.mark.parametrize("has_sync_kv_loads", [True, False], ids=["sync", "async"])
 def test_results_stay_with_their_step_unless_the_connector_polls(
@@ -553,18 +578,25 @@ def test_results_stay_with_their_step_unless_the_connector_polls(
     step's output: the scheduler gets such a connector's results, worker
     metadata included, from all workers of a step at once. A polling
     connector's results are not, sync loads' included."""
-    sender = _RecordingSender()
-    monkeypatch.setattr(
-        kv_connector_module, "KVConnectorChannelSender", lambda *_args: sender
-    )
-    connector = _make_connector(monkeypatch, [], polls)
+    connector, address = _worker_end(monkeypatch, polls=polls)
     _backend(connector).build_connector_worker_meta.return_value = _WorkerMeta("a")
-    connector.init_channel(rank=0, engine_id=_ENGINE_ID)
+    # Reads the report as sent, to see whether it is step-bound.
+    engine = make_zmq_socket(
+        zmq.Context.instance(),
+        address,
+        zmq.DEALER,
+        bind=False,
+        identity=_ENGINE_ID,
+        linger=0,
+    )
+    _close_at_teardown.append(engine.close)
+    engine.send(b"")
     connector.pre_forward(
         _scheduler_output(has_sync_kv_loads, has_pending_kv_transfers=True)
     )
     connector.post_forward(set())
-    assert sender.step_bound == [not polls]
+    assert engine.poll(10_000)
+    assert engine.recv_pyobj().step_bound == (not polls)
 
 
 def test_next_output_names_a_lost_outputs_report(monkeypatch: pytest.MonkeyPatch):

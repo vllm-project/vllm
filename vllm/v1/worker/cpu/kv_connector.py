@@ -50,7 +50,7 @@ class KVConnector:
     def next_poll_time(self) -> float | None:
         return None
 
-    def init_channel(self, rank: int, engine_id: bytes) -> str | None:
+    def init_channel(self, rank: int, engine_id: bytes, local_only: bool) -> str | None:
         # Results are reported with step outputs.
         return None
 

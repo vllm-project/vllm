@@ -31,7 +31,6 @@ from typing import TYPE_CHECKING, NamedTuple
 import zmq
 
 import vllm.envs as envs
-from vllm.config import ParallelConfig
 from vllm.utils.network_utils import close_sockets, get_ip, make_zmq_socket
 from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.utils import get_engine_client_zmq_addr
@@ -81,11 +80,7 @@ class KVReportStreams:
 class KVConnectorChannelSender:
     """Worker end. Not thread-safe: used only by the thread that runs the model."""
 
-    def __init__(self, parallel_config: ParallelConfig, rank: int, engine_id: bytes):
-        local_only = (
-            parallel_config.nnodes_within_dp == 1
-            and parallel_config.distributed_executor_backend != "ray"
-        )
+    def __init__(self, rank: int, engine_id: bytes, local_only: bool):
         self._socket = make_zmq_socket(
             zmq.Context.instance(),
             get_engine_client_zmq_addr(local_only, get_ip()),
@@ -141,8 +136,12 @@ class KVConnectorChannelReceiver:
         """Have the workers open their ends and connect to them; None if no
         worker opens one."""
         engine_id = os.urandom(16)
+        # IPC only if every worker runs on this node, which Ray does not ensure.
+        local_only = (
+            not executor.uses_ray and executor.parallel_config.nnodes_within_dp == 1
+        )
         addresses = executor.collective_rpc(
-            "init_kv_connector_channel", args=(engine_id,)
+            "init_kv_connector_channel", args=(engine_id, local_only)
         )
         if not (worker_addresses := [a for a in addresses if a is not None]):
             return None
@@ -174,7 +173,7 @@ class KVConnectorChannelReceiver:
             # As the engine cores do on the frontend's input socket: a first
             # message tells the worker that it can send to this routing id.
             socket.send(b"")
-        self._incoming = queue.SimpleQueue[KVReport]()
+        self._incoming = queue.SimpleQueue[KVReport | Exception]()
         self._streams = KVReportStreams()
         threading.Thread(
             target=self._run, args=(sockets,), daemon=True, name="KVConnectorChannel"
@@ -189,6 +188,11 @@ class KVConnectorChannelReceiver:
                 for socket, _ in poller.poll():
                     self._incoming.put(pickle.loads(socket.recv()))
         except zmq.ContextTerminated:
+            pass
+        except Exception as e:
+            # Raised on the engine core's thread when it next takes reports.
+            self._incoming.put(e)
+        finally:
             close_sockets(sockets)
 
     def close(self) -> None:
@@ -212,13 +216,23 @@ class KVConnectorChannelReceiver:
         """Reports to apply with a step output whose fence is `fence`, waiting
         for the ones it names."""
         while not self._incoming.empty():
-            self._streams.add(self._incoming.get_nowait())
+            self._add(self._incoming.get_nowait())
         while fence and self._streams.missing(fence):
             try:
-                self._streams.add(self._incoming.get(timeout=self._timeout_s))
+                item = self._incoming.get(timeout=self._timeout_s)
             except queue.Empty:
                 raise RuntimeError(
                     f"No KV connector report named by a step output after "
                     f"{self._timeout_s} s"
                 ) from None
+            self._add(item)
         return self._streams.take(fence)
+
+    def _add(self, item: KVReport | Exception) -> None:
+        if isinstance(item, Exception):
+            # The receiver thread has stopped: every later take fails as well.
+            self._incoming.put(item)
+            raise RuntimeError(
+                "The KV connector channel stopped receiving reports"
+            ) from item
+        self._streams.add(item)

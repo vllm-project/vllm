@@ -578,15 +578,10 @@ class MultiprocExecutor(Executor):
                         break
 
                 if status == WorkerProc.ResponseStatus.FAILURE_WITH_KV_OUTPUT:
-                    if (
-                        not self.vllm_config.parallel_config.enable_fault_tolerance
-                        or self.is_failed
-                    ):
-                        raise RuntimeError("Worker failed with KV connector output")
-                    has_failure = True
-                    assert isinstance(result, KVConnectorOutput)
-                    responses.append(result)
-                elif status != WorkerProc.ResponseStatus.SUCCESS:
+                    # The KV output is salvaged under fault tolerance.
+                    result, kv_connector_output = result
+                    responses.append(kv_connector_output)
+                if status != WorkerProc.ResponseStatus.SUCCESS:
                     if (
                         not self.vllm_config.parallel_config.enable_fault_tolerance
                         or self.is_failed
@@ -1197,7 +1192,7 @@ class WorkerProc:
             result: tuple[int, WorkerProc.ResponseStatus, Any] = (
                 call_id,
                 WorkerProc.ResponseStatus.FAILURE_WITH_KV_OUTPUT,
-                output.kv_connector_output,
+                (str(output), output.kv_connector_output),
             )
         elif isinstance(output, Exception):
             result = (call_id, WorkerProc.ResponseStatus.FAILURE, str(output))
