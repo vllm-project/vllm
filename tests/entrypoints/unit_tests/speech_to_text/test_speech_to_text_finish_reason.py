@@ -37,6 +37,7 @@ CHUNK_IDS = [f"{REQUEST_ID}-0", f"{REQUEST_ID}-1"]
 
 class _StubTranscriptionModel:
     no_space_languages: set[str] = set()
+    supports_temperature_fallback = False
 
     @classmethod
     def post_process_output(cls, text: str, model_config) -> str:
@@ -57,7 +58,7 @@ def _output(text: str, finish_reason: str | None) -> RequestOutput:
             CompletionOutput(
                 index=0,
                 text=text,
-                token_ids=(1,),
+                token_ids=(1,) if text else (),
                 cumulative_logprob=None,
                 logprobs=None,
                 finish_reason=finish_reason,
@@ -94,7 +95,9 @@ def _server(
     )
     server.task_type = "transcribe"  # type: ignore[misc]  # Final, set in __init__
     server.models = SimpleNamespace(model_name=lambda: "audio")
-    server.model_config = SimpleNamespace(max_model_len=1024)
+    server.model_config = SimpleNamespace(
+        max_model_len=1024, get_vocab_size=lambda: 51866
+    )
     server.model_cls = _StubTranscriptionModel
     server.streaming_post_processor_cls = StreamingTranscriptionPostProcessor
     server.enable_force_include_usage = False
@@ -134,21 +137,27 @@ def _raw_request() -> SimpleNamespace:
     )
 
 
+@pytest.mark.parametrize("supports_temperature_fallback", [False, True])
 @pytest.mark.parametrize(
-    ("finish_reason", "status", "body"),
+    ("text", "finish_reason", "status", "body"),
     [
-        ("stop", HTTPStatus.OK, "hello"),
-        ("length", HTTPStatus.OK, "hello"),
-        ("error", HTTPStatus.INTERNAL_SERVER_ERROR, "InternalServerError"),
-        ("abort", HTTPStatus.SERVICE_UNAVAILABLE, "ServiceUnavailableError"),
+        ("hello", "stop", HTTPStatus.OK, "hello"),
+        ("hello", "length", HTTPStatus.OK, "hello"),
+        ("", "error", HTTPStatus.INTERNAL_SERVER_ERROR, "InternalServerError"),
+        ("", "abort", HTTPStatus.SERVICE_UNAVAILABLE, "ServiceUnavailableError"),
     ],
 )
 def test_http_non_streaming_status_follows_finish_reason(
-    finish_reason, status, body, monkeypatch
+    text, finish_reason, status, body, supports_temperature_fallback, monkeypatch
 ):
-    server, _, _ = _server(
+    server, started, _ = _server(
         monkeypatch,
-        {REQUEST_ID: lambda: _yields(_output("hello", finish_reason))},
+        {REQUEST_ID: lambda: _yields(_output(text, finish_reason))},
+    )
+    monkeypatch.setattr(
+        _StubTranscriptionModel,
+        "supports_temperature_fallback",
+        supports_temperature_fallback,
     )
     app = FastAPI()
     app.include_router(router)
@@ -163,6 +172,7 @@ def test_http_non_streaming_status_follows_finish_reason(
             files={"file": ("audio.wav", b"audio", "audio/wav")},
         )
 
+    assert started == [REQUEST_ID]
     assert response.status_code == status
     if status == HTTPStatus.OK:
         assert response.json()["text"] == body
