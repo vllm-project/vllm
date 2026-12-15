@@ -49,7 +49,16 @@ features:
       - "--reasoning-parser"
       - "deepseek_v3"
 
-opt_in_features: []
+  hisparse:
+    label: "HiSparse"
+    description: "Keep the sparse-attention KV cache in host memory (128 GiB per GPU of each data-parallel replica)."
+    kv_connector: { kv_connector: HiSparseConnector, kv_role: kv_both, kv_connector_extra_config: {} }
+    replica_scaled: { kv_connector_extra_config.host_pool_gib: 128 }
+    hardware: { default: unsupported, arch:sm90: supported, arch:sm100: supported, arch:sm103: supported, arch:gfx950: supported }
+    strategies: [single_node_tp, single_node_tep, single_node_dep, multi_node_tp, multi_node_dep, multi_node_tep]
+
+opt_in_features:
+  - hisparse
 
 variants:
   default:

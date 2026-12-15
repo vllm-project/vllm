@@ -74,8 +74,17 @@ features:
           - "--speculative-config"
           - '{"method":"dflash","model":"incoai/GLM-5.3-Flash-DFlash2","num_speculative_tokens":7}'
 
+  hisparse:
+    label: "HiSparse"
+    description: "Keep the sparse-attention KV cache in host memory (128 GiB per GPU of each data-parallel replica)."
+    kv_connector: { kv_connector: HiSparseConnector, kv_role: kv_both, kv_connector_extra_config: {} }
+    replica_scaled: { kv_connector_extra_config.host_pool_gib: 128 }
+    hardware: { default: unsupported, arch:sm90: supported, arch:sm100: supported, arch:sm103: supported }
+    strategies: [single_node_tp, single_node_tep, single_node_dep, multi_node_tp, multi_node_tep, multi_node_dep]
+
 opt_in_features:
   - spec_decoding
+  - hisparse
 
 variants:
   default:
