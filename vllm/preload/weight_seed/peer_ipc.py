@@ -20,7 +20,6 @@ class PeerIpcMover(WeightMover):
     """Copy storages through node-local weight-sharing handles."""
 
     name = PEER_IPC_BACKEND
-    supports_async = False
 
     def __init__(
         self,

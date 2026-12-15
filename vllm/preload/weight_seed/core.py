@@ -75,7 +75,7 @@ class WeightMover(ABC):
     """One mover that copies weight storages from a source daemon."""
 
     name: SeedBackend
-    supports_async: bool = True
+    supports_async: bool = False
 
     @abstractmethod
     def prepare_seed(self, storages: list["StorageRecord"]) -> dict[str, Any]:

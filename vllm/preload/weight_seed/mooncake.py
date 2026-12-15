@@ -31,6 +31,7 @@ class MooncakeMover(WeightMover):
     """Pull storages through the Mooncake TransferEngine."""
 
     name = MOONCAKE_BACKEND
+    supports_async = True
 
     def __init__(self, protocol: str = "rdma"):
         self.protocol = protocol
