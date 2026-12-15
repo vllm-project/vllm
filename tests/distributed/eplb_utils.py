@@ -199,7 +199,6 @@ def make_async_eplb_state(
                 expert_weights=[[layer] for layer in weights],
             ),
             expert_buffer=[torch.empty_like(weights[0])],
-            eplb_stats=None,
             device_index=None,
             communicator=TorchDistGlooStagedEplbCommunicator(eplb_group.cpu_group),
         )

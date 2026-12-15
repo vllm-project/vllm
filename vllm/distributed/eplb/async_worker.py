@@ -30,11 +30,7 @@ from .eplb_utils import device_stream
 from .migration_scheduler import MigrationFlow, schedule_migration_batches_for_layers
 from .policy import AbstractEplbPolicy, EplbStats
 from .policy_process import EplbPolicyProcess
-from .rebalance_execute import (
-    AsyncEplbLayerResult,
-    TransferMetadata,
-    transfer_layer,
-)
+from .rebalance_execute import TransferMetadata, transfer_layer
 
 if TYPE_CHECKING:
     from .eplb_state import EplbModelState
@@ -42,7 +38,6 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 AsyncEplbJob = Callable[[torch.Stream], Any]
-ApplyLayerFn = Callable[["EplbModelState", int, torch.Tensor, TransferMetadata], None]
 EplbPlanner = AbstractEplbPolicy | EplbPolicyProcess
 
 
@@ -107,6 +102,14 @@ class AsyncEplbPlan:
     migration_batches_by_layer: list[list[list[MigrationFlow]]] | None
 
 
+@dataclass(slots=True)
+class AsyncEplbLayerResult:
+    """One layer transferred into the expert buffer."""
+
+    plan: AsyncEplbPlan
+    transfer_metadata: TransferMetadata
+
+
 class AsyncEplbRunner:
     """Main-thread driver of async EPLB cycles.
 
@@ -116,25 +119,21 @@ class AsyncEplbRunner:
     """
 
     def __init__(
-        self,
-        device_index: int,
-        apply_layer: ApplyLayerFn,
-        policy: EplbPlanner,
-        migration_batching: bool,
+        self, device_index: int, policy: EplbPlanner, migration_batching: bool
     ) -> None:
         self._executor = AsyncEplbExecutor(device_index, get_ep_group().rank_in_group)
-        self._apply_layer = apply_layer
         self._policy = policy
         self._migration_batching = migration_batching
-        # Layers of the running cycle that are not applied yet. The job of
-        # the first one is running or finished.
-        self._layers_left: deque[tuple[EplbModelState, int]] = deque()
+        # Layers of the running cycle that are not applied yet, with the load
+        # stats on each model's first layer. The job of the first one is
+        # running or finished.
+        self._layers_left: deque[tuple[EplbModelState, int, EplbStats | None]] = deque()
         # The job of the first layer in `_layers_left`. A job dropped by a reset
         # is never read again.
         self._job: Future | None = None
-        # The workers' vote on the last apply, until this thread read it. Not set
-        # by start(): that vote may queue behind a job dropped by a reset.
+        # The workers' vote on the last apply, until this thread read it.
         self._apply_vote: Future | None = None
+        # Why the cycle failed on some rank, until a reset.
         self._error: BaseException | None = None
         # A layer failed to apply on this rank, or the device failed right after
         # it, so the ranks' placements may differ. Never cleared.
@@ -147,14 +146,16 @@ class AsyncEplbRunner:
     def cycle_running(self) -> bool:
         return bool(self._layers_left)
 
-    def start(self, model_states: list["EplbModelState"]) -> None:
-        """Start a cycle. Every EP rank must call this in the same step."""
+    def start(self, cycle: list[tuple["EplbModelState", EplbStats]]) -> None:
+        """Start a cycle of the given models and their load stats. Every EP rank
+        must call this in the same step.
+        """
         self.check_apply()
         assert not self.cycle_running
         self._stop = threading.Event()
         self._layers_left.extend(
-            (model_state, layer_idx)
-            for model_state in model_states
+            (model_state, layer_idx, None if layer_idx else stats)
+            for model_state, stats in cycle
             for layer_idx in range(model_state.model.num_moe_layers)
         )
         error, main_stream_done = None, None
@@ -163,7 +164,7 @@ class AsyncEplbRunner:
             main_stream_done.record()
         except Exception as exc:
             error = exc
-        self._submit_next(None, main_stream_done, error)
+        self._submit_job(None, None, main_stream_done, error)
 
     def check_apply(self) -> None:
         """Raise on every rank if the last layer failed to apply on any rank.
@@ -173,7 +174,7 @@ class AsyncEplbRunner:
         prepares the forward, so it normally does not wait here.
         """
         if self._error is not None:
-            raise self._error
+            self._raise()
         if self._apply_vote is not None:
             error = self._apply_vote.exception()
             self._apply_vote = None
@@ -181,20 +182,12 @@ class AsyncEplbRunner:
                 self._fail(error)
 
     def poll(self) -> None:
-        """Advance the cycle if every rank finished its job. Called by every EP
+        """Apply the layer if every rank finished its job. Called by every EP
         rank once per step; raises on every rank if a job failed on any rank.
         """
         self.check_apply()
-        if not self._layers_left:
-            return
-        num_waiting_models = len({id(m) for m, _ in self._layers_left}) - 1
-        if self._all_ranks_done():
-            self._finish_layer(apply=True)
-        # step() has always done one all-reduce per model that is still being
-        # rebalanced. Keep that count, although a model whose first job is not
-        # submitted yet is busy on every rank.
-        for _ in range(num_waiting_models):
-            self._count_busy_ranks(None, busy=True)
+        if self._layers_left and self._all_ranks_done():
+            self._finish_layer()
 
     def reset(self) -> None:
         """Drop the cycle and clear the error, for fault recovery.
@@ -213,29 +206,21 @@ class AsyncEplbRunner:
         self._error = None
 
     def drain(self) -> None:
-        """Run the cycle's remaining transfers in lockstep and apply none of
-        them; a full rearrange is expected to follow.
+        """Drop the cycle once every rank finished its submitted job, so that
+        the workers no longer use the EP groups and the expert buffer. Applies
+        nothing; a full rearrange is expected to follow.
         """
         self.check_apply()
-        while self._layers_left:
-            model_state = self._layers_left[0][0]
-            logger.info(
-                "Draining async EPLB worker for model %s", model_state.model_name
-            )
-            while self._layers_left and self._layers_left[0][0] is model_state:
-                if self._all_ranks_done():
-                    self._finish_layer(apply=False)
-                else:
-                    time.sleep(0.001)
-            logger.info(
-                "Async EPLB worker drained for model %s", model_state.model_name
-            )
-        # The caller may use the workers' process group next.
-        self.check_apply()
+        if not self._layers_left:
+            return
+        logger.info("Draining the async EPLB cycle")
+        while not self._all_ranks_done():
+            time.sleep(0.001)
+        self._layers_left.clear()
+        self._job = None
 
     def shutdown(self, timeout: float | None) -> None:
-        """Drop the cycle and stop the worker thread."""
-        self.reset()
+        """Stop the worker thread after its jobs; a reset stops them first."""
         self._executor.shutdown(timeout)
 
     def busy_ranks(self) -> tuple["EplbModelState", int, list[int]]:
@@ -243,29 +228,27 @@ class AsyncEplbRunner:
         Called by every EP rank in the same step, while a cycle is running.
         """
         assert self._job is not None
-        model_state, layer_idx = self._layers_left[0]
+        model_state, layer_idx, _ = self._layers_left[0]
         ep_group = get_ep_group()
         busy = torch.zeros(ep_group.world_size, dtype=torch.int32)
         busy[ep_group.rank_in_group] = int(not self._job.done())
         ep_group.cpu_all_reduce_(busy)
         return model_state, layer_idx, busy.nonzero().flatten().tolist()
 
-    def _finish_layer(self, apply: bool) -> None:
+    def _finish_layer(self) -> None:
         assert self._job is not None
         result: AsyncEplbLayerResult | None = self._job.result()
         # Every rank resets between the same two steps, so no job here was stopped.
         assert result is not None
-        model_state, layer_idx = self._layers_left.popleft()
+        model_state, layer_idx, _ = self._layers_left.popleft()
         error, main_stream_done = None, None
         try:
             main_stream_done = torch.Event()
-            if apply:
-                self._apply_layer(
-                    model_state,
-                    layer_idx,
-                    result.new_physical_to_logical_map,
-                    result.transfer_metadata,
-                )
+            model_state._move_to_workspace(
+                layer_idx,
+                result.plan.new_physical_to_logical_map[layer_idx],
+                result.transfer_metadata,
+            )
             num_layers = model_state.model.num_moe_layers
             if layer_idx == num_layers - 1 and get_ep_group().rank_in_group == 0:
                 logger.info(
@@ -281,112 +264,86 @@ class AsyncEplbRunner:
             # so that job first waits for this event.
             main_stream_done.record()
         except Exception as exc:
-            error = exc
-            if apply:
-                self.apply_error = exc
-        self._apply_vote = self._submit_next(result.plan, main_stream_done, error)
-
-    def _submit_next(
-        self,
-        plan: AsyncEplbPlan | None,
-        main_stream_done: torch.Event | None,
-        error: Exception | None,
-    ) -> Future:
-        """Submit and return the vote on the last apply, then submit the job of
-        the next layer, if any. A rank that failed with `error` submits both too,
-        so that no peer waits for it.
-        """
-        stop, eplb_group = self._stop, get_eplb_group()
-        # Bound now: FT recovery replaces the group's cpu_group in place.
-        cpu_group = eplb_group.cpu_group
-        apply_vote = self._executor.submit(
+            error = self.apply_error = exc
+        stop, cpu_group = self._stop, get_eplb_group().cpu_group
+        self._apply_vote = self._executor.submit(
             lambda stream: _any_rank_stopped(stop, cpu_group, error)
         )
+        self._submit_job(result.plan, self._apply_vote, main_stream_done, error)
+
+    def _submit_job(
+        self,
+        plan: AsyncEplbPlan | None,
+        apply_vote: Future | None,
+        main_stream_done: torch.Event | None,
+        error: Exception | None,
+    ) -> None:
+        """Submit the job of the next layer, after `apply_vote`, if any. A rank
+        that failed with `error` submits it too, so that no peer waits for it.
+        """
         if not self._layers_left:
             self._job = None
-            return apply_vote
-        model_state, layer_idx = self._layers_left[0]
-        if layer_idx == 0:
+            return
+        model_state, layer_idx, stats = self._layers_left[0]
+        if stats is not None:
             # The job of a model's first layer computes the plan.
             plan = None
             self._start_time = time.perf_counter()
-        assert model_state.eplb_stats is not None
-        assert model_state.communicator is not None
+        # Bound now: FT recovery replaces the group's cpu_group in place.
+        eplb_group = get_eplb_group()
         transfer = partial(
             transfer_layer_to_buffer,
             plan=plan,
             policy=self._policy,
-            eplb_stats=model_state.eplb_stats,
+            eplb_stats=stats,
             physical_to_logical_map=model_state.physical_to_logical_map,
             migration_batching=self._migration_batching,
             layer_idx=layer_idx,
-            expert_weights=model_state.model.expert_weights[layer_idx],
+            expert_weights=model_state.model.expert_weights,
             expert_buffer=model_state.expert_buffer,
             communicator=model_state.communicator,
             ep_group=eplb_group.device_group,
-            ep_cpu_group=cpu_group,
-            stop=stop,
+            ep_cpu_group=eplb_group.cpu_group,
+            stop=self._stop,
+            main_stream_done=main_stream_done,
+            error=error,
         )
 
         def job(stream: torch.Stream) -> AsyncEplbLayerResult | None:
             # The vote has run before this job; if it failed, so does the job.
-            # It fails whenever main_stream_done is None.
-            if apply_vote.result():
+            if apply_vote is not None and apply_vote.result():
                 return None
-            assert main_stream_done is not None
-            return transfer(stream, main_stream_done=main_stream_done)
+            return transfer(stream)
 
         self._job = self._executor.submit(job)
-        return apply_vote
 
     def _all_ranks_done(self) -> bool:
+        """All-reduce over the EP ranks; raises on every rank if a job failed on
+        any rank.
+        """
         assert self._job is not None
         done = self._job.done()
         error = self._job.exception() if done else None
-        return self._count_busy_ranks(error, busy=not done) == 0
-
-    def _fail(self, cause: BaseException | None) -> NoReturn:
-        self._error = RuntimeError(
-            "Async EPLB worker failed on at least one rank; see the worker logs."
-        )
-        self._error.__cause__ = cause
-        self._layers_left.clear()
-        raise self._error
-
-    def _count_busy_ranks(self, error: BaseException | None, busy: bool) -> int:
-        """All-reduce over the EP ranks; raises on every rank if any has an
-        `error`.
-        """
         flags = torch.tensor(
-            (int(error is not None), int(busy)), dtype=torch.int32, device="cpu"
+            (int(error is not None), int(not done)), dtype=torch.int32, device="cpu"
         )
         # cpu_all_reduce_ only sums, so count failed and busy ranks.
         get_ep_group().cpu_all_reduce_(flags)
         num_failed, num_busy = flags.tolist()
         if num_failed:
             self._fail(error)
-        return num_busy
+        return num_busy == 0
 
+    def _fail(self, cause: BaseException | None) -> NoReturn:
+        self._error = cause or RuntimeError("Async EPLB failed on another rank")
+        self._layers_left.clear()
+        self._raise()
 
-def run_rebalance_experts(
-    policy: EplbPlanner,
-    eplb_stats: EplbStats,
-    physical_to_logical_map_cpu: torch.Tensor,
-    stream: torch.Stream | None,
-) -> torch.Tensor:
-    # Move the global expert load window to CPU for computation.
-    with device_stream(stream):
-        eplb_stats.global_expert_load_window = (
-            eplb_stats.global_expert_load_window.cpu()
-        )
-    # Compute new expert mappings for the model
-    new_physical_to_logical_map = policy.rebalance_experts(
-        eplb_stats,
-        physical_to_logical_map_cpu,
-    )
-    assert new_physical_to_logical_map.device == torch.device("cpu")
-
-    return new_physical_to_logical_map
+    def _raise(self) -> NoReturn:
+        # A new exception each time, so that tracebacks do not pile up.
+        raise RuntimeError(
+            "Async EPLB worker failed on at least one rank; see the worker logs."
+        ) from self._error
 
 
 def _plan(
@@ -397,12 +354,16 @@ def _plan(
     migration_batching: bool,
     num_local_experts: int,
 ) -> AsyncEplbPlan:
-    # Snapshot the physical_to_logical_map and copy it to CPU
+    # Snapshot the placement and the load window on CPU.
     with device_stream(stream):
         physical_to_logical_map_cpu = physical_to_logical_map.cpu()
-    new_physical_to_logical_map = run_rebalance_experts(
-        policy, eplb_stats, physical_to_logical_map_cpu, stream
+        eplb_stats.global_expert_load_window = (
+            eplb_stats.global_expert_load_window.cpu()
+        )
+    new_physical_to_logical_map = policy.rebalance_experts(
+        eplb_stats, physical_to_logical_map_cpu
     )
+    assert new_physical_to_logical_map.device == torch.device("cpu")
     migration_batches_by_layer = None
     if migration_batching:
         # The placement snapshots stay fixed for this rebalance cycle.
@@ -453,53 +414,57 @@ def transfer_layer_to_buffer(
     *,
     plan: AsyncEplbPlan | None,
     policy: EplbPlanner,
-    eplb_stats: EplbStats,
+    eplb_stats: EplbStats | None,
     physical_to_logical_map: torch.Tensor,
     migration_batching: bool,
     layer_idx: int,
-    expert_weights: Sequence[torch.Tensor],
+    expert_weights: Sequence[Sequence[torch.Tensor]],
     expert_buffer: Sequence[torch.Tensor],
-    communicator: EplbCommunicator,
+    communicator: EplbCommunicator | None,
     ep_group: ProcessGroup,
     ep_cpu_group: ProcessGroup,
     stop: threading.Event,
-    main_stream_done: torch.Event,
+    main_stream_done: torch.Event | None,
+    error: Exception | None,
 ) -> AsyncEplbLayerResult | None:
     """Fetch the new experts of one layer into `expert_buffer`.
 
     Waits for `main_stream_done` before it touches device memory. The job of a
-    model's first layer gets no `plan` and computes it first.
-    Returns None without transferring if `stop` is set on any rank.
+    model's first layer gets no `plan` and computes it from `eplb_stats` first.
+    Returns None without transferring if `stop` is set on any rank; raises on
+    every rank if any has an `error`, even one from before this job.
     """
-    # Set the async worker's CUDA stream on the communicator
-    communicator.set_stream(stream)
-
-    error = None
-    try:
-        main_stream_done.synchronize()
-        if plan is None and not stop.is_set():
-            plan = _plan(
-                stream,
-                policy,
-                eplb_stats,
-                physical_to_logical_map,
-                migration_batching,
-                expert_weights[0].shape[0],
-            )
-    except Exception as exc:
-        error = exc
+    layer_weights: Sequence[torch.Tensor] = ()
+    if error is None:
+        try:
+            assert communicator is not None and main_stream_done is not None
+            layer_weights = expert_weights[layer_idx]
+            communicator.set_stream(stream)
+            main_stream_done.synchronize()
+            if plan is None and not stop.is_set():
+                assert eplb_stats is not None
+                plan = _plan(
+                    stream,
+                    policy,
+                    eplb_stats,
+                    physical_to_logical_map,
+                    migration_batching,
+                    layer_weights[0].shape[0],
+                )
+        except Exception as exc:
+            error = exc
 
     # No rank starts a transfer before every rank's worker has a plan and is
     # not stopped, so no peer is left waiting in the transfer.
     if _any_rank_stopped(stop, ep_cpu_group, error):
         return None
-    assert plan is not None
+    assert plan is not None and communicator is not None
 
     migration_batches_by_layer = plan.migration_batches_by_layer
     transfer_metadata = transfer_layer(
         old_layer_indices=plan.old_physical_to_logical_map[layer_idx],
         new_layer_indices=plan.new_physical_to_logical_map[layer_idx],
-        expert_weights=expert_weights,
+        expert_weights=layer_weights,
         expert_weights_buffer=expert_buffer,
         communicator=communicator,
         ep_group=ep_group,
@@ -519,9 +484,4 @@ def transfer_layer_to_buffer(
     # result visible to the main thread.
     if stream is not None:
         stream.synchronize()
-    return AsyncEplbLayerResult(
-        layer_idx=layer_idx,
-        new_physical_to_logical_map=plan.new_physical_to_logical_map[layer_idx],
-        transfer_metadata=transfer_metadata,
-        plan=plan,
-    )
+    return AsyncEplbLayerResult(plan, transfer_metadata)

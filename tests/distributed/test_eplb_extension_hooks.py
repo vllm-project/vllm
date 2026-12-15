@@ -25,10 +25,7 @@ from vllm.distributed import (
     init_distributed_environment,
     initialize_model_parallel,
 )
-from vllm.distributed.eplb.async_worker import (
-    run_rebalance_experts,
-    transfer_layer_to_buffer,
-)
+from vllm.distributed.eplb.async_worker import _plan, transfer_layer_to_buffer
 from vllm.distributed.eplb.eplb_communicator import TorchDistGlooStagedEplbCommunicator
 from vllm.distributed.eplb.eplb_state import (
     EplbModelState,
@@ -263,7 +260,6 @@ def _make_model_state(cpu_group, mapping):
         model_name="expert-test",
         model=model,
         expert_buffer=[torch.empty_like(model.weight)],
-        eplb_stats=None,
         device_index=None,
         communicator=TorchDistGlooStagedEplbCommunicator(cpu_group),
     )
@@ -275,7 +271,7 @@ def model_state(cpu_group):
 
 
 @pytest.mark.parametrize("use_async", [False, True])
-def test_policy_receives_extended_stats_without_losing_inputs(model_state, use_async):
+def test_policy_receives_extended_stats_without_losing_inputs(use_async):
     """Custom inputs survive direct calls and async subprocess planning."""
     worker_pid = os.getpid()
 
@@ -300,11 +296,9 @@ def test_policy_receives_extended_stats_without_losing_inputs(model_state, use_a
     published_stats = Stats(loads.to(device), 6, 1, 1, 2, metadata=(3, 7))
     state = _State(Policy())
     if use_async:
-        model_state.eplb_stats = published_stats
         with closing(EplbPolicyProcess(state.policy)) as state.policy_process:
-            result = run_rebalance_experts(
-                state.policy_process, model_state.eplb_stats, current, None
-            )
+            plan = _plan(None, state.policy_process, published_stats, current, False, 4)
+            result = plan.new_physical_to_logical_map
     else:
         result = state.policy.rebalance_experts(published_stats, current)
     default_state = EplbState(ParallelConfig(), torch.device("cpu"))
@@ -395,7 +389,6 @@ def _run_coordinated_stop(rank, store, reason, entered_collective, reports):
         state.is_async = True
         mapping = torch.arange(4).repeat(2).reshape(1, 8)
         model = _make_model_state(get_eplb_group().cpu_group, mapping)
-        model.eplb_stats = EplbStats(torch.tensor([[13, 3, 4, 3]]), 8, 1, 1, 2)
         original_mapping = model.physical_to_logical_map.clone()
         weights = model.model.weight.detach().clone()
         completed = threading.Event()
@@ -409,17 +402,18 @@ def _run_coordinated_stop(rank, store, reason, entered_collective, reports):
                     None,
                     plan=None,
                     policy=state.policy_process,
-                    eplb_stats=model.eplb_stats,
+                    eplb_stats=EplbStats(torch.tensor([[13, 3, 4, 3]]), 8, 1, 1, 2),
                     physical_to_logical_map=model.physical_to_logical_map,
                     migration_batching=False,
                     layer_idx=0,
-                    expert_weights=model.model.expert_weights[0],
+                    expert_weights=model.model.expert_weights,
                     expert_buffer=model.expert_buffer,
                     communicator=model.communicator,
                     ep_group=get_eplb_group().device_group,
                     ep_cpu_group=get_eplb_group().cpu_group,
                     stop=stop,
                     main_stream_done=torch.Event(),
+                    error=None,
                 )
                 results.append(result)
             except Exception as error:
@@ -612,7 +606,7 @@ def test_fault_tolerance_recovers_async_eplb_after_worker_failure(ft_async_eplb)
     for resume in (state.step, state.drain_async):
         with pytest.raises(RuntimeError) as again:
             resume()
-        assert again.value is exc_info.value
+        assert again.value.__cause__ is failure
 
     reset_eplb_async_state(state)
     _complete_rearrangement(state, model_state)

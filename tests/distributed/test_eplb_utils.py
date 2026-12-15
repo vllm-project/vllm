@@ -106,7 +106,6 @@ def _make_model_state(
         model_name="map-test",
         model=torch.nn.Module(),
         expert_buffer=[],
-        eplb_stats=None,
         device_index=None,
         communicator=MagicMock(),
     )
@@ -372,17 +371,11 @@ def test_rearrange_handles_heterogeneous_model_topologies(monkeypatch, use_async
     target_state = state.model_states[hash_config_cached(model_configs[0])]
     draft_state = state.model_states[hash_config_cached(model_configs[1])]
     if use_async:
-        assert target_state.eplb_stats is not None
-        assert (
-            target_state.eplb_stats.num_replicas,
-            target_state.eplb_stats.num_groups,
-        ) == (6, 4)
-        assert draft_state.eplb_stats is not None
-        assert (
-            draft_state.eplb_stats.num_replicas,
-            draft_state.eplb_stats.num_groups,
-        ) == (8, 6)
-        async_runner.start.assert_called_once_with([target_state, draft_state])
+        ((cycle,), _) = async_runner.start.call_args
+        assert [(m, s.num_replicas, s.num_groups) for m, s in cycle] == [
+            (target_state, 6, 4),
+            (draft_state, 8, 6),
+        ]
     else:
         assert _TopologyEncodingPolicy.calls == [(6, 4), (8, 6)]
 
@@ -478,9 +471,9 @@ def _overrun_warning_worker(rank: int, world_size: int, port: int):
     state.expert_rearrangement_step = interval - 1
     state.model_states = {"m": model_state}
     with patch.object(async_worker, "get_ep_group", return_value=ep_group):
-        runner = AsyncEplbRunner(0, MagicMock(), MagicMock(), False)
+        runner = AsyncEplbRunner(0, MagicMock(), False)
     # Rank 0 has finished the transfer of layer 1; rank 1 is still in it.
-    runner._layers_left.append((model_state, 1))
+    runner._layers_left.append((model_state, 1, None))
     runner._job = Future()
     if rank == 0:
         runner._job.set_result(MagicMock())
@@ -868,8 +861,8 @@ def test_reset_drops_the_running_and_the_queued_job(async_eplb, monkeypatch):
     assert run.applied == cycle
     assert run.transfers == [(0, 0)] + cycle
     assert run.policy.calls == 3
-    # Two votes per layer and one after the last.
-    assert all_reduce.call_count == 2 * len(cycle) + 1
+    # Before each transfer and after each apply.
+    assert all_reduce.call_count == 2 * len(cycle)
     assert_placements_match_applied(run)
 
 
@@ -907,15 +900,14 @@ def test_failed_apply_stops_the_cycle(async_eplb, monkeypatch, fails, num_applie
         run.state.step()
 
 
-def test_drain_runs_the_remaining_transfers_and_applies_none(async_eplb):
-    """Elastic EP follows a drain with a full rearrange, so the drained layers
-    are transferred to keep the ranks in lockstep but not applied."""
+def test_drain_waits_for_the_submitted_job_and_applies_nothing(async_eplb):
+    """Elastic EP follows a drain with a full rearrange, so a drain only waits
+    for the submitted job; no other layer is transferred or applied."""
     run = async_eplb
     start_async_rearrangement(run.state)
 
     run.state.drain_async()
     assert not async_cycle_running(run.state)
-    assert run.state.async_runner._apply_vote is None
-    assert run.transfers == [(m, layer) for m in range(2) for layer in range(2)]
+    assert run.transfers == [(0, 0)]
     assert run.applied == []
     assert_placements_match_applied(run)

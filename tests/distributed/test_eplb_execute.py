@@ -20,7 +20,7 @@ from vllm.distributed.eplb.eplb_communicator import (
     create_eplb_communicator,
     has_nixl,
 )
-from vllm.distributed.eplb.eplb_state import EplbModelState
+from vllm.distributed.eplb.eplb_state import EplbModelState, EplbStats
 from vllm.distributed.eplb.rebalance_execute import (
     rearrange_expert_weights_inplace,
 )
@@ -97,7 +97,7 @@ def test_async_eplb_worker_stops_before_model_teardown(
 
     from vllm import SamplingParams
 
-    def worker_lifecycle(worker) -> tuple[bool, bool, int | None, bool]:
+    def worker_lifecycle(worker) -> tuple[bool, bool, int | None]:
         state = worker.model_runner.eplb_state
         process = state.policy_process
         return (
@@ -105,7 +105,6 @@ def test_async_eplb_worker_stops_before_model_teardown(
             state.async_runner is not None
             and state.async_runner._executor.thread.is_alive(),
             None if process is None else process._process.pid,
-            all(ms.eplb_stats is not None for ms in state.model_states.values()),
         )
 
     Qwen3MoeConfig(
@@ -155,8 +154,8 @@ def test_async_eplb_worker_stops_before_model_teardown(
         )
         assert len(outputs[0].outputs[0].token_ids) == 8
         before = runner.llm.collective_rpc(worker_lifecycle, timeout=30)
-        planner_pids = [pid for _, _, pid, _ in before]
-        assert [(m, w, s) for m, w, _, s in before] == [(True, True, True)] * 2
+        planner_pids = [pid for _, _, pid in before]
+        assert [(m, w) for m, w, _ in before] == [(True, True)] * 2
         assert all(pid is not None and psutil.pid_exists(pid) for pid in planner_pids)
         assert len(set(planner_pids)) == 2
 
@@ -164,7 +163,7 @@ def test_async_eplb_worker_stops_before_model_teardown(
 
         assert (
             runner.llm.collective_rpc(worker_lifecycle, timeout=30)
-            == [(False, False, None, True)] * 2
+            == [(False, False, None)] * 2
         )
         assert all(not psutil.pid_exists(pid) for pid in planner_pids if pid)
 
@@ -625,7 +624,7 @@ def _test_async_transfer_layer_without_mtp_worker(
         )
         expert_buffer = communicator.owned_expert_buffer or expert_buffer
 
-        def apply_layer(model_state, *args):
+        def apply_layer(*args):
             if torch.cuda.is_available():
                 # Hold back the copy out of expert_buffer, so that a transfer of
                 # the next layer that did not wait for it would overwrite it.
@@ -637,13 +636,14 @@ def _test_async_transfer_layer_without_mtp_worker(
             physical_to_logical_map=old_indices,
             expert_buffer=expert_buffer,
             communicator=communicator,
+            _move_to_workspace=apply_layer,
         )
         model_state.model.num_moe_layers = num_layers
         model_state.model.expert_weights = expert_weights
         policy = MagicMock()
         policy.rebalance_experts.return_value = new_indices_cpu
-        runner = AsyncEplbRunner(ep_rank, apply_layer, policy, False)
-        runner.start([model_state])
+        runner = AsyncEplbRunner(ep_rank, policy, False)
+        runner.start([(model_state, EplbStats(torch.zeros(1), 0, 0, 0, 0))])
         while runner.cycle_running:
             runner.poll()
         runner.shutdown(ASYNC_JOB_TIMEOUT_S)
@@ -1136,12 +1136,12 @@ def _test_async_eplb_rank_failure_worker(env, world_size: int) -> None:
         run = make_async_eplb_state(monkeypatch, device)
         state = run.state
 
-        # A device error on rank 1 before the workers' vote raises on every rank.
+        # A failure on rank 1 while preparing a job raises on every rank.
         with monkeypatch.context() as m:
             if rank == 1:
-                event = MagicMock()
-                event.synchronize.side_effect = RuntimeError("injected device error")
-                m.setattr(torch, "Event", MagicMock(return_value=event))
+                communicator = state.model_states["model0"].communicator
+                error = RuntimeError("injected setup error")
+                m.setattr(communicator, "set_stream", MagicMock(side_effect=error))
             start_async_rearrangement(state)
             with pytest.raises(RuntimeError, match="at least one rank"):
                 finish_async_cycle(state)
@@ -1154,7 +1154,7 @@ def _test_async_eplb_rank_failure_worker(env, world_size: int) -> None:
         start_async_rearrangement(state)
         with pytest.raises(RuntimeError, match="at least one rank") as exc_info:
             finish_async_cycle(state)
-        assert (exc_info.value.__cause__ is not None) == (rank == 1)
+        assert ("injected" in str(exc_info.value.__cause__)) == (rank == 1)
         reset_eplb_async_state(state)
         run.fail_transfer.clear()
 

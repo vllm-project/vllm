@@ -229,10 +229,6 @@ class EplbModelState:
     """
     The buffer to store the expert weights during transfer.
     """
-    eplb_stats: EplbStats | None
-    """
-    EPLB stats for the model.
-    """
     device_index: int | None
     """
     Device index for the async EPLB worker thread.
@@ -667,7 +663,6 @@ class EplbState:
             model_name=model_name or model_config.model,
             model=model,
             expert_buffer=expert_buffer,
-            eplb_stats=None,
             device_index=self.device_index,
             communicator=communicator,
             num_unpadded_tokens_tensors=num_unpadded_tokens_tensors,
@@ -858,7 +853,6 @@ class EplbState:
                 self._update_layer_should_record(log_stats=log_stats)
                 return
             self.expert_rearrangement_step = 0
-            self.drain_async()
             self.rearrange()
 
         self._update_layer_should_record(log_stats=log_stats)
@@ -1073,6 +1067,7 @@ class EplbState:
             )
 
         # Get new expert mappings
+        async_cycle: list[tuple[EplbModelState, EplbStats]] = []
         for eplb_model_state, global_expert_load_window in zip(
             self.model_states.values(), global_expert_load_windows
         ):
@@ -1159,7 +1154,7 @@ class EplbState:
                         gpu_elapsed,
                     )
             else:
-                eplb_model_state.eplb_stats = EplbStats(
+                stats = EplbStats(
                     # We copy the tensor to snapshot the global_expert_load_window
                     # on the main thread so that async worker can access it safely
                     # while the main thread is running.
@@ -1169,9 +1164,10 @@ class EplbState:
                     num_nodes=num_nodes,
                     num_gpus=num_gpus,
                 )
+                async_cycle.append((eplb_model_state, stats))
                 eplb_model_state.num_committed_layers = 0
         if self.is_async and (not is_profile):
-            self._ensure_async_runner().start(list(self.model_states.values()))
+            self._ensure_async_runner().start(async_cycle)
         return None
 
     def start_async_loop(
@@ -1190,7 +1186,6 @@ class EplbState:
             try:
                 self.async_runner = AsyncEplbRunner(
                     self.device_index,
-                    self.model_state_cls._move_to_workspace,
                     self.policy_process or self.policy,
                     self.parallel_config.eplb_config.migration_batching_enabled,
                 )
@@ -1215,13 +1210,8 @@ class EplbState:
         self.policy_process = None
 
     def drain_async(self) -> None:
-        """Drain in-flight async EPLB by running all remaining layer transfers.
-
-        The transferred weights are intentionally NOT applied — a full
-        rearrange is expected to follow.
-
-        Ranks are kept in lockstep by an all_reduce on the EP CPU group.
-        """
+        """Drop the async EPLB cycle once every EP rank finished its submitted
+        job, applying nothing; a full rearrange is expected to follow."""
         if self.async_runner is not None:
             self.async_runner.drain()
 

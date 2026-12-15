@@ -7,7 +7,6 @@ This involves the exchange of expert weights between GPUs.
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
 
 import numpy as np
 import torch
@@ -23,9 +22,6 @@ from vllm.logger import init_logger
 from vllm.triton_utils import tl, triton
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.torch_utils import async_tensor_h2d
-
-if TYPE_CHECKING:
-    from .async_worker import AsyncEplbPlan
 
 logger = init_logger(__name__)
 
@@ -46,23 +42,6 @@ class TransferMetadata:
     """Expert ids (num_local_experts,) of remote primary experts."""
     recv_dst_rows: np.ndarray
     """Target expert indices (num_local_experts,) in local tensors to send."""
-
-
-@dataclass(slots=True)
-class AsyncEplbLayerResult:
-    """The result of one completed async EPLB layer transfer."""
-
-    layer_idx: int
-    """Index of the MoE layer that was transferred."""
-    new_physical_to_logical_map: torch.Tensor
-    """
-    New physical→logical mapping for layers_idx, on CPU.
-    Shape: (num_physical_experts)
-    """
-    transfer_metadata: TransferMetadata
-    """Metadata describing what was received during transfer_layer."""
-    plan: "AsyncEplbPlan"
-    """The placement plan of this cycle, passed on to the next layer's job."""
 
 
 def get_ep_ranks_with_experts_batch(
