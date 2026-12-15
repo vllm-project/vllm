@@ -80,12 +80,12 @@ def test_lazy_store_takes_primary_chunks_only_when_the_copy_runs():
     assert isinstance(out.store_spec, LazyStoreSpec)
     assert out.keys_to_store == keys
     # Nothing is taken yet: the primary tier is still empty.
-    assert manager.primary_tier.num_free_chunks() == PRIMARY_CHUNKS
+    assert manager.primary_tier._get_num_free_chunks() == PRIMARY_CHUNKS
 
     # The pipeline takes chunks piece by piece, then publishes each piece.
     first = manager.allocate_lazy(out.store_spec, keys[:2])
     assert first is not None and first.keys_to_store == keys[:2]
-    assert manager.primary_tier.num_free_chunks() == PRIMARY_CHUNKS - 2
+    assert manager.primary_tier._get_num_free_chunks() == PRIMARY_CHUNKS - 2
     manager.complete_lazy_sub(out.store_spec, keys[:2], True)
     rest = manager.allocate_lazy(out.store_spec, keys[2:])
     assert rest is not None
@@ -114,7 +114,7 @@ def test_lazy_off_keeps_the_scheduler_driven_store():
     manager.on_new_request(ctx)
     out = manager.prepare_store(to_keys(range(2)), ctx, trigger=ON_COMPUTE)
     assert out is not None and not isinstance(out.store_spec, LazyStoreSpec)
-    assert manager.primary_tier.num_free_chunks() == PRIMARY_CHUNKS - 2
+    assert manager.primary_tier._get_num_free_chunks() == PRIMARY_CHUNKS - 2
 
 
 def test_lazy_load_commits_a_hit_larger_than_the_primary_tier():
@@ -129,7 +129,7 @@ def test_lazy_load_commits_a_hit_larger_than_the_primary_tier():
     sources = manager.commit_hits(keys, ctx)
     assert sources is not None and set(sources) == set(keys)
     assert not tier.submitted_loads
-    assert manager.primary_tier.num_free_chunks() == PRIMARY_CHUNKS
+    assert manager.primary_tier._get_num_free_chunks() == PRIMARY_CHUNKS
 
     spec = manager.prepare_load(keys, ctx)
     assert isinstance(spec, LazyLoadSpec)
@@ -163,7 +163,7 @@ def test_lazy_fetch_goes_through_one_recycled_slot(success):
     assert manager.lazy_take(keys[0]) == ("pending", -1)
     job = tier.submitted_loads[0]
     assert job.materialize()  # a real tier does this when it starts the load
-    assert manager.primary_tier.num_free_chunks() == PRIMARY_CHUNKS - 1
+    assert manager.primary_tier._get_num_free_chunks() == PRIMARY_CHUNKS - 1
     tier.finished_jobs = [JobResult(job.job_id, success=success)]
     # The tier is polled once per step: the step that ran the lookups ends, and
     # the next step's poll sees the finished job.

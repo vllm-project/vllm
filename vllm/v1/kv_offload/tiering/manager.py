@@ -1596,7 +1596,7 @@ class TieringOffloadingManager(OffloadingManager):
                 key
                 for key in dict.fromkeys(keys)
                 if key not in self._lazy_inflight
-                and self.primary_tier.get_chunk(key) is None
+                and self.primary_tier.lookup(key, req_context) is LookupResult.MISS
             ]
             primary_result = PrepareStoreOutput(
                 keys_to_store=new_keys,
