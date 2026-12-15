@@ -1438,14 +1438,21 @@ def _layer_fast_q(layer, streams, pre, spec: _SpecQ, store: bool):
     return o[0], _pre_from_q(spec, o)
 
 
-def forward_backbone(model, streams: torch.Tensor) -> torch.Tensor:
+def forward_backbone(
+    model, streams: torch.Tensor, aux_hidden_states: list[torch.Tensor]
+) -> torch.Tensor:
     """resid_fast.forward_backbone with the folds."""
     layers = list(model.layers)
     pre = _rf._orig_pre(layers[0], streams)
     for i, layer in enumerate(layers):
         nxt = layers[i + 1] if i + 1 < len(layers) else None
         spec = _next_spec_q(model, nxt)
-        streams, pre = _layer_fast_q(layer, streams, pre, spec, store=nxt is not None)
+        capture = i + 1 in model.aux_hidden_state_layers
+        streams, pre = _layer_fast_q(
+            layer, streams, pre, spec, store=nxt is not None or capture
+        )
+        if capture:
+            aux_hidden_states.append(model._read_hidden(streams))
     return pre[0]
 
 

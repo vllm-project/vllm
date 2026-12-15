@@ -1502,7 +1502,9 @@ def model_supported(model, vllm_config) -> str | None:
     return None
 
 
-def forward_backbone(model, streams: torch.Tensor) -> torch.Tensor:
+def forward_backbone(
+    model, streams: torch.Tensor, aux_hidden_states: list[torch.Tensor]
+) -> torch.Tensor:
     """All blocks of `model` (a NemotronShortcutTextModel) plus the final
     readout norm."""
     layers = list(model.layers)
@@ -1510,5 +1512,10 @@ def forward_backbone(model, streams: torch.Tensor) -> torch.Tensor:
     for i, layer in enumerate(layers):
         nxt = layers[i + 1] if i + 1 < len(layers) else None
         spec = _next_spec(model, nxt)
-        streams, pre = _layer_fast(layer, streams, pre, spec, store=nxt is not None)
+        capture = i + 1 in model.aux_hidden_state_layers
+        streams, pre = _layer_fast(
+            layer, streams, pre, spec, store=nxt is not None or capture
+        )
+        if capture:
+            aux_hidden_states.append(model._read_hidden(streams))
     return pre[0]
