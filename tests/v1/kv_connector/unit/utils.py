@@ -769,8 +769,8 @@ class HeldKeysStore(KVStoreConnector):
         self.pending = False
         # Whether a load's keys are still being secured.
         self.securing = False
-        # Keys found evicted when a load reserves them.
-        self.evicted_on_prepare: set[tuple[int, int]] = set()
+        # The keys each successive reservation finds evicted.
+        self.evictions: list[set[tuple[int, int]]] = []
         # The keys of the last lookup, as (group id, start, end).
         self.asked: list[tuple[int, int, int]] = []
         self.discarded: list[str] = []
@@ -789,9 +789,8 @@ class HeldKeysStore(KVStoreConnector):
     def prepare_load(self, request_id, keys, block_hashes):
         if self.securing:
             return None
-        evicted = {(key.group_id, key.end) for key in keys} & self.evicted_on_prepare
+        evicted = self.evictions.pop(0) if self.evictions else set()
         self.held -= evicted
-        self.evicted_on_prepare -= evicted
         return [(key.group_id, key.end) not in evicted for key in keys]
 
     def discard_lookup(self, request_id):
@@ -818,11 +817,7 @@ def plan_store_load(
 ) -> tuple[int, StoreLoadJob | None]:
     """The hit the planner loads for `request` and the job it sends the
     workers, with every group's blocks numbered from 1."""
-    # A store that finds keys gone when the load reserves them is asked again.
-    for _ in range(3):
-        hit, _ = planner.get_num_new_matched_tokens(request, 0)
-        if hit is not None:
-            break
+    hit, _ = planner.get_num_new_matched_tokens(request, 0)
     assert hit is not None
     if not hit:
         return 0, None

@@ -2844,6 +2844,13 @@ class LookupKeyClient:
             LOOKUP_BREAKER_FAILURE_THRESHOLD,
             probe_window_s=self._lookup_timeout_s,
         )
+        # A probe that succeeds says nothing about the lease after it.
+        self.lease_breaker = CircuitBreaker(
+            "Mooncake lease",
+            LOOKUP_BREAKER_COOLDOWN_S,
+            LOOKUP_BREAKER_FAILURE_THRESHOLD,
+            probe_window_s=self._lookup_timeout_s,
+        )
         self.ctx = zmq.Context()  # type: ignore[attr-defined]
         socket_path = get_zmq_rpc_path_lookup(vllm_config)
         self.socket = make_zmq_socket(
@@ -2864,10 +2871,6 @@ class LookupKeyClient:
         )
         self._lookups: dict[str, LookupState] = {}
         self._leases: dict[str, LookupState] = {}
-        # (request id, deadline) of the last blocking lookup. A blocking lease
-        # of that request waits within the same deadline, so the two together
-        # wait at most `lookup_timeout_s`.
-        self._blocking_lookup: tuple[str, float] | None = None
         prefetch_limit = extra_config.get("lookup_prefetch_limit", 0)
         self._prefetch_slots = (
             threading.BoundedSemaphore(prefetch_limit) if prefetch_limit > 0 else None
@@ -2923,9 +2926,14 @@ class LookupKeyClient:
     ) -> list[bool] | None:
         now = time.monotonic()
         signature = _lookup_signature(keys)
+        lease = mode == LEASE_MODE
+        breaker = self.lease_breaker if lease else self.circuit_breaker
         state = states.get(req_id)
+        # A blocking call asks rank 0 again; an async answer is reused until
+        # its keys change or it expires.
         if state is not None and (
-            state.signature != signature
+            not non_block
+            or state.signature != signature
             or (
                 state.completed_at is not None
                 and now - state.completed_at > self._lookup_ttl_s
@@ -2935,7 +2943,7 @@ class LookupKeyClient:
             state = None
         if state is None:
             # Only new lookups are gated; pending ones are bounded by deadline.
-            if not self.circuit_breaker.allow():
+            if not (breaker.allow() if lease else self._lookup_allowed()):
                 return [False] * len(keys)
             if deadline is None:
                 deadline = now + self._lookup_timeout_s
@@ -2956,17 +2964,22 @@ class LookupKeyClient:
                 return None
             try:
                 state.result = state.future.result(timeout=max(0, remaining_s))
-                self.circuit_breaker.record_success()
+                breaker.record_success()
             except Exception as e:
                 # Expiring queued behind other lookups says nothing about the
                 # store; cancel() is True only if the lookup never started.
                 if isinstance(e, self._LookupExpired) or state.future.cancel():
                     logger.debug("Mooncake lookup expired for %s", req_id)
                 else:
-                    self.circuit_breaker.record_failure()
+                    breaker.record_failure()
                     logger.error("Mooncake lookup failed for %s: %s", req_id, e)
                 state.result = [False] * len(keys)
         return state.result
+
+    def _lookup_allowed(self) -> bool:
+        # A load needs its lease: while leases keep failing, lookups are
+        # skipped too.
+        return not self.lease_breaker.is_open and self.circuit_breaker.allow()
 
     def lookup(
         self,
@@ -2977,19 +2990,11 @@ class LookupKeyClient:
         non_block: bool = False,
     ) -> list[bool] | None:
         """Whether the store holds each of `keys`, asked in `mode` (LOOKUP_MODE
-        leases what it finds, PROBE_MODE only probes). With `non_block`, None
-        until the answer arrives; the answer is then cached until it expires or
+        leases what it finds, PROBE_MODE only probes). Without `non_block`,
+        every call asks rank 0 again; with it, None until the answer arrives,
+        which is then reused until it expires, the keys change, or
         `discard()`. A failed or expired lookup answers False for every key."""
-        deadline = None
-        if not non_block:
-            deadline = time.monotonic() + self._lookup_timeout_s
-            self._blocking_lookup = (req_id, deadline)
-        result = self._query(
-            self._lookups, req_id, keys, block_hashes, mode, non_block, deadline
-        )
-        if not non_block:
-            self._drop(self._lookups, req_id)
-        return result
+        return self._query(self._lookups, req_id, keys, block_hashes, mode, non_block)
 
     def lease(
         self,
@@ -2999,18 +3004,14 @@ class LookupKeyClient:
         non_block: bool = False,
     ) -> list[bool] | None:
         """Lease `keys` for a load and answer which the store still holds, as
-        `lookup` does. Each answer is returned once. Without `non_block`, it
-        waits only for what is left of the request's blocking lookup."""
-        blocking, self._blocking_lookup = self._blocking_lookup, None
-        deadline = None
-        if not non_block and blocking is not None and blocking[0] == req_id:
-            deadline = blocking[1]
-        result = self._query(
+        `lookup` answers. Without `non_block`, it waits within the deadline of
+        the request's lookup, so the two block for `lookup_timeout_s` at most
+        together."""
+        lookup = self._lookups.get(req_id)
+        deadline = None if non_block or lookup is None else lookup.deadline
+        return self._query(
             self._leases, req_id, keys, block_hashes, LEASE_MODE, non_block, deadline
         )
-        if result is not None:
-            self._drop(self._leases, req_id)
-        return result
 
     def prefetch(
         self,
@@ -3027,7 +3028,7 @@ class LookupKeyClient:
         slots = self._prefetch_slots
         if slots is None or not slots.acquire(blocking=False):
             return False
-        if not (lookup_keys := keys()) or not self.circuit_breaker.allow():
+        if not (lookup_keys := keys()) or not self._lookup_allowed():
             slots.release()
             return False
         try:

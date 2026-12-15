@@ -7,7 +7,7 @@ the GPU prefix cache and the store together; the store only answers which keys
 it holds (`KVStoreConnector`).
 """
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
@@ -186,11 +186,39 @@ class StoreLoadPlanner:
         if reserving is not None and reserving[0] == num_computed_tokens:
             # Wait for the reservation alone: a new lookup would also wait
             # for a fresh lookup answer.
-            return self._reserve(request, lookup, *reserving)
+            matched = self._reserve(request, lookup, *reserving)
+            if matched is not None:
+                return matched
         results = self.store.lookup(request_id, lookup.keys, request.block_hashes)
         if all(result is LookupResult.PENDING for result in results):
             return None, False
-        # The store's answers count only past the local prefix.
+        # A reservation that finds keys gone plans again from the same answers.
+        while lookup.failed_reservations < _MAX_RESERVATIONS:
+            available, pending = self._available(lookup, results, num_computed_tokens)
+            if not available:
+                return 0, False
+            num_hit_tokens, keys = self._plan(
+                request, lookup, num_computed_tokens, available
+            )
+            if not keys:
+                return 0, False
+            if not pending.isdisjoint(keys):
+                return None, False
+            matched = self._reserve(
+                request, lookup, num_computed_tokens, num_hit_tokens, keys
+            )
+            if matched is not None:
+                return matched
+        return 0, False
+
+    def _available(
+        self,
+        lookup: _Lookup,
+        results: Sequence[LookupResult],
+        num_local_tokens: int,
+    ) -> tuple[dict[tuple[int, BlockHash], KVKey], set[KVKey]]:
+        """The store keys a hit past the local hit of `num_local_tokens` can
+        use, by (group id, block hash), and those whose answer is pending."""
         available: dict[tuple[int, BlockHash], KVKey] = {}
         pending: set[KVKey] = set()
         # In a downward-closed group, the shortest held key past a key of its
@@ -204,7 +232,7 @@ class StoreLoadPlanner:
                 longer = None
             if (
                 result is LookupResult.MISS
-                or key.end <= num_computed_tokens
+                or key.end <= num_local_tokens
                 or key in lookup.gone
             ):
                 if longer is not None:
@@ -215,16 +243,7 @@ class StoreLoadPlanner:
                 longer = key
             if result is LookupResult.PENDING:
                 pending.add(key)
-        if not available:
-            return 0, False
-        num_hit_tokens, keys = self._plan(
-            request, lookup, num_computed_tokens, available
-        )
-        if not keys:
-            return 0, False
-        if not pending.isdisjoint(keys):
-            return None, False
-        return self._reserve(request, lookup, num_computed_tokens, num_hit_tokens, keys)
+        return available, pending
 
     def _reserve(
         self,
@@ -233,9 +252,9 @@ class StoreLoadPlanner:
         num_computed_tokens: int,
         num_hit_tokens: int,
         keys: list[KVKey],
-    ) -> tuple[int | None, bool]:
-        """Have the store keep a planned load's keys, and plan the load once
-        it has."""
+    ) -> tuple[int | None, bool] | None:
+        """Have the store keep a planned load's keys: the load once it has,
+        or None if some were gone (added to `lookup.gone`)."""
         kept = self.store.prepare_load(request.request_id, keys, request.block_hashes)
         if kept is None:
             lookup.reserving = (num_computed_tokens, num_hit_tokens, keys)
@@ -245,7 +264,7 @@ class StoreLoadPlanner:
                 key for key, ok in zip(keys, kept, strict=True) if not ok
             )
             lookup.failed_reservations += 1
-            return None, False
+            return None
         num_external_tokens = num_hit_tokens - num_computed_tokens
         lookup.plan = (num_external_tokens, keys)
         return num_external_tokens, True

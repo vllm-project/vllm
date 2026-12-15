@@ -197,24 +197,23 @@ def test_load_waits_only_for_the_keys_being_secured():
 
 
 def test_key_evicted_before_the_load_shortens_the_hit():
+    """The planner plans again from the answers it has, in the same call: a
+    later call would cost a scheduler step and, for a blocking store, another
+    wait for a lookup."""
     store = HeldKeysStore({(0, end) for end in (16, 32, 48, 64)})
-    store.evicted_on_prepare = {(0, 64)}
+    store.evictions = [{(0, 64)}]
     planner = _planner(store, make_kv_cache_config(16))
     request = create_request(num_tokens=80, block_size=16)
 
-    assert planner.get_num_new_matched_tokens(request, 0) == (None, False)
     assert planner.get_num_new_matched_tokens(request, 0) == (48, True)
 
 
 def test_keys_gone_at_every_reservation_make_the_request_recompute():
     store = HeldKeysStore({(0, end) for end in (16, 32, 48, 64)})
+    store.evictions = [{(0, 64)}, {(0, 48)}]
     planner = _planner(store, make_kv_cache_config(16))
     request = create_request(num_tokens=80, block_size=16)
 
-    store.evicted_on_prepare = {(0, 64)}
-    assert planner.get_num_new_matched_tokens(request, 0) == (None, False)
-    store.evicted_on_prepare = {(0, 48)}
-    assert planner.get_num_new_matched_tokens(request, 0) == (None, False)
     assert planner.get_num_new_matched_tokens(request, 0) == (0, False)
 
 

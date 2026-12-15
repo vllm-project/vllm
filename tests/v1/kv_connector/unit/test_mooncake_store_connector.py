@@ -983,7 +983,7 @@ def test_finished_request_cancels_queued_lookup_before_next_step(all_groups):
         assert finished == (False, None)
 
         gate.set()
-        assert client.lookup("busy", _keys(), _HASHES, protocol.LOOKUP_MODE) == _FOUND
+        assert _poll_lookup(client, "busy") == _FOUND
         client.executor.submit(lambda: None).result(timeout=5)
         assert sock.send_multipart.call_count == 1
         assert request.request_id not in client._lookups
@@ -1348,6 +1348,51 @@ def test_blocking_probe_and_lease_share_the_lookup_timeout(monkeypatch):
         assert store.lookup("r1", _keys(), _HASHES[:3]) == [LookupResult.HIT] * 3
         assert store.prepare_load("r1", _keys(32), _HASHES[:3]) == [False, False]
         assert clock[0] == pytest.approx(1.0)
+    finally:
+        client.close()
+
+
+def test_failing_leases_skip_lookups_as_failing_lookups_do(monkeypatch):
+    """Probes that succeed do not hide leases that fail: once leases have
+    failed as often as failed lookups open the breaker, lookups are skipped
+    too, and the scheduler stops waiting on the store."""
+    monkeypatch.setenv("VLLM_MOONCAKE_STORE_SELECTIVE_LEASE", "1")
+    store, client, sock = _lookup_store()
+
+    def recv(flags: int = 0) -> bytes:
+        frames = sock.send_multipart.call_args[0][0]
+        if frames[1] == protocol.LEASE_MODE:
+            return protocol.RESP_ERR
+        return protocol.encode_presence([True] * len(protocol.decode_keys(frames[4])))
+
+    sock.recv.side_effect = recv
+    try:
+        for _ in range(worker.LOOKUP_BREAKER_FAILURE_THRESHOLD):
+            assert store.lookup("r1", _keys(), _HASHES[:3]) == [LookupResult.HIT] * 3
+            assert store.prepare_load("r1", _keys(32), _HASHES[:3]) == [False, False]
+        num_sent = sock.send_multipart.call_count
+        assert store.lookup("r1", _keys(), _HASHES[:3]) == [LookupResult.MISS] * 3
+        assert sock.send_multipart.call_count == num_sent
+    finally:
+        client.close()
+
+
+def test_async_lease_answer_is_reused_as_a_lookup_answer_is(monkeypatch):
+    """Asked again for the same keys, an async lease answers from its reply
+    until the reply expires, as a lookup does: a request asked again (its
+    blocks were not allocated, or MultiConnector waits on another connector)
+    is not leased anew at every step."""
+    monkeypatch.setenv("VLLM_MOONCAKE_STORE_SELECTIVE_LEASE", "1")
+    store, client, sock = _lookup_store(lookup_async=True)
+    _answer_every_key(sock)
+    try:
+        deadline = time.monotonic() + 5.0
+        while (kept := store.prepare_load("r1", _keys(32), _HASHES[:3])) is None:
+            assert time.monotonic() < deadline, "lease remained pending"
+            time.sleep(0.005)
+        assert kept == [True, True]
+        assert store.prepare_load("r1", _keys(32), _HASHES[:3]) == [True, True]
+        assert sock.send_multipart.call_count == 1
     finally:
         client.close()
 
