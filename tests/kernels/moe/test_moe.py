@@ -3155,3 +3155,226 @@ def test_static_int8_modular_matches_legacy(
                 captured = modular(x, router, ids)
             graph.replay()
             torch.testing.assert_close(captured, actual, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA-only CONTIG_B path")
+@pytest.mark.parametrize(
+    ("use_fp8", "use_int8", "k_dim", "block_shape"),
+    [
+        pytest.param(True, False, 256, [128, 128], id="fp8_block_even_k"),
+        pytest.param(True, False, 192, [128, 128], id="fp8_block_tail_k"),
+        pytest.param(False, True, 256, None, id="int8_even_k"),
+        pytest.param(False, True, 192, None, id="int8_tail_k"),
+    ],
+)
+def test_fused_moe_contig_b_and_even_k_matches_baseline(
+    monkeypatch,
+    use_fp8: bool,
+    use_int8: bool,
+    k_dim: int,
+    block_shape: list[int] | None,
+) -> None:
+    if use_fp8 and not current_platform.has_device_capability(89):
+        pytest.skip("FP8 requires SM89+")
+
+    rng = torch.Generator(device="cuda").manual_seed(0)
+    num_tokens, num_experts, top_k, n_dim = 16, 4, 2, 128
+    block_m, block_n, block_k = 64, 128, 128
+
+    if use_fp8:
+        a = torch.randint(
+            0, 100, (num_tokens, k_dim), device="cuda", dtype=torch.uint8, generator=rng
+        ).view(torch.float8_e4m3fn)
+        b = torch.randint(
+            0,
+            100,
+            (num_experts, n_dim, k_dim),
+            device="cuda",
+            dtype=torch.uint8,
+            generator=rng,
+        ).view(torch.float8_e4m3fn)
+        a_scale = torch.full(
+            (num_tokens, (k_dim + 127) // 128), 0.02, device="cuda", dtype=torch.float32
+        )
+        b_scale = torch.full(
+            (num_experts, n_dim // 128, (k_dim + 127) // 128),
+            0.01,
+            device="cuda",
+            dtype=torch.float32,
+        )
+        per_channel = False
+    else:
+        a = torch.randint(
+            -32, 32, (num_tokens, k_dim), device="cuda", dtype=torch.int8, generator=rng
+        )
+        b = torch.randint(
+            -32,
+            32,
+            (num_experts, n_dim, k_dim),
+            device="cuda",
+            dtype=torch.int8,
+            generator=rng,
+        )
+        a_scale = torch.full((num_tokens, 1), 0.02, device="cuda", dtype=torch.float32)
+        b_scale = torch.full(
+            (num_experts, n_dim), 0.01, device="cuda", dtype=torch.float32
+        )
+        per_channel = True
+
+    gating = torch.randn((num_tokens, num_experts), device="cuda", generator=rng)
+    topk_weights, topk_ids, _ = fused_topk(a.to(torch.bfloat16), gating, top_k, False)
+    sorted_ids, expert_ids, num_post = fused_moe_module.moe_align_block_size(
+        topk_ids, block_m, num_experts
+    )
+
+    real_kernel = fused_moe_module.fused_moe_kernel
+    seen_flags: list[tuple[bool, bool]] = []
+    ref_out = torch.empty(
+        (num_tokens, top_k, n_dim), device="cuda", dtype=torch.bfloat16
+    )
+
+    class SpyKernel:
+        def __getitem__(self, grid):
+            def launch(*args, **kwargs):
+                seen_flags.append((bool(kwargs["CONTIG_B"]), bool(kwargs["EVEN_K"])))
+                # Compare against baseline [K, N] + masked-K kernel on identical inputs
+                ref_args = list(args)
+                ref_args[3] = ref_out
+                ref_kwargs = dict(kwargs, CONTIG_B=False, EVEN_K=False)
+                real_kernel[grid](*ref_args, **ref_kwargs)
+                return real_kernel[grid](*args, **kwargs)
+
+            return launch
+
+    monkeypatch.setattr(fused_moe_module, "fused_moe_kernel", SpyKernel())
+
+    config = {
+        "BLOCK_SIZE_M": block_m,
+        "BLOCK_SIZE_N": block_n,
+        "BLOCK_SIZE_K": block_k,
+        "GROUP_SIZE_M": 1,
+        "num_warps": 4,
+        "num_stages": 3,
+        "USE_TMA": False,
+    }
+    out = torch.empty_like(ref_out)
+    fused_moe_module.invoke_fused_moe_triton_kernel(
+        A=a,
+        B=b,
+        C=out,
+        A_scale=a_scale,
+        B_scale=b_scale,
+        topk_weights=topk_weights,
+        sorted_token_ids=sorted_ids,
+        expert_ids=expert_ids,
+        num_tokens_post_padded=num_post,
+        mul_routed_weight=False,
+        top_k=top_k,
+        config=config,
+        compute_type=tl.bfloat16,
+        use_fp8_w8a8=use_fp8,
+        use_int8_w8a8=use_int8,
+        use_int8_w8a16=False,
+        use_int4_w4a16=False,
+        per_channel_quant=per_channel,
+        block_shape=block_shape,
+    )
+    assert seen_flags == [(True, k_dim % block_k == 0)]
+    torch.testing.assert_close(out, ref_out, rtol=1e-3, atol=1e-3)
+
+    # Non-K-contiguous weights (stride(2) != 1) must fall back to CONTIG_B=False.
+    b_col_k = b.transpose(1, 2).contiguous().transpose(1, 2)
+    assert b_col_k.stride(2) != 1
+    out_col = torch.empty_like(ref_out)
+    fused_moe_module.invoke_fused_moe_triton_kernel(
+        A=a,
+        B=b_col_k,
+        C=out_col,
+        A_scale=a_scale,
+        B_scale=b_scale,
+        topk_weights=topk_weights,
+        sorted_token_ids=sorted_ids,
+        expert_ids=expert_ids,
+        num_tokens_post_padded=num_post,
+        mul_routed_weight=False,
+        top_k=top_k,
+        config=config,
+        compute_type=tl.bfloat16,
+        use_fp8_w8a8=use_fp8,
+        use_int8_w8a8=use_int8,
+        use_int8_w8a16=False,
+        use_int4_w4a16=False,
+        per_channel_quant=per_channel,
+        block_shape=block_shape,
+    )
+    assert seen_flags[-1] == (False, k_dim % block_k == 0)
+    torch.testing.assert_close(out_col, ref_out, rtol=1e-3, atol=1e-3)
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA-only CONTIG_B guard")
+def test_fused_moe_contig_b_disabled_for_unquantized_bf16(monkeypatch) -> None:
+    rng = torch.Generator(device="cuda").manual_seed(1)
+    num_tokens, num_experts, top_k, n_dim, k_dim = 16, 4, 2, 128, 256
+    block_m, block_n, block_k = 64, 128, 64
+
+    a = torch.randn(
+        (num_tokens, k_dim), device="cuda", dtype=torch.bfloat16, generator=rng
+    )
+    b = torch.randn(
+        (num_experts, n_dim, k_dim), device="cuda", dtype=torch.bfloat16, generator=rng
+    )
+    gating = torch.randn((num_tokens, num_experts), device="cuda", generator=rng)
+    topk_weights, topk_ids, _ = fused_topk(a, gating, top_k, False)
+    sorted_ids, expert_ids, num_post = fused_moe_module.moe_align_block_size(
+        topk_ids, block_m, num_experts
+    )
+
+    real_kernel = fused_moe_module.fused_moe_kernel
+    seen_flags: list[tuple[bool, bool]] = []
+    ref_out = torch.empty(
+        (num_tokens, top_k, n_dim), device="cuda", dtype=torch.bfloat16
+    )
+
+    class SpyKernel:
+        def __getitem__(self, grid):
+            def launch(*args, **kwargs):
+                seen_flags.append((bool(kwargs["CONTIG_B"]), bool(kwargs["EVEN_K"])))
+                ref_args = list(args)
+                ref_args[3] = ref_out
+                real_kernel[grid](*ref_args, **dict(kwargs, EVEN_K=False))
+                return real_kernel[grid](*args, **kwargs)
+
+            return launch
+
+    monkeypatch.setattr(fused_moe_module, "fused_moe_kernel", SpyKernel())
+
+    out = torch.empty_like(ref_out)
+    fused_moe_module.invoke_fused_moe_triton_kernel(
+        A=a,
+        B=b,
+        C=out,
+        A_scale=None,
+        B_scale=None,
+        topk_weights=topk_weights,
+        sorted_token_ids=sorted_ids,
+        expert_ids=expert_ids,
+        num_tokens_post_padded=num_post,
+        mul_routed_weight=False,
+        top_k=top_k,
+        config={
+            "BLOCK_SIZE_M": block_m,
+            "BLOCK_SIZE_N": block_n,
+            "BLOCK_SIZE_K": block_k,
+            "GROUP_SIZE_M": 1,
+            "num_warps": 4,
+            "num_stages": 3,
+        },
+        compute_type=tl.bfloat16,
+        use_fp8_w8a8=False,
+        use_int8_w8a8=False,
+        use_int8_w8a16=False,
+        use_int4_w4a16=False,
+        per_channel_quant=False,
+    )
+    assert seen_flags == [(False, True)]
+    torch.testing.assert_close(out, ref_out, rtol=1e-3, atol=1e-3)
