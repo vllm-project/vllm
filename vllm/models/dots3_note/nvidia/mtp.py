@@ -19,7 +19,7 @@ from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from vllm.model_executor.models.deepseek_mtp import SharedHead
 from vllm.model_executor.models.utils import maybe_prefix
-from vllm.models.deepseek_v32.common.kernels import fused_eh_norm
+from vllm.models.common.ops.fused_eh_norm import fused_eh_norm
 from vllm.models.deepseek_v32.nvidia.mtp import (
     DeepseekV32MTP,
     DeepseekV32MultiTokenPredictor,

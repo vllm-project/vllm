@@ -653,6 +653,8 @@ void cpu_fused_moe_int8(torch::Tensor& output, const torch::Tensor& input,
   const int32_t output_size_2 = w2.size(1);
   const int32_t topk_num = topk_id.size(1);
   const FusedMOEAct act_type = cpu_fused_moe_utils::get_act_type(act);
+  TORCH_CHECK(cpu_fused_moe_utils::is_gated_act(act_type),
+              "cpu_fused_moe_int8 only supports gated activations");
   const cpu_utils::ISA isa_type = cpu_utils::get_isa(isa);
   TORCH_CHECK(!skip_weighted || topk_num == 1,
               "skip_weighted is only supported for topk=1 on CPU");
