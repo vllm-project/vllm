@@ -842,7 +842,7 @@ def _make_nvfp4_mtp(tmp_path, share_topk):
     from vllm.models.qwen4_exp.nvidia.mtp import Qwen4ExpMultiTokenPredictor
 
     Qwen4ExpConfig(
-        architectures=["Qwen4ExpForConditionalGeneration"],
+        architectures=["Qwen4MoeForConditionalGeneration"],
         text_config={
             **_TINY_QSA_TEXT_CONFIG,
             "vocab_size": 128,
