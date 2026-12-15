@@ -13,6 +13,7 @@ steps:
   - tests/distributed/test_eplb_algo.py
   - tests/distributed/test_eplb_migration_scheduler.py
   - tests/distributed/test_eplb_utils.py
+  - tests/distributed/eplb_utils.py
   - vllm/v1/worker/sentinel/eplb_redistribute.py
   - tests/distributed/test_eplb_extension_hooks.py
   - vllm/config/parallel.py
@@ -35,6 +36,7 @@ steps:
       - vllm/distributed/eplb
       - tests/distributed/test_eplb_algo.py
       - tests/distributed/test_eplb_utils.py
+      - tests/distributed/eplb_utils.py
       - vllm/v1/worker/sentinel/eplb_redistribute.py
       - tests/distributed/test_eplb_extension_hooks.py
       - vllm/config/parallel.py
@@ -54,6 +56,7 @@ steps:
   - vllm/distributed/eplb
   - vllm/v1/worker/gpu_worker.py
   - tests/distributed/test_eplb_execute.py
+  - tests/distributed/eplb_utils.py
   commands:
   - pytest -v -s tests/distributed/test_eplb_execute.py
   - pytest -v -s tests/distributed/test_eplb_spec_decode.py
@@ -72,6 +75,7 @@ steps:
       - vllm/distributed/eplb
       - vllm/v1/worker/gpu_worker.py
       - tests/distributed/test_eplb_execute.py
+      - tests/distributed/eplb_utils.py
       - tests/distributed/test_eplb_spec_decode.py
       - vllm/platforms/rocm.py
 

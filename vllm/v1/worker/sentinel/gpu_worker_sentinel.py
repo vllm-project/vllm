@@ -38,6 +38,7 @@ from vllm.v1.serial_utils import run_method
 from vllm.v1.worker.sentinel.eplb_redistribute import (
     compute_dead_ep_ranks,
     mark_dead_expert_slots_inplace,
+    raise_if_eplb_apply_failed,
     redistribute_expert_placement,
     reload_experts_from_disk,
     reset_eplb_async_state,
@@ -202,6 +203,8 @@ class WorkerSentinel:
                 tp_group.world_size,
                 timeout=self.worker.parallel_config.cpu_distributed_timeout,
             )
+        # Last, so that no rank waits for this one to rebuild a group.
+        raise_if_eplb_apply_failed(self.worker.model_runner.eplb_state)
 
     def scale_down(self, ft_request: FaultToleranceRequest):
         model_runner = self.worker.model_runner
@@ -220,9 +223,8 @@ class WorkerSentinel:
         model_runner.eep_eplb_suppressed = True
         self.retry(ft_request)
         eplb_state = model_runner.eplb_state
-        async_worker = eplb_state.async_worker
+        async_runner = eplb_state.async_runner
         policy_process = eplb_state.policy_process
-        eplb_state.async_worker_stop.set()
 
         def disconnect_eplb_peers() -> None:
             eplb_state.stop_async_loop()
@@ -233,8 +235,8 @@ class WorkerSentinel:
         def wait_for_eplb() -> None:
             if policy_process is not None:
                 policy_process.close()
-            if async_worker is not None:
-                async_worker.join()
+            if async_runner is not None:
+                async_runner.shutdown(timeout=None)
             # Shutdown may have already closed the cleanup executor.
             with suppress(RuntimeError):
                 self._device_cleanup_executor.submit(

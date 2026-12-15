@@ -86,24 +86,19 @@ if _SPEC:
         setattr(m, _ATTR, _wrapped)
 
     def _patch_eplb(m):
-        # The worker waits on this event until the main thread has applied a
-        # layer. Raising here fails the worker within one layer of arming; a
-        # cycle start can be a whole rebalance away.
-        class _FaultingEvent(m.CpuGpuEvent):
-            def wait(self, *args, **kwargs):
-                applied = super().wait(*args, **kwargs)
-                rank = m.get_eplb_group().device_group.rank()
-                if (
-                    applied
-                    and _TARGET == "async_eplb"
-                    and rank == _RANK
-                    and _ARMED[0]
-                ):
-                    _ARMED[0] = False
-                    raise RuntimeError("FT test fault injection (rank=%d)" % _RANK)
-                return applied
+        # The runner submits one job per layer. Failing the next job leaves the
+        # other rank's job waiting in its all-reduce, within one layer of
+        # arming; a cycle start can be a whole rebalance away.
+        _orig_job = m.transfer_layer_to_buffer
 
-        m.CpuGpuEvent = _FaultingEvent
+        def _faulting_job(*args, **kwargs):
+            rank = m.get_eplb_group().device_group.rank()
+            if _TARGET == "async_eplb" and rank == _RANK and _ARMED[0]:
+                _ARMED[0] = False
+                raise RuntimeError("FT test fault injection (rank=%d)" % _RANK)
+            return _orig_job(*args, **kwargs)
+
+        m.transfer_layer_to_buffer = _faulting_job
 
     _real_import = builtins.__import__
 
@@ -122,7 +117,7 @@ if _SPEC:
         e = sys.modules.get(_EPLB_MODULE)
         if (
             e is not None
-            and hasattr(e, "CpuGpuEvent")
+            and hasattr(e, "transfer_layer_to_buffer")
             and not getattr(e, "_ft_patched", False)
         ):
             e._ft_patched = True
