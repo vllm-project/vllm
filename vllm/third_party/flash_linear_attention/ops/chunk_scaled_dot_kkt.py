@@ -14,7 +14,25 @@ from vllm.triton_utils import tl, triton
 
 from .index import prepare_chunk_indices
 from .op import exp
-from .utils import FLA_CHUNK_SIZE, use_cdna3_launchers
+from .utils import FLA_CHUNK_SIZE, is_cdna3
+
+_KKT_STOCK = [
+    triton.Config({"BK": BK}, num_warps=num_warps, num_stages=num_stages)
+    for BK in [32, 64, 128]
+    for num_warps in [2, 4, 8]
+    for num_stages in [2, 3, 4]
+]
+_KKT_CONFIGS = (
+    [
+        triton.Config(
+            {"BK": 128, "matrix_instr_nonkdim": 16, "waves_per_eu": 0},
+            num_warps=4,
+            num_stages=1,
+        )
+    ]
+    if is_cdna3
+    else _KKT_STOCK
+)
 
 
 @triton.heuristics(
@@ -24,12 +42,7 @@ from .utils import FLA_CHUNK_SIZE, use_cdna3_launchers
     }
 )
 @triton.autotune(
-    configs=[
-        triton.Config({"BK": BK}, num_warps=num_warps, num_stages=num_stages)
-        for BK in [32, 64, 128]
-        for num_warps in [2, 4, 8]
-        for num_stages in [2, 3, 4]
-    ],
+    configs=_KKT_CONFIGS,
     key=["H", "K", "BT", "IS_VARLEN"],
 )
 @triton.jit(do_not_specialize=["T"])
@@ -138,7 +151,7 @@ def chunk_scaled_dot_kkt_fwd(
     NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
 
     A = torch.empty(B, T, H, BT, device=k.device, dtype=output_dtype)
-    args = dict(
+    chunk_scaled_dot_kkt_fwd_kernel[(NT, B * H)](
         k=k,
         g=g,
         beta=beta,
@@ -151,11 +164,4 @@ def chunk_scaled_dot_kkt_fwd(
         K=K,
         BT=BT,
     )
-    if use_cdna3_launchers:
-        from .cdna3 import chunk_scaled_dot_kkt_fwd_cdna3
-
-        return chunk_scaled_dot_kkt_fwd_cdna3(
-            **args, num_chunks=NT, num_batch_heads=B * H, tokens_heads=B * T * H
-        )
-    chunk_scaled_dot_kkt_fwd_kernel[(NT, B * H)](**args)
     return A

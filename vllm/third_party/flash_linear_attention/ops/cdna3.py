@@ -17,7 +17,6 @@ from vllm.utils.platform_utils import num_compute_units
 
 from .chunk_delta_h import chunk_gated_delta_rule_fwd_kernel_h_blockdim64
 from .chunk_o import chunk_fwd_kernel_o
-from .chunk_scaled_dot_kkt import chunk_scaled_dot_kkt_fwd_kernel
 from .utils import FLA_CHUNK_SIZE
 from .wy_fast import recompute_w_u_fwd_kernel
 
@@ -104,82 +103,6 @@ def chunk_fwd_o_cdna3(
         return (triton.cdiv(V, meta["BV"]), num_chunks, num_batch_heads)
 
     return grid, dict(T=T, H=H, Hg=Hg, K=K, V=V, BT=BT, **launch), o
-
-
-_KKT_CDNA3 = (
-    triton.Config(
-        {"BK": 32, "matrix_instr_nonkdim": 16, "waves_per_eu": 0},
-        num_warps=4,
-        num_stages=2,
-    ),
-    triton.Config(
-        {"BK": 128, "matrix_instr_nonkdim": 16, "waves_per_eu": 0},
-        num_warps=4,
-        num_stages=1,
-    ),
-)
-
-
-def _kkt_cdna3_config(tokens_heads: int) -> triton.Config:
-    small, large = _KKT_CDNA3
-    return small if tokens_heads <= 65536 else large
-
-
-def _chunk_kkt_warmup_inputs(
-    *,
-    dtype: torch.dtype,
-    H: int,
-    Hg: int,
-    K: int,
-    BT: int = FLA_CHUNK_SIZE,
-    output_dtype: torch.dtype = torch.float32,
-) -> dict[str, Any]:
-    # Straddles the threshold in _kkt_cdna3_config so both configs are compiled.
-    tokens_heads: Any = WarmupChoices(1, 65537)
-    return dict(
-        k=TritonWarmupTensor(dtype, shape=(1, BT, Hg, K)),
-        g=TritonWarmupTensor(torch.float32, shape=(1, BT, H)),
-        beta=TritonWarmupTensor(dtype, shape=(1, BT, H)),
-        A=TritonWarmupTensor(output_dtype, shape=(1, BT, H, BT)),
-        cu_seqlens=TritonWarmupTensor(torch.int32, shape=(2,)),
-        chunk_indices=TritonWarmupTensor(torch.int32, shape=(1, 2)),
-        T=BT,
-        H=H,
-        Hg=Hg,
-        K=K,
-        BT=BT,
-        num_chunks=1,
-        num_batch_heads=H,
-        tokens_heads=tokens_heads,
-    )
-
-
-@triton_kernel_dispatcher_with_warmup(
-    kernel=_untuned(chunk_scaled_dot_kkt_fwd_kernel),
-    warmup_inputs=_chunk_kkt_warmup_inputs,
-)
-def chunk_scaled_dot_kkt_fwd_cdna3(
-    k: Any,
-    g: Any,
-    beta: Any,
-    A: Any,
-    cu_seqlens: Any,
-    chunk_indices: Any,
-    T: int,
-    H: int,
-    Hg: int,
-    K: int,
-    BT: int,
-    num_chunks: int,
-    num_batch_heads: int,
-    tokens_heads: int,
-) -> DispatchSpec:
-    launch = _kkt_cdna3_config(tokens_heads).all_kwargs()
-    return (
-        (num_chunks, num_batch_heads),
-        dict(T=T, H=H, Hg=Hg, K=K, BT=BT, **launch),
-        A,
-    )
 
 
 _WU_CDNA3 = (
@@ -311,5 +234,4 @@ def register_gdn_prefill_warmup(
 ) -> None:
     """Compile the per-launch prefill configs in vLLM's JIT warmup."""
     chunk_fwd_o_cdna3.register_warmup(dtype=dtype, H=H, Hg=Hg, K=K, V=V, BT=BT)
-    chunk_scaled_dot_kkt_fwd_cdna3.register_warmup(dtype=dtype, H=H, Hg=Hg, K=K, BT=BT)
     recompute_w_u_fwd_cdna3.register_warmup(dtype=dtype, H=H, Hg=Hg, K=K, V=V, BT=BT)

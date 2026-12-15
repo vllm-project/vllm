@@ -72,11 +72,8 @@ FWD_H = TunedKernel(
 KKT = TunedKernel(
     name="chunk_scaled_dot_kkt",
     jit_fn=chunk_scaled_dot_kkt.chunk_scaled_dot_kkt_fwd_kernel,
-    cdna3_configs=tuple(cdna3._KKT_CDNA3),
-    stock_configs=tuple(
-        autotuner_of(chunk_scaled_dot_kkt.chunk_scaled_dot_kkt_fwd_kernel).configs
-    ),
-    picker="_kkt_cdna3_config",
+    cdna3_configs=tuple(chunk_scaled_dot_kkt._KKT_CONFIGS),
+    stock_configs=tuple(chunk_scaled_dot_kkt._KKT_STOCK),
 )
 WU = TunedKernel(
     name="wy_fast",
