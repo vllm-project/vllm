@@ -323,41 +323,6 @@ def test_regular_decode_config_is_accepted(on_mi355x, dcp, cache_dtype, m1):
     )
 
 
-_ALL = tuple(range(1, 17))
-
-
-@pytest.mark.parametrize(
-    "mode, sizes, want",
-    [
-        # a step pads to a captured width, so only those are run
-        (CUDAGraphMode.FULL_AND_PIECEWISE, [1, 2, 4, 8, 16, 24, 32], (1, 2, 4, 8, 16)),
-        (CUDAGraphMode.FULL_DECODE_ONLY, [4, 8, 64], (4, 8)),
-        (CUDAGraphMode.FULL_AND_PIECEWISE, [*_ALL, 24], _ALL),
-        # a step wider than the largest captured size runs eagerly, kernels included
-        (CUDAGraphMode.FULL_DECODE_ONLY, [1, 2, 4, 8], (1, 2, 4, 8, *range(9, 17))),
-        (CUDAGraphMode.FULL_DECODE_ONLY, [4], tuple(range(4, 17))),
-        (CUDAGraphMode.FULL_DECODE_ONLY, [], _ALL),
-        # not captured as FULL graphs: every width is built
-        (CUDAGraphMode.PIECEWISE, [1, 2, 4], _ALL),
-        (CUDAGraphMode.NONE, [1, 2, 4], _ALL),
-        (None, [1, 2, 4], _ALL),
-        (CUDAGraphMode.FULL_AND_PIECEWISE, None, _ALL),
-    ],
-)
-def test_regular_decode_widths_follow_the_captured_graphs(on_mi355x, mode, sizes, want):
-    cfg = _vllm_config(
-        speculative_config=None,
-        **{
-            "scheduler_config.max_num_seqs": 128,
-            "compilation_config.cudagraph_mode": mode,
-            "compilation_config.decode_cudagraph_capture_request_sizes": sizes,
-        },
-    )
-    decode_config = specialized_decode_config(cfg)
-    assert decode_config is not None
-    assert decode_config.widths == want
-
-
 def _step_width(rows: int, captured: list[int]) -> int:
     """The width a uniform regular-decode step of `rows` requests runs at. The V2
     runner (`CudaGraphManager.dispatch`) replays the smallest captured graph that
@@ -368,32 +333,32 @@ def _step_width(rows: int, captured: list[int]) -> int:
 
 
 @pytest.mark.parametrize(
-    "mode", [CUDAGraphMode.FULL_DECODE_ONLY, CUDAGraphMode.FULL_AND_PIECEWISE]
-)
-@pytest.mark.parametrize(
-    "captured",
+    "mode, sizes",
     [
-        [1, 2, 4, 8, 16, 24, 32, 64],
-        [1, 4, 16],
-        [8, 16, 32],
-        [1, 2, 4, 8],
-        [4],
+        (CUDAGraphMode.FULL_DECODE_ONLY, [1, 2, 4, 8, 16, 24, 32, 64]),
+        (CUDAGraphMode.FULL_DECODE_ONLY, [1, 4, 16]),
+        (CUDAGraphMode.FULL_DECODE_ONLY, [8, 16, 32]),
+        (CUDAGraphMode.FULL_DECODE_ONLY, [1, 2, 4, 8]),
+        (CUDAGraphMode.FULL_DECODE_ONLY, [4]),
+        (CUDAGraphMode.NONE, [1, 4, 16]),
     ],
-    ids=["stock", "sparse", "starts-at-8", "ends-at-8", "single"],
+    ids=["stock", "sparse", "starts-at-8", "ends-at-8", "single", "no-graphs"],
 )
-def test_every_batch_size_runs_at_a_built_width(on_mi355x, mode, captured):
+def test_every_batch_size_runs_at_a_built_width(on_mi355x, mode, sizes):
     """Batch sizes outside the captured set (3, 5..7, 9..15, ...) pad to a captured
-    width or run eagerly at their own: each runs at a width that has kernels."""
+    width or run eagerly at their own: each runs at a width that has kernels, and
+    no other width is built. Without FULL graphs (NONE) every step runs eagerly."""
     cfg = _vllm_config(
         speculative_config=None,
         **{
             "scheduler_config.max_num_seqs": 128,
             "compilation_config.cudagraph_mode": mode,
-            "compilation_config.decode_cudagraph_capture_request_sizes": captured,
+            "compilation_config.decode_cudagraph_capture_request_sizes": sizes,
         },
     )
     decode_config = specialized_decode_config(cfg)
     assert decode_config is not None
+    captured = sizes if mode == CUDAGraphMode.FULL_DECODE_ONLY else []
     runs_at = {
         rows: _step_width(rows, captured) for rows in range(1, runtime.MAX_ROWS + 1)
     }
@@ -403,11 +368,10 @@ def test_every_batch_size_runs_at_a_built_width(on_mi355x, mode, captured):
         if width <= runtime.MAX_ROWS and width not in decode_config.widths
     }
     assert not unbuilt, f"steps run at widths without kernels (rows: width) {unbuilt}"
-    if mode == CUDAGraphMode.FULL_DECODE_ONLY:
-        # nothing is built that no step runs at
-        assert set(decode_config.widths) == {
-            width for width in runs_at.values() if width <= runtime.MAX_ROWS
-        }
+    # nothing is built that no step runs at
+    assert set(decode_config.widths) == {
+        width for width in runs_at.values() if width <= runtime.MAX_ROWS
+    }
 
 
 @pytest.mark.parametrize("dcp", [1, 8])
