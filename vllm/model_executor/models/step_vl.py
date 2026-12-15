@@ -71,8 +71,6 @@ class PerceptionEncoderRope2D(nn.Module):
         max_grid_width: int,
         use_cls_token: bool = False,
         theta=10000,
-        max_freq=10,
-        num_freqs=1,
         theta_rescale_factor=1.0,
     ):
         super().__init__()
@@ -81,8 +79,6 @@ class PerceptionEncoderRope2D(nn.Module):
         self.max_grid_width = max_grid_width
         self.use_cls_token = use_cls_token
         self.theta = theta * theta_rescale_factor ** (dim / (dim - 2))
-        self.max_freq = max_freq
-        self.num_freqs = num_freqs
         cache = self._compute_2d_freqs()
         self.register_buffer("freqs_cache", cache, persistent=False)
 

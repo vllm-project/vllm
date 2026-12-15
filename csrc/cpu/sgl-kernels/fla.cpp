@@ -1311,7 +1311,9 @@ void chunk_gated_delta_rule_fwd_inter_kernel_impl(
     int64_t q_strideH,
     int64_t k_strideT,
     int64_t k_strideH,
-    int64_t state_strideS) {
+    int64_t state_strideS,
+    const int32_t* checkpoint_offsets,
+    const int32_t* checkpoint_slots) {
   // head group, expect to be 1，2，4 for qwen3.5
   const int64_t HG = Hv / H;
 
@@ -1619,6 +1621,10 @@ void chunk_gated_delta_rule_fwd_inter_kernel_impl(
           for (; d0 < D * D; ++d0) {
             state_slot[d0] = static_cast<state_t>(s_ptr[d0]);
           }
+        }
+        if (checkpoint_offsets && checkpoint_offsets[bs] == mb_start + mb_size) {
+          auto* checkpoint = state + checkpoint_slots[bs] * state_strideS + hv * (D * D);
+          std::copy_n(state_slot, D * D, checkpoint);
         }
       }
 
@@ -2240,7 +2246,9 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> chunk_gated_delta_rule_fwd_intra(
       q.stride(2),                                                        \
       k.stride(1),                                                        \
       k.stride(2),                                                        \
-      initial_state.stride(0));
+      initial_state.stride(0),                                            \
+      checkpoint_offsets,                                                 \
+      checkpoint_slots);
 
 template <typename state_t, int CHUNK_SIZE>
 std::tuple<at::Tensor, at::Tensor> chunk_gated_delta_rule_fwd_inter(
@@ -2254,7 +2262,9 @@ std::tuple<at::Tensor, at::Tensor> chunk_gated_delta_rule_fwd_inter(
     bool output_final_state,
     const at::Tensor& cu_seqlens,
     const at::Tensor& chunk_offsets,
-    const at::Tensor& initial_state_indices) {
+    const at::Tensor& initial_state_indices,
+    const int32_t* checkpoint_offsets,
+    const int32_t* checkpoint_slots) {
   const int64_t B = q.size(0);
   const int64_t T = q.size(1);
   const int64_t H = q.size(2);
@@ -2295,7 +2305,9 @@ std::tuple<at::Tensor, at::Tensor> chunk_gated_delta_rule_cpu(
     bool head_first,
     bool use_qk_l2norm_in_kernel,
     const at::Tensor& initial_state_indices,
-    double eps = 1e-6) {
+    double eps,
+    const std::optional<at::Tensor>& checkpoint_offsets,
+    const std::optional<at::Tensor>& checkpoint_slots) {
   TORCH_CHECK(!head_first, "chunk_gated_delta_rule_cpu: does not support head first");
 
   int64_t B = query.size(0);
@@ -2337,6 +2349,24 @@ std::tuple<at::Tensor, at::Tensor> chunk_gated_delta_rule_cpu(
 
   constexpr int CHUNK_SIZE = 64;
 
+  TORCH_CHECK(checkpoint_offsets.has_value() == checkpoint_slots.has_value(),
+              "checkpoint offsets and slots must be supplied together");
+  if (checkpoint_offsets) {
+    CHECK_INPUT_SHAPE_DTYPE<false>(*checkpoint_offsets, {num_seqs}, at::kInt);
+    CHECK_INPUT_SHAPE_DTYPE<false>(*checkpoint_slots, {num_seqs}, at::kInt);
+    const auto* offsets = checkpoint_offsets->data_ptr<int32_t>();
+    const auto* slots = checkpoint_slots->data_ptr<int32_t>();
+    const auto* starts = cu_seqlens.data_ptr<int32_t>();
+    for (int64_t row = 0; row < num_seqs; ++row) {
+      if (offsets[row] == 0) continue;
+      TORCH_CHECK(offsets[row] > 0 && offsets[row] % CHUNK_SIZE == 0 &&
+                      offsets[row] < starts[row + 1] - starts[row],
+                  "checkpoint must end at a chunk boundary inside the query");
+      TORCH_CHECK(slots[row] > 0 && slots[row] < initial_state.size(0),
+                  "invalid checkpoint state slot");
+    }
+  }
+
   // prepare chunk indices
   auto [chunk_indices, chunk_offsets] = prepare_chunk_indices<CHUNK_SIZE>(cu_seqlens);
 
@@ -2360,7 +2390,9 @@ std::tuple<at::Tensor, at::Tensor> chunk_gated_delta_rule_cpu(
                        initial_state,
                        output_final_state,
                        cu_seqlens,
-                       initial_state_indices](auto state_tag) {
+                       initial_state_indices,
+                       &checkpoint_offsets,
+                       &checkpoint_slots](auto state_tag) {
     using state_t = decltype(state_tag);
     return chunk_gated_delta_rule_fwd_inter<state_t, CHUNK_SIZE>(
         local_query,
@@ -2373,7 +2405,9 @@ std::tuple<at::Tensor, at::Tensor> chunk_gated_delta_rule_cpu(
         output_final_state,
         cu_seqlens,
         local_chunk_offsets,
-        initial_state_indices);
+        initial_state_indices,
+        checkpoint_offsets ? checkpoint_offsets->data_ptr<int32_t>() : nullptr,
+        checkpoint_slots ? checkpoint_slots->data_ptr<int32_t>() : nullptr);
   };
 
 
