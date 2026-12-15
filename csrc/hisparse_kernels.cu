@@ -349,7 +349,7 @@ __device__ __forceinline__ void write_entry_index(
 //   s_lru_out[hot_size]      int16, compacted slots: [hits fwd | evict bwd]
 // Valid global ids must be unique within each row. A nonzero kBlockSize fixes
 // every block size at compile time.
-template <int kBlockSize>
+template <int kBlockSize, bool kUseRplru>
 __global__ __launch_bounds__(1024) void hisparse_resolve_residency_kernel(
     const int32_t* __restrict__ hot_block_table,   // [max_rows, hot_blocks]
     const int32_t* __restrict__ global_indices,    // global or request-relative
@@ -463,7 +463,7 @@ __global__ __launch_bounds__(1024) void hisparse_resolve_residency_kernel(
   // recency: a hit sets priority to the current step (age 0), a load sets
   // it to step - rplru_initial_age, and untouched slots keep theirs, so
   // the phase-2 walk still visits eviction victims oldest first.
-  const bool use_rplru = slot_priorities != nullptr;
+  constexpr bool use_rplru = kUseRplru;
   int32_t* row_priorities =
       use_rplru ? slot_priorities + static_cast<int64_t>(state_row) * hot_size
                 : nullptr;
@@ -1400,12 +1400,19 @@ void hisparse_resolve_residency(
       hot_block_size == kFixedBlockSize &&
       (!host_block_table.has_value() || host_block_size == kFixedBlockSize) &&
       (!device_block_table.has_value() || device_block_size == kFixedBlockSize);
-  auto kernel = fixed_block_size
-                    ? hisparse_resolve_residency_kernel<kFixedBlockSize>
-                    : hisparse_resolve_residency_kernel<0>;
+  const bool use_rplru = slot_priorities_ptr != nullptr;
+  auto kernel =
+      use_rplru
+          ? (fixed_block_size
+                 ? hisparse_resolve_residency_kernel<kFixedBlockSize, true>
+                 : hisparse_resolve_residency_kernel<0, true>)
+          : (fixed_block_size
+                 ? hisparse_resolve_residency_kernel<kFixedBlockSize, false>
+                 : hisparse_resolve_residency_kernel<0, false>);
   if (smem_bytes > 48 * 1024) {
-    static std::vector<size_t> configured_smem_bytes[2];
-    std::vector<size_t>& configured = configured_smem_bytes[fixed_block_size];
+    static std::vector<size_t> configured_smem_bytes[4];
+    std::vector<size_t>& configured =
+        configured_smem_bytes[fixed_block_size + 2 * use_rplru];
     const size_t device_index = hot_cache.get_device_index();
     if (configured.size() <= device_index) {
       configured.resize(device_index + 1, 0);
