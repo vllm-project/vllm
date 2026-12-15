@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """NVFP4 MoE weights with bf16/fp16 activations on AITER `moe_nvfp4` (gfx950)."""
 
-from functools import cache
 from typing import TYPE_CHECKING
 
 import torch
@@ -33,15 +32,6 @@ _SWIGLU_LIMIT = 7.0
 _MAX_TOPK = 127
 
 
-@cache
-def _has_moe_nvfp4() -> bool:
-    try:
-        import aiter.ops.moe_nvfp4  # noqa: F401
-    except ImportError:
-        return False
-    return True
-
-
 def aiter_nvfp4_convert(
     w13: torch.Tensor,
     w13_scale: torch.Tensor,
@@ -61,8 +51,9 @@ def aiter_nvfp4_convert(
         w2_scale_2: Per-expert dequant multipliers [E].
 
     Returns:
-        (w13, w13_scale, g13, w2, w2_scale, g2): weights and scales shuffled, g13
-        [E, 2] and g2 [E] fp32 multipliers. The kernels read these tensors as is.
+        (w13, w13_scale, g13, w2, w2_scale, g2): weights and scales in AITER's
+        NVFP4 MoE layout (`NvFp4MoeWeights` owns it), g13 [E, 2] and g2 [E] fp32
+        multipliers.
 
     """
     from aiter.ops.moe_nvfp4 import NvFp4MoeWeights
@@ -73,16 +64,23 @@ def aiter_nvfp4_convert(
     return w.w13, w.s13, g13, w.w2, w.s2, g2
 
 
-class AiterNvFp4Experts(mk.FusedMoEExpertsModular):
-    """NVFP4 weights, unquantized activations (W4A16), SwiGLU-OAI; the kernels
-    sort, apply the top-k weights and reduce. AITER rejects batches past its 32-bit
-    offsets at run time (about 87k fp16 / 174k bf16 tokens at hidden 6144)."""
+def nvfp4_moe_weights(
+    quant_config: FusedMoEQuantConfig, w1: torch.Tensor, w2: torch.Tensor
+) -> "NvFp4MoeWeights":
+    """AITER's view of one layer, no copies: `w1` / `w2` and the quant config's
+    block scales and multipliers, in the layouts of `aiter_nvfp4_convert`."""
+    from aiter.ops.moe_nvfp4 import NvFp4MoeWeights
 
-    def __init__(
-        self, moe_config: FusedMoEConfig, quant_config: FusedMoEQuantConfig, **kwargs
-    ) -> None:
-        super().__init__(moe_config, quant_config, **kwargs)
-        self._weights: NvFp4MoeWeights | None = None
+    q = quant_config
+    assert q.g1_alphas is not None and q.g2_alphas is not None
+    return NvFp4MoeWeights(
+        w1, q.w1_scale, w2, q.w2_scale, q.g1_alphas, q.g2_alphas, shuffled=True
+    )
+
+
+class AiterNvFp4Experts(mk.FusedMoEExpertsModular):
+    """NVFP4 weights with unquantized activations (W4A16), SwiGLU-OAI. The kernels
+    sort, apply the top-k weights and reduce into the output."""
 
     @property
     def expects_unquantized_inputs(self) -> bool:
@@ -136,7 +134,7 @@ class AiterNvFp4Experts(mk.FusedMoEExpertsModular):
             return False
         from vllm.platforms.rocm import on_gfx950
 
-        return on_gfx950() and _has_moe_nvfp4()
+        return on_gfx950()
 
     @staticmethod
     def _supports_no_act_and_mul() -> bool:
@@ -173,26 +171,10 @@ class AiterNvFp4Experts(mk.FusedMoEExpertsModular):
         return (0,), (0,), (M, K)
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
-        # Load AITER's module outside graph capture; the kernel view is built on use.
+        # Build / load AITER's module and read its tuned table outside graph capture.
         from aiter.ops.moe_nvfp4 import prepare
 
         prepare(layer.w13_weight.device)
-
-    def kernel_weights(self, w1: torch.Tensor, w2: torch.Tensor) -> "NvFp4MoeWeights":
-        """The kernel view of the layer: `w1` / `w2` and the quant config's scales
-        and multipliers, no copies. Rebuilt when other weight tensors are passed
-        (a layerwise reload installs the refilled originals)."""
-        from aiter.ops.moe_nvfp4 import NvFp4MoeWeights
-
-        w = self._weights
-        if w is None or w.w13 is not w1 or w.w2 is not w2:
-            q = self.quant_config
-            assert q.g1_alphas is not None and q.g2_alphas is not None
-            w = NvFp4MoeWeights(
-                w1, q.w1_scale, w2, q.w2_scale, q.g1_alphas, q.g2_alphas, shuffled=True
-            )
-            self._weights = w
-        return w
 
     def apply(
         self,
@@ -216,5 +198,5 @@ class AiterNvFp4Experts(mk.FusedMoEExpertsModular):
 
         if apply_router_weight_on_input:
             raise NotImplementedError("router weights on the input are unsupported")
-        weights = self.kernel_weights(w1, w2)
+        weights = nvfp4_moe_weights(self.quant_config, w1, w2)
         moe_nvfp4(weights, hidden_states, topk_ids, topk_weights, out=output)

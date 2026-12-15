@@ -7,7 +7,6 @@ Run `pytest tests/quantization/test_modelopt.py`.
 
 import json
 import os
-from contextlib import ExitStack
 from copy import deepcopy
 from types import SimpleNamespace
 from typing import Any, NoReturn
@@ -233,29 +232,24 @@ _UNSET_ACT = object()
 
 
 @pytest.mark.parametrize(
-    "activation, requant, ct_error, expected",
+    "activation, expected",
     [
-        (_UNSET_ACT, False, None, {"activation_key": kNvfp4DynamicToken}),
-        (None, False, None, {"use_a16": True}),
-        (kNvfp4DynamicToken, False, None, {"activation_key": kNvfp4DynamicToken}),
-        # an online target's spec: the requantization source keeps the default
-        (None, True, None, {"activation_key": kNvfp4DynamicToken}),
-        (kNvfp4Dynamic, False, None, ValueError),  # not a CLI choice
-        # null with no backend for unquantized activations
-        (None, False, NotImplementedError, ValueError),
+        (_UNSET_ACT, {"activation_key": kNvfp4DynamicToken}),
+        (None, {"use_a16": True}),
+        (kNvfp4DynamicToken, {"activation_key": kNvfp4DynamicToken}),
+        # any dynamic key goes to the NVFP4 oracle, which picks or rejects it
+        (kNvfp4Dynamic, {"activation_key": kNvfp4Dynamic}),
+        (kNvfp4Static, NotImplementedError),  # static scales: checkpoint only
     ],
 )
 def test_modelopt_mxfp8_nvfp4_experts_activation_override(
-    monkeypatch, activation, requant, ct_error, expected
+    monkeypatch, activation, expected
 ):
     """`--quantization-config.moe.activation` selects the NVFP4 experts'
     activation scheme (`null`: unquantized activations)."""
     from vllm.config.quantization import QuantSpec, layer_target_spec_scope
-    from vllm.model_executor.layers.quantization.online.requantization import (
-        skip_checkpoint_backend_selection,
-    )
 
-    ct_method = Mock(side_effect=ct_error)
+    ct_method = Mock()
     monkeypatch.setattr(
         "vllm.model_executor.layers.quantization.compressed_tensors."
         "compressed_tensors_moe.compressed_tensors_moe_w4a4_nvfp4."
@@ -268,12 +262,9 @@ def test_modelopt_mxfp8_nvfp4_experts_activation_override(
     layer.moe_config.qat_activation_key = kNvfp4DynamicToken
     prefix = "model.layers.3.block_sparse_moe.experts"
     spec = QuantSpec() if activation is _UNSET_ACT else QuantSpec(activation=activation)
-    with ExitStack() as scopes:
-        scopes.enter_context(layer_target_spec_scope(spec))
-        if requant:
-            scopes.enter_context(skip_checkpoint_backend_selection())
-        if expected is ValueError:
-            with pytest.raises(ValueError):
+    with layer_target_spec_scope(spec):
+        if expected is NotImplementedError:
+            with pytest.raises(NotImplementedError):
                 config.get_quant_method(layer, prefix)
             return
         config.get_quant_method(layer, prefix)

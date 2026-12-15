@@ -158,9 +158,9 @@ MoE checkpoints where you can opt into e.g. FP8 activations:
 vllm serve openai/gpt-oss-20b --quantization-config.moe.activation mxfp8
 ```
 
-ModelOpt MXFP8 checkpoints with NVFP4 routed experts (e.g. MiniMax-M3.1) accept
-`nvfp4_per_token` (MiniMax-M3's default) and `null` for the experts. `null`
-runs the NVFP4 weights with unquantized activations, e.g. on the AITER NVFP4 MoE
+ModelOpt checkpoints with NVFP4 routed experts (e.g. MiniMax-M3.1, whose
+default is `nvfp4_per_token`) take `moe.activation` for the experts. `null` runs
+the NVFP4 weights with unquantized activations, e.g. on the AITER NVFP4 MoE
 kernels (gfx950 with `VLLM_ROCM_USE_AITER=1` and `VLLM_ROCM_USE_AITER_MOE=1`):
 
 ```bash

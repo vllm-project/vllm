@@ -201,17 +201,7 @@ def test_w4a4_dispatches_to_emulation_with_moe_backend(default_vllm_config):
     assert experts_cls is not None
 
 
-def _has_moe_nvfp4() -> bool:
-    if not (ROCM_GFX950 and ROCM_AITER_SUPPORTED):
-        return False
-    from vllm.model_executor.layers.fused_moe.experts.aiter_nvfp4_moe import (
-        _has_moe_nvfp4,
-    )
-
-    return _has_moe_nvfp4()
-
-
-ROCM_MOE_NVFP4 = _has_moe_nvfp4()
+ROCM_MOE_NVFP4 = ROCM_GFX950 and ROCM_AITER_SUPPORTED
 # MiniMax-M3.1-Flash TP4 routed experts.
 NV_E, NV_K, NV_H, NV_I = 128, 4, 6144, 768
 
@@ -244,7 +234,7 @@ def _make_nvfp4_a16_moe_config(
     )
 
 
-@pytest.mark.skipif(not ROCM_MOE_NVFP4, reason="Requires GFX950 and AITER moe_nvfp4")
+@pytest.mark.skipif(not ROCM_MOE_NVFP4, reason="Requires GFX950 and AITER")
 @pytest.mark.parametrize(
     ("aiter", "ep", "alpha", "per_token", "supported"),
     [
@@ -280,7 +270,7 @@ def test_aiter_nvfp4_experts_supported(
     assert ok is supported
 
 
-@pytest.mark.skipif(not ROCM_MOE_NVFP4, reason="Requires GFX950 and AITER moe_nvfp4")
+@pytest.mark.skipif(not ROCM_MOE_NVFP4, reason="Requires GFX950 and AITER")
 @pytest.mark.parametrize("per_token", [False, True])
 def test_nvfp4_a16_dispatches_to_aiter(
     default_vllm_config, enable_rocm_aiter, per_token
@@ -310,13 +300,13 @@ def test_nvfp4_a16_dispatches_to_aiter(
         assert experts_cls is AiterNvFp4Experts
 
 
-@pytest.mark.skipif(not ROCM_MOE_NVFP4, reason="Requires GFX950 and AITER moe_nvfp4")
+@pytest.mark.skipif(not ROCM_MOE_NVFP4, reason="Requires GFX950 and AITER")
 @pytest.mark.parametrize("aiter", [True, False])
 def test_modelopt_nvfp4_experts_activation_null(
     default_vllm_config, monkeypatch, aiter
 ):
     """`moe.activation null` on ModelOpt MXFP8 checkpoints with NVFP4 experts
-    (MiniMax-M3.1) selects AITER, and fails with a clear error without it."""
+    (MiniMax-M3.1) selects AITER, and fails without it (no backend)."""
     from unittest.mock import Mock
 
     from vllm.config.quantization import QuantSpec, layer_target_spec_scope
@@ -341,7 +331,7 @@ def test_modelopt_nvfp4_experts_activation_null(
     prefix = "model.layers.3.block_sparse_moe.experts"
     with layer_target_spec_scope(QuantSpec(activation=None)):
         if not aiter:
-            with pytest.raises(ValueError, match="moe.activation null"):
+            with pytest.raises(NotImplementedError, match="No NvFp4 MoE backend"):
                 config.get_quant_method(layer, prefix)
             return
         method = config.get_quant_method(layer, prefix)
@@ -361,7 +351,7 @@ def _dequant_nvfp4(packed: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
     return (v.view(n, k // 16, 16) * s).view(n, k)
 
 
-@pytest.mark.skipif(not ROCM_MOE_NVFP4, reason="Requires GFX950 and AITER moe_nvfp4")
+@pytest.mark.skipif(not ROCM_MOE_NVFP4, reason="Requires GFX950 and AITER")
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 @pytest.mark.parametrize("tokens", [1, 64, 128, 2048])
 def test_aiter_nvfp4_a16_moe_accuracy(

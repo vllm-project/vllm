@@ -11,12 +11,7 @@ import torch
 
 import vllm.envs as envs
 from vllm.config import get_current_vllm_config_or_none
-from vllm.config.quantization import (
-    QuantizationConfigArgs,
-    QuantSpec,
-    quant_key_name,
-    user_activation_override,
-)
+from vllm.config.quantization import QuantizationConfigArgs, QuantSpec
 from vllm.logger import init_logger
 from vllm.model_executor.kernels.linear import (
     MPLinearLayerConfig,
@@ -1455,40 +1450,25 @@ class ModelOptMxFp8Config(ModelOptQuantConfigBase):
             and isinstance(layer, RoutedExperts)
             and not self.is_layer_excluded(prefix)
         ):
+            from vllm.model_executor.layers.fused_moe.oracle.base import (
+                resolve_moe_activation_key,
+            )
             from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w4a4_nvfp4 import (  # noqa: E501
                 CompressedTensorsW4A4Nvfp4MoEMethod,
-            )
-            from vllm.model_executor.layers.quantization.online.requantization import (
-                is_requantization_source,
             )
 
             # Nothing in the checkpoint says how its FC1 input was
             # quantized during QAT, so the model declares it;
-            # `--quantization-config.moe.activation` overrides it (`null`:
-            # unquantized activations). A requantization source keeps the
-            # default: the override is the online method's.
-            key, explicit = user_activation_override(
-                "moe", get_current_vllm_config_or_none()
+            # `--quantization-config.moe.activation` overrides it.
+            activation_key = resolve_moe_activation_key(
+                layer.moe_config.qat_activation_key or kNvfp4Dynamic
             )
-            if not explicit or is_requantization_source():
-                key = layer.moe_config.qat_activation_key or kNvfp4Dynamic
-            elif key is None:
-                try:
-                    return CompressedTensorsW4A4Nvfp4MoEMethod(
-                        layer.moe_config, layer_name=prefix, use_a16=True
-                    )
-                except NotImplementedError as e:
-                    raise ValueError(
-                        f"{prefix}: no NVFP4 MoE backend runs this layer with "
-                        f"unquantized activations (moe.activation null): {e}"
-                    ) from e
-            elif key != kNvfp4DynamicToken:
-                raise ValueError(
-                    "Unsupported NVFP4 MoE activation override "
-                    f"{quant_key_name(key)}: use null or 'nvfp4_per_token'"
+            if activation_key is None:
+                return CompressedTensorsW4A4Nvfp4MoEMethod(
+                    layer.moe_config, layer_name=prefix, use_a16=True
                 )
             return CompressedTensorsW4A4Nvfp4MoEMethod(
-                layer.moe_config, layer_name=prefix, activation_key=key
+                layer.moe_config, layer_name=prefix, activation_key=activation_key
             )
         return super().get_quant_method(layer, prefix)
 

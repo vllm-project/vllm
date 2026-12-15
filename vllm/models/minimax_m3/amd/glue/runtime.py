@@ -32,6 +32,10 @@ from typing import Any, NamedTuple
 import torch
 
 from vllm.logger import init_logger
+from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    kMxfp4Static,
+    kNvfp4Static,
+)
 
 logger = init_logger(__name__)
 
@@ -86,10 +90,13 @@ class _Nvfp4Moe(NamedTuple):
     def run(self, x, topk_ids, topk_weights, out=None):
         from aiter.ops.moe_nvfp4 import moe_nvfp4
 
+        from vllm.model_executor.layers.fused_moe.experts.aiter_nvfp4_moe import (
+            nvfp4_moe_weights,
+        )
+
         e = self.experts
-        # looked up per call: a weight reload builds a new experts object
-        kernel = e.quant_method.moe_kernel.fused_experts
-        weights = kernel.kernel_weights(e.w13_weight, e.w2_weight)
+        q = e.quant_method.moe_quant_config
+        weights = nvfp4_moe_weights(q, e.w13_weight, e.w2_weight)
         return moe_nvfp4(weights, x, topk_ids, topk_weights, out=out)
 
 
@@ -278,7 +285,7 @@ class M3Glue:
             self.group,
             device,
             shared_inter=inter_tp.shape[1] if self.shared_fused else 0,
-            nvfp4=self.nvfp4,
+            routed_weight_key=kNvfp4Static if self.nvfp4 else kMxfp4Static,
         )
         ok, err = True, None
         try:
