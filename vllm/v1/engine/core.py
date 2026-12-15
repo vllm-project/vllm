@@ -101,6 +101,7 @@ from vllm.v1.engine import (
     UtilityResult,
     checkpoint_resources,
 )
+from vllm.v1.engine.coordinator import DPLoadStats
 from vllm.v1.engine.tensor_ipc import TensorIpcReceiver
 from vllm.v1.engine.utils import (
     EngineHandshakeMetadata,
@@ -1433,8 +1434,7 @@ class EngineCoreProc(EngineCore):
             )
             # Only publish request queue stats to coordinator for "internal"
             # and "hybrid" LB modes.
-            self.publish_dp_lb_stats = internal_dp_balancing
-            self.last_counts = (0, 0)
+            self._dp_load_stats = DPLoadStats() if internal_dp_balancing else None
 
             self.addresses = addresses
             self.process_input_queue_block = True
@@ -1873,17 +1873,15 @@ class EngineCoreProc(EngineCore):
 
         raise SystemExit
 
-    def _maybe_publish_request_counts(self):
-        if not self.publish_dp_lb_stats:
+    def _maybe_publish_request_counts(
+        self, *, step_counter: int = 0, current_wave: int = 0
+    ) -> None:
+        if (load_stats := self._dp_load_stats) is None:
             return
-
-        # Publish our request counts (if they've changed).
-        counts = self.scheduler.get_request_counts()
-        if counts != self.last_counts:
-            self.last_counts = counts
-            stats = SchedulerStats(
-                *counts, kv_cache_usage=self.scheduler.get_kv_cache_usage()
-            )
+        stats = load_stats.make_update(
+            self.scheduler, step_counter=step_counter, current_wave=current_wave
+        )
+        if stats is not None:
             self.output_queue.put_nowait((-1, EngineCoreOutputs(scheduler_stats=stats)))
 
     def _process_input_queue(self):
@@ -2892,23 +2890,6 @@ class DPEngineCoreProc(EngineCoreProc):
         else:
             super()._handle_client_request(request_type, request)
 
-    def _maybe_publish_request_counts(self):
-        if not self.publish_dp_lb_stats:
-            return
-
-        # Publish our request counts (if they've changed), stamped with the
-        # lockstep-synchronized step counter and wave number.
-        counts = self.scheduler.get_request_counts()
-        if counts != self.last_counts:
-            self.last_counts = counts
-            stats = SchedulerStats(
-                *counts,
-                kv_cache_usage=self.scheduler.get_kv_cache_usage(),
-                step_counter=self.step_counter,
-                current_wave=self.current_wave,
-            )
-            self.output_queue.put_nowait((-1, EngineCoreOutputs(scheduler_stats=stats)))
-
     def _should_throttle_prefills(self) -> bool:
         # Throttle new prefills to cadence-aligned steps for DP balancing.
         # step_counter is identical across DP ranks. On a fresh wave the
@@ -2927,7 +2908,9 @@ class DPEngineCoreProc(EngineCoreProc):
             was_running = self.engines_running
             self._process_input_queue()
             # Publish request counts before and after GPU step to ensure freshness.
-            self._maybe_publish_request_counts()
+            self._maybe_publish_request_counts(
+                step_counter=self.step_counter, current_wave=self.current_wave
+            )
 
             if self.eep_scaling_state is not None:
                 state = self.eep_scaling_state
@@ -2953,7 +2936,9 @@ class DPEngineCoreProc(EngineCoreProc):
             # the worker's pending execution state.
             while self.deferred_step is not None:
                 executed |= self._process_engine_step()
-            self._maybe_publish_request_counts()
+            self._maybe_publish_request_counts(
+                step_counter=self.step_counter, current_wave=self.current_wave
+            )
 
             local_unfinished_reqs = self.scheduler.has_unfinished_requests()
             if not executed:
