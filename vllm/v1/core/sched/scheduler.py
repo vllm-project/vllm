@@ -4452,11 +4452,14 @@ class Scheduler(SchedulerInterface):
         suppress their same-step outputs."""
         if not failed_block_ids:
             return set()
-        # Unlike the sync invalid-block walk, a late external failure has
-        # no first consumer that recompute would repair for the rest: every
-        # request that attached a failed block must be rewound below it,
-        # shared or not. The sync helper's marked-invalid skip would leave
-        # later sharers computed over the failed region.
+        # A consumer's failed block may lie inside its in-flight span
+        # (upstream's #65159 walk treats in-flight tokens as computing,
+        # which is right for recompute steps but not for a prefix matched
+        # from the failed external claim), so this walk counts the full
+        # computed range, rewinds below the first failed block, and evicts
+        # downstream -- shared or not. Running consumers are then preempted
+        # with drop_stale_output (upstream's #65159 mechanism) so queued
+        # stale outputs drain rather than publish.
         affected: list[str] = []
         blocks_to_evict: set[int] = set()
         candidates = [
@@ -4481,17 +4484,31 @@ class Scheduler(SchedulerInterface):
                     req.num_computed_tokens = idx * self.block_size
                     blocks_to_evict.update(req_block_ids[idx:])
                     affected.append(req.request_id)
-                    self._refresh_queued_workload(req)
                     break
         if blocks_to_evict:
             self.kv_cache_manager.evict_blocks(blocks_to_evict)
-        if affected:
-            logger.warning(
-                "Rewound %d consumer request(s) over failed external "
-                "blocks %s (late failure evidence after publication)",
-                len(affected),
-                sorted(failed_block_ids),
-            )
+        if not affected:
+            return set()
+        # Drain the consumers' queued stale outputs (upstream #65159's
+        # preemption machinery) so their in-flight results publish nothing.
+        timestamp = time.monotonic()
+        preempt_reqs = [
+            req for req in self.running if req.request_id in set(affected)
+        ]
+        self.running = [
+            req for req in self.running if req.request_id not in set(affected)
+        ]
+        for req in reversed(preempt_reqs):
+            self._preempt_request(req, timestamp, drop_stale_output=True)
+        for req_id in affected:
+            if req_id in self.requests:
+                self.requests[req_id].has_failed_kv_load = True
+        logger.warning(
+            "Rewound %d consumer request(s) over failed external "
+            "blocks %s (late failure evidence after publication)",
+            len(affected),
+            sorted(failed_block_ids),
+        )
         return set(affected)
 
     def _reject_uninterpretable_reports(
