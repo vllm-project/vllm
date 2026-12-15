@@ -32,9 +32,6 @@ from vllm.model_executor.layers.linear import (
     RowParallelLinear,
 )
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
-from vllm.model_executor.layers.mamba.gdn.kimi_gdn_linear_attn import (
-    KimiGatedDeltaNetAttention as KimiLinearGatedDeltaNetAttention,
-)
 from vllm.model_executor.layers.mamba.mamba_utils import (
     MambaStateCopyFunc,
     MambaStateCopyFuncCalculator,
@@ -71,7 +68,6 @@ from vllm.model_executor.models.utils import (
     maybe_prefix,
 )
 from vllm.models.kimi_k3.nvidia.dsa import KimiK3DSAAttention
-from vllm.models.kimi_k3.nvidia.kda import KimiK3DeltaAttention
 from vllm.models.kimi_k3.nvidia.model import (
     _DSA_RENAME_PARAMS_MAPPING,
     _DSA_STACKED_PARAMS_MAPPING,
@@ -79,9 +75,12 @@ from vllm.models.kimi_k3.nvidia.model import (
 from vllm.models.kimi_k3.nvidia.specialized_decode.runtime import (
     specialized_decode_config,
 )
+from vllm.models.kimi_k3.xpu.kda import (
+    KimiK3DeltaAttention,
+    KimiLinearGatedDeltaNetAttention,
+)
 from vllm.models.kimi_k3.xpu.mla import KimiK3MultiHeadLatentAttentionWrapper
 from vllm.models.kimi_k3.xpu.ops.attn_res import attn_res
-from vllm.models.kimi_k3.xpu.ops.kda import check_bounded_gate_prefill_supported
 from vllm.sequence import IntermediateTensors
 from vllm.transformers_utils.configs.kimi_linear import KimiLinearConfig
 from vllm.utils.math_utils import cdiv
@@ -527,8 +526,6 @@ class KimiDecoderLayer(nn.Module):
         if config.is_kda_layer(layer_idx):
             kda_config = config.linear_attn_config
             assert kda_config is not None
-            if kda_config.get("gate_lower_bound") is not None:
-                check_bounded_gate_prefill_supported()
             if kda_config.get("use_full_rank_gate", False):
                 self.self_attn = KimiK3DeltaAttention(
                     config,
