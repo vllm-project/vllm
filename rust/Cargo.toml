@@ -83,6 +83,7 @@ minijinja = { version = "2.24", features = ["unstable_machinery", "json", "built
 minijinja-contrib = { version = "2.24", features = ["pycompat"] }
 native-tls-vendored = { package = "native-tls", version = "0.2.18", features = ["vendored"] }
 ndarray = { version = "0.17", features = ["serde"] }
+notify = "9"
 openssl = "0.10"
 parking_lot = "0.12.5"
 parquet = { version = "59.2.0", default-features = false, features = ["json", "snap", "zstd", "flate2", "flate2-rust_backend", "lz4", "brotli"] }
@@ -180,7 +181,7 @@ vllm-tokenizer = { path = "src/tokenizer" }
 vllm-tracing = { path = "src/tracing" }
 winnow = { version = "1.0.2", features = ["simd"] }
 xgrammar-structural-tag = "0.5.1"
-zeromq = { git = "https://github.com/zeromq/zmq.rs", rev = "67dcba97559ebe8e8206dab753710d8b9cb07591", default-features = false, features = [
+zeromq = { version = "0.7.0", default-features = false, features = [
     "tokio-runtime",
     "all-transport",
 ] }
