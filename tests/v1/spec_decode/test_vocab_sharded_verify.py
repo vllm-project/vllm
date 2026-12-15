@@ -7,7 +7,8 @@ builds its records from its column slice of the full logits, and the
 all-gather is a concatenation. The gathered path is the sampler's temperature,
 min_p, top-k and top-p on the full rows, then `rejection_sample`. Both draw the same
 uniforms and Gumbel noise, so for the same logits they agree trial by trial
-except where a log-sum-exp summed in another order flips a comparison.
+except where FP32 rounding decides: a log-sum-exp summed in another order flips a
+comparison, or a residual max(p - q, 0) holds no more mass than rounding moves.
 """
 
 import collections
@@ -140,7 +141,8 @@ def _case(
     )
 
 
-def _gathered(c: dict) -> tuple[torch.Tensor, torch.Tensor]:
+def _target_logits(c: dict) -> torch.Tensor:
+    """The sampler's processed target logits: temperature, min_p, top-k, top-p."""
     logits = c["target"].clone()
     apply_temperature(logits, c["exp_idx"], c["temp"])
     apply_min_p(logits, c["exp_idx"], c["min_p"])
@@ -149,9 +151,14 @@ def _gathered(c: dict) -> tuple[torch.Tensor, torch.Tensor]:
     k = torch.where(sampled_rows, c["top_k"][c["exp_idx"].long()], logits.shape[-1]).to(
         torch.int32
     )
-    logits = apply_top_k_top_p(logits, k, c["top_p"][c["exp_idx"].long()])
+    return apply_top_k_top_p(logits, k, c["top_p"][c["exp_idx"].long()])
+
+
+def _gathered(
+    c: dict, logits: torch.Tensor | None = None
+) -> tuple[torch.Tensor, torch.Tensor]:
     return rejection_sample(
-        logits,
+        _target_logits(c) if logits is None else logits,
         c["cache"],
         c["draft_sampled"],
         c["cu"],
@@ -237,6 +244,35 @@ def _same(sampled_g, num_g, sampled_s, num_s) -> bool:
     )
 
 
+def _rounding_decides(c, logits, req, sampled_g, num_g, sampled_s, num_s) -> bool:
+    """Whether the request's outputs differ only in the token resampled after a
+    rejection from a residual max(p - q, 0) whose FP64 mass is under 100x the
+    mass that FP32 rounding of the log-probs can move, so that rounding decides
+    the draw with a probability above 1% (e.g. a synthetic rejection of a draft
+    that matches a peaked target). Each log-prob is a difference of FP32 values
+    up to the row's largest magnitude and carries a few ulps of it, so p - q of
+    a token is uncertain by err * (p + q)."""
+    n = int(num_g[req])
+    if (
+        n != int(num_s[req])
+        or n > NUM_SPEC
+        or c["cache"] is None
+        or c["temp"][req] == 0.0
+        or int(c["draft_sampled"][req * ROWS + n]) < 0
+        or not torch.equal(sampled_g[req, : n - 1], sampled_s[req, : n - 1])
+    ):
+        return False
+    x = logits[req * ROWS + n - 1].double()
+    d = c["cache"].values[req, n - 1].double() / c["draft_temp"][req].item()
+    p = torch.softmax(x, dim=-1)
+    q = torch.zeros_like(p)
+    q[: d.shape[0]] = torch.softmax(d, dim=-1)
+    magnitude = max(x[x.isfinite()].abs().max().item(), d.abs().max().item(), 1.0)
+    err = 8 * magnitude * torch.finfo(torch.float32).eps * (p + q)
+    movable = err[p - q > -err].sum()
+    return bool((p - q).clamp(min=0).sum() < 100 * movable)
+
+
 @pytest.mark.parametrize("tp_size", [2, 3, 4, 8])
 @pytest.mark.parametrize("batch", list(BATCHES))
 @pytest.mark.parametrize(("draft", "draft_scale"), DRAFT_SCALES)
@@ -250,7 +286,7 @@ def test_matches_gathered_verification(
     temps, top_ks, *top_ps_min_ps = BATCHES[batch]
     max_top_k = max([k for k, t in zip(top_ks, temps) if t != 0.0] or [1])
     gen = torch.Generator(device=DEVICE)
-    trials, agree = 40, 0
+    trials, differ = 40, []
     hist: dict[str, collections.Counter] = {
         "gathered": collections.Counter(),
         "sharded": collections.Counter(),
@@ -268,16 +304,23 @@ def test_matches_gathered_verification(
             draft_scale,
             *top_ps_min_ps,
         )
-        sampled_g, num_g = _gathered(c)
+        logits = _target_logits(c)
+        sampled_g, num_g = _gathered(c, logits)
         sampled_s, num_s = _sharded(c, tp_size, max_top_k)
-        agree += _same(sampled_g, num_g, sampled_s, num_s)
+        for i in range(num_g.shape[0]):
+            if not _same(
+                sampled_g[i : i + 1],
+                num_g[i : i + 1],
+                sampled_s[i : i + 1],
+                num_s[i : i + 1],
+            ) and not _rounding_decides(
+                c, logits, i, sampled_g, num_g, sampled_s, num_s
+            ):
+                differ.append((trial, i))
         hist["gathered"].update(num_g.tolist())
         hist["sharded"].update(num_s.tolist())
-    # A draft close to the target with forced (synthetic) rejections resamples
-    # from max(p - q, 0) with a total mass near fp32 resolution, where the
-    # normalizers' summation order decides the draw.
-    close = synthetic and draft_noise < 0.1 and draft != "one_hot"
-    assert agree >= (int(0.9 * trials) if close else trials - 1), (agree, trials)
+    # One trial may still flip an acceptance or top-p comparison by rounding.
+    assert len({trial for trial, _ in differ}) <= 1, differ
     for n in set(hist["gathered"]) | set(hist["sharded"]):
         assert abs(hist["gathered"][n] - hist["sharded"][n]) <= len(temps), (n, hist)
 
