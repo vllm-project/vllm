@@ -161,9 +161,11 @@ def ug_loads(c, task, live=None):
 
 
 @traced
-def ug_task(c, task, ops):
+def ug_task(c, task, ops, half, close):
     """Task (slot u, column group g): the gate rows x every token's x ->
-    relu2 -> MXFP8 -> INTER / INTERS of each pick of u's expert."""
+    relu2 -> MXFP8 -> INTER / INTERS of each pick of u's expert. At s <= 16 it
+    reduces in `red` half `half`; the CTA's next task uses the other, so only
+    its last task (`close`) ends with a barrier before `red` is reused."""
     s, tid, lane, wave, red, rt, sp = (
         c["S"],
         c["tid"],
@@ -174,6 +176,8 @@ def ug_task(c, task, ops):
         c["s_pad"],
     )
     nt = L.ntiles(s)
+    if const_expr(nt == 1):
+        red = red + half * (WAVES * 64 * 4)
     tiles, words = ops
     u, g = task // UG_GROUPS, task % UG_GROUPS
     gg = lane // 16
@@ -255,9 +259,9 @@ def ug_task(c, task, ops):
                     pick * INTERS_WORDS + g,
                     cache_modifier=CM_DEV,
                 )
-        # no ready flag: INTER is its own (`inter_ready`); the barrier keeps
-        # the next tile's or task's `red` stores behind these reads
-        gpu.barrier()
+        # no ready flag: INTER is its own (`inter_ready`)
+        if const_expr(nt > 1 or close):
+            gpu.barrier()
 
 
 def _red_at(red, w, r, t):
@@ -277,14 +281,16 @@ def run_ug(c, nu):
     ops = ug_loads(c, fx.max(fx.min(task, last), 0), task < total)
     if const_expr(c["S"] <= TILE_M):
         xq_to_lds(c)
+    half = fx.Int32(0)
     while task + BLOCKS < total:
         nxt = ug_loads(c, task + BLOCKS)
-        ug_task(c, task, ops)
+        ug_task(c, task, ops, half, close=False)
+        half = 1 - half
         ops = nxt
         task = task + BLOCKS
     w0 = down_wloads(c, fx.Int32(0), nu > 0)
     if task < total:
-        ug_task(c, task, ops)
+        ug_task(c, task, ops, half, close=True)
     return w0
 
 
