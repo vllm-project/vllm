@@ -458,6 +458,48 @@ def test_pp_mixed_precision_kv_cache():
     )
 
 
+@multi_gpu_only(num_gpus=4)
+@create_new_process_for_each_test()
+def test_pp_nccl_structured_ngram(vllm_runner, monkeypatch):
+    """Fetching drafts for grammar validation must make progress with PP=4."""
+    from tests.v1.e2e.spec_decode.utils import get_spec_decode_metric_value
+    from vllm import SamplingParams
+    from vllm.sampling_params import StructuredOutputsParams
+
+    monkeypatch.setenv("VLLM_PP_TRANSPORT", "nccl")
+    expected = " a b" * 10
+    prompts = [f"{i}:{expected}" for i in range(32)]
+    with vllm_runner(
+        "Qwen/Qwen3-0.6B",
+        pipeline_parallel_size=4,
+        distributed_executor_backend="mp",
+        enable_chunked_prefill=True,
+        max_num_batched_tokens=128,
+        max_num_seqs=32,
+        max_model_len=128,
+        disable_log_stats=False,
+        speculative_config={
+            "method": "ngram",
+            "num_speculative_tokens": 3,
+            "prompt_lookup_min": 2,
+            "prompt_lookup_max": 4,
+        },
+    ) as runner:
+        params = SamplingParams(
+            temperature=0,
+            max_tokens=64,
+            structured_outputs=StructuredOutputsParams(regex=expected),
+        )
+        outputs = runner.llm.generate(prompts, params, use_tqdm=False)
+        metrics = runner.llm.get_metrics()
+
+    assert [out.outputs[0].text for out in outputs] == [expected] * len(prompts)
+    accepted = get_spec_decode_metric_value(
+        metrics, "vllm:spec_decode_num_accepted_tokens"
+    )
+    assert accepted > 0
+
+
 @multi_gpu_only(num_gpus=2)
 @create_new_process_for_each_test()
 def test_pp_longcat_ngram_embedding(vllm_runner, tmp_path):
