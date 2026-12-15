@@ -164,6 +164,29 @@ def test_humming_replace_keeps_loaded_params(single_rank_tp: None) -> None:
     assert set(kernel_parameters(layer)) == {"weight", "weight_scale"}
 
 
+def test_humming_replace_keeps_leftover_in_use() -> None:
+    """A large leftover whose storage the weight still uses (the loaded
+    `weight_packed`, as `HummingLinearMethod` converts compressed-tensors NVFP4)
+    must not take a new tensor's place: that would overwrite the weight."""
+    from vllm.model_executor.layers.quantization.utils.humming.linear import (
+        replace_layer_parameters,
+    )
+
+    layer = torch.nn.Module()
+    packed = torch.arange(1024).to(torch.uint8).view(4, 256)
+    for name, data in (("weight", torch.tensor(0)), ("weight_packed", packed)):
+        layer.register_parameter(name, torch.nn.Parameter(data, requires_grad=False))
+    int32 = torch.int32
+    for tensors in (
+        {"weight": packed.view(int32), "weight_scale_2": torch.tensor([3.0])},
+        {"weight": torch.full((4, 64), 7, dtype=int32), "zero_point": torch.ones(4)},
+    ):
+        expected = {name: tensor.clone() for name, tensor in tensors.items()}
+        replace_layer_parameters(layer, tensors, list(layer._parameters))
+        for name, tensor in expected.items():
+            assert torch.equal(getattr(layer, name), tensor)
+
+
 def test_replace_parameter_preserves_weight_loader() -> None:
     """The reload path must survive replacement: the old parameter's
     `weight_loader` is carried over as-is, so it is still invoked as
