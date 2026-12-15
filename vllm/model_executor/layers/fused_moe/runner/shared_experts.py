@@ -38,9 +38,6 @@ class SharedExpertsOrder(IntEnum):
 
 
 class SharedExperts(torch.nn.Module):
-    # Never overlap on the aux stream (set by MoERunner, see _select_forward).
-    on_main_stream = False
-
     def __init__(
         self,
         layer: torch.nn.Module,
@@ -101,7 +98,7 @@ class SharedExperts(torch.nn.Module):
         #     streams become independent branches under CUDA graph capture,
         #     and replay order is not guaranteed to match across ranks, which
         #     deadlocks NCCL (https://github.com/vllm-project/vllm/issues/60845).
-        if self._lora_fully_sharded or self.on_main_stream:
+        if self._lora_fully_sharded:
             return True
 
         # Both these comm backends have been shown to be safe for shared expert overlap.

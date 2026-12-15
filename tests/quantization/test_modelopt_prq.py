@@ -77,7 +77,9 @@ def b12x_stub(monkeypatch):
     config = SimpleNamespace(
         scheduler_config=SimpleNamespace(max_num_seqs=8),
         compilation_config=SimpleNamespace(
-            static_forward_context={}, cudagraph_capture_sizes=()
+            static_forward_context={},
+            static_all_moe_layers=[],
+            cudagraph_capture_sizes=(),
         ),
     )
     monkeypatch.setattr(prq, "get_current_vllm_config", lambda: config)

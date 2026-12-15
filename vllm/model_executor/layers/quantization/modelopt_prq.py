@@ -332,9 +332,9 @@ def _workspace_views(specs, device) -> tuple[torch.Tensor, ...]:
         return tuple(torch.empty(s, dtype=d, device=device) for s, d in specs)
     if _on_shared_experts_stream():
         raise RuntimeError(
-            "PRQ layers must not run on vLLM's auxiliary CUDA stream (for "
-            "example shared experts run outside MoERunner: set "
-            "VLLM_DISABLE_SHARED_EXPERTS_STREAM=1)"
+            "PRQ cannot use the main workspace on the auxiliary stream. "
+            "For shared experts outside MoERunner, set "
+            "VLLM_DISABLE_SHARED_EXPERTS_STREAM=1"
         )
     return tuple(current_workspace_manager().get_simultaneous(*specs))
 
@@ -360,6 +360,25 @@ def _on_shared_experts_stream() -> bool:
 
     stream = aux_stream()
     return stream is not None and torch.cuda.current_stream() == stream
+
+
+def _shared_expert_workspace(size: int, device: torch.device) -> torch.Tensor | None:
+    from vllm.v1.worker.workspace import (
+        current_workspace_manager,
+        is_workspace_manager_initialized,
+    )
+
+    if not is_workspace_manager_initialized():
+        return None
+
+    # Shared projections run serially on the auxiliary stream. Grow the same
+    # tensor during loading, before graph capture freezes its address.
+    scratch = current_workspace_manager().get_persistent_resource(
+        "prq_shared_experts", lambda: torch.empty(0, dtype=torch.uint8, device=device)
+    )
+    if scratch.numel() < size:
+        scratch.resize_(size)
+    return scratch
 
 
 def _storage(tensors) -> int | None:
@@ -479,6 +498,7 @@ class PrqLinearRuntime:
         capacity: int,
         graph_sizes: tuple[int, ...],
         decode_capacity: int,
+        shared_expert: bool = False,
         codebook: str | None = None,
         prefill_global: torch.Tensor | None = None,
         input_scale: torch.Tensor | None = None,
@@ -561,13 +581,19 @@ class PrqLinearRuntime:
                 for decode, p in self.plans.items()
             }
 
+        self.shared_workspace = (
+            _shared_expert_workspace(max(self.workspace_bytes.values()), self.device)
+            if shared_expert
+            else None
+        )
+
     def _run(self, x: torch.Tensor, bias, decode: bool, out) -> None:
         options: dict[str, Any] = {}
-        if self.workspace_bytes[decode]:
-            options["workspace"] = _workspace_views(
-                (((self.workspace_bytes[decode],), torch.uint8),),
-                self.device,
-            )[0]
+        if size := self.workspace_bytes[decode]:
+            workspace = self.shared_workspace
+            if workspace is None:
+                workspace = _workspace_views((((size,), torch.uint8),), self.device)[0]
+            options["workspace"] = workspace
         if not decode:
             options["activation_global_scale"] = self.activation_scale
         self.api.mm(x, self.packed, out, plan=self.plans[decode], bias=bias, **options)
@@ -608,8 +634,6 @@ class _PrqNoReload(torch.nn.Module, WeightReloadValidator):
 @register_weight_loader_v2_supported_method
 class ModelOptPrqLinearMethod(LinearMethodBase):
     """Load PRQ seeds and scales and run the prepared B12X dense API."""
-
-    shared_experts_on_main_stream = True
 
     def __init__(self, recipe: PrqRecipe, prefix: str):
         self.recipe = recipe
@@ -706,12 +730,19 @@ class ModelOptPrqLinearMethod(LinearMethodBase):
             # A padded merged layer's loader zeroes extra rows in `weight` only.
             layer.weight_scale.data[-padding:].view(torch.uint8).zero_()
         config = get_current_vllm_config()
-        capacity = _token_capacity(config)
+        compilation = config.compilation_config
+        shared_expert = any(
+            layer in shared.modules()
+            for name in compilation.static_all_moe_layers
+            if (shared := compilation.static_forward_context[name].shared_experts)
+            is not None
+        )
         self.runtime = PrqLinearRuntime(
             layer.weight.data,
             layer.weight_scale.data,
             codec=self.codec,
-            capacity=capacity,
+            capacity=_token_capacity(config),
+            shared_expert=shared_expert,
             graph_sizes=self.graph_sizes,
             decode_capacity=self.decode_capacity,
             codebook=self.recipe.codebook,
@@ -1147,8 +1178,6 @@ class PrqMoERuntime:
 
 class ModelOptPrqMoEMethod(FusedMoEMethodBase):
     """Load PRQ expert seeds and scales and run the B12X PRQ fused MoE."""
-
-    shared_experts_on_main_stream = True  # see ModelOptPrqLinearMethod
 
     def __init__(self, moe_config: FusedMoEConfig, recipe: PrqRecipe, prefix: str):
         super().__init__(moe_config)
