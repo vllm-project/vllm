@@ -4,7 +4,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+import math
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any
@@ -238,6 +239,118 @@ def _parse_opt_int(extra: Mapping[str, Any], key: str, min_val: int) -> int | No
     return raw
 
 
+def _parse_ratio(extra: Mapping[str, Any], key: str, default: float) -> float:
+    raw = extra.get(key, default)
+    if isinstance(raw, bool) or not isinstance(raw, int | float):
+        raise ValueError(f"{key} must be a float in [0.0, 1.0], got {raw!r}")
+    val = float(raw)
+    if math.isnan(val) or not (0.0 <= val <= 1.0):
+        raise ValueError(f"{key} must be in [0.0, 1.0], got {raw!r}")
+    return val
+
+
+_ROUTE_RULE_KEYS: frozenset[str] = frozenset(
+    {
+        "min_total_tokens",
+        "max_total_tokens",
+        "min_history_tokens",
+        "min_hit_ratio",
+        "max_hit_ratio",
+        "force_full",
+    }
+)
+
+
+@dataclass(frozen=True, slots=True)
+class RouteThresholdRule:
+    """Piecewise threshold rule evaluated in order before scalar route thresholds."""
+
+    min_total_tokens: int = 0
+    max_total_tokens: int | None = None
+    min_history_tokens: int = 0
+    min_hit_ratio: float = 0.0
+    max_hit_ratio: float = 1.0
+    force_full: bool = False
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.force_full, bool):
+            raise ValueError("RouteThresholdRule force_full must be a bool")
+        for name, val in (
+            ("min_total_tokens", self.min_total_tokens),
+            ("min_history_tokens", self.min_history_tokens),
+        ):
+            if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+                raise ValueError(f"RouteThresholdRule {name} must be an int >= 0")
+        if self.max_total_tokens is not None and (
+            isinstance(self.max_total_tokens, bool)
+            or not isinstance(self.max_total_tokens, int)
+            or self.max_total_tokens < self.min_total_tokens
+        ):
+            raise ValueError(
+                "RouteThresholdRule max_total_tokens must be an int >= min_total_tokens"
+            )
+        if (
+            isinstance(self.min_hit_ratio, bool)
+            or isinstance(self.max_hit_ratio, bool)
+            or not isinstance(self.min_hit_ratio, int | float)
+            or not isinstance(self.max_hit_ratio, int | float)
+            or math.isnan(self.min_hit_ratio)
+            or math.isnan(self.max_hit_ratio)
+            or not (0.0 <= self.min_hit_ratio <= 1.0)
+            or not (0.0 <= self.max_hit_ratio <= 1.0)
+            or self.max_hit_ratio < self.min_hit_ratio
+        ):
+            raise ValueError(
+                "RouteThresholdRule hit_ratio bounds must satisfy "
+                "0.0 <= min_hit_ratio <= max_hit_ratio <= 1.0"
+            )
+
+    def matches(self, total_tokens: int, history_tokens: int, hit_ratio: float) -> bool:
+        return bool(
+            total_tokens >= self.min_total_tokens
+            and (self.max_total_tokens is None or total_tokens <= self.max_total_tokens)
+            and history_tokens >= self.min_history_tokens
+            and hit_ratio + 1e-12 >= self.min_hit_ratio
+            and hit_ratio - 1e-12 <= self.max_hit_ratio
+        )
+
+
+def parse_route_threshold_rules(raw: Any) -> tuple[RouteThresholdRule, ...]:
+    """Parse `sparse_route_rules` from config dicts or `RouteThresholdRule` items."""
+    if raw is None:
+        return ()
+    if not isinstance(raw, Sequence) or isinstance(raw, str | bytes):
+        raise ValueError("sparse_route_rules must be a sequence of rule dicts")
+    out: list[RouteThresholdRule] = []
+    for idx, item in enumerate(raw):
+        if isinstance(item, RouteThresholdRule):
+            out.append(item)
+            continue
+        if not isinstance(item, Mapping):
+            raise ValueError(
+                f"sparse_route_rules[{idx}] must be a dict or RouteThresholdRule"
+            )
+        unknown = set(item) - _ROUTE_RULE_KEYS
+        if unknown:
+            raise ValueError(
+                f"Unknown keys in sparse_route_rules[{idx}]: {sorted(unknown)}"
+            )
+        raw_ff = item.get("force_full", False)
+        if not isinstance(raw_ff, bool):
+            raise ValueError(f"sparse_route_rules[{idx}].force_full must be a bool")
+        out.append(
+            RouteThresholdRule(
+                min_total_tokens=_parse_int(item, "min_total_tokens", 0, 0),
+                max_total_tokens=_parse_opt_int(item, "max_total_tokens", 0),
+                min_history_tokens=_parse_int(item, "min_history_tokens", 0, 0),
+                min_hit_ratio=_parse_ratio(item, "min_hit_ratio", 0.0),
+                max_hit_ratio=_parse_ratio(item, "max_hit_ratio", 1.0),
+                force_full=raw_ff,
+            )
+        )
+    return tuple(out)
+
+
 @dataclass(frozen=True, slots=True)
 class LayerwiseOffloadConfig:
     """Validated runtime settings for `LayerwiseOffloadConnector`."""
@@ -265,6 +378,20 @@ class LayerwiseOffloadConfig:
     strict_admission_backpressure: bool = False
     sync_d2h_on_step_end: bool = False
     kv_sharing_map: dict[str, str] = field(default_factory=dict)
+
+    enable_sparse_load: bool = False
+    sparse_min_history_tokens: int = 256
+    sparse_min_total_tokens: int = 0
+    sparse_min_hit_ratio: float = 0.0
+    sparse_route_rules: tuple[RouteThresholdRule, ...] = ()
+    sparse_lookahead_delta: int | None = None
+    sparse_init_blocks: int | None = None
+    sparse_local_blocks: int | None = None
+    sparse_block_size: int | None = None
+    sparse_index_semantics: str | None = None
+    sparse_producer_map: dict[str, str] = field(default_factory=dict)
+    sparse_auto_full_when_topk_covers_history: bool = True
+    collect_sparse_popcount_stats: bool = False
 
     def __post_init__(self) -> None:
         if self.ddr_capacity_bytes <= 0:
@@ -296,6 +423,39 @@ class LayerwiseOffloadConfig:
             raise ValueError("prefetch_window_layers must be >= 1")
         if any(idx < 0 for idx in self.independent_layers):
             raise ValueError("independent_layers must be non-negative")
+        if self.sparse_min_history_tokens < 0 or self.sparse_min_total_tokens < 0:
+            raise ValueError("sparse_min_*_tokens must be >= 0")
+        if (
+            isinstance(self.sparse_min_hit_ratio, bool)
+            or not isinstance(self.sparse_min_hit_ratio, int | float)
+            or math.isnan(self.sparse_min_hit_ratio)
+            or not (0.0 <= self.sparse_min_hit_ratio <= 1.0)
+        ):
+            raise ValueError(
+                "sparse_min_hit_ratio must be in [0.0, 1.0], "
+                f"got {self.sparse_min_hit_ratio!r}"
+            )
+        if not isinstance(self.sparse_route_rules, tuple) or any(
+            not isinstance(r, RouteThresholdRule) for r in self.sparse_route_rules
+        ):
+            raise ValueError("sparse_route_rules must be a tuple of RouteThresholdRule")
+        for k, v, lo in (
+            ("sparse_lookahead_delta", self.sparse_lookahead_delta, 0),
+            ("sparse_init_blocks", self.sparse_init_blocks, 0),
+            ("sparse_local_blocks", self.sparse_local_blocks, 0),
+            ("sparse_block_size", self.sparse_block_size, 1),
+        ):
+            if v is not None and v < lo:
+                raise ValueError(f"{k} must be >= {lo}, got {v}")
+        if self.sparse_index_semantics not in (
+            None,
+            "token_row",
+            "compressed_state_row",
+            "block_kv_head",
+        ):
+            raise ValueError(
+                f"Unsupported sparse_index_semantics={self.sparse_index_semantics!r}"
+            )
         if self.any_layerwise_reuse and not self.reload_chunk_history:
             raise ValueError("Layerwise room reuse requires reload_chunk_history=True.")
         if self.reload_chunk_history and not self.strict_admission_backpressure:
@@ -331,6 +491,7 @@ class LayerwiseOffloadConfig:
         enable_reuse = bool(extra.get("enable_layerwise_reuse", False))
         enable_idx = bool(extra.get("enable_indexer_layerwise_reuse", False))
         enable_swa = bool(extra.get("enable_swa_layerwise_reuse", False))
+        enable_sparse = bool(extra.get("enable_sparse_load", False))
         any_reuse = enable_reuse or enable_idx or enable_swa
 
         ddr_bytes = _parse_int(
@@ -353,6 +514,13 @@ class LayerwiseOffloadConfig:
         raw_shm_path = extra.get("shm_path")
         if raw_shm_path is not None and not isinstance(raw_shm_path, str):
             raise ValueError("shm_path must be a string or None")
+        raw_sem = extra.get("sparse_index_semantics")
+        if raw_sem is not None and not isinstance(raw_sem, str):
+            raise ValueError("sparse_index_semantics must be a string or None")
+        raw_prod_map = extra.get("sparse_producer_map") or {}
+        if not isinstance(raw_prod_map, Mapping):
+            raise ValueError("sparse_producer_map must be a dict")
+        route_rules = parse_route_threshold_rules(extra.get("sparse_route_rules"))
 
         from vllm.v1.simple_kv_offload.host_buffer import parse_hugepage_size
 
@@ -380,8 +548,30 @@ class LayerwiseOffloadConfig:
             prefetch_window_layers=_parse_int(extra, "prefetch_window_layers", 2, 1),
             reload_chunk_history=reload_hist,
             strict_admission_backpressure=bool(
-                extra.get("strict_admission_backpressure", any_reuse or reload_hist)
+                extra.get(
+                    "strict_admission_backpressure",
+                    any_reuse or reload_hist or enable_sparse,
+                )
             ),
             sync_d2h_on_step_end=bool(extra.get("sync_d2h_on_step_end", False)),
             kv_sharing_map={str(k): str(v) for k, v in raw_sharing.items()},
+            enable_sparse_load=enable_sparse,
+            sparse_min_history_tokens=_parse_int(
+                extra, "sparse_min_history_tokens", 256, 0
+            ),
+            sparse_min_total_tokens=_parse_int(extra, "sparse_min_total_tokens", 0, 0),
+            sparse_min_hit_ratio=_parse_ratio(extra, "sparse_min_hit_ratio", 0.0),
+            sparse_route_rules=route_rules,
+            sparse_lookahead_delta=_parse_opt_int(extra, "sparse_lookahead_delta", 0),
+            sparse_init_blocks=_parse_opt_int(extra, "sparse_init_blocks", 0),
+            sparse_local_blocks=_parse_opt_int(extra, "sparse_local_blocks", 0),
+            sparse_block_size=_parse_opt_int(extra, "sparse_block_size", 1),
+            sparse_index_semantics=raw_sem,
+            sparse_producer_map={str(k): str(v) for k, v in raw_prod_map.items()},
+            sparse_auto_full_when_topk_covers_history=bool(
+                extra.get("sparse_auto_full_when_topk_covers_history", True)
+            ),
+            collect_sparse_popcount_stats=bool(
+                extra.get("collect_sparse_popcount_stats", False)
+            ),
         )

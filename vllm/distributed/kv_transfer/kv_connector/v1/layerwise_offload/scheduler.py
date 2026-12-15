@@ -31,7 +31,7 @@ from vllm.v1.core.single_type_kv_cache_manager import (
 )
 from vllm.v1.kv_cache_interface import KVCacheConfig, prefix_lookup_groups
 
-from .config import LayerwiseOffloadConfig
+from .config import LayerwiseOffloadConfig, OffloadGroupRole
 from .ddr_arena import (
     DDRSizingPlan,
     OffloadGroupLayout,
@@ -43,7 +43,9 @@ from .metadata import (
     GroupSavePlan,
     LayerwiseOffloadMetadata,
     LayerwiseOffloadWorkerMetadata,
+    RequestLoadSpan,
 )
+from .route_selector import RouteSelector
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -95,6 +97,7 @@ class _ReqOffloadState:
     gpu_blocks_by_group: list[list[int]] = field(default_factory=list)
     pending_ext_start_tokens: int = 0
     pending_ext_end_tokens: int = 0
+    sparse_ext_ranges: dict[int, tuple[int, int]] = field(default_factory=dict)
     tracked_tokens: int = 0
 
 
@@ -194,6 +197,26 @@ class LayerwiseOffloadScheduler:
         self._expected_worker_count: int = max(
             1, int(getattr(vllm_config.parallel_config, "world_size", 1) or 1)
         )
+        hf_cfg = getattr(
+            vllm_config.model_config,
+            "hf_text_config",
+            getattr(vllm_config.model_config, "hf_config", None),
+        )
+        raw_topk = getattr(hf_cfg, "index_topk", None)
+        index_topk = int(raw_topk) if isinstance(raw_topk, int) else None
+        self.route_selector = RouteSelector(config, index_topk=index_topk)
+        has_idx = any(g.role == OffloadGroupRole.INDEXER for g in self.offload_groups)
+        has_prod = bool(has_idx or index_topk is not None)
+        self._sparse_capable_gpu_groups: set[int] = {
+            g.gpu_group_idx
+            for g in self.offload_groups
+            if config.enable_sparse_load
+            and g.role == OffloadGroupRole.MAIN
+            and (
+                has_prod
+                or any(lname in config.sparse_producer_map for lname in g.layer_specs)
+            )
+        }
 
     def _build_cpu_coordinator(self, cpu_groups: list[Any]) -> KVCacheCoordinator:
         max_len = int(self.vllm_config.model_config.max_model_len)
@@ -228,7 +251,7 @@ class LayerwiseOffloadScheduler:
         )
 
     def should_disable_gpu_caching(self) -> bool:
-        return bool(self.config.any_layerwise_reuse)
+        return bool(self.config.any_layerwise_reuse or self.config.enable_sparse_load)
 
     @staticmethod
     def _apply_disable_gpu_caching(kv_cache_manager: KVCacheManager) -> None:
@@ -454,6 +477,7 @@ class LayerwiseOffloadScheduler:
                 if (st := self._req_states.get(request.request_id)) is not None:
                     self._trim_rewound_blocks(st, 0)
                     st.gpu_blocks_by_group.clear()
+                    st.sparse_ext_ranges.clear()
                     st.pending_ext_start_tokens = st.pending_ext_end_tokens = 0
 
         for attr in ("free", "pop_blocks_for_free"):
@@ -697,6 +721,15 @@ class LayerwiseOffloadScheduler:
                     )
                 if displaced:
                     self.cpu_block_pool.free_blocks(displaced)
+                if (
+                    not self.config.reload_chunk_history
+                    and grp.gpu_group_idx in self._sparse_capable_gpu_groups
+                    and needed > 0
+                ):
+                    state.sparse_ext_ranges[grp.gpu_group_idx] = (
+                        base_logical,
+                        base_logical + needed,
+                    )
             state.pending_ext_start_tokens = local_computed
             state.pending_ext_end_tokens = total_ext_end
             state.tracked_tokens = max(state.tracked_tokens, total_ext_end)
@@ -753,6 +786,12 @@ class LayerwiseOffloadScheduler:
                         )
             if to_drop:
                 self.cpu_block_pool.free_blocks(to_drop)
+            if grp.gpu_group_idx in state.sparse_ext_ranges:
+                sp0, sp1 = state.sparse_ext_ranges[grp.gpu_group_idx]
+                if keep_full <= sp0:
+                    state.sparse_ext_ranges.pop(grp.gpu_group_idx, None)
+                elif keep_full < sp1:
+                    state.sparse_ext_ranges[grp.gpu_group_idx] = (sp0, keep_full)
         state.tracked_tokens = h_toks
 
     def _resolve_slot_hash(
@@ -824,6 +863,7 @@ class LayerwiseOffloadScheduler:
         commit_items: list[_PendingCommitItem] = []
 
         for req_id, state, h_toks, q_toks in scheduled:
+            meta.scheduled_req_tokens[req_id] = (h_toks, q_toks)
             has_ext = state.pending_ext_end_tokens > state.pending_ext_start_tokens
             end_toks = h_toks + q_toks
 
@@ -874,8 +914,12 @@ class LayerwiseOffloadScheduler:
                 slot_map = state.blocks_by_cpu_group.setdefault(c_id, {})
 
                 load_plan = meta.group_loads.setdefault(g_id, GroupLoadPlan(g_id))
+                span_start = len(load_plan.src_ddr_blocks)
+                span_first_blk: int | None = None
+                expected_pages = 0
                 if self.config.reload_chunk_history and h_toks > 0:
                     full_blks = min(h_toks // g_bs, len(gpu_blocks))
+                    span_first_blk, expected_pages = 0, full_blks
                     for b_i in range(full_blks):
                         g_blk, ent = gpu_blocks[b_i], slot_map.get(b_i)
                         if g_blk != 0 and ent is not None and ent.valid_tokens >= g_bs:
@@ -898,11 +942,60 @@ class LayerwiseOffloadScheduler:
                 elif has_ext:
                     b0 = state.pending_ext_start_tokens // g_bs
                     b1 = min(state.pending_ext_end_tokens // g_bs, len(gpu_blocks))
+                    span_first_blk, expected_pages = b0, max(0, b1 - b0)
                     for b_i in range(b0, b1):
                         g_blk, ent = gpu_blocks[b_i], slot_map.get(b_i)
                         if g_blk != 0 and ent is not None:
                             load_plan.src_ddr_blocks.append(ent.cpu_block.block_id - 1)
                             load_plan.dst_gpu_blocks.append(g_blk)
+                elif g_id in state.sparse_ext_ranges and h_toks > 0:
+                    sp0, sp1 = state.sparse_ext_ranges[g_id]
+                    b1 = min(sp1, h_toks // g_bs, len(gpu_blocks))
+                    span_first_blk, expected_pages = sp0, max(0, b1 - sp0)
+                    for b_i in range(sp0, b1):
+                        g_blk, ent = gpu_blocks[b_i], slot_map.get(b_i)
+                        if g_blk != 0 and ent is not None:
+                            load_plan.src_ddr_blocks.append(ent.cpu_block.block_id - 1)
+                            load_plan.dst_gpu_blocks.append(g_blk)
+
+                added_pages = len(load_plan.src_ddr_blocks) - span_start
+                if added_pages > 0 and span_first_blk is not None:
+                    raw_prompt = getattr(state.request, "num_prompt_tokens", None)
+                    mat_decode = bool(
+                        not self.config.reload_chunk_history
+                        and g_id in state.sparse_ext_ranges
+                        and isinstance(raw_prompt, int)
+                        and raw_prompt > 0
+                        and h_toks >= raw_prompt
+                    )
+                    force_full = self.route_selector.should_force_full(
+                        grp,
+                        history_tokens=h_toks,
+                        query_tokens=q_toks,
+                        added_pages=added_pages,
+                        expected_pages=expected_pages,
+                        is_sparse_group=(g_id in self._sparse_capable_gpu_groups),
+                        materialize_for_decode=mat_decode,
+                    )
+                    if (
+                        force_full
+                        and g_id in state.sparse_ext_ranges
+                        and added_pages
+                        == state.sparse_ext_ranges[g_id][1]
+                        - state.sparse_ext_ranges[g_id][0]
+                    ):
+                        state.sparse_ext_ranges.pop(g_id, None)
+                    load_plan.request_spans.append(
+                        RequestLoadSpan(
+                            req_id=req_id,
+                            start_page=span_start,
+                            end_page=span_start + added_pages,
+                            history_tokens=h_toks,
+                            query_tokens=q_toks,
+                            force_full=force_full,
+                            first_logical_block=span_first_blk,
+                        )
+                    )
 
                 write_b0, write_b1 = (
                     h_toks // g_bs,

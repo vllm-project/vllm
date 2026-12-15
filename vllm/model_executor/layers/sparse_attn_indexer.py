@@ -40,6 +40,7 @@ from vllm.model_executor.kernels.attention.dsa.fused_mqa_topk import (
     use_fused_mqa_topk,
 )
 from vllm.model_executor.layers.attention.kv_transfer_utils import (
+    maybe_notify_indexer_topk_ready,
     maybe_save_kv_layer,
     maybe_save_kv_layer_write,
     maybe_wait_kv_layer_load,
@@ -1220,6 +1221,11 @@ def sparse_attn_indexer(
                         end,
                     )
                 maybe_save_kv_layer(k_cache_prefix, raw_kv_cache, indexer_only=True)
+                maybe_notify_indexer_topk_ready(
+                    k_cache_prefix,
+                    topk_indices_buffer[:num_tokens, :topk_tokens],
+                    attn_metadata,
+                )
                 return topk_indices_buffer
         # With localized (DCP) seq_lens a row scores only this rank's KV
         # shard: size its logits by that, not by the whole model length.
@@ -1339,6 +1345,11 @@ def sparse_attn_indexer(
             )
 
     maybe_save_kv_layer(k_cache_prefix, raw_kv_cache, indexer_only=True)
+    maybe_notify_indexer_topk_ready(
+        k_cache_prefix,
+        topk_indices_buffer[:num_tokens, :topk_tokens],
+        attn_metadata,
+    )
     return topk_indices_buffer
 
 

@@ -537,6 +537,19 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
             if c.supports_split_kv_write_hook:
                 c.save_kv_layer_write(layer_name, kv_layer, attn_metadata, **kwargs)
 
+    def on_indexer_topk_ready(
+        self,
+        indexer_layer_name: str,
+        topk_indices: torch.Tensor,
+        attn_metadata: AttentionMetadata | dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> None:
+        for c in self._connectors:
+            if c.supports_indexer_kv_hooks:
+                c.on_indexer_topk_ready(
+                    indexer_layer_name, topk_indices, attn_metadata, **kwargs
+                )
+
     def wait_for_layer_load(self, layer_name: str) -> None:
         for c in self._connectors:
             c.wait_for_layer_load(layer_name)

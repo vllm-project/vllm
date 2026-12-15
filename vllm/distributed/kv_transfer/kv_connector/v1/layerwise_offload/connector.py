@@ -153,6 +153,18 @@ class LayerwiseOffloadConnector(KVConnectorBase_V1, SupportsHMA):
                 layer_name, kv_layer, attn_metadata, **kwargs
             )
 
+    def on_indexer_topk_ready(
+        self,
+        indexer_layer_name: str,
+        topk_indices: torch.Tensor,
+        attn_metadata: AttentionMetadata | dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> None:
+        if self.worker_handler is not None:
+            self.worker_handler.on_indexer_topk_ready(
+                indexer_layer_name, topk_indices, attn_metadata, **kwargs
+            )
+
     def wait_for_layer_load(self, layer_name: str) -> None:
         if self.worker_handler is not None:
             self.worker_handler.wait_for_layer_load(layer_name)

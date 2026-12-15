@@ -488,6 +488,17 @@ class KVConnectorBase_V1(ABC):
         del layer_name, kv_layer, attn_metadata, kwargs
         return
 
+    def on_indexer_topk_ready(
+        self,
+        indexer_layer_name: str,
+        topk_indices: torch.Tensor,
+        attn_metadata: "AttentionMetadata | dict[str, Any] | None" = None,
+        **kwargs: Any,
+    ) -> None:
+        """Notify connector right after a sparse indexer produces `topk_indices`."""
+        del indexer_layer_name, topk_indices, attn_metadata, kwargs
+        return
+
     @abstractmethod
     def wait_for_layer_load(self, layer_name: str) -> None:
         """Block until the KV for a specific layer is loaded into vLLM's

@@ -96,7 +96,10 @@ class GPULayerTransferView:
     planes: tuple[PlanePair4D, ...]
     gpu_whole_block_2d: torch.Tensor | None = None
     ddr_whole_block_2d: torch.Tensor | None = None
+    kernel_split_ratio: int = 1
+    kernel_block_stride: int = 1
     ddr_is_host_pinned: bool = False
+    ddr_pinned_host_ptrs: tuple[int, ...] = ()
 
 
 def _as_uint8_storage(tensor: torch.Tensor) -> tuple[torch.Tensor, int, int]:
@@ -230,7 +233,10 @@ def _maybe_build_packed_indexer_view(
         ddr_whole_block_2d=(
             ddr_buffer.page_view_2d[:, :sem_b] if whole_g is not None else None
         ),
+        kernel_split_ratio=ratio,
+        kernel_block_stride=ratio,
         ddr_is_host_pinned=ddr_buffer.is_host_pinned,
+        ddr_pinned_host_ptrs=ddr_buffer.pinned_host_ptrs,
     )
 
 
@@ -256,13 +262,29 @@ def build_gpu_layer_view(
         planes: tuple[PlanePair4D, ...],
         whole_g: torch.Tensor | None = None,
         whole_d: torch.Tensor | None = None,
+        ratio: int = 1,
     ) -> GPULayerTransferView:
+        b_stride = ratio
+        if (
+            ratio == 1
+            and isinstance(live_kv, torch.Tensor)
+            and live_kv.ndim >= 3
+            and 0 < int(live_kv.shape[-2]) < spec.num_states
+            and spec.num_states % int(live_kv.shape[-2]) == 0
+            and live_kv.stride(0) > 0
+            and gpu_cache.stride(0) % live_kv.stride(0) == 0
+        ):
+            ratio = spec.num_states // int(live_kv.shape[-2])
+            b_stride = int(gpu_cache.stride(0) // live_kv.stride(0))
         return GPULayerTransferView(
             spec=spec,
             planes=planes,
             gpu_whole_block_2d=whole_g,
             ddr_whole_block_2d=whole_d,
+            kernel_split_ratio=ratio,
+            kernel_block_stride=b_stride,
             ddr_is_host_pinned=ddr_buffer.is_host_pinned,
+            ddr_pinned_host_ptrs=ddr_buffer.pinned_host_ptrs,
         )
 
     if gpu_cache.ndim == 5:
@@ -325,7 +347,8 @@ def build_gpu_layer_view(
                 )
                 for kv_i in range(2)
                 for k_i in range(r5)
-            )
+            ),
+            ratio=r5,
         )
 
     if gpu_cache.ndim == 2:
@@ -370,6 +393,7 @@ def build_gpu_layer_view(
     ):
         view = view.transpose(1, 2)
 
+    ratio = 1
     if (
         view.shape[1] == spec.num_heads
         and 0 < view.shape[2] < spec.num_states
@@ -406,7 +430,8 @@ def build_gpu_layer_view(
                         state_offset=k_i * s_sub,
                     )
                     for k_i in range(ratio)
-                )
+                ),
+                ratio=ratio,
             )
 
     b_dim, h_dim, s_dim, c_dim = view.shape
@@ -449,8 +474,9 @@ def build_gpu_layer_view(
             (PlanePair4D(gpu_4d, ddr_4d),),
             whole_g=whole_g,
             whole_d=ddr_buffer.page_view_2d[:, :span_b],
+            ratio=ratio,
         )
-    return _finish((PlanePair4D(gpu_4d, ddr_buffer.view_4d),))
+    return _finish((PlanePair4D(gpu_4d, ddr_buffer.view_4d),), ratio=ratio)
 
 
 def _has_cuda_swap_blocks_batch(device: torch.device) -> bool:

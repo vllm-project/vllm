@@ -302,6 +302,7 @@ class LayerLayoutSpec:
     unpadded_page_bytes: int
     page_size_bytes: int
     dtype: torch.dtype
+    kv_head_major_slots: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -363,6 +364,7 @@ def _build_layer_layout_spec(
         unpadded_page_bytes=unpadded,
         page_size_bytes=page_bytes,
         dtype=spec.dtype,
+        kv_head_major_slots=bool(getattr(spec, "kv_head_major_slots", False)),
     )
 
 
@@ -492,6 +494,7 @@ class DDRLayerBuffer:
     page_view_2d: torch.Tensor
     view_4d: torch.Tensor
     is_host_pinned: bool = field(default=False, kw_only=True)
+    pinned_host_ptrs: tuple[int, ...] = field(default=(), kw_only=True)
     shared_across_ranks: bool = field(default=False, kw_only=True)
     is_d2h_writer: bool = field(default=True, kw_only=True)
 
@@ -550,6 +553,7 @@ class DDRArena:
         self.numa_policy_applied: bool = False
         self._shared_region: SharedOffloadRegion | None = None
         self._shared_backing_u8: torch.Tensor | None = None
+        self._shared_pinned_ptrs: tuple[int, ...] = ()
         self._backing_u8: torch.Tensor | None = None
         self._tp_sync: TPSyncContext | None = None
         self.shared_cohort_ranks: tuple[int, ...] = ()
@@ -586,6 +590,7 @@ class DDRArena:
                         0,
                         gpu_caches,
                         is_pinned=self._shared_is_pinned,
+                        pinned_ptrs=self._shared_pinned_ptrs,
                         shared_across_ranks=len(self.shared_cohort_ranks) > 1,
                         is_d2h_writer=self.is_shared_writer,
                     )
@@ -625,6 +630,7 @@ class DDRArena:
                 self.close()
                 raise
             self._pinned_ranges.extend(priv_pinned)
+            priv_pinned_ptrs = tuple(int(sub.data_ptr()) for sub in priv_pinned)
             priv_is_pinned = bool(priv_pinned)
             self.is_host_pinned = self.is_host_pinned or priv_is_pinned
             self._backing_u8 = buf_i8.view(torch.uint8)
@@ -636,6 +642,7 @@ class DDRArena:
                     0,
                     gpu_caches,
                     is_pinned=priv_is_pinned,
+                    pinned_ptrs=priv_pinned_ptrs,
                     shared_across_ranks=False,
                     is_d2h_writer=True,
                 )
@@ -750,9 +757,11 @@ class DDRArena:
         self.shared_cohort_ranks = tuple(my_cohort)
         if region is None or sh_buf_i8 is None:
             self._shared_is_pinned = False
+            self._shared_pinned_ptrs = ()
             return False
 
         self._pinned_ranges.extend(sh_pinned)
+        self._shared_pinned_ptrs = tuple(int(sub.data_ptr()) for sub in sh_pinned)
         self._shared_is_pinned = bool(sh_pinned)
         self.is_host_pinned = self.is_host_pinned or self._shared_is_pinned
         self._shared_region = region
@@ -769,6 +778,7 @@ class DDRArena:
         gpu_caches: Mapping[str, torch.Tensor],
         *,
         is_pinned: bool,
+        pinned_ptrs: tuple[int, ...],
         shared_across_ranks: bool,
         is_d2h_writer: bool,
     ) -> None:
@@ -802,6 +812,7 @@ class DDRArena:
                     page_view_2d=page_2d,
                     view_4d=view_4d,
                     is_host_pinned=is_pinned,
+                    pinned_host_ptrs=pinned_ptrs,
                     shared_across_ranks=shared_across_ranks,
                     is_d2h_writer=is_d2h_writer,
                 )

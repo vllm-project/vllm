@@ -13,6 +13,19 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
 
 
 @dataclass(slots=True)
+class RequestLoadSpan:
+    """Contiguous slice `[start_page, end_page)` in `GroupLoadPlan` for one request."""
+
+    req_id: str
+    start_page: int
+    end_page: int
+    history_tokens: int
+    query_tokens: int
+    force_full: bool = True
+    first_logical_block: int = 0
+
+
+@dataclass(slots=True)
 class GroupLoadPlan:
     """Per-GPU-group H2D restore plan for one engine step."""
 
@@ -23,10 +36,15 @@ class GroupLoadPlan:
     partial_h2d_token_ranges: list[tuple[int, int, int, int]] = field(
         default_factory=list
     )
+    request_spans: list[RequestLoadSpan] = field(default_factory=list)
 
     @property
     def is_empty(self) -> bool:
         return not self.src_ddr_blocks and not self.partial_h2d_token_ranges
+
+    @property
+    def has_sparse_spans(self) -> bool:
+        return any(not sp.force_full for sp in self.request_spans)
 
 
 @dataclass(slots=True)
@@ -54,6 +72,7 @@ class LayerwiseOffloadMetadata(KVConnectorMetadata):
     step_seq: int = 0
     group_loads: dict[int, GroupLoadPlan] = field(default_factory=dict)
     group_saves: dict[int, GroupSavePlan] = field(default_factory=dict)
+    scheduled_req_tokens: dict[str, tuple[int, int]] = field(default_factory=dict)
 
     @property
     def has_loads(self) -> bool:

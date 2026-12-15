@@ -170,6 +170,19 @@ def maybe_save_kv_layer(
         target.save_kv_layer(layer_name, cache, attn_metadata)
 
 
+def maybe_notify_indexer_topk_ready(
+    indexer_layer_name: str,
+    topk_indices: torch.Tensor,
+    attn_metadata: object | None = None,
+) -> None:
+    """Imperative notification hook fired when a sparse indexer finishes Top-K."""
+    connector = _active_v1_connector(indexer_only=True)
+    if connector is None:
+        return
+    for target in _targets_for_hook(connector, indexer_only=True):
+        target.on_indexer_topk_ready(indexer_layer_name, topk_indices, attn_metadata)
+
+
 def maybe_transfer_kv_write(func: Callable) -> Callable:
     """Fence slot-reuse / partial-tail restores before writing new KV slots and
     trigger early async KV save immediately after write when supported.
