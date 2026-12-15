@@ -419,7 +419,13 @@ def _compute_cumulative_log_p_kernel(
                     HAS_DRAFT_LOGITS,
                 )
             )
-            log_p = tl.minimum(log_p + (target_logprob - draft_logprob), 0.0)
+            log_ratio = log_p + (target_logprob - draft_logprob)
+            # IEEE minNum maps tl.minimum(NaN, 0.0) to 0.0; reject NaN steps.
+            log_p = tl.where(
+                log_ratio == log_ratio,
+                tl.minimum(log_ratio, 0.0),
+                float("-inf"),
+            )
         tl.store(cumulative_log_p_ptr + logit_idx, log_p)
 
 
@@ -521,7 +527,11 @@ def _compute_local_residual_mass_kernel(
     # Compute the residual mass: max(p_i * M_b(x|x_{<i}) - M_s(x|x_{<i}), 0)
     p = tl.exp(tl.load(cumulative_log_p_ptr + logit_idx - 1).to(tl.float32))
     m_b = tl.exp(target_log_probs)
-    m_s = tl.exp(draft_log_probs)
+    m_s = tl.where(
+        draft_log_probs == draft_log_probs,
+        tl.exp(draft_log_probs),
+        0.0,
+    )
     partial = tl.sum(tl.maximum(p * m_b - m_s, 0.0), axis=0)
     tl.store(
         local_residual_mass_ptr + logit_idx * local_residual_mass_stride + block_idx,
@@ -686,7 +696,14 @@ def _rejection_kernel(
                         HAS_DRAFT_LOGITS,
                     )
                     denom = residual_mass + 1.0 - prefix_joint_ratio
-                    h = tl.where(denom > 0.0, residual_mass / denom, 1.0)
+                    is_nan = (residual_mass != residual_mass) | (
+                        prefix_joint_ratio != prefix_joint_ratio
+                    )
+                    h = tl.where(
+                        is_nan,
+                        0.0,
+                        tl.where(denom > 0.0, residual_mass / denom, 1.0),
+                    )
                 else:
                     h = prefix_joint_ratio
                 accepted_length = tl.where(u <= h, i + 1, accepted_length)
@@ -985,6 +1002,7 @@ def _resample_kernel(
         )
         target_lse = tl.load(target_rejected_logsumexp_ptr + req_idx)
         draft_lse = tl.load(draft_rejected_logsumexp_ptr + req_idx)
+        draft_lse_is_nan = draft_lse != draft_lse
         target_log_probs = target_logits - target_lse
         if USE_BLOCK_VERIFICATION:
             # Block residual is:
@@ -1005,10 +1023,15 @@ def _resample_kernel(
         # The more numerically stable form is:
         #   log(max(exp(a) - exp(b), 0)) = a + log(max(1 - exp(b - a), 0))
         ratio = tl.exp(draft_log_probs - target_log_probs)
+        # Fall back to the target distribution if draft logits are NaN.
         residual_logits = tl.where(
-            ratio < 1.0,
-            target_log_probs + tldevice.log1p(-ratio),
-            float("-inf"),
+            draft_lse_is_nan | (draft_logits != draft_logits),
+            target_logits,
+            tl.where(
+                ratio < 1.0,
+                target_log_probs + tldevice.log1p(-ratio),
+                float("-inf"),
+            ),
         ).to(tl.float32)
     else:
         # One-hot draft. The residual is just the target distribution with

@@ -2026,3 +2026,51 @@ def test_sharded_draft_logits_cache_writes(num_shards: int):
         is_real = owned < max_num_reqs - 1
         expected = cache[slots[owned].long()] * is_real.view(-1, 1, 1)
         assert torch.equal(local_cache, expected)
+
+
+@pytest.mark.parametrize("use_block_verification", [False, True])
+@pytest.mark.parametrize("nan_mode", ["all", "from_step1"])
+def test_nan_draft_logits_rejected_and_resampled_from_target(
+    use_block_verification: bool, nan_mode: str
+):
+    """NaN draft logits are rejected and resampled from the target distribution
+    rather than accepted or collapsed to token 0."""
+    device = DEVICE
+    num_steps = 5
+    num_trials = 16
+    vocab_size = 64
+
+    # Target strongly prefers token 7; token 0 has negligible probability.
+    target_logits_1d = torch.full((vocab_size,), -30.0, device=device)
+    target_logits_1d[7] = 0.0
+    valid_draft_logits_1d = torch.full((vocab_size,), -30.0, device=device)
+    valid_draft_logits_1d[7] = 0.0
+
+    inputs = _build_rejection_sample_inputs(
+        target_logits_1d=target_logits_1d,
+        draft_logits_1d=valid_draft_logits_1d,
+        num_speculative_steps=num_steps,
+        temperature=0.6,
+        num_trials=num_trials,
+    )
+    draft_tokens = inputs["draft_sampled"].view(num_trials, num_steps + 1)
+    if nan_mode == "all":
+        inputs["draft_logits"].fill_(float("nan"))
+        draft_tokens[:, 1:] = 0
+        expected_count = 1
+        expected_tokens = [7]
+    else:
+        inputs["draft_logits"][:, 1:, :].fill_(float("nan"))
+        draft_tokens[:, 1] = 7
+        draft_tokens[:, 2:] = 0
+        expected_count = 2
+        expected_tokens = [7, 7]
+
+    sampled, num_sampled = _rejection_sample(
+        **inputs,
+        num_speculative_steps=num_steps,
+        use_block_verification=use_block_verification,
+    )
+    assert num_sampled.tolist() == [expected_count] * num_trials
+    for row in range(num_trials):
+        assert sampled[row, :expected_count].tolist() == expected_tokens
