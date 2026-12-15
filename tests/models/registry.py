@@ -632,10 +632,7 @@ _EMBEDDING_EXAMPLE_MODELS = {
         trust_remote_code=True,
         hf_overrides={"model_type": "deepseek_v3", "auto_map": None},
     ),
-    "EmbeddingGemma2Model": _HfExamplesInfo(
-        "google/embeddinggemma-2",
-        is_available_online=False,
-    ),
+    "EmbeddingGemma2Model": _HfExamplesInfo("google/embeddinggemma-2"),
     "Gemma2Model": _HfExamplesInfo("BAAI/bge-multilingual-gemma2"),
     "Gemma3TextModel": _HfExamplesInfo("google/embeddinggemma-300m"),
     "GteModel": _HfExamplesInfo("Snowflake/snowflake-arctic-embed-m-v2.0"),
@@ -678,6 +675,7 @@ _EMBEDDING_EXAMPLE_MODELS = {
     ),
     "Qwen2VLForConditionalGeneration": _HfExamplesInfo("vllm/dse-qwen2-2b-mrl-v1"),
     "SiglipModel": _HfExamplesInfo("google/siglip-base-patch16-224"),
+    "Siglip2Model": _HfExamplesInfo("google/siglip2-base-patch16-naflex"),
     "Terratorch": _HfExamplesInfo(
         "ibm-nasa-geospatial/Prithvi-EO-2.0-300M-TL-Sen1Floods11",
         dtype="float16",
@@ -1625,6 +1623,14 @@ _SPECULATIVE_DECODING_EXAMPLE_MODELS = {
         max_num_seqs=16,  # XPress sizes a [max_num_seqs * block, vocab] scratch
     ),
     # [DSpark]
+    "CohereDSparkModel": _HfExamplesInfo(
+        "CohereLabs/North-Mini-Code-1.0-fp8",
+        speculative_model="CohereLabs/North-Mini-Code-1.0-dspark",
+        speculative_method="dspark",
+        num_speculative_tokens=3,
+        max_model_len=1024,
+        use_original_num_layers=True,  # Keep the target layers tapped by the draft.
+    ),
     "DSparkDraftModel": _HfExamplesInfo(
         "deepseek-ai/DeepSeek-V4-Pro-DSpark",
         speculative_model="deepseek-ai/DeepSeek-V4-Pro-DSpark",  # draft in mtp.*
