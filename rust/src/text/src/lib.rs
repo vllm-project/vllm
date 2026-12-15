@@ -15,6 +15,7 @@ pub use backend::{
     DefaultMaxTokens, DynTextBackend, GenerationConfigMode, SamplingHints, SamplingLimits,
     TextBackend,
 };
+pub use beam_search::{BeamSearchParams, PreparedBeamSearch, validate_beam_search_request};
 pub use error::{Error, ErrorKind, LogprobsError, Result, SamplingParamsError, TokenIdsError};
 use futures::Stream;
 pub use lower::{
@@ -35,6 +36,7 @@ use vllm_metrics::{METRICS, RenderRequestType};
 use vllm_tokenizer::DynTokenizer;
 
 pub mod backend;
+mod beam_search;
 mod error;
 mod lower;
 pub mod output;
@@ -207,6 +209,7 @@ pub struct TextLlm {
     /// The `model_name` label of the render metric: the frontend's primary
     /// served name, as for every other frontend metric.
     served_model_name: String,
+    beam_searches: beam_search::BeamSearches,
 }
 
 impl TextLlm {
@@ -227,6 +230,7 @@ impl TextLlm {
             llm,
             processor: TextRequestProcessor::new(backend, max_model_len),
             served_model_name,
+            beam_searches: Default::default(),
         }
     }
 
@@ -369,6 +373,7 @@ impl TextLlm {
 
     /// Abort in-flight requests by their external (user-supplied) request ids.
     pub async fn abort(&self, external_ids: &[String]) -> Result<()> {
+        self.beam_searches.abort(external_ids);
         self.llm.abort(external_ids).await?;
         Ok(())
     }
