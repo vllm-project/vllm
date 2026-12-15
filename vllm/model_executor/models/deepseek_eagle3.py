@@ -19,9 +19,9 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     VocabParallelEmbedding,
 )
 from vllm.model_executor.models.deepseek_v2 import (
-    DeepseekV2ForCausalLM,
     DeepseekV2MLAAttention,
     DeepseekV2MLP,
+    _DeepseekV2ForCausalLMBase,
 )
 from vllm.multimodal.inputs import NestedTensors
 
@@ -271,7 +271,7 @@ class DeepseekV2Eagle3Model(nn.Module):
         return loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)
 
 
-class Eagle3DeepseekV2ForCausalLM(LocalArgmaxMixin, DeepseekV2ForCausalLM):
+class Eagle3DeepseekV2ForCausalLM(LocalArgmaxMixin, _DeepseekV2ForCausalLMBase):
     """Eagle3 speculative decoding model for DeepseekV2/V3."""
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
@@ -321,7 +321,7 @@ class Eagle3DeepseekV2ForCausalLM(LocalArgmaxMixin, DeepseekV2ForCausalLM):
     ) -> torch.Tensor:
         return self.model.embed_input_ids(input_ids)
 
-    def forward(  # type: ignore[override]
+    def forward(
         self,
         input_ids: torch.Tensor,
         positions: torch.Tensor,

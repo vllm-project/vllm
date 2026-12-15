@@ -13,13 +13,13 @@ from vllm.config import (
 )
 from vllm.config.cache import CacheDType
 from vllm.model_executor.layers.attention.mla_attention import (
-    MLAAttention,
     MLACommonBackend,
     MLACommonImpl,
     MLACommonMetadata,
     MLACommonMetadataBuilder,
     QueryLenSupport,
 )
+from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.platforms import current_platform
 from vllm.platforms.interface import DeviceCapability
 from vllm.triton_utils import triton
@@ -111,10 +111,11 @@ class TritonMLAMetadataBuilder(MLACommonMetadataBuilder[MLACommonMetadata]):
         # DCP local sequence lengths are not advanced between draft steps.
         self.supports_draft_decode_metadata_update = self.dcp_world_size == 1
         windows = {
-            layer.sliding_window
+            impl.decode_sliding_window
             for layer in get_layers_from_vllm_config(
-                vllm_config, MLAAttention, layer_names
+                vllm_config, AttentionLayerBase, layer_names
             ).values()
+            if isinstance(impl := getattr(layer, "impl", None), TritonMLAImpl)
         }
         # forward_mqa flattens each request's block to query_len decode rows,
         # and query_len is bounded by the reorder threshold. DCP all-gathers
@@ -127,7 +128,7 @@ class TritonMLAMetadataBuilder(MLACommonMetadataBuilder[MLACommonMetadata]):
             windows.pop() if len(windows) == 1 else None,
         )
 
-    def update_draft_decode_metadata(self, _metadata: MLACommonMetadata) -> None:
+    def update_draft_decode_metadata(self, metadata: MLACommonMetadata) -> None:
         pass
 
 

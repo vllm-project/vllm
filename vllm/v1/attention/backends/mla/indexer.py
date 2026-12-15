@@ -246,7 +246,7 @@ class DeepseekV32IndexerBackend(AttentionBackend):
         return [32, 64, 128]
 
     @staticmethod
-    def get_builder_cls() -> type["DeepseekV32IndexerMetadataBuilder"]:
+    def get_builder_cls() -> type[AttentionMetadataBuilder]:
         return DeepseekV32IndexerMetadataBuilder
 
 
@@ -283,7 +283,7 @@ class KpoolTailBackend(DeepseekV32IndexerBackend):
         return [MultipleOf(1)]
 
     @staticmethod
-    def get_builder_cls() -> type["KpoolTailMetadataBuilder"]:  # type: ignore[override]
+    def get_builder_cls() -> type[AttentionMetadataBuilder]:
         return KpoolTailMetadataBuilder
 
 

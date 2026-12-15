@@ -722,7 +722,7 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
                     checkpoint_state = recurrent_state
                     checkpoint_offsets = checkpoint.checkpoint_offsets
                     checkpoint_state_indices = checkpoint.state_indices
-                    self._checkpoint_exporter.export(
+                    self._checkpoint_exporter.export_conv_window(
                         checkpoint,
                         raw_qkv=mixed_qkv_ns[nd_tok:],
                         conv_state=conv_state,

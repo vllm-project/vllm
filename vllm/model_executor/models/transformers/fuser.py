@@ -30,7 +30,7 @@ logger = init_logger(__name__)
 F = TypeVar("F", bound=BaseFuser)
 
 
-def key(module: nn.Module) -> tuple:
+def _module_key(module: nn.Module) -> tuple:
     """Cache key for `get_fusers`. Considers module type and its immediate children."""
     return (type(module), tuple(name for name, _ in module.named_children()))
 
@@ -50,7 +50,7 @@ FUSERS: tuple[type[BaseFuser], ...] = (
 that leave it alone. A new fuser is added here."""
 
 
-@cached(cache={}, key=key)
+@cached(cache={}, key=_module_key)
 def get_fusers(module: nn.Module) -> list[BaseFuser]:
     """Every fuser that could apply to `module`'s class (cached), in `FUSERS` order."""
     # Projection fusions need >=2 sibling linears; the RMSNorm fusion needs a
@@ -117,20 +117,20 @@ class Fusers(UserDict):
         """Detect the fusers of `module` and its submodules, except `skip`'s."""
         if module is skip:
             return
-        self.data[key(module)] = get_fusers(module)
+        self.data[_module_key(module)] = get_fusers(module)
         for child in module.children():
             self.add(child, skip)
 
-    def __getitem__(self, m: nn.Module) -> list[BaseFuser]:
+    def __getitem__(self, key: nn.Module) -> list[BaseFuser]:
         """The fusers this instance can take, in the order to apply them."""
         chosen: list[BaseFuser] = []
         redefined = False
-        for fuser in self.data.get(key(m), ()):
-            # Only one candidate may rewrite m's forward; take the first
+        for fuser in self.data.get(_module_key(key), ()):
+            # Only one candidate may rewrite forward; take the first
             # (highest-priority) one that validates for this instance.
             if fuser.redefines_forward and redefined:
                 continue
-            if not fuser.validate(m, self.vllm_config):
+            if not fuser.validate(key, self.vllm_config):
                 continue
             redefined = redefined or fuser.redefines_forward
             chosen.append(fuser)

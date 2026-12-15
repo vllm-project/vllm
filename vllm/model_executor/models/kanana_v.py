@@ -41,7 +41,7 @@ from vllm.utils.tensor_schema import TensorSchema, TensorShape
 from vllm.utils.torch_utils import async_tensor_h2d
 
 from .interfaces import MultiModalEmbeddings, SupportsMultiModal, SupportsPP
-from .qwen2_vl import Qwen2VisionTransformer
+from .qwen2_vl import Qwen2VisionTransformerBase
 from .utils import AutoWeightsLoader, init_vllm_registered_model, maybe_prefix
 
 
@@ -259,7 +259,7 @@ class DynamicCAbstractor(nn.Module):
         return x
 
 
-class CustomQwen2VLVE(Qwen2VisionTransformer):
+class CustomQwen2VLVE(Qwen2VisionTransformerBase):
     """Thin wrapper around the Qwen2-VL used as a vision encoder.
 
     This mirrors the original HF-based vision encoder used in Kanana-V, but
@@ -285,7 +285,7 @@ class CustomQwen2VLVE(Qwen2VisionTransformer):
         """Drop-in replacement for the HF `_from_config` constructor."""
         return cls(config)
 
-    def forward(  # type: ignore[override]
+    def forward(
         self,
         pixel_values: torch.Tensor,
         grid_thw: torch.Tensor,

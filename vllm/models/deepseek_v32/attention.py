@@ -11,11 +11,11 @@ from vllm.config import CacheConfig, CUDAGraphMode, VllmConfig
 from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.distributed.parallel_state import get_tp_group
 from vllm.forward_context import get_forward_context
-from vllm.model_executor.layers.attention import MLAAttention
 from vllm.model_executor.layers.attention.attention import get_attention_context
 from vllm.model_executor.layers.attention.kv_transfer_utils import (
     maybe_transfer_kv_layer,
 )
+from vllm.model_executor.layers.attention.mla_attention import MLAAttentionBase
 from vllm.model_executor.layers.layernorm import LayerNorm, RMSNorm
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
@@ -125,7 +125,7 @@ class DeepseekV32Indexer(nn.Module):
         fuse_indexer_wk_weights_proj(self)
 
 
-class DeepseekV32Attention(MLAAttention):
+class DeepseekV32Attention(MLAAttentionBase):
     indexer: "DeepseekV32Indexer | None"
     indexer_cls: "type[DeepseekV32Indexer]" = DeepseekV32Indexer
     supports_pcp_dcp: ClassVar[bool] = True
@@ -332,7 +332,7 @@ class DeepseekV32Attention(MLAAttention):
         if self.indexer is not None:
             self.indexer.process_weights_after_loading()
 
-    def forward(  # type: ignore[override]
+    def forward(
         self,
         positions: torch.Tensor,
         hidden_states: torch.Tensor,

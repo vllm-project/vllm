@@ -658,14 +658,14 @@ class Qwen4ExpPLEDeviceEmbedding(Qwen4ExpPLEEmbedding):
         """Reject prefetch finalization for resident embeddings."""
         raise RuntimeError("Device PLE embedding does not support prefetch")
 
-    def forward(self, ngram_ids: torch.Tensor) -> torch.Tensor:
+    def forward(self, input_: torch.Tensor) -> torch.Tensor:
         """Gather ETP IDs, optionally reduce lookup results, and select local rows."""
-        slot_size, slot_offset = self._get_dp_gather_slot(ngram_ids.shape[0])
-        gathered_ids = self._gather_dp_ids(ngram_ids, slot_size)
+        slot_size, slot_offset = self._get_dp_gather_slot(input_.shape[0])
+        gathered_ids = self._gather_dp_ids(input_, slot_size)
         embeddings = super().forward(gathered_ids)
         return self._select_embeddings(
             embeddings,
-            ngram_ids.shape[0],
+            input_.shape[0],
             slot_offset,
         )
 

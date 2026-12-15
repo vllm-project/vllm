@@ -522,7 +522,7 @@ class Qwen2VisionPatchMerger(nn.Module):
         return out
 
 
-class Qwen2VisionTransformer(nn.Module):
+class Qwen2VisionTransformerBase(nn.Module):
     # Vision checkpoints store qkv pre-fused; merge separate q/k/v into qkv.
     hf_to_vllm_mapper = WeightsMapper(
         orig_to_new_stacked={
@@ -714,6 +714,12 @@ class Qwen2VisionTransformer(nn.Module):
             "max_seqlen": max_seqlen,
         }
 
+    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        loader = AutoWeightsLoader(self)
+        return loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)
+
+
+class Qwen2VisionTransformer(Qwen2VisionTransformerBase):
     def forward(
         self,
         x: torch.Tensor,
@@ -752,10 +758,6 @@ class Qwen2VisionTransformer(nn.Module):
         x = self.merger(x)
 
         return x
-
-    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
-        loader = AutoWeightsLoader(self)
-        return loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)
 
 
 def _create_qwen2vl_field_factory(
@@ -1784,7 +1786,7 @@ class Qwen2VLForConditionalGeneration(
         self.multimodal_config = multimodal_config
 
         with self._mark_tower_model(vllm_config, {"image", "video"}):
-            self.visual = Qwen2VisionTransformer(
+            self.visual: Qwen2VisionTransformer = Qwen2VisionTransformer(
                 config.vision_config,
                 norm_eps=getattr(config, "rms_norm_eps", 1e-6),
                 quant_config=quant_config,

@@ -27,13 +27,16 @@ class HummingLinearKernel(MPLinearKernel):
         return 75
 
     @classmethod
-    def can_implement(cls, c: MPLinearLayerConfig) -> tuple[bool, str | None]:
+    def can_implement(cls, config: MPLinearLayerConfig) -> tuple[bool, str | None]:
         if not current_platform.is_cuda():
             return False, "Humming is only supported on CUDA"
         if not has_humming():
             return False, "Humming is not installed"
-        if c.act_type not in (torch.float16, torch.bfloat16, *_ACT_QUANT_KEYS):
-            return False, f"Activation type ({c.act_type}) not supported by Humming"
+        if config.act_type not in (torch.float16, torch.bfloat16, *_ACT_QUANT_KEYS):
+            return (
+                False,
+                f"Activation type ({config.act_type}) not supported by Humming",
+            )
         return True, None
 
     @classmethod

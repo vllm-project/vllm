@@ -96,7 +96,7 @@ def test_multiproc_executor_worker_termination_timeout(
 
 
 class CustomMultiprocExecutor(MultiprocExecutor):
-    def collective_rpc(  # type: ignore[override]
+    def collective_rpc(
         self,
         method: str | Callable,
         timeout: float | None = None,
@@ -106,7 +106,7 @@ class CustomMultiprocExecutor(MultiprocExecutor):
         unique_reply_rank: int | None = None,
         kv_output_aggregator: KVOutputAggregator | None = None,
         ec_output_aggregator: ECOutputAggregator | None = None,
-    ) -> Any | list[Any] | Future[Any | list[Any]]:
+    ) -> Any:
         # Drop marker to show that this was run
         with open(".marker", "w"):
             ...
@@ -268,6 +268,7 @@ def test_collective_rpc_worker_failure_merges_kv_output(enable_ft):
     future = executor.collective_rpc(
         "sample_tokens", non_block=True, kv_output_aggregator=aggregator
     )
+    assert isinstance(future, Future)
     with pytest.raises(RuntimeError, match="[Ww]orker"):
         future.result()
 

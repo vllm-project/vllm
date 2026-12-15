@@ -2136,7 +2136,7 @@ def test_warmup_cache_install_writes_table(tmp_path, monkeypatch):
     monkeypatch.setattr(kind, "request_params", lambda _: params)
 
     table = {"records": {"op": {"shape": 1}}}
-    kind.install(None, {"autotune_configs_dp0_rank0.json": table})
+    kind.install(ctx=None, payload={"autotune_configs_dp0_rank0.json": table})
     target = tmp_path / config_hash / "autotune_configs_dp0_rank0.json"
     assert json.loads(target.read_text()) == table
 

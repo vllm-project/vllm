@@ -7,7 +7,7 @@ import json
 import time
 from collections.abc import Callable
 from contextlib import nullcontext
-from typing import Any
+from typing import Any, Literal, Never, TypeVar, overload
 
 import numpy as np
 import torch
@@ -28,6 +28,9 @@ from vllm.distributed.parallel_state import (
 from vllm.sequence import IntermediateTensors
 from vllm.v1.executor.uniproc_executor import ExecutorWithExternalLauncher
 from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.worker.worker_base import WorkerBase
+
+_RPCResult = TypeVar("_RPCResult")
 
 
 class ForwardPipelineExecutor(ExecutorWithExternalLauncher):
@@ -40,15 +43,48 @@ class ForwardPipelineExecutor(ExecutorWithExternalLauncher):
 
     supports_pp = True
 
-    def collective_rpc(  # type: ignore[override]
+    @overload
+    def collective_rpc(
         self,
-        method: str | Callable,
+        method: str | Callable[[WorkerBase], _RPCResult],
+        timeout: float | None = None,
+        args: tuple = (),
+        kwargs: dict | None = None,
+        non_block: Literal[False] = False,
+        single_value: bool = False,
+    ) -> list[_RPCResult]: ...
+
+    @overload
+    def collective_rpc(
+        self,
+        method: str | Callable[[WorkerBase], _RPCResult],
+        timeout: float | None = None,
+        args: tuple = (),
+        kwargs: dict | None = None,
+        non_block: Literal[True] = True,
+        single_value: bool = False,
+    ) -> Never: ...
+
+    @overload
+    def collective_rpc(
+        self,
+        method: str | Callable[[WorkerBase], _RPCResult],
         timeout: float | None = None,
         args: tuple = (),
         kwargs: dict | None = None,
         non_block: bool = False,
         single_value: bool = False,
-    ) -> list[Any]:
+    ) -> list[_RPCResult]: ...
+
+    def collective_rpc(
+        self,
+        method: str | Callable[[WorkerBase], _RPCResult],
+        timeout: float | None = None,
+        args: tuple = (),
+        kwargs: dict | None = None,
+        non_block: bool = False,
+        single_value: bool = False,
+    ) -> list[_RPCResult]:
         """Return every worker's result in world-rank order on every process."""
         if non_block or single_value:
             raise NotImplementedError(

@@ -13,7 +13,9 @@ class CompressedTensorsScheme(ABC):
     of different quantization schemes supported by CompressedTensors.
     """
 
-    supports_pre_processed_weights: bool = False
+    @property
+    def supports_pre_processed_weights(self) -> bool:
+        return False
 
     @classmethod
     @abstractmethod

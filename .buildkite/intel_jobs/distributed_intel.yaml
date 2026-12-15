@@ -52,6 +52,12 @@ steps:
   - tests/v1/shutdown
   - tests/v1/worker/test_worker_memory_snapshot.py
   commands:
+    - >-
+      python -c "import torch; assert torch.xpu.device_count() >= 2;
+      assert torch.distributed.is_xccl_available()"
+    - >-
+      pytest -v -s
+      'tests/distributed/test_xpu_broadcast.py::test_xpu_broadcast_tensor_keyword_preserves_world_rank[xccl]'
     - pytest -v -s tests/v1/shutdown -k "not (test_llm_model_error and 2-True) and not (test_async_llm_startup_error and -2)"
   retry:
     automatic:

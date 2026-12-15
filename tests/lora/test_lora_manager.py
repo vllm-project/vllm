@@ -827,7 +827,7 @@ def test_lru_lora_model_manager(default_vllm_config, dist_init, dummy_model, dev
     assert all(x is None for x in manager.lora_index_to_id)
 
     # Add up to capacity
-    assert manager.add_adapter(model_lora1)
+    assert manager.add_adapter(adapter=model_lora1)
     assert manager.add_adapter(model_lora2)
     assert manager.activate_adapter(1)
     assert manager.activate_adapter(2)
@@ -1051,6 +1051,10 @@ def test_lru_cache_worker_adapter_manager(dist_init, dummy_model, device, tmp_pa
     worker_adapter_manager.max_num_batched_tokens = 2
 
     worker_adapter_manager.create_lora_manager(dummy_model, vllm_config)
+
+    assert worker_adapter_manager.add_adapter(
+        adapter_request=LoRARequest("1", 1, dummy_lora_files)
+    )
 
     mapping = LoRAMapping([], [])
     worker_adapter_manager.set_active_adapters(

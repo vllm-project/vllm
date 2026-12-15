@@ -3,8 +3,9 @@
 """Backend for GatedDeltaNet attention."""
 
 import math
+from collections.abc import Callable
 from dataclasses import dataclass, replace
-from typing import Literal
+from typing import Any, Literal, TypeVar, overload
 
 import torch
 
@@ -210,6 +211,29 @@ class GDNAttentionMetadata:
     # convolution kernels that take their layout on the host.
     non_spec_query_lens_cpu: list[int] | None = None
     token_chunk_offset_ptr: torch.Tensor | None = None
+
+
+_MetadataT = TypeVar("_MetadataT", bound=GDNAttentionMetadata)
+
+
+def _call_gdn_build(
+    build_metadata: Callable[..., _MetadataT],
+    common_prefix_len: int,
+    common_attn_metadata: CommonAttentionMetadata,
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+) -> _MetadataT:
+    # The base builder takes fast_build in the third slot. GDN extensions
+    # also use that slot for their optional accepted-token tensor.
+    if args and isinstance(args[0], bool):
+        if len(args) != 1:
+            raise TypeError(
+                "Positional fast_build must be followed by keyword metadata"
+            )
+        return build_metadata(
+            common_prefix_len, common_attn_metadata, fast_build=args[0], **kwargs
+        )
+    return build_metadata(common_prefix_len, common_attn_metadata, *args, **kwargs)
 
 
 class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]):
@@ -433,7 +457,39 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             ),
         )
 
-    def build(  # type: ignore[override]
+    @overload
+    def build(
+        self,
+        common_prefix_len: int,
+        common_attn_metadata: CommonAttentionMetadata,
+        num_accepted_tokens: torch.Tensor | None = None,
+        num_decode_draft_tokens_cpu: torch.Tensor | None = None,
+        fast_build: bool = False,
+    ) -> GDNAttentionMetadata: ...
+
+    @overload
+    def build(
+        self,
+        common_prefix_len: int,
+        common_attn_metadata: CommonAttentionMetadata,
+        fast_build: bool = False,
+        *,
+        num_accepted_tokens: torch.Tensor | None = None,
+        num_decode_draft_tokens_cpu: torch.Tensor | None = None,
+    ) -> GDNAttentionMetadata: ...
+
+    def build(
+        self,
+        common_prefix_len: int,
+        common_attn_metadata: CommonAttentionMetadata,
+        *args: Any,
+        **kwargs: Any,
+    ) -> GDNAttentionMetadata:
+        return _call_gdn_build(
+            self._build_metadata, common_prefix_len, common_attn_metadata, args, kwargs
+        )
+
+    def _build_metadata(
         self,
         common_prefix_len: int,
         common_attn_metadata: CommonAttentionMetadata,

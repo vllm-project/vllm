@@ -16,7 +16,7 @@ class INCLinearMethod(LinearMethodBase):
         self.scheme = scheme
 
     @property
-    def supports_pre_processed_weights(self) -> bool:  # type: ignore[override]
+    def supports_pre_processed_weights(self) -> bool:
         return getattr(self.scheme, "supports_pre_processed_weights", False)
 
     def create_weights(

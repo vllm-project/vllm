@@ -52,7 +52,7 @@ class MarlinFp8LinearKernel(Fp8LinearKernel):
         return None
 
     @classmethod
-    def can_implement(cls, c: Fp8LinearLayerConfig) -> tuple[bool, str | None]:
+    def can_implement(cls, config: Fp8LinearLayerConfig) -> tuple[bool, str | None]:
         return True, None
 
     def __init__(

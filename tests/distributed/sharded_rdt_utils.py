@@ -32,8 +32,8 @@ class Server(_RDTProducerServer):
         super().__init__(**kw)
         self.outstanding: list[tuple[int, ...]] = []
 
-    def _track_free(self, flat, *key):
-        self.outstanding.append(key)
+    def _track_free(self, flat: torch.Tensor, offset: int) -> None:
+        self.outstanding.append((offset,))
 
     def free(self, n: int | None = None) -> None:
         """Ray freed the oldest `n` served buckets (all by default)."""

@@ -64,17 +64,17 @@ class AiterPreshuffledPerTokenFp8LinearKernel(Fp8LinearKernel):
         return kFp8DynamicTokenSym
 
     @classmethod
-    def can_implement(cls, c: Fp8LinearLayerConfig) -> tuple[bool, str | None]:
+    def can_implement(cls, config: Fp8LinearLayerConfig) -> tuple[bool, str | None]:
         is_ptpc = (
-            c.activation_quant_key.scale.group_shape.is_per_token()
-            and c.weight_quant_key.scale.group_shape.is_per_channel()
+            config.activation_quant_key.scale.group_shape.is_per_token()
+            and config.weight_quant_key.scale.group_shape.is_per_channel()
         )
-        if c.weight_shape is None:
+        if config.weight_shape is None:
             return False, "weight_shape is required for Aiter kernels"
-        N, K = c.weight_shape
+        N, K = config.weight_shape
         fp8_dtype = current_platform.fp8_dtype()
 
-        if c.out_dtype is not torch.bfloat16:
+        if config.out_dtype is not torch.bfloat16:
             return False, "requires bfloat16 output dtype."
 
         if not is_ptpc:
@@ -176,16 +176,16 @@ class AiterHipbMMPerTokenFp8LinearKernel(Fp8LinearKernel):
         return kFp8DynamicTokenSym
 
     @classmethod
-    def can_implement(cls, c: Fp8LinearLayerConfig) -> tuple[bool, str | None]:
+    def can_implement(cls, config: Fp8LinearLayerConfig) -> tuple[bool, str | None]:
         is_ptpc = (
-            c.activation_quant_key.scale.group_shape.is_per_token()
-            and c.weight_quant_key.scale.group_shape.is_per_channel()
+            config.activation_quant_key.scale.group_shape.is_per_token()
+            and config.weight_quant_key.scale.group_shape.is_per_channel()
         )
-        if c.weight_shape is None:
+        if config.weight_shape is None:
             return False, "weight_shape is required for Aiter kernels"
-        N, K = c.weight_shape
+        N, K = config.weight_shape
 
-        if c.out_dtype is not torch.bfloat16:
+        if config.out_dtype is not torch.bfloat16:
             return False, "requires bfloat16 output dtype."
 
         if not is_ptpc:
@@ -295,14 +295,14 @@ class AiterPerTokenFp8LinearKernel(Fp8LinearKernel):
         )
 
     @classmethod
-    def can_implement(cls, c: Fp8LinearLayerConfig) -> tuple[bool, str | None]:
+    def can_implement(cls, config: Fp8LinearLayerConfig) -> tuple[bool, str | None]:
         is_ptpc = (
-            c.activation_quant_key.scale.group_shape.is_per_token()
-            and c.weight_quant_key.scale.group_shape.is_per_channel()
+            config.activation_quant_key.scale.group_shape.is_per_token()
+            and config.weight_quant_key.scale.group_shape.is_per_channel()
         )
-        if c.weight_shape is None:
+        if config.weight_shape is None:
             return False, "weight_shape is required for Aiter kernels"
-        N, K = c.weight_shape
+        N, K = config.weight_shape
         fp8_dtype = current_platform.fp8_dtype()
 
         if not is_ptpc:
@@ -314,7 +314,7 @@ class AiterPerTokenFp8LinearKernel(Fp8LinearKernel):
         # Aiter's per-token Gemms perform better than torch only when tuned: CK
         # for (N, K), or Triton (OCP FP8, dynamic activation scales, bfloat16
         # output) for (N, K) at every M up to TRITON_MAX_M.
-        if not (cls._ck_tuned(N, K) or cls._triton_tuned(c, N, K)):
+        if not (cls._ck_tuned(N, K) or cls._triton_tuned(config, N, K)):
             return (
                 False,
                 (
@@ -392,19 +392,19 @@ class AiterTritonPerTensorFp8LinearKernel(ROCmFp8LinearKernel):
         return ROCmFp8LinearKernel.is_supported(compute_capability)
 
     @classmethod
-    def can_implement(cls, c: Fp8LinearLayerConfig) -> tuple[bool, str | None]:
-        if c.weight_shape is None:
+    def can_implement(cls, config: Fp8LinearLayerConfig) -> tuple[bool, str | None]:
+        if config.weight_shape is None:
             return False, "weight_shape is required for Aiter kernels"
-        N, K = c.weight_shape
+        N, K = config.weight_shape
 
-        if c.out_dtype is not torch.bfloat16:
+        if config.out_dtype is not torch.bfloat16:
             return False, "requires bfloat16 output dtype."
 
-        can_implement, reason = ROCmFp8LinearKernel.can_implement(c)
+        can_implement, reason = ROCmFp8LinearKernel.can_implement(config)
         if not can_implement:
             return can_implement, reason
 
-        if not c.activation_quant_key.scale.static:
+        if not config.activation_quant_key.scale.static:
             return False, "requires static activation scales."
 
         # Aiter's Triton Gemm performs better than torch only when it's tuned.

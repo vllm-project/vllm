@@ -58,7 +58,7 @@ from vllm.v1.kv_cache_interface import (
 )
 
 if TYPE_CHECKING:
-    from vllm.model_executor.layers.attention import MLAAttention
+    from vllm.model_executor.layers.attention.mla_attention import MLAAttentionBase
 
 logger = init_logger(__name__)
 
@@ -189,7 +189,7 @@ def _init_kv_cache_quant(
     """Initializes KV cache scaling factors and quantization method.
 
     This helper function sets up the KV cache quantization attributes that are
-    shared between Attention and MLAAttention layers. It initializes scale
+    shared between Attention and MLAAttentionBase layers. It initializes scale
     tensors for query, key, value, and probability, and configures the
     quantization method if applicable.
 
@@ -799,7 +799,7 @@ class Attention(nn.Module, AttentionLayerBase):
 
 def get_attention_context(
     layer_name: str,
-) -> tuple[Any, "Attention | MLAAttention", torch.Tensor, torch.Tensor]:
+) -> tuple[Any, "Attention | MLAAttentionBase", torch.Tensor, torch.Tensor]:
     """Extract attention context for a given layer.
 
     This helper function extracts the attention metadata, attention layer
@@ -812,7 +812,7 @@ def get_attention_context(
         A tuple containing:
         - attn_metadata: Attention metadata for this specific layer, or None if
             no metadata available
-        - attn_layer: The attention layer instance (Attention or MLAAttention)
+        - attn_layer: The attention layer instance (Attention or MLAAttentionBase)
         - kv_cache: The KV cache tensor for current forward pass
         - slot_mapping: The slot mapping for this specific layer
 
@@ -831,7 +831,9 @@ def get_attention_context(
         attn_metadata = attn_metadata_raw[0][layer_name]
     else:
         attn_metadata = attn_metadata_raw
-    attn_layer: Attention | MLAAttention = forward_context.no_compile_layers[layer_name]
+    attn_layer: Attention | MLAAttentionBase = forward_context.no_compile_layers[
+        layer_name
+    ]
     kv_cache = attn_layer.kv_cache
     slot_mapping = forward_context.slot_mapping
     assert isinstance(slot_mapping, dict), (

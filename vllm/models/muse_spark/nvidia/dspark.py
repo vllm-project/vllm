@@ -41,7 +41,7 @@ from vllm.models.muse_spark.common.layers import (
     materialize_residual_path_constants,
 )
 from vllm.models.muse_spark.nvidia.model import (
-    MuseSparkDecoderLayer,
+    _MuseSparkDecoderLayerBase,
     gather_columns,
 )
 from vllm.models.muse_spark.nvidia.specialized_decode.runtime import decode_backend
@@ -115,7 +115,7 @@ def _draft_logits_values(speculator: "DSparkSpeculator") -> torch.Tensor | None:
     return cache.values
 
 
-class MuseSparkDSparkDecoderLayer(MuseSparkDecoderLayer):
+class MuseSparkDSparkDecoderLayer(_MuseSparkDecoderLayerBase):
     """Dense Muse layer with the draft's materialized, gated FP32 residual."""
 
     def __init__(self, vllm_config: VllmConfig, prefix: str = "") -> None:
@@ -123,7 +123,6 @@ class MuseSparkDSparkDecoderLayer(MuseSparkDecoderLayer):
         # The draft stream stays replicated even when the target runs SP.
         if getattr(self, "is_sequence_parallel", False):
             self.is_sequence_parallel = False
-            self.is_sequence_parallel_input = False
             self.self_attn.is_sequence_parallel_output = False
             self.self_attn.o_proj.reduce_results = True
         config = vllm_config.model_config.hf_config
@@ -133,7 +132,7 @@ class MuseSparkDSparkDecoderLayer(MuseSparkDecoderLayer):
                 "Muse Spark DSpark layers must share their positional mode"
             )
 
-    def forward(  # type: ignore[override]
+    def forward(
         self,
         positions: torch.Tensor,
         hidden_states: torch.Tensor,

@@ -183,14 +183,14 @@ class CPUFp8PerTensorLinearKernel(Fp8LinearKernel):
         return None
 
     @classmethod
-    def can_implement(cls, c: Fp8LinearLayerConfig) -> tuple[bool, str | None]:
-        if not c.weight_quant_key.scale.group_shape.is_per_tensor():
+    def can_implement(cls, config: Fp8LinearLayerConfig) -> tuple[bool, str | None]:
+        if not config.weight_quant_key.scale.group_shape.is_per_tensor():
             return False, "requires a per-tensor weight scale."
-        if not c.activation_quant_key.scale.group_shape.is_per_tensor():
+        if not config.activation_quant_key.scale.group_shape.is_per_tensor():
             return False, "requires a per-tensor activation scale."
-        if c.out_dtype not in (torch.bfloat16, torch.float32):
+        if config.out_dtype not in (torch.bfloat16, torch.float32):
             return False, "Only bfloat16/float32 output dtype supported."
-        n = c.weight_shape[0]
+        n = config.weight_shape[0]
         if n % 32 != 0:
             # The AMX tinygemm kernel tiles N in chunks of 32 and cannot
             # handle a remainder tile smaller than that.
@@ -269,15 +269,15 @@ class CPUFp8ChannelWiseLinearKernel(CPUFp8PerTensorLinearKernel):
     """
 
     @classmethod
-    def can_implement(cls, c: Fp8LinearLayerConfig) -> tuple[bool, str | None]:
+    def can_implement(cls, config: Fp8LinearLayerConfig) -> tuple[bool, str | None]:
         # A per-tensor key is accepted too: the kernel takes a scalar or a
         # per-channel scale (W8A16 schemes expand per-tensor scales).
-        weight_gs = c.weight_quant_key.scale.group_shape
+        weight_gs = config.weight_quant_key.scale.group_shape
         if not (weight_gs.is_per_channel() or weight_gs.is_per_tensor()):
             return False, "requires a per-channel or per-tensor weight scale."
-        if c.out_dtype != torch.bfloat16:
+        if config.out_dtype != torch.bfloat16:
             return False, "Only bfloat16 output dtype supported."
-        n = c.weight_shape[0]
+        n = config.weight_shape[0]
         if n % 32 != 0:
             return False, f"requires weight output dim (N={n}) to be a multiple of 32."
         return True, None
@@ -331,8 +331,8 @@ class CPUFp8W8A16BlockLinearKernel(CPUFp8PerTensorLinearKernel):
     """
 
     @classmethod
-    def can_implement(cls, c: Fp8LinearLayerConfig) -> tuple[bool, str | None]:
-        weight_gs = c.weight_quant_key.scale.group_shape
+    def can_implement(cls, config: Fp8LinearLayerConfig) -> tuple[bool, str | None]:
+        weight_gs = config.weight_quant_key.scale.group_shape
         if weight_gs.col != _BLOCK_SIZE_K:
             return False, (
                 f"requires K-dimension block size of {_BLOCK_SIZE_K}, "
@@ -344,9 +344,9 @@ class CPUFp8W8A16BlockLinearKernel(CPUFp8PerTensorLinearKernel):
                 f"of 32, got {weight_gs.row}."
             )
         # fp8_scaled_mm_cpu takes bf16/fp16 input and outputs the input dtype.
-        if c.out_dtype not in (torch.bfloat16, torch.float16):
+        if config.out_dtype not in (torch.bfloat16, torch.float16):
             return False, "Only bfloat16/float16 output dtype supported."
-        if c.input_dtype != c.out_dtype:
+        if config.input_dtype != config.out_dtype:
             return False, "requires the same input and output dtype."
         return True, None
 

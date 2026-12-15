@@ -141,7 +141,7 @@ class KimiK3ROCmKDAMetadataBuilder(GDNAttentionMetadataBuilder):
             return None
         return max_decode_query_len(vllm_config)
 
-    def build(  # type: ignore[override]
+    def _build_metadata(
         self,
         common_prefix_len: int,
         common_attn_metadata: CommonAttentionMetadata,
@@ -149,7 +149,7 @@ class KimiK3ROCmKDAMetadataBuilder(GDNAttentionMetadataBuilder):
         num_decode_draft_tokens_cpu: torch.Tensor | None = None,
         fast_build: bool = False,
     ) -> GDNAttentionMetadata:
-        attn_metadata = super().build(
+        attn_metadata = super()._build_metadata(
             common_prefix_len,
             common_attn_metadata,
             num_accepted_tokens,

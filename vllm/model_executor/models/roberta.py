@@ -249,12 +249,12 @@ class BgeM3EmbeddingModel(RobertaEmbeddingModel):
             }
         )
 
-    def load_weights(self, all_weights: Iterable[tuple[str, torch.Tensor]]):
-        secondary, weights = filter_secondary_weights(
-            all_weights, self.secondary_weight_prefixes
+    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]):
+        secondary, primary = filter_secondary_weights(
+            weights, self.secondary_weight_prefixes
         )
 
-        super().load_weights(weights)
+        super().load_weights(primary)
 
         params_dict = dict(self.named_parameters())
 

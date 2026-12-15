@@ -1103,7 +1103,9 @@ class MuseSparkAttention(nn.Module):
         return output
 
 
-class MuseSparkDecoderLayer(nn.Module):
+class _MuseSparkDecoderLayerBase(nn.Module):
+    """Shared initialization for the target and DSpark decoder layers."""
+
     moe_cls = MuseSparkMoE
 
     def __init__(
@@ -1235,6 +1237,8 @@ class MuseSparkDecoderLayer(nn.Module):
             self.add_attn = MuseSparkResidualConnection()
             self.add_ffn = MuseSparkResidualConnection()
 
+
+class MuseSparkDecoderLayer(_MuseSparkDecoderLayerBase):
     def forward(
         self,
         positions: torch.Tensor,
@@ -1473,12 +1477,13 @@ class MuseSparkModel(LlamaModel):
         hidden_states = self.embed_tokens(input_ids)
         return self.tok_embeddings_norm(hidden_states, out_dtype=self.residual_dtype)
 
-    def forward(  # type: ignore[override]
+    def forward(
         self,
         input_ids: torch.Tensor | None,
         positions: torch.Tensor,
         intermediate_tensors: IntermediateTensors | None,
         inputs_embeds: torch.Tensor | None = None,
+        **extra_layer_kwargs: object,
     ) -> torch.Tensor | IntermediateTensors | tuple[torch.Tensor, list[torch.Tensor]]:
         if get_pp_group().is_first_rank:
             if inputs_embeds is not None:
@@ -1497,7 +1502,7 @@ class MuseSparkModel(LlamaModel):
         if get_pp_group().is_first_rank:
             self._maybe_add_hidden_state(aux_hidden_states, self.start_layer, x, None)
         mono_out = None
-        if self.mono is not None:
+        if self.mono is not None and not extra_layer_kwargs:
             mono_out = self.mono.try_forward(self, positions, x, aux_hidden_states)
         shard = None
         if (
@@ -1513,7 +1518,10 @@ class MuseSparkModel(LlamaModel):
             self.layers[self.start_layer : self.end_layer] if mono_out is None else [],
             start=self.start_layer,
         ):
-            x = layer(positions, x, shard)
+            if extra_layer_kwargs:
+                x = layer(positions, x, shard, **extra_layer_kwargs)
+            else:
+                x = layer(positions, x, shard)
             if not self.fuse_across_layers and isinstance(x, MuseSparkResidualStream):
                 x = norm_then_gated_residual(x)
             if idx + 1 in self.aux_hidden_state_layers:

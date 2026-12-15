@@ -8,6 +8,7 @@ import uuid
 from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
 from functools import partial
+from typing import Literal, Never, overload
 from unittest.mock import MagicMock, PropertyMock, call, patch
 
 import pytest
@@ -316,7 +317,26 @@ def test_engine_core_concurrent_batches():
             # Create a thread pool with a single worker
             self.thread_pool = ThreadPoolExecutor(max_workers=1)
 
-        def execute_model(  # type: ignore[override]
+        @overload
+        def execute_model(
+            self,
+            scheduler_output: SchedulerOutput,
+            non_block: Literal[False] = False,
+        ) -> Never: ...
+
+        @overload
+        def execute_model(
+            self,
+            scheduler_output: SchedulerOutput,
+            non_block: Literal[True] = True,
+        ) -> Future[ModelRunnerOutput | None]: ...
+
+        @overload
+        def execute_model(
+            self, scheduler_output: SchedulerOutput, non_block: bool
+        ) -> Future[ModelRunnerOutput | None]: ...
+
+        def execute_model(
             self,
             scheduler_output: SchedulerOutput,
             non_block: bool = False,
@@ -334,11 +354,30 @@ def test_engine_core_concurrent_batches():
             # Use the thread pool instead of creating a new thread
             return self.thread_pool.submit(_execute)
 
-        def sample_tokens(  # type: ignore[override]
+        @overload
+        def sample_tokens(
+            self,
+            grammar_output: GrammarOutput | None,
+            non_block: Literal[False] = False,
+        ) -> Never: ...
+
+        @overload
+        def sample_tokens(
+            self,
+            grammar_output: GrammarOutput | None,
+            non_block: Literal[True] = True,
+        ) -> Future[ModelRunnerOutput | None]: ...
+
+        @overload
+        def sample_tokens(
+            self, grammar_output: GrammarOutput | None, non_block: bool
+        ) -> Future[ModelRunnerOutput | None]: ...
+
+        def sample_tokens(
             self,
             grammar_output: GrammarOutput | None,
             non_block: bool = False,
-        ) -> Future[ModelRunnerOutput]:
+        ) -> Future[ModelRunnerOutput | None]:
             """Make sample_tokens non-blocking."""
             # DummyExecutor used only for testing async case.
             assert non_block

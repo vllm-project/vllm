@@ -2289,7 +2289,7 @@ class _DummyTrainerEngine(TrainerWeightTransferEngine):
     """Minimal concrete trainer engine to exercise base-class + factory."""
 
     @classmethod
-    def trainer_init(cls, init_info, *, client, source):  # type: ignore[override]
+    def trainer_init(cls, init_info, *, client, source=None):
         return cls(client=client, source=source)
 
     def send_weights(self):
@@ -2778,16 +2778,19 @@ def test_nccl_trainer_init_ships_worker_init_info(monkeypatch, packed, use_load_
     }
 
 
+@pytest.mark.parametrize("use_load_plan", [False, True])
 @pytest.mark.parametrize("rank", [0, 1])
-def test_nccl_trainer_init_dispatches_subclass_hooks_only_on_sender(rank):
+def test_nccl_trainer_init_dispatches_subclass_hooks_only_on_sender(
+    rank, use_load_plan
+):
     group = object()
     calls = []
 
     class Trainer(NCCLTrainerWeightTransferEngine):
         @classmethod
-        def _build_worker_init_payload(cls, init_info):  # type: ignore[override]
+        def _build_worker_init_payload(cls, init_info, *, metadata=None):
             calls.append(("payload", cls, init_info))
-            payload = super()._build_worker_init_payload(init_info)
+            payload = super()._build_worker_init_payload(init_info, metadata=metadata)
             payload["master_port"] += 1
             return payload
 
@@ -2796,11 +2799,17 @@ def test_nccl_trainer_init_dispatches_subclass_hooks_only_on_sender(rank):
             self.model_update_group = group
 
     init_info = NCCLTrainerInitInfo(
-        master_address="127.0.0.1", master_port=29500, world_size=3, rank=rank
+        master_address="127.0.0.1",
+        master_port=29500,
+        world_size=3,
+        rank=rank,
+        use_load_plan=use_load_plan,
     )
     client = RecordingClient()
     engine = Trainer.trainer_init(
-        init_info, client=client, source=ModuleSource(_module_with())
+        init_info,
+        client=client,
+        source=ModuleSource(_module_with(("w", torch.zeros(2)))),
     )
 
     assert type(engine) is Trainer
@@ -2811,6 +2820,10 @@ def test_nccl_trainer_init_dispatches_subclass_hooks_only_on_sender(rank):
         ]
         assert client.last_init_info is not None
         assert client.last_init_info["master_port"] == 29501
+        if use_load_plan:
+            assert client.last_init_info["metadata"] == [("w", "float32", [2])]
+        else:
+            assert "metadata" not in client.last_init_info
         assert engine.model_update_group is group
     else:
         assert calls == []

@@ -9,7 +9,7 @@ from torch._higher_order_ops.auto_functionalize import auto_functionalized
 from vllm._aiter_ops import rocm_aiter_ops
 from vllm.config import VllmConfig, get_layers_from_vllm_config
 from vllm.logger import init_logger
-from vllm.model_executor.layers.attention.mla_attention import MLAAttention
+from vllm.model_executor.layers.attention.mla_attention import MLAAttentionBase
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
     get_fp8_min_max,
@@ -43,7 +43,7 @@ class MLAAttnFp8StaticQuantPattern(
     it with MLA attention(output_scale=scale, output=fp8_buffer).
     """
 
-    def __init__(self, layer: MLAAttention, dtype: torch.dtype) -> None:
+    def __init__(self, layer: MLAAttentionBase, dtype: torch.dtype) -> None:
         self._layer_name = layer.layer_name
         self._num_heads = layer.num_heads
         self._v_head_dim = layer.v_head_dim
@@ -191,7 +191,7 @@ class MLAAttnFp8StaticQuantPattern(
 class RocmMLAAttnFp8StaticQuantPattern(MLAAttnFp8StaticQuantPattern):
     """Fuse AITER static quantization while preserving its scale output."""
 
-    def __init__(self, layer: MLAAttention, dtype: torch.dtype) -> None:
+    def __init__(self, layer: MLAAttentionBase, dtype: torch.dtype) -> None:
         super().__init__(layer, dtype)
         self._quant_matcher = MatcherQuantFP8(
             kFp8StaticTensorSym, match_rocm_aiter=True
@@ -220,7 +220,7 @@ class MLAAttnNvfp4QuantPattern(
     output=fp4_buffer).
     """
 
-    def __init__(self, layer: MLAAttention, dtype: torch.dtype) -> None:
+    def __init__(self, layer: MLAAttentionBase, dtype: torch.dtype) -> None:
         self._layer_name = layer.layer_name
         self._num_heads = layer.num_heads
         self._v_head_dim = layer.v_head_dim
@@ -409,7 +409,7 @@ class MLAAttnFp8GroupQuantPattern(
 
     def __init__(
         self,
-        layer: MLAAttention,
+        layer: MLAAttentionBase,
         dtype: torch.dtype,
         quant_key: QuantKey,
         has_col_major_scales: bool,
@@ -616,7 +616,7 @@ class RocmAiterMLAAttnFp8GroupQuantPattern(MLAAttnFp8GroupQuantPattern):
     input and the replacement allocates the block-scale buffer.
     """
 
-    def __init__(self, layer: MLAAttention, dtype: torch.dtype) -> None:
+    def __init__(self, layer: MLAAttentionBase, dtype: torch.dtype) -> None:
         super().__init__(layer, dtype, kFp8Dynamic128Sym, False, False, False)
         self._quant_matcher = MatcherQuantFP8(kFp8Dynamic128Sym, match_rocm_aiter=True)
 
@@ -731,7 +731,7 @@ class MLAAttnQuantFusionPass(VllmFusionPatternMatcherPass):
         super().__init__(config, "mla_attn_quant_fusion")
 
         dtype = config.model_config.dtype
-        layers = list(get_layers_from_vllm_config(config, MLAAttention).values())
+        layers = list(get_layers_from_vllm_config(config, MLAAttentionBase).values())
 
         if len(layers) == 0:
             logger.warning(
