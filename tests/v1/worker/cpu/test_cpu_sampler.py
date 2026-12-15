@@ -732,6 +732,59 @@ def test_cpu_watermark_sampler_skips_only_incomplete_rows() -> None:
     assert batch[1] == complete_alone[0]
 
 
+@pytest.mark.parametrize(
+    ("tokens", "expect_skip_mask"),
+    [([9, 1, 2], False), ([9, 1], True)],
+)
+def test_cpu_watermark_sampler_skip_mask_only_when_rows_skip(
+    monkeypatch: pytest.MonkeyPatch,
+    tokens: list[int],
+    expect_skip_mask: bool,
+) -> None:
+    # Width-2 context: [9, 1, 2] gives a complete [1, 2], [9, 1] an incomplete
+    # [-1, 1]. A skip_mask makes the base Watermarker.sample sample twice.
+    req_states = _make_req_states(tokens, prompt_len=1)
+    req_idx = req_states.req_id_to_index["req"]
+    sampler = CPUWatermarkSampler(
+        GumbelWatermarker(key=42, context_width=2),
+        vllm_config=VllmConfig(),
+        max_num_reqs=4,
+        vocab_size=VOCAB_SIZE,
+        device=torch.device("cpu"),
+        req_states=req_states,
+        deduplicate_contexts="none",
+    )
+    sampler.add_request(
+        req_idx, SamplingParams(temperature=1.0, seed=7, watermarking=True)
+    )
+    skip_masks = []
+    watermarker_sample = sampler.watermarker.sample
+
+    def spy(*args, skip_mask=None, **kwargs):
+        skip_masks.append(skip_mask)
+        return watermarker_sample(*args, skip_mask=skip_mask, **kwargs)
+
+    monkeypatch.setattr(sampler.watermarker, "sample", spy)
+    idx_mapping = torch.tensor([req_idx], dtype=torch.int64)
+    pos = len(tokens)
+    sampler.sample(
+        torch.linspace(-1, 1, VOCAB_SIZE).unsqueeze(0),
+        idx_mapping,
+        idx_mapping,
+        idx_mapping.numpy(),
+        torch.tensor([pos], dtype=torch.int64),
+        torch.tensor([1], dtype=torch.int32),
+        torch.tensor([0], dtype=torch.int32),
+        np.full(1, pos, dtype=np.int64),
+    )
+
+    assert len(skip_masks) == 1
+    if expect_skip_mask:
+        assert skip_masks[0] is not None and skip_masks[0].tolist() == [True]
+    else:
+        assert skip_masks[0] is None
+
+
 def test_cpu_watermark_sampler_handles_mixed_rows() -> None:
     req_states = CPURequestState(
         max_num_reqs=4,
