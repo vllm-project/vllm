@@ -272,9 +272,11 @@ steps:
   - vllm/models/ergo/configs.py
   - vllm/model_executor/layers/quantization/utils/mxfp8_utils.py
   - vllm/model_executor/layers/fused_moe/experts/rocm_aiter_moe.py
+  - vllm/model_executor/layers/fused_moe/oracle/mxfp4.py
   - vllm/model_executor/layers/fused_moe/post_expert_norm.py
   - vllm/model_executor/layers/attention/attention.py
   - vllm/config/kernel.py
+  - vllm/config/quantization.py
   - vllm/config/compilation.py
   - vllm/v1/worker/gpu/cudagraph_utils.py
   - vllm/v1/worker/gpu/model_states/
@@ -282,11 +284,18 @@ steps:
   - vllm/model_executor/model_loader/reload/
   - tests/models/common/specialized_decode/reference.py
   - tests/models/ergo/amd/mono_reference.py
+  - tests/models/ergo/amd/test_mono_host.py
   - tests/models/ergo/amd/test_mono_launch.py
   - tests/models/ergo/amd/test_mono_numerics.py
   - tests/models/ergo/amd/test_mono_layers.py
   - tests/models/ergo/amd/test_mono_model.py
   commands:
+  # the host checks that need AITER or FlyDSL (not in the CPU image, where
+  # the ":cpu: Ergo ROCm MonoKernel (host)" step skips them): the expert
+  # layout against AITER's shuffle, and the compile-only builds
+  - >-
+    pytest -v -s tests/models/ergo/amd/test_mono_host.py
+    -k "aiters_shuffle or scratch_and_peer or unbuildable or launch_compiles"
   # one layer launch against a float64 reference of the layer
   - pytest -v -s tests/models/ergo/amd/test_mono_launch.py
   # one launch, stage by stage, against vLLM's own ops; graph replay
