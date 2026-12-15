@@ -47,7 +47,6 @@ from vllm.distributed.weight_transfer import (
 )
 from vllm.distributed.weight_transfer.base import (
     TrainerInitInfo,
-    WeightTransferEngine,
     WeightTransferInitRequest,
     WeightTransferUpdateRequest,
 )
@@ -781,7 +780,7 @@ def trainer_broadcast_tensor(
     # Create and broadcast the tensor
     dtype = getattr(torch, tensor_dtype)
     tensor_to_send = torch.ones(tensor_shape, dtype=dtype, device=device)
-    comm.broadcast(tensor_to_send, src=0, stream=torch.cuda.current_stream())
+    comm.broadcast(tensor_to_send, src=0, stream=torch.accelerator.current_stream())
     torch.accelerator.synchronize()
 
     return True
@@ -1220,8 +1219,8 @@ def test_sparse_nccl_checkpoint_chunks_to_ep_local_experts_cpu(monkeypatch):
         def finish_weight_update(self):
             self.order.append("finish")
 
-    monkeypatch.setattr(torch.cuda, "current_stream", lambda *_, **__: None)
-    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(torch.accelerator, "current_stream", lambda *_, **__: None)
+    monkeypatch.setattr(torch.accelerator, "is_available", lambda: False)
     monkeypatch.setattr(torch.accelerator, "device_index", lambda *_: nullcontext())
 
     client = CaptureClient()
@@ -1350,8 +1349,8 @@ def _replay_sparse_patches(monkeypatch, patches, batch_bytes):
         batch_bytes,
         raising=False,
     )
-    monkeypatch.setattr(torch.cuda, "current_stream", lambda *_, **__: None)
-    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(torch.accelerator, "current_stream", lambda *_, **__: None)
+    monkeypatch.setattr(torch.accelerator, "is_available", lambda: False)
     monkeypatch.setattr(torch.accelerator, "device_index", lambda *_: nullcontext())
 
     client = RecordingClient()
@@ -2515,47 +2514,6 @@ class TestParamMetaOwnership:
                 metadata = wrap(lambda self: [])
 
 
-class TestDeferredProcessingContract:
-    """`defers_processing` and `drain_pending` are two halves of one contract: a
-    caller that takes over the update tail (running its own
-    `finalize_layerwise_reload` instead of going through `finish_weight_update`)
-    reads the flag and calls the method. Both must be answerable on any engine, or
-    that caller ends up reaching through a getattr."""
-
-    def _engines(self):
-        registry = dict(WeightTransferEngineFactory._registry)
-        # ModelExpress and Connex are optional, separately installed packages,
-        # but their backends are always registered. Skip each one whose
-        # package is missing.
-        for name, package in (("modelexpress", "modelexpress"), ("connex", "connex")):
-            if importlib.util.find_spec(package) is None:
-                registry.pop(name)
-        return {name: loader() for name, loader in registry.items()}
-
-    def test_every_engine_declares_whether_it_defers(self):
-        for name, cls in self._engines().items():
-            assert isinstance(cls.defers_processing, bool), name
-
-    def test_every_engine_can_be_drained(self):
-        """The default is a no-op, so a caller never has to check whether the
-        method exists before calling it."""
-        for name, cls in self._engines().items():
-            assert callable(cls.drain_pending), name
-
-    def test_the_default_is_not_to_defer(self):
-        assert WeightTransferEngine.defers_processing is False
-
-    def test_a_synchronous_engine_drains_as_a_no_op(self):
-        engine = object.__new__(WeightTransferEngineFactory._registry["nccl"]())
-        engine.drain_pending()  # must not raise, and must not need any state
-
-    def test_the_rdt_engine_defers_and_overrides_the_drain(self):
-        """The one engine the contract exists for."""
-        cls = WeightTransferEngineFactory._registry["sharded_rdt"]()
-        assert cls.defers_processing is True
-        assert cls.drain_pending is not WeightTransferEngine.drain_pending
-
-
 class TestTrainerFactory:
     """WeightTransferTrainerFactory registry mechanics."""
 
@@ -3035,7 +2993,7 @@ def test_nccl_worker_reuses_metadata_per_model(monkeypatch):
         master_address="127.0.0.1", master_port=29500, rank_offset=2, world_size=3
     )
     engine.init_transfer_engine(init_info)
-    monkeypatch.setattr(torch.cuda, "current_stream", MagicMock())
+    monkeypatch.setattr(torch.accelerator, "current_stream", MagicMock())
 
     def update(model, src, name=None, shape=None):
         engine.set_weight_update_target(model, None)
@@ -3105,7 +3063,7 @@ def _mock_group_engine(source, monkeypatch, **kwargs):
         client=RecordingClient(), source=source, packed=False, **kwargs
     )
     engine.model_update_group = MagicMock(rank=0)
-    monkeypatch.setattr(torch.cuda, "current_stream", MagicMock())
+    monkeypatch.setattr(torch.accelerator, "current_stream", MagicMock())
     return engine
 
 
@@ -3286,7 +3244,7 @@ def test_nccl_trainer_send_weights_raises_instead_of_hanging(monkeypatch):
         client=_BlockingClient(), source=_FailingSource(), packed=False
     )
     engine.model_update_group = MagicMock(rank=0)
-    monkeypatch.setattr(torch.cuda, "current_stream", MagicMock())
+    monkeypatch.setattr(torch.accelerator, "current_stream", MagicMock())
 
     started = time.perf_counter()
     try:
@@ -3385,7 +3343,7 @@ def test_sparse_nccl_trainer_send_weights_drives_client_in_order(monkeypatch):
     engine.model_update_group.device = torch.device("cpu")
     # The group is a mock, so the stream is just a handle it is handed (and a
     # handle _post_send_sync can synchronize).
-    monkeypatch.setattr(torch.cuda, "current_stream", MagicMock())
+    monkeypatch.setattr(torch.accelerator, "current_stream", MagicMock())
 
     engine.send_weights([_sparse_patch()])
 
@@ -3804,3 +3762,84 @@ def test_plugin_does_not_replace_native_backend(mx_client):
     register_plugin_weight_transfer_engine()
     assert WeightTransferEngineFactory._registry["modelexpress"] is native_loader
     assert type(_make_modelexpress_engine()) is ModelExpressWeightTransferEngine
+
+
+def test_deprecated_deferral_and_layer_groups_still_answer():
+    from vllm.distributed.weight_transfer.base import layerwise_groups
+
+    engine = object.__new__(WeightTransferEngineFactory._registry["nccl"]())
+    assert engine.defers_processing is False
+    with pytest.warns(DeprecationWarning):
+        engine.drain_pending()
+    names = ["embed", "model.layers.1.w", "model.layers.0.w", "norm"]
+    with pytest.warns(DeprecationWarning):
+        groups = layerwise_groups(names)
+    assert groups == [["embed"], ["model.layers.0.w"], ["model.layers.1.w"], ["norm"]]
+
+
+def test_inproc_receive_weights_clones_only_on_layerwise_fallback(monkeypatch):
+    from vllm.distributed.weight_transfer.inproc_engine import (
+        InprocWeightTransferEngine,
+        InprocWeightTransferUpdateInfo,
+    )
+
+    monkeypatch.setattr("vllm.envs.VLLM_ENABLE_V1_MULTIPROCESSING", False)
+
+    def _make_engine(direct: bool) -> tuple[InprocWeightTransferEngine, list]:
+        buffered: list[tuple[str, torch.Tensor]] = []
+
+        class _DummyModel(torch.nn.Module):
+            def load_weights(self, weights):
+                for name, tensor in weights:
+                    buffered.append((name, tensor))
+
+        model = _DummyModel()
+        if direct:
+            model._ckpt_param_names = frozenset()
+
+        vllm_config = create_mock_vllm_config()
+        vllm_config.parallel_config.distributed_executor_backend = "external_launcher"
+        engine = InprocWeightTransferEngine(
+            config=WeightTransferConfig(backend="inproc"),
+            vllm_config=vllm_config,
+            device=torch.device("cpu"),
+            model=model,
+        )
+        return engine, buffered
+
+    # Layerwise fallback: a trainer iterator reusing a single staging buffer
+    # across pulls must not corrupt tensors buffered by layerwise reload.
+    layerwise_engine, layerwise_buffered = _make_engine(direct=False)
+    staging = torch.empty(4, dtype=torch.float32)
+
+    def _reused_buffer_iter():
+        for idx, value in enumerate((1.0, 2.0, 3.0)):
+            staging.fill_(value)
+            yield f"layer.{idx}.weight", staging
+
+    layerwise_engine.receive_weights(
+        InprocWeightTransferUpdateInfo(weights=_reused_buffer_iter())
+    )
+    assert [name for name, _ in layerwise_buffered] == [
+        "layer.0.weight",
+        "layer.1.weight",
+        "layer.2.weight",
+    ]
+    for expected, (_, tensor) in zip((1.0, 2.0, 3.0), layerwise_buffered):
+        assert tensor.data_ptr() != staging.data_ptr()
+        assert torch.equal(tensor, torch.full((4,), expected))
+
+    # Direct reload: tensors are passed by reference without extra copies.
+    direct_engine, direct_buffered = _make_engine(direct=True)
+    source_tensors = [
+        ("layer.0.weight", torch.ones(4)),
+        ("layer.1.weight", torch.full((4,), 2.0)),
+    ]
+    direct_engine.receive_weights(
+        InprocWeightTransferUpdateInfo(weights=iter(source_tensors))
+    )
+    for (exp_name, exp_tensor), (got_name, got_tensor) in zip(
+        source_tensors, direct_buffered
+    ):
+        assert got_name == exp_name
+        assert got_tensor.data_ptr() == exp_tensor.data_ptr()
