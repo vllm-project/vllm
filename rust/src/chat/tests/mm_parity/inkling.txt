@@ -1,0 +1,20 @@
+model: thinkingmachines/Inkling-Small
+dtype: float32
+
+## images
+prompt (1038 tokens): 200002 200004 133850 6942 3211 25 220 15 13 24 200010 200000 200005 200054*792 200010 200000 200005 200054*221 200010 200000 200004 61443 290 5049 13 200010 200001
+feature 0: image at 13+792 (792 embeds: 1*792)
+  num_patches: batched cpu=true I64 [] sha256:67e1fe8a6d4779adadfe37ab = [792]
+  pixel_values: flat dim=0 slices=[Slice(SliceSpec { start: Some(0), stop: Some(792), step: None })] cpu=false F32 [792, 2, 40, 40, 3] sha256:2388c461ee6deefcca31fccb
+feature 1: image at 808+221 (221 embeds: 1*221)
+  num_patches: batched cpu=true I64 [] sha256:24e2745016324ef02cf5c748 = [221]
+  pixel_values: flat dim=0 slices=[Slice(SliceSpec { start: Some(0), stop: Some(221), step: None })] cpu=false F32 [221, 2, 40, 40, 3] sha256:50f33a1ac3ae0b3b18bd58d3
+
+## exif
+prompt (62 tokens): 200002 200004 133850 6942 3211 25 220 15 13 24 200010 200000 200005 200054*40 200010 200000 200004 61443 290 5049 13 200010 200001
+feature 0: image at 13+40 (40 embeds: 1*40)
+  num_patches: batched cpu=true I64 [] sha256:552a4a6608d384327b0410f4 = [40]
+  pixel_values: flat dim=0 slices=[Slice(SliceSpec { start: Some(0), stop: Some(40), step: None })] cpu=false F32 [40, 2, 40, 40, 3] sha256:ec0baa518b2fc2440bbce592
+
+## audio
+error (InvalidRequest { param: None }): `audio` input is not supported by this model

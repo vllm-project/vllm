@@ -5,12 +5,12 @@ use std::sync::Arc;
 
 use thiserror_ext::AsReport as _;
 use tracing::{info, warn};
+use vllm_text::TextBackend as _;
 use vllm_text::backend::hf::{
-    HfTextBackend, ModelFileSources, ModelSource, ResolvedModelFiles, load_model_config,
-    load_tokenizer_config,
+    HfTextBackend, ModelFileSources, ModelSource, ResolvedModelFiles, TokenizerSource,
+    load_model_config, load_tokenizer_config,
 };
 use vllm_text::tokenizer::DynTokenizer;
-use vllm_text::{DynTextBackend, TextBackend as _};
 
 use crate::backend::tokenizerless::TokenizerlessChatBackend;
 use crate::backend::{
@@ -57,11 +57,17 @@ impl HfChatBackend {
                     preprocessor_config: files.preprocessor_config_path.as_deref(),
                     video_preprocessor_config: files.video_preprocessor_config_path.as_deref(),
                     processor_config: files.processor_config_path.as_deref(),
+                    tokenizer: match &files.tokenizer {
+                        Some(TokenizerSource::HuggingFace(path)) => Some(path.as_path()),
+                        _ => None,
+                    },
+                    tokenizer_config: files.tokenizer_config_path.as_deref(),
                 },
                 tokenizer.clone(),
                 options.limit_mm_per_prompt.clone(),
                 &options.mm_processor_kwargs,
                 &options.media_access,
+                options.max_model_len,
                 &registry.multimodal,
             )?
         };
@@ -175,6 +181,19 @@ pub(super) async fn load_model_backends(
     options: LoadModelBackendsOptions,
     registry: &ModelRegistry,
 ) -> Result<LoadedModelBackends> {
+    let text_backend = load_text_backend(model_id, &options).await?;
+    let chat_backend = load_chat_backend(&text_backend, model_id, options, registry)?;
+    Ok(LoadedModelBackends {
+        text_backend: Arc::new(text_backend),
+        chat_backend,
+    })
+}
+
+/// Load the Hugging Face text backend for the given model id.
+pub async fn load_text_backend(
+    model_id: &str,
+    options: &LoadModelBackendsOptions,
+) -> Result<HfTextBackend> {
     let mut files = ResolvedModelFiles::from_sources(&ModelFileSources {
         model: ModelSource {
             id: model_id.to_string(),
@@ -187,42 +206,44 @@ pub(super) async fn load_model_backends(
     })
     .await?;
     files.apply_overrides(&options.hf_overrides)?;
-    let text_backend = HfTextBackend::from_resolved_model_files(
-        files.clone(),
+    Ok(HfTextBackend::from_resolved_model_files(
+        files,
         model_id.to_string(),
         options.generation_config,
         &options.override_generation_config,
-    )?;
-    let tokenizer = text_backend.tokenizer();
+    )?)
+}
+
+/// Load the Hugging Face chat backend from the model files of `text_backend`.
+pub fn load_chat_backend(
+    text_backend: &HfTextBackend,
+    model_id: &str,
+    options: LoadModelBackendsOptions,
+    registry: &ModelRegistry,
+) -> Result<DynChatBackend> {
     // Rendering and parsing a chat need a tokenizer.
-    let chat_backend: DynChatBackend = if text_backend.has_tokenizer() {
+    Ok(if text_backend.has_tokenizer() {
         Arc::new(HfChatBackend::from_resolved_model_files(
-            files,
+            text_backend.resolved_model_files().clone(),
             model_id.to_string(),
             options,
-            tokenizer,
+            text_backend.tokenizer(),
             registry,
         )?)
     } else {
         Arc::new(TokenizerlessChatBackend)
-    };
-    let text_backend: DynTextBackend = Arc::new(text_backend);
-
-    Ok(LoadedModelBackends {
-        text_backend,
-        chat_backend,
     })
 }
 
 fn resolve_multimodal_render_info(
     info: Option<&MultimodalModelInfo>,
 ) -> Option<MultimodalRenderInfo> {
-    use llm_multimodal::Modality;
+    use crate::multimodal::MmModality;
 
     info.map(|info| MultimodalRenderInfo {
-        image_token: info.placeholder_token(Modality::Image).map(str::to_string),
-        video_token: info.placeholder_token(Modality::Video).map(str::to_string),
-        audio_token: info.placeholder_token(Modality::Audio).map(str::to_string),
+        image_token: info.placeholder_token(MmModality::Image).map(str::to_string),
+        video_token: info.placeholder_token(MmModality::Video).map(str::to_string),
+        audio_token: info.placeholder_token(MmModality::Audio).map(str::to_string),
     })
 }
 
@@ -354,6 +375,7 @@ mod tests {
                 media_access: Default::default(),
                 skip_tokenizer_init: false,
                 hf_token: None,
+                max_model_len: None,
             },
             test_tokenizer(),
             &crate::registry::builtin(),
@@ -528,7 +550,7 @@ mod tests {
             r#"{"model_type":"deepseek_v4"}"#,
             "{}",
         );
-        let processor = crate::ChatRequestProcessor::new(Arc::new(backend), None, None)
+        let processor = crate::ChatRequestProcessor::new(Arc::new(backend), None)
             .with_reasoning_effort_map([("high".to_string(), "max".to_string())].into());
 
         let mut request = request_with_user_text("hello");
@@ -579,7 +601,7 @@ mod tests {
         .unwrap();
         let mut request = request_with_user_text("hello");
         request.chat_options.template_kwargs = unset_kwargs();
-        let prepared = crate::ChatRequestProcessor::new(Arc::new(backend), None, None)
+        let prepared = crate::ChatRequestProcessor::new(Arc::new(backend), None)
             .prepare_for_tokenization(request)
             .await
             .unwrap();
@@ -597,7 +619,7 @@ mod tests {
         );
         let mut request = request_with_user_text("hello");
         request.chat_options.template_kwargs = unset_kwargs();
-        crate::ChatRequestProcessor::new(Arc::new(backend), None, None)
+        crate::ChatRequestProcessor::new(Arc::new(backend), None)
             .prepare_for_tokenization(request)
             .await
             .unwrap();
@@ -622,7 +644,7 @@ mod tests {
             request.chat_options.chat_template = chat_template.map(str::to_string);
             request.chat_options.template_kwargs =
                 HashMap::from([("chat_template".to_string(), kwarg)]);
-            crate::ChatRequestProcessor::new(Arc::new(backend), None, None)
+            crate::ChatRequestProcessor::new(Arc::new(backend), None)
                 .prepare_for_tokenization(request)
                 .await
                 .map(|prepared| prepared.prompt.into_text().unwrap())
@@ -677,7 +699,7 @@ mod tests {
             let backend = backend_for_selection(Auto, config_json, TOKENIZER_CONFIG);
             let mut request = request_with_user_text("hello");
             request.chat_options.chat_template = Some(TEMPLATE.to_string());
-            crate::ChatRequestProcessor::new(Arc::new(backend), None, None)
+            crate::ChatRequestProcessor::new(Arc::new(backend), None)
                 .prepare_for_tokenization(request)
                 .await
                 .unwrap_err()
@@ -1068,7 +1090,7 @@ mod tests {
             r#"{"model_type":"llama"}"#,
             r#"{"chat_template":"{{ messages[0].content }}"}"#,
         );
-        let processor = crate::ChatRequestProcessor::new(Arc::new(backend), None, None);
+        let processor = crate::ChatRequestProcessor::new(Arc::new(backend), None);
 
         // Include an untrusted per-request template so reaching the renderer
         // would fail with `UntrustedRequestChatTemplate` instead of the shared

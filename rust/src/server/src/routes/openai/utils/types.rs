@@ -341,7 +341,7 @@ pub enum ImageDetail {
     Original,
 }
 
-impl From<ImageDetail> for llm_multimodal::ImageDetail {
+impl From<ImageDetail> for vllm_chat::ImageDetail {
     /// Image preprocessing does not read the detail; `original` asks for the full
     /// resolution, which `high` is closest to.
     fn from(detail: ImageDetail) -> Self {

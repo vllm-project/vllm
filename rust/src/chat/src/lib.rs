@@ -12,7 +12,7 @@
 
 use std::sync::{Arc, Once};
 
-pub use backend::hf::HfChatBackend;
+pub use backend::hf::{HfChatBackend, load_chat_backend, load_text_backend};
 pub use backend::{
     ChatBackend, ChatTextBackend, DynChatBackend, DynChatTextBackend, LoadModelBackendsOptions,
     LoadedModelBackends, NewChatOutputProcessorOptions, load_model_backends,
@@ -23,8 +23,10 @@ pub use event::{
     AssistantToolCall, ChatEvent, ChatTokenUsage,
 };
 use futures::{StreamExt, TryStreamExt as _};
-pub use llm_multimodal::MediaContentPart;
-pub use multimodal::{InputAudioFormat, MultimodalRegistry, mm_request_span, mm_timing_layer};
+pub use multimodal::{
+    ImageDetail, InputAudioFormat, MediaContentPart, MultimodalRegistry, mm_request_span,
+    mm_timing_layer,
+};
 use output::apply_output_grammar;
 pub use output::{
     ChatOutputProcessor, DefaultChatOutputProcessor, DynChatOutputProcessor, ResolvedParsers,
@@ -87,9 +89,6 @@ pub struct ChatRequestProcessor {
     /// Effective model dtype that media tensors are encoded in; multimodal
     /// requests are rejected without one.
     model_dtype: Option<ModelDtype>,
-    /// Effective runtime context length. Absent for render-only frontends
-    /// without a configured `--max-model-len`.
-    max_model_len: Option<usize>,
     /// Server-side floor for tool-call structural tags, or `None` for the
     /// tool parser's default level.
     tool_strict_level: Option<ToolStrictLevel>,
@@ -110,18 +109,13 @@ pub struct ChatRequestProcessor {
 static OUTPUT_GRAMMAR_SKIPPED_ONCE: Once = Once::new();
 
 impl ChatRequestProcessor {
-    /// Create a processor using the engine's effective model dtype and context
-    /// length, from the engine handshake or, without an engine, from
-    /// configuration. Multimodal inputs need the model dtype.
-    pub fn new(
-        backend: DynChatBackend,
-        model_dtype: Option<ModelDtype>,
-        max_model_len: Option<u32>,
-    ) -> Self {
+    /// Create a processor using the engine's effective model dtype, from the
+    /// engine handshake or, without an engine, from configuration. Multimodal
+    /// inputs need the model dtype.
+    pub fn new(backend: DynChatBackend, model_dtype: Option<ModelDtype>) -> Self {
         Self {
             backend,
             model_dtype,
-            max_model_len: max_model_len.map(|len| len as usize),
             tool_strict_level: None,
             reasoning_effort_map: HashMap::new(),
             exclude_tools_when_tool_choice_none: false,
@@ -195,7 +189,6 @@ impl ChatRequestProcessor {
                     rendered,
                     self.backend.multimodal_model_info(),
                     model_dtype,
-                    self.max_model_len,
                     mm_cache,
                 )
                 .await
@@ -224,15 +217,8 @@ impl ChatRequestProcessor {
         if !raw.is_empty() {
             let model_dtype = self.model_dtype.ok_or(Error::UnsupportedMultimodalRenderer)?;
             let _permit = self.acquire_media_permit().await;
-            info.append_multimodal(
-                &mut features,
-                raw,
-                token_ids,
-                model_dtype,
-                self.max_model_len,
-                mm_cache,
-            )
-            .await?;
+            info.append_multimodal(&mut features, raw, token_ids, model_dtype, mm_cache)
+                .await?;
         }
         Ok(Some(features))
     }
@@ -254,6 +240,9 @@ impl ChatRequestProcessor {
         if request.chat_options.chat_template.is_some() && !renderer.renders_request_chat_template()
         {
             return Err(Error::UnsupportedRequestChatTemplate);
+        }
+        if let Some(info) = self.backend.multimodal_model_info() {
+            info.refuse_unserved_media(&request)?;
         }
         let (mut rendered, request) = tokio::task::spawn_blocking(move || {
             renderer.render(&request).map(|rendered| (rendered, request))
@@ -423,8 +412,7 @@ impl ChatLlm {
     /// backend.
     pub fn new(text: TextLlm, backend: DynChatBackend) -> Self {
         let info = text.llm().info();
-        let processor =
-            ChatRequestProcessor::new(backend, info.model_dtype, Some(info.max_model_len));
+        let processor = ChatRequestProcessor::new(backend, info.model_dtype);
 
         Self { text, processor }
     }

@@ -1549,7 +1549,7 @@ mod tests {
             ChatContent::Parts(vec![
                 image(None),
                 image(None),
-                image(Some(llm_multimodal::ImageDetail::High))
+                image(Some(vllm_chat::ImageDetail::High))
             ])
         );
     }

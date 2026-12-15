@@ -1,0 +1,2 @@
+model: MiniMaxAI/MiniMax-M3
+launch error: the Rust frontend cannot serve multimodal input for model `MiniMaxAI/MiniMax-M3` (model_type `minimax_m3_vl`); pass --language-model-only to serve it as a text-only model, or set VLLM_USE_RUST_FRONTEND=0 to use the Python frontend

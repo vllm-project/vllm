@@ -21,7 +21,6 @@ hyper-util.workspace = true
 indexmap.workspace = true
 itertools.workspace = true
 libc.workspace = true
-llm-multimodal.workspace = true
 mime.workspace = true
 notify.workspace = true
 openssl.workspace = true
@@ -71,6 +70,7 @@ async-openai = { workspace = true, features = ["full"] }
 async-trait.workspace = true
 bytes.workspace = true
 clap.workspace = true
+dynamo-multimodal.workspace = true
 expect-test.workspace = true
 prost.workspace = true
 serial_test.workspace = true

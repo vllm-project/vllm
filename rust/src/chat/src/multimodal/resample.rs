@@ -1,14 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-//! Audio resampling for the MuseSpark frontend.
-//!
-//! Ported from `llm-multimodal`'s `audio::transforms`, which is `pub(crate)`
-//! there and cannot be imported.
+//! Audio resampling to the rate a family takes.
 
 use std::f32::consts::PI as PI_F32;
 
-use llm_multimodal::TransformError;
+use dynamo_multimodal::{MmError, Result};
 
 /// Match torchaudio's default `functional.resample`: band-limited sinc
 /// interpolation with a Hann window, filter width 6, and rolloff 0.99.
@@ -16,13 +13,13 @@ pub(super) fn bandlimited_resample(
     samples: &[f32],
     src_sample_rate: usize,
     dst_sample_rate: usize,
-) -> Result<Vec<f32>, TransformError> {
+) -> Result<Vec<f32>> {
     const LOWPASS_FILTER_WIDTH: f32 = 6.0;
     const ROLLOFF: f32 = 0.99;
 
     if src_sample_rate == 0 || dst_sample_rate == 0 {
-        return Err(TransformError::ShapeError(
-            "audio resampling rates must be positive".to_string(),
+        return Err(MmError::invalid_input(
+            "audio resampling rates must be positive",
         ));
     }
     if samples.is_empty() || src_sample_rate == dst_sample_rate {
@@ -37,13 +34,13 @@ pub(super) fn bandlimited_resample(
     let kernel_len = width
         .checked_mul(2)
         .and_then(|value| value.checked_add(orig_freq))
-        .ok_or_else(|| TransformError::ShapeError("audio resample kernel is too large".into()))?;
+        .ok_or_else(|| MmError::limit_exceeded("audio resample kernel is too large"))?;
     let kernel_values = new_freq
         .checked_mul(kernel_len)
-        .ok_or_else(|| TransformError::ShapeError("audio resample kernel size overflow".into()))?;
+        .ok_or_else(|| MmError::limit_exceeded("audio resample kernel size overflow"))?;
     let mut kernels = Vec::new();
     kernels.try_reserve_exact(kernel_values).map_err(|error| {
-        TransformError::ShapeError(format!("failed to allocate audio resample kernel: {error}"))
+        MmError::limit_exceeded(format!("failed to allocate audio resample kernel: {error}"))
     })?;
 
     let orig_freq_f32 = orig_freq as f32;
@@ -66,12 +63,11 @@ pub(super) fn bandlimited_resample(
     }
 
     let target_len_u128 = (samples.len() as u128 * new_freq as u128).div_ceil(orig_freq as u128);
-    let target_len = usize::try_from(target_len_u128).map_err(|_| {
-        TransformError::ShapeError("resampled audio length exceeds usize".to_string())
-    })?;
+    let target_len = usize::try_from(target_len_u128)
+        .map_err(|_| MmError::limit_exceeded("resampled audio length exceeds usize"))?;
     let mut output = Vec::new();
     output.try_reserve_exact(target_len).map_err(|error| {
-        TransformError::ShapeError(format!("failed to allocate resampled audio: {error}"))
+        MmError::limit_exceeded(format!("failed to allocate resampled audio: {error}"))
     })?;
 
     for block in 0..samples.len().div_ceil(orig_freq) {
@@ -107,8 +103,6 @@ fn greatest_common_divisor(mut lhs: usize, mut rhs: usize) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use llm_multimodal::TransformError;
-
     use super::bandlimited_resample;
 
     #[test]
@@ -180,11 +174,8 @@ mod tests {
     #[test]
     fn bandlimited_resample_rejects_zero_rates() {
         for (source_rate, destination_rate) in [(0, 16_000), (16_000, 0)] {
-            assert!(matches!(
-                bandlimited_resample(&[0.0], source_rate, destination_rate),
-                Err(TransformError::ShapeError(message))
-                    if message == "audio resampling rates must be positive"
-            ));
+            let error = bandlimited_resample(&[0.0], source_rate, destination_rate).unwrap_err();
+            assert_eq!(error.to_string(), "audio resampling rates must be positive");
         }
     }
 }

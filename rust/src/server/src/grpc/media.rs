@@ -3,13 +3,12 @@
 
 //! Protobuf media adaptation into the shared multimodal preparation boundary.
 
-use llm_multimodal::tracker::{MAX_SAMPLE_FPS, MIN_SAMPLE_FPS};
 use serde::Deserialize;
 use thiserror_ext::AsReport as _;
 use tonic::Status;
 use url::Url;
 use vllm_chat::MediaContentPart;
-use vllm_chat::multimodal::MultimodalInput;
+use vllm_chat::multimodal::{MultimodalInput, SAMPLE_FPS};
 use vllm_engine_core_client::protocol::multimodal::{MmFeatureSpec, MmModality, PlaceholderRange};
 use vllm_engine_core_client::protocol::tensor::WireTensor;
 
@@ -27,14 +26,14 @@ pub(super) fn from_proto(
     media: Vec<pb::MediaItem>,
     media_io_kwargs: Option<&prost_types::Struct>,
 ) -> Result<MultimodalInput, Status> {
-    let video_fps = video_fps(media_io_kwargs)?;
+    let video = video_io(media_io_kwargs)?;
     if !media
         .iter()
         .any(|item| matches!(item.source, Some(pb::media_item::Source::Features(_))))
     {
-        return raw_parts_from_proto(media, video_fps).map(MultimodalInput::from);
+        return raw_parts_from_proto(media, &video).map(MultimodalInput::from);
     }
-    if video_fps.is_some() {
+    if video.is_set() {
         return Err(Status::invalid_argument(
             "media_io_kwargs cannot change preprocessed media features",
         ));
@@ -116,11 +115,19 @@ struct MediaIoKwargs {
 struct VideoIoKwargs {
     /// Frames sampled per second.
     fps: Option<f64>,
+    /// Frames sampled per video.
+    num_frames: Option<u64>,
 }
 
-fn video_fps(media_io_kwargs: Option<&prost_types::Struct>) -> Result<Option<f64>, Status> {
+impl VideoIoKwargs {
+    fn is_set(&self) -> bool {
+        self.fps.is_some() || self.num_frames.is_some()
+    }
+}
+
+fn video_io(media_io_kwargs: Option<&prost_types::Struct>) -> Result<VideoIoKwargs, Status> {
     let Some(kwargs) = media_io_kwargs else {
-        return Ok(None);
+        return Ok(VideoIoKwargs::default());
     };
     let kwargs = proto_struct_to_json(kwargs);
     // A derived struct also deserializes from a positional array, which would
@@ -132,19 +139,19 @@ fn video_fps(media_io_kwargs: Option<&prost_types::Struct>) -> Result<Option<f64
     }
     let kwargs = MediaIoKwargs::deserialize(kwargs).map_err(|error| {
         Status::invalid_argument(format!(
-            "invalid media_io_kwargs: {}; only video.fps is supported",
+            "invalid media_io_kwargs: {}; only video.fps and video.num_frames are supported",
             error.as_report()
         ))
     })?;
-    let fps = kwargs.video.fps;
-    if let Some(fps) = fps
-        && !(MIN_SAMPLE_FPS..=MAX_SAMPLE_FPS).contains(&fps)
+    if let Some(fps) = kwargs.video.fps
+        && !SAMPLE_FPS.contains(&fps)
     {
+        let (min, max) = SAMPLE_FPS.into_inner();
         return Err(Status::invalid_argument(format!(
-            "invalid media_io_kwargs.video.fps: {fps} is outside [{MIN_SAMPLE_FPS}, {MAX_SAMPLE_FPS}]"
+            "invalid media_io_kwargs.video.fps: {fps} is outside [{min}, {max}]"
         )));
     }
-    Ok(fps)
+    Ok(kwargs.video)
 }
 
 /// Convert one prepared feature into the preprocessed-media form accepted by
@@ -194,7 +201,7 @@ fn mixed_media_error() -> Status {
 
 fn raw_parts_from_proto(
     media: Vec<pb::MediaItem>,
-    video_fps: Option<f64>,
+    video: &VideoIoKwargs,
 ) -> Result<Vec<MediaContentPart>, Status> {
     let mut parts = Vec::with_capacity(media.len());
     for (index, item) in media.into_iter().enumerate() {
@@ -243,12 +250,13 @@ fn raw_parts_from_proto(
             ) => MediaContentPart::VideoUrl {
                 url: url.into(),
                 uuid,
-                fps: video_fps,
+                fps: video.fps,
+                num_frames: video.num_frames,
                 max_long_side_pixel: None,
             },
-            (pb::Modality::Video, pb::media_item::Source::RawBytes(_)) if video_fps.is_some() => {
+            (pb::Modality::Video, pb::media_item::Source::RawBytes(_)) if video.is_set() => {
                 return Err(Status::invalid_argument(format!(
-                    "media[{index}]: media_io_kwargs.video.fps requires a url or data_uri source"
+                    "media[{index}]: media_io_kwargs.video requires a url or data_uri source"
                 )));
             }
             (pb::Modality::Video, pb::media_item::Source::RawBytes(data)) => {
@@ -368,6 +376,7 @@ mod tests {
                     fps: Some(
                         1.0,
                     ),
+                    num_frames: None,
                     max_long_side_pixel: None,
                 },
             ]
@@ -381,7 +390,7 @@ mod tests {
             "https://example.com/clip.mp4".to_owned(),
         ));
         let cases = [
-            (url.clone(), serde_json::json!({"video": {"num_frames": 8}})),
+            (url.clone(), serde_json::json!({"video": {"max_frames": 8}})),
             (url.clone(), serde_json::json!({"image": {}})),
             (url.clone(), serde_json::json!({"video": {"fps": 30}})),
             (url.clone(), serde_json::json!({"video": {"fps": "1"}})),
@@ -403,12 +412,12 @@ mod tests {
             .collect::<Vec<_>>();
         expect_test::expect![[r#"
             [
-                "invalid media_io_kwargs: unknown field `num_frames`, expected `fps`; only video.fps is supported",
-                "invalid media_io_kwargs: unknown field `image`, expected `video`; only video.fps is supported",
+                "invalid media_io_kwargs: unknown field `max_frames`, expected `fps` or `num_frames`; only video.fps and video.num_frames are supported",
+                "invalid media_io_kwargs: unknown field `image`, expected `video`; only video.fps and video.num_frames are supported",
                 "invalid media_io_kwargs.video.fps: 30 is outside [0.2, 5]",
-                "invalid media_io_kwargs: invalid type: string \"1\", expected f64; only video.fps is supported",
+                "invalid media_io_kwargs: invalid type: string \"1\", expected f64; only video.fps and video.num_frames are supported",
                 "invalid media_io_kwargs: video must be a map of options",
-                "media[0]: media_io_kwargs.video.fps requires a url or data_uri source",
+                "media[0]: media_io_kwargs.video requires a url or data_uri source",
                 "media_io_kwargs cannot change preprocessed media features",
             ]
         "#]].assert_debug_eq(&messages);

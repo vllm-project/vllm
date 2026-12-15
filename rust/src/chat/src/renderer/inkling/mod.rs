@@ -172,7 +172,7 @@ impl InklingChatRenderer {
     /// Multimodal preprocessing expands the block into the marker followed by
     /// one image pad per patch, as the Python `InklingMultiModalProcessor`
     /// does from the marker alone. The Inkling spec anchors on the soft
-    /// placeholder; the local Inkling2 spec anchors on the marker.
+    /// placeholder, which the Inkling2 spec adds after the marker.
     fn write_image_block(
         &self,
         out: &mut Vec<u32>,

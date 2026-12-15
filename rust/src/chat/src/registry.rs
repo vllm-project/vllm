@@ -128,8 +128,8 @@ pub struct ModelRegistry {
 impl ModelRegistry {
     /// The generic frontend with no model families: the HF renderer and the
     /// `hf` parser, which read the checkpoint's chat and response templates
-    /// (`auto` never selects the parser), and only `llm-multimodal`'s own
-    /// multimodal specs.
+    /// (`auto` never selects the parser), and only `dynamo-multimodal`'s
+    /// own multimodal specs.
     #[expect(clippy::new_without_default)]
     pub fn new() -> Self {
         let mut registry = Self {
