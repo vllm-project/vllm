@@ -131,7 +131,27 @@ class TieringMetricsTracker:
             observed.setdefault(key, time.monotonic() - lookup_duration)
 
     def _num_primary_rows(self, chunk_ids: np.ndarray) -> int:
+        if not self._region_row_size:
+            return len(chunk_ids)
         return int(np.count_nonzero(chunk_ids < self._num_primary_chunks))
+
+    def _transfer_size(
+        self,
+        transfer_job: TieringTransferJob,
+        completed_keys: set[OffloadKey] | None,
+    ) -> int:
+        if not self._region_row_size:
+            num_keys = len(
+                transfer_job.keys if completed_keys is None else completed_keys
+            )
+            return num_keys * self._primary_chunk_size
+        return sum(
+            self._primary_chunk_size
+            if row < self._num_primary_chunks
+            else self._region_row_size
+            for key, row in zip(transfer_job.keys, transfer_job.chunk_ids.tolist())
+            if completed_keys is None or key in completed_keys
+        )
 
     def on_job_registered(self, job_metadata: _JobMetadataLike) -> None:
         transfer_job = job_metadata.transfer_job
@@ -289,15 +309,10 @@ class TieringMetricsTracker:
             if transfer_job.is_promotion
             else TieringOffloadingMetrics.WRITE_TIME
         )
-        transfer_size = sum(
-            self._primary_chunk_size
-            if row < self._num_primary_chunks
-            else self._region_row_size
-            for key, row in zip(transfer_job.keys, transfer_job.chunk_ids.tolist())
-            if completed_keys is None or key in completed_keys
-        )
         if completed_job.success and completed_job.transfer_bytes is not None:
             transfer_size = completed_job.transfer_bytes
+        else:
+            transfer_size = self._transfer_size(transfer_job, completed_keys)
         self._stats.increase_counter(bytes_metric, transfer_size, labelvalues)
         if completed_job.transfer_time is not None:
             self._stats.increase_counter(

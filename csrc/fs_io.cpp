@@ -280,7 +280,7 @@ static PyObject* batch_lookup(PyObject* /*self*/, PyObject* args) {
 /// @param use_o_direct bool – whether to open files with O_DIRECT
 ///                     (default True). Ignored where O_DIRECT is unsupported
 ///                     by the platform.
-/// @return int – number of blocks transferred; blocks already on disk at the
+/// @return int – number of bytes transferred; rows already on disk at the
 ///                pre-check are skipped.
 /// @note Releases the GIL for the entire batch. Raises on first error.
 static PyObject* batch_store_block(PyObject* /*self*/, PyObject* args) {
@@ -317,7 +317,7 @@ static PyObject* batch_store_block(PyObject* /*self*/, PyObject* args) {
 
   Py_ssize_t failed_index = -1;
   int failure_errno = 0;
-  Py_ssize_t num_written = 0;
+  size_t bytes_written = 0;
 
   {
     Py_BEGIN_ALLOW_THREADS for (Py_ssize_t i = 0; i < n; i++) {
@@ -331,7 +331,7 @@ static PyObject* batch_store_block(PyObject* /*self*/, PyObject* args) {
         failure_errno = err;
         break;
       }
-      num_written++;
+      bytes_written += row_size(rows[i]);
     }
     Py_END_ALLOW_THREADS
   }
@@ -353,7 +353,7 @@ static PyObject* batch_store_block(PyObject* /*self*/, PyObject* args) {
                                           dest_paths[failed_index]);
   }
 
-  return PyLong_FromSsize_t(num_written);
+  return PyLong_FromSize_t(bytes_written);
 }
 
 /// @brief Load a batch of rows from disk, one file per row.

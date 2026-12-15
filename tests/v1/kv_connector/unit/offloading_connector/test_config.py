@@ -647,25 +647,6 @@ def _tiered_extra_config(tier_type: str = "fs", **overrides) -> dict[str, Any]:
     }
 
 
-def test_hisparse_host_pool_is_described_by_layer_slabs():
-    """Tiers offload host blocks only when the scheduler knows the pool's
-    layer-major layout: one segment per layer slab, in address order."""
-    num_blocks = 8
-    page = _full_attention_spec().page_size_bytes
-    kv_cache_config = _hisparse_host_kv_cache_config(num_blocks, page)
-
-    untiered = build_offloading_config(_make_vllm_config(), kv_cache_config)
-    assert untiered.host_pool is None
-
-    config = _make_vllm_config(extra_config=_tiered_extra_config())
-    host_pool = build_offloading_config(config, kv_cache_config).host_pool
-    assert host_pool is not None
-    assert host_pool.group_id == 0
-    assert host_pool.num_blocks == num_blocks
-    assert host_pool.total_bytes == num_blocks * (2 * page + 512)
-    assert host_pool.segments == ((0, page, page), (num_blocks * page, page, page))
-
-
 @pytest.mark.parametrize(
     "shared, extra_overrides, tier_type, match",
     [

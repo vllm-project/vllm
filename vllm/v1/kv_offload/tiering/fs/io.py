@@ -211,7 +211,7 @@ def batch_store_block(
     skipped. Raises on first error.
 
     Returns:
-        The number of rows transferred, including rows another writer
+        The number of bytes transferred, including rows another writer
         published during the call (written, then dropped).
 
     """
@@ -220,7 +220,11 @@ def batch_store_block(
         return batch_store_block_C(
             tmp_paths, paths, [_c_row(row) for row in rows], use_o_direct
         )
-    return sum(_store_block(path, row, use_o_direct) for path, row in zip(paths, rows))
+    return sum(
+        sum(len(piece) for piece in row)
+        for path, row in zip(paths, rows)
+        if _store_block(path, row, use_o_direct)
+    )
 
 
 def batch_load_block(

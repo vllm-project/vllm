@@ -178,23 +178,32 @@ class RowDescriptors:
         block_len: int,
         extra_regions: Sequence[RegionLayout],
     ) -> None:
-        self.descs: list[tuple[int, int]] = [
-            (base_addr + i * block_len, block_len) for i in range(num_blocks)
-        ]
-        counts = [1] * num_blocks
-        regions = [0] * num_blocks
+        addrs = [base_addr + np.arange(num_blocks, dtype=np.uint64) * block_len]
+        lens = [np.full(num_blocks, block_len, dtype=np.uint64)]
+        counts = [np.ones(num_blocks, dtype=np.int64)]
+        regions = [np.zeros(num_blocks, dtype=np.int32)]
         for index, layout in enumerate(extra_regions, start=1):
-            for row in range(layout.num_rows):
-                self.descs.extend(
-                    (addr + row * stride, nbytes)
-                    for addr, stride, nbytes in layout.segments
-                )
-            counts += [len(layout.segments)] * layout.num_rows
-            regions += [index] * layout.num_rows
+            seg_addr, seg_stride, seg_nbytes = np.array(
+                layout.segments, dtype=np.uint64
+            ).T
+            rows = np.arange(layout.num_rows, dtype=np.uint64)[:, None]
+            addrs.append((seg_addr + rows * seg_stride).ravel())
+            lens.append(np.tile(seg_nbytes, layout.num_rows))
+            counts.append(np.full(layout.num_rows, len(layout.segments)))
+            regions.append(np.full(layout.num_rows, index, dtype=np.int32))
+        # (address, nbytes, device) of each piece, row by row.
+        self.descs = np.stack(
+            [
+                np.concatenate(addrs),
+                np.concatenate(lens),
+                np.zeros(sum(map(len, addrs)), dtype=np.uint64),
+            ],
+            axis=1,
+        )
         self.contiguous = not extra_regions
-        self.start = np.zeros(len(counts) + 1, dtype=np.int64)
-        np.cumsum(counts, out=self.start[1:])
-        self.region = np.asarray(regions, dtype=np.int32)
+        self.start = np.zeros(sum(map(len, counts)) + 1, dtype=np.int64)
+        np.cumsum(np.concatenate(counts), out=self.start[1:])
+        self.region = np.concatenate(regions)
 
     @property
     def num_rows(self) -> int:

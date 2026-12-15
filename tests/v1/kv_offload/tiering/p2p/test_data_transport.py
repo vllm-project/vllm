@@ -1169,3 +1169,11 @@ class TestSplitRegions:
             )
         with pytest.raises(ValueError, match="layout mismatch"):
             transport.add_remote_peer("peer", b"meta", 0x1000, 6, self.BLOCK_LEN)
+
+
+def test_write_to_a_peer_removed_mid_submit_is_refused(registration_transport):
+    """remove_remote_peer can run between write_blocks reading a peer's dlist
+    and its rows."""
+    transport, _, _ = registration_transport
+    transport._remote_dlists["peer"] = MagicMock()
+    assert transport.write_blocks("peer", [0], [0]) is None

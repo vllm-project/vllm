@@ -328,13 +328,12 @@ class ObjectStoreSecondaryTierManager(DeferredPrimaryRegionSetup):
         given.
         """
         job_id = job.job_id
-        rows = job.chunk_ids.tolist()
         # The OBJ backend maps devId -> obj_key. All descriptors must have
         # unique devIds or later registrations overwrite earlier ones.
         nixl_files = [
-            (0, self._row_nbytes(row), dev_id, self._file_mapper.get_file_name(key))
-            for dev_id, (key, row) in enumerate(
-                zip(job.keys, rows), self._next_obj_dev_id
+            (0, nbytes, dev_id, self._file_mapper.get_file_name(key))
+            for dev_id, (key, nbytes) in enumerate(
+                zip(job.keys, self._rows_nbytes(job.chunk_ids)), self._next_obj_dev_id
             )
         ]
         self._next_obj_dev_id += len(nixl_files)
@@ -398,11 +397,15 @@ class ObjectStoreSecondaryTierManager(DeferredPrimaryRegionSetup):
             staging=staging,
         )
 
-    def _row_nbytes(self, row: int) -> int:
+    def _rows_nbytes(self, rows: np.ndarray) -> list[int]:
         # An out-of-range row fails the transfer rather than the submit call.
-        if 0 <= row < self.kv_rows.num_rows:
-            return self.kv_rows.row_nbytes(row)
-        return self.block_size_bytes
+        kv_rows = self.kv_rows
+        if len(kv_rows.regions) == 1:
+            return [self.block_size_bytes] * len(rows)
+        nbytes = np.full(len(rows), self.block_size_bytes)
+        valid = (rows >= 0) & (rows < kv_rows.num_rows)
+        nbytes[valid] = kv_rows.row_nbytes_of(rows[valid])
+        return nbytes.tolist()
 
     def _register_staging(self, staging: StagedRows) -> None:
         base = staging.buffer.ctypes.data
@@ -411,12 +414,14 @@ class ObjectStoreSecondaryTierManager(DeferredPrimaryRegionSetup):
         )
         if staging.reg is None:
             raise RuntimeError("register_memory (staging) returned no descriptors")
-        descs = []
-        offset = 0
-        for row in staging.job.chunk_ids.tolist():
-            nbytes = self.kv_rows.row_nbytes(row)
-            descs.append((base + offset, nbytes, NIXL_DEV_ID))
-            offset += nbytes
+        chunk_ids = staging.job.chunk_ids
+        kv_rows = self.kv_rows
+        row_nbytes = kv_rows.row_nbytes_of(chunk_ids)
+        offsets = base + np.cumsum(row_nbytes) - row_nbytes
+        descs = [
+            (offset, nbytes, NIXL_DEV_ID)
+            for offset, nbytes in zip(offsets.tolist(), row_nbytes.tolist())
+        ]
         staging.dlist = self._agent.prep_xfer_dlist("NIXL_INIT_AGENT", descs, "DRAM")
         if not staging.dlist:
             raise RuntimeError("prep_xfer_dlist (staging) returned no handle")
@@ -435,18 +440,18 @@ class ObjectStoreSecondaryTierManager(DeferredPrimaryRegionSetup):
         staging.reg = None
 
     def _submit(self, job: TransferJob, op: str) -> None:
-        rows = job.chunk_ids.tolist()
-        if all(row < len(self._primary_kv_view) for row in rows):
+        chunk_ids = job.chunk_ids
+        if not len(chunk_ids) or chunk_ids.max() < len(self._primary_kv_view):
             self._submit_transfer(job, op)
             return
         assert self._copy_pool is not None
         kv_rows = self.kv_rows
-        try:
-            nbytes = sum(kv_rows.row_nbytes(row) for row in rows)
-        except IndexError:
+        if chunk_ids.min() < 0 or chunk_ids.max() >= kv_rows.num_rows:
             logger.warning("job %d names a row outside the KV regions", job.job_id)
             self._pending_results.append(JobResult(job_id=job.job_id, success=False))
             return
+        rows = chunk_ids.tolist()
+        nbytes = kv_rows.rows_nbytes(chunk_ids)
         staging = StagedRows(job=job, op=op, buffer=np.empty(nbytes, np.uint8))
         if op == NIXL_WRITE:
             staging.copy = self._copy_pool.submit(kv_rows.gather, rows, staging.buffer)

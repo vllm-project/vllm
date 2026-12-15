@@ -20,6 +20,7 @@ from collections.abc import Iterable
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, ClassVar
 
+import numpy as np
 from typing_extensions import override
 
 from vllm.logger import init_logger
@@ -185,10 +186,13 @@ class FileSystemTierManager(SecondaryTierManager):
         o_direct = probe_o_direct(os.path.dirname(config_path))
         # O_DIRECT needs every piece's address, length and file offset
         # aligned; a region whose rows are not keeps buffered I/O.
-        self._region_o_direct = [
-            o_direct and region_is_o_direct_aligned(region)
-            for region in self.kv_rows.regions
-        ]
+        self._region_o_direct = np.array(
+            [
+                o_direct and region_is_o_direct_aligned(region)
+                for region in self.kv_rows.regions
+            ]
+        )
+        self._all_o_direct = bool(self._region_o_direct.all())
         if not o_direct:
             logger.warning(
                 "O_DIRECT is not supported at '%s'; falling back to buffered "
@@ -221,13 +225,11 @@ class FileSystemTierManager(SecondaryTierManager):
         self._store_jobs[job_id] = job_metadata
         paths = [self.file_mapper.get_file_name(key) for key in keys]
         chunk_ids = job_metadata.chunk_ids.tolist()
-        nbytes = self._rows_nbytes(chunk_ids)
-        use_o_direct = self._rows_o_direct(chunk_ids)
+        use_o_direct = self._rows_o_direct(job_metadata.chunk_ids)
 
         def store_task() -> None:
             rows = [self.kv_rows.row_pieces(cid) for cid in chunk_ids]
-            num_written = batch_store_block(paths, rows, use_o_direct)
-            self._job_bytes[job_id] = nbytes * num_written // max(len(rows), 1)
+            self._job_bytes[job_id] = batch_store_block(paths, rows, use_o_direct)
 
         self._pool.enqueue_store(job_id, 1, [store_task])
 
@@ -255,10 +257,12 @@ class FileSystemTierManager(SecondaryTierManager):
             # TODO (varun): Path generation is expensive. Consider doing in
             # Scheduler thread.
             paths = [self.file_mapper.get_file_name(k) for k in keys]
-            chunk_ids = job_metadata.chunk_ids.tolist()
+            chunk_ids = job_metadata.chunk_ids
             assert len(paths) == len(chunk_ids)
-            self._job_bytes[job_id] = self._rows_nbytes(chunk_ids)
-            rows = [self.kv_rows.row_pieces(cid) for cid in chunk_ids]
+            self._job_bytes[job_id] = self.kv_rows.rows_nbytes(
+                self._valid_rows(chunk_ids)
+            )
+            rows = [self.kv_rows.row_pieces(cid) for cid in chunk_ids.tolist()]
 
             try:
                 batch_load_block(paths, rows, self._rows_o_direct(chunk_ids))
@@ -282,20 +286,15 @@ class FileSystemTierManager(SecondaryTierManager):
 
         self._pool.enqueue_load(job_id, 1, [load_task])
 
-    def _rows_nbytes(self, rows: list[int]) -> int:
-        """Bytes in ``rows``; rows outside kv_rows fail in the I/O task."""
-        kv_rows = self.kv_rows
-        return sum(
-            kv_rows.row_nbytes(row) for row in rows if 0 <= row < kv_rows.num_rows
-        )
+    def _valid_rows(self, rows: np.ndarray) -> np.ndarray:
+        """``rows`` within kv_rows; the others fail in the I/O task."""
+        return rows[(rows >= 0) & (rows < self.kv_rows.num_rows)]
 
-    def _rows_o_direct(self, rows: list[int]) -> bool:
-        kv_rows = self.kv_rows
-        return all(
-            self._region_o_direct[kv_rows.locate(row)[0]]
-            for row in rows
-            if 0 <= row < kv_rows.num_rows
-        )
+    def _rows_o_direct(self, rows: np.ndarray) -> bool:
+        if self._all_o_direct:
+            return True
+        indices = self.kv_rows.region_indices(self._valid_rows(rows))
+        return bool(self._region_o_direct[indices].all())
 
     @override
     def get_finished_jobs(self) -> Iterable[JobResult]:

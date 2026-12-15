@@ -100,6 +100,23 @@ class KVRows:
             self.first_row.append(num_rows)
             num_rows += region.num_rows
         self.num_rows = num_rows
+        self._row_nbytes = np.array([region.row_nbytes for region in self.regions])
+
+    def region_indices(self, rows: np.ndarray) -> np.ndarray:
+        """Region index of each of ``rows``, which must be in range."""
+        if len(self.regions) == 1:
+            return np.zeros(len(rows), dtype=np.int64)
+        return np.searchsorted(self.first_row, rows, side="right") - 1
+
+    def row_nbytes_of(self, rows: np.ndarray) -> np.ndarray:
+        """Bytes of each of ``rows``, which must be in range."""
+        return self._row_nbytes[self.region_indices(rows)]
+
+    def rows_nbytes(self, rows: np.ndarray) -> int:
+        """Total bytes of ``rows``, which must be in range."""
+        if len(self.regions) == 1:
+            return len(rows) * self.regions[0].row_nbytes
+        return int(self.row_nbytes_of(rows).sum())
 
     def locate(self, row: int) -> tuple[int, int]:
         """``(region index, row within the region)`` of global ``row``."""

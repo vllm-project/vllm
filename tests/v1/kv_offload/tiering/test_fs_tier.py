@@ -740,7 +740,7 @@ def test_store_load_roundtrip_without_o_direct(tmp_path, monkeypatch):
         n_write_threads=4,
     )
     try:
-        assert tier._region_o_direct == [False]
+        assert not tier._region_o_direct.any()
 
         keys = [key(0), key(1)]
         expected = tensor[:2].clone()
@@ -802,8 +802,14 @@ def test_split_rows_roundtrip_through_contiguous_files(
     expected = {row: b"".join(rows.row_pieces(row)) for row in range(6)}
     try:
         keys = [key(10), key(11), key(12)]
-        tier.submit_store(make_job(1, keys, [3, 4, 1]))
+        tier.submit_store(make_job(0, keys[2:], [1]))
         assert [r.success for r in drain(tier)] == [True]
+        tier.submit_store(make_job(1, keys, [3, 4, 1]))
+        results = drain(tier)
+        assert [r.success for r in results] == [True]
+        row_bytes = num_layers * page
+        # The primary row was already on disk.
+        assert results[0].transfer_bytes == 2 * row_bytes
         for k, row in zip(keys, [3, 4, 1]):
             with open(tier.file_mapper.get_file_name(k), "rb") as f:
                 assert f.read() == expected[row]
@@ -813,7 +819,6 @@ def test_split_rows_roundtrip_through_contiguous_files(
         tier.submit_load(make_job(2, keys, [5, 2, 0], is_promotion=True))
         results = drain(tier)
         assert [r.success for r in results] == [True]
-        row_bytes = num_layers * page
         assert results[0].transfer_bytes == 2 * row_bytes + primary[0].nbytes
         assert b"".join(rows.row_pieces(5)) == expected[3]
         assert b"".join(rows.row_pieces(2)) == expected[4]

@@ -252,8 +252,7 @@ class NixlTransport(DataTransport):
         ]
         self._reg = self._agent.register_memory(reg_descs, mem_type="DRAM")
 
-        block_tuples = [(addr, nbytes, 0) for addr, nbytes in self._local_rows.descs]
-        xfer_dlist = self._agent.get_xfer_descs(block_tuples, mem_type="DRAM")
+        xfer_dlist = self._agent.get_xfer_descs(self._local_rows.descs, mem_type="DRAM")
         self._local_dlist = self._agent.prep_xfer_dlist("NIXL_INIT_AGENT", xfer_dlist)
         logger.info(
             "NixlTransport %s: registered %d blocks in %d regions",
@@ -359,8 +358,7 @@ class NixlTransport(DataTransport):
         """
         nixl_name = self._agent.add_remote_agent(agent_metadata)
         try:
-            block_descs = [(addr, nbytes, 0) for addr, nbytes in rows.descs]
-            xfer_dlist = self._agent.get_xfer_descs(block_descs, mem_type="DRAM")
+            xfer_dlist = self._agent.get_xfer_descs(rows.descs, mem_type="DRAM")
             remote_dlist = self._agent.prep_xfer_dlist(nixl_name, xfer_dlist)
         except Exception:
             # All builds run on the single-worker _reg_executor, so another
@@ -470,7 +468,10 @@ class NixlTransport(DataTransport):
         )
         local_rows = np.asarray(local_idxs, dtype=np.int64)
         remote_rows = np.asarray(remote_idxs, dtype=np.int64)
-        remote_descs = self._remote_rows[peer_id]
+        remote_descs = self._remote_rows.get(peer_id)
+        if remote_descs is None:
+            # The peer was removed since its dlist was read.
+            return None
         if not (
             len(local_rows) == len(remote_rows)
             and _in_range(local_rows, self._local_rows.num_rows)
