@@ -313,6 +313,7 @@ mod tests {
 
     use super::*;
     use crate::backends::NO_VALID_CHUNK_ERROR;
+    use crate::backends::tests::spawn_server;
 
     fn mm_input() -> RequestFuncInput {
         let frag: Arc<str> =
@@ -408,29 +409,7 @@ mod tests {
     fn spawn_sse_server_with_body(
         write_body: impl FnOnce(&mut std::net::TcpStream) + Send + 'static,
     ) -> String {
-        use std::io::{BufRead, BufReader, Read};
-
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut reader = BufReader::new(stream.try_clone().unwrap());
-            let mut content_length = 0;
-            loop {
-                let mut line = String::new();
-                reader.read_line(&mut line).unwrap();
-                if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-                    content_length = v.trim().parse().unwrap();
-                }
-                if line == "\r\n" {
-                    break;
-                }
-            }
-            reader.read_exact(&mut vec![0; content_length]).unwrap();
-
-            write_body(&mut stream);
-        });
-        format!("http://{addr}/v1/chat/completions")
+        format!("http://{}/v1/chat/completions", spawn_server(write_body))
     }
 
     #[tokio::test]

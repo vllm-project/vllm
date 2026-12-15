@@ -196,38 +196,20 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backends::tests::spawn_server;
 
     /// Serve `body` as one streaming completions response over a raw socket.
     /// Returns the endpoint URL.
     fn spawn_sse_server(body: &'static str) -> String {
-        use std::io::{BufRead, BufReader, Read, Write};
+        use std::io::Write;
 
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut reader = BufReader::new(stream.try_clone().unwrap());
-            let mut content_length = 0;
-            loop {
-                let mut line = String::new();
-                reader.read_line(&mut line).unwrap();
-                if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-                    content_length = v.trim().parse().unwrap();
-                }
-                if line == "\r\n" {
-                    break;
-                }
-            }
-            reader.read_exact(&mut vec![0; content_length]).unwrap();
-            stream
-                .write_all(
-                    format!(
-                        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\
-                         connection: close\r\n\r\n{body}"
-                    )
-                    .as_bytes(),
-                )
-                .unwrap();
+        let addr = spawn_server(move |stream| {
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\
+                 connection: close\r\n\r\n{body}"
+            )
+            .unwrap();
         });
         format!("http://{addr}/v1/completions")
     }
