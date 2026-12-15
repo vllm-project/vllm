@@ -5,10 +5,11 @@ import copy
 import time
 import weakref
 from abc import ABC, abstractmethod
-from collections.abc import Mapping, Sequence
+from collections import deque
+from collections.abc import Iterator, Mapping, Sequence
 from concurrent.futures import Executor, Future, ThreadPoolExecutor
-from contextlib import ExitStack
-from dataclasses import replace
+from contextlib import AbstractContextManager, ExitStack, suppress
+from dataclasses import dataclass, replace
 from functools import cached_property
 from threading import Lock
 from typing import TYPE_CHECKING, Any, ClassVar, Generic, cast, overload
@@ -48,9 +49,15 @@ from vllm.multimodal.parse import (
 )
 from vllm.multimodal.processing import BaseMultiModalProcessor
 from vllm.multimodal.processing import ProcessorInputs as MMProcessorInputs
+from vllm.multimodal.processing.context import TimingContext
+from vllm.multimodal.processing.processor import _StagedMultiModalProcessing
 from vllm.multimodal.registry import MultiModalTimingRegistry
 from vllm.tokenizers import TokenizerLike
-from vllm.tokenizers.hf import HfTokenizer, maybe_make_thread_pool
+from vllm.tokenizers.hf import (
+    HfTokenizer,
+    ThreadSafeHFTokenizerMixin,
+    maybe_make_thread_pool,
+)
 from vllm.utils.async_utils import make_async
 from vllm.utils.counter import AtomicCounter
 from vllm.utils.mistral import is_mistral_tokenizer
@@ -93,6 +100,17 @@ HF_SERVER_OWNED_CHAT_TEMPLATE_KWARGS = SERVER_OWNED_CHAT_TEMPLATE_KWARGS | {
     "return_dict",
     "return_tensors",
 }
+
+
+@dataclass(slots=True)
+class _StagedOfflinePrompt:
+    """Stage-1 worker output for two-stage offline parallel rendering."""
+
+    tok_prompt: TokPrompt | None = None
+    ready_input: EngineInput | None = None
+    mm_staged: _StagedMultiModalProcessing | None = None
+    mm_timing_ctx: TimingContext | None = None
+    is_enc_dec: bool = False
 
 
 class _SwappableExecutor(Executor):
@@ -1215,6 +1233,141 @@ class BaseRenderer(ABC, Generic[_T]):
 
         return mm_inputs
 
+    @staticmethod
+    def _attach_tokens_prompt_metadata(
+        prompt: TokensPrompt,
+        engine_input: TokensInput | MultiModalInput,
+    ) -> TokensInput | MultiModalInput:
+        if (prompt_text := prompt.get("prompt")) is not None:
+            engine_input["prompt"] = prompt_text
+        if cache_salt := prompt.get("cache_salt"):
+            engine_input["cache_salt"] = cache_salt
+        # Narrow the union — `prompt_token_offsets` is only on TokensInput.
+        if engine_input["type"] == "token" and (
+            (offsets := prompt.get("prompt_token_offsets")) is not None
+        ):
+            engine_input["prompt_token_offsets"] = offsets
+
+        if engine_input["type"] == "token" and (
+            (echo_mask := prompt.get("prompt_echo_mask")) is not None
+        ):
+            engine_input["prompt_echo_mask"] = echo_mask
+
+        return engine_input
+
+    def _is_tokenizer_thread_safe(self) -> bool:
+        return self.tokenizer is None or isinstance(
+            self.tokenizer, ThreadSafeHFTokenizerMixin
+        )
+
+    def _offline_parallel_workers(self) -> int:
+        workers = self.model_config.renderer_num_workers
+        return workers if workers is not None and workers > 1 else 1
+
+    def _prewarm_mm_processor_for_parallel(self) -> None:
+        mm_processor = self.mm_processor
+        if mm_processor is None:
+            return
+        # Pre-populate cached_property descriptors on the main thread before
+        # workers access them concurrently (Python 3.12+ removed internal locks).
+        info = mm_processor.info
+        _ = info.data_parser
+        _ = info.supported_mm_limits
+        _ = info.allowed_mm_limits
+        if hasattr(info, "preprocess_config"):
+            _ = info.preprocess_config
+
+    def _stage1_singleton_tok_prompt(
+        self,
+        prompt_idx: int,
+        prompt: SingletonTokPrompt,
+        *,
+        mm_req_id: str | None,
+        cache: BaseMultiModalProcessorCache | None,
+        cache_lock: AbstractContextManager[Any],
+        claimed_hashes: dict[str, int],
+    ) -> _StagedOfflinePrompt:
+        if "prompt_embeds" in prompt:
+            return _StagedOfflinePrompt(
+                ready_input=self._process_embeds(prompt)  # type: ignore[arg-type]
+            )
+
+        tok_prompt = cast(TokensPrompt, prompt)
+        prompt_token_ids = tok_prompt["prompt_token_ids"]
+        if multi_modal_data := tok_prompt.get("multi_modal_data"):
+            mm_processor = self.get_mm_processor()
+            req_id = mm_req_id or (
+                f"renderer{self.api_process_rank}-mm-{self._mm_req_counter.inc(1)}"
+            )
+            mm_data_items = mm_processor.info.parse_mm_data(multi_modal_data)
+            mm_uuid_items = parse_mm_uuids(tok_prompt.get("multi_modal_uuids"))
+            mm_uuid_items = self._process_mm_uuids(
+                multi_modal_data, mm_data_items, mm_uuid_items, req_id
+            )
+            mm_processor_inputs = MMProcessorInputs(
+                prompt_token_ids,
+                mm_data_items,
+                mm_uuid_items,
+                hf_processor_mm_kwargs=tok_prompt.get("mm_processor_kwargs") or {},
+                media_io_kwargs=tok_prompt.get("media_io_kwargs") or {},
+                cache=cache,
+            )
+            mm_timing_ctx = self._mm_timing_registry.get(req_id)
+            mm_staged = mm_processor.prepare_apply(
+                mm_processor_inputs,
+                mm_timing_ctx,
+                cache_lock=cache_lock,
+                claimed_hashes=claimed_hashes,
+                prompt_idx=prompt_idx,
+            )
+            return _StagedOfflinePrompt(
+                tok_prompt=tok_prompt,
+                mm_staged=mm_staged,
+                mm_timing_ctx=mm_timing_ctx,
+            )
+
+        engine_input = self._attach_tokens_prompt_metadata(
+            tok_prompt, tokens_input(prompt_token_ids)
+        )
+        return _StagedOfflinePrompt(ready_input=engine_input)
+
+    def _commit_staged_offline_prompt(
+        self,
+        staged: _StagedOfflinePrompt,
+        *,
+        skip_mm_cache: bool,
+        tok_params: TokenizeParams,
+        cache_lock: AbstractContextManager[Any],
+    ) -> EngineInput:
+        engine_input: EngineInput
+        if staged.mm_staged is not None:
+            assert staged.tok_prompt is not None and staged.mm_timing_ctx is not None
+            mm_processor = self.get_mm_processor()
+            mm_inputs = mm_processor.commit_apply(
+                staged.mm_staged,
+                staged.mm_timing_ctx,
+                cache_lock=cache_lock,
+            )
+            if skip_mm_cache:
+                mm_inputs["skip_mm_cache"] = True
+            self.update_mm_cache_stats()
+            engine_input = self._attach_tokens_prompt_metadata(
+                cast(TokensPrompt, staged.tok_prompt), mm_inputs
+            )
+            self._truncate_expanded_prompt(engine_input, tok_params)
+        elif staged.is_enc_dec:
+            assert staged.tok_prompt is not None
+            engine_input = self._process_enc_dec(
+                cast(EncoderDecoderTokPrompt, staged.tok_prompt),
+                skip_mm_cache=skip_mm_cache,
+            )
+        else:
+            assert staged.ready_input is not None
+            engine_input = staged.ready_input
+
+        engine_input["arrival_time"] = time.time()
+        return engine_input
+
     def _process_tokens(
         self,
         prompt: TokensPrompt,
@@ -1636,6 +1789,287 @@ class BaseRenderer(ABC, Generic[_T]):
             )
             for prompt in tok_prompts
         ]
+
+    def _run_staged_offline_pipeline(
+        self,
+        total: int,
+        submit: Any,
+        *,
+        max_in_flight: int,
+        skip_mm_cache: bool,
+        tok_params: TokenizeParams,
+        cache_lock: AbstractContextManager[Any],
+    ) -> Iterator[EngineInput]:
+        pending: deque[Future[_StagedOfflinePrompt]] = deque()
+        next_idx = 0
+        with set_default_torch_num_threads(1):
+            try:
+                while next_idx < total and len(pending) < max_in_flight:
+                    pending.append(submit(next_idx))
+                    next_idx += 1
+
+                while pending:
+                    staged = pending.popleft().result()
+                    if next_idx < total:
+                        pending.append(submit(next_idx))
+                        next_idx += 1
+                    yield self._commit_staged_offline_prompt(
+                        staged,
+                        skip_mm_cache=skip_mm_cache,
+                        tok_params=tok_params,
+                        cache_lock=cache_lock,
+                    )
+            finally:
+                for fut in pending:
+                    fut.cancel()
+                for fut in pending:
+                    if not fut.cancelled():
+                        with suppress(Exception):
+                            fut.result()
+
+    def iter_render_cmpl(
+        self,
+        prompts: Sequence[DictPrompt | bytes],
+        tok_params: TokenizeParams | None = None,
+        *,
+        prompt_extras: dict[str, Any] | None = None,
+        skip_mm_cache: bool = False,
+    ) -> Iterator[EngineInput]:
+        """Yield rendered completion inputs in prompt order.
+
+        When `renderer_num_workers > 1` and multiple prompts are supplied,
+        runs stateless tokenization and multimodal preprocessing in a bounded
+        sliding window on `self._executor` (stage 1) and commits cache updates
+        in strict input order on the main thread (stage 2).
+        """
+        if len(prompts) == 0:
+            raise VLLMValidationError(
+                "You must pass at least one prompt", parameter="prompt"
+            )
+
+        if tok_params is None:
+            tok_params = self.default_cmpl_tok_params
+
+        workers = self._offline_parallel_workers()
+        if workers <= 1 or len(prompts) <= 1:
+            for prompt in prompts:
+                (engine_input,) = self.render_cmpl(
+                    [prompt],
+                    tok_params,
+                    prompt_extras=prompt_extras,
+                    skip_mm_cache=skip_mm_cache,
+                )
+                yield engine_input
+            return
+
+        extras = dict(prompt_extras or {})
+        req_media_io_kwargs = extras.pop("media_io_kwargs", None)
+        cache = (
+            self._mm_processor_only_cache if skip_mm_cache else self._mm_processor_cache
+        )
+        tokenizer_thread_safe = self._is_tokenizer_thread_safe()
+
+        self._drain_mm_cache_invalidations()
+        self._prewarm_mm_processor_for_parallel()
+
+        cache_lock = Lock()
+        claimed_hashes: dict[str, int] = {}
+
+        def _stage1_bytes(raw: bytes) -> _StagedOfflinePrompt:
+            embeds = safe_load_prompt_embeds(self.model_config, raw)
+            return _StagedOfflinePrompt(
+                ready_input=self._process_embeds(EmbedsPrompt(prompt_embeds=embeds))
+            )
+
+        def _tokenize_and_stage(
+            idx: int,
+            dict_prompt: DictPrompt,
+            mm_req_id: str | None,
+        ) -> _StagedOfflinePrompt:
+            if "encoder_prompt" in dict_prompt:
+                tok_prompt = self.tokenize_prompt(dict_prompt, tok_params)
+                if extras:
+                    self._apply_prompt_extras([tok_prompt], extras)
+                return _StagedOfflinePrompt(tok_prompt=tok_prompt, is_enc_dec=True)
+            tok_prompt = self._tokenize_singleton_prompt(
+                cast(SingletonDictPrompt, dict_prompt), tok_params
+            )
+            if extras:
+                self._apply_prompt_extras([tok_prompt], extras)
+            return self._stage1_singleton_tok_prompt(
+                idx,
+                tok_prompt,
+                mm_req_id=mm_req_id,
+                cache=cache,
+                cache_lock=cache_lock,
+                claimed_hashes=claimed_hashes,
+            )
+
+        def _submit(idx: int) -> Future[_StagedOfflinePrompt]:
+            raw_prompt = prompts[idx]
+            if isinstance(raw_prompt, bytes):
+                return self._executor.submit(_stage1_bytes, raw_prompt)
+
+            dict_prompt = self._copy_prompt_dict(raw_prompt)
+            self._apply_prompt_media_io_kwargs([dict_prompt], req_media_io_kwargs)
+            mm_req_id = (
+                f"renderer{self.api_process_rank}-mm-{self._mm_req_counter.inc(1)}"
+                if "encoder_prompt" not in dict_prompt
+                and dict_prompt.get("multi_modal_data")
+                else None
+            )
+            if tokenizer_thread_safe and "encoder_prompt" not in dict_prompt:
+                return self._executor.submit(
+                    _tokenize_and_stage, idx, dict_prompt, mm_req_id
+                )
+            tok_prompt = self.tokenize_prompt(dict_prompt, tok_params)
+            if extras:
+                self._apply_prompt_extras([tok_prompt], extras)
+            if "encoder_prompt" in dict_prompt:
+                fut: Future[_StagedOfflinePrompt] = Future()
+                fut.set_result(
+                    _StagedOfflinePrompt(tok_prompt=tok_prompt, is_enc_dec=True)
+                )
+                return fut
+            return self._executor.submit(
+                self._stage1_singleton_tok_prompt,
+                idx,
+                cast(SingletonTokPrompt, tok_prompt),
+                mm_req_id=mm_req_id,
+                cache=cache,
+                cache_lock=cache_lock,
+                claimed_hashes=claimed_hashes,
+            )
+
+        yield from self._run_staged_offline_pipeline(
+            len(prompts),
+            _submit,
+            max_in_flight=workers * 2,
+            skip_mm_cache=skip_mm_cache,
+            tok_params=tok_params,
+            cache_lock=cache_lock,
+        )
+
+    def iter_render_chat(
+        self,
+        conversations: Sequence[list["ChatCompletionMessageParam"]],
+        chat_params: ChatParams,
+        tok_params: TokenizeParams | None = None,
+        *,
+        prompt_extras: dict[str, Any] | None = None,
+        skip_mm_cache: bool = False,
+    ) -> Iterator[EngineInput]:
+        """Yield rendered chat inputs in conversation order.
+
+        Uses the same bounded two-stage parallel pipeline as `iter_render_cmpl`
+        when `renderer_num_workers > 1` and multiple conversations are supplied.
+        """
+        if tok_params is None:
+            tok_params = self.default_chat_tok_params
+
+        workers = self._offline_parallel_workers()
+        if workers <= 1 or len(conversations) <= 1:
+            for conversation in conversations:
+                _, (engine_input,) = self.render_chat(
+                    [conversation],
+                    chat_params,
+                    tok_params,
+                    prompt_extras=prompt_extras,
+                    skip_mm_cache=skip_mm_cache,
+                )
+                yield engine_input
+            return
+
+        extras = dict(prompt_extras or {})
+        req_media_io_kwargs = extras.pop("media_io_kwargs", None)
+        default_media_io_kwargs = self._get_default_media_io_kwargs()
+        if default_media_io_kwargs:
+            chat_params = replace(
+                chat_params,
+                media_io_kwargs=merge_media_io_kwargs(
+                    default_media_io_kwargs,
+                    chat_params.media_io_kwargs,
+                ),
+            )
+        if req_media_io_kwargs:
+            chat_params = replace(
+                chat_params,
+                media_io_kwargs=merge_media_io_kwargs(
+                    chat_params.media_io_kwargs, req_media_io_kwargs
+                ),
+            )
+
+        cache = (
+            self._mm_processor_only_cache if skip_mm_cache else self._mm_processor_cache
+        )
+        can_parallel_chat = (
+            self._is_tokenizer_thread_safe()
+            and not self.model_config.enable_prompt_embeds
+        )
+
+        self._drain_mm_cache_invalidations()
+        self._prewarm_mm_processor_for_parallel()
+
+        cache_lock = Lock()
+        claimed_hashes: dict[str, int] = {}
+
+        def _render_and_tokenize(
+            conversation: list["ChatCompletionMessageParam"],
+        ) -> tuple[TokPrompt, bool]:
+            _, dict_prompt = self.render_messages(conversation, chat_params)
+            self._apply_chat_media_io_kwargs([dict_prompt], chat_params.media_io_kwargs)
+            is_enc_dec = "encoder_prompt" in dict_prompt
+            tok_prompt = self.tokenize_prompt(dict_prompt, tok_params)
+            if extras:
+                self._apply_prompt_extras([tok_prompt], extras)
+            return tok_prompt, is_enc_dec
+
+        def _stage1_conversation(
+            idx: int,
+            conversation: list["ChatCompletionMessageParam"],
+        ) -> _StagedOfflinePrompt:
+            tok_prompt, is_enc_dec = _render_and_tokenize(conversation)
+            if is_enc_dec:
+                return _StagedOfflinePrompt(tok_prompt=tok_prompt, is_enc_dec=True)
+            return self._stage1_singleton_tok_prompt(
+                idx,
+                cast(SingletonTokPrompt, tok_prompt),
+                mm_req_id=None,
+                cache=cache,
+                cache_lock=cache_lock,
+                claimed_hashes=claimed_hashes,
+            )
+
+        def _submit(idx: int) -> Future[_StagedOfflinePrompt]:
+            conversation = conversations[idx]
+            if can_parallel_chat:
+                return self._executor.submit(_stage1_conversation, idx, conversation)
+
+            tok_prompt, is_enc_dec = _render_and_tokenize(conversation)
+            if is_enc_dec:
+                fut: Future[_StagedOfflinePrompt] = Future()
+                fut.set_result(
+                    _StagedOfflinePrompt(tok_prompt=tok_prompt, is_enc_dec=True)
+                )
+                return fut
+            return self._executor.submit(
+                self._stage1_singleton_tok_prompt,
+                idx,
+                cast(SingletonTokPrompt, tok_prompt),
+                mm_req_id=None,
+                cache=cache,
+                cache_lock=cache_lock,
+                claimed_hashes=claimed_hashes,
+            )
+
+        yield from self._run_staged_offline_pipeline(
+            len(conversations),
+            _submit,
+            max_in_flight=workers * 2,
+            skip_mm_cache=skip_mm_cache,
+            tok_params=tok_params,
+            cache_lock=cache_lock,
+        )
 
     async def render_cmpl_async(
         self,

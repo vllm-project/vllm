@@ -460,9 +460,12 @@ class ModelConfig:
     process and can cap the request rate well below what the engine can
     sustain.
 
-    The offline `LLM` entrypoint uses the synchronous renderer path and
-    processes prompts (including multimodal preprocessing) serially, so
-    this setting has no effect there (the offline default is 1)."""
+    The offline `LLM` entrypoint defaults to 1 worker to avoid CPU
+    oversubscription in multi-rank launchers. Setting `renderer_num_workers > 1`
+    enables two-stage multi-threaded offline rendering across batched prompts
+    (parallel stateless tokenization and multimodal preprocessing in worker
+    threads, followed by ordered cache updates and request submission on the
+    main thread)."""
 
     # Pooler config
     pooler_config: PoolerConfig | None = None
