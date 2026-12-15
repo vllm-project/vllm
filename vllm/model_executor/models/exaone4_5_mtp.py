@@ -34,8 +34,6 @@ from .utils import (
     maybe_prefix,
 )
 
-KVCache = tuple[torch.Tensor, torch.Tensor]
-
 
 @support_torch_compile
 class Exaone4_5MultiTokenPredictor(ExaoneMoeMultiTokenPredictor):

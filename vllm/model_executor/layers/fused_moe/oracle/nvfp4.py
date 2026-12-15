@@ -38,6 +38,7 @@ from vllm.model_executor.layers.quantization.utils.nvfp4_emulation_utils import 
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
+    kNvfp4DynamicToken,
 )
 from vllm.model_executor.utils import move_parameter, refill_derived
 
@@ -64,6 +65,7 @@ class NvFp4MoeBackend(Enum):
 # token. ``make_nvfp4_moe_kernel`` only hands ``per_token_activation`` to these.
 PER_TOKEN_NVFP4_MOE_BACKENDS = frozenset(
     {
+        NvFp4MoeBackend.EMULATION,
         NvFp4MoeBackend.FLASHINFER_CUTEDSL,
         NvFp4MoeBackend.FLASHINFER_TRTLLM,
     }
@@ -260,6 +262,11 @@ def select_nvfp4_moe_backend(
         NvFp4MoeBackend.EMULATION,
     ]
     AVAILABLE_BACKENDS = prioritize_humming(AVAILABLE_BACKENDS)
+    per_token_activation = activation_key == kNvfp4DynamicToken
+    if per_token_activation:
+        AVAILABLE_BACKENDS = [
+            b for b in AVAILABLE_BACKENDS if b in PER_TOKEN_NVFP4_MOE_BACKENDS
+        ]
 
     NVFP4_BACKENDS_WITH_CLAMP = {
         NvFp4MoeBackend.B12X,
@@ -294,6 +301,14 @@ def select_nvfp4_moe_backend(
             and requested_backend == NvFp4MoeBackend.FLASHINFER_CUTEDSL
         ):
             requested_backend = NvFp4MoeBackend.FLASHINFER_CUTEDSL_BATCHED
+        if (
+            per_token_activation
+            and requested_backend not in PER_TOKEN_NVFP4_MOE_BACKENDS
+        ):
+            raise ValueError(
+                f"moe_backend={runner_backend!r} does not support per-token "
+                "NVFP4 activation for this activation format."
+            )
         if (
             config.swiglu_limit is not None
             and requested_backend not in NVFP4_BACKENDS_WITH_CLAMP
