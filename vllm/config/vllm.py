@@ -3849,16 +3849,17 @@ class VllmConfig:
         parallel_config = self.parallel_config
 
         schedule = parallel_config.dbo_schedule
-        if schedule == "all-reduce-overlap" and parallel_config.enable_expert_parallel:
-            # Backends that own dispatch/combine and model-local sequence
-            # parallelism can bypass TP all-reduces even on one DP rank.
-            if (
+        if schedule == "all-reduce-overlap":
+            if parallel_config.enable_expert_parallel and (
                 parallel_config.all2all_backend == PASSTHROUGH_ALL2ALL_BACKEND
                 or self.kernel_config.moe_backend in NATIVE_MEGA_MOE_BACKENDS
             ):
+                # Backends that own dispatch/combine can bypass TP all-reduces
+                # even on one DP rank.
                 unsupported.append("all-reduce-overlap with MoE megakernels")
-            # Uneven microbatches can cross the model's token threshold and
-            # execute different numbers of all-reduce handoffs.
+            # Model-local sequence parallelism is gated on TP > 1 (with or
+            # without EP); uneven microbatches can cross its token threshold
+            # and execute different numbers of all-reduce handoffs.
             if model_config is not None and (
                 (
                     model_config.architecture == "HYV4ForCausalLM"

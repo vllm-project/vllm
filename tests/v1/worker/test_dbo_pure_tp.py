@@ -156,8 +156,9 @@ def test_tp_ep_dbo_rejects_backend_owned_communication(backend):
     assert any("megakernels" in reason for reason in unsupported)
 
 
-def test_tp_ep_dbo_ihc_sequence_parallel():
-    cfg = _config(ep=True, schedule="all-reduce-overlap")
+@pytest.mark.parametrize("ep", [False, True])
+def test_all_reduce_overlap_rejects_ihc_sequence_parallel(ep):
+    cfg = _config(ep=ep, schedule="all-reduce-overlap" if ep else None)
     cfg.model_config.architecture = "HYV4ForCausalLM"
     assert not VllmConfig._get_dbo_unsupported_features(cfg)
     cfg.model_config.hf_text_config.enable_ihc = True
@@ -165,12 +166,16 @@ def test_tp_ep_dbo_ihc_sequence_parallel():
     assert any("sequence parallelism" in reason for reason in unsupported)
 
 
-def test_tp_ep_dbo_cuda_residual_sequence_parallel(monkeypatch):
+@pytest.mark.parametrize("ep", [False, True])
+@pytest.mark.parametrize("arch", ["DeepseekV32ForCausalLM", "GlmMoeDsaForCausalLM"])
+def test_all_reduce_overlap_rejects_cuda_residual_sequence_parallel(
+    monkeypatch, ep, arch
+):
     from vllm import envs
     from vllm.platforms import current_platform
 
-    cfg = _config(ep=True, schedule="all-reduce-overlap")
-    cfg.model_config.architecture = "DeepseekV32ForCausalLM"
+    cfg = _config(ep=ep, schedule="all-reduce-overlap" if ep else None)
+    cfg.model_config.architecture = arch
     monkeypatch.setattr(type(current_platform), "is_cuda", lambda self: True)
     monkeypatch.setattr(envs, "VLLM_RESIDUAL_SP_MIN_TOKENS", 1024)
     unsupported = VllmConfig._get_dbo_unsupported_features(cfg)
@@ -220,7 +225,16 @@ def test_single_dp_rank_splits_on_its_own(
         assert desc.cg_mode == CUDAGraphMode.NONE
 
 
-def test_all_reduce_overlap_preserves_full_cudagraph_and_skips_ubatch_twin():
+@pytest.mark.parametrize(
+    ("threshold_decode", "expected_mode", "expected_ubatches"),
+    [
+        (32, CUDAGraphMode.NONE, 2),  # at/above decode threshold: split eagerly
+        (65536, CUDAGraphMode.FULL, 1),  # below decode threshold: keep FULL graph
+    ],
+)
+def test_all_reduce_overlap_respects_decode_threshold_with_full_cudagraph(
+    threshold_decode, expected_mode, expected_ubatches
+):
     full_desc = BatchExecutionDescriptor(
         cg_mode=CUDAGraphMode.FULL,
         num_tokens=32,
@@ -236,34 +250,52 @@ def test_all_reduce_overlap_preserves_full_cudagraph_and_skips_ubatch_twin():
         dp_size=1,
         dp_rank=0,
         need_eager=False,
-        parallel_config=_parallel(threshold_prefill=256, threshold_decode=32),
+        parallel_config=_parallel(
+            threshold_prefill=256, threshold_decode=threshold_decode
+        ),
         allow_ubatching=True,
         uniform_decode=True,
     )
     assert sync is None
-    assert desc.cg_mode == CUDAGraphMode.FULL
-    assert desc.num_ubatches == 1
+    assert desc.cg_mode == expected_mode
+    assert desc.num_ubatches == expected_ubatches
 
-    for schedule, expect_twin in (
-        ("all-reduce-overlap", False),
-        ("dispatch-combine-overlap", True),
-    ):
-        mgr = CudaGraphManager.__new__(CudaGraphManager)
-        mgr.ubatch_runner = object()  # type: ignore[assignment]
-        mgr.vllm_config = SimpleNamespace(  # type: ignore[assignment]
-            parallel_config=SimpleNamespace(
-                use_ubatching=True,
-                dbo_schedule=schedule,
-                num_ubatches=2,
-                dbo_decode_token_threshold=32,
-                dbo_prefill_token_threshold=256,
-            )
+
+@pytest.mark.parametrize(
+    ("schedule", "dp_size", "expect_twin"),
+    [
+        ("all-reduce-overlap", 1, False),
+        ("all-reduce-overlap", 2, True),
+        ("dispatch-combine-overlap", 1, True),
+        ("dispatch-combine-overlap", 2, True),
+    ],
+)
+def test_all_reduce_overlap_skips_ubatch_twin_only_on_single_dp_rank(
+    schedule, dp_size, expect_twin
+):
+    full_desc = BatchExecutionDescriptor(
+        cg_mode=CUDAGraphMode.FULL,
+        num_tokens=32,
+        num_reqs=32,
+        uniform_token_count=1,
+    )
+    mgr = CudaGraphManager.__new__(CudaGraphManager)
+    mgr.ubatch_runner = object()  # type: ignore[assignment]
+    mgr.vllm_config = SimpleNamespace(  # type: ignore[assignment]
+        parallel_config=SimpleNamespace(
+            use_ubatching=True,
+            dbo_schedule=schedule,
+            data_parallel_size=dp_size,
+            num_ubatches=2,
+            dbo_decode_token_threshold=32,
+            dbo_prefill_token_threshold=256,
         )
-        twin = mgr._maybe_ubatch_twin(full_desc)
-        if expect_twin:
-            assert twin is not None and twin.num_ubatches == 2
-        else:
-            assert twin is None
+    )
+    twin = mgr._maybe_ubatch_twin(full_desc)
+    if expect_twin:
+        assert twin is not None and twin.num_ubatches == 2
+    else:
+        assert twin is None
 
 
 @pytest.mark.parametrize(("num_ubatches", "expected"), [(1, 0), (2, 1)])

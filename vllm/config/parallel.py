@@ -1488,7 +1488,7 @@ class ParallelConfig:
             # dbo_decode_token_threshold before enabling all-reduce-overlap by
             # default for TP+EP on one DP rank. Keep the existing default
             # (dispatch-combine-overlap) for TP+EP until threshold tuning avoids
-            # short-prompt prefill regressions.
+            # decode and short-prompt prefill regressions.
             self.dbo_schedule = (
                 "all-reduce-overlap"
                 if single_dp_rank_tp and not self.enable_expert_parallel
