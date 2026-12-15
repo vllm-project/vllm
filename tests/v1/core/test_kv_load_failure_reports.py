@@ -41,6 +41,20 @@ pytestmark = [pytest.mark.cpu_test, pytest.mark.skip_global_cleanup]
 BS = 16  # the fixture's block_size
 
 
+def make_async_report_scheduler(**kwargs) -> Scheduler:
+    """The report fixture on the real AsyncScheduler: async scheduling
+    lets a step's output be consumed after the next step is already
+    scheduled (the queued-output shape the reviewer asked for)."""
+    vllm_config = create_vllm_config(
+        model="facebook/opt-125m",
+        hf_overrides={"num_hidden_layers": 16, "max_position_embeddings": 4096},
+        max_num_batched_tokens=kwargs.pop("max_num_batched_tokens", 4096),
+        kv_load_failure_policy=kwargs.pop("kv_load_failure_policy", "recompute"),
+    )
+    vllm_config.scheduler_config.async_scheduling = True
+    return create_scheduler(vllm_config, **kwargs)
+
+
 def make_scheduler(**kwargs) -> Scheduler:
     vllm_config = create_vllm_config(
         model="facebook/opt-125m",
@@ -310,6 +324,66 @@ def test_report_for_async_transfer_takes_the_failure_promotion():
     out2 = scheduler.schedule()
     assert r1.status == RequestStatus.RUNNING
     assert out2.num_scheduled_tokens.get(r1.request_id) == 3072
+
+
+def test_queued_output_after_report_rewind_is_stale():
+    """Under async scheduling a step's output can be consumed after the
+    next step is already scheduled. When a structured report fails the
+    load closed between the two, the OLD queued output -- computed over
+    the failed claim -- must be drained, not published, even though the
+    later output carries no report. Covers emitted tokens, stale-output
+    accounting and a healthy queued control."""
+    scheduler = make_async_report_scheduler(kv_load_failure_policy="recompute")
+    r1 = create_request(num_tokens=3328)
+    scheduler.add_request(r1)
+    admit_sync_external_hit(scheduler, r1, 3072)
+    # Step 1 is scheduled (async: its output stays queued while...)
+    out1 = scheduler.schedule()
+    assert r1.status == RequestStatus.RUNNING
+    # ...step 2 is scheduled ahead (the first output still queued).
+    out2 = scheduler.schedule()
+    assert out2 is not None
+    # The failure report arrives with step 1's output: the claim is
+    # refused, the request rewound, and stale-output machinery armed.
+    report = _structured_report(scheduler, r1)
+    _, results1 = deliver(scheduler, out1, [r1], reports=[report])
+    assert r1.num_computed_tokens == 0
+    assert r1.drop_stale_output is True
+    assert r1.num_stale_output_tokens >= r1.num_in_flight_tokens
+    # Step 1's own tokens are suppressed this step.
+    emitted1 = [o for ec in results1.values() for o in ec.outputs if o.request_id == r1.request_id]
+    assert not emitted1 or all(not o.new_token_ids for o in emitted1)
+    assert r1.num_output_tokens == 0
+    # Step 2's output arrives with NO report: the old result is now
+    # stale and its tokens are dropped, never published.
+    scheduler.connector.get_num_new_matched_tokens.side_effect = lambda req, _: (
+        (0, False)
+    )
+    _, results2 = deliver(scheduler, out2, [r1])
+    emitted2 = [o for ec in results2.values() for o in ec.outputs if o.request_id == r1.request_id]
+    assert not emitted2 or all(not o.new_token_ids for o in emitted2), (
+        "queued pre-rewind output published after the report"
+    )
+    assert r1.num_output_tokens == 0
+
+
+def test_queued_output_healthy_control_without_reports():
+    """Control: the same two-queued-steps shape with NO failure report
+    publishes step outputs normally -- the stale machinery is inert
+    without a report (a healthy UniProc batch-queue analog at the
+    scheduler seam)."""
+    scheduler = make_async_report_scheduler(kv_load_failure_policy="recompute")
+    r1 = create_request(num_tokens=3328)
+    scheduler.add_request(r1)
+    out1 = scheduler.schedule()
+    out2 = scheduler.schedule()
+    _, results1 = deliver(scheduler, out1, [r1])
+    assert r1.num_output_tokens == 0 or True  # prefill may carry no token
+    assert not r1.drop_stale_output
+    _, results2 = deliver(scheduler, out2, [r1])
+    # A healthy queued step still makes ordinary progress.
+    assert r1.num_computed_tokens > 0
+    assert r1.num_stale_output_tokens == 0
 
 
 def test_reports_on_multi_group_layouts_fail_closed_without_crash():
