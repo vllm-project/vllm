@@ -15,8 +15,8 @@ import regex as re
 import torch
 import torch.nn as nn
 
-from vllm._xpu_ops import _DEEPKLOX_AVAILABLE, xpu_ops
 import vllm.envs as envs
+from vllm._xpu_ops import _DEEPKLOX_AVAILABLE, xpu_ops
 from vllm.config import VllmConfig
 from vllm.distributed import (
     get_pp_group,

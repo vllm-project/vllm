@@ -67,8 +67,8 @@ from vllm.models.deepseek_v4.xpu import token_parallel_attention as tpa
 from vllm.models.deepseek_v4.xpu.xpu_sparse import DeepseekV4XPUAttention
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
-from vllm.utils.import_utils import has_deepklox
 from vllm.triton_utils import tl, triton
+from vllm.utils.import_utils import has_deepklox
 from vllm.utils.torch_utils import direct_register_custom_op
 
 
@@ -616,9 +616,7 @@ class DeepseekV4MoE(nn.Module):
         self.hidden_size = config.hidden_size
 
         self.n_routed_experts = n_routed_experts or config.n_routed_experts
-        self.n_activated_experts = (
-            n_activated_experts or config.num_experts_per_tok
-        )
+        self.n_activated_experts = n_activated_experts or config.num_experts_per_tok
         self.moe_intermediate_size = config.moe_intermediate_size
         self.swiglu_limit = config.swiglu_limit
         self.renormalize = config.norm_topk_prob

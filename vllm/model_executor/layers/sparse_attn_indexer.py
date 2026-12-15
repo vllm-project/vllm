@@ -1012,12 +1012,8 @@ def sparse_attn_indexer(
                 own_start, own_end = split.own_rows(row_start, row_end)
                 if own_end <= own_start:
                     continue
-                cu_seqlen_ks = cu_seqlen_ks[
-                    own_start - row_start : own_end - row_start
-                ]
-                cu_seqlen_ke = cu_seqlen_ke[
-                    own_start - row_start : own_end - row_start
-                ]
+                cu_seqlen_ks = cu_seqlen_ks[own_start - row_start : own_end - row_start]
+                cu_seqlen_ke = cu_seqlen_ke[own_start - row_start : own_end - row_start]
                 row_start, row_end = own_start, own_end
             k_quant = k_quant_full[: chunk.max_local_total_seq_lens]
             k_scale = k_scale_full[: chunk.max_local_total_seq_lens]
@@ -1050,9 +1046,7 @@ def sparse_attn_indexer(
             q_start, q_end = row_start - q_row_offset, row_end - q_row_offset
             q_slice = prefill_q[q_start:q_end]
             q_scale_slice = (
-                prefill_q_scale[q_start:q_end]
-                if prefill_q_scale is not None
-                else None
+                prefill_q_scale[q_start:q_end] if prefill_q_scale is not None else None
             )
             weights_slice = prefill_weights[q_start:q_end]
             topk_indices = topk_indices_buffer[row_start:row_end, :topk_tokens]
