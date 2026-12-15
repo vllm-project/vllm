@@ -82,3 +82,15 @@ def test_boundary_rows_without_mono():
         True,
         False,
     ]
+
+
+def test_mono_rows_refused_with_monokernel(monkeypatch):
+    """`VLLM_ERGO_AKR_MONO_ROWS` with `--monokernel` is refused at model build:
+    the mono runs its steps' attention through the routes."""
+    from vllm.models.ergo.amd import model as ergo_model
+
+    monkeypatch.setattr(ergo_model, "MIN_ROWS", 16)
+    monkeypatch.setattr(ergo_model, "check_package", lambda: None)
+    cfg = VllmConfig(kernel_config=KernelConfig(monokernel=True))
+    with pytest.raises(ValueError, match="VLLM_ERGO_AKR_MONO_ROWS"):
+        ergo_model.ErgoModel(vllm_config=cfg)

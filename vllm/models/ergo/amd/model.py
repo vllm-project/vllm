@@ -162,6 +162,14 @@ class ErgoModel(nn.Module, EagleModelMixin):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__()
         check_package()
+        if MIN_ROWS and vllm_config.kernel_config.monokernel:
+            # The mono decode kernel runs the attention of its steps in vLLM, and
+            # steps it does not take (e.g. the sampler warm-up) reach the routes.
+            raise ValueError(
+                "Ergo --monokernel: leave VLLM_ERGO_AKR_MONO_ROWS unset; the "
+                "amd_kernels routes serve the parts of a mono step that run in "
+                "vLLM and every step the mono does not take."
+            )
         config: ErgoConfig = vllm_config.model_config.hf_config
         self.config = config
         self.dtype = vllm_config.model_config.dtype

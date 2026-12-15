@@ -97,7 +97,9 @@ decode, verify and prefill steps of every size up to the bounds below, where
 their amd-kernels entry accepts the call. `VLLM_ERGO_AKR_MONO_ROWS=N` (default
 0) leaves the target-model steps of at most `N` rows to a decode kernel that
 replaces the whole target forward; the speculative-decoding routes
-(`ergo_lm_head` to `ergo_draft_context_store`) serve every size regardless.
+(`ergo_lm_head` to `ergo_draft_context_store`) serve every size regardless. With
+`--monokernel` leave it unset (the model refuses it): that decode kernel runs the
+attention of its steps through the routes.
 Every route checks its amd-kernels entry's blocker and runs the stock path
 (logging the reason once) where it declines. The routes are declared in
 `vllm/models/ergo/amd/akr_attention.py`, `akr_glue.py`, `akr_spec.py` and
