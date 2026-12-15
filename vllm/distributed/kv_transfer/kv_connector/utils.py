@@ -5,7 +5,7 @@
 import math
 import time
 from collections import defaultdict
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, replace
 from itertools import chain
 from typing import TYPE_CHECKING, Any, Literal, cast
@@ -24,7 +24,6 @@ from vllm.exceptions import VLLMValidationError
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.platforms import current_platform
-from vllm.utils import length_from_prompt_token_ids_or_embeds
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.attention.backend import AttentionBackend
@@ -36,6 +35,7 @@ if TYPE_CHECKING:
     from vllm.distributed.kv_transfer.kv_checksum.checksum import KVChecksumRecord
     from vllm.distributed.kv_transfer.kv_connector.base import KVConnectorBase
     from vllm.sampling_params import SamplingParams
+    from vllm.v1.request import Request
     from vllm.v1.worker.worker_base import WorkerBase
 
 logger = init_logger(__name__)
@@ -84,31 +84,21 @@ def get_transferred_mrope_position_delta(
 
 
 def validate_transferred_mrope_position_delta(
-    vllm_config: VllmConfig,
-    sampling_params: "SamplingParams | None",
-    prompt_token_ids: list[int] | None,
-    prompt_embeds: torch.Tensor | None,
-    position_limit: int | None,
+    vllm_config: VllmConfig, request: "Request"
 ) -> None:
     """Validate the offset and its resulting positions before worker dispatch."""
-    delta = get_transferred_mrope_position_delta(vllm_config, sampling_params)
+    if any(feature.modality != "prompt_embeds" for feature in request.mm_features):
+        return
+    delta = get_transferred_mrope_position_delta(vllm_config, request.sampling_params)
     if delta is None or not vllm_config.model_config.uses_mrope:
         return
 
-    assert sampling_params is not None
-    prompt_len = length_from_prompt_token_ids_or_embeds(prompt_token_ids, prompt_embeds)
-    max_model_len = vllm_config.model_config.max_model_len
-    max_tokens = sampling_params.max_tokens
-    speculative_config = vllm_config.speculative_config
-    lookahead = (
-        (speculative_config.num_speculative_tokens or 0)
-        if speculative_config is not None
-        else 0
-    )
-    sequence_len = (
-        max_model_len
-        if max_tokens is None
-        else min(prompt_len + max_tokens + lookahead, max_model_len)
+    assert vllm_config.kv_transfer_config is not None
+    position_limit = vllm_config.kv_transfer_config.mrope_position_limit
+    prompt_len = request.num_prompt_tokens
+    sequence_len = min(
+        prompt_len + request.max_tokens + vllm_config.num_speculative_tokens,
+        vllm_config.model_config.max_model_len,
     )
     # Prefill positions and the delta are staged in signed 32-bit slots.
     # Decode positions start at prompt_len + delta and index the RoPE cache.
@@ -125,16 +115,38 @@ def validate_transferred_mrope_position_delta(
         )
 
 
-def get_mrope_position_limit(worker: "WorkerBase") -> int | None:
+def measure_mrope_position_limit(
+    vllm_config: VllmConfig, collective_rpc: Callable[..., list[Any]]
+) -> None:
+    """Record the smallest loaded M-RoPE table across all decode ranks."""
+    config = vllm_config.kv_transfer_config
+    if (
+        config is None
+        or not config.is_kv_consumer
+        or not vllm_config.model_config.uses_mrope
+    ):
+        return
+    limits = collective_rpc(_worker_mrope_position_limit)
+    config.mrope_position_limit = min(
+        (limit for limit in limits if limit is not None), default=None
+    )
+
+
+def _worker_mrope_position_limit(worker: "WorkerBase") -> int | None:
+    get_draft_model = getattr(worker, "get_draft_model", None)
+    draft = get_draft_model() if get_draft_model is not None else None
+    return get_mrope_position_limit(worker.get_model(), draft)
+
+
+def get_mrope_position_limit(
+    model: torch.nn.Module, draft: torch.nn.Module | None
+) -> int | None:
     """Return the smallest rotary position table on this worker."""
     from vllm.model_executor.layers.rotary_embedding.mrope import MRotaryEmbedding
 
-    modules = worker.get_model().modules()
-    runner = getattr(worker, "model_runner", None)
-    get_draft_model = getattr(runner, "get_draft_model", None)
-    draft_model = get_draft_model() if get_draft_model is not None else None
-    if draft_model is not None:
-        modules = chain(modules, draft_model.modules())
+    modules = model.modules()
+    if draft is not None:
+        modules = chain(modules, draft.modules())
 
     return min(
         (

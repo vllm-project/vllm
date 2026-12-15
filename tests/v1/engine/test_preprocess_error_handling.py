@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from unittest.mock import MagicMock
+from pathlib import Path
 
 import pytest
 import torch
-import torch.cuda
+from transformers import Qwen2VLConfig
 
 from vllm import LLM, SamplingParams
 from vllm.config import (
@@ -14,88 +14,15 @@ from vllm.config import (
     VllmConfig,
     set_current_vllm_config,
 )
-from vllm.distributed.kv_transfer.kv_connector.utils import (
-    MROPE_POSITION_DELTA_KEY,
-    get_mrope_position_limit,
-)
+from vllm.distributed.kv_transfer.kv_connector.utils import MROPE_POSITION_DELTA_KEY
 from vllm.exceptions import VLLMValidationError
 from vllm.model_executor.layers.rotary_embedding.mrope import MRotaryEmbedding
 from vllm.platforms import current_platform
 from vllm.v1.engine import EngineCoreRequest
 from vllm.v1.engine.core import EngineCore
+from vllm.v1.request import Request
 
 MODEL_NAME = "vllm/tiny-random-LlamaForCausalLM"
-
-
-@pytest.mark.parametrize(
-    ("delta", "position_limit", "accepted"),
-    [
-        (-5, 12, False),
-        (-4, 12, True),
-        (0, 12, True),
-        (6.0, 12, True),
-        (7, 12, False),
-        (torch.iinfo(torch.int32).max - 5, None, True),
-        (torch.iinfo(torch.int32).max - 4, None, False),
-    ],
-)
-def test_transferred_mrope_delta_fits_decode_context(delta, position_limit, accepted):
-    core = object.__new__(EngineCore)
-    core.vllm_config = VllmConfig(
-        kv_transfer_config=KVTransferConfig(
-            kv_connector="OffloadingConnector",
-            kv_role="kv_consumer",
-        ),
-    )
-    core.vllm_config.model_config = MagicMock(
-        spec=ModelConfig, uses_mrope=True, max_model_len=8
-    )
-    core.mm_receiver_cache = None
-    core.request_block_hasher = None
-    core.prefix_hash_config = None
-    core._mrope_position_limit = position_limit
-    request = EngineCoreRequest(
-        request_id="test-request",
-        prompt_token_ids=[1, 2, 3, 4],
-        mm_features=None,
-        sampling_params=SamplingParams(
-            max_tokens=2,
-            extra_args={"kv_transfer_params": {MROPE_POSITION_DELTA_KEY: delta}},
-        ),
-        pooling_params=None,
-        arrival_time=0.0,
-        lora_request=None,
-        cache_salt=None,
-        data_parallel_rank=None,
-    )
-
-    if not accepted:
-        with pytest.raises(VLLMValidationError, match=MROPE_POSITION_DELTA_KEY):
-            core.preprocess_add_request(request)
-        return
-
-    processed, _ = core.preprocess_add_request(request)
-    assert processed.kv_transfer_params == {MROPE_POSITION_DELTA_KEY: delta}
-
-
-def test_mrope_position_limit_uses_loaded_target_and_draft_tables():
-    def rope(positions_factor: int):
-        return MRotaryEmbedding(
-            head_size=6,
-            rotary_dim=6,
-            max_position_embeddings=8,
-            base=10_000,
-            is_neox_style=True,
-            dtype=torch.float32,
-            mrope_section=[1, 1, 1],
-            positions_factor=positions_factor,
-        )
-
-    worker = MagicMock()
-    with set_current_vllm_config(VllmConfig()):
-        worker.get_model.return_value = rope(4)
-        worker.model_runner.get_draft_model.return_value = rope(2)
-    assert get_mrope_position_limit(worker) == 16
 
 
 def test_preprocess_error_handling(monkeypatch: pytest.MonkeyPatch):
@@ -146,3 +73,110 @@ def test_preprocess_error_handling(monkeypatch: pytest.MonkeyPatch):
     assert len(outputs) == 1
     assert len(outputs[0].outputs[0].token_ids) > 0
     assert outputs[0].outputs[0].finish_reason in ("stop", "length")
+
+
+@pytest.fixture
+def mrope_model(tmp_path: Path) -> str:
+    Qwen2VLConfig(
+        architectures=["Qwen2VLForConditionalGeneration"],
+        text_config={
+            "hidden_size": 128,
+            "num_attention_heads": 1,
+            "num_key_value_heads": 1,
+            "num_hidden_layers": 1,
+            "intermediate_size": 128,
+            "vocab_size": 256,
+            "bos_token_id": 1,
+            "eos_token_id": 2,
+            "max_position_embeddings": 32,
+            "rope_parameters": {"rope_type": "default", "mrope_section": [16, 24, 24]},
+        },
+    ).save_pretrained(tmp_path)
+    return str(tmp_path)
+
+
+def _sampling_params(delta: int | float) -> SamplingParams:
+    return SamplingParams(
+        max_tokens=2,
+        temperature=0,
+        detokenize=False,
+        ignore_eos=True,
+        extra_args={"kv_transfer_params": {MROPE_POSITION_DELTA_KEY: delta}},
+    )
+
+
+def test_transferred_mrope_delta_fits_staging_range(mrope_model: str):
+    from vllm.distributed.kv_transfer.kv_connector.utils import (
+        validate_transferred_mrope_position_delta,
+    )
+
+    config = VllmConfig(
+        model_config=ModelConfig(model=mrope_model, skip_tokenizer_init=True),
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="ExampleConnector", kv_role="kv_consumer"
+        ),
+    )
+
+    def request(delta: int):
+        return Request(
+            request_id="test",
+            prompt_token_ids=[1, 2, 3, 4],
+            sampling_params=_sampling_params(delta),
+            pooling_params=None,
+        )
+
+    last_delta = torch.iinfo(torch.int32).max - 5
+    with pytest.raises(VLLMValidationError, match=MROPE_POSITION_DELTA_KEY):
+        validate_transferred_mrope_position_delta(config, request(last_delta + 1))
+    validate_transferred_mrope_position_delta(config, request(last_delta))
+
+
+def test_mrope_position_limit_uses_loaded_target_and_draft_tables():
+    from vllm.distributed.kv_transfer.kv_connector.utils import get_mrope_position_limit
+
+    def rope(positions_factor: int):
+        return MRotaryEmbedding(
+            head_size=6,
+            rotary_dim=6,
+            max_position_embeddings=8,
+            base=10_000,
+            is_neox_style=True,
+            dtype=torch.float32,
+            mrope_section=[1, 1, 1],
+            positions_factor=positions_factor,
+        )
+
+    with set_current_vllm_config(VllmConfig()):
+        assert get_mrope_position_limit(rope(4), rope(2)) == 16
+
+
+def test_transferred_mrope_delta_fits_loaded_table(vllm_runner, mrope_model: str):
+    with vllm_runner(
+        mrope_model,
+        load_format="dummy",
+        max_model_len=32,
+        max_num_seqs=1,
+        skip_tokenizer_init=True,
+        language_model_only=True,
+        enforce_eager=True,
+        kv_cache_memory_bytes=8 * 1024**2,
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="ExampleConnector",
+            kv_role="kv_consumer",
+            kv_connector_extra_config={"shared_storage_path": mrope_model},
+        ),
+    ) as runner:
+        # With 4 * 32 positions, four prompt and two output tokens allow delta 122.
+        for delta, reason in [
+            (123, "error"),
+            (122.0, "length"),
+            (-5, "error"),
+            (-4, "length"),
+            (0, "length"),
+        ]:
+            (output,) = runner.llm.generate(
+                {"prompt_token_ids": [1, 2, 3, 4]},
+                _sampling_params(delta),
+                use_tqdm=False,
+            )
+            assert output.outputs[0].finish_reason == reason
