@@ -51,6 +51,7 @@ from vllm.tokenizers import get_tokenizer
 from vllm.utils.argparse_utils import FlexibleArgumentParser
 from vllm.utils.mem_constants import GB_bytes
 from vllm.utils.network_utils import get_open_port
+from vllm.utils.system_utils import _release_libgomp_threads
 from vllm.utils.torch_utils import (
     available_cpu_count,
     set_random_seed,  # noqa: F401 - re-exported for use in test files
@@ -1203,6 +1204,7 @@ def compare_all_settings(
     method: str = "generate",
     max_wait_seconds: float | None = None,
     include_seeded_sampling: bool = True,
+    prompt: str = "Hello, my name is",
 ) -> None:
     """Launch API server with several different sets of arguments/environments
     and compare the results of the API calls with the first set of arguments.
@@ -1213,6 +1215,7 @@ def compare_all_settings(
         all_envs: A list of environment dictionaries to pass to the API server.
         include_seeded_sampling: Whether to include temperature=1.0 seeded
             sampling checks in the default generate comparison.
+        prompt: The prompt used for the comparison.
 
     """
     trust_remote_code = False
@@ -1240,7 +1243,6 @@ def compare_all_settings(
             can_force_load_format = False
             break
 
-    prompt = "Hello, my name is"
     token_ids = tokenizer(prompt).input_ids
     ref_results: list = []
     for i, (args, env) in enumerate(zip(all_args, all_envs)):
@@ -1390,18 +1392,12 @@ def init_test_distributed_environment(
         set_current_vllm_config,
     )
     from vllm.platforms import current_platform
-    from vllm.utils.network_utils import aiter_requires_tcp_store
 
     # get_open_port() closes its probe socket before the ranks bind, leaving
-    # the port unreserved, so prefer a file store as the executors do. This
+    # the port unreserved, so use a file store as the executors do. This
     # runs in every Ray worker, so the path must come from the shared token
     # rather than a per-call uuid4(), or each rank would get its own file.
-    if aiter_requires_tcp_store():
-        distributed_init_method = f"tcp://localhost:{distributed_init_port}"
-    else:
-        distributed_init_method = (
-            f"file://{_test_rendezvous_path(distributed_init_port)}"
-        )
+    distributed_init_method = f"file://{_test_rendezvous_path(distributed_init_port)}"
     backend = current_platform.dist_backend
 
     if data_parallel_size > 1:
@@ -1862,6 +1858,8 @@ def fork_new_process_for_each_test(func: Callable[_P, None]) -> Callable[_P, Non
             exc_file_path = exc_file.name
             delete_after.callback(os.remove, exc_file_path)
 
+            # A child cannot safely pause the parent's OpenMP pool at engine startup.
+            _release_libgomp_threads()
             pid = os.fork()
             print(f"Fork a new process to run a test {pid}")
             if pid == 0:

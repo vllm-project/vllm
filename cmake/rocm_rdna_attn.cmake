@@ -13,6 +13,7 @@ function(rdna_attn_target TARGET ARCHES)
   set(_DTYPES Fp16 Bf16)
   set(_OUT ${CMAKE_CURRENT_BINARY_DIR}/rdna_attn)
   set(_UNITS "")
+  set(_DEPS "")
   foreach(_KERNEL IN LISTS _KERNELS)
     foreach(_HEAD_DIM IN LISTS _HEAD_DIMS)
       foreach(_DTYPE IN LISTS _DTYPES)
@@ -25,9 +26,13 @@ static const bool kRegistered =
     register_${_KERNEL}<HeadDim::k${_HEAD_DIM}, Dtype::k${_DTYPE}>();
 ")
         list(APPEND _UNITS ${_UNIT})
+        list(APPEND _DEPS "\"${_UNIT}\": [\"${CMAKE_CURRENT_FUNCTION_LIST_FILE}\"]")
       endforeach()
     endforeach()
   endforeach()
+  # Each unit's input, for tools/ci/rocm_kernel_symbol_map.py.
+  list(JOIN _DEPS ", " _DEPS)
+  file(CONFIGURE OUTPUT ${_OUT}/generated-source-deps.json CONTENT "{${_DEPS}}\n" @ONLY)
 
   add_library(${TARGET} OBJECT ${_UNITS})
   set_source_files_properties(${_UNITS} PROPERTIES LANGUAGE ${VLLM_GPU_LANG})
@@ -37,6 +42,6 @@ static const bool kRegistered =
   target_include_directories(${TARGET} PRIVATE ${CMAKE_SOURCE_DIR}/csrc/rocm)
   # -O3 regardless of build type. Some builds leave values unused.
   target_compile_options(${TARGET} PRIVATE
-    $<$<COMPILE_LANGUAGE:${VLLM_GPU_LANG}>:${VLLM_ROCM_EXT_FLAGS}>
+    $<$<COMPILE_LANGUAGE:${VLLM_GPU_LANG}>:${VLLM_GPU_FLAGS}>
     -O3 -g0 -Wno-unused-variable)
 endfunction()
