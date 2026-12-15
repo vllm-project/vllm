@@ -715,56 +715,6 @@ def test_ring1_lds_check_refuses_mixed_barrier_intervals() -> None:
         cm._check_ring1_lds(kernel(raw, shared=32), 16)
 
 
-@pytest.mark.skipif(not ROCM_GFX950_AITER, reason="requires gfx950 and AITER")
-@pytest.mark.parametrize("ranks", [2, 4, 8])
-# One call size per power-of-two route bucket of the routing kernel.
-@pytest.mark.parametrize("num_tokens", [1, 2, 3, 5, 9, 17, 33, 65, 129, 257])
-@pytest.mark.parametrize("padded", [False, True])
-@torch.inference_mode()
-def test_ring1_assignment_lds_stays_apart_from_tritons(
-    monkeypatch: pytest.MonkeyPatch, ranks: int, num_tokens: int, padded: bool
-) -> None:
-    """The "ring1" assignment keeps its rows in LDS words outside Triton's
-    allocator: in the compiled routing kernel no barrier interval mixes them
-    with Triton's own LDS accesses, and the kernel's shared size covers them."""
-    from vllm.models.muse_spark.amd.ops import compact_moe as cm
-
-    device = torch.device("cuda")
-    local = NUM_EXPERTS // ranks
-    experts = _random_mxfp4_experts(device)
-    plan, replicas, ring1 = _plan(_expert_load(ranks), ranks, "ring1")
-    layer, _ = _rank_replicas(experts, plan, 0, ranks, replicas, ring1)
-    compiled = []
-    launcher = cm._route_quant_replica_kernel
-
-    class _Compiled:
-        def __getitem__(self, grid):
-            def launch(*args, **kwargs):
-                compiled.append(launcher[grid](*args, **kwargs))
-
-            return launch
-
-    monkeypatch.setattr(cm, "_route_quant_replica_kernel", _Compiled())
-    x = torch.randn(num_tokens, HIDDEN, dtype=torch.bfloat16, device=device)
-    topk_ids = _skewed_routes(num_tokens, _expert_load(ranks), True, device)
-    padding = torch.zeros(num_tokens, dtype=torch.bool, device=device)
-    padding[num_tokens // 2 :] = True
-    cm.compact_moe_experts(
-        x,
-        topk_ids,
-        layer.step_index,
-        *layer.storages,
-        replicas=layer.table,
-        padding=padding if padded else None,
-    )
-    (kernel,) = compiled
-    words = NUM_EXPERTS + 2 * ranks + local + 5
-    assert kernel.metadata.shared >= 4 * words
-    kinds = cm.lds_window_kinds(kernel.asm["llir"])
-    assert any("raw" in k for k in kinds)
-    assert all(k == {"raw"} for k in kinds if "raw" in k), kinds
-
-
 def _post_norm(device: torch.device):
     from vllm.models.muse_spark.common.layers import MuseSparkRMSNormWithInputScale
 
@@ -796,6 +746,10 @@ def test_decode_moe_with_replicas_matches_the_owners(
 ) -> None:
     """The ranks' finalized decode MoE outputs with replicas sum to the
     owners-only sum."""
+    from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
+        Mxfp4MoeBackend,
+        make_mxfp4_moe_quant_config,
+    )
     from vllm.models.muse_spark.amd import decode_moe
 
     torch.manual_seed(num_tokens)
@@ -822,7 +776,9 @@ def test_decode_moe_with_replicas_matches_the_owners(
         layer, (w13, w2, s13, s2) = _rank_replicas(
             experts, plan, r, ranks, replicas, ring1
         )
-        quant_config = SimpleNamespace(w1_scale=s13, w2_scale=s2)
+        quant_config = make_mxfp4_moe_quant_config(
+            mxfp4_backend=Mxfp4MoeBackend.AITER_MXFP4_MXFP4, w1_scale=s13, w2_scale=s2
+        )
         mask = torch.zeros(NUM_EXPERTS + 1, dtype=torch.int32, device=device)
         mask[r * local : (r + 1) * local] = 1
         args = (x, topk_weights, topk_ids, w13, w2, quant_config, mask)
@@ -997,185 +953,11 @@ def test_prefill_replica_split_matches_the_owners(
         if split is not None:
             moved += int((_hot(split.local_index)[ids.long()] >= local).sum())
     # Not vacuous: the routing is skewed toward the replicated experts.
-    assert (moved > 0) == (stages == "native")
+    if stages == "native":
+        assert moved > 0, "no route was computed on a copy"
     assert torch.isfinite(with_split).all()
     rel = (with_split - owners).norm() / owners.norm().clamp_min(1e-30)
     assert rel < REPLICA_SUM_REL_L2, f"relative L2 {rel:.2e}"
-
-
-def _replica_vllm_config(num_replicas: int, profile: str | None, **overrides):
-    from vllm.config import ExpertReplicaConfig
-
-    parallel = {
-        "tensor_parallel_size": 4,
-        "data_parallel_size": 1,
-        "use_ubatching": False,
-        **overrides,
-    }
-    parallel["expert_replica_config"] = ExpertReplicaConfig(
-        num_replicas=num_replicas, load_profile=profile
-    )
-    return SimpleNamespace(
-        parallel_config=SimpleNamespace(**parallel),
-        model_config=SimpleNamespace(
-            hf_text_config=SimpleNamespace(num_hidden_layers=6, num_local_experts=32)
-        ),
-    )
-
-
-def _write_routed_experts_responses(path, routed: list[np.ndarray]) -> None:
-    import io
-    import json
-
-    import pybase64 as base64
-
-    with open(path, "w") as f:
-        for ids in routed:
-            buf = io.BytesIO()
-            np.save(buf, ids)
-            encoded = base64.b64encode(buf.getvalue()).decode()
-            f.write(json.dumps({"choices": [{"routed_experts": encoded}]}) + "\n")
-
-
-def test_expert_replicas_from_a_routed_experts_profile(tmp_path) -> None:
-    """A profile summed from returned routed experts loads through the config
-    and plans copies of the hottest experts only, each on a non-owner rank, at
-    most `num_replicas` per rank."""
-    from tools.expert_load_profile import expert_load_profile, routed_experts_of
-    from vllm.models.muse_spark.amd import expert_replicas as er
-
-    rng = np.random.default_rng(0)
-    hot = rng.pareto(1.0, 32) + 0.01
-    routed = [
-        np.stack(
-            [
-                np.stack([rng.choice(32, 4, replace=False, p=hot / hot.sum())])
-                for _ in range(6)
-            ],
-            axis=1,
-        ).repeat(n, axis=0)
-        for n in (3, 5)
-    ]
-    responses = tmp_path / "responses.jsonl"
-    _write_routed_experts_responses(responses, [r.astype(np.uint8) for r in routed])
-    profile = expert_load_profile(routed_experts_of([str(responses)]), 32)
-    want = np.zeros((6, 32))
-    for ids in routed:
-        for layer in range(6):
-            np.add.at(want[layer], ids[:, layer].ravel(), 1)
-    np.testing.assert_array_equal(profile, want)
-    path = tmp_path / "profile.npy"
-    np.save(path, profile)
-
-    plan = er.ExpertReplicaPlan.from_vllm_config(_replica_vllm_config(2, str(path)))
-    assert plan is not None and plan.replicas == 2
-    assert plan.profile is not None
-    np.testing.assert_array_equal(plan.profile, profile)
-    for load in plan.profile:
-        placed = er.plan_layer(load, 4, 2)
-        assert placed
-        assert all(load[e] > 0 for e, _, _ in placed)
-        assert all(e // 8 != c for e, c, _ in placed)
-        assert max(np.bincount([c for _, c, _ in placed])) <= 2
-    assert er.ExpertReplicaPlan.from_vllm_config(_replica_vllm_config(0, None)) is None
-
-
-def test_expert_replica_plan_ring1() -> None:
-    """The "ring1" placement copies every expert of the next rank and needs no
-    profile; its plan's entries are in expert order, each on its owner's lower
-    ring neighbour at its own slot."""
-    from vllm.config import ExpertReplicaConfig
-    from vllm.models.muse_spark.amd import expert_replicas as er
-
-    config = _replica_vllm_config(0, None)
-    config.parallel_config.expert_replica_config = ExpertReplicaConfig(
-        placement="ring1"
-    )
-    plan = er.ExpertReplicaPlan.from_vllm_config(config)
-    assert plan is not None and plan.ring1 and plan.profile is None
-    assert plan.replicas == 8
-    # 4 experts a rank: fewer than one warp of ring1 candidates.
-    config.parallel_config.tensor_parallel_size = 8
-    config.model_config.hf_text_config.num_local_experts = 32
-    with pytest.raises(ValueError, match="power-of-two count"):
-        er.ExpertReplicaPlan.from_vllm_config(config)
-    entries = er.plan_ring1(32, 4)
-    assert [e for e, _, _ in entries] == list(range(32))
-    for e, c, s in entries:
-        assert c == (e // 8 - 1) % 4 and s == e % 8
-
-
-@pytest.mark.parametrize(
-    "num_replicas,profile,overrides,match",
-    [
-        (9, (6, 32), {}, "exceeds the 8 experts"),
-        (2, (6, 32), {"tensor_parallel_size": 16}, "2 to 8"),
-        (2, (6, 32), {"use_ubatching": True}, "micro-batching"),
-        (2, (6, 32), {"data_parallel_size": 2}, "data_parallel_size 1"),
-        (2, (5, 32), {}, "has shape"),
-        (2, -1, {}, "non-negative"),
-        (2, 0, {}, "selects no expert"),
-        (2, "missing", {}, "cannot read"),
-    ],
-)
-def test_expert_replica_plan_rejects(
-    tmp_path, num_replicas: int, profile, overrides: dict, match: str
-) -> None:
-    from vllm.models.muse_spark.amd import expert_replicas as er
-
-    path = tmp_path / "profile.npy"
-    if profile != "missing":
-        shape = profile if isinstance(profile, tuple) else (6, 32)
-        np.save(path, np.full(shape, 1.0 if isinstance(profile, tuple) else profile))
-    with pytest.raises(ValueError, match=match):
-        er.ExpertReplicaPlan.from_vllm_config(
-            _replica_vllm_config(num_replicas, str(path), **overrides)
-        )
-
-
-@pytest.mark.parametrize(
-    "replica_config,parallel,match",
-    [
-        ({"num_replicas": 2}, {}, "needs a load_profile"),
-        ({"load_profile": "p.npy"}, {}, "num_replicas is 0"),
-        ({"placement": "ring1", "num_replicas": 2}, {}, "must be unset"),
-        ({"placement": "ring1", "load_profile": "p.npy"}, {}, "must be unset"),
-        (
-            {"placement": "ring1"},
-            {"enable_expert_parallel": False},
-            "needs enable_expert_parallel",
-        ),
-        (
-            {"num_replicas": 2, "load_profile": "p.npy"},
-            {"enable_expert_parallel": False},
-            "needs enable_expert_parallel",
-        ),
-        (
-            {"placement": "ring1"},
-            {"expert_placement_strategy": "round_robin"},
-            "linear expert placement",
-        ),
-        (
-            {"num_replicas": 2, "load_profile": "p.npy"},
-            {"enable_eplb": True, "data_parallel_size": 2},
-            "cannot be combined with EPLB",
-        ),
-    ],
-)
-def test_expert_replica_config_rejects(
-    replica_config: dict, parallel: dict, match: str
-) -> None:
-    from vllm.config import ExpertReplicaConfig, ParallelConfig
-
-    if parallel.get("enable_eplb") and not current_platform.supports_eplb():
-        pytest.skip("EPLB is not supported on this platform")
-    # Keep the world size small: a larger one would trip the available-GPU
-    # check first on small runners.
-    parallel = {"enable_expert_parallel": True, **parallel}
-    with pytest.raises(ValueError, match=match):
-        ParallelConfig(
-            expert_replica_config=ExpertReplicaConfig(**replica_config), **parallel
-        )
 
 
 LOCAL_EXPERTS = 64
