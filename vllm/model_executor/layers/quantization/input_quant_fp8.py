@@ -216,11 +216,16 @@ class QuantFP8(CustomOp):
                 if row_is_padding is None:
                     x_max = x.abs().max().unsqueeze(-1).to(torch.float32)
                 else:
-                    # Static-shape mask-multiply: boolean gather is
-                    # data-dependent and breaks torch.compile (Dynamo).
+                    # masked_fill keeps a static shape (torch.compile-safe)
+                    # and zeros NaN/Inf padding without NaN*0.
                     rows = x.reshape(num_tokens, x.shape[-1])
-                    keep = (~row_is_padding).to(rows.dtype).unsqueeze(-1)
-                    x_max = (rows * keep).abs().max().unsqueeze(-1).to(torch.float32)
+                    x_max = (
+                        rows.masked_fill(row_is_padding.unsqueeze(-1), 0.0)
+                        .abs()
+                        .max()
+                        .unsqueeze(-1)
+                        .to(torch.float32)
+                    )
 
             scale = (x_max / _FP8_MAX).clamp(min=_FP8_MIN_SCALING_FACTOR)
         else:
