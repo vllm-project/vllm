@@ -390,6 +390,39 @@ def test_jit_monitor_mode_arg(mode):
     assert engine_args.create_observability_config().jit_monitor_mode == mode
 
 
+def test_dynamic_activation_quantization_requires_opt_in(tmp_path, caplog_vllm):
+    from transformers import LlamaConfig
+
+    from vllm.config import ParallelConfig, SpeculativeConfig
+
+    LlamaConfig(
+        architectures=["LlamaForCausalLM"],
+        quantization_config={
+            "quant_method": "fp8",
+            "allow_dynamic_activation_quantization": True,
+        },
+    ).save_pretrained(tmp_path)
+    parser = EngineArgs.add_cli_args(FlexibleArgumentParser())
+    args = ["--model", str(tmp_path)]
+    config = EngineArgs.from_cli_args(parser.parse_args(args)).create_model_config()
+    assert not config.allow_dynamic_activation_quantization
+    assert "model provider requests" in caplog_vllm.text
+
+    args.append("--allow-dynamic-activation-quantization")
+    config = EngineArgs.from_cli_args(parser.parse_args(args)).create_model_config()
+    assert config.allow_dynamic_activation_quantization
+    assert "can reduce accuracy" in caplog_vllm.text
+
+    spec = SpeculativeConfig(
+        target_model_config=config,
+        target_parallel_config=ParallelConfig(),
+        model=str(tmp_path),
+        method="draft_model",
+        num_speculative_tokens=2,
+    )
+    assert spec.draft_model_config.allow_dynamic_activation_quantization
+
+
 def test_sleep_mode_backend_arg():
     """A plugin-registered sleep-mode backend can be selected from the CLI."""
     parser = EngineArgs.add_cli_args(FlexibleArgumentParser())

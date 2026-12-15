@@ -304,6 +304,10 @@ class ModelConfig:
     (linear, moe) and ignore patterns; see `QuantizationConfigArgs`.
     Auto-populated from the matching online shorthand when `quantization` is
     one of the values in `ONLINE_QUANT_SHORTHAND_NAMES`."""
+    allow_dynamic_activation_quantization: bool = False
+    """Allow supported backends to change activation quantization by batch.
+    WARNING: This can reduce accuracy and make outputs depend on other requests
+    in the batch. Checkpoint metadata alone cannot enable this option."""
     allow_deprecated_quantization: bool = False
     """Whether to allow deprecated quantization methods."""
     enforce_eager: bool = False
@@ -1503,6 +1507,17 @@ class ModelConfig:
 
         # Parse quantization method from the HF model config, if available.
         quant_cfg = self.model_arch_config.quantization_config
+
+        if quant_cfg and quant_cfg.get("allow_dynamic_activation_quantization"):
+            logger.warning(
+                "The model provider requests dynamic activation quantization. "
+                "Only --allow-dynamic-activation-quantization grants permission."
+            )
+        if self.allow_dynamic_activation_quantization:
+            logger.warning(
+                "Dynamic activation quantization is allowed. This can reduce "
+                "accuracy and make outputs depend on other requests in the batch."
+            )
 
         if quant_cfg is not None:
             quant_method = quant_cfg["quant_method"]

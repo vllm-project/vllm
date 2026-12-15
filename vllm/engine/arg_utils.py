@@ -635,6 +635,9 @@ class EngineArgs:
     `QuantizationConfigArgs`. Auto-populated from the matching online
     shorthand when `quantization` is one of the values in
     `ONLINE_QUANT_SHORTHAND_NAMES`."""
+    allow_dynamic_activation_quantization: bool = (
+        ModelConfig.allow_dynamic_activation_quantization
+    )
     allow_deprecated_quantization: bool = ModelConfig.allow_deprecated_quantization
     enforce_eager: bool = ModelConfig.enforce_eager
     disable_custom_all_reduce: bool = ParallelConfig.disable_custom_all_reduce
@@ -1019,6 +1022,10 @@ class EngineArgs:
         model_group.add_argument("--quantization", "-q", **model_kwargs["quantization"])
         model_group.add_argument(
             "--quantization-config", **model_kwargs["quantization_config"]
+        )
+        model_group.add_argument(
+            "--allow-dynamic-activation-quantization",
+            **model_kwargs["allow_dynamic_activation_quantization"],
         )
         model_group.add_argument(
             "--allow-deprecated-quantization",
@@ -2104,6 +2111,7 @@ class EngineArgs:
             max_model_len=self.max_model_len,
             quantization=self.quantization,
             quantization_config=self.quantization_config,
+            allow_dynamic_activation_quantization=self.allow_dynamic_activation_quantization,
             allow_deprecated_quantization=self.allow_deprecated_quantization,
             enforce_eager=self.enforce_eager,
             return_sampling_mask=self.return_sampling_mask,

@@ -262,6 +262,7 @@ class DraftModelSpeculatorConfig(SpeculatorConfig):
             spec_target_max_model_len=target.max_model_len,
             quantization=spec.quantization,
             quantization_config=cls.draft_quantization_config(spec),
+            allow_dynamic_activation_quantization=target.allow_dynamic_activation_quantization,
             enforce_eager=target.enforce_eager,
             max_logprobs=target.max_logprobs,
             hf_overrides=draft_hf_overrides,
