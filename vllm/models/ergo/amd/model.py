@@ -445,7 +445,7 @@ class ErgoForCausalLM(nn.Module, SupportsEagle3, MixtureOfExperts):
 
     @staticmethod
     def get_model_state_cls():
-        # the DSpark drafter routes' health check (see akr_spec)
+        # the DSpark drafter routes' warm-up and health check (see akr_spec)
         return model_state_cls()
 
     def update_physical_experts_metadata(

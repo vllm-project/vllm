@@ -65,7 +65,7 @@ def _spec_and_model(device, gen):
         ),
         draft_tokens=torch.zeros(MAX_ROWS, NSPEC, dtype=torch.int64, device=device),
         sample_indices=torch.arange(tokens, device=device),
-        sample_idx_mapping=torch.zeros(tokens, dtype=torch.int32, device=device),
+        sample_idx_mapping=torch.zeros(tokens, dtype=torch.int64, device=device),
         sample_pos=torch.zeros(tokens, dtype=torch.int64, device=device),
         temperature=torch.ones(MAX_ROWS, device=device),
         seeds=torch.zeros(MAX_ROWS, dtype=torch.int64, device=device),
@@ -91,7 +91,8 @@ def fp32_sharded_markov_matches_the_stock_loop(
         device = torch.device("cuda", torch.accelerator.current_device_index())
         gen = torch.Generator(device=device).manual_seed(1234)
         spec, model, w1, w2, lm = _spec_and_model(device, gen)
-        chain = Fp32ShardedMarkov(spec, model, VOCAB // WORLD)
+        chain = Fp32ShardedMarkov(model, NSPEC, MAX_ROWS, VOCAB // WORLD)
+        chain.serves = True  # the speculator's static checks are not under test
         chain.warm_up()
         lm64, w2_64 = lm.double(), w2.double()
         # the stock loop keys each step's draw by its cache column
@@ -119,7 +120,7 @@ def fp32_sharded_markov_matches_the_stock_loop(
                     torch.randint(0, VOCAB, ids.shape, device=device, generator=gen)
                 )
                 spec.draft_logits.values.zero_()
-                assert chain(rows, hidden)
+                assert chain(spec, rows, hidden)
                 torch.accelerator.synchronize()
                 tokens = spec.draft_tokens[:rows].clone()
                 cached = spec.draft_logits.values[:rows].clone()

@@ -22,6 +22,11 @@ import torch
 
 from vllm.distributed import tensor_model_parallel_all_gather
 from vllm.distributed.parallel_state import get_tp_group
+from vllm.models.ergo.amd.akr_spec import (
+    markov_static_reason,
+    serves_speculator,
+    sharded_reason,
+)
 from vllm.triton_utils import tl, triton
 from vllm.v1.worker.gpu.sample.gumbel import gumbel_noised_argmax, spec_step_seed
 from vllm.v1.worker.gpu.spec_decode.draft_logits import draft_logits_row
@@ -195,25 +200,25 @@ class Fp32ShardedMarkov:
     """The Markov steps of a DSpark speculator with an FP32 draft-logits cache,
     on this rank's vocabulary shard (TP8)."""
 
-    def __init__(self, spec, model, vocab_shard: int) -> None:
+    def __init__(self, model, num_steps: int, max_rows: int, vocab_shard: int) -> None:
         from amd_kernels.common.rank8_comm import Rank8Comm
 
         tp = get_tp_group()
-        self.spec = spec
         self.model = model
+        self.serves: bool | None = None
         self.world = tp.world_size
         self.rank = tp.rank_in_group
-        device = spec.draft_logits.values.device
         head = model.model.markov_head
+        self.w1 = head.markov_w1.weight.data
+        device = self.w1.device
         self.vocab = model.logits_processor.org_vocab_size
         self.vocab_local = vocab_shard
         self.vocab_start = self.rank * vocab_shard
-        self.nspec = spec.num_speculative_steps
-        self.max_rows = spec.max_num_reqs
+        self.nspec = num_steps
+        self.max_rows = max_rows
         w2 = head.markov_w2.weight.data
         # this rank's rows of the replicated markov_w2 (a view: no copy)
         self.w2_shard = w2[self.vocab_start : self.vocab_start + vocab_shard]
-        self.w1 = head.markov_w1.weight.data
         self.rank_dim = self.w1.shape[1]
         self.cache_local = torch.empty(
             self.max_rows,
@@ -248,15 +253,25 @@ class Fp32ShardedMarkov:
 
     def warm_up(self) -> None:
         """Compile every kernel variant on every rank, then wait for all ranks,
-        so that no combine waits on a peer's compilation (a collective)."""
-        spec = self.spec
+        so that no combine waits on a peer's compilation (a collective). The
+        stand-ins have the dtypes and strides of the speculator's buffers."""
         n = self.nspec
         dev = self.health.device
+        i64 = torch.int64
         base = torch.empty(1, n, self.vocab_local, dtype=torch.float32, device=dev)
         bias = torch.empty(1, self.vocab_local, dtype=torch.float32, device=dev)
-        idx_map = spec.sample_idx_mapping[:n].view(1, n)
-        sample_pos = spec.sample_pos[:n].view(1, n)
-        self._steps(1, base, lambda i: bias, idx_map, sample_pos, warm=True)
+        self._steps(
+            1,
+            base,
+            lambda i: bias,
+            torch.full((1, n), -1, dtype=i64, device=dev),
+            torch.zeros(1, n, dtype=i64, device=dev),
+            torch.ones(1, dtype=torch.float32, device=dev),
+            torch.zeros(1, dtype=i64, device=dev),
+            torch.zeros(1, n, dtype=i64, device=dev),
+            torch.empty(1, n, self.vocab, dtype=torch.float32, device=dev),
+            warm=True,
+        )
         torch.distributed.barrier(group=get_tp_group().cpu_group)
 
     def poll_health(self) -> None:
@@ -279,8 +294,19 @@ class Fp32ShardedMarkov:
             self._health_event.record()
             self._health_pending = True
 
-    def __call__(self, num_reqs: int, head_hidden: torch.Tensor) -> bool:
-        spec, model = self.spec, self.model
+    def __call__(self, spec, num_reqs: int, head_hidden: torch.Tensor) -> bool:
+        """The draft model's `sample_sequential`: False, having done nothing,
+        for a speculator the chain cannot serve."""
+        model = self.model
+        if not serves_speculator(
+            self,
+            "ergo_draft_markov_sharded",
+            lambda: (
+                markov_static_reason(spec, model, torch.float32)
+                or sharded_reason(spec, model)
+            ),
+        ):
+            return False
         n_spec = self.nspec
         num_sample = num_reqs * n_spec
         sample_hidden = head_hidden[spec.sample_indices[:num_sample]]
@@ -296,10 +322,33 @@ class Fp32ShardedMarkov:
             # as the stock loop's bias (`LogitsProcessor`, FP32 head)
             return torch.mm(embed, self.w2_shard.t(), out_dtype=torch.float32)
 
-        self._steps(num_reqs, base, bias, idx_map, sample_pos, warm=False)
+        self._steps(
+            num_reqs,
+            base,
+            bias,
+            idx_map,
+            sample_pos,
+            spec.temperature,
+            spec.seeds,
+            spec.draft_tokens,
+            spec.draft_logits.values,
+            warm=False,
+        )
         return True
 
-    def _steps(self, num_reqs, base, bias_fn, idx_map, sample_pos, warm) -> None:
+    def _steps(
+        self,
+        num_reqs,
+        base,
+        bias_fn,
+        idx_map,
+        sample_pos,
+        temperature,
+        seeds,
+        out,
+        cache_values,
+        warm,
+    ) -> None:
         """Launch (or with `warm`, only compile) the chain's kernels."""
 
         def launch(kernel, grid, *args, **kwargs):
@@ -308,10 +357,8 @@ class Fp32ShardedMarkov:
             else:
                 kernel[grid](*args, **kwargs)
 
-        spec = self.spec
         n_spec = self.nspec
         num_sample = num_reqs * n_spec
-        out = spec.draft_tokens
         cache = self.cache_local
         for i in range(n_spec):
             bias = bias_fn(i)
@@ -332,8 +379,8 @@ class Fp32ShardedMarkov:
                 idx_map.stride(0),
                 sample_pos,
                 sample_pos.stride(0),
-                spec.temperature,
-                spec.seeds,
+                temperature,
+                seeds,
                 self.epoch,
                 i,
                 self.vocab_start,
@@ -373,17 +420,15 @@ class Fp32ShardedMarkov:
             full = local.new_empty(num_sample, self.vocab)
         else:
             full = tensor_model_parallel_all_gather(local, dim=-1)
-        dl = spec.draft_logits
-        vals = dl.values
         launch(
             _cache_copy_kernel,
             (num_sample, triton.cdiv(self.vocab, 8192)),
             full,
             full.stride(0),
-            vals,
-            vals.stride(0),
-            vals.stride(1),
-            dl.row_mapping,
+            cache_values,
+            cache_values.stride(0),
+            cache_values.stride(1),
+            None,  # a replicated cache
             idx_map,
             idx_map.stride(0),
             self.vocab,

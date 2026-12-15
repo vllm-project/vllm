@@ -21,10 +21,17 @@
 - `ergo_draft_context_store`: K norm + RoPE + the 5 layers' context K/V cache
   inserts in one launch (`attention.kv_norm_rope_insert_multilayer`).
 
+The drafter routes bind when the DSpark draft model of an Ergo target loads
+(`attach_drafter`): the Markov routes as its `sample_sequential` /
+`sample_markov_chain`, the others on its layers. The target's model state warms
+them up before graph capture.
+
 The mono decode kernel replaces only the target forward, so these routes serve
 steps of every size, also those the mono serves. Each call checks its entry's
 blocker and logs once when it runs stock.
 """
+
+import weakref
 
 import torch
 
@@ -50,12 +57,6 @@ ROUTES = AmdKernelsRoutes(
 VOCAB = 262144
 TP = 8
 VOCAB_SHARD = VOCAB // TP
-
-
-def is_ergo(vllm_config) -> bool:
-    mc = getattr(vllm_config, "model_config", None)
-    hf = getattr(mc, "hf_config", None)
-    return getattr(hf, "model_type", None) == "ergo"
 
 
 # -- ergo_lm_head ---------------------------------------------------------------
@@ -176,14 +177,15 @@ def _make_model_state_cls():
     from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 
     class ErgoRocmModelState(DefaultModelState):
-        """DefaultModelState plus the health check of the FP32 sharded Markov
-        chain (`ergo_draft_markov_sharded`)."""
+        """DefaultModelState plus the warm-up and health check of the DSpark
+        drafter routes (`attach_drafter`)."""
+
+        def initialize_kv_cache(self, kv_cache_config, block_tables) -> None:
+            super().initialize_kv_cache(kv_cache_config, block_tables)
+            warm_up_drafters()
 
         def compute_sample_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
-            markov = getattr(_SPECULATOR, "akr_sharded_markov", None)
-            if hasattr(markov, "poll_health"):
-                # fail-stop on a peer timeout
-                markov.poll_health()
+            poll_drafters()
             return super().compute_sample_logits(hidden_states)
 
     return ErgoRocmModelState
@@ -201,10 +203,41 @@ def model_state_cls():
 
 # -- DSpark drafter ---------------------------------------------------------------
 
+# The draft models `attach_drafter` bound in this process; the target's model
+# state warms them up and polls them.
+_ATTACHED: "weakref.WeakSet[torch.nn.Module]" = weakref.WeakSet()
 
-def markov_static_reason(spec, model, dtype=torch.bfloat16) -> str | None:
+
+def attach_drafter(model: torch.nn.Module, vllm_config) -> None:
+    """Bind the drafter routes on the DSpark draft model of an Ergo target
+    (after loading; every TP rank runs it). The Markov routes become the
+    model's `sample_sequential` / `sample_markov_chain` (see
+    `DSparkSpeculator`)."""
+    if not ROUTES.routes() or model in _ATTACHED:
+        return
+    _bind_markov(model, vllm_config)
+    _bind_attention(model, vllm_config)
+    _bind_context_store(model)
+    _ATTACHED.add(model)
+
+
+def warm_up_drafters() -> None:
+    """Before graph capture, with the draft layers' caches allocated."""
+    for model in list(_ATTACHED):
+        warm_up_drafter(model)
+
+
+def poll_drafters() -> None:
+    """Fail-stop when an FP32 sharded Markov chain timed out on a peer."""
+    for model in list(_ATTACHED):
+        chain = getattr(model, "sample_sequential", None)
+        if hasattr(chain, "poll_health"):
+            chain.poll_health()
+
+
+def markov_static_reason(spec, model, dtype) -> str | None:
     """Why a fused Markov chain with a `dtype` draft-logits cache cannot serve
-    this speculator (load time)."""
+    this speculator (the same on every call)."""
     if not getattr(spec, "_fuse_markov_bias", False):
         return "the Markov bias is not fusable for this speculator"
     if spec.use_confidence_head:
@@ -228,7 +261,13 @@ def markov_static_reason(spec, model, dtype=torch.bfloat16) -> str | None:
         return "no replicated draft-logits cache"
     if cache.values.dtype != dtype:
         return f"the draft-logits cache is {cache.values.dtype}, not {dtype}"
-    head = model.model.markov_head
+    return None
+
+
+def markov_weights_reason(model) -> str | None:
+    head = getattr(model.model, "markov_head", None)
+    if head is None:
+        return "no Markov head"
     for w in (head.markov_w1.weight, head.markov_w2.weight):
         if w.dtype != torch.bfloat16 or not w.is_contiguous():
             return "the Markov weights are not contiguous bf16"
@@ -237,38 +276,62 @@ def markov_static_reason(spec, model, dtype=torch.bfloat16) -> str | None:
     return None
 
 
-class ReplicatedMarkov:
-    """Route `ergo_draft_markov`: `sampling.markov_chain` on the gathered draft
-    logits, writing the replicated cache."""
+def serves_speculator(chain, route: str, reason_fn) -> bool:
+    """`chain.serves`, set at the first call from the speculator's static
+    state (identical on every TP rank)."""
+    if chain.serves is None:
+        reason = reason_fn()
+        chain.serves = reason is None
+        if reason is not None:
+            logger.info("amd_kernels %s: stock Markov loop (%s)", route, reason)
+    return chain.serves
 
-    def __init__(self, spec, model) -> None:
+
+class ReplicatedMarkov:
+    """Route `ergo_draft_markov`, the draft model's `sample_markov_chain`:
+    `sampling.markov_chain` on the gathered draft logits, writing the
+    replicated cache."""
+
+    def __init__(self, model, num_steps: int) -> None:
         from amd_kernels.sampling import markov_chain_shapes, warmup_markov_chain
 
-        self.spec = spec
         self.model = model
+        self.serves: bool | None = None
         w1 = model.model.markov_head.markov_w1.weight
-        key = (*w1.shape, spec.num_speculative_steps)
+        key = (*w1.shape, num_steps)
         if key not in markov_chain_shapes():
             raise ValueError(f"no markov_chain package for {key}")
         warmup_markov_chain(
-            w1.device,
-            *key,
-            idx_dtype=torch.int64,
-            ids_dtype=spec.input_buffers.input_ids.dtype,
+            w1.device, *key, idx_dtype=torch.int64, ids_dtype=torch.int32
         )
 
     def __call__(
-        self, base_logits, prev, idx_map, sample_pos, out_tokens, prev_indices
-    ) -> bool:
+        self,
+        spec,
+        base_logits: torch.Tensor,
+        prev: torch.Tensor,
+        idx_map: torch.Tensor,
+        sample_pos: torch.Tensor,
+        out_tokens: torch.Tensor,
+        *,
+        prev_indices: torch.Tensor | None = None,
+    ) -> torch.Tensor | None:
+        """Empty (no confidence head) when the chain ran, or None, having done
+        nothing, for the speculator's loop."""
         from amd_kernels.sampling import markov_chain, markov_chain_blocker
 
+        model = self.model
+        if prev_indices is None or not serves_speculator(
+            self,
+            "ergo_draft_markov",
+            lambda: markov_static_reason(spec, model, torch.bfloat16),
+        ):
+            return None
         n, steps, vocab = base_logits.shape
-        if prev_indices is None:
-            return False
         if base_logits.dtype != torch.bfloat16 or not base_logits.is_contiguous():
-            return covered("ergo_draft_markov", "the base logits are not bf16 rows")
-        spec = self.spec
-        head = self.model.model.markov_head
+            covered("ergo_draft_markov", "the base logits are not bf16 rows")
+            return None
+        head = model.model.markov_head
         args = (
             base_logits.reshape(n * steps, vocab),
             head.markov_w1.weight.data,
@@ -283,82 +346,60 @@ class ReplicatedMarkov:
             out_tokens,
         )
         if not covered("markov_chain", markov_chain_blocker(*args)):
-            return False
+            return None
         markov_chain(*args)
         # a row without a finite logit may get an out-of-vocabulary id; keep
         # the embedding lookups downstream in range
         out_tokens[:n].clamp_(max=vocab - 1)
-        return True
+        return base_logits.new_empty(0)
 
 
-# The DSpark speculator of this process (the model state polls its FP32 chain).
-_SPECULATOR = None
-
-
-def bind_drafter(spec, target_model) -> None:
-    """Bind the drafter routes on a DSpark speculator whose target is Ergo
-    (load time, before graph capture; every TP rank runs it)."""
-    global _SPECULATOR
-    if not ROUTES.routes() or not is_ergo(spec.vllm_config):
+def _bind_markov(model, vllm_config) -> None:
+    """The draft-logits cache has the head's dtype: a BF16 cache takes
+    `ergo_draft_markov`; an FP32 one (the amd-kernels chains take BF16 logits)
+    `ergo_draft_markov_sharded`, the Triton chain of `akr_markov_fp32`."""
+    fp32 = vllm_config.model_config.head_dtype == torch.float32
+    route = "ergo_draft_markov_sharded" if fp32 else "ergo_draft_markov"
+    if not ROUTES.on(route):
         return
-    _SPECULATOR = spec
-    model = spec.model
-    spec.akr_markov = None
-    spec.akr_sharded_markov = None
-    _bind_markov(spec, model)
-    _bind_attention(spec, model)
-    _bind_context_store(spec, model)
-
-
-def _bind_markov(spec, model) -> None:
-    cache = spec.draft_logits
-    if cache is not None and cache.values.dtype == torch.float32:
-        _bind_fp32_markov(spec, model, ROUTES.on("ergo_draft_markov_sharded"))
-        return
-    if not ROUTES.on("ergo_draft_markov"):
-        return
-    reason = markov_static_reason(spec, model)
+    par = vllm_config.parallel_config
+    reason = markov_weights_reason(model)
+    if fp32 and reason is None:
+        if par.tensor_parallel_size != TP:
+            reason = f"TP {par.tensor_parallel_size}"
+        elif par.enable_batch_sharded_sampling:
+            # a model-level sample_sequential would turn it off
+            reason = "batch-sharded sampling"
     if reason is not None:
-        logger.info("amd_kernels ergo_draft_markov: stock Markov loop (%s)", reason)
+        logger.info("amd_kernels %s: stock Markov loop (%s)", route, reason)
         return
+    num_steps = vllm_config.speculative_config.num_speculative_tokens
     try:
-        spec.akr_markov = ReplicatedMarkov(spec, model)
-        logger.info("amd_kernels ergo_draft_markov: on")
+        if fp32:
+            from vllm.models.ergo.amd.akr_markov_fp32 import Fp32ShardedMarkov
+
+            chain = Fp32ShardedMarkov(
+                model,
+                num_steps,
+                vllm_config.scheduler_config.max_num_seqs,
+                VOCAB_SHARD,
+            )
+            chain.warm_up()
+            model.sample_sequential = chain
+        else:
+            model.sample_markov_chain = ReplicatedMarkov(model, num_steps)
     except Exception as e:
-        logger.exception("amd_kernels ergo_draft_markov failed")
-        ROUTES.fail("ergo_draft_markov", f"{type(e).__name__}: {e}")
-
-
-def _bind_fp32_markov(spec, model, sharded: bool) -> None:
-    """An FP32 draft head: the amd-kernels chains take BF16 logits, so
-    `ergo_draft_markov_sharded` runs the Triton chain of `akr_markov_fp32`
-    (replicated FP32 cache)."""
-    reason = (
-        ("route ergo_draft_markov_sharded off" if not sharded else None)
-        or markov_static_reason(spec, model, torch.float32)
-        or _sharded_reason(spec, model)
-    )
-    if reason is not None:
-        logger.info("amd_kernels ergo_draft_markov: stock Markov loop (%s)", reason)
+        logger.exception("amd_kernels %s failed", route)
+        ROUTES.fail(route, f"{type(e).__name__}: {e}")
+        if fp32:
+            # a peer may hold the chain's communicator
+            raise
         return
-    from vllm.models.ergo.amd.akr_markov_fp32 import Fp32ShardedMarkov
-
-    try:
-        handle = Fp32ShardedMarkov(spec, model, VOCAB_SHARD)
-        handle.warm_up()
-        spec.akr_sharded_markov = handle
-    except Exception as e:
-        logger.exception("amd_kernels ergo_draft_markov_sharded failed")
-        ROUTES.fail("ergo_draft_markov_sharded", f"{type(e).__name__}: {e}")
-        raise
-    logger.info("amd_kernels ergo_draft_markov_sharded: on (FP32 draft head, Triton)")
+    logger.info("amd_kernels %s: on", route)
 
 
-def _sharded_reason(spec, model) -> str | None:
-    from vllm.distributed import get_tp_group
-
-    if get_tp_group().world_size != TP:
-        return f"TP {get_tp_group().world_size}"
+def sharded_reason(spec, model) -> str | None:
+    """Why the FP32 sharded chain cannot serve this speculator."""
     if spec.draft_logits.values.shape[2] != VOCAB:
         return f"draft vocab {spec.draft_logits.values.shape[2]}"
     lm_head = getattr(model, "lm_head", None)
@@ -417,10 +458,11 @@ def draft_attention_reason(attn_module, ql: int) -> str | None:
     return None
 
 
-def _bind_attention(spec, model) -> None:
+def _bind_attention(model, vllm_config) -> None:
     if not ROUTES.on("ergo_draft_attention"):
         return
-    ql = spec.num_query_per_req
+    ql = vllm_config.speculative_config.speculator_config.num_query_tokens
+    max_reqs = vllm_config.scheduler_config.max_num_seqs
     layers = [layer.self_attn for layer in model.model.layers]
     reasons = {draft_attention_reason(a, ql) for a in layers} - {None}
     if reasons:
@@ -429,21 +471,16 @@ def _bind_attention(spec, model) -> None:
     for a in layers:
         # the module's forward branches on it, the op reads it off the layer
         a.akr_draft_attention = a.attn.akr_draft_attention = DraftAttention(
-            a, ql, spec.max_num_reqs
+            a, ql, max_reqs
         )
     logger.info(
         "amd_kernels ergo_draft_attention: on (%d layers, ql %d)", len(layers), ql
     )
 
 
-def warm_up_drafter(spec) -> None:
+def warm_up_drafter(model) -> None:
     """Compile the draft-attention variants for the allocated caches and build
-    the context store's pointer table, before the draft graphs are captured."""
-    model = getattr(spec, "model", None)
-    # Only the drafter bind_drafter accepted (an Ergo target); other DSpark
-    # targets (e.g. DeepSeek-V4.1) have nothing bound here.
-    if model is None or _SPECULATOR is not spec or not ROUTES.routes():
-        return
+    the context store's pointer table."""
     layers = [layer.self_attn for layer in model.model.layers]
     bound = [a for a in layers if getattr(a, "akr_draft_attention", None)]
     if bound:
@@ -468,7 +505,7 @@ def warm_up_drafter(spec) -> None:
             for a in bound:
                 a.attn.akr_draft_attention = None
     inner = model.model
-    if getattr(inner, "akr_context_store", None) is not None:
+    if inner.akr_context_store is not None:
         try:
             warm_up_context_store(inner, next(model.parameters()).device)
         except Exception as e:
@@ -627,7 +664,7 @@ def context_store_reason(inner) -> str | None:
     return None
 
 
-def _bind_context_store(spec, model) -> None:
+def _bind_context_store(model) -> None:
     if not ROUTES.on("ergo_draft_context_store"):
         return
     inner = model.model

@@ -38,7 +38,6 @@ from vllm.distributed.device_communicators.base_device_communicator import (
 )
 from vllm.distributed.parallel_state import get_tp_group
 from vllm.logger import init_logger
-from vllm.platforms import current_platform
 from vllm.utils.math_utils import cdiv
 from vllm.v1.worker.gpu.sample.batch_shard import (
     all_to_all_vocab_shards,
@@ -54,12 +53,6 @@ logger = init_logger(__name__)
 
 class DSparkSpeculator(DFlashSpeculator):
     _speculator_name = "DSpark"
-
-    # Set by the `amd_kernels` routes of an Ergo target (ROCm gfx950), see
-    # vllm.models.ergo.amd.akr_spec. Class-level so instances built without
-    # __init__ (tests) see the unbound default.
-    akr_markov: Any | None = None
-    akr_sharded_markov: Any | None = None
 
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         super().__init__(vllm_config, device)
@@ -112,17 +105,6 @@ class DSparkSpeculator(DFlashSpeculator):
             and self.acceptance_estimator is None
             and not hasattr(self.model, "apply_output_logit_transform")
         )
-        if current_platform.is_rocm():
-            from vllm.models.ergo.amd.akr_spec import bind_drafter
-
-            bind_drafter(self, target_model)
-
-    def capture(self) -> None:
-        if current_platform.is_rocm():
-            from vllm.models.ergo.amd.akr_spec import warm_up_drafter
-
-            warm_up_drafter(self)
-        super().capture()
 
     def _try_enable_sharded_sequential_sampling(self) -> None:
         tp_group = get_tp_group()
@@ -271,10 +253,6 @@ class DSparkSpeculator(DFlashSpeculator):
         if self._draft_topk is not None:
             self._sample_sequential_topk(num_reqs, head_hidden)
             return
-        if self.akr_sharded_markov is not None and self.akr_sharded_markov(
-            num_reqs, head_hidden
-        ):
-            return
         # A draft model can run the Markov steps below with its own kernels.
         # It returns False, having done nothing, for a step that the loop
         # below must run.
@@ -327,10 +305,6 @@ class DSparkSpeculator(DFlashSpeculator):
             without a confidence head.
 
         """
-        if self.akr_markov is not None and self.akr_markov(
-            base_logits, prev, idx_map, sample_pos, out_tokens, prev_indices
-        ):
-            return None
         fused_chain = getattr(self.model, "sample_markov_chain", None)
         if fused_chain is not None:
             # The per-step Markov embeddings, or None where it does not apply.
