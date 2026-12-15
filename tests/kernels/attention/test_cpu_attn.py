@@ -1703,6 +1703,37 @@ def test_cpu_attn_kv_cache_dtype_validation(
             _select_attn_backend(kv_cache_dtype)
 
 
+@pytest.mark.parametrize(
+    "override, reason",
+    [
+        ({}, None),
+        ({"dtype": torch.float16}, "dtype not supported"),
+        ({"dtype": torch.float32}, "dtype not supported"),
+        ({"head_size": 96}, "head_size not supported"),
+        ({"has_sliding_window": True}, "sliding window not supported"),
+    ],
+    ids=["supported", "fp16", "fp32", "head_size_96", "sliding_window"],
+)
+def test_cpu_ultraquant_selector_validates_configuration(
+    monkeypatch: pytest.MonkeyPatch, override: dict, reason: str | None
+) -> None:
+    monkeypatch.setattr("torch.cpu._is_avx512_bf16_supported", lambda: True)
+    config = AttentionSelectorConfig(
+        **{
+            "head_size": 128,
+            "dtype": torch.bfloat16,
+            "kv_cache_dtype": "ultraquant_4bit",
+            "block_size": 128,
+            **override,
+        }
+    )
+    if reason is None:
+        assert "CPUUltraQuant" in CpuPlatform.get_attn_backend_cls(None, config)
+    else:
+        with pytest.raises(ValueError, match=reason):
+            CpuPlatform.get_attn_backend_cls(None, config)
+
+
 def test_cpu_mla_rejects_quantized_kv_cache() -> None:
     assert "MLA" in _select_attn_backend("auto", use_mla=True)
     with pytest.raises(ValueError, match="fp8"):

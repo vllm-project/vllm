@@ -98,7 +98,7 @@ All KV cache groups share one page size in bytes, so each FP8 sliding-window pag
 
 ## UltraQuant 4-Bit KV Cache
 
-`ultraquant_4bit` stores keys and values as FP4 (E2M1) codes with a UE8M0 scale per group of 32 channels, and rotates keys by a Hadamard transform before quantizing them. At a head size of 128 a slot is 136 B per token per KV head, against 256 B for fp8, so a given `--kv-cache-dtype` budget holds substantially more tokens.
+`ultraquant_4bit` stores keys and values as FP4 (E2M1) codes with a UE8M0 scale per group of 32 channels, and rotates keys by a Hadamard transform before quantizing them. At a head size of 128 a slot is 136 B per token per KV head, against 256 B for fp8, so a given KV cache memory budget holds substantially more tokens.
 
 ```bash
 vllm serve <model> --kv-cache-dtype ultraquant_4bit
@@ -108,7 +108,7 @@ No calibration is required, and no scales are read from the checkpoint.
 
 This dtype trades accuracy for capacity and is never selected automatically. On GSM8K 5-shot with Phi-4-mini-instruct-w4a16 it scores about 2 points below fp8. Choose it for workloads bounded by how many requests fit in the KV cache rather than by per-request quality. To limit the loss, the first and last two attention layers are kept at the model's native dtype; because those layers are the larger ones per token, the capacity actually gained is below the ratio of the slot sizes.
 
-Both the CUDA and CPU backends require a bfloat16 model and causal, decoder-only attention, and neither supports sliding-window attention. A model that declares a sliding window must be run with `--disable-sliding-window`.
+Both the CUDA and CPU backends require a bfloat16 model and causal, decoder-only attention, and neither supports sliding-window attention. On a model that interleaves sliding-window layers, keep those layers at the native dtype with `--kv-cache-dtype-skip-layers sliding_window` (see [Skipping Specific Layers from KV-Cache Quantization](#skipping-specific-layers-from-kv-cache-quantization)). When every layer declares a window, that leaves nothing to quantize; `--disable-sliding-window` serves such a model with full attention instead, but caps `max_model_len` at the window size.
 
 ### Running UltraQuant on CPU
 

@@ -264,7 +264,8 @@ def _run_batch(
     head_size: int = 128,
     num_layers: int = 1,
     with_sinks: bool = False,
-) -> None:
+    enable_chunked_prefill: bool = True,
+) -> CPUUltraQuantAttentionMetadataBuilder:
     """Drive `batch_spec` through the backend and hold every row to the
     reference, on every layer of the group."""
     seq_lens, query_lens = batch_spec.seq_lens, batch_spec.query_lens
@@ -280,6 +281,7 @@ def _run_batch(
         num_kv_heads=num_kv_heads,
         head_size=head_size,
         sinks=sinks,
+        enable_chunked_prefill=enable_chunked_prefill,
     ) as (layers, builder):
         common = create_common_attn_metadata(
             batch_spec,
@@ -306,12 +308,11 @@ def _run_batch(
         if attn_metadata.max_query_len > 1:
             for kind, rows in (
                 ("prefill", attn_metadata.prefill_rows),
+                ("cont_decode", attn_metadata.cont_decode_rows),
+                ("cont_dequant", attn_metadata.cont_dequant_rows),
                 ("decode", attn_metadata.decode_rows),
             ):
                 assert rows == [i for i, r in enumerate(routes) if r.kind == kind]
-            assert attn_metadata.cont_rows == [
-                i for i, r in enumerate(routes) if r.kind.startswith("cont")
-            ]
             _check_staging_page(attn_metadata, routes, seq_lens, query_lens)
 
         kv_cache = torch.zeros(
@@ -401,6 +402,7 @@ def _run_batch(
                         f"boundary one token short as well as the correct one "
                         f"({short:.4f} vs {err:.4f}) -- the tolerance cannot see it"
                     )
+        return builder
 
 
 @pytest.mark.parametrize(
@@ -410,6 +412,8 @@ def _run_batch(
         BatchSpec(seq_lens=[40, 128, 97], query_lens=[40, 128, 97], name="prefills"),
         BatchSpec(seq_lens=[33, 256, 1], query_lens=[1, 1, 1], name="decodes"),
         BatchSpec(seq_lens=[96], query_lens=[32], name="cont_dequant"),
+        # A prefix that ends mid-block, so the dequant trims its last block.
+        BatchSpec(seq_lens=[100], query_lens=[30], name="cont_dequant_unaligned"),
         BatchSpec(seq_lens=[512], query_lens=[8], name="cont_decode"),
         BatchSpec(seq_lens=[64, 128, 96, 512], query_lens=[64, 1, 32, 8], name="mixed"),
         BatchSpec(
@@ -459,6 +463,18 @@ def test_forward_shares_staging_page_across_layers() -> None:
         BatchSpec(seq_lens=[97, 128, 96], query_lens=[97, 1, 32]),
         num_layers=3,
     )
+
+
+@torch.inference_mode()
+def test_forward_grows_staging_page_without_chunked_prefill() -> None:
+    """Without chunked prefill nothing is reserved up front, so the first step
+    that stages allocates the page on the hot path."""
+    set_random_seed(0x6A0)
+    builder = _run_batch(
+        BatchSpec(seq_lens=[64, 1, 100], query_lens=[64, 1, 30]),
+        enable_chunked_prefill=False,
+    )
+    assert builder._scratch is not None
 
 
 @torch.inference_mode()

@@ -43,6 +43,19 @@ constexpr float kFp4Value[16] = {0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,
                                  4.0f,  6.0f,  -0.0f, -0.5f, -1.0f, -1.5f,
                                  -2.0f, -3.0f, -4.0f, -6.0f};
 
+// Byte offsets inside one slot; format.py's k_scales_offset, v_codes_offset
+// and v_scales_offset, so every op here reads the layout from one place.
+struct SlotLayout {
+  int64_t codes_bytes;
+  int64_t num_groups;
+  explicit SlotLayout(int64_t head_dim)
+      : codes_bytes(head_dim / 2), num_groups(head_dim / kGroupSize) {}
+  int64_t k_scales() const { return codes_bytes; }
+  int64_t v_codes() const { return codes_bytes + num_groups; }
+  int64_t v_scales() const { return 2 * codes_bytes + num_groups; }
+  int64_t size() const { return 2 * (codes_bytes + num_groups); }
+};
+
 inline float ue8m0_scale(uint8_t byte) {
   return byte == 0 ? 0.0f : std::exp2(static_cast<float>(byte - kUE8M0Bias));
 }
@@ -452,7 +465,7 @@ template <typename T>
 void store_slots(const T* __restrict__ kp, const T* __restrict__ vp,
                  uint8_t* __restrict__ cache, const int64_t* __restrict__ slots,
                  int64_t num_tokens, int64_t num_kv_heads, int64_t head_dim,
-                 int64_t num_groups, int64_t codes_bytes, int64_t block_size,
+                 const SlotLayout& lay, int64_t block_size,
                  int64_t block_stride, int64_t head_stride, int64_t bsz_stride,
                  float c) {
   #pragma omp parallel for collapse(2) schedule(static)
@@ -463,13 +476,13 @@ void store_slots(const T* __restrict__ kp, const T* __restrict__ vp,
 
       uint8_t* dst = cache + (slot / block_size) * block_stride +
                      (slot % block_size) * bsz_stride + h * head_stride;
-      uint8_t* k_scales = dst + codes_bytes;
-      uint8_t* v_codes = k_scales + num_groups;
-      uint8_t* v_scales = v_codes + codes_bytes;
+      uint8_t* k_scales = dst + lay.k_scales();
+      uint8_t* v_codes = dst + lay.v_codes();
+      uint8_t* v_scales = dst + lay.v_scales();
 
       const T* krow = kp + (t * num_kv_heads + h) * head_dim;
       const T* vrow = vp + (t * num_kv_heads + h) * head_dim;
-      for (int64_t g = 0; g < num_groups; ++g) {
+      for (int64_t g = 0; g < lay.num_groups; ++g) {
         const int64_t off = g * kGroupSize;
         k_scales[g] = encode_group(krow + off, dst + off / 2, c);
         v_scales[g] = encode_group(vrow + off, v_codes + off / 2, c);
@@ -536,10 +549,8 @@ void ultraquant_store(const torch::Tensor& key,    // [num_tokens, Hk, D]
   TORCH_CHECK(head_dim % kGroupSize == 0, "head_dim must be a multiple of ",
               kGroupSize, ", got ", head_dim);
 
-  const int64_t num_groups = head_dim / kGroupSize;
-  const int64_t codes_bytes = head_dim / 2;
-  const int64_t slot_size = 2 * (codes_bytes + num_groups);
-  TORCH_CHECK_EQ(kv_cache.size(3), slot_size);
+  const SlotLayout lay(head_dim);
+  TORCH_CHECK_EQ(kv_cache.size(3), lay.size());
   TORCH_CHECK_EQ(kv_cache.size(1), num_kv_heads);
 
   // A caller slicing one request's slots out of a batch hands us a strided
@@ -566,15 +577,15 @@ void ultraquant_store(const torch::Tensor& key,    // [num_tokens, Hk, D]
     const torch::Tensor v_src = value.contiguous();
     store_slots(k_rot.data_ptr<c10::BFloat16>(),
                 v_src.data_ptr<c10::BFloat16>(), cache, slots, num_tokens,
-                num_kv_heads, head_dim, num_groups, codes_bytes, block_size,
-                block_stride, head_stride, bsz_stride, c);
+                num_kv_heads, head_dim, lay, block_size, block_stride,
+                head_stride, bsz_stride, c);
   } else {
     const torch::Tensor k_rot =
         at::matmul(key.to(at::kFloat), rotation.to(at::kFloat)).contiguous();
     const torch::Tensor v_src = value.to(at::kFloat).contiguous();
     store_slots(k_rot.data_ptr<float>(), v_src.data_ptr<float>(), cache, slots,
-                num_tokens, num_kv_heads, head_dim, num_groups, codes_bytes,
-                block_size, block_stride, head_stride, bsz_stride, c);
+                num_tokens, num_kv_heads, head_dim, lay, block_size,
+                block_stride, head_stride, bsz_stride, c);
   }
 }
 
@@ -599,9 +610,8 @@ void ultraquant_dequant(
   const int64_t head_dim = key_out.size(2);
   TORCH_CHECK_EQ(kv_cache.size(1), num_kv_heads);
   TORCH_CHECK(head_dim % kGroupSize == 0);
-  const int64_t num_groups = head_dim / kGroupSize;
-  const int64_t codes_bytes = head_dim / 2;
-  TORCH_CHECK_EQ(kv_cache.size(3), 2 * (codes_bytes + num_groups));
+  const SlotLayout lay(head_dim);
+  TORCH_CHECK_EQ(kv_cache.size(3), lay.size());
 
   const int64_t block_size = kv_cache.size(2);
   const torch::Tensor ids = block_ids.to(at::kLong).contiguous();
@@ -615,8 +625,6 @@ void ultraquant_dequant(
   auto* __restrict__ kp = reinterpret_cast<uint16_t*>(key_out.data_ptr());
   auto* __restrict__ vp = reinterpret_cast<uint16_t*>(value_out.data_ptr());
   const __m512i to_elem = _mm512_load_si512(kLaneToElem);
-  const int64_t v_codes = codes_bytes + num_groups;
-  const int64_t v_scales = 2 * codes_bytes + num_groups;
 
   #pragma omp parallel for collapse(2) schedule(static)
   for (int64_t t = 0; t < len; ++t) {
@@ -624,12 +632,13 @@ void ultraquant_dequant(
       const uint8_t* slot = cache + idp[t / block_size] * block_stride +
                             h * head_stride + (t % block_size) * bsz_stride;
       const int64_t dst = (t * num_kv_heads + h) * head_dim;
-      for (int64_t g = 0; g < num_groups; ++g) {
+      for (int64_t g = 0; g < lay.num_groups; ++g) {
         const int64_t gb = g * kGroupSize;
         const __m512i k = decode_group_bf16(slot + g * (kGroupSize / 2),
-                                            slot[codes_bytes + g]);
-        const __m512i v = decode_group_bf16(
-            slot + v_codes + g * (kGroupSize / 2), slot[v_scales + g]);
+                                            slot[lay.k_scales() + g]);
+        const __m512i v =
+            decode_group_bf16(slot + lay.v_codes() + g * (kGroupSize / 2),
+                              slot[lay.v_scales() + g]);
         _mm512_storeu_si512(kp + dst + gb,
                             _mm512_permutexvar_epi16(to_elem, k));
         _mm512_storeu_si512(vp + dst + gb,
@@ -671,9 +680,8 @@ void ultraquant_decode_attention(
   TORCH_CHECK(head_dim % kGroupSize == 0);
 
   const int64_t q_per_kv = num_q_heads / num_kv_heads;
-  const int64_t num_groups = head_dim / kGroupSize;
-  const int64_t codes_bytes = head_dim / 2;
-  TORCH_CHECK_EQ(kv_cache.size(3), 2 * (codes_bytes + num_groups));
+  const SlotLayout lay(head_dim);
+  TORCH_CHECK_EQ(kv_cache.size(3), lay.size());
 
   const int64_t block_size = kv_cache.size(2);
   const int64_t block_stride = kv_cache.stride(0);
@@ -767,15 +775,15 @@ void ultraquant_decode_attention(
               cache + btp[s * bt_stride + base / block_size] * block_stride +
               kvh * head_stride;
 
-          qk_dots_block(blk, bsz_stride, codes_bytes, qbase, ntok, q_per_kv,
+          qk_dots_block(blk, bsz_stride, lay.k_scales(), qbase, ntok, q_per_kv,
                         head_dim, sc, logits.data(), block_size);
 
           apply_block_softmax(logits.data(), prob.data(), acc.data(), m.data(),
                               l.data(), q_per_kv, ntok, block_size, head_dim);
 
-          pv_accum_block(blk, bsz_stride, codes_bytes + num_groups,
-                         2 * codes_bytes + num_groups, prob.data(), block_size,
-                         ntok, q_per_kv, head_dim, acc.data());
+          pv_accum_block(blk, bsz_stride, lay.v_codes(), lay.v_scales(),
+                         prob.data(), block_size, ntok, q_per_kv, head_dim,
+                         acc.data());
         }
 
         for (int64_t j = 0; j < q_per_kv; ++j) {
@@ -789,7 +797,7 @@ void ultraquant_decode_attention(
           }
           const float inv = l[j] > 0.0f ? 1.0f / l[j] : 0.0f;
           const int64_t o = out_off + j * head_dim;
-          for (int64_t g = 0; g < num_groups; ++g) {
+          for (int64_t g = 0; g < lay.num_groups; ++g) {
             const int64_t gb = g * kGroupSize;
             for (int64_t i = 0; i < kGroupSize; ++i) {
               const float v = a[gb + i] * inv;

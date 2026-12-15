@@ -147,14 +147,18 @@ class CPUUltraQuantAttentionBackend(CPUAttentionBackend):
 class CPUUltraQuantAttentionMetadata(CPUAttentionMetadata):
     """CPU attention's metadata, plus the batch split and the staging page.
 
-    Which of the impl's three routes a request takes follows from the batch
-    alone, so it is resolved once here instead of once per layer.
+    Which route a request takes follows from the batch alone, so it is
+    resolved once here instead of once per layer.
     """
 
     # Row indices into the batch, by route. Empty on a pure-decode step, which
     # the impl recognizes from max_query_len and serves without them.
     prefill_rows: list[int] = field(default_factory=list)
-    cont_rows: list[int] = field(default_factory=list)
+    # Continuations read in place, as rows of a decode batch.
+    cont_decode_rows: list[int] = field(default_factory=list)
+    # Continuations long enough to earn dequantizing their prefix; the only
+    # ones the staging page is sized for.
+    cont_dequant_rows: list[int] = field(default_factory=list)
     decode_rows: list[int] = field(default_factory=list)
     # The two metadata tensors the impl indexes by row, as host lists.
     query_start_loc_list: list[int] = field(default_factory=list)
@@ -206,7 +210,8 @@ class CPUUltraQuantAttentionMetadataBuilder(CPUAttentionMetadataBuilder):
         qsl = md.query_start_loc.tolist()
         seq_lens = md.seq_lens.tolist()
         prefill_rows: list[int] = []
-        cont_rows: list[int] = []
+        cont_decode_rows: list[int] = []
+        cont_dequant_rows: list[int] = []
         decode_rows: list[int] = []
         for req, ctx in enumerate(seq_lens):
             start, end = qsl[req], qsl[req + 1]
@@ -217,17 +222,20 @@ class CPUUltraQuantAttentionMetadataBuilder(CPUAttentionMetadataBuilder):
                 prefill_rows.append(req)
             elif q_len == 1:
                 decode_rows.append(req)
+            elif q_len * _CONTINUATION_DECODE_RATIO <= ctx:
+                cont_decode_rows.append(req)
             else:
-                cont_rows.append(req)
+                cont_dequant_rows.append(req)
 
         return CPUUltraQuantAttentionMetadata(
             **base,
             prefill_rows=prefill_rows,
-            cont_rows=cont_rows,
+            cont_decode_rows=cont_decode_rows,
+            cont_dequant_rows=cont_dequant_rows,
             decode_rows=decode_rows,
             query_start_loc_list=qsl,
             seq_lens_list=seq_lens,
-            scratch=self._staging_page(prefill_rows, cont_rows, qsl, seq_lens),
+            scratch=self._staging_page(prefill_rows, cont_dequant_rows, qsl, seq_lens),
             prefill_plan=self._prefill_plan(prefill_rows, qsl),
         )
 
@@ -265,22 +273,15 @@ class CPUUltraQuantAttentionMetadataBuilder(CPUAttentionMetadataBuilder):
     def _staging_page(
         self,
         prefill_rows: list[int],
-        cont_rows: list[int],
+        cont_dequant_rows: list[int],
         qsl: list[int],
         seq_lens: list[int],
     ) -> torch.Tensor | None:
         """One bf16 paged buffer for the group's staged K/V."""
         bs = self.block_size
-        # Only the dequant route stages a continuation's context; sizing for
-        # the in-place rows too would grow the page toward max_model_len.
-        staged_ctx = (
-            seq_lens[r]
-            for r in cont_rows
-            if (qsl[r + 1] - qsl[r]) * _CONTINUATION_DECODE_RATIO > seq_lens[r]
-        )
         blocks = max(
             sum((qsl[r + 1] - qsl[r] + bs - 1) // bs for r in prefill_rows),
-            max(((ctx + bs - 1) // bs for ctx in staged_ctx), default=0),
+            max(((seq_lens[r] + bs - 1) // bs for r in cont_dequant_rows), default=0),
         )
         if not blocks:
             return None
@@ -357,15 +358,13 @@ class CPUUltraQuantAttentionImpl(CPUAttentionBackendImpl):
         qsl = attn_metadata.query_start_loc_list
         ctx_lens = attn_metadata.seq_lens_list
         prefill_rows = attn_metadata.prefill_rows
-        cont_rows = attn_metadata.cont_rows
+        cont_dequant_rows = attn_metadata.cont_dequant_rows
         decode_rows = attn_metadata.decode_rows
-        # The page is None when nothing stages: no prefill row, and every
-        # continuation row taking the in-place route.
-        if prefill_rows or cont_rows:
+        if prefill_rows or cont_dequant_rows:
             scratch = attn_metadata.scratch
+            assert scratch is not None
 
             if prefill_rows:
-                assert scratch is not None
                 plan = attn_metadata.prefill_plan
                 if plan is not None:
                     lo, hi = qsl[prefill_rows[0]], qsl[prefill_rows[-1] + 1]
@@ -393,7 +392,7 @@ class CPUUltraQuantAttentionImpl(CPUAttentionBackendImpl):
                             scratch,
                         )
 
-            for r in cont_rows:
+            for r in cont_dequant_rows:
                 s, e = qsl[r], qsl[r + 1]
                 self._continuation(
                     layer,
@@ -406,6 +405,20 @@ class CPUUltraQuantAttentionImpl(CPUAttentionBackendImpl):
                     ctx_lens[r],
                     scratch,
                 )
+
+        # The store ran first, so a short chunk is just its own rows of a
+        # decode batch, each seeing the context up to itself.
+        for r in attn_metadata.cont_decode_rows:
+            s, e = qsl[r], qsl[r + 1]
+            self._decode(
+                query[s:e],
+                kv_cache,
+                attn_metadata.block_table[r].expand(e - s, -1),
+                torch.arange(
+                    ctx_lens[r] - (e - s) + 1, ctx_lens[r] + 1, dtype=torch.int32
+                ),
+                output[s:e],
+            )
 
         if decode_rows:
             idx = torch.tensor(decode_rows, dtype=torch.int64)
@@ -518,25 +531,10 @@ class CPUUltraQuantAttentionImpl(CPUAttentionBackendImpl):
         kv_cache: torch.Tensor,
         block_table: torch.Tensor,
         ctx_len: int,
-        scratch: torch.Tensor | None,
+        scratch: torch.Tensor,
     ) -> None:
-        """Attend a chunk whose prefix is already in the 4-bit cache.
-
-        The store ran first, so a short chunk is just its own rows of a decode
-        batch; only a long one earns back dequantizing the prefix.
-        """
+        """Attend a long chunk against its dequantized prefix."""
         q_len = query.size(0)
-        if q_len * _CONTINUATION_DECODE_RATIO <= ctx_len:
-            self._decode(
-                query,
-                kv_cache,
-                block_table.expand(q_len, -1),
-                torch.arange(ctx_len - q_len + 1, ctx_len + 1, dtype=torch.int32),
-                output,
-            )
-            return
-        assert scratch is not None
-
         # Rotating the query and this chunk's K costs less than un-rotating the
         # prefix, and leaves the scores unchanged: the Hadamard is orthonormal.
         block_size = kv_cache.size(2)
