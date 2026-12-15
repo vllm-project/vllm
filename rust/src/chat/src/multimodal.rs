@@ -379,6 +379,7 @@ impl MultimodalModelInfo {
         limit_mm_per_prompt: MmLimitPerPrompt,
         mm_processor_kwargs: &HashMap<String, serde_json::Value>,
         media_access: &MediaAccess,
+        max_model_len: Option<u32>,
         registry: &MultimodalRegistry,
     ) -> Result<Option<Self>> {
         let config = match files.config {
@@ -430,7 +431,7 @@ impl MultimodalModelInfo {
         {
             let dir = dir.as_ref().either(|dir| *dir, tempfile::TempDir::path);
             let mut settings = dmm_media_settings(&files, mm_processor_kwargs)?;
-            let patch = kwargs::dmm_spec_patch(&model_type);
+            let patch = kwargs::dmm_spec_patch(&model_type, &kwargs::SpecContext { max_model_len });
             for modality in [
                 &mut settings.image,
                 &mut settings.video,

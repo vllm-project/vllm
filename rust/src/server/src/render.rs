@@ -230,6 +230,7 @@ async fn build_state(config: &RenderConfig, registry: &ModelRegistry) -> Result<
             limit_mm_per_prompt: config.limit_mm_per_prompt.clone(),
             mm_processor_kwargs: config.mm_processor_kwargs.clone(),
             media_access: config.media_access.clone(),
+            max_model_len: config.max_model_len,
         },
         registry,
     )

@@ -61,9 +61,15 @@ pub(super) struct DmmRow {
 /// video processor's default.
 const QWEN3_VL_VIDEO_FPS: f64 = 2.0;
 
+/// Runtime values that a spec patch row may read.
+pub(super) struct SpecContext {
+    /// The context length the engine serves, when known.
+    pub max_model_len: Option<u32>,
+}
+
 /// vLLM's knobs beyond the checkpoint for a checkpoint of `model_type`, as a
 /// JSON merge patch on its dmm spec.
-pub(super) fn dmm_spec_patch(model_type: &str) -> Value {
+pub(super) fn dmm_spec_patch(model_type: &str, ctx: &SpecContext) -> Value {
     match model_type {
         // vLLM applies the EXIF orientation of every image (vllm/multimodal/media/image.py).
         "deepseek_v4" | "deepseek_v41" | "kimi_k25" | "kimi_k3" | "kimi_k31" | "muse_spark"
@@ -77,16 +83,31 @@ pub(super) fn dmm_spec_patch(model_type: &str) -> Value {
         // vLLM's Step3-VL window rule: `long < 728` (the remote code has `long <= 728`).
         "step3_vl" | "step3p7" | "step5_vl" | "step_robotics" => json!({"sizing": "vllm"}),
         // vLLM runs the Nano Omni processor for Super VL: strict request budget, vLLM video rules.
-        "nemotron_h_omni" => json!({
-            "request_budget": "strict",
-            "video": {
-                "pruned_tokens": "first_group",
-                "missing_fps": "refuse",
-                "prompt": "inline_replacement",
-            },
-        }),
+        "nemotron_h_omni" => with_context_length(
+            json!({
+                "request_budget": "strict",
+                "video": {
+                    "pruned_tokens": "first_group",
+                    "missing_fps": "refuse",
+                    "prompt": "inline_replacement",
+                },
+            }),
+            ctx,
+        ),
+        // vLLM budgets Nano Omni images by the served max_model_len
+        // (vllm/model_executor/models/nano_nemotron_vl.py).
+        "NemotronH_Nano_Omni_Reasoning_V3" => with_context_length(Value::Null, ctx),
         _ => Value::Null,
     }
+}
+
+/// `patch` with the served context length, when known. A null would delete the
+/// spec's required `max_model_len`.
+fn with_context_length(mut patch: Value, ctx: &SpecContext) -> Value {
+    if let Some(len) = ctx.max_model_len {
+        patch["max_model_len"] = len.into();
+    }
+    patch
 }
 
 /// The engine fields vLLM reads for a checkpoint of `model_type`, when it
@@ -311,7 +332,27 @@ fn plain_ints(tensor: &Tensor) -> Result<MmKwargValue> {
 
 #[cfg(test)]
 mod tests {
+    use dynamo_multimodal::models::nemotron_vl::{NemotronVlProcessor, NemotronVlSpec};
+
     use super::*;
+
+    /// A Nemotron VL image spec at a 16384-token context.
+    fn nemotron_spec() -> NemotronVlSpec {
+        serde_json::from_value(json!({
+            "image_token_id": 18,
+            "image_start_token_id": 19,
+            "image_end_token_id": 20,
+            "patch_size": 16,
+            "downsample_factor": 2,
+            "min_num_patches": 1024,
+            "max_num_patches": 13312,
+            "max_model_len": 16384,
+            "image_mean": [0.5, 0.5, 0.5],
+            "image_std": [0.5, 0.5, 0.5],
+            "request_budget": "strict",
+        }))
+        .unwrap()
+    }
 
     /// Each kwarg's field, `keep_on_cpu` flag, dtype and shape.
     fn layouts(kwargs: ItemKwargs, item: ProcessedItem) -> Vec<String> {
@@ -340,23 +381,7 @@ mod tests {
 
     #[test]
     fn list_fields_ship_plain_ints() {
-        use dynamo_multimodal::models::nemotron_vl::{NemotronVlProcessor, NemotronVlSpec};
-
-        let spec: NemotronVlSpec = serde_json::from_value(json!({
-            "image_token_id": 18,
-            "image_start_token_id": 19,
-            "image_end_token_id": 20,
-            "patch_size": 16,
-            "downsample_factor": 2,
-            "min_num_patches": 1024,
-            "max_num_patches": 13312,
-            "max_model_len": 16384,
-            "image_mean": [0.5, 0.5, 0.5],
-            "image_std": [0.5, 0.5, 0.5],
-            "request_budget": "strict",
-        }))
-        .unwrap();
-        let processor = Arc::new(NemotronVlProcessor::new(spec).unwrap());
+        let processor = Arc::new(NemotronVlProcessor::new(nemotron_spec()).unwrap());
         let item = ProcessedItem {
             modality: Modality::Image,
             feature_token_count: 256,
@@ -381,6 +406,22 @@ mod tests {
             ]
         "#]]
         .assert_debug_eq(&layouts(engine_fields(processor, FieldNames::new()), item));
+    }
+
+    #[test]
+    fn nemotron_specs_take_the_served_context_length() {
+        let served = |model_type, max_model_len| {
+            let patch = dmm_spec_patch(model_type, &SpecContext { max_model_len });
+            let patch = patch.as_object().cloned().unwrap_or_default();
+            match ProcessorSpec::NemotronVl(nemotron_spec()).merge_patch(&patch).unwrap() {
+                ProcessorSpec::NemotronVl(spec) => spec.max_model_len,
+                _ => unreachable!("the patch keeps the processor"),
+            }
+        };
+        for model_type in ["nemotron_h_omni", "NemotronH_Nano_Omni_Reasoning_V3"] {
+            assert_eq!(served(model_type, Some(1024)), 1024);
+            assert_eq!(served(model_type, None), 16384);
+        }
     }
 
     #[test]

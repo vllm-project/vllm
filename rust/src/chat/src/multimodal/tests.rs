@@ -123,6 +123,7 @@ fn resolve(
         limits,
         mm_processor_kwargs,
         media_access,
+        None,
         &registry,
     )
 }

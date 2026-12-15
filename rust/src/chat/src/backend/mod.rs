@@ -121,6 +121,9 @@ pub struct LoadModelBackendsOptions {
     pub mm_processor_kwargs: HashMap<String, Value>,
     /// Which media sources a request may name besides inline data.
     pub media_access: MediaAccess,
+    /// The context length the engine serves, when known. Multimodal processors
+    /// that budget a request by it read it.
+    pub max_model_len: Option<u32>,
 }
 
 /// Shared backends loaded from a model id.

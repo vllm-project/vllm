@@ -5,12 +5,12 @@ use std::sync::Arc;
 
 use thiserror_ext::AsReport as _;
 use tracing::{info, warn};
+use vllm_text::TextBackend as _;
 use vllm_text::backend::hf::{
     HfTextBackend, ModelFileSources, ModelSource, ResolvedModelFiles, TokenizerSource,
     load_model_config, load_tokenizer_config,
 };
 use vllm_text::tokenizer::DynTokenizer;
-use vllm_text::{DynTextBackend, TextBackend as _};
 
 use crate::backend::tokenizerless::TokenizerlessChatBackend;
 use crate::backend::{
@@ -67,6 +67,7 @@ impl HfChatBackend {
                 options.limit_mm_per_prompt.clone(),
                 &options.mm_processor_kwargs,
                 &options.media_access,
+                options.max_model_len,
                 &registry.multimodal,
             )?
         };
@@ -180,6 +181,19 @@ pub(super) async fn load_model_backends(
     options: LoadModelBackendsOptions,
     registry: &ModelRegistry,
 ) -> Result<LoadedModelBackends> {
+    let text_backend = load_text_backend(model_id, &options).await?;
+    let chat_backend = load_chat_backend(&text_backend, model_id, options, registry)?;
+    Ok(LoadedModelBackends {
+        text_backend: Arc::new(text_backend),
+        chat_backend,
+    })
+}
+
+/// Load the Hugging Face text backend for the given model id.
+pub async fn load_text_backend(
+    model_id: &str,
+    options: &LoadModelBackendsOptions,
+) -> Result<HfTextBackend> {
     let mut files = ResolvedModelFiles::from_sources(&ModelFileSources {
         model: ModelSource {
             id: model_id.to_string(),
@@ -192,30 +206,32 @@ pub(super) async fn load_model_backends(
     })
     .await?;
     files.apply_overrides(&options.hf_overrides)?;
-    let text_backend = HfTextBackend::from_resolved_model_files(
-        files.clone(),
+    Ok(HfTextBackend::from_resolved_model_files(
+        files,
         model_id.to_string(),
         options.generation_config,
         &options.override_generation_config,
-    )?;
-    let tokenizer = text_backend.tokenizer();
+    )?)
+}
+
+/// Load the Hugging Face chat backend from the model files of `text_backend`.
+pub fn load_chat_backend(
+    text_backend: &HfTextBackend,
+    model_id: &str,
+    options: LoadModelBackendsOptions,
+    registry: &ModelRegistry,
+) -> Result<DynChatBackend> {
     // Rendering and parsing a chat need a tokenizer.
-    let chat_backend: DynChatBackend = if text_backend.has_tokenizer() {
+    Ok(if text_backend.has_tokenizer() {
         Arc::new(HfChatBackend::from_resolved_model_files(
-            files,
+            text_backend.resolved_model_files().clone(),
             model_id.to_string(),
             options,
-            tokenizer,
+            text_backend.tokenizer(),
             registry,
         )?)
     } else {
         Arc::new(TokenizerlessChatBackend)
-    };
-    let text_backend: DynTextBackend = Arc::new(text_backend);
-
-    Ok(LoadedModelBackends {
-        text_backend,
-        chat_backend,
     })
 }
 
@@ -359,6 +375,7 @@ mod tests {
                 media_access: Default::default(),
                 skip_tokenizer_init: false,
                 hf_token: None,
+                max_model_len: None,
             },
             test_tokenizer(),
             &crate::registry::builtin(),

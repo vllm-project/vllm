@@ -54,7 +54,7 @@ use tonic_health::server::health_reporter;
 use tower::ServiceExt as _;
 use tracing::{info, trace, warn};
 use vllm_chat::multimodal::MmProcessorCache;
-use vllm_chat::{ChatLlm, LoadModelBackendsOptions, LoadedModelBackends, load_model_backends};
+use vllm_chat::{ChatLlm, LoadModelBackendsOptions, load_chat_backend, load_text_backend};
 pub use vllm_chat::{
     ChatTemplateContentFormatOption, GenerationConfigMode, ModelRegistry, ParserSelection,
     RendererSelection,
@@ -65,7 +65,8 @@ use vllm_llm::{EngineCoreLlm, Llm};
 pub use vllm_metrics::CustomHistogramBuckets;
 use vllm_metrics::METRICS;
 use vllm_mm_cache::MmHandouts;
-use vllm_text::TextLlm;
+use vllm_text::backend::hf::HfTextBackend;
+use vllm_text::{TextBackend as _, TextLlm};
 
 use crate::listener::{Listener, ListenerAddr, MaybeTlsListener};
 use crate::routes::build_router;
@@ -122,12 +123,15 @@ fn effective_served_model_names(model: &str, served_model_name: &[String]) -> Ve
 /// What a server prepares before it builds its [`Llm`].
 struct Prepared {
     tls: Option<ServerTls>,
-    backends: LoadedModelBackends,
+    text_backend: HfTextBackend,
+    /// The options of the chat backend, which loads once the [`Llm`] gives the
+    /// served context length.
+    backend_options: LoadModelBackendsOptions,
 }
 
 /// Run the startup checks that need neither a listener nor the [`Llm`]:
-/// validate the configuration, build the TLS config, and load the model's chat
-/// and text backends.
+/// validate the configuration, build the TLS config, and load the model's text
+/// backend.
 async fn prepare(
     config: &ServerConfig,
     registry: &ModelRegistry,
@@ -148,47 +152,51 @@ async fn prepare(
         .transpose()
         .context("invalid TLS configuration")?;
 
-    // Load both backends from the same model metadata so they stay in sync.
-    let backends = load_model_backends(
-        &config.model,
-        LoadModelBackendsOptions {
-            revision: config.revision.clone(),
-            tokenizer: config.tokenizer.clone(),
-            hf_config: config.hf_config.clone(),
-            skip_tokenizer_init: config.skip_tokenizer_init,
-            hf_token: config.hf_token.clone(),
-            hf_overrides: config.hf_overrides.clone(),
-            generation_config: config.generation_config,
-            override_generation_config: config.override_generation_config.clone(),
-            renderer: config.renderer.clone(),
-            tool_call_parser: config.tool_call_parser.clone(),
-            reasoning_parser: config.reasoning_parser.clone(),
-            language_model_only: config.language_model_only,
-            chat_template: config.chat_template.clone(),
-            trust_request_chat_template: config.trust_request_chat_template,
-            chat_template_content_format: config.chat_template_content_format,
-            default_chat_template_kwargs: config
-                .default_chat_template_kwargs
-                .clone()
-                .unwrap_or_default(),
-            limit_mm_per_prompt: config.limit_mm_per_prompt.clone(),
-            mm_processor_kwargs: config.mm_processor_kwargs.clone(),
-            media_access: config.media_access.clone(),
-        },
-        registry,
-    )
-    .await
-    .context("failed to create chat/text backends")?;
-    Ok(Prepared { tls, backends })
+    let backend_options = LoadModelBackendsOptions {
+        revision: config.revision.clone(),
+        tokenizer: config.tokenizer.clone(),
+        hf_config: config.hf_config.clone(),
+        skip_tokenizer_init: config.skip_tokenizer_init,
+        hf_token: config.hf_token.clone(),
+        hf_overrides: config.hf_overrides.clone(),
+        generation_config: config.generation_config,
+        override_generation_config: config.override_generation_config.clone(),
+        renderer: config.renderer.clone(),
+        tool_call_parser: config.tool_call_parser.clone(),
+        reasoning_parser: config.reasoning_parser.clone(),
+        language_model_only: config.language_model_only,
+        chat_template: config.chat_template.clone(),
+        trust_request_chat_template: config.trust_request_chat_template,
+        chat_template_content_format: config.chat_template_content_format,
+        default_chat_template_kwargs: config
+            .default_chat_template_kwargs
+            .clone()
+            .unwrap_or_default(),
+        limit_mm_per_prompt: config.limit_mm_per_prompt.clone(),
+        mm_processor_kwargs: config.mm_processor_kwargs.clone(),
+        media_access: config.media_access.clone(),
+        max_model_len: None,
+    };
+    let text_backend = load_text_backend(&config.model, &backend_options)
+        .await
+        .context("failed to create chat/text backends")?;
+    Ok(Prepared {
+        tls,
+        text_backend,
+        backend_options,
+    })
 }
 
 /// Build the shared application state for one configured model, its loaded
-/// `backends`, and its [`Llm`]. When the server drives engine-core itself,
+/// `text_backend`, and its [`Llm`], and load its chat backend at the context
+/// length the [`Llm`] serves. When the server drives engine-core itself,
 /// connect to it here and load any static LoRA adapters from `--lora-modules`.
 async fn build_state(
     config: &ServerConfig,
+    registry: &ModelRegistry,
     llm: LlmSource,
-    backends: LoadedModelBackends,
+    text_backend: HfTextBackend,
+    backend_options: LoadModelBackendsOptions,
     mm_processor_cache: Option<Arc<MmProcessorCache>>,
 ) -> Result<Arc<AppState>> {
     // If no served names are specified, fall back to the backend model path so
@@ -196,10 +204,6 @@ async fn build_state(
     // public name for frontend-side metrics labels.
     let served_model_names = effective_served_model_names(&config.model, &config.served_model_name);
     let metrics_model_name = served_model_names[0].clone();
-    let LoadedModelBackends {
-        text_backend,
-        chat_backend,
-    } = backends;
 
     let (llm, engine_core) = match llm {
         LlmSource::EngineCore(engine_core) => {
@@ -224,8 +228,18 @@ async fn build_state(
             (llm, None)
         }
     };
+    let chat_backend = load_chat_backend(
+        &text_backend,
+        &config.model,
+        LoadModelBackendsOptions {
+            max_model_len: Some(llm.info().max_model_len),
+            ..backend_options
+        },
+        registry,
+    )
+    .context("failed to create chat/text backends")?;
     let system_fingerprint = config.fingerprint_mode.fingerprint(llm.info().fingerprint.as_ref());
-    let text = TextLlm::from_boxed(llm, text_backend)
+    let text = TextLlm::from_boxed(llm, Arc::new(text_backend))
         .with_served_model_name(metrics_model_name)
         .with_max_logprobs(config.max_logprobs)
         .with_structured_outputs_backend(config.structured_outputs_backend);
@@ -417,7 +431,19 @@ impl Server {
     /// nor the [`Llm`], then return without listening or connecting to
     /// engine-core.
     pub async fn dry_run(self) -> Result<()> {
-        prepare(&self.config, &self.registry, &self.llm).await.map(drop)
+        let Prepared {
+            text_backend,
+            backend_options,
+            ..
+        } = prepare(&self.config, &self.registry, &self.llm).await?;
+        load_chat_backend(
+            &text_backend,
+            &self.config.model,
+            backend_options,
+            &self.registry,
+        )
+        .context("failed to create chat/text backends")
+        .map(drop)
     }
 
     /// Run the server until the supplied shutdown token is cancelled.
@@ -449,8 +475,20 @@ async fn serve(
     // handshake and static LoRA loading.
     let (server_tls, state) = tokio::select! {
         result = async {
-            let Prepared { tls, backends } = prepare(&config, &registry, &llm).await?;
-            let state = build_state(&config, llm, backends, mm_processor_cache).await?;
+            let Prepared {
+                tls,
+                text_backend,
+                backend_options,
+            } = prepare(&config, &registry, &llm).await?;
+            let state = build_state(
+                &config,
+                &registry,
+                llm,
+                text_backend,
+                backend_options,
+                mm_processor_cache,
+            )
+            .await?;
             anyhow::Ok((tls, state))
         } => result?,
         _ = shutdown.cancelled() => return Ok(()),

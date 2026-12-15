@@ -12,7 +12,7 @@
 
 use std::sync::{Arc, Once};
 
-pub use backend::hf::HfChatBackend;
+pub use backend::hf::{HfChatBackend, load_chat_backend, load_text_backend};
 pub use backend::{
     ChatBackend, ChatTextBackend, DynChatBackend, DynChatTextBackend, LoadModelBackendsOptions,
     LoadedModelBackends, NewChatOutputProcessorOptions, load_model_backends,

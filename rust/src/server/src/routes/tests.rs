@@ -765,6 +765,7 @@ fn qwen_multimodal_model_info_with_options(
         limit_mm_per_prompt,
         &mm_processor_kwargs,
         media_access,
+        None,
         &crate::builtin_registry().multimodal,
     )
     .expect("load multimodal info")
@@ -825,6 +826,7 @@ fn step5_vl_multimodal_model_info_with_limits(
         limit_mm_per_prompt,
         &std::collections::HashMap::new(),
         &Default::default(),
+        None,
         &crate::builtin_registry().multimodal,
     )
     .expect("load multimodal info")
