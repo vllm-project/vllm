@@ -436,6 +436,8 @@ fn serve_args_forward_python_flags_with_separator() {
                         max_num_queued_tokens: None,
                         shutdown_timeout: 0,
                         http_timeout_keep_alive: None,
+                        h11_max_incomplete_event_size: None,
+                        h11_max_header_count: None,
                         chat_template: None,
                         default_chat_template_kwargs: None,
                         reasoning_effort_map: None,
@@ -2325,6 +2327,100 @@ fn frontend_args_json_rejects_out_of_range_cert_reqs() {
     let config = args.into_config().unwrap();
     let err = config.validate().unwrap_err().to_string();
     assert!(err.contains("--ssl-cert-reqs"), "{err}");
+}
+
+/// `--h11-max-*` set the HTTP/1 request head limits on both the `vllm-rs
+/// serve` and the `--args-json` paths, with Python's defaults when unset.
+#[test]
+fn h11_args_set_request_head_limits() {
+    let serve = |flags: &[&str]| {
+        let cli = Cli::try_parse_from(["vllm-rs", "serve", "Qwen/Qwen3-0.6B"].iter().chain(flags))
+            .unwrap();
+        let Command::Serve(args) = cli.command else {
+            panic!("expected serve args");
+        };
+        args.to_server_config().request_head_limits
+    };
+    let frontend = |args_json: serde_json::Value| {
+        let cli = Cli::try_parse_from([
+            "vllm-rs",
+            "frontend",
+            "--listen-fd",
+            "3",
+            "--input-listener-fd",
+            "999999",
+            "--output-listener-fd",
+            "999998",
+            "--args-json",
+            &args_json.to_string(),
+        ])
+        .unwrap();
+        let Command::Frontend(args) = cli.command else {
+            panic!("expected frontend args");
+        };
+        args.into_config().unwrap()
+    };
+
+    let limits = [
+        serve(&[]),
+        serve(&[
+            "--h11-max-header-count",
+            "512",
+            "--h11-max-incomplete-event-size",
+            "65536",
+        ]),
+        frontend(serde_json::json!({
+            "model_tag": "Qwen/Qwen3-0.6B",
+            "h11_max_header_count": 512,
+            "h11_max_incomplete_event_size": 65536,
+        }))
+        .server
+        .request_head_limits,
+    ];
+    expect![[r#"
+        [
+            RequestHeadLimits {
+                max_headers: 256,
+                max_size: 4194304,
+            },
+            RequestHeadLimits {
+                max_headers: 512,
+                max_size: 65536,
+            },
+            RequestHeadLimits {
+                max_headers: 512,
+                max_size: 65536,
+            },
+        ]
+    "#]]
+    .assert_debug_eq(&limits);
+
+    // hyper's read buffer starts at 8 KiB, so a smaller size fails startup.
+    let config = frontend(serde_json::json!({
+        "model_tag": "Qwen/Qwen3-0.6B",
+        "h11_max_incomplete_event_size": 1024,
+    }));
+    let err = config.validate().unwrap_err().to_string();
+    assert!(
+        err.contains("--h11-max-incomplete-event-size must be at least 8192"),
+        "{err}"
+    );
+
+    // Above 6553 headers, a crafted request can make hyper's `HeaderMap`
+    // panic, so a larger count fails startup.
+    let header_count = |count: usize| {
+        frontend(serde_json::json!({
+            "model_tag": "Qwen/Qwen3-0.6B",
+            "h11_max_header_count": count,
+        }))
+        .validate()
+    };
+    header_count(6553).unwrap();
+    let err = header_count(6554).unwrap_err().to_string();
+    assert!(
+        err.contains("--h11-max-header-count must be at most 6553"),
+        "{err}"
+    );
 }
 
 #[test]
@@ -4410,6 +4506,8 @@ fn serve_args_accept_handshake_aliases() {
                         max_num_queued_tokens: None,
                         shutdown_timeout: 0,
                         http_timeout_keep_alive: None,
+                        h11_max_incomplete_event_size: None,
+                        h11_max_header_count: None,
                         chat_template: None,
                         default_chat_template_kwargs: None,
                         reasoning_effort_map: None,
@@ -4801,6 +4899,10 @@ fn serve_frontend_config_uses_dp_address_as_advertised_host() {
                 shutdown_timeout: 0ns,
                 keep_alive_on_engine_death: false,
                 keep_alive_timeout: 5s,
+                request_head_limits: RequestHeadLimits {
+                    max_headers: 256,
+                    max_size: 4194304,
+                },
             },
             engine_core: EngineCoreConfig {
                 transport_mode: HandshakeOwner {
@@ -4968,6 +5070,10 @@ fn serve_frontend_config_keeps_tcp_transport_for_non_local_only_topology() {
                 shutdown_timeout: 0ns,
                 keep_alive_on_engine_death: false,
                 keep_alive_timeout: 5s,
+                request_head_limits: RequestHeadLimits {
+                    max_headers: 256,
+                    max_size: 4194304,
+                },
             },
             engine_core: EngineCoreConfig {
                 transport_mode: HandshakeOwner {
@@ -5241,6 +5347,10 @@ fn frontend_config_uses_external_coordinator_when_coordinator_address_is_present
                 shutdown_timeout: 0ns,
                 keep_alive_on_engine_death: false,
                 keep_alive_timeout: 5s,
+                request_head_limits: RequestHeadLimits {
+                    max_headers: 256,
+                    max_size: 4194304,
+                },
             },
             engine_core: EngineCoreConfig {
                 transport_mode: Bootstrapped {

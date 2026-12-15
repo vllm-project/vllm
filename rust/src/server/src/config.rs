@@ -39,6 +39,14 @@ pub const DEFAULT_LOG_STATS_INTERVAL: Duration = Duration::from_secs(10);
 /// Default maximum size of an HTTP request body or a decoded gRPC message.
 pub const DEFAULT_REQUEST_BODY_LIMIT_BYTES: usize = 32 * 1024 * 1024;
 
+/// Default maximum number of headers in an HTTP/1 request, as Python's
+/// `--h11-max-header-count`.
+pub const DEFAULT_H11_MAX_HEADER_COUNT: usize = 256;
+
+/// Default maximum size of an incomplete HTTP/1 request head, as Python's
+/// `--h11-max-incomplete-event-size`.
+pub const DEFAULT_H11_MAX_INCOMPLETE_EVENT_SIZE: usize = 4 * 1024 * 1024;
+
 /// Default upper bound on a request's `n`, like Python's `VLLM_MAX_N_SEQUENCES`.
 pub const DEFAULT_MAX_N_SEQUENCES: i64 = 16384;
 
@@ -309,6 +317,61 @@ impl TlsConfig {
     }
 }
 
+/// Limits on an HTTP/1 request head, the request line and headers. A request
+/// over either is answered with 431 before it reaches a route; like h11's, the
+/// size limit applies to a head still incomplete at that size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct RequestHeadLimits {
+    /// Maximum number of headers (`--h11-max-header-count`).
+    pub max_headers: usize,
+    /// Maximum size in bytes of an incomplete head
+    /// (`--h11-max-incomplete-event-size`).
+    pub max_size: usize,
+}
+
+impl Default for RequestHeadLimits {
+    fn default() -> Self {
+        Self {
+            max_headers: DEFAULT_H11_MAX_HEADER_COUNT,
+            max_size: DEFAULT_H11_MAX_INCOMPLETE_EVENT_SIZE,
+        }
+    }
+}
+
+impl RequestHeadLimits {
+    /// The smallest `max_size` hyper accepts: the read buffer it starts with.
+    const MIN_MAX_SIZE: usize = 8192;
+
+    /// The largest `max_headers` that no request can turn into a panic.
+    ///
+    /// hyper appends each parsed header to an `http::HeaderMap`, whose table
+    /// holds at most 32768 slots, and the append panics when the map would
+    /// grow past that. Header names chosen to collide under the map's
+    /// unkeyed hash make it grow once a fifth of its table is in use, so
+    /// more than a fifth of 32768 headers lets one request reach the panic.
+    /// The release profile has `panic = "abort"`, so that would stop the
+    /// server. Conservative: the growth check runs before each insert.
+    const MAX_MAX_HEADERS: usize = 6553;
+
+    fn validate(&self) -> Result<()> {
+        if self.max_headers > Self::MAX_MAX_HEADERS {
+            bail!(
+                "--h11-max-header-count must be at most {} in Rust frontend, got {}",
+                Self::MAX_MAX_HEADERS,
+                self.max_headers
+            );
+        }
+        if self.max_size < Self::MIN_MAX_SIZE {
+            bail!(
+                "--h11-max-incomplete-event-size must be at least {} in Rust frontend, got {}",
+                Self::MIN_MAX_SIZE,
+                self.max_size
+            );
+        }
+        Ok(())
+    }
+}
+
 /// One LoRA adapter to load before the server accepts traffic.
 ///
 /// Mirrors `LoRAModulePath` in vllm/entrypoints/openai/models/protocol.py,
@@ -460,6 +523,8 @@ pub struct ServerConfig {
     /// Maximum idle time on a keep-alive HTTP connection before the server
     /// closes it (`VLLM_HTTP_TIMEOUT_KEEP_ALIVE`, default 5s).
     pub keep_alive_timeout: Duration,
+    /// Limits on an HTTP/1 request head.
+    pub request_head_limits: RequestHeadLimits,
 }
 
 /// How the server connects to engine-core and drives it through an
@@ -542,6 +607,7 @@ impl ServerConfig {
         if let Some(tls) = &self.tls {
             tls.validate()?;
         }
+        self.request_head_limits.validate()?;
         if let Some(max_logprobs) = self.max_logprobs
             && max_logprobs < -1
         {
