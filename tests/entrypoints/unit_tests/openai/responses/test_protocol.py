@@ -293,6 +293,66 @@ def test_input_json_schema(mode, input_value, valid) -> None:
     assert validator.is_valid({"input": input_value}) == valid
 
 
+def test_custom_tool_grammar_format_accepted() -> None:
+    grammar = {"type": "grammar", "syntax": "lark", "definition": 'start: "pwd"'}
+
+    request = ResponsesRequest(
+        input="hi", tools=[{"type": "custom", "name": "emit", "format": grammar}]
+    )
+
+    assert request.tools is not None
+    assert request.tools[0].type == "custom"
+    assert request.tools[0].format is not None
+    assert request.tools[0].format.type == "grammar"
+    assert request.tools[0].format.syntax == "lark"
+
+
+def test_custom_tool_text_format_accepted() -> None:
+    request = ResponsesRequest(
+        input="hi",
+        tools=[{"type": "custom", "name": "emit", "format": {"type": "text"}}],
+    )
+
+    assert request.tools is not None and request.tools[0].type == "custom"
+
+
+@pytest.mark.parametrize(
+    ("syntax", "definition"), [("lark", "start: <"), ("regex", "(")]
+)
+def test_custom_tool_grammar_definition_is_validated(
+    syntax: str, definition: str
+) -> None:
+    grammar: dict[str, str] = {
+        "type": "grammar",
+        "syntax": syntax,
+        "definition": definition,
+    }
+
+    with pytest.raises(VLLMValidationError) as exc_info:
+        ResponsesRequest(
+            input="hi", tools=[{"type": "custom", "name": "emit", "format": grammar}]
+        )
+
+    assert exc_info.value.parameter == "tools"
+    assert "emit" in str(exc_info.value)
+
+
+def test_custom_tool_grammar_definition_too_long_is_rejected() -> None:
+    grammar: dict[str, str] = {
+        "type": "grammar",
+        "syntax": "lark",
+        "definition": "start: " + "a" * 70000,
+    }
+
+    with pytest.raises(VLLMValidationError) as exc_info:
+        ResponsesRequest(
+            input="hi", tools=[{"type": "custom", "name": "emit", "format": grammar}]
+        )
+
+    assert exc_info.value.parameter == "tools"
+    assert "longer than" in str(exc_info.value)
+
+
 @pytest.mark.parametrize(
     "tools",
     [
