@@ -57,6 +57,7 @@ async def generate_boxes(
     priority: int,
     cache_salt: str | None,
     trace_headers: Mapping[str, str] | None,
+    data_parallel_rank: int | None,
 ) -> list[BoxRead]:
     request = BoxPromptRequest(
         **strategy._read_request(chat_template_kwargs, cache_salt).model_dump()
@@ -96,6 +97,7 @@ async def generate_boxes(
                 lora_request=lora_request,
                 priority=priority,
                 trace_headers=trace_headers,
+                data_parallel_rank=data_parallel_rank,
             ):
                 result = update
             complete = result is not None and result.finished

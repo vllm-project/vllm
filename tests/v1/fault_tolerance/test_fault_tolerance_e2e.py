@@ -24,12 +24,14 @@ from vllm.utils.network_utils import get_open_port
 MODEL_NAME = os.getenv("MODEL_NAME", "Qwen/Qwen3-30B-A3B")
 
 # Fault-detection timeout budget:
-# - CPU: Gloo DP allreduce timeout (30s) detects the dead peer.
-# - nixl_ep: kernel masks the dead rank after Buffer's default timeout_ms=30000 (30s).
+# - CPU: Gloo DP allreduce timeout (CPU_DISTRIBUTED_TIMEOUT_S) detects the dead peer.
+# - nixl_ep: kernel masks the dead rank after ALL2ALL_TIMEOUT_S (default 30s).
 # - Eager FP8 quantization can wait for the GPU timeout before the next CPU sync.
-# - Deadline (75s): both 30s waits + margin.
-CPU_DISTRIBUTED_TIMEOUT_S = 30
-FAULT_DETECTION_DEADLINE_S = 75
+# - Recovery can finish only after both waits end, so both are short.
+# - Deadline: both waits + 15s margin.
+CPU_DISTRIBUTED_TIMEOUT_S = 5
+ALL2ALL_TIMEOUT_S = 5
+FAULT_DETECTION_DEADLINE_S = ALL2ALL_TIMEOUT_S + CPU_DISTRIBUTED_TIMEOUT_S + 15
 
 
 NUM_REDUNDANT_EXPERTS = 64
@@ -138,6 +140,8 @@ def _ft_server_args(extra_args: list[str] | None = None) -> list[str]:
         "--enable-expert-parallel",
         "--all2all-backend",
         "nixl_ep",
+        "--all2all-timeout-seconds",
+        str(ALL2ALL_TIMEOUT_S),
         "--enable-fault-tolerance",
         "--cpu-distributed-timeout-seconds",
         str(CPU_DISTRIBUTED_TIMEOUT_S),
@@ -556,20 +560,25 @@ def test_injected_fault_retry_recovers_all_ranks(monkeypatch, tmp_path):
 @pytest.mark.skipif(not has_nixl_ep(), reason="Requires nixl_ep all2all backend")
 @multi_gpu_test(num_gpus=4)
 @pytest.mark.parametrize(
-    ("quantization", "proactive"),
-    [(None, False), ("fp8_per_block", False), (None, True)],
-    ids=["detected", "detected-fp8", "idle-pause"],
+    ("quantization", "proactive", "rebalance"),
+    [
+        (None, False, True),
+        ("fp8_per_block", False, True),
+        (None, True, True),
+        (None, False, False),
+    ],
+    ids=["detected", "detected-fp8", "idle-pause", "static-eplb"],
 )
-def test_scale_down_removes_dead_rank_and_recovers(quantization, proactive):
+def test_scale_down_removes_dead_rank_and_recovers(quantization, proactive, rebalance):
     """Preserve physical expert IDs and reload recovered placement after scale-down.
 
     Survivors keep serving with a smaller DP group, including processed FP8
-    weights whose checkpoint layout differs from their runtime layout.
+    weights whose checkpoint layout differs from their runtime layout. The
+    static EPLB case reloads missing experts without an EPLB transfer group.
 
-    SIGKILLing rank 0's worker leaves its EngineCore DEAD while the other ranks
-    detect the peer fault and go UNHEALTHY. The orchestrator then sends
-    `scale_down` with `removed_dp_ranks=[0]` to every survivor.
-
+    SIGKILLing the victim's worker leaves its EngineCore DEAD while the other
+    ranks detect the peer fault and go UNHEALTHY. The orchestrator then sends
+    `scale_down` with the victim's rank in `removed_dp_ranks` to every survivor.
 
     Also verifies that a DEAD engine rejects `retry`: recovery is gated on
     UNHEALTHY, so trying `retry` on the victim records a rejection reason.
@@ -582,10 +591,13 @@ def test_scale_down_removes_dead_rank_and_recovers(quantization, proactive):
         "--eplb-config.num_redundant_experts",
         str(NUM_REDUNDANT_EXPERTS),
     ]
+    if not rebalance:
+        eplb_args.append("--eplb-config.rebalance=false")
     if quantization is not None:
         eplb_args.extend(["--quantization", quantization])
     dp_size = 4
-    victim_rank = 0
+    # The static placement gives rank 1 experts that have no surviving replica.
+    victim_rank = 0 if rebalance else 1
     with _ft_manager(eplb_args, dp_size=dp_size) as servers:
         assert len(servers) == dp_size
         servers_by_rank = _servers_by_rank(servers, dp_size)

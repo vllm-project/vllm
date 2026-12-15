@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import asyncio
+from collections.abc import Mapping
 from http import HTTPStatus
 from typing import Any, cast
 
@@ -8,6 +9,7 @@ from fastapi import Request
 
 from vllm.entrypoints.openai.decisions.question_types import (
     Question,
+    QuestionType,
     StructuredDecisionError,
     build_question,
 )
@@ -15,6 +17,7 @@ from vllm.entrypoints.openai.decisions.serving import BaseServingDecisions
 from vllm.entrypoints.openai.decisions.strategies import (
     DecisionLimits,
     NextTokenStrategy,
+    state_text,
 )
 from vllm.entrypoints.serve.engine.protocol import ErrorResponse
 
@@ -33,6 +36,7 @@ from .protocol import (
 def parse_questions(
     request: StructuredDecisionRequest,
     limits: DecisionLimits,
+    question_types: Mapping[str, QuestionType] | None = None,
 ) -> list[Question | BoxQuestion]:
     if not request.questions:
         raise StructuredDecisionError("questions: needs at least one question")
@@ -57,6 +61,7 @@ def parse_questions(
                 spec.criteria,
                 limits.max_options,
                 labeled=limits.labeled,
+                question_types=question_types,
             )
         )
     return questions
@@ -97,7 +102,7 @@ class ServingStructuredDecisions(BaseServingDecisions):
         base_id = self._base_request_id(raw_request, default=request.request_id)
         request_id = f"decision-{base_id}"
         try:
-            parsed = parse_questions(request, self.limits)
+            parsed = parse_questions(request, self.limits, self.strategy.question_types)
             read_kwargs = self._read_kwargs(request.read_kwargs)
             questions = [q for q in parsed if isinstance(q, Question)]
             boxes = [q for q in parsed if isinstance(q, BoxQuestion)]
@@ -134,7 +139,11 @@ class ServingStructuredDecisions(BaseServingDecisions):
                 if raw_request is None
                 else await self._get_trace_headers(raw_request.headers)
             )
+            state = self.strategy.render_state(request.state)
+            if self.request_logger is not None:
+                self._log_inputs(request_id, state_text(state), None, lora_request)
             read_fn = self.strategy.read_joint if joint else self.strategy.read
+            data_parallel_rank = self._get_data_parallel_rank(raw_request)
             box_reads = []
             if boxes:
                 box_reads = await generate_boxes(
@@ -142,19 +151,20 @@ class ServingStructuredDecisions(BaseServingDecisions):
                     boxes,
                     media["image"][0],
                     request.instructions,
-                    self.strategy.render_state(request.state),
+                    state,
                     request_id=request_id,
                     chat_template_kwargs=request.chat_template_kwargs,
                     lora_request=lora_request,
                     priority=request.priority,
                     cache_salt=request.cache_salt,
                     trace_headers=trace_headers,
+                    data_parallel_rank=data_parallel_rank,
                 )
             reads = (
                 await read_fn(
                     questions,
                     request.instructions,
-                    self.strategy.render_state(request.state),
+                    state,
                     request_id=request_id,
                     chat_template_kwargs=request.chat_template_kwargs,
                     lora_request=lora_request,
@@ -162,6 +172,7 @@ class ServingStructuredDecisions(BaseServingDecisions):
                     cache_salt=request.cache_salt,
                     trace_headers=trace_headers,
                     media=media,
+                    data_parallel_rank=data_parallel_rank,
                     **read_kwargs,
                 )
                 if questions

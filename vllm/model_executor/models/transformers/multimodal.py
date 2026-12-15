@@ -1525,7 +1525,7 @@ class MultiModalMixin(SupportsMultiModal, SupportsMRoPE, Base):
 
     def _get_modality_embeddings(self, modality: str) -> Callable[..., Any]:
         # The flat `get_*_embeddings` return all items' rows in one tensor. Models
-        # without them (Transformers < 5.27) only have the `get_*_features`
+        # without them (Transformers < 5.28) only have the `get_*_features`
         names = (f"get_{modality}_embeddings", f"get_{modality}_features")
         return getattr_iter(self.model, names)
 

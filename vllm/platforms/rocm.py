@@ -542,6 +542,8 @@ def _get_backend_priorities(
             ]
 
     backends = []
+    if on_gfx115x():
+        backends.append(AttentionBackendEnum.ROCM_RDNA_ATTN)
     # Keep ROCM_ATTN disabled for KV connectors until connector transfer
     # semantics are validated for its asymmetric native K/V cache views.
     if not use_kv_connector:
@@ -690,6 +692,12 @@ class RocmPlatform(Platform):
         "gpt_oss_mxfp4",
         "inkling2",
     ]
+
+    @classmethod
+    def kv_cache_transient_reserve_bytes(cls, vllm_config: "VllmConfig") -> int:
+        from vllm.model_executor.amd_kernels_routes import serving_transient_bytes
+
+        return serving_transient_bytes(vllm_config.kernel_config.amd_kernels)
 
     @classmethod
     def import_kernels(cls) -> None:
@@ -1527,3 +1535,9 @@ class RocmPlatform(Platform):
         except Exception as e:
             logger.warning("Failed to get NUMA nodes for GPUs: %s", e)
             return None
+
+    @classmethod
+    def get_accelerator_view_from_cpu_tensor(
+        cls, cpu_tensor: torch.Tensor
+    ) -> torch.Tensor:
+        return torch.ops._C.get_cuda_view_from_cpu_tensor(cpu_tensor)
