@@ -6,8 +6,10 @@ import importlib
 import multiprocessing as mp
 import os
 import queue
+import time
 import traceback
 from functools import lru_cache
+from multiprocessing.connection import wait
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Literal
@@ -166,7 +168,12 @@ def _run_two_gpu_quick_allreduce_test(
 RANGE_NUM_ELEMENTS = 8 * MB  # 16 MiB of BF16, above every size threshold
 # Relative L2 error bounds, a few times each codec's error on N(0, 1) inputs.
 RANGE_REL_ERR = {"FP": 1e-2, "INT8": 2e-2, "INT6": 6e-2, "INT4": 0.2, "INT3": 0.5}
-RANGE_CONSTANT_CASES = ("large_on_one_rank", "sum_above_fp16", "cancel_after_overflow")
+RANGE_CONSTANT_CASES = (
+    "large_on_one_rank",
+    "sum_above_fp16",
+    "cancel_after_overflow",
+    "tiny_on_all_ranks",
+)
 
 
 def _range_inputs(rank: int, world_size: int, device: torch.device):
@@ -184,6 +191,8 @@ def _range_inputs(rank: int, world_size: int, device: torch.device):
         "sum_above_fp16": torch.full((n,), 4e4),
         # From TP4 on, the partial sum leaves the FP16 range, then cancels.
         "cancel_after_overflow": torch.full((n,), sign * 6e4),
+        # A block of only tiny values would get a zero scale in FP16.
+        "tiny_on_all_ranks": torch.full((n,), 2e-8),
         "randn_1e9": randn * 1e9,
         "outliers_8e4": mixed,
     }
@@ -246,13 +255,12 @@ def _quick_allreduce_range_worker(rank: int, world_size: int, port: int):
                     assert torch.isfinite(out).all(), f"{case}: non-finite output"
                     ref = refs[name]
                     if name in RANGE_CONSTANT_CASES:
-                        # Constant blocks quantize exactly at every level.
-                        atol = 1e-2 * inp.float().abs().max().item()
+                        # These constant blocks quantize exactly at every level.
                         torch.testing.assert_close(
                             out,
                             ref.to(torch.bfloat16).float(),
-                            rtol=1e-2,
-                            atol=atol,
+                            rtol=0,
+                            atol=0,
                             msg=lambda m, case=case: f"{case}\n{m}",
                         )
                     else:
@@ -271,16 +279,37 @@ def _quick_allreduce_range_worker(rank: int, world_size: int, port: int):
 def _run_range_test(*, world_size: int):
     ctx = mp.get_context("spawn")
     port = get_open_port()
-    procs = []
-    for rank in range(world_size):
-        proc = ctx.Process(
-            target=_quick_allreduce_range_worker, args=(rank, world_size, port)
-        )
-        proc.start()
-        procs.append(proc)
-    for proc in procs:
-        proc.join(timeout=300)
-        assert proc.exitcode == 0, f"worker exited with code {proc.exitcode}"
+    pending = {}
+    try:
+        for rank in range(world_size):
+            proc = ctx.Process(
+                target=_quick_allreduce_range_worker, args=(rank, world_size, port)
+            )
+            proc.start()
+            pending[proc.sentinel] = (rank, proc)
+
+        # A later rank can fail while rank 0 is blocked in a collective.
+        deadline = time.monotonic() + 300
+        while pending:
+            ready = wait(pending, timeout=max(0, deadline - time.monotonic()))
+            if not ready:
+                ranks = [rank for rank, _ in pending.values()]
+                pytest.fail(f"QuickReduce ranks {ranks} timed out after 300s")
+            for sentinel in ready:
+                rank, proc = pending.pop(sentinel)
+                proc.join()
+                assert proc.exitcode == 0, (
+                    f"rank {rank} exited with code {proc.exitcode}"
+                )
+    finally:
+        for _, proc in pending.values():
+            if proc.is_alive():
+                proc.terminate()
+        for _, proc in pending.values():
+            proc.join(timeout=5)
+            if proc.is_alive():
+                proc.kill()
+                proc.join()
 
 
 CUDAGRAPH_WORLD_SIZE = 2
@@ -1028,8 +1057,8 @@ def test_quick_allreduce_bf16_cast_mode():
 
 @pytest.mark.parametrize("world_size", [2, 4, 8])
 def test_quick_allreduce_bf16_beyond_fp16_range(world_size):
-    # With the default VLLM_ROCM_QUICK_REDUCE_CAST_BF16_TO_FP16=1, BF16 values
-    # and partial sums beyond the FP16 range must not saturate or become inf.
+    # With the default VLLM_ROCM_QUICK_REDUCE_CAST_BF16_TO_FP16=1, large BF16
+    # sums must not overflow and tiny block scales must not round to zero.
     if current_platform.device_count() < world_size:
         pytest.skip(f"requires {world_size} ROCm GPUs")
     _log(f"BF16 range case: world_size={world_size}")
