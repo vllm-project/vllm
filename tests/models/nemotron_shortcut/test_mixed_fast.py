@@ -10,6 +10,8 @@ import torch
 import torch.nn.functional as F
 
 import vllm.utils.gpu_sync_debug as gsd
+from tests.models.nemotron_shortcut.utils import make_config, save_checkpoint_config
+from vllm import SamplingParams
 from vllm.models.nemotron_shortcut.nvidia import mixed_fast
 from vllm.models.nemotron_shortcut.nvidia.gdp import missing_gdp_kernels
 from vllm.platforms import current_platform
@@ -378,3 +380,49 @@ def test_cake_mtp_launcher_defers_the_check_when_rows_share_a_slot(batch):
     assert torch.equal(call(launcher, state), expected)
     assert torch.equal(state, expected_pool)
     assert len(launcher.entries) == 1
+
+
+@pytest.mark.skipif(
+    not any(current_platform.is_device_capability(cap) for cap in (90, 100, 103))
+    or bool(missing_gdp_kernels()),
+    reason="needs FlashInfer's CAKE GDP kernels on SM90 or SM10x",
+)
+def test_engine_starts_with_large_decode_graphs(tmp_path, vllm_runner):
+    """Startup profiles the two largest decode CUDA graphs with a GDP state
+    slot per row. Before capturing each graph, it runs the graph's batch
+    eagerly with every row on one slot. With 256 rows, FlashInfer's rows race
+    on that slot, so the CAKE MTP first-call check must not stop engine
+    startup. No MTP, so decodes reach that launcher."""
+    vocab = 32
+    text = make_config(
+        layer_types=["linear_attention", "mlp", "full_attention"],
+        vocab_size=vocab,
+        hidden_size=1024,
+        num_attention_heads=8,
+        head_dim=128,
+        # GDP's kernels take 64-dim heads and 128-dim keys.
+        gdp_num_heads=8,
+        gdp_num_groups=8,
+        gdp_head_dim=64,
+        gdp_key_head_dim=128,
+        max_position_embeddings=1024,
+        tie_word_embeddings=False,
+    )
+    # The last token id is the image token, so the prompts do not use it.
+    save_checkpoint_config(tmp_path, text, image_token_id=vocab - 1)
+    with vllm_runner(
+        str(tmp_path),
+        trust_remote_code=True,  # the checkpoint's config is remote code
+        load_format="dummy",
+        skip_tokenizer_init=True,
+        dtype="bfloat16",
+        block_size=None,  # the hybrid model picks it
+        max_num_seqs=512,
+        compilation_config={"cudagraph_capture_sizes": [256, 384, 512]},
+        limit_mm_per_prompt={"image": 0, "video": 0},
+    ) as vllm:
+        outputs = vllm.llm.generate(
+            [{"prompt_token_ids": [1, 2, 3]}, {"prompt_token_ids": [4, 5]}],
+            SamplingParams(temperature=0, max_tokens=8, ignore_eos=True),
+        )
+    assert [len(output.outputs[0].token_ids) for output in outputs] == [8, 8]
