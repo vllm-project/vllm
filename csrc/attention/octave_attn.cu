@@ -20,6 +20,7 @@
 // attention output is rotated back in the reduce kernel.
 
 #include <cstdint>
+#include <cstdlib>
 #include <string>
 #include <torch/all.h>
 #include <c10/cuda/CUDAGuard.h>
@@ -971,9 +972,11 @@ bool octave_reduce_mfma(torch::Tensor out, torch::Tensor mid_o,
 static void launch_reduce(torch::Tensor out, torch::Tensor mid_o,
                           torch::Tensor v_signs, int num_splits,
                           cudaStream_t stream) {
-  static const bool cdna3 =
-      std::string(at::cuda::getCurrentDeviceProperties()->gcnArchName)
-          .rfind("gfx942", 0) == 0;
+  static const bool cdna3 = [] {
+    const std::string name =
+        at::cuda::getCurrentDeviceProperties()->gcnArchName;
+    return name.rfind("gfx942", 0) == 0 || name.rfind("gfx950", 0) == 0;
+  }();
   if (cdna3 && octave_reduce_mfma(out, mid_o, v_signs, num_splits, stream))
     return;
   dim3 grid(out.size(0), out.size(1));
