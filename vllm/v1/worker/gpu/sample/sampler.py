@@ -234,15 +234,24 @@ class Sampler:
         expanded_local_pos: torch.Tensor,
         seq_lens_upper_bound_np: np.ndarray,
         skip_top_k_top_p: bool = False,
+        in_place: bool = False,
     ) -> torch.Tensor:
+        """Apply the sampling parameters to `logits`. With `in_place`, the
+        caller does not read `logits` again, so contiguous FP32 logits are
+        processed without a copy."""
         if not np.any(self.needs_logits_processing[idx_mapping_np]):
             return logits
 
-        # Copy logits to a new FP32 tensor. It must be contiguous even for one
-        # row: Triton specializes the sampling kernels on the row stride.
-        logits = torch.empty_like(
-            logits, dtype=torch.float32, memory_format=torch.contiguous_format
-        ).copy_(logits)
+        # Otherwise copy logits to a new FP32 tensor. It must be contiguous even
+        # for one row: Triton specializes the sampling kernels on the row stride.
+        if not (
+            in_place
+            and logits.dtype == torch.float32
+            and logits.stride() == (logits.shape[1], 1)
+        ):
+            logits = torch.empty_like(
+                logits, dtype=torch.float32, memory_format=torch.contiguous_format
+            ).copy_(logits)
 
         ctx = LogitsContext(
             expanded_idx_mapping=expanded_idx_mapping,
@@ -300,6 +309,7 @@ class Sampler:
             expanded_local_pos,
             seq_lens_upper_bound_np,
             skip_top_k_top_p=True,
+            in_place=not return_logprobs,
         )
         top_k, top_p = self.sampling_states.get_top_k_top_p(
             expanded_idx_mapping, idx_mapping_np

@@ -6,6 +6,7 @@ from dataclasses import dataclass
 import numpy as np
 import torch
 
+from vllm.triton_utils import tl, triton
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.outputs import DraftTokenIds
 from vllm.v1.worker.gpu.async_utils import async_copy_to_np, new_d2h_stream, stream
@@ -151,3 +152,65 @@ def get_parallel_drafting_token_id(hf_config) -> int:
         " `mask_token_id`, `dspark_noise_token_id`, `pard_token`, or"
         " `ptd_token_id` for parallel drafting."
     )
+
+
+def get_num_drafted_and_verified(
+    draft_tokens: torch.Tensor,
+    idx_mapping: torch.Tensor,
+    cu_num_logits: torch.Tensor,
+    num_bonus_tokens: int,
+    max_drafted: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Drafted and verified draft tokens per request (int64). `draft_tokens`
+    is a contiguous [slots, steps] tensor; -1 marks a slot without a draft.
+    `max_drafted` (per slot) caps the drafted count: slots past an early
+    drafting stop keep older draft tokens."""
+    num_reqs = idx_mapping.shape[0]
+    num_drafted = torch.empty(num_reqs, dtype=torch.int64, device=draft_tokens.device)
+    num_verified = torch.empty_like(num_drafted)
+    if num_reqs == 0:
+        return num_drafted, num_verified
+    _drafted_verified_kernel[(num_reqs,)](
+        num_drafted,
+        num_verified,
+        draft_tokens,
+        draft_tokens.stride(0),
+        draft_tokens.shape[0],
+        draft_tokens.shape[1],
+        idx_mapping,
+        cu_num_logits,
+        num_bonus_tokens,
+        max_drafted if max_drafted is not None else draft_tokens,
+        HAS_MAX_DRAFTED=max_drafted is not None,
+        BLOCK=triton.next_power_of_2(draft_tokens.shape[1]),
+        num_warps=1,
+    )
+    return num_drafted, num_verified
+
+
+@triton.jit
+def _drafted_verified_kernel(
+    num_drafted_ptr,
+    num_verified_ptr,
+    draft_ptr,
+    draft_stride,
+    num_slots,
+    num_steps,
+    idx_mapping_ptr,
+    cu_ptr,
+    num_bonus,
+    max_drafted_ptr,
+    HAS_MAX_DRAFTED: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    q = tl.program_id(0)
+    slot = tl.load(idx_mapping_ptr + q).to(tl.int64)
+    slot = tl.where(slot < 0, slot + num_slots, slot)  # as tensor indexing
+    k = tl.arange(0, BLOCK)
+    d = tl.load(draft_ptr + slot * draft_stride + k, mask=k < num_steps, other=-1)
+    drafted = tl.sum((d != -1).to(tl.int64), axis=0)
+    if HAS_MAX_DRAFTED:
+        drafted = tl.minimum(drafted, tl.load(max_drafted_ptr + slot).to(tl.int64))
+    in_fwd = (tl.load(cu_ptr + q + 1) - tl.load(cu_ptr + q) - num_bonus).to(tl.int64)
+    tl.store(num_drafted_ptr + q, drafted)
+    tl.store(num_verified_ptr + q, tl.minimum(in_fwd, drafted))
