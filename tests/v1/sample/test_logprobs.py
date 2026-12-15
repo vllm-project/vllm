@@ -498,20 +498,22 @@ def test_prompt_logprob_token_ids_validation():
     with pytest.raises(VLLMValidationError, match="at most 15 scored rows"):
         verify(prompt_logprob_token_ids=[[]] * 15 + [[1]])
     # prompt_logprob_start alone is a caller mistake, not a silent no-op.
-    with pytest.raises(VLLMValidationError, match="requires prompt_logprob_token_ids"):
+    with pytest.raises(VLLMValidationError, match="requires prompt_logprobs or"):
         verify(prompt_logprob_start=3)
+    # It also offsets top-K prompt logprobs.
+    verify(prompt_logprobs=1, prompt_logprob_start=3)
+    with pytest.raises(VLLMValidationError, match="non-negative"):
+        verify(prompt_logprobs=1, prompt_logprob_start=-1)
 
 
-def test_prompt_logprob_token_ids_require_v2_model_runner():
-    """Only the V2 runner scores them; the V1 runner would return None, and
-    kv-sharing fast prefill would score rows the cross-decoder never ran."""
+def test_prompt_logprob_token_ids_reject_fast_prefill():
+    """kv-sharing fast prefill would score rows the cross-decoder never ran."""
     processor = SimpleNamespace(
         model_config=SimpleNamespace(
             return_sampling_mask=False, enable_trace_replay=False, is_diffusion=False
         ),
         vllm_config=SimpleNamespace(
             reasoning_config=None,
-            use_v2_model_runner=False,
             cache_config=SimpleNamespace(kv_sharing_fast_prefill=False),
         ),
         speculative_config=None,
@@ -522,13 +524,15 @@ def test_prompt_logprob_token_ids_require_v2_model_runner():
     )
     params = SamplingParams(prompt_logprob_token_ids=[[1, 2]])
     with patch.object(SamplingParams, "verify"):
-        with pytest.raises(VLLMValidationError, match="V2 model runner"):
-            InputProcessor._validate_params(processor, params, ("generate",))
-        processor.vllm_config.use_v2_model_runner = True
         InputProcessor._validate_params(processor, params, ("generate",))
         processor.vllm_config.cache_config.kv_sharing_fast_prefill = True
         with pytest.raises(VLLMValidationError, match="fast-prefill"):
             InputProcessor._validate_params(processor, params, ("generate",))
+
+        # Top-K prompt logprobs with prompt_logprob_start are accepted.
+        processor.vllm_config.cache_config.kv_sharing_fast_prefill = False
+        params = SamplingParams(prompt_logprobs=1, prompt_logprob_start=2)
+        InputProcessor._validate_params(processor, params, ("generate",))
 
 
 def test_none_logprobs(vllm_model, example_prompts):
@@ -642,6 +646,7 @@ def test_logprobs_mode(logprobs_mode: LogprobsMode):
         # 2 other llms alive during whole session; must also cover the
         # cudagraph memory reservation from startup profiling.
         gpu_memory_utilization=0.1,
+        max_num_seqs=16,
         max_model_len=16,
         logprobs_mode=logprobs_mode,
     )
@@ -683,6 +688,7 @@ def test_prompt_logprobs_mode():
             "facebook/opt-125m",
             enable_prefix_caching=False,
             gpu_memory_utilization=0.1,
+            max_num_seqs=16,
             max_model_len=16,
             logprobs_mode=mode,
         )
@@ -1162,7 +1168,7 @@ def test_correct_decoded_token_preserves_valid_tokens():
 
             # All decoded tokens should be valid strings
             for logprob_dict in result.outputs[0].logprobs:
-                for token_id, logprob_info in logprob_dict.items():
+                for logprob_info in logprob_dict.values():
                     decoded_token = logprob_info.decoded_token
                     # Valid tokens should be non-empty strings (or empty if corrected)
                     assert isinstance(decoded_token, str)
@@ -1405,10 +1411,8 @@ def test_prompt_logprobs_with_chunking_and_preemption():
         print(f"Test passed with {preemptions} preemptions")
 
 
-def test_prompt_logprob_token_ids_with_chunking_and_preemption(monkeypatch):
+def test_prompt_logprob_token_ids_with_chunking_and_preemption():
     """Per-row scores stay row-aligned across chunked prefill and preemption."""
-    monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "1")
-
     prompts = [
         "The following numbers of the sequence "
         + ", ".join(str(i) for i in range(10))
@@ -1532,14 +1536,14 @@ def test_prompt_logprob_token_ids_with_chunking_and_preemption(monkeypatch):
             assert scores[row] == pytest.approx(expected, abs=1e-3)
 
 
-def test_prompt_logprob_token_ids_drop_partially_scored_prefills(monkeypatch):
-    """A prefill that starts past the first scored row returns no scores.
-
-    Such a prefill (here a prefix-cache hit the caller opted back into) never
-    computes the leading rows, so emitting the buffer would return values the
-    model never produced for them.
-    """
-    monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "1")
+def test_prompt_logprob_token_ids_preserve_scores_with_prefix_cache(monkeypatch):
+    """Prefix reuse preserves every requested suffix score, for both fixed-ID
+    scores and top-K prompt logprobs offset by prompt_logprob_start."""
+    start = 17
+    # Cached and uncached prefills have different execution shapes; batch
+    # invariance makes their scores comparable bit for bit.
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+    monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
 
     text = "The capital of France is Paris. " * 20
 
@@ -1547,6 +1551,7 @@ def test_prompt_logprob_token_ids_drop_partially_scored_prefills(monkeypatch):
         "Qwen/Qwen3-0.6B",
         max_model_len=512,
         enable_prefix_caching=True,
+        block_size=16,
         gpu_memory_utilization=0.25,
     ) as vllm_model:
         token_ids = vllm_model.llm.get_tokenizer()(text).input_ids
@@ -1554,18 +1559,32 @@ def test_prompt_logprob_token_ids_drop_partially_scored_prefills(monkeypatch):
         sampling_params = SamplingParams(
             temperature=0.0,
             max_tokens=1,
-            prompt_logprob_token_ids=np.tile([10, 100, 1000], (len(token_ids) - 1, 1)),
-            skip_reading_prefix_cache=False,
+            prompt_logprobs=2,
+            prompt_logprob_start=start,
+            prompt_logprob_token_ids=np.tile(
+                [10, 100, 1000], (len(token_ids) - 1 - start, 1)
+            ),
+            skip_reading_prefix_cache=True,
         )
 
         first = vllm_model.llm.generate([prompt], sampling_params)[0]
         assert first.prompt_token_id_logprobs is not None
         assert math.isfinite(float(first.prompt_token_id_logprobs.min()))
+        # Top-K prompt logprobs start at the same row: position p is predicted
+        # by row p - 1, so positions up to and including start are None.
+        assert first.prompt_logprobs is not None
+        assert len(first.prompt_logprobs) == len(token_ids)
+        assert all(lp is None for lp in first.prompt_logprobs[: start + 1])
+        assert all(first.prompt_logprobs[start + 1 :])
 
-        # The re-send is served from the prefix cache, so its prefill starts
-        # past row 0 and the leading rows are never computed.
+        sampling_params.skip_reading_prefix_cache = False
         second = vllm_model.llm.generate([prompt], sampling_params)[0]
-        assert second.prompt_token_id_logprobs is None
+        assert second.num_cached_tokens == 16
+        assert second.prompt_token_id_logprobs.shape == (len(token_ids) - 1 - start, 3)
+        np.testing.assert_array_equal(
+            second.prompt_token_id_logprobs, first.prompt_token_id_logprobs
+        )
+        assert second.prompt_logprobs == first.prompt_logprobs
 
 
 @large_gpu_mark(min_gb=24)
@@ -1579,7 +1598,7 @@ def test_token_logprobs_large_batch_int64_row_offset():
     illegal memory access. Run over a batch where batch_size * vocab_size > 2**31
     and check the highest-offset row matches a reference log-softmax.
     """
-    if not current_platform.is_cuda():
+    if not current_platform.is_cuda_alike():
         pytest.skip("int32 row-offset overflow is a CUDA kernel issue")
     from vllm.v1.worker.gpu.sample.logprob import compute_token_logprobs
 
@@ -1600,3 +1619,388 @@ def test_token_logprobs_large_batch_int64_row_offset():
     assert torch.allclose(logprobs[last, 0], ref, atol=1e-2), (
         f"logprob {logprobs[last, 0].item()} != ref {ref.item()}"
     )
+
+
+@pytest.mark.parametrize("vocab_size", [151936, 128256])
+def test_token_logprobs_match_fp32_log_softmax_under_batch_invariance(
+    vocab_size: int, monkeypatch: pytest.MonkeyPatch
+):
+    """Under batch invariance, BF16 logits and their FP32 copy must both give
+    log_softmax(logits.float()) bit for bit, the logprobs a trainer computes."""
+    if not current_platform.is_cuda_alike():
+        pytest.skip("the logprob kernel is Triton")
+    import vllm.envs as envs
+    from vllm.model_executor.determinism.batch_invariant import log_softmax
+    from vllm.v1.worker.gpu.sample.logprob import compute_token_logprobs
+
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", True)
+    gen = torch.Generator(device="cuda").manual_seed(0)
+    logits = 4 * torch.randn(256, vocab_size, device="cuda", generator=gen)
+    logits = logits.to(torch.bfloat16)
+    token_ids = torch.randint(vocab_size, (256, 4), device="cuda", generator=gen)
+    expected = log_softmax(logits.float()).gather(1, token_ids).view(torch.int32)
+    for x in (logits, logits.float()):
+        actual = compute_token_logprobs(x, token_ids).view(torch.int32)
+        rows = int((actual != expected).any(dim=1).sum())
+        assert rows == 0, f"{x.dtype} logits: {rows}/256 rows differ"
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_token_logprobs_padded_unaligned_vocab_under_batch_invariance(
+    dtype: torch.dtype, monkeypatch: pytest.MonkeyPatch
+):
+    """Under batch invariance, padded views of an unaligned vocab (e.g. GPT-2's
+    50257 padded to 50304) must match contiguous FP32 log_softmax bit for bit
+    at batch_size=1 (1-row prompt chunks) and batch_size>1 (head_dtype=float32),
+    without re-copying already-contiguous FP32 logits."""
+    if not current_platform.is_cuda_alike():
+        pytest.skip("the logprob kernel is Triton")
+    import vllm.envs as envs
+    from vllm.model_executor.determinism.batch_invariant import log_softmax
+    from vllm.v1.worker.gpu.sample.logprob import compute_token_logprobs
+    from vllm.v1.worker.gpu.sample.prompt_logprob import (
+        compute_prompt_logprobs_with_chunking,
+    )
+
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", True)
+    vocab_size, padded_vocab, num_rows = 50257, 50304, 64
+    gen = torch.Generator(device="cuda").manual_seed(0)
+    full = (4 * torch.randn(num_rows, padded_vocab, device="cuda", generator=gen)).to(
+        dtype
+    )
+    padded = full[:, :vocab_size]
+    assert padded.stride() == (padded_vocab, 1)
+
+    contiguous_fp32 = torch.empty_like(
+        padded, dtype=torch.float32, memory_format=torch.contiguous_format
+    ).copy_(padded)
+    assert contiguous_fp32.stride() == (vocab_size, 1)
+
+    token_ids = torch.randint(
+        vocab_size, (num_rows, 4), device="cuda", dtype=torch.int64, generator=gen
+    )
+    expected = log_softmax(contiguous_fp32).gather(1, token_ids).view(torch.int32)
+
+    multi = compute_token_logprobs(padded, token_ids).view(torch.int32)
+    diff_multi = int((multi != expected).any(dim=1).sum())
+    assert diff_multi == 0, f"{dtype} multi-row padded: {diff_multi}/{num_rows} differ"
+
+    singles = torch.cat(
+        [
+            compute_token_logprobs(padded[i : i + 1], token_ids[i : i + 1])
+            for i in range(num_rows)
+        ]
+    ).view(torch.int32)
+    diff_single = int((singles != expected).any(dim=1).sum())
+    assert diff_single == 0, (
+        f"{dtype} 1-row padded: {diff_single}/{num_rows} differ from expected"
+    )
+    assert torch.equal(singles, multi)
+
+    # 1-row prompt chunks through compute_prompt_logprobs_with_chunking must
+    # match multi-row chunks and contiguous FP32 log_softmax bit for bit.
+    prompt_tids = token_ids[:, 0]
+    _, chunked_multi, _ = compute_prompt_logprobs_with_chunking(
+        prompt_tids, full, lambda h: h[:, :vocab_size], 3
+    )
+    chunked_single = torch.cat(
+        [
+            compute_prompt_logprobs_with_chunking(
+                prompt_tids[i : i + 1],
+                full[i : i + 1],
+                lambda h: h[:, :vocab_size],
+                3,
+            )[1]
+            for i in range(num_rows)
+        ]
+    )
+    assert torch.equal(
+        chunked_single[:, 0].view(torch.int32),
+        chunked_multi[:, 0].view(torch.int32),
+    )
+    assert torch.equal(chunked_single[:, 0].view(torch.int32), expected[:, 0])
+
+    # Already-contiguous (vocab_size, 1) FP32 (e.g. sampler.py's copy) must not
+    # be copied again.
+    if dtype == torch.float32:
+        for batch in (contiguous_fp32[:1], contiguous_fp32):
+            tids = token_ids[: batch.shape[0]]
+            actual = compute_token_logprobs(batch, tids).view(torch.int32)
+            assert torch.equal(actual, expected[: batch.shape[0]])
+            before = torch.accelerator.memory_stats()["allocated_bytes.all.allocated"]
+            compute_token_logprobs(batch, tids)
+            after = torch.accelerator.memory_stats()["allocated_bytes.all.allocated"]
+            assert after - before < batch.nbytes, (
+                f"unexpected copy for contiguous FP32 {tuple(batch.shape)}: "
+                f"allocated {after - before} bytes >= {batch.nbytes}"
+            )
+
+
+@pytest.mark.parametrize("split_topk", [False, True])
+@pytest.mark.parametrize("num_prompt_logprobs", [-1, 3])
+def test_chunked_prompt_logprobs_match_unchunked(
+    num_prompt_logprobs: int, split_topk: bool, monkeypatch
+):
+    """Chunks, and top-k blocks within them, written into preallocated outputs
+    must match one unchunked pass."""
+    if not current_platform.is_cuda_alike():
+        pytest.skip("the logprob kernels are Triton")
+    from vllm.v1.worker.gpu.sample import prompt_logprob
+    from vllm.v1.worker.gpu.sample.logprob import compute_topk_scores
+    from vllm.v1.worker.gpu.sample.prompt_logprob import (
+        CHUNK_SIZE,
+        compute_prompt_logprobs_with_chunking,
+    )
+
+    if split_topk:
+        # Blocks of 100 rows at full vocab, straddling the chunk boundaries.
+        monkeypatch.setattr(prompt_logprob, "TOPK_MAX_ELEMENTS", 100 * 513)
+    device = torch.device(current_platform.device_type)
+    vocab_size = 512
+    num_tokens = 2 * CHUNK_SIZE + 3
+    # Distinct values per row, since topk's order among ties can vary with the
+    # number of rows ranked together.
+    logits = torch.rand(num_tokens, vocab_size, device=device).argsort(dim=-1)
+    logits = logits.float() / vocab_size
+    prompt_token_ids = torch.randint(vocab_size, (num_tokens,), device=device)
+
+    token_ids, logprobs, ranks = compute_prompt_logprobs_with_chunking(
+        prompt_token_ids,
+        logits,
+        lambda hidden_states: hidden_states,
+        num_prompt_logprobs,
+    )
+
+    num_logprobs = vocab_size if num_prompt_logprobs == -1 else num_prompt_logprobs
+    expected = compute_topk_scores(logits, num_logprobs, prompt_token_ids)
+    assert token_ids.dtype == torch.int32
+    torch.testing.assert_close(token_ids, expected.logprob_token_ids.to(torch.int32))
+    torch.testing.assert_close(logprobs, expected.logprobs)
+    torch.testing.assert_close(ranks, expected.selected_token_ranks)
+
+
+def test_trace_replay_with_spec_decode():
+    prompt = "Hello world " * 50
+    llm_kwargs = dict(
+        max_model_len=512,
+        max_logprobs=5,
+        seed=42,
+        enable_trace_replay=True,
+        enable_chunked_prefill=True,
+        max_num_batched_tokens=32,
+        enable_prefix_caching=False,
+        gpu_memory_utilization=0.25,
+        **GPU_DETERMINISM_KWARGS,
+    )
+
+    def replay(runner, traces):
+        outputs = runner.llm.generate(
+            [prompt] * len(traces),
+            [
+                SamplingParams(
+                    trace_decode_token_ids=trace, max_tokens=len(trace), logprobs=3
+                )
+                for trace in traces
+            ],
+        )
+        results = []
+        for output in outputs:
+            completion = output.outputs[0]
+            assert completion.logprobs is not None
+            results.append((list(completion.token_ids), completion.logprobs))
+        return results
+
+    with VllmRunner("Qwen/Qwen3-0.6B", **llm_kwargs) as ref_runner:
+        sampled = ref_runner.llm.generate(
+            [prompt, prompt],
+            [
+                SamplingParams(temperature=0.0, max_tokens=32, ignore_eos=True),
+                SamplingParams(temperature=1.0, seed=7, max_tokens=32, ignore_eos=True),
+            ],
+        )
+        greedy_trace = list(sampled[0].outputs[0].token_ids)
+        sampled_trace = list(sampled[1].outputs[0].token_ids)
+        diverged_trace = greedy_trace[:10] + sampled_trace[10:20] + greedy_trace[20:]
+        traces = [greedy_trace, sampled_trace, diverged_trace]
+        ref_results = replay(ref_runner, traces)
+
+    with VllmRunner(
+        "Qwen/Qwen3-0.6B",
+        speculative_config={
+            "method": "ngram",
+            "prompt_lookup_max": 5,
+            "prompt_lookup_min": 3,
+            "num_speculative_tokens": 3,
+        },
+        disable_log_stats=False,
+        **llm_kwargs,
+    ) as spec_runner:
+        spec_results = replay(spec_runner, traces)
+        num_accepted = sum(
+            m.value
+            for m in spec_runner.llm.get_metrics()
+            if m.name == "vllm:spec_decode_num_accepted_tokens"
+        )
+    assert num_accepted > 0
+
+    for trace, (ref_ids, ref_lps), (spec_ids, spec_lps) in zip(
+        traces, ref_results, spec_results
+    ):
+        assert ref_ids == trace
+        assert spec_ids == trace
+        assert len(ref_lps) == len(trace)
+        assert len(spec_lps) == len(trace)
+        for token_id, ref_lp, spec_lp in zip(trace, ref_lps, spec_lps):
+            assert math.isclose(
+                ref_lp[token_id].logprob,
+                spec_lp[token_id].logprob,
+                rel_tol=5e-2,
+                abs_tol=2.5e-1,
+            )
+
+
+@pytest.mark.parametrize("logprobs_mode", ["raw_logprobs", "raw_logits"])
+@pytest.mark.parametrize("num_prompt_logprobs", [0, 3, -1])
+def test_prompt_logprobs_out_of_vocab(
+    logprobs_mode: LogprobsMode, num_prompt_logprobs: int
+) -> None:
+    """OOV prompt tokens score -inf without changing vocabulary scores."""
+    from vllm.v1.worker.gpu.sample.prompt_logprob import (
+        CHUNK_SIZE,
+        compute_prompt_logprobs_with_chunking,
+    )
+
+    vocab_size = 32
+    device = current_platform.device_type
+    # A padded row makes an unguarded OOV read deterministic and in-allocation.
+    backing = torch.full((CHUNK_SIZE + 3, vocab_size + 1), 7.0, device=device)
+    logits = backing[:, :vocab_size]
+    logits[:] = torch.arange(vocab_size, device=device) / vocab_size
+    prompt_token_ids = torch.arange(len(logits), device=device) % vocab_size
+    prompt_token_ids[[0, CHUNK_SIZE - 1, CHUNK_SIZE, CHUNK_SIZE + 2]] = vocab_size
+    oov_mask = prompt_token_ids == vocab_size
+
+    token_ids, scores, ranks = compute_prompt_logprobs_with_chunking(
+        prompt_token_ids,
+        logits,
+        lambda hidden_states: hidden_states,
+        num_prompt_logprobs,
+        logprobs_mode,
+    )
+
+    torch.testing.assert_close(token_ids[:, 0].long(), prompt_token_ids)
+    assert torch.isneginf(scores[oov_mask, 0]).all()
+    assert (ranks[oov_mask] == vocab_size + 1).all()
+    reference = logits if logprobs_mode == "raw_logits" else logits.log_softmax(-1)
+    expected = (
+        reference[~oov_mask].gather(1, prompt_token_ids[~oov_mask, None]).squeeze(1)
+    )
+    torch.testing.assert_close(scores[~oov_mask, 0], expected)
+    assert (ranks[~oov_mask] == vocab_size - prompt_token_ids[~oov_mask]).all()
+    num_logprobs = vocab_size if num_prompt_logprobs == -1 else num_prompt_logprobs
+    expected_scores, expected_ids = reference.topk(num_logprobs, dim=-1)
+    torch.testing.assert_close(token_ids[:, 1:].long(), expected_ids)
+    torch.testing.assert_close(scores[:, 1:], expected_scores)
+
+
+@pytest.fixture(scope="module")
+def llava_oov_model_path(tmp_path_factory: pytest.TempPathFactory) -> str:
+    from tokenizers import Tokenizer, models, pre_tokenizers
+    from transformers import (
+        CLIPImageProcessor,
+        CLIPVisionConfig,
+        LlamaConfig,
+        LlavaConfig,
+        LlavaForConditionalGeneration,
+        LlavaProcessor,
+        TokenizersBackend,
+    )
+
+    model_path = tmp_path_factory.mktemp("llava-oov-image-token")
+    vocab = {"<unk>": 0, "<s>": 1, "</s>": 2, "hello": 3, "world": 4}
+    vocab.update({f"token{i}": i for i in range(5, 32)})
+    vocab["<image>"] = 32
+    backend = Tokenizer(models.WordLevel(vocab, unk_token="<unk>"))
+    backend.pre_tokenizer = pre_tokenizers.WhitespaceSplit()
+    tokenizer = TokenizersBackend(
+        tokenizer_object=backend,
+        unk_token="<unk>",
+        bos_token="<s>",
+        eos_token="</s>",
+        pad_token="<unk>",
+        additional_special_tokens=["<image>"],
+    )
+    LlavaProcessor(
+        image_processor=CLIPImageProcessor(
+            size={"shortest_edge": 32}, crop_size={"height": 32, "width": 32}
+        ),
+        tokenizer=tokenizer,
+        patch_size=16,
+        num_additional_image_tokens=1,
+        vision_feature_select_strategy="default",
+    ).save_pretrained(model_path)
+    layer_config = dict(
+        hidden_size=64,
+        intermediate_size=128,
+        num_hidden_layers=2,
+        num_attention_heads=2,
+    )
+    config = LlavaConfig(
+        text_config=LlamaConfig(vocab_size=32, **layer_config),
+        vision_config=CLIPVisionConfig(image_size=32, patch_size=16, **layer_config),
+        image_token_index=32,
+        image_seq_length=4,
+    )
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(42)
+        model = LlavaForConditionalGeneration(config)
+        # Transformers 5 flattened CLIPVisionModel; write the checkpoint layout
+        # consumed by vLLM's CLIP vision tower.
+        state_dict = {
+            key.replace("model.vision_tower.", "model.vision_tower.vision_model.")
+            if key.startswith("model.vision_tower.")
+            and not key.startswith("model.vision_tower.vision_model.")
+            else key: value
+            for key, value in model.state_dict().items()
+        }
+        model.save_pretrained(model_path, state_dict=state_dict)
+    return str(model_path)
+
+
+def test_multimodal_oov_prompt_logprobs(vllm_runner, llava_oov_model_path: str) -> None:
+    from PIL import Image
+
+    image_token_id = 32
+    prompt = {
+        "prompt": "hello <image> world",
+        "multi_modal_data": {"image": Image.new("RGB", (32, 32), color="red")},
+    }
+    with vllm_runner(
+        llava_oov_model_path,
+        dtype="half",
+        max_model_len=64,
+        max_num_batched_tokens=4,
+        enable_chunked_prefill=True,
+        limit_mm_per_prompt={"image": 1},
+        max_num_seqs=1,
+        enable_prefix_caching=False,
+        enforce_eager=True,
+        # The module-scoped vllm_model fixture may still hold 40% of the GPU.
+        gpu_memory_utilization=0.1,
+        kv_cache_memory_bytes=16 << 20,
+    ) as model:
+        params = SamplingParams(temperature=0, max_tokens=2)
+        baseline = model.llm.generate(prompt, params, use_tqdm=False)[0]
+        params = SamplingParams(temperature=0, max_tokens=2, prompt_logprobs=1)
+        output = model.llm.generate(prompt, params, use_tqdm=False)[0]
+
+    assert output.outputs[0].token_ids == baseline.outputs[0].token_ids
+    assert output.prompt_token_ids == [3] + [image_token_id] * 4 + [4]
+    assert output.prompt_logprobs is not None
+    assert len(output.prompt_logprobs) == len(output.prompt_token_ids)
+    for entry in output.prompt_logprobs[1:-1]:
+        assert entry is not None
+        assert entry[image_token_id].logprob == -math.inf
+        assert entry[image_token_id].rank == image_token_id + 1

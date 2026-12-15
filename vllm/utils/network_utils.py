@@ -8,7 +8,7 @@ import sys
 import tempfile
 import warnings
 from collections.abc import (
-    Iterator,
+    Generator,
     Sequence,
 )
 from dataclasses import dataclass
@@ -26,7 +26,7 @@ from vllm.logger import init_logger
 logger = init_logger(__name__)
 
 
-@dataclass
+@dataclass(slots=True)
 class ZmqListener:
     """A supervisor-bound listener that a ZMQ socket can adopt."""
 
@@ -91,34 +91,6 @@ def get_ip() -> str:
     return "0.0.0.0"
 
 
-def test_loopback_bind(address: str, family: int) -> bool:
-    try:
-        s = socket.socket(family, socket.SOCK_DGRAM)
-        s.bind((address, 0))  # Port 0 = auto assign
-        s.close()
-        return True
-    except OSError:
-        return False
-
-
-def get_loopback_ip() -> str:
-    loopback_ip = envs.VLLM_LOOPBACK_IP
-    if loopback_ip:
-        return loopback_ip
-
-    # VLLM_LOOPBACK_IP is not set, try to get it based on network interface
-
-    if test_loopback_bind("127.0.0.1", socket.AF_INET):
-        return "127.0.0.1"
-    elif test_loopback_bind("::1", socket.AF_INET6):
-        return "::1"
-    else:
-        raise RuntimeError(
-            "Neither 127.0.0.1 nor ::1 are bound to a local interface. "
-            "Set the VLLM_LOOPBACK_IP environment variable explicitly."
-        )
-
-
 def is_valid_ipv6_address(address: str) -> bool:
     try:
         ipaddress.IPv6Address(address)
@@ -152,17 +124,6 @@ def get_distributed_init_method(ip: str, port: int) -> str:
 
 def get_file_store_init_method() -> str:
     return f"file://{tempfile.gettempdir()}/vllm_dist_{uuid4().hex}"
-
-
-def aiter_requires_tcp_store() -> bool:
-    """AITER custom all-reduce requires a pure-TCP default store (its IPC
-    metadata exchange asserts on ``TCPStore``); the file:// rendezvous yields a
-    ``FileStore`` and trips that assertion. Prefer the TCP rendezvous
-    (pre-#50999) for ROCm + AITER custom AR until AITER accepts FileStore.
-    """
-    from vllm._aiter_ops import rocm_aiter_ops
-
-    return rocm_aiter_ops.is_custom_all_reduce_enabled()
 
 
 def get_tcp_uri(ip: str, port: int) -> str:
@@ -324,7 +285,7 @@ def make_zmq_path(scheme: str, host: str, port: int | None = None) -> str:
     return f"{scheme}://{host}:{port}"
 
 
-# Adapted from: https://github.com/sgl-project/sglang/blob/v0.4.1/python/sglang/srt/utils.py#L783 # noqa: E501
+# Adapted from: https://github.com/sgl-project/sglang/blob/v0.4.1/python/sglang/srt/utils.py#L783
 # Apply the existing make_zmq_socket memory policy to every socket owner.
 _ZMQ_LARGE_BUFFER_SIZE = 512 * 1024**2
 _ZMQ_LARGE_BUFFER_MIN_TOTAL_MEMORY = 32 * 1024**3
@@ -355,10 +316,14 @@ def make_zmq_socket(
     linger: int | None = None,
     router_handover: bool = False,
     listener: socket.socket | None = None,
+    heartbeat_ivl_ms: int | None = None,
+    heartbeat_timeout_ms: int | None = None,
 ) -> zmq.Socket | zmq.asyncio.Socket:  # type: ignore[name-defined]
     """Make a ZMQ socket with the proper bind/connect semantics.
 
-    When supplied, ``listener`` is detached and its fd moves to libzmq.
+    When supplied, `listener` is detached and its fd moves to libzmq.
+    Heartbeat options are set here, before connecting: a connection keeps the
+    options it started with.
     """
     socket = ctx.socket(socket_type)
     buf_size = _get_zmq_socket_buffer_size()
@@ -385,6 +350,12 @@ def make_zmq_socket(
 
     if linger is not None:
         socket.setsockopt(zmq.LINGER, linger)
+
+    if heartbeat_ivl_ms is not None:
+        socket.setsockopt(zmq.HEARTBEAT_IVL, heartbeat_ivl_ms)
+
+    if heartbeat_timeout_ms is not None:
+        socket.setsockopt(zmq.HEARTBEAT_TIMEOUT, heartbeat_timeout_ms)
 
     if socket_type == zmq.XPUB:
         socket.setsockopt(zmq.XPUB_VERBOSE, True)
@@ -456,7 +427,7 @@ def zmq_socket_ctx(
     linger: int = 0,
     identity: bytes | None = None,
     router_handover: bool = False,
-) -> Iterator[zmq.Socket]:
+) -> Generator[zmq.Socket]:
     """Context manager for a ZMQ socket."""
     ctx = zmq.Context()  # type: ignore[attr-defined]
     try:
@@ -470,6 +441,6 @@ def zmq_socket_ctx(
         )
     except KeyboardInterrupt:
         logger.debug("Got Keyboard Interrupt.")
-
+        raise
     finally:
         ctx.destroy(linger=linger)
