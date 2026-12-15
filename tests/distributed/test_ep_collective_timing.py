@@ -83,3 +83,19 @@ def test_cuda_graph_replay_accumulates(forward):
     (once, _) = read(timer)
     graph.replay()
     assert read(timer)[0] > once > 0
+
+
+@pytest.mark.parametrize("crosses_ranks", [True, False])
+def test_timed_ep_collective_skips_local_prepare(forward, monkeypatch, crosses_ranks):
+    timer = EPCollectiveTimer(torch.device("cuda"))
+    ep_group = SimpleNamespace(collective_timer=timer)
+    monkeypatch.setattr(ep_timing.parallel_state, "_EP", ep_group)
+    forward.ctx = FakeForwardContext()
+    for layer in range(NUM_LAYERS):
+        with ep_timing.timed_ep_collective(True, crosses_ranks):
+            if layer == 1:
+                torch.cuda._sleep(SLEEP_CYCLES)
+        with ep_timing.timed_ep_collective(False, crosses_ranks):
+            pass
+    assert timer.num_layers == (NUM_LAYERS if crosses_ranks else 0)
+    assert (read(timer)[0] > 0) == crosses_ranks

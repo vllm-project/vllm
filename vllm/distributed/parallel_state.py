@@ -1443,13 +1443,12 @@ class GroupCoordinator:
         | tuple[torch.Tensor, torch.Tensor, list[torch.Tensor]]
     ):
         if self.device_communicator is not None:
-            with self._timed_collective(opens_layer=True):
-                return self.device_communicator.dispatch_router_logits(
-                    hidden_states,
-                    router_logits,
-                    is_sequence_parallel,
-                    extra_tensors,
-                )
+            return self.device_communicator.dispatch_router_logits(
+                hidden_states,
+                router_logits,
+                is_sequence_parallel,
+                extra_tensors,
+            )
         else:
             return hidden_states, router_logits
 
@@ -1465,14 +1464,13 @@ class GroupCoordinator:
         | tuple[torch.Tensor, torch.Tensor, torch.Tensor]
     ):
         if self.device_communicator is not None:
-            with self._timed_collective(opens_layer=True):
-                return self.device_communicator.dispatch(
-                    hidden_states,
-                    topk_weights,
-                    topk_ids,
-                    is_sequence_parallel,
-                    extra_tensors,
-                )
+            return self.device_communicator.dispatch(
+                hidden_states,
+                topk_weights,
+                topk_ids,
+                is_sequence_parallel,
+                extra_tensors,
+            )
         else:
             return hidden_states, topk_weights, topk_ids
 
@@ -1480,10 +1478,7 @@ class GroupCoordinator:
         self, hidden_states, is_sequence_parallel: bool = False
     ) -> torch.Tensor:
         if self.device_communicator is not None:
-            with self._timed_collective(opens_layer=False):
-                return self.device_communicator.combine(
-                    hidden_states, is_sequence_parallel
-                )
+            return self.device_communicator.combine(hidden_states, is_sequence_parallel)
         else:
             return hidden_states
 
@@ -1509,19 +1504,9 @@ class GroupCoordinator:
         if self.device_communicator is None:
             output.copy_(hidden_states)
             return output
-        with self._timed_collective(opens_layer=False):
-            return self.device_communicator.combine_into_output(
-                hidden_states, output, is_sequence_parallel
-            )
-
-    @contextmanager
-    def _timed_collective(self, opens_layer: bool) -> Generator[None]:
-        timer = self.collective_timer
-        if timer is not None:
-            timer.begin(opens_layer)
-        yield
-        if timer is not None:
-            timer.end(opens_layer)
+        return self.device_communicator.combine_into_output(
+            hidden_states, output, is_sequence_parallel
+        )
 
 
 _WORLD: GroupCoordinator | None = None

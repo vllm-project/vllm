@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any, final
 import torch
 
 import vllm.envs as envs
+from vllm.distributed.ep_collective_timing import timed_ep_collective
 from vllm.model_executor.layers.fused_moe.activation import (
     ApplyMoEActivationConfig,
     MoEActivation,
@@ -1731,14 +1732,16 @@ class FusedMoEKernelModularImpl:
             apply_router_weight_on_input
             and self.router_weight_application == RouterWeightApplication.PREPARE
         )
-        a1q, a1q_scale, expert_tokens_meta, topk_ids, topk_weights = self._prepare(
-            hidden_states,
-            topk_weights,
-            topk_ids,
-            global_num_experts,
-            expert_map,
-            apply_router_weight_in_prepare,
-        )
+        crosses_ranks = self.prepare_finalize.num_dispatchers() > 1
+        with timed_ep_collective(opens_layer=True, crosses_ranks=crosses_ranks):
+            a1q, a1q_scale, expert_tokens_meta, topk_ids, topk_weights = self._prepare(
+                hidden_states,
+                topk_weights,
+                topk_ids,
+                global_num_experts,
+                expert_map,
+                apply_router_weight_in_prepare,
+            )
 
         # Stash the original unquantized hidden states on the LoRA context
         # so apply_w13_lora sees correct-magnitude activations instead of
@@ -1778,16 +1781,17 @@ class FusedMoEKernelModularImpl:
                 )
             return fused_out
 
-        return self._finalize(
-            output,
-            fused_out,
-            hidden_states,
-            topk_weights,
-            topk_ids,
-            apply_router_weight_on_input,
-            shared_experts=shared_experts,
-            shared_experts_input=shared_experts_input,
-        )
+        with timed_ep_collective(opens_layer=False, crosses_ranks=crosses_ranks):
+            return self._finalize(
+                output,
+                fused_out,
+                hidden_states,
+                topk_weights,
+                topk_ids,
+                apply_router_weight_on_input,
+                shared_experts=shared_experts,
+                shared_experts_input=shared_experts_input,
+            )
 
 
 @final
@@ -1833,13 +1837,14 @@ class FusedMoEKernelMonolithicImpl:
                 "input_ids": input_ids,
                 "hash_indices_table": hash_indices_table,
             }
-        a1q, a1q_scale, router_logits = self.prepare_finalize.prepare(
-            hidden_states,
-            router_logits=router_logits,
-            quant_config=self.fused_experts.quant_config,
-            defer_input_quant=self.fused_experts.expects_unquantized_inputs,
-            a1_scale=a1q_scale,
-        )
+        with timed_ep_collective(True, self.prepare_finalize.num_dispatchers() > 1):
+            a1q, a1q_scale, router_logits = self.prepare_finalize.prepare(
+                hidden_states,
+                router_logits=router_logits,
+                quant_config=self.fused_experts.quant_config,
+                defer_input_quant=self.fused_experts.expects_unquantized_inputs,
+                a1_scale=a1q_scale,
+            )
 
         routing_replay_out = None
         if routing_sink is not None:
@@ -1891,13 +1896,16 @@ class FusedMoEKernelMonolithicImpl:
         routing_sink: RoutedExpertsSink | None,
     ) -> torch.Tensor | UnfinalizedMoEOutput:
         """Like `apply`, but with routing from vLLM's top-k."""
-        a1q, a1q_scale, topk_weights, topk_ids = self.prepare_finalize.prepare_routed(
-            hidden_states,
-            topk_weights,
-            topk_ids,
-            quant_config=self.fused_experts.quant_config,
-            defer_input_quant=self.fused_experts.expects_unquantized_inputs,
-        )
+        with timed_ep_collective(True, self.prepare_finalize.num_dispatchers() > 1):
+            a1q, a1q_scale, topk_weights, topk_ids = (
+                self.prepare_finalize.prepare_routed(
+                    hidden_states,
+                    topk_weights,
+                    topk_ids,
+                    quant_config=self.fused_experts.quant_config,
+                    defer_input_quant=self.fused_experts.expects_unquantized_inputs,
+                )
+            )
         fused_out = self.fused_experts.apply_precomputed_routing(
             hidden_states=a1q,
             w1=w1,
@@ -1922,7 +1930,8 @@ class FusedMoEKernelMonolithicImpl:
                     "a deferred MoE output."
                 )
             return fused_out
-        return self.prepare_finalize.finalize(fused_out)
+        with timed_ep_collective(False, self.prepare_finalize.num_dispatchers() > 1):
+            return self.prepare_finalize.finalize(fused_out)
 
 
 @final

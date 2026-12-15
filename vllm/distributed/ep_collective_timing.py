@@ -16,16 +16,21 @@ Ranks leave a collective together, so in one iteration the rank with the least
 time inside a collective type arrived last at most of them, and another rank's
 excess over it estimates how long that rank waited for slower ranks.
 
-Covers the collectives that go through `GroupCoordinator` (the
-allgather_reducescatter and naive all2all backends).
+`timed_ep_collective` brackets the dispatch and combine of every all2all
+backend: the modular MoE kernel's prepare and finalize, and the naive dispatch
+of MoE layers that do not use a modular kernel.
 """
 
 import weakref
+from collections.abc import Generator
+from contextlib import contextmanager
 
 import torch
 
+from vllm.distributed import parallel_state
 from vllm.forward_context import get_forward_context
 from vllm.triton_utils import tl, triton
+from vllm.v1.worker.ubatching import dbo_enabled
 
 # Each timed layer costs four tiny kernel launches. The imbalance a rank waits
 # for repeats in every layer of an iteration, so timing every 8th MoE layer and
@@ -100,3 +105,21 @@ class EPCollectiveTimer:
         host = torch.empty(START, dtype=torch.int64, pin_memory=True)
         host.copy_(self._state[:START], non_blocking=True)
         return host
+
+
+@contextmanager
+def timed_ep_collective(
+    opens_layer: bool, crosses_ranks: bool = True
+) -> Generator[None]:
+    """Times the enclosed dispatch (`opens_layer`) or combine on a worker that
+    times iterations. `crosses_ranks` is False when it stays on this rank.
+    Dual batch overlap is not timed: its microbatches would interleave stamps.
+    """
+    ep_group = parallel_state._EP
+    timer = ep_group.collective_timer if ep_group is not None else None
+    if timer is None or not crosses_ranks or dbo_enabled():
+        yield
+        return
+    timer.begin(opens_layer)
+    yield
+    timer.end(opens_layer)
