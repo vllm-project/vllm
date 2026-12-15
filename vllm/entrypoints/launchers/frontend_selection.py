@@ -162,11 +162,16 @@ def outside_rollout_scope(args: argparse.Namespace, facts: ModelFacts) -> str | 
     Scale-out (`--enable-scale-out`, `--tokens-only`) is deliberately not gated:
     disaggregated deployments are expected to choose the frontend explicitly,
     and the routes Rust does not serve there answer 501 with a hint to set
-    `VLLM_USE_RUST_FRONTEND=0`."""
-    from vllm.plugins import DEFAULT_PLUGINS_GROUP
+    `VLLM_USE_RUST_FRONTEND=0`.
+
+    Third-party platform plugins stay on Python like general plugins: their
+    hooks, such as `Platform.validate_request`, are not exercised on Rust yet."""
+    from vllm.plugins import DEFAULT_PLUGINS_GROUP, PLATFORM_PLUGINS_GROUP
 
     if (args.api_server_count or 0) > 1:
         return "api-server-count"
+    if plugins := _third_party_plugins(PLATFORM_PLUGINS_GROUP):
+        return f"platform-plugin: {', '.join(p.name for p in plugins)}"
     plugins = _third_party_plugins(DEFAULT_PLUGINS_GROUP)
     if plugins := [p for p in plugins if not _frontend_neutral(p)]:
         return f"general-plugin: {', '.join(p.name for p in plugins)}"

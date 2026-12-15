@@ -27,6 +27,7 @@ from vllm.entrypoints.launchers.frontend_selection import (
 from vllm.plugins import (
     DEFAULT_PLUGINS_GROUP,
     ENDPOINT_PLUGINS_GROUP,
+    PLATFORM_PLUGINS_GROUP,
     STAT_LOGGER_PLUGINS_GROUP,
 )
 from vllm.utils.argparse_utils import FlexibleArgumentParser
@@ -266,6 +267,8 @@ def entry_point(name: str, dist: str = "my-plugins") -> SimpleNamespace:
         (STAT_LOGGER_PLUGINS_GROUP, "my-plugins", None, "stat-logger-plugin: mine"),
         (STAT_LOGGER_PLUGINS_GROUP, "my-plugins", "other", None),
         (DEFAULT_PLUGINS_GROUP, "my-plugins", None, "general-plugin: mine"),
+        (PLATFORM_PLUGINS_GROUP, "my-plugins", None, "platform-plugin: mine"),
+        (PLATFORM_PLUGINS_GROUP, "my-plugins", "other", None),
         # vLLM's own entry points are not third-party plugins.
         (STAT_LOGGER_PLUGINS_GROUP, "vllm", None, None),
         (DEFAULT_PLUGINS_GROUP, "vllm", None, None),
