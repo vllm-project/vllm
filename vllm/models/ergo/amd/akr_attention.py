@@ -22,6 +22,8 @@ above. The two projection routes share one weight layout (`pack_weight`); see
 import inspect
 from typing import TYPE_CHECKING
 
+import os
+
 import torch
 
 from vllm.config import get_current_vllm_config_or_none
@@ -46,8 +48,9 @@ ROUTES = AmdKernelsRoutes(
     ),
 )
 
-# Decode rows up to this many are the mono decode kernel's.
-MONO_MAX_ROWS = 16
+# Decode steps of at most this many rows are left to the mono decode kernel (VLLM_ERGO_AKR_MONO_ROWS, default 0:
+# mono is not on main yet, so these routes serve every decode size).
+MONO_MAX_ROWS = int(os.environ.get("VLLM_ERGO_AKR_MONO_ROWS", "0"))
 QKV_MAX_ROWS = 512
 # Largest row count the skinny wo table was measured at.
 WO_MAX_ROWS = 288

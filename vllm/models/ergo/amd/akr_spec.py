@@ -39,6 +39,8 @@ from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
+import os
+
 import torch
 
 from vllm.logger import init_logger
@@ -66,8 +68,9 @@ ROUTES = AmdKernelsRoutes(
     },
 )
 
-# Steps of at most this many target rows are the mono decode kernel's.
-MIN_ROWS = 16
+# Decode steps of at most this many rows are left to the mono decode kernel (VLLM_ERGO_AKR_MONO_ROWS, default 0:
+# mono is not on main yet, so these routes serve every decode size).
+MIN_ROWS = int(os.environ.get("VLLM_ERGO_AKR_MONO_ROWS", "0"))
 VOCAB = 262144
 TP = 8
 VOCAB_SHARD = VOCAB // TP
