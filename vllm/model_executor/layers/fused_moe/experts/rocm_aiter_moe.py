@@ -1032,6 +1032,7 @@ class AiterMxfp4Experts(AiterExperts):
             rocm_aiter_ops.get_aiter_activation_type("relu2") is None
             or moe_config.in_dtype != torch.bfloat16
             or moe_config.has_bias
+            or cls.executed_activation_key(weight_key, activation_key) is not None
         ):
             return False, "kernel supports ReLU² only with bf16 activations, no bias"
         if is_relu2 and moe_config.moe_parallel_config.use_ep:
@@ -1042,24 +1043,12 @@ class AiterMxfp4Experts(AiterExperts):
                 "gfx950); use a non-EP deployment or AITER_MXFP4_BF16 "
                 "without EP instead"
             )
-        if is_relu2 and activation_key == kMxfp4Dynamic:
-            return False, (
-                "kernel does not support fp4-activation relu2 (no AITER "
-                "GEMM kernel backs this combination; use AITER_MXFP4_BF16 "
-                "instead)"
-            )
         supported, reason = super().is_supported_config(
             cls, moe_config, weight_key, activation_key, activation_format
         )
         if not supported:
             return supported, reason
         if is_relu2:
-            if cls.executed_activation_key(weight_key, activation_key) == kMxfp8Dynamic:
-                return False, (
-                    "kernel does not support mxfp8-activation relu2 (no AITER "
-                    "GEMM kernel backs this combination; use AITER_MXFP4_BF16 "
-                    "instead)"
-                )
             return True, None
         executed_key = cls.executed_activation_key(weight_key, activation_key)
         # This class also implements the distinct MXFP4-activation backend.

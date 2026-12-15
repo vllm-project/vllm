@@ -1366,7 +1366,7 @@ def test_aiter_mxfp4_experts_rejects_relu2_w4a4(
         activation_format,
     )
     assert not supported, "relu2 + AITER_MXFP4_MXFP4 (W4A4) must be rejected"
-    assert reason and "relu2" in reason.lower()
+    assert reason and "relu" in reason.lower()
 
     # relu2 + bf16-fallback activation (no activation key, AITER_MXFP4_BF16):
     # must remain supported.
@@ -1416,7 +1416,7 @@ def test_aiter_mxfp4_relu2_selects_bf16_activations(monkeypatch):
         AiterMxfp4Mxfp8Experts, config, kMxfp4Static, None, config.activation_format
     )
     assert not supported
-    assert reason == "this model or layout keeps its AITER activation policy"
+    assert reason == "kernel supports ReLU\u00b2 only with bf16 activations, no bias"
     for moe_config in (
         replace(config, in_dtype=torch.float16),
         replace(config, has_bias=True),
