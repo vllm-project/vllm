@@ -73,8 +73,8 @@ def valid_request_batches(max_num_reqs: int) -> list[int]:
 
 
 def ssu_scratch_bytes(case: SSUTuningCase) -> int:
-    """Peak scratch memory for one case: validation holds two state copies."""
-    state_numel = case.batch * case.nheads * case.headdim * case.dstate
+    """Validation holds two state copies, each including the null block."""
+    state_numel = (case.batch + 1) * case.nheads * case.headdim * case.dstate
     return 2 * state_numel * case.state_dtype.itemsize
 
 
@@ -87,19 +87,13 @@ def validate_ssu_config(
     rtol: float = 1e-2,
 ) -> bool:
     """Check a candidate against the default launch config on identical inputs."""
-    state, x, dt, A, B, C, D, dt_bias, out = make_ssu_inputs(case)
+    state, out, kwargs = make_ssu_inputs(case)
     ref_state, ref_out = state.clone(), torch.empty_like(out)
-    kwargs = dict(
-        D=D,
-        dt_bias=dt_bias,
-        dt_softplus=True,
-        is_blackwell=case.is_blackwell,
-    )
     default = _get_default_ssm_launch_config(case.dstate, case.is_blackwell)
     with override_ssm_config(default):
-        triton_selective_state_update(ref_state, x, dt, A, B, C, out=ref_out, **kwargs)
+        triton_selective_state_update(ref_state, out=ref_out, **kwargs)
     with override_ssm_config((block_size_m, num_warps)):
-        triton_selective_state_update(state, x, dt, A, B, C, out=out, **kwargs)
+        triton_selective_state_update(state, out=out, **kwargs)
     return torch.allclose(out, ref_out, atol=atol, rtol=rtol) and torch.allclose(
         state, ref_state, atol=atol, rtol=rtol
     )
@@ -127,46 +121,35 @@ def make_active_cases(
 
 
 def make_ssu_inputs(case: SSUTuningCase):
+    """Match MambaMixer2 decode's indexed state and tied head dimensions."""
+    batch, heads, dim = case.batch, case.nheads, case.headdim
+    device, dtype = case.device, case.dtype
+    # Block zero is padding. The indexed kernel uses 64-bit state offsets.
     state = torch.randn(
-        case.batch,
-        case.nheads,
-        case.headdim,
-        case.dstate,
-        dtype=case.state_dtype,
-        device=case.device,
+        batch + 1, heads, dim, case.dstate, dtype=case.state_dtype, device=device
     )
-    x = torch.randn(
-        case.batch,
-        case.nheads,
-        case.headdim,
-        dtype=case.dtype,
-        device=case.device,
+    group_dim = case.ngroups * case.dstate
+    xbc = torch.randn(batch, heads * dim + 2 * group_dim, dtype=dtype, device=device)
+    x, B, C = xbc.split((heads * dim, group_dim, group_dim), dim=-1)
+    x = x.view(batch, heads, dim)
+    dt = torch.randn(batch, heads, 1, dtype=dtype, device=device)
+    A = -torch.rand(heads, 1, 1, dtype=torch.float32, device=device)
+    D = torch.randn(heads, 1, dtype=dtype, device=device)
+    kwargs = dict(
+        x=x,
+        dt=dt.expand_as(x),
+        A=A.expand(-1, dim, case.dstate),
+        B=B.view(batch, case.ngroups, case.dstate),
+        C=C.view(batch, case.ngroups, case.dstate),
+        D=D.expand(-1, dim),
+        dt_bias=torch.randn_like(D).expand(-1, dim),
+        dt_softplus=True,
+        state_batch_indices=torch.arange(
+            1, batch + 1, dtype=torch.int32, device=device
+        ),
+        is_blackwell=case.is_blackwell,
     )
-    dt = torch.randn_like(x)
-    A = -torch.rand(
-        case.nheads,
-        case.headdim,
-        case.dstate,
-        dtype=torch.float32,
-        device=case.device,
-    )
-    B = torch.randn(
-        case.batch,
-        case.ngroups,
-        case.dstate,
-        dtype=case.dtype,
-        device=case.device,
-    )
-    C = torch.randn_like(B)
-    D = torch.randn(
-        case.nheads,
-        case.headdim,
-        dtype=case.dtype,
-        device=case.device,
-    )
-    dt_bias = torch.randn_like(D)
-    out = torch.empty_like(x)
-    return state, x, dt, A, B, C, D, dt_bias, out
+    return state, torch.empty_like(x), kwargs
 
 
 def benchmark_ssu_config(
@@ -184,32 +167,17 @@ def benchmark_ssu_config(
     produced the bundled config tables.
     """
     try:
-        state, x, dt, A, B, C, D, dt_bias, out = make_ssu_inputs(case)
-
-        def call_kernel() -> None:
-            triton_selective_state_update(
-                state,
-                x,
-                dt,
-                A,
-                B,
-                C,
-                D=D,
-                dt_bias=dt_bias,
-                dt_softplus=True,
-                out=out,
-                is_blackwell=case.is_blackwell,
-            )
+        state, out, kwargs = make_ssu_inputs(case)
 
         with override_ssm_config((block_size_m, num_warps)):
             for _ in range(num_warmup):
-                call_kernel()
+                triton_selective_state_update(state, out=out, **kwargs)
             torch.accelerator.synchronize()
 
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph):
                 for _ in range(graph_batch_size):
-                    call_kernel()
+                    triton_selective_state_update(state, out=out, **kwargs)
             torch.accelerator.synchronize()
 
             for _ in range(5):

@@ -57,6 +57,16 @@ def test_request_batches_are_clipped_and_include_the_max():
     assert valid_request_batches(20) == [1, 8, 16, 20]
 
 
+def test_ssu_inputs_match_indexed_mamba2_decode():
+    state, _, inputs = ssu_tuning.make_ssu_inputs(CASE)
+    assert inputs["A"].stride()[-2:] == (0, 0)
+    for name in ("dt", "dt_bias", "D"):
+        assert inputs[name].stride(-1) == 0
+    assert inputs["state_batch_indices"].tolist() == list(range(1, CASE.batch + 1))
+    assert state.shape[0] == CASE.batch + 1
+    assert ssu_tuning.ssu_scratch_bytes(CASE) == 2 * state.nbytes
+
+
 def test_tuned_config_is_a_candidate_and_matches_the_default_output():
     config = tune_ssu_case(CASE, num_iters=3, num_warmup=1)
     assert config is not None
