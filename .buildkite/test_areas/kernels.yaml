@@ -1041,6 +1041,27 @@ steps:
   num_devices: 1
   depends_on:
   - arm64-image-build
+  source_file_dependencies:
+  - csrc/quantization/fp4/
+  - vllm/model_executor/layers/fused_moe/experts/cutlass_moe.py
+  - vllm/model_executor/layers/fused_moe/experts/flashinfer_cutlass_moe.py
+  - vllm/model_executor/layers/fused_moe/oracle/nvfp4.py
+  - vllm/model_executor/layers/quantization/utils/flashinfer_utils.py
+  - vllm/model_executor/layers/quantization/utils/nvfp4_emulation_utils.py
+  - vllm/model_executor/kernels/linear/
+  - vllm/utils/flashinfer.py
+  - vllm/platforms/cuda.py
+  - vllm/_custom_ops.py
+  - csrc/ops.h
+  - csrc/torch_bindings.cpp
+  - tests/kernels/utils.py
+  - tests/kernels/moe/utils.py
+  - tests/kernels/quantization/nvfp4_utils.py
+  - tests/kernels/quantization/test_silu_mul_nvfp4_quant.py
+  - tests/kernels/quantization/test_nvfp4_scaled_mm.py
+  - tests/kernels/quantization/test_flashinfer_nvfp4_scaled_mm.py
+  - tests/kernels/moe/test_nvfp4_moe.py
+  - tests/kernels/moe/test_flashinfer_moe.py
   commands:
     # Only cases that run sm_12x-specific FP4 kernels; B200 runs these files in full.
     - nvidia-smi
@@ -1167,6 +1188,9 @@ steps:
   num_devices: 1
   depends_on:
   - arm64-image-build
+  source_file_dependencies:
+  - vllm/model_executor/layers/fused_moe/fused_moe.py
+  - tests/kernels/moe/test_moe.py
   working_dir: "/vllm-workspace/"
   commands:
   - pytest -v -s tests/kernels/moe/test_moe.py
@@ -1225,6 +1249,14 @@ steps:
       working_dir: "/vllm-workspace/"
       depends_on:
       - image-build-amd
+      source_file_dependencies:
+      - csrc/moe/
+      - csrc/quantization/w8a8/cutlass/moe/
+      - vllm/model_executor/layers/fused_moe/
+      - tests/kernels/moe/test_deepep_moe.py
+      - vllm/_aiter_ops.py
+      - vllm/platforms/rocm.py
+      - vllm/envs.py
       commands:
       - pytest -v -s tests/kernels/moe/test_deepep_moe.py
 

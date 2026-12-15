@@ -438,6 +438,16 @@ steps:
       timeout_in_minutes: 85
       depends_on:
         - image-build-amd
+      source_file_dependencies:
+        - requirements/test/rocm.txt
+        - vllm/distributed/kv_transfer/kv_connector/v1/nixl/
+        - vllm/model_executor/layers/fused_moe/
+        - vllm/model_executor/layers/quantization/
+        - vllm/models/deepseek_v4/
+        - vllm/v1/attention/
+        - tests/v1/kv_connector/nixl_integration/
+        - vllm/_aiter_ops.py
+        - vllm/platforms/rocm.py
       commands:
         # A mirror does not inherit the parent env, so it is repeated here in
         # the parent's order. The layouts must stay empty: unset, the script
@@ -492,6 +502,12 @@ steps:
       working_dir: "/vllm-workspace/"
       depends_on:
       - image-build-amd
+      source_file_dependencies:
+      - vllm/platforms/rocm.py
+      - vllm/models/kimi_k3/
+      - vllm/distributed/kv_transfer/kv_connector/v1/nixl/
+      - tests/v1/kv_connector/nixl_integration/
+      - requirements/test/rocm.txt
       env:
         VLLM_WORKER_MULTIPROC_METHOD: "spawn"
       commands:

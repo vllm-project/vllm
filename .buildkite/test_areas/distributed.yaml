@@ -450,6 +450,13 @@ steps:
   working_dir: "/vllm-workspace/"
   device: h100
   num_devices: 4
+  source_file_dependencies:
+  - vllm/distributed/
+  - "!vllm/distributed/kv_transfer/"
+  - tests/distributed/test_pp_transport.py
+  - vllm/v1/worker/gpu/pp_utils.py
+  - tests/distributed/test_symm_mem_allreduce.py
+  - tests/distributed/test_eplb_execute.py
   commands:
   - export NCCL_CUMEM_HOST_ENABLE=0
   - pytest -v -s tests/distributed/test_pp_transport.py
@@ -465,6 +472,8 @@ steps:
       working_dir: "/vllm-workspace/"
       depends_on:
       - image-build-amd
+      source_file_dependencies:
+      - vllm/platforms/rocm.py
       # symm_mem EPLB cases are CUDA-only.
       commands:
       - pytest -v -s tests/distributed/test_pp_transport.py
@@ -478,6 +487,14 @@ steps:
   device: h100
   num_devices: 8
   working_dir: "/vllm-workspace/"
+  source_file_dependencies:
+  - examples/features/torchrun/torchrun_dp_example_offline.py
+  - vllm/config/parallel.py
+  - vllm/distributed/
+  - "!vllm/distributed/kv_transfer/"
+  - vllm/v1/engine/llm_engine.py
+  - vllm/v1/executor/uniproc_executor.py
+  - vllm/v1/worker/gpu_worker.py
 
   commands:
   # https://github.com/NVIDIA/nccl/issues/1838
@@ -493,6 +510,17 @@ steps:
       timeout_in_minutes: 50
       depends_on:
       - image-build-amd
+      source_file_dependencies:
+      - examples/features/torchrun/torchrun_dp_example_offline.py
+      - vllm/config/parallel.py
+      - vllm/distributed/
+      - "!vllm/distributed/kv_transfer/"
+      - vllm/v1/engine/llm_engine.py
+      - vllm/v1/executor/uniproc_executor.py
+      - vllm/v1/worker/gpu_worker.py
+      - vllm/platforms/rocm.py
+      - vllm/models/muse_spark/amd/mono/
+      - tests/distributed/test_muse_spark_drafter_fp8_kv.py
       commands:
       - export NCCL_CUMEM_HOST_ENABLE=0
       # TODO(akaratza): drop NCCL_RAS_ENABLE once RCCL's RAS thread no longer
@@ -514,6 +542,14 @@ steps:
   working_dir: "/vllm-workspace/"
   depends_on:
   - image-build-amd
+  source_file_dependencies:
+  - vllm/
+  - "!vllm/distributed/kv_transfer/"
+  - tests/models/test_vision.py
+  - vllm/platforms/rocm.py
+  - tests/distributed/
+  - tests/basic_correctness/
+  - tests/lora/test_mixtral.py
   commands:
   # NOTE: don't test llama model here, it seems hf implementation is buggy
   # see https://github.com/vllm-project/vllm/pull/5689 for details
@@ -543,6 +579,25 @@ steps:
       working_dir: /vllm-workspace/
       depends_on:
       - image-build-amd
+      source_file_dependencies:
+      - vllm/distributed/
+      - vllm/model_executor/layers/fused_moe/
+      - vllm/v1/attention/backends/
+      - vllm/v1/attention/selector.py
+      - examples/features/data_parallel/data_parallel_offline.py
+      - vllm/_aiter_ops.py
+      - vllm/platforms/rocm.py
+      - csrc/rocm/quickreduce/
+      - vllm/model_executor/layers/
+      - vllm/entrypoints/llm.py
+      - vllm/config/parallel.py
+      - vllm/v1/engine/
+      - vllm/v1/executor/
+      - vllm/v1/worker/
+      - vllm/_custom_ops.py
+      - vllm/envs.py
+      - examples/rl/rlhf_async_new_apis.py
+      - vllm/v1/attention/ops/rocm_aiter_mla_prefill.py
       commands:
       - VLLM_ALLOW_INSECURE_SERIALIZATION=1 python3 examples/rl/rlhf_async_new_apis.py
       - VLLM_LOGGING_LEVEL=DEBUG python3 examples/features/data_parallel/data_parallel_offline.py --model=Qwen/Qwen1.5-MoE-A2.7B -tp=1 -dp=2 --max-model-len=2048 --all2all-backend=deepep_high_throughput
@@ -593,6 +648,24 @@ steps:
       depends_on:
       - image-build-amd
       working_dir: "/vllm-workspace/"
+      source_file_dependencies:
+      - vllm/models/hy_v4/
+      - vllm/models/hy_v4_flash/
+      - vllm/model_executor/layers/attention/
+      - vllm/v1/attention/backends/mla/rocm_aiter_mla_sparse.py
+      - vllm/v1/attention/backends/mla/indexer.py
+      - vllm/v1/attention/ops/rocm_aiter_mla_sparse.py
+      - vllm/v1/attention/ops/shardq.py
+      - vllm/v1/worker/gpu/spec_decode/dfly/
+      - vllm/models/common/ops/sequence_parallel.py
+      - vllm/config/attention.py
+      - vllm/distributed/
+      - vllm/_aiter_ops.py
+      - vllm/platforms/rocm.py
+      - tests/utils.py
+      - tests/models/hy_v4/test_shardq_sinks.py
+      - tests/models/hy_v4/test_sequence_parallel.py
+      - tests/models/test_hyv4_rocm.py
       commands:
       - VLLM_ROCM_USE_AITER=1 pytest -v -s tests/models/hy_v4/test_shardq_sinks.py
       - VLLM_ROCM_USE_AITER=1 pytest -v -s tests/models/hy_v4/test_sequence_parallel.py
@@ -623,6 +696,45 @@ steps:
       working_dir: /vllm-workspace/
       depends_on:
       - image-build-amd
+      source_file_dependencies:
+      - vllm/distributed/
+      - vllm/model_executor/layers/fused_moe/
+      - vllm/v1/attention/backends/
+      - vllm/v1/attention/selector.py
+      - tests/v1/distributed/test_dbo.py
+      - tests/distributed/test_context_parallel.py
+      - vllm/_aiter_ops.py
+      - vllm/platforms/rocm.py
+      - csrc/rocm/quickreduce/
+      - vllm/model_executor/layers/
+      - vllm/entrypoints/llm.py
+      - vllm/config/parallel.py
+      - vllm/v1/engine/
+      - vllm/v1/executor/
+      - vllm/v1/worker/
+      - vllm/_custom_ops.py
+      - vllm/envs.py
+      - tests/distributed/test_rocm_aiter_custom_ar.py
+      - tests/distributed/test_rocm_quick_reduce.py
+      - tests/distributed/test_quick_all_reduce.py
+      - tests/distributed/test_aiter_rms_fallback.py
+      - tests/distributed/test_muse_spark_token_shard.py
+      - tests/distributed/test_muse_spark_decode_moe.py
+      - vllm/models/muse_spark/amd/model.py
+      - vllm/models/muse_spark/amd/
+      - tests/models/test_muse_spark_rocm_mono.py
+      - tests/models/test_muse_spark_rocm_ulysses_sp.py
+      - tests/models/test_muse_spark_rocm_fp8_dense.py
+      - vllm/models/ergo/
+      - tests/models/ergo/test_amd_moe.py
+      - tests/models/ergo/test_mega_moe.py
+      - vllm/models/muse_spark/common/ops/fused_rmsnorm.py
+      - vllm/models/muse_spark/common/layers.py
+      - tests/v1/e2e/general/test_rocm_aiter_custom_ar.py
+      - tests/utils.py
+      - tests/v1/attention/test_rocm_mla_dcp_context.py
+      - vllm/v1/attention/ops/rocm_aiter_mla_prefill.py
+      - vllm/v1/attention/ops/dcp.py
       commands:
       - pytest -v -s tests/distributed/test_context_parallel.py
       - pytest -v -s tests/v1/attention/test_rocm_mla_dcp_context.py
@@ -662,6 +774,18 @@ steps:
       working_dir: "/vllm-workspace/"
       depends_on:
       - image-build-amd
+      source_file_dependencies:
+      - vllm/distributed/
+      - vllm/v1/attention/ops/dcp.py
+      - vllm/platforms/rocm.py
+      - vllm/entrypoints/llm.py
+      - vllm/config/parallel.py
+      - vllm/v1/engine/
+      - vllm/v1/executor/
+      - vllm/v1/worker/
+      - tests/utils.py
+      - tests/distributed/test_dcp_a2a.py
+      - tests/distributed/test_weight_transfer.py
       commands:
       - pytest -v -s tests/distributed/test_dcp_a2a.py -k v_up_proj
       - VLLM_ALLOW_INSECURE_SERIALIZATION=1 pytest -v -s tests/distributed/test_weight_transfer.py
@@ -687,6 +811,10 @@ steps:
       working_dir: "/vllm-workspace/"
       depends_on:
       - image-build-amd
+      source_file_dependencies:
+      - vllm/distributed/weight_transfer/
+      - vllm/platforms/rocm.py
+      - tests/distributed/test_packed_tensor.py
       commands:
       - pytest -v -s tests/distributed/test_packed_tensor.py
 
@@ -715,6 +843,15 @@ steps:
       working_dir: "/vllm-workspace/"
       depends_on:
       - image-build-amd
+      source_file_dependencies:
+      - .buildkite/test_areas/distributed.yaml
+      - vllm/distributed/
+      - vllm/config/parallel.py
+      - vllm/config/vllm.py
+      - vllm/forward_context.py
+      - vllm/platforms/rocm.py
+      - tests/distributed/test_mnnvl_alltoall.py
+      - tests/utils.py
       commands:
       - pytest -v -s tests/distributed/test_mnnvl_alltoall.py::test_args_dispatch_combine
 
@@ -773,6 +910,14 @@ steps:
   num_nodes: 2
   no_plugin: true
   optional: true # TODO: revert once infra issue solved
+  source_file_dependencies:
+  - vllm/distributed/
+  - "!vllm/distributed/kv_transfer/"
+  - vllm/engine/
+  - vllm/v1/executor/
+  - vllm/model_executor/models/
+  - tests/distributed/
+  - examples/features/data_parallel/data_parallel_offline.py
   commands:
     - >-
       ./.buildkite/scripts/run-multi-node-test.sh /vllm-workspace 2 2 $IMAGE_TAG

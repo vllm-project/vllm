@@ -21,6 +21,18 @@ steps:
         VLLM_ENGINE_READY_TIMEOUT_S: "1800"
       depends_on:
       - image-build-amd
+      source_file_dependencies:
+      - vllm/model_executor/models/
+      - vllm/model_executor/model_loader/
+      - vllm/distributed/eplb
+      - vllm/model_executor/layers/fused_moe/
+      - vllm/model_executor/layers/quantization/
+      - vllm/v1/attention/backends/
+      - vllm/v1/attention/backends/mla/
+      - vllm/v1/attention/selector.py
+      - .buildkite/scripts/scheduled_integration_test/
+      - vllm/_aiter_ops.py
+      - vllm/platforms/rocm.py
 
 - label: ":nvidia: (H100) [Nightly] Qwen3-30B-A3B-FP8-block Sync EPLB Accuracy"
   key: qwen3-30b-a3b-fp8-block-sync-eplb-accuracy-4xh100
@@ -39,6 +51,17 @@ steps:
       timeout_in_minutes: 30
       depends_on:
       - image-build-amd
+      source_file_dependencies:
+      - vllm/model_executor/models/
+      - vllm/model_executor/model_loader/
+      - vllm/model_executor/layers/quantization/
+      - vllm/distributed/eplb
+      - vllm/model_executor/layers/fused_moe/
+      - vllm/v1/attention/backends/
+      - vllm/v1/attention/selector.py
+      - .buildkite/scripts/scheduled_integration_test/
+      - vllm/_aiter_ops.py
+      - vllm/platforms/rocm.py
 
 - label: ":nvidia: (B200) [Nightly] Qwen3-30B-A3B-FP8-block Sync EPLB Accuracy"
   key: qwen3-30b-a3b-fp8-block-sync-eplb-accuracy-2xb200
@@ -57,6 +80,17 @@ steps:
       timeout_in_minutes: 25
       depends_on:
       - image-build-amd
+      source_file_dependencies:
+      - vllm/model_executor/models/
+      - vllm/model_executor/model_loader/
+      - vllm/model_executor/layers/quantization/
+      - vllm/model_executor/layers/fused_moe/
+      - vllm/distributed/eplb
+      - vllm/v1/attention/backends/
+      - vllm/v1/attention/selector.py
+      - .buildkite/scripts/scheduled_integration_test/
+      - vllm/_aiter_ops.py
+      - vllm/platforms/rocm.py
 
 - label: ":nvidia: (H100) [Nightly] Qwen3-30B-A3B-FP8 DP4 Async EPLB Accuracy"
   key: qwen3-30b-a3b-fp8-dp4-async-eplb-accuracy
@@ -75,6 +109,17 @@ steps:
       timeout_in_minutes: 30
       depends_on:
       - image-build-amd
+      source_file_dependencies:
+      - vllm/model_executor/models/
+      - vllm/model_executor/model_loader/
+      - vllm/model_executor/layers/quantization/
+      - vllm/distributed/eplb
+      - vllm/model_executor/layers/fused_moe/
+      - vllm/v1/attention/backends/
+      - vllm/v1/attention/selector.py
+      - .buildkite/scripts/scheduled_integration_test/
+      - vllm/_aiter_ops.py
+      - vllm/platforms/rocm.py
 
 - label: ":nvidia: (H100) [Nightly] DeepSeek V2-Lite Prefetch Offload Accuracy"
   key: deepseek-v2-lite-prefetch-offload-accuracy-h100
@@ -94,6 +139,17 @@ steps:
       timeout_in_minutes: 30
       depends_on:
       - image-build-amd
+      source_file_dependencies:
+      - vllm/model_executor/models/
+      - vllm/model_executor/model_loader/
+      - vllm/model_executor/layers/fused_moe/
+      - vllm/model_executor/layers/quantization/
+      - vllm/v1/attention/backends/
+      - vllm/v1/attention/backends/mla/
+      - vllm/v1/attention/selector.py
+      - .buildkite/scripts/scheduled_integration_test/
+      - vllm/_aiter_ops.py
+      - vllm/platforms/rocm.py
 
 - label: ":amd: (MI355) Qwen3-Next-80B-A3B-Instruct MTP Async EPLB Accuracy"
   key: amd-qwen3-next-mtp-async-eplb-accuracy

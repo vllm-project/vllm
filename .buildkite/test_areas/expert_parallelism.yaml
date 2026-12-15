@@ -100,6 +100,13 @@ steps:
   device: h100
   working_dir: "/vllm-workspace/"
   num_devices: 4
+  source_file_dependencies:
+  - vllm/distributed/
+  - "!vllm/distributed/kv_transfer/"
+  - vllm/engine/
+  - vllm/v1/executor/
+  - vllm/compilation/
+  - tests/distributed/
   commands:
   - bash /vllm-workspace/.buildkite/scripts/check-kv-connectors.sh
   - pytest -v -s tests/distributed/test_elastic_ep.py
@@ -111,3 +118,11 @@ steps:
       timeout_in_minutes: 40
       depends_on:
       - image-build-amd
+      source_file_dependencies:
+      - vllm/distributed/
+      - "!vllm/distributed/kv_transfer/"
+      - vllm/engine/
+      - vllm/v1/executor/
+      - vllm/compilation/
+      - tests/distributed/
+      - vllm/platforms/rocm.py

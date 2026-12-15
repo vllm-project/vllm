@@ -13,6 +13,13 @@ steps:
   env:
     SNAPSHOT_E2E_RUN_LIMIT_S: "1200"
     NVIDIA_VISIBLE_DEVICES: "0"
+  source_file_dependencies:
+  - .buildkite/scripts/initialized-snapshot-e2e.sh
+  - .buildkite/test_areas/entrypoints.yaml
+  - docker/Dockerfile
+  - tools/install_snapshot_runtime.sh
+  - vllm/entrypoints/cli/
+  - vllm/snapshot/
   commands:
   - bash .buildkite/scripts/initialized-snapshot-e2e.sh "$IMAGE_TAG" "$BUILDKITE_COMMIT"
 

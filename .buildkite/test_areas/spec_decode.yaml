@@ -108,6 +108,10 @@ steps:
   timeout_in_minutes: 25
   device: b200-k8s
   optional: true
+  source_file_dependencies:
+    - vllm/v1/spec_decode/
+    - vllm/v1/worker/gpu/spec_decode/
+    - tests/v1/e2e/spec_decode/
   working_dir: "/vllm-workspace/"
   commands:
     - pytest -v -s tests/v1/e2e/spec_decode/eagle/
@@ -122,6 +126,17 @@ steps:
       working_dir: "/vllm-workspace/"
       depends_on:
       - image-build-amd
+      source_file_dependencies:
+      - vllm/v1/spec_decode/
+      - vllm/v1/worker/gpu/spec_decode/
+      - vllm/model_executor/models/
+      - vllm/model_executor/model_loader/
+      - vllm/v1/sample/
+      - vllm/model_executor/layers/
+      - vllm/v1/attention/
+      - tests/v1/e2e/spec_decode/
+      - vllm/_aiter_ops.py
+      - vllm/platforms/rocm.py
 
 # MTP correctness is one parametrized test split into per-model folders;
 # each job below runs whole directories.
@@ -259,6 +274,14 @@ steps:
   timeout_in_minutes: 30
   device: b200-k8s
   optional: true
+  source_file_dependencies:
+    - vllm/model_executor/layers/hierarchical_lm_head.py
+    - vllm/models/nemotron_h/
+    - vllm/model_executor/models/gemma4_mtp.py
+    - vllm/v1/spec_decode/
+    - vllm/v1/worker/gpu/spec_decode/
+    - vllm/transformers_utils/configs/speculators/
+    - tests/v1/e2e/spec_decode/
   working_dir: "/vllm-workspace/"
   commands:
     - pytest -v -s tests/v1/e2e/spec_decode/speculators/
@@ -274,6 +297,18 @@ steps:
       working_dir: "/vllm-workspace/"
       depends_on:
       - image-build-amd
+      source_file_dependencies:
+      - vllm/v1/spec_decode/
+      - vllm/v1/worker/gpu/spec_decode/
+      - vllm/model_executor/models/
+      - vllm/model_executor/model_loader/
+      - vllm/v1/sample/
+      - vllm/model_executor/layers/
+      - vllm/v1/attention/
+      - vllm/transformers_utils/configs/speculators/
+      - tests/v1/e2e/spec_decode/
+      - vllm/_aiter_ops.py
+      - vllm/platforms/rocm.py
 
 - label: ":nvidia: (H200 MIG 35GB) Spec Decode N-Gram + Suffix"
   key: spec-decode-ngram-suffix
@@ -337,6 +372,14 @@ steps:
   timeout_in_minutes: 40
   device: b200-k8s
   optional: true
+  source_file_dependencies:
+    - vllm/v1/spec_decode/
+    - vllm/v1/worker/gpu/spec_decode/
+    - tests/v1/e2e/spec_decode/
+    - vllm/model_executor/models/qwen3_dflash.py
+    - vllm/model_executor/model_loader/reload/
+    - vllm/model_executor/utils.py
+    - tests/models/test_qwen3_dflash_mxfp8_context_kv.py
   working_dir: "/vllm-workspace/"
   commands:
     - pytest -v -s tests/v1/e2e/spec_decode/draft_model/
@@ -352,6 +395,17 @@ steps:
       working_dir: "/vllm-workspace/"
       depends_on:
       - image-build-amd
+      source_file_dependencies:
+      - vllm/v1/spec_decode/
+      - vllm/v1/worker/gpu/spec_decode/
+      - vllm/model_executor/models/
+      - vllm/model_executor/model_loader/
+      - vllm/v1/sample/
+      - vllm/model_executor/layers/
+      - vllm/v1/attention/
+      - tests/v1/e2e/spec_decode/
+      - vllm/_aiter_ops.py
+      - vllm/platforms/rocm.py
 
 - label: ":nvidia: (H100) [Nightly] Speculators Correctness"
   key: speculators-correctness
@@ -360,6 +414,11 @@ steps:
   device: h100
   optional: true
   num_devices: 1
+  source_file_dependencies:
+    - vllm/v1/spec_decode/
+    - vllm/v1/worker/gpu/spec_decode/dflash/
+    - vllm/model_executor/models/qwen3_dflash.py
+    - tests/v1/spec_decode/test_speculators_correctness.py
   working_dir: "/vllm-workspace/"
   commands:
     - export VLLM_ALLOW_INSECURE_SERIALIZATION=1
@@ -373,6 +432,9 @@ steps:
       timeout_in_minutes: 40
       depends_on:
       - image-build-amd
+      source_file_dependencies:
+      - vllm/_aiter_ops.py
+      - vllm/platforms/rocm.py
 
 - label: ":nvidia: (B200) [Nightly] Spec Decode DeepSeek MTP Parallel Load"
   key: spec-decode-deepseek-mtp-parallel-load-2xb200-2xmi300
@@ -381,6 +443,16 @@ steps:
   device: b200-k8s
   optional: true
   num_devices: 2
+  source_file_dependencies:
+    - vllm/v1/worker/gpu/spec_decode/eagle/
+    - vllm/distributed/parallel_state.py
+    - vllm/v1/worker/gpu/model_runner.py
+    - vllm/model_executor/models/deepseek_mtp.py
+    - vllm/model_executor/models/deepseek_v2.py
+    - vllm/model_executor/models/qwen3_next_mtp.py
+    - vllm/model_executor/models/mimo_mtp.py
+    - vllm/model_executor/model_loader/utils.py
+    - tests/v1/e2e/spec_decode/test_mtp_parallel_load.py
   working_dir: "/vllm-workspace/"
   commands:
     - pytest -v -s tests/v1/e2e/spec_decode/test_mtp_parallel_load.py
@@ -393,6 +465,18 @@ steps:
       timeout_in_minutes: 45
       depends_on:
       - image-build-amd
+      source_file_dependencies:
+      - vllm/distributed/
+      - vllm/model_executor/model_loader/
+      - vllm/model_executor/layers/
+      - vllm/model_executor/models/deepseek_mtp.py
+      - vllm/model_executor/models/deepseek_v2.py
+      - vllm/v1/attention/
+      - vllm/v1/engine/
+      - vllm/v1/spec_decode/
+      - vllm/v1/worker/gpu/spec_decode/
+      - tests/v1/e2e/spec_decode/test_mtp_parallel_load.py
+      - vllm/platforms/rocm.py
 
 - label: ":nvidia: (H200 MIG 35GB) [Nightly] Spec Decode AL DFlash"
   key: spec-decode-dflash-nightly
@@ -400,6 +484,16 @@ steps:
   timeout_in_minutes: 90
   device: h200_35gb
   optional: true
+  source_file_dependencies:
+    - vllm/v1/spec_decode/
+    - vllm/v1/worker/gpu/spec_decode/
+    - vllm/model_executor/models/qwen3_dflash.py
+    - vllm/model_executor/models/qwen3_dflash2.py
+    - vllm/models/qwen3_5/
+    - vllm/model_executor/models/qwen3_5.py
+    - vllm/model_executor/models/qwen3_5_mtp.py
+    - vllm/model_executor/models/laguna_dflash.py
+    - tests/v1/e2e/spec_decode/
   working_dir: "/vllm-workspace/"
   commands:
     # DFlash2 NVFP4 and DSpine BF16 (27B) do not fit a 35GB MIG slice; run on B200.
@@ -417,6 +511,19 @@ steps:
       - pytest -v -s tests/v1/e2e/spec_decode/test_distribution_shift.py
       depends_on:
       - image-build-amd
+      source_file_dependencies:
+      - vllm/v1/spec_decode/
+      - vllm/v1/worker/gpu/spec_decode/
+      - vllm/v1/attention/
+      - vllm/v1/sample/
+      - vllm/model_executor/model_loader/
+      - vllm/model_executor/layers/
+      - vllm/model_executor/models/qwen3.py
+      - vllm/model_executor/models/qwen3_dflash.py
+      - vllm/model_executor/models/laguna.py
+      - vllm/model_executor/models/laguna_dflash.py
+      - tests/v1/e2e/spec_decode/
+      - vllm/platforms/rocm.py
 
 - label: ":nvidia: (B200) [Nightly] Spec Decode AL DFlash2"
   key: spec-decode-dflash2-nightly-b200
@@ -424,6 +531,19 @@ steps:
   timeout_in_minutes: 60
   device: b200-k8s
   optional: true
+  source_file_dependencies:
+    - vllm/v1/spec_decode/
+    - vllm/v1/worker/gpu/spec_decode/
+    - vllm/model_executor/models/qwen3_dflash.py
+    - vllm/model_executor/models/qwen3_dflash2.py
+    - vllm/model_executor/models/qwen3_dspine.py
+    - vllm/model_executor/models/registry.py
+    - vllm/config/speculative.py
+    - vllm/transformers_utils/configs/
+    - vllm/models/qwen3_5/
+    - vllm/model_executor/models/qwen3_5.py
+    - vllm/model_executor/models/qwen3_5_mtp.py
+    - tests/v1/e2e/spec_decode/
   working_dir: "/vllm-workspace/"
   commands:
     - pytest -v -s tests/v1/e2e/spec_decode/acceptance_rates/dflash/ -k "dflash2 or dspine"
@@ -437,6 +557,29 @@ steps:
       timeout_in_minutes: 60
       depends_on:
       - image-build-amd
+      source_file_dependencies:
+      - .buildkite/test_areas/spec_decode.yaml
+      - tests/v1/e2e/spec_decode/
+      - tests/evals/gsm8k/
+      - tests/utils.py
+      - vllm/v1/spec_decode/
+      - vllm/v1/worker/gpu/spec_decode/
+      - vllm/v1/worker/gpu/sample/
+      - vllm/v1/worker/gpu/model_runner.py
+      - vllm/v1/attention/
+      - vllm/model_executor/models/qwen3_dflash.py
+      - vllm/model_executor/models/qwen3_dflash2.py
+      - vllm/model_executor/models/qwen3_dspine.py
+      - vllm/model_executor/models/registry.py
+      - vllm/config/speculative.py
+      - vllm/transformers_utils/configs/
+      - vllm/models/qwen3_5/
+      - vllm/model_executor/models/qwen3_5.py
+      - vllm/model_executor/models/qwen3_5_mtp.py
+      - vllm/model_executor/model_loader/
+      - vllm/model_executor/layers/quantization/
+      - vllm/model_executor/kernels/linear/
+      - vllm/platforms/rocm.py
 
 - label: ":nvidia: (H200 MIG 35GB) [Nightly] Spec Decode AL XPress"
   key: spec-decode-xpress-nightly
@@ -444,6 +587,11 @@ steps:
   timeout_in_minutes: 45
   device: h200_35gb
   optional: true
+  source_file_dependencies:
+    - vllm/v1/spec_decode/
+    - vllm/v1/worker/gpu/spec_decode/xpress/
+    - vllm/model_executor/models/qwen3_xpress.py
+    - tests/v1/e2e/spec_decode/acceptance_rates/xpress/
   working_dir: "/vllm-workspace/"
   commands:
     - pytest -v -s tests/v1/e2e/spec_decode/acceptance_rates/xpress/
@@ -457,6 +605,16 @@ steps:
       timeout_in_minutes: 45
       depends_on:
       - image-build-amd
+      source_file_dependencies:
+      - vllm/v1/spec_decode/
+      - vllm/v1/worker/gpu/spec_decode/
+      - vllm/v1/attention/
+      - vllm/model_executor/models/qwen3.py
+      - vllm/model_executor/models/qwen3_dflash.py
+      - vllm/model_executor/models/qwen3_xpress.py
+      - tests/v1/e2e/spec_decode/
+      - tests/evals/gsm8k/
+      - vllm/platforms/rocm.py
 
 - label: ":nvidia: (H200 MIG 35GB) [Nightly] Spec Decode AL DSpark"
   key: spec-decode-dspark-nightly
@@ -464,6 +622,12 @@ steps:
   timeout_in_minutes: 60
   device: h200_35gb
   optional: true
+  source_file_dependencies:
+    - vllm/v1/spec_decode/
+    - vllm/v1/worker/gpu/spec_decode/
+    - vllm/model_executor/models/qwen3_dspark.py
+    - vllm/model_executor/models/gemma4_dspark.py
+    - tests/v1/e2e/spec_decode/
   working_dir: "/vllm-workspace/"
   commands:
     - pytest -v -s tests/v1/e2e/spec_decode/acceptance_rates/dspark/
@@ -476,6 +640,23 @@ steps:
       timeout_in_minutes: 90
       depends_on:
       - image-build-amd
+      source_file_dependencies:
+      - vllm/v1/spec_decode/
+      - vllm/v1/worker/gpu/spec_decode/
+      - vllm/v1/attention/
+      - vllm/v1/sample/
+      - vllm/model_executor/model_loader/
+      - vllm/model_executor/layers/
+      - vllm/model_executor/models/qwen3.py
+      - vllm/model_executor/models/qwen3_dflash.py
+      - vllm/model_executor/models/qwen3_dspark.py
+      - vllm/model_executor/models/gemma4.py
+      - vllm/model_executor/models/gemma4_mm.py
+      - vllm/model_executor/models/gemma4_unified.py
+      - vllm/model_executor/models/gemma4_mtp.py
+      - vllm/model_executor/models/gemma4_dspark.py
+      - tests/v1/e2e/spec_decode/
+      - vllm/platforms/rocm.py
 
 - label: ":nvidia: (H200 MIG 35GB) [Nightly] Spec Decode AL MTP + Other Acceptance"
   key: spec-decode-mtp-other-acceptance-nightly
@@ -483,6 +664,11 @@ steps:
   timeout_in_minutes: 35
   device: h200_35gb
   optional: true
+  source_file_dependencies:
+    - vllm/v1/spec_decode/
+    - vllm/v1/worker/gpu/spec_decode/
+    - tests/v1/e2e/spec_decode/conftest.py
+    - tests/v1/e2e/spec_decode/
   working_dir: "/vllm-workspace/"
   commands:
     - pytest -v -s tests/v1/e2e/spec_decode/acceptance_rates/mtp_other
@@ -496,3 +682,19 @@ steps:
       depends_on:
       - image-build-amd
       working_dir: "/vllm-workspace/"
+      source_file_dependencies:
+      - vllm/v1/spec_decode/
+      - vllm/v1/sample/
+      - vllm/v1/worker/gpu/
+      - vllm/v1/worker/gpu_worker.py
+      - vllm/model_executor/model_loader/
+      - vllm/model_executor/models/gemma4.py
+      - vllm/model_executor/models/gemma4_mm.py
+      - vllm/model_executor/models/gemma4_mtp.py
+      - vllm/model_executor/models/llama.py
+      - vllm/model_executor/models/llama_eagle3.py
+      - vllm/model_executor/models/registry.py
+      - tests/evals/gsm8k/
+      - tests/utils.py
+      - tests/v1/e2e/spec_decode/
+      - vllm/platforms/rocm.py

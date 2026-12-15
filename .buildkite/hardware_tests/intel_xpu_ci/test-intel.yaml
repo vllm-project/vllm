@@ -30,6 +30,9 @@ steps:
     env:
       REGISTRY: "public.ecr.aws/q9t5s3a7"
       REPO: "vllm-ci-test-repo"
+    source_file_dependencies:
+      - .buildkite/hardware_tests/intel_xpu_ci/test-intel.yaml
+      - .buildkite/scripts/hardware_ci/run-intel-ci-test.sh
     commands:
       - >-
         bash .buildkite/scripts/hardware_ci/run-intel-test.sh
@@ -49,6 +52,9 @@ steps:
     env:
       REGISTRY: "public.ecr.aws/q9t5s3a7"
       REPO: "vllm-ci-test-repo"
+    source_file_dependencies:
+      - .buildkite/hardware_tests/intel_xpu_ci/test-intel.yaml
+      - .buildkite/scripts/hardware_ci/run-intel-ci-test.sh
     commands:
       - >-
         bash .buildkite/scripts/hardware_ci/run-intel-test.sh
@@ -70,6 +76,9 @@ steps:
       REGISTRY: "public.ecr.aws/q9t5s3a7"
       REPO: "vllm-ci-test-repo"
       VLLM_TEST_DEVICE: "xpu"
+    source_file_dependencies:
+      - .buildkite/hardware_tests/intel_xpu_ci/test-intel.yaml
+      - .buildkite/scripts/hardware_ci/run-intel-ci-test.sh
     commands:
       - >-
         bash .buildkite/scripts/hardware_ci/run-intel-test.sh
@@ -89,6 +98,9 @@ steps:
     env:
       REGISTRY: "public.ecr.aws/q9t5s3a7"
       REPO: "vllm-ci-test-repo"
+    source_file_dependencies:
+      - .buildkite/hardware_tests/intel_xpu_ci/test-intel.yaml
+      - .buildkite/scripts/hardware_ci/run-intel-ci-test.sh
     commands:
       - >-
         bash .buildkite/scripts/hardware_ci/run-intel-test.sh
@@ -108,6 +120,9 @@ steps:
     env:
       REGISTRY: "public.ecr.aws/q9t5s3a7"
       REPO: "vllm-ci-test-repo"
+    source_file_dependencies:
+      - .buildkite/hardware_tests/intel_xpu_ci/test-intel.yaml
+      - .buildkite/scripts/hardware_ci/run-intel-ci-test.sh
     commands:
       - >-
         bash .buildkite/scripts/hardware_ci/run-intel-test.sh
@@ -128,6 +143,9 @@ steps:
       REGISTRY: "public.ecr.aws/q9t5s3a7"
       REPO: "vllm-ci-test-repo"
       VLLM_TEST_DEVICE: "xpu"
+    source_file_dependencies:
+      - .buildkite/hardware_tests/intel_xpu_ci/test-intel.yaml
+      - .buildkite/scripts/hardware_ci/run-intel-ci-test.sh
     commands:
       - >-
         bash .buildkite/scripts/hardware_ci/run-intel-test.sh
@@ -148,6 +166,9 @@ steps:
       REGISTRY: "public.ecr.aws/q9t5s3a7"
       REPO: "vllm-ci-test-repo"
       VLLM_TEST_DEVICE: "xpu"
+    source_file_dependencies:
+      - .buildkite/hardware_tests/intel_xpu_ci/test-intel.yaml
+      - .buildkite/scripts/hardware_ci/run-intel-ci-test.sh
     commands:
       - >-
         bash .buildkite/scripts/hardware_ci/run-intel-test.sh

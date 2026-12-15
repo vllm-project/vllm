@@ -100,6 +100,13 @@ steps:
   working_dir: "/vllm-workspace/"
   device: l4
   num_devices: 4
+  source_file_dependencies:
+  - vllm/model_executor/models/
+  - vllm/distributed/
+  - vllm/v1/worker/gpu/
+  - tests/models/test_pp_equivalence.py
+  - tests/models/registry.py
+  - tests/models/utils.py
   commands:
   - VLLM_TRITON_FORCE_FIRST_CONFIG=1 pytest -v -s tests/models/test_pp_equivalence.py -m 'distributed(num_gpus=4)'
   mirror:
@@ -111,5 +118,13 @@ steps:
       timeout_in_minutes: 60
       depends_on:
       - image-build-amd
+      source_file_dependencies:
+      - vllm/model_executor/models/
+      - vllm/distributed/
+      - vllm/v1/worker/gpu/
+      - vllm/platforms/rocm.py
+      - tests/models/test_pp_equivalence.py
+      - tests/models/registry.py
+      - tests/models/utils.py
       commands:
       - VLLM_TRITON_FORCE_FIRST_CONFIG=1 pytest -v -s tests/models/test_pp_equivalence.py -m 'distributed(num_gpus=4)' --shard-id=$$BUILDKITE_PARALLEL_JOB --num-shards=$$BUILDKITE_PARALLEL_JOB_COUNT

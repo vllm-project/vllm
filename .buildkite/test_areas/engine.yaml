@@ -356,6 +356,34 @@ steps:
   automatic_shard: true
   timeout_in_minutes: 150
   working_dir: "/vllm-workspace/"
+  source_file_dependencies:
+    - tests/v1/e2e/test_replayssm_decode.py
+    - tests/kernels/mamba/test_ssu_dispatch.py
+    - vllm/v1/core/sched/scheduler.py
+    - vllm/v1/worker/utils.py
+    - vllm/v1/kv_cache_interface.py
+    - vllm/config/cache.py
+    - vllm/config/vllm.py
+    - vllm/config/mamba.py
+    - vllm/engine/arg_utils.py
+    - vllm/model_executor/layers/mamba/
+    - vllm/model_executor/models/config.py
+    - vllm/model_executor/models/interfaces.py
+    - vllm/models/nemotron_h/
+    - vllm/model_executor/models/qwen3_5.py
+    - vllm/models/qwen3_5/
+    - vllm/models/qwen4_exp/
+    - vllm/third_party/flash_linear_attention/
+    - vllm/v1/attention/backends/gdn_attn.py
+    - vllm/model_executor/warmup/kernel_warmup.py
+    - vllm/model_executor/warmup/replayssm_warmup.py
+    - vllm/v1/attention/backends/mamba_attn.py
+    - vllm/v1/worker/mamba_utils.py
+    - vllm/v1/worker/replayssm_utils.py
+    - vllm/v1/worker/extensible_kv_cache.py
+    - vllm/v1/spec_decode/
+    - vllm/v1/worker/gpu/
+    - vllm/v1/worker/gpu_worker.py
   commands:
     - >-
       VLLM_TEST_REQUIRE_REPLAYSSM=1 VLLM_TEST_REPLAYSSM_NUM_GPUS=1
@@ -373,6 +401,8 @@ steps:
       working_dir: "/vllm-workspace/"
       depends_on:
       - image-build-amd
+      source_file_dependencies:
+      - vllm/platforms/rocm.py
       commands:
       - >-
         pytest -v -s tests/v1/e2e/test_replayssm_decode.py
@@ -387,6 +417,30 @@ steps:
   automatic_shard: true
   timeout_in_minutes: 90
   working_dir: "/vllm-workspace/"
+  source_file_dependencies:
+    - tests/v1/e2e/test_replayssm_decode.py
+    - tests/kernels/mamba/test_ssu_dispatch.py
+    - vllm/v1/core/sched/scheduler.py
+    - vllm/v1/worker/utils.py
+    - vllm/v1/kv_cache_interface.py
+    - vllm/config/cache.py
+    - vllm/config/vllm.py
+    - vllm/model_executor/layers/mamba/
+    - vllm/models/nemotron_h/
+    - vllm/model_executor/models/qwen3_5.py
+    - vllm/models/qwen3_5/
+    - vllm/models/qwen4_exp/
+    - vllm/third_party/flash_linear_attention/
+    - vllm/v1/attention/backends/gdn_attn.py
+    - vllm/model_executor/warmup/kernel_warmup.py
+    - vllm/model_executor/warmup/replayssm_warmup.py
+    - vllm/v1/attention/backends/mamba_attn.py
+    - vllm/v1/worker/mamba_utils.py
+    - vllm/v1/worker/replayssm_utils.py
+    - vllm/v1/worker/extensible_kv_cache.py
+    - vllm/v1/spec_decode/
+    - vllm/v1/worker/gpu/
+    - vllm/v1/worker/gpu_worker.py
   commands:
     - >-
       VLLM_TEST_REQUIRE_REPLAYSSM=1
@@ -404,6 +458,8 @@ steps:
       working_dir: "/vllm-workspace/"
       depends_on:
       - image-build-amd
+      source_file_dependencies:
+      - vllm/platforms/rocm.py
       commands:
       - >-
         pytest -v -s tests/v1/e2e/test_replayssm_decode.py
@@ -417,6 +473,26 @@ steps:
   optional: true
   device: l4
   num_devices: 2
+  source_file_dependencies:
+    - vllm/compilation/
+    - vllm/config/
+    - vllm/distributed/
+    - "!vllm/distributed/kv_transfer/"
+    - vllm/engine/
+    - vllm/envs.py
+    - vllm/forward_context.py
+    - vllm/inputs/
+    - vllm/logger.py
+    - vllm/logging_utils/
+    - vllm/model_executor/
+    - vllm/multimodal/
+    - vllm/platforms/
+    - vllm/sampling_params.py
+    - vllm/transformers_utils/
+    - vllm/triton_utils/
+    - vllm/utils/
+    - vllm/v1/
+    - tests/v1/e2e/spec_decode/
   working_dir: "/vllm-workspace/"
   commands:
     # Only run tests that need exactly 2 GPUs
@@ -443,6 +519,10 @@ steps:
   device: b200-k8s
   num_devices: 1
   optional: true
+  source_file_dependencies:
+    - vllm/v1/attention/backends/utils.py
+    - vllm/v1/core/
+    - tests/v1/e2e/test_hybrid_chunked_prefill.py
   working_dir: "/vllm-workspace/"
   commands:
     - pytest -v -s tests/v1/e2e/test_hybrid_chunked_prefill.py

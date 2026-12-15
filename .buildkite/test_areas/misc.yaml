@@ -643,6 +643,9 @@ steps:
   optional: true
   timeout_in_minutes: 75
   device: h200_18gb
+  source_file_dependencies:
+  - tests/standalone_tests/python_only_compile.sh
+  - setup.py
   working_dir: "/vllm-workspace/"
   commands:
   - bash tests/standalone_tests/python_only_compile.sh
@@ -654,6 +657,10 @@ steps:
       timeout_in_minutes: 55
       depends_on:
       - image-build-amd
+      source_file_dependencies:
+      - tests/standalone_tests/python_only_compile.sh
+      - setup.py
+      - vllm/platforms/rocm.py
 
 - label: ":nvidia: (H200 MIG 18GB) [Nightly] Python 3.12 Smoke"
   key: python-312-smoke-nightly
@@ -661,6 +668,8 @@ steps:
   optional: true
   timeout_in_minutes: 85
   device: h200_18gb
+  source_file_dependencies:
+  - tests/standalone_tests/python_only_compile.sh
   working_dir: "/vllm-workspace/"
   commands:
   - PYTHON_ONLY_COMPILE_PYTHON=3.12 bash tests/standalone_tests/python_only_compile.sh
@@ -1106,6 +1115,12 @@ steps:
   device: h100
   optional: true
   num_devices: 2
+  source_file_dependencies:
+    - vllm/distributed/device_communicators/
+    - vllm/model_executor/determinism
+    - vllm/model_executor/layers
+    - vllm/models/common/ops/fused_allreduce_rms_norm.py
+    - tests/v1/determinism/test_fused_allreduce_rms_norm_batch_invariant.py
   working_dir: "/vllm-workspace/"
   commands:
     - export VLLM_WORKER_MULTIPROC_METHOD=spawn
@@ -1121,6 +1136,15 @@ steps:
       working_dir: "/vllm-workspace/"
       depends_on:
       - image-build-amd
+      source_file_dependencies:
+      - vllm/distributed/device_communicators/
+      - vllm/model_executor/determinism
+      - vllm/model_executor/layers
+      - vllm/models/common/ops/fused_allreduce_rms_norm.py
+      - tests/v1/determinism/test_fused_allreduce_rms_norm_batch_invariant.py
+      - vllm/_aiter_ops.py
+      - vllm/kernels/aiter_ops.py
+      - vllm/platforms/rocm.py
       commands:
       - export VLLM_WORKER_MULTIPROC_METHOD=spawn
       - export VLLM_TEST_CLEAN_GPU_MEMORY=1
@@ -1133,6 +1157,13 @@ steps:
   device: h100
   optional: true
   num_devices: 4
+  source_file_dependencies:
+    - vllm/distributed/device_communicators/
+    - vllm/model_executor/determinism
+    - vllm/model_executor/layers
+    - vllm/models/common/ops/fused_allreduce_rms_norm.py
+    - vllm/v1/attention
+    - tests/v1/determinism/
   working_dir: "/vllm-workspace/"
   commands:
     - export VLLM_WORKER_MULTIPROC_METHOD=spawn
@@ -1151,6 +1182,13 @@ steps:
       timeout_in_minutes: 45
       depends_on:
       - image-build-amd
+      source_file_dependencies:
+      - vllm/distributed/device_communicators/
+      - vllm/model_executor/determinism
+      - vllm/model_executor/layers
+      - vllm/v1/attention
+      - tests/v1/determinism/
+      - vllm/platforms/rocm.py
       commands:
       - export VLLM_WORKER_MULTIPROC_METHOD=spawn
       - export VLLM_TEST_CLEAN_GPU_MEMORY=1
@@ -1168,6 +1206,9 @@ steps:
   optional: true
   num_devices: 1
   working_dir: "/vllm-workspace/"
+  source_file_dependencies:
+  - vllm/v1/spec_decode/
+  - tests/v1/spec_decode/test_acceptance_length.py
   commands:
     - export VLLM_ALLOW_INSECURE_SERIALIZATION=1
     # Partition by backend so automatic sharding splits the 12 cases (~45m total) into 3 shards.
@@ -1184,6 +1225,10 @@ steps:
       depends_on:
       - image-build-amd
       working_dir: "/vllm-workspace/"
+      source_file_dependencies:
+      - vllm/v1/spec_decode/
+      - tests/v1/spec_decode/test_acceptance_length.py
+      - vllm/platforms/rocm.py
       commands:
       - export VLLM_ALLOW_INSECURE_SERIALIZATION=1
       - pytest -v -s tests/v1/spec_decode/test_acceptance_length.py -m slow_test

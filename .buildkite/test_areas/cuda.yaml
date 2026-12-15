@@ -42,6 +42,13 @@ steps:
   - arm64-image-build
   env:
     VLLM_WORKER_MULTIPROC_METHOD: "spawn"
+  source_file_dependencies:
+  - vllm/envs.py
+  - vllm/logger.py
+  - vllm/platforms/
+  - vllm/plugins/
+  - vllm/utils/
+  - examples/basic/offline_inference/generate.py
   working_dir: "/vllm-workspace/"
   commands:
     - nvidia-smi

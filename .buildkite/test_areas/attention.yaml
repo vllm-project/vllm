@@ -136,6 +136,9 @@ steps:
   num_devices: 1
   depends_on:
   - arm64-image-build
+  source_file_dependencies:
+  - vllm/v1/attention/backends/flashinfer.py
+  - tests/v1/attention/test_attention_backends.py
   working_dir: "/vllm-workspace/"
   commands:
   - pytest -v -s tests/v1/attention/test_attention_backends.py -k nvfp4_decode_correctness
