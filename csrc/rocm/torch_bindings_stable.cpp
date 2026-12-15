@@ -36,6 +36,13 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_rocm_C, rocm_ops) {
       "wvSplitK_int8(Tensor in_a, Tensor in_b, Tensor in_scale, "
       "Tensor? in_bias, int CuCount) -> Tensor");
 
+  // Fused MoE variant of wvSplitK_int4_g for decode: one launch over all
+  // expert blocks, symmetric weights only
+  rocm_ops.def(
+      "fused_moe_wvSplitK_int4_gemm(Tensor a, Tensor w, Tensor scales, "
+      "Tensor! c, Tensor expert_ids, Tensor? sorted_token_ids, "
+      "int block_size_m, int top_k, int CuCount, int group_size) -> ()");
+
   // Custom gemm op for skinny matrix-matrix multiplication
   rocm_ops.def(
       "wvSplitKrc(Tensor in_a, Tensor in_b, Tensor? in_bias, int CuCount) -> "
@@ -51,6 +58,25 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_rocm_C, rocm_ops) {
       "swmmacGEMM(Tensor in_a, Tensor in_b, "
       "Tensor? in_bias, int logical_M, int CuCount) -> Tensor");
 #endif  // VLLM_SKIP_SKINNY_GEMMS
+
+  // Compute the attention between an input query and the cached
+  // keys/values using PagedAttention.
+  rocm_ops.def(
+      "paged_attention(Tensor! out, Tensor exp_sums,"
+      "                Tensor max_logits, Tensor tmp_out,"
+      "                Tensor query, Tensor key_cache,"
+      "                Tensor value_cache, int num_kv_heads,"
+      "                float scale, Tensor block_tables,"
+      "                Tensor seq_lens,"
+      "                Tensor? query_start_loc,"
+      "                int block_size,"
+      "                int max_seq_len,"
+      "                Tensor? alibi_slopes,"
+      "                str kv_cache_dtype,"
+      "                Tensor k_scale, Tensor v_scale,"
+      "                Tensor? fp8_out_scale,"
+      "                str mfma_type,"
+      "                bool use_interleaved_v_cache=False) -> ()");
 }
 
 STABLE_TORCH_LIBRARY_IMPL(_rocm_C, CUDA, rocm_ops) {
@@ -59,8 +85,11 @@ STABLE_TORCH_LIBRARY_IMPL(_rocm_C, CUDA, rocm_ops) {
   rocm_ops.impl("wvSplitK", TORCH_BOX(&wvSplitK));
   rocm_ops.impl("wvSplitK_int4_g", TORCH_BOX(&wvSplitK_int4_g));
   rocm_ops.impl("wvSplitK_int8", TORCH_BOX(&wvSplitK_int8));
+  rocm_ops.impl("fused_moe_wvSplitK_int4_gemm",
+                TORCH_BOX(&fused_moe_wvSplitK_int4_gemm));
   rocm_ops.impl("wvSplitKrc", TORCH_BOX(&wvSplitKrc));
   rocm_ops.impl("wvSplitKQ", TORCH_BOX(&wvSplitKQ));
   rocm_ops.impl("swmmacGEMM", TORCH_BOX(&swmmacGEMM));
 #endif  // VLLM_SKIP_SKINNY_GEMMS
+  rocm_ops.impl("paged_attention", TORCH_BOX(&paged_attention));
 }
