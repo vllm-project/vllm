@@ -8,6 +8,7 @@ fail loudly if the validator semantics ever drift.
 """
 
 import json
+import tracemalloc
 
 import pytest
 from pydantic import TypeAdapter, ValidationError
@@ -132,6 +133,24 @@ def _features(placeholders: dict[str, list[tuple[int, int, list[bool] | None]]])
             for modality, ranges in placeholders.items()
         },
     )
+
+
+def test_multimodal_features_keep_single_implicit_mask_compact():
+    length = 128 * 1024
+    tracing = tracemalloc.is_tracing()
+    tracemalloc.start()
+    try:
+        tracemalloc.reset_peak()
+        before, _ = tracemalloc.get_traced_memory()
+        features = _features({"image": [(0, length, None)]})
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        if not tracing:
+            tracemalloc.stop()
+
+    assert features.mm_placeholders["image"][0].is_embed is None
+    # Even a byte per position would exceed the validation budget.
+    assert peak - before < length
 
 
 @pytest.mark.parametrize(
