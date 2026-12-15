@@ -583,6 +583,37 @@ def fi_chunk_gated_delta_rule(
     reads row `state_indices[i]` and writes its final state in place, to row
     `output_state_indices[i]` when given (then a read row of -1 is the zero
     state)."""
+    if (
+        envs.VLLM_GDN_FACTORIZED_PREFILL
+        and use_cp is False
+        and output_final_state
+        and state_indices is not None
+        and output_state_indices is not None
+        and output is not None
+    ):
+        from .gdn_factorized_prefill import gdn_factorized_prefill
+
+        result = gdn_factorized_prefill(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            initial_state,
+            cu_seqlens,
+            state_indices=state_indices,
+            output_state_indices=output_state_indices,
+            output=output,
+            use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+            state_checkpoints=state_checkpoints,
+            checkpoint_cu_starts=checkpoint_cu_starts,
+            checkpoint_state_indices=checkpoint_state_indices,
+            checkpoint_every_n_tokens=checkpoint_every_n_tokens,
+        )
+        if result is not None:
+            logger.info_once("Using factorized GDN prefill")
+            return result
+
     from flashinfer.gdn_prefill import (
         chunk_gated_delta_rule as chunk_gated_delta_rule_fi,
     )
