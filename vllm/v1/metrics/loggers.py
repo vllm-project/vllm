@@ -998,7 +998,11 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
         self.histogram_ep_combine_wait = create_metric_per_engine(
             histogram_ep_combine_wait, per_engine_labelvalues
         )
-        # Recorded by DP rank 0 only, so a wait several ranks shared counts once.
+        # Recorded by DP rank 0 only, so a wait several ranks shared counts once
+        # and only engine 0 gets a series.
+        engine_0_labelvalues = {
+            idx: values for idx, values in per_engine_labelvalues.items() if idx == 0
+        }
         histogram_ep_dispatch_max_wait = self._histogram_cls(
             name="vllm:ep_dispatch_max_wait_seconds",
             documentation="Histogram of the longest time per iteration any DP "
@@ -1007,7 +1011,7 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
             labelnames=labelnames,
         )
         self.histogram_ep_dispatch_max_wait = create_metric_per_engine(
-            histogram_ep_dispatch_max_wait, per_engine_labelvalues
+            histogram_ep_dispatch_max_wait, engine_0_labelvalues
         )
         histogram_ep_combine_max_wait = self._histogram_cls(
             name="vllm:ep_combine_max_wait_seconds",
@@ -1017,7 +1021,7 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
             labelnames=labelnames,
         )
         self.histogram_ep_combine_max_wait = create_metric_per_engine(
-            histogram_ep_combine_max_wait, per_engine_labelvalues
+            histogram_ep_combine_max_wait, engine_0_labelvalues
         )
 
         histogram_request_time_per_output_token = self._histogram_cls(
