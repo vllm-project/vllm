@@ -21,6 +21,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheSpec,
     MambaSpec,
     MLAAttentionSpec,
+    SparseCacheRole,
 )
 from vllm.v1.kv_offload.base import CanonicalPageMapping, CopyRun
 
@@ -28,7 +29,7 @@ if TYPE_CHECKING:
     from vllm.config import VllmConfig
 
 # Version of the canonical byte format; bump on any layout change
-CANONICAL_FORMAT_VERSION = 2
+CANONICAL_FORMAT_VERSION = 3
 
 
 def canonical_format_id(kv_cache_layout: str) -> str:
@@ -273,18 +274,30 @@ def _layer_mapping(
     """Certified mapping for one layer at one rank, or None (fail closed)."""
     if not isinstance(spec, AttentionSpec):
         return None
+    if ctx.dcp_size > 1 and not spec.dcp_sharded:
+        return None
     bs = spec.block_size
     page = spec.real_page_size_bytes
     if ctx.cp_size > 1 and (ctx.interleave > bs or bs % ctx.interleave):
         return None
 
     if isinstance(spec, MLAAttentionSpec):
-        # TP-replicated latent; CP shards its tokens across the DCP groups
+        # TP-replicated latent; CP shards its tokens across the DCP groups.
+        # Sparse indexer pages pack all tokens' keys before their scales
+        # ([K_0..K_{bs-1}][S_0..S_{bs-1}]), so they are not uniform token rows
+        # and cannot be token-interleaved across CP ranks yet.
         if (
             spec.tokens_per_state != 1
             or page % bs
             or ctx.tp_size % ctx.dcp_size
             or spec.kv_quant_mode.is_per_token_head
+            or (
+                ctx.cp_size > 1
+                and (
+                    spec.cache_role is SparseCacheRole.INDEXER
+                    or spec.alignment is not None
+                )
+            )
         ):
             return None
         row = page // bs
@@ -294,7 +307,7 @@ def _layer_mapping(
             runs=_interleave_cp_tokens([ByteRegion(0, 0, row, row)], bs, ctx),
             num_writers=ctx.tp_size // ctx.dcp_size,
             writer_index=ctx.tp_rank // ctx.dcp_size,
-            parallelism_agnostic=ctx.cp_size == 1,
+            parallelism_agnostic=ctx.pcp_size == 1,
         )
 
     if spec.kv_quant_mode.is_per_token_head or not isinstance(kv_cache, torch.Tensor):
@@ -326,7 +339,7 @@ def _layer_mapping(
         runs=_interleave_cp_tokens(regions, bs, ctx),
         num_writers=replication // ctx.dcp_size,
         writer_index=(ctx.tp_rank % replication) // ctx.dcp_size,
-        parallelism_agnostic=ctx.cp_size == 1,
+        parallelism_agnostic=ctx.pcp_size == 1,
     )
 
 
