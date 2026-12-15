@@ -165,8 +165,15 @@ def test_mamba_decode_checkpoint_publication(
         DraftTokenIds([request.request_id], [draft_tokens])
     )
     decode = scheduler.schedule()
-    cache = scheduler.kv_cache_manager.block_pool.checkpoint_cache
-    assert not cache.nodes
+    # Probe the proposed continuation even if this step is later rejected.
+    probe = Request(
+        request_id="probe",
+        prompt_token_ids=[*request.all_token_ids, *draft_tokens, 42],
+        sampling_params=SamplingParams(max_tokens=1),
+        pooling_params=None,
+        block_hasher=get_request_block_hasher(block_size, sha256),
+    )
+    assert scheduler.kv_cache_manager.get_computed_blocks(probe)[1] == 0
     assert decode.num_scheduled_tokens[request.request_id] == 1 + num_speculative_tokens
     assert len(decode.scheduled_spec_decode_tokens.get(request.request_id, [])) == (
         num_speculative_tokens
@@ -204,16 +211,8 @@ def test_mamba_decode_checkpoint_publication(
         assert request.num_stale_output_tokens == 0
     else:
         assert request.num_computed_tokens == block_size - 1
-    probe = Request(
-        request_id="probe",
-        prompt_token_ids=list(request.all_token_ids),
-        sampling_params=SamplingParams(max_tokens=1),
-        pooling_params=None,
-        block_hasher=get_request_block_hasher(block_size, sha256),
-    )
     _, cached_tokens, _ = scheduler.kv_cache_manager.get_computed_blocks(probe)
     assert cached_tokens == (block_size if outcome in ("accepted", "finished") else 0)
-    assert len(cache.nodes) == cached_tokens // block_size
 
 
 def test_scheduled_encoder_input_stats_output_embeddings():
@@ -5229,6 +5228,49 @@ def test_priority_scheduling_mixed_priority_and_arrival():
     assert scheduled_req_ids == ["3", "2", "1", "0"]
 
 
+def test_priority_preemption_discards_unscheduled_prefix():
+    """A chunk removed from the batch must not extend the next cache hit."""
+    scheduler = create_scheduler(
+        enable_prefix_caching=True,
+        scheduling_policy="priority",
+        block_size=16,
+        max_num_batched_tokens=32,
+        max_model_len=128,
+        num_blocks=50,
+        long_prefill_token_threshold=16,
+        mamba_layer_config=SlidingWindowManager.layer_config(
+            AttentionSpec(
+                block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32
+            ),
+            sliding_window=4,
+        ),
+    )
+    (low,) = create_requests_with_priority(1, [5], num_tokens=81)
+    (high,) = create_requests_with_priority(1, [0], num_tokens=16, starting_idx=1)
+    for request in (low, high):
+        scheduler.add_request(request)
+        output = scheduler.schedule()
+        ids = list(output.num_scheduled_tokens)
+        scheduler.update_from_output(
+            output,
+            ModelRunnerOutput(
+                req_ids=ids,
+                sampled_token_ids=[[100] if i == high.request_id else [] for i in ids],
+            ),
+        )
+
+    assert low.num_computed_tokens == 48
+    # Only the low-priority chunk fits. Decode preempts it before it runs.
+    manager = scheduler.kv_cache_manager
+    pool = manager.block_pool
+    filler = pool.get_new_blocks(pool.get_num_free_blocks() - 2)
+    output = scheduler.schedule()
+    assert low.status == RequestStatus.PREEMPTED
+    assert low.request_id not in output.num_scheduled_tokens
+    assert manager.get_num_cached_tokens(low) <= 48
+    pool.free_blocks(filler)
+
+
 def test_priority_scheduling_preemption():
     """Test that under KV block pressure the scheduler preempts the
     lowest-priority *running* request, not the highest-priority one.
@@ -9696,7 +9738,7 @@ def test_hybrid_per_group_hit_divergence_with_connector(
         block_size=block_size,
         req_ids=["replay"],
     )
-    _, per_group_hits = manager.coordinator.find_longest_cache_hit_per_group(
+    _, per_group_hits = manager.coordinator.find_connector_cache_hits(
         replay.block_hashes, replay.num_tokens - 1
     )
     assert per_group_hits == (2 * block_size, 4 * block_size)  # diverged
@@ -9784,7 +9826,7 @@ def test_hybrid_fa_deeper_hit_respects_connector_lookup_policy(
         block_size=block_size,
         req_ids=["replay"],
     )
-    _, per_group_hits = manager.coordinator.find_longest_cache_hit_per_group(
+    _, per_group_hits = manager.coordinator.find_connector_cache_hits(
         replay.block_hashes, replay.num_tokens - 1
     )
     assert per_group_hits == (4 * block_size, 1 * block_size)  # FA deeper

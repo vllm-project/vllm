@@ -991,9 +991,7 @@ class UMBPStoreConnectorScheduler:
         observed_keys: set[str] = set()
         expanded_chains: dict[int, int] = {}
         visited_by_group: dict[int, int] = {}
-        unhashed = pool.get_num_uncached_free_blocks(self._lazy_target_blocks)
         walked: list[KVCacheBlock] = []
-        window_position: dict[int, int] = {}
         in_flight_keys = {
             key for event in self._store_events.values() for key in event.iter_keys()
         }
@@ -1021,11 +1019,8 @@ class UMBPStoreConnectorScheduler:
             candidates.append((block, key, group_id, block_hash))
 
         blocks = get_offload_candidates(pool, self._lazy_target_blocks)
-        for covered, block in enumerate(blocks):
-            if block.is_null or block.block_hash is None:
-                unhashed += 1
-                continue
-            window_position[block.block_id] = covered
+        for block in blocks:
+            assert block.block_hash is not None
             # Allocation moves this window nearly every step under load, so
             # most blocks were already resolved by an earlier scan.
             if settled.get(block.block_id) == block.block_hash:
@@ -1082,11 +1077,9 @@ class UMBPStoreConnectorScheduler:
                 add_candidate(prefix_block, key, group_id, block_hash)
 
         logger.debug(
-            "UMBP lazy scan target=%d free=%d unhashed=%d walked=%d "
-            "keys_by_group=%s candidates=%d",
+            "UMBP lazy scan target=%d free=%d walked=%d keys_by_group=%s candidates=%d",
             self._lazy_target_blocks,
             pool.get_num_free_blocks(),
-            unhashed,
             len(walked),
             tuple(sorted(visited_by_group.items())),
             len(candidates),
@@ -1121,11 +1114,9 @@ class UMBPStoreConnectorScheduler:
         plans, ok = self._lazy_plans_for_hits(candidates, hits)
         if ok:
             self._settle_lazy_blocks(walked)
-        window = sorted(
-            {plan.block_id for plan in plans} & window_position.keys(),
-            key=window_position.__getitem__,
-        )
-        return plans, tuple(window), ok
+        planned = {plan.block_id for plan in plans}
+        window = tuple(b.block_id for b in blocks if b.block_id in planned)
+        return plans, window, ok
 
     def _settle_lazy_blocks(self, walked: Sequence[KVCacheBlock]) -> None:
         """Mark walked blocks whose keys and prefix chain are all confirmed."""

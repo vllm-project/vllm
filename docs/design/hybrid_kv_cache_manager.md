@@ -166,7 +166,7 @@ For simplicity, we assume `block_size=1` in this section.
 
 The block pool uses a dict similar to `tuple(block_hash, group_id) -> block` to cache the full blocks. Each group can cache a different set of positions for the same request.
 
-A hybrid model can resume at a position only when every prefix-cacheable group has the blocks it needs there. The coordinator can index these positions as checkpoints as soon as the corresponding forward pass completes.
+A hybrid model can resume at a position only when every prefix-cacheable group has the blocks it needs there. The coordinator indexes these positions in `CheckpointCache`. It can publish a prompt checkpoint during scheduling so requests in the same batch can share the prefill. Decode checkpoints cover only tokens the model has computed and accepted.
 
 ### Case 0: full attention only models
 
@@ -199,7 +199,11 @@ A `CheckpointNode` records a token position, its parent and children, and the bl
 
 For example, with 16-token blocks and a two-block window, a checkpoint at 48 needs full attention from 0, window blocks from 16, and the Mamba state at 48. If the parent is at 32, the child adds just one block per group. A partial tail belongs to the child because it cannot inherit a complete block at that position.
 
-Lookup starts at the longest matching checkpoint. It can still check individual hashes beyond that point for a longer match or a shared prefix. Single-group full attention and sliding windows use direct lookup, as do long overlapping windows under dense retention.
+Lookup starts at the longest matching checkpoint. With sparse retention, two prompts can diverge inside a saved window. If full attention matches farther, vLLM checks that one shared boundary. It can resume there if existing checkpoints still hold all the required blocks. Otherwise, the match guides where to save a checkpoint during prefill.
+
+A connector that can supply missing state can also ask how far each group matches independently.
+
+Single-group full attention and sliding windows use direct block lookup, as do long overlapping windows under dense retention.
 
 For example, suppose two prompts share 48 tokens and the first request saved Mamba states at 32 and 64. The node at 64 covers the attention block ending at 48, but its state includes tokens where the prompts differ. The second request resumes at 32. The scheduler can use the match at 48 to save state there for a later request.
 
@@ -209,7 +213,7 @@ For example, suppose two prompts share 48 tokens and the first request saved Mam
 
 Live requests and transfers hold active references. Checkpoints hold separate cache references. An idle block can be recycled only once no checkpoint needs it.
 
-The allocator takes free blocks first. Under pressure, it retires checkpoints and reclaims idle blocks that lose their last cache reference. Removing an intermediate checkpoint passes the required full-attention history and overlapping window blocks to each surviving child. In the example below, B is protected while it has two children. Explicitly invalidating B's Mamba state still leaves C and D usable.
+The allocator takes free blocks first. Under pressure, it retires checkpoints and reclaims idle blocks that lose their last cache reference. Removing an intermediate checkpoint passes the required full-attention history and overlapping window blocks to each surviving child. In the example below, B stays out of the eviction queue while it has two children. If both children are in use, the allocator can reclaim B's idle Mamba state and leave C and D usable.
 
 ![After checkpoint B is invalidated, C and D inherit the shared attention blocks between A and B.](../assets/design/hybrid_kv_cache_manager/hybrid-prefix-eviction.png)
 

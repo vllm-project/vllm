@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-import weakref
 from collections import defaultdict
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
@@ -54,6 +53,11 @@ class SingleTypeKVCacheManager:
     block_table_token_alignment: ClassVar[int | None] = 128
 
     supports_fine_grained_hash_lookup: ClassVar[bool] = False
+
+    # Sparse retention skips intermediate prefill blocks. Some groups also
+    # need a checkpoint at each completed decode block before it is retired.
+    supports_sparse_retention: ClassVar[bool] = False
+    requires_decode_checkpoints: ClassVar[bool] = False
 
     # Whether worker-side KV cache zeroing applies to this manager's blocks.
     zeroes_new_blocks: ClassVar[bool] = True
@@ -578,12 +582,20 @@ class SingleTypeKVCacheManager:
         return pending_copies
 
     def get_cached_blocks(
-        self, request: Request, start_block: int, num_tokens: int
+        self,
+        block_hashes: list[BlockHash],
+        start_block: int,
+        num_tokens: int,
+        request: Request | None = None,
     ) -> list[KVCacheBlock] | None:
         """Return cached blocks covering this range, including a partial tail."""
         size = self.block_size
         hash_size = self.block_pool.hash_block_size
-        table = self.req_to_blocks.get(request.request_id, ())
+        table = (
+            self.req_to_blocks.get(request.request_id, ())
+            if request is not None
+            else ()
+        )
         blocks = []
         for i in range(start_block, cdiv(num_tokens, size)):
             end = (i + 1) * size
@@ -598,11 +610,23 @@ class SingleTypeKVCacheManager:
 
             # Partial tails, detached states and retired windows need a lookup.
             key = make_block_hash_with_group_id(
-                request.block_hashes[min(end, num_tokens) // hash_size - 1],
+                block_hashes[min(end, num_tokens) // hash_size - 1],
                 self.kv_cache_group_id,
             )
             block = self.block_pool.cached_block_hash_to_block.get_one_block(key)
-            if block is None:
+            # A complete attention block also backs a shorter prefix.
+            if (
+                block is None
+                and end > num_tokens
+                and end // hash_size <= len(block_hashes)
+                and isinstance(self, FullAttentionManager)
+            ):
+                key = make_block_hash_with_group_id(
+                    block_hashes[end // hash_size - 1], self.kv_cache_group_id
+                )
+                block = self.block_pool.cached_block_hash_to_block.get_one_block(key)
+            # A lookup can only borrow context held by existing checkpoints.
+            if block is None or (request is None and not block.cache_ref_cnt):
                 return None
             blocks.append(block)
         return blocks
@@ -992,6 +1016,8 @@ class RSWAManager(FullAttentionManager):
 
 
 class SlidingWindowManager(SingleTypeKVCacheManager):
+    supports_sparse_retention: ClassVar[bool] = True
+
     @dataclass(frozen=True, slots=True)
     class Params(SingleTypeKVCacheManager.Params):
         sliding_window: int
@@ -1635,6 +1661,8 @@ class MambaManager(SingleTypeKVCacheManager):
     """
 
     supports_fine_grained_hash_lookup: ClassVar[bool] = True
+    supports_sparse_retention: ClassVar[bool] = True
+    requires_decode_checkpoints: ClassVar[bool] = True
     zeroes_new_blocks: ClassVar[bool] = False
 
     @property
@@ -2449,8 +2477,6 @@ class HiSparseHostManager(FullAttentionManager):
             medium=MEDIUM_CPU,
             event_owner=device_pool,
         )
-        cache = device_pool.checkpoint_cache
-        cache.pools[self.kv_cache_group_id] = weakref.ref(self.block_pool)
         self._null_block = self.block_pool.null_block
 
     def take_pending_cow_copies(self) -> list[tuple[KVCacheBlock, KVCacheBlock]]:

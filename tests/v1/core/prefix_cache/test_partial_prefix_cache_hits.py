@@ -24,7 +24,7 @@ from vllm.v1.core.kv_cache_utils import (
     init_none_hash,
     resolve_cache_hit_alignment_tokens,
 )
-from vllm.v1.core.prefix_cache_lookup import find_group_cache_hit
+from vllm.v1.core.prefix_cache_lookup import find_longest_cache_hit
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.core.single_type_kv_cache_manager import (
     CircularBufferManager,
@@ -493,7 +493,7 @@ def test_hybrid_mamba_partial_tail_owner_uses_cow_on_continue(full_block_size):
 
     req0.num_computed_tokens = 6
     manager.coordinator.cache_checkpoints(req0)
-    cache = manager.block_pool.checkpoint_cache
+    cache = manager.coordinator.checkpoint_cache
     node = cache.nodes[partial_mamba_hash]
     req0.append_output_token_ids([3])
     new_blocks = manager.allocate_slots(req0, 1)
@@ -617,7 +617,7 @@ def test_internal_checkpoint_uses_partial_hash_lifecycle():
     assert partial_hit is not None
     assert partial_hit[0] is checkpoint_block
     assert checkpoint_block.block_hash_num_tokens == 112
-    assert checkpoint_block.cache_ref_cnt == 0
+    assert checkpoint_block.cache_ref_cnt == 1
     full_hash = request.block_hashes[96 // hash_block_size - 1]
     assert manager.block_pool.get_cached_block(full_hash, [1]) is None
     assert drain_boundary_state_offloads(manager) == {
@@ -628,15 +628,15 @@ def test_internal_checkpoint_uses_partial_hash_lifecycle():
     request.num_computed_tokens = request.num_tokens
     manager.coordinator.cache_checkpoints(request)
     assert checkpoint_block.cache_ref_cnt == 1
-    assert (
-        checkpoint_block.block_id
-        not in manager.block_pool.checkpoint_cache.eviction_order
-    )
     manager.free(request)
     manager.new_step_starts()
     replay = make_request("replay", list(range(120)), hash_block_size, sha256)
     _, num_computed, _ = manager.get_computed_blocks(replay)
     assert num_computed == 112
+    # The detached block must be reclaimed exactly once with its checkpoint.
+    pool = manager.block_pool
+    allocated = pool.get_new_blocks(pool.get_num_free_blocks())
+    assert sum(block is checkpoint_block for block in allocated) == 1
 
 
 def _resume_mid_block(retention_interval, prompt_len):
@@ -1844,7 +1844,7 @@ def test_hybrid_partial_hit_cow_target_starts_uncached():
     assert partial_mamba_block[0].block_hash_num_tokens == 6
 
 
-def test_hybrid_partial_hash_truncates_full_attention_hit_length():
+def test_partial_checkpoint_uses_full_block_without_reporting_partial_hash():
     hash_block_size = 2
     block_size = 2 * hash_block_size
     kv_cache_config = KVCacheConfig(
@@ -1912,6 +1912,9 @@ def test_hybrid_partial_hash_truncates_full_attention_hit_length():
         block_size=block_size,
     )
 
+    # Matching block hashes alone do not make a resumable checkpoint.
+    assert manager.get_computed_blocks(req)[1:] == (0, 10)
+    manager.coordinator.cache_checkpoints(req, prompt_end=10)
     manager.take_events()
     req.kv_cache_report_mode = "full"
     computed_blocks, num_computed, _ = manager.get_computed_blocks(req)
@@ -2026,12 +2029,14 @@ def test_full_attention_keeps_proven_partial_hash_boundary():
     req = make_request("0", [0, 0, 1, 1, 2, 2, 3, 3], hash_block_size, sha256)
 
     def find():
-        return find_group_cache_hit(
-            group,
-            pool,
+        return find_longest_cache_hit(
+            [group],
+            [],
             req.block_hashes,
             max_length=8,
-            alignment_tokens=hash_block_size,
+            alignment=hash_block_size,
+            num_request_tokens=req.num_tokens,
+            pools=[pool],
         )
 
     blocks = pool.get_new_blocks(2)
@@ -2043,7 +2048,7 @@ def test_full_attention_keeps_proven_partial_hash_boundary():
         block_size=block_size,
         kv_cache_group_id=0,
     )
-    hit_blocks, hit_length = find()
+    hit_blocks, hit_length, _ = find()
     assert (hit_length, len(hit_blocks[0])) == (8, 2)
 
     pool = BlockPool(
@@ -2068,7 +2073,7 @@ def test_full_attention_keeps_proven_partial_hash_boundary():
         )
         is not None
     )
-    hit_blocks, hit_length = find()
+    hit_blocks, hit_length, _ = find()
     assert (hit_length, len(hit_blocks[0])) == (6, 2)
 
 
@@ -2413,6 +2418,8 @@ def test_opted_out_scratch_group_keeps_partial_hash_hits():
     req1 = make_request("1", [0, 0, 1, 1, 2, 2, 3, 3], hash_block_size, sha256)
     _, num_computed, _ = manager.get_computed_blocks(req1)
     assert num_computed == 6
+    # An uncached circular buffer cannot cause divergent hits.
+    assert manager.get_computed_blocks_for_connector(req1)[1:] == (6, 0, False)
 
 
 def test_kpool_tail_supports_128_token_partial_hash_hits():
@@ -3012,18 +3019,18 @@ def test_partial_hit_defers_when_only_unmaterialized_full_attention_block_exists
     assert b1 is not None
     manager.evict_blocks({b1[0].block_id})
 
-    # Step 2: req1 starts from 0 and caches fresh block B3 at 7168.
+    # Recompute the shared boundary at 1024 using a fresh block B3 at 7168.
     shared_7500 = prefix_1024 + list(range(10000, 10000 + 6476))
     req1 = make_request("req1", shared_7500 + list(range(20000, 20500)), 128, sha256)
     req2 = make_request("req2", shared_7500 + list(range(30000, 30500)), 128, sha256)
 
     cb1, nc1, _ = manager.get_computed_blocks(req1)
     assert nc1 == 0
+    req1.shared_prefix_boundary = 1024
     assert manager.allocate_slots(req1, len(req1.all_token_ids), nc1, cb1) is not None
     b3 = manager.get_blocks("req1").blocks[0][0]
 
-    # req2 hits B3 in full-attn, truncated to Mamba's 1024; no materialized
-    # partial full-attn block exists at 1024, so req2 must defer.
+    # The new checkpoint uses B3, which is not materialized yet.
     cb2, nc2, _ = manager.get_computed_blocks(req2)
     assert nc2 == 1024
     assert cb2.blocks[0] == [b3]
@@ -3280,9 +3287,10 @@ def test_rollback_mamba_prefill_checkpoint_restores_pool_and_state():
     assert manager.estimate_cached_tokens(request) == 48
     ckpt_hash = request.block_hashes[48 // hash_block_size - 1]
     assert manager.block_pool.get_cached_block(ckpt_hash, [1]) is not None
-    assert ckpt_hash not in manager.block_pool.checkpoint_cache.nodes
+    assert ckpt_hash in manager.coordinator.checkpoint_cache.nodes
 
     manager.free(request)
+    assert ckpt_hash not in manager.coordinator.checkpoint_cache.nodes
     assert manager.block_pool.get_cached_block(ckpt_hash, [1]) is None
     assert manager.estimate_cached_tokens(request) == 0
     assert manager.take_boundary_state_offloads() == {}

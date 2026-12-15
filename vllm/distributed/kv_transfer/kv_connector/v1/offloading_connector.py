@@ -195,7 +195,7 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
         assert self._kv_cache_manager is not None
         coordinator = self._kv_cache_manager.coordinator
         assert isinstance(coordinator, HybridKVCacheCoordinator)
-        _, per_group_hits = coordinator.find_longest_cache_hit_per_group(
+        _, per_group_hits = coordinator.find_connector_cache_hits(
             request.block_hashes, request.num_tokens - 1
         )
         bound = min(per_group_hits[group_id] for group_id in self._bounding_group_ids)

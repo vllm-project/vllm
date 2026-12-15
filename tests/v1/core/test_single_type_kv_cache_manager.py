@@ -17,7 +17,7 @@ from vllm.v1.core.kv_cache_utils import (
     init_none_hash,
     make_block_hash_with_group_id,
 )
-from vllm.v1.core.prefix_cache_lookup import find_group_cache_hit
+from vllm.v1.core.prefix_cache_lookup import find_longest_cache_hit
 from vllm.v1.core.single_type_kv_cache_manager import (
     ChunkedLocalAttentionManager,
     CircularBufferManager,
@@ -505,13 +505,14 @@ def test_dflash_window_hit_needs_only_the_window_before_request_end(
 
     # The first draft of a 41-token request reads tokens 34..40, so the hit
     # needs drafter blocks from block 8 on, not the 10-token tail's block 7.
-    (blocks,), hit_length = find_group_cache_hit(
-        PrefixLookupGroup(new_dflash_window_layer().manager_config, block_size, [0]),
-        block_pool,
+    (blocks,), hit_length, _ = find_longest_cache_hit(
+        [],
+        [PrefixLookupGroup(new_dflash_window_layer().manager_config, block_size, [0])],
         block_hashes,
         max_length=max_length,
-        alignment_tokens=block_size,
+        alignment=block_size,
         num_request_tokens=41,
+        pools=[block_pool],
     )
 
     assert hit_length == num_hit_blocks * block_size
@@ -551,13 +552,14 @@ def test_dflash_window_sparse_retention_caches_only_what_a_replay_reads(
         for i, block_hash in enumerate(request.block_hashes)
         if block_pool.get_cached_block(block_hash, [0])
     ] == cached
-    _, hit_length = find_group_cache_hit(
-        PrefixLookupGroup(layer.manager_config, 4, [0]),
-        block_pool,
+    _, hit_length, _ = find_longest_cache_hit(
+        [],
+        [PrefixLookupGroup(layer.manager_config, 4, [0])],
         request.block_hashes,
         max_length=39,
-        alignment_tokens=4,
+        alignment=4,
         num_request_tokens=40,
+        pools=[block_pool],
     )
     assert hit_length == 36
 
@@ -800,12 +802,14 @@ def test_chunked_local_attention_possible_cached_prefix():
                     block_pool.blocks[i + 10],
                 )
 
-        (computed_blocks,), _ = find_group_cache_hit(
-            group,
-            block_pool,
+        (computed_blocks,), _, _ = find_longest_cache_hit(
+            [],
+            [group],
             block_hash_list,
             max_length=len(block_hash_list) * block_size + tail_token,
-            alignment_tokens=block_size,
+            alignment=block_size,
+            num_request_tokens=len(block_hash_list) * block_size + tail_token,
+            pools=[block_pool],
         )
         assert len(computed_blocks) == expect_length
 
@@ -863,12 +867,14 @@ def test_sliding_window_possible_cached_prefix():
                     block_pool.blocks[i + 10],
                 )
 
-        (computed_blocks,), _ = find_group_cache_hit(
-            group,
-            block_pool,
+        (computed_blocks,), _, _ = find_longest_cache_hit(
+            [],
+            [group],
             block_hash_list,
             max_length=len(block_hash_list) * block_size,
-            alignment_tokens=block_size,
+            alignment=block_size,
+            num_request_tokens=len(block_hash_list) * block_size,
+            pools=[block_pool],
         )
         assert len(computed_blocks) == expect_length
 
@@ -922,12 +928,14 @@ def test_sliding_window_cache_hit_with_finer_hash_alignment():
             make_block_hash_with_group_id(block_hash, 0), block
         )
 
-    computed_blocks, hit_length = find_group_cache_hit(
-        group,
-        block_pool,
+    computed_blocks, hit_length, _ = find_longest_cache_hit(
+        [],
+        [group],
         block_hashes,
         max_length=8,
-        alignment_tokens=hash_block_size,
+        alignment=hash_block_size,
+        num_request_tokens=8,
+        pools=[block_pool],
     )
 
     assert hit_length == 8

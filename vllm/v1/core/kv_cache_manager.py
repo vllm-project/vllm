@@ -173,6 +173,7 @@ class KVCacheManager:
             scheduler_block_size=scheduler_block_size,
             hash_block_size=hash_block_size,
             metrics_collector=self.metrics_collector,
+            enable_checkpoint_cache=self.enable_caching,
         )
         # One predicate, read by both sides of the feature, so the scheduler
         # cannot end a chunk at a junction the manager would refuse -- a refused
@@ -383,27 +384,9 @@ class KVCacheManager:
     def get_computed_blocks_for_connector(
         self, request: Request, max_cache_hit_length: int | None = None
     ) -> tuple[KVCacheBlocks, int, int, bool]:
-        """Local prefix-cache lookup for a request scheduled with a KV connector.
-
-        Hybrid (Mamba + full-attention) models can have per-group prefix hits
-        diverge under block pressure: the full-attention tail may be evicted
-        while a deeper Mamba state survives, or vice versa. Report the
-        full-attention hit as the local prefix - the connector transfers the
-        remaining suffix and the Mamba state is transferred unconditionally by
-        nixl's `_apply_prefix_caching` - and flag when that hit ran deeper
-        than a lagging group. Such a hit only has a valid Mamba state at its
-        boundary if the connector supplies it, so the caller must fall back to
-        `get_computed_blocks` to reconcile when no external tokens are found.
-
-        Non-hybrid models and already-convergent hits use `get_computed_blocks`.
-
-        Returns:
-            The `get_computed_blocks` triple (blocks, number of local computed
-            tokens, shared-prefix boundary) plus `hit_diverged`.
-
-        """
+        """Offer a longer attention hit if the connector can restore Mamba state."""
         coordinator = self.coordinator
-        full_context_groups = self.block_pool.checkpoint_cache.full_context_groups
+        full_context_groups = coordinator.full_context_groups
         if not (
             full_context_groups
             and isinstance(coordinator, HybridKVCacheCoordinator)
@@ -415,19 +398,23 @@ class KVCacheManager:
             return self.empty_kv_cache_blocks, 0, 0, False
 
         max_cache_hit_length = request.get_max_cache_hit_length(max_cache_hit_length)
-        computed, per_group_hits = coordinator.find_longest_cache_hit_per_group(
+        computed, per_group_hits = coordinator.find_connector_cache_hits(
             request.block_hashes, max_cache_hit_length, request.num_tokens
         )
         num_local = per_group_hits[full_context_groups[0].group_ids[0]]
-        if max(per_group_hits) > num_local:
-            # A lagging group hit deeper than full attention means its
-            # full-attention blocks were evicted; use the reconciled boundary
-            # that every group agrees on.
-            return *self.get_computed_blocks(request, max_cache_hit_length), False
-
-        blocks = self.create_kv_cache_blocks(computed)
-        # Per-group lookups do not detect an uncached shared prefix (boundary 0).
-        return blocks, num_local, 0, min(per_group_hits) < num_local
+        # The connector can supply missing Mamba state, but every attention
+        # group must already cover the local prefix, including its window.
+        diverged = False
+        for group in coordinator.attention_groups:
+            hit = per_group_hits[group.group_ids[0]]
+            if hit == num_local:
+                continue
+            if hit > num_local or not issubclass(group.manager_cls, MambaManager):
+                return *self.get_computed_blocks(request, max_cache_hit_length), False
+            diverged = True
+        if diverged:
+            return self.create_kv_cache_blocks(computed), num_local, 0, True
+        return *self.get_computed_blocks(request, max_cache_hit_length), False
 
     def allocate_slots(
         self,
@@ -660,7 +647,7 @@ class KVCacheManager:
         ):
             if num_new_computed_tokens:
                 end = num_local_computed_tokens // self.block_pool.hash_block_size
-                self.block_pool.checkpoint_cache.touch(request.block_hashes[end - 1])
+                self.coordinator.checkpoint_cache.touch(request.block_hashes[end - 1])
             # Append the new computed blocks to the request blocks until now to
             # avoid the case where the new blocks cannot be allocated.
             self.coordinator.allocate_new_computed_blocks(
@@ -704,7 +691,9 @@ class KVCacheManager:
             total_computed_tokens + num_new_tokens,
             request.num_tokens,
         )
-        self.coordinator.cache_blocks(request, num_tokens_to_cache)
+        self.coordinator.cache_blocks(
+            request, num_tokens_to_cache, start=num_local_computed_tokens
+        )
 
         return self.create_kv_cache_blocks(new_blocks)
 
@@ -872,6 +861,8 @@ class KVCacheManager:
         """
         if self.enable_caching:
             self.coordinator.cache_blocks(request, num_computed_tokens)
+            if request.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
+                self.coordinator.cache_checkpoints(request)
 
     def create_kv_cache_blocks(
         self, blocks: tuple[list[KVCacheBlock], ...]

@@ -2710,11 +2710,13 @@ class Scheduler(SchedulerInterface):
         req_indices = {
             req_id: i for i, req_id in enumerate(model_runner_output.req_ids)
         }
+        coordinator = self.kv_cache_manager.coordinator
         for req_id, num_tokens_scheduled in num_scheduled_tokens.items():
             assert num_tokens_scheduled > 0
             request = self.requests.get(req_id)
             output_is_stale = False
             if request is not None:
+                checkpoint_start = coordinator.get_checkpoint_start(request)
                 request.num_in_flight_tokens -= num_tokens_scheduled
                 # Drain any stale share (see _preempt_request) in lockstep.
                 if request.num_stale_output_tokens > 0:
@@ -2802,11 +2804,6 @@ class Scheduler(SchedulerInterface):
             prefill_stats = None
             watermarking = None
             status_before_stop = request.status
-            can_cache = (
-                self.kv_cache_manager.enable_caching
-                and not output_is_stale
-                and status_before_stop == RequestStatus.RUNNING
-            )
 
             # Check for stop and update request status.
             if new_token_ids:
@@ -2814,12 +2811,17 @@ class Scheduler(SchedulerInterface):
                 new_token_ids, stopped = self._update_request_with_output(
                     request, new_token_ids, is_stale=output_is_stale
                 )
-                if can_cache and (
-                    has_output_placeholders
-                    or self.num_spec_tokens > 0
-                    or (
-                        self.has_mamba_layers
-                        and not self.scheduler_config.async_scheduling
+                if (
+                    not output_is_stale
+                    and status_before_stop == RequestStatus.RUNNING
+                    and (
+                        has_output_placeholders
+                        or self.num_spec_tokens > 0
+                        or (
+                            self.has_mamba_layers
+                            and not self.scheduler_config.async_scheduling
+                            and self.cache_config.enable_prefix_caching
+                        )
                     )
                 ):
                     # Publish finalized states before retirement or completion.
@@ -2843,9 +2845,8 @@ class Scheduler(SchedulerInterface):
                 request.status = RequestStatus.FINISHED_STOPPED
                 stopped = True
 
-            # A prefill chunk can complete checkpoints without sampling a token.
-            if can_cache:
-                self.kv_cache_manager.coordinator.cache_checkpoints(request)
+            if not output_is_stale and status_before_stop == RequestStatus.RUNNING:
+                coordinator.cache_checkpoints(request, checkpoint_start)
 
             if new_token_ids and not self.structured_output_manager.accept_tokens(
                 request, new_token_ids
@@ -4132,7 +4133,6 @@ class Scheduler(SchedulerInterface):
             # This will cache the blocks iff caching is enabled.
             self.kv_cache_manager.cache_blocks(request, request.num_computed_tokens)
 
-        self.kv_cache_manager.coordinator.cache_checkpoints(request)
         # DSV41 SWA bounded replay recomputes the tail of a hit loaded without
         # its window, or of a failed load, which may have lost it; the replay
         # covers the last token. Otherwise a full prompt hit re-computes that
