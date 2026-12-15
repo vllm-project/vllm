@@ -31,16 +31,6 @@
    "error_contains": "[DONE]"
   },
   "known_gap": {
-   "python": {
-    "pr": "#64703",
-    "got": {
-     "success": true,
-     "itl": 2,
-     "text": "aaa",
-     "output_tokens": 3,
-     "prompt_len": 7
-    }
-   },
    "rust": {
     "pr": "#65301",
     "got": {
@@ -64,16 +54,6 @@
    "error_contains": "[DONE]"
   },
   "known_gap": {
-   "python": {
-    "pr": "#64703",
-    "got": {
-     "success": true,
-     "itl": 0,
-     "text": "a",
-     "output_tokens": 0,
-     "prompt_len": 100
-    }
-   },
    "rust": {
     "pr": "#65301",
     "got": {
@@ -124,16 +104,6 @@
    "error_contains": "generation failed"
   },
   "known_gap": {
-   "python": {
-    "pr": "#64703",
-    "got": {
-     "success": true,
-     "itl": 0,
-     "text": "a",
-     "output_tokens": 0,
-     "prompt_len": 100
-    }
-   },
    "rust": {
     "pr": "#65301",
     "got": {
@@ -570,16 +540,6 @@
    "error_contains": "[DONE]"
   },
   "known_gap": {
-   "python": {
-    "pr": "#64703",
-    "got": {
-     "success": true,
-     "itl": 2,
-     "text": "aaa",
-     "output_tokens": 3,
-     "prompt_len": 7
-    }
-   },
    "rust": {
     "pr": "#65301",
     "got": {
@@ -603,16 +563,6 @@
    "error_contains": "[DONE]"
   },
   "known_gap": {
-   "python": {
-    "pr": "#64703",
-    "got": {
-     "success": true,
-     "itl": 0,
-     "text": "a",
-     "output_tokens": 0,
-     "prompt_len": 100
-    }
-   },
    "rust": {
     "pr": "#65301",
     "got": {
@@ -663,16 +613,6 @@
    "error_contains": "generation failed"
   },
   "known_gap": {
-   "python": {
-    "pr": "#64703",
-    "got": {
-     "success": true,
-     "itl": 0,
-     "text": "a",
-     "output_tokens": 0,
-     "prompt_len": 100
-    }
-   },
    "rust": {
     "pr": "#65301",
     "got": {
