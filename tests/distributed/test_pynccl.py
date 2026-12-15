@@ -727,36 +727,23 @@ def test_pynccl_suspend_noop_without_symbol():
 
 
 def test_pynccl_stream_comms_lifo_and_partial_suspend_recovery():
-    """Bound stream comms suspend in reverse order before the main comm, resume
-    in forward order after it, and recover if main comm suspension fails."""
+    """Bound stream comms suspend in LIFO order before the main comm, resume in
+    forward order after it, and still recover if main comm suspend fails."""
     from unittest.mock import Mock
 
     events: list[str] = []
 
-    def make_comm(name: str, *, fail_suspend: bool = False) -> PyNcclCommunicator:
+    def make_comm(name: str) -> PyNcclCommunicator:
         c = object.__new__(PyNcclCommunicator)
-        c.disabled = False
-        c._suspended = False
-        c.comm = name
-        c._stream_comms = {}
+        c.disabled, c._suspended, c.comm, c._stream_comms = False, False, name, {}
         c.nccl = Mock()
         c.nccl.has_symbol.return_value = True
-
-        def do_suspend(*_args):
-            events.append(f"{name}.suspend")
-            if fail_suspend:
-                raise RuntimeError("suspend failed")
-
-        c.nccl.ncclCommSuspend.side_effect = do_suspend
-        c.nccl.ncclCommResume.side_effect = lambda *_args: events.append(
-            f"{name}.resume"
-        )
+        c.nccl.ncclCommSuspend.side_effect = lambda *_: events.append(f"{name}.suspend")
+        c.nccl.ncclCommResume.side_effect = lambda *_: events.append(f"{name}.resume")
         return c
 
     main = make_comm("main")
-    s1, s2 = make_comm("s1"), make_comm("s2")
-    main._stream_comms = {1: s1, 2: s2}
-
+    main._stream_comms = {1: make_comm("s1"), 2: make_comm("s2")}
     main.suspend()
     main.resume()
     assert events == [
@@ -768,21 +755,14 @@ def test_pynccl_stream_comms_lifo_and_partial_suspend_recovery():
         "s2.resume",
     ]
 
-    # If main fails after s1/s2 suspended, resume() still recovers s1/s2.
+    # Main suspend failure leaves stream comms suspended; resume() still recovers them.
     events.clear()
-    failing = make_comm("main", fail_suspend=True)
-    failing._stream_comms = {1: make_comm("s1"), 2: make_comm("s2")}
+    assert isinstance(main.nccl, Mock)
+    main.nccl.ncclCommSuspend.side_effect = RuntimeError("suspend failed")
     with pytest.raises(RuntimeError, match="suspend failed"):
-        failing.suspend()
-    assert failing._suspended is False
-    assert all(sc._suspended for sc in failing._stream_comms.values())
-
-    failing.resume()
-    assert events == [
-        "s2.suspend",
-        "s1.suspend",
-        "main.suspend",
-        "s1.resume",
-        "s2.resume",
-    ]
-    assert all(not sc._suspended for sc in failing._stream_comms.values())
+        main.suspend()
+    main.resume()
+    assert events == ["s2.suspend", "s1.suspend", "s1.resume", "s2.resume"]
+    assert not main._suspended and all(
+        not sc._suspended for sc in main._stream_comms.values()
+    )

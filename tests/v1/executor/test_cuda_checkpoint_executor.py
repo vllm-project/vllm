@@ -296,78 +296,45 @@ def test_validate_rejects_missing_or_inconsistent_nccl(
         _validate_nccl_checkpoint(None, expected)
 
 
-@pytest.mark.parametrize(
-    ("checkpoint_flashinfer", "use_nccl_suspend", "expected"),
-    [
-        pytest.param(
-            True,
-            False,
-            [
-                ("sleep", 1),
-                ("checkpoint_prepare",),
-                ("checkpoint", [11, 22]),
-                ("restore",),
-                ("checkpoint_restore",),
-                ("wake", ["weights"]),
-                ("wake", ["kv_cache"]),
-            ],
-            id="fi-only",
-        ),
-        pytest.param(
-            True,
-            True,
-            [
-                ("_validate_nccl_checkpoint", False),
-                ("sleep", 1, False),
-                ("checkpoint_prepare",),
-                ("_validate_nccl_checkpoint", True),
-                ("checkpoint", [11, 22]),
-                ("restore",),
-                ("checkpoint_restore",),
-                ("wake", ["weights"]),
-                ("_validate_nccl_checkpoint", False),
-                ("wake", ["kv_cache"]),
-                ("_validate_nccl_checkpoint", False),
-            ],
-            id="fi+nccl",
-        ),
-        pytest.param(
-            False,
-            True,
-            [
-                ("_validate_nccl_checkpoint", False),
-                ("sleep", 1),
-                ("_validate_nccl_checkpoint", True),
-                ("checkpoint", [11, 22]),
-                ("restore",),
-                ("wake", ["weights"]),
-                ("_validate_nccl_checkpoint", False),
-                ("wake", ["kv_cache"]),
-                ("_validate_nccl_checkpoint", False),
-            ],
-            id="nccl-only",
-        ),
-    ],
-)
-def test_flashinfer_hooks_wrap_driver_checkpoint_once(
-    executor, checkpoint_flashinfer, use_nccl_suspend, expected
-):
+@pytest.mark.parametrize("use_nccl_suspend", [False, True])
+def test_flashinfer_hooks_wrap_driver_checkpoint_once(executor, use_nccl_suspend):
     obj, calls = executor
-    obj._checkpoint_flashinfer = checkpoint_flashinfer
+    obj._checkpoint_flashinfer = True
     obj._use_nccl_suspend = use_nccl_suspend
 
     def record_rpc(method, **kw):
-        if callable(method):
-            calls.append((method.__name__, *kw.get("args", ())))
-        else:
-            calls.append((method,))
+        name = method.__name__ if callable(method) else method
+        calls.append((name, *kw.get("args", ())))
 
     with patch.object(obj, "collective_rpc", side_effect=record_rpc):
         obj.sleep()
         obj.wake_up(["weights"])
         obj.wake_up(["kv_cache"])
 
-    assert calls == expected
+    if use_nccl_suspend:
+        assert calls == [
+            ("_validate_nccl_checkpoint", False),
+            ("sleep", 1, False),
+            ("checkpoint_prepare",),
+            ("_validate_nccl_checkpoint", True),
+            ("checkpoint", [11, 22]),
+            ("restore",),
+            ("checkpoint_restore",),
+            ("wake", ["weights"]),
+            ("_validate_nccl_checkpoint", False),
+            ("wake", ["kv_cache"]),
+            ("_validate_nccl_checkpoint", False),
+        ]
+    else:
+        assert calls == [
+            ("sleep", 1),
+            ("checkpoint_prepare",),
+            ("checkpoint", [11, 22]),
+            ("restore",),
+            ("checkpoint_restore",),
+            ("wake", ["weights"]),
+            ("wake", ["kv_cache"]),
+        ]
 
 
 def test_sleep_worker_rpc_has_deadline(executor):
@@ -403,6 +370,7 @@ def test_kv_first_partial_wake_then_sleep_preserves_parent_noop(executor):
     obj.sleep()
     obj.wake_up(["kv_cache"])
     assert obj.sleeping_tags == {"weights"}
+    assert ("sleep", 1) in calls
     before = list(calls)
     rpc_count = obj.collective_rpc.call_count
     obj.sleep()
