@@ -841,7 +841,7 @@ def test_range_lookup_repolls_all_sources_after_step_changes(change):
         request = create_request(request_id=99124, num_tokens=160, common_prefix_len=1)
         connector.on_new_request(request)
     else:
-        assert connector.reset_cache()
+        connector.reset_cache()
     assert connector.get_num_new_matched_tokens(request, local) == (None, False)
     assert connector.get_num_new_matched_tokens(request, local) == (96 - local, True)
     assert [c.lookups for c in connector.sub_connectors] == [

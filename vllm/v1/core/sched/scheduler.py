@@ -3809,12 +3809,12 @@ class Scheduler(SchedulerInterface):
 
         if not reset_successful or connector_successful is False:
             return False
-        if connector_successful is None:
-            return None
 
         if self.aux_output_connector is not None:
             self.aux_output_connector.reset(clear_dropped=self.connector is None)
 
+        if connector_successful is None:
+            return None
         return True
 
     def reset_connector_cache(self) -> bool | None:
@@ -3831,8 +3831,10 @@ class Scheduler(SchedulerInterface):
             return True
 
         result = self.connector.reset_cache()
-        if result is not True:
-            return result
+        if result is False:
+            return False
+        if result is None:
+            return None
 
         if self.collect_stats:
             assert self.connector_prefix_cache_stats is not None
