@@ -1,17 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Build ``synthetic_acceptance_rates`` from a drafter's measured acceptance.
+"""Build `synthetic_acceptance_rates` from a drafter's measured acceptance.
 
-``synthetic_acceptance_length`` resolves a target mean to the minimum-variance
+`synthetic_acceptance_length` resolves a target mean to the minimum-variance
 schedule, so the drafter commits a nearly constant number of tokens per step. A
 benchmark reading a latency distribution rather than a throughput number wants
 the measured shape instead.
 
-Input is either ``acceptance_histogram`` from
-``--per-request-spec-decode-metrics summary`` (index ``j`` counts steps accepting
-exactly ``j`` draft tokens, so the survival function is a suffix sum), or the
-``Per-position acceptance rate`` field in a server log, which is already the
-unconditional survival function ``synthetic_acceptance_rates`` expects.
+Input is either `acceptance_histogram` from
+`--per-request-spec-decode-metrics summary` (index `j` counts steps accepting
+exactly `j` draft tokens, so the survival function is a suffix sum), or the
+`Per-position acceptance rate` field in a server log, which is already the
+unconditional survival function `synthetic_acceptance_rates` expects.
 
 Usage:
     python spec_acceptance_rates.py --log server.log
