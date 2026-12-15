@@ -196,19 +196,20 @@ def make_async_eplb_state(
     four experts. The weight row of an expert is `(model, layer, expert)`.
 
     Counts the plans and records the `(model, layer)` of every transfer and
-    apply. One in `run.fail_transfer` or `run.fail_apply` raises instead. A
-    transfer sets `run.at_gate` and waits for `run.gate`.
+    apply. One in `run.fail_apply` raises instead, and one in `run.fail_transfer`
+    raises once, after the transfer. One in `run.gated` ends only after
+    `run.gate` is set; it sets `run.at_gate` first.
     """
     run = SimpleNamespace(
         transfers=[],
         applied=[],
         fail_transfer=set(),
         fail_apply=set(),
+        gated=set(),
         num_plans=0,
         gate=threading.Event(),
         at_gate=threading.Event(),
     )
-    run.gate.set()
     rebalance_experts = EplbPolicyProcess.rebalance_experts
 
     def counted_rebalance_experts(*args):
@@ -217,13 +218,15 @@ def make_async_eplb_state(
 
     def gated_transfer_layer(*, expert_weights, **kwargs):
         layer = tuple(expert_weights[0][0, :2].tolist())
-        run.at_gate.set()
-        assert run.gate.wait(ASYNC_JOB_TIMEOUT_S)
         metadata = transfer_layer(expert_weights=expert_weights, **kwargs)
-        # Only now, because a peer would wait for this rank in the transfer.
-        if layer in run.fail_transfer:
-            raise RuntimeError(f"injected transfer failure at {layer}")
         run.transfers.append(layer)
+        # Only now, because a peer would wait for this rank in the transfer.
+        if layer in run.gated:
+            run.at_gate.set()
+            assert run.gate.wait(ASYNC_JOB_TIMEOUT_S)
+        if layer in run.fail_transfer:
+            run.fail_transfer.remove(layer)
+            raise RuntimeError(f"injected transfer failure at {layer}")
         return metadata
 
     def recorded_move_from_buffer(*, expert_weights, **kwargs):
@@ -286,12 +289,17 @@ def async_cycle_running(state) -> bool:
     return state.async_runner.cycle_running
 
 
-def finish_async_cycle(state) -> None:
-    """Step until the running async cycle has applied every layer."""
+def step_until(state, condition) -> None:
+    """Run forwards and steps until the condition holds."""
     deadline = time.monotonic() + ASYNC_JOB_TIMEOUT_S
-    while async_cycle_running(state):
+    while not condition():
         assert time.monotonic() < deadline, "async EPLB job hung"
         run_forward(state)
         state.step()
         time.sleep(0.001)
+
+
+def finish_async_cycle(state) -> None:
+    """Step until the running async cycle has applied every layer."""
+    step_until(state, lambda: not async_cycle_running(state))
     run_forward(state)

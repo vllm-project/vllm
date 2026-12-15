@@ -36,7 +36,13 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
-AsyncEplbJob = Callable[[torch.Stream], Any]
+
+class AsyncEplbError(RuntimeError):
+    """Raised on every EP rank; caused by this rank's own error, if any."""
+
+    def __init__(self, failed: torch.Tensor) -> None:
+        self.ranks: list[int] = failed.nonzero().flatten().tolist()
+        super().__init__(f"EP ranks {self.ranks} failed; see their logs for the cause")
 
 
 class AsyncEplbExecutor:
@@ -50,7 +56,7 @@ class AsyncEplbExecutor:
 
     def __init__(self, device_index: int, rank: int) -> None:
         self._rank = rank
-        self._jobs: queue.SimpleQueue[tuple[Future, AsyncEplbJob] | None] = (
+        self._jobs: queue.SimpleQueue[tuple[Future, str, Callable[..., Any]] | None] = (
             queue.SimpleQueue()
         )
         self.thread = threading.Thread(
@@ -58,9 +64,10 @@ class AsyncEplbExecutor:
         )
         self.thread.start()
 
-    def submit(self, job: AsyncEplbJob) -> Future:
+    def submit(self, name: str, fn: Callable[..., Any], **kwargs: Any) -> Future:
+        """Queue `fn(stream, **kwargs)`; `name` is for the log if it raises."""
         future: Future = Future()
-        self._jobs.put((future, job))
+        self._jobs.put((future, name, partial(fn, **kwargs)))
         return future
 
     def shutdown(self, timeout: float | None) -> None:
@@ -77,7 +84,7 @@ class AsyncEplbExecutor:
     def _run(self, device_index: int) -> None:
         stream: torch.Stream | None = None
         while (item := self._jobs.get()) is not None:
-            future, job = item
+            future, name, job = item
             try:
                 if stream is None:
                     torch.accelerator.set_device_index(device_index)
@@ -85,7 +92,9 @@ class AsyncEplbExecutor:
                     stream = torch.Stream(device=device)
                 future.set_result(job(stream))
             except BaseException as exc:
-                logger.exception("Async EPLB job failed (Rank %d)", self._rank)
+                logger.exception(
+                    "Async EPLB stopped in %s (EP rank %d)", name, self._rank
+                )
                 future.set_exception(exc)
             # Do not keep the finished job's inputs alive while waiting.
             del item, future, job
@@ -289,7 +298,8 @@ class AsyncEplbRunner:
             error = self.apply_error = exc
         stop, cpu_group = self._stop, get_eplb_group().cpu_group
         apply_vote = running.apply_vote = self._executor.submit(
-            lambda stream: _any_rank_stopped(stop, cpu_group, error)
+            f"the apply of layer {layer_idx} of {model_state.model_name}",
+            lambda stream: _any_rank_stopped(stop, cpu_group, error),
         )
         if running.layers_left:
             self._submit_job(running, result.plan, main_stream_done, error)
@@ -308,15 +318,16 @@ class AsyncEplbRunner:
         for it.
         """
         model_state, layer_idx, stats = running.layers_left[0]
-        apply_vote = running.apply_vote
         if stats is not None:
             # The job of a model's first layer computes the plan.
             plan = None
             running.start_time = time.perf_counter()
         # Bound now: FT recovery replaces the group's cpu_group in place.
         eplb_group = get_eplb_group()
-        transfer = partial(
+        running.job = self._executor.submit(
+            f"the transfer of layer {layer_idx} of {model_state.model_name}",
             transfer_layer_to_buffer,
+            apply_vote=running.apply_vote,
             plan=plan,
             policy=self._policy,
             eplb_stats=stats,
@@ -333,39 +344,37 @@ class AsyncEplbRunner:
             error=error,
         )
 
-        def job(stream: torch.Stream) -> AsyncEplbLayerResult | None:
-            # The vote has run before this job; if it failed, so does the job.
-            if apply_vote is not None and apply_vote.result():
-                return None
-            return transfer(stream)
-
-        running.job = self._executor.submit(job)
-
     def _all_ranks_done(self, running: Running) -> bool:
         """All-reduce over the EP ranks; raises on every rank if a job failed on
         any rank.
         """
         done = running.job.done()
         error = running.job.exception() if done else None
-        flags = torch.tensor(
-            (int(error is not None), int(not done)), dtype=torch.int32, device="cpu"
-        )
-        # cpu_all_reduce_ only sums, so count failed and busy ranks.
-        get_ep_group().cpu_all_reduce_(flags)
-        num_failed, num_busy = flags.tolist()
-        if num_failed:
+        ep_group = get_ep_group()
+        # One row per rank, because cpu_all_reduce_ only sums.
+        flags = torch.zeros(ep_group.world_size, 2, dtype=torch.int32, device="cpu")
+        if isinstance(error, AsyncEplbError):
+            # The ranks whose error made this job fail.
+            flags[error.ranks, 0] = 1
+        elif error is not None:
+            flags[ep_group.rank_in_group, 0] = 1
+        flags[ep_group.rank_in_group, 1] = int(not done)
+        ep_group.cpu_all_reduce_(flags)
+        failed, busy = flags.T
+        if failed.any():
+            if not isinstance(error, AsyncEplbError):
+                cause, error = error, AsyncEplbError(failed)
+                error.__cause__ = cause
             self._fail(error)
-        return num_busy == 0
+        return not busy.any()
 
-    def _fail(self, cause: BaseException | None) -> NoReturn:
-        self._state = Failed(cause or RuntimeError("Async EPLB failed on another rank"))
+    def _fail(self, cause: BaseException) -> NoReturn:
+        self._state = Failed(cause)
         self._raise(self._state)
 
     def _raise(self, failed: Failed) -> NoReturn:
         # A new exception each time, so that tracebacks do not pile up.
-        raise RuntimeError(
-            "Async EPLB worker failed on at least one rank; see the worker logs."
-        ) from failed.cause
+        raise RuntimeError(f"Async EPLB stopped: {failed.cause}") from failed.cause
 
 
 def _plan(
@@ -415,19 +424,15 @@ def _any_rank_stopped(
     # current; the peers' jobs return here too once the group is replaced.
     if stop.is_set() and ep_cpu_group is not get_eplb_group().cpu_group:
         return True
-    flags = torch.tensor(
-        (int(stop.is_set()), int(error is not None)),
-        dtype=torch.int32,
-        device="cpu",
-    )
+    flags = torch.zeros(ep_cpu_group.size(), 2, dtype=torch.int32, device="cpu")
+    flags[ep_cpu_group.rank(), 0] = int(stop.is_set())
+    flags[ep_cpu_group.rank(), 1] = int(error is not None)
     torch.distributed.all_reduce(flags, group=ep_cpu_group)
-    num_stopped, num_failed = flags.tolist()
-    if num_stopped:
+    stopped, failed = flags.T
+    if stopped.any():
         return True
-    if error is not None:
-        raise error
-    if num_failed:
-        raise RuntimeError("Async EPLB failed on another rank before the transfer")
+    if failed.any():
+        raise AsyncEplbError(failed) from error
     return False
 
 
@@ -448,6 +453,7 @@ def transfer_layer_to_buffer(
     stop: threading.Event,
     main_stream_done: torch.Event | None,
     error: Exception | None,
+    apply_vote: Future | None = None,
 ) -> AsyncEplbLayerResult | None:
     """Fetch the new experts of one layer into `expert_buffer`.
 
@@ -456,6 +462,10 @@ def transfer_layer_to_buffer(
     Returns None without transferring if `stop` is set on any rank; raises on
     every rank if any has an `error`, even one from before this job.
     """
+    # The vote has run before this job. If it failed, the main thread raises and
+    # never reads this job.
+    if apply_vote is not None and (apply_vote.exception() or apply_vote.result()):
+        return None
     layer_weights: Sequence[torch.Tensor] = ()
     if error is None:
         try:

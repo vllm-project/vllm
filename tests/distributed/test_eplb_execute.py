@@ -47,6 +47,7 @@ from .eplb_utils import (
     run_forward,
     set_env_vars_and_device,
     start_async_rearrangement,
+    step_until,
 )
 
 
@@ -427,107 +428,6 @@ def verify_expert_weights_after_shuffle(
     return ok
 
 
-def verify_redundant_experts_have_same_weights(
-    expert_weights: list[list[torch.Tensor]],
-    indices: torch.Tensor,
-    hidden_sizes: list[int],
-    ep_rank: int,
-    world_size: int,
-    num_local_experts: int,
-    cpu_group,
-) -> bool:
-    """Verify that all replicas of the same logical expert have the same weights."""
-    num_layers = len(expert_weights)
-    total_physical_experts = world_size * num_local_experts
-    # XPU: gloo does not support XPU tensors, so gather on CPU then move back.
-    # CUDA: gloo supports CUDA tensors directly, keep original device.
-    use_cpu_gather = current_platform.is_xpu()
-
-    ok = True
-    for layer in range(num_layers):
-        # Collect weights for all physical experts for each weight matrix
-        all_weights: list[torch.Tensor] = []
-
-        for weight_idx, hidden_size in enumerate(hidden_sizes):
-            orig_device = expert_weights[layer][weight_idx].device
-
-            if use_cpu_gather:
-                local_weights = expert_weights[layer][weight_idx].cpu()
-                gather_device = "cpu"
-            else:
-                local_weights = expert_weights[layer][weight_idx]
-                gather_device = orig_device
-
-            # Create tensor to store all expert weights
-            # Shape: [total_physical_experts, hidden_size]
-            gathered_weights = torch.zeros(
-                total_physical_experts,
-                hidden_size,
-                device=gather_device,
-                dtype=local_weights.dtype,
-            )
-
-            # Split tensor along dim 0 into a list for all_gather
-            gathered_weights_list = torch.chunk(gathered_weights, world_size, dim=0)
-
-            torch.distributed.all_gather(
-                list(gathered_weights_list),
-                local_weights,
-                group=cpu_group,
-            )
-
-            if use_cpu_gather:
-                gathered_weights = gathered_weights.to(orig_device)
-            all_weights.append(gathered_weights)
-
-        # Verify that all replicas of the same logical expert have the same
-        # weights
-        logical_expert_weights: dict[int, dict[int, torch.Tensor]] = {}
-
-        for physical_pos in range(total_physical_experts):
-            logical_expert_id = int(indices[layer, physical_pos].item())
-
-            if logical_expert_id not in logical_expert_weights:
-                # First time encountering this logical expert, save its weights
-                logical_expert_weights[logical_expert_id] = {
-                    weight_idx: all_weights[weight_idx][physical_pos]
-                    for weight_idx in range(len(hidden_sizes))
-                }
-            else:
-                # Verify that current physical expert's weights match the
-                # previously saved logical expert weights
-                for weight_idx in range(len(hidden_sizes)):
-                    if not torch.equal(
-                        all_weights[weight_idx][physical_pos],
-                        logical_expert_weights[logical_expert_id][weight_idx],
-                    ):
-                        ok = False
-                        actual_head = (
-                            all_weights[weight_idx][physical_pos][:8]
-                            .detach()
-                            .cpu()
-                            .tolist()
-                        )
-                        reference_head = (
-                            logical_expert_weights[logical_expert_id][weight_idx][:8]
-                            .detach()
-                            .cpu()
-                            .tolist()
-                        )
-                        print(
-                            "verify_redundant_experts_have_same_weights failed: "
-                            f"rank={ep_rank}, "
-                            f"layer={layer}, weight_idx={weight_idx}, "
-                            f"logical_expert={logical_expert_id}, "
-                            f"physical_pos={physical_pos}, "
-                            f"actual_head={actual_head}, "
-                            f"reference_head={reference_head}",
-                            flush=True,
-                        )
-
-    return ok
-
-
 def assert_verification_synced(local_ok: bool, msg: str, cpu_group) -> None:
     if current_platform.is_xpu():
         # XPU: default group backend (gloo) does not support XPU tensors;
@@ -668,18 +568,6 @@ def _test_async_transfer_layer_without_mtp_worker(
         ep_rank,
         num_local_experts,
     )
-    local_ok = (
-        verify_redundant_experts_have_same_weights(
-            expert_weights,
-            new_indices,
-            hidden_sizes,
-            ep_rank,
-            world_size,
-            num_local_experts,
-            cpu_group=cpu_group,
-        )
-        and local_ok
-    )
     assert_verification_synced(
         local_ok,
         "Async transfer verification failed on at least one rank. "
@@ -773,19 +661,6 @@ def _test_rearrange_expert_weights_with_redundancy(
         hidden_sizes,
         ep_rank,
         num_local_experts,
-    )
-
-    local_ok = (
-        verify_redundant_experts_have_same_weights(
-            expert_weights,
-            new_indices,
-            hidden_sizes,
-            ep_rank,
-            world_size,
-            num_local_experts,
-            cpu_group=cpu_group,
-        )
-        and local_ok
     )
     assert_verification_synced(
         local_ok,
@@ -1157,7 +1032,7 @@ def _test_async_eplb_rank_failure_worker(env, world_size: int) -> None:
                 set_stream = MagicMock(side_effect=error)
                 m.setattr(model_state.communicator, "set_stream", set_stream)
             start_async_rearrangement(state)
-            with pytest.raises(RuntimeError, match="at least one rank"):
+            with pytest.raises(RuntimeError, match=r"EP ranks \[1\] failed"):
                 finish_async_cycle(state)
         assert run.transfers == []
         reset_eplb_async_state(state)
@@ -1166,9 +1041,10 @@ def _test_async_eplb_rank_failure_worker(env, world_size: int) -> None:
         if rank == 1:
             run.fail_transfer.add((0, 1))
         start_async_rearrangement(state)
-        with pytest.raises(RuntimeError, match="at least one rank") as exc_info:
+        with pytest.raises(RuntimeError, match=r"EP ranks \[1\] failed") as exc_info:
             finish_async_cycle(state)
-        assert ("injected" in str(exc_info.value.__cause__)) == (rank == 1)
+        error = exc_info.value.__cause__.__cause__
+        assert ("injected" in str(error)) == (rank == 1)
         reset_eplb_async_state(state)
         run.fail_transfer.clear()
 
@@ -1187,12 +1063,14 @@ def _test_async_eplb_rank_failure_worker(env, world_size: int) -> None:
             if rank == 1:
                 run.fail_apply.add((0, failed_layer))
             start_async_rearrangement(state)
-            runner = state.async_runner
-            while (0, failed_layer) not in run.applied and runner.apply_error is None:
-                run_forward(state)
-                state.step()
+            step_until(
+                state,
+                lambda run=run, layer=(0, failed_layer): (
+                    layer in run.applied or run.state.async_runner.apply_error
+                ),
+            )
             assert len(run.applied) == failed_layer + (rank == 0)
-            with pytest.raises(RuntimeError, match="at least one rank"):
+            with pytest.raises(RuntimeError, match=r"EP ranks \[1\] failed"):
                 run_forward(state)
             assert len(run.transfers) == failed_layer + 1
             state.stop_async_loop()

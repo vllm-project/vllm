@@ -14,7 +14,7 @@ steps:
   - tests/distributed/test_eplb_migration_scheduler.py
   - tests/distributed/test_eplb_utils.py
   - tests/distributed/eplb_utils.py
-  - vllm/v1/worker/sentinel/eplb_redistribute.py
+  - vllm/v1/worker/sentinel
   - tests/distributed/test_eplb_extension_hooks.py
   - vllm/config/parallel.py
   - vllm/platforms/interface.py
