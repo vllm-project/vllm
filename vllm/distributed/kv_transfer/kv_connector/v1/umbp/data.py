@@ -87,10 +87,10 @@ def tp_replicated_group_ids(
     return frozenset(
         group_id
         for group_id in config.prefix_cacheable_group_ids
-        if (group := config.kv_cache_groups[group_id]).distinct_specs
+        if (specs := config.global_kv_cache_groups[group_id].kv_cache_specs)
         and all(
             isinstance(spec, AttentionSpec) and spec.max_tp_shards == 1
-            for spec in group.distinct_specs
+            for spec in specs.values()
         )
     )
 

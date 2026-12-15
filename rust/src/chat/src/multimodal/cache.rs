@@ -5,7 +5,6 @@
 
 use std::collections::{HashMap, hash_map::Entry};
 use std::future::Future;
-use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex};
 
 use itertools::izip;
@@ -15,9 +14,10 @@ use vllm_engine_core_client::protocol::dtype::ModelDtype;
 #[cfg(test)]
 use vllm_engine_core_client::protocol::multimodal::MmKwargsItem;
 
+#[cfg(test)]
+use super::MmProcessorCache;
 use super::{
-    MmCacheItem, MmProcessorCache, MultimodalModelInfo, PreparedItem, PreparedMedia,
-    ResolvedPlaceholder,
+    MmCacheItem, MmCachePins, MultimodalModelInfo, PreparedItem, PreparedMedia, ResolvedPlaceholder,
 };
 use crate::error::Result;
 
@@ -113,49 +113,45 @@ impl Drop for InFlightClaim {
     }
 }
 
-fn drain_shm_hits(
-    cache: &MmProcessorCache,
+fn fill_slots(
+    key: String,
+    MmCacheItem { data, replacement }: MmCacheItem,
+    indices: &[usize],
+    slots: &mut [Option<(Arc<PromptReplacement>, PreparedItem)>],
+) {
+    let item = PreparedItem { data, mm_hash: key };
+    let (&first, rest) = indices.split_first().expect("non-empty indices");
+    for &index in rest {
+        slots[index] = Some((Arc::clone(&replacement), item.clone()));
+    }
+    slots[first] = Some((replacement, item));
+}
+
+fn try_fill_shm_hit(
+    cache: &MmCachePins,
     key: &str,
-    indices: &mut Vec<usize>,
+    indices: &[usize],
     slots: &mut [Option<(Arc<PromptReplacement>, PreparedItem)>],
 ) -> bool {
-    while let Some(&index) = indices.last() {
-        let Some(MmCacheItem { data, replacement }) = cache.get_cached(key) else {
-            return false;
-        };
-        indices.pop();
-        slots[index] = Some((
-            replacement,
-            PreparedItem {
-                data,
-                mm_hash: key.to_owned(),
-            },
-        ));
-    }
+    let Some(entry) = cache.get_cached(key) else {
+        return false;
+    };
+    fill_slots(key.to_owned(), entry, indices, slots);
     true
 }
 
 fn store_and_fill_slots(
-    cache: Option<&MmProcessorCache>,
+    cache: Option<&MmCachePins>,
     key: String,
     entry: MmCacheItem,
-    indices: Vec<usize>,
+    indices: &[usize],
     slots: &mut [Option<(Arc<PromptReplacement>, PreparedItem)>],
 ) {
-    let MmCacheItem { data, replacement } = match cache {
-        Some(cache) => {
-            let occurrences = NonZeroUsize::new(indices.len()).expect("non-empty indices");
-            cache.put_or_inline(&key, entry, occurrences)
-        }
+    let entry = match cache {
+        Some(cache) => cache.put_or_inline(&key, entry),
         None => entry,
     };
-    let item = PreparedItem { data, mm_hash: key };
-    let mut indices = indices.into_iter();
-    let first = indices.next().expect("non-empty indices");
-    for index in indices {
-        slots[index] = Some((Arc::clone(&replacement), item.clone()));
-    }
-    slots[first] = Some((replacement, item));
+    fill_slots(key, entry, indices, slots);
 }
 
 impl MultimodalModelInfo {
@@ -172,8 +168,8 @@ impl MultimodalModelInfo {
     pub(super) fn mm_cache_for<'a>(
         &self,
         modality: Modality,
-        cache: Option<&'a MmProcessorCache>,
-    ) -> Option<&'a MmProcessorCache> {
+        cache: Option<&'a MmCachePins>,
+    ) -> Option<&'a MmCachePins> {
         self.is_item_cacheable(modality).then_some(cache?)
     }
 
@@ -185,7 +181,7 @@ impl MultimodalModelInfo {
         placeholder: &ResolvedPlaceholder,
         sources: Vec<(Source, String)>,
         model_dtype: ModelDtype,
-        mm_cache: Option<&MmProcessorCache>,
+        mm_cache: Option<&MmCachePins>,
         mut compute: impl FnMut(Vec<(Source, String)>) -> Fut,
     ) -> Result<PreparedMedia>
     where
@@ -217,9 +213,9 @@ impl MultimodalModelInfo {
                 Vec::new();
             let mut local_awaited = HashMap::<String, usize>::new();
 
-            for (mut indices, media, key) in remaining {
+            for (indices, media, key) in remaining {
                 if let Some(cache) = cache
-                    && drain_shm_hits(cache, &key, &mut indices, &mut slots)
+                    && try_fill_shm_hit(cache, &key, &indices, &mut slots)
                 {
                     continue;
                 }
@@ -242,7 +238,7 @@ impl MultimodalModelInfo {
                         }
                         ClaimResult::Leader(claim) => {
                             if let Some(cache) = cache
-                                && drain_shm_hits(cache, &key, &mut indices, &mut slots)
+                                && try_fill_shm_hit(cache, &key, &indices, &mut slots)
                             {
                                 drop(claim);
                                 continue;
@@ -280,7 +276,7 @@ impl MultimodalModelInfo {
                             .as_ref()
                             .filter(|c| c.has_followers())
                             .map(|_| clone_entry(&entry));
-                        store_and_fill_slots(cache, item.mm_hash, entry, indices, &mut slots);
+                        store_and_fill_slots(cache, item.mm_hash, entry, &indices, &mut slots);
                         if let Some(claim) = claim {
                             claim.complete(|| published);
                         }
@@ -288,7 +284,7 @@ impl MultimodalModelInfo {
                         if let Some(claim) = claim {
                             claim.complete(|| Some(clone_entry(&entry)));
                         }
-                        store_and_fill_slots(None, item.mm_hash, entry, indices, &mut slots);
+                        store_and_fill_slots(None, item.mm_hash, entry, &indices, &mut slots);
                     }
                 }
             }
@@ -303,13 +299,13 @@ impl MultimodalModelInfo {
                 ))
                 .await;
 
-                for (mut indices, media, key, done) in results {
+                for (indices, media, key, done) in results {
                     let Some(done) = done else {
                         remaining.push((indices, media, key));
                         continue;
                     };
                     if let Some(cache) = cache
-                        && drain_shm_hits(cache, &key, &mut indices, &mut slots)
+                        && try_fill_shm_hit(cache, &key, &indices, &mut slots)
                     {
                         continue;
                     }
@@ -317,7 +313,7 @@ impl MultimodalModelInfo {
                         data: done.data.clone(),
                         replacement: Arc::clone(&done.replacement),
                     };
-                    store_and_fill_slots(cache, key, entry, indices, &mut slots);
+                    store_and_fill_slots(cache, key, entry, &indices, &mut slots);
                 }
             }
         }
@@ -400,14 +396,13 @@ pub(super) mod tests {
 
     #[test]
     fn duplicate_put_preserves_cached_replacement_and_address() {
-        let cache = test_shm_cache();
+        let pins = test_shm_cache().pins();
         let MmCacheItem {
             data: sent,
             replacement,
-        } = cache.put_or_inline(
+        } = pins.put_or_inline(
             "uuid:uuid-1",
             entry(test_item(11), Arc::new(test_replacement())),
-            NonZeroUsize::MIN,
         );
         assert!(is_address_item(&sent));
 
@@ -417,10 +412,9 @@ pub(super) mod tests {
         let MmCacheItem {
             data: inline,
             replacement: inline_replacement,
-        } = cache.put_or_inline(
+        } = pins.put_or_inline(
             "uuid:uuid-1",
             entry(test_item(22), Arc::clone(&other_replacement)),
-            NonZeroUsize::MIN,
         );
         assert_eq!(inline, test_item(22));
         assert!(Arc::ptr_eq(&inline_replacement, &other_replacement));
@@ -428,7 +422,7 @@ pub(super) mod tests {
         let Some(MmCacheItem {
             data: hit,
             replacement: cached_replacement,
-        }) = cache.get_cached("uuid:uuid-1")
+        }) = pins.get_cached("uuid:uuid-1")
         else {
             panic!("uuid-1 should be cached");
         };
@@ -438,12 +432,11 @@ pub(super) mod tests {
 
     #[tokio::test]
     async fn cold_content_duplicates_share_one_result_in_request_order() {
-        let cache = test_shm_cache();
-        let hot = cache
+        let pins = test_shm_cache().pins();
+        let hot = pins
             .put_or_inline(
                 "content:hot",
                 entry(test_item(0), Arc::new(test_replacement())),
-                NonZeroUsize::MIN,
             )
             .data;
         let info = qwen3_vl_info();
@@ -460,7 +453,7 @@ pub(super) mod tests {
                 placeholder,
                 sources,
                 ModelDtype::Float32,
-                Some(&cache),
+                Some(&pins),
                 |misses| async move {
                     assert_eq!(
                         misses.iter().map(|(i, _)| *i).collect::<Vec<_>>(),
@@ -506,7 +499,7 @@ pub(super) mod tests {
             .unwrap(),
         );
         shm.set_n_readers(1);
-        let prepare = async |cache: Option<&MmProcessorCache>| {
+        let prepare = async |cache: Option<&MmCachePins>| {
             let media = MediaContentPart::ImageUrl {
                 max_long_side_pixel: None,
                 url: format!("data:image/png;base64,{TEST_PNG_BASE64}").into(),
@@ -526,7 +519,7 @@ pub(super) mod tests {
                 .unwrap();
             (tokens, features)
         };
-        assert_eq!(prepare(Some(&shm)).await, prepare(None).await);
+        assert_eq!(prepare(Some(&shm.pins())).await, prepare(None).await);
     }
 
     /// Both prepares fetch the image. The second one reuses the
@@ -550,7 +543,7 @@ pub(super) mod tests {
                     &mut tokens,
                     ModelDtype::Float32,
                     None,
-                    Some(&shm),
+                    Some(&shm.pins()),
                 )
                 .await
                 .unwrap()
@@ -604,7 +597,7 @@ pub(super) mod tests {
 
     fn seed(
         info: &MultimodalModelInfo,
-        cache: &MmProcessorCache,
+        cache: &Arc<MmProcessorCache>,
         key: &str,
         m: Modality,
     ) -> (MmKwargsItem, u32) {
@@ -616,7 +609,7 @@ pub(super) mod tests {
         };
         let ph = info.placeholder_token(m).unwrap();
         let repl = Arc::new(PromptReplacement::repeated(m, ph, tok as i32, 2));
-        let sent = cache.put_or_inline(key, entry(test_item(1), repl), NonZeroUsize::MIN).data;
+        let sent = cache.pins().put_or_inline(key, entry(test_item(1), repl)).data;
         assert!(is_address_item(&sent));
         (sent, tok)
     }
@@ -625,10 +618,11 @@ pub(super) mod tests {
         info: &MultimodalModelInfo,
         parts: Vec<MediaContentPart>,
         tokens: &[u32],
-        cache: Option<&MmProcessorCache>,
+        cache: Option<&Arc<MmProcessorCache>>,
     ) -> Result<MmFeatures> {
         let mut tokens = tokens.to_vec();
-        info.prepare_multimodal(parts, &mut tokens, ModelDtype::Float32, None, cache)
+        let pins = cache.map(|cache| cache.pins());
+        info.prepare_multimodal(parts, &mut tokens, ModelDtype::Float32, None, pins.as_ref())
             .await
     }
 
@@ -870,7 +864,7 @@ pub(super) mod tests {
         info: &MultimodalModelInfo,
         sources: Vec<(i64, &str)>,
         dtype: ModelDtype,
-        cache: Option<&MmProcessorCache>,
+        cache: Option<&MmCachePins>,
         compute: impl FnMut(Vec<(i64, String)>) -> Fut,
     ) -> Result<PreparedMedia>
     where
@@ -893,7 +887,8 @@ pub(super) mod tests {
     ) -> tokio::task::JoinHandle<PreparedMedia> {
         let (info, gate) = (Arc::clone(info), Arc::clone(gate));
         tokio::spawn(async move {
-            prepare_fake(&info, sources, dtype, cache.as_deref(), |m| {
+            let pins = cache.as_ref().map(|c| c.pins());
+            prepare_fake(&info, sources, dtype, pins.as_ref(), |m| {
                 let (gate, calls) = (Arc::clone(&gate), calls.clone());
                 async move {
                     if let Some(c) = calls {
@@ -920,7 +915,8 @@ pub(super) mod tests {
     ) -> tokio::task::JoinHandle<PreparedMedia> {
         let info = Arc::clone(info);
         tokio::spawn(async move {
-            prepare_fake(&info, sources, dtype, cache.as_deref(), |m| async move {
+            let pins = cache.as_ref().map(|c| c.pins());
+            prepare_fake(&info, sources, dtype, pins.as_ref(), |m| async move {
                 assert!(allow_compute, "follower must not recompute");
                 Ok(fake_results(m))
             })
