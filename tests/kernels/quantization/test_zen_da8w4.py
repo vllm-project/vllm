@@ -14,6 +14,7 @@ import torch
 from compressed_tensors.compressors.pack_quantized.helpers import pack_to_int32
 
 from tests.kernels.quant_utils import ref_dynamic_per_token_quant
+from tests.kernels.zentorch_utils import flush_zentorch_weight_caches
 from vllm.model_executor.kernels.linear.int8.base import (
     Int8LinearLayerConfig,
 )
@@ -93,6 +94,11 @@ def _dynamic_quant_matmul(
     if bias is not None:
         out = out + bias.float()
     return out
+
+
+@pytest.fixture(autouse=True)
+def _fresh_zentorch_weight_caches():
+    flush_zentorch_weight_caches()
 
 
 @pytest.fixture
