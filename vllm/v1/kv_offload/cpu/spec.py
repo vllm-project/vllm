@@ -17,9 +17,11 @@ from vllm.v1.kv_offload.base import (
     OffloadingMetricMetadata,
     OffloadingSpec,
     OffloadingWorker,
+    StoreTrigger,
 )
 from vllm.v1.kv_offload.config import OffloadingConfig
 from vllm.v1.kv_offload.cpu.common import CPUOffloadingInfo, CPUOffloadingMetrics
+from vllm.v1.kv_offload.cpu.endpoints.local import LocalCPUEndpoint
 from vllm.v1.kv_offload.cpu.manager import CPUOffloadingManager
 from vllm.v1.kv_offload.cpu.platforms.factory import get_device_runtime
 from vllm.v1.kv_offload.cpu.shared_offload_region import (
@@ -68,6 +70,19 @@ def run_on_rank0(fn: Callable[[], T]) -> T:
 class CPUOffloadingSpec(OffloadingSpec):
     BLOCK_SIZE_ALIGNMENT = SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT
     SHARED_REGION_PER_RANK = True
+    STORE_TRIGGERS_ALLOWED = (
+        StoreTrigger.ON_COMPUTE,
+        StoreTrigger.ON_PREEMPTION,
+    )
+    extra_config_keys = OffloadingSpec.extra_config_keys | {
+        "async_init",
+        "async_init_pin_pace",
+        "cache_policy_module_path",
+        "cpu_bytes_to_use",
+        "eviction_policy",
+        "max_tracker_size",
+        "store_threshold",
+    }
 
     @classmethod
     def build_metric_definitions(
@@ -375,22 +390,22 @@ class CPUOffloadingSpec(OffloadingSpec):
                 populate=not self.async_init,
                 registrar=runtime,
             )
+        endpoint = LocalCPUEndpoint(
+            kv_caches=kv_caches,
+            blocks_per_chunk=self.blocks_per_chunk,
+            num_cpu_chunks=self.num_chunks,
+            mmap_region=mmap_region,
+            defer_host_setup=self.async_init,
+            prefault_shard=prefault_shard,
+            pin_pace=self.async_init_pin_pace,
+            enable_load_path_autotune=self.enable_load_path_autotune,
+            run_autotune=run_on_rank0,
+            runtime=runtime,
+        )
         try:
-            return CPUOffloadingWorker(
-                kv_caches=kv_caches,
-                blocks_per_chunk=self.blocks_per_chunk,
-                num_cpu_chunks=self.num_chunks,
-                mmap_region=mmap_region,
-                defer_host_setup=self.async_init,
-                prefault_shard=prefault_shard,
-                pin_pace=self.async_init_pin_pace,
-                enable_load_path_autotune=self.enable_load_path_autotune,
-                run_autotune=run_on_rank0,
-                runtime=runtime,
-            )
+            return CPUOffloadingWorker(endpoint=endpoint)
         except Exception:
-            if mmap_region is not None:
-                mmap_region.cleanup()
+            endpoint.cleanup()
             raise
 
     @override
