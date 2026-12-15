@@ -647,7 +647,6 @@ class InterpolatedPosEmbedCache(torch.nn.Module):
 
     def __init__(self, max_bytes: int = _MAX_POS_EMBED_CACHE_BYTES) -> None:
         super().__init__()
-        self._max_bytes = max_bytes
         self._offset = 0
         self._buffer_ptr = 0
         self.register_buffer(
