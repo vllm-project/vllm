@@ -149,6 +149,8 @@ class UvaBackedTensor:
         size: int | Sequence[int],
         dtype: torch.dtype,
         max_concurrency: int | None = None,
+        *,
+        prefer_device: bool = False,
     ):
         self.dtype = dtype
 
@@ -158,11 +160,27 @@ class UvaBackedTensor:
 
         # Buffers for concurrency
         self.pool = UvaBufferPool(size, dtype, max_concurrency)
-        self.gpu = self.pool.copy_to_uva(self.np)
+        self._device_buffer = None
+        if (
+            prefer_device
+            and current_platform.is_cuda()
+            and is_uva_available()
+            and not current_platform.is_integrated_gpu(None)
+        ):
+            self._device_buffer = torch.zeros(size, dtype=dtype, device="cuda")
+            self.gpu = self._device_buffer
+        else:
+            self.gpu = self.pool.copy_to_uva(self.np)
 
     def copy_to_uva(self, n: int | None = None) -> torch.Tensor:
-        # CPU-to-CPU copy
-        self.gpu = self.pool.copy_to_uva(self.np[:n] if n is not None else self.np)
+        src = self.pool.copy_to_uva(self.np[:n] if n is not None else self.np)
+        dst = self._device_buffer
+        if dst is None:
+            self.gpu = src
+        else:
+            # Use SMs so metadata updates don't queue behind bulk H2D transfers.
+            self.gpu = dst[:n] if n is not None else dst
+            torch._foreach_copy_([self.gpu], [src], non_blocking=True)
         return self.gpu
 
 

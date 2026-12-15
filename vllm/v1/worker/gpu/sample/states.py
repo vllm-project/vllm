@@ -29,7 +29,9 @@ class SamplingStates:
         self.max_num_reqs = max_num_reqs
         self.vocab_size = vocab_size
 
-        self.temperature = UvaBackedTensor(max_num_reqs, dtype=torch.float32)
+        self.temperature = UvaBackedTensor(
+            max_num_reqs, dtype=torch.float32, prefer_device=True
+        )
         self.draft_temperature_scale = 1.0
         if (
             speculative_config is not None
@@ -42,7 +44,9 @@ class SamplingStates:
         self.top_k = UvaBackedTensor(max_num_reqs, dtype=torch.int32)
         self.top_p = UvaBackedTensor(max_num_reqs, dtype=torch.float32)
         self.min_p = UvaBackedTensor(max_num_reqs, dtype=torch.float32)
-        self.seeds = UvaBackedTensor(max_num_reqs, dtype=torch.int64)
+        self.seeds = UvaBackedTensor(
+            max_num_reqs, dtype=torch.int64, prefer_device=True
+        )
         # Tracks whether `seed` was set explicitly by the user, so callers
         # can fall back from RNG paths that don't honor per-request seeds.
         self.seeds_set = np.zeros(max_num_reqs, dtype=bool)
