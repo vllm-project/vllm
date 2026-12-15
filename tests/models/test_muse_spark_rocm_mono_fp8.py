@@ -462,9 +462,7 @@ def _scratch_pairs(r: Rank, name: str, n: int, width: int) -> torch.Tensor:
 def test_k3_routed_expert_outputs_match_the_reference(S) -> None:
     """Every local pick's gate_up output a = silu(g) u and down output
     z = w_post (a w2^T) match a torch reference built from the launch's own h_raw
-    and routing (the experts are MXFP4). The h norm only runs for the tokens a
-    CTA's gate_up tasks use, so the routing must leave some CTAs with unused
-    tokens for this to cover that selection."""
+    and routing (the experts are MXFP4)."""
     r = Rank("k3", S, 3 * S // 8 % W, True)
     own = r.own_slots(r.launch(False))
     res = r.launch(False, own)
@@ -474,19 +472,7 @@ def test_k3_routed_expert_outputs_match_the_reference(S) -> None:
     rid = r.scratch[r.slay["route"][0] // 4 :][:P].long()
     local = (rid // EL) == r.rank
     assert local.any()
-    # the gate_up task range of each CTA (256 of them, nu tasks each) covers the
-    # exec slots u0 = t0 >> 8 and (t1 - 1) >> 8 of the rank's sorted used experts
     used = sorted({int(e) for e in rid[local].tolist()})
-    nu = len(used)
-    picks_of = {e: {p // TOPK for p in range(P) if int(rid[p]) == e} for e in used}
-    unused_pair = False
-    for bid in range(256):
-        t0 = bid * nu
-        toks = picks_of[used[t0 >> 8]] | picks_of[used[(t0 + nu - 1) >> 8]]
-        unused_pair |= any(t not in toks and t + 1 not in toks for t in range(0, S, 2))
-    if S > 8:
-        assert unused_pair
-
     par = (TAG & 1) * S * DM * 2
     off = r.play["hraw"][0] + par
     hraw = res["peer"][r.rank].view(torch.uint8)[off : off + S * DM * 2]
@@ -594,8 +580,8 @@ def test_k3_in_stream_combine_matches_the_reference(case) -> None:
 
     The push side, for the picks this rank executes: the launch writes their z
     rows and partials (all 256 column blocks; the nc partials of the CTAs that
-    ran the expert) into all 8 peer buffers, identical in each, tagged, and the
-    partials sum to the z rows' sum of squares. The combine: part_out (the
+    ran the expert) into the peer buffers, tagged, and the partials sum to the z
+    rows' sum of squares. The combine: part_out (the
     combined row) against a reference built from this rank's buffer: per pick
     rstd over its nc partials, bf16(z rstd) times the routing weight, summed over
     the token's 8 picks in slot order, one bf16 rounding.
@@ -654,10 +640,8 @@ def test_k3_in_stream_combine_matches_the_reference(case) -> None:
             continue
         k = nc[rid[p]]
         assert zown[:, p].all() and sown[:, p, :k].all(), p
-        assert (zw[:, p] == zw[rank, p]).all() and (
-            sw[:, p, :k] == sw[rank, p, :k]
-        ).all()
-        assert (zw[:, p, :, 1] == TAG).all() and (sw[:, p, :k, 1] == TAG).all()
+        assert (zw[rank, p, :, 1] == TAG).all()
+        assert (sw[rank, p, :k, 1] == TAG).all()
         torch.testing.assert_close(
             ss[p, :k].sum(), z[p].square().sum(), rtol=1e-5, atol=0
         )

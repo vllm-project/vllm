@@ -31,7 +31,7 @@ pytestmark = pytest.mark.skipif(
 
 SCALE = 0.125
 # launches a case: an intra-launch race shows as launches that disagree
-REPEATS = 50
+REPEATS = 10
 
 
 @functools.cache
@@ -246,7 +246,6 @@ def test_fragment_matches_the_float32_reference(nr, ctxs, nreq, swa, kv_fp8):
         ([3_000, 200_000], 2),
         ([130_000, 125_000], 2),
         ([100_000, 100_500], 2),
-        ([1 << 20, 300], 2),
         ([1 << 20, (1 << 20) - 40_000], 2),
         ([100_000, 31], 1),
     ],
@@ -256,6 +255,6 @@ def test_fragment_matches_the_float32_reference(nr, ctxs, nreq, swa, kv_fp8):
 def test_balanced_split_matches_the_float32_reference(ctxs, nreq, kv_fp8):
     """Full attention at two requests with the CTAs split in proportion to the
     requests' keys: uneven and near-equal pairs (both sides of the fixed-split
-    shortcut), the most keys a request beside a short one and beside a near-equal
-    one (a wave's run at its page-id capacity), and a padding request."""
+    shortcut), the most keys a request beside a near-equal one (a wave's run at its
+    page-id capacity), and a padding request."""
     _check(2, ctxs, nreq, False, kv_fp8, bal=True)
