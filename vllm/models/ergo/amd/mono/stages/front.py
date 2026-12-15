@@ -74,7 +74,7 @@ def loads(c, task):
     g, q = _task(task)
     return [
         gemv.loads(c["lane"], c["wave"], c["args"]["w_qkv"], (g + i) * ROWS, PART_K,
-                   ldk=H, k0=q * PART_K)
+                   ldk=H, k0=q * PART_K, packed=c["packed"]["w_qkv"])
         for i in range(TASK_GROUPS)
     ]  # fmt: skip
 

@@ -101,7 +101,8 @@ def fp8x2(a, b, code):
 # ---------------------------------------------------------------- wo
 def o_loads(c, rg):
     """Wo rows 16 rg .. (K = CORE): this wave's weights."""
-    return gemv.loads(c["lane"], c["wave"], c["args"]["w_o"], rg * L.ROWS, c["core"])
+    return gemv.loads(c["lane"], c["wave"], c["args"]["w_o"], rg * L.ROWS, c["core"],
+                      packed=c["packed"]["w_o"])  # fmt: skip
 
 
 @traced

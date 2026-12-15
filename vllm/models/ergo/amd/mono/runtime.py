@@ -138,6 +138,12 @@ def _front_tensors(attention, cos_sin) -> dict:
     }
 
 
+def _packed(weight) -> bool:
+    """Whether `weight` was replaced in place by `gemv.pack_weight`'s layout
+    (amd_kernels' load-time GEMM layout; the packer sets `akr_packed`)."""
+    return bool(getattr(weight, "akr_packed", False))
+
+
 def _shared_mxfp8(model, vllm_config) -> set[tuple[bool, bool]]:
     """Every MoE layer's (shared up, shared down) online MXFP8 selection, where
     the linear runs it."""
@@ -274,6 +280,17 @@ class ErgoMono:
         reasons = _weight_refusals(model, self.tp_size, self.mx)
         if len(mx) > 1:
             reasons.append("the shared expert's online quantization differs by layer")
+        moe = [
+            i
+            for i, ly in enumerate(model.layers)
+            if isinstance(ly.feed_forward, ErgoMoE)
+        ]
+        wo_pk = {_packed(model.layers[i].attention.wo.weight) for i in moe}
+        qkv_pk = {_packed(model.layers[i + 1].attention.wqkv.weight) for i in moe
+                  if i + 1 in moe}  # fmt: skip
+        if len(wo_pk) > 1 or len(qkv_pk) > 1:
+            reasons.append("the wo / wqkv weight layout differs by layer")
+        self.packed = (True in wo_pk, True in qkv_pk)
         if not tp_agree(not reasons):
             raise ValueError(
                 "Ergo --monokernel: "
@@ -315,6 +332,8 @@ class ErgoMono:
                 tpx=s in tpx,
                 shared_up_mxfp8=self.mx[0],
                 shared_down_mxfp8=self.mx[1],
+                wo_packed=self.packed[0],
+                wqkv_packed=self.packed[1],
             )
             for s in self.widths
         }
@@ -375,10 +394,11 @@ class ErgoMono:
         for key in self.keys.values():
             build_layer(key)
         logger.info_once(
-            "Ergo monokernel: %d MoE layers, widths %d..%d",
+            "Ergo monokernel: %d MoE layers, widths %d..%d, packed wo / wqkv %s / %s",
             len(self.tensors),
             self.widths[0],
             self.widths[-1],
+            *self.packed,
         )
 
     def serves(self, num_tokens: int) -> bool:

@@ -90,6 +90,9 @@ class LayerBuild(msgspec.Struct, frozen=True):
     # w_su / w_sd are MXFP8 (`shared.pack_mxfp8`), dequantized in registers
     shared_up_mxfp8: bool = False
     shared_down_mxfp8: bool = False
+    # w_o / w_qkv hold `gemv.pack_weight`'s layout, not row-major
+    wo_packed: bool = False
+    wqkv_packed: bool = False
 
 
 ABI = (
@@ -336,6 +339,8 @@ def build_layer(key: LayerBuild):
     name = f"ergo_mono_layer_tp{tp}_s{s}" + ("_tpx" if tpx else "")
     name += "_mxsu" if key.shared_up_mxfp8 else ""
     name += "_mxsd" if key.shared_down_mxfp8 else ""
+    name += "_pko" if key.wo_packed else ""
+    name += "_pkq" if key.wqkv_packed else ""
     name += "" if key.upto == "all" else f"_{key.upto}"
 
     @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])
@@ -409,6 +414,7 @@ def build_layer(key: LayerBuild):
                 "S": s,
                 "s_pad": sp,
                 "mx": {"w_su": key.shared_up_mxfp8, "w_sd": key.shared_down_mxfp8},
+                "packed": {"w_o": key.wo_packed, "w_qkv": key.wqkv_packed},
                 "tp": tp,
                 "core": core_k,
                 "local": local,

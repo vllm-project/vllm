@@ -9,6 +9,11 @@ K is walked in 128-wide chunks, wave w taking chunks w, w + 8, ...; a lane reads
 64 contiguous bytes of its row a chunk (4 dwordx4 at q 32 + g 8 elements: lane
 group g = lane / 16), and the token rows are read at the same K. The K order
 inside a chunk is a permutation both operands share, so the dot is unchanged.
+
+A weight may instead hold amd_kernels' load-time GEMM layout (`pack_weight`):
+[rows / 16, K / 32, 4 lane groups, 16 rows, 8 K], so each 16-row, 32-K block is
+1 KB in exactly the lanes' operand order. `loads(packed=True)` reads the same
+operands from it: each dwordx4 of the wave is 1 KB contiguous.
 """
 
 import flydsl.expr as fx
@@ -36,10 +41,17 @@ def chunks(k):
     return (n + WAVES - 1) // WAVES, n
 
 
-def loads(lane, wave, w, row0, k, nt=True, ldk=None, k0=0):
-    """This wave's operands of weight rows `row0` .. + 16 (row-major, `ldk`
-    bf16 a row at `w`, K columns `k0` .. `k0 + k`): a list a chunk
-    (clamped into K: `mfmas` zeroes the extra)."""
+def pack_weight(w):
+    """The `[N, K]` bf16 weight `w` in the layout `loads(packed=True)` reads
+    (amd_kernels' `gemm.bf16_skinny_common.pack_weight`)."""
+    n, k = w.shape
+    return w.view(n // 16, 16, k // 32, 4, 8).permute(0, 2, 3, 1, 4).reshape(n, k)
+
+
+def loads(lane, wave, w, row0, k, nt=True, ldk=None, k0=0, packed=False):
+    """This wave's operands of weight rows `row0` .. + 16 (`ldk` bf16 a row
+    at `w`, row-major or `packed`, K columns `k0` .. `k0 + k`): a list a chunk
+    (clamped into K: `mfmas` zeroes the extra). `row0` is a multiple of 16."""
     per, n = chunks(k)
     ldk = k if ldk is None else ldk
     r_w = rsrc(w)
@@ -48,13 +60,19 @@ def loads(lane, wave, w, row0, k, nt=True, ldk=None, k0=0):
     out = []
     for i in range(per):
         ch = fx.min(wave + WAVES * i, n - 1)
-        base = (row * ldk + k0 + ch * KCH + g * 8) // 2
+        if packed:
+            # block (row0 / 16, K / 32) at 1 KB a block, lane l's 16 B at 16 l
+            base = (row0 * ldk + (k0 + ch * KCH) * ROWS) // 2 + lane * 4
+            step = 256
+        else:
+            base = (row * ldk + k0 + ch * KCH + g * 8) // 2
+            step = 16
         out.append(
             [
                 fx.Vector(
                     bo.buffer_load(
                         r_w,
-                        base + 16 * q,
+                        base + step * q,
                         vec_width=4,
                         dtype=T.i32,
                         cache_modifier=CM_NT if nt else 0,
