@@ -7,32 +7,44 @@ covered by test_xpu_kda_dispatch.py.
 The reference transcribes the Triton kernels' per-token math in PyTorch,
 because the Triton bounded-gate chunk kernel does not run on XPU."""
 
+import importlib
 from types import SimpleNamespace
 
 import pytest
 import torch
 import torch.nn.functional as F
 
+from tests.models.kimi_k3.xpu_kda_utils import (
+    KDA_INTERFACE,
+    KDA_OPS,
+    require_kda_ops,
+    skip_unless,
+)
 from vllm.platforms import current_platform
 
 H, D = 4, 128
 DTYPE = torch.bfloat16
 DEVICE = current_platform.device_type
-_MISSING_OPS = (
-    "vllm-xpu-kernels lacks _xpu_C.kda_prefill / kda_recurrent "
-    "(vllm-project/vllm-xpu-kernels#480; not in the pinned release)"
-)
 
 
 def _xpu_kda():
-    """The wrapper module, skipping unless the SYCL ops are present."""
-    if not current_platform.is_xpu():
-        pytest.skip("Requires XPU")
+    """The wrapper module, skipping (failing with VLLM_XPU_KDA_REQUIRE_OPS=1)
+    unless the SYCL ops are present."""
+    require_kda_ops()
     from vllm.models.kimi_k3.xpu.ops import kda
 
-    if not (kda.xpu_kda_prefill_available() and kda.xpu_kda_recurrent_available()):
-        pytest.skip(_MISSING_OPS)
     return kda
+
+
+def test_sycl_kda_ops_registered():
+    """Under VLLM_XPU_KDA_REQUIRE_OPS=1 this fails rather than skips, so the
+    SYCL tests below cannot pass by skipping."""
+    require_kda_ops()
+    assert importlib.import_module(KDA_INTERFACE) is not None
+    for op in KDA_OPS:
+        assert hasattr(torch.ops._xpu_C, op), op
+    kda = _xpu_kda()
+    assert kda.xpu_kda_prefill_available() and kda.xpu_kda_recurrent_available()
 
 
 @pytest.fixture
@@ -443,10 +455,10 @@ def test_rejected_inputs_reach_triton_untouched(triton_calls) -> None:
 
 @torch.inference_mode()
 def test_fused_rms_norm_gated_xpu(default_vllm_config) -> None:
-    if not current_platform.is_xpu() or not hasattr(
-        torch.ops._C, "fused_rms_norm_gated"
-    ):
-        pytest.skip("Requires XPU and the SYCL fused_rms_norm_gated op")
+    skip_unless(
+        current_platform.is_xpu() and hasattr(torch.ops._C, "fused_rms_norm_gated"),
+        "Requires XPU and the SYCL fused_rms_norm_gated op",
+    )
     from vllm.third_party.flash_linear_attention.ops.kda import FusedRMSNormGated
 
     torch.manual_seed(0)

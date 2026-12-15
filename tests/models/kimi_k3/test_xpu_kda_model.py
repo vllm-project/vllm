@@ -14,6 +14,7 @@ from unittest.mock import patch
 import pytest
 import torch
 
+from tests.models.kimi_k3.xpu_kda_utils import require_kda_ops
 from vllm.platforms import current_platform
 
 pytestmark = pytest.mark.skipif(not current_platform.is_xpu(), reason="XPU only")
@@ -424,6 +425,7 @@ def test_full_rank_recoverssm_verify_matches_nvidia_layer(
 
 def test_no_metadata_leaves_caches_untouched(tmp_path, dist_init):
     """Profiling runs carry no attention metadata."""
+    require_kda_ops()  # The bounded gate needs the SYCL prefill.
     from vllm.forward_context import set_forward_context
     from vllm.models.kimi_k3.xpu.kda import KimiK3DeltaAttention
 
