@@ -519,6 +519,9 @@ class Scheduler(SchedulerInterface):
 
         # Running requests still prefilling, in the order they started.
         self._inflight_prefills: dict[Request, None] = {}
+        # Prefill chunks at a multimodal item that cannot be split, which the
+        # budget reached but did not fit, in the last step that scheduled prefills.
+        self._starved_prefills: set[Request] = set()
         # Remaining-block reservations of in-flight prefills gate async loads.
         # Parked async KV loads can number thousands, so theirs are cached until
         # they are scheduled; prefill chunks are few and summed on demand, as
@@ -862,7 +865,9 @@ class Scheduler(SchedulerInterface):
 
         req_index = 0
 
-        def schedule_running_request(request: Request) -> bool:
+        def schedule_running_request(
+            request: Request, max_new_tokens: int | None = None
+        ) -> bool:
             """Schedule a running request. Returns False to stop scheduling the
             running requests in this step."""
             nonlocal token_budget, input_budget, encoder_compute_budget
@@ -891,6 +896,8 @@ class Scheduler(SchedulerInterface):
             )
             if 0 < long_prefill_token_threshold < num_new_tokens:
                 num_new_tokens = long_prefill_token_threshold
+            if max_new_tokens is not None:
+                num_new_tokens = min(num_new_tokens, max_new_tokens)
             num_new_tokens = min(
                 num_new_tokens, token_budget, input_budget - draft_slots
             )
@@ -1116,6 +1123,35 @@ class Scheduler(SchedulerInterface):
         # DP prefill balancing: a deferred step runs decodes only; the prefill
         # chunks wait for a cadence-aligned step.
         schedule_prefills = bool(prefills) and not defer_prefills
+
+        def schedule_prefill_chunk(request: Request) -> bool:
+            if not schedule_running_request(request):
+                return False
+            if (
+                request.request_id not in num_scheduled_tokens
+                and request in prefills
+                and self._unsplittable_prefill_tokens(request)
+            ):
+                self._starved_prefills.add(request)
+            return True
+
+        # A chunk at a multimodal item that cannot be split cannot shrink to
+        # the budget it is left, and could wait behind the decodes forever. In
+        # the step after it got nothing it goes before them, for the item only.
+        starved: set[Request] = set()
+        if self._starved_prefills and not defer_prefills:
+            starved, self._starved_prefills = self._starved_prefills, set()
+            for request in [r for r in prefills if r in starved]:
+                unsplittable = self._unsplittable_prefill_tokens(request)
+                if unsplittable and not schedule_running_request(request, unsplittable):
+                    break
+                # Other limits can need a longer chunk.
+                if (
+                    request.request_id not in num_scheduled_tokens
+                    and request in prefills
+                    and not schedule_prefill_chunk(request)
+                ):
+                    break
         while req_index < len(self.running) and token_budget > 0:
             if input_budget <= draft_slots:
                 break
@@ -1134,7 +1170,11 @@ class Scheduler(SchedulerInterface):
                 if token_budget <= 0 or input_budget <= draft_slots:
                     break
                 # A chunk drops out of `prefills` when it is preempted.
-                if request in prefills and not schedule_running_request(request):
+                if (
+                    request in prefills
+                    and request not in starved
+                    and not schedule_prefill_chunk(request)
+                ):
                     break
 
         # Record the LoRAs of all running requests, including those not
@@ -3459,6 +3499,35 @@ class Scheduler(SchedulerInterface):
 
             if self.ec_connector is not None:
                 self.ec_connector.on_new_request(request)
+
+    def _unsplittable_prefill_tokens(self, request: Request) -> int:
+        """The tokens the request's next chunk needs to cover the multimodal
+        items it resumes at when they cannot be split, or 0 if it resumes
+        outside one."""
+        if (
+            not self.scheduler_config.disable_chunked_mm_input
+            or not request.has_encoder_inputs
+            or self.is_encoder_decoder
+        ):
+            return 0
+        lookahead = self.num_prefill_lookahead
+        start = end = request.num_computed_tokens
+        window_end = start + 1 + lookahead
+        while True:
+            # As in `_try_schedule_encoder_inputs`, an item within the prefill
+            # lookahead of the chunk's end must fit too.
+            lo, hi = get_mm_features_in_window(request.mm_features, start, window_end)
+            if lo == hi:
+                break
+            mm_position = request.mm_features[hi - 1].mm_position
+            if mm_position.offset + mm_position.length <= end:
+                break
+            end = mm_position.offset + mm_position.length
+            window_end = end + lookahead
+        # `_clip_prefill_chunk_end` would move such an end back into the item.
+        if end > start and 0 < request.num_tokens - end < lookahead:
+            end = request.num_tokens
+        return end - start
 
     def _effective_long_prefill_threshold(self, num_eligible_reqs: int) -> int:
         scheduler_config = self.scheduler_config

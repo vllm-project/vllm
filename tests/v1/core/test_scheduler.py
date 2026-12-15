@@ -2230,6 +2230,63 @@ def test_no_mm_input_chunking_after_prefix_cache_hit_inside_item():
     assert step() == {"primer": 1, "text": 1, "hit": 78}
 
 
+def test_no_mm_input_chunking_item_not_starved_by_decodes():
+    """A multimodal item that cannot be split must not wait for as long as the
+    decodes leave less budget than its length: the step after it got nothing,
+    it is scheduled before them, and only the item."""
+    scheduler = create_scheduler(
+        max_num_batched_tokens=600,
+        max_num_seqs=64,
+        disable_chunked_mm_input=True,
+        max_model_len=2048,
+    )
+    scheduler.max_num_encoder_input_tokens = 2048
+    scheduler.encoder_cache_manager = EncoderCacheManager(cache_size=2048)
+
+    image = create_requests(
+        num_requests=1,
+        num_tokens=16 + 576 + 8,
+        mm_positions=[[PlaceholderRange(offset=16, length=576)]],
+        req_ids=["image"],
+    )[0]
+
+    def step() -> dict[str, int]:
+        output = scheduler.schedule()
+        scheduled = output.num_scheduled_tokens
+        prefilling = image.num_computed_tokens < image.num_prompt_tokens
+        model_runner_output = ModelRunnerOutput(
+            req_ids=list(scheduled),
+            sampled_token_ids=[
+                [] if req_id == "image" and prefilling else [1000]
+                for req_id in scheduled
+            ],
+            logprobs=None,
+            prompt_logprobs_dict={},
+            pooler_output=[],
+        )
+        scheduler.update_from_output(output, model_runner_output)
+        return scheduled
+
+    for request in create_requests(num_requests=40, num_tokens=4, max_tokens=100):
+        scheduler.add_request(request)
+    step()
+
+    scheduler.add_request(image)
+    # The text before the image; the 40 decodes leave too little for the image.
+    assert step()["image"] == 16
+    assert "image" not in step()
+
+    scheduled = step()
+    assert scheduled["image"] == 576
+    # 24 decodes share the budget left.
+    assert len(scheduled) == 25
+
+    # The text after the image waits behind the decodes again.
+    scheduled = step()
+    assert scheduled["image"] == 8
+    assert len(scheduled) == 41
+
+
 @pytest.mark.parametrize("enable_prefix_caching", [True, False])
 def test_schedule_concurrent_partial_requests(enable_prefix_caching: bool):
     """Test scheduling behavior with concurrent partial requests.
