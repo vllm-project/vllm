@@ -76,6 +76,7 @@ from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
     backend_to_kernel_cls,
     convert_weight_to_mxfp4_moe_kernel_format,
     make_mxfp4_moe_kernel,
+    select_deepseek_v4_mxfp4_moe_backend,
     select_mxfp4_moe_backend,
 )
 from vllm.model_executor.layers.fused_moe.oracle.mxfp8 import (
@@ -1212,6 +1213,40 @@ def test_aiter_mxfp4_separated_swiglu_backend_selection(
     else:
         backend, _ = select_mxfp4_moe_backend(config, activation_key=kMxfp4Dynamic)
         assert backend is Mxfp4MoeBackend[expected]
+
+
+@pytest.mark.parametrize(
+    ("moe_backend", "moe_spec"),
+    [
+        pytest.param("aiter_mxfp4_mxfp8", {"activation": None}, id="mxfp8-null"),
+        pytest.param(
+            "aiter_mxfp4_a_mixed_mxfp8",
+            {"activation": "mxfp8"},
+            id="mixed-mxfp8-mxfp8",
+        ),
+    ],
+)
+def test_weight_only_mxfp4_rejects_unsupported_backend_activation(
+    moe_backend, moe_spec, default_vllm_config, _aiter_enabled
+) -> None:
+    """An explicit backend that cannot run the requested activation raises the
+    same error on the weight-only MXFP4 path as in `select_mxfp4_moe_backend`."""
+    default_vllm_config.model_config = ModelConfig()
+    default_vllm_config.model_config.quantization_config = quant_config_args(
+        moe=moe_spec
+    )
+    config = make_dummy_moe_config(
+        num_experts=8,
+        experts_per_token=2,
+        hidden_dim=256,
+        intermediate_size=256,
+        activation=MoEActivation.SILU,
+    )
+    config.moe_backend = moe_backend
+    with pytest.raises(
+        ValueError, match=f"moe_backend='{moe_backend}' does not support activation="
+    ):
+        select_deepseek_v4_mxfp4_moe_backend(config)
 
 
 # These consume the checkpoint layout as is.

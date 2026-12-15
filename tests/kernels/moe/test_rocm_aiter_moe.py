@@ -1080,6 +1080,19 @@ class _AiterMxfp4PolicyCase(NamedTuple):
             ),
             id="mixed-mxfp4",
         ),
+        *[
+            pytest.param(
+                _AiterMxfp4PolicyCase(
+                    "RELU2_NO_MUL",
+                    Mxfp4MoeBackend.AITER_MXFP4_BF16,
+                    ("bf16", "bf16"),
+                    backend=backend,
+                    pin="bf16",
+                ),
+                id=f"relu2-{backend}",
+            )
+            for backend in ("auto", "aiter")
+        ],
         pytest.param(
             _AiterMxfp4PolicyCase(
                 "SILU",
@@ -1200,7 +1213,12 @@ def test_aiter_mxfp4_activation_policy_reaches_fused_moe(
     backend, experts_cls = select_mxfp4_moe_backend(config)
     assert backend is case.expected_backend
 
-    if case.situ_mode is not None or case.dsv4_a4w4:
+    if (
+        case.situ_mode is not None
+        or case.dsv4_a4w4
+        or case.activation == "RELU2_NO_MUL"
+    ):
+        # Weight-only MXFP4 checkpoints (e.g. Ergo ReLU²) select through here.
         weight_only_backend, _ = select_deepseek_v4_mxfp4_moe_backend(config)
         assert weight_only_backend is backend
 
@@ -1225,7 +1243,7 @@ def test_aiter_mxfp4_activation_policy_reaches_fused_moe(
     dtype_names = {"bf16": dtypes.bf16, "fp8": dtypes.fp8, "fp4": dtypes.fp4x2}
     separated = (
         case.dsv4_a4w4
-        or case.activation == "SWIGLUOAI_UNINTERLEAVE"
+        or case.activation in ("SWIGLUOAI_UNINTERLEAVE", "RELU2_NO_MUL")
         or (case.gfx == "gfx950" and case.situ_mode in ("a16w4", "a4w4"))
     )
     assert GateMode(kwargs["gate_mode"]) == (

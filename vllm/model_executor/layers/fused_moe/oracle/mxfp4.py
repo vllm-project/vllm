@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from enum import Enum
-from typing import TYPE_CHECKING, Union
+from typing import TYPE_CHECKING, NoReturn, Union
 
 import torch
 
@@ -675,6 +675,20 @@ def _humming_lacks_activation(
     )
 
 
+def _raise_unsupported_requested_activation(
+    runner_backend: str, requested_activation_key: QuantKey | None
+) -> NoReturn:
+    strict = (
+        " (VLLM_STRICT_QUANT_SCHEME=1 forbids running it with BF16 activations)"
+        if envs.VLLM_STRICT_QUANT_SCHEME
+        else ""
+    )
+    raise ValueError(
+        f"moe_backend={runner_backend!r} does not support "
+        f"activation={requested_activation_key or 'null (BF16)'}{strict}"
+    )
+
+
 def _resolve_humming_activation_key(
     activation_key: QuantKey | None,
     *,
@@ -970,14 +984,8 @@ def select_mxfp4_moe_backend(
                 for b in requested_backends
             ]
         if not requested_backends:
-            strict = (
-                " (VLLM_STRICT_QUANT_SCHEME=1 forbids running it with BF16 activations)"
-                if envs.VLLM_STRICT_QUANT_SCHEME
-                else ""
-            )
-            raise ValueError(
-                f"moe_backend={runner_backend!r} does not support "
-                f"activation={requested_activation_key or 'null (BF16)'}{strict}"
+            _raise_unsupported_requested_activation(
+                runner_backend, requested_activation_key
             )
         oracle = Mxfp4MoEKernelOracle(config, kMxfp4Static, requested_activation_key)
         last_error: Exception | None = None
@@ -1093,6 +1101,10 @@ def select_deepseek_v4_mxfp4_moe_backend(
                     config,
                     explicit_null,
                 )
+                if not requested_backends:
+                    _raise_unsupported_requested_activation(
+                        runner_backend, requested_activation_key
+                    )
         if activation_format.is_batched:
             requested_backends = [
                 Mxfp4MoeBackend.BATCHED_MARLIN if b == Mxfp4MoeBackend.MARLIN else b
