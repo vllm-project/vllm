@@ -22,7 +22,6 @@ use crate::error::Result;
 
 mod hy_v4_vl;
 mod inkling2;
-mod step3_vl;
 
 /// The checkpoint files a local family resolves its processor from, with
 /// `--mm-processor-kwargs` merged into the processor configs.
@@ -75,13 +74,6 @@ impl LocalProcessor {
 
 /// Register the local families and default item limits.
 pub(crate) fn register_builtin(registry: &mut MultimodalRegistry) {
-    registry.register_local(LocalFamily {
-        build: |ckpt| {
-            let processor = step3_vl::Step3VLProcessor::from_checkpoint(ckpt)?;
-            Ok(processor.map(|processor| LocalProcessor::image(processor, "<im_patch>")))
-        },
-        kwargs: kwargs::step3_vl,
-    });
     registry.register_local(LocalFamily {
         build: |ckpt| {
             let processor = inkling2::Inkling2Processor::from_checkpoint(ckpt)?;

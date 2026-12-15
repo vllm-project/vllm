@@ -225,35 +225,6 @@ fn muse_spark(batch: &mut Batch, index: usize) -> Result<MmKwargsItem> {
     Ok(kwargs.0)
 }
 
-/// Step3-VL images: the global view, then each crop with its newline flag.
-pub(super) fn step3_vl(batch: &mut Batch, index: usize) -> Result<MmKwargsItem> {
-    let item = &mut batch.items[index];
-    let TensorData::I64(newlines) = &aux(item, "patch_newline_mask")?.data else {
-        return Err(multimodal!("expected an int64 tensor"));
-    };
-    let newlines = newlines.iter().map(|&newline| newline as u32).collect::<Vec<_>>();
-    let newlines =
-        WireTensor::from_u32(vec![newlines.len()], newlines).map_err(Error::Multimodal)?;
-    Ok(Kwargs::default()
-        .batched(
-            "num_patches",
-            false,
-            unbatch(int(aux(item, "num_patches")?)?),
-        )
-        .flat("patch_newline_mask", false, newlines)
-        .flat(
-            "patch_pixel_values",
-            false,
-            float(aux(item, "patch_pixel_values")?, batch.dtype)?,
-        )
-        .batched(
-            "pixel_values",
-            false,
-            unbatch(float(&mut item.feature, batch.dtype)?),
-        )
-        .0)
-}
-
 /// HY4-VL images and video: flat patches, their grid and row count, and a
 /// video's timestamps, one per merged frame.
 pub(super) fn hy_v4_vl(batch: &mut Batch, index: usize) -> Result<MmKwargsItem> {
@@ -386,14 +357,6 @@ pub(crate) fn scalar(value: usize) -> WireTensor {
 
 pub(crate) fn rows(tensor: &Tensor) -> usize {
     tensor.shape.first().copied().unwrap_or(1)
-}
-
-/// Drop a leading axis of length 1: a batch of one item.
-pub(crate) fn unbatch(mut tensor: WireTensor) -> WireTensor {
-    if tensor.shape.first() == Some(&1) {
-        tensor.shape.remove(0);
-    }
-    tensor
 }
 
 #[cfg(test)]
