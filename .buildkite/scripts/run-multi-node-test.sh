@@ -44,29 +44,49 @@ RUN_DIR=$(mktemp -d)
 NETWORK_NAME="docker-net-${RUN_DIR##*/}"
 OWNER_PID="$$"
 OWNER_LABEL="vllm.multi_node.owner_pid"
+NETWORK_LABEL="vllm.multi_node.network"
 
-owner_is_alive() {
+owner_is_confirmed_dead() {
     local pid=$1
     if [[ ! "$pid" =~ ^[0-9]+$ ]]; then
         return 1
     fi
     if [ -d /proc ]; then
         if [ ! -d "/proc/$pid" ]; then
-            return 1
+            return 0
         fi
         if [ ! -r "/proc/$pid/cmdline" ]; then
             # Fail closed if we cannot verify the live process is unrelated.
-            return 0
+            return 1
         fi
-        tr '\0' ' ' < "/proc/$pid/cmdline" | grep -q "run-multi-node-test.sh"
-        return $?
+        local cmdline
+        cmdline=$(tr '\0' ' ' < "/proc/$pid/cmdline") || return 1
+        if [[ "$cmdline" == *"run-multi-node-test.sh"* ]]; then
+            return 1
+        fi
+        return 0
     fi
     # Non-Linux fallback (e.g. local macOS unit tests).
-    kill -0 "$pid" 2>/dev/null
+    ! ps -p "$pid" > /dev/null 2>&1
 }
 
 cleanup_stale_network() {
     local net=$1
+    local owner_pid
+    owner_pid=$(docker network inspect --format "{{with .Labels}}{{index . \"$OWNER_LABEL\"}}{{end}}" "$net") || return 1
+    local has_owner_label=0
+    if [ -n "$owner_pid" ] && [ "$owner_pid" != "<no value>" ]; then
+        has_owner_label=1
+        if [[ ! "$owner_pid" =~ ^[0-9]+$ ]]; then
+            echo "$net has malformed owner label '$owner_pid'; refusing to remove it." >&2
+            return 1
+        fi
+        if ! owner_is_confirmed_dead "$owner_pid"; then
+            echo "$net belongs to active or unverifiable run pid $owner_pid; refusing to remove it." >&2
+            return 1
+        fi
+    fi
+
     local container_count
     container_count=$(docker network inspect --format '{{len .Containers}}' "$net") || return 1
     if [[ ! "$container_count" =~ ^[0-9]+$ ]]; then
@@ -75,24 +95,29 @@ cleanup_stale_network() {
     fi
 
     if [ "$container_count" != 0 ]; then
-        local owner_pid
-        owner_pid=$(docker network inspect --format "{{with .Labels}}{{index . \"$OWNER_LABEL\"}}{{end}}" "$net") || return 1
-        if [ -z "$owner_pid" ] || [ "$owner_pid" = "<no value>" ]; then
+        if [ "$has_owner_label" -eq 0 ]; then
             echo "$net still has attached containers and no owner label; refusing to remove it." >&2
-            return 1
-        fi
-        if owner_is_alive "$owner_pid"; then
-            echo "$net still has attached containers from active run pid $owner_pid; refusing to remove it." >&2
             return 1
         fi
 
         local container_ids
         container_ids=$(docker network inspect --format '{{range $id, $_ := .Containers}}{{println $id}}{{end}}' "$net") || return 1
+        local verified_cids=()
         local cid
         while IFS= read -r cid; do
             [ -n "$cid" ] || continue
-            docker rm -f "$cid" || return 1
+            local container_owner
+            container_owner=$(docker inspect --format "{{with .Config.Labels}}{{index . \"$OWNER_LABEL\"}}:{{index . \"$NETWORK_LABEL\"}}{{end}}" "$cid") || return 1
+            if [ "$container_owner" != "${owner_pid}:${net}" ]; then
+                echo "Container $cid on $net does not match dead owner ${owner_pid}:${net} (got '$container_owner'); refusing to remove it." >&2
+                return 1
+            fi
+            verified_cids+=("$cid")
         done <<< "$container_ids"
+
+        if [ "${#verified_cids[@]}" -gt 0 ]; then
+            docker rm -f "${verified_cids[@]}" || return 1
+        fi
     fi
 
     docker network rm "$net"
@@ -143,6 +168,7 @@ start_nodes() {
         #    starting from 192.168.10.11)
         CONTAINER_ID=$(docker run -d "${GPU_DEVICES[@]}" --shm-size=10.24gb -e HF_TOKEN \
             -v ~/.cache/huggingface:/root/.cache/huggingface --name "$NETWORK_NAME-node$node" \
+            --label "${OWNER_LABEL}=${OWNER_PID}" --label "${NETWORK_LABEL}=${NETWORK_NAME}" \
             --network "$NETWORK_NAME" --ip 192.168.10.$((10 + $node)) --rm "$DOCKER_IMAGE" \
             /bin/bash -c "tail -f /dev/null")
         STARTED_CONTAINERS+=("$CONTAINER_ID")
