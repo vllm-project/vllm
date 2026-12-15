@@ -33,6 +33,7 @@ Mirrors the named-tag convention used by the NIXL connector (see
 """
 
 from collections.abc import Sequence
+from typing import TypeVar
 
 import numpy as np
 
@@ -55,6 +56,8 @@ RESP_ERR: bytes = b"\x00"
 
 _KEY_DTYPE = np.dtype(">u4")
 
+_T = TypeVar("_T")
+
 
 def encode_keys(keys: Sequence[KVKey]) -> bytes:
     return np.array(
@@ -71,7 +74,8 @@ def encode_presence(present: Sequence[bool]) -> bytes:
     return RESP_OK + bytes(present)
 
 
-def decode_presence(payload: bytes, num_keys: int) -> list[bool]:
+def decode_presence(payload: bytes, num_keys: int, answers: tuple[_T, _T]) -> list[_T]:
+    """Per key, `answers[1]` if the store holds it, else `answers[0]`."""
     if len(payload) != 1 + num_keys or payload[:1] != RESP_OK:
         raise ValueError("Invalid Mooncake presence response")
-    return [bool(b) for b in payload[1:]]
+    return list(map(answers.__getitem__, payload[1:]))

@@ -32,7 +32,10 @@ from tests.v1.kv_connector.unit.utils import (
     as_single_stage,
     plan_store_load,
 )
-from vllm.distributed.kv_transfer.kv_connector.store.interface import StoreLoadJob
+from vllm.distributed.kv_transfer.kv_connector.store.interface import (
+    LookupResult,
+    StoreLoadJob,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store import (
     worker as mooncake_store_worker,
 )
@@ -241,17 +244,20 @@ class _WorkerLookupClient:
     def __init__(self, worker):
         self.worker = worker
 
-    def _presence(self, keys, block_hashes, mode):
+    def _presence(self, keys, block_hashes, mode, answers):
         rows = [(key.group_id, key.start, key.end) for key in keys]
         present = self.worker.key_presence(rows, block_hashes, mode)
         # The client answers a failed lookup as a miss for every key.
-        return [False] * len(keys) if present is None else present
+        if present is None:
+            return [answers[0]] * len(keys)
+        return [answers[held] for held in present]
 
     def lookup(self, req_id, keys, block_hashes, mode, non_block=False):
-        return self._presence(keys, block_hashes, mode)
+        answers = (LookupResult.MISS, LookupResult.HIT)
+        return self._presence(keys, block_hashes, mode, answers)
 
     def lease(self, req_id, keys, block_hashes, non_block=False):
-        return self._presence(keys, block_hashes, LEASE_MODE)
+        return self._presence(keys, block_hashes, LEASE_MODE, (False, True))
 
     def discard(self, req_id):
         pass

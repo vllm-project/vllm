@@ -11,7 +11,10 @@ import pytest
 import zmq
 
 from vllm.config import DeviceConfig, KVTransferConfig, VllmConfig
-from vllm.distributed.kv_transfer.kv_connector.store.interface import KVKey
+from vllm.distributed.kv_transfer.kv_connector.store.interface import (
+    KVKey,
+    LookupResult,
+)
 from vllm.distributed.kv_transfer.kv_connector.utils import CircuitBreaker
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store import worker
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.protocol import (  # noqa: E501
@@ -69,7 +72,8 @@ def lookup_service(
 def _lookup(
     client: worker.LookupKeyClient, req_id: str, non_block: bool = False
 ) -> list[bool] | None:
-    return client.lookup(req_id, KEYS, HASHES, LOOKUP_MODE, non_block=non_block)
+    results = client.lookup(req_id, KEYS, HASHES, LOOKUP_MODE, non_block=non_block)
+    return None if results is None else [r is LookupResult.HIT for r in results]
 
 
 def _resolve_lookup(

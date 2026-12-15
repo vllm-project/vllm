@@ -63,7 +63,7 @@ class _Lookup:
     # pending) and its inputs (local tokens, number of gone keys, store
     # answers): a request may wait steps for its blocks with the same inputs.
     search: tuple[int, list[KVKey], bool] | None = None
-    searched_from: tuple[int, int, tuple[LookupResult, ...]] | None = None
+    searched_from: tuple[int, int, Sequence[LookupResult]] | None = None
 
 
 _NULL_BLOCK = KVCacheBlock(block_id=NULL_BLOCK_ID, is_null=True)
@@ -199,7 +199,7 @@ class StoreLoadPlanner:
         ):
             return 0, False
         results = self.store.lookup(request_id, lookup.keys, request.block_hashes)
-        if all(result is LookupResult.PENDING for result in results):
+        if results is None:
             return None, False
         # A reservation that finds keys gone plans again from the same answers.
         while lookup.failed_reservations < _MAX_RESERVATIONS:
@@ -428,7 +428,8 @@ class StoreLoadPlanner:
         """The longest hit over the local hit of `num_local_tokens` and the
         store after it, the store keys it loads, and whether the answer for
         one of them is pending; searched again only when an input changed."""
-        inputs = (num_local_tokens, len(lookup.gone), tuple(results))
+        # An answer the store returns again compares equal without a per-key pass.
+        inputs = (num_local_tokens, len(lookup.gone), results)
         if lookup.search is None or lookup.searched_from != inputs:
             available, pending = self._available(lookup, results, num_local_tokens)
             num_hit_tokens, keys = self._find_hit(

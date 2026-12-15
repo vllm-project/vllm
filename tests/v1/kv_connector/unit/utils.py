@@ -798,7 +798,7 @@ class HeldKeysStore(KVStoreConnector):
     def lookup(self, request_id, keys, block_hashes):
         self.asked = [(key.group_id, key.start, key.end) for key in keys]
         if self.pending:
-            return [LookupResult.PENDING] * len(keys)
+            return None
         return [
             LookupResult.HIT
             if (key.group_id, key.end) in self.held

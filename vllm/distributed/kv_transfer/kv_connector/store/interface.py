@@ -93,8 +93,9 @@ class KVStoreConnector(ABC):
         request_id: str,
         keys: Sequence[KVKey],
         block_hashes: Sequence[BlockHash],
-    ) -> Sequence[LookupResult]:
-        """Whether the store holds each of `keys`.
+    ) -> Sequence[LookupResult] | None:
+        """Whether the store holds each of `keys`, or None while no answer is
+        known yet.
 
         Should not block: a key whose answer is not known yet is PENDING, and
         core asks again with the same keys. Core keeps no deadline of its
@@ -102,6 +103,9 @@ class KVStoreConnector(ABC):
         a request whose hit needs it waits until then. A store that waits for
         the answer instead stalls scheduling for as long, so it should bound
         the wait.
+
+        Core keeps the returned sequence, so it must not change: an unchanged
+        answer returned again as the same sequence lets core reuse its plan.
         """
 
     def prefetch(  # noqa: B027

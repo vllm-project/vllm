@@ -82,7 +82,7 @@ from .utils import (
 
 def _never_hit(client) -> None:
     client.lookup.side_effect = lambda req_id, keys, *args, **kwargs: (
-        [False] * len(keys)
+        [LookupResult.MISS] * len(keys)
     )
 
 
@@ -806,7 +806,7 @@ def _keys(num_tokens: int = 48) -> list[KVKey]:
 
 # Rank 0's answer for three keys: the first two present.
 _PRESENT = protocol.encode_presence([True, True, False])
-_FOUND = [True, True, False]
+_FOUND = [LookupResult.HIT, LookupResult.HIT, LookupResult.MISS]
 
 
 def _answer_every_key(sock) -> None:
@@ -938,7 +938,7 @@ def test_admission_lookup_retains_completed_result_until_scheduled():
         sched = connector.connector_scheduler
         assert sched is not None
         future = sched.client._lookups[request.request_id].future
-        assert future.result(timeout=5) == [True, True]
+        assert future.result(timeout=5) == [LookupResult.HIT] * 2
         assert planner.get_num_new_matched_tokens(request, 16) == (16, True)
         assert sched.client._lookups[request.request_id].future is future
         assert mock_make_socket.return_value.send_multipart.call_count == 1
@@ -1064,7 +1064,7 @@ def test_lookup_waits_for_current_reply_after_stale_reply(reply_ready):
     sock.recv.side_effect = [zmq.Again(), _PRESENT]
     try:
         assert client.lookup("req", _keys(), _HASHES[:3], protocol.LOOKUP_MODE) == (
-            _FOUND if reply_ready else [False] * 3
+            _FOUND if reply_ready else [LookupResult.MISS] * 3
         )
         assert sock.send_multipart.call_count == 1
     finally:
@@ -1140,8 +1140,8 @@ def test_lookup_client_refreshes_changed_or_expired_query(monkeypatch, change):
         _lookup_non_block(client, "req", keys)
         refreshed = client._lookups["req"].future
         assert refreshed is not first
-        assert refreshed.result(timeout=5) == [True] * len(keys)
-        assert _lookup_non_block(client, "req", keys) == [True] * len(keys)
+        assert refreshed.result(timeout=5) == [LookupResult.HIT] * len(keys)
+        assert _lookup_non_block(client, "req", keys) == [LookupResult.HIT] * len(keys)
         assert sock.send_multipart.call_count == 2
     finally:
         client.close()
@@ -1280,9 +1280,9 @@ def _answered_lookup(store: MooncakeKVStore, keys: list[KVKey]) -> list[LookupRe
     """Poll the store until rank 0 has answered the lookup."""
     deadline = time.monotonic() + 5.0
     while time.monotonic() < deadline:
-        results = list(store.lookup("r1", keys, _HASHES[:3]))
-        if results != [LookupResult.PENDING] * len(keys):
-            return results
+        results = store.lookup("r1", keys, _HASHES[:3])
+        if results is not None:
+            return list(results)
         time.sleep(0.005)
     raise AssertionError("lookup remained pending")
 
@@ -1302,19 +1302,22 @@ def _sent_mode_and_keys(sock: MagicMock) -> tuple[bytes, list[list[int]]]:
 
 
 def test_store_answers_pending_until_the_lookup_arrives():
-    """An async lookup answers PENDING until rank 0 replies, then per key. It
-    leases what it finds, so a load sends no lease."""
+    """An async lookup answers None until rank 0 replies, then per key, and
+    returns that answer again while it is reused. It leases what it finds, so
+    a load sends no lease."""
     store, client, sock = _lookup_store(lookup_async=True)
     gate = threading.Event()
     sock.recv.side_effect = _gated_recv(gate)
 
-    assert store.lookup("r1", _keys(), _HASHES[:3]) == [LookupResult.PENDING] * 3
+    assert store.lookup("r1", _keys(), _HASHES[:3]) is None
     gate.set()
     assert _answered_lookup(store, _keys()) == [
         LookupResult.HIT,
         LookupResult.HIT,
         LookupResult.MISS,
     ]
+    answer = store.lookup("r1", _keys(), _HASHES[:3])
+    assert store.lookup("r1", _keys(), _HASHES[:3]) is answer
     assert _sent_mode_and_keys(sock)[0] == protocol.LOOKUP_MODE
     assert store.prepare_load("r1", _keys(32), _HASHES[:3]) == [True, True]
     assert sock.send_multipart.call_count == 1
@@ -1456,9 +1459,9 @@ def test_presence_round_trip_keeps_keys_and_answers():
         [0, 0, 16],
     ]
     answer = protocol.encode_presence([False, True])
-    assert protocol.decode_presence(answer, 2) == [False, True]
+    assert protocol.decode_presence(answer, 2, ("no", "yes")) == ["no", "yes"]
     with pytest.raises(ValueError):
-        protocol.decode_presence(protocol.RESP_ERR, 2)
+        protocol.decode_presence(protocol.RESP_ERR, 2, (False, True))
 
 
 def test_scheduler_reset_connector_cache_invokes_connector_reset():

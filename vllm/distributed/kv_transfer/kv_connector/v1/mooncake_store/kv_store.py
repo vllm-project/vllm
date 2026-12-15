@@ -57,17 +57,14 @@ class MooncakeKVStore(KVStoreConnector):
         request_id: str,
         keys: Sequence[KVKey],
         block_hashes: Sequence[BlockHash],
-    ) -> Sequence[LookupResult]:
-        present = self._client.lookup(
+    ) -> Sequence[LookupResult] | None:
+        return self._client.lookup(
             request_id,
             keys,
             block_hashes,
             self._lookup_mode,
             non_block=self._non_block,
         )
-        if present is None:
-            return [LookupResult.PENDING] * len(keys)
-        return [LookupResult.HIT if hit else LookupResult.MISS for hit in present]
 
     def prepare_load(
         self,

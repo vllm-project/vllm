@@ -23,7 +23,7 @@ from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, replace
-from typing import Any, Literal, TypeVar, cast
+from typing import Any, Generic, Literal, TypeVar, cast
 
 import torch
 import zmq
@@ -41,6 +41,7 @@ from vllm.distributed import (
 from vllm.distributed.kv_events import BlockStored
 from vllm.distributed.kv_transfer.kv_connector.store.interface import (
     KVKey,
+    LookupResult,
     StoreLoadJob,
 )
 from vllm.distributed.kv_transfer.kv_connector.utils import (
@@ -2825,21 +2826,26 @@ RESET_TIMEOUT_S = 60.0
 
 
 @dataclasses.dataclass(slots=True)
-class LookupState:
-    future: Future[list[bool]]
+class LookupState(Generic[_T]):
+    future: Future[list[_T]]
     # The keys asked, as `_query` identifies them.
     signature: tuple[int, KVKey | None] | tuple[KVKey, ...]
     deadline: float
     # Freshness runs from when the RPC returned, not when it was queued.
     completed_at: float | None = None
     # Repeated reads of a cached outcome must not update the breaker again.
-    result: list[bool] | None = None
+    result: list[_T] | None = None
 
     def __post_init__(self) -> None:
         self.future.add_done_callback(self._mark_completed)
 
     def _mark_completed(self, _: Future) -> None:
         self.completed_at = time.monotonic()
+
+
+# Per key, the answer for a key the store lacks and for one it holds.
+_LOOKUP_ANSWERS = (LookupResult.MISS, LookupResult.HIT)
+_LEASE_ANSWERS = (False, True)
 
 
 def _lookup_signature(keys: Sequence[KVKey]) -> tuple[int, KVKey | None]:
@@ -2895,8 +2901,8 @@ class LookupKeyClient:
         self.executor = ThreadPoolExecutor(
             max_workers=1, thread_name_prefix="MooncakeLookupClient"
         )
-        self._lookups: dict[str, LookupState] = {}
-        self._leases: dict[str, LookupState] = {}
+        self._lookups: dict[str, LookupState[LookupResult]] = {}
+        self._leases: dict[str, LookupState[bool]] = {}
         prefetch_limit = extra_config.get("lookup_prefetch_limit", 0)
         self._prefetch_slots = (
             threading.BoundedSemaphore(prefetch_limit) if prefetch_limit > 0 else None
@@ -2934,22 +2940,27 @@ class LookupKeyClient:
         )
 
     def _lookup(
-        self, frames: tuple[bytes, ...], num_keys: int, deadline: float
-    ) -> list[bool]:
+        self,
+        frames: tuple[bytes, ...],
+        num_keys: int,
+        answers: tuple[_T, _T],
+        deadline: float,
+    ) -> list[_T]:
         if time.monotonic() >= deadline:
             raise self._LookupExpired("Mooncake lookup expired while queued")
-        return decode_presence(self._request(frames, deadline), num_keys)
+        return decode_presence(self._request(frames, deadline), num_keys, answers)
 
     def _query(
         self,
-        states: dict[str, LookupState],
+        states: dict[str, LookupState[_T]],
         req_id: str,
         keys: Sequence[KVKey],
         block_hashes: Sequence[BlockHash],
         mode: bytes,
+        answers: tuple[_T, _T],
         non_block: bool,
         deadline: float | None = None,
-    ) -> list[bool] | None:
+    ) -> list[_T] | None:
         now = time.monotonic()
         lease = mode == LEASE_MODE
         # A lease asks for the keys of one planned load; two plans may share
@@ -2972,7 +2983,7 @@ class LookupKeyClient:
         if state is None:
             # Only new lookups are gated; pending ones are bounded by deadline.
             if not (breaker.allow() if lease else self._lookup_allowed()):
-                return [False] * len(keys)
+                return [answers[0]] * len(keys)
             if deadline is None:
                 deadline = now + self._lookup_timeout_s
             state = LookupState(
@@ -2980,6 +2991,7 @@ class LookupKeyClient:
                     self._lookup,
                     self._frames(keys, block_hashes, mode),
                     len(keys),
+                    answers,
                     deadline,
                 ),
                 signature=signature,
@@ -3001,7 +3013,7 @@ class LookupKeyClient:
                 else:
                     breaker.record_failure()
                     logger.error("Mooncake lookup failed for %s: %s", req_id, e)
-                state.result = [False] * len(keys)
+                state.result = [answers[0]] * len(keys)
         return state.result
 
     def _lookup_allowed(self) -> bool:
@@ -3016,13 +3028,21 @@ class LookupKeyClient:
         block_hashes: Sequence[BlockHash],
         mode: bytes,
         non_block: bool = False,
-    ) -> list[bool] | None:
+    ) -> list[LookupResult] | None:
         """Whether the store holds each of `keys`, asked in `mode` (LOOKUP_MODE
         leases what it finds, PROBE_MODE only probes). Without `non_block`,
         every call asks rank 0 again; with it, None until the answer arrives,
-        which is then reused until it expires, the keys change, or
-        `discard()`. A failed or expired lookup answers False for every key."""
-        return self._query(self._lookups, req_id, keys, block_hashes, mode, non_block)
+        which is then returned again until it expires, the keys change, or
+        `discard()`. A failed or expired lookup answers MISS for every key."""
+        return self._query(
+            self._lookups,
+            req_id,
+            keys,
+            block_hashes,
+            mode,
+            _LOOKUP_ANSWERS,
+            non_block,
+        )
 
     def lease(
         self,
@@ -3038,7 +3058,14 @@ class LookupKeyClient:
         lookup = self._lookups.get(req_id)
         deadline = None if non_block or lookup is None else lookup.deadline
         return self._query(
-            self._leases, req_id, keys, block_hashes, LEASE_MODE, non_block, deadline
+            self._leases,
+            req_id,
+            keys,
+            block_hashes,
+            LEASE_MODE,
+            _LEASE_ANSWERS,
+            non_block,
+            deadline,
         )
 
     def prefetch(
@@ -3072,6 +3099,7 @@ class LookupKeyClient:
                 self._lookup,
                 self._frames(lookup_keys, block_hashes, mode),
                 len(lookup_keys),
+                _LOOKUP_ANSWERS,
                 deadline,
             )
         except RuntimeError:  # executor shut down
