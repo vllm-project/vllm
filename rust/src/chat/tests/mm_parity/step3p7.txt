@@ -14,6 +14,14 @@ feature 1: image at 175+171 (169 embeds: 0 1*169 0)
   patch_pixel_values: flat dim=0 slices=[Slice(SliceSpec { start: Some(0), stop: Some(0), step: None })] cpu=false F32 [0, 3, 504, 504] sha256:e3b0c44298fc1c149afbf4c8
   pixel_values: batched cpu=false F32 [3, 728, 728] sha256:b9c4d1df5864dd6f298e8d7e
 
+## exif
+prompt (354 tokens): 0 128006 5265 201 128003 128001*81 128005 128004 128003 128001*81 128005 128000 128001*169 128002 72188 270 5380 16 128007 201 128006 624 15059 201 128798 201
+feature 0: image at 4+338 (331 embeds: 0 1*81 0*3 1*81 0 0 1*169 0)
+  num_patches: batched cpu=true I64 [] sha256:d86e8112f3c4c4442126f8e9 = [2]
+  patch_newline_mask: flat dim=0 slices=[Slice(SliceSpec { start: Some(0), stop: Some(2), step: None })] cpu=true I64 [2] sha256:4cbbd8ca5215b8d161aec181 = [1, 0]
+  patch_pixel_values: flat dim=0 slices=[Slice(SliceSpec { start: Some(0), stop: Some(2), step: None })] cpu=false F32 [2, 3, 504, 504] sha256:eff6456727aca1edc6fb6697
+  pixel_values: batched cpu=false F32 [3, 728, 728] sha256:505c24b624cbde3f1041f527
+
 ## wide
 prompt (858 tokens): 0 128006 5265 201 128003 128001*81 128005 128003 128001*81 128005 128003 128001*81 128005 128000 128001*169 128002 128003 128001*81 128005 128004 128003 128001*81 128005 128004 128003 128001*81 128005 128000 128001*169 128002 72188 270 5380 16 128007 201 128006 624 15059 201 128798 201
 feature 0: image at 4+420 (412 embeds: 0 1*81 0 0 1*81 0 0 1*81 0 0 1*169 0)

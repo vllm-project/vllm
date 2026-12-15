@@ -66,6 +66,10 @@ const QWEN3_VL_VIDEO_FPS: f64 = 2.0;
 /// JSON merge patch on its dmm spec.
 pub(super) fn dmm_spec_patch(model_type: &str) -> Value {
     match model_type {
+        // vLLM applies the EXIF orientation of every image (vllm/multimodal/media/image.py).
+        "deepseek_v4" | "deepseek_v41" | "kimi_k25" | "qwen2_vl" | "qwen2_5_vl" | "qwen3_vl"
+        | "qwen3_vl_moe" | "qwen3_5" | "qwen3_5_moe" | "qwen3_omni_moe" | "qwen4_exp"
+        | "qwen4_moe" => json!({"exif_transpose": true}),
         // vLLM's GLM video reference is the transformers processor.
         "glm5_next" => json!({"video": {"fit": "pad", "budget": "per_video"}}),
         // The image placeholder vLLM's Inkling renderer writes; the checkpoint config

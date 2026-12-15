@@ -19,6 +19,13 @@ feature 0: image at 11+20 (20 embeds: 1*20)
   patches_per_image: batched cpu=false I64 [] sha256:3478af7d895d85fb71e1c848 = [80]
   pixel_values: flat dim=0 slices=[Slice(SliceSpec { start: Some(0), stop: Some(80), step: None })] cpu=false F32 [80, 1176] sha256:5cf7f6ab14da901ef5f1c535
 
+## exif
+prompt (42 tokens): 154822 154824 154826 25062 287 29905 371 25 7487 154827 154830 154854*24 154831 74198 279 3687 13 154828 154841
+feature 0: image at 11+24 (24 embeds: 1*24)
+  image_grid_thw: batched cpu=true I64 [3] sha256:7f5cc8e163da82676fe35b78 = [1, 12, 8]
+  patches_per_image: batched cpu=false I64 [] sha256:a3fd08764e225228ee3e534d = [96]
+  pixel_values: flat dim=0 slices=[Slice(SliceSpec { start: Some(0), stop: Some(96), step: None })] cpu=false F32 [96, 1176] sha256:cf1f234381e1f2b8ad21f90d
+
 ## video
 prompt (124 tokens): 154822 154824 154826 25062 287 29905 371 25 7487 154827 154832 154830 154854*100 154831 15 13 15 6486 154833 74198 279 3687 13 154828 154841
 feature 0: video at 11+106 (100 embeds: 0 1*100 0*5)

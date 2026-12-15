@@ -15,3 +15,9 @@ prompt (1286 tokens): 733 16289 28793 28705 32000*1272 28705 13 22836 272 4077 2
 feature 0: image at 4+1272 (1272 embeds: 1*1272)
   image_sizes: batched cpu=true I64 [2] sha256:983eb4c460e30f31052a6084 = [80, 96]
   pixel_values: batched cpu=false F32 [3, 3, 336, 336] sha256:5a0cd502d68b1af38a20a5c4
+
+## exif
+prompt (950 tokens): 733 16289 28793 28705 32000*936 28705 13 22836 272 4077 28723 733 28748 16289 28793
+feature 0: image at 4+936 (936 embeds: 1*936)
+  image_sizes: batched cpu=true I64 [2] sha256:d62972c41e809005153374f9 = [160, 96]
+  pixel_values: batched cpu=false F32 [3, 3, 336, 336] sha256:255c8e231323595770484660

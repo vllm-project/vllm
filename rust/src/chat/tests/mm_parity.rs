@@ -34,6 +34,8 @@ enum Media {
     Images,
     /// One image with a transparent region.
     Alpha,
+    /// One 160x96 JPEG whose EXIF Orientation is 6, shown as 96x160.
+    Exif,
     /// One wide and one tall image, large enough for processors that crop
     /// big images into patches.
     Wide,
@@ -48,6 +50,7 @@ impl Media {
         match self {
             Self::Images => "images",
             Self::Alpha => "alpha",
+            Self::Exif => "exif",
             Self::Wide => "wide",
             Self::Audio => "audio",
             Self::Video => "video",
@@ -62,6 +65,9 @@ impl Media {
             ],
             Self::Alpha => vec![ChatContentPart::image_url(png_data_url(&rgba_image(
                 96, 80,
+            )))],
+            Self::Exif => vec![ChatContentPart::image_url(exif_jpeg_data_url(&rgb_image(
+                160, 96,
             )))],
             Self::Wide => vec![
                 ChatContentPart::image_url(png_data_url(&rgb_image(1600, 500))),
@@ -111,6 +117,25 @@ fn png_data_url(image: &DynamicImage) -> String {
     image.write_to(&mut bytes, ImageFormat::Png).expect("encode PNG");
     let data = base64::engine::general_purpose::STANDARD.encode(bytes.into_inner());
     format!("data:image/png;base64,{data}")
+}
+
+/// `image` as a JPEG with an APP1 segment after SOI whose EXIF Orientation is 6.
+fn exif_jpeg_data_url(image: &DynamicImage) -> String {
+    let mut jpeg = Cursor::new(Vec::new());
+    image.write_to(&mut jpeg, ImageFormat::Jpeg).expect("encode JPEG");
+    let jpeg = jpeg.into_inner();
+    let app1 = [
+        0xFF, 0xE1, 0x00, 0x22, // APP1, length 34
+        b'E', b'x', b'i', b'f', 0x00, 0x00, // Exif identifier
+        b'M', b'M', 0x00, 0x2A, 0x00, 0x00, 0x00, 0x08, // big-endian TIFF, IFD0 at 8
+        0x00, 0x01, // one entry
+        0x01, 0x12, 0x00, 0x03, 0x00, 0x00, 0x00, 0x01, // Orientation, SHORT, count 1
+        0x00, 0x06, 0x00, 0x00, // value 6
+        0x00, 0x00, 0x00, 0x00, // no next IFD
+    ];
+    let bytes = [&jpeg[..2], &app1[..], &jpeg[2..]].concat();
+    let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+    format!("data:image/jpeg;base64,{data}")
 }
 
 /// One second of a 440 Hz tone as 16-bit mono PCM WAV at 16 kHz.
@@ -299,28 +324,28 @@ macro_rules! mm_parity_tests {
 }
 
 mm_parity_tests! {
-    qwen2_vl => "Qwen/Qwen2-VL-2B-Instruct" [Images, Alpha],
-    qwen2_5_vl => "Qwen/Qwen2.5-VL-7B-Instruct" [Images],
-    qwen3_vl => "Qwen/Qwen3-VL-2B-Instruct" [Images, Alpha],
-    qwen3_5 => "Qwen/Qwen3.5-0.8B" [Images],
-    deepseek_v41 => "deepseek-ai/DeepSeek-V4.1-Flash" [Images, Alpha] as BFloat16,
-    gemma4 => "google/gemma-4-E4B-it" [Images, Alpha, Audio],
-    glm53_flash => "zai-org/GLM-5.3-Flash" [Images, Alpha, Video],
-    inkling => "thinkingmachines/Inkling-Small" [Images, Audio],
-    inkling2 => "thinkingmachines/Inkling-2-Mini" [Images],
-    kimi_k25 => "moonshotai/Kimi-K2.5" [Images, Alpha],
-    kimi_k3 => "moonshotai/Kimi-K3" [Images, Alpha],
+    qwen2_vl => "Qwen/Qwen2-VL-2B-Instruct" [Images, Alpha, Exif],
+    qwen2_5_vl => "Qwen/Qwen2.5-VL-7B-Instruct" [Images, Exif],
+    qwen3_vl => "Qwen/Qwen3-VL-2B-Instruct" [Images, Alpha, Exif],
+    qwen3_5 => "Qwen/Qwen3.5-0.8B" [Images, Exif],
+    deepseek_v41 => "deepseek-ai/DeepSeek-V4.1-Flash" [Images, Alpha, Exif] as BFloat16,
+    gemma4 => "google/gemma-4-E4B-it" [Images, Alpha, Exif, Audio],
+    glm53_flash => "zai-org/GLM-5.3-Flash" [Images, Alpha, Exif, Video],
+    inkling => "thinkingmachines/Inkling-Small" [Images, Exif, Audio],
+    inkling2 => "thinkingmachines/Inkling-2-Mini" [Images, Exif],
+    kimi_k25 => "moonshotai/Kimi-K2.5" [Images, Alpha, Exif],
+    kimi_k3 => "moonshotai/Kimi-K3" [Images, Alpha, Exif],
     #[ignore = "gated on the Hub: needs HF_TOKEN"]
-    llama4 => "meta-llama/Llama-4-Scout-17B-16E-Instruct" [Images, Alpha] as BFloat16,
-    llava => "llava-hf/llava-1.5-7b-hf" [Images, Alpha],
-    llava_next => "llava-hf/llava-v1.6-mistral-7b-hf" [Images, Alpha],
+    llama4 => "meta-llama/Llama-4-Scout-17B-16E-Instruct" [Images, Alpha, Exif] as BFloat16,
+    llava => "llava-hf/llava-1.5-7b-hf" [Images, Alpha, Exif],
+    llava_next => "llava-hf/llava-v1.6-mistral-7b-hf" [Images, Alpha, Exif],
     minimax_m3 => "MiniMaxAI/MiniMax-M3" [Images],
     #[ignore = "gated on the Hub: needs HF_TOKEN"]
-    muse_spark => "meta-models/Muse-Spark-Open-816B-A42B-NVFP4" [Images, Audio, Video],
+    muse_spark => "meta-models/Muse-Spark-Open-816B-A42B-NVFP4" [Images, Exif, Audio, Video],
     nemotron_nano_omni => "nvidia/Nemotron-3-Nano-Omni-30B-A3B-Reasoning-BF16" [Images, Alpha],
     nemotron_super_vl => "nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16" [Images],
-    phi3_v => "microsoft/Phi-3.5-vision-instruct" [Images, Alpha],
-    step3_vl => "stepfun-ai/Step3-VL-10B" [Images, Wide],
-    step3p7 => "stepfun-ai/Step-3.7-Flash" [Images, Wide],
-    hy_v4_vl => "tencent/Hy4" [Images, Alpha],
+    phi3_v => "microsoft/Phi-3.5-vision-instruct" [Images, Alpha, Exif],
+    step3_vl => "stepfun-ai/Step3-VL-10B" [Images, Exif, Wide],
+    step3p7 => "stepfun-ai/Step-3.7-Flash" [Images, Exif, Wide],
+    hy_v4_vl => "tencent/Hy4" [Images, Alpha, Exif],
 }

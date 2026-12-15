@@ -18,3 +18,10 @@ feature 0: image at 5+147 (144 embeds: 0 0 1*144 0)
   aspect_ratios: batched cpu=true I64 [2] sha256:814dd7b9784d57c15b9c2972 = [1, 1]
   patches_per_image: batched cpu=true I64 [] sha256:7c9fa136d4413fa6173637e8 = [1]
   pixel_values: flat dim=0 slices=[Slice(SliceSpec { start: Some(0), stop: Some(1), step: None })] cpu=false Bf16 [1, 3, 336, 336] sha256:75165118341da2b1d95a04e1
+
+## exif
+prompt (161 tokens): 200000 200005 1556 200006 368 200080 200090 200092*144 200081 51212 290 6760 26 200008 200005 140680 200006 368
+feature 0: image at 5+147 (144 embeds: 0 0 1*144 0)
+  aspect_ratios: batched cpu=true I64 [2] sha256:814dd7b9784d57c15b9c2972 = [1, 1]
+  patches_per_image: batched cpu=true I64 [] sha256:7c9fa136d4413fa6173637e8 = [1]
+  pixel_values: flat dim=0 slices=[Slice(SliceSpec { start: Some(0), stop: Some(1), step: None })] cpu=false Bf16 [1, 3, 336, 336] sha256:028b9203f7d2142ce14a87da
