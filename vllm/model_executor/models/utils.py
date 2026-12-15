@@ -1338,8 +1338,6 @@ def _promote_draft_quant_config(
         if config_cls in tried:
             continue
         tried.add(config_cls)
-        if not hasattr(config_cls, "from_draft_checkpoint"):
-            continue
         try:
             quant_config = config_cls.from_draft_checkpoint(
                 draft_model_config.model,

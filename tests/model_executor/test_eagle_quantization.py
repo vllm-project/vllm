@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import json
+import logging
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -15,6 +16,7 @@ from vllm.config import (
     SpeculativeConfig,
     VllmConfig,
 )
+from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
 from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (  # noqa: E501
     CompressedTensorsConfig,
 )
@@ -261,3 +263,226 @@ def test_eagle3_lm_head_receives_quant_config():
         assert call_kwargs["quant_config"] is mock_quant_config, (
             "ParallelLMHead must receive the draft model's quant_config"
         )
+
+
+# ---------------------------------------------------------------------------
+# Draft quant config promotion: drafts without a HF quantization_config are
+# offered to every registered backend's from_draft_checkpoint hook.
+# ---------------------------------------------------------------------------
+
+
+def _draft_vllm_config() -> Mock:
+    mock_draft_model_config = Mock(spec=ModelConfig)
+    mock_draft_model_config.model = "fake/draft"
+    mock_draft_model_config.hf_config = Mock()
+    mock_draft_model_config.revision = None
+
+    mock_speculative_config = Mock(spec=SpeculativeConfig)
+    mock_speculative_config.draft_model_config = mock_draft_model_config
+
+    mock_vllm_config = Mock(spec=VllmConfig)
+    mock_vllm_config.speculative_config = mock_speculative_config
+    mock_vllm_config.load_config = Mock(spec=LoadConfig)
+    return mock_vllm_config
+
+
+def _fake_backend(*, claim: bool = False, error: Exception | None = None):
+    """A QuantizationConfig subclass with a scripted promotion hook."""
+
+    class FakeBackend(QuantizationConfig):
+        calls = 0
+
+        def get_name(self):
+            return "fake"
+
+        def get_supported_act_dtypes(self):
+            return [torch.float16]
+
+        @classmethod
+        def get_min_capability(cls):
+            return 0
+
+        @staticmethod
+        def get_config_filenames():
+            return []
+
+        @classmethod
+        def from_config(cls, config):
+            return cls()
+
+        def get_quant_method(self, layer, prefix):
+            return None
+
+        @classmethod
+        def from_draft_checkpoint(cls, model_name, hf_config=None, revision=None):
+            cls.calls += 1
+            if error is not None:
+                raise error
+            return cls() if claim else None
+
+    return FakeBackend
+
+
+def _promote_with_fake_registry(backends: dict) -> QuantizationConfig | None:
+    """Run get_draft_quant_config with no HF quant config and a fake
+    QUANTIZATION_METHODS registry mapping method names to backend classes
+    (or to an exception, for a backend that fails to resolve)."""
+
+    def lookup(method: str):
+        backend = backends[method]
+        if isinstance(backend, Exception):
+            raise backend
+        return backend
+
+    with (
+        patch.object(VllmConfig, "get_quantization_config", return_value=None),
+        patch(
+            "vllm.model_executor.layers.quantization.QUANTIZATION_METHODS",
+            list(backends),
+        ),
+        patch(
+            "vllm.model_executor.layers.quantization.get_quantization_config",
+            side_effect=lookup,
+        ),
+    ):
+        return get_draft_quant_config(_draft_vllm_config())
+
+
+def test_draft_quant_promotion_first_claiming_backend_wins():
+    declines = _fake_backend()
+    first = _fake_backend(claim=True)
+    second = _fake_backend(claim=True)
+
+    result = _promote_with_fake_registry(
+        {"declines": declines, "first": first, "second": second}
+    )
+
+    assert isinstance(result, first)
+    assert declines.calls == 1
+    assert first.calls == 1
+    # Registry order decides: a later claiming backend is never asked.
+    assert second.calls == 0
+
+
+def test_draft_quant_promotion_swallows_backend_errors():
+    raising = _fake_backend(error=RuntimeError("cannot read checkpoint"))
+    claiming = _fake_backend(claim=True)
+
+    result = _promote_with_fake_registry(
+        {
+            "raising": raising,
+            "unresolvable": RuntimeError("no such method"),
+            "claiming": claiming,
+        }
+    )
+
+    assert isinstance(result, claiming)
+    assert raising.calls == 1
+    assert claiming.calls == 1
+
+
+def test_draft_quant_promotion_no_claim_returns_none():
+    result = _promote_with_fake_registry({"a": _fake_backend(), "b": _fake_backend()})
+
+    assert result is None
+
+
+def test_draft_quant_config_from_hf_skips_promotion():
+    mock_quant_config = Mock()
+    with (
+        patch.object(
+            VllmConfig, "get_quantization_config", return_value=mock_quant_config
+        ),
+        patch(
+            "vllm.model_executor.models.utils._promote_draft_quant_config"
+        ) as mock_promote,
+    ):
+        result = get_draft_quant_config(_draft_vllm_config())
+
+    assert result is mock_quant_config
+    mock_promote.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# DFlash load_weights filter: only a stale unquantized .weight entry with a
+# quantized sibling is dropped; everything else streams through untouched.
+# ---------------------------------------------------------------------------
+
+_DFLASH_PARAM_NAMES = {
+    "layers.0.self_attn.qkv_proj.trellis",
+    "layers.0.self_attn.qkv_proj.suh",
+    "layers.0.self_attn.qkv_proj.svh",
+    "layers.0.self_attn.o_proj.weight",
+    "layers.0.mlp.gate_up_proj.trellis",
+    "layers.0.mlp.gate_up_proj.suh",
+    "layers.0.mlp.gate_up_proj.svh",
+    "embed_tokens.weight",
+}
+
+
+def _dflash_filter(stream):
+    from vllm.model_executor.models.qwen3_dflash import (
+        DFlashQwen3Model,
+        _drop_stale_unquantized_weights,
+    )
+
+    return _drop_stale_unquantized_weights(
+        stream, DFlashQwen3Model.hf_to_vllm_mapper, _DFLASH_PARAM_NAMES
+    )
+
+
+def test_dflash_filter_drops_only_stale_unquantized_weights(caplog):
+    tensor = torch.zeros(1)
+    stream = iter(
+        [
+            # Stale .weight next to the layer's quantized storage: dropped.
+            ("layers.0.self_attn.q_proj.weight", tensor),
+            # The quantized storage itself: kept.
+            ("layers.0.self_attn.q_proj.trellis", tensor),
+            # A typo'd key is not the filter's business: kept, so the loader
+            # raises on it exactly as it did before the filter existed.
+            ("layers.0.self_attn.q_prjo.trellis", tensor),
+            # A real unquantized parameter: kept.
+            ("layers.0.self_attn.o_proj.weight", tensor),
+            # Stale .weight behind a stacked (gate/up) mapping: dropped.
+            ("layers.0.mlp.gate_proj.weight", tensor),
+            ("layers.0.mlp.gate_proj.trellis", tensor),
+            # A .weight with no quantized sibling anywhere: kept.
+            ("layers.1.self_attn.q_proj.weight", tensor),
+            # Buffers are not parameters but load fine: kept.
+            ("rotary_emb.inv_freq", tensor),
+        ]
+    )
+
+    with caplog.at_level(
+        logging.WARNING, logger="vllm.model_executor.models.qwen3_dflash"
+    ):
+        kept = [name for name, _ in _dflash_filter(stream)]
+
+    assert kept == [
+        "layers.0.self_attn.q_proj.trellis",
+        "layers.0.self_attn.q_prjo.trellis",
+        "layers.0.self_attn.o_proj.weight",
+        "layers.0.mlp.gate_proj.trellis",
+        "layers.1.self_attn.q_proj.weight",
+        "rotary_emb.inv_freq",
+    ]
+    assert "Dropped 2 stale unquantized weight(s)" in caplog.text
+
+
+def test_dflash_filter_streams_weights():
+    pulled = 0
+
+    def stream():
+        nonlocal pulled
+        for _ in range(10):
+            pulled += 1
+            yield ("layers.0.self_attn.o_proj.weight", torch.zeros(1))
+
+    result = _dflash_filter(stream())
+
+    # A lazy iterator, not a materialized list: pulling one entry from the
+    # filter pulls exactly one entry from the source stream.
+    assert iter(result) is result
+    next(result)
+    assert pulled == 1
