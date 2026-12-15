@@ -2138,20 +2138,36 @@ def test_shortest_prefill_first_follows_a_hit_that_grows_while_queued():
     assert admitted == ["a", "b"]
 
 
-def test_shortest_prefill_first_resumes_preempted_request_first():
-    """A preempted request is not passed over by shorter waiting requests."""
-    scheduler, long, short = _long_and_short(scheduling_policy="shortest_prefill_first")
-    scheduler.add_request(long)
-    scheduler.update_from_output(
-        scheduler.schedule(),
-        ModelRunnerOutput(req_ids=["long"], sampled_token_ids=[[0]]),
+def test_shortest_prefill_first_orders_preempted_request_by_tokens_left():
+    """A preempted request does not go ahead of a running prefill chunk that
+    has fewer tokens left."""
+    scheduler, long, short = _long_and_short(
+        scheduling_policy="shortest_prefill_first", max_num_batched_tokens=16
     )
+    scheduler.add_request(long)
+    assert _prefill_step(scheduler) == {"long": 16}
     scheduler.add_request(short)
+    assert _prefill_step(scheduler) == {"short": 16}
     scheduler.running.remove(long)
     scheduler._preempt_request(long, 0.0)
 
-    output = scheduler.schedule()
-    assert [r.req_id for r in output.scheduled_new_reqs] == ["long", "short"]
+    assert _prefill_step(scheduler) == {"short": 16}
+
+
+def test_shortest_prefill_first_max_wait_does_not_pass_running_chunk():
+    """A request waiting longer than the bound does not go ahead of a running
+    prefill chunk that has fewer tokens left."""
+    scheduler, long, short = _long_and_short(
+        scheduling_policy="shortest_prefill_first",
+        shortest_prefill_first_max_wait=5,
+        max_num_batched_tokens=16,
+    )
+    scheduler.add_request(short)
+    assert _prefill_step(scheduler) == {"short": 16}
+    long.arrival_time -= 10
+    scheduler.add_request(long)
+
+    assert _prefill_step(scheduler) == {"short": 16}
 
 
 def _setup_remote_kv_resume(num_prompt_tokens: int, matched_tokens: int):

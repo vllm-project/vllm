@@ -157,10 +157,11 @@ Three policies are supported via `--scheduling-policy`:
     leaves to compute; for a running prefill chunk, the tokens not yet
     computed. The two take their turn in one order, so a short waiting request
     goes ahead of a long running prefill. With a KV connector, waiting requests whose hit has not been
-    looked up yet follow the others in order of arrival. Preempted requests,
-    and requests that arrived more than `--shortest-prefill-first-max-wait`
-    seconds ago, go ahead of the others. Preemption takes the last running
-    request, as under FCFS.
+    looked up yet follow the others in order of arrival. Requests that arrived
+    more than `--shortest-prefill-first-max-wait` seconds ago go ahead of the
+    others, except that a waiting one still goes ahead of a running prefill
+    only with fewer tokens left. Preemption takes the last running request, as
+    under FCFS.
 
 ### Preemption
 
@@ -171,7 +172,8 @@ blocks are free:
 1. The preempted request's KV cache blocks are freed.
 2. Its progress is reset and it returns to the waiting queue. Under FCFS it
     goes to the front of the queue; under Priority it is reinserted by
-    `(priority, arrival_time)`.
+    `(priority, arrival_time)`; under Shortest prefill first, by the tokens
+    it has left to prefill.
 3. When re-admitted, it is recomputed rather than swapped back from CPU
     memory. Prefix caching or a KV connector can restore part of its progress
     immediately.

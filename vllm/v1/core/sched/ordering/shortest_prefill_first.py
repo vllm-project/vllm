@@ -7,7 +7,7 @@ from typing import Any
 
 from vllm.v1.core.sched.ordering.base import Ordering, OrderingContext
 from vllm.v1.core.sched.request_queue import KeyedRequestQueue, RequestQueue
-from vllm.v1.request import Request, RequestStatus
+from vllm.v1.request import Request
 
 # Requests at the head of each queue re-sorted per step for a changed prefix hit.
 REFRESH_TOP_K = 64
@@ -81,9 +81,11 @@ class ShortestPrefillFirstOrdering(Ordering):  # unref: ignore[unused-class]
     lookup counts, and requests not looked up yet go after the others, in
     arrival order, rather than be ranked by their local hit alone.
 
-    Preempted requests, and those that arrived more than
-    `--shortest-prefill-first-max-wait` seconds ago, go ahead of all others,
-    in arrival order. Preempts the last running request, as FCFS does.
+    Requests that arrived more than `--shortest-prefill-first-max-wait`
+    seconds ago go ahead of all others, in arrival order, except that a
+    waiting one still goes ahead of a running prefill chunk only with fewer
+    tokens left. A preempted request is ordered as any other. Preempts the
+    last running request, as FCFS does.
     """
 
     refreshes_queues = True
@@ -95,14 +97,18 @@ class ShortestPrefillFirstOrdering(Ordering):  # unref: ignore[unused-class]
         self._estimator = context.prefill_estimator
 
     def key(self, request: Request) -> Any:
-        arrival_time = request.arrival_time
-        if request.status == RequestStatus.PREEMPTED or (
-            self.max_wait and time.time() - arrival_time >= self.max_wait
-        ):
-            return (0, arrival_time)
+        if self.max_wait and time.time() - request.arrival_time >= self.max_wait:
+            return (0, request.arrival_time)
+        return self._prefill_key(request)
+
+    def _prefill_key(self, request: Request) -> Any:
         if self._estimator.awaits_lookup(request):
-            return (2, arrival_time)
-        return (1, self._estimator.num_prefill_tokens(request), arrival_time)
+            return (2, request.arrival_time)
+        return (1, self._estimator.num_prefill_tokens(request), request.arrival_time)
+
+    def chunk_goes_first(self, chunk: Request, request: Request) -> bool:
+        """Having waited `max_wait` does not take a request past a chunk."""
+        return self.key(chunk) <= self._prefill_key(request)
 
     def create_queue(self) -> RequestQueue:
         return _Queue(self.key, self.max_wait)

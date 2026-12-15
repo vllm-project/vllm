@@ -210,8 +210,9 @@ class SchedulerConfig:
       cache hit leaves, and running prefill chunks by the tokens not yet
       computed, in one order. With a KV connector, a waiting request's hit is
       known once it has been looked up; until then it follows the others in
-      order of arrival. Preempted requests go first, as do those waiting longer than
-      `shortest_prefill_first_max_wait`.
+      order of arrival. Requests waiting longer than
+      `shortest_prefill_first_max_wait` go first; preempted requests are
+      ordered as any other.
       `cache_aware_admission_window` has no effect under this policy."""
 
     disable_chunked_mm_input: bool = False
@@ -308,7 +309,9 @@ class SchedulerConfig:
     shortest_prefill_first_max_wait: float = Field(default=120.0, ge=0.0)
     """Under the "shortest_prefill_first" policy, seconds since arrival after
     which a request is no longer passed over by shorter ones: such requests go
-    first, in arrival order. Lower values bound the worst-case TTFT more
+    first, in arrival order, except that a waiting one still goes ahead of a
+    running prefill chunk only with fewer tokens left. It is the only bound on
+    the wait of a preempted request. Lower values bound the worst-case TTFT more
     tightly but give up more of the policy's TTFT gain under load; compare
     TTFT p50 and p99 against "fcfs". 0 disables the bound."""
 

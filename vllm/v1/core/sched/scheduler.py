@@ -1318,15 +1318,13 @@ class Scheduler(SchedulerInterface):
                     skip_request(request_queue)
                     continue
 
-                # The next running prefill chunk goes first unless this request
-                # has the smaller key. Requests holding KV blocks go ahead of
-                # the chunks regardless.
+                # The next running prefill chunk may go first. Requests holding
+                # KV blocks go ahead of the chunks regardless.
                 if (
                     pending_chunks
                     and not loads_only
                     and request_queue is not self.kv_holding_waiting
-                    and self.ordering.key(pending_chunks[0])
-                    <= self.ordering.key(request)
+                    and self.ordering.chunk_goes_first(pending_chunks[0], request)
                 ):
                     if not schedule_next_chunk() or preempted_reqs:
                         stopped_on_kv = True
