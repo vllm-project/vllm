@@ -4,6 +4,7 @@
 import pytest
 
 from tests.models.utils import GenerateModelInfo
+from tests.utils import large_gpu_mark
 
 from .ppl_utils import vqa_ppl_test
 
@@ -13,7 +14,7 @@ from .ppl_utils import vqa_ppl_test
 # The other checkpoints need remote code that Transformers cannot load, so their
 # prompts come from the tokenizer, and hf_ppl from the remote-code model on the
 # inputs vLLM processes. <img> and </img> are image layout tokens.
-MODELS = [
+CG_MODELS = [
     GenerateModelInfo(
         "baidu/Qianfan-OCR",
         hf_overrides={"max_dynamic_patch": 1},
@@ -47,6 +48,24 @@ MODELS = [
     ),
 ]
 
+# Skywork-R1V does not implement SupportsEncoderCudaGraph.
+MODELS = [
+    *CG_MODELS,
+    pytest.param(
+        GenerateModelInfo(
+            "Skywork/Skywork-R1V-38B",
+            trust_remote_code=True,
+            image_token_id=151667,
+            ignore_token_ids=[151665, 151666],
+            image_placeholder="<image>",
+            hf_ppl=9.61501693725586,
+        ),
+        # ~72 GiB of bf16 weights must fit in the harness's 0.7 memory budget.
+        marks=[large_gpu_mark(min_gb=120)],
+        id="skywork-r1v",
+    ),
+]
+
 
 @pytest.mark.parametrize("model_info", MODELS)
 @pytest.mark.parametrize("mm_device_do_normalize", [True, False])
@@ -64,7 +83,7 @@ def test_ppl(
     )
 
 
-@pytest.mark.parametrize("model_info", MODELS)
+@pytest.mark.parametrize("model_info", CG_MODELS)
 @pytest.mark.parametrize("mm_device_do_normalize", [True, False])
 def test_ppl_cg(
     hf_runner,

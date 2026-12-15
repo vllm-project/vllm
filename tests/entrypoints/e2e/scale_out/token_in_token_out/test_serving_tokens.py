@@ -118,6 +118,16 @@ async def test_generate_rejects_streaming_prompt_logprobs(client, prompt_logprob
 
 
 @pytest.mark.asyncio
+@pytest.mark.skip_rust_frontend("does not serve render_fingerprint")
+async def test_worker_serves_its_render_fingerprint(client):
+    """A worker must report the fingerprint a render server is compared with."""
+    response = await client.get("/inference/v1/render_fingerprint")
+
+    assert response.status_code == 200
+    assert response.json()["render_fingerprint"].startswith("rf1:")
+
+
+@pytest.mark.asyncio
 async def test_generate_endpoint(client):
     payload = {
         "model": MODEL_NAME,
