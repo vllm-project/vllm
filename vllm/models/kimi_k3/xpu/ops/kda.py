@@ -149,12 +149,12 @@ def _chunk_kda(
                 reason = e.reason
         if backend == "sycl":
             raise _cannot_run(
-                op, reason, "VLLM_XPU_KDA_BACKEND=sycl does not fall back",
+                op, reason, "backend 'sycl' does not fall back",
                 q=q, v=v, lower_bound=lower_bound,
             )  # fmt: skip
     if lower_bound is not None:
         raise _cannot_run(
-            op, reason or "VLLM_XPU_KDA_BACKEND=triton", _TRITON_BOUNDED_PREFILL,
+            op, reason or "backend 'triton'", _TRITON_BOUNDED_PREFILL,
             q=q, v=v, lower_bound=lower_bound,
         )  # fmt: skip
     return _fall_back(op, reason).chunk_kda_with_fused_gate(*args, **kwargs)
@@ -192,7 +192,7 @@ def _fused_recurrent_kda(
         if backend == "sycl":
             raise _cannot_run(
                 "fused_recurrent_kda", reason,
-                "VLLM_XPU_KDA_BACKEND=sycl does not fall back",
+                "backend 'sycl' does not fall back",
                 q=q, v=v, state=initial_state,
             )  # fmt: skip
     return _fall_back("fused_recurrent_kda", reason).fused_recurrent_kda(*args)
@@ -226,7 +226,7 @@ def _fused_recurrent_kda_packed_decode(
                 reason = e.reason
         if backend == "sycl":
             raise _cannot_run(
-                op, reason, "VLLM_XPU_KDA_BACKEND=sycl does not fall back",
+                op, reason, "backend 'sycl' does not fall back",
                 mixed_qkv=mixed_qkv, state=initial_state,
             )  # fmt: skip
     return _fall_back(op, reason).fused_recurrent_kda_packed_decode(*args)
@@ -312,46 +312,65 @@ class KDAOps(NamedTuple):
     fused_recurrent_kda_packed_decode: Callable[..., Any]
 
 
-def get_kda_ops(backend: str = "auto", *, bounded_gate: bool = False) -> KDAOps:
+def _check_stage(stage: str, backend: str, bounded_gate: bool) -> None:
+    """Raise if `backend` cannot serve `stage` ("prefill" or "recurrent")."""
+    if backend == "triton":
+        if stage == "prefill" and bounded_gate:
+            raise ValueError(
+                "XPU KDA prefill backend 'triton' does not support a bounded "
+                f"gate: {_TRITON_BOUNDED_PREFILL}."
+            )
+        return
+    reason = _sycl(stage)[1]
+    if backend == "sycl":
+        if reason is not None:
+            raise RuntimeError(
+                f"XPU KDA {stage} backend 'sycl' needs the vllm-xpu-kernels KDA "
+                f"ops: {reason}"
+            )
+        return
+    if stage == "prefill" and bounded_gate:
+        check_bounded_gate_prefill_supported()
+    if reason is not None:
+        logger.info_once("XPU KDA %s runs on Triton: %s", stage, reason)
+
+
+def get_kda_ops(
+    backend: str = "auto",
+    *,
+    bounded_gate: bool = False,
+    prefill_backend: str | None = None,
+    recurrent_backend: str | None = None,
+) -> KDAOps:
     """Select the KDA functions once, at layer construction.
 
-    `backend` is one of `KDA_BACKENDS`: "auto" runs SYCL and falls back to
+    Each backend is one of `KDA_BACKENDS`: "auto" runs SYCL and falls back to
     Triton for what it does not cover, "sycl" never falls back and "triton"
-    always uses Triton. Unknown backends, "sycl" without the SYCL ops,
-    "triton" with a bounded gate and a bounded gate without the SYCL prefill
-    raise here rather than at the first forward.
+    always uses Triton. `backend` applies to both stages; `prefill_backend`
+    (chunk prefill) and `recurrent_backend` (decode, speculative verify and
+    packed decode) override it for one stage. Unknown backends, "sycl" without
+    the stage's SYCL op, a "triton" prefill with a bounded gate and an "auto"
+    bounded-gate prefill without the SYCL prefill raise here rather than at
+    the first forward.
     """
-    if backend not in KDA_BACKENDS:
-        raise ValueError(
-            f"Unknown XPU KDA backend {backend!r}; expected one of {KDA_BACKENDS}."
-        )
-    if backend == "triton":
-        if bounded_gate:
+    prefill = backend if prefill_backend is None else prefill_backend
+    recurrent = backend if recurrent_backend is None else recurrent_backend
+    for value in (prefill, recurrent):
+        if value not in KDA_BACKENDS:
             raise ValueError(
-                "XPU KDA backend 'triton' does not support a bounded gate: "
-                f"{_TRITON_BOUNDED_PREFILL}."
+                f"Unknown XPU KDA backend {value!r}; expected one of {KDA_BACKENDS}."
             )
-    elif backend == "sycl":
-        reasons = [r for r in (_sycl("prefill")[1], _sycl("recurrent")[1]) if r]
-        if reasons:
-            raise RuntimeError(
-                "XPU KDA backend 'sycl' needs the vllm-xpu-kernels KDA ops: "
-                + "; ".join(dict.fromkeys(reasons))
-            )
+    _check_stage("prefill", prefill, bounded_gate)
+    _check_stage("recurrent", recurrent, bounded_gate)
+    if prefill == "auto":
+        chunk = chunk_kda_with_fused_gate
     else:
-        if bounded_gate:
-            check_bounded_gate_prefill_supported()
-        for stage in ("prefill", "recurrent"):
-            reason = _sycl(stage)[1]
-            if reason is not None:
-                logger.info_once("XPU KDA %s runs on Triton: %s", stage, reason)
-        return KDAOps(
-            chunk_kda_with_fused_gate,
-            fused_recurrent_kda,
-            fused_recurrent_kda_packed_decode,
+        chunk = functools.partial(_chunk_kda, prefill)
+    if recurrent == "auto":
+        recurrent_fns = (fused_recurrent_kda, fused_recurrent_kda_packed_decode)
+    else:
+        recurrent_fns = (
+            functools.partial(_fused_recurrent_kda, recurrent),
+            functools.partial(_fused_recurrent_kda_packed_decode, recurrent),
         )
-    return KDAOps(
-        functools.partial(_chunk_kda, backend),
-        functools.partial(_fused_recurrent_kda, backend),
-        functools.partial(_fused_recurrent_kda_packed_decode, backend),
-    )
+    return KDAOps(chunk, *recurrent_fns)

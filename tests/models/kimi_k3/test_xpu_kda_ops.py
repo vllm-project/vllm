@@ -430,7 +430,7 @@ def test_sycl_backend_does_not_fall_back(triton_calls) -> None:
     xpu_kda, calls = triton_calls
     ops = xpu_kda.get_kda_ops("sycl")
     args, kwargs = _non_square_prefill_args(V=D // 2)
-    with pytest.raises(RuntimeError, match="VLLM_XPU_KDA_BACKEND=sycl"):
+    with pytest.raises(RuntimeError, match="backend 'sycl' does not fall back"):
         ops.chunk_kda_with_fused_gate(*args, **kwargs)
     assert not calls
 

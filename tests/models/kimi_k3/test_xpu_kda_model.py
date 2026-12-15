@@ -106,49 +106,151 @@ def test_alice_ai_uses_xpu_low_rank_layer():
     assert alice_ai._kimi_kda_layer_cls() is KimiLinearGatedDeltaNetAttention
 
 
+def _layer_cls(full_rank: bool):
+    from vllm.models.kimi_k3.xpu import kda
+
+    return (
+        kda.KimiK3DeltaAttention if full_rank else kda.KimiLinearGatedDeltaNetAttention
+    )
+
+
+# (VLLM_XPU_KDA_BACKEND, additional_config) -> per-stage backends: an explicit
+# stage option wins over the env var, which wins over "auto".
+BACKEND_PRECEDENCE = {
+    "default": ("auto", {}, ("auto", "auto")),
+    "env": ("sycl", {}, ("sycl", "sycl")),
+    "explicit_auto": (
+        "triton",
+        {"kda_prefill_backend": "auto", "kda_decode_backend": "auto"},
+        ("triton", "triton"),
+    ),
+    "prefill_option": ("auto", {"kda_prefill_backend": "triton"}, ("triton", "auto")),
+    "decode_option": ("auto", {"kda_decode_backend": "triton"}, ("auto", "triton")),
+    "auto_option_defers_to_env": (
+        "sycl",
+        {"kda_prefill_backend": "auto", "kda_decode_backend": "auto"},
+        ("sycl", "sycl"),
+    ),
+    "option_agrees_with_env": (
+        "triton",
+        {"kda_decode_backend": "triton", "kda_spec_decode_backend": "native"},
+        ("triton", "triton"),
+    ),
+}
+
+
 @pytest.mark.parametrize("full_rank", [True, False])
 @pytest.mark.parametrize("lower_bound", [None, -5.0])
+@pytest.mark.parametrize(
+    "env,additional_config,expected",
+    BACKEND_PRECEDENCE.values(),
+    ids=BACKEND_PRECEDENCE.keys(),
+)
 def test_kda_ops_selected_once_at_construction(
-    tmp_path, monkeypatch, dist_init, full_rank, lower_bound
+    tmp_path,
+    monkeypatch,
+    dist_init,
+    full_rank,
+    lower_bound,
+    env,
+    additional_config,
+    expected,
 ):
     from vllm.models.kimi_k3.xpu import kda
 
-    monkeypatch.setenv("VLLM_XPU_KDA_BACKEND", "triton")
-    layer_cls = (
-        kda.KimiK3DeltaAttention if full_rank else kda.KimiLinearGatedDeltaNetAttention
+    monkeypatch.setenv("VLLM_XPU_KDA_BACKEND", env)
+    vllm_config = _vllm_config(
+        tmp_path, full_rank, lower_bound, additional_config=additional_config
     )
-    vllm_config = _vllm_config(tmp_path, full_rank, lower_bound)
     ops = object()
     with patch.object(kda, "get_kda_ops", return_value=ops) as get_kda_ops:
-        layer = _build(layer_cls, vllm_config)
-    get_kda_ops.assert_called_once_with("triton", bounded_gate=lower_bound is not None)
+        layer = _build(_layer_cls(full_rank), vllm_config)
+    get_kda_ops.assert_called_once_with(
+        bounded_gate=lower_bound is not None,
+        prefill_backend=expected[0],
+        recurrent_backend=expected[1],
+    )
     assert layer._kda_ops is ops
     if not full_rank:
         assert layer._get_kda_ops() is ops
 
 
 @pytest.mark.parametrize("full_rank", [True, False])
-def test_triton_backend_rejects_bounded_gate(
-    tmp_path, monkeypatch, dist_init, full_rank
+@pytest.mark.parametrize(
+    "additional_config",
+    [
+        {"kda_prefill_backend": "triton"},
+        {"kda_decode_backend": "triton"},
+        {"kda_prefill_backend": "triton", "kda_decode_backend": "triton"},
+    ],
+)
+def test_backend_option_conflicts_with_env(
+    tmp_path, monkeypatch, dist_init, full_rank, additional_config
 ):
-    from vllm.models.kimi_k3.xpu import kda
+    monkeypatch.setenv("VLLM_XPU_KDA_BACKEND", "sycl")
+    vllm_config = _vllm_config(tmp_path, full_rank, additional_config=additional_config)
+    with pytest.raises(ValueError, match="Conflicting XPU KDA backends"):
+        _build(_layer_cls(full_rank), vllm_config)
 
-    monkeypatch.setenv("VLLM_XPU_KDA_BACKEND", "triton")
-    layer_cls = (
-        kda.KimiK3DeltaAttention if full_rank else kda.KimiLinearGatedDeltaNetAttention
+
+@pytest.mark.parametrize("full_rank", [True, False])
+@pytest.mark.parametrize(
+    "key,value",
+    [
+        ("kda_prefill_backend", "flashkda"),
+        ("kda_prefill_backend", "flashinfer"),
+        ("kda_prefill_backend", "fused"),
+        ("kda_prefill_backend", "sycl"),
+        ("kda_decode_backend", "native"),
+        ("kda_decode_backend", "flashinfer"),
+        ("kda_spec_decode_backend", "flashinfer"),
+    ],
+)
+def test_rejects_backend_options_xpu_cannot_honor(
+    tmp_path, dist_init, full_rank, key, value
+):
+    vllm_config = _vllm_config(tmp_path, full_rank, additional_config={key: value})
+    with pytest.raises(ValueError, match=f"{key}={value!r}"):
+        _build(_layer_cls(full_rank), vllm_config)
+
+
+@pytest.mark.parametrize("full_rank", [True, False])
+@pytest.mark.parametrize(
+    "env,additional_config",
+    [
+        ("triton", {}),
+        ("auto", {"kda_prefill_backend": "triton"}),
+        ("triton", {"kda_decode_backend": "auto"}),
+    ],
+)
+def test_triton_prefill_rejects_bounded_gate(
+    tmp_path, monkeypatch, dist_init, full_rank, env, additional_config
+):
+    monkeypatch.setenv("VLLM_XPU_KDA_BACKEND", env)
+    vllm_config = _vllm_config(
+        tmp_path, full_rank, -5.0, additional_config=additional_config
     )
     with pytest.raises(ValueError, match="bounded gate"):
-        _build(layer_cls, _vllm_config(tmp_path, full_rank, -5.0))
+        _build(_layer_cls(full_rank), vllm_config)
 
 
-def test_full_rank_rejects_cuda_backend_options(tmp_path, dist_init):
-    from vllm.models.kimi_k3.xpu.kda import KimiK3DeltaAttention
+@pytest.mark.parametrize("full_rank", [True, False])
+def test_triton_decode_accepts_bounded_gate(
+    tmp_path, monkeypatch, dist_init, full_rank
+):
+    """The Triton recurrent kernels support the bounded gate; the prefill
+    stays on SYCL."""
+    require_kda_ops()
+    from vllm.models.kimi_k3.xpu.ops import kda as xpu_ops
 
+    monkeypatch.setenv("VLLM_XPU_KDA_BACKEND", "auto")
     vllm_config = _vllm_config(
-        tmp_path, True, additional_config={"kda_prefill_backend": "flashkda"}
+        tmp_path, full_rank, -5.0, additional_config={"kda_decode_backend": "triton"}
     )
-    with pytest.raises(ValueError, match="kda_prefill_backend"):
-        _build(KimiK3DeltaAttention, vllm_config)
+    ops = _build(_layer_cls(full_rank), vllm_config)._kda_ops
+    assert ops.chunk_kda_with_fused_gate is xpu_ops.chunk_kda_with_fused_gate
+    for fn in (ops.fused_recurrent_kda, ops.fused_recurrent_kda_packed_decode):
+        assert fn.args == ("triton",)
 
 
 @pytest.mark.parametrize("full_rank", [True, False])

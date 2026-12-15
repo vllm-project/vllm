@@ -73,26 +73,60 @@ from vllm.v1.attention.backend import AttentionBackend
 
 logger = init_logger(__name__)
 
-# The only kernel choices the XPU layers serve: every KDA stage runs the
-# functions from `get_kda_ops`, selected by VLLM_XPU_KDA_BACKEND.
-_SUPPORTED_BACKEND_OPTIONS = {
-    "kda_prefill_backend": ("auto", "triton"),
-    "kda_decode_backend": ("auto", "triton"),
-    "kda_spec_decode_backend": ("auto", "native"),
+# Per-stage options the XPU layers honor, mapped to `get_kda_ops` keywords.
+# Speculative verify runs the recurrent stage, so it follows kda_decode_backend;
+# kda_spec_decode_backend only selects NVIDIA kernels and has no XPU choice.
+_STAGE_OPTIONS = {
+    "kda_prefill_backend": "prefill_backend",
+    "kda_decode_backend": "recurrent_backend",
 }
+_STAGE_CHOICES = ("auto", "triton")
+_SPEC_DECODE_OPTIONS = ("auto", "native")
 
 
-def _check_backend_options(vllm_config: VllmConfig) -> None:
+def _resolve_kda_backends(vllm_config: VllmConfig) -> dict[str, str]:
+    """The KDA backend of each stage, as `get_kda_ops` keywords.
+
+    Per stage, an explicit additional_config option (`--kda-prefill-backend`,
+    `--kda-decode-backend`) wins over VLLM_XPU_KDA_BACKEND, which wins over
+    "auto". Options XPU cannot honor (anything but "auto" and "triton"), and
+    an option that names a different non-auto backend than
+    VLLM_XPU_KDA_BACKEND, raise.
+    """
     additional_config = vllm_config.additional_config
     if not isinstance(additional_config, dict):
-        return
-    for key, supported in _SUPPORTED_BACKEND_OPTIONS.items():
-        value = additional_config.get(key, "auto")
-        if value not in supported:
+        additional_config = {}
+    env_backend = envs.VLLM_XPU_KDA_BACKEND
+    spec_backend = additional_config.get("kda_spec_decode_backend") or "auto"
+    if spec_backend not in _SPEC_DECODE_OPTIONS:
+        raise ValueError(
+            "Kimi KDA on XPU does not support "
+            f"kda_spec_decode_backend={spec_backend!r}; supported: "
+            f"{_SPEC_DECODE_OPTIONS}. Speculative decoding follows "
+            "kda_decode_backend."
+        )
+    backends = {}
+    for key, stage in _STAGE_OPTIONS.items():
+        value = additional_config.get(key) or "auto"
+        if value not in _STAGE_CHOICES:
             raise ValueError(
                 f"Kimi KDA on XPU does not support {key}={value!r}; supported: "
-                f"{supported}. Select the XPU kernels with VLLM_XPU_KDA_BACKEND."
+                f"{_STAGE_CHOICES}. Select the SYCL kernels with "
+                "VLLM_XPU_KDA_BACKEND=sycl."
             )
+        if "auto" not in (value, env_backend) and value != env_backend:
+            raise ValueError(
+                f"Conflicting XPU KDA backends: {key}={value!r} but "
+                f"VLLM_XPU_KDA_BACKEND={env_backend!r}. Unset one of them or "
+                "make them agree."
+            )
+        backends[stage] = env_backend if value == "auto" else value
+    logger.info_once(
+        "XPU KDA backends: prefill=%s, recurrent=%s.",
+        backends["prefill_backend"],
+        backends["recurrent_backend"],
+    )
+    return backends
 
 
 class _KimiK3MergedColumnParallelLinear(MergedColumnParallelLinear):
@@ -221,10 +255,9 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
                 f"[{_KDA_GATE_LOGBOUND_MIN}, 0). "
                 f"Got {self.gate_lower_bound}."
             )
-        _check_backend_options(vllm_config)
         self._kda_ops: KDAOps = get_kda_ops(
-            envs.VLLM_XPU_KDA_BACKEND,
             bounded_gate=self.gate_lower_bound is not None,
+            **_resolve_kda_backends(vllm_config),
         )
 
         # Q/K/V/G/f_a/beta. Keep f_a before the narrow beta shard, then align
@@ -742,10 +775,12 @@ class KimiLinearGatedDeltaNetAttention(KimiGatedDeltaNetAttention):
         vllm_config: VllmConfig,
         prefix: str = "",
     ) -> None:
+        # Resolved first: the shared layer only checks kda_prefill_backend
+        # against its own Triton default.
+        backends = _resolve_kda_backends(vllm_config)
         super().__init__(config, vllm_config, prefix)
         self._kda_ops: KDAOps = get_kda_ops(
-            envs.VLLM_XPU_KDA_BACKEND,
-            bounded_gate=self.gate_lower_bound is not None,
+            bounded_gate=self.gate_lower_bound is not None, **backends
         )
 
     def _get_kda_ops(self) -> KDAOps:

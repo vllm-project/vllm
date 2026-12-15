@@ -384,7 +384,7 @@ def test_unknown_backend():
 def test_sycl_backend_never_falls_back(kernels, calls, triton, name, inputs):
     ops = kda.get_kda_ops("sycl")
     args, kwargs = _inputs(name, **inputs)
-    with pytest.raises(RuntimeError, match="VLLM_XPU_KDA_BACKEND=sycl") as e:
+    with pytest.raises(RuntimeError, match="backend 'sycl' does not fall back") as e:
         getattr(ops, name)(*args, **kwargs)
     assert name in str(e.value)
     assert not calls and not triton.loaded
@@ -404,7 +404,7 @@ def test_triton_backend(monkeypatch, calls, triton):
         _assert_forwarded(calls[-1], args, kwargs)
     # A bounded gate is still refused at run time for the prefill only.
     args, kwargs = _inputs(PREFILL, lower_bound=-5.0)
-    with pytest.raises(RuntimeError, match="VLLM_XPU_KDA_BACKEND=triton"):
+    with pytest.raises(RuntimeError, match="backend 'triton'"):
         ops.chunk_kda_with_fused_gate(*args, **kwargs)
     args, kwargs = _inputs(RECURRENT, lower_bound=-5.0)
     assert ops.fused_recurrent_kda(*args, **kwargs) == "triton"
@@ -423,3 +423,77 @@ def test_keyword_calls(kernels, calls, triton):
         ops.fused_recurrent_kda_packed_decode(**dict(zip(names, args)), scale=0.5)
     assert [c[0] for c in calls] == ["sycl", "sycl", "triton"]
     assert all(c[2]["scale"] == 0.5 for c in calls)
+
+
+# ---------------------------------------------------------------------------
+# Per-stage backends
+# ---------------------------------------------------------------------------
+
+
+def _stages(ops, lower_bound=None):
+    """Run every entry of `ops`; return which implementation served each."""
+    served = []
+    for name in ENTRIES:
+        args, kwargs = _inputs(name, lower_bound=lower_bound)
+        served.append(getattr(ops, name)(*args, **kwargs))
+    return served
+
+
+@pytest.mark.parametrize(
+    "backend,stages,expected",
+    [
+        ("auto", dict(prefill_backend="triton"), ["triton", "sycl", "sycl"]),
+        ("auto", dict(recurrent_backend="triton"), ["sycl", "triton", "triton"]),
+        (
+            "triton",
+            dict(prefill_backend="sycl", recurrent_backend=None),
+            ["sycl", "triton", "triton"],
+        ),
+        (
+            "sycl",
+            dict(prefill_backend="triton", recurrent_backend="auto"),
+            ["triton", "sycl", "sycl"],
+        ),
+    ],
+)
+def test_per_stage_backends(kernels, calls, triton, backend, stages, expected):
+    """A stage keyword overrides `backend` for that stage only."""
+    assert _stages(kda.get_kda_ops(backend, **stages)) == expected
+    assert [c[0] for c in calls] == expected
+
+
+def test_per_stage_auto_keeps_the_public_functions(kernels):
+    ops = kda.get_kda_ops(prefill_backend="triton")
+    assert ops.fused_recurrent_kda is kda.fused_recurrent_kda
+    assert ops.fused_recurrent_kda_packed_decode is (
+        kda.fused_recurrent_kda_packed_decode
+    )
+    ops = kda.get_kda_ops(recurrent_backend="triton")
+    assert ops.chunk_kda_with_fused_gate is kda.chunk_kda_with_fused_gate
+
+
+def test_per_stage_bounded_gate(kernels, calls, triton):
+    """Only a Triton prefill refuses the bounded gate."""
+    for stages in (
+        dict(prefill_backend="triton"),
+        dict(prefill_backend="triton", recurrent_backend="sycl"),
+        dict(backend="triton", recurrent_backend="auto"),
+    ):
+        with pytest.raises(ValueError, match="prefill backend 'triton'.*bounded"):
+            kda.get_kda_ops(bounded_gate=True, **stages)
+    ops = kda.get_kda_ops(bounded_gate=True, recurrent_backend="triton")
+    assert _stages(ops, lower_bound=-5.0) == ["sycl", "triton", "triton"]
+
+
+def test_per_stage_sycl_needs_only_its_op(monkeypatch, calls, triton):
+    _install(monkeypatch, Kernels(calls, recurrent_reason="not registered"))
+    ops = kda.get_kda_ops(prefill_backend="sycl", recurrent_backend="triton")
+    assert _stages(ops) == ["sycl", "triton", "triton"]
+    with pytest.raises(RuntimeError, match="recurrent backend 'sycl'.*not registered"):
+        kda.get_kda_ops(prefill_backend="triton", recurrent_backend="sycl")
+
+
+@pytest.mark.parametrize("stage", ["prefill_backend", "recurrent_backend"])
+def test_unknown_stage_backend(stage):
+    with pytest.raises(ValueError, match="Unknown XPU KDA backend 'flashkda'"):
+        kda.get_kda_ops(**{stage: "flashkda"})
