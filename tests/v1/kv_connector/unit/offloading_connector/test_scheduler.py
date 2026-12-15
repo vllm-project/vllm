@@ -329,6 +329,7 @@ def test_swa_offload_window_covers_unaligned_hit(
         tokens_per_hash=8,
         blocks_per_chunk=4,
         offload_prompt_only=True,
+        store_triggers=(StoreTrigger.ON_COMPUTE,),
         async_init=False,
         extra_config={},
         access_mode=OffloadAccessMode.READWRITE,
@@ -6704,6 +6705,44 @@ def test_failed_store_is_not_published_as_cache(request_runner, async_scheduling
     )
     assert runner.manager.complete_store.call_count == 1
     assert runner.manager.complete_store.call_args.kwargs["success"] is False
+
+
+@pytest.mark.parametrize("async_scheduling", [True, False])
+def test_fatal_store_is_quarantined(request_runner, async_scheduling: bool):
+    """A fatal store completes its scheduler job but keeps its chunks held."""
+    tokens_per_block = 4
+    blocks_per_chunk = 3
+    runner = request_runner(
+        blocks_per_chunk=blocks_per_chunk,
+        block_size=tokens_per_block,
+        num_gpu_blocks=100,
+        async_scheduling=async_scheduling,
+        worker_count=3,
+    )
+    runner.new_request(token_ids=[0] * (tokens_per_block * blocks_per_chunk))
+    runner.manager.prepare_store.side_effect = lambda keys, req_context, trigger, **_: (
+        generate_store_output(keys)
+    )
+    runner.run(decoded_tokens=[0, 0], complete_transfers=False)
+    job_id = next(iter(runner.connector_scheduler._job_statuses))
+
+    runner.connector_scheduler.update_connector_output(
+        KVConnectorOutput(
+            kv_connector_worker_meta=OffloadingWorkerMetadata(
+                completed_jobs={job_id: 3},
+                failed_jobs={job_id},
+                fatal_jobs={job_id},
+            )
+        )
+    )
+
+    assert job_id not in runner.connector_scheduler._job_statuses
+    completed = [
+        transfer
+        for call in runner.manager.on_step_end.call_args_list
+        for transfer in call.args[0].transfers
+    ]
+    assert any(t.fatal and t.trigger is not None for t in completed)
 
 
 @pytest.mark.parametrize("async_scheduling", [True, False])

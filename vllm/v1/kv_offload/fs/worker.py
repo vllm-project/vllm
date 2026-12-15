@@ -6,6 +6,7 @@ import time
 from abc import abstractmethod
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from typing import ClassVar
 
 import torch
 
@@ -53,6 +54,8 @@ class FSOffloadingWorker(OffloadingWorker):
     tracking.  Subclasses control how I/O is dispatched by implementing
     submit_io().
     """
+
+    extra_config_keys: ClassVar[frozenset[str]] = frozenset()
 
     def __init__(self, file_mapper: FileMapper, blocks_per_file: int):
         self._file_mapper = file_mapper

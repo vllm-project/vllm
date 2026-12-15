@@ -12,7 +12,7 @@ from tests.v1.kv_connector.unit.offloading_connector.utils import (
     MockOffloadingSpec,
     make_kv_cache_group,
 )
-from tests.v1.kv_connector.unit.utils import create_request
+from tests.v1.kv_connector.unit.utils import as_single_stage, create_request
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
     build_offloading_config,
 )
@@ -66,6 +66,7 @@ def _hybrid_scheduler_config(
             dtype=torch.float32,
         ),
     )
+    kv_cache_config = as_single_stage(kv_cache_config)
     offloading_config = build_offloading_config(vllm_config, kv_cache_config)
     return SchedulerOffloadConfig.from_spec(
         MockOffloadingSpec(offloading_config), vllm_config, kv_cache_config
