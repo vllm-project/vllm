@@ -889,9 +889,10 @@ pub struct SharedRuntimeArgs {
     #[serde(default)]
     pub allow_runtime_lora_updating: bool,
 
-    /// Expose the Cohere Chat v2 API at `/cohere/v2/chat`. Like Python, it is
-    /// set only through `VLLM_ENABLE_COHERE_API`. The Rust frontend does not
-    /// serve it, so only off is accepted.
+    /// Expose the Cohere Chat v2 API at `/cohere/v2/chat`. Python deprecates
+    /// the `VLLM_ENABLE_COHERE_API` environment variable in favor of this
+    /// flag and removes it in v0.36.0. The Rust frontend does not serve the
+    /// API, so only off is accepted.
     #[arg(
         long,
         hide = true,
