@@ -12,7 +12,10 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.events import (
 )
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
-from vllm.v1.core.kv_cache_utils import is_mamba_prefix_caching_group
+from vllm.v1.core.kv_cache_utils import (
+    is_mamba_prefix_caching_group,
+    resolve_kv_cache_block_sizes,
+)
 from vllm.v1.core.single_type_kv_cache_manager import (
     SingleTypeKVCacheManager,
     SlidingWindowManager,
@@ -25,6 +28,7 @@ from vllm.v1.kv_offload.base import (
     OffloadKey,
     ReqContext,
     RequestOffloadingContext,
+    StoreTrigger,
     TierFilter,
     TierMatcher,
     get_offload_block_hash,
@@ -112,6 +116,7 @@ class SchedulerOffloadConfig(NamedTuple):
     num_workers: int
     offload_prompt_only: bool
     supports_partial_tail: bool
+    scheduler_block_size: int
     alignment_tokens: int | None = None
     retention_interval: int | None = None
     dcp_world_size: int = 1
@@ -122,6 +127,7 @@ class SchedulerOffloadConfig(NamedTuple):
     # Lookahead block hashes already cover positions past the computed tokens.
     num_hash_lookahead_tokens: int = 0
     cache_hit_alignment_tokens: int | None = None
+    store_triggers: tuple[StoreTrigger, ...] = (StoreTrigger.ON_COMPUTE,)
 
     @property
     def supports_handoff(self) -> bool:
@@ -170,6 +176,10 @@ class SchedulerOffloadConfig(NamedTuple):
                 alignment_tokens = max(all_tokens_per_chunk)
 
         retention_interval = vllm_config.cache_config.prefix_cache_retention_interval
+        # Same common grid Core rounds the retained decode state to.
+        scheduler_block_size, _ = resolve_kv_cache_block_sizes(
+            kv_cache_config, vllm_config
+        )
 
         kv_group_configs_list: list[GroupOffloadConfig] = []
         for group in spec.config.groups:
@@ -196,6 +206,12 @@ class SchedulerOffloadConfig(NamedTuple):
         has_partial_recurrent_group = any(
             config.requires_cow_source for config in kv_group_configs
         )
+        store_triggers = spec.store_triggers
+        if StoreTrigger.ON_PREEMPTION in store_triggers and has_partial_recurrent_group:
+            raise ValueError(
+                "store_trigger='on_preemption' is not supported for models with "
+                "Mamba prefix-caching KV cache groups."
+            )
         # Store sub-block tails only when core can reuse them. Recurrent blocks
         # stay unsharded under DCP and must divide the full-attention chunk.
         dcp_world_size = vllm_config.parallel_config.decode_context_parallel_size
@@ -262,13 +278,21 @@ class SchedulerOffloadConfig(NamedTuple):
             retention_interval=retention_interval,
             dcp_world_size=dcp_world_size,
             sync_load_budget_bytes=sync_load_budget_bytes,
-            kv_bytes_per_token=sum(
-                kv_cache_config.kv_cache_groups[g.group_id].page_size_bytes
-                // g.tokens_per_block
-                for g in spec.config.groups
+            # Sized for the pipeline stage with the most bytes per token.
+            kv_bytes_per_token=max(
+                sum(
+                    groups[g.group_id].page_size_bytes // g.tokens_per_block
+                    for g in spec.config.groups
+                )
+                for groups in (
+                    kv_cache_config.stage_groups(stage.layers)
+                    for stage in kv_cache_config.pipeline_stages
+                )
             ),
             num_hash_lookahead_tokens=vllm_config.num_hash_lookahead_tokens,
             cache_hit_alignment_tokens=cache_hit_alignment,
+            scheduler_block_size=scheduler_block_size,
+            store_triggers=store_triggers,
         )
 
 
@@ -485,6 +509,11 @@ class RequestOffloadState:
     # In-flight job IDs. Per the connector's invariant, at any given time
     # this contains either a single load job, or one or more store jobs.
     transfer_jobs: set[int] = field(default_factory=set)
+    # (group_idx, block_id, boundary) sources captured by request_finished,
+    # same shape as SchedulerOutput.boundary_state_offloads.
+    finished_boundary_state_offloads: list[tuple[int, int, int]] = field(
+        default_factory=list
+    )
     # time.monotonic() of this request's first deferred offload lookup;
     # None once consumed (observed) or while no lookup is pending.
     deferred_lookup_start_time: float | None = None
