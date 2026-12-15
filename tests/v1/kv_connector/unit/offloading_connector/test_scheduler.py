@@ -325,6 +325,7 @@ def test_swa_offload_window_covers_unaligned_hit(
                 )
                 for i, group in enumerate(groups)
             ),
+            host_pool=None,
         ),
         tokens_per_block=(256, 64, 8),
         tokens_per_hash=8,
