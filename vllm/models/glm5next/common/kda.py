@@ -448,6 +448,15 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
     conv_size: int
     kda_prefill_conv: str
 
+    def replayssm_prefilling_rows(
+        self, attn_metadata: object, num_reqs: int
+    ) -> torch.Tensor:
+        assert isinstance(attn_metadata, GDNAttentionMetadata)
+        masks = attn_metadata.spec_sequence_masks_cpu
+        if masks is None:
+            return torch.ones(num_reqs, dtype=torch.bool, device="cpu")
+        return ~masks[:num_reqs]
+
     def get_cache_checkpoint_alignment(self) -> int | None:
         return kda_prefill_checkpoint_alignment(self.kda_prefill_backend)
 
@@ -642,7 +651,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             )
             self.use_replayssm_trackers = vllm_config.use_replayssm_trackers
             self.replayssm_buffer_len = kda_replayssm.WINDOW
-            self.replayssm_materializer = kda_replayssm.KDAMaterializer
+            self.separate_ring_materializer = kda_replayssm.KDAMaterializer
         else:
             self.kda_decode_backend = _resolve_kda_decode_backend(
                 additional_config.get("kda_decode_backend", "auto")

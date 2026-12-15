@@ -11,11 +11,13 @@ from vllm.model_executor.layers.mamba.mamba_utils import (
     MambaStateCopyFuncs,
     MambaStateCopyFuncsByType,
     get_conv_copy_spec,
+    get_positional_copy_spec,
     get_temporal_copy_spec,
     is_conv_state_dim_first,
 )
 from vllm.triton_utils import tl, triton
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
+from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.core.kv_cache_utils import is_mamba_group, is_mamba_prefix_caching_group
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 from vllm.v1.kv_cache_interface import (
@@ -215,6 +217,8 @@ def _copy_mamba_state_block(
       state[bt[dst_col], :conv_width - token_bias]`
     - temporal state: `token_bias` selects the accepted speculative column,
       `state[bt[src_col + token_bias]] -> state[bt[dst_col]]`
+    - positional state (conv_width < 0, `get_positional_copy_spec`): the
+      whole block as is, `state[bt[src_col]] -> state[bt[dst_col]]`
 
     The caller owns the decision logic (which columns, whether to copy); this
     device function only performs the byte copy for the given metadata slot.
@@ -341,10 +345,13 @@ def _copy_mamba_state_block(
             )
         return
 
-    # Temporal state: copy state[bt[src_col + token_bias]] -> state[bt[dst_col]]
+    # Temporal state: copy state[bt[src_col + token_bias]] -> state[bt[dst_col]];
+    # a positional state (conv_width < 0) holds every speculative token's entry
+    # in its one block, so it is copied from src_col whatever was accepted.
     # Body u64 range is partitioned across TEMPORAL_TILES CTAs to keep the
     # SMs filled at small batch.
-    actual_src_block_id = tl.load(block_table_base + src_col + token_bias).to(tl.int64)
+    src_bias = tl.where(conv_width < 0, 0, token_bias)
+    actual_src_block_id = tl.load(block_table_base + src_col + src_bias).to(tl.int64)
     src_addr = state_base_addr + actual_src_block_id * state_block_stride
     # Use natural block data size (inner_size * elem_size), NOT
     # state_block_stride which is the page stride and can exceed the
@@ -709,16 +716,33 @@ def validate_mamba_state_copy_funcs(
         )
 
 
+def _mamba2_ssm_scale_pages(spec: MambaSpec) -> int:
+    """Return 1 when a Mamba2 spec stores 8-bit SSM state with its scale page.
+
+    The FP32 `(heads, head_dim)` scale page directly follows the SSM state and
+    must move with it.
+    """
+    return int(
+        spec.mamba_type == MambaAttentionBackendEnum.MAMBA2
+        and spec.dtypes[1] in (torch.int8, torch.float8_e4m3fn)
+    )
+
+
 def _get_mamba_gpu_state_copy_funcs(
     spec: MambaSpec,
     layer: Any,
     copy_funcs: MambaStateCopyFuncsByType,
 ) -> MambaStateCopyFuncs:
     state_copy_funcs = copy_funcs[spec.mamba_type]
+    scale_pages = _mamba2_ssm_scale_pages(spec)
     if isinstance(layer, MambaBase) and layer.use_replayssm_trackers:
+        # Separate rings are bound views but only their trackers move with the page.
+        num_states = (
+            3 if hasattr(layer, "separate_ring_materializer") else 6 + scale_pages
+        )
         if (
-            len(spec.shapes) not in (3, 6)
-            or len(spec.shapes) != len(spec.dtypes)
+            len(spec.shapes) != num_states
+            or len(spec.dtypes) != num_states
             or spec.shapes[-1] != (2,)
             or spec.dtypes[-1] != torch.int32
             or state_copy_funcs != (get_conv_copy_spec, get_temporal_copy_spec)
@@ -726,8 +750,8 @@ def _get_mamba_gpu_state_copy_funcs(
             raise ValueError(
                 "ReplaySSM needs conv and temporal states and int32 trackers"
             )
-        state_copy_funcs += (get_temporal_copy_spec,) * (len(spec.shapes) - 2)
-    return state_copy_funcs
+        return state_copy_funcs + (get_temporal_copy_spec,) * (num_states - 2)
+    return state_copy_funcs + (get_temporal_copy_spec,) * scale_pages
 
 
 @dataclasses.dataclass(slots=True)
@@ -889,7 +913,8 @@ class MambaSpecDecodeGPUContext:
         - state_inner_sizes: For conv states, elements per conv position (stride(1)),
           used to compute offset when slicing state[block, offset:]. For temporal
           states, this field is unused (set to 1).
-        - state_conv_widths: Conv dimension size for conv states, 0 for temporal states
+        - state_conv_widths: Conv dimension size for conv states, 0 for temporal
+          states, -1 for positional states (copied whole from the source block)
 
         The conv vs temporal state type is detected by inspecting the copy function
         name: functions containing "conv" are treated as conv states.
@@ -939,7 +964,7 @@ class MambaSpecDecodeGPUContext:
             f"expected {self.num_groups} block tables, got {len(block_tables)}"
         )
         replayssm_groups: list[tuple[list[Any], MambaSpec, torch.Tensor]] = []
-        has_baseline_layer = False
+        has_baseline_temporal_state = False
         for group_local_idx, mamba_group_id in enumerate(self.mamba_group_ids):
             kv_cache_group = kv_cache_config.kv_cache_groups[mamba_group_id]
             mixers: list[Any] = []
@@ -955,12 +980,20 @@ class MambaSpecDecodeGPUContext:
                     isinstance(attention, MambaBase)
                     and attention.use_replayssm_trackers
                 )
-                has_baseline_layer |= not uses_replayssm_trackers
+                # Tracker groups skip every layer's temporal-state copies, so the
+                # other Mamba layers may only hold conv states (e.g. a short conv
+                # that rolls back inside its widened conv window).
+                has_baseline_temporal_state |= (
+                    not uses_replayssm_trackers
+                    and get_temporal_copy_spec in state_copy_funcs
+                )
                 if uses_replayssm_trackers:
-                    if len(kv_caches) != 6:
-                        raise ValueError("ReplaySSM requires six bound state views")
-                    # An extra ring block is bound but is not part of the state page.
-                    kv_caches = (*kv_caches[: len(state_copy_funcs) - 1], kv_caches[-1])
+                    if len(kv_caches) != 6 + _mamba2_ssm_scale_pages(mamba_spec):
+                        raise ValueError(
+                            "ReplaySSM trackers require all bound cache states"
+                        )
+                    if len(state_copy_funcs) == 3:
+                        kv_caches = (kv_caches[0], kv_caches[1], kv_caches[-1])
                     mixers.append(attention)
                 if len(kv_caches) < len(state_copy_funcs):
                     raise ValueError(
@@ -987,9 +1020,10 @@ class MambaSpecDecodeGPUContext:
                     # Element size
                     self.state_elem_sizes[idx] = state.element_size()
 
-                    assert (
-                        copy_func is get_conv_copy_spec
-                        or copy_func is get_temporal_copy_spec
+                    assert copy_func in (
+                        get_conv_copy_spec,
+                        get_temporal_copy_spec,
+                        get_positional_copy_spec,
                     ), f"unexpected copy func: {copy_func}"
                     if copy_func is get_conv_copy_spec:
                         if state.dim() != 3:
@@ -1016,7 +1050,9 @@ class MambaSpecDecodeGPUContext:
                         # which gives the correct byte count even when the
                         # state tensor is as_strided with padded page strides
                         # (state_block_stride would be the page size, too big).
-                        self.state_conv_widths[idx] = 0
+                        self.state_conv_widths[idx] = (
+                            -1 if copy_func is get_positional_copy_spec else 0
+                        )
                         self.state_inner_sizes[idx] = (
                             state[0].numel() if state.dim() > 1 else 1
                         )
@@ -1056,9 +1092,10 @@ class MambaSpecDecodeGPUContext:
                 )
 
         assert idx == self.num_states
-        if replayssm_groups and has_baseline_layer:
+        if replayssm_groups and has_baseline_temporal_state:
             raise ValueError(
-                "mixed ReplaySSM tracker and baseline Mamba layers are unsupported"
+                "ReplaySSM trackers cannot mix with Mamba layers that keep a "
+                "temporal state without trackers"
             )
 
         # Cache per-group block-table base addresses and per-request stride.
@@ -1149,8 +1186,8 @@ class MambaSpecDecodeGPUContext:
         """
         if num_reqs == 0 or not self.is_initialized:
             return
-        if self.replayssm is not None and self.replayssm.materializer is not None:
-            self.replayssm.materializer.fold_before_copy(
+        if self.replayssm is not None and self.replayssm.separate_rings is not None:
+            self.replayssm.separate_rings.fold_before_copy(
                 self.replayssm, idx_mapping, src_col_gpu, state_idx_gpu, num_reqs
             )
         total_states = self.num_states

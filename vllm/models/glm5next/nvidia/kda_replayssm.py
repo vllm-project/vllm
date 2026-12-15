@@ -341,7 +341,7 @@ class KDAMaterializer:
             R=RING_LEN,
             PAD=NULL_BLOCK_ID,
         )
-        ctx.materialize(idx_mapping, src_cols, num_reqs)
+        ctx.apply_plan(idx_mapping, src_cols, num_reqs)
 
     def __call__(self, ctx, idx_mapping, live_cols, num_reqs):
         layers = len(ctx.mixers)

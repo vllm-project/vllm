@@ -1634,7 +1634,8 @@ if _is_cpu():
 
 if _build_custom_ops():
     if _is_hip():
-        ext_modules.append(CMakeExtension(name="vllm._C"))
+        # Only built when an Octave KV cache arch is targeted.
+        ext_modules.append(CMakeExtension(name="vllm._C", optional=True))
     if _is_cuda() or _is_hip():
         ext_modules.append(CMakeExtension(name="vllm._C_stable_libtorch"))
         ext_modules.append(CMakeExtension(name="vllm._moe_C_stable_libtorch"))
@@ -1649,7 +1650,11 @@ package_data = {
         # (e.g. tarball/sdist builds), which silently drops them from
         # the wheel and forces fallback to default launch configs.
         "model_executor/layers/mamba/ops/configs/selective_state_update/*.json",
+        # The ROCm Mamba stochastic-rounding kernels link this LLVM IR.
+        "model_executor/layers/mamba/ops/*.ll",
         "kernels/helion/configs/*/*.json",
+        # Expert placement plans (EPLB initial_placement)
+        "distributed/eplb/plans/*.npz",
         "model_executor/layers/quantization/utils/configs/*.json",
         "entrypoints/serve/instrumentator/static/*.js",
         "entrypoints/serve/instrumentator/static/*.css",
@@ -1659,6 +1664,8 @@ package_data = {
         # GLM-5.3-Flash KDA ReplaySSM kernel (FlashInfer JIT)
         "models/glm5next/nvidia/ops/kda_replayssm*.cu",
         "models/glm5next/nvidia/ops/kda_replayssm*.cuh",
+        # ZAYA1 gfx950 kernels, compiled at first use
+        "models/zaya/amd/*.hip",
         # Built-in multimodal chat template fallbacks (registry.py)
         "transformers_utils/chat_templates/*.jinja",
         # numa_utils.py execs NUMA-bound workers through this wrapper (default
