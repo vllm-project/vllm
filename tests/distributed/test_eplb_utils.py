@@ -473,9 +473,9 @@ def _overrun_warning_worker(rank: int, world_size: int, port: int):
     cleanup_dist_env_and_memory()
 
 
+# The two ranks share one device over gloo, which cannot reduce XPU tensors.
 @pytest.mark.skipif(
-    not (current_platform.is_cuda_alike() or current_platform.is_xpu()),
-    reason="async EPLB needs a CUDA or XPU device",
+    not current_platform.is_cuda_alike(), reason="needs a CUDA or ROCm device"
 )
 def test_async_rearrangement_overrun_warning_names_slowest_rank():
     """When an async cycle overruns step_interval, every EP rank must enter
