@@ -3,14 +3,13 @@
 
 use std::sync::Arc;
 
-use axum::Json;
 use axum::extract::State;
-use axum::extract::rejection::JsonRejection;
 use axum::http::StatusCode;
 use serde::Deserialize;
 
 use crate::error::ApiError;
 use crate::state::AppState;
+use crate::utils::Json;
 use crate::utils::utility_call_error;
 
 #[derive(Debug, Deserialize)]
@@ -20,9 +19,8 @@ pub(crate) struct AbortRequestsRequest {
 
 pub async fn abort_requests(
     State(state): State<Arc<AppState>>,
-    body: Result<Json<AbortRequestsRequest>, JsonRejection>,
+    Json(body): Json<AbortRequestsRequest>,
 ) -> Result<StatusCode, ApiError> {
-    let Json(body) = body?;
     // Empty/missing `request_ids` aborts all in-flight requests.
     let request_ids = body.request_ids.unwrap_or_default();
 
