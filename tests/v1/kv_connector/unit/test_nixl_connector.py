@@ -5595,23 +5595,23 @@ def test_explicit_kv_role_no_deprecation_warning(default_vllm_config, dist_init)
 
 
 @pytest.mark.cpu_test
-@pytest.mark.parametrize("connector_cls", [NixlConnector, NixlPushConnector])
 @pytest.mark.parametrize("connector_role", list(KVConnectorRole))
 @pytest.mark.parametrize("kv_role", ["kv_consumer", "kv_both"])
 @patch(
     "vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker.NixlWrapper",
     FakeNixlWrapper,
 )
-def test_pp_rejects_receiving_roles(
-    default_vllm_config, dist_init, connector_cls, connector_role, kv_role
+def test_pp_push_rejects_receiving_roles(
+    default_vllm_config, dist_init, connector_role, kv_role
 ):
-    """Reject decode PP before stages can report TP-only read completions."""
+    """Push decode PP stays rejected: a push decoder counts one write completion
+    per producer TP rank."""
     block_size = maybe_update_block_size(16)
     config = create_vllm_config(kv_role=kv_role, block_size=block_size)
     config.parallel_config.pipeline_parallel_size = 2
 
-    with pytest.raises(NotImplementedError, match="NIXL connectors.*kv_producer"):
-        connector_cls(
+    with pytest.raises(NotImplementedError, match="NixlPushConnector.*kv_producer"):
+        NixlPushConnector(
             config,
             connector_role,
             make_kv_cache_config(block_size=block_size),

@@ -94,16 +94,14 @@ def check_remote_pp_supported(
             "NixlPushConnector has separate packed PP restrictions."
         )
     if (
-        worker.pp_size > 1
-        or (worker._is_hma_required and (worker.use_mla or worker._is_csa_linear))
+        (worker._is_hma_required and (worker.use_mla or worker._is_csa_linear))
         or worker.dcp_size > 1
         or nixl_agent_meta.dcp_size > 1
         or worker._mixed_mem_types
     ):
         raise NotImplementedError(
-            "Pulling KV from a pipeline-parallel producer requires a PP=1 "
-            "consumer without DCP or mixed-memory KV caches, and no MLA or "
-            "CSA-linear caches under HMA."
+            "Pulling KV from a pipeline-parallel producer requires no DCP, "
+            "mixed-memory KV caches, or MLA or CSA-linear caches under HMA."
         )
 
 

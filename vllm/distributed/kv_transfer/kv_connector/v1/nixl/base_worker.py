@@ -429,7 +429,8 @@ class NixlBaseConnectorWorker:
         blocks, one desc per block, from the start fixed at handshake: one
         broadcast add per group.
         """
-        starts = stage.desc_starts[remote_rank]
+        # A stage that holds none of the local layers has no descs.
+        starts = stage.desc_starts.get(remote_rank, {})
         local_ids: list[np.ndarray] = []
         remote_ids: list[np.ndarray] = []
         for group, local_blocks in enumerate(local_block_ids):
@@ -840,8 +841,8 @@ class NixlBaseConnectorWorker:
         self._skip_dram_xfer = False
 
         # PP>1: this worker holds a contiguous layer slice. Push transfers it
-        # into the PP=1 remote's regions that hold its layers; a PP=1 puller
-        # reads each stage's regions into the local ones holding its layers.
+        # into the PP=1 remote's regions that hold its layers; a puller reads
+        # each remote stage's regions into the local ones holding its layers.
         self.pp_size = vllm_config.parallel_config.pipeline_parallel_size
         if self.pp_size > 1:
             if (
@@ -862,16 +863,6 @@ class NixlBaseConnectorWorker:
                 raise NotImplementedError(
                     "NIXL connectors require every pipeline stage of a "
                     "Mamba/SSM hybrid to hold an attention layer."
-                )
-            # Decode-side PP is unsupported for push (completions counted per
-            # consumer rank). Pull producers may be PP-sharded.
-            if (
-                self._supports_pp_hma
-                and vllm_config.kv_transfer_config.kv_role == "kv_consumer"
-            ):
-                raise NotImplementedError(
-                    "NixlPushConnector consumer (decode) does not support "
-                    "pipeline_parallel_size > 1."
                 )
         # Keep heartbeat handshakes notif-only.
         self._hb_handshake_notif_only = False
