@@ -580,20 +580,44 @@ def stage_combine(c):
         c["s_pad"],
     )
     a = c["args"]
+    half_thr = (ROWS // 2) * s
+    act = tid < 2 * half_thr
+    tc = fx.min(tid, 2 * half_thr - 1)
+    part = tc // half_thr
+    rem = tc % half_thr
+    t, rp = rem // (ROWS // 2), rem % (ROWS // 2)
+    rgd = bid + BLOCKS * part
+    r_en = rsrc(a["enorm"], local * H * 4)
+    # every (pick, row) norm scale this thread needs, in flight before the
+    # RSTD poll (out of range, so not read, for another rank's picks)
+    scs = []
+    for k in range_constexpr(TOPK):
+        le = fx.ptr_load(rt["route"] + (t * 2 * TOPK + k)) - c["rank"] * local
+        mine = act & (le >= 0) & (le < local)
+        scs.append(
+            [
+                fx.Float32(
+                    bo.buffer_load(
+                        r_en,
+                        mine.select(
+                            le * H + rgd * ROWS + 2 * rp + d, fx.Int32(0x1FFFFFFF)
+                        ),
+                        vec_width=1,
+                        dtype=T.f32,
+                    )
+                )
+                for d in range(2)
+            ]
+        )
     # every local pick's rstd -> LDS
     if tid < s * TOPK:
-        t, k = tid // TOPK, tid % TOPK
-        le = fx.ptr_load(rt["route"] + (t * 2 * TOPK + k)) - c["rank"] * local
+        tt, k = tid // TOPK, tid % TOPK
+        le = fx.ptr_load(rt["route"] + (tt * 2 * TOPK + k)) - c["rank"] * local
         if (le >= 0) & (le < local):
             r = c["poll"]([(c["rstd"], tid, 1)])[0][0]
             fx.ptr_store(r.bitcast(fx.Float32), c["rstd_lds"] + tid)
     gpu.barrier()
-    half_thr = (ROWS // 2) * s
-    if tid < 2 * half_thr:
-        part = tid // half_thr
-        rem = tid % half_thr
-        t, rp = rem // (ROWS // 2), rem % (ROWS // 2)
-        rgd = bid + BLOCKS * part
+    if act:
         acc = [fx.Float32(0.0), fx.Float32(0.0)]
         for k in range_constexpr(TOPK):
             le = fx.ptr_load(rt["route"] + (t * 2 * TOPK + k)) - c["rank"] * local
@@ -607,16 +631,7 @@ def stage_combine(c):
                 )
                 ys = bf2_f32(yw)
                 for d in range_constexpr(2):
-                    row = 2 * rp + d
-                    sc = fx.Float32(
-                        bo.buffer_load(
-                            rsrc(a["enorm"], local * H * 4),
-                            le * H + rgd * ROWS + row,
-                            vec_width=1,
-                            dtype=T.f32,
-                        )
-                    )
-                    acc[d] = acc[d] + bf16_round(ys[d] * r * sc) * wt
+                    acc[d] = acc[d] + bf16_round(ys[d] * r * scs[k][d]) * wt
         v0, v1 = bf16_round(acc[0]), bf16_round(acc[1])
         AR.push(c, "ar3", t, rgd * ROWS + 2 * rp, [v0, v1])
     gpu.barrier()
