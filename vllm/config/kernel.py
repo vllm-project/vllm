@@ -372,13 +372,14 @@ class AmdKernelsConfig:
     into a shared scratch before the stock GEMM; the `--monokernel` decode
     kernel reads the packed layout."""
 
-    ergo_ffn_packed_weights: Literal["off", "bf16", "mxfp8"] = "off"
+    ergo_ffn_packed_weights: bool = False
     """Ergo routes `shared_ffn` / `dense_ffn`: a copy of the shared-expert and
     layer-0 dense FFN weights in the decode ReLU² MLP kernel's layout (the
-    stock row-major weights stay for the rows the routes do not serve).
-    "bf16": +2.1 GiB per GPU at TP8; "mxfp8": the shared expert in MXFP8
-    (+1.1 GiB per GPU; changes its output by about 5% rel L2), layer 0 stays
-    bf16. "off": no copy, both routes stay on the stock linears."""
+    stock weights stay for the rows the routes do not serve), in the linears'
+    own format: BF16 (+2.1 GiB per GPU at TP8), or the shared expert's online
+    MXFP8 weights with `--quantization-config` targets (W8A16 in the route and
+    the `--monokernel` decode kernel; the stock online MXFP8 linears are W8A8).
+    Off: no copy, both routes stay on the stock linears."""
 
     @field_validator("disabled_routes", mode="before")
     @classmethod

@@ -86,7 +86,7 @@ shared expert after the routed experts on one stream.
 | `indexer_max_ctx` | `0` | Longest indexer row (compressed entries) the `indexer` kernel is sized for; 0 derives it from `--max-model-len` and each layer's compress ratio. A layer whose bound exceeds the kernel's limit stays on the stock indexer. |
 | `ergo_replicated_vocab_table` | `false` | Ergo: keep the whole fp32 vocabulary table on every rank (+7.5 GiB per GPU at TP8) for `ergo_vocab_embed`. |
 | `ergo_attn_proj_dual_weights` | `false` | Ergo: keep the row-major `wqkv` / `wo` next to the packed copies of `attn_qkv_fused` / `attn_wo_skinny` (+2.4 GiB per GPU at TP8). Off: weights are packed in place and unpacked into a shared scratch for rows the routes do not serve. |
-| `ergo_ffn_packed_weights` | `"off"` | Ergo: a copy of the shared-expert and layer-0 dense FFN weights for `shared_ffn` / `dense_ffn`: `"bf16"` (+2.1 GiB per GPU) or `"mxfp8"` (shared expert in MXFP8, +1.1 GiB per GPU). |
+| `ergo_ffn_packed_weights` | `false` | Ergo: a copy of the shared-expert and layer-0 dense FFN weights for `shared_ffn` / `dense_ffn`, in the linears' own format: BF16 (+2.1 GiB per GPU), or the shared expert's online MXFP8 weights under `--quantization-config` targets. The route and the `--monokernel` decode kernel run them W8A16; the stock online MXFP8 linears are W8A8. |
 | `prefill_warmup` | `true` | Before CUDA graph capture, run every linear at each AITER GEMM bucket above the captured sizes and a few prefill-sized dummy steps, so FlyDSL does not trace kernel variants while serving (adds about 90 s to startup). |
 
 ## Ergo (TP8 + EP8)

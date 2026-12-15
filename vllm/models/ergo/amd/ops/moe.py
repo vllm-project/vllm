@@ -15,8 +15,8 @@ so one all-reduce yields whole rows for the per-expert norm; and the
   Needs `moe_experts`, which reads its MXFP8 rows.
 - `shared_ffn` / `dense_ffn`: the shared expert's and the layer-0 dense FFN's
   ReLU² MLP shard at decode sizes (`decoder/bf16_relu2_mlp_h8192`), on a copy
-  of their weights in the kernel layout: only with
-  `kernel_config.amd_kernels.ergo_ffn_packed_weights`.
+  of their weights in the kernel layout, in the linears' own format (BF16 or
+  online MXFP8): only with `kernel_config.amd_kernels.ergo_ffn_packed_weights`.
 - `shared_overlap`: under `moe_experts`, the shared expert's GEMMs on the aux
   stream beside the routing and the experts.
 
@@ -198,14 +198,45 @@ def rocm_aiter_relu2_mxfp4_routes(
     return routes
 
 
-def ffn_packed_weights() -> str:
+def ffn_packed_weights() -> bool:
     """`kernel_config.amd_kernels.ergo_ffn_packed_weights` of the current vLLM
-    config ("off" without one)."""
+    config (False without one)."""
     from vllm.config import get_current_vllm_config_or_none
 
     cfg = get_current_vllm_config_or_none()
     akr = None if cfg is None else cfg.kernel_config.amd_kernels
-    return "off" if akr is None else akr.ergo_ffn_packed_weights
+    return akr is not None and akr.ergo_ffn_packed_weights
+
+
+def relu2_mlp_format(up, down) -> str | None:
+    """The weight format of the `shared_ffn` / `dense_ffn` copy: the linears'
+    own, "bf16" when unquantized or "mxfp8" under online MXFP8; None for any
+    other (or mixed) quantization."""
+    from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+    from vllm.model_executor.layers.quantization.online.mxfp8 import (
+        Mxfp8OnlineLinearMethod,
+    )
+
+    for cls, fmt in (
+        (UnquantizedLinearMethod, "bf16"),
+        (Mxfp8OnlineLinearMethod, "mxfp8"),
+    ):
+        if all(type(m.quant_method) is cls for m in (up, down)):
+            return fmt
+    return None
+
+
+def _mxfp8_rows(linear) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """`linear`'s MXFP8 codes [N, K] and per-row E8M0 scales [N, K / 32] as
+    uint8, row-major; None when its kernel keeps them otherwise."""
+    from vllm.model_executor.kernels.linear.mxfp8.aiter import row_major_weight
+
+    w = row_major_weight(linear)
+    s = linear.weight_scale.data
+    n, k = w.shape
+    if w.dtype != torch.float8_e4m3fn or tuple(s.shape) != (n, k // 32):
+        return None
+    return w.contiguous().view(torch.uint8), s.contiguous().view(torch.uint8)
 
 
 _relu2_mlp_workspaces: dict[tuple, Any] = {}
@@ -214,60 +245,55 @@ _relu2_mlp_workspaces: dict[tuple, Any] = {}
 class AkrRelu2Mlp:
     """Routes `shared_ffn` / `dense_ffn`: one TP rank's ReLU² MLP shard
     (`relu(x up^T)^2 down^T`, the partial before the all-reduce) on a copy of
-    `up` and `down` in the kernel layout; the stock linears keep theirs."""
+    `up` and `down` in the kernel layout; the stock linears keep theirs. The
+    copy holds the linears' own weights: BF16, or their online MXFP8 codes and
+    scales, which the kernel dequantizes to BF16."""
 
     def __init__(self, ws: Any, w1: Any, w2: Any, max_rows: int) -> None:
         self.ws, self.w1, self.w2, self.max_rows = ws, w1, w2, max_rows
 
     @classmethod
-    def prepare(cls, route: str, up, down, fp8: bool) -> "AkrRelu2Mlp | None":
+    def prepare(cls, route: str, up, down) -> "AkrRelu2Mlp | None":
         from amd_kernels.decoder.bf16_relu2_mlp_h8192 import (
             Relu2MlpWorkspace,
             pack_mxfp8_weight,
             pack_weight,
-            quantize_mxfp8,
         )
 
-        from vllm.model_executor.layers.linear import UnquantizedLinearMethod
-
-        w1, w2 = up.weight, down.weight
-        inter, hidden = w1.shape
-        if not all(
-            isinstance(m.quant_method, UnquantizedLinearMethod) for m in (up, down)
-        ):
-            reason = "quantized linears"
+        fmt = relu2_mlp_format(up, down)
+        fp8 = fmt == "mxfp8"
+        inter, hidden = up.weight.shape
+        rows = [r for m in (up, down) if fp8 and (r := _mxfp8_rows(m)) is not None]
+        if fmt is None:
+            reason = "linears neither unquantized nor online MXFP8"
+        elif fp8 and len(rows) < 2:
+            reason = "MXFP8 weights not row-major with per-row scales"
+        elif not fp8 and {up.weight.dtype, down.weight.dtype} != {torch.bfloat16}:
+            reason = "unquantized linears not in BF16"
         elif (
-            w1.dtype != torch.bfloat16
-            or w2.dtype != torch.bfloat16
-            or hidden != 8192
-            or tuple(w2.shape) != (hidden, inter)
+            hidden != 8192
+            or tuple(down.weight.shape) != (hidden, inter)
             or inter not in RELU2_MLP_MAX_ROWS
         ):
-            reason = f"bf16 up [{inter}, {hidden}] / down {list(w2.shape)}"
+            reason = f"up {list(up.weight.shape)} / down {list(down.weight.shape)}"
         elif fp8 and inter != 1024:
             reason = "MXFP8 weights only for the shared expert"
         else:
             reason = None
         if not covered(f"decoder relu2_mlp ({route})", reason):
             return None
-
-        def pack(w: torch.Tensor) -> Any:
-            return pack_mxfp8_weight(*quantize_mxfp8(w)) if fp8 else pack_weight(w)
-
-        key = (inter, fp8, w1.device)
+        device = up.weight.device
+        key = (inter, fp8, device)
         ws = _relu2_mlp_workspaces.get(key)
         if ws is None:
-            ws = _relu2_mlp_workspaces[key] = Relu2MlpWorkspace(
-                inter, w1.device, fp8=fp8
-            )
-        mlp = cls(
-            ws,
-            pack(w1.data.contiguous()),
-            pack(w2.data.contiguous()),
-            RELU2_MLP_MAX_ROWS[inter],
-        )
+            ws = _relu2_mlp_workspaces[key] = Relu2MlpWorkspace(inter, device, fp8=fp8)
+        if fp8:
+            w1, w2 = (pack_mxfp8_weight(*r) for r in rows)
+        else:
+            w1, w2 = (pack_weight(m.weight.data.contiguous()) for m in (up, down))
+        mlp = cls(ws, w1, w2, RELU2_MLP_MAX_ROWS[inter])
         # the first call compiles every row tier, before graph capture
-        mlp(torch.zeros(MIN_ROWS, hidden, dtype=torch.bfloat16, device=w1.device))
+        mlp(torch.zeros(MIN_ROWS, hidden, dtype=torch.bfloat16, device=device))
         return mlp
 
     def serves(self, x: torch.Tensor) -> bool:

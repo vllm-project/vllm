@@ -105,11 +105,11 @@ class ErgoMLP(nn.Module):
         self.act_fn = ReLUSquaredActivation()
         # amd_kernels route `dense_ffn`, set at load
         self.akr: AkrRelu2Mlp | None = None
-        self.akr_weights = ffn_packed_weights() if ROUTES.on("dense_ffn") else "off"
+        self.akr_weights = ffn_packed_weights() and ROUTES.on("dense_ffn")
 
     def process_weights_after_loading(self) -> None:
-        if self.akr_weights != "off":
-            self.akr = AkrRelu2Mlp.prepare("dense_ffn", self.up, self.down, fp8=False)
+        if self.akr_weights:
+            self.akr = AkrRelu2Mlp.prepare("dense_ffn", self.up, self.down)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         if self.akr is not None and self.akr.serves(x):
@@ -389,9 +389,7 @@ class ErgoMoE(nn.Module):
         # set at load
         self.akr_experts: AkrExperts | None = None
         self.akr_shared: AkrRelu2Mlp | None = None
-        self.akr_shared_weights = (
-            ffn_packed_weights() if ROUTES.on("shared_ffn") else "off"
-        )
+        self.akr_shared_weights = ffn_packed_weights() and ROUTES.on("shared_ffn")
         self.overlap_shared = False
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
@@ -433,12 +431,9 @@ class ErgoMoE(nn.Module):
     def _prepare_amd_kernels(self, experts) -> None:
         if self.tp_experts or self.is_sequence_parallel:
             return
-        if self.akr_shared_weights != "off":
+        if self.akr_shared_weights:
             self.akr_shared = AkrRelu2Mlp.prepare(
-                "shared_ffn",
-                self.shared_up_proj,
-                self.shared_down_proj,
-                fp8=self.akr_shared_weights == "mxfp8",
+                "shared_ffn", self.shared_up_proj, self.shared_down_proj
             )
         if not ROUTES.on("moe_experts"):
             return
