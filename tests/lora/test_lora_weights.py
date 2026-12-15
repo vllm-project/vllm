@@ -83,6 +83,51 @@ def test_moe_packing_keeps_per_expert_scaling():
         torch.testing.assert_close(lora_b, torch.stack(expected[i::3]))
 
 
+@pytest.mark.parametrize("targets", [(1,), (0, 2), (0,), (2,), (0, 1), (1, 2)])
+def test_moe_packing_partial_projections(targets):
+    """Untrained projections contribute zero without changing the trained ones."""
+    loras = []
+    for expert in range(2):
+        for i, (in_dim, out_dim) in enumerate(((4, 6), (6, 4), (4, 6))):
+            value = 1 + 3 * expert + i
+            loras.append(
+                LoRALayerWeights(
+                    f"experts.{expert}.w{i + 1}",
+                    RANK,
+                    ALPHA,
+                    torch.full((RANK, in_dim), float(value)),
+                    torch.full((out_dim, RANK), float(value)),
+                    scaling=RSLORA_SCALING,
+                )
+            )
+    partial = [lora if i % 3 in targets else None for i, lora in enumerate(loras)]
+    packed = PackedLoRALayerWeights.pack_moe(partial, "experts").optimize()
+    for i, lora in enumerate(loras):
+        expert, proj = divmod(i, 3)
+        a = packed.lora_a[proj][expert]
+        b = packed.lora_b[proj][expert]
+        if proj in targets:
+            assert torch.equal(a, lora.lora_a)
+            assert torch.equal(b, lora.lora_b * RSLORA_SCALING)
+        else:
+            assert a.shape == (0, lora.input_dim)
+            assert b.shape == (lora.output_dim, 0)
+            assert torch.equal(b @ a, torch.zeros(lora.output_dim, lora.input_dim))
+
+
+def test_moe_packing_rejects_inconsistent_expert_coverage():
+    loras = moe_loras(1.0) + moe_loras(1.0)
+    with pytest.raises(ValueError, match="missing.*w2"):
+        PackedLoRALayerWeights.pack_moe([*loras[:4], None, loras[5]], "experts")
+
+
+def test_moe_packing_rejects_incomplete_pair():
+    loras = moe_loras(1.0)
+    loras[1].lora_b = None
+    with pytest.raises(ValueError, match="experts.w2"):
+        PackedLoRALayerWeights.pack_moe(loras, "experts")
+
+
 def test_moe_packing_rejects_per_expert_rank():
     """Experts of one projection must share a rank to be stacked."""
     loras = moe_loras(1.0) + moe_loras(1.0)

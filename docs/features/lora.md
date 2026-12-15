@@ -311,6 +311,18 @@ This path applies routing weights to expert outputs. MXFP8 experts are not
 supported yet. Adapter checkpoint naming and 2D/3D layout requirements still
 apply.
 
+## Partial projections in 2D MoE LoRA adapters
+
+For gated MoE models with per-expert 2D weights, each layer can target a
+different set of projections. For example, a layer can target only `down_proj`
+or only `gate_proj` and `up_proj`. A projection omitted from every expert in a
+layer contributes no LoRA update.
+
+Each targeted projection needs both LoRA A and B weights for every expert in
+that layer. If only four of eight experts have `down_proj` weights, vLLM rejects
+the adapter with or without expert parallelism. This check runs before vLLM
+selects the weights for each EP rank.
+
 ## Mixing 2D and 3D MoE LoRA Adapters
 
 To serve 2D-format(based on `megatron`) and 3D-format (based on `peft`) adapters from the same engine instance, start the server with `--enable-mixed-moe-lora-format`
