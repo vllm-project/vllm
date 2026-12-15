@@ -1483,11 +1483,12 @@ def test_packed_groups_glm5_like_hybrid():
     attn = [g for g in groups if g.manager_cls is FullAttentionManager]
     rings = [g for g in groups if g.manager_cls is CircularBufferManager]
     mamba = [g for g in groups if g.manager_cls is MambaManager]
-    assert len(attn) == 1 and len(attn[0].layer_names) == 22
+    # One MLA layer and its indexer per group make a block of about one KDA
+    # state, which every KDA group fills: less memory per request than 11
+    # layers to a group, whose block 34 states fill only partly.
+    assert len(attn) == 11 and all(len(g.layer_names) == 2 for g in attn)
     assert len(rings) == 1 and len(rings[0].layer_names) == 11
-    # 11 * (1.18 MB MLA + 34 KB indexer) per block fits 12 fp32-SSM KDA states.
-    assert len(mamba) == 3
-    assert sum(len(g.layer_names) for g in mamba) == 34
+    assert len(mamba) == 34
 
     kv_cache_config = kv_cache_planning.get_kv_cache_config_from_groups(
         vllm_config, groups, num_blocks=16
@@ -1542,9 +1543,10 @@ def test_mixed_page_size_groups_use_spec_compatibility():
     config.cache_config.kv_cache_layout = "BLNHC"
     groups = get_kv_cache_groups(config, specs)
 
-    assert len(groups) == 3
+    # One MLA layer and its indexer per group: the block is one SWA page.
+    assert len(groups) == 8
     assert {name for group in groups for name in group.layer_names} == set(specs)
-    assert sorted(len(group.layer_names) for group in groups) == [2, 3, 6]
+    assert sorted(len(group.layer_names) for group in groups) == [1] * 5 + [2] * 3
 
 
 def _grouping_config():
@@ -1554,6 +1556,9 @@ def _grouping_config():
         scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=False),
         speculative_config=None,
         cache_config=cache_config,
+        model_config=SimpleNamespace(max_model_len=1024),
+        max_in_flight_tokens=1024,
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
     )
 
 

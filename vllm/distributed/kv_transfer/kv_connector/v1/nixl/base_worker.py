@@ -11,7 +11,7 @@ import queue
 import threading
 import time
 import uuid
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -488,10 +488,13 @@ class NixlBaseConnectorWorker:
 
     def _pair_regions(
         self, nixl_agent_meta: NixlAgentMetadata, remote_pp_stage: bool = False
-    ) -> tuple[list[RegionPair], dict[int, int]]:
+    ) -> tuple[list[RegionPair], list[tuple[int, int]]]:
         """Pair a peer's regions with the local ones through the layers both
-        hold: the `(remote, local, group)` region pairs, and the peer's cache
-        group each local group pairs with.
+        hold: the `(remote, local, link)` region pairs, and the links: each
+        `(local group, peer group)` pair of cache groups holding some layer.
+        A local group links to every peer group holding its layers; groups
+        holding the same layers on both sides link one to one, and their
+        links are numbered as the local groups.
 
         The peer must hold every local layer; layers only the peer holds are
         skipped on a PP stage, which holds a slice of them.
@@ -520,8 +523,8 @@ class NixlBaseConnectorWorker:
         remote_layer_groups = nixl_agent_meta.layer_group_ids
         group_by_layer = self.kv_cache_config.transfer_group_index_by_layer
 
-        pairs: dict[RegionPair, None] = {}
-        remote_group_by_group: dict[int, int] = {}
+        pairs: dict[tuple[int, int, int, int], None] = {}
+        remote_groups_by_group: dict[int, set[int]] = defaultdict(set)
         layers: set[str] = set()
         for remote, layer_names in enumerate(nixl_agent_meta.region_members):
             for layer_name in layer_names:
@@ -541,28 +544,35 @@ class NixlBaseConnectorWorker:
                 remote_group = remote_layer_groups.get(layer_name)
                 if remote_group is None:
                     remote_group = remote_groups[remote] if remote_groups else group
-                # A cache group's blocks pair with those of a single peer group.
-                paired_group = remote_group_by_group.setdefault(group, remote_group)
-                if paired_group != remote_group:
-                    raise NotImplementedError(
-                        f"Engine {engine_id} splits the layers of a local KV "
-                        "cache group across several of its cache groups."
-                    )
-                pairs[(remote, local, group)] = None
+                remote_groups_by_group[group].add(remote_group)
+                pairs[(remote, local, group, remote_group)] = None
         missing = self._region_by_layer.keys() - layers
         if missing and not remote_pp_stage:
             raise RuntimeError(
                 f"Engine {engine_id} does not hold the KV layers "
                 f"{sorted(missing, key=_region_sort_key)}."
             )
-        return list(pairs), remote_group_by_group
+        links = [
+            (group, remote_group)
+            for group in range(len(self._group_spec_types))
+            for remote_group in sorted(remote_groups_by_group.get(group, {group}))
+        ]
+        link_ids = {link: i for i, link in enumerate(links)}
+        return [
+            (remote, local, link_ids[group, remote_group])
+            for remote, local, group, remote_group in pairs
+        ], links
+
+    def _links(self, engine_id: EngineId) -> list[tuple[int, int]]:
+        """The `(local group, peer group)` links of an engine (`_pair_regions`)."""
+        return list(zip(self._link_groups[engine_id], self.remote_group_ids[engine_id]))
 
     def _groups_match(self, engine_id: EngineId) -> bool:
         """Whether every paired layer is in the same cache group on both
         sides."""
-        return all(
-            group == remote_group
-            for group, remote_group in enumerate(self.remote_group_ids[engine_id])
+        groups = list(range(len(self._group_spec_types)))
+        return (
+            self._link_groups[engine_id] == self.remote_group_ids[engine_id] == groups
         )
 
     def __init__(
@@ -1011,9 +1021,12 @@ class NixlBaseConnectorWorker:
         self._layer_views: dict[str, tuple[dict[str, torch.Tensor], bool]] = {}
         # Per engine and cache group, the remote ranks its blocks move with.
         self.source_ranks: dict[EngineId, list[tuple[int, ...]]] = {}
-        # Per engine and cache group, the remote cache group its blocks pair
-        # with (`_pair_regions`).
+        # Per engine, the local and the remote cache group of each link
+        # (`_pair_regions`).
+        self._link_groups: dict[EngineId, list[int]] = {}
         self.remote_group_ids: dict[EngineId, list[int]] = {}
+        # Per engine and link, the local layers it moves.
+        self._link_layers: dict[EngineId, list[list[str]]] = {}
 
         self.enforce_compat_hash = self.kv_transfer_config.get_from_extra_config(
             "enforce_handshake_compat", True
@@ -1846,19 +1859,14 @@ class NixlBaseConnectorWorker:
         # those they can coalesce with: of a remote rank and cache group, in
         # blocks that repeat alike.
         moved: dict[tuple, list[tuple]] = defaultdict(list)
-        for (remote, local, group), ranges_by_rank in zip(pairs, stage.byte_ranges):
-            ssm = _is_ssm_spec(self._group_spec_types[group])
+        link_groups = self._link_groups[engine_id]
+        remote_group_ids = self.remote_group_ids[engine_id]
+        for (remote, local, link), ranges_by_rank in zip(pairs, stage.byte_ranges):
+            ssm = _is_ssm_spec(self._group_spec_types[link_groups[link]])
             units = (1, 1)
             if not ssm:
-                remote_split = 1
-                if remote_splits:
-                    remote_split = remote_splits.get(
-                        self._remote_layer_group(
-                            nixl_agent_meta, self.region_members[local][0]
-                        ),
-                        1,
-                    )
-                units = (block_units[group][0], remote_split)
+                remote_split = remote_splits.get(remote_group_ids[link], 1)
+                units = (block_units[link][0], remote_split)
             addr, _, *blocks = local_regions[local]
             remote_addr, _, *remote_blocks = remote_regions[remote]
             mem_types = self.region_mem_types[local], remote_mem_types[remote]
@@ -1871,7 +1879,7 @@ class NixlBaseConnectorWorker:
                 for offset, remote_offset, num_bytes in ranges:
                     start = addr + offset, remote_addr + remote_offset
                     at = (local, offset), (remote, remote_offset)
-                    moved[rank, group, units, alike].append((*start, num_bytes, *at))
+                    moved[rank, link, units, alike].append((*start, num_bytes, *at))
         # Ranges that follow each other on both sides move as one: the shards
         # a rank holds next to each other, and the pages that the layers of a
         # cache group hold back to back in a block-outermost block, which
@@ -1996,15 +2004,20 @@ class NixlBaseConnectorWorker:
         return math.lcm(*sizes)
 
     def _pair_block_units(
-        self, meta: NixlAgentMetadata, remote_groups: dict[int, int], split: bool
+        self,
+        meta: NixlAgentMetadata,
+        links: list[tuple[int, int]],
+        pairs: list[RegionPair],
+        split: bool,
     ) -> None:
-        """Pair each local cache group's blocks with its peer group's in
-        units of tokens both hold whole numbers of. A peer group's blocks
-        move as `split` units each, the largest that the blocks of every
-        local group pairing with it hold whole: e.g. 4352-token blocks pair
-        with local blocks of 256 and of 11776 tokens as 17 units of 256
-        tokens, 1 and 46 to a local block. Without `split`, a peer's blocks
-        must be whole units of ours. Recurrent state blocks move whole.
+        """Pair the blocks of each link's local and peer group in units of
+        tokens both hold whole numbers of. A peer group's blocks move as
+        `split` units each, the largest that the blocks of every local group
+        linked to it hold whole: e.g. 4352-token blocks pair with local
+        blocks of 256 and of 11776 tokens as 17 units of 256 tokens, 1 and 46
+        to a local block. Without `split`, a peer's blocks must be whole
+        units of ours. Recurrent state blocks, and the links of no region
+        pair (groups a PP stage holds none of), move whole.
         """
         local_tokens = self._group_block_tokens()
 
@@ -2013,13 +2026,14 @@ class NixlBaseConnectorWorker:
                 return meta.block_size
             return meta.group_block_tokens[group]
 
-        token_groups = {
-            group: remote_group
-            for group, remote_group in remote_groups.items()
-            if not _is_ssm_spec(self._group_spec_types[group])
+        paired = {link for _, _, link in pairs}
+        token_links = {
+            link: (group, remote_group)
+            for link, (group, remote_group) in enumerate(links)
+            if link in paired and not _is_ssm_spec(self._group_spec_types[group])
         }
         splits: dict[int, int] = {}
-        for group, remote_group in token_groups.items():
+        for group, remote_group in token_links.values():
             tokens, remote = local_tokens[group], remote_block_tokens(remote_group)
             splits[remote_group] = math.lcm(
                 splits.get(remote_group, 1), remote // math.gcd(tokens, remote)
@@ -2035,8 +2049,8 @@ class NixlBaseConnectorWorker:
                 f"Pairing the KV blocks of engine {meta.engine_id} would split "
                 f"them into more than {_MAX_HYBRID_BLOCK_SPLIT} transfers each."
             )
-        units = [(1, 1)] * len(self._group_spec_types)
-        for group, remote_group in token_groups.items():
+        units = [(1, 1)] * len(links)
+        for link, (group, remote_group) in token_links.items():
             split = splits.get(remote_group, 1)
             unit = remote_block_tokens(remote_group) // split
             if split > 1 and unit % (page := self._group_page_tokens(group)):
@@ -2045,7 +2059,7 @@ class NixlBaseConnectorWorker:
                     f"the {page}-token kernel pages of local cache group {group} "
                     f"into {unit}-token units."
                 )
-            units[group] = (local_tokens[group] // unit, unit)
+            units[link] = (local_tokens[group] // unit, unit)
         self._block_units[meta.engine_id] = units
         if not splits:
             return
@@ -2177,24 +2191,22 @@ class NixlBaseConnectorWorker:
                 )
         if remote_pp_size > 1:
             check_remote_pp_supported(self, nixl_agent_meta)
-        pairs, remote_groups = self._pair_regions(
+        pairs, links = self._pair_regions(
             nixl_agent_meta, remote_pp_stage=remote_pp_size > 1
         )
-        # Every stage adds the remote cache group its groups pair with.
-        remote_group_ids = self.remote_group_ids.setdefault(
-            engine_id, list(range(len(self._group_spec_types)))
-        )
-        for group, remote_group in remote_groups.items():
-            remote_group_ids[group] = remote_group
+        self._link_groups[engine_id] = [group for group, _ in links]
+        self.remote_group_ids[engine_id] = [remote_group for _, remote_group in links]
         if remote_pp_size > 1 and not self._groups_match(engine_id):
             raise NotImplementedError(
                 "Pulling KV from a pipeline-parallel producer requires the same "
                 "KV cache groups on both sides."
             )
+        self._link_layers[engine_id] = self._layers_by_link(links, pairs)
         # The push WRITE path is not validated with split remote blocks.
         self._pair_block_units(
             nixl_agent_meta,
-            remote_groups,
+            links,
+            pairs,
             split=self._has_mamba and self.use_mla and self._TRANSFER_MODE == "pull",
         )
         stage = self._add_remote_stage(
@@ -2254,16 +2266,16 @@ class NixlBaseConnectorWorker:
         if not stage.byte_ranges:
             stage.byte_ranges = self._tp_byte_ranges(
                 nixl_agent_meta,
-                [(local, group) for _, local, group in pairs],
+                [(local, links[link][0]) for _, local, link in pairs],
                 remote_tp_size,
                 remote_dcp_size,
                 receiving=self._TRANSFER_MODE == "pull",
             )
-            # Every stage adds the ranks its cache groups move with.
+            # Every stage adds the ranks its links move with.
             source_ranks = [set(r) for r in self.source_ranks.get(engine_id, [])]
-            source_ranks += [set() for _ in self._group_spec_types[len(source_ranks) :]]
-            for (_, _, group), ranges_by_rank in zip(pairs, stage.byte_ranges):
-                source_ranks[group].update(ranges_by_rank)
+            source_ranks += [set() for _ in links[len(source_ranks) :]]
+            for (_, _, link), ranges_by_rank in zip(pairs, stage.byte_ranges):
+                source_ranks[link].update(ranges_by_rank)
             self.source_ranks[engine_id] = [tuple(sorted(r)) for r in source_ranks]
         self._prep_descs(
             nixl_agent_meta,
@@ -2272,6 +2284,22 @@ class NixlBaseConnectorWorker:
             stage,
         )
         return remote_agent_name
+
+    def _layers_by_link(
+        self, links: list[tuple[int, int]], pairs: list[RegionPair]
+    ) -> list[list[str]]:
+        """The local layers each link moves: its group's, unless the group
+        links to several peer groups."""
+        groups = self.kv_cache_config.transfer_groups
+        num_links = Counter(group for group, _ in links)
+        layers: list[dict[str, None]] = [
+            dict.fromkeys(groups[group].layer_names if num_links[group] == 1 else ())
+            for group, _ in links
+        ]
+        for _, local, link in pairs:
+            if num_links[links[link][0]] > 1:
+                layers[link].update(dict.fromkeys(self.region_members[local]))
+        return [list(names) for names in layers]
 
     def _add_remote_stage(
         self,
@@ -2384,7 +2412,7 @@ class NixlBaseConnectorWorker:
     def post_process_device_kv_on_receive(
         self,
         block_size_ratio: int,
-        block_ids_list: list[tuple[int, list[int], range]],
+        block_ids_list: list[tuple[list[str], list[int], range]],
         convert: bool = True,
     ):
         """Post process device kv cache after receiving from remote.
@@ -2433,11 +2461,8 @@ class NixlBaseConnectorWorker:
                 block_size_ratio,
             )
 
-        for group, block_ids, covered_sub_blocks in block_ids_list:
-            attn_caches = [
-                self.device_kv_caches[name]
-                for name in self.kv_cache_config.transfer_groups[group].layer_names
-            ]
+        for layer_names, block_ids, covered_sub_blocks in block_ids_list:
+            attn_caches = [self.device_kv_caches[name] for name in layer_names]
             # Older call sites pass a covered count; `_pair_blocks`
             # records a range of remote-sized sub-blocks.
             if isinstance(covered_sub_blocks, int):
@@ -2470,7 +2495,6 @@ class NixlBaseConnectorWorker:
                         )
 
             if sub_blocks_in_last or sub_blocks_in_head:
-                layer_names = self.kv_cache_config.transfer_groups[group].layer_names
                 for name, cache in zip(layer_names, attn_caches):
                     units = self._received_units(name, cache, block_size_ratio)
                     if sub_blocks_in_last:
@@ -2630,25 +2654,27 @@ class NixlBaseConnectorWorker:
                 != self._physical_blocks_per_logical_kv_block
             )
             if max(ratios) > 1 or self.enable_permute_local_kv or hetero_ppl:
-                remote_group_ids = self.remote_group_ids[meta.remote.engine_id]
-                for g, local_group in enumerate(meta.local_physical_block_ids):
+                engine_id = meta.remote.engine_id
+                link_layers = self._link_layers[engine_id]
+                for link, (g, remote_group) in enumerate(self._links(engine_id)):
+                    local_group = meta.local_physical_block_ids[g]
                     if not local_group or _is_ssm_spec(self._group_spec_types[g]):
                         continue
-                    block_size_ratio = ratios[g]
+                    block_size_ratio = ratios[link]
                     # Range of remote-sized sub-blocks the transfer covered;
                     # everything outside it was clipped and must be zeroed.
                     covered_sub_blocks = (
-                        meta.covered_sub_blocks[g]
+                        meta.covered_sub_blocks[link]
                         if meta.covered_sub_blocks is not None
                         else range(
                             min(
                                 len(local_group) * block_size_ratio,
-                                len(meta.remote.block_ids[remote_group_ids[g]]),
+                                len(meta.remote.block_ids[remote_group]),
                             )
                         )
                     )
                     block_ids_for_blocksize_post_process[block_size_ratio].append(
-                        (g, local_group, covered_sub_blocks)
+                        (link_layers[link], local_group, covered_sub_blocks)
                     )
             # post processing for heterogeneous attention
             if self.enable_heterogeneous_attn_post_process:
@@ -2959,18 +2985,18 @@ class NixlBaseConnectorWorker:
         self,
         engine_id: EngineId,
         remote_rank: int,
-        group: int,
+        link: int,
         local_block_ids: Sequence[int],
-        remote_group: int,
         remote_block_ids: Sequence[int],
         *,
         num_computed_blocks: int | None = None,
         num_tokens: int | None = None,
     ) -> tuple[list[int], list[int], range]:
-        """Pair the transfer blocks a cache group holds of a request with
-        those a remote rank holds of it: those at the same position in the
-        request. A transfer block is a remote kernel block, and a kernel
-        block of ours is `block_size_ratio` of them.
+        """Pair the transfer blocks a link's local cache group holds of a
+        request with those a remote rank holds of it in the link's remote
+        group: those at the same position in the request. A transfer block
+        is a remote kernel block, and a kernel block of ours is
+        `block_size_ratio` of them.
 
         `local_block_ids` start `num_computed_blocks` into this rank's
         blocks of the request. Without that count the lists are not shared
@@ -2990,7 +3016,9 @@ class NixlBaseConnectorWorker:
         """
         assert self.transfer_topo is not None
         remote_info = self.transfer_topo.get_engine_info(engine_id)
-        ratio, unit_tokens = self._block_units[engine_id][group]
+        group = self._link_groups[engine_id][link]
+        remote_group = self.remote_group_ids[engine_id][link]
+        ratio, unit_tokens = self._block_units[engine_id][link]
         per_block = self._physical_blocks_per_group[group] * ratio
         remote_per_block = self._remote_physical_blocks_per_group[engine_id][
             remote_group
@@ -3059,6 +3087,7 @@ class NixlBaseConnectorWorker:
         decode_physical_per_logical: int,
         prefill_physical_per_logical: int,
         prefill_group_ids: Sequence[int] | None = None,
+        decode_group_ids: Sequence[int] | None = None,
     ) -> tuple[BlockIds, BlockIds]:
         """Trim block ID lists so only the uncomputed suffix is transferred.
 
@@ -3078,10 +3107,14 @@ class NixlBaseConnectorWorker:
         groups end-trim to the uncomputed suffix when physical-per-logical
         matches.
 
-        Each decode group `i` pairs with prefill group `prefill_group_ids[i]`,
-        the one holding the same layers on that side (`_pair_regions`); the
-        same group by default. The returned lists are indexed by decode group.
+        Each decode list `i` holds the blocks of decode group
+        `decode_group_ids[i]` and pairs with prefill group
+        `prefill_group_ids[i]`, the one holding the same layers on that side
+        (`_pair_regions`); group `i` on both sides by default. The returned
+        lists are indexed as the decode lists.
         """
+        if decode_group_ids is None:
+            decode_group_ids = range(len(decode_block_ids))
         if prefill_group_ids is None:
             prefill_block_ids = list(prefill_block_ids)
         else:
@@ -3114,7 +3147,7 @@ class NixlBaseConnectorWorker:
             for i, prefill_group in enumerate(prefill_block_ids):
                 num_decode_blocks = len(decode_block_ids[i])
                 num_prefill_blocks = len(prefill_group)
-                if _is_ssm_spec(self._group_spec_types[i]):
+                if _is_ssm_spec(self._group_spec_types[decode_group_ids[i]]):
                     if num_decode_blocks == num_prefill_blocks:
                         continue
                     # Only state-bearing slots reach here, normally just one
@@ -3369,6 +3402,8 @@ class NixlBaseConnectorWorker:
         self.dst_num_blocks.pop(engine_id, None)
         self.source_ranks.pop(engine_id, None)
         self.remote_group_ids.pop(engine_id, None)
+        self._link_groups.pop(engine_id, None)
+        self._link_layers.pop(engine_id, None)
         self._remote_physical_blocks_per_group.pop(engine_id, None)
         self._remote_block_splits.pop(engine_id, None)
         self._block_units.pop(engine_id, None)
