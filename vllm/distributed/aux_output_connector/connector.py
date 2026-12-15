@@ -48,7 +48,7 @@ logger = init_logger(__name__)
 
 def send_listed_abort_outputs(
     requests: list[Request],
-    output_queue: Queue[tuple[int, EngineCoreOutputs] | bytes],
+    output_queue: Queue[Any],
 ) -> list[Request]:
     """Send the final outputs of the aborted requests that have an object
     listing, with it, and return the other requests."""

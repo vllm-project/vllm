@@ -120,6 +120,7 @@ class WorkerSentinel:
         # teardown cannot reach old NCCL groups before the cleanup aborts them.
         self._device_cleanup_executor.shutdown(wait=True)
 
+    @torch.inference_mode()
     def handle_command(self, ft_request: FaultToleranceRequest):
         """Dispatch an FT command by instruction name."""
         with set_current_vllm_config(self.worker.vllm_config):
