@@ -43,6 +43,9 @@ from vllm.v1.outputs import KVConnectorOutput
 
 if TYPE_CHECKING:
     from vllm.distributed.kv_events import KVCacheEvent
+    from vllm.distributed.kv_transfer.kv_connector.store.interface import (
+        KVStoreConnector,
+    )
     from vllm.forward_context import ForwardContext
     from vllm.v1.core.block_pool import BlockPool
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
@@ -327,6 +330,12 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
     @property
     def has_unordered_loads(self) -> bool:
         return any(c.has_unordered_loads for c in self._connectors)
+
+    @property
+    def store_connector(self) -> "KVStoreConnector | None":
+        stores = [s for c in self._connectors if (s := c.store_connector) is not None]
+        assert len(stores) <= 1, "At most one sub-connector can be a KV store"
+        return stores[0] if stores else None
 
     @classmethod
     def supports_sleep_mode(cls, kv_transfer_config: "KVTransferConfig") -> bool:

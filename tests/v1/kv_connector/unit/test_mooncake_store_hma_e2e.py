@@ -30,7 +30,6 @@ from tests.v1.kv_connector.unit.test_mooncake_store_worker import (
 from tests.v1.kv_connector.unit.utils import (
     as_pipeline_stage,
     as_single_stage,
-    make_store_load_planner,
     plan_store_load,
 )
 from vllm.distributed.kv_transfer.kv_connector.store.interface import StoreLoadJob
@@ -263,11 +262,6 @@ def _store_load(
 ) -> tuple[int, StoreLoadJob | None]:
     """The hit core plans for a `num_tokens`-token request over the store
     behind `worker`, and the load job it sends the workers."""
-    planner = make_store_load_planner(
-        MooncakeKVStore(vllm_config, _WorkerLookupClient(worker)),
-        kv_cache_config,
-        vllm_config,
-    )
     request = Request(
         "r0",
         list(range(num_tokens)),
@@ -275,7 +269,8 @@ def _store_load(
         None,
         block_hashes=list(block_hashes),
     )
-    return plan_store_load(planner, request, kv_cache_config)
+    store = MooncakeKVStore(vllm_config, _WorkerLookupClient(worker))
+    return plan_store_load(store, request, kv_cache_config, vllm_config)
 
 
 def _read_keys(worker, job: StoreLoadJob) -> list[str]:

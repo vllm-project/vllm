@@ -26,7 +26,6 @@ from vllm.v1.kv_cache_interface import (
 from .utils import (
     HeldKeysStore,
     create_request,
-    make_store_load_planner,
     plan_store_load,
 )
 
@@ -81,10 +80,9 @@ def _planned_load(
     kv_cache_config = KVCacheConfig(
         num_blocks=100, kv_cache_tensors=[], kv_cache_groups=groups
     )
-    planner = make_store_load_planner(HeldKeysStore(saved), kv_cache_config)
     # One token more than the prefix: a hit never covers the last token.
     request = create_request(num_tokens=token_len + 1, block_size=hash_block_size)
-    hit, job = plan_store_load(planner, request, kv_cache_config)
+    hit, job = plan_store_load(HeldKeysStore(saved), request, kv_cache_config)
     assert job is not None
     return hit, job.keys
 

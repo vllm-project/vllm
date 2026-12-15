@@ -25,6 +25,7 @@ from vllm.distributed.kv_transfer.kv_connector.store.interface import (
     KVKey,
     LookupResult,
 )
+from vllm.distributed.kv_transfer.kv_connector.store.loads import StoreLoadPlanner
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorRole,
     KVConnectorTransferResults,
@@ -286,7 +287,7 @@ def test_capacity_only_scheduler_allows_mamba_without_prefix_caching(
             kv_cache_config,
         )
         assert isinstance(connector, mooncake_store_connector.MooncakeStoreConnector)
-        assert connector.get_num_new_matched_tokens(MagicMock(), 0) == (0, False)
+        assert connector.store_connector is None
         meta = connector.build_connector_meta(SchedulerOutput.make_empty())
 
     mock_client.return_value.lookup.assert_not_called()
@@ -908,6 +909,7 @@ def test_admission_lookup_retains_completed_result_until_scheduled():
         kv_role="kv_both",
         kv_connector_extra_config={"lookup_async": True, "lookup_prefetch_limit": 1},
     )
+    kv_cache_config = _make_kv_cache_config()
     with (
         set_current_vllm_config(vllm_config),
         patch(
@@ -916,8 +918,9 @@ def test_admission_lookup_retains_completed_result_until_scheduled():
         ) as mock_make_socket,
     ):
         connector = mooncake_store_connector.MooncakeStoreConnector(
-            vllm_config, KVConnectorRole.SCHEDULER, _make_kv_cache_config()
+            vllm_config, KVConnectorRole.SCHEDULER, kv_cache_config
         )
+    planner = StoreLoadPlanner(connector.store_connector, kv_cache_config, vllm_config)
     init_none_hash(sha256)
     # 48 tokens: the hit may end at 32, so two keys are looked up.
     request = Request(
@@ -931,24 +934,24 @@ def test_admission_lookup_retains_completed_result_until_scheduled():
         [True, True]
     )
     try:
-        connector.on_new_request(request)
+        planner.on_new_request(request)
         sched = connector.connector_scheduler
         assert sched is not None
         future = sched.client._lookups[request.request_id].future
         assert future.result(timeout=5) == [True, True]
-        assert connector.get_num_new_matched_tokens(request, 16) == (16, True)
+        assert planner.get_num_new_matched_tokens(request, 16) == (16, True)
         assert sched.client._lookups[request.request_id].future is future
         assert mock_make_socket.return_value.send_multipart.call_count == 1
-        assert connector.get_num_new_matched_tokens(request, 16) == (16, True)
+        assert planner.get_num_new_matched_tokens(request, 16) == (16, True)
         assert mock_make_socket.return_value.send_multipart.call_count == 1
     finally:
         connector.shutdown()
 
 
-@pytest.mark.parametrize("all_groups", [False, True])
-def test_finished_request_cancels_queued_lookup_before_next_step(all_groups):
-    """An aborted request's lookup queued behind a slow RPC must never run,
-    even if the executor frees up before the next build_connector_meta."""
+def test_discarded_lookup_queued_behind_a_slow_one_never_runs():
+    """Core discards an aborted request's lookup at once: queued behind a
+    slow RPC, it must never run, even if the executor frees up before the
+    next build_connector_meta."""
     vllm_config = create_vllm_config(
         kv_connector="MooncakeStoreConnector",
         kv_role="kv_both",
@@ -968,23 +971,20 @@ def test_finished_request_cancels_queued_lookup_before_next_step(all_groups):
     gate, started = threading.Event(), threading.Event()
     sock.send_multipart.side_effect = lambda *args, **kwargs: started.set()
     sock.recv.side_effect = _gated_recv(gate)
-    request = SimpleNamespace(request_id="dead")
+    store = connector.store_connector
+    assert store is not None
     try:
         assert _lookup_non_block(client, "busy") is None
         assert started.wait(5)
-        assert _lookup_non_block(client, request.request_id) is None
+        assert _lookup_non_block(client, "dead") is None
 
-        if all_groups:
-            finished = connector.request_finished_all_groups(request, ([],))
-        else:
-            finished = connector.request_finished(request, [])
-        assert finished == (False, None)
+        store.discard_lookup("dead")
 
         gate.set()
         assert _poll_lookup(client, "busy") == _FOUND
         client.executor.submit(lambda: None).result(timeout=5)
         assert sock.send_multipart.call_count == 1
-        assert request.request_id not in client._lookups
+        assert "dead" not in client._lookups
     finally:
         gate.set()
         connector.shutdown()
@@ -998,13 +998,15 @@ def test_deferred_load_reaches_the_workers(event):
     re-admitted it may report its earlier preemption. The load must still
     reach the workers: nothing else ends the request's wait for it."""
     vllm_config = _make_vllm_config()
+    kv_cache_config = _make_kv_cache_config()
     with (
         set_current_vllm_config(vllm_config),
         patch.object(worker, "make_zmq_socket") as make_socket,
     ):
         connector = mooncake_store_connector.MooncakeStoreConnector(
-            vllm_config, KVConnectorRole.SCHEDULER, _make_kv_cache_config()
+            vllm_config, KVConnectorRole.SCHEDULER, kv_cache_config
         )
+    planner = StoreLoadPlanner(connector.store_connector, kv_cache_config, vllm_config)
     _answer_every_key(make_socket.return_value)
     init_none_hash(sha256)
     request = Request(
@@ -1021,17 +1023,18 @@ def test_deferred_load_reaches_the_workers(event):
         return [(job.request_id, job.block_ids) for job in meta.loads]
 
     try:
-        assert connector.get_num_new_matched_tokens(request, 0) == (32, True)
+        assert planner.get_num_new_matched_tokens(request, 0) == (32, True)
         out = SchedulerOutput.make_empty()
         if event == "preempted":
             out.preempted_req_ids = {request.request_id}
         assert loads(out) == []
 
-        connector.update_state_after_alloc(
+        assert planner.update_state_after_alloc(
             request, KVCacheBlocks(([KVCacheBlock(1), KVCacheBlock(2)],)), 32
         )
         out = SchedulerOutput.make_empty()
         if event == "finished":
+            planner.discard(request.request_id)
             connector.request_finished(request, [1, 2])
             out.finished_req_ids = {request.request_id}
         assert loads(out) == [(request.request_id, [1, 2])]

@@ -26,7 +26,6 @@ from vllm.distributed.kv_events import (
     KVCacheEvent,
     KVConnectorKVEvents,
 )
-from vllm.distributed.kv_transfer.kv_connector.store.loads import StoreLoadPlanner
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorBase_V1,
     KVConnectorMetadata,
@@ -221,7 +220,7 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
         self._kv_cache_events: MooncakeStoreKVEvents | None = None
 
         self.connector_scheduler: MooncakeStoreScheduler | None = None
-        self.load_planner: StoreLoadPlanner | None = None
+        self._kv_store: MooncakeKVStore | None = None
         self.connector_worker: MooncakeStoreWorker | None = None
 
         if role == KVConnectorRole.SCHEDULER:
@@ -230,10 +229,8 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
             )
             # Instances that never load KV from the store skip lookups.
             if self.connector_scheduler.enable_lookup:
-                self.load_planner = StoreLoadPlanner(
-                    MooncakeKVStore(vllm_config, self.connector_scheduler.client),
-                    kv_cache_config,
-                    vllm_config,
+                self._kv_store = MooncakeKVStore(
+                    vllm_config, self.connector_scheduler.client
                 )
         else:
             self.connector_worker = MooncakeStoreWorker(vllm_config, kv_cache_config)
@@ -258,20 +255,17 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
     # Scheduler-side methods
     # ============================================================
 
-    def on_new_request(self, request: Request) -> None:
-        if self.load_planner is not None:
-            self.load_planner.on_new_request(request)
+    @property
+    def store_connector(self) -> MooncakeKVStore | None:
+        return self._kv_store
 
     def get_num_new_matched_tokens(
         self,
         request: Request,
         num_computed_tokens: int,
     ) -> tuple[int | None, bool]:
-        if self.load_planner is None:
-            return 0, False
-        return self.load_planner.get_num_new_matched_tokens(
-            request, num_computed_tokens
-        )
+        # Core loads through the store side.
+        return 0, False
 
     def update_state_after_alloc(
         self,
@@ -280,10 +274,6 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
         num_external_tokens: int,
     ):
         assert self.connector_scheduler is not None
-        if self.load_planner is not None:
-            self.load_planner.update_state_after_alloc(
-                request, blocks, num_external_tokens
-            )
         self.connector_scheduler.update_state_after_alloc(request)
 
     def bind_kv_cache_manager(self, kv_cache_manager: KVCacheManager) -> None:
@@ -300,8 +290,8 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
     ) -> KVConnectorMetadata:
         assert self.connector_scheduler is not None
         meta = self.connector_scheduler.build_connector_meta(scheduler_output)
-        if self.load_planner is not None:
-            meta.loads = self.load_planner.take_load_jobs()
+        if self._kv_store is not None:
+            meta.loads = self._kv_store.take_loads()
         return meta
 
     def build_connector_worker_meta(self) -> KVConnectorWorkerMetadata | None:
@@ -320,9 +310,6 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
         request: Request,
         block_ids: tuple[list[int], ...],
     ) -> tuple[bool, dict[str, Any] | None]:
-        # Cancel its lookups now: one queued behind a slow lookup never runs.
-        if self.load_planner is not None:
-            self.load_planner.request_finished(request.request_id)
         # An in-flight store job holds its own reference on the blocks it reads,
         # so a finishing request never has to defer freeing them.
         assert self.connector_scheduler is not None

@@ -3,9 +3,9 @@
 """The boundary between core and a KV store.
 
 A store answers which keys it holds and keeps the keys it will serve from
-being evicted; core sends the workers a `StoreLoadJob` per load. Which keys a
-request can use is decided by core's prefix-cache rules
-(`find_prefix_cache_hit`), never by the store.
+being evicted; core hands it a `StoreLoadJob` per load. Which keys a request
+can use is decided by core's prefix-cache rules (`find_prefix_cache_hit`),
+never by the store.
 """
 
 import enum
@@ -109,7 +109,15 @@ class KVStoreConnector(ABC):
         plans without it.
         """
 
+    @abstractmethod
+    def load(self, job: StoreLoadJob) -> None:
+        """Copy `job`'s keys, which `prepare_load` kept, into its blocks.
+
+        The load is sent even if its request finishes first: core holds the
+        blocks until the load reports.
+        """
+
     def discard_lookup(self, request_id: str) -> None:  # noqa: B027
-        """Drop the request's lookup state: its load is planned, or it
-        finished. Keys that `prepare_load` kept stay kept. Repeated calls are
-        safe."""
+        """Drop the request's lookup state: its load is planned, another
+        source loads its tokens, or it finished. Keys that `prepare_load` kept
+        stay kept. Repeated calls are safe."""

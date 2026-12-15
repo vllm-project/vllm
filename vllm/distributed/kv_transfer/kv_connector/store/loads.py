@@ -29,6 +29,7 @@ from vllm.v1.core.kv_cache_utils import (
 )
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import KVCacheConfig, prefix_lookup_groups
+from vllm.v1.metrics.cache_hit_source import CacheHitSource
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -109,7 +110,8 @@ class _StoreView(CachedBlockLookup):
 class StoreLoadPlanner:
     """Plans a request's loads from one store with core's prefix-cache rules.
 
-    Runs in the scheduler role of the V1 connector that hosts the store.
+    Held by the scheduler for the connector's store side
+    (`KVConnectorBase_V1.store_connector`).
     """
 
     def __init__(
@@ -130,7 +132,8 @@ class StoreLoadPlanner:
         # Stores hold the transferable groups; the others are rebuilt from them
         # after a load. An external hit must cover every block its allocation
         # restores.
-        store_group_ids = set(kv_cache_config.prefix_cacheable_group_ids)
+        self._store_group_ids = kv_cache_config.prefix_cacheable_group_ids
+        store_group_ids = set(self._store_group_ids)
         self._lookup_groups = [
             group._replace(
                 manager_config=group.manager_cls.external_hit_config(
@@ -156,7 +159,13 @@ class StoreLoadPlanner:
             kv_cache_config.cache_hit_alignment_tokens or self._scheduler_block_size
         )
         self._lookups: dict[str, _Lookup] = {}
-        self._jobs: list[StoreLoadJob] = []
+        # Requests whose last match loads from the store.
+        self._loading: set[str] = set()
+
+    def loads(self, request: "Request") -> bool:
+        """Whether the request's external tokens, as last matched, come from
+        the store."""
+        return request.request_id in self._loading
 
     def on_new_request(self, request: "Request") -> None:
         # Keys are built only for a lookup the store starts and are not kept:
@@ -173,6 +182,7 @@ class StoreLoadPlanner:
         """Tokens past `num_computed_tokens` the store can load, or None while
         the store is still answering."""
         request_id = request.request_id
+        self._loading.discard(request_id)
         lookup = self._lookup(request)
         lookup.plan = None
         reserving, lookup.reserving = lookup.reserving, None
@@ -262,6 +272,7 @@ class StoreLoadPlanner:
             return None
         num_external_tokens = num_hit_tokens - num_computed_tokens
         lookup.plan = (num_external_tokens, keys)
+        self._loading.add(request.request_id)
         return num_external_tokens, True
 
     def update_state_after_alloc(
@@ -269,14 +280,16 @@ class StoreLoadPlanner:
         request: "Request",
         blocks: "KVCacheBlocks",
         num_external_tokens: int,
-    ) -> None:
+    ) -> bool:
+        """Load the request's `num_external_tokens` as planned, if they come
+        from the store. Returns whether they do."""
         lookup = self._lookups.pop(request.request_id, None)
         if lookup is None:
-            return
+            return False
         # The lookup is consumed: a later attempt looks up again.
         self.store.discard_lookup(request.request_id)
         if lookup.plan is None or num_external_tokens == 0:
-            return
+            return False
         num_planned_tokens, planned_keys = lookup.plan
         assert num_external_tokens == num_planned_tokens, (
             f"Request {request.request_id} allocated {num_external_tokens} "
@@ -295,7 +308,7 @@ class StoreLoadPlanner:
                 keys.append(key)
                 key_block_ids.append(block_id)
         max_end = max((key.end for key in keys), default=0)
-        self._jobs.append(
+        self.store.load(
             StoreLoadJob(
                 request.request_id,
                 keys,
@@ -303,18 +316,27 @@ class StoreLoadPlanner:
                 request.block_hashes[: max_end // self._hash_block_size],
             )
         )
+        return True
 
-    def take_load_jobs(self) -> list[StoreLoadJob]:
-        """Loads to send to the workers with this step."""
-        jobs, self._jobs = self._jobs, []
-        return jobs
-
-    def request_finished(self, request_id: str) -> None:
-        """Forget a finished request; its queued lookups are cancelled. A load
-        already queued is still sent: the scheduler holds its blocks until
-        the load reports."""
+    def discard(self, request_id: str) -> None:
+        """Forget the request's lookup and plan: it finished, or another
+        source loads its tokens. Its queued lookups are cancelled."""
         self._lookups.pop(request_id, None)
+        self._loading.discard(request_id)
         self.store.discard_lookup(request_id)
+
+    def get_loaded_kv_cache_group_ids_for_prefix(
+        self, request: "Request", end_token: int
+    ) -> tuple[int, ...]:
+        """The groups a store load restores: those the store holds."""
+        return self._store_group_ids
+
+    def get_external_cache_hit_sources(
+        self, request: "Request", num_external_tokens: int
+    ) -> dict[CacheHitSource, int]:
+        if num_external_tokens == 0:
+            return {}
+        return {CacheHitSource.EXTERNAL_UNSPECIFIED: num_external_tokens}
 
     def _lookup(self, request: "Request") -> _Lookup:
         """The request's lookup, built again if the request changed."""

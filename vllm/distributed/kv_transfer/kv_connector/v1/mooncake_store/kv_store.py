@@ -10,6 +10,7 @@ from vllm.distributed.kv_transfer.kv_connector.store.interface import (
     KVKey,
     KVStoreConnector,
     LookupResult,
+    StoreLoadJob,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.protocol import (  # noqa: E501
     LOOKUP_MODE,
@@ -40,6 +41,7 @@ class MooncakeKVStore(KVStoreConnector):
         self._lookup_mode = (
             PROBE_MODE if envs.VLLM_MOONCAKE_STORE_SELECTIVE_LEASE else LOOKUP_MODE
         )
+        self._loads: list[StoreLoadJob] = []
 
     def prefetch(
         self,
@@ -79,6 +81,14 @@ class MooncakeKVStore(KVStoreConnector):
         return self._client.lease(
             request_id, keys, block_hashes, non_block=self._non_block
         )
+
+    def load(self, job: StoreLoadJob) -> None:
+        self._loads.append(job)
+
+    def take_loads(self) -> list[StoreLoadJob]:
+        """Loads to send to the workers with this step."""
+        loads, self._loads = self._loads, []
+        return loads
 
     def discard_lookup(self, request_id: str) -> None:
         self._client.discard(request_id)

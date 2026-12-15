@@ -92,6 +92,9 @@ from vllm.v1.request import Request
 from vllm.v1.structured_output import StructuredOutputManager
 
 if TYPE_CHECKING:
+    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.kv_store import (
+        MooncakeKVStore,
+    )
     from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker import (
         _RemoteStage,
     )
@@ -761,6 +764,23 @@ KVConnectorFactory.register_connector(
 )
 
 
+class MockStoreKVConnector(MockKVConnector):
+    """A MockKVConnector with a KV store side."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._store = HeldKeysStore()
+
+    @property
+    def store_connector(self) -> "HeldKeysStore":
+        return self._store
+
+
+KVConnectorFactory.register_connector(
+    "MockStoreKVConnector", __name__, MockStoreKVConnector.__name__
+)
+
+
 class HeldKeysStore(KVStoreConnector):
     """A KV store holding the keys of `held`, as (KV cache group id, end)."""
 
@@ -773,6 +793,7 @@ class HeldKeysStore(KVStoreConnector):
         # The keys of the last lookup, as (group id, start, end).
         self.asked: list[tuple[int, int, int]] = []
         self.discarded: list[str] = []
+        self._loads: list[StoreLoadJob] = []
 
     def lookup(self, request_id, keys, block_hashes):
         self.asked = [(key.group_id, key.start, key.end) for key in keys]
@@ -792,6 +813,13 @@ class HeldKeysStore(KVStoreConnector):
         self.held -= evicted
         return [(key.group_id, key.end) not in evicted for key in keys]
 
+    def load(self, job):
+        self._loads.append(job)
+
+    def take_loads(self) -> list[StoreLoadJob]:
+        loads, self._loads = self._loads, []
+        return loads
+
     def discard_lookup(self, request_id):
         self.discarded.append(request_id)
 
@@ -810,17 +838,19 @@ def make_store_load_planner(
 
 
 def plan_store_load(
-    planner: StoreLoadPlanner,
+    store: "HeldKeysStore | MooncakeKVStore",
     request: Request,
     kv_cache_config: KVCacheConfig,
+    vllm_config: VllmConfig | None = None,
 ) -> tuple[int, StoreLoadJob | None]:
-    """The hit the planner loads for `request` and the job it sends the
-    workers, with every group's blocks numbered from 1."""
+    """The hit core plans for `request` over `store` and the job it hands the
+    store, with every group's blocks numbered from 1."""
+    planner = make_store_load_planner(store, kv_cache_config, vllm_config)
     hit, _ = planner.get_num_new_matched_tokens(request, 0)
     assert hit is not None
     if not hit:
         return 0, None
-    planner.update_state_after_alloc(
+    assert planner.update_state_after_alloc(
         request,
         KVCacheBlocks(
             tuple(
@@ -833,7 +863,7 @@ def plan_store_load(
         ),
         hit,
     )
-    (job,) = planner.take_load_jobs()
+    (job,) = store.take_loads()
     return hit, job
 
 
