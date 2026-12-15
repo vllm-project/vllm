@@ -88,8 +88,9 @@ class KVConnector:
     def wrap_output(
         self, output: ModelRunnerOutput | AsyncModelRunnerOutput
     ) -> ModelRunnerOutput | AsyncModelRunnerOutput:
-        """`output`, of the step of the last `post_forward`, wrapped if its KV
-        connector output is to be completed when it is collected."""
+        """Return `output`, wrapped if collecting it must also wait for this
+        step's KV checksums or, for a polling connector, report the transfers
+        that finished while the step ran."""
         return output
 
     def no_forward(self, scheduler_output: "SchedulerOutput") -> ModelRunnerOutput:
@@ -118,16 +119,16 @@ class KVConnector:
 
 
 class AsyncKVConnectorOutput(AsyncModelRunnerOutput):
-    """An output whose KV connector output is completed when it is collected:
-    `on_collect` adds what the connector found meanwhile and returns the copies
-    of its loads' KV checksums, waited for along with the step's own."""
+    """Wraps a step's output so that collecting it waits for the copy of the
+    step's KV checksums. `on_collect`, if set, reports the transfers that
+    finished since the step and returns the copies of their loads' KV
+    checksums, which are waited for as well."""
 
     def __init__(
         self,
         output: ModelRunnerOutput | AsyncModelRunnerOutput,
         kv_checksums: KVChecksumCopy | None,
-        on_collect: Callable[[KVConnectorOutput | None], list[KVChecksumCopy]]
-        | None = None,
+        on_collect: Callable[[KVConnectorOutput | None], list[KVChecksumCopy]] | None,
     ):
         self.output = output
         self.kv_checksums = kv_checksums

@@ -132,6 +132,7 @@ def test_copy_is_ordered_after_checksums_for_any_reader():
                 KVConnectorOutput(kv_checksums=[kv_copy.record])
             ),
             kv_copy,
+            None,
         )
     finally:
         torch.cuda.set_stream(torch.cuda.default_stream())
@@ -216,7 +217,7 @@ def test_sampled_output_carries_kv_checksums():
         sampled_output.model_runner_output.kv_connector_output = KVConnectorOutput(
             kv_checksums=[kv_copy.record]
         )
-        async_output = AsyncKVConnectorOutput(sampled_output, kv_copy)
+        async_output = AsyncKVConnectorOutput(sampled_output, kv_copy, None)
     finally:
         torch.cuda.set_stream(torch.cuda.default_stream())
 

@@ -116,9 +116,9 @@ class KVConnectorChannelSender:
             # anything that arrives is discarded unread.
             timeout_ms = max(0, int((deadline - time.monotonic()) * 1000))
             if not self._socket.poll(timeout_ms):
-                raise RuntimeError(
-                    f"The engine core did not connect to the KV connector "
-                    f"channel within {self._timeout_s} s"
+                raise TimeoutError(
+                    "The engine core did not connect to the KV connector channel "
+                    f"within {self._timeout_s} s (VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS)"
                 )
             self._socket.recv_multipart()
         self.fence = {self._rank: self._seq}
@@ -221,9 +221,10 @@ class KVConnectorChannelReceiver:
             try:
                 item = self._incoming.get(timeout=self._timeout_s)
             except queue.Empty:
-                raise RuntimeError(
-                    f"No KV connector report named by a step output after "
-                    f"{self._timeout_s} s"
+                raise TimeoutError(
+                    "Workers' KV transfer results sent up to this step did not "
+                    f"arrive within {self._timeout_s} s "
+                    "(VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS)"
                 ) from None
             self._add(item)
         return self._streams.take(fence)
