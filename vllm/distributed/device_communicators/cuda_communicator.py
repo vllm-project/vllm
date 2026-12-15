@@ -71,7 +71,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
                 envs.VLLM_ALLREDUCE_USE_FLASHINFER and not envs.VLLM_BATCH_INVARIANT
             )
             use_flashinfer_pcie_ipc_allreduce = (
-                envs.VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC is not False
+                envs.VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC
                 and not envs.VLLM_BATCH_INVARIANT
             )
             # Neither AITER nor QuickReduce all-reduce has a fixed reduction order.
@@ -146,7 +146,6 @@ class CudaCommunicator(DeviceCommunicatorBase):
                 group=self.device_group,
                 tune_group=self.cpu_group,
                 device=self.device,
-                force=envs.VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC is True,
             )
 
         if self.use_aiter_allreduce and self.world_size > 1:

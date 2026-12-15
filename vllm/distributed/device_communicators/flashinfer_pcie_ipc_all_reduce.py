@@ -5,8 +5,7 @@
 This backend targets small tensor-parallel all-reduces on a single PCIe-only
 node.  Its workspace has a stricter lifetime and stream contract than the
 existing FlashInfer MNNVL/TRT-LLM all-reduce implementation, so it intentionally
-lives behind a separate wrapper. `VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC`
-selects auto (unset), forced (`1`) or disabled (`0`) mode.
+lives behind a separate wrapper.
 """
 
 from collections.abc import Sequence
@@ -20,12 +19,9 @@ from torch.distributed import ProcessGroup
 
 from vllm.distributed.device_communicators.all_reduce_utils import (
     FLASHINFER_PCIE_IPC_ALL_REDUCE_MAX_SIZES,
+    gpu_p2p_access_check,
 )
-from vllm.distributed.device_communicators.custom_all_reduce import (
-    _all_ranks_true,
-    _can_p2p,
-    _is_fully_connected,
-)
+from vllm.distributed.device_communicators.custom_all_reduce import _all_ranks_true
 from vllm.distributed.parallel_state import in_the_same_node_as
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
@@ -63,20 +59,20 @@ def _pcie_ipc_kernels_load() -> bool:
 class FlashInferPcieIpcAllReduce:
     """vLLM lifecycle wrapper for FlashInfer's PCIe IPC all-reduce.
 
-    `force=False` is auto mode (see `VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC`):
-    every unmet condition declines silently and dispatch falls through. Every
-    check is rank-invariant or agreed across ranks, before any IPC allocation.
+    Enabled only where supported: every unmet condition declines and dispatch
+    falls through. Every check is rank-invariant or agreed across ranks, before
+    any IPC allocation.
     """
+
+    max_size: int | None = None
 
     def __init__(
         self,
         group: ProcessGroup,
         tune_group: ProcessGroup,
         device: int | str | torch.device,
-        force: bool = False,
     ) -> None:
         self.disabled = True
-        self.force = force
         self.group = group
         self.tune_group = tune_group
         self.device = torch.device(device)
@@ -85,7 +81,6 @@ class FlashInferPcieIpcAllReduce:
         self.workspace: Any | None = None
         self.hidden_dim = 0
         self.dtype: torch.dtype | None = None
-        self.max_size: int | None = None
 
         if not _pcie_ipc_available:
             self._decline(
@@ -105,26 +100,24 @@ class FlashInferPcieIpcAllReduce:
                 _SUPPORTED_WORLD_SIZES,
             )
             return
-        if not force:
-            capability = current_platform.get_device_capability()
-            capability_str = capability.as_version_str() if capability else "unknown"
-            limits = FLASHINFER_PCIE_IPC_ALL_REDUCE_MAX_SIZES.get(capability_str, {})
-            self.max_size = limits.get(self.world_size)
-            if self.max_size is None:
-                self._decline(
-                    "FlashInfer PCIe IPC all-reduce is not auto-enabled on compute "
-                    "capability %s at world_size=%d; set "
-                    "VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC=1 to force it.",
-                    capability_str,
-                    self.world_size,
-                )
-                return
+        capability = current_platform.get_device_capability()
+        capability_str = capability.as_version_str() if capability else "unknown"
+        limits = FLASHINFER_PCIE_IPC_ALL_REDUCE_MAX_SIZES.get(capability_str, {})
+        self.max_size = limits.get(self.world_size)
+        if self.max_size is None:
+            self._decline(
+                "FlashInfer PCIe IPC all-reduce is not enabled on compute "
+                "capability %s at world_size=%d.",
+                capability_str,
+                self.world_size,
+            )
+            return
         from vllm.distributed.parallel_state import _ENABLE_CUSTOM_ALL_REDUCE
 
-        if not force and not _ENABLE_CUSTOM_ALL_REDUCE:
+        if not _ENABLE_CUSTOM_ALL_REDUCE:
             self._decline(
-                "FlashInfer PCIe IPC all-reduce is not auto-enabled because "
-                "custom all-reduce is disabled."
+                "FlashInfer PCIe IPC all-reduce is disabled because custom "
+                "all-reduce is disabled."
             )
             return
         if not all(in_the_same_node_as(tune_group, source_rank=0)):
@@ -136,35 +129,20 @@ class FlashInferPcieIpcAllReduce:
         # The IPC workspace maps every peer's buffer, so all ranks need P2P.
         # Agreed across ranks so every rank takes the same branch, rather than
         # some ranks failing later inside the workspace with a CUDART error.
-        # Auto mode always runs the functional check: drivers can report P2P
-        # that drops peer writes.
-        can_p2p = _can_p2p(self.rank, self.world_size, functional=not force)
+        # The functional check runs even under VLLM_SKIP_P2P_CHECK: drivers can
+        # report P2P that drops peer writes.
+        can_p2p = all(
+            gpu_p2p_access_check(self.rank, peer)
+            for peer in range(self.world_size)
+            if peer != self.rank
+        )
         if not _all_ranks_true(tune_group, can_p2p):
-            if force:
-                raise ValueError(
-                    "VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC=1 requires CUDA peer "
-                    f"access between all {self.world_size} TP ranks, which this "
-                    "platform does not provide. Unset "
-                    "VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC to use another "
-                    "all-reduce backend."
-                )
             self._decline(
                 "FlashInfer PCIe IPC all-reduce is disabled: the TP ranks lack "
                 "full CUDA peer access."
             )
             return
-        # Auto mode leaves fully NVLink-connected GPUs to custom all-reduce. The
-        # vote is defensive: every rank queries the same gathered devices.
-        if not force and not _all_ranks_true(
-            tune_group,
-            not _is_fully_connected(tune_group, self.device, self.world_size),
-        ):
-            self._decline(
-                "FlashInfer PCIe IPC all-reduce is disabled: the TP GPUs are "
-                "fully NVLink-connected."
-            )
-            return
-        if not force and not _all_ranks_true(tune_group, _pcie_ipc_kernels_load()):
+        if not _all_ranks_true(tune_group, _pcie_ipc_kernels_load()):
             self._decline(
                 "FlashInfer PCIe IPC all-reduce is disabled: its kernels are not "
                 "precompiled for this install and could not be built."
@@ -176,15 +154,10 @@ class FlashInferPcieIpcAllReduce:
         self.disabled = False
 
     def _decline(self, msg: str, *args: Any, late: bool = False) -> None:
-        """Stay disabled. Warn if forced on; in auto mode log at info if the
-        backend was already reported as selected (`late`), else at debug."""
+        """Stay disabled. Log at info if the backend was already reported as
+        selected (`late`), else at debug."""
         self.disabled = True
-        if self.force:
-            logger.warning_once(msg, *args)
-        elif late:
-            logger.info_once(msg, *args)
-        else:
-            logger.debug_once(msg, *args)
+        (logger.info_once if late else logger.debug_once)(msg, *args)
 
     @property
     def initialized(self) -> bool:
@@ -211,8 +184,8 @@ class FlashInferPcieIpcAllReduce:
             return
 
         sizes = {int(size) for size in capture_sizes if size > 0}
-        # Auto mode sizes the workspace, and so the tuned set, to the batches
-        # under its limit; supports() rejects larger inputs, which fall through.
+        # Size the workspace, and so the tuned set, to the batches under the
+        # limit; supports() rejects larger inputs, which fall through.
         if self.max_size is not None:
             max_tokens = self.max_size // (hidden_dim * dtype.itemsize)
             sizes = {size for size in sizes if size <= max_tokens}
@@ -227,7 +200,7 @@ class FlashInferPcieIpcAllReduce:
             return
         max_numel = batches[-1] * int(hidden_dim)
         # FlashInfer rejects a capacity that is not whole 16-byte packs.
-        if self.max_size is not None and max_numel * dtype.itemsize % 16:
+        if max_numel * dtype.itemsize % 16:
             self._decline(
                 "FlashInfer PCIe IPC all-reduce does not support hidden_dim=%d "
                 "with %d tokens in %s; falling back to another all-reduce backend.",
