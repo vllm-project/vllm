@@ -50,6 +50,13 @@ from vllm.v1.kv_cache_interface import (
     MLAAttentionSpec,
 )
 
+if current_platform.is_rocm():
+    from vllm.platforms.rocm import on_gfx1250
+
+    _ON_GFX1250 = on_gfx1250()
+else:
+    _ON_GFX1250 = False
+
 # Shared torch.compile config for the indexer's small-kernel leaves. The MLA
 # indexer runs under breakable-CG (CompilationMode.NONE), which blocks FX-graph
 # fusion of the surrounding eager ops; carving each cluster into its own
@@ -195,10 +202,13 @@ class Glm5NextIndexerWkWeightsLinear(MergedColumnParallelLinear):
     """Fused `wk`/`weights_proj`: returns `k` and the FP32 head gate.
 
     BF16 error in the gate can change near-tie pool rankings on long-context
-    tasks, so it is recomputed in FP32 from a copy built after loading.
+    tasks, so it is recomputed in FP32 from a copy built after loading. The gate
+    GEMM is a single output tile, so one workgroup reduces all of K; on gfx1250
+    it runs as a split-K batched GEMM instead.
     """
 
-    _gate_weight_fp32: torch.Tensor | None = None
+    _gate_weight_fp32: torch.Tensor
+    _GATE_K_SPLITS = 16
 
     def process_weights_after_loading(self) -> None:
         """Build the FP32 gate weight from the loaded weights; reloads refill it
@@ -206,11 +216,18 @@ class Glm5NextIndexerWkWeightsLinear(MergedColumnParallelLinear):
         head_dim = self.output_sizes[0]
         gate = self.weight.data[head_dim:, :].t().contiguous().float()
         refill_derived(self, "_gate_weight_fp32", gate)
+        s = self._GATE_K_SPLITS
+        self._gate_k_splits = s if _ON_GFX1250 and gate.shape[0] % s == 0 else 1
 
     def forward(self, input_: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         head_dim = self.output_sizes[0]
         kw, _ = super().forward(input_)
-        return kw[:, :head_dim], torch.mm(input_.float(), self._gate_weight_fp32)
+        x, w, s = input_.float(), self._gate_weight_fp32, self._gate_k_splits
+        if s > 1:
+            k, heads = w.shape
+            x = x.reshape(x.shape[0], s, k // s).transpose(0, 1)
+            return kw[:, :head_dim], torch.bmm(x, w.view(s, k // s, heads)).sum(0)
+        return kw[:, :head_dim], torch.mm(x, w)
 
 
 class Indexer(nn.Module):
