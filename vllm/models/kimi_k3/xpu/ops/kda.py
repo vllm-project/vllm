@@ -12,6 +12,8 @@ and nothing here synchronizes with the host.
 """
 
 import functools
+from collections.abc import Callable
+from typing import Any, NamedTuple
 
 import torch
 
@@ -450,4 +452,53 @@ def _run_kda_recurrent(
         _int32(cu_seqlens),
         _int32(state_indices),
         None if num_accepted_tokens is None else _int32(num_accepted_tokens),
+    )
+
+
+class KDAOps(NamedTuple):
+    """The three KDA functions a layer calls, with the Triton signatures."""
+
+    chunk_kda_with_fused_gate: Callable[..., Any]
+    fused_recurrent_kda: Callable[..., Any]
+    fused_recurrent_kda_packed_decode: Callable[..., Any]
+
+
+KDA_BACKENDS = ("auto", "sycl", "triton")
+
+
+def get_kda_ops(backend: str = "auto", *, bounded_gate: bool = False) -> KDAOps:
+    """Select the KDA functions once, at layer construction.
+
+    `backend` is one of `KDA_BACKENDS`. Unknown backends, a "sycl" request
+    without the SYCL ops, and "triton" with a bounded gate raise here rather
+    than at the first forward.
+    """
+    if backend not in KDA_BACKENDS:
+        raise ValueError(
+            f"Unknown XPU KDA backend {backend!r}; expected one of {KDA_BACKENDS}."
+        )
+    if backend == "triton":
+        if bounded_gate:
+            raise ValueError(
+                "XPU KDA backend 'triton' does not support a bounded gate: the "
+                "Triton bounded-gate chunk prefill does not run on XPU."
+            )
+        return KDAOps(
+            triton_kda.chunk_kda_with_fused_gate,
+            triton_kda.fused_recurrent_kda,
+            triton_kda.fused_recurrent_kda_packed_decode,
+        )
+    if backend == "sycl" and not (
+        xpu_kda_prefill_available() and xpu_kda_recurrent_available()
+    ):
+        raise RuntimeError(
+            "XPU KDA backend 'sycl' needs torch.ops._xpu_C.kda_prefill and "
+            "kda_recurrent from vllm-xpu-kernels."
+        )
+    if bounded_gate:
+        check_bounded_gate_prefill_supported()
+    return KDAOps(
+        chunk_kda_with_fused_gate,
+        fused_recurrent_kda,
+        fused_recurrent_kda_packed_decode,
     )
