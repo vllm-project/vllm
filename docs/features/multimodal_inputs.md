@@ -943,6 +943,10 @@ vllm serve Qwen/Qwen3-VL-30B-A3B-Instruct \
   to `"nearest"` to replace each uniform frame position with the closest
   keyframe, keeping distinct frames in chronological order; if a video has too
   few keyframes, it falls back to uniform positions for that video.
+- `max_width`, `max_height`: Largest video dimensions each decoder slot
+  accepts; larger videos are rejected. vLLM reserves GPU memory for each slot
+  at startup for frames of this size, assuming 1920×1920 when unset, so set
+  them when serving larger videos.
 
 ```bash
 # Example: explicitly use the recommended 2 hardware decoders

@@ -1300,7 +1300,8 @@ def test_pynvvideocodec_decodes_frames_in_bounded_batches(
         staticmethod(fake_torch_stream_context),
     )
 
-    frame_idx = list(range(PYNVVIDEOCODEC_DECODE_BATCH_SIZE * 2 + 1))
+    batch = PYNVVIDEOCODEC_DECODE_BATCH_SIZE
+    frame_idx = list(range(batch * 2 + 1))
     frames = PyNvVideoCodecVideoBackendMixin._decode_to_pinned_host(
         "video.mp4",
         frame_idx,
@@ -1309,10 +1310,10 @@ def test_pynvvideocodec_decodes_frames_in_bounded_batches(
         max_height=4096,
     )
 
-    assert [len(indices) for indices in requested_indices] == [32, 32, 1]
+    assert [len(indices) for indices in requested_indices] == [batch, batch, 1]
     assert slot.stream.sync_count == 3
-    assert frames.shape == (65, 2, 4, 3)
-    np.testing.assert_array_equal(frames[:, 0, 0, 0], np.arange(65))
+    assert frames.shape == (len(frame_idx), 2, 4, 3)
+    np.testing.assert_array_equal(frames[:, 0, 0, 0], np.arange(len(frame_idx)))
 
 
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA")

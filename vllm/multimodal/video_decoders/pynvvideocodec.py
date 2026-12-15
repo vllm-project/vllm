@@ -68,11 +68,15 @@ class PyNvVideoCodecSourceMetadata(NamedTuple):
     key_frame_indices: tuple[int, ...] = ()
 
 
-# Per-decoder baseline reserved for persistent PyNvVideoCodec surfaces.
+# Per-decoder GPU memory besides its frame surfaces and batches.
 PYNVVIDEOCODEC_DECODER_GPU_MEMORY_BYTES = 128 * MiB_bytes
 PYNVVIDEOCODEC_DECODER_CACHE_SIZE = 2
+# Worst-case NV12 decode and output surfaces allocated by each decoder.
+PYNVVIDEOCODEC_DECODE_SURFACES = 22
 # Bound native frame surfaces retained by each batch decode call.
-PYNVVIDEOCODEC_DECODE_BATCH_SIZE = 32
+PYNVVIDEOCODEC_DECODE_BATCH_SIZE = 16
+# Frame size assumed for the decoder reservation when max dimensions are unset.
+PYNVVIDEOCODEC_DEFAULT_MAX_DIMENSION = 1920
 # Per-API-server CUDA context and driver allocation, measured with
 # PyNvVideoCodec 2.0.4 on H100.
 PYNVVIDEOCODEC_CUDA_CONTEXT_BYTES = int(1.8 * 1024 * MiB_bytes)
@@ -119,14 +123,17 @@ def get_pynvvideocodec_decoder_gpu_memory_bytes(
     max_width: object,
     max_height: object,
 ) -> int:
+    """GPU memory one decoder slot can hold: its NV12 surfaces, the RGB batch
+    it retains, and the stacked copy of that batch."""
     max_width, max_height = validate_pynvvideocodec_max_dimensions(
         max_width, max_height
     )
-    if max_width is None or max_height is None:
-        return PYNVVIDEOCODEC_DECODER_GPU_MEMORY_BYTES
-
-    configured_surface_bytes = _decoder_surface_bytes(max_width, max_height)
-    return max(PYNVVIDEOCODEC_DECODER_GPU_MEMORY_BYTES, configured_surface_bytes)
+    pixels = (max_width or PYNVVIDEOCODEC_DEFAULT_MAX_DIMENSION) * (
+        max_height or PYNVVIDEOCODEC_DEFAULT_MAX_DIMENSION
+    )
+    return PYNVVIDEOCODEC_DECODER_GPU_MEMORY_BYTES + pixels * (
+        3 * PYNVVIDEOCODEC_DECODE_SURFACES // 2 + 6 * PYNVVIDEOCODEC_DECODE_BATCH_SIZE
+    )
 
 
 def _decoder_surface_bytes(width: int, height: int) -> int:
