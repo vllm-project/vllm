@@ -1035,7 +1035,11 @@ class AiterMxfp4Experts(AiterExperts):
             or cls.executed_activation_key(weight_key, activation_key) is not None
         ):
             return False, "kernel supports ReLU² only with bf16 activations, no bias"
-        if is_relu2 and moe_config.moe_parallel_config.use_ep:
+        if (
+            is_relu2
+            and moe_config.moe_parallel_config.use_ep
+            and not cls._supports_relu2_expert_parallel()
+        ):
             return False, (
                 "kernel does not support relu2 with expert-parallelism: "
                 "combining a non-None expert_mask with the relu2 CK-Tile "
@@ -1063,6 +1067,17 @@ class AiterMxfp4Experts(AiterExperts):
     @staticmethod
     def _supports_no_act_and_mul() -> bool:
         return True
+
+    @classmethod
+    def _supports_relu2_expert_parallel(cls) -> bool:
+        """Whether this class's relu2 kernel path is safe under
+        expert-parallelism. The shared AiterMxfp4Experts.apply() path hits a
+        real GPU memory fault (moe_cktile2stages_gemm2, reproduced on
+        gfx950) when combining relu2 with a non-None expert_mask; subclasses
+        with a different, verified EP-safe relu2 kernel (e.g. Ergo's
+        rocm_aiter_relu2_mxfp4_routes) should override this to True.
+        """
+        return False
 
     @staticmethod
     def _supports_activation(activation: MoEActivation) -> bool:

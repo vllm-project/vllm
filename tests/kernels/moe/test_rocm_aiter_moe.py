@@ -1440,6 +1440,72 @@ def test_aiter_mxfp4_relu2_rejects_expert_parallel(monkeypatch: pytest.MonkeyPat
 
 
 @pytest.mark.skipif(not on_gfx950(), reason="gfx950 ROCm only")
+def test_aiter_mxfp4_relu2_ep_allowed_for_opted_in_subclass(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Subclasses with a verified EP-safe relu2 kernel path must not be
+    caught by the base AiterMxfp4Experts EP+relu2 rejection.
+
+    Ergo's ErgoAiterMxfp4Experts runs relu2 under expert-parallelism through
+    a different kernel entry point (rocm_aiter_relu2_mxfp4_routes) with its
+    own explicit expert_map handling, verified safe by
+    tests/models/ergo/test_amd_moe.py (enable_expert_parallel=True). It
+    opts back in via _supports_relu2_expert_parallel() == True; this must
+    not regress the base class's crash guard for the shared kernel path.
+    """
+    from dataclasses import replace
+
+    from tests.kernels.moe.utils import make_dummy_moe_config
+    from vllm._aiter_ops import rocm_aiter_ops
+    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+    from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
+        AiterMxfp4Experts,
+    )
+    from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp4Static
+    from vllm.models.ergo.amd.moe import ErgoAiterMxfp4Experts
+
+    _assert_aiter_supported()
+    monkeypatch.setenv("VLLM_ROCM_USE_AITER", "1")
+    monkeypatch.setenv("VLLM_ROCM_USE_AITER_MOE", "1")
+    _reload_envs()
+    rocm_aiter_ops.refresh_env_variables()
+
+    config = make_dummy_moe_config(
+        num_experts=8,
+        experts_per_token=2,
+        hidden_dim=256,
+        intermediate_size=256,
+        activation=MoEActivation.RELU2_NO_MUL,
+    )
+    ep_config = replace(
+        config,
+        moe_parallel_config=replace(config.moe_parallel_config, use_ep=True),
+    )
+
+    assert AiterMxfp4Experts._supports_relu2_expert_parallel() is False
+    assert ErgoAiterMxfp4Experts._supports_relu2_expert_parallel() is True
+
+    # The base class must still reject EP+relu2 (the crash guard).
+    supported, reason = AiterMxfp4Experts.is_supported_config(
+        AiterMxfp4Experts, ep_config, kMxfp4Static, None, ep_config.activation_format
+    )
+    assert not supported, "base class must still reject relu2 + EP"
+    assert reason and "expert-parallel" in reason.lower()
+
+    # Ergo's subclass must be allowed under the same EP+relu2 configuration.
+    supported, reason = ErgoAiterMxfp4Experts.is_supported_config(
+        ErgoAiterMxfp4Experts,
+        ep_config,
+        kMxfp4Static,
+        None,
+        ep_config.activation_format,
+    )
+    assert supported, (
+        f"ErgoAiterMxfp4Experts should allow relu2 + EP, got reason={reason!r}"
+    )
+
+
+@pytest.mark.skipif(not on_gfx950(), reason="gfx950 ROCm only")
 def test_aiter_fused_moe_mi350_mxfp4_w4a16_determinism():
     """The gfx950 AITER MXFP4 W4A16 MoE path should stay bitwise
     deterministic."""
