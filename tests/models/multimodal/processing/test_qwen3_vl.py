@@ -19,6 +19,7 @@ from vllm.config import ModelConfig
 from vllm.config.multimodal import MultiModalDummyOptions
 from vllm.exceptions import VLLMValidationError
 from vllm.model_executor.models.qwen3_vl import Qwen3VLProcessingInfo
+from vllm.model_executor.models.vision import repeat_single_frame_patches
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.cache import MultiModalProcessorOnlyCache
 from vllm.multimodal.processing import ProcessorInputs
@@ -126,6 +127,38 @@ def test_processor_partial_scoped_image_size(model_id: str) -> None:
 
     assert torch.equal(partial_grid, complete_grid)
     assert not torch.equal(partial_grid, stock_grid)
+
+
+@pytest.mark.parametrize("model_id", [MODEL_ID])
+def test_processor_sends_single_frame_images(model_id: str) -> None:
+    """Images are sent as one frame, which the vision tower repeats back to the
+    identical frames HF makes. Videos keep all their frames."""
+    ctx = build_model_context(
+        model_id,
+        limit_mm_per_prompt={"image": 1, "video": 1},
+    )
+    processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
+    assert isinstance(processor.info, Qwen3VLProcessingInfo)
+    image = np.random.default_rng(0).integers(0, 256, (128, 160, 3), dtype=np.uint8)
+    mm_items = processor.info.parse_mm_data(
+        {"image": [image], **_build_video_mm_data(num_frames=8)}
+    )
+    outputs = processor._apply_hf_processor_main(mm_items, {})
+
+    image_processor = processor.info.get_image_processor()
+    mm_config = ctx.model_config.get_multimodal_config()
+    hf_outputs = image_processor(
+        images=[image], return_tensors="pt", **mm_config.merge_mm_processor_kwargs({})
+    )
+    hf_pixels = hf_outputs["pixel_values"]
+    pixels = outputs["pixel_values"]
+    assert pixels.shape[-1] == 3 * image_processor.patch_size**2
+    repeated = repeat_single_frame_patches(
+        pixels, 3, image_processor.temporal_patch_size, image_processor.patch_size
+    )
+    assert torch.equal(repeated, hf_pixels)
+    assert torch.equal(outputs["image_grid_thw"], hf_outputs["image_grid_thw"])
+    assert outputs["pixel_values_videos"].shape[-1] == hf_pixels.shape[-1]
 
 
 @pytest.mark.parametrize("model_id", [MODEL_ID])

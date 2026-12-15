@@ -601,6 +601,23 @@ def run_dp_sharded_mrope_vision_model(
     return out_embeddings
 
 
+def repeat_single_frame_patches(
+    patches: torch.Tensor,
+    in_channels: int,
+    temporal_patch_size: int,
+    patch_size: int,
+) -> torch.Tensor:
+    """Repeat `(N, C*P*P)` single-frame patches to the `(N, C*T*P*P)` layout
+    of a temporal patch embedding. Other widths are returned unchanged."""
+    if patches.shape[-1] != in_channels * patch_size**2:
+        return patches
+    return (
+        patches.unflatten(-1, (in_channels, 1, -1))
+        .expand(-1, -1, temporal_patch_size, -1)
+        .flatten(1)
+    )
+
+
 _MAX_POS_EMBED_CACHE_BYTES = 16 * 1024 * 1024  # 16 MiB per module instance
 _POS_EMBED_CACHE_ALIGN_BYTES = 256
 

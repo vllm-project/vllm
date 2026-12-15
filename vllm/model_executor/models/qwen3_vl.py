@@ -173,6 +173,7 @@ from .vision import (
     get_fp8_padded_hidden_size,
     get_vit_attn_backend,
     is_vit_use_data_parallel,
+    repeat_single_frame_patches,
     run_dp_sharded_mrope_vision_model,
 )
 
@@ -878,6 +879,13 @@ class Qwen3_VisionTransformer(nn.Module):
         hidden_states = self.input_norm(
             x.to(device=self.device, non_blocking=True), self.dtype
         )
+        # Kept out of the compiled patch embed, which is traced for one width.
+        hidden_states = repeat_single_frame_patches(
+            hidden_states,
+            self.patch_embed.proj.in_channels,
+            self.temporal_patch_size,
+            self.patch_size,
+        )
         hidden_states = self.patch_embed(hidden_states)
 
         if encoder_metadata is None:
@@ -1482,6 +1490,12 @@ class Qwen3VLMultiModalProcessor(BaseMultiModalProcessor[Qwen3VLProcessingInfo])
 
             merged_mm_kwargs["images_kwargs"] = image_scoped_kwargs
 
+        if self.info.ctx.model_config.supports_image_temporal_dedup:
+            merged_mm_kwargs["images_kwargs"] = {
+                **merged_mm_kwargs.get("images_kwargs", {}),
+                "temporal_patch_size": 1,
+            }
+
         if "videos_kwargs" in merged_mm_kwargs:
             merged_mm_kwargs["videos_kwargs"] = self.info._get_hf_video_kwargs(
                 merged_mm_kwargs["videos_kwargs"]
@@ -1958,6 +1972,7 @@ class Qwen3VLForConditionalGeneration(
     supports_encoder_tp_data = True
     supports_tower_connector_lora = True
     supports_mm_device_do_normalize = True
+    supports_image_temporal_dedup = True
 
     supported_video_pruning_methods = ("evs", "vidcom2")
 
@@ -2190,6 +2205,26 @@ class Qwen3VLForConditionalGeneration(
             out_hidden_size=self.visual.out_hidden_size,
             max_frames_per_video=max_frames,
         )
+
+    def prepare_encoder_cudagraph_replay_buffers(
+        self,
+        mm_kwargs: dict[str, Any],
+        max_batch_size: int,
+        max_frames_per_batch: int,
+        path: str = "default",
+    ):
+        buffers = super().prepare_encoder_cudagraph_replay_buffers(
+            mm_kwargs, max_batch_size, max_frames_per_batch, path
+        )
+        # The capture buffer has the multi-frame width that videos use.
+        patch_embed = self.visual.patch_embed
+        buffers.values["pixel_values"] = repeat_single_frame_patches(
+            self._get_pixel_values_by_modality(mm_kwargs),
+            patch_embed.proj.in_channels,
+            patch_embed.temporal_patch_size,
+            patch_embed.patch_size,
+        )
+        return buffers
 
     def get_max_frames_per_video(self) -> int:
         mm_registry = MULTIMODAL_REGISTRY
