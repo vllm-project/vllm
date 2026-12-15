@@ -1650,6 +1650,8 @@ package_data = {
         # (e.g. tarball/sdist builds), which silently drops them from
         # the wheel and forces fallback to default launch configs.
         "model_executor/layers/mamba/ops/configs/selective_state_update/*.json",
+        # The ROCm Mamba stochastic-rounding kernels link this LLVM IR.
+        "model_executor/layers/mamba/ops/*.ll",
         "kernels/helion/configs/*/*.json",
         # Expert placement plans (EPLB initial_placement)
         "distributed/eplb/plans/*.npz",
