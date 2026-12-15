@@ -714,7 +714,7 @@ steps:
     label: production
     gpu: 1+
     mem: 16+
-    device: b60
+    device: b50
   no_plugin: true
   working_dir: "."
   env:
@@ -732,7 +732,7 @@ steps:
     - >-
       bash .buildkite/scripts/hardware_ci/run-intel-test.sh
       'export VLLM_WORKER_MULTIPROC_METHOD=spawn &&
-      export MODEL=Qwen/Qwen3-VL-4B-Instruct &&
+      export MODEL=Qwen/Qwen3-VL-2B-Instruct &&
       pytest -v -s tests/v1/ec_connector/integration/test_filesystem_tiering.py'
 
 - label: ":intel: (BMG) KVCR Tier"
