@@ -57,6 +57,28 @@ def request_row_bounds(req_idx: np.ndarray) -> np.ndarray:
     return bounds
 
 
+def gathered_prefill_shards(
+    row_req_idx: np.ndarray, row_shard_rows: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    """Under PCP+DCP, group this rank's prefill rows by request and take each
+    request's slice of this rank's KV shard.
+
+    PCP gives a rank two adjacent chunk rows of a split prefill; they share
+    one context, so the workspace holds it once. `row_shard_rows` is
+    `CommonAttentionMetadata.dcp_local_seq_lens_cpu_upper_bound`: the
+    largest DCP shard of the whole request on every row, identical on every
+    PCP rank, so the all-gather is shaped the same everywhere.
+
+    Returns the request row bounds and, per request, its shard rows.
+    """
+    row_bounds = request_row_bounds(row_req_idx)
+    shard_rows = row_shard_rows[row_bounds[:-1]].astype(np.int64)
+    assert np.all(shard_rows > 0), (
+        f"PCP+DCP prefill got an empty context: {shard_rows.tolist()}"
+    )
+    return row_bounds, shard_rows
+
+
 def align_blocks_to_rows(spec: AttentionSpec, rows: int = 1) -> AttentionSpec:
     """Sparse kernels read the cache as flat rows, viewed as `rows`-row pages,
     so blocks must be whole pages apart."""
@@ -169,7 +191,7 @@ class ConvertReqIndexToGlobalIndexKernel(
 
         # Only token == -1 should propagate as -1
         is_invalid_tok = tok < 0
-        is_prefill = False
+        is_prefill = tl.zeros_like(is_invalid_tok)
         if HAS_PREFILL:
             prefill_req_id = tl.load(prefill_request_id_ptr + token_id)
             is_prefill = prefill_req_id >= 0
@@ -333,7 +355,7 @@ class ConvertReqIndexToGlobalIndexKernel(
                     DCP_INTERLEAVE=dcp_interleave,
                 )
             )
-        return self._trace_dispatch(self.dispatch)(
+        keys = self._trace_dispatch(self.dispatch)(
             zip_inputs(
                 dict(
                     HAS_PREFILL_WORKSPACE=False,
@@ -389,6 +411,28 @@ class ConvertReqIndexToGlobalIndexKernel(
             NUM_TOPK_TOKENS=num_topk_tokens,
             max_num_blocks_per_req=max_num_blocks_per_req,
         )
+        if dcp_size > 1 and vllm_config.attention_config.sparse_mla_shard_q:
+            from vllm.v1.attention.ops.dcp_shardq import PAGE_TOKENS, TABLE_PAGES_ALIGN
+
+            # DCP ShardQ steps remap onto the gathered context's pages, without
+            # DCP (vllm.v1.attention.ops.dcp_shardq).
+            keys.append(
+                self.dispatch(
+                    BLOCK_SIZE=PAGE_TOKENS,
+                    BLOCK_STRIDE_ROWS=PAGE_TOKENS,
+                    BLOCK_N=128,
+                    NUM_TOPK_TOKENS=num_topk_tokens,
+                    HAS_PREFILL_WORKSPACE=False,
+                    HAS_IDX_MAPPING=False,
+                    COUNT_VALID=True,
+                    COMPACT_TO_FRONT=True,
+                    DCP_SIZE=1,
+                    DCP_RANK=0,
+                    DCP_INTERLEAVE=1,
+                    max_num_blocks_per_req=TABLE_PAGES_ALIGN,
+                )
+            )
+        return keys
 
     def warmup_inputs(self, compile_key: CompileKey) -> dict[str, Any]:
         int32_ptr = TritonWarmupTensor(torch.int32)
