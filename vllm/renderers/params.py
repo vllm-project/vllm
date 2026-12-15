@@ -33,6 +33,7 @@ ReasoningEffort = Literal["none", "minimal", "low", "medium", "high", "xhigh", "
 # here is truncated by `TokenizeParams.apply_post_tokenization`.
 _PARALLEL_TO_PROMPT_TOKENS = (
     "prompt_token_offsets",
+    "prompt_added_token_mask",
     "prompt_is_token_ids",
     "prompt_echo_mask",
     "prompt_special_tokens_mask",
@@ -265,6 +266,9 @@ class TokenizeParams:
 
     truncate_prompt_tokens_param: str = "truncate_prompt_tokens"
     """Override this to edit the message for validation errors."""
+
+    retain_token_offsets: bool = field(default=False, kw_only=True)
+    """Retain source offsets internally for completion echoes."""
 
     @property
     def max_input_tokens(self) -> int | None:
