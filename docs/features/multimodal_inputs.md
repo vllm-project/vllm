@@ -996,6 +996,10 @@ decoders.
     is required when using this backend. Video decoding runs in the API server
     process while model serving runs in the engine process, so multiple CUDA
     processes share the same GPU. Configure and start MPS before starting vLLM.
+    Without MPS, the processes time-slice the GPU, which lowers video
+    throughput and raises time to first token. If MPS is not active, vLLM logs
+    a warning at startup or, at the latest, when an API server first decodes a
+    video.
 
 You must also set a positive `--mm-ipc-gpu-memory-gb` value to reserve VRAM for
 video decoding. vLLM carves this budget out of the memory available to the KV
