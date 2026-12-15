@@ -339,6 +339,18 @@ Two per-request timers are armed on the scheduler:
   base worker, which then enqueues the eviction onto
   ``_evict_finished_inbox`` so the writer also stops self-polling.
 
+## Shutdown
+
+`--shutdown-timeout` controls request draining. Even when it is zero, the
+worker must finish locally submitted WRITEs before unregistering KV memory.
+The writer, handshakes and WRITEs share one
+`VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS` budget. A WRITE completes through
+normal NIXL polling so D can still receive its completion notification.
+If the worker cannot confirm completion and release, it raises and keeps
+the registered memory alive. The worker can retry the drain on a later
+shutdown call. If the backend never recovers, retire the worker process.
+Keep D running until P has drained its WRITEs.
+
 ## Failure handling
 
 * **D-side handshake failure (P→D handshake before sending PUSH_REG)** —

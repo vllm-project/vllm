@@ -20,19 +20,25 @@ requiring a real NIXL agent or network:
 
 from __future__ import annotations
 
+import gc
 import logging
 import queue
 import threading
 import time
+import weakref
 from collections import defaultdict
 from concurrent.futures import Future
+from dataclasses import replace
 from typing import Any, Self
 from unittest.mock import MagicMock, patch
 
 import msgspec
 import numpy as np
 import pytest
+import torch
 
+from vllm import envs
+from vllm.distributed.kv_transfer import kv_transfer_state
 from vllm.distributed.kv_transfer.kv_connector.utils import (
     KVOutputAggregator,
     TransferTopology,
@@ -63,7 +69,9 @@ from vllm.v1.outputs import KVConnectorOutput
 from .utils import (
     create_model_runner_output,
     create_request,
+    create_vllm_config,
     expand_strided_descs,
+    make_kv_cache_config,
     make_nixl_pcp_producer,
     make_nixl_push_scheduler,
     pair_groups,
@@ -2310,3 +2318,279 @@ def test_layer_handshake_rejects_unsupported_geometry(
     assert not worker.kv_caches_base_addr
     with pytest.raises(KeyError):
         worker.transfer_topo.get_engine_info(metadata.engine_id)
+
+
+class TestPushShutdown:
+    """Exercise the writer and handshake executor with CPU buffers and a fake peer."""
+
+    @pytest.fixture
+    def worker(self, monkeypatch, request):
+        from vllm.distributed import parallel_state
+        from vllm.distributed.kv_transfer.kv_connector.v1.nixl import base_worker
+        from vllm.v1.attention.backends.flash_attn import FlashAttentionBackend
+
+        monkeypatch.setattr(base_worker, "get_tensor_model_parallel_rank", lambda: 0)
+        monkeypatch.setattr(
+            base_worker, "get_tensor_model_parallel_world_size", lambda: 1
+        )
+        monkeypatch.setattr(base_worker.current_platform, "set_device", lambda _: None)
+        agent = MagicMock()
+        agent.get_agent_metadata.return_value = b"peer"
+        agent.get_new_notifs.return_value = {}
+        agent.add_remote_agent.return_value = "peer"
+        agent.make_prepped_xfer.side_effect = [7, 8]
+        agent.check_xfer_state.return_value = "DONE"
+        monkeypatch.setattr(base_worker, "NixlWrapper", lambda *_: agent)
+        config = create_vllm_config(
+            kv_connector="NixlPushConnector", kv_role="kv_producer"
+        )
+        with (
+            patch.object(parallel_state, "get_tp_group") as group,
+            patch.object(
+                base_worker,
+                "get_current_attn_backends",
+                return_value=[FlashAttentionBackend],
+            ),
+        ):
+            group.return_value.broadcast_object.side_effect = lambda obj, src: obj
+            kv_transfer_state.ensure_kv_transfer_initialized(
+                config, make_kv_cache_config(16)
+            )
+        connector = kv_transfer_state.get_kv_transfer_group()
+        assert isinstance(connector, NixlPushConnector)
+        worker = connector.connector_worker
+        assert worker is not None
+        worker.register_kv_caches(
+            {
+                name: torch.empty((100, 16, 4, 32), dtype=torch.float16).transpose(1, 2)
+                for name in ("layer0", "layer2")
+            }
+        )
+
+        payload = worker.xfer_handshake_metadata
+        assert payload is not None
+        remote = msgspec.msgpack.decode(
+            payload.agent_metadata_bytes, type=NixlAgentMetadata
+        )
+        remote.engine_id = "peer"
+        if getattr(request, "param", 1) == 2:
+            remote.block_lens = [n // 2 for n in remote.block_lens]
+            remote.block_strides = [n // 2 for n in remote.block_strides]
+            remote.layer_meta_tensors.clear()
+        reply = msgspec.msgpack.encode(
+            replace(payload, agent_metadata_bytes=msgspec.msgpack.encode(remote))
+        )
+        with patch.object(base_worker, "zmq_ctx") as ctx:
+            sock = ctx.return_value.__enter__.return_value
+            sock.recv_multipart.return_value = [reply, msgspec.msgpack.encode(0.0)]
+            try:
+                yield worker
+            finally:
+                agent.check_xfer_state.side_effect = None
+                agent.check_xfer_state.return_value = "DONE"
+                agent.release_xfer_handle.side_effect = None
+                kv_transfer_state.ensure_kv_transfer_shutdown()
+
+    @staticmethod
+    def _send(worker, ranks=1):
+        meta = NixlConnectorMetadata()
+        meta.reqs_in_batch.add("p")
+        meta.reqs_to_send["p"] = time.perf_counter() + 30
+        meta.push_finished_blocks["p"] = (([1],), "xfer-0")
+        reg = _registration_data(
+            "d", decode_engine_id="peer", local_block_ids=([2],), decode_tp_size=ranks
+        )
+        notifs = [PUSH_REG_NOTIF_PREFIX + msgspec.msgpack.encode(reg)]
+        worker.nixl_wrapper.get_new_notifs.side_effect = lambda: (
+            {"peer": [notifs.pop()]} if notifs else {}
+        )
+        worker.start_load_kv(meta)
+
+    def _submit(self, worker, *, ranks=1, on_post=None):
+        """Stop at the last rank's native post, before publication if gated."""
+        posted = threading.Event()
+        agent = worker.nixl_wrapper
+
+        def post(handle):
+            if agent.transfer.call_count == ranks:
+                posted.set()
+                if on_post is not None:
+                    on_post()
+            return "PROC"
+
+        agent.transfer.side_effect = post
+        self._send(worker, ranks)
+        assert posted.wait(5)
+        return agent
+
+    @staticmethod
+    def _order(agent):
+        ops = {"check_xfer_state", "release_xfer_handle", "deregister_memory"}
+        return [name for name, _, _ in agent.method_calls if name in ops]
+
+    @pytest.mark.parametrize(
+        ("shutdown_timeout", "post_error"), [(0, False), (10, False), (10, True)]
+    )
+    def test_shutdown_during_submission(self, worker, shutdown_timeout, post_error):
+        worker.vllm_config.shutdown_timeout = shutdown_timeout
+
+        def wait_for_shutdown():
+            assert worker._push_writer_stop.wait(5)
+            if post_error:
+                raise RuntimeError("post result unknown")
+
+        agent = self._submit(worker, on_post=wait_for_shutdown)
+        assert not worker._sending_transfers
+        agent.check_xfer_state.side_effect = ["PROC", "DONE"]
+        worker.shutdown()
+        worker.shutdown()
+        assert self._order(agent) == [
+            "check_xfer_state",
+            "check_xfer_state",
+            "release_xfer_handle",
+            "deregister_memory",
+        ]
+        assert agent.make_prepped_xfer.call_args.kwargs["notif_msg"] == b"d:1"
+        assert not worker._inflight_pushes
+        assert ("p" in worker._send_failures) == post_error
+
+    @pytest.mark.parametrize("worker", [2], indirect=True)
+    def test_shutdown_waits_for_sibling(self, worker):
+        agent = self._submit(worker, ranks=2)
+        agent.check_xfer_state.side_effect = ["DONE", "PROC", "DONE"]
+        worker.shutdown()
+        assert [c.args[0] for c in agent.check_xfer_state.call_args_list] == [7, 8, 8]
+        assert [c.args[0] for c in agent.release_xfer_handle.call_args_list] == [7, 8]
+        assert self._order(agent)[-1] == "deregister_memory"
+
+    @pytest.mark.parametrize("failure", ["check", "release"])
+    def test_shutdown_retries_without_losing_ownership(self, worker, failure):
+        agent = self._submit(worker)
+        if failure == "check":
+            agent.check_xfer_state.side_effect = [RuntimeError("unknown"), "DONE"]
+        else:
+            agent.release_xfer_handle.side_effect = [RuntimeError("busy"), None]
+        worker.shutdown()
+        assert "p" in worker._send_failures
+        ops = self._order(agent)
+        assert ops[-2:] == ["release_xfer_handle", "deregister_memory"]
+        assert ops.count("release_xfer_handle") == (2 if failure == "release" else 1)
+        if failure == "check":
+            assert ops[:2] == ["check_xfer_state"] * 2
+
+    @staticmethod
+    def _expire_drain(worker, monkeypatch):
+        from vllm.distributed.kv_transfer.kv_connector.v1.nixl import push_worker
+
+        with (
+            monkeypatch.context() as m,
+            patch.object(push_worker, "time", wraps=time) as clock,
+        ):
+            m.setattr(envs, "VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS", 1)
+            clock.monotonic.return_value = 1.0
+
+            def advance(delay):
+                assert 0 < delay <= 1
+                clock.monotonic.return_value += 1
+
+            clock.sleep.side_effect = advance
+            with pytest.raises(TimeoutError):
+                worker.shutdown()
+            assert clock.sleep.called
+        assert not worker.nixl_wrapper.deregister_memory.called
+
+    @pytest.mark.parametrize("failure", ["PROC", "ERR", "check", "release"])
+    def test_shutdown_timeout_keeps_memory(self, worker, failure, monkeypatch):
+        agent = self._submit(worker)
+        if failure == "check":
+            agent.check_xfer_state.side_effect = RuntimeError("unknown")
+        elif failure == "release":
+            agent.release_xfer_handle.side_effect = RuntimeError("busy")
+        else:
+            agent.check_xfer_state.return_value = failure
+        self._expire_drain(worker, monkeypatch)
+        assert worker._sending_transfers["p"] == [7]
+        assert worker._inflight_pushes == {"p": "peer"}
+        assert worker.device_kv_caches
+        assert not agent.release_dlist_handle.called
+        assert not agent.remove_remote_agent.called
+        if failure != "release":
+            assert not agent.release_xfer_handle.called
+
+    def test_writer_timeout_keeps_cache_owner_until_retry(self, worker, monkeypatch):
+        resume = threading.Event()
+        agent = self._submit(worker, on_post=lambda: resume.wait(10))
+        writer = worker._push_writer_thread
+        owner = torch.empty(1)
+        ref = weakref.ref(owner)
+        try:
+            with monkeypatch.context() as m:
+                m.setattr(envs, "VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS", 0)
+                with pytest.raises(TimeoutError):
+                    worker.shutdown()
+                with pytest.raises(TimeoutError):
+                    kv_transfer_state.ensure_kv_transfer_shutdown(owner)
+            del owner
+            gc.collect()
+            assert ref() is not None
+            assert worker._push_writer_thread is writer
+            assert not agent.deregister_memory.called
+            with pytest.raises(RuntimeError, match="shutdown"):
+                kv_transfer_state.ensure_kv_transfer_initialized(
+                    worker.vllm_config, worker.kv_cache_config
+                )
+        finally:
+            resume.set()
+        kv_transfer_state.ensure_kv_transfer_shutdown()
+        assert not writer.is_alive()
+        assert ref() is None
+        assert not kv_transfer_state.has_kv_transfer_group()
+        assert self._order(agent) == [
+            "check_xfer_state",
+            "release_xfer_handle",
+            "deregister_memory",
+        ]
+
+    @pytest.mark.parametrize("producer", [True, False])
+    def test_shutdown_during_handshake(self, worker, producer, monkeypatch):
+        started, resume = threading.Event(), threading.Event()
+        agent = worker.nixl_wrapper
+
+        def add_remote(data):
+            started.set()
+            assert resume.wait(10)
+            return "peer"
+
+        agent.add_remote_agent.side_effect = add_remote
+        if producer:
+            self._send(worker)
+        else:
+            meta = NixlConnectorMetadata()
+            meta.push_registrations["d"] = _registration_data(
+                "d", remote_engine_id="peer"
+            )
+            worker.start_load_kv(meta)
+        assert started.wait(5)
+        try:
+            self._expire_drain(worker, monkeypatch)
+        finally:
+            resume.set()
+        worker.shutdown()
+        assert worker._reg_send_inbox.empty()
+        assert worker._deferred_push_inbox.empty()
+        assert not agent.transfer.called and not agent.send_notif.called
+        assert agent.remove_remote_agent.call_count == 1
+        assert agent.deregister_memory.call_count == 1
+
+    def test_idle_shutdown(self, worker):
+        writer = worker._push_writer_thread
+        worker.shutdown()
+        worker.shutdown()
+        assert not writer.is_alive()
+        assert self._order(worker.nixl_wrapper) == ["deregister_memory"]
+
+    def test_partial_init_shutdown(self):
+        worker = object.__new__(NixlPushConnectorWorker)
+        worker.shutdown()
+        worker.shutdown()
+        assert not hasattr(worker, "nixl_wrapper")

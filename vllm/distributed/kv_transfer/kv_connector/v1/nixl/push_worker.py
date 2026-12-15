@@ -40,6 +40,7 @@ from typing import TYPE_CHECKING, Any
 
 import msgspec
 
+from vllm import envs
 from vllm.distributed.kv_transfer.kv_connector.utils import BlockIds, EngineId
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorTransferResults,
@@ -151,10 +152,13 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
 
         self._push_writer_stop = threading.Event()
         self._push_writer_thread: threading.Thread | None = None
+        self._shutdown_future: Future[None] | None = None
 
     # --- Lifecycle ----------------------------------------------------- #
 
     def register_kv_caches(self, kv_caches: dict[str, "torch.Tensor"]):
+        if self._push_writer_stop.is_set():
+            raise RuntimeError("Cannot register KV caches after push shutdown")
         super().register_kv_caches(kv_caches)
         if self._mixed_mem_types:
             raise NotImplementedError(
@@ -170,25 +174,103 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
             logger.info("nixl-push-writer thread started (rank=%d)", self.tp_rank)
 
     def shutdown(self) -> None:
+        if not hasattr(self, "_push_writer_stop"):
+            return super().shutdown()
+
+        # EngineCore drains (or aborts) requests. Even on abort, the worker
+        # must stop local users of the registered memory before freeing it.
+        deadline = time.monotonic() + envs.VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS
         self._push_writer_stop.set()
-        # Unblock the writer if it's waiting in the no-active-state branch.
         self._push_writer_wake.set()
-        if self._push_writer_thread is not None:
-            self._push_writer_thread.join(timeout=2)
-            self._push_writer_thread = None
+        writer = self._push_writer_thread
+        if writer is not None and writer.is_alive():
+            # The writer publishes all ranks together, *after* posting.
+            # It still needs _sending_transfers_lock to do so.
+            writer.join(timeout=max(0, deadline - time.monotonic()))
+            if writer.is_alive():
+                raise TimeoutError("NIXL push writer still using registered KV memory")
+
+        # Only one caller may release handles. Wait outside the transfer lock.
         with self._sending_transfers_lock:
-            for handles in self._sending_transfers.values():
-                for handle in handles:
-                    self.nixl_wrapper.release_xfer_handle(handle)
-            self._sending_transfers.clear()
-            self._send_failures.clear()
-            self._inflight_pushes.clear()
-        super().shutdown()
+            previous = self._shutdown_future
+            if previous is None:
+                self._shutdown_future = Future()
+        if previous is not None:
+            return previous.result(timeout=max(0, deadline - time.monotonic()))
+
+        assert self._shutdown_future is not None
+        drained = False
+        try:
+            # The engine thread owns shutdown and the writer has exited.
+            # Seal submissions, then wait for the existing callbacks below.
+            self._handshake_initiation_executor.shutdown(wait=False)
+            self._drain_push_work(deadline)
+            drained = True
+            self._push_writer_thread = None
+            super().shutdown()
+        except BaseException as exc:
+            self._shutdown_future.set_exception(exc)
+            # A later call may resume a drain, but must never repeat a
+            # partially executed base teardown.
+            if not drained:
+                with self._sending_transfers_lock:
+                    self._shutdown_future = None
+            raise
+        self._shutdown_future.set_result(None)
+
+    def _handshakes_pending(self) -> bool:
+        # A Future can be done while its callback is still installing agents.
+        # The callback removes it and publishes the agents under the same lock.
+        if not self._handshake_lock.acquire(blocking=False):
+            return True
+        try:
+            return bool(self._handshake_futures)
+        finally:
+            self._handshake_lock.release()
+
+    def _drain_push_work(self, deadline: float) -> None:
+        # Only the engine thread can now modify the handle lists. Never cancel
+        # a WRITE of unknown status: UCX may still be using its buffers.
+        delay = _PUSH_WRITER_POLL_INTERVAL_MS / 1000
+        while True:
+            for req_id, handles in list(self._sending_transfers.items()):
+                for handle in handles.copy():
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(
+                            "NIXL WRITEs still own registered KV memory "
+                            f"(pending requests: {len(self._sending_transfers)})"
+                        )
+                    try:
+                        state = self.nixl_wrapper.check_xfer_state(handle)
+                    except Exception:
+                        if req_id not in self._send_failures:
+                            logger.exception("Failed to poll NIXL WRITE for %s", req_id)
+                        state = "ERR"
+                    if state == "PROC":
+                        continue
+                    if state == "DONE" and self._try_release_xfer_handle(
+                        req_id, handle
+                    ):
+                        handles.remove(handle)
+                    elif req_id not in self._send_failures:
+                        self._handle_failed_transfer(req_id, None, self._send_failures)
+                if not handles:
+                    del self._sending_transfers[req_id]
+                    self._inflight_pushes.pop(req_id, None)
+            if not self._sending_transfers and not self._handshakes_pending():
+                return
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("NIXL push shutdown still has outstanding work")
+            time.sleep(min(delay, remaining))
+            delay = min(delay * 2, 0.1)
 
     # --- Engine-main-thread entry point -------------------------------- #
 
     def start_load_kv(self, metadata: NixlConnectorMetadata):
         """Pre-process metadata; defer NIXL ops to the writer thread."""
+        if self._push_writer_stop.is_set():
+            return
         if self.pcp_rank > 0 and not self.pcp_dcp_sharded:
             # Replicated-KV PCP: rank 0 pushes. Report this rank's sends as
             # done, as the pull worker does, so the aggregation completes.
@@ -365,6 +447,8 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
         and the request is re-queued onto `_reg_send_inbox` once it
         completes (at which point `_ensure_handshake` returns `None` and we
         send directly)."""
+        if self._push_writer_stop.is_set():
+            return
         remote_pp_size = reg_data.get("remote_pp_size", 1)
         fut = self._ensure_handshake(
             reg_data["remote_engine_id"],
@@ -386,6 +470,8 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
             rid: str = req_id,
             rd: dict[str, Any] = reg_data,
         ) -> None:
+            if self._push_writer_stop.is_set():
+                return
             try:
                 f.result()
             except Exception as e:
@@ -489,6 +575,8 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
         registration_data: dict[str, Any],
     ) -> None:
         with self._sending_transfers_lock:
+            if self._push_writer_stop.is_set():
+                return
             # Released requests have left both; their blocks may be reused.
             if (
                 request_id not in self._reqs_to_send
@@ -545,6 +633,8 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
                 blocks: BlockIds = local_block_ids,
                 rd: dict[str, Any] = registration_data,
             ) -> None:
+                if self._push_writer_stop.is_set():
+                    return
                 if (e := f.exception()) is not None:
                     # The engine reclaims the blocks via the TTL so we dont free here
                     self._log_failure(
@@ -630,33 +720,34 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
         # D's ranks replicate (e.g. MLA's latent) is written to every one.
         ranks = sorted(set().union(*source_ranks))
         handles: list[int] = []
-        for rank in ranks:
-            logger.debug(
-                "Remote agent %s available, calling _xfer_blocks on remote rank %s "
-                "for req %s",
-                engine_id,
-                rank,
-                req_id,
-            )
-            handle = self._xfer_blocks(
-                remote_rank=rank,
-                local_block_ids=group_ids(meta.local_physical_block_ids, rank),
-                remote_block_ids=group_ids(meta.remote.block_ids, rank),
-                request_id=req_id,
-                dst_engine_id=engine_id,
-                remote_request_id=meta.remote.request_id,
-                stage=stage,
-            )
-            if handle is not None:
-                handles.append(handle)
-
-        # Publish all the request's WRITE handles in one locked update: a
-        # partial set would let ``_pop_done_transfers`` finish the request
-        # early, then double-report it as the remaining writes land. A rank
-        # whose KV other ranks write (a replica) has nothing to write: done.
-        if handles or not ranks:
-            with self._sending_transfers_lock:
-                self._sending_transfers[req_id].extend(handles)
+        try:
+            for rank in ranks:
+                logger.debug(
+                    "Remote agent %s available, calling _xfer_blocks on remote rank %s "
+                    "for req %s",
+                    engine_id,
+                    rank,
+                    req_id,
+                )
+                handle = self._xfer_blocks(
+                    remote_rank=rank,
+                    local_block_ids=group_ids(meta.local_physical_block_ids, rank),
+                    remote_block_ids=group_ids(meta.remote.block_ids, rank),
+                    request_id=req_id,
+                    dst_engine_id=engine_id,
+                    remote_request_id=meta.remote.request_id,
+                    stage=stage,
+                )
+                if handle is not None:
+                    handles.append(handle)
+        finally:
+            # Publish once, even if preparing a later rank raised. A replica
+            # with no ranks to write to completes with an empty handle list.
+            if handles or not ranks:
+                with self._sending_transfers_lock:
+                    if len(handles) != len(ranks):
+                        self._send_failures.add(req_id)
+                    self._sending_transfers[req_id].extend(handles)
 
     def _xfer_blocks(
         self,
@@ -735,7 +826,7 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
             self._log_failure(
                 failure_type="transfer_setup_failed",
                 req_id=request_id,
-                msg="Push WRITE submission failed; releasing handle",
+                msg="Push WRITE submission failed",
                 error=e,
                 dst_engine_id=dst_engine_id,
                 remote_rank=remote_rank,
@@ -746,6 +837,10 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
             # via the lease / watchdog.
             with self._sending_transfers_lock:
                 self._send_failures.add(request_id)
+            if handle is not None and self._push_writer_stop.is_set():
+                # The post may have reached the backend before it raised.
+                self._handle_failed_transfer(request_id, None)
+                return handle
             if not self._handle_failed_transfer(request_id, handle):
                 return handle
             return None
@@ -805,6 +900,8 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
         return set()
 
     def get_transfer_results(self) -> KVConnectorTransferResults:
+        if self._push_writer_stop.is_set():
+            return KVConnectorTransferResults()
         # Engine main thread asking for completions: also wake the writer
         # so it gets a chance to drain NIXL notifs (heartbeats, completion
         # notifs, late PUSH_REGs) even if it had been parked.

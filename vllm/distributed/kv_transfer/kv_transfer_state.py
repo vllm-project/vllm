@@ -14,6 +14,7 @@ if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import KVCacheConfig
 
 _KV_CONNECTOR_AGENT: KVConnectorBaseType | None = None
+_KV_CACHE_OWNER: object | None = None
 
 
 def get_kv_transfer_group() -> KVConnectorBaseType:
@@ -77,6 +78,8 @@ def ensure_kv_transfer_initialized(
     global _KV_CONNECTOR_AGENT
 
     if _KV_CONNECTOR_AGENT is not None:
+        if _KV_CACHE_OWNER is not None:
+            raise RuntimeError("Previous KV transfer shutdown did not complete")
         return
 
     kv_transfer_config = vllm_config.kv_transfer_config
@@ -90,8 +93,16 @@ def ensure_kv_transfer_initialized(
         )
 
 
-def ensure_kv_transfer_shutdown() -> None:
-    global _KV_CONNECTOR_AGENT
+def ensure_kv_transfer_shutdown(kv_cache_owner: object | None = None) -> None:
+    global _KV_CONNECTOR_AGENT, _KV_CACHE_OWNER
     if _KV_CONNECTOR_AGENT is not None:
+        # Ordinary cache tensors are owned by the connector. Extensible
+        # views need a separate owner. Keep it on failure even if the engine
+        # is GC'd, and prevent a new engine from reusing a stopped connector.
+        if _KV_CACHE_OWNER is None:
+            _KV_CACHE_OWNER = (
+                kv_cache_owner if kv_cache_owner is not None else _KV_CONNECTOR_AGENT
+            )
         _KV_CONNECTOR_AGENT.shutdown()
         _KV_CONNECTOR_AGENT = None
+        _KV_CACHE_OWNER = None
