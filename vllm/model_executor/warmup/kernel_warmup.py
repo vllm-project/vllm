@@ -360,7 +360,9 @@ def kernel_warmup(worker: "Worker", *, process_local_only: bool = False):
     if process_local_only:
         return
 
-    triton_autotune(worker)
+    if worker.vllm_config.kernel_config.enable_triton_autotune:
+        with _outside_kv_cache_transient_window(worker):
+            triton_autotune(worker)
     if current_platform.is_rocm():
         from vllm.model_executor.warmup.rocm_segmented_attn_autotune_warmup import (
             rocm_segmented_attn_autotune_warmup,
