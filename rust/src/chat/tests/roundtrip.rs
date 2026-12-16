@@ -24,7 +24,6 @@ use futures::{Stream, StreamExt as _, stream};
 use serde::ser::Error as _;
 use serde::{Serialize, Serializer};
 use serde_json_fmt::JsonFormat as JsonFmt;
-use serial_test::file_serial;
 use vllm_chat::{
     AssistantContentBlock, AssistantMessage, AssistantMessageExt as _, AssistantToolCall,
     ChatEvent, ChatMessage, ChatRequest, ChatRole, ChatTool, ChatToolChoice, FinishReason,
@@ -622,7 +621,6 @@ macro_rules! roundtrip_tests {
         paste::paste! {
             $(
                 #[tokio::test]
-                #[file_serial([<hf_ $case>])]
                 $(#[$case_attr])*
                 async fn [<roundtrip_ $case>]() -> Result<()> {
                     let case = RoundtripCase::$case();

@@ -352,6 +352,8 @@ class EPLBController:
             trace_record=stats_trace,
             clear_current=False,
         )
+        assert self.state is not None
+        self.state.record_policy_sample_kind(history_step, policy_recording)
         self._load_step_clear = not skip_counter_clear and (
             skip_eplb or policy_recording or stats_trace or self.stats_recording
         )
@@ -452,9 +454,11 @@ class EPLBController:
         model_config: ModelConfig,
         num_unpadded_tokens: int,
         ubatch_slices: list | None = None,
+        has_prefill: bool = False,
     ) -> None:
         if self.state is None or not self.parallel_config.enable_eplb:
             return
+        self.state.set_step_kind(has_prefill)
         self.state.prepare_forward(model_config, num_unpadded_tokens, ubatch_slices)
 
     def setup_from_mapping(

@@ -436,7 +436,7 @@ def test_sentinel_retry_resets_stats_without_resetting_report_clock(
         expert_load_stats=tracker_group,
         eep_eplb_suppressed=suppressed,
     )
-    reset_eplb_async_state(runner)
+    reset_eplb_async_state(runner.eplb_state, model_runner=runner)
 
     assert stats.iteration == 11
     assert tracker_group.report_groups[0].first_trace_step == 12

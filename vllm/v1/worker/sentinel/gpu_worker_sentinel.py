@@ -217,7 +217,9 @@ class WorkerSentinel:
         )
         self._clean_worker_state()
         reset_eplb_async_state(
-            self.worker.model_runner, stats_resume_iterations=stats_resume_iterations
+            self.worker.model_runner.eplb_state,
+            model_runner=self.worker.model_runner,
+            stats_resume_iterations=stats_resume_iterations,
         )
         if self.worker.parallel_config.data_parallel_size > 1:
             get_ep_all2all_manager().clean_buffers()

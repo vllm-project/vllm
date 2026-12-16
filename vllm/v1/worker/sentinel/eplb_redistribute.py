@@ -23,6 +23,7 @@ from vllm.logger import init_logger
 from vllm.v1.worker.sentinel.expert_reload import _placement_weight_loader
 
 if TYPE_CHECKING:
+    from vllm.distributed.eplb.eplb_state import EplbState
     from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
 logger = init_logger(__name__)
@@ -265,24 +266,29 @@ def reload_experts_from_disk(
 
 
 def reset_eplb_async_state(
-    model_runner: GPUModelRunner,
+    eplb_state: EplbState | None,
     *,
+    model_runner: GPUModelRunner | None = None,
     stats_resume_iterations: list[int] | None = None,
 ) -> None:
     """Clear stale EPLB async state after fault or scale-down."""
-    eplb_state = model_runner.eplb_state
-    if model_runner.expert_load_stats is not None:
+    if model_runner is not None and model_runner.expert_load_stats is not None:
         model_runner.expert_load_stats.reset_trace_window(stats_resume_iterations)
         if model_runner.eep_eplb_suppressed:
             model_runner.expert_load_stats.active = False
     if eplb_state is None:
         return
 
-    # Increment the epoch first, so an async worker that publishes a result
-    # after this point sees the change and discards it.
-    eplb_state.ft_reset_epoch += 1
+    # Stop first, so a cycle that starts after the epoch change transfers
+    # nothing.
     for ms in eplb_state.model_states.values():
         ms.rebalanced = False
+    # Increment the epoch before the sweep, so an async worker that publishes
+    # a result or stores an error after this point sees the change and
+    # discards it.
+    eplb_state.ft_reset_epoch += 1
+    eplb_state.async_worker_recoverable_error = None
+    for ms in eplb_state.model_states.values():
         result = ms.pending_result
         ms.pending_result = None
         if result is not None:
@@ -291,5 +297,7 @@ def reset_eplb_async_state(
             result.consumed_event.record()
 
     eplb_state.expert_load_state.reset()
+    eplb_state.expert_load_window_has_prefill.zero_()
     eplb_state.expert_rearrangement_step = 0
-    model_runner.eplb.refresh_recording_gate()
+    if model_runner is not None:
+        model_runner.eplb.refresh_recording_gate()
