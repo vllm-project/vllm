@@ -435,8 +435,8 @@ def _deep_ep_moe(
 
         w1_scale_ep, w2_scale_ep = None, None
         if is_quantized:
-            w1_scale_ep = w1_scale[e_start:e_end]  # type: ignore
-            w2_scale_ep = w2_scale[e_start:e_end]  # type: ignore
+            w1_scale_ep = w1_scale[e_start:e_end]
+            w2_scale_ep = w2_scale[e_start:e_end]
         deepep_combined = deep_ep_moe_impl(
             pg,
             pgi,

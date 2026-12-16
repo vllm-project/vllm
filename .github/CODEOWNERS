@@ -7,14 +7,18 @@
 /vllm/distributed/kv_transfer @NickLucche @ApostaC @orozery @xuechendi @ivanium @wzhao18
 /vllm/distributed/kv_transfer/kv_connector/v1/hisparse @MatthewBonanni @LucasWilkinson
 /vllm/distributed/kv_transfer/kv_connector/v1/mooncake @wangxiyuan
+/vllm/distributed/kv_transfer/kv_connector/v1/mooncake_store @NickLucche @ApostaC @orozery @xuechendi @ivanium @wzhao18 @gcanlin
 /vllm/lora @jeejeelee
 /vllm/model_executor/layers/attention @LucasWilkinson @MatthewBonanni
 /vllm/model_executor/layers/fused_moe @mgoin @pavanimajety @zyongye @wzhao18 @bnellnm
+/vllm/model_executor/layers/fused_moe/deep_gemm_mega_moe.py @mgoin @pavanimajety @zyongye @wzhao18 @bnellnm @gcanlin
+/vllm/model_executor/layers/fused_moe/prepare_megamoe.py @mgoin @pavanimajety @zyongye @wzhao18 @bnellnm @gcanlin
 /vllm/model_executor/layers/quantization @mgoin @robertgshaw2-redhat @tlrmchlsmth @yewentao256 @pavanimajety @zyongye
 /vllm/model_executor/layers/mamba @tdoublep @tomeras91 @ZJY0516
 /vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py @tdoublep @ZJY0516 @vadiklyutiy
 /vllm/model_executor/determinism/ @yewentao256
 /vllm/model_executor/custom_op.py @shen-shanshan
+/vllm/model_executor/warmup @LopezCastroRoberto
 /vllm/ir @ProExpertProg
 /vllm/kernels/ @ProExpertProg @tjtanaa
 /vllm/kernels/helion @ProExpertProg @zou3519
@@ -51,7 +55,8 @@
 /vllm/entrypoints/openai/responses @aarnphm @chaunceyjiang @sfeng33
 /vllm/entrypoints/pooling @noooop @DarkLight1337 @taneem-ibrahim
 /vllm/entrypoints/rl @aoshen02 @njhill
-/vllm/entrypoints/scale_out @aoshen02 @noooop @DarkLight1337 @hickeyma
+/vllm/entrypoints/scale_out @noooop @DarkLight1337 @hickeyma
+/vllm/entrypoints/scale_out/token_in_token_out @aoshen02 @noooop @DarkLight1337 @hickeyma
 /vllm/entrypoints/speech_to_text @NickLucche
 /vllm/entrypoints/speech_to_text/realtime @njhill @NickLucche
 /vllm/entrypoints/serve @njhill
@@ -60,28 +65,41 @@
 /vllm/entrypoints/llm.py @DarkLight1337
 
 /tests/entrypoints @robertgshaw2-redhat @aarnphm @NickLucche @AndreasKaratzas
-/tests/entrypoints/anthropic @mgoin @DarkLight1337
-/tests/entrypoints/cohere @DarkLight1337
-/tests/entrypoints/cli @hmellor @mgoin @DarkLight1337
-/tests/entrypoints/openai/chat_completion @chaunceyjiang @DarkLight1337
-/tests/entrypoints/openai/completion @chaunceyjiang @DarkLight1337
-/tests/entrypoints/openai/models @chaunceyjiang @DarkLight1337
-/tests/entrypoints/openai/parser @aarnphm @chaunceyjiang @sfeng33
-/tests/entrypoints/openai/responses @aarnphm @chaunceyjiang @sfeng33
-/tests/entrypoints/pooling @noooop @DarkLight1337 @taneem-ibrahim
-/tests/entrypoints/rl @aoshen02 @njhill
-/tests/entrypoints/scale_out @noooop @DarkLight1337 @hickeyma
-/tests/entrypoints/speech_to_text @NickLucche
-/tests/entrypoints/speech_to_text/realtime @njhill @NickLucche
-/tests/entrypoints/serve @njhill
-/tests/entrypoints/serve/sagemaker @DarkLight1337
-/tests/entrypoints/llm @DarkLight1337
-/tests/entrypoints/llm/test_struct_output_generate.py @mgoin @aarnphm @arpera
+/tests/entrypoints/unit_tests/anthropic @mgoin @DarkLight1337
+/tests/entrypoints/e2e/anthropic @mgoin @DarkLight1337
+/tests/entrypoints/unit_tests/cohere @DarkLight1337
+/tests/entrypoints/e2e/cohere @DarkLight1337
+/tests/entrypoints/unit_tests/cli @hmellor @mgoin @DarkLight1337
+/tests/entrypoints/unit_tests/openai/chat_completion @chaunceyjiang @DarkLight1337
+/tests/entrypoints/e2e/openai/chat_completion @chaunceyjiang @DarkLight1337
+/tests/entrypoints/unit_tests/openai/completion @chaunceyjiang @DarkLight1337
+/tests/entrypoints/e2e/openai/completion @chaunceyjiang @DarkLight1337
+/tests/entrypoints/e2e/openai/models @chaunceyjiang @DarkLight1337
+/tests/entrypoints/unit_tests/openai/parser @aarnphm @chaunceyjiang @sfeng33
+/tests/entrypoints/unit_tests/openai/responses @aarnphm @chaunceyjiang @sfeng33
+/tests/entrypoints/e2e/openai/responses @aarnphm @chaunceyjiang @sfeng33
+/tests/entrypoints/unit_tests/pooling @noooop @DarkLight1337 @taneem-ibrahim
+/tests/entrypoints/e2e/pooling @noooop @DarkLight1337 @taneem-ibrahim
+/tests/entrypoints/unit_tests/rl @aoshen02 @njhill
+/tests/entrypoints/e2e/rl @aoshen02 @njhill
+/tests/entrypoints/unit_tests/scale_out @noooop @DarkLight1337 @hickeyma
+/tests/entrypoints/e2e/scale_out @noooop @DarkLight1337 @hickeyma
+/tests/entrypoints/unit_tests/speech_to_text @NickLucche
+/tests/entrypoints/e2e/speech_to_text @NickLucche
+/tests/entrypoints/unit_tests/speech_to_text/realtime @njhill @NickLucche
+/tests/entrypoints/e2e/speech_to_text/realtime @njhill @NickLucche
+/tests/entrypoints/unit_tests/serve @njhill
+/tests/entrypoints/e2e/serve @njhill
+/tests/entrypoints/unit_tests/serve/sagemaker @DarkLight1337
+/tests/entrypoints/e2e/serve/sagemaker @DarkLight1337
+/tests/entrypoints/unit_tests/llm @DarkLight1337
+/tests/entrypoints/unit_tests/llm/test_struct_output_generate.py @mgoin @aarnphm @arpera
 
 # Rust Frontend
 /rust/ @BugenZhao @njhill
 /rust/src/bench @esmeetu
-/rust/src/server/src/routes/inference @aoshen02 @BugenZhao @njhill
+/rust/src/server/src/routes/inference/generate.rs @aoshen02 @BugenZhao @njhill
+/rust/src/server/src/routes/inference/generate/ @aoshen02 @BugenZhao @njhill
 /tools/build_rust.sh @BugenZhao @njhill
 /rust-toolchain.toml @BugenZhao @njhill
 /.buildkite/test_areas/rust* @BugenZhao @njhill
@@ -99,7 +117,8 @@
 /tests/renderers @DarkLight1337 @njhill @hickeyma
 /tests/reasoning @aarnphm @chaunceyjiang @sfeng33 @bbrowning
 /tests/tool_parsers @aarnphm @chaunceyjiang @sfeng33 @bbrowning
-/tests/tool_use @aarnphm @chaunceyjiang @sfeng33 @bbrowning
+/tests/entrypoints/unit_tests/tool_use @aarnphm @chaunceyjiang @sfeng33 @bbrowning
+/tests/entrypoints/e2e/tool_use @aarnphm @chaunceyjiang @sfeng33 @bbrowning
 
 # vLLM V1
 /vllm/v1/attention @LucasWilkinson @MatthewBonanni
@@ -108,6 +127,12 @@
 /vllm/v1/attention/backends/flashinfer.py @mgoin @pavanimajety @vadiklyutiy @wzhao18
 /vllm/v1/attention/backends/triton_attn.py @tdoublep
 /vllm/v1/attention/backends/gdn_attn.py @ZJY0516 @vadiklyutiy
+/vllm/v1/attention/ops/cp_common.py @LucasWilkinson @MatthewBonanni @pisceskkk
+/vllm/v1/attention/ops/dcp.py @LucasWilkinson @MatthewBonanni @pisceskkk
+/vllm/v1/attention/ops/dcp_direct_a2a_cutedsl.py @LucasWilkinson @MatthewBonanni @pisceskkk
+/vllm/v1/attention/ops/dcp_shardq @LucasWilkinson @MatthewBonanni @pisceskkk
+/vllm/v1/attention/ops/pcp.py @LucasWilkinson @MatthewBonanni @pisceskkk
+/vllm/v1/attention/ops/shardq.py @LucasWilkinson @MatthewBonanni @pisceskkk
 /vllm/v1/core @WoosukKwon @robertgshaw2-redhat @njhill @ywang96 @alexm-redhat @heheda12345 @ApostaC @orozery @ivanium @ZJY0516
 /vllm/v1/sample @houseroad @njhill
 /vllm/v1/spec_decode @benchislett @MatthewBonanni
@@ -119,13 +144,16 @@
 /vllm/v1/engine @njhill
 /vllm/v1/executor @njhill
 /vllm/v1/worker @njhill
+/vllm/v1/worker/cp_utils.py @njhill @pisceskkk
 /vllm/v1/worker/mamba_utils.py @njhill @ZJY0516
 /vllm/v1/worker/encoder_cudagraph.py @shen-shanshan
 /vllm/v1/worker/encoder_cudagraph_defs.py @shen-shanshan
 
 # Model runner V2
 /vllm/v1/worker/gpu @WoosukKwon @njhill @yewentao256
+/vllm/v1/worker/gpu/cp_utils.py @WoosukKwon @njhill @yewentao256 @pisceskkk
 /vllm/v1/worker/gpu/kv_connector.py @orozery
+/vllm/v1/worker/gpu/pcp_manager.py @WoosukKwon @njhill @yewentao256 @pisceskkk
 /vllm/v1/worker/gpu/pool @WoosukKwon @njhill @yewentao256 @taneem-ibrahim
 /vllm/v1/worker/gpu/model_states/mamba_hybrid.py @WoosukKwon @njhill @yewentao256 @ZJY0516
 /vllm/v1/worker/gpu/spec_decode @WoosukKwon @njhill @yewentao256 @TheEpicDolphin
@@ -197,6 +225,7 @@ mkdocs.yaml @hmellor
 
 # Nemotron-specific files
 /vllm/model_executor/models/*nemotron* @tomeras91
+/vllm/models/nemotron_h @tomeras91
 /vllm/transformers_utils/configs/*nemotron* @tomeras91
 /tests/**/*nemotron* @tomeras91
 
@@ -207,7 +236,10 @@ mkdocs.yaml @hmellor
 
 # DeepseekV4-specific files
 /vllm/models/deepseek_v4 @zyongye
-/vllm/model_executor/layers/sparse_attn_indexer.py @zyongye
+/vllm/model_executor/layers/sparse_attn_indexer.py @zyongye @LopezCastroRoberto
+
+# GLM-5-specific files
+/vllm/models/glm5next @gcanlin
 
 # Kimi-K3-specific files
 /vllm/models/kimi_k3/nvidia/kda.py @gau-nernst
@@ -229,28 +261,31 @@ mkdocs.yaml @hmellor
 /vllm/model_executor/layers/fused_moe/router/bf16x3_router_gemm_sm90.py @gau-nernst
 /vllm/model_executor/kernels/linear/cute_dsl/gemm_rs_ar.py @gau-nernst
 /vllm/cute_utils @gau-nernst
+/vllm/model_executor/kernels/linear/cute_dsl @LopezCastroRoberto
+/csrc/quantization @LopezCastroRoberto
+/csrc/attention/dsa @LopezCastroRoberto
 
 # ROCm related: specify owner with write access to notify AMD folks for careful code review
-/vllm/**/*rocm* @tjtanaa @dllehr-amd @shen-shanshan
-/docker/Dockerfile.rocm* @tjtanaa @dllehr-amd @AndreasKaratzas
-/tools/vllm-rocm @tjtanaa @dllehr-amd @AndreasKaratzas
-/vllm/v1/attention/backends/rocm*.py @tjtanaa @dllehr-amd
-/vllm/v1/attention/backends/mla/rocm*.py @tjtanaa @dllehr-amd
-/vllm/v1/attention/ops/rocm*.py @tjtanaa @dllehr-amd
-/vllm/model_executor/layers/fused_moe/rocm*.py @tjtanaa @dllehr-amd
-/csrc/rocm @tjtanaa @dllehr-amd @hongxiayang
-/requirements/*rocm* @tjtanaa @AndreasKaratzas
-/tests/**/*rocm* @tjtanaa @AndreasKaratzas
-/docs/**/*rocm* @tjtanaa @hongxiayang
-/vllm/**/*quark* @tjtanaa
-/tests/**/*quark* @tjtanaa @AndreasKaratzas
-/docs/**/*quark* @tjtanaa @hongxiayang
-/vllm/**/*aiter* @tjtanaa @AndreasKaratzas
-/tests/**/*aiter* @tjtanaa @AndreasKaratzas
+/vllm/**/*rocm* @tjtanaa @dllehr-amd @shen-shanshan @Fangzhou-Ai
+/docker/Dockerfile.rocm* @tjtanaa @dllehr-amd @AndreasKaratzas @Fangzhou-Ai
+/tools/vllm-rocm @tjtanaa @dllehr-amd @AndreasKaratzas @Fangzhou-Ai
+/vllm/v1/attention/backends/rocm*.py @tjtanaa @dllehr-amd @Fangzhou-Ai
+/vllm/v1/attention/backends/mla/rocm*.py @tjtanaa @dllehr-amd @Fangzhou-Ai
+/vllm/v1/attention/ops/rocm*.py @tjtanaa @dllehr-amd @Fangzhou-Ai
+/vllm/model_executor/layers/fused_moe/rocm*.py @tjtanaa @dllehr-amd @Fangzhou-Ai
+/csrc/rocm @tjtanaa @dllehr-amd @hongxiayang @Fangzhou-Ai
+/requirements/*rocm* @tjtanaa @AndreasKaratzas @Fangzhou-Ai
+/tests/**/*rocm* @tjtanaa @AndreasKaratzas @Fangzhou-Ai
+/docs/**/*rocm* @tjtanaa @hongxiayang @Fangzhou-Ai
+/vllm/**/*quark* @tjtanaa @Fangzhou-Ai
+/tests/**/*quark* @tjtanaa @AndreasKaratzas @Fangzhou-Ai
+/docs/**/*quark* @tjtanaa @hongxiayang @Fangzhou-Ai
+/vllm/**/*aiter* @tjtanaa @AndreasKaratzas @Fangzhou-Ai
+/tests/**/*aiter* @tjtanaa @AndreasKaratzas @Fangzhou-Ai
 
 # AMD per-model amd/ subtrees
-/vllm/models/*/amd @tjtanaa @dllehr-amd @hongxiayang
-/vllm/models/deepseek_v4/amd @tjtanaa @dllehr-amd @hongxiayang @zyongye
+/vllm/models/*/amd @tjtanaa @dllehr-amd @hongxiayang @Fangzhou-Ai
+/vllm/models/deepseek_v4/amd @tjtanaa @dllehr-amd @hongxiayang @zyongye @Fangzhou-Ai
 
 # TPU
 /vllm/v1/worker/tpu* @NickLucche
@@ -279,6 +314,13 @@ mkdocs.yaml @hmellor
 /docs/training/rlhf.md @aoshen02
 /docs/training/async_rl.md @aoshen02
 /docs/training/weight_transfer @aoshen02
+
+# Context parallel
+/csrc/attention/dcp_utils @pisceskkk
+/vllm/model_executor/kernels/attention/dsa/dcp_indexer_cutedsl.py @pisceskkk
+/vllm/model_executor/kernels/attention/dsa/dcp_topk_direct.py @pisceskkk
+/vllm/model_executor/kernels/attention/dsa/dcp_topk_pingpong_cutedsl.py @pisceskkk
+/docs/serving/context_parallel_deployment.md @pisceskkk
 
 # Security guide and policies
 /docs/usage/security.md @jperezdealgaba

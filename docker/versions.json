@@ -14,7 +14,10 @@
       "default": "false"
     },
     "NCCL_VERSION": {
-      "default": "2.31.2"
+      "default": "2.32.3"
+    },
+    "CUBLAS_VERSION": {
+      "default": "13.8.2.12"
     },
     "EFA_INSTALLER_VERSION": {
       "default": "1.51.0"
@@ -66,6 +69,9 @@
     },
     "DEEPEP_COMMIT_HASH": {
       "default": "a56d6156febcd9976e55adc85b5155bfac9f28f8"
+    },
+    "MOONEP_COMMIT_HASH": {
+      "default": "33327eb9c4"
     },
     "GIT_REPO_CHECK": {
       "default": "0"

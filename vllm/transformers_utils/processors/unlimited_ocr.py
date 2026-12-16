@@ -34,6 +34,7 @@ class UnlimitedOCRProcessor(DeepseekOCRProcessor):
         bos: bool = True,
         eos: bool = True,
         cropping: bool = True,
+        do_normalize: bool = True,
     ):
         if len(images) > 1 and cropping:
             logger.warning_once(
@@ -42,7 +43,12 @@ class UnlimitedOCRProcessor(DeepseekOCRProcessor):
             )
             cropping = False
         return super().tokenize_with_images(
-            conversation, images, bos=bos, eos=eos, cropping=cropping
+            conversation,
+            images,
+            bos=bos,
+            eos=eos,
+            cropping=cropping,
+            do_normalize=do_normalize,
         )
 
 
