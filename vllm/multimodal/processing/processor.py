@@ -1513,21 +1513,16 @@ class BaseMultiModalProcessor(ABC, Generic[_I]):
 
         mm_missing_items = self.info.parse_mm_data(mm_missing_data, validate=False)
 
-        # `parse_mm_data` rebuilds the items from the data collected above, which
-        # for parsers that keep per-item metadata on the side (e.g. video frame
-        # timestamps) has already been unwrapped. Restore it so that a cache miss
-        # yields the same items as processing without the cache.
+        # Re-parsing unwrapped videos drops side metadata; restore it on misses.
         for modality, idxs in mm_missing_idxs.items():
             src_items = mm_data_items[modality]
             dst_items = mm_missing_items.get(modality)
-            if not isinstance(src_items, VideoProcessorItems) or not isinstance(
-                dst_items, VideoProcessorItems
+            if (
+                isinstance(src_items, VideoProcessorItems)
+                and isinstance(dst_items, VideoProcessorItems)
+                and isinstance(src_items.metadata, list)
             ):
-                continue
-            src_metadata = src_items.metadata
-            if not isinstance(src_metadata, list):
-                continue
-            dst_items.metadata = [src_metadata[idx] for idx in idxs]
+                dst_items.metadata = [src_items.metadata[idx] for idx in idxs]
 
         return mm_is_cached, mm_missing_items
 

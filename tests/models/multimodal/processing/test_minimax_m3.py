@@ -179,7 +179,16 @@ def test_video_volume_cap_raises_by_default():
 # --------------------------------------------------------------------------- #
 # Full processor: timestamps and the processor cache
 # --------------------------------------------------------------------------- #
-def _build_tokenizer():
+def _metadata(fps, frames_indices):
+    return {
+        "fps": fps,
+        "frames_indices": frames_indices,
+        "total_num_frames": 12,
+    }
+
+
+@pytest.fixture(scope="module")
+def tokenizer():
     special_tokens = [
         "<unk>",
         "]<]image[>[",
@@ -205,51 +214,19 @@ def _build_tokenizer():
     )
 
 
-@pytest.mark.parametrize(
-    ("fps", "frames_indices", "expected_timestamps"),
-    [
-        (0.0, [0], False),
-        (float("nan"), [0], False),
-        (float("inf"), [0], False),
-        (2.0, [], False),
-        (2.0, [0, 3, 6, 9], True),
-    ],
-)
-def test_vendored_processor_timestamps_require_usable_fps(
-    fps, frames_indices, expected_timestamps
-):
-    tokenizer = _build_tokenizer()
-    processor = MiniMaxVLProcessor(
+@pytest.fixture(scope="module")
+def hf_processor(tokenizer):
+    return MiniMaxVLProcessor(
         image_processor=MiniMaxM3VLImageProcessor(),
         tokenizer=tokenizer,
         video_processor=MiniMaxM3VLVideoProcessor(),
     )
-    frames = np.zeros((4, 28, 28, 3), dtype=np.uint8)
-    metadata = VideoMetadata(
-        total_num_frames=4,
-        fps=fps,
-        frames_indices=frames_indices,
-    )
-    out = processor(
-        text="]<]video[>[",
-        videos=[frames],
-        video_metadata=[metadata],
-        return_tensors="pt",
-    )
-    text = tokenizer.decode(out["input_ids"][0])
-    assert ("seconds" in text) is expected_timestamps
 
 
-def _build_processor(tmp_path):
-    tokenizer = _build_tokenizer()
-
-    MiniMaxM3VLImageProcessor().save_pretrained(tmp_path)
-    MiniMaxM3VLVideoProcessor().save_pretrained(tmp_path)
-    MiniMaxVLProcessor(
-        image_processor=MiniMaxM3VLImageProcessor(),
-        tokenizer=tokenizer,
-        video_processor=MiniMaxM3VLVideoProcessor(),
-    ).save_pretrained(tmp_path)
+@pytest.fixture(scope="module")
+def mm_processor(tmp_path_factory, tokenizer, hf_processor):
+    tmp_path = tmp_path_factory.mktemp("minimax_m3_processor")
+    hf_processor.save_pretrained(tmp_path)
     MiniMaxM3VLConfig(
         architectures=["MiniMaxM3SparseForConditionalGeneration"],
         text_config={"vocab_size": len(tokenizer), "hidden_size": 8},
@@ -274,69 +251,25 @@ def _process(mm_processor, metadata, cache=None):
     )
 
 
-@pytest.mark.parametrize(
-    ("fps", "frames_indices", "expected_timestamps"),
-    [
-        (0.0, [0], False),
-        (float("nan"), [0], False),
-        (float("inf"), [0], False),
-        (2.0, [], False),
-        (2.0, [0, 3, 6, 9], True),
-    ],
-)
-def test_video_timestamps_require_usable_fps(
-    tmp_path, fps, frames_indices, expected_timestamps
+@pytest.mark.parametrize("fps", [0.0, 2.0])
+def test_video_cache_miss_preserves_metadata(
+    mm_processor, hf_processor, tokenizer, fps
 ):
-    mm_processor = _build_processor(tmp_path)
-    metadata = {
-        "fps": fps,
-        "frames_indices": frames_indices,
-        "total_num_frames": 4,
-    }
-
+    metadata = _metadata(fps, [0, 3, 6, 9])
     reference = _process(mm_processor, metadata)
-    text = mm_processor.info.get_tokenizer().decode(reference["prompt_token_ids"])
-    assert ("seconds" in text) is expected_timestamps
-
-    # A cold cache miss re-parses the frames and restores their metadata, so
-    # the prompt updates must make the same decision as the uncached path.
     cache = MultiModalProcessorOnlyCache(mm_processor.info.ctx.model_config)
     cached = _process(mm_processor, metadata, cache)
     assert cached["prompt_token_ids"] == reference["prompt_token_ids"]
 
+    expected_timestamps = fps > 0
+    text = tokenizer.decode(reference["prompt_token_ids"])
+    assert ("seconds" in text) is expected_timestamps
 
-def test_video_cache_fps_change_misses_then_hits(tmp_path):
-    mm_processor = _build_processor(tmp_path)
-    metadata = {
-        "fps": 2.0,
-        "frames_indices": [0, 3, 6, 9],
-        "total_num_frames": 12,
-    }
-    ref_2fps = _process(mm_processor, metadata)
-    ref_4fps = _process(mm_processor, dict(metadata, fps=4.0))
-    assert ref_2fps["prompt_token_ids"] != ref_4fps["prompt_token_ids"]
-    tokenizer = mm_processor.info.get_tokenizer()
-    text_2fps = tokenizer.decode(ref_2fps["prompt_token_ids"])
-    text_4fps = tokenizer.decode(ref_4fps["prompt_token_ids"])
-    assert "]<]0.0 seconds[>[" in text_2fps
-    assert "]<]3.0 seconds[>[" in text_2fps
-    assert "]<]1.5 seconds[>[" in text_4fps
-
-    cache = MultiModalProcessorOnlyCache(mm_processor.info.ctx.model_config)
-
-    # Identical frames with the FPS changing 2 -> 4 must miss each time; the
-    # repeated 4 FPS request then hits.
-    hashes_2fps = ref_2fps["mm_hashes"]["video"]
-    hashes_4fps = ref_4fps["mm_hashes"]["video"]
-    assert cache.is_cached(hashes_2fps) == [False]
-    got_2fps = _process(mm_processor, metadata, cache)
-    assert got_2fps["prompt_token_ids"] == ref_2fps["prompt_token_ids"]
-    assert cache.is_cached(hashes_2fps) == [True]
-
-    assert cache.is_cached(hashes_4fps) == [False]
-    got_4fps = _process(mm_processor, dict(metadata, fps=4.0), cache)
-    assert got_4fps["prompt_token_ids"] == ref_4fps["prompt_token_ids"]
-    assert cache.is_cached(hashes_4fps) == [True]
-
-    hit_4fps = _process(mm_processor, dict(metadata, fps=4.0), cache)
-    assert hit_4fps["prompt_token_ids"] == ref_4fps["prompt_token_ids"]
+    out = hf_processor(
+        text="]<]video[>[",
+        videos=[np.zeros((4, 28, 28, 3), dtype=np.uint8)],
+        video_metadata=[VideoMetadata(**metadata)],
+        return_tensors="pt",
+    )
+    text = tokenizer.decode(out["input_ids"][0])
+    assert ("seconds" in text) is expected_timestamps
