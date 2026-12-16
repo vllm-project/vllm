@@ -326,6 +326,57 @@ def maybe_make_prepare_finalize(
             expert_alignment=expert_input_alignment,
         )
 
+    elif moe.moe_parallel_config.use_nccl_ep_kernels:
+        from vllm.model_executor.layers.fused_moe.prepare_finalize.nccl_ep import (
+            NcclEPPrepareAndFinalize,
+            resolve_nccl_ep_layer,
+        )
+
+        if use_monolithic:
+            raise ValueError("NCCL-EP requires modular MoE.")
+        mode = moe.moe_parallel_config.nccl_ep_config
+        assert mode is not None
+        parallel_config = get_current_vllm_config().parallel_config
+        prefill, decode, token_bytes = resolve_nccl_ep_layer(
+            mode=mode,
+            max_num_tokens=moe.max_num_tokens,
+            hidden_size=moe.hidden_dim,
+            input_dtype=moe.in_dtype,
+            num_topk=moe.experts_per_token,
+        )
+
+        num_dispatchers = all2all_manager.world_size
+        sp_size = moe.moe_parallel_config.sp_size
+        if (
+            decode is not None
+            and num_dispatchers != moe.dp_size * moe.pcp_size * sp_size
+        ):
+            raise ValueError(
+                "NCCL-EP Group selection requires one dispatcher per DP/PCP/SP shard."
+            )
+
+        all_to_all_args = dict(
+            prefill=prefill,
+            decode=decode,
+            num_experts=moe.num_experts,
+            num_topk=moe.experts_per_token,
+            token_bytes=token_bytes,
+        )
+        groups = all2all_manager.get_handle(all_to_all_args)
+        prepare_finalize = NcclEPPrepareAndFinalize(
+            groups,
+            activation_format=moe.activation_format,
+            num_dispatchers=num_dispatchers,
+            num_local_experts=moe.num_local_experts,
+            num_topk=moe.experts_per_token,
+            num_ubatches=parallel_config.num_ubatches or 1,
+            enable_dbo=parallel_config.enable_dbo,
+            data_parallel_size=moe.dp_size,
+            sequence_parallel_size=sp_size,
+            routing_tables=routing_tables,
+        )
+        all2all_manager.register_cleanup(prepare_finalize.destroy)
+
     elif moe.use_moonep_kernels:
         all_to_all_args = dict(
             max_num_tokens_per_dp_rank=moe.max_num_tokens,

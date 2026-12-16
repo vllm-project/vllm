@@ -5,9 +5,13 @@
 import pytest
 import torch
 
+from tests.kernels.moe.utils import make_dummy_moe_config
+from vllm.model_executor.layers.fused_moe.moe_output import UnfinalizedMoEOutput
 from vllm.model_executor.layers.fused_moe.post_expert_norm import (
     fused_post_expert_finalize,
 )
+from vllm.models.muse_spark.common.layers import MuseSparkRMSNorm
+from vllm.models.muse_spark.nvidia.muse_moe_runner import MusePostExpertFinalize
 from vllm.models.muse_spark.nvidia.ops.cute_dsl.moe_finalize_rmsnorm import (
     moe_finalize_with_rmsnorm,
     supports_moe_finalize,
@@ -173,8 +177,9 @@ def test_triton_finalize_masks_remote_experts(
     gain = None if weight_mode is None else norm_weight
     weight_first = weight_mode == "first"
 
+    weights_with_nans = weights.masked_fill(~local, float("nan"))
     fused_post_expert_finalize(
-        rows, gain, weights, 1e-8, 1.0, weight_first, output, **kwargs
+        rows, gain, weights_with_nans, 1e-8, 1.0, weight_first, output, **kwargs
     )
 
     expected = _ref_finalize(
@@ -182,3 +187,25 @@ def test_triton_finalize_masks_remote_experts(
     ).to(output.dtype)
     torch.testing.assert_close(output, expected, atol=0.015625, rtol=0.01)
     assert torch.isfinite(output).all()
+
+
+def test_torch_finalize_masks_remote_weights():
+    """The partial-variance norm uses the Torch finalize for permuted routes."""
+    norm = MuseSparkRMSNorm(4, var_hidden_size=2, has_weight=False)
+    config = make_dummy_moe_config(num_experts=2, experts_per_token=2, hidden_dim=4)
+    finalize = MusePostExpertFinalize(norm, config)
+    rows = torch.tensor([[1.0, 2.0, 3.0, 4.0]])
+    nan = float("nan")
+    routed = UnfinalizedMoEOutput(
+        gemm2_permuted=rows,
+        expert_weights=torch.tensor([[0.5, nan], [nan, nan]]),
+        expanded_idx_to_permuted_idx=torch.tensor(
+            [[0, -1], [-1, -1]], dtype=torch.int32
+        ),
+    )
+    output = torch.empty(2, 4)
+
+    finalize(routed, output)
+
+    expected = torch.cat((norm(rows) * 0.5, torch.zeros_like(rows)))
+    torch.testing.assert_close(output, expected, rtol=0, atol=0)

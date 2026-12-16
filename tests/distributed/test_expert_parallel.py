@@ -8,8 +8,13 @@ import pytest
 
 from vllm.config.model import RunnerOption
 from vllm.logger import init_logger
+from vllm.platforms import current_platform
 
-from ..utils import compare_two_settings, create_new_process_for_each_test
+from ..utils import (
+    compare_two_settings,
+    create_new_process_for_each_test,
+    multi_gpu_test,
+)
 
 logger = init_logger("test_expert_parallel")
 
@@ -111,6 +116,34 @@ TEST_MODELS = {
     "deepseek-ai/DeepSeek-V2-Lite-Chat": EPTestSettings.fast(),
     "mistralai/Mixtral-8x7B-Instruct-v0.1": EPTestSettings.fast(tp_base=4),
 }
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA")
+@multi_gpu_test(num_gpus=2)
+def test_nccl_ep_tp_only_matches_standard_ep():
+    """TP-only EP produces the same completions for both all-to-all backends."""
+    args = [
+        "--tensor-parallel-size",
+        "2",
+        "--enable-expert-parallel",
+        "--moe-backend",
+        "triton",
+        "--load-format",
+        "auto",
+        "--max-model-len",
+        "128",
+        "--max-num-seqs",
+        "8",
+        "--max-num-batched-tokens",
+        "128",
+        "--enforce-eager",
+    ]
+    compare_two_settings(
+        "Qwen/Qwen3-30B-A3B",
+        [*args, "--all2all-backend", "allgather_reducescatter"],
+        [*args, "--all2all-backend", "nccl_ep"],
+        include_seeded_sampling=False,
+    )
 
 
 def _compare_tp(

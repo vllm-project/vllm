@@ -38,7 +38,6 @@ def _post_expert_finalize_kernel(
     offs = tl.arange(0, BLOCK_H)
     k_mask = k < K
     h_mask = offs < H
-    tw = tl.load(tw_ptr + t * stride_twt + k, mask=k_mask, other=0.0).to(tl.float32)
     local = k_mask
     if HAS_EXPERT_MAP:
         expert = tl.load(expert_ids_ptr + t * stride_ids + k, mask=k_mask, other=-1)
@@ -51,6 +50,7 @@ def _post_expert_finalize_kernel(
         x_ptrs = x_ptr + row.to(tl.int64)[:, None] * stride_xt + offs[None, :]
     else:
         x_ptrs = x_ptr + t * stride_xt + k[:, None] * stride_xk + offs[None, :]
+    tw = tl.load(tw_ptr + t * stride_twt + k, mask=local, other=0.0).to(tl.float32)
     x = tl.load(
         x_ptrs,
         mask=local[:, None] & h_mask[None, :],
@@ -129,7 +129,7 @@ def _post_expert_finalize_loop_kernel(
             y = y * w
         if ROUND_ROUTES:
             y = y.to(out_ptr.dtype.element_ty).to(tl.float32)
-        tw = tl.load(tw_ptr + t * stride_twt + k).to(tl.float32)
+        tw = tl.load(tw_ptr + t * stride_twt + k, mask=local, other=0.0).to(tl.float32)
         acc += y * tw
     tl.store(
         out_ptr + t * stride_out + offs, acc.to(out_ptr.dtype.element_ty), mask=mask
