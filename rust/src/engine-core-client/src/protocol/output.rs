@@ -140,7 +140,7 @@ pub struct EngineCoreOutput {
     #[serde(default)]
     pub new_sampling_mask: Option<MaybeWireSamplingMask>,
     /// Verification steps for this request since its previous output.
-    #[serde(default, deserialize_with = "deserialize_spec_decode_stats")]
+    #[serde(default)]
     pub spec_decode_stats: Option<Box<SpecDecodeOutputStats>>,
     /// Log probabilities of `SamplingParams.prompt_logprob_token_ids`, set on
     /// the first output of a request that asked for them.
@@ -206,20 +206,6 @@ pub struct SpecDecodeOutputStats {
     pub num_spec_tokens: u32,
     pub detailed: bool,
     pub steps: Vec<(u64, u32, u64)>,
-}
-
-fn deserialize_spec_decode_stats<'de, D: serde::Deserializer<'de>>(
-    de: D,
-) -> std::result::Result<Option<Box<SpecDecodeOutputStats>>, D::Error> {
-    let stats = Option::<Box<SpecDecodeOutputStats>>::deserialize(de)?;
-    if let Some(stats) = &stats
-        && stats.steps.iter().any(|(_, accepted, _)| *accepted > stats.num_spec_tokens)
-    {
-        return Err(serde::de::Error::custom(
-            "accepted tokens exceed the histogram width",
-        ));
-    }
-    Ok(stats)
 }
 
 /// Raw per-sequence speculative-decoding accumulator.
@@ -578,6 +564,32 @@ mod tests {
     use super::*;
     use crate::protocol::output::EngineCoreOutput;
     use crate::protocol::{decode_msgpack, encode_msgpack};
+
+    #[test]
+    fn invalid_acceptance_count_does_not_break_batch_decode() {
+        let outputs = WireEngineCoreOutputs {
+            outputs: vec![
+                EngineCoreOutput {
+                    request_id: "bad".into(),
+                    spec_decode_stats: Some(Box::new(SpecDecodeOutputStats {
+                        num_spec_tokens: 1,
+                        detailed: false,
+                        steps: vec![(2, 2, 2)],
+                    })),
+                    ..Default::default()
+                },
+                EngineCoreOutput {
+                    request_id: "healthy".into(),
+                    new_token_ids: vec![42],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let decoded: WireEngineCoreOutputs =
+            decode_msgpack(&encode_msgpack(&outputs).unwrap()).unwrap();
+        assert_eq!(decoded.outputs, outputs.outputs);
+    }
 
     #[test]
     fn engine_core_outputs_roundtrip_finished_fields() {

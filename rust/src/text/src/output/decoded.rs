@@ -232,6 +232,7 @@ pub async fn decoded_text_event_stream(
     let mut sampled_token_ids = Vec::new();
     let mut output_token_count: usize = 0;
     let mut sampled_logprobs: Option<DecodedLogprobs> = None;
+    let mut spec_decode_metrics = None;
     let mut weight_versions = WeightVersions::default();
     let mut sampled_sampling_mask: Option<SamplingMask> = None;
     // Rows received so far, checked against the token count at the end.
@@ -331,6 +332,7 @@ pub async fn decoded_text_event_stream(
         let mut new_token_ids = output.token_ids;
         let mut new_logprobs = output.logprobs;
         let mut new_sampling_mask = output.sampling_mask;
+        let mut chunks = output.spec_decode_chunks;
         let mut new_weight_versions = output.weight_versions;
         let mut new_routed_experts = output.routed_experts;
 
@@ -339,6 +341,7 @@ pub async fn decoded_text_event_stream(
             // Like Python's `_trim_surplus_tokens`, drop the routed-expert
             // rows of the cut tokens from the end of this output's rows.
             new_routed_experts.drop_trailing(new_token_ids.len() - num_tokens)?;
+            chunks.drop_trailing(new_token_ids.len() - num_tokens);
             new_weight_versions.drop_trailing(new_token_ids.len() - num_tokens);
             new_token_ids.truncate(num_tokens);
             if let Some(logprobs) = &mut new_logprobs {
@@ -350,6 +353,7 @@ pub async fn decoded_text_event_stream(
         }
 
         output_token_count += new_token_ids.len();
+        chunks.fold_into(&request_id, &mut spec_decode_metrics)?;
         weight_versions.append(new_weight_versions);
         routed_experts.append(new_routed_experts);
         if let Some(mask) = &new_sampling_mask {
@@ -437,9 +441,7 @@ pub async fn decoded_text_event_stream(
                     finish_reason: reason,
                     kv_transfer_params,
                     ec_transfer_params,
-                    spec_decode_metrics: output
-                        .spec_decode_metrics
-                        .map(|snapshot| snapshot.into_metrics(truncate_tokens_to)),
+                    spec_decode_metrics,
                     weight_versions,
                     routed_experts: routed_experts.map(Box::new),
                     aux_objects,
@@ -508,12 +510,24 @@ mod tests {
     use futures::{Stream, StreamExt as _, stream};
     use vllm_engine_core_client::AbortCause;
     use vllm_engine_core_client::protocol::logprobs::{Logprobs, PositionLogprobs, TokenLogprob};
-    use vllm_llm::GenerateOutput;
+    use vllm_engine_core_client::protocol::output::SpecDecodeOutputStats;
+    use vllm_llm::{GenerateOutput, SpecDecodeChunks};
     use vllm_tokenizer::test_utils::{PanickingTokenizer, TestTokenizer};
     use vllm_tokenizer::{TokenAnchor, TokenAttribution};
 
     use super::*;
     use crate::output::TextOutputStreamExt as _;
+
+    fn verify_step(tokens: usize, accepted: u32) -> SpecDecodeChunks {
+        SpecDecodeChunks::new(
+            tokens,
+            Some(Box::new(SpecDecodeOutputStats {
+                num_spec_tokens: 2,
+                detailed: false,
+                steps: vec![(2, accepted, 0)],
+            })),
+        )
+    }
 
     /// Helper: run `decoded_text_event_stream` to completion and return the
     /// collected output.
@@ -676,15 +690,7 @@ mod tests {
                 outputs: vec![
                     GenerateOutput::for_test(Some(Arc::clone(&prompt)), vec![0xe4], None),
                     GenerateOutput {
-                        spec_decode_metrics: Some(Box::new(
-                            RequestSpecDecodeMetrics {
-                                num_spec_tokens: 2,
-                                histogram: vec![0, 1, 0],
-                                num_draft_tokens: 2,
-                                ..Default::default()
-                            }
-                            .into(),
-                        )),
+                        spec_decode_chunks: verify_step(2, 1),
                         timestamps: RequestTimestamps {
                             queued_ts: 8.0,
                             scheduled_ts: 9.0,
@@ -1085,7 +1091,37 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stream_stop_string_keeps_spec_decode_snapshot_of_matched_output() {
+    async fn invalid_spec_decode_count_is_request_local() {
+        let decode = |id: &str, accepted| {
+            let mut output = GenerateOutput::for_test(
+                Some(Arc::from([])),
+                ascii_tokens("abc"),
+                Some(FinishReason::Length),
+            );
+            output.spec_decode_chunks = verify_step(3, accepted);
+            decoded_text_event_stream(
+                id.to_owned(),
+                Arc::new(TestTokenizer::new()),
+                stream::iter([Ok(output)]),
+                opts(&[], 0),
+                false,
+            )
+            .collect_output()
+        };
+        let (bad, healthy) = futures::join!(decode("bad", 3), decode("healthy", 2));
+        assert!(
+            matches!(bad, Err(crate::Error::Llm(vllm_llm::Error::InvalidSpecDecodeCount {
+            request_id, accepted: 3, width: 2,
+        })) if request_id == "bad")
+        );
+        assert_eq!(
+            healthy.unwrap().spec_decode_metrics.unwrap().histogram,
+            [0, 0, 1]
+        );
+    }
+
+    #[tokio::test]
+    async fn stream_stop_string_keeps_spec_decode_step_of_matched_output() {
         let mut first = GenerateOutput::for_test(Some(Arc::from([])), ascii_tokens("ab"), None);
         let mut second = GenerateOutput::for_test(None, ascii_tokens("cxyz"), None);
         let metrics = RequestSpecDecodeMetrics {
@@ -1094,15 +1130,8 @@ mod tests {
             num_draft_tokens: 4,
             ..Default::default()
         };
-        first.spec_decode_metrics = Some(Box::new(
-            RequestSpecDecodeMetrics {
-                histogram: vec![0, 1, 0],
-                num_draft_tokens: 2,
-                ..metrics.clone()
-            }
-            .into(),
-        ));
-        second.spec_decode_metrics = Some(Box::new(metrics.clone().into()));
+        first.spec_decode_chunks = verify_step(2, 1);
+        second.spec_decode_chunks = verify_step(4, 2);
         let output = decoded_text_event_stream(
             "spec-stop".into(),
             Arc::new(TestTokenizer::new()),

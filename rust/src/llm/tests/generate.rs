@@ -446,43 +446,30 @@ async fn check_merged_stream_outputs(server_interval: u32, request_interval: Opt
         start,
         end,
     };
-    // Each snapshot ends at its delivery boundary, even if a consumer keeps
-    // earlier outputs alive. The terminal snapshot covers every verify step.
-    let steps: Vec<_> = outputs
-        .iter()
-        .map(|out| {
-            let metrics = &out.spec_decode_metrics.as_ref().unwrap().totals;
-            assert_eq!(
-                metrics.num_draft_tokens,
-                3 * metrics.per_step_accepted.len() as u64
-            );
-            metrics.per_step_accepted.as_slice()
-        })
-        .collect();
-    assert_eq!(steps, [&[0][..], &[0, 1, 2, 0], &[0, 1, 2, 0, 1, 2]]);
-    assert_eq!(
-        outputs.last().unwrap().spec_decode_metrics.as_ref().unwrap().totals.histogram,
-        [2, 2, 2, 0]
-    );
-    // A text stop on token 2 is in the first raw step of merged tokens
-    // [2, 3, 4, 5]. Later verify steps must not count toward that request.
-    let stopped = outputs[1].spec_decode_metrics.clone().unwrap().into_metrics(Some(1));
+    let collect_steps = |end: usize, trim: usize| {
+        let mut totals = None;
+        for (i, output) in outputs[..=end].iter().enumerate() {
+            let mut chunks = output.spec_decode_chunks.clone();
+            if i == end {
+                chunks.drop_trailing(trim);
+            }
+            chunks.fold_into(&output.request_id, &mut totals).unwrap();
+        }
+        totals.unwrap()
+    };
+    let all = collect_steps(2, 0);
+    assert_eq!(all.histogram, [2, 2, 2, 0]);
+    assert_eq!(all.per_step_accepted, [0, 1, 2, 0, 1, 2]);
+    // Stop on token 2 of [2, 3, 4, 5], excluding later verify steps.
+    let stopped = collect_steps(1, 3);
     assert_eq!(stopped.histogram, [1, 1, 0, 0]);
     assert_eq!(stopped.per_step_accepted, [0, 1]);
     assert_eq!(
         (stopped.num_draft_tokens, stopped.num_verified_tokens),
         (6, 4)
     );
-    // Stopping on token 4 (in the raw step which also produced 5) keeps the whole step.
-    assert_eq!(
-        outputs[1]
-            .spec_decode_metrics
-            .clone()
-            .unwrap()
-            .into_metrics(Some(3))
-            .per_step_accepted,
-        [0, 1, 2, 0]
-    );
+    // Token 4 shares its step with token 5. Keep the whole step.
+    assert_eq!(collect_steps(1, 1).per_step_accepted, [0, 1, 2, 0]);
     // Each output carries the labels of its own tokens, merged like the tokens.
     let labels = |runs: &[(&str, usize)]| {
         let mut labels = WeightVersions::default();
@@ -654,7 +641,7 @@ async fn collect_output_rejects_partial_sampling_mask() {
         sampling_mask: Some(SamplingMask {
             rows: vec![vec![1, 33, 99]],
         }),
-        spec_decode_metrics: None,
+        spec_decode_chunks: Default::default(),
         weight_versions: WeightVersions::new(None, 2),
         routed_experts: Default::default(),
         aux_objects: None,

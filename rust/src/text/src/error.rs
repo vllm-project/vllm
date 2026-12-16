@@ -173,6 +173,7 @@ impl Error {
                 | LlmError::QueueFull
                 | LlmError::PrefillBacklogFull => ErrorKind::Unavailable,
                 LlmError::SpecDecodeWidthChanged { .. }
+                | LlmError::InvalidSpecDecodeCount { .. }
                 | LlmError::SamplingMaskTokenCountMismatch { .. }
                 | LlmError::AuxOutputRows(_)
                 | LlmError::Remote { .. } => ErrorKind::Internal,
