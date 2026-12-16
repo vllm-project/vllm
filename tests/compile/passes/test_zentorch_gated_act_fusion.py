@@ -73,25 +73,43 @@ class GateUpActModel(torch.nn.Module):
 
 
 class QGateUpActModel(torch.nn.Module):
-    """DA8W8 gate/up projection, called as ZentorchInt8ScaledMMLinearKernel
-    (with zentorch_op_name) or ZentorchWNA16LinearKernel (without) does."""
+    """Quantized gate/up projection through zentorch_dynamic_qlinear: a DA8W8
+    weight called as the int8 kernel (with zentorch_op_name) or
+    ZentorchWNA16LinearKernel (without) does, or a DA8W4 weight in that
+    kernel's s4 [N, K/2] layout with bf16 [G, N] group scales."""
 
     gate_up_op = torch.ops.zentorch.zentorch_dynamic_qlinear.default
 
     def __init__(
-        self, activation: str, zentorch_op_name: str | None, prepacked: bool = False
+        self,
+        activation: str,
+        zentorch_op_name: str | None,
+        kind: str = "da8w8",
+        prepacked: bool = False,
     ) -> None:
         super().__init__()
-        self.weight = torch.randint(-8, 8, (2 * INTER, HIDDEN), dtype=torch.int8)
-        self.weight_scales = torch.rand(2 * INTER) / (8 * HIDDEN**0.5)
+        zt = torch.ops.zentorch
+        values = torch.randint(-8, 8, (2 * INTER, HIDDEN), dtype=torch.int8)
         self.kwargs = {"zentorch_op_name": zentorch_op_name} if zentorch_op_name else {}
-        if prepacked:
-            # As zentorch's vLLM plugin prepacks DA8W8 weights at load time.
-            self.weight = (
-                torch.ops.zentorch.zentorch_weight_prepack_for_dynamic_qlinear(
-                    self.weight
-                )
+        if kind == "da8w8":
+            self.weight = values
+            self.weight_scales = torch.rand(2 * INTER) / (8 * HIDDEN**0.5)
+            if prepacked:
+                # As zentorch's vLLM plugin prepacks DA8W8 weights at load time.
+                self.weight = zt.zentorch_weight_prepack_for_dynamic_qlinear(values)
+        else:
+            # As ZentorchWNA16LinearKernel repacks a symmetric int4 checkpoint.
+            groups = HIDDEN // 32
+            packed = zt.zentorch_woq_repack_weight(values)
+            self.weight = packed.view(torch.int8)
+            self.weight_scales = (torch.rand(groups, 2 * INTER) / (8 * HIDDEN**0.5)).to(
+                torch.bfloat16
             )
+            if prepacked:
+                self.weight = zt.zentorch_weight_prepack_for_s4_linear(
+                    packed.view(torch.int32).clone(), HIDDEN // groups
+                )
+        if prepacked:
             self.kwargs["is_weight_prepacked"] = True
         self.act = _act(activation)
 
@@ -110,6 +128,9 @@ MODELS = [
         id="qlinear-w8a8-call",
     ),
     pytest.param(QGateUpActModel, {"zentorch_op_name": None}, id="qlinear-wna16-call"),
+    pytest.param(
+        QGateUpActModel, {"zentorch_op_name": None, "kind": "da8w4"}, id="qlinear-da8w4"
+    ),
 ]
 
 
@@ -133,13 +154,18 @@ def test_zentorch_gated_act_fusion(
         prepacked_fusion_supported,
     )
 
-    quantized = model_class is QGateUpActModel
-    if quantized:
+    kind = "bf16"
+    if model_class is QGateUpActModel:
+        kind = model_kwargs.get("kind", "da8w8")
+        if (
+            kind == "da8w4"
+            and weight_prepack
+            and not has_zentorch_op(["zentorch_weight_prepack_for_s4_linear"])
+        ):
+            pytest.skip("this zentorch cannot prepack DA8W4 weights")
         model_kwargs = {**model_kwargs, "prepacked": weight_prepack}
     # A prepacked weight is fused only where this zentorch/ZenDNN supports it.
-    fused = not weight_prepack or prepacked_fusion_supported(
-        "da8w8" if quantized else "bf16"
-    )
+    fused = not weight_prepack or prepacked_fusion_supported(kind)
 
     monkeypatch.setenv("VLLM_ZENTORCH_WEIGHT_PREPACK", "1" if weight_prepack else "0")
     torch.manual_seed(0)
@@ -189,8 +215,19 @@ def test_prepacked_fusion_probe():
         assert not supported["da8w4"], supported
 
 
+def test_explicit_enable_needs_the_op(monkeypatch: pytest.MonkeyPatch):
+    """An explicit fuse_zentorch_gated_act=True is turned off, not a crash at
+    import, on a zentorch without zentorch_linear_gated_act."""
+    from vllm.model_executor.kernels.linear import zentorch_utils
+
+    monkeypatch.setattr(zentorch_utils, "has_zentorch_op", lambda op_names: False)
+    assert not PassConfig(fuse_zentorch_gated_act=True).fuse_zentorch_gated_act
+
+
 @pytest.mark.parametrize("enable_fusion", [True, False])
-def test_zen_cpu_platform_installs_pass(enable_fusion: bool):
+def test_zen_cpu_platform_installs_pass(
+    enable_fusion: bool, monkeypatch: pytest.MonkeyPatch
+):
     """The CPU platform compiles in DYNAMO_TRACE_ONCE mode with plain Inductor,
     so the pass must reach Inductor through inductor_compile_config."""
     from torch._inductor.utils import run_and_get_code
@@ -199,6 +236,12 @@ def test_zen_cpu_platform_installs_pass(enable_fusion: bool):
         ZenCpuPostGradPass,
     )
 
+    # The Zen CI sets VLLM_CPU_CI_ENV, under which the CPU platform compiles with
+    # the eager backend; force it off so the pass reaches Inductor. A plain weight
+    # (prepack off) keeps this test independent of the prepacked-weight probe,
+    # which test_zentorch_gated_act_fusion covers.
+    monkeypatch.setenv("VLLM_CPU_CI_ENV", "0")
+    monkeypatch.setenv("VLLM_ZENTORCH_WEIGHT_PREPACK", "0")
     torch.manual_seed(0)
     torch.set_default_dtype(torch.bfloat16)
 

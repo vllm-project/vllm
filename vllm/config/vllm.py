@@ -36,6 +36,7 @@ from .compilation import (
     CUDAGraphMode,
     decode_cudagraph_capture_shapes,
     validate_cudagraph_capture_grid,
+    zentorch_gated_act_available,
 )
 from .device import DeviceConfig
 from .diffusion import DiffusionConfig
@@ -321,9 +322,7 @@ def enable_qk_norm_rope_kvcache(cfg: "VllmConfig") -> bool:
 
 def enable_zentorch_gated_act_fusion(cfg: "VllmConfig") -> bool:
     """Enable on AMD Zen CPUs whose zentorch provides zentorch_linear_gated_act."""
-    from vllm.model_executor.kernels.linear.zentorch_utils import has_zentorch_op
-
-    return has_zentorch_op(["zentorch_linear_gated_act"])
+    return zentorch_gated_act_available()
 
 
 OPTIMIZATION_LEVEL_00 = {

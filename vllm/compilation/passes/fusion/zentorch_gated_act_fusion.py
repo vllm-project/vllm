@@ -4,6 +4,8 @@
 GeluAndMul into zentorch_linear_gated_act on AMD Zen CPUs."""
 
 import functools
+import inspect
+import sys
 from collections.abc import Callable
 
 import torch
@@ -297,14 +299,10 @@ class ZenCpuPostGradPass(InductorPass):
         pass_config = self.config.compilation_config.pass_config
         return InductorPass.hash_dict(
             {
+                # The whole module: the patterns, the replacement, the probe and
+                # the constants all shape the compiled graph.
                 "source": InductorPass.hash_source(
-                    ZenCpuPostGradPass,
-                    ZentorchGatedActFusionPass,
-                    ZentorchLinearGatedActPattern,
-                    ZentorchQLinearGatedActPattern,
-                    _act_and_mul,
-                    _is_fusable,
-                    _weight_kind,
+                    inspect.getsource(sys.modules[__name__])
                 ),
                 "pass_config": pass_config.compile_factors(),
                 # What this zentorch/ZenDNN setup fuses, so a compiled graph is

@@ -253,6 +253,16 @@ FI_ALLREDUCE_FUSION_MAX_SIZE_MB: dict[int, dict[int, float]] = {
 }
 
 
+def zentorch_gated_act_available() -> bool:
+    """Whether this is an AMD Zen CPU whose zentorch provides
+    zentorch_linear_gated_act."""
+    if not current_platform.is_zen_cpu():
+        return False
+    from vllm.model_executor.kernels.linear.zentorch_utils import has_zentorch_op
+
+    return has_zentorch_op(["zentorch_linear_gated_act"])
+
+
 @config
 class PassConfig:
     """Configuration for custom Inductor passes.
@@ -413,10 +423,11 @@ class PassConfig:
                 "current platform is not CUDA or ROCm. The fusion will be disabled."
             )
             self.fuse_rope_kvcache_cat_mla = False
-        if self.fuse_zentorch_gated_act and not current_platform.is_zen_cpu():
+        if self.fuse_zentorch_gated_act and not zentorch_gated_act_available():
             logger.warning_once(
-                "zentorch gated-activation fusion requires an AMD Zen CPU with "
-                "zentorch. The fusion will be disabled."
+                "zentorch gated-activation fusion requires an AMD Zen CPU whose "
+                "zentorch provides zentorch_linear_gated_act. The fusion will be "
+                "disabled."
             )
             self.fuse_zentorch_gated_act = False
 
