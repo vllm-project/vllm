@@ -102,6 +102,10 @@ class CachePolicy(ABC):
         """
         return
 
+    def local_prefix_accesses(self, keys: Sequence[OffloadKey]) -> Iterable[OffloadKey]:
+        """Select resident local hits to refresh alongside a load."""
+        return ()
+
     def on_request_access(
         self,
         keys: Iterable[OffloadKey],

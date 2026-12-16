@@ -1405,7 +1405,7 @@ class OffloadingConnectorScheduler:
             handler.on_load_scheduled(req_status, num_cached_tokens)
 
         src_spec = self.manager.prepare_load(
-            keys_to_load, req_status.make_req_context()
+            keys_to_load, req_status.make_load_context()
         )
         dst_spec = GPULoadStoreSpec(
             dst_block_ids, group_sizes=group_sizes, block_indices=block_indices

@@ -225,12 +225,23 @@ class LRUCachePolicy(CachePolicy):
         self._unindex(key)
 
     @override
+    def local_prefix_accesses(self, keys: Sequence[OffloadKey]) -> Iterator[OffloadKey]:
+        for key in keys:
+            chunk = self.chunks.get(key)
+            if chunk is not None and chunk.is_ready and not chunk.invalidated:
+                yield key
+
+    @override
     def on_request_access(
         self,
         keys: Iterable[OffloadKey],
         req_context: ReqContext,
     ) -> None:
         request_rank = self._get_request_rank(req_context)
+        # Tail first appends increasing ranks without changing the order
+        # the manager keeps for finalization when positions are unavailable.
+        if req_context.local_prefix_keys and isinstance(keys, Sequence):
+            keys = reversed(keys)
         for key in keys:
             position = req_context.get_offload_key_position(key)
             if position is None or key not in self.chunks:

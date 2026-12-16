@@ -2066,6 +2066,31 @@ def test_request_finish_orders_lru_prefix_independent_of_load_completion(
     assert output.evicted_keys == to_keys([4])
 
 
+def test_mixed_load_preserves_prefix_order_without_positions():
+    manager = make_cpu_manager(num_chunks=4)
+    prefix = to_keys([1, 2, 3, 4])
+    seed = make_req_context("seed")
+    trigger = StoreTrigger.ON_COMPUTE
+    manager.prepare_store(prefix, seed, trigger=trigger)
+    manager.complete_store(prefix, seed, trigger=trigger)
+    manager.on_request_finished(seed)
+
+    ctx = ReqContext("mixed", local_prefix_keys=prefix[:3])
+    manager.prepare_load(prefix[3:], ctx)
+    manager.complete_load(prefix[3:], ctx)
+    manager.on_request_finished(ctx)
+
+    out = manager.prepare_store(
+        to_keys([5, 6, 7]), make_req_context("evict"), trigger=trigger
+    )
+    assert out is not None
+    assert out.evicted_keys == to_keys([4, 3, 2])
+    stats = manager.get_stats()
+    assert stats is not None
+    demand = CPUOffloadingMetrics.CPU_CHUNK_TIME_TO_FIRST_DEMAND
+    assert stats.reduce()[f"{demand}_count"] == 1
+
+
 def test_late_old_completion_does_not_override_newer_request_recency():
     manager = make_cpu_manager(num_chunks=4, cache_policy="lru")
     old_keys = to_keys([1, 2])
