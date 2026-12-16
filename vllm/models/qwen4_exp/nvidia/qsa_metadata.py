@@ -109,7 +109,7 @@ class Qwen4ExpQSANvidiaMetadataBuilder(
         self._init_reorder_batch_threshold(1, supports_spec_as_decode=True)
         text_config = vllm_config.model_config.hf_text_config
         self.block_size = text_config.indexer_compress_ratio
-        block_topk = text_config.indexer_budget // self.block_size
+        self.block_topk = block_topk = text_config.indexer_budget // self.block_size
         num_heads = vllm_config.model_config.get_num_attention_heads(
             vllm_config.parallel_config
         )
@@ -130,7 +130,6 @@ class Qwen4ExpQSANvidiaMetadataBuilder(
         )
         scheduler_config = vllm_config.scheduler_config
         self.num_heads = num_heads
-        self.block_topk = block_topk
         self.max_decode_query_len = 1 + vllm_config.num_speculative_tokens
         if self.is_nvfp4:
             if not current_platform.is_device_capability_family(100):
