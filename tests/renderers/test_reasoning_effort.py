@@ -430,12 +430,9 @@ class TestWithDefaultsThinkingPrecedence:
             )
         )
         request = _make_request(endpoint, effort)
-        resolve = (
-            renderer.resolve_responses_chat_params
-            if endpoint == "responses"
-            else renderer.resolve_chat_params
-        )
-        kwargs = resolve(request.build_chat_params()).chat_template_kwargs
+        kwargs = renderer.resolve_chat_params(
+            request.build_chat_params()
+        ).chat_template_kwargs
         assert kwargs["enable_thinking"] is expected_enable_thinking
         assert kwargs["reasoning_effort"] == expected_effort
         if expected_thinking is None:
