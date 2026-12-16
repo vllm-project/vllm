@@ -19,6 +19,7 @@ from vllm.model_executor.kernels.linear import (
     MarlinMxFp4LinearKernel,
     MxFp4LinearKernel,
     MxFp4LinearLayerConfig,
+    Rdna3W4A8MxFp4LinearKernel,
     XPUMxFp4LinearKernel,
     init_mxfp4_linear_kernel,
     register_linear_kernel,
@@ -28,6 +29,7 @@ from vllm.model_executor.layers.quantization.utils.mxfp4_utils import (
     quant_dequant_mxfp4,
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    kInt8Dynamic32Sym,
     kMxfp4Dynamic,
     kMxfp6E2M3Dynamic,
     kMxfp6E3M2Dynamic,
@@ -303,6 +305,32 @@ def test_batch_invariance_selects_batch_invariant_kernel(monkeypatch, linear_bac
         kernel = init_mxfp4_linear_kernel(activation_quant_key=kMxfp4Dynamic)
 
     assert type(kernel) is HummingMxFp4LinearKernel
+
+
+def test_batch_invariance_on_rocm_skips_rdna3_w4a8(monkeypatch):
+    """The RDNA3 W4A8 kernel switches GEMMs at M = 8, so VLLM_BATCH_INVARIANT
+    must not select it. AITER stays on its batch-invariant path."""
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+    with (
+        patch("vllm.model_executor.kernels.linear.current_platform") as platform,
+        patch(
+            "vllm.model_executor.kernels.linear._get_linear_backend",
+            return_value="auto",
+        ),
+        patch.object(
+            Rdna3W4A8MxFp4LinearKernel, "is_supported", return_value=(True, None)
+        ),
+        patch.object(
+            Rdna3W4A8MxFp4LinearKernel, "can_implement", return_value=(True, None)
+        ),
+        patch.object(AiterMxfp4LinearKernel, "is_supported", return_value=(True, None)),
+    ):
+        platform._enum = PlatformEnum.ROCM
+        kernel = init_mxfp4_linear_kernel(activation_quant_key=kMxfp4Dynamic)
+        assert type(kernel) is AiterMxfp4LinearKernel
+
+        with pytest.raises(ValueError, match="Failed to find a kernel"):
+            init_mxfp4_linear_kernel(activation_quant_key=kInt8Dynamic32Sym)
 
 
 class OOTMxFp4LinearKernel(MxFp4LinearKernel):

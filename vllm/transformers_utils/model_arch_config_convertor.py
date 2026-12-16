@@ -265,6 +265,7 @@ class ModelArchConfigConvertorBase:
                         "FP8",
                         "FP8_PER_CHANNEL_PER_TOKEN",
                         "FP8_PB_WO",
+                        "W8A16_FP8",
                     }:
                         quant_cfg["quant_method"] = "modelopt"
                     elif quant_algo_upper == "NVFP4":
@@ -384,6 +385,7 @@ class ModelArchConfigConvertorBase:
             "bagel",
             "gemma3",
             "molmo2",
+            "molmo3",
             "moondream3",
             "paligemma",
             "shieldgemma2",
@@ -486,6 +488,11 @@ class ModelArchConfigConvertorBase:
 
 
 class CohereAsrModelArchConfigConvertor(ModelArchConfigConvertorBase):
+    # Version-2 checkpoints (model_type cohere_asr_v2) use the base convertor:
+    # their Transformers config carries the standard attention fields.
+    def get_vocab_size(self) -> int:
+        return self.hf_text_config.head["num_classes"]
+
     def get_total_num_attention_heads(self) -> int:
         return self.hf_text_config.transf_decoder["config_dict"]["num_attention_heads"]
 
@@ -548,15 +555,6 @@ class FalconModelArchConfigConvertor(ModelArchConfigConvertorBase):
 
         # Use the base implementation which checks n_head_kv, num_kv_heads, etc.
         return super().get_total_num_kv_heads()
-
-
-class DbrxModelArchConfigConvertor(ModelArchConfigConvertorBase):
-    def get_total_num_kv_heads(self) -> int:
-        return getattr(
-            self.hf_text_config.attn_config,
-            "kv_n_heads",
-            self.hf_text_config.num_attention_heads,
-        )
 
 
 class NemotronNasModelArchConfigConvertor(ModelArchConfigConvertorBase):
@@ -808,6 +806,20 @@ class Gemma4MTPModelArchConfigConvertor(ModelArchConfigConvertorBase):
 
 
 class Gemma4ModelArchConfigConvertor(ModelArchConfigConvertorBase):
+    def __init__(
+        self,
+        hf_config: PreTrainedConfig,
+        hf_text_config: PreTrainedConfig,
+        revision: str | None = None,
+    ):
+        if (
+            getattr(hf_config, "architectures", None)
+            == ["Gemma4ForConditionalGeneration"]
+            and getattr(hf_config, "baseten_modeling_overrides", None) is not None
+        ):
+            hf_config.architectures = ["Gemma4ForSlotDecision"]
+        super().__init__(hf_config, hf_text_config, revision)
+
     def is_mm_prefix_lm(self, supports_multimodal: bool = True) -> bool:
         if not supports_multimodal:
             return False
@@ -865,7 +877,6 @@ class MossAudioModelArchConfigConvertor(ModelArchConfigConvertorBase):
 MODEL_ARCH_CONFIG_CONVERTORS = {
     "bailing_hybrid_mtp": BailingHybridMTPModelArchConfigConvertor,
     "cohere_asr": CohereAsrModelArchConfigConvertor,
-    "dbrx": DbrxModelArchConfigConvertor,
     "deepseek_mtp": DeepSeekMTPModelArchConfigConvertor,
     "deepseek_v4": DeepseekV4ModelArchConfigConvertor,
     "diffusion_gemma": Gemma4ModelArchConfigConvertor,
