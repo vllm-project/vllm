@@ -106,7 +106,6 @@ async def test_load(
             iteration_stats: IterationStats | None,
             mm_cache_stats: MultiModalCacheStats | None = None,
             engine_idx: int = 0,
-            lora_load_event=None,
         ):
             if iteration_stats:
                 self.finished_req_count += len(iteration_stats.finished_requests)

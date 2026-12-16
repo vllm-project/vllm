@@ -13,7 +13,11 @@ import pytest
 from vllm.config import ModelConfig, VllmConfig
 from vllm.config.lora import LoRAConfig
 from vllm.lora.load_event import LoRALoadEvent, LoRALoadTiming
-from vllm.v1.metrics.loggers import PrometheusStatLogger
+from vllm.v1.metrics.loggers import (
+    PrometheusStatLogger,
+    StatLoggerBase,
+    StatLoggerManager,
+)
 from vllm.v1.metrics.prometheus import unregister_vllm_metrics
 
 pytestmark = pytest.mark.cpu_test
@@ -140,10 +144,8 @@ vllm:lora_adapter_load_seconds_sum{engine="0",model_name="Qwen/Qwen3-0.6B",trans
 def test_exposition_is_pinned(make_logger):
     """Routers parse these names, labels, values and buckets."""
     logger = make_logger()
-    logger.record(
-        None,
-        None,
-        lora_load_event=LoRALoadEvent(
+    logger.record_lora_load_event(
+        LoRALoadEvent(
             gpu_adapters=["alpha", "beta"],
             cpu_adapters=["alpha", "beta", "gamma"],
             pinned_adapters=["alpha"],
@@ -155,10 +157,8 @@ def test_exposition_is_pinned(make_logger):
             ],
         ),
     )
-    logger.record(
-        None,
-        None,
-        lora_load_event=LoRALoadEvent(
+    logger.record_lora_load_event(
+        LoRALoadEvent(
             gpu_adapters=["alpha", "gamma"],
             cpu_adapters=["alpha", "delta", "gamma"],
             pinned_adapters=["alpha"],
@@ -174,20 +174,12 @@ def test_eviction_removes_the_series(make_logger):
     """A snapshot replaces the previous one: evicted adapters must not keep
     reading as resident, and a tier change must not leave the old series."""
     logger = make_logger()
-    logger.record(
-        None,
-        None,
-        lora_load_event=LoRALoadEvent(
-            gpu_adapters=["alpha", "beta"], cpu_adapters=["alpha", "beta"]
-        ),
+    logger.record_lora_load_event(
+        LoRALoadEvent(gpu_adapters=["alpha", "beta"], cpu_adapters=["alpha", "beta"]),
     )
 
-    logger.record(
-        None,
-        None,
-        lora_load_event=LoRALoadEvent(
-            gpu_adapters=["gamma"], cpu_adapters=["beta", "gamma"]
-        ),
+    logger.record_lora_load_event(
+        LoRALoadEvent(gpu_adapters=["gamma"], cpu_adapters=["beta", "gamma"]),
     )
 
     assert _loaded_series() == {
@@ -200,13 +192,11 @@ def test_eviction_removes_the_series(make_logger):
 
 def test_empty_snapshot_clears_everything(make_logger):
     logger = make_logger()
-    logger.record(
-        None,
-        None,
-        lora_load_event=LoRALoadEvent(gpu_adapters=["alpha"], cpu_adapters=["alpha"]),
+    logger.record_lora_load_event(
+        LoRALoadEvent(gpu_adapters=["alpha"], cpu_adapters=["alpha"]),
     )
 
-    logger.record(None, None, lora_load_event=LoRALoadEvent())
+    logger.record_lora_load_event(LoRALoadEvent())
 
     assert _loaded_series() == {}
     assert _gauge("vllm:num_gpu_loaded_lora_adapters") == 0
@@ -216,19 +206,15 @@ def test_empty_snapshot_clears_everything(make_logger):
 def test_engines_are_tracked_independently(make_logger):
     logger = make_logger(engine_indexes=[0, 1])
 
-    logger.record(
-        None,
-        None,
+    logger.record_lora_load_event(
+        LoRALoadEvent(gpu_adapters=["alpha"], cpu_adapters=["alpha"]),
         engine_idx=0,
-        lora_load_event=LoRALoadEvent(gpu_adapters=["alpha"], cpu_adapters=["alpha"]),
     )
-    logger.record(
-        None,
-        None,
+    logger.record_lora_load_event(
+        LoRALoadEvent(gpu_adapters=["beta"], cpu_adapters=["beta"]),
         engine_idx=1,
-        lora_load_event=LoRALoadEvent(gpu_adapters=["beta"], cpu_adapters=["beta"]),
     )
-    logger.record(None, None, engine_idx=0, lora_load_event=LoRALoadEvent())
+    logger.record_lora_load_event(LoRALoadEvent(), engine_idx=0)
 
     assert _loaded_series() == {("beta", "gpu", "false"): 1.0}
     assert _gauge("vllm:num_gpu_loaded_lora_adapters", engine="0") == 0
@@ -237,11 +223,8 @@ def test_engines_are_tracked_independently(make_logger):
 
 def test_load_timings_land_in_the_histogram_per_engine_and_transition(make_logger):
     logger = make_logger(engine_indexes=[0, 1])
-    logger.record(
-        None,
-        None,
-        engine_idx=0,
-        lora_load_event=LoRALoadEvent(
+    logger.record_lora_load_event(
+        LoRALoadEvent(
             gpu_adapters=["alpha"],
             cpu_adapters=["alpha"],
             load_times=[
@@ -249,12 +232,11 @@ def test_load_timings_land_in_the_histogram_per_engine_and_transition(make_logge
                 LoRALoadTiming("alpha", "activate", 0.05),
             ],
         ),
+        engine_idx=0,
     )
-    logger.record(
-        None,
-        None,
+    logger.record_lora_load_event(
+        LoRALoadEvent(load_times=[LoRALoadTiming("beta", "load", 1.5)]),
         engine_idx=1,
-        lora_load_event=LoRALoadEvent(load_times=[LoRALoadTiming("beta", "load", 1.5)]),
     )
 
     observed = _load_seconds()
@@ -268,9 +250,51 @@ def test_load_event_without_lora_config_is_a_noop(make_logger):
     """Engines started without --enable-lora register no LoRA metrics."""
     logger = make_logger(enable_lora=False)
 
-    logger.record(None, None, lora_load_event=LoRALoadEvent(cpu_adapters=["alpha"]))
+    logger.record_lora_load_event(LoRALoadEvent(cpu_adapters=["alpha"]))
 
     assert _exposition() == ""
+
+
+def test_stat_logger_manager_preserves_legacy_plugin_compat():
+    """Out-of-tree plugins implementing the 4-arg StatLoggerBase.record
+    signature continue to work alongside LoRA load events."""
+    recorded: list[int] = []
+
+    class LegacyPlugin(StatLoggerBase):
+        def __init__(self, vllm_config, engine_index: int = 0):
+            self.engine_index = engine_index
+
+        def record(
+            self,
+            scheduler_stats,
+            iteration_stats,
+            mm_cache_stats=None,
+            engine_idx: int = 0,
+        ):
+            recorded.append(engine_idx)
+
+        def log_engine_initialized(self):
+            pass
+
+    config = VllmConfig(
+        model_config=ModelConfig(model="Qwen/Qwen3-0.6B"),
+        lora_config=LoRAConfig(max_loras=2, max_cpu_loras=3),
+    )
+    try:
+        manager = StatLoggerManager(
+            config,
+            custom_stat_loggers=[LegacyPlugin],
+            enable_default_loggers=False,
+        )
+        manager.record(None, None, engine_idx=0)
+        manager.record_lora_load_event(
+            LoRALoadEvent(gpu_adapters=["alpha"], cpu_adapters=["alpha"]),
+            engine_idx=0,
+        )
+        assert recorded == [0]
+        assert _loaded_series() == {("alpha", "gpu", "false"): 1.0}
+    finally:
+        unregister_vllm_metrics()
 
 
 MULTIPROCESS_SCRIPT = textwrap.dedent(
@@ -292,19 +316,11 @@ MULTIPROCESS_SCRIPT = textwrap.dedent(
         lora_config=LoRAConfig(max_loras=2, max_cpu_loras=3),
     )
     logger = PrometheusStatLogger(config, [0])
-    logger.record(
-        None,
-        None,
-        lora_load_event=LoRALoadEvent(
-            gpu_adapters=["alpha", "beta"], cpu_adapters=["alpha", "beta"]
-        ),
+    logger.record_lora_load_event(
+        LoRALoadEvent(gpu_adapters=["alpha", "beta"], cpu_adapters=["alpha", "beta"]),
     )
-    logger.record(
-        None,
-        None,
-        lora_load_event=LoRALoadEvent(
-            gpu_adapters=["gamma"], cpu_adapters=["beta", "gamma"]
-        ),
+    logger.record_lora_load_event(
+        LoRALoadEvent(gpu_adapters=["gamma"], cpu_adapters=["beta", "gamma"]),
     )
     with TestClient(app) as client:
         response = client.get("/metrics")
