@@ -29,10 +29,21 @@ class Tile:
     partitions: list[RestorePartition]
 
 
+def _restore_descriptor(
+    values: list[int], dtype: torch.dtype, device: torch.device
+) -> torch.Tensor:
+    if device.type == "cpu":
+        return torch.tensor(values, dtype=dtype)
+    # Keep the tile metadata copy ordered with its GPU consumers without
+    # waiting for preceding kernels on the host.
+    pinned = torch.tensor(values, dtype=dtype, pin_memory=True)
+    return pinned.to(device, non_blocking=True)
+
+
 def _indices(indices: list[int], device: torch.device) -> slice | torch.Tensor:
     if indices[-1] - indices[0] + 1 == len(indices):
         return slice(indices[0], indices[-1] + 1)
-    return torch.tensor(indices, dtype=torch.long, device=device)
+    return _restore_descriptor(indices, torch.long, device)
 
 
 def plan_restoration(
@@ -73,8 +84,8 @@ def plan_restoration(
                     RestorePartition(
                         _indices(query_ranges, device),
                         _indices(kv_ranges, device),
-                        torch.tensor(cu_query, dtype=torch.int32, device=device),
-                        torch.tensor(cu_kv, dtype=torch.int32, device=device),
+                        _restore_descriptor(cu_query, torch.int32, device),
+                        _restore_descriptor(cu_kv, torch.int32, device),
                         max(b - a for a, b in zip(cu_query, cu_query[1:])),
                         max(b - a for a, b in zip(cu_kv, cu_kv[1:])),
                         causal,
