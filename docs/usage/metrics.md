@@ -131,10 +131,13 @@ enabled.
 
 ## Reducing Prometheus Ingestion
 
-To reduce the size of the `/metrics` response, use
-[fewer histogram buckets](#custom-histogram-buckets). To limit which samples
-Prometheus stores after scraping, add a `metric_relabel_configs` rule to the
-vLLM scrape job. This example keeps request counts by finish reason, queue
+`vllm serve` has no general CLI option to select which metric names appear
+at `/metrics`. To reduce the response size, use
+[fewer histogram buckets](#custom-histogram-buckets).
+
+To limit which samples Prometheus stores after scraping, add a
+`metric_relabel_configs` rule to the vLLM scrape job.
+This example keeps request counts by finish reason, queue
 depth, running requests, KV cache usage, and the samples needed for mean latency.
 
 ```yaml
