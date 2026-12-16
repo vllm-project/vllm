@@ -47,6 +47,7 @@ class ManagerConfig:
         *,
         extra_retained_tokens: int = 0,
         prefix_cacheable: bool = True,
+        same_step_hits: bool = True,
         max_admission_blocks: int = 0,
     ) -> ManagerConfig: ...
     @staticmethod
@@ -57,6 +58,18 @@ class ManagerConfig:
         extra_retained_tokens: int = 0,
         tail_tokens: int = 0,
         prefix_cacheable: bool = True,
+        same_step_hits: bool = True,
+        max_admission_blocks: int = 0,
+    ) -> ManagerConfig: ...
+    @staticmethod
+    def sparse_sliding_window(
+        block_size: int,
+        window_size: int,
+        *,
+        extra_retained_tokens: int = 0,
+        tail_tokens: int = 0,
+        prefix_cacheable: bool = True,
+        same_step_hits: bool = True,
         max_admission_blocks: int = 0,
     ) -> ManagerConfig: ...
     @staticmethod
@@ -215,7 +228,9 @@ class KVCacheManagerCore:
         prefill_end: int = 0,
         num_prompt_tokens: int | None = None,
         apply_admission_cap: bool = False,
+        reachable_boundaries: Sequence[int] | None = None,
     ) -> int: ...
+    def defers_hit(self, computed_blocks: ComputedBlocks) -> bool: ...
     def estimate_cached_tokens(self, request_id: str) -> int: ...
     def evict_blocks(self, block_ids: Sequence[int]) -> None: ...
     def reset_prefix_cache(self) -> bool: ...

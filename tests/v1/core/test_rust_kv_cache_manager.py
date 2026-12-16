@@ -40,6 +40,7 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     RSWAManager,
     SinkFullAttentionManager,
     SlidingWindowManager,
+    SparseSlidingWindowManager,
 )
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
@@ -1551,14 +1552,14 @@ def test_rust_manager_falls_back_cleanly_for_unsupported_configs():
             )
         ],
     )
-    assert not RustKVCacheManager.is_supported(deferred_swa_cfg)
+    assert RustKVCacheManager.is_supported(deferred_swa_cfg)
     swa_mgr = create_rust_kv_cache_manager(
         kv_cache_config=deferred_swa_cfg,
         max_model_len=512,
         scheduler_block_size=16,
         hash_block_size=16,
     )
-    assert isinstance(swa_mgr, KVCacheManager)
+    assert isinstance(swa_mgr, RustKVCacheManager)
 
 
 def test_rust_kv_cache_build_wiring():
@@ -2073,4 +2074,397 @@ def test_rust_core_allocate_slots_typed_computed_blocks_contract():
     )
     assert rs_mgr.block_pool.get_num_free_blocks() == (
         py_mgr.block_pool.get_num_free_blocks()
+    )
+
+
+@pytest.mark.parametrize("same_step_hits", [True, False])
+def test_rust_sliding_window_same_step_hits_parity(same_step_hits: bool):
+    """Parity for #70473: SlidingWindowManager(same_step_hits=False) defers
+    same-step hits via defers_hit() and allocate_slots() until new_step_starts(),
+    tracking physical block IDs so warm blocks remain immediately hittable."""
+    pytest.importorskip("vllm._rust_kv_cache")
+    from vllm.v1.core.rust_kv_cache_manager import RustKVCacheManager
+
+    block_size = 16
+    spec = AttentionSpec(
+        block_size=block_size, num_kv_heads=1, head_size=1, dtype=torch.float32
+    )
+    prompt = list(range(3 * block_size + 5))
+
+    def run(mgr_cls):
+        cfg = KVCacheConfig(
+            num_blocks=40,
+            kv_cache_tensors=[],
+            kv_cache_groups=[
+                new_kv_cache_group(["attn"], spec),
+                new_kv_cache_group(
+                    ["conv"],
+                    sliding_window_layer(spec, 4, same_step_hits=same_step_hits),
+                ),
+            ],
+        )
+        mgr = mgr_cls(
+            kv_cache_config=cfg,
+            max_model_len=8192,
+            scheduler_block_size=block_size,
+            hash_block_size=block_size,
+            enable_caching=True,
+        )
+
+        # Step 1: producer caches prompt; consumer tries same-step hit.
+        r0 = make_request("r0", prompt, block_size, sha256)
+        r1 = make_request("r1", prompt, block_size, sha256)
+        mgr.new_step_starts()
+        b0, n0, _ = mgr.get_computed_blocks(r0)
+        assert mgr.allocate_slots(r0, len(prompt), n0, b0) is not None
+        b1, n1, _ = mgr.get_computed_blocks(r1)
+        same_step_deferred = mgr.defers_hit(b1)
+        same_step_alloc = mgr.allocate_slots(r1, len(prompt) - n1, n1, b1) is not None
+
+        # Step 2: previous step's blocks are now warm.
+        mgr.new_step_starts()
+        b1_next, n1_next, _ = mgr.get_computed_blocks(r1)
+        next_step_deferred = mgr.defers_hit(b1_next)
+        if not same_step_alloc:
+            next_step_alloc = (
+                mgr.allocate_slots(r1, len(prompt) - n1_next, n1_next, b1_next)
+                is not None
+            )
+        else:
+            next_step_alloc = True
+
+        # Same-step duplicate published in Step 2 must not defer warm hit.
+        dup = make_request("dup", prompt, block_size, sha256)
+        assert mgr.allocate_slots(dup, len(prompt)) is not None
+        r2 = make_request("r2", prompt, block_size, sha256)
+        b2, n2, _ = mgr.get_computed_blocks(r2)
+        warm_deferred = mgr.defers_hit(b2)
+        warm_alloc = mgr.allocate_slots(r2, len(prompt) - n2, n2, b2) is not None
+
+        return (
+            n1,
+            same_step_deferred,
+            same_step_alloc,
+            next_step_deferred,
+            next_step_alloc,
+            warm_deferred,
+            warm_alloc,
+            mgr.block_pool.get_num_free_blocks(),
+        )
+
+    py_out = run(KVCacheManager)
+    rs_out = run(RustKVCacheManager)
+    assert rs_out == py_out
+    assert rs_out[0] == 3 * block_size
+    assert rs_out[1] is (not same_step_hits)
+    assert rs_out[2] is same_step_hits
+    assert rs_out[3] is False and rs_out[4] is True
+    assert rs_out[5] is False and rs_out[6] is True
+
+
+def test_rust_unmaterialized_partial_hit_and_mamba_parity():
+    """Parity for #69899: unmaterialized block tracking prevents chained CoW
+    copies by falling back to materialized partial blocks when present, defers
+    partial hits when only an unmaterialized full-attention block exists, and
+    keeps materialized decode/duplicate hits immediately usable."""
+    pytest.importorskip("vllm._rust_kv_cache")
+    from vllm.v1.core.rust_kv_cache_manager import RustKVCacheManager
+
+    def make_mgr(
+        mgr_cls, dcp_world_size: int, hash_bs: int, full_bs: int, mamba_bs: int
+    ):
+        full_spec = AttentionSpec(
+            block_size=full_bs, num_kv_heads=1, head_size=16, dtype=torch.float32
+        )
+        mamba_spec = MambaSpec(
+            shapes=((1, 1),),
+            dtypes=(torch.float32,),
+            block_size=mamba_bs,
+        )
+        cfg = KVCacheConfig(
+            num_blocks=64,
+            kv_cache_tensors=[],
+            kv_cache_groups=[
+                new_kv_cache_group(["full"], full_spec),
+                new_kv_cache_group(
+                    ["mamba"],
+                    mamba_spec,
+                    MambaManager.config(
+                        enable_prefix_caching=True,
+                        num_prefill_checkpoint_blocks=1,
+                        prefill_checkpoint_alignment=16,
+                    ),
+                ),
+            ],
+            prefix_cache_retention_interval=0,
+        )
+        return mgr_cls(
+            kv_cache_config=cfg,
+            max_model_len=32768,
+            scheduler_block_size=full_bs * dcp_world_size,
+            hash_block_size=hash_bs,
+            enable_caching=True,
+            dcp_world_size=dcp_world_size,
+        )
+
+    # Scenario A1: DCP truncated partial hit falls back to materialized partial
+    # block without chained CoW.
+    # Scenario A2: When that materialized partial block is evicted and only an
+    # unmaterialized full-attention block exists, the hit defers until
+    # new_step_starts().
+    def run_dcp(mgr_cls):
+        def seed_mamba_1024(mgr):
+            prefix_1024 = list(range(1024))
+            req0 = make_request("req0", prefix_1024 + [9999], 128, sha256)
+            cb0, nc0, _ = mgr.get_computed_blocks(req0)
+            assert mgr.allocate_slots(req0, len(req0.all_token_ids), nc0, cb0)
+            mgr.take_kv_cache_block_copies()
+            _, ckpt_ret = mgr.take_mamba_prefill_checkpoints()
+            mgr.free_blocks(ckpt_ret)
+            mgr.free(req0)
+            mgr.new_step_starts()
+            b1 = mgr.block_pool.get_cached_block(
+                req0.block_hashes[1024 // 128 - 1], [0]
+            )
+            assert b1 is not None
+            return prefix_1024, b1[0].block_id
+
+        mgr1 = make_mgr(
+            mgr_cls, dcp_world_size=8, hash_bs=128, full_bs=896, mamba_bs=896
+        )
+        prefix_1024, b1_id = seed_mamba_1024(mgr1)
+        shared_7500 = prefix_1024 + list(range(10000, 10000 + 6476))
+        req1 = make_request(
+            "req1", shared_7500 + list(range(20000, 20500)), 128, sha256
+        )
+        req2 = make_request(
+            "req2", shared_7500 + list(range(30000, 30500)), 128, sha256
+        )
+        cb1, nc1, _ = mgr1.get_computed_blocks(req1)
+        assert mgr1.allocate_slots(req1, len(req1.all_token_ids) - nc1, nc1, cb1)
+        cb2, nc2, spb2 = mgr1.get_computed_blocks(req2)
+        admitted_fallback = (
+            mgr1.allocate_slots(req2, len(req2.all_token_ids) - nc2, nc2, cb2)
+            is not None
+        )
+        copies, ret = mgr1.take_kv_cache_block_copies()
+        src_ids = {c.src_block_id for c in copies}
+        dst_ids = {c.dst_block_id for c in copies}
+        no_chain = not (src_ids & dst_ids) and (b1_id in src_ids)
+        mgr1.free_blocks(ret)
+
+        mgr2 = make_mgr(
+            mgr_cls, dcp_world_size=8, hash_bs=128, full_bs=896, mamba_bs=896
+        )
+        _, b1_id2 = seed_mamba_1024(mgr2)
+        mgr2.evict_blocks({b1_id2})
+        req3 = make_request(
+            "req3", shared_7500 + list(range(40000, 40500)), 128, sha256
+        )
+        req4 = make_request(
+            "req4", shared_7500 + list(range(50000, 50500)), 128, sha256
+        )
+        cb3, nc3, _ = mgr2.get_computed_blocks(req3)
+        assert mgr2.allocate_slots(req3, len(req3.all_token_ids) - nc3, nc3, cb3)
+        cb4, nc4, _ = mgr2.get_computed_blocks(req4)
+        deferred_same_step = (
+            mgr2.allocate_slots(req4, len(req4.all_token_ids) - nc4, nc4, cb4) is None
+        )
+        mgr2.new_step_starts()
+        admitted_next_step = (
+            mgr2.allocate_slots(req4, len(req4.all_token_ids) - nc4, nc4, cb4)
+            is not None
+        )
+        copies2, ret2 = mgr2.take_kv_cache_block_copies()
+        mgr2.free_blocks(ret2)
+        return (
+            nc1,
+            nc2,
+            spb2,
+            admitted_fallback,
+            no_chain,
+            nc3,
+            nc4,
+            deferred_same_step,
+            admitted_next_step,
+            len(copies2),
+        )
+
+    py_dcp = run_dcp(KVCacheManager)
+    rs_dcp = run_dcp(RustKVCacheManager)
+    assert rs_dcp == py_dcp
+    assert rs_dcp[3] is True and rs_dcp[4] is True
+    assert rs_dcp[5] == 0 and rs_dcp[6] == 1024
+    assert rs_dcp[7] is True and rs_dcp[8] is True and rs_dcp[9] > 0
+
+    # Scenario B: same-step duplicate under identical hash does not defer a
+    # materialized Step 1 Mamba hit.
+    def run_mamba_dup(mgr_cls):
+        mgr = make_mgr(mgr_cls, dcp_world_size=1, hash_bs=16, full_bs=16, mamba_bs=16)
+        tokens = list(range(33))
+        r0 = make_request("r0", tokens, 16, sha256)
+        cb0, nc0, _ = mgr.get_computed_blocks(r0)
+        assert mgr.allocate_slots(r0, len(tokens), nc0, cb0) is not None
+        mgr.new_step_starts()
+
+        r1 = make_request("r1", tokens, 16, sha256)
+        assert mgr.allocate_slots(r1, len(tokens)) is not None
+
+        r2 = make_request("r2", tokens, 16, sha256)
+        cb2, nc2, _ = mgr.get_computed_blocks(r2)
+        admitted = mgr.allocate_slots(r2, len(tokens) - nc2, nc2, cb2) is not None
+        return nc2, admitted, mgr.block_pool.get_num_free_blocks()
+
+    assert run_mamba_dup(RustKVCacheManager) == run_mamba_dup(KVCacheManager)
+
+
+@pytest.mark.parametrize("chunks", [(100,), (13, 51, 36), (64, 36)])
+def test_rust_sparse_sliding_window_parity(chunks: tuple[int, ...]):
+    """Parity for #74292: SparseSlidingWindowManager chunked prefill,
+    shared-prefix junction, resume from backed tail, external load, and
+    capped-admission same-step deferral."""
+    pytest.importorskip("vllm._rust_kv_cache")
+    from vllm.v1.core.rust_kv_cache_manager import (
+        RustKVCacheManager,
+        create_rust_kv_cache_manager,
+    )
+
+    spec = {"num_kv_heads": 1, "head_size": 1, "dtype": torch.float32}
+
+    def make_mgr(mgr_cls, *, same_step_hits: bool = True):
+        cfg = KVCacheConfig(
+            num_blocks=200,
+            kv_cache_tensors=[],
+            kv_cache_groups=[
+                new_kv_cache_group(["full"], AttentionSpec(block_size=16, **spec)),
+                new_kv_cache_group(
+                    ["conv"],
+                    SparseSlidingWindowManager.layer_config(
+                        AttentionSpec(block_size=4, **spec),
+                        sliding_window=4,
+                        same_step_hits=same_step_hits,
+                        max_in_flight_steps=2,
+                    ),
+                ),
+            ],
+            prefix_cache_retention_interval=0,
+        )
+        assert RustKVCacheManager.is_supported(cfg)
+        return mgr_cls(
+            kv_cache_config=cfg,
+            max_model_len=8192,
+            scheduler_block_size=16,
+            hash_block_size=4,
+            enable_caching=True,
+        )
+
+    def prefill(mgr, req, chunk_sizes, computed_blocks=None, num_hit=0):
+        start = num_hit
+        for step_tokens in chunk_sizes:
+            res = mgr.allocate_slots(
+                req,
+                step_tokens,
+                num_hit if start == num_hit else 0,
+                computed_blocks if start == num_hit else None,
+                full_sequence_must_fit=True,
+            )
+            assert res is not None
+            start += step_tokens
+            req.num_computed_tokens = start
+        conv_ids = mgr.get_block_ids(req.request_id)[1]
+        return [i for i, bid in enumerate(conv_ids) if bid != 0]
+
+    def run(mgr_cls):
+        mgr = make_mgr(mgr_cls)
+        req0 = make_request("0", list(range(100)), 4, sha256)
+        cb0, _, _ = mgr.get_computed_blocks(req0)
+        backed0 = prefill(mgr, req0, chunks, cb0)
+        mgr.free(req0)
+
+        # Follower hits 96 and resumes from backed tail.
+        follower = make_request("1", list(range(140)), 4, sha256)
+        cb_f, hit_f, _ = mgr.get_computed_blocks(follower)
+        backed_f = prefill(mgr, follower, (44,), cb_f, num_hit=hit_f)
+        mgr.free(follower)
+
+        # Shared-prefix junction at 64.
+        req_j = make_request("j", list(range(70)) + [999] * 40, 4, sha256)
+        cb_j, hit_j, spb_j = mgr.get_computed_blocks(req_j)
+        req_j.shared_prefix_boundary = spb_j
+        backed_j = prefill(mgr, req_j, (110,), cb_j)
+        mgr.free(req_j)
+        req_j2 = make_request("j2", list(range(70)) + [888] * 40, 4, sha256)
+        _, hit_j2, _ = mgr.get_computed_blocks(req_j2)
+
+        # External KV load backs the rows before its hit.
+        ext = make_request("ext", list(range(164)), 4, sha256)
+        free_before_ext = mgr.block_pool.get_num_free_blocks()
+        assert mgr.allocate_slots(ext, 100, num_external_computed_tokens=64) is not None
+        backed_ext = [
+            i for i, bid in enumerate(mgr.get_block_ids("ext")[1]) if bid != 0
+        ]
+        ext_delta = free_before_ext - mgr.block_pool.get_num_free_blocks()
+        mgr.free(ext)
+
+        return (
+            backed0,
+            hit_f,
+            backed_f,
+            hit_j,
+            spb_j,
+            backed_j,
+            hit_j2,
+            backed_ext,
+            ext_delta,
+            mgr.block_pool.get_num_free_blocks(),
+        )
+
+    py_out = run(KVCacheManager)
+    rs_out = run(RustKVCacheManager)
+    assert rs_out == py_out
+    assert rs_out[1] == 96
+    assert rs_out[4] == 64 and rs_out[6] == 64
+    assert rs_out[7] == [15, 39, 40]
+    if chunks == (64, 36):
+        assert rs_out[0] == [15, 23, 24]
+
+    # Capped admission with same_step_hits=False defers same-step hit.
+    mgr_defer = create_rust_kv_cache_manager(
+        kv_cache_config=KVCacheConfig(
+            num_blocks=64,
+            kv_cache_tensors=[],
+            kv_cache_groups=[
+                new_kv_cache_group(["full"], AttentionSpec(block_size=16, **spec)),
+                new_kv_cache_group(
+                    ["conv"],
+                    SparseSlidingWindowManager.layer_config(
+                        AttentionSpec(block_size=4, **spec),
+                        sliding_window=4,
+                        same_step_hits=False,
+                        max_in_flight_steps=2,
+                    ),
+                ),
+            ],
+            prefix_cache_retention_interval=0,
+        ),
+        max_model_len=8192,
+        scheduler_block_size=16,
+        hash_block_size=4,
+        enable_caching=True,
+    )
+    assert isinstance(mgr_defer, RustKVCacheManager)
+    p = make_request("p", list(range(100)), 4, sha256)
+    c = make_request("c", list(range(100)), 4, sha256)
+    assert mgr_defer.allocate_slots(p, 100, full_sequence_must_fit=True) is not None
+    cb_c, hit_c, _ = mgr_defer.get_computed_blocks(c)
+    assert hit_c == 96
+    assert mgr_defer.defers_hit(cb_c) is True
+    assert (
+        mgr_defer.allocate_slots(c, 4, hit_c, cb_c, full_sequence_must_fit=True) is None
+    )
+    mgr_defer.new_step_starts()
+    assert mgr_defer.defers_hit(cb_c) is False
+    assert (
+        mgr_defer.allocate_slots(c, 4, hit_c, cb_c, full_sequence_must_fit=True)
+        is not None
     )

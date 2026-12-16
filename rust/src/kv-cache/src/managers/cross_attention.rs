@@ -102,6 +102,7 @@ impl SingleTypeManager for CrossAttentionManager {
         _num_tokens: usize,
         _num_tokens_main_model: usize,
         num_encoder_tokens: usize,
+        _reachable_boundaries: &[usize],
     ) -> Result<Option<BlockTable>> {
         let table = self.req_to_blocks.entry(req_id).or_default();
         let count = num_encoder_tokens.div_ceil(self.block_size).saturating_sub(table.total_len());

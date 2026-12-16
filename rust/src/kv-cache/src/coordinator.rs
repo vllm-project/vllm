@@ -39,6 +39,7 @@ pub struct CoordAllocCheck<'a> {
     pub prefill_end: usize,
     pub num_prompt_tokens: Option<usize>,
     pub apply_admission_cap: bool,
+    pub reachable_boundaries: &'a [usize],
 }
 
 pub struct KVCacheCoordinator {
@@ -49,6 +50,7 @@ pub struct KVCacheCoordinator {
     pub(crate) req_ids: ReqIdInterner,
     pub(crate) has_remove_skipped: bool,
     pub(crate) has_mamba_prefix_cached: bool,
+    pub(crate) has_sparse_swa: bool,
     pub(crate) needs_prompt_metadata: bool,
     pub(crate) full_attention_group_id: Option<usize>,
     pub(crate) empty_groups: Vec<BlockTable>,
@@ -81,6 +83,14 @@ impl KVCacheCoordinator {
         }
 
         let group_count = manager_configs.len();
+        let has_sparse_swa = manager_configs
+            .iter()
+            .any(|c| matches!(c, ManagerConfig::SparseSlidingWindow { .. }));
+        if has_sparse_swa && enable_caching && retention_interval != Some(0) {
+            bail_invalid_config!(
+                "SparseSlidingWindowManager requires retention_interval == 0 when caching is enabled"
+            );
+        }
         let mut managers = Vec::with_capacity(group_count);
         for (group_id, cfg) in manager_configs.into_iter().enumerate() {
             let mgr = create_manager(group_id, cfg)?;
@@ -146,7 +156,8 @@ impl KVCacheCoordinator {
         let has_mamba_prefix_cached = managers
             .iter()
             .any(|m| m.as_mamba().is_some_and(MambaManager::is_prefix_cached));
-        let needs_prompt_metadata = retention_interval.is_some()
+        let needs_prompt_metadata = has_sparse_swa
+            || retention_interval.is_some()
             || managers.iter().any(|m| {
                 m.as_prefix_cache()
                     .is_some_and(|pc| pc.needs_prompt_metadata(enable_caching, hash_block_size))
@@ -173,6 +184,7 @@ impl KVCacheCoordinator {
             req_ids: ReqIdInterner::default(),
             has_remove_skipped,
             has_mamba_prefix_cached,
+            has_sparse_swa,
             needs_prompt_metadata,
             full_attention_group_id,
             empty_groups,
@@ -211,7 +223,7 @@ impl KVCacheCoordinator {
         Ok(())
     }
 
-    fn compute_reachable_boundaries(
+    pub(crate) fn compute_reachable_boundaries(
         &self,
         num_prompt_tokens: Option<usize>,
         shared_prefix_boundary: usize,
@@ -316,14 +328,33 @@ impl KVCacheCoordinator {
             }
         }
 
+        let mut fallback_buf = Vec::with_capacity(1);
         for lg in &self.lookup_groups {
             if !lg.is_full_attention_family {
                 continue;
             }
             let num_blocks = hit_length.div_ceil(lg.block_size);
+            let partial_hash_idx = (hit_length > 0 && !hit_length.is_multiple_of(lg.block_size))
+                .then(|| self.config.token_hash_index(hit_length));
             for &gid in &lg.group_ids {
                 if let Some(tbl) = &mut hit_blocks_by_group[gid] {
                     tbl.truncate(num_blocks);
+                    if let Some(hash_idx) = partial_hash_idx
+                        && !tbl.is_empty()
+                        && let Some(last_bid) = tbl.get(tbl.total_len() - 1)
+                        && last_bid != 0
+                        && self.pool.is_block_unmaterialized(last_bid)
+                        && block_hashes.lookup_groups(
+                            &self.pool,
+                            hash_idx,
+                            &[gid],
+                            &mut fallback_buf,
+                        )?
+                        && !self.pool.is_block_unmaterialized(fallback_buf[0])
+                    {
+                        let last_idx = tbl.total_len() - 1;
+                        tbl.set(last_idx, fallback_buf[0])?;
+                    }
                 }
             }
         }
@@ -425,6 +456,22 @@ impl KVCacheCoordinator {
     // Allocation / skip / caching / teardown coordination across managers
     // -----------------------------------------------------------------------
 
+    pub fn has_unmaterialized_hit(
+        &self,
+        computed_groups: &[BlockTable],
+        num_local_computed_tokens: usize,
+    ) -> Result<bool> {
+        self.validate_group_count(computed_groups.len())?;
+        Ok(self.managers.iter().zip(computed_groups).any(|(mgr, tbl)| {
+            mgr.has_unmaterialized_hit(&self.pool, tbl, num_local_computed_tokens)
+        }))
+    }
+
+    pub fn defers_hit(&self, computed_groups: &[BlockTable]) -> Result<bool> {
+        self.validate_group_count(computed_groups.len())?;
+        Ok(self.managers.iter().zip(computed_groups).any(|(mgr, tbl)| mgr.defers_hit(tbl)))
+    }
+
     pub fn get_num_blocks_to_allocate(&self, p: &CoordAllocCheck<'_>) -> Result<usize> {
         self.validate_group_count(p.computed_groups.len())?;
         let pool_blocks = self.pool.num_blocks();
@@ -444,6 +491,7 @@ impl KVCacheCoordinator {
                     prefill_end: p.prefill_end,
                     num_prompt_tokens: p.num_prompt_tokens,
                     apply_admission_cap: p.apply_admission_cap,
+                    reachable_boundaries: p.reachable_boundaries,
                 },
             )?;
             if group_needed > pool_blocks {
@@ -566,6 +614,7 @@ impl KVCacheCoordinator {
         num_tokens: usize,
         num_tokens_main_model: usize,
         num_encoder_tokens: usize,
+        reachable_boundaries: &[usize],
     ) -> Result<(ReqId, Option<Vec<BlockTable>>)> {
         let req_id = req_id.unwrap_or_else(|| self.req_ids.intern(request_id));
         let num_groups = self.managers.len();
@@ -581,6 +630,7 @@ impl KVCacheCoordinator {
                 num_tokens,
                 num_tokens_main_model,
                 num_encoder_tokens,
+                reachable_boundaries,
             )? {
                 new_groups.get_or_insert_with(|| {
                     (0..num_groups).map(|_| BlockTable::default()).collect()
@@ -902,19 +952,16 @@ impl KVCacheCoordinator {
         let reset = self.pool.reset_prefix_cache();
         if reset {
             for mgr in &mut self.managers {
-                if let Some(mamba) = mgr.as_mamba_mut() {
-                    mamba.on_prefix_cache_reset();
-                }
+                mgr.on_prefix_cache_reset();
             }
         }
         reset
     }
 
     pub fn new_step_starts(&mut self) -> Result<()> {
+        self.pool.new_step_starts();
         for mgr in &mut self.managers {
-            if let Some(mamba) = mgr.as_mamba_mut() {
-                mamba.new_step_starts(&mut self.pool)?;
-            }
+            mgr.new_step_starts(&mut self.pool)?;
         }
         Ok(())
     }

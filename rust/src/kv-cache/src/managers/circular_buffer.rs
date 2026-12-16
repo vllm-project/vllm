@@ -89,6 +89,7 @@ impl SingleTypeManager for CircularBufferManager {
         _num_tokens: usize,
         _num_tokens_main_model: usize,
         _num_encoder_tokens: usize,
+        _reachable_boundaries: &[usize],
     ) -> Result<Option<BlockTable>> {
         if let Entry::Vacant(e) = self.req_to_block.entry(req_id) {
             let block_id = pool.allocate()?;

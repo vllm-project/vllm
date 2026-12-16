@@ -152,6 +152,7 @@ impl SingleTypeManager for ChunkedLocalManager {
         num_tokens: usize,
         _num_tokens_main_model: usize,
         _num_encoder_tokens: usize,
+        _reachable_boundaries: &[usize],
     ) -> Result<Option<BlockTable>> {
         let state = self.requests.entry(req_id).or_default();
         let mut allocated = Vec::new();

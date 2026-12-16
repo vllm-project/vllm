@@ -135,6 +135,7 @@ impl SingleTypeManager for FullAttentionManager {
         num_tokens: usize,
         _num_tokens_main_model: usize,
         _num_encoder_tokens: usize,
+        _reachable_boundaries: &[usize],
     ) -> Result<Option<BlockTable>> {
         let state = self.requests.entry(req_id).or_default();
         let mut allocated = Vec::new();
@@ -477,6 +478,7 @@ impl SingleTypeManager for RswaManager {
         num_tokens: usize,
         num_tokens_main_model: usize,
         num_encoder_tokens: usize,
+        reachable_boundaries: &[usize],
     ) -> Result<Option<BlockTable>> {
         self.inner.allocate_new_blocks(
             pool,
@@ -487,6 +489,7 @@ impl SingleTypeManager for RswaManager {
             num_tokens,
             num_tokens_main_model,
             num_encoder_tokens,
+            reachable_boundaries,
         )
     }
 

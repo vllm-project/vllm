@@ -48,6 +48,10 @@ pub struct BlockPool {
     num_free_blocks: usize,
     cached_blocks: Vec<FxHashMap<Box<[u8]>, Vec<u32>>>,
     secondary_cache_keys: FxHashMap<u32, Vec<CacheKey>>,
+    /// Physical blocks whose cached KV/state contents are populated by the
+    /// current step (via CoW or forward()) and therefore not yet materialized
+    /// on device before this step's forward pass starts.
+    unmaterialized_block_ids: FxHashSet<u32>,
     metrics_ops: Vec<(u8, u32)>,
     reuse_watchers: FxHashSet<u32>,
     triggered_reuse_ids: Vec<u32>,
@@ -84,6 +88,7 @@ impl BlockPool {
             num_free_blocks,
             cached_blocks: (0..num_groups).map(|_| FxHashMap::default()).collect(),
             secondary_cache_keys: FxHashMap::default(),
+            unmaterialized_block_ids: FxHashSet::default(),
             metrics_ops: Vec::new(),
             reuse_watchers: FxHashSet::default(),
             triggered_reuse_ids: Vec::new(),
@@ -408,6 +413,14 @@ impl BlockPool {
             .and_then(|block_ids| block_ids.first().copied())
     }
 
+    pub fn new_step_starts(&mut self) {
+        self.unmaterialized_block_ids.clear();
+    }
+
+    pub fn is_block_unmaterialized(&self, block_id: u32) -> bool {
+        self.unmaterialized_block_ids.contains(&block_id)
+    }
+
     fn insert_hash_key(&mut self, block_id: u32, cache_key: CacheKey, num_tokens: usize) {
         let state = &mut self.blocks[block_id as usize];
         if state.cache_key.is_none() {
@@ -433,6 +446,7 @@ impl BlockPool {
         block_id: u32,
         cache_key: CacheKey,
         num_tokens: usize,
+        materialized: bool,
     ) -> Result<()> {
         if block_id == 0 {
             return Ok(());
@@ -449,6 +463,9 @@ impl BlockPool {
             self.clear_cached_hashes(block_id);
         }
         self.insert_hash_key(block_id, cache_key, num_tokens);
+        if !materialized {
+            self.unmaterialized_block_ids.insert(block_id);
+        }
         Ok(())
     }
 
@@ -467,6 +484,8 @@ impl BlockPool {
             || self.cached_blocks[cache_key.group_id]
                 .get(&cache_key.block_hash)
                 .is_some_and(|ids| ids.contains(&block_id));
+        let newly_populated =
+            state.block_hash_num_tokens == 0 || state.block_hash_num_tokens < num_tokens;
         if !already_cached
             && state.cache_key.is_some()
             && state.block_hash_num_tokens > 0
@@ -475,6 +494,9 @@ impl BlockPool {
             self.clear_cached_hashes(block_id);
         }
         self.insert_hash_key(block_id, cache_key, num_tokens);
+        if newly_populated {
+            self.unmaterialized_block_ids.insert(block_id);
+        }
         Ok(())
     }
 
@@ -490,15 +512,21 @@ impl BlockPool {
         };
         let num_tokens =
             std::mem::take(&mut self.blocks[src_block_id as usize].block_hash_num_tokens);
+        let mut moved_any = false;
         if self.remove_key_entry(&primary, src_block_id) {
             self.insert_hash_key(dst_block_id, primary, num_tokens);
+            moved_any = true;
         }
         if let Some(secondaries) = self.secondary_cache_keys.remove(&src_block_id) {
             for key in secondaries {
                 if self.remove_key_entry(&key, src_block_id) {
                     self.insert_hash_key(dst_block_id, key, num_tokens);
+                    moved_any = true;
                 }
             }
+        }
+        if moved_any {
+            self.unmaterialized_block_ids.insert(dst_block_id);
         }
         Ok(())
     }
@@ -533,6 +561,7 @@ impl BlockPool {
             group_map.clear();
         }
         self.secondary_cache_keys.clear();
+        self.unmaterialized_block_ids.clear();
         if !self.reuse_watchers.is_empty() {
             self.triggered_reuse_ids.extend(self.reuse_watchers.drain());
         }
@@ -622,7 +651,13 @@ mod tests {
     fn freed_cached_block_stays_findable_until_reallocated() {
         let mut pool = pool(2);
         let block_id = pool.allocate().unwrap();
-        pool.cache(block_id, CacheKey::new(0, b"h0".as_slice().into()), 16).unwrap();
+        pool.cache(
+            block_id,
+            CacheKey::new(0, b"h0".as_slice().into()),
+            16,
+            false,
+        )
+        .unwrap();
         pool.release_one(block_id).unwrap();
         assert_eq!(pool.find_cached(b"h0", 0), Some(block_id));
 

@@ -82,7 +82,6 @@ pub(crate) struct MambaManager {
     /// `Some(prev_hash)` = t-1 fallback hash).
     tips: MambaTipMap,
     pending_prefill_checkpoints: FxHashMap<String, (usize, u32)>,
-    cached_this_step: FxHashSet<CacheKey>,
 }
 
 impl MambaManager {
@@ -112,7 +111,6 @@ impl MambaManager {
             requests: FxHashMap::default(),
             tips: FxHashMap::default(),
             pending_prefill_checkpoints: FxHashMap::default(),
-            cached_this_step: FxHashSet::default(),
         })
     }
 
@@ -236,8 +234,7 @@ impl MambaManager {
         let hash_idx = coord.token_hash_index(num_cacheable_tokens);
         let block_hash = ctx.block_hashes.extract_boxed(hash_idx)?;
         let cache_key = CacheKey::new(self.group_id, block_hash.clone());
-        pool.cache_partial(source_bid, cache_key.clone(), num_cacheable_tokens)?;
-        self.cached_this_step.insert(cache_key);
+        pool.cache_partial(source_bid, cache_key, num_cacheable_tokens)?;
         let state = self.requests.get_mut(&ctx.req_id).expect("request exists");
         Self::record_tip(state, num_cacheable_tokens, block_hash);
         if !num_cacheable_tokens.is_multiple_of(self.block_size) {
@@ -350,16 +347,6 @@ impl SingleTypeManager for MambaManager {
             );
         }
 
-        // Same-step Mamba cache-key reuse guard: defer admission until next step.
-        if !p.computed_blocks.is_empty()
-            && let Some(last_bid) = p.computed_blocks.get(p.computed_blocks.total_len() - 1)
-            && last_bid != 0
-            && let Some(cache_key) = pool.cache_key(last_bid)
-            && self.cached_this_step.contains(cache_key)
-        {
-            return Ok(pool.num_blocks() + 1);
-        }
-
         let req = p.num_tokens_main_model.div_ceil(self.block_size) + self.num_speculative_blocks;
         let allocated = req_opt.is_some_and(|r| r.allocated);
         let cap = if allocated {
@@ -462,6 +449,38 @@ impl SingleTypeManager for MambaManager {
         )
     }
 
+    fn has_unmaterialized_hit(
+        &self,
+        pool: &BlockPool,
+        computed: &BlockTable,
+        _num_local_computed_tokens: usize,
+    ) -> bool {
+        // Mamba reads its initial state before other requests in the same step
+        // write theirs, so neither full nor partial hits can consume a block
+        // cached in the current step.
+        !computed.is_empty()
+            && computed
+                .get(computed.total_len() - 1)
+                .is_some_and(|bid| bid != 0 && pool.is_block_unmaterialized(bid))
+    }
+
+    fn new_step_starts(&mut self, pool: &mut BlockPool) -> Result<()> {
+        if !self.pending_prefill_checkpoints.is_empty() {
+            let to_free: Vec<u32> =
+                self.pending_prefill_checkpoints.drain().map(|(_, (_, bid))| bid).collect();
+            pool.release(to_free.into_iter())?;
+        }
+        Ok(())
+    }
+
+    fn on_prefix_cache_reset(&mut self) {
+        self.tips.clear();
+        for state in self.requests.values_mut() {
+            state.req_hit = None;
+            state.req_tip = None;
+        }
+    }
+
     fn allocate_new_blocks(
         &mut self,
         pool: &mut BlockPool,
@@ -472,6 +491,7 @@ impl SingleTypeManager for MambaManager {
         num_tokens: usize,
         num_tokens_main_model: usize,
         _num_encoder_tokens: usize,
+        _reachable_boundaries: &[usize],
     ) -> Result<Option<BlockTable>> {
         let state = self.requests.entry(req_id).or_default();
         if !self.enable_prefix_caching {
@@ -579,9 +599,6 @@ impl SingleTypeManager for MambaManager {
                         cow_block_id,
                         boundary_tokens,
                     ));
-                }
-                if let Some(cache_key) = pool.cache_key(cow_block_id).cloned() {
-                    self.cached_this_step.insert(cache_key);
                 }
             } else {
                 apply_consumer_cow(
@@ -803,11 +820,10 @@ impl PrefixCacheManager for MambaManager {
         for idx in num_cached_before..num_cached_after {
             let bid = self.requests[&ctx.req_id].table.get(idx).unwrap_or(0);
             if bid != 0
-                && let Some(cache_key) = pool.cache_key(bid).cloned()
+                && let Some(cache_key) = pool.cache_key(bid)
             {
                 let hash_tokens = pool.hash_num_tokens(bid);
                 let hash_clone = cache_key.block_hash.clone();
-                self.cached_this_step.insert(cache_key);
                 if let Some(state) = self.requests.get_mut(&ctx.req_id) {
                     Self::record_tip(state, hash_tokens, hash_clone);
                 }
@@ -982,8 +998,7 @@ impl MambaManager {
             let hash_idx = coord.token_hash_index(ckpt_pos);
             let block_hash = block_hashes.extract_boxed(hash_idx)?;
             let cache_key = CacheKey::new(self.group_id, block_hash.clone());
-            pool.cache_partial(block_id, cache_key.clone(), ckpt_pos)?;
-            self.cached_this_step.insert(cache_key);
+            pool.cache_partial(block_id, cache_key, ckpt_pos)?;
             if let Some(state) = self.requests.get_mut(&req_id) {
                 Self::record_tip(state, ckpt_pos, block_hash);
             }
@@ -1031,6 +1046,7 @@ impl MambaManager {
                         block_id,
                         CacheKey::new(self.group_id, block_hash.clone()),
                         (idx + 1) * self.block_size,
+                        true,
                     )?;
                     if let Some(state) = self.requests.get_mut(&ctx.req_id) {
                         Self::record_tip(state, (idx + 1) * self.block_size, block_hash);
@@ -1045,25 +1061,6 @@ impl MambaManager {
             pool.release_one(ckpt_bid)?;
         }
         Ok(())
-    }
-
-    pub(crate) fn new_step_starts(&mut self, pool: &mut BlockPool) -> Result<()> {
-        self.cached_this_step.clear();
-        if !self.pending_prefill_checkpoints.is_empty() {
-            let to_free: Vec<u32> =
-                self.pending_prefill_checkpoints.drain().map(|(_, (_, bid))| bid).collect();
-            pool.release(to_free.into_iter())?;
-        }
-        Ok(())
-    }
-
-    pub(crate) fn on_prefix_cache_reset(&mut self) {
-        self.cached_this_step.clear();
-        self.tips.clear();
-        for state in self.requests.values_mut() {
-            state.req_hit = None;
-            state.req_tip = None;
-        }
     }
 
     pub(crate) fn take_pending_prefill_checkpoints(&mut self) -> Option<PendingCheckpointGroup> {

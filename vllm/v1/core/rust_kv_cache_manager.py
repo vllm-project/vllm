@@ -35,6 +35,7 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     SingleTypeKVCacheManager,
     SinkFullAttentionManager,
     SlidingWindowManager,
+    SparseSlidingWindowManager,
 )
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
@@ -78,6 +79,7 @@ _SUPPORTED_MANAGER_CLASSES: tuple[type[SingleTypeKVCacheManager], ...] = (
     RSWAManager,
     SlidingWindowManager,
     DFlashSlidingWindowManager,
+    SparseSlidingWindowManager,
     CircularBufferManager,
     ChunkedLocalAttentionManager,
     CrossAttentionManager,
@@ -594,6 +596,7 @@ class _CoordinatorFacade:
         apply_admission_cap: bool = False,
         prefill_end: int = 0,
         num_prompt_tokens: int | None = None,
+        reachable_boundaries: Sequence[int] = (),
         **_: Any,
     ) -> int:
         return self._manager._core.get_num_blocks_to_allocate(
@@ -609,6 +612,7 @@ class _CoordinatorFacade:
             prefill_end,
             num_prompt_tokens,
             apply_admission_cap,
+            list(reachable_boundaries) if reachable_boundaries else None,
         )
 
     def _materialize_view(
@@ -849,12 +853,7 @@ class RustKVCacheManager:
             return False
         groups = kv_cache_config.kv_cache_groups
         return not any(g.host_resident for g in groups) and all(
-            g.manager_cls in _SUPPORTED_MANAGER_CLASSES
-            and not (
-                isinstance(g.manager_config.params, SlidingWindowManager.Params)
-                and not g.manager_config.params.same_step_hits
-            )
-            for g in groups
+            g.manager_cls in _SUPPORTED_MANAGER_CLASSES for g in groups
         )
 
     def __init__(
@@ -1078,31 +1077,34 @@ class RustKVCacheManager:
                 )
             elif mgr_cls is DFlashSlidingWindowManager:
                 assert isinstance(params, DFlashSlidingWindowManager.Params)
-                if not params.same_step_hits:
-                    raise ValueError(
-                        "The Rust KV cache manager does not support "
-                        "same_step_hits=False."
-                    )
                 cfg = _NativeManagerConfig.dflash_sliding_window(
                     eff_bs,
                     params.sliding_window,
                     extra_retained_tokens=params.extra_retained_tokens,
                     tail_tokens=params.tail_tokens,
                     prefix_cacheable=group.prefix_cacheable,
+                    same_step_hits=params.same_step_hits,
+                    max_admission_blocks=cap,
+                )
+            elif mgr_cls is SparseSlidingWindowManager:
+                assert isinstance(params, SparseSlidingWindowManager.Params)
+                cfg = _NativeManagerConfig.sparse_sliding_window(
+                    eff_bs,
+                    params.sliding_window,
+                    extra_retained_tokens=params.extra_retained_tokens,
+                    tail_tokens=params.tail_tokens,
+                    prefix_cacheable=group.prefix_cacheable,
+                    same_step_hits=params.same_step_hits,
                     max_admission_blocks=cap,
                 )
             elif mgr_cls is SlidingWindowManager:
                 assert isinstance(params, SlidingWindowManager.Params)
-                if not params.same_step_hits:
-                    raise ValueError(
-                        "The Rust KV cache manager does not support "
-                        "same_step_hits=False."
-                    )
                 cfg = _NativeManagerConfig.sliding_window(
                     eff_bs,
                     params.sliding_window,
                     extra_retained_tokens=params.extra_retained_tokens,
                     prefix_cacheable=group.prefix_cacheable,
+                    same_step_hits=params.same_step_hits,
                     max_admission_blocks=cap,
                 )
             elif mgr_cls is ChunkedLocalAttentionManager:
@@ -1584,7 +1586,14 @@ class RustKVCacheManager:
         self._core.new_step_starts()
 
     def defers_hit(self, new_computed_blocks: KVCacheBlocks) -> bool:
-        return False
+        if new_computed_blocks is self.empty_kv_cache_blocks:
+            return False
+        computed: _NativeBlockView | Sequence[Sequence[int]] = (
+            new_computed_blocks._view
+            if isinstance(new_computed_blocks, _NativeKVCacheBlocks)
+            else new_computed_blocks.get_block_ids()
+        )
+        return self._core.defers_hit(computed)
 
 
 def create_rust_kv_cache_manager(
@@ -1602,22 +1611,10 @@ def create_rust_kv_cache_manager(
                 (
                     f"{g.manager_cls.__name__}(host_resident)"
                     if g.host_resident
-                    else (
-                        f"{g.manager_cls.__name__}(same_step_hits=False)"
-                        if isinstance(
-                            g.manager_config.params, SlidingWindowManager.Params
-                        )
-                        and not g.manager_config.params.same_step_hits
-                        else g.manager_cls.__name__
-                    )
+                    else g.manager_cls.__name__
                 )
                 for g in kv_cache_config.kv_cache_groups
-                if g.host_resident
-                or g.manager_cls not in _SUPPORTED_MANAGER_CLASSES
-                or (
-                    isinstance(g.manager_config.params, SlidingWindowManager.Params)
-                    and not g.manager_config.params.same_step_hits
-                )
+                if g.host_resident or g.manager_cls not in _SUPPORTED_MANAGER_CLASSES
             }
         )
         if enable_kv_cache_events:

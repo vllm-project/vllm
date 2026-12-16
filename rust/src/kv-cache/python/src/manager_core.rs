@@ -299,6 +299,7 @@ impl PyManagerConfig {
         *,
         extra_retained_tokens=0,
         prefix_cacheable=true,
+        same_step_hits=true,
         max_admission_blocks=0,
     ))]
     fn sliding_window(
@@ -306,6 +307,7 @@ impl PyManagerConfig {
         window_size: usize,
         extra_retained_tokens: usize,
         prefix_cacheable: bool,
+        same_step_hits: bool,
         max_admission_blocks: usize,
     ) -> Self {
         Self(ManagerConfig::SlidingWindow {
@@ -313,6 +315,7 @@ impl PyManagerConfig {
             window_size,
             extra_retained_tokens,
             prefix_cacheable,
+            same_step_hits,
             max_admission_blocks,
         })
     }
@@ -325,14 +328,17 @@ impl PyManagerConfig {
         extra_retained_tokens=0,
         tail_tokens=0,
         prefix_cacheable=true,
+        same_step_hits=true,
         max_admission_blocks=0,
     ))]
+    #[allow(clippy::too_many_arguments)]
     fn dflash_sliding_window(
         block_size: usize,
         window_size: usize,
         extra_retained_tokens: usize,
         tail_tokens: usize,
         prefix_cacheable: bool,
+        same_step_hits: bool,
         max_admission_blocks: usize,
     ) -> Self {
         Self(ManagerConfig::DFlashSlidingWindow {
@@ -341,6 +347,39 @@ impl PyManagerConfig {
             extra_retained_tokens,
             tail_tokens,
             prefix_cacheable,
+            same_step_hits,
+            max_admission_blocks,
+        })
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (
+        block_size,
+        window_size,
+        *,
+        extra_retained_tokens=0,
+        tail_tokens=0,
+        prefix_cacheable=true,
+        same_step_hits=true,
+        max_admission_blocks=0,
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn sparse_sliding_window(
+        block_size: usize,
+        window_size: usize,
+        extra_retained_tokens: usize,
+        tail_tokens: usize,
+        prefix_cacheable: bool,
+        same_step_hits: bool,
+        max_admission_blocks: usize,
+    ) -> Self {
+        Self(ManagerConfig::SparseSlidingWindow {
+            block_size,
+            window_size,
+            extra_retained_tokens,
+            tail_tokens,
+            prefix_cacheable,
+            same_step_hits,
             max_admission_blocks,
         })
     }
@@ -871,6 +910,7 @@ impl KVCacheManagerCore {
         prefill_end=0,
         num_prompt_tokens=None,
         apply_admission_cap=false,
+        reachable_boundaries=None,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn get_num_blocks_to_allocate(
@@ -885,6 +925,7 @@ impl KVCacheManagerCore {
         prefill_end: usize,
         num_prompt_tokens: Option<usize>,
         apply_admission_cap: bool,
+        reachable_boundaries: Option<Vec<usize>>,
     ) -> Result<usize> {
         let resolved = computed_blocks.map(ComputedBlocks::resolve);
         let computed_groups = resolved
@@ -902,8 +943,14 @@ impl KVCacheManagerCore {
                 prefill_end,
                 num_prompt_tokens,
                 apply_admission_cap,
+                reachable_boundaries: reachable_boundaries.as_deref().unwrap_or(&[]),
             })?,
         )
+    }
+
+    fn defers_hit(&self, computed_blocks: ComputedBlocks<'_>) -> Result<bool> {
+        let resolved = computed_blocks.resolve();
+        Ok(self.coordinator.defers_hit(resolved.as_groups())?)
     }
 
     fn estimate_cached_tokens(&self, request_id: &str) -> usize {

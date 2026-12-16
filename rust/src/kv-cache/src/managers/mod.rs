@@ -23,7 +23,9 @@ use crate::managers::circular_buffer::CircularBufferManager;
 use crate::managers::cross_attention::CrossAttentionManager;
 use crate::managers::full_attention::{FullAttentionManager, RswaManager};
 use crate::managers::mamba::MambaManager;
-use crate::managers::sliding_window::{DFlashSlidingWindowManager, SlidingWindowManager};
+use crate::managers::sliding_window::{
+    DFlashSlidingWindowManager, SlidingWindowManager, SparseSlidingWindowManager,
+};
 
 /// Shared read-only coordinator parameters passed into per-policy managers.
 #[derive(Clone, Copy)]
@@ -79,6 +81,7 @@ pub(crate) struct AllocCheckContext<'a> {
     pub(crate) prefill_end: usize,
     pub(crate) num_prompt_tokens: Option<usize>,
     pub(crate) apply_admission_cap: bool,
+    pub(crate) reachable_boundaries: &'a [usize],
 }
 
 pub(crate) struct CacheContext<'a> {
@@ -144,6 +147,7 @@ pub enum ManagerConfig {
         window_size: usize,
         extra_retained_tokens: usize,
         prefix_cacheable: bool,
+        same_step_hits: bool,
         max_admission_blocks: usize,
     },
     DFlashSlidingWindow {
@@ -152,6 +156,16 @@ pub enum ManagerConfig {
         extra_retained_tokens: usize,
         tail_tokens: usize,
         prefix_cacheable: bool,
+        same_step_hits: bool,
+        max_admission_blocks: usize,
+    },
+    SparseSlidingWindow {
+        block_size: usize,
+        window_size: usize,
+        extra_retained_tokens: usize,
+        tail_tokens: usize,
+        prefix_cacheable: bool,
+        same_step_hits: bool,
         max_admission_blocks: usize,
     },
     ChunkedLocal {
@@ -240,6 +254,9 @@ pub(crate) fn apply_consumer_cow(
         && pool.ref_count(source_block_id) > 0;
     if !valid {
         bail_invariant!("{err_msg}");
+    }
+    if pool.is_block_unmaterialized(source_block_id) {
+        bail_invariant!("CoW source block is not yet materialized on device");
     }
     table.set(block_idx, cow_bid)?;
     outputs.pending_cow_copies.push((source_block_id, cow_bid));
@@ -415,6 +432,7 @@ where
                 block_id,
                 CacheKey::new(group_id, block_hash),
                 (index + 1) * block_size,
+                false,
             )?;
         }
         *cached_blocks = num_full_blocks;
@@ -527,6 +545,29 @@ pub(crate) trait SingleTypeManager: Send + Sync {
         skip_zeroing: bool,
     ) -> Result<()>;
 
+    fn has_unmaterialized_hit(
+        &self,
+        pool: &BlockPool,
+        computed: &BlockTable,
+        num_local_computed_tokens: usize,
+    ) -> bool {
+        !computed.is_empty()
+            && !num_local_computed_tokens.is_multiple_of(self.block_size())
+            && computed
+                .get(computed.total_len() - 1)
+                .is_some_and(|bid| bid != 0 && pool.is_block_unmaterialized(bid))
+    }
+
+    fn defers_hit(&self, _computed: &BlockTable) -> bool {
+        false
+    }
+
+    fn new_step_starts(&mut self, _pool: &mut BlockPool) -> Result<()> {
+        Ok(())
+    }
+
+    fn on_prefix_cache_reset(&mut self) {}
+
     #[allow(clippy::too_many_arguments)]
     fn allocate_new_blocks(
         &mut self,
@@ -538,6 +579,7 @@ pub(crate) trait SingleTypeManager: Send + Sync {
         num_tokens: usize,
         num_tokens_main_model: usize,
         num_encoder_tokens: usize,
+        reachable_boundaries: &[usize],
     ) -> Result<Option<BlockTable>>;
 
     fn free(&mut self, pool: &mut BlockPool, req_id: ReqId) -> Result<()>;
@@ -676,6 +718,7 @@ pub(crate) fn create_manager(
             window_size,
             extra_retained_tokens,
             prefix_cacheable,
+            same_step_hits,
             max_admission_blocks,
         } => Ok(Box::new(SlidingWindowManager::new(
             group_id,
@@ -683,6 +726,7 @@ pub(crate) fn create_manager(
             window_size,
             extra_retained_tokens,
             prefix_cacheable,
+            same_step_hits,
             max_admission_blocks,
         )?)),
         ManagerConfig::DFlashSlidingWindow {
@@ -691,6 +735,7 @@ pub(crate) fn create_manager(
             extra_retained_tokens,
             tail_tokens,
             prefix_cacheable,
+            same_step_hits,
             max_admission_blocks,
         } => Ok(Box::new(DFlashSlidingWindowManager::new(
             group_id,
@@ -699,6 +744,25 @@ pub(crate) fn create_manager(
             extra_retained_tokens,
             tail_tokens,
             prefix_cacheable,
+            same_step_hits,
+            max_admission_blocks,
+        )?)),
+        ManagerConfig::SparseSlidingWindow {
+            block_size,
+            window_size,
+            extra_retained_tokens,
+            tail_tokens,
+            prefix_cacheable,
+            same_step_hits,
+            max_admission_blocks,
+        } => Ok(Box::new(SparseSlidingWindowManager::new(
+            group_id,
+            block_size,
+            window_size,
+            extra_retained_tokens,
+            tail_tokens,
+            prefix_cacheable,
+            same_step_hits,
             max_admission_blocks,
         )?)),
         ManagerConfig::ChunkedLocal {

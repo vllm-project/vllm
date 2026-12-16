@@ -93,6 +93,12 @@ impl KVCacheCoordinator {
         let mut req_id_opt = self.req_ids.get(request_id);
 
         let num_local_computed_tokens = num_computed_tokens + num_new_computed_tokens;
+        if num_new_computed_tokens > 0
+            && let Some(computed) = new_computed_blocks
+            && self.has_unmaterialized_hit(computed, num_local_computed_tokens)?
+        {
+            return Ok(AllocOutcome::DoesNotFit);
+        }
         let unclamped_total = num_local_computed_tokens + num_external_computed_tokens;
         let clamped_total = unclamped_total.min(self.max_model_len);
         let num_tokens_main_model = clamped_total + num_new_tokens;
@@ -106,6 +112,14 @@ impl KVCacheCoordinator {
         } else {
             0
         };
+        let (boundaries_buf, boundaries_len, cached_shared_boundary) = if self.has_sparse_swa {
+            let shared = request.shared_prefix_boundary()?;
+            let (buf, len) = self.compute_reachable_boundaries(num_prompt_tokens, shared);
+            (buf, len, Some(shared))
+        } else {
+            ([0; 3], 0, None)
+        };
+        let boundaries = &boundaries_buf[..boundaries_len];
 
         if full_sequence_must_fit {
             let full_num_tokens = request.num_tokens()?.min(self.max_model_len);
@@ -120,6 +134,7 @@ impl KVCacheCoordinator {
                 prefill_end,
                 num_prompt_tokens,
                 apply_admission_cap: true,
+                reachable_boundaries: boundaries,
             })?;
             if full_required + watermark_blocks > self.pool.num_free_blocks() {
                 return Ok(AllocOutcome::DoesNotFit);
@@ -147,6 +162,7 @@ impl KVCacheCoordinator {
             prefill_end,
             num_prompt_tokens,
             apply_admission_cap: false,
+            reachable_boundaries: boundaries,
         })?;
         let available = self.pool.num_free_blocks() as isize - reserved_blocks as isize;
         if (needed + watermark_blocks) as isize > available {
@@ -173,6 +189,7 @@ impl KVCacheCoordinator {
             num_tokens,
             num_tokens_main_model,
             num_encoder_tokens,
+            boundaries,
         )?;
         let outcome = new_groups.map_or(AllocOutcome::NoNewBlocks, AllocOutcome::NewBlocks);
 
@@ -208,12 +225,13 @@ impl KVCacheCoordinator {
         {
             let num_tokens_to_cache = num_tokens_main_model.min(request.num_tokens()?);
             if num_tokens_to_cache > 0 {
-                let shared_prefix_boundary =
-                    if self.has_mamba_prefix_cached || self.config.retention_interval.is_some() {
-                        request.shared_prefix_boundary()?
-                    } else {
-                        0
-                    };
+                let shared_prefix_boundary = if let Some(shared) = cached_shared_boundary {
+                    shared
+                } else if self.has_mamba_prefix_cached || self.config.retention_interval.is_some() {
+                    request.shared_prefix_boundary()?
+                } else {
+                    0
+                };
                 let block_hashes = request.block_hashes()?;
                 self.cache_blocks_by_id(
                     outputs,
