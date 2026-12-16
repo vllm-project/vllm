@@ -157,8 +157,7 @@ def test_omnievie_rejects_unsupported_vision_attention_options(
 
 
 @pytest.mark.core_model
-@pytest.mark.parametrize("option", ["compile_mm_encoder", "cudagraph_mm_encoder"])
-def test_omnievie_rejects_vision_compilation(option) -> None:
+def test_omnievie_rejects_vision_cudagraph() -> None:
     from vllm.config import (
         CompilationConfig,
         ModelConfig,
@@ -170,10 +169,10 @@ def test_omnievie_rejects_vision_compilation(option) -> None:
     model_config = ModelConfig(model="tencent/OmniEVIE-4B", runner="pooling")
     config = VllmConfig(
         model_config=model_config,
-        compilation_config=CompilationConfig(**{option: True}),
+        compilation_config=CompilationConfig(cudagraph_mm_encoder=True),
     )
     with (
         set_current_vllm_config(config),
-        pytest.raises(ValueError, match=option),
+        pytest.raises(ValueError, match="cudagraph_mm_encoder"),
     ):
         OmniEVIEVisionEncoder(model_config.hf_config.vision_config)

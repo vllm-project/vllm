@@ -51,8 +51,13 @@ _T = TypeVar("_T", bound=nn.Module)
 
 
 def should_torch_compile_mm_encoder(vllm_config: VllmConfig) -> bool:
-    """Callable to be passed to `@support_torch_compile`'s `enable_if` argument."""
-    return vllm_config.compilation_config.compile_mm_encoder
+    """Deprecated: multimodal encoder `torch.compile` support has been
+    deprecated and will be removed in v0.37.0. Always returns `False`."""
+    logger.warning_once(
+        "`should_torch_compile_mm_encoder` is deprecated and will be removed "
+        "in v0.37.0; multimodal encoder `torch.compile` is no longer supported."
+    )
+    return False
 
 
 def ignore_torch_compile(cls: type[_T]) -> type[_T]:

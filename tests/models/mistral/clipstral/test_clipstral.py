@@ -296,8 +296,12 @@ def test_mistral_contrastive_microbatch_chunking() -> None:
 
 def test_clipstral_compile_and_encoder_cudagraph_interfaces() -> None:
     assert issubclass(MistralContrastiveTextModel, TorchCompileWithNoGuardsWrapper)
-    assert issubclass(MistralContrastiveVisionBlock, TorchCompileWithNoGuardsWrapper)
-    assert issubclass(MistralContrastiveTemporalBlock, TorchCompileWithNoGuardsWrapper)
+    assert not issubclass(
+        MistralContrastiveVisionBlock, TorchCompileWithNoGuardsWrapper
+    )
+    assert not issubclass(
+        MistralContrastiveTemporalBlock, TorchCompileWithNoGuardsWrapper
+    )
     assert supports_encoder_cudagraph(MistralContrastiveEmbeddingModel)
 
 

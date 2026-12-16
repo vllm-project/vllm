@@ -49,9 +49,8 @@ class OmniEVIEVisionEncoder(Qwen3_VisionTransformer):
         prefix: str = "",
     ) -> None:
         vllm_config = get_current_vllm_config()
-        for option in ("compile_mm_encoder", "cudagraph_mm_encoder"):
-            if getattr(vllm_config.compilation_config, option):
-                raise ValueError(f"OmniEVIE does not support {option}.")
+        if vllm_config.compilation_config.cudagraph_mm_encoder:
+            raise ValueError("OmniEVIE does not support cudagraph_mm_encoder.")
         super().__init__(vision_config, norm_eps, quant_config, input_norm, prefix)
         self.patch_embed.proj.enable_linear = False
         # The ROCm GELU fallback protects compiled paths. This encoder runs eagerly.

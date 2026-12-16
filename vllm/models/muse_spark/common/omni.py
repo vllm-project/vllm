@@ -205,27 +205,21 @@ class MuseSparkOmniMixin:
                     llm_hidden_size, eps=1e-5, has_weight=False
                 )
 
-            with self._mark_tower_model(vllm_config, "audio"):
-                with set_model_tag("AutoEncoder", is_encoder=True):
-                    self.audio_encoder = AutoEncoder(
-                        latent_channels=audio_config.out_hidden_size,
-                        patch_size=math.prod(audio_config.patch_sizes),
-                        patchify_sizes=tuple(audio_config.patch_sizes),
-                        d_models=tuple(audio_config.hidden_sizes),
-                        n_layers=tuple(audio_config.depths),
-                        kernel_size=audio_config.conv_kernel_size,
-                        mlp_ratio=audio_config.mlp_ratio,
-                        norm_eps=audio_config.rms_norm_eps,
-                        prefix=maybe_prefix(prefix, "audio_encoder"),
-                    )
-                if vllm_config.compilation_config.compile_mm_encoder:
-                    self.audio_encoder._encode_prefill = (  # type: ignore[method-assign]
-                        torch.compile(
-                            self.audio_encoder._encode_prefill,
-                            fullgraph=True,
-                            dynamic=True,
-                        )
-                    )
+            with (
+                self._mark_tower_model(vllm_config, "audio"),
+                set_model_tag("AutoEncoder", is_encoder=True),
+            ):
+                self.audio_encoder = AutoEncoder(
+                    latent_channels=audio_config.out_hidden_size,
+                    patch_size=math.prod(audio_config.patch_sizes),
+                    patchify_sizes=tuple(audio_config.patch_sizes),
+                    d_models=tuple(audio_config.hidden_sizes),
+                    n_layers=tuple(audio_config.depths),
+                    kernel_size=audio_config.conv_kernel_size,
+                    mlp_ratio=audio_config.mlp_ratio,
+                    norm_eps=audio_config.rms_norm_eps,
+                    prefix=maybe_prefix(prefix, "audio_encoder"),
+                )
 
         self._patch_height = vision_config.patch_size
         self._patch_width = vision_config.patch_size

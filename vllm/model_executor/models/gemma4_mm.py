@@ -1238,7 +1238,6 @@ class Gemma4VisionRMSNorm(RMSNorm):
                 weight is None or (weight.device == x.device and weight.is_contiguous())
             )
             and not envs.VLLM_BATCH_INVARIANT
-            and not torch.compiler.is_compiling()
         ):
             impl = ir.ops.rms_norm.impls.get("vllm_c")
             if (

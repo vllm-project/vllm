@@ -2240,7 +2240,7 @@ def _rocm_aiter_fp8_attn_impl(
     output_dtype: torch.dtype,
     scale: float | None = None,
     cu_seqlens: torch.Tensor | None = None,
-    max_seqlen: torch.Tensor | None = None,
+    max_seqlen: int | torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Run AITER FP8 attention for fixed or packed inputs."""
     from aiter import flash_attn_varlen_fp8_pertensor_func
@@ -2250,7 +2250,12 @@ def _rocm_aiter_fp8_attn_impl(
         cu_seqlens = torch.arange(
             0, (batch_size + 1) * q_len, step=q_len, dtype=torch.int32, device=q.device
         )
-    max_seqlen_value = q_len if max_seqlen is None else max_seqlen.item()
+    if max_seqlen is None:
+        max_seqlen_value = q_len
+    elif isinstance(max_seqlen, int):
+        max_seqlen_value = max_seqlen
+    else:
+        max_seqlen_value = max_seqlen.item()
 
     q, k, v = (x.flatten(0, 1) for x in (q, k, v))
     output = flash_attn_varlen_fp8_pertensor_func(
@@ -2268,24 +2273,6 @@ def _rocm_aiter_fp8_attn_impl(
         softmax_scale=scale,
     )
     return output.to(output_dtype).reshape(batch_size, q_len, *output.shape[1:])
-
-
-def _rocm_aiter_fp8_attn_fake(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
-    q_descale: torch.Tensor,
-    k_descale: torch.Tensor,
-    v_descale: torch.Tensor,
-    batch_size: int,
-    output_dtype: torch.dtype,
-    scale: float | None = None,
-    cu_seqlens: torch.Tensor | None = None,
-    max_seqlen: torch.Tensor | None = None,
-) -> torch.Tensor:
-    return torch.empty(
-        (*q.shape[:-1], v.shape[-1]), device=q.device, dtype=output_dtype
-    )
 
 
 def _mhc_delayed_pre_tail(
@@ -3906,14 +3893,6 @@ class rocm_aiter_ops:
                 op_func=rocm_aiter_sparse_attn_indexer,
                 mutates_args=["topk_indices_buffer", "candidate_blocks"],
                 fake_impl=rocm_aiter_sparse_attn_indexer_fake,
-                dispatch_key=current_platform.dispatch_key,
-            )
-
-            direct_register_custom_op(
-                op_name="aiter_fp8_attn_wrapper",
-                op_func=_rocm_aiter_fp8_attn_impl,
-                mutates_args=[],
-                fake_impl=_rocm_aiter_fp8_attn_fake,
                 dispatch_key=current_platform.dispatch_key,
             )
 
@@ -5733,9 +5712,9 @@ class rocm_aiter_ops:
         output_dtype: torch.dtype,
         scale: float | None = None,
         cu_seqlens: torch.Tensor | None = None,
-        max_seqlen: torch.Tensor | None = None,
+        max_seqlen: int | torch.Tensor | None = None,
     ) -> torch.Tensor:
-        return torch.ops.vllm.aiter_fp8_attn_wrapper(
+        return _rocm_aiter_fp8_attn_impl(
             q,
             k,
             v,
