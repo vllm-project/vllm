@@ -25,7 +25,6 @@
 """XPU Qwen3.5 implementation adapted from the NVIDIA eager model."""
 
 from collections.abc import Iterable
-from itertools import islice
 from typing import TYPE_CHECKING, ClassVar, cast
 
 import torch
@@ -108,6 +107,7 @@ from vllm.model_executor.models.utils import (
     maybe_prefix,
     sequence_parallel_chunk,
 )
+from vllm.model_executor.specialized_decode import specialized_decode_layers
 from vllm.models.common.ops.sequence_parallel import (
     is_sequence_parallel_active,
     sp_all_gather,
@@ -463,9 +463,8 @@ class Qwen3_5Model(nn.Module, EagleModelMixin):
             hidden_states = sequence_parallel_chunk(hidden_states)
 
         aux_hidden_states = self._maybe_add_hidden_state([], 0, hidden_states, residual)
-        for layer_idx, layer in enumerate(
-            islice(self.layers, self.start_layer, self.end_layer),
-            start=self.start_layer,
+        for layer_idx, layer in specialized_decode_layers(
+            self, positions, intermediate_tensors
         ):
             hidden_states, residual = layer(
                 positions=positions,
@@ -674,6 +673,9 @@ class Qwen3_5ForCausalLM(Qwen3_5ForCausalLMBase):
 
 
 class Qwen3_5MoeForCausalLM(Qwen3_5ForCausalLMBase, QwenNextMixtureOfExperts):
+    supports_decode_provider = True
+    named_decode_providers_only = True
+
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__(vllm_config=vllm_config, prefix=prefix)
 
@@ -910,6 +912,9 @@ class Qwen3_5_MoeMixtureOfExperts(MixtureOfExperts):
 class Qwen3_5MoeForConditionalGeneration(
     Qwen3_5ForConditionalGeneration, Qwen3_5_MoeMixtureOfExperts
 ):
+    supports_decode_provider = True
+    named_decode_providers_only = True
+
     # For MoE LoRA weights loading
     is_3d_moe_weight: ClassVar[bool] = True
 

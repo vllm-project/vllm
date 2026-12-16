@@ -16,6 +16,8 @@ The contract separates **static gates** (startup admission, fail-fast) from
    ``config_reasons`` are empty. ``"<name>"``: that provider. Nothing fits:
    one ValueError listing every candidate's reasons. Only classes declaring
    ``supports_decode_provider = True`` participate, before weight allocation.
+   Models with an existing ``--monokernel`` path can declare
+   ``named_decode_providers_only = True`` to keep that path unchanged.
    Named providers do not change global kernel flags.
 3. After loading, ``build`` returns an executor and attaches it to the
    backbone via ``attach_executor``. The model uses ``specialized_decode_layers``.
@@ -109,11 +111,11 @@ def _architecture(vllm_config) -> str:
 
 
 def resolve_decode_provider(
-    vllm_config, arch: str | None = None
+    vllm_config, arch: str | None = None, *, named_only: bool = False
 ) -> DecodeProvider | None:
     """Validate an opted-in deployment; the loaded model owns the result."""
     backend = decode_backend(vllm_config)
-    if backend in (AUTO, "stock"):
+    if backend in (AUTO, "stock") or (named_only and backend == LATENCY_SPECIALIZED):
         return None
     arch = arch or _architecture(vllm_config)
     candidates = decode_providers(arch)
