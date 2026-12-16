@@ -426,7 +426,7 @@ impl ModelProcessorSpec for MuseSparkSpec {
 mod tests {
     use serde_json::json;
 
-    use super::super::{lookup_spec, test_helpers::*};
+    use super::super::test_helpers::*;
     use super::*;
     use llm_multimodal::{ImageSize, ModelSpecificValue};
 
