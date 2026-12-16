@@ -109,12 +109,15 @@ def stream_delta_message_generator(
         f"<think>Maybe {TAGGED_CALL}",
         f"<think>First</think><think>{TAGGED_CALL}</think>Done.",
         f"Example:\n```xml\n{TAGGED_CALL}\n```",
+        f"Example:\n\n    {TAGGED_CALL}",
+        f"\t{TAGGED_CALL}",
         f"````markdown\n```xml\n{TAGGED_CALL}\n```\n````",
         f"```xml\nLiteral ``` ticks\n{TAGGED_CALL}\n```",
         f"Use `{TAGGED_CALL}` as an example.",
         'Before<tool_call>{"name":"weather"}</tool_call>After',
         'Before<tool_call>{"name":"weather","arguments":null}</tool_call>After',
         '<tool_call>{"name":"weather","arguments":"invalid"}</tool_call>',
+        "  `<tool_call>[]</tool_call>` <tool_call>[null]</tool_call>  ",
         f"<think>{TAGGED_CALL}</think>" + '{"name":"weather","arguments":{}}',
     ],
 )
@@ -128,7 +131,13 @@ def test_extract_tool_calls_no_tools(xlam_tool_parser, model_output):
 
 
 @pytest.mark.parametrize(
-    ("output", "content"), [("[]", None), ("Done.\n```json\n[]\n```", "Done.")]
+    ("output", "content"),
+    [
+        ("[]", None),
+        ("Done.\n```json\n[]\n```", "Done."),
+        ("<tool_call>[]</tool_call>", ""),
+        ("Done.<tool_call> [ ] </tool_call> Bye.", "Done. Bye."),
+    ],
 )
 def test_empty_call_array(xlam_tool_parser, output, content):
     result = xlam_tool_parser.extract_tool_calls(output, request=None)
@@ -137,12 +146,25 @@ def test_empty_call_array(xlam_tool_parser, output, content):
     assert result.content == content
 
 
+def test_empty_tagged_array_with_legacy_calls(xlam_tool_parser):
+    prefix = "Done.<tool_call>[]</tool_call>"
+    output = prefix + '[TOOL_CALLS][{"name":"time","arguments":{}}]'
+    result = xlam_tool_parser.extract_tool_calls(output, request=None)
+    assert result.content == prefix
+    (call,) = result.tool_calls
+    assert call.function.name == "time"
+
+
 @pytest.mark.parametrize(
     "prefix",
     [
         r"Use \` for inline code. ",
         "Use the ` character. ",
         f"~~~~xml\n{TAGGED_CALL}\n~~~~~\n",
+        f"    {TAGGED_CALL}\n",
+        f"Example:\n\n    output:\n\t{TAGGED_CALL}\n",
+        "Checking.\n    ",
+        "Checking.\n\n   ",
     ],
 )
 def test_tagged_array_after_markdown(xlam_tool_parser, prefix):

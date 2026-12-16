@@ -127,15 +127,19 @@ class xLAMToolParser(ToolParser):
         # If no tool calls found, return the original output as content
         return model_output, None
 
-    _fence_start = r"^ {0,3}(?P<fence>`{3,}+(?=[^`\n]*$)|~{3,})"
+    _code_blocks = (
+        r"^ {0,3}(?P<fence>`{3,}+(?=[^`\n]*$)|~{3,})"
+        # Indented code cannot interrupt a paragraph.
+        r"|(?:\A|^[ \t]*\r?\n)(?:(?: {4}| {0,3}\t)[^\n]*\n?)+"
+    )
     _tagged_blocks = re.compile(
-        _fence_start + r"|<think>.*?(?:</think>|\Z)|</think>"
+        _code_blocks + r"|<think>.*?(?:</think>|\Z)|</think>"
         r"|\\[\\`]|(?P<ticks>`+)|(?P<tag><tool_call>)\s*",
         re.DOTALL | re.MULTILINE,
     )
     _fence_ends = re.compile(r"^ {0,3}(`{3,}+|~{3,}+)[ \t]*\r?$", re.MULTILINE)
     _inline_markers = re.compile(
-        _fence_start + r"|^[ \t]*\r?$|(?P<ticks>`+)", re.MULTILINE
+        _code_blocks + r"|^[ \t]*\r?$|(?P<ticks>`+)", re.MULTILINE
     )
 
     @classmethod
@@ -202,13 +206,18 @@ class xLAMToolParser(ToolParser):
             pos = end.end()
             items = data if isinstance(data, list) else [data]
             valid = [item for item in items if self._valid_tagged_call(item)]
-            if not valid:
+            if items and not valid:
                 continue
             calls.extend(valid)
             content.append(model_output[start : match.start()])
             start = pos
+        if not content:
+            return model_output, calls
         content.append(model_output[start:])
-        return "".join(content).strip(), calls
+        text = "".join(content)
+        if re.match(self._code_blocks, text, re.MULTILINE):
+            return text.rstrip(), calls
+        return text.strip(), calls
 
     def extract_tool_calls(
         self, model_output: str, request: ChatCompletionRequest
@@ -217,17 +226,17 @@ class xLAMToolParser(ToolParser):
         Extract tool calls from a complete model output.
         """
         try:
+            content: str | None = model_output
             tool_calls_data = []
             if "<tool_call>" in model_output:
                 content, tool_calls_data = self._parse_tagged_calls(model_output)
             if not tool_calls_data:
-                content, payload = self.preprocess_model_output(
+                legacy_content, payload = self.preprocess_model_output(
                     model_output, include_xml=False
                 )
-                tool_calls_data = json.loads(payload) if payload else []
-                if not isinstance(tool_calls_data, list):
-                    content = model_output
-                    tool_calls_data = []
+                data = json.loads(payload) if payload else None
+                if isinstance(data, list):
+                    content, tool_calls_data = legacy_content, data
 
             tool_calls: list[ToolCall] = []
 

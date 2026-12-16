@@ -101,11 +101,8 @@ async def test_derender_chat_roundtrip(client):
 
 
 def test_derender_xlam_single_tagged_call(tokenizer):
-    text = (
-        'Checking.<tool_call>{"name":"get_weather","arguments":{"city":"Dallas"}}'
-        "</tool_call>"
-    )
-    ids = tokenizer.encode(text, add_special_tokens=False)
+    tag = '<tool_call>{"name":"get_weather","arguments":{"city":"Dallas"}}</tool_call>'
+    example = f"Here is an example:\n\n    {tag}"
     args = [
         "--enforce-eager",
         "--enable-scale-out",
@@ -113,7 +110,9 @@ def test_derender_xlam_single_tagged_call(tokenizer):
         "--tool-call-parser",
         "xlam",
     ]
-    with RemoteOpenAIServer(MODEL_NAME, args) as server:
+
+    def derender(server: RemoteOpenAIServer, text: str) -> dict:
+        ids = tokenizer.encode(text, add_special_tokens=False)
         response = httpx.post(
             server.url_for("v1/chat/completions/derender"),
             json={
@@ -128,13 +127,21 @@ def test_derender_xlam_single_tagged_call(tokenizer):
             },
             timeout=30,
         )
-    assert response.status_code == 200, response.text
-    choice = response.json()["choices"][0]
+        assert response.status_code == 200, response.text
+        return response.json()["choices"][0]
+
+    with RemoteOpenAIServer(MODEL_NAME, args) as server:
+        choice = derender(server, f"Checking.{tag}")
+        literal = derender(server, example)
+
     assert choice["finish_reason"] == "tool_calls"
     assert choice["message"]["content"] == "Checking."
     (call,) = choice["message"]["tool_calls"]
     assert call["function"]["name"] == "get_weather"
     assert json.loads(call["function"]["arguments"]) == {"city": "Dallas"}
+    assert literal["finish_reason"] == "stop"
+    assert literal["message"]["content"] == example
+    assert not literal["message"].get("tool_calls")
 
 
 @pytest.mark.asyncio
