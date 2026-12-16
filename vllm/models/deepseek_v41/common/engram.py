@@ -925,7 +925,7 @@ class DPSharedEngramStorage:
             return tensor, gpu_view, file
 
     @staticmethod
-    def share_shm_table(
+    def share_shm_table(  # unref: ignore[unused-method]
         num_bytes: int, group: GroupCoordinator
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Map and register one /dev/shm file across a node-local DP group.

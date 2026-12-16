@@ -76,7 +76,6 @@ class _MappedHostPack:
         self, fd: SharedFileDescriptor, pack_size: int, device_index: int
     ) -> None:
         self.device_index = device_index
-        self.pack_size = pack_size
         self.mapping: mmap.mmap | None = mmap.mmap(
             fd.fileno(), pack_size, flags=mmap.MAP_PRIVATE
         )
