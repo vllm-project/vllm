@@ -170,6 +170,7 @@ fn media_settings_to_proto(info: &MultimodalModelInfo) -> pb::MediaSettings {
         config_patches_json: (info.config_patches(modality).into_iter().flatten())
             .map(|(file, patch)| (file.clone(), patch.to_string()))
             .collect(),
+        spec_patch_json: "{}".to_owned(),
         ..Default::default()
     };
     let mut video = modality_settings(MmModality::Video);

@@ -3069,6 +3069,7 @@ async fn control_reports_media_settings_beyond_the_checkpoint() {
                         },
                         stages: [],
                         inexact: false,
+                        spec_patch_json: "{}",
                     },
                 ),
                 video: Some(
@@ -3078,6 +3079,7 @@ async fn control_reports_media_settings_beyond_the_checkpoint() {
                         },
                         stages: [],
                         inexact: false,
+                        spec_patch_json: "{}",
                     },
                 ),
                 audio: Some(
@@ -3087,6 +3089,7 @@ async fn control_reports_media_settings_beyond_the_checkpoint() {
                         },
                         stages: [],
                         inexact: false,
+                        spec_patch_json: "{}",
                     },
                 ),
             },

@@ -125,6 +125,9 @@ message ModalitySettings {
   // True when the token count depends on something these settings do not
   // state.
   bool inexact = 3;
+  // A JSON merge patch (RFC 7396) on the serialized processor spec, for
+  // values that no checkpoint file holds.
+  string spec_patch_json = 4;
 }
 
 message MediaStage {
