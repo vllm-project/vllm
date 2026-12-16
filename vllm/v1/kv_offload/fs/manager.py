@@ -52,7 +52,9 @@ class FSOffloadingManager(OffloadingManager):
         self._index: OrderedDict[OffloadKey, None] = OrderedDict()
         # Keys whose store is in flight; their files may be incomplete.
         self._storing: set[OffloadKey] = set()
-        self._fs_lookup = FsAsyncLookupManager(file_mapper, tier_type="fs")
+        self._fs_lookup = FsAsyncLookupManager(
+            file_mapper, tier_type="fs", all_ranks=True
+        )
 
     def _remember(self, key: OffloadKey) -> None:
         self._index[key] = None
@@ -103,6 +105,7 @@ class FSOffloadingManager(OffloadingManager):
         req_context: ReqContext,
         *,
         trigger: StoreTrigger,
+        drain: bool = False,
     ) -> PrepareStoreOutput | None:
         keys_to_store = [
             k for k in keys if k not in self._index and k not in self._storing
@@ -140,6 +143,12 @@ class FSOffloadingManager(OffloadingManager):
                     trigger=transfer.trigger,
                     success=transfer.success,
                 )
+            elif not transfer.success:
+                # Forget keys whose files could not be read, so later requests
+                # miss and store them again instead of repeating the load.
+                for key in transfer.keys:
+                    self._index.pop(key, None)
+                self._fs_lookup.mark_miss(transfer.keys)
         return StepResult()
 
     @override

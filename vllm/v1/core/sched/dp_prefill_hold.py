@@ -588,7 +588,7 @@ class PrefillHold:
         num_prefill_tokens = sched.prefill_estimator.num_prefill_tokens
         # Free KV blocks if the last release stopped for lack of them.
         free = (
-            sched.kv_cache_manager.block_pool.get_num_free_blocks()
+            sched.kv_cache_manager.get_num_free_blocks()
             - sched._inflight_prefill_reserved_blocks()
             if sched.prefill_kv_stopped
             else None

@@ -12,7 +12,6 @@ from vllm.distributed.kv_events import MEDIUM_GPU, KVCacheEvent
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.kv_cache_coordinator import (
-    HybridKVCacheCoordinator,
     _validate_prefix_cache_retention_interval,
 )
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
@@ -643,10 +642,6 @@ class _CoordinatorFacade:
         return self._materialize_view(view), tuple(hit_lengths)
 
 
-class _HybridCoordinatorFacade(_CoordinatorFacade, HybridKVCacheCoordinator):
-    """Subclass of `HybridKVCacheCoordinator` for connectors that check it."""
-
-
 class _BlockPoolFacade:
     def __init__(
         self,
@@ -854,7 +849,12 @@ class RustKVCacheManager:
             return False
         groups = kv_cache_config.kv_cache_groups
         return not any(g.host_resident for g in groups) and all(
-            g.manager_cls in _SUPPORTED_MANAGER_CLASSES for g in groups
+            g.manager_cls in _SUPPORTED_MANAGER_CLASSES
+            and not (
+                isinstance(g.manager_config.params, SlidingWindowManager.Params)
+                and not g.manager_config.params.same_step_hits
+            )
+            for g in groups
         )
 
     def __init__(
@@ -905,12 +905,12 @@ class RustKVCacheManager:
         self.max_model_len = max_model_len
         self.block_size = scheduler_block_size
         self._hash_block_size = hash_block_size
-        self.group_block_sizes = effective_block_sizes
-        self._raw_group_block_sizes = [g.block_size for g in groups]
+        self._enable_partial_hash_hits = enable_partial_hash_hits
+        self.group_block_sizes: tuple[int, ...] = tuple(effective_block_sizes)
         self._num_groups = len(groups)
         self.num_kv_cache_groups = self._num_groups
         self._group_clips_computed = tuple(
-            all(isinstance(spec, AttentionSpec) for spec in g.distinct_specs)
+            all(isinstance(spec, AttentionSpec) for spec in g.kv_cache_specs.values())
             and not issubclass(g.manager_cls, CrossAttentionManager)
             for g in groups
         )
@@ -966,12 +966,7 @@ class RustKVCacheManager:
             metrics_collector=metrics_collector,
         )
         self.empty_kv_cache_blocks._block_lookup = self.block_pool.blocks
-        coordinator_cls = (
-            _HybridCoordinatorFacade
-            if enable_caching and self._num_groups > 1
-            else _CoordinatorFacade
-        )
-        self.coordinator: _CoordinatorFacade = coordinator_cls(
+        self.coordinator = _CoordinatorFacade(
             self,
             groups,
             effective_block_sizes,
@@ -1083,6 +1078,11 @@ class RustKVCacheManager:
                 )
             elif mgr_cls is DFlashSlidingWindowManager:
                 assert isinstance(params, DFlashSlidingWindowManager.Params)
+                if not params.same_step_hits:
+                    raise ValueError(
+                        "The Rust KV cache manager does not support "
+                        "same_step_hits=False."
+                    )
                 cfg = _NativeManagerConfig.dflash_sliding_window(
                     eff_bs,
                     params.sliding_window,
@@ -1093,6 +1093,11 @@ class RustKVCacheManager:
                 )
             elif mgr_cls is SlidingWindowManager:
                 assert isinstance(params, SlidingWindowManager.Params)
+                if not params.same_step_hits:
+                    raise ValueError(
+                        "The Rust KV cache manager does not support "
+                        "same_step_hits=False."
+                    )
                 cfg = _NativeManagerConfig.sliding_window(
                     eff_bs,
                     params.sliding_window,
@@ -1189,6 +1194,37 @@ class RustKVCacheManager:
     def usage(self) -> float:
         return self._core.usage
 
+    def get_num_free_blocks(self) -> int:
+        return self._core.num_free_blocks
+
+    @property
+    def hash_block_size(self) -> int:
+        return self._hash_block_size
+
+    @property
+    def enable_partial_hash_hits(self) -> bool:
+        return self._enable_partial_hash_hits
+
+    def get_request_remaining_blocks(
+        self, request: Request, num_extra_tokens: int = 0
+    ) -> int:
+        full_num_tokens = min(request.num_tokens, self.max_model_len)
+        return self._core.get_num_blocks_to_allocate(
+            request.request_id,
+            full_num_tokens + num_extra_tokens,
+            full_num_tokens,
+            0,
+            request.num_computed_tokens,
+            request.num_computed_tokens,
+            None,
+            max(request.num_prompt_tokens, request.num_tokens - 1),
+            request.num_prompt_tokens,
+            True,
+        )
+
+    def has_cached_block(self, block_hash: BlockHash, group_id: int) -> bool:
+        return self._core.get_cached_block(block_hash, [group_id]) is not None
+
     def prefix_cache_lookup_enabled(self, request: Request) -> bool:
         return self.enable_caching and request.prefix_cache_hit_limit != 0
 
@@ -1197,6 +1233,19 @@ class RustKVCacheManager:
             return 0
         max_len = max(0, request.num_tokens - 1)
         return self._core.probe_prefix(request.block_hashes, max_len) if max_len else 0
+
+    def get_num_cached_tokens_per_group(self, request: Request) -> tuple[int, ...]:
+        if not self.prefix_cache_lookup_enabled(request) or not request.block_hashes:
+            return (0,) * self._num_groups
+        max_len = max(0, request.num_tokens - 1)
+        if not max_len:
+            return (0,) * self._num_groups
+        if self._num_groups > 1:
+            _, per_group_hits = self._core.match_prefix_per_group(
+                request.block_hashes, max_len
+            )
+            return tuple(per_group_hits)
+        return (self._core.probe_prefix(request.block_hashes, max_len),)
 
     def extend_cached_prefix(self, request: Request, num_tokens: int) -> int:
         if not self.enable_caching or request.prefix_cache_hit_limit == 0:
@@ -1328,6 +1377,23 @@ class RustKVCacheManager:
         blocks = self.block_pool.blocks
         return [blocks[bid] for bid in block_ids]
 
+    def free_blocks(self, blocks: Iterable[KVCacheBlock]) -> None:
+        block_ids = [block.block_id for block in blocks if not block.is_null]
+        if block_ids:
+            self._core.free_block_ids(block_ids, False)
+
+    def touch_block_ids(self, block_ids: Iterable[int]) -> None:
+        ids = [bid for bid in block_ids if bid != 0]
+        if ids:
+            self._core.touch_block_ids(ids)
+            if self._has_post_hooks:
+                self._flush_post_hooks()
+
+    def free_block_ids(self, block_ids: Iterable[int]) -> None:
+        ids = [bid for bid in block_ids if bid != 0]
+        if ids:
+            self._core.free_block_ids(ids, False)
+
     def remove_skipped_blocks(
         self,
         request_id: str,
@@ -1354,7 +1420,7 @@ class RustKVCacheManager:
             group[: cdiv(num_computed_tokens, block_size)] if clip else group
             for group, block_size, clip in zip(
                 self._core.get_block_ids(request_id),
-                self._raw_group_block_sizes,
+                self.group_block_sizes,
                 self._group_clips_computed,
                 strict=True,
             )
@@ -1517,6 +1583,9 @@ class RustKVCacheManager:
     def new_step_starts(self) -> None:
         self._core.new_step_starts()
 
+    def defers_hit(self, new_computed_blocks: KVCacheBlocks) -> bool:
+        return False
+
 
 def create_rust_kv_cache_manager(
     **kwargs: Any,
@@ -1533,10 +1602,22 @@ def create_rust_kv_cache_manager(
                 (
                     f"{g.manager_cls.__name__}(host_resident)"
                     if g.host_resident
-                    else g.manager_cls.__name__
+                    else (
+                        f"{g.manager_cls.__name__}(same_step_hits=False)"
+                        if isinstance(
+                            g.manager_config.params, SlidingWindowManager.Params
+                        )
+                        and not g.manager_config.params.same_step_hits
+                        else g.manager_cls.__name__
+                    )
                 )
                 for g in kv_cache_config.kv_cache_groups
-                if g.host_resident or g.manager_cls not in _SUPPORTED_MANAGER_CLASSES
+                if g.host_resident
+                or g.manager_cls not in _SUPPORTED_MANAGER_CLASSES
+                or (
+                    isinstance(g.manager_config.params, SlidingWindowManager.Params)
+                    and not g.manager_config.params.same_step_hits
+                )
             }
         )
         if enable_kv_cache_events:

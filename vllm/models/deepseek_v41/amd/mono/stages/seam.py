@@ -27,10 +27,12 @@ import math
 
 import flydsl.expr as fx
 from aiter.ops.flydsl.kernels import buffer_ops as bo
+from aiter.ops.flydsl.kernels.dpp_utils import update_dpp_i32
 from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr import math as fmath
 from flydsl.expr.typing import T
 
+from vllm.models.deepseek_v41.amd.mono.common.mx import udiv, umod
 from vllm.models.deepseek_v41.amd.mono.common.ops import (
     batched_rounds,
     bf2_f32,
@@ -48,7 +50,7 @@ from vllm.models.deepseek_v41.amd.mono.common.ops import (
     traced,
 )
 from vllm.models.deepseek_v41.amd.mono.common.plan import THREADS, WAVES, pair_layout
-from vllm.models.deepseek_v41.amd.mono.common.sync import preg
+from vllm.models.deepseek_v41.amd.mono.common.sync import dense_poll, dense_put, preg
 from vllm.models.deepseek_v41.amd.mono.stages.gemv import (
     ld_bf,
     ld_f32,
@@ -70,6 +72,7 @@ LOG2E = 1.0 / math.log(2.0)
 COLS = 32  # hidden columns a slice task
 SLICES = HIDDEN // COLS  # 160
 KT = HC * COLS  # projection columns a slice task
+RL_STRIDE = KT + 1  # odd LDS row stride of `rl` / `fl`: no bank conflicts
 PART = MIX + 1  # a slice's partials a token: the mixes, then the sum of squares
 GATE_BLOCK = 8  # slices a gate thread sums
 
@@ -90,6 +93,18 @@ def attn_peer_bytes(tokens: int, tp: int) -> int:
 
 def attn_region_pair(src, t, s, col):
     return (src * s + t) * (HIDDEN // 2) + col // 2
+
+
+def dense_pair(src, t, s, col):
+    """Word of a tag-free region (`common.sync.dense_put`): `[source
+    rank][16-column group][token][8 words]`, so the 8 lanes of a wo_b / down
+    task and the next tokens' lanes push 512 B of contiguous lines."""
+    return (
+        src * s * (HIDDEN // 2)
+        + udiv(col, 16) * (s * 8)
+        + t * 8
+        + udiv(umod(col, 16), 2)
+    )
 
 
 def fma(a, b, c):
@@ -129,10 +144,21 @@ def slice_input(c, task, idx):
         for d in range_constexpr(2):
             acc = fx.Float32(0.0)
             for h in range_constexpr(HC):
-                rb = fx.ptr_load(rl + (t * KT + h * COLS + cc + d))
+                rb = fx.ptr_load(rl + (rl_row(c, t) + h * COLS + cc + d))
                 acc = acc + ld_f32(a["pre_in"], t * HC + h) * rb
             outs.append(acc)
         c["put_bf"](c["lin"], t * HIDDEN + c0 + cc, outs)
+
+
+def rl_row(c, t):
+    """Offset of row t of the LDS `rl` or `fl` (row stride `c["rls"]`)."""
+    return t * c.get("rls", KT)
+
+
+def fl_at(c, e):
+    """Offset of element e of the flat `[MIX][KT]` fn weights in `fl`."""
+    stride = c.get("rls", KT)
+    return e if stride == KT else (e // KT) * stride + e % KT
 
 
 def slice_at(c0, e):
@@ -169,7 +195,7 @@ def slice_row(c, c0, e, got):
         # mix projection all read
         v = bf16_round(fma(cm[HC - 1], r[HC - 1], v))
     bo.buffer_store(v.to(fx.BFloat16), rsrc(a["res_out"]), (t * HC + o) * HIDDEN + col)
-    fx.ptr_store(v, c["rl"] + (t * KT + o * COLS + e % COLS))
+    fx.ptr_store(v, c["rl"] + (rl_row(c, t) + o * COLS + e % COLS))
 
 
 @traced
@@ -195,7 +221,7 @@ def stage_slice(c, task):
             # bf16(fn - hi): their sum, exact in fp32, is the weight it applies
             f = ld_f32(a["hc_fn"], j * K_MIX + o * HIDDEN + c0 + e % COLS)
             hi = bf16_round(f)
-            fx.ptr_store(hi + bf16_round(f - hi), fl + e)
+            fx.ptr_store(hi + bf16_round(f - hi), fl + fl_at(c, e))
     gpu.barrier()
     # the layer input: bf16 R_new of the four streams by the incoming pre-mix,
     # products rounded, summed in order (the Triton collapse, no contraction);
@@ -205,8 +231,8 @@ def stage_slice(c, task):
     # sum of squares: token t on wave t % WAVES, two columns a lane
     for t in range_constexpr(s):
         if wave == t % WAVES:
-            x0 = fx.ptr_load(rl + (t * KT + 2 * lane))
-            x1 = fx.ptr_load(rl + (t * KT + 2 * lane + 1))
+            x0 = fx.ptr_load(rl + (rl_row(c, t) + 2 * lane))
+            x1 = fx.ptr_load(rl + (rl_row(c, t) + 2 * lane + 1))
             sq = butterfly(x0 * x0 + x1 * x1, (32, 16, 8, 4, 2, 1))
             if lane == 0:
                 c["put"](c["pmix"], (task * s + t) * PART + MIX, sq)
@@ -226,10 +252,10 @@ def slice_mix(c, task, t0, n):
     cs = [fx.Vector.filled(4, 0.0, fx.Float32) for _ in range(2)]
     for kk in range_constexpr(kw // 4):
         colk = wave * kw + lane // 16 + 4 * kk
-        b = fx.ptr_load(rl + (tok * KT + colk))
+        b = fx.ptr_load(rl + (rl_row(c, tok) + colk))
         for h in range_constexpr(2):
             row = h * 16 + lane % 16
-            av = fx.ptr_load(fl + (fx.min(row, MIX - 1) * KT + colk))
+            av = fx.ptr_load(fl + (rl_row(c, fx.min(row, MIX - 1)) + colk))
             av = (row < MIX).select(av, fx.Float32(0.0))
             ops = rocdl._split_mfma_operands([av, b, cs[h], 0, 0, 0])
             cs[h] = fx.Vector(rocdl.mfma_f32_16x16x4f32(T.vec(4, T.f32), *ops).result)
@@ -259,6 +285,19 @@ def fused_mixes(words):
 
 
 @traced
+def stage_fl(c, fs):
+    """The fn weights `fs` (this thread's elements of `[MIX][KT]`) as bf16 hi +
+    lo to the LDS `fl`."""
+    tid = c["tid"]
+    for i in range_constexpr(len(fs)):
+        if tid + THREADS * i < MIX * KT:
+            hi = bf16_round(fs[i])
+            fx.ptr_store(
+                hi + bf16_round(fs[i] - hi), c["fl"] + fl_at(c, tid + THREADS * i)
+            )
+
+
+@traced
 def stage_reduce_slice(c, task, reduce=True):
     """`stage_reduce` then `stage_slice` (fold), the same values (tuned
     builds; `reduce` False: K1's seam, its pend row for the TP partials). A
@@ -271,11 +310,17 @@ def stage_reduce_slice(c, task, reduce=True):
     n = s * COLS // QUAD
     assert n <= THREADS
     fused = c.get("fused")
+    dense = c.get("dense_own")
     fs = []
     for i in range_constexpr(-(-MIX * KT // THREADS)):
         e = fx.min(tid + THREADS * i, MIX * KT - 1)
         j, o = e // KT, (e % KT) // COLS
         fs.append(ld_f32(a["hc_fn"], j * K_MIX + o * HIDDEN + c0 + e % COLS))
+    # the fn weights as bf16 hi + lo (exact sum in fp32); with `early_fl`
+    # staged while the TP partials are in flight
+    early = reduce and c.get("early_fl", False)
+    if const_expr(early):
+        stage_fl(c, fs)
     idx = fx.min(tid, n - 1)
     t = idx // (COLS // QUAD)
     col = c0 + QUAD * (idx % (COLS // QUAD))
@@ -296,23 +341,29 @@ def stage_reduce_slice(c, task, reduce=True):
         prev = ld_vec(a["pre_in"], t * HC, 4, True)
         if const_expr(reduce):
             if tid < n:
-                own = preg(c["sym"], 0, "attn")
-                ws = [
-                    (own, attn_region_pair(src, t, s, col), 2)
-                    for src in range(c["d"].tp)
-                ]
-                reduce_slice_quad(c, task, t, col, c["poll"](ws), rw, cmv, postv, prev)
+                if const_expr(dense is not None):
+                    ws = dense_poll(
+                        [
+                            (dense, dense_pair(src, t, s, col), 2)
+                            for src in range(c["d"].tp)
+                        ]
+                    )
+                else:
+                    own = preg(c["sym"], 0, "attn")
+                    ws = c["poll"](
+                        [
+                            (own, attn_region_pair(src, t, s, col), 2)
+                            for src in range(c["d"].tp)
+                        ]
+                    )
+                reduce_slice_quad(c, task, t, col, ws, rw, cmv, postv, prev)
         else:
             # K1: the owed post's sublayer output is the caller's ``pend`` row
             pw = ld_vec(a["pend"], (t * HIDDEN + col) // 2, 2)
             if tid < n:
                 reduce_slice_quad(c, task, t, col, None, rw, cmv, postv, prev, pw)
-    # the fn weights as the original's two bf16 MFMAs take them: hi = bf16(fn),
-    # lo = bf16(fn - hi), their sum exact in fp32
-    for i in range_constexpr(len(fs)):
-        if tid + THREADS * i < MIX * KT:
-            hi = bf16_round(fs[i])
-            fx.ptr_store(hi + bf16_round(fs[i] - hi), c["fl"] + (tid + THREADS * i))
+    if const_expr(not early):
+        stage_fl(c, fs)
     gpu.barrier()
     slice_rest(c, task)
 
@@ -351,7 +402,7 @@ def reduce_slice_quad(c, task, t, col, ws, rw, cmv, postv, prev, pw=None, out=No
             for h in range_constexpr(1, HC - 1):
                 v = v + cm[h] * r[h][k]
             v = bf16_round(fma(cm[HC - 1], r[HC - 1][k], v))
-            fx.ptr_store(v, rl + (t * KT + o * COLS + cc + k))
+            fx.ptr_store(v, rl + (rl_row(c, t) + o * COLS + cc + k))
             vs.append(v)
         w = [bf16_pair(vs[2 * m], vs[2 * m + 1]).bitcast(fx.Int32) for m in range(2)]
         at = ((t * HC + o) * HIDDEN + col) // 2
@@ -374,8 +425,8 @@ def slice_rest(c, task):
     rl = c["rl"]
     for t in range_constexpr(s):
         if wave == t % WAVES:
-            x0 = fx.ptr_load(rl + (t * KT + 2 * lane))
-            x1 = fx.ptr_load(rl + (t * KT + 2 * lane + 1))
+            x0 = fx.ptr_load(rl + (rl_row(c, t) + 2 * lane))
+            x1 = fx.ptr_load(rl + (rl_row(c, t) + 2 * lane + 1))
             sq = butterfly(x0 * x0 + x1 * x1, (32, 16, 8, 4, 2, 1))
             if lane == 0:
                 c["put"](c["pmix"], (task * s + t) * PART + MIX, sq)
@@ -405,10 +456,10 @@ def slice_mix_all(c, task):
         cs = [fx.Vector.filled(4, 0.0, fx.Float32) for _ in range(2)]
         for kk in range_constexpr(kw // 4):
             colk = wave * kw + lane // 16 + 4 * kk
-            b = fx.ptr_load(rl + (tok * KT + colk))
+            b = fx.ptr_load(rl + (rl_row(c, tok) + colk))
             for h in range_constexpr(2):
                 row = h * 16 + lane % 16
-                av = fx.ptr_load(fl + (fx.min(row, MIX - 1) * KT + colk))
+                av = fx.ptr_load(fl + (rl_row(c, fx.min(row, MIX - 1)) + colk))
                 av = (row < MIX).select(av, fx.Float32(0.0))
                 ops = rocdl._split_mfma_operands([av, b, cs[h], 0, 0, 0])
                 cs[h] = fx.Vector(
@@ -450,6 +501,30 @@ def _col(v, lane, q):
     return lane_f32(v, 8 + 4 * q + (lane - 8) % 4)
 
 
+def _perm(v, ctrl):
+    x = v.bitcast(fx.Int32)
+    return fx.Int32(update_dpp_i32(x, x, ctrl, 0xF, 0xF, False)).bitcast(fx.Float32)
+
+
+def _rows(v, lane, dpp):
+    """The four elements of this lane's comb row, in the sum's order. `dpp`: the
+    comb on lanes 0..15 at lane 4 r + c, a row's elements lanes ^ 1 / 2 / 3, read by
+    DPP (VALU latency) instead of ds_bpermute round trips. Each sum's two pairs are
+    those of the lane-gather form with the operands of an add swapped: bit-exact."""
+    if const_expr(dpp):
+        return [v, _perm(v, 0xB1), _perm(v, 0x4E), _perm(v, 0x1B)]
+    return [_row(v, lane, q) for q in range(4)]
+
+
+def _cols(v, lane, dpp):
+    """`_rows` for the column: lanes ^ 4 / 8 / 12 (row_ror 4 / 8 / 12)."""
+    if const_expr(dpp):
+        r4, r8, r12 = _perm(v, 0x124), _perm(v, 0x128), _perm(v, 0x12C)
+        even = (lane % 8) < 4
+        return [v, even.select(r12, r4), r8, even.select(r4, r12)]
+    return [_col(v, lane, q) for q in range(4)]
+
+
 @traced
 def stage_gate(c, t):
     """Token t's 160 slices, in slice order, -> post / comb / next pre."""
@@ -458,6 +533,7 @@ def stage_gate(c, t):
     a = c["args"]
     groups = SLICES // GATE_BLOCK  # 20
     fmix = c.get("fmix")
+    dpp = c.get("gate_dpp", False)
     if tid < groups * PART:
         g = tid // PART
         j = tid % PART
@@ -505,24 +581,28 @@ def stage_gate(c, t):
                     t * HC + lane - HC,
                 )
         cv = fma(v, sc[2], base)
-        row = [_row(cv, lane, q) for q in range(4)]
+        if const_expr(dpp):
+            cv = lane_f32(cv, lane % 16 + 8)
+        row = _rows(cv, lane, dpp)
         # Triton's exp: exp2 of (x - max) log2(e)
         m = fx.max(fx.max(row[0], row[1]), fx.max(row[2], row[3]))
         cv = hw_exp2((cv - m) * fx.Float32(LOG2E))
         # fast_dividef is x rcp(y); its first "+ eps" contracts into the fma
-        row = [_row(cv, lane, q) for q in range(4)]
+        row = _rows(cv, lane, dpp)
         cv = fma(cv, hw_rcp((row[0] + row[1]) + (row[2] + row[3])), fx.Float32(HC_EPS))
-        col = [_col(cv, lane, q) for q in range(4)]
+        col = _cols(cv, lane, dpp)
         cv = cv * hw_rcp(((col[0] + col[1]) + (col[2] + col[3])) + fx.Float32(HC_EPS))
         for _ in range_constexpr(SINKHORN - 1):
-            row = [_row(cv, lane, q) for q in range(4)]
+            row = _rows(cv, lane, dpp)
             cv = cv * hw_rcp(
                 ((row[0] + row[1]) + (row[2] + row[3])) + fx.Float32(HC_EPS)
             )
-            col = [_col(cv, lane, q) for q in range(4)]
+            col = _cols(cv, lane, dpp)
             cv = cv * hw_rcp(
                 ((col[0] + col[1]) + (col[2] + col[3])) + fx.Float32(HC_EPS)
             )
+        if const_expr(dpp):
+            cv = lane_f32(cv, (lane + 8) % 16)
         if (lane >= 2 * HC) & (lane < MIX):
             bo.buffer_store(cv, rsrc(a["comb_out"]), t * HC * HC + lane - 2 * HC)
         if const_expr(fmix is not None):
@@ -550,13 +630,15 @@ def stage_norm(c, t, store, tail_barrier=True):
         # on it), then the three chunks' pairs in one poll batch: one round trip
         at = [fx.min(cols[ch], HIDDEN - 8) for ch in range(3)]
         wv = [ld_vec(a["norm_w"], at[ch] // 2, 4) for ch in range(3)]
-        got = c["poll"](
+        # (16 B two-pair loads: 6 a batch, not 12; the same words)
+        got2 = c["poll"](
             [
-                (c["lin"], (t * HIDDEN + at[ch]) // 2 + k, 1)
+                (c["lin"], (t * HIDDEN + at[ch]) // 2 + 2 * h, 2)
                 for ch in range(3)
-                for k in range(4)
+                for h in range(2)
             ]
         )
+        got = [[w] for pair in got2 for w in pair]
     for ch in range_constexpr(3):
         base = t * HIDDEN + fx.min(cols[ch], HIDDEN - 8)
         if const_expr(c["tuned"]):
@@ -631,6 +713,7 @@ def stage_push(c, task, part):
     unreduced output) at this slice's 32 columns, every token, to every rank's
     ATTN region: the pairs `stage_reduce` polls, as the bits vLLM wrote."""
     s, tid, tp = c["S"], c["tid"], c["d"].tp
+    dense = c.get("dense_peers")
     for pas in range_constexpr(0, s * COLS // 2, THREADS):
         idx = plus(pas, tid)
         if idx < s * COLS // 2:
@@ -639,6 +722,12 @@ def stage_push(c, task, part):
             w = bo.buffer_load(
                 rsrc(part), (t * HIDDEN + col) // 2, vec_width=1, dtype=T.i32
             )
-            pair = attn_region_pair(c["rank"], t, s, col)
+            if const_expr(dense is not None):
+                pair = dense_pair(c["rank"], t, s, col)
+            else:
+                pair = attn_region_pair(c["rank"], t, s, col)
             for p in range_constexpr(tp):
-                c["put_words"](preg(c["peer_addr"](p), 0, "attn"), pair, [w])
+                if const_expr(dense is not None):
+                    dense_put(dense[p], pair, [w])
+                else:
+                    c["put_words"](preg(c["peer_addr"](p), 0, "attn"), pair, [w])

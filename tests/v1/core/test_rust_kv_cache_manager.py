@@ -25,10 +25,9 @@ from tests.v1.core.test_prefix_caching import (
 from tests.v1.core.utils import create_requests, create_scheduler
 from vllm.config import CacheConfig, ModelConfig, SchedulerConfig, VllmConfig
 from vllm.utils.hashing import sha256
-from vllm.v1.core.kv_cache_coordinator import HybridKVCacheCoordinator
 from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
-from vllm.v1.core.kv_cache_utils import init_none_hash
+from vllm.v1.core.kv_cache_utils import BlockHash, init_none_hash
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.sched.scheduler import Scheduler
@@ -376,6 +375,7 @@ def test_rust_hybrid_mamba_manager_matches_public_state_lifecycle(
         num_blocks=256,
         spec_types=["full", *(["mamba"] * mamba_group_count)],
     )
+    config.needs_kv_cache_zeroing = True
 
     def exercise(manager_cls):
         manager = manager_cls(
@@ -1404,22 +1404,34 @@ def test_rust_kv_connector_and_metrics_match_python():
             enable_caching=True,
             metrics_collector=collector,
         )
-        assert isinstance(mgr.coordinator, HybridKVCacheCoordinator)
+        assert mgr.hash_block_size == bs
+        assert mgr.group_block_sizes == (bs, bs)
+        assert mgr.enable_partial_hash_hits is False
+        initial_free = mgr.get_num_free_blocks()
 
         r0 = make_request("r0", list(range(64)), bs, sha256)
         assert mgr.allocate_slots(r0, 64) is not None
         assert len(mgr.take_new_block_ids()) == 4
         r0_ids = mgr.get_block_ids("r0")
+        fa_bid = r0_ids[0][0]
         mgr.evict_blocks({r0_ids[1][3]})
         popped = mgr.pop_blocks_for_free(r0)
-        mgr.block_pool.free_blocks(reversed(popped), evict_first=True)
+        mgr.free_blocks(reversed(popped))
+        assert mgr.get_num_free_blocks() == initial_free
+        mgr.touch_block_ids([fa_bid])
+        assert mgr.get_num_free_blocks() == initial_free - 1
+        mgr.free_block_ids([fa_bid])
+        assert mgr.get_num_free_blocks() == initial_free
         mgr.new_step_starts()
 
         r1 = make_request("r1", list(range(96)), bs, sha256)
-        _, per_group_hits = mgr.coordinator.find_longest_cache_hit_per_group(
-            r1.block_hashes, r1.num_tokens - 1
-        )
+        per_group_hits = mgr.get_num_cached_tokens_per_group(r1)
+        remaining = mgr.get_request_remaining_blocks(r1, num_extra_tokens=4)
+        has_fa_hit = mgr.has_cached_block(r1.block_hashes[0], 0)
+        has_missing = mgr.has_cached_block(BlockHash(b"missing"), 0)
         comp, local_hit, _, diverged = mgr.get_computed_blocks_for_connector(r1)
+        assert mgr.defers_hit(comp) is False
+        hashed_counts = comp.get_num_hashed_blocks_per_group()
         assert (
             mgr.allocate_slots(
                 r1,
@@ -1453,6 +1465,10 @@ def test_rust_kv_connector_and_metrics_match_python():
             len(reused_ids),
             uncached_free > 0,
             len(collector.block_metrics),
+            remaining,
+            has_fa_hit,
+            has_missing,
+            hashed_counts,
         )
 
     res_py = exercise(KVCacheManager)
@@ -1461,6 +1477,10 @@ def test_rust_kv_connector_and_metrics_match_python():
     assert res_rs[2] is True
     assert res_rs[3] == 0
     assert res_rs[4] == 1
+    assert res_rs[7] > 0
+    assert res_rs[8] is True
+    assert res_rs[9] is False
+    assert res_rs[10] == (4, 0)
 
 
 def test_rust_manager_falls_back_cleanly_for_unsupported_configs():
@@ -1511,6 +1531,34 @@ def test_rust_manager_falls_back_cleanly_for_unsupported_configs():
     r0 = make_request("r0", list(range(32)), 16, sha256)
     assert ev_mgr.allocate_slots(r0, 32) is not None
     assert len(ev_mgr.take_events()) == 1
+
+    deferred_swa_cfg = KVCacheConfig(
+        num_blocks=32,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            new_kv_cache_group(
+                ["swa"],
+                SlidingWindowManager.layer_config(
+                    AttentionSpec(
+                        block_size=16,
+                        num_kv_heads=1,
+                        head_size=16,
+                        dtype=torch.float32,
+                    ),
+                    sliding_window=32,
+                    same_step_hits=False,
+                ),
+            )
+        ],
+    )
+    assert not RustKVCacheManager.is_supported(deferred_swa_cfg)
+    swa_mgr = create_rust_kv_cache_manager(
+        kv_cache_config=deferred_swa_cfg,
+        max_model_len=512,
+        scheduler_block_size=16,
+        hash_block_size=16,
+    )
+    assert isinstance(swa_mgr, KVCacheManager)
 
 
 def test_rust_kv_cache_build_wiring():
