@@ -1785,9 +1785,10 @@ def get_default_config(
             not use_moe_wna16_cuda
             and dtype == "int4_w4a16"
             and block_shape[1] in (32, 64, 128)
+            and K % block_shape[1] == 0
             and current_platform.is_rocm()
         ):
-            from vllm.platforms.rocm import on_gfx12
+            from vllm.platforms.rocm import on_gfx11, on_gfx12
 
             if on_gfx12():
                 # One quantization group per K iteration (fast path in the
@@ -1807,6 +1808,15 @@ def get_default_config(
                     config["BLOCK_SIZE_N"] = 128
                     config["num_warps"] = 4
                     config["num_stages"] = 2
+            elif on_gfx11():
+                # One quantization group per K iteration (fast path in the
+                # kernel) on gfx11 (e.g. W7900).
+                config["BLOCK_SIZE_N"] = 64
+                config["BLOCK_SIZE_K"] = block_shape[1]
+                config["num_warps"] = 4
+                config["num_stages"] = 1
+                if config["BLOCK_SIZE_M"] > 16:
+                    config["waves_per_eu"] = 4
     else:
         # General defaults for bf16/fp16 and fp8 per-tensor.
         # Tile sizes scale with batch: small batches are memory-bound
