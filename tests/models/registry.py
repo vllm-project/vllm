@@ -571,6 +571,7 @@ _TEXT_GENERATION_EXAMPLE_MODELS = {
     "Qwen3ForCausalLM": _HfExamplesInfo("Qwen/Qwen3-8B"),
     "Qwen3MoeForCausalLM": _HfExamplesInfo("Qwen/Qwen3-30B-A3B"),
     "Qwen3_5ForCausalLM": _HfExamplesInfo("vllm/Qwen3.5-0.8B-text-only"),
+    "Qwen3_5TextModel": _HfExamplesInfo("vllm/Qwen3.5-0.8B-text-only"),
     "Qwen3_5MoeForCausalLM": _HfExamplesInfo(
         "vllm/Qwen3.5-35B-A3B-text-only",
         extras={"native-prefix": "vllm/small_qwen3_5_20b"},
