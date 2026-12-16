@@ -501,9 +501,22 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
         experts.post_gemm2_hook = self._finalize_routes
         self._prepare_amd_kernels(experts)
 
+    def routed_expert_tensors(self) -> dict[str, torch.Tensor]:
+        """The routed experts' tensors as the kernels read them, each indexed by
+        this rank's experts (what the ring placement extends with copy slots)."""
+        routed = self.experts.routed_experts
+        qc = routed.quant_method.moe_kernel.fused_experts.quant_config
+        return {
+            "w13": routed.w13_weight,
+            "w13s": qc.w1_scale,
+            "w2": routed.w2_weight,
+            "w2s": qc.w2_scale,
+            "enorm": routed.expert_output_norm_scale,
+        }
+
     def expert_storage_moved(self) -> None:
-        """The routed experts' tensors now view new storage (the monokernel's
-        ring placement): rebuild the experts route's views of them."""
+        """The routed experts' tensors now view new storage (the ring
+        placement): rebuild the experts route's views of them."""
         if self.akr_experts is not None:
             quant_method = self.experts.routed_experts.quant_method
             experts = quant_method.moe_kernel.fused_experts
