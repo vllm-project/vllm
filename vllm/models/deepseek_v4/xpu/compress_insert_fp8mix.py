@@ -5,7 +5,6 @@ from typing import Any
 
 import torch
 
-from vllm._xpu_ops import xpu_ops
 from vllm.logger import init_logger
 
 logger = init_logger(__name__)
@@ -14,7 +13,7 @@ _SYCL_COMPRESS_OP_NAME = "fused_kv_compress_norm_rope_insert_sparse_attn"
 
 
 def _can_use_sycl_compress(kv_cache: torch.Tensor) -> bool:
-    if xpu_ops.fused_kv_compress_norm_rope_insert_sparse_attn_op() is None:
+    if getattr(torch.ops._xpu_C, _SYCL_COMPRESS_OP_NAME, None) is None:
         return False
     # The op writes only the paged [num_blocks, block_size, 584] layout.
     return kv_cache.ndim == 3
@@ -42,7 +41,7 @@ def compress_norm_rope_store_sycl_fp8mix(
     This path targets the sparse-attn layout (head=512, nope=448 fp8 + rope bf16).
     It writes the same paged cache layout as the Triton sparse kernel.
     """
-    op = xpu_ops.fused_kv_compress_norm_rope_insert_sparse_attn_op()
+    op = getattr(torch.ops._xpu_C, _SYCL_COMPRESS_OP_NAME, None)
     if op is None:
         raise RuntimeError(
             f"This vllm_xpu_kernels build does not provide {_SYCL_COMPRESS_OP_NAME}."

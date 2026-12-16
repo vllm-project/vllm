@@ -68,7 +68,11 @@ def _dequantize_and_gather_k_cache_xpu(
     offset: int,
 ) -> None:
     """Prefer the SYCL dequant-gather kernel, else the shared Triton one."""
-    op = xpu_ops.dequantize_and_gather_k_cache_op()
+    op = getattr(
+        getattr(torch.ops, "_C_cache_ops", None),
+        "dequantize_and_gather_k_cache",
+        None,
+    )
     if op is None:
         dequantize_and_gather_k_cache(
             out, k_cache, seq_lens, gather_lens, block_table, block_size, offset

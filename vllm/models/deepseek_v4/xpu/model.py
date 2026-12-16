@@ -68,7 +68,7 @@ from vllm.models.deepseek_v4.xpu.xpu_sparse import DeepseekV4XPUAttention
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.triton_utils import tl, triton
-from vllm.utils.import_utils import has_deepklox
+from vllm.utils.import_utils import mayiuse_deepklox
 from vllm.utils.torch_utils import direct_register_custom_op
 
 
@@ -887,7 +887,7 @@ class DeepseekV4DecoderLayer(nn.Module):
         self.mhc_pre = MHCPreOp()
         self.mhc_post = MHCPostOp()
         self.mhc_fused_post_pre = MHCFusedPostPreOp()
-        self.mhc_fuse_norm = has_deepklox()
+        self.mhc_fuse_norm = mayiuse_deepklox()
 
     def hc_pre(
         self,

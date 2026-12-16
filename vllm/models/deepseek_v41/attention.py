@@ -202,10 +202,10 @@ def _indexer_k_cache_head_dim(index_head_dim: int, use_fp4_kv: bool) -> int:
 # too (nvidia/specialized_decode/ampere).
 def _use_v41_mxfp8_kv_record() -> bool:
     if current_platform.is_xpu():
-        from vllm.utils.import_utils import has_deepklox
+        from vllm.utils.import_utils import mayiuse_deepklox
 
         # deepklox's Xe3P sparse decode reads the V4.1 record.
-        return has_deepklox()
+        return mayiuse_deepklox()
     if current_platform.is_device_capability_family(100):
         return True
     if not current_platform.is_cuda():
