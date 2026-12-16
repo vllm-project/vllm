@@ -55,6 +55,7 @@ from vllm.renderers.online_derenderer import (
     _decode_params,
     _seed_stream_state,
 )
+from vllm.renderers.online_renderer import OnlineRenderer
 from vllm.tokenizers import get_tokenizer
 from vllm.tokenizers.detokenizer_utils import convert_ids_list_to_tokens
 from vllm.tokenizers.mistral import MistralTokenizer
@@ -275,12 +276,7 @@ def derenderer(tokenizer, request):
     model_config.model = MODEL_NAME
 
     return OnlineDerenderer(
-        model_config=model_config,
-        renderer=renderer,
-        request_logger=None,
-        enable_auto_tools=False,
-        tool_parser=None,
-        reasoning_parser=None,
+        OnlineRenderer(model_config, renderer, request_logger=None)
     )
 
 
@@ -302,12 +298,10 @@ def parsed_derenderer(tokenizer):
     model_config.hf_config.model_type = "llama"
     model_config.model = MODEL_NAME
 
-    dr = OnlineDerenderer(
-        model_config=model_config,
-        renderer=renderer,
-        request_logger=None,
-        enable_auto_tools=True,
+    online_renderer = OnlineRenderer(
+        model_config, renderer, request_logger=None, enable_auto_tools=True
     )
+    dr = OnlineDerenderer(online_renderer)
     dr.parser = _FakeParser
     return dr
 
@@ -395,9 +389,7 @@ async def test_parsed_derender_leaves_out_stop_token_like_engine(
         model_config.model = MODEL_NAME
         model_config.try_get_generation_config.return_value = {}
         derenderer = OnlineDerenderer(
-            model_config=model_config,
-            renderer=renderer,
-            request_logger=None,
+            OnlineRenderer(model_config, renderer, request_logger=None)
         )
         derenderer.parser = MagicMock(return_value=parser)
 
@@ -1891,15 +1883,16 @@ def harmony_derenderer(harmony_tokenizer):
     model_config.hf_text_config.model_type = "gpt_oss"
     model_config.hf_overrides = None
 
-    dr = OnlineDerenderer(
-        model_config=model_config,
-        renderer=renderer,
+    online_renderer = OnlineRenderer(
+        model_config,
+        renderer,
         request_logger=None,
         enable_auto_tools=True,
         tool_parser="openai",
         reasoning_parser="openai_gptoss",
     )
-    assert dr.use_harmony
+    dr = OnlineDerenderer(online_renderer)
+    assert dr.online_renderer.use_harmony
     assert dr.parser is HarmonyParser
     return dr
 
