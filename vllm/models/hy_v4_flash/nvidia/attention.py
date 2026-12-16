@@ -14,7 +14,7 @@ from vllm.model_executor.layers.hpc import hpc_gated_mla_gemm, hpc_gated_mla_sup
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
-    ReplicatedLinear,
+    MergedColumnParallelLinear,
     RowParallelLinear,
 )
 from vllm.model_executor.layers.rotary_embedding import get_rope
@@ -24,15 +24,21 @@ from vllm.models.hy_v4.common.mrope import fused_mrope_norm, rope_into
 from vllm.models.hy_v4.nvidia.attention import HYV4MLAAttention
 from vllm.models.hy_v4_flash.configs import SLIDING_ATTENTION
 from vllm.platforms import current_platform
+from vllm.v1.attention.backend import AttentionBackend
 
 from .compressed_indexer import FlashCompressedIndexer
 from .swa import FlashSparseBackend, FlashSWABackend, FlashWindowIndexer
 
 
+class HYV4FlashMLAAttention(MLAAttention):
+    # FlashSWABackend indexes live pages and forces the paged FP8 kernel.
+    supports_fp8_ds_mla_sliding_window = True
+
+
 class HYV4FlashAttention(HYV4MLAAttention):
     q_a_layernorm: RMSNorm
     q_b_proj: ColumnParallelLinear
-    kv_a_proj_with_mqa: ReplicatedLinear
+    fused_qkv_a_proj: MergedColumnParallelLinear
     linear_gate: ColumnParallelLinear
 
     def __init__(self, vllm_config, config, layer_idx, topk_indices_buffer, prefix):
@@ -73,10 +79,17 @@ class HYV4FlashAttention(HYV4MLAAttention):
         self.gated_mla = config.gated_mla
         self.learnable_sink = config.learnable_sink
         capability = current_platform.get_device_capability()
-        if capability is None or capability.major not in (9, 10):
-            raise NotImplementedError(
-                "Flash MLA requires Hopper or Blackwell data-center GPUs"
-            )
+        if capability is None or capability.major not in (9, 10, 12):
+            raise NotImplementedError("Flash MLA requires Hopper or Blackwell GPUs")
+        sparse_backend: type[AttentionBackend]
+        swa_backend: type[AttentionBackend]
+        if capability.major == 12:
+            # RTX 50 / RTX PRO Blackwell and DGX Spark: FlashInfer's SM120 kernels
+            from .sm120 import FlashSM120SparseBackend, FlashSM120SWABackend
+
+            sparse_backend, swa_backend = FlashSM120SparseBackend, FlashSM120SWABackend
+        else:
+            sparse_backend, swa_backend = FlashSparseBackend, FlashSWABackend
         if self.kv_lora_rank != 512 or self.qk_rope_head_dim != 64:
             raise ValueError("Flash sparse MLA requires latent512 + rotary64 KV")
         if (
@@ -98,20 +111,13 @@ class HYV4FlashAttention(HYV4MLAAttention):
         ):
             raise ValueError("Flash requires normalized ungrouped RoPE MLA")
         quant = vllm_config.quant_config
-        self.fused_qkv_a_proj = None
-        self.q_a_proj = ReplicatedLinear(
+        self.fused_qkv_a_proj = MergedColumnParallelLinear(
             config.hidden_size,
-            self.q_lora_rank,
+            [self.q_lora_rank, self.kv_lora_rank + self.qk_rope_head_dim],
             bias=False,
             quant_config=quant,
-            prefix=f"{prefix}.q_a_proj",
-        )
-        self.kv_a_proj_with_mqa = ReplicatedLinear(
-            config.hidden_size,
-            self.kv_lora_rank + self.qk_rope_head_dim,
-            bias=False,
-            quant_config=quant,
-            prefix=f"{prefix}.kv_a_proj_with_mqa",
+            prefix=f"{prefix}.fused_qkv_a_proj",
+            disable_tp=True,
         )
         self.q_a_layernorm = RMSNorm(self.q_lora_rank, config.rms_norm_eps)
         self.kv_a_layernorm = RMSNorm(self.kv_lora_rank, config.rms_norm_eps)
@@ -171,7 +177,7 @@ class HYV4FlashAttention(HYV4MLAAttention):
             self.num_local_heads, torch.float32
         )
         self._force_sparse_mqa()
-        self.mla_attn = MLAAttention(
+        self.mla_attn = HYV4FlashMLAAttention(
             num_heads=self.num_local_heads,
             scale=self.scaling,
             qk_nope_head_dim=self.qk_nope_head_dim,
@@ -186,9 +192,7 @@ class HYV4FlashAttention(HYV4MLAAttention):
             use_sparse=True,
             indexer=self.indexer,
             topk_indices_buffer=self.indexer.topk_indices_buffer,
-            attn_backend=FlashSWABackend
-            if self.is_window_layer
-            else FlashSparseBackend,
+            attn_backend=swa_backend if self.is_window_layer else sparse_backend,
             sliding_window=config.sliding_window if self.is_window_layer else None,
             sinks=self.learnable_sink_param,
         )
@@ -199,8 +203,9 @@ class HYV4FlashAttention(HYV4MLAAttention):
         )
 
     def forward(self, positions, hidden_states, llama_4_scaling=None):
-        q_c = self.q_a_proj(hidden_states)[0]
-        kv = self.kv_a_proj_with_mqa(hidden_states)[0]
+        q_c, kv = self.fused_qkv_a_proj(hidden_states)[0].split(
+            [self.q_lora_rank, self.kv_lora_rank + self.qk_rope_head_dim], dim=-1
+        )
         if positions.ndim == 2:
             q_c, kv_c, k_pe, rope_pos, cos_sin = fused_mrope_norm(
                 self.rotary_emb,
@@ -233,7 +238,7 @@ class HYV4FlashAttention(HYV4MLAAttention):
             assert hidden_states.is_contiguous() and out.is_contiguous()
             out = hpc_gated_mla_gemm(hidden_states, self.linear_gate.weight, out)
         else:
-            out = fused_sigmoid_gate_mul(out, self.linear_gate(hidden_states)[0])
+            out, _ = fused_sigmoid_gate_mul(out, self.linear_gate(hidden_states)[0])
         out = self.o_proj(out)[0]
         if self.post_proj_norm is None:
             return out

@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from typing import TYPE_CHECKING
+
 import torch
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
@@ -20,9 +22,14 @@ from vllm.utils.deep_gemm import (
     is_deep_gemm_e8m0_used,
 )
 
+if TYPE_CHECKING:
+    pass
+
 
 class TritonOrDeepGemmExperts(FallbackExperts):
     """DeepGemm with fallback to Triton for low latency shapes."""
+
+    prepare_fp8_weights = staticmethod(DeepGemmExperts.prepare_fp8_weights)
 
     def __init__(self, moe_config: FusedMoEConfig, quant_config: FusedMoEQuantConfig):
         super().__init__(
