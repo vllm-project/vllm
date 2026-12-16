@@ -542,10 +542,12 @@ steps:
       - image-build-amd
       source_file_dependencies:
       - vllm/platforms/rocm.py
+      - tests/distributed/test_rocm_sdma_all_gather.py
       # symm_mem EPLB cases are CUDA-only.
       commands:
       - pytest -v -s tests/distributed/test_pp_transport.py
       - pytest -v -s tests/distributed/test_symm_mem_allreduce.py
+      - pytest -v -s tests/distributed/test_rocm_sdma_all_gather.py
 
 - label: ":nvidia: (H100) [Nightly] Distributed DP + EP"
   key: distributed-tests-8xh100
