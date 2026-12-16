@@ -162,7 +162,7 @@ def _check_layer(tp: int, rank: int, device) -> None:
     fused = moe.experts.routed_experts.quant_method.moe_kernel.fused_experts
     assert isinstance(fused.hsplit_experts, HsplitExperts)
     # the copy engines serve the CE_MIN_TOKENS rows (MXFP8 activations)
-    assert moe.mxfp8_activations and moe.ce_gather is not None
+    assert moe.mxfp8_activations and moe.ce_gathers is not None
     failures = []
     for s in ROWS:
         g = torch.Generator(device=device).manual_seed(s)  # alike on every rank

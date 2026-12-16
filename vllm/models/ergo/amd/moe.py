@@ -70,7 +70,7 @@ from .ops.moe import (
     pack_routes,
     rocm_aiter_relu2_mxfp4_routes,
 )
-from .tp_experts import ErgoRoutedExperts, HsplitExperts, copy_engine_gather
+from .tp_experts import ErgoRoutedExperts, HsplitExperts, copy_engine_gathers
 
 logger = init_logger(__name__)
 
@@ -402,11 +402,9 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
             routed_experts.moe_config.skip_final_all_reduce = True
         self._tp_shared: torch.Tensor | None = None
         self.hsplit_experts: HsplitExperts | None = None
-        # the H-split experts' copy-engine intermediate gather, set at load
-        self.ce_gather = None
-        self.max_routes = (
-            vllm_config.scheduler_config.max_num_batched_tokens * self.top_k
-        )
+        # the H-split experts' copy-engine all-gathers, set at load
+        self.ce_gathers = None
+        self.max_tokens = vllm_config.scheduler_config.max_num_batched_tokens
         self.n_local_physical_experts = routed_experts.local_num_experts
         # Logical expert of each local slot in the initial EPLB arrangement.
         physical_to_logical = EplbState.build_initial_global_physical_to_logical_map(
@@ -527,8 +525,13 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
                 self, experts, self.mxfp8_activations
             )
             if self.mxfp8_activations:
-                inter_slice = self.experts.routed_experts.w13_weight.shape[1]
-                self.ce_gather = copy_engine_gather(inter_slice, self.max_routes)
+                routed = self.experts.routed_experts
+                self.ce_gathers = copy_engine_gathers(
+                    self.max_tokens,
+                    self.top_k,
+                    routed.w13_weight.shape[1],
+                    routed.w2_weight.shape[1],
+                )
         else:
             experts.post_gemm2_hook = self._finalize_routes
         self._prepare_amd_kernels(experts)

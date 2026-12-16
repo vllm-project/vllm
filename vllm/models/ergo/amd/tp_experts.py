@@ -50,8 +50,8 @@ GATHER_DIM0_MIN_TOKENS = 512
 # Fewest rows whose shared all-reduce runs on the aux stream beside the chain;
 # fewer are reduced at the chain's end.
 AUX_SHARED_MIN_ROWS = 512
-# Fewest tokens whose intermediate is gathered on the copy engines
-# (`SdmaAllGather`), pipelined with stage 1 and stage 2 in token chunks.
+# Fewest tokens whose intermediate and routed rows are gathered on the copy
+# engines (`SdmaAllGather`), pipelined with the experts in token chunks.
 CE_MIN_TOKENS = 2048
 CE_CHUNKS = 2
 BLOCK = 1024
@@ -200,25 +200,35 @@ class ErgoRoutedExperts(RoutedExperts):
         copy_weight_(expert_data, loaded_weight.narrow(dim, rows * tp_rank, rows))
 
 
-_CE_GATHERS: dict[int, "SdmaAllGather | None"] = {}
+CeGathers = tuple["SdmaAllGather", "SdmaAllGather"]
+_CE_GATHERS: dict[int, CeGathers | None] = {}
 
 
-def copy_engine_gather(inter_slice: int, max_routes: int) -> "SdmaAllGather | None":
-    """This device's SDMA all-gather of the MXFP8 intermediate (`[routes,
-    I / tp]` codes and their e8m0 scales), one for every layer, made at load
-    so the KV cache sizing sees its buffer; None where the copy engines are
-    unusable (the intermediate then goes over RCCL). Collective over TP."""
+def copy_engine_gathers(
+    max_tokens: int, top_k: int, inter_slice: int, hidden_slice: int
+) -> CeGathers | None:
+    """This device's SDMA all-gathers of the MXFP8 intermediate (`[routes,
+    I / tp]` codes and their e8m0 scales) and of the BF16 routed rows
+    (`[tokens, H / tp]`), shared by every layer, made at load so the KV cache
+    sizing sees their buffers; None where the copy engines are unusable (both
+    then go over RCCL). Collective over TP."""
     from vllm.distributed.pp_transport.copy_engine import CopyEngineUnavailable
     from vllm.distributed.pp_transport.rocm_sdma import SdmaAllGather
 
     device = torch.accelerator.current_device_index()
     if device not in _CE_GATHERS:
+        made: list[SdmaAllGather] = []
         try:
-            _CE_GATHERS[device] = SdmaAllGather(
-                get_tp_group(), max_routes, (inter_slice, inter_slice // 32), CE_CHUNKS
-            )
+            for rows, widths in (
+                (max_tokens * top_k, (inter_slice, inter_slice // 32)),
+                (max_tokens, (2 * hidden_slice,)),
+            ):
+                made.append(SdmaAllGather(get_tp_group(), rows, widths, CE_CHUNKS))
+            _CE_GATHERS[device] = made[0], made[1]
         except CopyEngineUnavailable as err:
-            logger.warning("Ergo TP experts: intermediate over RCCL (%s)", err)
+            logger.warning("Ergo TP experts: all-gathers over RCCL (%s)", err)
+            for gather in made:
+                gather.close()
             _CE_GATHERS[device] = None
     return _CE_GATHERS[device]
 
@@ -290,16 +300,21 @@ class HsplitExperts:
         topk_ids = topk_ids.to(torch.int32)
         ones = torch.ones(num_tokens, top_k, dtype=torch.float32, device=x.device)
         mxfp8 = self.mxfp8 and num_routes >= MXFP8_MIN_ROUTES
-        gather = self._copy_engine_gather(num_tokens) if mxfp8 else None
-        if gather is None:
+        gathers = self._copy_engine_gathers(num_tokens) if mxfp8 else None
+        if gathers is None:
             routes = self._experts(x, topk_ids, ones, mxfp8)
+            mine = self._finalize(routes, topk_weights, topk_ids)
+            self._all_gather(mine, output)
         else:
-            routes = self._experts_pipelined(x, topk_ids, ones, gather)
-        self._finish(routes, output, topk_weights, topk_ids)
+            self._experts_pipelined(output, x, topk_weights, topk_ids, ones, *gathers)
+        if self._forked:
+            self._forked = False
+        else:
+            self.moe._tp_shared = get_tp_group().all_reduce(self.moe._tp_shared)
 
-    def _copy_engine_gather(self, num_tokens: int) -> "SdmaAllGather | None":
-        """The SDMA all-gather of the intermediate for an eager step of at
-        least `CE_MIN_TOKENS` tokens without micro-batching; None for RCCL."""
+    def _copy_engine_gathers(self, num_tokens: int) -> CeGathers | None:
+        """The SDMA all-gathers for an eager step of at least `CE_MIN_TOKENS`
+        tokens without micro-batching; None for RCCL."""
         from vllm.v1.worker.ubatching import dbo_enabled
 
         if (
@@ -308,7 +323,7 @@ class HsplitExperts:
             or torch.cuda.is_current_stream_capturing()
         ):
             return None
-        return self.moe.ce_gather
+        return self.moe.ce_gathers
 
     def _stage1(self, x, topk_ids, ones) -> torch.Tensor:
         """`[tokens * top_k, I / tp]` ReLU² rows of this rank's slice."""
@@ -402,35 +417,42 @@ class HsplitExperts:
         self._stage2(act, act_scale, srt, routes, block_m)
         return routes
 
-    def _experts_pipelined(self, x, topk_ids, ones, gather) -> torch.Tensor:
-        """`[routes, H / tp]` with the MXFP8 intermediate gathered on the copy
-        engines: stage 1 by token chunk, each chunk pushed as it lands, so a
-        chunk's copies run under the next chunk's stage 1 and the previous
-        chunk's stage 2; then per chunk the sort (routing only, while the
-        copies are in flight), the gather and stage 2."""
+    def _experts_pipelined(
+        self, output, x, topk_weights, topk_ids, ones, inter_gather, out_gather
+    ) -> None:
+        """The routed rows into `output` with the MXFP8 intermediate and the
+        routed rows gathered on the copy engines. Stage 1 by token chunk, each
+        chunk's intermediate pushed as it lands, so its copies run under the
+        next chunk's stage 1 and the previous chunk's stage 2; then per chunk
+        the sort (routing only, while the copies are in flight), the gather,
+        stage 2, and the finalize of this rank's columns, pushed in turn; last
+        every chunk's rows gathered into `output`. Each push follows an
+        all-reduce of the sums that every rank enters after its previous
+        gathers from the same buffer."""
         num_tokens, top_k = topk_ids.shape
         bounds = [num_tokens * c // CE_CHUNKS for c in range(CE_CHUNKS + 1)]
         chunks = list(itertools.pairwise(bounds))
-        gather.begin()
+        inter_gather.begin()
+        out_gather.begin()
         for c, (t0, t1) in enumerate(chunks):
             act = self._stage1(x[t0:t1], topk_ids[t0:t1], ones[t0:t1])
-            gather.push(c, t0 * top_k, self._quant(act))
-        routes = x.new_empty(num_tokens * top_k, self.routed.w2_weight.shape[1])
+            inter_gather.push(c, t0 * top_k, self._quant(act))
         for c, (t0, t1) in enumerate(chunks):
-            r0, r1 = t0 * top_k, t1 * top_k
-            srt = self._sort2(
-                topk_ids[t0:t1], ones[t0:t1], routes[r0:r1], MXFP8_BLOCK_M
-            )
-            codes, scales = gather.gather(c, r0, r1 - r0)
-            self._stage2(codes, scales, srt, routes[r0:r1], MXFP8_BLOCK_M)
-        return routes
+            routes = x.new_empty((t1 - t0) * top_k, self.routed.w2_weight.shape[1])
+            srt = self._sort2(topk_ids[t0:t1], ones[t0:t1], routes, MXFP8_BLOCK_M)
+            codes, scales = inter_gather.gather(c, t0 * top_k, routes.shape[0])
+            self._stage2(codes, scales, srt, routes, MXFP8_BLOCK_M)
+            mine = self._finalize(routes, topk_weights[t0:t1], topk_ids[t0:t1])
+            out_gather.push(c, t0, [mine])
+        rows = output.view(torch.uint8)
+        for c, (t0, t1) in enumerate(chunks):
+            out_gather.gather(c, t0, t1 - t0, [rows[t0:t1]])
 
-    def _finish(self, routes, output, topk_weights, topk_ids) -> None:
-        """Each route's sum of squares over the whole hidden dim, then this
-        rank's columns finalized and every rank's columns all-gathered into
-        `output`; the shared partial reduced. The sums' all-reduce also orders
-        every rank's next copy-engine push after this layer's gathers."""
-        tp = get_tp_group()
+    def _finalize(self, routes, topk_weights, topk_ids) -> torch.Tensor:
+        """`[tokens, H / tp]`: this rank's columns of the finalized routed
+        rows, from each route's sum of squares over the whole hidden dim. The
+        sums' all-reduce is the chain's first collective after the shared
+        all-reduce's join."""
         num_tokens, top_k = topk_ids.shape
         num_routes, hidden_slice = routes.shape
         ssq = torch.empty(num_routes, dtype=torch.float32, device=routes.device)
@@ -438,13 +460,19 @@ class HsplitExperts:
             routes, ssq, hidden_slice, BLOCK=BLOCK, num_warps=4
         )
         self._join_shared()
-        ssq = tp.all_reduce(ssq)
-        mine = output.new_empty(num_tokens, hidden_slice)
+        ssq = get_tp_group().all_reduce(ssq)
+        mine = routes.new_empty(num_tokens, hidden_slice)
         _finalize_slice_kernel[(num_tokens, triton.cdiv(hidden_slice, BLOCK))](
             routes, ssq, self.routed.expert_output_norm_scale,
             topk_weights.contiguous(), topk_ids, mine, hidden_slice, self.hidden,
             self.tp_rank * hidden_slice, self.eps, K=top_k, BLOCK=BLOCK, num_warps=4,
         )  # fmt: skip
+        return mine
+
+    def _all_gather(self, mine, output) -> None:
+        """Every rank's columns `mine` into `output`, over RCCL."""
+        tp = get_tp_group()
+        num_tokens, hidden_slice = mine.shape
         if num_tokens >= GATHER_DIM0_MIN_TOKENS:
             _interleave_kernel[(triton.cdiv(num_tokens, 8), self.tp_size)](
                 tp.all_gather(mine, dim=0), output, num_tokens, output.stride(0),
@@ -453,7 +481,3 @@ class HsplitExperts:
             )  # fmt: skip
         else:
             output.copy_(tp.all_gather(mine, dim=-1))
-        if self._forked:
-            self._forked = False
-        else:
-            self.moe._tp_shared = tp.all_reduce(self.moe._tp_shared)
