@@ -8,7 +8,7 @@
 # https://github.com/vllm-project/vllm/blob/v0.10.2/vllm/model_executor/models/bart.py
 
 import math
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Hashable, Iterable, Mapping, Sequence
 from typing import Annotated, Any, Literal, cast
 
 import numpy as np
@@ -39,9 +39,11 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.interfaces import (
     MultiModalEmbeddings,
+    SupportsEncoderCudaGraph,
     SupportsMultiModal,
 )
 from vllm.model_executor.models.radio import RadioModel, radio_config_from_args
+from vllm.model_executor.models.utils import StageMissingLayer
 from vllm.model_executor.models.whisper import WhisperAttention, WhisperCrossAttention
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import (
@@ -57,8 +59,16 @@ from vllm.multimodal.processing import (
     PromptUpdate,
 )
 from vllm.renderers import TokenizeParams
+from vllm.utils.math_utils import cdiv
 from vllm.utils.tensor_schema import TensorSchema, TensorShape
 from vllm.v1.attention.backend import AttentionType
+from vllm.v1.worker.encoder_cudagraph_defs import (
+    EncoderCudaGraphCaptureInputs,
+    EncoderCudaGraphConfig,
+    EncoderCudaGraphPathConfig,
+    EncoderCudaGraphReplayBuffers,
+    EncoderItemSpec,
+)
 
 logger = init_logger(__name__)
 
@@ -617,7 +627,11 @@ class RadioWithNeck(nn.Module):
     info=NemotronParseProcessingInfo,
     dummy_inputs=NemotronParseDummyInputsBuilder,
 )
-class NemotronParseForConditionalGeneration(nn.Module, SupportsMultiModal):
+class NemotronParseForConditionalGeneration(
+    nn.Module,
+    SupportsMultiModal,
+    SupportsEncoderCudaGraph,
+):
     supports_mm_device_do_normalize = True
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
@@ -775,3 +789,126 @@ class NemotronParseForConditionalGeneration(nn.Module, SupportsMultiModal):
         self.encoder.load_weights(encoder_weights)
         # Load decoder weights
         self.decoder.load_weights(decoder_weights)
+
+    # === Encoder CUDA Graph Support === #
+
+    @property
+    def _num_image_tokens(self) -> int:
+        h, w = self.config.image_size
+        patch_size = self.vision_config.patch_size
+        return (h // patch_size) * ((w // patch_size) // 4) + 1
+
+    def get_encoder_cudagraph_config(self) -> EncoderCudaGraphConfig:
+        supported = not isinstance(self.encoder, StageMissingLayer)
+        out_hidden_size = (
+            self.encoder.layer_norm2.normalized_shape[0]
+            if supported
+            else self.config.decoder.d_model
+        )
+        return EncoderCudaGraphConfig(
+            modalities=["image"] if supported else [],
+            buffer_keys=["pixel_values"],
+            out_hidden_size=out_hidden_size,
+            paths={
+                "default": EncoderCudaGraphPathConfig(
+                    min_token_budget=self._num_image_tokens
+                )
+            },
+            eager_fallback_fast_path=True,
+        )
+
+    def get_input_modality(self, mm_kwargs: dict[str, Any]) -> str:
+        return "image"
+
+    def get_max_frames_per_video(self) -> int:
+        return 1
+
+    def get_encoder_cudagraph_budget_range(
+        self,
+        vllm_config: VllmConfig,
+    ) -> tuple[int, int]:
+        min_budget = self._num_image_tokens
+        max_budget = min(
+            vllm_config.scheduler_config.max_num_batched_tokens,
+            vllm_config.model_config.max_model_len,
+        )
+        return min_budget, max(min_budget, max_budget)
+
+    def get_encoder_cudagraph_item_specs(
+        self,
+        mm_kwargs: dict[str, Any],
+    ) -> list[EncoderItemSpec]:
+        pixel_values = mm_kwargs["pixel_values"]
+        num_images = (
+            pixel_values.shape[0]
+            if isinstance(pixel_values, torch.Tensor)
+            else len(pixel_values)
+        )
+        num_tokens = self._num_image_tokens
+        return [
+            EncoderItemSpec(input_size=num_tokens, output_tokens=num_tokens)
+            for _ in range(num_images)
+        ]
+
+    def select_encoder_cudagraph_items(
+        self,
+        mm_kwargs: dict[str, Any],
+        indices: list[int],
+    ) -> dict[str, Any]:
+        pixel_values = mm_kwargs["pixel_values"]
+        if isinstance(pixel_values, torch.Tensor):
+            return {"pixel_values": pixel_values[indices]}
+        return {"pixel_values": [pixel_values[i] for i in indices]}
+
+    def prepare_encoder_cudagraph_capture_inputs(
+        self,
+        token_budget: int,
+        max_batch_size: int,
+        max_frames_per_batch: int,
+        device: torch.device,
+        dtype: torch.dtype,
+        path: str = "default",
+        axis_keys: tuple[Hashable, ...] | None = None,
+    ) -> EncoderCudaGraphCaptureInputs:
+        num_images = max(1, cdiv(token_budget, self._num_image_tokens))
+        h, w = self.config.image_size
+        pixel_values = torch.zeros(
+            (num_images, 3, h, w),
+            device=device,
+            dtype=self.input_norm.input_dtype or dtype,
+        )
+        return EncoderCudaGraphCaptureInputs(values={"pixel_values": pixel_values})
+
+    def prepare_encoder_cudagraph_replay_buffers(
+        self,
+        mm_kwargs: dict[str, Any],
+        max_batch_size: int,
+        max_frames_per_batch: int,
+        path: str = "default",
+    ) -> EncoderCudaGraphReplayBuffers:
+        image_input = self._parse_and_validate_image_input(**mm_kwargs)
+        assert image_input is not None
+        return EncoderCudaGraphReplayBuffers(
+            values={"pixel_values": image_input["data"]}
+        )
+
+    def encoder_cudagraph_forward(
+        self,
+        values: dict[str, torch.Tensor],
+        path: str = "default",
+    ) -> torch.Tensor:
+        pixel_values = values["pixel_values"]
+        dtype = next(self.encoder.parameters()).dtype
+        flat = self.input_norm(pixel_values.flatten(1), dtype)
+        out = self.encoder(flat.view(pixel_values.shape))
+        return out.reshape(-1, out.shape[-1])
+
+    def encoder_eager_forward(
+        self,
+        mm_kwargs: dict[str, Any],
+        path: str = "default",
+    ) -> torch.Tensor:
+        image_input = self._parse_and_validate_image_input(**mm_kwargs)
+        assert image_input is not None
+        out = self._process_image_input(image_input)
+        return out.reshape(-1, out.shape[-1])

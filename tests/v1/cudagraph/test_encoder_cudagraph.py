@@ -2426,3 +2426,172 @@ class TestQwen3OmniAudioEncoderCudaGraphReplay:
         for out, ref in zip(result, expected):
             torch.testing.assert_close(out, ref, rtol=0, atol=0)
             assert out.untyped_storage().nbytes() == out.numel() * out.element_size()
+
+
+# ---------------------------------------------------------------------------
+# Nemotron-Parse encoder
+# ---------------------------------------------------------------------------
+
+
+def _make_nemotron_parse_host(
+    device: torch.device,
+    dtype: torch.dtype,
+    *,
+    mm_device_do_normalize: bool = False,
+):
+    from types import SimpleNamespace
+
+    from vllm.model_executor.layers.fusion.mm_input_norm import (
+        FusedMMInputNorm,
+        IdentityInputNorm,
+    )
+    from vllm.model_executor.models.nemotron_parse import (
+        NemotronParseForConditionalGeneration,
+        RadioWithNeck,
+    )
+    from vllm.utils.torch_utils import set_default_torch_dtype
+
+    class _NemotronParseHost(NemotronParseForConditionalGeneration):
+        def __init__(self, encoder, input_norm, config):
+            torch.nn.Module.__init__(self)
+            self.encoder = encoder
+            self.input_norm = input_norm
+            self.config = config
+            self.vision_config = config.encoder
+
+    # Small fixed canvas (64x64, patch_size=16 -> (64/16)*(64/64)+1 = 5 tokens/img).
+    # RadioWithNeck uses fixed 1280/3840->1024 neck projections (vit_huge + 3 teachers);
+    # keep 2 transformer layers for fast unit tests.
+    encoder_args = {
+        "model": "vit_huge_patch16_224",
+        "cpe_max_size": 64,
+        "cls_token_per_teacher": True,
+        "teachers": [{"name": "t0"}, {"name": "t1"}, {"name": "t2"}],
+    }
+    config = SimpleNamespace(
+        image_size=(64, 64),
+        encoder=SimpleNamespace(patch_size=16, args=encoder_args),
+        decoder=SimpleNamespace(d_model=1024),
+    )
+    torch.manual_seed(0)
+    with set_default_torch_dtype(dtype), torch.device(device):
+        encoder = RadioWithNeck(config=config)
+        encoder.model_encoder.encoder.layer = encoder.model_encoder.encoder.layer[:2]
+        input_norm = (
+            FusedMMInputNorm(
+                image_mean=(0.48145466, 0.4578275, 0.40821073),
+                image_std=(0.26862954, 0.26130258, 0.27577711),
+                rescale_factor=1.0 / 255.0,
+            )
+            if mm_device_do_normalize
+            else IdentityInputNorm()
+        )
+    encoder.requires_grad_(False)
+    for param in encoder.parameters():
+        param.normal_(0.0, 0.02)
+    return _NemotronParseHost(encoder.eval(), input_norm, config)
+
+
+def _make_nemotron_parse_mm_kwargs(
+    num_images: int,
+    device: torch.device,
+    dtype: torch.dtype,
+    *,
+    uint8: bool = False,
+) -> dict[str, Any]:
+    if uint8:
+        pixel_values = torch.randint(
+            0, 256, (num_images, 3, 64, 64), device=device, dtype=torch.uint8
+        )
+    else:
+        pixel_values = torch.randn(num_images, 3, 64, 64, device=device, dtype=dtype)
+    return {"pixel_values": pixel_values}
+
+
+class TestNemotronParseEncoderCudaGraph:
+    """Host-side logic of the Nemotron-Parse vision encoder integration."""
+
+    @pytest.fixture(autouse=True)
+    def _host(self, dist_init):
+        self.host = _make_nemotron_parse_host(
+            torch.device("cpu"), torch.float32, mm_device_do_normalize=True
+        )
+
+    def test_config_uses_item_multiple_budget(self):
+        cfg = self.host.get_encoder_cudagraph_config()
+        assert cfg.modalities == ["image"]
+        assert cfg.out_hidden_size == 1024
+        assert cfg.paths["default"].min_token_budget == 5
+
+    def test_item_specs_and_select_items(self):
+        mm_kwargs = _make_nemotron_parse_mm_kwargs(
+            3, torch.device("cpu"), torch.float32, uint8=True
+        )
+        specs = self.host.get_encoder_cudagraph_item_specs(mm_kwargs)
+        assert [(s.input_size, s.output_tokens) for s in specs] == [(5, 5)] * 3
+        selected = self.host.select_encoder_cudagraph_items(mm_kwargs, [2, 0])
+        torch.testing.assert_close(
+            selected["pixel_values"],
+            mm_kwargs["pixel_values"][[2, 0]],
+            rtol=0,
+            atol=0,
+        )
+
+    @pytest.mark.parametrize("num_images", [1, 2, 4])
+    def test_capture_inputs_preserve_uint8_dtype(self, num_images):
+        capture = self.host.prepare_encoder_cudagraph_capture_inputs(
+            num_images * 5, 4, 0, torch.device("cpu"), torch.bfloat16
+        )
+        assert capture.values["pixel_values"].shape == (num_images, 3, 64, 64)
+        assert capture.values["pixel_values"].dtype == torch.uint8
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA graphs")
+@pytest.mark.parametrize("mm_device_do_normalize", [False, True])
+class TestNemotronParseEncoderCudaGraphReplay:
+    """Graph replay matches the eager Nemotron-Parse encoder on bf16 and uint8."""
+
+    @pytest.fixture(autouse=True)
+    def _setup(self, dist_init, workspace_init, mm_device_do_normalize):
+        self.device = torch.device("cuda", 0)
+        self.dtype = torch.bfloat16
+        self.uint8 = mm_device_do_normalize
+        self.host = _make_nemotron_parse_host(
+            self.device, self.dtype, mm_device_do_normalize=mm_device_do_normalize
+        )
+        self.mgr = _make_manager_for_gpu(
+            cast(Any, self.host), [5, 10, 20], 4, self.device, self.dtype
+        )
+        self.mgr.capture(graph_pool=current_platform.graph_pool_handle())
+
+    def _eager(self, mm_kwargs: dict[str, Any]) -> list[torch.Tensor]:
+        image_input = self.host._parse_and_validate_image_input(**mm_kwargs)
+        assert image_input is not None
+        out = self.host._process_image_input(image_input)
+        return [out[i] for i in range(out.shape[0])]
+
+    @pytest.mark.parametrize("num_images", [1, 2, 3, 4])
+    def test_replay_matches_eager(self, num_images):
+        mm_kwargs = _make_nemotron_parse_mm_kwargs(
+            num_images, self.device, self.dtype, uint8=self.uint8
+        )
+        expected = self._eager(mm_kwargs)
+        misses = self.mgr.graph_misses
+        result = self.mgr.execute(mm_kwargs)
+        assert self.mgr.graph_misses == misses
+        assert result is not None and len(result) == num_images
+        for out, ref in zip(result, expected):
+            torch.testing.assert_close(out, ref, atol=2e-3, rtol=1.6e-2)
+
+    def test_oversized_batch_falls_back_to_eager(self):
+        mm_kwargs = _make_nemotron_parse_mm_kwargs(
+            5, self.device, self.dtype, uint8=self.uint8
+        )
+        expected = self._eager(mm_kwargs)
+        misses = self.mgr.graph_misses
+        result = self.mgr.execute(mm_kwargs)
+        assert self.mgr.graph_misses == misses + 5
+        assert result is not None and len(result) == 5
+        for out, ref in zip(result, expected):
+            torch.testing.assert_close(out, ref, rtol=0, atol=0)
+            assert out.untyped_storage().nbytes() == out.numel() * out.element_size()
